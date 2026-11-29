@@ -1215,7 +1215,6 @@ def _probe_stage_ping(
     cancel_token: Any = None,
 ) -> tuple[str, int, str]:
     from .config import (
-        CODEX_SUBSCRIPTION_BASE_URL,
         OPENAI_DEFAULT_BASE_URL,
         is_gemini_native_url,
         redact_secrets,
@@ -1226,7 +1225,7 @@ def _probe_stage_ping(
         _validate_request_url,
         make_urllib_http_transport,
     )
-    from .refiner import CodexRefiner, _build_responses_url
+    from .refiner import CodexRefiner
 
     prov = provider.strip().lower()
     budget = max(0.2, float(timeout_sec))
@@ -1295,9 +1294,7 @@ def _probe_stage_ping(
             if c_item.exp is not None and (c_item.exp - ref.time_fn()) <= 0:
                 ms = max(0, int(round((time.monotonic() - t0) * 1000)))
                 return "FAIL", ms, "FAIL (Codex JWT expired; Fix: run 'codex login')"
-            target_url = _build_responses_url(
-                cfg.refiner.base_url, default_base_url=CODEX_SUBSCRIPTION_BASE_URL
-            )
+            target_url = ref._to_auth_target(c_item).url
             _, origin = _validate_request_url(target_url)
             scheme, host, port, _, _ = origin
             assert port is not None

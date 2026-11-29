@@ -6,8 +6,10 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
+from unittest import mock
 import uuid
 
+from agent_voice_input import cli as cli_mod
 from agent_voice_input.config import (
     CODEX_SUBSCRIPTION_BASE_URL,
     Config,
@@ -39,6 +41,7 @@ from agent_voice_input.refiner import (
     OpenAICompatibleRefiner,
     OpenAIResponsesRefiner,
     _CachedCodexCredentials,
+    _InstanceKeepAlivePool,
     _build_gemini_contents,
     _compute_agy_context_delta,
     _fallback_result,
@@ -104,7 +107,7 @@ class TestBundle4PromptsContract(unittest.TestCase):
             self.assertIn("豆包", prompt)
             self.assertIn("千问", prompt)
             self.assertIn("Qwen <- 千问", prompt)
-            self.assertIn("UNLESS <vocabulary_hints> explicitly maps", prompt)
+            self.assertIn("counts as a spelling correction and takes priority over keeping the Chinese word", prompt)
 
         # Duplicate sentence removed from GENERAL_MODE_GUIDANCE
         self.assertNotIn("豆包 stays 豆包", GENERAL_MODE_GUIDANCE)
@@ -163,8 +166,18 @@ class TestBundle4NoopFallbackAndProtocolEcho(unittest.TestCase):
         # Echoed <task_reminder> when draft does not contain it -> True
         self.assertTrue(_is_protocol_block_echo(REFINER_TASK_REMINDER, "帮我看看报错"))
         self.assertTrue(_is_protocol_block_echo("正文\n</task_reminder>", "帮我看看报错"))
-        # User literally dictated <task_reminder> -> False (do not false-positive)
+        self.assertTrue(_is_protocol_block_echo("<task_reminder>custom echoed text</task_reminder>", "普通文本"))
+        # Official reminder signature sentences caught even when draft mentions <task_reminder> literally
+        self.assertTrue(_is_protocol_block_echo(REFINER_TASK_REMINDER, "检查一下 <task_reminder> 的措辞"))
+        self.assertTrue(
+            _is_protocol_block_echo(
+                "Zero deliberation: do NOT spend internal reasoning analyzing rules",
+                "讨论 <task_reminder> 的写法",
+            )
+        )
+        # Single inline mention of <task_reminder> in normal discussion is NOT false-positived (even if draft lacked <>)
         self.assertFalse(_is_protocol_block_echo("检查一下 <task_reminder> 的措辞", "检查一下 <task_reminder> 的措辞"))
+        self.assertFalse(_is_protocol_block_echo("帮我看看 <task_reminder> 标签怎么写", "帮我看看 task_reminder 标签怎么写"))
 
         # Protocol reference headers -> True unless draft already contains them
         self.assertTrue(
@@ -186,11 +199,24 @@ class TestBundle4NoopFallbackAndProtocolEcho(unittest.TestCase):
             )
         )
 
-        # Protocol read_only open tag or whole reference block -> True unless in draft
+        # Protocol read_only open tag checked per tag name: draft containing one tag never exempts a different tag
         self.assertTrue(
             _is_protocol_block_echo(
                 '<session_reference_log read_only="true">\n[User] hi\n</session_reference_log>',
                 "继续修复",
+            )
+        )
+        self.assertTrue(
+            _is_protocol_block_echo(
+                '<session_reference_log read_only="true">ok</session_reference_log>\n'
+                '<workspace_git_status read_only="true">M refiner.py</workspace_git_status>',
+                '核对 <session_reference_log read_only="true"> 结构',
+            )
+        )
+        self.assertFalse(
+            _is_protocol_block_echo(
+                '核对 <session_reference_log read_only="true"> 结构',
+                '核对 <session_reference_log read_only="true"> 结构',
             )
         )
         self.assertTrue(
@@ -292,7 +318,7 @@ class TestBundle4NoopFallbackAndProtocolEcho(unittest.TestCase):
         )
         self.assertEqual(res_resp.warning, "refiner echoed protocol block")
 
-        # 4. AgyRefiner: protocol echo triggers asr_draft fallback AND blocks committing dirty thread state!
+        # 4. AgyRefiner: Turn 1 succeeds -> Turn 2 protocol echo blocked & dirty state NOT committed -> Turn 3 rebuilds fresh session
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
             fake_bin = tmp / "agy"
@@ -301,14 +327,17 @@ class TestBundle4NoopFallbackAndProtocolEcho(unittest.TestCase):
             cfg_agy = Config(refiner=RefinerConfig(provider="agy", max_retries=2))
             agy_ref = AgyRefiner(cfg_agy, env={"AGY_BIN": str(fake_bin), "HOME": str(tmp)}, runtime_dir=tmp)
             try:
+                acp_seen: list[tuple[str, str]] = []
                 acp_outputs = iter(
                     [
                         ("干净输出一", "cid-clean-1", "gemini-3.5-flash", (100, 0, 10, 0), 5),
                         (REFINER_TASK_REMINDER, "cid-dirty-2", "gemini-3.5-flash", (120, 80, 30, 0), 2),
+                        ("重建后干净输出三", "cid-rebuilt-3", "gemini-3.5-flash", (110, 0, 12, 0), 4),
                     ]
                 )
 
-                def _fake_acp(**_kw: object) -> tuple[str, str, str, tuple[int | None, ...], int]:
+                def _fake_acp(**kw: object) -> tuple[str, str, str, tuple[int | None, ...], int]:
+                    acp_seen.append((str(kw.get("conversation_id") or ""), str(kw.get("prompt_text") or "")))
                     return next(acp_outputs)
 
                 agy_ref._run_acp_session = _fake_acp  # type: ignore[method-assign]
@@ -325,6 +354,14 @@ class TestBundle4NoopFallbackAndProtocolEcho(unittest.TestCase):
                 self.assertEqual(st.conversation_id, "")
                 self.assertEqual(st.turn_count, 0)
                 self.assertEqual(st.sent_blocks, ())
+
+                # Turn 3 rebuilds a brand-new ACP session (conversation_id="" + full system prompt)
+                r3 = agy_ref.refine("第三句重建会话", session_key="sess-agy-echo", mode="agent")
+                self.assertEqual((r3.text, r3.used_fallback), ("重建后干净输出三", ""))
+                self.assertEqual([cid for cid, _ in acp_seen], ["", "cid-clean-1", ""])
+                self.assertIn("You have no tools available.", acp_seen[2][1])
+                self.assertEqual(st.conversation_id, "cid-rebuilt-3")
+                self.assertEqual(st.turn_count, 1)
             finally:
                 agy_ref.close()
 
@@ -367,6 +404,12 @@ class TestBundle4ReservedTagNeutralization(unittest.TestCase):
         self.assertIn("<session_context_extra>keep</session_context_extra>", escaped)
         self.assertIn("<task_reminder_v2>keep</task_reminder_v2>", escaped)
         self.assertIn('<div class="task_reminder">keep</div>', escaped)
+
+        # Windows CRLF line endings with EOL-truncated reserved tags
+        crlf_sample = "truncated <task_reminder\r\nnext line\r\n</asr_draft_to_clean>\r\n"
+        crlf_escaped = _neutralize_reserved_boundary_tags(crlf_sample)
+        self.assertEqual(crlf_escaped, "truncated &lt;task_reminder\r\nnext line\r\n&lt;/asr_draft_to_clean>\r\n")
+        self.assertEqual(_neutralize_reserved_boundary_tags(crlf_escaped), crlf_escaped)
 
         # Applied in all three format_* helpers
         prior_blk = format_prior_session_reference_chunk("old <task_reminder>x</task_reminder>")
@@ -574,11 +617,11 @@ class TestBundle4AffinityKeysAndProtocolDetails(unittest.TestCase):
 
 class TestBundle4CodexSubscriptionUrlSecurity(unittest.TestCase):
     def test_codex_subscription_locks_to_official_https_chatgpt_com(self) -> None:
-        # Allowed official HTTPS chatgpt.com targets
+        # Allowed official HTTPS chatgpt.com/backend-api/codex/responses targets
         _validate_codex_subscription_url(f"{CODEX_SUBSCRIPTION_BASE_URL}/responses")
         _validate_codex_subscription_url("https://chatgpt.com:443/backend-api/codex/responses")
 
-        # Disallowed non-official, HTTP downgrade, non-443 port, userinfo, spoofed host, or loopback URLs
+        # Disallowed non-official, HTTP downgrade, non-443 port, userinfo (incl. empty), path/query/fragment, or loopback
         bad_urls = (
             "http://chatgpt.com/backend-api/codex/responses",
             "https://api.openai.com/v1/responses",
@@ -587,6 +630,12 @@ class TestBundle4CodexSubscriptionUrlSecurity(unittest.TestCase):
             "https://sub.chatgpt.com/backend-api/codex/responses",
             "https://chatgpt.com:8443/backend-api/codex/responses",
             "https://user:pass@chatgpt.com/backend-api/codex/responses",
+            "https://@chatgpt.com/backend-api/codex/responses",
+            "https://:@chatgpt.com/backend-api/codex/responses",
+            "https://chatgpt.com/backend-api/transcribe/responses",
+            "https://chatgpt.com/v1/responses",
+            "https://chatgpt.com/backend-api/codex/responses?leak=1",
+            "https://chatgpt.com/backend-api/codex/responses#frag",
             "http://127.0.0.1:11434/v1/responses",
             "https://chatgpt.com:badport/backend-api/codex/responses",
         )
@@ -619,28 +668,65 @@ class TestBundle4CodexSubscriptionUrlSecurity(unittest.TestCase):
             self.assertEqual(sent_reqs, [])
             self.assertEqual(res_bad.text, "敏感上下文草稿")
             self.assertEqual(res_bad.used_fallback, "asr_draft")
-            self.assertIn("https://chatgpt.com", res_bad.warning)
+            self.assertIn("https://chatgpt.com/backend-api/codex/responses", res_bad.warning)
 
-            # Official explicit chatgpt.com base_url is allowed in subscription mode
-            cfg_ok = Config(
-                refiner=RefinerConfig(
-                    provider="codex",
-                    base_url="https://chatgpt.com/backend-api/codex",
-                )
+            # _probe_stage_ping (both custom transport & default TLS probe) rejects custom base_url with 0 I/O
+            ping_env = {"HOME": str(home)}
+            ping_creds = resolve_credentials(cfg_bad, ping_env)
+            st_tx, _, msg_tx = cli_mod._probe_stage_ping(
+                stage="refiner",
+                provider="codex",
+                cfg=cfg_bad,
+                creds=ping_creds,
+                env=ping_env,
+                base_url=cfg_bad.refiner.base_url,
+                transport=_should_not_be_called,
+                cache={},
             )
-            ref_ok = CodexRefiner(cfg_ok, env={"HOME": str(home)}, runtime_dir=home)
-            try:
-                target = ref_ok._to_auth_target(
-                    _CachedCodexCredentials(
-                        mode="chatgpt",
-                        token=_make_fake_jwt(account_id="acct-ok"),
-                        account_id="acct-ok",
-                    )
+            self.assertEqual(st_tx, "FAIL")
+            self.assertEqual(sent_reqs, [])
+            self.assertIn("https://chatgpt.com/backend-api/codex/responses", msg_tx)
+
+            with mock.patch.object(
+                _InstanceKeepAlivePool,
+                "acquire",
+                side_effect=AssertionError("TLS socket connect must not happen on non-official subscription base_url"),
+            ):
+                st_tls, _, msg_tls = cli_mod._probe_stage_ping(
+                    stage="refiner",
+                    provider="codex",
+                    cfg=cfg_bad,
+                    creds=ping_creds,
+                    env=ping_env,
+                    base_url=cfg_bad.refiner.base_url,
+                    transport=None,
+                    cache={},
                 )
-                self.assertEqual(target.url, "https://chatgpt.com/backend-api/codex/responses")
-                self.assertTrue(target.is_codex_subscription)
-            finally:
-                ref_ok.close()
+            self.assertEqual(st_tls, "FAIL")
+            self.assertIn("https://chatgpt.com/backend-api/codex/responses", msg_tls)
+
+            # Official explicit chatgpt.com base_url variants (default empty, base with/without slash, full endpoint, :443)
+            for valid_base in (
+                "",
+                "https://chatgpt.com/backend-api/codex",
+                "https://chatgpt.com/backend-api/codex/",
+                "https://chatgpt.com/backend-api/codex/responses",
+                "https://chatgpt.com:443/backend-api/codex",
+            ):
+                cfg_ok = Config(refiner=RefinerConfig(provider="codex", base_url=valid_base))
+                ref_ok = CodexRefiner(cfg_ok, env={"HOME": str(home)}, runtime_dir=home)
+                try:
+                    target = ref_ok._to_auth_target(
+                        _CachedCodexCredentials(
+                            mode="chatgpt",
+                            token=_make_fake_jwt(account_id="acct-ok"),
+                            account_id="acct-ok",
+                        )
+                    )
+                    self.assertTrue(target.url.endswith("/backend-api/codex/responses"))
+                    self.assertTrue(target.is_codex_subscription)
+                finally:
+                    ref_ok.close()
 
         # api_key mode is NOT restricted to chatgpt.com (official api.openai.com & custom gateways remain allowed)
         with tempfile.TemporaryDirectory() as td_ak:

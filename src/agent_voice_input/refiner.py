@@ -271,13 +271,24 @@ def _clean_out(text: str, fallback: str = "", *, strip_vocab_echo: bool = True) 
     return cleaned or strip_lenticular_artifacts(fallback).strip()
 
 
-_TASK_REMINDER_TAG_RE = re.compile(r"</?task_reminder(?:\s[^>\n]*)?>", re.IGNORECASE)
+_TASK_REMINDER_PHRASE_MARKERS: tuple[str, ...] = (
+    "edit only the dictated draft inside",
+    "zero deliberation: do not spend internal reasoning",
+)
+_TASK_REMINDER_PAIR_RE = re.compile(
+    r"<task_reminder(?:\s[^>\n]*)?>.*?</task_reminder>",
+    re.IGNORECASE | re.DOTALL,
+)
+_TASK_REMINDER_CLOSE_LINE_OR_TAIL_RE = re.compile(
+    r"(?:^[ \t]*</task_reminder>[ \t\r]*$|</task_reminder>\s*$)",
+    re.IGNORECASE | re.MULTILINE,
+)
 _PROTOCOL_HEADER_MARKERS: tuple[str, ...] = (
     "[read-only background log",
     "[read-only prior session reference",
 )
 _PROTOCOL_BLOCK_OPEN_RE = re.compile(
-    r"<(?:session_reference_log|prior_session_reference|workspace_git_status)"
+    r"<(session_reference_log|prior_session_reference|workspace_git_status)"
     r"\b[^>\n]*\bread_only\s*=\s*['\"]true['\"][^>\n]*>",
     re.IGNORECASE,
 )
@@ -294,13 +305,20 @@ def _is_protocol_block_echo(out_txt: str, clean_draft: str) -> bool:
         return False
     out_low = out_txt.lower()
     draft_low = clean_draft.lower()
-    if _TASK_REMINDER_TAG_RE.search(out_txt) and not _TASK_REMINDER_TAG_RE.search(clean_draft):
+    for phrase in _TASK_REMINDER_PHRASE_MARKERS:
+        if phrase in out_low and phrase not in draft_low:
+            return True
+    if _TASK_REMINDER_PAIR_RE.search(out_txt) and not _TASK_REMINDER_PAIR_RE.search(clean_draft):
+        return True
+    if _TASK_REMINDER_CLOSE_LINE_OR_TAIL_RE.search(out_txt) and "</task_reminder>" not in draft_low:
         return True
     for marker in _PROTOCOL_HEADER_MARKERS:
         if marker in out_low and marker not in draft_low:
             return True
-    if _PROTOCOL_BLOCK_OPEN_RE.search(out_txt) and not _PROTOCOL_BLOCK_OPEN_RE.search(clean_draft):
-        return True
+    draft_ro_tags = {m.group(1).lower() for m in _PROTOCOL_BLOCK_OPEN_RE.finditer(clean_draft)}
+    for m in _PROTOCOL_BLOCK_OPEN_RE.finditer(out_txt):
+        if m.group(1).lower() not in draft_ro_tags:
+            return True
     if (m := _PROTOCOL_WHOLE_BLOCK_RE.match(out_txt)) and f"<{m.group(1).lower()}" not in draft_low:
         return True
     return False
@@ -413,7 +431,7 @@ _RESERVED_BOUNDARY_TAGS: tuple[str, ...] = (
     "session_context",
 )
 _RESERVED_BOUNDARY_TAG_RE = re.compile(
-    r"<(?=/?" + "(?:" + "|".join(_RESERVED_BOUNDARY_TAGS) + r")(?:[ \t/>]|$))",
+    r"<(?=/?" + "(?:" + "|".join(_RESERVED_BOUNDARY_TAGS) + r")(?:[ \t\r/>]|$))",
     re.IGNORECASE | re.MULTILINE,
 )
 
@@ -640,6 +658,9 @@ def _build_responses_url(base_url: str, *, default_base_url: str, provider_name:
     return base if base.endswith("/responses") else f"{base}/responses"
 
 
+_CODEX_SUBSCRIPTION_PATH = "/backend-api/codex/responses"
+
+
 def _validate_codex_subscription_url(url: str) -> None:
     """Lock Codex ChatGPT subscription bearer tokens & account IDs to official ``https://chatgpt.com``."""
     parsed = urllib.parse.urlsplit(url)
@@ -649,12 +670,22 @@ def _validate_codex_subscription_url(url: str) -> None:
         port = parsed.port
     except ValueError as exc:
         raise ConfigError(
-            "Codex ChatGPT subscription auth only permits official https://chatgpt.com endpoints "
+            "Codex ChatGPT subscription auth only permits official "
+            "https://chatgpt.com/backend-api/codex/responses "
             "(clear refiner.base_url or switch to API key auth)"
         ) from exc
-    if scheme != "https" or host != "chatgpt.com" or port not in (None, 443) or parsed.username or parsed.password:
+    if (
+        scheme != "https"
+        or host != "chatgpt.com"
+        or port not in (None, 443)
+        or "@" in parsed.netloc
+        or parsed.path != _CODEX_SUBSCRIPTION_PATH
+        or parsed.query
+        or parsed.fragment
+    ):
         raise ConfigError(
-            "Codex ChatGPT subscription auth only permits official https://chatgpt.com endpoints "
+            "Codex ChatGPT subscription auth only permits official "
+            "https://chatgpt.com/backend-api/codex/responses "
             "(clear refiner.base_url or switch to API key auth)"
         )
 

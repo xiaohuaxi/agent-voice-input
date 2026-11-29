@@ -54,8 +54,8 @@ DICTATION_GOAL_AND_RULES = (
     "Never invent headings, bolding, or bullet lists unprompted.\n"
     "6. Language purity: keep the exact language(s) and code-switching used by the speaker—never translate. "
     "Keep correctly recognized Chinese proper nouns in Chinese (e.g., 豆包, 千问) even if an English name "
-    "appears in reference blocks, UNLESS <vocabulary_hints> explicitly maps that Chinese term as a spoken "
-    "alias (e.g., Qwen <- 千问).\n"
+    "appears in reference blocks; however, an explicit spoken-alias mapping in <vocabulary_hints> "
+    "(e.g., Qwen <- 千问) counts as a spelling correction and takes priority over keeping the Chinese word.\n"
     "Priority when rules pull apart: drop explicitly self-cancelled claims (rule 3) and keep every "
     "non-cancelled substantive point (rule 4) > delete empty fillers (rule 2) > polish fluency.\n"
 )
