@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **Interactive hotwords CLI (`hotwords add/remove/check`)**: Enhanced `hotwords add` (supporting `--pin` / `--unpin`, repeatable `--alias` / `-a`, and atomic in-place updates), added `hotwords remove` (for removing entries or individual mishearing aliases), and added `hotwords check` (validating format, conflicts, duplicate/ambiguous aliases, and Stage 1 / Stage 2 budget coverage, with `--json` output).
+- **DashScope recitation rescue & steady-noise audio gate**: Added automatic verbatim-recitation detection and clean no-context retry rescue for DashScope `qwen3-asr-flash` (with `recitation_rescued` surfaced in diagnostics and `diagnose`), plus a pre-ASR steady-noise gate in `audio_proc` to reject stationary non-speech noise (e.g. fans/hiss) while preserving normal dictation and `recorder_lost` partial audio.
+- **Unified OOBE readiness, HUD error reasons & macOS SSH guard**: Added unified `status`/`start`/`doctor` readiness and config-drift (`config_sig`) detection, concise bilingual HUD failure reasons (`hud.py`), interactive `once` confirmation prompts, and a macOS SSH session guard warning before starting a daemon that would receive silent audio frames under `sshd`.
+
+### Changed
+- **Expanded Stage 2 & single-hop `<vocabulary_hints>` cap (`200` → `350` items)**: Raised the Stage 2 refiner and single-hop `<vocabulary_hints>` Block 0 capacity from `200` to `350` entries (keeping the `3,000`-char budget) with priority-tier selection (`!pinned` → aliased → plain).
+- **Hardened refiner prompts, tag escaping & multi-API cache routing**: Tightened Stage 2 prompts (preserving rhetorical/polar questions, Chinese/English terminology fidelity, inline backticks, and Rule 6 alias priority), escaped CRLF/tag boundaries and filtered protocol echo leakage, and refined Anthropic/OpenRouter/OpenAI/Gemini prompt-cache breakpoint routing.
+
+### Fixed
+- **Single-hop truncation guard & Codex subscription URL lock**: Detected truncated single-hop outputs (`MAX_TOKENS` / `length` finish reasons) on Gemini and OpenAI-compatible audio endpoints instead of silently accepting clipped text, and locked Codex subscription requests (and `doctor --ping`) strictly to official `chatgpt.com` endpoints.
+- **Onboarding CLI & installer edge cases**: Fixed `--config` / `--file` handling, `.env` UTF-8 reading, Linux/unresponsive bypass paths, and POSIX `PATH` quoting in `install.sh`.
+
 ## [0.18.3] - 2026-11-28
 
 > Note: Tag `v0.18.2` was not publicly released and is superseded by `v0.18.3`.

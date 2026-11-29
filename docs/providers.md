@@ -62,6 +62,8 @@ Configuration priority: `CLI flags > ~/.agent-voice-input/config.toml > built-in
 - **`asr.provider = "auto"`** (default): picks the first configured credential in order `dashscope -> doubao -> deepseek -> openai -> gemini -> groq -> openrouter -> siliconflow`.
 - **`refiner.provider = "auto"`** (default): puts local `codex` CLI first **only** when authenticated in `chatgpt` subscription login mode (never enables Fast mode); next picks configured API keys in order `openrouter -> deepseek -> dashscope -> gemini -> volcengine -> openai -> groq -> siliconflow`; then falls back to `codex` in `keyring` / `api_key` mode; otherwise degrades cleanly to `"off"`. Set `refiner.provider = "codex"` explicitly if you always want Codex regardless of other configured keys. (`agy` is explicit opt-in only via `refiner.provider = "agy"`.)
 
+> **Codex subscription note**: When `refiner.provider = "auto"` detects an active local Codex CLI login, it reuses your Codex subscription quota for plain-text refinement at no extra API cost. Subscription requests are only sent to the official `chatgpt.com` endpoint; if the login expires or upstream behavior changes, dictation falls back to pasting the raw ASR draft rather than silently switching to a paid API key.
+
 ---
 
 ## Common `config.toml` Recipes
