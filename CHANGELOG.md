@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.19.0] - 2026-11-29
+
 ### Added
 - **Interactive hotwords CLI (`hotwords add/remove/check`)**: Enhanced `hotwords add` (supporting `--pin` / `--unpin`, repeatable `--alias` / `-a`, and atomic in-place updates), added `hotwords remove` (for removing entries or individual mishearing aliases), and added `hotwords check` (validating format, conflicts, duplicate/ambiguous aliases, and Stage 1 / Stage 2 budget coverage, with `--json` output).
 - **DashScope recitation rescue & steady-noise audio gate**: Added automatic verbatim-recitation detection and clean no-context retry rescue for DashScope `qwen3-asr-flash` (with `recitation_rescued` surfaced in diagnostics and `diagnose`), plus a pre-ASR steady-noise gate in `audio_proc` to reject stationary non-speech noise (e.g. fans/hiss) while preserving normal dictation and `recorder_lost` partial audio.
