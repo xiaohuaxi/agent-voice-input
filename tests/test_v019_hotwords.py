@@ -35,7 +35,7 @@ from agent_voice_input.hotwords import (
     remove_hotwords,
     validate_hotwords_raw_text,
 )
-from agent_voice_input.prompts import GENERAL_MODE_GUIDANCE
+from agent_voice_input.prompts import DICTATION_GOAL_AND_RULES, REFINER_GENERAL_SYSTEM_PROMPT
 
 
 def _run_cli(argv: list[str], env: dict[str, str]) -> tuple[int, str, str]:
@@ -80,7 +80,9 @@ class TestHotwords350BudgetAndPreambleV019(unittest.TestCase):
         self.assertIn("unless explicitly listed under 'ASR has misheard as:'", STAGE2_VOCABULARY_HINTS_PREAMBLE)
         self.assertNotIn("<", STAGE2_VOCABULARY_HINTS_PREAMBLE)
         self.assertNotIn(">", STAGE2_VOCABULARY_HINTS_PREAMBLE)
-        self.assertIn("豆包 stays 豆包", GENERAL_MODE_GUIDANCE)
+        self.assertIn("Keep correctly recognized Chinese proper nouns in Chinese (e.g., 豆包, 千问)", DICTATION_GOAL_AND_RULES)
+        self.assertIn("explicit spoken-alias mapping in <vocabulary_hints>", DICTATION_GOAL_AND_RULES)
+        self.assertIn("takes priority over keeping the Chinese word", REFINER_GENERAL_SYSTEM_PROMPT)
         rendered = format_stage2_vocabulary_hints([HotwordEntry("Doubao", ("豆包误听",))])
         self.assertIn("unless explicitly listed under 'ASR has misheard as:'", rendered)
 
