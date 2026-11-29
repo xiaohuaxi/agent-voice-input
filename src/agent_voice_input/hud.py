@@ -248,9 +248,18 @@ def format_copied_hud_text(reason: str = "", lang: str = "en") -> str:
 _MISSING_KEY_RE = re.compile(
     r"\bmissing\b[^\n]{0,40}\bapi key\b|\bapi_key_env\b[^\n]{0,60}\bnot set\b"
 )
-_HTTP_AUTH_CODE_RE = re.compile(r"(?<!\d)(?:401|403)(?!\.\d|\s*(?:ms|s|sec|b|kb|mb)\b|\d)")
-_HTTP_QUOTA_CODE_RE = re.compile(r"(?<!\d)(?:402|429)(?!\.\d|\s*(?:ms|s|sec|b|kb|mb)\b|\d)")
-_HTTP_NOT_FOUND_CODE_RE = re.compile(r"(?<!\d)404(?!\.\d|\s*(?:ms|s|sec|b|kb|mb)\b|\d)")
+_HTTP_AUTH_CODE_RE = re.compile(
+    r"(?<!\d)(?:401|403)(?!\.\d|\s*(?:ms|s|secs?|seconds?|b|bytes?|kb|mb)\b|\d)"
+)
+_HTTP_QUOTA_CODE_RE = re.compile(
+    r"(?<!\d)(?:402|429)(?!\.\d|\s*(?:ms|s|secs?|seconds?|b|bytes?|kb|mb)\b|\d)"
+)
+_HTTP_NOT_FOUND_CODE_RE = re.compile(
+    r"(?<!\d)404(?!\.\d|\s*(?:ms|s|secs?|seconds?|b|bytes?|kb|mb)\b|\d)"
+)
+_DEADLINE_EXCEEDED_RE = re.compile(
+    r"\bexceeded\b[^\n]{0,30}\bdeadline\b|\bdeadline\b[^\n]{0,20}\bexceeded\b"
+)
 
 _REFINER_FALLBACK_COPY: dict[str, tuple[str, str]] = {
     "auth": ("精修鉴权失败", "refiner auth error"),
@@ -315,7 +324,7 @@ def _classify_upstream_error(text: str) -> str:
         )
     ):
         return "model"
-    if any(
+    if _DEADLINE_EXCEEDED_RE.search(low) or any(
         tok in low
         for tok in (
             "timeout",

@@ -504,6 +504,145 @@ class Roi1ConfigSigAndReadinessTests(unittest.TestCase):
             self.assertEqual(events[:2], ["sig", "load"])
             self.assertEqual(len(str(captured_kw.get("config_sig") or "")), 16)
 
+    def test_init_non_utf8_dotenv_points_to_dotenv_not_config_toml(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td) / "home"
+            app_dir = home / ".agent-voice-input"
+            app_dir.mkdir(parents=True)
+            env_file = app_dir / ".env"
+            env_file.write_bytes(b"\xff\xfeBAD_ENCODING=1\n")
+            out_buf, err_buf = io.StringIO(), io.StringIO()
+            with (
+                mock.patch.dict(os.environ, {"HOME": str(home), "PATH": ""}, clear=True),
+                mock.patch("sys.stdout", out_buf),
+                mock.patch("sys.stderr", err_buf),
+            ):
+                rc = cli_mod.main(["init"])
+            self.assertEqual(rc, 1)
+            err_txt = err_buf.getvalue()
+            self.assertIn(str(env_file), err_txt)
+            self.assertIn("UTF-8", err_txt)
+            self.assertNotIn("config.toml", err_txt)
+
+    def test_explicit_config_flag_preserved_in_doctor_and_idempotent_start_commands(self) -> None:
+        import shlex
+
+        parser = cli_mod._build_parser()
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            home = root / "home"
+            rt = root / "rt"
+            cfg_dir = root / "my cfg dir"
+            home.mkdir()
+            rt.mkdir()
+            cfg_dir.mkdir()
+            custom_cfg = cfg_dir / "custom.toml"
+            custom_cfg.write_text('[asr]\nprovider = "dashscope"\n[refiner]\nprovider = "deepseek"\n', encoding="utf-8")
+            env = {
+                "HOME": str(home),
+                "PATH": "",
+                "AGENT_VOICE_INPUT_RUNTIME_DIR": str(rt),
+                "DASHSCOPE_API_KEY": "sk-unit-dummy-000010",
+                "DEEPSEEK_API_KEY": "sk-unit-dummy-000011",
+            }
+            cfg = Config(
+                asr=AsrConfig(provider="dashscope"),
+                refiner=RefinerConfig(provider="deepseek"),
+                config_path=str(custom_cfg),
+            )
+            quoted_cfg = f"--config {shlex.quote(str(custom_cfg.resolve()))}"
+
+            # 1. Idempotent start with explicit --config preserves --config in Next restart command
+            stale_status = {
+                "ok": True,
+                "pid": 2222,
+                "state": "idle",
+                "version": cli_mod.__version__,
+                "config_sig": "0000000000000000",
+                "config_path": "/tmp/other/config.toml",
+            }
+            out_st = io.StringIO()
+            with (
+                mock.patch.object(cli_mod.sys, "platform", "linux"),
+                mock.patch("agent_voice_input.control_ipc.probe_daemon_status", return_value=stale_status),
+                mock.patch("sys.stdout", out_st),
+            ):
+                rc_st = cli_mod._cmd_start(
+                    parser.parse_args(["start", "--config", str(custom_cfg)]),
+                    env,
+                    cfg=cfg,
+                )
+            self.assertEqual(rc_st, 0)
+            self.assertIn(f"agent-voice-input restart {quoted_cfg}", out_st.getvalue())
+
+            # 2. Doctor with explicit --config preserves --config in restart, start, and --refiner off suggestions
+            wsl_ok = {
+                "powershell_ok": True,
+                "ps_version": "5.1",
+                "wasapi_ok": True,
+                "pulse_rdp_ok": True,
+                "winmm_devs": 1,
+                "fg_process": "WindowsTerminal",
+                "fg_title": "codex",
+            }
+            out_doc_drift = io.StringIO()
+            with (
+                mock.patch.object(cli_mod.sys, "platform", "linux"),
+                mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=True),
+                mock.patch("agent_voice_input.platform_wsl.probe_wsl_host", return_value=wsl_ok),
+                mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
+                mock.patch("agent_voice_input.control_ipc.probe_daemon_status", return_value=stale_status),
+                mock.patch("sys.stdout", out_doc_drift),
+            ):
+                self.assertEqual(
+                    cli_mod._cmd_doctor(cfg, env, config_arg=str(custom_cfg)),
+                    0,
+                )
+            self.assertIn(f"agent-voice-input restart {quoted_cfg}", out_doc_drift.getvalue())
+
+            def _tx_to(req: HttpRequest) -> HttpResponse:
+                if "deepseek" in req.url:
+                    raise TimeoutError("request timed out")
+                return HttpResponse(200, {}, b'{"data":[{"id":"qwen3-asr-flash"}]}')
+
+            out_doc_to = io.StringIO()
+            with (
+                mock.patch.object(cli_mod.sys, "platform", "linux"),
+                mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=True),
+                mock.patch("agent_voice_input.platform_wsl.probe_wsl_host", return_value=wsl_ok),
+                mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
+                mock.patch("agent_voice_input.control_ipc.probe_daemon_status", return_value={"ok": False, "state": "stopped"}),
+                mock.patch("sys.stdout", out_doc_to),
+            ):
+                self.assertEqual(
+                    cli_mod._cmd_doctor(cfg, env, ping=True, transport=_tx_to, config_arg=str(custom_cfg)),
+                    1,
+                )
+            self.assertIn(
+                f"agent-voice-input once {quoted_cfg} --duration 4 --dry-run --refiner off",
+                out_doc_to.getvalue(),
+            )
+
+            def _tx_auth(req: HttpRequest) -> HttpResponse:
+                if "deepseek" in req.url:
+                    return HttpResponse(401, {}, b'{"error":"invalid_api_key"}')
+                return HttpResponse(200, {}, b'{"data":[{"id":"qwen3-asr-flash"}]}')
+
+            out_doc_auth = io.StringIO()
+            with (
+                mock.patch.object(cli_mod.sys, "platform", "linux"),
+                mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=True),
+                mock.patch("agent_voice_input.platform_wsl.probe_wsl_host", return_value=wsl_ok),
+                mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
+                mock.patch("agent_voice_input.control_ipc.probe_daemon_status", return_value={"ok": False, "state": "stopped"}),
+                mock.patch("sys.stdout", out_doc_auth),
+            ):
+                self.assertEqual(
+                    cli_mod._cmd_doctor(cfg, env, ping=True, transport=_tx_auth, config_arg=str(custom_cfg)),
+                    1,
+                )
+            self.assertIn(f"agent-voice-input start {quoted_cfg}", out_doc_auth.getvalue())
+
 
 class Roi2HudClassificationAndRetryTests(unittest.TestCase):
     def test_classify_upstream_error_priority_and_duration_false_positive_guard(self) -> None:
@@ -519,6 +658,12 @@ class Roi2HudClassificationAndRetryTests(unittest.TestCase):
         self.assertEqual(_classify_upstream_error("network unreachable after 401 s"), "timeout")
         self.assertEqual(_classify_upstream_error("timed out after 404.5ms"), "timeout")
         self.assertEqual(_classify_upstream_error("payload 429kb failed"), "unknown")
+        self.assertEqual(_classify_upstream_error("HTTP 200, 403 bytes"), "unknown")
+        self.assertEqual(_classify_upstream_error("HTTP 200, 403 byte"), "unknown")
+        self.assertEqual(_classify_upstream_error("slow after 403 secs"), "unknown")
+        self.assertEqual(_classify_upstream_error("slow after 403 seconds"), "unknown")
+        self.assertEqual(_classify_upstream_error("Codex ping exceeded 5.0s deadline"), "timeout")
+        self.assertEqual(_classify_upstream_error("deadline exceeded"), "timeout")
 
         # True HTTP status codes still classify accurately
         self.assertEqual(_classify_upstream_error("HTTP 401 Unauthorized"), "auth")
@@ -666,6 +811,15 @@ class Roi2HudClassificationAndRetryTests(unittest.TestCase):
         self.assertIn("foreground window", help_txt)
         self.assertIn("--dry-run", help_txt)
 
+        # Bilingual README retry lines avoid '|' pipe ambiguity
+        for fname in ("README.md", "README.zh-CN.md"):
+            lines = (_REPO_ROOT / fname).read_text(encoding="utf-8").splitlines()
+            retry_lines = [ln for ln in lines if ln.startswith("agent-voice-input retry")]
+            self.assertEqual(len(retry_lines), 1, fname)
+            self.assertNotIn(" | ", retry_lines[0], fname)
+            self.assertIn("retry --list", retry_lines[0], fname)
+            self.assertIn("retry 1 --dry-run", retry_lines[0], fname)
+
 
 class Roi3OncePreflightAndPromptsTests(unittest.TestCase):
     def test_live_once_rejects_missing_or_placeholder_key_before_create_platform(self) -> None:
@@ -712,6 +866,25 @@ class Roi3OncePreflightAndPromptsTests(unittest.TestCase):
                 )
             self.assertEqual(rc2, 1)
             self.assertIn("template placeholder", err2.getvalue())
+
+            # Explicit empty --file "" or whitespace is rejected immediately without opening mic
+            for empty_wav in ("", "   "):
+                err_empty = io.StringIO()
+                with (
+                    mock.patch("agent_voice_input.daemon.create_platform", side_effect=AssertionError("must not open mic")),
+                    mock.patch("sys.stderr", err_empty),
+                ):
+                    rc_emp = cli_mod._run_wav_or_live(
+                        wav_file=empty_wav,
+                        audio_source="file",
+                        duration=1.0,
+                        dry_run=True,
+                        title=None,
+                        cfg=Config(refiner=RefinerConfig(provider="off")),
+                        env={**base_env, "DASHSCOPE_API_KEY": "sk-unit-dummy-000012"},
+                    )
+                self.assertEqual(rc_emp, 1)
+                self.assertIn("cannot be empty", err_empty.getvalue())
 
     def test_live_once_emits_three_stage_stderr_prompts_without_polluting_stdout(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -961,7 +1134,17 @@ class Roi6RefinerOnlyBypassAndRoi7IdeTerminalTests(unittest.TestCase):
                 refiner=RefinerConfig(provider="deepseek"),
             )
 
-            # 1. ASR ping OK, Refiner ping 401 -> RC=1 + auto-fallback start hint
+            wsl_ok = {
+                "powershell_ok": True,
+                "ps_version": "5.1",
+                "wasapi_ok": True,
+                "pulse_rdp_ok": True,
+                "winmm_devs": 1,
+                "fg_process": "WindowsTerminal",
+                "fg_title": "codex",
+            }
+
+            # 1. Desktop (WSL2): ASR ping OK, Refiner ping 401 -> RC=1 + auto-fallback start hint
             def _tx_auth(req: HttpRequest) -> HttpResponse:
                 if "deepseek" in req.url:
                     return HttpResponse(401, {}, b'{"error":"invalid_api_key"}')
@@ -970,7 +1153,8 @@ class Roi6RefinerOnlyBypassAndRoi7IdeTerminalTests(unittest.TestCase):
             out_auth = io.StringIO()
             with (
                 mock.patch.object(cli_mod.sys, "platform", "linux"),
-                mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=False),
+                mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=True),
+                mock.patch("agent_voice_input.platform_wsl.probe_wsl_host", return_value=wsl_ok),
                 mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
                 mock.patch("agent_voice_input.control_ipc.probe_daemon_status", return_value={"ok": False, "state": "stopped"}),
                 mock.patch("sys.stdout", out_auth),
@@ -980,29 +1164,66 @@ class Roi6RefinerOnlyBypassAndRoi7IdeTerminalTests(unittest.TestCase):
             self.assertIn("run 'agent-voice-input start' now", out_auth.getvalue())
             self.assertIn("raw transcript", out_auth.getvalue())
 
-            # 2. ASR ping OK, Refiner ping timeout -> RC=1 + --refiner off hint
+            # 2. Desktop (WSL2): ASR ping OK, Refiner ping timeout (and 'exceeded ... deadline') -> RC=1 + --refiner off hint
             def _tx_to(req: HttpRequest) -> HttpResponse:
                 if "deepseek" in req.url:
-                    raise TimeoutError("request timed out")
+                    raise TimeoutError("Codex ping exceeded 5.0s deadline")
                 return HttpResponse(200, {}, b'{"data":[{"id":"qwen3-asr-flash"}]}')
 
             out_to = io.StringIO()
             with (
                 mock.patch.object(cli_mod.sys, "platform", "linux"),
-                mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=False),
+                mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=True),
+                mock.patch("agent_voice_input.platform_wsl.probe_wsl_host", return_value=wsl_ok),
                 mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
                 mock.patch("agent_voice_input.control_ipc.probe_daemon_status", return_value={"ok": False, "state": "stopped"}),
                 mock.patch("sys.stdout", out_to),
             ):
                 rc_to = cli_mod._cmd_doctor(cfg, env, ping=True, transport=_tx_to)
             self.assertEqual(rc_to, 1)
-            self.assertIn("--refiner off", out_to.getvalue())
+            self.assertIn("once --duration 4 --dry-run --refiner off", out_to.getvalue())
+
+            # 2b. Native Linux: refiner-only fail recommends once --file <wav>, NEVER start or live --duration
+            out_linux = io.StringIO()
+            with (
+                mock.patch.object(cli_mod.sys, "platform", "linux"),
+                mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=False),
+                mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
+                mock.patch("agent_voice_input.control_ipc.probe_daemon_status", return_value={"ok": False, "state": "stopped"}),
+                mock.patch("sys.stdout", out_linux),
+            ):
+                rc_linux = cli_mod._cmd_doctor(cfg, env, ping=True, transport=_tx_auth)
+            self.assertEqual(rc_linux, 1)
+            next_linux = [ln for ln in out_linux.getvalue().splitlines() if ln.startswith("Next:")][-1]
+            self.assertIn("once --file <wav> --dry-run --refiner off", next_linux)
+            self.assertNotIn("agent-voice-input start", next_linux)
+            self.assertNotIn("--duration 4", next_linux)
+
+            # 2c. Unresponsive daemon + refiner-only fail keeps diagnose/restart guidance, never bare start
+            out_unresp = io.StringIO()
+            with (
+                mock.patch.object(cli_mod.sys, "platform", "linux"),
+                mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=True),
+                mock.patch("agent_voice_input.platform_wsl.probe_wsl_host", return_value=wsl_ok),
+                mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
+                mock.patch(
+                    "agent_voice_input.control_ipc.probe_daemon_status",
+                    return_value={"ok": False, "state": "unresponsive", "pid": 9999, "error": "timed out"},
+                ),
+                mock.patch("sys.stdout", out_unresp),
+            ):
+                rc_unresp = cli_mod._cmd_doctor(cfg, env, ping=True, transport=_tx_auth)
+            self.assertEqual(rc_unresp, 1)
+            self.assertIn("daemon is unresponsive", out_unresp.getvalue())
+            self.assertIn("agent-voice-input restart", out_unresp.getvalue())
+            self.assertNotIn("run 'agent-voice-input start' now", out_unresp.getvalue())
 
             # 3. Host failure (ffmpeg missing) + refiner failure -> MUST NOT emit refiner-only bypass
             out_host = io.StringIO()
             with (
                 mock.patch.object(cli_mod.sys, "platform", "linux"),
-                mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=False),
+                mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=True),
+                mock.patch("agent_voice_input.platform_wsl.probe_wsl_host", return_value=wsl_ok),
                 mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", side_effect=AudioError("ffmpeg binary not found")),
                 mock.patch("agent_voice_input.control_ipc.probe_daemon_status", return_value={"ok": False, "state": "stopped"}),
                 mock.patch("sys.stdout", out_host),
@@ -1024,7 +1245,8 @@ class Roi6RefinerOnlyBypassAndRoi7IdeTerminalTests(unittest.TestCase):
             out_drift = io.StringIO()
             with (
                 mock.patch.object(cli_mod.sys, "platform", "linux"),
-                mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=False),
+                mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=True),
+                mock.patch("agent_voice_input.platform_wsl.probe_wsl_host", return_value=wsl_ok),
                 mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
                 mock.patch("agent_voice_input.control_ipc.probe_daemon_status", return_value=stale_daemon),
                 mock.patch("sys.stdout", out_drift),

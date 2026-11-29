@@ -112,7 +112,7 @@ agent-voice-input start | restart | stop                      # 启停或重启�
 agent-voice-input status [--history N] [--json]               # 运行状态、生效管线、归档与热词摘要
 agent-voice-input doctor [--ping] [--remote] [--json]         # 音频、原生桥接、凭据、钩子与端点探活
 agent-voice-input diagnose [--last N] [--json]                # 延迟 p50、缓存命中率与脱敏日志尾部
-agent-voice-input retry --list | retry 1 --dry-run            # 查看或无粘贴重跑暂存的失败录音
+agent-voice-input retry --list                                # 查看暂存录音（无粘贴安全重跑：retry 1 --dry-run）
 agent-voice-input hotwords list|add|remove|path               # 管理个人热词 personal.txt（! 置顶与 <- 空耳）
 agent-voice-input once --duration 4 --dry-run                 # 单次录音验证全管线（不上屏粘贴）
 agent-voice-input integrate [--status] [--dry-run] [--json]   # 按需安全接入多窗口 CLI 钩子

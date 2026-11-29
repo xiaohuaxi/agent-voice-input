@@ -899,14 +899,28 @@ def _cmd_init(
         except Exception:
             eff_env = dict(src_env)
         safe_err = redact_secrets(str(exc), eff_env)
-        print(_kv_line("Error", f"invalid config file ({toml_path}): {safe_err}"), file=sys.stderr)
-        print(
-            _kv_line(
-                "Next",
-                f"fix the syntax/value error in {toml_path}, then re-run 'agent-voice-input doctor'",
-            ),
-            file=sys.stderr,
-        )
+        src_kind = str(getattr(exc, "source_kind", "") or "").strip()
+        src_path_str = str(getattr(exc, "source_path", "") or "").strip()
+        if src_kind == "env_encoding" or str(exc).startswith("cannot decode env file "):
+            bad_env_lbl = src_path_str or str(env_path)
+            print(_kv_line("Error", f"invalid .env encoding ({bad_env_lbl}): {safe_err}"), file=sys.stderr)
+            print(
+                _kv_line(
+                    "Next",
+                    f"re-save {bad_env_lbl} as UTF-8, then re-run 'agent-voice-input doctor'",
+                ),
+                file=sys.stderr,
+            )
+        else:
+            bad_cfg_lbl = src_path_str or str(toml_path)
+            print(_kv_line("Error", f"invalid config file ({bad_cfg_lbl}): {safe_err}"), file=sys.stderr)
+            print(
+                _kv_line(
+                    "Next",
+                    f"fix the syntax/value error in {bad_cfg_lbl}, then re-run 'agent-voice-input doctor'",
+                ),
+                file=sys.stderr,
+            )
         return 1
 
     host_dep_missing = False
@@ -1847,6 +1861,7 @@ class _DoctorState:
     daemon_config_drift: bool = False
     daemon_config_drift_reason: str = ""
     daemon_error: str = ""
+    config_arg: str = ""
     failed_sections: set[str] = dataclasses.field(default_factory=set)
     match: Any = None
     remote_ssh_ok: bool | None = None
@@ -2716,11 +2731,30 @@ def _doctor_check_hotwords(st: _DoctorState) -> None:
         st.emit(f"[hotwords]  OK {hw_path}{sym_note} (not created yet; optional){s1_note}")
 
 
+def _format_cli_config_flag(
+    config_arg: str | Path | None,
+    env: Mapping[str, str] | None = None,
+) -> str:
+    """Format an explicit ``--config <quoted-abs-path>`` suffix for copyable CLI suggestions."""
+    raw = str(config_arg).strip() if config_arg is not None else ""
+    if not raw:
+        return ""
+    from .config import expand_user_path
+
+    p = expand_user_path(raw, env=env)
+    try:
+        abs_str = str(p.resolve())
+    except OSError:
+        abs_str = os.path.abspath(str(p))
+    return f" --config {shlex.quote(abs_str)}"
+
+
 def _doctor_check_daemon_and_session(st: _DoctorState) -> None:
     from .config import compute_config_signature, resolve_config_source_path
     from .control_ipc import describe_daemon_drift, probe_daemon_status
     from .session_ctx import SessionTracker
 
+    cfg_flag = _format_cli_config_flag(st.config_arg, st.env)
     dst = probe_daemon_status(st.rt_dir, timeout_sec=0.5)
     if dst.get("ok"):
         st.daemon_running = True
@@ -2749,11 +2783,11 @@ def _doctor_check_daemon_and_session(st: _DoctorState) -> None:
         mac_hint = " (from a local macOS GUI terminal)" if st.platform_kind == "darwin" else ""
         if st.daemon_code_drift:
             st.emit(
-                f"[daemon]    WARN {st.daemon_drift_reason}; run 'agent-voice-input restart'{mac_hint} to update"
+                f"[daemon]    WARN {st.daemon_drift_reason}; run 'agent-voice-input restart{cfg_flag}'{mac_hint} to update"
             )
         if st.daemon_config_drift:
             st.emit(
-                f"[daemon]    WARN {st.daemon_config_drift_reason}; run 'agent-voice-input restart'{mac_hint} to reload"
+                f"[daemon]    WARN {st.daemon_config_drift_reason}; run 'agent-voice-input restart{cfg_flag}'{mac_hint} to reload"
             )
     elif dst.get("state") == "unresponsive":
         st.daemon_running = False
@@ -2762,7 +2796,7 @@ def _doctor_check_daemon_and_session(st: _DoctorState) -> None:
         st.daemon_error = str(dst.get("error") or "control socket unresponsive")
         st.emit(
             f"[daemon]    WARN unresponsive (pid={st.daemon_pid or '-'}, {st.daemon_error}; "
-            "try 'agent-voice-input restart')"
+            f"try 'agent-voice-input restart{cfg_flag}')"
         )
     elif dst.get("state") == "error":
         st.daemon_running = False
@@ -2772,7 +2806,7 @@ def _doctor_check_daemon_and_session(st: _DoctorState) -> None:
         st.emit(f"[daemon]    FAIL {st.daemon_error}")
     else:
         st.daemon_state = "stopped"
-        st.emit("[daemon]    stopped (start via 'agent-voice-input start')")
+        st.emit(f"[daemon]    stopped (start via 'agent-voice-input start{cfg_flag}')")
 
     st.match = SessionTracker(env=st.env, runtime_dir=st.rt_dir, remote_cfg=st.cfg.remote).resolve_session(
         st.fg_title,
@@ -3145,14 +3179,20 @@ def _doctor_emit_json_report(st: _DoctorState, *, include_ping: bool) -> None:
 
 
 def _format_doctor_next_line(st: _DoctorState) -> str:
+    cfg_flag = _format_cli_config_flag(st.config_arg, st.env)
     mac_note = " (from a local macOS GUI terminal)" if st.platform_kind == "darwin" else ""
     if not st.ok_all:
         if st.daemon_running and st.daemon_config_drift:
             reason_txt = st.daemon_config_drift_reason
             suffix = f" ({reason_txt})" if reason_txt else ""
             return (
-                f"Next: run 'agent-voice-input restart'{mac_note} to apply config changes{suffix}, "
-                "fix the FAIL item(s) above (see Fix:), then re-run 'agent-voice-input doctor --ping'"
+                f"Next: run 'agent-voice-input restart{cfg_flag}'{mac_note} to apply config changes{suffix}, "
+                f"fix the FAIL item(s) above (see Fix:), then re-run 'agent-voice-input doctor{cfg_flag} --ping'"
+            )
+        if st.daemon_state == "unresponsive":
+            return (
+                f"Next: daemon is unresponsive; run 'agent-voice-input diagnose' or 'agent-voice-input restart{cfg_flag}', "
+                f"fix the FAIL item(s) above (see Fix:), then re-run 'agent-voice-input doctor{cfg_flag} --ping'"
             )
         if st.failed_sections == {"refiner"} and st.asr_ready and not (st.daemon_running and st.daemon_code_drift):
             from .hud import _classify_upstream_error
@@ -3162,23 +3202,29 @@ def _format_doctor_next_line(st: _DoctorState) -> str:
             if not ref_detail:
                 ref_info = st.pipeline.get("refiner") if isinstance(st.pipeline.get("refiner"), Mapping) else {}
                 ref_detail = str(ref_info.get("reason") or "")
+            if st.platform_kind == "linux":
+                return (
+                    "Next: fix the Stage 2 refiner FAIL above (see Fix:), or bypass Stage 2 now with "
+                    f"'agent-voice-input once{cfg_flag} --file <wav> --dry-run --refiner off' "
+                    '(or temporarily set refiner.provider = "off" in config.toml)'
+                )
             if _classify_upstream_error(ref_detail) == "timeout":
                 return (
                     "Next: fix the Stage 2 refiner FAIL above (see Fix:), or bypass timeout latency now with "
-                    "'agent-voice-input once --duration 4 --dry-run --refiner off' "
+                    f"'agent-voice-input once{cfg_flag} --duration 4 --dry-run --refiner off' "
                     '(or temporarily set refiner.provider = "off" in config.toml)'
                 )
             return (
-                "Next: fix the Stage 2 refiner FAIL above (see Fix:), or run 'agent-voice-input start' now "
+                f"Next: fix the Stage 2 refiner FAIL above (see Fix:), or run 'agent-voice-input start{cfg_flag}' now "
                 "(Stage 1 ASR is ready; failed refinement automatically falls back to delivering the raw transcript)"
             )
-        return "Next: fix the FAIL item(s) above (see Fix:), then re-run 'agent-voice-input doctor --ping'"
+        return f"Next: fix the FAIL item(s) above (see Fix:), then re-run 'agent-voice-input doctor{cfg_flag} --ping'"
     if st.daemon_running and (st.daemon_code_drift or st.daemon_config_drift):
         reasons = [r for r in (st.daemon_drift_reason, st.daemon_config_drift_reason) if r]
         suffix = f" ({'; '.join(reasons)})" if reasons else ""
-        return f"Next: run 'agent-voice-input restart'{mac_note} to apply changes{suffix}"
+        return f"Next: run 'agent-voice-input restart{cfg_flag}'{mac_note} to apply changes{suffix}"
     if st.daemon_state == "unresponsive":
-        return "Next: daemon is unresponsive; run 'agent-voice-input diagnose' or 'agent-voice-input restart'"
+        return f"Next: daemon is unresponsive; run 'agent-voice-input diagnose' or 'agent-voice-input restart{cfg_flag}'"
     if st.daemon_running:
         hk = (st.cfg.hotkey.key or "RControl").strip() or "RControl"
         verb = (
@@ -3187,7 +3233,7 @@ def _format_doctor_next_line(st: _DoctorState) -> str:
             else "tap"
         )
         return f"Next: Ready — daemon is running; {verb} {hk} to dictate"
-    return "Next: run 'agent-voice-input start' to start the background daemon"
+    return f"Next: run 'agent-voice-input start{cfg_flag}' to start the background daemon"
 
 
 def _cmd_doctor(
@@ -3198,6 +3244,7 @@ def _cmd_doctor(
     remote_ping: bool = False,
     as_json: bool = False,
     transport: HttpTransport | None = None,
+    config_arg: str | Path | None = None,
 ) -> int:
     from .config import (
         explain_pipeline_selection,
@@ -3217,6 +3264,7 @@ def _cmd_doctor(
         as_json=as_json,
         all_secrets=tuple(creds.all_secret_values()),
         pipeline=pipeline,
+        config_arg=str(config_arg).strip() if config_arg is not None else "",
         placeholder_hits=list(ph_state.hits),
         placeholder_keys=ph_state.keys,
         asr_placeholder_key=ph_state.asr_key,
@@ -3256,6 +3304,10 @@ def _run_wav_or_live(
     from .platform_common import ForegroundWindow
     from .platform_wsl import is_wsl
 
+    if wav_file is not None and not str(wav_file).strip():
+        print("error: --file path cannot be empty", file=sys.stderr)
+        return 1
+
     if wav_file is None:
         creds_pre = resolve_credentials(cfg, env)
         pipe_pre = explain_pipeline_selection(cfg, creds_pre, env)
@@ -3281,12 +3333,12 @@ def _run_wav_or_live(
     is_native_linux = sys.platform == "linux" and not is_wsl(env)
     plat = (
         None
-        if (wav_file and dry_run and (title is not None or is_native_linux))
+        if (wav_file is not None and dry_run and (title is not None or is_native_linux))
         else create_platform(cfg, env=env)
     )
     try:
         win = ForegroundWindow(0, "", title or "") if plat is None else plat.get_foreground_window()
-        if wav_file:
+        if wav_file is not None:
             raw_wav: bytes | str | Path = wav_file
             src = audio_source
         else:
@@ -3744,15 +3796,17 @@ def _cmd_start(
             print(_kv_line("Archive", format_archive_summary(running_arch)))
         elif cfg is not None:
             print(_kv_line("Archive", format_archive_summary(cfg.archive)))
+        cfg_flag = _format_cli_config_flag(getattr(args, "config", None), env)
         if has_config_drift and sys.platform == "darwin":
-            next_msg = "run 'agent-voice-input restart' (from a local macOS GUI terminal) to apply changes"
+            next_msg = f"run 'agent-voice-input restart{cfg_flag}' (from a local macOS GUI terminal) to apply changes"
         elif reasons:
-            next_msg = "run 'agent-voice-input restart' to apply changes"
+            next_msg = f"run 'agent-voice-input restart{cfg_flag}' to apply changes"
         else:
-            next_msg = "run 'agent-voice-input restart' to reload config"
+            next_msg = f"run 'agent-voice-input restart{cfg_flag}' to reload config"
         print(_kv_line("Next", next_msg))
         return 0
     if st.get("state") == "unresponsive":
+        cfg_flag = _format_cli_config_flag(getattr(args, "config", None), env)
         err_note = redact_secrets(
             str(st.get("error") or "control socket temporarily unresponsive"),
             env,
@@ -3760,7 +3814,7 @@ def _cmd_start(
         )
         print(_kv_line("Daemon", f"already running (pid={st.get('pid') or '-'}, unresponsive)"))
         print(_kv_line("Detail", err_note))
-        print(_kv_line("Next", "run 'agent-voice-input diagnose' or 'agent-voice-input restart'"))
+        print(_kv_line("Next", f"run 'agent-voice-input diagnose' or 'agent-voice-input restart{cfg_flag}'"))
         return 0
     if st.get("state") == "error":
         err_note = redact_secrets(
@@ -6212,6 +6266,7 @@ def main(argv: list[str] | None = None) -> int:
                 ping=bool(getattr(args, "ping", False)),
                 remote_ping=bool(getattr(args, "remote_ping", False)),
                 as_json=bool(getattr(args, "as_json", False)),
+                config_arg=getattr(args, "config", None),
             )
         if args.subcmd == "diagnose":
             from .diagnose import run_diagnose_command
