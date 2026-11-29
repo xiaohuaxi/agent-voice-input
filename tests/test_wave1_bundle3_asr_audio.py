@@ -34,6 +34,8 @@ from agent_voice_input.asr_providers import (  # noqa: E402
 from agent_voice_input.audio_proc import (  # noqa: E402
     AudioGateResult,
     TARGET_SAMPLE_RATE,
+    _SPLIT_FRAME_SAMPLES,
+    _compute_frame_db,
     list_failed_audios,
     pack_pcm16_mono_wav,
     process_wav,
@@ -415,6 +417,11 @@ class DashScopeRecitationRescueTests(unittest.TestCase):
             clock_fn=lambda: 10.0,
             cancel_token=tok,
         )
+        self.assertEqual(calls_c, 2)
+        self.assertEqual(res_c.text, "")
+        self.assertFalse(res_c.recitation_rescued)
+        self.assertEqual(res_c.retries, 0)
+
         # Cancel right before rescue starts (after first call finishes with recitation).
         pre_cancel_flag = [False]
         pre_calls = 0
@@ -566,14 +573,40 @@ class SteadyNoiseGateTests(unittest.TestCase):
         self.assertTrue(res_spike.passed)
         self.assertFalse(res_spike.steady_noise_gated)
 
-        # Steady noise with a brief 0.32s +7 dB burst right at the start (crest <= 9 dB, dr <= 6.5 dB, head <= 7.5 dB) passes via condition 3.
-        rng3 = random.Random(102)
-        burst_start = [rng3.randint(-1800, 1800) for _ in range(4 * TARGET_SAMPLE_RATE)]
-        for i in range(int(0.32 * TARGET_SAMPLE_RATE)):
-            burst_start[i] = rng3.randint(-4200, 4200)
-        res_bs = process_wav(pack_pcm16_mono_wav(burst_start), reject_steady_noise=True, silence_trim="off")
-        self.assertTrue(res_bs.passed)
-        self.assertFalse(res_bs.steady_noise_gated)
+        # Condition 3 sliding-window (15 frames = 0.30s > vp50 + 6.0 dB) exact boundary:
+        # 10s (500 frames) alternating +/-1000 base (ZCR=1.0, crest ~5.8 dB <= 9.0 dB, vp95-vp10 = 0 dB,
+        # peak-vp95 = +6.24 dB <= 7.5 dB) with localized +/-2050 (+6.24 dB) burst.
+        def _make_burst_boundary_wav(burst_start_frame: int, burst_frames: int) -> bytes:
+            total_frames = 500
+            base_frame = [1000, -1000] * (_SPLIT_FRAME_SAMPLES // 2)
+            burst_frame = [2050, -2050] * (_SPLIT_FRAME_SAMPLES // 2)
+            pcm: list[int] = []
+            for f_idx in range(total_frames):
+                if burst_start_frame <= f_idx < burst_start_frame + burst_frames:
+                    pcm.extend(burst_frame)
+                else:
+                    pcm.extend(base_frame)
+            return pack_pcm16_mono_wav(pcm)
+
+        # 15-frame burst at frame 0 (initial window) and frame 200 (sliding window): both pass coarse filter
+        # and are saved strictly by condition 3.
+        for start_f in (0, 200):
+            wav_15 = _make_burst_boundary_wav(start_f, 15)
+            with mock.patch("agent_voice_input.audio_proc._compute_frame_db", wraps=_compute_frame_db) as m_fdb:
+                res_15 = process_wav(wav_15, reject_steady_noise=True, silence_trim="off")
+            m_fdb.assert_called_once()
+            self.assertTrue(res_15.passed, msg=f"start_f={start_f}")
+            self.assertFalse(res_15.steady_noise_gated, msg=f"start_f={start_f}")
+
+        # 14-frame burst (1 frame below 0.30s window; max 15-frame avg is vp50 + 5.82 dB <= 6.0 dB):
+        # falls through condition 3 to ZCR=1.0 and is gated as steady noise.
+        wav_14 = _make_burst_boundary_wav(200, 14)
+        with mock.patch("agent_voice_input.audio_proc._compute_frame_db", wraps=_compute_frame_db) as m_fdb14:
+            res_14 = process_wav(wav_14, reject_steady_noise=True, silence_trim="off")
+        m_fdb14.assert_called_once()
+        self.assertFalse(res_14.passed)
+        self.assertEqual(res_14.reason, "silence")
+        self.assertTrue(res_14.steady_noise_gated)
 
     def test_stage1_and_daemon_bypass_for_retry_file_selftest_and_recorder_lost(self) -> None:
         noise_wav = _make_white_noise_wav(duration_sec=4.0, amp=2400)
