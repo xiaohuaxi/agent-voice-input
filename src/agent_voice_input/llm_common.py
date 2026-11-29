@@ -37,6 +37,7 @@ class AsrResult:
     missed_chunks: int = 0
     request_id: str = ""
     duration_ms: int | None = None
+    recitation_rescued: bool = False
 
 
 @dataclass

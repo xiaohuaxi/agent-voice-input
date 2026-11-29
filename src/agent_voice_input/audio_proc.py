@@ -68,6 +68,16 @@ class AudioGateResult:
     all_zero: bool = False
     trimmed_sec: float = 0.0
     trim_cuts: int = 0
+    steady_noise_gated: bool = False
+
+
+_STEADY_NOISE_MIN_DURATION_SEC = 3.0
+_STEADY_NOISE_MAX_CREST_DB = 9.0
+_STEADY_NOISE_MAX_DYNAMIC_RANGE_DB = 6.5
+_STEADY_NOISE_MAX_PEAK_HEADROOM_DB = 7.5
+_STEADY_NOISE_BURST_FRAMES = 15  # 0.30 s @ 50 fps
+_STEADY_NOISE_BURST_MARGIN_DB = 6.0
+_STEADY_NOISE_MIN_ZCR = 0.32
 
 
 _TRIM_MIN_INPUT_SAMPLES = 4 * TARGET_SAMPLE_RATE
@@ -107,6 +117,83 @@ _TRIM_PRESETS: dict[str, _TrimPreset] = {
 }
 
 
+def _compute_frame_db(samples: Sequence[int]) -> list[float]:
+    """Compute 20 ms frame RMS levels in dBFS for 16 kHz mono int16 PCM."""
+    fs = _SPLIT_FRAME_SAMPLES
+    inv_full_scale_sq = 1.0 / (32768.0 * 32768.0)
+    mul = operator.mul
+    log10 = math.log10
+    frame_db: list[float] = []
+    for off in range(0, len(samples), fs):
+        blk = samples[off : off + fs]
+        msq = sum(map(mul, blk, blk)) * inv_full_scale_sq / len(blk)
+        frame_db.append(10.0 * log10(msq) if msq > 1e-12 else -120.0)
+    return frame_db
+
+
+def _is_steady_noise_pcm(
+    samples: Sequence[int],
+    *,
+    duration_sec: float,
+    eff_floor: float,
+    rms_dbfs: float,
+    voiced: Sequence[int],
+) -> bool:
+    """Detect flat broadband steady noise on unscaled raw PCM before trimming/gain."""
+    if duration_sec < _STEADY_NOISE_MIN_DURATION_SEC or not voiced:
+        return False
+    peak_abs = max(abs(max(voiced)), abs(min(voiced)))
+    peak_db = 20.0 * math.log10(max(peak_abs / 32768.0, 1e-10))
+    # Coarse filter: speech has > 9 dB crest factor, skipping per-frame work on normal dictation.
+    if (peak_db - rms_dbfs) > _STEADY_NOISE_MAX_CREST_DB:
+        return False
+
+    frame_db = _compute_frame_db(samples)
+    voiced_indices = [idx for idx, db in enumerate(frame_db) if db > eff_floor]
+    if not voiced_indices:
+        return False
+    sorted_v = sorted(frame_db[idx] for idx in voiced_indices)
+    nv = len(sorted_v)
+    vp10 = sorted_v[int(0.10 * (nv - 1))]
+    vp50 = sorted_v[int(0.50 * (nv - 1))]
+    vp95 = sorted_v[int(0.95 * (nv - 1))]
+
+    if (vp95 - vp10) > _STEADY_NOISE_MAX_DYNAMIC_RANGE_DB:
+        return False
+    if (peak_db - vp95) > _STEADY_NOISE_MAX_PEAK_HEADROOM_DB:
+        return False
+
+    burst_w = _STEADY_NOISE_BURST_FRAMES
+    if len(frame_db) >= burst_w:
+        burst_sum_thr = (vp50 + _STEADY_NOISE_BURST_MARGIN_DB) * burst_w
+        cur_sum = sum(frame_db[:burst_w])
+        if cur_sum > burst_sum_thr:
+            return False
+        for idx in range(burst_w, len(frame_db)):
+            cur_sum += frame_db[idx] - frame_db[idx - burst_w]
+            if cur_sum > burst_sum_thr:
+                return False
+
+    fs = _SPLIT_FRAME_SAMPLES
+    zcr_sum = 0.0
+    zcr_frames = 0
+    for idx in voiced_indices:
+        blk = samples[idx * fs : (idx + 1) * fs]
+        n_blk = len(blk)
+        if n_blk <= 1:
+            continue
+        crossings = 0
+        prev_neg = blk[0] < 0
+        for s in blk[1:]:
+            cur_neg = s < 0
+            if cur_neg != prev_neg:
+                crossings += 1
+                prev_neg = cur_neg
+        zcr_sum += crossings / float(n_blk - 1)
+        zcr_frames += 1
+    return zcr_frames > 0 and (zcr_sum / float(zcr_frames)) >= _STEADY_NOISE_MIN_ZCR
+
+
 def _plan_silence_trim(
     samples: Sequence[int],
     preset: _TrimPreset,
@@ -123,14 +210,7 @@ def _plan_silence_trim(
         return []
 
     fs = _SPLIT_FRAME_SAMPLES
-    inv_full_scale_sq = 1.0 / (32768.0 * 32768.0)
-    mul = operator.mul
-    log10 = math.log10
-    frame_db: list[float] = []
-    for off in range(0, total_samples, fs):
-        blk = samples[off : off + fs]
-        msq = sum(map(mul, blk, blk)) * inv_full_scale_sq / len(blk)
-        frame_db.append(10.0 * log10(msq) if msq > 1e-12 else -120.0)
+    frame_db = _compute_frame_db(samples)
 
     n_frames = len(frame_db)
     sorted_db = sorted(frame_db)
@@ -492,6 +572,7 @@ def process_wav(
     min_duration_sec: float | None = None,
     min_voiced_sec: float | None = None,
     silence_trim: str | None = None,
+    reject_steady_noise: bool = False,
     ffmpeg_bin: str = "/usr/bin/ffmpeg",
     timeout_sec: float = 30.0,
 ) -> AudioGateResult:
@@ -583,6 +664,26 @@ def process_wav(
     mean_sq = sum(s * s for s in voiced) / (voiced_count * (32768.0 * 32768.0))
     rms = math.sqrt(mean_sq)
     rms_dbfs = 20.0 * math.log10(max(rms, 1e-10))
+
+    if reject_steady_noise and _is_steady_noise_pcm(
+        samples,
+        duration_sec=duration_sec,
+        eff_floor=eff_floor,
+        rms_dbfs=rms_dbfs,
+        voiced=voiced,
+    ):
+        return AudioGateResult(
+            passed=False,
+            reason="silence",
+            wav_bytes=b"",
+            duration_sec=duration_sec,
+            voiced_sec=voiced_sec,
+            rms_dbfs=rms_dbfs,
+            gain_db=0.0,
+            all_zero=False,
+            steady_noise_gated=True,
+        )
+
     gain_db = min(eff_target - rms_dbfs, eff_max_gain)
     scale = 10.0 ** (gain_db / 20.0)
 

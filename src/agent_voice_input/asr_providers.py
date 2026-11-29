@@ -14,6 +14,7 @@ Implements verified contracts for:
 from __future__ import annotations
 
 import base64
+from collections import deque
 from dataclasses import dataclass, field, replace
 import hashlib
 import html
@@ -25,6 +26,7 @@ import re
 import threading
 import time
 from typing import Any, Callable, Mapping, Sequence
+import unicodedata
 import urllib.parse
 import uuid
 import wave
@@ -495,18 +497,55 @@ def effective_single_hop_timeout_sec(configured_sec: float, wav_bytes: bytes) ->
 
 
 
-def _compose_context_text(
+_DASH_RECITATION_WINDOW_TERMS = 8
+_DASH_RECITATION_MIN_CHARS = 16
+_DASH_RECITATION_MIN_RESCUE_BUDGET_SEC = 2.0
+
+
+def _normalize_recitation_text(text: str) -> str:
+    """Normalize text for hotword recitation checks (NFKC + casefold, drop spaces/punct/symbols)."""
+    norm = unicodedata.normalize("NFKC", text).casefold()
+    return "".join(
+        ch
+        for ch in norm
+        if not ch.isspace() and unicodedata.category(ch)[0] not in ("P", "S")
+    )
+
+
+def _is_dashscope_hotword_recitation(output_text: str, kept_terms: Sequence[str]) -> bool:
+    """Return True if output contains 8+ consecutive projected hotwords (>= 16 normalized chars)."""
+    if not output_text or len(kept_terms) < _DASH_RECITATION_WINDOW_TERMS:
+        return False
+    norm_out = _normalize_recitation_text(output_text)
+    if len(norm_out) < _DASH_RECITATION_MIN_CHARS:
+        return False
+    window: deque[str] = deque(maxlen=_DASH_RECITATION_WINDOW_TERMS)
+    for term in kept_terms:
+        nt = _normalize_recitation_text(term)
+        if not nt:
+            window.clear()
+            continue
+        window.append(nt)
+        if len(window) == _DASH_RECITATION_WINDOW_TERMS:
+            pattern = "".join(window)
+            if len(pattern) >= _DASH_RECITATION_MIN_CHARS and pattern in norm_out:
+                return True
+    return False
+
+
+def _compose_context_text_with_kept(
     ctx: AsrContext,
     max_chars: int,
     *,
     include_hotwords: bool = True,
     max_dialog_chars: int | None = None,
-) -> str:
-    """Compose prioritized context text (hotwords -> git status -> dialog tail) within budget."""
+) -> tuple[str, tuple[str, ...]]:
+    """Compose prioritized context text (hotwords -> git status -> dialog tail) and return kept hotwords."""
     if max_chars <= 0:
-        return ""
+        return "", ()
     sections: list[str] = []
     used = 0
+    kept_terms: tuple[str, ...] = ()
 
     if include_hotwords and _has_any_hotwords(ctx):
         hw_prefix = "常用技术术语："
@@ -514,6 +553,7 @@ def _compose_context_text(
         hw_cap = max(16, min(ds_hw_limit, max(64, max_chars // 2) - len(hw_prefix)))
         hw_budget = project_stage1_hotwords(ctx, "dashscope", max_chars=hw_cap)
         if hw_budget.kept:
+            kept_terms = tuple(hw_budget.kept)
             hw_str = hw_prefix + "、".join(hw_budget.kept)
             sections.append(hw_str)
             used += len(hw_str) + 1
@@ -538,6 +578,23 @@ def _compose_context_text(
     combined = "\n".join(sections).strip()
     if len(combined) > max_chars:
         combined = combined[:max_chars]
+    return combined, kept_terms
+
+
+def _compose_context_text(
+    ctx: AsrContext,
+    max_chars: int,
+    *,
+    include_hotwords: bool = True,
+    max_dialog_chars: int | None = None,
+) -> str:
+    """Compose prioritized context text (hotwords -> git status -> dialog tail) within budget."""
+    combined, _ = _compose_context_text_with_kept(
+        ctx,
+        max_chars,
+        include_hotwords=include_hotwords,
+        max_dialog_chars=max_dialog_chars,
+    )
     return combined
 
 
@@ -856,10 +913,15 @@ class BaseAsrProvider:
         attempt_fn: Callable[[float], str],
         budget_sec: float | None = None,
         cancel_token: CancelToken | None = None,
+        max_retries_override: int | None = None,
     ) -> tuple[str, int, bool]:
         """Run ``attempt_fn(rem_sec)`` with bounded retries; returns ``(text, retries_used, cancelled)``."""
         eff_cancelled = _combine_cancel_check(is_cancelled, cancel_token)
-        max_retries = max(0, int(self.cfg.asr.max_retries))
+        max_retries = (
+            max(0, int(self.cfg.asr.max_retries))
+            if max_retries_override is None
+            else max(0, int(max_retries_override))
+        )
         eff_budget = float(self.cfg.asr.timeout_sec) if budget_sec is None else float(budget_sec)
         retries_used = 0
         while True:
@@ -969,7 +1031,9 @@ class DashScopeAsrProvider(BaseAsrProvider):
         # max_chars=3800 is the combined total budget for hotwords + git status (<=600) + dialog tail
         # (<=2000, trimmed further by remaining budget). 3800 // 2 - len("常用技术术语：") == 1893 >= 1800,
         # so DashScope's 1800-char hotword cap passes intact without prefix clipping.
-        ctx_text = _compose_context_text(ctx, max_chars=3800, max_dialog_chars=2000)
+        ctx_text, kept_terms = _compose_context_text_with_kept(
+            ctx, max_chars=3800, max_dialog_chars=2000
+        )
         b64_wav = base64.b64encode(wav_bytes).decode("ascii")
         data_uri = f"data:audio/wav;base64,{b64_wav}"
 
@@ -1005,6 +1069,47 @@ class DashScopeAsrProvider(BaseAsrProvider):
             ),
         )
         text = "" if cancelled else strip_lenticular_artifacts(raw_text).strip()
+        recitation_rescued = False
+        if not cancelled and kept_terms and _is_dashscope_hotword_recitation(text, kept_terms):
+            if eff_cancelled is not None and eff_cancelled():
+                cancelled = True
+                text = ""
+            else:
+                if (deadline - self.clock_fn()) < _DASH_RECITATION_MIN_RESCUE_BUDGET_SEC:
+                    raise self._fail(
+                        "DashScope hotword recitation detected; insufficient timeout budget for rescue",
+                        extra_secrets=(cred.value,),
+                        retry_kind="transient",
+                    )
+                remaining_retries = max(0, max(0, int(self.cfg.asr.max_retries)) - retries_used)
+                rescue_raw, rescue_retries, rescue_cancelled = self._execute_with_retry(
+                    deadline=deadline,
+                    pacer_key=pacer_key,
+                    is_cancelled=eff_cancelled,
+                    cancel_token=cancel_token,
+                    max_retries_override=remaining_retries,
+                    attempt_fn=lambda rem: route_fn(
+                        url,
+                        headers,
+                        model,
+                        data_uri,
+                        "",
+                        cred.value,
+                        timeout_sec=rem,
+                        deadline=deadline,
+                        pacer_key=pacer_key,
+                        is_cancelled=eff_cancelled,
+                        cancel_token=cancel_token,
+                    ),
+                )
+                retries_used += rescue_retries
+                if rescue_cancelled:
+                    cancelled = True
+                    text = ""
+                else:
+                    # Deliberate: accept empty-context rescue unconditionally so legitimate list dictation is never dropped.
+                    text = strip_lenticular_artifacts(rescue_raw).strip()
+                    recitation_rescued = True
         latency_ms = max(0, int(round((self.clock_fn() - t0) * 1000)))
         return AsrResult(
             text=text,
@@ -1013,6 +1118,7 @@ class DashScopeAsrProvider(BaseAsrProvider):
             latency_ms=latency_ms,
             is_single_hop_refined=False,
             retries=retries_used,
+            recitation_rescued=recitation_rescued,
         )
 
     def _call_compat_route(
@@ -2112,6 +2218,12 @@ class GeminiAudioProvider(BaseAsrProvider):
                     extra_secrets=(cred.value,),
                     retry_kind="never",
                 )
+            if finish_reason == "MAX_TOKENS":
+                raise self._fail(
+                    f"Gemini generateContent truncated ({finish_reason})",
+                    extra_secrets=(cred.value,),
+                    retry_kind="never",
+                )
 
             cand_content = candidates[0].get("content")
             resp_parts = cand_content.get("parts") if isinstance(cand_content, dict) else None
@@ -2879,6 +2991,12 @@ class ChatAudioAsrProvider(_BearerProviderMixin):
             if fin in ("content_filter", "safety"):
                 raise self._fail(
                     f"{self.provider_name} chat/completions blocked ({fin})",
+                    extra_secrets=secrets,
+                    retry_kind="never",
+                )
+            if fin == "length":
+                raise self._fail(
+                    f"{self.provider_name} chat/completions truncated ({fin})",
                     extra_secrets=secrets,
                     retry_kind="never",
                 )

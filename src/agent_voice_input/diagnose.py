@@ -186,6 +186,8 @@ _DIAG_BOOL_FIELDS: frozenset[str] = frozenset(
         "is_single_hop_refined",
         "dry_run",
         "capture_interrupted",
+        "recitation_rescued",
+        "steady_noise_gated",
     }
 )
 _DIAG_ENUM_FIELDS: frozenset[str] = frozenset(

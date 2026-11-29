@@ -2864,10 +2864,11 @@ class DaemonStateMachineAndSocketTests(unittest.TestCase):
 
         # 2. Multi-chunk concurrent Stage 1 transcription -> ordered merge -> single Stage 2 refinement pass
         sr = 16000
+        voiced_seg_32 = ([3800] * 16 + [-3800] * 16) * int(0.1 * sr)  # 3.2s @ 500 Hz (voiced-band ZCR)
         long_samples = (
-            [3800, -3800] * int(1.6 * sr)  # 3.2s
+            voiced_seg_32
             + [0] * int(0.5 * sr)          # 0.5s pause
-            + [3800, -3800] * int(1.6 * sr)  # 3.2s -> total 6.9s (> max_chunk_sec=4.5s)
+            + voiced_seg_32                # 3.2s -> total 6.9s (> max_chunk_sec=4.5s)
         )
         long_wav = pack_pcm16_mono_wav(long_samples)
 

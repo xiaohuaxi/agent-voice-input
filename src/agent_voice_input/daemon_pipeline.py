@@ -296,6 +296,8 @@ def build_pipeline_summary(
             summary["asr_audio_tokens"] = res.asr.audio_tokens
     if res.asr and res.asr.retries > 0:
         summary["asr_retries"] = res.asr.retries
+    if res.asr and res.asr.recitation_rescued:
+        summary["recitation_rescued"] = True
     if res.asr and res.asr.duration_ms is not None:
         summary["asr_duration_ms"] = res.asr.duration_ms
     if res.asr and res.asr.request_id:
@@ -315,6 +317,8 @@ def build_pipeline_summary(
     if res.gate and res.gate.trimmed_sec > 0.0:
         summary["silence_trimmed_sec"] = round(res.gate.trimmed_sec, 3)
         summary["silence_trim_cuts"] = res.gate.trim_cuts
+    if res.gate and res.gate.steady_noise_gated:
+        summary["steady_noise_gated"] = True
     if res.saved_audio:
         summary["saved_audio"] = res.saved_audio
     if dry_run:
@@ -672,6 +676,7 @@ def _transcribe_wav_chunks(
             missed_chunks=missed_chunks,
             request_id=",".join(r.request_id for r in non_null if r.request_id),
             duration_ms=_sum_opt([r.duration_ms for r in non_null]),
+            recitation_rescued=any(r.recitation_rescued for r in non_null),
         ),
         len(infos),
         chunk_secs,
@@ -1389,6 +1394,7 @@ def _execute_stage1(
     cancel_reason_fn: Callable[[], str],
     archive_sink: Callable[[threading.Thread], None] | None,
     known_cwds_override: Sequence[str] | None = None,
+    recorder_lost: bool = False,
 ) -> None:
     if isinstance(raw_wav, (bytes, bytearray)) and len(raw_wav) == 0:
         if c_rsn := cancel_reason_fn():
@@ -1411,12 +1417,17 @@ def _execute_stage1(
     # floor-exceeding noise samples after prior trimming); cap duration/voiced gates to built-in defaults
     # and skip re-trimming so elevated user thresholds do not reject valid failed/ clips.
     is_retry = audio_source == "retry"
+    reject_steady_noise = (
+        audio_source not in ("retry", "file", "selftest_wav")
+        and not recorder_lost
+    )
     gate = process_wav(
         raw_wav,
         cfg.audio,
         min_duration_sec=min(cfg.audio.min_duration_sec, AudioConfig.min_duration_sec) if is_retry else None,
         min_voiced_sec=min(cfg.audio.min_voiced_sec, AudioConfig.min_voiced_sec) if is_retry else None,
         silence_trim="off" if is_retry else None,
+        reject_steady_noise=reject_steady_noise,
     )
     st.gate = gate
     st.gate_ms = _elapsed_ms(t_gate0)

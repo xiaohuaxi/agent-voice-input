@@ -1613,6 +1613,7 @@ class VoiceInputDaemon:
                 cancel_check=cancel_fn,
                 cancel_reason_fn=reason_fn,
                 archive_sink=self._register_archive_thread,
+                recorder_lost=task.recorder_lost,
             )
             if st.skipped_reason:
                 self._push_completed_stage1_slot(slot)
