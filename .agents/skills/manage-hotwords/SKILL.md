@@ -70,7 +70,7 @@ python3 .agents/skills/manage-hotwords/scripts/extract_corpus.py \
 
 1. `!` 置顶核心层（参考区间约 20–45 条）：放最核心、最高痛度术语。若使用 `whisper`（35 词 / 353 字符，`agent` 模式预留 30% 动态槽位且 Pass 1 个人字符上限 70%），把最核心词尽量排在最前并控制字符紧凑；以校验报告中各渠道 `general` 与 `agent+20dyn` 的实际 `pinned_kept`/`pinned_dropped` 为准。
 2. 专项安全 `<-` 别名层：紧跟置顶层，使文件视觉顺序与解析生效顺序一致；与置顶层合计在 `doubao`、`openai(keywords)`、`openrouter(keyterms)` 的 `general` 模式 50 词配额内尽量容纳高价值词。
-3. 高到中频普通词层：按活跃度与重要性从上到下分组（例如工程核心 → AI 与工具链 → 近期活跃项目 → 中文专名 → 扩展技术栈 → 非编码专项 → 历史项目），使高频词依次覆盖 `single_hop` / Stage 2（200 词 / 3000 字符）与 `dashscope`（以 `validate_hotwords.py` 实测投影为准）。分组注释统一用 `# === 分组名 ===`，不用已废弃的 `[section]` 方括号头。
+3. 高到中频普通词层：按活跃度与重要性从上到下分组（例如工程核心 → AI 与工具链 → 近期活跃项目 → 中文专名 → 扩展技术栈 → 非编码专项 → 历史项目），使高频词依次覆盖 `single_hop` / Stage 2（350 词 / 3000 字符）与 `dashscope`（以 `validate_hotwords.py` 实测投影为准）。分组注释统一用 `# === 分组名 ===`，不用已废弃的 `[section]` 方括号头。
 
 ## 误听别名（`<-`）零碰撞准则
 

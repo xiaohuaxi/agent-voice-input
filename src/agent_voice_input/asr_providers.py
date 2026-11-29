@@ -434,7 +434,7 @@ def _format_single_hop_tail_vocabulary(
     *,
     manual_entries: Sequence[HotwordEntry] = (),
 ) -> str:
-    """Render remaining dynamic context terms outside Block 0 within the 200-item / 3,000-char budget.
+    """Render remaining dynamic context terms outside Block 0 within the 350-item / 3,000-char budget.
 
     Never mixes ``builtin_hotwords`` or overflows from ``personal_hotwords`` into the tail list.
     """

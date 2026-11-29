@@ -3208,7 +3208,7 @@ class OobeP0CliIntegrationTests(unittest.TestCase):
                 rc, out, err = _run_cli(["hotwords", "list", "--config", str(cfg_path)], env)
                 self.assertEqual(rc, 0, err)
                 self.assertIn("Stage 2 / Single-hop wide vocabulary budget", out)
-                self.assertIn("stage2: 0/200 items, 0/3000 chars [OK]", out)
+                self.assertIn("stage2: 0/350 items, 0/3000 chars [OK]", out)
                 self.assertIn("Agent tip:", out)
                 self.assertIn(str(app_home / "hotwords" / "personal.txt"), out)
 
@@ -3219,7 +3219,7 @@ class OobeP0CliIntegrationTests(unittest.TestCase):
                 self.assertEqual(empty_js["entries"], [])
                 self.assertEqual(empty_js["terms"], [])
                 self.assertEqual(empty_js["counts"]["total"], 0)
-                self.assertEqual(empty_js["stage2_budget"]["max_items"], 200)
+                self.assertEqual(empty_js["stage2_budget"]["max_items"], 350)
                 self.assertEqual(empty_js["stage2_budget"]["max_chars"], 3000)
                 self.assertFalse(empty_js["stage2_budget"]["truncated"])
                 self.assertNotIn("scopes", empty_js)
@@ -3370,7 +3370,7 @@ class OobeP0CliIntegrationTests(unittest.TestCase):
                 self.assertIn("3 total, 1 pinned, 3 with aliases", out)
                 self.assertIn("[general 100% personal]", out)
                 self.assertIn("[agent 70%/30% sim]", out)
-                self.assertIn("stage2: 3/200 items,", out)
+                self.assertIn("stage2: 3/350 items,", out)
                 self.assertNotIn("Agent tip:", out)
                 self.assertIn("README -> Hotwords", out)
 
@@ -3392,8 +3392,8 @@ class OobeP0CliIntegrationTests(unittest.TestCase):
                 self.assertIn("active_agent_70_30", pop_js["stage1_budgets"])
                 self.assertEqual(pop_js["stage1_budgets"]["active_agent_70_30"]["dynamic_reserve_terms"], 15)
 
-                # 8. Stage 2 truncation surfaces in both text and JSON when >200 items
-                overflow_terms = [f"Stage2Term{i:03d}" for i in range(205)]
+                # 8. Stage 2 truncation surfaces in both text and JSON when >350 short items (hits item cap before 3000 chars)
+                overflow_terms = [f"S{i:03d}" for i in range(355)]
                 rc, _out, err = _run_cli(
                     ["hotwords", "add", *overflow_terms, "--config", str(cfg_path)],
                     env,
@@ -3401,7 +3401,7 @@ class OobeP0CliIntegrationTests(unittest.TestCase):
                 self.assertEqual(rc, 0, err)
                 rc, out, err = _run_cli(["hotwords", "list", "--config", str(cfg_path)], env)
                 self.assertEqual(rc, 0, err)
-                self.assertIn("stage2: 200/200 items,", out)
+                self.assertIn("stage2: 350/350 items,", out)
                 self.assertIn("[TRUNCATED: 8 dropped:", out)
 
                 rc, out, err = _run_cli(["hotwords", "list", "--json", "--config", str(cfg_path)], env)
@@ -3596,7 +3596,7 @@ class OobeP0CliIntegrationTests(unittest.TestCase):
                     "=======",
                     "OtherConflictedSecret",
                     ">>>>>>> main",
-                    *[f"SecTerm{i:03d}" for i in range(205)],
+                    *[f"Sec{i:03d}" for i in range(355)],
                 ]
                 personal.write_text("\n".join(secret_lines) + "\n", encoding="utf-8")
 
@@ -3665,7 +3665,7 @@ class OobeP0CliIntegrationTests(unittest.TestCase):
                         "warnings_count",
                     },
                 )
-                self.assertEqual(hw_rep["counts"]["kept"], 200)
+                self.assertEqual(hw_rep["counts"]["kept"], 350)
                 self.assertEqual(hw_rep["counts"]["dropped_count"], 7)
                 self.assertNotIn("stage2_kept", hw_rep["counts"])
                 self.assertNotIn("stage2_dropped", hw_rep["counts"])
@@ -3680,7 +3680,8 @@ class OobeP0CliIntegrationTests(unittest.TestCase):
                     "AnotherSecretTerm",
                     "共享秘词",
                     "ConflictedSecretTerm",
-                    "SecTerm",
+                    "Sec000",
+                    "Sec354",
                     "Bad<Xml>Line",
                 ):
                     self.assertNotIn(forbidden, raw_doc_json)
@@ -3697,7 +3698,7 @@ class OobeP0CliIntegrationTests(unittest.TestCase):
                     rc_dok = cli_mod._cmd_doctor(cfg, eff_env, as_json=False)
                 self.assertEqual(rc_dok, 0)
                 self.assertIn("[hotwords]  OK ", out_doc_ok.getvalue())
-                self.assertIn("total=2, stage2=2/200", out_doc_ok.getvalue())
+                self.assertIn("total=2, stage2=2/350", out_doc_ok.getvalue())
         finally:
             clear_hotwords_cache()
 

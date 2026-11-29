@@ -13639,11 +13639,11 @@ class ControlProbeAndSelftestWavTests(unittest.TestCase):
                 app_home = tmp / "avi_home"
                 hw_file = app_home / "hotwords" / "personal.txt"
                 hw_file.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
-                # 205 terms with unique secret markers + 1 ambiguous alias warning -> triggers dropped & warnings_count
+                # 355 short terms with unique secret markers + 1 ambiguous alias warning -> triggers dropped & warnings_count
                 lines = [
                     "SecretAlpha001 <- 共享别名",
                     "SecretBeta002 <- 共享别名",
-                    *[f"SecretTerm{i:03d}" for i in range(3, 206)],
+                    *[f"Sec{i:03d}" for i in range(3, 356)],
                 ]
                 hw_file.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
@@ -13666,8 +13666,8 @@ class ControlProbeAndSelftestWavTests(unittest.TestCase):
                     hw_info = st_resp.get("hotwords")
                     self.assertIsInstance(hw_info, dict)
                     assert isinstance(hw_info, dict)
-                    self.assertEqual(hw_info["total"], 205)
-                    self.assertEqual(hw_info["kept"], 200)
+                    self.assertEqual(hw_info["total"], 355)
+                    self.assertEqual(hw_info["kept"], 350)
                     self.assertEqual(hw_info["dropped_count"], 5)
                     self.assertNotIn("stage2_kept", hw_info)
                     self.assertNotIn("stage2_dropped", hw_info)
@@ -13678,7 +13678,7 @@ class ControlProbeAndSelftestWavTests(unittest.TestCase):
                     raw_json = json.dumps(st_resp, ensure_ascii=False)
                     self.assertNotIn("SecretAlpha001", raw_json)
                     self.assertNotIn("SecretBeta002", raw_json)
-                    self.assertNotIn("SecretTerm", raw_json)
+                    self.assertNotIn("Sec003", raw_json)
                     self.assertNotIn("共享别名", raw_json)
                     self.assertNotIn('"dropped":', raw_json)
                 finally:
@@ -13705,12 +13705,12 @@ class ControlProbeAndSelftestWavTests(unittest.TestCase):
                     hotwords=dirty_summary,
                 )
                 safe_json = json.dumps(safe_resp, ensure_ascii=False)
-                self.assertNotIn("SecretTerm", safe_json)
+                self.assertNotIn("Sec003", safe_json)
                 self.assertNotIn("SecretAlpha", safe_json)
                 self.assertNotIn('"dropped":', safe_json)
                 self.assertEqual(safe_resp["hotwords"]["dropped_count"], 5)
-                self.assertEqual(safe_resp["hotwords"]["total"], 205)
-                self.assertEqual(safe_resp["hotwords"]["kept"], 200)
+                self.assertEqual(safe_resp["hotwords"]["total"], 355)
+                self.assertEqual(safe_resp["hotwords"]["kept"], 350)
                 self.assertNotIn("stage2_kept", safe_resp["hotwords"])
                 self.assertNotIn("stage2_dropped", safe_resp["hotwords"])
             finally:

@@ -5172,58 +5172,81 @@ class SessionCtxTests(unittest.TestCase):
                 self.assertIn("ExtraDirectTerm", gem_unprep_user_str)
                 self.assertNotIn("BuiltinIgnored", gem_unprep_user_str)
 
-                # 3. Unified 200-item / 3,000-char budget across BOTH prepared & unprepared single-hop paths:
-                #    200 manual entries + 40 dynamic words MUST stay <= 200 items and <= 3,000 chars
+                # 3. Unified 350-item / 3,000-char budget across BOTH prepared & unprepared single-hop paths:
+                #    (a) Item cap: 350 short manual entries + 40 dynamic words MUST stay <= 350 items and <= 3,000 chars
                 from agent_voice_input.asr_providers import (
                     _extract_vocab_block_stats,
                     _format_single_hop_tail_vocabulary,
                     _normalize_single_hop_text,
                 )
 
-                hw_200 = Path(td) / "hotwords_200.txt"
-                hw_200.write_text(
-                    "\n".join(f"Man{i:03d}" for i in range(200)) + "\n",
+                hw_350 = Path(td) / "hotwords_350.txt"
+                hw_350.write_text(
+                    "\n".join(f"M{i:03d}" for i in range(350)) + "\n",
                     encoding="utf-8",
                 )
-                entries_200 = order_stage2_entries(load_hotwords_table(hw_200).entries)
-                vocab_200 = format_stage2_vocabulary_hints(entries_200)
-                _, items_200, chars_200 = _extract_vocab_block_stats([vocab_200])
-                self.assertEqual(items_200, STAGE2_HOTWORDS_MAX_ITEMS)
-                self.assertLessEqual(chars_200, STAGE2_HOTWORDS_MAX_CHARS)
+                entries_350 = order_stage2_entries(load_hotwords_table(hw_350).entries)
+                vocab_350 = format_stage2_vocabulary_hints(entries_350)
+                _, items_350, chars_350 = _extract_vocab_block_stats([vocab_350])
+                self.assertEqual(items_350, STAGE2_HOTWORDS_MAX_ITEMS)
+                self.assertLess(chars_350, STAGE2_HOTWORDS_MAX_CHARS)
 
                 dyn_40 = [f"Dyn{i:03d}" for i in range(40)]
-                ctx_200_40 = AsrContext(
-                    hotwords=[*(f"Man{i:03d}" for i in range(200)), *dyn_40],
-                    personal_hotwords=tuple(f"Man{i:03d}" for i in range(200)),
+                ctx_350_40 = AsrContext(
+                    hotwords=[*(f"M{i:03d}" for i in range(350)), *dyn_40],
+                    personal_hotwords=tuple(f"M{i:03d}" for i in range(350)),
                     dynamic_hotwords=tuple(dyn_40),
                     hotwords_bucketed=True,
                     mode="agent",
                 )
                 tail_when_full = _format_single_hop_tail_vocabulary(
-                    ctx_200_40, [vocab_200], manual_entries=entries_200
+                    ctx_350_40, [vocab_350], manual_entries=entries_350
                 )
-                self.assertEqual(tail_when_full, "")  # 0 extra dynamic terms once 200-item budget is full
+                self.assertEqual(tail_when_full, "")  # 0 extra dynamic terms once 350-item budget is full
 
-                # 180 manual + 40 dynamic -> at most 20 dynamic terms added, total <= 200 items & <= 3,000 chars
-                hw_180 = Path(td) / "hotwords_180.txt"
-                hw_180.write_text(
-                    "\n".join(f"Man{i:03d}" for i in range(180)) + "\n",
+                # (b) Partial item cap: 330 short manual + 40 dynamic -> at most 20 dynamic terms added
+                hw_330 = Path(td) / "hotwords_330.txt"
+                hw_330.write_text(
+                    "\n".join(f"M{i:03d}" for i in range(330)) + "\n",
                     encoding="utf-8",
                 )
-                entries_180 = order_stage2_entries(load_hotwords_table(hw_180).entries)
-                vocab_180 = format_stage2_vocabulary_hints(entries_180)
-                _, items_180, chars_180 = _extract_vocab_block_stats([vocab_180])
-                tail_180 = _format_single_hop_tail_vocabulary(
+                entries_330 = order_stage2_entries(load_hotwords_table(hw_330).entries)
+                vocab_330 = format_stage2_vocabulary_hints(entries_330)
+                _, items_330, chars_330 = _extract_vocab_block_stats([vocab_330])
+                tail_330 = _format_single_hop_tail_vocabulary(
                     AsrContext(dynamic_hotwords=tuple(dyn_40), hotwords_bucketed=True, mode="agent"),
-                    [vocab_180],
-                    manual_entries=entries_180,
+                    [vocab_330],
+                    manual_entries=entries_330,
                 )
-                self.assertTrue(tail_180.startswith("Additional context terms (read-only): "))
-                tail_body_180 = tail_180.removeprefix("Additional context terms (read-only): ")
-                kept_dyn_180 = [t.strip() for t in tail_body_180.split(", ") if t.strip()]
-                self.assertEqual(len(kept_dyn_180), 20)
-                self.assertLessEqual(items_180 + len(kept_dyn_180), STAGE2_HOTWORDS_MAX_ITEMS)
-                self.assertLessEqual(chars_180 + 1 + len(tail_body_180), STAGE2_HOTWORDS_MAX_CHARS)
+                self.assertTrue(tail_330.startswith("Additional context terms (read-only): "))
+                tail_body_330 = tail_330.removeprefix("Additional context terms (read-only): ")
+                kept_dyn_330 = [t.strip() for t in tail_body_330.split(", ") if t.strip()]
+                self.assertEqual(len(kept_dyn_330), 20)
+                self.assertEqual(items_330 + len(kept_dyn_330), STAGE2_HOTWORDS_MAX_ITEMS)
+                self.assertLessEqual(chars_330 + 1 + len(tail_body_330), STAGE2_HOTWORDS_MAX_CHARS)
+
+                # (c) Char cap boundary: long manual entries fill ~2,970 chars well before 350 items,
+                #     so dynamic tail is bounded strictly by remaining char budget
+                hw_long = Path(td) / "hotwords_long.txt"
+                hw_long.write_text(
+                    "\n".join(f"LongManualTerm_{i:03d}_ABCDEFGH" for i in range(106)) + "\n",
+                    encoding="utf-8",
+                )
+                entries_long = order_stage2_entries(load_hotwords_table(hw_long).entries)
+                vocab_long = format_stage2_vocabulary_hints(entries_long)
+                _, items_long, chars_long = _extract_vocab_block_stats([vocab_long])
+                self.assertLess(items_long, STAGE2_HOTWORDS_MAX_ITEMS)
+                self.assertLessEqual(chars_long, STAGE2_HOTWORDS_MAX_CHARS)
+                tail_long = _format_single_hop_tail_vocabulary(
+                    AsrContext(dynamic_hotwords=tuple(dyn_40), hotwords_bucketed=True, mode="agent"),
+                    [vocab_long],
+                    manual_entries=entries_long,
+                )
+                if tail_long:
+                    tail_body_long = tail_long.removeprefix("Additional context terms (read-only): ")
+                    kept_dyn_long = [t.strip() for t in tail_body_long.split(", ") if t.strip()]
+                    self.assertLess(len(kept_dyn_long), len(dyn_40))
+                    self.assertLessEqual(chars_long + 1 + len(tail_body_long), STAGE2_HOTWORDS_MAX_CHARS)
 
                 # 4. XML entity round-trip dedup: AT&T rendered as AT&amp;T is unescaped via html.unescape
                 #    so dynamic AT&T is NOT duplicated in single-hop tail

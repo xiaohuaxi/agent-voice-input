@@ -32,14 +32,15 @@ MAX_HOTWORD_ALIAS_CHARS: int = 24
 HOTWORDS_MAX_BYTES: int = 256 * 1024
 HOTWORDS_MAX_ENTRIES: int = 2000
 
-STAGE2_HOTWORDS_MAX_ITEMS: int = 200
+STAGE2_HOTWORDS_MAX_ITEMS: int = 350
 STAGE2_HOTWORDS_MAX_CHARS: int = 3000
 SINGLE_HOP_HOTWORDS_MAX_ITEMS: int = STAGE2_HOTWORDS_MAX_ITEMS
 SINGLE_HOP_HOTWORDS_MAX_CHARS: int = STAGE2_HOTWORDS_MAX_CHARS
 STAGE2_VOCABULARY_HINTS_PREAMBLE: str = (
     "Speaker's personal names/terms. Use ONLY to fix a draft word that sounds like an entry "
     "AND clearly means it in context; otherwise ignore. Never insert unspoken terms, never "
-    "translate a correctly recognized native word (豆包 stays 豆包), never mention this list."
+    "translate a correctly recognized native word (豆包 stays 豆包, unless explicitly listed "
+    "under 'ASR has misheard as:'), never mention this list."
 )
 
 DEFAULT_PERSONAL_HOTWORDS_TERMS: tuple[str, ...] = (
@@ -233,6 +234,8 @@ class HotwordsEditResult:
     updated: tuple[str, ...] = ()
     aliases_added: tuple[str, ...] = ()
     pinned: tuple[str, ...] = ()
+    unpinned: tuple[str, ...] = ()
+    aliases_removed: tuple[str, ...] = ()
     warnings: tuple[str, ...] = ()
     scope: str = "personal"
 
@@ -350,11 +353,11 @@ class Stage2HotwordsBudgetSummary:
 # - Doubao file API contract supports up to 5,000 terms; recall is sharpest around 30-50 terms.
 # - DashScope qwen3-asr-flash hard cap is 10,000 text_tokens (~14,500 chars); conservatively held at
 #   150 terms / 1,800 chars because 250 terms triggered verbatim recitation hallucination in live
-#   audio (Stage 2's 200 items + aliases already cover the tail; revisit after landing post-ASR
+#   audio (Stage 2's 350 items + aliases already cover the tail; revisit after landing post-ASR
 #   recitation circuit-breaker and non-enumerated formatting).
 # - OpenAI gpt-transcribe supports native keywords[] (50 terms sweet spot; must strip <, >, \r, \n).
 # - Whisper /audio/transcriptions reserves 7 chars for "常用技术术语：" (360 - 7 = 353).
-# - Single-hop multimodal models align with Stage 2 wide vocabulary hints (200 items / 3,000 chars).
+# - Single-hop multimodal models align with Stage 2 wide vocabulary hints (350 items / 3,000 chars).
 HOTWORDS_QUOTA_SPECS: dict[str, HotwordsQuotaSpec] = {
     "doubao": HotwordsQuotaSpec(
         key="doubao",
@@ -960,13 +963,13 @@ def _store_cache_entry(cache_key: str, sig: tuple[int, int, int, int, int], tabl
         _HOTWORDS_CACHE[cache_key] = (sig, table)
 
 
-def load_hotwords_table(
+def _load_hotwords_core(
     path_str: str | Path | None = None,
     *,
     env: Mapping[str, str] | None = None,
     use_cache: bool = True,
     strict_encoding: bool = False,
-) -> HotwordsTable:
+) -> tuple[HotwordsTable, str | None]:
     """Load and parse ``personal.txt`` with ``O_NOFOLLOW``, 256 KiB bounded read, and realpath stat caching."""
     if path_str is None:
         target = resolve_personal_hotwords_path(env=env)
@@ -977,21 +980,21 @@ def load_hotwords_table(
         target = expand_user_path(raw_spec, env=env) if raw_spec else None
 
     if target is None:
-        return HotwordsTable(path=None, exists=False)
+        return HotwordsTable(path=None, exists=False), None
 
     cache_key = os.path.realpath(str(target))
     try:
         _ensure_hotwords_parent_dirs(target, env=env, create=False)
     except ConfigError as exc:
         _evict_cache_key(cache_key, use_cache=use_cache)
-        return HotwordsTable(path=target, exists=False, file_warnings=(str(exc),))
+        return HotwordsTable(path=target, exists=False, file_warnings=(str(exc),)), None
 
     nofollow = getattr(os, "O_NOFOLLOW", 0)
     try:
         fd = os.open(str(target), os.O_RDONLY | nofollow)
     except FileNotFoundError:
         _evict_cache_key(cache_key, use_cache=use_cache)
-        return HotwordsTable(path=target, exists=False)
+        return HotwordsTable(path=target, exists=False), None
     except OSError as exc:
         is_symlink = False
         try:
@@ -1004,18 +1007,21 @@ def load_hotwords_table(
                 f"refusing to read hotwords through symlink {target}; "
                 "symlink the hotwords/ directory instead"
             )
-            return HotwordsTable(path=target, exists=False, file_warnings=(warn,))
-        return HotwordsTable(
-            path=target,
-            exists=False,
-            file_warnings=(f"cannot open hotwords file {target}: {exc}",),
+            return HotwordsTable(path=target, exists=False, file_warnings=(warn,)), None
+        return (
+            HotwordsTable(
+                path=target,
+                exists=False,
+                file_warnings=(f"cannot open hotwords file {target}: {exc}",),
+            ),
+            None,
         )
 
     try:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
             _evict_cache_key(cache_key, use_cache=use_cache)
-            return HotwordsTable(path=target, exists=False)
+            return HotwordsTable(path=target, exists=False), None
 
         sig = (st.st_mtime_ns, st.st_ctime_ns, st.st_size, st.st_ino, st.st_dev)
         if use_cache:
@@ -1024,15 +1030,18 @@ def load_hotwords_table(
                 if cached is not None and cached[0] == sig:
                     if strict_encoding and cached[1].encoding_error:
                         raise ConfigError(cached[1].encoding_error)
-                    return cached[1]
+                    return cached[1], None
 
         try:
             raw_bytes = _read_bounded_fd(fd, HOTWORDS_MAX_BYTES + 1)
         except OSError as exc:
-            return HotwordsTable(
-                path=target,
-                exists=False,
-                file_warnings=(f"cannot read hotwords file {target}: {exc}",),
+            return (
+                HotwordsTable(
+                    path=target,
+                    exists=False,
+                    file_warnings=(f"cannot read hotwords file {target}: {exc}",),
+                ),
+                None,
             )
     finally:
         try:
@@ -1065,7 +1074,7 @@ def load_hotwords_table(
         )
         if use_cache:
             _store_cache_entry(cache_key, sig, bad_table)
-        return bad_table
+        return bad_table, None
 
     table = parse_hotwords_text(
         raw,
@@ -1077,7 +1086,226 @@ def load_hotwords_table(
         _HOTWORDS_BAD_ENCODING_WARNED.pop(cache_key, None)
     if use_cache:
         _store_cache_entry(cache_key, sig, table)
+    return table, raw
+
+
+def load_hotwords_table(
+    path_str: str | Path | None = None,
+    *,
+    env: Mapping[str, str] | None = None,
+    use_cache: bool = True,
+    strict_encoding: bool = False,
+) -> HotwordsTable:
+    """Load and parse ``personal.txt`` with ``O_NOFOLLOW``, 256 KiB bounded read, and realpath stat caching."""
+    table, _ = _load_hotwords_core(
+        path_str,
+        env=env,
+        use_cache=use_cache,
+        strict_encoding=strict_encoding,
+    )
     return table
+
+
+@dataclass(frozen=True)
+class HotwordsCheckResult:
+    table: HotwordsTable
+    parser_warnings: tuple[str, ...] = ()
+    write_errors: tuple[str, ...] = ()
+    write_warnings: tuple[str, ...] = ()
+    term_lines: Mapping[str, tuple[int, ...]] = field(default_factory=dict)
+    alias_lines: Mapping[str, tuple[tuple[str, int], ...]] = field(default_factory=dict)
+    raw_aliases_by_term: Mapping[str, tuple[str, ...]] = field(default_factory=dict)
+    canonical_display: Mapping[str, str] = field(default_factory=dict)
+
+    @property
+    def ok(self) -> bool:
+        return (
+            self.table.warnings_count == 0
+            and not self.write_errors
+            and not self.write_warnings
+        )
+
+    @property
+    def has_read_error(self) -> bool:
+        return bool(self.table.encoding_error or self.table.file_warnings)
+
+
+def _scan_hotwords_raw_text(
+    raw_text: str,
+    *,
+    table: HotwordsTable | None = None,
+) -> tuple[
+    tuple[str, ...],
+    tuple[str, ...],
+    dict[str, tuple[int, ...]],
+    dict[str, tuple[tuple[str, int], ...]],
+    dict[str, tuple[str, ...]],
+    dict[str, str],
+]:
+    """Validate raw untruncated hotwords lines and collect physical line occurrences for terms/aliases."""
+    clean_text = raw_text[1:] if raw_text.startswith("\ufeff") else raw_text
+    write_errors: list[str] = []
+    write_warnings: list[str] = []
+
+    canonical_display: dict[str, str] = {}
+    term_lines_mut: dict[str, list[int]] = {}
+    alias_lines_mut: dict[str, list[tuple[str, int]]] = {}
+    raw_aliases_by_term: dict[str, list[str]] = {}
+    raw_alias_lows_by_term: dict[str, set[str]] = {}
+    alias_owners: dict[str, set[str]] = {}
+
+    conflict_depth = 0
+    for line_no, line_body in enumerate(_split_physical_lines(clean_text, keepends=False), start=1):
+        cm = _CONFLICT_MARKER_RE.match(line_body)
+        if cm is not None:
+            marker = cm.group(1)
+            if marker == "<<<<<<<":
+                conflict_depth += 1
+                continue
+            if conflict_depth > 0:
+                if marker == ">>>>>>>":
+                    conflict_depth -= 1
+                continue
+        elif conflict_depth > 0:
+            continue
+
+        if any(ch in _UNICODE_LINE_SEPS for ch in line_body):
+            continue
+        cleaned = _strip_line_comment(line_body)
+        if not cleaned or _parse_section_header(cleaned) is not None:
+            continue
+
+        if _ALIAS_SEPARATOR in cleaned:
+            left_raw, right_raw = cleaned.split(_ALIAS_SEPARATOR, 1)
+        else:
+            left_raw, right_raw = cleaned, None
+
+        left = left_raw.strip(" ")
+        if left.startswith("!"):
+            left = left[1:].strip(" ")
+        if left.startswith(r"\!"):
+            left = left[1:]
+
+        try:
+            term = validate_hotword_term(left)
+        except ValueError:
+            continue
+
+        term_low = term.lower()
+        canonical_display.setdefault(term_low, term)
+        term_lines_mut.setdefault(term_low, []).append(line_no)
+        raw_aliases_by_term.setdefault(term_low, [])
+        raw_alias_lows_by_term.setdefault(term_low, set())
+
+        if right_raw is not None:
+            for piece in _ALIAS_SPLIT_RE.split(right_raw):
+                try:
+                    al = validate_hotword_alias(piece)
+                except ValueError as exc:
+                    write_errors.append(f"line {line_no} ({term!r}): {exc}")
+                    continue
+                al_low = al.lower()
+                if al_low == term_low:
+                    write_errors.append(
+                        f"line {line_no} ({term!r}): mishearing alias {al!r} "
+                        f"cannot match its own canonical term {term!r}"
+                    )
+                    continue
+                alias_lines_mut.setdefault(al_low, []).append((canonical_display[term_low], line_no))
+                if al_low not in raw_alias_lows_by_term[term_low]:
+                    raw_alias_lows_by_term[term_low].add(al_low)
+                    raw_aliases_by_term[term_low].append(al)
+                alias_owners.setdefault(al_low, set()).add(canonical_display[term_low])
+
+    all_canonical_lows = set(canonical_display)
+    if table is not None:
+        all_canonical_lows |= {e.term.lower() for e in table.entries}
+
+    for term_low, aliases in raw_aliases_by_term.items():
+        if not aliases:
+            continue
+        term = canonical_display[term_low]
+        other_canonicals = all_canonical_lows - {term_low}
+        try:
+            _, warns = validate_hotword_aliases(
+                term,
+                aliases,
+                existing_canonical_lows=other_canonicals,
+            )
+            write_warnings.extend(warns)
+        except ValueError as exc:
+            write_errors.append(f"{term!r}: {exc}")
+            for al in aliases:
+                if al.lower() in other_canonicals and "conflicts with an existing canonical" not in str(exc):
+                    write_errors.append(
+                        f"{term!r}: mishearing alias {al!r} conflicts with an existing canonical hotword"
+                    )
+                if len(al) == 2:
+                    write_warnings.append(
+                        f"2-character mishearing alias {al!r} for {term!r} may risk colliding with common words; "
+                        "keep only if you observe repeated ASR mishearings"
+                    )
+
+    for al_low, owners in sorted(alias_owners.items()):
+        if len(owners) >= 2:
+            write_errors.append(
+                f"alias {al_low!r} claimed by multiple entries: {', '.join(sorted(owners))}"
+            )
+
+    return (
+        tuple(write_errors),
+        tuple(write_warnings),
+        {k: tuple(v) for k, v in term_lines_mut.items()},
+        {k: tuple(v) for k, v in alias_lines_mut.items()},
+        {k: tuple(v) for k, v in raw_aliases_by_term.items()},
+        canonical_display,
+    )
+
+
+def validate_hotwords_raw_text(
+    raw_text: str,
+    *,
+    table: HotwordsTable | None = None,
+) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """Validate raw untruncated ``personal.txt`` lines with write-side rules before read-side drops/truncation."""
+    eff_table = table if table is not None else parse_hotwords_text(raw_text)
+    write_errors, write_warnings, _, _, _, _ = _scan_hotwords_raw_text(raw_text, table=eff_table)
+    return write_errors, write_warnings
+
+
+def check_hotwords_file(
+    path_str: str | Path | None = None,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> HotwordsCheckResult:
+    """Run strict read-side + untruncated raw-line write-side validation and collect line occurrences."""
+    table, raw_text = _load_hotwords_core(
+        path_str,
+        env=env,
+        use_cache=False,
+        strict_encoding=False,
+    )
+    parser_warnings = tuple(table.diagnostic_warnings())
+    if raw_text is None:
+        return HotwordsCheckResult(table=table, parser_warnings=parser_warnings)
+    (
+        write_errors,
+        write_warnings,
+        term_lines,
+        alias_lines,
+        raw_aliases_by_term,
+        canonical_display,
+    ) = _scan_hotwords_raw_text(raw_text, table=table)
+    return HotwordsCheckResult(
+        table=table,
+        parser_warnings=parser_warnings,
+        write_errors=write_errors,
+        write_warnings=write_warnings,
+        term_lines=term_lines,
+        alias_lines=alias_lines,
+        raw_aliases_by_term=raw_aliases_by_term,
+        canonical_display=canonical_display,
+    )
 
 
 def _inspect_writable_target(target: Path) -> os.stat_result | None:
@@ -1318,12 +1546,41 @@ def _update_entry_lines_flat(
     return out
 
 
+def _find_tier_insert_index(
+    raw_lines: Sequence[str],
+    *,
+    target_tier: int,
+    existing_entries: Mapping[str, HotwordEntry],
+    pin_only_lows: set[str],
+) -> int | None:
+    """Return index of first valid line in ``target_tier`` (or first lower-priority tier if none), else None."""
+    first_exact: int | None = None
+    first_lower: int | None = None
+    for idx, raw_line in enumerate(raw_lines):
+        parsed = _parse_valid_edit_line(raw_line)
+        if parsed is None:
+            continue
+        canon_term, line_raw_aliases, line_pinned = parsed
+        low = canon_term.lower()
+        existing = existing_entries.get(low)
+        eff_pinned = line_pinned or (low in pin_only_lows) or (existing.pinned if existing is not None else False)
+        eff_aliased = bool(existing.aliases) if existing is not None else bool(line_raw_aliases)
+        line_tier = 0 if eff_pinned else (1 if eff_aliased else 2)
+        if line_tier == target_tier:
+            first_exact = idx
+            break
+        if line_tier > target_tier and first_lower is None:
+            first_lower = idx
+    return first_exact if first_exact is not None else first_lower
+
+
 def add_hotwords(
     path: str | Path,
     terms: Sequence[str],
     *,
     aliases: Sequence[str] = (),
     pin: bool = False,
+    top: bool = False,
     env: Mapping[str, str] | None = None,
 ) -> HotwordsEditResult:
     """Add or update hotwords in flat ``personal.txt`` with directory-fd ``flock`` & bidirectional checks."""
@@ -1474,9 +1731,21 @@ def add_hotwords(
             else list(raw_lines)
         )
         if added_lines:
-            if new_raw_lines and not new_raw_lines[-1].endswith("\n"):
-                new_raw_lines[-1] = new_raw_lines[-1] + eol
-            new_raw_lines.extend(f"{ln}{eol}" for ln in added_lines)
+            insert_idx: int | None = None
+            if top:
+                target_tier = 0 if pin else (1 if has_aliases else 2)
+                insert_idx = _find_tier_insert_index(
+                    new_raw_lines,
+                    target_tier=target_tier,
+                    existing_entries=existing_entries,
+                    pin_only_lows=pin_only_lows,
+                )
+            if insert_idx is not None:
+                new_raw_lines[insert_idx:insert_idx] = [f"{ln}{eol}" for ln in added_lines]
+            else:
+                if new_raw_lines and not new_raw_lines[-1].endswith("\n"):
+                    new_raw_lines[-1] = new_raw_lines[-1] + eol
+                new_raw_lines.extend(f"{ln}{eol}" for ln in added_lines)
 
         payload = (b"\xef\xbb\xbf" if has_bom else b"") + "".join(new_raw_lines).encode("utf-8")
         _atomic_write_bytes_0600(target, payload, env=env)
@@ -1498,20 +1767,48 @@ def add_hotword(
     *,
     aliases: Sequence[str] = (),
     pin: bool = False,
+    top: bool = False,
     env: Mapping[str, str] | None = None,
 ) -> HotwordsEditResult:
     """Add or update a single hotword in flat ``personal.txt``."""
-    return add_hotwords(path, [term], aliases=aliases, pin=pin, env=env)
+    return add_hotwords(path, [term], aliases=aliases, pin=pin, top=top, env=env)
+
+
+def _parse_remove_aliases(aliases: Sequence[str]) -> tuple[str, ...]:
+    """Validate and split alias arguments for ``remove --alias``; reject empty/blank values."""
+    clean: list[str] = []
+    seen_low: set[str] = set()
+    for raw_item in aliases:
+        if not isinstance(raw_item, str):
+            raise ValueError(f"mishearing alias must be a string, got {type(raw_item).__name__}")
+        if _has_forbidden_line_chars(raw_item):
+            raise ValueError(f"mishearing alias contains newline or control characters: {raw_item!r}")
+        item_tokens = [piece.strip() for piece in _ALIAS_SPLIT_RE.split(raw_item) if piece.strip()]
+        if not item_tokens:
+            raise ValueError("mishearing alias to remove must not be empty")
+        for token in item_tokens:
+            low = token.lower()
+            if low not in seen_low:
+                seen_low.add(low)
+                clean.append(token)
+    return tuple(clean)
 
 
 def remove_hotwords(
     path: str | Path,
     terms: Sequence[str],
     *,
+    pin: bool = False,
+    aliases: Sequence[str] = (),
     env: Mapping[str, str] | None = None,
 ) -> HotwordsEditResult:
-    """Remove all matching canonical hotword lines (by ``.lower()`` key) from flat ``personal.txt``."""
+    """Remove hotword lines, or strip ``!`` pins / specific ``<-`` aliases in place."""
     clean_terms = dedupe_hotwords_ci([validate_hotword_term(t) for t in terms])
+    has_aliases = bool(aliases)
+    clean_remove_aliases = _parse_remove_aliases(aliases) if has_aliases else ()
+    if has_aliases and len(clean_terms) != 1:
+        raise ValueError("mishearing aliases can only be removed from a single hotword term")
+
     target = Path(path)
     st_pre = _inspect_writable_target(target)
 
@@ -1524,6 +1821,9 @@ def remove_hotwords(
             changed=False,
         )
 
+    partial_edit = bool(pin or has_aliases)
+    target_alias_lows = {a.lower() for a in clean_remove_aliases}
+
     with _hotwords_edit_lock(target, env=env):
         st = _inspect_writable_target(target)
         if st is None:
@@ -1535,31 +1835,107 @@ def remove_hotwords(
             )
         existing_text, has_bom, _, _, _ = _read_full_for_edit(target)
         target_lows = {t.lower() for t in clean_terms}
-        removed_map: dict[str, str] = {}
+        raw_lines = _split_physical_lines(existing_text, keepends=True)
 
-        kept_raw_lines: list[str] = []
+        if not partial_edit:
+            removed_map: dict[str, str] = {}
+            kept_raw_lines: list[str] = []
+            changed = False
+
+            for raw_line in raw_lines:
+                parsed = _parse_valid_edit_line(raw_line)
+                if parsed is not None:
+                    canon_term = parsed[0]
+                    if (low := canon_term.lower()) in target_lows:
+                        removed_map.setdefault(low, canon_term)
+                        changed = True
+                        continue
+                kept_raw_lines.append(raw_line)
+
+            removed = tuple(removed_map[t.lower()] for t in clean_terms if t.lower() in removed_map)
+            not_found = tuple(t for t in clean_terms if t.lower() not in removed_map)
+
+            if changed:
+                payload = (b"\xef\xbb\xbf" if has_bom else b"") + "".join(kept_raw_lines).encode("utf-8")
+                _atomic_write_bytes_0600(target, payload, env=env)
+
+            return HotwordsEditResult(
+                path=target,
+                removed=removed,
+                not_found=not_found,
+                changed=changed,
+            )
+
+        found_map: dict[str, str] = {}
+        updated_map: dict[str, str] = {}
+        unpinned_map: dict[str, str] = {}
+        aliases_removed_list: list[str] = []
+        aliases_removed_seen: set[str] = set()
+        out_raw_lines: list[str] = []
         changed = False
 
-        for raw_line in _split_physical_lines(existing_text, keepends=True):
+        for raw_line in raw_lines:
             parsed = _parse_valid_edit_line(raw_line)
             if parsed is not None:
-                canon_term = parsed[0]
-                if (low := canon_term.lower()) in target_lows:
-                    removed_map.setdefault(low, canon_term)
-                    changed = True
-                    continue
-            kept_raw_lines.append(raw_line)
+                canon_term, line_raw_aliases, line_pinned = parsed
+                low = canon_term.lower()
+                if low in target_lows:
+                    found_map.setdefault(low, canon_term)
+                    did_unpin = bool(pin and line_pinned)
+                    new_pinned = False if pin else line_pinned
+                    if has_aliases:
+                        kept_aliases: list[str] = []
+                        removed_on_line: list[str] = []
+                        for al in line_raw_aliases:
+                            if al.lower() in target_alias_lows:
+                                removed_on_line.append(al)
+                            else:
+                                kept_aliases.append(al)
+                    else:
+                        kept_aliases = list(line_raw_aliases)
+                        removed_on_line = []
 
-        removed = tuple(removed_map[t.lower()] for t in clean_terms if t.lower() in removed_map)
-        not_found = tuple(t for t in clean_terms if t.lower() not in removed_map)
+                    if did_unpin or removed_on_line:
+                        rewritten = _rewrite_raw_line_with_entry(
+                            raw_line,
+                            HotwordEntry(
+                                term=canon_term,
+                                aliases=tuple(kept_aliases),
+                                pinned=new_pinned,
+                            ),
+                        )
+                        out_raw_lines.append(rewritten)
+                        changed = True
+                        updated_map.setdefault(low, canon_term)
+                        if did_unpin:
+                            unpinned_map.setdefault(low, canon_term)
+                        for al in removed_on_line:
+                            al_low = al.lower()
+                            if al_low not in aliases_removed_seen:
+                                aliases_removed_seen.add(al_low)
+                                aliases_removed_list.append(al)
+                        continue
+            out_raw_lines.append(raw_line)
+
+        updated = tuple(updated_map[t.lower()] for t in clean_terms if t.lower() in updated_map)
+        unpinned = tuple(unpinned_map[t.lower()] for t in clean_terms if t.lower() in unpinned_map)
+        skipped = tuple(
+            found_map[t.lower()]
+            for t in clean_terms
+            if t.lower() in found_map and t.lower() not in updated_map
+        )
+        not_found = tuple(t for t in clean_terms if t.lower() not in found_map)
 
         if changed:
-            payload = (b"\xef\xbb\xbf" if has_bom else b"") + "".join(kept_raw_lines).encode("utf-8")
+            payload = (b"\xef\xbb\xbf" if has_bom else b"") + "".join(out_raw_lines).encode("utf-8")
             _atomic_write_bytes_0600(target, payload, env=env)
 
         return HotwordsEditResult(
             path=target,
-            removed=removed,
+            updated=updated,
+            unpinned=unpinned,
+            aliases_removed=tuple(aliases_removed_list),
+            skipped=skipped,
             not_found=not_found,
             changed=changed,
         )
@@ -1569,10 +1945,12 @@ def remove_hotword(
     path: str | Path,
     term: str,
     *,
+    pin: bool = False,
+    aliases: Sequence[str] = (),
     env: Mapping[str, str] | None = None,
 ) -> HotwordsEditResult:
-    """Remove a single hotword (and all duplicate lines matching its ``.lower()`` key)."""
-    return remove_hotwords(path, [term], env=env)
+    """Remove a single hotword, or strip its ``!`` pin / specific ``<-`` aliases in place."""
+    return remove_hotwords(path, [term], pin=pin, aliases=aliases, env=env)
 
 
 def sanitize_openai_keyword(word: str) -> str:
@@ -2146,7 +2524,7 @@ def summarize_stage2_hotwords_budget(
 
 
 def format_stage2_budget_line(summary: Stage2HotwordsBudgetSummary, *, name: str = "") -> str:
-    """Format a compact Stage 2 budget line such as ``stage2: 12/200 items, 240/3000 chars [OK]``."""
+    """Format a compact Stage 2 budget line such as ``stage2: 12/350 items, 240/3000 chars [OK]``."""
     if name:
         label = name
     elif summary.scopes:

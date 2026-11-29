@@ -66,7 +66,7 @@
 - **置顶（`!`）与可选空耳（`<-`）**：核心词加 `!` 置顶（如 `!Antigravity` 或 `agent-voice-input hotwords add Antigravity --pin`）；顽固误听写 `规范词 <- 误识1, 误识2` 或 `agent-voice-input hotwords add Harness --alias 哈尼斯,哈尼思`（单条最多 5 个误识、拒单字、双字提醒、多词共享的歧义别名自动隐藏且保留两侧规范词）。一阶段 ASR 仅收规范词，二阶段/单跳用空耳纠偏。
 - **双阶段配额预算**：
   - **一阶段 ASR**：按权重分层（`! 置顶` > `带空耳` > `普通词`，层内保留文件行序）。`general` 模式 100% 归个人词；`agent` 模式为仓库/会话动态词保底至少 30% 并自动回流空位（阿里百炼 **150 词 / 1,800 字**、豆包 **50 词 / 1,000 字**、OpenAI `keywords[]` **50 词**、OpenRouter `keyterms` **50 词**、Whisper **35 词 / 353 字**；`deepseek-asr` 由二阶段兜底）。
-  - **二阶段 / 单跳块 0（`<vocabulary_hints>`）**：同样按优先级分层（`!` 置顶 → 有效 `<-` 别名 → 普通词，各层内保持文件行序）选取前 **200 条 / 3,000 字**（双模式统一生效）。随时用 `agent-voice-input hotwords list [--json]` 查看用量与告警。
+  - **二阶段 / 单跳块 0（`<vocabulary_hints>`）**：同样按优先级分层（`!` 置顶 → 有效 `<-` 别名 → 普通词，各层内保持文件行序）选取前 **350 条 / 3,000 字**（双模式统一生效）。随时用 `agent-voice-input hotwords list [--json]` 查看用量与告警。
 - **两条 Agent 协作纪律**：**改 `personal.txt` 前必须先展示 diff 经你确认再落盘；不要凭空猜空耳，实战撞见真实错听后再补 `<-` 映射**。
 
 ```text

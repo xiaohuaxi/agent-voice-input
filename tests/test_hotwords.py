@@ -978,12 +978,12 @@ class DualTrackOrderingAndProjectionTests(unittest.TestCase):
             ["置顶中文", "ZebraPin", "Beta", "中文别名词", "豆包", "飞书", "Alpha", "AmbigOnly", "AmbigTwo"],
         )
 
-    def test_quota_specs_and_dashscope_150_1800_and_single_hop_200_3000(self) -> None:
+    def test_quota_specs_and_dashscope_150_1800_and_single_hop_350_3000(self) -> None:
         self.assertEqual(HOTWORDS_QUOTA_SPECS["dashscope"].max_terms, 150)
         self.assertEqual(HOTWORDS_QUOTA_SPECS["dashscope"].max_chars, 1800)
-        self.assertEqual(STAGE2_HOTWORDS_MAX_ITEMS, 200)
+        self.assertEqual(STAGE2_HOTWORDS_MAX_ITEMS, 350)
         self.assertEqual(STAGE2_HOTWORDS_MAX_CHARS, 3000)
-        self.assertEqual(SINGLE_HOP_HOTWORDS_MAX_ITEMS, 200)
+        self.assertEqual(SINGLE_HOP_HOTWORDS_MAX_ITEMS, 350)
         self.assertEqual(SINGLE_HOP_HOTWORDS_MAX_CHARS, 3000)
 
         self.assertEqual(resolve_hotwords_quota_spec("doubao").key, "doubao")
@@ -1272,13 +1272,14 @@ class DualTrackOrderingAndProjectionTests(unittest.TestCase):
             "Term (ASR has misheard as: aa, b1, b2, b3, b4)",
         )
 
-        # 2. Item budget 200 items
-        many_short = [HotwordEntry(f"T{i:03d}") for i in range(215)]
-        kept_200, dropped_15, used_200 = budget_stage2_hotwords(many_short)
-        self.assertEqual(len(kept_200), STAGE2_HOTWORDS_MAX_ITEMS)
+        # 2. Item budget 350 items (short 4-char entries fit well under 3,000-char cap)
+        many_short = [HotwordEntry(f"T{i:03d}") for i in range(365)]
+        kept_350, dropped_15, used_350 = budget_stage2_hotwords(many_short)
+        self.assertEqual(len(kept_350), STAGE2_HOTWORDS_MAX_ITEMS)
         self.assertEqual(len(dropped_15), 15)
-        self.assertEqual(dropped_15[0].term, "T200")
-        self.assertEqual(used_200, len("\n".join(format_stage2_entry_line(e) for e in kept_200)))
+        self.assertEqual(dropped_15[0].term, "T350")
+        self.assertEqual(used_350, len("\n".join(format_stage2_entry_line(e) for e in kept_350)))
+        self.assertLess(used_350, STAGE2_HOTWORDS_MAX_CHARS)
 
         # 3. Regression fix: oversized FIRST or MIDDLE entry is skipped, allowing shorter trailing entries to fit!
         first_huge = [

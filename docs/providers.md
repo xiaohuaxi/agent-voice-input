@@ -13,7 +13,7 @@
 | **Doubao (`doubao`)** `✅` | `bigmodel` | **50 terms / 1,000 chars** + dialogue | Fast Mainland China alternative; single-header `DOUBAO_SPEECH_API_KEY` (no `APP_ID` required) |
 | **OpenAI (`openai`)** `✅` | `gpt-transcribe` *(also `gpt-4o-transcribe`)* | Native `keywords[]` (**50 terms** on `gpt-transcribe`) | Strong English & multilingual STT; pairs natively with `gpt-6-luna` refinement |
 | **DeepSeek (`deepseek`)** `✅` | `deepseek-asr` | None *(rely on Stage 2 refiner)* | Official `/v1/tools/asr` with 21-language auto-detect; ultra-low cost single-key two-stage |
-| **Google Gemini (`gemini`)** `✅` | `gemini-3.7-flash` | Stage 2-grade **200 items / 3,000 chars** + 50K context | Native **single-hop** multimodal audio + context refinement (skips Stage 2) |
+| **Google Gemini (`gemini`)** `✅` | `gemini-3.7-flash` | Stage 2-grade **350 items / 3,000 chars** + 50K context | Native **single-hop** multimodal audio + context refinement (skips Stage 2) |
 
 ## Stage 2 (Refiner) Quality Tiers
 

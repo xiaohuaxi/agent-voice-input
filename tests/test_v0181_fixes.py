@@ -79,19 +79,19 @@ def _make_pcm_wav(*, duration_sec: float = 0.5, amp: int = 8000, sr: int = 16000
 
 
 class TestStage2HotwordsAndDoubaoV0181(unittest.TestCase):
-    def test_stage2_over_200_mixed_cjk_english_preserves_file_order_without_az_line_jumping(self) -> None:
+    def test_stage2_over_350_mixed_cjk_english_preserves_file_order_without_az_line_jumping(self) -> None:
         lines: list[str] = []
-        # Top plain Chinese + Z-starting English terms (150 entries)
+        # Top plain Chinese + Z-starting English terms (210 short entries)
         for i in range(60):
-            lines.append(f"中文专名{i:03d}")
-        for i in range(90):
-            lines.append(f"ZetaTerm{i:03d}")
-        # Mid plain entries (30 entries)
-        for i in range(30):
-            lines.append(f"MidTerm{i:03d}")
+            lines.append(f"中文{i:03d}")
+        for i in range(150):
+            lines.append(f"Z{i:03d}")
+        # Mid plain entries (120 short entries)
+        for i in range(120):
+            lines.append(f"M{i:03d}")
         # Bottom A-starting English entries (40 entries) that used to jump ahead of Chinese/Z terms
         for i in range(40):
-            lines.append(f"AlphaBottom{i:03d}")
+            lines.append(f"A{i:03d}")
         # Effective aliased entries near bottom (should go to tier 1 in file order)
         lines.append("中文别名 <- 误听一")
         lines.append("ZebraAlias <- 斑马误听")
@@ -105,11 +105,12 @@ class TestStage2HotwordsAndDoubaoV0181(unittest.TestCase):
         summary = summarize_stage2_hotwords_budget(table)
         block = format_stage2_vocabulary_hints(ordered)
 
-        self.assertEqual(len(kept), 200)
+        self.assertEqual(len(kept), 350)
         self.assertEqual(len(dropped), 24)
-        self.assertEqual(summary.kept_count, 200)
+        self.assertEqual(summary.kept_count, 350)
         self.assertEqual(summary.dropped_count, 24)
         self.assertEqual(summary.used_chars, used_chars)
+        self.assertLess(used_chars, 3000)
 
         kept_terms = [e.term for e in kept]
         dropped_terms = [e.term for e in dropped]
@@ -118,13 +119,13 @@ class TestStage2HotwordsAndDoubaoV0181(unittest.TestCase):
         self.assertEqual(kept_terms[:2], ["置顶中文词", "ZebraPin"])
         # Tier 1 (effective aliases) preserves file order
         self.assertEqual(kept_terms[2:4], ["中文别名", "ZebraAlias"])
-        # Tier 2 (plain) keeps ALL 60 top Chinese + 90 ZetaTerm + 30 MidTerm + first 16 AlphaBottom in file order
-        self.assertEqual(kept_terms[4:64], [f"中文专名{i:03d}" for i in range(60)])
-        self.assertEqual(kept_terms[64:154], [f"ZetaTerm{i:03d}" for i in range(90)])
-        self.assertEqual(kept_terms[154:184], [f"MidTerm{i:03d}" for i in range(30)])
-        self.assertEqual(kept_terms[184:200], [f"AlphaBottom{i:03d}" for i in range(16)])
-        # Bottom 24 AlphaBottom terms are dropped (zero A-Z line jumping!)
-        self.assertEqual(dropped_terms, [f"AlphaBottom{i:03d}" for i in range(16, 40)])
+        # Tier 2 (plain) keeps ALL 60 top Chinese + 150 Z + 120 M + first 16 A in file order
+        self.assertEqual(kept_terms[4:64], [f"中文{i:03d}" for i in range(60)])
+        self.assertEqual(kept_terms[64:214], [f"Z{i:03d}" for i in range(150)])
+        self.assertEqual(kept_terms[214:334], [f"M{i:03d}" for i in range(120)])
+        self.assertEqual(kept_terms[334:350], [f"A{i:03d}" for i in range(16)])
+        # Bottom 24 A terms are dropped (zero A-Z line jumping!)
+        self.assertEqual(dropped_terms, [f"A{i:03d}" for i in range(16, 40)])
         self.assertEqual(list(summary.dropped), dropped_terms)
 
         # Rendered <vocabulary_hints> preserves the exact selected priority/file order
@@ -133,17 +134,17 @@ class TestStage2HotwordsAndDoubaoV0181(unittest.TestCase):
         self.assertEqual(body_lines[1], "ZebraPin")
         self.assertTrue(body_lines[2].startswith("中文别名 (ASR has misheard as:"))
         self.assertTrue(body_lines[3].startswith("ZebraAlias (ASR has misheard as:"))
-        self.assertEqual(body_lines[4], "中文专名000")
-        self.assertEqual(body_lines[-1], "AlphaBottom015")
+        self.assertEqual(body_lines[4], "中文000")
+        self.assertEqual(body_lines[-1], "A015")
 
-    def test_stage2_char_budget_truncates_under_200_items_and_skips_oversized_entry(self) -> None:
-        # 50 entries each ~65 chars (with aliases) -> hits 3,000 chars before 200 items,
+    def test_stage2_char_budget_truncates_under_350_items_and_skips_oversized_entry(self) -> None:
+        # 70 entries each ~40+ chars (with aliases) -> hits 3,000 chars well before 350 items,
         # and still fits a trailing short term after skipping an oversized entry.
         lines = [f"LongTerm{i:02d} <- {'误听' * 6}{i:02d}" for i in range(70)]
         lines.append("ShortFit")
         table = parse_hotwords_text("\n".join(lines) + "\n")
         kept, dropped, used_chars = budget_stage2_hotwords(order_stage2_entries(table.entries))
-        self.assertLess(len(kept), 200)
+        self.assertLess(len(kept), 350)
         self.assertLessEqual(used_chars, 3000)
         self.assertTrue(dropped)
         self.assertIn("ShortFit", [e.term for e in kept])
