@@ -4,6 +4,7 @@ from __future__ import annotations
 import array
 import math
 import os
+import re
 import sys
 from typing import Mapping
 
@@ -244,20 +245,41 @@ def format_copied_hud_text(reason: str = "", lang: str = "en") -> str:
     return pair[0] if zh else pair[1]
 
 
-def format_refiner_fallback_hud_text(
-    warning: str = "",
-    *,
-    copied_only: bool = False,
-    lang: str = "en",
-) -> str:
-    """Format bilingual non-blocking HUD warning copy when Stage 2 refiner falls back to Stage 1 text."""
-    low = (warning or "").strip().lower()
-    zh = (lang or "en").strip().lower() == "zh"
-    if any(
+_MISSING_KEY_RE = re.compile(
+    r"\bmissing\b[^\n]{0,40}\bapi key\b|\bapi_key_env\b[^\n]{0,60}\bnot set\b"
+)
+_HTTP_AUTH_CODE_RE = re.compile(r"(?<!\d)(?:401|403)(?!\.\d|\s*(?:ms|s|sec|b|kb|mb)\b|\d)")
+_HTTP_QUOTA_CODE_RE = re.compile(r"(?<!\d)(?:402|429)(?!\.\d|\s*(?:ms|s|sec|b|kb|mb)\b|\d)")
+_HTTP_NOT_FOUND_CODE_RE = re.compile(r"(?<!\d)404(?!\.\d|\s*(?:ms|s|sec|b|kb|mb)\b|\d)")
+
+_REFINER_FALLBACK_COPY: dict[str, tuple[str, str]] = {
+    "auth": ("精修鉴权失败", "refiner auth error"),
+    "quota": ("精修额度/限流", "refiner quota/limit"),
+    "model": ("精修模型不可用", "refiner model error"),
+    "timeout": ("精修超时", "refiner timeout"),
+}
+
+_ASR_ERROR_COPY: dict[str, tuple[str, str]] = {
+    "missing_ffmpeg": ("缺少 ffmpeg", "ffmpeg not found"),
+    "missing_key": ("未配语音 Key", "missing ASR key"),
+    "auth": ("语音鉴权失败", "ASR auth failed"),
+    "quota": ("语音额度/限流", "ASR quota/rate limit"),
+    "timeout": ("语音网络超时", "ASR network timeout"),
+}
+
+
+def _classify_upstream_error(text: str) -> str:
+    """Classify an upstream/local error string into a bounded safe category."""
+    low = (text or "").strip().lower()
+    if not low:
+        return "unknown"
+    if "ffmpeg binary not found" in low:
+        return "missing_ffmpeg"
+    if _MISSING_KEY_RE.search(low):
+        return "missing_key"
+    if _HTTP_AUTH_CODE_RE.search(low) or any(
         tok in low
         for tok in (
-            "401",
-            "403",
             "unauthorized",
             "invalid api key",
             "invalid_api_key",
@@ -267,12 +289,10 @@ def format_refiner_fallback_hud_text(
             "forbidden",
         )
     ):
-        reason_zh, reason_en = "精修鉴权失败", "refiner auth error"
-    elif any(
+        return "auth"
+    if _HTTP_QUOTA_CODE_RE.search(low) or any(
         tok in low
         for tok in (
-            "402",
-            "429",
             "quota",
             "insufficient",
             "rate limit",
@@ -283,11 +303,10 @@ def format_refiner_fallback_hud_text(
             "credit",
         )
     ):
-        reason_zh, reason_en = "精修额度/限流", "refiner quota/limit"
-    elif any(
+        return "quota"
+    if _HTTP_NOT_FOUND_CODE_RE.search(low) or any(
         tok in low
         for tok in (
-            "404",
             "not found",
             "model_not_found",
             "unsupported model",
@@ -295,8 +314,8 @@ def format_refiner_fallback_hud_text(
             "no such model",
         )
     ):
-        reason_zh, reason_en = "精修模型不可用", "refiner model error"
-    elif any(
+        return "model"
+    if any(
         tok in low
         for tok in (
             "timeout",
@@ -308,14 +327,42 @@ def format_refiner_fallback_hud_text(
             "reset by peer",
         )
     ):
-        reason_zh, reason_en = "精修超时", "refiner timeout"
-    else:
-        reason_zh, reason_en = "精修失败", "refiner failed"
+        return "timeout"
+    return "unknown"
+
+
+def format_refiner_fallback_hud_text(
+    warning: str = "",
+    *,
+    copied_only: bool = False,
+    lang: str = "en",
+) -> str:
+    """Format bilingual non-blocking HUD warning copy when Stage 2 refiner falls back to Stage 1 text."""
+    zh = (lang or "en").strip().lower() == "zh"
+    kind = _classify_upstream_error(warning)
+    reason_zh, reason_en = _REFINER_FALLBACK_COPY.get(kind, ("精修失败", "refiner failed"))
     if zh:
         prefix = "⚠ 已复制原文" if copied_only else "⚠ 已贴原文"
         return f"{prefix}({reason_zh})"
     prefix = "⚠ Raw copied" if copied_only else "⚠ Raw pasted"
     return f"{prefix} ({reason_en})"
+
+
+def format_asr_error_hud_text(
+    err_text: str = "",
+    *,
+    saved_for_retry: bool = False,
+    lang: str = "en",
+) -> str:
+    """Format fixed redacted bilingual HUD copy for Stage 1 ASR or capture errors (never echoes raw error text)."""
+    zh = (lang or "en").strip().lower() == "zh"
+    kind = _classify_upstream_error(err_text)
+    reason_zh, reason_en = _ASR_ERROR_COPY.get(kind, ("识别失败", "Transcription failed"))
+    if zh:
+        suffix = "，已存录音可重试" if saved_for_retry else ""
+        return f"✕ {reason_zh}{suffix}"
+    suffix = ", audio saved for retry" if saved_for_retry else ""
+    return f"✕ {reason_en}{suffix}"
 
 
 def format_bg_count_badge(bg_count: int) -> str:
@@ -388,6 +435,7 @@ __all__ = [
     "VALID_UI_LANGUAGES",
     "VALID_UI_POSITIONS",
     "default_hud_duration_ms",
+    "format_asr_error_hud_text",
     "format_bg_count_badge",
     "format_copied_hud_text",
     "format_countdown_hint",

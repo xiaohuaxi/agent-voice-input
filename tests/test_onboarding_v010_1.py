@@ -515,15 +515,21 @@ class V0101OnboardingAutoRefinerAndCliTests(unittest.TestCase):
             self.assertEqual(loaded_cfg.asr.provider, "auto")
             self.assertEqual(loaded_cfg.refiner.provider, "auto")
 
-            # Re-running without --force keeps existing user edits untouched (even if syntax-broken)
+            # Re-running without --force keeps existing user edits untouched (even if syntax-broken),
+            # but honestly reports the error and returns RC=1 instead of pretending success.
             toml_p.write_text("broken = [unterminated\n", encoding="utf-8")
             gi_p.write_text("# custom user gitignore\n/*\n!/hotwords/\n", encoding="utf-8")
-            out2 = io.StringIO()
-            with mock.patch.dict(os.environ, env, clear=True), mock.patch("sys.stdout", out2):
+            out2, err2 = io.StringIO(), io.StringIO()
+            with (
+                mock.patch.dict(os.environ, env, clear=True),
+                mock.patch("sys.stdout", out2),
+                mock.patch("sys.stderr", err2),
+            ):
                 rc2 = cli_mod.main(["init"])
-            self.assertEqual(rc2, 0)
+            self.assertEqual(rc2, 1)
             self.assertIn("Config    kept ", out2.getvalue())
             self.assertIn("Gitignore kept ", out2.getvalue())
+            self.assertIn(str(toml_p), err2.getvalue())
             self.assertEqual(toml_p.read_text(encoding="utf-8"), "broken = [unterminated\n")
 
             # Symlink protection on --force: replaces symlink entry itself, NEVER overwrites victim target,

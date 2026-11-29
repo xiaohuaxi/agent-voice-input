@@ -602,6 +602,8 @@ def build_daemon_status_response(
     hotwords: Mapping[str, Any] | None = None,
     archive: Mapping[str, Any] | None = None,
     hotkey: Mapping[str, Any] | str | None = None,
+    config_sig: str = "",
+    config_path: str = "",
 ) -> dict[str, Any]:
     """Assemble the JSON-serializable response payload for a ``status`` control command."""
     import copy
@@ -623,6 +625,10 @@ def build_daemon_status_response(
         "shim_ok": shim_ok,
         "last_result": dict(last_result),
     }
+    if config_sig:
+        resp["config_sig"] = config_sig
+    if config_path:
+        resp["config_path"] = config_path
     if shim_error:
         resp["shim_error"] = shim_error
     if remote_hosts:
@@ -689,8 +695,10 @@ def describe_daemon_drift(
     *,
     current_version: str = __version__,
     current_build_id: str | None = None,
+    current_config_sig: str | None = None,
+    current_config_path: str | None = None,
 ) -> dict[str, Any]:
-    """Compare a running daemon's reported version/build_id against the current CLI process."""
+    """Compare a running daemon's reported version/build_id (and optional config metadata) against the current CLI process."""
     run_ver = str(daemon_status.get("version") or "").strip()
     run_bid = str(daemon_status.get("build_id") or "").strip()
     cur_bid = current_build_id if current_build_id is not None else compute_package_build_id()
@@ -706,6 +714,20 @@ def describe_daemon_drift(
         reason = f"code updated on disk ({run_bid} -> {cur_bid})"
     else:
         reason = ""
+
+    run_csig = str(daemon_status.get("config_sig") or "").strip()
+    cur_csig = str(current_config_sig or "").strip()
+    config_drift = bool(run_csig and cur_csig and run_csig != cur_csig)
+    if config_drift:
+        run_cpath = str(daemon_status.get("config_path") or "").strip()
+        cur_cpath = str(current_config_path or "").strip()
+        if run_cpath and cur_cpath and run_cpath != cur_cpath:
+            config_drift_reason = "config source differs from running daemon"
+        else:
+            config_drift_reason = "config.toml/.env changed since daemon start"
+    else:
+        config_drift_reason = ""
+
     return {
         "drifted": drifted,
         "running_version": run_ver,
@@ -713,6 +735,8 @@ def describe_daemon_drift(
         "current_version": current_version,
         "current_build_id": cur_bid,
         "reason": reason,
+        "config_drift": config_drift,
+        "config_drift_reason": config_drift_reason,
     }
 
 

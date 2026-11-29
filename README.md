@@ -113,7 +113,7 @@ agent-voice-input start | restart | stop                      # Manage backgroun
 agent-voice-input status [--history N] [--json]               # Health, active pipeline, archive & hotwords
 agent-voice-input doctor [--ping] [--remote] [--json]         # Audio, shim, credentials, hooks & live ping
 agent-voice-input diagnose [--last N] [--json]                # Latency p50, cache hits & redacted log tail
-agent-voice-input retry [--list] [--print]                    # Recover stashed failed recordings
+agent-voice-input retry --list | retry 1 --dry-run            # Inspect/recover stashed clips (no paste)
 agent-voice-input hotwords list|add|remove|path               # Manage personal.txt (!pin & <- aliases)
 agent-voice-input once --duration 4 --dry-run                 # Test capture & refinement without pasting
 agent-voice-input integrate [--status] [--dry-run] [--json]   # Optional multi-window CLI hooks

@@ -65,7 +65,7 @@ from .hotwords import (
     order_stage2_entries,
     resolve_personal_hotwords_path,
 )
-from .hud import is_toast_hud_state, resolve_ui_language
+from .hud import format_asr_error_hud_text, is_toast_hud_state, resolve_ui_language
 from .platform_common import (
     ForegroundWindow,
     MicrophoneUnavailableError,
@@ -2123,15 +2123,20 @@ class _OriginWindowProbe:
 
 
 def classify_capture_error(
-    exc: Exception, redact_fn: Callable[[Exception], str]
-) -> tuple[str, str, str, int]:
-    """Return ``(redacted_error, skipped_reason, hud_state, hud_duration_ms)`` for capture failures."""
+    exc: Exception, redact_fn: Callable[[Exception], str], *, lang: str = "en"
+) -> tuple[str, str, str, int, str]:
+    """Return ``(redacted_error, skipped_reason, hud_state, hud_duration_ms, hud_text)`` for capture failures."""
     err = redact_fn(exc)
     is_mic_err = isinstance(exc, (NoMicrophoneError, MicrophoneUnavailableError))
     err_reason = str(getattr(exc, "reason_code", "no_mic")) if is_mic_err else ""
     err_hud_state = str(getattr(exc, "hud_state", "no_mic")) if is_mic_err else "error"
     err_hud_dur = 2200 if err_hud_state == "no_mic" else 0
-    return err, err_reason, err_hud_state, err_hud_dur
+    err_hud_text = (
+        format_asr_error_hud_text(err, saved_for_retry=False, lang=lang)
+        if (not is_mic_err and "ffmpeg binary not found" in err.lower())
+        else ""
+    )
+    return err, err_reason, err_hud_state, err_hud_dur, err_hud_text
 
 
 def finalize_commit_slot_outcome(
@@ -2460,7 +2465,7 @@ def plan_commit_hud_calls(
             hud_calls.append(
                 (
                     hud_st,
-                    copied_hud_text if hud_st == "refiner_fallback" else "",
+                    copied_hud_text,
                     hud_dur_ms,
                     None,
                     clear_main_for_toast,
@@ -2475,7 +2480,7 @@ def plan_commit_hud_calls(
             hud_calls.append(("copied", copied_hud_text, hud_dur_ms, "toast", False, None, 0))
         elif hud_st and is_toast_hud_state(hud_st):
             hud_calls.append(
-                (hud_st, copied_hud_text if hud_st == "refiner_fallback" else "", hud_dur_ms, None, False, None, 0)
+                (hud_st, copied_hud_text, hud_dur_ms, None, False, None, 0)
             )
         play_beep = beep_k
     else:
@@ -2483,7 +2488,7 @@ def plan_commit_hud_calls(
             hud_calls.append(
                 (
                     hud_st,
-                    copied_hud_text if hud_st in ("copied", "refiner_fallback") else "",
+                    copied_hud_text,
                     hud_dur_ms,
                     None,
                     True if is_toast_hud_state(hud_st) else None,

@@ -3873,6 +3873,7 @@ class DaemonStateMachineAndSocketTests(unittest.TestCase):
             call_seq: list[str] = []
             with (
                 mock.patch.dict(os.environ, env, clear=True),
+                mock.patch.object(cli_mod, "_macos_gui_preflight", return_value=cli_mod._MacosGuiPreflight(checked=False)),
                 mock.patch.object(cli_mod, "_cmd_stop", side_effect=lambda _e, **_kw: (call_seq.append("stop") or 0)),
                 mock.patch.object(
                     cli_mod,

@@ -90,7 +90,7 @@
 - **二阶段协议与思考档位（`refiner.api`、`effort`、`session_max_turns`）**：`refiner.api = "auto"` 将 `codex` 与官方 `openai` 路由至无状态 HTTP `/responses`（`store=false`、`stream=true`），`agy` 走 `agy acp` stdio JSON-RPC，`gemini` 走 `:generateContent`，其余走 `/chat/completions`。`asr.effort` / `refiner.effort` 默认留空 `""`（精修端 `codex`/`agy`/`openai`/`openrouter` 为 `"low"`，其余及一阶段单跳为 `"none"`），支持 `"default"` 或 `"none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max"`。`agy` 的 `refiner.session_max_turns = 0` 按 200K 淘汰或词表变化自然轮换。
 - **附加偏好指令、前缀缓存与冷启动回退**：通过 `refiner.extra_instructions` 追加个人偏好（上限 20 条 / 2,000 字，两段式与单跳统一生效）。近期对话（`context_max_chars = 200000`）按 `50K` 封口块前置，末尾拼装 `<workspace_git_status>` 与 `<asr_draft_to_clean>`。新开空/极短会话时，`cold_start_fallback = "auto"`（或 `"hotwords"` / `"off"`）从同目录历史会话补热词并前置 1 块冻结的 `<= 25K` `<prior_session_reference>`。
 - **静音压缩、同渠道重试与可选本地归档（`[audio]`、`max_retries`、`[archive]`）**：
-  - `[audio].silence_trim = "balanced" | "conservative" | "off"` 上传前压缩长思考停顿；支持最长 10 分钟口述（超 3 分钟按停顿自动切分）；失败或取消在途任务的录音以 `0600` 暂存于 `failed/`（24h 内最多 10 条）供 `retry` 恢复。
+  - `[audio].silence_trim = "balanced" | "conservative" | "off"` 上传前压缩长思考停顿；支持最长 10 分钟口述（超 3 分钟按停顿自动切分）；失败或取消在途任务的录音以 `0600` 暂存于 `failed/`（24h 内最多 10 条）——建议用 `agent-voice-input retry --list` 查看并以 `agent-voice-input retry 1 --dry-run` 无粘贴安全重跑（仍会请求所配云端模型；默认 `retry` 会尝试向当前前台窗口粘贴）。
   - 两阶段默认 `max_retries = 2`（`0..10`），受阶段 `timeout_sec` 与 9 秒建连/TLS 上限约束。
   - `[archive]` 默认全关（`0700` 目录 / `0600` 文件、受 `.gitignore` 拦截，在 `status`/`doctor`/`start` 中展示 `Archive:` 摘要）：`save_transcripts = true` 按月追加 **14 字段** 纯转录 JSONL（含 ASR 草稿、终稿及向后兼容的 `agent` / `agent_session_id`，在 `general` 模式或旧版 12 字段记录下缺省/`null`，绝不写上下文/热词/凭据）至 `~/.agent-voice-input/transcripts/YYYY-MM.jsonl`；`save_audio = true` 归档有效录音为 `16 kHz` `64 kbps` MP3 至 `~/.agent-voice-input/audio/<id>.mp3`（`audio_max_count = 1000`，`0` 不淘汰）。转录、音频与 `diag.jsonl` 共享短 ID（`YYYYMMDD-HHMMSS-<4hex>`）。
 
@@ -137,8 +137,10 @@
   macOS Homebrew Python 与较新 Debian/Ubuntu 系统 Python 默认启用 **PEP 668（`externally-managed-environment`）**，在系统环境裸跑 `pip install` 会报错拦截。请改用 `install.sh` 或 `uv tool install --python '>=3.10' agent-voice-input` 独立安装，或直接克隆仓库软链 `bin/agent-voice-input` 零依赖直跑。
 - **MacBook 没有右 Ctrl 键怎么办？**  
   无论是否运行过 `init`，MacBook 内置键盘均自动默认 `key = "RCommand"`（右 Command），台式 Mac（Mac mini 等）与 Windows/WSL2 默认 `key = "RControl"`。避坑提示：`ROption` 撞豆包输入法，`Fn` 撞 macOS 系统 🌐 键（如要用 `Fn` 需在 系统设置 → 键盘 将「按下 🌐 键时」设为**不执行任何操作**），`RShift` 撞第三方中文输入法单按切中英文。随时可在 `config.toml` 修改 `[hotkey]` 后 `agent-voice-input restart`，并用 `agent-voice-input key-test` 确认键码。
-- **为什么通过 SSH 在 macOS 上启动守护进程录不到声音？**  
-  macOS 的麦克风 TCC 权限归属责任图形进程，经 `sshd`（或 `launchd`）拉起的守护进程会被系统静默喂全 0 静音帧。请务必在本机已授权的图形终端（如 Ghostty 或 `Terminal.app`）里执行 `agent-voice-input start` / `restart`。
+- **为什么通过 SSH 在 macOS 上启动/重启守护进程会被拦截或录不到声音？**  
+  macOS 的麦克风 TCC 权限归属责任图形进程，经 `sshd`（或 `launchd`）拉起的守护进程会被系统静默喂全 0 静音帧。因此当系统探针回报 `has_graphic_session=false` 时，冷启动 `start` 与 `restart` 会主动拦截（`restart` 不会先杀掉本机正在运行的健康服务）。请新开一个**非 `tmux` 的本机图形终端窗口**（如 Ghostty、iTerm2 或 `Terminal.app`）执行 `agent-voice-input start` / `restart`。
+- **`doctor --ping` 里一阶段语音正常、仅二阶段精修失败，还能先用吗？**  
+  可以。`doctor --ping` 仍会严格返回非零退出码并在 `Next:` 分流提示旁路：若是鉴权或额度问题，可直接运行 `agent-voice-input start`，精修失败时会自动回退并按正常规则粘贴/复制识别原稿；若是网络超时，可先用 `agent-voice-input once --duration 4 --dry-run --refiner off` 验证，或暂设 `refiner.provider = "off"` 避免每句等待超时。
 - **为什么 WSL2 下无法自动粘贴到 Windows 管理员窗口？**  
   Windows UIPI 机制限制非提权 `win_shim` 向管理员窗口发送模拟粘贴按键；此时精修结果已安全留存在剪贴板，手动按 `Ctrl+V` 即可。
 - **后台守护进程怎么走代理？**  

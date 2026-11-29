@@ -1345,7 +1345,7 @@ class CliTextUxDriftAndIntegrateTipTests(unittest.TestCase):
 
             expected_tip_block = (
                 "Tip       run 'agent-voice-input integrate' (for claude, codex)\n"
-                "          Without it, multi-window sessions may lose context or mix up project terms."
+                "          Only needed if running multiple non-tmux windows in the same directory; without it, multi-window sessions may lose context or mix up project terms."
             )
 
             # 1. No supported CLIs installed -> silent

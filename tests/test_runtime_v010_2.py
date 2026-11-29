@@ -314,6 +314,7 @@ class RuntimeHygieneAndGateV0102Tests(unittest.TestCase):
                 err_rst = io.StringIO()
                 with (
                     mock.patch.dict(os.environ, env_race, clear=True),
+                    mock.patch.object(cli_mod, "_macos_gui_preflight", return_value=cli_mod._MacosGuiPreflight(checked=False)),
                     mock.patch.object(cli_mod, "_cmd_stop", return_value=0),
                     mock.patch.object(cli_mod, "_wait_daemon_lock_free", return_value=False),
                     redirect_stderr(err_rst),

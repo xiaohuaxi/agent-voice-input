@@ -8,6 +8,7 @@ from __future__ import annotations
 import dataclasses
 from dataclasses import dataclass, field
 import datetime
+import hashlib
 import json
 import math
 import os
@@ -1237,6 +1238,82 @@ def default_env_file_candidates(
     _ = config_path  # External --config never reads a sibling .env; isolate via AGENT_VOICE_INPUT_HOME.
     app_home = resolve_app_home_dir(env, home_dir=home_dir)
     return [app_home / ".env"] if app_home is not None else []
+
+
+def _normalize_sig_path(path: Path) -> str:
+    try:
+        return str(path.resolve())
+    except OSError:
+        return ""
+
+
+def _resolve_config_sig_targets(
+    config_path: str | Path | None = None,
+    env: Mapping[str, str] | None = None,
+    *,
+    home_dir: str | Path | None = None,
+) -> tuple[list[Path], list[Path]]:
+    src = os.environ if env is None else env
+    home_for_expand = Path(home_dir) if home_dir is not None else None
+    explicit = ""
+    if config_path is not None and str(config_path).strip():
+        explicit = str(config_path).strip()
+    elif (src.get("AGENT_VOICE_INPUT_CONFIG") or "").strip():
+        explicit = str(src["AGENT_VOICE_INPUT_CONFIG"]).strip()
+    if explicit:
+        cfg_targets = [expand_user_path(explicit, env=src, home_dir=home_for_expand)]
+    else:
+        cfg_targets = default_config_file_candidates(env, home_dir=home_dir)
+    env_targets = default_env_file_candidates(env, config_path=config_path, home_dir=home_dir)
+    return cfg_targets, env_targets
+
+
+def resolve_config_source_path(
+    config_path: str | Path | None = None,
+    env: Mapping[str, str] | None = None,
+    *,
+    home_dir: str | Path | None = None,
+) -> str:
+    """Return canonicalized effective config file path matching ``load_config`` selection (or ``""``)."""
+    cfg_targets, _ = _resolve_config_sig_targets(config_path, env, home_dir=home_dir)
+    if not cfg_targets:
+        return ""
+    return _normalize_sig_path(cfg_targets[0])
+
+
+def compute_config_signature(
+    config_path: str | Path | None = None,
+    env: Mapping[str, str] | None = None,
+    *,
+    home_dir: str | Path | None = None,
+) -> str:
+    """Compute a content-free 16-char SHA-256 metadata fingerprint over config.toml and .env candidates.
+
+    Follows symlinks via ``os.stat()`` and hashes only canonical path, existence, ``st_mtime_ns``,
+    and ``st_size`` — never reads file contents or credential values. Returns ``""`` on non-ENOENT
+    stat errors or when no candidate paths can be resolved.
+    """
+    cfg_targets, env_targets = _resolve_config_sig_targets(config_path, env, home_dir=home_dir)
+    items: list[tuple[str, Path]] = [
+        *(("cfg", p) for p in cfg_targets),
+        *(("env", p) for p in env_targets),
+    ]
+    if not items:
+        return ""
+    h = hashlib.sha256()
+    for kind, cand in items:
+        norm = _normalize_sig_path(cand)
+        if not norm:
+            return ""
+        try:
+            st = os.stat(cand)
+            exists_flag, mtime_ns, size = 1, st.st_mtime_ns, st.st_size
+        except FileNotFoundError:
+            exists_flag, mtime_ns, size = 0, 0, 0
+        except OSError:
+            return ""
+        h.update(f"{kind}\0{norm}\0{exists_flag}\0{mtime_ns}\0{size}\n".encode("utf-8"))
+    return h.hexdigest()[:16]
 
 
 def resolve_target_config_paths(

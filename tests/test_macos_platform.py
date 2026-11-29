@@ -2479,8 +2479,8 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
             mock_comp_run.assert_not_called()
             mock_sc_run.assert_not_called()
 
-            # 4b. Fresh start on darwin in non-GUI session (not_determined + has_graphic_session=False):
-            #     prints WARN to stderr, spawns daemon, and returns 0!
+            # 4b. Fresh start on darwin in non-GUI session (has_graphic_session=False):
+            #     refuses cold launch (RC=1), does NOT spawn Popen, and guides to a new non-tmux GUI terminal.
             class _LiveProc:
                 pid = 88888
                 returncode = None
@@ -2502,18 +2502,18 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
                 mock.patch("agent_voice_input.control_ipc.send_control_command", side_effect=_ctrl_down_then_up),
                 mock.patch("agent_voice_input.platform_macos.compile_mac_shim", return_value=(fake_shim_bin, "")),
                 mock.patch("agent_voice_input.platform_macos.run_mac_shim_self_check", return_value=(True, sc_payload, "")) as mock_sc_fresh,
-                mock.patch.object(cli_mod.subprocess, "Popen", return_value=_LiveProc()),
+                mock.patch.object(cli_mod.subprocess, "Popen", return_value=_LiveProc()) as mock_popen_fresh,
                 mock.patch("sys.stdout", out_fresh),
                 mock.patch("sys.stderr", err_fresh),
             ):
                 rc_fresh = cli_mod._cmd_start(
                     parser.parse_args(["start"]), cli_env, cfg=Config(refiner=RefinerConfig(provider="off"))
                 )
-            self.assertEqual(rc_fresh, 0)
+            self.assertEqual(rc_fresh, 1)
             mock_sc_fresh.assert_called_once()
-            self.assertIn("started (pid=88888)", out_fresh.getvalue())
-            self.assertIn("[agent-voice-input] WARN:", err_fresh.getvalue())
+            mock_popen_fresh.assert_not_called()
             self.assertIn("non-GUI/SSH session", err_fresh.getvalue())
+            self.assertIn("non-tmux", err_fresh.getvalue())
 
             # 4c. _cmd_doctor displays caller_mic_auth and non-fatal current-shell context WARN while keeping rc=0
             fake_probe_ssh = {
@@ -2598,7 +2598,7 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
                             dry_run=True,
                             title="codex",
                             cfg=Config(refiner=RefinerConfig(provider="off")),
-                            env=dict(cli_env),
+                            env={**cli_env, "DASHSCOPE_API_KEY": "sk-test-once-mic-0001"},
                         )
                 self.assertEqual(once_err_ctx.exception.reason_code, "mic_permission")
                 self.assertEqual(once_ff_spawns, [])

@@ -56,7 +56,7 @@ _INIT_ENV_TEMPLATE = """\
 # === Stage 1: Speech Recognition (REQUIRED for cloud ASR — uncomment 1 key below; local loopback openai-compatible ASR needs no key) ===
 # Simplest 1-Key Quick Start (each key below drives both Stage 1 ASR and Stage 2 Refiner):
 #   Mainland China: DASHSCOPE_API_KEY or DEEPSEEK_API_KEY
-#   Global:         OPENAI_API_KEY or GEMINI_API_KEY
+#   Global:         OPENROUTER_API_KEY, OPENAI_API_KEY, or GEMINI_API_KEY
 
 # Alibaba Cloud Bailian / DashScope [Mainland China] (Stage 1 qwen3-asr-flash + Stage 2 qwen3.8-flash, or single-hop qwen3.8-omni-flash)
 # DASHSCOPE_API_KEY="sk-..."
@@ -81,7 +81,7 @@ _INIT_ENV_TEMPLATE = """\
 # Groq Cloud (fast Stage 1 whisper-large-v3-turbo + Stage 2 llama-3.3-70b-versatile)
 # GROQ_API_KEY="gsk_..."
 
-# OpenRouter (aggregator for Stage 1 ASR + Stage 2 Refiner: google/gemini-3.8-flash)
+# OpenRouter (aggregator for Stage 1 microsoft/mai-transcribe-2 + Stage 2 google/gemini-3.8-flash)
 # OPENROUTER_API_KEY="sk-or-..."
 
 # SiliconFlow (Stage 1 SenseVoiceSmall + Stage 2 Refiner)
@@ -398,6 +398,9 @@ _KV_LABEL_WIDTH: int = 10
 _ZERO_HOOK_MACOS_TERM_PROGRAMS: frozenset[str] = frozenset(
     {"ghostty", "apple_terminal", "iterm.app"}
 )
+_DESKTOP_IDE_TERM_PROGRAMS: frozenset[str] = frozenset(
+    {"vscode", "cursor", "windsurf", "zed"}
+)
 
 
 def _kv_line(label: str, value: str) -> str:
@@ -418,6 +421,18 @@ def _is_confirmed_zero_hook_env(
     return False
 
 
+def _is_desktop_ide_integrated_terminal(env: Mapping[str, str]) -> bool:
+    """Return True when running inside a recognized desktop IDE integrated terminal."""
+    term_prog = (env.get("TERM_PROGRAM") or "").strip().lower()
+    if term_prog in _DESKTOP_IDE_TERM_PROGRAMS:
+        return True
+    if (env.get("TERMINAL_EMULATOR") or "").strip().lower() == "jetbrains-jediterm":
+        return True
+    if (env.get("ZED_TERM") or "").strip().lower() in ("1", "true", "yes"):
+        return True
+    return False
+
+
 def _format_integrate_tip_lines(
     env: Mapping[str, str],
     *,
@@ -425,7 +440,7 @@ def _format_integrate_tip_lines(
     platform_name: str | None = None,
     which_fn: Callable[[str], str | None] | None = None,
 ) -> list[str]:
-    if _is_confirmed_zero_hook_env(env, platform_name=platform_name):
+    if _is_confirmed_zero_hook_env(env, platform_name=platform_name) or _is_desktop_ide_integrated_terminal(env):
         return []
     from .integrate import inspect_integrations
     from .platform_wsl import is_wsl
@@ -445,7 +460,7 @@ def _format_integrate_tip_lines(
     pad = " " * _KV_LABEL_WIDTH
     return [
         _kv_line("Tip", f"run 'agent-voice-input integrate' (for {cli_list})"),
-        f"{pad}Without it, multi-window sessions may lose context or mix up project terms.",
+        f"{pad}Only needed if running multiple non-tmux windows in the same directory; without it, multi-window sessions may lose context or mix up project terms.",
     ]
 
 
@@ -667,6 +682,7 @@ def _cmd_init(
         load_env_files,
         normalize_asr_provider,
         normalize_refiner_provider,
+        redact_secrets,
         resolve_app_home_dir,
         resolve_credentials,
         resolve_target_config_paths,
@@ -877,13 +893,27 @@ def _cmd_init(
             home_dir=home_dir,
             is_macbook=_is_macbook_laptop(),
         )
-    except ConfigError:
-        eff_cfg = Config()
-        eff_env = load_env_files(src_env, config_path=config_path, home_dir=home_dir)
+    except ConfigError as exc:
+        try:
+            eff_env = load_env_files(src_env, config_path=config_path, home_dir=home_dir)
+        except Exception:
+            eff_env = dict(src_env)
+        safe_err = redact_secrets(str(exc), eff_env)
+        print(_kv_line("Error", f"invalid config file ({toml_path}): {safe_err}"), file=sys.stderr)
+        print(
+            _kv_line(
+                "Next",
+                f"fix the syntax/value error in {toml_path}, then re-run 'agent-voice-input doctor'",
+            ),
+            file=sys.stderr,
+        )
+        return 1
 
+    host_dep_missing = False
     try:
         resolve_ffmpeg_bin(env=eff_env)
     except Exception:
+        host_dep_missing = True
         ff_cmd = "brew install ffmpeg" if sys.platform == "darwin" else "sudo apt install ffmpeg"
         print(_kv_line("Warning", f"ffmpeg not found (install via '{ff_cmd}')"))
 
@@ -892,6 +922,7 @@ def _cmd_init(
 
         clt_ok, clt_err = check_macos_clt_ready(eff_env)
         if not clt_ok:
+            host_dep_missing = True
             clt_msg = (
                 clt_err
                 or "Xcode Command Line Tools not installed; run 'xcode-select --install'"
@@ -900,21 +931,51 @@ def _cmd_init(
 
     creds = resolve_credentials(eff_cfg, eff_env)
     pipe = explain_pipeline_selection(eff_cfg, creds, eff_env)
+    ph_state = _resolve_placeholder_state(eff_cfg, eff_env, creds, pipe)
+    for ph_key, ph_path in ph_state.hits:
+        print(
+            _kv_line(
+                "Warning",
+                f"{ph_key} in {ph_path} still uses a template placeholder — replace it with your real API key",
+            )
+        )
+    if ph_state.asr_key:
+        pipe["asr"]["ready"] = False
+    if ph_state.refiner_key:
+        pipe["refiner"]["ready"] = False
     asr_ready = bool(pipe["asr"]["ready"])
     codex_mode = detect_codex_local_auth_mode(eff_env)
 
     cfg_flag = f" --config {shlex.quote(cli_cfg_str)}" if cli_cfg_str else ""
     print()
     if asr_ready:
-        print(_kv_line("Status", "ready out of the box"))
+        if host_dep_missing:
+            print(_kv_line("Status", "Stage 1 key found, but host dependency missing (see Warning above)"))
+        else:
+            print(_kv_line("Status", "ready out of the box (local check; run 'doctor --ping' to verify connectivity)"))
         for row in _format_pipeline_rows(pipe, cfg=eff_cfg, creds=creds):
             print(row)
-        print(
-            _kv_line(
-                "Note",
-                f"No need to edit {cred_target_label} unless you want a different provider.",
+        ref_info = pipe.get("refiner") if isinstance(pipe.get("refiner"), Mapping) else {}
+        if (
+            str(ref_info.get("configured_provider") or "") == "auto"
+            and str(ref_info.get("provider") or "") == "off"
+            and not bool(ref_info.get("bypassed"))
+        ):
+            print(
+                _kv_line(
+                    "Note",
+                    "Stage 1 ASR can dictate raw transcripts right away. "
+                    "For Stage 2 refinement, add an LLM key (e.g. DEEPSEEK_API_KEY / DASHSCOPE_API_KEY / OPENROUTER_API_KEY) "
+                    "or run 'codex login' (for Antigravity CLI, set refiner.provider = \"agy\" explicitly).",
+                )
             )
-        )
+        else:
+            print(
+                _kv_line(
+                    "Note",
+                    f"No need to edit {cred_target_label} unless you want a different provider.",
+                )
+            )
         print(
             _kv_line(
                 "Next",
@@ -950,7 +1011,7 @@ def _cmd_init(
         print(
             f"{_kv_line('Next', f'1. Add 1 Stage 1 speech recognition API key in {cred_target_label}:')}\n"
             f"{pad}   - Mainland China: DASHSCOPE_API_KEY (Bailian) or DEEPSEEK_API_KEY\n"
-            f"{pad}   - Global:         OPENAI_API_KEY or GEMINI_API_KEY\n"
+            f"{pad}   - Global:         OPENROUTER_API_KEY, OPENAI_API_KEY, or GEMINI_API_KEY\n"
             f"{pad}2. Verify & start: agent-voice-input doctor{cfg_flag} --ping && agent-voice-input start{cfg_flag}"
         )
 
@@ -1783,7 +1844,10 @@ class _DoctorState:
     daemon_build_id: str = ""
     daemon_code_drift: bool = False
     daemon_drift_reason: str = ""
+    daemon_config_drift: bool = False
+    daemon_config_drift_reason: str = ""
     daemon_error: str = ""
+    failed_sections: set[str] = dataclasses.field(default_factory=set)
     match: Any = None
     remote_ssh_ok: bool | None = None
     resolved_default_ssh: str = ""
@@ -1817,6 +1881,10 @@ class _DoctorState:
         safe_fix = self.clean(fix_cmd)
         self.fixes.append(safe_fix)
         self.emit(f"            Fix: {safe_fix}")
+
+    def mark_failed(self, section: str) -> None:
+        self.ok_all = False
+        self.failed_sections.add(section)
 
 
 def _inspect_hotwords_path_info(hw_path: Path) -> dict[str, Any]:
@@ -1892,7 +1960,7 @@ def _doctor_check_env_and_ffmpeg(st: _DoctorState) -> None:
     except Exception as exc:
         st.emit(f"[ffmpeg]    FAIL ({exc})")
         st.emit_fix("brew install ffmpeg" if sys.platform == "darwin" else "sudo apt install ffmpeg")
-        st.ok_all = False
+        st.mark_failed("host")
 
     from .http_transport import inspect_proxy_config_warning
 
@@ -1911,7 +1979,7 @@ def _doctor_check_macos_host(st: _DoctorState) -> None:
     try:
         canon_hk = validate_hotkey_for_platform(st.cfg.hotkey.key, "darwin")
     except ConfigError as exc:
-        st.ok_all = False
+        st.mark_failed("host")
         st.emit(f"[hotkey]    FAIL {exc}")
     if canon_hk == "RControl" and _is_macbook_laptop():
         st.emit(
@@ -1943,7 +2011,7 @@ def _doctor_check_macos_host(st: _DoctorState) -> None:
         f"pbcopy={'OK' if m.get('pbcopy_ok') else 'FAIL'} tmux={m.get('tmux_active')}"
     )
     if avf_fail:
-        st.ok_all = False
+        st.mark_failed("host")
         st.emit_fix("connect/enable an input microphone in System Settings -> Sound -> Input")
     shim_fail = (m.get("swiftc_ok") is False) or (m.get("mac_shim_ok") is False)
     shim_desc = (
@@ -1960,7 +2028,7 @@ def _doctor_check_macos_host(st: _DoctorState) -> None:
     mac_ui_info = f" ui_lang={m.get('ui_lang')}" if m.get("ui_lang") else ""
     st.emit(f"[mac-shim]  swiftc={swiftc_desc} shim={shim_desc}{mac_ui_info}")
     if shim_fail:
-        st.ok_all = False
+        st.mark_failed("host")
         shim_err_low = str(m.get("mac_shim_error") or "").lower()
         if m.get("swiftc_ok") and "xcodebuild -license" in shim_err_low:
             st.emit_fix("sudo xcodebuild -license accept")
@@ -1982,7 +2050,7 @@ def _doctor_check_macos_host(st: _DoctorState) -> None:
     tcc_prefix = f"caller_mic_auth={caller_mic} | " if caller_mic else ""
     st.emit(f"[macos-tcc] {tcc_prefix}{m.get('permissions_hint')}")
     if is_local_gui and caller_mic in ("denied", "restricted"):
-        st.ok_all = False
+        st.mark_failed("host")
         st.emit(f"[macos-tcc] FAIL Microphone permission is {caller_mic}")
         st.emit_fix('open "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone"')
     elif caller_warn := str(m.get("caller_mic_warning") or "").strip():
@@ -2025,7 +2093,7 @@ def _doctor_check_macos_host(st: _DoctorState) -> None:
             '(open "x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent")'
         )
     if m.get("pbcopy_ok") is False:
-        st.ok_all = False
+        st.mark_failed("host")
 
 
 def _resolve_wsl_cmd_exe_path(env: Mapping[str, str]) -> str:
@@ -2049,7 +2117,7 @@ def _doctor_check_wsl_host(st: _DoctorState) -> None:
     try:
         validate_hotkey_for_platform(st.cfg.hotkey.key, "wsl")
     except ConfigError as exc:
-        st.ok_all = False
+        st.mark_failed("host")
         st.emit(f"[hotkey]    FAIL {exc}")
     w = probe_wsl_host(st.cfg, st.env, announce_slow=(not st.as_json))
     st.fg_title = str(w.get("fg_title") or "")
@@ -2088,7 +2156,7 @@ def _doctor_check_wsl_host(st: _DoctorState) -> None:
         f"[win-shim]  PowerShell={'OK (' + str(w.get('ps_version')) + ')' if ps_ok else 'FAIL'} fg={w.get('fg_process')!r}{ui_info}"
     )
     if not ps_ok:
-        st.ok_all = False
+        st.mark_failed("host")
         if ps_err := str(w.get("ps_error") or "").strip()[:180]:
             st.emit(f"[win-shim]  FAIL error={ps_err}")
             low_pe = ps_err.lower()
@@ -2121,7 +2189,7 @@ def _doctor_check_wsl_host(st: _DoctorState) -> None:
             "open a new Windows Terminal WSL tab and retry (or check WSL interop / Windows PowerShell)"
         )
     if not has_wsl_audio:
-        st.ok_all = False
+        st.mark_failed("host")
         if eff_backend == "pulse":
             st.emit_fix(
                 f"check PulseAudio/WSLg source {eff_pulse_src!r} via 'pactl list short sources' "
@@ -2278,6 +2346,38 @@ def _stage_placeholder_key(
     return item.source_env if (item is not None and item.source_env in placeholder_keys) else None
 
 
+@dataclasses.dataclass(frozen=True)
+class _PlaceholderState:
+    hits: tuple[tuple[str, Path], ...]
+    keys: frozenset[str]
+    asr_key: str | None
+    refiner_key: str | None
+
+
+def _resolve_placeholder_state(
+    cfg: Config,
+    env: Mapping[str, str],
+    creds: ProviderCredentials,
+    pipe: Mapping[str, Any],
+) -> _PlaceholderState:
+    """Resolve active .env template placeholder state for Stage 1 ASR and Stage 2 Refiner."""
+    hits = tuple(_find_dotenv_placeholder_keys(cfg, env))
+    keys = frozenset(k for k, _ in hits)
+    if not keys:
+        return _PlaceholderState(hits=(), keys=keys, asr_key=None, refiner_key=None)
+    asr_info = pipe.get("asr") if isinstance(pipe.get("asr"), Mapping) else {}
+    ref_info = pipe.get("refiner") if isinstance(pipe.get("refiner"), Mapping) else {}
+    eff_asr = str(asr_info.get("provider") or "").strip()
+    eff_ref = str(ref_info.get("provider") or "").strip()
+    asr_ph = _stage_placeholder_key("asr", eff_asr, cfg, creds, keys) if eff_asr else None
+    ref_ph = (
+        _stage_placeholder_key("refiner", eff_ref, cfg, creds, keys, ref_info=ref_info)
+        if eff_ref
+        else None
+    )
+    return _PlaceholderState(hits=hits, keys=keys, asr_key=asr_ph, refiner_key=ref_ph)
+
+
 def _is_alternative_provider_placeholder(
     stage: str,
     provider: str,
@@ -2385,12 +2485,11 @@ def _doctor_check_asr(st: _DoctorState) -> None:
     st.eff_asr_model = str(asr_info["model"])
     st.eff_asr_url = cfg.asr.effective_base_url(st.eff_asr)
     st.eff_asr_api = str(asr_info["api"])
-    asr_ph_key = _stage_placeholder_key("asr", st.eff_asr, cfg, creds, st.placeholder_keys)
-    st.asr_placeholder_key = asr_ph_key
+    asr_ph_key = st.asr_placeholder_key
     st.asr_ready = bool(asr_info["ready"]) and not bool(asr_ph_key)
     if asr_ph_key:
         asr_info["ready"] = False
-        st.ok_all = False
+        st.mark_failed("asr")
     st.asr_is_single_hop = bool(asr_info["single_hop"])
 
     ph_keys = st.placeholder_keys
@@ -2460,11 +2559,11 @@ def _doctor_check_asr(st: _DoctorState) -> None:
         )
     st.emit(f"[keys]      {', '.join(configured_keys) if configured_keys else 'none configured'}")
     for ph_key, ph_path in st.placeholder_hits:
-        st.ok_all = False
+        st.mark_failed("asr" if ph_key == st.asr_placeholder_key else "keys")
         st.emit(f"[keys]      FAIL {ph_key} in {ph_path} still uses a template placeholder")
         st.emit_fix(f"replace placeholder {ph_key} in {ph_path} with your real API key")
     if not st.asr_ready and not asr_ph_key:
-        st.ok_all = False
+        st.mark_failed("asr")
         if stage2_only := _stage2_only_key_labels(cfg, creds):
             key_names = ", ".join(stage2_only)
             st.emit(
@@ -2618,6 +2717,7 @@ def _doctor_check_hotwords(st: _DoctorState) -> None:
 
 
 def _doctor_check_daemon_and_session(st: _DoctorState) -> None:
+    from .config import compute_config_signature, resolve_config_source_path
     from .control_ipc import describe_daemon_drift, probe_daemon_status
     from .session_ctx import SessionTracker
 
@@ -2626,16 +2726,34 @@ def _doctor_check_daemon_and_session(st: _DoctorState) -> None:
         st.daemon_running = True
         st.daemon_pid = int(dst.get("pid") or 0) or None
         st.daemon_state = str(dst.get("state") or "idle")
-        drift = describe_daemon_drift(dst)
+        cur_cfg_sig = compute_config_signature(st.cfg.config_path or None, st.env)
+        cur_cfg_path = resolve_config_source_path(st.cfg.config_path or None, st.env)
+        drift = describe_daemon_drift(
+            dst,
+            current_config_sig=cur_cfg_sig,
+            current_config_path=cur_cfg_path,
+        )
         st.daemon_version = drift["running_version"]
         st.daemon_build_id = drift["running_build_id"]
         st.daemon_code_drift = bool(drift["drifted"])
         st.daemon_drift_reason = drift["reason"]
+        st.daemon_config_drift = bool(drift["config_drift"])
+        st.daemon_config_drift_reason = drift["config_drift_reason"]
+        run_pipe = dst.get("pipeline")
+        run_asr = run_pipe.get("asr") if isinstance(run_pipe, Mapping) else None
+        if not st.daemon_config_drift and st.asr_ready and isinstance(run_asr, Mapping) and run_asr.get("ready") is False:
+            st.daemon_config_drift = True
+            st.daemon_config_drift_reason = "running daemon has no Stage 1 ASR key loaded"
         ver_tag = f", version={st.daemon_version}" if st.daemon_version else ""
         st.emit(f"[daemon]    running (pid={st.daemon_pid}, state={st.daemon_state}{ver_tag})")
+        mac_hint = " (from a local macOS GUI terminal)" if st.platform_kind == "darwin" else ""
         if st.daemon_code_drift:
             st.emit(
-                f"[daemon]    WARN {st.daemon_drift_reason}; run 'agent-voice-input restart' to update"
+                f"[daemon]    WARN {st.daemon_drift_reason}; run 'agent-voice-input restart'{mac_hint} to update"
+            )
+        if st.daemon_config_drift:
+            st.emit(
+                f"[daemon]    WARN {st.daemon_config_drift_reason}; run 'agent-voice-input restart'{mac_hint} to reload"
             )
     elif dst.get("state") == "unresponsive":
         st.daemon_running = False
@@ -2650,7 +2768,7 @@ def _doctor_check_daemon_and_session(st: _DoctorState) -> None:
         st.daemon_running = False
         st.daemon_state = "error"
         st.daemon_error = str(dst.get("error") or "control socket error")
-        st.ok_all = False
+        st.mark_failed("daemon")
         st.emit(f"[daemon]    FAIL {st.daemon_error}")
     else:
         st.daemon_state = "stopped"
@@ -2718,7 +2836,7 @@ def _doctor_check_remote_ssh(st: _DoctorState) -> None:
     host_names_csv = ", ".join(h.name for h in cfg.remote.hosts)
     if missing_bins:
         st.remote_ssh_ok = False
-        st.ok_all = False
+        st.mark_failed("remote")
         st.emit(f"[remote]    FAIL hosts=[{host_names_csv}] missing ssh_bin={', '.join(missing_bins)}")
         st.emit_fix('install openssh-client or set remote.ssh_bin = "ssh.exe" on WSL2')
     else:
@@ -2769,13 +2887,10 @@ def _doctor_check_refiner(st: _DoctorState) -> None:
         )
         st.eff_ref_model = str(ref_info["model"])
         prov_disp = "auto -> codex" if raw_ref_prov == "auto" else "codex"
-        ref_ph_key = _stage_placeholder_key(
-            "refiner", "codex", cfg, st.creds, st.placeholder_keys, ref_info=ref_info
-        )
+        ref_ph_key = st.ref_placeholder_key
         if ref_ph_key:
-            st.ref_placeholder_key = ref_ph_key
             ref_info["ready"] = False
-            st.ok_all = False
+            st.mark_failed("refiner")
             st.emit(
                 f"[refiner]   FAIL (PLACEHOLDER KEY) {prov_disp} (model={st.eff_ref_model}, "
                 f"api={eff_ref_api}, effort={eff_ref_effort}{extra_tag})"
@@ -2790,7 +2905,7 @@ def _doctor_check_refiner(st: _DoctorState) -> None:
         ):
             st.ref_placeholder_key = "OPENAI_API_KEY"
             ref_info["ready"] = False
-            st.ok_all = False
+            st.mark_failed("refiner")
             st.emit(
                 f"[refiner]   FAIL (PLACEHOLDER KEY) {prov_disp} (model={st.eff_ref_model}, "
                 f"api={eff_ref_api}, effort={eff_ref_effort}{extra_tag})"
@@ -2815,7 +2930,7 @@ def _doctor_check_refiner(st: _DoctorState) -> None:
             )
             env_path = _display_env_file_path(st.env, config_path=cfg.config_path or None)
             st.emit_fix(f"run 'codex login' or set DEEPSEEK_API_KEY / DASHSCOPE_API_KEY in {env_path}")
-            st.ok_all = False
+            st.mark_failed("refiner")
         _emit_doctor_pipeline(st)
         return
     if st.resolved_ref_prov == "agy":
@@ -2837,7 +2952,7 @@ def _doctor_check_refiner(st: _DoctorState) -> None:
                 f"effort={eff_ref_effort}{extra_tag}) -> agy CLI not found in PATH"
             )
             st.emit_fix("install Antigravity CLI ('agy'), set AGY_BIN, or switch refiner.provider")
-            st.ok_all = False
+            st.mark_failed("refiner")
         _emit_doctor_pipeline(st)
         return
 
@@ -2848,14 +2963,11 @@ def _doctor_check_refiner(st: _DoctorState) -> None:
     st.eff_ref_model = str(ref_info["model"])
     st.eff_ref_url = cfg.refiner.effective_base_url(st.resolved_ref_prov)
     prov_disp = f"auto -> {st.resolved_ref_prov}" if raw_ref_prov == "auto" else st.resolved_ref_prov
-    ref_ph_key = _stage_placeholder_key(
-        "refiner", st.resolved_ref_prov, cfg, st.creds, st.placeholder_keys, ref_info=ref_info
-    )
-    st.ref_placeholder_key = ref_ph_key
+    ref_ph_key = st.ref_placeholder_key
     ref_ready = bool(ref_info["ready"]) and not bool(ref_ph_key)
     if ref_ph_key:
         ref_info["ready"] = False
-        st.ok_all = False
+        st.mark_failed("refiner")
     ref_status_label = (
         "OK"
         if ref_ready
@@ -2868,7 +2980,7 @@ def _doctor_check_refiner(st: _DoctorState) -> None:
     if ref_ready:
         st.ref_ping_needed = True
     else:
-        st.ok_all = False
+        st.mark_failed("refiner")
         if not ref_ph_key:
             if cfg.refiner.api_key_env.strip():
                 env_path = _display_env_file_path(st.env, config_path=cfg.config_path or None)
@@ -2909,7 +3021,7 @@ def _doctor_run_pings(
             }
             st.emit(f"[ping]      asr({st.eff_asr}): {msg_asr}")
             if st_asr == "FAIL":
-                st.ok_all = False
+                st.mark_failed("asr")
         if st.ref_ping_needed:
             st_ref, ms_ref, msg_ref = _probe_stage_ping(
                 stage="refiner",
@@ -2930,7 +3042,7 @@ def _doctor_run_pings(
             }
             st.emit(f"[ping]      refiner({st.resolved_ref_prov}): {msg_ref}")
             if st_ref == "FAIL":
-                st.ok_all = False
+                st.mark_failed("refiner")
 
     if ping or remote_ping:
         if not st.cfg.remote.hosts:
@@ -2951,7 +3063,7 @@ def _doctor_run_pings(
                     }
                     st.emit(f"[ping]      remote({h_cfg.name}): {msg_rm}")
                     if st_rm == "FAIL":
-                        st.ok_all = False
+                        st.mark_failed("remote")
             finally:
                 rm_doc.close()
             st.ping_results["remote"] = rem_ping_map
@@ -2977,9 +3089,12 @@ def _doctor_emit_json_report(st: _DoctorState, *, include_ping: bool) -> None:
         "version": st.daemon_version,
         "build_id": st.daemon_build_id,
         "code_drift": st.daemon_code_drift,
+        "config_drift": st.daemon_config_drift,
     }
     if st.daemon_drift_reason:
         daemon_report["drift_reason"] = st.daemon_drift_reason
+    if st.daemon_config_drift_reason:
+        daemon_report["config_drift_reason"] = st.daemon_config_drift_reason
     if st.daemon_error:
         daemon_report["error"] = st.daemon_error
     report: dict[str, Any] = {
@@ -3030,12 +3145,38 @@ def _doctor_emit_json_report(st: _DoctorState, *, include_ping: bool) -> None:
 
 
 def _format_doctor_next_line(st: _DoctorState) -> str:
+    mac_note = " (from a local macOS GUI terminal)" if st.platform_kind == "darwin" else ""
     if not st.ok_all:
+        if st.daemon_running and st.daemon_config_drift:
+            reason_txt = st.daemon_config_drift_reason
+            suffix = f" ({reason_txt})" if reason_txt else ""
+            return (
+                f"Next: run 'agent-voice-input restart'{mac_note} to apply config changes{suffix}, "
+                "fix the FAIL item(s) above (see Fix:), then re-run 'agent-voice-input doctor --ping'"
+            )
+        if st.failed_sections == {"refiner"} and st.asr_ready and not (st.daemon_running and st.daemon_code_drift):
+            from .hud import _classify_upstream_error
+
+            ref_ping = st.ping_results.get("refiner")
+            ref_detail = str(ref_ping.get("detail") or "") if isinstance(ref_ping, Mapping) else ""
+            if not ref_detail:
+                ref_info = st.pipeline.get("refiner") if isinstance(st.pipeline.get("refiner"), Mapping) else {}
+                ref_detail = str(ref_info.get("reason") or "")
+            if _classify_upstream_error(ref_detail) == "timeout":
+                return (
+                    "Next: fix the Stage 2 refiner FAIL above (see Fix:), or bypass timeout latency now with "
+                    "'agent-voice-input once --duration 4 --dry-run --refiner off' "
+                    '(or temporarily set refiner.provider = "off" in config.toml)'
+                )
+            return (
+                "Next: fix the Stage 2 refiner FAIL above (see Fix:), or run 'agent-voice-input start' now "
+                "(Stage 1 ASR is ready; failed refinement automatically falls back to delivering the raw transcript)"
+            )
         return "Next: fix the FAIL item(s) above (see Fix:), then re-run 'agent-voice-input doctor --ping'"
-    if st.daemon_running and st.daemon_code_drift:
-        reason = st.daemon_drift_reason
-        suffix = f" ({reason})" if reason else ""
-        return f"Next: run 'agent-voice-input restart' to apply changes{suffix}"
+    if st.daemon_running and (st.daemon_code_drift or st.daemon_config_drift):
+        reasons = [r for r in (st.daemon_drift_reason, st.daemon_config_drift_reason) if r]
+        suffix = f" ({'; '.join(reasons)})" if reasons else ""
+        return f"Next: run 'agent-voice-input restart'{mac_note} to apply changes{suffix}"
     if st.daemon_state == "unresponsive":
         return "Next: daemon is unresponsive; run 'agent-voice-input diagnose' or 'agent-voice-input restart'"
     if st.daemon_running:
@@ -3067,8 +3208,7 @@ def _cmd_doctor(
 
     creds = resolve_credentials(cfg, env)
     pipeline = explain_pipeline_selection(cfg, creds, env)
-    placeholder_hits = _find_dotenv_placeholder_keys(cfg, env)
-    placeholder_keys = frozenset(k for k, _ in placeholder_hits)
+    ph_state = _resolve_placeholder_state(cfg, env, creds, pipeline)
     st = _DoctorState(
         cfg=cfg,
         env=env,
@@ -3077,8 +3217,10 @@ def _cmd_doctor(
         as_json=as_json,
         all_secrets=tuple(creds.all_secret_values()),
         pipeline=pipeline,
-        placeholder_hits=placeholder_hits,
-        placeholder_keys=placeholder_keys,
+        placeholder_hits=list(ph_state.hits),
+        placeholder_keys=ph_state.keys,
+        asr_placeholder_key=ph_state.asr_key,
+        ref_placeholder_key=ph_state.refiner_key,
     )
     _doctor_check_env_and_ffmpeg(st)
     _doctor_check_platform(st)
@@ -3107,12 +3249,33 @@ def _run_wav_or_live(
     suppress_stdout_on_paste: bool = False,
     force_print: bool = False,
 ) -> int:
-    from .config import get_runtime_dir, redact_secrets, resolve_credentials
+    from .config import explain_pipeline_selection, get_runtime_dir, redact_secrets, resolve_credentials
     from .control_ipc import append_diag_record, format_local_iso_ts, generate_utterance_id
     from .daemon import create_platform
     from .daemon_pipeline import build_pipeline_summary, run_pipeline_once
     from .platform_common import ForegroundWindow
     from .platform_wsl import is_wsl
+
+    if wav_file is None:
+        creds_pre = resolve_credentials(cfg, env)
+        pipe_pre = explain_pipeline_selection(cfg, creds_pre, env)
+        ph_pre = _resolve_placeholder_state(cfg, env, creds_pre, pipe_pre)
+        if ph_pre.asr_key:
+            env_path = _display_env_file_path(env, config_path=cfg.config_path or None)
+            print(
+                f"error: {ph_pre.asr_key} in {env_path} still uses a template placeholder; "
+                "replace it with your real API key before recording",
+                file=sys.stderr,
+            )
+            return 1
+        if not bool(pipe_pre["asr"]["ready"]):
+            env_path = _display_env_file_path(env, config_path=cfg.config_path or None)
+            print(
+                f"error: no Stage 1 ASR API key configured (add 1 speech key in {env_path} "
+                "or run 'agent-voice-input doctor')",
+                file=sys.stderr,
+            )
+            return 1
 
     rt_dir = get_runtime_dir(env, create=True)
     is_native_linux = sys.platform == "linux" and not is_wsl(env)
@@ -3128,10 +3291,16 @@ def _run_wav_or_live(
             src = audio_source
         else:
             assert plat is not None
+            print(
+                "Preparing microphone (grant permission if prompted; wait for 'Speak now')...",
+                file=sys.stderr,
+                flush=True,
+            )
             plat.start_recording(rt_dir)
-            print(f"Recording {duration:.1f}s ...", file=sys.stderr, flush=True)
+            print(f"Recording {duration:.1f}s — speak now...", file=sys.stderr, flush=True)
             time.sleep(max(0.2, float(duration)))
             raw_wav, src = plat.stop_recording()
+            print("Transcribing...", file=sys.stderr, flush=True)
         try:
             res = run_pipeline_once(
                 raw_wav, cfg=cfg, platform=plat, origin_window=win, window_title_override=title,
@@ -3418,6 +3587,78 @@ def _format_start_readiness_row(
     return _format_start_hotkey_row(cfg, hotkey_ready=hotkey_ready, warming_up=warming_up)
 
 
+def _build_daemon_child_env(base_env: Mapping[str, str] | None = None) -> dict[str, str]:
+    src_root = Path(__file__).resolve().parents[1]
+    child_env = _sanitize_daemon_tmux_env(os.environ if base_env is None else base_env)
+    if (src_root / "agent_voice_input").is_dir():
+        prev_pp = child_env.get("PYTHONPATH", "")
+        child_env["PYTHONPATH"] = f"{src_root}{os.pathsep}{prev_pp}" if prev_pp else str(src_root)
+    return child_env
+
+
+@dataclasses.dataclass(frozen=True)
+class _MacosGuiPreflight:
+    checked: bool = False
+    shim_bin: Any = None
+    compile_err: str = ""
+    sc_ok: bool = False
+    sc_json: Mapping[str, Any] = dataclasses.field(default_factory=dict)
+    sc_err: str = ""
+    blocked_non_gui: bool = False
+    block_error: str = ""
+
+
+def _macos_gui_preflight(
+    cfg: Config | None,
+    env: Mapping[str, str],
+    child_env: Mapping[str, str],
+) -> _MacosGuiPreflight:
+    """Compile mac_shim and run self-check once so ``restart`` and ``start`` share the exact result."""
+    if sys.platform != "darwin" or cfg is None:
+        return _MacosGuiPreflight(checked=False)
+    from .platform_macos import compile_mac_shim, run_mac_shim_self_check
+
+    shim_bin, pre_err = compile_mac_shim(env=env, cfg=cfg, announce=True)
+    if shim_bin is None:
+        return _MacosGuiPreflight(
+            checked=True,
+            shim_bin=None,
+            compile_err=str(pre_err or ""),
+        )
+    sc_ok, sc_json, sc_err = run_mac_shim_self_check(shim_bin, dict(child_env), cfg=cfg)
+    aud_st = sc_json.get("audio_status") if (sc_ok and isinstance(sc_json, Mapping)) else None
+    allow_non_gui = str(
+        env.get("AGENT_VOICE_INPUT_ALLOW_NON_GUI_START")
+        or child_env.get("AGENT_VOICE_INPUT_ALLOW_NON_GUI_START")
+        or ""
+    ).strip().lower() in ("1", "true", "yes")
+    blocked = bool(
+        sc_ok
+        and isinstance(aud_st, Mapping)
+        and aud_st.get("has_graphic_session") is False
+        and not allow_non_gui
+    )
+    block_error = (
+        "error: refusing to start/restart daemon from a macOS non-GUI/SSH session "
+        "(has_graphic_session=false); daemons launched outside a local GUI session "
+        "cannot capture real microphone audio under macOS TCC.\n"
+        "Fix: open a new non-tmux local macOS GUI terminal window (e.g. Ghostty / iTerm2 / Terminal.app) "
+        "and run 'agent-voice-input start' (or 'agent-voice-input restart')."
+        if blocked
+        else ""
+    )
+    return _MacosGuiPreflight(
+        checked=True,
+        shim_bin=shim_bin,
+        compile_err=str(pre_err or ""),
+        sc_ok=bool(sc_ok),
+        sc_json=sc_json if isinstance(sc_json, Mapping) else {},
+        sc_err=str(sc_err or ""),
+        blocked_non_gui=blocked,
+        block_error=block_error,
+    )
+
+
 def _cmd_start(
     args: argparse.Namespace,
     env: dict[str, str],
@@ -3425,12 +3666,15 @@ def _cmd_start(
     cfg: Config | None = None,
     restarted_from_pid: int | None = None,
     ping_transport: HttpTransport | None = None,
+    macos_preflight: _MacosGuiPreflight | None = None,
 ) -> int:
     from .config import (
+        compute_config_signature,
         explain_pipeline_selection,
         format_archive_summary,
         get_runtime_dir,
         redact_secrets,
+        resolve_config_source_path,
         resolve_credentials,
     )
     from .control_ipc import (
@@ -3441,11 +3685,7 @@ def _cmd_start(
         send_control_command,
     )
     from .diagnose import read_redacted_log_tail
-    from .platform_macos import (
-        classify_macos_mic_permission,
-        compile_mac_shim,
-        run_mac_shim_self_check,
-    )
+    from .platform_macos import classify_macos_mic_permission
 
     rt_dir = get_runtime_dir(env, create=True)
     passed_flags = [f for f, attr in _CLI_OVERRIDE_FLAGS if getattr(args, attr, None)]
@@ -3453,15 +3693,36 @@ def _cmd_start(
     creds: ProviderCredentials | None = None
     pipe_info: dict[str, Any] | None = None
     asr_ready: bool | None = None
+    ph_state = _PlaceholderState(hits=(), keys=frozenset(), asr_key=None, refiner_key=None)
     if cfg is not None:
         creds = resolve_credentials(cfg, env)
         pipe_info = explain_pipeline_selection(cfg, creds, env)
+        ph_state = _resolve_placeholder_state(cfg, env, creds, pipe_info)
+        if ph_state.asr_key:
+            pipe_info["asr"]["ready"] = False
+        if ph_state.refiner_key:
+            pipe_info["refiner"]["ready"] = False
         asr_ready = bool(pipe_info["asr"]["ready"])
     st = probe_daemon_status(rt_dir, timeout_sec=1.0)
     if st.get("ok"):
         _warn_degraded_shim(st)
-        drift = describe_daemon_drift(st)
+        cfg_arg_for_sig = getattr(args, "config", None) or (cfg.config_path if cfg is not None and cfg.config_path else None)
+        cur_cfg_sig = compute_config_signature(cfg_arg_for_sig, env)
+        cur_cfg_path = resolve_config_source_path(cfg_arg_for_sig, env)
+        drift = describe_daemon_drift(
+            st,
+            current_config_sig=cur_cfg_sig,
+            current_config_path=cur_cfg_path,
+        )
         reasons: list[str] = [drift["reason"]] if drift["drifted"] and drift["reason"] else []
+        has_config_drift = bool(drift["config_drift"])
+        if has_config_drift and drift["config_drift_reason"]:
+            reasons.append(drift["config_drift_reason"])
+        run_pipe = st.get("pipeline")
+        run_asr = run_pipe.get("asr") if isinstance(run_pipe, Mapping) else None
+        if not has_config_drift and asr_ready is True and isinstance(run_asr, Mapping) and run_asr.get("ready") is False:
+            has_config_drift = True
+            reasons.append("running daemon has no Stage 1 ASR key loaded")
         if passed_flags:
             if len(passed_flags) == 1:
                 reasons.append(f"new CLI flag passed ({passed_flags[0]})")
@@ -3472,9 +3733,8 @@ def _cmd_start(
         print(_kv_line("Daemon", f"already running (pid={st.get('pid')}, {st.get('state')})"))
         if reasons:
             print(_kv_line("Notice", "; ".join(reasons)))
-        running_pipe = st.get("pipeline")
-        if isinstance(running_pipe, Mapping) and running_pipe:
-            for row in _format_pipeline_rows(running_pipe):
+        if isinstance(run_pipe, Mapping) and run_pipe:
+            for row in _format_pipeline_rows(run_pipe):
                 print(row)
         elif pipe_info is not None and not has_overrides:
             for row in _format_pipeline_rows(pipe_info, cfg=cfg, creds=creds):
@@ -3484,11 +3744,12 @@ def _cmd_start(
             print(_kv_line("Archive", format_archive_summary(running_arch)))
         elif cfg is not None:
             print(_kv_line("Archive", format_archive_summary(cfg.archive)))
-        next_msg = (
-            "run 'agent-voice-input restart' to apply changes"
-            if reasons
-            else "run 'agent-voice-input restart' to reload config"
-        )
+        if has_config_drift and sys.platform == "darwin":
+            next_msg = "run 'agent-voice-input restart' (from a local macOS GUI terminal) to apply changes"
+        elif reasons:
+            next_msg = "run 'agent-voice-input restart' to apply changes"
+        else:
+            next_msg = "run 'agent-voice-input restart' to reload config"
         print(_kv_line("Next", next_msg))
         return 0
     if st.get("state") == "unresponsive":
@@ -3512,11 +3773,7 @@ def _cmd_start(
             file=sys.stderr,
         )
         return 1
-    src_root = Path(__file__).resolve().parents[1]
-    child_env = _sanitize_daemon_tmux_env(os.environ)
-    if (src_root / "agent_voice_input").is_dir():
-        prev_pp = child_env.get("PYTHONPATH", "")
-        child_env["PYTHONPATH"] = f"{src_root}{os.pathsep}{prev_pp}" if prev_pp else str(src_root)
+    child_env = _build_daemon_child_env(os.environ)
     from .audio_proc import resolve_ffmpeg_bin
 
     try:
@@ -3534,7 +3791,15 @@ def _cmd_start(
     macos_mic_warn = ""
     macos_ssh_note = ""
     if sys.platform == "darwin" and cfg is not None:
-        shim_bin, pre_err = compile_mac_shim(env=env, cfg=cfg, announce=True)
+        pf = (
+            macos_preflight
+            if (macos_preflight is not None and macos_preflight.checked)
+            else _macos_gui_preflight(cfg, env, child_env)
+        )
+        if pf.blocked_non_gui:
+            print(pf.block_error, file=sys.stderr, flush=True)
+            return 1
+        shim_bin, pre_err = pf.shim_bin, pf.compile_err
         if shim_bin is None:
             if pre_err:
                 warned_shim = True
@@ -3555,7 +3820,7 @@ def _cmd_start(
                     flush=True,
                 )
         else:
-            sc_ok, sc_json, _sc_err = run_mac_shim_self_check(shim_bin, child_env, cfg=cfg)
+            sc_ok, sc_json = pf.sc_ok, pf.sc_json
             if sc_ok:
                 aud_st = sc_json.get("audio_status")
                 perm_env = (
@@ -3685,7 +3950,26 @@ def _cmd_start(
                 if cfg is not None and asr_ready is not None:
                     hotkey_ok = st.get("shim_ok") is True
                     if not asr_ready:
-                        print(_kv_line("Warning", _format_start_missing_key_warning(cfg, env)))
+                        if ph_state.asr_key:
+                            env_path = _display_env_file_path(env, config_path=cfg.config_path or None)
+                            print(
+                                _kv_line(
+                                    "Warning",
+                                    f"{ph_state.asr_key} in {env_path} still uses a template placeholder; "
+                                    "replace it with your real API key, then run 'agent-voice-input restart'",
+                                )
+                            )
+                        else:
+                            print(_kv_line("Warning", _format_start_missing_key_warning(cfg, env)))
+                    if ph_state.refiner_key and ph_state.refiner_key != ph_state.asr_key:
+                        env_path = _display_env_file_path(env, config_path=cfg.config_path or None)
+                        print(
+                            _kv_line(
+                                "Warning",
+                                f"{ph_state.refiner_key} in {env_path} still uses a template placeholder (Stage 2 refiner); "
+                                "replace it with your real API key, then run 'agent-voice-input restart'",
+                            )
+                        )
                     if hk_row := _format_start_hotkey_row(cfg, hotkey_ready=hotkey_ok):
                         print(_kv_line(hk_row[0], hk_row[1]))
                     if (
@@ -3752,7 +4036,17 @@ def _cmd_start(
         print(_kv_line("Note", macos_ssh_note))
     if cfg is not None and asr_ready is not None:
         if not asr_ready:
-            print(_kv_line("Warning", _format_start_missing_key_warning(cfg, env)))
+            if ph_state.asr_key:
+                env_path = _display_env_file_path(env, config_path=cfg.config_path or None)
+                print(
+                    _kv_line(
+                        "Warning",
+                        f"{ph_state.asr_key} in {env_path} still uses a template placeholder; "
+                        "replace it with your real API key, then run 'agent-voice-input restart'",
+                    )
+                )
+            else:
+                print(_kv_line("Warning", _format_start_missing_key_warning(cfg, env)))
         if hk_row := _format_start_hotkey_row(cfg, hotkey_ready=False, warming_up=True):
             print(_kv_line(hk_row[0], hk_row[1]))
     return 0
@@ -5057,7 +5351,15 @@ def _build_parser() -> argparse.ArgumentParser:
     p_once.add_argument("--duration", type=float, default=4.0, help="Live capture seconds when --file is omitted")
     p_once.add_argument("--dry-run", action="store_true", help="Print Stage 1 & Stage 2 output without clipboard/paste")
     p_once.add_argument("--title", help="Optional window title override for session matching")
-    p_retry = sub.add_parser("retry", help="List or re-run saved failed voice recordings")
+    p_retry = sub.add_parser(
+        "retry",
+        help="List or re-run saved failed voice recordings (default: paste to active window; use --dry-run to view only)",
+        description=(
+            "List or re-run saved failed voice recordings. By default, re-running a clip calls your "
+            "configured cloud provider and attempts to paste into the current foreground window; "
+            "--print also prints recovered text to stdout; use --dry-run to view without clipboard/paste."
+        ),
+    )
     _add_common_flags(p_retry, is_sub=True)
     p_retry.add_argument("target", nargs="?", default="", help="Optional 1-based index (1=newest), filename, substring, or path")
     p_retry.add_argument("-l", "--list", action="store_true", dest="list_only", help="List saved failed recordings without running")
@@ -5811,19 +6113,36 @@ def main(argv: list[str] | None = None) -> int:
                     print(line)
             return 1
 
+        raw_cfg_arg = getattr(args, "config", None)
+        pre_load_cfg_sig = ""
+        pre_load_cfg_source = ""
+        if args.subcmd == "daemon":
+            from .config import compute_config_signature, resolve_config_source_path
+
+            pre_load_cfg_sig = compute_config_signature(raw_cfg_arg, os.environ)
+            pre_load_cfg_source = resolve_config_source_path(raw_cfg_arg, os.environ)
         cfg, env = load_config(
-            config_path=getattr(args, "config", None),
+            config_path=raw_cfg_arg,
             cli_overrides=ov,
             is_macbook=_is_macbook_laptop(),
         )
         if args.subcmd == "daemon":
             from .daemon import VoiceInputDaemon
 
-            VoiceInputDaemon(cfg, env=_sanitize_daemon_tmux_env(env)).serve_forever()
+            VoiceInputDaemon(
+                cfg,
+                env=_sanitize_daemon_tmux_env(env),
+                config_sig=pre_load_cfg_sig,
+                config_path=pre_load_cfg_source,
+            ).serve_forever()
             return 0
         if args.subcmd == "start":
             return _cmd_start(args, env, cfg=cfg)
         if args.subcmd == "restart":
+            mac_preflight = _macos_gui_preflight(cfg, env, _build_daemon_child_env(os.environ))
+            if mac_preflight.blocked_non_gui:
+                print(mac_preflight.block_error, file=sys.stderr, flush=True)
+                return 1
             rt_dir_rst = get_runtime_dir(env, create=False)
             prev_pid: int | None = None
             if rt_dir_rst.is_dir():
@@ -5845,7 +6164,13 @@ def main(argv: list[str] | None = None) -> int:
                     file=sys.stderr,
                 )
                 return 1
-            return _cmd_start(args, env, cfg=cfg, restarted_from_pid=prev_pid)
+            return _cmd_start(
+                args,
+                env,
+                cfg=cfg,
+                restarted_from_pid=prev_pid,
+                macos_preflight=mac_preflight,
+            )
         if args.subcmd in ("toggle", "cancel"):
             from .control_ipc import send_control_command
 

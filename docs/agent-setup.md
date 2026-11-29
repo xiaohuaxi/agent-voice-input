@@ -105,8 +105,8 @@ agent-voice-input doctor --ping --json
 agent-voice-input start
 ```
 
-Wait through first-run native shim compilation (~5–15s on macOS; ~15–60s+ on WSL2 with Defender). Fix any `FAIL` items in `doctor --ping --json` first, then separate verification into two clear signals:
-1. **Isolated mic + pipeline check**: Run `agent-voice-input once --duration 4 --dry-run` (in a local GUI terminal on macOS) and ask the user to speak a short phrase to verify real microphone capture, STT, and refinement without pasting.
+Wait through first-run native shim compilation (~5–15s on macOS; ~15–60s+ on WSL2 with Defender). Fix any `FAIL` items in `doctor --ping --json` first (if host checks and Stage 1 ASR pass and **only** Stage 2 refiner fails, `doctor` still exits `1`, but you can verify voice immediately with `agent-voice-input once --duration 4 --dry-run --refiner off` or start the daemon to auto-fallback to raw transcripts on auth/quota errors), then separate verification into two clear signals:
+1. **Isolated mic + pipeline check**: Run `agent-voice-input once --duration 4 --dry-run` (in a local GUI terminal on macOS) and ask the user to speak a short, non-sensitive test phrase once `Recording 4.0s — speak now...` appears on `stderr` (`--dry-run` only skips pasting and still calls your configured cloud ASR/refiner provider).
 2. **Live hotkey + paste check**: Once `start` is running, ask the user to focus a scratch input box/prompt, tap the hotkey (`RCommand` on MacBook, `RControl` on desktop Mac/WSL2, `<= 0.5s`) to dictate one sentence, and tap again to confirm refined paste (never auto-presses Enter).
 
 ### Daily Operations Reference
@@ -130,4 +130,4 @@ Wait through first-run native shim compilation (~5–15s on macOS; ~15–60s+ on
 | WSL2 cannot auto-paste into Administrator windows | Windows UIPI blocks non-elevated `win_shim` from pasting into elevated windows. The refined text is on the clipboard—press `Ctrl+V` manually. |
 | `status` or `doctor` reports `code_drift` | Package upgraded while an older daemon was running. Run `agent-voice-input restart` (in a local GUI terminal on macOS). |
 | WSL2 missing keys or proxy in daemon | Put API keys (and optional `HTTPS_PROXY`) in `~/.agent-voice-input/.env` (uncomment `#`), then `agent-voice-input restart`. |
-| Slow responses, cache misses, or failed clips | Run `agent-voice-input diagnose --json` for latency p50, per-mode cache hit rate, and redacted logs; run `agent-voice-input retry --list` to recover stashed clips. |
+| Slow responses, cache misses, or failed clips | Run `agent-voice-input diagnose --json` for latency p50, per-mode cache hit rate, and redacted logs; run `agent-voice-input retry --list` then `agent-voice-input retry 1 --dry-run` to safely recover stashed clips without pasting into the current terminal (calls configured cloud provider; default `retry` attempts to paste). |

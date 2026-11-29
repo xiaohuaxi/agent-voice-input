@@ -2373,7 +2373,7 @@ class DarwinTmuxGhosttyUnitTests(unittest.TestCase):
             captured_fg_daemon_env: dict[str, str] = {}
 
             class _DummyVoiceDaemon:
-                def __init__(self, _cfg: object, *, env: dict[str, str]) -> None:
+                def __init__(self, _cfg: object, *, env: dict[str, str], **_kw: object) -> None:
                     captured_fg_daemon_env.update(env)
 
                 def serve_forever(self) -> None:

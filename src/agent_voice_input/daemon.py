@@ -37,8 +37,10 @@ from .config import (
     ensure_secure_dir,
     explain_pipeline_selection,
     format_archive_status_dict,
+    compute_config_signature,
     get_runtime_dir,
     redact_secrets,
+    resolve_config_source_path,
     resolve_credentials,
     select_refiner_provider,
 )
@@ -108,7 +110,11 @@ from .hotwords import (
     summarize_stage2_hotwords_budget,
 )
 from .http_transport import evict_all_keepalive_connections
-from .hud import format_copied_hud_text, format_refiner_fallback_hud_text
+from .hud import (
+    format_asr_error_hud_text,
+    format_copied_hud_text,
+    format_refiner_fallback_hud_text,
+)
 from .platform_common import (
     ForegroundWindow,
     MicrophoneUnavailableError,
@@ -201,8 +207,20 @@ class VoiceInputDaemon:
         sleep_fn: Callable[[float], None] = time.sleep,
         paste_settle_sec: float = DEFAULT_PASTE_SETTLE_SEC,
         log_max_bytes: int = DEFAULT_DAEMON_LOG_MAX_BYTES,
+        config_sig: str | None = None,
+        config_path: str | None = None,
     ) -> None:
         self.cfg, self.env = cfg, dict(os.environ if env is None else env)
+        self.config_sig: str = (
+            config_sig
+            if config_sig is not None
+            else compute_config_signature(cfg.config_path or None, self.env)
+        )
+        self.config_path: str = (
+            config_path
+            if config_path is not None
+            else resolve_config_source_path(cfg.config_path or None, self.env)
+        )
         self.creds = resolve_credentials(cfg, self.env)
         self.runtime_dir = ensure_secure_dir(runtime_dir or get_runtime_dir(self.env, create=True))
         self.platform = platform or create_platform(cfg, env=self.env)
@@ -664,6 +682,7 @@ class VoiceInputDaemon:
         *,
         cur_seq: int,
         toast_state: str,
+        hud_text: str = "",
         duration_ms: int = 0,
         restore_main_if_needed: bool = True,
         clear_main_if_idle: bool = True,
@@ -680,10 +699,10 @@ class VoiceInputDaemon:
                     elif vis_bg:
                         if restore_main_if_needed and self._main_hud_state != vis_bg:
                             calls.append((vis_bg, "", 0, None, None, None, 0))
-                        calls.append((toast_state, "", duration_ms, None, False, None, 0))
+                        calls.append((toast_state, hud_text, duration_ms, None, False, None, 0))
                     elif still_cur:
                         clr_m = True if clear_main_if_idle else bool(self._main_hud_visible)
-                        calls.append((toast_state, "", duration_ms, None, clr_m, None, 0))
+                        calls.append((toast_state, hud_text, duration_ms, None, clr_m, None, 0))
                     for st_n, _, _, lyr_n, clr_m_n, _, _ in calls:
                         self._update_main_hud_visibility_locked(st_n, layer=lyr_n, clear_main=clr_m_n)
             self._emit_hud_calls_unlocked(calls)
@@ -870,7 +889,11 @@ class VoiceInputDaemon:
         clear_recording: bool = False,
         clear_stopping: bool = False,
     ) -> dict[str, Any]:
-        err, err_reason, err_hud_state, err_hud_dur = classify_capture_error(exc, self._redact)
+        err, err_reason, err_hud_state, err_hud_dur, err_hud_text = classify_capture_error(
+            exc,
+            self._redact,
+            lang=_resolve_effective_ui_language(self.cfg, env=self.env, platform=self.platform),
+        )
         with self._lock:
             still_cur = True
             if clear_recording:
@@ -895,6 +918,7 @@ class VoiceInputDaemon:
             self._emit_capture_error_hud(
                 cur_seq=cur_seq,
                 toast_state=err_hud_state,
+                hud_text=err_hud_text,
                 duration_ms=err_hud_dur,
                 restore_main_if_needed=restore_main_if_needed,
             )
@@ -1834,6 +1858,14 @@ class VoiceInputDaemon:
                         self.cfg, env=self.env, platform=self.platform
                     ),
                 )
+            elif hud_st in ("error", "error_retry"):
+                copied_hud_text = format_asr_error_hud_text(
+                    str(summary.get("error") or ""),
+                    saved_for_retry=(hud_st == "error_retry"),
+                    lang=_resolve_effective_ui_language(
+                        self.cfg, env=self.env, platform=self.platform
+                    ),
+                )
 
             task = slot.task
             play_beep = ""
@@ -2065,6 +2097,8 @@ class VoiceInputDaemon:
                     "trigger_mode": self.cfg.hotkey.trigger_mode,
                     "scope": self.cfg.hotkey.scope,
                 },
+                config_sig=self.config_sig,
+                config_path=self.config_path,
             )
         if cmd in ("toggle", "rec_start", "rec_stop"):
             win = _window_from_mapping(req) if _has_window_fields(req) else None

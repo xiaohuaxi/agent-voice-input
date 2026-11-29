@@ -97,6 +97,11 @@ if [ -z "$UV_BIN" ]; then
   fi
 fi
 
+sh_quote() {
+  printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"
+}
+
+RUN="$PKG"
 printf 'Installing %s via %s (Python >= 3.10)...\n' "$SPEC" "$UV_BIN"
 if [ "$DRY" -eq 1 ]; then
   printf "[dry-run] %s tool install --upgrade --python '>=3.10' %s\n" "$UV_BIN" "$SPEC"
@@ -110,8 +115,10 @@ else
   PATH_BIN="$(command -v "$PKG" 2>/dev/null || true)"
   if [ -z "$PATH_BIN" ]; then
     printf '\nPATH note: add %s to your PATH:\n  export PATH="%s:%s"\n' "$BIN_DIR" "$BIN_DIR" "\$PATH"
+    RUN="$(sh_quote "$AVI_BIN")"
   elif [ "$PATH_BIN" != "$AVI_BIN" ]; then
     printf '\nPATH note: current PATH resolves %s before %s\n' "$PATH_BIN" "$AVI_BIN"
+    RUN="$(sh_quote "$AVI_BIN")"
   fi
 fi
 
@@ -138,16 +145,16 @@ if [ "$OS" = "Darwin" ]; then
 fi
 
 printf '\nNext steps:\n'
-printf '  1. %s init\n' "$PKG"
+printf '  1. %s init\n' "$RUN"
 printf '  2. Edit ~/.agent-voice-input/.env: uncomment (remove leading #) and add 1 ASR API key\n'
 if [ "$OS" = "Darwin" ]; then
-  printf '  3. In a local GUI terminal (not SSH): %s doctor --ping && %s start\n' "$PKG" "$PKG"
+  printf '  3. In a local GUI terminal (not SSH): %s doctor --ping && %s start\n' "$RUN" "$RUN"
   [ "$MISSING" -eq 0 ] || printf '  (Install the missing host dependency above before running doctor/start.)\n'
 elif [ "$IS_WSL" -eq 1 ]; then
-  printf '  3. WSL detected — confirm this distro uses WSL2 (not WSL1), then run: %s doctor --ping && %s start\n' "$PKG" "$PKG"
+  printf '  3. WSL detected — confirm this distro uses WSL2 (not WSL1), then run: %s doctor --ping && %s start\n' "$RUN" "$RUN"
   [ "$MISSING" -eq 0 ] || printf '  (Install the missing host dependency above before running doctor/start.)\n'
 else
-  printf '  3. %s doctor --ping\n' "$PKG"
-  printf '  (Note: the background daemon / hotkey start is currently supported on macOS and Windows + WSL2 only; on native Linux use: %s once --file <wav> --dry-run)\n' "$PKG"
+  printf '  3. %s doctor --ping\n' "$RUN"
+  printf '  (Note: the background daemon / hotkey start is currently supported on macOS and Windows + WSL2 only; on native Linux use: %s once --file <wav> --dry-run)\n' "$RUN"
   [ "$MISSING" -eq 0 ] || printf '  (Install the missing host dependency above before running doctor.)\n'
 fi

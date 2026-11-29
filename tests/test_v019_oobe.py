@@ -1,0 +1,1070 @@
+"""Offline unit tests for v0.19 OOBE polish bundle (ROI #1 - ROI #7)."""
+from __future__ import annotations
+
+import io
+import json
+import os
+from pathlib import Path
+import stat
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+_REPO_ROOT = Path(__file__).resolve().parents[1]
+_SRC_DIR = _REPO_ROOT / "src"
+if str(_SRC_DIR) not in sys.path:
+    sys.path.insert(0, str(_SRC_DIR))
+
+from agent_voice_input import cli as cli_mod  # noqa: E402
+from agent_voice_input.asr_providers import AsrError, AsrResult, BaseAsrProvider  # noqa: E402
+from agent_voice_input.audio_proc import AudioError  # noqa: E402
+from agent_voice_input.config import (  # noqa: E402
+    AsrConfig,
+    Config,
+    RefinerConfig,
+    UiConfig,
+    compute_config_signature,
+    resolve_config_source_path,
+)
+from agent_voice_input.control_ipc import (  # noqa: E402
+    build_daemon_status_response,
+    describe_daemon_drift,
+)
+from agent_voice_input.daemon import VoiceInputDaemon  # noqa: E402
+from agent_voice_input.daemon_pipeline import (  # noqa: E402
+    PipelineResult,
+    classify_capture_error,
+    plan_commit_hud_calls,
+)
+from agent_voice_input.http_transport import HttpRequest, HttpResponse  # noqa: E402
+from agent_voice_input.hud import (  # noqa: E402
+    _classify_upstream_error,
+    format_asr_error_hud_text,
+    format_refiner_fallback_hud_text,
+)
+from agent_voice_input.platform_common import (  # noqa: E402
+    ForegroundWindow,
+    NoMicrophoneError,
+    PasteOutcome,
+)
+from agent_voice_input.session_ctx import SessionTracker  # noqa: E402
+
+
+def _make_speech_wav(duration_sec: float = 0.6, sample_rate: int = 16000) -> bytes:
+    import array
+    import math
+    import wave
+
+    n = int(duration_sec * sample_rate)
+    samples = array.array(
+        "h",
+        (int(12000 * math.sin(2.0 * math.pi * 440.0 * i / sample_rate)) for i in range(n)),
+    )
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sample_rate)
+        wf.writeframes(samples.tobytes())
+    return buf.getvalue()
+
+
+class _FakePlatform:
+    def __init__(self, *, wav: bytes | None = None, capture_exc: Exception | None = None, lang: str = "zh-CN") -> None:
+        self._wav = wav if wav is not None else _make_speech_wav()
+        self._capture_exc = capture_exc
+        self.ui_language = lang
+        self.hud_calls: list[tuple[str, str, int]] = []
+        self.beeps: list[str] = []
+
+    def get_foreground_window(self, **_kw) -> ForegroundWindow:
+        return ForegroundWindow(101, "Ghostty", "codex", "com.mitchellh.ghostty")
+
+    def start_recording(self, _rt_dir: Path, **_kw) -> None:
+        if self._capture_exc is not None:
+            raise self._capture_exc
+
+    def stop_recording(self, **_kw) -> tuple[bytes, str]:
+        return self._wav, "fake_mic"
+
+    def paste_text(self, _text: str, _origin: ForegroundWindow, **_kw) -> PasteOutcome:
+        return PasteOutcome(True, True, "ok", "Ghostty", False)
+
+    def hud(self, state: str, text: str = "", duration_ms: int = 0, **_kw) -> None:
+        self.hud_calls.append((state, text, duration_ms))
+
+    def beep(self, kind: str) -> None:
+        self.beeps.append(kind)
+
+    def close(self) -> None:
+        return None
+
+
+class _FailingAsrProvider(BaseAsrProvider):
+    provider_name = "dashscope"
+
+    def __init__(self, msg: str) -> None:
+        self._msg = msg
+
+    def transcribe(self, wav_bytes: bytes, context=None, **_kw) -> AsrResult:
+        del wav_bytes, context, _kw
+        raise AsrError(self._msg)
+
+
+class _StaticAsrProvider(BaseAsrProvider):
+    provider_name = "dashscope"
+
+    def __init__(self) -> None:
+        pass
+
+    def transcribe(self, wav_bytes: bytes, context=None, **_kw) -> AsrResult:
+        del wav_bytes, context, _kw
+        return AsrResult(text="hello world", provider="dashscope", model="qwen3-asr-flash", latency_ms=12)
+
+
+class Roi1ConfigSigAndReadinessTests(unittest.TestCase):
+    def test_compute_config_signature_metadata_only_symlinks_and_errors(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            home = root / "home"
+            home.mkdir()
+            app_dir = home / ".agent-voice-input"
+            app_dir.mkdir()
+            env = {"HOME": str(home)}
+
+            # Missing files produce a stable 16-char hex signature without reading files
+            sig_empty_1 = compute_config_signature(None, env)
+            sig_empty_2 = compute_config_signature(None, env)
+            self.assertEqual(len(sig_empty_1), 16)
+            self.assertEqual(sig_empty_1, sig_empty_2)
+            self.assertEqual(
+                resolve_config_source_path(None, env),
+                str((app_dir / "config.toml").resolve()),
+            )
+
+            # Creating .env changes signature; never reads file content
+            env_file = app_dir / ".env"
+            env_file.write_text('DASHSCOPE_API_KEY="sk-secret-1"\n', encoding="utf-8")
+            with mock.patch("builtins.open", side_effect=AssertionError("must never read file content")):
+                sig_with_env = compute_config_signature(None, env)
+            self.assertNotEqual(sig_with_env, sig_empty_1)
+
+            # Modifying .env size/mtime changes signature
+            env_file.write_text('DASHSCOPE_API_KEY="sk-secret-longer-value"\n', encoding="utf-8")
+            sig_env_changed = compute_config_signature(None, env)
+            self.assertNotEqual(sig_env_changed, sig_with_env)
+
+            # Symlink target change is detected because os.stat follows symlinks
+            real_a = root / "cfg_a.toml"
+            real_b = root / "cfg_b.toml"
+            real_a.write_text('[hotkey]\nkey = "RCommand"\n', encoding="utf-8")
+            real_b.write_text('[hotkey]\nkey = "RControl"\n# extra\n', encoding="utf-8")
+            link_toml = app_dir / "config.toml"
+            link_toml.symlink_to(real_a)
+            sig_link_a = compute_config_signature(None, env)
+            link_toml.unlink()
+            link_toml.symlink_to(real_b)
+            sig_link_b = compute_config_signature(None, env)
+            self.assertNotEqual(sig_link_a, sig_link_b)
+
+            # Explicit config_path & AGENT_VOICE_INPUT_CONFIG
+            custom_cfg = root / "custom.toml"
+            custom_cfg.write_text('[refiner]\nprovider = "off"\n', encoding="utf-8")
+            sig_explicit = compute_config_signature(custom_cfg, env)
+            sig_env_cfg = compute_config_signature(None, {**env, "AGENT_VOICE_INPUT_CONFIG": str(custom_cfg)})
+            self.assertEqual(sig_explicit, sig_env_cfg)
+            self.assertEqual(resolve_config_source_path(custom_cfg, env), str(custom_cfg.resolve()))
+
+            # Non-FileNotFoundError stat error returns ""
+            with mock.patch("agent_voice_input.config.os.stat", side_effect=PermissionError("denied")):
+                self.assertEqual(compute_config_signature(None, env), "")
+
+            # Path.resolve OSError returns ""
+            with mock.patch.object(Path, "resolve", side_effect=OSError("loop")):
+                self.assertEqual(compute_config_signature(None, env), "")
+                self.assertEqual(resolve_config_source_path(None, env), "")
+
+            # Unresolvable home (empty env) returns ""
+            self.assertEqual(compute_config_signature(None, {}), "")
+            self.assertEqual(resolve_config_source_path(None, {}), "")
+
+    def test_describe_daemon_drift_preserves_code_drift_and_adds_config_drift(self) -> None:
+        base_status = {
+            "ok": True,
+            "version": cli_mod.__version__,
+            "build_id": "abc123456789",
+            "config_sig": "1111222233334444",
+            "config_path": "/tmp/a/config.toml",
+        }
+        # Same config_sig -> no drift
+        same = describe_daemon_drift(
+            base_status,
+            current_build_id="abc123456789",
+            current_config_sig="1111222233334444",
+            current_config_path="/tmp/a/config.toml",
+        )
+        self.assertFalse(same["drifted"])
+        self.assertFalse(same["config_drift"])
+        self.assertEqual(same["config_drift_reason"], "")
+
+        # Config changed on same path -> drifted stays False (protects existing consumers!), config_drift is True
+        cfg_only = describe_daemon_drift(
+            base_status,
+            current_build_id="abc123456789",
+            current_config_sig="9999888877776666",
+            current_config_path="/tmp/a/config.toml",
+        )
+        self.assertFalse(cfg_only["drifted"])
+        self.assertEqual(cfg_only["reason"], "")
+        self.assertTrue(cfg_only["config_drift"])
+        self.assertEqual(cfg_only["config_drift_reason"], "config.toml/.env changed since daemon start")
+
+        # Different config source path -> honest different-source message
+        diff_src = describe_daemon_drift(
+            base_status,
+            current_build_id="abc123456789",
+            current_config_sig="9999888877776666",
+            current_config_path="/tmp/b/config.toml",
+        )
+        self.assertTrue(diff_src["config_drift"])
+        self.assertEqual(diff_src["config_drift_reason"], "config source differs from running daemon")
+
+        # Legacy daemon missing config_sig -> config_drift=False
+        legacy = describe_daemon_drift(
+            {"ok": True, "version": cli_mod.__version__, "build_id": "abc123456789"},
+            current_build_id="abc123456789",
+            current_config_sig="9999888877776666",
+        )
+        self.assertFalse(legacy["config_drift"])
+
+    def test_doctor_and_idempotent_start_report_config_drift_and_asr_ready_mismatch(self) -> None:
+        parser = cli_mod._build_parser()
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            home = root / "home"
+            rt = root / "rt"
+            (home / ".agent-voice-input").mkdir(parents=True)
+            rt.mkdir()
+            env_file = home / ".agent-voice-input" / ".env"
+            env_file.write_text('DASHSCOPE_API_KEY="sk-real-key-123456"\n', encoding="utf-8")
+            env = {
+                "HOME": str(home),
+                "PATH": "",
+                "AGENT_VOICE_INPUT_RUNTIME_DIR": str(rt),
+                "DASHSCOPE_API_KEY": "sk-real-key-123456",
+            }
+            cfg = Config(refiner=RefinerConfig(provider="off"))
+
+            # Case 1: Daemon started with older config_sig -> doctor does NOT report Ready, prompts restart
+            stale_status = {
+                "ok": True,
+                "pid": 4321,
+                "state": "idle",
+                "version": cli_mod.__version__,
+                "config_sig": "0000000000000000",
+                "config_path": resolve_config_source_path(None, env),
+                "pipeline": {"asr": {"provider": "dashscope", "model": "qwen3-asr-flash", "ready": True}},
+            }
+            out_doc = io.StringIO()
+            with (
+                mock.patch.object(cli_mod.sys, "platform", "linux"),
+                mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=False),
+                mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
+                mock.patch("agent_voice_input.control_ipc.probe_daemon_status", return_value=stale_status),
+                mock.patch("sys.stdout", out_doc),
+            ):
+                rc_doc = cli_mod._cmd_doctor(cfg, env)
+            self.assertEqual(rc_doc, 0)
+            txt_doc = out_doc.getvalue()
+            self.assertNotIn("Next: Ready", txt_doc)
+            self.assertIn("config.toml/.env changed since daemon start", txt_doc)
+            self.assertIn("Next: run 'agent-voice-input restart' to apply changes", txt_doc)
+
+            # JSON report exposes daemon.config_drift
+            out_json = io.StringIO()
+            with (
+                mock.patch.object(cli_mod.sys, "platform", "linux"),
+                mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=False),
+                mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
+                mock.patch("agent_voice_input.control_ipc.probe_daemon_status", return_value=stale_status),
+                mock.patch("sys.stdout", out_json),
+            ):
+                self.assertEqual(cli_mod._cmd_doctor(cfg, env, as_json=True), 0)
+            rep = json.loads(out_json.getvalue())
+            self.assertTrue(rep["daemon"]["config_drift"])
+            self.assertFalse(rep["daemon"]["code_drift"])
+
+            # Idempotent start surfaces Notice + restart, returns 0
+            out_start = io.StringIO()
+            with (
+                mock.patch.object(cli_mod.sys, "platform", "darwin"),
+                mock.patch("agent_voice_input.control_ipc.probe_daemon_status", return_value=stale_status),
+                mock.patch("sys.stdout", out_start),
+            ):
+                rc_st = cli_mod._cmd_start(parser.parse_args(["start"]), env, cfg=cfg)
+            self.assertEqual(rc_st, 0)
+            self.assertIn("Notice    config.toml/.env changed since daemon start", out_start.getvalue())
+            self.assertIn("local macOS GUI terminal", out_start.getvalue())
+
+            # Case 2: Pure shell export fallback (same config_sig, but running daemon pipeline.asr.ready is False)
+            cur_sig = compute_config_signature(None, env)
+            unready_daemon = {
+                "ok": True,
+                "pid": 4321,
+                "state": "idle",
+                "version": cli_mod.__version__,
+                "config_sig": cur_sig,
+                "config_path": resolve_config_source_path(None, env),
+                "pipeline": {"asr": {"provider": "dashscope", "model": "qwen3-asr-flash", "ready": False}},
+            }
+            out_doc2 = io.StringIO()
+            with (
+                mock.patch.object(cli_mod.sys, "platform", "linux"),
+                mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=False),
+                mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
+                mock.patch("agent_voice_input.control_ipc.probe_daemon_status", return_value=unready_daemon),
+                mock.patch("sys.stdout", out_doc2),
+            ):
+                self.assertEqual(cli_mod._cmd_doctor(cfg, env), 0)
+            self.assertNotIn("Next: Ready", out_doc2.getvalue())
+            self.assertIn("running daemon has no Stage 1 ASR key loaded", out_doc2.getvalue())
+
+            out_start2 = io.StringIO()
+            with (
+                mock.patch.object(cli_mod.sys, "platform", "linux"),
+                mock.patch("agent_voice_input.control_ipc.probe_daemon_status", return_value=unready_daemon),
+                mock.patch("sys.stdout", out_start2),
+            ):
+                self.assertEqual(cli_mod._cmd_start(parser.parse_args(["start"]), env, cfg=cfg), 0)
+            self.assertIn("Notice    running daemon has no Stage 1 ASR key loaded", out_start2.getvalue())
+
+    def test_placeholder_state_blocks_init_ready_and_skips_start_preflight_ping(self) -> None:
+        parser = cli_mod._build_parser()
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            home = root / "home"
+            rt = root / "rt"
+            (home / ".agent-voice-input").mkdir(parents=True)
+            rt.mkdir()
+            env_file = home / ".agent-voice-input" / ".env"
+            env_file.write_text('DASHSCOPE_API_KEY="sk-..."\n', encoding="utf-8")
+
+            # 1. init detects placeholder and does NOT report ready out of the box
+            env_init = {"HOME": str(home), "PATH": "", "AGENT_VOICE_INPUT_RUNTIME_DIR": str(rt)}
+            out_init = io.StringIO()
+            with (
+                mock.patch.dict(os.environ, env_init, clear=True),
+                mock.patch.object(cli_mod.sys, "platform", "linux"),
+                mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
+                mock.patch("sys.stdout", out_init),
+            ):
+                rc = cli_mod.main(["init"])
+            self.assertEqual(rc, 0)
+            txt = out_init.getvalue()
+            self.assertNotIn("ready out of the box", txt)
+            self.assertIn("template placeholder", txt)
+            self.assertIn("OPENROUTER_API_KEY", txt)
+
+            # 2. start treats placeholder as unready and skips cold-start HTTP ping
+            class _LiveProc:
+                pid = 77777
+                returncode = None
+
+                def poll(self) -> None:
+                    return None
+
+            ping_calls: list[HttpRequest] = []
+            ctrl_calls = [0]
+
+            def _ctrl(_rt: Path, _req: dict[str, object], timeout_sec: float = 1.0) -> dict[str, object]:
+                ctrl_calls[0] += 1
+                if ctrl_calls[0] == 1:
+                    raise ConnectionRefusedError("stopped")
+                return {"ok": True, "pid": 77777, "state": "idle", "shim_ok": True}
+
+            loaded_env = {**env_init, "DASHSCOPE_API_KEY": "sk-..."}
+            out_st = io.StringIO()
+            with (
+                mock.patch.object(cli_mod.sys, "platform", "linux"),
+                mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=False),
+                mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
+                mock.patch("agent_voice_input.control_ipc.send_control_command", side_effect=_ctrl),
+                mock.patch.object(cli_mod.subprocess, "Popen", return_value=_LiveProc()),
+                mock.patch("sys.stdout", out_st),
+            ):
+                rc_st = cli_mod._cmd_start(
+                    parser.parse_args(["start"]),
+                    loaded_env,
+                    cfg=Config(),
+                    ping_transport=lambda req: (ping_calls.append(req) or HttpResponse(200, {}, b"{}")),
+                )
+            self.assertEqual(rc_st, 0)
+            self.assertEqual(ping_calls, [])
+            self.assertIn("template placeholder", out_st.getvalue())
+
+    def test_init_missing_host_deps_doubao_single_key_and_openrouter_templates(self) -> None:
+        # Templates include OPENROUTER_API_KEY and microsoft/mai-transcribe-2
+        self.assertIn("OPENROUTER_API_KEY", cli_mod._INIT_ENV_TEMPLATE)
+        self.assertIn("microsoft/mai-transcribe-2", cli_mod._INIT_ENV_TEMPLATE)
+        ex_env = (_REPO_ROOT / "config.example.env").read_text(encoding="utf-8")
+        self.assertIn("OPENROUTER_API_KEY, OPENAI_API_KEY, or GEMINI_API_KEY", ex_env)
+
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td) / "home"
+            home.mkdir()
+            env_doubao = {
+                "HOME": str(home),
+                "PATH": "",
+                "DOUBAO_SPEECH_API_KEY": "db-real-token-123456",
+            }
+            # Missing ffmpeg -> must NOT say ready out of the box
+            out_noff = io.StringIO()
+            with (
+                mock.patch.dict(os.environ, env_doubao, clear=True),
+                mock.patch.object(cli_mod.sys, "platform", "linux"),
+                mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", side_effect=AudioError("ffmpeg binary not found")),
+                mock.patch("sys.stdout", out_noff),
+            ):
+                self.assertEqual(cli_mod.main(["init"]), 0)
+            self.assertNotIn("ready out of the box", out_noff.getvalue())
+            self.assertIn("host dependency missing", out_noff.getvalue())
+
+            # With ffmpeg present + Doubao single key -> explains raw transcript delivery + Stage 2 options
+            out_db = io.StringIO()
+            with (
+                mock.patch.dict(os.environ, env_doubao, clear=True),
+                mock.patch.object(cli_mod.sys, "platform", "linux"),
+                mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
+                mock.patch("sys.stdout", out_db),
+            ):
+                self.assertEqual(cli_mod.main(["init"]), 0)
+            txt_db = out_db.getvalue()
+            self.assertIn("raw transcripts right away", txt_db)
+            self.assertIn("codex login", txt_db)
+            self.assertIn('refiner.provider = "agy"', txt_db)
+
+    def test_daemon_status_response_carries_config_sig_and_path(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            rt = Path(td) / "rt"
+            rt.mkdir(mode=0o700)
+            resp = build_daemon_status_response(
+                runtime_dir=rt,
+                req={},
+                build_id="deadbeef1234",
+                state="idle",
+                seq_id=0,
+                pending_count=0,
+                active_pipeline={"asr": {"provider": "dashscope", "ready": True}},
+                resolved_refiner_provider="off",
+                shim_ok=True,
+                shim_error="",
+                last_result={},
+                remote_hosts=None,
+                mem_recent_results=[],
+                config_sig="0123456789abcdef",
+                config_path="/tmp/demo/config.toml",
+            )
+            self.assertEqual(resp["config_sig"], "0123456789abcdef")
+            self.assertEqual(resp["config_path"], "/tmp/demo/config.toml")
+
+            # daemon subcommand samples config_sig BEFORE load_config
+            events: list[str] = []
+            captured_kw: dict[str, object] = {}
+
+            class _SpyDaemon:
+                def __init__(self, _cfg: object, *, env: dict[str, str], **kw: object) -> None:
+                    del env
+                    captured_kw.update(kw)
+
+                def serve_forever(self) -> None:
+                    return None
+
+            home_d = Path(td) / "home_d"
+            home_d.mkdir()
+            env_d = {"HOME": str(home_d)}
+            orig_sig_fn = cli_mod.sys.modules["agent_voice_input.config"].compute_config_signature
+
+            def _spy_sig(*a, **kw) -> str:
+                events.append("sig")
+                return orig_sig_fn(*a, **kw)
+
+            def _spy_load(*a, **kw):
+                events.append("load")
+                return Config(), dict(env_d)
+
+            with (
+                mock.patch.dict(os.environ, env_d, clear=True),
+                mock.patch("agent_voice_input.config.compute_config_signature", side_effect=_spy_sig),
+                mock.patch("agent_voice_input.config.load_config", side_effect=_spy_load),
+                mock.patch("agent_voice_input.daemon.VoiceInputDaemon", _SpyDaemon),
+            ):
+                self.assertEqual(cli_mod.main(["daemon"]), 0)
+            self.assertEqual(events[:2], ["sig", "load"])
+            self.assertEqual(len(str(captured_kw.get("config_sig") or "")), 16)
+
+
+class Roi2HudClassificationAndRetryTests(unittest.TestCase):
+    def test_classify_upstream_error_priority_and_duration_false_positive_guard(self) -> None:
+        # ffmpeg binary not found beats generic 'not found'
+        self.assertEqual(_classify_upstream_error("ffmpeg binary not found in PATH"), "missing_ffmpeg")
+        self.assertEqual(_classify_upstream_error("missing dashscope API key (set DASHSCOPE_API_KEY)"), "missing_key")
+        self.assertEqual(_classify_upstream_error("configured asr.api_key_env 'MY_KEY' is not set or empty"), "missing_key")
+
+        # Duration / size numbers MUST NOT trigger HTTP 401/403/402/429/404!
+        self.assertEqual(_classify_upstream_error("FAIL (403ms: connection timed out)"), "timeout")
+        self.assertEqual(_classify_upstream_error("request timed out after 4030ms"), "timeout")
+        self.assertEqual(_classify_upstream_error("socket reset by peer in 1429ms"), "timeout")
+        self.assertEqual(_classify_upstream_error("network unreachable after 401 s"), "timeout")
+        self.assertEqual(_classify_upstream_error("timed out after 404.5ms"), "timeout")
+        self.assertEqual(_classify_upstream_error("payload 429kb failed"), "unknown")
+
+        # True HTTP status codes still classify accurately
+        self.assertEqual(_classify_upstream_error("HTTP 401 Unauthorized"), "auth")
+        self.assertEqual(_classify_upstream_error("dashscope ASR failed (403): forbidden"), "auth")
+        self.assertEqual(_classify_upstream_error("HTTP status 402 payment required"), "quota")
+        self.assertEqual(_classify_upstream_error("status=429 too many requests"), "quota")
+        self.assertEqual(_classify_upstream_error("HTTP 404 model_not_found"), "model")
+        self.assertEqual(_classify_upstream_error(""), "unknown")
+
+        # format_refiner_fallback_hud_text benefits from duration guard too
+        self.assertEqual(
+            format_refiner_fallback_hud_text("FAIL (403ms: request timed out)", lang="en"),
+            "⚠ Raw pasted (refiner timeout)",
+        )
+
+    def test_format_asr_error_hud_text_all_categories_bilingual_and_redacted(self) -> None:
+        secret_url = "https://internal.secret.local/v1?token=sk-leak-99999"
+        cases = [
+            (f"ffmpeg binary not found ({secret_url})", "缺少 ffmpeg", "ffmpeg not found"),
+            (f"missing openai API key ({secret_url})", "未配语音 Key", "missing ASR key"),
+            (f"HTTP 401 unauthorized ({secret_url})", "语音鉴权失败", "ASR auth failed"),
+            (f"HTTP 429 rate limit exceeded ({secret_url})", "语音额度/限流", "ASR quota/rate limit"),
+            (f"connection timed out after 403ms ({secret_url})", "语音网络超时", "ASR network timeout"),
+            (f"HTTP 502 bad gateway ({secret_url})", "识别失败", "Transcription failed"),
+        ]
+        for raw_err, zh_exp, en_exp in cases:
+            zh_unsaved = format_asr_error_hud_text(raw_err, saved_for_retry=False, lang="zh")
+            zh_saved = format_asr_error_hud_text(raw_err, saved_for_retry=True, lang="zh")
+            en_unsaved = format_asr_error_hud_text(raw_err, saved_for_retry=False, lang="en")
+            en_saved = format_asr_error_hud_text(raw_err, saved_for_retry=True, lang="en")
+            self.assertEqual(zh_unsaved, f"✕ {zh_exp}")
+            self.assertEqual(zh_saved, f"✕ {zh_exp}，已存录音可重试")
+            self.assertEqual(en_unsaved, f"✕ {en_exp}")
+            self.assertEqual(en_saved, f"✕ {en_exp}, audio saved for retry")
+            for rendered in (zh_unsaved, zh_saved, en_unsaved, en_saved):
+                self.assertNotIn("secret", rendered)
+                self.assertNotIn("sk-leak", rendered)
+
+    def test_plan_commit_hud_calls_and_daemon_exits_forward_custom_error_text(self) -> None:
+        # 1. plan_commit_hud_calls forwards custom text for error/error_retry across all 3 branches
+        for hud_st in ("error", "error_retry"):
+            for rec_a, next_s in ((True, ""), (False, "recognizing"), (False, "")):
+                calls, _ = plan_commit_hud_calls(
+                    silent_hud=False,
+                    rec_active=rec_a,
+                    recording_active=rec_a,
+                    stopping_capture=False,
+                    cur_silent_hud=False,
+                    main_hud_state="recognizing",
+                    main_hud_visible=True,
+                    main_hud_bg_count=0,
+                    next_vis_stage=next_s,
+                    vis_inflight=0,
+                    hud_st=hud_st,
+                    copied_hud_text="✕ 语音鉴权失败，已存录音可重试",
+                    hud_dur_ms=0,
+                    beep_k="error",
+                )
+                matched = [c for c in calls if c[0] == hud_st]
+                self.assertEqual(len(matched), 1)
+                self.assertEqual(matched[0][1], "✕ 语音鉴权失败，已存录音可重试")
+
+        # 2. classify_capture_error returns fixed short text for missing ffmpeg, "" otherwise
+        _, _, st_ff, _, txt_ff = classify_capture_error(
+            AudioError("ffmpeg binary not found (expected in PATH)"),
+            lambda e: str(e),
+            lang="zh",
+        )
+        self.assertEqual(st_ff, "error")
+        self.assertEqual(txt_ff, "✕ 缺少 ffmpeg")
+
+        _, _, st_mic, _, txt_mic = classify_capture_error(
+            NoMicrophoneError("no mic"),
+            lambda e: str(e),
+            lang="zh",
+        )
+        self.assertEqual(st_mic, "no_mic")
+        self.assertEqual(txt_mic, "")
+
+        # 3. End-to-end VoiceInputDaemon: capture ffmpeg failure + commit 401 failure emit short HUD copy
+        with tempfile.TemporaryDirectory() as td:
+            rt = Path(td) / "rt"
+            rt.mkdir(mode=0o700)
+            tracker = SessionTracker(home_dir=Path(td) / "empty", runtime_dir=rt, env={"HOME": td})
+
+            # Capture failure (missing ffmpeg)
+            plat_ff = _FakePlatform(capture_exc=AudioError("ffmpeg binary not found in PATH"), lang="zh-CN")
+            d_ff = VoiceInputDaemon(
+                Config(refiner=RefinerConfig(provider="off"), ui=UiConfig(language="zh")),
+                env={"HOME": td, "AGENT_VOICE_INPUT_RUNTIME_DIR": str(rt)},
+                runtime_dir=rt,
+                platform=plat_ff,
+                asr_provider=_StaticAsrProvider(),
+                tracker=tracker,
+            )
+            try:
+                res_ff = d_ff.handle_trigger("toggle")
+                self.assertFalse(res_ff["ok"])
+                err_huds = [c for c in plat_ff.hud_calls if c[0] == "error"]
+                self.assertTrue(err_huds)
+                self.assertEqual(err_huds[-1][1], "✕ 缺少 ffmpeg")
+            finally:
+                d_ff.close()
+
+            # Commit failure (401 auth error, audio stashed -> error_retry with fixed zh copy)
+            plat_asr = _FakePlatform(lang="zh-CN")
+            tick = [100.0]
+
+            def _next_clock() -> float:
+                tick[0] += 1.0
+                return tick[0]
+
+            d_asr = VoiceInputDaemon(
+                Config(refiner=RefinerConfig(provider="off"), ui=UiConfig(language="zh")),
+                env={"HOME": td, "AGENT_VOICE_INPUT_RUNTIME_DIR": str(rt)},
+                runtime_dir=rt,
+                platform=plat_asr,
+                asr_provider=_FailingAsrProvider("dashscope ASR failed (401): invalid api key"),
+                tracker=tracker,
+                clock_fn=_next_clock,
+            )
+            try:
+                self.assertTrue(d_asr.handle_trigger("toggle")["ok"])
+                self.assertTrue(d_asr.handle_trigger("toggle")["ok"])
+                # Wait for worker + commit thread to finish
+                deadline = cli_mod.time.monotonic() + 5.0
+                while cli_mod.time.monotonic() < deadline:
+                    if any(c[0] in ("error", "error_retry") for c in plat_asr.hud_calls):
+                        break
+                    cli_mod.time.sleep(0.02)
+                err_huds = [c for c in plat_asr.hud_calls if c[0] == "error_retry"]
+                self.assertTrue(err_huds, plat_asr.hud_calls)
+                self.assertEqual(err_huds[-1][1], "✕ 语音鉴权失败，已存录音可重试")
+            finally:
+                d_asr.close()
+
+    def test_retry_help_documents_default_paste_and_dry_run(self) -> None:
+        parser = cli_mod._build_parser()
+        buf = io.StringIO()
+        with mock.patch("sys.stdout", buf):
+            with self.assertRaises(SystemExit) as ctx:
+                parser.parse_args(["retry", "--help"])
+        self.assertEqual(ctx.exception.code, 0)
+        help_txt = buf.getvalue()
+        self.assertIn("foreground window", help_txt)
+        self.assertIn("--dry-run", help_txt)
+
+
+class Roi3OncePreflightAndPromptsTests(unittest.TestCase):
+    def test_live_once_rejects_missing_or_placeholder_key_before_create_platform(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td) / "home"
+            rt = Path(td) / "rt"
+            (home / ".agent-voice-input").mkdir(parents=True)
+            rt.mkdir()
+            base_env = {"HOME": str(home), "AGENT_VOICE_INPUT_RUNTIME_DIR": str(rt)}
+
+            # Missing key
+            err1 = io.StringIO()
+            with (
+                mock.patch("agent_voice_input.daemon.create_platform", side_effect=AssertionError("must not open mic")),
+                mock.patch("sys.stderr", err1),
+            ):
+                rc1 = cli_mod._run_wav_or_live(
+                    wav_file=None,
+                    audio_source="live",
+                    duration=1.0,
+                    dry_run=True,
+                    title=None,
+                    cfg=Config(refiner=RefinerConfig(provider="off")),
+                    env=base_env,
+                )
+            self.assertEqual(rc1, 1)
+            self.assertIn("no Stage 1 ASR API key", err1.getvalue())
+
+            # Placeholder key in .env
+            (home / ".agent-voice-input" / ".env").write_text('DASHSCOPE_API_KEY="sk-..."\n', encoding="utf-8")
+            err2 = io.StringIO()
+            with (
+                mock.patch("agent_voice_input.daemon.create_platform", side_effect=AssertionError("must not open mic")),
+                mock.patch("sys.stderr", err2),
+            ):
+                rc2 = cli_mod._run_wav_or_live(
+                    wav_file=None,
+                    audio_source="live",
+                    duration=1.0,
+                    dry_run=True,
+                    title=None,
+                    cfg=Config(refiner=RefinerConfig(provider="off")),
+                    env={**base_env, "DASHSCOPE_API_KEY": "sk-..."},
+                )
+            self.assertEqual(rc2, 1)
+            self.assertIn("template placeholder", err2.getvalue())
+
+    def test_live_once_emits_three_stage_stderr_prompts_without_polluting_stdout(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td) / "home"
+            rt = Path(td) / "rt"
+            home.mkdir()
+            rt.mkdir()
+            env = {
+                "HOME": str(home),
+                "AGENT_VOICE_INPUT_RUNTIME_DIR": str(rt),
+                "DASHSCOPE_API_KEY": "sk-unit-dummy-000001",
+            }
+            fake_plat = _FakePlatform()
+            out_buf, err_buf = io.StringIO(), io.StringIO()
+            fake_res = PipelineResult(
+                seq_id=1,
+                ok=True,
+                audio_source="fake_mic",
+                asr=AsrResult(text="testing one two", provider="dashscope", model="qwen3-asr-flash", latency_ms=10),
+                refined=None,
+                final_text="testing one two",
+                paste=PasteOutcome(False, False, "dry_run", "Ghostty", False),
+            )
+            with (
+                mock.patch("agent_voice_input.daemon.create_platform", return_value=fake_plat),
+                mock.patch("agent_voice_input.daemon_pipeline.run_pipeline_once", return_value=fake_res),
+                mock.patch("agent_voice_input.daemon_pipeline.build_pipeline_summary", return_value={"ok": True}),
+                mock.patch.object(cli_mod.time, "sleep", lambda _s: None),
+                mock.patch("sys.stdout", out_buf),
+                mock.patch("sys.stderr", err_buf),
+            ):
+                rc = cli_mod._run_wav_or_live(
+                    wav_file=None,
+                    audio_source="live",
+                    duration=4.0,
+                    dry_run=True,
+                    title=None,
+                    cfg=Config(refiner=RefinerConfig(provider="off")),
+                    env=env,
+                )
+            self.assertEqual(rc, 0)
+            err_txt = err_buf.getvalue()
+            i_prep = err_txt.find("Preparing microphone")
+            i_rec = err_txt.find("Recording 4.0s — speak now...")
+            i_trn = err_txt.find("Transcribing...")
+            self.assertTrue(0 <= i_prep < i_rec < i_trn, err_txt)
+            self.assertNotIn("Preparing microphone", out_buf.getvalue())
+            self.assertNotIn("Transcribing...", out_buf.getvalue())
+
+
+class Roi4MacosNonGuiGuardTests(unittest.TestCase):
+    def test_macos_restart_blocks_before_stop_and_gui_restart_reuses_single_self_check(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td) / "home"
+            rt = Path(td) / "rt"
+            home.mkdir()
+            rt.mkdir()
+            fake_shim = Path(td) / "mac_shim"
+            fake_shim.write_text("#!/bin/sh\n", encoding="utf-8")
+            env = {
+                "HOME": str(home),
+                "PATH": "",
+                "AGENT_VOICE_INPUT_RUNTIME_DIR": str(rt),
+                "DASHSCOPE_API_KEY": "sk-mac-test-1234",
+            }
+
+            # 1. Non-GUI restart (even when mic_auth == authorized!) blocks BEFORE _cmd_stop
+            non_gui_sc = {
+                "ax_trusted": True,
+                "audio_status": {"mic_auth": "authorized", "has_graphic_session": False},
+            }
+            err_block = io.StringIO()
+            with (
+                mock.patch.dict(os.environ, env, clear=True),
+                mock.patch.object(cli_mod.sys, "platform", "darwin"),
+                mock.patch("agent_voice_input.platform_macos.compile_mac_shim", return_value=(fake_shim, "")),
+                mock.patch("agent_voice_input.platform_macos.run_mac_shim_self_check", return_value=(True, non_gui_sc, "")),
+                mock.patch.object(cli_mod, "_cmd_stop", side_effect=AssertionError("must NOT stop live daemon")),
+                mock.patch("sys.stderr", err_block),
+            ):
+                rc_blk = cli_mod.main(["restart"])
+            self.assertEqual(rc_blk, 1)
+            self.assertIn("has_graphic_session=false", err_block.getvalue())
+            self.assertIn("non-tmux", err_block.getvalue())
+
+            # 2. Normal GUI restart compiles & self-checks ONCE and reuses result in _cmd_start
+            class _LiveProc:
+                pid = 55555
+                returncode = None
+
+                def poll(self) -> None:
+                    return None
+
+            gui_sc = {
+                "ax_trusted": True,
+                "audio_status": {"mic_auth": "authorized", "has_graphic_session": True},
+            }
+            ctrl_calls = [0]
+
+            def _ctrl(_rt: Path, _req: dict[str, object], timeout_sec: float = 1.0) -> dict[str, object]:
+                ctrl_calls[0] += 1
+                if ctrl_calls[0] == 1:
+                    raise ConnectionRefusedError("stopped")
+                return {"ok": True, "pid": 55555, "state": "idle", "shim_ok": True}
+
+            out_ok, err_ok = io.StringIO(), io.StringIO()
+            with (
+                mock.patch.dict(os.environ, env, clear=True),
+                mock.patch.object(cli_mod.sys, "platform", "darwin"),
+                mock.patch.object(cli_mod, "_is_macbook_laptop", return_value=False),
+                mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/opt/homebrew/bin/ffmpeg"),
+                mock.patch("agent_voice_input.platform_macos.compile_mac_shim", return_value=(fake_shim, "")) as m_comp,
+                mock.patch("agent_voice_input.platform_macos.run_mac_shim_self_check", return_value=(True, gui_sc, "")) as m_sc,
+                mock.patch.object(cli_mod, "_cmd_stop", return_value=0) as m_stop,
+                mock.patch("agent_voice_input.control_ipc.send_control_command", side_effect=_ctrl),
+                mock.patch.object(cli_mod.subprocess, "Popen", return_value=_LiveProc()),
+                mock.patch.object(cli_mod, "_run_startup_preflight_ping", return_value=[]),
+                mock.patch("sys.stdout", out_ok),
+                mock.patch("sys.stderr", err_ok),
+            ):
+                rc_ok = cli_mod.main(["restart"])
+            self.assertEqual(rc_ok, 0, out_ok.getvalue() + err_ok.getvalue())
+            m_stop.assert_called_once()
+            m_comp.assert_called_once()
+            m_sc.assert_called_once()
+
+            # 3. Diagnostic escape hatch AGENT_VOICE_INPUT_ALLOW_NON_GUI_START=1 bypasses block
+            env_allow = {**env, "AGENT_VOICE_INPUT_ALLOW_NON_GUI_START": "1"}
+            ctrl_calls[0] = 0
+            with (
+                mock.patch.dict(os.environ, env_allow, clear=True),
+                mock.patch.object(cli_mod.sys, "platform", "darwin"),
+                mock.patch.object(cli_mod, "_is_macbook_laptop", return_value=False),
+                mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/opt/homebrew/bin/ffmpeg"),
+                mock.patch("agent_voice_input.platform_macos.compile_mac_shim", return_value=(fake_shim, "")),
+                mock.patch("agent_voice_input.platform_macos.run_mac_shim_self_check", return_value=(True, non_gui_sc, "")),
+                mock.patch("agent_voice_input.control_ipc.send_control_command", side_effect=_ctrl),
+                mock.patch.object(cli_mod.subprocess, "Popen", return_value=_LiveProc()),
+                mock.patch.object(cli_mod, "_run_startup_preflight_ping", return_value=[]),
+                mock.patch("sys.stdout", io.StringIO()),
+                mock.patch("sys.stderr", io.StringIO()),
+            ):
+                self.assertEqual(cli_mod.main(["start"]), 0)
+
+            # 4. Probe failure or missing has_graphic_session does NOT false-block
+            for probe_ret in [(False, {}, "timeout"), (True, {"audio_status": {"mic_auth": "authorized"}}, "")]:
+                ctrl_calls[0] = 0
+                with (
+                    mock.patch.dict(os.environ, env, clear=True),
+                    mock.patch.object(cli_mod.sys, "platform", "darwin"),
+                    mock.patch.object(cli_mod, "_is_macbook_laptop", return_value=False),
+                    mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/opt/homebrew/bin/ffmpeg"),
+                    mock.patch("agent_voice_input.platform_macos.compile_mac_shim", return_value=(fake_shim, "")),
+                    mock.patch("agent_voice_input.platform_macos.run_mac_shim_self_check", return_value=probe_ret),
+                    mock.patch("agent_voice_input.control_ipc.send_control_command", side_effect=_ctrl),
+                    mock.patch.object(cli_mod.subprocess, "Popen", return_value=_LiveProc()),
+                    mock.patch.object(cli_mod, "_run_startup_preflight_ping", return_value=[]),
+                    mock.patch("sys.stdout", io.StringIO()),
+                    mock.patch("sys.stderr", io.StringIO()),
+                ):
+                    self.assertEqual(cli_mod.main(["start"]), 0)
+
+
+class Roi5InstallScriptPathTests(unittest.TestCase):
+    def test_install_sh_dry_run_and_abnormal_path_quoting(self) -> None:
+        script = _REPO_ROOT / "install.sh"
+        # 1. sh -n syntax check & --dry-run under set -eu
+        chk = subprocess.run(["sh", "-n", str(script)], capture_output=True, text=True)
+        self.assertEqual(chk.returncode, 0, chk.stderr)
+
+        dry = subprocess.run(["sh", str(script), "--dry-run"], capture_output=True, text=True)
+        self.assertEqual(dry.returncode, 0, dry.stderr)
+        self.assertIn("1. agent-voice-input init", dry.stdout)
+
+        # 2. Fake uv with bin dir containing space and single quote -> Next steps prints safely quoted AVI_BIN
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            weird_bin = root / "my's bin dir"
+            weird_bin.mkdir()
+            fake_avi = weird_bin / "agent-voice-input"
+            fake_avi.write_text("#!/bin/sh\necho 'agent-voice-input 0.19.0-test'\n", encoding="utf-8")
+            fake_avi.chmod(0o755)
+
+            uv_dir = root / "uvbin"
+            uv_dir.mkdir()
+            fake_uv = uv_dir / "uv"
+            fake_uv.write_text(
+                f"#!/bin/sh\n"
+                f"if [ \"$1\" = tool ] && [ \"$2\" = dir ]; then printf '%s\\n' \"{weird_bin}\"; exit 0; fi\n"
+                f"exit 0\n",
+                encoding="utf-8",
+            )
+            fake_uv.chmod(0o755)
+
+            # Case A: weird_bin NOT in PATH -> quoted path in Next steps
+            env_missing = {
+                "HOME": str(root / "h"),
+                "PATH": f"{uv_dir}:/usr/bin:/bin",
+            }
+            res_miss = subprocess.run(["sh", str(script)], env=env_missing, capture_output=True, text=True)
+            self.assertEqual(res_miss.returncode, 0, res_miss.stderr)
+            expected_q = "'" + str(fake_avi).replace("'", "'\\''") + "'"
+            self.assertIn(f"1. {expected_q} init", res_miss.stdout)
+            self.assertIn(f"{expected_q} doctor --ping", res_miss.stdout)
+
+            # Case B: older binary shadows weird_bin in PATH -> quoted AVI_BIN in Next steps
+            old_dir = root / "oldbin"
+            old_dir.mkdir()
+            old_avi = old_dir / "agent-voice-input"
+            old_avi.write_text("#!/bin/sh\necho 'agent-voice-input 0.1.0'\n", encoding="utf-8")
+            old_avi.chmod(0o755)
+            env_shadow = {
+                "HOME": str(root / "h"),
+                "PATH": f"{old_dir}:{uv_dir}:/usr/bin:/bin",
+            }
+            res_sh = subprocess.run(["sh", str(script)], env=env_shadow, capture_output=True, text=True)
+            self.assertEqual(res_sh.returncode, 0, res_sh.stderr)
+            self.assertIn("PATH note: current PATH resolves", res_sh.stdout)
+            self.assertIn(f"1. {expected_q} init", res_sh.stdout)
+
+            # Case C: weird_bin IS first in PATH -> bare command 'agent-voice-input'
+            env_ok = {
+                "HOME": str(root / "h"),
+                "PATH": f"{weird_bin}:{uv_dir}:/usr/bin:/bin",
+            }
+            res_ok = subprocess.run(["sh", str(script)], env=env_ok, capture_output=True, text=True)
+            self.assertEqual(res_ok.returncode, 0, res_ok.stderr)
+            self.assertIn("1. agent-voice-input init", res_ok.stdout)
+
+
+class Roi6RefinerOnlyBypassAndRoi7IdeTerminalTests(unittest.TestCase):
+    def test_doctor_refiner_only_failure_splits_auth_vs_timeout_and_respects_other_failures(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td) / "home"
+            rt = Path(td) / "rt"
+            home.mkdir()
+            rt.mkdir()
+            env = {
+                "HOME": str(home),
+                "PATH": "",
+                "AGENT_VOICE_INPUT_RUNTIME_DIR": str(rt),
+                "DASHSCOPE_API_KEY": "sk-unit-dummy-000002",
+                "DEEPSEEK_API_KEY": "sk-unit-dummy-000003",
+            }
+            cfg = Config(
+                asr=AsrConfig(provider="dashscope"),
+                refiner=RefinerConfig(provider="deepseek"),
+            )
+
+            # 1. ASR ping OK, Refiner ping 401 -> RC=1 + auto-fallback start hint
+            def _tx_auth(req: HttpRequest) -> HttpResponse:
+                if "deepseek" in req.url:
+                    return HttpResponse(401, {}, b'{"error":"invalid_api_key"}')
+                return HttpResponse(200, {}, b'{"data":[{"id":"qwen3-asr-flash"}]}')
+
+            out_auth = io.StringIO()
+            with (
+                mock.patch.object(cli_mod.sys, "platform", "linux"),
+                mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=False),
+                mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
+                mock.patch("agent_voice_input.control_ipc.probe_daemon_status", return_value={"ok": False, "state": "stopped"}),
+                mock.patch("sys.stdout", out_auth),
+            ):
+                rc_auth = cli_mod._cmd_doctor(cfg, env, ping=True, transport=_tx_auth)
+            self.assertEqual(rc_auth, 1)
+            self.assertIn("run 'agent-voice-input start' now", out_auth.getvalue())
+            self.assertIn("raw transcript", out_auth.getvalue())
+
+            # 2. ASR ping OK, Refiner ping timeout -> RC=1 + --refiner off hint
+            def _tx_to(req: HttpRequest) -> HttpResponse:
+                if "deepseek" in req.url:
+                    raise TimeoutError("request timed out")
+                return HttpResponse(200, {}, b'{"data":[{"id":"qwen3-asr-flash"}]}')
+
+            out_to = io.StringIO()
+            with (
+                mock.patch.object(cli_mod.sys, "platform", "linux"),
+                mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=False),
+                mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
+                mock.patch("agent_voice_input.control_ipc.probe_daemon_status", return_value={"ok": False, "state": "stopped"}),
+                mock.patch("sys.stdout", out_to),
+            ):
+                rc_to = cli_mod._cmd_doctor(cfg, env, ping=True, transport=_tx_to)
+            self.assertEqual(rc_to, 1)
+            self.assertIn("--refiner off", out_to.getvalue())
+
+            # 3. Host failure (ffmpeg missing) + refiner failure -> MUST NOT emit refiner-only bypass
+            out_host = io.StringIO()
+            with (
+                mock.patch.object(cli_mod.sys, "platform", "linux"),
+                mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=False),
+                mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", side_effect=AudioError("ffmpeg binary not found")),
+                mock.patch("agent_voice_input.control_ipc.probe_daemon_status", return_value={"ok": False, "state": "stopped"}),
+                mock.patch("sys.stdout", out_host),
+            ):
+                rc_host = cli_mod._cmd_doctor(cfg, env, ping=True, transport=_tx_auth)
+            self.assertEqual(rc_host, 1)
+            self.assertIn("Next: fix the FAIL item(s) above (see Fix:)", out_host.getvalue())
+            self.assertNotIn("raw transcript", out_host.getvalue())
+
+            # 4. Refiner fail + running daemon config_drift -> prioritizes restart hint
+            stale_daemon = {
+                "ok": True,
+                "pid": 1234,
+                "state": "idle",
+                "version": cli_mod.__version__,
+                "config_sig": "0000000000000000",
+                "config_path": resolve_config_source_path(None, env),
+            }
+            out_drift = io.StringIO()
+            with (
+                mock.patch.object(cli_mod.sys, "platform", "linux"),
+                mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=False),
+                mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
+                mock.patch("agent_voice_input.control_ipc.probe_daemon_status", return_value=stale_daemon),
+                mock.patch("sys.stdout", out_drift),
+            ):
+                rc_drift = cli_mod._cmd_doctor(cfg, env, ping=True, transport=_tx_auth)
+            self.assertEqual(rc_drift, 1)
+            self.assertIn("Next: run 'agent-voice-input restart' to apply config changes", out_drift.getvalue())
+
+    def test_desktop_ide_integrated_terminals_suppress_integrate_tip(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td) / "home"
+            (home / ".claude").mkdir(parents=True)
+            (home / ".codex").mkdir(parents=True)
+
+            for ide_env in (
+                {"TERM_PROGRAM": "vscode"},
+                {"TERM_PROGRAM": "Cursor"},
+                {"TERM_PROGRAM": "windsurf"},
+                {"TERMINAL_EMULATOR": "JetBrains-JediTerm"},
+                {"ZED_TERM": "1"},
+            ):
+                with self.subTest(ide_env=ide_env):
+                    lines = cli_mod._format_integrate_tip_lines(
+                        {"HOME": str(home), "PATH": "", "WSL_DISTRO_NAME": "Ubuntu", **ide_env},
+                        home_dir=home,
+                        platform_name="linux",
+                        which_fn=lambda _b: None,
+                    )
+                    self.assertEqual(lines, [])
+
+            # Regular non-tmux WSL2 terminal still emits conditional Tip
+            lines_wsl = cli_mod._format_integrate_tip_lines(
+                {"HOME": str(home), "PATH": "", "WSL_DISTRO_NAME": "Ubuntu"},
+                home_dir=home,
+                platform_name="linux",
+                which_fn=lambda _b: None,
+            )
+            self.assertEqual(len(lines_wsl), 2)
+            self.assertIn("Only needed if running multiple non-tmux windows", lines_wsl[1])
+
+
+if __name__ == "__main__":
+    unittest.main()
