@@ -692,6 +692,7 @@ class TestHotwordsAuditFixesV019(unittest.TestCase):
         from agent_voice_input.hotwords import _parse_edit_line_raw_parts, _unpin_raw_line_in_place
 
         self.assertEqual(_unpin_raw_line_in_place("PlainNoPin\n"), "PlainNoPin\n")
+        self.assertEqual(_unpin_raw_line_in_place("!!Bang <- 感叹词\n"), "\\!Bang <- 感叹词\n")
         self.assertIsNone(_parse_edit_line_raw_parts("Bad\u2028Line\n"))
         self.assertIsNone(_parse_edit_line_raw_parts("Bad<Term>\n"))
         self.assertIsNone(_parse_edit_line_raw_parts("[legacy]\n"))
@@ -739,6 +740,24 @@ class TestHotwordsAuditFixesV019(unittest.TestCase):
             self.assertTrue(r_self2.changed)
             self.assertEqual(r_self2.aliases_removed, ("soloself",))
             self.assertIn(b"SoloSelf  # solo self\r\n", hw.read_bytes())
+
+            # 3. Hand-written '!!Bang' unpins to '\!Bang' (re-parses as unpinned '!Bang'),
+            #    and fullwidth-space-wrapped alias '\u3000误听词\u3000' matches remove --alias cleanly
+            hw_edge = app_home / "hotwords" / "edge_r2.txt"
+            hw_edge.write_text("!!Bang\nCodex <- \u3000全角空误听\u3000, 科德斯\n", encoding="utf-8")
+            r_bang = remove_hotword(hw_edge, "!Bang", pin=True, env=env)
+            self.assertTrue(r_bang.changed)
+            self.assertEqual(r_bang.unpinned, ("!Bang",))
+            tbl_edge = load_hotwords_table(hw_edge, env=env, use_cache=False)
+            bang_e = [e for e in tbl_edge.entries if e.term == "!Bang"][0]
+            self.assertFalse(bang_e.pinned)
+
+            r_fwsp = remove_hotword(hw_edge, "Codex", aliases=["全角空误听"], env=env)
+            self.assertTrue(r_fwsp.changed)
+            self.assertEqual(r_fwsp.aliases_removed, ("全角空误听",))
+            tbl_edge2 = load_hotwords_table(hw_edge, env=env, use_cache=False)
+            codex_e = [e for e in tbl_edge2.entries if e.term == "Codex"][0]
+            self.assertEqual(codex_e.aliases, ("科德斯",))
 
             rc_pass, _out, _err = _run_cli(["hotwords", "check", "--config", str(cfg_path)], env)
             self.assertEqual(rc_pass, 0)

@@ -1516,6 +1516,8 @@ def _unpin_raw_line_in_place(raw_line: str) -> str:
     if not content.startswith("!"):
         return raw_line
     rest = content[1:].lstrip(" ")
+    if rest.startswith("!"):
+        rest = f"\\{rest}"
     return f"{leading_ws}{rest}{line_eol}"
 
 
@@ -1956,8 +1958,8 @@ def remove_hotwords(
                         kept_aliases: list[str] = []
                         removed_on_line: list[str] = []
                         for al in line_raw_aliases:
-                            if al.lower() in target_alias_lows:
-                                removed_on_line.append(al)
+                            if al.strip().lower() in target_alias_lows:
+                                removed_on_line.append(al.strip())
                             else:
                                 kept_aliases.append(al)
                     else:
