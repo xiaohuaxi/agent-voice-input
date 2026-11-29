@@ -1116,6 +1116,7 @@ class HotwordsCheckResult:
     alias_lines: Mapping[str, tuple[tuple[str, int], ...]] = field(default_factory=dict)
     raw_aliases_by_term: Mapping[str, tuple[str, ...]] = field(default_factory=dict)
     canonical_display: Mapping[str, str] = field(default_factory=dict)
+    term_errors: Mapping[str, tuple[str, ...]] = field(default_factory=dict)
 
     @property
     def ok(self) -> bool:
@@ -1141,8 +1142,9 @@ def _scan_hotwords_raw_text(
     dict[str, tuple[tuple[str, int], ...]],
     dict[str, tuple[str, ...]],
     dict[str, str],
+    dict[str, tuple[str, ...]],
 ]:
-    """Validate raw untruncated hotwords lines and collect physical line occurrences for terms/aliases."""
+    """Validate raw untruncated hotwords lines and collect physical line occurrences & per-term errors."""
     clean_text = raw_text[1:] if raw_text.startswith("\ufeff") else raw_text
     write_errors: list[str] = []
     write_warnings: list[str] = []
@@ -1153,6 +1155,7 @@ def _scan_hotwords_raw_text(
     raw_aliases_by_term: dict[str, list[str]] = {}
     raw_alias_lows_by_term: dict[str, set[str]] = {}
     alias_owners: dict[str, set[str]] = {}
+    term_errors_mut: dict[str, list[str]] = {}
 
     conflict_depth = 0
     for line_no, line_body in enumerate(_split_physical_lines(clean_text, keepends=False), start=1):
@@ -1202,14 +1205,18 @@ def _scan_hotwords_raw_text(
                 try:
                     al = validate_hotword_alias(piece)
                 except ValueError as exc:
-                    write_errors.append(f"line {line_no} ({term!r}): {exc}")
+                    msg = f"line {line_no} ({term!r}): {exc}"
+                    write_errors.append(msg)
+                    term_errors_mut.setdefault(term_low, []).append(msg)
                     continue
                 al_low = al.lower()
                 if al_low == term_low:
-                    write_errors.append(
+                    msg = (
                         f"line {line_no} ({term!r}): mishearing alias {al!r} "
                         f"cannot match its own canonical term {term!r}"
                     )
+                    write_errors.append(msg)
+                    term_errors_mut.setdefault(term_low, []).append(msg)
                     continue
                 alias_lines_mut.setdefault(al_low, []).append((canonical_display[term_low], line_no))
                 if al_low not in raw_alias_lows_by_term[term_low]:
@@ -1234,12 +1241,14 @@ def _scan_hotwords_raw_text(
             )
             write_warnings.extend(warns)
         except ValueError as exc:
-            write_errors.append(f"{term!r}: {exc}")
+            msg = f"{term!r}: {exc}"
+            write_errors.append(msg)
+            term_errors_mut.setdefault(term_low, []).append(msg)
             for al in aliases:
                 if al.lower() in other_canonicals and "conflicts with an existing canonical" not in str(exc):
-                    write_errors.append(
-                        f"{term!r}: mishearing alias {al!r} conflicts with an existing canonical hotword"
-                    )
+                    c_msg = f"{term!r}: mishearing alias {al!r} conflicts with an existing canonical hotword"
+                    write_errors.append(c_msg)
+                    term_errors_mut.setdefault(term_low, []).append(c_msg)
                 if len(al) == 2:
                     write_warnings.append(
                         f"2-character mishearing alias {al!r} for {term!r} may risk colliding with common words; "
@@ -1259,6 +1268,7 @@ def _scan_hotwords_raw_text(
         {k: tuple(v) for k, v in alias_lines_mut.items()},
         {k: tuple(v) for k, v in raw_aliases_by_term.items()},
         canonical_display,
+        {k: tuple(v) for k, v in term_errors_mut.items()},
     )
 
 
@@ -1269,7 +1279,7 @@ def validate_hotwords_raw_text(
 ) -> tuple[tuple[str, ...], tuple[str, ...]]:
     """Validate raw untruncated ``personal.txt`` lines with write-side rules before read-side drops/truncation."""
     eff_table = table if table is not None else parse_hotwords_text(raw_text)
-    write_errors, write_warnings, _, _, _, _ = _scan_hotwords_raw_text(raw_text, table=eff_table)
+    write_errors, write_warnings, _, _, _, _, _ = _scan_hotwords_raw_text(raw_text, table=eff_table)
     return write_errors, write_warnings
 
 
@@ -1285,6 +1295,20 @@ def check_hotwords_file(
         use_cache=False,
         strict_encoding=False,
     )
+    if not table.exists and not table.file_warnings and table.path is not None:
+        try:
+            st_chk = os.lstat(table.path)
+        except FileNotFoundError:
+            st_chk = None
+        except OSError as exc:
+            err_msg = f"cannot stat hotwords file {table.path}: {exc}"
+            table = HotwordsTable(path=table.path, exists=False, file_warnings=(err_msg,))
+            return HotwordsCheckResult(table=table, parser_warnings=tuple(table.diagnostic_warnings()))
+        if st_chk is not None and not stat.S_ISREG(st_chk.st_mode):
+            err_msg = f"unsafe hotwords target (not a regular file): {table.path}"
+            table = HotwordsTable(path=table.path, exists=False, file_warnings=(err_msg,))
+            return HotwordsCheckResult(table=table, parser_warnings=tuple(table.diagnostic_warnings()))
+
     parser_warnings = tuple(table.diagnostic_warnings())
     if raw_text is None:
         return HotwordsCheckResult(table=table, parser_warnings=parser_warnings)
@@ -1295,6 +1319,7 @@ def check_hotwords_file(
         alias_lines,
         raw_aliases_by_term,
         canonical_display,
+        term_errors,
     ) = _scan_hotwords_raw_text(raw_text, table=table)
     return HotwordsCheckResult(
         table=table,
@@ -1305,6 +1330,7 @@ def check_hotwords_file(
         alias_lines=alias_lines,
         raw_aliases_by_term=raw_aliases_by_term,
         canonical_display=canonical_display,
+        term_errors=term_errors,
     )
 
 
@@ -1479,6 +1505,49 @@ def _pin_raw_line_in_place(raw_line: str) -> str:
     if content.startswith("!"):
         return raw_line
     return f"{leading_ws}!{content}{line_eol}"
+
+
+def _unpin_raw_line_in_place(raw_line: str) -> str:
+    """Remove a leading ``!`` pin prefix while preserving ``\\!`` escapes, raw aliases, separators, and comments."""
+    body, line_eol = _split_line_body_and_eol(raw_line)
+    leading_len = len(body) - len(body.lstrip(" "))
+    leading_ws = body[:leading_len]
+    content = body[leading_len:]
+    if not content.startswith("!"):
+        return raw_line
+    rest = content[1:].lstrip(" ")
+    return f"{leading_ws}{rest}{line_eol}"
+
+
+def _parse_edit_line_raw_parts(raw_line: str) -> tuple[str, tuple[str, ...], bool] | None:
+    """Parse a physical line into ``(canon_term, raw_alias_tokens, pinned)`` without dropping self-aliases."""
+    body, _ = _split_line_body_and_eol(raw_line)
+    if any(ch in _UNICODE_LINE_SEPS for ch in body):
+        return None
+    cleaned = _strip_line_comment(body)
+    if not cleaned or _parse_section_header(cleaned) is not None:
+        return None
+    if _ALIAS_SEPARATOR in cleaned:
+        left_raw, right_raw = cleaned.split(_ALIAS_SEPARATOR, 1)
+    else:
+        left_raw, right_raw = cleaned, None
+    left = left_raw.strip(" ")
+    pinned = False
+    if left.startswith("!"):
+        pinned = True
+        left = left[1:].strip(" ")
+    if left.startswith(r"\!"):
+        left = left[1:]
+    try:
+        term = validate_hotword_term(left)
+    except ValueError:
+        return None
+    raw_pieces = (
+        tuple(tok for piece in _ALIAS_SPLIT_RE.split(right_raw) if (tok := piece.strip(" ")))
+        if right_raw is not None
+        else ()
+    )
+    return term, raw_pieces, pinned
 
 
 def _parse_valid_edit_line(raw_line: str) -> tuple[str, tuple[str, ...], bool] | None:
@@ -1875,7 +1944,7 @@ def remove_hotwords(
         changed = False
 
         for raw_line in raw_lines:
-            parsed = _parse_valid_edit_line(raw_line)
+            parsed = _parse_edit_line_raw_parts(raw_line)
             if parsed is not None:
                 canon_term, line_raw_aliases, line_pinned = parsed
                 low = canon_term.lower()
@@ -1896,14 +1965,17 @@ def remove_hotwords(
                         removed_on_line = []
 
                     if did_unpin or removed_on_line:
-                        rewritten = _rewrite_raw_line_with_entry(
-                            raw_line,
-                            HotwordEntry(
-                                term=canon_term,
-                                aliases=tuple(kept_aliases),
-                                pinned=new_pinned,
-                            ),
-                        )
+                        if removed_on_line:
+                            rewritten = _rewrite_raw_line_with_entry(
+                                raw_line,
+                                HotwordEntry(
+                                    term=canon_term,
+                                    aliases=tuple(kept_aliases),
+                                    pinned=new_pinned,
+                                ),
+                            )
+                        else:
+                            rewritten = _unpin_raw_line_in_place(raw_line)
                         out_raw_lines.append(rewritten)
                         changed = True
                         updated_map.setdefault(low, canon_term)

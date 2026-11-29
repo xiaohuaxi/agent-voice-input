@@ -4169,13 +4169,23 @@ def _hotword_selection_report(
             return None
         priority_rank, entry = found
         tier = "pinned" if entry.pinned else ("aliased" if entry.aliases else "plain")
-        norm_s1 = _normalize_stage1_candidate(entry.term, spec, canonical_by_low)
-        norm_key = norm_s1.lower() if norm_s1 else low
-        s1_supported = spec.max_terms > 0
-        gen_rank = s1_gen_rank.get(norm_key) if s1_supported else None
-        ag_rank = s1_ag_rank.get(norm_key) if s1_supported else None
         s2_r = s2_rank_map.get(low) if stage2_status != "off" else None
-        both_dropped = (gen_rank is None) and (s2_r is None)
+        if stage2_status == "single_hop":
+            s1_supported = True
+            gen_rank = s2_r
+            ag_rank = s2_r
+            s1_gen_max = stage2_summary.max_items
+            s1_ag_cap = stage2_summary.max_items
+            both_dropped = s2_r is None
+        else:
+            norm_s1 = _normalize_stage1_candidate(entry.term, spec, canonical_by_low)
+            norm_key = norm_s1.lower() if norm_s1 else low
+            s1_supported = spec.max_terms > 0
+            gen_rank = s1_gen_rank.get(norm_key) if s1_supported else None
+            ag_rank = s1_ag_rank.get(norm_key) if s1_supported else None
+            s1_gen_max = spec.max_terms
+            s1_ag_cap = p_term_cap
+            both_dropped = (gen_rank is None) and (ag_rank is None) and (s2_r is None)
         return {
             "term": entry.term,
             "tier": tier,
@@ -4184,14 +4194,15 @@ def _hotword_selection_report(
             "stage1_supported": s1_supported,
             "stage1_general_selected": gen_rank is not None,
             "stage1_general_rank": gen_rank,
-            "stage1_general_max_terms": spec.max_terms,
+            "stage1_general_max_terms": s1_gen_max,
             "stage1_agent_selected": ag_rank is not None,
             "stage1_agent_rank": ag_rank,
-            "stage1_agent_term_cap": p_term_cap,
+            "stage1_agent_term_cap": s1_ag_cap,
             "stage2_status": stage2_status,
             "stage2_selected": s2_r is not None,
             "stage2_rank": s2_r,
             "stage2_max_items": stage2_summary.max_items,
+            "stage2_max_chars": stage2_summary.max_chars,
             "both_dropped": both_dropped,
         }
 
@@ -4214,6 +4225,24 @@ def _hotword_selection_report(
 
 def _format_term_selection_summary(sel: Mapping[str, Any], *, asr_label: str) -> str:
     """Format a compact per-term Stage 1 + Stage 2 selection string for CLI output."""
+    s2_status = sel["stage2_status"]
+    if s2_status == "single_hop":
+        if sel["stage2_selected"]:
+            s1_txt = f"Stage 1 ({asr_label}, single-hop): IN (#{sel['stage2_rank']}/{sel['stage2_max_items']})"
+            s2_txt = f"Stage 2 (shared single-hop): IN (#{sel['stage2_rank']}/{sel['stage2_max_items']})"
+        else:
+            max_chars = sel.get("stage2_max_chars", 3000)
+            s1_txt = (
+                f"Stage 1 ({asr_label}, single-hop): OUT "
+                f"(rank #{sel['priority_rank']}/{sel['total_entries']}, "
+                f"cap {sel['stage2_max_items']} items / {max_chars} chars)"
+            )
+            s2_txt = (
+                f"Stage 2 (shared single-hop): OUT "
+                f"(rank #{sel['priority_rank']}/{sel['total_entries']}, cap {sel['stage2_max_items']})"
+            )
+        return f"{sel['term']} [{sel['tier']} #{sel['priority_rank']}]: {s1_txt} | {s2_txt}"
+
     if not sel["stage1_supported"]:
         s1_txt = f"Stage 1 ({asr_label}): n/a"
     elif sel["stage1_general_selected"] and sel["stage1_agent_selected"]:
@@ -4228,23 +4257,20 @@ def _format_term_selection_summary(sel: Mapping[str, Any], *, asr_label: str) ->
             f"(#{sel['stage1_general_rank']}/{sel['stage1_general_max_terms']}; "
             f"agent 70% overflow, backfill-eligible)"
         )
+    elif sel["stage1_agent_selected"]:
+        s1_txt = (
+            f"Stage 1 ({asr_label}): IN agent 70% "
+            f"(#{sel['stage1_agent_rank']}/{sel['stage1_agent_term_cap']}; "
+            f"general 100% overflow)"
+        )
     else:
         s1_txt = (
             f"Stage 1 ({asr_label}): OUT "
             f"(rank #{sel['priority_rank']}/{sel['total_entries']}, cap {sel['stage1_general_max_terms']})"
         )
 
-    s2_status = sel["stage2_status"]
     if s2_status == "off":
         s2_txt = "Stage 2: n/a (refiner off)"
-    elif s2_status == "single_hop":
-        if sel["stage2_selected"]:
-            s2_txt = f"Stage 2 (shared single-hop): IN (#{sel['stage2_rank']}/{sel['stage2_max_items']})"
-        else:
-            s2_txt = (
-                f"Stage 2 (shared single-hop): OUT "
-                f"(rank #{sel['priority_rank']}/{sel['total_entries']}, cap {sel['stage2_max_items']})"
-            )
     else:
         if sel["stage2_selected"]:
             s2_txt = f"Stage 2: IN (#{sel['stage2_rank']}/{sel['stage2_max_items']})"
@@ -4503,43 +4529,71 @@ def _cmd_hotwords(args: argparse.Namespace, cfg: Config, env: dict[str, str]) ->
 
         entries_by_low = {e.term.lower(): e for e in table.entries}
         amb_by_low = {a.alias.lower(): a.terms for a in table.ambiguous_aliases}
+        invalid_lines_by_no = {issue.line_no: issue.reason for issue in table.invalid_lines}
         queries_out: list[dict[str, Any]] = []
+
+        def _add_conflict(bucket: list[str], msg: str) -> None:
+            if msg and msg not in bucket:
+                bucket.append(msg)
+
         for raw_q in query_terms:
             q_clean = str(raw_q).strip()
             q_low = q_clean.lower()
             canon_entry = entries_by_low.get(q_low)
             canon_lines = list(chk.term_lines.get(q_low, ()))
+            has_canon_hit = (canon_entry is not None) or bool(canon_lines)
+            canon_term_disp = (
+                canon_entry.term
+                if canon_entry is not None
+                else chk.canonical_display.get(q_low, q_clean)
+            )
             alias_hits = chk.alias_lines.get(q_low, ())
             owners = sorted({owner for owner, _ in alias_hits}, key=lambda s: (s.lower(), s))
             conflicts: list[str] = []
 
-            if canon_entry is not None and alias_hits:
-                conflicts.append(
-                    f"canonical term {canon_entry.term!r} is also declared as an alias on: {', '.join(owners)}"
+            if has_canon_hit and alias_hits:
+                _add_conflict(
+                    conflicts,
+                    f"canonical term {canon_term_disp!r} is also declared as an alias on: {', '.join(owners)}",
                 )
             if len(canon_lines) > 1:
-                conflicts.append(
-                    f"duplicate canonical definition on lines {', '.join(str(ln) for ln in canon_lines)}"
+                _add_conflict(
+                    conflicts,
+                    f"duplicate canonical definition on lines {', '.join(str(ln) for ln in canon_lines)}",
                 )
+            if has_canon_hit:
+                for ln in canon_lines:
+                    if ln in invalid_lines_by_no:
+                        _add_conflict(conflicts, f"line {ln} skipped by parser: {invalid_lines_by_no[ln]}")
+                for t_err in chk.term_errors.get(q_low, ()):
+                    _add_conflict(conflicts, t_err)
+                if canon_entry is None and table.entry_limit_exceeded and not any(
+                    ln in invalid_lines_by_no for ln in canon_lines
+                ):
+                    _add_conflict(conflicts, "entry ignored on read side (exceeds 2000-entry limit)")
             if canon_entry is not None:
                 raw_als = chk.raw_aliases_by_term.get(q_low, ())
                 if len(raw_als) > MAX_HOTWORD_ALIASES:
-                    conflicts.append(
-                        f"entry declares {len(raw_als)} aliases (exceeds max {MAX_HOTWORD_ALIASES}; trailing aliases hidden)"
+                    _add_conflict(
+                        conflicts,
+                        f"entry declares {len(raw_als)} aliases (exceeds max {MAX_HOTWORD_ALIASES}; trailing aliases hidden)",
                     )
                 for al in raw_als:
                     al_low = al.lower()
                     if al_low in amb_by_low:
-                        conflicts.append(
-                            f"alias {al!r} is ambiguous across: {', '.join(amb_by_low[al_low])}"
+                        _add_conflict(
+                            conflicts,
+                            f"alias {al!r} is ambiguous across: {', '.join(amb_by_low[al_low])}",
                         )
                     elif al_low in entries_by_low and al_low != q_low:
-                        conflicts.append(
-                            f"alias {al!r} conflicts with canonical term {entries_by_low[al_low].term!r}"
+                        _add_conflict(
+                            conflicts,
+                            f"alias {al!r} conflicts with canonical term {entries_by_low[al_low].term!r}",
                         )
             if len(owners) >= 2:
-                conflicts.append(
-                    f"ambiguous alias {q_clean!r} claimed by multiple terms: {', '.join(owners)}"
+                _add_conflict(
+                    conflicts,
+                    f"ambiguous alias {q_clean!r} claimed by multiple terms: {', '.join(owners)}",
                 )
             alias_matches: list[dict[str, Any]] = []
             for owner in owners:
@@ -4547,10 +4601,43 @@ def _cmd_hotwords(args: argparse.Namespace, cfg: Config, env: dict[str, str]) ->
                 o_lines = [ln for o, ln in alias_hits if o.lower() == o_low]
                 o_entry = entries_by_low.get(o_low)
                 is_eff = bool(o_entry is not None and any(a.lower() == q_low for a in o_entry.aliases))
-                if not is_eff and len(owners) < 2 and canon_entry is None:
-                    conflicts.append(
-                        f"alias {q_clean!r} on {owner!r} is hidden on read side (exceeds max {MAX_HOTWORD_ALIASES} aliases)"
-                    )
+                if not is_eff and len(owners) < 2 and not has_canon_hit:
+                    line_errs = [
+                        f"line {ln} skipped by parser: {invalid_lines_by_no[ln]}"
+                        for ln in o_lines
+                        if ln in invalid_lines_by_no
+                    ]
+                    if line_errs:
+                        for le in line_errs:
+                            _add_conflict(conflicts, le)
+                    elif o_entry is None:
+                        o_errs = chk.term_errors.get(o_low, ())
+                        if o_errs:
+                            for oe in o_errs:
+                                _add_conflict(conflicts, oe)
+                        elif table.entry_limit_exceeded:
+                            _add_conflict(
+                                conflicts,
+                                f"alias {q_clean!r} on {owner!r} is hidden (owner exceeds 2000-entry limit)",
+                            )
+                        else:  # pragma: no cover - defensive fallback
+                            _add_conflict(
+                                conflicts,
+                                f"alias {q_clean!r} on {owner!r} is hidden (owner inactive on read side)",
+                            )
+                    elif (
+                        len(o_entry.aliases) >= MAX_HOTWORD_ALIASES
+                        and len(chk.raw_aliases_by_term.get(o_low, ())) > MAX_HOTWORD_ALIASES
+                    ):
+                        _add_conflict(
+                            conflicts,
+                            f"alias {q_clean!r} on {owner!r} is hidden on read side (exceeds max {MAX_HOTWORD_ALIASES} aliases)",
+                        )
+                    else:  # pragma: no cover - defensive fallback
+                        for oe in chk.term_errors.get(o_low, ()) or (
+                            f"alias {q_clean!r} on {owner!r} is hidden on read side",
+                        ):
+                            _add_conflict(conflicts, oe)
                 alias_matches.append(
                     {
                         "owner": owner,
@@ -4560,9 +4647,9 @@ def _cmd_hotwords(args: argparse.Namespace, cfg: Config, env: dict[str, str]) ->
                     }
                 )
 
-            if canon_entry is not None and alias_hits:
+            if has_canon_hit and alias_hits:
                 match_type = "canonical+alias"
-            elif canon_entry is not None:
+            elif has_canon_hit:
                 match_type = "canonical"
             elif alias_hits:
                 match_type = "alias"
@@ -4576,14 +4663,19 @@ def _cmd_hotwords(args: argparse.Namespace, cfg: Config, env: dict[str, str]) ->
                     "match_type": match_type,
                     "canonical": (
                         {
-                            "term": canon_entry.term,
+                            "term": canon_term_disp,
                             "lines": canon_lines,
-                            "pinned": canon_entry.pinned,
-                            "aliases": list(canon_entry.aliases),
+                            "active": canon_entry is not None,
+                            "pinned": canon_entry.pinned if canon_entry is not None else False,
+                            "aliases": list(canon_entry.aliases) if canon_entry is not None else [],
                             "raw_aliases": list(chk.raw_aliases_by_term.get(q_low, ())),
-                            "selection": report["describe_term"](canon_entry.term),
+                            "selection": (
+                                report["describe_term"](canon_entry.term)
+                                if canon_entry is not None
+                                else None
+                            ),
                         }
-                        if canon_entry is not None
+                        if has_canon_hit
                         else None
                     ),
                     "alias_matches": alias_matches,
@@ -4623,11 +4715,14 @@ def _cmd_hotwords(args: argparse.Namespace, cfg: Config, env: dict[str, str]) ->
             c_info = q_item["canonical"]
             if c_info is not None:
                 lines_s = ", ".join(str(ln) for ln in c_info["lines"]) or "?"
-                pin_s = "pinned" if c_info["pinned"] else "unpinned"
-                al_s = f", aliases={', '.join(c_info['aliases'])}" if c_info["aliases"] else ""
-                print(f"  {q_item['query']} -> canonical {c_info['term']!r} (line {lines_s}, {pin_s}{al_s})")
-                if c_info["selection"] is not None:
-                    print(f"    {_format_term_selection_summary(c_info['selection'], asr_label=eff_asr)}")
+                if c_info["active"]:
+                    pin_s = "pinned" if c_info["pinned"] else "unpinned"
+                    al_s = f", aliases={', '.join(c_info['aliases'])}" if c_info["aliases"] else ""
+                    print(f"  {q_item['query']} -> canonical {c_info['term']!r} (line {lines_s}, {pin_s}{al_s})")
+                    if c_info["selection"] is not None:
+                        print(f"    {_format_term_selection_summary(c_info['selection'], asr_label=eff_asr)}")
+                else:
+                    print(f"  {q_item['query']} -> canonical {c_info['term']!r} (line {lines_s}, inactive on read side)")
             for am in q_item["alias_matches"]:
                 lines_s = ", ".join(str(ln) for ln in am["lines"]) or "?"
                 eff_s = "effective" if am["effective"] else "hidden"
@@ -4664,7 +4759,13 @@ def _cmd_hotwords(args: argparse.Namespace, cfg: Config, env: dict[str, str]) ->
 
     table_after = load_hotwords_table(hw_path, env=env, use_cache=False)
     report_after = _hotword_selection_report(table_after, asr_info, refiner_info, asr_base_url=eff_asr_url)
-    active_budget = report_after["active_general"]
+    active_budget = budget_hotwords_for_provider(
+        table_after.stage1_terms,
+        eff_asr,
+        model=eff_asr_model,
+        api=eff_asr_api,
+        base_url=eff_asr_url,
+    )
     stage2_after = report_after["stage2_summary"]
 
     selection_items: list[dict[str, Any]] = []
@@ -4693,9 +4794,7 @@ def _cmd_hotwords(args: argparse.Namespace, cfg: Config, env: dict[str, str]) ->
             "added": list(edit_res.added),
             "updated": list(edit_res.updated),
             "pinned": list(edit_res.pinned),
-            "unpinned": list(edit_res.unpinned),
             "aliases_added": list(edit_res.aliases_added),
-            "aliases_removed": list(edit_res.aliases_removed),
             "skipped": list(edit_res.skipped),
             "removed": list(edit_res.removed),
             "not_found": list(edit_res.not_found),
@@ -4708,6 +4807,9 @@ def _cmd_hotwords(args: argparse.Namespace, cfg: Config, env: dict[str, str]) ->
             },
             "stage2_budget": stage2_after.as_dict(),
         }
+        if action == "remove":
+            out_obj["unpinned"] = list(edit_res.unpinned)
+            out_obj["aliases_removed"] = list(edit_res.aliases_removed)
         if action == "add":
             out_obj["selection"] = {
                 "stage2_status": report_after["stage2_status"],

@@ -622,5 +622,262 @@ class TestHotwordsCliV019(unittest.TestCase):
             self.assertIn("[READ ERROR]", out)
 
 
+class TestHotwordsAuditFixesV019(unittest.TestCase):
+    def setUp(self) -> None:
+        clear_hotwords_cache()
+
+    def tearDown(self) -> None:
+        clear_hotwords_cache()
+
+    def test_p1_1_single_hop_selection_matches_block0_at_rank300_and_3000_char_cap(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            home = root / "home"
+            app_home = root / "avi_home"
+            cfg_gem = root / "config_gem.toml"
+            cfg_gem.write_text('[asr]\nprovider = "gemini"\n', encoding="utf-8")
+            env = {
+                "HOME": str(home),
+                "AGENT_VOICE_INPUT_HOME": str(app_home),
+                "GEMINI_API_KEY": "test-gem-key",
+            }
+            hw_path = app_home / "hotwords" / "personal.txt"
+            hw_path.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+
+            # 1. Rank #300 short term on Gemini single-hop -> selected in BOTH Stage 1 & Stage 2 with NO agent 70% overflow!
+            hw_path.write_text("\n".join(f"S{i:03d}" for i in range(299)) + "\n", encoding="utf-8")
+            rc, out, err = _run_cli(["hotwords", "add", "S300", "--json", "--config", str(cfg_gem)], env)
+            self.assertEqual(rc, 0, err)
+            js = json.loads(out)
+            sel = js["selection"]["terms"][0]
+            self.assertEqual(sel["stage2_status"], "single_hop")
+            self.assertTrue(sel["stage1_general_selected"])
+            self.assertTrue(sel["stage1_agent_selected"])
+            self.assertTrue(sel["stage2_selected"])
+            self.assertEqual(sel["stage1_general_rank"], 300)
+            self.assertEqual(sel["stage1_agent_rank"], 300)
+            self.assertEqual(sel["stage2_rank"], 300)
+            self.assertFalse(sel["both_dropped"])
+
+            rc, out_txt, err = _run_cli(["hotwords", "add", "S301", "--config", str(cfg_gem)], env)
+            self.assertEqual(rc, 0, err)
+            self.assertIn("Stage 1 (gemini, single-hop): IN (#301/350)", out_txt)
+            self.assertNotIn("agent 70% overflow", out_txt)
+
+            # 2. Long aliased entries fill 3,000-char Block 0 well before 350 items -> trailing term dropped on BOTH!
+            long_lines = [f"LongAlias{i:02d} <- 很长的中文误听别名甲{i:02d}, 很长的中文误听别名乙{i:02d}" for i in range(65)]
+            hw_path.write_text("\n".join(long_lines) + "\n", encoding="utf-8")
+            rc, out_l, err = _run_cli(
+                ["hotwords", "add", "TrailingLongAliasEntry_XX", "--alias", "超长误听尾词甲,超长误听尾词乙", "--json", "--config", str(cfg_gem)],
+                env,
+            )
+            self.assertEqual(rc, 0, err)
+            js_l = json.loads(out_l)
+            sel_l = js_l["selection"]["terms"][0]
+            self.assertFalse(sel_l["stage1_general_selected"])
+            self.assertFalse(sel_l["stage1_agent_selected"])
+            self.assertFalse(sel_l["stage2_selected"])
+            self.assertTrue(sel_l["both_dropped"])
+
+            rc, out_lt, err = _run_cli(
+                ["hotwords", "add", "TrailingLongAliasEntry_YY", "--alias", "超长误听尾词丙,超长误听尾词丁", "--config", str(cfg_gem)],
+                env,
+            )
+            self.assertEqual(rc, 0, err)
+            self.assertIn("Stage 1 (gemini, single-hop): OUT", out_lt)
+            self.assertIn("Stage 2 (shared single-hop): OUT", out_lt)
+            self.assertIn("dropped by both Stage 1 and Stage 2", out_lt)
+
+    def test_p1_2_unpin_in_place_fidelity_and_self_alias_removal(self) -> None:
+        from agent_voice_input.hotwords import _parse_edit_line_raw_parts, _unpin_raw_line_in_place
+
+        self.assertEqual(_unpin_raw_line_in_place("PlainNoPin\n"), "PlainNoPin\n")
+        self.assertIsNone(_parse_edit_line_raw_parts("Bad\u2028Line\n"))
+        self.assertIsNone(_parse_edit_line_raw_parts("Bad<Term>\n"))
+        self.assertIsNone(_parse_edit_line_raw_parts("[legacy]\n"))
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            home = root / "home"
+            app_home = root / "avi_home"
+            cfg_path = root / "config.toml"
+            cfg_path.write_text('[asr]\nprovider = "doubao"\n', encoding="utf-8")
+            env = {
+                "HOME": str(home),
+                "AGENT_VOICE_INPUT_HOME": str(app_home),
+                "DOUBAO_SPEECH_API_KEY": "test-db-key",
+            }
+            hw = app_home / "hotwords" / "personal.txt"
+            hw.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+            hw.write_bytes(
+                (
+                    "  !Harness <- 哈尼斯，哈尼思  # keep fullwidth & spacing\r\n"
+                    r"!\!PinnedEsc <- 感叹甲，感叹乙  # keep escape" + "\r\n"
+                    "!Codex <- cOdEx，科德斯  # self-alias note\r\n"
+                    "SoloSelf <- soloself  # solo self\r\n"
+                ).encode("utf-8")
+            )
+
+            # 1. Pin-only remove preserves fullwidth commas, exact spacing, \! escape, inline comments, and CRLF verbatim!
+            r_unpin = remove_hotwords(hw, ["Harness", "!PinnedEsc"], pin=True, env=env)
+            self.assertTrue(r_unpin.changed)
+            self.assertEqual(r_unpin.unpinned, ("Harness", "!PinnedEsc"))
+            raw_bytes = hw.read_bytes()
+            self.assertIn(b"  Harness <- \xe5\x93\x88\xe5\xb0\xbc\xe6\x96\xaf\xef\xbc\x8c\xe5\x93\x88\xe5\xb0\xbc\xe6\x80\x9d  # keep fullwidth & spacing\r\n", raw_bytes)
+            self.assertIn(b"\\!PinnedEsc <- \xe6\x84\x9f\xe5\x8f\xb9\xe7\x94\xb2\xef\xbc\x8c\xe6\x84\x9f\xe5\x8f\xb9\xe4\xb9\x99  # keep escape\r\n", raw_bytes)
+
+            # 2. check fails on self-aliases -> remove --alias cleans them up -> check passes!
+            rc_fail, _out, _err = _run_cli(["hotwords", "check", "--config", str(cfg_path)], env)
+            self.assertEqual(rc_fail, 1)
+
+            r_self1 = remove_hotword(hw, "Codex", aliases=["cOdEx"], env=env)
+            self.assertTrue(r_self1.changed)
+            self.assertEqual(r_self1.aliases_removed, ("cOdEx",))
+            self.assertIn(b"!Codex <- \xe7\xa7\x91\xe5\xbe\xb7\xe6\x96\xaf  # self-alias note\r\n", hw.read_bytes())
+
+            r_self2 = remove_hotword(hw, "SoloSelf", aliases=["SOLOSELF"], env=env)
+            self.assertTrue(r_self2.changed)
+            self.assertEqual(r_self2.aliases_removed, ("soloself",))
+            self.assertIn(b"SoloSelf  # solo self\r\n", hw.read_bytes())
+
+            rc_pass, _out, _err = _run_cli(["hotwords", "check", "--config", str(cfg_path)], env)
+            self.assertEqual(rc_pass, 0)
+
+    def test_p2_1_whisper_agent_selected_when_general_overflows_chars(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            home = root / "home"
+            app_home = root / "avi_home"
+            cfg_path = root / "config.toml"
+            cfg_path.write_text(
+                '[asr]\nprovider = "openai"\nmodel = "whisper-1"\n[refiner]\nprovider = "off"\n',
+                encoding="utf-8",
+            )
+            env = {
+                "HOME": str(home),
+                "AGENT_VOICE_INPUT_HOME": str(app_home),
+                "OPENAI_API_KEY": "test-oai-key",
+            }
+            hw_path = app_home / "hotwords" / "personal.txt"
+            hw_path.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+            # 8 x 29 chars + 7 seps = 239 chars; then 48 + 48 + 15 fills general 353/353 while agent 70% (247) skips them
+            seed_lines = [
+                *[f"A{i:02d}_" + ("x" * 25) for i in range(8)],
+                "L1_" + ("y" * 45),
+                "L2_" + ("z" * 45),
+                "FillFifteenChar",
+            ]
+            hw_path.write_text("\n".join(seed_lines) + "\n", encoding="utf-8")
+
+            rc, out_j, err = _run_cli(["hotwords", "add", "AgOnly7", "--json", "--config", str(cfg_path)], env)
+            self.assertEqual(rc, 0, err)
+            js = json.loads(out_j)
+            sel = js["selection"]["terms"][0]
+            self.assertFalse(sel["stage1_general_selected"])
+            self.assertTrue(sel["stage1_agent_selected"])
+            self.assertFalse(sel["both_dropped"])
+            # P2-3 strict backward compat on add --json: no unpinned/aliases_removed, legacy budget counts
+            self.assertNotIn("unpinned", js)
+            self.assertNotIn("aliases_removed", js)
+            self.assertEqual(js["active_asr"]["budget"]["personal_kept"], 0)
+            self.assertEqual(js["active_asr"]["budget"]["personal_dropped"], 0)
+
+            rc, out_t, err = _run_cli(["hotwords", "add", "AgOnly7", "--config", str(cfg_path)], env)
+            self.assertEqual(rc, 0, err)
+            self.assertIn("IN agent 70%", out_t)
+            self.assertNotIn("dropped by both Stage 1 and Stage 2", out_t)
+
+    def test_p2_2_and_p2_4_check_lookup_raw_line_errors_self_alias_and_non_regular_target(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            home = root / "home"
+            app_home = root / "avi_home"
+            cfg_path = root / "config.toml"
+            cfg_path.write_text('[asr]\nprovider = "doubao"\n', encoding="utf-8")
+            env = {
+                "HOME": str(home),
+                "AGENT_VOICE_INPUT_HOME": str(app_home),
+                "DOUBAO_SPEECH_API_KEY": "test-db-key",
+            }
+            hw_path = app_home / "hotwords" / "personal.txt"
+            hw_path.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+
+            # 1. Invalid alias line (parser skips entire line) + self-alias line + duplicate owner where line 2 skipped
+            hw_path.write_text(
+                "BadLineTerm <- ValidAl, x\n"
+                "SelfTerm <- selfterm\n"
+                "DupOwner <- KeepOne\n"
+                "DupOwner <- HiddenByBadPeer, y\n",
+                encoding="utf-8",
+            )
+            rc, out_j, err = _run_cli(
+                ["hotwords", "check", "BadLineTerm", "ValidAl", "SelfTerm", "HiddenByBadPeer", "--json", "--config", str(cfg_path)],
+                env,
+            )
+            self.assertEqual(rc, 0, err)
+            q_bad, q_val, q_self, q_hid = json.loads(out_j)["queries"]
+
+            self.assertTrue(q_bad["found"])
+            self.assertEqual(q_bad["match_type"], "canonical")
+            self.assertFalse(q_bad["canonical"]["active"])
+            self.assertEqual(q_bad["canonical"]["lines"], [1])
+            self.assertTrue(q_bad["has_conflict"])
+            self.assertTrue(any("too short" in c for c in q_bad["conflicts"]))
+
+            self.assertTrue(q_val["found"])
+            self.assertFalse(q_val["alias_matches"][0]["effective"])
+            self.assertTrue(q_val["has_conflict"])
+            self.assertFalse(any("exceeds max 5 aliases" in c for c in q_val["conflicts"]))
+            self.assertTrue(any("line 1 skipped by parser" in c for c in q_val["conflicts"]))
+
+            self.assertTrue(q_self["found"])
+            self.assertTrue(q_self["has_conflict"])
+            self.assertTrue(any("cannot match its own canonical term" in c for c in q_self["conflicts"]))
+
+            self.assertTrue(q_hid["found"])
+            self.assertFalse(q_hid["alias_matches"][0]["effective"])
+            self.assertFalse(any("exceeds max 5 aliases" in c for c in q_hid["conflicts"]))
+            self.assertTrue(any("line 4 skipped by parser" in c for c in q_hid["conflicts"]))
+
+            rc, out_txt, err = _run_cli(["hotwords", "check", "BadLineTerm", "--config", str(cfg_path)], env)
+            self.assertEqual(rc, 0, err)
+            self.assertIn("inactive on read side", out_txt)
+
+            # 2. >2000-entry overflow term & its alias accurately report 2000-entry limit (not not-found / not >5 aliases)
+            overflow_lines = [f"E{i:04d}" for i in range(2000)] + ["OverTerm <- OverAlias"]
+            hw_path.write_text("\n".join(overflow_lines) + "\n", encoding="utf-8")
+            rc, out_ov, err = _run_cli(["hotwords", "check", "OverTerm", "OverAlias", "--json", "--config", str(cfg_path)], env)
+            self.assertEqual(rc, 0, err)
+            q_ot, q_oa = json.loads(out_ov)["queries"]
+            self.assertTrue(q_ot["found"])
+            self.assertFalse(q_ot["canonical"]["active"])
+            self.assertTrue(any("2000-entry limit" in c for c in q_ot["conflicts"]))
+            self.assertTrue(q_oa["found"])
+            self.assertTrue(any("2000-entry limit" in c for c in q_oa["conflicts"]))
+            self.assertFalse(any("exceeds max 5 aliases" in c for c in q_oa["conflicts"]))
+
+            # 3. P2-4: directory at personal.txt -> check_hotwords_file & CLI check fail (RC=1), load_hotwords_table unchanged
+            hw_path.unlink()
+            hw_path.mkdir(mode=0o700)
+            tbl = load_hotwords_table(hw_path, env=env, use_cache=False)
+            self.assertFalse(tbl.exists)
+            self.assertEqual(tbl.file_warnings, ())
+
+            chk_dir = check_hotwords_file(hw_path, env=env)
+            self.assertFalse(chk_dir.ok)
+            self.assertTrue(chk_dir.has_read_error)
+            self.assertTrue(any("not a regular file" in w for w in chk_dir.parser_warnings))
+
+            rc_dir, _out_d, _err_d = _run_cli(["hotwords", "check", "--config", str(cfg_path)], env)
+            self.assertEqual(rc_dir, 1)
+
+            # Also cover os.lstat OSError branch in check_hotwords_file
+            hw_path.rmdir()
+            with mock.patch("agent_voice_input.hotwords.os.lstat", side_effect=PermissionError("denied")):
+                chk_err = check_hotwords_file(hw_path, env=env)
+            self.assertFalse(chk_err.ok)
+            self.assertTrue(chk_err.has_read_error)
+
+
 if __name__ == "__main__":
     unittest.main()

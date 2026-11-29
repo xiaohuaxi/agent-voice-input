@@ -5225,28 +5225,28 @@ class SessionCtxTests(unittest.TestCase):
                 self.assertEqual(items_330 + len(kept_dyn_330), STAGE2_HOTWORDS_MAX_ITEMS)
                 self.assertLessEqual(chars_330 + 1 + len(tail_body_330), STAGE2_HOTWORDS_MAX_CHARS)
 
-                # (c) Char cap boundary: long manual entries fill ~2,970 chars well before 350 items,
-                #     so dynamic tail is bounded strictly by remaining char budget
+                # (c) Char cap boundary: 105 long manual entries fill 2,939 chars well before 350 items,
+                #     so dynamic tail is bounded strictly by remaining 60-char budget (fits 7 of 40 DynNNN terms)
                 hw_long = Path(td) / "hotwords_long.txt"
                 hw_long.write_text(
-                    "\n".join(f"LongManualTerm_{i:03d}_ABCDEFGH" for i in range(106)) + "\n",
+                    "\n".join(f"LongManualTerm_{i:03d}_ABCDEFGH" for i in range(105)) + "\n",
                     encoding="utf-8",
                 )
                 entries_long = order_stage2_entries(load_hotwords_table(hw_long).entries)
                 vocab_long = format_stage2_vocabulary_hints(entries_long)
                 _, items_long, chars_long = _extract_vocab_block_stats([vocab_long])
-                self.assertLess(items_long, STAGE2_HOTWORDS_MAX_ITEMS)
-                self.assertLessEqual(chars_long, STAGE2_HOTWORDS_MAX_CHARS)
+                self.assertEqual(items_long, 105)
+                self.assertEqual(chars_long, 2939)
                 tail_long = _format_single_hop_tail_vocabulary(
                     AsrContext(dynamic_hotwords=tuple(dyn_40), hotwords_bucketed=True, mode="agent"),
                     [vocab_long],
                     manual_entries=entries_long,
                 )
-                if tail_long:
-                    tail_body_long = tail_long.removeprefix("Additional context terms (read-only): ")
-                    kept_dyn_long = [t.strip() for t in tail_body_long.split(", ") if t.strip()]
-                    self.assertLess(len(kept_dyn_long), len(dyn_40))
-                    self.assertLessEqual(chars_long + 1 + len(tail_body_long), STAGE2_HOTWORDS_MAX_CHARS)
+                self.assertTrue(tail_long.startswith("Additional context terms (read-only): "))
+                tail_body_long = tail_long.removeprefix("Additional context terms (read-only): ")
+                kept_dyn_long = [t.strip() for t in tail_body_long.split(", ") if t.strip()]
+                self.assertEqual(len(kept_dyn_long), 7)
+                self.assertLessEqual(chars_long + 1 + len(tail_body_long), STAGE2_HOTWORDS_MAX_CHARS)
 
                 # 4. XML entity round-trip dedup: AT&T rendered as AT&amp;T is unescaped via html.unescape
                 #    so dynamic AT&T is NOT duplicated in single-hop tail
