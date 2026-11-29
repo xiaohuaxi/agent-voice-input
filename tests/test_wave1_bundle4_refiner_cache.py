@@ -1,0 +1,677 @@
+"""Unit tests for Wave 1 Bundle 4: prompts, tag-safety, protocol echo fallback, cache keys, and Codex URL lock."""
+from __future__ import annotations
+
+import base64
+import json
+from pathlib import Path
+import tempfile
+import unittest
+import uuid
+
+from agent_voice_input.config import (
+    CODEX_SUBSCRIPTION_BASE_URL,
+    Config,
+    ConfigError,
+    RefinerConfig,
+    resolve_credentials,
+)
+from agent_voice_input.http_transport import HttpRequest, HttpResponse
+from agent_voice_input.llm_common import AsrResult, openrouter_cache_breakpoints
+from agent_voice_input.prompts import (
+    CODEX_NO_TOOLS_NOTE,
+    DICTATION_GOAL_AND_RULES,
+    GENERAL_MODE_GUIDANCE,
+    REFINER_GENERAL_SYSTEM_PROMPT,
+    REFINER_HEADER,
+    REFINER_SYSTEM_PROMPT,
+    REFINER_TASK_REMINDER,
+    SINGLE_HOP_GENERAL_SYSTEM_PROMPT,
+    SINGLE_HOP_HEADER,
+    SINGLE_HOP_OUTPUT_LINE,
+    SINGLE_HOP_SYSTEM_PROMPT,
+    SINGLE_HOP_TASK_REMINDER,
+)
+from agent_voice_input.refiner import (
+    AgyRefiner,
+    CodexRefiner,
+    GeminiRefiner,
+    NoopRefiner,
+    OpenAICompatibleRefiner,
+    OpenAIResponsesRefiner,
+    _CachedCodexCredentials,
+    _build_gemini_contents,
+    _compute_agy_context_delta,
+    _fallback_result,
+    _is_protocol_block_echo,
+    _neutralize_reserved_boundary_tags,
+    _validate_codex_subscription_url,
+    build_final_refiner_block,
+    format_prior_session_reference_chunk,
+    format_session_reference_chunk,
+    format_workspace_git_block,
+    resolve_refiner_prompt,
+)
+
+
+def _make_fake_jwt(*, exp: int = 4_000_000_000, account_id: str = "acct-sub-secret-1") -> str:
+    hdr = base64.urlsafe_b64encode(json.dumps({"alg": "none", "typ": "JWT"}).encode("utf-8")).decode("ascii").rstrip("=")
+    body = {
+        "exp": exp,
+        "https://api.openai.com/auth": {"chatgpt_account_id": account_id},
+    }
+    pay = base64.urlsafe_b64encode(json.dumps(body).encode("utf-8")).decode("ascii").rstrip("=")
+    return f"{hdr}.{pay}.sig"
+
+
+def _write_codex_auth_json(
+    home_dir: Path,
+    *,
+    auth_mode: str = "chatgpt",
+    access_token: str = "",
+    account_id: str = "acct-sub-secret-1",
+    openai_api_key: str = "",
+) -> Path:
+    codex_dir = home_dir / ".codex"
+    codex_dir.mkdir(parents=True, exist_ok=True)
+    if auth_mode == "api_key":
+        payload = {"auth_mode": "api_key", "OPENAI_API_KEY": openai_api_key or "sk-codex-apikey-123456"}
+    else:
+        tok = access_token or _make_fake_jwt(account_id=account_id)
+        payload = {
+            "auth_mode": "chatgpt",
+            "tokens": {"access_token": tok, "account_id": account_id},
+        }
+    auth_path = codex_dir / "auth.json"
+    auth_path.write_text(json.dumps(payload), encoding="utf-8")
+    return auth_path
+
+
+class TestBundle4PromptsContract(unittest.TestCase):
+    def test_4_1_shared_and_single_hop_prompt_additions(self) -> None:
+        # 1. A-not-A question protection across all 4 system prompts
+        for prompt in (
+            REFINER_SYSTEM_PROMPT,
+            REFINER_GENERAL_SYSTEM_PROMPT,
+            SINGLE_HOP_SYSTEM_PROMPT,
+            SINGLE_HOP_GENERAL_SYSTEM_PROMPT,
+        ):
+            self.assertIn("是不是 / 有没有 / 能不能", prompt)
+            self.assertIn("看一下额度是不是充足", prompt)
+            self.assertIn("NOT stutters or accidental repeats", prompt)
+            self.assertIn("NEVER let facts in reference blocks answer a question", prompt)
+
+            # 2. Chinese proper nouns stay Chinese unless explicitly mapped as alias in <vocabulary_hints>
+            self.assertIn("豆包", prompt)
+            self.assertIn("千问", prompt)
+            self.assertIn("Qwen <- 千问", prompt)
+            self.assertIn("UNLESS <vocabulary_hints> explicitly maps", prompt)
+
+        # Duplicate sentence removed from GENERAL_MODE_GUIDANCE
+        self.assertNotIn("豆包 stays 豆包", GENERAL_MODE_GUIDANCE)
+        self.assertIn("豆包", DICTATION_GOAL_AND_RULES)
+
+        # 3. No auto inline backticks (unless speaker explicitly dictated backticks)
+        self.assertIn("inline backticks", REFINER_HEADER)
+        self.assertIn("/compact", REFINER_HEADER)
+        self.assertIn("unless the speaker explicitly dictated backticks", REFINER_HEADER)
+        self.assertIn("unless the speaker explicitly dictated backticks", SINGLE_HOP_HEADER)
+        self.assertIn("inline backticks (unless explicitly dictated)", REFINER_TASK_REMINDER)
+
+        # 4. AGY multi-turn reminder clarifies current latest draft only (in-place)
+        self.assertIn("current latest <asr_draft_to_clean>", REFINER_TASK_REMINDER)
+        self.assertIn("ignoring any earlier turns' drafts or output formats", REFINER_TASK_REMINDER)
+
+        # 5. Single-hop Zero deliberation parity
+        self.assertIn("Zero deliberation:", SINGLE_HOP_OUTPUT_LINE)
+        self.assertIn("Zero deliberation:", SINGLE_HOP_SYSTEM_PROMPT)
+        self.assertIn("Zero deliberation:", SINGLE_HOP_GENERAL_SYSTEM_PROMPT)
+        self.assertIn("Zero deliberation:", SINGLE_HOP_TASK_REMINDER)
+        self.assertIn("unless explicitly dictated", SINGLE_HOP_TASK_REMINDER)
+
+
+class TestBundle4NoopFallbackAndProtocolEcho(unittest.TestCase):
+    def test_4_2_noop_and_fallback_preserve_asr_draft_tags(self) -> None:
+        raw = "<asr_draft_to_clean>保留原始标签【】不要删</asr_draft_to_clean>"
+        noop = NoopRefiner()
+        res_str = noop.refine(raw)
+        self.assertEqual(res_str.text, "<asr_draft_to_clean>保留原始标签不要删</asr_draft_to_clean>")
+        self.assertEqual(res_str.used_fallback, "")
+
+        asr_sh = AsrResult(
+            text=raw,
+            provider="gemini",
+            model="gemini-3.5-flash",
+            latency_ms=42,
+            is_single_hop_refined=True,
+            input_tokens=10,
+            output_tokens=5,
+        )
+        res_sh = noop.refine(asr_sh)
+        self.assertEqual(res_sh.text, "<asr_draft_to_clean>保留原始标签不要删</asr_draft_to_clean>")
+        self.assertEqual(res_sh.used_fallback, "single_hop_passthrough")
+        self.assertEqual(res_sh.input_tokens, 10)
+
+        fb = _fallback_result(raw, "openai", "gpt-6-luna", 0.0, lambda: 0.01, "asr_draft", "boom")
+        self.assertEqual(fb.text, "<asr_draft_to_clean>保留原始标签不要删</asr_draft_to_clean>")
+        self.assertEqual(fb.used_fallback, "asr_draft")
+
+    def test_4_2_protocol_echo_helper_boundaries(self) -> None:
+        self.assertFalse(_is_protocol_block_echo("", "hello"))
+        self.assertFalse(_is_protocol_block_echo("   ", "hello"))
+        self.assertFalse(_is_protocol_block_echo("正常的精修文本", "正常的精修文本"))
+
+        # Echoed <task_reminder> when draft does not contain it -> True
+        self.assertTrue(_is_protocol_block_echo(REFINER_TASK_REMINDER, "帮我看看报错"))
+        self.assertTrue(_is_protocol_block_echo("正文\n</task_reminder>", "帮我看看报错"))
+        # User literally dictated <task_reminder> -> False (do not false-positive)
+        self.assertFalse(_is_protocol_block_echo("检查一下 <task_reminder> 的措辞", "检查一下 <task_reminder> 的措辞"))
+
+        # Protocol reference headers -> True unless draft already contains them
+        self.assertTrue(
+            _is_protocol_block_echo(
+                "[READ-ONLY BACKGROUND LOG — Transcript between the speaker and a separate downstream CLI agent.]",
+                "打开日志",
+            )
+        )
+        self.assertTrue(
+            _is_protocol_block_echo(
+                "[READ-ONLY PRIOR SESSION REFERENCE — Excerpt from an earlier conversation]",
+                "看看之前会话",
+            )
+        )
+        self.assertFalse(
+            _is_protocol_block_echo(
+                "日志头是 [READ-ONLY BACKGROUND LOG",
+                "日志头是 [READ-ONLY BACKGROUND LOG",
+            )
+        )
+
+        # Protocol read_only open tag or whole reference block -> True unless in draft
+        self.assertTrue(
+            _is_protocol_block_echo(
+                '<session_reference_log read_only="true">\n[User] hi\n</session_reference_log>',
+                "继续修复",
+            )
+        )
+        self.assertTrue(
+            _is_protocol_block_echo(
+                "<workspace_git_status>\nM refiner.py\n</workspace_git_status>",
+                "看下状态",
+            )
+        )
+        self.assertFalse(
+            _is_protocol_block_echo(
+                "我们用了 <session_reference_log> 包装日志",
+                "我们用了 <session_reference_log> 包装日志",
+            )
+        )
+
+    def test_4_2_all_four_refiners_fallback_on_protocol_echo_without_retry(self) -> None:
+        # 1. OpenAICompatibleRefiner
+        oai_calls = 0
+
+        def _oai_echo_tx(_req: HttpRequest) -> HttpResponse:
+            nonlocal oai_calls
+            oai_calls += 1
+            return HttpResponse(
+                200,
+                {"content-type": "application/json"},
+                json.dumps({"choices": [{"message": {"content": REFINER_TASK_REMINDER}}]}).encode("utf-8"),
+            )
+
+        cfg_oai = Config(
+            refiner=RefinerConfig(
+                provider="openai-compatible",
+                base_url="http://127.0.0.1:8080/v1",
+                model="local-m",
+                max_retries=2,
+            )
+        )
+        res_oai = OpenAICompatibleRefiner(cfg_oai, env={}, transport=_oai_echo_tx).refine("原稿一")
+        self.assertEqual((res_oai.text, res_oai.used_fallback, res_oai.retries, oai_calls), ("原稿一", "asr_draft", 0, 1))
+        self.assertEqual(res_oai.warning, "refiner echoed protocol block")
+
+        # 2. GeminiRefiner
+        gem_calls = 0
+
+        def _gem_echo_tx(_req: HttpRequest) -> HttpResponse:
+            nonlocal gem_calls
+            gem_calls += 1
+            return HttpResponse(
+                200,
+                {"content-type": "application/json"},
+                json.dumps(
+                    {
+                        "candidates": [
+                            {
+                                "content": {
+                                    "parts": [
+                                        {
+                                            "text": "[READ-ONLY PRIOR SESSION REFERENCE — Excerpt from earlier]"
+                                        }
+                                    ]
+                                }
+                            }
+                        ]
+                    }
+                ).encode("utf-8"),
+            )
+
+        gem_env = {"GEMINI_API_KEY": "AIza-echo-" + ("a" * 16)}
+        cfg_gem = Config(refiner=RefinerConfig(provider="gemini", max_retries=2))
+        res_gem = GeminiRefiner(
+            cfg_gem, resolve_credentials(cfg_gem, gem_env), env=gem_env, transport=_gem_echo_tx
+        ).refine("原稿二")
+        self.assertEqual((res_gem.text, res_gem.used_fallback, res_gem.retries, gem_calls), ("原稿二", "asr_draft", 0, 1))
+        self.assertEqual(res_gem.warning, "refiner echoed protocol block")
+
+        # 3. OpenAIResponsesRefiner
+        resp_calls = 0
+
+        def _resp_echo_tx(_req: HttpRequest) -> HttpResponse:
+            nonlocal resp_calls
+            resp_calls += 1
+            sse = (
+                'data: {"type":"response.output_text.delta","delta":"<task_reminder>echo</task_reminder>"}\n\n'
+                'data: {"type":"response.completed","response":{"status":"completed","output":[]}}\n\n'
+            )
+            return HttpResponse(200, {"content-type": "text/event-stream"}, sse.encode("utf-8"))
+
+        resp_env = {"OPENAI_API_KEY": "sk-resp-echo-" + ("b" * 16)}
+        cfg_resp = Config(refiner=RefinerConfig(provider="openai", max_retries=2))
+        ref_resp = OpenAIResponsesRefiner(
+            cfg_resp, resolve_credentials(cfg_resp, resp_env), env=resp_env, transport=_resp_echo_tx
+        )
+        try:
+            res_resp = ref_resp.refine("原稿三")
+        finally:
+            ref_resp.close()
+        self.assertEqual(
+            (res_resp.text, res_resp.used_fallback, res_resp.retries, resp_calls),
+            ("原稿三", "asr_draft", 0, 1),
+        )
+        self.assertEqual(res_resp.warning, "refiner echoed protocol block")
+
+        # 4. AgyRefiner: protocol echo triggers asr_draft fallback AND blocks committing dirty thread state!
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            fake_bin = tmp / "agy"
+            fake_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            fake_bin.chmod(0o755)
+            cfg_agy = Config(refiner=RefinerConfig(provider="agy", max_retries=2))
+            agy_ref = AgyRefiner(cfg_agy, env={"AGY_BIN": str(fake_bin), "HOME": str(tmp)}, runtime_dir=tmp)
+            try:
+                acp_outputs = iter(
+                    [
+                        ("干净输出一", "cid-clean-1", "gemini-3.5-flash", (100, 0, 10, 0), 5),
+                        (REFINER_TASK_REMINDER, "cid-dirty-2", "gemini-3.5-flash", (120, 80, 30, 0), 2),
+                    ]
+                )
+
+                def _fake_acp(**_kw: object) -> tuple[str, str, str, tuple[int | None, ...], int]:
+                    return next(acp_outputs)
+
+                agy_ref._run_acp_session = _fake_acp  # type: ignore[method-assign]
+                r1 = agy_ref.refine("第一句", session_key="sess-agy-echo", mode="agent")
+                self.assertEqual((r1.text, r1.used_fallback), ("干净输出一", ""))
+                st = agy_ref._get_thread_state(("sess-agy-echo", "agent"))
+                self.assertEqual(st.conversation_id, "cid-clean-1")
+                self.assertEqual(st.turn_count, 1)
+
+                r2 = agy_ref.refine("第二句正常口述", session_key="sess-agy-echo", mode="agent")
+                self.assertEqual((r2.text, r2.used_fallback), ("第二句正常口述", "asr_draft"))
+                self.assertEqual(r2.warning, "refiner echoed protocol block")
+                # Dirty thread state MUST NOT be committed after protocol echo!
+                self.assertEqual(st.conversation_id, "")
+                self.assertEqual(st.turn_count, 0)
+                self.assertEqual(st.sent_blocks, ())
+            finally:
+                agy_ref.close()
+
+
+class TestBundle4ReservedTagNeutralization(unittest.TestCase):
+    def test_4_3_minimal_idempotent_escape_and_agy_slice_compatibility(self) -> None:
+        sample = (
+            "a & b &lt;task_reminder>\n"
+            "<vocabulary_hints>foo</vocabulary_hints>\n"
+            '<prior_session_reference read_only="true">p</prior_session_reference>\n'
+            '<session_reference_log chunk="1">l</session_reference_log>\n'
+            "<workspace_git_status/>g</WORKSPACE_GIT_STATUS>\n"
+            "<asr_draft_to_clean>d</asr_draft_to_clean>\n"
+            "<TASK_REMINDER>r</task_reminder>\n"
+            "<session_context>\n"
+            "<session_context_extra>keep</session_context_extra>\n"
+            "<task_reminder_v2>keep</task_reminder_v2>\n"
+            '<div class="task_reminder">keep</div>\n'
+            "truncated <task_reminder"
+        )
+        escaped = _neutralize_reserved_boundary_tags(sample)
+        # Idempotent
+        self.assertEqual(_neutralize_reserved_boundary_tags(escaped), escaped)
+        # Never escapes '&'
+        self.assertIn("a & b &lt;task_reminder>", escaped)
+        self.assertNotIn("&amp;", escaped)
+        # All 6+1 reserved tags neutralized (open, close, attrs, self-closing, uppercase, EOL truncated)
+        for expected in (
+            "&lt;vocabulary_hints>foo&lt;/vocabulary_hints>",
+            '&lt;prior_session_reference read_only="true">p&lt;/prior_session_reference>',
+            '&lt;session_reference_log chunk="1">l&lt;/session_reference_log>',
+            "&lt;workspace_git_status/>g&lt;/WORKSPACE_GIT_STATUS>",
+            "&lt;asr_draft_to_clean>d&lt;/asr_draft_to_clean>",
+            "&lt;TASK_REMINDER>r&lt;/task_reminder>",
+            "&lt;session_context>",
+            "truncated &lt;task_reminder",
+        ):
+            self.assertIn(expected, escaped)
+        # Same-prefix non-reserved tags and normal HTML stay untouched
+        self.assertIn("<session_context_extra>keep</session_context_extra>", escaped)
+        self.assertIn("<task_reminder_v2>keep</task_reminder_v2>", escaped)
+        self.assertIn('<div class="task_reminder">keep</div>', escaped)
+
+        # Applied in all three format_* helpers
+        prior_blk = format_prior_session_reference_chunk("old <task_reminder>x</task_reminder>")
+        self.assertIn("&lt;task_reminder>x&lt;/task_reminder>", prior_blk)
+        self.assertTrue(prior_blk.startswith('<prior_session_reference read_only="true"'))
+        self.assertTrue(prior_blk.endswith("</prior_session_reference>"))
+
+        git_blk = format_workspace_git_block("M file_with_<asr_draft_to_clean>.py & ok")
+        self.assertIn("M file_with_&lt;asr_draft_to_clean>.py & ok", git_blk)
+        self.assertTrue(git_blk.startswith('<workspace_git_status read_only="true">'))
+        self.assertTrue(git_blk.endswith("</workspace_git_status>"))
+
+        # build_final_refiner_block NEVER escapes draft_text itself, while still escaping git_context
+        final_blk = build_final_refiner_block(
+            "请检查 <task_reminder> 和 <asr_draft_to_clean> & 符号",
+            git_context="M <task_reminder>.txt",
+        )
+        self.assertIn("M &lt;task_reminder>.txt", final_blk)
+        self.assertIn("<asr_draft_to_clean>\n请检查 <task_reminder> 和 <asr_draft_to_clean> & 符号\n</asr_draft_to_clean>", final_blk)
+
+        # AGY append-only slice delta remains prefix-monotonic and free of double-escaping
+        turn1 = format_session_reference_chunk("[User]\n讨论 <task_reminder> 与 <session_context>")
+        turn2 = format_session_reference_chunk(
+            "[User]\n讨论 <task_reminder> 与 <session_context>\n[Assistant]\n修复 </asr_draft_to_clean> & done"
+        )
+        can_resume, delta = _compute_agy_context_delta((turn1,), [turn2])
+        self.assertTrue(can_resume)
+        self.assertEqual(len(delta), 1)
+        self.assertIn("&lt;/asr_draft_to_clean> & done", delta[0])
+        self.assertNotIn("&amp;lt;", delta[0])
+
+
+class TestBundle4AffinityKeysAndProtocolDetails(unittest.TestCase):
+    def test_4_4_official_whitelist_affinity_keys(self) -> None:
+        def _run_chat(
+            provider: str,
+            *,
+            base_url: str = "",
+            model: str = "",
+            session_key: str = "codex:sess-secret-path",
+            workspace_cwd: str = "/Users/secret/project",
+            env: dict[str, str] | None = None,
+        ) -> tuple[OpenAICompatibleRefiner, dict[str, object]]:
+            reqs: list[HttpRequest] = []
+
+            def _tx(req: HttpRequest) -> HttpResponse:
+                reqs.append(req)
+                return HttpResponse(
+                    200,
+                    {"content-type": "application/json"},
+                    json.dumps({"choices": [{"message": {"content": "ok"}}]}).encode("utf-8"),
+                )
+
+            cfg = Config(refiner=RefinerConfig(provider=provider, base_url=base_url, model=model))
+            eff_env = env if env is not None else {}
+            ref = OpenAICompatibleRefiner(
+                cfg, resolve_credentials(cfg, eff_env), provider_name=provider, env=eff_env, transport=_tx
+            )
+            ref.refine("测试亲和键", session_key=session_key, workspace_cwd=workspace_cwd)
+            return ref, json.loads(reqs[-1].body.decode("utf-8"))
+
+        # 1. OpenRouter official -> session_id (privacy-safe UUID, no raw session_key/cwd)
+        or_env = {"OPENROUTER_API_KEY": "sk-or-v1-" + ("a" * 20)}
+        ref_or, body_or = _run_chat("openrouter", env=or_env)
+        self.assertIn("session_id", body_or)
+        self.assertNotIn("prompt_cache_key", body_or)
+        sid = str(body_or["session_id"])
+        uuid.UUID(sid)  # valid UUID
+        self.assertNotIn("sess-secret-path", sid)
+        self.assertNotIn("project", sid)
+
+        # Same instance + empty session_key/cwd reuses stable instance-level _default_session_uuid
+        reqs_empty: list[HttpRequest] = []
+        ref_or.transport = lambda req: (
+            reqs_empty.append(req)
+            or HttpResponse(
+                200,
+                {"content-type": "application/json"},
+                json.dumps({"choices": [{"message": {"content": "ok"}}]}).encode("utf-8"),
+            )
+        )
+        ref_or.refine("无会话1", session_key="", workspace_cwd="")
+        ref_or.refine("无会话2", session_key="", workspace_cwd="")
+        sid_e1 = json.loads(reqs_empty[0].body.decode("utf-8"))["session_id"]
+        sid_e2 = json.loads(reqs_empty[1].body.decode("utf-8"))["session_id"]
+        self.assertEqual(sid_e1, sid_e2)
+        self.assertEqual(sid_e1, ref_or._default_session_uuid)
+
+        # 2. OpenRouter custom proxy -> NO session_id / prompt_cache_key
+        _, body_or_proxy = _run_chat("openrouter", base_url="https://proxy.example.com/v1", env=or_env)
+        self.assertNotIn("session_id", body_or_proxy)
+        self.assertNotIn("prompt_cache_key", body_or_proxy)
+
+        # 3. Official OpenAI Chat (api.openai.com) -> prompt_cache_key (stable UUID), no session_id
+        oai_env = {"OPENAI_API_KEY": "sk-oai-" + ("b" * 20)}
+        _, body_oai = _run_chat(
+            "openai",
+            base_url="https://api.openai.com/v1/chat/completions",
+            model="gpt-4o-mini",
+            env=oai_env,
+        )
+        self.assertIn("prompt_cache_key", body_oai)
+        self.assertNotIn("session_id", body_oai)
+        self.assertEqual(body_oai["prompt_cache_key"], sid)
+
+        # 4. OpenAI custom proxy -> NO prompt_cache_key / session_id
+        _, body_oai_proxy = _run_chat(
+            "openai",
+            base_url="https://my-gateway.example.com/v1",
+            model="gpt-4o-mini",
+            env=oai_env,
+        )
+        self.assertNotIn("prompt_cache_key", body_oai_proxy)
+        self.assertNotIn("session_id", body_oai_proxy)
+
+        # 5. Volcengine, DeepSeek, DashScope, generic openai-compatible -> NO affinity keys injected
+        volc_env = {"ARK_API_KEY": "ark-" + ("c" * 20)}
+        _, body_volc = _run_chat("volcengine", model="doubao-seed-2-0-lite", env=volc_env)
+        self.assertNotIn("prompt_cache_key", body_volc)
+        self.assertNotIn("session_id", body_volc)
+
+        ds_env = {"DEEPSEEK_API_KEY": "sk-ds-" + ("d" * 20)}
+        _, body_ds = _run_chat("deepseek", env=ds_env)
+        self.assertNotIn("prompt_cache_key", body_ds)
+        self.assertNotIn("session_id", body_ds)
+
+        _, body_compat = _run_chat(
+            "openai-compatible",
+            base_url="http://127.0.0.1:8080/v1",
+            model="local-qwen",
+            env={},
+        )
+        self.assertNotIn("prompt_cache_key", body_compat)
+        self.assertNotIn("session_id", body_compat)
+
+    def test_4_5_gemini_plan_a_no_tools_unified_anthropic_breakpoints_and_agy_general_guard(self) -> None:
+        # 1. Gemini Plan A: single user turn with ordered parts, zero synthetic model/Understood.
+        self.assertEqual(
+            _build_gemini_contents([], "FINAL"),
+            [{"role": "user", "parts": [{"text": "FINAL"}]}],
+        )
+        c_multi = _build_gemini_contents(["VOCAB", "LOG0", "LOG1"], "FINAL")
+        self.assertEqual(
+            c_multi,
+            [
+                {
+                    "role": "user",
+                    "parts": [{"text": "VOCAB"}, {"text": "LOG0"}, {"text": "LOG1"}, {"text": "FINAL"}],
+                }
+            ],
+        )
+
+        # 2. Unified CODEX_NO_TOOLS_NOTE in resolve_refiner_prompt after extra_instructions (idempotent)
+        p_agent = resolve_refiner_prompt(None, mode="agent")
+        self.assertTrue(p_agent.endswith(CODEX_NO_TOOLS_NOTE))
+        cfg_extra = Config(refiner=RefinerConfig(extra_instructions=("Rule A",)))
+        p_extra = resolve_refiner_prompt(cfg_extra, mode="agent")
+        self.assertTrue(p_extra.endswith(CODEX_NO_TOOLS_NOTE))
+        self.assertLess(p_extra.index("- Rule A"), p_extra.index("You have no tools available."))
+
+        cfg_already = Config(refiner=RefinerConfig(extra_instructions=("Remember: No Tools Available here.",)))
+        p_already = resolve_refiner_prompt(cfg_already, mode="agent")
+        self.assertEqual(p_already.lower().count("no tools available"), 1)
+        self.assertFalse(p_already.endswith(CODEX_NO_TOOLS_NOTE))
+
+        # 3. Anthropic breakpoints: [vocab, log0] -> (0, 1); [log0] -> (0,) with no negative index bug
+        a_model = "anthropic/claude-sonnet-5"
+        vocab = '<vocabulary_hints read_only="true">\nAlpha\n</vocabulary_hints>'
+        log0 = '<session_reference_log read_only="true">\nL0\n</session_reference_log>'
+        log1 = '<session_reference_log read_only="true">\nL1\n</session_reference_log>'
+        self.assertEqual(openrouter_cache_breakpoints("openrouter", a_model, context_blocks=(vocab, log0)), (0, 1))
+        self.assertEqual(openrouter_cache_breakpoints("openrouter", a_model, context_blocks=(log0,)), (0,))
+        self.assertEqual(openrouter_cache_breakpoints("openrouter", a_model, 1), (0,))
+        self.assertEqual(openrouter_cache_breakpoints("openrouter", a_model, context_blocks=(vocab,)), (0,))
+        self.assertEqual(openrouter_cache_breakpoints("openrouter", a_model, context_blocks=(vocab, log0, log1)), (1, 2))
+        self.assertEqual(openrouter_cache_breakpoints("openrouter", a_model, context_blocks=("   ",)), ())
+
+        # 4. AgyRefiner general mode hard guard: never creates/reuses thread_state even if session_key passed
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            fake_bin = tmp / "agy"
+            fake_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            fake_bin.chmod(0o755)
+            cfg_agy = Config(refiner=RefinerConfig(provider="agy"))
+            agy_ref = AgyRefiner(cfg_agy, env={"AGY_BIN": str(fake_bin), "HOME": str(tmp)}, runtime_dir=tmp)
+            try:
+                seen_cids: list[str] = []
+                seen_track: list[bool] = []
+
+                def _fake_acp(**kw: object) -> tuple[str, str, str, tuple[int | None, ...], int]:
+                    seen_cids.append(str(kw.get("conversation_id") or ""))
+                    seen_track.append(bool(kw.get("track_loaded_session")))
+                    return "普通聊天结果", f"cid-{len(seen_cids)}", "gemini-3.5-flash", (50, 0, 10, 0), 1
+
+                agy_ref._run_acp_session = _fake_acp  # type: ignore[method-assign]
+                r1 = agy_ref.refine("第一句聊天", session_key="codex:leaked-key", mode="general")
+                r2 = agy_ref.refine("第二句聊天", session_key="codex:leaked-key", mode="general")
+                self.assertEqual((r1.text, r2.text), ("普通聊天结果", "普通聊天结果"))
+                self.assertEqual(seen_cids, ["", ""])
+                self.assertEqual(seen_track, [False, False])
+                self.assertEqual(agy_ref._threads, {})
+            finally:
+                agy_ref.close()
+
+
+class TestBundle4CodexSubscriptionUrlSecurity(unittest.TestCase):
+    def test_codex_subscription_locks_to_official_https_chatgpt_com(self) -> None:
+        # Allowed official HTTPS chatgpt.com targets
+        _validate_codex_subscription_url(f"{CODEX_SUBSCRIPTION_BASE_URL}/responses")
+        _validate_codex_subscription_url("https://chatgpt.com:443/backend-api/codex/responses")
+
+        # Disallowed non-official, HTTP downgrade, non-443 port, userinfo, spoofed host, or loopback URLs
+        bad_urls = (
+            "http://chatgpt.com/backend-api/codex/responses",
+            "https://api.openai.com/v1/responses",
+            "https://evil.example.com/backend-api/codex/responses",
+            "https://chatgpt.com.evil.com/backend-api/codex/responses",
+            "https://sub.chatgpt.com/backend-api/codex/responses",
+            "https://chatgpt.com:8443/backend-api/codex/responses",
+            "https://user:pass@chatgpt.com/backend-api/codex/responses",
+            "http://127.0.0.1:11434/v1/responses",
+            "https://chatgpt.com:badport/backend-api/codex/responses",
+        )
+        for bad in bad_urls:
+            with self.subTest(bad=bad):
+                with self.assertRaises(ConfigError):
+                    _validate_codex_subscription_url(bad)
+
+        # End-to-end CodexRefiner in chatgpt subscription mode: custom base_url blocks BEFORE transport (0 calls)
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            _write_codex_auth_json(home, auth_mode="chatgpt", account_id="acct-must-not-leak")
+            sent_reqs: list[HttpRequest] = []
+
+            def _should_not_be_called(req: HttpRequest) -> HttpResponse:
+                sent_reqs.append(req)
+                raise AssertionError("subscription token leaked to custom base_url!")
+
+            cfg_bad = Config(
+                refiner=RefinerConfig(
+                    provider="codex",
+                    base_url="https://custom-proxy.example.com/v1",
+                )
+            )
+            ref_bad = CodexRefiner(cfg_bad, env={"HOME": str(home)}, runtime_dir=home, transport=_should_not_be_called)
+            try:
+                res_bad = ref_bad.refine("敏感上下文草稿")
+            finally:
+                ref_bad.close()
+            self.assertEqual(sent_reqs, [])
+            self.assertEqual(res_bad.text, "敏感上下文草稿")
+            self.assertEqual(res_bad.used_fallback, "asr_draft")
+            self.assertIn("https://chatgpt.com", res_bad.warning)
+
+            # Official explicit chatgpt.com base_url is allowed in subscription mode
+            cfg_ok = Config(
+                refiner=RefinerConfig(
+                    provider="codex",
+                    base_url="https://chatgpt.com/backend-api/codex",
+                )
+            )
+            ref_ok = CodexRefiner(cfg_ok, env={"HOME": str(home)}, runtime_dir=home)
+            try:
+                target = ref_ok._to_auth_target(
+                    _CachedCodexCredentials(
+                        mode="chatgpt",
+                        token=_make_fake_jwt(account_id="acct-ok"),
+                        account_id="acct-ok",
+                    )
+                )
+                self.assertEqual(target.url, "https://chatgpt.com/backend-api/codex/responses")
+                self.assertTrue(target.is_codex_subscription)
+            finally:
+                ref_ok.close()
+
+        # api_key mode is NOT restricted to chatgpt.com (official api.openai.com & custom gateways remain allowed)
+        with tempfile.TemporaryDirectory() as td_ak:
+            home_ak = Path(td_ak)
+            _write_codex_auth_json(home_ak, auth_mode="api_key", openai_api_key="sk-custom-gw-12345")
+            ak_reqs: list[HttpRequest] = []
+
+            def _ak_tx(req: HttpRequest) -> HttpResponse:
+                ak_reqs.append(req)
+                sse = (
+                    'data: {"type":"response.output_text.delta","delta":"API网关精修成功"}\n\n'
+                    'data: {"type":"response.completed","response":{"status":"completed","output":[]}}\n\n'
+                )
+                return HttpResponse(200, {"content-type": "text/event-stream"}, sse.encode("utf-8"))
+
+            cfg_ak = Config(
+                refiner=RefinerConfig(
+                    provider="codex",
+                    base_url="https://my-api-gateway.example.com/v1",
+                )
+            )
+            ref_ak = CodexRefiner(cfg_ak, env={"HOME": str(home_ak)}, runtime_dir=home_ak, transport=_ak_tx)
+            try:
+                res_ak = ref_ak.refine("兼容网关草稿")
+            finally:
+                ref_ak.close()
+            self.assertEqual(res_ak.text, "API网关精修成功")
+            self.assertEqual(res_ak.used_fallback, "")
+            self.assertEqual(len(ak_reqs), 1)
+            self.assertEqual(ak_reqs[0].url, "https://my-api-gateway.example.com/v1/responses")
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -104,6 +104,7 @@ from .config import (
     ProviderCredentials,
     VALID_EFFORTS,
     VALID_REFINER_PROVIDERS,
+    _host_matches_domain,
     _read_codex_models_cache_slugs,
     classify_codex_auth_json,
     ensure_secure_dir,
@@ -270,6 +271,41 @@ def _clean_out(text: str, fallback: str = "", *, strip_vocab_echo: bool = True) 
     return cleaned or strip_lenticular_artifacts(fallback).strip()
 
 
+_TASK_REMINDER_TAG_RE = re.compile(r"</?task_reminder(?:\s[^>\n]*)?>", re.IGNORECASE)
+_PROTOCOL_HEADER_MARKERS: tuple[str, ...] = (
+    "[read-only background log",
+    "[read-only prior session reference",
+)
+_PROTOCOL_BLOCK_OPEN_RE = re.compile(
+    r"<(?:session_reference_log|prior_session_reference|workspace_git_status)"
+    r"\b[^>\n]*\bread_only\s*=\s*['\"]true['\"][^>\n]*>",
+    re.IGNORECASE,
+)
+_PROTOCOL_WHOLE_BLOCK_RE = re.compile(
+    r"^\s*<(session_reference_log|prior_session_reference|workspace_git_status)"
+    r"(?:\s[^>\n]*)?>.*</\1>\s*$",
+    re.IGNORECASE | re.DOTALL,
+)
+
+
+def _is_protocol_block_echo(out_txt: str, clean_draft: str) -> bool:
+    """Return True when model output echoes internal ``<task_reminder>`` or protocol reference headers/blocks."""
+    if not out_txt or not out_txt.strip():
+        return False
+    out_low = out_txt.lower()
+    draft_low = clean_draft.lower()
+    if _TASK_REMINDER_TAG_RE.search(out_txt) and not _TASK_REMINDER_TAG_RE.search(clean_draft):
+        return True
+    for marker in _PROTOCOL_HEADER_MARKERS:
+        if marker in out_low and marker not in draft_low:
+            return True
+    if _PROTOCOL_BLOCK_OPEN_RE.search(out_txt) and not _PROTOCOL_BLOCK_OPEN_RE.search(clean_draft):
+        return True
+    if (m := _PROTOCOL_WHOLE_BLOCK_RE.match(out_txt)) and f"<{m.group(1).lower()}" not in draft_low:
+        return True
+    return False
+
+
 def _clean_env(env: Mapping[str, str]) -> dict[str, str]:
     return {k: v for k, v in env.items() if k not in ("BASH_ENV", "ENV", "PROMPT_COMMAND", "PYTHONSTARTUP")}
 
@@ -290,7 +326,7 @@ def _fallback_result(
     used_prior_session: bool = False,
 ) -> RefinerResult:
     return RefinerResult(
-        _clean_out(clean_draft, strip_vocab_echo=False),
+        strip_lenticular_artifacts(clean_draft).strip(),
         provider_name,
         model,
         _ms(t0, clock_fn),
@@ -359,7 +395,7 @@ def _is_codex_model_unsupported_error(err: _RefinerAttemptError) -> bool:
 def resolve_refiner_prompt(cfg: Config | None = None, *, mode: str = "agent") -> str:
     base = REFINER_GENERAL_SYSTEM_PROMPT if mode == "general" else REFINER_SYSTEM_PROMPT
     extra = cfg.refiner.extra_instructions if cfg is not None else ()
-    return append_extra_instructions(base, extra)
+    return _compose_codex_instructions(append_extra_instructions(base, extra))
 
 
 def _compose_codex_instructions(sys_prompt: str) -> str:
@@ -367,15 +403,41 @@ def _compose_codex_instructions(sys_prompt: str) -> str:
     return base if "no tools available" in base.lower() else f"{base}{CODEX_NO_TOOLS_NOTE}"
 
 
+_RESERVED_BOUNDARY_TAGS: tuple[str, ...] = (
+    "vocabulary_hints",
+    "prior_session_reference",
+    "session_reference_log",
+    "workspace_git_status",
+    "asr_draft_to_clean",
+    "task_reminder",
+    "session_context",
+)
+_RESERVED_BOUNDARY_TAG_RE = re.compile(
+    r"<(?=/?" + "(?:" + "|".join(_RESERVED_BOUNDARY_TAGS) + r")(?:[ \t/>]|$))",
+    re.IGNORECASE | re.MULTILINE,
+)
+
+
+def _neutralize_reserved_boundary_tags(text: str) -> str:
+    """Escape only the opening ``<`` of reserved protocol tags inside read-only reference bodies.
+
+    Does NOT escape ``&``, never crosses lines, and is strictly idempotent and prefix-monotonic
+    for AGY append-only slice diffs.
+    """
+    if "<" not in text:
+        return text
+    return _RESERVED_BOUNDARY_TAG_RE.sub("&lt;", text)
+
+
 def format_prior_session_reference_chunk(text: str) -> str:
-    body = strip_lenticular_artifacts(text).strip()
+    body = _neutralize_reserved_boundary_tags(strip_lenticular_artifacts(text).strip())
     if not body:
         return ""
     return f"{PRIOR_SESSION_PREFIX}{body}{PRIOR_SESSION_SUFFIX}"
 
 
 def format_session_reference_chunk(text: str, *, index: int | None = None) -> str:
-    body = strip_lenticular_artifacts(text).strip()
+    body = _neutralize_reserved_boundary_tags(strip_lenticular_artifacts(text).strip())
     if not body:
         return ""
     idx_attr = f' chunk="{index}"' if index is not None else ""
@@ -383,7 +445,7 @@ def format_session_reference_chunk(text: str, *, index: int | None = None) -> st
 
 
 def format_workspace_git_block(git_context: str) -> str:
-    if clean_git := strip_lenticular_artifacts(git_context).strip():
+    if clean_git := _neutralize_reserved_boundary_tags(strip_lenticular_artifacts(git_context).strip()):
         return f'<workspace_git_status read_only="true">\n{clean_git}\n</workspace_git_status>'
     return ""
 
@@ -455,33 +517,12 @@ def _measure_session_context_blocks(context_blocks: Sequence[str]) -> tuple[int,
 def _build_gemini_contents(
     context_blocks: Sequence[str], final_block: str
 ) -> list[dict[str, Any]]:
-    """Build native Gemini ``contents`` with 3-turn stateless prefix caching layout.
-
-    When at least one stable prefix block exists, placing stable prefix blocks in turn 1
-    (``user``), a minimal ``model`` placeholder ``"Understood."`` in turn 2, and the mutable
-    tail/draft in turn 3 (``user``) enables Gemini's automatic implicit prefix caching.
-    """
-    if not context_blocks:
-        return [{"role": "user", "parts": [{"text": final_block}]}]
-    log_indices = [
-        idx
-        for idx, blk in enumerate(context_blocks)
-        if blk.lstrip().startswith("<session_reference_log")
-    ]
-    if len(log_indices) >= 2:
-        split_idx = log_indices[-1]
-        prefix_blocks = context_blocks[:split_idx]
-        tail_blocks = context_blocks[split_idx:]
-    else:
-        prefix_blocks = context_blocks
-        tail_blocks = ()
+    """Build native Gemini ``contents`` as a single ``user`` turn with ordered text parts."""
     return [
-        {"role": "user", "parts": [{"text": blk} for blk in prefix_blocks]},
-        {"role": "model", "parts": [{"text": "Understood."}]},
         {
             "role": "user",
-            "parts": [*({"text": blk} for blk in tail_blocks), {"text": final_block}],
-        },
+            "parts": [*({"text": blk} for blk in context_blocks), {"text": final_block}],
+        }
     ]
 
 
@@ -597,6 +638,25 @@ def _build_responses_url(base_url: str, *, default_base_url: str, provider_name:
         return resolve_deepseek_endpoint_url(base_url, "/responses")
     base = (base_url.strip() or default_base_url).rstrip("/")
     return base if base.endswith("/responses") else f"{base}/responses"
+
+
+def _validate_codex_subscription_url(url: str) -> None:
+    """Lock Codex ChatGPT subscription bearer tokens & account IDs to official ``https://chatgpt.com``."""
+    parsed = urllib.parse.urlsplit(url)
+    scheme = parsed.scheme.lower()
+    host = (parsed.hostname or "").lower().rstrip(".")
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ConfigError(
+            "Codex ChatGPT subscription auth only permits official https://chatgpt.com endpoints "
+            "(clear refiner.base_url or switch to API key auth)"
+        ) from exc
+    if scheme != "https" or host != "chatgpt.com" or port not in (None, 443) or parsed.username or parsed.password:
+        raise ConfigError(
+            "Codex ChatGPT subscription auth only permits official https://chatgpt.com endpoints "
+            "(clear refiner.base_url or switch to API key auth)"
+        )
 
 
 def _derive_session_uuid(session_key: str, fallback_uuid: str) -> str:
@@ -984,6 +1044,8 @@ def _run_refiner_retry_loop(
                     f"Refiner HTTP response exceeded timeout budget ({tsec:.2f}s)",
                     retry_kind="transient",
                 )
+            if _is_protocol_block_echo(out_txt, clean_draft):
+                raise _RefinerAttemptError("refiner echoed protocol block", retry_kind="never")
             thought_chunks, thought_chars = (
                 thought_stats_fn() if thought_stats_fn is not None else (0, 0)
             )
@@ -1198,7 +1260,7 @@ class NoopRefiner(BaseRefiner):
         draft, single_hop = _unpack(asr_input)
         if single_hop and isinstance(asr_input, AsrResult):
             return RefinerResult(
-                _clean_out(draft, strip_vocab_echo=False),
+                strip_lenticular_artifacts(draft).strip(),
                 "off",
                 "",
                 0,
@@ -1212,7 +1274,7 @@ class NoopRefiner(BaseRefiner):
                 audio_tokens=asr_input.audio_tokens,
             )
         return RefinerResult(
-            _clean_out(draft, strip_vocab_echo=False),
+            strip_lenticular_artifacts(draft).strip(),
             "off",
             "",
             0,
@@ -1357,7 +1419,6 @@ class OpenAIResponsesRefiner(BaseRefiner):
                 raise ConfigError("refiner.base_url must be explicitly set when refiner.provider is 'openai-compatible'")
             if not cfg.refiner.model.strip():
                 raise ConfigError("refiner.model must be explicitly set when refiner.provider is 'openai-compatible'")
-
         self._default_session_uuid = str(uuid.uuid4())
         self._pool = _InstanceKeepAlivePool(self.env, explicit_env=self._explicit_env)
         self._state_lock = threading.Lock()
@@ -1944,7 +2005,7 @@ class OpenAIResponsesRefiner(BaseRefiner):
             session_key or (f"ws:{workspace_cwd}" if workspace_cwd else ""),
             self._default_session_uuid,
         )
-        instructions = _compose_codex_instructions(resolve_refiner_prompt(self.cfg, mode=mode))
+        instructions = resolve_refiner_prompt(self.cfg, mode=mode)
         tsec = effective_refiner_timeout_sec(self.cfg.refiner.timeout_sec, len(clean_draft))
 
         t_init0 = self.clock_fn()
@@ -2439,6 +2500,8 @@ class CodexRefiner(OpenAIResponsesRefiner):
             self.cfg.refiner.base_url,
             default_base_url=CODEX_SUBSCRIPTION_BASE_URL if is_sub else OPENAI_DEFAULT_BASE_URL,
         )
+        if is_sub:
+            _validate_codex_subscription_url(url)
         parsed = urllib.parse.urlsplit(url)
         origin = f"{parsed.scheme.lower()}://{parsed.netloc.lower()}"
         tok_hash = hashlib.sha256(creds_item.token.encode("utf-8")).hexdigest()[:16]
@@ -2886,6 +2949,7 @@ class OpenAICompatibleRefiner(_HttpTransportRefiner):
                 raise ConfigError("refiner.base_url must be explicitly set when refiner.provider is 'openai-compatible'")
             if not cfg.refiner.model.strip():
                 raise ConfigError("refiner.model must be explicitly set when refiner.provider is 'openai-compatible'")
+        self._default_session_uuid = str(uuid.uuid4())
 
     def refine(
         self,
@@ -2972,6 +3036,14 @@ class OpenAICompatibleRefiner(_HttpTransportRefiner):
         }
         if not _is_openai_reasoning_model(model):
             payload["temperature"] = 0.1
+        session_uuid = _derive_session_uuid(
+            session_key or (f"ws:{workspace_cwd}" if workspace_cwd else ""),
+            self._default_session_uuid,
+        )
+        if self.provider_name == "openrouter" and _host_matches_domain(url, "openrouter.ai"):
+            payload["session_id"] = session_uuid
+        elif self.provider_name == "openai" and _host_matches_domain(url, "api.openai.com"):
+            payload["prompt_cache_key"] = session_uuid
         apply_chat_effort_params(
             payload,
             provider=self.provider_name,
@@ -4483,17 +4555,19 @@ class AgyRefiner(BaseRefiner):
                 used_prior_session=used_prior,
             )
 
-        sys_prompt = _compose_codex_instructions(resolve_refiner_prompt(self.cfg, mode=eff_mode))
+        sys_prompt = resolve_refiner_prompt(self.cfg, mode=eff_mode)
         prompt_hash = hashlib.sha256(sys_prompt.encode("utf-8")).hexdigest()[:16]
         effort_explicit = self.cfg.refiner.has_explicit_effort("agy")
         effort_key = f"{requested_effort}:{'1' if effort_explicit else '0'}"
         max_turns = max(0, int(self.cfg.refiner.session_max_turns))
 
-        # Only stateful-resume when an explicit session_key identifies a single session;
-        # stateless GUI apps without session_key must never share a conversation thread.
+        # Only stateful-resume when an explicit session_key identifies a single non-general session;
+        # stateless GUI apps without session_key and general-mode dictation must never share a thread.
         norm_session_key = session_key.strip()
         thread_state: _AgyThreadState | None = (
-            self._get_thread_state((norm_session_key, eff_mode)) if norm_session_key else None
+            self._get_thread_state((norm_session_key, eff_mode))
+            if (norm_session_key and eff_mode != "general")
+            else None
         )
 
         tsec = effective_refiner_timeout_sec(self.cfg.refiner.timeout_sec, len(clean_draft))

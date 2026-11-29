@@ -162,7 +162,14 @@ class TestHudAndPromptsScenarios(unittest.TestCase):
         ):
             self.assertIn("<vocabulary_hints>", gen_prompt)
             self.assertIn("NEVER insert unspoken terms", gen_prompt)
-            self.assertIn("豆包 stays 豆包", gen_prompt)
+        for full_prompt in (
+            prompts_mod.REFINER_SYSTEM_PROMPT,
+            prompts_mod.REFINER_GENERAL_SYSTEM_PROMPT,
+            prompts_mod.SINGLE_HOP_SYSTEM_PROMPT,
+            prompts_mod.SINGLE_HOP_GENERAL_SYSTEM_PROMPT,
+        ):
+            self.assertIn("豆包", full_prompt)
+            self.assertIn("Qwen <- 千问", full_prompt)
 
         # Fast paths
         self.assertEqual(prompts_mod.strip_vocabulary_hints_echo(""), "")
@@ -638,9 +645,13 @@ class TestLlmCommonMappingsAndUsageScenarios(unittest.TestCase):
                     "openrouter", a_model, len(with_vocab), context_blocks=with_vocab
                 )
                 self.assertEqual(g_vocab, tuple(i + 1 for i in exp_g))
-                self.assertEqual(a_vocab, tuple(i + 1 for i in exp_a))
+                expected_a_vocab = (0, 1) if len(hist) == 1 else tuple(i + 1 for i in exp_a)
+                self.assertEqual(a_vocab, expected_a_vocab)
                 self.assertEqual([with_vocab[i] for i in g_vocab], [hist[i] for i in g_plain])
-                self.assertEqual([with_vocab[i] for i in a_vocab], [hist[i] for i in a_plain])
+                if len(hist) == 1:
+                    self.assertEqual([with_vocab[i] for i in a_vocab], [vocab, hist[0]])
+                else:
+                    self.assertEqual([with_vocab[i] for i in a_vocab], [hist[i] for i in a_plain])
 
         # Leading whitespace before <vocabulary_hints> is still recognized as static header:
         # single history block returns (), while 2+ history blocks shift sealed index to 1

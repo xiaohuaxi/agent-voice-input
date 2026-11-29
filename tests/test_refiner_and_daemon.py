@@ -173,6 +173,43 @@ def _sse_completed_frames(
 class _LocalResponsesServer:
     """Offline localhost HTTP/1.1 Keep-Alive SSE server (deliberately omits Content-Type on 200)."""
 
+    _SUB_GUARD_LOCK = threading.Lock()
+    _ACTIVE_LOOPBACK_PORTS: set[int] = set()
+    _ORIG_VALIDATE_SUB_URL: object = None
+
+    @classmethod
+    def _register_loopback_port(cls, port: int) -> None:
+        import urllib.parse
+        import agent_voice_input.refiner as refiner_mod
+
+        with cls._SUB_GUARD_LOCK:
+            if not cls._ACTIVE_LOOPBACK_PORTS:
+                orig_fn = refiner_mod._validate_codex_subscription_url
+                cls._ORIG_VALIDATE_SUB_URL = orig_fn
+
+                def _allow_active_test_port(url: str) -> None:
+                    parsed = urllib.parse.urlsplit(url)
+                    if (
+                        parsed.scheme.lower() == "http"
+                        and (parsed.hostname or "").lower() == "127.0.0.1"
+                        and parsed.port in cls._ACTIVE_LOOPBACK_PORTS
+                    ):
+                        return
+                    orig_fn(url)
+
+                refiner_mod._validate_codex_subscription_url = _allow_active_test_port  # type: ignore[assignment]
+            cls._ACTIVE_LOOPBACK_PORTS.add(port)
+
+    @classmethod
+    def _unregister_loopback_port(cls, port: int) -> None:
+        import agent_voice_input.refiner as refiner_mod
+
+        with cls._SUB_GUARD_LOCK:
+            cls._ACTIVE_LOOPBACK_PORTS.discard(port)
+            if not cls._ACTIVE_LOOPBACK_PORTS and cls._ORIG_VALIDATE_SUB_URL is not None:
+                refiner_mod._validate_codex_subscription_url = cls._ORIG_VALIDATE_SUB_URL  # type: ignore[assignment]
+                cls._ORIG_VALIDATE_SUB_URL = None
+
     def __init__(self, responder=None, *, accept_delay_sec: float = 0.0) -> None:
         outer = self
         self.responder = responder
@@ -233,6 +270,7 @@ class _LocalResponsesServer:
 
         self._httpd = _Server(("127.0.0.1", 0), _Handler)
         self.port = self._httpd.server_address[1]
+        self._register_loopback_port(self.port)
         self.base_url = f"http://127.0.0.1:{self.port}/backend-api/codex"
         self._thread = threading.Thread(target=self._httpd.serve_forever, daemon=True)
         self._thread.start()
@@ -300,6 +338,7 @@ class _LocalResponsesServer:
                 pass
         self._httpd.server_close()
         self._thread.join(timeout=1.0)
+        self._unregister_loopback_port(self.port)
 
 
 _MOCK_AUTH_APP_SERVER_CODE = r"""
@@ -5357,7 +5396,7 @@ class SerialPipelineAndPasteBoundaryTests(unittest.TestCase):
             resolve_refiner_prompt,
         )
 
-        from agent_voice_input.prompts import EXTRA_INSTRUCTIONS_HEADER
+        from agent_voice_input.prompts import CODEX_NO_TOOLS_NOTE, EXTRA_INSTRUCTIONS_HEADER
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
             cfg_file = tmp / "config.toml"
@@ -5377,7 +5416,7 @@ class SerialPipelineAndPasteBoundaryTests(unittest.TestCase):
             self.assertEqual(cfg_loaded.refiner.extra_instructions, extra_items)
             expected_prompt = (
                 f"{REFINER_SYSTEM_PROMPT}\n\n{EXTRA_INSTRUCTIONS_HEADER}\n"
-                f"- {extra_items[0]}\n- {extra_items[1]}"
+                f"- {extra_items[0]}\n- {extra_items[1]}{CODEX_NO_TOOLS_NOTE}"
             )
             self.assertEqual(resolve_refiner_prompt(cfg_loaded), expected_prompt)
 
@@ -5391,10 +5430,10 @@ class SerialPipelineAndPasteBoundaryTests(unittest.TestCase):
             self.assertEqual(cfg_switched.refiner.provider, "openrouter")
             self.assertEqual(resolve_refiner_prompt(cfg_switched), expected_prompt)
 
-            # Empty/blank extra_instructions leaves built-in REFINER_SYSTEM_PROMPT byte-identical
+            # Empty/blank extra_instructions leaves built-in REFINER_SYSTEM_PROMPT + CODEX_NO_TOOLS_NOTE byte-identical
             cfg_blank = Config(refiner=RefinerConfig(extra_instructions="  \n\t  "))
             self.assertEqual(cfg_blank.refiner.extra_instructions, ())
-            self.assertEqual(resolve_refiner_prompt(cfg_blank), REFINER_SYSTEM_PROMPT)
+            self.assertEqual(resolve_refiner_prompt(cfg_blank), f"{REFINER_SYSTEM_PROMPT}{CODEX_NO_TOOLS_NOTE}")
             bad_json = tmp / "bad.json"
             bad_json.write_text(json.dumps({"refiner": {"extra_instructions": 123}}), encoding="utf-8")
             with self.assertRaises(ConfigError):
@@ -6050,13 +6089,11 @@ class SerialPipelineAndPasteBoundaryTests(unittest.TestCase):
             )
             gem_ref.refine("检查一下 feature alpha", session_key=snap.session_key, tracker=tracker)
             gem_body = json.loads(gem_reqs[-1].body.decode("utf-8"))
-            self.assertEqual([c["role"] for c in gem_body["contents"]], ["user", "model", "user"])
-            self.assertEqual(gem_body["contents"][1]["parts"], [{"text": "Understood."}])
-            self.assertEqual(len(gem_body["contents"][0]["parts"]), 1)
+            self.assertEqual([c["role"] for c in gem_body["contents"]], ["user"])
+            self.assertEqual(len(gem_body["contents"][0]["parts"]), 3)
             self.assertIn('<session_reference_log read_only="true">', gem_body["contents"][0]["parts"][0]["text"])
-            self.assertEqual(len(gem_body["contents"][2]["parts"]), 2)
-            self.assertIn('<session_reference_log read_only="true">', gem_body["contents"][2]["parts"][0]["text"])
-            self.assertIn("<workspace_git_status", gem_body["contents"][2]["parts"][1]["text"])
+            self.assertIn('<session_reference_log read_only="true">', gem_body["contents"][0]["parts"][1]["text"])
+            self.assertIn("<workspace_git_status", gem_body["contents"][0]["parts"][2]["text"])
 
             # 3. Stateless Responses wire layout: N developer <session_reference_log> items + 1 trailing user draft+git item,
             #    plus safe concurrent same-session execution!
@@ -6095,6 +6132,7 @@ class SerialPipelineAndPasteBoundaryTests(unittest.TestCase):
 
     def test_refiner_general_mode_strips_code_context_and_switches_prompt(self) -> None:
         import subprocess
+        from agent_voice_input.prompts import CODEX_NO_TOOLS_NOTE
         from agent_voice_input.refiner import (
             REFINER_GENERAL_SYSTEM_PROMPT,
             REFINER_SYSTEM_PROMPT,
@@ -6102,8 +6140,10 @@ class SerialPipelineAndPasteBoundaryTests(unittest.TestCase):
         )
         from agent_voice_input.session_ctx import SessionMatch
 
-        self.assertEqual(resolve_refiner_prompt(None, mode="agent"), REFINER_SYSTEM_PROMPT)
-        self.assertEqual(resolve_refiner_prompt(None, mode="general"), REFINER_GENERAL_SYSTEM_PROMPT)
+        expected_agent = f"{REFINER_SYSTEM_PROMPT}{CODEX_NO_TOOLS_NOTE}"
+        expected_general = f"{REFINER_GENERAL_SYSTEM_PROMPT}{CODEX_NO_TOOLS_NOTE}"
+        self.assertEqual(resolve_refiner_prompt(None, mode="agent"), expected_agent)
+        self.assertEqual(resolve_refiner_prompt(None, mode="general"), expected_general)
         self.assertNotEqual(REFINER_SYSTEM_PROMPT, REFINER_GENERAL_SYSTEM_PROMPT)
         self.assertIn("Mode: general text input", REFINER_GENERAL_SYSTEM_PROMPT)
         # User extra_instructions appends safely after the mode-appropriate built-in prompt
@@ -6165,7 +6205,7 @@ class SerialPipelineAndPasteBoundaryTests(unittest.TestCase):
             self.assertEqual(oai_res.context_chunks, 0)
             self.assertEqual(oai_res.context_chars, 0)
             oai_body = json.loads(oai_reqs[-1].body.decode("utf-8"))
-            self.assertEqual(oai_body["messages"][0]["content"], REFINER_GENERAL_SYSTEM_PROMPT)
+            self.assertEqual(oai_body["messages"][0]["content"], expected_general)
             oai_user = oai_body["messages"][1]["content"]
             self.assertNotIn('read_only="true"', oai_user)
             self.assertNotIn("</session_reference_log>", oai_user)
@@ -6193,7 +6233,7 @@ class SerialPipelineAndPasteBoundaryTests(unittest.TestCase):
             )
             gem_ref.refine("周末一起吃饭吧", session_key=snap.session_key, tracker=tracker, mode="general")
             gem_body = json.loads(gem_reqs[-1].body.decode("utf-8"))
-            self.assertEqual(gem_body["systemInstruction"]["parts"][0]["text"], REFINER_GENERAL_SYSTEM_PROMPT)
+            self.assertEqual(gem_body["systemInstruction"]["parts"][0]["text"], expected_general)
             gem_txt = json.dumps(gem_body["contents"], ensure_ascii=False)
             self.assertNotIn("</session_reference_log>", gem_txt)
             self.assertNotIn("</workspace_git_status>", gem_txt)
@@ -13181,17 +13221,16 @@ class ControlProbeAndSelftestWavTests(unittest.TestCase):
         c_empty = json.loads(gem_reqs[-1].body.decode("utf-8"))["contents"]
         self.assertEqual([c["role"] for c in c_empty], ["user"])
 
-        # 4b. General with <vocabulary_hints> -> 3-turn [user(vocab), model("Understood."), user(draft)], ctx_chunks=0
+        # 4b. General with <vocabulary_hints> -> single user turn [vocab, draft], ctx_chunks=0 (no synthetic Understood. turn)
         rg_gen = ref_gem.refine("聊天词表", mode="general", vocabulary_hints=vocab_blk)
         self.assertEqual((rg_gen.context_chunks, rg_gen.context_chars), (0, 0))
         c_gen = json.loads(gem_reqs[-1].body.decode("utf-8"))["contents"]
-        self.assertEqual([c["role"] for c in c_gen], ["user", "model", "user"])
-        self.assertEqual(c_gen[0]["parts"], [{"text": vocab_blk}])
-        self.assertEqual(c_gen[1]["parts"], [{"text": "Understood."}])
-        self.assertEqual(len(c_gen[2]["parts"]), 1)
-        self.assertIn("<asr_draft_to_clean>", c_gen[2]["parts"][0]["text"])
+        self.assertEqual([c["role"] for c in c_gen], ["user"])
+        self.assertEqual(len(c_gen[0]["parts"]), 2)
+        self.assertEqual(c_gen[0]["parts"][0], {"text": vocab_blk})
+        self.assertIn("<asr_draft_to_clean>", c_gen[0]["parts"][1]["text"])
 
-        # 4c. Vocab + 1 log block -> both stable blocks in turn 1, draft in turn 3
+        # 4c. Vocab + 1 log block -> single user turn [vocab, log0, draft]
         rg_one = ref_gem.refine(
             "单块日志",
             session_key="s-g1",
@@ -13201,13 +13240,13 @@ class ControlProbeAndSelftestWavTests(unittest.TestCase):
         )
         self.assertEqual(rg_one.context_chunks, 1)
         c_one = json.loads(gem_reqs[-1].body.decode("utf-8"))["contents"]
-        self.assertEqual([c["role"] for c in c_one], ["user", "model", "user"])
-        self.assertEqual(len(c_one[0]["parts"]), 2)
+        self.assertEqual([c["role"] for c in c_one], ["user"])
+        self.assertEqual(len(c_one[0]["parts"]), 3)
         self.assertEqual(c_one[0]["parts"][0]["text"], vocab_blk)
         self.assertTrue(c_one[0]["parts"][1]["text"].startswith("<session_reference_log"))
-        self.assertEqual(len(c_one[2]["parts"]), 1)
+        self.assertIn("<asr_draft_to_clean>", c_one[0]["parts"][2]["text"])
 
-        # 4d. Vocab + 2 log blocks -> [vocab, log0] in turn 1, [log1, draft] in turn 3
+        # 4d. Vocab + 2 log blocks -> single user turn [vocab, log0, log1, draft]
         rg_two = ref_gem.refine(
             "双块日志",
             session_key="s-g2",
@@ -13217,13 +13256,12 @@ class ControlProbeAndSelftestWavTests(unittest.TestCase):
         )
         self.assertEqual(rg_two.context_chunks, 2)
         c_two = json.loads(gem_reqs[-1].body.decode("utf-8"))["contents"]
-        self.assertEqual([c["role"] for c in c_two], ["user", "model", "user"])
-        self.assertEqual(len(c_two[0]["parts"]), 2)
+        self.assertEqual([c["role"] for c in c_two], ["user"])
+        self.assertEqual(len(c_two[0]["parts"]), 4)
         self.assertEqual(c_two[0]["parts"][0]["text"], vocab_blk)
         self.assertIn("封口块一", c_two[0]["parts"][1]["text"])
-        self.assertEqual(len(c_two[2]["parts"]), 2)
-        self.assertIn("活跃尾块二", c_two[2]["parts"][0]["text"])
-        self.assertIn("<asr_draft_to_clean>", c_two[2]["parts"][1]["text"])
+        self.assertIn("活跃尾块二", c_two[0]["parts"][2]["text"])
+        self.assertIn("<asr_draft_to_clean>", c_two[0]["parts"][3]["text"])
 
         # 5. End-to-end daemon_pipeline hotwords.txt -> Stage 2 vocabulary_hints mode split + live hot reload
         with tempfile.TemporaryDirectory() as td:

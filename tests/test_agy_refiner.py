@@ -1182,7 +1182,10 @@ class TestAgyRefinerProtocolAndSafety(unittest.TestCase):
             self.assertIn("emit the final cleaned text immediately in one pass.", prompt_txt)
         self.assertIn("Kimi 3.8 Flash -> Gemini 3.8 Flash", prompts.REFINER_SYSTEM_PROMPT)
         self.assertIn("Zero deliberation: do NOT spend internal reasoning", prompts.REFINER_TASK_REMINDER)
-        self.assertIn("output ONLY the cleaned text immediately.</task_reminder>", prompts.REFINER_TASK_REMINDER)
+        self.assertIn(
+            "output ONLY the cleaned plain text immediately with no code fences or inline backticks (unless explicitly dictated).</task_reminder>",
+            prompts.REFINER_TASK_REMINDER,
+        )
 
     def test_hardening_isolation_eof_clear_privacy_deadline_refusal_and_relpath(self) -> None:
         # 1. Empty session_key reuses hot worker PID but never shares or stores a stateful conversation thread

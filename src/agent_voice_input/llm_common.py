@@ -212,13 +212,8 @@ def openrouter_cache_breakpoints(
             return ()
         raw_bps: tuple[int, ...] = (offset + history_blocks - 2,)
     elif model_l.startswith("anthropic/"):
-        if history_blocks == 0:
-            sealed = offset - 1
-        elif history_blocks == 1:
-            sealed = offset
-        else:
-            sealed = offset + history_blocks - 2
-        raw_bps = tuple(sorted({sealed, total - 1}))
+        sealed = offset - 1 if history_blocks <= 1 else offset + history_blocks - 2
+        raw_bps = tuple(sorted({idx for idx in (sealed, total - 1) if idx >= 0}))
     else:
         return ()
     if context_blocks is not None:
