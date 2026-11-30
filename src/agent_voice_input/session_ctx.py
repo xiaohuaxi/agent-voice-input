@@ -72,7 +72,6 @@ from ._remote_probe import (
     _extract_codex_compacted_turns,
     _extract_codex_item_completed,
     _extract_codex_response_item,
-    _has_unclaimed_sibling_claude_in_cwd,
     _infer_cli_word,
     _is_agy_subagent,
     _is_broad_or_unsafe_workspace_dir,
@@ -1339,9 +1338,9 @@ def scan_proc_root_sessions(
         elif cli_kind == "claude":
             if not proc_cwd or claude_projects_dir is None:
                 continue
-            pinned_sid, excluded_sids, is_continue = _extract_claude_cmdline_intent(proc_dir)
+            pinned_sid, excluded_sids, is_unpinned_resume = _extract_claude_cmdline_intent(proc_dir)
             proc_start_ts = _read_proc_start_time(proc_dir, proc_root)
-            best_fd: SessionMatch | None = None
+            fd_by_sid: dict[str, SessionMatch] = {}
             for target in open_files:
                 if (
                     target
@@ -1364,20 +1363,20 @@ def scan_proc_root_sessions(
                                 pts_mtime=pts_mtime,
                                 jsonl_mtime=jm,
                             )
-                            if best_fd is None or cand_fd.jsonl_mtime > best_fd.jsonl_mtime:
-                                best_fd = cand_fd
-            ambiguous_continue = bool(
-                is_continue
-                and not pinned_sid
-                and best_fd is None
-                and _has_unclaimed_sibling_claude_in_cwd(
-                    proc_root, pid, proc_cwd, home, claimed_claude_sids, wsl=eff_wsl
-                )
-            )
-            best_pinned: SessionMatch | None = None
-            best_unclaimed: SessionMatch | None = None
-            best_resumed_old: SessionMatch | None = None
-            if best_fd is None and not ambiguous_continue:
+                            prev_fd = fd_by_sid.get(fsid)
+                            if prev_fd is None or cand_fd.jsonl_mtime > prev_fd.jsonl_mtime:
+                                fd_by_sid[fsid] = cand_fd
+            # Explicit --resume <UUID> / --session-id <UUID> ALWAYS takes precedence over open FDs.
+            chosen: SessionMatch | None = fd_by_sid.get(pinned_sid) if pinned_sid else None
+            if chosen is None and not pinned_sid:
+                if len(fd_by_sid) == 1:
+                    chosen = next(iter(fd_by_sid.values()))
+                elif len(fd_by_sid) > 1:
+                    # Multiple distinct root transcripts open without a pinned SID: stay ambiguous.
+                    continue
+            if chosen is None and (pinned_sid or not is_unpinned_resume):
+                best_pinned: SessionMatch | None = None
+                best_unclaimed: SessionMatch | None = None
                 for enc in encode_claude_project_dir(proc_cwd, wsl=eff_wsl):
                     for jf_str in _safe_wsl_glob_files(
                         claude_projects_dir / enc, 1, "*.jsonl", wsl=eff_wsl
@@ -1401,21 +1400,15 @@ def scan_proc_root_sessions(
                         if pinned_sid and sid == pinned_sid:
                             if best_pinned is None or cand.jsonl_mtime > best_pinned.jsonl_mtime:
                                 best_pinned = cand
-                        owner_pid = (claimed_claude_sids or {}).get(sid, 0)
-                        if owner_pid in (0, pid):
-                            if (
+                        elif not pinned_sid:
+                            owner_pid = (claimed_claude_sids or {}).get(sid, 0)
+                            if owner_pid in (0, pid) and (
                                 proc_start_ts <= 0.0
                                 or cand.jsonl_mtime >= proc_start_ts - PROC_START_TOLERANCE_SEC
                             ):
                                 if best_unclaimed is None or cand.jsonl_mtime > best_unclaimed.jsonl_mtime:
                                     best_unclaimed = cand
-                            elif is_continue and not pinned_sid:
-                                if (
-                                    best_resumed_old is None
-                                    or cand.jsonl_mtime > best_resumed_old.jsonl_mtime
-                                ):
-                                    best_resumed_old = cand
-            chosen = best_fd or best_pinned or best_unclaimed or best_resumed_old
+                chosen = best_pinned if pinned_sid else best_unclaimed
             if chosen is not None:
                 prev = by_key.get(chosen.session_key)
                 if prev is None or (chosen.pts_mtime, chosen.jsonl_mtime) > (
@@ -2254,6 +2247,12 @@ def _pick_unique_leaf_cli(
     if len(leaves) > 1:
         return "", 0, 0.0, [], True
     pid, _ppid, cli_k, proc_start, argv = leaves[0]
+    if cli_k == "claude" and argv:
+        pinned_sid, _excl, is_unpinned_resume = _parse_claude_argv_intent(argv)
+        if is_unpinned_resume or pinned_sid:
+            # Resuming an existing Claude session whose identity is not yet confirmed:
+            # never classify as a brand-new 0th-turn CLI (falls back cleanly to workspace info).
+            return "", 0, 0.0, argv, False
     return cli_k, pid, proc_start, argv, False
 
 
@@ -2461,13 +2460,14 @@ def _find_storage_session_for_cli(
 
     if cli_kind == "claude":
         if agent_argv:
-            pinned_sid, excluded_sids, is_continue = _parse_claude_argv_intent(agent_argv)
+            pinned_sid, excluded_sids, is_unpinned_resume = _parse_claude_argv_intent(agent_argv)
         elif agent_pid > 0 and proc_root is not None and proc_root.is_dir():
-            pinned_sid, excluded_sids, is_continue = _extract_claude_cmdline_intent(
+            pinned_sid, excluded_sids, is_unpinned_resume = _extract_claude_cmdline_intent(
                 proc_root / str(agent_pid)
             )
         else:
-            pinned_sid, excluded_sids, is_continue = "", set(), False
+            pinned_sid, excluded_sids, is_unpinned_resume = "", set(), False
+        fd_by_sid: dict[str, SessionMatch] = {}
         if agent_pid > 0 and proc_root is not None and proc_root.is_dir():
             cl_proj_dir = _safe_wsl_dir(home / ".claude" / "projects", wsl=eff_wsl)
             if cl_proj_dir is not None:
@@ -2476,7 +2476,6 @@ def _find_storage_session_for_cli(
                     fd_targets = [_readlink_clean(fd_dir / fn) for fn in os.listdir(fd_dir)]
                 except OSError:
                     fd_targets = []
-                fd_cands: list[SessionMatch] = []
                 for ft in fd_targets:
                     if ft and ft.endswith(".jsonl") and _is_path_under_dir(ft, cl_proj_dir, wsl=eff_wsl):
                         safe_ft = _safe_realpath(ft, wsl=eff_wsl)
@@ -2485,18 +2484,31 @@ def _find_storage_session_for_cli(
                                 Path(safe_ft), allow_empty_or_meta_only=True, wsl=eff_wsl
                             )
                             if is_r and fsid and fsid not in excluded_sids:
-                                fd_cands.append(
-                                    SessionMatch(
-                                        cli="claude",
-                                        session_id=fsid,
-                                        jsonl_path=safe_ft,
-                                        cwd=mcwd or eff_cwd,
-                                        matched_by=matched_by,
-                                        jsonl_mtime=_safe_mtime(safe_ft),
-                                    )
+                                jm = _safe_mtime(safe_ft)
+                                cand_fd = SessionMatch(
+                                    cli="claude",
+                                    session_id=fsid,
+                                    jsonl_path=safe_ft,
+                                    cwd=mcwd or eff_cwd,
+                                    matched_by=matched_by,
+                                    jsonl_mtime=jm,
                                 )
-                if fd_cands:
-                    return _disambiguate_candidates(fd_cands, window_title, eff_cwd, home)
+                                prev_fd = fd_by_sid.get(fsid)
+                                if prev_fd is None or jm > prev_fd.jsonl_mtime:
+                                    fd_by_sid[fsid] = cand_fd
+        # Explicit --resume <UUID> / --session-id <UUID> ALWAYS takes precedence over open FDs.
+        if pinned_sid:
+            if pinned_sid in fd_by_sid:
+                return fd_by_sid[pinned_sid]
+        elif fd_by_sid:
+            if len(fd_by_sid) == 1:
+                return next(iter(fd_by_sid.values()))
+            # Multiple distinct root transcripts open without a pinned SID: stay ambiguous.
+            return None
+        if is_unpinned_resume and not pinned_sid:
+            # Unpinned --continue / --resume <name> with no unique open transcript FD:
+            # never guess from same-directory disk files (prevents cross-window misbinding).
+            return None
         cands = _collect_claude_storage_matches(
             home,
             matched_by=matched_by,
@@ -2511,20 +2523,10 @@ def _find_storage_session_for_cli(
             cands = [c for c in cands if c.session_id not in excluded_sids]
         if pinned_sid:
             pinned_hits = [c for c in cands if c.session_id == pinned_sid]
-            if pinned_hits:
-                return _disambiguate_candidates(pinned_hits, window_title, eff_cwd, home)
+            return _disambiguate_candidates(pinned_hits, window_title, eff_cwd, home) if pinned_hits else None
         if proc_start_ts > 0.0:
             min_mt = proc_start_ts - PROC_START_TOLERANCE_SEC
             fresh_cands = [c for c in cands if c.jsonl_mtime >= min_mt]
-            if is_continue and not pinned_sid:
-                if _has_unclaimed_sibling_claude_in_cwd(
-                    proc_root, agent_pid, eff_cwd, home, claimed_claude_sids, wsl=eff_wsl
-                ):
-                    return None
-                if fresh_cands:
-                    return _disambiguate_candidates(fresh_cands, window_title, eff_cwd, home)
-                old_cands = [c for c in cands if c.jsonl_mtime < min_mt]
-                return _disambiguate_candidates(old_cands, window_title, eff_cwd, home)
             if fresh_cands:
                 return _disambiguate_candidates(fresh_cands, window_title, eff_cwd, home)
             return None
@@ -3453,7 +3455,7 @@ class SessionTracker:
                             return False
                     else:
                         pane_cl_pids = [pid for pid, cli_k in darwin_agents if cli_k == "claude"]
-                        if pane_cl_pids and all(
+                        if pane_cl_pids and any(
                             cand.session_id in _parse_claude_argv_intent(darwin_argvs.get(p, ()))[1]
                             for p in pane_cl_pids
                         ):
@@ -3475,7 +3477,7 @@ class SessionTracker:
                     _, p_excl, _ = _extract_claude_cmdline_intent(self.proc_root / str(rec_agent_pid))
                     if cand.session_id in p_excl:
                         return False
-                elif all(
+                elif any(
                     cand.session_id in _extract_claude_cmdline_intent(self.proc_root / str(p))[1]
                     for p in cli_pids
                 ):
@@ -5958,8 +5960,7 @@ class SessionTracker:
             else ""
         )
         if (
-            eff_disc_status == "complete"
-            and prior_chunk
+            prior_chunk
             and record_pending
             and pending_key is not None
             and best_prior is not None
@@ -6325,7 +6326,7 @@ class SessionTracker:
                 state.cold_start_prior_retired = True
                 state.cold_start_prior_checked = True
             elif len(new_turns) >= COLD_START_SWEET_MIN_TURNS:
-                if not state.cold_start_prior_checked:
+                if not state.cold_start_prior_checked and not state.cold_start_prior_chunk:
                     state.cold_start_prior_checked = True
                     state.cold_start_prior_retired = True
             if eff_fb != "off" and not state.cold_start_prior_hotwords_checked:
@@ -6360,11 +6361,17 @@ class SessionTracker:
                         max_chars=body_cap,
                         max_turns=COLD_START_PRIOR_MAX_TURNS,
                     )
-                    if not state.cold_start_prior_chunk:
-                        state.cold_start_prior_chunk = cand_chunk
-                        if state.cold_start_prior_chunk and rem_canon_cwd:
-                            state.cold_start_prior_cwd = rem_canon_cwd
-                    if not is_scan_incomplete:
+                    if cand_chunk:
+                        if not state.cold_start_prior_chunk:
+                            state.cold_start_prior_chunk = cand_chunk
+                            if rem_canon_cwd:
+                                state.cold_start_prior_cwd = rem_canon_cwd
+                        # Ironclad freeze invariant: once a non-empty prior chunk is attached,
+                        # freeze it across turns (never retire at turn 4 or swap mid-session).
+                        state.cold_start_prior_checked = True
+                    elif not is_scan_incomplete:
+                        if not state.cold_start_prior_chunk:
+                            state.cold_start_prior_chunk = ""
                         state.cold_start_prior_checked = True
                 elif not is_scan_incomplete:
                     if not state.cold_start_prior_chunk:
@@ -6713,7 +6720,7 @@ class SessionTracker:
             eff_max_for_prior = self.context_max_chars
             body_cap_now = prior_chunk_body_budget(eff_max_for_prior)
             if len(turns_tuple) >= COLD_START_SWEET_MIN_TURNS:
-                if not state.cold_start_prior_checked:
+                if not state.cold_start_prior_checked and not state.cold_start_prior_chunk:
                     state.cold_start_prior_checked = True
                     state.cold_start_prior_retired = True
             elif (
@@ -6861,8 +6868,9 @@ class SessionTracker:
                                         cur_st.cold_start_prior_chunk = discovered_chunk
                                         if target_canon_cwd:
                                             cur_st.cold_start_prior_cwd = target_canon_cwd
-                                    if not is_scan_incomplete:
-                                        cur_st.cold_start_prior_checked = True
+                                    # Ironclad freeze invariant: once a non-empty prior chunk is attached,
+                                    # freeze it across turns (never retire at turn 4 or swap mid-session).
+                                    cur_st.cold_start_prior_checked = True
                                 elif not is_scan_incomplete:
                                     if not cur_st.cold_start_prior_chunk:
                                         cur_st.cold_start_prior_chunk = ""

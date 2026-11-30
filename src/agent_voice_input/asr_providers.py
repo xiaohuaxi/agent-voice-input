@@ -473,7 +473,7 @@ def _line_echoes_sent_protocol_list(line: str, sent_line: str, prefix: str) -> b
     sent_s = sent_line.strip()
     sent_body = sent_s[len(prefix) :].strip() if sent_s.lower().startswith(prefix) else sent_s
     if not line_body:
-        return True
+        return False
     if line_body.lower() == sent_body.lower():
         return True
     sent_terms = {t.strip().lower() for t in re.split(r"[,，]", sent_body) if t.strip()}

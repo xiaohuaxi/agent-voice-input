@@ -4586,40 +4586,25 @@ class TestR1ColdReviewFixes(unittest.TestCase):
                     agent_argv=["claude"],
                 )
             )
-            # 2) --continue / -c -> match latest UNCLAIMED pre-start log (skipping sibling claimed)
-            for argv in (["claude", "--continue"], ["claude", "-c"]):
-                hit = sc._find_storage_session_for_cli(
-                    "claude",
-                    home=home,
-                    proc_root=proc_root,
-                    eff_cwd=str(repo),
-                    window_title="claude",
-                    agent_pid=600,
-                    matched_by="tty_ps",
-                    claimed_claude_sids=claimed,
-                    proc_start_ts=proc_start,
-                    agent_argv=argv,
+            # 2) Unpinned --continue / -c / --resume <non-UUID name> without open FD -> never guesses old logs (R3-01)
+            for argv in (["claude", "--continue"], ["claude", "-c"], ["claude", "--resume", "feat-login"]):
+                self.assertIsNone(
+                    sc._find_storage_session_for_cli(
+                        "claude",
+                        home=home,
+                        proc_root=proc_root,
+                        eff_cwd=str(repo),
+                        window_title="claude",
+                        agent_pid=600,
+                        matched_by="tty_ps",
+                        claimed_claude_sids=claimed,
+                        proc_start_ts=proc_start,
+                        agent_argv=argv,
+                    ),
+                    f"expected None for unpinned {argv}",
                 )
-                self.assertIsNotNone(hit, f"expected hit for {argv}")
-                assert hit is not None
-                self.assertEqual(hit.session_id, old_unclaimed)
-            # 2b) --resume <non-UUID name> -> never guesses unrelated old logs before positive evidence
-            self.assertIsNone(
-                sc._find_storage_session_for_cli(
-                    "claude",
-                    home=home,
-                    proc_root=proc_root,
-                    eff_cwd=str(repo),
-                    window_title="claude",
-                    agent_pid=600,
-                    matched_by="tty_ps",
-                    claimed_claude_sids=claimed,
-                    proc_start_ts=proc_start,
-                    agent_argv=["claude", "--resume", "feat-login"],
-                )
-            )
 
-            # 3) Remote /proc: sibling PID 999 pins old_claimed; PID 600 runs `claude --continue` -> gets old_unclaimed!
+            # 3) Remote /proc: PID 600 runs `claude --continue` WITH direct open FD to old_unclaimed -> binds old_unclaimed!
             btime = int(proc_start - 200)
             (proc_root / "stat").write_text(f"btime {btime}\n", encoding="utf-8")
             for pid, cmd in (
@@ -4635,6 +4620,10 @@ class TestR1ColdReviewFixes(unittest.TestCase):
                     encoding="utf-8",
                 )
                 os.symlink(str(repo), pdir / "cwd")
+            os.symlink(
+                str(home / ".claude" / "projects" / rp_mod.encode_claude_project_dir(str(repo))[0] / f"{old_unclaimed}.jsonl"),
+                proc_root / "600" / "fd" / "7",
+            )
 
             with patch("os.sysconf", return_value=100):
                 rem_cands = rp_mod._scan_proc_candidates(home, proc_root, allowed_pids={600})
@@ -4998,8 +4987,8 @@ class TestR1ColdReviewFixes(unittest.TestCase):
 
             def _fast_expire() -> float:
                 ticks["n"] += 1
-                # First few calls (budget init + Claude cached meta) are at t=0.0; then jump past deadline!
-                return 0.0 if ticks["n"] <= 3 else 10.0
+                # First few calls (outer budget + Claude cached meta + agy_budget init) are at t=0.0; then jump past deadline!
+                return 0.0 if ticks["n"] <= 4 else 10.0
 
             with patch.object(rp_mod.time, "monotonic", side_effect=_fast_expire):
                 res = rp_mod.discover_cli_prior_sessions_with_status(
@@ -5157,18 +5146,16 @@ class TestR2ColdReviewFixes(unittest.TestCase):
                     os.symlink(str(open_jsonl), pdir / "fd" / "7")
                 return pdir
 
-            # 1) --resume <non-UUID name>: never guesses newer old B when A has no positive evidence
+            # 1) --resume <non-UUID name> without open FD: never guesses old OR sibling-fresh logs!
             _mk_proc(701, b"claude\x00--resume\x00named-A\x00")
             with patch("os.sysconf", return_value=100):
                 self.assertEqual(sc.scan_proc_root_sessions(home, proc_root, allowed_pids={701}), [])
                 self.assertEqual(rp_mod._scan_proc_candidates(home, proc_root, allowed_pids={701}), [])
-            # Once A is freshly written (>= proc_start - 2s), --resume named-A binds A via positive evidence
+            # Even if a sibling writes a fresh log (>= proc_start - 2s), --resume named-A without FD does NOT guess it!
             os.utime(path_a, (proc_start + 2.0, proc_start + 2.0))
             with patch("os.sysconf", return_value=100):
-                local_hit = sc.scan_proc_root_sessions(home, proc_root, allowed_pids={701})
-                rem_hit = rp_mod._scan_proc_candidates(home, proc_root, allowed_pids={701})
-                self.assertEqual([m.session_id for m in local_hit], [sid_a])
-                self.assertEqual([c["session_id"] for c in rem_hit], [sid_a])
+                self.assertEqual(sc.scan_proc_root_sessions(home, proc_root, allowed_pids={701}), [])
+                self.assertEqual(rp_mod._scan_proc_candidates(home, proc_root, allowed_pids={701}), [])
             # Reset A mtime back before proc_start
             os.utime(path_a, (proc_start - 300.0, proc_start - 300.0))
 
@@ -5653,7 +5640,8 @@ class TestR2ColdReviewFixes(unittest.TestCase):
                 cli="claude", session_id=cl_cur_sid, jsonl_path=str(cl_cur_path), cwd=str(repo), matched_by="title_disk"
             )
 
-            # Local scan_incomplete -> healthy Claude chunk IS populated, checked stays False, needs_retry=True
+            # Local scan_incomplete -> healthy Claude chunk IS populated and immediately frozen (checked=True),
+            # while hotwords remain unconfirmed so needs_retry=True for Layer 1 completion!
             with patch.object(
                 rp_mod,
                 "discover_cli_prior_sessions_with_status",
@@ -5662,11 +5650,11 @@ class TestR2ColdReviewFixes(unittest.TestCase):
                 mgr.sync_session(cur_match, include_git_info=False)
                 st = mgr._states[cur_match.session_key]
                 self.assertIn("HealthyClaudePrior", st.cold_start_prior_chunk)
-                self.assertFalse(st.cold_start_prior_checked)
+                self.assertTrue(st.cold_start_prior_checked)
                 self.assertTrue(st.cold_start_prior_needs_retry)
                 first_chunk = st.cold_start_prior_chunk
 
-            # Subsequent complete retry -> marks checked=True, clears needs_retry, does NOT mutate already-sent chunk
+            # Subsequent complete retry -> clears needs_retry, does NOT mutate already-frozen chunk
             with patch.object(
                 rp_mod,
                 "discover_cli_prior_sessions_with_status",
@@ -5691,7 +5679,7 @@ class TestR2ColdReviewFixes(unittest.TestCase):
                 self.assertFalse(st_err.cold_start_prior_checked)
                 self.assertTrue(st_err.cold_start_prior_needs_retry)
 
-            # Remote scan_incomplete -> probe emits healthy prior_turns and client applies chunk while keeping retry!
+            # Remote scan_incomplete -> probe emits healthy prior_turns and client freezes chunk immediately!
             with patch.object(
                 rp_mod,
                 "discover_cli_prior_sessions_with_status",
@@ -5709,7 +5697,7 @@ class TestR2ColdReviewFixes(unittest.TestCase):
             rem_st = mgr._apply_remote_probe_response(hcfg, resp_inc, req_max_chars=200_000, cold_start_fallback="auto")
             assert rem_st is not None
             self.assertIn("HealthyClaudePrior", rem_st.cold_start_prior_chunk)
-            self.assertFalse(rem_st.cold_start_prior_checked)
+            self.assertTrue(rem_st.cold_start_prior_checked)
             self.assertTrue(rem_st.cold_start_prior_needs_retry)
 
     def test_r2_08_single_hop_echo_stripping_preserves_user_speech_and_strips_skills_echo(self) -> None:
@@ -5839,6 +5827,537 @@ class TestR2ColdReviewFixes(unittest.TestCase):
         self.assertEqual(validated["shallow_files"], ["设计文档.md", "架构-v2.md", "日本語メモ.txt"])
         self.assertEqual(validated["prior_hotwords"], ["中文术语"])
         self.assertEqual(validated["git_hotwords"], ["router.py"])
+
+
+class TestR3ColdReviewFixes(unittest.TestCase):
+    """Targeted regression tests for every R3 independent cold-review finding (R3-01..R3-10)."""
+
+    def test_r3_01_claude_unpinned_resume_and_continue_never_guess_or_mark_zero_turn(self) -> None:
+        from agent_voice_input import session_ctx as sc
+
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td) / "home"
+            repo = Path(td) / "proj"
+            repo.mkdir(parents=True)
+            now = time.time()
+            proc_start = now - 20.0
+
+            sid_a = "aaaa1111-1111-4111-8111-111111111111"
+            sid_b = "bbbb2222-2222-4222-8222-222222222222"
+            _write_claude_jsonl(home, str(repo), sid_a, [("user", "old A")], mtime=proc_start - 30)
+            _write_claude_jsonl(home, str(repo), sid_b, [("user", "sibling fresh B")], mtime=proc_start + 5)
+
+            # Even without /proc (macOS) AND with fresh sibling log B, neither --resume <name> nor --continue guesses B!
+            for argv in (["claude", "--resume", "named-A"], ["claude", "--continue"], ["claude", "-c"]):
+                self.assertIsNone(
+                    sc._find_storage_session_for_cli(
+                        "claude",
+                        home=home,
+                        proc_root=None,
+                        eff_cwd=str(repo),
+                        window_title="claude",
+                        agent_pid=501,
+                        matched_by="tty_ps",
+                        proc_start_ts=proc_start,
+                        agent_argv=argv,
+                    ),
+                    f"must not bind sibling fresh B for {argv}",
+                )
+                # And _pick_unique_leaf_cli MUST NOT classify unconfirmed resume as 0th-turn CLI!
+                zt_cli, zt_pid, _, _, zt_amb = sc._pick_unique_leaf_cli(
+                    [(501, 100, "claude", proc_start, argv)]
+                )
+                self.assertEqual(zt_cli, "")
+                self.assertEqual(zt_pid, 0)
+                self.assertFalse(zt_amb)
+
+            # Control: pure new `claude` STILL gets zero_turn_cli="claude" and binds fresh log via positive evidence!
+            zt_cli_new, zt_pid_new, _, _, _ = sc._pick_unique_leaf_cli(
+                [(502, 100, "claude", proc_start, ["claude"])]
+            )
+            self.assertEqual(zt_cli_new, "claude")
+            self.assertEqual(zt_pid_new, 502)
+
+    def test_r3_02_explicit_resume_uuid_beats_open_fd_and_multi_fd_stays_ambiguous(self) -> None:
+        from agent_voice_input import session_ctx as sc
+
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td) / "home"
+            repo = Path(td) / "proj"
+            repo.mkdir(parents=True)
+            proc_root = Path(td) / "proc"
+            proc_root.mkdir(parents=True)
+            now = time.time()
+            proc_start = now - 20.0
+
+            sid_a = "aaaa1111-1111-4111-8111-111111111111"
+            sid_b = "bbbb2222-2222-4222-8222-222222222222"
+            path_a = _write_claude_jsonl(home, str(repo), sid_a, [("user", "target A")], mtime=proc_start - 100)
+            path_b = _write_claude_jsonl(home, str(repo), sid_b, [("user", "newer read-only B")], mtime=proc_start + 5)
+
+            btime = int(proc_start - 200)
+            (proc_root / "stat").write_text(f"btime {btime}\n", encoding="utf-8")
+
+            # PID 801: explicit `--resume <sid_a>` while holding open FDs to BOTH path_a and newer path_b
+            p801 = proc_root / "801"
+            (p801 / "fd").mkdir(parents=True)
+            (p801 / "comm").write_text("claude\n", encoding="utf-8")
+            (p801 / "cmdline").write_bytes(f"claude\x00--resume\x00{sid_a}\x00".encode("utf-8"))
+            (p801 / "stat").write_text(
+                "801 (claude) S 1 801 801 0 0 0 0 0 0 0 0 0 0 0 20 0 1 0 20000\n",
+                encoding="utf-8",
+            )
+            os.symlink(str(repo), p801 / "cwd")
+            os.symlink(str(path_a), p801 / "fd" / "7")
+            os.symlink(str(path_b), p801 / "fd" / "8")
+
+            with patch("os.sysconf", return_value=100):
+                hit_storage = sc._find_storage_session_for_cli(
+                    "claude",
+                    home=home,
+                    proc_root=proc_root,
+                    eff_cwd=str(repo),
+                    window_title="claude",
+                    agent_pid=801,
+                    matched_by="tty_ps",
+                    proc_start_ts=proc_start,
+                    agent_argv=["claude", "--resume", sid_a],
+                )
+                self.assertIsNotNone(hit_storage)
+                assert hit_storage is not None
+                self.assertEqual(hit_storage.session_id, sid_a)
+
+                hit_local = sc.scan_proc_root_sessions(home, proc_root, allowed_pids={801})
+                hit_rem = rp_mod._scan_proc_candidates(home, proc_root, allowed_pids={801})
+                self.assertEqual([m.session_id for m in hit_local], [sid_a])
+                self.assertEqual([c["session_id"] for c in hit_rem], [sid_a])
+
+            # Also when PID 801 ONLY has newer path_b open (not path_a): explicit `--resume sid_a` STILL wins!
+            os.unlink(p801 / "fd" / "7")
+            with patch("os.sysconf", return_value=100):
+                hit_storage2 = sc._find_storage_session_for_cli(
+                    "claude",
+                    home=home,
+                    proc_root=proc_root,
+                    eff_cwd=str(repo),
+                    window_title="claude",
+                    agent_pid=801,
+                    matched_by="tty_ps",
+                    proc_start_ts=proc_start,
+                    agent_argv=["claude", "--resume", sid_a],
+                )
+                self.assertIsNotNone(hit_storage2)
+                assert hit_storage2 is not None
+                self.assertEqual(hit_storage2.session_id, sid_a)
+                self.assertEqual([m.session_id for m in sc.scan_proc_root_sessions(home, proc_root, allowed_pids={801})], [sid_a])
+                self.assertEqual([c["session_id"] for c in rp_mod._scan_proc_candidates(home, proc_root, allowed_pids={801})], [sid_a])
+
+            # PID 802: NO pinned UUID, holding TWO distinct root transcripts open -> ambiguous -> returns [] / None!
+            p802 = proc_root / "802"
+            (p802 / "fd").mkdir(parents=True)
+            (p802 / "comm").write_text("claude\n", encoding="utf-8")
+            (p802 / "cmdline").write_bytes(b"claude\x00--continue\x00")
+            (p802 / "stat").write_text(
+                "802 (claude) S 1 802 802 0 0 0 0 0 0 0 0 0 0 0 20 0 1 0 20000\n",
+                encoding="utf-8",
+            )
+            os.symlink(str(repo), p802 / "cwd")
+            os.symlink(str(path_a), p802 / "fd" / "7")
+            os.symlink(str(path_b), p802 / "fd" / "8")
+            with patch("os.sysconf", return_value=100):
+                self.assertIsNone(
+                    sc._find_storage_session_for_cli(
+                        "claude",
+                        home=home,
+                        proc_root=proc_root,
+                        eff_cwd=str(repo),
+                        window_title="claude",
+                        agent_pid=802,
+                        matched_by="tty_ps",
+                        proc_start_ts=proc_start,
+                        agent_argv=["claude", "--continue"],
+                    )
+                )
+                self.assertEqual(sc.scan_proc_root_sessions(home, proc_root, allowed_pids={802}), [])
+                self.assertEqual(rp_mod._scan_proc_candidates(home, proc_root, allowed_pids={802}), [])
+
+    def test_r3_03_tmux_pane_title_multi_claude_fork_excludes_parent_sid(self) -> None:
+        from agent_voice_input import session_ctx as sc
+
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td) / "home"
+            repo = Path(td) / "proj"
+            repo.mkdir(parents=True)
+            now = time.time()
+            parent_sid = "aaaa1111-2222-4333-8444-555555555555"
+            _write_claude_jsonl(home, str(repo), parent_sid, [("user", "parent")], mtime=now - 300)
+
+            pane = sc.TmuxPaneInfo(
+                pane_id="%1",
+                session_id="main",
+                window_id="@1",
+                window_active=True,
+                pane_active=True,
+                pane_pid=100,
+                pane_tty="/dev/ttys001",
+                current_path=str(repo),
+                pane_title=f"claude · proj [claude:#{parent_sid[:8]}]",
+            )
+
+            # macOS (use_ps=True): pane has BOTH background ordinary `claude` (150) AND forked `claude` (200) -> REJECTED!
+            mgr = SessionTracker(home_dir=home, proc_root=Path(td) / "no_proc")
+            fork_argv = ["claude", "--resume", parent_sid, "--fork-session"]
+            plain_argv = ["claude"]
+            darwin_multi = (
+                {100, 150, 200},
+                [(150, "claude"), (200, "claude")],
+                False,
+                {150: now - 50.0, 200: now - 5.0},
+                {150: plain_argv, 200: fork_argv},
+                [
+                    (150, 100, "claude", now - 50.0, plain_argv),
+                    (200, 100, "claude", now - 5.0, fork_argv),
+                ],
+            )
+            with patch.object(sc, "_list_tty_processes_detailed", return_value=darwin_multi):
+                hit_mac, auth_empty = mgr._resolve_tmux_active_pane_detailed(pane, [], window_title="")
+            self.assertIsNone(hit_mac)
+            self.assertTrue(auth_empty)
+
+    def test_r3_04_ssh_tmux_passthrough_title_token_verified_inside_pane(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td) / "home"
+            repo_a = Path(td) / "repo_a"
+            repo_b = Path(td) / "repo_b"
+            repo_a.mkdir(parents=True)
+            repo_b.mkdir(parents=True)
+            proc_root = Path(td) / "proc"
+            proc_root.mkdir(parents=True)
+            now = time.time()
+
+            sib_sid = "12345678-1111-4222-8333-444444444444"
+            sib_jsonl = _write_codex_jsonl(home, str(repo_b), sib_sid, [("user", "sibling")], mtime=now - 5)
+            other_sid = "99998888-1111-4222-8333-444444444444"
+            other_jsonl = _write_codex_jsonl(home, str(repo_b), other_sid, [("user", "non-tmux ssh")], mtime=now - 2)
+
+            p1 = proc_root / "100"
+            (p1 / "fd").mkdir(parents=True)
+            (p1 / "comm").write_text("bash\n", encoding="utf-8")
+            (p1 / "cmdline").write_bytes(b"bash\x00")
+            (p1 / "stat").write_text("100 (bash) S 1 100 100 0 0 0 0 0 0 0 0 0 0 0 20 0 1 0 100\n", encoding="utf-8")
+            os.symlink(str(repo_a), p1 / "cwd")
+
+            for pid, jp in ((200, sib_jsonl), (201, other_jsonl)):
+                p = proc_root / str(pid)
+                (p / "fd").mkdir(parents=True)
+                (p / "comm").write_text("codex\n", encoding="utf-8")
+                (p / "cmdline").write_bytes(b"codex\x00")
+                (p / "stat").write_text(f"{pid} (codex) S 1 {pid} {pid} 0 0 0 0 0 0 0 0 0 0 0 20 0 1 0 100\n", encoding="utf-8")
+                os.symlink(str(repo_b), p / "cwd")
+                os.symlink(str(jp), p / "fd" / "5")
+
+            # Focused empty shell tmux pane carrying stale [#12345678], passed through `#T [@#h]` to outer title!
+            fake_pane = {
+                "pane_id": "%1",
+                "pane_pid": 100,
+                "cwd": str(repo_a),
+                "pane_title": f"codex · stale [#{sib_sid[:8]}]",
+            }
+            with patch.object(rp_mod, "_probe_remote_tmux_active_pane", return_value=fake_pane):
+                # Outer title carries the passthrough token AND req["token"] is pre-parsed by client:
+                # MUST NOT bypass pane check via whole-machine _lookup_by_token!
+                hit, err = rp_mod._resolve_remote_session(
+                    {
+                        "token": sib_sid[:8],
+                        "title": f"codex · stale [#{sib_sid[:8]}]",
+                        "cwd_hint": "",
+                    },
+                    home,
+                    proc_root,
+                    {"HOME": str(home)},
+                )
+                self.assertEqual(err, "")
+                self.assertIsNotNone(hit)
+                assert hit is not None
+                self.assertEqual(hit["cli"], "workspace")
+                self.assertEqual(hit["matched_by"], "remote_cwd_only")
+                self.assertEqual(hit["cwd"], os.path.realpath(str(repo_a)))
+
+                # Control: separate non-tmux SSH window with unrelated explicit token STILL resolves directly!
+                hit_plain, err_plain = rp_mod._resolve_remote_session(
+                    {
+                        "token": other_sid[:8],
+                        "title": f"codex · separate [#{other_sid[:8]}]",
+                        "cwd_hint": "",
+                    },
+                    home,
+                    proc_root,
+                    {"HOME": str(home)},
+                )
+                self.assertEqual(err_plain, "")
+                self.assertIsNotNone(hit_plain)
+                assert hit_plain is not None
+                self.assertEqual(hit_plain["session_id"], other_sid)
+
+    def test_r3_05_ssh_unbound_tmux_pane_with_same_cli_completely_skipped(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td) / "home"
+            my_app = Path(td) / "my_app"
+            other_dir = Path(td) / "other_job_dir"
+            my_app.mkdir(parents=True)
+            other_dir.mkdir(parents=True)
+            proc_root = Path(td) / "proc"
+            proc_root.mkdir(parents=True)
+            now = time.time()
+
+            sid_a = "aaaa1111-1111-4111-8111-111111111111"
+            sid_b = "bbbb2222-2222-4222-8222-222222222222"
+            jp_a = _write_codex_jsonl(home, str(my_app), sid_a, [("user", "plain ssh codex A")], mtime=now - 10)
+            jp_b = _write_codex_jsonl(home, str(other_dir), sid_b, [("user", "other client tmux codex B")], mtime=now - 2)
+
+            for pid, cwd, jp in ((100, other_dir, jp_b), (200, my_app, jp_a)):
+                p = proc_root / str(pid)
+                (p / "fd").mkdir(parents=True)
+                (p / "comm").write_text("codex\n", encoding="utf-8")
+                (p / "cmdline").write_bytes(b"codex\x00")
+                (p / "stat").write_text(f"{pid} (codex) S 1 {pid} {pid} 0 0 0 0 0 0 0 0 0 0 0 20 0 1 0 100\n", encoding="utf-8")
+                os.symlink(str(cwd), p / "cwd")
+                os.symlink(str(jp), p / "fd" / "5")
+
+            # Another client's attached tmux pane running Codex B with title "other-job"
+            other_pane = {"pane_id": "%9", "pane_pid": 100, "cwd": str(other_dir), "pane_title": "other-job"}
+            with patch.object(rp_mod, "_probe_remote_tmux_active_pane", return_value=other_pane):
+                # Plain SSH window running Codex A with bare title "codex": MUST skip unrelated pane -> ambiguous!
+                hit, err = rp_mod._resolve_remote_session(
+                    {"cwd_hint": "", "title": "codex"},
+                    home,
+                    proc_root,
+                    {"HOME": str(home)},
+                )
+                self.assertIsNone(hit)
+                self.assertEqual(err, "ambiguous")
+
+                # Plain SSH window mentioning "my_app": skips unrelated pane and cleanly resolves Codex A!
+                hit_a, err_a = rp_mod._resolve_remote_session(
+                    {"cwd_hint": "", "title": "codex · my_app"},
+                    home,
+                    proc_root,
+                    {"HOME": str(home)},
+                )
+                self.assertEqual(err_a, "")
+                self.assertIsNotNone(hit_a)
+                assert hit_a is not None
+                self.assertEqual(hit_a["session_id"], sid_a)
+
+    def test_r3_06_agy_overlapping_basename_16k_rows_and_independent_subbudget_preserves_cold_claude(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td) / "home"
+            repo = Path(td) / "work" / "app"
+            repo.mkdir(parents=True)
+            now = time.time()
+
+            cl_sid = "12121212-3434-4565-8787-909090909090"
+            _write_claude_jsonl(
+                home, str(repo), cl_sid, _make_rich_turns("ColdClaudeSurvivor", pairs=2, pad_chars=600), mtime=now - 30
+            )
+
+            agy_dir = home / ".gemini" / "antigravity-cli"
+            agy_dir.mkdir(parents=True)
+            db_path = agy_dir / "conversation_summaries.db"
+            conn = sqlite3.connect(str(db_path))
+            conn.execute(
+                "CREATE TABLE conversation_summaries "
+                "(conversation_id TEXT, workspace_uris TEXT, parent_conversation_id TEXT, nesting_depth INTEGER, source TEXT, agent_name TEXT)"
+            )
+            # Part A: 16,000 overlapping-prefix rows `/other/app-server` -> SQL JSON boundary rejects all -> complete!
+            conn.executemany(
+                "INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?)",
+                [
+                    (f"prefix-{i:05d}", json.dumps(["file:///other/app-server"]), "", 0, "CORTEX_TRAJECTORY_SOURCE_CLI", "")
+                    for i in range(16000)
+                ],
+            )
+            conn.commit()
+            res_a = rp_mod.discover_cli_prior_sessions_with_status(
+                str(repo), home=home, max_scan_sec=0.20, file_cache=None
+            )
+            self.assertEqual(res_a.status, "complete")
+            self.assertEqual([c["session_id"] for c in res_a.candidates], [cl_sid])
+
+            # Part B: Even when AGY hits its own bounded sub-budget timeout (16,000 exact-basename collisions
+            # `/other_i/app` with tight clock), cold-cached Claude (file_cache=None!) STILL gets deep-read!
+            conn.execute("DELETE FROM conversation_summaries")
+            conn.executemany(
+                "INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?)",
+                [
+                    (f"exactbase-{i:05d}", json.dumps([f"file:///other_{i}/app"]), "", 0, "CORTEX_TRAJECTORY_SOURCE_CLI", "")
+                    for i in range(16000)
+                ],
+            )
+            conn.commit()
+            conn.close()
+
+            # Real wall clock with 0.02s total (agy_budget gets 0.008s, outer keeps 0.012s for cold Claude deep read!)
+            res_b = rp_mod.discover_cli_prior_sessions_with_status(
+                str(repo), home=home, max_scan_sec=0.05, file_cache=None
+            )
+            self.assertEqual([c["session_id"] for c in res_b.candidates], [cl_sid])
+
+    def test_r3_07_agy_symlink_alias_db_workspace_recovered_via_id_check(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td) / "home"
+            real_repo = Path(td) / "audit" / "repo" / "main"
+            real_repo.mkdir(parents=True)
+            alias_dir = Path(td) / "audit" / "aliases"
+            alias_dir.mkdir(parents=True)
+            alias_path = alias_dir / "prod"
+            os.symlink(str(real_repo), alias_path)
+            now = time.time()
+
+            # Write AGY transcript WITHOUT any in-transcript cwd line!
+            cid = "5555aaaa-2222-4333-8444-999999999999"
+            logs_dir = home / ".gemini" / "antigravity-cli" / "brain" / cid / ".system_generated" / "logs"
+            logs_dir.mkdir(parents=True)
+            tp = logs_dir / "transcript_full.jsonl"
+            lines = []
+            for role, text in _make_rich_turns("SymlinkAliasAgyRoot", pairs=2, pad_chars=500):
+                if role == "user":
+                    lines.append(json.dumps({"source": "USER_EXPLICIT", "type": "USER_INPUT", "content": text}))
+                else:
+                    lines.append(json.dumps({"source": "MODEL", "type": "PLANNER_RESPONSE", "content": text}))
+            tp.write_text("\n".join(lines) + "\n", encoding="utf-8")
+            os.utime(tp, (now - 20, now - 20))
+
+            # DB stores the symlink alias URI (`prod`, different basename from `main`!)
+            db_path = home / ".gemini" / "antigravity-cli" / "conversation_summaries.db"
+            conn = sqlite3.connect(str(db_path))
+            conn.execute(
+                "CREATE TABLE conversation_summaries "
+                "(conversation_id TEXT, workspace_uris TEXT, parent_conversation_id TEXT, nesting_depth INTEGER, source TEXT, agent_name TEXT)"
+            )
+            conn.execute(
+                "INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?)",
+                (cid, json.dumps([f"file://{alias_path}"]), "", 0, "CORTEX_TRAJECTORY_SOURCE_CLI", ""),
+            )
+            conn.commit()
+            conn.close()
+
+            res = rp_mod.discover_cli_prior_sessions_with_status(str(real_repo), home=home)
+            self.assertEqual(res.status, "complete")
+            self.assertEqual([c["session_id"] for c in res.candidates], [cid])
+
+    def test_r3_08_attached_nonempty_prior_freezes_across_turn_4_and_records_pending_handoff(self) -> None:
+        from agent_voice_input import session_ctx as sc
+
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td) / "home"
+            repo = Path(td) / "proj"
+            repo.mkdir(parents=True)
+            now = time.time()
+
+            prior_sid = "11111111-2222-4333-8444-555555555555"
+            cur_sid = "22222222-2222-4333-8444-666666666666"
+            _write_claude_jsonl(
+                home, str(repo), prior_sid, _make_rich_turns("FrozenAcrossTurnFour", pairs=2, pad_chars=500), mtime=now - 100
+            )
+            cur_path = _write_claude_jsonl(home, str(repo), cur_sid, [("user", "turn 1")], mtime=now - 2)
+            healthy_cands = rp_mod.discover_cli_prior_sessions_with_status(str(repo), home=home).candidates
+
+            # 1) Remote: scan_incomplete attaches non-empty prior -> frozen (checked=True); growing to 4 short turns MUST NOT retire!
+            mgr = SessionTracker(home_dir=home, proc_root=Path(td) / "no_proc")
+            hcfg = sc.RemoteHostConfig(name="devbox", ssh_target="devbox")
+            resp1 = {
+                "ok": True,
+                "v": 2,
+                "cli": "claude",
+                "session_id": cur_sid,
+                "cwd": str(repo),
+                "etag": "e1",
+                "turns": [("user", "t1")],
+                "prior_turns": [("user", "FrozenAcrossTurnFour context body")],
+                "prior_hotwords": ["FrozenAcrossTurnFour"],
+                "prior_scan_status": "scan_incomplete",
+            }
+            st1 = mgr._apply_remote_probe_response(hcfg, resp1, req_max_chars=200_000, cold_start_fallback="auto")
+            assert st1 is not None
+            self.assertIn("FrozenAcrossTurnFour", st1.cold_start_prior_chunk)
+            self.assertTrue(st1.cold_start_prior_checked)
+            self.assertFalse(st1.cold_start_prior_retired)
+
+            resp2 = {
+                **resp1,
+                "etag": "e2",
+                "turns": [("user", "t1"), ("assistant", "a1"), ("user", "t2"), ("assistant", "a2")],
+                "prior_turns": [],
+                "prior_scan_status": "complete",
+            }
+            st2 = mgr._apply_remote_probe_response(hcfg, resp2, req_max_chars=200_000, cold_start_fallback="auto")
+            assert st2 is not None
+            self.assertFalse(st2.cold_start_prior_retired)
+            self.assertIn("FrozenAcrossTurnFour", st2.cold_start_prior_chunk)
+
+            # 2) Local 0th turn under scan_incomplete: records pending handoff so utterance #1 adopts byte-exact chunk!
+            ev0 = sc.RouteEvidence(
+                zero_turn_cli="claude",
+                zero_turn_pid=404,
+                zero_turn_proc_start=now - 10,
+                focus_id="tty:/dev/ttys012",
+            )
+            with patch.object(
+                rp_mod,
+                "discover_cli_prior_sessions_with_status",
+                return_value=rp_mod.PriorDiscovery(candidates=list(healthy_cands), status="scan_incomplete"),
+            ):
+                chunk0, _ = mgr.resolve_zero_turn_prior(str(repo), route_evidence=ev0)
+            self.assertIn("FrozenAcrossTurnFour", chunk0)
+            canon = mgr._canonical_prior_cwd(str(repo), is_remote=False)
+            self.assertIn(("tty:/dev/ttys012", 404, canon), mgr._pending_priors)
+
+            # Utterance #1 adopts exact chunk0, then grows to 4 turns -> stays frozen, NOT retired!
+            mgr._commit_route_evidence(sc.RouteEvidence(focus_id="tty:/dev/ttys012", matched_pid=404))
+            match_cur = sc.SessionMatch(
+                cli="claude", session_id=cur_sid, jsonl_path=str(cur_path), cwd=str(repo), matched_by="tty_ps"
+            )
+            mgr._sync_resolved_match(match_cur, include_git_info=False)
+            local_st = mgr._states[match_cur.session_key]
+            self.assertEqual(local_st.cold_start_prior_chunk, chunk0)
+            self.assertTrue(local_st.cold_start_prior_checked)
+            self.assertFalse(local_st.cold_start_prior_retired)
+
+    def test_r3_09_single_hop_empty_header_line_preserved(self) -> None:
+        from agent_voice_input import asr_providers as ap_mod
+
+        sent_sk = "skills (spelling reference only): voice-eval, manage-hotwords"
+        sent_tv = "Additional context terms (read-only): Alpha, Beta"
+        self.assertEqual(
+            ap_mod._normalize_single_hop_text(
+                "开头\nskills (spelling reference only):\n结尾",
+                sent_skills_line=sent_sk,
+            ),
+            "开头\nskills (spelling reference only):\n结尾",
+        )
+        self.assertEqual(
+            ap_mod._normalize_single_hop_text(
+                "开头\nAdditional context terms (read-only):\n结尾",
+                sent_tail_vocab=sent_tv,
+            ),
+            "开头\nAdditional context terms (read-only):\n结尾",
+        )
+
+    def test_r3_10_prior_half_window_slicing_strips_lenticular_before_tag_escape(self) -> None:
+        from agent_voice_input import refiner as ref_mod
+
+        max_chars = 5000
+        half_cap = max_chars // 2  # 2500
+        body_cap = rp_mod.prior_chunk_body_budget(max_chars)
+        # Construct long turn ending with `<task_reminder【】>` which expands from 17 -> 18 chars
+        # after stripping `【】` and neutralizing `<task_reminder>` to `&lt;task_reminder>`.
+        long_turn = ("X" * (body_cap + 200)) + "<task_reminder【】>"
+        body = rp_mod.format_prior_turns_body([("user", long_turn)], max_chars=body_cap)
+        self.assertTrue(body)
+        rendered = ref_mod.format_prior_session_reference_chunk(body)
+        self.assertLessEqual(len(rendered), half_cap)
+        self.assertIn("&lt;task_reminder>", rendered)
 
 
 if __name__ == "__main__":
