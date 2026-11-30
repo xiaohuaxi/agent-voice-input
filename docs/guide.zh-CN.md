@@ -64,7 +64,7 @@
   - **运行 `init` 之前**：`mkdir -p ~/.agent-voice-input && ln -s ~/.dotfiles/avi-hotwords ~/.agent-voice-input/hotwords`
   - **已运行过 `init`**：先把本地 `personal.txt` 备份/合并进 `~/.dotfiles/avi-hotwords/`，删除本地 `~/.agent-voice-input/hotwords` 目录后再 `ln -s ~/.dotfiles/avi-hotwords ~/.agent-voice-input/hotwords`（若本地仍是真实目录就直接 `ln -sfn` 会生成嵌套软链）。
 - **置顶（`!`）与可选空耳（`<-`）**：核心词加 `!` 置顶（如 `!Antigravity` 或 `agent-voice-input hotwords add Antigravity --pin`）；顽固误听写 `规范词 <- 误识1, 误识2` 或 `agent-voice-input hotwords add Harness --alias 哈尼斯,哈尼思`（单条最多 5 个误识、拒单字、双字提醒、多词共享的歧义别名自动隐藏且保留两侧规范词）。一阶段 ASR 仅收规范词，二阶段/单跳用空耳纠偏。
-- **永久拒收表（`suppress.txt`）与 `# keep` 保留注释**：可在同目录维护 `~/.agent-voice-input/hotwords/suppress.txt` 记录永久拒收的整词（如 `CommonWord`）或定向危险空耳（如 `Claude Code <- 克的, 考的`），随 `hotwords/` 软链跨机同步；运行期完全不读，`agent-voice-input hotwords check` 仅以非阻断的 `[SUPPRESS WARN]` 提示冲突。对低频但需长期保留的人名/专名，可在 `personal.txt` 行内追加 `# keep` 注释（如 `张明 # keep 家人`），在定期沉睡词清理中自动豁免。
+- **永久拒收表（`suppress.txt`）与 `# keep` 保留注释**：可在同目录维护 `~/.agent-voice-input/hotwords/suppress.txt` 记录永久拒收的整词（如 `CommonWord`）或定向危险空耳（如 `Claude Code <- 克的, 考的`），随 `hotwords/` 软链跨机同步；运行期完全不读，`agent-voice-input hotwords check` 仅以非阻断的 `[SUPPRESS WARN]` 提示冲突。对低频但需长期保留的人名/专名，可在 `personal.txt` 行内追加 `# keep` 注释（如 `张明 # keep 家人`），供定期沉睡词复盘识别并自动豁免。
 - **双阶段配额预算**：
   - **一阶段 ASR**：按权重分层（`! 置顶` > `带空耳` > `普通词`，层内保留文件行序）。`general` 模式 100% 归个人词；`agent` 模式为仓库/会话动态词保底至少 30% 并自动回流空位（阿里百炼 **150 词 / 1,800 字**、豆包 **50 词 / 1,000 字**、OpenAI `keywords[]` **50 词**、OpenRouter `keyterms` **50 词**、Whisper **35 词 / 353 字**；`deepseek-asr` 由二阶段兜底）。
   - **二阶段 / 单跳块 0（`<vocabulary_hints>`）**：同样按优先级分层（`!` 置顶 → 有效 `<-` 别名 → 普通词，各层内保持文件行序）选取前 **350 条 / 3,000 字**（双模式统一生效）。随时用 `agent-voice-input hotwords list [--json]` 查看用量与告警。

@@ -23,7 +23,7 @@ from agent_voice_input.hotwords import (
     SUPPRESS_MAX_RULES,
     HotwordsConcurrentEditError,
     SuppressConflict,
-    SuppressEntry,
+    _fsync_dir,
     check_hotwords_file,
     clear_hotwords_cache,
     find_suppress_conflicts,
@@ -72,29 +72,32 @@ class TestResolveSuppressPath(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             p_file = root / "custom" / "personal.txt"
-            self.assertEqual(resolve_suppress_hotwords_path(p_file), root / "custom" / "suppress.txt")
             self.assertEqual(
-                resolve_suppress_hotwords_path(str(p_file)),
+                resolve_suppress_hotwords_path(hotwords_path=p_file),
+                root / "custom" / "suppress.txt",
+            )
+            self.assertEqual(
+                resolve_suppress_hotwords_path(hotwords_path=str(p_file)),
                 root / "custom" / "suppress.txt",
             )
             env = {"HOME": str(root / "home")}
             self.assertEqual(
-                resolve_suppress_hotwords_path("~/dir/personal.txt", env=env),
+                resolve_suppress_hotwords_path(env, hotwords_path="~/dir/personal.txt"),
                 root / "home" / "dir" / "suppress.txt",
             )
             self.assertEqual(
-                resolve_suppress_hotwords_path("   ", env=env),
+                resolve_suppress_hotwords_path(env, hotwords_path="   "),
                 root / "home" / ".agent-voice-input" / "hotwords" / "suppress.txt",
             )
             self.assertEqual(
-                resolve_suppress_hotwords_path(env=env),
+                resolve_suppress_hotwords_path(env),
                 root / "home" / ".agent-voice-input" / "hotwords" / "suppress.txt",
             )
             self.assertEqual(
                 resolve_suppress_hotwords_path(home_dir=root / "explicit"),
                 root / "explicit" / ".agent-voice-input" / "hotwords" / "suppress.txt",
             )
-            self.assertIsNone(resolve_suppress_hotwords_path(env={}))
+            self.assertIsNone(resolve_suppress_hotwords_path({}))
 
 
 class TestSuppressParser(unittest.TestCase):
@@ -137,14 +140,6 @@ class TestSuppressParser(unittest.TestCase):
         self.assertTrue(sup.is_alias_suppressed("!BangAlias", "邦误"))
         self.assertEqual(sup.suppressed_aliases_for("   "), ())
 
-        # format_line coverage for SuppressEntry
-        self.assertEqual(SuppressEntry("CommonWord").format_line(), "CommonWord")
-        self.assertEqual(SuppressEntry("!BangTerm").format_line(), r"\!BangTerm")
-        self.assertEqual(
-            SuppressEntry("Claude Code", whole_term=False, aliases=("克的", "考的")).format_line(),
-            "Claude Code <- 克的, 考的",
-        )
-
     def test_arrow_lines_never_degrade_to_whole_term_suppression(self) -> None:
         text = (
             "EmptyArrow <-\n"
@@ -156,6 +151,9 @@ class TestSuppressParser(unittest.TestCase):
             "PinForbidden\n"
             "!PinnedTerm\n"
             "!PinnedArrow <- 误听\n"
+            "\u3000!FullWidthPin\n"
+            "\u3000\\!FullWidthEscaped\n"
+            "\t!TabCtrlPin\n"
             "[legacy_section]\n"
             "UnicodeSep\u2028Broken\n"
             "<<<<<<< HEAD\n"
@@ -172,23 +170,40 @@ class TestSuppressParser(unittest.TestCase):
             self.assertEqual(sup.suppressed_aliases_for(term), ())
         self.assertFalse(sup.is_whole_suppressed("PinnedTerm"))
         self.assertFalse(sup.is_whole_suppressed("PinnedArrow"))
+        self.assertFalse(sup.is_whole_suppressed("!FullWidthPin"))
+        self.assertFalse(sup.is_whole_suppressed("FullWidthPin"))
+        self.assertFalse(sup.is_whole_suppressed("!TabCtrlPin"))
+        self.assertTrue(sup.is_whole_suppressed("!FullWidthEscaped"))
         self.assertFalse(sup.is_whole_suppressed("InConflict"))
         self.assertTrue(sup.is_whole_suppressed("PinForbidden"))
         self.assertTrue(sup.is_whole_suppressed("GoodTerm"))
-        self.assertEqual(sup.conflict_lines, (12,))
-        # 6 malformed arrow lines + 2 pin-prefix lines + 1 section header + 1 unicode sep = 10 invalid lines
-        self.assertEqual(len(sup.invalid_lines), 10)
+        self.assertEqual(sup.conflict_lines, (15,))
+        # 6 malformed arrow + 3 pin-prefix (incl. full-width space) + 1 tab ctrl + 1 section + 1 unicode sep = 12
+        self.assertEqual(len(sup.invalid_lines), 12)
         warns = sup.diagnostic_warnings()
         self.assertTrue(any("missing mishearing alias after '<-'" in w for w in warns))
         self.assertTrue(any("pin prefix '!'" in w for w in warns))
+        self.assertTrue(any("control characters" in w for w in warns))
         self.assertTrue(any("unresolved git conflict block" in w for w in warns))
         self.assertTrue(any("Unicode line separator" in w for w in warns))
 
-    def test_rule_limit_2000_counts_whole_and_expanded_aliases(self) -> None:
-        # 1500 whole terms + 600 targeted alias rules = 2100 total rules (100 overflow)
+    def test_rule_limit_2000_exact_boundary_and_overflow(self) -> None:
+        # Exact 2000 rules -> zero overflow warning
+        exact_lines = [f"Exact{i:04d}" for i in range(SUPPRESS_MAX_RULES)]
+        sup_exact = parse_suppress_text("\n".join(exact_lines) + "\n")
+        self.assertFalse(sup_exact.entry_limit_exceeded)
+        self.assertEqual(sup_exact.total_rules, SUPPRESS_MAX_RULES)
+        self.assertEqual(sup_exact.warnings_count, 0)
+
+        # 2001 rules -> triggers overflow warning
+        sup_2001 = parse_suppress_text("\n".join([*exact_lines, "ExactOverflow"]) + "\n")
+        self.assertTrue(sup_2001.entry_limit_exceeded)
+        self.assertEqual(sup_2001.total_rules, SUPPRESS_MAX_RULES + 1)
+        self.assertFalse(sup_2001.is_whole_suppressed("ExactOverflow"))
+
+        # Mixed whole + expanded aliases overflow (1500 whole + 600 aliases + 1 tail whole = 2101)
         lines = [f"Whole{i:04d}" for i in range(1500)]
         lines.extend(f"Target{i // 3:03d} <- 误听{i:04d}" for i in range(600))
-        # Also include an extra whole term after overflow to hit overflow_whole_keys branch
         lines.append("WholeOverflowTail")
         sup = parse_suppress_text("\n".join(lines) + "\n")
         self.assertTrue(sup.entry_limit_exceeded)
@@ -380,6 +395,13 @@ class TestAtomicReplaceIfUnchanged(unittest.TestCase):
             with self.assertRaises(ConfigError):
                 replace_hotwords_file_if_unchanged(p_path, p_path.read_bytes(), "x" * 20, max_bytes=10, env=env)
 
+            # 6b. Oversized existing file on disk rejected with ConfigError (never matched on truncated prefix)
+            big_existing = hw_dir / "oversized_existing.txt"
+            big_existing.write_bytes(b"A" * 25)
+            with self.assertRaises(ConfigError):
+                replace_hotwords_file_if_unchanged(big_existing, b"A" * 11, "small\n", max_bytes=10, env=env)
+            self.assertEqual(big_existing.read_bytes(), b"A" * 25)
+
             # 7. Symlink target refused
             ext = root / "ext.txt"
             ext.write_text("ext\n", encoding="utf-8")
@@ -400,6 +422,29 @@ class TestAtomicReplaceIfUnchanged(unittest.TestCase):
                     replace_hotwords_file_if_unchanged(p_path, before, "Replaced\n", env=env)
             self.assertEqual(p_path.read_bytes(), before)
             self.assertEqual(list(hw_dir.glob("*.tmp")), [])
+
+            # 10. _fsync_dir ignores unsupported errnos (EINVAL) and surfaces EIO; cache is evicted before _fsync_dir
+            with mock.patch("os.open", side_effect=OSError(errno.EINVAL, "invalid")):
+                _fsync_dir(hw_dir)
+            with mock.patch("os.open", side_effect=OSError(errno.EIO, "io error")):
+                with self.assertRaises(OSError):
+                    _fsync_dir(hw_dir)
+            with mock.patch("os.fsync", side_effect=OSError(errno.EINVAL, "not supported")):
+                _fsync_dir(hw_dir)
+            with mock.patch("os.fsync", side_effect=OSError(errno.EIO, "disk error")):
+                with self.assertRaises(OSError):
+                    _fsync_dir(hw_dir)
+
+            # Prime cache, then fail _fsync_dir with EIO -> cache must already be invalidated after os.replace
+            load_hotwords_table(p_path, env=env, use_cache=True)
+            with mock.patch(
+                "agent_voice_input.hotwords._fsync_dir",
+                side_effect=OSError(errno.EIO, "dir sync fail"),
+            ):
+                with self.assertRaises(OSError):
+                    replace_hotwords_file_if_unchanged(p_path, before, "FreshAfterDirSyncFail\n", env=env)
+            t_after_eio = load_hotwords_table(p_path, env=env, use_cache=True)
+            self.assertEqual(t_after_eio.terms, ("FreshAfterDirSyncFail",))
 
 
 class TestCliHotwordsCheckAndRuntimeIsolation(unittest.TestCase):
@@ -650,6 +695,63 @@ class TestValidateHotwordsScriptStage1(unittest.TestCase):
             res_bm = mod.validate_candidate(candidate, baseline=root / "missing_base.txt")
             self.assertFalse(res_bm["ok"])
             self.assertIn("baseline:", res_bm["error"])
+
+    def test_baseline_diff_agent_builtin_eviction_stage2_kept_aliases_and_pinned_alias_edit(self) -> None:
+        mod = _load_validate_script_module()
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+
+            # A. Agent mode full ra.kept diff catches builtin terms evicted by additional personal terms
+            base_small = root / "base_small.txt"
+            cand_bigger = root / "cand_bigger.txt"
+            base_small.write_text("AlphaOne\n", encoding="utf-8")
+            cand_bigger.write_text("\n".join(f"Personal{i:02d}" for i in range(1, 32)) + "\n", encoding="utf-8")
+            res_evict = mod.validate_candidate(cand_bigger, baseline=base_small)
+            self.assertTrue(res_evict["ok"])
+            doubao_agent = next(
+                r for r in res_evict["baseline_diff"]["stage1"] if r["provider"] == "doubao"
+            )["agent_20dyn"]
+            # In agent mode (50 cap: 15 dynamic + 35 remaining), adding 30 personal terms evicts builtin backfill terms
+            self.assertTrue(doubao_agent["newly_dropped"])
+            self.assertTrue(
+                any(w != "AlphaOne" for w in doubao_agent["newly_dropped"]),
+                f"expected evicted builtin terms in agent newly_dropped, got {doubao_agent['newly_dropped']}",
+            )
+
+            # B. Stage 2 aliases_delta uses kept s2 entries (overflow alias does not inflate s2 delta),
+            #    and editing a pinned entry's alias or casing marks pinned.changed=True
+            base_s2 = root / "base_s2.txt"
+            cand_s2 = root / "cand_s2.txt"
+            # 350 pinned entries fill Stage 2 item cap (350/350), so trailing aliased entry is dropped from s2_kept
+            base_s2_lines = ["!PinAlpha <- 旧别名"] + [f"!P{i:03d}" for i in range(1, 350)] + ["TailTerm"]
+            cand_s2_lines = (
+                ["!PinAlpha <- 新别名"] + [f"!P{i:03d}" for i in range(1, 350)] + ["TailTerm <- 溢出别名"]
+            )
+            base_s2.write_text("\n".join(base_s2_lines) + "\n", encoding="utf-8")
+            cand_s2.write_text("\n".join(cand_s2_lines) + "\n", encoding="utf-8")
+            res_s2 = mod.validate_candidate(cand_s2, baseline=base_s2)
+            self.assertTrue(res_s2["ok"])
+            bdiff_s2 = res_s2["baseline_diff"]
+            self.assertEqual(bdiff_s2["total_aliases_delta"], 1)
+            self.assertEqual(bdiff_s2["stage2"]["aliases_delta"], 0)
+            self.assertTrue(bdiff_s2["pinned"]["changed"])
+            self.assertEqual(bdiff_s2["pinned"]["added"], [])
+            self.assertEqual(bdiff_s2["pinned"]["removed"], [])
+            self.assertFalse(bdiff_s2["pinned"]["reordered"])
+            self.assertEqual(bdiff_s2["pinned"]["modified"], ["PinAlpha"])
+
+            # C. Human output surfaces pinned_kept_delta and newly_pinned_dropped when Whisper drops newly pinned terms
+            base_pin = root / "base_pin.txt"
+            cand_pin = root / "cand_pin.txt"
+            base_pin.write_text("\n".join(f"!P{i:02d}" for i in range(1, 35)) + "\n", encoding="utf-8")
+            cand_pin.write_text("\n".join(f"!P{i:02d}" for i in range(1, 38)) + "\n", encoding="utf-8")
+            buf = io.StringIO()
+            with mock.patch("sys.stdout", buf):
+                rc = mod.main([str(cand_pin), "--baseline", str(base_pin)])
+            self.assertEqual(rc, 0)
+            out = buf.getvalue()
+            self.assertIn("pin=+1", out)
+            self.assertIn("pin_drop=", out)
 
 
 if __name__ == "__main__":

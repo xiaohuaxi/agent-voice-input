@@ -114,7 +114,7 @@ agent-voice-input status [--history N] [--json]               # Health, active p
 agent-voice-input doctor [--ping] [--remote] [--json]         # Audio, shim, credentials, hooks & live ping
 agent-voice-input diagnose [--last N] [--json]                # Latency p50, cache hits & redacted log tail
 agent-voice-input retry --list                                # List stashed clips (safe recover: retry 1 --dry-run)
-agent-voice-input hotwords list|add|remove|path               # Manage personal.txt (!pin & <- aliases)
+agent-voice-input hotwords list|check|add|remove|path         # Manage personal.txt (!pin & <- aliases)
 agent-voice-input once --duration 4 --dry-run                 # Test capture & refinement without pasting
 agent-voice-input integrate [--status] [--dry-run] [--json]   # Optional multi-window CLI hooks
 agent-voice-input key-test                                    # Inspect raw key scancodes / modifiers

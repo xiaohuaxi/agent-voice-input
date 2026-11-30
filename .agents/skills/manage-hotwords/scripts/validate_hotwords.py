@@ -348,6 +348,7 @@ def _compute_projections(
             "general_used_chars": rg.used_chars,
             "general_pinned_kept_count": g_pinned_kept_count,
             "general_pinned_dropped": g_pinned_dropped,
+            "agent_kept": list(ra.kept),
             "agent_personal_kept": list(personal_kept_a),
             "agent_used_chars": ra.used_chars,
             "agent_pinned_kept_count": a_pinned_kept_count,
@@ -356,6 +357,7 @@ def _compute_projections(
 
     ordered_s2 = hw.order_stage2_entries(table.entries)
     s2_kept, s2_dropped, s2_used_chars = hw.budget_stage2_hotwords(ordered_s2)
+    s2_kept_pinned = [e for e in s2_kept if e.pinned]
     return {
         "tiers": {
             "pinned": len(pinned_entries),
@@ -380,7 +382,9 @@ def _compute_projections(
             "kept_terms": [e.term for e in s2_kept],
             "dropped_terms": [e.term for e in s2_dropped],
             "used_chars": s2_used_chars,
-            "total_aliases": total_aliases,
+            "kept_aliases": sum(len(e.aliases) for e in s2_kept),
+            "kept_pinned_terms": [e.term for e in s2_kept_pinned],
+            "kept_pinned_rendered": [e.format_line() for e in s2_kept_pinned],
         },
     }
 
@@ -392,21 +396,29 @@ def _compute_baseline_diff(
     cand_table: Any,
     cand_proj: dict[str, Any],
 ) -> dict[str, Any]:
-    old_pins = base_proj["pinned_terms"]
-    new_pins = cand_proj["pinned_terms"]
-    pinned_added, pinned_removed = _ordered_ci_diff(old_pins, new_pins)
-    old_pin_lows = {w.lower() for w in old_pins}
-    new_pin_lows = {w.lower() for w in new_pins}
-    common_old = [w.lower() for w in old_pins if w.lower() in new_pin_lows]
-    common_new = [w.lower() for w in new_pins if w.lower() in old_pin_lows]
+    old_s2_pins = base_proj["stage2_full"]["kept_pinned_terms"]
+    new_s2_pins = cand_proj["stage2_full"]["kept_pinned_terms"]
+    old_s2_pin_rendered = base_proj["stage2_full"]["kept_pinned_rendered"]
+    new_s2_pin_rendered = cand_proj["stage2_full"]["kept_pinned_rendered"]
+    pinned_added, pinned_removed = _ordered_ci_diff(old_s2_pins, new_s2_pins)
+    old_pin_lows = {w.lower() for w in old_s2_pins}
+    new_pin_lows = {w.lower() for w in new_s2_pins}
+    common_old = [w.lower() for w in old_s2_pins if w.lower() in new_pin_lows]
+    common_new = [w.lower() for w in new_s2_pins if w.lower() in old_pin_lows]
     pinned_reordered = common_old != common_new
-    pinned_changed = bool(pinned_added or pinned_removed or pinned_reordered)
+    old_render_by_low = {t.lower(): r for t, r in zip(old_s2_pins, old_s2_pin_rendered)}
+    pinned_modified = [
+        t
+        for t, r in zip(new_s2_pins, new_s2_pin_rendered)
+        if t.lower() in old_render_by_low and old_render_by_low[t.lower()] != r
+    ]
+    pinned_changed = old_s2_pin_rendered != new_s2_pin_rendered
 
     stage1_diffs: list[dict[str, Any]] = []
     for old_row, new_row in zip(base_proj["stage1_full"], cand_proj["stage1_full"]):
         g_in, g_out = _ordered_ci_diff(old_row["general_kept"], new_row["general_kept"])
         g_pin_in, _ = _ordered_ci_diff(old_row["general_pinned_dropped"], new_row["general_pinned_dropped"])
-        a_in, a_out = _ordered_ci_diff(old_row["agent_personal_kept"], new_row["agent_personal_kept"])
+        a_in, a_out = _ordered_ci_diff(old_row["agent_kept"], new_row["agent_kept"])
         a_pin_in, _ = _ordered_ci_diff(old_row["agent_pinned_dropped"], new_row["agent_pinned_dropped"])
         stage1_diffs.append({
             "provider": new_row["provider"],
@@ -423,6 +435,7 @@ def _compute_baseline_diff(
                 "newly_pinned_dropped": g_pin_in,
             },
             "agent_20dyn": {
+                "kept_delta": len(new_row["agent_kept"]) - len(old_row["agent_kept"]),
                 "personal_kept_delta": (
                     len(new_row["agent_personal_kept"]) - len(old_row["agent_personal_kept"])
                 ),
@@ -440,17 +453,21 @@ def _compute_baseline_diff(
     s2_in, s2_out = _ordered_ci_diff(
         base_proj["stage2_full"]["kept_terms"], cand_proj["stage2_full"]["kept_terms"]
     )
-    aliases_delta = (
-        cand_proj["stage2_full"]["total_aliases"] - base_proj["stage2_full"]["total_aliases"]
+    total_aliases_delta = (
+        cand_proj["tiers"]["total_aliases"] - base_proj["tiers"]["total_aliases"]
+    )
+    s2_aliases_delta = (
+        cand_proj["stage2_full"]["kept_aliases"] - base_proj["stage2_full"]["kept_aliases"]
     )
     return {
         "baseline_path": str(baseline_path),
         "entries_delta": len(cand_table.entries) - len(base_table.entries),
-        "total_aliases_delta": aliases_delta,
+        "total_aliases_delta": total_aliases_delta,
         "pinned": {
             "changed": pinned_changed,
             "added": pinned_added,
             "removed": pinned_removed,
+            "modified": pinned_modified,
             "reordered": pinned_reordered,
         },
         "stage1": stage1_diffs,
@@ -462,12 +479,13 @@ def _compute_baseline_diff(
             "used_chars_delta": (
                 cand_proj["stage2_full"]["used_chars"] - base_proj["stage2_full"]["used_chars"]
             ),
-            "aliases_delta": aliases_delta,
+            "aliases_delta": s2_aliases_delta,
             "newly_kept": s2_in,
             "newly_dropped": s2_out,
             "pinned_changed": pinned_changed,
             "pinned_added": pinned_added,
             "pinned_removed": pinned_removed,
+            "pinned_modified": pinned_modified,
             "pinned_reordered": pinned_reordered,
         },
     }
@@ -650,7 +668,8 @@ def _print_human(res: dict[str, Any]) -> None:
         if pinfo["changed"]:
             print(
                 f"    [PINNED CHANGED — invalidates Stage 2 Block 0 prefix cache] "
-                f"added={pinfo['added']}, removed={pinfo['removed']}, reordered={pinfo['reordered']}"
+                f"added={pinfo['added']}, removed={pinfo['removed']}, "
+                f"modified={pinfo['modified']}, reordered={pinfo['reordered']}"
             )
         for row in bdiff["stage1"]:
             gd = row["general"]
@@ -662,12 +681,26 @@ def _print_human(res: dict[str, Any]) -> None:
                 or ad["newly_dropped"]
                 or gd["used_chars_delta"]
                 or ad["used_chars_delta"]
+                or gd["pinned_kept_delta"]
+                or gd["newly_pinned_dropped"]
+                or ad["pinned_kept_delta"]
+                or ad["newly_pinned_dropped"]
             ):
+                g_pin_s = ""
+                if gd["pinned_kept_delta"]:
+                    g_pin_s += f", pin={_fmt_signed(gd['pinned_kept_delta'])}"
+                if gd["newly_pinned_dropped"]:
+                    g_pin_s += f", pin_drop={_fmt_terms_preview(gd['newly_pinned_dropped'])}"
+                a_pin_s = ""
+                if ad["pinned_kept_delta"]:
+                    a_pin_s += f", pin={_fmt_signed(ad['pinned_kept_delta'])}"
+                if ad["newly_pinned_dropped"]:
+                    a_pin_s += f", pin_drop={_fmt_terms_preview(ad['newly_pinned_dropped'])}"
                 print(
                     f"    - {row['provider']}: "
-                    f"general({_fmt_signed(gd['kept_delta'])}t/{_fmt_signed(gd['used_chars_delta'])}c, "
+                    f"general({_fmt_signed(gd['kept_delta'])}t/{_fmt_signed(gd['used_chars_delta'])}c{g_pin_s}, "
                     f"+{_fmt_terms_preview(gd['newly_kept'])}, -{_fmt_terms_preview(gd['newly_dropped'])}); "
-                    f"agent+20dyn({_fmt_signed(ad['personal_kept_delta'])}p/{_fmt_signed(ad['used_chars_delta'])}c, "
+                    f"agent+20dyn({_fmt_signed(ad['personal_kept_delta'])}p/{_fmt_signed(ad['used_chars_delta'])}c{a_pin_s}, "
                     f"+{_fmt_terms_preview(ad['newly_kept'])}, -{_fmt_terms_preview(ad['newly_dropped'])})"
                 )
         s2d = bdiff["stage2"]
