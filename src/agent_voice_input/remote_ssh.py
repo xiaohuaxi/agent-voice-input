@@ -876,6 +876,23 @@ def _validate_probe_response_schema(data: dict[str, Any]) -> dict[str, Any]:
                 out_l.append(x.strip())
         return out_l
 
+    def _clean_skill_names() -> list[str]:
+        raw = data.get("skill_names") or []
+        if not isinstance(raw, list):
+            return []
+        out_s: list[str] = []
+        seen_low: set[str] = set()
+        for x in raw:
+            if len(out_s) >= _remote_probe.S1_MAX_SKILLS:
+                break
+            if not isinstance(x, str):
+                continue
+            s = x.strip()
+            if s and _remote_probe._SKILL_NAME_RE.match(s) and (low := s.lower()) not in seen_low:
+                seen_low.add(low)
+                out_s.append(s)
+        return out_s
+
     evicted_raw = data.get("evicted_chunks", 0)
     comp_raw = data.get("compaction_count", 0)
     raw_v = data.get("v")
@@ -904,6 +921,7 @@ def _validate_probe_response_schema(data: dict[str, Any]) -> dict[str, Any]:
         "git_hotwords": _clean_str_list("git_hotwords", 48),
         "repo_files": _clean_str_list("repo_files", 32),
         "shallow_files": _clean_str_list("shallow_files", 32),
+        "skill_names": _clean_skill_names(),
         "files_included": bool(data.get("files_included")),
         "turns": turns_out,
         "prior_turns": prior_turns_out,

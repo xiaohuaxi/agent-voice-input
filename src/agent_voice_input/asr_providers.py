@@ -67,6 +67,8 @@ from .hotwords import (
     STAGE2_VOCABULARY_HINTS_PREAMBLE,
     budget_hotwords_for_provider,
     dedupe_hotwords_ci,
+    extract_vocab_block_stats,
+    format_dynamic_tail_vocabulary,
     format_stage2_vocabulary_hints,
     load_hotwords_table,
     order_stage1_entries,
@@ -247,6 +249,7 @@ def _coerce_context(
                     dynamic_hotwords=d_hw,
                     builtin_hotwords=b_hw,
                     hotwords_bucketed=True,
+                    tail_vocabulary="" if eff_mode == "general" else ctx.tail_vocabulary,
                 )
             return replace(
                 ctx,
@@ -370,6 +373,11 @@ def _coerce_context(
             dynamic_hotwords=d_in,
             builtin_hotwords=b_in,
             hotwords_bucketed=bucketed,
+            tail_vocabulary=(
+                str(ctx.get("tail_vocabulary"))
+                if ctx.get("tail_vocabulary") is not None
+                else None
+            ),
         )
         return _coerce_context(as_dc, env=env, personal_table=personal_table)
     raise TypeError(f"unsupported context type: {type(ctx).__name__}")
@@ -382,28 +390,7 @@ def _is_vocab_hints_block(block: str) -> bool:
 
 def _extract_vocab_block_stats(blocks: Sequence[str]) -> tuple[set[str], int, int]:
     """Extract lowercase canonical terms and consumed item/char counts from leading ``<vocabulary_hints>`` blocks."""
-    lows: set[str] = set()
-    used_items = 0
-    used_chars = 0
-    entry_lines = 0
-    for blk in blocks:
-        if not _is_vocab_hints_block(blk):
-            continue
-        for raw_ln in blk.splitlines():
-            ln = raw_ln.strip()
-            if (
-                not ln
-                or ln.lower().startswith("<vocabulary_hints")
-                or ln.lower() == "</vocabulary_hints>"
-                or ln == STAGE2_VOCABULARY_HINTS_PREAMBLE
-            ):
-                continue
-            used_chars += len(ln) + (1 if entry_lines else 0)
-            entry_lines += 1
-            head = ln.split(" (ASR has misheard as:", 1)[0].strip()
-            lows.add(html.unescape(head).lower())
-            used_items += 1
-    return lows, used_items, used_chars
+    return extract_vocab_block_stats(blocks)
 
 
 def _resolve_single_hop_snapshot(
@@ -438,34 +425,25 @@ def _format_single_hop_tail_vocabulary(
 ) -> str:
     """Render remaining dynamic context terms outside Block 0 within the 350-item / 3,000-char budget.
 
-    Never mixes ``builtin_hotwords`` or overflows from ``personal_hotwords`` into the tail list.
+    Prefers precomputed ``ctx.tail_vocabulary`` (distinguishing ``None`` from ``""``) when available,
+    never mixing ``builtin_hotwords`` or overflows from ``personal_hotwords`` into the tail list.
     """
     if (ctx.mode or "agent").strip().lower() == "general":
         return ""
-    blk_lows, used_items, used_chars = _extract_vocab_block_stats(blocks)
-    rem_items = max(0, STAGE2_HOTWORDS_MAX_ITEMS - used_items)
-    rem_chars = max(0, STAGE2_HOTWORDS_MAX_CHARS - used_chars - (1 if used_chars > 0 else 0))
-    if rem_items <= 0 or rem_chars <= 0:
-        return ""
-    covered_lows = (
-        blk_lows
-        | {e.term.lower() for e in manual_entries}
-        | {w.lower() for w in ctx.personal_hotwords}
-    )
+    if ctx.tail_vocabulary is not None:
+        return ctx.tail_vocabulary
+    vocab_blk = "\n".join(b for b in blocks if _is_vocab_hints_block(b))
     raw_dyn: Sequence[str] = ctx.dynamic_hotwords if ctx.hotwords_bucketed else ctx.hotwords
-    extra_dynamic = [
-        " ".join(w.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").split())
-        for w in dedupe_hotwords_ci(raw_dyn)
-        if w.strip() and w.lower() not in covered_lows
-    ]
-    if not extra_dynamic:
-        return ""
-    dyn_budget = budget_hotwords_for_provider(
-        extra_dynamic, "single_hop", max_terms=rem_items, max_chars=rem_chars
+    return format_dynamic_tail_vocabulary(
+        raw_dyn,
+        mode=ctx.mode or "agent",
+        vocabulary_block=vocab_blk,
+        manual_entries=manual_entries,
+        personal_hotwords=ctx.personal_hotwords,
+        max_items=STAGE2_HOTWORDS_MAX_ITEMS,
+        max_chars=STAGE2_HOTWORDS_MAX_CHARS,
+        include_prefix_in_char_budget=False,
     )
-    if not dyn_budget.kept:
-        return ""
-    return f"Additional context terms (read-only): {', '.join(dyn_budget.kept)}"
 
 
 _LITERAL_EMPTY_QUOTES = frozenset({'""', "''", "“”", "‘’", "``"})

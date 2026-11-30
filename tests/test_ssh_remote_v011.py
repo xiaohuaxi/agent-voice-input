@@ -1111,7 +1111,8 @@ aliases = ["gpu01", "prod-linux"]
                 skey = f"remote:devbox:claude:{sid}"
                 with (
                     mock.patch("agent_voice_input.session_ctx.read_git_status_summary", side_effect=AssertionError("local git touched!")),
-                    mock.patch("agent_voice_input.session_ctx.read_repo_core_files", side_effect=AssertionError("local repo_files touched!")),
+                    mock.patch("agent_voice_input.session_ctx.read_repo_structure", side_effect=AssertionError("local repo_structure touched!")),
+                    mock.patch("agent_voice_input.session_ctx.read_workspace_skill_names", side_effect=AssertionError("local skills touched!")),
                     mock.patch("agent_voice_input.session_ctx.read_workspace_shallow_files", side_effect=AssertionError("local scandir touched!")),
                 ):
                     d_chunks, g_ctx = tracker.get_refiner_context(skey)

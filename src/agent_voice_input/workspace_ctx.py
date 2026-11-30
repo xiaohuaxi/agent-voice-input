@@ -23,6 +23,9 @@ from ._remote_probe import (
     COLD_START_FALLBACK_MIN_CHARS,
     COLD_START_TOP_K,
     DEFAULT_REFINER_CONTEXT_MAX_CHARS,
+    S1_MAX_FILES,
+    S1_MAX_SKILLS,
+    STAGE1_WORKSPACE_FILES_LIMIT,
     _BROAD_SYSTEM_DIRS_LOW,
     _REPO_CORE_EXTS,
     _REPO_PRIORITY_ROOTS,
@@ -36,6 +39,8 @@ from ._remote_probe import (
     _clean_claude_record,
     _clean_jsonl_file,
     _cwd_match_rank,
+    _decode_nul_git_paths,
+    _file_stems_for_hotwords_pure,
     _is_agy_subagent,
     _is_broad_or_unsafe_workspace_dir,
     _is_path_under_dir,
@@ -44,9 +49,11 @@ from ._remote_probe import (
     _normalize_cwd,
     _read_bounded_line,
     _safe_realpath,
+    _scan_local_skill_names_dir,
     build_slim_prior_candidate,
     encode_claude_project_dir,
     extract_prior_sessions_hotwords,
+    select_repo_structure_from_git,
 )
 from .app_scope import (
     _VSCODE_REJECT_TITLES,
@@ -192,18 +199,10 @@ def _is_inside_git_worktree(
     return False
 
 
-def _file_stems_for_hotwords(filenames: Sequence[str], *, limit: int = 12) -> list[str]:
-    out: list[str] = []
-    seen_low: set[str] = set()
-    for fname in filenames[:limit]:
-        stem = os.path.splitext(fname)[0].strip()
-        if not stem or len(stem) > 48 or stem.isdigit():
-            continue
-        min_len = 2 if any(ord(ch) > 127 for ch in stem) else 3
-        if len(stem) >= min_len and (low := stem.lower()) not in seen_low:
-            seen_low.add(low)
-            out.append(stem)
-    return out
+def _file_stems_for_hotwords(
+    filenames: Sequence[str], *, limit: int = STAGE1_WORKSPACE_FILES_LIMIT
+) -> list[str]:
+    return _file_stems_for_hotwords_pure(filenames, limit=limit)
 
 
 def read_workspace_shallow_files(
@@ -2872,19 +2871,35 @@ def discover_antigravity_ide_prior_sessions(
     return parsed[:max_keep]
 
 
-def read_repo_core_files(
+def read_workspace_skill_names(
     cwd: str,
     *,
-    timeout_sec: float = 0.8,
-    max_files: int = 20,
+    max_skills: int = S1_MAX_SKILLS,
     wsl: bool | None = None,
     env: Mapping[str, str] | None = None,
 ) -> list[str]:
-    """Return up to ``max_files`` core tracked basenames when ``git status`` is clean."""
+    """Bounded one-level metadata scan of ``.agents/skills/*/SKILL.md`` without spawning Git."""
     eff_wsl = _effective_is_wsl(wsl, env)
     real_cwd = _resolve_safe_local_dir(cwd, wsl=eff_wsl)
     if not real_cwd:
         return []
+    return _scan_local_skill_names_dir(real_cwd, max_skills=max_skills)
+
+
+def read_repo_structure(
+    cwd: str,
+    *,
+    timeout_sec: float = 0.8,
+    max_files: int = S1_MAX_FILES,
+    max_skills: int = S1_MAX_SKILLS,
+    wsl: bool | None = None,
+    env: Mapping[str, str] | None = None,
+) -> tuple[list[str], list[str]]:
+    """Return ``(compact_relative_paths, skill_names)`` in one Git pass via shared S1 selector."""
+    eff_wsl = _effective_is_wsl(wsl, env)
+    real_cwd = _resolve_safe_local_dir(cwd, wsl=eff_wsl)
+    if not real_cwd:
+        return [], []
     base = ["git", "--no-optional-locks", "-c", "core.fsmonitor=false", "-C", real_cwd]
     git_env = {**(env if env is not None else os.environ), "GIT_NO_LAZY_FETCH": "1"}
 
@@ -2903,52 +2918,34 @@ def read_repo_core_files(
             return []
         if proc.returncode != 0:
             return []
-        return [seg.decode("utf-8", errors="replace") for seg in proc.stdout[:262144].split(b"\0") if seg]
+        return _decode_nul_git_paths(proc.stdout, max_bytes=262144)
 
-    def _is_core_source(rel_path: str) -> bool:
-        if "\n" in rel_path or "\r" in rel_path:
-            return False
-        parts = rel_path.strip().split("/")
-        base_name = parts[-1] if parts else ""
-        if not base_name or base_name in _REPO_SKIP_BASES:
-            return False
-        _, ext = os.path.splitext(base_name)
-        if ext.lower() not in _REPO_CORE_EXTS or _REPO_TEST_FILE_RE.search(base_name):
-            return False
-        return not _REPO_SKIP_DIRS.intersection(parts[:-1])
-
-    tracked = [
-        p.strip()
-        for p in _run_nul(["ls-files", "-z", "--", ":(glob)*", ":(glob)*/*", ":(glob)*/*/*", ":(glob)*/*/*/*"])
-        if p.strip() and _is_core_source(p)
-    ]
-    if not tracked:
-        return []
-    live_set = set(tracked)
-
-    out: list[str] = []
-    seen_low: set[str] = set()
-    for p in _run_nul(["log", "-z", "-n", "12", "--no-merges", "--no-renames", "--name-only", "--format="]):
-        p_clean = p.strip()
-        if p_clean in live_set:
-            b = os.path.basename(p_clean)
-            if b.lower() not in seen_low:
-                seen_low.add(b.lower())
-                out.append(b)
-                if len(out) >= max_files:
-                    return out
-
-    tracked.sort(
-        key=lambda p: p.count("/") - (1 if p.split("/", 1)[0] in _REPO_PRIORITY_ROOTS else 0)
+    ls_entries = _run_nul(
+        ["ls-files", "-z", "--", ":(glob)*", ":(glob)*/*", ":(glob)*/*/*", ":(glob)*/*/*/*"]
     )
-    for p in tracked:
-        b = os.path.basename(p)
-        if b.lower() not in seen_low:
-            seen_low.add(b.lower())
-            out.append(b)
-            if len(out) >= max_files:
-                break
-    return out
+    if not ls_entries:
+        return [], _scan_local_skill_names_dir(real_cwd, max_skills=max_skills)
+    log_entries = _run_nul(
+        ["log", "-z", "-n", "12", "--no-merges", "--no-renames", "--name-only", "--format="]
+    )
+    return select_repo_structure_from_git(
+        ls_entries, log_entries, max_files=max_files, max_skills=max_skills
+    )
+
+
+def read_repo_core_files(
+    cwd: str,
+    *,
+    timeout_sec: float = 0.8,
+    max_files: int = S1_MAX_FILES,
+    wsl: bool | None = None,
+    env: Mapping[str, str] | None = None,
+) -> list[str]:
+    """Return up to ``max_files`` validated compact tracked relative paths when ``git status`` is clean."""
+    files, _ = read_repo_structure(
+        cwd, timeout_sec=timeout_sec, max_files=max_files, wsl=wsl, env=env
+    )
+    return files
 
 
 def read_git_status_summary(

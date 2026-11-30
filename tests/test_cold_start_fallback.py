@@ -285,6 +285,9 @@ class _CaptureRefiner(BaseRefiner):
         cancel_token=None,
         mode: str = "agent",
         workspace_cwd: str = "",
+        vocabulary_hints: str = "",
+        unbound_prior_chunk: str = "",
+        tail_vocabulary: str = "",
     ) -> RefinerResult:
         draft = asr_input.text if isinstance(asr_input, AsrResult) else str(asr_input)
         blocks, final_blk = build_refiner_request_blocks(
@@ -295,6 +298,9 @@ class _CaptureRefiner(BaseRefiner):
             fallback_context=fallback_context,
             mode=mode,
             workspace_cwd=workspace_cwd,
+            vocabulary_hints=vocabulary_hints,
+            unbound_prior_chunk=unbound_prior_chunk,
+            tail_vocabulary=tail_vocabulary,
         )
         self.seen_calls.append((blocks, final_blk, session_key, workspace_cwd))
         used_prior = any(b.startswith("<prior_session_reference") for b in blocks)
@@ -3559,7 +3565,9 @@ class TestCommit3PositiveEvidenceAndZeroTurnHandoff(unittest.TestCase):
                         workspace_cwd: str = "",
                         vocabulary_hints: str = "",
                         unbound_prior_chunk: str = "",
+                        tail_vocabulary: str = "",
                     ) -> RefinerResult:
+                        del vocabulary_hints, unbound_prior_chunk, tail_vocabulary
                         seen_refine_keys.append(session_key)
                         _, git_ctx = build_refiner_context_chunks(
                             Config(),
@@ -3709,6 +3717,7 @@ class TestCommit3PositiveEvidenceAndZeroTurnHandoff(unittest.TestCase):
                         workspace_cwd: str = "",
                         vocabulary_hints: str = "",
                         unbound_prior_chunk: str = "",
+                        tail_vocabulary: str = "",
                     ) -> RefinerResult:
                         blocks, _ = build_refiner_request_blocks(
                             cfg,
@@ -3720,6 +3729,7 @@ class TestCommit3PositiveEvidenceAndZeroTurnHandoff(unittest.TestCase):
                             workspace_cwd=workspace_cwd,
                             vocabulary_hints=vocabulary_hints,
                             unbound_prior_chunk=unbound_prior_chunk,
+                            tail_vocabulary=tail_vocabulary,
                         )
                         seen_calls.append((session_key, blocks))
                         used_p = any(b.startswith("<prior_session_reference") for b in blocks)
@@ -3831,6 +3841,389 @@ class TestCommit3PositiveEvidenceAndZeroTurnHandoff(unittest.TestCase):
                     ),
                     ("", ()),
                 )
+            finally:
+                tr.close()
+
+
+class TestCommit4S1AndDualStageHotwords(unittest.TestCase):
+    """Commit 4: S1 compact relative paths + .agents/skills, unified Stage 1/2 dynamic terms, and cache invariance."""
+
+    def test_s1_pure_skills_repo_256k_nul_truncation_relative_paths_and_budget(self) -> None:
+        from agent_voice_input import _remote_probe as rp_mod
+        from agent_voice_input import workspace_ctx as wctx
+
+        # 1. Pure-skills repo (no source files at all) still discovers skill_names before extension filters
+        raw_pure_skills = b".agents/skills/manage-hotwords/SKILL.md\x00.agents/skills/voice-eval/SKILL.md\x00"
+        files_pure, skills_pure = rp_mod.select_repo_structure_from_git(
+            rp_mod._decode_nul_git_paths(raw_pure_skills)
+        )
+        self.assertEqual(files_pure, [])
+        self.assertEqual(skills_pure, ["manage-hotwords", "voice-eval"])
+
+        # 2. 256 KiB truncation discards trailing incomplete non-NUL path cleanly
+        truncated_raw = b"src/alpha.py\x00.agents/skills/valid-skill/SKILL.md\x00src/cut_mid_pa"
+        decoded_paths = rp_mod._decode_nul_git_paths(truncated_raw)
+        self.assertEqual(decoded_paths, ["src/alpha.py", ".agents/skills/valid-skill/SKILL.md"])
+        files_t, skills_t = rp_mod.select_repo_structure_from_git(decoded_paths)
+        self.assertEqual(files_t, ["src/alpha.py"])
+        self.assertEqual(skills_t, ["valid-skill"])
+
+        # 3. Same basename in different dirs preserved as compact relative paths; illegal chars rejected
+        mixed_raw = b"\x00".join(
+            [
+                b"src/a/config.py",
+                b"src/b/config.py",
+                b"src/bad\nname.py",
+                b"src/<evil>/x.py",
+                b"../escape/config.py",
+                b".agents/skills/deep-review/SKILL.md",
+                b".agents/skills/bad skill!/SKILL.md",
+                b".agents/skills/sub/extra/SKILL.md",
+            ]
+        ) + b"\x00"
+        files_m, skills_m = rp_mod.select_repo_structure_from_git(rp_mod._decode_nul_git_paths(mixed_raw))
+        self.assertEqual(files_m, ["src/a/config.py", "src/b/config.py"])
+        self.assertEqual(skills_m, ["deep-review"])
+
+        # 4. S1 combined budget <= 2,000 chars prioritizes skills over long file paths
+        long_paths = [
+            f".agents/skills/skill-{i:02d}/SKILL.md".encode("utf-8") for i in range(6)
+        ] + [
+            f"src/very_long_module_package_{i:02d}/sub_component_handler_{i:02d}/worker_service_{i:02d}.py".encode("utf-8")
+            for i in range(25)
+        ]
+        files_b, skills_b = rp_mod.select_repo_structure_from_git(
+            rp_mod._decode_nul_git_paths(b"\x00".join(long_paths) + b"\x00"),
+            max_total_chars=450,
+        )
+        rendered_b = rp_mod.format_s1_workspace_sections(repo_files=files_b, skill_names=skills_b)
+        self.assertEqual(len(skills_b), 6)
+        self.assertIn("skills (spelling reference only): skill-00", rendered_b)
+        self.assertLessEqual(len(rendered_b), 450)
+
+        # 5. _file_stems_for_hotwords strips relative directory prefix -> ZERO '/' in ASR hotwords
+        stems = wctx._file_stems_for_hotwords(
+            ["src/agent_voice_input/session_ctx.py", "src/pkg/config.py", "src/other/config.py"],
+            limit=8,
+        )
+        self.assertEqual(stems, ["session_ctx", "config"])
+        self.assertTrue(all("/" not in s for s in stems))
+
+        # 6. Unified merge_dynamic_hotwords: skills highest priority, workspace files capped at 8
+        merged_clean = rp_mod.merge_dynamic_hotwords(
+            skill_names=["manage-hotwords", "voice-eval"],
+            workspace_files=[f"src/repo_file_{i}.py" for i in range(12)],
+            file_limit=8,
+        )
+        self.assertEqual(merged_clean[:2], ["manage-hotwords", "voice-eval"])
+        repo_kept = [t for t in merged_clean if t.startswith("repo_file_")]
+        self.assertEqual(len(repo_kept), 8)
+        self.assertTrue(all("/" not in t for t in merged_clean))
+
+        merged_dirty = rp_mod.merge_dynamic_hotwords(
+            skill_names=["manage-hotwords", "voice-eval"],
+            git_hotwords=[f"dirty_file_{i}.py" for i in range(5)],
+            workspace_files=[f"src/repo_file_{i}.py" for i in range(12)],
+            file_limit=8,
+        )
+        self.assertEqual(merged_dirty[:2], ["manage-hotwords", "voice-eval"])
+        self.assertEqual([t for t in merged_dirty if t.startswith("repo_file_")], [])
+        self.assertIn("dirty_file_0.py", merged_dirty)
+
+    def test_dirty_worktree_cold_cache_scans_skills_without_extra_git_subprocess(self) -> None:
+        from agent_voice_input import session_ctx as sc
+        from agent_voice_input import workspace_ctx as wctx
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            repo = root / "dirty-skill-repo"
+            (repo / "src").mkdir(parents=True)
+            (repo / ".agents" / "skills" / "manage-hotwords").mkdir(parents=True)
+            (repo / ".agents" / "skills" / "manage-hotwords" / "SKILL.md").write_text("# skill\n", encoding="utf-8")
+            (repo / ".agents" / "skills" / "no-skill-file").mkdir(parents=True)
+            (repo / "src" / "main.py").write_text("x = 1\n", encoding="utf-8")
+
+            git_env = {
+                **os.environ,
+                "GIT_AUTHOR_NAME": "t",
+                "GIT_AUTHOR_EMAIL": "t@example.com",
+                "GIT_COMMITTER_NAME": "t",
+                "GIT_COMMITTER_EMAIL": "t@example.com",
+            }
+            subprocess.run(["git", "init", "-q"], cwd=str(repo), env=git_env, check=True)
+            subprocess.run(["git", "add", "."], cwd=str(repo), env=git_env, check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=str(repo), env=git_env, check=True)
+            # Make worktree dirty so git_status is non-empty and cold cache takes dirty branch
+            (repo / "src" / "changed_hot.py").write_text("y = 2\n", encoding="utf-8")
+
+            jpath = root / "rollout-dirty.jsonl"
+            jpath.write_text(
+                json.dumps({"type": "session_meta", "payload": {"id": "dirty-1", "source": "cli", "cwd": str(repo)}})
+                + "\n",
+                encoding="utf-8",
+            )
+            tr = sc.SessionTracker(home_dir=root, runtime_dir=root / "rt", proc_root=root / "no_proc")
+            try:
+                with patch("agent_voice_input.session_ctx.read_repo_structure", side_effect=AssertionError("git ls-files should NOT run on dirty cold cache!")):
+                    snap = tr.sync_session(
+                        match=sc.SessionMatch(
+                            cli="codex",
+                            session_id="dirty-1",
+                            jsonl_path=str(jpath),
+                            cwd=str(repo),
+                            matched_by="test",
+                        )
+                    )
+                    assert snap is not None
+                    self.assertEqual(snap.hotwords[0], "manage-hotwords")
+                    self.assertIn("changed_hot.py", snap.hotwords)
+                    _, git_ctx = tr.get_refiner_context(snap.session_key, include_git_status=True)
+                    self.assertIn("changed_files:", git_ctx)
+                    self.assertIn("skills (spelling reference only): manage-hotwords", git_ctx)
+                    self.assertNotIn("no-skill-file", git_ctx)
+                # Direct helper symlink skip safety
+                sym_dir = repo / ".agents" / "skills" / "symlinked-skill"
+                sym_dir.symlink_to(repo / ".agents" / "skills" / "manage-hotwords")
+                self.assertEqual(wctx.read_workspace_skill_names(str(repo)), ["manage-hotwords"])
+            finally:
+                tr.close()
+
+    def test_remote_probe_skill_names_whitelist_and_cache_reuse(self) -> None:
+        from agent_voice_input import _remote_probe as rp_mod
+        from agent_voice_input import remote_ssh
+        from agent_voice_input import session_ctx as sc
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            rhome = root / "rhome"
+            rproc = root / "rproc"
+            rrt = root / "rrt"
+            repo = rhome / "repos" / "skill-svc"
+            (repo / "src").mkdir(parents=True)
+            (repo / ".agents" / "skills" / "voice-eval").mkdir(parents=True)
+            (repo / ".agents" / "skills" / "voice-eval" / "SKILL.md").write_text("# eval\n", encoding="utf-8")
+            (repo / "src" / "router.py").write_text("x = 1\n", encoding="utf-8")
+            rproc.mkdir(parents=True)
+            rrt.mkdir(parents=True)
+
+            git_env = {
+                **os.environ,
+                "GIT_AUTHOR_NAME": "t",
+                "GIT_AUTHOR_EMAIL": "t@example.com",
+                "GIT_COMMITTER_NAME": "t",
+                "GIT_COMMITTER_EMAIL": "t@example.com",
+            }
+            subprocess.run(["git", "init", "-q"], cwd=str(repo), env=git_env, check=True)
+            subprocess.run(["git", "add", "."], cwd=str(repo), env=git_env, check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=str(repo), env=git_env, check=True)
+
+            env = {
+                "HOME": str(rhome),
+                "AVI_REMOTE_PROC_ROOT": str(rproc),
+                "AGENT_VOICE_INPUT_RUNTIME_DIR": str(rrt),
+                "AVI_DISABLE_TMUX_PROBE": "1",
+            }
+            resp = rp_mod.run_probe({"v": 2, "cwd_hint": "~/repos/skill-svc"}, env=env, home_dir=rhome, proc_root=rproc)
+            self.assertTrue(resp["ok"])
+            self.assertEqual(resp["repo_files"], ["src/router.py"])
+            self.assertEqual(resp["skill_names"], ["voice-eval"])
+
+            # Schema whitelist accepts valid skill_names, filters invalid ones, and tolerates missing field (legacy)
+            validated = remote_ssh._validate_probe_response_schema(
+                {**resp, "skill_names": ["voice-eval", "../bad", "ok_skill", "bad name"]},
+            )
+            self.assertEqual(validated["skill_names"], ["voice-eval", "ok_skill"])
+            legacy_no_skills = dict(resp)
+            legacy_no_skills.pop("skill_names", None)
+            validated_legacy = remote_ssh._validate_probe_response_schema(legacy_no_skills)
+            self.assertEqual(validated_legacy["skill_names"], [])
+
+            # SessionTracker caches skill_names in _remote_files_cache and restores across files_included=False
+            from agent_voice_input.config import RemoteHostConfig
+
+            host_cfg = RemoteHostConfig(name="devbox", ssh_target="devbox")
+            tr = sc.SessionTracker(home_dir=root / "lhome", runtime_dir=root / "lrt", proc_root=root / "no_proc")
+            try:
+                base_payload = {
+                    "ok": True,
+                    "cli": "claude",
+                    "session_id": "11112222-3333-4444-8555-666677778888",
+                    "matched_by": "title_sid",
+                    "cwd": str(repo),
+                    "git_status": "",
+                    "git_hotwords": [],
+                    "repo_files": ["src/router.py"],
+                    "skill_names": ["voice-eval"],
+                    "shallow_files": [],
+                    "files_included": True,
+                    "turns": [("user", "check voice-eval")],
+                    "evicted_chunks": 0,
+                    "compaction_count": 0,
+                }
+                st1 = tr._apply_remote_probe_response(host_cfg, base_payload)
+                assert st1 is not None
+                self.assertEqual(st1.remote_skill_names, ["voice-eval"])
+                self.assertEqual(st1.remote_repo_files, ["src/router.py"])
+
+                # Subsequent poll with files_included=False restores skill_names & repo_files from cache
+                poll2 = dict(base_payload, repo_files=[], skill_names=[], files_included=False)
+                st2 = tr._apply_remote_probe_response(host_cfg, poll2)
+                assert st2 is not None
+                self.assertEqual(st2.remote_skill_names, ["voice-eval"])
+                self.assertEqual(st2.remote_repo_files, ["src/router.py"])
+                _, git_ctx = tr.get_refiner_context(st2.session_key, include_git_status=True)
+                self.assertIn("repo_files (tracked, unchanged; spelling reference only): src/router.py", git_ctx)
+                self.assertIn("skills (spelling reference only): voice-eval", git_ctx)
+            finally:
+                tr.close()
+
+    def test_stage2_tail_vocabulary_zero_block0_churn_single_hop_alias_guard_and_echo_guard(self) -> None:
+        from agent_voice_input import asr_providers as ap
+        from agent_voice_input import daemon_pipeline as dp
+        from agent_voice_input import hotwords as hw_mod
+        from agent_voice_input import refiner as ref_mod
+        from agent_voice_input import session_ctx as sc
+        from agent_voice_input.llm_common import AsrContext
+
+        # 1. Single-hop prepared Block 0 precomputed tail_vocabulary protects personal aliases beyond Block 0 cap
+        extra_entry = hw_mod.HotwordEntry("HiddenManual", ("隐藏别名",))
+        big_entries = [hw_mod.HotwordEntry(f"Base{i:03d}") for i in range(349)] + [extra_entry]
+        # Force Block 0 to fill before HiddenManual by giving it low rank (plain at index 350 -> dropped if >350)
+        full_plus = [hw_mod.HotwordEntry(f"Base{i:03d}") for i in range(340)] + [extra_entry]
+        vocab_blk_small = hw_mod.format_stage2_vocabulary_hints(full_plus[:340])
+        precomputed = hw_mod.format_dynamic_tail_vocabulary(
+            ["隐藏别名", "HiddenManual", "FreshSkill"],
+            vocabulary_block=vocab_blk_small,
+            manual_entries=full_plus,
+        )
+        self.assertEqual(precomputed, f"{hw_mod.DYNAMIC_TAIL_VOCAB_PREFIX}FreshSkill")
+        ctx_pre = AsrContext(
+            hotwords=["FreshSkill"],
+            dynamic_hotwords=("隐藏别名", "HiddenManual", "FreshSkill"),
+            hotwords_bucketed=True,
+            context_blocks=(vocab_blk_small,),
+            tail_vocabulary=precomputed,
+        )
+        self.assertEqual(ap._format_single_hop_tail_vocabulary(ctx_pre, [vocab_blk_small]), precomputed)
+        # Empty precomputed "" (vs None) short-circuits cleanly without recomputing
+        ctx_empty_pre = AsrContext(
+            dynamic_hotwords=("ShouldNotAppear",),
+            hotwords_bucketed=True,
+            tail_vocabulary="",
+        )
+        self.assertEqual(ap._format_single_hop_tail_vocabulary(ctx_empty_pre, []), "")
+
+        # 2. Stage 2 <workspace_git_status> merges tail_vocabulary cleanly with ZERO Block 0 / context_blocks churn
+        cfg = Config()
+        vocab_hints = hw_mod.format_stage2_vocabulary_hints([hw_mod.HotwordEntry("Harness", ("哈尼斯",))])
+        blocks_a, final_a = ref_mod.build_refiner_request_blocks(
+            cfg,
+            "跑一下 voice eval",
+            vocabulary_hints=vocab_hints,
+            tail_vocabulary=f"{hw_mod.DYNAMIC_TAIL_VOCAB_PREFIX}voice-eval, router",
+        )
+        blocks_b, final_b = ref_mod.build_refiner_request_blocks(
+            cfg,
+            "跑一下 voice eval",
+            vocabulary_hints=vocab_hints,
+            tail_vocabulary=f"{hw_mod.DYNAMIC_TAIL_VOCAB_PREFIX}manage-hotwords, other_mod",
+        )
+        # Prefix blocks (Block 0) remain 100% byte-identical!
+        self.assertEqual(blocks_a, blocks_b)
+        self.assertIn('<workspace_git_status read_only="true">', final_a)
+        self.assertIn("Additional context terms (read-only): voice-eval, router", final_a)
+        self.assertIn("Additional context terms (read-only): manage-hotwords, other_mod", final_b)
+
+        # Also merges cleanly when an existing git_context body is already present
+        final_with_git = ref_mod.build_final_refiner_block(
+            "帮我看看",
+            git_context="changed_files:\n M src/router.py\nskills (spelling reference only): voice-eval",
+            tail_vocabulary=f"{hw_mod.DYNAMIC_TAIL_VOCAB_PREFIX}voice-eval, router",
+        )
+        self.assertEqual(final_with_git.count('<workspace_git_status read_only="true">'), 1)
+        self.assertIn("changed_files:", final_with_git)
+        self.assertIn("skills (spelling reference only): voice-eval", final_with_git)
+        self.assertIn("Additional context terms (read-only): voice-eval, router", final_with_git)
+
+        # General mode strips tail_vocabulary in Stage 2 and single-hop
+        blocks_gen, final_gen = ref_mod.build_refiner_request_blocks(
+            cfg,
+            "普通句子",
+            mode="general",
+            vocabulary_hints=vocab_hints,
+            tail_vocabulary=f"{hw_mod.DYNAMIC_TAIL_VOCAB_PREFIX}ShouldLeakNot",
+        )
+        self.assertNotIn("ShouldLeakNot", final_gen)
+        self.assertEqual(blocks_gen, [vocab_hints])
+
+        # 3. Protocol echo guard catches echoed dynamic tail header, exempts literal user dictation
+        self.assertTrue(
+            ref_mod._is_protocol_block_echo(
+                "Additional context terms (read-only): voice-eval, router",
+                "跑一下 voice eval",
+            )
+        )
+        self.assertFalse(
+            ref_mod._is_protocol_block_echo(
+                "Additional context terms (read-only): voice-eval",
+                "Additional context terms (read-only): voice-eval",
+            )
+        )
+
+        # 4. End-to-end daemon_pipeline wires Stage 2 tail_vocabulary while excluding personal aliases
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            home = root / "home"
+            repo = root / "proj"
+            (repo / ".agents" / "skills" / "voice-eval").mkdir(parents=True)
+            (repo / ".agents" / "skills" / "voice-eval" / "SKILL.md").write_text("# eval\n", encoding="utf-8")
+            (repo / "src").mkdir(parents=True)
+            (repo / "src" / "router_core.py").write_text("x = 1\n", encoding="utf-8")
+            hw_dir = home / ".agent-voice-input" / "hotwords"
+            hw_dir.mkdir(parents=True)
+            (hw_dir / "personal.txt").write_text("CustomProj <- router_core\n", encoding="utf-8")
+
+            git_env = {
+                **os.environ,
+                "GIT_AUTHOR_NAME": "t",
+                "GIT_AUTHOR_EMAIL": "t@example.com",
+                "GIT_COMMITTER_NAME": "t",
+                "GIT_COMMITTER_EMAIL": "t@example.com",
+            }
+            subprocess.run(["git", "init", "-q"], cwd=str(repo), env=git_env, check=True)
+            subprocess.run(["git", "add", "."], cwd=str(repo), env=git_env, check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=str(repo), env=git_env, check=True)
+
+            tr = sc.SessionTracker(home_dir=home, runtime_dir=root / "rt", proc_root=root / "no_proc")
+            try:
+                seen_tail: list[str] = []
+
+                class _TailCaptureRefiner(BaseRefiner):
+                    provider_name = "capture"
+
+                    def refine(self, asr_input, *, tail_vocabulary: str = "", **kw) -> RefinerResult:
+                        del kw
+                        seen_tail.append(tail_vocabulary)
+                        txt = asr_input.text if isinstance(asr_input, AsrResult) else str(asr_input)
+                        return RefinerResult(text=txt, provider="capture", model="m", latency_ms=1)
+
+                win = ForegroundWindow(hwnd=1, process="Ghostty", title="bash", cwd=str(repo))
+                env_p = {"HOME": str(home), "AGENT_VOICE_INPUT_HOME": str(home / ".agent-voice-input")}
+                res = dp.run_pipeline_once(
+                    _make_voiced_wav(),
+                    cfg=cfg,
+                    env=env_p,
+                    tracker=tr,
+                    asr_provider=_CaptureAsr(text="跑一下 voice eval"),
+                    refiner=_TailCaptureRefiner(),
+                    origin_window=win,
+                    dry_run=True,
+                )
+                self.assertTrue(res.ok)
+                self.assertEqual(len(seen_tail), 1)
+                self.assertIn("voice-eval", seen_tail[0])
+                # 'router_core' is a personal alias for CustomProj -> MUST be excluded from dynamic tail!
+                self.assertNotIn("router_core", seen_tail[0])
             finally:
                 tr.close()
 

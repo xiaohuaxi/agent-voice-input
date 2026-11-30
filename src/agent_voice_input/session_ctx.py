@@ -103,6 +103,8 @@ from ._remote_probe import (
     encode_claude_project_dir,
     extract_prior_sessions_hotwords,
     format_prior_turns_body,
+    format_s1_workspace_sections,
+    merge_dynamic_hotwords,
     prior_chunk_body_budget,
     select_cold_start_prior_candidate,
     trim_turns_chunk_aligned,
@@ -161,7 +163,9 @@ from .workspace_ctx import (
     is_wsl_slow_mount_path,
     read_git_status_summary,
     read_repo_core_files,
+    read_repo_structure,
     read_workspace_shallow_files,
+    read_workspace_skill_names,
     resolve_antigravity_ide_session,
     resolve_antigravity_ide_session_by_title,
     resolve_codex_desktop_session_by_title,
@@ -299,6 +303,7 @@ class SessionState:
     remote_git_hotwords: list[str] = field(default_factory=list)
     remote_repo_files: list[str] = field(default_factory=list)
     remote_shallow_files: list[str] = field(default_factory=list)
+    remote_skill_names: list[str] = field(default_factory=list)
     matched_by: str = ""
     cold_start_prior_checked: bool = False
     cold_start_prior_hotwords_checked: bool = False
@@ -2901,13 +2906,14 @@ class SessionTracker:
         self._git_cache: OrderedDict[str, tuple[float, str, list[str]]] = OrderedDict()
         self._repo_cache: OrderedDict[str, tuple[float, list[str]]] = OrderedDict()
         self._shallow_cache: OrderedDict[str, tuple[float, list[str]]] = OrderedDict()
+        self._skill_cache: OrderedDict[str, tuple[float, list[str]]] = OrderedDict()
         self._prior_cache: OrderedDict[tuple[str, str], tuple[float, list[dict[str, Any]]]] = OrderedDict()
         self._prior_cache_max_entries: int = 16
         self._prior_file_cache: _PriorFileFingerprintCache = _PriorFileFingerprintCache(max_entries=64)
         self._pending_priors: OrderedDict[str, _PendingPriorEntry] = OrderedDict()
         self._pending_prior_ttl_sec: float = DEFAULT_PENDING_PRIOR_TTL_SEC
         self._pending_prior_max_entries: int = DEFAULT_PENDING_PRIOR_MAX_ENTRIES
-        self._remote_files_cache: OrderedDict[tuple[str, str], tuple[float, list[str], list[str], int]] = OrderedDict()
+        self._remote_files_cache: OrderedDict[tuple[str, str], tuple[Any, ...]] = OrderedDict()
         self._custom_local_hostnames: tuple[str, ...] | None = (
             tuple(local_hostnames) if local_hostnames is not None else None
         )
@@ -5425,8 +5431,51 @@ class SessionTracker:
             )
         return list(files)
 
+    def _get_repo_structure(self, cwd: str) -> tuple[list[str], list[str]]:
+        if not cwd or is_wsl_slow_mount_path(cwd, env=self.env):
+            return [], []
+        now = time.monotonic()
+        with self._lock:
+            cached_r = self._repo_cache.get(cwd)
+            cached_s = self._skill_cache.get(cwd)
+            if (
+                cached_r is not None
+                and (now - cached_r[0]) < self.repo_files_cache_ttl_sec
+                and cached_s is not None
+                and (now - cached_s[0]) < self.repo_files_cache_ttl_sec
+            ):
+                self._repo_cache.move_to_end(cwd)
+                self._skill_cache.move_to_end(cwd)
+                return list(cached_r[1]), list(cached_s[1])
+        files, skills = read_repo_structure(cwd, env=self.env)
+        now_write = time.monotonic()
+        with self._lock:
+            self._put_bounded_ttl_cache_locked(
+                self._repo_cache,
+                cwd,
+                (now_write, files),
+                now=now_write,
+                ttl_sec=self.repo_files_cache_ttl_sec,
+                max_entries=self._max_workspace_cache,
+            )
+            self._put_bounded_ttl_cache_locked(
+                self._skill_cache,
+                cwd,
+                (now_write, skills),
+                now=now_write,
+                ttl_sec=self.repo_files_cache_ttl_sec,
+                max_entries=self._max_workspace_cache,
+            )
+        return list(files), list(skills)
+
     def _get_repo_files(self, cwd: str) -> list[str]:
-        return self._get_cached_files(self._repo_cache, cwd, lambda c: read_repo_core_files(c, env=self.env))
+        files, _ = self._get_repo_structure(cwd)
+        return files
+
+    def _get_skill_names(self, cwd: str) -> list[str]:
+        return self._get_cached_files(
+            self._skill_cache, cwd, lambda c: read_workspace_skill_names(c, env=self.env)
+        )
 
     def _get_shallow_files(self, cwd: str) -> list[str]:
         return self._get_cached_files(
@@ -5435,7 +5484,7 @@ class SessionTracker:
 
     def _fallback_workspace_stems(self, cwd: str) -> list[str]:
         files = self._get_repo_files(cwd) or self._get_shallow_files(cwd)
-        return _file_stems_for_hotwords(files, limit=12) if files else []
+        return _file_stems_for_hotwords(files) if files else []
 
     def active_session_cwds(self) -> list[str]:
         with self._lock:
@@ -5450,7 +5499,18 @@ class SessionTracker:
             return []
         _, git_hw = self._get_git_info(workspace_cwd)
         compact_git_hw = _compact_git_hotwords(git_hw)
-        return compact_git_hw if compact_git_hw else self._fallback_workspace_stems(workspace_cwd)
+        if compact_git_hw:
+            ws_files: list[str] = []
+            skill_names = self._get_skill_names(workspace_cwd)
+        else:
+            repo_files, skill_names = self._get_repo_structure(workspace_cwd)
+            ws_files = repo_files or self._get_shallow_files(workspace_cwd)
+        return merge_dynamic_hotwords(
+            skill_names=skill_names,
+            git_hotwords=compact_git_hw,
+            workspace_files=ws_files,
+            git_limit=_STAGE1_GIT_HOTWORDS_LIMIT,
+        )
 
     def _canonical_prior_cwd(self, raw_cwd: str, *, is_remote: bool = False) -> str:
         if not raw_cwd:
@@ -5832,41 +5892,47 @@ class SessionTracker:
         files_included: bool,
         repo_f: list[str],
         shallow_f: list[str],
+        skill_names: list[str] = (),  # type: ignore[assignment]
         probe_gen: int = 0,
     ) -> None:
         now = time.monotonic()
+        skills_list = list(skill_names)
         if files_included:
             if state.cwd:
                 ckey = (host_name, state.cwd)
                 existing = self._remote_files_cache.get(ckey)
-                if existing is not None and (now - existing[0]) < self.repo_files_cache_ttl_sec:
-                    existing_gen = existing[3] if len(existing) >= 4 else 0
+                if existing is not None and (now - float(existing[0])) < self.repo_files_cache_ttl_sec:
+                    existing_gen = int(existing[3]) if len(existing) >= 4 else 0
                     if probe_gen > 0 and existing_gen > 0 and probe_gen < existing_gen:
                         self._remote_files_cache.move_to_end(ckey)
                         state.remote_repo_files = list(existing[1])
                         state.remote_shallow_files = list(existing[2])
+                        state.remote_skill_names = list(existing[4]) if len(existing) >= 5 else []
                         return
                 self._put_bounded_ttl_cache_locked(
                     self._remote_files_cache,
                     ckey,
-                    (now, list(repo_f), list(shallow_f), probe_gen),
+                    (now, list(repo_f), list(shallow_f), probe_gen, skills_list),
                     now=now,
                     ttl_sec=self.repo_files_cache_ttl_sec,
                     max_entries=self._max_workspace_cache,
                 )
             state.remote_repo_files = list(repo_f)
             state.remote_shallow_files = list(shallow_f)
+            state.remote_skill_names = skills_list
         elif state.cwd:
             cached_f = self._remote_files_cache.get((host_name, state.cwd))
             if cached_f is not None:
-                if (now - cached_f[0]) < self.repo_files_cache_ttl_sec:
+                if (now - float(cached_f[0])) < self.repo_files_cache_ttl_sec:
                     self._remote_files_cache.move_to_end((host_name, state.cwd))
                     state.remote_repo_files = list(cached_f[1])
                     state.remote_shallow_files = list(cached_f[2])
+                    state.remote_skill_names = list(cached_f[4]) if len(cached_f) >= 5 else []
                 else:
                     self._remote_files_cache.pop((host_name, state.cwd), None)
                     state.remote_repo_files = []
                     state.remote_shallow_files = []
+                    state.remote_skill_names = []
 
     def _apply_remote_probe_response(
         self,
@@ -5897,7 +5963,8 @@ class SessionTracker:
         git_hw = list(resp.get("git_hotwords") or [])
         repo_f = list(resp.get("repo_files") or [])
         shallow_f = list(resp.get("shallow_files") or [])
-        files_inc = bool(resp.get("files_included") or repo_f or shallow_f)
+        skill_n = list(resp.get("skill_names") or [])
+        files_inc = bool(resp.get("files_included") or repo_f or shallow_f or skill_n)
         eff_max_chars = (
             max(0, int(req_max_chars))
             if req_max_chars is not None
@@ -5946,6 +6013,7 @@ class SessionTracker:
                     files_included=files_inc,
                     repo_f=repo_f,
                     shallow_f=shallow_f,
+                    skill_names=skill_n,
                     probe_gen=eff_gen,
                 )
                 return state
@@ -6084,6 +6152,7 @@ class SessionTracker:
                 files_included=files_inc,
                 repo_f=repo_f,
                 shallow_f=shallow_f,
+                skill_names=skill_n,
                 probe_gen=eff_gen,
             )
             return state
@@ -6277,6 +6346,7 @@ class SessionTracker:
                 git_status = state.remote_git_status if include_git_info else ""
                 git_hw = _compact_git_hotwords(state.remote_git_hotwords) if include_git_info else []
                 rem_files = list(state.remote_repo_files or state.remote_shallow_files) if include_git_info else []
+                rem_skills = list(state.remote_skill_names) if include_git_info else []
                 rem_canon_cwd = self._canonical_prior_cwd(state.cwd, is_remote=True)
                 prior_hw = (
                     list(state.cold_start_prior_hotwords)
@@ -6303,10 +6373,16 @@ class SessionTracker:
                 with self._lock:
                     for pk in pinned_etag_keys:
                         self._unpin_state_locked(pk)
-        repo_stems = _file_stems_for_hotwords(rem_files, limit=12) if (rem_files and not git_hw) else []
         turn_hw = extract_turn_hotwords(turns_tuple)
         merged_hw = tuple(
-            _dedupe_hotwords_ci([*turn_hw, *git_hw[:_STAGE1_GIT_HOTWORDS_LIMIT], *repo_stems, *prior_hw])
+            merge_dynamic_hotwords(
+                skill_names=rem_skills,
+                turn_hotwords=turn_hw,
+                git_hotwords=git_hw,
+                workspace_files=rem_files,
+                prior_hotwords=prior_hw,
+                git_limit=_STAGE1_GIT_HOTWORDS_LIMIT,
+            )
         )
         return SessionSnapshot(
             match=resolved_match,
@@ -6567,10 +6643,24 @@ class SessionTracker:
             self._get_git_info(eff_cwd) if (include_git_info and eff_cwd) else ("", [])
         )
         git_hw = _compact_git_hotwords(raw_git_hw)
-        repo_stems = self._fallback_workspace_stems(eff_cwd) if (include_git_info and eff_cwd and not git_hw) else []
+        local_skills: list[str] = []
+        local_ws_files: list[str] = []
+        if include_git_info and eff_cwd:
+            if git_hw:
+                local_skills = self._get_skill_names(eff_cwd)
+            else:
+                repo_f, local_skills = self._get_repo_structure(eff_cwd)
+                local_ws_files = repo_f or self._get_shallow_files(eff_cwd)
         turn_hw = extract_turn_hotwords(turns_tuple)
         merged_hw = tuple(
-            _dedupe_hotwords_ci([*turn_hw, *git_hw[:_STAGE1_GIT_HOTWORDS_LIMIT], *repo_stems, *prior_hw])
+            merge_dynamic_hotwords(
+                skill_names=local_skills,
+                turn_hotwords=turn_hw,
+                git_hotwords=git_hw,
+                workspace_files=local_ws_files,
+                prior_hotwords=prior_hw,
+                git_limit=_STAGE1_GIT_HOTWORDS_LIMIT,
+            )
         )
 
         return SessionSnapshot(
@@ -6758,6 +6848,7 @@ class SessionTracker:
                 rem_git_hw = list(state.remote_git_hotwords) if include_git_status else []
                 rem_repo_files = list(state.remote_repo_files) if include_git_status else []
                 rem_shallow_files = list(state.remote_shallow_files) if include_git_status else []
+                rem_skills = list(state.remote_skill_names) if include_git_status else []
                 dialog_chunks_rem = chunk_turns_for_refiner(
                     turns_copy, max_chars=max_chars, chunk_chars=chunk_chars
                 )
@@ -6769,25 +6860,19 @@ class SessionTracker:
                     allow_prior=eff_allow_prior,
                     canon_cwd=self._canonical_prior_cwd(rem_cwd, is_remote=True),
                 )
-                rem_sections: list[str] = []
-                if include_git_status:
-                    if rem_cwd:
-                        rem_sections.append(f"cwd: {rem_cwd}")
-                    if rem_git_status:
-                        rem_sections.append(f"git_status:\n{rem_git_status}")
-                    if rem_git_hw:
-                        rem_sections.append("changed_files: " + ", ".join(rem_git_hw[:30]))
-                    elif rem_repo_files:
-                        rem_sections.append(
-                            "repo_files (tracked, unchanged; spelling reference only): "
-                            + ", ".join(rem_repo_files[:20])
-                        )
-                    elif rem_shallow_files:
-                        rem_sections.append(
-                            "workspace_files (local folder; spelling reference only): "
-                            + ", ".join(rem_shallow_files[:20])
-                        )
-                return prior_chunk_rem, dialog_chunks_rem, "\n\n".join(rem_sections)
+                rem_ws_txt = (
+                    format_s1_workspace_sections(
+                        cwd=rem_cwd,
+                        git_status=rem_git_status,
+                        git_hotwords=rem_git_hw,
+                        repo_files=rem_repo_files,
+                        shallow_files=rem_shallow_files,
+                        skill_names=rem_skills,
+                    )
+                    if include_git_status
+                    else ""
+                )
+                return prior_chunk_rem, dialog_chunks_rem, rem_ws_txt
 
         eff_ws = (
             ""
@@ -6817,35 +6902,32 @@ class SessionTracker:
         git_status, git_hw = (
             self._get_git_info(cwd) if include_git_status else ("", [])
         )
-        repo_files = (
-            self._get_repo_files(cwd)
-            if (include_git_status and cwd and not git_hw)
-            else []
-        )
-        shallow_files = (
-            self._get_shallow_files(cwd)
-            if (include_git_status and cwd and not git_hw and not repo_files)
-            else []
-        )
-        git_sections: list[str] = []
-        if include_git_status:
-            if cwd and not is_wsl_slow_mount_path(cwd, env=self.env):
-                git_sections.append(f"cwd: {cwd}")
-            if git_status:
-                git_sections.append(f"git_status:\n{git_status}")
+        repo_files: list[str] = []
+        skill_names: list[str] = []
+        shallow_files: list[str] = []
+        if include_git_status and cwd:
             if git_hw:
-                git_sections.append("changed_files: " + ", ".join(git_hw[:30]))
-            elif repo_files:
-                git_sections.append(
-                    "repo_files (tracked, unchanged; spelling reference only): "
-                    + ", ".join(repo_files[:20])
-                )
-            elif shallow_files:
-                git_sections.append(
-                    "workspace_files (local folder; spelling reference only): "
-                    + ", ".join(shallow_files[:20])
-                )
-        return prior_chunk, dialog_chunks, "\n\n".join(git_sections)
+                skill_names = self._get_skill_names(cwd)
+            else:
+                repo_files, skill_names = self._get_repo_structure(cwd)
+                if not repo_files:
+                    shallow_files = self._get_shallow_files(cwd)
+        eff_local_cwd = (
+            cwd if (include_git_status and cwd and not is_wsl_slow_mount_path(cwd, env=self.env)) else ""
+        )
+        local_ws_txt = (
+            format_s1_workspace_sections(
+                cwd=eff_local_cwd,
+                git_status=git_status,
+                git_hotwords=git_hw,
+                repo_files=repo_files,
+                shallow_files=shallow_files,
+                skill_names=skill_names,
+            )
+            if include_git_status
+            else ""
+        )
+        return prior_chunk, dialog_chunks, local_ws_txt
 
     def get_refiner_context(
         self,

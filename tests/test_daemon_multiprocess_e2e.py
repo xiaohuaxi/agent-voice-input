@@ -231,8 +231,11 @@ class _ScriptedRefiner(BaseRefiner):
         cancel_token: CancelToken | None = None,
         mode: str = "agent",
         workspace_cwd: str = "",
+        vocabulary_hints: str = "",
+        unbound_prior_chunk: str = "",
+        tail_vocabulary: str = "",
     ) -> RefinerResult:
-        del session_key, tracker, fallback_context, mode, workspace_cwd
+        del session_key, tracker, fallback_context, mode, workspace_cwd, vocabulary_hints, unbound_prior_chunk, tail_vocabulary
         ev = threading.Event()
         if cancel_token is not None:
             cancel_token.bind_event(ev)

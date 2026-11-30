@@ -1365,6 +1365,90 @@ class DualTrackOrderingAndProjectionTests(unittest.TestCase):
             )
             self.assertIn("stage2 (agent: personal):", format_stage2_budget_line(scoped_with_scopes))
 
+    def test_format_dynamic_tail_vocabulary_budget_alias_guard_and_sanitization(self) -> None:
+        from agent_voice_input.hotwords import (
+            DYNAMIC_TAIL_MAX_CHARS,
+            DYNAMIC_TAIL_MAX_ITEMS,
+            DYNAMIC_TAIL_VOCAB_PREFIX,
+            _is_safe_dynamic_tail_term,
+            extract_vocab_block_stats,
+            format_dynamic_tail_vocabulary,
+        )
+
+        # Direct helper checks (empty, comma, XML brackets, control/DEL chars, non-vocab block skip)
+        self.assertFalse(_is_safe_dynamic_tail_term(""))
+        self.assertFalse(_is_safe_dynamic_tail_term("a,b"))
+        self.assertFalse(_is_safe_dynamic_tail_term("<tag>"))
+        self.assertFalse(_is_safe_dynamic_tail_term("bad>"))
+        self.assertFalse(_is_safe_dynamic_tail_term("line1\nline2"))
+        self.assertFalse(_is_safe_dynamic_tail_term("del\x7fchar"))
+        self.assertTrue(_is_safe_dynamic_tail_term("manage-hotwords"))
+        self.assertEqual(extract_vocab_block_stats(["<other>ignored</other>"]), (set(), 0, 0))
+
+        # General mode and empty dynamic terms always yield ""
+        self.assertEqual(format_dynamic_tail_vocabulary(["Alpha"], mode="general"), "")
+        self.assertEqual(format_dynamic_tail_vocabulary([], mode="agent"), "")
+
+        # Block 0 stats + personal canonical & ALL aliases exclusion (including entries beyond Block 0 cap)
+        block0_entries = [HotwordEntry("AT&T", ("爱提提",))]
+        vocab_block = format_stage2_vocabulary_hints(block0_entries)
+        lows, used_items, used_chars = extract_vocab_block_stats([vocab_block, "<prior_session_reference/>"])
+        self.assertIn("at&t", lows)
+        self.assertEqual(used_items, 1)
+        self.assertGreater(used_chars, 0)
+
+        overflow_entry = HotwordEntry("BeyondCapTerm", ("被截断别名",))
+        out = format_dynamic_tail_vocabulary(
+            [
+                "AT&T",  # in Block 0 (unescaped match)
+                "爱提提",  # alias in manual_entries
+                "beyondcapterm",  # canonical beyond Block 0 cap
+                "被截断别名",  # alias beyond Block 0 cap
+                "PersonalExtra",  # in personal_hotwords
+                "bad,comma",
+                "<inject>",
+                "ctrl\x07term",
+                "R&D_Core",  # '&' escaped
+                "manage-hotwords",
+                "MANAGE-HOTWORDS",  # CI dedupe
+            ],
+            vocabulary_block=vocab_block,
+            manual_entries=[*block0_entries, overflow_entry],
+            personal_hotwords=["PersonalExtra"],
+        )
+        self.assertEqual(out, f"{DYNAMIC_TAIL_VOCAB_PREFIX}R&amp;D_Core, manage-hotwords")
+
+        # 16-item cap
+        many = [f"Term{i:02d}" for i in range(25)]
+        out_16 = format_dynamic_tail_vocabulary(many)
+        kept_16 = out_16[len(DYNAMIC_TAIL_VOCAB_PREFIX) :].split(", ")
+        self.assertEqual(len(kept_16), DYNAMIC_TAIL_MAX_ITEMS)
+        self.assertLessEqual(len(out_16), DYNAMIC_TAIL_MAX_CHARS)
+
+        # Exact 400-char boundary & oversize skip without truncating words
+        rem_body = DYNAMIC_TAIL_MAX_CHARS - len(DYNAMIC_TAIL_VOCAB_PREFIX)
+        t_fit = "A" * (rem_body - 6)
+        t_over = "B" * 20
+        t_tail = "CCCC"  # len(t_fit) + 2 + 4 == rem_body exactly!
+        out_exact = format_dynamic_tail_vocabulary([t_fit, t_over, t_tail])
+        self.assertEqual(len(out_exact), DYNAMIC_TAIL_MAX_CHARS)
+        self.assertEqual(out_exact, f"{DYNAMIC_TAIL_VOCAB_PREFIX}{t_fit}, {t_tail}")
+        # All terms too long -> ""
+        self.assertEqual(format_dynamic_tail_vocabulary(["X" * 500]), "")
+
+        # Block 0 exhausted (350 items or 3000 chars) or prefix > budget -> ""
+        full_350 = format_stage2_vocabulary_hints([HotwordEntry(f"P{i:03d}") for i in range(350)])
+        self.assertEqual(format_dynamic_tail_vocabulary(["FreshTerm"], vocabulary_block=full_350), "")
+        self.assertEqual(format_dynamic_tail_vocabulary(["FreshTerm"], max_chars=len(DYNAMIC_TAIL_VOCAB_PREFIX)), "")
+
+        # include_prefix_in_char_budget=False compatibility (single-hop remaining budget)
+        compat = format_dynamic_tail_vocabulary(
+            ["Alpha", "Beta"],
+            max_chars=12,
+            include_prefix_in_char_budget=False,
+        )
+        self.assertEqual(compat, f"{DYNAMIC_TAIL_VOCAB_PREFIX}Alpha, Beta")
+
 
 if __name__ == "__main__":
     unittest.main()

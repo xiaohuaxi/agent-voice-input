@@ -2436,8 +2436,8 @@ class SessionTrackerShortcutAndBoundedCacheTests(unittest.TestCase):
                     side_effect=lambda cwd, **_kw: (f"status:{cwd}", [Path(cwd).name]),
                 ),
                 mock.patch(
-                    "agent_voice_input.session_ctx.read_repo_core_files",
-                    side_effect=lambda cwd, **_kw: [f"{Path(cwd).name}.py"],
+                    "agent_voice_input.session_ctx.read_repo_structure",
+                    side_effect=lambda cwd, **_kw: ([f"src/{Path(cwd).name}.py"], [f"skill-{Path(cwd).name}"]),
                 ),
                 mock.patch(
                     "agent_voice_input.session_ctx.read_workspace_shallow_files",

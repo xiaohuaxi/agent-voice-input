@@ -3815,7 +3815,7 @@ class SessionCtxTests(unittest.TestCase):
         self.assertLess(time.monotonic() - t_redos0, 0.25)
 
     def test_clean_worktree_repo_core_files_and_stage2_spelling_hint(self) -> None:
-        from agent_voice_input.session_ctx import SessionMatch, read_repo_core_files
+        from agent_voice_input.session_ctx import SessionMatch, read_repo_core_files, read_repo_structure
 
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -3841,11 +3841,11 @@ class SessionCtxTests(unittest.TestCase):
             subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=str(repo), env=git_env, check=True)
 
             core_files = read_repo_core_files(str(repo))
-            self.assertIn("core_router.py", core_files)
-            self.assertIn("voice_bridge.swift", core_files)
-            self.assertNotIn("__init__.py", core_files)
-            self.assertNotIn("test_core_router.py", core_files)
-            self.assertNotIn("guide.toml", core_files)
+            self.assertIn("src/pkg/core_router.py", core_files)
+            self.assertIn("src/pkg/voice_bridge.swift", core_files)
+            self.assertNotIn("src/pkg/__init__.py", core_files)
+            self.assertNotIn("tests/test_core_router.py", core_files)
+            self.assertNotIn("docs/guide.toml", core_files)
 
             # Deleted historical file in git log must NOT be returned as a live tracked repo file
             (repo / "src" / "pkg" / "obsolete_deleted.py").write_text("d = 0\n", encoding="utf-8")
@@ -3853,7 +3853,7 @@ class SessionCtxTests(unittest.TestCase):
             subprocess.run(["git", "commit", "-q", "-m", "add temp"], cwd=str(repo), env=git_env, check=True)
             subprocess.run(["git", "rm", "-q", "src/pkg/obsolete_deleted.py"], cwd=str(repo), env=git_env, check=True)
             subprocess.run(["git", "commit", "-q", "-m", "rm temp"], cwd=str(repo), env=git_env, check=True)
-            self.assertNotIn("obsolete_deleted.py", read_repo_core_files(str(repo)))
+            self.assertNotIn("src/pkg/obsolete_deleted.py", read_repo_core_files(str(repo)))
 
             # Timeout fallback returns [] cleanly without raising
             with mock.patch("subprocess.run", side_effect=subprocess.TimeoutExpired(cmd="git", timeout=0.05)):
@@ -3886,8 +3886,8 @@ class SessionCtxTests(unittest.TestCase):
                 repo_files_cache_ttl_sec=300.0,
             )
             with mock.patch(
-                "agent_voice_input.session_ctx.read_repo_core_files",
-                wraps=read_repo_core_files,
+                "agent_voice_input.session_ctx.read_repo_structure",
+                wraps=read_repo_structure,
             ) as spy_repo:
                 snap_clean = tracker.sync_session(
                     match=SessionMatch(cli="codex", session_id="cln-1", jsonl_path=str(jpath), cwd=str(repo), matched_by="test")
@@ -3899,7 +3899,7 @@ class SessionCtxTests(unittest.TestCase):
 
                 _, git_ctx_clean = tracker.get_refiner_context(snap_clean.session_key, include_git_status=True)
                 self.assertIn("repo_files (tracked, unchanged; spelling reference only):", git_ctx_clean)
-                self.assertIn("core_router.py", git_ctx_clean)
+                self.assertIn("src/pkg/core_router.py", git_ctx_clean)
                 # Cached by cwd (300s TTL): get_refiner_context reuses cached repo_files without re-spawning git!
                 self.assertEqual(spy_repo.call_count, 1)
 

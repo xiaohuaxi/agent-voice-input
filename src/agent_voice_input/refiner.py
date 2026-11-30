@@ -289,6 +289,7 @@ _TASK_REMINDER_CLOSE_LINE_OR_TAIL_RE = re.compile(
 _PROTOCOL_HEADER_MARKERS: tuple[str, ...] = (
     "[read-only background log",
     "[read-only prior session reference",
+    "additional context terms (read-only):",
 )
 _PROTOCOL_BLOCK_OPEN_RE = re.compile(
     r"<(session_reference_log|prior_session_reference|workspace_git_status)"
@@ -446,10 +447,13 @@ def format_workspace_git_block(git_context: str) -> str:
 
 
 def build_final_refiner_block(
-    draft_text: str, *, git_context: str = ""
+    draft_text: str, *, git_context: str = "", tail_vocabulary: str = ""
 ) -> str:
     parts: list[str] = []
-    if git_blk := format_workspace_git_block(git_context):
+    ws_body = "\n\n".join(
+        seg for seg in ((git_context or "").strip(), (tail_vocabulary or "").strip()) if seg
+    )
+    if git_blk := format_workspace_git_block(ws_body):
         parts.append(git_blk)
     parts.append(f"<asr_draft_to_clean>\n{draft_text.strip()}\n</asr_draft_to_clean>")
     parts.append(REFINER_TASK_REMINDER)
@@ -554,6 +558,7 @@ def attach_single_hop_context(
             single_hop_prepared=True,
             dynamic_hotwords=(),
             builtin_hotwords=(),
+            tail_vocabulary="",
         )
     context_blocks, git_ctx = build_refiner_context_chunks(
         cfg,
@@ -587,6 +592,7 @@ def build_refiner_request_blocks(
     workspace_cwd: str = "",
     vocabulary_hints: str = "",
     unbound_prior_chunk: str = "",
+    tail_vocabulary: str = "",
 ) -> tuple[list[str], str]:
     vocab_blk = vocabulary_hints.strip()
     if mode == "general":
@@ -603,7 +609,7 @@ def build_refiner_request_blocks(
     if vocab_blk:
         context_blocks = [vocab_blk, *context_blocks]
     return context_blocks, build_final_refiner_block(
-        clean_draft, git_context=git_ctx
+        clean_draft, git_context=git_ctx, tail_vocabulary=tail_vocabulary
     )
 
 
@@ -1166,6 +1172,7 @@ class BaseRefiner:
         workspace_cwd: str = "",
         vocabulary_hints: str = "",
         unbound_prior_chunk: str = "",
+        tail_vocabulary: str = "",
     ) -> RefinerResult:
         raise NotImplementedError
 
@@ -1279,6 +1286,7 @@ class NoopRefiner(BaseRefiner):
         workspace_cwd: str = "",
         vocabulary_hints: str = "",
         unbound_prior_chunk: str = "",
+        tail_vocabulary: str = "",
     ) -> RefinerResult:
         draft, single_hop = _unpack(asr_input)
         if single_hop and isinstance(asr_input, AsrResult):
@@ -1988,6 +1996,7 @@ class OpenAIResponsesRefiner(BaseRefiner):
         workspace_cwd: str = "",
         vocabulary_hints: str = "",
         unbound_prior_chunk: str = "",
+        tail_vocabulary: str = "",
     ) -> RefinerResult:
         model = self._select_request_model()
         if self.provider_name == "openai-compatible":
@@ -2023,6 +2032,7 @@ class OpenAIResponsesRefiner(BaseRefiner):
             workspace_cwd=workspace_cwd,
             vocabulary_hints=vocabulary_hints,
             unbound_prior_chunk=unbound_prior_chunk,
+            tail_vocabulary=tail_vocabulary,
         )
         ctx_chunks, ctx_chars = _measure_session_context_blocks(context_blocks)
         used_prior = any(b.startswith("<prior_session_reference") for b in context_blocks)
@@ -2857,6 +2867,7 @@ class GeminiRefiner(_HttpTransportRefiner):
         workspace_cwd: str = "",
         vocabulary_hints: str = "",
         unbound_prior_chunk: str = "",
+        tail_vocabulary: str = "",
     ) -> RefinerResult:
         model = self.cfg.refiner.effective_model("gemini")
         validate_effort_value(self.cfg.refiner.effort, "refiner.effort", allow_empty=True)
@@ -2890,6 +2901,7 @@ class GeminiRefiner(_HttpTransportRefiner):
             workspace_cwd=workspace_cwd,
             vocabulary_hints=vocabulary_hints,
             unbound_prior_chunk=unbound_prior_chunk,
+            tail_vocabulary=tail_vocabulary,
         )
         ctx_chunks, ctx_chars = _measure_session_context_blocks(context_blocks)
         used_prior = any(b.startswith("<prior_session_reference") for b in context_blocks)
@@ -2991,6 +3003,7 @@ class OpenAICompatibleRefiner(_HttpTransportRefiner):
         workspace_cwd: str = "",
         vocabulary_hints: str = "",
         unbound_prior_chunk: str = "",
+        tail_vocabulary: str = "",
     ) -> RefinerResult:
         model = self.cfg.refiner.effective_model(self.provider_name)
         if self.provider_name == "openai-compatible":
@@ -3036,6 +3049,7 @@ class OpenAICompatibleRefiner(_HttpTransportRefiner):
             workspace_cwd=workspace_cwd,
             vocabulary_hints=vocabulary_hints,
             unbound_prior_chunk=unbound_prior_chunk,
+            tail_vocabulary=tail_vocabulary,
         )
         ctx_chunks, ctx_chars = _measure_session_context_blocks(context_blocks)
         used_prior = any(b.startswith("<prior_session_reference") for b in context_blocks)
@@ -4531,6 +4545,7 @@ class AgyRefiner(BaseRefiner):
         workspace_cwd: str = "",
         vocabulary_hints: str = "",
         unbound_prior_chunk: str = "",
+        tail_vocabulary: str = "",
     ) -> RefinerResult:
         requested_model = self.cfg.refiner.effective_model("agy")
         validate_effort_value(self.cfg.refiner.effort, "refiner.effort", allow_empty=True)
@@ -4565,6 +4580,7 @@ class AgyRefiner(BaseRefiner):
             workspace_cwd=workspace_cwd,
             vocabulary_hints=vocabulary_hints,
             unbound_prior_chunk=unbound_prior_chunk,
+            tail_vocabulary=tail_vocabulary,
         )
         ctx_chunks, ctx_chars = _measure_session_context_blocks(context_blocks)
         used_prior = any(b.startswith("<prior_session_reference") for b in context_blocks)

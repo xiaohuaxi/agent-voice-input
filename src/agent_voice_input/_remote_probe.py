@@ -268,6 +268,14 @@ _REPO_CORE_EXTS = frozenset(
 )
 _REPO_TEST_FILE_RE = re.compile(r"^test_|(?:_test|\.test|\.spec)\.", re.IGNORECASE)
 _REPO_PRIORITY_ROOTS = frozenset({"src", "lib", "app", "pkg", "cmd", "internal"})
+S1_MAX_FILES = 20
+S1_MAX_SKILLS = 16
+S1_MAX_TOTAL_CHARS = 2000
+S1_MAX_PATH_SEGMENTS = 4
+STAGE1_SKILL_HOTWORDS_LIMIT = 6
+STAGE1_WORKSPACE_FILES_LIMIT = 8
+_SKILL_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+_S1_PATH_SEG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 _SHALLOW_SKIP_DIRS_LOW = frozenset(
     d.lower()
     for d in (
@@ -4017,7 +4025,287 @@ def _read_remote_git_status(real_cwd: str) -> tuple[str, list[str]]:
     return "\n".join(kept), hw
 
 
-def _read_remote_repo_files(real_cwd: str, max_files: int = 20) -> list[str]:
+def _decode_nul_git_paths(stdout: bytes, *, max_bytes: int = 262144) -> list[str]:
+    """Decode NUL-delimited git output, discarding any truncated trailing non-NUL entry."""
+    if not stdout:
+        return []
+    chunk = stdout[:max_bytes] if len(stdout) > max_bytes else stdout
+    if not chunk.endswith(b"\0"):
+        last_nul = chunk.rfind(b"\0")
+        chunk = chunk[:last_nul] if last_nul != -1 else b""
+    if not chunk:
+        return []
+    return [seg.decode("utf-8", errors="replace") for seg in chunk.split(b"\0") if seg]
+
+
+def _validate_s1_rel_path(raw: str) -> str:
+    """Validate and normalize a compact relative repository path for S1 rendering."""
+    s = (raw or "").strip()
+    if not s or len(s) > 128:
+        return ""
+    if s.startswith("/") or "\\" in s or ":" in s or "<" in s or ">" in s or "," in s:
+        return ""
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in s):
+        return ""
+    parts = s.split("/")
+    if not (1 <= len(parts) <= S1_MAX_PATH_SEGMENTS):
+        return ""
+    for seg in parts:
+        if not seg or seg in (".", "..") or not _S1_PATH_SEG_RE.match(seg):
+            return ""
+    return "/".join(parts)
+
+
+def _extract_skill_name_from_rel_path(raw: str) -> str:
+    """Extract a validated skill name from ``.agents/skills/<name>/SKILL.md``."""
+    s = (raw or "").strip()
+    if not s or "\\" in s or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in s):
+        return ""
+    parts = s.split("/")
+    if len(parts) == 4 and parts[0] == ".agents" and parts[1] == "skills" and parts[3] == "SKILL.md":
+        name = parts[2]
+        if _SKILL_NAME_RE.match(name):
+            return name
+    return ""
+
+
+def _scan_local_skill_names_dir(
+    real_cwd: str, *, max_skills: int = S1_MAX_SKILLS, max_entries: int = 128
+) -> list[str]:
+    """Bounded one-level metadata scan of ``<real_cwd>/.agents/skills/*/SKILL.md`` (no git subprocess)."""
+    if not real_cwd:
+        return []
+    skills_root = os.path.join(real_cwd, ".agents", "skills")
+    try:
+        if os.path.islink(os.path.join(real_cwd, ".agents")) or os.path.islink(skills_root):
+            return []
+        if not os.path.isdir(skills_root):
+            return []
+    except OSError:
+        return []
+    found: dict[str, str] = {}
+    scanned = 0
+    try:
+        with os.scandir(skills_root) as it:
+            for entry in it:
+                if scanned >= max_entries:
+                    break
+                scanned += 1
+                name = entry.name
+                if not _SKILL_NAME_RE.match(name):
+                    continue
+                try:
+                    if not entry.is_dir(follow_symlinks=False):
+                        continue
+                    skill_md = os.path.join(entry.path, "SKILL.md")
+                    if not os.path.islink(skill_md) and os.path.isfile(skill_md):
+                        found.setdefault(name.lower(), name)
+                except OSError:
+                    continue
+    except OSError:
+        return []
+    ordered = [found[k] for k in sorted(found)]
+    return ordered[: max(0, int(max_skills))]
+
+
+def _fit_s1_items_to_budget(
+    items: Sequence[str], *, header: str, budget_chars: int
+) -> tuple[list[str], int]:
+    """Keep whole S1 items within ``budget_chars`` including ``header`` and ``', '`` separators."""
+    if not items or budget_chars <= len(header):
+        return [], 0
+    kept: list[str] = []
+    used = len(header)
+    for item in items:
+        add = len(item) + (2 if kept else 0)
+        if used + add > budget_chars:
+            break
+        kept.append(item)
+        used += add
+    return kept, (used if kept else 0)
+
+
+def select_repo_structure_from_git(
+    ls_files_entries: Sequence[str],
+    log_entries: Sequence[str] = (),
+    *,
+    max_files: int = S1_MAX_FILES,
+    max_skills: int = S1_MAX_SKILLS,
+    max_total_chars: int = S1_MAX_TOTAL_CHARS,
+) -> tuple[list[str], list[str]]:
+    """Pure shared S1 selector: extract skills FIRST, then select validated compact relative paths."""
+    skills_by_low: dict[str, str] = {}
+    tracked: list[str] = []
+    seen_tracked_low: set[str] = set()
+
+    for raw in ls_files_entries:
+        skill_name = _extract_skill_name_from_rel_path(raw)
+        if skill_name:
+            skills_by_low.setdefault(skill_name.lower(), skill_name)
+            continue
+        rel = _validate_s1_rel_path(raw)
+        if not rel:
+            continue
+        parts = rel.split("/")
+        bname = parts[-1]
+        if bname in _REPO_SKIP_BASES:
+            continue
+        _, ext = os.path.splitext(bname)
+        if ext.lower() not in _REPO_CORE_EXTS or _REPO_TEST_FILE_RE.search(bname):
+            continue
+        if _REPO_SKIP_DIRS.intersection(parts[:-1]):
+            continue
+        low = rel.lower()
+        if low not in seen_tracked_low:
+            seen_tracked_low.add(low)
+            tracked.append(rel)
+
+    ordered_skills = [skills_by_low[k] for k in sorted(skills_by_low)][: max(0, int(max_skills))]
+
+    selected_files: list[str] = []
+    if tracked and max_files > 0:
+        live = set(tracked)
+        seen_out_low: set[str] = set()
+        for raw_p in log_entries:
+            pc = _validate_s1_rel_path(raw_p)
+            if pc and pc in live:
+                low = pc.lower()
+                if low not in seen_out_low:
+                    seen_out_low.add(low)
+                    selected_files.append(pc)
+                    if len(selected_files) >= max_files:
+                        break
+        if len(selected_files) < max_files:
+            tracked.sort(
+                key=lambda p: (
+                    p.count("/") - (1 if p.split("/", 1)[0] in _REPO_PRIORITY_ROOTS else 0),
+                    p.lower(),
+                )
+            )
+            for p in tracked:
+                low = p.lower()
+                if low not in seen_out_low:
+                    seen_out_low.add(low)
+                    selected_files.append(p)
+                    if len(selected_files) >= max_files:
+                        break
+
+    eff_budget = max(0, int(max_total_chars))
+    skills_hdr = "skills (spelling reference only): "
+    files_hdr = "repo_files (tracked, unchanged; spelling reference only): "
+    kept_skills, skills_used = _fit_s1_items_to_budget(
+        ordered_skills, header=skills_hdr, budget_chars=eff_budget
+    )
+    rem_for_files = eff_budget - (skills_used + 2 if skills_used else 0)
+    kept_files, _ = _fit_s1_items_to_budget(
+        selected_files, header=files_hdr, budget_chars=rem_for_files
+    )
+    return kept_files, kept_skills
+
+
+def format_s1_workspace_sections(
+    *,
+    cwd: str = "",
+    git_status: str = "",
+    git_hotwords: Sequence[str] = (),
+    repo_files: Sequence[str] = (),
+    shallow_files: Sequence[str] = (),
+    skill_names: Sequence[str] = (),
+    max_s1_chars: int = S1_MAX_TOTAL_CHARS,
+) -> str:
+    """Format unified ``<workspace_git_status>`` body for local and SSH remote workspaces."""
+    sections: list[str] = []
+    if cwd:
+        sections.append(f"cwd: {cwd}")
+    if git_status:
+        sections.append(f"git_status:\n{git_status}")
+    eff_budget = max(0, int(max_s1_chars))
+    clean_skills = [s.strip() for s in skill_names if isinstance(s, str) and _SKILL_NAME_RE.match(s.strip())]
+    skills_hdr = "skills (spelling reference only): "
+    kept_skills, skills_used = _fit_s1_items_to_budget(
+        clean_skills[:S1_MAX_SKILLS], header=skills_hdr, budget_chars=eff_budget
+    )
+    rem_for_files = eff_budget - (skills_used + 2 if skills_used else 0)
+    if git_hotwords:
+        sections.append("changed_files: " + ", ".join(git_hotwords[:30]))
+    elif repo_files:
+        files_hdr = "repo_files (tracked, unchanged; spelling reference only): "
+        kept_files, _ = _fit_s1_items_to_budget(
+            list(repo_files[:S1_MAX_FILES]), header=files_hdr, budget_chars=rem_for_files
+        )
+        if kept_files:
+            sections.append(files_hdr + ", ".join(kept_files))
+    elif shallow_files:
+        ws_hdr = "workspace_files (local folder; spelling reference only): "
+        kept_shallow, _ = _fit_s1_items_to_budget(
+            list(shallow_files[:S1_MAX_FILES]), header=ws_hdr, budget_chars=rem_for_files
+        )
+        if kept_shallow:
+            sections.append(ws_hdr + ", ".join(kept_shallow))
+    if kept_skills:
+        sections.append(skills_hdr + ", ".join(kept_skills))
+    return "\n\n".join(sections)
+
+
+def _file_stems_for_hotwords_pure(
+    filenames: Sequence[str], *, limit: int = STAGE1_WORKSPACE_FILES_LIMIT
+) -> list[str]:
+    """Extract clean file stems from basenames or relative paths (never leaking ``/`` into ASR hotwords)."""
+    out: list[str] = []
+    seen_low: set[str] = set()
+    for fname in filenames:
+        if len(out) >= limit:
+            break
+        base = os.path.basename(str(fname).replace("\\", "/")).strip()
+        stem = os.path.splitext(base)[0].strip()
+        if not stem or len(stem) > 48 or stem.isdigit():
+            continue
+        min_len = 2 if any(ord(ch) > 127 for ch in stem) else 3
+        if len(stem) >= min_len and (low := stem.lower()) not in seen_low:
+            seen_low.add(low)
+            out.append(stem)
+    return out
+
+
+def merge_dynamic_hotwords(
+    *,
+    skill_names: Sequence[str] = (),
+    turn_hotwords: Sequence[str] = (),
+    git_hotwords: Sequence[str] = (),
+    workspace_files: Sequence[str] = (),
+    prior_hotwords: Sequence[str] = (),
+    git_limit: int = 16,
+    file_limit: int = STAGE1_WORKSPACE_FILES_LIMIT,
+    skill_limit: int = STAGE1_SKILL_HOTWORDS_LIMIT,
+) -> list[str]:
+    """Single shared dynamic-bucket merger: skills highest priority, workspace files capped at 8."""
+    clean_skills = [
+        s.strip()
+        for s in skill_names
+        if isinstance(s, str) and _SKILL_NAME_RE.match(s.strip())
+    ][: max(0, int(skill_limit))]
+    kept_git = list(git_hotwords[: max(0, int(git_limit))])
+    file_stems = (
+        _file_stems_for_hotwords_pure(workspace_files, limit=max(0, int(file_limit)))
+        if (workspace_files and not kept_git)
+        else []
+    )
+    out: list[str] = []
+    seen_low: set[str] = set()
+    for w in (*clean_skills, *turn_hotwords, *kept_git, *file_stems, *prior_hotwords):
+        s = str(w).strip()
+        if not s:
+            continue
+        low = s.lower()
+        if low not in seen_low:
+            seen_low.add(low)
+            out.append(s)
+    return out
+
+
+def _read_remote_repo_structure(
+    real_cwd: str, max_files: int = S1_MAX_FILES
+) -> tuple[list[str], list[str]]:
     git_bin = _resolve_remote_tool_bin("git")
     base = [git_bin, "--no-optional-locks", "-c", "core.fsmonitor=false", "-C", real_cwd]
     git_env = {**os.environ, "GIT_NO_LAZY_FETCH": "1"}
@@ -4037,49 +4325,22 @@ def _read_remote_repo_files(real_cwd: str, max_files: int = 20) -> list[str]:
             return []
         if p.returncode != 0:
             return []
-        return [s.decode("utf-8", errors="replace") for s in p.stdout[:262144].split(b"\0") if s]
+        return _decode_nul_git_paths(p.stdout, max_bytes=262144)
 
-    tracked: list[str] = []
-    for rel in _run_nul(
+    ls_entries = _run_nul(
         ["ls-files", "-z", "--", ":(glob)*", ":(glob)*/*", ":(glob)*/*/*", ":(glob)*/*/*/*"]
-    ):
-        r = rel.strip()
-        if not r or "\n" in r or "\r" in r:
-            continue
-        parts = r.split("/")
-        bname = parts[-1]
-        if not bname or bname in _REPO_SKIP_BASES:
-            continue
-        _, ext = os.path.splitext(bname)
-        if ext.lower() not in _REPO_CORE_EXTS or _REPO_TEST_FILE_RE.search(bname):
-            continue
-        if not _REPO_SKIP_DIRS.intersection(parts[:-1]):
-            tracked.append(r)
-    if not tracked:
-        return []
-    live = set(tracked)
-    out: list[str] = []
-    seen_low: set[str] = set()
-    for p in _run_nul(["log", "-z", "-n", "12", "--no-merges", "--no-renames", "--name-only", "--format="]):
-        pc = p.strip()
-        if pc in live:
-            b = os.path.basename(pc)
-            if b.lower() not in seen_low:
-                seen_low.add(b.lower())
-                out.append(b)
-                if len(out) >= max_files:
-                    return out
-    tracked.sort(
-        key=lambda p: p.count("/") - (1 if p.split("/", 1)[0] in _REPO_PRIORITY_ROOTS else 0)
     )
-    for p in tracked:
-        b = os.path.basename(p)
-        if b.lower() not in seen_low:
-            seen_low.add(b.lower())
-            out.append(b)
-            if len(out) >= max_files:
-                break
-    return out
+    if not ls_entries:
+        return [], _scan_local_skill_names_dir(real_cwd)
+    log_entries = _run_nul(
+        ["log", "-z", "-n", "12", "--no-merges", "--no-renames", "--name-only", "--format="]
+    )
+    return select_repo_structure_from_git(ls_entries, log_entries, max_files=max_files)
+
+
+def _read_remote_repo_files(real_cwd: str, max_files: int = S1_MAX_FILES) -> list[str]:
+    files, _ = _read_remote_repo_structure(real_cwd, max_files=max_files)
+    return files
 
 
 def _read_remote_shallow_files(
@@ -4233,6 +4494,7 @@ def run_probe(
     git_hotwords: list[str] = []
     repo_files: list[str] = []
     shallow_files: list[str] = []
+    skill_names: list[str] = []
 
     if include_git and eff_cwd and not _is_broad_or_unsafe_workspace_dir(eff_cwd, home):
         try:
@@ -4246,10 +4508,14 @@ def run_probe(
         ):
             if _has_git_worktree(real_cwd, home):
                 git_status, git_hotwords = _read_remote_git_status(real_cwd)
-                if include_repo_files and not git_hotwords:
-                    repo_files = _read_remote_repo_files(real_cwd)
+                if include_repo_files:
+                    if not git_hotwords:
+                        repo_files, skill_names = _read_remote_repo_structure(real_cwd)
+                    else:
+                        skill_names = _scan_local_skill_names_dir(real_cwd)
             elif include_repo_files:
                 shallow_files = _read_remote_shallow_files(real_cwd, home)
+                skill_names = _scan_local_skill_names_dir(real_cwd)
 
     resp: dict[str, Any] = {
         "ok": True,
@@ -4265,6 +4531,7 @@ def run_probe(
         "git_hotwords": git_hotwords,
         "repo_files": repo_files,
         "shallow_files": shallow_files,
+        "skill_names": skill_names,
         "files_included": bool(include_git and include_repo_files),
     }
     if not is_not_modified:

@@ -5,6 +5,7 @@ from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 import errno
 import fcntl
+import html
 import os
 from pathlib import Path
 import re
@@ -3135,6 +3136,97 @@ def format_stage2_vocabulary_hints(
         f"{body}\n"
         "</vocabulary_hints>"
     )
+
+
+DYNAMIC_TAIL_VOCAB_PREFIX: str = "Additional context terms (read-only): "
+DYNAMIC_TAIL_MAX_ITEMS: int = 16
+DYNAMIC_TAIL_MAX_CHARS: int = 400
+
+
+def extract_vocab_block_stats(blocks: Sequence[str]) -> tuple[set[str], int, int]:
+    """Extract lowercase canonical terms and consumed item/char counts from ``<vocabulary_hints>`` blocks."""
+    lows: set[str] = set()
+    used_items = 0
+    used_chars = 0
+    entry_lines = 0
+    for blk in blocks:
+        if not blk.lstrip().startswith("<vocabulary_hints"):
+            continue
+        for raw_ln in blk.splitlines():
+            ln = raw_ln.strip()
+            if (
+                not ln
+                or ln.lower().startswith("<vocabulary_hints")
+                or ln.lower() == "</vocabulary_hints>"
+                or ln == STAGE2_VOCABULARY_HINTS_PREAMBLE
+            ):
+                continue
+            used_chars += len(ln) + (1 if entry_lines else 0)
+            entry_lines += 1
+            head = ln.split(" (ASR has misheard as:", 1)[0].strip()
+            lows.add(html.unescape(head).lower())
+            used_items += 1
+    return lows, used_items, used_chars
+
+
+def _is_safe_dynamic_tail_term(raw: str) -> bool:
+    if not raw or "," in raw or "<" in raw or ">" in raw:
+        return False
+    return not any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw)
+
+
+def format_dynamic_tail_vocabulary(
+    dynamic_terms: Sequence[str],
+    *,
+    mode: str = "agent",
+    vocabulary_block: str = "",
+    manual_entries: Sequence[HotwordEntry] = (),
+    personal_hotwords: Sequence[str] = (),
+    max_items: int = DYNAMIC_TAIL_MAX_ITEMS,
+    max_chars: int = DYNAMIC_TAIL_MAX_CHARS,
+    prefix: str = DYNAMIC_TAIL_VOCAB_PREFIX,
+    include_prefix_in_char_budget: bool = True,
+) -> str:
+    """Format deduplicated dynamic context terms within item/char and Block 0 remaining budgets.
+
+    Excludes personal canonical terms and all manual aliases (case-insensitively), rejects
+    control/newline/comma/tag injection entries, and never truncates individual terms.
+    """
+    if (mode or "agent").strip().lower() == "general" or not dynamic_terms:
+        return ""
+    blocks = (vocabulary_block,) if vocabulary_block.strip() else ()
+    blk_lows, used_items, used_chars = extract_vocab_block_stats(blocks)
+    rem_items = max(0, STAGE2_HOTWORDS_MAX_ITEMS - used_items)
+    rem_chars = max(0, STAGE2_HOTWORDS_MAX_CHARS - used_chars - (1 if used_chars > 0 else 0))
+    eff_max_items = min(max(0, int(max_items)), rem_items)
+    eff_max_chars = min(max(0, int(max_chars)), rem_chars)
+    prefix_cost = len(prefix) if include_prefix_in_char_budget else 0
+    if eff_max_items <= 0 or eff_max_chars <= prefix_cost:
+        return ""
+
+    covered_lows = (
+        blk_lows
+        | {e.term.lower() for e in manual_entries}
+        | {a.lower() for e in manual_entries for a in e.aliases}
+        | {w.strip().lower() for w in personal_hotwords if w.strip()}
+    )
+
+    kept: list[str] = []
+    used = prefix_cost
+    for raw in dedupe_hotwords_ci(dynamic_terms):
+        if not _is_safe_dynamic_tail_term(raw):
+            continue
+        if raw.lower() in covered_lows:
+            continue
+        esc = " ".join(raw.replace("&", "&amp;").split())
+        add = len(esc) + (2 if kept else 0)
+        if used + add > eff_max_chars:
+            continue
+        kept.append(esc)
+        used += add
+        if len(kept) >= eff_max_items:
+            break
+    return f"{prefix}{', '.join(kept)}" if kept else ""
 
 
 def summarize_stage2_hotwords_budget(

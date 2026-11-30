@@ -54,6 +54,7 @@ class AsrContext:
     dynamic_hotwords: tuple[str, ...] = ()
     builtin_hotwords: tuple[str, ...] = ()
     hotwords_bucketed: bool = False
+    tail_vocabulary: str | None = None
 
 
 _TokenUsageTuple = tuple[int | None, int | None, int | None, int | None]

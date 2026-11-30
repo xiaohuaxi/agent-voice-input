@@ -59,6 +59,7 @@ from .control_ipc import (
     generate_utterance_id,
 )
 from .hotwords import (
+    format_dynamic_tail_vocabulary,
     format_stage2_vocabulary_hints,
     load_hotwords_table,
     order_stage1_entries,
@@ -749,6 +750,7 @@ class _Stage1State:
     snap: SessionSnapshot | None = None
     workspace_cwd: str = ""
     vocabulary_hints: str = ""
+    tail_vocabulary: str = ""
     unbound_prior_chunk: str = ""
     remote_vetoed: bool = False
     asr_ctx_dialog: str = ""
@@ -1376,10 +1378,12 @@ def _resolve_stage1_context(
     hw_path = resolve_personal_hotwords_path(env)
     if hw_path is not None:
         hw_table = load_hotwords_table(hw_path, env=env)
-        personal_hw = tuple(e.term for e in order_stage1_entries(hw_table.entries))
-        stage2_entries = order_stage2_entries(hw_table.entries)
+        manual_entries = hw_table.entries
+        personal_hw = tuple(e.term for e in order_stage1_entries(manual_entries))
+        stage2_entries = order_stage2_entries(manual_entries)
         st.vocabulary_hints = format_stage2_vocabulary_hints(stage2_entries)
     else:
+        manual_entries = ()
         personal_hw = ()
         st.vocabulary_hints = ""
     asr_ctx = tracker.build_asr_context(
@@ -1390,6 +1394,14 @@ def _resolve_stage1_context(
         language=_resolve_effective_ui_language(cfg, env=env, platform=platform),
     )
     asr_ctx.manual_hotwords_loaded = True
+    st.tail_vocabulary = format_dynamic_tail_vocabulary(
+        asr_ctx.dynamic_hotwords,
+        mode=eff_mode,
+        vocabulary_block=st.vocabulary_hints,
+        manual_entries=manual_entries,
+        personal_hotwords=personal_hw,
+    )
+    asr_ctx.tail_vocabulary = st.tail_vocabulary
     st.asr_ctx_dialog = asr_ctx.dialog_text
     if attach_single_hop:
         asr_ctx = attach_single_hop_context(
@@ -1737,6 +1749,8 @@ def run_pipeline_once(
             }
             if st.vocabulary_hints:
                 refine_kw["vocabulary_hints"] = st.vocabulary_hints
+            if st.tail_vocabulary:
+                refine_kw["tail_vocabulary"] = st.tail_vocabulary
             if st.unbound_prior_chunk:
                 refine_kw["unbound_prior_chunk"] = st.unbound_prior_chunk
             ref_res = eff_refiner.refine(st.asr_res, **refine_kw)

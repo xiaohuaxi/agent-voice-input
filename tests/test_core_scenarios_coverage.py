@@ -1542,7 +1542,7 @@ class TestCrossLayerHighValueScenarios(unittest.TestCase):
             self.assertTrue(r_ws["ok"])
             self.assertEqual(r_ws["matched_by"], "remote_cwd_only")
             if has_git:
-                self.assertIn("engine_core.py", r_ws["repo_files"])
+                self.assertIn("src/engine_core.py", r_ws["repo_files"])
                 # Dirty file exercises `_read_remote_git_status` hotword extraction
                 (git_repo / "src" / "dirty_worker.py").write_text("X = 2\n", encoding="utf-8")
                 r_dirty = _remote_probe.run_probe(
