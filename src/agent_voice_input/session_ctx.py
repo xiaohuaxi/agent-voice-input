@@ -3485,14 +3485,17 @@ class SessionTracker:
                         return False
                 if cand.cli == "claude":
                     if rec_agent_pid > 0 and rec_agent_pid in darwin_argvs:
-                        _, p_excl, _ = _parse_claude_argv_intent(darwin_argvs[rec_agent_pid])
-                        if cand.session_id in p_excl:
+                        p_sid, p_excl, _ = _parse_claude_argv_intent(darwin_argvs[rec_agent_pid])
+                        if cand.session_id in p_excl or (p_sid and p_sid != cand.session_id):
                             return False
-                    else:
+                    elif rec_agent_pid <= 0:
                         pane_cl_pids = [pid for pid, cli_k in darwin_agents if cli_k == "claude"]
-                        if pane_cl_pids and any(
-                            cand.session_id in _parse_claude_argv_intent(darwin_argvs.get(p, ()))[1]
-                            for p in pane_cl_pids
+                        if pane_cl_pids and not self._darwin_claude_pids_corroborate_cand(
+                            cand,
+                            pane_cl_pids,
+                            darwin_argvs,
+                            darwin_starts,
+                            reject_if_any_fork_excluded=True,
                         ):
                             return False
                 if rec_agent_pid <= 0 and cand.cli == "codex" and cand.jsonl_path:
@@ -3947,44 +3950,15 @@ class SessionTracker:
                         if cand.jsonl_mtime < min(starts) - PROC_START_TOLERANCE_SEC:
                             return False
                 elif cand.cli == "claude":
-                    eff_wsl = _effective_is_wsl(env=self.env)
-                    cl_proj_dir = _safe_wsl_dir(self.home / ".claude" / "projects", wsl=eff_wsl)
                     claude_pids = [pid for pid, cli_k in tty_agents if cli_k == "claude"]
-                    fresh_eligible_pids: list[int] = []
-                    unpinned_resume_pids: list[tuple[int, set[str]]] = []
-                    for p in claude_pids:
-                        p_sid, p_excl, p_res = _parse_claude_argv_intent(tty_argvs.get(p, ()))
-                        if cand.session_id in p_excl:
-                            continue
-                        if p_sid == cand.session_id:
-                            return True
-                        if p_res:
-                            unpinned_resume_pids.append((p, p_excl))
-                        else:
-                            fresh_eligible_pids.append(p)
-                    if unpinned_resume_pids:
-                        open_by_pid, _ = _query_pids_open_files_and_cwds(
-                            [p for p, _ in unpinned_resume_pids], None
-                        )
-                        for p, p_excl in unpinned_resume_pids:
-                            fd_map = _extract_claude_fd_matches(
-                                open_by_pid.get(p, ()),
-                                cl_proj_dir,
-                                p_excl,
-                                wsl=eff_wsl,
-                            )
-                            if len(fd_map) == 1 and cand.session_id in fd_map:
-                                return True
-                    if not fresh_eligible_pids:
+                    if claude_pids and not self._darwin_claude_pids_corroborate_cand(
+                        cand,
+                        claude_pids,
+                        tty_argvs,
+                        tty_starts,
+                        reject_if_any_fork_excluded=True,
+                    ):
                         return False
-                    starts = [
-                        tty_starts[p]
-                        for p in fresh_eligible_pids
-                        if tty_starts.get(p, 0.0) > 0.0
-                    ]
-                    if starts and cand.jsonl_mtime > 0.0:
-                        if cand.jsonl_mtime < min(starts) - PROC_START_TOLERANCE_SEC:
-                            return False
                 elif cand.cli == "agy" and cand.session_id:
                     agy_root = self.home / ".gemini"
                     open_by_pid, _ = _query_pids_open_files_and_cwds(
@@ -4047,29 +4021,79 @@ class SessionTracker:
             )
         if cand.cli == "claude" and cand.cwd:
             eff_wsl = _effective_is_wsl(env=self.env)
-            cl_proj_dir = _safe_wsl_dir(self.home / ".claude" / "projects", wsl=eff_wsl)
             files_by_pid, cwd_by_pid = _query_pids_open_files_and_cwds(matching_pids, None)
-            for pid, pcwd in cwd_by_pid.items():
-                if not (pcwd and _cwd_match_rank(pcwd, cand.cwd, self.home, wsl=eff_wsl) > 0):
-                    continue
-                p_sid, p_excl, p_res = _parse_claude_argv_intent(argv_by_pid.get(pid, ()))
-                if cand.session_id in p_excl:
-                    continue
-                if p_sid == cand.session_id:
+            cwd_claude_pids = [
+                pid
+                for pid, pcwd in cwd_by_pid.items()
+                if pcwd and _cwd_match_rank(pcwd, cand.cwd, self.home, wsl=eff_wsl) > 0
+            ]
+            if not cwd_claude_pids:
+                return False
+            return self._darwin_claude_pids_corroborate_cand(
+                cand,
+                cwd_claude_pids,
+                argv_by_pid,
+                ps_starts,
+                files_by_pid=files_by_pid,
+            )
+        return True
+
+    def _darwin_claude_pids_corroborate_cand(
+        self,
+        cand: SessionMatch,
+        claude_pids: Sequence[int],
+        argv_by_pid: Mapping[int, Sequence[str]],
+        starts_by_pid: Mapping[int, float],
+        *,
+        files_by_pid: Mapping[int, Sequence[str]] | None = None,
+        reject_if_any_fork_excluded: bool = False,
+    ) -> bool:
+        """Shared Darwin Claude live-identity verifier across tmux pane titles, TTYs, and ps rows."""
+        eff_wsl = _effective_is_wsl(env=self.env)
+        cl_proj_dir = _safe_wsl_dir(self.home / ".claude" / "projects", wsl=eff_wsl)
+        intents: list[tuple[int, str, set[str], bool]] = []
+        for p in claude_pids:
+            p_sid, p_excl, p_res = _parse_claude_argv_intent(argv_by_pid.get(p, ()))
+            if reject_if_any_fork_excluded and cand.session_id in p_excl:
+                return False
+            intents.append((p, p_sid, p_excl, p_res))
+        fresh_eligible_pids: list[int] = []
+        unpinned_resume_pids: list[tuple[int, set[str]]] = []
+        for p, p_sid, p_excl, p_res in intents:
+            if cand.session_id in p_excl:
+                continue
+            if p_sid == cand.session_id:
+                return True
+            if p_sid:
+                # Explicitly pinned to a DIFFERENT UUID (e.g. `claude --resume A` while stale
+                # title points to B): skip this PID instead of falling through to mtime checks.
+                continue
+            if p_res:
+                unpinned_resume_pids.append((p, p_excl))
+            else:
+                fresh_eligible_pids.append(p)
+        if unpinned_resume_pids:
+            if files_by_pid is not None:
+                open_by_pid: Mapping[int, Sequence[str]] = files_by_pid
+            else:
+                open_by_pid, _ = _query_pids_open_files_and_cwds(
+                    [p for p, _ in unpinned_resume_pids], None
+                )
+            for p, p_excl in unpinned_resume_pids:
+                fd_map = _extract_claude_fd_matches(
+                    open_by_pid.get(p, ()),
+                    cl_proj_dir,
+                    p_excl,
+                    wsl=eff_wsl,
+                )
+                if len(fd_map) == 1 and cand.session_id in fd_map:
                     return True
-                if p_res:
-                    fd_map = _extract_claude_fd_matches(
-                        files_by_pid.get(pid, ()),
-                        cl_proj_dir,
-                        p_excl,
-                        wsl=eff_wsl,
-                    )
-                    if len(fd_map) == 1 and cand.session_id in fd_map:
-                        return True
-                    continue
-                pstart = ps_starts.get(pid, 0.0)
-                if pstart <= 0.0 or cand.jsonl_mtime <= 0.0 or cand.jsonl_mtime >= pstart - PROC_START_TOLERANCE_SEC:
-                    return True
+        if not fresh_eligible_pids:
+            return False
+        if any(starts_by_pid.get(p, 0.0) <= 0.0 for p in fresh_eligible_pids):
+            return True
+        starts = [starts_by_pid[p] for p in fresh_eligible_pids]
+        if cand.jsonl_mtime > 0.0 and cand.jsonl_mtime < min(starts) - PROC_START_TOLERANCE_SEC:
             return False
         return True
 

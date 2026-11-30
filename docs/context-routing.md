@@ -41,10 +41,10 @@
    - **统一「正证据」防反向误绑（本地 + 远端同治）**：在既有本地 `ps` 查询上附带 `etime=`（不新增子进程；Linux/远端读取 `/proc/stat` `btime` 与 `/proc/<pid>/stat` 推算进程启动时间戳）。当窗口内存在存活交互式 CLI 进程但尚无精确注册表/标题指纹命中时：
      - **显式 Claude `--resume <UUID>` / `--session-id <UUID>`（无 `--fork-session`）**：明确指定的 UUID 优先级高于进程打开的任意 `.jsonl` 文件描述符（避免只读打开历史日志推翻显式目标）；
      - **Claude `--fork-session`**：在所有路径（含 `tmux` 标题复核：无绑定具体非分叉 PID 时，窗格内任意 Claude 进程排除了该父 UUID 即拒绝残留父标题）排除被分叉的父 UUID，仅认 `mtime >= proc_start - 2s` 正证据或唯一打开的新日志 FD；
-     - **Claude `--resume <name>`（非 UUID 名称）与 `--continue` / `-c`（无精确钩子/标题且未观测到唯一打开的根日志 FD）**：一律不猜测同目录新旧日志，也不认可残留旧标题或误判为全新第 0 句 CLI，安全返回空（回退 Layer 0/1 工作区信息，待明确身份或唯一打开的根 `.jsonl` FD 出现后再绑定；Linux、macOS `lsof` 与 SSH 统一按此规则执行；同时打开多份不同根日志且无显式 UUID 时保持歧义不盲猜）；
+     - **Claude `--resume <name>`（非 UUID 名称）与 `--continue` / `-c`（无精确钩子/标题且未观测到唯一打开的根日志 FD）**：在本地 Linux `/proc`、macOS 普通 TTY / `ps` / 本地 `tmux` 无注册标题捷径及 SSH `/proc` 活跃进程扫描路径上，一律不猜测同目录新旧日志，也不认可残留旧标题或误判为全新第 0 句 CLI，安全返回空（回退 Layer 0/1 工作区信息，待明确身份或唯一打开的根 `.jsonl` FD 出现后再绑定；同时打开多份不同根日志且无显式 UUID 时保持歧义不盲猜；此外在 macOS 本地 TTY、`ps` 与 `tmux` 无注册标题路径上，若进程已显式固定为另一 UUID 则直接跳过该 PID，不再落入 `mtime` 判定；注：普通非 `tmux` SSH 窗口带显式 `[#id8]` / UUID 标签且无活跃 `/proc` 或注册表命中时，Tier 1 仍按第 3.3 节约定回退查远端会话存储目录）；
      - **纯新建 Claude 会话（含单独显式指定新 ID 的 `claude --session-id <新 UUID>`）**：严守 `mtime >= proc_start - 2s` 正证据，未落盘前开放本地第 0 句冷启动门控（`--session-id` 同步约束落盘后的目标日志归属）；
      - **Codex CLI**：若已观察到进程打开的文件描述符列表却未打开任何 `rollout-*.jsonl`，直接判为尚未落盘的第 0 句、不再落盘回退扫描旧 `rollout`；
-     - **Antigravity CLI（`agy`）**：历史与会话发现同步只读 `~/.gemini/antigravity-cli/conversation_summaries.db`（SQL 层按 JSON 边界模式过滤，并从**实际剩余预算**分配有界时间片且为已发现的非 AGY 冷候选预留深读保底余量，避免拥挤索引耗尽 Claude/Codex 深读预算；按 CID 补查同时保留子会话否决与软链别名目录正向匹配；DB 锁忙或读取异常时跳过 AGY 磁盘回退并不冻结不完整结果；单源预算超限时已核验健康来源仍可提供正文并立即跨轮冻结，同时在直接同步与第 0→1 句交接中保留热词扫描完成态，热词未齐时按短冷却补查全量来源）。
+     - **Antigravity CLI（`agy`）**：历史与会话发现同步只读 `~/.gemini/antigravity-cli/conversation_summaries.db`（SQL 层按 JSON 边界模式过滤，元数据阶段从**实际剩余预算**分配有界时间片；深读阶段在启用时间预算且未缓存 AGY 排在未缓存非 AGY 候选之前时，先验证最新一条未缓存非 AGY 冷候选再按序继续，并保留超时后的非 AGY 深读保底，最终结果仍按 `mtime` 降序与丰富度分桶择优，避免较新但低价值或耗时的 AGY 日志在深读阶段挤掉健康 Claude/Codex 候选；按 CID 补查同时保留子会话否决与软链别名目录正向匹配；DB 锁忙或读取异常时跳过 AGY 磁盘回退并不冻结不完整结果；单源预算超限时已核验健康来源仍可提供正文并立即跨轮冻结，同时在直接同步与第 0→1 句交接中保留热词扫描完成态，热词未齐时按短冷却补查全量来源）。
    - **WSL2 / Linux `/proc` 扫描**：扫描非 `tmux` 的存活交互式 CLI 根进程（Codex 核对打开的 `rollout-*.jsonl` 首行 `source=="cli"`，`agy` 核对持有的 `presence/<cid>.lock`，Claude 核对工作目录、`mtime >= proc_start - 2s` 与未被其他存活 PID 认领的根 JSONL），再结合窗口标题做亲和过滤。
 2. **Git 仓库与非 Git 普通目录的词汇与骨架提取（`S1`）**：
    - **Git 仓库**：只读执行 `git status --short` 提取变更文件名与词干；单次 `git ls-files -z`（`256 KiB` 截断时自动丢弃末尾非 NUL 不完整项）**先提取** `.agents/skills/<skill>/SKILL.md` 技能名列表（`skill_names`，确保纯技能仓也能检出），再筛选经安全字符校验的紧凑相对路径（`repo_files`，如 `src/pkg/core_router.py`，总增量受 `<= 2,000` 字符预算约束，缓存 `300s`）；脏工作树冷缓存时仅对 `.agents/skills` 做一级目录元数据有界扫描（不额外起 Git 子进程）。Stage 1 动态热词统一合并时将 `skill_names` 置为最高优先级，普通工作区文件词干（剥离目录前缀防 `/` 污染）限占前 `8` 席。
@@ -143,9 +143,9 @@ hosts = ["devbox"]
 
 - **远端完全零文件即够用的场景**：
   1. **窗口标题带具体项目目录**（如默认提示符 `user@devbox: ~/repos/my-app`）：探针按 `cwd` 扫描远端 `/proc` 与落盘主会话，按“目录匹配等级（精确目录 `2` > 非宽泛父子目录 `1`）→ 标题 CLI 词提示 → 最新 `jsonl_mtime` / `pts_mtime`”排序选取（若提示符停在宽泛父目录 `~` 则直接拒绝匹配）；无 `cwd` 线索时先按标题中的 CLI 词、目录 basename 与 Codex `thread_name` 打分收敛，若收敛出唯一高分候选或剩余候选均属同一确认目录（选最新 `mtime`）则命中，仍跨不同目录并列则返回 `ambiguous` 不强猜；
-  2. **远端使用单客户端 `tmux`**：探针会先判定当前 SSH 请求是否明确归属远端活跃 attached `tmux` 窗格（`cwd_hint` 匹配该窗格目录、窗口标题含 `tmux` / 非通用 `pane_title`（已排除常见 shell 与 `codex`/`claude`/`agy`/`node`/`python` 等通用进程名）/ `pane_cwd` 目录名，或外层 `#T [@#h]` 透传短标签与该窗格 `#{pane_title}` 一致）：
-     - **未归属该窗格的普通 SSH 请求**（如无目录线索、无匹配标题的独立 SSH 窗口，或外层携带了**既不在该窗格 `#{pane_title}` 也不在该窗格后代进程/注册表中且标题未提及 `tmux`** 的显式会话标签）：彻底跳过该无关 `tmux` 窗格（绝不以隔壁窗格的另一会话覆盖显式标签，也不返回其 `workspace`），直接走常规 SSH 非 `tmux` 消歧或显式标签直连；
-     - **已归属该窗格的请求**：无论短标签来自窗格自身 `#{pane_title}` 还是经下方 `#T [@#h]` 透传到外层窗口标题，均先在该绑定窗格后代进程树及绑定该窗格的存活注册表中核验，绝不先做全机查表（防止焦点空 shell 窗格里的残留透传标签抢绑隔壁窗格会话）；若后代进程树无活跃 CLI 会话，则作为终局按 `pane_current_path` 安全降级返回 `workspace` / `remote_cwd_only`（宽泛目录返回未命中），绝不回退全机扫描。若你在本地开了多个 SSH 标签页连接不同主机，推荐在远端 `~/.tmux.conf` 加两行透传窗格标题与主机标记：
+  2. **远端使用单客户端 `tmux`**：探针会先判定当前 SSH 请求是否明确归属远端活跃 attached `tmux` 窗格（`cwd_hint` 匹配该窗格目录、窗口标题以 `tmux` / `[tmux]` 开头（不含普通话题自由文本中偶现的 `"tmux"` 词）/ 包含非通用 `pane_title`（已排除常见 shell 与 `codex`/`claude`/`agy`/`node`/`python` 等通用进程名）/ 包含 `pane_cwd` 目录名，或外层 `#T [@#h]` 透传短标签与该窗格 `#{pane_title}` 一致）：
+     - **未归属该窗格的普通 SSH 请求**（如无目录线索、无匹配标题的独立 SSH 窗口，或外层携带了**既不在该窗格 `#{pane_title}` 也不在该窗格后代进程/注册表中**的显式会话标签）：彻底跳过该无关 `tmux` 窗格（绝不以隔壁窗格的冲突会话覆盖显式标签，也不返回其 `workspace`），直接进入常规 SSH 非 `tmux` 消歧或 Tier 1 显式标签直连（按远端注册表 → 存活 `/proc` → 会话存储目录顺序查表）；
+     - **已归属该窗格的请求**：无论短标签来自窗格自身 `#{pane_title}` 还是经下方 `#T [@#h]` 透传到外层窗口标题，均先在该绑定窗格后代进程树及绑定该窗格的存活注册表中核验，绝不先做全机查表（防止焦点空 shell 窗格里的残留透传标签抢绑隔壁窗格会话）；若外层 `#T [@#h]` 透传标签未能在本窗格内证实，同样绝不返回本窗格内冲突的另一会话，直接按 `pane_current_path` 降级返回 `workspace` / `remote_cwd_only`；若无外层显式标签且后代进程树无活跃 CLI 会话，则作为终局按 `pane_current_path` 安全降级返回 `workspace` / `remote_cwd_only`（宽泛目录返回未命中），绝不回退全机扫描。若你在本地开了多个 SSH 标签页连接不同主机，推荐在远端 `~/.tmux.conf` 加两行透传窗格标题与主机标记：
      ```tmux
      set -g set-titles on
      set -g set-titles-string '#T [@#h]'

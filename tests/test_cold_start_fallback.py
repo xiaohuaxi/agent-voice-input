@@ -6700,5 +6700,352 @@ class TestR4ColdReviewFixes(unittest.TestCase):
             self.assertTrue(any("FullCodexExtraToken" in w for w in st.cold_start_prior_hotwords))
 
 
+class TestR5ColdReviewFixes(unittest.TestCase):
+    """Targeted regression tests for the final 5 R5 cold-review findings."""
+
+    def test_r5_01_ssh_free_text_tmux_in_topic_never_overrides_explicit_token(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td) / "home"
+            repo_a = Path(td) / "repo_a"
+            repo_b = Path(td) / "repo_b"
+            repo_a.mkdir(parents=True)
+            repo_b.mkdir(parents=True)
+            proc_root = Path(td) / "proc"
+            proc_root.mkdir(parents=True)
+            now = time.time()
+
+            sid_a = "aaaa1111-1111-4111-8111-111111111111"
+            sid_b = "bbbb2222-2222-4222-8222-222222222222"
+            sid_c = "cccc3333-3333-4333-8333-333333333333"
+            jp_a = _write_codex_jsonl(home, str(repo_a), sid_a, [("user", "plain ssh A")], mtime=now - 10)
+            jp_b = _write_codex_jsonl(home, str(repo_b), sid_b, [("user", "tmux pane B")], mtime=now - 2)
+            _write_codex_jsonl(home, str(repo_b), sid_c, [("user", "stale passthrough C")], mtime=now - 300)
+
+            for pid, cwd, jp in ((100, repo_b, jp_b), (200, repo_a, jp_a)):
+                p = proc_root / str(pid)
+                (p / "fd").mkdir(parents=True)
+                (p / "comm").write_text("codex\n", encoding="utf-8")
+                (p / "cmdline").write_bytes(b"codex\x00")
+                (p / "stat").write_text(
+                    f"{pid} (codex) S 1 {pid} {pid} 0 0 0 0 0 0 0 0 0 0 0 20 0 1 0 100\n",
+                    encoding="utf-8",
+                )
+                os.symlink(str(cwd), p / "cwd")
+                os.symlink(str(jp), p / "fd" / "5")
+
+            other_pane = {"pane_id": "%9", "pane_pid": 100, "cwd": str(repo_b), "pane_title": "codex"}
+            with patch.object(rp_mod, "_probe_remote_tmux_active_pane", return_value=other_pane):
+                # 1) Free-text topic containing "tmux" + explicit [#A8]: MUST return A, NEVER remote_tmux_proc:B!
+                hit1, err1 = rp_mod._resolve_remote_session(
+                    {
+                        "token": sid_a[:8],
+                        "title": f"codex · fix tmux routing [#{sid_a[:8]}]",
+                        "cwd_hint": "",
+                    },
+                    home,
+                    proc_root,
+                    {"HOME": str(home)},
+                )
+                self.assertEqual(err1, "")
+                self.assertIsNotNone(hit1)
+                assert hit1 is not None
+                self.assertEqual(hit1["session_id"], sid_a)
+
+                # 2) Even if cwd_hint matches pane_cwd, conflicting explicit [#A8] MUST still return A, NEVER B!
+                hit2, err2 = rp_mod._resolve_remote_session(
+                    {
+                        "token": sid_a[:8],
+                        "title": f"codex · fix tmux routing [#{sid_a[:8]}]",
+                        "cwd_hint": str(repo_b),
+                    },
+                    home,
+                    proc_root,
+                    {"HOME": str(home)},
+                )
+                self.assertEqual(err2, "")
+                self.assertIsNotNone(hit2)
+                assert hit2 is not None
+                self.assertEqual(hit2["session_id"], sid_a)
+
+                # 3) Explicit "tmux [@devbox]" with NO token still binds the attached pane -> remote_tmux_proc:B!
+                hit3, err3 = rp_mod._resolve_remote_session(
+                    {"title": "tmux [@devbox]", "cwd_hint": ""},
+                    home,
+                    proc_root,
+                    {"HOME": str(home)},
+                )
+                self.assertEqual(err3, "")
+                self.assertIsNotNone(hit3)
+                assert hit3 is not None
+                self.assertEqual(hit3["session_id"], sid_b)
+                self.assertEqual(hit3["matched_by"], "remote_tmux_proc")
+
+            # 4) Stale `#T [@#h]` passthrough token [#C8] in pane_title while pane runs conflicting B:
+            # MUST degrade to workspace/remote_cwd_only (neither conflicting B nor stale disk C)!
+            stale_passthrough_pane = {
+                "pane_id": "%9",
+                "pane_pid": 100,
+                "cwd": str(repo_b),
+                "pane_title": f"codex · stale [#{sid_c[:8]}]",
+            }
+            with patch.object(rp_mod, "_probe_remote_tmux_active_pane", return_value=stale_passthrough_pane):
+                hit4, err4 = rp_mod._resolve_remote_session(
+                    {
+                        "token": sid_c[:8],
+                        "title": f"codex · stale [#{sid_c[:8]}]",
+                        "cwd_hint": "",
+                    },
+                    home,
+                    proc_root,
+                    {"HOME": str(home)},
+                )
+                self.assertEqual(err4, "")
+                self.assertIsNotNone(hit4)
+                assert hit4 is not None
+                self.assertEqual(hit4["cli"], "workspace")
+                self.assertEqual(hit4["matched_by"], "remote_cwd_only")
+
+    def test_r5_02_macos_tmux_pane_title_enforces_named_resume_fd_and_pinned_uuid(self) -> None:
+        from agent_voice_input import session_ctx as sc
+
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td) / "home"
+            repo = Path(td) / "proj"
+            repo.mkdir(parents=True)
+            now = time.time()
+            proc_start = now - 10.0
+
+            sid_a = "aaaa1111-1111-4111-8111-111111111111"
+            sid_b = "bbbb2222-2222-4222-8222-222222222222"
+            path_a = _write_claude_jsonl(home, str(repo), sid_a, [("user", "old A")], mtime=proc_start - 300)
+            path_b = _write_claude_jsonl(home, str(repo), sid_b, [("user", "stale B")], mtime=proc_start - 100)
+
+            pane = sc.TmuxPaneInfo(
+                pane_id="%1",
+                session_id="main",
+                window_id="@1",
+                window_active=True,
+                pane_active=True,
+                pane_pid=100,
+                pane_tty="/dev/ttys001",
+                current_path=str(repo),
+                pane_title=f"claude · proj [claude:#{sid_b[:8]}]",
+            )
+            mgr = SessionTracker(home_dir=home, proc_root=Path(td) / "no_proc")
+
+            # 1) `claude --resume name-A` with NO open FD -> MUST query FDs and reject stale pane title B!
+            named_argv = ["claude", "--resume", "name-A"]
+            darwin_named = (
+                {100, 200},
+                [(200, "claude")],
+                False,
+                {200: proc_start},
+                {200: named_argv},
+                [(200, 100, "claude", proc_start, named_argv)],
+            )
+            with patch.object(sc, "_list_tty_processes_detailed", return_value=darwin_named), patch.object(
+                sc, "_query_pids_open_files_and_cwds", return_value=({200: []}, {200: str(repo)})
+            ) as mock_lsof:
+                hit_no_fd, auth_empty = mgr._resolve_tmux_active_pane_detailed(pane, [], window_title="")
+            self.assertIsNone(hit_no_fd)
+            self.assertTrue(auth_empty)
+            self.assertGreaterEqual(mock_lsof.call_count, 1)
+
+            # 2) `claude --resume name-A` holding UNIQUE open root FD to path_b -> ACCEPTED!
+            with patch.object(sc, "_list_tty_processes_detailed", return_value=darwin_named), patch.object(
+                sc, "_query_pids_open_files_and_cwds", return_value=({200: [str(path_b)]}, {200: str(repo)})
+            ):
+                hit_fd_ok, _ = mgr._resolve_tmux_active_pane_detailed(pane, [], window_title="")
+            self.assertIsNotNone(hit_fd_ok)
+            assert hit_fd_ok is not None
+            self.assertEqual(hit_fd_ok.session_id, sid_b)
+
+            # 3) `claude --resume name-A` holding TWO distinct root FDs -> ambiguous -> REJECTED!
+            with patch.object(sc, "_list_tty_processes_detailed", return_value=darwin_named), patch.object(
+                sc,
+                "_query_pids_open_files_and_cwds",
+                return_value=({200: [str(path_a), str(path_b)]}, {200: str(repo)}),
+            ):
+                hit_two_fds, auth_empty_two = mgr._resolve_tmux_active_pane_detailed(pane, [], window_title="")
+            self.assertIsNone(hit_two_fds)
+            self.assertTrue(auth_empty_two)
+
+            # 4) `claude --resume <sid_a>` even when stale B's mtime > proc_start:
+            # MUST reject stale pane_title:B and recover the TRUE pinned session A via tmux_proc_scan!
+            os.utime(path_b, (proc_start + 2.0, proc_start + 2.0))
+            pinned_a_argv = ["claude", "--resume", sid_a]
+            darwin_pinned_a = (
+                {100, 200},
+                [(200, "claude")],
+                False,
+                {200: proc_start},
+                {200: pinned_a_argv},
+                [(200, 100, "claude", proc_start, pinned_a_argv)],
+            )
+            with patch.object(sc, "_list_tty_processes_detailed", return_value=darwin_pinned_a):
+                hit_other_pin, _ = mgr._resolve_tmux_active_pane_detailed(pane, [], window_title="")
+            self.assertIsNotNone(hit_other_pin)
+            assert hit_other_pin is not None
+            self.assertEqual(hit_other_pin.session_id, sid_a)
+            self.assertEqual(hit_other_pin.matched_by, "tmux_proc_scan")
+
+            # 5) Unwritten explicit `--session-id <new_sid>` while stale B's mtime > proc_start:
+            # MUST reject stale pane_title:B and stay empty (authoritative_empty=True)!
+            new_sid = "cccc3333-3333-4333-8333-333333333333"
+            pinned_new_argv = ["claude", "--session-id", new_sid]
+            darwin_pinned_new = (
+                {100, 200},
+                [(200, "claude")],
+                False,
+                {200: proc_start},
+                {200: pinned_new_argv},
+                [(200, 100, "claude", proc_start, pinned_new_argv)],
+            )
+            with patch.object(sc, "_list_tty_processes_detailed", return_value=darwin_pinned_new):
+                hit_new_pin, auth_empty_new = mgr._resolve_tmux_active_pane_detailed(pane, [], window_title="")
+            self.assertIsNone(hit_new_pin)
+            self.assertTrue(auth_empty_new)
+
+    def test_r5_03_macos_explicit_resume_uuid_a_rejects_newer_stale_title_b(self) -> None:
+        from agent_voice_input import session_ctx as sc
+
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td) / "home"
+            repo = Path(td) / "proj"
+            repo.mkdir(parents=True)
+            proc_start = 100.0
+
+            sid_a = "aaaa1111-1111-4111-8111-111111111111"
+            sid_b = "bbbb2222-2222-4222-8222-222222222222"
+            path_b = _write_claude_jsonl(home, str(repo), sid_b, [("user", "active B in other win")], mtime=102.0)
+
+            cand_b = sc.SessionMatch(
+                cli="claude",
+                session_id=sid_b,
+                jsonl_path=str(path_b),
+                cwd=str(repo),
+                matched_by="title_disk",
+                jsonl_mtime=102.0,
+            )
+            mgr = SessionTracker(home_dir=home, proc_root=None)
+            empty_tmux = sc.TmuxServerSnapshot(clients=(), panes=())
+
+            # Process is explicitly pinned to UUID A while B is updated at mtime=102 > proc_start=100:
+            # MUST return False on BOTH norm_tty and non-tty rows branches!
+            argv_a = ["claude", "--resume", sid_a]
+            tty_a = ({301}, [(301, "claude")], False, {301: proc_start}, {301: argv_a}, [(301, 1, "claude", proc_start, argv_a)])
+            with patch.object(sc, "_list_tty_processes_detailed", return_value=tty_a):
+                self.assertFalse(
+                    mgr._darwin_is_unhooked_session_live(cand_b, empty_tmux, norm_tty="/dev/ttys005")
+                )
+
+            rows_a = [(301, 1, "S+", "ttys005", argv_a)]
+            mgr._tls.darwin_ps_starts = {301: proc_start}
+            with patch.object(
+                sc, "_query_pids_open_files_and_cwds", return_value=({301: []}, {301: str(repo)})
+            ):
+                self.assertFalse(mgr._darwin_is_unhooked_session_live(cand_b, empty_tmux, rows=rows_a))
+
+            # Control: explicitly pinned to UUID B -> True on BOTH branches!
+            argv_b = ["claude", "--resume", sid_b]
+            tty_b = ({301}, [(301, "claude")], False, {301: proc_start}, {301: argv_b}, [(301, 1, "claude", proc_start, argv_b)])
+            with patch.object(sc, "_list_tty_processes_detailed", return_value=tty_b):
+                self.assertTrue(
+                    mgr._darwin_is_unhooked_session_live(cand_b, empty_tmux, norm_tty="/dev/ttys005")
+                )
+            rows_b = [(301, 1, "S+", "ttys005", argv_b)]
+            with patch.object(
+                sc, "_query_pids_open_files_and_cwds", return_value=({301: []}, {301: str(repo)})
+            ):
+                self.assertTrue(mgr._darwin_is_unhooked_session_live(cand_b, empty_tmux, rows=rows_b))
+
+    def test_r5_04_agy_slow_deep_read_never_starves_cold_claude_candidate(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td) / "home"
+            repo = Path(td) / "proj"
+            repo.mkdir(parents=True)
+            now = time.time()
+
+            # Older healthy Claude cold candidate (>= 1000 chars) + newer short/slow AGY candidate (< 1000 chars)
+            cl_sid = "12121212-3434-4565-8787-909090909090"
+            agy_cid = "99999999-8888-4777-8666-555555555555"
+            _write_claude_jsonl(
+                home,
+                str(repo),
+                cl_sid,
+                _make_rich_turns("ColdClaudeSurvivesSlowAgyDeepRead", pairs=2, pad_chars=650),
+                mtime=now - 30,
+            )
+            _write_agy_jsonl(
+                home,
+                str(repo),
+                agy_cid,
+                [("user", "short agy turn"), ("assistant", "ok")],
+                mtime=now - 5,
+            )
+
+            # Controlled clock: budget starts at t=0.0 (deadline=0.20), metadata finishes cleanly at t=0.10,
+            # AGY deep-read burns 0.11s (pushing clock past deadline=0.20)!
+            clock = {"t": 0.0}
+            orig_clean = rp_mod._clean_jsonl_file
+            orig_agy_meta = rp_mod._discover_agy_prior_meta
+
+            def _fake_monotonic() -> float:
+                return clock["t"]
+
+            def _timed_agy_meta(*args: Any, **kwargs: Any) -> Any:
+                res = orig_agy_meta(*args, **kwargs)
+                clock["t"] = 0.10
+                return res
+
+            def _timed_clean(cli: str, jpath: str, *args: Any, **kwargs: Any) -> Any:
+                res = orig_clean(cli, jpath, *args, **kwargs)
+                if cli == "agy":
+                    clock["t"] += 0.11
+                else:
+                    clock["t"] += 0.005
+                return res
+
+            with patch.object(rp_mod.time, "monotonic", side_effect=_fake_monotonic), patch.object(
+                rp_mod, "_discover_agy_prior_meta", side_effect=_timed_agy_meta
+            ), patch.object(rp_mod, "_clean_jsonl_file", side_effect=_timed_clean):
+                res = rp_mod.discover_cli_prior_sessions_with_status(
+                    str(repo), home=home, max_scan_sec=0.20
+                )
+            self.assertEqual([c["session_id"] for c in res.candidates], [cl_sid])
+
+            # Second-order check: even if a newer short Claude candidate fails (<1000 chars) BEFORE AGY,
+            # and AGY then burns past deadline=0.20, a second older healthy Claude candidate is STILL
+            # rescued by the post-expiry non-AGY floor!
+            cl_short_sid = "13131313-3434-4565-8787-909090909090"
+            _write_claude_jsonl(
+                home,
+                str(repo),
+                cl_short_sid,
+                [("user", "too short"), ("assistant", "ok")],
+                mtime=now - 10,
+            )
+            clock["t"] = 0.0
+            with patch.object(rp_mod.time, "monotonic", side_effect=_fake_monotonic), patch.object(
+                rp_mod, "_discover_agy_prior_meta", side_effect=_timed_agy_meta
+            ), patch.object(rp_mod, "_clean_jsonl_file", side_effect=_timed_clean):
+                res2 = rp_mod.discover_cli_prior_sessions_with_status(
+                    str(repo), home=home, max_scan_sec=0.20
+                )
+            self.assertEqual([c["session_id"] for c in res2.candidates], [cl_sid])
+
+            # Ordering check: when BOTH newer AGY and older Claude are healthy within budget,
+            # returned list preserves mtime-descending order [agy_cid, cl_sid]!
+            _write_agy_jsonl(
+                home,
+                str(repo),
+                agy_cid,
+                _make_rich_turns("HealthyNewerAgyPrior", pairs=2, pad_chars=650),
+                mtime=now - 2,
+            )
+            res3 = rp_mod.discover_cli_prior_sessions_with_status(str(repo), home=home, max_scan_sec=1.0)
+            self.assertEqual([c["session_id"] for c in res3.candidates], [agy_cid, cl_sid])
+
+
 if __name__ == "__main__":
     unittest.main()

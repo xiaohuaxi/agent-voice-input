@@ -3615,7 +3615,6 @@ def discover_cli_prior_sessions_with_status(
     # deep-read floor for already-discovered cold Claude/Codex candidates so AGY can never
     # starve healthy non-AGY sources down to 0 candidates.
     has_non_agy_cands = bool(raw_cands)
-    agy_ran_incomplete = False
     if budget.deadline > 0.0:
         now_before_agy = time.monotonic()
         rem_total = max(0.0, budget.deadline - now_before_agy)
@@ -3626,7 +3625,6 @@ def discover_cli_prior_sessions_with_status(
         agy_scan_sec = 0.0
     if budget.deadline > 0.0 and agy_scan_sec <= 0.0:
         budget.incomplete = True
-        agy_ran_incomplete = True
     else:
         agy_budget = _PriorScanBudget(
             max_entries_per_source=max_entries_per_source,
@@ -3644,7 +3642,6 @@ def discover_cli_prior_sessions_with_status(
             budget.transient_error = True
         if agy_budget.incomplete:
             budget.incomplete = True
-            agy_ran_incomplete = True
 
     by_id: dict[tuple[str, str], dict[str, Any]] = {}
     for c in raw_cands:
@@ -3654,16 +3651,38 @@ def discover_cli_prior_sessions_with_status(
             by_id[key] = c
     ordered = sorted(by_id.values(), key=lambda c: float(c.get("jsonl_mtime") or 0.0), reverse=True)
 
-    # If AGY overshot into the outer deadline, preserve a small floor so at least one healthy
-    # non-AGY cold candidate can still be deep-read for the current utterance.
-    non_agy_floor_deadline = (
-        time.monotonic() + min(float(max_scan_sec) * 0.3, 0.06)
-        if (agy_ran_incomplete and has_non_agy_cands and budget.deadline > 0.0)
-        else 0.0
-    )
+    deep_window = list(ordered[: budget.max_deep_reads])
+    # Ensure a slow/low-value AGY transcript deep-read cannot starve the newest cold
+    # Claude/Codex candidate out of the remaining scan budget: promote the single newest
+    # uncached non-AGY candidate ahead of uncached AGY entries for deep-read order only
+    # (parsed results are re-sorted by mtime descending and ranked by richness + mtime).
+    if budget.deadline > 0.0 and has_non_agy_cands and deep_window:
+        first_uncached_idx = next(
+            (i for i, c in enumerate(deep_window) if not isinstance(c.get("_cached_slim"), Mapping)),
+            -1,
+        )
+        if first_uncached_idx >= 0 and str(deep_window[first_uncached_idx].get("cli") or "") == "agy":
+            first_uncached_non_agy = next(
+                (
+                    i
+                    for i in range(first_uncached_idx + 1, len(ordered))
+                    if not isinstance(ordered[i].get("_cached_slim"), Mapping)
+                    and str(ordered[i].get("cli") or "") != "agy"
+                ),
+                -1,
+            )
+            if first_uncached_non_agy > first_uncached_idx:
+                if first_uncached_non_agy < len(deep_window):
+                    promoted = deep_window.pop(first_uncached_non_agy)
+                else:
+                    promoted = ordered[first_uncached_non_agy]
+                deep_window.insert(first_uncached_idx, promoted)
+                del deep_window[budget.max_deep_reads :]
 
+    non_agy_floor_deadline = 0.0
+    non_agy_floor_started = False
     parsed: list[dict[str, Any]] = []
-    for c in ordered[: budget.max_deep_reads]:
+    for c in deep_window:
         cli = str(c.get("cli") or "")
         jpath = str(c.get("jsonl_path") or "")
         if not cli or not jpath:
@@ -3675,12 +3694,13 @@ def discover_cli_prior_sessions_with_status(
                 break
             continue
         if budget.expired():
-            if not (
-                non_agy_floor_deadline > 0.0
-                and cli != "agy"
-                and not parsed
-                and time.monotonic() < non_agy_floor_deadline
-            ):
+            if has_non_agy_cands and cli != "agy" and not parsed:
+                if not non_agy_floor_started:
+                    non_agy_floor_started = True
+                    non_agy_floor_deadline = time.monotonic() + min(float(max_scan_sec) * 0.3, 0.06)
+                if time.monotonic() >= non_agy_floor_deadline:
+                    continue
+            else:
                 continue
 
         fp_before = _stat_file_fingerprint(jpath)
@@ -3729,6 +3749,9 @@ def discover_cli_prior_sessions_with_status(
         parsed.append(_reslice_slim_candidate(full_slim, max_chars))
         if len(parsed) >= max_keep:
             break
+
+    if len(parsed) > 1:
+        parsed.sort(key=lambda c: float(c.get("jsonl_mtime") or 0.0), reverse=True)
 
     status = (
         "transient_error"
@@ -4005,7 +4028,10 @@ def _resolve_remote_session(
             "node", "nodejs", "bun", "deno", "python", "python3",
         }
         pane_title_low = pane_title_s.lower()
-        explicit_tmux_title = bool(title_low and re.search(r"\btmux\b", title_low))
+        explicit_tmux_title = bool(
+            title_low
+            and re.match(r"^(?:\[tmux\]|tmux(?:\s*(?:[:—–-]|\[@|$)))", title_low.strip())
+        )
         title_binds_pane = bool(
             title_low
             and (
@@ -4066,10 +4092,15 @@ def _resolve_remote_session(
                     reg_t_hit = dict(reg_t_hit)
                     reg_t_hit["cwd"] = reg_t_hit["cwd"] or pane_cwd
                     return reg_t_hit, ""
-            if raw_tok and not tok_matches_pane_title and not explicit_tmux_title:
-                # Outer request carries an explicit session token that is NOT in pane_title,
-                # NOT in this pane's descendants/registry, and title does not name tmux:
-                # do NOT hijack with another session in this pane; fall through to Tier 1 token lookup.
+            if raw_tok:
+                if tok_matches_pane_title:
+                    # Stale `#T [@#h]` passthrough token proven to come from THIS pane's title
+                    # failed corroboration inside this pane: NEVER return a conflicting sibling
+                    # session and NEVER fall back to whole-machine _lookup_by_token.
+                    return _make_workspace_fallback(pane_cwd or target_cwd)
+                # Outer request carries an explicit session token that is NOT in pane_title and
+                # NOT corroborated in this pane's descendants/registry: NEVER override with a
+                # conflicting session in this pane; fall through to Tier 1 token lookup.
                 pass
             else:
                 if pane_cands:
