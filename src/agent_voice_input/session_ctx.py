@@ -75,6 +75,7 @@ from ._remote_probe import (
     _infer_cli_word,
     _is_agy_subagent,
     _is_broad_or_unsafe_workspace_dir,
+    _is_claude_resume_argv,
     _is_claude_sidechain_or_subagent,
     _is_flock_held,
     _is_headless_cli,
@@ -2247,12 +2248,12 @@ def _pick_unique_leaf_cli(
     if len(leaves) > 1:
         return "", 0, 0.0, [], True
     pid, _ppid, cli_k, proc_start, argv = leaves[0]
-    if cli_k == "claude" and argv:
-        pinned_sid, _excl, is_unpinned_resume = _parse_claude_argv_intent(argv)
-        if is_unpinned_resume or pinned_sid:
-            # Resuming an existing Claude session whose identity is not yet confirmed:
-            # never classify as a brand-new 0th-turn CLI (falls back cleanly to workspace info).
-            return "", 0, 0.0, argv, False
+    if cli_k == "claude" and argv and _is_claude_resume_argv(argv):
+        # Resuming an existing Claude session whose identity is not yet confirmed:
+        # never classify as a brand-new 0th-turn CLI (falls back cleanly to workspace info).
+        # Note: explicit `--session-id <new UUID>` without `--resume`/`--continue` is NOT a
+        # resume and retains 0th-turn cold-start eligibility until its transcript appears.
+        return "", 0, 0.0, argv, False
     return cli_k, pid, proc_start, argv, False
 
 
@@ -2408,6 +2409,42 @@ def _lookup_tty_in_registry(
     return hits[0][3]
 
 
+def _extract_claude_fd_matches(
+    fd_targets: Sequence[str],
+    cl_proj_dir: Path | None,
+    excluded_sids: Collection[str],
+    *,
+    eff_cwd: str = "",
+    matched_by: str = "tty_ps",
+    wsl: bool = False,
+) -> dict[str, SessionMatch]:
+    """Return ``{sid: SessionMatch}`` for valid non-excluded root Claude transcripts in ``fd_targets``."""
+    fd_by_sid: dict[str, SessionMatch] = {}
+    if not fd_targets or cl_proj_dir is None:
+        return fd_by_sid
+    for ft in fd_targets:
+        if ft and ft.endswith(".jsonl") and _is_path_under_dir(ft, cl_proj_dir, wsl=wsl):
+            safe_ft = _safe_realpath(ft, wsl=wsl)
+            if safe_ft and os.path.isfile(safe_ft):
+                is_r, fsid, mcwd = _read_claude_root_meta(
+                    Path(safe_ft), allow_empty_or_meta_only=True, wsl=wsl
+                )
+                if is_r and fsid and fsid not in excluded_sids:
+                    jm = _safe_mtime(safe_ft)
+                    cand_fd = SessionMatch(
+                        cli="claude",
+                        session_id=fsid,
+                        jsonl_path=safe_ft,
+                        cwd=mcwd or eff_cwd,
+                        matched_by=matched_by,
+                        jsonl_mtime=jm,
+                    )
+                    prev_fd = fd_by_sid.get(fsid)
+                    if prev_fd is None or jm > prev_fd.jsonl_mtime:
+                        fd_by_sid[fsid] = cand_fd
+    return fd_by_sid
+
+
 def _find_storage_session_for_cli(
     cli_kind: str,
     *,
@@ -2420,6 +2457,7 @@ def _find_storage_session_for_cli(
     claimed_claude_sids: Mapping[str, int] | None = None,
     proc_start_ts: float = 0.0,
     agent_argv: Sequence[str] = (),
+    open_files: Sequence[str] | None = None,
 ) -> SessionMatch | None:
     eff_wsl = _effective_is_wsl()
     if cli_kind == "codex":
@@ -2467,35 +2505,27 @@ def _find_storage_session_for_cli(
             )
         else:
             pinned_sid, excluded_sids, is_unpinned_resume = "", set(), False
-        fd_by_sid: dict[str, SessionMatch] = {}
-        if agent_pid > 0 and proc_root is not None and proc_root.is_dir():
-            cl_proj_dir = _safe_wsl_dir(home / ".claude" / "projects", wsl=eff_wsl)
-            if cl_proj_dir is not None:
-                fd_dir = proc_root / str(agent_pid) / "fd"
-                try:
-                    fd_targets = [_readlink_clean(fd_dir / fn) for fn in os.listdir(fd_dir)]
-                except OSError:
-                    fd_targets = []
-                for ft in fd_targets:
-                    if ft and ft.endswith(".jsonl") and _is_path_under_dir(ft, cl_proj_dir, wsl=eff_wsl):
-                        safe_ft = _safe_realpath(ft, wsl=eff_wsl)
-                        if safe_ft and os.path.isfile(safe_ft):
-                            is_r, fsid, mcwd = _read_claude_root_meta(
-                                Path(safe_ft), allow_empty_or_meta_only=True, wsl=eff_wsl
-                            )
-                            if is_r and fsid and fsid not in excluded_sids:
-                                jm = _safe_mtime(safe_ft)
-                                cand_fd = SessionMatch(
-                                    cli="claude",
-                                    session_id=fsid,
-                                    jsonl_path=safe_ft,
-                                    cwd=mcwd or eff_cwd,
-                                    matched_by=matched_by,
-                                    jsonl_mtime=jm,
-                                )
-                                prev_fd = fd_by_sid.get(fsid)
-                                if prev_fd is None or jm > prev_fd.jsonl_mtime:
-                                    fd_by_sid[fsid] = cand_fd
+        cl_proj_dir = _safe_wsl_dir(home / ".claude" / "projects", wsl=eff_wsl)
+        fd_targets: Sequence[str] = ()
+        if open_files is not None:
+            fd_targets = open_files
+        elif agent_pid > 0 and proc_root is not None and proc_root.is_dir():
+            fd_dir = proc_root / str(agent_pid) / "fd"
+            try:
+                fd_targets = [_readlink_clean(fd_dir / fn) for fn in os.listdir(fd_dir)]
+            except OSError:
+                fd_targets = ()
+        elif agent_pid > 0 and is_unpinned_resume:
+            fmap, _ = _query_pids_open_files_and_cwds((agent_pid,), None, timeout=1.0)
+            fd_targets = fmap.get(agent_pid, ())
+        fd_by_sid = _extract_claude_fd_matches(
+            fd_targets,
+            cl_proj_dir,
+            excluded_sids,
+            eff_cwd=eff_cwd,
+            matched_by=matched_by,
+            wsl=eff_wsl,
+        )
         # Explicit --resume <UUID> / --session-id <UUID> ALWAYS takes precedence over open FDs.
         if pinned_sid:
             if pinned_sid in fd_by_sid:
@@ -2626,12 +2656,15 @@ def _resolve_by_window_tty_detailed(
         )
 
     cwd_by_agent: dict[int, str] = {}
+    has_proc_root = proc_root is not None and proc_root.is_dir()
     for agent_pid, cli_kind in interactive_agents:
-        proc_cwd = (
-            _read_proc_cwd(proc_root / str(agent_pid))
-            if (proc_root is not None and proc_root.is_dir())
-            else _query_pid_cwd_nonproc(agent_pid)
-        )
+        pid_open_files: Sequence[str] | None = None
+        if has_proc_root and proc_root is not None:
+            proc_cwd = _read_proc_cwd(proc_root / str(agent_pid))
+        else:
+            fmap, cmap = _query_pids_open_files_and_cwds((agent_pid,), None, timeout=1.0)
+            proc_cwd = cmap.get(agent_pid, "")
+            pid_open_files = fmap.get(agent_pid, ())
         eff_cwd = proc_cwd or norm_cwd
         if eff_cwd:
             cwd_by_agent[agent_pid] = eff_cwd
@@ -2646,6 +2679,7 @@ def _resolve_by_window_tty_detailed(
             claimed_claude_sids=claimed_claude_sids,
             proc_start_ts=start_by_pid.get(agent_pid, 0.0),
             agent_argv=argv_by_pid.get(agent_pid, ()),
+            open_files=pid_open_files,
         )
         if hit is not None:
             return (
@@ -2934,6 +2968,7 @@ class _PendingPriorEntry:
     focus_id: str = ""
     cli: str = ""
     pid: int = 0
+    hotwords_complete: bool = True
 
 
 @dataclass
@@ -3619,7 +3654,8 @@ class SessionTracker:
         if use_ps and darwin_agents:
             cwd_by_agent: dict[int, str] = {}
             for agent_pid, cli_kind in darwin_agents:
-                proc_cwd = _query_pid_cwd_nonproc(agent_pid)
+                fmap, cmap = _query_pids_open_files_and_cwds((agent_pid,), None, timeout=1.0)
+                proc_cwd = cmap.get(agent_pid, "")
                 eff_cwd = proc_cwd or pane_cwd
                 if eff_cwd:
                     cwd_by_agent[agent_pid] = eff_cwd
@@ -3634,6 +3670,7 @@ class SessionTracker:
                     claimed_claude_sids=eff_claimed,
                     proc_start_ts=darwin_starts.get(agent_pid, 0.0),
                     agent_argv=darwin_argvs.get(agent_pid, ()),
+                    open_files=fmap.get(agent_pid, ()),
                 )
                 if hit is not None:
                     return (
@@ -3865,6 +3902,7 @@ class SessionTracker:
                     claimed_claude_sids=claimed_claude,
                     proc_start_ts=ps_starts.get(pid, 0.0),
                     agent_argv=argv,
+                    open_files=open_files,
                 )
                 if hit is not None:
                     by_key[hit.session_key] = replace(hit, pts_mtime=pts_mtime)
@@ -3909,23 +3947,41 @@ class SessionTracker:
                         if cand.jsonl_mtime < min(starts) - PROC_START_TOLERANCE_SEC:
                             return False
                 elif cand.cli == "claude":
+                    eff_wsl = _effective_is_wsl(env=self.env)
+                    cl_proj_dir = _safe_wsl_dir(self.home / ".claude" / "projects", wsl=eff_wsl)
                     claude_pids = [pid for pid, cli_k in tty_agents if cli_k == "claude"]
-                    eligible_pids: list[int] = []
-                    has_unpinned_resume = False
+                    fresh_eligible_pids: list[int] = []
+                    unpinned_resume_pids: list[tuple[int, set[str]]] = []
                     for p in claude_pids:
                         p_sid, p_excl, p_res = _parse_claude_argv_intent(tty_argvs.get(p, ()))
                         if cand.session_id in p_excl:
                             continue
                         if p_sid == cand.session_id:
                             return True
-                        eligible_pids.append(p)
                         if p_res:
-                            has_unpinned_resume = True
-                    if not eligible_pids:
+                            unpinned_resume_pids.append((p, p_excl))
+                        else:
+                            fresh_eligible_pids.append(p)
+                    if unpinned_resume_pids:
+                        open_by_pid, _ = _query_pids_open_files_and_cwds(
+                            [p for p, _ in unpinned_resume_pids], None
+                        )
+                        for p, p_excl in unpinned_resume_pids:
+                            fd_map = _extract_claude_fd_matches(
+                                open_by_pid.get(p, ()),
+                                cl_proj_dir,
+                                p_excl,
+                                wsl=eff_wsl,
+                            )
+                            if len(fd_map) == 1 and cand.session_id in fd_map:
+                                return True
+                    if not fresh_eligible_pids:
                         return False
-                    if has_unpinned_resume:
-                        return True
-                    starts = [tty_starts[p] for p in eligible_pids if tty_starts.get(p, 0.0) > 0.0]
+                    starts = [
+                        tty_starts[p]
+                        for p in fresh_eligible_pids
+                        if tty_starts.get(p, 0.0) > 0.0
+                    ]
                     if starts and cand.jsonl_mtime > 0.0:
                         if cand.jsonl_mtime < min(starts) - PROC_START_TOLERANCE_SEC:
                             return False
@@ -3991,15 +4047,26 @@ class SessionTracker:
             )
         if cand.cli == "claude" and cand.cwd:
             eff_wsl = _effective_is_wsl(env=self.env)
-            _, cwd_by_pid = _query_pids_open_files_and_cwds(matching_pids, None)
+            cl_proj_dir = _safe_wsl_dir(self.home / ".claude" / "projects", wsl=eff_wsl)
+            files_by_pid, cwd_by_pid = _query_pids_open_files_and_cwds(matching_pids, None)
             for pid, pcwd in cwd_by_pid.items():
                 if not (pcwd and _cwd_match_rank(pcwd, cand.cwd, self.home, wsl=eff_wsl) > 0):
                     continue
                 p_sid, p_excl, p_res = _parse_claude_argv_intent(argv_by_pid.get(pid, ()))
                 if cand.session_id in p_excl:
                     continue
-                if p_sid == cand.session_id or p_res:
+                if p_sid == cand.session_id:
                     return True
+                if p_res:
+                    fd_map = _extract_claude_fd_matches(
+                        files_by_pid.get(pid, ()),
+                        cl_proj_dir,
+                        p_excl,
+                        wsl=eff_wsl,
+                    )
+                    if len(fd_map) == 1 and cand.session_id in fd_map:
+                        return True
+                    continue
                 pstart = ps_starts.get(pid, 0.0)
                 if pstart <= 0.0 or cand.jsonl_mtime <= 0.0 or cand.jsonl_mtime >= pstart - PROC_START_TOLERANCE_SEC:
                     return True
@@ -5976,6 +6043,7 @@ class SessionTracker:
                 focus_id=ev.focus_id,
                 cli=ev.zero_turn_cli,
                 pid=max(0, int(ev.zero_turn_pid)),
+                hotwords_complete=(eff_disc_status == "complete"),
             )
             with self._lock:
                 expired = [
@@ -6784,7 +6852,7 @@ class SessionTracker:
                             and not state.cold_start_prior_hotwords_checked
                         ):
                             state.cold_start_prior_hotwords = pending.prior_hotwords
-                            state.cold_start_prior_hotwords_checked = True
+                            state.cold_start_prior_hotwords_checked = bool(pending.hotwords_complete)
                         self._pending_priors.pop(matched_key, None)
                         adopted_pending = True
                 if not adopted_pending:

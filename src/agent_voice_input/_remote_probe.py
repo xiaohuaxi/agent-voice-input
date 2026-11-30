@@ -1668,6 +1668,24 @@ def _parse_claude_argv_intent(args: Sequence[str]) -> tuple[str, set[str], bool]
     return pinned, set(), bool((has_continue or has_resume_flag) and not pinned)
 
 
+def _is_claude_resume_argv(args: Sequence[str]) -> bool:
+    """Return True iff Claude CLI argv resumes an existing session (non-forked ``--resume``/``-r``/``--continue``/``-c``).
+
+    Distinguishes resuming an existing session from starting a brand-new session with an explicit
+    ``--session-id <new UUID>`` (which remains eligible for 0th-turn cold-start prior context).
+    """
+    is_fork = False
+    has_resume = False
+    for a in args:
+        if a == "--":
+            break
+        if a == "--fork-session":
+            is_fork = True
+        elif a in ("--continue", "-c", "--resume", "-r") or a.startswith("--resume="):
+            has_resume = True
+    return has_resume and not is_fork
+
+
 def _extract_claude_sid_from_argv(args: Sequence[str]) -> str:
     return _parse_claude_argv_intent(args)[0]
 
@@ -3593,27 +3611,40 @@ def discover_cli_prior_sessions_with_status(
             target_cwd, home, wsl=wsl, goal=per_source_goal, budget=budget, file_cache=file_cache
         )
     )
-    # Give AGY DB/disk discovery its own bounded sub-budget slice (<= 40% of total, max 80ms)
-    # so a slow/crowded AGY index can never exhaust the deep-read budget for Claude/Codex.
-    agy_scan_sec = (
-        min(float(max_scan_sec) * 0.4, 0.08) if float(max_scan_sec) > 0 else 0.0
-    )
-    agy_budget = _PriorScanBudget(
-        max_entries_per_source=max_entries_per_source,
-        max_meta_bytes=max(1, int(max_meta_bytes) // 2),
-        max_deep_reads=max_inspect,
-        max_scan_sec=agy_scan_sec,
-    )
-    raw_cands.extend(
-        _discover_agy_prior_meta(
-            target_cwd, home, wsl=wsl, goal=per_source_goal, budget=agy_budget, file_cache=file_cache
-        )
-    )
-    budget.meta_bytes += agy_budget.meta_bytes
-    if agy_budget.transient_error:
-        budget.transient_error = True
-    if agy_budget.incomplete:
+    # Give AGY DB/disk discovery a bounded slice from the ACTUAL remaining budget, reserving a
+    # deep-read floor for already-discovered cold Claude/Codex candidates so AGY can never
+    # starve healthy non-AGY sources down to 0 candidates.
+    has_non_agy_cands = bool(raw_cands)
+    agy_ran_incomplete = False
+    if budget.deadline > 0.0:
+        now_before_agy = time.monotonic()
+        rem_total = max(0.0, budget.deadline - now_before_agy)
+        deep_reserve = min(float(max_scan_sec) * 0.3, 0.06) if has_non_agy_cands else 0.0
+        agy_avail = max(0.0, rem_total - deep_reserve)
+        agy_scan_sec = min(agy_avail, float(max_scan_sec) * 0.4, 0.08)
+    else:
+        agy_scan_sec = 0.0
+    if budget.deadline > 0.0 and agy_scan_sec <= 0.0:
         budget.incomplete = True
+        agy_ran_incomplete = True
+    else:
+        agy_budget = _PriorScanBudget(
+            max_entries_per_source=max_entries_per_source,
+            max_meta_bytes=max(1, int(max_meta_bytes) // 2),
+            max_deep_reads=max_inspect,
+            max_scan_sec=agy_scan_sec,
+        )
+        raw_cands.extend(
+            _discover_agy_prior_meta(
+                target_cwd, home, wsl=wsl, goal=per_source_goal, budget=agy_budget, file_cache=file_cache
+            )
+        )
+        budget.meta_bytes += agy_budget.meta_bytes
+        if agy_budget.transient_error:
+            budget.transient_error = True
+        if agy_budget.incomplete:
+            budget.incomplete = True
+            agy_ran_incomplete = True
 
     by_id: dict[tuple[str, str], dict[str, Any]] = {}
     for c in raw_cands:
@@ -3622,6 +3653,14 @@ def discover_cli_prior_sessions_with_status(
         if prev is None or float(c.get("jsonl_mtime") or 0.0) > float(prev.get("jsonl_mtime") or 0.0):
             by_id[key] = c
     ordered = sorted(by_id.values(), key=lambda c: float(c.get("jsonl_mtime") or 0.0), reverse=True)
+
+    # If AGY overshot into the outer deadline, preserve a small floor so at least one healthy
+    # non-AGY cold candidate can still be deep-read for the current utterance.
+    non_agy_floor_deadline = (
+        time.monotonic() + min(float(max_scan_sec) * 0.3, 0.06)
+        if (agy_ran_incomplete and has_non_agy_cands and budget.deadline > 0.0)
+        else 0.0
+    )
 
     parsed: list[dict[str, Any]] = []
     for c in ordered[: budget.max_deep_reads]:
@@ -3636,7 +3675,13 @@ def discover_cli_prior_sessions_with_status(
                 break
             continue
         if budget.expired():
-            continue
+            if not (
+                non_agy_floor_deadline > 0.0
+                and cli != "agy"
+                and not parsed
+                and time.monotonic() < non_agy_floor_deadline
+            ):
+                continue
 
         fp_before = _stat_file_fingerprint(jpath)
         if fp_before is None:
@@ -3954,15 +3999,20 @@ def _resolve_remote_session(
         )
         title_low = (title or "").lower()
         pane_base = os.path.basename(pane_cwd.rstrip("/")).lower() if pane_cwd else ""
-        generic_shells = {"bash", "zsh", "sh", "fish", "dash", "ksh", "tcsh", "csh"}
+        generic_pane_titles = {
+            "bash", "zsh", "sh", "fish", "dash", "ksh", "tcsh", "csh",
+            "codex", "claude", "agy", "gemini", "antigravity",
+            "node", "nodejs", "bun", "deno", "python", "python3",
+        }
         pane_title_low = pane_title_s.lower()
+        explicit_tmux_title = bool(title_low and re.search(r"\btmux\b", title_low))
         title_binds_pane = bool(
             title_low
             and (
-                re.search(r"\btmux\b", title_low)
+                explicit_tmux_title
                 or (
                     len(pane_title_low) >= 2
-                    and pane_title_low not in generic_shells
+                    and pane_title_low not in generic_pane_titles
                     and pane_title_low in title_low
                 )
                 or (len(pane_base) >= 2 and pane_base in title_low)
@@ -3984,7 +4034,8 @@ def _resolve_remote_session(
                 else []
             )
             # Corroborate outer passthrough token or pane_title token strictly within THIS pane
-            # (descendant processes or pane-bound live registry); NEVER run whole-machine lookup!
+            # (descendant processes or pane-bound live registry); NEVER run whole-machine lookup
+            # for a token proven to come from this pane!
             eff_tok = raw_tok or (p_tok if (p_tok and _TOKEN_RE.match(p_tok)) else "")
             eff_tcli = raw_cli if raw_tok else (p_cli or "")
             eff_texp = explicit_cli if raw_tok else p_exp
@@ -4015,20 +4066,26 @@ def _resolve_remote_session(
                     reg_t_hit = dict(reg_t_hit)
                     reg_t_hit["cwd"] = reg_t_hit["cwd"] or pane_cwd
                     return reg_t_hit, ""
-            if pane_cands:
-                best_p, err_p = _disambiguate_unscoped_cands(
-                    pane_cands, pane_title_s or title
-                )
-                if best_p is not None:
-                    best_p = dict(best_p)
-                    best_p["matched_by"] = "remote_tmux_proc"
-                    best_p["cwd"] = best_p["cwd"] or pane_cwd
-                    return best_p, ""
-                if err_p:
-                    return None, err_p
-            # Focused tmux pane positively bound to this request with no active CLI session
-            # in its descendant tree: return workspace-only, never falling back to a whole-machine scan.
-            return _make_workspace_fallback(pane_cwd or target_cwd)
+            if raw_tok and not tok_matches_pane_title and not explicit_tmux_title:
+                # Outer request carries an explicit session token that is NOT in pane_title,
+                # NOT in this pane's descendants/registry, and title does not name tmux:
+                # do NOT hijack with another session in this pane; fall through to Tier 1 token lookup.
+                pass
+            else:
+                if pane_cands:
+                    best_p, err_p = _disambiguate_unscoped_cands(
+                        pane_cands, pane_title_s or title
+                    )
+                    if best_p is not None:
+                        best_p = dict(best_p)
+                        best_p["matched_by"] = "remote_tmux_proc"
+                        best_p["cwd"] = best_p["cwd"] or pane_cwd
+                        return best_p, ""
+                    if err_p:
+                        return None, err_p
+                # Focused tmux pane positively bound to this request with no active CLI session
+                # in its descendant tree: return workspace-only, never falling back to a whole-machine scan.
+                return _make_workspace_fallback(pane_cwd or target_cwd)
 
     # Tier 1: Non-tmux explicit [#id8] or full UUID
     if raw_tok:
