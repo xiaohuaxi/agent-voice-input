@@ -2405,5 +2405,164 @@ class TestColdReviewR2Regressions(unittest.TestCase):
             self.assertFalse(man_part["reset_corrupt_cold_rescan"])
 
 
+class TestColdReviewR3Regressions(unittest.TestCase):
+    def test_r3_1_chain_a_3tuple_unpack_and_two_independent_edits_rejected(self) -> None:
+        # Genuine replacement where canonical also appears elsewhere -> 3-tuple diff unpacks & accepts!
+        self.assertTrue(
+            rc._pair_replaces_wrong_with_canonical(
+                "AI 立秋", "AI native",
+                "先看 AI native，再改 AI 立秋 架构",
+                "先看 AI native，再改 AI native 架构",
+            )
+        )
+        # Two independent word-level replacements in the same sentence:
+        # 错词甲 -> 正确词丁 AND 旧词丙 -> 规范词乙 -> cross-pairing (错词甲, 规范词乙) MUST be rejected!
+        self.assertFalse(
+            rc._pair_replaces_wrong_with_canonical(
+                "错词甲", "规范词乙",
+                "今天把 错词甲 改掉，还有 旧词丙 也要改",
+                "今天把 正确词丁 改掉，还有 规范词乙 也要改",
+            )
+        )
+        # Same-span replacement from the same sentence IS accepted!
+        self.assertTrue(
+            rc._pair_replaces_wrong_with_canonical(
+                "错词甲", "正确词丁",
+                "今天把 错词甲 改掉，还有 旧词丙 也要改",
+                "今天把 正确词丁 改掉，还有 规范词乙 也要改",
+            )
+        )
+
+    def test_r3_2_utf8_bom_half_write_retry_byte_exact(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            env, paths = _make_isolated_env(root)
+            paths["personal"].write_bytes(b"\xef\xbb\xbfKeepBase\n")
+            paths["suppress"].write_bytes(b"\xef\xbb\xbfOldSup\n")
+            now_dt = datetime.datetime(2026, 11, 30, 4, 0, tzinfo=datetime.timezone.utc)
+
+            st = rs.empty_review_state(now=now_dt)
+            st["pending_proposal"] = {
+                "proposal_id": "bom-1",
+                "created_at": "2026-11-30T00:00:00+00:00",
+                "updated_at": "2026-11-30T00:00:00+00:00",
+                "next_item_seq": 3,
+                "window": {},
+                "items": [
+                    {"id": "p1", "op": "add_term", "canonical": "BomAdded", "wrong": "", "tier_hint": "plain", "reason_codes": ["semantic_domain_term"], "days": ["2026-11-29"], "hosts": ["mac"], "sources": ["agy"], "evidence_refs": [], "revert_refs": [], "independent_events": 2, "first_proposed_at": "2026-11-30T00:00:00+00:00"},
+                    {"id": "p2", "op": "add_term", "canonical": "BomRejected", "wrong": "", "tier_hint": "plain", "reason_codes": ["semantic_domain_term"], "days": ["2026-11-29"], "hosts": ["mac"], "sources": ["agy"], "evidence_refs": [], "revert_refs": [], "independent_events": 2, "first_proposed_at": "2026-11-30T00:00:00+00:00"},
+                ],
+            }
+            rs.atomic_write_review_state(paths["review"], st)
+
+            dry = rc.run_apply(
+                decisions_payload={"proposal_id": "bom-1", "decisions": {"p1": "accept", "p2": "reject"}},
+                dry_run=True, now=now_dt, env=env,
+            )
+            dec_bom = {
+                "proposal_id": "bom-1",
+                "expected_personal_sha256": dry["expected_personal_sha256"],
+                "expected_suppress_sha256": dry["expected_suppress_sha256"],
+                "target_personal_sha256": dry["target_personal_sha256"],
+                "target_suppress_sha256": dry["target_suppress_sha256"],
+                "decisions": {"p1": "accept", "p2": "reject"},
+            }
+            # Crash after Step 1 & Step 2 on UTF-8 BOM files, before Step 3!
+            with mock.patch.object(rs, "atomic_write_review_state", side_effect=OSError(errno.ENOSPC, "disk full")):
+                with self.assertRaises(OSError):
+                    rc.run_apply(decisions_payload=dec_bom, now=now_dt, env=env)
+            self.assertTrue(paths["personal"].read_bytes().startswith(b"\xef\xbb\xbf"))
+            self.assertTrue(paths["suppress"].read_bytes().startswith(b"\xef\xbb\xbf"))
+
+            # Retry with exact dec_bom succeeds without rewriting BOM files!
+            res = rc.run_apply(decisions_payload=dec_bom, now=now_dt, env=env)
+            self.assertTrue(res["ok"])
+            self.assertFalse(res["applied_personal"])
+            self.assertFalse(res["applied_suppress"])
+            self.assertEqual(res["remaining_pending_count"], 0)
+
+    def test_r3_3_commit_dreaming_4_plus_1_pending_plus_1_incoming_overflows_to_watchlist(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            env, paths = _make_isolated_env(root)
+            # 4 existing aliases on Codex
+            paths["personal"].write_text("Codex <- 别名一, 别名二, 别名三, 别名四\n", encoding="utf-8")
+            day1 = datetime.datetime(2026, 11, 29, 4, 0, tzinfo=datetime.timezone.utc)
+            day2 = datetime.datetime(2026, 11, 30, 4, 0, tzinfo=datetime.timezone.utc)
+
+            # Night 1: 1 strong alias enters pending_proposal (4 + 1 = 5 -> full!)
+            v1 = root / "inc_n1.json"
+            v1.write_text(json.dumps({
+                "schema_version": 1, "ok": True, "projection_ok": True, "unverified_batches": [],
+                "window": {}, "verified_cursors": {}, "seen_events_delta": {}, "watchlist_updates": [],
+                "proposal_items": [
+                    {"op": "add_alias", "canonical": "Codex", "wrong": "昨夜五号", "tier_hint": "aliased", "reason_codes": ["user_correction"], "days": ["2026-11-28"], "hosts": ["mac"], "sources": ["agy"], "evidence_refs": ["agy:mac:2026-11-28:11111111"], "revert_refs": [], "independent_events": 1},
+                ],
+            }, ensure_ascii=False), encoding="utf-8")
+            rc.run_commit_dreaming(verified_path=v1, now=day1, env=env)
+
+            # Night 2: another strong incoming alias for Codex (4 + 1 + 1 = 6) -> MUST NOT enter pending_proposal, flows to watchlist!
+            v2 = root / "inc_n2.json"
+            v2.write_text(json.dumps({
+                "schema_version": 1, "ok": True, "projection_ok": True, "unverified_batches": [],
+                "window": {}, "verified_cursors": {}, "seen_events_delta": {}, "watchlist_updates": [],
+                "proposal_items": [
+                    {"op": "add_alias", "canonical": "Codex", "wrong": "今夜六号", "tier_hint": "aliased", "reason_codes": ["user_correction"], "days": ["2026-11-29"], "hosts": ["mac"], "sources": ["agy"], "evidence_refs": ["agy:mac:2026-11-29:22222222"], "revert_refs": [], "independent_events": 1},
+                ],
+            }, ensure_ascii=False), encoding="utf-8")
+            res2 = rc.run_commit_dreaming(verified_path=v2, now=day2, env=env)
+            self.assertEqual(res2["pending_count"], 1)
+            st2, _ = rs.load_review_state(paths["review"])
+            self.assertEqual([i["wrong"] for i in st2["pending_proposal"]["items"]], ["昨夜五号"])
+            wl_key6 = rs.make_watchlist_key("alias", "Codex", "今夜六号")
+            self.assertIn(wl_key6, st2["watchlist"])
+
+    def test_r3_4_history_only_claude_keeps_repeated_days_and_r3_5_dormant_stale_remote_until(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            env, paths = _make_isolated_env(root)
+            paths["personal"].write_text("Codex\nDormantOld\n", encoding="utf-8")
+
+            # R3-4: Pure history.jsonl (NO projects/ dir!) with identical sentence across two different days -> BOTH kept!
+            ts_d1 = int(datetime.datetime(2026, 11, 28, 10, 0, 0, tzinfo=datetime.timezone.utc).timestamp() * 1000)
+            ts_d2 = int(datetime.datetime(2026, 11, 29, 10, 0, 0, tzinfo=datetime.timezone.utc).timestamp() * 1000)
+            (paths["claude"] / "history.jsonl").write_text(
+                "\n".join([
+                    json.dumps({"sessionId": "h1", "timestamp": ts_d1, "project": "/Users/dev/repos/demo-proj", "display": "纯历史文件隔日同句复现测试"}, ensure_ascii=False),
+                    json.dumps({"sessionId": "h2", "timestamp": ts_d2, "project": "/Users/dev/repos/demo-proj", "display": "纯历史文件隔日同句复现测试"}, ensure_ascii=False),
+                ]) + "\n",
+                encoding="utf-8",
+            )
+            payload = ec.collect_local(
+                host="mac", days=7, transcripts_dir=paths["transcripts"],
+                eval_runs_dir=paths["cache"] / "eval-runs", include_eval_runs=False,
+                no_agent_sessions=False, exclude_patterns=(), archive_patterns=(),
+                since_ts="2026-11-28T00:00:00Z", until_ts="2026-11-29T23:59:59Z",
+                env=env,
+            )
+            cl_evs = [e for e in payload["claude"]["review_events"] if e.get("in_window")]
+            self.assertEqual(len(cl_evs), 2)
+            self.assertEqual(sorted(e["ymd"] for e in cl_evs), ["2026-11-28", "2026-11-29"])
+
+            # R3-5: dormant-scan flags stale remote bundle (starts early enough, but ends 10 days before until_dt!)
+            st = rs.empty_review_state()
+            st["term_first_known"] = {"codex": "2026-08-01", "dormantold": "2026-08-01"}
+            rs.atomic_write_review_state(paths["review"], st)
+            rem_stale = root / "rem_stale.json"
+            rem_stale.write_text(json.dumps({
+                "host": "wsl2",
+                "window": {"since_ts": "2026-08-25T00:00:00+00:00", "until_ts": "2026-11-20T00:00:00+00:00"},
+                "sources": {"codex": {"status": "ok"}},
+                "codex": {"status": "ok", "review_events": []},
+            }), encoding="utf-8")
+            dorm = rc.run_dormant_scan(
+                days=90, min_age_days=60, host_label="mac",
+                merge_json_paths=[rem_stale], today_override="2026-11-30", env=env,
+            )
+            self.assertTrue(dorm["coverage_insufficient"])
+            self.assertIn("remote_window_too_short:wsl2", dorm["coverage_gaps"])
+            self.assertEqual(dorm["dormant_candidates"][0]["suggested_action"], "insufficient_coverage_hold")
+
+
 if __name__ == "__main__":
     unittest.main()

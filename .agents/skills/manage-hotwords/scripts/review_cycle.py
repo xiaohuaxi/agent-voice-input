@@ -1039,7 +1039,7 @@ def apply_rejects_to_suppress_text(
         # Maintenance ops (pin/unpin/reposition/remove_term/remove_alias) on existing terms NEVER suppress the whole term!
 
     if not new_lines:
-        return old_text
+        return ("\ufeff" + old_text) if (has_bom and not old_text.startswith("\ufeff")) else old_text
     if lines and not lines[-1].endswith(("\n", "\r\n")):
         lines[-1] = lines[-1] + eol
     body = "".join([*lines, *new_lines])
@@ -1520,30 +1520,32 @@ def _scan_all_revert_refs(
 def _pair_replaces_wrong_with_canonical(wrong: str, canonical: str, draft: str, final: str) -> bool:
     """Return True iff ``(draft, final)`` genuinely replaced ``wrong`` with ``canonical``.
 
-    Blocks punctuation-only tweaks where ``wrong`` and ``canonical`` merely co-occur unchanged in the same sentence.
+    When token-level alignment diffs exist, requires both sides to match the SAME replacement span
+    (preventing cross-pairing two unrelated edits in one sentence or punctuation-only co-occurrence).
     """
     if not (draft and final and draft != final):
         return False
     if not (_verbatim_in_text(wrong, draft) and _verbatim_in_text(canonical, final)):
         return False
-    if not _verbatim_in_text(wrong, final) and not _verbatim_in_text(canonical, draft):
-        return True
-    w_low = wrong.lower()
-    c_low = canonical.lower()
-    for w_seg, c_seg in ec.extract_alignment_diffs(draft, final):
-        w_hit = (
-            w_seg.lower() == w_low
-            or _verbatim_in_text(wrong, w_seg)
-            or (len(w_seg) >= 2 and _verbatim_in_text(w_seg, wrong))
-        )
-        c_hit = (
-            c_seg.lower() == c_low
-            or _verbatim_in_text(canonical, c_seg)
-            or (len(c_seg) >= 2 and _verbatim_in_text(c_seg, canonical))
-        )
-        if w_hit and c_hit:
-            return True
-    return False
+    diffs = ec.extract_alignment_diffs(draft, final)
+    if diffs:
+        w_low = wrong.lower()
+        c_low = canonical.lower()
+        def _seg_hits(seg: str, target: str, target_low: str) -> bool:
+            if seg.lower() == target_low or _verbatim_in_text(target, seg):
+                return True
+            if len(seg) >= 2 and _verbatim_in_text(seg, target):
+                return True
+            return len(seg) == 1 and "\u4e00" <= seg <= "\u9fff" and seg in target
+
+        for w_seg, c_seg, _ in diffs:
+            if max(len(w_seg), len(c_seg)) < 2:
+                continue
+            if _seg_hits(w_seg, wrong, w_low) and _seg_hits(c_seg, canonical, c_low):
+                return True
+        return False
+    # Single-CJK-char replacements are skipped by extract_alignment_diffs; allow only clean disappearance/appearance
+    return not _verbatim_in_text(wrong, final) and not _verbatim_in_text(canonical, draft)
 
 
 def _verify_alias_correction_chain(
@@ -2171,34 +2173,54 @@ def _filter_promoted_by_alias_cap(
     existing_pending: Mapping[str, Any] | None,
     incoming_proposals: Sequence[Mapping[str, Any]],
     suppress_table: hw.SuppressTable | None,
-) -> list[dict[str, Any]]:
-    """Enforce ``hw.MAX_HOTWORD_ALIASES`` (5) per canonical term when promoting watchlist aliases cross-night."""
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Enforce ``hw.MAX_HOTWORD_ALIASES`` (5) across personal + pending + incoming + watchlist promotions.
+
+    Returns ``(kept_combined, overflow_incoming)`` where ``incoming_proposals`` have priority over
+    ``promoted`` watchlist entries, and any ``incoming_proposals`` exceeding the 5-alias cap flow
+    back into ``watchlist``.
+    """
     _, alias_map, _ = rs._personal_alias_map(personal_table, raw_aliases_by_term)
     aliases_by_canon: dict[str, set[str]] = {k: set(v) for k, v in alias_map.items()}
-
-    def _record_alias_item(it: Mapping[str, Any]) -> None:
-        if str(it.get("op") or "") != "add_alias":
-            return
-        c_low = str(it.get("canonical") or "").strip().lower()
-        w_low = str(it.get("wrong") or "").strip().lower()
-        if c_low and w_low:
-            aliases_by_canon.setdefault(c_low, set()).add(w_low)
 
     if existing_pending and isinstance(existing_pending.get("items"), list):
         for raw_it in existing_pending["items"]:
             rec_it, _ = rs.reconcile_proposal_item(
                 raw_it, personal_table, suppress_table, raw_aliases_by_term=raw_aliases_by_term
             )
-            if rec_it is not None:
-                _record_alias_item(rec_it)
-    for it in incoming_proposals:
+            if rec_it is not None and str(rec_it.get("op") or "") == "add_alias":
+                c_low = str(rec_it.get("canonical") or "").strip().lower()
+                w_low = str(rec_it.get("wrong") or "").strip().lower()
+                if c_low and w_low:
+                    aliases_by_canon.setdefault(c_low, set()).add(w_low)
+
+    kept: list[dict[str, Any]] = []
+    overflow_incoming: list[dict[str, Any]] = []
+
+    def _admit(it: Mapping[str, Any], *, is_incoming: bool) -> None:
+        if str(it.get("op") or "") != "add_alias":
+            kept.append(dict(it))
+            return
         rec_it, _ = rs.reconcile_proposal_item(
             it, personal_table, suppress_table, raw_aliases_by_term=raw_aliases_by_term
         )
-        if rec_it is not None:
-            _record_alias_item(rec_it)
+        if rec_it is None:
+            return
+        c_low = str(rec_it.get("canonical") or "").strip().lower()
+        w_low = str(rec_it.get("wrong") or "").strip().lower()
+        cur_set = aliases_by_canon.setdefault(c_low, set())
+        if w_low in cur_set:
+            kept.append(dict(it))
+        elif len(cur_set) < hw.MAX_HOTWORD_ALIASES:
+            cur_set.add(w_low)
+            kept.append(dict(it))
+        elif is_incoming:
+            overflow_incoming.append(dict(it))
 
-    # Sort deterministically so strongest watchlist aliases take available slots first
+    for inc in incoming_proposals:
+        _admit(inc, is_incoming=True)
+
+    # Sort deterministically so strongest watchlist aliases take remaining slots first
     ordered = sorted(
         promoted,
         key=lambda x: (
@@ -2209,21 +2231,10 @@ def _filter_promoted_by_alias_cap(
         ),
         reverse=True,
     )
-    kept: list[dict[str, Any]] = []
-    for it in ordered:
-        if str(it.get("op") or "") != "add_alias":
-            kept.append(it)
-            continue
-        c_low = str(it.get("canonical") or "").strip().lower()
-        w_low = str(it.get("wrong") or "").strip().lower()
-        cur_set = aliases_by_canon.setdefault(c_low, set())
-        if w_low in cur_set:
-            kept.append(it)
-        elif len(cur_set) < hw.MAX_HOTWORD_ALIASES:
-            cur_set.add(w_low)
-            kept.append(it)
-        # Else: leave in watchlist without exceeding 5 aliases per canonical term
-    return kept
+    for pr in ordered:
+        _admit(pr, is_incoming=False)
+
+    return kept, overflow_incoming
 
 
 # ---------------------------------------------------------------------------
@@ -2285,7 +2296,7 @@ def run_commit_dreaming(
             rs.upsert_watchlist_from_record(watchlist, wu, today_ymd=today_ymd)
         incoming_proposals = list(vdata.get("proposal_items") or ())
         raw_promoted = rs.promote_eligible_watchlist_entries(watchlist, today_ymd=today_ymd)
-        promoted_from_wl = _filter_promoted_by_alias_cap(
+        combined_proposals, overflow_incoming = _filter_promoted_by_alias_cap(
             raw_promoted,
             personal_table=personal_table,
             raw_aliases_by_term=raw_aliases_by_term,
@@ -2293,7 +2304,8 @@ def run_commit_dreaming(
             incoming_proposals=incoming_proposals,
             suppress_table=suppress_table,
         )
-        combined_proposals = [*incoming_proposals, *promoted_from_wl]
+        for ov in overflow_incoming:
+            rs.upsert_watchlist_from_record(watchlist, ov, today_ymd=today_ymd)
 
         # 5. Merge pending_proposal (preserves proposal_id, side-by-side conflicts, cap 40 -> overflow to watchlist)
         new_pending, watchlist = rs.merge_pending_proposals(
@@ -2623,7 +2635,7 @@ def run_apply(
                 and _bytes_match_expected_sha(
                     old_p_bytes, raw_meta["target_personal_sha256"], allow_missing_as_empty=True
                 )
-                and new_p_text == old_p_text
+                and target_p_bytes == old_p_bytes
             )
             if not is_exact_half_write:
                 raise hw.HotwordsConcurrentEditError(
@@ -2640,7 +2652,7 @@ def run_apply(
                 and _bytes_match_expected_sha(
                     old_s_bytes, raw_meta["target_suppress_sha256"], allow_missing_as_empty=False
                 )
-                and new_s_text == old_s_text
+                and target_s_bytes == old_s_bytes
             )
             if not is_exact_half_write:
                 raise hw.HotwordsConcurrentEditError(
@@ -2662,8 +2674,8 @@ def run_apply(
             "proposal_id": expected_proposal_id,
             "applied_personal": False,
             "applied_suppress": False,
-            "personal_would_change": new_p_text != old_p_text,
-            "suppress_would_change": new_s_text != old_s_text,
+            "personal_would_change": target_p_bytes != old_p_bytes,
+            "suppress_would_change": target_s_bytes != old_s_bytes,
             "expected_personal_sha256": cur_p_sha,
             "expected_suppress_sha256": cur_s_sha,
             "target_personal_sha256": target_p_sha,
@@ -2739,7 +2751,7 @@ def run_apply(
             )
 
         # 1. personal.txt
-        if new_p_text != old_p_text:
+        if target_p_bytes != old_p_bytes:
             wrote_personal = replace_hotwords_file_if_unchanged(
                 p_path,
                 old_p_bytes,
@@ -2749,7 +2761,7 @@ def run_apply(
             )
 
         # 2. suppress.txt (skip re-locking when suppress.txt lives in either already-locked dir: hotwords/ or app_home)
-        if new_s_text != old_s_text:
+        if target_s_bytes != old_s_bytes:
             same_locked_dir = _same_dir_inode(p_path.parent, s_path.parent) or _same_dir_inode(app_home, s_path.parent)
             wrote_suppress = replace_hotwords_file_if_unchanged(
                 s_path,
@@ -2978,8 +2990,19 @@ def run_dormant_scan(
                     if isinstance(r_win, dict)
                     else None
                 )
+                r_until_raw = (
+                    (r_win.get("until_ts") or r_win.get("to_ts") or r_win.get("end_ymd"))
+                    if isinstance(r_win, dict)
+                    else None
+                )
                 r_since_dt, _ = ec.parse_utc_timestamp(r_since_raw, is_end=False)
-                if r_since_dt is None or r_since_dt > since_dt + datetime.timedelta(days=1):
+                r_until_dt, _ = ec.parse_utc_timestamp(r_until_raw, is_end=True)
+                if (
+                    r_since_dt is None
+                    or r_since_dt > since_dt + datetime.timedelta(days=1)
+                    or r_until_dt is None
+                    or r_until_dt < until_dt - datetime.timedelta(days=1)
+                ):
                     coverage_gaps.append(f"remote_window_too_short:{rh}")
                 hosts_data.append({**raw_r, "host": rh})
 

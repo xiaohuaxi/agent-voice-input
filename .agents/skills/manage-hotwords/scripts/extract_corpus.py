@@ -480,8 +480,10 @@ def _ingest_session_turns(
             bucket = classify_session_bucket(ymd, recent_cutoff, is_arch)
             if seen_hashes is not None:
                 h = hashlib.sha1(f"{proj_label}|{text[:300]}".encode("utf-8", "ignore")).hexdigest()[:16]
-                dup = (not record_seen_only) and (h in seen_hashes)
-                seen_hashes.add(h)
+                if record_seen_only:
+                    seen_hashes.add(h)
+                else:
+                    dup = h in seen_hashes
             if not dup:
                 utterances.append(_make_utterance(host, source, bucket, proj_label, is_arch, sid, ymd, text))
                 added += 1
