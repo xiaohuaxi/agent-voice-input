@@ -32,6 +32,9 @@ from ._remote_probe import (
     PRIOR_SESSION_SUFFIX,
     SESSION_REF_HEADER_BODY,
     SESSION_REF_SUFFIX,
+    _RESERVED_BOUNDARY_TAGS,
+    _RESERVED_BOUNDARY_TAG_RE,
+    _neutralize_reserved_boundary_tags,
 )
 from .http_transport import (
     CancelToken,
@@ -419,32 +422,6 @@ def resolve_refiner_prompt(cfg: Config | None = None, *, mode: str = "agent") ->
 def _compose_codex_instructions(sys_prompt: str) -> str:
     base = sys_prompt.strip()
     return base if "no tools available" in base.lower() else f"{base}{CODEX_NO_TOOLS_NOTE}"
-
-
-_RESERVED_BOUNDARY_TAGS: tuple[str, ...] = (
-    "vocabulary_hints",
-    "prior_session_reference",
-    "session_reference_log",
-    "workspace_git_status",
-    "asr_draft_to_clean",
-    "task_reminder",
-    "session_context",
-)
-_RESERVED_BOUNDARY_TAG_RE = re.compile(
-    r"<(?=/?" + "(?:" + "|".join(_RESERVED_BOUNDARY_TAGS) + r")(?:[ \t\r/>]|$))",
-    re.IGNORECASE | re.MULTILINE,
-)
-
-
-def _neutralize_reserved_boundary_tags(text: str) -> str:
-    """Escape only the opening ``<`` of reserved protocol tags inside read-only reference bodies.
-
-    Does NOT escape ``&``, never crosses lines, and is strictly idempotent and prefix-monotonic
-    for AGY append-only slice diffs.
-    """
-    if "<" not in text:
-        return text
-    return _RESERVED_BOUNDARY_TAG_RE.sub("&lt;", text)
 
 
 def format_prior_session_reference_chunk(text: str) -> str:

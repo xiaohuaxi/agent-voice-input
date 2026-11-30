@@ -39,6 +39,7 @@ from ._remote_probe import (
     DEFAULT_REFINER_CONTEXT_MAX_CHARS,
     MAX_LINE_BYTES,
     PRIOR_SESSION_WRAPPER_OVERHEAD_CHARS,
+    PROBE_PROTOCOL_VERSION,
     SESSION_REF_WRAPPER_OVERHEAD_CHARS,
     _AGY_WS_CWD_RE,
     _BROAD_SYSTEM_DIRS_LOW,
@@ -77,6 +78,7 @@ from ._remote_probe import (
     _is_wsl_slow_mount_str,
     _load_codex_thread_names,
     _match_cli_process,
+    _neutralize_reserved_boundary_tags,
     _normalize_cwd,
     _ordered_clis,
     _read_bounded_line,
@@ -284,6 +286,7 @@ class SessionState:
     host_name: str = ""
     remote_etag: str = ""
     remote_applied_gen: int = 0
+    remote_protocol_version: int = 0
     remote_max_chars: int = 0
     remote_evicted_chunks: int = 0
     remote_compaction_count: int = 0
@@ -298,6 +301,59 @@ class SessionState:
     cold_start_prior_hotwords: tuple[str, ...] = ()
     cold_start_prior_cwd: str = ""
     cold_start_prior_retired: bool = False
+    cold_start_prior_needs_retry: bool = False
+    cold_start_prior_retry_after: float = 0.0
+
+
+class _PriorFileFingerprintCache:
+    """Bounded (<=64 entries) thread-safe LRU cache keyed by ``(cli, path)`` with ``(size, mtime_ns)`` guard.
+
+    Separates deep-parsed ``slim`` entries from lightweight ``meta``/``reject`` entries so a flood of
+    >64 subagent/non-CLI files cannot thrash and evict expensive parsed historical session entries.
+    """
+
+    def __init__(self, *, max_entries: int = 64, slim_reserve: int = 16) -> None:
+        self._max_entries = max(1, int(max_entries))
+        self._slim_cap = min(max(1, int(slim_reserve)), self._max_entries)
+        self._meta_cap = max(0, self._max_entries - self._slim_cap)
+        self._lock = threading.Lock()
+        self._slim_entries: OrderedDict[tuple[str, str], tuple[int, int, dict[str, Any]]] = OrderedDict()
+        self._meta_entries: OrderedDict[tuple[str, str], tuple[int, int, dict[str, Any]]] = OrderedDict()
+
+    def get(self, cli: str, path: str, size: int, mtime_ns: int) -> dict[str, Any] | None:
+        key = (cli, path)
+        with self._lock:
+            for bucket in (self._slim_entries, self._meta_entries):
+                rec = bucket.get(key)
+                if rec is None:
+                    continue
+                if rec[0] != size or rec[1] != mtime_ns:
+                    bucket.pop(key, None)
+                    return None
+                bucket.move_to_end(key)
+                return rec[2]
+            return None
+
+    def put(self, cli: str, path: str, size: int, mtime_ns: int, value: dict[str, Any]) -> None:
+        key = (cli, path)
+        is_slim = value.get("kind") == "slim"
+        with self._lock:
+            if is_slim:
+                self._meta_entries.pop(key, None)
+                self._slim_entries[key] = (int(size), int(mtime_ns), value)
+                self._slim_entries.move_to_end(key)
+                while len(self._slim_entries) > self._slim_cap:
+                    self._slim_entries.popitem(last=False)
+            elif self._meta_cap > 0:
+                self._slim_entries.pop(key, None)
+                self._meta_entries[key] = (int(size), int(mtime_ns), value)
+                self._meta_entries.move_to_end(key)
+                while len(self._meta_entries) > self._meta_cap:
+                    self._meta_entries.popitem(last=False)
+
+    def __len__(self) -> int:
+        with self._lock:
+            return len(self._slim_entries) + len(self._meta_entries)
 
 
 _AUTHORITATIVE_DESKTOP_MATCHED_BY: tuple[str, ...] = (
@@ -2583,9 +2639,10 @@ class SessionTracker:
         self.proc_root = Path(proc_root) if proc_root is not None else None
         self.git_cache_ttl_sec = git_cache_ttl_sec
         self.repo_files_cache_ttl_sec = repo_files_cache_ttl_sec
-        self.context_max_chars = max(1000, int(context_max_chars))
+        self.context_max_chars = max(0, int(context_max_chars))
         self.cold_start_fallback = (cold_start_fallback or "auto").strip().lower()
         self.prior_cache_ttl_sec = max(0.0, float(prior_cache_ttl_sec))
+        self.prior_retry_cooldown_sec: float = 5.0
         self._max_states: int = max(1, int(max_states))
         self._max_workspace_cache: int = max(1, int(max_workspace_cache))
         self._tmux_socket = str(tmux_socket).strip() if tmux_socket is not None else ""
@@ -2600,6 +2657,7 @@ class SessionTracker:
         self._shallow_cache: OrderedDict[str, tuple[float, list[str]]] = OrderedDict()
         self._prior_cache: OrderedDict[tuple[str, str], tuple[float, list[dict[str, Any]]]] = OrderedDict()
         self._prior_cache_max_entries: int = 16
+        self._prior_file_cache: _PriorFileFingerprintCache = _PriorFileFingerprintCache(max_entries=64)
         self._remote_files_cache: OrderedDict[tuple[str, str], tuple[float, list[str], list[str], int]] = OrderedDict()
         self._custom_local_hostnames: tuple[str, ...] | None = (
             tuple(local_hostnames) if local_hostnames is not None else None
@@ -2644,7 +2702,7 @@ class SessionTracker:
             if local_hostnames is not None:
                 self._custom_local_hostnames = tuple(local_hostnames)
             if context_max_chars is not None:
-                self.context_max_chars = max(1000, int(context_max_chars))
+                self.context_max_chars = max(0, int(context_max_chars))
             self._rebuild_local_hostnames()
             self.remote_manager.update_config(remote_cfg, runtime_dir=self.runtime_dir)
 
@@ -4990,13 +5048,23 @@ class SessionTracker:
             state.cold_start_prior_hotwords_checked = True
 
     def _get_prior_candidates_cached(
-        self, cwd: str, *, scope: str = "cli"
+        self,
+        cwd: str,
+        *,
+        scope: str = "cli",
+        status_out: list[str] | None = None,
     ) -> list[dict[str, Any]]:
         eff_wsl = _effective_is_wsl(env=self.env)
         if not cwd or _is_broad_or_unsafe_workspace_dir(cwd, self.home, wsl=eff_wsl):
+            self._tls.last_prior_discovery_status = "complete"
+            if status_out is not None:
+                status_out.append("complete")
             return []
         canon = _safe_realpath(cwd, wsl=eff_wsl) or _normalize_cwd(cwd, wsl=eff_wsl)
         if not canon or _is_broad_or_unsafe_workspace_dir(canon, self.home, wsl=eff_wsl):
+            self._tls.last_prior_discovery_status = "complete"
+            if status_out is not None:
+                status_out.append("complete")
             return []
         cache_key = (scope, canon)
         now = time.monotonic()
@@ -5004,24 +5072,39 @@ class SessionTracker:
             cached = self._prior_cache.get(cache_key)
             if cached is not None and (now - cached[0]) < self.prior_cache_ttl_sec:
                 self._prior_cache.move_to_end(cache_key)
+                self._tls.last_prior_discovery_status = "complete"
+                if status_out is not None:
+                    status_out.append("complete")
                 return list(cached[1])
+        disc_status: list[str] = []
         if scope == "agy_ide":
             found = discover_antigravity_ide_prior_sessions(
-                canon, home=self.home, wsl=eff_wsl, env=self.env
+                canon, home=self.home, wsl=eff_wsl, env=self.env, status_out=disc_status
             )
         else:
-            found = discover_cli_prior_sessions(cwd, home=self.home, wsl=eff_wsl)
-        now_write = time.monotonic()
-        with self._lock:
-            expired = [
-                k for k, (ts, _) in self._prior_cache.items() if (now_write - ts) >= self.prior_cache_ttl_sec
-            ]
-            for k in expired:
-                self._prior_cache.pop(k, None)
-            self._prior_cache[cache_key] = (now_write, found)
-            self._prior_cache.move_to_end(cache_key)
-            while len(self._prior_cache) > self._prior_cache_max_entries:
-                self._prior_cache.popitem(last=False)
+            found = discover_cli_prior_sessions(
+                cwd,
+                home=self.home,
+                wsl=eff_wsl,
+                file_cache=self._prior_file_cache,
+                status_out=disc_status,
+            )
+        eff_status = disc_status[0] if disc_status else "complete"
+        self._tls.last_prior_discovery_status = eff_status
+        if status_out is not None:
+            status_out.append(eff_status)
+        if eff_status == "complete":
+            now_write = time.monotonic()
+            with self._lock:
+                expired = [
+                    k for k, (ts, _) in self._prior_cache.items() if (now_write - ts) >= self.prior_cache_ttl_sec
+                ]
+                for k in expired:
+                    self._prior_cache.pop(k, None)
+                self._prior_cache[cache_key] = (now_write, found)
+                self._prior_cache.move_to_end(cache_key)
+                while len(self._prior_cache) > self._prior_cache_max_entries:
+                    self._prior_cache.popitem(last=False)
         return list(found)
 
     def get_workspace_prior_hotwords(
@@ -5042,7 +5125,7 @@ class SessionTracker:
         cands = self._get_prior_candidates_cached(workspace_cwd, scope=scope)
         if not cands:
             return []
-        _, top5 = select_cold_start_prior_candidate(cands)
+        _, top5 = select_cold_start_prior_candidate(cands, max_chars=self.context_max_chars)
         return aggregate_prior_candidates_hotwords(top5) if top5 else []
 
     def _build_remote_req_and_key(
@@ -5057,7 +5140,7 @@ class SessionTracker:
         pin_target_out: list[str] | None = None,
     ) -> tuple[dict[str, Any], tuple[Any, ...]]:
         eff_max_chars = (
-            max(1000, int(max_chars)) if max_chars is not None else self.context_max_chars
+            max(0, int(max_chars)) if max_chars is not None else self.context_max_chars
         )
         eff_fb = (
             self.cold_start_fallback
@@ -5071,18 +5154,23 @@ class SessionTracker:
         explicit_cli = bool(hint.explicit_cli) if hint is not None else False
         spin_free_title = _TUI_SPINNER_RE.sub("", clean_title).strip()
 
-        if token:
-            cache_key: tuple[Any, ...] = (host_cfg.name, f"tok:{cli_hint}:{token}", "", "", eff_max_chars)
-        elif cwd_hint:
-            cache_key = (host_cfg.name, "", cwd_hint, cli_hint, eff_max_chars)
-        else:
-            cache_key = (host_cfg.name, "", "", spin_free_title, eff_max_chars)
-
         with self._lock:
             cached_st = self._find_cached_remote_state(host_cfg.name, hint=hint, cwd_hint=cwd_hint)
+            now_mono = time.monotonic()
+            retry_prior_due = bool(
+                cached_st is not None
+                and eff_fb != "off"
+                and cached_st.cold_start_prior_needs_retry
+                and now_mono >= cached_st.cold_start_prior_retry_after
+            )
             etag = (
                 cached_st.remote_etag
-                if (cached_st is not None and cached_st.remote_max_chars == eff_max_chars)
+                if (
+                    cached_st is not None
+                    and cached_st.remote_max_chars == eff_max_chars
+                    and cached_st.remote_protocol_version == PROBE_PROTOCOL_VERSION
+                    and not retry_prior_due
+                )
                 else ""
             )
             if cached_st is not None:
@@ -5094,24 +5182,60 @@ class SessionTracker:
             include_repo_files = bool(include_git_info)
             if include_repo_files and cached_st is not None and cached_st.cwd:
                 f_entry = self._remote_files_cache.get((host_cfg.name, cached_st.cwd))
-                if f_entry is not None and (time.monotonic() - f_entry[0]) < self.repo_files_cache_ttl_sec:
+                if f_entry is not None and (now_mono - f_entry[0]) < self.repo_files_cache_ttl_sec:
                     include_repo_files = False
 
             prior_checked_sid = ""
-            if cached_st is not None and eff_fb != "off":
+            if cached_st is not None and eff_fb != "off" and not retry_prior_due:
+                need_chunk_check = eff_fb == "auto" and prior_chunk_body_budget(eff_max_chars) > 0
                 already_checked = (
                     (
                         cached_st.cold_start_prior_checked
                         and cached_st.cold_start_prior_hotwords_checked
                     )
-                    if eff_fb == "auto"
+                    if need_chunk_check
                     else cached_st.cold_start_prior_hotwords_checked
                 )
                 if already_checked:
                     prior_checked_sid = cached_st.session_id
 
+        retry_tag = "retry" if retry_prior_due else ""
+        if token:
+            cache_key: tuple[Any, ...] = (
+                host_cfg.name,
+                f"tok:{cli_hint}:{token}",
+                "",
+                "",
+                eff_max_chars,
+                PROBE_PROTOCOL_VERSION,
+                eff_fb,
+                retry_tag,
+            )
+        elif cwd_hint:
+            cache_key = (
+                host_cfg.name,
+                "",
+                cwd_hint,
+                cli_hint,
+                eff_max_chars,
+                PROBE_PROTOCOL_VERSION,
+                eff_fb,
+                retry_tag,
+            )
+        else:
+            cache_key = (
+                host_cfg.name,
+                "",
+                "",
+                spin_free_title,
+                eff_max_chars,
+                PROBE_PROTOCOL_VERSION,
+                eff_fb,
+                retry_tag,
+            )
+
         req_dict: dict[str, Any] = {
-            "v": 1,
+            "v": PROBE_PROTOCOL_VERSION,
             "token": token,
             "cli": cli_hint,
             "explicit_cli": explicit_cli,
@@ -5202,7 +5326,7 @@ class SessionTracker:
         shallow_f = list(resp.get("shallow_files") or [])
         files_inc = bool(resp.get("files_included") or repo_f or shallow_f)
         eff_max_chars = (
-            max(1000, int(req_max_chars))
+            max(0, int(req_max_chars))
             if req_max_chars is not None
             else self.context_max_chars
         )
@@ -5211,6 +5335,14 @@ class SessionTracker:
             if cold_start_fallback is None
             else (cold_start_fallback or "auto").strip().lower()
         )
+        raw_v = resp.get("v")
+        resp_v = (
+            int(raw_v)
+            if isinstance(raw_v, int) and not isinstance(raw_v, bool) and raw_v > 0
+            else PROBE_PROTOCOL_VERSION
+        )
+        prior_scan_status = str(resp.get("prior_scan_status") or "not_requested").strip().lower()
+        scan_incomplete_or_err = prior_scan_status in ("transient_error", "scan_incomplete")
 
         with self._lock:
             state = self._states.get(skey)
@@ -5267,6 +5399,7 @@ class SessionTracker:
                     host_name=host_cfg.name,
                     remote_etag=etag,
                     remote_applied_gen=eff_gen,
+                    remote_protocol_version=resp_v,
                     remote_max_chars=eff_max_chars,
                     remote_evicted_chunks=evicted,
                     remote_compaction_count=comp_cnt,
@@ -5283,6 +5416,7 @@ class SessionTracker:
                     comp_cnt == state.remote_compaction_count
                     and evicted == state.remote_evicted_chunks
                     and eff_max_chars == state.remote_max_chars
+                    and resp_v == state.remote_protocol_version
                 )
                 if same_epoch and new_turns == old_turns:
                     pass
@@ -5298,12 +5432,14 @@ class SessionTracker:
                         or comp_cnt != state.remote_compaction_count
                         or evicted != state.remote_evicted_chunks
                         or eff_max_chars != state.remote_max_chars
+                        or resp_v != state.remote_protocol_version
                     ):
                         state.generation += 1
                     state.clean_turns = new_turns
                 if rem_cwd:
                     state.cwd = rem_cwd
                 state.remote_etag = etag
+                state.remote_protocol_version = resp_v
                 state.remote_max_chars = eff_max_chars
                 state.remote_evicted_chunks = evicted
                 state.remote_compaction_count = comp_cnt
@@ -5325,29 +5461,49 @@ class SessionTracker:
                     state.cold_start_prior_hotwords = tuple(_dedupe_hotwords_ci(raw_prior_hw))
                     if rem_canon_cwd:
                         state.cold_start_prior_cwd = rem_canon_cwd
+                    state.cold_start_prior_hotwords_checked = True
                 elif raw_prior_turns:
                     state.cold_start_prior_hotwords = tuple(
                         extract_prior_sessions_hotwords([raw_prior_turns])
                     )
                     if rem_canon_cwd:
                         state.cold_start_prior_cwd = rem_canon_cwd
-                state.cold_start_prior_hotwords_checked = True
+                    state.cold_start_prior_hotwords_checked = True
+                elif not scan_incomplete_or_err:
+                    state.cold_start_prior_hotwords_checked = True
+            body_cap = prior_chunk_body_budget(eff_max_chars)
             if (
                 eff_fb == "auto"
+                and body_cap > 0
                 and not state.cold_start_prior_checked
                 and not state.cold_start_prior_retired
             ):
                 if cli != "workspace" and raw_prior_turns:
-                    body_cap = prior_chunk_body_budget(eff_max_chars)
-                    if body_cap > 0:
-                        state.cold_start_prior_chunk = format_prior_turns_body(
-                            raw_prior_turns,
-                            max_chars=body_cap,
-                            max_turns=COLD_START_PRIOR_MAX_TURNS,
-                        )
-                        if state.cold_start_prior_chunk and rem_canon_cwd:
-                            state.cold_start_prior_cwd = rem_canon_cwd
-                state.cold_start_prior_checked = True
+                    state.cold_start_prior_chunk = format_prior_turns_body(
+                        raw_prior_turns,
+                        max_chars=body_cap,
+                        max_turns=COLD_START_PRIOR_MAX_TURNS,
+                    )
+                    if state.cold_start_prior_chunk and rem_canon_cwd:
+                        state.cold_start_prior_cwd = rem_canon_cwd
+                    state.cold_start_prior_checked = True
+                elif not scan_incomplete_or_err:
+                    state.cold_start_prior_checked = True
+
+            need_chunk_still = (
+                eff_fb == "auto"
+                and cli != "workspace"
+                and body_cap > 0
+                and not state.cold_start_prior_retired
+                and not state.cold_start_prior_checked
+            )
+            need_hw_still = eff_fb != "off" and not state.cold_start_prior_hotwords_checked
+            if scan_incomplete_or_err and (need_chunk_still or need_hw_still):
+                state.cold_start_prior_needs_retry = True
+                state.cold_start_prior_retry_after = time.monotonic() + self.prior_retry_cooldown_sec
+            else:
+                state.cold_start_prior_needs_retry = False
+                state.cold_start_prior_retry_after = 0.0
 
             self._update_remote_files_state_locked(
                 host_cfg.name,
@@ -5664,6 +5820,8 @@ class SessionTracker:
 
             want_prior_chunk = False
             want_prior_hotwords = False
+            eff_max_for_prior = self.context_max_chars
+            body_cap_now = prior_chunk_body_budget(eff_max_for_prior)
             if len(turns_tuple) >= COLD_START_SWEET_MIN_TURNS:
                 if not state.cold_start_prior_checked:
                     state.cold_start_prior_checked = True
@@ -5671,6 +5829,7 @@ class SessionTracker:
             elif (
                 allow_cold_start_prior
                 and eff_fb == "auto"
+                and body_cap_now > 0
                 and eff_cwd
                 and not state.cold_start_prior_retired
                 and not state.cold_start_prior_checked
@@ -5683,21 +5842,29 @@ class SessionTracker:
                 and not state.cold_start_prior_hotwords_checked
             ):
                 want_prior_hotwords = True
-            need_prior_discovery = want_prior_chunk or want_prior_hotwords
+            retry_cooling = bool(
+                state.cold_start_prior_needs_retry
+                and time.monotonic() < state.cold_start_prior_retry_after
+            )
+            need_prior_discovery = (want_prior_chunk or want_prior_hotwords) and not retry_cooling
             self._pin_state_locked(state_key)
 
         try:
             if need_prior_discovery:
+                self._tls.last_prior_discovery_status = "complete"
                 prior_cands = self._get_prior_candidates_cached(eff_cwd, scope=prior_scope)
+                disc_status = str(getattr(self._tls, "last_prior_discovery_status", "complete") or "complete")
+                scan_incomplete_or_err = disc_status in ("transient_error", "scan_incomplete")
                 best_prior, top5_prior = select_cold_start_prior_candidate(
-                    prior_cands, preferred_cli=state_cli, exclude_session_id=state_sid
+                    prior_cands,
+                    max_chars=eff_max_for_prior,
+                    exclude_session_id=state_sid,
                 )
                 discovered_hw = (
                     tuple(aggregate_prior_candidates_hotwords(top5_prior))
                     if (want_prior_hotwords and top5_prior)
                     else ()
                 )
-                body_cap = prior_chunk_body_budget(self.context_max_chars)
                 best_turns = (
                     (best_prior.get("tail_turns") or best_prior.get("turns") or ())
                     if (want_prior_chunk and best_prior is not None)
@@ -5706,10 +5873,10 @@ class SessionTracker:
                 discovered_chunk = (
                     format_prior_turns_body(
                         best_turns,
-                        max_chars=body_cap,
+                        max_chars=body_cap_now,
                         max_turns=COLD_START_PRIOR_MAX_TURNS,
                     )
-                    if (want_prior_chunk and eff_fb == "auto" and body_cap > 0 and best_turns)
+                    if (want_prior_chunk and eff_fb == "auto" and body_cap_now > 0 and best_turns)
                     else ""
                 )
                 with self._lock:
@@ -5724,20 +5891,45 @@ class SessionTracker:
                         )
                         if cwd_still_matches:
                             if want_prior_hotwords and not cur_st.cold_start_prior_hotwords_checked:
-                                cur_st.cold_start_prior_hotwords = discovered_hw
-                                cur_st.cold_start_prior_hotwords_checked = True
-                                if discovered_hw and target_canon_cwd:
-                                    cur_st.cold_start_prior_cwd = target_canon_cwd
+                                if discovered_hw:
+                                    cur_st.cold_start_prior_hotwords = discovered_hw
+                                    cur_st.cold_start_prior_hotwords_checked = True
+                                    if target_canon_cwd:
+                                        cur_st.cold_start_prior_cwd = target_canon_cwd
+                                elif not scan_incomplete_or_err:
+                                    cur_st.cold_start_prior_hotwords = ()
+                                    cur_st.cold_start_prior_hotwords_checked = True
                             if (
                                 want_prior_chunk
                                 and eff_fb == "auto"
                                 and not cur_st.cold_start_prior_retired
                                 and not cur_st.cold_start_prior_checked
                             ):
-                                cur_st.cold_start_prior_chunk = discovered_chunk
-                                cur_st.cold_start_prior_checked = True
-                                if discovered_chunk and target_canon_cwd:
-                                    cur_st.cold_start_prior_cwd = target_canon_cwd
+                                if discovered_chunk:
+                                    cur_st.cold_start_prior_chunk = discovered_chunk
+                                    cur_st.cold_start_prior_checked = True
+                                    if target_canon_cwd:
+                                        cur_st.cold_start_prior_cwd = target_canon_cwd
+                                elif not scan_incomplete_or_err:
+                                    cur_st.cold_start_prior_chunk = ""
+                                    cur_st.cold_start_prior_checked = True
+                            need_chunk_still = (
+                                want_prior_chunk
+                                and not cur_st.cold_start_prior_retired
+                                and not cur_st.cold_start_prior_checked
+                            )
+                            need_hw_still = (
+                                want_prior_hotwords
+                                and not cur_st.cold_start_prior_hotwords_checked
+                            )
+                            if scan_incomplete_or_err and (need_chunk_still or need_hw_still):
+                                cur_st.cold_start_prior_needs_retry = True
+                                cur_st.cold_start_prior_retry_after = (
+                                    time.monotonic() + self.prior_retry_cooldown_sec
+                                )
+                            else:
+                                cur_st.cold_start_prior_needs_retry = False
+                                cur_st.cold_start_prior_retry_after = 0.0
 
             with self._lock:
                 cur_st = self._states.get(state_key)
@@ -5887,7 +6079,10 @@ class SessionTracker:
             len(c) + SESSION_REF_WRAPPER_OVERHEAD_CHARS for c in current_chunks
         )
         prior = state.cold_start_prior_chunk
-        wrapped_prior_len = len(prior) + PRIOR_SESSION_WRAPPER_OVERHEAD_CHARS
+        wrapped_prior_len = (
+            len(_neutralize_reserved_boundary_tags(prior))
+            + PRIOR_SESSION_WRAPPER_OVERHEAD_CHARS
+        )
         inter_block_seps = 2 * len(current_chunks)
         combined_with_sep = wrapped_prior_len + (2 + cur_total if current_chunks else 0)
         combined_wrapped = wrapped_prior_len + wrapped_cur_total + inter_block_seps

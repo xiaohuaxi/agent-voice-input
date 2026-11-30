@@ -878,8 +878,21 @@ def _validate_probe_response_schema(data: dict[str, Any]) -> dict[str, Any]:
 
     evicted_raw = data.get("evicted_chunks", 0)
     comp_raw = data.get("compaction_count", 0)
+    raw_v = data.get("v")
+    proto_v = (
+        int(raw_v)
+        if isinstance(raw_v, int) and not isinstance(raw_v, bool) and raw_v > 0
+        else 1
+    )
+    raw_scan_st = str(data.get("prior_scan_status") or "not_requested").strip().lower()
+    prior_scan_status = (
+        raw_scan_st
+        if raw_scan_st in ("not_requested", "complete", "scan_incomplete", "transient_error")
+        else "not_requested"
+    )
     return {
         "ok": True,
+        "v": proto_v,
         "not_modified": not_mod,
         "unchanged": not_mod,
         "etag": str(data.get("etag") or "")[:160],
@@ -895,6 +908,7 @@ def _validate_probe_response_schema(data: dict[str, Any]) -> dict[str, Any]:
         "turns": turns_out,
         "prior_turns": prior_turns_out,
         "prior_hotwords": _clean_str_list("prior_hotwords", _remote_probe.COLD_START_PRIOR_MAX_HOTWORDS),
+        "prior_scan_status": prior_scan_status,
         "evicted_chunks": int(evicted_raw) if isinstance(evicted_raw, int) and not isinstance(evicted_raw, bool) else 0,
         "compaction_count": int(comp_raw) if isinstance(comp_raw, int) and not isinstance(comp_raw, bool) else 0,
     }

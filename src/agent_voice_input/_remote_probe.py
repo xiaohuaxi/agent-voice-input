@@ -6,6 +6,7 @@ remote ``python3 -`` processes without ``agent-voice-input`` installed on the re
 """
 from __future__ import annotations
 
+import contextlib
 import errno
 import fcntl
 import glob
@@ -21,16 +22,20 @@ import stat
 import struct
 import subprocess
 import sys
-from typing import Any, BinaryIO, Mapping, Sequence
+import time
+from typing import Any, BinaryIO, Mapping, NamedTuple, Sequence
 import urllib.parse
 
 PROBE_FRAME_MAGIC = b"__AVI_GZ__\x00"
+PROBE_PROTOCOL_VERSION = 2
 MAX_LINE_BYTES = 16 * 1024 * 1024
 DEFAULT_REFINER_CONTEXT_MAX_CHARS = 200000
 DEFAULT_REFINER_CHUNK_CHARS = DEFAULT_REFINER_CONTEXT_MAX_CHARS // 4
-COLD_START_PRIOR_MAX_CHARS = 25000
+ASR_RECENT_DIALOG_MAX_CHARS = 16000
+COLD_START_PRIOR_MAX_CHARS = 40000
 COLD_START_PRIOR_MAX_TURNS = 500
 COLD_START_PRIOR_MAX_HOTWORDS = 48
+PRIOR_BOUNDARY_TRUNC_MIN_CHARS = 200
 COLD_START_SWEET_MIN_TURNS = 4
 COLD_START_SWEET_MIN_CHARS = 3000
 COLD_START_FALLBACK_MIN_CHARS = 1000
@@ -38,6 +43,34 @@ COLD_START_TOP_K = 5
 COLD_START_CODEX_SCAN_LIMIT = 100
 COLD_START_AGY_SCAN_LIMIT = 48
 COLD_START_CLAUDE_PROJ_SCAN_LIMIT = 64
+COLD_START_MAX_ENTRIES_PER_SOURCE = 2048
+COLD_START_MAX_META_BYTES = 8 * 1024 * 1024
+COLD_START_MAX_SCAN_SEC = 0.20
+
+_RESERVED_BOUNDARY_TAGS: tuple[str, ...] = (
+    "vocabulary_hints",
+    "prior_session_reference",
+    "session_reference_log",
+    "workspace_git_status",
+    "asr_draft_to_clean",
+    "task_reminder",
+    "session_context",
+)
+_RESERVED_BOUNDARY_TAG_RE = re.compile(
+    r"<(?=/?" + "(?:" + "|".join(_RESERVED_BOUNDARY_TAGS) + r")(?:[ \t\r/>]|$))",
+    re.IGNORECASE | re.MULTILINE,
+)
+
+
+def _neutralize_reserved_boundary_tags(text: str) -> str:
+    """Escape only the opening ``<`` of reserved protocol tags inside read-only reference bodies.
+
+    Does NOT escape ``&``, never crosses lines, and is strictly idempotent and prefix-monotonic
+    for AGY append-only slice diffs.
+    """
+    if "<" not in text:
+        return text
+    return _RESERVED_BOUNDARY_TAG_RE.sub("&lt;", text)
 
 PRIOR_SESSION_PREFIX = (
     '<prior_session_reference read_only="true" scope="same_workspace_previous_session">\n'
@@ -440,14 +473,44 @@ def aggregate_prior_candidates_hotwords(
     return [canonical[low] for low in ranked[:max_words]]
 
 
+def prior_total_cap(
+    max_chars: int, *, prior_max_chars: int = COLD_START_PRIOR_MAX_CHARS
+) -> int:
+    """Return total char cap for wrapped ``<prior_session_reference>`` given total context window ``max_chars``."""
+    w = int(max_chars)
+    if w <= 0:
+        return 0
+    return min(max(0, int(prior_max_chars)), w // 2)
+
+
 def prior_chunk_body_budget(
     max_chars: int, *, prior_max_chars: int = COLD_START_PRIOR_MAX_CHARS
 ) -> int:
-    """Return max prior chunk body chars so wrapped ``<prior_session_reference>`` stays <= both caps."""
-    if max_chars <= 0:
+    """Return max prior chunk body chars so wrapped ``<prior_session_reference>`` stays <= ``min(40K, W // 2)``."""
+    total_cap = prior_total_cap(max_chars, prior_max_chars=prior_max_chars)
+    if total_cap <= 0:
         return 0
-    total_cap = min(max(0, int(prior_max_chars)), max(0, int(max_chars)))
     return max(0, total_cap - PRIOR_SESSION_WRAPPER_OVERHEAD_CHARS)
+
+
+def _truncate_text_tail_for_budget(text: str, max_neutralized_chars: int) -> str:
+    """Return the longest raw suffix of ``text`` whose reserved-tag-neutralized length <= ``max_neutralized_chars``."""
+    if max_neutralized_chars <= 0 or not text:
+        return ""
+    if len(_neutralize_reserved_boundary_tags(text)) <= max_neutralized_chars:
+        return text
+    cand = text[-max_neutralized_chars:]
+    if len(_neutralize_reserved_boundary_tags(cand)) <= max_neutralized_chars:
+        return cand
+    lo = max(0, len(text) - max_neutralized_chars)
+    hi = len(text)
+    while lo < hi:
+        mid = (lo + hi) // 2
+        if len(_neutralize_reserved_boundary_tags(text[mid:])) <= max_neutralized_chars:
+            hi = mid
+        else:
+            lo = mid + 1
+    return text[lo:]
 
 
 def slice_prior_turns_tail(
@@ -455,28 +518,43 @@ def slice_prior_turns_tail(
     *,
     max_chars: int = COLD_START_PRIOR_MAX_CHARS,
     max_turns: int = COLD_START_PRIOR_MAX_TURNS,
+    min_boundary_chars: int = PRIOR_BOUNDARY_TRUNC_MIN_CHARS,
 ) -> list[tuple[str, str]]:
-    """Return trailing complete turns fitting within ``max_chars`` formatted length and ``max_turns``."""
+    """Return trailing turns fitting within ``max_chars`` formatted (tag-neutralized) length and ``max_turns``.
+
+    When a boundary turn exceeds the remaining budget, safely tail-truncate it on raw character
+    boundaries so long compaction summaries are retained instead of dropped whole.
+    """
     if not turns or max_chars <= 0 or max_turns <= 0:
         return []
+    eff_min_boundary = max(1, int(min_boundary_chars))
     kept: list[tuple[str, str]] = []
     total = 0
     for role, text in reversed(turns):
         if len(kept) >= max_turns:
             break
+        if not text or not text.strip():
+            continue
         norm_role = "user" if role == "user" else "assistant"
         prefix_len = 10 if norm_role == "user" else 12  # "[Speaker]\n" vs "[CLI Agent]\n"
-        entry_len = prefix_len + len(text)
+        neut_len = len(_neutralize_reserved_boundary_tags(text))
+        entry_len = prefix_len + neut_len
         sep = 2 if kept else 0
-        if kept and total + sep + entry_len > max_chars:
-            break
-        if not kept and entry_len > max_chars:
-            rem = max(0, max_chars - prefix_len)
-            if rem > 0:
-                kept.append((norm_role, text[-rem:]))
-            break
-        kept.append((norm_role, text))
-        total += sep + entry_len
+        if total + sep + entry_len <= max_chars:
+            kept.append((norm_role, text))
+            total += sep + entry_len
+            continue
+        rem = max_chars - total - sep - prefix_len
+        if kept:
+            if rem >= eff_min_boundary:
+                suf = _truncate_text_tail_for_budget(text, rem)
+                if suf.strip():
+                    kept.append((norm_role, suf))
+        elif rem > 0:
+            suf = _truncate_text_tail_for_budget(text, rem)
+            if suf.strip():
+                kept.append((norm_role, suf))
+        break
     kept.reverse()
     return kept
 
@@ -486,9 +564,15 @@ def format_prior_turns_body(
     *,
     max_chars: int = COLD_START_PRIOR_MAX_CHARS,
     max_turns: int = COLD_START_PRIOR_MAX_TURNS,
+    min_boundary_chars: int = PRIOR_BOUNDARY_TRUNC_MIN_CHARS,
 ) -> str:
     """Format trailing prior turns as a single frozen reference chunk body (<= ``max_chars``)."""
-    sliced = slice_prior_turns_tail(turns, max_chars=max_chars, max_turns=max_turns)
+    sliced = slice_prior_turns_tail(
+        turns,
+        max_chars=max_chars,
+        max_turns=max_turns,
+        min_boundary_chars=min_boundary_chars,
+    )
     if not sliced:
         return ""
     return "\n\n".join(
@@ -504,16 +588,23 @@ def build_slim_prior_candidate(
     cwd: str,
     jsonl_mtime: float,
     turns: Sequence[tuple[str, str]],
+    max_chars: int = DEFAULT_REFINER_CONTEXT_MAX_CHARS,
 ) -> dict[str, Any] | None:
-    """Build a memory-bounded prior candidate keeping only counts, bounded hotwords, and <=25K tail turns."""
+    """Build a memory-bounded prior candidate keeping counts, bounded hotwords, and bounded tail turns."""
     total_chars = sum(len(t) for _, t in turns)
     if not turns or total_chars < COLD_START_FALLBACK_MIN_CHARS:
         return None
-    tail_budget = prior_chunk_body_budget(COLD_START_PRIOR_MAX_CHARS)
-    tail_turns = tuple(
-        slice_prior_turns_tail(turns, max_chars=tail_budget, max_turns=COLD_START_PRIOR_MAX_TURNS)
+    tail_budget = prior_chunk_body_budget(max_chars)
+    tail_turns = (
+        tuple(
+            slice_prior_turns_tail(
+                turns, max_chars=tail_budget, max_turns=COLD_START_PRIOR_MAX_TURNS
+            )
+        )
+        if tail_budget > 0
+        else ()
     )
-    if not tail_turns:
+    if tail_budget > 0 and not tail_turns:
         return None
     return {
         "cli": cli,
@@ -1032,13 +1123,21 @@ def _read_proc_ppid(proc_pid_dir: Path) -> int:
 
 
 def _read_codex_root_meta(
-    jsonl_path: str | Path, *, wsl: bool = False
+    jsonl_path: str | Path,
+    *,
+    wsl: bool = False,
+    bytes_out: list[int] | None = None,
+    io_err_out: list[bool] | None = None,
 ) -> tuple[bool, str, str]:
     try:
         with open(jsonl_path, "rb") as f:
             first_line, exceeded = _read_bounded_line(f)
     except OSError:
+        if io_err_out is not None:
+            io_err_out.append(True)
         return False, "", ""
+    if bytes_out is not None and first_line:
+        bytes_out[0] += len(first_line)
     if not first_line or exceeded:
         return False, "", ""
     try:
@@ -1061,6 +1160,8 @@ def _read_claude_root_meta(
     *,
     allow_empty_or_meta_only: bool = False,
     wsl: bool = False,
+    bytes_out: list[int] | None = None,
+    io_err_out: list[bool] | None = None,
 ) -> tuple[bool, str, str]:
     p = Path(jsonl_path)
     if p.name.lower().startswith("agent-"):
@@ -1074,6 +1175,8 @@ def _read_claude_root_meta(
                 raw, exceeded = _read_bounded_line(f)
                 if not raw:
                     break
+                if bytes_out is not None:
+                    bytes_out[0] += len(raw)
                 if not raw.strip():
                     continue
                 if exceeded:
@@ -1100,6 +1203,8 @@ def _read_claude_root_meta(
                         return False, "", ""
                     return True, last_sid, last_cwd
     except OSError:
+        if io_err_out is not None:
+            io_err_out.append(True)
         return False, "", ""
     if allow_empty_or_meta_only:
         return True, last_sid, last_cwd
@@ -1143,7 +1248,12 @@ def _is_agy_sys_subagent(content: str) -> bool:
     )
 
 
-def _is_agy_subagent(jsonl_path: str | Path) -> bool:
+def _is_agy_subagent(
+    jsonl_path: str | Path,
+    *,
+    bytes_out: list[int] | None = None,
+    io_err_out: list[bool] | None = None,
+) -> bool:
     try:
         with open(jsonl_path, "rb") as f:
             seen_non_empty = 0
@@ -1151,6 +1261,8 @@ def _is_agy_subagent(jsonl_path: str | Path) -> bool:
                 line, exceeded = _read_bounded_line(f)
                 if not line:
                     return False
+                if bytes_out is not None:
+                    bytes_out[0] += len(line)
                 if not line.strip():
                     continue
                 seen_non_empty += 1
@@ -1185,12 +1297,19 @@ def _is_agy_subagent(jsonl_path: str | Path) -> bool:
                     if _is_agy_sys_subagent(head):
                         return True
     except OSError:
+        if io_err_out is not None:
+            io_err_out.append(True)
         return False
     return False
 
 
 def _extract_agy_cwd(
-    jsonl_path: str | Path, *, wsl: bool = False, strict_system_only: bool = False
+    jsonl_path: str | Path,
+    *,
+    wsl: bool = False,
+    strict_system_only: bool = False,
+    bytes_out: list[int] | None = None,
+    io_err_out: list[bool] | None = None,
 ) -> str:
     try:
         with open(jsonl_path, "rb") as f:
@@ -1198,6 +1317,8 @@ def _extract_agy_cwd(
                 raw, exceeded = _read_bounded_line(f)
                 if not raw:
                     break
+                if bytes_out is not None:
+                    bytes_out[0] += len(raw)
                 if exceeded or not raw.strip():
                     continue
                 try:
@@ -1218,7 +1339,8 @@ def _extract_agy_cwd(
                     if m:
                         return _normalize_cwd(m.group(1), wsl=wsl)
     except OSError:
-        pass
+        if io_err_out is not None:
+            io_err_out.append(True)
     return ""
 
 
@@ -2143,15 +2265,801 @@ def _scan_storage_for_cwd(
     return cands
 
 
+class PriorDiscovery(NamedTuple):
+    candidates: list[dict[str, Any]]
+    status: str  # "complete" | "scan_incomplete" | "transient_error"
+
+
+class _PriorScanBudget:
+    __slots__ = (
+        "max_entries_per_source",
+        "max_meta_bytes",
+        "max_deep_reads",
+        "deadline",
+        "meta_bytes",
+        "incomplete",
+        "transient_error",
+    )
+
+    def __init__(
+        self,
+        *,
+        max_entries_per_source: int = COLD_START_MAX_ENTRIES_PER_SOURCE,
+        max_meta_bytes: int = COLD_START_MAX_META_BYTES,
+        max_deep_reads: int = 21,
+        max_scan_sec: float = COLD_START_MAX_SCAN_SEC,
+    ) -> None:
+        self.max_entries_per_source = max(1, int(max_entries_per_source))
+        self.max_meta_bytes = max(1, int(max_meta_bytes))
+        self.max_deep_reads = max(1, int(max_deep_reads))
+        self.deadline = (
+            time.monotonic() + float(max_scan_sec) if float(max_scan_sec) > 0 else 0.0
+        )
+        self.meta_bytes = 0
+        self.incomplete = False
+        self.transient_error = False
+
+    def expired(self) -> bool:
+        if self.deadline > 0.0 and time.monotonic() >= self.deadline:
+            self.incomplete = True
+            return True
+        return False
+
+    def meta_exhausted(self) -> bool:
+        if self.meta_bytes >= self.max_meta_bytes:
+            self.incomplete = True
+            return True
+        return self.expired()
+
+
+def _stat_file_fingerprint(path: str | Path) -> tuple[int, int, float] | None:
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    if not stat.S_ISREG(st.st_mode):
+        return None
+    return int(st.st_size), int(st.st_mtime_ns), float(st.st_mtime)
+
+
+def _decode_agy_cli_workspace_uri(raw_u: str, *, wsl: bool = False) -> str:
+    """Decode a local ``file://`` URI (or absolute POSIX path) from agy CLI ``workspace_uris``."""
+    s = (raw_u or "").strip()
+    if not s:
+        return ""
+    if s.startswith("/"):
+        if "\x00" in s or (wsl and _is_wsl_slow_mount_str(s)):
+            return ""
+        return _normalize_cwd(s, wsl=wsl)
+    try:
+        parts = urllib.parse.urlsplit(s)
+    except ValueError:
+        return ""
+    scheme = parts.scheme.lower()
+    if scheme == "file":
+        if parts.netloc and parts.netloc.lower() != "localhost":
+            return ""
+        path = urllib.parse.unquote(parts.path or "")
+    elif scheme == "vscode-remote" and wsl:
+        netloc = urllib.parse.unquote(parts.netloc or "").lower()
+        if not netloc.startswith("wsl+"):
+            return ""
+        path = urllib.parse.unquote(parts.path or "")
+    else:
+        return ""
+    if not path.startswith("/") or "\x00" in path:
+        return ""
+    if wsl and _is_wsl_slow_mount_str(path):
+        return ""
+    return _normalize_cwd(path, wsl=wsl)
+
+
+def _parse_agy_cli_db_first_workspace(
+    raw_ws_uris: Any, home: Path, *, wsl: bool = False
+) -> tuple[bool, str]:
+    """Return ``(has_raw_entries, first_local_cwd)`` inspecting the first non-empty workspace URI."""
+    if not isinstance(raw_ws_uris, str):
+        return False, ""
+    s = raw_ws_uris.strip()
+    if not s:
+        return False, ""
+    try:
+        parsed = json.loads(s)
+    except ValueError:
+        return False, ""
+    if not isinstance(parsed, list):
+        return False, ""
+    first_raw = ""
+    for item in parsed:
+        cand_u = (
+            item
+            if isinstance(item, str)
+            else (
+                item.get("uri") or item.get("path")
+                if isinstance(item, Mapping)
+                else ""
+            )
+        )
+        if isinstance(cand_u, str) and cand_u.strip():
+            first_raw = cand_u.strip()
+            break
+    if not first_raw:
+        return False, ""
+    decoded = _decode_agy_cli_workspace_uri(first_raw, wsl=wsl)
+    if not decoded or _is_broad_or_unsafe_workspace_dir(decoded, home, wsl=wsl):
+        return True, ""
+    return True, decoded
+
+
+def _scan_agy_cli_db_for_prior(
+    target_cwd: str,
+    home: Path,
+    *,
+    wsl: bool,
+    budget: _PriorScanBudget,
+    file_cache: Any = None,
+) -> tuple[list[dict[str, Any]], set[str], str]:
+    """Batch read-only SQLite query against CLI-owned ``antigravity-cli/conversation_summaries.db``.
+
+    Strictly isolated from IDE DBs; uses lazy ``import sqlite3`` and WAL-safe ``mode=ro`` without
+    ``immutable=1``. Returns ``(matched_cands, vetoed_cids, db_status)`` where ``db_status`` is
+    ``"absent" | "ok" | "unsupported_schema" | "transient_error"``.
+    """
+    db_path = home / ".gemini" / "antigravity-cli" / "conversation_summaries.db"
+    if not os.path.lexists(db_path):
+        return [], set(), "absent"
+    if wsl and _is_wsl_slow_mount_str(str(db_path)):
+        budget.transient_error = True
+        return [], set(), "transient_error"
+    try:
+        lst = os.lstat(db_path)
+    except OSError:
+        budget.transient_error = True
+        return [], set(), "transient_error"
+    if not stat.S_ISREG(lst.st_mode):
+        budget.transient_error = True
+        return [], set(), "transient_error"
+    safe_db = _safe_realpath(str(db_path), wsl=wsl)
+    if not safe_db:
+        budget.transient_error = True
+        return [], set(), "transient_error"
+    try:
+        import sqlite3
+    except Exception:
+        budget.transient_error = True
+        return [], set(), "transient_error"
+
+    uri = f"{Path(safe_db).as_uri()}?mode=ro"
+    try:
+        conn = sqlite3.connect(uri, uri=True, timeout=0.05)
+    except Exception:
+        budget.transient_error = True
+        return [], set(), "transient_error"
+
+    try:
+        with contextlib.closing(conn):
+            with contextlib.closing(conn.execute("PRAGMA table_info(conversation_summaries)")) as info_cur:
+                cols = {str(r[1]).lower() for r in info_cur.fetchall() if len(r) > 1}
+            if "conversation_id" not in cols or "workspace_uris" not in cols:
+                return [], set(), "unsupported_schema"
+            sel_parent = "parent_conversation_id" if "parent_conversation_id" in cols else "''"
+            sel_depth = "nesting_depth" if "nesting_depth" in cols else "0"
+            sel_src = "source" if "source" in cols else "''"
+            sel_agent = "agent_name" if "agent_name" in cols else "''"
+            sql = (
+                f"SELECT conversation_id, workspace_uris, {sel_parent}, {sel_depth}, {sel_src}, {sel_agent} "
+                "FROM conversation_summaries"
+            )
+            with contextlib.closing(conn.execute(sql)) as cur:
+                rows = cur.fetchall()
+    except Exception:
+        budget.transient_error = True
+        return [], set(), "transient_error"
+
+    vetoed_cids: set[str] = set()
+    raw_matched: list[tuple[float, str, str, str]] = []
+    seen_cids: set[str] = set()
+    for raw_cid, raw_ws, raw_parent, raw_depth, raw_src, raw_agent in rows:
+        cid = str(raw_cid or "").strip()
+        cid_low = cid.lower()
+        if not cid_low:
+            continue
+        parent_cid = str(raw_parent or "").strip()
+        agent_name = str(raw_agent or "").strip()
+        src = str(raw_src or "").strip()
+        try:
+            depth = int(raw_depth or 0)
+        except (TypeError, ValueError):
+            depth = 1
+        if (
+            bool(parent_cid)
+            or depth != 0
+            or agent_name == "avi-refiner"
+            or (src and src != "CORTEX_TRAJECTORY_SOURCE_CLI")
+        ):
+            vetoed_cids.add(cid_low)
+            continue
+
+        has_raw, first_cwd = _parse_agy_cli_db_first_workspace(
+            str(raw_ws or ""), home, wsl=wsl
+        )
+        if not has_raw:
+            continue
+        if first_cwd and _cwd_match_rank(target_cwd, first_cwd, home, wsl=wsl) == 2:
+            if cid_low in seen_cids:
+                continue
+            seen_cids.add(cid_low)
+            tp = _resolve_agy_transcript_path(home, cid, wsl=wsl)
+            safe_tp = (
+                _resolve_safe_transcript_path("agy", tp, home, wsl=wsl)
+                if tp is not None
+                else ""
+            )
+            if safe_tp:
+                raw_matched.append((_safe_mtime(safe_tp), cid_low, safe_tp, first_cwd))
+        else:
+            vetoed_cids.add(cid_low)
+
+    raw_matched.sort(key=lambda x: x[0], reverse=True)
+    verified: list[dict[str, Any]] = []
+    for jm, cid_low, safe_tp, acwd in raw_matched:
+        if budget.meta_exhausted():
+            break
+        fp = _stat_file_fingerprint(safe_tp)
+        if fp is None:
+            continue
+        f_size, f_mtime_ns, f_mtime = fp
+        cached = (
+            file_cache.get("agy", safe_tp, f_size, f_mtime_ns)
+            if file_cache is not None
+            else None
+        )
+        if cached is not None:
+            if cached.get("kind") == "reject":
+                vetoed_cids.add(cid_low)
+                continue
+            cand_entry: dict[str, Any] = {
+                "cli": "agy",
+                "session_id": cid_low,
+                "jsonl_path": safe_tp,
+                "cwd": acwd,
+                "jsonl_mtime": f_mtime,
+            }
+            if cached.get("kind") == "slim" and cached.get("slim") is not None:
+                cand_entry["_cached_slim"] = cached["slim"]
+            verified.append(cand_entry)
+            continue
+
+        b_cnt = [0]
+        io_err: list[bool] = []
+        is_sub = _is_agy_subagent(safe_tp, bytes_out=b_cnt, io_err_out=io_err)
+        budget.meta_bytes += b_cnt[0]
+        if io_err:
+            continue
+        if is_sub:
+            vetoed_cids.add(cid_low)
+            if file_cache is not None:
+                file_cache.put("agy", safe_tp, f_size, f_mtime_ns, {"kind": "reject"})
+            continue
+        if file_cache is not None:
+            file_cache.put(
+                "agy",
+                safe_tp,
+                f_size,
+                f_mtime_ns,
+                {"kind": "meta", "session_id": cid_low, "cwd": acwd},
+            )
+        verified.append(
+            {
+                "cli": "agy",
+                "session_id": cid_low,
+                "jsonl_path": safe_tp,
+                "cwd": acwd,
+                "jsonl_mtime": f_mtime,
+            }
+        )
+    return verified, vetoed_cids, "ok"
+
+
+def _discover_agy_prior_meta(
+    target_cwd: str,
+    home: Path,
+    *,
+    wsl: bool,
+    goal: int,
+    budget: _PriorScanBudget,
+    file_cache: Any = None,
+) -> list[dict[str, Any]]:
+    cands, vetoed_cids, db_status = _scan_agy_cli_db_for_prior(
+        target_cwd, home, wsl=wsl, budget=budget, file_cache=file_cache
+    )
+    seen_cids = {str(c.get("session_id") or "").lower() for c in cands} | vetoed_cids
+
+    broot = home / ".gemini" / "antigravity-cli" / "brain"
+    broot_ok = (
+        bool(_safe_realpath(str(broot), wsl=True)) and broot.is_dir()
+        if wsl
+        else broot.is_dir()
+    )
+    if not broot_ok:
+        return cands
+
+    # Collect brain directories not already covered or vetoed by DB.
+    agy_items: list[tuple[float, str, str]] = []
+    dir_entries_seen = 0
+    try:
+        with os.scandir(broot) as it:
+            for entry in it:
+                name = entry.name
+                if name.startswith("."):
+                    continue
+                cid_low = name.lower()
+                if cid_low in seen_cids:
+                    continue
+                dir_entries_seen += 1
+                if dir_entries_seen > budget.max_entries_per_source:
+                    budget.incomplete = True
+                    break
+                if (dir_entries_seen & 63) == 0 and budget.expired():
+                    break
+                try:
+                    if not entry.is_dir(follow_symlinks=False):
+                        continue
+                except OSError:
+                    continue
+                tp = _resolve_agy_transcript_path(home, name, wsl=wsl)
+                safe_tp = (
+                    _resolve_safe_transcript_path("agy", tp, home, wsl=wsl)
+                    if tp is not None
+                    else ""
+                )
+                if safe_tp:
+                    agy_items.append((_safe_mtime(safe_tp), cid_low, safe_tp))
+    except OSError:
+        return cands
+
+    agy_items.sort(key=lambda x: x[0], reverse=True)
+    inspected = 0
+    disk_found = 0
+    for jm, cid_low, safe_tp in agy_items:
+        if disk_found >= goal:
+            break
+        if inspected >= budget.max_entries_per_source:
+            budget.incomplete = True
+            break
+        if budget.meta_exhausted():
+            break
+        inspected += 1
+        fp = _stat_file_fingerprint(safe_tp)
+        if fp is None:
+            continue
+        f_size, f_mtime_ns, f_mtime = fp
+        cached = (
+            file_cache.get("agy", safe_tp, f_size, f_mtime_ns)
+            if file_cache is not None
+            else None
+        )
+        if cached is not None:
+            kind = cached.get("kind")
+            if kind == "reject":
+                continue
+            ccwd = str(cached.get("cwd") or "")
+            if ccwd and _cwd_match_rank(target_cwd, ccwd, home, wsl=wsl) == 2:
+                cand_entry: dict[str, Any] = {
+                    "cli": "agy",
+                    "session_id": cid_low,
+                    "jsonl_path": safe_tp,
+                    "cwd": ccwd,
+                    "jsonl_mtime": f_mtime,
+                }
+                if kind == "slim" and cached.get("slim") is not None:
+                    cand_entry["_cached_slim"] = cached["slim"]
+                cands.append(cand_entry)
+                disk_found += 1
+            continue
+
+        b_cnt = [0]
+        io_err: list[bool] = []
+        if _is_agy_subagent(safe_tp, bytes_out=b_cnt, io_err_out=io_err):
+            budget.meta_bytes += b_cnt[0]
+            if not io_err and file_cache is not None:
+                file_cache.put("agy", safe_tp, f_size, f_mtime_ns, {"kind": "reject"})
+            continue
+        budget.meta_bytes += b_cnt[0]
+        if io_err or budget.meta_exhausted():
+            continue
+
+        b_cnt2 = [0]
+        io_err2: list[bool] = []
+        acwd = _extract_agy_cwd(
+            safe_tp,
+            wsl=wsl,
+            strict_system_only=True,
+            bytes_out=b_cnt2,
+            io_err_out=io_err2,
+        )
+        budget.meta_bytes += b_cnt2[0]
+        if io_err2:
+            continue
+        if not acwd:
+            if file_cache is not None:
+                file_cache.put("agy", safe_tp, f_size, f_mtime_ns, {"kind": "reject"})
+            continue
+        if file_cache is not None:
+            file_cache.put(
+                "agy",
+                safe_tp,
+                f_size,
+                f_mtime_ns,
+                {"kind": "meta", "session_id": cid_low, "cwd": acwd},
+            )
+        if _cwd_match_rank(target_cwd, acwd, home, wsl=wsl) == 2:
+            cands.append(
+                {
+                    "cli": "agy",
+                    "session_id": cid_low,
+                    "jsonl_path": safe_tp,
+                    "cwd": acwd,
+                    "jsonl_mtime": f_mtime,
+                }
+            )
+            disk_found += 1
+    return cands
+
+
+def _discover_codex_prior_meta(
+    target_cwd: str,
+    home: Path,
+    *,
+    wsl: bool,
+    goal: int,
+    budget: _PriorScanBudget,
+    file_cache: Any = None,
+) -> list[dict[str, Any]]:
+    root = home / ".codex" / "sessions"
+    if wsl:
+        real_root = _safe_realpath(str(root), wsl=True)
+        if not real_root or not os.path.isdir(real_root):
+            return []
+        root = Path(real_root)
+    elif not root.is_dir():
+        return []
+
+    def _subdirs_desc(parent: Path) -> list[Path]:
+        items: list[tuple[str, Path]] = []
+        try:
+            with os.scandir(parent) as it:
+                for entry in it:
+                    if entry.name.startswith("."):
+                        continue
+                    if wsl and not _safe_realpath(entry.path, wsl=True):
+                        continue
+                    try:
+                        if entry.is_dir(follow_symlinks=True):
+                            items.append((entry.name, Path(entry.path)))
+                    except OSError:
+                        continue
+        except OSError:
+            return []
+        items.sort(key=lambda pair: pair[0], reverse=True)
+        return [p for _, p in items]
+
+    cands: list[dict[str, Any]] = []
+    inspected = 0
+    for y_dir in _subdirs_desc(root):
+        if len(cands) >= goal or budget.meta_exhausted():
+            break
+        for m_dir in _subdirs_desc(y_dir):
+            if len(cands) >= goal or budget.meta_exhausted():
+                break
+            for d_dir in _subdirs_desc(m_dir):
+                if len(cands) >= goal or budget.meta_exhausted():
+                    break
+                day_files: list[tuple[float, str]] = []
+                try:
+                    with os.scandir(d_dir) as it:
+                        for entry in it:
+                            name = entry.name
+                            if not (name.startswith("rollout-") and name.endswith(".jsonl")):
+                                continue
+                            safe_p = _resolve_safe_transcript_path("codex", entry.path, home, wsl=wsl)
+                            if safe_p:
+                                day_files.append((_safe_mtime(safe_p), safe_p))
+                except OSError:
+                    continue
+                day_files.sort(key=lambda item: item[0], reverse=True)
+                for _, safe_cf in day_files:
+                    if len(cands) >= goal:
+                        break
+                    if inspected >= budget.max_entries_per_source:
+                        budget.incomplete = True
+                        return cands
+                    if budget.meta_exhausted():
+                        return cands
+                    inspected += 1
+                    fp = _stat_file_fingerprint(safe_cf)
+                    if fp is None:
+                        continue
+                    f_size, f_mtime_ns, f_mtime = fp
+                    cached = (
+                        file_cache.get("codex", safe_cf, f_size, f_mtime_ns)
+                        if file_cache is not None
+                        else None
+                    )
+                    if cached is not None:
+                        kind = cached.get("kind")
+                        if kind == "reject":
+                            continue
+                        ccwd = str(cached.get("cwd") or "")
+                        csid = str(cached.get("session_id") or "")
+                        if csid and ccwd and _cwd_match_rank(target_cwd, ccwd, home, wsl=wsl) == 2:
+                            cand_entry: dict[str, Any] = {
+                                "cli": "codex",
+                                "session_id": csid,
+                                "jsonl_path": safe_cf,
+                                "cwd": ccwd,
+                                "jsonl_mtime": f_mtime,
+                            }
+                            if kind == "slim" and cached.get("slim") is not None:
+                                cand_entry["_cached_slim"] = cached["slim"]
+                            cands.append(cand_entry)
+                        continue
+
+                    b_cnt = [0]
+                    io_err: list[bool] = []
+                    ok_c, sid, mcwd = _read_codex_root_meta(
+                        safe_cf, wsl=wsl, bytes_out=b_cnt, io_err_out=io_err
+                    )
+                    budget.meta_bytes += b_cnt[0]
+                    if io_err:
+                        continue
+                    if not ok_c or not sid or not mcwd:
+                        if file_cache is not None:
+                            file_cache.put("codex", safe_cf, f_size, f_mtime_ns, {"kind": "reject"})
+                        continue
+                    if file_cache is not None:
+                        file_cache.put(
+                            "codex",
+                            safe_cf,
+                            f_size,
+                            f_mtime_ns,
+                            {"kind": "meta", "session_id": sid, "cwd": mcwd},
+                        )
+                    if _cwd_match_rank(target_cwd, mcwd, home, wsl=wsl) == 2:
+                        cands.append(
+                            {
+                                "cli": "codex",
+                                "session_id": sid,
+                                "jsonl_path": safe_cf,
+                                "cwd": mcwd,
+                                "jsonl_mtime": f_mtime,
+                            }
+                        )
+    return cands
+
+
+def _discover_claude_prior_meta(
+    target_cwd: str,
+    home: Path,
+    *,
+    wsl: bool,
+    goal: int,
+    budget: _PriorScanBudget,
+    file_cache: Any = None,
+) -> list[dict[str, Any]]:
+    projects_root = home / ".claude" / "projects"
+    real_proot_str = _safe_realpath(str(projects_root), wsl=wsl)
+    if not real_proot_str or not os.path.isdir(real_proot_str):
+        return []
+    eff_projects_root = Path(real_proot_str)
+
+    def _list_dir_desc(pdir: Path) -> list[tuple[float, str]]:
+        files: list[tuple[float, str]] = []
+        try:
+            with os.scandir(pdir) as fit:
+                for fentry in fit:
+                    fname = fentry.name
+                    if not fname.endswith(".jsonl") or fname.lower().startswith("agent-"):
+                        continue
+                    try:
+                        fst = fentry.stat(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    if stat.S_ISLNK(fst.st_mode):
+                        if wsl and not _safe_realpath(fentry.path, wsl=True):
+                            continue
+                        fm = _safe_mtime(fentry.path)
+                    elif stat.S_ISREG(fst.st_mode):
+                        fm = fst.st_mtime
+                    else:
+                        continue
+                    files.append((fm, fentry.path))
+        except OSError:
+            return []
+        files.sort(key=lambda item: item[0], reverse=True)
+        return files
+
+    cands: list[dict[str, Any]] = []
+    seen_cl: set[str] = set()
+    seen_pdirs: set[str] = set()
+    inspected = 0
+
+    def _inspect_claude_file(raw_fp: str) -> tuple[bool, bool, bool]:
+        """Return ``(had_mcwd, matched, stop_scan)``."""
+        nonlocal inspected
+        safe_jf = _resolve_safe_transcript_path("claude", raw_fp, home, wsl=wsl)
+        if not safe_jf or safe_jf in seen_cl:
+            return False, False, False
+        seen_cl.add(safe_jf)
+        if inspected >= budget.max_entries_per_source:
+            budget.incomplete = True
+            return False, False, True
+        if budget.meta_exhausted():
+            return False, False, True
+        inspected += 1
+        fp = _stat_file_fingerprint(safe_jf)
+        if fp is None:
+            return False, False, False
+        f_size, f_mtime_ns, f_mtime = fp
+        cached = (
+            file_cache.get("claude", safe_jf, f_size, f_mtime_ns)
+            if file_cache is not None
+            else None
+        )
+        if cached is not None:
+            kind = cached.get("kind")
+            if kind == "reject":
+                return False, False, False
+            ccwd = str(cached.get("cwd") or "")
+            csid = str(cached.get("session_id") or "")
+            if csid and ccwd and _cwd_match_rank(target_cwd, ccwd, home, wsl=wsl) == 2:
+                cand_entry: dict[str, Any] = {
+                    "cli": "claude",
+                    "session_id": csid,
+                    "jsonl_path": safe_jf,
+                    "cwd": ccwd,
+                    "jsonl_mtime": f_mtime,
+                }
+                if kind == "slim" and cached.get("slim") is not None:
+                    cand_entry["_cached_slim"] = cached["slim"]
+                cands.append(cand_entry)
+                return bool(ccwd), True, False
+            return bool(ccwd), False, False
+
+        b_cnt = [0]
+        io_err: list[bool] = []
+        ok_cl, sid, mcwd = _read_claude_root_meta(
+            safe_jf,
+            allow_empty_or_meta_only=False,
+            wsl=wsl,
+            bytes_out=b_cnt,
+            io_err_out=io_err,
+        )
+        budget.meta_bytes += b_cnt[0]
+        if io_err:
+            return False, False, False
+        if not ok_cl or not sid or not mcwd:
+            if file_cache is not None:
+                file_cache.put("claude", safe_jf, f_size, f_mtime_ns, {"kind": "reject"})
+            return bool(mcwd), False, False
+        if file_cache is not None:
+            file_cache.put(
+                "claude",
+                safe_jf,
+                f_size,
+                f_mtime_ns,
+                {"kind": "meta", "session_id": sid, "cwd": mcwd},
+            )
+        if _cwd_match_rank(target_cwd, mcwd, home, wsl=wsl) == 2:
+            cands.append(
+                {
+                    "cli": "claude",
+                    "session_id": sid,
+                    "jsonl_path": safe_jf,
+                    "cwd": mcwd,
+                    "jsonl_mtime": f_mtime,
+                }
+            )
+            return True, True, False
+        return True, False, False
+
+    for enc in _encode_claude_dirs(target_cwd, wsl=wsl):
+        pdir = eff_projects_root / enc
+        real_pdir = _safe_realpath(str(pdir), wsl=wsl)
+        if (
+            not real_pdir
+            or real_pdir in seen_pdirs
+            or not os.path.isdir(real_pdir)
+            or not _is_path_under_dir(real_pdir, eff_projects_root, wsl=wsl)
+        ):
+            continue
+        seen_pdirs.add(real_pdir)
+        for _, raw_fp in _list_dir_desc(Path(real_pdir)):
+            if len(cands) >= goal:
+                break
+            _, _, stop_scan = _inspect_claude_file(raw_fp)
+            if stop_scan:
+                return cands
+
+    if len(cands) < COLD_START_TOP_K + 1 and not budget.meta_exhausted():
+        other_pdirs: list[tuple[float, Path]] = []
+        try:
+            with os.scandir(eff_projects_root) as it:
+                for entry in it:
+                    if entry.name.startswith("."):
+                        continue
+                    real_d = _safe_realpath(entry.path, wsl=wsl)
+                    if (
+                        not real_d
+                        or real_d in seen_pdirs
+                        or not os.path.isdir(real_d)
+                        or not _is_path_under_dir(real_d, eff_projects_root, wsl=wsl)
+                    ):
+                        continue
+                    seen_pdirs.add(real_d)
+                    other_pdirs.append((_safe_mtime(real_d), Path(real_d)))
+        except OSError:
+            other_pdirs = []
+        other_pdirs.sort(key=lambda item: item[0], reverse=True)
+        for _, pdir_cand in other_pdirs[:COLD_START_CLAUDE_PROJ_SCAN_LIMIT]:
+            if len(cands) >= goal or budget.meta_exhausted():
+                break
+            dir_files = _list_dir_desc(pdir_cand)
+            if not dir_files:
+                continue
+            dir_matched = False
+            for _, raw_fp in dir_files[:8]:
+                had_mcwd, matched, stop_scan = _inspect_claude_file(raw_fp)
+                if stop_scan:
+                    return cands
+                if matched:
+                    dir_matched = True
+                    break
+                if had_mcwd:
+                    break
+            if dir_matched:
+                for _, raw_fp in dir_files:
+                    if len(cands) >= goal:
+                        break
+                    _, _, stop_scan = _inspect_claude_file(raw_fp)
+                    if stop_scan:
+                        return cands
+    return cands
+
+
+def _reslice_slim_candidate(slim: Mapping[str, Any], max_chars: int) -> dict[str, Any]:
+    out = dict(slim)
+    if int(max_chars) == DEFAULT_REFINER_CONTEXT_MAX_CHARS:
+        return out
+    tail_budget = prior_chunk_body_budget(max_chars)
+    raw_tail = out.get("tail_turns") or ()
+    if tail_budget <= 0:
+        out["tail_turns"] = ()
+    else:
+        out["tail_turns"] = tuple(
+            slice_prior_turns_tail(
+                raw_tail, max_chars=tail_budget, max_turns=COLD_START_PRIOR_MAX_TURNS
+            )
+        )
+    return out
+
+
 def select_cold_start_prior_candidate(
     candidates: Sequence[Mapping[str, Any]],
     *,
+    max_chars: int = DEFAULT_REFINER_CONTEXT_MAX_CHARS,
     preferred_cli: str = "",
     exclude_session_id: str = "",
 ) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
-    """Select Layer 2 prior session and Top-5 substantial pool from exact-cwd historical candidates."""
+    """Select Layer 2 prior session and Top-5 substantial pool from exact-cwd historical candidates.
+
+    Ranks Top-5 by recency, then selects the best Layer 2 candidate by 1K-bucketed richness
+    ``(min(clean_chars, eff_cap) // 1000, mtime)`` descending (``preferred_cli`` kept as a
+    compatibility parameter and no longer overrides richness/recency).
+    """
+    _ = preferred_cli
     excl = (exclude_session_id or "").strip().lower()
-    pref = (preferred_cli or "").strip().lower()
+    eff_cap = prior_total_cap(max_chars)
     pool: list[dict[str, Any]] = []
     for item in candidates:
         sid = str(item.get("session_id") or "").strip().lower()
@@ -2159,44 +3067,160 @@ def select_cold_start_prior_candidate(
             continue
         raw_turns = item.get("tail_turns") if "tail_turns" in item else (item.get("turns") or ())
         turn_cnt = int(item["turn_count"]) if "turn_count" in item else len(raw_turns)
-        total_chars = int(item.get("total_chars") or 0)
-        if turn_cnt <= 0 or not raw_turns or total_chars < COLD_START_FALLBACK_MIN_CHARS:
+        clean_chars = (
+            int(item["total_chars"])
+            if "total_chars" in item and item["total_chars"] is not None
+            else sum(len(t) for _, t in raw_turns)
+        )
+        if turn_cnt <= 0 or clean_chars < COLD_START_FALLBACK_MIN_CHARS:
             continue
-        pool.append(dict(item))
-    pool.sort(key=lambda c: float(c.get("jsonl_mtime") or 0.0), reverse=True)
+        if eff_cap > 0 and not raw_turns:
+            continue
+        rec = dict(item)
+        rec["total_chars"] = clean_chars
+        pool.append(rec)
+    pool.sort(
+        key=lambda c: (
+            -float(c.get("jsonl_mtime") or 0.0),
+            str(c.get("cli") or "").strip().lower(),
+            str(c.get("session_id") or "").strip().lower(),
+        )
+    )
     top5 = pool[:COLD_START_TOP_K]
     if not top5:
         return None, []
-    sweet = [
-        c
-        for c in top5
-        if (
-            int(c["turn_count"])
-            if "turn_count" in c
-            else len(c.get("tail_turns") if "tail_turns" in c else (c.get("turns") or ()))
-        )
-        >= COLD_START_SWEET_MIN_TURNS
-        and int(c.get("total_chars") or 0) >= COLD_START_SWEET_MIN_CHARS
-    ]
-    if sweet:
-        sweet.sort(
-            key=lambda c: (
-                1 if (pref and str(c.get("cli") or "").strip().lower() == pref) else 0,
-                float(c.get("jsonl_mtime") or 0.0),
-            ),
-            reverse=True,
-        )
-        return sweet[0], top5
-    fallback = sorted(
+    if eff_cap <= 0:
+        return None, top5
+    ranked = sorted(
         top5,
         key=lambda c: (
-            int(c.get("total_chars") or 0),
-            1 if (pref and str(c.get("cli") or "").strip().lower() == pref) else 0,
-            float(c.get("jsonl_mtime") or 0.0),
+            -(min(int(c.get("total_chars") or 0), eff_cap) // 1000),
+            -float(c.get("jsonl_mtime") or 0.0),
+            str(c.get("cli") or "").strip().lower(),
+            str(c.get("session_id") or "").strip().lower(),
         ),
-        reverse=True,
     )
-    return fallback[0], top5
+    return ranked[0], top5
+
+
+def discover_cli_prior_sessions_with_status(
+    target_cwd: str,
+    *,
+    home: Path,
+    wsl: bool = False,
+    max_keep: int = COLD_START_TOP_K + 2,
+    max_chars: int = DEFAULT_REFINER_CONTEXT_MAX_CHARS,
+    max_entries_per_source: int = COLD_START_MAX_ENTRIES_PER_SOURCE,
+    max_meta_bytes: int = COLD_START_MAX_META_BYTES,
+    max_scan_sec: float = COLD_START_MAX_SCAN_SEC,
+    file_cache: Any = None,
+) -> PriorDiscovery:
+    """Discover substantial exact-cwd historical CLI sessions with scan status telemetry."""
+    if _is_broad_or_unsafe_workspace_dir(target_cwd, home, wsl=wsl):
+        return PriorDiscovery([], "complete")
+
+    max_inspect = max(20, max_keep * 3)
+    per_source_goal = max(12, max_keep * 2)
+    budget = _PriorScanBudget(
+        max_entries_per_source=max_entries_per_source,
+        max_meta_bytes=max_meta_bytes,
+        max_deep_reads=max_inspect,
+        max_scan_sec=max_scan_sec,
+    )
+
+    raw_cands: list[dict[str, Any]] = []
+    raw_cands.extend(
+        _discover_claude_prior_meta(
+            target_cwd, home, wsl=wsl, goal=per_source_goal, budget=budget, file_cache=file_cache
+        )
+    )
+    raw_cands.extend(
+        _discover_codex_prior_meta(
+            target_cwd, home, wsl=wsl, goal=per_source_goal, budget=budget, file_cache=file_cache
+        )
+    )
+    raw_cands.extend(
+        _discover_agy_prior_meta(
+            target_cwd, home, wsl=wsl, goal=per_source_goal, budget=budget, file_cache=file_cache
+        )
+    )
+
+    by_id: dict[tuple[str, str], dict[str, Any]] = {}
+    for c in raw_cands:
+        key = (str(c.get("cli") or "").lower(), str(c.get("session_id") or "").lower())
+        prev = by_id.get(key)
+        if prev is None or float(c.get("jsonl_mtime") or 0.0) > float(prev.get("jsonl_mtime") or 0.0):
+            by_id[key] = c
+    ordered = sorted(by_id.values(), key=lambda c: float(c.get("jsonl_mtime") or 0.0), reverse=True)
+
+    parsed: list[dict[str, Any]] = []
+    for c in ordered[: budget.max_deep_reads]:
+        if budget.expired():
+            break
+        cli = str(c.get("cli") or "")
+        jpath = str(c.get("jsonl_path") or "")
+        if not cli or not jpath:
+            continue
+        cached_slim = c.get("_cached_slim")
+        if isinstance(cached_slim, Mapping):
+            parsed.append(_reslice_slim_candidate(cached_slim, max_chars))
+            if len(parsed) >= max_keep:
+                break
+            continue
+
+        fp_before = _stat_file_fingerprint(jpath)
+        if fp_before is None:
+            continue
+        turns, disc_cwd, _ = _clean_jsonl_file(cli, jpath, home=home, wsl=wsl)
+        fp_after = _stat_file_fingerprint(jpath)
+        stable_fp = fp_after is not None and fp_after[:2] == fp_before[:2]
+        eff_cand_cwd = disc_cwd or str(c.get("cwd") or "")
+        if not eff_cand_cwd or _cwd_match_rank(target_cwd, eff_cand_cwd, home, wsl=wsl) < 2:
+            if stable_fp and file_cache is not None and eff_cand_cwd:
+                file_cache.put(
+                    cli,
+                    jpath,
+                    fp_after[0],
+                    fp_after[1],
+                    {"kind": "meta", "session_id": str(c.get("session_id") or "").lower(), "cwd": eff_cand_cwd},
+                )
+            continue
+        full_slim = build_slim_prior_candidate(
+            cli=cli,
+            session_id=str(c.get("session_id") or ""),
+            jsonl_path=jpath,
+            cwd=eff_cand_cwd,
+            jsonl_mtime=float(fp_after[2] if fp_after is not None else c.get("jsonl_mtime") or 0.0),
+            turns=turns,
+            max_chars=DEFAULT_REFINER_CONTEXT_MAX_CHARS,
+        )
+        if full_slim is None:
+            if stable_fp and file_cache is not None:
+                file_cache.put(cli, jpath, fp_after[0], fp_after[1], {"kind": "reject"})
+            continue
+        if stable_fp and file_cache is not None:
+            file_cache.put(
+                cli,
+                jpath,
+                fp_after[0],
+                fp_after[1],
+                {
+                    "kind": "slim",
+                    "session_id": full_slim["session_id"],
+                    "cwd": eff_cand_cwd,
+                    "slim": full_slim,
+                },
+            )
+        parsed.append(_reslice_slim_candidate(full_slim, max_chars))
+        if len(parsed) >= max_keep:
+            break
+
+    status = (
+        "transient_error"
+        if budget.transient_error
+        else ("scan_incomplete" if budget.incomplete else "complete")
+    )
+    return PriorDiscovery(parsed, status)
 
 
 def discover_cli_prior_sessions(
@@ -2205,54 +3229,28 @@ def discover_cli_prior_sessions(
     home: Path,
     wsl: bool = False,
     max_keep: int = COLD_START_TOP_K + 2,
+    max_chars: int = DEFAULT_REFINER_CONTEXT_MAX_CHARS,
+    max_entries_per_source: int = COLD_START_MAX_ENTRIES_PER_SOURCE,
+    max_meta_bytes: int = COLD_START_MAX_META_BYTES,
+    max_scan_sec: float = COLD_START_MAX_SCAN_SEC,
+    file_cache: Any = None,
+    status_out: list[str] | None = None,
 ) -> list[dict[str, Any]]:
     """Discover substantial exact-cwd historical CLI sessions (Claude / Codex / agy) without age/branch limits."""
-    if _is_broad_or_unsafe_workspace_dir(target_cwd, home, wsl=wsl):
-        return []
-    raw_cands = _scan_storage_for_cwd(
+    res = discover_cli_prior_sessions_with_status(
         target_cwd,
-        home,
-        {},
-        exact_only=True,
-        codex_limit=COLD_START_CODEX_SCAN_LIMIT,
-        agy_limit=COLD_START_AGY_SCAN_LIMIT,
-        include_claude_global=False,
+        home=home,
         wsl=wsl,
+        max_keep=max_keep,
+        max_chars=max_chars,
+        max_entries_per_source=max_entries_per_source,
+        max_meta_bytes=max_meta_bytes,
+        max_scan_sec=max_scan_sec,
+        file_cache=file_cache,
     )
-    if not raw_cands:
-        return []
-    by_id: dict[tuple[str, str], dict[str, Any]] = {}
-    for c in raw_cands:
-        key = (str(c.get("cli") or "").lower(), str(c.get("session_id") or "").lower())
-        prev = by_id.get(key)
-        if prev is None or float(c.get("jsonl_mtime") or 0.0) > float(prev.get("jsonl_mtime") or 0.0):
-            by_id[key] = c
-    ordered = sorted(by_id.values(), key=lambda c: float(c.get("jsonl_mtime") or 0.0), reverse=True)
-    parsed: list[dict[str, Any]] = []
-    max_inspect = max(20, max_keep * 3)
-    for c in ordered[:max_inspect]:
-        cli = str(c.get("cli") or "")
-        jpath = str(c.get("jsonl_path") or "")
-        if not cli or not jpath:
-            continue
-        turns, disc_cwd, _ = _clean_jsonl_file(cli, jpath, home=home, wsl=wsl)
-        eff_cand_cwd = disc_cwd or str(c.get("cwd") or "")
-        if not eff_cand_cwd or _cwd_match_rank(target_cwd, eff_cand_cwd, home, wsl=wsl) < 2:
-            continue
-        slim = build_slim_prior_candidate(
-            cli=cli,
-            session_id=str(c.get("session_id") or ""),
-            jsonl_path=jpath,
-            cwd=eff_cand_cwd,
-            jsonl_mtime=float(c.get("jsonl_mtime") or 0.0),
-            turns=turns,
-        )
-        if slim is None:
-            continue
-        parsed.append(slim)
-        if len(parsed) >= max_keep:
-            break
-    return parsed
+    if status_out is not None:
+        status_out.append(res.status)
+    return res.candidates
 
 
 def _pick_best_for_same_cwd(
@@ -3096,8 +4094,11 @@ def run_probe(
     else:
         raw_turns, disc_cwd, compaction_count = _clean_jsonl_file(cli, jpath, home=home)
         eff_cwd = _normalize_cwd(str(hit.get("cwd") or "") or disc_cwd)
+        # When W == 0 (refiner context disabled), keep a bounded recent window for ASR dialog/hotwords
+        # while strictly suppressing Layer 2 refiner prior turns below.
+        turns_cap = max_chars if max_chars > 0 else ASR_RECENT_DIALOG_MAX_CHARS
         kept_turns, evicted_chunks = trim_turns_chunk_aligned(
-            raw_turns, max_chars=max_chars, chunk_chars=chunk_chars
+            raw_turns, max_chars=turns_cap, chunk_chars=chunk_chars
         )
 
     git_status = ""
@@ -3124,6 +4125,7 @@ def run_probe(
 
     resp: dict[str, Any] = {
         "ok": True,
+        "v": PROBE_PROTOCOL_VERSION,
         "not_modified": is_not_modified,
         "unchanged": is_not_modified,
         "etag": cur_etag,
@@ -3146,16 +4148,25 @@ def run_probe(
         prior_already_checked = bool(
             prior_checked_sid and prior_checked_sid in (sid, f"{cli}:{sid}")
         )
+        prior_scan_status = "not_requested"
         if (
             cold_start_mode in ("auto", "hotwords")
             and not prior_already_checked
             and eff_cwd
             and not _is_broad_or_unsafe_workspace_dir(eff_cwd, home)
         ):
-            prior_cands = discover_cli_prior_sessions(eff_cwd, home=home, wsl=False)
+            scan_status_out: list[str] = []
+            prior_cands = discover_cli_prior_sessions(
+                eff_cwd,
+                home=home,
+                wsl=False,
+                max_chars=max_chars,
+                status_out=scan_status_out,
+            )
+            prior_scan_status = scan_status_out[0] if scan_status_out else "complete"
             best_prior, top5_prior = select_cold_start_prior_candidate(
                 prior_cands,
-                preferred_cli=("" if cli == "workspace" else cli),
+                max_chars=max_chars,
                 exclude_session_id=sid,
             )
             if top5_prior:
@@ -3183,6 +4194,7 @@ def run_probe(
                     )
                     if sliced_prior:
                         resp["prior_turns"] = [[r, t] for r, t in sliced_prior]
+        resp["prior_scan_status"] = prior_scan_status
     return resp
 
 

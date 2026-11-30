@@ -254,7 +254,7 @@ class VoiceInputDaemon:
                         context_max_chars=cfg.refiner.context_max_chars,
                     )
                 elif cfg.refiner.context_max_chars != getattr(tracker, "context_max_chars", cfg.refiner.context_max_chars):
-                    tracker.context_max_chars = max(1000, int(cfg.refiner.context_max_chars))
+                    tracker.context_max_chars = max(0, int(cfg.refiner.context_max_chars))
         self.asr_provider = asr_provider or create_asr_provider(cfg, self.creds, env=self.env)
         ref_env: Mapping[str, str] | None = self.env if env is not None else None
         self._refiner_env = ref_env

@@ -22,6 +22,7 @@ import urllib.parse
 from ._remote_probe import (
     COLD_START_FALLBACK_MIN_CHARS,
     COLD_START_TOP_K,
+    DEFAULT_REFINER_CONTEXT_MAX_CHARS,
     _BROAD_SYSTEM_DIRS_LOW,
     _REPO_CORE_EXTS,
     _REPO_PRIORITY_ROOTS,
@@ -2724,6 +2725,8 @@ def discover_antigravity_ide_prior_sessions(
     env: Mapping[str, str] | None = None,
     max_keep: int = COLD_START_TOP_K + 2,
     exclude_session_id: str = "",
+    max_chars: int = DEFAULT_REFINER_CONTEXT_MAX_CHARS,
+    status_out: list[str] | None = None,
 ) -> list[dict[str, Any]]:
     """Discover historical desktop Antigravity IDE ``brain/<cid>`` sessions for exact ``workspace_cwd``.
 
@@ -2735,6 +2738,8 @@ def discover_antigravity_ide_prior_sessions(
     eff_wsl = _effective_is_wsl(wsl, env)
     safe_ws = _resolve_safe_local_dir(workspace_cwd, wsl=eff_wsl)
     if not safe_ws or _is_broad_or_unsafe_workspace_dir(safe_ws, home, wsl=eff_wsl):
+        if status_out is not None:
+            status_out.append("complete")
         return []
     excl_low = (exclude_session_id or "").strip().lower()
 
@@ -2773,6 +2778,7 @@ def discover_antigravity_ide_prior_sessions(
             cwd=safe_ws,
             jsonl_mtime=mtime,
             turns=turns,
+            max_chars=max_chars,
         )
         if slim is not None:
             parsed.append(slim)
@@ -2850,6 +2856,7 @@ def discover_antigravity_ide_prior_sessions(
                 cwd=safe_ws,
                 jsonl_mtime=mtime,
                 turns=turns,
+                max_chars=max_chars,
             )
             if slim is not None:
                 parsed.append(slim)
@@ -2860,6 +2867,8 @@ def discover_antigravity_ide_prior_sessions(
             break
 
     parsed.sort(key=lambda item: float(item.get("jsonl_mtime") or 0.0), reverse=True)
+    if status_out is not None:
+        status_out.append("transient_error" if failed_db_roots else "complete")
     return parsed[:max_keep]
 
 

@@ -434,15 +434,15 @@ class TestColdStartDiscoverySelectionAndGuards(unittest.TestCase):
             sids = {c["session_id"] for c in cands}
             self.assertEqual(sids, {"cx-thin", "agy-rich-newest", "cx-rich-older"})
 
-            # Preferred CLI = codex -> same CLI sweet-spot wins within Top-5
+            # Preferred CLI is no longer a primary tier: among same 1K richness bucket, newest mtime wins
             best_cx, top5 = rp_mod.select_cold_start_prior_candidate(
                 cands, preferred_cli="codex", exclude_session_id="current-new"
             )
             self.assertIsNotNone(best_cx)
-            self.assertEqual(best_cx["session_id"], "cx-rich-older")
+            self.assertEqual(best_cx["session_id"], "agy-rich-newest")
             self.assertEqual(len(top5), 3)
 
-            # Preferred CLI = claude (no claude in sweet-spot) -> cross-CLI newest sweet-spot (agy) wins
+            # Preferred CLI = claude -> newest richest candidate (agy) wins
             best_cl, _ = rp_mod.select_cold_start_prior_candidate(
                 cands, preferred_cli="claude", exclude_session_id="current-new"
             )
@@ -451,10 +451,10 @@ class TestColdStartDiscoverySelectionAndGuards(unittest.TestCase):
 
             # Excluding current session_id
             best_excl, _ = rp_mod.select_cold_start_prior_candidate(
-                cands, preferred_cli="codex", exclude_session_id="cx-rich-older"
+                cands, preferred_cli="codex", exclude_session_id="agy-rich-newest"
             )
             self.assertIsNotNone(best_excl)
-            self.assertEqual(best_excl["session_id"], "agy-rich-newest")
+            self.assertEqual(best_excl["session_id"], "cx-rich-older")
 
         # Fallback tier: when NO Top-5 hits 3000 chars, pick max chars among >= 1000 chars
         fb_cands = [
@@ -1127,10 +1127,10 @@ class TestColdStartSshRemoteAndDiagnose(unittest.TestCase):
             self.assertTrue(resp_off["ok"])
             self.assertNotIn("prior_turns", resp_off)
 
-            # Schema validation rejects oversized / malformed prior_turns
+            # Schema validation rejects oversized (>40K+5K) / malformed prior_turns
             with self.assertRaises(ValueError):
                 _validate_probe_response_schema(
-                    {"ok": True, "cli": "claude", "session_id": cur_sid, "turns": [], "prior_turns": [["user", "x" * 31000]]}
+                    {"ok": True, "cli": "claude", "session_id": cur_sid, "turns": [], "prior_turns": [["user", "x" * 46000]]}
                 )
             with self.assertRaises(ValueError):
                 _validate_probe_response_schema(
@@ -2127,6 +2127,530 @@ class TestColdStartAstraReviewFixes(unittest.TestCase):
                     rem_tracker.close()
             finally:
                 tracker.close()
+
+
+class TestColdStartUpgradeCommit1(unittest.TestCase):
+    def test_40k_half_window_budget_no_silent_halving_and_w0_decoupling(self) -> None:
+        self.assertEqual(rp_mod.COLD_START_PRIOR_MAX_CHARS, 40_000)
+        self.assertEqual(rp_mod.prior_total_cap(0), 0)
+        self.assertEqual(rp_mod.prior_total_cap(1), 0)
+        self.assertEqual(rp_mod.prior_total_cap(30_000), 15_000)
+        self.assertEqual(rp_mod.prior_total_cap(80_000), 40_000)
+        self.assertEqual(rp_mod.prior_total_cap(200_000), 40_000)
+        self.assertEqual(rp_mod.prior_chunk_body_budget(0), 0)
+        self.assertEqual(
+            rp_mod.prior_chunk_body_budget(30_000),
+            15_000 - rp_mod.PRIOR_SESSION_WRAPPER_OVERHEAD_CHARS,
+        )
+        self.assertEqual(
+            rp_mod.prior_chunk_body_budget(200_000),
+            40_000 - rp_mod.PRIOR_SESSION_WRAPPER_OVERHEAD_CHARS,
+        )
+
+        # build_slim_prior_candidate must NOT halve 40K -> 20K on default W=200K!
+        turns_38k = [("assistant", "AlphaCoreEngine " + ("z" * 37_500)), ("user", "next step")]
+        slim_default = rp_mod.build_slim_prior_candidate(
+            cli="codex",
+            session_id="s-38k",
+            jsonl_path="/tmp/s.jsonl",
+            cwd="/repo",
+            jsonl_mtime=100.0,
+            turns=turns_38k,
+        )
+        self.assertIsNotNone(slim_default)
+        body_default = rp_mod.format_prior_turns_body(
+            slim_default["tail_turns"], max_chars=rp_mod.prior_chunk_body_budget(200_000)
+        )
+        self.assertGreater(len(body_default), 35_000)
+        self.assertLessEqual(
+            len(body_default) + rp_mod.PRIOR_SESSION_WRAPPER_OVERHEAD_CHARS, 40_000
+        )
+
+        # Small window W=30_000 caps prior to <= 15_000 wrapped
+        slim_30k = rp_mod.build_slim_prior_candidate(
+            cli="codex",
+            session_id="s-30k",
+            jsonl_path="/tmp/s.jsonl",
+            cwd="/repo",
+            jsonl_mtime=100.0,
+            turns=turns_38k,
+            max_chars=30_000,
+        )
+        self.assertIsNotNone(slim_30k)
+        body_30k = rp_mod.format_prior_turns_body(
+            slim_30k["tail_turns"], max_chars=rp_mod.prior_chunk_body_budget(30_000)
+        )
+        self.assertGreater(len(body_30k), 14_000)
+        self.assertLessEqual(
+            len(body_30k) + rp_mod.PRIOR_SESSION_WRAPPER_OVERHEAD_CHARS, 15_000
+        )
+
+        # W=0 keeps hotwords/counts for Layer 1 while emitting empty tail_turns
+        slim_0 = rp_mod.build_slim_prior_candidate(
+            cli="codex",
+            session_id="s-zero",
+            jsonl_path="/tmp/s.jsonl",
+            cwd="/repo",
+            jsonl_mtime=100.0,
+            turns=turns_38k,
+            max_chars=0,
+        )
+        self.assertIsNotNone(slim_0)
+        self.assertEqual(slim_0["tail_turns"], ())
+        self.assertTrue(any(w == "AlphaCoreEngine" for w, _ in slim_0["hotword_counts"]))
+
+        # SessionTracker with context_max_chars=0 must NOT lift to 1000,
+        # must suppress Layer 2 prior, and must preserve ASR recent dialog & Layer 1 hotwords (local & remote).
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td) / "home"
+            repo = home / "repos" / "w0-repo"
+            repo.mkdir(parents=True, exist_ok=True)
+            now = time.time()
+            _write_claude_jsonl(
+                home, str(repo), "prior-w0", _make_rich_turns("PriorW0Token", pairs=3, pad_chars=1000), mtime=now - 60
+            )
+            cur_sid = "11111111-2222-3333-4444-555555555555"
+            cur_path = _write_claude_jsonl(
+                home, str(repo), cur_sid, [("user", "Check ActiveW0Widget in app.py")], mtime=now - 5
+            )
+            tracker = SessionTracker(
+                home_dir=home,
+                proc_root=None,
+                env={"HOME": str(home)},
+                context_max_chars=0,
+                cold_start_fallback="auto",
+            )
+            try:
+                self.assertEqual(tracker.context_max_chars, 0)
+                snap = tracker.sync_session(
+                    SessionMatch(cli="claude", session_id=cur_sid, jsonl_path=str(cur_path), cwd=str(repo))
+                )
+                self.assertIsNotNone(snap)
+                # ASR recent dialog + current/prior Layer 1 hotwords remain intact!
+                self.assertIn("ActiveW0Widget", snap.format_dialog(max_chars=16000))
+                self.assertIn("ActiveW0Widget", snap.hotwords)
+                self.assertIn("PriorW0TokenController", snap.hotwords)
+                # Refiner prior & dialog chunks strictly empty under W=0
+                prior_blk, dialog_chunks, _ = tracker.get_refiner_context_with_prior(
+                    snap.session_key, max_chars=0, include_git_status=False
+                )
+                self.assertEqual(prior_blk, "")
+                self.assertEqual(dialog_chunks, [])
+
+                # Remote probe with max_chars=0 also preserves ASR turns & prior_hotwords, omits prior_turns
+                resp_w0 = rp_mod.run_probe(
+                    {
+                        "v": 2,
+                        "token": cur_sid,
+                        "cli": "claude",
+                        "explicit_cli": True,
+                        "max_chars": 0,
+                        "include_git": False,
+                        "cold_start_fallback": "auto",
+                    },
+                    env={"HOME": str(home)},
+                    home_dir=home,
+                    proc_root=Path(td) / "no_proc",
+                )
+                self.assertTrue(resp_w0["ok"])
+                self.assertEqual(resp_w0["v"], 2)
+                self.assertNotIn("prior_turns", resp_w0)
+                self.assertTrue(any("ActiveW0Widget" in t for _, t in resp_w0["turns"]))
+                self.assertIn("PriorW0TokenController", resp_w0.get("prior_hotwords") or [])
+            finally:
+                tracker.close()
+
+    def test_slice_prior_turns_tail_boundary_truncation_remaining_zero_and_tag_escape(self) -> None:
+        # 1) Long 37K summary before a short follow-up is tail-truncated and retained, not dropped whole!
+        summary_37k = "HEAD_MARK_" + ("S" * 36_980) + "_TAIL_MARK"
+        turns = [("assistant", summary_37k), ("user", "Follow up question")]
+        cap = rp_mod.prior_chunk_body_budget(200_000)  # 39_616
+        sliced_fit = rp_mod.slice_prior_turns_tail(turns, max_chars=cap)
+        self.assertEqual(len(sliced_fit), 2)
+        self.assertEqual(sliced_fit[0][1], summary_37k)
+
+        turns_over = [("assistant", summary_37k), ("user", "U" * 5_000)]
+        sliced_trunc = rp_mod.slice_prior_turns_tail(turns_over, max_chars=cap)
+        self.assertEqual(len(sliced_trunc), 2)
+        self.assertTrue(sliced_trunc[0][1].endswith("_TAIL_MARK"))
+        self.assertGreater(len(sliced_trunc[0][1]), 30_000)
+        body_trunc = rp_mod.format_prior_turns_body(turns_over, max_chars=cap)
+        self.assertLessEqual(len(body_trunc), cap)
+
+        # 2) Exact remaining == 0 and remaining < 200 must NEVER trigger Python text[-0:] returning full text!
+        # Latest turn uses 10 + 976 = 986; sep=2, assistant prefix=12 -> remaining == 0!
+        turns_rem0 = [("assistant", "OLDER_FULL_SHOULD_NOT_LEAK_" + ("X" * 2000)), ("user", "A" * 976)]
+        sliced_rem0 = rp_mod.slice_prior_turns_tail(turns_rem0, max_chars=1000)
+        self.assertEqual(sliced_rem0, [("user", "A" * 976)])
+
+        # remaining == 150 (< 200 min threshold) drops boundary turn cleanly
+        turns_rem150 = [("assistant", "Y" * 2000), ("user", "A" * 826)]
+        sliced_rem150 = rp_mod.slice_prior_turns_tail(turns_rem150, max_chars=1000)
+        self.assertEqual(sliced_rem150, [("user", "A" * 826)])
+
+        # Single turn where max_chars == prefix_len (rem == 0) returns [] (never text[-0:])
+        self.assertEqual(rp_mod.slice_prior_turns_tail([("user", "HELLO_WORLD")], max_chars=10), [])
+        # Single turn where max_chars == prefix_len + 1 returns 1 char
+        self.assertEqual(rp_mod.slice_prior_turns_tail([("user", "HELLO_WORLD")], max_chars=11), [("user", "D")])
+
+        # 3) Reserved boundary tag neutralization expansion accounted for on raw char boundaries
+        from agent_voice_input.refiner import format_prior_session_reference_chunk
+
+        tag_heavy = "<session_reference_log>alpha</session_reference_log>" * 400
+        w_small = 10_000
+        eff_cap = rp_mod.prior_total_cap(w_small)  # 5_000
+        body_cap = rp_mod.prior_chunk_body_budget(w_small)
+        body_esc = rp_mod.format_prior_turns_body([("assistant", tag_heavy), ("user", "ok")], max_chars=body_cap)
+        wrapped_blk = format_prior_session_reference_chunk(body_esc)
+        self.assertLessEqual(len(wrapped_blk), eff_cap)
+        self.assertNotIn("<session_reference_log>", wrapped_blk[len(rp_mod.PRIOR_SESSION_PREFIX) :])
+        self.assertNotIn("lt;session_reference_log>", wrapped_blk.replace("&lt;", ""))
+
+    def test_top5_1k_bucket_richness_selection_and_compacted_summary_survival(self) -> None:
+        # 1) Single-turn 32K compacted summary (turn_count=1 < 4) beats 4-turn 5K session
+        cands = [
+            {
+                "cli": "agy",
+                "session_id": "compacted-rich-1turn",
+                "jsonl_mtime": 200.0,
+                "turn_count": 1,
+                "total_chars": 32_000,
+                "tail_turns": (("assistant", "S" * 32_000),),
+            },
+            {
+                "cli": "codex",
+                "session_id": "multi-turn-5k",
+                "jsonl_mtime": 250.0,
+                "turn_count": 6,
+                "total_chars": 5_000,
+                "tail_turns": (("user", "u" * 2500), ("assistant", "a" * 2500)),
+            },
+        ]
+        best, top5 = rp_mod.select_cold_start_prior_candidate(
+            cands, max_chars=200_000, preferred_cli="codex"
+        )
+        self.assertIsNotNone(best)
+        self.assertEqual(best["session_id"], "compacted-rich-1turn")
+        self.assertEqual(len(top5), 2)
+
+        # 2) Saturated candidates (>= 40K) tie in bucket 40 and break tie by newest mtime
+        cands_sat = [
+            {
+                "cli": "claude",
+                "session_id": "older-90k",
+                "jsonl_mtime": 100.0,
+                "turn_count": 20,
+                "total_chars": 90_000,
+                "tail_turns": (("assistant", "o" * 39_000),),
+            },
+            {
+                "cli": "agy",
+                "session_id": "newer-42k",
+                "jsonl_mtime": 300.0,
+                "turn_count": 5,
+                "total_chars": 42_000,
+                "tail_turns": (("assistant", "n" * 39_000),),
+            },
+        ]
+        best_sat, _ = rp_mod.select_cold_start_prior_candidate(
+            cands_sat, max_chars=200_000, preferred_cli="claude"
+        )
+        self.assertEqual(best_sat["session_id"], "newer-42k")
+
+        # 3) Near-saturated same 1K bucket (39_400 vs 39_900) picks newer mtime
+        cands_bucket = [
+            {
+                "cli": "codex",
+                "session_id": "older-39900",
+                "jsonl_mtime": 100.0,
+                "turn_count": 4,
+                "total_chars": 39_900,
+                "tail_turns": (("assistant", "a" * 39_000),),
+            },
+            {
+                "cli": "claude",
+                "session_id": "newer-39400",
+                "jsonl_mtime": 200.0,
+                "turn_count": 4,
+                "total_chars": 39_400,
+                "tail_turns": (("assistant", "b" * 39_000),),
+            },
+        ]
+        best_b, _ = rp_mod.select_cold_start_prior_candidate(cands_bucket, max_chars=200_000)
+        self.assertEqual(best_b["session_id"], "newer-39400")
+
+        # 4) Small window W=30_000 (eff_cap=15_000): 16K newer ties 35K older in bucket 15 -> newer wins
+        cands_small_w = [
+            {"cli": "codex", "session_id": "old-35k", "jsonl_mtime": 100.0, "turn_count": 4, "total_chars": 35_000, "tail_turns": (("user", "a" * 10000),)},
+            {"cli": "agy", "session_id": "new-16k", "jsonl_mtime": 200.0, "turn_count": 4, "total_chars": 16_000, "tail_turns": (("user", "b" * 10000),)},
+        ]
+        best_sw, _ = rp_mod.select_cold_start_prior_candidate(cands_small_w, max_chars=30_000)
+        self.assertEqual(best_sw["session_id"], "new-16k")
+
+        # 5) W=0 returns (None, top5) for Layer 1 hotwords without Layer 2 selection
+        best_zero, top5_zero = rp_mod.select_cold_start_prior_candidate(cands_small_w, max_chars=0)
+        self.assertIsNone(best_zero)
+        self.assertEqual(len(top5_zero), 2)
+
+    def test_agy_cli_sqlite_wal_multi_ws_subagent_double_check_and_lock_retry(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td) / "home"
+            repo_a = home / "repos" / "repo-a"
+            repo_b = home / "repos" / "repo-b"
+            repo_a.mkdir(parents=True, exist_ok=True)
+            repo_b.mkdir(parents=True, exist_ok=True)
+            cli_root = home / ".gemini" / "antigravity-cli"
+            cli_root.mkdir(parents=True, exist_ok=True)
+            db_path = cli_root / "conversation_summaries.db"
+            now = time.time()
+
+            # Write transcripts under antigravity-cli/brain/
+            _write_agy_jsonl(home, str(repo_a), "cid-root-wal", _make_rich_turns("WalRootAlpha", pairs=2, pad_chars=1200), mtime=now - 20)
+            _write_agy_jsonl(home, str(repo_a), "cid-sub-no-parent", _make_rich_turns("FakeRootSub", pairs=2, pad_chars=1200), subagent=True, mtime=now - 5)
+            _write_agy_jsonl(home, str(repo_a), "cid-db-child", _make_rich_turns("DbChild", pairs=2, pad_chars=1200), mtime=now - 10)
+            _write_agy_jsonl(home, str(repo_a), "cid-remote-first", _make_rich_turns("RemoteFirst", pairs=2, pad_chars=1200), mtime=now - 15)
+            # Also create an IDE DB entry under ~/.gemini/antigravity to verify strict CLI/IDE isolation
+            _write_agy_jsonl(home, str(repo_a), "cid-ide-only", _make_rich_turns("IdeOnlyLeak", pairs=2, pad_chars=1200), ide=True, mtime=now - 2)
+
+            conn = sqlite3.connect(str(db_path))
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute(
+                "CREATE TABLE conversation_summaries ("
+                "conversation_id TEXT, workspace_uris TEXT, parent_conversation_id TEXT, "
+                "nesting_depth INTEGER, source TEXT, agent_name TEXT)"
+            )
+            conn.execute(
+                "INSERT INTO conversation_summaries VALUES (?, ?, '', 0, '', '')",
+                ("cid-sub-no-parent", json.dumps([repo_a.as_uri()])),
+            )
+            conn.execute(
+                "INSERT INTO conversation_summaries VALUES (?, ?, 'parent-1', 1, '', '')",
+                ("cid-db-child", json.dumps([repo_a.as_uri()])),
+            )
+            conn.execute(
+                "INSERT INTO conversation_summaries VALUES (?, ?, '', 0, '', '')",
+                ("cid-remote-first", json.dumps([f"ssh-remote://box{repo_a}", repo_a.as_uri()])),
+            )
+            conn.commit()
+            # Keep an uncheckpointed WAL commit for multi-workspace [repo_a, repo_b]
+            conn.execute(
+                "INSERT INTO conversation_summaries VALUES (?, ?, '', 0, '', '')",
+                ("cid-root-wal", json.dumps([repo_a.as_uri(), repo_b.as_uri()])),
+            )
+            conn.commit()
+
+            try:
+                # 1) WAL-visible root found for repo_a; subagent double-checked out; remote-first rejected; IDE isolated
+                res_a = rp_mod.discover_cli_prior_sessions_with_status(str(repo_a), home=home, wsl=False)
+                self.assertEqual(res_a.status, "complete")
+                self.assertEqual([c["session_id"] for c in res_a.candidates], ["cid-root-wal"])
+
+                # 2) Multi-workspace takes FIRST workspace_uris only: repo_b must NOT match cid-root-wal!
+                res_b = rp_mod.discover_cli_prior_sessions_with_status(str(repo_b), home=home, wsl=False)
+                self.assertEqual(res_b.status, "complete")
+                self.assertEqual(res_b.candidates, [])
+            finally:
+                conn.close()
+
+            # 3) Missing optional columns in conversation_summaries still works cleanly
+            db_path.unlink()
+            for suffix in ("-wal", "-shm"):
+                p_extra = Path(str(db_path) + suffix)
+                if p_extra.exists():
+                    p_extra.unlink()
+            conn_min = sqlite3.connect(str(db_path))
+            conn_min.execute("CREATE TABLE conversation_summaries (conversation_id TEXT, workspace_uris TEXT)")
+            conn_min.execute(
+                "INSERT INTO conversation_summaries VALUES (?, ?)",
+                ("cid-root-wal", json.dumps([repo_a.as_uri()])),
+            )
+            conn_min.commit()
+            conn_min.close()
+            res_min = rp_mod.discover_cli_prior_sessions_with_status(str(repo_a), home=home, wsl=False)
+            self.assertEqual(res_min.status, "complete")
+            self.assertIn("cid-root-wal", [c["session_id"] for c in res_min.candidates])
+
+            # 4) SQLite busy/locked -> transient_error: does NOT poison 60s cache, retries after cooldown,
+            #    and on SSH remote omits etag once on retry without tripping breaker!
+            cur_sid = "aaaa1111-bbbb-2222-cccc-333333333333"
+            cur_path = _write_claude_jsonl(home, str(repo_a), cur_sid, [("user", "hi")], mtime=now - 1)
+            tracker = SessionTracker(
+                home_dir=home, proc_root=None, env={"HOME": str(home)}, cold_start_fallback="auto"
+            )
+            tracker.prior_retry_cooldown_sec = 0.0
+            try:
+                # Hold an exclusive write lock on DB AND remove brain fallback for this sub-test by hiding repo_a in DB only
+                # Use sqlite3.connect failure injection to deterministically simulate lock busy.
+                with patch("sqlite3.connect", side_effect=sqlite3.OperationalError("database is locked")):
+                    # Also suppress brain dir fallback by making agy transcript only findable after unlock?
+                    # Even if fallback finds cid-root-wal, status is still transient_error and 60s cache is NOT populated!
+                    status_out: list[str] = []
+                    _ = tracker._get_prior_candidates_cached(str(repo_a), scope="cli", status_out=status_out)
+                    self.assertEqual(status_out, ["transient_error"])
+                    self.assertEqual(len(tracker._prior_cache), 0)
+
+                # Simulate complete miss under transient_error on local sync -> not permanently checked -> retries on next sync!
+                with patch(
+                    "agent_voice_input.session_ctx.discover_cli_prior_sessions",
+                    side_effect=lambda *a, **kw: (kw["status_out"].append("transient_error") if kw.get("status_out") is not None else None) or [],
+                ):
+                    tracker.sync_session(
+                        SessionMatch(cli="claude", session_id=cur_sid, jsonl_path=str(cur_path), cwd=str(repo_a))
+                    )
+                    st_local = tracker.get_state(f"claude:{cur_sid}")
+                    self.assertIsNotNone(st_local)
+                    self.assertFalse(st_local.cold_start_prior_checked)
+                    self.assertTrue(st_local.cold_start_prior_needs_retry)
+                    self.assertEqual(len(tracker._prior_cache), 0)
+
+                # Once lock clears, next sync retries and freezes a rich repo_a candidate!
+                tracker.sync_session(
+                    SessionMatch(cli="claude", session_id=cur_sid, jsonl_path=str(cur_path), cwd=str(repo_a))
+                )
+                st_local2 = tracker.get_state(f"claude:{cur_sid}")
+                self.assertTrue(st_local2.cold_start_prior_checked)
+                self.assertFalse(st_local2.cold_start_prior_needs_retry)
+                self.assertTrue(
+                    "WalRootAlpha" in st_local2.cold_start_prior_chunk
+                    or "DbChild" in st_local2.cold_start_prior_chunk
+                )
+
+                # SSH remote v2 retry: transient_error returns ok=True (no breaker trip) and omits etag once on retry!
+                hcfg = RemoteHostConfig(name="devbox", ssh_target="devbox")
+                rem_tracker = SessionTracker(
+                    home_dir=home,
+                    proc_root=None,
+                    env={"HOME": str(home)},
+                    remote_cfg=RemoteConfig(hosts=(hcfg,)),
+                    cold_start_fallback="auto",
+                )
+                rem_tracker.prior_retry_cooldown_sec = 0.0
+                try:
+                    resp_busy = {
+                        "ok": True,
+                        "v": 2,
+                        "not_modified": False,
+                        "etag": "etag-1",
+                        "cli": "claude",
+                        "session_id": cur_sid,
+                        "cwd": str(repo_a),
+                        "turns": [["user", "hi"]],
+                        "prior_turns": [],
+                        "prior_hotwords": [],
+                        "prior_scan_status": "transient_error",
+                        "evicted_chunks": 0,
+                        "compaction_count": 0,
+                    }
+                    rem_st = rem_tracker._apply_remote_probe_response(hcfg, resp_busy, req_max_chars=200_000)
+                    self.assertIsNotNone(rem_st)
+                    self.assertTrue(rem_st.cold_start_prior_needs_retry)
+                    self.assertFalse(rem_st.cold_start_prior_checked)
+
+                    # Next remote request omits etag & prior_checked_session_id so remote re-runs discovery!
+                    req_retry, _ = rem_tracker._build_remote_req_and_key(
+                        hcfg, effective_title=f"claude [#{cur_sid[:8]}]", cwd_hint=str(repo_a), include_git_info=False
+                    )
+                    self.assertEqual(req_retry["v"], 2)
+                    self.assertEqual(req_retry["etag"], "")
+                    self.assertEqual(req_retry["prior_checked_session_id"], "")
+
+                    # After retry succeeds with complete status, etag resumes normally!
+                    resp_ok = {
+                        **resp_busy,
+                        "prior_turns": [["assistant", "WalRootAlpha recovered context"]],
+                        "prior_hotwords": ["WalRootAlpha"],
+                        "prior_scan_status": "complete",
+                    }
+                    rem_st2 = rem_tracker._apply_remote_probe_response(hcfg, resp_ok, req_max_chars=200_000)
+                    self.assertFalse(rem_st2.cold_start_prior_needs_retry)
+                    self.assertTrue(rem_st2.cold_start_prior_checked)
+                    self.assertIn("WalRootAlpha", rem_st2.cold_start_prior_chunk)
+
+                    req_after, _ = rem_tracker._build_remote_req_and_key(
+                        hcfg, effective_title=f"claude [#{cur_sid[:8]}]", cwd_hint=str(repo_a), include_git_info=False
+                    )
+                    self.assertEqual(req_after["etag"], "etag-1")
+                    self.assertEqual(req_after["prior_checked_session_id"], cur_sid)
+                finally:
+                    rem_tracker.close()
+            finally:
+                tracker.close()
+
+    def test_subagent_flood_breaks_old_48_100_caps_fingerprint_cache_and_scan_limits(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td) / "home"
+            repo = home / "repos" / "flood-repo"
+            repo.mkdir(parents=True, exist_ok=True)
+            now = time.time()
+
+            # 1) 115 newest non-CLI Codex rollouts + 1 older real CLI root -> breaks old 100 cap!
+            _write_codex_jsonl(
+                home, str(repo), "codex-real-116", _make_rich_turns("CodexReal116", pairs=2, pad_chars=1000),
+                date_path="2026/11/10", mtime=now - 5000, source="cli"
+            )
+            for i in range(115):
+                _write_codex_jsonl(
+                    home, str(repo), f"codex-exec-{i:03d}", [("user", "exec")],
+                    date_path="2026/11/20", mtime=now - 10 - i, source="exec"
+                )
+
+            # 2) 60 newest AGY subagents (no DB, fallback brain/ scan) + 1 older real AGY root -> breaks old 48 cap!
+            _write_agy_jsonl(
+                home, str(repo), "agy-real-61", _make_rich_turns("AgyReal61", pairs=2, pad_chars=1000),
+                mtime=now - 4000, subagent=False
+            )
+            for i in range(60):
+                _write_agy_jsonl(
+                    home, str(repo), f"agy-sub-{i:03d}", [("user", "sub")],
+                    mtime=now - 10 - i, subagent=True
+                )
+
+            res = rp_mod.discover_cli_prior_sessions_with_status(str(repo), home=home, wsl=False)
+            self.assertEqual(res.status, "complete")
+            found_sids = {c["session_id"] for c in res.candidates}
+            self.assertEqual(found_sids, {"codex-real-116", "agy-real-61"})
+
+            # 3) Entry cap & meta byte cap trigger scan_incomplete cleanly
+            res_entries = rp_mod.discover_cli_prior_sessions_with_status(
+                str(repo), home=home, wsl=False, max_entries_per_source=10
+            )
+            self.assertEqual(res_entries.status, "scan_incomplete")
+
+            res_bytes = rp_mod.discover_cli_prior_sessions_with_status(
+                str(repo), home=home, wsl=False, max_meta_bytes=128
+            )
+            self.assertEqual(res_bytes.status, "scan_incomplete")
+
+            # 4) Single-file fingerprint cache (max 64 entries) caches negative & positive results and invalidates on change
+            from agent_voice_input.session_ctx import _PriorFileFingerprintCache
+
+            fcache = _PriorFileFingerprintCache(max_entries=64)
+            with patch.object(rp_mod, "_clean_jsonl_file", wraps=rp_mod._clean_jsonl_file) as spy_clean:
+                r1 = rp_mod.discover_cli_prior_sessions_with_status(
+                    str(repo), home=home, wsl=False, file_cache=fcache
+                )
+                self.assertEqual(r1.status, "complete")
+                self.assertEqual(spy_clean.call_count, 2)
+                self.assertLessEqual(len(fcache), 64)
+
+                # Second discovery with unchanged files reuses cached slim candidates (0 extra _clean_jsonl_file calls)
+                r2 = rp_mod.discover_cli_prior_sessions_with_status(
+                    str(repo), home=home, wsl=False, file_cache=fcache
+                )
+                self.assertEqual(r2.status, "complete")
+                self.assertEqual({c["session_id"] for c in r2.candidates}, {"codex-real-116", "agy-real-61"})
+                self.assertEqual(spy_clean.call_count, 2)
+
+                # Mutating a cached file's content/size invalidates its fingerprint and triggers re-clean
+                agy_p = home / ".gemini" / "antigravity-cli" / "brain" / "agy-real-61" / ".system_generated" / "logs" / "transcript_full.jsonl"
+                with open(agy_p, "a", encoding="utf-8") as af:
+                    af.write(json.dumps({"source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "NewTokenAfterEdit"}) + "\n")
+                r3 = rp_mod.discover_cli_prior_sessions_with_status(
+                    str(repo), home=home, wsl=False, file_cache=fcache
+                )
+                self.assertEqual(spy_clean.call_count, 3)
+                agy_cand = [c for c in r3.candidates if c["session_id"] == "agy-real-61"][0]
+                self.assertTrue(any("NewTokenAfterEdit" in t for _, t in agy_cand["tail_turns"]))
 
 
 if __name__ == "__main__":
