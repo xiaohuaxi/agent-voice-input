@@ -5,6 +5,7 @@ from dataclasses import dataclass, field
 import re
 from typing import Any, Mapping, Sequence
 
+from ._remote_probe import _neutralize_reserved_boundary_tags
 from .config import (
     CREDENTIAL_ENV_ORDER,
     GEMINI_DEFAULT_BASE_URL,
@@ -261,6 +262,12 @@ def strip_lenticular_artifacts(text: str) -> str:
             drop.add(idx)
             drop.add(j)
     return "".join(ch for i, ch in enumerate(text) if i not in drop) if drop else text
+
+
+def normalize_reference_block_body(text: str) -> str:
+    """Shared normalizer for read-only reference blocks: strip lenticular artifacts then neutralize reserved tags."""
+    cleaned = strip_lenticular_artifacts(text).strip()
+    return _neutralize_reserved_boundary_tags(cleaned) if cleaned else ""
 
 
 _GEMINI_THINKING_BUDGETS: dict[str, int] = {

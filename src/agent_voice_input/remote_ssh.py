@@ -17,6 +17,7 @@ import sys
 import threading
 import time
 from typing import Any, Callable, Collection, Iterable, Mapping, Sequence
+import unicodedata
 import zlib
 
 from . import _remote_probe
@@ -866,6 +867,15 @@ def _validate_probe_response_schema(data: dict[str, Any]) -> dict[str, Any]:
                 raise ValueError("remote prior_turns exceeds size limit")
             prior_turns_out.append((item[0], item[1]))
 
+    def _has_control_or_line_sep(s: str) -> bool:
+        for ch in s:
+            o = ord(ch)
+            if o < 0x20 or o == 0x7F or o in (0x85, 0x2028, 0x2029):
+                return True
+            if o >= 0x80 and unicodedata.category(ch) in ("Cc", "Zl", "Zp"):
+                return True
+        return False
+
     def _clean_str_list(key: str, cap: int) -> list[str]:
         raw = data.get(key) or []
         if not isinstance(raw, list):
@@ -875,7 +885,7 @@ def _validate_probe_response_schema(data: dict[str, Any]) -> dict[str, Any]:
             if (
                 isinstance(x, str)
                 and len(x) <= 128
-                and not any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in x)
+                and not _has_control_or_line_sep(x)
                 and x.strip()
             ):
                 out_l.append(x.strip())

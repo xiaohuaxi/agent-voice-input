@@ -1561,19 +1561,21 @@ def _infer_cli_word(title: str) -> str | None:
 
 
 def _parse_claude_argv_intent(args: Sequence[str]) -> tuple[str, set[str], bool]:
-    """Parse Claude CLI argv into ``(pinned_sid, excluded_parent_sids, is_unpinned_resume)``.
+    """Parse Claude CLI argv into ``(pinned_sid, excluded_parent_sids, is_continue)``.
 
     - ``--fork-session`` creates a new session ID: never pin the ``--resume``/``-r`` UUID as the
       current SID; instead record it in ``excluded_parent_sids`` so parent logs are excluded.
     - ``--session-id <UUID>`` always pins the explicit new/target UUID (unless equal to a forked parent).
     - ``--resume <UUID>`` / ``-r <UUID>`` without ``--fork-session`` pins that UUID.
-    - ``--continue`` / ``-c`` or ``--resume``/``-r`` with a non-UUID name (or bare flag) without
-      ``--fork-session`` sets ``is_unpinned_resume = True``.
+    - ``--continue`` / ``-c`` without ``--fork-session`` (and without a pinned UUID) sets
+      ``is_continue = True``.
+    - ``--resume <non-UUID name>`` / bare ``--resume`` sets ``is_continue = False`` so unhooked
+      name-resumes never guess an unrelated older transcript in the same directory.
     """
     is_fork = False
     explicit_sid = ""
     resume_uuid = ""
-    has_unpinned_resume = False
+    has_continue = False
 
     n = len(args)
     i = 0
@@ -1584,7 +1586,7 @@ def _parse_claude_argv_intent(args: Sequence[str]) -> tuple[str, set[str], bool]
         if a == "--fork-session":
             is_fork = True
         elif a in ("--continue", "-c"):
-            has_unpinned_resume = True
+            has_continue = True
         elif a == "--session-id":
             if i + 1 < n:
                 cand = args[i + 1].strip().lower()
@@ -1600,17 +1602,11 @@ def _parse_claude_argv_intent(args: Sequence[str]) -> tuple[str, set[str], bool]
                 cand = args[i + 1].strip().lower()
                 if _STRICT_UUID_RE.match(cand):
                     resume_uuid = cand
-                elif cand:
-                    has_unpinned_resume = True
                 i += 1
-            else:
-                has_unpinned_resume = True
         elif a.startswith("--resume="):
             cand = a[len("--resume=") :].strip().lower()
             if _STRICT_UUID_RE.match(cand):
                 resume_uuid = cand
-            else:
-                has_unpinned_resume = True
         i += 1
 
     if is_fork:
@@ -1618,7 +1614,7 @@ def _parse_claude_argv_intent(args: Sequence[str]) -> tuple[str, set[str], bool]
         pinned = explicit_sid if (explicit_sid and explicit_sid not in excluded) else ""
         return pinned, excluded, False
     pinned = explicit_sid or resume_uuid
-    return pinned, set(), (bool(has_unpinned_resume) and not bool(pinned))
+    return pinned, set(), (bool(has_continue) and not bool(pinned))
 
 
 def _extract_claude_sid_from_argv(args: Sequence[str]) -> str:
@@ -1631,6 +1627,38 @@ def _extract_claude_cmdline_intent(proc_pid_dir: Path) -> tuple[str, set[str], b
 
 def _extract_claude_cmdline_sid(proc_pid_dir: Path) -> str:
     return _extract_claude_cmdline_intent(proc_pid_dir)[0]
+
+
+def _has_unclaimed_sibling_claude_in_cwd(
+    proc_root: Path | None,
+    self_pid: int,
+    target_cwd: str,
+    home: Path,
+    claimed_claude: Mapping[str, int] | None = None,
+    *,
+    wsl: bool = False,
+) -> bool:
+    """Return True if another live Claude PID in ``target_cwd`` has no distinct claimed SID."""
+    if proc_root is None or not target_cwd or not proc_root.is_dir():
+        return False
+    claimed_pids = {int(v) for v in (claimed_claude or {}).values() if int(v) > 0}
+    try:
+        names = os.listdir(proc_root)
+    except OSError:
+        return False
+    for name in names:
+        if not name.isdigit():
+            continue
+        other_pid = int(name)
+        if other_pid == self_pid or other_pid in claimed_pids:
+            continue
+        pdir = proc_root / name
+        if _classify_proc_cli(pdir) != "claude":
+            continue
+        other_cwd = _normalize_cwd(_readlink_clean(pdir / "cwd"), wsl=wsl)
+        if other_cwd and _cwd_match_rank(target_cwd, other_cwd, home, wsl=wsl) == 2:
+            return True
+    return False
 
 
 def _collect_remote_claimed_claude_sids(
@@ -1780,45 +1808,72 @@ def _scan_proc_candidates(
             pid = int(name)
             if claimed_claude is None:
                 claimed_claude = _collect_remote_claimed_claude_sids(proc_root, rt_dirs=rt_dirs)
-            pinned, excluded_sids, is_unpinned_resume = _extract_claude_cmdline_intent(pdir)
+            pinned, excluded_sids, is_continue = _extract_claude_cmdline_intent(pdir)
             proc_start = _read_proc_start_time(pdir, proc_root)
+            best_fd: dict[str, Any] | None = None
+            for t in fds:
+                if t and t.endswith(".jsonl") and (safe_t := _resolve_safe_transcript_path("claude", t, home)):
+                    is_r, fsid, mcwd = _read_claude_root_meta(safe_t, allow_empty_or_meta_only=True)
+                    if is_r and fsid and fsid not in excluded_sids:
+                        jm = _safe_mtime(safe_t)
+                        cand_fd = {
+                            "cli": "claude",
+                            "session_id": fsid,
+                            "jsonl_path": safe_t,
+                            "cwd": mcwd or proc_cwd,
+                            "matched_by": "remote_proc",
+                            "pts_mtime": pts_mtime,
+                            "jsonl_mtime": jm,
+                            "thread_name": "",
+                        }
+                        if best_fd is None or jm > best_fd["jsonl_mtime"]:
+                            best_fd = cand_fd
+            ambiguous_continue = bool(
+                is_continue
+                and not pinned
+                and best_fd is None
+                and _has_unclaimed_sibling_claude_in_cwd(
+                    proc_root, pid, proc_cwd, home, claimed_claude
+                )
+            )
             best_p: dict[str, Any] | None = None
             best_u: dict[str, Any] | None = None
             best_resumed_old: dict[str, Any] | None = None
-            for enc in _encode_claude_dirs(proc_cwd):
-                pproj = home / ".claude" / "projects" / enc
-                if not pproj.is_dir():
-                    continue
-                for jf in pproj.glob("*.jsonl"):
-                    safe_jf = _resolve_safe_transcript_path("claude", jf, home)
-                    if not safe_jf:
+            if best_fd is None and not ambiguous_continue:
+                for enc in _encode_claude_dirs(proc_cwd):
+                    pproj = home / ".claude" / "projects" / enc
+                    if not pproj.is_dir():
                         continue
-                    is_r, sid, mcwd = _read_claude_root_meta(safe_jf, allow_empty_or_meta_only=True)
-                    if not is_r or not sid or sid in excluded_sids:
-                        continue
-                    jm = _safe_mtime(safe_jf)
-                    cand = {
-                        "cli": "claude",
-                        "session_id": sid,
-                        "jsonl_path": safe_jf,
-                        "cwd": mcwd or proc_cwd,
-                        "matched_by": "remote_proc",
-                        "pts_mtime": pts_mtime,
-                        "jsonl_mtime": jm,
-                        "thread_name": "",
-                    }
-                    if pinned and sid == pinned:
-                        if best_p is None or jm > best_p["jsonl_mtime"]:
-                            best_p = cand
-                    owner_pid = claimed_claude.get(sid, 0)
-                    if owner_pid in (0, pid):
-                        if proc_start <= 0.0 or jm >= proc_start - PROC_START_TOLERANCE_SEC:
-                            if best_u is None or jm > best_u["jsonl_mtime"]:
-                                best_u = cand
-                        elif is_unpinned_resume and not pinned:
-                            if best_resumed_old is None or jm > best_resumed_old["jsonl_mtime"]:
-                                best_resumed_old = cand
-            chosen = best_p or best_u or best_resumed_old
+                    for jf in pproj.glob("*.jsonl"):
+                        safe_jf = _resolve_safe_transcript_path("claude", jf, home)
+                        if not safe_jf:
+                            continue
+                        is_r, sid, mcwd = _read_claude_root_meta(safe_jf, allow_empty_or_meta_only=True)
+                        if not is_r or not sid or sid in excluded_sids:
+                            continue
+                        jm = _safe_mtime(safe_jf)
+                        cand = {
+                            "cli": "claude",
+                            "session_id": sid,
+                            "jsonl_path": safe_jf,
+                            "cwd": mcwd or proc_cwd,
+                            "matched_by": "remote_proc",
+                            "pts_mtime": pts_mtime,
+                            "jsonl_mtime": jm,
+                            "thread_name": "",
+                        }
+                        if pinned and sid == pinned:
+                            if best_p is None or jm > best_p["jsonl_mtime"]:
+                                best_p = cand
+                        owner_pid = claimed_claude.get(sid, 0)
+                        if owner_pid in (0, pid):
+                            if proc_start <= 0.0 or jm >= proc_start - PROC_START_TOLERANCE_SEC:
+                                if best_u is None or jm > best_u["jsonl_mtime"]:
+                                    best_u = cand
+                            elif is_continue and not pinned:
+                                if best_resumed_old is None or jm > best_resumed_old["jsonl_mtime"]:
+                                    best_resumed_old = cand
+            chosen = best_fd or best_p or best_u or best_resumed_old
             if chosen is not None:
                 key = f"claude:{chosen['session_id']}"
                 prev = by_key.get(key)
@@ -2556,6 +2611,130 @@ def _parse_agy_cli_db_first_workspace(
     return True, decoded
 
 
+def _escape_sql_like(token: str) -> str:
+    return token.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+def _build_agy_workspace_like_patterns(target_cwd: str, *, wsl: bool = False) -> list[str]:
+    norm_t = _normalize_cwd(target_cwd, wsl=wsl)
+    real_t = _safe_realpath(norm_t, wsl=wsl) if norm_t else ""
+    bases: list[str] = []
+    for p in (norm_t, real_t):
+        if not p:
+            continue
+        b = os.path.basename(p.rstrip("/"))
+        if b:
+            for cand in (
+                b,
+                urllib.parse.quote(b, safe=""),
+                urllib.parse.quote(b, safe="/:@-._~"),
+            ):
+                if cand and cand not in bases:
+                    bases.append(cand)
+    return [f"%{_escape_sql_like(tok)}%" for tok in bases]
+
+
+def _classify_agy_db_row_veto(
+    raw_ws: Any,
+    raw_parent: Any,
+    raw_depth: Any,
+    raw_src: Any,
+    raw_agent: Any,
+    *,
+    target_cwd: str,
+    home: Path,
+    wsl: bool,
+) -> tuple[bool, bool, str]:
+    """Return ``(is_vetoed, is_target_match, first_cwd)`` for an AGY DB row."""
+    parent_cid = str(raw_parent or "").strip()
+    agent_name = str(raw_agent or "").strip()
+    src = str(raw_src or "").strip()
+    try:
+        depth = int(raw_depth or 0)
+    except (TypeError, ValueError):
+        depth = 1
+    if (
+        bool(parent_cid)
+        or depth != 0
+        or agent_name == "avi-refiner"
+        or (src and src != "CORTEX_TRAJECTORY_SOURCE_CLI")
+    ):
+        return True, False, ""
+    has_raw, first_cwd = _parse_agy_cli_db_first_workspace(str(raw_ws or ""), home, wsl=wsl)
+    if not has_raw:
+        return False, False, ""
+    if first_cwd and _cwd_match_rank(target_cwd, first_cwd, home, wsl=wsl) == 2:
+        return False, True, first_cwd
+    return True, False, ""
+
+
+def _query_agy_db_vetoed_cids_for_ids(
+    safe_db: str,
+    cids: Sequence[str],
+    *,
+    target_cwd: str,
+    home: Path,
+    wsl: bool,
+    budget: _PriorScanBudget,
+) -> tuple[set[str], bool]:
+    """Check a bounded list of disk ``brain/<cid>`` IDs against DB veto rules via ``IN (...)``."""
+    if not cids:
+        return set(), True
+    try:
+        import sqlite3
+    except Exception:
+        budget.transient_error = True
+        return set(), False
+    uri = f"{Path(safe_db).as_uri()}?mode=ro"
+    try:
+        conn = sqlite3.connect(uri, uri=True, timeout=0.05)
+    except Exception:
+        budget.transient_error = True
+        return set(), False
+    vetoed: set[str] = set()
+    try:
+        with contextlib.closing(conn):
+            with contextlib.closing(conn.execute("PRAGMA table_info(conversation_summaries)")) as info_cur:
+                cols = {str(r[1]).lower() for r in info_cur.fetchall() if len(r) > 1}
+            if "conversation_id" not in cols or "workspace_uris" not in cols:
+                return set(), True
+            sel_parent = "parent_conversation_id" if "parent_conversation_id" in cols else "''"
+            sel_depth = "nesting_depth" if "nesting_depth" in cols else "0"
+            sel_src = "source" if "source" in cols else "''"
+            sel_agent = "agent_name" if "agent_name" in cols else "''"
+            uniq = list(dict.fromkeys(c.lower() for c in cids if c))
+            for start in range(0, len(uniq), 256):
+                if budget.expired():
+                    return vetoed, False
+                chunk = uniq[start : start + 256]
+                ph = ",".join("?" for _ in chunk)
+                sql = (
+                    f"SELECT conversation_id, workspace_uris, {sel_parent}, {sel_depth}, {sel_src}, {sel_agent} "
+                    f"FROM conversation_summaries WHERE LOWER(conversation_id) IN ({ph})"
+                )
+                with contextlib.closing(conn.execute(sql, chunk)) as cur:
+                    for raw_cid, raw_ws, raw_parent, raw_depth, raw_src, raw_agent in cur.fetchall():
+                        cid_low = str(raw_cid or "").strip().lower()
+                        if not cid_low:
+                            continue
+                        is_v, _is_m, _fcwd = _classify_agy_db_row_veto(
+                            raw_ws,
+                            raw_parent,
+                            raw_depth,
+                            raw_src,
+                            raw_agent,
+                            target_cwd=target_cwd,
+                            home=home,
+                            wsl=wsl,
+                        )
+                        if is_v:
+                            vetoed.add(cid_low)
+    except Exception:
+        budget.transient_error = True
+        return set(), False
+    return vetoed, True
+
+
 def _scan_agy_cli_db_for_prior(
     target_cwd: str,
     home: Path,
@@ -2567,8 +2746,9 @@ def _scan_agy_cli_db_for_prior(
     """Batch read-only SQLite query against CLI-owned ``antigravity-cli/conversation_summaries.db``.
 
     Strictly isolated from IDE DBs; uses lazy ``import sqlite3`` and WAL-safe ``mode=ro`` without
-    ``immutable=1``. Returns ``(matched_cands, vetoed_cids, db_status)`` where ``db_status`` is
-    ``"absent" | "ok" | "unsupported_schema" | "transient_error"``.
+    ``immutable=1``. Uses SQL-level ``LIKE`` filtering on ``workspace_uris`` so multi-thousand-row
+    unrelated indexes finish in milliseconds. Returns ``(matched_cands, vetoed_cids, db_status)``
+    where ``db_status`` is ``"absent" | "ok" | "unsupported_schema" | "transient_error" | "scan_incomplete"``.
     """
     db_path = home / ".gemini" / "antigravity-cli" / "conversation_summaries.db"
     if not os.path.lexists(db_path):
@@ -2605,6 +2785,7 @@ def _scan_agy_cli_db_for_prior(
     raw_matched: list[tuple[float, str, str, str]] = []
     seen_cids: set[str] = set()
     db_incomplete = False
+    like_pats = _build_agy_workspace_like_patterns(target_cwd, wsl=wsl)
     try:
         with contextlib.closing(conn):
             with contextlib.closing(conn.execute("PRAGMA table_info(conversation_summaries)")) as info_cur:
@@ -2615,11 +2796,20 @@ def _scan_agy_cli_db_for_prior(
             sel_depth = "nesting_depth" if "nesting_depth" in cols else "0"
             sel_src = "source" if "source" in cols else "''"
             sel_agent = "agent_name" if "agent_name" in cols else "''"
-            sql = (
-                f"SELECT conversation_id, workspace_uris, {sel_parent}, {sel_depth}, {sel_src}, {sel_agent} "
-                "FROM conversation_summaries"
-            )
-            with contextlib.closing(conn.execute(sql)) as cur:
+            if like_pats:
+                where_clause = " OR ".join("workspace_uris LIKE ? ESCAPE '\\'" for _ in like_pats)
+                sql = (
+                    f"SELECT conversation_id, workspace_uris, {sel_parent}, {sel_depth}, {sel_src}, {sel_agent} "
+                    f"FROM conversation_summaries WHERE {where_clause}"
+                )
+                params: tuple[Any, ...] = tuple(like_pats)
+            else:
+                sql = (
+                    f"SELECT conversation_id, workspace_uris, {sel_parent}, {sel_depth}, {sel_src}, {sel_agent} "
+                    "FROM conversation_summaries"
+                )
+                params = ()
+            with contextlib.closing(conn.execute(sql, params)) as cur:
                 rows_seen = 0
                 while True:
                     if budget.expired():
@@ -2637,28 +2827,20 @@ def _scan_agy_cli_db_for_prior(
                         cid_low = cid.lower()
                         if not cid_low:
                             continue
-                        parent_cid = str(raw_parent or "").strip()
-                        agent_name = str(raw_agent or "").strip()
-                        src = str(raw_src or "").strip()
-                        try:
-                            depth = int(raw_depth or 0)
-                        except (TypeError, ValueError):
-                            depth = 1
-                        if (
-                            bool(parent_cid)
-                            or depth != 0
-                            or agent_name == "avi-refiner"
-                            or (src and src != "CORTEX_TRAJECTORY_SOURCE_CLI")
-                        ):
+                        is_v, is_m, first_cwd = _classify_agy_db_row_veto(
+                            raw_ws,
+                            raw_parent,
+                            raw_depth,
+                            raw_src,
+                            raw_agent,
+                            target_cwd=target_cwd,
+                            home=home,
+                            wsl=wsl,
+                        )
+                        if is_v:
                             vetoed_cids.add(cid_low)
                             continue
-
-                        has_raw, first_cwd = _parse_agy_cli_db_first_workspace(
-                            str(raw_ws or ""), home, wsl=wsl
-                        )
-                        if not has_raw:
-                            continue
-                        if first_cwd and _cwd_match_rank(target_cwd, first_cwd, home, wsl=wsl) == 2:
+                        if is_m:
                             if cid_low in seen_cids:
                                 continue
                             seen_cids.add(cid_low)
@@ -2670,8 +2852,6 @@ def _scan_agy_cli_db_for_prior(
                             )
                             if safe_tp:
                                 raw_matched.append((_safe_mtime(safe_tp), cid_low, safe_tp, first_cwd))
-                        else:
-                            vetoed_cids.add(cid_low)
                     if db_incomplete:
                         break
     except Exception:
@@ -2813,6 +2993,25 @@ def _discover_agy_prior_meta(
         return cands
 
     agy_items.sort(key=lambda x: x[0], reverse=True)
+    if db_status == "ok" and agy_items:
+        db_path = home / ".gemini" / "antigravity-cli" / "conversation_summaries.db"
+        safe_db = _safe_realpath(str(db_path), wsl=wsl)
+        if not safe_db:
+            budget.transient_error = True
+            return cands
+        disk_check_cids = [cid_low for _, cid_low, _ in agy_items[: budget.max_entries_per_source]]
+        extra_vetoed, ok_v = _query_agy_db_vetoed_cids_for_ids(
+            safe_db,
+            disk_check_cids,
+            target_cwd=target_cwd,
+            home=home,
+            wsl=wsl,
+            budget=budget,
+        )
+        if not ok_v:
+            return cands
+        if extra_vetoed:
+            agy_items = [item for item in agy_items if item[1] not in extra_vetoed]
     inspected = 0
     disk_found = 0
     for jm, cid_low, safe_tp in agy_items:
@@ -3580,33 +3779,180 @@ def _resolve_remote_session(
             "",
         )
 
+    def _lookup_pane_bound_registry_token(
+        tok: str,
+        cli_hint: str | None,
+        exp_cli: bool,
+        pane_id: str,
+        pane_pids: set[int],
+    ) -> dict[str, Any] | None:
+        if not tok or not pane_id:
+            return None
+        clis = [cli_hint] if (exp_cli and cli_hint) else _ordered_clis(cli_hint)
+        # Collect excluded parent SIDs from any --fork-session Claude process in this pane.
+        pane_fork_excl: set[str] = set()
+        for ppid in pane_pids:
+            pdir = proc_root / str(ppid)
+            if _classify_proc_cli(pdir) == "claude":
+                _, excl_s, _ = _extract_claude_cmdline_intent(pdir)
+                pane_fork_excl.update(excl_s)
+        reg_hits: list[tuple[int, int, float, dict[str, Any]]] = []
+        for d_idx, rt_dir in enumerate(rt_dirs):
+            sdir = rt_dir / "sessions"
+            if not _is_trusted_runtime_dir(rt_dir) or not _is_trusted_runtime_dir(sdir):
+                continue
+            for c_rank, c in enumerate(clis):
+                try:
+                    files = sorted(sdir.glob(f"{c}-{tok[:8]}*.json"))
+                except OSError:
+                    continue
+                for rf in files:
+                    rec = _read_trusted_registry_json(rf)
+                    if rec is None:
+                        continue
+                    if str(rec.get("tmux_pane") or "").strip() != pane_id:
+                        continue
+                    sid = str(rec.get("session_id") or "").strip().lower()
+                    if not sid or not sid.startswith(tok):
+                        continue
+                    if c == "claude" and sid in pane_fork_excl:
+                        continue
+                    raw_pid = rec.get("agent_pid")
+                    try:
+                        agent_pid = int(raw_pid) if raw_pid is not None else 0
+                    except (TypeError, ValueError):
+                        agent_pid = 0
+                    if agent_pid <= 0 or agent_pid not in pane_pids:
+                        continue
+                    if _classify_proc_cli(proc_root / str(agent_pid)) != c:
+                        continue
+                    raw_p = str(rec.get("jsonl_path") or "").strip()
+                    rcwd = _normalize_cwd(str(rec.get("cwd") or ""))
+                    if c == "agy":
+                        tp = _resolve_agy_transcript_path(home, sid)
+                        safe_p = _resolve_safe_transcript_path("agy", tp or raw_p, home) if (tp or raw_p) else ""
+                        if not safe_p or _is_agy_subagent(safe_p):
+                            continue
+                        raw_p = safe_p
+                    elif c == "codex":
+                        safe_p = _resolve_safe_transcript_path("codex", raw_p, home)
+                        if not safe_p:
+                            continue
+                        raw_p = safe_p
+                        if os.path.getsize(raw_p) > 0:
+                            ok_c, msid, mcwd = _read_codex_root_meta(raw_p)
+                            if not ok_c or (msid and msid != sid):
+                                continue
+                            rcwd = rcwd or mcwd
+                    elif c == "claude":
+                        safe_p = _resolve_safe_transcript_path("claude", raw_p, home)
+                        if not safe_p:
+                            continue
+                        raw_p = safe_p
+                        if os.path.getsize(raw_p) > 0:
+                            ok_cl, msid, mcwd = _read_claude_root_meta(raw_p, allow_empty_or_meta_only=True)
+                            if not ok_cl or (msid and msid != sid):
+                                continue
+                            rcwd = rcwd or mcwd
+                    try:
+                        upd = float(rec.get("updated_at") or 0.0)
+                    except (TypeError, ValueError):
+                        upd = 0.0
+                    reg_hits.append(
+                        (
+                            -d_idx,
+                            -c_rank,
+                            upd,
+                            {
+                                "cli": c,
+                                "session_id": sid,
+                                "jsonl_path": raw_p,
+                                "cwd": rcwd,
+                                "matched_by": "remote_tmux_title",
+                                "pts_mtime": upd,
+                                "jsonl_mtime": _safe_mtime(raw_p),
+                                "thread_name": codex_names.get(sid, "") if c == "codex" else "",
+                            },
+                        )
+                    )
+        if not reg_hits:
+            return None
+        reg_hits.sort(key=lambda x: (x[0], x[1], x[2]), reverse=True)
+        return reg_hits[0][3]
+
     # Check active attached remote tmux pane
     tmux_pane = _probe_remote_tmux_active_pane(env)
     if tmux_pane is not None:
         pane_cwd = tmux_pane["cwd"]
-        if not target_cwd or not pane_cwd or _cwd_match_rank(target_cwd, pane_cwd, home) > 0:
-            p_tok, _, p_cli, p_exp = _parse_title_hint(tmux_pane["pane_title"])
-            if p_tok and _TOKEN_RE.match(p_tok):
-                t_hit = _lookup_by_token(
-                    p_tok, p_cli, p_exp, home, proc_root, rt_dirs, codex_names
+        pane_title_s = str(tmux_pane.get("pane_title") or "").strip()
+        cwd_matches_pane = bool(
+            target_cwd and pane_cwd and _cwd_match_rank(target_cwd, pane_cwd, home) > 0
+        )
+        title_low = (title or "").lower()
+        pane_base = os.path.basename(pane_cwd.rstrip("/")).lower() if pane_cwd else ""
+        generic_shells = {"bash", "zsh", "sh", "fish", "dash", "ksh", "tcsh", "csh"}
+        pane_title_low = pane_title_s.lower()
+        title_binds_pane = bool(
+            title_low
+            and (
+                re.search(r"\btmux\b", title_low)
+                or (
+                    len(pane_title_low) >= 2
+                    and pane_title_low not in generic_shells
+                    and pane_title_low in title_low
                 )
-                if t_hit is not None:
-                    t_hit = dict(t_hit)
-                    t_hit["matched_by"] = "remote_tmux_title"
-                    t_hit["cwd"] = t_hit["cwd"] or pane_cwd
-                    return t_hit, ""
+                or (len(pane_base) >= 2 and pane_base in title_low)
+            )
+        )
+        pane_bound_to_req = cwd_matches_pane or title_binds_pane
+        if not target_cwd or not pane_cwd or cwd_matches_pane:
             pane_pids = _collect_descendants(proc_root, tmux_pane["pane_pid"])
-            if pane_pids:
-                pane_cands = _scan_proc_candidates(
+            pane_cands = (
+                _scan_proc_candidates(
                     home,
                     proc_root,
                     allowed_pids=pane_pids,
                     codex_names=codex_names,
                     rt_dirs=rt_dirs,
                 )
-                if pane_cands:
+                if pane_pids
+                else []
+            )
+            # Corroborate pane_title token strictly within THIS pane (descendant processes or
+            # pane-bound live registry); NEVER run a whole-machine _lookup_by_token from a pane title!
+            p_tok, _, p_cli, p_exp = _parse_title_hint(pane_title_s)
+            if p_tok and _TOKEN_RE.match(p_tok):
+                tok_cands = [
+                    c
+                    for c in pane_cands
+                    if c["session_id"].startswith(p_tok)
+                    and (not p_exp or not p_cli or c["cli"] == p_cli)
+                ]
+                if tok_cands:
+                    tok_cands.sort(
+                        key=lambda c: (
+                            1 if (p_cli and c["cli"] == p_cli) else 0,
+                            c["jsonl_mtime"],
+                            c["pts_mtime"],
+                        ),
+                        reverse=True,
+                    )
+                    t_hit = dict(tok_cands[0])
+                    t_hit["matched_by"] = "remote_tmux_title"
+                    t_hit["cwd"] = t_hit["cwd"] or pane_cwd
+                    return t_hit, ""
+                reg_t_hit = _lookup_pane_bound_registry_token(
+                    p_tok, p_cli, p_exp, str(tmux_pane.get("pane_id") or ""), pane_pids
+                )
+                if reg_t_hit is not None:
+                    reg_t_hit = dict(reg_t_hit)
+                    reg_t_hit["cwd"] = reg_t_hit["cwd"] or pane_cwd
+                    return reg_t_hit, ""
+            if pane_cands:
+                req_cli_hint = _infer_cli_word(title) if (not pane_bound_to_req and title) else None
+                if not req_cli_hint or any(c["cli"] == req_cli_hint for c in pane_cands):
                     best_p, err_p = _disambiguate_unscoped_cands(
-                        pane_cands, tmux_pane["pane_title"] or title
+                        pane_cands, pane_title_s or title
                     )
                     if best_p is not None:
                         best_p = dict(best_p)
@@ -3615,9 +3961,10 @@ def _resolve_remote_session(
                         return best_p, ""
                     if err_p:
                         return None, err_p
-            # Focused tmux pane confirmed with no active CLI session in its descendant tree:
-            # never fall back to a whole-machine scan that could hijack a sibling pane's session.
-            return _make_workspace_fallback(pane_cwd or target_cwd)
+            elif pane_bound_to_req:
+                # Focused tmux pane positively bound to this request with no active CLI session
+                # in its descendant tree: return workspace-only, never falling back to a whole-machine scan.
+                return _make_workspace_fallback(pane_cwd or target_cwd)
 
     # Tier 2a: Explicit safe remote cwd_hint -> live /proc positive evidence in cwd -> workspace-only
     # Deliberate positive-evidence guard: never fall back to historical disk storage without a live
@@ -3793,11 +4140,12 @@ _extract_codex_resp_item = _extract_codex_response_item
 
 def _extract_codex_compacted_parts(
     payload: Mapping[str, Any],
-) -> tuple[list[tuple[str, str]], int]:
-    """Return ``(seed_turns, summary_len)`` splitting synthetic summary slots from real retained turns.
+) -> tuple[list[tuple[str, str]], int, int]:
+    """Return ``(seed_turns, summary_offset, summary_len)`` preserving native Codex chronological order.
 
-    Synthetic summary slots occupy the leading ``seed_turns[:summary_len]`` prefix while real
-    ``retained_context`` and ``replacement_history`` turns follow in ``seed_turns[summary_len:]``.
+    Synthetic summary slots remain in their exact upstream position (index 0 when synthesized from
+    ``payload["message"]``, or at the tail of ``replacement_history`` when ``replacement_history[-1]``
+    carries the summary) and are located via ``[summary_offset : summary_offset + summary_len]``.
     """
     retained: list[tuple[str, str]] = []
     rc = payload.get("retained_context")
@@ -3835,21 +4183,30 @@ def _extract_codex_compacted_parts(
                     rh_turns.append(turn)
 
     out: list[tuple[str, str]] = []
+    summary_offset = 0
     summary_len = 0
     raw_msg = payload.get("message")
     summary_txt = raw_msg.strip() if isinstance(raw_msg, str) else ""
-    if summary_txt:
-        if rh_turns and rh_turns[-1][1] == summary_txt:
-            out.append(rh_turns.pop())
-        else:
-            out.append(("assistant", summary_txt))
+    rh_has_trailing_summary = bool(summary_txt and rh_turns and rh_turns[-1][1] == summary_txt)
+    if summary_txt and not rh_has_trailing_summary:
+        out.append(("assistant", summary_txt))
+        summary_offset = 0
         summary_len = 1
     out.extend(retained)
     seen_ret = set(retained)
-    for turn in rh_turns:
-        if turn not in seen_ret:
+    last_rh_idx = len(rh_turns) - 1
+    for idx, turn in enumerate(rh_turns):
+        if rh_has_trailing_summary and idx == last_rh_idx:
+            if turn not in seen_ret:
+                summary_offset = len(out)
+                summary_len = 1
+                out.append(turn)
+            else:
+                summary_offset = out.index(turn)
+                summary_len = 1
+        elif turn not in seen_ret:
             out.append(turn)
-    return out, summary_len
+    return out, summary_offset, summary_len
 
 
 def _extract_codex_compacted_turns(payload: Mapping[str, Any]) -> list[tuple[str, str]]:
@@ -3923,28 +4280,36 @@ def apply_compaction(
     *,
     cap: int = COMPACTION_RESCUE_MAX_CHARS,
     thin_threshold: int = COMPACTION_THIN_CHARS,
+    summary_offset: int | None = None,
     summary_len: int | None = None,
 ) -> tuple[list[tuple[str, str]], int, int]:
     """Deterministic event-level M-C compaction reducer shared by local and remote parsers.
 
-    When ``seed`` effective characters are >= ``thin_threshold`` (6,000), returns
-    ``(norm_seed, 0, norm_summary_len)``. Otherwise rescues up to ``cap`` (40,000) chars of
-    trailing real dialogue from ``pre_turns`` (excluding only prior synthetic summary slots
-    ``pre_turns[rescue_len : rescue_len + seed_len]`` to prevent summary nesting while keeping
-    previously retained real turns) and prepends it ahead of ``norm_seed`` with bounded-tail-window
-    deduplication against ``norm_seed``.
+    The returned ``(turns, summary_start, summary_count)`` records the exact synthetic summary
+    slice ``turns[summary_start : summary_start + summary_count]`` (when ``summary_count == 0``,
+    ``summary_start == len(rescue_turns)``). On subsequent compactions, only that synthetic
+    summary slice is excluded while all real rescued, retained, replacement, and post-compaction
+    turns remain eligible in their original chronological order.
     """
     norm_seed: list[tuple[str, str]] = []
-    norm_summary_len = 0
-    raw_sum_bound = len(seed) if summary_len is None else max(0, min(int(summary_len), len(seed)))
+    norm_sum_off = 0
+    norm_sum_len = 0
+    if summary_len is None and summary_offset is None:
+        raw_sum_start = 0
+        raw_sum_end = len(seed)
+    else:
+        raw_sum_start = max(0, min(int(summary_offset or 0), len(seed)))
+        raw_sum_end = min(len(seed), raw_sum_start + max(0, int(summary_len or 0)))
     for idx, (r, t) in enumerate(seed):
         if isinstance(t, str) and t.strip():
+            if idx < raw_sum_start:
+                norm_sum_off += 1
+            elif idx < raw_sum_end:
+                norm_sum_len += 1
             norm_seed.append(("user" if r == "user" else "assistant", t))
-            if idx < raw_sum_bound:
-                norm_summary_len += 1
     seed_chars = sum(len(t) for _, t in norm_seed)
     if seed_chars >= max(0, int(thin_threshold)):
-        return norm_seed, 0, norm_summary_len
+        return norm_seed, (norm_sum_off if norm_sum_len > 0 else 0), norm_sum_len
 
     eff_cap = max(0, int(cap))
     n_pre = len(pre_turns)
@@ -3980,7 +4345,8 @@ def apply_compaction(
         if (eff_cap > 0 and real_pool)
         else []
     )
-    return rescue_turns + norm_seed, len(rescue_turns), norm_summary_len
+    out_sum_start = len(rescue_turns) + (norm_sum_off if norm_sum_len > 0 else 0)
+    return rescue_turns + norm_seed, out_sum_start, norm_sum_len
 
 
 def _adjust_mc_counts_after_pop(
@@ -4116,9 +4482,14 @@ def _clean_jsonl_file(
                         if isinstance(pl.get("cwd"), str):
                             discovered_cwd = _normalize_cwd(pl["cwd"])
                     elif typ_cx == "compacted" and isinstance(pl, dict):
-                        seed, cx_sum_len = _extract_codex_compacted_parts(pl)
+                        seed, cx_sum_off, cx_sum_len = _extract_codex_compacted_parts(pl)
                         turns, mc_rescue_len, mc_seed_len = apply_compaction(
-                            turns, mc_rescue_len, mc_seed_len, seed, summary_len=cx_sum_len
+                            turns,
+                            mc_rescue_len,
+                            mc_seed_len,
+                            seed,
+                            summary_offset=cx_sum_off,
+                            summary_len=cx_sum_len,
                         )
                         codex_saw_item = False
                         compaction_count += 1
@@ -4766,7 +5137,7 @@ def run_probe(
                 if prior_hw:
                     resp["prior_hotwords"] = prior_hw
             if (
-                prior_scan_status == "complete"
+                prior_scan_status != "transient_error"
                 and cold_start_mode == "auto"
                 and cli != "workspace"
                 and len(kept_turns) < COLD_START_SWEET_MIN_TURNS

@@ -447,17 +447,60 @@ def _format_single_hop_tail_vocabulary(
 
 
 _LITERAL_EMPTY_QUOTES = frozenset({'""', "''", "“”", "‘’", "``"})
-_TAIL_VOCAB_ECHO_LINE_RE = re.compile(
-    r"^[ \t]*Additional context terms \(read-only\):[^\n]*$",
-    re.IGNORECASE,
-)
+_TAIL_VOCAB_PREFIX = "additional context terms (read-only):"
+_SKILLS_REF_PREFIX = "skills (spelling reference only):"
 
 
-def _strip_single_hop_tail_vocab_echo(text: str) -> str:
-    """Strip echoed standalone ``Additional context terms (read-only): ...`` lines."""
-    if not text or "additional context terms (read-only):" not in text.lower():
+def _extract_skills_reference_line(text: str) -> str:
+    """Return the first ``skills (spelling reference only): ...`` line sent inside a git/context block."""
+    if not text or _SKILLS_REF_PREFIX not in text.lower():
+        return ""
+    for ln in text.splitlines():
+        s = ln.strip()
+        if s.lower().startswith(_SKILLS_REF_PREFIX):
+            return s
+    return ""
+
+
+def _line_echoes_sent_protocol_list(line: str, sent_line: str, prefix: str) -> bool:
+    """Return True only when ``line`` starts with ``prefix`` AND its items are a verbatim/subset echo of ``sent_line``."""
+    if not sent_line:
+        return False
+    s = line.strip()
+    if not s.lower().startswith(prefix):
+        return False
+    line_body = s[len(prefix) :].strip()
+    sent_s = sent_line.strip()
+    sent_body = sent_s[len(prefix) :].strip() if sent_s.lower().startswith(prefix) else sent_s
+    if not line_body:
+        return True
+    if line_body.lower() == sent_body.lower():
+        return True
+    sent_terms = {t.strip().lower() for t in re.split(r"[,，]", sent_body) if t.strip()}
+    if not sent_terms:
+        return False
+    line_terms = [t.strip().lower() for t in re.split(r"[,，]", line_body) if t.strip()]
+    return bool(line_terms) and all(tok in sent_terms for tok in line_terms)
+
+
+def _strip_single_hop_protocol_list_echoes(
+    text: str, *, sent_tail_vocab: str = "", sent_skills_line: str = ""
+) -> str:
+    """Strip standalone lines that echo the exact/subset sent dynamic tail vocabulary or skills list."""
+    if not text or (not sent_tail_vocab and not sent_skills_line):
         return text
-    kept = [ln for ln in text.splitlines() if not _TAIL_VOCAB_ECHO_LINE_RE.match(ln)]
+    low = text.lower()
+    check_tail = bool(sent_tail_vocab) and _TAIL_VOCAB_PREFIX in low
+    check_skills = bool(sent_skills_line) and _SKILLS_REF_PREFIX in low
+    if not check_tail and not check_skills:
+        return text
+    kept: list[str] = []
+    for ln in text.splitlines():
+        if check_tail and _line_echoes_sent_protocol_list(ln, sent_tail_vocab, _TAIL_VOCAB_PREFIX):
+            continue
+        if check_skills and _line_echoes_sent_protocol_list(ln, sent_skills_line, _SKILLS_REF_PREFIX):
+            continue
+        kept.append(ln)
     return "\n".join(kept).strip()
 
 
@@ -465,13 +508,20 @@ def _normalize_single_hop_text(
     raw: str,
     *,
     strip_vocab_echo: bool = True,
-    strip_tail_vocab_echo: bool = True,
+    sent_tail_vocab: str = "",
+    sent_skills_line: str = "",
+    strip_tail_vocab_echo: bool | None = None,
 ) -> str:
     cleaned = strip_lenticular_artifacts(raw)
     if strip_vocab_echo:
         cleaned = strip_vocabulary_hints_echo(cleaned)
-    if strip_tail_vocab_echo:
-        cleaned = _strip_single_hop_tail_vocab_echo(cleaned)
+    eff_tail = "" if strip_tail_vocab_echo is False else sent_tail_vocab
+    if eff_tail or sent_skills_line:
+        cleaned = _strip_single_hop_protocol_list_echoes(
+            cleaned,
+            sent_tail_vocab=eff_tail,
+            sent_skills_line=sent_skills_line,
+        )
     cleaned = cleaned.strip()
     return "" if cleaned in _LITERAL_EMPTY_QUOTES else cleaned
 
@@ -2098,7 +2148,8 @@ class GeminiAudioProvider(BaseAsrProvider):
                 ctx, blocks, manual_entries=manual_entries
             )
             sent_vocab_hints = any(_is_vocab_hints_block(b) for b in blocks)
-            sent_tail_vocab = bool(tail_vocab)
+            sent_tail_vocab_txt = tail_vocab
+            sent_skills_txt = _extract_skills_reference_line(ctx.git_block)
             tail = "\n\n".join(filter(None, [ctx.git_block, tail_vocab]))
             if tail:
                 parts.append({"text": tail})
@@ -2107,7 +2158,8 @@ class GeminiAudioProvider(BaseAsrProvider):
                 ctx, max_chars=16000, manual_entries=manual_entries
             )
             sent_vocab_hints = bool(vocab_blk)
-            sent_tail_vocab = bool(tail_vocab)
+            sent_tail_vocab_txt = tail_vocab
+            sent_skills_txt = _extract_skills_reference_line(ctx_body)
             if vocab_blk:
                 parts.append({"text": vocab_blk})
                 if ctx_body:
@@ -2251,7 +2303,8 @@ class GeminiAudioProvider(BaseAsrProvider):
                 else _normalize_single_hop_text(
                     raw_out,
                     strip_vocab_echo=sent_vocab_hints,
-                    strip_tail_vocab_echo=sent_tail_vocab,
+                    sent_tail_vocab=sent_tail_vocab_txt,
+                    sent_skills_line=sent_skills_txt,
                 )
             ),
             provider=self.provider_name,
@@ -2852,7 +2905,8 @@ class ChatAudioAsrProvider(_BearerProviderMixin):
                 ctx, blocks, manual_entries=manual_entries
             )
             sent_vocab_hints = any(_is_vocab_hints_block(b) for b in blocks)
-            sent_tail_vocab = bool(tail_vocab)
+            sent_tail_vocab_txt = tail_vocab
+            sent_skills_txt = _extract_skills_reference_line(ctx.git_block)
             tail = "\n\n".join(filter(None, [ctx.git_block, tail_vocab]))
             user_content: list[dict[str, Any]] = [
                 *ctx_parts,
@@ -2865,7 +2919,8 @@ class ChatAudioAsrProvider(_BearerProviderMixin):
                 ctx, max_chars=16000, manual_entries=manual_entries
             )
             sent_vocab_hints = bool(vocab_blk)
-            sent_tail_vocab = bool(tail_vocab)
+            sent_tail_vocab_txt = tail_vocab
+            sent_skills_txt = _extract_skills_reference_line(ctx_body)
             unprep_prefix: list[dict[str, Any]] = []
             if vocab_blk:
                 unprep_prefix.append({"type": "text", "text": vocab_blk})
@@ -3029,7 +3084,8 @@ class ChatAudioAsrProvider(_BearerProviderMixin):
             else _normalize_single_hop_text(
                 raw_out,
                 strip_vocab_echo=sent_vocab_hints,
-                strip_tail_vocab_echo=sent_tail_vocab,
+                sent_tail_vocab=sent_tail_vocab_txt,
+                sent_skills_line=sent_skills_txt,
             )
         )
         in_tok, cached_tok, out_tok, rsn_tok = usage_box[0] if not cancelled else _EMPTY_USAGE

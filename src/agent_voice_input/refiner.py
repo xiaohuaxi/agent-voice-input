@@ -93,6 +93,7 @@ from .llm_common import (
     build_gemini_generation_config,
     extract_chat_message_text,
     extract_openai_compat_error,
+    normalize_reference_block_body,
     openrouter_cache_breakpoints,
     strip_lenticular_artifacts,
 )
@@ -427,14 +428,14 @@ def _compose_codex_instructions(sys_prompt: str) -> str:
 
 
 def format_prior_session_reference_chunk(text: str) -> str:
-    body = _neutralize_reserved_boundary_tags(strip_lenticular_artifacts(text).strip())
+    body = normalize_reference_block_body(text)
     if not body:
         return ""
     return f"{PRIOR_SESSION_PREFIX}{body}{PRIOR_SESSION_SUFFIX}"
 
 
 def format_session_reference_chunk(text: str, *, index: int | None = None) -> str:
-    body = _neutralize_reserved_boundary_tags(strip_lenticular_artifacts(text).strip())
+    body = normalize_reference_block_body(text)
     if not body:
         return ""
     idx_attr = f' chunk="{index}"' if index is not None else ""
@@ -442,7 +443,7 @@ def format_session_reference_chunk(text: str, *, index: int | None = None) -> st
 
 
 def format_workspace_git_block(git_context: str) -> str:
-    if clean_git := _neutralize_reserved_boundary_tags(strip_lenticular_artifacts(git_context).strip()):
+    if clean_git := normalize_reference_block_body(git_context):
         return f'<workspace_git_status read_only="true">\n{clean_git}\n</workspace_git_status>'
     return ""
 
