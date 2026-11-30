@@ -442,6 +442,7 @@ def _ingest_session_turns(
     known_hotwords: Sequence[str] | set[str] | frozenset[str] | None = None,
     stats: dict[str, Any] | None = None, latest_ts_box: list[datetime.datetime | None] | None = None,
     readonly_context_turns: int = 2,
+    record_seen_only: bool = False,
 ) -> int:
     added, prev_user = 0, ""
     user_groups: list[dict[str, Any]] = []
@@ -479,7 +480,7 @@ def _ingest_session_turns(
             bucket = classify_session_bucket(ymd, recent_cutoff, is_arch)
             if seen_hashes is not None:
                 h = hashlib.sha1(f"{proj_label}|{text[:300]}".encode("utf-8", "ignore")).hexdigest()[:16]
-                dup = h in seen_hashes
+                dup = (not record_seen_only) and (h in seen_hashes)
                 seen_hashes.add(h)
             if not dup:
                 utterances.append(_make_utterance(host, source, bucket, proj_label, is_arch, sid, ymd, text))
@@ -857,6 +858,7 @@ def collect_claude(
                     since_dt=since_dt, until_dt=until_dt,
                     review_events=review_events if include_review_events else None,
                     known_hotwords=known_hotwords, stats=stats, latest_ts_box=latest_ts_box,
+                    record_seen_only=True,
                 ):
                     stats["included_project_sessions"] += 1
 

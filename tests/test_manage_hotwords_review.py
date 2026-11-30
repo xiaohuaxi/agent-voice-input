@@ -1782,7 +1782,7 @@ class TestColdReviewP1Regressions(unittest.TestCase):
             view = rc.run_show_pending(env=env)
             self.assertIsNone(view["suppress_sha256"])
 
-            # 1. --dry-run previews exact 6-provider diff without modifying ANY file on disk
+            # 1. --dry-run previews exact 6-provider diff AND returns expected/target sha256 without modifying disk
             dec_payload = {
                 "proposal_id": view["proposal_id"],
                 "expected_personal_sha256": view["personal_sha256"],
@@ -1794,18 +1794,28 @@ class TestColdReviewP1Regressions(unittest.TestCase):
             self.assertTrue(dry["dry_run"])
             self.assertTrue(dry["personal_would_change"])
             self.assertTrue(dry["suppress_would_change"])
+            self.assertEqual(dry["expected_personal_sha256"], view["personal_sha256"])
+            self.assertIsNone(dry["expected_suppress_sha256"])
+            self.assertNotEqual(dry["target_personal_sha256"], dry["expected_personal_sha256"])
+            self.assertIsNotNone(dry["target_suppress_sha256"])
             self.assertEqual(len(dry["validation"]["baseline_diff"]["stage1"]), 6)
             self.assertEqual(paths["personal"].read_text(encoding="utf-8"), "BaseTerm\n")
             self.assertFalse(paths["suppress"].exists())
 
+            dec_with_targets = {
+                **dec_payload,
+                "target_personal_sha256": dry["target_personal_sha256"],
+                "target_suppress_sha256": dry["target_suppress_sha256"],
+            }
+
             # 2. Concurrently created suppress.txt caught by explicit expected_suppress_sha256: None
             paths["suppress"].write_text("OtherBlocked\n", encoding="utf-8")
             with self.assertRaises(hw.HotwordsConcurrentEditError):
-                rc.run_apply(decisions_payload=dec_payload, now=now_dt, env=env)
+                rc.run_apply(decisions_payload=dec_with_targets, now=now_dt, env=env)
             paths["suppress"].unlink()
 
-            # 3. Half-write retry WITH original expected hashes: Step 1 writes personal.txt, Step 2 fails,
-            #    then retry with EXACT same dec_payload succeeds idempotently!
+            # 3. Half-write retry WITH expected + target hashes from --dry-run: Step 1 writes personal.txt,
+            #    Step 2 fails, then retry with EXACT same dec_with_targets succeeds idempotently!
             real_replace = hw.replace_hotwords_file_if_unchanged
 
             def _fail_step2(target, *a, **kw):
@@ -1815,17 +1825,17 @@ class TestColdReviewP1Regressions(unittest.TestCase):
 
             with mock.patch.object(rc, "replace_hotwords_file_if_unchanged", side_effect=_fail_step2):
                 with self.assertRaises(OSError):
-                    rc.run_apply(decisions_payload=dec_payload, now=now_dt, env=env)
+                    rc.run_apply(decisions_payload=dec_with_targets, now=now_dt, env=env)
 
             # External unrelated edit on top of half-write MUST still fail!
             saved_half_p = paths["personal"].read_text(encoding="utf-8")
             paths["personal"].write_text(saved_half_p + "ManualIntruder\n", encoding="utf-8")
             with self.assertRaises(hw.HotwordsConcurrentEditError):
-                rc.run_apply(decisions_payload=dec_payload, now=now_dt, env=env)
+                rc.run_apply(decisions_payload=dec_with_targets, now=now_dt, env=env)
 
-            # Restore exact half-written personal.txt -> retry with original expected hashes succeeds!
+            # Restore exact half-written personal.txt -> retry with target hashes succeeds!
             paths["personal"].write_text(saved_half_p, encoding="utf-8")
-            res_retry = rc.run_apply(decisions_payload=dec_payload, now=now_dt, env=env)
+            res_retry = rc.run_apply(decisions_payload=dec_with_targets, now=now_dt, env=env)
             self.assertTrue(res_retry["ok"])
             self.assertFalse(res_retry["applied_personal"])
             self.assertTrue(res_retry["applied_suppress"])
@@ -2051,6 +2061,348 @@ class TestColdReviewP2Regressions(unittest.TestCase):
                 b_txt = batches_big[idx_b]["text"]
                 # Count occurrences of previous batch's last assistant reply across overlap
                 self.assertEqual(b_txt.count("实质回复编号0：已确认修正结论。"), 0)
+
+
+class TestColdReviewR2Regressions(unittest.TestCase):
+    def test_r2_1_cross_midnight_uncertain_transcript_no_nameerror_and_single_day(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            env, paths = _make_isolated_env(root)
+            paths["personal"].write_text("Codex\n", encoding="utf-8")
+            work_dir = root / "work_mid"
+            work_dir.mkdir(mode=0o700)
+
+            # Transcript at 23:59Z (day 28) + same-host session at 00:01Z (day 29): delta=+120s <= TIER2_AFTER_SECS!
+            ev_idx = {
+                "e_mid_tr": {
+                    "event_id": "e_mid_tr", "batch_id": "batch_001", "event_kind": "transcript",
+                    "host": "mac", "source": "transcripts", "hosts": ["mac"], "sources": ["transcripts"],
+                    "ymd": "2026-11-28", "ts_iso": "2026-11-28T23:59:00+00:00", "ts_precision": "exact",
+                    "session_id": "tr:mac:2026-11-28", "uncertain_match": True,
+                    "evidence_ref": "tr:mac:2026-11-28:aaaaaaaa",
+                    "draft": "跨午夜测试词 MidnightTerm", "final": "跨午夜测试词 MidnightTerm",
+                    "transcript_pairs": [{"draft": "跨午夜测试词 MidnightTerm", "final": "跨午夜测试词 MidnightTerm", "host": "mac"}],
+                    "text": "跨午夜测试词 MidnightTerm", "user_correction_signals": [], "assistant_echo_signals": [],
+                },
+                "e_mid_sess": {
+                    "event_id": "e_mid_sess", "batch_id": "batch_001", "event_kind": "session_turn",
+                    "host": "mac", "source": "claude", "hosts": ["mac"], "sources": ["claude"],
+                    "ymd": "2026-11-29", "ts_iso": "2026-11-29T00:01:00+00:00", "ts_precision": "exact",
+                    "session_id": "claude:mac:s1", "uncertain_match": False,
+                    "evidence_ref": "claude:mac:2026-11-29:bbbbbbbb",
+                    "submitted_user": "跨午夜测试词 MidnightTerm", "text": "跨午夜测试词 MidnightTerm",
+                    "transcript_pairs": [], "user_correction_signals": [], "assistant_echo_signals": [],
+                },
+            }
+            ev_idx_p = work_dir / "events_index.json"
+            ev_idx_p.write_text(json.dumps(ev_idx, ensure_ascii=False), encoding="utf-8")
+            man_p = work_dir / "manifest.json"
+            man_p.write_text(json.dumps({
+                "schema_version": 1, "work_dir": str(work_dir), "events_index_file": str(ev_idx_p),
+                "window": {"from_ts": "2026-11-28T00:00:00+00:00", "to_ts": "2026-11-29T23:59:59+00:00"},
+                "sources_status": {"mac:claude": {"status": "ok"}},
+                "proposed_cursors": {"mac:claude": "2026-11-29T23:59:59+00:00"},
+                "seen_events_delta": {},
+                "batches": [{"batch_id": "batch_001", "touched_sources": ["mac:claude"]}],
+            }), encoding="utf-8")
+            cands_p = work_dir / "cands.json"
+            cands_p.write_text(json.dumps({
+                "batch_id": "batch_001",
+                "candidates": [
+                    {"op": "add_term", "canonical": "MidnightTerm", "reason_codes": ["semantic_domain_term"], "cited_event_ids": ["e_mid_tr", "e_mid_sess"]},
+                ],
+            }), encoding="utf-8")
+
+            ver = rc.run_verify(manifest_path=man_p, candidate_paths=[cands_p], env=env)
+            self.assertTrue(ver["ok"])
+            self.assertEqual(ver["proposal_count"], 0)
+            self.assertEqual(ver["watchlist_update_count"], 1)
+            wl_up = json.loads(Path(ver["verified_file"]).read_text(encoding="utf-8"))["watchlist_updates"][0]
+            self.assertEqual(wl_up["days"], ["2026-11-29"])
+            self.assertEqual(wl_up["evidence_refs"], ["claude:mac:2026-11-29:bbbbbbbb"])
+            self.assertEqual(wl_up["independent_events"], 1)
+
+    def test_r2_2_remove_term_and_comma_suppress_half_write_retry_and_r2_3_app_home_suppress_lock(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            env, paths = _make_isolated_env(root)
+            # No trailing newline on personal.txt, and comma-separated multi-alias suppress.txt!
+            paths["personal"].write_text("KeepBase\nRemoveMe", encoding="utf-8")
+            paths["suppress"].write_text("Codex <- 扣代克斯, 科代克斯", encoding="utf-8")
+            now_dt = datetime.datetime(2026, 11, 30, 4, 0, tzinfo=datetime.timezone.utc)
+
+            st = rs.empty_review_state(now=now_dt)
+            st["pending_proposal"] = {
+                "proposal_id": "rm-comma-1",
+                "created_at": "2026-11-30T00:00:00+00:00",
+                "updated_at": "2026-11-30T00:00:00+00:00",
+                "next_item_seq": 3,
+                "window": {},
+                "items": [
+                    {"id": "p1", "op": "remove_term", "canonical": "RemoveMe", "wrong": "", "tier_hint": "plain", "reason_codes": ["budget_pressure_dormant"], "days": ["2026-11-29"], "hosts": ["mac"], "sources": ["agy"], "evidence_refs": [], "revert_refs": [], "independent_events": 1, "first_proposed_at": "2026-11-30T00:00:00+00:00"},
+                    {"id": "p2", "op": "add_alias", "canonical": "Codex", "wrong": "卡代克斯", "tier_hint": "aliased", "reason_codes": ["draft_final_diff"], "days": ["2026-11-29"], "hosts": ["mac"], "sources": ["agy"], "evidence_refs": [], "revert_refs": [], "independent_events": 2, "first_proposed_at": "2026-11-30T00:00:00+00:00"},
+                ],
+            }
+            rs.atomic_write_review_state(paths["review"], st)
+
+            # 1. Run --dry-run to get exact expected + target sha256 for BOTH personal (remove_term) & suppress (comma alias)
+            dry = rc.run_apply(
+                decisions_payload={"proposal_id": "rm-comma-1", "decisions": {"p1": "accept", "p2": "reject"}},
+                dry_run=True, now=now_dt, env=env,
+            )
+            self.assertTrue(dry["ok"])
+            dec_retry = {
+                "proposal_id": "rm-comma-1",
+                "expected_personal_sha256": dry["expected_personal_sha256"],
+                "expected_suppress_sha256": dry["expected_suppress_sha256"],
+                "target_personal_sha256": dry["target_personal_sha256"],
+                "target_suppress_sha256": dry["target_suppress_sha256"],
+                "decisions": {"p1": "accept", "p2": "reject"},
+            }
+
+            # Crash AFTER Step 1 (personal.txt remove_term) AND Step 2 (suppress.txt comma alias append), before Step 3!
+            with mock.patch.object(rs, "atomic_write_review_state", side_effect=OSError(errno.ENOSPC, "disk full")):
+                with self.assertRaises(OSError):
+                    rc.run_apply(decisions_payload=dec_retry, now=now_dt, env=env)
+            self.assertNotIn("RemoveMe", paths["personal"].read_text(encoding="utf-8"))
+            self.assertIn("卡代克斯", paths["suppress"].read_text(encoding="utf-8"))
+
+            # Retry with EXACT same dec_retry -> both target hashes match -> commits Step 3 idempotently!
+            res = rc.run_apply(decisions_payload=dec_retry, now=now_dt, env=env)
+            self.assertTrue(res["ok"])
+            self.assertFalse(res["applied_personal"])
+            self.assertFalse(res["applied_suppress"])
+            self.assertEqual(res["remaining_pending_count"], 0)
+
+            # 2. R2-3: --suppress-path directly inside <app_home> root MUST NOT self-deadlock on flock!
+            app_home_sup = paths["app_home"] / "suppress.txt"
+            st2 = rs.empty_review_state(now=now_dt)
+            st2["pending_proposal"] = {
+                "proposal_id": "lock-root-1",
+                "created_at": "2026-11-30T00:00:00+00:00",
+                "updated_at": "2026-11-30T00:00:00+00:00",
+                "next_item_seq": 2,
+                "window": {},
+                "items": [
+                    {"id": "p1", "op": "add_term", "canonical": "RootSupRej", "wrong": "", "tier_hint": "plain", "reason_codes": ["semantic_domain_term"], "days": ["2026-11-29"], "hosts": ["mac"], "sources": ["agy"], "evidence_refs": [], "revert_refs": [], "independent_events": 2, "first_proposed_at": "2026-11-30T00:00:00+00:00"},
+                ],
+            }
+            rs.atomic_write_review_state(paths["review"], st2)
+            res_root = rc.run_apply(
+                decisions_payload={"proposal_id": "lock-root-1", "decisions": {"p1": "reject"}},
+                suppress_path=app_home_sup,
+                now=now_dt,
+                env=env,
+            )
+            self.assertTrue(res_root["applied_suppress"])
+            self.assertIn("RootSupRej", app_home_sup.read_text(encoding="utf-8"))
+
+    def test_r2_4_chain_a_punctuation_cooccurrence_rejected_and_chain_b_only_user_corr(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            env, paths = _make_isolated_env(root)
+            paths["personal"].write_text("Codex\n", encoding="utf-8")
+            work_dir = root / "work_r24"
+            work_dir.mkdir(mode=0o700)
+
+            ev_idx = {
+                # Punctuation-only diff where both 错词甲 and 规范词乙 co-occur unchanged -> Chain A MUST reject!
+                "e_punct": {
+                    "event_id": "e_punct", "batch_id": "batch_001", "event_kind": "transcript",
+                    "host": "mac", "source": "transcripts", "hosts": ["mac"], "sources": ["transcripts"],
+                    "ymd": "2026-11-29", "session_id": "tr:mac:2026-11-29",
+                    "evidence_ref": "tr:mac:2026-11-29:11111111",
+                    "draft": "今天讨论 错词甲 和 规范词乙", "final": "今天讨论 错词甲 和 规范词乙。",
+                    "transcript_pairs": [{"draft": "今天讨论 错词甲 和 规范词乙", "final": "今天讨论 错词甲 和 规范词乙。", "host": "mac"}],
+                    "text": "今天讨论 错词甲 和 规范词乙。", "user_correction_signals": [], "assistant_echo_signals": [],
+                },
+                # Single-day Chain A hit whose turn happens to carry an unrelated user_correction_signal ("不对"),
+                # while submitted_user does NOT contain 误听帕 -> NOT Chain B -> MUST demote to watchlist!
+                "e_chain_a_only": {
+                    "event_id": "e_chain_a_only", "batch_id": "batch_001", "event_kind": "session_turn",
+                    "host": "mac", "source": "codex", "hosts": ["mac"], "sources": ["codex", "transcripts"],
+                    "ymd": "2026-11-29", "session_id": "codex:mac:s1", "turn_seq": 0,
+                    "evidence_ref": "codex:mac:2026-11-29:22222222",
+                    "draft": "不对，重启 误听帕 服务", "final": "不对，重启 Pulse 服务",
+                    "transcript_pairs": [{"draft": "不对，重启 误听帕 服务", "final": "不对，重启 Pulse 服务", "host": "mac"}],
+                    "submitted_user": "不对，重启 Pulse 服务", "text": "不对，重启 Pulse 服务",
+                    "user_correction_signals": ["不对"], "assistant_echo_signals": [],
+                },
+            }
+            ev_idx_p = work_dir / "events_index.json"
+            ev_idx_p.write_text(json.dumps(ev_idx, ensure_ascii=False), encoding="utf-8")
+            man_p = work_dir / "manifest.json"
+            man_p.write_text(json.dumps({
+                "schema_version": 1, "work_dir": str(work_dir), "events_index_file": str(ev_idx_p),
+                "window": {"from_ts": "2026-11-29T00:00:00+00:00", "to_ts": "2026-11-29T23:59:59+00:00"},
+                "sources_status": {"mac:transcripts": {"status": "ok"}},
+                "proposed_cursors": {"mac:transcripts": "2026-11-29T23:59:59+00:00"},
+                "seen_events_delta": {},
+                "batches": [{"batch_id": "batch_001", "touched_sources": ["mac:transcripts"]}],
+            }), encoding="utf-8")
+            cands_p = work_dir / "cands.json"
+            cands_p.write_text(json.dumps({
+                "batch_id": "batch_001",
+                "candidates": [
+                    {"op": "add_alias", "canonical": "规范词乙", "wrong": "错词甲", "reason_codes": ["draft_final_diff"], "cited_event_ids": ["e_punct"]},
+                    {"op": "add_alias", "canonical": "Pulse", "wrong": "误听帕", "reason_codes": ["user_correction", "draft_final_diff"], "cited_event_ids": ["e_chain_a_only"]},
+                ],
+            }, ensure_ascii=False), encoding="utf-8")
+
+            ver = rc.run_verify(manifest_path=man_p, candidate_paths=[cands_p], env=env)
+            self.assertEqual(ver["proposal_count"], 0)
+            self.assertEqual(ver["rejected_count"], 1)
+            self.assertEqual(ver["watchlist_update_count"], 1)
+            vdata = json.loads(Path(ver["verified_file"]).read_text(encoding="utf-8"))
+            self.assertEqual(vdata["rejected_candidates"][0]["reason"], "alias_correction_chain_not_verified")
+            self.assertNotIn("user_correction", vdata["watchlist_updates"][0]["reason_codes"])
+
+    def test_r2_5_lock_tier_hint_check_and_cross_night_watchlist_5_alias_cap(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            env, paths = _make_isolated_env(root)
+            # Codex already has 4 aliases -> only 1 more alias slot remains!
+            paths["personal"].write_text("Codex <- 别名一, 别名二, 别名三, 别名四\n", encoding="utf-8")
+            day1 = datetime.datetime(2026, 11, 29, 4, 0, tzinfo=datetime.timezone.utc)
+            day2 = datetime.datetime(2026, 11, 30, 4, 0, tzinfo=datetime.timezone.utc)
+
+            # 1. Cross-night watchlist promotion respects MAX_HOTWORD_ALIASES (5):
+            #    2 aliases reach 2 days on night 2 -> only 1 promotes into pending_proposal, 2nd stays in watchlist!
+            v1 = root / "al_n1.json"
+            v1.write_text(json.dumps({
+                "schema_version": 1, "ok": True, "projection_ok": True, "unverified_batches": [],
+                "window": {}, "verified_cursors": {}, "seen_events_delta": {}, "proposal_items": [],
+                "watchlist_updates": [
+                    {"kind": "alias", "op": "add_alias", "canonical": "Codex", "wrong": "别名五号", "reason_codes": ["draft_final_diff"], "days": ["2026-11-28"], "hosts": ["mac"], "sources": ["transcripts"], "evidence_refs": ["tr:mac:2026-11-28:11111111"], "revert_refs": []},
+                    {"kind": "alias", "op": "add_alias", "canonical": "Codex", "wrong": "别名六号", "reason_codes": ["draft_final_diff"], "days": ["2026-11-28"], "hosts": ["mac"], "sources": ["transcripts"], "evidence_refs": ["tr:mac:2026-11-28:22222222"], "revert_refs": []},
+                ],
+            }, ensure_ascii=False), encoding="utf-8")
+            rc.run_commit_dreaming(verified_path=v1, now=day1, env=env)
+
+            v2 = root / "al_n2.json"
+            v2.write_text(json.dumps({
+                "schema_version": 1, "ok": True, "projection_ok": True, "unverified_batches": [],
+                "window": {}, "verified_cursors": {}, "seen_events_delta": {}, "proposal_items": [],
+                "watchlist_updates": [
+                    {"kind": "alias", "op": "add_alias", "canonical": "Codex", "wrong": "别名五号", "reason_codes": ["draft_final_diff"], "days": ["2026-11-29"], "hosts": ["mac"], "sources": ["transcripts"], "evidence_refs": ["tr:mac:2026-11-29:33333333"], "revert_refs": []},
+                    {"kind": "alias", "op": "add_alias", "canonical": "Codex", "wrong": "别名六号", "reason_codes": ["draft_final_diff"], "days": ["2026-11-29"], "hosts": ["mac"], "sources": ["transcripts"], "evidence_refs": ["tr:mac:2026-11-29:44444444"], "revert_refs": []},
+                ],
+            }, ensure_ascii=False), encoding="utf-8")
+            res2 = rc.run_commit_dreaming(verified_path=v2, now=day2, env=env)
+            self.assertEqual(res2["pending_count"], 1)
+
+            # 2. Lock-time tier_hint upgrade (plain -> pinned) raises HotwordsConcurrentEditError
+            st_th = rs.empty_review_state(now=day2)
+            st_th["pending_proposal"] = {
+                "proposal_id": "th-1", "created_at": "2026-11-30T00:00:00+00:00", "updated_at": "2026-11-30T00:00:00+00:00",
+                "next_item_seq": 2, "window": {},
+                "items": [{"id": "p1", "op": "add_term", "canonical": "TierTerm", "wrong": "", "tier_hint": "plain", "reason_codes": ["semantic_domain_term"], "days": ["2026-11-29"], "hosts": ["mac"], "sources": ["agy"], "evidence_refs": [], "revert_refs": [], "independent_events": 2, "first_proposed_at": "2026-11-30T00:00:00+00:00"}],
+            }
+            rs.atomic_write_review_state(paths["review"], st_th)
+
+            real_load = rc._load_review_state_for_commit
+            cnt = [0]
+
+            def _upgrade_tier_in_lock(rpath, **kw):
+                cnt[0] += 1
+                s, ex = real_load(rpath, **kw)
+                if cnt[0] >= 2:
+                    mut = json.loads(json.dumps(s))
+                    mut["pending_proposal"]["items"][0]["tier_hint"] = "pinned"
+                    return mut, ex
+                return s, ex
+
+            with mock.patch.object(rc, "_load_review_state_for_commit", side_effect=_upgrade_tier_in_lock):
+                with self.assertRaises(hw.HotwordsConcurrentEditError):
+                    rc.run_apply(
+                        decisions_payload={"proposal_id": "th-1", "decisions": {"p1": "accept"}},
+                        now=day2, env=env,
+                    )
+
+    def test_r2_6_claude_project_logs_keep_repeated_utterance_across_days_and_r2_7_remote_and_cold_span(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            env, paths = _make_isolated_env(root)
+            paths["personal"].write_text("Codex\nDormantOld\n", encoding="utf-8")
+
+            # R2-6: Identical utterance on Day 1 and Day 2 in Claude projects/ MUST both be emitted,
+            # while identical mirror row in history.jsonl MUST still be deduped!
+            _write_claude_fixture(paths["claude"], "c-day1", [
+                ("user", "2026-11-28T10:00:00Z", "帮我跑一下 QuarkEngine 回归测试"),
+            ])
+            _write_claude_fixture(paths["claude"], "c-day2", [
+                ("user", "2026-11-29T10:00:00Z", "帮我跑一下 QuarkEngine 回归测试"),
+            ])
+            (paths["claude"] / "history.jsonl").write_text(
+                json.dumps({
+                    "sessionId": "c-day2",
+                    "timestamp": int(datetime.datetime(2026, 11, 29, 10, 0, 0, tzinfo=datetime.timezone.utc).timestamp() * 1000),
+                    "project": "/Users/dev/repos/demo-proj",
+                    "display": "帮我跑一下 QuarkEngine 回归测试",
+                }, ensure_ascii=False) + "\n",
+                encoding="utf-8",
+            )
+            payload = ec.collect_local(
+                host="mac", days=7, transcripts_dir=paths["transcripts"],
+                eval_runs_dir=paths["cache"] / "eval-runs", include_eval_runs=False,
+                no_agent_sessions=False, exclude_patterns=(), archive_patterns=(),
+                since_ts="2026-11-28T00:00:00Z", until_ts="2026-11-29T23:59:59Z",
+                env=env,
+            )
+            cl_evs = [e for e in payload["claude"]["review_events"] if e.get("in_window")]
+            self.assertEqual(len(cl_evs), 2)
+            self.assertEqual(sorted(e["ymd"] for e in cl_evs), ["2026-11-28", "2026-11-29"])
+
+            # R2-7a: Remote legacy payload with status="ok" but missing 'review_events' -> sources_incomplete, no cursor advance
+            rem_legacy = root / "rem_legacy.json"
+            rem_legacy.write_text(json.dumps({
+                "host": "wsl2",
+                "window": {"since_ts": "2026-10-25T00:00:00+00:00", "until_ts": "2026-11-29T23:59:59+00:00"},
+                "sources": {"codex": {"status": "ok"}, "transcripts": {"status": "absent"}, "claude": {"status": "absent"}, "agy": {"status": "absent"}},
+                "codex": {"status": "ok", "utterances": []},  # NO review_events!
+            }), encoding="utf-8")
+            prep_leg = rc.run_prepare(
+                host_label="mac",
+                merge_json_paths=[rem_legacy],
+                until_ts="2026-11-29T23:59:59+00:00",
+                work_dir=root / "w_leg",
+                env=env,
+            )
+            man_leg = json.loads(Path(prep_leg["manifest_file"]).read_text(encoding="utf-8"))
+            self.assertIn("wsl2:codex", man_leg["window"]["sources_incomplete"])
+            self.assertNotIn("wsl2:codex", man_leg["proposed_cursors"])
+
+            # R2-7b: dormant-scan flags remote short window as remote_window_too_short -> coverage_insufficient=True
+            st = rs.empty_review_state()
+            st["term_first_known"] = {"codex": "2026-08-01", "dormantold": "2026-08-01"}
+            st["cursors"] = {"mac:claude": "2026-11-29T00:00:00+00:00"}  # only 1 local source has cursor!
+            rs.atomic_write_review_state(paths["review"], st)
+
+            rem_short = root / "rem_short.json"
+            rem_short.write_text(json.dumps({
+                "host": "wsl2",
+                "window": {"since_ts": "2026-11-20T00:00:00+00:00", "until_ts": "2026-11-29T23:59:59+00:00"},
+                "sources": {"codex": {"status": "ok"}},
+                "codex": {"status": "ok", "review_events": []},
+            }), encoding="utf-8")
+            dorm = rc.run_dormant_scan(
+                days=90, min_age_days=60, host_label="mac",
+                merge_json_paths=[rem_short], today_override="2026-11-30", env=env,
+            )
+            self.assertTrue(dorm["coverage_insufficient"])
+            self.assertIn("remote_window_too_short:wsl2", dorm["coverage_gaps"])
+            self.assertEqual(dorm["dormant_candidates"][0]["suggested_action"], "insufficient_coverage_hold")
+
+            # R2-7c: reset_corrupt_cold_rescan is False when one local source only scanned 2d (recent cursor)
+            prep_partial = rc.run_prepare(
+                host_label="mac",
+                reset_corrupt=True,
+                until_ts="2026-11-29T23:59:59+00:00",
+                work_dir=root / "w_part_cold",
+                env=env,
+            )
+            man_part = json.loads(Path(prep_partial["manifest_file"]).read_text(encoding="utf-8"))
+            self.assertFalse(man_part["reset_corrupt_cold_rescan"])
 
 
 if __name__ == "__main__":

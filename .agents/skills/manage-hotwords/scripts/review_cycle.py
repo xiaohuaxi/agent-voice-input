@@ -1305,8 +1305,15 @@ def run_prepare(
 
                 err_msg = str(meta.get("error") or block_dict.get("error") or "")
                 window_gap = is_remote and status == "ok" and r_since_dt > req_since_dt
+                missing_review_events = (
+                    is_remote
+                    and status == "ok"
+                    and not isinstance(block_dict.get("review_events"), list)
+                )
                 if window_gap and not err_msg:
                     err_msg = f"remote_window_gap: covered from {rs.format_iso_utc(r_since_dt)} > required {rs.format_iso_utc(req_since_dt)}"
+                elif missing_review_events and not err_msg:
+                    err_msg = "remote_missing_review_events: remote source payload lacks 'review_events' list"
 
                 sources_status[ckey] = {
                     "host": h,
@@ -1316,7 +1323,7 @@ def run_prepare(
                     "error": err_msg,
                 }
                 if status == "ok":
-                    if window_gap:
+                    if window_gap or missing_review_events:
                         sources_incomplete.append(ckey)
                     else:
                         proposed_cursors[ckey] = eff_until_iso
@@ -1390,9 +1397,13 @@ def run_prepare(
         ec._write_private_exclusive(turn_index_path, json.dumps(turn_assistant_index, ensure_ascii=False) + "\n")
 
         local_has_error = any(ck.startswith(f"{norm_host}:") for ck in sources_incomplete)
+        all_local_sources_cold_span = bool(source_since_map) and all(
+            (until_dt - s_dt) >= datetime.timedelta(days=rs.DEFAULT_COLD_RESCAN_DAYS)
+            for s_dt in source_since_map.values()
+        )
         reset_corrupt_cold_rescan = bool(
             reset_corrupt
-            and (until_dt - local_since_dt) >= datetime.timedelta(days=rs.DEFAULT_COLD_RESCAN_DAYS)
+            and all_local_sources_cold_span
             and not local_has_error
         )
 
@@ -1506,6 +1517,35 @@ def _scan_all_revert_refs(
     return revert_refs[: rs.WATCHLIST_MAX_REVERT_REFS]
 
 
+def _pair_replaces_wrong_with_canonical(wrong: str, canonical: str, draft: str, final: str) -> bool:
+    """Return True iff ``(draft, final)`` genuinely replaced ``wrong`` with ``canonical``.
+
+    Blocks punctuation-only tweaks where ``wrong`` and ``canonical`` merely co-occur unchanged in the same sentence.
+    """
+    if not (draft and final and draft != final):
+        return False
+    if not (_verbatim_in_text(wrong, draft) and _verbatim_in_text(canonical, final)):
+        return False
+    if not _verbatim_in_text(wrong, final) and not _verbatim_in_text(canonical, draft):
+        return True
+    w_low = wrong.lower()
+    c_low = canonical.lower()
+    for w_seg, c_seg in ec.extract_alignment_diffs(draft, final):
+        w_hit = (
+            w_seg.lower() == w_low
+            or _verbatim_in_text(wrong, w_seg)
+            or (len(w_seg) >= 2 and _verbatim_in_text(w_seg, wrong))
+        )
+        c_hit = (
+            c_seg.lower() == c_low
+            or _verbatim_in_text(canonical, c_seg)
+            or (len(c_seg) >= 2 and _verbatim_in_text(c_seg, canonical))
+        )
+        if w_hit and c_hit:
+            return True
+    return False
+
+
 def _verify_alias_correction_chain(
     wrong: str,
     canonical: str,
@@ -1513,10 +1553,10 @@ def _verify_alias_correction_chain(
     all_events_by_session: Mapping[str, list[dict[str, Any]]],
     all_events_index: Mapping[str, Mapping[str, Any]],
     existing_aliases: Mapping[str, set[str]],
-) -> tuple[list[dict[str, Any]], list[str], str]:
+) -> tuple[list[dict[str, Any]], list[str], str, bool]:
     """Verify ``wrong`` and ``canonical`` appear verbatim on opposite sides of the same correction chain.
 
-    Returns ``(verified_events, revert_refs, reject_reason)``.
+    Returns ``(verified_events, revert_refs, reject_reason, chain_b_matched)``.
     """
     w_low = wrong.lower()
     c_low = canonical.lower()
@@ -1524,32 +1564,29 @@ def _verify_alias_correction_chain(
 
     verified_events: list[dict[str, Any]] = []
     only_existing_alias_hit = False
+    chain_b_matched = False
     revert_refs = _scan_all_revert_refs(canonical, wrong, all_events_index)
 
     for ev in cited_events:
         ev_matched = False
 
-        # Chain A: single transcript pair draft != final (NEVER across concatenated segments)
+        # Chain A: single transcript pair with genuine replacement of wrong -> canonical
         for pair in _iter_transcript_pairs(ev):
             draft = str(pair.get("draft") or "")
             final = str(pair.get("final") or "")
-            if (
-                draft
-                and final
-                and draft != final
-                and _verbatim_in_text(wrong, draft)
-                and _verbatim_in_text(canonical, final)
-            ):
+            if _pair_replaces_wrong_with_canonical(wrong, canonical, draft, final):
                 if w_low in existing_al_set:
                     only_existing_alias_hit = True
                 else:
                     ev_matched = True
 
         # Chain B: user self-correction within the same turn or immediately preceding turn in same session
+        # Checked independently so single-day user_correction bypass is granted ONLY on genuine Chain B hits!
         user_txt = str(ev.get("submitted_user") or ev.get("text") or "")
-        if not ev_matched and ev.get("user_correction_signals") and user_txt:
+        ev_chain_b = False
+        if ev.get("user_correction_signals") and user_txt:
             if _verbatim_in_text(wrong, user_txt) and _verbatim_in_text(canonical, user_txt):
-                ev_matched = True
+                ev_chain_b = True
             else:
                 sess_evs = all_events_by_session.get(str(ev.get("session_id") or ""), [])
                 cur_seq = int(ev.get("turn_seq") or 0)
@@ -1557,8 +1594,11 @@ def _verify_alias_correction_chain(
                 for pe in prev_evs:
                     pe_txt = str(pe.get("submitted_user") or pe.get("text") or "")
                     if _verbatim_in_text(wrong, pe_txt) and _verbatim_in_text(canonical, user_txt):
-                        ev_matched = True
+                        ev_chain_b = True
                         break
+        if ev_chain_b:
+            ev_matched = True
+            chain_b_matched = True
 
         # Chain C: user misheard form + assistant echo alignment confirming canonical
         asst_txt = str(ev.get("last_assistant_reply") or "")
@@ -1576,10 +1616,10 @@ def _verify_alias_correction_chain(
             verified_events.append(dict(ev))
 
     if verified_events:
-        return verified_events, revert_refs, ""
+        return verified_events, revert_refs, "", chain_b_matched
     if only_existing_alias_hit:
-        return [], revert_refs, "existing_alias_self_excitation"
-    return [], revert_refs, "alias_correction_chain_not_verified"
+        return [], revert_refs, "existing_alias_self_excitation", False
+    return [], revert_refs, "alias_correction_chain_not_verified", False
 
 
 def _effective_vote_stats(
@@ -1588,7 +1628,7 @@ def _effective_vote_stats(
     """Compute days/hosts/sources/sessions/evidence_refs/independent_events from verified events ONLY.
 
     Caps ``uncertain_match=True`` transcripts so they never double-count with a same-host session
-    turn on the same day or within the ``[-2m, +10m]`` window.
+    turn on the same day or within the ``[-2m, +10m]`` window (including across UTC midnight).
     """
     session_evs = [ev for ev in verified_events if ev.get("event_kind") != "transcript"]
 
@@ -1608,16 +1648,17 @@ def _effective_vote_stats(
                 s_dt, s_prec = ec.parse_utc_timestamp(sev.get("ts_iso"))
                 if s_dt is not None and str(sev.get("ts_precision") or s_prec) == "exact":
                     delta = (s_dt - ev_dt).total_seconds()
-                    if -TIER2_BEFORE_SEC <= delta <= TIER2_AFTER_SEC:
+                    if -TIER2_BEFORE_SECS <= delta <= TIER2_AFTER_SECS:
                         return True
         return False
 
     counted_evs = [ev for ev in verified_events if not _is_shadowed_uncertain_transcript(ev)]
-    days = sorted({str(ev["ymd"]) for ev in verified_events if ev.get("ymd")})
-    hosts = sorted({h for ev in verified_events for h in (ev.get("hosts") or ([ev["host"]] if ev.get("host") else []))})
-    sources = sorted({s for ev in verified_events for s in (ev.get("sources") or ([ev["source"]] if ev.get("source") else []))})
+    stats_evs = counted_evs or list(verified_events)
+    days = sorted({str(ev["ymd"]) for ev in stats_evs if ev.get("ymd")})
+    hosts = sorted({h for ev in stats_evs for h in (ev.get("hosts") or ([ev["host"]] if ev.get("host") else []))})
+    sources = sorted({s for ev in stats_evs for s in (ev.get("sources") or ([ev["source"]] if ev.get("source") else []))})
     sessions = {str(ev.get("session_id") or "") for ev in counted_evs if ev.get("session_id")}
-    ev_refs = list(dict.fromkeys(str(ev["evidence_ref"]) for ev in verified_events if ev.get("evidence_ref")))[
+    ev_refs = list(dict.fromkeys(str(ev["evidence_ref"]) for ev in stats_evs if ev.get("evidence_ref")))[
         : rs.WATCHLIST_MAX_EVIDENCE_REFS
     ]
     independent = max(len(counted_evs), len(days), 1) if verified_events else 1
@@ -1862,6 +1903,7 @@ def run_verify(
 
         verified_events: list[dict[str, Any]] = list(cited_events)
         revert_refs: list[str] = []
+        alias_chain_b_matched = False
 
         if op == "add_term":
             # Canonical MUST appear verbatim in pure user text (submitted_user or final), NOT solely assistant reply!
@@ -1881,7 +1923,7 @@ def run_verify(
             verified_events = user_hit_events
 
         elif op == "add_alias":
-            matched_events, revert_refs, chain_err = _verify_alias_correction_chain(
+            matched_events, revert_refs, chain_err, alias_chain_b_matched = _verify_alias_correction_chain(
                 wrong, canonical, cited_events, events_by_session, events_index, existing_aliases
             )
             if not matched_events:
@@ -1919,8 +1961,13 @@ def run_verify(
 
         days, hosts, sources, sessions, ev_refs, independent_events = _effective_vote_stats(verified_events)
 
-        # Deterministic signal derivation: AI cannot self-declare user_correction to bypass 2-day gate
-        has_verified_user_corr = any(bool(ev.get("user_correction_signals")) for ev in verified_events)
+        # Deterministic signal derivation: AI cannot self-declare user_correction to bypass 2-day gate.
+        # For add_alias, single-day user_correction bypass is granted ONLY for genuine Chain B hits!
+        has_verified_user_corr = (
+            alias_chain_b_matched
+            if op == "add_alias"
+            else any(bool(ev.get("user_correction_signals")) for ev in verified_events)
+        )
         if op in ("add_term", "add_alias") and "user_correction" in clean_rcodes and not has_verified_user_corr:
             clean_rcodes = [c for c in clean_rcodes if c != "user_correction"]
             if not clean_rcodes:
@@ -2110,153 +2157,73 @@ def _bytes_match_expected_sha(data: bytes | None, expected: Any, *, allow_missin
     return hashlib.sha256(data).hexdigest() == str(expected)
 
 
-def _is_idempotent_personal_half_write(
+def _item_apply_identity(item: Mapping[str, Any]) -> tuple[str, str, str, str]:
+    """Full lock-time item identity including ``tier_hint`` so concurrent plain->pinned upgrades never slip through."""
+    op, canon_low, wrong_low = rs._item_merge_key(item)
+    return (op, canon_low, wrong_low, str(item.get("tier_hint") or ""))
+
+
+def _filter_promoted_by_alias_cap(
+    promoted: Sequence[dict[str, Any]],
     *,
-    cur_p_text: str,
-    p_bom: bool,
-    p_eol: str,
-    raw_accept_items: Sequence[Mapping[str, Any]],
-    expected_sha: Any,
     personal_table: hw.HotwordsTable,
-    suppress_table: hw.SuppressTable,
     raw_aliases_by_term: Mapping[str, Sequence[str]],
-) -> bool:
-    """Return True iff ``cur_p_text`` is proven to be the exact post-apply state of ``raw_accept_items``."""
-    if not raw_accept_items:
-        return False
-    for it in raw_accept_items:
-        rec_it, skip_reason = rs.reconcile_proposal_item(
+    existing_pending: Mapping[str, Any] | None,
+    incoming_proposals: Sequence[Mapping[str, Any]],
+    suppress_table: hw.SuppressTable | None,
+) -> list[dict[str, Any]]:
+    """Enforce ``hw.MAX_HOTWORD_ALIASES`` (5) per canonical term when promoting watchlist aliases cross-night."""
+    _, alias_map, _ = rs._personal_alias_map(personal_table, raw_aliases_by_term)
+    aliases_by_canon: dict[str, set[str]] = {k: set(v) for k, v in alias_map.items()}
+
+    def _record_alias_item(it: Mapping[str, Any]) -> None:
+        if str(it.get("op") or "") != "add_alias":
+            return
+        c_low = str(it.get("canonical") or "").strip().lower()
+        w_low = str(it.get("wrong") or "").strip().lower()
+        if c_low and w_low:
+            aliases_by_canon.setdefault(c_low, set()).add(w_low)
+
+    if existing_pending and isinstance(existing_pending.get("items"), list):
+        for raw_it in existing_pending["items"]:
+            rec_it, _ = rs.reconcile_proposal_item(
+                raw_it, personal_table, suppress_table, raw_aliases_by_term=raw_aliases_by_term
+            )
+            if rec_it is not None:
+                _record_alias_item(rec_it)
+    for it in incoming_proposals:
+        rec_it, _ = rs.reconcile_proposal_item(
             it, personal_table, suppress_table, raw_aliases_by_term=raw_aliases_by_term
         )
         if rec_it is not None:
-            if it.get("op") != "reposition":
-                return False
-        elif skip_reason not in ("already_in_personal", "already_removed", "already_pinned", "already_unpinned"):
-            return False
-    if apply_ops_to_personal_text(cur_p_text, raw_accept_items, has_bom=p_bom, eol=p_eol) != cur_p_text:
-        return False
+            _record_alias_item(rec_it)
 
-    # Prove exact pre-crash bytes via bounded inverse-op reconstruction (blocks concurrent external edits!)
-    candidates: list[str] = [cur_p_text]
-    for it in reversed(raw_accept_items):
-        op = str(it.get("op") or "")
-        canon = str(it.get("canonical") or "")
-        wrong = str(it.get("wrong") or "")
-        if op == "add_term":
-            inv_options = [[{"op": "remove_term", "canonical": canon}]]
-        elif op == "add_alias":
-            inv_options = [
-                [{"op": "remove_alias", "canonical": canon, "wrong": wrong}],
-                [{"op": "remove_term", "canonical": canon}],
-            ]
-        elif op == "pin":
-            inv_options = [[{"op": "unpin", "canonical": canon}]]
-        elif op == "unpin":
-            inv_options = [[{"op": "pin", "canonical": canon}]]
-        else:
-            return False
-        next_cands: list[str] = []
-        for ctext in candidates:
-            for inv_ops in inv_options:
-                rev = apply_ops_to_personal_text(ctext, inv_ops, has_bom=p_bom, eol=p_eol)
-                if rev not in next_cands:
-                    next_cands.append(rev)
-                if len(next_cands) > 16:
-                    return False
-        candidates = next_cands
-
-    for rev_text in candidates:
-        rev_bytes = rev_text.encode("utf-8") if rev_text else None
-        if not _bytes_match_expected_sha(rev_bytes, expected_sha, allow_missing_as_empty=True):
+    # Sort deterministically so strongest watchlist aliases take available slots first
+    ordered = sorted(
+        promoted,
+        key=lambda x: (
+            len(x.get("days") or ()),
+            len(x.get("evidence_refs") or ()),
+            str(x.get("canonical") or "").lower(),
+            str(x.get("wrong") or "").lower(),
+        ),
+        reverse=True,
+    )
+    kept: list[dict[str, Any]] = []
+    for it in ordered:
+        if str(it.get("op") or "") != "add_alias":
+            kept.append(it)
             continue
-        if apply_ops_to_personal_text(rev_text, raw_accept_items, has_bom=p_bom, eol=p_eol) == cur_p_text:
-            return True
-    return False
-
-
-def _remove_suppress_entries_from_text(
-    text: str,
-    items: Sequence[Mapping[str, Any]],
-    *,
-    has_bom: bool,
-    eol: str,
-    drop_empty_alias_line: bool,
-) -> str:
-    """Inverse helper for ``apply_rejects_to_suppress_text`` during half-write verification."""
-    body = text[1:] if (has_bom and text.startswith("\ufeff")) else text
-    lines = hw._split_physical_lines(body, keepends=True) if body else []
-    whole_rm = {
-        str(it.get("canonical") or "").strip().lower()
-        for it in items
-        if it.get("op") == "add_term"
-    }
-    alias_rm: dict[str, set[str]] = {}
-    for it in items:
-        if it.get("op") == "add_alias":
-            c_low = str(it.get("canonical") or "").strip().lower()
-            w_low = str(it.get("wrong") or "").strip().lower()
-            if c_low and w_low:
-                alias_rm.setdefault(c_low, set()).add(w_low)
-
-    out_lines: list[str] = []
-    for raw_ln in lines:
-        line_no_eol = raw_ln.rstrip("\r\n")
-        line_eol = raw_ln[len(line_no_eol) :] or eol
-        stripped = line_no_eol.strip()
-        if not stripped or stripped.startswith("#"):
-            out_lines.append(raw_ln)
-            continue
-        m_comm = hw._INLINE_COMMENT_RE.search(line_no_eol)
-        code_part = line_no_eol[: m_comm.start()] if m_comm else line_no_eol
-        comment_part = line_no_eol[m_comm.start() :] if m_comm else ""
-        if "<-" in code_part:
-            left, right = code_part.split("<-", 1)
-            term = left.strip()
-            t_low = term.lower()
-            if t_low in alias_rm:
-                rem_al = [a.strip() for a in right.split("|") if a.strip() and a.strip().lower() not in alias_rm[t_low]]
-                if rem_al:
-                    out_lines.append(f"{term} <- {' | '.join(rem_al)}{comment_part}{line_eol}")
-                elif not drop_empty_alias_line:
-                    out_lines.append(f"{term}{comment_part}{line_eol}")
-                continue
-        else:
-            term = code_part.strip()
-            if term.lower() in whole_rm:
-                continue
-        out_lines.append(raw_ln)
-    joined = "".join(out_lines)
-    if not joined:
-        return ""
-    return ("\ufeff" if has_bom else "") + joined
-
-
-def _is_idempotent_suppress_half_write(
-    *,
-    cur_s_text: str,
-    cur_s_bytes: bytes | None,
-    s_bom: bool,
-    s_eol: str,
-    reject_items: Sequence[Mapping[str, Any]],
-    expected_sha: Any,
-) -> bool:
-    """Return True iff ``cur_s_bytes`` is proven to be the exact post-reject state of ``reject_items``."""
-    sup_items = [it for it in reject_items if it.get("op") in ("add_term", "add_alias")]
-    if not sup_items or cur_s_bytes is None:
-        return False
-    if apply_rejects_to_suppress_text(cur_s_text, sup_items, has_bom=s_bom, eol=s_eol) != cur_s_text:
-        return False
-    for drop_empty in (True, False):
-        rev_s = _remove_suppress_entries_from_text(
-            cur_s_text, sup_items, has_bom=s_bom, eol=s_eol, drop_empty_alias_line=drop_empty
-        )
-        rev_bytes = rev_s.encode("utf-8") if rev_s else None
-        if not _bytes_match_expected_sha(rev_bytes, expected_sha, allow_missing_as_empty=False):
-            if rev_s != "" or not _bytes_match_expected_sha(b"", expected_sha, allow_missing_as_empty=False):
-                continue
-        if apply_rejects_to_suppress_text(rev_s, sup_items, has_bom=s_bom, eol=s_eol) == cur_s_text:
-            return True
-    return False
+        c_low = str(it.get("canonical") or "").strip().lower()
+        w_low = str(it.get("wrong") or "").strip().lower()
+        cur_set = aliases_by_canon.setdefault(c_low, set())
+        if w_low in cur_set:
+            kept.append(it)
+        elif len(cur_set) < hw.MAX_HOTWORD_ALIASES:
+            cur_set.add(w_low)
+            kept.append(it)
+        # Else: leave in watchlist without exceeding 5 aliases per canonical term
+    return kept
 
 
 # ---------------------------------------------------------------------------
@@ -2312,12 +2279,21 @@ def run_commit_dreaming(
             personal_table.terms,
             today_ymd=today_ymd,
         )
-        # 4. Merge watchlist updates & evaluate cross-night promotion (blocking any historical revert_refs)
+        # 4. Merge watchlist updates & evaluate cross-night promotion (respecting revert_refs & 5-alias cap)
         watchlist = {k: dict(v) for k, v in (state.get("watchlist") or {}).items()}
         for wu in vdata.get("watchlist_updates") or []:
             rs.upsert_watchlist_from_record(watchlist, wu, today_ymd=today_ymd)
-        promoted_from_wl = rs.promote_eligible_watchlist_entries(watchlist, today_ymd=today_ymd)
-        combined_proposals = [*(vdata.get("proposal_items") or ()), *promoted_from_wl]
+        incoming_proposals = list(vdata.get("proposal_items") or ())
+        raw_promoted = rs.promote_eligible_watchlist_entries(watchlist, today_ymd=today_ymd)
+        promoted_from_wl = _filter_promoted_by_alias_cap(
+            raw_promoted,
+            personal_table=personal_table,
+            raw_aliases_by_term=raw_aliases_by_term,
+            existing_pending=state.get("pending_proposal"),
+            incoming_proposals=incoming_proposals,
+            suppress_table=suppress_table,
+        )
+        combined_proposals = [*incoming_proposals, *promoted_from_wl]
 
         # 5. Merge pending_proposal (preserves proposal_id, side-by-side conflicts, cap 40 -> overflow to watchlist)
         new_pending, watchlist = rs.merge_pending_proposals(
@@ -2605,39 +2581,6 @@ def run_apply(
         p_path, s_path, env=eff_env
     )
 
-    # Pre-check expected hashes (distinguishing omitted vs explicit None/"" nonexistent; allowing exact half-write retry)
-    if "expected_personal_sha256" in raw_meta:
-        exp_p_sha = raw_meta["expected_personal_sha256"]
-        if not _bytes_match_expected_sha(old_p_bytes, exp_p_sha, allow_missing_as_empty=True):
-            if not _is_idempotent_personal_half_write(
-                cur_p_text=old_p_text,
-                p_bom=p_bom,
-                p_eol=p_eol,
-                raw_accept_items=raw_accept_items,
-                expected_sha=exp_p_sha,
-                personal_table=personal_table,
-                suppress_table=suppress_table,
-                raw_aliases_by_term=raw_aliases_by_term,
-            ):
-                raise hw.HotwordsConcurrentEditError(
-                    "personal.txt changed on disk before apply; re-run show-pending"
-                )
-
-    if "expected_suppress_sha256" in raw_meta:
-        exp_s_sha = raw_meta["expected_suppress_sha256"]
-        if not _bytes_match_expected_sha(old_s_bytes, exp_s_sha, allow_missing_as_empty=False):
-            if not _is_idempotent_suppress_half_write(
-                cur_s_text=old_s_text,
-                cur_s_bytes=old_s_bytes,
-                s_bom=s_bom,
-                s_eol=s_eol,
-                reject_items=reject_items,
-                expected_sha=exp_s_sha,
-            ):
-                raise hw.HotwordsConcurrentEditError(
-                    "suppress.txt changed on disk before apply; re-run show-pending"
-                )
-
     accept_items: list[dict[str, Any]] = []
     skipped_already_applied: list[str] = []
     for it in raw_accept_items:
@@ -2663,6 +2606,47 @@ def run_apply(
     new_p_text = apply_ops_to_personal_text(old_p_text, accept_items, has_bom=p_bom, eol=p_eol)
     new_s_text = apply_rejects_to_suppress_text(old_s_text, reject_items, has_bom=s_bom, eol=s_eol)
 
+    cur_p_sha = hashlib.sha256(old_p_bytes or b"").hexdigest()
+    cur_s_sha = hashlib.sha256(old_s_bytes).hexdigest() if old_s_bytes is not None else None
+    target_p_bytes = new_p_text.encode("utf-8") if (new_p_text or old_p_bytes is not None) else None
+    target_s_bytes = new_s_text.encode("utf-8") if (new_s_text or old_s_bytes is not None) else None
+    target_p_sha = hashlib.sha256(target_p_bytes or b"").hexdigest()
+    target_s_sha = hashlib.sha256(target_s_bytes).hexdigest() if target_s_bytes is not None else None
+
+    # Pre-check CAS hashes: accept exact expected_*_sha256 (pre-write) OR exact target_*_sha256 (idempotent half-write retry)
+    if "expected_personal_sha256" in raw_meta:
+        exp_p_sha = raw_meta["expected_personal_sha256"]
+        if not _bytes_match_expected_sha(old_p_bytes, exp_p_sha, allow_missing_as_empty=True):
+            is_exact_half_write = (
+                bool(raw_accept_items)
+                and "target_personal_sha256" in raw_meta
+                and _bytes_match_expected_sha(
+                    old_p_bytes, raw_meta["target_personal_sha256"], allow_missing_as_empty=True
+                )
+                and new_p_text == old_p_text
+            )
+            if not is_exact_half_write:
+                raise hw.HotwordsConcurrentEditError(
+                    "personal.txt changed on disk before apply; re-run show-pending"
+                )
+
+    if "expected_suppress_sha256" in raw_meta:
+        exp_s_sha = raw_meta["expected_suppress_sha256"]
+        if not _bytes_match_expected_sha(old_s_bytes, exp_s_sha, allow_missing_as_empty=False):
+            has_sup_writes = any(it.get("op") in ("add_term", "add_alias") for it in reject_items)
+            is_exact_half_write = (
+                has_sup_writes
+                and "target_suppress_sha256" in raw_meta
+                and _bytes_match_expected_sha(
+                    old_s_bytes, raw_meta["target_suppress_sha256"], allow_missing_as_empty=False
+                )
+                and new_s_text == old_s_text
+            )
+            if not is_exact_half_write:
+                raise hw.HotwordsConcurrentEditError(
+                    "suppress.txt changed on disk before apply; re-run show-pending"
+                )
+
     # Recompute exact 6-provider projection diff on the ACTUAL selected subset before acquiring lock
     subset_sup_text = new_s_text if (old_s_bytes is not None or new_s_text) else None
     val_res = _validate_candidate_texts(
@@ -2680,6 +2664,10 @@ def run_apply(
             "applied_suppress": False,
             "personal_would_change": new_p_text != old_p_text,
             "suppress_would_change": new_s_text != old_s_text,
+            "expected_personal_sha256": cur_p_sha,
+            "expected_suppress_sha256": cur_s_sha,
+            "target_personal_sha256": target_p_sha,
+            "target_suppress_sha256": target_s_sha,
             "accepted_count": len(accept_items),
             "rejected_count": len(reject_items),
             "deferred_count": len(defer_items),
@@ -2719,7 +2707,7 @@ def run_apply(
                 f"suppress.txt ({s_path}) changed on disk before commit; re-read and retry"
             )
 
-        # Re-read latest review state inside lock and verify proposal_id & decided item identities
+        # Re-read latest review state inside lock and verify proposal_id & full decided item identities (incl. tier_hint)
         latest_state, _ = _load_review_state_for_commit(
             review_path,
             reset_corrupt=reset_corrupt,
@@ -2741,7 +2729,7 @@ def run_apply(
                 if isinstance(it, dict)
             }
             for item_id in decided_ids:
-                if item_id not in latest_by_id or rs._item_merge_key(latest_by_id[item_id]) != rs._item_merge_key(items_by_id[item_id]):
+                if item_id not in latest_by_id or _item_apply_identity(latest_by_id[item_id]) != _item_apply_identity(items_by_id[item_id]):
                     raise hw.HotwordsConcurrentEditError(
                         f"pending_proposal item {item_id!r} changed concurrently before commit; re-run show-pending"
                     )
@@ -2760,15 +2748,15 @@ def run_apply(
                 already_locked=True,
             )
 
-        # 2. suppress.txt (only pass already_locked=True when suppress.txt lives in the locked hotwords dir!)
+        # 2. suppress.txt (skip re-locking when suppress.txt lives in either already-locked dir: hotwords/ or app_home)
         if new_s_text != old_s_text:
-            same_hw_dir = _same_dir_inode(p_path.parent, s_path.parent)
+            same_locked_dir = _same_dir_inode(p_path.parent, s_path.parent) or _same_dir_inode(app_home, s_path.parent)
             wrote_suppress = replace_hotwords_file_if_unchanged(
                 s_path,
                 old_s_bytes,
                 new_s_text,
                 env=eff_env,
-                already_locked=same_hw_dir,
+                already_locked=same_locked_dir,
             )
 
         # 3. hotwords-review.json
@@ -2870,6 +2858,10 @@ def run_apply(
         "cancelled": False,
         "applied_personal": wrote_personal,
         "applied_suppress": wrote_suppress,
+        "expected_personal_sha256": cur_p_sha,
+        "expected_suppress_sha256": cur_s_sha,
+        "target_personal_sha256": target_p_sha,
+        "target_suppress_sha256": target_s_sha,
         "accepted_count": len(accept_items),
         "rejected_count": len(reject_items),
         "deferred_count": len(defer_items),
@@ -2971,16 +2963,27 @@ def run_dormant_scan(
 
     hosts_data: list[dict[str, Any]] = [local_payload]
     seen_hosts = {norm_host}
+    remote_hosts: set[str] = set()
+    coverage_gaps: list[str] = []
     for mp in merge_json_paths:
         raw_r = _load_json_non_symlink(Path(mp))
         if isinstance(raw_r, dict):
             rh = rs.normalize_host_label(str(raw_r.get("host") or ""))
             if rh and rh not in seen_hosts:
                 seen_hosts.add(rh)
+                remote_hosts.add(rh)
+                r_win = raw_r.get("window")
+                r_since_raw = (
+                    (r_win.get("since_ts") or r_win.get("from_ts") or r_win.get("start_ymd"))
+                    if isinstance(r_win, dict)
+                    else None
+                )
+                r_since_dt, _ = ec.parse_utc_timestamp(r_since_raw, is_end=False)
+                if r_since_dt is None or r_since_dt > since_dt + datetime.timedelta(days=1):
+                    coverage_gaps.append(f"remote_window_too_short:{rh}")
                 hosts_data.append({**raw_r, "host": rh})
 
     # Assess source coverage completeness
-    coverage_gaps: list[str] = []
     ok_sources_count = 0
     for exp_h in expected_hosts:
         nh = rs.normalize_host_label(exp_h)
@@ -2988,10 +2991,15 @@ def run_dormant_scan(
             coverage_gaps.append(f"missing_host:{nh}")
     for hd in hosts_data:
         h = rs.normalize_host_label(str(hd.get("host") or "local"))
+        is_rem = h in remote_hosts
         for src_name, meta in (hd.get("sources") or {}).items():
             st = (meta or {}).get("status")
             if st == "ok":
-                ok_sources_count += 1
+                blk = hd.get(src_name)
+                if is_rem and not (isinstance(blk, dict) and isinstance(blk.get("review_events"), list)):
+                    coverage_gaps.append(f"remote_missing_review_events:{h}:{src_name}")
+                else:
+                    ok_sources_count += 1
             elif st == "error":
                 coverage_gaps.append(f"source_error:{h}:{src_name}")
     if ok_sources_count == 0:
