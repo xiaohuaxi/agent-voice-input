@@ -3678,12 +3678,20 @@ def discover_cli_prior_sessions_with_status(
             if len(parsed) >= 2 or grace_reads_used >= grace_max:
                 continue
             if grace_reads_used == grace_max - 1 and cli in grace_clis_tried:
-                has_other_grace_cli = any(
-                    not isinstance(nxt.get("_cached_slim"), Mapping)
-                    and str(nxt.get("cli") or "")
-                    and str(nxt.get("cli") or "") not in grace_clis_tried
-                    for nxt in deep_window[idx + 1 :]
-                )
+                has_other_grace_cli = False
+                for nxt in deep_window[idx + 1 :]:
+                    nxt_cli = str(nxt.get("cli") or "")
+                    nxt_path = str(nxt.get("jsonl_path") or "")
+                    if (
+                        not isinstance(nxt.get("_cached_slim"), Mapping)
+                        and nxt_cli
+                        and nxt_path
+                        and nxt_cli not in grace_clis_tried
+                    ):
+                        nxt_fp = _stat_file_fingerprint(nxt_path)
+                        if nxt_fp is not None and nxt_fp[0] <= grace_max_file_bytes:
+                            has_other_grace_cli = True
+                            break
                 if has_other_grace_cli:
                     continue
             in_grace = True

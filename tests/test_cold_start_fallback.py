@@ -7312,6 +7312,93 @@ class TestR6ColdReviewFixes(unittest.TestCase):
             assert chosen2 is not None
             self.assertEqual(chosen2["session_id"], old_sid)
 
+    def test_r7_01_final_grace_lookahead_skips_oversized_or_unreadable_other_source(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td) / "home"
+            repo = Path(td) / "proj"
+            repo.mkdir(parents=True)
+            now = time.time()
+
+            # Order (mtime desc):
+            # 1) cl_burn: slow short Claude burning past deadline
+            # 2) cl_short_grace1: short Claude taking grace slot #1 (grace_clis_tried={"claude"})
+            # 3) cl_healthy: healthy Claude facing grace slot #2
+            # 4) agy_oversized: untried AGY behind cl_healthy whose file exceeds 16 MiB (> grace_max_file_bytes)
+            # Final grace lookahead MUST NOT yield cl_healthy to agy_oversized!
+            cl_burn = "11111111-0000-4111-8111-111111111111"
+            cl_short = "22222222-0000-4222-8222-222222222222"
+            cl_healthy = "33333333-0000-4333-8333-333333333333"
+            agy_huge = "99999999-0000-4999-8999-999999999999"
+
+            _write_claude_jsonl(home, str(repo), cl_burn, [("user", "burn"), ("assistant", "ok")], mtime=now - 5)
+            _write_claude_jsonl(home, str(repo), cl_short, [("user", "short"), ("assistant", "ok")], mtime=now - 10)
+            _write_claude_jsonl(
+                home,
+                str(repo),
+                cl_healthy,
+                _make_rich_turns("HealthyClaudeKeptOverOversizedAgy", pairs=2, pad_chars=650),
+                mtime=now - 15,
+            )
+            agy_huge_path = _write_agy_jsonl(
+                home,
+                str(repo),
+                agy_huge,
+                _make_rich_turns("OversizedAgyTail", pairs=2, pad_chars=650),
+                mtime=now - 20,
+            )
+
+            clock = {"t": 0.0}
+            orig_clean = rp_mod._clean_jsonl_file
+            orig_agy_meta = rp_mod._discover_agy_prior_meta
+            orig_fp = rp_mod._stat_file_fingerprint
+            huge_real = os.path.realpath(str(agy_huge_path))
+
+            def _timed_agy_meta(*args: Any, **kwargs: Any) -> Any:
+                res = orig_agy_meta(*args, **kwargs)
+                clock["t"] = 0.10
+                return res
+
+            def _timed_clean(cli: str, jpath: str, *args: Any, **kwargs: Any) -> Any:
+                res = orig_clean(cli, jpath, *args, **kwargs)
+                if cl_burn in jpath:
+                    clock["t"] += 0.11
+                else:
+                    clock["t"] += 0.005
+                return res
+
+            def _fp_with_huge_agy(path: Any) -> tuple[int, int, float] | None:
+                fp = orig_fp(path)
+                if fp is not None and os.path.realpath(str(path)) == huge_real:
+                    return (20 * 1024 * 1024, fp[1], fp[2])
+                return fp
+
+            with patch.object(rp_mod.time, "monotonic", side_effect=lambda: clock["t"]), patch.object(
+                rp_mod, "_discover_agy_prior_meta", side_effect=_timed_agy_meta
+            ), patch.object(rp_mod, "_clean_jsonl_file", side_effect=_timed_clean), patch.object(
+                rp_mod, "_stat_file_fingerprint", side_effect=_fp_with_huge_agy
+            ):
+                res = rp_mod.discover_cli_prior_sessions_with_status(
+                    str(repo), home=home, max_scan_sec=0.20
+                )
+            self.assertEqual([c["session_id"] for c in res.candidates], [cl_healthy])
+
+            # Also verify unreadable/missing stat (fp=None) on the untried source does NOT block cl_healthy!
+            def _fp_with_missing_agy(path: Any) -> tuple[int, int, float] | None:
+                if os.path.realpath(str(path)) == huge_real:
+                    return None
+                return orig_fp(path)
+
+            clock["t"] = 0.0
+            with patch.object(rp_mod.time, "monotonic", side_effect=lambda: clock["t"]), patch.object(
+                rp_mod, "_discover_agy_prior_meta", side_effect=_timed_agy_meta
+            ), patch.object(rp_mod, "_clean_jsonl_file", side_effect=_timed_clean), patch.object(
+                rp_mod, "_stat_file_fingerprint", side_effect=_fp_with_missing_agy
+            ):
+                res2 = rp_mod.discover_cli_prior_sessions_with_status(
+                    str(repo), home=home, max_scan_sec=0.20
+                )
+            self.assertEqual([c["session_id"] for c in res2.candidates], [cl_healthy])
+
 
 if __name__ == "__main__":
     unittest.main()
