@@ -1279,7 +1279,7 @@ def default_env_file_candidates(
 def _normalize_sig_path(path: Path) -> str:
     try:
         return str(path.resolve())
-    except OSError:
+    except (OSError, RuntimeError):
         return ""
 
 

@@ -144,7 +144,7 @@ agent-voice-input key-test                                    # 测试按键扫�
 - **随终端自启** *（请先手动跑通 `doctor --ping && start` 再配置；macOS 切勿用 `launchd`）*：在 `~/.zshrc` 或 `~/.bashrc` 加入仅限独立主终端（排除 SSH、`$TMUX` 与 IDE 内置终端）的非阻塞后台自启：
   ```bash
   if [ -z "${SSH_CONNECTION:-}${TMUX:-}${ZED_TERM:-}" ] && [ "${TERMINAL_EMULATOR:-}" != "JetBrains-JediTerm" ]; then
-    case "${TERM_PROGRAM:-}" in vscode|cursor|Cursor|windsurf|Windsurf|trae|Trae|antigravity|Antigravity|kiro|Kiro) ;; *) command -v agent-voice-input >/dev/null 2>&1 && (agent-voice-input start >/dev/null 2>&1 &) ;; esac
+    case "${TERM_PROGRAM:-}" in vscode|cursor|Cursor|windsurf|Windsurf|zed|Zed|trae|Trae|antigravity|Antigravity|kiro|Kiro) ;; *) command -v agent-voice-input >/dev/null 2>&1 && (agent-voice-input start >/dev/null 2>&1 &) ;; esac
   fi
   ```
 

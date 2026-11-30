@@ -183,7 +183,11 @@ if [ -f "$AVI_HOME/config.toml" ]; then
 else
   printf '\nNext steps:\n'
   printf '  1. %s init\n' "$RUN"
-  printf '  2. Edit ~/.agent-voice-input/.env: uncomment (remove leading #) and add 1 ASR API key\n'
+  if [ -n "${AGENT_VOICE_INPUT_HOME:-}" ]; then
+    printf '  2. Edit %s/.env: uncomment (remove leading #) and add 1 ASR API key\n' "$AVI_HOME"
+  else
+    printf '  2. Edit ~/.agent-voice-input/.env: uncomment (remove leading #) and add 1 ASR API key\n'
+  fi
   if [ "$OS" = "Darwin" ]; then
     printf '  3. In a local GUI terminal (not SSH): %s doctor --ping && %s start\n' "$RUN" "$RUN"
     [ "$MISSING" -eq 0 ] || printf '  (Install the missing host dependency above before running doctor/start.)\n'

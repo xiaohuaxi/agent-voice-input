@@ -114,8 +114,8 @@ TAP_MODE_HINT_COPY: tuple[str, str] = (
     '○ Tap to start/stop (set trigger_mode="ptt" to hold)',
 )
 TOO_SHORT_HUD_COPY: tuple[str, str] = (
-    "○ 录音太短，请说完再短按",
-    "○ Too short — speak before tapping",
+    "○ 录音太短，请说完再结束",
+    "○ Too short — speak a bit longer",
 )
 
 HUD_STATE_DURATIONS_MS: dict[str, int] = {

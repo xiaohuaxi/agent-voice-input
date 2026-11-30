@@ -127,7 +127,7 @@ agent-voice-input key-test                                    # Inspect raw key 
 - **Terminal auto-start** *(verify manual `doctor --ping && start` first; never use macOS `launchd`)*: Add this non-blocking snippet to `~/.zshrc` or `~/.bashrc` (scoped to standalone primary terminals—excludes SSH, `$TMUX`, and IDE integrated terminals):
   ```bash
   if [ -z "${SSH_CONNECTION:-}${TMUX:-}${ZED_TERM:-}" ] && [ "${TERMINAL_EMULATOR:-}" != "JetBrains-JediTerm" ]; then
-    case "${TERM_PROGRAM:-}" in vscode|cursor|Cursor|windsurf|Windsurf|trae|Trae|antigravity|Antigravity|kiro|Kiro) ;; *) command -v agent-voice-input >/dev/null 2>&1 && (agent-voice-input start >/dev/null 2>&1 &) ;; esac
+    case "${TERM_PROGRAM:-}" in vscode|cursor|Cursor|windsurf|Windsurf|zed|Zed|trae|Trae|antigravity|Antigravity|kiro|Kiro) ;; *) command -v agent-voice-input >/dev/null 2>&1 && (agent-voice-input start >/dev/null 2>&1 &) ;; esac
   fi
   ```
 

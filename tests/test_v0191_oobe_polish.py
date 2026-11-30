@@ -601,8 +601,8 @@ class TestA4HotkeyPreflightAndAuthDrift(unittest.TestCase):
 
 class TestA5TooShortDistinction(unittest.TestCase):
     def test_too_short_emits_distinct_hud_and_once_message_without_stashing(self) -> None:
-        self.assertIn("录音太短", hud_mod.format_too_short_hud_text("zh"))
-        self.assertIn("Too short", hud_mod.format_too_short_hud_text("en"))
+        self.assertIn("录音太短，请说完再结束", hud_mod.format_too_short_hud_text("zh"))
+        self.assertIn("Too short — speak a bit longer", hud_mod.format_too_short_hud_text("en"))
         self.assertEqual(
             dp_mod.classify_skipped_commit_hud("too_short", recorder_lost=False, saved_audio=""),
             ("too_short", "empty", 0, "error"),
@@ -939,7 +939,292 @@ class TestA7InstallShAndA8PingAndDocs(unittest.TestCase):
             txt = (_REPO_ROOT / fname).read_text(encoding="utf-8")
             self.assertIn("LOCALAPPDATA", txt, fname)
             self.assertIn("TMUX", txt, fname)
+            self.assertIn("zed|Zed|trae|Trae|antigravity|Antigravity|kiro|Kiro", txt, fname)
             self.assertIn("agent-voice-input start >/dev/null 2>&1 &", txt, fname)
+
+
+class TestColdReviewFixes(unittest.TestCase):
+    def test_p1_1_loopback_openai_compatible_asr_not_blocked_by_hotkey_preflight(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            rt = Path(td) / "rt"
+            rt.mkdir(mode=0o700)
+            env = {
+                "HOME": td,
+                "AGENT_VOICE_INPUT_RUNTIME_DIR": str(rt),
+                "OPENAI_API_KEY": "\u201csk-irrelevant-corrupted-key",
+            }
+            cfg = Config(
+                asr=AsrConfig(
+                    provider="openai-compatible",
+                    base_url="http://127.0.0.1:8000/v1",
+                ),
+                hotkey=HotkeyConfig(debounce_ms=0),
+                refiner=RefinerConfig(provider="off"),
+            )
+            tracker = SessionTracker(home_dir=Path(td) / "empty", runtime_dir=rt, env=env)
+            plat = _RecordingFakePlatform(lang="en")
+            d = VoiceInputDaemon(cfg, env=env, runtime_dir=rt, platform=plat, tracker=tracker)
+            try:
+                self.assertTrue(d._asr_key_ready)
+                self.assertTrue(d.active_pipeline["asr"]["ready"])
+                res = d.handle_trigger("toggle", from_hotkey=True)
+                self.assertTrue(res["ok"])
+                self.assertEqual(plat.start_count, 1)
+                d.handle_cancel()
+            finally:
+                d.close()
+
+    def test_p1_2_corrupted_asr_key_marks_daemon_and_active_pipeline_unready(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            rt = Path(td) / "rt"
+            rt.mkdir(mode=0o700)
+            env = {
+                "HOME": td,
+                "AGENT_VOICE_INPUT_RUNTIME_DIR": str(rt),
+                "DASHSCOPE_API_KEY": "\u201csk-corrupted-key",
+            }
+            cfg = Config(
+                asr=AsrConfig(provider="dashscope"),
+                hotkey=HotkeyConfig(debounce_ms=0),
+                refiner=RefinerConfig(provider="off"),
+                ui=UiConfig(language="en"),
+            )
+            tracker = SessionTracker(home_dir=Path(td) / "empty", runtime_dir=rt, env=env)
+            plat = _RecordingFakePlatform(lang="en")
+            d = VoiceInputDaemon(cfg, env=env, runtime_dir=rt, platform=plat, tracker=tracker)
+            try:
+                self.assertFalse(d._asr_key_ready)
+                self.assertFalse(d.active_pipeline["asr"]["ready"])
+                res = d.handle_trigger("toggle", from_hotkey=True)
+                self.assertFalse(res["ok"])
+                self.assertEqual(res["ignored"], "missing_asr_key")
+                self.assertEqual(plat.start_count, 0)
+            finally:
+                d.close()
+
+    def test_p2_3_symlink_loop_safe_and_stage1_only_drift_hud(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            a = Path(td) / "a"
+            b = Path(td) / "b"
+            a.symlink_to(b)
+            b.symlink_to(a)
+            # Circular symlink must never raise OSError/RuntimeError on any Python version
+            self.assertEqual(compute_config_signature(a, {"HOME": td}), "")
+            with mock.patch.object(Path, "resolve", side_effect=RuntimeError("Symlink loop")):
+                self.assertEqual(cfg_mod._normalize_sig_path(a), "")
+
+            rt = Path(td) / "rt"
+            rt.mkdir(mode=0o700)
+            app_home = Path(td) / "home"
+            app_home.mkdir()
+            env_file = app_home / ".env"
+            env_file.write_text('DASHSCOPE_API_KEY="sk-unit-p23-1"\n', encoding="utf-8")
+            env = {
+                "HOME": td,
+                "AGENT_VOICE_INPUT_HOME": str(app_home),
+                "AGENT_VOICE_INPUT_RUNTIME_DIR": str(rt),
+                "DASHSCOPE_API_KEY": "sk-unit-p23-1",
+            }
+            tracker = SessionTracker(home_dir=Path(td) / "empty", runtime_dir=rt, env=env)
+
+            from agent_voice_input.refiner import BaseRefiner
+
+            class _Crashing401Refiner(BaseRefiner):
+                provider_name = "deepseek"
+
+                def refine(self, asr_input: object, **kwargs: object) -> object:
+                    _ = asr_input, kwargs
+                    raise RuntimeError("refiner HTTP 401 unauthorized")
+
+            plat = _RecordingFakePlatform(lang="en")
+            d = VoiceInputDaemon(
+                Config(
+                    asr=AsrConfig(provider="dashscope"),
+                    hotkey=HotkeyConfig(debounce_ms=0),
+                    refiner=RefinerConfig(provider="deepseek"),
+                    ui=UiConfig(language="en"),
+                ),
+                env=env,
+                runtime_dir=rt,
+                platform=plat,
+                asr_provider=_StaticAsr(text="hello world"),
+                refiner=_Crashing401Refiner(),
+                tracker=tracker,
+            )
+            try:
+                # _has_config_drifted swallows unexpected exceptions safely
+                with mock.patch("agent_voice_input.daemon.compute_config_signature", side_effect=RuntimeError("boom")):
+                    self.assertFalse(d._has_config_drifted())
+
+                # Stage 1 succeeds (slot.st.asr_res is not None), Stage 2 raises 401 while .env drifted
+                # -> MUST NOT emit Stage 1 config-drift copy
+                env_file.write_text('DASHSCOPE_API_KEY="sk-unit-p23-222222"\n', encoding="utf-8")
+                self.assertTrue(d.handle_trigger("toggle", from_hotkey=True)["ok"])
+                self.assertTrue(d.handle_trigger("toggle", from_hotkey=True)["ok"])
+                deadline = time.monotonic() + 5.0
+                while time.monotonic() < deadline:
+                    if any(c["state"] in ("error", "error_retry") for c in plat.hud_calls):
+                        break
+                    time.sleep(0.02)
+                err_calls = [c for c in plat.hud_calls if c["state"] in ("error", "error_retry")]
+                self.assertTrue(err_calls)
+                self.assertNotIn("Config updated", str(err_calls[-1].get("text", "")))
+            finally:
+                d.close()
+
+    def test_p2_4_idle_hold_cancel_respects_hotkey_scope_without_affecting_active_cancel(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            rt = Path(td) / "rt"
+            rt.mkdir(mode=0o700)
+            tracker = SessionTracker(home_dir=Path(td) / "empty", runtime_dir=rt, env={"HOME": td})
+            plat = _RecordingFakePlatform(lang="en")
+            cfg = Config(
+                hotkey=HotkeyConfig(debounce_ms=0, trigger_mode="tap_toggle", scope="terminals"),
+                refiner=RefinerConfig(provider="off"),
+                ui=UiConfig(language="en"),
+            )
+            d = VoiceInputDaemon(
+                cfg,
+                env={"HOME": td},
+                runtime_dir=rt,
+                platform=plat,
+                asr_provider=_StaticAsr(),
+                tracker=tracker,
+                clock_fn=lambda: 100.0,
+            )
+            try:
+                # Idle hold_cancel in non-terminal browser under scope="terminals" -> suppressed
+                d._on_platform_event({"event": "hold_cancel", "process": "Google Chrome", "title": "Docs"})
+                self.assertEqual(plat.hud_calls, [])
+                self.assertEqual(d._idle_hold_hint_count, 0)
+
+                # Idle hold_cancel in terminal -> emits hint
+                d._on_platform_event({"event": "hold_cancel", "process": "WindowsTerminal", "title": "bash"})
+                self.assertEqual(len(plat.hud_calls), 1)
+                self.assertEqual(d._idle_hold_hint_count, 1)
+
+                # Active recording started in terminal, focus moves to Chrome -> hold_cancel still cancels
+                self.assertTrue(
+                    d.handle_trigger(
+                        "toggle",
+                        ForegroundWindow(hwnd=1, process="WindowsTerminal", title="bash"),
+                        from_hotkey=True,
+                    )["ok"]
+                )
+                d._on_platform_event({"event": "hold_cancel", "process": "Google Chrome", "title": "Docs"})
+                self.assertEqual(d.state, "idle")
+                self.assertEqual(plat.cancel_count, 1)
+            finally:
+                d.close()
+
+    def test_p2_5_desktop_ide_term_programs_parity(self) -> None:
+        for ide in ("vscode", "Cursor", "Windsurf", "Zed", "Trae", "Antigravity", "Kiro"):
+            self.assertTrue(
+                cli_mod._is_desktop_ide_integrated_terminal({"TERM_PROGRAM": ide}),
+                ide,
+            )
+
+    def test_p2_6_install_sh_respects_custom_agent_voice_input_home_on_fresh_install(self) -> None:
+        script = _REPO_ROOT / "install.sh"
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            custom_home = root / "my_avi_home"
+            custom_home.mkdir()
+            res_custom = subprocess.run(
+                ["sh", str(script), "--dry-run"],
+                env={"HOME": str(root), "AGENT_VOICE_INPUT_HOME": str(custom_home), "PATH": os.environ.get("PATH", "/usr/bin:/bin")},
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(res_custom.returncode, 0, res_custom.stderr)
+            self.assertIn(f"Edit {custom_home}/.env:", res_custom.stdout)
+
+            res_default = subprocess.run(
+                ["sh", str(script), "--dry-run"],
+                env={"HOME": str(root), "PATH": os.environ.get("PATH", "/usr/bin:/bin")},
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(res_default.returncode, 0, res_default.stderr)
+            self.assertIn("Edit ~/.agent-voice-input/.env:", res_default.stdout)
+
+    def test_p2_7_doctor_invalid_key_mentions_shell_env_and_filters_alternatives(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td) / "home"
+            rt = Path(td) / "rt"
+            home.mkdir()
+            rt.mkdir()
+            env = {
+                "HOME": str(home),
+                "PATH": "",
+                "AGENT_VOICE_INPUT_RUNTIME_DIR": str(rt),
+                "DASHSCOPE_API_KEY": "\u201csk-bad-primary",
+                "DEEPSEEK_API_KEY": "\u201csk-bad-alt",
+                "OPENAI_API_KEY": "sk-good-openai-12345",
+            }
+            cfg = Config(
+                asr=AsrConfig(provider="auto"),
+                refiner=RefinerConfig(provider="auto"),
+            )
+            out_json = io.StringIO()
+            with (
+                mock.patch.object(cli_mod.sys, "platform", "linux"),
+                mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=False),
+                mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
+                mock.patch("agent_voice_input.control_ipc.probe_daemon_status", return_value={"ok": False, "state": "stopped"}),
+                mock.patch("sys.stdout", out_json),
+            ):
+                rc = cli_mod._cmd_doctor(cfg, env, as_json=True)
+            self.assertEqual(rc, 1)
+            rep = json.loads(out_json.getvalue())
+            self.assertNotIn("deepseek", rep["pipeline"]["asr"]["alternatives"])
+            self.assertIn("openai", rep["pipeline"]["asr"]["alternatives"])
+            self.assertTrue(any("or your shell environment" in fx for fx in rep["fixes"]))
+
+    def test_p2_8_codex_api_key_empty_body_429_triggers_quota_fix_not_unauthorized(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td) / "home"
+            rt = Path(td) / "rt"
+            codex_dir = home / ".codex"
+            home.mkdir()
+            rt.mkdir()
+            codex_dir.mkdir()
+            (codex_dir / "auth.json").write_text(
+                json.dumps({"OPENAI_API_KEY": "sk-unit-good-codex-1"}),
+                encoding="utf-8",
+            )
+            env = {
+                "HOME": str(home),
+                "CODEX_HOME": str(codex_dir),
+                "PATH": "",
+                "AGENT_VOICE_INPUT_RUNTIME_DIR": str(rt),
+                "DASHSCOPE_API_KEY": "sk-unit-good-asr-1",
+                "OPENAI_API_KEY": "sk-unit-good-codex-1",
+            }
+            cfg = Config(
+                asr=AsrConfig(provider="dashscope"),
+                refiner=RefinerConfig(provider="codex"),
+            )
+
+            def _tx(req: HttpRequest) -> HttpResponse:
+                if "openai" in req.url:
+                    return HttpResponse(429, {}, b"")
+                return HttpResponse(200, {}, b'{"data":[{"id":"qwen3-asr-flash"}]}')
+
+            out_buf = io.StringIO()
+            with (
+                mock.patch.object(cli_mod.sys, "platform", "linux"),
+                mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=False),
+                mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
+                mock.patch("agent_voice_input.control_ipc.probe_daemon_status", return_value={"ok": False, "state": "stopped"}),
+                mock.patch("sys.stdout", out_buf),
+            ):
+                rc = cli_mod._cmd_doctor(cfg, env, ping=True, transport=_tx)
+            self.assertEqual(rc, 1)
+            txt = out_buf.getvalue()
+            self.assertNotIn("429, ", txt.split("unauthorized")[0] if "unauthorized" in txt else "")
+            self.assertIn("unexpected HTTP status", txt)
+            self.assertIn("quota/billing error for 'codex'", txt)
 
 
 if __name__ == "__main__":

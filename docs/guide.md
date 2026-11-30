@@ -115,7 +115,7 @@ Run `agent-voice-input hotwords list --json`, prune low-frequency or stale entri
 - **Idempotent terminal auto-start** (add to `~/.zshrc` or `~/.bashrc` **only after** manual `agent-voice-input doctor --ping && agent-voice-input start` passes; scoped to standalone primary terminals—excludes SSH, `$TMUX`, and IDE integrated terminals—and runs non-blocking in a background subshell):
   ```bash
   if [ -z "${SSH_CONNECTION:-}${TMUX:-}${ZED_TERM:-}" ] && [ "${TERMINAL_EMULATOR:-}" != "JetBrains-JediTerm" ]; then
-    case "${TERM_PROGRAM:-}" in vscode|cursor|Cursor|windsurf|Windsurf|trae|Trae|antigravity|Antigravity|kiro|Kiro) ;; *) command -v agent-voice-input >/dev/null 2>&1 && (agent-voice-input start >/dev/null 2>&1 &) ;; esac
+    case "${TERM_PROGRAM:-}" in vscode|cursor|Cursor|windsurf|Windsurf|zed|Zed|trae|Trae|antigravity|Antigravity|kiro|Kiro) ;; *) command -v agent-voice-input >/dev/null 2>&1 && (agent-voice-input start >/dev/null 2>&1 &) ;; esac
   fi
   ```
   > **Warning (macOS):** Never use `launchd` (`LaunchAgent`) to launch the daemon on macOS. Background `launchd` agents lose the GUI terminal's Microphone & Automation TCC attribution and silently record all-zero audio; always start from your authorized standalone GUI terminal.

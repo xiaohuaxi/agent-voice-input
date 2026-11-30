@@ -36,9 +36,11 @@ from .config import (
     Config,
     ensure_secure_dir,
     explain_pipeline_selection,
+    find_invalid_credential_reason,
     format_archive_status_dict,
     compute_config_signature,
     get_runtime_dir,
+    is_loopback_url,
     is_template_placeholder_value,
     redact_secrets,
     resolve_config_source_path,
@@ -264,6 +266,8 @@ class VoiceInputDaemon:
             self.active_pipeline["asr"]["provider"] = actual_asr
         self.active_pipeline["refiner"]["provider"] = self.resolved_refiner_provider
         self._asr_key_ready: bool = True if asr_provider is not None else self._compute_asr_key_ready()
+        if asr_provider is None and not self._asr_key_ready:
+            self.active_pipeline["asr"]["ready"] = False
         self._idle_hold_hint_count: int = 0
         self._last_idle_hold_hint_ts: float = -1e9
         self.clock_fn, self.sleep_fn = clock_fn, sleep_fn
@@ -617,6 +621,12 @@ class VoiceInputDaemon:
         eff_prov = str(asr_info.get("provider") or "").strip().lower()
         if not eff_prov:
             return False
+        if (
+            not self.cfg.asr.api_key_env.strip()
+            and eff_prov == "openai-compatible"
+            and is_loopback_url(self.cfg.asr.effective_base_url(eff_prov))
+        ):
+            return True
         if self.cfg.asr.api_key_env.strip():
             item = self.creds.asr_custom
         elif eff_prov == "openai-compatible":
@@ -625,7 +635,10 @@ class VoiceInputDaemon:
             item = self.creds.doubao_key
         else:
             item = self.creds.for_provider(eff_prov)
-        if item is not None and is_template_placeholder_value(item.value):
+        if item is not None and (
+            is_template_placeholder_value(item.value)
+            or find_invalid_credential_reason(item.value) is not None
+        ):
             return False
         if (
             eff_prov == "doubao"
@@ -634,7 +647,10 @@ class VoiceInputDaemon:
                 and item.source_env.strip().upper() == "DOUBAO_SPEECH_API_KEY"
             )
             and self.creds.doubao_app_id is not None
-            and is_template_placeholder_value(self.creds.doubao_app_id.value)
+            and (
+                is_template_placeholder_value(self.creds.doubao_app_id.value)
+                or find_invalid_credential_reason(self.creds.doubao_app_id.value) is not None
+            )
         ):
             return False
         return True
@@ -642,7 +658,10 @@ class VoiceInputDaemon:
     def _has_config_drifted(self) -> bool:
         if not self.config_sig:
             return False
-        cur_sig = compute_config_signature(self.cfg.config_path or None, self.env)
+        try:
+            cur_sig = compute_config_signature(self.cfg.config_path or None, self.env)
+        except Exception:
+            return False
         return bool(cur_sig) and cur_sig != self.config_sig
 
     def _hud(
@@ -1374,6 +1393,7 @@ class VoiceInputDaemon:
                     ]
                     if not candidates:
                         now_hc = self.clock_fn()
+                        cand_hc_win = yield_window if yield_window is not None else ForegroundWindow()
                         if (
                             from_hold_cancel
                             and seq_id is None
@@ -1381,6 +1401,7 @@ class VoiceInputDaemon:
                             and self.state == "idle"
                             and (self.cfg.hotkey.trigger_mode or "tap_toggle").strip().lower()
                             == "tap_toggle"
+                            and self._start_gate_reason(cand_hc_win) is None
                             and self._idle_hold_hint_count < self._IDLE_HOLD_HINT_MAX_COUNT
                             and (now_hc - self._last_idle_hold_hint_ts)
                             >= self._IDLE_HOLD_HINT_COOLDOWN_SEC
@@ -1970,7 +1991,8 @@ class VoiceInputDaemon:
                 )
                 saved_retry = hud_st == "error_retry"
                 if (
-                    _classify_upstream_error(err_str) in ("auth", "quota")
+                    slot.st.asr_res is None
+                    and _classify_upstream_error(err_str) in ("auth", "quota")
                     and self._has_config_drifted()
                 ):
                     copied_hud_text = format_config_drift_hud_text(

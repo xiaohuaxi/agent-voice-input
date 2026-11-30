@@ -401,7 +401,7 @@ _ZERO_HOOK_MACOS_TERM_PROGRAMS: frozenset[str] = frozenset(
     {"ghostty", "apple_terminal", "iterm.app"}
 )
 _DESKTOP_IDE_TERM_PROGRAMS: frozenset[str] = frozenset(
-    {"vscode", "cursor", "windsurf", "zed"}
+    {"vscode", "cursor", "windsurf", "zed", "trae", "antigravity", "kiro"}
 )
 
 
@@ -982,7 +982,7 @@ def _cmd_init(
             print(
                 _kv_line(
                     "Warning",
-                    f"{inv_item[0]} {inv_item[1]} — re-paste a plain ASCII API key in {cred_target_label}",
+                    f"{inv_item[0]} {inv_item[1]} — re-paste a plain ASCII API key in {cred_target_label} or your shell environment",
                 )
             )
     if ph_state.asr_key or inv_state.asr_key:
@@ -1403,7 +1403,7 @@ def _probe_stage_ping(
                     hint = _provider_auth_fix_hint("codex", stage="refiner", cfg=cfg, env=env)
                     return "FAIL", ms, f"FAIL (HTTP {resp.status} unauthorized, {ms}ms; {hint})"
                 excerpt = redact_secrets(resp.text().strip(), env, cfg=cfg, extra_secrets=extra)[:140]
-                return "FAIL", ms, f"FAIL (HTTP {resp.status}, {ms}ms: {excerpt or 'unauthorized'})"
+                return "FAIL", ms, f"FAIL (HTTP {resp.status}, {ms}ms: {excerpt or 'unexpected HTTP status'})"
 
             if c_item.exp is not None and (c_item.exp - ref.time_fn()) <= 0:
                 ms = max(0, int(round((time.monotonic() - t0) * 1000)))
@@ -2560,22 +2560,48 @@ def _rebuild_doctor_pipeline_summary(pipeline: dict[str, Any]) -> None:
     pipeline["summary"] = f"{asr_part} -> {ref_part}{alt_tail}"
 
 
+def _is_alternative_provider_invalid(
+    stage: str,
+    provider: str,
+    cfg: Config,
+    creds: ProviderCredentials,
+    env: Mapping[str, str],
+) -> bool:
+    """Return True when an alternative provider's effective credentials contain invalid characters."""
+    from .config import detect_codex_local_auth, find_invalid_credential_reason
+
+    if stage == "refiner" and provider == "codex":
+        codex_mode, codex_src = detect_codex_local_auth(env)
+        return (
+            codex_mode == "api_key"
+            and codex_src == "env"
+            and find_invalid_credential_reason(str(env.get("OPENAI_API_KEY") or "")) is not None
+        )
+    return _stage_invalid_credential(stage, provider, cfg, creds, env) is not None
+
+
 def _sync_doctor_pipeline_placeholders(st: _DoctorState) -> None:
-    """Reconcile ``st.pipeline`` reasons and alternatives against ``.env`` placeholder keys."""
-    if not st.placeholder_keys:
-        return
+    """Reconcile ``st.pipeline`` reasons and alternatives against placeholder and invalid keys."""
     asr_info = st.pipeline["asr"]
     ref_info = st.pipeline["refiner"]
 
     asr_alts = [
         p
         for p in (asr_info.get("alternatives") or [])
-        if not _is_alternative_provider_placeholder("asr", str(p), st.cfg, st.creds, st.env, st.placeholder_keys)
+        if not (
+            st.placeholder_keys
+            and _is_alternative_provider_placeholder("asr", str(p), st.cfg, st.creds, st.env, st.placeholder_keys)
+        )
+        and not _is_alternative_provider_invalid("asr", str(p), st.cfg, st.creds, st.env)
     ]
     ref_alts = [
         p
         for p in (ref_info.get("alternatives") or [])
-        if not _is_alternative_provider_placeholder("refiner", str(p), st.cfg, st.creds, st.env, st.placeholder_keys)
+        if not (
+            st.placeholder_keys
+            and _is_alternative_provider_placeholder("refiner", str(p), st.cfg, st.creds, st.env, st.placeholder_keys)
+        )
+        and not _is_alternative_provider_invalid("refiner", str(p), st.cfg, st.creds, st.env)
     ]
     asr_info["alternatives"] = asr_alts
     ref_info["alternatives"] = ref_alts
@@ -2587,6 +2613,13 @@ def _sync_doctor_pipeline_placeholders(st: _DoctorState) -> None:
             asr_info["reason"] = f"placeholder key in .env: {st.asr_placeholder_key}"
         elif "placeholder key" not in raw_asr_reason:
             asr_info["reason"] = f"{raw_asr_reason}; placeholder key in .env: {st.asr_placeholder_key}"
+    elif st.asr_invalid_key is not None:
+        asr_info["ready"] = False
+        raw_asr_reason = str(asr_info.get("reason") or "")
+        if raw_asr_reason.startswith("auto priority ("):
+            asr_info["reason"] = f"invalid key: {st.asr_invalid_key[0]}"
+        elif "invalid key" not in raw_asr_reason:
+            asr_info["reason"] = f"{raw_asr_reason}; invalid key: {st.asr_invalid_key[0]}"
 
     if st.ref_placeholder_key:
         ref_info["ready"] = False
@@ -2595,6 +2628,13 @@ def _sync_doctor_pipeline_placeholders(st: _DoctorState) -> None:
             ref_info["reason"] = f"placeholder key in .env: {st.ref_placeholder_key}"
         elif "placeholder key" not in raw_ref_reason:
             ref_info["reason"] = f"{raw_ref_reason}; placeholder key in .env: {st.ref_placeholder_key}"
+    elif st.ref_invalid_key is not None:
+        ref_info["ready"] = False
+        raw_ref_reason = str(ref_info.get("reason") or "")
+        if raw_ref_reason.startswith(("auto priority (", "auto fallback to Codex API key")):
+            ref_info["reason"] = f"invalid key: {st.ref_invalid_key[0]}"
+        elif "invalid key" not in raw_ref_reason:
+            ref_info["reason"] = f"{raw_ref_reason}; invalid key: {st.ref_invalid_key[0]}"
 
 
 def _emit_doctor_pipeline(st: _DoctorState) -> None:
@@ -2697,7 +2737,7 @@ def _doctor_check_asr(st: _DoctorState) -> None:
         env_path = _display_env_file_path(st.env, config_path=cfg.config_path or None)
         st.emit(f"[keys]      FAIL {inv_var} {inv_rsn}")
         st.emit_fix(
-            f"fix {inv_var} in {env_path} (remove smart/curly quotes or whitespace and paste a plain ASCII API key)"
+            f"fix {inv_var} in {env_path} or your shell environment (remove smart/curly quotes or whitespace and paste a plain ASCII API key)"
         )
     if not st.asr_ready and not asr_ph_key and not asr_inv_key:
         st.mark_failed("asr")
@@ -3075,7 +3115,7 @@ def _doctor_check_refiner(st: _DoctorState) -> None:
                 env_path = _display_env_file_path(st.env, config_path=cfg.config_path or None)
                 st.emit(f"[keys]      FAIL {inv_var} {inv_rsn}")
                 st.emit_fix(
-                    f"fix {inv_var} in {env_path} (remove smart/curly quotes or whitespace and paste a plain ASCII API key)"
+                    f"fix {inv_var} in {env_path} or your shell environment (remove smart/curly quotes or whitespace and paste a plain ASCII API key)"
                 )
             _emit_doctor_pipeline(st)
             return
@@ -3174,7 +3214,7 @@ def _doctor_check_refiner(st: _DoctorState) -> None:
             if st.asr_invalid_key is None or st.asr_invalid_key[0] != inv_var:
                 st.emit(f"[keys]      FAIL {inv_var} {inv_rsn}")
                 st.emit_fix(
-                    f"fix {inv_var} in {env_path} (remove smart/curly quotes or whitespace and paste a plain ASCII API key)"
+                    f"fix {inv_var} in {env_path} or your shell environment (remove smart/curly quotes or whitespace and paste a plain ASCII API key)"
                 )
         elif not ref_ph_key:
             if cfg.refiner.api_key_env.strip():
@@ -3529,7 +3569,7 @@ def _run_wav_or_live(
         inv_var, inv_rsn = inv_pre.asr_key
         env_path = _display_env_file_path(env, config_path=cfg.config_path or None)
         print(
-            f"error: {inv_var} {inv_rsn}; fix it in {env_path} using plain ASCII characters before running 'once'",
+            f"error: {inv_var} {inv_rsn}; fix it in {env_path} or your shell environment using plain ASCII characters before running 'once'",
             file=sys.stderr,
         )
         return 1
@@ -4263,7 +4303,7 @@ def _cmd_start(
                             print(
                                 _kv_line(
                                     "Warning",
-                                    f"{inv_var} {inv_rsn}; fix it in {env_path} with plain ASCII characters, "
+                                    f"{inv_var} {inv_rsn}; fix it in {env_path} or your shell environment with plain ASCII characters, "
                                     "then run 'agent-voice-input restart'",
                                 )
                             )
@@ -4286,7 +4326,7 @@ def _cmd_start(
                         print(
                             _kv_line(
                                 "Warning",
-                                f"{inv_var} {inv_rsn} (Stage 2 refiner); fix it in {env_path}, "
+                                f"{inv_var} {inv_rsn} (Stage 2 refiner); fix it in {env_path} or your shell environment, "
                                 "then run 'agent-voice-input restart'",
                             )
                         )
@@ -4371,7 +4411,7 @@ def _cmd_start(
                 print(
                     _kv_line(
                         "Warning",
-                        f"{inv_var} {inv_rsn}; fix it in {env_path} with plain ASCII characters, "
+                        f"{inv_var} {inv_rsn}; fix it in {env_path} or your shell environment with plain ASCII characters, "
                         "then run 'agent-voice-input restart'",
                     )
                 )

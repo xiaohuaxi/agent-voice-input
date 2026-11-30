@@ -115,7 +115,7 @@
 - **随终端幂等自启**（请先在独立图形终端手动验收 `agent-voice-input doctor --ping && agent-voice-input start` 通过后再配置；在 `~/.zshrc` 或 `~/.bashrc` 加入以下限定独立主终端、排除 SSH / `$TMUX` / IDE 内置终端的非阻塞后台启动）：
   ```bash
   if [ -z "${SSH_CONNECTION:-}${TMUX:-}${ZED_TERM:-}" ] && [ "${TERMINAL_EMULATOR:-}" != "JetBrains-JediTerm" ]; then
-    case "${TERM_PROGRAM:-}" in vscode|cursor|Cursor|windsurf|Windsurf|trae|Trae|antigravity|Antigravity|kiro|Kiro) ;; *) command -v agent-voice-input >/dev/null 2>&1 && (agent-voice-input start >/dev/null 2>&1 &) ;; esac
+    case "${TERM_PROGRAM:-}" in vscode|cursor|Cursor|windsurf|Windsurf|zed|Zed|trae|Trae|antigravity|Antigravity|kiro|Kiro) ;; *) command -v agent-voice-input >/dev/null 2>&1 && (agent-voice-input start >/dev/null 2>&1 &) ;; esac
   fi
   ```
   > **警告（macOS）**：切勿用 `launchd`（LaunchAgent）在后台拉起守护进程。经 `launchd` 启动会丢失 GUI 终端的麦克风与自动化 TCC 权限归属，导致录音静默全 0 静音；请务必在本机已授权的独立图形终端内启动。
