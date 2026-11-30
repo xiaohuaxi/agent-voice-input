@@ -10,7 +10,7 @@ from __future__ import annotations
 import argparse, datetime, difflib, fnmatch, hashlib, json, math, os, re, sqlite3, stat, sys, tempfile
 from collections import Counter, defaultdict
 from pathlib import Path
-from typing import Any, Iterator, Sequence
+from typing import Any, Iterator, Mapping, Sequence
 
 _REPO_ROOT = Path(__file__).resolve().parents[4]
 _REPO_SRC = _REPO_ROOT / "src"
@@ -90,6 +90,7 @@ def _env_path(env_key: str, default_rel: str) -> Path:
 def resolve_cache_dir() -> Path: return _env_path("XDG_CACHE_HOME", ".cache") / "agent-voice-input"
 def resolve_codex_home() -> Path: return _env_path("CODEX_HOME", ".codex")
 def resolve_claude_home() -> Path: return _env_path("CLAUDE_CONFIG_DIR", ".claude")
+def resolve_agy_home() -> Path: return _env_path("AGENT_VOICE_INPUT_AGY_HOME", ".gemini/antigravity-cli")
 
 def match_project_patterns(text: str, patterns: tuple[str, ...]) -> bool:
     if not patterns or not text:
@@ -158,6 +159,57 @@ def is_automated_prompt(text: str) -> bool:
     return s in ("Reply OK only.", "ping", "PING") or bool(re.match(r"^/[a-z][a-z0-9\-_]{1,24}$", s))
 
 
+def parse_utc_timestamp(ts: Any, *, is_end: bool = False) -> tuple[datetime.datetime | None, str]:
+    """Parse epoch/ISO/date timestamp into ``(utc_datetime, precision)``.
+
+    Precision is ``"exact"`` for epoch or datetime strings with time component,
+    ``"date"`` for ``YYYY-MM-DD`` strings, or ``""`` when unparseable.
+    """
+    if ts is None or isinstance(ts, bool):
+        return None, ""
+    if isinstance(ts, (int, float)):
+        v = float(ts) / 1000.0 if float(ts) > 1e12 else float(ts)
+        if v <= 0 or math.isnan(v) or math.isinf(v):
+            return None, ""
+        try:
+            return datetime.datetime.fromtimestamp(v, tz=datetime.timezone.utc), "exact"
+        except Exception:
+            return None, ""
+    s = str(ts).strip()
+    if not s:
+        return None, ""
+    if re.fullmatch(r"\d{4}-\d{2}-\d{2}", s):
+        try:
+            d = datetime.date.fromisoformat(s)
+        except ValueError:
+            return None, ""
+        t = datetime.time(23, 59, 59, 999999) if is_end else datetime.time(0, 0, 0)
+        return datetime.datetime.combine(d, t, tzinfo=datetime.timezone.utc), "date"
+    norm_s = s[:-1] + "+00:00" if s.endswith(("Z", "z")) else s
+    try:
+        dt = datetime.datetime.fromisoformat(norm_s)
+    except ValueError:
+        m = re.match(r"(\d{4}-\d{2}-\d{2})", s)
+        if not m:
+            return None, ""
+        try:
+            d = datetime.date.fromisoformat(m.group(1))
+        except ValueError:
+            return None, ""
+        t = datetime.time(23, 59, 59, 999999) if is_end else datetime.time(0, 0, 0)
+        return datetime.datetime.combine(d, t, tzinfo=datetime.timezone.utc), "date"
+    if dt.tzinfo is None:
+        local_tz = datetime.datetime.now().astimezone().tzinfo or datetime.timezone.utc
+        dt = dt.replace(tzinfo=local_tz)
+    return dt.astimezone(datetime.timezone.utc), "exact"
+
+
+def format_utc_iso(dt: datetime.datetime | None) -> str:
+    if dt is None:
+        return ""
+    return dt.astimezone(datetime.timezone.utc).isoformat(timespec="seconds")
+
+
 def parse_ymd_from_ts(ts: Any) -> str:
     if ts is None or isinstance(ts, bool):
         return ""
@@ -173,11 +225,129 @@ def parse_ymd_from_ts(ts: Any) -> str:
     return m.group(1) if m else ""
 
 
-def _file_mtime_ymd(path: Path) -> str:
+def _file_mtime_utc(path: Path) -> tuple[datetime.datetime | None, str]:
     try:
-        return datetime.datetime.fromtimestamp(path.stat().st_mtime).strftime("%Y-%m-%d")
+        mtime = path.stat().st_mtime
+        dt = datetime.datetime.fromtimestamp(mtime, tz=datetime.timezone.utc)
+        return dt, datetime.datetime.fromtimestamp(mtime).strftime("%Y-%m-%d")
     except OSError:
+        return None, ""
+
+
+def _file_mtime_ymd(path: Path) -> str:
+    _, ymd = _file_mtime_utc(path)
+    return ymd
+
+
+def _ts_in_window(
+    ev_dt: datetime.datetime | None,
+    ev_precision: str,
+    ev_ymd: str,
+    *,
+    start_ymd: str,
+    end_ymd: str,
+    since_dt: datetime.datetime | None = None,
+    until_dt: datetime.datetime | None = None,
+) -> bool:
+    if since_dt is not None or until_dt is not None:
+        if ev_dt is not None and ev_precision == "exact":
+            if since_dt is not None and ev_dt < since_dt:
+                return False
+            if until_dt is not None and ev_dt > until_dt:
+                return False
+            return True
+        if not ev_ymd:
+            return False
+        s_lo = since_dt.astimezone(datetime.timezone.utc).strftime("%Y-%m-%d") if since_dt else start_ymd
+        e_hi = until_dt.astimezone(datetime.timezone.utc).strftime("%Y-%m-%d") if until_dt else end_ymd
+        return (not s_lo or ev_ymd >= s_lo) and (not e_hi or ev_ymd <= e_hi)
+    return bool(ev_ymd and start_ymd <= ev_ymd <= end_ymd)
+
+
+def _update_latest_ts(current: datetime.datetime | None, candidate: datetime.datetime | None) -> datetime.datetime | None:
+    if candidate is None:
+        return current
+    if current is None or candidate > current:
+        return candidate
+    return current
+
+
+_LIST_SEP_RE = re.compile(r"[、,，;；]+")
+_PROGRESS_ONLY_ASST_RE = re.compile(
+    r"^(?:好[的呀嗯]?[，,。]?\s*)?(?:我先|先|正在|已派出?|已经派出?|接下来我先|让我先|稍等|开始|马上|"
+    r"Let me |I(?:'ll| will) (?:check|look|inspect|search|read|run)|Checking |Running |Searching )",
+    re.I,
+)
+
+
+def is_asr_hotword_loop_dirty(
+    text: str,
+    known_terms: Sequence[str] | set[str] | frozenset[str] | None = None,
+) -> bool:
+    """Detect Bailian/DashScope ASR hotword echo-loop dirty transcripts before term stats or review."""
+    s = (text or "").strip()
+    if len(s) < 80:
+        return False
+    items = [p.strip() for p in _LIST_SEP_RE.split(s) if p.strip()]
+    if len(items) < 20:
+        return False
+
+    low_items = [p.lower() for p in items]
+    if known_terms:
+        known_lows = {t.strip().lower() for t in known_terms if isinstance(t, str) and t.strip()}
+        if known_lows:
+            matched_known = {p for p in low_items if p in known_lows}
+            if len(matched_known) >= 25:
+                return True
+            if len(items) >= 25 and len(matched_known) >= 18 and (len(matched_known) / max(1, len(set(low_items)))) >= 0.55:
+                return True
+
+    # Detect cyclic repetition loops (e.g. same 3..8-item hotword sequence repeated >= 3 times)
+    if len(low_items) >= 20:
+        unique_ratio = len(set(low_items)) / len(low_items)
+        if len(low_items) >= 24 and unique_ratio <= 0.45:
+            return True
+        ngram_counts: Counter[tuple[str, ...]] = Counter()
+        for idx in range(len(low_items) - 2):
+            gram = (low_items[idx], low_items[idx + 1], low_items[idx + 2])
+            ngram_counts[gram] += 1
+            if ngram_counts[gram] >= 3:
+                return True
+
+    # Structural fallback: >= 25 densely delimited short term-like tokens without prose sentences
+    if len(items) >= 25:
+        short_list_like = sum(
+            1 for p in items if 1 <= len(p) <= 24 and not re.search(r"[。！？\n]", p)
+        )
+        if short_list_like / len(items) >= 0.85:
+            return True
+    return False
+
+
+def clean_user_text_for_review(text: str) -> str:
+    """Produce denoised pure-user text for B1 semantic review (strips code/logs/URLs/paths/UUIDs)."""
+    cleaned = clean_for_term_mining(text)
+    if not cleaned:
         return ""
+    lines = [re.sub(r"[ \t]{2,}", " ", ln).strip() for ln in cleaned.splitlines() if ln.strip()]
+    return "\n".join(lines)[:3000]
+
+
+def _pick_last_substantive_assistant(replies: Sequence[str], *, max_chars: int = 400) -> str:
+    """Select the last substantive assistant reply in a turn, skipping tool-progress announcements."""
+    cleaned_replies: list[str] = []
+    for raw in replies:
+        s = _FENCED_CODE_RE.sub(" [code] ", redact_secrets(raw or ""))
+        s = re.sub(r"\s+", " ", s).strip()
+        if s:
+            cleaned_replies.append(s)
+    if not cleaned_replies:
+        return ""
+    for candidate in reversed(cleaned_replies):
+        if len(candidate) < 160 and _PROGRESS_ONLY_ASST_RE.match(candidate):
+            continue
+        return candidate[:max_chars]
+    return cleaned_replies[-1][:max_chars]
 
 
 def classify_session_bucket(ymd: str, recent_cutoff: str, is_archive_proj: bool) -> str:
@@ -240,19 +410,68 @@ def _match_patterns(text: str, patterns: Sequence[re.Pattern[str]], limit: int) 
     return [m.group(0).strip() for pat in patterns if head and (m := pat.search(head))]
 
 
+def _unpack_turn(item: tuple[Any, ...]) -> tuple[str, str, str, datetime.datetime | None, str]:
+    if len(item) >= 5:
+        return item[0], item[1], item[2], item[3], item[4]
+    return item[0], item[1], item[2], None, "date"
+
+
 def _ingest_session_turns(
-    turns: Sequence[tuple[str, str, str]], *, host: str, source: str, proj_label: str,
+    turns: Sequence[tuple[Any, ...]], *, host: str, source: str, proj_label: str,
     is_arch: bool, sid: str, start_ymd: str, end_ymd: str, recent_cutoff: str,
     utterances: list[dict[str, Any]], echoes: list[dict[str, Any]] | None,
     seen_hashes: set[str] | None = None, asst_lookahead: int = 4,
+    since_dt: datetime.datetime | None = None, until_dt: datetime.datetime | None = None,
+    raw_session_id: str = "", review_events: list[dict[str, Any]] | None = None,
+    known_hotwords: Sequence[str] | set[str] | frozenset[str] | None = None,
+    stats: dict[str, Any] | None = None, latest_ts_box: list[datetime.datetime | None] | None = None,
+    readonly_context_turns: int = 2,
 ) -> int:
     added, prev_user = 0, ""
-    for idx, (role, ymd, text) in enumerate(turns):
+    user_groups: list[dict[str, Any]] = []
+    u_seq = 0
+    for idx, raw_item in enumerate(turns):
+        role, ymd, text, ev_dt, ev_prec = _unpack_turn(raw_item)
         if role != "user":
             continue
-        if not ymd or ymd < start_ymd or ymd > end_ymd:
+        if is_asr_hotword_loop_dirty(text, known_hotwords):
+            if stats is not None:
+                stats["excluded_asr_loop_dirty_rows"] += 1
+            continue
+        in_win = _ts_in_window(
+            ev_dt, ev_prec, ymd,
+            start_ymd=start_ymd, end_ymd=end_ymd, since_dt=since_dt, until_dt=until_dt,
+        )
+        asst_replies: list[str] = []
+        asst_echo_hits: list[str] = []
+        for j in range(idx + 1, len(turns)):
+            t_role, t_ymd, t_text, t_dt, t_prec = _unpack_turn(turns[j])
+            if t_role == "user":
+                break
+            if t_role == "assistant":
+                asst_replies.append(t_text)
+                if eh := _match_patterns(t_text, _ASST_ECHO_PATTERNS, 700):
+                    asst_echo_hits.extend(eh[:3])
+        user_corr_hits = _match_patterns(text, _USER_CORR_PATTERNS, 400)
+        last_asst = _pick_last_substantive_assistant(asst_replies)
+        user_groups.append({
+            "turn_seq": u_seq,
+            "ymd": ymd,
+            "ev_dt": ev_dt,
+            "ev_prec": ev_prec,
+            "text": text,
+            "in_win": in_win,
+            "last_assistant_reply": last_asst,
+            "user_correction_signals": user_corr_hits[:3],
+            "assistant_echo_signals": list(dict.fromkeys(asst_echo_hits))[:3],
+        })
+        u_seq += 1
+
+        if not in_win:
             prev_user = ""
             continue
+        if latest_ts_box is not None:
+            latest_ts_box[0] = _update_latest_ts(latest_ts_box[0], ev_dt)
         bucket = classify_session_bucket(ymd, recent_cutoff, is_arch)
         dup = False
         if seen_hashes is not None:
@@ -264,11 +483,14 @@ def _ingest_session_turns(
             added += 1
         if echoes is not None:
             for j in range(idx + 1, min(idx + 1 + asst_lookahead, len(turns))):
-                t_role, t_ymd, t_text = turns[j]
+                t_role, t_ymd, t_text, t_dt, t_prec = _unpack_turn(turns[j])
                 if t_role == "user":
                     break
                 if t_role == "assistant":
-                    if not t_ymd or t_ymd < start_ymd or t_ymd > end_ymd:
+                    if not _ts_in_window(
+                        t_dt, t_prec, t_ymd,
+                        start_ymd=start_ymd, end_ymd=end_ymd, since_dt=since_dt, until_dt=until_dt,
+                    ):
                         continue
                     if eh := _match_patterns(t_text, _ASST_ECHO_PATTERNS, 700):
                         echoes.append({
@@ -276,12 +498,55 @@ def _ingest_session_turns(
                             "ymd": ymd, "user_snippet": text[:260], "asst_snippet": t_text[:420], "triggers": eh[:3],
                         })
                     break
-            if ch := _match_patterns(text, _USER_CORR_PATTERNS, 400):
+            if user_corr_hits:
                 echoes.append({
                     "kind": "user_correction", "host": host, "source": source, "project": proj_label,
-                    "ymd": ymd, "prev_user_snippet": prev_user[:220], "user_snippet": text[:320], "triggers": ch[:3],
+                    "ymd": ymd, "prev_user_snippet": prev_user[:220], "user_snippet": text[:320], "triggers": user_corr_hits[:3],
                 })
         prev_user = text
+
+    if review_events is not None and any(g["in_win"] for g in user_groups):
+        first_in_idx = next(i for i, g in enumerate(user_groups) if g["in_win"])
+        ctx_start = max(0, first_in_idx - max(0, readonly_context_turns))
+        raw_sid = raw_session_id or (sid.split(":", 2)[-1] if ":" in sid else sid)
+        for i, g in enumerate(user_groups):
+            is_ro = (not g["in_win"]) and (ctx_start <= i < first_in_idx)
+            if not g["in_win"] and not is_ro:
+                continue
+            cleaned_txt = clean_user_text_for_review(g["text"])
+            if not cleaned_txt and not g["text"].strip():
+                continue
+            ts_iso = format_utc_iso(g["ev_dt"]) or (f"{g['ymd']}T00:00:00+00:00" if g["ymd"] else "")
+            ymd_out = (g["ev_dt"].astimezone(datetime.timezone.utc).strftime("%Y-%m-%d") if g["ev_dt"] else g["ymd"])
+            turn_id = f"{sid}#t{g['turn_seq']}"
+            stable_id = (
+                f"{raw_sid}#t{g['turn_seq']}"
+                if not sid.startswith("claude-hist:")
+                else f"hist:{raw_sid}:{hashlib.sha1(g['text'][:200].encode('utf-8', 'ignore')).hexdigest()[:10]}"
+            )
+            review_events.append({
+                "event_kind": "session_turn",
+                "host": host,
+                "source": source,
+                "agent": source,
+                "raw_session_id": raw_sid,
+                "session_id": sid,
+                "turn_seq": g["turn_seq"],
+                "turn_id": turn_id,
+                "stable_event_id": stable_id,
+                "ts_iso": ts_iso,
+                "ts_precision": g["ev_prec"] or "date",
+                "ymd": ymd_out,
+                "project": proj_label,
+                "is_archive": is_arch,
+                "text": cleaned_txt or g["text"][:3000],
+                "raw_text": g["text"][:3000],
+                "last_assistant_reply": g["last_assistant_reply"],
+                "user_correction_signals": g["user_correction_signals"],
+                "assistant_echo_signals": g["assistant_echo_signals"],
+                "readonly_context": is_ro,
+                "in_window": bool(g["in_win"]),
+            })
     return added
 
 
@@ -302,11 +567,25 @@ def _resolve_transcript_session_id(host: str, obj: dict[str, Any], ymd: str, mod
     return f"tr:{host}:{ymd}:{mode}"
 
 
-def collect_transcripts(host: str, transcripts_dir: Path, start_ymd: str, end_ymd: str) -> dict[str, Any]:
+def collect_transcripts(
+    host: str,
+    transcripts_dir: Path,
+    start_ymd: str,
+    end_ymd: str,
+    *,
+    since_dt: datetime.datetime | None = None,
+    until_dt: datetime.datetime | None = None,
+    known_hotwords: Sequence[str] | set[str] | frozenset[str] | None = None,
+    include_review_events: bool = True,
+) -> dict[str, Any]:
     stats: dict[str, int] = defaultdict(int)
-    utterances, pairs = [], []
+    utterances, pairs, review_events = [], [], []
+    latest_ts: datetime.datetime | None = None
     if not transcripts_dir.is_dir():
-        return {"exists": False, "stats": {}, "utterances": [], "pairs": []}
+        return {
+            "exists": False, "status": "absent", "latest_ts": None,
+            "stats": {}, "utterances": [], "pairs": [], "review_events": [],
+        }
     start_ym, end_ym = start_ymd[:7], end_ymd[:7]
     for jf in sorted(transcripts_dir.iterdir()):
         if not jf.is_file() or jf.is_symlink():
@@ -321,16 +600,20 @@ def collect_transcripts(host: str, transcripts_dir: Path, start_ymd: str, end_ym
             continue
         stats["scanned_files"] += 1
         try:
-            for obj in _iter_jsonl_dicts(jf, stats):
+            for row_idx, obj in enumerate(_iter_jsonl_dicts(jf, stats)):
                 ts_raw = obj.get("ts")
                 if not isinstance(ts_raw, (str, int, float)) or isinstance(ts_raw, bool):
                     stats["skipped_invalid_ts_rows"] += 1
                     continue
+                ev_dt, ev_prec = parse_utc_timestamp(ts_raw)
                 ymd = parse_ymd_from_ts(ts_raw)
-                if not ymd:
+                if not ymd or ev_dt is None:
                     stats["skipped_invalid_ts_rows"] += 1
                     continue
-                if ymd < start_ymd or ymd > end_ymd:
+                if not _ts_in_window(
+                    ev_dt, ev_prec, ymd,
+                    start_ymd=start_ymd, end_ymd=end_ymd, since_dt=since_dt, until_dt=until_dt,
+                ):
                     stats["excluded_out_of_window_rows"] += 1
                     continue
                 if bool(obj.get("refiner_fallback", False)):
@@ -344,11 +627,21 @@ def collect_transcripts(host: str, transcripts_dir: Path, start_ymd: str, end_ym
                     stats["skipped_invalid_field_rows"] += 1
                     continue
                 final_txt = redact_secrets(final_raw).strip() if isinstance(final_raw, str) else ""
-                draft_txt = redact_secrets(draft_raw).strip() if isinstance(draft_raw, str) else ""
-                if not (best_txt := final_txt or draft_txt):
+                draft_txt = redact_secrets(draft_raw).strip() if isinstance(draft_raw, str) else None
+                if draft_txt == "":
+                    draft_txt = ""
+                if not (best_txt := final_txt or (draft_txt or "")):
                     stats["skipped_empty_text_rows"] += 1
                     continue
+                if is_asr_hotword_loop_dirty(best_txt, known_hotwords) or (
+                    draft_txt and is_asr_hotword_loop_dirty(draft_txt, known_hotwords)
+                ):
+                    stats["excluded_asr_loop_dirty_rows"] += 1
+                    continue
+                latest_ts = _update_latest_ts(latest_ts, ev_dt)
                 mode = _opt_str(obj, "mode") or "unknown"
+                agent_raw = _opt_str(obj, "agent").lower()
+                raw_sid = _opt_str(obj, "agent_session_id", "session_id", "session_key")
                 proj_raw = _opt_str(obj, "project", "workspace", "repo", "cwd", "app")
                 proj_label = normalize_project_name(proj_raw) if proj_raw else f"voice:{mode}"
                 rec_id = _opt_str(obj, "id", "audio_file")
@@ -361,9 +654,46 @@ def collect_transcripts(host: str, transcripts_dir: Path, start_ymd: str, end_ym
                         "draft": draft_txt[:2000], "final": final_txt[:2000],
                     })
                     stats["draft_final_diff_rows"] += 1
+                if include_review_events:
+                    ts_iso = format_utc_iso(ev_dt)
+                    ymd_utc = ev_dt.astimezone(datetime.timezone.utc).strftime("%Y-%m-%d")
+                    stable_id = rec_id or hashlib.sha1(
+                        f"{jf.name}|{row_idx}|{ts_iso}|{mode}|{best_txt[:160]}".encode("utf-8", "ignore")
+                    ).hexdigest()[:16]
+                    review_events.append({
+                        "event_kind": "transcript",
+                        "host": host,
+                        "source": "transcripts",
+                        "stable_event_id": stable_id,
+                        "record_id": rec_id,
+                        "ts_iso": ts_iso,
+                        "ts_precision": ev_prec or "date",
+                        "ymd": ymd_utc,
+                        "mode": mode,
+                        "agent": agent_raw,
+                        "raw_session_id": raw_sid,
+                        "session_id": _resolve_transcript_session_id(host, obj, ymd_utc, mode),
+                        "project": proj_label,
+                        "draft": (draft_txt[:2000] if isinstance(draft_txt, str) and draft_txt else None),
+                        "final": final_txt[:2000],
+                        "text": best_txt[:2000],
+                        "asr_provider": _opt_str(obj, "asr_provider"),
+                        "asr_model": _opt_str(obj, "asr_model"),
+                        "in_window": True,
+                        "readonly_context": False,
+                    })
         except OSError:
             stats["read_errors"] += 1
-    return {"exists": True, "stats": dict(stats), "utterances": utterances, "pairs": pairs}
+    status = "error" if stats.get("read_errors", 0) > 0 else "ok"
+    return {
+        "exists": True,
+        "status": status,
+        "latest_ts": format_utc_iso(latest_ts) or None,
+        "stats": dict(stats),
+        "utterances": utterances,
+        "pairs": pairs,
+        "review_events": review_events,
+    }
 
 
 def collect_eval_runs(host: str, eval_dir: Path, include: bool) -> dict[str, Any]:
@@ -418,14 +748,38 @@ def collect_eval_runs(host: str, eval_dir: Path, include: bool) -> dict[str, Any
     return res
 
 
+def _coarse_file_start_ymd(start_ymd: str, since_dt: datetime.datetime | None) -> str:
+    if since_dt is None:
+        return start_ymd
+    cand_dates = [
+        start_ymd,
+        (since_dt.astimezone(datetime.timezone.utc) - datetime.timedelta(days=1)).strftime("%Y-%m-%d"),
+    ]
+    return min(d for d in cand_dates if d)
+
+
 # Collector 3: Claude Code, Codex, Antigravity (aligned with repo _remote_probe)
 def collect_claude(
     host: str, claude_home: Path, start_ymd: str, end_ymd: str, recent_cutoff: str,
     exclude_patterns: tuple[str, ...], archive_patterns: tuple[str, ...],
+    *,
+    since_dt: datetime.datetime | None = None,
+    until_dt: datetime.datetime | None = None,
+    known_hotwords: Sequence[str] | set[str] | frozenset[str] | None = None,
+    include_review_events: bool = True,
 ) -> dict[str, Any]:
     stats: dict[str, int] = defaultdict(int)
     utterances, echoes, seen_hashes = [], [], set()
+    review_events: list[dict[str, Any]] = []
+    latest_ts_box: list[datetime.datetime | None] = [None]
     proj_root = claude_home / "projects"
+    hist_path = claude_home / "history.jsonl"
+    if not proj_root.is_dir() and not (hist_path.is_file() and not hist_path.is_symlink()):
+        return {
+            "status": "absent", "latest_ts": None,
+            "stats": {}, "utterances": [], "echoes": [], "review_events": [],
+        }
+    file_start_ymd = _coarse_file_start_ymd(start_ymd, since_dt)
     if proj_root.is_dir():
         for pdir in sorted(proj_root.iterdir()):
             if not pdir.is_dir():
@@ -440,32 +794,40 @@ def collect_claude(
                     stats["excluded_subagent_files"] += 1
                     continue
                 stats["scanned_project_files"] += 1
-                if not (mtime_ymd := _file_mtime_ymd(jf)) or mtime_ymd < start_ymd:
+                mtime_dt, mtime_ymd = _file_mtime_utc(jf)
+                if not mtime_ymd or mtime_ymd < file_start_ymd:
                     if mtime_ymd:
                         stats["excluded_out_of_window_files"] += 1
                     continue
-                turns: list[tuple[str, str, str]] = []
+                turns: list[tuple[str, str, str, datetime.datetime | None, str]] = []
                 try:
                     for obj in _iter_jsonl_dicts(jf):
                         if obj.get("isCompactSummary") or (cleaned := _clean_claude_record(obj)) is None:
                             continue
                         role, raw_txt = cleaned
+                        ev_dt, ev_prec = parse_utc_timestamp(obj.get("timestamp"))
+                        if ev_dt is None:
+                            ev_dt, ev_prec = mtime_dt, "mtime"
                         ymd = parse_ymd_from_ts(obj.get("timestamp")) or mtime_ymd
                         if role == "user":
                             if (txt := strip_system_wrappers(raw_txt)) and not is_automated_prompt(txt):
-                                turns.append(("user", ymd, txt))
+                                turns.append(("user", ymd, txt, ev_dt, ev_prec))
                         else:
-                            turns.append(("assistant", ymd, redact_secrets(raw_txt)[:900]))
+                            turns.append(("assistant", ymd, redact_secrets(raw_txt)[:900], ev_dt, ev_prec))
                 except OSError:
+                    stats["read_errors"] += 1
                     continue
                 if _ingest_session_turns(
                     turns, host=host, source="claude", proj_label=proj_label, is_arch=is_arch,
-                    sid=f"claude:{host}:{jf.stem}", start_ymd=start_ymd, end_ymd=end_ymd,
-                    recent_cutoff=recent_cutoff, utterances=utterances, echoes=echoes, seen_hashes=seen_hashes, asst_lookahead=1,
+                    sid=f"claude:{host}:{jf.stem}", raw_session_id=jf.stem,
+                    start_ymd=start_ymd, end_ymd=end_ymd, recent_cutoff=recent_cutoff,
+                    utterances=utterances, echoes=echoes, seen_hashes=seen_hashes, asst_lookahead=1,
+                    since_dt=since_dt, until_dt=until_dt,
+                    review_events=review_events if include_review_events else None,
+                    known_hotwords=known_hotwords, stats=stats, latest_ts_box=latest_ts_box,
                 ):
                     stats["included_project_sessions"] += 1
 
-    hist_path = claude_home / "history.jsonl"
     if hist_path.is_file() and not hist_path.is_symlink():
         hist_sessions: set[str] = set()
         try:
@@ -479,44 +841,75 @@ def collect_claude(
                 if _is_excluded_project(proj_raw, proj_label, exclude_patterns):
                     stats["excluded_history_project"] += 1
                     continue
+                ev_dt, ev_prec = parse_utc_timestamp(obj.get("timestamp"))
                 ymd = parse_ymd_from_ts(obj.get("timestamp"))
-                if not ymd or ymd < start_ymd or ymd > end_ymd:
+                if not _ts_in_window(
+                    ev_dt, ev_prec, ymd,
+                    start_ymd=start_ymd, end_ymd=end_ymd, since_dt=since_dt, until_dt=until_dt,
+                ):
                     stats["excluded_history_out_of_window"] += 1
                     continue
                 if not (text := strip_system_wrappers(str(obj.get("display", "")))) or is_automated_prompt(text):
                     stats["excluded_history_noise"] += 1
                     continue
                 is_arch = _is_archive_project(proj_raw, proj_label, archive_patterns)
-                sid = f"claude-hist:{host}:{obj.get('sessionId') or (proj_label + ':' + ymd)}"
+                raw_sid = str(obj.get("sessionId") or (proj_label + ":" + ymd))
+                sid = f"claude-hist:{host}:{raw_sid}"
                 emit_echoes = echoes if classify_session_bucket(ymd, recent_cutoff, is_arch) != "archive_hist" else None
                 if _ingest_session_turns(
-                    [("user", ymd, text)], host=host, source="claude", proj_label=proj_label, is_arch=is_arch,
-                    sid=sid, start_ymd=start_ymd, end_ymd=end_ymd, recent_cutoff=recent_cutoff,
+                    [("user", ymd, text, ev_dt, ev_prec or "date")], host=host, source="claude", proj_label=proj_label, is_arch=is_arch,
+                    sid=sid, raw_session_id=raw_sid, start_ymd=start_ymd, end_ymd=end_ymd, recent_cutoff=recent_cutoff,
                     utterances=utterances, echoes=emit_echoes, seen_hashes=seen_hashes, asst_lookahead=0,
+                    since_dt=since_dt, until_dt=until_dt,
+                    review_events=review_events if include_review_events else None,
+                    known_hotwords=known_hotwords, stats=stats, latest_ts_box=latest_ts_box,
+                    readonly_context_turns=0,
                 ):
                     hist_sessions.add(sid)
                 else:
                     stats["deduped_history_rows"] += 1
         except OSError:
-            pass
+            stats["read_errors"] += 1
         stats["included_history_sessions"] = len(hist_sessions)
     stats["included_utterances"] = len(utterances)
-    return {"stats": dict(stats), "utterances": utterances, "echoes": echoes}
+    status = "error" if stats.get("read_errors", 0) > 0 else "ok"
+    return {
+        "status": status,
+        "latest_ts": format_utc_iso(latest_ts_box[0]) or None,
+        "stats": dict(stats),
+        "utterances": utterances,
+        "echoes": echoes,
+        "review_events": review_events,
+    }
 
 
 def collect_codex(
     host: str, codex_home: Path, start_ymd: str, end_ymd: str, recent_cutoff: str,
     exclude_patterns: tuple[str, ...], archive_patterns: tuple[str, ...],
+    *,
+    since_dt: datetime.datetime | None = None,
+    until_dt: datetime.datetime | None = None,
+    known_hotwords: Sequence[str] | set[str] | frozenset[str] | None = None,
+    include_review_events: bool = True,
 ) -> dict[str, Any]:
     stats: dict[str, int] = defaultdict(int)
     utterances, echoes = [], []
+    review_events: list[dict[str, Any]] = []
+    latest_ts_box: list[datetime.datetime | None] = [None]
     root = codex_home / "sessions"
     if not root.is_dir():
-        return {"stats": {}, "utterances": [], "echoes": []}
+        return {
+            "status": "absent", "latest_ts": None,
+            "stats": {}, "utterances": [], "echoes": [], "review_events": [],
+        }
+    file_start_ymd = _coarse_file_start_ymd(start_ymd, since_dt)
     for jf in sorted(root.rglob("*.jsonl")):
-        if jf.is_symlink() or not (mtime_ymd := _file_mtime_ymd(jf)):
+        if jf.is_symlink():
             continue
-        if mtime_ymd < start_ymd:
+        mtime_dt, mtime_ymd = _file_mtime_utc(jf)
+        if not mtime_ymd:
+            continue
+        if mtime_ymd < file_start_ymd:
             stats["excluded_out_of_window"] += 1
             continue
         stats["scanned_files_in_window"] += 1
@@ -538,17 +931,26 @@ def collect_codex(
                 stats["excluded_project_cwd"] += 1
                 continue
             is_arch = _is_archive_project(cwd, proj_label, archive_patterns)
-            sid = f"codex:{host}:{pl.get('id') or jf.stem}"
+            raw_sid = str(pl.get("id") or jf.stem)
+            sid = f"codex:{host}:{raw_sid}"
             last_ymd = parse_ymd_from_ts(meta.get("timestamp")) or parse_ymd_from_ts(pl.get("timestamp")) or mtime_ymd
+            last_dt, last_prec = parse_utc_timestamp(meta.get("timestamp") or pl.get("timestamp"))
+            if last_dt is None:
+                last_dt, last_prec = mtime_dt, "mtime"
             saw_item, is_auto, checked_first = False, False, False
-            item_turns: list[tuple[str, str, str]] = []
-            resp_turns: list[tuple[str, str, str]] = []
+            item_turns: list[tuple[str, str, str, datetime.datetime | None, str]] = []
+            resp_turns: list[tuple[str, str, str, datetime.datetime | None, str]] = []
 
             for obj in gen:
                 p2 = obj.get("payload")
                 if not isinstance(p2, dict):
                     continue
                 typ = obj.get("type")
+                cand_ts = obj.get("timestamp") or p2.get("timestamp")
+                if cand_ts is not None:
+                    c_dt, c_prec = parse_utc_timestamp(cand_ts)
+                    if c_dt is not None:
+                        last_dt, last_prec = c_dt, c_prec
                 last_ymd = parse_ymd_from_ts(obj.get("timestamp")) or parse_ymd_from_ts(p2.get("timestamp")) or last_ymd
                 turn, is_item = None, False
                 if typ == "event_msg" and p2.get("type") == "item_completed":
@@ -585,9 +987,9 @@ def collect_codex(
                     checked_first = True
                     if is_automated_prompt(outer_txt) or is_automated_prompt(clean_txt):
                         continue
-                    norm = ("user", last_ymd, clean_txt)
+                    norm = ("user", last_ymd, clean_txt, last_dt, last_prec)
                 else:
-                    norm = ("assistant", last_ymd, redact_secrets(raw_txt)[:900])
+                    norm = ("assistant", last_ymd, redact_secrets(raw_txt)[:900], last_dt, last_prec)
 
                 dest = item_turns if is_item else resp_turns
                 if is_item and not saw_item:
@@ -599,6 +1001,7 @@ def collect_codex(
                 if not (dest and dest[-1][0] == norm[0] and dest[-1][2][:200] == norm[2][:200]):
                     dest.append(norm)
         except OSError:
+            stats["read_errors"] += 1
             continue
         if is_auto:
             continue
@@ -608,12 +1011,23 @@ def collect_codex(
             continue
         if _ingest_session_turns(
             turns, host=host, source="codex", proj_label=proj_label, is_arch=is_arch, sid=sid,
-            start_ymd=start_ymd, end_ymd=end_ymd, recent_cutoff=recent_cutoff,
+            raw_session_id=raw_sid, start_ymd=start_ymd, end_ymd=end_ymd, recent_cutoff=recent_cutoff,
             utterances=utterances, echoes=echoes, asst_lookahead=3,
+            since_dt=since_dt, until_dt=until_dt,
+            review_events=review_events if include_review_events else None,
+            known_hotwords=known_hotwords, stats=stats, latest_ts_box=latest_ts_box,
         ):
             stats["included_sessions"] += 1
     stats["included_utterances"] = len(utterances)
-    return {"stats": dict(stats), "utterances": utterances, "echoes": echoes}
+    status = "error" if stats.get("read_errors", 0) > 0 else "ok"
+    return {
+        "status": status,
+        "latest_ts": format_utc_iso(latest_ts_box[0]) or None,
+        "stats": dict(stats),
+        "utterances": utterances,
+        "echoes": echoes,
+        "review_events": review_events,
+    }
 
 
 def _load_full_step_map(full_path: Path, needed_steps: set[int]) -> dict[int, str]:
@@ -637,17 +1051,32 @@ def _load_full_step_map(full_path: Path, needed_steps: set[int]) -> dict[int, st
 def collect_agy(
     host: str, agy_home: Path, start_ymd: str, end_ymd: str, recent_cutoff: str,
     exclude_patterns: tuple[str, ...], archive_patterns: tuple[str, ...],
+    *,
+    since_dt: datetime.datetime | None = None,
+    until_dt: datetime.datetime | None = None,
+    known_hotwords: Sequence[str] | set[str] | frozenset[str] | None = None,
+    include_review_events: bool = True,
 ) -> dict[str, Any]:
     stats: dict[str, Any] = defaultdict(int)
     utterances, echoes = [], []
+    review_events: list[dict[str, Any]] = []
+    latest_ts_box: list[datetime.datetime | None] = [None]
     db_path, brain_dir = agy_home / "conversation_summaries.db", agy_home / "brain"
     if not brain_dir.exists() and not db_path.exists():
-        return {"stats": {}, "utterances": [], "echoes": []}
+        return {
+            "status": "absent", "latest_ts": None,
+            "stats": {}, "utterances": [], "echoes": [], "review_events": [],
+        }
     if not db_path.is_file():
-        stats.update({"db_unavailable_skipped": 1, "coverage_gap": "conversation_summaries.db missing; skipped brain/ scan"})
-        return {"stats": dict(stats), "utterances": [], "echoes": []}
+        gap = "conversation_summaries.db missing; skipped brain/ scan"
+        stats.update({"db_unavailable_skipped": 1, "coverage_gap": gap})
+        return {
+            "status": "error", "error": gap, "latest_ts": None,
+            "stats": dict(stats), "utterances": [], "echoes": [], "review_events": [],
+        }
 
-    candidates: list[tuple[str, str, str]] = []
+    file_start_ymd = _coarse_file_start_ymd(start_ymd, since_dt)
+    candidates: list[tuple[str, str, str, datetime.datetime | None]] = []
     try:
         con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
         try:
@@ -659,8 +1088,9 @@ def collect_agy(
             con.close()
         for cid, depth, parent_id, agent_name, ws, lmt in rows:
             stats["db_total_rows"] += 1
+            lmt_dt, _ = parse_utc_timestamp(lmt)
             ymd = parse_ymd_from_ts(lmt)
-            if not ymd or ymd < start_ymd:
+            if not ymd or ymd < file_start_ymd:
                 stats["excluded_out_of_window"] += 1; continue
             if depth != 0 or (parent_id and str(parent_id).strip()):
                 stats["excluded_subagent"] += 1; continue
@@ -669,12 +1099,16 @@ def collect_agy(
             ws_str = str(ws or "")
             if any(m in ws_str for m in AGY_AUTOMATED_WORKSPACE_MARKERS):
                 stats["excluded_automated_workspace"] += 1; continue
-            candidates.append((str(cid), ws_str, ymd))
+            candidates.append((str(cid), ws_str, ymd, lmt_dt))
     except Exception:
-        stats.update({"db_read_error": 1, "db_unavailable_skipped": 1, "coverage_gap": "conversation_summaries.db unreadable; skipped brain/ scan"})
-        return {"stats": dict(stats), "utterances": [], "echoes": []}
+        gap = "conversation_summaries.db unreadable; skipped brain/ scan"
+        stats.update({"db_read_error": 1, "db_unavailable_skipped": 1, "coverage_gap": gap})
+        return {
+            "status": "error", "error": gap, "latest_ts": None,
+            "stats": dict(stats), "utterances": [], "echoes": [], "review_events": [],
+        }
 
-    for cid, ws_str, fallback_ymd in candidates:
+    for cid, ws_str, fallback_ymd, fallback_dt in candidates:
         tp = brain_dir / cid / ".system_generated/logs/transcript.jsonl"
         tfp = brain_dir / cid / ".system_generated/logs/transcript_full.jsonl"
         if not tp.is_file() or tp.is_symlink():
@@ -702,12 +1136,14 @@ def collect_agy(
                     if "content" in (obj.get("truncated_fields") or []) and obj.get("step_index") is not None:
                         trunc_steps.add(int(obj["step_index"]))
         except OSError:
+            stats["read_errors"] += 1
             continue
         full_map = _load_full_step_map(tfp, trunc_steps)
         if full_map:
             stats["truncated_steps_recovered"] += len(full_map)
 
-        turns, is_auto, checked_first = [], False, False
+        turns: list[tuple[str, str, str, datetime.datetime | None, str]] = []
+        is_auto, checked_first = False, False
         for ev in raw_events:
             si = ev.get("step_index")
             recovered = full_map.get(si) if (isinstance(si, int) and not isinstance(si, bool)) else None
@@ -715,6 +1151,9 @@ def collect_agy(
             if cleaned is None:
                 continue
             role, raw_txt = cleaned
+            ev_dt, ev_prec = parse_utc_timestamp(ev.get("created_at"))
+            if ev_dt is None:
+                ev_dt, ev_prec = fallback_dt, ("mtime" if fallback_dt else "date")
             ev_ymd = parse_ymd_from_ts(ev.get("created_at")) or fallback_ymd
             if role == "user":
                 if not checked_first:
@@ -724,9 +1163,9 @@ def collect_agy(
                     if raw_txt.startswith("[agy-run]") or ("plies played" in raw_txt and "FEN:" in raw_txt):
                         is_auto = True; stats["excluded_auto_fallback"] += 1; break
                 if (txt := strip_system_wrappers(raw_txt)) and not is_automated_prompt(txt):
-                    turns.append(("user", ev_ymd, txt))
+                    turns.append(("user", ev_ymd, txt, ev_dt, ev_prec))
             else:
-                turns.append(("assistant", ev_ymd, redact_secrets(raw_txt)[:900]))
+                turns.append(("assistant", ev_ymd, redact_secrets(raw_txt)[:900], ev_dt, ev_prec))
 
         if is_auto:
             continue
@@ -734,12 +1173,23 @@ def collect_agy(
             stats["excluded_zero_user_input"] += 1; continue
         if _ingest_session_turns(
             turns, host=host, source="agy", proj_label=proj_label, is_arch=is_arch, sid=f"agy:{host}:{cid}",
-            start_ymd=start_ymd, end_ymd=end_ymd, recent_cutoff=recent_cutoff,
+            raw_session_id=cid, start_ymd=start_ymd, end_ymd=end_ymd, recent_cutoff=recent_cutoff,
             utterances=utterances, echoes=echoes, asst_lookahead=4,
+            since_dt=since_dt, until_dt=until_dt,
+            review_events=review_events if include_review_events else None,
+            known_hotwords=known_hotwords, stats=stats, latest_ts_box=latest_ts_box,
         ):
             stats["included_sessions"] += 1
     stats["included_utterances"] = len(utterances)
-    return {"stats": dict(stats), "utterances": utterances, "echoes": echoes}
+    status = "error" if stats.get("read_errors", 0) > 0 else "ok"
+    return {
+        "status": status,
+        "latest_ts": format_utc_iso(latest_ts_box[0]) or None,
+        "stats": dict(stats),
+        "utterances": utterances,
+        "echoes": echoes,
+        "review_events": review_events,
+    }
 
 
 def _compute_window(days: int) -> tuple[str, str, str]:
@@ -754,31 +1204,98 @@ def _normalize_scope_patterns(patterns: Sequence[str]) -> list[str]:
     return sorted({p.strip() for p in patterns if isinstance(p, str) and p.strip()})
 
 
+def _source_status_meta(block: Mapping[str, Any]) -> dict[str, Any]:
+    meta: dict[str, Any] = {
+        "status": str(block.get("status") or ("ok" if block.get("exists", True) else "absent")),
+        "latest_ts": block.get("latest_ts"),
+    }
+    if err := block.get("error"):
+        meta["error"] = str(err)
+    return meta
+
+
 def collect_local(
     *, host: str, days: int, transcripts_dir: Path, eval_runs_dir: Path, include_eval_runs: bool,
     no_agent_sessions: bool, exclude_patterns: tuple[str, ...], archive_patterns: tuple[str, ...],
     start_ymd: str | None = None, end_ymd: str | None = None, recent_cutoff: str | None = None,
+    since_ts: str | None = None, until_ts: str | None = None,
+    known_hotwords: Sequence[str] | set[str] | frozenset[str] | None = None,
+    include_review_events: bool = True,
 ) -> dict[str, Any]:
+    since_dt: datetime.datetime | None = None
+    until_dt: datetime.datetime | None = None
+    if since_ts is not None:
+        since_dt, _ = parse_utc_timestamp(since_ts, is_end=False)
+        if since_dt is None:
+            raise ValueError(f"invalid --since timestamp: {since_ts!r}")
+    if until_ts is not None:
+        until_dt, _ = parse_utc_timestamp(until_ts, is_end=True)
+        if until_dt is None:
+            raise ValueError(f"invalid --until timestamp: {until_ts!r}")
+    if since_dt is not None and until_dt is not None and since_dt > until_dt:
+        raise ValueError(f"--since ({since_ts}) must not be after --until ({until_ts})")
+
     calc_start, calc_end, calc_recent = _compute_window(days)
+    if since_dt is not None and start_ymd is None:
+        start_ymd = since_dt.astimezone(datetime.timezone.utc).strftime("%Y-%m-%d")
+    if until_dt is not None and end_ymd is None:
+        end_ymd = until_dt.astimezone(datetime.timezone.utc).strftime("%Y-%m-%d")
     start_ymd = start_ymd or calc_start
     end_ymd = end_ymd or calc_end
-    recent_cutoff = recent_cutoff or calc_recent
-    empty: dict[str, Any] = {"stats": {}, "utterances": [], "echoes": []}
+    if recent_cutoff is None:
+        if until_dt is not None:
+            recent_cutoff = (until_dt.astimezone(datetime.timezone.utc).date() - datetime.timedelta(days=min(30, max(1, days)))).strftime("%Y-%m-%d")
+        else:
+            recent_cutoff = calc_recent
+
+    skipped: dict[str, Any] = {"status": "absent", "latest_ts": None, "stats": {}, "utterances": [], "echoes": [], "review_events": []}
+    tr_res = collect_transcripts(
+        host, transcripts_dir, start_ymd, end_ymd,
+        since_dt=since_dt, until_dt=until_dt, known_hotwords=known_hotwords,
+        include_review_events=include_review_events,
+    )
+    ev_res = collect_eval_runs(host, eval_runs_dir, include_eval_runs)
+    claude_res = skipped if no_agent_sessions else collect_claude(
+        host, resolve_claude_home(), start_ymd, end_ymd, recent_cutoff, exclude_patterns, archive_patterns,
+        since_dt=since_dt, until_dt=until_dt, known_hotwords=known_hotwords,
+        include_review_events=include_review_events,
+    )
+    codex_res = skipped if no_agent_sessions else collect_codex(
+        host, resolve_codex_home(), start_ymd, end_ymd, recent_cutoff, exclude_patterns, archive_patterns,
+        since_dt=since_dt, until_dt=until_dt, known_hotwords=known_hotwords,
+        include_review_events=include_review_events,
+    )
+    agy_res = skipped if no_agent_sessions else collect_agy(
+        host, resolve_agy_home(), start_ymd, end_ymd, recent_cutoff, exclude_patterns, archive_patterns,
+        since_dt=since_dt, until_dt=until_dt, known_hotwords=known_hotwords,
+        include_review_events=include_review_events,
+    )
+    win_obj: dict[str, Any] = {"start_ymd": start_ymd, "end_ymd": end_ymd, "days": days}
+    if since_dt is not None:
+        win_obj["since_ts"] = format_utc_iso(since_dt)
+    if until_dt is not None:
+        win_obj["until_ts"] = format_utc_iso(until_dt)
     return {
         "schema_version": SCHEMA_VERSION, "host": host,
-        "collected_at": datetime.datetime.now().isoformat(timespec="seconds"),
-        "window": {"start_ymd": start_ymd, "end_ymd": end_ymd, "days": days},
+        "collected_at": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
+        "window": win_obj,
         "scope": {
             "include_eval_runs": bool(include_eval_runs),
             "no_agent_sessions": bool(no_agent_sessions),
             "exclude_project": _normalize_scope_patterns(exclude_patterns),
             "archive_project": _normalize_scope_patterns(archive_patterns),
         },
-        "transcripts": collect_transcripts(host, transcripts_dir, start_ymd, end_ymd),
-        "eval_runs": collect_eval_runs(host, eval_runs_dir, include_eval_runs),
-        "claude": empty if no_agent_sessions else collect_claude(host, resolve_claude_home(), start_ymd, end_ymd, recent_cutoff, exclude_patterns, archive_patterns),
-        "codex": empty if no_agent_sessions else collect_codex(host, resolve_codex_home(), start_ymd, end_ymd, recent_cutoff, exclude_patterns, archive_patterns),
-        "agy": empty if no_agent_sessions else collect_agy(host, Path.home() / ".gemini/antigravity-cli", start_ymd, end_ymd, recent_cutoff, exclude_patterns, archive_patterns),
+        "sources": {
+            "transcripts": _source_status_meta(tr_res),
+            "claude": _source_status_meta(claude_res),
+            "codex": _source_status_meta(codex_res),
+            "agy": _source_status_meta(agy_res),
+        },
+        "transcripts": tr_res,
+        "eval_runs": ev_res,
+        "claude": claude_res,
+        "codex": codex_res,
+        "agy": agy_res,
     }
 
 
@@ -1086,7 +1603,7 @@ def _find_git_root(start: Path) -> Path | None:
 
 
 def _build_forbidden_roots(transcripts_dir: Path, eval_runs_dir: Path) -> list[Path]:
-    raw = [_REPO_ROOT, transcripts_dir, eval_runs_dir, resolve_claude_home(), resolve_codex_home(), Path.home() / ".gemini/antigravity-cli"]
+    raw = [_REPO_ROOT, transcripts_dir, eval_runs_dir, resolve_claude_home(), resolve_codex_home(), resolve_agy_home()]
     if (app_home := resolve_app_home_dir()) is not None:
         raw.append(app_home)
     if (cwd_git := _find_git_root(Path.cwd())) is not None:
@@ -1447,6 +1964,7 @@ def _collect_local_summary(payload: dict[str, Any], out_file: Path) -> dict[str,
     tr, ev = payload.get("transcripts") or {}, payload.get("eval_runs") or {}
     return {
         "out_file": str(out_file),
+        "sources": payload.get("sources") or {},
         "counts": {
             "transcript_utterances": len(tr.get("utterances") or []), "transcript_pairs": len(tr.get("pairs") or []),
             "eval_samples": len(ev.get("samples") or []),
@@ -1454,6 +1972,10 @@ def _collect_local_summary(payload: dict[str, Any], out_file: Path) -> dict[str,
             "codex_utterances": len((payload.get("codex") or {}).get("utterances") or []),
             "agy_utterances": len((payload.get("agy") or {}).get("utterances") or []),
             "echoes": sum(len((payload.get(k) or {}).get("echoes") or []) for k in ("claude", "codex", "agy")),
+            "review_events": (
+                len(tr.get("review_events") or [])
+                + sum(len((payload.get(k) or {}).get("review_events") or []) for k in ("claude", "codex", "agy"))
+            ),
         },
     }
 
@@ -1461,6 +1983,8 @@ def _collect_local_summary(payload: dict[str, Any], out_file: Path) -> dict[str,
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Read-only corpus extractor for agent-voice-input personal hotwords curation.")
     parser.add_argument("--days", type=int, default=30, help="Lookback window in days (default: 30)")
+    parser.add_argument("--since", type=str, default=None, help="Incremental start timestamp (tz-aware ISO-8601 or YYYY-MM-DD, compared in UTC)")
+    parser.add_argument("--until", type=str, default=None, help="Incremental end timestamp (tz-aware ISO-8601 or YYYY-MM-DD, compared in UTC)")
     parser.add_argument("--transcripts-dir", type=Path, default=None, help="Override archived transcripts directory")
     parser.add_argument("--eval-runs-dir", type=Path, default=None, help="Override eval-runs directory")
     parser.add_argument("--include-eval-runs", action="store_true", help="Include eval-runs replay files and asr_cache.json")
@@ -1480,12 +2004,30 @@ def main(argv: list[str] | None = None) -> int:
     if args.out_file and not args.collect_local:
         parser.error("--out-file can only be used with --collect-local")
 
+    since_dt: datetime.datetime | None = None
+    until_dt: datetime.datetime | None = None
+    if args.since is not None:
+        since_dt, _ = parse_utc_timestamp(args.since, is_end=False)
+        if since_dt is None:
+            parser.error(f"invalid --since timestamp: {args.since!r}")
+    if args.until is not None:
+        until_dt, _ = parse_utc_timestamp(args.until, is_end=True)
+        if until_dt is None:
+            parser.error(f"invalid --until timestamp: {args.until!r}")
+    if since_dt is not None and until_dt is not None and since_dt > until_dt:
+        parser.error("--since must not be after --until")
+
     transcripts_dir = args.transcripts_dir.expanduser() if args.transcripts_dir else resolve_archive_transcripts_dir(create=False)
     eval_runs_dir = args.eval_runs_dir.expanduser() if args.eval_runs_dir else (resolve_cache_dir() / "eval-runs")
     forbidden_roots = _build_forbidden_roots(transcripts_dir, eval_runs_dir)
     exclude_patterns = tuple(p.strip() for p in args.exclude_project if p and p.strip())
     archive_patterns = tuple(p.strip() for p in args.archive_project if p and p.strip())
     start_ymd, end_ymd, recent_cutoff = _compute_window(args.days)
+    if since_dt is not None:
+        start_ymd = since_dt.astimezone(datetime.timezone.utc).strftime("%Y-%m-%d")
+    if until_dt is not None:
+        end_ymd = until_dt.astimezone(datetime.timezone.utc).strftime("%Y-%m-%d")
+        recent_cutoff = (until_dt.astimezone(datetime.timezone.utc).date() - datetime.timedelta(days=min(30, max(1, args.days)))).strftime("%Y-%m-%d")
 
     try:
         if args.collect_local:
@@ -1517,6 +2059,7 @@ def main(argv: list[str] | None = None) -> int:
         include_eval_runs=args.include_eval_runs, no_agent_sessions=args.no_agent_sessions,
         exclude_patterns=exclude_patterns, archive_patterns=archive_patterns,
         start_ymd=start_ymd, end_ymd=end_ymd, recent_cutoff=recent_cutoff,
+        since_ts=args.since, until_ts=args.until,
     )
     if args.collect_local:
         assert out_file_path is not None
