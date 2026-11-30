@@ -5132,6 +5132,12 @@ def _cmd_hotwords(args: argparse.Namespace, cfg: Config, env: dict[str, str]) ->
         active_general = report["active_general"]
         active_agent_sim = report["active_agent_sim"]
         stage2_summary = report["stage2_summary"]
+        suppress_block: dict[str, Any] = {
+            "path": str(chk.suppress_path) if chk.suppress_path is not None else None,
+            "exists": chk.suppress_exists,
+            "warnings": list(chk.suppress_warnings),
+            "conflicts": [c.as_dict() for c in chk.suppress_conflicts],
+        }
 
         if not query_terms:
             if as_json:
@@ -5158,6 +5164,7 @@ def _cmd_hotwords(args: argparse.Namespace, cfg: Config, env: dict[str, str]) ->
                     "parser_warnings": list(chk.parser_warnings),
                     "write_errors": list(chk.write_errors),
                     "write_warnings": list(chk.write_warnings),
+                    "suppress": suppress_block,
                     "stage1_budgets": {
                         "active_general": active_general.as_dict(),
                         "active_agent_70_30": {
@@ -5187,6 +5194,10 @@ def _cmd_hotwords(args: argparse.Namespace, cfg: Config, env: dict[str, str]) ->
                 print(f"  [WRITE ERROR] {msg}")
             for msg in chk.write_warnings:
                 print(f"  [WRITE WARN]  {msg}")
+            for msg in chk.suppress_warnings:
+                print(f"  [SUPPRESS WARN] {msg}")
+            for sc in chk.suppress_conflicts:
+                print(f"  [SUPPRESS WARN] {sc.message}")
             print(f"Active ASR quota (general 100%): {format_budget_line(active_general, name=eff_asr)}")
             print(
                 f"Active ASR quota (agent 70%):    {format_budget_line(active_agent_sim, name=eff_asr)} "
@@ -5325,6 +5336,11 @@ def _cmd_hotwords(args: argparse.Namespace, cfg: Config, env: dict[str, str]) ->
             else:
                 match_type = "none"
 
+            sup_table = chk.suppress_table
+            suppressed_whole = bool(sup_table is not None and sup_table.is_whole_suppressed(q_clean))
+            suppressed_aliases = (
+                list(sup_table.suppressed_aliases_for(q_clean)) if sup_table is not None else []
+            )
             queries_out.append(
                 {
                     "query": q_clean,
@@ -5350,6 +5366,8 @@ def _cmd_hotwords(args: argparse.Namespace, cfg: Config, env: dict[str, str]) ->
                     "alias_matches": alias_matches,
                     "has_conflict": bool(conflicts),
                     "conflicts": conflicts,
+                    "suppressed_whole": suppressed_whole,
+                    "suppressed_aliases": suppressed_aliases,
                 }
             )
 
@@ -5368,6 +5386,7 @@ def _cmd_hotwords(args: argparse.Namespace, cfg: Config, env: dict[str, str]) ->
                 },
                 "stage2_status": report["stage2_status"],
                 "parser_warnings": list(chk.parser_warnings) if chk.has_read_error else [],
+                "suppress": suppress_block,
                 "queries": queries_out,
             }
             print(_json_dumps_stdout(q_payload, indent=2))
@@ -5377,29 +5396,38 @@ def _cmd_hotwords(args: argparse.Namespace, cfg: Config, env: dict[str, str]) ->
         if chk.has_read_error:
             for msg in chk.parser_warnings:
                 print(f"  [READ ERROR] {msg}")
+        for msg in chk.suppress_warnings:
+            print(f"  [SUPPRESS WARN] {msg}")
         for q_item in queries_out:
             if not q_item["found"]:
                 print(f"  {q_item['query']}: not found")
-                continue
-            c_info = q_item["canonical"]
-            if c_info is not None:
-                lines_s = ", ".join(str(ln) for ln in c_info["lines"]) or "?"
-                if c_info["active"]:
-                    pin_s = "pinned" if c_info["pinned"] else "unpinned"
-                    al_s = f", aliases={', '.join(c_info['aliases'])}" if c_info["aliases"] else ""
-                    print(f"  {q_item['query']} -> canonical {c_info['term']!r} (line {lines_s}, {pin_s}{al_s})")
-                    if c_info["selection"] is not None:
-                        print(f"    {_format_term_selection_summary(c_info['selection'], asr_label=eff_asr)}")
-                else:
-                    print(f"  {q_item['query']} -> canonical {c_info['term']!r} (line {lines_s}, inactive on read side)")
-            for am in q_item["alias_matches"]:
-                lines_s = ", ".join(str(ln) for ln in am["lines"]) or "?"
-                eff_s = "effective" if am["effective"] else "hidden"
-                print(f"  {q_item['query']} -> alias of {am['owner']!r} (line {lines_s}, {eff_s})")
-                if am["selection"] is not None:
-                    print(f"    {_format_term_selection_summary(am['selection'], asr_label=eff_asr)}")
-            for c_msg in q_item["conflicts"]:
-                print(f"    [CONFLICT] {c_msg}")
+            else:
+                c_info = q_item["canonical"]
+                if c_info is not None:
+                    lines_s = ", ".join(str(ln) for ln in c_info["lines"]) or "?"
+                    if c_info["active"]:
+                        pin_s = "pinned" if c_info["pinned"] else "unpinned"
+                        al_s = f", aliases={', '.join(c_info['aliases'])}" if c_info["aliases"] else ""
+                        print(f"  {q_item['query']} -> canonical {c_info['term']!r} (line {lines_s}, {pin_s}{al_s})")
+                        if c_info["selection"] is not None:
+                            print(f"    {_format_term_selection_summary(c_info['selection'], asr_label=eff_asr)}")
+                    else:
+                        print(f"  {q_item['query']} -> canonical {c_info['term']!r} (line {lines_s}, inactive on read side)")
+                for am in q_item["alias_matches"]:
+                    lines_s = ", ".join(str(ln) for ln in am["lines"]) or "?"
+                    eff_s = "effective" if am["effective"] else "hidden"
+                    print(f"  {q_item['query']} -> alias of {am['owner']!r} (line {lines_s}, {eff_s})")
+                    if am["selection"] is not None:
+                        print(f"    {_format_term_selection_summary(am['selection'], asr_label=eff_asr)}")
+                for c_msg in q_item["conflicts"]:
+                    print(f"    [CONFLICT] {c_msg}")
+            if q_item["suppressed_whole"]:
+                print("    [SUPPRESS WARN] suppressed as a whole term in suppress.txt")
+            if q_item["suppressed_aliases"]:
+                print(
+                    f"    [SUPPRESS WARN] suppressed aliases in suppress.txt: "
+                    f"{', '.join(q_item['suppressed_aliases'])}"
+                )
         return 1 if chk.has_read_error else 0
 
     raw_terms = list(getattr(args, "terms", ()) or ())

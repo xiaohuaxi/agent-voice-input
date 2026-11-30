@@ -108,10 +108,12 @@ def _validate_raw_untruncated(
     hw: Any,
     raw_text: str,
     table: Any,
-) -> tuple[list[str], list[str]]:
+) -> tuple[list[str], list[str], dict[str, tuple[str, ...]]]:
     """Validate raw untruncated lines with write-side rules before read-side drops/truncation."""
-    cli_errors, cli_warnings = hw.validate_hotwords_raw_text(raw_text, table=table)
-    return list(cli_errors), list(cli_warnings)
+    cli_errors, cli_warnings, _, _, raw_aliases_by_term, _, _ = hw._scan_hotwords_raw_text(
+        raw_text, table=table
+    )
+    return list(cli_errors), list(cli_warnings), raw_aliases_by_term
 
 
 def _normalized_personal_maps(
@@ -247,16 +249,19 @@ def _track_agent_personal_outcomes(
     return fallback_kept, fallback_dropped
 
 
-def validate_candidate(path: Path, *, allow_2char_warnings: bool = False) -> dict[str, Any]:
-    hw, builtin_terms = _import_repo_modules()
-    target = path.expanduser()
-    raw_text, file_bytes, read_err = _read_bounded_regular(hw, target)
-    if read_err or raw_text is None:
-        return {"ok": False, "error": read_err or f"failed to read hotwords file: {target}"}
+def _ordered_ci_diff(old_seq: list[str] | tuple[str, ...], new_seq: list[str] | tuple[str, ...]) -> tuple[list[str], list[str]]:
+    old_lows = {w.lower() for w in old_seq}
+    new_lows = {w.lower() for w in new_seq}
+    newly_kept = [w for w in new_seq if w.lower() not in old_lows]
+    newly_dropped = [w for w in old_seq if w.lower() not in new_lows]
+    return newly_kept, newly_dropped
 
-    table = hw.parse_hotwords_text(raw_text, path=target, exists=True, size_limit_exceeded=False)
-    cli_errors, cli_warnings = _validate_raw_untruncated(hw, raw_text, table)
 
+def _compute_projections(
+    hw: Any,
+    builtin_terms: tuple[str, ...],
+    table: Any,
+) -> dict[str, Any]:
     pinned_entries = [e for e in table.entries if e.pinned]
     aliased_only = [e for e in table.entries if (not e.pinned and e.aliases)]
     plain_entries = [e for e in table.entries if (not e.pinned and not e.aliases)]
@@ -282,6 +287,7 @@ def validate_candidate(path: Path, *, allow_2char_warnings: bool = False) -> dic
     )
 
     stage1_report: list[dict[str, Any]] = []
+    stage1_full: list[dict[str, Any]] = []
     for prov, model in PROJECTION_PROVIDERS:
         spec = hw.resolve_hotwords_quota_spec(prov, model=model)
         rg = hw.project_stage1_hotwords(ctx_general, prov, model=model)
@@ -335,8 +341,194 @@ def validate_candidate(path: Path, *, allow_2char_warnings: bool = False) -> dic
                 "pinned_dropped": a_pinned_dropped,
             },
         })
+        stage1_full.append({
+            "provider": rg.label,
+            "model": model,
+            "general_kept": list(rg.kept),
+            "general_used_chars": rg.used_chars,
+            "general_pinned_kept_count": g_pinned_kept_count,
+            "general_pinned_dropped": g_pinned_dropped,
+            "agent_personal_kept": list(personal_kept_a),
+            "agent_used_chars": ra.used_chars,
+            "agent_pinned_kept_count": a_pinned_kept_count,
+            "agent_pinned_dropped": a_pinned_dropped,
+        })
 
-    s2 = hw.summarize_stage2_hotwords_budget(table, use_cache=False)
+    ordered_s2 = hw.order_stage2_entries(table.entries)
+    s2_kept, s2_dropped, s2_used_chars = hw.budget_stage2_hotwords(ordered_s2)
+    return {
+        "tiers": {
+            "pinned": len(pinned_entries),
+            "aliased_only": len(aliased_only),
+            "plain": len(plain_entries),
+            "total_aliased_entries": sum(1 for e in table.entries if e.aliases),
+            "total_aliases": total_aliases,
+        },
+        "pinned_terms": list(pinned_terms),
+        "top35_whisper_chars": top35_whisper_chars,
+        "stage1": stage1_report,
+        "stage1_full": stage1_full,
+        "stage2": {
+            "kept": len(s2_kept),
+            "dropped": len(s2_dropped),
+            "used_chars": s2_used_chars,
+            "max_items": hw.STAGE2_HOTWORDS_MAX_ITEMS,
+            "max_chars": hw.STAGE2_HOTWORDS_MAX_CHARS,
+            "first_dropped": [e.term for e in s2_dropped[:5]],
+        },
+        "stage2_full": {
+            "kept_terms": [e.term for e in s2_kept],
+            "dropped_terms": [e.term for e in s2_dropped],
+            "used_chars": s2_used_chars,
+            "total_aliases": total_aliases,
+        },
+    }
+
+
+def _compute_baseline_diff(
+    baseline_path: Path,
+    base_table: Any,
+    base_proj: dict[str, Any],
+    cand_table: Any,
+    cand_proj: dict[str, Any],
+) -> dict[str, Any]:
+    old_pins = base_proj["pinned_terms"]
+    new_pins = cand_proj["pinned_terms"]
+    pinned_added, pinned_removed = _ordered_ci_diff(old_pins, new_pins)
+    old_pin_lows = {w.lower() for w in old_pins}
+    new_pin_lows = {w.lower() for w in new_pins}
+    common_old = [w.lower() for w in old_pins if w.lower() in new_pin_lows]
+    common_new = [w.lower() for w in new_pins if w.lower() in old_pin_lows]
+    pinned_reordered = common_old != common_new
+    pinned_changed = bool(pinned_added or pinned_removed or pinned_reordered)
+
+    stage1_diffs: list[dict[str, Any]] = []
+    for old_row, new_row in zip(base_proj["stage1_full"], cand_proj["stage1_full"]):
+        g_in, g_out = _ordered_ci_diff(old_row["general_kept"], new_row["general_kept"])
+        g_pin_in, _ = _ordered_ci_diff(old_row["general_pinned_dropped"], new_row["general_pinned_dropped"])
+        a_in, a_out = _ordered_ci_diff(old_row["agent_personal_kept"], new_row["agent_personal_kept"])
+        a_pin_in, _ = _ordered_ci_diff(old_row["agent_pinned_dropped"], new_row["agent_pinned_dropped"])
+        stage1_diffs.append({
+            "provider": new_row["provider"],
+            "model": new_row["model"],
+            "general": {
+                "kept_delta": len(new_row["general_kept"]) - len(old_row["general_kept"]),
+                "used_chars_delta": new_row["general_used_chars"] - old_row["general_used_chars"],
+                "pinned_kept_delta": (
+                    new_row["general_pinned_kept_count"] - old_row["general_pinned_kept_count"]
+                ),
+                "newly_kept": g_in,
+                "newly_dropped": g_out,
+                "pinned_dropped": list(new_row["general_pinned_dropped"]),
+                "newly_pinned_dropped": g_pin_in,
+            },
+            "agent_20dyn": {
+                "personal_kept_delta": (
+                    len(new_row["agent_personal_kept"]) - len(old_row["agent_personal_kept"])
+                ),
+                "used_chars_delta": new_row["agent_used_chars"] - old_row["agent_used_chars"],
+                "pinned_kept_delta": (
+                    new_row["agent_pinned_kept_count"] - old_row["agent_pinned_kept_count"]
+                ),
+                "newly_kept": a_in,
+                "newly_dropped": a_out,
+                "pinned_dropped": list(new_row["agent_pinned_dropped"]),
+                "newly_pinned_dropped": a_pin_in,
+            },
+        })
+
+    s2_in, s2_out = _ordered_ci_diff(
+        base_proj["stage2_full"]["kept_terms"], cand_proj["stage2_full"]["kept_terms"]
+    )
+    aliases_delta = (
+        cand_proj["stage2_full"]["total_aliases"] - base_proj["stage2_full"]["total_aliases"]
+    )
+    return {
+        "baseline_path": str(baseline_path),
+        "entries_delta": len(cand_table.entries) - len(base_table.entries),
+        "total_aliases_delta": aliases_delta,
+        "pinned": {
+            "changed": pinned_changed,
+            "added": pinned_added,
+            "removed": pinned_removed,
+            "reordered": pinned_reordered,
+        },
+        "stage1": stage1_diffs,
+        "stage2": {
+            "kept_delta": (
+                len(cand_proj["stage2_full"]["kept_terms"])
+                - len(base_proj["stage2_full"]["kept_terms"])
+            ),
+            "used_chars_delta": (
+                cand_proj["stage2_full"]["used_chars"] - base_proj["stage2_full"]["used_chars"]
+            ),
+            "aliases_delta": aliases_delta,
+            "newly_kept": s2_in,
+            "newly_dropped": s2_out,
+            "pinned_changed": pinned_changed,
+            "pinned_added": pinned_added,
+            "pinned_removed": pinned_removed,
+            "pinned_reordered": pinned_reordered,
+        },
+    }
+
+
+def validate_candidate(
+    path: Path,
+    *,
+    allow_2char_warnings: bool = False,
+    baseline: Path | None = None,
+    suppress: Path | None = None,
+) -> dict[str, Any]:
+    hw, builtin_terms = _import_repo_modules()
+    target = path.expanduser()
+    raw_text, file_bytes, read_err = _read_bounded_regular(hw, target)
+    if read_err or raw_text is None:
+        return {"ok": False, "error": read_err or f"failed to read hotwords file: {target}"}
+
+    table = hw.parse_hotwords_text(raw_text, path=target, exists=True, size_limit_exceeded=False)
+    cli_errors, cli_warnings, raw_aliases_by_term = _validate_raw_untruncated(hw, raw_text, table)
+    cand_proj = _compute_projections(hw, builtin_terms, table)
+
+    baseline_diff: dict[str, Any] | None = None
+    if baseline is not None:
+        base_target = baseline.expanduser()
+        base_raw, _, base_err = _read_bounded_regular(hw, base_target)
+        if base_err or base_raw is None:
+            return {"ok": False, "error": f"baseline: {base_err or f'failed to read {base_target}'}"}
+        base_table = hw.parse_hotwords_text(
+            base_raw, path=base_target, exists=True, size_limit_exceeded=False
+        )
+        base_proj = _compute_projections(hw, builtin_terms, base_table)
+        baseline_diff = _compute_baseline_diff(base_target, base_table, base_proj, table, cand_proj)
+
+    suppress_report: dict[str, Any] | None = None
+    suppress_ok = True
+    if suppress is not None:
+        sup_target = suppress.expanduser()
+        sup_table = hw.load_suppress_table(sup_target)
+        if not sup_table.exists and not sup_table.has_read_error:
+            sup_warnings = [f"suppress file not found: {sup_target}"]
+            sup_conflicts: tuple[Any, ...] = ()
+            suppress_ok = False
+        else:
+            sup_warnings = sup_table.diagnostic_warnings()
+            sup_conflicts = (
+                hw.find_suppress_conflicts(table, sup_table, raw_aliases_by_term=raw_aliases_by_term)
+                if not sup_table.has_read_error
+                else ()
+            )
+            suppress_ok = (len(sup_warnings) == 0 and len(sup_conflicts) == 0)
+        suppress_report = {
+            "path": str(sup_target),
+            "exists": sup_table.exists,
+            "ok": suppress_ok,
+            "whole_terms": len(sup_table.whole_terms),
+            "alias_rules": sum(len(v) for v in sup_table.suppressed_aliases.values()),
+            "warnings": sup_warnings,
+            "conflicts": [c.as_dict() for c in sup_conflicts],
+        }
+
     parser_warnings = table.diagnostic_warnings()
     blocking_cli_warnings = [] if allow_2char_warnings else cli_warnings
     ok = (
@@ -345,37 +537,42 @@ def validate_candidate(path: Path, *, allow_2char_warnings: bool = False) -> dic
         and table.warnings_count == 0
         and not cli_errors
         and not blocking_cli_warnings
+        and suppress_ok
     )
 
-    return {
+    result: dict[str, Any] = {
         "ok": ok,
         "path": str(target),
         "bytes": file_bytes,
         "max_bytes": hw.HOTWORDS_MAX_BYTES,
         "entries": len(table.entries),
         "max_entries": hw.HOTWORDS_MAX_ENTRIES,
-        "tiers": {
-            "pinned": len(pinned_entries),
-            "aliased_only": len(aliased_only),
-            "plain": len(plain_entries),
-            "total_aliased_entries": sum(1 for e in table.entries if e.aliases),
-            "total_aliases": total_aliases,
-        },
-        "top35_whisper_chars": top35_whisper_chars,
+        "tiers": cand_proj["tiers"],
+        "top35_whisper_chars": cand_proj["top35_whisper_chars"],
         "parser_warnings_count": table.warnings_count,
         "parser_warnings": parser_warnings,
         "cli_errors": cli_errors,
         "cli_warnings": cli_warnings,
-        "stage1": stage1_report,
-        "stage2": {
-            "kept": s2.kept_count,
-            "dropped": s2.dropped_count,
-            "used_chars": s2.used_chars,
-            "max_items": s2.max_items,
-            "max_chars": s2.max_chars,
-            "first_dropped": list(s2.dropped[:5]),
-        },
+        "stage1": cand_proj["stage1"],
+        "stage2": cand_proj["stage2"],
     }
+    if suppress_report is not None:
+        result["suppress"] = suppress_report
+    if baseline_diff is not None:
+        result["baseline_diff"] = baseline_diff
+    return result
+
+
+def _fmt_signed(n: int) -> str:
+    return f"+{n}" if n > 0 else str(n)
+
+
+def _fmt_terms_preview(items: list[str], limit: int = 8) -> str:
+    if not items:
+        return "[]"
+    head = items[:limit]
+    tail = f", +{len(items) - limit} more" if len(items) > limit else ""
+    return f"{head}{tail}"
 
 
 def _print_human(res: dict[str, Any]) -> None:
@@ -403,6 +600,18 @@ def _print_human(res: dict[str, Any]) -> None:
         print(f"    [CLI ERROR] {e}")
     for w in res["cli_warnings"]:
         print(f"    [CLI WARN] {w}")
+    sup = res.get("suppress")
+    if sup is not None:
+        sup_status = "PASS" if sup["ok"] else "FAIL"
+        print(
+            f"  Suppress [{sup_status}]: {sup['path']} "
+            f"(whole={sup['whole_terms']}, aliases={sup['alias_rules']}, "
+            f"warnings={len(sup['warnings'])}, conflicts={len(sup['conflicts'])})"
+        )
+        for w in sup["warnings"]:
+            print(f"    [SUPPRESS ERROR] {w}")
+        for c in sup["conflicts"]:
+            print(f"    [SUPPRESS CONFLICT] {c['message']}")
     print("  Stage 1 projections (agent mode uses 20 sample dynamic terms + builtin backfill):")
     for row in res["stage1"]:
         cap = f"{row['max_terms']} terms" + (f" / {row['max_chars']} chars" if row["max_chars"] else "")
@@ -431,6 +640,42 @@ def _print_human(res: dict[str, Any]) -> None:
         f"  Stage 2 budget: {s2['kept']}/{s2['max_items']} items, "
         f"{s2['used_chars']}/{s2['max_chars']} chars (dropped={s2['dropped']}{tail})"
     )
+    bdiff = res.get("baseline_diff")
+    if bdiff is not None:
+        print(
+            f"  Baseline diff (vs {bdiff['baseline_path']}): "
+            f"entries={_fmt_signed(bdiff['entries_delta'])}, aliases={_fmt_signed(bdiff['total_aliases_delta'])}"
+        )
+        pinfo = bdiff["pinned"]
+        if pinfo["changed"]:
+            print(
+                f"    [PINNED CHANGED — invalidates Stage 2 Block 0 prefix cache] "
+                f"added={pinfo['added']}, removed={pinfo['removed']}, reordered={pinfo['reordered']}"
+            )
+        for row in bdiff["stage1"]:
+            gd = row["general"]
+            ad = row["agent_20dyn"]
+            if (
+                gd["newly_kept"]
+                or gd["newly_dropped"]
+                or ad["newly_kept"]
+                or ad["newly_dropped"]
+                or gd["used_chars_delta"]
+                or ad["used_chars_delta"]
+            ):
+                print(
+                    f"    - {row['provider']}: "
+                    f"general({_fmt_signed(gd['kept_delta'])}t/{_fmt_signed(gd['used_chars_delta'])}c, "
+                    f"+{_fmt_terms_preview(gd['newly_kept'])}, -{_fmt_terms_preview(gd['newly_dropped'])}); "
+                    f"agent+20dyn({_fmt_signed(ad['personal_kept_delta'])}p/{_fmt_signed(ad['used_chars_delta'])}c, "
+                    f"+{_fmt_terms_preview(ad['newly_kept'])}, -{_fmt_terms_preview(ad['newly_dropped'])})"
+                )
+        s2d = bdiff["stage2"]
+        print(
+            f"    - stage2: {_fmt_signed(s2d['kept_delta'])} items / "
+            f"{_fmt_signed(s2d['used_chars_delta'])} chars / {_fmt_signed(s2d['aliases_delta'])} aliases "
+            f"(+{_fmt_terms_preview(s2d['newly_kept'])}, -{_fmt_terms_preview(s2d['newly_dropped'])})"
+        )
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -442,8 +687,25 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Do not fail exit code on 2-character alias warnings",
     )
+    parser.add_argument(
+        "--baseline",
+        type=Path,
+        default=None,
+        help="Path to baseline personal.txt for exact 6-provider Stage 1 & Stage 2 projection diff",
+    )
+    parser.add_argument(
+        "--suppress",
+        type=Path,
+        default=None,
+        help="Path to suppress.txt (strict gate: fails exit code on read/parse errors or conflicts)",
+    )
     args = parser.parse_args(argv)
-    res = validate_candidate(args.path, allow_2char_warnings=args.allow_2char_warnings)
+    res = validate_candidate(
+        args.path,
+        allow_2char_warnings=args.allow_2char_warnings,
+        baseline=args.baseline,
+        suppress=args.suppress,
+    )
     if args.json:
         print(json.dumps(res, ensure_ascii=False, indent=2))
     else:

@@ -1,7 +1,7 @@
 """Flat personal ASR hotwords parser, directory-locked atomic editor, stat cache, and Stage 1/2 budgeter."""
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 import fcntl
 import os
@@ -31,6 +31,7 @@ MIN_HOTWORD_ALIAS_CHARS: int = 2
 MAX_HOTWORD_ALIAS_CHARS: int = 24
 HOTWORDS_MAX_BYTES: int = 256 * 1024
 HOTWORDS_MAX_ENTRIES: int = 2000
+SUPPRESS_MAX_RULES: int = 2000
 
 STAGE2_HOTWORDS_MAX_ITEMS: int = 350
 STAGE2_HOTWORDS_MAX_CHARS: int = 3000
@@ -221,6 +222,118 @@ class HotwordsTable:
             {"term": e.term, "aliases": list(e.aliases), "pinned": e.pinned}
             for e in self.entries
         ]
+
+
+class HotwordsConcurrentEditError(ConfigError):
+    """Raised when a hotwords file changed on disk since the caller's last read."""
+
+
+@dataclass(frozen=True)
+class SuppressEntry:
+    term: str
+    whole_term: bool = True
+    aliases: tuple[str, ...] = ()
+
+    def format_line(self) -> str:
+        head = _format_entry_term(self.term, pinned=False)
+        if self.aliases:
+            return f"{head} {_ALIAS_SEPARATOR} {', '.join(self.aliases)}"
+        return head
+
+
+@dataclass(frozen=True)
+class SuppressConflict:
+    kind: str  # "whole_term" | "alias"
+    term: str
+    alias: str = ""
+    suppress_term: str = ""
+    suppress_alias: str = ""
+
+    @property
+    def message(self) -> str:
+        if self.kind == "whole_term":
+            return f"term {self.term!r} is suppressed as a whole term in suppress.txt"
+        return f"alias {self.alias!r} for {self.term!r} is suppressed in suppress.txt"
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "kind": self.kind,
+            "term": self.term,
+            "alias": self.alias,
+            "suppress_term": self.suppress_term or self.term,
+            "suppress_alias": self.suppress_alias or self.alias,
+            "message": self.message,
+        }
+
+
+@dataclass(frozen=True)
+class SuppressTable:
+    entries: tuple[SuppressEntry, ...] = ()
+    whole_terms: tuple[str, ...] = ()
+    suppressed_aliases: Mapping[str, tuple[str, ...]] = field(default_factory=dict)
+    path: Path | None = None
+    exists: bool = False
+    encoding_error: str = ""
+    conflict_lines: tuple[int, ...] = ()
+    invalid_lines: tuple[HotwordsLineIssue, ...] = ()
+    file_warnings: tuple[str, ...] = ()
+    size_limit_exceeded: bool = False
+    entry_limit_exceeded: bool = False
+    total_rules: int = 0
+
+    @property
+    def whole_term_lows(self) -> frozenset[str]:
+        return frozenset(t.lower() for t in self.whole_terms)
+
+    def is_whole_suppressed(self, term: str) -> bool:
+        low = term.strip().lower()
+        return bool(low and low in self.whole_term_lows)
+
+    def suppressed_aliases_for(self, term: str) -> tuple[str, ...]:
+        low = term.strip().lower()
+        return self.suppressed_aliases.get(low, ()) if low else ()
+
+    def is_alias_suppressed(self, term: str, alias: str) -> bool:
+        al_low = alias.strip().lower()
+        if not al_low:
+            return False
+        return any(a.lower() == al_low for a in self.suppressed_aliases_for(term))
+
+    @property
+    def has_read_error(self) -> bool:
+        return bool(self.encoding_error or self.file_warnings)
+
+    @property
+    def warnings_count(self) -> int:
+        return (
+            len(self.conflict_lines)
+            + len(self.invalid_lines)
+            + len(self.file_warnings)
+            + (1 if self.encoding_error else 0)
+            + (1 if self.size_limit_exceeded else 0)
+            + (1 if self.entry_limit_exceeded else 0)
+        )
+
+    def diagnostic_warnings(self) -> list[str]:
+        out: list[str] = []
+        if self.encoding_error:
+            out.append(self.encoding_error)
+        out.extend(self.file_warnings)
+        if self.size_limit_exceeded:
+            out.append(
+                f"suppress file exceeded {HOTWORDS_MAX_BYTES // 1024} KiB read limit; trailing content ignored"
+            )
+        if self.entry_limit_exceeded:
+            out.append(
+                f"suppress rule count ({self.total_rules}) exceeded {SUPPRESS_MAX_RULES} limit; "
+                "trailing rules ignored"
+            )
+        if self.conflict_lines:
+            lines_s = ", ".join(str(ln) for ln in self.conflict_lines)
+            out.append(f"unresolved git conflict block(s) skipped at line(s): {lines_s}")
+        for issue in self.invalid_lines:
+            out.append(f"invalid line {issue.line_no} skipped: {issue.reason}")
+        return out
 
 
 @dataclass(frozen=True)
@@ -440,6 +553,27 @@ def resolve_personal_hotwords_path(
     if app_home is None:
         return None
     return app_home / "hotwords" / "personal.txt"
+
+
+def resolve_suppress_hotwords_path(
+    hotwords_path: str | Path | None = None,
+    *,
+    env: Mapping[str, str] | None = None,
+    home_dir: str | Path | None = None,
+) -> Path | None:
+    """Return sibling ``suppress.txt`` next to ``hotwords_path`` (or ``<app_home>/hotwords/suppress.txt``)."""
+    if hotwords_path is not None:
+        if isinstance(hotwords_path, Path):
+            base: Path | None = hotwords_path
+        else:
+            raw = hotwords_path.strip()
+            base = expand_user_path(raw, env=env) if raw else None
+        if base is not None:
+            return base.parent / "suppress.txt"
+    personal = resolve_personal_hotwords_path(env=env, home_dir=home_dir)
+    if personal is None:
+        return None
+    return personal.parent / "suppress.txt"
 
 
 def dedupe_hotwords_ci(words: Sequence[str]) -> list[str]:
@@ -1049,15 +1183,7 @@ def _load_hotwords_core(
         except OSError:  # pragma: no cover - defensive close cleanup
             pass
 
-    size_limit_exceeded = len(raw_bytes) > HOTWORDS_MAX_BYTES
-    decode_bytes = raw_bytes
-    if size_limit_exceeded:
-        prefix = raw_bytes[:HOTWORDS_MAX_BYTES]
-        if b"\x00" in prefix:
-            decode_bytes = prefix
-        else:
-            last_nl = prefix.rfind(b"\n")
-            decode_bytes = prefix[: last_nl + 1] if last_nl >= 0 else b""
+    decode_bytes, size_limit_exceeded = _truncate_hotwords_bytes(raw_bytes)
 
     try:
         raw, _ = _decode_hotwords_bytes(target, decode_bytes)
@@ -1089,6 +1215,317 @@ def _load_hotwords_core(
     return table, raw
 
 
+def _truncate_hotwords_bytes(raw_bytes: bytes) -> tuple[bytes, bool]:
+    """Check ``HOTWORDS_MAX_BYTES`` cap and trim to the last complete line when exceeded."""
+    if len(raw_bytes) <= HOTWORDS_MAX_BYTES:
+        return raw_bytes, False
+    prefix = raw_bytes[:HOTWORDS_MAX_BYTES]
+    if b"\x00" in prefix:
+        return prefix, True
+    last_nl = prefix.rfind(b"\n")
+    return (prefix[: last_nl + 1] if last_nl >= 0 else b""), True
+
+
+def parse_suppress_text(
+    text: str,
+    *,
+    path: Path | None = None,
+    exists: bool = True,
+    size_limit_exceeded: bool = False,
+) -> SuppressTable:
+    """Parse ``suppress.txt`` with independent rules (never called by runtime Stage 1/2).
+
+    Supports ``Term`` (whole-term rejection) and ``Term <- wrong1, wrong2`` (targeted alias rejection).
+    Unlike ``personal.txt``, allows >5 aliases, 2-character aliases without warnings, and cross-term
+    shared mishearings; rejects ``!`` pin prefix (keeping ``\\!`` escape) and never downgrades
+    malformed ``Term <-`` lines into whole-term suppression.
+    """
+    clean_text = text[1:] if text.startswith("\ufeff") else text
+
+    order: list[str] = []
+    term_display: dict[str, str] = {}
+    whole_terms_map: dict[str, str] = {}
+    aliases_by_low: dict[str, list[str]] = {}
+    alias_seen_by_low: dict[str, set[str]] = {}
+    overflow_whole_keys: set[str] = set()
+    overflow_alias_keys: set[tuple[str, str]] = set()
+    conflict_lines: list[int] = []
+    invalid_lines: list[HotwordsLineIssue] = []
+    conflict_depth = 0
+    rule_count = 0
+
+    for line_no, line_body in enumerate(_split_physical_lines(clean_text, keepends=False), start=1):
+        cm = _CONFLICT_MARKER_RE.match(line_body)
+        if cm is not None:
+            marker = cm.group(1)
+            if marker == "<<<<<<<":
+                if conflict_depth == 0:
+                    conflict_lines.append(line_no)
+                conflict_depth += 1
+                continue
+            if conflict_depth > 0:
+                if marker == ">>>>>>>":
+                    conflict_depth -= 1
+                continue
+        elif conflict_depth > 0:
+            continue
+
+        if any(ch in _UNICODE_LINE_SEPS for ch in line_body):
+            invalid_lines.append(
+                HotwordsLineIssue(line_no=line_no, reason="contains Unicode line separator")
+            )
+            continue
+
+        cleaned = _strip_line_comment(line_body)
+        if not cleaned:
+            continue
+
+        has_arrow = _ALIAS_SEPARATOR in cleaned
+        if has_arrow:
+            left_raw, right_raw = cleaned.split(_ALIAS_SEPARATOR, 1)
+        else:
+            left_raw, right_raw = cleaned, None
+
+        left = left_raw.strip(" ")
+        if left.startswith("!"):
+            invalid_lines.append(
+                HotwordsLineIssue(
+                    line_no=line_no,
+                    reason="pin prefix '!' is not allowed in suppress.txt (escape literal '!' as '\\!')",
+                )
+            )
+            continue
+        if left.startswith(r"\!"):
+            left = left[1:]
+
+        try:
+            term = validate_hotword_term(left)
+        except ValueError as exc:
+            invalid_lines.append(HotwordsLineIssue(line_no=line_no, reason=str(exc)))
+            continue
+
+        low = term.lower()
+        if not has_arrow:
+            if low in whole_terms_map:
+                continue
+            if rule_count >= SUPPRESS_MAX_RULES:
+                overflow_whole_keys.add(low)
+                continue
+            whole_terms_map[low] = term
+            rule_count += 1
+            if low not in term_display:
+                term_display[low] = term
+                order.append(low)
+            continue
+
+        # Explicit '<-' line: NEVER degrade to whole-term suppression on empty/invalid right-hand side.
+        pieces = [p for p in _ALIAS_SPLIT_RE.split(right_raw or "") if p.strip(" ")]
+        if not pieces:
+            invalid_lines.append(
+                HotwordsLineIssue(line_no=line_no, reason="missing mishearing alias after '<-'")
+            )
+            continue
+
+        parsed_aliases: list[str] = []
+        line_err = ""
+        for piece in pieces:
+            try:
+                parsed_aliases.append(validate_hotword_alias(piece))
+            except ValueError as exc:
+                line_err = str(exc)
+                break
+        if line_err:
+            invalid_lines.append(HotwordsLineIssue(line_no=line_no, reason=line_err))
+            continue
+
+        valid_aliases = [al for al in parsed_aliases if al.lower() != low]
+        if not valid_aliases:
+            invalid_lines.append(
+                HotwordsLineIssue(
+                    line_no=line_no,
+                    reason=f"mishearing alias cannot match its own canonical term {term!r}",
+                )
+            )
+            continue
+
+        seen_als = alias_seen_by_low.setdefault(low, set())
+        for al in valid_aliases:
+            al_low = al.lower()
+            if al_low in seen_als:
+                continue
+            if rule_count >= SUPPRESS_MAX_RULES:
+                overflow_alias_keys.add((low, al_low))
+                continue
+            seen_als.add(al_low)
+            aliases_by_low.setdefault(low, []).append(al)
+            rule_count += 1
+            if low not in term_display:
+                term_display[low] = term
+                order.append(low)
+
+    entries = tuple(
+        SuppressEntry(
+            term=term_display[low],
+            whole_term=(low in whole_terms_map),
+            aliases=tuple(aliases_by_low.get(low, ())),
+        )
+        for low in order
+    )
+    whole_terms = tuple(whole_terms_map[low] for low in order if low in whole_terms_map)
+    suppressed_aliases = {low: tuple(als) for low, als in aliases_by_low.items() if als}
+    total_rules = rule_count + len(overflow_whole_keys) + len(overflow_alias_keys)
+    return SuppressTable(
+        entries=entries,
+        whole_terms=whole_terms,
+        suppressed_aliases=suppressed_aliases,
+        path=path,
+        exists=exists,
+        conflict_lines=tuple(conflict_lines),
+        invalid_lines=tuple(invalid_lines),
+        size_limit_exceeded=size_limit_exceeded,
+        entry_limit_exceeded=bool(overflow_whole_keys or overflow_alias_keys),
+        total_rules=total_rules,
+    )
+
+
+def load_suppress_table(
+    path_str: str | Path | None = None,
+    *,
+    env: Mapping[str, str] | None = None,
+    hotwords_path: str | Path | None = None,
+) -> SuppressTable:
+    """Read-only uncached loader for ``suppress.txt`` with ``O_NOFOLLOW`` and 256 KiB cap.
+
+    Never invoked by runtime Stage 1/2 hotwords projection.
+    """
+    if path_str is None:
+        target = resolve_suppress_hotwords_path(hotwords_path, env=env)
+    elif isinstance(path_str, Path):
+        target = path_str
+    else:
+        raw_spec = path_str.strip()
+        target = expand_user_path(raw_spec, env=env) if raw_spec else None
+
+    if target is None:
+        return SuppressTable(path=None, exists=False)
+
+    try:
+        _ensure_hotwords_parent_dirs(target, env=env, create=False)
+    except ConfigError as exc:
+        return SuppressTable(path=target, exists=False, file_warnings=(str(exc),))
+
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(str(target), os.O_RDONLY | nofollow)
+    except FileNotFoundError:
+        return SuppressTable(path=target, exists=False)
+    except OSError as exc:
+        is_symlink = False
+        try:
+            is_symlink = stat.S_ISLNK(os.lstat(target).st_mode)
+        except OSError:
+            pass
+        if is_symlink:
+            warn = (
+                f"refusing to read suppress file through symlink {target}; "
+                "symlink the hotwords/ directory instead"
+            )
+            return SuppressTable(path=target, exists=False, file_warnings=(warn,))
+        return SuppressTable(
+            path=target,
+            exists=False,
+            file_warnings=(f"cannot open suppress file {target}: {exc}",),
+        )
+
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return SuppressTable(
+                path=target,
+                exists=False,
+                file_warnings=(f"unsafe suppress target (not a regular file): {target}",),
+            )
+        try:
+            raw_bytes = _read_bounded_fd(fd, HOTWORDS_MAX_BYTES + 1)
+        except OSError as exc:
+            return SuppressTable(
+                path=target,
+                exists=False,
+                file_warnings=(f"cannot read suppress file {target}: {exc}",),
+            )
+    finally:
+        try:
+            os.close(fd)
+        except OSError:  # pragma: no cover - defensive close cleanup
+            pass
+
+    decode_bytes, size_limit_exceeded = _truncate_hotwords_bytes(raw_bytes)
+    try:
+        raw, _ = _decode_hotwords_bytes(target, decode_bytes)
+    except _BadHotwordsEncodingError as exc:
+        return SuppressTable(
+            path=target,
+            exists=True,
+            encoding_error=str(exc),
+            size_limit_exceeded=size_limit_exceeded,
+        )
+
+    return parse_suppress_text(
+        raw,
+        path=target,
+        exists=True,
+        size_limit_exceeded=size_limit_exceeded,
+    )
+
+
+def find_suppress_conflicts(
+    table: HotwordsTable,
+    suppress: SuppressTable,
+    *,
+    raw_aliases_by_term: Mapping[str, Sequence[str]] | None = None,
+) -> tuple[SuppressConflict, ...]:
+    """Return whole-term and targeted-alias conflicts between ``personal.txt`` and ``suppress.txt``."""
+    whole_by_low = {t.lower(): t for t in suppress.whole_terms}
+    sup_term_by_low = {e.term.lower(): e.term for e in suppress.entries}
+    conflicts: list[SuppressConflict] = []
+    for entry in table.entries:
+        low = entry.term.lower()
+        if low in whole_by_low:
+            conflicts.append(
+                SuppressConflict(
+                    kind="whole_term",
+                    term=entry.term,
+                    suppress_term=whole_by_low[low],
+                )
+            )
+            continue
+        sup_als = suppress.suppressed_aliases.get(low)
+        if not sup_als:
+            continue
+        sup_al_by_low = {a.lower(): a for a in sup_als}
+        sup_term = sup_term_by_low.get(low, entry.term)
+        seen_al_lows: set[str] = set()
+        candidate_aliases: list[str] = list(entry.aliases)
+        if raw_aliases_by_term is not None:
+            candidate_aliases.extend(raw_aliases_by_term.get(low, ()))
+        for al in candidate_aliases:
+            al_low = al.lower()
+            if al_low in seen_al_lows:
+                continue
+            seen_al_lows.add(al_low)
+            if al_low in sup_al_by_low:
+                conflicts.append(
+                    SuppressConflict(
+                        kind="alias",
+                        term=entry.term,
+                        alias=al,
+                        suppress_term=sup_term,
+                        suppress_alias=sup_al_by_low[al_low],
+                    )
+                )
+    return tuple(conflicts)
+
+
 def load_hotwords_table(
     path_str: str | Path | None = None,
     *,
@@ -1117,6 +1554,11 @@ class HotwordsCheckResult:
     raw_aliases_by_term: Mapping[str, tuple[str, ...]] = field(default_factory=dict)
     canonical_display: Mapping[str, str] = field(default_factory=dict)
     term_errors: Mapping[str, tuple[str, ...]] = field(default_factory=dict)
+    suppress_path: Path | None = None
+    suppress_exists: bool = False
+    suppress_table: SuppressTable | None = None
+    suppress_warnings: tuple[str, ...] = ()
+    suppress_conflicts: tuple[SuppressConflict, ...] = ()
 
     @property
     def ok(self) -> bool:
@@ -1283,6 +1725,27 @@ def validate_hotwords_raw_text(
     return write_errors, write_warnings
 
 
+def _load_sibling_suppress_for_check(
+    table: HotwordsTable,
+    *,
+    env: Mapping[str, str] | None = None,
+    raw_aliases_by_term: Mapping[str, Sequence[str]] | None = None,
+) -> tuple[Path | None, bool, SuppressTable | None, tuple[str, ...], tuple[SuppressConflict, ...]]:
+    sup_path = resolve_suppress_hotwords_path(table.path, env=env)
+    if sup_path is None:
+        return None, False, None, (), ()
+    sup = load_suppress_table(sup_path, env=env)
+    if not sup.exists and not sup.has_read_error:
+        return sup_path, False, sup, (), ()
+    sup_warnings = tuple(sup.diagnostic_warnings())
+    sup_conflicts = (
+        find_suppress_conflicts(table, sup, raw_aliases_by_term=raw_aliases_by_term)
+        if (table.exists and not table.encoding_error)
+        else ()
+    )
+    return sup_path, sup.exists, sup, sup_warnings, sup_conflicts
+
+
 def check_hotwords_file(
     path_str: str | Path | None = None,
     *,
@@ -1303,15 +1766,48 @@ def check_hotwords_file(
         except OSError as exc:
             err_msg = f"cannot stat hotwords file {table.path}: {exc}"
             table = HotwordsTable(path=table.path, exists=False, file_warnings=(err_msg,))
-            return HotwordsCheckResult(table=table, parser_warnings=tuple(table.diagnostic_warnings()))
+            sup_path, sup_exists, sup_table, sup_warns, sup_conflicts = _load_sibling_suppress_for_check(
+                table, env=env
+            )
+            return HotwordsCheckResult(
+                table=table,
+                parser_warnings=tuple(table.diagnostic_warnings()),
+                suppress_path=sup_path,
+                suppress_exists=sup_exists,
+                suppress_table=sup_table,
+                suppress_warnings=sup_warns,
+                suppress_conflicts=sup_conflicts,
+            )
         if st_chk is not None and not stat.S_ISREG(st_chk.st_mode):
             err_msg = f"unsafe hotwords target (not a regular file): {table.path}"
             table = HotwordsTable(path=table.path, exists=False, file_warnings=(err_msg,))
-            return HotwordsCheckResult(table=table, parser_warnings=tuple(table.diagnostic_warnings()))
+            sup_path, sup_exists, sup_table, sup_warns, sup_conflicts = _load_sibling_suppress_for_check(
+                table, env=env
+            )
+            return HotwordsCheckResult(
+                table=table,
+                parser_warnings=tuple(table.diagnostic_warnings()),
+                suppress_path=sup_path,
+                suppress_exists=sup_exists,
+                suppress_table=sup_table,
+                suppress_warnings=sup_warns,
+                suppress_conflicts=sup_conflicts,
+            )
 
     parser_warnings = tuple(table.diagnostic_warnings())
     if raw_text is None:
-        return HotwordsCheckResult(table=table, parser_warnings=parser_warnings)
+        sup_path, sup_exists, sup_table, sup_warns, sup_conflicts = _load_sibling_suppress_for_check(
+            table, env=env
+        )
+        return HotwordsCheckResult(
+            table=table,
+            parser_warnings=parser_warnings,
+            suppress_path=sup_path,
+            suppress_exists=sup_exists,
+            suppress_table=sup_table,
+            suppress_warnings=sup_warns,
+            suppress_conflicts=sup_conflicts,
+        )
     (
         write_errors,
         write_warnings,
@@ -1321,6 +1817,9 @@ def check_hotwords_file(
         canonical_display,
         term_errors,
     ) = _scan_hotwords_raw_text(raw_text, table=table)
+    sup_path, sup_exists, sup_table, sup_warns, sup_conflicts = _load_sibling_suppress_for_check(
+        table, env=env, raw_aliases_by_term=raw_aliases_by_term
+    )
     return HotwordsCheckResult(
         table=table,
         parser_warnings=parser_warnings,
@@ -1331,6 +1830,11 @@ def check_hotwords_file(
         raw_aliases_by_term=raw_aliases_by_term,
         canonical_display=canonical_display,
         term_errors=term_errors,
+        suppress_path=sup_path,
+        suppress_exists=sup_exists,
+        suppress_table=sup_table,
+        suppress_warnings=sup_warns,
+        suppress_conflicts=sup_conflicts,
     )
 
 
@@ -1352,7 +1856,7 @@ def _inspect_writable_target(target: Path) -> os.stat_result | None:
 
 
 @contextmanager
-def _hotwords_edit_lock(
+def hotwords_edit_lock(
     target: Path,
     *,
     env: Mapping[str, str] | None = None,
@@ -1379,6 +1883,9 @@ def _hotwords_edit_lock(
             os.close(dfd)
         except OSError:  # pragma: no cover - defensive close cleanup
             pass
+
+
+_hotwords_edit_lock = hotwords_edit_lock
 
 
 def _detect_eol(raw_lines: Sequence[str]) -> str:
@@ -1433,16 +1940,34 @@ def _read_full_for_edit(
     return text, has_bom, eol, table, raw_alias_owners
 
 
+def _fsync_dir(dir_path: Path) -> None:
+    o_dir = getattr(os, "O_DIRECTORY", 0)
+    try:
+        dfd = os.open(str(dir_path), os.O_RDONLY | o_dir)
+    except OSError:  # pragma: no cover - filesystem does not allow opening dir fd
+        return
+    try:
+        os.fsync(dfd)
+    except OSError:  # pragma: no cover - filesystem does not support dir fsync
+        pass
+    finally:
+        try:
+            os.close(dfd)
+        except OSError:  # pragma: no cover - defensive close cleanup
+            pass
+
+
 def _atomic_write_bytes_0600(
     target: Path,
     payload: bytes,
     *,
     env: Mapping[str, str] | None = None,
+    max_bytes: int = HOTWORDS_MAX_BYTES,
 ) -> None:
-    """Atomically write raw ``payload`` bytes to ``target`` via same-dir temp file + ``0600`` + ``os.replace``."""
-    if len(payload) > HOTWORDS_MAX_BYTES:
+    """Atomically write raw ``payload`` bytes to ``target`` via same-dir temp file + ``0600`` + ``fsync`` + ``os.replace``."""
+    if len(payload) > max_bytes:
         raise ConfigError(
-            f"edited hotwords file {target} would exceed the {HOTWORDS_MAX_BYTES // 1024} KiB limit "
+            f"edited hotwords file {target} would exceed the {max_bytes // 1024} KiB limit "
             f"({len(payload)} bytes)"
         )
     _inspect_writable_target(target)
@@ -1459,6 +1984,7 @@ def _atomic_write_bytes_0600(
         with fobj as f:
             f.write(payload)
             f.flush()
+            os.fsync(f.fileno())
         os.replace(tmp_path, target)
     except Exception:
         if not closed:
@@ -1472,9 +1998,65 @@ def _atomic_write_bytes_0600(
             pass
         raise
 
+    _fsync_dir(target.parent)
     cache_key = os.path.realpath(str(target))
     with _HOTWORDS_CACHE_LOCK:
         _HOTWORDS_CACHE.pop(cache_key, None)
+
+
+def replace_hotwords_file_if_unchanged(
+    target: str | Path,
+    expected_old: bytes | None,
+    new_text: str,
+    *,
+    env: Mapping[str, str] | None = None,
+    max_bytes: int = HOTWORDS_MAX_BYTES,
+    already_locked: bool = False,
+) -> bool:
+    """Atomically replace ``target`` (``personal.txt`` or ``suppress.txt``) only if disk bytes match ``expected_old``.
+
+    Pass ``expected_old=None`` when expecting the target file not to exist yet.
+    Raises ``HotwordsConcurrentEditError`` if the file changed on disk since the caller's read.
+    Returns ``True`` if written, or ``False`` when existing disk bytes already equal ``new_text``.
+    """
+    target_path = Path(target)
+    payload = new_text.encode("utf-8")
+    if len(payload) > max_bytes:
+        raise ConfigError(
+            f"edited hotwords file {target_path} would exceed the {max_bytes // 1024} KiB limit "
+            f"({len(payload)} bytes)"
+        )
+
+    lock_ctx = nullcontext() if already_locked else hotwords_edit_lock(target_path, env=env)
+    with lock_ctx:
+        st = _inspect_writable_target(target_path)
+        if st is None:
+            current_bytes: bytes | None = None
+        else:
+            nofollow = getattr(os, "O_NOFOLLOW", 0)
+            try:
+                fd = os.open(str(target_path), os.O_RDONLY | nofollow)
+            except OSError as exc:
+                raise ConfigError(f"cannot open hotwords file {target_path} for verification: {exc}") from None
+            try:
+                fst = os.fstat(fd)
+                if not stat.S_ISREG(fst.st_mode):  # pragma: no cover - pre-checked by _inspect_writable_target
+                    raise ConfigError(f"unsafe hotwords target (not a regular file): {target_path}")
+                current_bytes = _read_bounded_fd(fd, max_bytes + 1)
+            finally:
+                try:
+                    os.close(fd)
+                except OSError:  # pragma: no cover - defensive close cleanup
+                    pass
+
+        if current_bytes != expected_old:
+            raise HotwordsConcurrentEditError(
+                f"hotwords file {target_path} changed on disk since last read; re-read and retry"
+            )
+        if current_bytes == payload:
+            return False
+        _atomic_write_bytes_0600(target_path, payload, env=env, max_bytes=max_bytes)
+        return True
 
 
 def _split_line_body_and_eol(raw_line: str) -> tuple[str, str]:
