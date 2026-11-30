@@ -3478,19 +3478,24 @@ class SessionTracker:
             if not has_proc:
                 if not use_ps:
                     return True
-                if rec_agent_pid > 0 and not _is_pid_alive(rec_agent_pid):
-                    return False
+                if rec_agent_pid > 0:
+                    if not _is_pid_alive(rec_agent_pid):
+                        return False
+                    # When this pane's live PIDs were enumerated, a registered PID living
+                    # in another pane/window MUST NOT validate this pane or bypass pane checks.
+                    if darwin_live_pids and rec_agent_pid not in darwin_live_pids:
+                        return False
                 if darwin_live_pids and cand.cli not in darwin_active_clis:
                     if not (rec_agent_pid > 0 and _ps_pid_matches_cli(rec_agent_pid, cand.cli)):
                         return False
                 if cand.cli == "claude":
+                    pane_cl_pids = [pid for pid, cli_k in darwin_agents if cli_k == "claude"]
                     if rec_agent_pid > 0 and rec_agent_pid in darwin_argvs:
                         p_sid, p_excl, _ = _parse_claude_argv_intent(darwin_argvs[rec_agent_pid])
                         if cand.session_id in p_excl or (p_sid and p_sid != cand.session_id):
                             return False
-                    elif rec_agent_pid <= 0:
-                        pane_cl_pids = [pid for pid, cli_k in darwin_agents if cli_k == "claude"]
-                        if pane_cl_pids and not self._darwin_claude_pids_corroborate_cand(
+                    elif pane_cl_pids:
+                        if not self._darwin_claude_pids_corroborate_cand(
                             cand,
                             pane_cl_pids,
                             darwin_argvs,
@@ -3579,7 +3584,24 @@ class SessionTracker:
                 matched_by="tmux_registry",
             )
             if reg_hit is not None:
-                if _is_live_in_pane(reg_hit.match, reg_hit.agent_pid):
+                reg_pane_mismatch = (
+                    (
+                        bool(reg_hit.tmux_pane)
+                        and bool(active_pane.pane_id)
+                        and reg_hit.tmux_pane != active_pane.pane_id
+                    )
+                    or (
+                        bool(reg_hit.tmux_socket)
+                        and bool(active_pane.socket_path)
+                        and not _norm_same_path(reg_hit.tmux_socket, active_pane.socket_path)
+                    )
+                    or (
+                        bool(reg_hit.tty)
+                        and bool(active_pane.pane_tty)
+                        and not _tty_matches(reg_hit.tty, active_pane.pane_tty)
+                    )
+                )
+                if not reg_pane_mismatch and _is_live_in_pane(reg_hit.match, reg_hit.agent_pid):
                     return (
                         _enrich_from_pane(
                             reg_hit.match, "tmux_registry", matched_pid=reg_hit.agent_pid

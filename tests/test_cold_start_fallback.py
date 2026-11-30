@@ -7047,5 +7047,271 @@ class TestR5ColdReviewFixes(unittest.TestCase):
             self.assertEqual([c["session_id"] for c in res3.candidates], [agy_cid, cl_sid])
 
 
+class TestR6ColdReviewFixes(unittest.TestCase):
+    """Targeted regression tests for R6-01..R6-03."""
+
+    def test_r6_01_macos_tmux_registry_cross_pane_and_foreign_pid_cannot_rebind_forked_parent(self) -> None:
+        from agent_voice_input import session_ctx as sc
+
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td) / "home"
+            repo = Path(td) / "proj"
+            rt_dir = Path(td) / "rt"
+            sdir = rt_dir / "sessions"
+            repo.mkdir(parents=True)
+            sdir.mkdir(parents=True)
+            os.chmod(rt_dir, 0o700)
+            os.chmod(sdir, 0o700)
+            now = time.time()
+            proc_start = now - 10.0
+
+            sid_b = "bbbb2222-2222-4222-8222-222222222222"
+            path_b = _write_claude_jsonl(home, str(repo), sid_b, [("user", "parent B")], mtime=proc_start - 300)
+
+            pane2 = sc.TmuxPaneInfo(
+                pane_id="%2",
+                session_id="main",
+                window_id="@1",
+                window_active=True,
+                pane_active=True,
+                pane_pid=100,
+                pane_tty="/dev/ttys002",
+                current_path=str(repo),
+                pane_title=f"claude · proj [claude:#{sid_b[:8]}]",
+                socket_path="/tmp/tmux-test/default",
+            )
+            mgr = SessionTracker(home_dir=home, proc_root=Path(td) / "no_proc")
+            fork_argv = ["claude", "--resume", sid_b, "--fork-session"]
+            darwin_pane2 = (
+                {100, 200},
+                [(200, "claude")],
+                False,
+                {200: proc_start},
+                {200: fork_argv},
+                [(200, 100, "claude", proc_start, fork_argv)],
+            )
+
+            reg_file = sdir / f"claude-{sid_b[:8]}.json"
+
+            def _write_reg(**fields: Any) -> None:
+                payload = {
+                    "cli": "claude",
+                    "session_id": sid_b,
+                    "jsonl_path": str(path_b),
+                    "cwd": str(repo),
+                    "updated_at": now,
+                }
+                payload.update(fields)
+                reg_file.write_text(json.dumps(payload), encoding="utf-8")
+                os.chmod(reg_file, 0o600)
+
+            # 1) Live registry record belonging to OTHER pane %1 (tty /dev/ttys001, live PID 501):
+            # MUST be rejected by pane/tty ownership check -> None, authoritative_empty=True!
+            _write_reg(tmux_pane="%1", tmux_socket="/tmp/tmux-test/default", tty="/dev/ttys001", agent_pid=501)
+            with patch.object(sc, "_list_tty_processes_detailed", return_value=darwin_pane2), patch.object(
+                sc, "_is_pid_alive", return_value=True
+            ):
+                hit1, auth_empty1 = mgr._resolve_tmux_active_pane_detailed(pane2, [rt_dir], window_title="")
+            self.assertIsNone(hit1)
+            self.assertTrue(auth_empty1)
+
+            # 2) Live registry record with NO tmux_pane/tty metadata, only foreign alive agent_pid=501:
+            # PID 501 is NOT in pane2's darwin_live_pids {100, 200} -> MUST be rejected!
+            _write_reg(agent_pid=501)
+            with patch.object(sc, "_list_tty_processes_detailed", return_value=darwin_pane2), patch.object(
+                sc, "_is_pid_alive", return_value=True
+            ):
+                hit2, auth_empty2 = mgr._resolve_tmux_active_pane_detailed(pane2, [rt_dir], window_title="")
+            self.assertIsNone(hit2)
+            self.assertTrue(auth_empty2)
+
+            # 3) Registry record matching pane %2 with unknown agent_pid=0 while pane %2 runs --fork-session:
+            # MUST still enforce pane --fork-session parent exclusion!
+            _write_reg(tmux_pane="%2", tmux_socket="/tmp/tmux-test/default", tty="/dev/ttys002", agent_pid=0)
+            with patch.object(sc, "_list_tty_processes_detailed", return_value=darwin_pane2):
+                hit3, auth_empty3 = mgr._resolve_tmux_active_pane_detailed(pane2, [rt_dir], window_title="")
+            self.assertIsNone(hit3)
+            self.assertTrue(auth_empty3)
+
+            # 4) Control: pane %1 actually runs `claude --resume <B>` with PID 501 inside pane %1 -> ACCEPTED!
+            pane1 = sc.TmuxPaneInfo(
+                pane_id="%1",
+                session_id="main",
+                window_id="@1",
+                window_active=True,
+                pane_active=True,
+                pane_pid=500,
+                pane_tty="/dev/ttys001",
+                current_path=str(repo),
+                pane_title=f"claude · proj [claude:#{sid_b[:8]}]",
+                socket_path="/tmp/tmux-test/default",
+            )
+            resume_b_argv = ["claude", "--resume", sid_b]
+            darwin_pane1 = (
+                {500, 501},
+                [(501, "claude")],
+                False,
+                {501: proc_start},
+                {501: resume_b_argv},
+                [(501, 500, "claude", proc_start, resume_b_argv)],
+            )
+            _write_reg(tmux_pane="%1", tmux_socket="/tmp/tmux-test/default", tty="/dev/ttys001", agent_pid=501)
+            with patch.object(sc, "_list_tty_processes_detailed", return_value=darwin_pane1), patch.object(
+                sc, "_is_pid_alive", return_value=True
+            ):
+                hit4, _ = mgr._resolve_tmux_active_pane_detailed(pane1, [rt_dir], window_title="")
+            self.assertIsNotNone(hit4)
+            assert hit4 is not None
+            self.assertEqual((hit4.session_id, hit4.matched_by), (sid_b, "tmux_registry"))
+
+    def test_r6_02_symmetric_natural_mtime_order_and_grace_never_starves_newer_healthy_agy(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td) / "home"
+            repo = Path(td) / "proj"
+            repo.mkdir(parents=True)
+            now = time.time()
+
+            # 1) Newer fast healthy AGY + older slow short Claude:
+            # Natural mtime order reads AGY FIRST -> AGY succeeds immediately, NEVER starved!
+            agy_cid = "99999999-8888-4777-8666-555555555555"
+            cl_sid = "12121212-3434-4565-8787-909090909090"
+            _write_agy_jsonl(
+                home,
+                str(repo),
+                agy_cid,
+                _make_rich_turns("NewerHealthyAgyNeverStarved", pairs=2, pad_chars=650),
+                mtime=now - 5,
+            )
+            _write_claude_jsonl(
+                home,
+                str(repo),
+                cl_sid,
+                [("user", "slow short claude"), ("assistant", "ok")],
+                mtime=now - 30,
+            )
+
+            clock = {"t": 0.0}
+            orig_clean = rp_mod._clean_jsonl_file
+            orig_agy_meta = rp_mod._discover_agy_prior_meta
+
+            def _timed_agy_meta(*args: Any, **kwargs: Any) -> Any:
+                res = orig_agy_meta(*args, **kwargs)
+                clock["t"] = 0.10
+                return res
+
+            def _slow_claude_clean(cli: str, jpath: str, *args: Any, **kwargs: Any) -> Any:
+                res = orig_clean(cli, jpath, *args, **kwargs)
+                if cli == "claude":
+                    clock["t"] += 0.11
+                else:
+                    clock["t"] += 0.002
+                return res
+
+            with patch.object(rp_mod.time, "monotonic", side_effect=lambda: clock["t"]), patch.object(
+                rp_mod, "_discover_agy_prior_meta", side_effect=_timed_agy_meta
+            ), patch.object(rp_mod, "_clean_jsonl_file", side_effect=_slow_claude_clean):
+                res1 = rp_mod.discover_cli_prior_sessions_with_status(
+                    str(repo), home=home, max_scan_sec=0.20
+                )
+            self.assertEqual([c["session_id"] for c in res1.candidates], [agy_cid])
+
+            # 2) Symmetric reverse: newer slow short Claude burns past deadline, older fast healthy AGY
+            # MUST STILL be rescued via symmetric post-expiry grace!
+            cl_path = next((home / ".claude" / "projects").rglob(f"{cl_sid}.jsonl"))
+            os.utime(cl_path, (now - 2, now - 2))
+            clock["t"] = 0.0
+            with patch.object(rp_mod.time, "monotonic", side_effect=lambda: clock["t"]), patch.object(
+                rp_mod, "_discover_agy_prior_meta", side_effect=_timed_agy_meta
+            ), patch.object(rp_mod, "_clean_jsonl_file", side_effect=_slow_claude_clean):
+                res2 = rp_mod.discover_cli_prior_sessions_with_status(
+                    str(repo), home=home, max_scan_sec=0.20
+                )
+            self.assertEqual([c["session_id"] for c in res2.candidates], [agy_cid])
+
+    def test_r6_03_current_session_occupying_slot1_still_gets_grace_for_older_healthy_prior(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td) / "home"
+            repo = Path(td) / "proj"
+            repo.mkdir(parents=True)
+            now = time.time()
+
+            # Current Claude session (1 turn >= 1000 chars, newest) + slow short AGY + older healthy Claude!
+            cur_sid = "11111111-1111-4111-8111-111111111111"
+            agy_cid_1 = "91111111-8888-4777-8666-555555555555"
+            old_sid = "22222222-2222-4222-8222-222222222222"
+            _write_claude_jsonl(
+                home,
+                str(repo),
+                cur_sid,
+                [("user", "CurrentTurnOne " + ("x" * 1100))],
+                mtime=now - 2,
+            )
+            _write_agy_jsonl(
+                home,
+                str(repo),
+                agy_cid_1,
+                [("user", "short agy 1"), ("assistant", "ok")],
+                mtime=now - 10,
+            )
+            _write_claude_jsonl(
+                home,
+                str(repo),
+                old_sid,
+                _make_rich_turns("OlderHealthyClaudePriorR603", pairs=2, pad_chars=650),
+                mtime=now - 30,
+            )
+
+            clock = {"t": 0.0}
+            orig_clean = rp_mod._clean_jsonl_file
+            orig_agy_meta = rp_mod._discover_agy_prior_meta
+
+            def _timed_agy_meta(*args: Any, **kwargs: Any) -> Any:
+                res = orig_agy_meta(*args, **kwargs)
+                clock["t"] = 0.10
+                return res
+
+            def _slow_agy_clean(cli: str, jpath: str, *args: Any, **kwargs: Any) -> Any:
+                res = orig_clean(cli, jpath, *args, **kwargs)
+                if cli == "agy":
+                    clock["t"] += 0.11
+                else:
+                    clock["t"] += 0.005
+                return res
+
+            with patch.object(rp_mod.time, "monotonic", side_effect=lambda: clock["t"]), patch.object(
+                rp_mod, "_discover_agy_prior_meta", side_effect=_timed_agy_meta
+            ), patch.object(rp_mod, "_clean_jsonl_file", side_effect=_slow_agy_clean):
+                res = rp_mod.discover_cli_prior_sessions_with_status(
+                    str(repo), home=home, max_scan_sec=0.20
+                )
+            self.assertEqual([c["session_id"] for c in res.candidates], [cur_sid, old_sid])
+            chosen, _ = rp_mod.select_cold_start_prior_candidate(res.candidates, exclude_session_id=cur_sid)
+            self.assertIsNotNone(chosen)
+            assert chosen is not None
+            self.assertEqual(chosen["session_id"], old_sid)
+
+            # Even with 3 slow short AGY entries between cur_sid and old_sid, the final grace slot is
+            # reserved for an untried CLI source so old_sid is STILL selected after excluding cur_sid!
+            for idx, m_off in enumerate((12, 14), start=2):
+                _write_agy_jsonl(
+                    home,
+                    str(repo),
+                    f"9{idx}111111-8888-4777-8666-555555555555",
+                    [("user", f"short agy {idx}"), ("assistant", "ok")],
+                    mtime=now - m_off,
+                )
+            clock["t"] = 0.0
+            with patch.object(rp_mod.time, "monotonic", side_effect=lambda: clock["t"]), patch.object(
+                rp_mod, "_discover_agy_prior_meta", side_effect=_timed_agy_meta
+            ), patch.object(rp_mod, "_clean_jsonl_file", side_effect=_slow_agy_clean):
+                res2 = rp_mod.discover_cli_prior_sessions_with_status(
+                    str(repo), home=home, max_scan_sec=0.20
+                )
+            chosen2, _ = rp_mod.select_cold_start_prior_candidate(res2.candidates, exclude_session_id=cur_sid)
+            self.assertIsNotNone(chosen2)
+            assert chosen2 is not None
+            self.assertEqual(chosen2["session_id"], old_sid)
+
+
 if __name__ == "__main__":
     unittest.main()

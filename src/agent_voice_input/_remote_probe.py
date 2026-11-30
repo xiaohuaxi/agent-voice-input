@@ -3651,38 +3651,18 @@ def discover_cli_prior_sessions_with_status(
             by_id[key] = c
     ordered = sorted(by_id.values(), key=lambda c: float(c.get("jsonl_mtime") or 0.0), reverse=True)
 
-    deep_window = list(ordered[: budget.max_deep_reads])
-    # Ensure a slow/low-value AGY transcript deep-read cannot starve the newest cold
-    # Claude/Codex candidate out of the remaining scan budget: promote the single newest
-    # uncached non-AGY candidate ahead of uncached AGY entries for deep-read order only
-    # (parsed results are re-sorted by mtime descending and ranked by richness + mtime).
-    if budget.deadline > 0.0 and has_non_agy_cands and deep_window:
-        first_uncached_idx = next(
-            (i for i, c in enumerate(deep_window) if not isinstance(c.get("_cached_slim"), Mapping)),
-            -1,
-        )
-        if first_uncached_idx >= 0 and str(deep_window[first_uncached_idx].get("cli") or "") == "agy":
-            first_uncached_non_agy = next(
-                (
-                    i
-                    for i in range(first_uncached_idx + 1, len(ordered))
-                    if not isinstance(ordered[i].get("_cached_slim"), Mapping)
-                    and str(ordered[i].get("cli") or "") != "agy"
-                ),
-                -1,
-            )
-            if first_uncached_non_agy > first_uncached_idx:
-                if first_uncached_non_agy < len(deep_window):
-                    promoted = deep_window.pop(first_uncached_non_agy)
-                else:
-                    promoted = ordered[first_uncached_non_agy]
-                deep_window.insert(first_uncached_idx, promoted)
-                del deep_window[budget.max_deep_reads :]
-
-    non_agy_floor_deadline = 0.0
-    non_agy_floor_started = False
+    deep_window = ordered[: budget.max_deep_reads]
+    # Symmetric post-expiry grace in natural mtime-descending order: when the scan deadline
+    # expires before 2 valid candidates are collected (covering both 0 candidates and a single
+    # candidate that turns out to be the current session itself), grant up to 2 bounded grace
+    # deep-reads (skipping oversized >16 MiB files), reserving the final grace slot for a
+    # different CLI source that has not yet been tried during grace if one lies ahead.
+    grace_max = 2
+    grace_max_file_bytes = 16 * 1024 * 1024
+    grace_reads_used = 0
+    grace_clis_tried: set[str] = set()
     parsed: list[dict[str, Any]] = []
-    for c in deep_window:
+    for idx, c in enumerate(deep_window):
         cli = str(c.get("cli") or "")
         jpath = str(c.get("jsonl_path") or "")
         if not cli or not jpath:
@@ -3693,19 +3673,29 @@ def discover_cli_prior_sessions_with_status(
             if len(parsed) >= max_keep:
                 break
             continue
+        in_grace = False
         if budget.expired():
-            if has_non_agy_cands and cli != "agy" and not parsed:
-                if not non_agy_floor_started:
-                    non_agy_floor_started = True
-                    non_agy_floor_deadline = time.monotonic() + min(float(max_scan_sec) * 0.3, 0.06)
-                if time.monotonic() >= non_agy_floor_deadline:
-                    continue
-            else:
+            if len(parsed) >= 2 or grace_reads_used >= grace_max:
                 continue
+            if grace_reads_used == grace_max - 1 and cli in grace_clis_tried:
+                has_other_grace_cli = any(
+                    not isinstance(nxt.get("_cached_slim"), Mapping)
+                    and str(nxt.get("cli") or "")
+                    and str(nxt.get("cli") or "") not in grace_clis_tried
+                    for nxt in deep_window[idx + 1 :]
+                )
+                if has_other_grace_cli:
+                    continue
+            in_grace = True
 
         fp_before = _stat_file_fingerprint(jpath)
         if fp_before is None:
             continue
+        if in_grace:
+            if fp_before[0] > grace_max_file_bytes:
+                continue
+            grace_reads_used += 1
+            grace_clis_tried.add(cli)
         turns, disc_cwd, _ = _clean_jsonl_file(cli, jpath, home=home, wsl=wsl)
         fp_after = _stat_file_fingerprint(jpath)
         stable_fp = fp_after is not None and fp_after[:2] == fp_before[:2]
@@ -3749,9 +3739,6 @@ def discover_cli_prior_sessions_with_status(
         parsed.append(_reslice_slim_candidate(full_slim, max_chars))
         if len(parsed) >= max_keep:
             break
-
-    if len(parsed) > 1:
-        parsed.sort(key=lambda c: float(c.get("jsonl_mtime") or 0.0), reverse=True)
 
     status = (
         "transient_error"
