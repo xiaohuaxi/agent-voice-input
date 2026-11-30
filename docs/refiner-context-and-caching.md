@@ -1,0 +1,139 @@
+# 精修器多 API 上下文组织、防劫持与前缀缓存设计
+
+Stage 2 语音精修器（Refiner）面临两项天然张力：一方面，它需要挂载最高 `200K` 字符的终端/IDE 会话历史、工作区文件状态与个人热词表才能准确还原代码标识符与口头改口，若分块或路由不当会导致每说一句话都重算整段长上下文；另一方面，被送入精修器的语音草稿本身往往就是向 Coding Agent 提问、报障或下达祈使指令，模型稍有松懈就会越界“替 Agent 回答问题”或被历史日志中的协议标签劫持边界。
+
+本文档基于 `src/agent_voice_input/refiner.py`、`prompts.py`、`llm_common.py` 与 `session_ctx.py` 的现行实现，说明跨渠道共享的前置分块流水线、5 套线上协议拓扑与前缀缓存机制，以及纵深防劫持与原稿保真契约。
+
+---
+
+## 一、共享前置分块流水线
+
+在进入各厂商专属 API 序列化之前，所有精修器（及守护进程准备的单跳音频上下文 `attach_single_hop_context`）统一通过 `build_refiner_request_blocks` 生成**静态到动态严格单调排布**的逻辑块序列 `(context_blocks, final_block)`：
+
+```text
+┌──────────────────────────────────────────────────────────────────────────────┐
+│ 系统提示词 resolve_refiner_prompt(cfg, mode="agent"|"general")               │
+│   REFINER_HEADER + DICTATION_GOAL_AND_RULES + MODE_GUIDANCE + OUTPUT_LINE    │
+│   + [可选 extra_instructions] + CODEX_NO_TOOLS_NOTE（全渠道幂等统一）        │
+├──────────────────────────────────────────────────────────────────────────────┤
+│ context_blocks[0]（可选，agent 与 general 共用，日常字节恒定）               │
+│   <vocabulary_hints read_only="true"> ... 前 350 条 / 3,000 字手工热词       │
+├──────────────────────────────────────────────────────────────────────────────┤
+│ context_blocks[1]（可选，仅 agent 模式冷启动冻结块，<= 25,000 字）           │
+│   <prior_session_reference read_only="true" scope="same_workspace_...">      │
+├──────────────────────────────────────────────────────────────────────────────┤
+│ context_blocks[m..k-1]（仅 agent 模式，从旧到新按完整发言贪心 50K 封包）     │
+│   <session_reference_log read_only="true">  （已封口历史块，逐字节冻结）     │
+│   ...                                                                        │
+│   <session_reference_log read_only="true">  （末尾活跃块，仅尾部追加增长）   │
+├──────────────────────────────────────────────────────────────────────────────┤
+│ final_block（每轮必变的尾部动态区）                                          │
+│   1. [可选 agent 模式] <workspace_git_status read_only="true"> ...           │
+│   2. <asr_draft_to_clean> 本轮待精修语音草稿 </asr_draft_to_clean>           │
+│   3. <task_reminder> 三明治尾提醒（仅编辑最新草稿、零推敲、纯文本直出）      │
+└──────────────────────────────────────────────────────────────────────────────┘
+```
+
+### 1.1 各逻辑块的稳定性与驱逐边界
+
+1. **置顶静态词表 `<vocabulary_hints>`（Block 0）**：
+   - 由 `hotwords.py:format_stage2_vocabulary_hints` 构造，**仅投影 `personal.txt` 手工个人热词**（刻意排除随会话实时变化的动态词与 `git` 文件词），按「`!` 置顶 → 带有效 `<-` 别名 → 原文件从上到下顺序」确定性选取前 **`350` 条 / `3,000` 字符**，压平换行并做 XML 转义。
+   - 紧跟系统提示词置于最前端：只要用户未手工修改 `personal.txt`，该块在数百次连续口述中逐字节恒定，为后续所有会话块提供稳定缓存锚点。
+2. **冷启动冻结块 `<prior_session_reference>`（`<= 25,000` 字符）**：
+   - 触发条件：`mode == "agent"`、`refiner.cold_start_fallback == "auto"` 且新建会话不足 2 轮（`clean_turns < 4` 条消息）时，从同精确目录（`rank == 2`）近期充实历史会话尾部截取整轮对话（含外层标签不超过 `min(25_000, max_chars // 2)` 字符）。
+   - **跨轮冻结与自然滑出**：首轮选定后即冻结在 `SessionState.cold_start_prior_chunk` 中原样复用——即使当前会话涨过 `4` 条消息也**不立即撤除**（避免第 4 条消息瞬间抽走前缀导致整段缓存失配），直至 `wrapped_prior + wrapped_current` 超出总窗口预算（默认 `200,000` 字符）或会话发生 `/compact` 压缩 / 远端整块淘汰时，才一次性置 `cold_start_prior_retired = True` 自然退役且不再回拼。
+3. **前向锚定 `50K` 会话块 `<session_reference_log>`（总窗口默认 `200,000` 字符）**：
+   - 本机 `session_ctx.py:chunk_turns_for_refiner` 与跨机 SSH 探针 `_remote_probe.py:trim_turns_chunk_aligned` 共用完全一致的前向贪心封包算法：单块目标 `DEFAULT_REFINER_CHUNK_CHARS = 50,000`（自定义 `max_chars` 时取 `max_chars // 4`）。
+   - 从会话第 `0` 条消息起向后累加完整发言（以 `\n\n` 连接 `[Speaker]\n...` 与 `[CLI Agent]\n...`），当加入下一条发言会越过 `50,000` 字符时封口当前块并开启新块。
+   - 当累计总长越过 `200,000` 字符上限时，从最新块逆向保留、**整块丢弃最老的前置块**，且默认外层标签 `<session_reference_log read_only="true">` **不带 `chunk="i"` 序号属性**——因此每次淘汰最老 `50K` 块后，幸存的约 `150K` 块字节内容丝毫不变，每再聊满约 `50K` 字符才发生一次窗口平移。
+4. **尾部动态区 `final_block`**：
+   - `<workspace_git_status read_only="true">`（含当前工作目录、`git status --short` 与追踪/浅层文件名）刻意放在所有历史块**之后**、`final_block` **之内**，防止编辑代码引起的文件状态变化每轮击穿前面的 `50K–200K` 对话缓存。
+   - `general` 通用模式下，`context_blocks` 仅保留可选的 Block 0 `<vocabulary_hints>`，`final_block` 不含 `<workspace_git_status>`，物理阻断后台代码仓串台。
+
+---
+
+## 二、5 套线上协议拓扑与前缀缓存机制
+
+仓库内共有 4 个发起实际精修调用的实现类（另含直通类 `NoopRefiner`），在适配不同上游协议时分化为 **5 套线上报文拓扑**：
+
+| 协议拓扑 | 实现类与覆盖渠道 | 系统提示词位置 | `context_blocks` 形态与角色 | `final_block` 位置 | 前缀缓存与粘性路由机制 |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **1. Responses SSE** | `OpenAIResponsesRefiner` / `CodexRefiner`（`codex`、官方默认 `openai`、显式 `api="responses"`） | 顶层 `instructions` | 逐块独立映射为 `input[i]`：`role="developer"`, `input_text` | `input[k]`：`role="user"`, `input_text` | `store=False`, `stream=True`, `prompt_cache_key=session_uuid`；Codex 订阅态锁死官方 `chatgpt.com` 端点并附 `session-id`/`thread-id` 头与白名单负载均衡 Cookie |
+| **2. Google 原生 `:generateContent`** | `GeminiRefiner`（官方 `generativelanguage.googleapis.com` 下的 `gemini`） | 顶层 `systemInstruction.parts[0].text` | 单轮 `contents[0]`（`role="user"`）的前置 `parts[0..k-1]` | 同属 `contents[0].parts[k]` 最末元素 | 无显式 `cachedContents` 生命周期负担，单轮扁平多 `parts` 直接命中服务端隐式前缀缓存 |
+| **3A. OpenRouter 多段 `cache_control`** | `OpenAICompatibleRefiner`（`openrouter` 下 `anthropic/*` 及 `history_blocks >= 2` 的 `google/*`） | `messages[0]`（`role="system"`） | `messages[1]`（`role="user"`）的 `content` 数组前置 `{"type":"text"}` 元素 | `messages[1].content` 数组最末元素 | 按模型族精确注入 `cache_control: {"type":"ephemeral"}` 断点 + 官方 `openrouter.ai` 顶层注入 `session_id` 粘性路由 |
+| **3B. Chat Completions 扁平单字符串** | `OpenAICompatibleRefiner`（`deepseek`、`dashscope`、`volcengine`、`groq`、`siliconflow`、`openai-compatible`、非官方/显式 Chat `openai`、以及 `openrouter` 其余模型与 `<50K` 单块 `google/*`） | `messages[0]`（`role="system"`） | 与 `final_block` 以 `"\n\n"` 拼成单条连续字符串放入 `messages[1].content` | 位于 `messages[1].content` 字符串最末尾 | 保留首次变化字节前的全部共同前缀供服务端隐式块缓存命中；官方 `openrouter.ai` 注入 `session_id`，官方 `api.openai.com` 注入 `prompt_cache_key` |
+| **4. AGY ACP 常驻增量续接** | `AgyRefiner`（显式配置 `refiner.provider = "agy"`） | 首轮置于 `session/prompt` 头部（`[avi-refiner]\n...`）；**续轮省略** | 冷轮发全量块；热轮经 `_compute_agy_context_delta` 仅发新增尾段 `<session_reference_log>` 块与新开块 | 每轮位于 `session/prompt` 最末尾 | 常驻单 `agy acp` worker（空闲 TTL `60m` + `session/list` 无副作用预热），按真实非 `general` `session_key` 复用服务端 `conversation_id` 多轮 KV 状态 |
+
+### 2.1 各拓扑的关键设计细节与刻意例外
+
+#### 1. Responses SSE：为什么前置块锁定 `role="developer"` 且锁死 Codex 订阅端点
+- **前置 `developer` 角色约束**：在 `OpenAIResponsesRefiner._build_payload` 中，`context_blocks` 全部采用 `role="developer"`，仅动态 `final_block` 采用 `role="user"`。实测表明，`https://chatgpt.com/backend-api/codex/responses` 在无状态 `store=false` 模式下**仅同步索引前置 `developer` 消息块做前缀缓存**（命中率约 `91%`，且单个 `<50K` 增长块内部支持按 128-token 页阶梯命中子前缀；若改回 `role="user"` 命中率直接跌为 `0%`）。
+- **隐私路由键与负载均衡亲和**：`_derive_session_uuid` 用固定命名空间对 `session_key`（无会话时用 `ws:<workspace_cwd>`，仍为空回退实例级随机 UUID）派生 `UUID5` 作为 `prompt_cache_key`，既保证同一会话请求落向同一上游缓存分片，又不向云端暴露本地目录路径明文。
+- **Codex 订阅红线**：`CodexRefiner` 在本机订阅登录态下通过 `_validate_codex_subscription_url` 严格锁死官方 `https://chatgpt.com/backend-api/codex/responses`（拒绝将订阅凭据发往任何第三方主机），显式传 `tools=[]`、`tool_choice="none"`，且严禁在请求或凭据刷新子进程中开启 Fast 模式或访问其他消费端内部 `backend-api/*` 路由。
+
+#### 2. Google 原生 `:generateContent`：单轮多 `parts` 替代合成对话轮次
+- `_build_gemini_contents` 直接将 `(*context_blocks, final_block)` 映射为单条 `role="user"` 消息内的有序 `parts` 列表，**不插入合成的 `model: "Understood."` 伪回复轮次**。
+- 这样做同时解决了两个问题：一是消除了 `<50K` 单活跃块增长期把增长日志塞进 Turn 1 导致静态词表与冻结 `prior` 连带失效的缺陷；二是避免了合成助手轮次诱导模型顺承对话继续答题。
+
+#### 3. OpenRouter 断点与 Chat Completions 官方白名单亲和键
+- **OpenRouter 粘性路由修复**：OpenRouter 默认对 `system` 与首条非 `system` 消息哈希做上游节点路由；而在单轮 Chat Completions 中，首条 `user` 消息末尾恰恰包含每轮必变的语音草稿。`OpenAICompatibleRefiner` 在确认目标域名匹配 `openrouter.ai` 时注入顶层 `"session_id": session_uuid`，稳定锁定同会话路由亲和。
+- **Anthropic 与 Google 差异化 `cache_control`（`llm_common.py:openrouter_cache_breakpoints`）**：
+  - 对 `anthropic/*`：当 `history_blocks <= 1` 时取 `sealed = offset - 1`，`history_blocks >= 2` 时取 `sealed = offset + history_blocks - 2`，并对 `(sealed, total - 1)` 过滤 **`idx >= 0`** 后打上 `ephemeral` 断点（例如 `[词表, 单一活跃日志]` 打在 `(0, 1)`，既锁住静态词表又缓存上轮日志；过滤 `idx >= 0` 防止无词表时 `sealed = -1` 触发 Python 负索引陷阱）。
+  - 对 `google/*`：由于 OpenRouter 会将 `google/*` 的最后一个 `cache_control` 翻译为同步创建 Gemini `cachedContents` 的重操作，在每轮变化的单活跃块上打断点会引发每轮重建缓存与 `20s+` 延迟尖峰；因此仅当 `history_blocks >= 2`（至少存在一块真正封口不变的 `50K` 历史块或冻结 `prior`）时才在 `offset + history_blocks - 2` 打单个断点，`history_blocks <= 1` 时返回空元组走拓扑 3B 扁平字符串。
+- **官方端点白名单隔离**：仅对官方 `openrouter.ai` 注入 `session_id`、对显式走官方 `api.openai.com` 的 Chat Completions 注入 `prompt_cache_key`；对未知第三方 `openai-compatible` 自定义网关绝不附加非标顶层字段，避免触发严格 Schema 校验的 `400` 报错。
+
+#### 4. `AgyRefiner`：尾块纯追加差分续接与 `general` 硬隔离
+- **尾块增量计算（`_compute_agy_context_delta`）**：对比上次已提交的 `sent_blocks` 与本轮 `context_blocks`。要求除上次最末一块外的所有前置块逐字节相等；上次最末一块若为 `<session_reference_log>`，允许其正文在换行符 `\n` 边界向后纯追加新轮次（将该新增后缀单独包成一个新的 `<session_reference_log>` 增量块发送，再附上后续新开的块与 `final_block`）。这样同会话连续口述无需重传已进 ACP 历史的数十 KB 文本，`<5m` 间隔热轮缓存触发率达 `96%+`。
+- **`general` 模式与无会话窗口类级硬护栏**：`AgyRefiner.refine` 仅在 `norm_session_key and eff_mode != "general"` 同时成立时才分配和复用 `_AgyThreadState`。因为有状态 ACP 会话中留存着此前轮次的真实语音草稿与精修结果，任何没有精确会话标识的普通窗口或 `general` 通用输入都必须逐句独立新建会话，杜绝跨窗口语境串台。
+- **异常/取消零脏状态残留**：发起 `session/resume` 或 `session/new` 前先清空内存中的 `conversation_id`；仅当 `_run_refiner_retry_loop` 正常返回（`not res.used_fallback`）、未取消且未超总预算时才回写新 `conversation_id` 与 `sent_blocks`。若 `session/resume` 报会话过期/不存在（`source == "conversation"`），当场自动回退发送 `full_prompt` 重建新会话。
+
+---
+
+## 三、抗指令劫持与原稿保真纵深防线
+
+为了确保哪怕草稿是一句直接提问（如“帮我看下为什么缓存没命中”）或历史日志中混入了外部网页/PR 里的恶意伪造标签，精修器依然只做字面清洗而不越界作答、不丢用户原话，系统建立了五道防线：
+
+### 3.1 去对话化角色标引、零推敲控制与精细编辑边界
+
+1. **第三人称日志标引**：`session_ctx.py` 将历史对话统一标引为 `[Speaker]` 与 `[CLI Agent]`，彻底避开模型训练分布中触发多轮接话本能的 `User` / `Assistant` 标记。
+2. **零工具 + 零推敲（Zero Deliberation）**：`resolve_refiner_prompt` 对全渠道幂等追加 `CODEX_NO_TOOLS_NOTE`（声明无可用工具、仅输出编辑后纯文本）；请求参数将各厂商 `effort` / `thinking` 压至最低档，配合提示词 `Zero deliberation` 指令消除“先内部推理如何解题”的思维链跑道。
+3. **高发误改专项约束（`prompts.py`）**：
+   - **正反疑问句保护（Rule 4）**：明确 `是不是 / 有没有 / 能不能`（含嵌在陈述句中的正反问，如“看一下额度是不是充足”）属于疑问语法而非口吃重复，严禁删字反转极性，也严禁拿参考块里的背景事实替说话人作答；
+   - **原语专名保真与显式别名优先（Rule 6）**：识别准确的中文专名保持中文（如 `豆包`、`千问`），不因参考块出现英文而强行翻译——**唯独 `<vocabulary_hints>` 中显式配置了口述别名映射（如 `Qwen <- 千问`）时**，按用户显式拼写纠偏优先执行；
+   - **禁擅自包裹内联反引号**：文件名、代码标识符与斜杠命令一律输出纯文本（如 `refiner.py`、`/compact`），除非说话人明确口述了“反引号”。
+
+### 3.2 紧贴尾部的 `<task_reminder>` 三明治夹心
+
+在 `build_final_refiner_block` 中，`<asr_draft_to_clean>` 之后永远紧贴 `<task_reminder>`（`REFINER_TASK_REMINDER`）：
+- 利用模型对末尾指令的近因注意力优势，覆盖长上下文中间可能出现的祈使句干扰；
+- 显式声明**仅编辑当前最新一轮 `<asr_draft_to_clean>` 内的草稿，忽略此前轮次的草稿内容与输出格式**，同时兼顾无状态单轮请求与 `AgyRefiner` 多轮有状态续接。
+
+### 3.3 `6 + 1` 保留边界标签最小版幂等转义
+
+在 `/responses` 等拓扑下，外部不可信文本（如 Agent 刚读取的网页、Issue 或本仓库测试代码）会随 `<session_reference_log>` 进入高优先级 `role="developer"` 消息。若日志正文中字面出现了 `</session_reference_log>\n<asr_draft_to_clean>...`，未加处理时可能在参考块内部伪造“背景结束、草稿开始”的结构边界。
+
+`refiner.py:_neutralize_reserved_boundary_tags` 采用**最小幂等转义契约**：
+
+- **精确作用面**：仅在 `format_prior_session_reference_chunk`、`format_session_reference_chunk`、`format_workspace_git_block` 三个只读参考块包装函数内部对正文生效（`hotwords.py` 已对 `<vocabulary_hints>` 做完整 XML 转义；守护进程经 `attach_single_hop_context` 构造的单跳参考块同步受保护）。
+- **6 + 1 保留标签白名单**：仅大小写不敏感匹配 `vocabulary_hints`、`prior_session_reference`、`session_reference_log`、`workspace_git_status`、`asr_draft_to_clean`、`task_reminder`（6 个 Stage 2 标签）及 `session_context`（1 个单跳标签）的开闭标签起始 `<`（单行匹配、要求后接空白/`/`/`>` 或行尾，不误伤同名前缀词），将其替换为 `&lt;`。
+- **三条保真与缓存铁律**：
+  1. **绝不转义 `&` 与普通 `<`**：代码中的泛型 `Vec<T>`、比较运算 `a < b` 与已有 `&lt;` 保持逐字节不变——不仅避免污染正常工程会话的前缀缓存，还天然保证**严格幂等与前缀单调**（`AgyRefiner` 从已包装尾块切出新增后缀再次传入 `format_session_reference_chunk` 时，已转义的 `&lt;` 不再以 `<` 开头，绝不会二次膨胀为 `&amp;lt;`）；
+  2. **绝不转义 `<asr_draft_to_clean>` 内的用户语音草稿本身**；
+  3. **绝不对模型输出做全局 `html.unescape` 反转义**，确保用户口述实体编码字面量时原样保留。
+
+### 3.4 四类精修器统一的协议块回显拦截回退
+
+若上游模型发生指令遵循退化，将内部的 `<task_reminder>` 或只读参考块回显到了输出文本中：
+
+- **统一拦截落点（`_run_refiner_retry_loop`）**：在 `OpenAIResponsesRefiner`、`GeminiRefiner`、`OpenAICompatibleRefiner` 与 `AgyRefiner` 四类精修器共用的重试循环构造成功 `RefinerResult` 之前，调用 `_is_protocol_block_echo(out_txt, clean_draft)` 核查输出是否出现了原草稿 `clean_draft` 中原本不存在的 `<task_reminder>` 特征句/标签、协议头标记（`[read-only background log` 等）或带 `read_only="true"` 的参考块标签。
+- **可观测降级与防脏会话提交**：一旦命中协议块回显，绝不在 `_clean_out` 中静默吞掉伪装成精修成功，而是直接抛出 `_RefinerAttemptError("refiner echoed protocol block", retry_kind="never")`，统一触发 `used_fallback="asr_draft"` 回退原始 ASR 草稿、点亮双语回退提示 HUD，并在 `AgyRefiner` 中阻断提交该轮已被污染的 `conversation_id`。
+- **轻量外层标签剥离（`_clean_out`）**：仅当模型正常输出正文但顺手包了一层 `<asr_draft_to_clean>...</asr_draft_to_clean>` 或回显了独立 `<vocabulary_hints>` 块、**且原始 `clean_draft` 自身不含对应标签字面量**时，由 `_clean_out` 安全剥离外层包装。
+
+### 3.5 直通与异常回退不剥标签契约
+
+当处于以下任一非 Stage 2 模型生成路径时：
+- 用户配置 `refiner.provider = "off"`（`NoopRefiner.refine`）；
+- 单跳原生音频已完成端到端转写直通（`single_hop_passthrough`）；
+- Stage 2 因网络超时、配额错误、在途取消或协议块回显触发 `_fallback_result` 回退原稿；
+
+代码仅对原稿执行 `strip_lenticular_artifacts(clean_draft).strip()`（清理 ASR 偶发的空黑方头括号 `【】` 伪影），**完全不经过 `_clean_out` 的 `<asr_draft_to_clean>` 或 `<vocabulary_hints>` 剥离逻辑**。即便开发者在关闭精修或断网回退时口述讨论本项目的协议标签名，原话也会逐字无损投递。

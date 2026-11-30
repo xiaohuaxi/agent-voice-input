@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **Hotword suppression list (`hotwords/suppress.txt`), CAS atomic replacement & projection diffs**: Added a standalone lightweight parser for `~/.agent-voice-input/hotwords/suppress.txt` (zero Stage 1/2 runtime overhead, supporting whole-term and targeted `Term <- alias` suppression up to `2,000` rules without degrading malformed `Term <-` lines into whole-term blocks), directory-fd locked CAS + `fsync` atomic replacement (`hotwords_edit_lock`, `replace_hotwords_file_if_unchanged`), non-blocking `[SUPPRESS WARN]` reporting in `agent-voice-input hotwords check` (exit code `0`), and `--baseline` 6-provider Stage 1 & Stage 2 projection diffs plus strict `--suppress` non-zero gating in `validate_hotwords.py`.
+- **AI-driven incremental hotwords review engine & `hotwords-review.json` v1 store**: Added `review_cycle.py` (`prepare`, `expand-turns`, `verify`, `commit-dreaming`, `show-pending`, `apply`, `dormant-scan`), `review_state.py` (dedicated `2 MiB` `0600` atomic store enforcing whitelisted `reason_codes` with zero free-text fields, `48h`-overlap UTC cursors, `45d` `seen_events` short hashes, `400`-item `watchlist`, `40`-item multi-night `pending_proposal` reconciliation, strict `<app_home> -> realpath(hotwords/)` directory-fd lock ordering, and `target_*_sha256` idempotent half-write retry), incremental `--since`/`--until` corpus extraction with cross-host Tier 1 / same-host Tier 2 deduplication (`user_revert` counter-evidence & anti-self-excitation), `25K–35K` B1 batch slicing, deterministic verbatim/correction-chain verification, and 60–90 day dormancy scanning with three anti-false-kill guardrails (`60d` term age, `# keep`, and confirm-only `!pinned` / personal-life terms).
+- **Architecture design documentation**: Added `docs/hotwords-ai-driven-review.md` and `docs/refiner-context-and-caching.md` covering AI-driven incremental hotwords review, multi-API Stage 2 context chunking, boundary neutralization, and prefix-caching topologies.
+
+### Changed
+- **Overhauled `manage-hotwords` repository skill & docs**: Upgraded `.agents/skills/manage-hotwords/SKILL.md` (and `agents/openai.yaml`) with `show-pending` four-state decision review, single/dual-host manual B1 review, unattended scheduled Dreaming, and dormancy cleanup workflows, and synced hotwords check / `suppress.txt` usage and architecture pointers across `README(.zh-CN).md`, `docs/guide(.zh-CN).md`, `AGENTS.md`, and `ROADMAP.md`.
+
 ## [0.19.1] - 2026-11-30
 
 ### Added

@@ -1,99 +1,196 @@
 ---
 name: manage-hotwords
-description: 冷启动梳理、增量迭代、排查误听别名或清理优化 agent-voice-input 个人热词表（hotwords/personal.txt）时加载；日常仅增删一两个词条或常规语音链路开发与诊断不加载。
+description: 冷启动建表、AI 驱动增量复盘、审阅昨夜待审热词提案（pending_proposal）、排查误听别名或清理沉睡词时加载；日常仅增删一两个词条或常规语音链路开发与诊断不加载。
 ---
 
-# 个人热词冷启动与增量维护（manage-hotwords）
+# 个人热词 AI 增量复盘与维护（manage-hotwords）
 
-面向 macOS、WSL2 与 Linux 环境，基于本地真实口述记录与 AI Agent 主会话语料，完成 `agent-voice-input` 个人热词表（默认 `~/.agent-voice-input/hotwords/personal.txt`，受 `AGENT_VOICE_INPUT_HOME` 覆盖）的冷启动建表、增量迭代、误听别名（`<-`）治理与分层清理。日常仅增删一两个词条直接运行 `agent-voice-input hotwords add/remove` 即可，无需启动本流程。
+面向 macOS、WSL2 与 Linux 环境，围绕 `~/.agent-voice-input/`（受 `AGENT_VOICE_INPUT_HOME` 覆盖）下的生效词表 `hotwords/personal.txt`、屏蔽表 `hotwords/suppress.txt` 与纯本机复盘状态 `hotwords-review.json`，完成待审提案裁决、AI 驱动增量复盘、无人值守定时 Dreaming、沉睡词治理与冷启动建表。既支持 `/manage-hotwords` 显式调用，也支持用户语音口述触发（如审阅昨夜待审热词提案、复盘近期热词、排查误听别名或清理沉睡词）。日常仅增删一两个词条直接运行 `agent-voice-input hotwords add/remove`，无需走本流程。底层去重、状态 Schema 与锁恢复机制详见 `docs/hotwords-ai-driven-review.md`（日常调用无需预读）。
 
-## 安全与隐私红线
+## 安全、隐私与模型红线
 
-- 红线（只读抽取、零正文打 stdout、仓外独占隔离）：语料抽取脚本对所有用户目录严格只读；抽取报告与跨端导出文件必须落入仓外及数据目录外的新建独占 `0700` 目录与 `0600` 文件（拒绝仓内路径、符号链接与既有非空目录，绝不修改既有父目录权限），任务结束后立即删除本次新建目录。`--collect-local` 含脱敏后的私密语料正文，只写仓外 `0600` 文件、严禁把用户发言或 `draft`/`final` 打印到 stdout；严禁将语料、草稿或私密专名写入代码仓库或公共日志。
-- 红线（先确认后落盘）：**未获用户明确确认前**，严禁覆写 `personal.txt`。向用户呈现目标路径与 dotfiles 边界核对结果、分层统计、各渠道实际投影边界、相对旧表的增删改摘要以及全部新增或调整的 `<-` 别名与证据，经拍板后再落盘。
-- 红线（落盘前零告警门禁）：正式落盘前，必须运行 `scripts/validate_hotwords.py` 调用仓库 `src/` 下的真实 `hotwords.py` 解析器与原始未截断写侧校验器干跑，确认 0 报错、0 解析告警、0 写侧告警（含 0 条 2 字符别名告警，拦截 `>5` 别名、空别名、自指别名及跨词冲突）。
+- 红线（只读抽取、零正文外泄、仓外独占隔离）：语料抽取与 `prepare` 对所有用户数据源严格只读；中间切片、候选 JSON 与跨端采集包必须落入仓库及数据目录外的新建独占 `0700` 目录与 `0600` 文件（拒绝仓内路径、符号链接与既有非空目录），流程结束后立即删除新建临时目录与双端 `--collect-local` 导出包。严禁将口述原文、`draft`/`final` 或私密专名打印到无人值守 stdout、写入代码仓库或记入公共日志。
+- 红线（白名单 `reason_codes`，禁自由文本理由）：候选 JSON 与 `hotwords-review.json` 严禁包含 `reason`、`reason_text`、`explanation`、`note`、`notes`、`snippet`、`excerpt`、`quote`、`raw_text` 等任何 AI 自由文本字段（`verify` 与状态校验器直接拦截），一律只用白名单 `reason_codes` 枚举与事件 ID。
+- 红线（先拍板后改词表，Dreaming 绝不触碰词表）：**未获用户明确确认前**，严禁修改 `personal.txt` 或 `suppress.txt`。凌晨无人值守 `commit-dreaming` 仅允许原子更新本机 `hotwords-review.json`（推进游标、合并 `watchlist` 与 `pending_proposal`），绝不写入 `personal.txt` 或 `suppress.txt`，且 stdout 仅输出纯计数摘要、绝不打印任何词条。
+- 红线（落盘前硬校验与严格屏蔽门禁）：任何词表改动落盘前，必须通过 `review_cycle.py verify` / `apply` 或 `validate_hotwords.py --baseline ... --suppress ...` 完成原文逐字存在性校验、写侧零告警校验（0 解析告警、0 条 2 字符别名告警、`<=5` 别名、零碰撞）及 `suppress.txt` 严格非零冲突检查；`hotwords-review.json` 遇高版本、软链或 JSON 损坏默认 fail-closed 停机报错，未获用户确认放弃未审状态前不得传 `--reset-corrupt`。
+- 模型档位：逐批语义阅读 B1 切片统一使用**常规档**模型，不用轻量档凑数，也无需无故升最强档。
 
-## 语料优先级与双路径
+## 前置检查：优先审阅待审提案（`show-pending`）
 
-三类语料按信号置信度从高到低依次采用：
-
-1. 归档转录（`<app_home>/transcripts/YYYY-MM.jsonl`，需开启 `[archive].save_transcripts = true`）：仅严格读取 `YYYY-MM.jsonl` 月度文件并整体排除 `refiner_fallback = true` 的降级记录（既不计入词频也不作纠错对），14 字段记录（兼容旧 12 字段）中的 `draft` 与 `final` 直接反映真实口语词频与 ASR 误听对，是最高优先级真源；脚本单点消费 `agent`、`agent_session_id` 等会话字段并兼容旧记录与可选 `project` 字段。
-2. 回放评测对照（`${XDG_CACHE_HOME:-~/.cache}/agent-voice-input/eval-runs/`，传 `--include-eval-runs` 纳入）：`asr_cache.json` 与回放样本提供跨渠道及多热词档位敏感度实证（同录音模型差异仅作人工复核线索，不直接等同用户认可纠错）；跨端合并时按音频哈希去重。
-3. 本机 AI Agent 主会话（Claude Code、Codex、Antigravity）：当转录归档为空、样本偏少或执行冷启动大修时，复用仓库 `_remote_probe` 提取器扫描主会话纯用户发言，并挖掘助手首段本意对齐回显与用户自纠线索。
-
-按当前热词表成熟度选择对应路径：
-
-- 增量迭代路径：已有可用 `personal.txt` 且 `transcripts/` 有近期积累时，优先传 `--days 14`（或 `30`）并加 `--no-agent-sessions` 聚焦真实 `draft` → `final` 差异，定向增补新高频词、高置信别名、提权 `!` 或淘汰僵尸词。
-- 冷启动与定期大修路径：首次建表、切换主力技术栈或长期未清理时，运行 `scripts/extract_corpus.py` 合并全部可用语料做全量梳理。存在双端使用场景（如 macOS 与 WSL2）时，在另一端用 `--collect-local --host-label <远端名> --out-file <仓外0600路径>` 导出含私密语料的本地采集包（stdout 仅输出路径与计数），私密传回主端后用 `--merge-json` 配对相同 `--days` 与范围合并去重，完成后两端均立即清理导出文件。同时提醒用户手动补充编码会话天然覆盖不到的日常通用词（高频人名与称呼、单位/部门/地名、非编码在手专项词、刚立项的新代号）。
-
-## 语料抽取与人工筛词分工
-
-从仓库根目录运行只读抽取脚本（优先导入本仓库 `src/`，缺失某个 Agent 目录时自动跳过；省略 `--output-dir` 时自动在系统临时目录新建独占 `0700` 目录）：
+每次交互进入本 Skill（无论用户口述复盘热词还是点名审阅提案），第一步先检查是否存在未决的 `pending_proposal`（例如昨夜定时 Dreaming 产出或上次留存 `undecided` 的条目）：
 
 ```bash
-# 冷启动或全量梳理（近 30 天，自动创建仓外独占 0700 目录）
-python3 .agents/skills/manage-hotwords/scripts/extract_corpus.py --days 30 --host-label mac
+python3 .agents/skills/manage-hotwords/scripts/review_cycle.py show-pending
+# 如需结构化字段（含 proposal_id、personal_sha256、suppress_sha256）加 --json
+```
 
-# 仅基于近期归档转录做快速增量迭代
-python3 .agents/skills/manage-hotwords/scripts/extract_corpus.py --days 14 --no-agent-sessions
+若 `has_pending` 为真，**先**处理现存提案（盘上存在未审 `pending_proposal` 时，`apply --verified` 会拒绝跨目标直接合入新批次）：
 
-# 远端机器先在明确仓外路径建独占 0700 目录再导出私密 0600 采集包（stdout 仅输出路径与计数，不含正文）
+1. 向用户清晰展示实时对账后的待审项（含编号 `p1..pN`、操作类型、确定性中文依据摘要、是否存在 `[CONFLICT]` 互斥冲突）以及 6 渠道双模式（`general` + `agent+20dyn`）与 Stage 2（`350` 条 / `3,000` 字）投影 diff；若提示 `dormant_scan_recommended`，一并告知高水位原因。
+2. 请用户按四态裁决每条提案：
+   - `accept`：采纳写入 `personal.txt`（互斥冲突项不可同时 `accept`）；
+   - `reject`：永久拒收，`add_term` / `add_alias` 自动追加至 `hotwords/suppress.txt`（既有词的 `pin`/`unpin`/`reposition`/`remove_*` 拒绝不会误屏蔽整词）；
+   - `defer`：暂缓退回 `watchlist` 并记录 14 天冷却（到期且在 `deferred_at` 之后出现新一天独立证据才重提）；
+   - `undecided`：保留在 `pending_proposal` 供下次继续审阅。
+3. 当用户仅部分勾选或调整选择时，先用 `apply --dry-run` 重算所选子集的精确 6 渠道投影 diff 供确认，获准后正式执行 `apply`：
+
+```bash
+WORK_DIR="$(mktemp -d /tmp/avi-hw-apply.XXXXXX)" && chmod 700 "$WORK_DIR"
+cat > "$WORK_DIR/decisions.json" <<'EOF'
+{
+  "proposal_id": "<show-pending 输出的 proposal_id>",
+  "expected_personal_sha256": "<show-pending --json 的 personal_sha256>",
+  "expected_suppress_sha256": null,
+  "decisions": {
+    "p1": "accept",
+    "p2": "reject",
+    "p3": "defer",
+    "p4": "undecided"
+  }
+}
+EOF
+chmod 600 "$WORK_DIR/decisions.json"
+
+# 部分勾选先预览子集 6 渠道 diff（不写盘，返回 target_*_sha256 支持半写幂等重试）
+python3 .agents/skills/manage-hotwords/scripts/review_cycle.py apply \
+  --decisions "$WORK_DIR/decisions.json" --dry-run
+
+# 用户确认后按固定锁序与写序原子落盘，随后清理临时目录
+python3 .agents/skills/manage-hotwords/scripts/review_cycle.py apply \
+  --decisions "$WORK_DIR/decisions.json"
+rm -rf "$WORK_DIR"
+```
+
+## 流程一：手动交互式增量复盘（单机或双端）
+
+无阻塞 `pending_proposal`（或已审毕）且需扫描新增语料时，按「确定性 `prepare` → 常规档模型读 B1 切片 → 确定性 `verify` → 用户四态拍板 → `apply`」执行：
+
+1. 双端可选预拉取（如主端 macOS 合并远端 WSL2）：先在远端仓外独占 `0700` 目录运行只读 `--collect-local` 导出 `0600` 采集包（窗口须覆盖远端上次游标减 48h，首次默认 `--days 30`），安全传回主端仓外独占 `0700` 目录：
+
+```bash
+# 远端机器执行（stdout 仅打印路径与计数，零正文）
 REMOTE_DIR="$(mktemp -d /tmp/avi-hw-remote.XXXXXX)" && chmod 700 "$REMOTE_DIR"
 python3 .agents/skills/manage-hotwords/scripts/extract_corpus.py \
-  --days 90 --include-eval-runs --host-label wsl2 \
-  --exclude-project sandbox-demo \
-  --archive-project legacy-monorepo \
+  --days 30 --host-label wsl2 \
   --collect-local --out-file "$REMOTE_DIR/avi-remote-wsl2.json"
+```
 
-# 主端先在明确仓外路径建本地独占 0700 目录存放传入的远端包再合并（需对齐 --days、窗口与全部筛选参数，缺文件、范围不符或损坏直接非零报错）
-MERGE_DIR="$(mktemp -d /tmp/avi-hw-merge.XXXXXX)" && chmod 700 "$MERGE_DIR"
-# 将远端包安全传入 "$MERGE_DIR/avi-remote-wsl2.json"（0600）后执行：
-python3 .agents/skills/manage-hotwords/scripts/extract_corpus.py \
-  --days 90 --include-eval-runs --host-label mac \
-  --exclude-project sandbox-demo \
-  --archive-project legacy-monorepo \
+2. 无锁增量准备与 B1 切片（自动按游标回看 48h 重叠窗去重，缺状态文件退回近 30 天）：
+
+```bash
+WORK_DIR="$(mktemp -d /tmp/avi-hw-prep.XXXXXX)" && chmod 700 "$WORK_DIR"
+# 单机去掉 --merge-json 即可；双端将远端包放入另一个独占 0700 目录传入 --merge-json
+python3 .agents/skills/manage-hotwords/scripts/review_cycle.py prepare \
+  --host-label mac \
+  --work-dir "$WORK_DIR/run" \
   --merge-json "$MERGE_DIR/avi-remote-wsl2.json"
 ```
 
-脚本内置与人工复核的分工边界如下：
-
-- 三端主会话精准过滤（脚本内置）：
-  - Codex：按文件修改时间预筛、逐行流式读取并按事件时间戳分桶（保留长会话近期发言）；按仓库 `session_ctx.py` 优先级消费 `item_completed`（`UserMessage`/`AgentMessage`）与 `response_item`；仅在首条非注入用户消息命中 `codex-run` 或自动化特征时踢除整会话，不因后续轮次提及关键字误杀人类会话。
-  - Antigravity：只读查询 `conversation_summaries.db`，严格要求 `nesting_depth = 0`、`parent_conversation_id` 与 `agent_name` 为空且非自动化工作区；DB 缺失或不可读时直接跳过并报告覆盖缺口（不盲扫 `brain/*`）；事件经 `_clean_agy_record` 核对 `source == USER_EXPLICIT` 并按 `step_index` 恢复 `transcript_full.jsonl` 截断正文。
-  - Claude Code：跳过 `subagents/`、`agent-*`、`isCompactSummary`，复用 `_clean_claude_record` 过滤 `isSidechain`/`agentId`/`agent_id`/`entrypoint == "sdk-cli"`/`isMeta`/`isApiErrorMessage`，并对 `projects/*.jsonl` 与 `history.jsonl` 做内容指纹去重。
-- 清洗、加权与历史降权（脚本内置）：剥离 `[Pasted text]`、`[Image]`、fenced code block、终端日志、diff、堆栈、URL、绝对路径与 UUID/Hex，并复用仓库 `config.redact_secrets` 脱敏凭据；时间分桶权重为归档转录 `1.3` > 评测回放 `1.2` > 近 30 天主会话 `1.0` > 更早会话 `0.6`。`--archive-project` 仅将命中项目超过近 30 天窗口的历史发言降权为 `0.08`（近 30 天发言仍保持正常权重），并在专项报告中分别标出近期与历史条数。
-- 候选筛纯（脚本统计 + 人工复核）：脚本负责英文大小写归并、双词专名统计、基础停用词过滤、`BUILTIN_AGENT_HOTWORDS` 命中标记，以及中文 PMI、左右邻接熵与子串裁剪；英文单复数合并、消费品牌取舍、高频日常词与易听对常见词剔除、以及是否补录命中的内置词覆盖 `general` 模式盲区，均由人工/Agent 在候选复核阶段结合语境裁决。
-
-## 分层排版与配额参考
-
-不按最窄 ASR 渠道人为砍总词数（`personal.txt` 上限 `256 KiB` / `2000` 条）。`hotwords.py` 在 Stage 1 与 Stage 2 均按「`!` 置顶 → 有效 `<-` 别名 → 普通词原文件从上到下顺序」保序截断，并会在字符超限时跳过放不下的词继续回填后续短词。排版推荐三层所见即所得结构（具体数量随主力渠道与高价值词密度调整，最终以 `validate_hotwords.py` 实测投影为准）：
-
-1. `!` 置顶核心层（参考区间约 20–45 条）：放最核心、最高痛度术语。若使用 `whisper`（35 词 / 353 字符，`agent` 模式预留 30% 动态槽位且 Pass 1 个人字符上限 70%），把最核心词尽量排在最前并控制字符紧凑；以校验报告中各渠道 `general` 与 `agent+20dyn` 的实际 `pinned_kept`/`pinned_dropped` 为准。
-2. 专项安全 `<-` 别名层：紧跟置顶层，使文件视觉顺序与解析生效顺序一致；与置顶层合计在 `doubao`、`openai(keywords)`、`openrouter(keyterms)` 的 `general` 模式 50 词配额内尽量容纳高价值词。
-3. 高到中频普通词层：按活跃度与重要性从上到下分组（例如工程核心 → AI 与工具链 → 近期活跃项目 → 中文专名 → 扩展技术栈 → 非编码专项 → 历史项目），使高频词依次覆盖 `single_hop` / Stage 2（350 词 / 3000 字符）与 `dashscope`（以 `validate_hotwords.py` 实测投影为准）。分组注释统一用 `# === 分组名 ===`，不用已废弃的 `[section]` 方括号头。
-
-## 误听别名（`<-`）零碰撞准则
-
-`<-` 别名只从真实语料证据（归档转录 `draft` → `final`、`eval-runs` 差异、助手回显或用户自纠）提炼，不凭空臆造，并逐条核验：
-
-- 红线（字面零碰撞）：绝不用正常高频中英文词、常规动词/形容词或正规术语作别名（如 `Timeless`、`SUMMIT`、`户口`、`信用`、`你的`），否则在 `general` 聊天或跨语境下会诱发 Stage 2 误纠；高频但常被听成常用词的术语，改为 `!` 置顶靠 Stage 1 声学偏置压制。
-- 红线（真实软件与竞品隔离）：绝不把真实模型名、软件名、开源工具或平行平台互配为别名（如 `Llama`、`ToDesk`、`GitLab Pages`）。
-- 红线（原语保真）：中文原生称呼与英文专名各自独立收录（如 `Antigravity` 与 `反重力`、`Qwen` 与 `千问` 分别单列），不互配别名，避免 Stage 2 翻译用户原话。
-- 形态去重与清杂音：解析器大小写不敏感，不重复写大小写等价别名（如同时写 `CodeX` 与 `codex`），并剥离误听片段前的口语语气词。
-- 红线（写侧零告警）：单条最多 5 个别名、单别名 2–24 字符、不得为空或与自身规范词相同、且绝不与任何规范词或其他词条的别名冲突；候选表默认只留 `>= 3` 字符的高信息量别名以避开 2 字符写侧告警（高危 2 字符误听优先改为 `!` 置顶）。
-
-## 校验、确认与安全落盘收尾
-
-1. 核对目标路径与 dotfiles 边界：先运行 `agent-voice-input hotwords path`（或 `--json`）确认 `personal.txt` 真实路径以及 `hotwords/` 是否软链到受版本管理的 dotfiles 仓库；若目录受版本管理，提醒用户核实私密人名/项目名的入库边界；注意 `personal.txt` 自身不得为符号链接。同时记录当前旧表内容快照（供落盘前并发变更检测）。
-2. 真解析器干跑门禁：将候选稿暂存本次仓外独占目录的 `0600` 文件，运行校验脚本并确认退出码为 0：
+3. 常规档模型逐批阅读 `<work_dir>/batch_*.txt`（每批 `25K–35K` 字符，去噪纯用户发言为主，含纠错/回退/新异动信号处已自动附带 `turn_id` 去重后的末条实质助手回复 `ASST(last)`）。若某轮需补查未自动展开的末条实质助手回复，按需调用：
 
 ```bash
-python3 .agents/skills/manage-hotwords/scripts/validate_hotwords.py <out_dir>/personal_candidate.txt
+python3 .agents/skills/manage-hotwords/scripts/review_cycle.py expand-turns \
+  --work-dir "$WORK_DIR/run" --turn-id "<session_id>#<seq>"
 ```
 
-3. 交用户拍板：汇总输出目标路径与版本管理提示、词表分层计数、各主流渠道（`doubao`、`openai(keywords)`、`openrouter(keyterms)`、`whisper`、`dashscope`、`single_hop`）在 `general` / `agent+20dyn` 模式下的实际投影边界与置顶词保留/跳过情况、Stage 2 预算占位、相对现有 `personal.txt` 的增删改摘要，以及全部 `<-` 别名与对应实证来源；提醒用户补充生活与办公专名。
-4. 目录锁原子落盘与零告警复核：
-   - 小幅增量优先直接走 `agent-voice-input hotwords add/remove`。
-   - 全量重写时，获用户明确确认后复用仓库 `agent_voice_input.hotwords` 的目录锁与原子写原语（`_hotwords_edit_lock` + `_inspect_writable_target` + 锁内对比当前磁盘文件与起草前旧表快照，若期间有其他终端改动则中止并重新展示差异 + `_atomic_write_bytes_0600` 原子替换），避免裸 `cp` 覆写并发改动或破坏 `0600` 权限与软链保护。
-   - 落盘后运行 `agent-voice-input hotwords list --json`（或 `hotwords list`）核实生效条目且 **`diagnostics.warnings_count == 0`**（`hotwords list` 存在告警时仍会退出 0，不可只看退出码）。热词表通过 stat 缓存热加载，落盘即生效，无需重启守护进程。
-   - 最后删除本次新建的仓外临时抽取与草稿目录（以及跨端场景下两端的 `--collect-local` 导出文件）。
+阅读时遵守《误听别名与筛词准则》，将结构化候选写入 `<work_dir>/candidates.json`（`0600`）。所有已读完的 `batch_id`（**含零候选批次**）均须写入顶层 `"batches_completed"`，否则 `verify` 会判定存在 `unverified_batches` 拒绝推进游标：
+
+```json
+{
+  "batches_completed": ["batch_001", "batch_002"],
+  "candidates": [
+    {
+      "op": "add_term",
+      "canonical": "Ghostty",
+      "wrong": "",
+      "tier_hint": "plain",
+      "reason_codes": ["draft_final_diff"],
+      "cited_event_ids": ["E0003", "E0019"]
+    },
+    {
+      "op": "add_alias",
+      "canonical": "Worktree",
+      "wrong": "沃克吹",
+      "tier_hint": "aliased",
+      "reason_codes": ["draft_final_diff", "multi_day"],
+      "cited_event_ids": ["E0008", "E0024"]
+    }
+  ]
+}
+```
+
+合法枚举值：
+- `op`：`add_term` | `add_alias` | `remove_term` | `remove_alias` | `pin` | `unpin` | `reposition`
+- `tier_hint`：`pinned` | `aliased` | `plain` | `""`
+- `reason_codes`（非空数组，严禁自由文本字段）：`draft_final_diff`、`user_correction`、`assistant_echo`、`user_revert`、`semantic_domain_term`、`multi_day`、`cross_host`、`budget_pressure_dormant`、`conflict_with_suppress`
+
+4. 运行确定性原文硬校验与 6 渠道投影 diff 门禁（拦截幻觉词、仅出现在助手回复中的溢出词、未落同一纠错链的别名、`<=2` 字符别名与碰撞，将单日弱证据分流至 `watchlist_updates`）：
+
+```bash
+python3 .agents/skills/manage-hotwords/scripts/review_cycle.py verify \
+  --manifest "$WORK_DIR/run/manifest.json" \
+  --candidates "$WORK_DIR/run/candidates.json"
+```
+
+5. 向用户展示通过校验的提案项、6 渠道与 Stage 2 投影 diff（及可选的 `apply --verified "$WORK_DIR/run/verified_delta.json" --decisions ... --dry-run` 子集预览）；获用户四态确认后执行 `apply --verified "$WORK_DIR/run/verified_delta.json" --decisions "$WORK_DIR/run/decisions.json"`（一次性推进游标并按序落盘），核对 `agent-voice-input hotwords list --json` 中 `diagnostics.warnings_count == 0`，最后 `rm -rf` 清理本端与远端全部仓外临时目录。
+
+## 流程二：凌晨无人值守定时 Dreaming 模式
+
+无人值守任务只做「增量挖掘 + 硬校验 + 写入 `hotwords-review.json` 待审队列」，把最终修改权留给白天人工 `show-pending`：
+
+1. 执行链：`prepare`（双端可先经非交互只读 SSH 拉回远端 `--collect-local` 包）→ **常规档**模型读 `batch_*.txt` 生成 `candidates.json` → `verify` → `commit-dreaming` → 立即清理临时目录：
+
+```bash
+python3 .agents/skills/manage-hotwords/scripts/review_cycle.py commit-dreaming \
+  --verified "$WORK_DIR/run/verified_delta.json"
+rm -rf "$WORK_DIR"
+```
+
+2. 无人值守硬约束：`commit-dreaming` **绝不修改 `personal.txt` 或 `suppress.txt`**（多晚未审时自动保留原 `proposal_id`、单调递增 `pN`、并列标记互斥冲突，超 40 条上限的弱项回流 `watchlist`）；其 stdout 与定时任务日志只允许保留计数摘要，严禁回显词条或语料片段。
+3. 本机定时调度示例（macOS `crontab` 或 `launchd` 每日 04:00，显式切换至仓库工作目录调用本地 CLI 的常规档模型执行无人值守复盘）：
+
+```cron
+0 4 * * * cd /path/to/agent-voice-input && /usr/local/bin/codex exec --full-auto "加载 .agents/skills/manage-hotwords/SKILL.md，按「流程二：凌晨无人值守定时 Dreaming 模式」执行单机增量复盘（prepare -> 常规档读切片 -> verify -> commit-dreaming -> 清理仓外临时目录）；严禁修改 personal.txt 或 suppress.txt，stdout 仅输出最终计数摘要。" >/tmp/avi-hotwords-dreaming.log 2>&1
+```
+
+## 高水位沉睡词清理（`dormant-scan`）与冷启动建表
+
+### 1. 高水位沉睡词扫描与三道防误杀护栏
+
+当 Stage 2 占用 `>= 85%`（条目或字符）或主力 Stage 1（`dashscope` / `doubao`）出现新增个人词截断，`verify` / `show-pending` 会标记 `dormant_scan_recommended = true`。此时运行 60–90 天全来源确定性扫描（双端须传 `--merge-json` 与 `--expected-hosts` 防单端片面语料误判，缺源时自动标 `coverage_insufficient` 冻结删除建议）：
+
+```bash
+python3 .agents/skills/manage-hotwords/scripts/review_cycle.py dormant-scan \
+  --days 90 --min-age-days 60 --host-label mac \
+  --merge-json "$MERGE_DIR/avi-remote-wsl2.json" --expected-hosts mac,wsl2
+```
+
+沉睡词治理严守三道护栏（`dormant-scan` 与 `verify` 双重强制）：
+1. 新词建档保护期：`hotwords-review.json` 中 `term_first_known` 建档未满 `60` 天（或缺失记录）的词落入 `protected_new`，免于淘汰。
+2. `# keep` 行内注释永久豁免：`personal.txt` 同行带 `# keep`（大小写不敏感）的词落入 `protected_keep`，永久跳过清理。
+3. `!` 置顶与人名/生活词仅确认：`!` 置顶词（`confirm_only_pinned`）以及带生活类注释或疑似中文姓氏人名的词条（`confirm_only_personal_life`）仅提示人工复核，绝不自动生成删除操作。
+
+### 2. 冷启动全量建表与手工大修路径
+
+首次建表、`personal.txt` 为空或长期切换技术栈需全量重排时，运行 `extract_corpus.py` 抽取近 30–90 天三源统计报告（归档转录 `1.3` > `--include-eval-runs` 回放 `1.2` > 近 30 天主会话 `1.0` > 历史会话 `0.6`，支持 `--archive-project` 与 `--exclude-project`）：
+
+```bash
+python3 .agents/skills/manage-hotwords/scripts/extract_corpus.py --days 30 --host-label mac
+```
+
+按三层所见即所得结构起草候选文件（`!` 置顶核心层 → 安全 `<-` 别名层 → `# === 分组名 ===` 普通词层；运行 `agent-voice-input hotwords path` 核对 `hotwords/` 是否软链至受 Git 管理的 dotfiles 仓库并提醒私密词入库边界），在仓外 `0600` 草稿上运行严格校验门禁：
+
+```bash
+python3 .agents/skills/manage-hotwords/scripts/validate_hotwords.py \
+  --baseline ~/.agent-voice-input/hotwords/personal.txt \
+  --suppress ~/.agent-voice-input/hotwords/suppress.txt \
+  "$WORK_DIR/personal_candidate.txt"
+```
+
+退出码为 `0` 后向用户呈现 6 渠道双模式投影 diff 与全部 `<-` 别名实证（提醒补充编码会话未覆盖的人名、部门与新立项代号）；获用户确认后通过仓库 `agent_voice_input.hotwords.replace_hotwords_file_if_unchanged`（目录 fd 锁 + CAS 防并发覆盖 + `0600` `fsync` 原子替换）落盘，复核 `agent-voice-input hotwords list --json` 的 `diagnostics.warnings_count == 0` 并清理仓外临时目录。
+
+## 误听别名（`<-`）与筛词准则
+
+- 证据闭合：候选词须逐字出自纯用户文本（拒绝仅由助手提到的溢出词）；`add_alias` 须逐字出自同一条纠错链（转录 `draft -> final` 同跨度替换、用户相邻轮自纠、或用户误听加助手实质回显确认），既有别名触发的改写不算新证据，若存在用户粘贴后改回（`user_revert`）则降回 `watchlist` 不得提议。
+- 红线（字面零碰撞与隔离）：绝不用常见中英文词、日常动词/形容词或真实竞品/平行工具名（如 `Timeless`、`户口`、`你的`、`Llama`、`ToDesk`）作别名；常被听成普通词的高频专名改用 `!` 置顶靠声学偏置压制。
+- 红线（原语保真与形态限制）：中英文独立称呼各自单列（如 `Qwen` 与 `千问`、`Antigravity` 与 `反重力`），除非用户明确要求否则不互配别名防 Stage 2 强行翻译；单条最多 `5` 个别名、单别名 `3–24` 字符（严禁 `<=2` 字符短别名、自指别名及跨词双向冲突）。
