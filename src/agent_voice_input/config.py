@@ -1186,7 +1186,43 @@ def _parse_env_value(raw_val: str) -> str:
     m = re.search(r"\s+#", s)
     if m:
         s = s[: m.start()]
-    return s.strip()
+    s = s.strip()
+    # Tolerate paired curly/smart quotes from Chinese IME or macOS TextEdit (`“...”` / `‘...’`)
+    if len(s) >= 2 and (
+        (s[0] == "\u201c" and s[-1] == "\u201d")
+        or (s[0] == "\u2018" and s[-1] == "\u2019")
+    ):
+        return s[1:-1]
+    return s
+
+
+_TEMPLATE_PLACEHOLDER_VALUES: frozenset[str] = frozenset(
+    {"...", "sk-...", "AIza...", "gsk_...", "sk-or-..."}
+)
+_TEMPLATE_PLACEHOLDER_ANGLE_RE = re.compile(
+    r"^(?:<your-[a-z0-9_-]+>|your-[a-z0-9_-]+(?:api-key|app-id|access-token))$",
+    re.IGNORECASE,
+)
+
+
+def is_template_placeholder_value(value: str) -> bool:
+    """Return True when ``value`` is an unchanged template placeholder from `.env`."""
+    s = value.strip()
+    if not s:
+        return False
+    return s in _TEMPLATE_PLACEHOLDER_VALUES or bool(_TEMPLATE_PLACEHOLDER_ANGLE_RE.match(s))
+
+
+def find_invalid_credential_reason(value: str) -> str | None:
+    """Return a safe redacted reason if an API key has non-ASCII, control, or internal whitespace chars."""
+    s = value.strip()
+    if not s:
+        return None
+    if any(ord(ch) > 0x7F for ch in s):
+        return "contains non-ASCII characters (likely curly/smart quotes or extra pasted characters)"
+    if any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in s):
+        return "contains whitespace or control characters (likely a copy/paste space or line break)"
+    return None
 
 
 def parse_env_text(text: str) -> dict[str, str]:

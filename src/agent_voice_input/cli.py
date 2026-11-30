@@ -59,10 +59,15 @@ _INIT_ENV_TEMPLATE = """\
 #   Global:         OPENROUTER_API_KEY, OPENAI_API_KEY, or GEMINI_API_KEY
 
 # Alibaba Cloud Bailian / DashScope [Mainland China] (Stage 1 qwen3-asr-flash + Stage 2 qwen3.8-flash, or single-hop qwen3.8-omni-flash)
+# Console: https://bailian.console.aliyun.com/
 # DASHSCOPE_API_KEY="sk-..."
 
 # DeepSeek official API [Mainland China] (single key for Stage 1 deepseek-asr + Stage 2 deepseek-flash)
 # DEEPSEEK_API_KEY="sk-..."
+
+# OpenRouter [Global] (aggregator: Stage 1 microsoft/mai-transcribe-2 + Stage 2 google/gemini-3.8-flash)
+# Console: https://openrouter.ai/keys
+# OPENROUTER_API_KEY="sk-or-..."
 
 # OpenAI [Global] (Stage 1 gpt-transcribe or single-hop gpt-audio-1.5/gpt-audio-mini + Stage 2 gpt-6-luna)
 # OPENAI_API_KEY="sk-..."
@@ -80,9 +85,6 @@ _INIT_ENV_TEMPLATE = """\
 
 # Groq Cloud (fast Stage 1 whisper-large-v3-turbo + Stage 2 llama-3.3-70b-versatile)
 # GROQ_API_KEY="gsk_..."
-
-# OpenRouter (aggregator for Stage 1 microsoft/mai-transcribe-2 + Stage 2 google/gemini-3.8-flash)
-# OPENROUTER_API_KEY="sk-or-..."
 
 # SiliconFlow (Stage 1 SenseVoiceSmall + Stage 2 Refiner)
 # SILICONFLOW_API_KEY="sk-..."
@@ -431,6 +433,25 @@ def _is_desktop_ide_integrated_terminal(env: Mapping[str, str]) -> bool:
     if (env.get("ZED_TERM") or "").strip().lower() in ("1", "true", "yes"):
         return True
     return False
+
+
+_SANDBOX_ENV_DISABLED_VALUES: frozenset[str] = frozenset(
+    {"", "0", "false", "no", "none", "off", "disabled", "danger-full-access"}
+)
+
+
+def _detect_sandbox_env(env: Mapping[str, str]) -> str | None:
+    """Conservatively detect common coding-agent sandbox environments (returns env var name or None)."""
+    for var_name in (
+        "CODEX_SANDBOX_NETWORK_DISABLED",
+        "CODEX_SANDBOX",
+        "CLAUDE_CODE_SANDBOX",
+        "SANDBOX_RUNTIME",
+    ):
+        val = (env.get(var_name) or "").strip().lower()
+        if val not in _SANDBOX_ENV_DISABLED_VALUES:
+            return var_name
+    return None
 
 
 def _format_integrate_tip_lines(
@@ -946,6 +967,7 @@ def _cmd_init(
     creds = resolve_credentials(eff_cfg, eff_env)
     pipe = explain_pipeline_selection(eff_cfg, creds, eff_env)
     ph_state = _resolve_placeholder_state(eff_cfg, eff_env, creds, pipe)
+    inv_state = _resolve_invalid_credential_state(eff_cfg, eff_env, creds, pipe)
     for ph_key, ph_path in ph_state.hits:
         print(
             _kv_line(
@@ -953,9 +975,19 @@ def _cmd_init(
                 f"{ph_key} in {ph_path} still uses a template placeholder — replace it with your real API key",
             )
         )
-    if ph_state.asr_key:
+    seen_inv: set[str] = set()
+    for inv_item in (inv_state.asr_key, inv_state.refiner_key):
+        if inv_item is not None and inv_item[0] not in seen_inv:
+            seen_inv.add(inv_item[0])
+            print(
+                _kv_line(
+                    "Warning",
+                    f"{inv_item[0]} {inv_item[1]} — re-paste a plain ASCII API key in {cred_target_label}",
+                )
+            )
+    if ph_state.asr_key or inv_state.asr_key:
         pipe["asr"]["ready"] = False
-    if ph_state.refiner_key:
+    if ph_state.refiner_key or inv_state.refiner_key:
         pipe["refiner"]["ready"] = False
     asr_ready = bool(pipe["asr"]["ready"])
     codex_mode = detect_codex_local_auth_mode(eff_env)
@@ -1022,10 +1054,17 @@ def _cmd_init(
                 )
             )
         pad = " " * _KV_LABEL_WIDTH
+        quoted_env = shlex.quote(cred_target_label)
+        mac_edit_note = (
+            f"\n{pad}   (macOS: avoid TextEdit smart quotes; use nano, vim, or VS Code)"
+            if plat_tag == "darwin"
+            else ""
+        )
         print(
-            f"{_kv_line('Next', f'1. Add 1 Stage 1 speech recognition API key in {cred_target_label}:')}\n"
-            f"{pad}   - Mainland China: DASHSCOPE_API_KEY (Bailian) or DEEPSEEK_API_KEY\n"
-            f"{pad}   - Global:         OPENROUTER_API_KEY, OPENAI_API_KEY, or GEMINI_API_KEY\n"
+            f"{_kv_line('Next', f'1. Edit {cred_target_label} — remove leading # and add 1 Stage 1 speech key:')}\n"
+            f"{pad}   Open: nano {quoted_env}  (or: code {quoted_env}){mac_edit_note}\n"
+            f"{pad}   - Mainland China: DASHSCOPE_API_KEY (https://bailian.console.aliyun.com/) or DEEPSEEK_API_KEY\n"
+            f"{pad}   - Global:         OPENROUTER_API_KEY (https://openrouter.ai/keys), OPENAI_API_KEY, or GEMINI_API_KEY\n"
             f"{pad}2. Verify & start: agent-voice-input doctor{cfg_flag} --ping && agent-voice-input start{cfg_flag}"
         )
 
@@ -1860,7 +1899,10 @@ class _DoctorState:
     daemon_drift_reason: str = ""
     daemon_config_drift: bool = False
     daemon_config_drift_reason: str = ""
+    daemon_shim_ok: bool | None = None
+    daemon_shim_error: str = ""
     daemon_error: str = ""
+    macos_hotkey_listen_missing: bool = False
     config_arg: str = ""
     failed_sections: set[str] = dataclasses.field(default_factory=set)
     match: Any = None
@@ -1880,6 +1922,8 @@ class _DoctorState:
     placeholder_keys: frozenset[str] = frozenset()
     asr_placeholder_key: str | None = None
     ref_placeholder_key: str | None = None
+    asr_invalid_key: tuple[str, str] | None = None
+    ref_invalid_key: tuple[str, str] | None = None
 
     def clean(self, text: str) -> str:
         from .config import redact_secrets
@@ -2103,6 +2147,7 @@ def _doctor_check_macos_host(st: _DoctorState) -> None:
         and m.get("listen_event_access") is False
         and m.get("ax_trusted") is False
     ):
+        st.macos_hotkey_listen_missing = True
         st.emit(
             '[macos-im]  WARN Input Monitoring not granted for non-modifier hotkey '
             '(open "x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent")'
@@ -2238,20 +2283,10 @@ def _doctor_check_platform(st: _DoctorState) -> None:
         )
 
 
-_DOTENV_TEMPLATE_PLACEHOLDERS: frozenset[str] = frozenset(
-    {"...", "sk-...", "AIza...", "gsk_...", "sk-or-..."}
-)
-_DOTENV_TEMPLATE_ANGLE_RE = re.compile(
-    r"^(?:<your-[a-z0-9_-]+>|your-[a-z0-9_-]+(?:api-key|app-id|access-token))$",
-    re.IGNORECASE,
-)
-
-
 def _is_dotenv_template_placeholder(value: str) -> bool:
-    s = value.strip()
-    if not s:
-        return False
-    return s in _DOTENV_TEMPLATE_PLACEHOLDERS or bool(_DOTENV_TEMPLATE_ANGLE_RE.match(s))
+    from .config import is_template_placeholder_value
+
+    return is_template_placeholder_value(value)
 
 
 def _find_dotenv_placeholder_keys(
@@ -2367,6 +2402,81 @@ class _PlaceholderState:
     keys: frozenset[str]
     asr_key: str | None
     refiner_key: str | None
+
+
+@dataclasses.dataclass(frozen=True)
+class _InvalidCredState:
+    asr_key: tuple[str, str] | None
+    refiner_key: tuple[str, str] | None
+
+
+def _stage_invalid_credential(
+    stage: str,
+    provider: str,
+    cfg: Config,
+    creds: ProviderCredentials,
+    env: Mapping[str, str],
+    *,
+    ref_info: Mapping[str, Any] | None = None,
+) -> tuple[str, str] | None:
+    """Return ``(env_var_name, redacted_reason)`` when the active stage API key has invalid chars."""
+    from .config import find_invalid_credential_reason
+
+    if not provider:
+        return None
+    if stage == "asr":
+        item = _resolve_asr_effective_key(provider, cfg, creds)
+        if item is not None and (rsn := find_invalid_credential_reason(item.value)):
+            return item.source_env, rsn
+        if (
+            provider == "doubao"
+            and not _is_doubao_single_header_auth(item)
+            and creds.doubao_app_id is not None
+            and (rsn := find_invalid_credential_reason(creds.doubao_app_id.value))
+        ):
+            return creds.doubao_app_id.source_env, rsn
+        return None
+
+    if provider in ("off", "agy") or (ref_info is not None and ref_info.get("bypassed")):
+        return None
+    if provider == "codex":
+        if (
+            ref_info is not None
+            and ref_info.get("auth_mode") == "api_key"
+            and ref_info.get("auth_source") == "env"
+            and (raw_oai := str(env.get("OPENAI_API_KEY") or ""))
+            and (rsn := find_invalid_credential_reason(raw_oai))
+        ):
+            return "OPENAI_API_KEY", rsn
+        return None
+    if cfg.refiner.api_key_env.strip():
+        item = creds.refiner_custom
+    elif provider == "openai-compatible":
+        item = creds.openai
+    else:
+        item = creds.for_provider(provider)
+    if item is not None and (rsn := find_invalid_credential_reason(item.value)):
+        return item.source_env, rsn
+    return None
+
+
+def _resolve_invalid_credential_state(
+    cfg: Config,
+    env: Mapping[str, str],
+    creds: ProviderCredentials,
+    pipe: Mapping[str, Any],
+) -> _InvalidCredState:
+    """Inspect active Stage 1/2 credentials for non-ASCII or internal whitespace corruption."""
+    asr_info = pipe.get("asr") if isinstance(pipe.get("asr"), Mapping) else {}
+    ref_info = pipe.get("refiner") if isinstance(pipe.get("refiner"), Mapping) else {}
+    eff_asr = str(asr_info.get("provider") or "").strip()
+    eff_ref = str(ref_info.get("provider") or "").strip()
+    return _InvalidCredState(
+        asr_key=_stage_invalid_credential("asr", eff_asr, cfg, creds, env),
+        refiner_key=_stage_invalid_credential(
+            "refiner", eff_ref, cfg, creds, env, ref_info=ref_info
+        ),
+    )
 
 
 def _resolve_placeholder_state(
@@ -2501,8 +2611,9 @@ def _doctor_check_asr(st: _DoctorState) -> None:
     st.eff_asr_url = cfg.asr.effective_base_url(st.eff_asr)
     st.eff_asr_api = str(asr_info["api"])
     asr_ph_key = st.asr_placeholder_key
-    st.asr_ready = bool(asr_info["ready"]) and not bool(asr_ph_key)
-    if asr_ph_key:
+    asr_inv_key = st.asr_invalid_key
+    st.asr_ready = bool(asr_info["ready"]) and not bool(asr_ph_key) and not bool(asr_inv_key)
+    if asr_ph_key or asr_inv_key:
         asr_info["ready"] = False
         st.mark_failed("asr")
     st.asr_is_single_hop = bool(asr_info["single_hop"])
@@ -2566,7 +2677,11 @@ def _doctor_check_asr(st: _DoctorState) -> None:
         asr_status_label = (
             "OK"
             if st.asr_ready
-            else ("FAIL (PLACEHOLDER KEY)" if asr_ph_key else "FAIL (MISSING KEY)")
+            else (
+                "FAIL (PLACEHOLDER KEY)"
+                if asr_ph_key
+                else ("FAIL (INVALID KEY)" if asr_inv_key else "FAIL (MISSING KEY)")
+            )
         )
         st.emit(
             f"[asr]       selected={st.eff_asr} (model={st.eff_asr_model}, api={st.eff_asr_api}, effort={eff_asr_effort}) -> "
@@ -2577,7 +2692,14 @@ def _doctor_check_asr(st: _DoctorState) -> None:
         st.mark_failed("asr" if ph_key == st.asr_placeholder_key else "keys")
         st.emit(f"[keys]      FAIL {ph_key} in {ph_path} still uses a template placeholder")
         st.emit_fix(f"replace placeholder {ph_key} in {ph_path} with your real API key")
-    if not st.asr_ready and not asr_ph_key:
+    if asr_inv_key is not None:
+        inv_var, inv_rsn = asr_inv_key
+        env_path = _display_env_file_path(st.env, config_path=cfg.config_path or None)
+        st.emit(f"[keys]      FAIL {inv_var} {inv_rsn}")
+        st.emit_fix(
+            f"fix {inv_var} in {env_path} (remove smart/curly quotes or whitespace and paste a plain ASCII API key)"
+        )
+    if not st.asr_ready and not asr_ph_key and not asr_inv_key:
         st.mark_failed("asr")
         if stage2_only := _stage2_only_key_labels(cfg, creds):
             key_names = ", ".join(stage2_only)
@@ -2773,6 +2895,9 @@ def _doctor_check_daemon_and_session(st: _DoctorState) -> None:
         st.daemon_drift_reason = drift["reason"]
         st.daemon_config_drift = bool(drift["config_drift"])
         st.daemon_config_drift_reason = drift["config_drift_reason"]
+        shim_ok_raw = dst.get("shim_ok")
+        st.daemon_shim_ok = shim_ok_raw if isinstance(shim_ok_raw, bool) else None
+        st.daemon_shim_error = st.clean(str(dst.get("shim_error") or "").strip())
         run_pipe = dst.get("pipeline")
         run_asr = run_pipe.get("asr") if isinstance(run_pipe, Mapping) else None
         if not st.daemon_config_drift and st.asr_ready and isinstance(run_asr, Mapping) and run_asr.get("ready") is False:
@@ -2781,6 +2906,13 @@ def _doctor_check_daemon_and_session(st: _DoctorState) -> None:
         ver_tag = f", version={st.daemon_version}" if st.daemon_version else ""
         st.emit(f"[daemon]    running (pid={st.daemon_pid}, state={st.daemon_state}{ver_tag})")
         mac_hint = " (from a local macOS GUI terminal)" if st.platform_kind == "darwin" else ""
+        if st.daemon_shim_ok is False:
+            st.mark_failed("daemon")
+            shim_err_txt = st.daemon_shim_error or "native hotkey/HUD bridge unavailable"
+            st.emit(f"[daemon]    FAIL native hotkey/HUD bridge unavailable ({shim_err_txt})")
+            st.emit_fix(
+                f"fix the native bridge/permission error above, then run 'agent-voice-input restart{cfg_flag}'{mac_hint}"
+            )
         if st.daemon_code_drift:
             st.emit(
                 f"[daemon]    WARN {st.daemon_drift_reason}; run 'agent-voice-input restart{cfg_flag}'{mac_hint} to update"
@@ -2931,6 +3063,22 @@ def _doctor_check_refiner(st: _DoctorState) -> None:
             )
             _emit_doctor_pipeline(st)
             return
+        if st.ref_invalid_key is not None:
+            inv_var, inv_rsn = st.ref_invalid_key
+            ref_info["ready"] = False
+            st.mark_failed("refiner")
+            st.emit(
+                f"[refiner]   FAIL (INVALID KEY) {prov_disp} (model={st.eff_ref_model}, "
+                f"api={eff_ref_api}, effort={eff_ref_effort}{extra_tag})"
+            )
+            if st.asr_invalid_key is None or st.asr_invalid_key[0] != inv_var:
+                env_path = _display_env_file_path(st.env, config_path=cfg.config_path or None)
+                st.emit(f"[keys]      FAIL {inv_var} {inv_rsn}")
+                st.emit_fix(
+                    f"fix {inv_var} in {env_path} (remove smart/curly quotes or whitespace and paste a plain ASCII API key)"
+                )
+            _emit_doctor_pipeline(st)
+            return
         auth_state, auth_note = inspect_codex_auth_status(cfg, st.env)
         if (
             auth_state == "OK"
@@ -2998,14 +3146,19 @@ def _doctor_check_refiner(st: _DoctorState) -> None:
     st.eff_ref_url = cfg.refiner.effective_base_url(st.resolved_ref_prov)
     prov_disp = f"auto -> {st.resolved_ref_prov}" if raw_ref_prov == "auto" else st.resolved_ref_prov
     ref_ph_key = st.ref_placeholder_key
-    ref_ready = bool(ref_info["ready"]) and not bool(ref_ph_key)
-    if ref_ph_key:
+    ref_inv_key = st.ref_invalid_key
+    ref_ready = bool(ref_info["ready"]) and not bool(ref_ph_key) and not bool(ref_inv_key)
+    if ref_ph_key or ref_inv_key:
         ref_info["ready"] = False
         st.mark_failed("refiner")
     ref_status_label = (
         "OK"
         if ref_ready
-        else ("FAIL (PLACEHOLDER KEY)" if ref_ph_key else "FAIL (MISSING KEY)")
+        else (
+            "FAIL (PLACEHOLDER KEY)"
+            if ref_ph_key
+            else ("FAIL (INVALID KEY)" if ref_inv_key else "FAIL (MISSING KEY)")
+        )
     )
     st.emit(
         f"[refiner]   {ref_status_label} {prov_disp} "
@@ -3015,13 +3168,47 @@ def _doctor_check_refiner(st: _DoctorState) -> None:
         st.ref_ping_needed = True
     else:
         st.mark_failed("refiner")
-        if not ref_ph_key:
+        if ref_inv_key is not None:
+            inv_var, inv_rsn = ref_inv_key
+            env_path = _display_env_file_path(st.env, config_path=cfg.config_path or None)
+            if st.asr_invalid_key is None or st.asr_invalid_key[0] != inv_var:
+                st.emit(f"[keys]      FAIL {inv_var} {inv_rsn}")
+                st.emit_fix(
+                    f"fix {inv_var} in {env_path} (remove smart/curly quotes or whitespace and paste a plain ASCII API key)"
+                )
+        elif not ref_ph_key:
             if cfg.refiner.api_key_env.strip():
                 env_path = _display_env_file_path(st.env, config_path=cfg.config_path or None)
                 st.emit_fix(f"set {cfg.refiner.api_key_env.strip()} in {env_path}")
             else:
                 st.emit_fix(_missing_key_hint(st.resolved_ref_prov, stage="refiner"))
     _emit_doctor_pipeline(st)
+
+
+def _ping_failure_fix_hint(
+    detail: str,
+    *,
+    provider: str,
+    env: Mapping[str, str],
+    cfg: Config,
+) -> str | None:
+    """Return an actionable Fix: hint for classified ping timeout/quota failures."""
+    from .hud import _classify_upstream_error
+
+    kind = _classify_upstream_error(detail)
+    if kind == "timeout":
+        env_path = _display_env_file_path(env, config_path=cfg.config_path or None)
+        return (
+            f"network/timeout error — if behind a proxy, set HTTPS_PROXY=http://127.0.0.1:<port> "
+            f"in {env_path} (HTTP proxy, not socks5) and retry, or switch to a Mainland China provider "
+            "(e.g. dashscope / deepseek)"
+        )
+    if kind == "quota":
+        return (
+            f"quota/billing error for '{provider}' — check provider console service activation, "
+            "account balance, or rate limits"
+        )
+    return None
 
 
 def _doctor_run_pings(
@@ -3056,6 +3243,10 @@ def _doctor_run_pings(
             st.emit(f"[ping]      asr({st.eff_asr}): {msg_asr}")
             if st_asr == "FAIL":
                 st.mark_failed("asr")
+                if p_hint := _ping_failure_fix_hint(
+                    msg_asr, provider=st.eff_asr, env=st.env, cfg=st.cfg
+                ):
+                    st.emit_fix(p_hint)
         if st.ref_ping_needed:
             st_ref, ms_ref, msg_ref = _probe_stage_ping(
                 stage="refiner",
@@ -3077,6 +3268,10 @@ def _doctor_run_pings(
             st.emit(f"[ping]      refiner({st.resolved_ref_prov}): {msg_ref}")
             if st_ref == "FAIL":
                 st.mark_failed("refiner")
+                if p_hint := _ping_failure_fix_hint(
+                    msg_ref, provider=st.resolved_ref_prov, env=st.env, cfg=st.cfg
+                ):
+                    st.emit_fix(p_hint)
 
     if ping or remote_ping:
         if not st.cfg.remote.hosts:
@@ -3129,6 +3324,10 @@ def _doctor_emit_json_report(st: _DoctorState, *, include_ping: bool) -> None:
         daemon_report["drift_reason"] = st.daemon_drift_reason
     if st.daemon_config_drift_reason:
         daemon_report["config_drift_reason"] = st.daemon_config_drift_reason
+    if st.daemon_shim_ok is not None:
+        daemon_report["shim_ok"] = st.daemon_shim_ok
+    if st.daemon_shim_error:
+        daemon_report["shim_error"] = st.daemon_shim_error
     if st.daemon_error:
         daemon_report["error"] = st.daemon_error
     report: dict[str, Any] = {
@@ -3218,6 +3417,12 @@ def _format_doctor_next_line(st: _DoctorState) -> str:
                 f"Next: fix the Stage 2 refiner FAIL above (see Fix:), or run 'agent-voice-input start{cfg_flag}' now "
                 "(Stage 1 ASR is ready; failed refinement automatically falls back to delivering the raw transcript)"
             )
+        if st.daemon_running and st.daemon_shim_ok is False:
+            return (
+                f"Next: fix the native bridge/permission error above (see Fix:), "
+                f"run 'agent-voice-input restart{cfg_flag}'{mac_note}, "
+                f"then re-run 'agent-voice-input doctor{cfg_flag} --ping'"
+            )
         return f"Next: fix the FAIL item(s) above (see Fix:), then re-run 'agent-voice-input doctor{cfg_flag} --ping'"
     if st.daemon_running and (st.daemon_code_drift or st.daemon_config_drift):
         reasons = [r for r in (st.daemon_drift_reason, st.daemon_config_drift_reason) if r]
@@ -3227,6 +3432,12 @@ def _format_doctor_next_line(st: _DoctorState) -> str:
         return f"Next: daemon is unresponsive; run 'agent-voice-input diagnose' or 'agent-voice-input restart{cfg_flag}'"
     if st.daemon_running:
         hk = (st.cfg.hotkey.key or "RControl").strip() or "RControl"
+        if st.macos_hotkey_listen_missing:
+            return (
+                f"Next: grant macOS Input Monitoring for non-modifier hotkey '{hk}' "
+                f"(System Settings -> Privacy & Security -> Input Monitoring), "
+                f"then run 'agent-voice-input restart{cfg_flag}'{mac_note}"
+            )
         verb = (
             "hold"
             if (st.cfg.hotkey.trigger_mode or "tap_toggle").strip().lower() == "ptt"
@@ -3256,6 +3467,7 @@ def _cmd_doctor(
     creds = resolve_credentials(cfg, env)
     pipeline = explain_pipeline_selection(cfg, creds, env)
     ph_state = _resolve_placeholder_state(cfg, env, creds, pipeline)
+    inv_state = _resolve_invalid_credential_state(cfg, env, creds, pipeline)
     st = _DoctorState(
         cfg=cfg,
         env=env,
@@ -3269,6 +3481,8 @@ def _cmd_doctor(
         placeholder_keys=ph_state.keys,
         asr_placeholder_key=ph_state.asr_key,
         ref_placeholder_key=ph_state.refiner_key,
+        asr_invalid_key=inv_state.asr_key,
+        ref_invalid_key=inv_state.refiner_key,
     )
     _doctor_check_env_and_ffmpeg(st)
     _doctor_check_platform(st)
@@ -3308,9 +3522,18 @@ def _run_wav_or_live(
         print("error: --file path cannot be empty", file=sys.stderr)
         return 1
 
+    creds_pre = resolve_credentials(cfg, env)
+    pipe_pre = explain_pipeline_selection(cfg, creds_pre, env)
+    inv_pre = _resolve_invalid_credential_state(cfg, env, creds_pre, pipe_pre)
+    if inv_pre.asr_key is not None:
+        inv_var, inv_rsn = inv_pre.asr_key
+        env_path = _display_env_file_path(env, config_path=cfg.config_path or None)
+        print(
+            f"error: {inv_var} {inv_rsn}; fix it in {env_path} using plain ASCII characters before running 'once'",
+            file=sys.stderr,
+        )
+        return 1
     if wav_file is None:
-        creds_pre = resolve_credentials(cfg, env)
-        pipe_pre = explain_pipeline_selection(cfg, creds_pre, env)
         ph_pre = _resolve_placeholder_state(cfg, env, creds_pre, pipe_pre)
         if ph_pre.asr_key:
             env_path = _display_env_file_path(env, config_path=cfg.config_path or None)
@@ -3396,6 +3619,8 @@ def _run_wav_or_live(
         append_diag_record(rt_dir, summary)
         if not res.ok:
             msg = f"[agent-voice-input] skipped: {res.skipped_reason}"
+            if res.skipped_reason == "too_short":
+                msg += " (recording too short; speak a short phrase before stopping, or increase --duration)"
             if res.saved_audio:
                 msg += f" (saved: {res.saved_audio}; recover via 'agent-voice-input retry')"
             print(msg, file=sys.stderr)
@@ -3746,13 +3971,15 @@ def _cmd_start(
     pipe_info: dict[str, Any] | None = None
     asr_ready: bool | None = None
     ph_state = _PlaceholderState(hits=(), keys=frozenset(), asr_key=None, refiner_key=None)
+    inv_state = _InvalidCredState(asr_key=None, refiner_key=None)
     if cfg is not None:
         creds = resolve_credentials(cfg, env)
         pipe_info = explain_pipeline_selection(cfg, creds, env)
         ph_state = _resolve_placeholder_state(cfg, env, creds, pipe_info)
-        if ph_state.asr_key:
+        inv_state = _resolve_invalid_credential_state(cfg, env, creds, pipe_info)
+        if ph_state.asr_key or inv_state.asr_key:
             pipe_info["asr"]["ready"] = False
-        if ph_state.refiner_key:
+        if ph_state.refiner_key or inv_state.refiner_key:
             pipe_info["refiner"]["ready"] = False
         asr_ready = bool(pipe_info["asr"]["ready"])
     st = probe_daemon_status(rt_dir, timeout_sec=1.0)
@@ -3844,6 +4071,23 @@ def _cmd_start(
     warned_shim = False
     macos_mic_warn = ""
     macos_ssh_note = ""
+    if sys.platform == "darwin" and _is_desktop_ide_integrated_terminal(env):
+        print(
+            "[agent-voice-input] WARN: starting daemon from a desktop IDE integrated terminal; "
+            "macOS TCC permissions (Microphone/Accessibility) will bind to the IDE instead of your standalone "
+            "GUI terminal. For best reliability, run 'agent-voice-input restart' in a standalone local GUI terminal "
+            "(e.g. Ghostty / Terminal.app).",
+            file=sys.stderr,
+            flush=True,
+        )
+    if sandbox_var := _detect_sandbox_env(env):
+        print(
+            f"[agent-voice-input] WARN: coding-agent sandbox detected ({sandbox_var}); "
+            "a daemon started inside a sandbox may lose outbound network access or macOS TCC attribution. "
+            "If dictation fails or times out, run 'agent-voice-input restart' in your normal local terminal.",
+            file=sys.stderr,
+            flush=True,
+        )
     if sys.platform == "darwin" and cfg is not None:
         pf = (
             macos_preflight
@@ -4013,6 +4257,16 @@ def _cmd_start(
                                     "replace it with your real API key, then run 'agent-voice-input restart'",
                                 )
                             )
+                        elif inv_state.asr_key is not None:
+                            inv_var, inv_rsn = inv_state.asr_key
+                            env_path = _display_env_file_path(env, config_path=cfg.config_path or None)
+                            print(
+                                _kv_line(
+                                    "Warning",
+                                    f"{inv_var} {inv_rsn}; fix it in {env_path} with plain ASCII characters, "
+                                    "then run 'agent-voice-input restart'",
+                                )
+                            )
                         else:
                             print(_kv_line("Warning", _format_start_missing_key_warning(cfg, env)))
                     if ph_state.refiner_key and ph_state.refiner_key != ph_state.asr_key:
@@ -4022,6 +4276,18 @@ def _cmd_start(
                                 "Warning",
                                 f"{ph_state.refiner_key} in {env_path} still uses a template placeholder (Stage 2 refiner); "
                                 "replace it with your real API key, then run 'agent-voice-input restart'",
+                            )
+                        )
+                    elif inv_state.refiner_key is not None and (
+                        inv_state.asr_key is None or inv_state.refiner_key[0] != inv_state.asr_key[0]
+                    ):
+                        inv_var, inv_rsn = inv_state.refiner_key
+                        env_path = _display_env_file_path(env, config_path=cfg.config_path or None)
+                        print(
+                            _kv_line(
+                                "Warning",
+                                f"{inv_var} {inv_rsn} (Stage 2 refiner); fix it in {env_path}, "
+                                "then run 'agent-voice-input restart'",
                             )
                         )
                     if hk_row := _format_start_hotkey_row(cfg, hotkey_ready=hotkey_ok):
@@ -4097,6 +4363,16 @@ def _cmd_start(
                         "Warning",
                         f"{ph_state.asr_key} in {env_path} still uses a template placeholder; "
                         "replace it with your real API key, then run 'agent-voice-input restart'",
+                    )
+                )
+            elif inv_state.asr_key is not None:
+                inv_var, inv_rsn = inv_state.asr_key
+                env_path = _display_env_file_path(env, config_path=cfg.config_path or None)
+                print(
+                    _kv_line(
+                        "Warning",
+                        f"{inv_var} {inv_rsn}; fix it in {env_path} with plain ASCII characters, "
+                        "then run 'agent-voice-input restart'",
                     )
                 )
             else:
@@ -5755,10 +6031,24 @@ def _format_status_human(
                     if isinstance(rec, Mapping):
                         lines.append(f"{pad}{_format_last_result_brief(rec)}")
 
+        drift_notices: list[str] = []
         if resp.get("code_drift"):
-            warn_msg = str(resp.get("drift_warning") or "code or version drifted").strip()
-            lines.append(_kv_line("Notice", warn_msg))
-            lines.append(_kv_line("Fix:", "run 'agent-voice-input restart'"))
+            drift_notices.append(
+                str(resp.get("drift_warning") or "code or version drifted").strip()
+            )
+        if resp.get("config_drift"):
+            cfg_rsn = str(
+                resp.get("config_drift_reason") or "config.toml/.env changed since daemon start"
+            ).strip()
+            drift_notices.append(cfg_rsn)
+        if drift_notices:
+            lines.append(_kv_line("Notice", "; ".join(drift_notices)))
+            mac_hint = (
+                " (from a local macOS GUI terminal)"
+                if (resp.get("config_drift") and sys.platform == "darwin")
+                else ""
+            )
+            lines.append(_kv_line("Fix:", f"run 'agent-voice-input restart{cfg_flag}'{mac_hint}"))
         return lines
 
     state = str(resp.get("state") or "stopped").strip() or "stopped"
@@ -6110,20 +6400,39 @@ def main(argv: list[str] | None = None) -> int:
             hist_limit = max(0, min(500, int(raw_hist))) if raw_hist is not None else None
             resp = probe_daemon_status(rt_dir_st, timeout_sec=8.0, history=hist_limit)
             if resp.get("ok"):
+                from .config import compute_config_signature, resolve_config_source_path
+
                 if "archive" not in resp and cfg is not None:
                     resp["archive"] = format_archive_status_dict(cfg.archive)
-                drift = describe_daemon_drift(resp)
+                cfg_arg_st = getattr(args, "config", None)
+                cfg_arg_for_sig = cfg_arg_st or (
+                    cfg.config_path if cfg is not None and cfg.config_path else None
+                )
+                cur_cfg_sig = compute_config_signature(cfg_arg_for_sig, env)
+                cur_cfg_path = resolve_config_source_path(cfg_arg_for_sig, env)
+                cfg_flag_st = _format_cli_config_flag(cfg_arg_st, env)
+                drift = describe_daemon_drift(
+                    resp,
+                    current_config_sig=cur_cfg_sig,
+                    current_config_path=cur_cfg_path,
+                )
                 resp["code_drift"] = bool(drift["drifted"])
+                resp["config_drift"] = bool(drift["config_drift"])
+                resp["config_drift_reason"] = str(drift["config_drift_reason"] or "")
                 if drift["drifted"]:
                     resp["current_version"] = drift["current_version"]
                     resp["current_build_id"] = drift["current_build_id"]
-                    resp["drift_warning"] = f"{drift['reason']}; run 'agent-voice-input restart'"
+                    resp["drift_warning"] = f"{drift['reason']}; run 'agent-voice-input restart{cfg_flag_st}'"
                 if as_json:
                     print(_json_dumps_stdout(resp, indent=2))
                 else:
                     creds_st = resolve_credentials(cfg, env) if cfg is not None else None
                     for line in _format_status_human(
-                        resp, cfg=cfg, creds=creds_st, show_history=(hist_limit is not None)
+                        resp,
+                        cfg=cfg,
+                        creds=creds_st,
+                        show_history=(hist_limit is not None),
+                        cfg_flag=cfg_flag_st,
                     ):
                         print(line)
                     if cfg_warn:

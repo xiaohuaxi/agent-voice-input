@@ -8,8 +8,8 @@
 
 | 渠道 | 默认模型 | 热词 / 上下文能力 | 核心特点与适用场景 |
 | :--- | :--- | :--- | :--- |
-| **阿里百炼 (`dashscope`)** `✅` | `qwen3-asr-flash` | **150 词 / 1,800 字**热词 + 近期对话 | 中文与中英混排主力；热词容量宽裕、延迟稳 |
-| **OpenRouter (`openrouter`)** `✅` | `microsoft/mai-transcribe-2` | 原生 `keyterms`（**50 词**） | 约 **`$0.10/小时`**；转写稳且原生吃热词，海外与聚合首选 |
+| **阿里百炼 (`dashscope`)** `✅` | `qwen3-asr-flash` | **150 词 / 1,800 字**热词 + 近期对话 | 中文与中英混排主力；热词容量宽裕、延迟稳（[取 Key 控制台](https://bailian.console.aliyun.com/)） |
+| **OpenRouter (`openrouter`)** `✅` | `microsoft/mai-transcribe-2` | 原生 `keyterms`（**50 词**） | 约 **`$0.10/小时`**；转写稳且原生吃热词，海外与聚合首选（[取 Key 控制台](https://openrouter.ai/keys)） |
 | **豆包语音 (`doubao`)** `✅` | `bigmodel` | **50 词 / 1,000 字**热词 + 对话 | 国内低延迟替代；单头 `DOUBAO_SPEECH_API_KEY` 免填 `APP_ID` |
 | **OpenAI (`openai`)** `✅` | `gpt-transcribe` *（亦支持 `gpt-4o-transcribe`）* | 原生 `keywords[]`（`gpt-transcribe` 支持 **50 词**） | 纯英文与多语种主力；可同源搭配 `gpt-6-luna` 精修 |
 | **DeepSeek (`deepseek`)** `✅` | `deepseek-asr` | 不支持热词 *（依赖二阶段精修）* | 官方 `/v1/tools/asr`，21 语言自动识别；极低成本单 Key 两段式 |

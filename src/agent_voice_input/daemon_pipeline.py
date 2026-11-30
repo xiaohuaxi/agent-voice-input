@@ -1995,6 +1995,8 @@ def classify_skipped_commit_hud(
             hud_st, hud_dur_ms, beep_k = "mic_disconnected", 2200, ""
             eff_sr = "mic_disconnected"
         else:
+            # Preserve eff_sr ("too_short" vs "silence"/"empty_audio") so daemon HUD renders
+            # distinct copy for too_short while reusing the shared "empty" visual state.
             hud_st, beep_k = "empty", "error"
     elif skipped_reason == "mic_no_stream":
         if recorder_lost:

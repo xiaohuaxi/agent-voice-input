@@ -8739,12 +8739,18 @@ class V092aInflightCancelAndConcurrentStage2Tests(unittest.TestCase):
                 paste_settle_sec=0.0,
             )
             try:
-                # 1) idle + hold_cancel -> completely silent, no mic open, no HUD emitted
+                # 1) idle + hold_cancel in tap_toggle -> no mic open, no failed/ stash, emits gentle rate-limited tap-mode hint
                 daemon._on_platform_event({"event": "hold_cancel", "hold_ms": 800, "process": "WindowsTerminal"})
                 self.assertEqual(daemon.state, "idle")
                 self.assertEqual(plat.start_count, 0)
-                self.assertEqual(plat.hud_events, [])
+                self.assertEqual(len(plat.hud_events), 1)
+                self.assertEqual(plat.hud_events[0]["state"], "empty")
+                self.assertEqual(plat.hud_events[0]["duration_ms"], 3600)
+                self.assertIs(plat.hud_events[0].get("clear_main"), False)
                 self.assertEqual(list_failed_audios(rt), [])
+                # Immediate repeat within cooldown is suppressed
+                daemon._on_platform_event({"event": "hold_cancel", "hold_ms": 800, "process": "WindowsTerminal"})
+                self.assertEqual(len(plat.hud_events), 1)
 
                 # 2) recording only + hold_cancel (even when focus moved to yielded remote desktop mstsc!)
                 #    -> active recording MUST bypass yield, cancel recording, discard audio (no failed/), show cancelled toast

@@ -39,6 +39,7 @@ from .config import (
     format_archive_status_dict,
     compute_config_signature,
     get_runtime_dir,
+    is_template_placeholder_value,
     redact_secrets,
     resolve_config_source_path,
     resolve_credentials,
@@ -111,9 +112,14 @@ from .hotwords import (
 )
 from .http_transport import evict_all_keepalive_connections
 from .hud import (
+    _classify_upstream_error,
     format_asr_error_hud_text,
+    format_config_drift_hud_text,
     format_copied_hud_text,
+    format_missing_asr_key_hud_text,
     format_refiner_fallback_hud_text,
+    format_tap_mode_hint_hud_text,
+    format_too_short_hud_text,
 )
 from .platform_common import (
     ForegroundWindow,
@@ -192,6 +198,8 @@ class VoiceInputDaemon:
     MAX_STAGE2_CONCURRENCY: int = MAX_STAGE2_CONCURRENCY
     _origin_resolve_timeout_sec: float = 3.0
     _CTRL_TRIGGER_QUEUE_MAXLEN: int = 32
+    _IDLE_HOLD_HINT_COOLDOWN_SEC: float = 60.0
+    _IDLE_HOLD_HINT_MAX_COUNT: int = 3
 
     def __init__(
         self,
@@ -255,6 +263,9 @@ class VoiceInputDaemon:
         if (actual_asr := str(getattr(self.asr_provider, "provider_name", "") or "").strip()):
             self.active_pipeline["asr"]["provider"] = actual_asr
         self.active_pipeline["refiner"]["provider"] = self.resolved_refiner_provider
+        self._asr_key_ready: bool = True if asr_provider is not None else self._compute_asr_key_ready()
+        self._idle_hold_hint_count: int = 0
+        self._last_idle_hold_hint_ts: float = -1e9
         self.clock_fn, self.sleep_fn = clock_fn, sleep_fn
         self._paste_settle_sec = max(0.0, float(paste_settle_sec))
         # Strict global lock hierarchy: _trigger_lock (T) -> _hud_lock (H) -> _lock / _queue_cv (L) -> Leaf locks
@@ -599,10 +610,46 @@ class VoiceInputDaemon:
                 bg_count=bg_n,
             )
 
+    def _compute_asr_key_ready(self) -> bool:
+        asr_info = self.active_pipeline.get("asr")
+        if not isinstance(asr_info, Mapping) or not bool(asr_info.get("ready")):
+            return False
+        eff_prov = str(asr_info.get("provider") or "").strip().lower()
+        if not eff_prov:
+            return False
+        if self.cfg.asr.api_key_env.strip():
+            item = self.creds.asr_custom
+        elif eff_prov == "openai-compatible":
+            item = self.creds.openai
+        elif eff_prov == "doubao":
+            item = self.creds.doubao_key
+        else:
+            item = self.creds.for_provider(eff_prov)
+        if item is not None and is_template_placeholder_value(item.value):
+            return False
+        if (
+            eff_prov == "doubao"
+            and not (
+                item is not None
+                and item.source_env.strip().upper() == "DOUBAO_SPEECH_API_KEY"
+            )
+            and self.creds.doubao_app_id is not None
+            and is_template_placeholder_value(self.creds.doubao_app_id.value)
+        ):
+            return False
+        return True
+
+    def _has_config_drifted(self) -> bool:
+        if not self.config_sig:
+            return False
+        cur_sig = compute_config_signature(self.cfg.config_path or None, self.env)
+        return bool(cur_sig) and cur_sig != self.config_sig
+
     def _hud(
         self,
         state: str,
         *,
+        text: str = "",
         duration_ms: int = 0,
         layer: str | None = None,
         clear_main: bool | None = None,
@@ -615,7 +662,7 @@ class VoiceInputDaemon:
                     state, layer=layer, clear_main=clear_main, bg_count=bg_count
                 )
             self._emit_hud_calls_unlocked(
-                [(state, "", duration_ms, layer, clear_main, clear_toast, bg_count)]
+                [(state, text, duration_ms, layer, clear_main, clear_toast, bg_count)]
             )
 
     def _maybe_emit_bg_main_hud(self, desired_stage: str) -> None:
@@ -1009,7 +1056,11 @@ class VoiceInputDaemon:
                     resume_state = self._recompute_state_locked()
                     mode = "cancel"
                 elif action in ("toggle", "ptt_start") and not self._recording_active:
-                    if (
+                    if from_hotkey and not self._asr_key_ready:
+                        cur_state, cur_seq = self.state, self.seq_id
+                        self._last_trigger_ts = now
+                        mode = "preflight_missing_key"
+                    elif (
                         self._inflight_or_queued_count_locked() >= MAX_PENDING_UTTERANCES
                         or self._raw_pending_count_locked() >= MAX_PENDING_UTTERANCES * 2
                     ):
@@ -1053,6 +1104,26 @@ class VoiceInputDaemon:
                     mode = "stop"
                 else:
                     return {"ok": True, "state": self.state, "seq_id": self.seq_id}
+
+            if mode == "preflight_missing_key":
+                drifted = self._has_config_drifted()
+                if not eff_silent:
+                    lang_pf = _resolve_effective_ui_language(
+                        self.cfg, env=self.env, platform=self.platform
+                    )
+                    pf_text = (
+                        format_config_drift_hud_text(saved_for_retry=False, lang=lang_pf)
+                        if drifted
+                        else format_missing_asr_key_hud_text(lang=lang_pf)
+                    )
+                    self._hud("error", text=pf_text, duration_ms=3200, clear_main=False)
+                    self.platform.beep("error")
+                return {
+                    "ok": False,
+                    "ignored": "config_drift" if drifted else "missing_asr_key",
+                    "state": cur_state,
+                    "seq_id": cur_seq,
+                }
 
             if mode == "queue_full":
                 if queue_full_toast:
@@ -1244,6 +1315,7 @@ class VoiceInputDaemon:
         silent_hud: bool = False,
         only_inflight: bool = False,
         yield_window: ForegroundWindow | None = None,
+        from_hold_cancel: bool = False,
     ) -> dict[str, Any]:
         with self._trigger_lock:
             cancel_rec_mode = False
@@ -1252,6 +1324,8 @@ class VoiceInputDaemon:
             eff_rec_silent = bool(silent_hud)
             resume_state = "idle"
             candidates: list[_QueuedUtterance] = []
+            show_idle_tap_hint = False
+            idle_resp: dict[str, Any] | None = None
             with self._lock:
                 if self._stop_evt.is_set():
                     return {"ok": False, "ignored": "stopping", "state": self.state, "seq_id": self.seq_id}
@@ -1299,7 +1373,22 @@ class VoiceInputDaemon:
                         if not t.cancel_token.is_cancelled() and (seq_id is None or t.seq_id == seq_id)
                     ]
                     if not candidates:
-                        return {
+                        now_hc = self.clock_fn()
+                        if (
+                            from_hold_cancel
+                            and seq_id is None
+                            and not silent_hud
+                            and self.state == "idle"
+                            and (self.cfg.hotkey.trigger_mode or "tap_toggle").strip().lower()
+                            == "tap_toggle"
+                            and self._idle_hold_hint_count < self._IDLE_HOLD_HINT_MAX_COUNT
+                            and (now_hc - self._last_idle_hold_hint_ts)
+                            >= self._IDLE_HOLD_HINT_COOLDOWN_SEC
+                        ):
+                            self._idle_hold_hint_count += 1
+                            self._last_idle_hold_hint_ts = now_hc
+                            show_idle_tap_hint = True
+                        idle_resp = {
                             "ok": seq_id is None,
                             "ignored": "not_found" if seq_id is not None else "idle",
                             "cancelled_ids": [],
@@ -1307,6 +1396,16 @@ class VoiceInputDaemon:
                             "state": self.state,
                             "seq_id": self.seq_id,
                         }
+
+            if idle_resp is not None:
+                if show_idle_tap_hint:
+                    hint_txt = format_tap_mode_hint_hud_text(
+                        _resolve_effective_ui_language(
+                            self.cfg, env=self.env, platform=self.platform
+                        )
+                    )
+                    self._hud("empty", text=hint_txt, duration_ms=3600, clear_main=False)
+                return idle_resp
 
             if cancel_rec_mode:
                 self._cancel_max_duration_timer()
@@ -1850,6 +1949,12 @@ class VoiceInputDaemon:
                             self.cfg, env=self.env, platform=self.platform
                         ),
                     )
+            elif hud_st == "empty" and str(summary.get("skipped_reason") or "").strip().lower() == "too_short":
+                copied_hud_text = format_too_short_hud_text(
+                    _resolve_effective_ui_language(
+                        self.cfg, env=self.env, platform=self.platform
+                    )
+                )
             elif hud_st == "refiner_fallback":
                 copied_hud_text = format_refiner_fallback_hud_text(
                     str(summary.get("refiner_warning") or ""),
@@ -1859,13 +1964,25 @@ class VoiceInputDaemon:
                     ),
                 )
             elif hud_st in ("error", "error_retry"):
-                copied_hud_text = format_asr_error_hud_text(
-                    str(summary.get("error") or ""),
-                    saved_for_retry=(hud_st == "error_retry"),
-                    lang=_resolve_effective_ui_language(
-                        self.cfg, env=self.env, platform=self.platform
-                    ),
+                err_str = str(summary.get("error") or "")
+                lang_eff = _resolve_effective_ui_language(
+                    self.cfg, env=self.env, platform=self.platform
                 )
+                saved_retry = hud_st == "error_retry"
+                if (
+                    _classify_upstream_error(err_str) in ("auth", "quota")
+                    and self._has_config_drifted()
+                ):
+                    copied_hud_text = format_config_drift_hud_text(
+                        saved_for_retry=saved_retry,
+                        lang=lang_eff,
+                    )
+                else:
+                    copied_hud_text = format_asr_error_hud_text(
+                        err_str,
+                        saved_for_retry=saved_retry,
+                        lang=lang_eff,
+                    )
 
             task = slot.task
             play_beep = ""
@@ -2498,7 +2615,7 @@ class VoiceInputDaemon:
         elif ev == "shim_disconnected":
             self._handle_shim_disconnected(m)
         elif ev == "hold_cancel":
-            self.handle_cancel(yield_window=_window_from_mapping(m))
+            self.handle_cancel(yield_window=_window_from_mapping(m), from_hold_cancel=True)
         elif ev == "cancel":
             try:
                 seq_val = _parse_optional_seq_id(m.get("seq_id"))

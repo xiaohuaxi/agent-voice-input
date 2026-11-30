@@ -109,6 +109,14 @@ CANCELLABLE_HUD_STATES: frozenset[str] = frozenset(
 )
 
 HOLD_CANCEL_HINT_COPY: tuple[str, str] = ("继续按住取消…", "keep holding to cancel…")
+TAP_MODE_HINT_COPY: tuple[str, str] = (
+    '○ 短按开/停录音（长按请设 trigger_mode="ptt"）',
+    '○ Tap to start/stop (set trigger_mode="ptt" to hold)',
+)
+TOO_SHORT_HUD_COPY: tuple[str, str] = (
+    "○ 录音太短，请说完再短按",
+    "○ Too short — speak before tapping",
+)
 
 HUD_STATE_DURATIONS_MS: dict[str, int] = {
     "done": 900,
@@ -415,6 +423,53 @@ def format_hold_cancel_hint(lang: str = "en") -> str:
     )
 
 
+def format_tap_mode_hint_hud_text(lang: str = "en") -> str:
+    """Format gentle bilingual HUD hint when holding the hotkey while idle in tap_toggle mode."""
+    return (
+        TAP_MODE_HINT_COPY[0]
+        if (lang or "en").strip().lower() == "zh"
+        else TAP_MODE_HINT_COPY[1]
+    )
+
+
+def format_too_short_hud_text(lang: str = "en") -> str:
+    """Format bilingual HUD copy for recordings rejected as too short (< 0.3s)."""
+    return (
+        TOO_SHORT_HUD_COPY[0]
+        if (lang or "en").strip().lower() == "zh"
+        else TOO_SHORT_HUD_COPY[1]
+    )
+
+
+def format_config_drift_hud_text(
+    *,
+    saved_for_retry: bool = False,
+    lang: str = "en",
+) -> str:
+    """Format fixed bilingual HUD copy prompting a restart when config/.env drifted."""
+    zh = (lang or "en").strip().lower() == "zh"
+    if zh:
+        return (
+            "✕ 配置已更新，请运行 restart（已存录音可重试）"
+            if saved_for_retry
+            else "✕ 配置已更新，请运行 restart"
+        )
+    return (
+        "✕ Config updated — run restart (audio saved)"
+        if saved_for_retry
+        else "✕ Config updated — run restart"
+    )
+
+
+def format_missing_asr_key_hud_text(lang: str = "en") -> str:
+    """Format fixed bilingual HUD copy when starting hotkey dictation without a Stage 1 ASR key."""
+    return (
+        "✕ 未配语音 Key，请配置 .env"
+        if (lang or "en").strip().lower() == "zh"
+        else "✕ Missing ASR API key"
+    )
+
+
 def pcm16le_rms_level(pcm_bytes: bytes | bytearray | memoryview) -> float:
     """Compute normalized visual audio level in [0.0, 1.0] from 16-bit signed LE PCM bytes."""
     even_n = len(pcm_bytes) - (len(pcm_bytes) % 2)
@@ -441,18 +496,24 @@ __all__ = [
     "HOLD_CANCEL_HINT_COPY",
     "HUD_STATE_DURATIONS_MS",
     "POSIX_LOCALE_VARS",
+    "TAP_MODE_HINT_COPY",
+    "TOO_SHORT_HUD_COPY",
     "VALID_UI_LANGUAGES",
     "VALID_UI_POSITIONS",
     "default_hud_duration_ms",
     "format_asr_error_hud_text",
     "format_bg_count_badge",
+    "format_config_drift_hud_text",
     "format_copied_hud_text",
     "format_countdown_hint",
     "format_hold_cancel_hint",
     "format_hotkey_label",
     "format_hud_text",
+    "format_missing_asr_key_hud_text",
     "format_recording_duration",
     "format_refiner_fallback_hud_text",
+    "format_tap_mode_hint_hud_text",
+    "format_too_short_hud_text",
     "hud_layer_for_state",
     "is_toast_hud_state",
     "is_zh_locale",

@@ -50,6 +50,24 @@
 *（本机已有 `uv` 可直接运行 `uv tool install --python '>=3.10' agent-voice-input`。若缺 `ffmpeg`：macOS 执行 `brew install ffmpeg` + `xcode-select --install`；WSL2 执行 `sudo apt update && sudo apt install -y ffmpeg`。）*
 
 <details>
+<summary>国内网络安装排错（下载 <code>uv</code> 或 PyPI / Python 较慢时）</summary>
+
+`install.sh` 与 `uv` 默认直连官方源，**不会擅自切换第三方镜像**。如终端下载卡顿或超时，可按需二选一后重试：
+
+- **走本机 HTTP 代理**（先导出再执行安装脚本）：
+  ```bash
+  export HTTPS_PROXY="http://127.0.0.1:<port>"
+  ```
+- **或按需显式指定 `uv` 镜像环境变量**（分别控制 PyPI 索引与独立 Python 下载）：
+  ```bash
+  UV_DEFAULT_INDEX="https://<your-pypi-mirror>/simple" \
+  UV_PYTHON_INSTALL_MIRROR="https://<your-python-mirror>" \
+  uv tool install --upgrade --python '>=3.10' agent-voice-input
+  ```
+
+</details>
+
+<details>
 <summary>克隆仓库零依赖直跑（本机已有 Python &gt;= 3.10）</summary>
 
 ```bash
@@ -66,8 +84,8 @@ ln -s "$PWD/agent-voice-input/bin/agent-voice-input" ~/.local/bin/agent-voice-in
 agent-voice-input init
 
 # 2) 在 ~/.agent-voice-input/.env 取消注释并填入任意 1 把语音识别 API Key
-#    国内首选：DASHSCOPE_API_KEY 或 DEEPSEEK_API_KEY
-#    海外首选：OPENROUTER_API_KEY、OPENAI_API_KEY 或 GEMINI_API_KEY
+#    国内首选：DASHSCOPE_API_KEY（百炼：https://bailian.console.aliyun.com/）或 DEEPSEEK_API_KEY
+#    海外首选：OPENROUTER_API_KEY（https://openrouter.ai/keys）、OPENAI_API_KEY 或 GEMINI_API_KEY
 #    （本机已有 Codex ChatGPT 订阅登录时 `auto` 默认最先复用，绝不开 Fast；
 #     若要固定走 Codex（含 API Key 模式），可显式设 `refiner.provider = "codex"`。）
 
@@ -120,8 +138,15 @@ agent-voice-input key-test                                    # 测试按键扫�
 ```
 
 - **个人热词**：编辑 `~/.agent-voice-input/hotwords/personal.txt`（或运行 `agent-voice-input hotwords add 词条 --pin --alias ...`）即可置顶专名并修正顽固空耳，下一次口述自动热加载。
-- **升级 / 卸载**：升级执行 `uv tool upgrade agent-voice-input && agent-voice-input restart`（或重跑 `install.sh`）；卸载执行 `agent-voice-input stop && uv tool uninstall agent-voice-input`。
-- **随终端自启** *（macOS 切勿用 `launchd`）*：在 `~/.zshrc` 或 `~/.bashrc` 加入 `[ -z "$SSH_CONNECTION" ] && command -v agent-voice-input >/dev/null 2>&1 && agent-voice-input start >/dev/null 2>&1`。
+- **升级 / 卸载**：
+  - 升级：`uv tool upgrade agent-voice-input && agent-voice-input restart`（或重跑 `install.sh`）。
+  - 卸载程序 *（默认保留配置与热词）*：`agent-voice-input stop && uv tool uninstall agent-voice-input`（如曾装过 CLI 钩子可先跑 `agent-voice-input integrate --uninstall`）；如需彻底清理个人配置、`.env` API Key、热词、缓存与自启行，按[使用指南卸载清单](https://github.com/xiaohuaxi/agent-voice-input/blob/main/docs/guide.zh-CN.md#随终端自启升级卸载与文件位置)一并删除 `~/.agent-voice-input/`、`~/.cache/agent-voice-input/`、`~/Library/Caches/agent-voice-input/`（macOS）与 `%LOCALAPPDATA%\agent-voice-input\cache`（Windows/WSL2）。
+- **随终端自启** *（请先手动跑通 `doctor --ping && start` 再配置；macOS 切勿用 `launchd`）*：在 `~/.zshrc` 或 `~/.bashrc` 加入仅限独立主终端（排除 SSH、`$TMUX` 与 IDE 内置终端）的非阻塞后台自启：
+  ```bash
+  if [ -z "${SSH_CONNECTION:-}${TMUX:-}${ZED_TERM:-}" ] && [ "${TERMINAL_EMULATOR:-}" != "JetBrains-JediTerm" ]; then
+    case "${TERM_PROGRAM:-}" in vscode|cursor|Cursor|windsurf|Windsurf|trae|Trae|antigravity|Antigravity|kiro|Kiro) ;; *) command -v agent-voice-input >/dev/null 2>&1 && (agent-voice-input start >/dev/null 2>&1 &) ;; esac
+  fi
+  ```
 
 ---
 

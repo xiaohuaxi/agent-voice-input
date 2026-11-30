@@ -67,8 +67,8 @@ ln -s "$PWD/agent-voice-input/bin/agent-voice-input" ~/.local/bin/agent-voice-in
 agent-voice-input init
 
 # 2) Uncomment and add 1 ASR key in ~/.agent-voice-input/.env
-#    Mainland China: DASHSCOPE_API_KEY or DEEPSEEK_API_KEY
-#    Global:         OPENROUTER_API_KEY, OPENAI_API_KEY, or GEMINI_API_KEY
+#    Mainland China: DASHSCOPE_API_KEY (Bailian: https://bailian.console.aliyun.com/) or DEEPSEEK_API_KEY
+#    Global:         OPENROUTER_API_KEY (https://openrouter.ai/keys), OPENAI_API_KEY, or GEMINI_API_KEY
 #    (Existing local `codex` ChatGPT subscription login is auto-reused first by `auto`,
 #     never Fast; to pin Codex including API-key mode, set `refiner.provider = "codex"`.)
 
@@ -121,8 +121,15 @@ agent-voice-input key-test                                    # Inspect raw key 
 ```
 
 - **Personal hotwords**: Edit `~/.agent-voice-input/hotwords/personal.txt` (or run `agent-voice-input hotwords add Term --pin --alias ...`) to pin project names and fix recurring mishearings; hot-reloads on the next utterance.
-- **Upgrade / Uninstall**: Upgrade via `uv tool upgrade agent-voice-input && agent-voice-input restart` (or re-run `install.sh`); uninstall via `agent-voice-input stop && uv tool uninstall agent-voice-input`.
-- **Terminal auto-start** *(never use macOS `launchd`)*: Add `[ -z "$SSH_CONNECTION" ] && command -v agent-voice-input >/dev/null 2>&1 && agent-voice-input start >/dev/null 2>&1` to `~/.zshrc` or `~/.bashrc`.
+- **Upgrade / Uninstall**:
+  - Upgrade: `uv tool upgrade agent-voice-input && agent-voice-input restart` (or re-run `install.sh`).
+  - Uninstall program *(preserves personal config & hotwords by default)*: `agent-voice-input stop && uv tool uninstall agent-voice-input` (optionally run `agent-voice-input integrate --uninstall` first); for complete cleanup of personal config, `.env` API keys, hotwords, caches, and shell auto-start, see the [full uninstall checklist](https://github.com/xiaohuaxi/agent-voice-input/blob/main/docs/guide.md#auto-start-upgrade-uninstall--file-locations) (`~/.agent-voice-input/`, `~/.cache/agent-voice-input/`, `~/Library/Caches/agent-voice-input/` on macOS, `%LOCALAPPDATA%\agent-voice-input\cache` on Windows/WSL2).
+- **Terminal auto-start** *(verify manual `doctor --ping && start` first; never use macOS `launchd`)*: Add this non-blocking snippet to `~/.zshrc` or `~/.bashrc` (scoped to standalone primary terminals—excludes SSH, `$TMUX`, and IDE integrated terminals):
+  ```bash
+  if [ -z "${SSH_CONNECTION:-}${TMUX:-}${ZED_TERM:-}" ] && [ "${TERMINAL_EMULATOR:-}" != "JetBrains-JediTerm" ]; then
+    case "${TERM_PROGRAM:-}" in vscode|cursor|Cursor|windsurf|Windsurf|trae|Trae|antigravity|Antigravity|kiro|Kiro) ;; *) command -v agent-voice-input >/dev/null 2>&1 && (agent-voice-input start >/dev/null 2>&1 &) ;; esac
+  fi
+  ```
 
 ---
 

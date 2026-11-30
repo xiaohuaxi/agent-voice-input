@@ -112,24 +112,34 @@ Run `agent-voice-input hotwords list --json`, prune low-frequency or stale entri
 
 ### Auto-Start, Upgrade, Uninstall & File Locations
 
-- **Idempotent terminal auto-start** (add 1 line to `~/.zshrc` or `~/.bashrc`):
+- **Idempotent terminal auto-start** (add to `~/.zshrc` or `~/.bashrc` **only after** manual `agent-voice-input doctor --ping && agent-voice-input start` passes; scoped to standalone primary terminals—excludes SSH, `$TMUX`, and IDE integrated terminals—and runs non-blocking in a background subshell):
   ```bash
-  [ -z "$SSH_CONNECTION" ] && command -v agent-voice-input >/dev/null 2>&1 && agent-voice-input start >/dev/null 2>&1
+  if [ -z "${SSH_CONNECTION:-}${TMUX:-}${ZED_TERM:-}" ] && [ "${TERMINAL_EMULATOR:-}" != "JetBrains-JediTerm" ]; then
+    case "${TERM_PROGRAM:-}" in vscode|cursor|Cursor|windsurf|Windsurf|trae|Trae|antigravity|Antigravity|kiro|Kiro) ;; *) command -v agent-voice-input >/dev/null 2>&1 && (agent-voice-input start >/dev/null 2>&1 &) ;; esac
+  fi
   ```
-  > **Warning (macOS):** Never use `launchd` (`LaunchAgent`) to launch the daemon on macOS. Background `launchd` agents lose the GUI terminal's Microphone & Automation TCC attribution and silently record all-zero audio; always start from your authorized GUI terminal.
+  > **Warning (macOS):** Never use `launchd` (`LaunchAgent`) to launch the daemon on macOS. Background `launchd` agents lose the GUI terminal's Microphone & Automation TCC attribution and silently record all-zero audio; always start from your authorized standalone GUI terminal.
 - **Upgrade**: `uv tool upgrade agent-voice-input && agent-voice-input restart` (or re-run `install.sh`; git clone users: `git pull && agent-voice-input restart`).
 - **Uninstall**:
-  ```bash
-  agent-voice-input stop
-  agent-voice-input integrate --uninstall   # optional: remove managed CLI hooks
-  uv tool uninstall agent-voice-input       # or rm ~/.local/bin/agent-voice-input
-  ```
+  1. **Uninstall program** *(preserves personal config & hotwords by default)*:
+     ```bash
+     agent-voice-input stop
+     agent-voice-input integrate --uninstall   # optional: remove managed CLI hooks
+     uv tool uninstall agent-voice-input       # or rm ~/.local/bin/agent-voice-input
+     ```
+  2. **Optional complete cleanup** *(if removing all personal config, `.env` API keys, hotwords, caches, and shell auto-start)*:
+     - `~/.agent-voice-input/` (contains `config.toml`, `.env` API keys, `hotwords/personal.txt`, and optional `audio/` & `transcripts/`)
+     - `~/.cache/agent-voice-input/` (or `$XDG_RUNTIME_DIR/agent-voice-input`)
+     - `~/Library/Caches/agent-voice-input/` (macOS)
+     - `%LOCALAPPDATA%\agent-voice-input\cache` (Windows/WSL2 compiled `win_shim` cache)
+     - Remove the shell auto-start snippet from `~/.zshrc` or `~/.bashrc` if added
 - **Where files live**:
   | Path | Purpose |
   | :--- | :--- |
   | `~/.agent-voice-input/` | App home (`config.toml`, `.env`, `hotwords/personal.txt`, opt-in `audio/` & `transcripts/`) |
   | `~/.cache/agent-voice-input/` *(or `$XDG_RUNTIME_DIR/agent-voice-input`)* | Runtime dir (`control.sock`, `daemon.lock`, `daemon.log`, `diag.jsonl`, `failed/`, `sessions/`, `integrate-backups/`) |
   | `~/Library/Caches/agent-voice-input/` *(macOS)* | Cached compiled `mac_shim` binary |
+  | `%LOCALAPPDATA%\agent-voice-input\cache` *(Windows/WSL2)* | Cached compiled `win_shim` binary |
 
 ### Common Gotchas & FAQ
 

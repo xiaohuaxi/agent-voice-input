@@ -1055,9 +1055,13 @@ class Roi5InstallScriptPathTests(unittest.TestCase):
         chk = subprocess.run(["sh", "-n", str(script)], capture_output=True, text=True)
         self.assertEqual(chk.returncode, 0, chk.stderr)
 
-        dry = subprocess.run(["sh", str(script), "--dry-run"], capture_output=True, text=True)
-        self.assertEqual(dry.returncode, 0, dry.stderr)
-        self.assertIn("1. agent-voice-input init", dry.stdout)
+        with tempfile.TemporaryDirectory() as dry_td:
+            dry_env = dict(os.environ)
+            dry_env["HOME"] = dry_td
+            dry_env.pop("AGENT_VOICE_INPUT_HOME", None)
+            dry = subprocess.run(["sh", str(script), "--dry-run"], env=dry_env, capture_output=True, text=True)
+            self.assertEqual(dry.returncode, 0, dry.stderr)
+            self.assertIn("1. agent-voice-input init", dry.stdout)
 
         # 2. Fake uv with bin dir containing space and single quote -> Next steps prints safely quoted AVI_BIN
         with tempfile.TemporaryDirectory() as td:

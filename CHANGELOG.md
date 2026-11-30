@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **Idle hold-to-talk HUD hint & hotkey preflight feedback**: Holding the hotkey while idle in `tap_toggle` mode now displays a rate-limited bilingual HUD hint pointing to tap-to-toggle (or `trigger_mode = "ptt"`), without affecting recording cancellation or `ptt` mode; pressing the hotkey when the daemon has no valid Stage 1 ASR key (or only a template placeholder) now fails fast with a fixed bilingual HUD prompt (surfacing config drift if `.env`/`config.toml` was updated since startup), while active-key daemons surface config drift on Stage 1 auth/quota failures.
+- **Distinct `too_short` feedback, `.env` smart-quote tolerance & ping failure fixes**: Separated `too_short` recordings from generic silence in HUD and `once` output, tolerated paired Chinese/smart curly quotes (`“...”` / `‘...’`) in `.env` parsing while surfacing redacted diagnostics for non-ASCII or whitespace-corrupted API keys across `init`/`doctor`/`start`/`once`, and reused upstream error classification in `doctor --ping` to emit actionable proxy/quota `Fix:` hints.
+
+### Changed
+- **Onboarding diagnostics, installer & docs polish**: `doctor` now flags degraded running bridges (`shim_ok=false`) and missing macOS Input Monitoring for non-modifier hotkeys instead of reporting `Ready`; `status` now reports `config_drift` / `config_drift_reason` (preserving explicit `--config`); `start` warns non-blockingly in macOS IDE integrated terminals and coding-agent sandboxes; `install.sh` handles missing Homebrew on macOS, prints persistent `PATH` instructions, switches `Next steps` to `restart` on existing installs, and prints network/proxy hints on failure; `.env` templates promote `OPENROUTER_API_KEY` into the top 5 and docs add official key console links, two-step uninstall cleanup paths, domestic network install troubleshooting, safer standalone-terminal auto-start snippets, and Path A Coding Agent guardrails.
+
 ## [0.19.0] - 2026-11-29
 
 ### Added

@@ -80,13 +80,22 @@ if [ -z "$UV_BIN" ]; then
   else
     TMP_UV="$(mktemp)"
     if command -v curl >/dev/null 2>&1; then
-      curl -fsSL https://astral.sh/uv/install.sh -o "$TMP_UV"
+      if ! curl -fsSL https://astral.sh/uv/install.sh -o "$TMP_UV"; then
+        printf 'error: failed to download uv installer. Check your network/proxy (e.g. export HTTPS_PROXY=http://127.0.0.1:<port>) and retry.\n' >&2
+        exit 1
+      fi
     elif command -v wget >/dev/null 2>&1; then
-      wget -qO "$TMP_UV" https://astral.sh/uv/install.sh
+      if ! wget -qO "$TMP_UV" https://astral.sh/uv/install.sh; then
+        printf 'error: failed to download uv installer. Check your network/proxy (e.g. export HTTPS_PROXY=http://127.0.0.1:<port>) and retry.\n' >&2
+        exit 1
+      fi
     else
       printf 'error: curl or wget is required to install uv\n' >&2; exit 1
     fi
-    env UV_NO_MODIFY_PATH=1 sh "$TMP_UV"
+    if ! env UV_NO_MODIFY_PATH=1 sh "$TMP_UV"; then
+      printf 'error: uv installation failed. Check your network/proxy (e.g. export HTTPS_PROXY=http://127.0.0.1:<port>) and retry.\n' >&2
+      exit 1
+    fi
     rm -f "$TMP_UV"
     TMP_UV=""
     UV_BIN="$(find_uv || true)"
@@ -106,7 +115,10 @@ printf 'Installing %s via %s (Python >= 3.10)...\n' "$SPEC" "$UV_BIN"
 if [ "$DRY" -eq 1 ]; then
   printf "[dry-run] %s tool install --upgrade --python '>=3.10' %s\n" "$UV_BIN" "$SPEC"
 else
-  "$UV_BIN" tool install --upgrade --python '>=3.10' "$SPEC"
+  if ! "$UV_BIN" tool install --upgrade --python '>=3.10' "$SPEC"; then
+    printf 'error: failed to install %s via uv. If PyPI or GitHub is slow/blocked, set HTTPS_PROXY (or UV_DEFAULT_INDEX / UV_PYTHON_INSTALL_MIRROR) and retry.\n' "$SPEC" >&2
+    exit 1
+  fi
   BIN_DIR="$("$UV_BIN" tool dir --bin 2>/dev/null || printf '%s/.local/bin' "$HOME")"
   AVI_BIN="$BIN_DIR/$PKG"
   [ -x "$AVI_BIN" ] || { printf 'error: %s not found after install\n' "$AVI_BIN" >&2; exit 1; }
@@ -114,7 +126,14 @@ else
   printf 'Installed: %s (%s)\n' "$AVI_BIN" "$version"
   PATH_BIN="$(command -v "$PKG" 2>/dev/null || true)"
   if [ -z "$PATH_BIN" ]; then
-    printf '\nPATH note: add %s to your PATH:\n  export PATH="%s:%s"\n' "$BIN_DIR" "$BIN_DIR" "\$PATH"
+    UV_CMD="uv"
+    command -v uv >/dev/null 2>&1 || UV_CMD="$(sh_quote "$UV_BIN")"
+    printf '\nPATH note: add %s to your PATH for this shell:\n  export PATH="%s:%s"\n' "$BIN_DIR" "$BIN_DIR" "\$PATH"
+    if [ "$OS" = "Darwin" ]; then
+      printf 'To persist across new terminals, append that line to ~/.zshrc (or run: %s tool update-shell) and open a new terminal.\n' "$UV_CMD"
+    else
+      printf 'To persist across new terminals, append that line to ~/.bashrc or ~/.zshrc (or run: %s tool update-shell) and open a new terminal.\n' "$UV_CMD"
+    fi
     RUN="$(sh_quote "$AVI_BIN")"
   elif [ "$PATH_BIN" != "$AVI_BIN" ]; then
     printf '\nPATH note: current PATH resolves %s before %s\n' "$PATH_BIN" "$AVI_BIN"
@@ -126,7 +145,11 @@ MISSING=0
 if ! command -v ffmpeg >/dev/null 2>&1 && [ ! -x /opt/homebrew/bin/ffmpeg ] && [ ! -x /usr/local/bin/ffmpeg ]; then
   MISSING=1
   if [ "$OS" = "Darwin" ]; then
-    printf '\nMissing ffmpeg. Install with:\n  brew install ffmpeg\n'
+    if command -v brew >/dev/null 2>&1 || [ -x /opt/homebrew/bin/brew ] || [ -x /usr/local/bin/brew ]; then
+      printf '\nMissing ffmpeg. Install with:\n  brew install ffmpeg\n'
+    else
+      printf '\nMissing ffmpeg (Homebrew not found). Install Homebrew first (https://brew.sh), then run:\n  brew install ffmpeg\n'
+    fi
   elif command -v apt-get >/dev/null 2>&1; then
     printf '\nMissing ffmpeg. Install with:\n  sudo apt update && sudo apt install -y ffmpeg\n'
   elif command -v dnf >/dev/null 2>&1; then
@@ -144,17 +167,32 @@ if [ "$OS" = "Darwin" ]; then
   fi
 fi
 
-printf '\nNext steps:\n'
-printf '  1. %s init\n' "$RUN"
-printf '  2. Edit ~/.agent-voice-input/.env: uncomment (remove leading #) and add 1 ASR API key\n'
-if [ "$OS" = "Darwin" ]; then
-  printf '  3. In a local GUI terminal (not SSH): %s doctor --ping && %s start\n' "$RUN" "$RUN"
-  [ "$MISSING" -eq 0 ] || printf '  (Install the missing host dependency above before running doctor/start.)\n'
-elif [ "$IS_WSL" -eq 1 ]; then
-  printf '  3. WSL detected — confirm this distro uses WSL2 (not WSL1), then run: %s doctor --ping && %s start\n' "$RUN" "$RUN"
-  [ "$MISSING" -eq 0 ] || printf '  (Install the missing host dependency above before running doctor/start.)\n'
+AVI_HOME="${AGENT_VOICE_INPUT_HOME:-$HOME/.agent-voice-input}"
+if [ -f "$AVI_HOME/config.toml" ]; then
+  printf '\nNext steps (existing config detected in %s):\n' "$AVI_HOME"
+  if [ "$OS" = "Darwin" ]; then
+    printf '  1. In a local GUI terminal (not SSH): %s restart\n' "$RUN"
+    [ "$MISSING" -eq 0 ] || printf '  (Install the missing host dependency above before running restart.)\n'
+  elif [ "$IS_WSL" -eq 1 ]; then
+    printf '  1. Restart daemon to load the new version: %s restart\n' "$RUN"
+    [ "$MISSING" -eq 0 ] || printf '  (Install the missing host dependency above before running restart.)\n'
+  else
+    printf '  1. %s doctor --ping\n' "$RUN"
+    [ "$MISSING" -eq 0 ] || printf '  (Install the missing host dependency above before running doctor.)\n'
+  fi
 else
-  printf '  3. %s doctor --ping\n' "$RUN"
-  printf '  (Note: the background daemon / hotkey start is currently supported on macOS and Windows + WSL2 only; on native Linux use: %s once --file <wav> --dry-run)\n' "$RUN"
-  [ "$MISSING" -eq 0 ] || printf '  (Install the missing host dependency above before running doctor.)\n'
+  printf '\nNext steps:\n'
+  printf '  1. %s init\n' "$RUN"
+  printf '  2. Edit ~/.agent-voice-input/.env: uncomment (remove leading #) and add 1 ASR API key\n'
+  if [ "$OS" = "Darwin" ]; then
+    printf '  3. In a local GUI terminal (not SSH): %s doctor --ping && %s start\n' "$RUN" "$RUN"
+    [ "$MISSING" -eq 0 ] || printf '  (Install the missing host dependency above before running doctor/start.)\n'
+  elif [ "$IS_WSL" -eq 1 ]; then
+    printf '  3. WSL detected — confirm this distro uses WSL2 (not WSL1), then run: %s doctor --ping && %s start\n' "$RUN" "$RUN"
+    [ "$MISSING" -eq 0 ] || printf '  (Install the missing host dependency above before running doctor/start.)\n'
+  else
+    printf '  3. %s doctor --ping\n' "$RUN"
+    printf '  (Note: the background daemon / hotkey start is currently supported on macOS and Windows + WSL2 only; on native Linux use: %s once --file <wav> --dry-run)\n' "$RUN"
+    [ "$MISSING" -eq 0 ] || printf '  (Install the missing host dependency above before running doctor.)\n'
+  fi
 fi

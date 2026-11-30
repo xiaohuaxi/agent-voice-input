@@ -112,24 +112,52 @@
 
 ### 随终端自启、升级、卸载与文件位置
 
-- **随终端幂等自启**（在 `~/.zshrc` 或 `~/.bashrc` 加一行）：
+- **随终端幂等自启**（请先在独立图形终端手动验收 `agent-voice-input doctor --ping && agent-voice-input start` 通过后再配置；在 `~/.zshrc` 或 `~/.bashrc` 加入以下限定独立主终端、排除 SSH / `$TMUX` / IDE 内置终端的非阻塞后台启动）：
   ```bash
-  [ -z "$SSH_CONNECTION" ] && command -v agent-voice-input >/dev/null 2>&1 && agent-voice-input start >/dev/null 2>&1
+  if [ -z "${SSH_CONNECTION:-}${TMUX:-}${ZED_TERM:-}" ] && [ "${TERMINAL_EMULATOR:-}" != "JetBrains-JediTerm" ]; then
+    case "${TERM_PROGRAM:-}" in vscode|cursor|Cursor|windsurf|Windsurf|trae|Trae|antigravity|Antigravity|kiro|Kiro) ;; *) command -v agent-voice-input >/dev/null 2>&1 && (agent-voice-input start >/dev/null 2>&1 &) ;; esac
+  fi
   ```
-  > **警告（macOS）**：切勿用 `launchd`（LaunchAgent）在后台拉起守护进程。经 `launchd` 启动会丢失 GUI 终端的麦克风与自动化 TCC 权限归属，导致录音静默全 0 静音；请务必在本机已授权的图形终端内启动。
+  > **警告（macOS）**：切勿用 `launchd`（LaunchAgent）在后台拉起守护进程。经 `launchd` 启动会丢失 GUI 终端的麦克风与自动化 TCC 权限归属，导致录音静默全 0 静音；请务必在本机已授权的独立图形终端内启动。
 - **升级**：`uv tool upgrade agent-voice-input && agent-voice-input restart`（或重跑 `install.sh`；源码直跑用户执行 `git pull && agent-voice-input restart`）。
-- **彻底卸载**：
-  ```bash
-  agent-voice-input stop
-  agent-voice-input integrate --uninstall   # 可选：移除受管 CLI 钩子
-  uv tool uninstall agent-voice-input       # 或 rm ~/.local/bin/agent-voice-input
-  ```
+- **卸载**：
+  1. **卸载程序**（默认保留个人配置与热词，便于日后重装）：
+     ```bash
+     agent-voice-input stop
+     agent-voice-input integrate --uninstall   # 可选：移除受管 CLI 钩子
+     uv tool uninstall agent-voice-input       # 或 rm ~/.local/bin/agent-voice-input
+     ```
+  2. **可选彻底清理**（如不再使用，手动删除以下个人配置、`.env` API Key、缓存与 shell 自启行）：
+     - `~/.agent-voice-input/`（含 `config.toml`、`.env` API Key、`hotwords/personal.txt` 及可选 `audio/`、`transcripts/`）
+     - `~/.cache/agent-voice-input/`（或 `$XDG_RUNTIME_DIR/agent-voice-input`）
+     - `~/Library/Caches/agent-voice-input/`（macOS）
+     - `%LOCALAPPDATA%\agent-voice-input\cache`（Windows/WSL2 原生桥接缓存）
+     - 如曾在 `~/.zshrc` / `~/.bashrc` 添加过随终端自启行，请一并移除
 - **文件存放位置**：
   | 路径 | 用途 |
   | :--- | :--- |
   | `~/.agent-voice-input/` | 应用家目录（`config.toml`、`.env`、`hotwords/personal.txt`、可选 `audio/` 与 `transcripts/`） |
   | `~/.cache/agent-voice-input/` *（或 `$XDG_RUNTIME_DIR/agent-voice-input`）* | 运行目录（`control.sock`、`daemon.lock`、`daemon.log`、`diag.jsonl`、`failed/`、`sessions/`、`integrate-backups/`） |
   | `~/Library/Caches/agent-voice-input/` *（macOS）* | 编译后的 `mac_shim` 缓存目录 |
+  | `%LOCALAPPDATA%\agent-voice-input\cache` *（Windows/WSL2）* | 编译后的 `win_shim` 缓存目录 |
+
+<details>
+<summary>国内网络安装排错（下载 <code>uv</code>、Python 或 PyPI 较慢/超时时）</summary>
+
+`install.sh` 与 `uv` 默认直连官方源，**绝不默认替用户切换第三方镜像**。如在国内网络下遇到下载阻塞，可按需选择：
+
+1. **终端走 HTTP 代理**（安装前先导出）：
+   ```bash
+   export HTTPS_PROXY="http://127.0.0.1:<port>"
+   ```
+2. **或按需为 `uv` 指定镜像环境变量**（`UV_DEFAULT_INDEX` 控制 PyPI 源，`UV_PYTHON_INSTALL_MIRROR` 控制 Python 下载源）：
+   ```bash
+   UV_DEFAULT_INDEX="https://<your-pypi-mirror>/simple" \
+   UV_PYTHON_INSTALL_MIRROR="https://<your-python-mirror>" \
+   uv tool install --upgrade --python '>=3.10' agent-voice-input
+   ```
+
+</details>
 
 ### 高频排错 FAQ
 

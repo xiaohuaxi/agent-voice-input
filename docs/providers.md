@@ -8,8 +8,8 @@
 
 | Provider | Default Model | Hotwords / Context | Highlights & Best Fit |
 | :--- | :--- | :--- | :--- |
-| **Alibaba Bailian (`dashscope`)** `✅` | `qwen3-asr-flash` | **150 terms / 1,800 chars** + recent dialogue | Top choice for Chinese & mixed CN/EN dictation; wide hotword capacity and low latency |
-| **OpenRouter (`openrouter`)** `✅` | `microsoft/mai-transcribe-2` | Native `keyterms` (**50 terms**) | ~`$0.10/hr` base rate; rock-solid transcription + native keyterms; great global/aggregator default |
+| **Alibaba Bailian (`dashscope`)** `✅` | `qwen3-asr-flash` | **150 terms / 1,800 chars** + recent dialogue | Top choice for Chinese & mixed CN/EN dictation; wide hotword capacity and low latency ([API Key Console](https://bailian.console.aliyun.com/)) |
+| **OpenRouter (`openrouter`)** `✅` | `microsoft/mai-transcribe-2` | Native `keyterms` (**50 terms**) | ~`$0.10/hr` base rate; rock-solid transcription + native keyterms; great global/aggregator default ([API Keys](https://openrouter.ai/keys)) |
 | **Doubao (`doubao`)** `✅` | `bigmodel` | **50 terms / 1,000 chars** + dialogue | Fast Mainland China alternative; single-header `DOUBAO_SPEECH_API_KEY` (no `APP_ID` required) |
 | **OpenAI (`openai`)** `✅` | `gpt-transcribe` *(also `gpt-4o-transcribe`)* | Native `keywords[]` (**50 terms** on `gpt-transcribe`) | Strong English & multilingual STT; pairs natively with `gpt-6-luna` refinement |
 | **DeepSeek (`deepseek`)** `✅` | `deepseek-asr` | None *(rely on Stage 2 refiner)* | Official `/v1/tools/asr` with 21-language auto-detect; ultra-low cost single-key two-stage |

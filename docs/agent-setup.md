@@ -5,11 +5,11 @@
 
 ## Hard Safety Rules (Read First)
 
-1. **Never leak secrets or guess keys**: Never print, echo, log, commit, or fabricate API keys. Ask the user to provide/enter their own key, and store credentials only in `0600` `~/.agent-voice-input/.env` (or `$AGENT_VOICE_INPUT_HOME/.env`).
+1. **Never leak secrets or guess keys**: Never print, echo, log, commit, or fabricate API keys. Ask the user to edit `0600` `~/.agent-voice-input/.env` (or `$AGENT_VOICE_INPUT_HOME/.env`) locally themselves—remind them **not** to paste raw API keys into the chat box.
 2. **Never run silent `sudo` or mutate shell rc unasked**: Do not run `sudo` behind the user's back or silently edit `~/.zshrc`/`~/.bashrc`. If `ffmpeg` requires `sudo apt install` on WSL2, print the exact one-liner for the user to run (or ask explicit permission first).
 3. **Never enable Codex Fast mode**: Do not set `service_tier="fast"` or enable Fast mode via any config, flag, or environment variable.
 4. **Never hand-edit third-party CLI hook files**: Do **not** manually patch `~/.claude/settings.json`, `~/.gemini/config/hooks.json`, or `~/.codex/config.toml`. Always use `agent-voice-input integrate`.
-5. **macOS SSH / `launchd` daemon rule**: Never run `agent-voice-input start` or `restart` over SSH (`$SSH_CONNECTION` / `$SSH_TTY` set) or via a `launchd` LaunchAgent on macOS. Daemons started under `sshd` or `launchd` lack GUI terminal Microphone/Automation TCC attribution and record all-zero silence; instruct the user to run `start` in their local GUI terminal (e.g., Ghostty or `Terminal.app`).
+5. **macOS SSH / `launchd` / IDE terminal / sandbox daemon rule**: Never run `agent-voice-input start` or `restart` over SSH (`$SSH_CONNECTION` / `$SSH_TTY`), via a `launchd` LaunchAgent, inside a desktop IDE integrated terminal (Cursor / VS Code / Zed / JetBrains) or desktop Agent app, or inside a restricted coding-agent sandbox (e.g., Codex seatbelt / Claude Code sandbox). Daemons launched there lose standalone GUI terminal Microphone/Automation TCC attribution or inherit sandbox network isolation; finish setup up to `doctor --ping --json` and hand the exact `start` / `restart` command to the user to run in their standalone local GUI terminal (e.g., Ghostty, `iTerm2`, or `Terminal.app`).
 
 ---
 
@@ -105,18 +105,26 @@ agent-voice-input doctor --ping --json
 agent-voice-input start
 ```
 
-Wait through first-run native shim compilation (~5–15s on macOS; ~15–60s+ on WSL2 with Defender). Fix any `FAIL` items in `doctor --ping --json` first (if host checks and Stage 1 ASR pass and **only** Stage 2 refiner fails, `doctor` still exits `1`, but you can verify voice immediately with `agent-voice-input once --duration 4 --dry-run --refiner off` or start the daemon to auto-fallback to raw transcripts on auth/quota errors), then separate verification into two clear signals:
-1. **Isolated mic + pipeline check**: Run `agent-voice-input once --duration 4 --dry-run` (in a local GUI terminal on macOS) and ask the user to speak a short, non-sensitive test phrase once `Recording 4.0s — speak now...` appears on `stderr` (`--dry-run` only skips pasting and still calls your configured cloud ASR/refiner provider).
-2. **Live hotkey + paste check**: Once `start` is running, ask the user to focus a scratch input box/prompt, tap the hotkey (`RCommand` on MacBook, `RControl` on desktop Mac/WSL2, `<= 0.5s`) to dictate one sentence, and tap again to confirm refined paste (never auto-presses Enter).
+Wait through first-run native shim compilation (~5–15s on macOS; ~15–60s+ on WSL2 with Defender). Fix any `FAIL` items in `doctor --ping --json` first (if host checks and Stage 1 ASR pass and **only** Stage 2 refiner fails, `doctor` still exits `1`, but you can verify voice immediately with `agent-voice-input once --duration 4 --dry-run --refiner off` or start the daemon to auto-fallback to raw transcripts on auth/quota errors), then verify without blind-recording:
+1. **Isolated mic + pipeline check (do not run blindly inside a blocking tool)**: If your command execution tool buffers `stderr` until exit, the user will **not** see `Recording 4.0s — speak now...` in real time and will miss the 4-second window. In that case, ask the user to run `agent-voice-input once --duration 4 --dry-run` directly in their standalone local GUI terminal—or skip `once` and verify directly via the live hotkey + HUD pill below (`--dry-run` only skips pasting and still calls your configured cloud ASR/refiner provider).
+2. **Live hotkey + paste check**: Once `start` is running in the user's standalone local GUI terminal, ask the user to focus a scratch input box/prompt, tap the hotkey (`RCommand` on MacBook, `RControl` on desktop Mac/WSL2, `<= 0.5s`) to dictate one sentence, and tap again to confirm refined paste (never auto-presses Enter).
+3. **Always report three signals separately** (do **not** conflate exit code `0` with full two-stage success—`once --dry-run` still exits `0` when Stage 2 falls back to `fallback=asr_draft`):
+   - **Capture & Stage 1 ASR**: transcribed text received vs. silent / `too_short` / error;
+   - **Stage 2 Refiner**: refined cleanly vs. degraded (`fallback=asr_draft`) or `off`;
+   - **Delivery**: pasted directly into the target window vs. clipboard-only fallback (e.g., missing Accessibility or focus switched).
 
 ### Daily Operations Reference
 
-- **Idempotent terminal auto-start** (1 line in `~/.zshrc` / `~/.bashrc`; never macOS `launchd`):
+- **Idempotent terminal auto-start** (add to `~/.zshrc` / `~/.bashrc` **only after** manual `doctor --ping && start` passes; scoped to standalone primary terminals—excludes SSH, `$TMUX`, and IDE integrated terminals—and runs non-blocking in a background subshell; never use macOS `launchd`):
   ```bash
-  [ -z "$SSH_CONNECTION" ] && command -v agent-voice-input >/dev/null 2>&1 && agent-voice-input start >/dev/null 2>&1
+  if [ -z "${SSH_CONNECTION:-}${TMUX:-}${ZED_TERM:-}" ] && [ "${TERMINAL_EMULATOR:-}" != "JetBrains-JediTerm" ]; then
+    case "${TERM_PROGRAM:-}" in vscode|cursor|Cursor|windsurf|Windsurf|trae|Trae|antigravity|Antigravity|kiro|Kiro) ;; *) command -v agent-voice-input >/dev/null 2>&1 && (agent-voice-input start >/dev/null 2>&1 &) ;; esac
+  fi
   ```
 - **Upgrade**: `uv tool upgrade agent-voice-input && agent-voice-input restart`
-- **Uninstall**: `agent-voice-input stop`, optionally `agent-voice-input integrate --uninstall`, then `uv tool uninstall agent-voice-input`.
+- **Uninstall**:
+  1. **Remove program** (preserves personal config & hotwords by default): `agent-voice-input stop`, optionally `agent-voice-input integrate --uninstall`, then `uv tool uninstall agent-voice-input` (or `rm ~/.local/bin/agent-voice-input`).
+  2. **Optional complete cleanup** (removes personal config, `.env` API keys, hotwords, caches & shell auto-start): delete `~/.agent-voice-input/`, `~/.cache/agent-voice-input/` (or `$XDG_RUNTIME_DIR/agent-voice-input`), `~/Library/Caches/agent-voice-input/` (macOS), `%LOCALAPPDATA%\agent-voice-input\cache` (Windows/WSL2), and remove any manual auto-start line from `~/.zshrc` / `~/.bashrc`.
 
 ---
 
