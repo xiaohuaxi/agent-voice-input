@@ -33,6 +33,7 @@ DEFAULT_REFINER_CONTEXT_MAX_CHARS = 200000
 DEFAULT_REFINER_CHUNK_CHARS = DEFAULT_REFINER_CONTEXT_MAX_CHARS // 4
 ASR_RECENT_DIALOG_MAX_CHARS = 16000
 COLD_START_PRIOR_MAX_CHARS = 40000
+COLD_START_PRIOR_V1_MAX_CHARS = 25000
 COLD_START_PRIOR_MAX_TURNS = 500
 COLD_START_PRIOR_MAX_HOTWORDS = 48
 PRIOR_BOUNDARY_TRUNC_MIN_CHARS = 200
@@ -615,8 +616,6 @@ def build_slim_prior_candidate(
         if tail_budget > 0
         else ()
     )
-    if tail_budget > 0 and not tail_turns:
-        return None
     return {
         "cli": cli,
         "session_id": session_id.lower(),
@@ -1561,24 +1560,125 @@ def _infer_cli_word(title: str) -> str | None:
     return "agy" if w == "antigravity" else w
 
 
-def _extract_claude_sid_from_argv(args: Sequence[str]) -> str:
-    for i, a in enumerate(args):
+def _parse_claude_argv_intent(args: Sequence[str]) -> tuple[str, set[str], bool]:
+    """Parse Claude CLI argv into ``(pinned_sid, excluded_parent_sids, is_unpinned_resume)``.
+
+    - ``--fork-session`` creates a new session ID: never pin the ``--resume``/``-r`` UUID as the
+      current SID; instead record it in ``excluded_parent_sids`` so parent logs are excluded.
+    - ``--session-id <UUID>`` always pins the explicit new/target UUID (unless equal to a forked parent).
+    - ``--resume <UUID>`` / ``-r <UUID>`` without ``--fork-session`` pins that UUID.
+    - ``--continue`` / ``-c`` or ``--resume``/``-r`` with a non-UUID name (or bare flag) without
+      ``--fork-session`` sets ``is_unpinned_resume = True``.
+    """
+    is_fork = False
+    explicit_sid = ""
+    resume_uuid = ""
+    has_unpinned_resume = False
+
+    n = len(args)
+    i = 0
+    while i < n:
+        a = args[i]
         if a == "--":
             break
-        if a in ("--session-id", "--resume", "-r") and i + 1 < len(args):
-            cand = args[i + 1].strip().lower()
-            if _STRICT_UUID_RE.match(cand):
-                return cand
-        for pfx in ("--session-id=", "--resume="):
-            if a.startswith(pfx):
-                cand = a[len(pfx) :].strip().lower()
+        if a == "--fork-session":
+            is_fork = True
+        elif a in ("--continue", "-c"):
+            has_unpinned_resume = True
+        elif a == "--session-id":
+            if i + 1 < n:
+                cand = args[i + 1].strip().lower()
                 if _STRICT_UUID_RE.match(cand):
-                    return cand
-    return ""
+                    explicit_sid = cand
+                i += 1
+        elif a.startswith("--session-id="):
+            cand = a[len("--session-id=") :].strip().lower()
+            if _STRICT_UUID_RE.match(cand):
+                explicit_sid = cand
+        elif a in ("--resume", "-r"):
+            if i + 1 < n and not args[i + 1].startswith("-"):
+                cand = args[i + 1].strip().lower()
+                if _STRICT_UUID_RE.match(cand):
+                    resume_uuid = cand
+                elif cand:
+                    has_unpinned_resume = True
+                i += 1
+            else:
+                has_unpinned_resume = True
+        elif a.startswith("--resume="):
+            cand = a[len("--resume=") :].strip().lower()
+            if _STRICT_UUID_RE.match(cand):
+                resume_uuid = cand
+            else:
+                has_unpinned_resume = True
+        i += 1
+
+    if is_fork:
+        excluded: set[str] = {resume_uuid} if resume_uuid else set()
+        pinned = explicit_sid if (explicit_sid and explicit_sid not in excluded) else ""
+        return pinned, excluded, False
+    pinned = explicit_sid or resume_uuid
+    return pinned, set(), (bool(has_unpinned_resume) and not bool(pinned))
+
+
+def _extract_claude_sid_from_argv(args: Sequence[str]) -> str:
+    return _parse_claude_argv_intent(args)[0]
+
+
+def _extract_claude_cmdline_intent(proc_pid_dir: Path) -> tuple[str, set[str], bool]:
+    return _parse_claude_argv_intent(_read_proc_cmdline_args(proc_pid_dir))
 
 
 def _extract_claude_cmdline_sid(proc_pid_dir: Path) -> str:
-    return _extract_claude_sid_from_argv(_read_proc_cmdline_args(proc_pid_dir))
+    return _extract_claude_cmdline_intent(proc_pid_dir)[0]
+
+
+def _collect_remote_claimed_claude_sids(
+    proc_root: Path, rt_dirs: Sequence[Path] | None = None
+) -> dict[str, int]:
+    """Collect ``{session_id: pid}`` for live Claude processes claiming a concrete session ID."""
+    claimed: dict[str, int] = {}
+    if not proc_root.is_dir():
+        return claimed
+    if rt_dirs:
+        for rt_dir in rt_dirs:
+            sdir = rt_dir / "sessions"
+            if not _is_trusted_runtime_dir(rt_dir) or not _is_trusted_runtime_dir(sdir):
+                continue
+            try:
+                reg_files = sorted(sdir.glob("claude-*.json"))
+            except OSError:
+                continue
+            for rf in reg_files:
+                rec = _read_trusted_registry_json(rf)
+                if rec is None:
+                    continue
+                sid = str(rec.get("session_id") or "").strip().lower()
+                raw_pid = rec.get("agent_pid")
+                try:
+                    agent_pid = int(raw_pid) if raw_pid is not None else 0
+                except (TypeError, ValueError):
+                    agent_pid = 0
+                if (
+                    sid
+                    and agent_pid > 0
+                    and sid not in claimed
+                    and _classify_proc_cli(proc_root / str(agent_pid)) == "claude"
+                ):
+                    claimed[sid] = agent_pid
+    try:
+        for name in os.listdir(proc_root):
+            if not name.isdigit():
+                continue
+            pdir = proc_root / name
+            if _classify_proc_cli(pdir) != "claude":
+                continue
+            pinned = _extract_claude_cmdline_sid(pdir)
+            if pinned and pinned not in claimed:
+                claimed[pinned] = int(name)
+    except OSError:
+        pass
+    return claimed
 
 
 def _scan_proc_candidates(
@@ -1587,6 +1687,7 @@ def _scan_proc_candidates(
     *,
     allowed_pids: set[int] | None = None,
     codex_names: Mapping[str, str] | None = None,
+    rt_dirs: Sequence[Path] | None = None,
 ) -> list[dict[str, Any]]:
     if not proc_root.is_dir():
         return []
@@ -1603,6 +1704,7 @@ def _scan_proc_candidates(
     codex_root = home / ".codex"
     agy_root = home / ".gemini"
     by_key: dict[str, dict[str, Any]] = {}
+    claimed_claude: dict[str, int] | None = None
 
     for name in names:
         pdir = proc_root / name
@@ -1675,10 +1777,14 @@ def _scan_proc_candidates(
                         by_key[key] = cand
 
         elif cli_k == "claude" and proc_cwd:
-            pinned = _extract_claude_cmdline_sid(pdir)
+            pid = int(name)
+            if claimed_claude is None:
+                claimed_claude = _collect_remote_claimed_claude_sids(proc_root, rt_dirs=rt_dirs)
+            pinned, excluded_sids, is_unpinned_resume = _extract_claude_cmdline_intent(pdir)
             proc_start = _read_proc_start_time(pdir, proc_root)
             best_p: dict[str, Any] | None = None
             best_u: dict[str, Any] | None = None
+            best_resumed_old: dict[str, Any] | None = None
             for enc in _encode_claude_dirs(proc_cwd):
                 pproj = home / ".claude" / "projects" / enc
                 if not pproj.is_dir():
@@ -1688,7 +1794,7 @@ def _scan_proc_candidates(
                     if not safe_jf:
                         continue
                     is_r, sid, mcwd = _read_claude_root_meta(safe_jf, allow_empty_or_meta_only=True)
-                    if not is_r or not sid:
+                    if not is_r or not sid or sid in excluded_sids:
                         continue
                     jm = _safe_mtime(safe_jf)
                     cand = {
@@ -1704,10 +1810,15 @@ def _scan_proc_candidates(
                     if pinned and sid == pinned:
                         if best_p is None or jm > best_p["jsonl_mtime"]:
                             best_p = cand
-                    if proc_start <= 0.0 or jm >= proc_start - PROC_START_TOLERANCE_SEC:
-                        if best_u is None or jm > best_u["jsonl_mtime"]:
-                            best_u = cand
-            chosen = best_p or best_u
+                    owner_pid = claimed_claude.get(sid, 0)
+                    if owner_pid in (0, pid):
+                        if proc_start <= 0.0 or jm >= proc_start - PROC_START_TOLERANCE_SEC:
+                            if best_u is None or jm > best_u["jsonl_mtime"]:
+                                best_u = cand
+                        elif is_unpinned_resume and not pinned:
+                            if best_resumed_old is None or jm > best_resumed_old["jsonl_mtime"]:
+                                best_resumed_old = cand
+            chosen = best_p or best_u or best_resumed_old
             if chosen is not None:
                 key = f"claude:{chosen['session_id']}"
                 prev = by_key.get(key)
@@ -2490,6 +2601,10 @@ def _scan_agy_cli_db_for_prior(
         budget.transient_error = True
         return [], set(), "transient_error"
 
+    vetoed_cids: set[str] = set()
+    raw_matched: list[tuple[float, str, str, str]] = []
+    seen_cids: set[str] = set()
+    db_incomplete = False
     try:
         with contextlib.closing(conn):
             with contextlib.closing(conn.execute("PRAGMA table_info(conversation_summaries)")) as info_cur:
@@ -2505,60 +2620,67 @@ def _scan_agy_cli_db_for_prior(
                 "FROM conversation_summaries"
             )
             with contextlib.closing(conn.execute(sql)) as cur:
-                rows = cur.fetchall()
+                rows_seen = 0
+                while True:
+                    if budget.expired():
+                        db_incomplete = True
+                        break
+                    batch = cur.fetchmany(256)
+                    if not batch:
+                        break
+                    for raw_cid, raw_ws, raw_parent, raw_depth, raw_src, raw_agent in batch:
+                        rows_seen += 1
+                        if (rows_seen & 63) == 0 and budget.expired():
+                            db_incomplete = True
+                            break
+                        cid = str(raw_cid or "").strip()
+                        cid_low = cid.lower()
+                        if not cid_low:
+                            continue
+                        parent_cid = str(raw_parent or "").strip()
+                        agent_name = str(raw_agent or "").strip()
+                        src = str(raw_src or "").strip()
+                        try:
+                            depth = int(raw_depth or 0)
+                        except (TypeError, ValueError):
+                            depth = 1
+                        if (
+                            bool(parent_cid)
+                            or depth != 0
+                            or agent_name == "avi-refiner"
+                            or (src and src != "CORTEX_TRAJECTORY_SOURCE_CLI")
+                        ):
+                            vetoed_cids.add(cid_low)
+                            continue
+
+                        has_raw, first_cwd = _parse_agy_cli_db_first_workspace(
+                            str(raw_ws or ""), home, wsl=wsl
+                        )
+                        if not has_raw:
+                            continue
+                        if first_cwd and _cwd_match_rank(target_cwd, first_cwd, home, wsl=wsl) == 2:
+                            if cid_low in seen_cids:
+                                continue
+                            seen_cids.add(cid_low)
+                            tp = _resolve_agy_transcript_path(home, cid, wsl=wsl)
+                            safe_tp = (
+                                _resolve_safe_transcript_path("agy", tp, home, wsl=wsl)
+                                if tp is not None
+                                else ""
+                            )
+                            if safe_tp:
+                                raw_matched.append((_safe_mtime(safe_tp), cid_low, safe_tp, first_cwd))
+                        else:
+                            vetoed_cids.add(cid_low)
+                    if db_incomplete:
+                        break
     except Exception:
         budget.transient_error = True
         return [], set(), "transient_error"
 
-    vetoed_cids: set[str] = set()
-    raw_matched: list[tuple[float, str, str, str]] = []
-    seen_cids: set[str] = set()
-    for raw_cid, raw_ws, raw_parent, raw_depth, raw_src, raw_agent in rows:
-        cid = str(raw_cid or "").strip()
-        cid_low = cid.lower()
-        if not cid_low:
-            continue
-        parent_cid = str(raw_parent or "").strip()
-        agent_name = str(raw_agent or "").strip()
-        src = str(raw_src or "").strip()
-        try:
-            depth = int(raw_depth or 0)
-        except (TypeError, ValueError):
-            depth = 1
-        if (
-            bool(parent_cid)
-            or depth != 0
-            or agent_name == "avi-refiner"
-            or (src and src != "CORTEX_TRAJECTORY_SOURCE_CLI")
-        ):
-            vetoed_cids.add(cid_low)
-            continue
-
-        has_raw, first_cwd = _parse_agy_cli_db_first_workspace(
-            str(raw_ws or ""), home, wsl=wsl
-        )
-        if not has_raw:
-            continue
-        if first_cwd and _cwd_match_rank(target_cwd, first_cwd, home, wsl=wsl) == 2:
-            if cid_low in seen_cids:
-                continue
-            seen_cids.add(cid_low)
-            tp = _resolve_agy_transcript_path(home, cid, wsl=wsl)
-            safe_tp = (
-                _resolve_safe_transcript_path("agy", tp, home, wsl=wsl)
-                if tp is not None
-                else ""
-            )
-            if safe_tp:
-                raw_matched.append((_safe_mtime(safe_tp), cid_low, safe_tp, first_cwd))
-        else:
-            vetoed_cids.add(cid_low)
-
     raw_matched.sort(key=lambda x: x[0], reverse=True)
     verified: list[dict[str, Any]] = []
     for jm, cid_low, safe_tp, acwd in raw_matched:
-        if budget.meta_exhausted():
-            break
         fp = _stat_file_fingerprint(safe_tp)
         if fp is None:
             continue
@@ -2569,7 +2691,8 @@ def _scan_agy_cli_db_for_prior(
             else None
         )
         if cached is not None:
-            if cached.get("kind") == "reject":
+            kind = cached.get("kind")
+            if kind == "reject":
                 vetoed_cids.add(cid_low)
                 continue
             cand_entry: dict[str, Any] = {
@@ -2579,9 +2702,22 @@ def _scan_agy_cli_db_for_prior(
                 "cwd": acwd,
                 "jsonl_mtime": f_mtime,
             }
-            if cached.get("kind") == "slim" and cached.get("slim") is not None:
+            if kind == "slim" and cached.get("slim") is not None:
                 cand_entry["_cached_slim"] = cached["slim"]
+            elif kind == "no_cwd" and file_cache is not None:
+                # Disk fallback previously saw no in-transcript cwd, but already verified non-subagent;
+                # DB now supplies the authoritative cwd, so upgrade cache entry to meta.
+                file_cache.put(
+                    "agy",
+                    safe_tp,
+                    f_size,
+                    f_mtime_ns,
+                    {"kind": "meta", "session_id": cid_low, "cwd": acwd},
+                )
             verified.append(cand_entry)
+            continue
+
+        if budget.meta_exhausted():
             continue
 
         b_cnt = [0]
@@ -2612,7 +2748,7 @@ def _scan_agy_cli_db_for_prior(
                 "jsonl_mtime": f_mtime,
             }
         )
-    return verified, vetoed_cids, "ok"
+    return verified, vetoed_cids, ("scan_incomplete" if db_incomplete else "ok")
 
 
 def _discover_agy_prior_meta(
@@ -2627,6 +2763,10 @@ def _discover_agy_prior_meta(
     cands, vetoed_cids, db_status = _scan_agy_cli_db_for_prior(
         target_cwd, home, wsl=wsl, budget=budget, file_cache=file_cache
     )
+    if db_status in ("transient_error", "scan_incomplete"):
+        # Never fall back to disk brain/ scan when the DB veto set is missing or incomplete:
+        # avoids leaking DB-only subagents and avoids polluting _PriorFileFingerprintCache.
+        return cands
     seen_cids = {str(c.get("session_id") or "").lower() for c in cands} | vetoed_cids
 
     broot = home / ".gemini" / "antigravity-cli" / "brain"
@@ -2695,7 +2835,7 @@ def _discover_agy_prior_meta(
         )
         if cached is not None:
             kind = cached.get("kind")
-            if kind == "reject":
+            if kind in ("reject", "no_cwd"):
                 continue
             ccwd = str(cached.get("cwd") or "")
             if ccwd and _cwd_match_rank(target_cwd, ccwd, home, wsl=wsl) == 2:
@@ -2737,7 +2877,7 @@ def _discover_agy_prior_meta(
             continue
         if not acwd:
             if file_cache is not None:
-                file_cache.put("agy", safe_tp, f_size, f_mtime_ns, {"kind": "reject"})
+                file_cache.put("agy", safe_tp, f_size, f_mtime_ns, {"kind": "no_cwd"})
             continue
         if file_cache is not None:
             file_cache.put(
@@ -3128,8 +3268,6 @@ def select_cold_start_prior_candidate(
         )
         if turn_cnt <= 0 or clean_chars < COLD_START_FALLBACK_MIN_CHARS:
             continue
-        if eff_cap > 0 and not raw_turns:
-            continue
         rec = dict(item)
         rec["total_chars"] = clean_chars
         pool.append(rec)
@@ -3145,8 +3283,15 @@ def select_cold_start_prior_candidate(
         return None, []
     if eff_cap <= 0:
         return None, top5
+    layer2_cands = [
+        c
+        for c in top5
+        if (c.get("tail_turns") if "tail_turns" in c else (c.get("turns") or ()))
+    ]
+    if not layer2_cands:
+        return None, top5
     ranked = sorted(
-        top5,
+        layer2_cands,
         key=lambda c: (
             -(min(int(c.get("total_chars") or 0), eff_cap) // 1000),
             -float(c.get("jsonl_mtime") or 0.0),
@@ -3209,8 +3354,6 @@ def discover_cli_prior_sessions_with_status(
 
     parsed: list[dict[str, Any]] = []
     for c in ordered[: budget.max_deep_reads]:
-        if budget.expired():
-            break
         cli = str(c.get("cli") or "")
         jpath = str(c.get("jsonl_path") or "")
         if not cli or not jpath:
@@ -3220,6 +3363,8 @@ def discover_cli_prior_sessions_with_status(
             parsed.append(_reslice_slim_candidate(cached_slim, max_chars))
             if len(parsed) >= max_keep:
                 break
+            continue
+        if budget.expired():
             continue
 
         fp_before = _stat_file_fingerprint(jpath)
@@ -3407,6 +3552,34 @@ def _resolve_remote_session(
     if target_cwd and _is_broad_or_unsafe_workspace_dir(target_cwd, home):
         return None, "broad_cwd"
 
+    def _make_workspace_fallback(cwd_str: str) -> tuple[dict[str, Any] | None, str]:
+        if not cwd_str:
+            return None, "not_found"
+        try:
+            real_ws = _normalize_cwd(os.path.realpath(cwd_str))
+        except OSError:
+            real_ws = ""
+        if not real_ws:
+            return None, "not_found"
+        if _is_broad_or_unsafe_workspace_dir(real_ws, home):
+            return None, "broad_cwd"
+        if not os.path.isdir(real_ws):
+            return None, "not_found"
+        ws_id = "cwd-" + hashlib.sha1(real_ws.encode("utf-8")).hexdigest()[:12]
+        return (
+            {
+                "cli": "workspace",
+                "session_id": ws_id,
+                "jsonl_path": "",
+                "cwd": real_ws,
+                "matched_by": "remote_cwd_only",
+                "pts_mtime": 0.0,
+                "jsonl_mtime": 0.0,
+                "thread_name": "",
+            },
+            "",
+        )
+
     # Check active attached remote tmux pane
     tmux_pane = _probe_remote_tmux_active_pane(env)
     if tmux_pane is not None:
@@ -3425,7 +3598,11 @@ def _resolve_remote_session(
             pane_pids = _collect_descendants(proc_root, tmux_pane["pane_pid"])
             if pane_pids:
                 pane_cands = _scan_proc_candidates(
-                    home, proc_root, allowed_pids=pane_pids, codex_names=codex_names
+                    home,
+                    proc_root,
+                    allowed_pids=pane_pids,
+                    codex_names=codex_names,
+                    rt_dirs=rt_dirs,
                 )
                 if pane_cands:
                     best_p, err_p = _disambiguate_unscoped_cands(
@@ -3438,42 +3615,25 @@ def _resolve_remote_session(
                         return best_p, ""
                     if err_p:
                         return None, err_p
+            # Focused tmux pane confirmed with no active CLI session in its descendant tree:
+            # never fall back to a whole-machine scan that could hijack a sibling pane's session.
+            return _make_workspace_fallback(pane_cwd or target_cwd)
 
     # Tier 2a: Explicit safe remote cwd_hint -> live /proc positive evidence in cwd -> workspace-only
     # Deliberate positive-evidence guard: never fall back to historical disk storage without a live
     # matching CLI process (prevents new zero-turn CLIs or plain shells from binding stale sessions).
     if target_cwd:
-        proc_cands = _scan_proc_candidates(home, proc_root, codex_names=codex_names)
+        proc_cands = _scan_proc_candidates(
+            home, proc_root, codex_names=codex_names, rt_dirs=rt_dirs
+        )
         best_proc = _pick_best_for_same_cwd(proc_cands, target_cwd, title, home)
         if best_proc is not None:
             return best_proc, ""
-        try:
-            real_tcwd = _normalize_cwd(os.path.realpath(target_cwd))
-        except OSError:
-            real_tcwd = ""
-        if (
-            real_tcwd
-            and os.path.isdir(real_tcwd)
-            and not _is_broad_or_unsafe_workspace_dir(real_tcwd, home)
-        ):
-            ws_id = "cwd-" + hashlib.sha1(real_tcwd.encode("utf-8")).hexdigest()[:12]
-            return (
-                {
-                    "cli": "workspace",
-                    "session_id": ws_id,
-                    "jsonl_path": "",
-                    "cwd": real_tcwd,
-                    "matched_by": "remote_cwd_only",
-                    "pts_mtime": 0.0,
-                    "jsonl_mtime": 0.0,
-                    "thread_name": "",
-                },
-                "",
-            )
-        return None, "not_found"
+        ws_hit, ws_err = _make_workspace_fallback(target_cwd)
+        return (ws_hit, "") if ws_hit is not None else (None, "not_found" if ws_err != "broad_cwd" else "not_found")
 
     # Tier 2b: No cwd_hint -> live /proc interactive root sessions
-    proc_cands = _scan_proc_candidates(home, proc_root, codex_names=codex_names)
+    proc_cands = _scan_proc_candidates(home, proc_root, codex_names=codex_names, rt_dirs=rt_dirs)
     return _disambiguate_unscoped_cands(proc_cands, title)
 
 
@@ -3631,7 +3791,14 @@ def _extract_codex_response_item(payload: Mapping[str, Any]) -> tuple[str, str] 
 _extract_codex_resp_item = _extract_codex_response_item
 
 
-def _extract_codex_compacted_turns(payload: Mapping[str, Any]) -> list[tuple[str, str]]:
+def _extract_codex_compacted_parts(
+    payload: Mapping[str, Any],
+) -> tuple[list[tuple[str, str]], int]:
+    """Return ``(seed_turns, summary_len)`` splitting synthetic summary slots from real retained turns.
+
+    Synthetic summary slots occupy the leading ``seed_turns[:summary_len]`` prefix while real
+    ``retained_context`` and ``replacement_history`` turns follow in ``seed_turns[summary_len:]``.
+    """
     retained: list[tuple[str, str]] = []
     rc = payload.get("retained_context")
     if isinstance(rc, Mapping):
@@ -3668,16 +3835,25 @@ def _extract_codex_compacted_turns(payload: Mapping[str, Any]) -> list[tuple[str
                     rh_turns.append(turn)
 
     out: list[tuple[str, str]] = []
+    summary_len = 0
     raw_msg = payload.get("message")
     summary_txt = raw_msg.strip() if isinstance(raw_msg, str) else ""
-    if summary_txt and (not rh_turns or rh_turns[-1][1] != summary_txt):
-        out.append(("assistant", summary_txt))
+    if summary_txt:
+        if rh_turns and rh_turns[-1][1] == summary_txt:
+            out.append(rh_turns.pop())
+        else:
+            out.append(("assistant", summary_txt))
+        summary_len = 1
     out.extend(retained)
     seen_ret = set(retained)
     for turn in rh_turns:
         if turn not in seen_ret:
             out.append(turn)
-    return out
+    return out, summary_len
+
+
+def _extract_codex_compacted_turns(payload: Mapping[str, Any]) -> list[tuple[str, str]]:
+    return _extract_codex_compacted_parts(payload)[0]
 
 
 _extract_codex_compacted = _extract_codex_compacted_turns
@@ -3747,22 +3923,28 @@ def apply_compaction(
     *,
     cap: int = COMPACTION_RESCUE_MAX_CHARS,
     thin_threshold: int = COMPACTION_THIN_CHARS,
+    summary_len: int | None = None,
 ) -> tuple[list[tuple[str, str]], int, int]:
     """Deterministic event-level M-C compaction reducer shared by local and remote parsers.
 
-    When ``seed`` effective characters are >= ``thin_threshold`` (6,000), returns ``(norm_seed, 0, len(norm_seed))``.
-    Otherwise rescues up to ``cap`` (40,000) chars of trailing real dialogue from ``pre_turns``
-    (excluding prior compaction seed/summary slots to prevent summary nesting) and prepends it
-    ahead of ``norm_seed`` with bounded-tail-window deduplication against ``norm_seed``.
+    When ``seed`` effective characters are >= ``thin_threshold`` (6,000), returns
+    ``(norm_seed, 0, norm_summary_len)``. Otherwise rescues up to ``cap`` (40,000) chars of
+    trailing real dialogue from ``pre_turns`` (excluding only prior synthetic summary slots
+    ``pre_turns[rescue_len : rescue_len + seed_len]`` to prevent summary nesting while keeping
+    previously retained real turns) and prepends it ahead of ``norm_seed`` with bounded-tail-window
+    deduplication against ``norm_seed``.
     """
-    norm_seed: list[tuple[str, str]] = [
-        ("user" if r == "user" else "assistant", t)
-        for r, t in seed
-        if isinstance(t, str) and t.strip()
-    ]
+    norm_seed: list[tuple[str, str]] = []
+    norm_summary_len = 0
+    raw_sum_bound = len(seed) if summary_len is None else max(0, min(int(summary_len), len(seed)))
+    for idx, (r, t) in enumerate(seed):
+        if isinstance(t, str) and t.strip():
+            norm_seed.append(("user" if r == "user" else "assistant", t))
+            if idx < raw_sum_bound:
+                norm_summary_len += 1
     seed_chars = sum(len(t) for _, t in norm_seed)
     if seed_chars >= max(0, int(thin_threshold)):
-        return norm_seed, 0, len(norm_seed)
+        return norm_seed, 0, norm_summary_len
 
     eff_cap = max(0, int(cap))
     n_pre = len(pre_turns)
@@ -3798,7 +3980,7 @@ def apply_compaction(
         if (eff_cap > 0 and real_pool)
         else []
     )
-    return rescue_turns + norm_seed, len(rescue_turns), len(norm_seed)
+    return rescue_turns + norm_seed, len(rescue_turns), norm_summary_len
 
 
 def _adjust_mc_counts_after_pop(
@@ -3934,9 +4116,9 @@ def _clean_jsonl_file(
                         if isinstance(pl.get("cwd"), str):
                             discovered_cwd = _normalize_cwd(pl["cwd"])
                     elif typ_cx == "compacted" and isinstance(pl, dict):
-                        seed = _extract_codex_compacted_turns(pl)
+                        seed, cx_sum_len = _extract_codex_compacted_parts(pl)
                         turns, mc_rescue_len, mc_seed_len = apply_compaction(
-                            turns, mc_rescue_len, mc_seed_len, seed
+                            turns, mc_rescue_len, mc_seed_len, seed, summary_len=cx_sum_len
                         )
                         codex_saw_item = False
                         compaction_count += 1
@@ -4517,9 +4699,17 @@ def run_probe(
                 shallow_files = _read_remote_shallow_files(real_cwd, home)
                 skill_names = _scan_local_skill_names_dir(real_cwd)
 
+    raw_req_v = req.get("v", 1)
+    req_v = (
+        int(raw_req_v)
+        if isinstance(raw_req_v, int) and not isinstance(raw_req_v, bool) and raw_req_v >= 1
+        else 1
+    )
+    resp_v = PROBE_PROTOCOL_VERSION if req_v >= PROBE_PROTOCOL_VERSION else 1
+
     resp: dict[str, Any] = {
         "ok": True,
-        "v": PROBE_PROTOCOL_VERSION,
+        "v": resp_v,
         "not_modified": is_not_modified,
         "unchanged": is_not_modified,
         "etag": cur_etag,
@@ -4550,18 +4740,23 @@ def run_probe(
             and eff_cwd
             and not _is_broad_or_unsafe_workspace_dir(eff_cwd, home)
         ):
+            eff_prior_window = (
+                min(max_chars, COLD_START_PRIOR_V1_MAX_CHARS * 2)
+                if resp_v == 1
+                else max_chars
+            )
             scan_status_out: list[str] = []
             prior_cands = discover_cli_prior_sessions(
                 eff_cwd,
                 home=home,
                 wsl=False,
-                max_chars=max_chars,
+                max_chars=eff_prior_window,
                 status_out=scan_status_out,
             )
             prior_scan_status = scan_status_out[0] if scan_status_out else "complete"
             best_prior, top5_prior = select_cold_start_prior_candidate(
                 prior_cands,
-                max_chars=max_chars,
+                max_chars=eff_prior_window,
                 exclude_session_id=sid,
             )
             if top5_prior:
@@ -4571,15 +4766,23 @@ def run_probe(
                 if prior_hw:
                     resp["prior_hotwords"] = prior_hw
             if (
-                cold_start_mode == "auto"
+                prior_scan_status == "complete"
+                and cold_start_mode == "auto"
                 and cli != "workspace"
                 and len(kept_turns) < COLD_START_SWEET_MIN_TURNS
                 and evicted_chunks == 0
                 and compaction_count == 0
                 and best_prior is not None
-                and max_chars > 0
+                and eff_prior_window > 0
             ):
-                body_cap = prior_chunk_body_budget(max_chars)
+                body_cap = prior_chunk_body_budget(eff_prior_window)
+                if resp_v == 1:
+                    v1_body_cap = max(
+                        0,
+                        min(COLD_START_PRIOR_V1_MAX_CHARS, eff_prior_window // 2)
+                        - PRIOR_SESSION_WRAPPER_OVERHEAD_CHARS,
+                    )
+                    body_cap = min(body_cap, v1_body_cap)
                 prior_src_turns = best_prior.get("tail_turns") or best_prior.get("turns") or ()
                 if body_cap > 0 and prior_src_turns:
                     sliced_prior = slice_prior_turns_tail(

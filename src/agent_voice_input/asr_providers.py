@@ -447,12 +447,31 @@ def _format_single_hop_tail_vocabulary(
 
 
 _LITERAL_EMPTY_QUOTES = frozenset({'""', "''", "“”", "‘’", "``"})
+_TAIL_VOCAB_ECHO_LINE_RE = re.compile(
+    r"^[ \t]*Additional context terms \(read-only\):[^\n]*$",
+    re.IGNORECASE,
+)
 
 
-def _normalize_single_hop_text(raw: str, *, strip_vocab_echo: bool = True) -> str:
+def _strip_single_hop_tail_vocab_echo(text: str) -> str:
+    """Strip echoed standalone ``Additional context terms (read-only): ...`` lines."""
+    if not text or "additional context terms (read-only):" not in text.lower():
+        return text
+    kept = [ln for ln in text.splitlines() if not _TAIL_VOCAB_ECHO_LINE_RE.match(ln)]
+    return "\n".join(kept).strip()
+
+
+def _normalize_single_hop_text(
+    raw: str,
+    *,
+    strip_vocab_echo: bool = True,
+    strip_tail_vocab_echo: bool = True,
+) -> str:
     cleaned = strip_lenticular_artifacts(raw)
     if strip_vocab_echo:
         cleaned = strip_vocabulary_hints_echo(cleaned)
+    if strip_tail_vocab_echo:
+        cleaned = _strip_single_hop_tail_vocab_echo(cleaned)
     cleaned = cleaned.strip()
     return "" if cleaned in _LITERAL_EMPTY_QUOTES else cleaned
 
@@ -2079,6 +2098,7 @@ class GeminiAudioProvider(BaseAsrProvider):
                 ctx, blocks, manual_entries=manual_entries
             )
             sent_vocab_hints = any(_is_vocab_hints_block(b) for b in blocks)
+            sent_tail_vocab = bool(tail_vocab)
             tail = "\n\n".join(filter(None, [ctx.git_block, tail_vocab]))
             if tail:
                 parts.append({"text": tail})
@@ -2087,6 +2107,7 @@ class GeminiAudioProvider(BaseAsrProvider):
                 ctx, max_chars=16000, manual_entries=manual_entries
             )
             sent_vocab_hints = bool(vocab_blk)
+            sent_tail_vocab = bool(tail_vocab)
             if vocab_blk:
                 parts.append({"text": vocab_blk})
                 if ctx_body:
@@ -2224,7 +2245,15 @@ class GeminiAudioProvider(BaseAsrProvider):
         latency_ms = max(0, int(round((self.clock_fn() - t0) * 1000)))
         in_tok, cached_tok, out_tok, rsn_tok = usage_box[0] if not cancelled else _EMPTY_USAGE
         return AsrResult(
-            text="" if cancelled else _normalize_single_hop_text(raw_out, strip_vocab_echo=sent_vocab_hints),
+            text=(
+                ""
+                if cancelled
+                else _normalize_single_hop_text(
+                    raw_out,
+                    strip_vocab_echo=sent_vocab_hints,
+                    strip_tail_vocab_echo=sent_tail_vocab,
+                )
+            ),
             provider=self.provider_name,
             model=model,
             latency_ms=latency_ms,
@@ -2823,6 +2852,7 @@ class ChatAudioAsrProvider(_BearerProviderMixin):
                 ctx, blocks, manual_entries=manual_entries
             )
             sent_vocab_hints = any(_is_vocab_hints_block(b) for b in blocks)
+            sent_tail_vocab = bool(tail_vocab)
             tail = "\n\n".join(filter(None, [ctx.git_block, tail_vocab]))
             user_content: list[dict[str, Any]] = [
                 *ctx_parts,
@@ -2835,6 +2865,7 @@ class ChatAudioAsrProvider(_BearerProviderMixin):
                 ctx, max_chars=16000, manual_entries=manual_entries
             )
             sent_vocab_hints = bool(vocab_blk)
+            sent_tail_vocab = bool(tail_vocab)
             unprep_prefix: list[dict[str, Any]] = []
             if vocab_blk:
                 unprep_prefix.append({"type": "text", "text": vocab_blk})
@@ -2992,7 +3023,15 @@ class ChatAudioAsrProvider(_BearerProviderMixin):
             cancel_token=cancel_token,
         )
         latency_ms = max(0, int(round((self.clock_fn() - t0) * 1000)))
-        out_text = "" if cancelled else _normalize_single_hop_text(raw_out, strip_vocab_echo=sent_vocab_hints)
+        out_text = (
+            ""
+            if cancelled
+            else _normalize_single_hop_text(
+                raw_out,
+                strip_vocab_echo=sent_vocab_hints,
+                strip_tail_vocab_echo=sent_tail_vocab,
+            )
+        )
         in_tok, cached_tok, out_tok, rsn_tok = usage_box[0] if not cancelled else _EMPTY_USAGE
         return AsrResult(
             text=out_text,

@@ -872,9 +872,31 @@ def _validate_probe_response_schema(data: dict[str, Any]) -> dict[str, Any]:
             return []
         out_l: list[str] = []
         for x in raw[:cap]:
-            if isinstance(x, str) and x.strip() and len(x) <= 128 and "\x00" not in x:
+            if (
+                isinstance(x, str)
+                and len(x) <= 128
+                and not any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in x)
+                and x.strip()
+            ):
                 out_l.append(x.strip())
         return out_l
+
+    def _clean_repo_files() -> list[str]:
+        raw = data.get("repo_files") or []
+        if not isinstance(raw, list):
+            return []
+        out_r: list[str] = []
+        seen_low: set[str] = set()
+        for x in raw:
+            if len(out_r) >= _remote_probe.S1_MAX_FILES:
+                break
+            if not isinstance(x, str):
+                continue
+            rel = _remote_probe._validate_s1_rel_path(x)
+            if rel and (low := rel.lower()) not in seen_low:
+                seen_low.add(low)
+                out_r.append(rel)
+        return out_r
 
     def _clean_skill_names() -> list[str]:
         raw = data.get("skill_names") or []
@@ -919,7 +941,7 @@ def _validate_probe_response_schema(data: dict[str, Any]) -> dict[str, Any]:
         "cwd": str(data.get("cwd") or "").strip()[:512],
         "git_status": str(data.get("git_status") or "")[:8192],
         "git_hotwords": _clean_str_list("git_hotwords", 48),
-        "repo_files": _clean_str_list("repo_files", 32),
+        "repo_files": _clean_repo_files(),
         "shallow_files": _clean_str_list("shallow_files", 32),
         "skill_names": _clean_skill_names(),
         "files_included": bool(data.get("files_included")),

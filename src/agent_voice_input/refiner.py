@@ -290,6 +290,7 @@ _PROTOCOL_HEADER_MARKERS: tuple[str, ...] = (
     "[read-only background log",
     "[read-only prior session reference",
     "additional context terms (read-only):",
+    "skills (spelling reference only):",
 )
 _PROTOCOL_BLOCK_OPEN_RE = re.compile(
     r"<(session_reference_log|prior_session_reference|workspace_git_status)"

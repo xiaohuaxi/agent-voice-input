@@ -64,9 +64,11 @@ from ._remote_probe import (
     _cwd_match_rank,
     _extract_agy_compaction_summary,
     _extract_agy_cwd,
+    _extract_claude_cmdline_intent,
     _extract_claude_cmdline_sid,
     _extract_claude_message_text,
     _extract_claude_sid_from_argv,
+    _extract_codex_compacted_parts,
     _extract_codex_compacted_turns,
     _extract_codex_item_completed,
     _extract_codex_response_item,
@@ -84,6 +86,7 @@ from ._remote_probe import (
     _neutralize_reserved_boundary_tags,
     _normalize_cwd,
     _ordered_clis,
+    _parse_claude_argv_intent,
     _read_bounded_line,
     _read_claude_root_meta,
     _read_codex_root_meta,
@@ -1335,10 +1338,11 @@ def scan_proc_root_sessions(
         elif cli_kind == "claude":
             if not proc_cwd or claude_projects_dir is None:
                 continue
-            pinned_sid = _extract_claude_cmdline_sid(proc_dir)
+            pinned_sid, excluded_sids, is_unpinned_resume = _extract_claude_cmdline_intent(proc_dir)
             proc_start_ts = _read_proc_start_time(proc_dir, proc_root)
             best_pinned: SessionMatch | None = None
             best_unclaimed: SessionMatch | None = None
+            best_resumed_old: SessionMatch | None = None
             for enc in encode_claude_project_dir(proc_cwd, wsl=eff_wsl):
                 for jf_str in _safe_wsl_glob_files(
                     claude_projects_dir / enc, 1, "*.jsonl", wsl=eff_wsl
@@ -1347,7 +1351,7 @@ def scan_proc_root_sessions(
                     is_root, sid, meta_cwd = _read_claude_root_meta(
                         jf, allow_empty_or_meta_only=True, wsl=eff_wsl
                     )
-                    if not is_root or not sid:
+                    if not is_root or not sid or sid in excluded_sids:
                         continue
                     j_mtime = _safe_mtime(jf)
                     cand = SessionMatch(
@@ -1363,13 +1367,20 @@ def scan_proc_root_sessions(
                         if best_pinned is None or cand.jsonl_mtime > best_pinned.jsonl_mtime:
                             best_pinned = cand
                     owner_pid = (claimed_claude_sids or {}).get(sid, 0)
-                    if owner_pid in (0, pid) and (
-                        proc_start_ts <= 0.0
-                        or cand.jsonl_mtime >= proc_start_ts - PROC_START_TOLERANCE_SEC
-                    ):
-                        if best_unclaimed is None or cand.jsonl_mtime > best_unclaimed.jsonl_mtime:
-                            best_unclaimed = cand
-            chosen = best_pinned or best_unclaimed
+                    if owner_pid in (0, pid):
+                        if (
+                            proc_start_ts <= 0.0
+                            or cand.jsonl_mtime >= proc_start_ts - PROC_START_TOLERANCE_SEC
+                        ):
+                            if best_unclaimed is None or cand.jsonl_mtime > best_unclaimed.jsonl_mtime:
+                                best_unclaimed = cand
+                        elif is_unpinned_resume and not pinned_sid:
+                            if (
+                                best_resumed_old is None
+                                or cand.jsonl_mtime > best_resumed_old.jsonl_mtime
+                            ):
+                                best_resumed_old = cand
+            chosen = best_pinned or best_unclaimed or best_resumed_old
             if chosen is not None:
                 prev = by_key.get(chosen.session_key)
                 if prev is None or (chosen.pts_mtime, chosen.jsonl_mtime) > (
@@ -2029,6 +2040,13 @@ def _collect_live_claimed_claude_sids(
             )
             if is_live:
                 claimed[sid] = agent_pid
+    if has_proc:
+        for pdir in _iter_numeric_proc_dirs(proc_root):
+            if _classify_proc_cli(pdir) != "claude":
+                continue
+            pinned = _extract_claude_cmdline_sid(pdir)
+            if pinned and pinned not in claimed:
+                claimed[pinned] = int(pdir.name)
     return claimed
 
 
@@ -2176,6 +2194,7 @@ class RouteEvidence:
     resolved_cwd: str = ""
     tmux_pane_cwd: str = ""
     focus_id: str = ""
+    matched_pid: int = 0
     zero_turn_cli: str = ""
     zero_turn_pid: int = 0
     zero_turn_proc_start: float = 0.0
@@ -2406,9 +2425,14 @@ def _find_storage_session_for_cli(
         return _disambiguate_candidates(cands, window_title, eff_cwd, home)
 
     if cli_kind == "claude":
-        pinned_sid = _extract_claude_sid_from_argv(agent_argv) if agent_argv else ""
-        if not pinned_sid and agent_pid > 0 and proc_root is not None and proc_root.is_dir():
-            pinned_sid = _extract_claude_cmdline_sid(proc_root / str(agent_pid))
+        if agent_argv:
+            pinned_sid, excluded_sids, is_unpinned_resume = _parse_claude_argv_intent(agent_argv)
+        elif agent_pid > 0 and proc_root is not None and proc_root.is_dir():
+            pinned_sid, excluded_sids, is_unpinned_resume = _extract_claude_cmdline_intent(
+                proc_root / str(agent_pid)
+            )
+        else:
+            pinned_sid, excluded_sids, is_unpinned_resume = "", set(), False
         cands = _collect_claude_storage_matches(
             home,
             matched_by=matched_by,
@@ -2419,13 +2443,21 @@ def _find_storage_session_for_cli(
             claimed_claude_sids=claimed_claude_sids,
             owner_pid=agent_pid,
         )
+        if excluded_sids:
+            cands = [c for c in cands if c.session_id not in excluded_sids]
         if pinned_sid:
             pinned_hits = [c for c in cands if c.session_id == pinned_sid]
             if pinned_hits:
                 return _disambiguate_candidates(pinned_hits, window_title, eff_cwd, home)
         if proc_start_ts > 0.0:
             min_mt = proc_start_ts - PROC_START_TOLERANCE_SEC
-            cands = [c for c in cands if c.jsonl_mtime >= min_mt]
+            fresh_cands = [c for c in cands if c.jsonl_mtime >= min_mt]
+            if fresh_cands:
+                return _disambiguate_candidates(fresh_cands, window_title, eff_cwd, home)
+            if is_unpinned_resume and not pinned_sid:
+                old_cands = [c for c in cands if c.jsonl_mtime < min_mt]
+                return _disambiguate_candidates(old_cands, window_title, eff_cwd, home)
+            return None
         return _disambiguate_candidates(cands, window_title, eff_cwd, home)
 
     if cli_kind == "agy":
@@ -2509,7 +2541,17 @@ def _resolve_by_window_tty_detailed(
         fallback_cwd=norm_cwd,
     )
     if reg_hit is not None:
-        return reg_hit, True, RouteEvidence(resolved_cwd=reg_hit.cwd or norm_cwd, focus_id=focus_id)
+        reg_cli_pids = [pid for pid, cli_k in interactive_agents if cli_k == reg_hit.cli]
+        reg_pid = reg_cli_pids[0] if len(reg_cli_pids) == 1 else 0
+        return (
+            reg_hit,
+            True,
+            RouteEvidence(
+                resolved_cwd=reg_hit.cwd or norm_cwd,
+                focus_id=focus_id,
+                matched_pid=reg_pid,
+            ),
+        )
 
     cwd_by_agent: dict[int, str] = {}
     for agent_pid, cli_kind in interactive_agents:
@@ -2534,7 +2576,15 @@ def _resolve_by_window_tty_detailed(
             agent_argv=argv_by_pid.get(agent_pid, ()),
         )
         if hit is not None:
-            return hit, True, RouteEvidence(resolved_cwd=hit.cwd or eff_cwd, focus_id=focus_id)
+            return (
+                hit,
+                True,
+                RouteEvidence(
+                    resolved_cwd=hit.cwd or eff_cwd,
+                    focus_id=focus_id,
+                    matched_pid=agent_pid,
+                ),
+            )
 
     if interactive_agents:
         zt_cli, zt_pid, zt_start, _zt_argv, zt_amb = _pick_unique_leaf_cli(detailed_rows)
@@ -2910,7 +2960,7 @@ class SessionTracker:
         self._prior_cache: OrderedDict[tuple[str, str], tuple[float, list[dict[str, Any]]]] = OrderedDict()
         self._prior_cache_max_entries: int = 16
         self._prior_file_cache: _PriorFileFingerprintCache = _PriorFileFingerprintCache(max_entries=64)
-        self._pending_priors: OrderedDict[str, _PendingPriorEntry] = OrderedDict()
+        self._pending_priors: OrderedDict[tuple[str, int, str], _PendingPriorEntry] = OrderedDict()
         self._pending_prior_ttl_sec: float = DEFAULT_PENDING_PRIOR_TTL_SEC
         self._pending_prior_max_entries: int = DEFAULT_PENDING_PRIOR_MAX_ENTRIES
         self._remote_files_cache: OrderedDict[tuple[str, str], tuple[Any, ...]] = OrderedDict()
@@ -3296,6 +3346,7 @@ class SessionTracker:
         def _emit_pane_evidence(
             *,
             resolved_cwd: str = "",
+            matched_pid: int = 0,
             zero_turn_cli: str = "",
             zero_turn_pid: int = 0,
             zero_turn_proc_start: float = 0.0,
@@ -3308,6 +3359,7 @@ class SessionTracker:
                         resolved_cwd=resolved_cwd or pane_cwd,
                         tmux_pane_cwd=pane_cwd,
                         focus_id=pane_focus_id,
+                        matched_pid=matched_pid,
                         zero_turn_cli=zero_turn_cli,
                         zero_turn_pid=zero_turn_pid,
                         zero_turn_proc_start=zero_turn_proc_start,
@@ -3348,7 +3400,9 @@ class SessionTracker:
                 return True
             return any(c.session_key == cand.session_key for c in pane_proc_cands)
 
-        def _enrich_from_pane(cand: SessionMatch, matched_by: str) -> SessionMatch:
+        def _enrich_from_pane(
+            cand: SessionMatch, matched_by: str, *, matched_pid: int = 0
+        ) -> SessionMatch:
             proc_hit = next(
                 (c for c in pane_proc_cands if c.session_key == cand.session_key), None
             )
@@ -3360,7 +3414,17 @@ class SessionTracker:
             )
             eff_pts = cand.pts_mtime or (proc_hit.pts_mtime if proc_hit else 0.0)
             eff_tname = cand.thread_name or (proc_hit.thread_name if proc_hit else "")
-            _emit_pane_evidence(resolved_cwd=eff_cwd)
+            eff_pid = matched_pid
+            if eff_pid <= 0:
+                if has_proc:
+                    c_pids = live_pane_clis.get(cand.cli, set())
+                    if len(c_pids) == 1:
+                        eff_pid = next(iter(c_pids))
+                elif use_ps:
+                    d_pids = [p for p, ck in darwin_agents if ck == cand.cli]
+                    if len(d_pids) == 1:
+                        eff_pid = d_pids[0]
+            _emit_pane_evidence(resolved_cwd=eff_cwd, matched_pid=eff_pid)
             return SessionMatch(
                 cli=cand.cli,
                 session_id=cand.session_id,
@@ -3384,7 +3448,12 @@ class SessionTracker:
             )
             if reg_hit is not None:
                 if _is_live_in_pane(reg_hit.match, reg_hit.agent_pid):
-                    return _enrich_from_pane(reg_hit.match, "tmux_registry"), False
+                    return (
+                        _enrich_from_pane(
+                            reg_hit.match, "tmux_registry", matched_pid=reg_hit.agent_pid
+                        ),
+                        False,
+                    )
                 saw_stale_exited = True
             if not saw_stale_exited:
                 if pane_hint.is_full_uuid:
@@ -3399,7 +3468,7 @@ class SessionTracker:
                         return _enrich_from_pane(pfx_hit, "tmux_pane_title"), False
 
         # Stage 1b: Runtime session registry entries bound to active_pane.pane_id
-        pane_reg_hits: list[tuple[int, float, SessionMatch]] = []
+        pane_reg_hits: list[tuple[int, float, SessionMatch, int]] = []
         for dir_idx, _, rec in _iter_trusted_registry_records(rt_dirs):
             if str(rec.get("tmux_pane") or "").strip() != active_pane.pane_id:
                 continue
@@ -3430,11 +3499,16 @@ class SessionTracker:
             cand, updated_at, agent_pid = validated
             if not _is_live_in_pane(cand, agent_pid):
                 continue
-            pane_reg_hits.append((-dir_idx, updated_at, cand))
+            pane_reg_hits.append((-dir_idx, updated_at, cand, agent_pid))
 
         if pane_reg_hits:
             pane_reg_hits.sort(key=lambda item: (item[0], item[1]), reverse=True)
-            return _enrich_from_pane(pane_reg_hits[0][2], "tmux_registry"), False
+            return (
+                _enrich_from_pane(
+                    pane_reg_hits[0][2], "tmux_registry", matched_pid=pane_reg_hits[0][3]
+                ),
+                False,
+            )
 
         # Stage 2a: Scoped /proc root-session discovery inside active_pane's process tree ONLY
         if pane_proc_cands:
@@ -3468,7 +3542,10 @@ class SessionTracker:
                     agent_argv=darwin_argvs.get(agent_pid, ()),
                 )
                 if hit is not None:
-                    return _enrich_from_pane(hit, "tmux_proc_scan"), False
+                    return (
+                        _enrich_from_pane(hit, "tmux_proc_scan", matched_pid=agent_pid),
+                        False,
+                    )
             zt_cli, zt_pid, zt_start, _zt_argv, zt_amb = _pick_unique_leaf_cli(darwin_agent_rows)
             _emit_pane_evidence(
                 resolved_cwd=cwd_by_agent.get(zt_pid, "") or pane_cwd,
@@ -3739,12 +3816,22 @@ class SessionTracker:
                             return False
                 elif cand.cli == "claude":
                     claude_pids = [pid for pid, cli_k in tty_agents if cli_k == "claude"]
-                    if any(
-                        _extract_claude_sid_from_argv(tty_argvs.get(p, ())) == cand.session_id
-                        for p in claude_pids
-                    ):
+                    eligible_pids: list[int] = []
+                    has_unpinned_resume = False
+                    for p in claude_pids:
+                        p_sid, p_excl, p_res = _parse_claude_argv_intent(tty_argvs.get(p, ()))
+                        if cand.session_id in p_excl:
+                            continue
+                        if p_sid == cand.session_id:
+                            return True
+                        eligible_pids.append(p)
+                        if p_res:
+                            has_unpinned_resume = True
+                    if not eligible_pids:
+                        return False
+                    if has_unpinned_resume:
                         return True
-                    starts = [tty_starts[p] for p in claude_pids if tty_starts.get(p, 0.0) > 0.0]
+                    starts = [tty_starts[p] for p in eligible_pids if tty_starts.get(p, 0.0) > 0.0]
                     if starts and cand.jsonl_mtime > 0.0:
                         if cand.jsonl_mtime < min(starts) - PROC_START_TOLERANCE_SEC:
                             return False
@@ -3814,7 +3901,10 @@ class SessionTracker:
             for pid, pcwd in cwd_by_pid.items():
                 if not (pcwd and _cwd_match_rank(pcwd, cand.cwd, self.home, wsl=eff_wsl) > 0):
                     continue
-                if _extract_claude_sid_from_argv(argv_by_pid.get(pid, ())) == cand.session_id:
+                p_sid, p_excl, p_res = _parse_claude_argv_intent(argv_by_pid.get(pid, ()))
+                if cand.session_id in p_excl:
+                    continue
+                if p_sid == cand.session_id or p_res:
                     return True
                 pstart = ps_starts.get(pid, 0.0)
                 if pstart <= 0.0 or cand.jsonl_mtime <= 0.0 or cand.jsonl_mtime >= pstart - PROC_START_TOLERANCE_SEC:
@@ -4261,7 +4351,22 @@ class SessionTracker:
             ):
                 rctx.stale_hint_fallthrough = True
                 return False, None
-            return True, self._with_fallback_cwd(reg_hit.match, rctx.norm_cwd)
+            resolved_reg = self._with_fallback_cwd(reg_hit.match, rctx.norm_cwd)
+            if reg_hit.tmux_pane:
+                reg_focus = f"tmux:{reg_hit.tmux_socket or ''}:{reg_hit.tmux_pane}"
+            elif reg_hit.tty:
+                reg_focus = f"tty:{normalize_tty_path(reg_hit.tty)}"
+            elif rctx.norm_tty:
+                reg_focus = f"tty:{rctx.norm_tty}"
+            else:
+                reg_focus = ""
+            if reg_focus or reg_hit.agent_pid > 0:
+                rctx.route_evidence = RouteEvidence(
+                    resolved_cwd=(resolved_reg.cwd if resolved_reg is not None else "") or rctx.norm_cwd,
+                    focus_id=reg_focus,
+                    matched_pid=reg_hit.agent_pid,
+                )
+            return True, resolved_reg
 
         if saw_stale_exited:
             rctx.stale_hint_fallthrough = True
@@ -4338,7 +4443,13 @@ class SessionTracker:
                 return True, None
             rctx.stale_hint_fallthrough = True
             return False, None
-        return True, self._with_fallback_cwd(disk_hit, rctx.norm_cwd)
+        resolved_disk = self._with_fallback_cwd(disk_hit, rctx.norm_cwd)
+        if rctx.norm_tty:
+            rctx.route_evidence = RouteEvidence(
+                resolved_cwd=(resolved_disk.cwd if resolved_disk is not None else "") or rctx.norm_cwd,
+                focus_id=f"tty:{rctx.norm_tty}",
+            )
+        return True, resolved_disk
 
     def _tmux_target_bound_to_window(self, rctx: _ResolveCtx) -> bool:
         """Return True only when ``rctx.active_target`` is positively bound to the focused window."""
@@ -5199,9 +5310,13 @@ class SessionTracker:
                 if isinstance(payload.get("cwd"), str):
                     state.cwd = _normalize_cwd(payload["cwd"], wsl=eff_wsl)
             elif typ == "compacted" and isinstance(payload, dict):
-                seed_turns = _extract_codex_compacted_turns(payload)
+                seed_turns, cx_sum_len = _extract_codex_compacted_parts(payload)
                 state.clean_turns, state.mc_rescue_len, state.mc_seed_len = apply_compaction(
-                    state.clean_turns, state.mc_rescue_len, state.mc_seed_len, seed_turns
+                    state.clean_turns,
+                    state.mc_rescue_len,
+                    state.mc_seed_len,
+                    seed_turns,
+                    summary_len=cx_sum_len,
                 )
                 state.codex_saw_item_completed = False
                 state.generation += 1
@@ -5670,22 +5785,30 @@ class SessionTracker:
             )
             return "", hw
 
+        pending_key = (
+            (ev.focus_id, max(0, int(ev.zero_turn_pid)), canon_cwd)
+            if ev.focus_id
+            else None
+        )
         now = time.monotonic()
-        with self._lock:
-            existing = self._pending_priors.get(canon_cwd)
-            if (
-                existing is not None
-                and (now - existing.ts) < self._pending_prior_ttl_sec
-                and existing.body_cap == body_cap
-                and existing.prior_chunk
-                and (not existing.cli or existing.cli == ev.zero_turn_cli)
-                and (not existing.focus_id or not ev.focus_id or existing.focus_id == ev.focus_id)
-                and (existing.pid <= 0 or ev.zero_turn_pid <= 0 or existing.pid == ev.zero_turn_pid)
-            ):
-                self._pending_priors.move_to_end(canon_cwd)
-                return existing.prior_chunk, existing.prior_hotwords
+        if pending_key is not None:
+            with self._lock:
+                existing = self._pending_priors.get(pending_key)
+                if (
+                    existing is not None
+                    and (now - existing.ts) < self._pending_prior_ttl_sec
+                    and existing.body_cap == body_cap
+                    and existing.prior_chunk
+                    and (not existing.cli or existing.cli == ev.zero_turn_cli)
+                ):
+                    self._pending_priors.move_to_end(pending_key)
+                    return existing.prior_chunk, existing.prior_hotwords
 
-        cands = self._get_prior_candidates_cached(workspace_cwd, scope="cli")
+        disc_status: list[str] = []
+        cands = self._get_prior_candidates_cached(
+            workspace_cwd, scope="cli", status_out=disc_status
+        )
+        eff_disc_status = disc_status[0] if disc_status else "complete"
         if not cands:
             return "", ()
 
@@ -5699,7 +5822,10 @@ class SessionTracker:
         for cand in cands:
             c_cli = str(cand.get("cli") or "").strip().lower()
             c_sid = str(cand.get("session_id") or "").strip().lower()
-            c_mtime = float(cand.get("mtime") or 0.0)
+            raw_mt = cand.get("jsonl_mtime")
+            if raw_mt is None:
+                raw_mt = cand.get("mtime")
+            c_mtime = float(raw_mt or 0.0)
             if (
                 ev.zero_turn_proc_start > 0.0
                 and c_cli == ev.zero_turn_cli
@@ -5720,6 +5846,10 @@ class SessionTracker:
             eligible, max_chars=eff_max
         )
         prior_hw = tuple(aggregate_prior_candidates_hotwords(top5_prior)) if top5_prior else ()
+        if eff_disc_status != "complete":
+            # Incomplete or transient-error discovery: surface healthy-source Layer 1 hotwords,
+            # but never freeze or record an incomplete Layer 2 prior block.
+            return "", prior_hw
         best_turns = (
             (best_prior.get("tail_turns") or best_prior.get("turns") or ())
             if best_prior is not None
@@ -5734,7 +5864,7 @@ class SessionTracker:
             if best_turns
             else ""
         )
-        if prior_chunk and record_pending and best_prior is not None:
+        if prior_chunk and record_pending and pending_key is not None and best_prior is not None:
             source_sid = str(best_prior.get("session_id") or "").strip().lower()
             now_w = time.monotonic()
             entry = _PendingPriorEntry(
@@ -5745,7 +5875,7 @@ class SessionTracker:
                 body_cap=body_cap,
                 focus_id=ev.focus_id,
                 cli=ev.zero_turn_cli,
-                pid=ev.zero_turn_pid,
+                pid=max(0, int(ev.zero_turn_pid)),
             )
             with self._lock:
                 expired = [
@@ -5755,8 +5885,8 @@ class SessionTracker:
                 ]
                 for k in expired:
                     self._pending_priors.pop(k, None)
-                self._pending_priors[canon_cwd] = entry
-                self._pending_priors.move_to_end(canon_cwd)
+                self._pending_priors[pending_key] = entry
+                self._pending_priors.move_to_end(pending_key)
                 while len(self._pending_priors) > self._pending_prior_max_entries:
                     self._pending_priors.popitem(last=False)
         return prior_chunk, prior_hw
@@ -6102,15 +6232,18 @@ class SessionTracker:
                     state.cold_start_prior_hotwords = tuple(_dedupe_hotwords_ci(raw_prior_hw))
                     if rem_canon_cwd:
                         state.cold_start_prior_cwd = rem_canon_cwd
-                    state.cold_start_prior_hotwords_checked = True
+                    if not scan_incomplete_or_err:
+                        state.cold_start_prior_hotwords_checked = True
                 elif raw_prior_turns:
                     state.cold_start_prior_hotwords = tuple(
                         extract_prior_sessions_hotwords([raw_prior_turns])
                     )
                     if rem_canon_cwd:
                         state.cold_start_prior_cwd = rem_canon_cwd
-                    state.cold_start_prior_hotwords_checked = True
+                    if not scan_incomplete_or_err:
+                        state.cold_start_prior_hotwords_checked = True
                 elif not scan_incomplete_or_err:
+                    state.cold_start_prior_hotwords = ()
                     state.cold_start_prior_hotwords_checked = True
             body_cap = prior_chunk_body_budget(eff_max_chars)
             if (
@@ -6118,6 +6251,7 @@ class SessionTracker:
                 and body_cap > 0
                 and not state.cold_start_prior_checked
                 and not state.cold_start_prior_retired
+                and not scan_incomplete_or_err
             ):
                 if cli != "workspace" and raw_prior_turns:
                     state.cold_start_prior_chunk = format_prior_turns_body(
@@ -6128,7 +6262,8 @@ class SessionTracker:
                     if state.cold_start_prior_chunk and rem_canon_cwd:
                         state.cold_start_prior_cwd = rem_canon_cwd
                     state.cold_start_prior_checked = True
-                elif not scan_incomplete_or_err:
+                else:
+                    state.cold_start_prior_chunk = ""
                     state.cold_start_prior_checked = True
 
             need_chunk_still = (
@@ -6401,6 +6536,7 @@ class SessionTracker:
         include_git_info: bool = True,
         prefer_match_cwd: bool = False,
         cold_start_fallback: str | None = None,
+        allow_pending_handoff: bool = True,
     ) -> SessionSnapshot:
         eff_fb = (
             self.cold_start_fallback
@@ -6483,38 +6619,65 @@ class SessionTracker:
                 and not state.cold_start_prior_retired
                 and not state.cold_start_prior_checked
             ):
-                # Seamless 0th -> 1st utterance handoff: adopt the directory's pending frozen prior
-                # when it is still valid, budget-matched, focus/CLI-compatible, and not this session itself.
+                # Seamless 0th -> 1st utterance handoff: adopt the terminal's pending frozen prior
+                # strictly on matching non-empty focus_id (+ cli_pid when present) and canonical cwd,
+                # never allowing desktop/IDE sessions to claim a terminal's pending prior.
                 adopted_pending = False
-                if prior_scope == "cli" and target_canon_cwd and state.remote_compaction_count == 0:
-                    pending = self._pending_priors.get(target_canon_cwd)
-                    cur_ev = self.last_route_evidence
-                    if pending is not None:
-                        now_p = time.monotonic()
-                        if (now_p - pending.ts) >= self._pending_prior_ttl_sec:
-                            self._pending_priors.pop(target_canon_cwd, None)
-                        elif (
-                            pending.prior_chunk
-                            and pending.body_cap == body_cap_now
-                            and pending.source_sid != state_sid.lower()
-                            and (not pending.cli or pending.cli == state_cli)
-                            and (
-                                not pending.focus_id
-                                or not cur_ev.focus_id
-                                or pending.focus_id == cur_ev.focus_id
-                            )
+                cur_ev = self.last_route_evidence
+                if (
+                    allow_pending_handoff
+                    and prior_scope == "cli"
+                    and not authoritative_cwd
+                    and state.matched_by != "ide_brain"
+                    and target_canon_cwd
+                    and state.remote_compaction_count == 0
+                    and bool(cur_ev.focus_id)
+                ):
+                    now_p = time.monotonic()
+                    expired_keys = [
+                        k
+                        for k, v in self._pending_priors.items()
+                        if (now_p - v.ts) >= self._pending_prior_ttl_sec
+                    ]
+                    for k in expired_keys:
+                        self._pending_priors.pop(k, None)
+                    cur_pid = max(0, int(cur_ev.matched_pid))
+                    matched_key: tuple[str, int, str] | None = None
+                    if cur_pid > 0:
+                        exact_k = (cur_ev.focus_id, cur_pid, target_canon_cwd)
+                        if exact_k in self._pending_priors:
+                            matched_key = exact_k
+                        elif (cur_ev.focus_id, 0, target_canon_cwd) in self._pending_priors:
+                            matched_key = (cur_ev.focus_id, 0, target_canon_cwd)
+                    else:
+                        for k in reversed(list(self._pending_priors.keys())):
+                            if k[0] == cur_ev.focus_id and k[2] == target_canon_cwd:
+                                cand_p = self._pending_priors[k]
+                                if not cand_p.cli or cand_p.cli == state_cli:
+                                    matched_key = k
+                                    break
+                    pending = self._pending_priors.get(matched_key) if matched_key is not None else None
+                    if (
+                        pending is not None
+                        and matched_key is not None
+                        and pending.prior_chunk
+                        and pending.body_cap == body_cap_now
+                        and pending.source_sid != state_sid.lower()
+                        and (not pending.cli or pending.cli == state_cli)
+                        and pending.focus_id == cur_ev.focus_id
+                        and (cur_pid <= 0 or pending.pid <= 0 or pending.pid == cur_pid)
+                    ):
+                        state.cold_start_prior_chunk = pending.prior_chunk
+                        state.cold_start_prior_checked = True
+                        state.cold_start_prior_cwd = target_canon_cwd
+                        if (
+                            pending.prior_hotwords
+                            and not state.cold_start_prior_hotwords_checked
                         ):
-                            state.cold_start_prior_chunk = pending.prior_chunk
-                            state.cold_start_prior_checked = True
-                            state.cold_start_prior_cwd = target_canon_cwd
-                            if (
-                                pending.prior_hotwords
-                                and not state.cold_start_prior_hotwords_checked
-                            ):
-                                state.cold_start_prior_hotwords = pending.prior_hotwords
-                                state.cold_start_prior_hotwords_checked = True
-                            self._pending_priors.pop(target_canon_cwd, None)
-                            adopted_pending = True
+                            state.cold_start_prior_hotwords = pending.prior_hotwords
+                            state.cold_start_prior_hotwords_checked = True
+                        self._pending_priors.pop(matched_key, None)
+                        adopted_pending = True
                 if not adopted_pending:
                     want_prior_chunk = True
             if (
@@ -6575,9 +6738,10 @@ class SessionTracker:
                             if want_prior_hotwords and not cur_st.cold_start_prior_hotwords_checked:
                                 if discovered_hw:
                                     cur_st.cold_start_prior_hotwords = discovered_hw
-                                    cur_st.cold_start_prior_hotwords_checked = True
                                     if target_canon_cwd:
                                         cur_st.cold_start_prior_cwd = target_canon_cwd
+                                    if not scan_incomplete_or_err:
+                                        cur_st.cold_start_prior_hotwords_checked = True
                                 elif not scan_incomplete_or_err:
                                     cur_st.cold_start_prior_hotwords = ()
                                     cur_st.cold_start_prior_hotwords_checked = True
@@ -6586,13 +6750,14 @@ class SessionTracker:
                                 and eff_fb == "auto"
                                 and not cur_st.cold_start_prior_retired
                                 and not cur_st.cold_start_prior_checked
+                                and not scan_incomplete_or_err
                             ):
                                 if discovered_chunk:
                                     cur_st.cold_start_prior_chunk = discovered_chunk
                                     cur_st.cold_start_prior_checked = True
                                     if target_canon_cwd:
                                         cur_st.cold_start_prior_cwd = target_canon_cwd
-                                elif not scan_incomplete_or_err:
+                                else:
                                     cur_st.cold_start_prior_chunk = ""
                                     cur_st.cold_start_prior_checked = True
                             need_chunk_still = (
@@ -6686,6 +6851,7 @@ class SessionTracker:
             include_git_info=include_git_info,
             prefer_match_cwd=True,
             cold_start_fallback=cold_start_fallback,
+            allow_pending_handoff=False,
         )
 
     def sync_session(
@@ -6807,17 +6973,22 @@ class SessionTracker:
         raw_total = sum(
             (10 if r == "user" else 12) + len(t) for r, t in turns_copy
         ) + max(0, 2 * (len(turns_copy) - 1))
-        cur_total = sum(len(c) for c in current_chunks) + max(0, 2 * (len(current_chunks) - 1))
+        escaped_cur_lens = [
+            len(_neutralize_reserved_boundary_tags(c.strip()))
+            for c in current_chunks
+            if c.strip()
+        ]
+        cur_total = sum(escaped_cur_lens) + max(0, 2 * (len(escaped_cur_lens) - 1))
         wrapped_cur_total = sum(
-            len(c) + SESSION_REF_WRAPPER_OVERHEAD_CHARS for c in current_chunks
+            el + SESSION_REF_WRAPPER_OVERHEAD_CHARS for el in escaped_cur_lens
         )
         prior = state.cold_start_prior_chunk
         wrapped_prior_len = (
-            len(_neutralize_reserved_boundary_tags(prior))
+            len(_neutralize_reserved_boundary_tags(prior.strip()))
             + PRIOR_SESSION_WRAPPER_OVERHEAD_CHARS
         )
-        inter_block_seps = 2 * len(current_chunks)
-        combined_with_sep = wrapped_prior_len + (2 + cur_total if current_chunks else 0)
+        inter_block_seps = 2 * len(escaped_cur_lens)
+        combined_with_sep = wrapped_prior_len + (2 + cur_total if escaped_cur_lens else 0)
         combined_wrapped = wrapped_prior_len + wrapped_cur_total + inter_block_seps
         if raw_total > max_chars or combined_with_sep > max_chars or combined_wrapped > max_chars:
             state.cold_start_prior_retired = True
