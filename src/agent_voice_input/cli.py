@@ -2332,9 +2332,11 @@ def _resolve_asr_effective_key(
     provider: str,
     cfg: Config,
     creds: ProviderCredentials,
+    *,
+    use_custom_env: bool = True,
 ) -> Any:
     """Resolve the active Stage 1 ASR credential item matching provider auth precedence."""
-    if cfg.asr.api_key_env.strip():
+    if use_custom_env and cfg.asr.api_key_env.strip():
         return creds.asr_custom
     if provider == "openai-compatible":
         return creds.openai
@@ -2418,6 +2420,7 @@ def _stage_invalid_credential(
     env: Mapping[str, str],
     *,
     ref_info: Mapping[str, Any] | None = None,
+    use_custom_env: bool = True,
 ) -> tuple[str, str] | None:
     """Return ``(env_var_name, redacted_reason)`` when the active stage API key has invalid chars."""
     from .config import find_invalid_credential_reason
@@ -2425,7 +2428,9 @@ def _stage_invalid_credential(
     if not provider:
         return None
     if stage == "asr":
-        item = _resolve_asr_effective_key(provider, cfg, creds)
+        item = _resolve_asr_effective_key(
+            provider, cfg, creds, use_custom_env=use_custom_env
+        )
         if item is not None and (rsn := find_invalid_credential_reason(item.value)):
             return item.source_env, rsn
         if (
@@ -2449,7 +2454,7 @@ def _stage_invalid_credential(
         ):
             return "OPENAI_API_KEY", rsn
         return None
-    if cfg.refiner.api_key_env.strip():
+    if use_custom_env and cfg.refiner.api_key_env.strip():
         item = creds.refiner_custom
     elif provider == "openai-compatible":
         item = creds.openai
@@ -2577,7 +2582,10 @@ def _is_alternative_provider_invalid(
             and codex_src == "env"
             and find_invalid_credential_reason(str(env.get("OPENAI_API_KEY") or "")) is not None
         )
-    return _stage_invalid_credential(stage, provider, cfg, creds, env) is not None
+    return (
+        _stage_invalid_credential(stage, provider, cfg, creds, env, use_custom_env=False)
+        is not None
+    )
 
 
 def _sync_doctor_pipeline_placeholders(st: _DoctorState) -> None:

@@ -948,11 +948,6 @@ class TestColdReviewFixes(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             rt = Path(td) / "rt"
             rt.mkdir(mode=0o700)
-            env = {
-                "HOME": td,
-                "AGENT_VOICE_INPUT_RUNTIME_DIR": str(rt),
-                "OPENAI_API_KEY": "\u201csk-irrelevant-corrupted-key",
-            }
             cfg = Config(
                 asr=AsrConfig(
                     provider="openai-compatible",
@@ -960,19 +955,44 @@ class TestColdReviewFixes(unittest.TestCase):
                 ),
                 hotkey=HotkeyConfig(debounce_ms=0),
                 refiner=RefinerConfig(provider="off"),
+                ui=UiConfig(language="en"),
             )
-            tracker = SessionTracker(home_dir=Path(td) / "empty", runtime_dir=rt, env=env)
-            plat = _RecordingFakePlatform(lang="en")
-            d = VoiceInputDaemon(cfg, env=env, runtime_dir=rt, platform=plat, tracker=tracker)
+            # No key and pure-ASCII placeholder are both allowed for loopback ASR
+            for oai_val in (None, "sk-..."):
+                env = {"HOME": td, "AGENT_VOICE_INPUT_RUNTIME_DIR": str(rt)}
+                if oai_val is not None:
+                    env["OPENAI_API_KEY"] = oai_val
+                tracker = SessionTracker(home_dir=Path(td) / "empty", runtime_dir=rt, env=env)
+                plat = _RecordingFakePlatform(lang="en")
+                d = VoiceInputDaemon(cfg, env=env, runtime_dir=rt, platform=plat, tracker=tracker)
+                try:
+                    self.assertTrue(d._asr_key_ready)
+                    self.assertTrue(d.active_pipeline["asr"]["ready"])
+                    res = d.handle_trigger("toggle", from_hotkey=True)
+                    self.assertTrue(res["ok"])
+                    self.assertEqual(plat.start_count, 1)
+                    d.handle_cancel()
+                finally:
+                    d.close()
+
+            # Explicitly corrupted non-ASCII OPENAI_API_KEY blocks loopback to align with CLI
+            env_bad = {
+                "HOME": td,
+                "AGENT_VOICE_INPUT_RUNTIME_DIR": str(rt),
+                "OPENAI_API_KEY": "\u201csk-corrupted-loopback-key",
+            }
+            tracker_bad = SessionTracker(home_dir=Path(td) / "empty", runtime_dir=rt, env=env_bad)
+            plat_bad = _RecordingFakePlatform(lang="en")
+            d_bad = VoiceInputDaemon(cfg, env=env_bad, runtime_dir=rt, platform=plat_bad, tracker=tracker_bad)
             try:
-                self.assertTrue(d._asr_key_ready)
-                self.assertTrue(d.active_pipeline["asr"]["ready"])
-                res = d.handle_trigger("toggle", from_hotkey=True)
-                self.assertTrue(res["ok"])
-                self.assertEqual(plat.start_count, 1)
-                d.handle_cancel()
+                self.assertFalse(d_bad._asr_key_ready)
+                self.assertFalse(d_bad.active_pipeline["asr"]["ready"])
+                res_bad = d_bad.handle_trigger("toggle", from_hotkey=True)
+                self.assertFalse(res_bad["ok"])
+                self.assertEqual(res_bad["ignored"], "missing_asr_key")
+                self.assertEqual(plat_bad.start_count, 0)
             finally:
-                d.close()
+                d_bad.close()
 
     def test_p1_2_corrupted_asr_key_marks_daemon_and_active_pipeline_unready(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -1180,6 +1200,37 @@ class TestColdReviewFixes(unittest.TestCase):
             self.assertNotIn("deepseek", rep["pipeline"]["asr"]["alternatives"])
             self.assertIn("openai", rep["pipeline"]["asr"]["alternatives"])
             self.assertTrue(any("or your shell environment" in fx for fx in rep["fixes"]))
+
+    def test_r2_alternative_invalid_check_ignores_active_custom_api_key_env(self) -> None:
+        env = {
+            "MY_BAD_ASR_KEY": "\u201csk-corrupted-custom-asr",
+            "MY_BAD_REF_KEY": "\u201csk-corrupted-custom-ref",
+            "OPENAI_API_KEY": "sk-good-openai-12345",
+            "DEEPSEEK_API_KEY": "sk-good-deepseek-12345",
+        }
+        cfg = Config(
+            asr=AsrConfig(
+                provider="openai-compatible",
+                base_url="https://api.example.com/v1",
+                api_key_env="MY_BAD_ASR_KEY",
+            ),
+            refiner=RefinerConfig(
+                provider="openai-compatible",
+                base_url="https://api.example.com/v1",
+                api_key_env="MY_BAD_REF_KEY",
+            ),
+        )
+        creds = cfg_mod.resolve_credentials(cfg, env)
+        # Active stages DO report their custom api_key_env corruption
+        asr_inv = cli_mod._stage_invalid_credential("asr", "openai-compatible", cfg, creds, env)
+        ref_inv = cli_mod._stage_invalid_credential("refiner", "openai-compatible", cfg, creds, env)
+        self.assertIsNotNone(asr_inv)
+        self.assertEqual(asr_inv[0], "MY_BAD_ASR_KEY")
+        self.assertIsNotNone(ref_inv)
+        self.assertEqual(ref_inv[0], "MY_BAD_REF_KEY")
+        # Healthy alternatives must NOT be marked invalid because of active custom api_key_env
+        self.assertFalse(cli_mod._is_alternative_provider_invalid("asr", "openai", cfg, creds, env))
+        self.assertFalse(cli_mod._is_alternative_provider_invalid("refiner", "deepseek", cfg, creds, env))
 
     def test_p2_8_codex_api_key_empty_body_429_triggers_quota_fix_not_unauthorized(self) -> None:
         with tempfile.TemporaryDirectory() as td:

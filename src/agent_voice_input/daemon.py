@@ -625,6 +625,10 @@ class VoiceInputDaemon:
             not self.cfg.asr.api_key_env.strip()
             and eff_prov == "openai-compatible"
             and is_loopback_url(self.cfg.asr.effective_base_url(eff_prov))
+            and (
+                self.creds.openai is None
+                or find_invalid_credential_reason(self.creds.openai.value) is None
+            )
         ):
             return True
         if self.cfg.asr.api_key_env.strip():
