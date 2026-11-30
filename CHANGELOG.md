@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.19.1] - 2026-11-30
+
 ### Added
 - **Idle hold-to-talk HUD hint & hotkey preflight feedback**: Holding the hotkey while idle in `tap_toggle` mode now displays a rate-limited bilingual HUD hint pointing to tap-to-toggle (or `trigger_mode = "ptt"`), without affecting recording cancellation or `ptt` mode; pressing the hotkey when the daemon has no valid Stage 1 ASR key (or only a template placeholder) now fails fast with a fixed bilingual HUD prompt (surfacing config drift if `.env`/`config.toml` was updated since startup), while active-key daemons surface config drift on Stage 1 auth/quota failures.
 - **Distinct `too_short` feedback, `.env` smart-quote tolerance & ping failure fixes**: Separated `too_short` recordings from generic silence in HUD and `once` output, tolerated paired Chinese/smart curly quotes (`“...”` / `‘...’`) in `.env` parsing while surfacing redacted diagnostics for non-ASCII or whitespace-corrupted API keys across `init`/`doctor`/`start`/`once`, and reused upstream error classification in `doctor --ping` to emit actionable proxy/quota `Fix:` hints.

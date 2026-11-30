@@ -1,5 +1,5 @@
 """agent-voice-input: Context-aware voice input for CLI coding agents and desktop apps."""
 
-__version__ = "0.19.0"
+__version__ = "0.19.1"
 
 __all__ = ["__version__"]
