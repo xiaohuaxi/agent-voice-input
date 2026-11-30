@@ -872,7 +872,7 @@ class TestColdStartLayer0Layer1Layer2AndEviction(unittest.TestCase):
             self.assertFalse(any(b.startswith("<prior_session_reference") for b in blocks2))
             self.assertTrue(tracker.get_state(snap2.session_key).cold_start_prior_retired)
 
-            # Step 4: Even after compaction shrinks clean_turns to 1 short summary, prior is NEVER re-attached!
+            # Step 4: Even after rich compaction shrinks clean_turns to 1 summary, prior is NEVER re-attached!
             with open(cur_path, "a", encoding="utf-8") as f:
                 f.write(
                     json.dumps(
@@ -894,7 +894,7 @@ class TestColdStartLayer0Layer1Layer2AndEviction(unittest.TestCase):
                             "sessionId": "new-cold-1",
                             "cwd": str(repo),
                             "isSidechain": False,
-                            "message": {"role": "user", "content": "Compact summary of new session."},
+                            "message": {"role": "user", "content": "Compact summary of new session. " + ("S" * 6000)},
                         }
                     )
                     + "\n"
@@ -2651,6 +2651,473 @@ class TestColdStartUpgradeCommit1(unittest.TestCase):
                 self.assertEqual(spy_clean.call_count, 3)
                 agy_cand = [c for c in r3.candidates if c["session_id"] == "agy-real-61"][0]
                 self.assertTrue(any("NewTokenAfterEdit" in t for _, t in agy_cand["tail_turns"]))
+
+
+class TestCompactionMCUpgradeCommit2(unittest.TestCase):
+    def test_apply_compaction_thresholds_dedup_window_and_consecutive_empty_no_nesting(self) -> None:
+        pre = [
+            ("user", "继续"),
+            ("assistant", "First real reply AlphaStep1 " + ("a" * 3000)),
+            ("user", "Refactor parser BetaStep2 " + ("b" * 3000)),
+            ("assistant", "Done refactoring GammaStep3 " + ("c" * 3000)),
+            ("user", "继续"),
+        ]
+
+        # 1) c == 6000 (rich threshold) -> NO rescue, mc_rescue_len == 0
+        rich_seed = [("assistant", "S" * 6000)]
+        t_rich, r_rich, s_rich = rp_mod.apply_compaction(pre, 0, 0, rich_seed)
+        self.assertEqual((r_rich, s_rich), (0, 1))
+        self.assertEqual(t_rich, rich_seed)
+
+        # 2) c == 5999 (thin threshold) -> rescues real tail ahead of seed
+        thin_seed = [("assistant", "S" * 5999)]
+        t_thin, r_thin, s_thin = rp_mod.apply_compaction(pre, 0, 0, thin_seed)
+        self.assertEqual(s_thin, 1)
+        self.assertEqual(r_thin, len(pre))
+        self.assertEqual(t_thin[-1], thin_seed[0])
+        self.assertEqual(t_thin[:-1], pre)
+
+        # 3) Bounded tail-window 1:1 dedup: keeps earlier "继续" while dropping boundary-replayed "继续"
+        dedup_seed = [("assistant", "Short summary"), ("user", "继续")]
+        t_dedup, r_dedup, s_dedup = rp_mod.apply_compaction(pre, 0, 0, dedup_seed)
+        self.assertEqual(s_dedup, 2)
+        self.assertEqual(t_dedup[0], ("user", "继续"))  # earlier real "继续" preserved!
+        self.assertEqual(t_dedup[-2:], dedup_seed)
+        self.assertEqual(sum(1 for t in t_dedup if t == ("user", "继续")), 2)
+
+        # 4) Rich summary -> new turn -> empty compaction: old rich summary is excluded (no summary nesting!)
+        after_rich = t_rich + [("user", "RealPostRichTurn")]
+        t_no_nest, r_nn, s_nn = rp_mod.apply_compaction(after_rich, r_rich, s_rich, [])
+        self.assertEqual((r_nn, s_nn), (1, 0))
+        self.assertEqual(t_no_nest, [("user", "RealPostRichTurn")])
+
+        # 5) Thin summary -> new turn -> second empty compaction: old thin summary stripped, real tail + new turn kept
+        after_thin = t_thin + [("user", "RealPostThinTurn")]
+        t_thin2, r_t2, s_t2 = rp_mod.apply_compaction(after_thin, r_thin, s_thin, [])
+        self.assertEqual(s_t2, 0)
+        self.assertFalse(any(t[1] == "S" * 5999 for t in t_thin2))
+        self.assertEqual(t_thin2[-1], ("user", "RealPostThinTurn"))
+        self.assertIn(("user", "继续"), t_thin2)
+
+        # 6) Consecutive empty compactions with >40K history: 2nd empty with 0 new turns is byte-identical!
+        big_hist = [("user" if i % 2 == 0 else "assistant", f"turn-{i:02d} " + ("x" * 4000)) for i in range(20)]
+        e1_turns, e1_r, e1_s = rp_mod.apply_compaction(big_hist, 0, 0, [])
+        self.assertEqual(e1_s, 0)
+        self.assertGreater(e1_r, 0)
+        self.assertLessEqual(len(rp_mod.format_prior_turns_body(e1_turns, max_chars=50_000)), 40_000)
+
+        e2_turns, e2_r, e2_s = rp_mod.apply_compaction(e1_turns, e1_r, e1_s, [])
+        self.assertEqual((e2_turns, e2_r, e2_s), (e1_turns, e1_r, e1_s))
+
+        # 7) Single >40K real turn is tail-truncated to 40K instead of dropped empty
+        huge_single = [("assistant", "HEAD_" + ("M" * 55_000) + "_END")]
+        hs_turns, hs_r, hs_s = rp_mod.apply_compaction(huge_single, 0, 0, [])
+        self.assertEqual((hs_r, hs_s), (1, 0))
+        self.assertTrue(hs_turns[0][1].endswith("_END"))
+        self.assertEqual(len(hs_turns[0][1]), 40_000 - 12)
+
+    def test_agy_compaction_rich_no_rescue_vs_empty_checkpoint_40k_rescue_and_double_empty(self) -> None:
+        # Strict distinction between "" (empty CHECKPOINT) and None (normal record)
+        self.assertIsNone(
+            rp_mod._extract_agy_compaction_summary({"source": "MODEL", "type": "PLANNER_RESPONSE", "content": "hi"})
+        )
+        self.assertEqual(
+            rp_mod._extract_agy_compaction_summary(
+                {
+                    "source": "SYSTEM",
+                    "type": "CHECKPOINT",
+                    "content": "# Resuming from a compaction\nprogress summary below:\n\n# Subagents\nnoise",
+                }
+            ),
+            "",
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td) / "home"
+            repo = home / "repos" / "agy-mc"
+            repo.mkdir(parents=True, exist_ok=True)
+            now = time.time()
+            # Prior session so we can also confirm prior retires on empty compaction
+            _write_claude_jsonl(home, str(repo), "prior-agy-mc", _make_rich_turns("PriorAgyMc"), mtime=now - 200)
+
+            cid = "12345678-aaaa-4bbb-8ccc-111122223333"
+            logs = home / ".gemini" / "antigravity-cli" / "brain" / cid / ".system_generated" / "logs"
+            logs.mkdir(parents=True, exist_ok=True)
+            jf = logs / "transcript_full.jsonl"
+
+            # Start with 2 real turns (cold-start attaches prior)
+            initial_lines = [
+                json.dumps({"source": "SYSTEM", "type": "SYSTEM_PROMPT", "content": f"Command Working Directory: {repo}"}),
+                json.dumps({"source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "<USER_REQUEST>RealAgyTurn1 " + ("a" * 2000) + "</USER_REQUEST>"}),
+                json.dumps({"source": "MODEL", "type": "PLANNER_RESPONSE", "content": "RealAgyReply1 " + ("b" * 2000)}),
+            ]
+            jf.write_text("\n".join(initial_lines) + "\n", encoding="utf-8")
+
+            tracker = SessionTracker(home_dir=home, proc_root=None, env={"HOME": str(home)}, cold_start_fallback="auto")
+            try:
+                match = SessionMatch(cli="agy", session_id=cid, jsonl_path=str(jf), cwd=str(repo))
+                snap1 = tracker.sync_session(match, include_git_info=False)
+                self.assertIsNotNone(snap1)
+                st = tracker.get_state(snap1.session_key)
+                self.assertTrue(st.cold_start_prior_chunk)
+
+                # Append empty CHECKPOINT (content becomes "" after stripping preamble + # Subagents)
+                empty_cp = json.dumps(
+                    {
+                        "source": "SYSTEM",
+                        "type": "CHECKPOINT",
+                        "content": "# Resuming from a compaction\nprogress summary below:\n\n# Subagents\nonly noise",
+                    }
+                )
+                with open(jf, "a", encoding="utf-8") as f:
+                    f.write(empty_cp + "\n")
+                snap2 = tracker.sync_session(match, include_git_info=False)
+                self.assertTrue(st.cold_start_prior_retired)
+                self.assertEqual(st.cold_start_prior_chunk, "")
+                self.assertEqual(st.mc_rescue_len, 2)
+                self.assertEqual(st.mc_seed_len, 0)
+                self.assertEqual(len(snap2.clean_turns), 2)
+                self.assertTrue(any("RealAgyTurn1" in t for _, t in snap2.clean_turns))
+
+                # Second empty CHECKPOINT with no new turns -> byte-identical, no growth
+                with open(jf, "a", encoding="utf-8") as f:
+                    f.write(empty_cp + "\n")
+                snap3 = tracker.sync_session(match, include_git_info=False)
+                self.assertEqual(snap3.clean_turns, snap2.clean_turns)
+
+                # Rich CHECKPOINT (>= 6000 chars) -> no rescue, old turns cleared
+                rich_cp = json.dumps(
+                    {
+                        "source": "SYSTEM",
+                        "type": "CHECKPOINT",
+                        "content": "# Resuming from a compaction\nprogress summary below:\n" + ("R" * 6200),
+                    }
+                )
+                with open(jf, "a", encoding="utf-8") as f:
+                    f.write(rich_cp + "\n")
+                snap4 = tracker.sync_session(match, include_git_info=False)
+                self.assertEqual(st.mc_rescue_len, 0)
+                self.assertEqual(st.mc_seed_len, 1)
+                self.assertEqual(len(snap4.clean_turns), 1)
+                self.assertEqual(snap4.clean_turns[0], ("assistant", "R" * 6200))
+            finally:
+                tracker.close()
+
+    def test_codex_compaction_encrypted_zero_thin_2900_same_batch_and_stream_switch_pop(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td) / "home"
+            repo = home / "repos" / "codex-mc"
+            repo.mkdir(parents=True, exist_ok=True)
+            cx_sid = "0196cccc-1111-7000-8000-000000000077"
+            cx_dir = home / ".codex" / "sessions" / "2026" / "11" / "20"
+            cx_dir.mkdir(parents=True, exist_ok=True)
+            jf = cx_dir / f"rollout-2026-11-20-{cx_sid}.jsonl"
+
+            # Batch 1: session_meta + real item_completed turns + encrypted-only compaction + post-compact turn in ONE batch!
+            # Verifies pre-compaction pool comes from active stream and batch-end does NOT overwrite rescued tail!
+            batch1 = [
+                {"type": "session_meta", "payload": {"id": cx_sid, "source": "cli", "cwd": str(repo)}},
+                {"type": "event_msg", "payload": {"type": "item_completed", "item": {"type": "UserMessage", "content": [{"type": "text", "text": "继续"}]}}},
+                {"type": "event_msg", "payload": {"type": "item_completed", "item": {"type": "AgentMessage", "content": [{"type": "text", "text": "CodexWorkA " + ("w" * 2000)}]}}},
+                {"type": "event_msg", "payload": {"type": "item_completed", "item": {"type": "UserMessage", "content": [{"type": "text", "text": "继续"}]}}},
+                {
+                    "type": "compacted",
+                    "payload": {
+                        "message": "",
+                        "replacement_history": [
+                            {"type": "compaction", "encrypted_content": "ENC_BLOB_1"},
+                            {"type": "compaction", "encrypted_content": "ENC_BLOB_2"},
+                        ],
+                    },
+                },
+                {"type": "event_msg", "payload": {"type": "item_completed", "item": {"type": "AgentMessage", "content": [{"type": "text", "text": "AfterEncryptedCompact"}]}}},
+            ]
+            jf.write_text("\n".join(json.dumps(r, ensure_ascii=False) for r in batch1) + "\n", encoding="utf-8")
+
+            tracker = SessionTracker(home_dir=home, proc_root=None, env={"HOME": str(home)})
+            try:
+                match = SessionMatch(cli="codex", session_id=cx_sid, jsonl_path=str(jf), cwd=str(repo))
+                snap1 = tracker.sync_session(match, include_git_info=False)
+                st = tracker.get_state(snap1.session_key)
+                self.assertEqual(st.mc_rescue_len, 3)
+                self.assertEqual(st.mc_seed_len, 0)
+                self.assertEqual(
+                    list(snap1.clean_turns),
+                    [
+                        ("user", "继续"),
+                        ("assistant", "CodexWorkA " + ("w" * 2000)),
+                        ("user", "继续"),
+                        ("assistant", "AfterEncryptedCompact"),
+                    ],
+                )
+
+                # Batch 2: 2.9K thin compaction whose retained_context replays "继续" + new summary,
+                # followed by stream-switch item_completed duplicating the last seed turn (tests mc_seed_len pop maintenance!).
+                thin_summary = "Thin2900Summary " + ("t" * 2880)
+                batch2 = [
+                    {
+                        "type": "compacted",
+                        "payload": {
+                            "message": thin_summary,
+                            "retained_context": {
+                                "user_messages": [{"order": 1, "text": "继续"}],
+                            },
+                            "replacement_history": [],
+                        },
+                    },
+                    # First item_completed matches the last seed item ("user", "继续") -> pops it & decrements mc_seed_len!
+                    {"type": "event_msg", "payload": {"type": "item_completed", "item": {"type": "UserMessage", "content": [{"type": "text", "text": "继续"}]}}},
+                    {"type": "event_msg", "payload": {"type": "item_completed", "item": {"type": "AgentMessage", "content": [{"type": "text", "text": "AfterThinReply"}]}}},
+                ]
+                with open(jf, "a", encoding="utf-8") as f:
+                    f.write("\n".join(json.dumps(r, ensure_ascii=False) for r in batch2) + "\n")
+                snap2 = tracker.sync_session(match, include_git_info=False)
+                # Earlier "继续" preserved, boundary "继续" deduped, seed ("assistant", thin_summary) retained,
+                # and popped ("user", "继续") moved from seed to real post-compact turns so mc_seed_len == 1!
+                self.assertEqual(st.mc_seed_len, 1)
+                self.assertEqual(snap2.clean_turns[0], ("user", "继续"))
+                self.assertEqual(snap2.clean_turns[-2:], (("user", "继续"), ("assistant", "AfterThinReply")))
+
+                # Batch 3: another empty compaction strips thin_summary cleanly (proving mc_seed_len was maintained!)
+                with open(jf, "a", encoding="utf-8") as f:
+                    f.write(json.dumps({"type": "compacted", "payload": {"message": "", "replacement_history": []}}) + "\n")
+                snap3 = tracker.sync_session(match, include_git_info=False)
+                self.assertFalse(any("Thin2900Summary" in t for _, t in snap3.clean_turns))
+                self.assertEqual(snap3.clean_turns[-2:], (("user", "继续"), ("assistant", "AfterThinReply")))
+            finally:
+                tracker.close()
+
+    def test_claude_compaction_same_batch_cross_eof_unpaired_boundary_and_double_boundary(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td) / "home"
+            repo = home / "repos" / "claude-mc"
+            repo.mkdir(parents=True, exist_ok=True)
+            cl_sid = "22334455-6666-4777-8888-9999aaaabbbb"
+            pdir = home / ".claude" / "projects" / rp_mod.encode_claude_project_dir(str(repo))[0]
+            pdir.mkdir(parents=True, exist_ok=True)
+            jf = pdir / f"{cl_sid}.jsonl"
+
+            # 1) Cross-EOF split between compact_boundary and rich isCompactSummary (with progress/sidechain in between)
+            jf.write_text(
+                "\n".join(
+                    [
+                        json.dumps({"type": "user", "sessionId": cl_sid, "cwd": str(repo), "isSidechain": False, "message": {"role": "user", "content": "PreTurn1"}}),
+                        json.dumps({"type": "assistant", "sessionId": cl_sid, "cwd": str(repo), "isSidechain": False, "message": {"role": "assistant", "content": "PreReply1"}}),
+                        json.dumps({"type": "system", "subtype": "compact_boundary", "isSidechain": False}),
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            tracker = SessionTracker(home_dir=home, proc_root=None, env={"HOME": str(home)})
+            try:
+                match = SessionMatch(cli="claude", session_id=cl_sid, jsonl_path=str(jf), cwd=str(repo))
+                snap_mid = tracker.sync_session(match, include_git_info=False)
+                st = tracker.get_state(snap_mid.session_key)
+                self.assertTrue(st.claude_just_compacted)
+                self.assertTrue(st.cold_start_prior_retired)
+                # Pending boundary holds pre-compaction turns without prematurely clearing
+                self.assertEqual(list(snap_mid.clean_turns), [("user", "PreTurn1"), ("assistant", "PreReply1")])
+
+                # Append noise (progress + sidechain) then thin isCompactSummary in next sync
+                with open(jf, "a", encoding="utf-8") as f:
+                    f.write(json.dumps({"type": "progress", "data": "tick"}) + "\n")
+                    f.write(json.dumps({"type": "user", "isSidechain": True, "message": {"role": "user", "content": "sidechain noise"}}) + "\n")
+                    f.write(
+                        json.dumps(
+                            {
+                                "type": "user",
+                                "isCompactSummary": True,
+                                "isSidechain": False,
+                                "message": {"role": "user", "content": "ThinClaudeSummary"},
+                            }
+                        )
+                        + "\n"
+                    )
+                snap_thin = tracker.sync_session(match, include_git_info=False)
+                self.assertFalse(st.claude_just_compacted)
+                self.assertEqual(st.mc_rescue_len, 2)
+                self.assertEqual(st.mc_seed_len, 1)
+                self.assertEqual(
+                    list(snap_thin.clean_turns),
+                    [("user", "PreTurn1"), ("assistant", "PreReply1"), ("assistant", "ThinClaudeSummary")],
+                )
+
+                # 2) Unpaired compact_boundary followed across EOF by a real user message -> settles as seed=[] (strips old ThinClaudeSummary!)
+                with open(jf, "a", encoding="utf-8") as f:
+                    f.write(json.dumps({"type": "system", "subtype": "compact_boundary", "isSidechain": False}) + "\n")
+                tracker.sync_session(match, include_git_info=False)
+                self.assertTrue(st.claude_just_compacted)
+
+                with open(jf, "a", encoding="utf-8") as f:
+                    f.write(
+                        json.dumps(
+                            {
+                                "type": "user",
+                                "sessionId": cl_sid,
+                                "cwd": str(repo),
+                                "isSidechain": False,
+                                "message": {"role": "user", "content": "DirectPostBoundaryTurn"},
+                            }
+                        )
+                        + "\n"
+                    )
+                snap_unpaired = tracker.sync_session(match, include_git_info=False)
+                self.assertFalse(st.claude_just_compacted)
+                self.assertEqual(
+                    list(snap_unpaired.clean_turns),
+                    [("user", "PreTurn1"), ("assistant", "PreReply1"), ("user", "DirectPostBoundaryTurn")],
+                )
+
+                # 3) Double compact_boundary followed by rich (>=6K) summary
+                rich_sum = "RichClaudeSummary " + ("R" * 6000)
+                with open(jf, "a", encoding="utf-8") as f:
+                    f.write(json.dumps({"type": "system", "subtype": "compact_boundary", "isSidechain": False}) + "\n")
+                    f.write(json.dumps({"type": "system", "subtype": "compact_boundary", "isSidechain": False}) + "\n")
+                    f.write(
+                        json.dumps(
+                            {
+                                "type": "user",
+                                "isCompactSummary": True,
+                                "isSidechain": False,
+                                "message": {"role": "user", "content": rich_sum},
+                            }
+                        )
+                        + "\n"
+                    )
+                snap_rich = tracker.sync_session(match, include_git_info=False)
+                self.assertFalse(st.claude_just_compacted)
+                self.assertEqual(st.mc_rescue_len, 0)
+                self.assertEqual(st.mc_seed_len, 1)
+                self.assertEqual(list(snap_rich.clean_turns), [("assistant", rich_sum)])
+            finally:
+                tracker.close()
+
+    def test_three_path_byte_identical_parity_incremental_reread_and_remote_probe(self) -> None:
+        from agent_voice_input.session_ctx import chunk_turns_for_refiner
+
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td) / "home"
+            repo = home / "repos" / "parity-mc"
+            repo.mkdir(parents=True, exist_ok=True)
+            no_proc = Path(td) / "no_proc"
+            no_proc.mkdir(parents=True, exist_ok=True)
+
+            # Build three realistic multi-compaction sequences (AGY, Claude, Codex)
+            import fcntl
+
+            agy_sid = "aaaa1111-0000-4000-8000-111111111111"
+            agy_pres = home / ".gemini" / "antigravity-cli" / "presence"
+            agy_pres.mkdir(parents=True, exist_ok=True)
+            agy_lock_path = agy_pres / f"{agy_sid}.lock"
+            agy_lock_fd = os.open(str(agy_lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+            fcntl.flock(agy_lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            agy_logs = home / ".gemini" / "antigravity-cli" / "brain" / agy_sid / ".system_generated" / "logs"
+            agy_logs.mkdir(parents=True, exist_ok=True)
+            agy_jf = agy_logs / "transcript_full.jsonl"
+            agy_lines = [
+                json.dumps({"source": "SYSTEM", "type": "SYSTEM_PROMPT", "content": f"Command Working Directory: {repo}"}),
+                *[
+                    json.dumps(
+                        {"source": "USER_EXPLICIT", "type": "USER_INPUT", "content": f"<USER_REQUEST>AgyU{i} " + ("u" * 6000) + "</USER_REQUEST>"}
+                        if i % 2 == 0
+                        else {"source": "MODEL", "type": "PLANNER_RESPONSE", "content": f"AgyA{i} " + ("a" * 6000)}
+                    )
+                    for i in range(10)
+                ],
+                json.dumps({"source": "SYSTEM", "type": "CHECKPOINT", "content": "# Resuming from a compaction\nprogress summary below:\n\n# Subagents\nnoise"}),
+                json.dumps({"source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "<USER_REQUEST>AgyAfterEmpty1</USER_REQUEST>"}),
+                json.dumps({"source": "SYSTEM", "type": "CHECKPOINT", "content": "# Resuming from a compaction\nprogress summary below:\nShortAgySummary"}),
+                json.dumps({"source": "MODEL", "type": "PLANNER_RESPONSE", "content": "AgyFinalAnswer"}),
+            ]
+
+            cl_sid = "bbbb2222-0000-4000-8000-222222222222"
+            cl_dir = home / ".claude" / "projects" / rp_mod.encode_claude_project_dir(str(repo))[0]
+            cl_dir.mkdir(parents=True, exist_ok=True)
+            cl_jf = cl_dir / f"{cl_sid}.jsonl"
+            cl_lines = [
+                json.dumps({"type": "user", "sessionId": cl_sid, "cwd": str(repo), "isSidechain": False, "message": {"role": "user", "content": "ClU0 " + ("c" * 3000)}}),
+                json.dumps({"type": "assistant", "sessionId": cl_sid, "cwd": str(repo), "isSidechain": False, "message": {"role": "assistant", "content": "ClA0 " + ("d" * 3000)}}),
+                json.dumps({"type": "system", "subtype": "compact_boundary", "isSidechain": False}),
+                json.dumps({"type": "progress", "data": "ignored"}),
+                json.dumps({"type": "user", "isCompactSummary": True, "isSidechain": False, "message": {"role": "user", "content": "ClThinSummary1"}}),
+                json.dumps({"type": "user", "sessionId": cl_sid, "cwd": str(repo), "isSidechain": False, "message": {"role": "user", "content": "ClU1"}}),
+                json.dumps({"type": "system", "subtype": "compact_boundary", "isSidechain": False}),
+                json.dumps({"type": "user", "sessionId": cl_sid, "cwd": str(repo), "isSidechain": False, "message": {"role": "user", "content": "ClU2AfterUnpaired"}}),
+            ]
+
+            cx_sid = "cccc3333-0000-4000-8000-333333333333"
+            cx_dir = home / ".codex" / "sessions" / "2026" / "11" / "21"
+            cx_dir.mkdir(parents=True, exist_ok=True)
+            cx_jf = cx_dir / f"rollout-2026-11-21-{cx_sid}.jsonl"
+            cx_lines = [
+                json.dumps({"type": "session_meta", "payload": {"id": cx_sid, "source": "cli", "cwd": str(repo)}}),
+                json.dumps({"type": "response_item", "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "继续"}]}}),
+                json.dumps({"type": "response_item", "payload": {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "CxResp1 " + ("r" * 4000)}]}}),
+                json.dumps({"type": "event_msg", "payload": {"type": "item_completed", "item": {"type": "UserMessage", "content": [{"type": "text", "text": "继续"}]}}}),
+                json.dumps({"type": "compacted", "payload": {"message": "CxThinSummary", "retained_context": {"user_messages": [{"order": 1, "text": "继续"}]}, "replacement_history": []}}),
+                json.dumps({"type": "event_msg", "payload": {"type": "item_completed", "item": {"type": "UserMessage", "content": [{"type": "text", "text": "继续"}]}}}),
+                json.dumps({"type": "event_msg", "payload": {"type": "item_completed", "item": {"type": "AgentMessage", "content": [{"type": "text", "text": "CxFinal"}]}}}),
+            ]
+
+            cases = [
+                ("agy", agy_sid, agy_jf, agy_lines),
+                ("claude", cl_sid, cl_jf, cl_lines),
+                ("codex", cx_sid, cx_jf, cx_lines),
+            ]
+
+            try:
+                for cli, sid, jf, lines in cases:
+                    inc_tracker = SessionTracker(home_dir=home, proc_root=None, env={"HOME": str(home)})
+                    full_tracker = SessionTracker(home_dir=home, proc_root=None, env={"HOME": str(home)})
+                    try:
+                        match = SessionMatch(cli=cli, session_id=sid, jsonl_path=str(jf), cwd=str(repo))
+                        # Path 1: Local incremental line-by-line ingestion (crosses every possible EOF boundary!)
+                        jf.write_text("", encoding="utf-8")
+                        snap_inc = None
+                        for ln in lines:
+                            with open(jf, "a", encoding="utf-8") as f:
+                                f.write(ln + "\n")
+                            snap_inc = inc_tracker.sync_session(match, include_git_info=False)
+                        assert snap_inc is not None
+
+                        # Path 2: Fresh tracker full reread (simulates daemon restart)
+                        snap_full = full_tracker.sync_session(match, include_git_info=False)
+                        assert snap_full is not None
+
+                        # Path 3: Remote probe stateless _clean_jsonl_file & run_probe
+                        probe_turns, _, _ = rp_mod._clean_jsonl_file(cli, str(jf), home=home)
+                        probe_resp = rp_mod.run_probe(
+                            {
+                                "v": 2,
+                                "token": sid,
+                                "cli": cli,
+                                "explicit_cli": True,
+                                "include_git": False,
+                                "cold_start_fallback": "off",
+                            },
+                            env={"HOME": str(home)},
+                            home_dir=home,
+                            proc_root=no_proc,
+                        )
+                        self.assertTrue(probe_resp["ok"], f"{cli} run_probe failed: {probe_resp}")
+                        run_probe_turns = [(r, t) for r, t in probe_resp["turns"]]
+
+                        inc_turns = list(snap_inc.clean_turns)
+                        full_turns = list(snap_full.clean_turns)
+                        self.assertEqual(inc_turns, full_turns, f"{cli}: incremental vs reread mismatch")
+                        self.assertEqual(inc_turns, probe_turns, f"{cli}: incremental vs _clean_jsonl_file mismatch")
+                        self.assertEqual(inc_turns, run_probe_turns, f"{cli}: incremental vs run_probe mismatch")
+                        self.assertEqual(
+                            chunk_turns_for_refiner(inc_turns),
+                            chunk_turns_for_refiner(run_probe_turns),
+                            f"{cli}: refiner chunks mismatch",
+                        )
+                    finally:
+                        inc_tracker.close()
+                        full_tracker.close()
+            finally:
+                os.close(agy_lock_fd)
 
 
 if __name__ == "__main__":

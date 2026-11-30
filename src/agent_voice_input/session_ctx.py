@@ -55,6 +55,7 @@ from ._remote_probe import (
     _SHALLOW_SKIP_BASES_LOW,
     _SHALLOW_SKIP_DIRS_LOW,
     _STRICT_UUID_RE,
+    _adjust_mc_counts_after_pop,
     _classify_interactive_cli,
     _classify_proc_cli,
     _clean_agy_record,
@@ -94,6 +95,7 @@ from ._remote_probe import (
     _safe_realpath,
     _should_prefilter_skip_jsonl_line,
     aggregate_prior_candidates_hotwords,
+    apply_compaction,
     discover_cli_prior_sessions,
     encode_claude_project_dir,
     extract_prior_sessions_hotwords,
@@ -277,9 +279,9 @@ class SessionState:
     )
     clean_turns: list[tuple[str, str]] = field(default_factory=list)
     generation: int = 0
+    mc_rescue_len: int = 0
+    mc_seed_len: int = 0
     codex_saw_item_completed: bool = False
-    codex_item_turns: list[tuple[str, str]] = field(default_factory=list)
-    codex_resp_turns: list[tuple[str, str]] = field(default_factory=list)
     claude_just_compacted: bool = False
     claude_seen_audit_ids: set[str] = field(default_factory=set)
     is_remote: bool = False
@@ -4645,9 +4647,9 @@ class SessionTracker:
         state.verified_stat = None
         state.prefix_hasher = hashlib.blake2b(digest_size=16)
         state.clean_turns.clear()
+        state.mc_rescue_len = 0
+        state.mc_seed_len = 0
         state.codex_saw_item_completed = False
-        state.codex_item_turns.clear()
-        state.codex_resp_turns.clear()
         state.claude_just_compacted = False
         state.claude_seen_audit_ids.clear()
         state.generation += 1
@@ -4665,12 +4667,14 @@ class SessionTracker:
         if state.cli == "agy":
             cp_summary = _extract_agy_compaction_summary(obj)
             if cp_summary is not None:
-                state.clean_turns.clear()
-                if cp_summary:
-                    state.clean_turns.append(("assistant", cp_summary))
+                seed_agy = [("assistant", cp_summary)] if cp_summary else []
+                state.clean_turns, state.mc_rescue_len, state.mc_seed_len = apply_compaction(
+                    state.clean_turns, state.mc_rescue_len, state.mc_seed_len, seed_agy
+                )
                 state.generation += 1
                 state.cold_start_prior_retired = True
                 state.cold_start_prior_checked = True
+                state.cold_start_prior_chunk = ""
                 return
             turn = _clean_agy_record(obj)
             if turn is not None:
@@ -4689,24 +4693,30 @@ class SessionTracker:
                             return
             if not _is_claude_sidechain_or_subagent(obj):
                 if obj.get("type") == "system" and obj.get("subtype") == "compact_boundary":
-                    state.clean_turns.clear()
+                    if state.claude_just_compacted:
+                        state.clean_turns, state.mc_rescue_len, state.mc_seed_len = apply_compaction(
+                            state.clean_turns, state.mc_rescue_len, state.mc_seed_len, []
+                        )
                     state.generation += 1
                     state.claude_just_compacted = True
                     state.claude_seen_audit_ids.clear()
                     state.cold_start_prior_retired = True
                     state.cold_start_prior_checked = True
+                    state.cold_start_prior_chunk = ""
                     return
                 if obj.get("type") == "user" and bool(obj.get("isCompactSummary")):
-                    state.clean_turns.clear()
                     if not state.claude_just_compacted:
                         state.generation += 1
                     state.claude_just_compacted = False
                     state.claude_seen_audit_ids.clear()
                     state.cold_start_prior_retired = True
                     state.cold_start_prior_checked = True
+                    state.cold_start_prior_chunk = ""
                     summary_txt = _extract_claude_message_text(obj.get("message"), role="user")
-                    if summary_txt:
-                        state.clean_turns.append(("assistant", summary_txt))
+                    seed_cl = [("assistant", summary_txt)] if summary_txt else []
+                    state.clean_turns, state.mc_rescue_len, state.mc_seed_len = apply_compaction(
+                        state.clean_turns, state.mc_rescue_len, state.mc_seed_len, seed_cl
+                    )
                     return
             turn = _clean_claude_record(obj)
             if turn is not None:
@@ -4730,7 +4740,11 @@ class SessionTracker:
                             state.claude_seen_audit_ids.update(dedup_keys)
                             return
                         state.claude_seen_audit_ids.update(dedup_keys)
-                state.claude_just_compacted = False
+                if state.claude_just_compacted:
+                    state.clean_turns, state.mc_rescue_len, state.mc_seed_len = apply_compaction(
+                        state.clean_turns, state.mc_rescue_len, state.mc_seed_len, []
+                    )
+                    state.claude_just_compacted = False
                 state.clean_turns.append(turn)
 
         elif state.cli == "codex":
@@ -4746,32 +4760,34 @@ class SessionTracker:
                     state.cwd = _normalize_cwd(payload["cwd"], wsl=eff_wsl)
             elif typ == "compacted" and isinstance(payload, dict):
                 seed_turns = _extract_codex_compacted_turns(payload)
+                state.clean_turns, state.mc_rescue_len, state.mc_seed_len = apply_compaction(
+                    state.clean_turns, state.mc_rescue_len, state.mc_seed_len, seed_turns
+                )
                 state.codex_saw_item_completed = False
-                state.codex_item_turns.clear()
-                state.codex_resp_turns = list(seed_turns)
-                state.clean_turns.clear()
                 state.generation += 1
                 state.cold_start_prior_retired = True
                 state.cold_start_prior_checked = True
+                state.cold_start_prior_chunk = ""
             elif typ == "event_msg" and isinstance(payload, dict):
                 if payload.get("type") == "item_completed":
                     turn = _extract_codex_item_completed(payload)
                     if turn is not None:
                         if not state.codex_saw_item_completed:
-                            # Preserve legacy response_item history (e.g. codex resume of older rollout)
-                            # while deduplicating the immediately preceding matching user message.
-                            hist = list(state.codex_resp_turns)
-                            if hist and hist[-1] == turn:
-                                hist.pop()
-                            state.codex_item_turns = hist
-                            state.codex_resp_turns.clear()
+                            had_pre = bool(state.clean_turns)
+                            if state.clean_turns and state.clean_turns[-1] == turn:
+                                state.clean_turns.pop()
+                                state.mc_rescue_len, state.mc_seed_len = _adjust_mc_counts_after_pop(
+                                    len(state.clean_turns), state.mc_rescue_len, state.mc_seed_len
+                                )
+                            if had_pre:
+                                state.generation += 1
                             state.codex_saw_item_completed = True
-                        state.codex_item_turns.append(turn)
+                        state.clean_turns.append(turn)
             elif typ == "response_item" and isinstance(payload, dict):
                 if not state.codex_saw_item_completed:
                     turn = _extract_codex_response_item(payload)
                     if turn is not None:
-                        state.codex_resp_turns.append(turn)
+                        state.clean_turns.append(turn)
 
     def _verify_consumed_prefix(self, f: BinaryIO, state: SessionState) -> bool:
         """Verify ``[0 : state.byte_offset]`` has not been rewritten in-place."""
@@ -4845,9 +4861,6 @@ class SessionTracker:
                     return
 
                 f.seek(state.byte_offset)
-                prev_saw_item = state.codex_saw_item_completed
-                prev_resp_count = len(state.codex_resp_turns)
-                ingested_any = False
 
                 while True:
                     # Bounded binary readline splitting strictly on b'\n' (safe on \r / U+2028)
@@ -4884,7 +4897,6 @@ class SessionTracker:
                         state.prefix_hasher = line_hasher
                         raw_line = b"".join(chunks) if chunks is not None else None
 
-                    ingested_any = True
                     state.byte_offset += line_len
 
                     if raw_line is None:
@@ -4929,15 +4941,6 @@ class SessionTracker:
             if state.byte_offset > 0 and not os.path.exists(path):
                 self._reset_state(state, path)
             return
-
-        if ingested_any and state.cli == "codex":
-            if state.codex_saw_item_completed:
-                if not prev_saw_item and prev_resp_count > 0:
-                    # Switched from fallback response_item stream to item_completed stream
-                    state.generation += 1
-                state.clean_turns = list(state.codex_item_turns)
-            else:
-                state.clean_turns = list(state.codex_resp_turns)
 
     def _get_git_info(self, cwd: str) -> tuple[str, list[str]]:
         if not cwd or is_wsl_slow_mount_path(cwd, env=self.env):

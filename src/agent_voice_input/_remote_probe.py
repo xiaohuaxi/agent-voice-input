@@ -36,6 +36,8 @@ COLD_START_PRIOR_MAX_CHARS = 40000
 COLD_START_PRIOR_MAX_TURNS = 500
 COLD_START_PRIOR_MAX_HOTWORDS = 48
 PRIOR_BOUNDARY_TRUNC_MIN_CHARS = 200
+COMPACTION_THIN_CHARS = 6000
+COMPACTION_RESCUE_MAX_CHARS = 40000
 COLD_START_SWEET_MIN_TURNS = 4
 COLD_START_SWEET_MIN_CHARS = 3000
 COLD_START_FALLBACK_MIN_CHARS = 1000
@@ -161,7 +163,7 @@ _AGY_CHECKPOINT_PREAMBLE_RE = re.compile(
     re.DOTALL | re.IGNORECASE,
 )
 _AGY_CHECKPOINT_TAIL_RE = re.compile(
-    r"\n#\s*(?:Subagents|Conversation Logs)\b.*", re.DOTALL
+    r"(?:^|\n)#\s*(?:Subagents|Conversation Logs)\b.*", re.DOTALL
 )
 _CLAUDE_SYSTEM_REMINDER_RE = re.compile(
     r"(?<!`)<system-reminder>(?!`).*?(?<!`)</system-reminder>(?!`)",
@@ -3687,6 +3689,82 @@ def _should_prefilter_skip_jsonl_line(
     return False
 
 
+def apply_compaction(
+    pre_turns: Sequence[tuple[str, str]],
+    rescue_len: int,
+    seed_len: int,
+    seed: Sequence[tuple[str, str]],
+    *,
+    cap: int = COMPACTION_RESCUE_MAX_CHARS,
+    thin_threshold: int = COMPACTION_THIN_CHARS,
+) -> tuple[list[tuple[str, str]], int, int]:
+    """Deterministic event-level M-C compaction reducer shared by local and remote parsers.
+
+    When ``seed`` effective characters are >= ``thin_threshold`` (6,000), returns ``(norm_seed, 0, len(norm_seed))``.
+    Otherwise rescues up to ``cap`` (40,000) chars of trailing real dialogue from ``pre_turns``
+    (excluding prior compaction seed/summary slots to prevent summary nesting) and prepends it
+    ahead of ``norm_seed`` with bounded-tail-window deduplication against ``norm_seed``.
+    """
+    norm_seed: list[tuple[str, str]] = [
+        ("user" if r == "user" else "assistant", t)
+        for r, t in seed
+        if isinstance(t, str) and t.strip()
+    ]
+    seed_chars = sum(len(t) for _, t in norm_seed)
+    if seed_chars >= max(0, int(thin_threshold)):
+        return norm_seed, 0, len(norm_seed)
+
+    eff_cap = max(0, int(cap))
+    n_pre = len(pre_turns)
+    r_len = max(0, min(int(rescue_len), n_pre))
+    s_end = min(n_pre, r_len + max(0, int(seed_len)))
+    real_pool: list[tuple[str, str]] = [
+        ("user" if r == "user" else "assistant", t)
+        for r, t in (*pre_turns[:r_len], *pre_turns[s_end:])
+        if isinstance(t, str) and t.strip()
+    ]
+
+    if real_pool and norm_seed:
+        # Bounded tail-window 1:1 reverse deduplication so repeated short turns (e.g. "继续"
+        # earlier in the session and again right before compaction) are never falsely stripped.
+        seed_counts: dict[tuple[str, str], int] = {}
+        for item in norm_seed:
+            seed_counts[item] = seed_counts.get(item, 0) + 1
+        win_start = max(0, len(real_pool) - max(len(norm_seed) * 2, 12))
+        drop_indices: set[int] = set()
+        for idx in range(len(real_pool) - 1, win_start - 1, -1):
+            item = real_pool[idx]
+            rem_cnt = seed_counts.get(item, 0)
+            if rem_cnt > 0:
+                drop_indices.add(idx)
+                seed_counts[item] = rem_cnt - 1
+        if drop_indices:
+            real_pool = [t for i, t in enumerate(real_pool) if i not in drop_indices]
+
+    rescue_turns = (
+        slice_prior_turns_tail(
+            real_pool, max_chars=eff_cap, max_turns=COLD_START_PRIOR_MAX_TURNS
+        )
+        if (eff_cap > 0 and real_pool)
+        else []
+    )
+    return rescue_turns + norm_seed, len(rescue_turns), len(norm_seed)
+
+
+def _adjust_mc_counts_after_pop(
+    new_len: int, rescue_len: int, seed_len: int
+) -> tuple[int, int]:
+    """Maintain ``(mc_rescue_len, mc_seed_len)`` invariant when Codex stream transition pops the last turn."""
+    n = max(0, int(new_len))
+    r = max(0, int(rescue_len))
+    s = max(0, int(seed_len))
+    if n < r:
+        return n, 0
+    if n < r + s:
+        return r, max(0, n - r)
+    return r, s
+
+
 def _clean_jsonl_file(
     cli: str, jsonl_path: str, *, home: Path | None = None, wsl: bool = False
 ) -> tuple[list[tuple[str, str]], str, int]:
@@ -3695,9 +3773,9 @@ def _clean_jsonl_file(
     discovered_cwd = ""
     compaction_count = 0
 
+    mc_rescue_len = 0
+    mc_seed_len = 0
     codex_saw_item = False
-    codex_item_turns: list[tuple[str, str]] = []
-    codex_resp_turns: list[tuple[str, str]] = []
     claude_just_compacted = False
 
     if not jsonl_path:
@@ -3760,9 +3838,10 @@ def _clean_jsonl_file(
                 if cli == "agy":
                     cp_txt = _extract_agy_compaction_summary(obj)
                     if cp_txt is not None:
-                        turns.clear()
-                        if cp_txt:
-                            turns.append(("assistant", cp_txt))
+                        seed_agy = [("assistant", cp_txt)] if cp_txt else []
+                        turns, mc_rescue_len, mc_seed_len = apply_compaction(
+                            turns, mc_rescue_len, mc_seed_len, seed_agy
+                        )
                         compaction_count += 1
                         continue
                     turn_agy = _clean_agy_record(obj)
@@ -3772,22 +3851,30 @@ def _clean_jsonl_file(
                 elif cli == "claude":
                     if not _is_claude_sidechain_or_subagent(obj):
                         if obj.get("type") == "system" and obj.get("subtype") == "compact_boundary":
-                            turns.clear()
+                            if claude_just_compacted:
+                                turns, mc_rescue_len, mc_seed_len = apply_compaction(
+                                    turns, mc_rescue_len, mc_seed_len, []
+                                )
                             compaction_count += 1
                             claude_just_compacted = True
                             continue
                         if obj.get("type") == "user" and bool(obj.get("isCompactSummary")):
-                            turns.clear()
                             if not claude_just_compacted:
                                 compaction_count += 1
                             claude_just_compacted = False
                             sum_t = _extract_claude_message_text(obj.get("message"), role="user")
-                            if sum_t:
-                                turns.append(("assistant", sum_t))
+                            seed_cl = [("assistant", sum_t)] if sum_t else []
+                            turns, mc_rescue_len, mc_seed_len = apply_compaction(
+                                turns, mc_rescue_len, mc_seed_len, seed_cl
+                            )
                             continue
                     turn_cl = _clean_claude_record(obj)
                     if turn_cl is not None:
-                        claude_just_compacted = False
+                        if claude_just_compacted:
+                            turns, mc_rescue_len, mc_seed_len = apply_compaction(
+                                turns, mc_rescue_len, mc_seed_len, []
+                            )
+                            claude_just_compacted = False
                         turns.append(turn_cl)
 
                 elif cli == "codex":
@@ -3798,31 +3885,30 @@ def _clean_jsonl_file(
                             discovered_cwd = _normalize_cwd(pl["cwd"])
                     elif typ_cx == "compacted" and isinstance(pl, dict):
                         seed = _extract_codex_compacted_turns(pl)
+                        turns, mc_rescue_len, mc_seed_len = apply_compaction(
+                            turns, mc_rescue_len, mc_seed_len, seed
+                        )
                         codex_saw_item = False
-                        codex_item_turns.clear()
-                        codex_resp_turns = list(seed)
                         compaction_count += 1
                     elif typ_cx == "event_msg" and isinstance(pl, dict):
                         if pl.get("type") == "item_completed":
                             turn_cx = _extract_codex_item_completed(pl)
                             if turn_cx is not None:
                                 if not codex_saw_item:
-                                    hist = list(codex_resp_turns)
-                                    if hist and hist[-1] == turn_cx:
-                                        hist.pop()
-                                    codex_item_turns = hist
-                                    codex_resp_turns.clear()
+                                    if turns and turns[-1] == turn_cx:
+                                        turns.pop()
+                                        mc_rescue_len, mc_seed_len = _adjust_mc_counts_after_pop(
+                                            len(turns), mc_rescue_len, mc_seed_len
+                                        )
                                     codex_saw_item = True
-                                codex_item_turns.append(turn_cx)
+                                turns.append(turn_cx)
                     elif typ_cx == "response_item" and isinstance(pl, dict) and not codex_saw_item:
                         turn_ri = _extract_codex_response_item(pl)
                         if turn_ri is not None:
-                            codex_resp_turns.append(turn_ri)
+                            turns.append(turn_ri)
     except OSError:
         return [], "", 0
 
-    if cli == "codex":
-        turns = codex_item_turns if codex_saw_item else codex_resp_turns
     return turns, discovered_cwd, compaction_count
 
 

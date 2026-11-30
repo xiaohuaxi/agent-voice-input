@@ -3297,7 +3297,9 @@ class SessionCtxTests(unittest.TestCase):
                                     "# Resuming from a compaction\n\n"
                                     "You are continuing work on the task described above, and need to resume work efficiently using the progress summary below:\n\n"
                                     "# User Requests\n1. 先发版再做延迟优化\n\n"
-                                    "# Previous Session Summary:\n<summary>\n已完成 v0.6.0 发版，接下来做 thread/revert 异步化。\n</summary>\n\n"
+                                    "# Previous Session Summary:\n<summary>\n已完成 v0.6.0 发版，接下来做 thread/revert 异步化。\n"
+                                    + ("R" * 6000)
+                                    + "\n</summary>\n\n"
                                     "# Subagents (12 total)\n{\"noise\": \"SUBAGENT_JSON_NOISE\"}\n\n"
                                     "# Conversation Logs\n- transcript.jsonl"
                                 ),
@@ -3311,7 +3313,7 @@ class SessionCtxTests(unittest.TestCase):
             )
             write_session_registry_entry(rt, cli="agy", session_id=agy_cid, jsonl_path=str(agy_jsonl), cwd=str(root))
 
-            # 2. claude: system/compact_boundary + user/isCompactSummary drops pre-compaction turns
+            # 2. claude: system/compact_boundary + rich (>=6K) user/isCompactSummary drops pre-compaction turns
             cl_sid = "11223344-5555-4666-8777-888899990000"
             cl_dir = home / ".claude" / "projects" / encode_claude_project_dir(str(root))[0]
             cl_dir.mkdir(parents=True, exist_ok=True)
@@ -3322,7 +3324,7 @@ class SessionCtxTests(unittest.TestCase):
                         json.dumps({"isSidechain": False, "type": "user", "sessionId": cl_sid, "cwd": str(root), "message": {"role": "user", "content": "OLD_CLAUDE_TURN_1"}}),
                         json.dumps({"isSidechain": False, "type": "assistant", "sessionId": cl_sid, "message": {"role": "assistant", "content": [{"type": "text", "text": "OLD_CLAUDE_REPLY_1"}]}}),
                         json.dumps({"isSidechain": False, "type": "system", "subtype": "compact_boundary", "content": "Conversation compacted"}),
-                        json.dumps({"isSidechain": False, "type": "user", "isCompactSummary": True, "message": {"role": "user", "content": "Claude compact summary: keep refiner.py clean"}}),
+                        json.dumps({"isSidechain": False, "type": "user", "isCompactSummary": True, "message": {"role": "user", "content": "Claude compact summary: keep refiner.py clean " + ("C" * 6000)}}),
                         json.dumps({"isSidechain": False, "type": "user", "message": {"role": "user", "content": "NEW_CLAUDE_TURN"}}),
                     ]
                 )
@@ -3331,7 +3333,7 @@ class SessionCtxTests(unittest.TestCase):
             )
             write_session_registry_entry(rt, cli="claude", session_id=cl_sid, jsonl_path=str(cl_jsonl), cwd=str(root))
 
-            # 3. codex: type="compacted" drops pre-compaction turns and keeps retained_context.user_messages + post-compact turns
+            # 3. codex: type="compacted" with rich (>=6K) seed drops pre-compaction turns and keeps retained_context + post-compact turns
             cx_sid = "99887766-1111-4222-8333-444455550000"
             cx_dir = home / ".codex" / "sessions" / "2026" / "11" / "17"
             cx_dir.mkdir(parents=True)
@@ -3349,10 +3351,10 @@ class SessionCtxTests(unittest.TestCase):
                                     "message": "",
                                     "retained_context": {
                                         "user_messages": [
-                                            {"order": 10, "text": "RETAINED_CODEX_USER_MSG"},
+                                            {"order": 10, "text": "RETAINED_CODEX_USER_MSG " + ("U" * 3100)},
                                         ],
                                         "assistant_messages": [
-                                            {"order": 11, "text": "RETAINED_CODEX_ASSISTANT_MSG"},
+                                            {"order": 11, "text": "RETAINED_CODEX_ASSISTANT_MSG " + ("A" * 3100)},
                                         ],
                                     },
                                     "replacement_history": [
@@ -3387,14 +3389,14 @@ class SessionCtxTests(unittest.TestCase):
             self.assertIn("已完成 v0.6.0 发版", agy_joined)
             self.assertIn("NEW_AGY_TURN", agy_joined)
 
-            # Incremental second compaction on agy drops the previous compaction too!
+            # Incremental second rich (>=6K) compaction on agy drops the previous compaction too!
             with agy_jsonl.open("a", encoding="utf-8") as f:
                 f.write(
                     json.dumps(
                         {
                             "source": "SYSTEM",
                             "type": "CHECKPOINT",
-                            "content": "# Resuming from a compaction\nprogress summary below:\n\n<summary>第二次压缩摘要 SECOND_CP</summary>",
+                            "content": "# Resuming from a compaction\nprogress summary below:\n\n<summary>第二次压缩摘要 SECOND_CP " + ("S" * 6000) + "</summary>",
                         }
                     )
                     + "\n"
@@ -3429,13 +3431,13 @@ class SessionCtxTests(unittest.TestCase):
             self.assertLess(cx_joined.index("RETAINED_CODEX_USER_MSG"), cx_joined.index("RETAINED_CODEX_ASSISTANT_MSG"))
             self.assertIn("NEW_CODEX_REPLY", cx_joined)
 
-            # Second Codex compaction followed by legacy response_item-only turns still ingests cleanly
+            # Second rich (>=6K) Codex compaction followed by legacy response_item-only turns still ingests cleanly
             with cx_jsonl.open("a", encoding="utf-8") as f:
                 f.write(
                     json.dumps(
                         {
                             "type": "compacted",
-                            "payload": {"message": "LOCAL_COMPACT_SUMMARY", "replacement_history": []},
+                            "payload": {"message": "LOCAL_COMPACT_SUMMARY " + ("L" * 6000), "replacement_history": []},
                         }
                     )
                     + "\n"
@@ -3723,13 +3725,14 @@ class SessionCtxTests(unittest.TestCase):
             local_parsed_types.clear()
             with mock.patch.object(session_ctx_mod.json, "loads", side_effect=spy_local_loads):
                 tracker._ingest_jsonl_delta(local_state)
-            self.assertEqual(local_state.clean_turns, [("user", "POST_COMPACT_AFTER_PREFILTER")])
+            expected_after_mc = [*expected_turns, ("user", "POST_COMPACT_AFTER_PREFILTER")]
+            self.assertEqual(local_state.clean_turns, expected_after_mc)
             self.assertEqual(local_parsed_types, ["system", "user"])
 
             snap2 = tracker.sync_session(window_title=f"[claude:#{cl_sid[:8]}]")
             assert snap2 is not None
             self.assertGreater(snap2.generation, snap.generation)
-            self.assertEqual(list(snap2.clean_turns), [("user", "POST_COMPACT_AFTER_PREFILTER")])
+            self.assertEqual(list(snap2.clean_turns), expected_after_mc)
 
             # Remote probe end-to-end (run_probe) matches local incremental state after compaction
             probe_parsed_types.clear()
@@ -3738,7 +3741,7 @@ class SessionCtxTests(unittest.TestCase):
                     "claude", str(cl_jsonl), home=home
                 )
             self.assertEqual(probe_compactions2, 1)
-            self.assertEqual(probe_turns2, [("user", "POST_COMPACT_AFTER_PREFILTER")])
+            self.assertEqual(probe_turns2, expected_after_mc)
             self.assertEqual(
                 probe_parsed_types,
                 ["user", "attachment", "user", "assistant", "user", "system", "user"],
@@ -3750,7 +3753,7 @@ class SessionCtxTests(unittest.TestCase):
                 proc_root=root / "no_proc",
             )
             self.assertTrue(probe_resp["ok"])
-            self.assertEqual(probe_resp["turns"], [["user", "POST_COMPACT_AFTER_PREFILTER"]])
+            self.assertEqual(probe_resp["turns"], [[r, t] for r, t in expected_after_mc])
 
     def test_tech_ident_re_cjk_pascal_kebab_and_negative_guards(self) -> None:
         from agent_voice_input.session_ctx import extract_turn_hotwords

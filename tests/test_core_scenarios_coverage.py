@@ -1663,7 +1663,7 @@ class TestCrossLayerHighValueScenarios(unittest.TestCase):
             self.assertEqual(r_agy["compaction_count"], 1)
             self.assertEqual(
                 r_agy["turns"],
-                [["assistant", "AGY checkpoint summary"], ["user", "after checkpoint"]],
+                [["user", "old turn"], ["assistant", "AGY checkpoint summary"], ["user", "after checkpoint"]],
             )
 
             # 4. Direct storage & /proc fallback without registry + Codex thread_name disambiguation + flock

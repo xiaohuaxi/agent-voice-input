@@ -1000,7 +1000,9 @@ aliases = ["gpu01", "prod-linux"]
                             )
                             + "\n"
                         )
-                    full_turns = [("assistant", summary_txt)]
+                    full_turns, _, _ = _remote_probe.apply_compaction(
+                        full_turns, 0, 0, [("assistant", summary_txt)]
+                    )
                     prev_sealed = []
                     prev_evicted = 0
                 else:
