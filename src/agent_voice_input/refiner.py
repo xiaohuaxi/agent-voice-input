@@ -463,6 +463,7 @@ def build_refiner_context_chunks(
     tracker: SessionTracker | None = None,
     fallback_context: str = "",
     workspace_cwd: str = "",
+    unbound_prior_chunk: str = "",
 ) -> tuple[list[str], str]:
     max_chars = max(0, int(cfg.refiner.context_max_chars))
     include_git = bool(cfg.refiner.include_git_status)
@@ -470,9 +471,8 @@ def build_refiner_context_chunks(
     prior_chunk = ""
     raw_chunks: list[str] = []
     git_ctx = ""
-    if tracker is not None and (
-        session_key or workspace_cwd or getattr(tracker, "has_bound_session", False)
-    ):
+    has_bound_session = bool(getattr(tracker, "has_bound_session", False))
+    if tracker is not None and (session_key or workspace_cwd or has_bound_session):
         ctx_kw: dict[str, Any] = {"max_chars": max_chars, "include_git_status": include_git}
         if workspace_cwd:
             ctx_kw["workspace_cwd"] = workspace_cwd
@@ -483,6 +483,15 @@ def build_refiner_context_chunks(
             )
         else:
             raw_chunks, git_ctx = tracker.get_refiner_context(session_key, **ctx_kw)
+    if (
+        not prior_chunk
+        and not session_key
+        and not has_bound_session
+        and allow_prior
+        and max_chars > 0
+        and unbound_prior_chunk
+    ):
+        prior_chunk = unbound_prior_chunk
     if not prior_chunk and not raw_chunks and max_chars > 0 and fallback_context.strip():
         if not (tracker is not None and session_key and tracker.get_state(session_key) is not None):
             fb_trimmed = strip_lenticular_artifacts(fallback_context).strip()
@@ -530,6 +539,7 @@ def attach_single_hop_context(
     mode: str = "agent",
     workspace_cwd: str = "",
     vocabulary_hints: str = "",
+    unbound_prior_chunk: str = "",
 ) -> AsrContext:
     eff_mode = (mode or "agent").strip().lower() or "agent"
     vocab_blk = vocabulary_hints.strip()
@@ -551,6 +561,7 @@ def attach_single_hop_context(
         tracker=tracker,
         fallback_context=base_ctx.dialog_text,
         workspace_cwd=workspace_cwd,
+        unbound_prior_chunk=unbound_prior_chunk,
     )
     if vocab_blk:
         context_blocks = [vocab_blk, *context_blocks]
@@ -575,6 +586,7 @@ def build_refiner_request_blocks(
     mode: str = "agent",
     workspace_cwd: str = "",
     vocabulary_hints: str = "",
+    unbound_prior_chunk: str = "",
 ) -> tuple[list[str], str]:
     vocab_blk = vocabulary_hints.strip()
     if mode == "general":
@@ -586,6 +598,7 @@ def build_refiner_request_blocks(
         tracker=tracker,
         fallback_context=fallback_context,
         workspace_cwd=workspace_cwd,
+        unbound_prior_chunk=unbound_prior_chunk,
     )
     if vocab_blk:
         context_blocks = [vocab_blk, *context_blocks]
@@ -1152,6 +1165,7 @@ class BaseRefiner:
         mode: str = "agent",
         workspace_cwd: str = "",
         vocabulary_hints: str = "",
+        unbound_prior_chunk: str = "",
     ) -> RefinerResult:
         raise NotImplementedError
 
@@ -1264,6 +1278,7 @@ class NoopRefiner(BaseRefiner):
         mode: str = "agent",
         workspace_cwd: str = "",
         vocabulary_hints: str = "",
+        unbound_prior_chunk: str = "",
     ) -> RefinerResult:
         draft, single_hop = _unpack(asr_input)
         if single_hop and isinstance(asr_input, AsrResult):
@@ -1972,6 +1987,7 @@ class OpenAIResponsesRefiner(BaseRefiner):
         mode: str = "agent",
         workspace_cwd: str = "",
         vocabulary_hints: str = "",
+        unbound_prior_chunk: str = "",
     ) -> RefinerResult:
         model = self._select_request_model()
         if self.provider_name == "openai-compatible":
@@ -2006,6 +2022,7 @@ class OpenAIResponsesRefiner(BaseRefiner):
             mode=mode,
             workspace_cwd=workspace_cwd,
             vocabulary_hints=vocabulary_hints,
+            unbound_prior_chunk=unbound_prior_chunk,
         )
         ctx_chunks, ctx_chars = _measure_session_context_blocks(context_blocks)
         used_prior = any(b.startswith("<prior_session_reference") for b in context_blocks)
@@ -2839,6 +2856,7 @@ class GeminiRefiner(_HttpTransportRefiner):
         mode: str = "agent",
         workspace_cwd: str = "",
         vocabulary_hints: str = "",
+        unbound_prior_chunk: str = "",
     ) -> RefinerResult:
         model = self.cfg.refiner.effective_model("gemini")
         validate_effort_value(self.cfg.refiner.effort, "refiner.effort", allow_empty=True)
@@ -2871,6 +2889,7 @@ class GeminiRefiner(_HttpTransportRefiner):
             mode=mode,
             workspace_cwd=workspace_cwd,
             vocabulary_hints=vocabulary_hints,
+            unbound_prior_chunk=unbound_prior_chunk,
         )
         ctx_chunks, ctx_chars = _measure_session_context_blocks(context_blocks)
         used_prior = any(b.startswith("<prior_session_reference") for b in context_blocks)
@@ -2971,6 +2990,7 @@ class OpenAICompatibleRefiner(_HttpTransportRefiner):
         mode: str = "agent",
         workspace_cwd: str = "",
         vocabulary_hints: str = "",
+        unbound_prior_chunk: str = "",
     ) -> RefinerResult:
         model = self.cfg.refiner.effective_model(self.provider_name)
         if self.provider_name == "openai-compatible":
@@ -3015,6 +3035,7 @@ class OpenAICompatibleRefiner(_HttpTransportRefiner):
             mode=mode,
             workspace_cwd=workspace_cwd,
             vocabulary_hints=vocabulary_hints,
+            unbound_prior_chunk=unbound_prior_chunk,
         )
         ctx_chunks, ctx_chars = _measure_session_context_blocks(context_blocks)
         used_prior = any(b.startswith("<prior_session_reference") for b in context_blocks)
@@ -4509,6 +4530,7 @@ class AgyRefiner(BaseRefiner):
         mode: str = "agent",
         workspace_cwd: str = "",
         vocabulary_hints: str = "",
+        unbound_prior_chunk: str = "",
     ) -> RefinerResult:
         requested_model = self.cfg.refiner.effective_model("agy")
         validate_effort_value(self.cfg.refiner.effort, "refiner.effort", allow_empty=True)
@@ -4542,6 +4564,7 @@ class AgyRefiner(BaseRefiner):
             mode=eff_mode,
             workspace_cwd=workspace_cwd,
             vocabulary_hints=vocabulary_hints,
+            unbound_prior_chunk=unbound_prior_chunk,
         )
         ctx_chunks, ctx_chars = _measure_session_context_blocks(context_blocks)
         used_prior = any(b.startswith("<prior_session_reference") for b in context_blocks)

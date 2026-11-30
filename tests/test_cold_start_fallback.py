@@ -3120,5 +3120,720 @@ class TestCompactionMCUpgradeCommit2(unittest.TestCase):
                 os.close(agy_lock_fd)
 
 
+class TestCommit3PositiveEvidenceAndZeroTurnHandoff(unittest.TestCase):
+    """Commit 3: positive-evidence anti-misbind, tmux pane cwd priority, empty ACP key, and 0th->1st handoff."""
+
+    @staticmethod
+    def _write_fake_linux_proc(
+        proc_root: Path,
+        pid: int,
+        *,
+        comm: str,
+        cwd: str,
+        cmdline: list[str],
+        btime: int = 1_700_000_000,
+        start_offset_sec: int = 1000,
+        ppid: int = 1,
+        fds: dict[str, str] | None = None,
+    ) -> Path:
+        proc_root.mkdir(parents=True, exist_ok=True)
+        (proc_root / "stat").write_text(f"cpu 0 0 0 0\nbtime {btime}\n", encoding="utf-8")
+        pdir = proc_root / str(pid)
+        (pdir / "fd").mkdir(parents=True, exist_ok=True)
+        (pdir / "comm").write_text(comm + "\n", encoding="utf-8")
+        (pdir / "cmdline").write_bytes(b"\x00".join(s.encode("utf-8") for s in cmdline) + b"\x00")
+        clk = 100
+        try:
+            clk = int(os.sysconf("SC_CLK_TCK"))
+        except (AttributeError, OSError, ValueError):
+            clk = 100
+        start_ticks = int(start_offset_sec * clk)
+        # Fields after '(comm)': state(0), ppid(1), ..., starttime(19)
+        after = ["S", str(ppid)] + ["0"] * 17 + [str(start_ticks), "0"]
+        (pdir / "stat").write_text(f"{pid} ({comm}) " + " ".join(after) + "\n", encoding="utf-8")
+        os.symlink(cwd, pdir / "cwd")
+        for fd_name, target in (fds or {}).items():
+            os.symlink(target, pdir / "fd" / fd_name)
+        return pdir
+
+    def test_ps_etime_parsing_and_proc_start_time(self) -> None:
+        from agent_voice_input import session_ctx as sc
+
+        self.assertEqual(sc._parse_ps_etime_seconds("05:12"), 312.0)
+        self.assertEqual(sc._parse_ps_etime_seconds("01:02:03"), 3723.0)
+        self.assertEqual(sc._parse_ps_etime_seconds("2-03:04:05"), 2 * 86400 + 3 * 3600 + 245.0)
+        self.assertIsNone(sc._parse_ps_etime_seconds("not-etime"))
+
+        rows, starts = sc._parse_ps_table_with_start(
+            " 101 1 S+ ttys001 00:30 codex\n"
+            " 102 1 S+ ttys002 /usr/local/bin/claude\n",
+            now=2000.0,
+        )
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(rows[0][4], ["codex"])
+        self.assertAlmostEqual(starts[101], 1970.0)
+        # Legacy 5-column ps output without etime still parses cleanly
+        self.assertEqual(rows[1][4], ["/usr/local/bin/claude"])
+        self.assertNotIn(102, starts)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            repo = root / "repo"
+            repo.mkdir()
+            proc_root = root / "proc"
+            pdir = self._write_fake_linux_proc(
+                proc_root, 501, comm="claude", cwd=str(repo), cmdline=["claude"],
+                btime=1_700_000_000, start_offset_sec=500,
+            )
+            self.assertAlmostEqual(
+                rp_mod._read_proc_start_time(pdir, proc_root), 1_700_000_500.0, delta=0.5
+            )
+            # Missing btime gracefully returns 0.0
+            (proc_root / "stat").write_text("cpu 0 0 0 0\n", encoding="utf-8")
+            self.assertEqual(rp_mod._read_proc_start_time(pdir, proc_root), 0.0)
+
+    def test_codex_observed_fds_without_rollout_is_zero_turn_and_never_binds_stale(self) -> None:
+        from agent_voice_input import session_ctx as sc
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            home = root / "home"
+            repo = root / "repo"
+            home.mkdir()
+            repo.mkdir()
+            old_ts = 1_700_000_100.0
+            new_ts = 1_700_001_000.0
+            old_rollout = _write_codex_jsonl(
+                home, str(repo), "old-cx-sid", [("user", "old codex turn")], mtime=old_ts
+            )
+
+            # 1) lsof/fd observed for live Codex PID, NO rollout open -> MUST return None (0th turn)
+            with patch.object(
+                sc, "_query_pids_codex_rollout_paths_status", return_value=([], True)
+            ):
+                hit = sc._find_storage_session_for_cli(
+                    "codex",
+                    home=home,
+                    proc_root=None,
+                    eff_cwd=str(repo),
+                    window_title="codex",
+                    agent_pid=4242,
+                    proc_start_ts=new_ts,
+                )
+            self.assertIsNone(hit)
+
+            # 2) If fds cannot be observed, proc_start_ts - 2s still rejects stale rollout
+            with patch.object(
+                sc, "_query_pids_codex_rollout_paths_status", return_value=([], False)
+            ):
+                hit_stale = sc._find_storage_session_for_cli(
+                    "codex",
+                    home=home,
+                    proc_root=None,
+                    eff_cwd=str(repo),
+                    window_title="codex",
+                    agent_pid=4242,
+                    proc_start_ts=new_ts,
+                )
+            self.assertIsNone(hit_stale)
+
+            # Fresh rollout within [proc_start - 2s, ...) IS accepted when fds unavailable
+            fresh_rollout = _write_codex_jsonl(
+                home, str(repo), "fresh-cx-sid", [("user", "new codex turn")], mtime=new_ts - 1.5
+            )
+            with patch.object(
+                sc, "_query_pids_codex_rollout_paths_status", return_value=([], False)
+            ):
+                hit_fresh = sc._find_storage_session_for_cli(
+                    "codex",
+                    home=home,
+                    proc_root=None,
+                    eff_cwd=str(repo),
+                    window_title="codex",
+                    agent_pid=4242,
+                    proc_start_ts=new_ts,
+                )
+            self.assertIsNotNone(hit_fresh)
+            assert hit_fresh is not None
+            self.assertEqual(hit_fresh.session_id, "fresh-cx-sid")
+
+            # 3) _darwin_is_unhooked_session_live rejects stale Codex when lsof observed without rollout
+            tr = SessionTracker(home_dir=home, proc_root=None, env={"HOME": str(home)})
+            try:
+                old_cand = SessionMatch(
+                    cli="codex",
+                    session_id="old-cx-sid",
+                    jsonl_path=str(old_rollout),
+                    cwd=str(repo),
+                    jsonl_mtime=old_ts,
+                )
+                fake_tty_res = (
+                    {4242},
+                    [(4242, "codex")],
+                    False,
+                    {4242: new_ts},
+                    {4242: ["codex"]},
+                    [(4242, 1, "codex", new_ts, ["codex"])],
+                )
+                with (
+                    patch.object(sc, "_list_tty_processes_detailed", return_value=fake_tty_res),
+                    patch.object(sc, "_query_pids_codex_rollout_paths_status", return_value=([], True)),
+                ):
+                    self.assertFalse(
+                        tr._darwin_is_unhooked_session_live(
+                            old_cand, sc.TmuxServerSnapshot(), norm_tty="/dev/ttys005"
+                        )
+                    )
+                # When rollout IS open, it returns True
+                with (
+                    patch.object(sc, "_list_tty_processes_detailed", return_value=fake_tty_res),
+                    patch.object(
+                        sc,
+                        "_query_pids_codex_rollout_paths_status",
+                        return_value=([os.path.realpath(fresh_rollout)], True),
+                    ),
+                ):
+                    fresh_cand = SessionMatch(
+                        cli="codex",
+                        session_id="fresh-cx-sid",
+                        jsonl_path=str(fresh_rollout),
+                        cwd=str(repo),
+                        jsonl_mtime=new_ts,
+                    )
+                    self.assertTrue(
+                        tr._darwin_is_unhooked_session_live(
+                            fresh_cand, sc.TmuxServerSnapshot(), norm_tty="/dev/ttys005"
+                        )
+                    )
+            finally:
+                tr.close()
+
+    def test_unhooked_claude_and_remote_positive_evidence_never_bind_stale(self) -> None:
+        from agent_voice_input import session_ctx as sc
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            home = root / "home"
+            repo = root / "repo"
+            proc_root = root / "proc"
+            home.mkdir()
+            repo.mkdir()
+
+            btime = 1_700_000_000
+            proc_start_ts = float(btime + 1000)
+            old_sid = "11111111-1111-4111-8111-111111111111"
+            new_sid = "22222222-2222-4222-8222-222222222222"
+            old_jf = _write_claude_jsonl(
+                home, str(repo), old_sid, [("user", "old claude")], mtime=proc_start_ts - 60.0
+            )
+
+            # 1) Local Linux /proc: unhooked live Claude started AFTER old_jf -> MUST NOT bind old_jf
+            self._write_fake_linux_proc(
+                proc_root, 701, comm="claude", cwd=str(repo), cmdline=["claude"],
+                btime=btime, start_offset_sec=1000,
+            )
+            cands_before = sc.scan_proc_root_sessions(home, proc_root)
+            self.assertEqual(cands_before, [])
+
+            # Remote probe with same live Claude + stale file -> returns workspace (remote_cwd_only), NEVER old_sid
+            rem_stale = rp_mod.run_probe(
+                {"v": 2, "cwd_hint": str(repo), "include_git": False, "cold_start_fallback": "off"},
+                env={"HOME": str(home), "AVI_DISABLE_TMUX_PROBE": "1"},
+                home_dir=home,
+                proc_root=proc_root,
+            )
+            self.assertTrue(rem_stale["ok"])
+            self.assertEqual(rem_stale["cli"], "workspace")
+            self.assertEqual(rem_stale["matched_by"], "remote_cwd_only")
+
+            # 2) Explicit --resume <old_sid> IS positive evidence and binds old_sid
+            self._write_fake_linux_proc(
+                proc_root, 702, comm="claude", cwd=str(repo),
+                cmdline=["claude", "--resume", old_sid],
+                btime=btime, start_offset_sec=1000,
+            )
+            cands_resumed = sc.scan_proc_root_sessions(home, proc_root, allowed_pids={702})
+            self.assertEqual([c.session_id for c in cands_resumed], [old_sid])
+
+            # 3) Local _scan_nonproc_fallback_sessions & _darwin_is_unhooked_session_live honor proc_start_ts - 2s
+            fb_filtered = sc._scan_nonproc_fallback_sessions(
+                home, (), window_cwd=str(repo), check_pid_alive=False,
+                min_mtime_by_cli={"claude": proc_start_ts},
+            )
+            self.assertEqual(fb_filtered, [])
+
+            tr = SessionTracker(home_dir=home, proc_root=None, env={"HOME": str(home)})
+            try:
+                old_cl_cand = SessionMatch(
+                    cli="claude", session_id=old_sid, jsonl_path=str(old_jf),
+                    cwd=str(repo), jsonl_mtime=proc_start_ts - 60.0,
+                )
+                tr._tls.darwin_ps_starts = {801: proc_start_ts}
+                with patch.object(
+                    sc, "_query_pids_open_files_and_cwds", return_value=({}, {801: str(repo)})
+                ):
+                    self.assertFalse(
+                        tr._darwin_is_unhooked_session_live(
+                            old_cl_cand,
+                            sc.TmuxServerSnapshot(),
+                            rows=[(801, 1, "S+", "/dev/ttys009", ["claude"])],
+                        )
+                    )
+            finally:
+                tr.close()
+
+            # 4) Once new_jf is written at >= proc_start_ts - 2s, both local & remote bind new_sid!
+            _write_claude_jsonl(
+                home, str(repo), new_sid, [("user", "brand new claude")], mtime=proc_start_ts - 1.0
+            )
+            cands_after = sc.scan_proc_root_sessions(home, proc_root, allowed_pids={701})
+            self.assertEqual([c.session_id for c in cands_after], [new_sid])
+
+            rem_fresh = rp_mod.run_probe(
+                {"v": 2, "cwd_hint": str(repo), "include_git": False, "cold_start_fallback": "off"},
+                env={"HOME": str(home), "AVI_DISABLE_TMUX_PROBE": "1"},
+                home_dir=home,
+                proc_root=proc_root,
+            )
+            self.assertTrue(rem_fresh["ok"])
+            self.assertEqual(rem_fresh["cli"], "claude")
+            self.assertEqual(rem_fresh["session_id"], new_sid)
+
+    def test_tmux_pane_current_path_overrides_stale_ghostty_window_cwd(self) -> None:
+        from agent_voice_input import daemon_pipeline as dp
+        from agent_voice_input import session_ctx as sc
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            home = root / "home"
+            repo_old = root / "repo_old"
+            repo_live = root / "repo_live"
+            proc_root = root / "proc"
+            home.mkdir()
+            repo_old.mkdir()
+            repo_live.mkdir()
+            (repo_live / "live_service_router.py").write_text("x = 1\n", encoding="utf-8")
+            self._write_fake_linux_proc(
+                proc_root, 3001, comm="zsh", cwd=str(repo_live), cmdline=["-zsh"],
+                btime=1_700_000_000, start_offset_sec=500,
+            )
+
+            tmux_snap = sc.TmuxServerSnapshot(
+                clients=(
+                    sc.TmuxClientInfo(
+                        session_id="$0",
+                        window_id="@0",
+                        pane_id="%5",
+                        activity=2000.0,
+                        client_tty="/dev/ttys012",
+                        client_pid=3000,
+                        focused=True,
+                        socket_path="/tmp/avi_test.sock",
+                    ),
+                ),
+                panes=(
+                    sc.TmuxPaneInfo(
+                        pane_id="%5",
+                        session_id="$0",
+                        window_id="@0",
+                        window_active=True,
+                        pane_active=True,
+                        pane_pid=3001,
+                        pane_tty="/dev/ttys013",
+                        pane_title="zsh",
+                        current_path=str(repo_live),
+                        socket_path="/tmp/avi_test.sock",
+                    ),
+                ),
+            )
+            tr = SessionTracker(
+                home_dir=home,
+                proc_root=proc_root,
+                env={"HOME": str(home)},
+                tmux_probe_fn=lambda: tmux_snap,
+            )
+            try:
+                win = ForegroundWindow(
+                    hwnd=10,
+                    process="ghostty",
+                    bundle_id="com.mitchellh.ghostty",
+                    title="tmux",
+                    tty="/dev/ttys012",
+                    cwd=str(repo_old),  # Stale outer Ghostty CWD!
+                    tmux_socket="/tmp/avi_test.sock",
+                    tmux_pane="%5",
+                )
+                st = dp._Stage1State(t_total0=time.monotonic(), win=win)
+                dp._resolve_stage1_context(
+                    st,
+                    cfg=Config(),
+                    env={"HOME": str(home)},
+                    tracker=tr,
+                    platform=None,
+                    origin_window=win,
+                    window_title_override=None,
+                    audio_source="live",
+                    explicit_mode="auto",
+                    cancel_check=None,
+                )
+                self.assertIsNone(st.snap)
+                self.assertEqual(
+                    os.path.realpath(st.workspace_cwd), os.path.realpath(str(repo_live))
+                )
+                # Plain shell inside tmux pane MUST NOT open 0th-turn Layer 2
+                self.assertEqual(st.unbound_prior_chunk, "")
+            finally:
+                tr.close()
+
+    def test_remote_workspace_pseudo_session_passes_empty_acp_session_key(self) -> None:
+        from agent_voice_input import daemon_pipeline as dp
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            home = root / "home"
+            home.mkdir()
+            hcfg = RemoteHostConfig(name="devbox", ssh_target="devbox")
+            tr = SessionTracker(
+                home_dir=home,
+                proc_root=None,
+                env={"HOME": str(home)},
+                remote_cfg=RemoteConfig(hosts=(hcfg,)),
+            )
+            try:
+                ws_st = tr._apply_remote_probe_response(
+                    hcfg,
+                    {
+                        "ok": True,
+                        "cli": "workspace",
+                        "session_id": "cwd-aabbccddeeff",
+                        "cwd": "/srv/work/repo",
+                        "matched_by": "remote_cwd_only",
+                        "turns": [],
+                        "git_status": " M src/gateway.py",
+                        "git_hotwords": ["src/gateway.py"],
+                        "repo_files": [],
+                        "shallow_files": [],
+                        "files_included": True,
+                        "etag": "e1",
+                    },
+                )
+                from agent_voice_input.session_ctx import SessionSnapshot
+
+                ws_snap = SessionSnapshot(
+                    match=SessionMatch(
+                        cli=ws_st.cli,
+                        session_id=ws_st.session_id,
+                        jsonl_path="",
+                        cwd=ws_st.cwd,
+                        matched_by="remote_cwd_only",
+                        origin="remote",
+                        host_name=hcfg.name,
+                    ),
+                    clean_turns=(),
+                    generation=ws_st.generation,
+                    git_status=ws_st.remote_git_status,
+                    hotwords=tuple(ws_st.remote_git_hotwords),
+                    byte_offset=0,
+                )
+
+                seen_prep_keys: list[str] = []
+                seen_refine_keys: list[str] = []
+                seen_git_ctxs: list[str] = []
+
+                class _CaptureRefiner(BaseRefiner):
+                    provider_name = "agy"
+
+                    def prepare_session(self, session_key: str = "") -> None:
+                        seen_prep_keys.append(session_key)
+
+                    def refine(
+                        self,
+                        asr_input,
+                        *,
+                        session_key: str = "",
+                        tracker=None,
+                        fallback_context: str = "",
+                        is_cancelled=None,
+                        cancel_token=None,
+                        mode: str = "agent",
+                        workspace_cwd: str = "",
+                        vocabulary_hints: str = "",
+                        unbound_prior_chunk: str = "",
+                    ) -> RefinerResult:
+                        seen_refine_keys.append(session_key)
+                        _, git_ctx = build_refiner_context_chunks(
+                            Config(),
+                            session_key=session_key,
+                            tracker=tracker,
+                            workspace_cwd=workspace_cwd,
+                        )
+                        seen_git_ctxs.append(git_ctx)
+                        return RefinerResult("update gateway.py", "agy", "m", 1)
+
+                win = ForegroundWindow(process="Terminal", title="dev@devbox: /srv/work/repo")
+                with patch.object(tr, "sync_session", return_value=ws_snap):
+                    res = run_pipeline_once(
+                        _make_voiced_wav(),
+                        cfg=Config(refiner=RefinerConfig(provider="agy")),
+                        env={"HOME": str(home)},
+                        tracker=tr,
+                        asr_provider=_CaptureAsr(text="update gateway"),
+                        refiner=_CaptureRefiner(),
+                        origin_window=win,
+                        dry_run=True,
+                    )
+                self.assertTrue(res.ok)
+                self.assertEqual(seen_prep_keys, [""])
+                self.assertEqual(seen_refine_keys, [""])
+                # Even with empty ACP session_key, remote workspace git_status is still delivered!
+                self.assertTrue(any("src/gateway.py" in g for g in seen_git_ctxs))
+            finally:
+                tr.close()
+
+    def test_zero_turn_local_cli_layer2_gating_and_byte_identical_handoff_to_turn1(self) -> None:
+        from agent_voice_input import daemon_pipeline as dp
+        from agent_voice_input import session_ctx as sc
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            home = root / "home"
+            repo = root / "repo"
+            proc_root = root / "proc"
+            home.mkdir()
+            repo.mkdir()
+
+            btime = 1_700_000_000
+            proc_start_ts = float(btime + 2000)
+
+            # Historical prior session in same repo (old mtime < proc_start - 2s)
+            prior_sid = "aaaa0000-1111-4222-8333-444444444444"
+            _write_claude_jsonl(
+                home,
+                str(repo),
+                prior_sid,
+                _make_rich_turns("ZeroTurnPriorKernel", pairs=3, pad_chars=500),
+                mtime=proc_start_ts - 600.0,
+            )
+
+            # Live tmux pane running a brand-new interactive Claude process (no transcript yet)
+            self._write_fake_linux_proc(
+                proc_root, 4001, comm="zsh", cwd=str(repo), cmdline=["-zsh"],
+                btime=btime, start_offset_sec=1900, ppid=1,
+            )
+            self._write_fake_linux_proc(
+                proc_root, 4002, comm="claude", cwd=str(repo), cmdline=["claude"],
+                btime=btime, start_offset_sec=2000, ppid=4001,
+            )
+
+            tmux_snap = sc.TmuxServerSnapshot(
+                clients=(
+                    sc.TmuxClientInfo(
+                        session_id="$0",
+                        window_id="@0",
+                        pane_id="%9",
+                        activity=2100.0,
+                        client_tty="/dev/ttys020",
+                        client_pid=4000,
+                        focused=True,
+                        socket_path="/tmp/avi_zt.sock",
+                    ),
+                ),
+                panes=(
+                    sc.TmuxPaneInfo(
+                        pane_id="%9",
+                        session_id="$0",
+                        window_id="@0",
+                        window_active=True,
+                        pane_active=True,
+                        pane_pid=4001,
+                        pane_tty="/dev/ttys021",
+                        pane_title="claude",
+                        current_path=str(repo),
+                        socket_path="/tmp/avi_zt.sock",
+                    ),
+                ),
+            )
+            tr = SessionTracker(
+                home_dir=home,
+                proc_root=proc_root,
+                env={"HOME": str(home)},
+                tmux_probe_fn=lambda: tmux_snap,
+                cold_start_fallback="auto",
+            )
+            try:
+                cfg = Config(refiner=RefinerConfig(provider="agy", cold_start_fallback="auto"))
+                win = ForegroundWindow(
+                    hwnd=20,
+                    process="ghostty",
+                    bundle_id="com.mitchellh.ghostty",
+                    title="tmux",
+                    tty="/dev/ttys020",
+                    cwd=str(repo),
+                    tmux_socket="/tmp/avi_zt.sock",
+                    tmux_pane="%9",
+                )
+
+                # 0a) probe_route MUST NOT record pending prior into live tracker handoff cache
+                st_probe = dp._Stage1State(t_total0=time.monotonic(), win=win)
+                dp._resolve_stage1_context(
+                    st_probe,
+                    cfg=cfg,
+                    env={"HOME": str(home)},
+                    tracker=tr,
+                    platform=None,
+                    origin_window=win,
+                    window_title_override=None,
+                    audio_source="probe_route",
+                    explicit_mode="auto",
+                    cancel_check=None,
+                )
+                self.assertTrue(st_probe.unbound_prior_chunk)
+                self.assertEqual(len(tr._pending_priors), 0)
+
+                # 0b) Real 0th utterance: snap=None, session_key="", gets frozen Layer 2 prior block!
+                seen_calls: list[tuple[str, list[str]]] = []
+
+                class _BlockCapturingRefiner(BaseRefiner):
+                    provider_name = "agy"
+
+                    def refine(
+                        self,
+                        asr_input,
+                        *,
+                        session_key: str = "",
+                        tracker=None,
+                        fallback_context: str = "",
+                        is_cancelled=None,
+                        cancel_token=None,
+                        mode: str = "agent",
+                        workspace_cwd: str = "",
+                        vocabulary_hints: str = "",
+                        unbound_prior_chunk: str = "",
+                    ) -> RefinerResult:
+                        blocks, _ = build_refiner_request_blocks(
+                            cfg,
+                            "hello agent",
+                            session_key=session_key,
+                            tracker=tracker,
+                            fallback_context=fallback_context,
+                            mode=mode,
+                            workspace_cwd=workspace_cwd,
+                            vocabulary_hints=vocabulary_hints,
+                            unbound_prior_chunk=unbound_prior_chunk,
+                        )
+                        seen_calls.append((session_key, blocks))
+                        used_p = any(b.startswith("<prior_session_reference") for b in blocks)
+                        return RefinerResult("hello agent", "agy", "m", 1, used_prior_session=used_p)
+
+                res0 = run_pipeline_once(
+                    _make_voiced_wav(),
+                    cfg=cfg,
+                    env={"HOME": str(home)},
+                    tracker=tr,
+                    asr_provider=_CaptureAsr(text="hello agent"),
+                    refiner=_BlockCapturingRefiner(),
+                    origin_window=win,
+                    dry_run=True,
+                )
+                self.assertTrue(res0.ok)
+                self.assertIsNone(res0.session)
+                self.assertEqual(res0.ctx_fallback, "prior_session")
+                self.assertEqual(len(seen_calls), 1)
+                key0, blocks0 = seen_calls[0]
+                self.assertEqual(key0, "")  # NEVER fabricate shared ACP key on 0th utterance!
+                prior_blk_0 = next(
+                    (b for b in blocks0 if b.startswith("<prior_session_reference")), ""
+                )
+                self.assertIn("ZeroTurnPriorKernel", prior_blk_0)
+                self.assertEqual(len(tr._pending_priors), 1)
+
+                # 1) Now 1st utterance arrives: Claude writes its new transcript (new_sid != prior_sid).
+                #    Even if another even-newer historical file appears, utterance #1 adopts the exact
+                #    frozen pending prior block from utterance #0 (byte-identical HTTP prefix cache)!
+                new_sid = "bbbb0000-1111-4222-8333-555555555555"
+                _write_claude_jsonl(
+                    home,
+                    str(repo),
+                    new_sid,
+                    [("user", "first real prompt"), ("assistant", "first real reply")],
+                    mtime=proc_start_ts + 5.0,
+                )
+                # Write another rival prior to prove pending handoff was adopted instead of re-selecting
+                _write_claude_jsonl(
+                    home,
+                    str(repo),
+                    "cccc0000-1111-4222-8333-666666666666",
+                    _make_rich_turns("RivalLaterPrior", pairs=4, pad_chars=800),
+                    mtime=proc_start_ts - 10.0,
+                )
+                tr._prior_cache.clear()
+
+                res1 = run_pipeline_once(
+                    _make_voiced_wav(),
+                    cfg=cfg,
+                    env={"HOME": str(home)},
+                    tracker=tr,
+                    asr_provider=_CaptureAsr(text="hello agent"),
+                    refiner=_BlockCapturingRefiner(),
+                    origin_window=win,
+                    dry_run=True,
+                )
+                self.assertTrue(res1.ok)
+                self.assertIsNotNone(res1.session)
+                assert res1.session is not None
+                self.assertEqual(res1.session.match.session_id, new_sid)
+                key1, blocks1 = seen_calls[1]
+                self.assertEqual(key1, f"claude:{new_sid}")
+                prior_blk_1 = next(
+                    (b for b in blocks1 if b.startswith("<prior_session_reference")), ""
+                )
+                self.assertEqual(prior_blk_0, prior_blk_1)
+                self.assertEqual(len(tr._pending_priors), 0)
+
+                # 2) Pending prior whose source_sid == state_sid MUST NOT be self-adopted
+                canon = tr._canonical_prior_cwd(str(repo), is_remote=False)
+                tr._pending_priors[canon] = sc._PendingPriorEntry(
+                    ts=time.monotonic(),
+                    source_sid=prior_sid,
+                    prior_chunk="self-prior-should-not-adopt",
+                    prior_hotwords=(),
+                    body_cap=rp_mod.prior_chunk_body_budget(tr.context_max_chars),
+                    cli="claude",
+                )
+                resumed_match = SessionMatch(
+                    cli="claude",
+                    session_id=prior_sid,
+                    jsonl_path=str(
+                        home / ".claude" / "projects" / rp_mod.encode_claude_project_dir(str(repo))[0] / f"{prior_sid}.jsonl"
+                    ),
+                    cwd=str(repo),
+                )
+                # Make resumed session short (<4 turns) so it enters prior check path
+                _write_claude_jsonl(
+                    home, str(repo), prior_sid, [("user", "short resumed")], mtime=proc_start_ts + 20.0
+                )
+                tr.sync_session(resumed_match, include_git_info=False)
+                st_resumed = tr.get_state(resumed_match.session_key)
+                assert st_resumed is not None
+                self.assertNotEqual(st_resumed.cold_start_prior_chunk, "self-prior-should-not-adopt")
+
+                # 3) Plain shell & ambiguous multi-CLI terminals MUST NOT get 0th-turn Layer 2
+                self.assertEqual(
+                    tr.resolve_zero_turn_prior(str(repo), route_evidence=sc.RouteEvidence()),
+                    ("", ()),
+                )
+                self.assertEqual(
+                    tr.resolve_zero_turn_prior(
+                        str(repo),
+                        route_evidence=sc.RouteEvidence(
+                            zero_turn_cli="claude", zero_turn_ambiguous=True
+                        ),
+                    ),
+                    ("", ()),
+                )
+            finally:
+                tr.close()
+
+
 if __name__ == "__main__":
     unittest.main()

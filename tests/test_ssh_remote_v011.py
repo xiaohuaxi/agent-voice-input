@@ -858,11 +858,21 @@ aliases = ["gpu01", "prod-linux"]
             self.assertTrue(r_t1_sec["ok"])
             self.assertEqual((r_t1_sec["cli"], r_t1_sec["session_id"]), ("agy", agy_cid))
 
-            # 2. Tier 2 same-cwd multiple sessions -> picks latest `mtime` in `svc-alpha` (`cl_new_a` / `agy_cid`), NEVER `svc-beta`!
-            # Remove live `agy` proc so Tier 2 storage disambiguation on `svc-alpha` is exercised directly
+            # 2. Positive-evidence guard: without any live CLI proc in `svc-alpha` or `arch-folder`,
+            #    Tier 2a MUST NOT bind historical transcripts (returns workspace `remote_cwd_only`).
             for f in (rproc / "901" / "fd").iterdir():
                 f.unlink()
             (rproc / "901" / "comm").unlink()
+            r_no_proc_ws = _exec_probe_subproc(
+                {"v": 1, "title": "claude", "cwd_hint": "~/repos/svc-alpha"}
+            )
+            self.assertTrue(r_no_proc_ws["ok"])
+            self.assertEqual(r_no_proc_ws["cli"], "workspace")
+            self.assertEqual(r_no_proc_ws["matched_by"], "remote_cwd_only")
+
+            # With a live `claude` process in `svc-alpha`, Tier 2a picks latest `mtime` in `svc-alpha`
+            # (`cl_new_a`), NEVER `svc-beta` (`cl_newer_b`)!
+            _write_fake_proc(rproc, 902, comm="claude", cwd=str(proj_a), cmdline=["claude"])
             r_t2_same_cwd = _exec_probe_subproc(
                 {"v": 1, "title": "claude", "cwd_hint": "~/repos/svc-alpha"}
             )
@@ -871,6 +881,7 @@ aliases = ["gpu01", "prod-linux"]
             self.assertNotEqual(r_t2_same_cwd["session_id"], cl_newer_b)
 
             # 3. Non-Git shallow file extraction (`arch-folder`) + CLI `remote-ctx --raw-json`
+            #    (no live CLI proc -> workspace fallback still extracts non-Git shallow_files)
             p_cli = subprocess.run(
                 [sys.executable, "-m", "agent_voice_input.cli", "remote-ctx", "--raw-json"],
                 input=json.dumps({"v": 1, "cwd_hint": "~/notes/arch-folder"}).encode("utf-8"),
@@ -882,7 +893,8 @@ aliases = ["gpu01", "prod-linux"]
             )
             r_nongit = json.loads(p_cli.stdout.decode("utf-8"))
             self.assertTrue(r_nongit["ok"])
-            self.assertEqual(r_nongit["session_id"], cx_sid)
+            self.assertEqual(r_nongit["cli"], "workspace")
+            self.assertEqual(r_nongit["matched_by"], "remote_cwd_only")
             self.assertIn("protocol_v2.py", r_nongit["shallow_files"])
             self.assertIn("design_notes.md", r_nongit["shallow_files"])
             self.assertNotIn(".secret_env", r_nongit["shallow_files"])
@@ -1662,8 +1674,10 @@ sys.exit(p.returncode)
                 context_max_chars=100_000,
             )
             try:
-                # Cache session A first via its explicit cwd
-                snap_a = tr_sw.sync_session(window_title="dev@devbox: ~/repos/svc-alpha")
+                # Cache session A first via its explicit title token + cwd
+                snap_a = tr_sw.sync_session(
+                    window_title=f"dev@devbox: ~/repos/svc-alpha [#{sid_a[:8]}]"
+                )
                 assert snap_a is not None
                 self.assertEqual(snap_a.match.session_id, sid_a)
 

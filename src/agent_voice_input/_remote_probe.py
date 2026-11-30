@@ -83,6 +83,7 @@ PRIOR_SESSION_PREFIX = (
 )
 PRIOR_SESSION_SUFFIX = "\n</prior_session_reference>"
 PRIOR_SESSION_WRAPPER_OVERHEAD_CHARS = len(PRIOR_SESSION_PREFIX) + len(PRIOR_SESSION_SUFFIX)
+PROC_START_TOLERANCE_SEC = 2.0
 
 SESSION_REF_HEADER_BODY = (
     "[READ-ONLY BACKGROUND LOG — Transcript between the speaker and a separate downstream CLI agent. "
@@ -1124,6 +1125,47 @@ def _read_proc_ppid(proc_pid_dir: Path) -> int:
     return 0
 
 
+def _read_proc_btime(proc_root: Path) -> float:
+    try:
+        with open(proc_root / "stat", "r", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                if line.startswith("btime "):
+                    parts = line.split()
+                    if len(parts) >= 2:
+                        val = float(parts[1])
+                        return val if val > 0.0 else 0.0
+    except (OSError, ValueError):
+        pass
+    return 0.0
+
+
+def _read_proc_start_time(proc_pid_dir: Path, proc_root: Path) -> float:
+    """Return process start epoch seconds from Linux ``/proc/<pid>/stat`` + ``/proc/stat``, or ``0.0``."""
+    btime = _read_proc_btime(proc_root)
+    if btime <= 0.0:
+        return 0.0
+    try:
+        stat_txt = (proc_pid_dir / "stat").read_text(encoding="utf-8", errors="replace")
+        rpar = stat_txt.rfind(")")
+        if rpar == -1:
+            return 0.0
+        fields = stat_txt[rpar + 2 :].split()
+        if len(fields) <= 19:
+            return 0.0
+        start_ticks = int(fields[19])
+        if start_ticks < 0:
+            return 0.0
+    except (OSError, ValueError):
+        return 0.0
+    try:
+        clk_tck = int(os.sysconf("SC_CLK_TCK"))
+        if clk_tck <= 0:
+            clk_tck = 100
+    except (AttributeError, OSError, ValueError):
+        clk_tck = 100
+    return btime + (float(start_ticks) / float(clk_tck))
+
+
 def _read_codex_root_meta(
     jsonl_path: str | Path,
     *,
@@ -1626,6 +1668,7 @@ def _scan_proc_candidates(
 
         elif cli_k == "claude" and proc_cwd:
             pinned = _extract_claude_cmdline_sid(pdir)
+            proc_start = _read_proc_start_time(pdir, proc_root)
             best_p: dict[str, Any] | None = None
             best_u: dict[str, Any] | None = None
             for enc in _encode_claude_dirs(proc_cwd):
@@ -1653,8 +1696,9 @@ def _scan_proc_candidates(
                     if pinned and sid == pinned:
                         if best_p is None or jm > best_p["jsonl_mtime"]:
                             best_p = cand
-                    if best_u is None or jm > best_u["jsonl_mtime"]:
-                        best_u = cand
+                    if proc_start <= 0.0 or jm >= proc_start - PROC_START_TOLERANCE_SEC:
+                        if best_u is None or jm > best_u["jsonl_mtime"]:
+                            best_u = cand
             chosen = best_p or best_u
             if chosen is not None:
                 key = f"claude:{chosen['session_id']}"
@@ -3387,16 +3431,14 @@ def _resolve_remote_session(
                     if err_p:
                         return None, err_p
 
-    # Tier 2a: Explicit safe remote cwd_hint -> live /proc in cwd -> storage in cwd -> workspace-only
+    # Tier 2a: Explicit safe remote cwd_hint -> live /proc positive evidence in cwd -> workspace-only
+    # Deliberate positive-evidence guard: never fall back to historical disk storage without a live
+    # matching CLI process (prevents new zero-turn CLIs or plain shells from binding stale sessions).
     if target_cwd:
         proc_cands = _scan_proc_candidates(home, proc_root, codex_names=codex_names)
         best_proc = _pick_best_for_same_cwd(proc_cands, target_cwd, title, home)
         if best_proc is not None:
             return best_proc, ""
-        stor_cands = _scan_storage_for_cwd(target_cwd, home, codex_names)
-        best_stor = _pick_best_for_same_cwd(stor_cands, target_cwd, title, home)
-        if best_stor is not None:
-            return best_stor, ""
         try:
             real_tcwd = _normalize_cwd(os.path.realpath(target_cwd))
         except OSError:

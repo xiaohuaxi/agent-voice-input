@@ -40,6 +40,7 @@ from ._remote_probe import (
     MAX_LINE_BYTES,
     PRIOR_SESSION_WRAPPER_OVERHEAD_CHARS,
     PROBE_PROTOCOL_VERSION,
+    PROC_START_TOLERANCE_SEC,
     SESSION_REF_WRAPPER_OVERHEAD_CHARS,
     _AGY_WS_CWD_RE,
     _BROAD_SYSTEM_DIRS_LOW,
@@ -65,6 +66,7 @@ from ._remote_probe import (
     _extract_agy_cwd,
     _extract_claude_cmdline_sid,
     _extract_claude_message_text,
+    _extract_claude_sid_from_argv,
     _extract_codex_compacted_turns,
     _extract_codex_item_completed,
     _extract_codex_response_item,
@@ -88,6 +90,7 @@ from ._remote_probe import (
     _read_proc_cmdline_args,
     _read_proc_comm,
     _read_proc_ppid,
+    _read_proc_start_time,
     _read_trusted_registry_json,
     _readlink_clean,
     _resolve_agy_transcript_path,
@@ -500,34 +503,65 @@ def _split_cmdline(raw_args: str) -> list[str]:
     return (raw_args or "").split()
 
 
-def _parse_ps_table(output: str) -> list[tuple[int, int, str, str, list[str]]]:
+_PS_ETIME_RE = re.compile(r"^(?:(\d+)-)?(?:(\d{1,2}):)?(\d{1,2}):(\d{2})$")
+
+
+def _parse_ps_etime_seconds(raw: str) -> float | None:
+    m = _PS_ETIME_RE.match((raw or "").strip())
+    if not m:
+        return None
+    days = int(m.group(1) or 0)
+    hours = int(m.group(2) or 0)
+    mins = int(m.group(3) or 0)
+    secs = int(m.group(4) or 0)
+    return float(days * 86400 + hours * 3600 + mins * 60 + secs)
+
+
+def _parse_ps_table_with_start(
+    output: str, *, now: float | None = None
+) -> tuple[list[tuple[int, int, str, str, list[str]]], dict[int, float]]:
+    eff_now = time.time() if now is None else float(now)
     rows: list[tuple[int, int, str, str, list[str]]] = []
+    start_by_pid: dict[int, float] = {}
     for raw_ln in output.splitlines():
         ln = raw_ln.strip()
         if not ln:
             continue
-        parts = ln.split(None, 4)
-        if len(parts) < 4:
+        parts6 = ln.split(None, 5)
+        if len(parts6) < 4:
             continue
         try:
-            row_pid = int(parts[0])
-            row_ppid = int(parts[1])
+            row_pid = int(parts6[0])
+            row_ppid = int(parts6[1])
         except ValueError:
             continue
-        stat_str = parts[2]
-        tty_path = normalize_tty_path(parts[3])
-        argv = _split_cmdline(parts[4] if len(parts) > 4 else "")
+        stat_str = parts6[2]
+        tty_path = normalize_tty_path(parts6[3])
+        elapsed = _parse_ps_etime_seconds(parts6[4]) if len(parts6) >= 5 else None
+        if elapsed is not None:
+            argv = _split_cmdline(parts6[5] if len(parts6) > 5 else "")
+            start_by_pid[row_pid] = max(0.0, eff_now - elapsed)
+        else:
+            parts5 = ln.split(None, 4)
+            argv = _split_cmdline(parts5[4] if len(parts5) > 4 else "")
         rows.append((row_pid, row_ppid, stat_str, tty_path, argv))
+    return rows, start_by_pid
+
+
+def _parse_ps_table(output: str) -> list[tuple[int, int, str, str, list[str]]]:
+    rows, _ = _parse_ps_table_with_start(output)
     return rows
 
 
-def ps_proc_info(pid: int) -> tuple[str, int, str, list[str], bool] | None:
-    """Query ``(comm, ppid, tty_path, argv, is_session_leader)`` for ``pid`` via ``ps``."""
+def ps_proc_info_with_start(
+    pid: int,
+) -> tuple[str, int, str, list[str], bool, float] | None:
+    """Query ``(comm, ppid, tty_path, argv, is_session_leader, proc_start_ts)`` for ``pid``."""
     if pid <= 0:
         return None
     try:
         r = subprocess.run(
-            ["ps", "-ww", "-o", "pid=,ppid=,stat=,tty=,args=", "-p", str(pid)],
+            ["ps", "-ww", "-o", "pid=,ppid=,stat=,tty=,etime=,args=", "-p", str(pid)],
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
@@ -536,13 +570,21 @@ def ps_proc_info(pid: int) -> tuple[str, int, str, list[str], bool] | None:
         )
     except (OSError, subprocess.SubprocessError):
         return None
-    rows = _parse_ps_table(r.stdout.decode("utf-8", errors="ignore"))
+    rows, start_by_pid = _parse_ps_table_with_start(r.stdout.decode("utf-8", errors="ignore"))
     if not rows:
         return None
     chosen = next((row for row in rows if row[0] == pid), rows[0])
-    _, ppid, stat_str, tty_path, argv = chosen
+    rpid, ppid, stat_str, tty_path, argv = chosen
     comm = os.path.basename(argv[0].replace("\\", "/")).lstrip("-") if argv else ""
-    return comm, ppid, tty_path, argv, ("s" in stat_str)
+    return comm, ppid, tty_path, argv, ("s" in stat_str), start_by_pid.get(rpid, 0.0)
+
+
+def ps_proc_info(pid: int) -> tuple[str, int, str, list[str], bool] | None:
+    """Query ``(comm, ppid, tty_path, argv, is_session_leader)`` for ``pid`` via ``ps``."""
+    res = ps_proc_info_with_start(pid)
+    if res is None:
+        return None
+    return res[0], res[1], res[2], res[3], res[4]
 
 
 def _is_pid_alive(pid: int) -> bool:
@@ -559,18 +601,19 @@ def _is_pid_alive(pid: int) -> bool:
         return False
 
 
-def _query_pids_open_files_and_cwds(
+def _query_pids_open_files_cwds_and_observed(
     pids: Sequence[int],
     proc_root: Path | None = None,
     *,
     timeout: float = 1.5,
-) -> tuple[dict[int, list[str]], dict[int, str]]:
-    """Query open file paths and CWDs for ``pids`` via ``/proc/<pid>`` or non-blocking ``lsof``."""
+) -> tuple[dict[int, list[str]], dict[int, str], set[int]]:
+    """Query open file paths, CWDs, and observed PID set via ``/proc/<pid>`` or ``lsof``."""
     valid_pids = list(dict.fromkeys(p for p in pids if p > 0))
     if not valid_pids:
-        return {}, {}
+        return {}, {}, set()
     files_by_pid: dict[int, list[str]] = {}
     cwd_by_pid: dict[int, str] = {}
+    observed_pids: set[int] = set()
     if proc_root is not None and proc_root.is_dir():
         for pid in valid_pids:
             proc_dir = proc_root / str(pid)
@@ -582,10 +625,11 @@ def _query_pids_open_files_and_cwds(
                 fd_names = os.listdir(fd_dir)
             except OSError:
                 continue
+            observed_pids.add(pid)
             targets = [t for fn in fd_names if (t := _readlink_clean(fd_dir / fn))]
             if targets:
                 files_by_pid[pid] = targets
-        return files_by_pid, cwd_by_pid
+        return files_by_pid, cwd_by_pid, observed_pids
 
     pid_csv = ",".join(str(p) for p in valid_pids[:32])
     try:
@@ -598,15 +642,17 @@ def _query_pids_open_files_and_cwds(
             check=False,
         )
     except (OSError, subprocess.SubprocessError):
-        return {}, {}
+        return {}, {}, set()
     if lr.returncode != 0 and not lr.stdout:
-        return {}, {}
+        return {}, {}, set()
     cur_pid = 0
     cur_fd = ""
     for ln in lr.stdout.decode("utf-8", errors="replace").splitlines():
         if ln.startswith("p") and ln[1:].isdigit():
             cur_pid = int(ln[1:])
             cur_fd = ""
+            if cur_pid > 0:
+                observed_pids.add(cur_pid)
         elif ln.startswith("f"):
             cur_fd = ln[1:]
         elif ln.startswith("n") and cur_pid > 0:
@@ -624,6 +670,19 @@ def _query_pids_open_files_and_cwds(
                     cwd_by_pid[cur_pid] = _normalize_cwd(path_val, wsl=_effective_is_wsl())
             else:
                 files_by_pid.setdefault(cur_pid, []).append(path_val)
+    return files_by_pid, cwd_by_pid, observed_pids
+
+
+def _query_pids_open_files_and_cwds(
+    pids: Sequence[int],
+    proc_root: Path | None = None,
+    *,
+    timeout: float = 1.5,
+) -> tuple[dict[int, list[str]], dict[int, str]]:
+    """Query open file paths and CWDs for ``pids`` via ``/proc/<pid>`` or non-blocking ``lsof``."""
+    files_by_pid, cwd_by_pid, _ = _query_pids_open_files_cwds_and_observed(
+        pids, proc_root, timeout=timeout
+    )
     return files_by_pid, cwd_by_pid
 
 
@@ -707,16 +766,15 @@ def _safe_wsl_glob_files(
     return matched
 
 
-def _query_pids_codex_rollout_paths(
+def _query_pids_codex_rollout_paths_status(
     pids: Sequence[int], home: Path, proc_root: Path | None = None
-) -> list[str]:
+) -> tuple[list[str], bool]:
+    """Return ``(open_rollout_realpaths, fds_observed)`` for Codex ``pids``."""
     eff_wsl = _effective_is_wsl()
     safe_codex_root = _safe_wsl_dir(home / ".codex", wsl=eff_wsl)
-    if safe_codex_root is None:
-        return []
-    files_by_pid, _ = _query_pids_open_files_and_cwds(pids, proc_root)
-    if not files_by_pid:
-        return []
+    files_by_pid, _, observed_pids = _query_pids_open_files_cwds_and_observed(pids, proc_root)
+    if safe_codex_root is None or not files_by_pid:
+        return [], bool(observed_pids)
     out: list[str] = []
     for targets in files_by_pid.values():
         for t in targets:
@@ -729,6 +787,13 @@ def _query_pids_codex_rollout_paths(
             real_t = _safe_realpath(t, wsl=eff_wsl)
             if real_t and os.path.isfile(real_t) and real_t not in out:
                 out.append(real_t)
+    return out, bool(observed_pids)
+
+
+def _query_pids_codex_rollout_paths(
+    pids: Sequence[int], home: Path, proc_root: Path | None = None
+) -> list[str]:
+    out, _ = _query_pids_codex_rollout_paths_status(pids, home, proc_root)
     return out
 
 
@@ -1266,6 +1331,7 @@ def scan_proc_root_sessions(
             if not proc_cwd or claude_projects_dir is None:
                 continue
             pinned_sid = _extract_claude_cmdline_sid(proc_dir)
+            proc_start_ts = _read_proc_start_time(proc_dir, proc_root)
             best_pinned: SessionMatch | None = None
             best_unclaimed: SessionMatch | None = None
             for enc in encode_claude_project_dir(proc_cwd, wsl=eff_wsl):
@@ -1292,7 +1358,10 @@ def scan_proc_root_sessions(
                         if best_pinned is None or cand.jsonl_mtime > best_pinned.jsonl_mtime:
                             best_pinned = cand
                     owner_pid = (claimed_claude_sids or {}).get(sid, 0)
-                    if owner_pid in (0, pid):
+                    if owner_pid in (0, pid) and (
+                        proc_start_ts <= 0.0
+                        or cand.jsonl_mtime >= proc_start_ts - PROC_START_TOLERANCE_SEC
+                    ):
                         if best_unclaimed is None or cand.jsonl_mtime > best_unclaimed.jsonl_mtime:
                             best_unclaimed = cand
             chosen = best_pinned or best_unclaimed
@@ -2093,52 +2162,105 @@ def _lookup_by_short_prefix(
     return dir_hits[0]
 
 
-def _list_tty_processes(
+@dataclass(frozen=True, slots=True)
+class RouteEvidence:
+    """Same-pass local routing evidence emitted by ``resolve_session`` / ``sync_session``."""
+
+    remote_vetoed: bool = False
+    target_drifted: bool = False
+    resolved_cwd: str = ""
+    tmux_pane_cwd: str = ""
+    focus_id: str = ""
+    zero_turn_cli: str = ""
+    zero_turn_pid: int = 0
+    zero_turn_proc_start: float = 0.0
+    zero_turn_ambiguous: bool = False
+
+
+def _pick_unique_leaf_cli(
+    agent_rows: Sequence[tuple[int, int, str, float, list[str]]],
+) -> tuple[str, int, float, list[str], bool]:
+    """Return ``(cli, pid, proc_start, argv, ambiguous)`` from interactive CLI rows."""
+    if not agent_rows:
+        return "", 0, 0.0, [], False
+    cli_by_pid = {pid: cli_k for pid, _ppid, cli_k, _st, _argv in agent_rows if pid > 0}
+    wrapper_pids = {
+        ppid
+        for pid, ppid, cli_k, _st, _argv in agent_rows
+        if ppid > 0 and ppid != pid and cli_by_pid.get(ppid) == cli_k
+    }
+    leaves = [row for row in agent_rows if row[0] not in wrapper_pids]
+    if not leaves:
+        leaves = list(agent_rows)
+    if len(leaves) > 1:
+        return "", 0, 0.0, [], True
+    pid, _ppid, cli_k, proc_start, argv = leaves[0]
+    return cli_k, pid, proc_start, argv, False
+
+
+def _list_tty_processes_detailed(
     norm_tty: str,
     proc_root: Path | None = None,
     window_pid: int = 0,
-) -> tuple[set[int], list[tuple[int, str]], bool]:
-    """Return ``(live_pids, interactive_agents, has_mux)`` on ``norm_tty`` via bounded ``ps``."""
+) -> tuple[
+    set[int],
+    list[tuple[int, str]],
+    bool,
+    dict[int, float],
+    dict[int, list[str]],
+    list[tuple[int, int, str, float, list[str]]],
+]:
+    """Return ``(live_pids, interactive_agents, has_mux, start_by_pid, argv_by_pid, detailed_agent_rows)``."""
     live_pids: set[int] = set()
-    agent_rows: list[tuple[int, int, str]] = []
+    agent_rows: list[tuple[int, int, str, float, list[str]]] = []
+    start_by_pid: dict[int, float] = {}
+    argv_by_pid: dict[int, list[str]] = {}
     has_mux = False
     tty_arg = norm_tty[5:] if norm_tty.startswith("/dev/") else norm_tty
     try:
         r = subprocess.run(
-            ["ps", "-ww", "-o", "pid=,ppid=,stat=,tty=,args=", "-t", tty_arg],
+            ["ps", "-ww", "-o", "pid=,ppid=,stat=,tty=,etime=,args=", "-t", tty_arg],
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
             timeout=1.0,
             check=False,
         )
-        for pid, ppid, _stat, row_tty, argv in _parse_ps_table(
+        rows, parsed_starts = _parse_ps_table_with_start(
             r.stdout.decode("utf-8", errors="ignore")
-        ):
+        )
+        for pid, ppid, _stat, row_tty, argv in rows:
             if row_tty and row_tty != norm_tty:
                 continue
             live_pids.add(pid)
+            pstart = parsed_starts.get(pid, 0.0)
+            if pstart > 0.0:
+                start_by_pid[pid] = pstart
+            argv_by_pid[pid] = argv
             a0 = os.path.basename(argv[0].replace("\\", "/")).lstrip("-").lower() if argv else ""
             if a0 in ("tmux", "screen", "zellij"):
                 has_mux = True
             cli_k = _classify_interactive_cli(a0, argv)
             if cli_k is not None:
-                agent_rows.append((pid, ppid, cli_k))
+                agent_rows.append((pid, ppid, cli_k, pstart, argv))
     except (OSError, subprocess.SubprocessError):
         pass
 
     if window_pid > 0 and window_pid not in live_pids:
-        pinfo = ps_proc_info(window_pid)
+        pinfo = ps_proc_info_with_start(window_pid)
         if pinfo is not None:
-            comm, ppid, ptty, argv, _is_sl = pinfo
+            comm, ppid, ptty, argv, _is_sl, pstart = pinfo
             is_mux = comm.lower() in ("tmux", "screen", "zellij")
             cli_k = _classify_interactive_cli(comm, argv)
             if ptty == norm_tty or (not ptty and (cli_k is not None or is_mux)):
                 live_pids.add(window_pid)
+                if pstart > 0.0:
+                    start_by_pid[window_pid] = pstart
+                argv_by_pid[window_pid] = argv
                 if is_mux:
                     has_mux = True
                 if cli_k is not None:
-                    agent_rows.append((window_pid, ppid, cli_k))
+                    agent_rows.append((window_pid, ppid, cli_k, pstart, argv))
 
     if not live_pids and proc_root is not None and proc_root.is_dir():
         for pdir in _iter_numeric_proc_dirs(proc_root):
@@ -2146,15 +2268,39 @@ def _list_tty_processes(
                 continue
             pid = int(pdir.name)
             live_pids.add(pid)
+            pstart = _read_proc_start_time(pdir, proc_root)
+            if pstart > 0.0:
+                start_by_pid[pid] = pstart
+            argv = _read_proc_cmdline_args(pdir)
+            argv_by_pid[pid] = argv
             if _read_proc_comm(pdir).lower() in ("tmux", "screen", "zellij"):
                 has_mux = True
             cli_k = _classify_proc_cli(pdir)
             if cli_k is not None:
-                agent_rows.append((pid, 0, cli_k))
+                agent_rows.append((pid, _read_proc_ppid(pdir), cli_k, pstart, argv))
 
-    parent_pids = {ppid for _pid, ppid, _cli in agent_rows if ppid > 0}
+    parent_pids = {ppid for _pid, ppid, _cli, _st, _argv in agent_rows if ppid > 0}
     agent_rows.sort(key=lambda item: (0 if item[0] in parent_pids else 1, item[0]), reverse=True)
-    return live_pids, [(pid, cli_k) for pid, _ppid, cli_k in agent_rows], has_mux
+    return (
+        live_pids,
+        [(pid, cli_k) for pid, _ppid, cli_k, _st, _argv in agent_rows],
+        has_mux,
+        start_by_pid,
+        argv_by_pid,
+        agent_rows,
+    )
+
+
+def _list_tty_processes(
+    norm_tty: str,
+    proc_root: Path | None = None,
+    window_pid: int = 0,
+) -> tuple[set[int], list[tuple[int, str]], bool]:
+    """Return ``(live_pids, interactive_agents, has_mux)`` on ``norm_tty`` via bounded ``ps``."""
+    live_pids, agents, has_mux, _starts, _argvs, _rows = _list_tty_processes_detailed(
+        norm_tty, proc_root, window_pid=window_pid
+    )
+    return live_pids, agents, has_mux
 
 
 def _lookup_tty_in_registry(
@@ -2214,11 +2360,15 @@ def _find_storage_session_for_cli(
     agent_pid: int = 0,
     matched_by: str = "tty_ps",
     claimed_claude_sids: Mapping[str, int] | None = None,
+    proc_start_ts: float = 0.0,
+    agent_argv: Sequence[str] = (),
 ) -> SessionMatch | None:
     eff_wsl = _effective_is_wsl()
     if cli_kind == "codex":
         if agent_pid > 0:
-            open_real = _query_pid_codex_rollout_paths(agent_pid, home, proc_root)
+            open_real, fds_observed = _query_pids_codex_rollout_paths_status(
+                (agent_pid,), home, proc_root
+            )
             if open_real:
                 codex_names = _load_codex_thread_names(home, wsl=eff_wsl)
                 pid_cands: list[SessionMatch] = []
@@ -2238,12 +2388,22 @@ def _find_storage_session_for_cli(
                         )
                 if pid_cands:
                     return _disambiguate_candidates(pid_cands, window_title, eff_cwd, home)
+            if fds_observed:
+                # Positive-evidence guard: open files were observed for this live Codex process
+                # and none is a rollout file -> confirmed zero-turn session; never bind stale disk rollout.
+                return None
         cands = _collect_codex_storage_matches(
             home, matched_by=matched_by, eff_cwd=eff_cwd, limit=48
         )
+        if proc_start_ts > 0.0:
+            min_mt = proc_start_ts - PROC_START_TOLERANCE_SEC
+            cands = [c for c in cands if c.jsonl_mtime >= min_mt]
         return _disambiguate_candidates(cands, window_title, eff_cwd, home)
 
     if cli_kind == "claude":
+        pinned_sid = _extract_claude_sid_from_argv(agent_argv) if agent_argv else ""
+        if not pinned_sid and agent_pid > 0 and proc_root is not None and proc_root.is_dir():
+            pinned_sid = _extract_claude_cmdline_sid(proc_root / str(agent_pid))
         cands = _collect_claude_storage_matches(
             home,
             matched_by=matched_by,
@@ -2254,6 +2414,13 @@ def _find_storage_session_for_cli(
             claimed_claude_sids=claimed_claude_sids,
             owner_pid=agent_pid,
         )
+        if pinned_sid:
+            pinned_hits = [c for c in cands if c.session_id == pinned_sid]
+            if pinned_hits:
+                return _disambiguate_candidates(pinned_hits, window_title, eff_cwd, home)
+        if proc_start_ts > 0.0:
+            min_mt = proc_start_ts - PROC_START_TOLERANCE_SEC
+            cands = [c for c in cands if c.jsonl_mtime >= min_mt]
         return _disambiguate_candidates(cands, window_title, eff_cwd, home)
 
     if cli_kind == "agy":
@@ -2304,6 +2471,83 @@ def _find_storage_session_for_cli(
     return None
 
 
+def _resolve_by_window_tty_detailed(
+    norm_tty: str,
+    *,
+    norm_cwd: str,
+    window_pid: int = 0,
+    window_title: str,
+    runtime_dirs: Sequence[Path],
+    home: Path,
+    proc_root: Path | None,
+    claimed_claude_sids: Mapping[str, int] | None = None,
+) -> tuple[SessionMatch | None, bool, RouteEvidence | None]:
+    """Resolve active session bound to ``norm_tty``; return ``(match, stop_fallback, route_evidence)``."""
+    (
+        live_pids,
+        interactive_agents,
+        has_mux,
+        start_by_pid,
+        argv_by_pid,
+        detailed_rows,
+    ) = _list_tty_processes_detailed(norm_tty, proc_root, window_pid=window_pid)
+    active_cli_set = {cli_k for _pid, cli_k in interactive_agents}
+    focus_id = f"tty:{norm_tty}" if norm_tty else ""
+
+    reg_hit = _lookup_tty_in_registry(
+        norm_tty,
+        live_pids,
+        active_cli_set,
+        runtime_dirs,
+        home,
+        proc_root,
+        fallback_cwd=norm_cwd,
+    )
+    if reg_hit is not None:
+        return reg_hit, True, RouteEvidence(resolved_cwd=reg_hit.cwd or norm_cwd, focus_id=focus_id)
+
+    cwd_by_agent: dict[int, str] = {}
+    for agent_pid, cli_kind in interactive_agents:
+        proc_cwd = (
+            _read_proc_cwd(proc_root / str(agent_pid))
+            if (proc_root is not None and proc_root.is_dir())
+            else _query_pid_cwd_nonproc(agent_pid)
+        )
+        eff_cwd = proc_cwd or norm_cwd
+        if eff_cwd:
+            cwd_by_agent[agent_pid] = eff_cwd
+        hit = _find_storage_session_for_cli(
+            cli_kind,
+            home=home,
+            proc_root=proc_root,
+            eff_cwd=eff_cwd,
+            window_title=window_title,
+            agent_pid=agent_pid,
+            matched_by="tty_ps",
+            claimed_claude_sids=claimed_claude_sids,
+            proc_start_ts=start_by_pid.get(agent_pid, 0.0),
+            agent_argv=argv_by_pid.get(agent_pid, ()),
+        )
+        if hit is not None:
+            return hit, True, RouteEvidence(resolved_cwd=hit.cwd or eff_cwd, focus_id=focus_id)
+
+    if interactive_agents:
+        zt_cli, zt_pid, zt_start, _zt_argv, zt_amb = _pick_unique_leaf_cli(detailed_rows)
+        zt_cwd = cwd_by_agent.get(zt_pid, "") or norm_cwd
+        ev = RouteEvidence(
+            resolved_cwd=zt_cwd,
+            focus_id=focus_id,
+            zero_turn_cli=zt_cli,
+            zero_turn_pid=zt_pid,
+            zero_turn_proc_start=zt_start,
+            zero_turn_ambiguous=zt_amb,
+        )
+        return None, True, ev
+    if live_pids and not has_mux:
+        return None, True, RouteEvidence(resolved_cwd=norm_cwd, focus_id=focus_id)
+    return None, False, None
+
+
 def _resolve_by_window_tty(
     norm_tty: str,
     *,
@@ -2316,45 +2560,17 @@ def _resolve_by_window_tty(
     claimed_claude_sids: Mapping[str, int] | None = None,
 ) -> tuple[SessionMatch | None, bool]:
     """Resolve active session bound to ``norm_tty``; return ``(match, stop_fallback)``."""
-    live_pids, interactive_agents, has_mux = _list_tty_processes(
-        norm_tty, proc_root, window_pid=window_pid
-    )
-    active_cli_set = {cli_k for _pid, cli_k in interactive_agents}
-
-    reg_hit = _lookup_tty_in_registry(
+    hit, stop_fb, _ev = _resolve_by_window_tty_detailed(
         norm_tty,
-        live_pids,
-        active_cli_set,
-        runtime_dirs,
-        home,
-        proc_root,
-        fallback_cwd=norm_cwd,
+        norm_cwd=norm_cwd,
+        window_pid=window_pid,
+        window_title=window_title,
+        runtime_dirs=runtime_dirs,
+        home=home,
+        proc_root=proc_root,
+        claimed_claude_sids=claimed_claude_sids,
     )
-    if reg_hit is not None:
-        return reg_hit, True
-
-    for agent_pid, cli_kind in interactive_agents:
-        eff_cwd = norm_cwd or (
-            _read_proc_cwd(proc_root / str(agent_pid))
-            if (proc_root is not None and proc_root.is_dir())
-            else _query_pid_cwd_nonproc(agent_pid)
-        )
-        hit = _find_storage_session_for_cli(
-            cli_kind,
-            home=home,
-            proc_root=proc_root,
-            eff_cwd=eff_cwd,
-            window_title=window_title,
-            agent_pid=agent_pid,
-            matched_by="tty_ps",
-            claimed_claude_sids=claimed_claude_sids,
-        )
-        if hit is not None:
-            return hit, True
-
-    if interactive_agents or (live_pids and not has_mux):
-        return None, True
-    return None, False
+    return hit, stop_fb
 
 
 def _scan_nonproc_fallback_sessions(
@@ -2363,6 +2579,8 @@ def _scan_nonproc_fallback_sessions(
     window_cwd: str = "",
     *,
     check_pid_alive: bool = True,
+    min_mtime_by_cli: Mapping[str, float] | None = None,
+    include_unhooked_storage: bool = True,
 ) -> list[SessionMatch]:
     """Fallback for macOS (no ``/proc``): active runtime registry + recent root transcripts."""
     codex_names = _load_codex_thread_names(home, wsl=_effective_is_wsl())
@@ -2391,11 +2609,18 @@ def _scan_nonproc_fallback_sessions(
             by_key[cand.session_key] = cand
             key_tier[cand.session_key] = dir_idx
 
+    if not include_unhooked_storage:
+        return list(by_key.values())
+
+    cx_min_mt = float((min_mtime_by_cli or {}).get("codex", 0.0) or 0.0)
     for cand in _collect_codex_storage_matches(
         home, matched_by="recent_root", limit=24, codex_names=codex_names
     ):
+        if cx_min_mt > 0.0 and cand.jsonl_mtime < cx_min_mt - PROC_START_TOLERANCE_SEC:
+            continue
         by_key.setdefault(cand.session_key, cand)
 
+    cl_min_mt = float((min_mtime_by_cli or {}).get("claude", 0.0) or 0.0)
     for cand in _collect_claude_storage_matches(
         home,
         matched_by="recent_root",
@@ -2403,6 +2628,8 @@ def _scan_nonproc_fallback_sessions(
         allow_empty_global=not bool(window_cwd),
         limit=24,
     ):
+        if cl_min_mt > 0.0 and cand.jsonl_mtime < cl_min_mt - PROC_START_TOLERANCE_SEC:
+            continue
         by_key.setdefault(cand.session_key, cand)
 
     eff_wsl = _effective_is_wsl()
@@ -2568,6 +2795,20 @@ def collect_darwin_window_pty_tree(
     return tab_ttys, descendant_pids
 
 
+@dataclass(frozen=True, slots=True)
+class _PendingPriorEntry:
+    """Short-lived directory-scoped frozen prior for seamless 0th -> 1st utterance handoff."""
+
+    ts: float
+    source_sid: str
+    prior_chunk: str
+    prior_hotwords: tuple[str, ...]
+    body_cap: int
+    focus_id: str = ""
+    cli: str = ""
+    pid: int = 0
+
+
 @dataclass
 class _ResolveCtx:
     window_title: str
@@ -2596,10 +2837,13 @@ class _ResolveCtx:
     neutralize_outer_title: bool = False
     eff_title: str = ""
     tty_matches_tmux_client: bool = False
+    route_evidence: RouteEvidence = field(default_factory=RouteEvidence)
 
 
 DEFAULT_SESSION_STATES_MAX = 64
 DEFAULT_WORKSPACE_CACHE_MAX = 64
+DEFAULT_PENDING_PRIOR_TTL_SEC = 600.0
+DEFAULT_PENDING_PRIOR_MAX_ENTRIES = 16
 
 
 class SessionTracker:
@@ -2660,6 +2904,9 @@ class SessionTracker:
         self._prior_cache: OrderedDict[tuple[str, str], tuple[float, list[dict[str, Any]]]] = OrderedDict()
         self._prior_cache_max_entries: int = 16
         self._prior_file_cache: _PriorFileFingerprintCache = _PriorFileFingerprintCache(max_entries=64)
+        self._pending_priors: OrderedDict[str, _PendingPriorEntry] = OrderedDict()
+        self._pending_prior_ttl_sec: float = DEFAULT_PENDING_PRIOR_TTL_SEC
+        self._pending_prior_max_entries: int = DEFAULT_PENDING_PRIOR_MAX_ENTRIES
         self._remote_files_cache: OrderedDict[tuple[str, str], tuple[float, list[str], list[str], int]] = OrderedDict()
         self._custom_local_hostnames: tuple[str, ...] | None = (
             tuple(local_hostnames) if local_hostnames is not None else None
@@ -2718,6 +2965,11 @@ class SessionTracker:
     @property
     def last_sync_target_drifted(self) -> bool:
         return bool(getattr(self._tls, "last_sync_target_drifted", False))
+
+    @property
+    def last_route_evidence(self) -> RouteEvidence:
+        ev = getattr(self._tls, "last_route_evidence", None)
+        return ev if isinstance(ev, RouteEvidence) else RouteEvidence()
 
     def _has_explicit_tmux_override(self) -> bool:
         return bool(
@@ -2981,6 +3233,7 @@ class SessionTracker:
         *,
         window_title: str = "",
         claimed_claude: Mapping[str, int] | None = None,
+        evidence_out: list[RouteEvidence] | None = None,
     ) -> tuple[SessionMatch | None, bool]:
         """Two-stage resolution scoped strictly to ``active_pane``; returns ``(match, authoritative_empty)``."""
         has_proc = self.proc_root is not None and self.proc_root.is_dir()
@@ -2990,6 +3243,9 @@ class SessionTracker:
         pane_proc_cands: list[SessionMatch] = []
         darwin_live_pids: set[int] = set()
         darwin_agents: list[tuple[int, str]] = []
+        darwin_starts: dict[int, float] = {}
+        darwin_argvs: dict[int, list[str]] = {}
+        darwin_agent_rows: list[tuple[int, int, str, float, list[str]]] = []
 
         eff_claimed = (
             claimed_claude
@@ -3011,11 +3267,47 @@ class SessionTracker:
         elif use_ps:
             norm_pane_tty = normalize_tty_path(active_pane.pane_tty)
             if norm_pane_tty:
-                darwin_live_pids, darwin_agents, _ = _list_tty_processes(
+                (
+                    darwin_live_pids,
+                    darwin_agents,
+                    _,
+                    darwin_starts,
+                    darwin_argvs,
+                    darwin_agent_rows,
+                ) = _list_tty_processes_detailed(
                     norm_pane_tty, None, window_pid=active_pane.pane_pid
                 )
 
         darwin_active_clis = {cli_k for _pid, cli_k in darwin_agents}
+        eff_wsl = _effective_is_wsl(env=self.env)
+        pane_cwd = _normalize_cwd(active_pane.current_path, wsl=eff_wsl)
+        pane_focus_id = (
+            f"tmux:{active_pane.socket_path or ''}:{active_pane.pane_id}"
+            if active_pane.pane_id
+            else ""
+        )
+
+        def _emit_pane_evidence(
+            *,
+            resolved_cwd: str = "",
+            zero_turn_cli: str = "",
+            zero_turn_pid: int = 0,
+            zero_turn_proc_start: float = 0.0,
+            zero_turn_ambiguous: bool = False,
+        ) -> None:
+            if evidence_out is not None:
+                evidence_out.clear()
+                evidence_out.append(
+                    RouteEvidence(
+                        resolved_cwd=resolved_cwd or pane_cwd,
+                        tmux_pane_cwd=pane_cwd,
+                        focus_id=pane_focus_id,
+                        zero_turn_cli=zero_turn_cli,
+                        zero_turn_pid=zero_turn_pid,
+                        zero_turn_proc_start=zero_turn_proc_start,
+                        zero_turn_ambiguous=zero_turn_ambiguous,
+                    )
+                )
 
         def _is_live_in_pane(cand: SessionMatch, rec_agent_pid: int = 0) -> bool:
             if not has_proc:
@@ -3028,11 +3320,12 @@ class SessionTracker:
                         return False
                 if rec_agent_pid <= 0 and cand.cli == "codex" and cand.jsonl_path:
                     codex_pids = [pid for pid, cli_k in darwin_agents if cli_k == "codex"]
-                    open_rollouts = _query_pids_codex_rollout_paths(
+                    open_rollouts, fds_observed = _query_pids_codex_rollout_paths_status(
                         codex_pids, self.home, None
                     )
-                    if open_rollouts:
-                        return os.path.realpath(cand.jsonl_path) in open_rollouts
+                    if open_rollouts or fds_observed:
+                        safe_p = _safe_realpath(cand.jsonl_path, wsl=eff_wsl)
+                        return bool(safe_p and safe_p in open_rollouts)
                 return True
             cli_pids = live_pane_clis.get(cand.cli)
             if not cli_pids:
@@ -3049,8 +3342,6 @@ class SessionTracker:
                 return True
             return any(c.session_key == cand.session_key for c in pane_proc_cands)
 
-        eff_wsl = _effective_is_wsl(env=self.env)
-
         def _enrich_from_pane(cand: SessionMatch, matched_by: str) -> SessionMatch:
             proc_hit = next(
                 (c for c in pane_proc_cands if c.session_key == cand.session_key), None
@@ -3063,6 +3354,7 @@ class SessionTracker:
             )
             eff_pts = cand.pts_mtime or (proc_hit.pts_mtime if proc_hit else 0.0)
             eff_tname = cand.thread_name or (proc_hit.thread_name if proc_hit else "")
+            _emit_pane_evidence(resolved_cwd=eff_cwd)
             return SessionMatch(
                 cli=cand.cli,
                 session_id=cand.session_id,
@@ -3151,9 +3443,12 @@ class SessionTracker:
 
         # Stage 2b: Scoped Darwin (non-/proc) active-pane process + storage discovery via ps/lsof
         if use_ps and darwin_agents:
-            pane_cwd = _normalize_cwd(active_pane.current_path, wsl=eff_wsl)
+            cwd_by_agent: dict[int, str] = {}
             for agent_pid, cli_kind in darwin_agents:
-                eff_cwd = pane_cwd or _query_pid_cwd_nonproc(agent_pid)
+                proc_cwd = _query_pid_cwd_nonproc(agent_pid)
+                eff_cwd = proc_cwd or pane_cwd
+                if eff_cwd:
+                    cwd_by_agent[agent_pid] = eff_cwd
                 hit = _find_storage_session_for_cli(
                     cli_kind,
                     home=self.home,
@@ -3163,11 +3458,51 @@ class SessionTracker:
                     agent_pid=agent_pid,
                     matched_by="tmux_proc_scan",
                     claimed_claude_sids=eff_claimed,
+                    proc_start_ts=darwin_starts.get(agent_pid, 0.0),
+                    agent_argv=darwin_argvs.get(agent_pid, ()),
                 )
                 if hit is not None:
                     return _enrich_from_pane(hit, "tmux_proc_scan"), False
+            zt_cli, zt_pid, zt_start, _zt_argv, zt_amb = _pick_unique_leaf_cli(darwin_agent_rows)
+            _emit_pane_evidence(
+                resolved_cwd=cwd_by_agent.get(zt_pid, "") or pane_cwd,
+                zero_turn_cli=zt_cli,
+                zero_turn_pid=zt_pid,
+                zero_turn_proc_start=zt_start,
+                zero_turn_ambiguous=zt_amb,
+            )
             return None, True
 
+        if has_proc and self.proc_root is not None and live_pane_clis:
+            proc_agent_rows: list[tuple[int, int, str, float, list[str]]] = []
+            for cli_k, pids in live_pane_clis.items():
+                for pid in sorted(pids):
+                    pdir = self.proc_root / str(pid)
+                    proc_agent_rows.append(
+                        (
+                            pid,
+                            _read_proc_ppid(pdir),
+                            cli_k,
+                            _read_proc_start_time(pdir, self.proc_root),
+                            _read_proc_cmdline_args(pdir),
+                        )
+                    )
+            zt_cli, zt_pid, zt_start, _zt_argv, zt_amb = _pick_unique_leaf_cli(proc_agent_rows)
+            zt_cwd = (
+                _read_proc_cwd(self.proc_root / str(zt_pid))
+                if (zt_pid > 0 and self.proc_root is not None)
+                else ""
+            ) or pane_cwd
+            _emit_pane_evidence(
+                resolved_cwd=zt_cwd,
+                zero_turn_cli=zt_cli,
+                zero_turn_pid=zt_pid,
+                zero_turn_proc_start=zt_start,
+                zero_turn_ambiguous=zt_amb,
+            )
+            return None, True
+
+        _emit_pane_evidence(resolved_cwd=pane_cwd)
         return None, bool(has_proc or (use_ps and darwin_live_pids))
 
     def _resolve_tmux_active_pane(
@@ -3177,12 +3512,14 @@ class SessionTracker:
         *,
         window_title: str = "",
         claimed_claude: Mapping[str, int] | None = None,
+        evidence_out: list[RouteEvidence] | None = None,
     ) -> SessionMatch | None:
         hit, _ = self._resolve_tmux_active_pane_detailed(
             active_pane,
             rt_dirs,
             window_title=window_title,
             claimed_claude=claimed_claude,
+            evidence_out=evidence_out,
         )
         return hit
 
@@ -3220,7 +3557,7 @@ class SessionTracker:
     def _list_darwin_user_ps_rows(self) -> list[tuple[int, int, str, str, list[str]]] | None:
         try:
             r = subprocess.run(
-                ["ps", "-ww", "-u", str(os.getuid()), "-o", "pid=,ppid=,stat=,tty=,args="],
+                ["ps", "-ww", "-u", str(os.getuid()), "-o", "pid=,ppid=,stat=,tty=,etime=,args="],
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL,
@@ -3231,7 +3568,9 @@ class SessionTracker:
             return None
         if r.returncode != 0 and not r.stdout:
             return None
-        return _parse_ps_table(r.stdout.decode("utf-8", errors="ignore"))
+        rows, start_by_pid = _parse_ps_table_with_start(r.stdout.decode("utf-8", errors="ignore"))
+        self._tls.darwin_ps_starts = start_by_pid
+        return rows
 
     def _scan_darwin_live_non_tmux_sessions(
         self,
@@ -3248,7 +3587,7 @@ class SessionTracker:
         excluded_ttys = self._collect_tmux_ttys(tmux_snap)
         allowed_pid_set = set(allowed_pids) if allowed_pids is not None else None
 
-        live_rows: list[tuple[int, str, str]] = []
+        live_rows: list[tuple[int, str, str, list[str]]] = []
         for pid, _ppid, _stat, row_tty, argv in eff_rows:
             if not row_tty or row_tty in excluded_ttys:
                 continue
@@ -3257,13 +3596,16 @@ class SessionTracker:
             a0 = os.path.basename(argv[0].replace("\\", "/")).lstrip("-").lower() if argv else ""
             cli_k = _classify_interactive_cli(a0, argv)
             if cli_k is not None:
-                live_rows.append((pid, row_tty, cli_k))
+                live_rows.append((pid, row_tty, cli_k, argv))
         if not live_rows:
             return []
 
+        ps_starts: Mapping[int, float] = (
+            getattr(self._tls, "darwin_ps_starts", None) or {}
+        )
         bounded_rows = live_rows[:32]
         files_by_pid, cwd_by_pid = _query_pids_open_files_and_cwds(
-            [p for p, _t, _c in bounded_rows], None
+            [p for p, _t, _c, _a in bounded_rows], None
         )
 
         eff_wsl = _effective_is_wsl(env=self.env)
@@ -3272,7 +3614,7 @@ class SessionTracker:
         codex_names = _load_codex_thread_names(self.home, wsl=eff_wsl)
         by_key: dict[str, SessionMatch] = {}
 
-        for pid, row_tty, cli_k in bounded_rows:
+        for pid, row_tty, cli_k, argv in bounded_rows:
             pts_mtime = _safe_mtime(row_tty)
             proc_cwd = cwd_by_pid.get(pid, "")
             open_files = files_by_pid.get(pid, ())
@@ -3344,6 +3686,8 @@ class SessionTracker:
                     agent_pid=pid,
                     matched_by="tty_ps",
                     claimed_claude_sids=claimed_claude,
+                    proc_start_ts=ps_starts.get(pid, 0.0),
+                    agent_argv=argv,
                 )
                 if hit is not None:
                     by_key[hit.session_key] = replace(hit, pts_mtime=pts_mtime)
@@ -3361,22 +3705,43 @@ class SessionTracker:
         rows: Sequence[tuple[int, int, str, str, list[str]]] | None = None,
     ) -> bool:
         if norm_tty:
-            live_pids, tty_agents, _ = _list_tty_processes(
-                norm_tty, None, window_pid=window_pid
-            )
+            (
+                live_pids,
+                tty_agents,
+                _,
+                tty_starts,
+                tty_argvs,
+                _,
+            ) = _list_tty_processes_detailed(norm_tty, None, window_pid=window_pid)
             if live_pids:
                 if cand.cli not in {cli_k for _pid, cli_k in tty_agents}:
                     return False
                 if cand.cli == "codex" and cand.jsonl_path:
                     eff_wsl = _effective_is_wsl(env=self.env)
-                    open_rollouts = _query_pids_codex_rollout_paths(
-                        [pid for pid, cli_k in tty_agents if cli_k == "codex"],
+                    codex_pids = [pid for pid, cli_k in tty_agents if cli_k == "codex"]
+                    open_rollouts, fds_observed = _query_pids_codex_rollout_paths_status(
+                        codex_pids,
                         self.home,
                         None,
                     )
                     safe_cand_p = _safe_realpath(cand.jsonl_path, wsl=eff_wsl)
-                    if open_rollouts and (not safe_cand_p or safe_cand_p not in open_rollouts):
-                        return False
+                    if open_rollouts or fds_observed:
+                        return bool(safe_cand_p and safe_cand_p in open_rollouts)
+                    starts = [tty_starts[p] for p in codex_pids if tty_starts.get(p, 0.0) > 0.0]
+                    if starts and cand.jsonl_mtime > 0.0:
+                        if cand.jsonl_mtime < min(starts) - PROC_START_TOLERANCE_SEC:
+                            return False
+                elif cand.cli == "claude":
+                    claude_pids = [pid for pid, cli_k in tty_agents if cli_k == "claude"]
+                    if any(
+                        _extract_claude_sid_from_argv(tty_argvs.get(p, ())) == cand.session_id
+                        for p in claude_pids
+                    ):
+                        return True
+                    starts = [tty_starts[p] for p in claude_pids if tty_starts.get(p, 0.0) > 0.0]
+                    if starts and cand.jsonl_mtime > 0.0:
+                        if cand.jsonl_mtime < min(starts) - PROC_START_TOLERANCE_SEC:
+                            return False
                 elif cand.cli == "agy" and cand.session_id:
                     agy_root = self.home / ".gemini"
                     open_by_pid, _ = _query_pids_open_files_and_cwds(
@@ -3400,9 +3765,13 @@ class SessionTracker:
         eff_rows = self._list_darwin_user_ps_rows() if rows is None else rows
         if eff_rows is None:
             return True
+        ps_starts: Mapping[int, float] = (
+            getattr(self._tls, "darwin_ps_starts", None) or {}
+        )
         excluded_ttys = self._collect_tmux_ttys(tmux_snap)
         allowed_pid_set = set(allowed_pids) if allowed_pids is not None else None
         matching_pids: list[int] = []
+        argv_by_pid: dict[int, list[str]] = {}
         for pid, _ppid, _stat, rtty, argv in eff_rows:
             if not rtty or rtty in excluded_ttys:
                 continue
@@ -3411,6 +3780,7 @@ class SessionTracker:
             a0 = os.path.basename(argv[0].replace("\\", "/")).lstrip("-").lower() if argv else ""
             if _classify_interactive_cli(a0, argv) == cand.cli:
                 matching_pids.append(pid)
+                argv_by_pid[pid] = argv
         if not matching_pids:
             return False
         eff_wsl = _effective_is_wsl(env=self.env)
@@ -3435,10 +3805,15 @@ class SessionTracker:
         if cand.cli == "claude" and cand.cwd:
             eff_wsl = _effective_is_wsl(env=self.env)
             _, cwd_by_pid = _query_pids_open_files_and_cwds(matching_pids, None)
-            return any(
-                pcwd and _cwd_match_rank(pcwd, cand.cwd, self.home, wsl=eff_wsl) > 0
-                for pcwd in cwd_by_pid.values()
-            )
+            for pid, pcwd in cwd_by_pid.items():
+                if not (pcwd and _cwd_match_rank(pcwd, cand.cwd, self.home, wsl=eff_wsl) > 0):
+                    continue
+                if _extract_claude_sid_from_argv(argv_by_pid.get(pid, ())) == cand.session_id:
+                    return True
+                pstart = ps_starts.get(pid, 0.0)
+                if pstart <= 0.0 or cand.jsonl_mtime <= 0.0 or cand.jsonl_mtime >= pstart - PROC_START_TOLERANCE_SEC:
+                    return True
+            return False
         return True
 
     def _filter_by_title_affinity(
@@ -3598,7 +3973,7 @@ class SessionTracker:
             tty_arg = norm_tty[5:] if norm_tty.startswith("/dev/") else norm_tty
             try:
                 r = subprocess.run(
-                    ["ps", "-ww", "-o", "pid=,ppid=,stat=,tty=,args=", "-t", tty_arg],
+                    ["ps", "-ww", "-o", "pid=,ppid=,stat=,tty=,etime=,args=", "-t", tty_arg],
                     stdin=subprocess.DEVNULL,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.DEVNULL,
@@ -4061,7 +4436,7 @@ class SessionTracker:
                     ssh_proc_host=ssh_tty_host,
                 )
                 return True, self._return_remote_fg(rfg_tty)
-            tty_hit, stop_fallback = _resolve_by_window_tty(
+            tty_hit, stop_fallback, tty_ev = _resolve_by_window_tty_detailed(
                 rctx.norm_tty,
                 norm_cwd=rctx.norm_cwd,
                 window_pid=rctx.window_pid,
@@ -4071,6 +4446,8 @@ class SessionTracker:
                 proc_root=self.proc_root,
                 claimed_claude_sids=rctx.claimed_claude,
             )
+            if tty_ev is not None:
+                rctx.route_evidence = tty_ev
             if tty_hit is not None or stop_fallback:
                 return True, tty_hit
 
@@ -4175,19 +4552,24 @@ class SessionTracker:
                 ):
                     return None
                 return pane_rem_match
+            pane_ev_box: list[RouteEvidence] = []
             pane_res = self._resolve_tmux_active_pane(
                 active_pane,
                 rctx.rt_dirs,
                 window_title=rctx.eff_title,
                 claimed_claude=rctx.claimed_claude,
+                evidence_out=pane_ev_box,
             )
             if not tmux_is_scoped and not self._tmux_target_matches_unscoped_title(
                 rctx.eff_title, active_pane, pane_res
             ):
                 return None
+            if pane_ev_box:
+                rctx.route_evidence = pane_ev_box[0]
             return pane_res
 
         is_pane_rem, pane_rem_match = self._check_active_pane_remote(rctx, active_pane)
+        pane_ev_box2: list[RouteEvidence] = []
         pane_hit, pane_authoritative_empty = (
             (None, True)
             if is_pane_rem
@@ -4196,9 +4578,12 @@ class SessionTracker:
                 rctx.rt_dirs,
                 window_title=rctx.eff_title,
                 claimed_claude=rctx.claimed_claude,
+                evidence_out=pane_ev_box2,
             )
         )
         if rctx.outer_hint_owned_by_tmux or rctx.tty_matches_tmux_client:
+            if not is_pane_rem and pane_ev_box2:
+                rctx.route_evidence = pane_ev_box2[0]
             return pane_rem_match if is_pane_rem else pane_hit
         if rctx.is_real_darwin:
             non_tmux_cands = self._filter_by_title_affinity(
@@ -4216,6 +4601,8 @@ class SessionTracker:
                 rctx.eff_title, active_pane, pane_rem_match if is_pane_rem else pane_hit
             ):
                 return None
+            if not is_pane_rem and pane_ev_box2:
+                rctx.route_evidence = pane_ev_box2[0]
             return pane_rem_match if is_pane_rem else pane_hit
         tmux_bound_keys = _collect_tmux_bound_session_keys(rctx.rt_dirs)
         if pane_hit is not None:
@@ -4266,6 +4653,8 @@ class SessionTracker:
                 rctx.eff_title, active_pane, pane_hit
             ):
                 return None
+            if pane_ev_box2:
+                rctx.route_evidence = pane_ev_box2[0]
             return pane_hit
         filtered_fb = self._filter_by_title_affinity(
             non_tmux_cands or all_fallback, rctx.eff_title, scoped=bool(rctx.norm_cwd)
@@ -4338,6 +4727,29 @@ class SessionTracker:
         if rctx.stale_hint_fallthrough or (rctx.is_real_darwin and rctx.window_pid > 0):
             return None
 
+        if rctx.is_real_darwin:
+            if rctx.darwin_ps_rows is None:
+                rctx.darwin_ps_rows = self._list_darwin_user_ps_rows()
+            live_cands = self._scan_darwin_live_non_tmux_sessions(
+                rctx.tmux_snap,
+                claimed_claude=rctx.claimed_claude,
+                rows=rctx.darwin_ps_rows,
+            )
+            reg_cands = _scan_nonproc_fallback_sessions(
+                self.home,
+                rctx.rt_dirs,
+                window_cwd=rctx.norm_cwd,
+                check_pid_alive=True,
+                include_unhooked_storage=False,
+            )
+            by_k: dict[str, SessionMatch] = {c.session_key: c for c in live_cands}
+            for c in reg_cands:
+                by_k.setdefault(c.session_key, c)
+            darwin_cands = self._filter_by_title_affinity(
+                list(by_k.values()), rctx.eff_title, scoped=bool(rctx.norm_cwd)
+            )
+            return _disambiguate_candidates(darwin_cands, rctx.eff_title, rctx.norm_cwd, self.home)
+
         fallback_cands = _scan_nonproc_fallback_sessions(
             self.home,
             rctx.rt_dirs,
@@ -4348,6 +4760,21 @@ class SessionTracker:
             fallback_cands, rctx.eff_title, scoped=bool(rctx.norm_cwd)
         )
         return _disambiguate_candidates(fallback_cands, rctx.eff_title, rctx.norm_cwd, self.home)
+
+    def _commit_route_evidence(self, ev: RouteEvidence | None = None) -> None:
+        rem = bool(getattr(self._tls, "last_sync_remote_vetoed", False))
+        drift = bool(getattr(self._tls, "last_sync_target_drifted", False))
+        if rem or drift or ev is None:
+            self._tls.last_route_evidence = RouteEvidence(
+                remote_vetoed=rem,
+                target_drifted=drift,
+            )
+            return
+        self._tls.last_route_evidence = replace(
+            ev,
+            remote_vetoed=rem,
+            target_drifted=drift,
+        )
 
     def resolve_session(
         self,
@@ -4365,230 +4792,237 @@ class SessionTracker:
         """Resolve foreground main CLI session via Phase 0 Remote Veto, title O(1) lookup, tmux active pane, TTY/CWD, or fallback."""
         self._tls.last_sync_remote_vetoed = False
         self._tls.last_sync_target_drifted = False
+        self._tls.last_route_evidence = RouteEvidence()
         with self._lock:
-            orig_tmux_pane = (tmux_pane or "").strip()
-            orig_tmux_sock = (tmux_socket or "").strip()
-            rt_dirs = self._candidate_runtime_dirs()
-            norm_tty = normalize_tty_path(window_tty)
-            tmux_snap: TmuxServerSnapshot | None = None
-            pinned_tmux_target: tuple[TmuxClientInfo, TmuxPaneInfo] | None = None
-            if orig_tmux_pane:
-                tmux_snap = self._probe_tmux(rt_dirs=rt_dirs)
-                check_target = self._select_active_tmux_target(
-                    tmux_snap,
-                    window_title,
-                    window_tty=norm_tty,
-                    window_pid=window_pid,
-                    allowed_client_ttys=((norm_tty,) if norm_tty else None),
-                    allowed_client_pids=None,
-                )
-                if (
-                    orig_tmux_sock
-                    and not norm_tty
-                    and (
-                        check_target is None
-                        or (
-                            check_target[1].socket_path
-                            and not _same_tmux_server(orig_tmux_sock, check_target[1].socket_path)
-                        )
-                    )
-                ):
-                    scoped_c = tuple(
-                        c
-                        for c in tmux_snap.clients
-                        if not c.socket_path or _same_tmux_server(c.socket_path, orig_tmux_sock)
-                    )
-                    scoped_p = tuple(
-                        p
-                        for p in tmux_snap.panes
-                        if not p.socket_path or _same_tmux_server(p.socket_path, orig_tmux_sock)
-                    )
+            rctx: _ResolveCtx | None = None
+            try:
+                orig_tmux_pane = (tmux_pane or "").strip()
+                orig_tmux_sock = (tmux_socket or "").strip()
+                rt_dirs = self._candidate_runtime_dirs()
+                norm_tty = normalize_tty_path(window_tty)
+                tmux_snap: TmuxServerSnapshot | None = None
+                pinned_tmux_target: tuple[TmuxClientInfo, TmuxPaneInfo] | None = None
+                if orig_tmux_pane:
+                    tmux_snap = self._probe_tmux(rt_dirs=rt_dirs)
                     check_target = self._select_active_tmux_target(
-                        TmuxServerSnapshot(clients=scoped_c, panes=scoped_p),
+                        tmux_snap,
                         window_title,
                         window_tty=norm_tty,
                         window_pid=window_pid,
+                        allowed_client_ttys=((norm_tty,) if norm_tty else None),
+                        allowed_client_pids=None,
                     )
-                if check_target is None:
-                    self._tls.last_sync_target_drifted = True
-                    return None
-                act_client, act_pane = check_target
-                if (
-                    act_pane.pane_id != orig_tmux_pane
-                    or (
+                    if (
                         orig_tmux_sock
-                        and act_pane.socket_path
-                        and not _same_tmux_server(orig_tmux_sock, act_pane.socket_path)
+                        and not norm_tty
+                        and (
+                            check_target is None
+                            or (
+                                check_target[1].socket_path
+                                and not _same_tmux_server(orig_tmux_sock, check_target[1].socket_path)
+                            )
+                        )
+                    ):
+                        scoped_c = tuple(
+                            c
+                            for c in tmux_snap.clients
+                            if not c.socket_path or _same_tmux_server(c.socket_path, orig_tmux_sock)
+                        )
+                        scoped_p = tuple(
+                            p
+                            for p in tmux_snap.panes
+                            if not p.socket_path or _same_tmux_server(p.socket_path, orig_tmux_sock)
+                        )
+                        check_target = self._select_active_tmux_target(
+                            TmuxServerSnapshot(clients=scoped_c, panes=scoped_p),
+                            window_title,
+                            window_tty=norm_tty,
+                            window_pid=window_pid,
+                        )
+                    if check_target is None:
+                        self._tls.last_sync_target_drifted = True
+                        return None
+                    act_client, act_pane = check_target
+                    if (
+                        act_pane.pane_id != orig_tmux_pane
+                        or (
+                            orig_tmux_sock
+                            and act_pane.socket_path
+                            and not _same_tmux_server(orig_tmux_sock, act_pane.socket_path)
+                        )
+                        or (
+                            norm_tty
+                            and act_client.client_tty
+                            and not _tty_matches(act_client.client_tty, norm_tty)
+                        )
+                    ):
+                        self._tls.last_sync_target_drifted = True
+                        return None
+                    pinned_tmux_target = check_target
+
+                done_p0, res_p0 = self._resolve_phase0_window_veto(
+                    window_title,
+                    window_process=window_process,
+                    bundle_id=bundle_id,
+                    document=document,
+                )
+                if done_p0:
+                    return res_p0
+
+                eff_wsl = _effective_is_wsl(env=self.env)
+                norm_cwd = (
+                    ""
+                    if is_wsl_slow_mount_path(window_cwd, wsl=eff_wsl)
+                    else _normalize_cwd(window_cwd)
+                )
+                hint = parse_window_title_hint(window_title)
+                if tmux_snap is None:
+                    tmux_snap = self._probe_tmux(rt_dirs=rt_dirs)
+                has_proc = self.proc_root is not None and self.proc_root.is_dir()
+                is_real_proc = has_proc and self.proc_root == Path("/proc")
+                is_real_darwin = not has_proc and self.proc_root == Path("/proc")
+                claimed_claude = (
+                    _collect_live_claimed_claude_sids(rt_dirs, self.proc_root)
+                    if self.proc_root is not None
+                    else {}
+                )
+
+                all_tmux_pids: set[int] = set()
+                if has_proc and self.proc_root is not None and (tmux_snap.panes or tmux_snap.clients):
+                    roots = [p.pane_pid for p in tmux_snap.panes if p.pane_pid > 1] + [
+                        c.client_pid for c in tmux_snap.clients if c.client_pid > 1
+                    ]
+                    all_tmux_pids = _collect_descendant_pids(self.proc_root, roots)
+                    for p in tmux_snap.panes:
+                        if p.pane_pid <= 1 and p.pane_tty:
+                            all_tmux_pids.update(_collect_pane_pids(self.proc_root, 0, p.pane_tty))
+
+                rctx = _ResolveCtx(
+                    window_title=window_title,
+                    window_pid=window_pid,
+                    window_process=window_process,
+                    bundle_id=bundle_id,
+                    document=document,
+                    rt_dirs=rt_dirs,
+                    norm_tty=norm_tty,
+                    norm_cwd=norm_cwd,
+                    hint=hint,
+                    tmux_snap=tmux_snap,
+                    has_proc=has_proc,
+                    is_real_proc=is_real_proc,
+                    is_real_darwin=is_real_darwin,
+                    claimed_claude=claimed_claude,
+                    all_tmux_pids=all_tmux_pids,
+                )
+
+                if not rctx.norm_tty and window_pid > 0 and (hint is None or bool(tmux_snap.clients)):
+                    self._ensure_resolve_darwin_ptys(rctx)
+
+                if pinned_tmux_target is not None:
+                    rctx.active_target = pinned_tmux_target
+                else:
+                    rctx.active_target = self._select_active_tmux_target(
+                        tmux_snap,
+                        window_title,
+                        window_tty=rctx.norm_tty,
+                        window_pid=window_pid,
+                        allowed_client_ttys=(
+                            rctx.darwin_win_tab_ttys if len(rctx.darwin_win_tab_ttys) > 1 else None
+                        ),
+                        allowed_client_pids=(
+                            rctx.darwin_win_desc_pids if len(rctx.darwin_win_tab_ttys) > 1 else None
+                        ),
                     )
-                    or (
-                        norm_tty
-                        and act_client.client_tty
-                        and not _tty_matches(act_client.client_tty, norm_tty)
+
+                rctx.outer_hint_owned_by_tmux = bool(
+                    hint is not None
+                    and rctx.active_target is not None
+                    and self._outer_hint_belongs_to_tmux(window_title, hint, rctx.active_target[1])
+                )
+                early_tty_is_tmux_client = bool(
+                    rctx.norm_tty
+                    and any(
+                        c.client_tty and _tty_matches(c.client_tty, rctx.norm_tty)
+                        for c in tmux_snap.clients
+                    )
+                )
+                if rctx.norm_tty and not early_tty_is_tmux_client and (has_proc or is_real_darwin):
+                    ssh_tty_early = self._find_tty_ssh_target(
+                        rctx.norm_tty, has_proc=has_proc, darwin_ps_rows=rctx.darwin_ps_rows
+                    )
+                    if ssh_tty_early is not None:
+                        rfg_early = detect_remote_foreground(
+                            window_title or "",
+                            window_process=window_process,
+                            bundle_id=bundle_id,
+                            document=document,
+                            local_hostnames=self._local_hostnames,
+                            ssh_proc_host=ssh_tty_early,
+                            is_macos=is_real_darwin,
+                        )
+                        return self._return_remote_fg(rfg_early)
+
+                if (
+                    hint is not None
+                    and rctx.active_target is not None
+                    and not rctx.outer_hint_owned_by_tmux
+                    and any(
+                        p.pane_id != rctx.active_target[1].pane_id
+                        and _same_tmux_server(p.socket_path, rctx.active_target[1].socket_path)
+                        and self._outer_hint_belongs_to_tmux(window_title, hint, p)
+                        for p in tmux_snap.panes
                     )
                 ):
-                    self._tls.last_sync_target_drifted = True
-                    return None
-                pinned_tmux_target = check_target
+                    rctx.outer_hint_owned_by_tmux = True
+                    rctx.neutralize_outer_title = True
 
-            done_p0, res_p0 = self._resolve_phase0_window_veto(
-                window_title,
-                window_process=window_process,
-                bundle_id=bundle_id,
-                document=document,
-            )
-            if done_p0:
-                return res_p0
+                if hint is not None and not rctx.outer_hint_owned_by_tmux:
+                    done_h, res_h = self._resolve_explicit_title_hint(
+                        rctx, early_tty_is_tmux_client=early_tty_is_tmux_client
+                    )
+                    if done_h:
+                        return res_h
 
-            eff_wsl = _effective_is_wsl(env=self.env)
-            norm_cwd = (
-                ""
-                if is_wsl_slow_mount_path(window_cwd, wsl=eff_wsl)
-                else _normalize_cwd(window_cwd)
-            )
-            hint = parse_window_title_hint(window_title)
-            if tmux_snap is None:
-                tmux_snap = self._probe_tmux(rt_dirs=rt_dirs)
-            has_proc = self.proc_root is not None and self.proc_root.is_dir()
-            is_real_proc = has_proc and self.proc_root == Path("/proc")
-            is_real_darwin = not has_proc and self.proc_root == Path("/proc")
-            claimed_claude = (
-                _collect_live_claimed_claude_sids(rt_dirs, self.proc_root)
-                if self.proc_root is not None
-                else {}
-            )
-
-            all_tmux_pids: set[int] = set()
-            if has_proc and self.proc_root is not None and (tmux_snap.panes or tmux_snap.clients):
-                roots = [p.pane_pid for p in tmux_snap.panes if p.pane_pid > 1] + [
-                    c.client_pid for c in tmux_snap.clients if c.client_pid > 1
-                ]
-                all_tmux_pids = _collect_descendant_pids(self.proc_root, roots)
-                for p in tmux_snap.panes:
-                    if p.pane_pid <= 1 and p.pane_tty:
-                        all_tmux_pids.update(_collect_pane_pids(self.proc_root, 0, p.pane_tty))
-
-            rctx = _ResolveCtx(
-                window_title=window_title,
-                window_pid=window_pid,
-                window_process=window_process,
-                bundle_id=bundle_id,
-                document=document,
-                rt_dirs=rt_dirs,
-                norm_tty=norm_tty,
-                norm_cwd=norm_cwd,
-                hint=hint,
-                tmux_snap=tmux_snap,
-                has_proc=has_proc,
-                is_real_proc=is_real_proc,
-                is_real_darwin=is_real_darwin,
-                claimed_claude=claimed_claude,
-                all_tmux_pids=all_tmux_pids,
-            )
-
-            if not rctx.norm_tty and window_pid > 0 and (hint is None or bool(tmux_snap.clients)):
+                rctx.eff_title = (
+                    ""
+                    if (rctx.stale_hint_fallthrough or rctx.neutralize_outer_title)
+                    else (window_title or "")
+                )
                 self._ensure_resolve_darwin_ptys(rctx)
 
-            if pinned_tmux_target is not None:
-                rctx.active_target = pinned_tmux_target
-            else:
-                rctx.active_target = self._select_active_tmux_target(
-                    tmux_snap,
-                    window_title,
-                    window_tty=rctx.norm_tty,
-                    window_pid=window_pid,
-                    allowed_client_ttys=(
-                        rctx.darwin_win_tab_ttys if len(rctx.darwin_win_tab_ttys) > 1 else None
-                    ),
-                    allowed_client_pids=(
-                        rctx.darwin_win_desc_pids if len(rctx.darwin_win_tab_ttys) > 1 else None
-                    ),
-                )
-
-            rctx.outer_hint_owned_by_tmux = bool(
-                hint is not None
-                and rctx.active_target is not None
-                and self._outer_hint_belongs_to_tmux(window_title, hint, rctx.active_target[1])
-            )
-            early_tty_is_tmux_client = bool(
-                rctx.norm_tty
-                and any(
-                    c.client_tty and _tty_matches(c.client_tty, rctx.norm_tty)
-                    for c in tmux_snap.clients
-                )
-            )
-            if rctx.norm_tty and not early_tty_is_tmux_client and (has_proc or is_real_darwin):
-                ssh_tty_early = self._find_tty_ssh_target(
-                    rctx.norm_tty, has_proc=has_proc, darwin_ps_rows=rctx.darwin_ps_rows
-                )
-                if ssh_tty_early is not None:
-                    rfg_early = detect_remote_foreground(
-                        window_title or "",
-                        window_process=window_process,
-                        bundle_id=bundle_id,
-                        document=document,
-                        local_hostnames=self._local_hostnames,
-                        ssh_proc_host=ssh_tty_early,
-                        is_macos=is_real_darwin,
+                if not orig_tmux_pane and (
+                    rctx.stale_hint_fallthrough or rctx.norm_tty or len(rctx.darwin_win_tab_ttys) > 1
+                ):
+                    rctx.active_target = self._select_active_tmux_target(
+                        tmux_snap,
+                        rctx.eff_title,
+                        window_tty=rctx.norm_tty,
+                        window_pid=window_pid,
+                        allowed_client_ttys=(
+                            rctx.darwin_win_tab_ttys if len(rctx.darwin_win_tab_ttys) > 1 else None
+                        ),
+                        allowed_client_pids=(
+                            rctx.darwin_win_desc_pids if len(rctx.darwin_win_tab_ttys) > 1 else None
+                        ),
                     )
-                    return self._return_remote_fg(rfg_early)
 
-            if (
-                hint is not None
-                and rctx.active_target is not None
-                and not rctx.outer_hint_owned_by_tmux
-                and any(
-                    p.pane_id != rctx.active_target[1].pane_id
-                    and _same_tmux_server(p.socket_path, rctx.active_target[1].socket_path)
-                    and self._outer_hint_belongs_to_tmux(window_title, hint, p)
-                    for p in tmux_snap.panes
+                rctx.tty_matches_tmux_client = bool(
+                    rctx.norm_tty
+                    and any(
+                        c.client_tty and _tty_matches(c.client_tty, rctx.norm_tty)
+                        for c in tmux_snap.clients
+                    )
                 )
-            ):
-                rctx.outer_hint_owned_by_tmux = True
-                rctx.neutralize_outer_title = True
+                done_tty, res_tty = self._resolve_scoped_tty_or_window_ssh(rctx)
+                if done_tty:
+                    return res_tty
 
-            if hint is not None and not rctx.outer_hint_owned_by_tmux:
-                done_h, res_h = self._resolve_explicit_title_hint(
-                    rctx, early_tty_is_tmux_client=early_tty_is_tmux_client
-                )
-                if done_h:
-                    return res_h
+                if rctx.active_target is not None:
+                    return self._resolve_active_tmux_phase(rctx)
 
-            rctx.eff_title = (
-                ""
-                if (rctx.stale_hint_fallthrough or rctx.neutralize_outer_title)
-                else (window_title or "")
-            )
-            self._ensure_resolve_darwin_ptys(rctx)
-
-            if not orig_tmux_pane and (rctx.stale_hint_fallthrough or rctx.norm_tty or len(rctx.darwin_win_tab_ttys) > 1):
-                rctx.active_target = self._select_active_tmux_target(
-                    tmux_snap,
-                    rctx.eff_title,
-                    window_tty=rctx.norm_tty,
-                    window_pid=window_pid,
-                    allowed_client_ttys=(
-                        rctx.darwin_win_tab_ttys if len(rctx.darwin_win_tab_ttys) > 1 else None
-                    ),
-                    allowed_client_pids=(
-                        rctx.darwin_win_desc_pids if len(rctx.darwin_win_tab_ttys) > 1 else None
-                    ),
-                )
-
-            rctx.tty_matches_tmux_client = bool(
-                rctx.norm_tty
-                and any(
-                    c.client_tty and _tty_matches(c.client_tty, rctx.norm_tty)
-                    for c in tmux_snap.clients
-                )
-            )
-            done_tty, res_tty = self._resolve_scoped_tty_or_window_ssh(rctx)
-            if done_tty:
-                return res_tty
-
-            if rctx.active_target is not None:
-                return self._resolve_active_tmux_phase(rctx)
-
-            return self._resolve_non_tmux_proc_or_fallback(rctx)
+                return self._resolve_non_tmux_proc_or_fallback(rctx)
+            finally:
+                self._commit_route_evidence(rctx.route_evidence if rctx is not None else None)
 
     def _touch_state_locked(self, session_key: str) -> None:
         if session_key in self._states:
@@ -5130,6 +5564,142 @@ class SessionTracker:
             return []
         _, top5 = select_cold_start_prior_candidate(cands, max_chars=self.context_max_chars)
         return aggregate_prior_candidates_hotwords(top5) if top5 else []
+
+    def resolve_zero_turn_prior(
+        self,
+        workspace_cwd: str,
+        *,
+        route_evidence: RouteEvidence | None = None,
+        cold_start_fallback: str | None = None,
+        record_pending: bool = True,
+    ) -> tuple[str, tuple[str, ...]]:
+        """Resolve a frozen Layer 2 prior body + Layer 1 hotwords for a zero-turn local CLI terminal.
+
+        Strictly gated on positive interactive CLI process evidence (plain shells and ambiguous
+        multi-CLI terminals return ``("", ())``). When ``record_pending`` is True, caches the
+        selected prior keyed by canonical directory (bounded 16 entries / TTL) so utterance #1
+        seamlessly adopts the exact same frozen bytes once the new session transcript appears.
+        """
+        ev = route_evidence if route_evidence is not None else self.last_route_evidence
+        if (
+            ev.remote_vetoed
+            or ev.target_drifted
+            or ev.zero_turn_ambiguous
+            or not ev.zero_turn_cli
+            or not workspace_cwd
+        ):
+            return "", ()
+        eff_fb = (
+            self.cold_start_fallback
+            if cold_start_fallback is None
+            else (cold_start_fallback or "auto").strip().lower()
+        )
+        if eff_fb == "off":
+            return "", ()
+        canon_cwd = self._canonical_prior_cwd(workspace_cwd, is_remote=False)
+        if not canon_cwd:
+            return "", ()
+        eff_max = self.context_max_chars
+        body_cap = prior_chunk_body_budget(eff_max)
+
+        if eff_fb != "auto" or body_cap <= 0:
+            hw = tuple(
+                self.get_workspace_prior_hotwords(
+                    workspace_cwd, scope="cli", cold_start_fallback=eff_fb
+                )
+            )
+            return "", hw
+
+        now = time.monotonic()
+        with self._lock:
+            existing = self._pending_priors.get(canon_cwd)
+            if (
+                existing is not None
+                and (now - existing.ts) < self._pending_prior_ttl_sec
+                and existing.body_cap == body_cap
+                and existing.prior_chunk
+                and (not existing.cli or existing.cli == ev.zero_turn_cli)
+                and (not existing.focus_id or not ev.focus_id or existing.focus_id == ev.focus_id)
+                and (existing.pid <= 0 or ev.zero_turn_pid <= 0 or existing.pid == ev.zero_turn_pid)
+            ):
+                self._pending_priors.move_to_end(canon_cwd)
+                return existing.prior_chunk, existing.prior_hotwords
+
+        cands = self._get_prior_candidates_cached(workspace_cwd, scope="cli")
+        if not cands:
+            return "", ()
+
+        rt_dirs = self._candidate_runtime_dirs()
+        claimed_claude = (
+            _collect_live_claimed_claude_sids(rt_dirs, self.proc_root)
+            if self.proc_root is not None
+            else {}
+        )
+        eligible: list[dict[str, Any]] = []
+        for cand in cands:
+            c_cli = str(cand.get("cli") or "").strip().lower()
+            c_sid = str(cand.get("session_id") or "").strip().lower()
+            c_mtime = float(cand.get("mtime") or 0.0)
+            if (
+                ev.zero_turn_proc_start > 0.0
+                and c_cli == ev.zero_turn_cli
+                and c_mtime >= ev.zero_turn_proc_start - PROC_START_TOLERANCE_SEC
+            ):
+                # Exclude transcripts created/modified at or after this CLI process started
+                # (could be the nascent current session not yet linked).
+                continue
+            if c_cli == "claude" and c_sid in claimed_claude:
+                owner_pid = claimed_claude[c_sid]
+                if owner_pid > 0 and (ev.zero_turn_pid <= 0 or owner_pid == ev.zero_turn_pid):
+                    continue
+            eligible.append(cand)
+
+        if not eligible:
+            return "", ()
+        best_prior, top5_prior = select_cold_start_prior_candidate(
+            eligible, max_chars=eff_max
+        )
+        prior_hw = tuple(aggregate_prior_candidates_hotwords(top5_prior)) if top5_prior else ()
+        best_turns = (
+            (best_prior.get("tail_turns") or best_prior.get("turns") or ())
+            if best_prior is not None
+            else ()
+        )
+        prior_chunk = (
+            format_prior_turns_body(
+                best_turns,
+                max_chars=body_cap,
+                max_turns=COLD_START_PRIOR_MAX_TURNS,
+            )
+            if best_turns
+            else ""
+        )
+        if prior_chunk and record_pending and best_prior is not None:
+            source_sid = str(best_prior.get("session_id") or "").strip().lower()
+            now_w = time.monotonic()
+            entry = _PendingPriorEntry(
+                ts=now_w,
+                source_sid=source_sid,
+                prior_chunk=prior_chunk,
+                prior_hotwords=prior_hw,
+                body_cap=body_cap,
+                focus_id=ev.focus_id,
+                cli=ev.zero_turn_cli,
+                pid=ev.zero_turn_pid,
+            )
+            with self._lock:
+                expired = [
+                    k
+                    for k, v in self._pending_priors.items()
+                    if (now_w - v.ts) >= self._pending_prior_ttl_sec
+                ]
+                for k in expired:
+                    self._pending_priors.pop(k, None)
+                self._pending_priors[canon_cwd] = entry
+                self._pending_priors.move_to_end(canon_cwd)
+                while len(self._pending_priors) > self._pending_prior_max_entries:
+                    self._pending_priors.popitem(last=False)
+        return prior_chunk, prior_hw
 
     def _build_remote_req_and_key(
         self,
@@ -5837,7 +6407,40 @@ class SessionTracker:
                 and not state.cold_start_prior_retired
                 and not state.cold_start_prior_checked
             ):
-                want_prior_chunk = True
+                # Seamless 0th -> 1st utterance handoff: adopt the directory's pending frozen prior
+                # when it is still valid, budget-matched, focus/CLI-compatible, and not this session itself.
+                adopted_pending = False
+                if prior_scope == "cli" and target_canon_cwd and state.remote_compaction_count == 0:
+                    pending = self._pending_priors.get(target_canon_cwd)
+                    cur_ev = self.last_route_evidence
+                    if pending is not None:
+                        now_p = time.monotonic()
+                        if (now_p - pending.ts) >= self._pending_prior_ttl_sec:
+                            self._pending_priors.pop(target_canon_cwd, None)
+                        elif (
+                            pending.prior_chunk
+                            and pending.body_cap == body_cap_now
+                            and pending.source_sid != state_sid.lower()
+                            and (not pending.cli or pending.cli == state_cli)
+                            and (
+                                not pending.focus_id
+                                or not cur_ev.focus_id
+                                or pending.focus_id == cur_ev.focus_id
+                            )
+                        ):
+                            state.cold_start_prior_chunk = pending.prior_chunk
+                            state.cold_start_prior_checked = True
+                            state.cold_start_prior_cwd = target_canon_cwd
+                            if (
+                                pending.prior_hotwords
+                                and not state.cold_start_prior_hotwords_checked
+                            ):
+                                state.cold_start_prior_hotwords = pending.prior_hotwords
+                                state.cold_start_prior_hotwords_checked = True
+                            self._pending_priors.pop(target_canon_cwd, None)
+                            adopted_pending = True
+                if not adopted_pending:
+                    want_prior_chunk = True
             if (
                 allow_cold_start_prior
                 and eff_fb != "off"
@@ -6016,6 +6619,7 @@ class SessionTracker:
         t0 = time.monotonic()
         self._tls.last_sync_remote_vetoed = False
         self._tls.last_sync_target_drifted = False
+        self._tls.last_route_evidence = RouteEvidence()
         with self._lock:
             eff_match = (
                 match
@@ -6036,6 +6640,7 @@ class SessionTracker:
                 return None
         if eff_match.origin == "remote":
             self._tls.last_sync_remote_vetoed = True
+            self._commit_route_evidence(None)
             resolve_ms = max(0, int(round((time.monotonic() - t0) * 1000)))
             return self._sync_remote_match(
                 eff_match,
@@ -6050,6 +6655,41 @@ class SessionTracker:
             include_git_info=include_git_info,
             cold_start_fallback=cold_start_fallback,
         )
+
+    def sync_session_with_route(
+        self,
+        match: SessionMatch | None = None,
+        *,
+        window_title: str = "",
+        window_tty: str = "",
+        window_cwd: str = "",
+        window_pid: int = 0,
+        window_process: str = "",
+        bundle_id: str = "",
+        document: str = "",
+        tmux_socket: str = "",
+        tmux_pane: str = "",
+        include_git_info: bool = True,
+        cancel_token: Any = None,
+        cold_start_fallback: str | None = None,
+    ) -> tuple[SessionSnapshot | None, RouteEvidence]:
+        """Same as ``sync_session``, also returning the same-pass ``RouteEvidence``."""
+        snap = self.sync_session(
+            match,
+            window_title=window_title,
+            window_tty=window_tty,
+            window_cwd=window_cwd,
+            window_pid=window_pid,
+            window_process=window_process,
+            bundle_id=bundle_id,
+            document=document,
+            tmux_socket=tmux_socket,
+            tmux_pane=tmux_pane,
+            include_git_info=include_git_info,
+            cancel_token=cancel_token,
+            cold_start_fallback=cold_start_fallback,
+        )
+        return snap, self.last_route_evidence
 
     @staticmethod
     def _resolve_prior_chunk_for_window_locked(

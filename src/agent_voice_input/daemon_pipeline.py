@@ -749,6 +749,7 @@ class _Stage1State:
     snap: SessionSnapshot | None = None
     workspace_cwd: str = ""
     vocabulary_hints: str = ""
+    unbound_prior_chunk: str = ""
     remote_vetoed: bool = False
     asr_ctx_dialog: str = ""
     sync_ms: int = 0
@@ -1156,6 +1157,15 @@ def _maybe_spawn_utterance_archive(
         return None
 
 
+def _is_ephemeral_workspace_snapshot(snap: SessionSnapshot | None) -> bool:
+    """Return True for synthetic workspace-only snapshots that must never own a stateful ACP thread."""
+    if snap is None:
+        return False
+    cli = (getattr(snap.match, "cli", "") or "").strip().lower()
+    matched_by = (getattr(snap.match, "matched_by", "") or "").strip().lower()
+    return cli == "workspace" or matched_by == "remote_cwd_only"
+
+
 def _resolve_stage1_context(
     st: _Stage1State,
     *,
@@ -1211,21 +1221,49 @@ def _resolve_stage1_context(
                 cold_start_fallback=cfg.refiner.cold_start_fallback,
             )
         st.remote_vetoed = bool(getattr(tracker, "last_sync_remote_vetoed", False))
+        route_ev = getattr(tracker, "last_route_evidence", None)
+        eff_ws_raw = (
+            (getattr(route_ev, "resolved_cwd", "") or getattr(route_ev, "tmux_pane_cwd", ""))
+            if route_ev is not None
+            else ""
+        ) or win.cwd
         if (
             st.snap is None
             and window_title_override is None
-            and win.cwd
+            and eff_ws_raw
             and not st.remote_vetoed
             and not getattr(tracker, "last_sync_target_drifted", False)
         ):
             eff_wsl = _effective_is_wsl(env=env)
-            safe_cwd = _resolve_safe_local_dir(win.cwd, wsl=eff_wsl)
+            safe_cwd = _resolve_safe_local_dir(eff_ws_raw, wsl=eff_wsl)
             if safe_cwd and not _is_broad_or_unsafe_workspace_dir(
                 safe_cwd, getattr(tracker, "home", None), wsl=eff_wsl
             ):
                 st.workspace_cwd = safe_cwd
                 extra_hw = tracker.build_workspace_hotwords(st.workspace_cwd)
-                if cfg.refiner.cold_start_fallback != "off" and (
+                has_zt_cli = bool(
+                    route_ev is not None
+                    and getattr(route_ev, "zero_turn_cli", "")
+                    and not getattr(route_ev, "zero_turn_ambiguous", False)
+                )
+                if (
+                    has_zt_cli
+                    and cfg.refiner.cold_start_fallback != "off"
+                    and (zt_fn := getattr(tracker, "resolve_zero_turn_prior", None)) is not None
+                ):
+                    zt_prior_chunk, zt_prior_hw = zt_fn(
+                        st.workspace_cwd,
+                        route_evidence=route_ev,
+                        cold_start_fallback=cfg.refiner.cold_start_fallback,
+                        record_pending=(audio_source != "probe_route"),
+                    )
+                    if zt_prior_hw:
+                        extra_hw = _dedupe_hotwords_ci([*extra_hw, *zt_prior_hw])
+                        st.ctx_fallback = "prior_hotwords"
+                    if zt_prior_chunk:
+                        st.unbound_prior_chunk = zt_prior_chunk
+                        st.ctx_fallback = "prior_session"
+                elif cfg.refiner.cold_start_fallback != "off" and (
                     prior_hw_fn := getattr(tracker, "get_workspace_prior_hotwords", None)
                 ) is not None:
                     if prior_hw := prior_hw_fn(
@@ -1362,6 +1400,7 @@ def _resolve_stage1_context(
             mode=eff_mode,
             workspace_cwd=st.workspace_cwd,
             vocabulary_hints=st.vocabulary_hints,
+            unbound_prior_chunk=st.unbound_prior_chunk,
         )
         if eff_mode != "general" and any(
             b.startswith("<prior_session_reference") for b in asr_ctx.context_blocks
@@ -1482,7 +1521,12 @@ def _execute_stage1(
     ):
         t_prep0 = time.monotonic()
         try:
-            prep_fn(st.snap.session_key if st.snap else "")
+            prep_skey = (
+                ""
+                if _is_ephemeral_workspace_snapshot(st.snap)
+                else (st.snap.session_key if st.snap else "")
+            )
+            prep_fn(prep_skey)
         except Exception:
             pass
         st.prep_ms = _elapsed_ms(t_prep0)
@@ -1671,13 +1715,14 @@ def run_pipeline_once(
             if _will_run_stage2_refiner(cfg, eff_refiner, st.asr_res) and on_stage is not None:
                 on_stage("refining")
             real_skey = st.snap.session_key if st.snap else ""
-            ref_session_key = "" if isolate_refiner_session else real_skey
+            is_ephemeral_ws = _is_ephemeral_workspace_snapshot(st.snap)
+            ref_session_key = "" if (isolate_refiner_session or is_ephemeral_ws) else real_skey
             ref_tracker: Any = eff_tracker
             ref_workspace_cwd = st.workspace_cwd
             ref_fallback_ctx = st.asr_ctx_dialog
-            if isolate_refiner_session and real_skey:
+            if (isolate_refiner_session or is_ephemeral_ws) and real_skey:
                 # Deliberate exception: pass empty session_key so stateful refiners (e.g. AgyRefiner)
-                # run statelessly without touching/evicting live session slots while keeping real st.snap context.
+                # run statelessly without sharing/evicting ACP threads while keeping real st.snap context.
                 ref_tracker = _IsolatedSessionTrackerView(eff_tracker, real_skey)
                 if not ref_workspace_cwd and st.snap is not None and st.snap.match.cwd:
                     ref_workspace_cwd = st.snap.match.cwd
@@ -1692,6 +1737,8 @@ def run_pipeline_once(
             }
             if st.vocabulary_hints:
                 refine_kw["vocabulary_hints"] = st.vocabulary_hints
+            if st.unbound_prior_chunk:
+                refine_kw["unbound_prior_chunk"] = st.unbound_prior_chunk
             ref_res = eff_refiner.refine(st.asr_res, **refine_kw)
             cand_text = (ref_res.text.strip() if ref_res else "") or st.asr_res.text.strip()
             if (c_rsn := _cancel_reason()) or (
@@ -1878,6 +1925,7 @@ def run_probe_route_request(
             tracker=probe_tracker if (st.snap is not None or st.workspace_cwd) else None,
             fallback_context=st.asr_ctx_dialog,
             workspace_cwd=st.workspace_cwd,
+            unbound_prior_chunk=st.unbound_prior_chunk,
         )
         if any(b.startswith("<prior_session_reference") for b in ctx_blocks):
             st.ctx_fallback = "prior_session"
