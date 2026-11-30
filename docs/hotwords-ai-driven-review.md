@@ -1,6 +1,6 @@
 # AI 驱动的热词增量复盘设计
 
-个人热词表如果只进不出或缺乏真实口述反馈，很容易陷入两难：完全靠手工记忆补词会漏掉大量日常高频误听；而让运行期精修模型在后台自动猜词直接改写词表，又会引入脏词声学偏置与窄配额挤占。本文档说明 `agent-voice-input` 如何通过「确定性去噪去重 + 常规档 AI 阅读 B1 干净切片 + 确定性原文硬校验 + 四态人工裁决」闭环，在零运行期开销、零隐私正文落盘的前提下完成个人热词的持续演进。
+个人热词表如果只进不出或缺乏真实口述反馈，很容易陷入两难：完全靠手工记忆补词会漏掉大量日常高频误听；而让运行期精修模型在后台自动猜词直接改写词表，又会引入脏词声学偏置与窄配额挤占。本文档说明 `agent-voice-input` 如何通过「确定性去噪去重 + 常规档 AI 阅读 B1 干净切片 + 确定性原文硬校验 + 四态人工裁决」闭环，在零运行期开销、持久状态零隐私正文落盘的前提下完成个人热词的持续演进。
 
 ---
 
@@ -27,7 +27,7 @@
 | :--- | :--- | :--- | :--- |
 | `hotwords/personal.txt` | `256 KiB` / `2,000` 条 | 用户 / CLI / `apply`（需人工确认）；守护进程只读热加载 | **运行期唯一生效真源**。保持纯文本所见即所得（`!置顶`、`规范词 <- 误听形`、`#` 注释），绝不混写频次、时间戳等机器状态。 |
 | `hotwords/suppress.txt` | `256 KiB` / `2,000` 条规则 | 用户 / `apply`（当裁决 `reject` 时追加） | **永久拒收黑名单**。拦截不希望再被推荐的整词或危险误听别名；Stage 1 与 Stage 2 运行期热路径**绝不读取**，零识别开销。 |
-| `hotwords-review.json` | `2 MiB` | `review_cycle.py` 独占维护 | **纯本机增量状态**。记录各源游标、已处理事件短哈希、词条建档日期、`watchlist` 与 `pending_proposal`；随时删除仅退回近 30 天无损重扫，绝不损毁人工词表。 |
+| `hotwords-review.json` | `2 MiB` | `review_cycle.py` 独占维护 | **纯本机增量状态**。记录各源游标、已处理事件短哈希、词条建档日期、`watchlist` 与 `pending_proposal`；删除该文件绝不损毁 `personal.txt` 与 `suppress.txt` 两张人工词表，但会清空未审 `pending_proposal`、`defer` 冷却记录与 `term_first_known` 建档词龄并退回近 30 天重扫。 |
 
 **符号链接安全契约**：允许将整个 `hotwords/` 目录（或整个 `~/.agent-voice-input` 家目录）软链至同一 UID 下的受版本管理 dotfiles 仓库，实现多机同步 `personal.txt` 与 `suppress.txt`；但 `personal.txt`、`suppress.txt` 与 `hotwords-review.json` **单文件自身严禁为符号链接**（读写侧统一以 `lstat` + `O_NOFOLLOW` 拦截），防止跨目录覆盖意外目标。
 
@@ -95,7 +95,7 @@
 2. **同会话子串匹配（`tier1_substring`）**：当归一化长度 `>= 8` 且作为子串出现在该轮剩余未认领文本中时命中，覆盖“用户在一次提问中连续口述多段”或“口述前后手动敲字补充”的高频场景，并在剩余缓冲中扣减已匹配片段防止重复认领。
 3. **长句 `user_revert` 反证识别（`tier1_fuzzy_revert`）**：当归一化长度 `>= 20`、未命中前两级，但在窗口内存在**唯一**一条 `SequenceMatcher` 相似度 `>= 0.90` 的提交文本时，比对精修终稿 `final` 与用户最终发出的 `submitted_user`：
    - 提取词级替换差异、单字同音回改的 `±2` 字上下文短语（如精修误改为某专业词后被用户手动改回日常词），以及 `draft -> final -> submitted_user` 还原链；
-   - 一旦确认存在回改（`user_revert = true`），`verify` 会在全量事件索引中检索该词对的反证指针写入 `revert_refs`，**阻断该词条或别名进入 `pending_proposal`（含禁止后续从 `watchlist` 跨夜晋升）**。
+   - 一旦确认存在回改（`user_revert = true`），`verify` 会在全量事件索引（`_scan_all_revert_refs`）中检索该 `(canonical, wrong)` 词对的反证指针写入 `revert_refs`，**自动阻断对应误听别名（`add_alias`）进入 `pending_proposal`**（含禁止后续从 `watchlist` 跨夜晋升，以及在多晚合并时将已累积 `revert_refs` 的待审项降回 `watchlist`）。
 
 ### 3.2 Tier 2：无会话 ID 同机唯一匹配与 `uncertain_match` 遮蔽
 
@@ -103,7 +103,7 @@
 
 - **严格同主机隔离（Same-host only）**，精确时间窗收紧至 **`[-2m, +10m]`**，且要求归一化长度 **`>= 12`**；
 - 仅当窗口内存在**唯一**精确或子串命中（且无仅具日期精度的模糊同文干扰）时才合并为配对事件；
-- 若出现多候选并列或时间戳仅有日期精度（非 `exact`），绝不强行合并，而是将该转录标记为 `uncertain_match = true`。在 `verify` 核算独立事件与跨日票数（`_effective_vote_stats`）时，任何与同机同日（或 `[-2m, +10m]` 跨 UTC 零点）会话轮次重叠的 `uncertain_match` 转录均被自动遮蔽，不会产生双倍计票。
+- 若出现多候选并列，或时间戳非 `exact`（如仅具日期/文件修改时间精度）**且存在同文或子串文本命中**时，绝不强行合并，而是将该转录标记为 `uncertain_match = true`（无文本命中则不打该标记）。在 `verify` 核算独立事件与跨日票数（`_effective_vote_stats`）时，任何与同机同日（或 `[-2m, +10m]` 跨 UTC 零点）会话轮次重叠的 `uncertain_match` 转录均被自动遮蔽，不会产生双倍计票。
 
 ### 3.3 防既有别名自激与脏记录拦截
 
@@ -127,7 +127,7 @@
   - **显式追踪 `<-` 防静默扩大化**：若某行写了 `Foo <-` 但右侧为空或全部为非法控制字符片段，整行作为非法行跳过并记录告警，**绝不静默退化为整词屏蔽 `Foo`**。
 - **产品宽松 vs Skill 严格双轨门禁**：
   - **产品 CLI（`agent-voice-input hotwords check`）**：检测到 `personal.txt` 与 `suppress.txt` 存在规则重叠或 `suppress.txt` 含格式告警时，展示 `[SUPPRESS WARN]` 提醒，但保持 `ok = true`、退出码为 **`0`**（用户手工写入 `personal.txt` 的词条始终优先，不阻塞日常使用）；
-  - **Skill 工具链（`validate_hotwords.py --suppress` 与 `review_cycle.py`）**：只要 `suppress.txt` 存在不可读错误（软链、超限、坏编码）、行级格式告警或与候选表冲突，一律 **fail-closed 返回非 `0`**。
+  - **Skill 工具链（`validate_hotwords.py --suppress` 与 `review_cycle.py`）**：`validate_hotwords.py --suppress` 遇 `suppress.txt` 不可读、行级格式告警或与候选表冲突一律 **fail-closed 返回非 `0`**；`review_cycle.py` 在读侧遇 `suppress.txt` 不可读错误（`has_read_error`：软链、超限、坏编码等）时立即直接报错，单条 AI 候选命中 `suppress.txt` 时在 `verify` 中归入 `rejected_candidates` 拦截，而 `suppress.txt` 的行级格式告警或残余冲突则在 `verify` / `apply` 调用的 `validate_hotwords` 门禁中返回非 `0`。
 
 ### 4.2 `hotwords-review.json` v1 结构与隐私防线
 
@@ -149,7 +149,7 @@
     "worktree": "2026-11-15"
   },
   "watchlist": {
-    "alias:9c4e10ab23f1": {
+    "alias:0053c2ed0753": {
       "kind": "alias",
       "canonical": "Worktree",
       "wrong": "沃克吹",
@@ -202,7 +202,7 @@
 
 1. **零自由文本隐私红线**：状态校验器与 `verify` 共同封禁 `reason`、`reason_text`、`explanation`、`note`、`notes`、`snippet`、`excerpt`、`quote`、`raw_text` 字段，防止模型在理由字符串中夹带用户私密口述原话落盘；盘上只存 9 个白名单 `reason_codes` 与短哈希定位符（`<src>:<host>:<YYYY-MM-DD>:<8hex>`），展示时由脚本模板确定性渲染中文说明。
 2. **游标单调推进与 `seen_events` 重叠保护**：`cursors` 统一转 UTC 比较且仅对 `status == "ok"` 并完成全部触及批次 `verify` 的来源推进；下次 `prepare` 自动从 `cursor - 48h` 起扫以吸收跨时区/晚落盘记录。`seen_events` 保留 `45` 天、总上限 `20,000` 条，淘汰时优先裁剪 3 天保护窗之前的旧日期；若近 `3` 天重叠窗自身突破 `20,000` 条则抛 `SeenEventsOverflowError` 拒绝提交，宁可报错分拆窗口也不静默破坏 48h 去重。
-3. **`watchlist` 无碰撞键、幂等计频与跨夜晋升**：键采用 `json.dumps([kind, canonical.lower(), wrong.lower()])` 的 SHA-1 前 12 位（`"{kind}:{12hex}"`，免疫词条自身含分隔符碰撞），以日期集合并集 `days`（保留最近 `12` 天）幂等计频；单日弱证据先沉淀在 `watchlist`，超过 `60` 天无新证据的普通弱项自动衰减，容量封顶 `400` 条且最高优先级保护活跃 `defer` 项；当跨日累积满 `2` 天（或具备经核实的纠错信号）、无任何 `revert_refs` 且越过 `deferred_until` 冷却期并在 `deferred_at` 后出现新一天独立证据时，自动晋升入 `pending_proposal`。
+3. **`watchlist` 无碰撞键、幂等计频与跨夜晋升**：键采用 `json.dumps([kind, canonical.lower(), wrong.lower()], ensure_ascii=False)` 的 SHA-1 前 12 位（`"{kind}:{12hex}"`，免疫词条自身含分隔符碰撞），以日期集合并集 `days`（保留最近 `12` 天）幂等计频；单日弱证据先沉淀在 `watchlist`，超过 `60` 天无新证据的普通弱项自动衰减，容量封顶 `400` 条且最高优先级保护活跃 `defer` 项；跨夜自动晋升（`promote_eligible_watchlist_entries`）**仅针对 `term` 与 `alias` 两类新增项**——在无任何历史 `revert_refs` 且满足 `can_repropose_deferred`（越过 `deferred_until` 冷却期并在 `deferred_at` 之后出现新一天独立证据）的前提下，`alias` 累积满 `2` 天或具备 `user_correction` 即晋升，`term` 累积满 `2` 天或具备 `user_correction` / 经核实的 `draft_final_diff` 即晋升入 `pending_proposal`。
 4. **`pending_proposal` 多晚合并与四态裁决**：连续多晚运行无人值守 Dreaming 而白天未审阅时，保留原 `proposal_id` 与单调递增的 `next_item_seq`（已决断移除的 `pN` 绝不回填重用），自动与最新 `personal.txt` / `suppress.txt` 对账，同词互斥操作（如 `add_term` 与 `remove_term`、`pin` 与 `unpin`）并列保留并标注 `conflict: true` 交人工裁决，超出 `40` 条上限或单规范词 `5` 别名上限的溢出项回流 `watchlist`。人工审阅支持 `accept`（写 `personal.txt`）、`reject`（写 `suppress.txt`，既有词维护类操作除外）、`defer`（回流 `watchlist` 冷却 14 天）与 `undecided`（留存待审）四态。
 
 ---
@@ -226,7 +226,7 @@
   3. **`hotwords-review.json`**（最后推进状态与清理已决提案）
 
 **崩溃恢复与幂等保证**：
-- 若进程在写完第 1 步或第 2 步后、写第 3 步前意外中断，下次运行 `show-pending` 时，`reconcile_proposal_item` 会检测到对应词条或拒收项已在 `personal.txt` / `suppress.txt` 中生效，自动对账跳过陈旧项；
+- 若进程在写完第 1 步或第 2 步后、写第 3 步前意外中断，下次运行 `show-pending` 时，`reconcile_proposal_item` 会在内存中只读对账（`show-pending` 自身不改写磁盘），自动跳过已在 `personal.txt` / `suppress.txt` 中生效的陈旧项，并由后续 `apply`（含全部条目均已跳过时对该 `proposal_id` 执行的空 `decisions: {}` `apply`）或下一轮 `commit-dreaming` 将 `hotwords-review.json` 落盘收敛；
 - 若调用方携带 `apply --dry-run` 返回的 `expected_*_sha256` 与 `target_*_sha256` 重新执行同一份 `decisions.json`，`apply` 的前置 CAS 检查不仅接受未写入前的 `expected_*_sha256`，还能精确识别磁盘字节已等于 `target_*_sha256`（且与本次计算出的目标字节完全一致）的半写完成态，安全跳过已落盘文件并完成剩余文件与 `hotwords-review.json` 收敛；若是第三方终端并发插入了其他修改，则抛出 `HotwordsConcurrentEditError` 中止并提示重新对账。
 - 若 `hotwords-review.json` 因外力发生 JSON 截断或字段损坏，读取侧默认 fail-closed 报错，要求先完成一轮完整 30 天无错冷扫（`prepare --reset-corrupt` → `verify` 产出 `reset_corrupt_cold_rescan = true`）后方可传 `--reset-corrupt` 重建落盘。
 
@@ -236,11 +236,11 @@
 
 随着项目切换，早期录入的词条可能长期不再口述，白白占据窄配额渠道（如 `whisper` 35 词、`doubao` / `openai` / `openrouter` 50 词）或 Stage 2 Block 0（`350` 条 / `3,000` 字）预算。当候选投影后满足 Stage 2 条目/字符占用 `>= 85%`，或 `dashscope` / `doubao` 在 `general` / `agent+20dyn` 模式下出现新增被挤出的个人词时，`verify` 与 `show-pending` 会自动给出 `dormant_scan_recommended` 提示。
 
-`review_cycle.py dormant-scan` 默认对近 `90` 天全来源去重语料做确定性逐字复扫（一个词条只要规范词或任一别名命中过 1 次即判活跃），并在 `dormant-scan` 与 `verify` 两侧同时强制执行**跨端覆盖守卫 + 三道防误杀护栏**：
+`review_cycle.py dormant-scan` 默认对近 `90` 天全来源去重语料做确定性逐字复扫（一个词条只要规范词或任一别名命中过 1 次即判活跃；双端执行 `--days 90` 时须单独导出远端 `--days 90` 采集包传入 `--merge-json`，避免复用 30 天增量包触发 `remote_window_too_short`），由 `dormant-scan` 执行完整跨源覆盖守卫与三道护栏分类，`verify` 则对携带 `budget_pressure_dormant` 的候选执行写前二次硬拦截：
 
-1. **跨源完整性守卫（`coverage_insufficient`）**：当指定 `--expected-hosts` 缺少远端机器采集包、远端时间窗短于要求窗口、任一数据源报错或扫描语料为空时，拒绝将零命中词标为可删除态，统一冻结为 `insufficient_coverage_hold`。
-2. **护栏一：新词建档满 60 天保护（`new_term_age_protection`）**：依据 `hotwords-review.json` 中的 `term_first_known`，建档未满 `60` 天（`--min-age-days` 硬下限 `>= 30`）或尚无建档日期的词条一律归入 `protected_new`，免于被当作沉睡词清理。
-3. **护栏二：行内 `# keep` 永久豁免（`inline_keep`）**：用户在 `personal.txt` 词条同行末尾写有 `# keep` 注释（大小写不敏感）的词条归入 `protected_keep`，永久豁免沉睡词淘汰与下沉重排（`verify` 亦直接拦截针对 `# keep` 词条的 `remove_term` / `reposition`）。
+1. **跨源完整性守卫（`dormant-scan` `coverage_insufficient`）**：当指定 `--expected-hosts` 缺少远端机器采集包、远端时间窗短于要求窗口、任一数据源报错或扫描语料为空时，`dormant-scan` 拒绝将零命中词标为可删除态，统一冻结为 `insufficient_coverage_hold`。
+2. **护栏一：新词建档满 60 天保护（`new_term_age_protection`）**：依据 `hotwords-review.json` 中的 `term_first_known`，建档未满 `60` 天（`--min-age-days` 硬下限 `>= 30`）或尚无建档日期的词条在 `dormant-scan` 中归入 `protected_new`；`verify` 同步二次拦截携带 `budget_pressure_dormant` 的 `<60d` 新词 `remove_term` / `reposition`。
+3. **护栏二：行内 `# keep` 永久豁免（`inline_keep`）**：用户在 `personal.txt` 词条同行末尾写有 `# keep` 注释（大小写不敏感）的词条在 `dormant-scan` 中归入 `protected_keep`；`verify` 同步二次拦截携带 `budget_pressure_dormant` 针对 `# keep` 词条的 `remove_term` / `reposition`。
 4. **护栏三：`!` 置顶与人名/生活词仅确认（`confirm_only`）**：
-   - 所有带 `!` 前缀的置顶词归入 `confirm_only_pinned`（`verify` 硬拦截携带 `budget_pressure_dormant` 的置顶词自动删除）；
-   - 同行注释含人名/亲友/同事/生活标记，或符合 2–3 字常见中文姓氏特征（排除“器/机/端/库/表/码”等技术词尾）的词条归入 `confirm_only_personal_life`，仅展示给用户人工判断是否保留，防止因编码会话未提及亲友或行政用词而误删日常高频生活热词。
+   - 所有带 `!` 前缀的置顶词在 `dormant-scan` 中归入 `confirm_only_pinned`，且 `verify` 二次硬拦截携带 `budget_pressure_dormant` 的置顶词自动 `remove_term`；
+   - 同行注释含人名/亲友/同事/生活标记，或符合 2–3 字常见中文姓氏特征（排除“器/机/端/库/表/码”等技术词尾）的词条由 `dormant-scan` 归入 `confirm_only_personal_life`，仅展示给用户人工判断是否保留（Agent 不为 `protected_*`、`confirm_only_*` 或 `insufficient_coverage_hold` 生成自动删除候选），防止因编码会话未提及亲友或行政用词而误删日常高频生活热词。

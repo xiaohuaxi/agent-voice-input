@@ -1,6 +1,6 @@
 # 精修器多 API 上下文组织、防劫持与前缀缓存设计
 
-Stage 2 语音精修器（Refiner）面临两项天然张力：一方面，它需要挂载最高 `200K` 字符的终端/IDE 会话历史、工作区文件状态与个人热词表才能准确还原代码标识符与口头改口，若分块或路由不当会导致每说一句话都重算整段长上下文；另一方面，被送入精修器的语音草稿本身往往就是向 Coding Agent 提问、报障或下达祈使指令，模型稍有松懈就会越界“替 Agent 回答问题”或被历史日志中的协议标签劫持边界。
+Stage 2 语音精修器（Refiner）面临两项天然张力：一方面，它需要挂载默认最高 `200K` 字符（`refiner.context_max_chars` 可配）的终端/IDE 会话历史、工作区文件状态与个人热词表才能准确还原代码标识符与口头改口，若分块或路由不当会导致每说一句话都重算整段长上下文；另一方面，被送入精修器的语音草稿本身往往就是向 Coding Agent 提问、报障或下达祈使指令，模型稍有松懈就会越界“替 Agent 回答问题”或被历史日志中的协议标签劫持边界。
 
 本文档基于 `src/agent_voice_input/refiner.py`、`prompts.py`、`llm_common.py` 与 `session_ctx.py` 的现行实现，说明跨渠道共享的前置分块流水线、5 套线上协议拓扑与前缀缓存机制，以及纵深防劫持与原稿保真契约。
 
@@ -8,7 +8,7 @@ Stage 2 语音精修器（Refiner）面临两项天然张力：一方面，它�
 
 ## 一、共享前置分块流水线
 
-在进入各厂商专属 API 序列化之前，所有精修器（及守护进程准备的单跳音频上下文 `attach_single_hop_context`）统一通过 `build_refiner_request_blocks` 生成**静态到动态严格单调排布**的逻辑块序列 `(context_blocks, final_block)`：
+在进入各厂商专属 API 序列化之前，所有 Stage 2 精修器统一通过 `build_refiner_request_blocks` 生成**静态到动态严格单调排布**的逻辑块序列 `(context_blocks, final_block)`（守护进程准备的单跳原生音频上下文 `attach_single_hop_context` 则复用同源的 `build_refiner_context_chunks`、置顶 `<vocabulary_hints>` 与 `format_workspace_git_block`，不调用 `build_refiner_request_blocks`，也不拼接 Stage 2 专属的 `<asr_draft_to_clean>` 与 `REFINER_TASK_REMINDER`）：
 
 ```text
 ┌──────────────────────────────────────────────────────────────────────────────┐
@@ -59,9 +59,9 @@ Stage 2 语音精修器（Refiner）面临两项天然张力：一方面，它�
 | 协议拓扑 | 实现类与覆盖渠道 | 系统提示词位置 | `context_blocks` 形态与角色 | `final_block` 位置 | 前缀缓存与粘性路由机制 |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | **1. Responses SSE** | `OpenAIResponsesRefiner` / `CodexRefiner`（`codex`、官方默认 `openai`、显式 `api="responses"`） | 顶层 `instructions` | 逐块独立映射为 `input[i]`：`role="developer"`, `input_text` | `input[k]`：`role="user"`, `input_text` | `store=False`, `stream=True`, `prompt_cache_key=session_uuid`；Codex 订阅态锁死官方 `chatgpt.com` 端点并附 `session-id`/`thread-id` 头与白名单负载均衡 Cookie |
-| **2. Google 原生 `:generateContent`** | `GeminiRefiner`（官方 `generativelanguage.googleapis.com` 下的 `gemini`） | 顶层 `systemInstruction.parts[0].text` | 单轮 `contents[0]`（`role="user"`）的前置 `parts[0..k-1]` | 同属 `contents[0].parts[k]` 最末元素 | 无显式 `cachedContents` 生命周期负担，单轮扁平多 `parts` 直接命中服务端隐式前缀缓存 |
-| **3A. OpenRouter 多段 `cache_control`** | `OpenAICompatibleRefiner`（`openrouter` 下 `anthropic/*` 及 `history_blocks >= 2` 的 `google/*`） | `messages[0]`（`role="system"`） | `messages[1]`（`role="user"`）的 `content` 数组前置 `{"type":"text"}` 元素 | `messages[1].content` 数组最末元素 | 按模型族精确注入 `cache_control: {"type":"ephemeral"}` 断点 + 官方 `openrouter.ai` 顶层注入 `session_id` 粘性路由 |
-| **3B. Chat Completions 扁平单字符串** | `OpenAICompatibleRefiner`（`deepseek`、`dashscope`、`volcengine`、`groq`、`siliconflow`、`openai-compatible`、非官方/显式 Chat `openai`、以及 `openrouter` 其余模型与 `<50K` 单块 `google/*`） | `messages[0]`（`role="system"`） | 与 `final_block` 以 `"\n\n"` 拼成单条连续字符串放入 `messages[1].content` | 位于 `messages[1].content` 字符串最末尾 | 保留首次变化字节前的全部共同前缀供服务端隐式块缓存命中；官方 `openrouter.ai` 注入 `session_id`，官方 `api.openai.com` 注入 `prompt_cache_key` |
+| **2. Google 原生 `:generateContent`** | `GeminiRefiner`（`gemini` 且 `base_url` 为空默认，或域名匹配 `googleapis.com` 且路径不含 `/openai`） | 顶层 `systemInstruction.parts[0].text` | 单轮 `contents[0]`（`role="user"`）的前置 `parts[0..k-1]` | 同属 `contents[0].parts[k]` 最末元素 | 无显式 `cachedContents` 生命周期负担，单轮扁平多 `parts` 直接命中服务端隐式前缀缓存 |
+| **3A. OpenRouter 多段 `cache_control`** | `OpenAICompatibleRefiner`（`openrouter` 下 `context_blocks` 非空的 `anthropic/*`，及 `history_blocks >= 2` 的 `google/*`） | `messages[0]`（`role="system"`） | `messages[1]`（`role="user"`）的 `content` 数组前置 `{"type":"text"}` 元素 | `messages[1].content` 数组最末元素 | 按模型族精确注入 `cache_control: {"type":"ephemeral"}` 断点 + 官方 `openrouter.ai` 顶层注入 `session_id` 粘性路由 |
+| **3B. Chat Completions 扁平单字符串** | `OpenAICompatibleRefiner`（`deepseek`、`dashscope`、`volcengine`、`groq`、`siliconflow`、`openai-compatible`、非官方/显式 Chat `openai`、自定义兼容路径 `gemini`，以及 `openrouter` 其余模型、无块 `anthropic/*` 与 `<50K` 单块 `google/*`） | `messages[0]`（`role="system"`） | 与 `final_block` 以 `"\n\n"` 拼成单条连续字符串放入 `messages[1].content` | 位于 `messages[1].content` 字符串最末尾 | 保留首次变化字节前的全部共同前缀供服务端隐式块缓存命中；官方 `openrouter.ai` 注入 `session_id`，官方 `api.openai.com` 注入 `prompt_cache_key` |
 | **4. AGY ACP 常驻增量续接** | `AgyRefiner`（显式配置 `refiner.provider = "agy"`） | 首轮置于 `session/prompt` 头部（`[avi-refiner]\n...`）；**续轮省略** | 冷轮发全量块；热轮经 `_compute_agy_context_delta` 仅发新增尾段 `<session_reference_log>` 块与新开块 | 每轮位于 `session/prompt` 最末尾 | 常驻单 `agy acp` worker（空闲 TTL `60m` + `session/list` 无副作用预热），按真实非 `general` `session_key` 复用服务端 `conversation_id` 多轮 KV 状态 |
 
 ### 2.1 各拓扑的关键设计细节与刻意例外
@@ -78,7 +78,7 @@ Stage 2 语音精修器（Refiner）面临两项天然张力：一方面，它�
 #### 3. OpenRouter 断点与 Chat Completions 官方白名单亲和键
 - **OpenRouter 粘性路由修复**：OpenRouter 默认对 `system` 与首条非 `system` 消息哈希做上游节点路由；而在单轮 Chat Completions 中，首条 `user` 消息末尾恰恰包含每轮必变的语音草稿。`OpenAICompatibleRefiner` 在确认目标域名匹配 `openrouter.ai` 时注入顶层 `"session_id": session_uuid`，稳定锁定同会话路由亲和。
 - **Anthropic 与 Google 差异化 `cache_control`（`llm_common.py:openrouter_cache_breakpoints`）**：
-  - 对 `anthropic/*`：当 `history_blocks <= 1` 时取 `sealed = offset - 1`，`history_blocks >= 2` 时取 `sealed = offset + history_blocks - 2`，并对 `(sealed, total - 1)` 过滤 **`idx >= 0`** 后打上 `ephemeral` 断点（例如 `[词表, 单一活跃日志]` 打在 `(0, 1)`，既锁住静态词表又缓存上轮日志；过滤 `idx >= 0` 防止无词表时 `sealed = -1` 触发 Python 负索引陷阱）。
+  - 对 `anthropic/*`：当 `context_blocks` 非空时，`history_blocks <= 1` 取 `sealed = offset - 1`、`history_blocks >= 2` 取 `sealed = offset + history_blocks - 2`，并对 `(sealed, total - 1)` 过滤 **`idx >= 0`** 后打上 `ephemeral` 断点（例如 `[词表, 单一活跃日志]` 打在 `(0, 1)`，既锁住静态词表又缓存上轮日志；过滤 `idx >= 0` 防止无词表时 `sealed = -1` 触发 Python 负索引陷阱；`context_blocks` 为空时返回空元组退回拓扑 3B 扁平字符串）。
   - 对 `google/*`：由于 OpenRouter 会将 `google/*` 的最后一个 `cache_control` 翻译为同步创建 Gemini `cachedContents` 的重操作，在每轮变化的单活跃块上打断点会引发每轮重建缓存与 `20s+` 延迟尖峰；因此仅当 `history_blocks >= 2`（至少存在一块真正封口不变的 `50K` 历史块或冻结 `prior`）时才在 `offset + history_blocks - 2` 打单个断点，`history_blocks <= 1` 时返回空元组走拓扑 3B 扁平字符串。
 - **官方端点白名单隔离**：仅对官方 `openrouter.ai` 注入 `session_id`、对显式走官方 `api.openai.com` 的 Chat Completions 注入 `prompt_cache_key`；对未知第三方 `openai-compatible` 自定义网关绝不附加非标顶层字段，避免触发严格 Schema 校验的 `400` 报错。
 
@@ -96,7 +96,7 @@ Stage 2 语音精修器（Refiner）面临两项天然张力：一方面，它�
 ### 3.1 去对话化角色标引、零推敲控制与精细编辑边界
 
 1. **第三人称日志标引**：`session_ctx.py` 将历史对话统一标引为 `[Speaker]` 与 `[CLI Agent]`，彻底避开模型训练分布中触发多轮接话本能的 `User` / `Assistant` 标记。
-2. **零工具 + 零推敲（Zero Deliberation）**：`resolve_refiner_prompt` 对全渠道幂等追加 `CODEX_NO_TOOLS_NOTE`（声明无可用工具、仅输出编辑后纯文本）；请求参数将各厂商 `effort` / `thinking` 压至最低档，配合提示词 `Zero deliberation` 指令消除“先内部推理如何解题”的思维链跑道。
+2. **零工具 + 零推敲（Zero Deliberation）**：`resolve_refiner_prompt` 对全渠道幂等追加 `CODEX_NO_TOOLS_NOTE`（声明无可用工具、仅输出编辑后纯文本）；未显式配置 `refiner.effort` 时，各渠道默认落在 `"low"`（`codex`、`agy`、`openai`、`openrouter`）或 `"none"`（其余全部渠道），将思考开销压在最低档或零思考档，配合提示词 `Zero deliberation` 指令消除“先内部推理如何解题”的思维链跑道。
 3. **高发误改专项约束（`prompts.py`）**：
    - **正反疑问句保护（Rule 4）**：明确 `是不是 / 有没有 / 能不能`（含嵌在陈述句中的正反问，如“看一下额度是不是充足”）属于疑问语法而非口吃重复，严禁删字反转极性，也严禁拿参考块里的背景事实替说话人作答；
    - **原语专名保真与显式别名优先（Rule 6）**：识别准确的中文专名保持中文（如 `豆包`、`千问`），不因参考块出现英文而强行翻译——**唯独 `<vocabulary_hints>` 中显式配置了口述别名映射（如 `Qwen <- 千问`）时**，按用户显式拼写纠偏优先执行；
