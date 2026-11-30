@@ -708,7 +708,7 @@ with open({str(events_log)!r}, "a") as f:
             # Night 1 Dreaming verified delta
             v1_path = root / "v1.json"
             v1_path.write_text(json.dumps({
-                "schema_version": 1, "ok": True, "unverified_batches": [],
+                "schema_version": 1, "ok": True, "projection_ok": True, "unverified_batches": [],
                 "window": {"from_ts": "2026-11-28T00:00:00+00:00", "to_ts": "2026-11-29T00:00:00+00:00", "hosts": ["mac"], "sources_covered": ["mac:agy"], "sources_incomplete": []},
                 "verified_cursors": {"mac:agy": "2026-11-29T00:00:00+00:00"},
                 "seen_events_delta": {"2026-11-28": ["111111111111"]},
@@ -741,10 +741,10 @@ with open({str(events_log)!r}, "a") as f:
             prop_id_n1 = st1["pending_proposal"]["proposal_id"]
             self.assertEqual(len(st1["pending_proposal"]["items"]), 5)
 
-            # Night 2 Dreaming: merges into same proposal_id, adds a mutually exclusive conflict on OldStale (add_term vs remove_term)
+            # Night 2 Dreaming: merges into same proposal_id, adds a mutually exclusive conflict on OldStale (remove_term vs pin)
             v2_path = root / "v2.json"
             v2_path.write_text(json.dumps({
-                "schema_version": 1, "ok": True, "unverified_batches": [],
+                "schema_version": 1, "ok": True, "projection_ok": True, "unverified_batches": [],
                 "window": {"from_ts": "2026-11-29T00:00:00+00:00", "to_ts": "2026-11-30T00:00:00+00:00", "hosts": ["mac", "wsl2"], "sources_covered": ["mac:agy", "wsl2:codex"], "sources_incomplete": []},
                 "verified_cursors": {"mac:agy": "2026-11-30T00:00:00+00:00", "wsl2:codex": "2026-11-30T00:00:00+00:00"},
                 "seen_events_delta": {"2026-11-29": ["222222222222"]},
@@ -757,8 +757,6 @@ with open({str(events_log)!r}, "a") as f:
                 "watchlist_updates": [],
             }, ensure_ascii=False), encoding="utf-8")
 
-            # Also add a pre-existing PinOne unpin/pin conflict check: PinOne is already pinned so 'pin PinOne' reconciles away;
-            # instead test explicit mutually exclusive conflict via merge_pending_proposals directly too:
             day2 = datetime.datetime(2026, 11, 30, 4, 0, tzinfo=datetime.timezone.utc)
             with mock.patch.dict(os.environ, env, clear=True):
                 rc.run_commit_dreaming(verified_path=v2_path, now=day2)
@@ -767,8 +765,11 @@ with open({str(events_log)!r}, "a") as f:
             alpha_it = next(i for i in st2["pending_proposal"]["items"] if i["canonical"] == "AlphaNew")
             self.assertEqual(alpha_it["days"], ["2026-11-28", "2026-11-29"])
             self.assertEqual(alpha_it["hosts"], ["mac", "wsl2"])
+            oldstale_items = [i for i in st2["pending_proposal"]["items"] if i["canonical"] == "OldStale"]
+            self.assertEqual({i["op"] for i in oldstale_items}, {"remove_term", "pin"})
+            self.assertTrue(all(i.get("conflict") is True for i in oldstale_items))
 
-            # Verify side-by-side mutually exclusive ops preservation (add_term vs remove_term / pin vs unpin)
+            # Verify side-by-side mutually exclusive ops preservation via real merge_pending_proposals calls
             dummy_p = hw.parse_hotwords_text("BetaTerm\n")
             conflict_prop, _ = rs.merge_pending_proposals(
                 None,
@@ -778,24 +779,25 @@ with open({str(events_log)!r}, "a") as f:
                 ],
                 window_info={}, personal_table=dummy_p, suppress_table=None, watchlist={}, now_dt=day2, today_ymd="2026-11-30",
             )
-            # add_term(pinned) on existing BetaTerm converts to pin; check pin vs unpin directly:
+            assert conflict_prop is not None
+            self.assertEqual({i["op"] for i in conflict_prop["items"]}, {"remove_term", "pin"})
+            self.assertTrue(all(i.get("conflict") is True for i in conflict_prop["items"]))
+
+            # Existing proposal has remove_term on BetaTerm; night 2 proposes add_alias + reposition -> all marked conflict
             conflict_prop2, _ = rs.merge_pending_proposals(
                 {"proposal_id": "keep-id", "created_at": "2026-11-29T00:00:00+00:00", "updated_at": "2026-11-29T00:00:00+00:00", "window": {}, "items": [
-                    {"id": "p1", "op": "add_term", "canonical": "FreshX", "wrong": "", "tier_hint": "plain", "reason_codes": ["semantic_domain_term"], "days": ["2026-11-29"], "hosts": ["mac"], "sources": ["agy"], "evidence_refs": [], "revert_refs": [], "independent_events": 1, "first_proposed_at": "2026-11-29T00:00:00+00:00"},
+                    {"id": "p1", "op": "remove_term", "canonical": "BetaTerm", "wrong": "", "tier_hint": "plain", "reason_codes": ["budget_pressure_dormant"], "days": ["2026-11-29"], "hosts": ["mac"], "sources": ["agy"], "evidence_refs": [], "revert_refs": [], "independent_events": 1, "first_proposed_at": "2026-11-29T00:00:00+00:00"},
                 ]},
                 [
-                    {"op": "remove_term", "canonical": "FreshX", "wrong": "", "reason_codes": ["budget_pressure_dormant"], "days": ["2026-11-30"], "hosts": ["wsl2"], "sources": ["codex"], "evidence_refs": [], "revert_refs": []},
+                    {"op": "add_alias", "canonical": "BetaTerm", "wrong": "贝塔误听", "reason_codes": ["user_correction"], "days": ["2026-11-30"], "hosts": ["wsl2"], "sources": ["codex"], "evidence_refs": [], "revert_refs": []},
+                    {"op": "reposition", "canonical": "BetaTerm", "wrong": "", "reason_codes": ["budget_pressure_dormant"], "days": ["2026-11-30"], "hosts": ["wsl2"], "sources": ["codex"], "evidence_refs": [], "revert_refs": []},
                 ],
-                window_info={}, personal_table=hw.parse_hotwords_text(""), suppress_table=None, watchlist={}, now_dt=day2, today_ymd="2026-11-30",
+                window_info={}, personal_table=dummy_p, suppress_table=None, watchlist={}, now_dt=day2, today_ymd="2026-11-30",
             )
-            # Directly verify _mark_mutually_exclusive_conflicts keeps both side-by-side
-            pair_items = [
-                {"id": "p1", "op": "add_term", "canonical": "FreshX", "wrong": ""},
-                {"id": "p2", "op": "remove_term", "canonical": "FreshX", "wrong": ""},
-            ]
-            rs._mark_mutually_exclusive_conflicts(pair_items)
-            self.assertTrue(pair_items[0]["conflict"])
-            self.assertTrue(pair_items[1]["conflict"])
+            assert conflict_prop2 is not None
+            self.assertEqual(conflict_prop2["proposal_id"], "keep-id")
+            self.assertEqual({i["op"] for i in conflict_prop2["items"]}, {"remove_term", "add_alias", "reposition"})
+            self.assertTrue(all(i.get("conflict") is True for i in conflict_prop2["items"]))
 
             # show-pending live reconciliation & deterministic Chinese rendering
             with mock.patch.dict(os.environ, env, clear=True):
@@ -865,7 +867,7 @@ with open({str(events_log)!r}, "a") as f:
             # 3) After deferred_until (2026-12-16) WITH new independent day > deferred_at -> re-proposed!
             v3_path = root / "v3.json"
             v3_path.write_text(json.dumps({
-                "schema_version": 1, "ok": True, "unverified_batches": [],
+                "schema_version": 1, "ok": True, "projection_ok": True, "unverified_batches": [],
                 "window": {"from_ts": "2026-12-15T00:00:00+00:00", "to_ts": "2026-12-16T00:00:00+00:00", "hosts": ["mac"], "sources_covered": ["mac:agy"], "sources_incomplete": []},
                 "verified_cursors": {"mac:agy": "2026-12-16T00:00:00+00:00"},
                 "seen_events_delta": {"2026-12-15": ["333333333333"]},
@@ -1169,6 +1171,886 @@ class TestEdgeCasesAndStrictGates(unittest.TestCase):
                 s2_in = res_sub["validation"]["baseline_diff"]["stage2"]["newly_kept"]
                 self.assertEqual(s2_in, ["OnlySelected"])
                 self.assertEqual(res_sub["remaining_pending_count"], 1)
+
+
+class TestColdReviewP1Regressions(unittest.TestCase):
+    def test_p1_1_apply_verified_blocks_disk_pending_proposal_id_and_monotonic_ids(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            env, paths = _make_isolated_env(root)
+            paths["personal"].write_text("BaseTerm\n", encoding="utf-8")
+            now_dt = datetime.datetime(2026, 11, 30, 4, 0, tzinfo=datetime.timezone.utc)
+
+            # Seed existing pending_proposal with p1, p2
+            st = rs.empty_review_state(now=now_dt)
+            st["pending_proposal"] = {
+                "proposal_id": "prop-disk-1",
+                "created_at": "2026-11-29T04:00:00+00:00",
+                "updated_at": "2026-11-29T04:00:00+00:00",
+                "next_item_seq": 3,
+                "window": {"from_ts": "2026-11-28T00:00:00+00:00", "to_ts": "2026-11-29T00:00:00+00:00", "hosts": ["mac"], "sources_covered": ["mac:agy"], "sources_incomplete": []},
+                "items": [
+                    {"id": "p1", "op": "add_term", "canonical": "DiskTermOne", "wrong": "", "tier_hint": "plain", "reason_codes": ["semantic_domain_term"], "days": ["2026-11-28"], "hosts": ["mac"], "sources": ["agy"], "evidence_refs": [], "revert_refs": [], "independent_events": 2, "first_proposed_at": "2026-11-29T04:00:00+00:00"},
+                    {"id": "p2", "op": "add_term", "canonical": "DiskTermTwo", "wrong": "", "tier_hint": "plain", "reason_codes": ["semantic_domain_term"], "days": ["2026-11-28"], "hosts": ["mac"], "sources": ["agy"], "evidence_refs": [], "revert_refs": [], "independent_events": 2, "first_proposed_at": "2026-11-29T04:00:00+00:00"},
+                ],
+            }
+            rs.atomic_write_review_state(paths["review"], st)
+
+            # 1. Passing --verified when disk already has pending_proposal MUST be rejected (no cross-targeting!)
+            v_manual = root / "manual_v.json"
+            v_manual.write_text(json.dumps({
+                "schema_version": 1, "ok": True, "projection_ok": True, "unverified_batches": [],
+                "window": {}, "verified_cursors": {}, "seen_events_delta": {},
+                "proposal_items": [
+                    {"op": "add_term", "canonical": "ManualTerm", "wrong": "", "tier_hint": "plain", "reason_codes": ["semantic_domain_term"], "days": ["2026-11-29"], "hosts": ["mac"], "sources": ["agy"], "evidence_refs": [], "revert_refs": [], "independent_events": 2},
+                ],
+                "watchlist_updates": [],
+            }), encoding="utf-8")
+            with self.assertRaises(rs.ReviewStateError):
+                rc.run_apply(
+                    decisions_payload={"decisions": {"p1": "accept"}},
+                    verified_path=v_manual,
+                    now=now_dt,
+                    env=env,
+                )
+            self.assertNotIn("DiskTermOne", paths["personal"].read_text(encoding="utf-8"))
+
+            # 2. Stale proposal_id in decisions payload -> HotwordsConcurrentEditError
+            with self.assertRaises(hw.HotwordsConcurrentEditError):
+                rc.run_apply(
+                    decisions_payload={"proposal_id": "prop-stale", "decisions": {"p1": "accept"}},
+                    now=now_dt,
+                    env=env,
+                )
+
+            # 3. Lock-time item identity change (p1 swapped to a different term concurrently) -> HotwordsConcurrentEditError
+            real_load_for_commit = rc._load_review_state_for_commit
+            call_count = [0]
+
+            def _swap_p1_inside_lock(rpath, **kw):
+                call_count[0] += 1
+                state_ret, existed_ret = real_load_for_commit(rpath, **kw)
+                if call_count[0] >= 2:
+                    mutated = json.loads(json.dumps(state_ret))
+                    mutated["pending_proposal"]["items"][0]["canonical"] = "HijackedOtherTerm"
+                    return mutated, existed_ret
+                return state_ret, existed_ret
+
+            with mock.patch.object(rc, "_load_review_state_for_commit", side_effect=_swap_p1_inside_lock):
+                with self.assertRaises(hw.HotwordsConcurrentEditError):
+                    rc.run_apply(
+                        decisions_payload={"proposal_id": "prop-disk-1", "decisions": {"p1": "accept"}},
+                        now=now_dt,
+                        env=env,
+                    )
+
+            # 4. Monotonic _next_item_id: consume p1, then merge a new item -> MUST mint p3 (never reuse p1!)
+            rc.run_apply(
+                decisions_payload={"proposal_id": "prop-disk-1", "decisions": {"p1": "accept", "p2": "undecided"}},
+                now=now_dt,
+                env=env,
+            )
+            st_after_p1, _ = rs.load_review_state(paths["review"])
+            self.assertEqual([i["id"] for i in st_after_p1["pending_proposal"]["items"]], ["p2"])
+            self.assertEqual(st_after_p1["pending_proposal"]["next_item_seq"], 3)
+
+            merged_prop, _ = rs.merge_pending_proposals(
+                st_after_p1["pending_proposal"],
+                [{"op": "add_term", "canonical": "BrandNewTerm", "wrong": "", "reason_codes": ["semantic_domain_term"], "days": ["2026-11-30"], "hosts": ["mac"], "sources": ["agy"], "evidence_refs": [], "revert_refs": []}],
+                window_info={}, personal_table=hw.load_hotwords_table(paths["personal"], env=env, use_cache=False),
+                suppress_table=None, watchlist={}, now_dt=now_dt, today_ymd="2026-11-30",
+            )
+            assert merged_prop is not None
+            self.assertEqual([i["id"] for i in merged_prop["items"]], ["p2", "p3"])
+            self.assertEqual(merged_prop["next_item_seq"], 4)
+
+    def test_p1_2_failed_verified_delta_rejected_and_intra_batch_5_alias_cap(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            env, paths = _make_isolated_env(root)
+            paths["personal"].write_text("Codex\n", encoding="utf-8")
+
+            # 1. commit-dreaming and apply refuse ok=False or projection_ok=False
+            for bad_flags in ({"ok": False, "projection_ok": True}, {"ok": True, "projection_ok": False}):
+                bad_v = root / f"bad_{bad_flags['ok']}_{bad_flags['projection_ok']}.json"
+                bad_v.write_text(json.dumps({
+                    "schema_version": 1, **bad_flags, "unverified_batches": [],
+                    "window": {}, "verified_cursors": {"mac:agy": "2026-11-30T00:00:00+00:00"},
+                    "seen_events_delta": {}, "proposal_items": [], "watchlist_updates": [],
+                }), encoding="utf-8")
+                with self.assertRaises(rs.ReviewStateError):
+                    rc.run_commit_dreaming(verified_path=bad_v, env=env)
+                with self.assertRaises(rs.ReviewStateError):
+                    rc.run_apply(decisions_payload={"decisions": {}}, verified_path=bad_v, env=env)
+            self.assertFalse(paths["review"].exists())
+
+            # 2. Single verify batch proposing 6 aliases for Codex -> first 5 accepted, 6th individually rejected!
+            work_dir = root / "work_6al"
+            work_dir.mkdir(mode=0o700)
+            wrongs = ["考代克斯", "扣代克斯", "科代克斯", "口代克斯", "卡代克斯", "库代克斯"]
+            ev_idx = {}
+            for i, w in enumerate(wrongs):
+                ev_idx[f"e{i+1}"] = {
+                    "event_id": f"e{i+1}", "batch_id": "batch_001", "event_kind": "session_turn",
+                    "host": "mac", "source": "agy", "hosts": ["mac"], "sources": ["agy"],
+                    "host_sources": [["mac", "agy"]], "ymd": "2026-11-29", "session_id": "agy:mac:s1",
+                    "turn_seq": i, "evidence_ref": f"agy:mac:2026-11-29:{i:08x}",
+                    "submitted_user": f"不是{w}，是 Codex", "text": f"不是{w}，是 Codex",
+                    "transcript_pairs": [], "user_correction_signals": ["不是"], "assistant_echo_signals": [],
+                }
+            ev_idx_p = work_dir / "events_index.json"
+            ev_idx_p.write_text(json.dumps(ev_idx, ensure_ascii=False), encoding="utf-8")
+            man_p = work_dir / "manifest.json"
+            man_p.write_text(json.dumps({
+                "schema_version": 1, "work_dir": str(work_dir), "events_index_file": str(ev_idx_p),
+                "window": {"from_ts": "2026-11-28T00:00:00+00:00", "to_ts": "2026-11-29T23:59:59+00:00"},
+                "sources_status": {"mac:agy": {"status": "ok"}},
+                "proposed_cursors": {"mac:agy": "2026-11-29T23:59:59+00:00"},
+                "seen_events_delta": {},
+                "batches": [{"batch_id": "batch_001", "touched_sources": ["mac:agy"]}],
+            }), encoding="utf-8")
+            cands_p = work_dir / "cands.json"
+            cands_p.write_text(json.dumps({
+                "batch_id": "batch_001",
+                "candidates": [
+                    {
+                        "op": "add_alias", "canonical": "Codex", "wrong": w,
+                        "reason_codes": ["user_correction"], "cited_event_ids": [f"e{i+1}"],
+                    }
+                    for i, w in enumerate(wrongs)
+                ],
+            }, ensure_ascii=False), encoding="utf-8")
+
+            ver = rc.run_verify(manifest_path=man_p, candidate_paths=[cands_p], env=env)
+            self.assertTrue(ver["ok"])
+            self.assertTrue(ver["projection_ok"])
+            self.assertEqual(ver["proposal_count"], hw.MAX_HOTWORD_ALIASES)
+            self.assertEqual(ver["rejected_count"], 1)
+            vdata = json.loads(Path(ver["verified_file"]).read_text(encoding="utf-8"))
+            self.assertEqual(vdata["rejected_candidates"][0]["reason"], "alias_limit_exceeded")
+            self.assertEqual(vdata["rejected_candidates"][0]["wrong"], wrongs[5])
+
+    def test_p1_3_remote_window_validation_cursor_cap_and_no_cartesian_touched_sources(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            env, paths = _make_isolated_env(root)
+            paths["personal"].write_text("Codex\n", encoding="utf-8")
+
+            # Seed existing cursor for wsl2:codex at 2026-11-28T12:00:00+00:00 -> required_since = 2026-11-26T12:00:00+00:00
+            st = rs.empty_review_state()
+            st["cursors"]["wsl2:codex"] = "2026-11-28T12:00:00+00:00"
+            st["cursors"]["mac:transcripts"] = "2026-11-28T12:00:00+00:00"
+            rs.atomic_write_review_state(paths["review"], st)
+
+            # Mac has 1 transcript paired across hosts with WSL2 codex session
+            _write_transcripts_fixture(paths["transcripts"], "2026-11", [
+                {
+                    "ts": "2026-11-29T10:00:00Z", "id": "tr-mac-1",
+                    "mode": "agent", "agent": "codex", "agent_session_id": "ssh-cart",
+                    "draft": "验证 跨主机笛卡尔积 修复", "final": "验证 跨主机笛卡尔积 修复",
+                    "refiner_fallback": False,
+                },
+            ])
+
+            # Case A: Remote JSON with window gap (since_ts = 2026-11-29T00:00:00Z > required 2026-11-26T12:00:00Z)
+            rem_gap = root / "wsl2_gap.json"
+            rem_gap.write_text(json.dumps({
+                "host": "wsl2",
+                "window": {"since_ts": "2026-11-29T00:00:00+00:00", "until_ts": "2026-11-29T18:00:00+00:00"},
+                "sources": {"codex": {"status": "ok"}, "transcripts": {"status": "absent"}, "claude": {"status": "absent"}, "agy": {"status": "absent"}},
+                "codex": {"status": "ok", "review_events": []},
+                "transcripts": {"status": "absent", "review_events": []},
+            }), encoding="utf-8")
+            prep_gap = rc.run_prepare(
+                host_label="mac",
+                merge_json_paths=[rem_gap],
+                until_ts="2026-11-29T23:59:59+00:00",
+                work_dir=root / "w_gap",
+                env=env,
+            )
+            man_gap = json.loads(Path(prep_gap["manifest_file"]).read_text(encoding="utf-8"))
+            self.assertIn("wsl2:codex", man_gap["window"]["sources_incomplete"])
+            self.assertNotIn("wsl2:codex", man_gap["proposed_cursors"])
+
+            # Case B: Remote JSON covers required_since, ends EARLIER than local_until (18:00 < 23:59:59),
+            # and pairs cross-host with Mac transcript -> cursor capped at 18:00 & zero phantom sources!
+            rem_ok = root / "wsl2_ok.json"
+            rem_ok.write_text(json.dumps({
+                "host": "wsl2",
+                "window": {"since_ts": "2026-11-26T00:00:00+00:00", "until_ts": "2026-11-29T18:00:00+00:00"},
+                "sources": {"codex": {"status": "ok"}, "transcripts": {"status": "absent"}, "claude": {"status": "absent"}, "agy": {"status": "absent"}},
+                "codex": {
+                    "status": "ok",
+                    "review_events": [
+                        {
+                            "event_kind": "session_turn", "host": "wsl2", "source": "codex", "agent": "codex",
+                            "raw_session_id": "ssh-cart", "session_id": "codex:wsl2:ssh-cart",
+                            "turn_seq": 0, "turn_id": "codex:wsl2:ssh-cart#t0", "stable_event_id": "ssh-cart#t0",
+                            "ts_iso": "2026-11-29T10:01:00+00:00", "ts_precision": "exact", "ymd": "2026-11-29",
+                            "project": "demo", "text": "验证 跨主机笛卡尔积 修复", "raw_text": "验证 跨主机笛卡尔积 修复",
+                            "last_assistant_reply": "", "user_correction_signals": [], "assistant_echo_signals": [],
+                            "readonly_context": False, "in_window": True,
+                        },
+                        # Stale event older than cursor - 48h must be filtered out!
+                        {
+                            "event_kind": "session_turn", "host": "wsl2", "source": "codex", "agent": "codex",
+                            "raw_session_id": "old-sess", "session_id": "codex:wsl2:old-sess",
+                            "turn_seq": 0, "turn_id": "codex:wsl2:old-sess#t0", "stable_event_id": "old-sess#t0",
+                            "ts_iso": "2026-11-26T01:00:00+00:00", "ts_precision": "exact", "ymd": "2026-11-26",
+                            "project": "demo", "text": "超过回退窗口的旧事件应当被过滤", "raw_text": "超过回退窗口的旧事件应当被过滤",
+                            "last_assistant_reply": "", "user_correction_signals": [], "assistant_echo_signals": [],
+                            "readonly_context": False, "in_window": True,
+                        },
+                    ],
+                },
+                "transcripts": {"status": "absent", "review_events": []},
+            }, ensure_ascii=False), encoding="utf-8")
+            prep_ok = rc.run_prepare(
+                host_label="mac",
+                merge_json_paths=[rem_ok],
+                until_ts="2026-11-29T23:59:59+00:00",
+                work_dir=root / "w_ok",
+                env=env,
+            )
+            man_ok = json.loads(Path(prep_ok["manifest_file"]).read_text(encoding="utf-8"))
+            self.assertEqual(man_ok["proposed_cursors"]["wsl2:codex"], "2026-11-29T18:00:00+00:00")
+            self.assertEqual(man_ok["proposed_cursors"]["mac:transcripts"], "2026-11-29T23:59:59+00:00")
+            self.assertEqual(man_ok["event_count"], 1)  # stale remote event filtered out
+            touched = man_ok["batches"][0]["touched_sources"]
+            self.assertEqual(touched, ["mac:transcripts", "wsl2:codex"])
+            self.assertNotIn("mac:codex", touched)
+            self.assertNotIn("wsl2:transcripts", touched)
+
+    def test_p1_4_chain_a_no_cross_stitch_verified_votes_and_full_index_revert(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            env, paths = _make_isolated_env(root)
+            paths["personal"].write_text("Codex\n", encoding="utf-8")
+            work_dir = root / "work_p14"
+            work_dir.mkdir(mode=0o700)
+
+            ev_idx = {
+                # 1. Multi-transcript logical event where '错形甲' is in pair 1 (draft==final) and '规范词乙' in pair 2 -> MUST REJECT!
+                "e_stitch": {
+                    "event_id": "e_stitch", "batch_id": "batch_001", "event_kind": "session_turn",
+                    "host": "mac", "source": "codex", "hosts": ["mac"], "sources": ["codex", "transcripts"],
+                    "ymd": "2026-11-28", "session_id": "codex:mac:s1", "turn_seq": 0,
+                    "evidence_ref": "codex:mac:2026-11-28:11111111",
+                    "draft": "错形甲 正常 / 别的词", "final": "错形甲 正常 / 规范词乙",
+                    "transcript_pairs": [
+                        {"draft": "错形甲 正常", "final": "错形甲 正常", "host": "mac"},
+                        {"draft": "别的词", "final": "规范词乙", "host": "mac"},
+                    ],
+                    "submitted_user": "错形甲 正常 规范词乙", "text": "错形甲 正常 规范词乙",
+                    "user_correction_signals": [], "assistant_echo_signals": [],
+                },
+                # 2. Single-day genuine draft->final diff (no user_correction_signals!)
+                "e_d1": {
+                    "event_id": "e_d1", "batch_id": "batch_001", "event_kind": "transcript",
+                    "host": "mac", "source": "transcripts", "hosts": ["mac"], "sources": ["transcripts"],
+                    "ymd": "2026-11-28", "session_id": "tr:mac:2026-11-28",
+                    "evidence_ref": "tr:mac:2026-11-28:22222222",
+                    "draft": "请运行 帕尔斯 引擎", "final": "请运行 Pulse 引擎",
+                    "transcript_pairs": [{"draft": "请运行 帕尔斯 引擎", "final": "请运行 Pulse 引擎", "host": "mac"}],
+                    "text": "请运行 Pulse 引擎", "user_correction_signals": [], "assistant_echo_signals": [],
+                },
+                # 3. Unrelated day-2 event that does NOT contain 帕尔斯/Pulse (AI tries to pad days!)
+                "e_pad_d2": {
+                    "event_id": "e_pad_d2", "batch_id": "batch_001", "event_kind": "transcript",
+                    "host": "mac", "source": "transcripts", "hosts": ["mac"], "sources": ["transcripts"],
+                    "ymd": "2026-11-29", "session_id": "tr:mac:2026-11-29",
+                    "evidence_ref": "tr:mac:2026-11-29:33333333",
+                    "draft": "今天天气不错", "final": "今天天气不错",
+                    "transcript_pairs": [{"draft": "今天天气不错", "final": "今天天气不错", "host": "mac"}],
+                    "text": "今天天气不错", "user_correction_signals": [], "assistant_echo_signals": [],
+                },
+                # 4 & 5. Two-day genuine alias diff for '静态分析 <- 竞态分析', PLUS un-cited revert event e_uncited_rev!
+                "e_rev_d1": {
+                    "event_id": "e_rev_d1", "batch_id": "batch_001", "event_kind": "transcript",
+                    "host": "mac", "source": "transcripts", "hosts": ["mac"], "sources": ["transcripts"],
+                    "ymd": "2026-11-28", "session_id": "tr:mac:2026-11-28",
+                    "evidence_ref": "tr:mac:2026-11-28:44444444",
+                    "draft": "开启 竞态分析 工具", "final": "开启 静态分析 工具",
+                    "transcript_pairs": [{"draft": "开启 竞态分析 工具", "final": "开启 静态分析 工具", "host": "mac"}],
+                    "text": "开启 静态分析 工具", "user_correction_signals": [], "assistant_echo_signals": [],
+                },
+                "e_rev_d2": {
+                    "event_id": "e_rev_d2", "batch_id": "batch_001", "event_kind": "transcript",
+                    "host": "mac", "source": "transcripts", "hosts": ["mac"], "sources": ["transcripts"],
+                    "ymd": "2026-11-29", "session_id": "tr:mac:2026-11-29",
+                    "evidence_ref": "tr:mac:2026-11-29:55555555",
+                    "draft": "继续 竞态分析 检查", "final": "继续 静态分析 检查",
+                    "transcript_pairs": [{"draft": "继续 竞态分析 检查", "final": "继续 静态分析 检查", "host": "mac"}],
+                    "text": "继续 静态分析 检查", "user_correction_signals": [], "assistant_echo_signals": [],
+                },
+                "e_uncited_rev": {
+                    "event_id": "e_uncited_rev", "batch_id": "batch_001", "event_kind": "session_turn",
+                    "host": "mac", "source": "codex", "hosts": ["mac"], "sources": ["codex", "transcripts"],
+                    "ymd": "2026-11-29", "session_id": "codex:mac:s2",
+                    "evidence_ref": "codex:mac:2026-11-29:66666666",
+                    "user_revert": True, "revert_diffs": [("静态分析", "竞态分析")],
+                    "submitted_user": "我原本就要用竞态分析检查并发问题", "text": "我原本就要用竞态分析检查并发问题",
+                    "transcript_pairs": [], "user_correction_signals": [], "assistant_echo_signals": [],
+                },
+            }
+            ev_idx_p = work_dir / "events_index.json"
+            ev_idx_p.write_text(json.dumps(ev_idx, ensure_ascii=False), encoding="utf-8")
+            man_p = work_dir / "manifest.json"
+            man_p.write_text(json.dumps({
+                "schema_version": 1, "work_dir": str(work_dir), "events_index_file": str(ev_idx_p),
+                "window": {"from_ts": "2026-11-28T00:00:00+00:00", "to_ts": "2026-11-29T23:59:59+00:00"},
+                "sources_status": {"mac:transcripts": {"status": "ok"}},
+                "proposed_cursors": {"mac:transcripts": "2026-11-29T23:59:59+00:00"},
+                "seen_events_delta": {},
+                "batches": [{"batch_id": "batch_001", "touched_sources": ["mac:transcripts"]}],
+            }), encoding="utf-8")
+            cands_p = work_dir / "cands.json"
+            cands_p.write_text(json.dumps({
+                "batch_id": "batch_001",
+                "candidates": [
+                    # Cross-segment stitched pair -> MUST be rejected!
+                    {"op": "add_alias", "canonical": "规范词乙", "wrong": "错形甲", "reason_codes": ["draft_final_diff"], "cited_event_ids": ["e_stitch"]},
+                    # Single-day alias with forged user_correction + padded non-matching day-2 event -> MUST demote to watchlist with 1 day only!
+                    {"op": "add_alias", "canonical": "Pulse", "wrong": "帕尔斯", "reason_codes": ["user_correction", "draft_final_diff"], "cited_event_ids": ["e_d1", "e_pad_d2"]},
+                    # Two-day alias where AI deliberately omits e_uncited_rev -> MUST still detect revert_refs & demote to watchlist!
+                    {"op": "add_alias", "canonical": "静态分析", "wrong": "竞态分析", "reason_codes": ["draft_final_diff"], "cited_event_ids": ["e_rev_d1", "e_rev_d2"]},
+                ],
+            }, ensure_ascii=False), encoding="utf-8")
+
+            ver = rc.run_verify(manifest_path=man_p, candidate_paths=[cands_p], env=env)
+            self.assertTrue(ver["ok"])
+            self.assertEqual(ver["proposal_count"], 0)
+            self.assertEqual(ver["rejected_count"], 1)
+            self.assertEqual(ver["watchlist_update_count"], 2)
+            vdata = json.loads(Path(ver["verified_file"]).read_text(encoding="utf-8"))
+            self.assertEqual(vdata["rejected_candidates"][0]["reason"], "alias_correction_chain_not_verified")
+            wl_by_canon = {w["canonical"]: w for w in vdata["watchlist_updates"]}
+            # Pulse: forged user_correction stripped, padded day-2 NOT counted!
+            self.assertEqual(wl_by_canon["Pulse"]["days"], ["2026-11-28"])
+            self.assertNotIn("user_correction", wl_by_canon["Pulse"]["reason_codes"])
+            # 静态分析: un-cited revert captured from full events_index -> demoted!
+            self.assertEqual(wl_by_canon["静态分析"]["revert_refs"], ["codex:mac:2026-11-29:66666666"])
+            self.assertIn("user_revert", wl_by_canon["静态分析"]["reason_codes"])
+
+    def test_p1_5_cross_night_watchlist_promotion_and_historical_revert_blocking(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            env, paths = _make_isolated_env(root)
+            paths["personal"].write_text("Codex\n", encoding="utf-8")
+            day1 = datetime.datetime(2026, 11, 29, 4, 0, tzinfo=datetime.timezone.utc)
+            day2 = datetime.datetime(2026, 11, 30, 4, 0, tzinfo=datetime.timezone.utc)
+
+            # Night 1: single-day weak alias 'Quark <- 夸克误听' -> watchlist; plus reverted alias 'BadAlias <- 坏误听' with revert_refs
+            v1 = root / "n1.json"
+            v1.write_text(json.dumps({
+                "schema_version": 1, "ok": True, "projection_ok": True, "unverified_batches": [],
+                "window": {"from_ts": "2026-11-28T00:00:00+00:00", "to_ts": "2026-11-29T00:00:00+00:00", "hosts": ["mac"], "sources_covered": ["mac:agy"], "sources_incomplete": []},
+                "verified_cursors": {"mac:agy": "2026-11-29T00:00:00+00:00"},
+                "seen_events_delta": {},
+                "proposal_items": [],
+                "watchlist_updates": [
+                    {"kind": "alias", "op": "add_alias", "canonical": "Quark", "wrong": "夸克误听", "reason_codes": ["draft_final_diff"], "days": ["2026-11-28"], "hosts": ["mac"], "sources": ["transcripts"], "evidence_refs": ["tr:mac:2026-11-28:11111111"], "revert_refs": []},
+                    {"kind": "alias", "op": "add_alias", "canonical": "BadAlias", "wrong": "坏误听形", "reason_codes": ["draft_final_diff", "user_revert"], "days": ["2026-11-28"], "hosts": ["mac"], "sources": ["transcripts"], "evidence_refs": ["tr:mac:2026-11-28:22222222"], "revert_refs": ["codex:mac:2026-11-28:99999999"]},
+                ],
+            }, ensure_ascii=False), encoding="utf-8")
+            res1 = rc.run_commit_dreaming(verified_path=v1, now=day1, env=env)
+            self.assertEqual(res1["pending_count"], 0)
+            self.assertEqual(res1["watchlist_count"], 2)
+
+            # Night 2: another single-day observation of 'Quark <- 夸克误听' (accumulates 2 days -> PROMOTES!),
+            # AND a strong proposal_item for 'BadAlias <- 坏误听形' (no new revert, but historical revert_refs in watchlist -> BLOCKED!)
+            v2 = root / "n2.json"
+            v2.write_text(json.dumps({
+                "schema_version": 1, "ok": True, "projection_ok": True, "unverified_batches": [],
+                "window": {"from_ts": "2026-11-29T00:00:00+00:00", "to_ts": "2026-11-30T00:00:00+00:00", "hosts": ["mac"], "sources_covered": ["mac:agy"], "sources_incomplete": []},
+                "verified_cursors": {"mac:agy": "2026-11-30T00:00:00+00:00"},
+                "seen_events_delta": {},
+                "proposal_items": [
+                    {"op": "add_alias", "canonical": "BadAlias", "wrong": "坏误听形", "tier_hint": "aliased", "reason_codes": ["draft_final_diff", "multi_day"], "days": ["2026-11-29"], "hosts": ["mac"], "sources": ["transcripts"], "evidence_refs": ["tr:mac:2026-11-29:33333333"], "revert_refs": [], "independent_events": 2},
+                ],
+                "watchlist_updates": [
+                    {"kind": "alias", "op": "add_alias", "canonical": "Quark", "wrong": "夸克误听", "reason_codes": ["draft_final_diff"], "days": ["2026-11-29"], "hosts": ["mac"], "sources": ["transcripts"], "evidence_refs": ["tr:mac:2026-11-29:44444444"], "revert_refs": []},
+                ],
+            }, ensure_ascii=False), encoding="utf-8")
+            res2 = rc.run_commit_dreaming(verified_path=v2, now=day2, env=env)
+            self.assertEqual(res2["pending_count"], 1)
+            st2, _ = rs.load_review_state(paths["review"])
+            pending_canons = [(i["op"], i["canonical"], i["wrong"]) for i in st2["pending_proposal"]["items"]]
+            self.assertEqual(pending_canons, [("add_alias", "Quark", "夸克误听")])
+            self.assertEqual(st2["pending_proposal"]["items"][0]["days"], ["2026-11-28", "2026-11-29"])
+
+    def test_p1_6_maintenance_ops_reject_no_suppress_and_defer_survives_reconcile(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            env, paths = _make_isolated_env(root)
+            paths["personal"].write_text("!PinnedA\nPlainB\nPlainC\nWithAlias <- 旧误听\n", encoding="utf-8")
+            now_dt = datetime.datetime(2026, 11, 30, 4, 0, tzinfo=datetime.timezone.utc)
+
+            st = rs.empty_review_state(now=now_dt)
+            st["pending_proposal"] = {
+                "proposal_id": "maint-1",
+                "created_at": "2026-11-30T00:00:00+00:00",
+                "updated_at": "2026-11-30T00:00:00+00:00",
+                "next_item_seq": 6,
+                "window": {},
+                "items": [
+                    {"id": "p1", "op": "pin", "canonical": "PlainB", "wrong": "", "tier_hint": "pinned", "reason_codes": ["multi_day"], "days": ["2026-11-29"], "hosts": ["mac"], "sources": ["agy"], "evidence_refs": [], "revert_refs": [], "independent_events": 1, "first_proposed_at": "2026-11-30T00:00:00+00:00"},
+                    {"id": "p2", "op": "unpin", "canonical": "PinnedA", "wrong": "", "tier_hint": "plain", "reason_codes": ["budget_pressure_dormant"], "days": ["2026-11-29"], "hosts": ["mac"], "sources": ["agy"], "evidence_refs": [], "revert_refs": [], "independent_events": 1, "first_proposed_at": "2026-11-30T00:00:00+00:00"},
+                    {"id": "p3", "op": "remove_term", "canonical": "PlainC", "wrong": "", "tier_hint": "plain", "reason_codes": ["budget_pressure_dormant"], "days": ["2026-11-29"], "hosts": ["mac"], "sources": ["agy"], "evidence_refs": [], "revert_refs": [], "independent_events": 1, "first_proposed_at": "2026-11-30T00:00:00+00:00"},
+                    {"id": "p4", "op": "remove_alias", "canonical": "WithAlias", "wrong": "旧误听", "tier_hint": "plain", "reason_codes": ["user_revert"], "days": ["2026-11-29"], "hosts": ["mac"], "sources": ["agy"], "evidence_refs": [], "revert_refs": [], "independent_events": 1, "first_proposed_at": "2026-11-30T00:00:00+00:00"},
+                    {"id": "p5", "op": "reposition", "canonical": "PlainC", "wrong": "", "tier_hint": "plain", "reason_codes": ["budget_pressure_dormant"], "days": ["2026-11-29"], "hosts": ["mac"], "sources": ["agy"], "evidence_refs": [], "revert_refs": [], "independent_events": 1, "first_proposed_at": "2026-11-30T00:00:00+00:00"},
+                ],
+            }
+            rs.atomic_write_review_state(paths["review"], st)
+
+            # Reject unpin/remove_term/remove_alias/reposition -> NEVER writes suppress.txt!
+            # Defer pin PlainB -> MUST survive reconcile_and_prune_watchlist with kind="pin"!
+            res = rc.run_apply(
+                decisions_payload={"decisions": {"p1": "defer", "p2": "reject", "p3": "reject", "p4": "reject", "p5": "reject"}},
+                now=now_dt,
+                env=env,
+            )
+            self.assertTrue(res["ok"])
+            self.assertFalse(res["applied_suppress"])
+            self.assertFalse(paths["suppress"].exists())
+            st_post, _ = rs.load_review_state(paths["review"])
+            pin_key = rs.make_watchlist_key("pin", "PlainB")
+            self.assertIn(pin_key, st_post["watchlist"])
+            self.assertEqual(st_post["watchlist"][pin_key]["kind"], "pin")
+            self.assertEqual(st_post["watchlist"][pin_key]["deferred_until"], "2026-12-14")
+
+    def test_p1_7_claude_dual_mirror_dedup_and_uncertain_match_vote_cap(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            env, paths = _make_isolated_env(root)
+            paths["personal"].write_text("Codex\n", encoding="utf-8")
+
+            # 1. Claude projects/ AND history.jsonl contain the exact same user message -> emit ONCE in review_events!
+            _write_claude_fixture(paths["claude"], "c-dup-1", [
+                ("user", "2026-11-29T10:00:00Z", "测试 Claude 双源镜像去重逻辑 ZetaTerm"),
+                ("assistant", "2026-11-29T10:00:10Z", "收到 ZetaTerm。"),
+            ])
+            (paths["claude"] / "history.jsonl").write_text(
+                json.dumps({
+                    "sessionId": "c-dup-1",
+                    "timestamp": int(datetime.datetime(2026, 11, 29, 10, 0, 0, tzinfo=datetime.timezone.utc).timestamp() * 1000),
+                    "project": "/Users/dev/repos/demo-proj",
+                    "display": "测试 Claude 双源镜像去重逻辑 ZetaTerm",
+                }, ensure_ascii=False) + "\n",
+                encoding="utf-8",
+            )
+            payload = ec.collect_local(
+                host="mac", days=7, transcripts_dir=paths["transcripts"],
+                eval_runs_dir=paths["cache"] / "eval-runs", include_eval_runs=False,
+                no_agent_sessions=False, exclude_patterns=(), archive_patterns=(),
+                since_ts="2026-11-28T00:00:00Z", until_ts="2026-11-29T23:59:59Z",
+                env=env,
+            )
+            cl_in_win = [e for e in payload["claude"]["review_events"] if e.get("in_window")]
+            self.assertEqual(len(cl_in_win), 1)
+
+            # 2. verify caps uncertain_match transcript + same-host same-day session turn as 1 vote (does NOT promote!)
+            work_dir = root / "work_unc"
+            work_dir.mkdir(mode=0o700)
+            ev_idx = {
+                "e_tr": {
+                    "event_id": "e_tr", "batch_id": "batch_001", "event_kind": "transcript",
+                    "host": "mac", "source": "transcripts", "hosts": ["mac"], "sources": ["transcripts"],
+                    "ymd": "2026-11-29", "ts_iso": "2026-11-29T10:00:00+00:00", "ts_precision": "exact",
+                    "session_id": "tr:mac:2026-11-29", "uncertain_match": True,
+                    "evidence_ref": "tr:mac:2026-11-29:11111111",
+                    "draft": "单日模糊匹配词 ZetaTerm", "final": "单日模糊匹配词 ZetaTerm",
+                    "transcript_pairs": [{"draft": "单日模糊匹配词 ZetaTerm", "final": "单日模糊匹配词 ZetaTerm", "host": "mac"}],
+                    "text": "单日模糊匹配词 ZetaTerm", "user_correction_signals": [], "assistant_echo_signals": [],
+                },
+                "e_sess": {
+                    "event_id": "e_sess", "batch_id": "batch_001", "event_kind": "session_turn",
+                    "host": "mac", "source": "claude", "hosts": ["mac"], "sources": ["claude"],
+                    "ymd": "2026-11-29", "ts_iso": "2026-11-29T10:01:00+00:00", "ts_precision": "exact",
+                    "session_id": "claude:mac:c1", "uncertain_match": False,
+                    "evidence_ref": "claude:mac:2026-11-29:22222222",
+                    "submitted_user": "单日模糊匹配词 ZetaTerm", "text": "单日模糊匹配词 ZetaTerm",
+                    "transcript_pairs": [], "user_correction_signals": [], "assistant_echo_signals": [],
+                },
+            }
+            ev_idx_p = work_dir / "events_index.json"
+            ev_idx_p.write_text(json.dumps(ev_idx, ensure_ascii=False), encoding="utf-8")
+            man_p = work_dir / "manifest.json"
+            man_p.write_text(json.dumps({
+                "schema_version": 1, "work_dir": str(work_dir), "events_index_file": str(ev_idx_p),
+                "window": {"from_ts": "2026-11-28T00:00:00+00:00", "to_ts": "2026-11-29T23:59:59+00:00"},
+                "sources_status": {"mac:claude": {"status": "ok"}},
+                "proposed_cursors": {"mac:claude": "2026-11-29T23:59:59+00:00"},
+                "seen_events_delta": {},
+                "batches": [{"batch_id": "batch_001", "touched_sources": ["mac:claude"]}],
+            }), encoding="utf-8")
+            cands_p = work_dir / "cands.json"
+            cands_p.write_text(json.dumps({
+                "batch_id": "batch_001",
+                "candidates": [
+                    {"op": "add_term", "canonical": "ZetaTerm", "reason_codes": ["semantic_domain_term"], "cited_event_ids": ["e_tr", "e_sess"]},
+                ],
+            }), encoding="utf-8")
+            ver = rc.run_verify(manifest_path=man_p, candidate_paths=[cands_p], env=env)
+            self.assertEqual(ver["proposal_count"], 0)
+            self.assertEqual(ver["watchlist_update_count"], 1)
+            vdata = json.loads(Path(ver["verified_file"]).read_text(encoding="utf-8"))
+            self.assertEqual(vdata["watchlist_updates"][0]["independent_events"], 1)
+
+    def test_p1_8_dormant_zero_coverage_min_age_and_verify_dormant_guardrails(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            env, paths = _make_isolated_env(root)
+            paths["personal"].write_text(
+                "!PinnedOld\nKeepTerm # keep\nYoungTerm\nRealDormant\n",
+                encoding="utf-8",
+            )
+            st = rs.empty_review_state()
+            st["term_first_known"] = {
+                "pinnedold": "2026-08-01",
+                "keepterm": "2026-08-01",
+                "youngterm": "2026-11-10",
+                "realdormant": "2026-08-01",
+            }
+            rs.atomic_write_review_state(paths["review"], st)
+
+            # 1. Zero usable sources / zero corpus -> coverage_insufficient=True -> hold!
+            paths["transcripts"].rmdir()
+            res_empty = rc.run_dormant_scan(days=90, min_age_days=60, host_label="mac", today_override="2026-11-30", env=env)
+            self.assertTrue(res_empty["coverage_insufficient"])
+            self.assertIn("no_ok_sources", res_empty["coverage_gaps"])
+            self.assertEqual(res_empty["dormant_candidates"][0]["suggested_action"], "insufficient_coverage_hold")
+
+            # 2. min_age_days < 30 rejected by API and CLI
+            with self.assertRaises(ValueError):
+                rc.run_dormant_scan(days=90, min_age_days=15, host_label="mac", env=env)
+            with mock.patch.dict(os.environ, env, clear=True):
+                err_buf = io.StringIO()
+                with mock.patch("sys.stderr", err_buf):
+                    self.assertEqual(rc.main(["dormant-scan", "--min-age-days", "10"]), 2)
+
+            # 3. verify enforces # keep, <60d, and ! pinned guardrails on budget_pressure_dormant remove_term
+            work_dir = root / "work_dorm_guard"
+            work_dir.mkdir(mode=0o700)
+            ev_idx_p = work_dir / "events_index.json"
+            ev_idx_p.write_text("{}", encoding="utf-8")
+            man_p = work_dir / "manifest.json"
+            man_p.write_text(json.dumps({
+                "schema_version": 1, "work_dir": str(work_dir), "events_index_file": str(ev_idx_p),
+                "window": {"from_ts": "2026-11-29T00:00:00+00:00", "to_ts": "2026-11-30T00:00:00+00:00"},
+                "sources_status": {}, "proposed_cursors": {}, "seen_events_delta": {}, "batches": [],
+            }), encoding="utf-8")
+            cands_p = work_dir / "cands.json"
+            cands_p.write_text(json.dumps({
+                "candidates": [
+                    {"op": "remove_term", "canonical": "KeepTerm", "reason_codes": ["budget_pressure_dormant"]},
+                    {"op": "remove_term", "canonical": "YoungTerm", "reason_codes": ["budget_pressure_dormant"]},
+                    {"op": "remove_term", "canonical": "PinnedOld", "reason_codes": ["budget_pressure_dormant"]},
+                    {"op": "remove_term", "canonical": "RealDormant", "reason_codes": ["budget_pressure_dormant"]},
+                ],
+            }), encoding="utf-8")
+            ver = rc.run_verify(manifest_path=man_p, candidate_paths=[cands_p], env=env)
+            self.assertEqual(ver["proposal_count"], 1)
+            self.assertEqual(ver["rejected_count"], 3)
+            vdata = json.loads(Path(ver["verified_file"]).read_text(encoding="utf-8"))
+            self.assertEqual([p["canonical"] for p in vdata["proposal_items"]], ["RealDormant"])
+            self.assertEqual(
+                {r["reason"] for r in vdata["rejected_candidates"]},
+                {"protected_by_inline_keep", "protected_by_new_term_age", "pinned_term_cannot_auto_remove"},
+            )
+
+    def test_p1_9_apply_dry_run_suppress_none_and_idempotent_half_write_retry(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            env, paths = _make_isolated_env(root)
+            paths["personal"].write_text("BaseTerm\n", encoding="utf-8")
+            now_dt = datetime.datetime(2026, 11, 30, 4, 0, tzinfo=datetime.timezone.utc)
+            st = rs.empty_review_state(now=now_dt)
+            st["pending_proposal"] = {
+                "proposal_id": "dry-1",
+                "created_at": "2026-11-30T00:00:00+00:00",
+                "updated_at": "2026-11-30T00:00:00+00:00",
+                "next_item_seq": 3,
+                "window": {},
+                "items": [
+                    {"id": "p1", "op": "add_term", "canonical": "GoodNew", "wrong": "", "tier_hint": "plain", "reason_codes": ["semantic_domain_term"], "days": ["2026-11-29"], "hosts": ["mac"], "sources": ["agy"], "evidence_refs": [], "revert_refs": [], "independent_events": 2, "first_proposed_at": "2026-11-30T00:00:00+00:00"},
+                    {"id": "p2", "op": "add_term", "canonical": "RejectNew", "wrong": "", "tier_hint": "plain", "reason_codes": ["semantic_domain_term"], "days": ["2026-11-29"], "hosts": ["mac"], "sources": ["agy"], "evidence_refs": [], "revert_refs": [], "independent_events": 2, "first_proposed_at": "2026-11-30T00:00:00+00:00"},
+                ],
+            }
+            rs.atomic_write_review_state(paths["review"], st)
+
+            view = rc.run_show_pending(env=env)
+            self.assertIsNone(view["suppress_sha256"])
+
+            # 1. --dry-run previews exact 6-provider diff without modifying ANY file on disk
+            dec_payload = {
+                "proposal_id": view["proposal_id"],
+                "expected_personal_sha256": view["personal_sha256"],
+                "expected_suppress_sha256": view["suppress_sha256"],  # explicit None!
+                "decisions": {"p1": "accept", "p2": "reject"},
+            }
+            dry = rc.run_apply(decisions_payload=dec_payload, dry_run=True, now=now_dt, env=env)
+            self.assertTrue(dry["ok"])
+            self.assertTrue(dry["dry_run"])
+            self.assertTrue(dry["personal_would_change"])
+            self.assertTrue(dry["suppress_would_change"])
+            self.assertEqual(len(dry["validation"]["baseline_diff"]["stage1"]), 6)
+            self.assertEqual(paths["personal"].read_text(encoding="utf-8"), "BaseTerm\n")
+            self.assertFalse(paths["suppress"].exists())
+
+            # 2. Concurrently created suppress.txt caught by explicit expected_suppress_sha256: None
+            paths["suppress"].write_text("OtherBlocked\n", encoding="utf-8")
+            with self.assertRaises(hw.HotwordsConcurrentEditError):
+                rc.run_apply(decisions_payload=dec_payload, now=now_dt, env=env)
+            paths["suppress"].unlink()
+
+            # 3. Half-write retry WITH original expected hashes: Step 1 writes personal.txt, Step 2 fails,
+            #    then retry with EXACT same dec_payload succeeds idempotently!
+            real_replace = hw.replace_hotwords_file_if_unchanged
+
+            def _fail_step2(target, *a, **kw):
+                if Path(target).name == "suppress.txt":
+                    raise OSError(errno.ENOSPC, "disk full")
+                return real_replace(target, *a, **kw)
+
+            with mock.patch.object(rc, "replace_hotwords_file_if_unchanged", side_effect=_fail_step2):
+                with self.assertRaises(OSError):
+                    rc.run_apply(decisions_payload=dec_payload, now=now_dt, env=env)
+
+            # External unrelated edit on top of half-write MUST still fail!
+            saved_half_p = paths["personal"].read_text(encoding="utf-8")
+            paths["personal"].write_text(saved_half_p + "ManualIntruder\n", encoding="utf-8")
+            with self.assertRaises(hw.HotwordsConcurrentEditError):
+                rc.run_apply(decisions_payload=dec_payload, now=now_dt, env=env)
+
+            # Restore exact half-written personal.txt -> retry with original expected hashes succeeds!
+            paths["personal"].write_text(saved_half_p, encoding="utf-8")
+            res_retry = rc.run_apply(decisions_payload=dec_payload, now=now_dt, env=env)
+            self.assertTrue(res_retry["ok"])
+            self.assertFalse(res_retry["applied_personal"])
+            self.assertTrue(res_retry["applied_suppress"])
+            self.assertIn("RejectNew", paths["suppress"].read_text(encoding="utf-8"))
+
+
+class TestColdReviewP2Regressions(unittest.TestCase):
+    def test_p2_1_utc_plus_8_cross_month_transcripts_and_p2_2_seen_post_pairing_tier1_imprecise(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            env, paths = _make_isolated_env(root)
+            # P2-1: UTC 2026-10-31T23:30:00Z == 2026-11-01T07:30:00+08:00 stored in 2026-11.jsonl!
+            _write_transcripts_fixture(paths["transcripts"], "2026-11", [
+                {
+                    "ts": "2026-11-01T07:30:00+08:00", "id": "tr-cross-month",
+                    "mode": "general", "draft": "跨月边界测试 CrossMonthTerm", "final": "跨月边界测试 CrossMonthTerm",
+                    "refiner_fallback": False,
+                },
+            ])
+            payload = ec.collect_local(
+                host="mac", days=2, transcripts_dir=paths["transcripts"],
+                eval_runs_dir=paths["cache"] / "eval-runs", include_eval_runs=False,
+                no_agent_sessions=True, exclude_patterns=(), archive_patterns=(),
+                since_ts="2026-10-31T20:00:00Z", until_ts="2026-10-31T23:59:59Z",
+                env=env,
+            )
+            self.assertEqual(len(payload["transcripts"]["review_events"]), 1)
+            self.assertEqual(payload["transcripts"]["review_events"][0]["record_id"], "tr-cross-month")
+
+            # P2-2: seen_events post-pairing filter + Tier 1 imprecise timestamp -> uncertain_match
+            tr_ev = {
+                "event_kind": "transcript", "host": "mac", "source": "transcripts",
+                "stable_event_id": "tr-pair-1", "ts_iso": "2026-11-29T10:00:00+00:00",
+                "ts_precision": "exact", "ymd": "2026-11-29", "mode": "agent", "agent": "codex",
+                "raw_session_id": "s-pair", "session_id": "tr:mac:2026-11-29", "project": "voice:agent",
+                "draft": "验证 先配对后过滤 新到达会话", "final": "验证 先配对后过滤 新到达会话",
+                "text": "验证 先配对后过滤 新到达会话",
+            }
+            sess_ev = {
+                "event_kind": "session_turn", "host": "mac", "source": "codex", "agent": "codex",
+                "raw_session_id": "s-pair", "session_id": "codex:mac:s-pair",
+                "turn_seq": 0, "turn_id": "codex:mac:s-pair#t0", "stable_event_id": "s-pair#t0",
+                "ts_iso": "2026-11-29T10:01:00+00:00", "ts_precision": "exact", "ymd": "2026-11-29",
+                "project": "demo", "text": "验证 先配对后过滤 新到达会话", "raw_text": "验证 先配对后过滤 新到达会话",
+                "last_assistant_reply": "", "user_correction_signals": [], "assistant_echo_signals": [],
+                "readonly_context": False, "in_window": True,
+            }
+            tr_hash = rs.make_event_hash("mac", "transcripts", "tr-pair-1")
+            sess_hash = rs.make_event_hash("mac", "codex", "s-pair#t0")
+            # Only transcript was seen previously; session arrived newly -> paired event MUST NOT be dropped!
+            l_one_seen, _, _ = rc.deduplicate_and_align_events(
+                [{"host": "mac", "transcripts": {"review_events": [tr_ev]}, "codex": {"review_events": [sess_ev]}}],
+                personal_table=hw.parse_hotwords_text(""),
+                seen_events={"2026-11-29": [tr_hash]},
+            )
+            self.assertEqual(len(l_one_seen), 1)
+            # Both sides already seen -> dropped!
+            l_both_seen, _, _ = rc.deduplicate_and_align_events(
+                [{"host": "mac", "transcripts": {"review_events": [tr_ev]}, "codex": {"review_events": [sess_ev]}}],
+                personal_table=hw.parse_hotwords_text(""),
+                seen_events={"2026-11-29": [tr_hash, sess_hash]},
+            )
+            self.assertEqual(len(l_both_seen), 0)
+
+            # Tier 1 with date-only precision session turn -> NOT force-merged; marked uncertain_match!
+            sess_date = {**sess_ev, "ts_precision": "date"}
+            l_imp, _, d_imp = rc.deduplicate_and_align_events(
+                [{"host": "mac", "transcripts": {"review_events": [tr_ev]}, "codex": {"review_events": [sess_date]}}],
+                personal_table=hw.parse_hotwords_text(""),
+                seen_events={},
+            )
+            self.assertEqual(d_imp["tier1_exact_matches"], 0)
+            self.assertEqual(d_imp["uncertain_matches"], 1)
+            self.assertEqual(len(l_imp), 2)
+
+    def test_p2_3_foreign_suppress_p2_4_out_guard_and_reset_corrupt_cold_rescan(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            env, paths = _make_isolated_env(root)
+            paths["personal"].write_text("BaseTerm\n", encoding="utf-8")
+            foreign_sup_dir = root / "foreign_sup_dir"
+            foreign_sup_dir.mkdir(mode=0o700)
+            foreign_sup = foreign_sup_dir / "suppress.txt"
+            now_dt = datetime.datetime(2026, 11, 30, 4, 0, tzinfo=datetime.timezone.utc)
+
+            # P2-3: apply with foreign --suppress-path acquires its own dir lock cleanly
+            st = rs.empty_review_state(now=now_dt)
+            st["pending_proposal"] = {
+                "proposal_id": "for-1", "created_at": "2026-11-30T00:00:00+00:00", "updated_at": "2026-11-30T00:00:00+00:00",
+                "next_item_seq": 2, "window": {},
+                "items": [{"id": "p1", "op": "add_term", "canonical": "ForeignRej", "wrong": "", "tier_hint": "plain", "reason_codes": ["semantic_domain_term"], "days": ["2026-11-29"], "hosts": ["mac"], "sources": ["agy"], "evidence_refs": [], "revert_refs": [], "independent_events": 2, "first_proposed_at": "2026-11-30T00:00:00+00:00"}],
+            }
+            rs.atomic_write_review_state(paths["review"], st)
+            res = rc.run_apply(
+                decisions_payload={"decisions": {"p1": "reject"}},
+                suppress_path=foreign_sup,
+                now=now_dt,
+                env=env,
+            )
+            self.assertTrue(res["applied_suppress"])
+            self.assertIn("ForeignRej", foreign_sup.read_text(encoding="utf-8"))
+
+            # P2-4a: verify --out inside forbidden repo root rejected
+            prep = rc.run_prepare(host_label="mac", work_dir=root / "w_p24", env=env)
+            cands = root / "w_p24" / "c.json"
+            cands.write_text(json.dumps({"candidates": []}), encoding="utf-8")
+            with self.assertRaises((ValueError, rs.ReviewStateError)):
+                rc.run_verify(
+                    manifest_path=Path(prep["manifest_file"]),
+                    candidate_paths=[cands],
+                    out_path=_REPO_ROOT / "should_never_write.json",
+                    env=env,
+                )
+
+            # P2-4b: --reset-corrupt commit refuses narrow verified_delta without reset_corrupt_cold_rescan=True,
+            #        and succeeds with full 30-day prepare --reset-corrupt -> verify!
+            paths["review"].write_text("{corrupt_json", encoding="utf-8")
+            narrow_v = root / "narrow_v.json"
+            narrow_v.write_text(json.dumps({
+                "schema_version": 1, "ok": True, "projection_ok": True, "unverified_batches": [],
+                "reset_corrupt_cold_rescan": False, "window": {}, "verified_cursors": {},
+                "seen_events_delta": {}, "proposal_items": [], "watchlist_updates": [],
+            }), encoding="utf-8")
+            with self.assertRaises(rs.ReviewStateCorruptError):
+                rc.run_commit_dreaming(verified_path=narrow_v, reset_corrupt=True, env=env)
+
+            cold_prep = rc.run_prepare(host_label="mac", reset_corrupt=True, work_dir=root / "w_cold", env=env)
+            cold_cands = root / "w_cold" / "c.json"
+            cold_cands.write_text(json.dumps({"candidates": []}), encoding="utf-8")
+            cold_ver = rc.run_verify(manifest_path=Path(cold_prep["manifest_file"]), candidate_paths=[cold_cands], env=env)
+            cold_res = rc.run_commit_dreaming(verified_path=Path(cold_ver["verified_file"]), reset_corrupt=True, env=env)
+            self.assertTrue(cold_res["ok"])
+            st_rebuilt, existed = rs.load_review_state(paths["review"])
+            self.assertTrue(existed)
+            self.assertEqual(st_rebuilt["schema_version"], 1)
+
+    def test_p2_5_env_passthrough_raw_seq_and_p2_6_asst_agent20dyn_deduped_dormant_hits(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            env, paths = _make_isolated_env(root)
+            paths["personal"].write_text("Codex\nEnvHitTerm\n", encoding="utf-8")
+            st = rs.empty_review_state()
+            st["term_first_known"] = {"codex": "2026-08-01", "envhitterm": "2026-08-01"}
+            rs.atomic_write_review_state(paths["review"], st)
+
+            # P2-5: raw_u_seq stability when a Bailian dirty loop precedes a valid turn
+            known_hw = [f"LoopWord{i:02d}" for i in range(30)]
+            dirty_line = "、".join(known_hw)
+            _write_codex_fixture(paths["codex"], "seq-sess", [
+                ("user", "2026-11-29T09:59:00Z", dirty_line),
+                ("user", "2026-11-29T10:00:00Z", "核对 EnvHitTerm 环境变量透传与去重计数"),
+                ("assistant", "2026-11-29T10:00:05Z", "我先查一下。"),
+            ])
+            _write_transcripts_fixture(paths["transcripts"], "2026-11", [
+                {
+                    "ts": "2026-11-29T09:59:30Z", "id": "tr-env-1",
+                    "mode": "agent", "agent": "codex", "agent_session_id": "seq-sess",
+                    "draft": "核对 EnvHitTerm 环境变量透传与去重计数", "final": "核对 EnvHitTerm 环境变量透传与去重计数",
+                    "refiner_fallback": False,
+                },
+            ])
+
+            # Call run_prepare & run_dormant_scan passing env=env WITHOUT patching os.environ!
+            prep = rc.run_prepare(
+                host_label="mac",
+                since_ts="2026-11-28T00:00:00Z",
+                until_ts="2026-11-29T23:59:59Z",
+                work_dir=root / "w_env",
+                env=env,
+            )
+            self.assertEqual(prep["event_count"], 1)
+            ev_idx = json.loads((root / "w_env" / "events_index.json").read_text(encoding="utf-8"))
+            only_ev = next(iter(ev_idx.values()))
+            # raw_u_seq = 1 (dirty turn was 0) so stable_event_id uses #u1, not #u0
+            self.assertIn("EnvHitTerm", only_ev["text"])
+            self.assertEqual(only_ev["last_assistant_reply"], "")  # P2-6: progress-only reply returns ""
+
+            # Verify _pick_last_substantive_assistant returns "" on progress-only replies
+            self.assertEqual(ec._pick_last_substantive_assistant(["我先查一下。", "好的，马上看。"]), "")
+
+            # P2-6: dormant-scan counts paired transcript + session turn as hits == 1 (deduped!)
+            dorm = rc.run_dormant_scan(days=90, min_age_days=60, host_label="mac", today_override="2026-11-30", env=env)
+            self.assertEqual(dorm["counts"]["active"], 1)
+            self.assertEqual(dorm["corpus_texts_scanned"], 1)
+
+            # P2-6: _check_dormant_trigger checks agent_20dyn AND ignores intentional removed_terms_low
+            fake_val = {
+                "stage2": {"kept": 10, "max_items": 100, "used_chars": 100, "max_chars": 2000},
+                "baseline_diff": {
+                    "stage1": [
+                        {"provider": "dashscope", "general": {"newly_dropped": []}, "agent_20dyn": {"newly_dropped": ["PushedOut"]}},
+                    ]
+                },
+            }
+            trig, reasons = rc._check_dormant_trigger(fake_val)
+            self.assertTrue(trig)
+            self.assertTrue(any("agent_newly_dropped_personal" in r for r in reasons))
+            trig_rm, _ = rc._check_dormant_trigger(fake_val, removed_terms_low={"pushedout"})
+            self.assertFalse(trig_rm)
+
+            # P2-6: oversized single session split overlap omits duplicate ASST(last)
+            big_evs = []
+            for ti in range(4):
+                big_evs.append({
+                    "event_kind": "session_turn", "host": "mac", "source": "agy", "agent": "agy",
+                    "raw_session_id": "huge-s", "session_id": "agy:mac:huge-s",
+                    "turn_seq": ti, "turn_id": f"agy:mac:huge-s#t{ti}", "stable_event_id": f"huge-s#t{ti}",
+                    "ts_iso": f"2026-11-29T10:0{ti}:00+00:00", "ts_precision": "exact", "ymd": "2026-11-29",
+                    "project": "demo", "text": f"不对，不是错词{ti} " + ("长句填充内容" * 80),
+                    "raw_text": f"不对，不是错词{ti} " + ("长句填充内容" * 80),
+                    "last_assistant_reply": f"实质回复编号{ti}：已确认修正结论。",
+                    "user_correction_signals": ["不对"], "assistant_echo_signals": [],
+                    "readonly_context": False, "in_window": True,
+                })
+            l_big, ro_big, _ = rc.deduplicate_and_align_events(
+                [{"host": "mac", "transcripts": {"review_events": []}, "agy": {"review_events": big_evs}}],
+                personal_table=hw.parse_hotwords_text(""), seen_events={},
+            )
+            batches_big, _ = rc.build_b1_batches(l_big, ro_big, min_chars=500, target_chars=900, max_chars=1200)
+            self.assertGreaterEqual(len(batches_big), 2)
+            # In batch 2+, the overlap prefix (before the batch's own turns) must not duplicate ASST(last) of batch 1
+            for idx_b in range(1, len(batches_big)):
+                b_txt = batches_big[idx_b]["text"]
+                # Count occurrences of previous batch's last assistant reply across overlap
+                self.assertEqual(b_txt.count("实质回复编号0：已确认修正结论。"), 0)
 
 
 if __name__ == "__main__":

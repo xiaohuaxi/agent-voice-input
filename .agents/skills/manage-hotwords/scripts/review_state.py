@@ -12,7 +12,6 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 import datetime
-import errno
 import fcntl
 import hashlib
 import json
@@ -32,12 +31,13 @@ if not (_REPO_SRC / "agent_voice_input" / "hotwords.py").is_file():
 if not sys.path or sys.path[0] != str(_REPO_SRC):
     sys.path.insert(0, str(_REPO_SRC))
 
-from agent_voice_input.config import ConfigError, ensure_app_dir, resolve_app_home_dir  # noqa: E402
+from agent_voice_input.config import ConfigError, resolve_app_home_dir  # noqa: E402
 from agent_voice_input.hotwords import (  # noqa: E402
     HotwordsTable,
     SuppressTable,
     _ensure_hotwords_parent_dirs,
     _fsync_dir,
+    _read_bounded_fd,
     hotwords_edit_lock,
 )
 
@@ -118,13 +118,44 @@ _FORBIDDEN_FREETEXT_KEYS: frozenset[str] = frozenset({
     "raw_text",
 })
 
+ALLOWED_WATCHLIST_KINDS: frozenset[str] = frozenset({
+    "term",
+    "alias",
+    "remove_term",
+    "remove_alias",
+    "pin",
+    "unpin",
+    "reposition",
+})
+
 _MUTUALLY_EXCLUSIVE_TERM_OPS: tuple[tuple[str, str], ...] = (
     ("add_term", "remove_term"),
     ("pin", "unpin"),
+    ("remove_term", "add_alias"),
+    ("remove_term", "remove_alias"),
+    ("remove_term", "pin"),
+    ("remove_term", "unpin"),
+    ("remove_term", "reposition"),
 )
 _MUTUALLY_EXCLUSIVE_ALIAS_OPS: tuple[tuple[str, str], ...] = (
     ("add_alias", "remove_alias"),
 )
+
+
+def watchlist_kind_for_op(op: str) -> str:
+    if op == "add_term":
+        return "term"
+    if op == "add_alias":
+        return "alias"
+    return op
+
+
+def op_for_watchlist_kind(kind: str) -> str:
+    if kind == "term":
+        return "add_term"
+    if kind == "alias":
+        return "add_alias"
+    return kind
 
 
 class ReviewStateError(RuntimeError):
@@ -384,6 +415,9 @@ def validate_review_state_dict(data: Any) -> dict[str, Any]:
     for k, v in cursors.items():
         if not isinstance(k, str) or ":" not in k or not isinstance(v, str) or parse_iso_utc(v) is None:
             raise ReviewStateCorruptError(f"invalid cursor entry {k!r}: {v!r}")
+        _, c_src = k.split(":", 1)
+        if c_src not in ALLOWED_SOURCES:
+            raise ReviewStateCorruptError(f"invalid cursor source in {k!r} (allowed: {sorted(ALLOWED_SOURCES)})")
 
     seen_events = data.get("seen_events")
     if not isinstance(seen_events, dict):
@@ -408,8 +442,8 @@ def validate_review_state_dict(data: Any) -> dict[str, Any]:
         if not isinstance(wk, str) or not isinstance(entry, dict):
             raise ReviewStateCorruptError(f"invalid watchlist entry {wk!r}")
         _assert_no_freetext_keys(entry, f"watchlist[{wk!r}]")
-        if entry.get("kind") not in ("term", "alias"):
-            raise ReviewStateCorruptError(f"watchlist[{wk!r}].kind must be 'term' or 'alias'")
+        if entry.get("kind") not in ALLOWED_WATCHLIST_KINDS:
+            raise ReviewStateCorruptError(f"watchlist[{wk!r}].kind invalid: {entry.get('kind')!r}")
         if not isinstance(entry.get("canonical"), str) or not entry["canonical"].strip():
             raise ReviewStateCorruptError(f"watchlist[{wk!r}].canonical must be a non-empty string")
         if not isinstance(entry.get("wrong", ""), str):
@@ -443,6 +477,10 @@ def validate_review_state_dict(data: Any) -> dict[str, Any]:
         win = pending.get("window")
         if not isinstance(win, dict):
             raise ReviewStateCorruptError("pending_proposal.window must be an object")
+        if "next_item_seq" in pending:
+            nis = pending["next_item_seq"]
+            if isinstance(nis, bool) or not isinstance(nis, int) or nis < 1:
+                raise ReviewStateCorruptError("pending_proposal.next_item_seq must be a positive integer")
         items = pending.get("items")
         if not isinstance(items, list):
             raise ReviewStateCorruptError("pending_proposal.items must be a list")
@@ -470,18 +508,6 @@ def validate_review_state_dict(data: Any) -> dict[str, Any]:
             _validate_str_list(it.get("revert_refs", []), f"pending_proposal.items[{idx}].revert_refs")
 
     return data
-
-
-def _read_bounded_fd(fd: int, limit: int) -> bytes:
-    chunks: list[bytes] = []
-    remaining = limit
-    while remaining > 0:
-        piece = os.read(fd, min(65536, remaining))
-        if not piece:
-            break
-        chunks.append(piece)
-        remaining -= len(piece)
-    return b"".join(chunks)
 
 
 def load_review_state(
@@ -777,7 +803,7 @@ def upsert_watchlist_entry(
     watchlist[wkey] = {
         "kind": kind,
         "canonical": canonical.strip(),
-        "wrong": wrong.strip() if kind == "alias" else "",
+        "wrong": wrong.strip() if kind in ("alias", "remove_alias") else "",
         "first_seen": first_seen,
         "last_seen": last_seen,
         "days": merged_days,
@@ -790,6 +816,38 @@ def upsert_watchlist_entry(
         "deferred_until": d_until,
     }
     return wkey
+
+
+def upsert_watchlist_from_record(
+    watchlist: dict[str, dict[str, Any]],
+    record: Mapping[str, Any],
+    *,
+    today_ymd: str,
+    deferred_at: str | None = None,
+    deferred_until: str | None = None,
+) -> str:
+    """Shared helper to upsert a proposal/watchlist record into ``watchlist`` without repeating field unpacking."""
+    raw_kind = str(record.get("kind") or "").strip()
+    if raw_kind in ALLOWED_WATCHLIST_KINDS:
+        kind = raw_kind
+    else:
+        kind = watchlist_kind_for_op(str(record.get("op") or "add_term"))
+    wrong = str(record.get("wrong") or "") if kind in ("alias", "remove_alias") else ""
+    return upsert_watchlist_entry(
+        watchlist,
+        kind=kind,
+        canonical=str(record.get("canonical") or ""),
+        wrong=wrong,
+        days=record.get("days") or (),
+        hosts=record.get("hosts") or (),
+        sources=record.get("sources") or (),
+        reason_codes=record.get("reason_codes") or (),
+        evidence_refs=record.get("evidence_refs") or (),
+        revert_refs=record.get("revert_refs") or (),
+        deferred_at=deferred_at,
+        deferred_until=deferred_until,
+        today_ymd=today_ymd,
+    )
 
 
 def _personal_alias_map(
@@ -822,32 +880,45 @@ def reconcile_and_prune_watchlist(
     raw_aliases_by_term: Mapping[str, Sequence[str]] | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Reconcile watchlist against latest personal/suppress, decay stale weak entries, and cap at 400."""
-    terms_low, aliases_by_low, _ = _personal_alias_map(personal_table, raw_aliases_by_term)
+    terms_low, aliases_by_low, pinned_low = _personal_alias_map(personal_table, raw_aliases_by_term)
     today = datetime.date.fromisoformat(today_ymd)
     decay_cutoff = (today - datetime.timedelta(days=WATCHLIST_DECAY_DAYS)).isoformat()
 
     kept: dict[str, dict[str, Any]] = {}
     for wkey, raw_entry in watchlist.items():
         entry = dict(raw_entry)
-        kind = entry.get("kind")
+        kind = str(entry.get("kind") or "")
         canon = str(entry.get("canonical") or "").strip()
         wrong = str(entry.get("wrong") or "").strip()
         canon_low = canon.lower()
         wrong_low = wrong.lower()
-        if not canon:
+        if not canon or kind not in ALLOWED_WATCHLIST_KINDS:
             continue
 
-        # Reconcile against suppress.txt
+        # Reconcile against suppress.txt (only applies to additive term/alias recommendations)
         if suppress_table is not None:
-            if suppress_table.is_whole_suppressed(canon):
+            if kind == "term" and suppress_table.is_whole_suppressed(canon):
                 continue
-            if kind == "alias" and suppress_table.is_alias_suppressed(canon, wrong):
+            if kind == "alias" and (
+                suppress_table.is_whole_suppressed(canon)
+                or suppress_table.is_alias_suppressed(canon, wrong)
+            ):
                 continue
 
-        # Reconcile against personal.txt (preserve unhandled aliases even if term is already in personal.txt)
+        # Reconcile against personal.txt by op semantics (maintenance ops preserved while still actionable!)
         if kind == "term" and canon_low in terms_low:
             continue
         if kind == "alias" and canon_low in aliases_by_low and wrong_low in aliases_by_low[canon_low]:
+            continue
+        if kind == "pin" and (canon_low not in terms_low or canon_low in pinned_low):
+            continue
+        if kind == "unpin" and (canon_low not in terms_low or canon_low not in pinned_low):
+            continue
+        if kind == "remove_term" and canon_low not in terms_low:
+            continue
+        if kind == "remove_alias" and (canon_low not in aliases_by_low or wrong_low not in aliases_by_low[canon_low]):
+            continue
+        if kind == "reposition" and canon_low not in terms_low:
             continue
 
         days = sorted({d for d in (entry.get("days") or []) if _is_valid_ymd(d)})[-WATCHLIST_MAX_DAYS:]
@@ -990,13 +1061,75 @@ def _mint_proposal_id(now_dt: datetime.datetime) -> str:
     return f"{now_dt.strftime('%Y%m%d-%H%M%S')}-{secrets.token_hex(2)}"
 
 
-def _next_item_id(used_ids: set[str]) -> str:
-    n = 1
+def _max_numeric_item_id(items: Sequence[Mapping[str, Any]]) -> int:
+    max_n = 0
+    for it in items:
+        raw_id = str(it.get("id") or "")
+        if raw_id.startswith("p") and raw_id[1:].isdigit():
+            max_n = max(max_n, int(raw_id[1:]))
+    return max_n
+
+
+def _next_item_id(seq_box: list[int], used_ids: set[str]) -> str:
+    """Monotonically mint the next ``pN`` ID (never backfilling/reusing deleted IDs within a proposal lifecycle)."""
+    n = max(1, seq_box[0])
     while f"p{n}" in used_ids:
         n += 1
     pid = f"p{n}"
     used_ids.add(pid)
+    seq_box[0] = n + 1
     return pid
+
+
+def promote_eligible_watchlist_entries(
+    watchlist: dict[str, dict[str, Any]],
+    *,
+    today_ymd: str,
+) -> list[dict[str, Any]]:
+    """Return watchlist entries that accumulated enough cross-night evidence to promote into pending_proposal.
+
+    Rules:
+    - Entries with ANY historical ``revert_refs`` are NEVER promoted.
+    - Deferred entries must satisfy ``can_repropose_deferred`` (expired + new day > ``deferred_at``).
+    - ``alias`` requires ``len(days) >= 2`` or ``user_correction`` (with zero ``revert_refs``).
+    - ``term`` requires ``len(days) >= 2`` or ``user_correction`` or ``draft_final_diff`` (with zero ``revert_refs``).
+    """
+    promoted: list[dict[str, Any]] = []
+    for entry in watchlist.values():
+        kind = str(entry.get("kind") or "")
+        if kind not in ("term", "alias"):
+            continue
+        if entry.get("revert_refs"):
+            continue
+        if not can_repropose_deferred(entry, today_ymd=today_ymd):
+            continue
+        days = entry.get("days") or []
+        reasons = list(entry.get("reason_codes") or [])
+        if kind == "alias":
+            eligible = len(days) >= 2 or "user_correction" in reasons
+        else:
+            eligible = len(days) >= 2 or "user_correction" in reasons or "draft_final_diff" in reasons
+        if not eligible:
+            continue
+        if len(days) >= 2 and "multi_day" not in reasons:
+            reasons.append("multi_day")
+        if len(entry.get("hosts") or []) >= 2 and "cross_host" not in reasons:
+            reasons.append("cross_host")
+        op = op_for_watchlist_kind(kind)
+        promoted.append({
+            "op": op,
+            "canonical": entry["canonical"],
+            "wrong": entry.get("wrong") or "",
+            "tier_hint": "aliased" if op == "add_alias" else "plain",
+            "reason_codes": reasons or (["draft_final_diff"] if op == "add_alias" else ["semantic_domain_term"]),
+            "days": list(days),
+            "hosts": list(entry.get("hosts") or []),
+            "sources": list(entry.get("sources") or []),
+            "evidence_refs": list(entry.get("evidence_refs") or []),
+            "revert_refs": [],
+            "independent_events": max(len(entry.get("evidence_refs") or []), len(days), 1),
+        })
+    return promoted
 
 
 def merge_pending_proposals(
@@ -1013,29 +1146,49 @@ def merge_pending_proposals(
 ) -> tuple[dict[str, Any] | None, dict[str, dict[str, Any]]]:
     """Merge multi-night proposals idempotently without losing IDs, conflicts, or overflow items.
 
-    - Preserves original ``proposal_id`` and ``created_at`` across nights.
+    - Preserves original ``proposal_id``, ``created_at``, and monotonic ``next_item_seq`` across nights.
     - Reconciles against latest ``personal.txt`` and ``suppress.txt``.
-    - Respects active defer cooldowns in ``watchlist``.
+    - Blocks entries whose historical ``watchlist`` record contains ``revert_refs`` (demoting back to watchlist).
+    - Respects active defer cooldowns in ``watchlist`` for ALL op types (incl. maintenance ops).
     - Preserves mutually exclusive ops side-by-side with ``conflict=True`` (never last-night-wins).
-    - Caps ``pending_proposal.items`` at 40; overflow weak ``add_term``/``add_alias`` items flow
-      back into ``watchlist`` instead of being dropped.
+    - Caps ``pending_proposal.items`` at 40; overflow items flow back into ``watchlist`` instead of being dropped.
     """
     now_iso = format_iso_utc(now_dt)
     merged_by_key: dict[tuple[str, str, str], dict[str, Any]] = {}
     used_ids: set[str] = set()
     existing_keys: set[tuple[str, str, str]] = set()
+    seq_start = 1
 
     if existing_proposal and isinstance(existing_proposal.get("items"), list):
-        for raw_it in existing_proposal["items"]:
+        raw_existing_items = existing_proposal["items"]
+        prev_seq = existing_proposal.get("next_item_seq")
+        seq_start = max(
+            int(prev_seq) if isinstance(prev_seq, int) and not isinstance(prev_seq, bool) else 1,
+            _max_numeric_item_id(raw_existing_items) + 1,
+        )
+        for raw_it in raw_existing_items:
             rec_it, _ = reconcile_proposal_item(
                 raw_it, personal_table, suppress_table, raw_aliases_by_term=raw_aliases_by_term
             )
             if rec_it is None:
                 continue
+            # Also check if historical watchlist accumulated revert_refs for this item
+            wkind_ex = watchlist_kind_for_op(str(rec_it.get("op") or ""))
+            wkey_ex = make_watchlist_key(
+                wkind_ex,
+                str(rec_it.get("canonical") or ""),
+                str(rec_it.get("wrong") or "") if wkind_ex in ("alias", "remove_alias") else "",
+            )
+            wl_ex = watchlist.get(wkey_ex)
+            if (wl_ex and wl_ex.get("revert_refs")) or rec_it.get("revert_refs"):
+                upsert_watchlist_from_record(watchlist, rec_it, today_ymd=today_ymd)
+                continue
             mk = _item_merge_key(rec_it)
             used_ids.add(str(rec_it.get("id") or ""))
             merged_by_key[mk] = rec_it
             existing_keys.add(mk)
+
+    seq_box = [seq_start]
 
     for raw_new in new_items:
         rec_new, _ = reconcile_proposal_item(
@@ -1046,28 +1199,20 @@ def merge_pending_proposals(
         op = str(rec_new.get("op") or "")
         canon = str(rec_new.get("canonical") or "").strip()
         wrong = str(rec_new.get("wrong") or "").strip()
+        wkind = watchlist_kind_for_op(op)
+        wkey = make_watchlist_key(wkind, canon, wrong if wkind in ("alias", "remove_alias") else "")
 
-        # Respect defer cooldown in watchlist for new proposals
-        if op in ("add_term", "add_alias"):
-            wkind = "alias" if op == "add_alias" else "term"
-            wkey = make_watchlist_key(wkind, canon, wrong if wkind == "alias" else "")
-            if wkey in watchlist:
-                # Merge new days into watchlist first so we accurately evaluate post-defer evidence
-                upsert_watchlist_entry(
-                    watchlist,
-                    kind=wkind,
-                    canonical=canon,
-                    wrong=wrong if wkind == "alias" else "",
-                    days=rec_new.get("days") or (),
-                    hosts=rec_new.get("hosts") or (),
-                    sources=rec_new.get("sources") or (),
-                    reason_codes=rec_new.get("reason_codes") or (),
-                    evidence_refs=rec_new.get("evidence_refs") or (),
-                    revert_refs=rec_new.get("revert_refs") or (),
-                    today_ymd=today_ymd,
-                )
-                if not can_repropose_deferred(watchlist[wkey], today_ymd=today_ymd):
-                    continue
+        # Respect defer cooldown & historical revert_refs in watchlist for ALL op types
+        if wkey in watchlist:
+            upsert_watchlist_from_record(watchlist, rec_new, today_ymd=today_ymd)
+            wl_entry = watchlist[wkey]
+            if wl_entry.get("revert_refs"):
+                continue
+            if not can_repropose_deferred(wl_entry, today_ymd=today_ymd):
+                continue
+        elif rec_new.get("revert_refs"):
+            upsert_watchlist_from_record(watchlist, rec_new, today_ymd=today_ymd)
+            continue
 
         mk = _item_merge_key(rec_new)
         if mk in merged_by_key:
@@ -1106,7 +1251,7 @@ def merge_pending_proposals(
             rev_refs = list(dict.fromkeys(rec_new.get("revert_refs") or []))[-WATCHLIST_MAX_REVERT_REFS:]
             reasons = [c for c in dict.fromkeys(rec_new.get("reason_codes") or []) if c in ALLOWED_REASON_CODES]
             merged_by_key[mk] = {
-                "id": _next_item_id(used_ids),
+                "id": _next_item_id(seq_box, used_ids),
                 "op": op,
                 "canonical": canon,
                 "wrong": wrong if op in ("add_alias", "remove_alias") else "",
@@ -1139,20 +1284,7 @@ def merge_pending_proposals(
         kept_items = ranked[:PENDING_PROPOSAL_MAX_ITEMS]
         overflow_items = ranked[PENDING_PROPOSAL_MAX_ITEMS:]
         for ov in overflow_items:
-            if ov["op"] in ("add_term", "add_alias"):
-                upsert_watchlist_entry(
-                    watchlist,
-                    kind="alias" if ov["op"] == "add_alias" else "term",
-                    canonical=ov["canonical"],
-                    wrong=ov.get("wrong") or "",
-                    days=ov.get("days") or (),
-                    hosts=ov.get("hosts") or (),
-                    sources=ov.get("sources") or (),
-                    reason_codes=ov.get("reason_codes") or (),
-                    evidence_refs=ov.get("evidence_refs") or (),
-                    revert_refs=ov.get("revert_refs") or (),
-                    today_ymd=today_ymd,
-                )
+            upsert_watchlist_from_record(watchlist, ov, today_ymd=today_ymd)
         all_items = kept_items
         _mark_mutually_exclusive_conflicts(all_items)
 
@@ -1192,6 +1324,7 @@ def merge_pending_proposals(
             else now_iso
         ),
         "updated_at": now_iso,
+        "next_item_seq": max(seq_box[0], _max_numeric_item_id(all_items) + 1),
         "window": {
             "from_ts": merged_from,
             "to_ts": merged_to,

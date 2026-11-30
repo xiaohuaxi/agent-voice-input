@@ -83,14 +83,27 @@ def redact_secrets(text: str) -> str:
     return out
 
 
-def _env_path(env_key: str, default_rel: str) -> Path:
-    val = os.environ.get(env_key, "").strip()
-    return Path(val).expanduser() if val else (Path.home() / default_rel)
+def _env_path(env_key: str, default_rel: str, *, env: Mapping[str, str] | None = None) -> Path:
+    eff = os.environ if env is None else env
+    val = eff.get(env_key, "").strip()
+    if val:
+        if val.startswith("~"):
+            home_str = eff.get("HOME", "").strip()
+            if home_str and (val == "~" or val.startswith("~/")):
+                return Path(home_str) / val[2:] if len(val) > 2 else Path(home_str)
+        return Path(val).expanduser()
+    home_str = eff.get("HOME", "").strip()
+    base = Path(home_str) if home_str else Path.home()
+    return base / default_rel
 
-def resolve_cache_dir() -> Path: return _env_path("XDG_CACHE_HOME", ".cache") / "agent-voice-input"
-def resolve_codex_home() -> Path: return _env_path("CODEX_HOME", ".codex")
-def resolve_claude_home() -> Path: return _env_path("CLAUDE_CONFIG_DIR", ".claude")
-def resolve_agy_home() -> Path: return _env_path("AGENT_VOICE_INPUT_AGY_HOME", ".gemini/antigravity-cli")
+def resolve_cache_dir(*, env: Mapping[str, str] | None = None) -> Path:
+    return _env_path("XDG_CACHE_HOME", ".cache", env=env) / "agent-voice-input"
+def resolve_codex_home(*, env: Mapping[str, str] | None = None) -> Path:
+    return _env_path("CODEX_HOME", ".codex", env=env)
+def resolve_claude_home(*, env: Mapping[str, str] | None = None) -> Path:
+    return _env_path("CLAUDE_CONFIG_DIR", ".claude", env=env)
+def resolve_agy_home(*, env: Mapping[str, str] | None = None) -> Path:
+    return _env_path("AGENT_VOICE_INPUT_AGY_HOME", ".gemini/antigravity-cli", env=env)
 
 def match_project_patterns(text: str, patterns: tuple[str, ...]) -> bool:
     if not patterns or not text:
@@ -334,7 +347,10 @@ def clean_user_text_for_review(text: str) -> str:
 
 
 def _pick_last_substantive_assistant(replies: Sequence[str], *, max_chars: int = 400) -> str:
-    """Select the last substantive assistant reply in a turn, skipping tool-progress announcements."""
+    """Select the last substantive assistant reply in a turn, skipping tool-progress announcements.
+
+    Returns empty string if all replies in the turn are short progress-only announcements.
+    """
     cleaned_replies: list[str] = []
     for raw in replies:
         s = _FENCED_CODE_RE.sub(" [code] ", redact_secrets(raw or ""))
@@ -347,7 +363,7 @@ def _pick_last_substantive_assistant(replies: Sequence[str], *, max_chars: int =
         if len(candidate) < 160 and _PROGRESS_ONLY_ASST_RE.match(candidate):
             continue
         return candidate[:max_chars]
-    return cleaned_replies[-1][:max_chars]
+    return ""
 
 
 def classify_session_bucket(ymd: str, recent_cutoff: str, is_archive_proj: bool) -> str:
@@ -429,11 +445,12 @@ def _ingest_session_turns(
 ) -> int:
     added, prev_user = 0, ""
     user_groups: list[dict[str, Any]] = []
-    u_seq = 0
+    raw_u_seq = -1
     for idx, raw_item in enumerate(turns):
         role, ymd, text, ev_dt, ev_prec = _unpack_turn(raw_item)
         if role != "user":
             continue
+        raw_u_seq += 1
         if is_asr_hotword_loop_dirty(text, known_hotwords):
             if stats is not None:
                 stats["excluded_asr_loop_dirty_rows"] += 1
@@ -454,62 +471,65 @@ def _ingest_session_turns(
                     asst_echo_hits.extend(eh[:3])
         user_corr_hits = _match_patterns(text, _USER_CORR_PATTERNS, 400)
         last_asst = _pick_last_substantive_assistant(asst_replies)
+
+        dup = False
+        if in_win:
+            if latest_ts_box is not None:
+                latest_ts_box[0] = _update_latest_ts(latest_ts_box[0], ev_dt)
+            bucket = classify_session_bucket(ymd, recent_cutoff, is_arch)
+            if seen_hashes is not None:
+                h = hashlib.sha1(f"{proj_label}|{text[:300]}".encode("utf-8", "ignore")).hexdigest()[:16]
+                dup = h in seen_hashes
+                seen_hashes.add(h)
+            if not dup:
+                utterances.append(_make_utterance(host, source, bucket, proj_label, is_arch, sid, ymd, text))
+                added += 1
+            if echoes is not None:
+                for j in range(idx + 1, min(idx + 1 + asst_lookahead, len(turns))):
+                    t_role, t_ymd, t_text, t_dt, t_prec = _unpack_turn(turns[j])
+                    if t_role == "user":
+                        break
+                    if t_role == "assistant":
+                        if not _ts_in_window(
+                            t_dt, t_prec, t_ymd,
+                            start_ymd=start_ymd, end_ymd=end_ymd, since_dt=since_dt, until_dt=until_dt,
+                        ):
+                            continue
+                        if eh := _match_patterns(t_text, _ASST_ECHO_PATTERNS, 700):
+                            echoes.append({
+                                "kind": "assistant_echo", "host": host, "source": source, "project": proj_label,
+                                "ymd": ymd, "user_snippet": text[:260], "asst_snippet": t_text[:420], "triggers": eh[:3],
+                            })
+                        break
+                if user_corr_hits:
+                    echoes.append({
+                        "kind": "user_correction", "host": host, "source": source, "project": proj_label,
+                        "ymd": ymd, "prev_user_snippet": prev_user[:220], "user_snippet": text[:320], "triggers": user_corr_hits[:3],
+                    })
+            prev_user = text
+        else:
+            prev_user = ""
+
         user_groups.append({
-            "turn_seq": u_seq,
+            "turn_seq": raw_u_seq,
             "ymd": ymd,
             "ev_dt": ev_dt,
             "ev_prec": ev_prec,
             "text": text,
             "in_win": in_win,
+            "dup": dup,
             "last_assistant_reply": last_asst,
             "user_correction_signals": user_corr_hits[:3],
             "assistant_echo_signals": list(dict.fromkeys(asst_echo_hits))[:3],
         })
-        u_seq += 1
 
-        if not in_win:
-            prev_user = ""
-            continue
-        if latest_ts_box is not None:
-            latest_ts_box[0] = _update_latest_ts(latest_ts_box[0], ev_dt)
-        bucket = classify_session_bucket(ymd, recent_cutoff, is_arch)
-        dup = False
-        if seen_hashes is not None:
-            h = hashlib.sha1(f"{proj_label}|{text[:300]}".encode("utf-8", "ignore")).hexdigest()[:16]
-            dup = h in seen_hashes
-            seen_hashes.add(h)
-        if not dup:
-            utterances.append(_make_utterance(host, source, bucket, proj_label, is_arch, sid, ymd, text))
-            added += 1
-        if echoes is not None:
-            for j in range(idx + 1, min(idx + 1 + asst_lookahead, len(turns))):
-                t_role, t_ymd, t_text, t_dt, t_prec = _unpack_turn(turns[j])
-                if t_role == "user":
-                    break
-                if t_role == "assistant":
-                    if not _ts_in_window(
-                        t_dt, t_prec, t_ymd,
-                        start_ymd=start_ymd, end_ymd=end_ymd, since_dt=since_dt, until_dt=until_dt,
-                    ):
-                        continue
-                    if eh := _match_patterns(t_text, _ASST_ECHO_PATTERNS, 700):
-                        echoes.append({
-                            "kind": "assistant_echo", "host": host, "source": source, "project": proj_label,
-                            "ymd": ymd, "user_snippet": text[:260], "asst_snippet": t_text[:420], "triggers": eh[:3],
-                        })
-                    break
-            if user_corr_hits:
-                echoes.append({
-                    "kind": "user_correction", "host": host, "source": source, "project": proj_label,
-                    "ymd": ymd, "prev_user_snippet": prev_user[:220], "user_snippet": text[:320], "triggers": user_corr_hits[:3],
-                })
-        prev_user = text
-
-    if review_events is not None and any(g["in_win"] for g in user_groups):
-        first_in_idx = next(i for i, g in enumerate(user_groups) if g["in_win"])
+    if review_events is not None and any(g["in_win"] and not g["dup"] for g in user_groups):
+        first_in_idx = next(i for i, g in enumerate(user_groups) if g["in_win"] and not g["dup"])
         ctx_start = max(0, first_in_idx - max(0, readonly_context_turns))
         raw_sid = raw_session_id or (sid.split(":", 2)[-1] if ":" in sid else sid)
         for i, g in enumerate(user_groups):
+            if g["in_win"] and g["dup"]:
+                continue
             is_ro = (not g["in_win"]) and (ctx_start <= i < first_in_idx)
             if not g["in_win"] and not is_ro:
                 continue
@@ -586,7 +606,21 @@ def collect_transcripts(
             "exists": False, "status": "absent", "latest_ts": None,
             "stats": {}, "utterances": [], "pairs": [], "review_events": [],
         }
-    start_ym, end_ym = start_ymd[:7], end_ymd[:7]
+    # Widen coarse monthly filename filter by ±1 day to prevent UTC+8 cross-month midnight misses
+    try:
+        s_day = datetime.date.fromisoformat(start_ymd)
+        start_ym = (s_day - datetime.timedelta(days=1)).strftime("%Y-%m")
+    except ValueError:
+        start_ym = start_ymd[:7]
+    try:
+        e_day = datetime.date.fromisoformat(end_ymd)
+        end_ym = (e_day + datetime.timedelta(days=1)).strftime("%Y-%m")
+    except ValueError:
+        end_ym = end_ymd[:7]
+    if since_dt is not None:
+        start_ym = min(start_ym, (since_dt.astimezone(datetime.timezone.utc) - datetime.timedelta(days=1)).strftime("%Y-%m"))
+    if until_dt is not None:
+        end_ym = max(end_ym, (until_dt.astimezone(datetime.timezone.utc) + datetime.timedelta(days=1)).strftime("%Y-%m"))
     for jf in sorted(transcripts_dir.iterdir()):
         if not jf.is_file() or jf.is_symlink():
             continue
@@ -628,8 +662,6 @@ def collect_transcripts(
                     continue
                 final_txt = redact_secrets(final_raw).strip() if isinstance(final_raw, str) else ""
                 draft_txt = redact_secrets(draft_raw).strip() if isinstance(draft_raw, str) else None
-                if draft_txt == "":
-                    draft_txt = ""
                 if not (best_txt := final_txt or (draft_txt or "")):
                     stats["skipped_empty_text_rows"] += 1
                     continue
@@ -1221,6 +1253,7 @@ def collect_local(
     since_ts: str | None = None, until_ts: str | None = None,
     known_hotwords: Sequence[str] | set[str] | frozenset[str] | None = None,
     include_review_events: bool = True,
+    env: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     since_dt: datetime.datetime | None = None
     until_dt: datetime.datetime | None = None
@@ -1256,17 +1289,17 @@ def collect_local(
     )
     ev_res = collect_eval_runs(host, eval_runs_dir, include_eval_runs)
     claude_res = skipped if no_agent_sessions else collect_claude(
-        host, resolve_claude_home(), start_ymd, end_ymd, recent_cutoff, exclude_patterns, archive_patterns,
+        host, resolve_claude_home(env=env), start_ymd, end_ymd, recent_cutoff, exclude_patterns, archive_patterns,
         since_dt=since_dt, until_dt=until_dt, known_hotwords=known_hotwords,
         include_review_events=include_review_events,
     )
     codex_res = skipped if no_agent_sessions else collect_codex(
-        host, resolve_codex_home(), start_ymd, end_ymd, recent_cutoff, exclude_patterns, archive_patterns,
+        host, resolve_codex_home(env=env), start_ymd, end_ymd, recent_cutoff, exclude_patterns, archive_patterns,
         since_dt=since_dt, until_dt=until_dt, known_hotwords=known_hotwords,
         include_review_events=include_review_events,
     )
     agy_res = skipped if no_agent_sessions else collect_agy(
-        host, resolve_agy_home(), start_ymd, end_ymd, recent_cutoff, exclude_patterns, archive_patterns,
+        host, resolve_agy_home(env=env), start_ymd, end_ymd, recent_cutoff, exclude_patterns, archive_patterns,
         since_dt=since_dt, until_dt=until_dt, known_hotwords=known_hotwords,
         include_review_events=include_review_events,
     )
@@ -1602,9 +1635,14 @@ def _find_git_root(start: Path) -> Path | None:
     return next((c for c in (cur, *cur.parents) if (c / ".git").exists()), None)
 
 
-def _build_forbidden_roots(transcripts_dir: Path, eval_runs_dir: Path) -> list[Path]:
-    raw = [_REPO_ROOT, transcripts_dir, eval_runs_dir, resolve_claude_home(), resolve_codex_home(), resolve_agy_home()]
-    if (app_home := resolve_app_home_dir()) is not None:
+def _build_forbidden_roots(
+    transcripts_dir: Path, eval_runs_dir: Path, *, env: Mapping[str, str] | None = None,
+) -> list[Path]:
+    raw = [
+        _REPO_ROOT, transcripts_dir, eval_runs_dir,
+        resolve_claude_home(env=env), resolve_codex_home(env=env), resolve_agy_home(env=env),
+    ]
+    if (app_home := resolve_app_home_dir(env=env)) is not None:
         raw.append(app_home)
     if (cwd_git := _find_git_root(Path.cwd())) is not None:
         raw.append(cwd_git)

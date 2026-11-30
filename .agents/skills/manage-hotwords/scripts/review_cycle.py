@@ -20,9 +20,11 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import stat
 import sys
 import tempfile
+import time
 import unicodedata
 from typing import Any, Mapping, Sequence
 
@@ -35,7 +37,7 @@ for _p in (str(_REPO_SRC), str(_SCRIPT_DIR)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
-from agent_voice_input.config import ConfigError, resolve_app_home_dir, resolve_archive_transcripts_dir  # noqa: E402
+from agent_voice_input.config import ConfigError, resolve_archive_transcripts_dir  # noqa: E402
 from agent_voice_input import hotwords as hw  # noqa: E402
 from agent_voice_input.hotwords import replace_hotwords_file_if_unchanged  # noqa: E402
 
@@ -56,7 +58,6 @@ _NORM_STRIP_RE = re.compile(
     r"[\s，。！？、；：\"'“”‘’（）()【】\[\]《》<>.,!?;:`~@#$%^&*+=\-_—–…·/\\|]+"
 )
 _CJK_CHAR_RE = re.compile(r"[\u4e00-\u9fff]")
-_ASCII_WORD_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._\-+/ ]*[A-Za-z0-9]$|^[A-Za-z0-9]$")
 _KEEP_COMMENT_RE = re.compile(r"#.*\bkeep\b", re.I)
 _LIFE_COMMENT_RE = re.compile(r"#.*(?:家人|人名|同事|朋友|亲戚|生活|姓氏|配偶|父母|孩子)")
 _COMMON_CN_SURNAMES: frozenset[str] = frozenset(
@@ -318,9 +319,6 @@ def deduplicate_and_align_events(
                 stats["skipped_asr_loop_dirty"] += 1
                 continue
             eh = rs.make_event_hash(host, "transcripts", str(ev.get("stable_event_id") or ""))
-            if eh in seen_hash_set:
-                stats["skipped_seen_events"] += 1
-                continue
             ev_dt, ev_prec = ec.parse_utc_timestamp(ev.get("ts_iso"))
             transcripts.append({
                 **ev,
@@ -329,6 +327,7 @@ def deduplicate_and_align_events(
                 "_dt": ev_dt,
                 "_prec": str(ev.get("ts_precision") or ev_prec or "date"),
                 "_hash": eh,
+                "_seen": eh in seen_hash_set,
                 "_norm_final": _norm_for_match(str(ev.get("final") or ev.get("text") or "")),
             })
 
@@ -345,9 +344,6 @@ def deduplicate_and_align_events(
                     stats["skipped_asr_loop_dirty"] += 1
                     continue
                 eh = rs.make_event_hash(host, src_key, str(ev.get("stable_event_id") or ""))
-                if eh in seen_hash_set:
-                    stats["skipped_seen_events"] += 1
-                    continue
                 ev_dt, ev_prec = ec.parse_utc_timestamp(ev.get("ts_iso"))
                 norm_u = _norm_for_match(raw_txt)
                 session_turns.append({
@@ -358,6 +354,7 @@ def deduplicate_and_align_events(
                     "_dt": ev_dt,
                     "_prec": str(ev.get("ts_precision") or ev_prec or "date"),
                     "_hash": eh,
+                    "_seen": eh in seen_hash_set,
                     "_norm_user": norm_u,
                     "_rem_norm_user": norm_u,
                     "_matched_transcripts": [],
@@ -373,7 +370,7 @@ def deduplicate_and_align_events(
             turns_by_agent_sid.setdefault((ag, rsid), []).append(idx)
         turns_by_host.setdefault(st_ev["host"], []).append(idx)
 
-    # Sort transcripts chronologically for deterministic 1-to-1 greedy pairing
+    # Sort transcripts chronologically for deterministic 1-to-1 greedy pairing (pair BEFORE filtering seen_events)
     transcripts.sort(key=lambda x: (x.get("ts_iso") or "", x.get("stable_event_id") or ""))
     paired_tr_indices: set[int] = set()
     claimed_exact_turn_indices: set[int] = set()
@@ -387,28 +384,29 @@ def deduplicate_and_align_events(
         tr_agent = str(tr.get("agent") or "").lower()
         tr_rsid = str(tr.get("raw_session_id") or "")
 
-        # Tier 1: same agent + same raw_session_id (CROSS-HOST ALLOWED!)
+        # Tier 1: same agent + same raw_session_id (CROSS-HOST ALLOWED!), requires exact timestamps for pairing
         if tr_agent and tr_rsid:
             cand_indices = turns_by_agent_sid.get((tr_agent, tr_rsid), [])
-            in_win_cands: list[tuple[float, int, bool]] = []
+            in_win_cands: list[tuple[float, int]] = []
+            has_imprecise_text_hit = False
             for u_idx in cand_indices:
                 u_ev = session_turns[u_idx]
                 u_dt = u_ev["_dt"]
                 if tr_dt is not None and u_dt is not None and tr_prec == "exact" and u_ev["_prec"] == "exact":
                     delta = (u_dt - tr_dt).total_seconds()
                     if -TIER1_BEFORE_SECS <= delta <= TIER1_AFTER_SECS:
-                        in_win_cands.append((abs(delta), u_idx, True))
-                elif tr.get("ymd") and u_ev.get("ymd") and abs(
-                    (datetime.date.fromisoformat(u_ev["ymd"]) - datetime.date.fromisoformat(tr["ymd"])).days
-                ) <= 1:
-                    in_win_cands.append((86400.0, u_idx, False))
+                        in_win_cands.append((abs(delta), u_idx))
+                elif tr.get("ymd") and u_ev.get("ymd"):
+                    # Do NOT force-merge date/mtime imprecise events via ±1d; mark uncertain_match if text matches
+                    if norm_final == u_ev["_norm_user"] or (len(norm_final) >= 8 and norm_final in u_ev["_norm_user"]):
+                        has_imprecise_text_hit = True
 
             in_win_cands.sort(key=lambda x: x[0])
 
             # 1a. Exact normalized match
             exact_hits = [
                 (dist, u_idx)
-                for dist, u_idx, _ in in_win_cands
+                for dist, u_idx in in_win_cands
                 if u_idx not in claimed_exact_turn_indices and session_turns[u_idx]["_norm_user"] == norm_final
             ]
             if exact_hits:
@@ -424,7 +422,7 @@ def deduplicate_and_align_events(
             if len(norm_final) >= 8:
                 sub_hits = [
                     (dist, u_idx)
-                    for dist, u_idx, _ in in_win_cands
+                    for dist, u_idx in in_win_cands
                     if norm_final in session_turns[u_idx]["_rem_norm_user"]
                 ]
                 if sub_hits:
@@ -440,7 +438,7 @@ def deduplicate_and_align_events(
             # 1c. Long-sentence user_revert detection (len >= 20, ratio >= 0.90, UNIQUE in window)
             if len(norm_final) >= 20:
                 fuzzy_hits: list[tuple[float, float, int]] = []
-                for dist, u_idx, _ in in_win_cands:
+                for dist, u_idx in in_win_cands:
                     if u_idx in claimed_exact_turn_indices:
                         continue
                     u_norm = session_turns[u_idx]["_norm_user"]
@@ -460,6 +458,10 @@ def deduplicate_and_align_events(
                     paired_tr_indices.add(t_idx)
                     stats["tier1_user_revert_matches"] += 1
                     continue
+
+            if has_imprecise_text_hit:
+                tr["_uncertain_match"] = True
+                stats["uncertain_matches"] += 1
             continue
 
         # Tier 2: No raw_session_id -> SAME HOST ONLY, [-2m, +10m], len >= 12, unique exact/substring match
@@ -508,18 +510,26 @@ def deduplicate_and_align_events(
             tr["_uncertain_match"] = True
             stats["uncertain_matches"] += 1
 
-    # Assemble single logical events
+    # Assemble single logical events; filter seen_events AFTER pairing (drop only when ALL paired raw sides were already seen)
     logical_events: list[dict[str, Any]] = []
     ev_counter = 0
 
     for u_ev in session_turns:
-        ev_counter += 1
         matched_trs = u_ev["_matched_transcripts"]
-        hosts = sorted({u_ev["host"], *(t["host"] for t, _, _, _ in matched_trs)})
-        sources = sorted({u_ev["source"], *("transcripts" for _ in matched_trs)})
+        all_seen = bool(u_ev["_seen"]) and all(bool(t["_seen"]) for t, _, _, _ in matched_trs)
+        if all_seen:
+            stats["skipped_seen_events"] += 1 + len(matched_trs)
+            continue
+        ev_counter += 1
+        host_source_pairs = sorted(
+            {(u_ev["host"], u_ev["source"]), *((t["host"], "transcripts") for t, _, _, _ in matched_trs)}
+        )
+        hosts = sorted({h for h, _ in host_source_pairs})
+        sources = sorted({s for _, s in host_source_pairs})
         event_hashes: list[list[str]] = [[u_ev["ymd"], u_ev["_hash"]]]
         drafts: list[str] = []
         finals: list[str] = []
+        transcript_pairs: list[dict[str, Any]] = []
         all_diffs: list[list[str]] = []
         novel_diffs: list[list[str]] = []
         existing_hits: list[list[str]] = []
@@ -530,11 +540,18 @@ def deduplicate_and_align_events(
         for tr, tier_lbl, is_rev, rev_d in matched_trs:
             event_hashes.append([tr["ymd"], tr["_hash"]])
             match_tiers.append(tier_lbl)
-            if tr.get("draft"):
-                drafts.append(str(tr["draft"]))
-            if tr.get("final"):
-                finals.append(str(tr["final"]))
-            ad, nd, eh = _split_novel_and_existing_diffs(tr.get("draft"), tr.get("final"), existing_aliases)
+            tr_draft = str(tr["draft"]) if tr.get("draft") else None
+            tr_final = str(tr["final"]) if tr.get("final") else ""
+            if tr_draft:
+                drafts.append(tr_draft)
+            if tr_final:
+                finals.append(tr_final)
+            transcript_pairs.append({
+                "draft": tr_draft,
+                "final": tr_final,
+                "host": tr["host"],
+            })
+            ad, nd, eh = _split_novel_and_existing_diffs(tr_draft, tr_final, existing_aliases)
             all_diffs.extend(ad)
             novel_diffs.extend(nd)
             existing_hits.extend(eh)
@@ -552,6 +569,7 @@ def deduplicate_and_align_events(
             "source": u_ev["source"],
             "hosts": hosts,
             "sources": sources,
+            "host_sources": [[h, s] for h, s in host_source_pairs],
             "agent": u_ev["agent"],
             "session_id": u_ev["session_id"],
             "raw_session_id": u_ev["raw_session_id"],
@@ -564,6 +582,7 @@ def deduplicate_and_align_events(
             "submitted_user": u_ev.get("raw_text") or u_ev["text"],
             "draft": " / ".join(drafts) if drafts else None,
             "final": " / ".join(finals) if finals else None,
+            "transcript_pairs": transcript_pairs,
             "diffs": all_diffs,
             "novel_diffs": novel_diffs,
             "existing_alias_hits": existing_hits,
@@ -580,8 +599,13 @@ def deduplicate_and_align_events(
     for t_idx, tr in enumerate(transcripts):
         if t_idx in paired_tr_indices:
             continue
+        if tr["_seen"]:
+            stats["skipped_seen_events"] += 1
+            continue
         ev_counter += 1
-        ad, nd, eh = _split_novel_and_existing_diffs(tr.get("draft"), tr.get("final"), existing_aliases)
+        tr_draft = str(tr["draft"]) if tr.get("draft") else None
+        tr_final = str(tr.get("final") or tr["text"])
+        ad, nd, eh = _split_novel_and_existing_diffs(tr_draft, tr_final, existing_aliases)
         stats["existing_alias_hits"] += len(eh)
         eid = f"E{ev_counter:04d}"
         logical_events.append({
@@ -592,18 +616,20 @@ def deduplicate_and_align_events(
             "source": "transcripts",
             "hosts": [tr["host"]],
             "sources": ["transcripts"],
+            "host_sources": [[tr["host"], "transcripts"]],
             "agent": tr.get("agent") or "",
             "session_id": tr["session_id"],
             "raw_session_id": tr.get("raw_session_id") or "",
             "turn_id": f"{tr['session_id']}#{tr['stable_event_id']}",
             "turn_seq": 0,
-            "project": tr["project"],
+            "project": str(tr.get("project") or ""),
             "ts_iso": tr["ts_iso"],
             "ymd": tr["ymd"],
             "text": tr["text"],
             "submitted_user": None,
-            "draft": tr.get("draft"),
-            "final": tr.get("final") or tr["text"],
+            "draft": tr_draft,
+            "final": tr_final,
+            "transcript_pairs": [{"draft": tr_draft, "final": tr_final, "host": tr["host"]}],
             "diffs": ad,
             "novel_diffs": nd,
             "existing_alias_hits": eh,
@@ -724,18 +750,24 @@ def build_b1_batches(
                 emitted_asst_turn_ids.add(tid)
                 include_asst = True
             rendered_txt = _format_event_text_block(item, include_assistant=include_asst, readonly=is_ro)
+            rendered_no_asst = _format_event_text_block(item, include_assistant=False, readonly=True)
+            hs_pairs = (
+                [[item["host"], item["source"]]]
+                if is_ro
+                else list(item.get("host_sources") or [[item["host"], item["source"]]])
+            )
             rendered_units.append({
                 "readonly": is_ro,
                 "event_id": None if is_ro else item["event_id"],
                 "turn_id": tid,
-                "hosts": [item["host"]] if is_ro else list(item.get("hosts") or [item["host"]]),
-                "sources": [item["source"]] if is_ro else list(item.get("sources") or [item["source"]]),
+                "host_sources": hs_pairs,
                 "assistant_included": include_asst,
                 "chars": len(rendered_txt),
                 "rendered": rendered_txt,
+                "rendered_overlap": rendered_no_asst,
             })
 
-        # Split an oversized single session cleanly at turn boundaries with 2-turn readonly overlap
+        # Split an oversized single session cleanly at turn boundaries with 2-turn readonly overlap (without duplicating ASST)
         total_sess_chars = sum(u["chars"] + 2 for u in rendered_units)
         if total_sess_chars <= max_chars:
             session_blocks.append({
@@ -754,18 +786,15 @@ def build_b1_batches(
                         "units": cur_units,
                         "chars": cur_chars,
                     })
-                    # Preserve up to 2 prior turns as readonly overlap for cross-turn correction continuity
+                    # Preserve up to 2 prior turns as readonly overlap without duplicating ASST(last)
                     overlap = []
                     for prev_u in cur_units[-2:]:
-                        ov_txt = (
-                            prev_u["rendered"]
-                            if prev_u["readonly"]
-                            else f"[readonly_context_overlap {prev_u['turn_id']}]\n{prev_u['rendered']}"
-                        )
+                        ov_txt = prev_u["rendered_overlap"]
                         overlap.append({
                             **prev_u,
                             "readonly": True,
                             "event_id": None,
+                            "assistant_included": False,
                             "rendered": ov_txt,
                             "chars": len(ov_txt),
                         })
@@ -814,9 +843,9 @@ def build_b1_batches(
                     readonly_count += 1
                 elif u["event_id"]:
                     event_ids.append(u["event_id"])
-                    for h in u["hosts"]:
-                        for s in u["sources"]:
-                            touched_sources.add(rs.make_cursor_key(h, s))
+                    # Use exact (host, source) pairs instead of hosts x sources Cartesian product
+                    for h, s in u["host_sources"]:
+                        touched_sources.add(rs.make_cursor_key(h, s))
                 if u["assistant_included"]:
                     asst_expanded_count += 1
         full_text = "\n\n".join(text_parts) + "\n"
@@ -893,7 +922,6 @@ def apply_ops_to_personal_text(
                     if parsed is not None and parsed[2]:
                         last_pin = idx
                 if last_pin >= 0:
-                    _ensure_trailing_eol(lines[: last_pin + 1])
                     if not lines[last_pin].endswith(("\n", "\r\n")):
                         lines[last_pin] = lines[last_pin] + eol
                     lines.insert(last_pin + 1, new_ln)
@@ -1003,11 +1031,12 @@ def apply_rejects_to_suppress_text(
                 continue
             added_alias.add((c_low, w_low))
             new_lines.append(f"{_fmt_sup_term(canon)} <- {wrong}{eol}")
-        elif op in ("add_term", "pin", "reposition"):
+        elif op == "add_term":
             if sup.is_whole_suppressed(canon) or c_low in added_whole:
                 continue
             added_whole.add(c_low)
             new_lines.append(f"{_fmt_sup_term(canon)}{eol}")
+        # Maintenance ops (pin/unpin/reposition/remove_term/remove_alias) on existing terms NEVER suppress the whole term!
 
     if not new_lines:
         return old_text
@@ -1040,7 +1069,30 @@ def _validate_candidate_texts(
         return vh.validate_candidate(cand_p, baseline=base_p, suppress=sup_p)
 
 
-def _check_dormant_trigger(val_res: Mapping[str, Any]) -> tuple[bool, list[str]]:
+def _preview_ops_against_disk(
+    p_path: Path,
+    s_path: Path,
+    ops: Sequence[Mapping[str, Any]],
+) -> tuple[bytes | None, bytes | None, dict[str, Any]]:
+    """Shared read-both-files -> apply ops in memory -> validate_candidate helper."""
+    old_p_bytes = _read_optional_regular_bytes(p_path)
+    old_p_text, has_bom, eol = _decode_or_empty(old_p_bytes, p_path)
+    old_s_bytes = _read_optional_regular_bytes(s_path)
+    old_s_text, _, _ = _decode_or_empty(old_s_bytes, s_path) if old_s_bytes is not None else ("", False, "\n")
+    cand_p_text = apply_ops_to_personal_text(old_p_text, ops, has_bom=has_bom, eol=eol)
+    val_res = _validate_candidate_texts(
+        baseline_personal_text=old_p_text,
+        candidate_personal_text=cand_p_text,
+        candidate_suppress_text=old_s_text if old_s_bytes is not None else None,
+    )
+    return old_p_bytes, old_s_bytes, val_res
+
+
+def _check_dormant_trigger(
+    val_res: Mapping[str, Any],
+    *,
+    removed_terms_low: set[str] | frozenset[str] = frozenset(),
+) -> tuple[bool, list[str]]:
     reasons: list[str] = []
     s2 = val_res.get("stage2") or {}
     kept = int(s2.get("kept") or 0)
@@ -1054,9 +1106,18 @@ def _check_dormant_trigger(val_res: Mapping[str, Any]) -> tuple[bool, list[str]]
     bdiff = val_res.get("baseline_diff") or {}
     for row in bdiff.get("stage1") or []:
         if row.get("provider") in ("dashscope", "doubao"):
-            g_drop = (row.get("general") or {}).get("newly_dropped") or []
+            g_drop = [
+                w for w in ((row.get("general") or {}).get("newly_dropped") or [])
+                if w.lower() not in removed_terms_low
+            ]
             if g_drop:
-                reasons.append(f"{row['provider']}_newly_dropped_personal ({len(g_drop)})")
+                reasons.append(f"{row['provider']}_general_newly_dropped_personal ({len(g_drop)})")
+            a_drop = [
+                w for w in ((row.get("agent_20dyn") or {}).get("newly_dropped") or [])
+                if w.lower() not in removed_terms_low
+            ]
+            if a_drop:
+                reasons.append(f"{row['provider']}_agent_newly_dropped_personal ({len(a_drop)})")
     return bool(reasons), reasons
 
 
@@ -1090,11 +1151,12 @@ def run_prepare(
     p_path, s_path = _resolve_personal_and_suppress(personal_path, suppress_path, env=eff_env)
 
     # Lock-free read of state, personal.txt, and suppress.txt (fail-closed on bad state or bad suppress.txt)
-    now_dt = rs.utc_now()
+    now_dt = rs.utc_now().replace(microsecond=0)
     if until_ts is not None:
         until_dt, _ = ec.parse_utc_timestamp(until_ts, is_end=True)
         if until_dt is None:
             raise rs.ReviewStateError(f"invalid --until timestamp: {until_ts!r}")
+        until_dt = until_dt.replace(microsecond=0)
     else:
         until_dt = now_dt
     until_iso = rs.format_iso_utc(until_dt)
@@ -1106,11 +1168,13 @@ def run_prepare(
     cursors = state.get("cursors") or {}
     enabled_local_sources = ("transcripts",) if no_agent_sessions else ("transcripts", "agy", "codex", "claude")
 
+    override_dt: datetime.datetime | None = None
     source_since_map: dict[str, datetime.datetime] = {}
     if since_ts is not None:
         override_dt, _ = ec.parse_utc_timestamp(since_ts, is_end=False)
         if override_dt is None:
             raise rs.ReviewStateError(f"invalid --since timestamp: {since_ts!r}")
+        override_dt = override_dt.replace(microsecond=0)
         for src in enabled_local_sources:
             source_since_map[rs.make_cursor_key(norm_host, src)] = override_dt
         local_since_dt = override_dt
@@ -1127,176 +1191,238 @@ def run_prepare(
         local_since_dt = min(source_since_map.values())
 
     local_since_iso = rs.format_iso_utc(local_since_dt)
-    tr_dir = transcripts_dir.expanduser() if transcripts_dir else resolve_archive_transcripts_dir(create=False)
-    ev_dir = eval_runs_dir.expanduser() if eval_runs_dir else (ec.resolve_cache_dir() / "eval-runs")
+    tr_dir = transcripts_dir.expanduser() if transcripts_dir else resolve_archive_transcripts_dir(env=eff_env, create=False)
+    ev_dir = eval_runs_dir.expanduser() if eval_runs_dir else (ec.resolve_cache_dir(env=eff_env) / "eval-runs")
 
     # Prepare exclusive 0700 work directory outside repo & data-source trees
-    forbidden_roots = ec._build_forbidden_roots(tr_dir, ev_dir)
+    forbidden_roots = ec._build_forbidden_roots(tr_dir, ev_dir, env=eff_env)
     out_dir = ec._prepare_exclusive_output_dir(work_dir, forbidden_roots)
+    try:
+        local_payload = ec.collect_local(
+            host=norm_host,
+            days=max(1, (until_dt.date() - local_since_dt.date()).days + 1),
+            transcripts_dir=tr_dir,
+            eval_runs_dir=ev_dir,
+            include_eval_runs=include_eval_runs,
+            no_agent_sessions=no_agent_sessions,
+            exclude_patterns=exclude_patterns,
+            archive_patterns=archive_patterns,
+            since_ts=local_since_iso,
+            until_ts=until_iso,
+            known_hotwords=personal_table.terms,
+            include_review_events=True,
+            env=eff_env,
+        )
 
-    local_payload = ec.collect_local(
-        host=norm_host,
-        days=max(1, (until_dt.date() - local_since_dt.date()).days + 1),
-        transcripts_dir=tr_dir,
-        eval_runs_dir=ev_dir,
-        include_eval_runs=include_eval_runs,
-        no_agent_sessions=no_agent_sessions,
-        exclude_patterns=exclude_patterns,
-        archive_patterns=archive_patterns,
-        since_ts=local_since_iso,
-        until_ts=until_iso,
-        known_hotwords=personal_table.terms,
-        include_review_events=True,
-    )
+        hosts_data: list[dict[str, Any]] = [local_payload]
+        remote_windows: dict[str, tuple[datetime.datetime, datetime.datetime]] = {}
+        seen_hosts = {norm_host}
+        for mp in merge_json_paths:
+            raw_remote = _load_json_non_symlink(Path(mp))
+            if not isinstance(raw_remote, dict):
+                raise rs.ReviewStateError(f"remote merge payload must be a JSON object: {mp}")
+            r_host = rs.normalize_host_label(str(raw_remote.get("host") or ""))
+            if not r_host or r_host in seen_hosts:
+                raise rs.ReviewStateError(f"missing or duplicate host label {r_host!r} in {mp}")
+            r_win = raw_remote.get("window")
+            if not isinstance(r_win, dict):
+                raise rs.ReviewStateError(f"remote merge payload missing 'window' object: {mp}")
+            r_since_raw = r_win.get("since_ts") or r_win.get("from_ts") or r_win.get("start_ymd")
+            r_until_raw = r_win.get("until_ts") or r_win.get("to_ts") or r_win.get("end_ymd")
+            r_since_dt, _ = ec.parse_utc_timestamp(r_since_raw, is_end=False)
+            r_until_dt, _ = ec.parse_utc_timestamp(r_until_raw, is_end=True)
+            if r_since_dt is None or r_until_dt is None or r_since_dt > r_until_dt:
+                raise rs.ReviewStateError(f"remote merge payload has invalid window bounds: {mp}")
+            r_since_dt = r_since_dt.replace(microsecond=0)
+            r_until_dt = r_until_dt.replace(microsecond=0)
+            for src_name in ("transcripts", "agy", "codex", "claude"):
+                blk = raw_remote.get(src_name)
+                if blk is not None:
+                    if not isinstance(blk, dict):
+                        raise rs.ReviewStateError(f"remote merge payload {mp} has non-object {src_name!r} block")
+                    revs = blk.get("review_events")
+                    if revs is not None and not isinstance(revs, list):
+                        raise rs.ReviewStateError(f"remote merge payload {mp} has non-list {src_name}.review_events")
+            seen_hosts.add(r_host)
+            remote_windows[r_host] = (r_since_dt, r_until_dt)
+            hosts_data.append({**raw_remote, "host": r_host})
 
-    hosts_data: list[dict[str, Any]] = [local_payload]
-    seen_hosts = {norm_host}
-    for mp in merge_json_paths:
-        raw_remote = _load_json_non_symlink(Path(mp))
-        if not isinstance(raw_remote, dict):
-            raise rs.ReviewStateError(f"remote merge payload must be a JSON object: {mp}")
-        r_host = rs.normalize_host_label(str(raw_remote.get("host") or ""))
-        if not r_host or r_host in seen_hosts:
-            raise rs.ReviewStateError(f"missing or duplicate host label {r_host!r} in {mp}")
-        seen_hosts.add(r_host)
-        raw_remote = {**raw_remote, "host": r_host}
-        hosts_data.append(raw_remote)
+        def _required_since_for(ckey: str) -> datetime.datetime:
+            if override_dt is not None:
+                return override_dt
+            cur_iso = cursors.get(ckey)
+            cur_dt = rs.parse_iso_utc(cur_iso) if cur_iso else None
+            if cur_dt is not None:
+                return cur_dt - datetime.timedelta(hours=rs.CURSOR_OVERLAP_HOURS)
+            return until_dt - datetime.timedelta(days=rs.DEFAULT_COLD_RESCAN_DAYS)
 
-    # Collect per-source status & draft cursors (ONLY status == "ok" eligible to advance!)
-    sources_status: dict[str, dict[str, Any]] = {}
-    proposed_cursors: dict[str, str] = {}
-    sources_covered: list[str] = []
-    sources_incomplete: list[str] = []
-
-    for hd in hosts_data:
-        h = rs.normalize_host_label(str(hd.get("host") or "local"))
-        src_map = hd.get("sources") or {}
-        for src_name in ("transcripts", "agy", "codex", "claude"):
-            block = hd.get(src_name) or {}
-            meta = src_map.get(src_name) or {}
-            status = str(meta.get("status") or block.get("status") or ("ok" if block.get("exists", False) else "absent"))
-            ckey = rs.make_cursor_key(h, src_name)
-            sources_status[ckey] = {
-                "host": h,
-                "source": src_name,
-                "status": status,
-                "latest_ts": meta.get("latest_ts") or block.get("latest_ts"),
-                "error": meta.get("error") or block.get("error") or "",
-            }
-            if status == "ok":
-                proposed_cursors[ckey] = until_iso
-                sources_covered.append(ckey)
-            elif status == "error":
-                sources_incomplete.append(ckey)
-
-    # Filter local review_events per-source against each source's own since bound (cursor - 48h or until - 30d)
-    for src_name in ("transcripts", "agy", "codex", "claude"):
-        ckey = rs.make_cursor_key(norm_host, src_name)
-        s_bound = source_since_map.get(ckey)
-        if s_bound is None:
-            continue
-        block = local_payload.get(src_name)
-        if not isinstance(block, dict):
-            continue
-        evs = block.get("review_events")
-        if not isinstance(evs, list):
-            continue
-        kept_evs: list[dict[str, Any]] = []
-        s_bound_ymd = s_bound.astimezone(datetime.timezone.utc).strftime("%Y-%m-%d")
-        for ev in evs:
-            if ev.get("readonly_context"):
-                kept_evs.append(ev)
-                continue
-            ev_dt, ev_prec = ec.parse_utc_timestamp(ev.get("ts_iso"))
-            if ev_dt is not None and str(ev.get("ts_precision") or ev_prec) == "exact":
-                if ev_dt >= s_bound:
+        def _filter_source_events(
+            evs: list[dict[str, Any]],
+            s_bound: datetime.datetime,
+            u_bound: datetime.datetime,
+        ) -> list[dict[str, Any]]:
+            kept_evs: list[dict[str, Any]] = []
+            s_bound_ymd = s_bound.astimezone(datetime.timezone.utc).strftime("%Y-%m-%d")
+            u_bound_ymd = u_bound.astimezone(datetime.timezone.utc).strftime("%Y-%m-%d")
+            for ev in evs:
+                if not isinstance(ev, dict):
+                    continue
+                if ev.get("readonly_context"):
                     kept_evs.append(ev)
-            elif str(ev.get("ymd") or "") >= s_bound_ymd:
-                kept_evs.append(ev)
-        block["review_events"] = kept_evs
+                    continue
+                ev_dt, ev_prec = ec.parse_utc_timestamp(ev.get("ts_iso"))
+                if ev_dt is not None and str(ev.get("ts_precision") or ev_prec) == "exact":
+                    if s_bound <= ev_dt <= u_bound:
+                        kept_evs.append(ev)
+                else:
+                    ymd = str(ev.get("ymd") or "")
+                    if s_bound_ymd <= ymd <= u_bound_ymd:
+                        kept_evs.append(ev)
+            return kept_evs
 
-    logical_events, readonly_by_session, dedup_stats = deduplicate_and_align_events(
-        hosts_data,
-        personal_table=personal_table,
-        seen_events=state.get("seen_events") or {},
-    )
+        # Collect per-source status, validate remote coverage windows, filter events, & draft cursors
+        sources_status: dict[str, dict[str, Any]] = {}
+        proposed_cursors: dict[str, str] = {}
+        sources_covered: list[str] = []
+        sources_incomplete: list[str] = []
 
-    batches, turn_assistant_index = build_b1_batches(
-        logical_events,
-        readonly_by_session,
-        min_chars=batch_min_chars,
-        target_chars=batch_target_chars,
-        max_chars=batch_max_chars,
-    )
+        for hd in hosts_data:
+            h = rs.normalize_host_label(str(hd.get("host") or "local"))
+            is_remote = h in remote_windows
+            r_since_dt, r_until_dt = remote_windows.get(h, (local_since_dt, until_dt))
+            eff_until_dt = min(r_until_dt, until_dt) if is_remote else until_dt
+            eff_until_iso = rs.format_iso_utc(eff_until_dt)
+            src_map = hd.get("sources") or {}
+            for src_name in ("transcripts", "agy", "codex", "claude"):
+                block = hd.get(src_name)
+                block_dict = dict(block) if isinstance(block, dict) else {}
+                meta = src_map.get(src_name) or {}
+                status = str(meta.get("status") or block_dict.get("status") or ("ok" if block_dict.get("exists", False) else "absent"))
+                ckey = rs.make_cursor_key(h, src_name)
+                req_since_dt = source_since_map.get(ckey) if not is_remote else _required_since_for(ckey)
+                if req_since_dt is None:
+                    req_since_dt = _required_since_for(ckey)
 
-    # Collect seen_events delta for all in-window logical events
-    seen_events_delta: dict[str, list[str]] = {}
-    seen_sets: dict[str, set[str]] = {}
-    for ev in logical_events:
-        for ymd, eh in ev.get("event_hashes") or []:
-            if ymd and eh:
-                seen_sets.setdefault(ymd, set()).add(eh)
-    for ymd, hs in sorted(seen_sets.items()):
-        seen_events_delta[ymd] = sorted(hs)
+                err_msg = str(meta.get("error") or block_dict.get("error") or "")
+                window_gap = is_remote and status == "ok" and r_since_dt > req_since_dt
+                if window_gap and not err_msg:
+                    err_msg = f"remote_window_gap: covered from {rs.format_iso_utc(r_since_dt)} > required {rs.format_iso_utc(req_since_dt)}"
 
-    # Write private 0600 batch files & indices into exclusive work_dir
-    batch_meta_list: list[dict[str, Any]] = []
-    event_to_batch: dict[str, str] = {}
-    for b in batches:
-        bid = b["batch_id"]
-        txt_path = out_dir / f"{bid}.txt"
-        json_path = out_dir / f"{bid}.json"
-        ec._write_private_exclusive(txt_path, b["text"])
-        batch_json = {k: v for k, v in b.items() if k != "text"}
-        batch_json["text_file"] = str(txt_path)
-        ec._write_private_exclusive(json_path, json.dumps(batch_json, ensure_ascii=False, indent=2) + "\n")
-        for eid in b["event_ids"]:
-            event_to_batch[eid] = bid
-        batch_meta_list.append({
-            **batch_json,
-            "json_file": str(json_path),
-        })
+                sources_status[ckey] = {
+                    "host": h,
+                    "source": src_name,
+                    "status": status,
+                    "latest_ts": meta.get("latest_ts") or block_dict.get("latest_ts"),
+                    "error": err_msg,
+                }
+                if status == "ok":
+                    if window_gap:
+                        sources_incomplete.append(ckey)
+                    else:
+                        proposed_cursors[ckey] = eff_until_iso
+                        sources_covered.append(ckey)
+                elif status == "error":
+                    sources_incomplete.append(ckey)
 
-    events_index: dict[str, dict[str, Any]] = {}
-    for ev in logical_events:
-        eid = ev["event_id"]
-        events_index[eid] = {
-            **ev,
-            "batch_id": event_to_batch.get(eid, ""),
+                if isinstance(block_dict.get("review_events"), list):
+                    block_dict["review_events"] = _filter_source_events(
+                        block_dict["review_events"], req_since_dt, eff_until_dt
+                    )
+                    hd[src_name] = block_dict
+
+        logical_events, readonly_by_session, dedup_stats = deduplicate_and_align_events(
+            hosts_data,
+            personal_table=personal_table,
+            seen_events=state.get("seen_events") or {},
+        )
+
+        batches, turn_assistant_index = build_b1_batches(
+            logical_events,
+            readonly_by_session,
+            min_chars=batch_min_chars,
+            target_chars=batch_target_chars,
+            max_chars=batch_max_chars,
+        )
+
+        # Collect seen_events delta for all in-window logical events
+        seen_events_delta: dict[str, list[str]] = {}
+        seen_sets: dict[str, set[str]] = {}
+        for ev in logical_events:
+            for ymd, eh in ev.get("event_hashes") or []:
+                if ymd and eh:
+                    seen_sets.setdefault(ymd, set()).add(eh)
+        for ymd, hs in sorted(seen_sets.items()):
+            seen_events_delta[ymd] = sorted(hs)
+
+        # Write private 0600 batch files & indices into exclusive work_dir
+        batch_meta_list: list[dict[str, Any]] = []
+        event_to_batch: dict[str, str] = {}
+        for b in batches:
+            bid = b["batch_id"]
+            txt_path = out_dir / f"{bid}.txt"
+            json_path = out_dir / f"{bid}.json"
+            ec._write_private_exclusive(txt_path, b["text"])
+            batch_json = {k: v for k, v in b.items() if k != "text"}
+            batch_json["text_file"] = str(txt_path)
+            ec._write_private_exclusive(json_path, json.dumps(batch_json, ensure_ascii=False, indent=2) + "\n")
+            for eid in b["event_ids"]:
+                event_to_batch[eid] = bid
+            batch_meta_list.append({
+                **batch_json,
+                "json_file": str(json_path),
+            })
+
+        events_index: dict[str, dict[str, Any]] = {}
+        for ev in logical_events:
+            eid = ev["event_id"]
+            events_index[eid] = {
+                **ev,
+                "batch_id": event_to_batch.get(eid, ""),
+            }
+
+        events_index_path = out_dir / "events_index.json"
+        readonly_index_path = out_dir / "readonly_context.json"
+        turn_index_path = out_dir / "turn_assistant_index.json"
+        manifest_path = out_dir / "manifest.json"
+
+        ec._write_private_exclusive(events_index_path, json.dumps(events_index, ensure_ascii=False) + "\n")
+        ec._write_private_exclusive(readonly_index_path, json.dumps(readonly_by_session, ensure_ascii=False) + "\n")
+        ec._write_private_exclusive(turn_index_path, json.dumps(turn_assistant_index, ensure_ascii=False) + "\n")
+
+        local_has_error = any(ck.startswith(f"{norm_host}:") for ck in sources_incomplete)
+        reset_corrupt_cold_rescan = bool(
+            reset_corrupt
+            and (until_dt - local_since_dt) >= datetime.timedelta(days=rs.DEFAULT_COLD_RESCAN_DAYS)
+            and not local_has_error
+        )
+
+        manifest = {
+            "schema_version": 1,
+            "prepared_at": rs.format_iso_utc(rs.utc_now()),
+            "work_dir": str(out_dir),
+            "reset_corrupt_cold_rescan": reset_corrupt_cold_rescan,
+            "events_index_file": str(events_index_path),
+            "readonly_context_file": str(readonly_index_path),
+            "turn_assistant_index_file": str(turn_index_path),
+            "window": {
+                "from_ts": local_since_iso,
+                "to_ts": until_iso,
+                "hosts": sorted(seen_hosts),
+                "sources_covered": sorted(sources_covered),
+                "sources_incomplete": sorted(sources_incomplete),
+            },
+            "sources_status": sources_status,
+            "proposed_cursors": proposed_cursors,
+            "seen_events_delta": seen_events_delta,
+            "dedup_stats": dedup_stats,
+            "batch_count": len(batch_meta_list),
+            "event_count": len(logical_events),
+            "batches": batch_meta_list,
         }
-
-    events_index_path = out_dir / "events_index.json"
-    readonly_index_path = out_dir / "readonly_context.json"
-    turn_index_path = out_dir / "turn_assistant_index.json"
-    manifest_path = out_dir / "manifest.json"
-
-    ec._write_private_exclusive(events_index_path, json.dumps(events_index, ensure_ascii=False) + "\n")
-    ec._write_private_exclusive(readonly_index_path, json.dumps(readonly_by_session, ensure_ascii=False) + "\n")
-    ec._write_private_exclusive(turn_index_path, json.dumps(turn_assistant_index, ensure_ascii=False) + "\n")
-
-    manifest = {
-        "schema_version": 1,
-        "prepared_at": rs.format_iso_utc(rs.utc_now()),
-        "work_dir": str(out_dir),
-        "events_index_file": str(events_index_path),
-        "readonly_context_file": str(readonly_index_path),
-        "turn_assistant_index_file": str(turn_index_path),
-        "window": {
-            "from_ts": local_since_iso,
-            "to_ts": until_iso,
-            "hosts": sorted(seen_hosts),
-            "sources_covered": sorted(sources_covered),
-            "sources_incomplete": sorted(sources_incomplete),
-        },
-        "sources_status": sources_status,
-        "proposed_cursors": proposed_cursors,
-        "seen_events_delta": seen_events_delta,
-        "dedup_stats": dedup_stats,
-        "batch_count": len(batch_meta_list),
-        "event_count": len(logical_events),
-        "batches": batch_meta_list,
-    }
-    ec._write_private_exclusive(manifest_path, json.dumps(manifest, ensure_ascii=False, indent=2) + "\n")
+        ec._write_private_exclusive(manifest_path, json.dumps(manifest, ensure_ascii=False, indent=2) + "\n")
+    except Exception:
+        shutil.rmtree(out_dir, ignore_errors=True)
+        raise
 
     return {
         "ok": True,
@@ -1338,58 +1464,92 @@ def run_expand_turns(work_dir: Path, turn_ids: Sequence[str]) -> dict[str, Any]:
 # Subcommand 2: verify
 # ---------------------------------------------------------------------------
 
+def _iter_transcript_pairs(ev: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """Return per-transcript ``(draft, final)`` pairs without cross-segment concatenation."""
+    pairs = ev.get("transcript_pairs")
+    if isinstance(pairs, list) and pairs:
+        return [p for p in pairs if isinstance(p, dict)]
+    draft = str(ev.get("draft") or "")
+    final = str(ev.get("final") or "")
+    if draft or final:
+        return [{"draft": draft, "final": final}]
+    return []
+
+
+def _scan_all_revert_refs(
+    canonical: str,
+    wrong: str,
+    all_events_index: Mapping[str, Mapping[str, Any]],
+) -> list[str]:
+    """Scan the FULL events_index for user_revert counter-evidence on ``(canonical, wrong)``."""
+    w_low = wrong.lower()
+    c_low = canonical.lower()
+    revert_refs: list[str] = []
+    for ev in all_events_index.values():
+        if not ev.get("user_revert"):
+            continue
+        for rw, rr in ev.get("revert_diffs") or []:
+            c_hit = (
+                rw.lower() == c_low
+                or _verbatim_in_text(canonical, rw)
+                or (len(rw) >= 2 and _verbatim_in_text(rw, canonical))
+            )
+            w_hit = (
+                rr.lower() == w_low
+                or _verbatim_in_text(wrong, rr)
+                or (len(rr) >= 2 and _verbatim_in_text(rr, wrong))
+            )
+            if c_hit and w_hit:
+                ref = str(ev.get("evidence_ref") or "")
+                if ref and ref not in revert_refs:
+                    revert_refs.append(ref)
+    return revert_refs[: rs.WATCHLIST_MAX_REVERT_REFS]
+
+
 def _verify_alias_correction_chain(
     wrong: str,
     canonical: str,
     cited_events: Sequence[Mapping[str, Any]],
     all_events_by_session: Mapping[str, list[dict[str, Any]]],
+    all_events_index: Mapping[str, Mapping[str, Any]],
     existing_aliases: Mapping[str, set[str]],
-) -> tuple[bool, list[str], str]:
+) -> tuple[list[dict[str, Any]], list[str], str]:
     """Verify ``wrong`` and ``canonical`` appear verbatim on opposite sides of the same correction chain.
 
-    Returns ``(ok, revert_refs, reject_reason)``.
+    Returns ``(verified_events, revert_refs, reject_reason)``.
     """
     w_low = wrong.lower()
     c_low = canonical.lower()
     existing_al_set = existing_aliases.get(c_low, set())
 
-    matched_chain = False
+    verified_events: list[dict[str, Any]] = []
     only_existing_alias_hit = False
-    revert_refs: list[str] = []
+    revert_refs = _scan_all_revert_refs(canonical, wrong, all_events_index)
 
     for ev in cited_events:
-        # Check for user_revert counter-evidence on this canonical/wrong pair
-        if ev.get("user_revert"):
-            for rw, rr in ev.get("revert_diffs") or []:
-                c_hit = (
-                    rw.lower() == c_low
-                    or _verbatim_in_text(canonical, rw)
-                    or (len(rw) >= 2 and _verbatim_in_text(rw, canonical))
-                )
-                w_hit = (
-                    rr.lower() == w_low
-                    or _verbatim_in_text(wrong, rr)
-                    or (len(rr) >= 2 and _verbatim_in_text(rr, wrong))
-                )
-                if c_hit and w_hit:
-                    ref = str(ev.get("evidence_ref") or "")
-                    if ref and ref not in revert_refs:
-                        revert_refs.append(ref)
+        ev_matched = False
 
-        # Chain A: transcript draft -> final (anti-self-excitation: skip existing alias hits)
-        draft = str(ev.get("draft") or "")
-        final = str(ev.get("final") or "")
-        if draft and final and _verbatim_in_text(wrong, draft) and _verbatim_in_text(canonical, final):
-            if w_low in existing_al_set:
-                only_existing_alias_hit = True
-            else:
-                matched_chain = True
+        # Chain A: single transcript pair draft != final (NEVER across concatenated segments)
+        for pair in _iter_transcript_pairs(ev):
+            draft = str(pair.get("draft") or "")
+            final = str(pair.get("final") or "")
+            if (
+                draft
+                and final
+                and draft != final
+                and _verbatim_in_text(wrong, draft)
+                and _verbatim_in_text(canonical, final)
+            ):
+                if w_low in existing_al_set:
+                    only_existing_alias_hit = True
+                else:
+                    ev_matched = True
 
         # Chain B: user self-correction within the same turn or immediately preceding turn in same session
         user_txt = str(ev.get("submitted_user") or ev.get("text") or "")
-        if ev.get("user_correction_signals") and user_txt:
+        if not ev_matched and ev.get("user_correction_signals") and user_txt:
             if _verbatim_in_text(wrong, user_txt) and _verbatim_in_text(canonical, user_txt):
-                matched_chain = True
+                ev_matched = True
             else:
                 sess_evs = all_events_by_session.get(str(ev.get("session_id") or ""), [])
                 cur_seq = int(ev.get("turn_seq") or 0)
@@ -1397,24 +1557,71 @@ def _verify_alias_correction_chain(
                 for pe in prev_evs:
                     pe_txt = str(pe.get("submitted_user") or pe.get("text") or "")
                     if _verbatim_in_text(wrong, pe_txt) and _verbatim_in_text(canonical, user_txt):
-                        matched_chain = True
+                        ev_matched = True
+                        break
 
         # Chain C: user misheard form + assistant echo alignment confirming canonical
         asst_txt = str(ev.get("last_assistant_reply") or "")
         if (
-            ev.get("assistant_echo_signals")
+            not ev_matched
+            and ev.get("assistant_echo_signals")
             and user_txt
             and asst_txt
             and _verbatim_in_text(wrong, user_txt)
             and _verbatim_in_text(canonical, asst_txt)
         ):
-            matched_chain = True
+            ev_matched = True
 
-    if matched_chain:
-        return True, revert_refs, ""
+        if ev_matched:
+            verified_events.append(dict(ev))
+
+    if verified_events:
+        return verified_events, revert_refs, ""
     if only_existing_alias_hit:
-        return False, revert_refs, "existing_alias_self_excitation"
-    return False, revert_refs, "alias_correction_chain_not_verified"
+        return [], revert_refs, "existing_alias_self_excitation"
+    return [], revert_refs, "alias_correction_chain_not_verified"
+
+
+def _effective_vote_stats(
+    verified_events: Sequence[Mapping[str, Any]],
+) -> tuple[list[str], list[str], list[str], set[str], list[str], int]:
+    """Compute days/hosts/sources/sessions/evidence_refs/independent_events from verified events ONLY.
+
+    Caps ``uncertain_match=True`` transcripts so they never double-count with a same-host session
+    turn on the same day or within the ``[-2m, +10m]`` window.
+    """
+    session_evs = [ev for ev in verified_events if ev.get("event_kind") != "transcript"]
+
+    def _is_shadowed_uncertain_transcript(ev: Mapping[str, Any]) -> bool:
+        if not ev.get("uncertain_match") or ev.get("event_kind") != "transcript":
+            return False
+        ev_host = str(ev.get("host") or "")
+        ev_ymd = str(ev.get("ymd") or "")
+        ev_dt, ev_prec = ec.parse_utc_timestamp(ev.get("ts_iso"))
+        ev_exact = ev_dt is not None and str(ev.get("ts_precision") or ev_prec) == "exact"
+        for sev in session_evs:
+            if str(sev.get("host") or "") != ev_host:
+                continue
+            if ev_ymd and str(sev.get("ymd") or "") == ev_ymd:
+                return True
+            if ev_exact:
+                s_dt, s_prec = ec.parse_utc_timestamp(sev.get("ts_iso"))
+                if s_dt is not None and str(sev.get("ts_precision") or s_prec) == "exact":
+                    delta = (s_dt - ev_dt).total_seconds()
+                    if -TIER2_BEFORE_SEC <= delta <= TIER2_AFTER_SEC:
+                        return True
+        return False
+
+    counted_evs = [ev for ev in verified_events if not _is_shadowed_uncertain_transcript(ev)]
+    days = sorted({str(ev["ymd"]) for ev in verified_events if ev.get("ymd")})
+    hosts = sorted({h for ev in verified_events for h in (ev.get("hosts") or ([ev["host"]] if ev.get("host") else []))})
+    sources = sorted({s for ev in verified_events for s in (ev.get("sources") or ([ev["source"]] if ev.get("source") else []))})
+    sessions = {str(ev.get("session_id") or "") for ev in counted_evs if ev.get("session_id")}
+    ev_refs = list(dict.fromkeys(str(ev["evidence_ref"]) for ev in verified_events if ev.get("evidence_ref")))[
+        : rs.WATCHLIST_MAX_EVIDENCE_REFS
+    ]
+    independent = max(len(counted_evs), len(days), 1) if verified_events else 1
+    return days, hosts, sources, sessions, ev_refs, independent
 
 
 def run_verify(
@@ -1428,6 +1635,7 @@ def run_verify(
 ) -> dict[str, Any]:
     eff_env = os.environ if env is None else env
     p_path, s_path = _resolve_personal_and_suppress(personal_path, suppress_path, env=eff_env)
+    review_path = rs.resolve_review_state_path(eff_env)
 
     manifest = _load_json_non_symlink(manifest_path)
     if not isinstance(manifest, dict) or not isinstance(manifest.get("batches"), list):
@@ -1439,7 +1647,22 @@ def run_verify(
     personal_table, suppress_table, raw_aliases_by_term = _load_personal_and_suppress_strict(
         p_path, s_path, env=eff_env
     )
+    old_p_bytes_for_guard = _read_optional_regular_bytes(p_path)
+    old_p_text_for_guard, _, _ = _decode_or_empty(old_p_bytes_for_guard, p_path)
+    keep_lows, _ = _extract_personal_line_comments(old_p_text_for_guard)
+    pinned_lows = {e.term.lower() for e in personal_table.entries if e.pinned}
+
+    # Read term_first_known for dormant-removal age guardrail (allow reset_corrupt recovery flow)
+    state_for_guard, _ = rs.load_review_state(
+        review_path,
+        reset_corrupt=bool(manifest.get("reset_corrupt_cold_rescan")),
+    )
+    tfk_map = state_for_guard.get("term_first_known") or {}
+    win_to_dt, _ = ec.parse_utc_timestamp((manifest.get("window") or {}).get("to_ts"))
+    ref_date = win_to_dt.date() if win_to_dt is not None else rs.utc_now().date()
+
     existing_aliases = _existing_alias_lookup(personal_table)
+    accepted_aliases_by_canon: dict[str, set[str]] = {k: set(v) for k, v in existing_aliases.items()}
     all_personal_lows = {e.term.lower() for e in personal_table.entries}
     all_alias_owners: dict[str, set[str]] = {}
     for e in personal_table.entries:
@@ -1486,7 +1709,6 @@ def run_verify(
     # Determine which batches & sources completed verification
     manifest_batches = {b["batch_id"]: b for b in manifest.get("batches") or []}
     if manifest_batches:
-        # If no explicit batch_id in candidate files and single batch exists, or all cited events span batches
         unverified_batches = sorted(set(manifest_batches) - completed_batches)
     else:
         unverified_batches = []
@@ -1497,7 +1719,6 @@ def run_verify(
     for ckey, c_ts in proposed_cursors.items():
         if (sources_status.get(ckey) or {}).get("status") != "ok":
             continue
-        # Ensure every batch touching this source was verified
         touching = [bid for bid, bm in manifest_batches.items() if ckey in (bm.get("touched_sources") or [])]
         if all(bid in completed_batches for bid in touching):
             verified_cursors[ckey] = c_ts
@@ -1580,7 +1801,7 @@ def run_verify(
             _reject("suppressed_alias")
             continue
 
-        # 3. Write-side zero-collision & 2-char red lines for add_alias
+        # 3. Write-side zero-collision, 2-char red line & cumulative intra-batch 5-alias cap
         if op == "add_alias":
             w_low = wrong.lower()
             if len(wrong) <= 2:
@@ -1596,7 +1817,7 @@ def run_verify(
             if w_low in pending_alias_claims and pending_alias_claims[w_low] != canon_low:
                 _reject("alias_claimed_by_other_candidate")
                 continue
-            existing_for_canon = set(existing_aliases.get(canon_low, set()))
+            existing_for_canon = set(accepted_aliases_by_canon.get(canon_low, set()))
             if w_low not in existing_for_canon and len(existing_for_canon) >= hw.MAX_HOTWORD_ALIASES:
                 _reject("alias_limit_exceeded")
                 continue
@@ -1639,11 +1860,7 @@ def run_verify(
                 _reject("missing_cited_event_ids")
                 continue
 
-        days = sorted({str(ev["ymd"]) for ev in cited_events if ev.get("ymd")})
-        hosts = sorted({h for ev in cited_events for h in (ev.get("hosts") or [ev["host"]])})
-        sources = sorted({s for ev in cited_events for s in (ev.get("sources") or [ev["source"]])})
-        sessions = {str(ev.get("session_id") or "") for ev in cited_events if ev.get("session_id")}
-        ev_refs = list(dict.fromkeys(str(ev["evidence_ref"]) for ev in cited_events if ev.get("evidence_ref")))[: rs.WATCHLIST_MAX_EVIDENCE_REFS]
+        verified_events: list[dict[str, Any]] = list(cited_events)
         revert_refs: list[str] = []
 
         if op == "add_term":
@@ -1658,29 +1875,71 @@ def run_verify(
             if not user_hit_events:
                 _reject("canonical_not_verbatim_in_user_text")
                 continue
-            # Also verify no collision with existing alias on another entry
             if canon_low in all_alias_owners and (all_alias_owners[canon_low] - {canon_low}):
                 _reject("canonical_collides_with_existing_alias")
                 continue
+            verified_events = user_hit_events
 
         elif op == "add_alias":
-            chain_ok, revert_refs, chain_err = _verify_alias_correction_chain(
-                wrong, canonical, cited_events, events_by_session, existing_aliases
+            matched_events, revert_refs, chain_err = _verify_alias_correction_chain(
+                wrong, canonical, cited_events, events_by_session, events_index, existing_aliases
             )
-            if not chain_ok:
+            if not matched_events:
                 _reject(chain_err)
                 continue
+            verified_events = matched_events
             pending_alias_claims[wrong.lower()] = canon_low
 
         elif op in ("remove_term", "pin", "unpin", "reposition"):
             if canon_low not in all_personal_lows:
                 _reject("target_term_not_in_personal")
                 continue
+            # Three anti-false-kill guardrails on dormant removals/repositions
+            if op in ("remove_term", "reposition") and "budget_pressure_dormant" in clean_rcodes:
+                if canon_low in keep_lows:
+                    _reject("protected_by_inline_keep")
+                    continue
+                fk = tfk_map.get(canon_low)
+                age_days = (
+                    (ref_date - datetime.date.fromisoformat(fk)).days
+                    if isinstance(fk, str) and rs._is_valid_ymd(fk)
+                    else None
+                )
+                if age_days is None or age_days < 60:
+                    _reject("protected_by_new_term_age")
+                    continue
+                if op == "remove_term" and canon_low in pinned_lows:
+                    _reject("pinned_term_cannot_auto_remove")
+                    continue
 
         elif op == "remove_alias":
             if canon_low not in existing_aliases or wrong.lower() not in existing_aliases[canon_low]:
                 _reject("target_alias_not_in_personal")
                 continue
+
+        days, hosts, sources, sessions, ev_refs, independent_events = _effective_vote_stats(verified_events)
+
+        # Deterministic signal derivation: AI cannot self-declare user_correction to bypass 2-day gate
+        has_verified_user_corr = any(bool(ev.get("user_correction_signals")) for ev in verified_events)
+        if op in ("add_term", "add_alias") and "user_correction" in clean_rcodes and not has_verified_user_corr:
+            clean_rcodes = [c for c in clean_rcodes if c != "user_correction"]
+            if not clean_rcodes:
+                clean_rcodes = ["draft_final_diff" if op == "add_alias" else "semantic_domain_term"]
+
+        has_verified_draft_final_diff = any(
+            any(
+                str(p.get("draft") or "")
+                and str(p.get("final") or "")
+                and str(p.get("draft")) != str(p.get("final"))
+                and _verbatim_in_text(canonical, str(p.get("final")))
+                for p in _iter_transcript_pairs(ev)
+            )
+            for ev in verified_events
+        )
+        if op == "add_term" and "draft_final_diff" in clean_rcodes and not has_verified_draft_final_diff:
+            clean_rcodes = [c for c in clean_rcodes if c != "draft_final_diff"]
+            if not clean_rcodes:
+                clean_rcodes = ["semantic_domain_term"]
 
         if len(days) >= 2 and "multi_day" not in clean_rcodes:
             clean_rcodes.append("multi_day")
@@ -1693,15 +1952,15 @@ def run_verify(
         is_alias_strong = (
             op == "add_alias"
             and not revert_refs
-            and (len(days) >= 2 or "user_correction" in clean_rcodes)
+            and (len(days) >= 2 or has_verified_user_corr)
         )
         is_term_strong = (
             op == "add_term"
             and (
                 len(days) >= 2
                 or len(sessions) >= 2
-                or "user_correction" in clean_rcodes
-                or "draft_final_diff" in clean_rcodes
+                or has_verified_user_corr
+                or has_verified_draft_final_diff
             )
         )
 
@@ -1716,7 +1975,7 @@ def run_verify(
             "sources": sources,
             "evidence_refs": ev_refs,
             "revert_refs": revert_refs,
-            "independent_events": max(len(cited_events), len(days), 1),
+            "independent_events": independent_events,
         }
 
         if op == "add_alias" and not is_alias_strong:
@@ -1724,26 +1983,22 @@ def run_verify(
         elif op == "add_term" and not is_term_strong:
             watchlist_updates.append({"kind": "term", **record_common})
         else:
+            if op == "add_alias":
+                accepted_aliases_by_canon.setdefault(canon_low, set()).add(wrong.lower())
             proposal_items.append(record_common)
 
     # 6. Compute exact 6-provider projection diff via validate_hotwords.py on accepted proposal_items
-    old_p_bytes = _read_optional_regular_bytes(p_path)
-    old_p_text, has_bom, eol = _decode_or_empty(old_p_bytes, p_path)
-    old_s_bytes = _read_optional_regular_bytes(s_path)
-    old_s_text, _, _ = _decode_or_empty(old_s_bytes, s_path) if old_s_bytes is not None else ("", False, "\n")
-
-    cand_p_text = apply_ops_to_personal_text(old_p_text, proposal_items, has_bom=has_bom, eol=eol)
-    val_res = _validate_candidate_texts(
-        baseline_personal_text=old_p_text,
-        candidate_personal_text=cand_p_text,
-        candidate_suppress_text=old_s_text if old_s_bytes is not None else None,
-    )
-    dormant_rec, dormant_reasons = _check_dormant_trigger(val_res)
+    _, _, val_res = _preview_ops_against_disk(p_path, s_path, proposal_items)
+    removed_terms_low = {
+        str(it.get("canonical") or "").lower() for it in proposal_items if it.get("op") == "remove_term"
+    }
+    dormant_rec, dormant_reasons = _check_dormant_trigger(val_res, removed_terms_low=removed_terms_low)
 
     verified_delta = {
         "schema_version": 1,
         "verified_at": rs.format_iso_utc(rs.utc_now()),
         "manifest_file": str(manifest_path),
+        "reset_corrupt_cold_rescan": bool(manifest.get("reset_corrupt_cold_rescan")),
         "ok": bool(val_res.get("ok")) and len(unverified_batches) == 0,
         "projection_ok": bool(val_res.get("ok")),
         "unverified_batches": unverified_batches,
@@ -1760,12 +2015,24 @@ def run_verify(
     }
 
     target_out = out_path.expanduser() if out_path else (Path(manifest["work_dir"]) / "verified_delta.json")
-    # Write 0600 (overwrite allowed inside work_dir)
     if target_out.is_symlink():
         raise rs.ReviewStateError(f"refusing symlink verified output: {target_out}")
-    tmp_out = target_out.parent / f".{target_out.name}.{os.getpid()}.tmp"
-    ec._write_private_exclusive(tmp_out, json.dumps(verified_delta, ensure_ascii=False, indent=2) + "\n")
-    os.replace(tmp_out, target_out)
+    if out_path is not None:
+        tr_forb = resolve_archive_transcripts_dir(env=eff_env, create=False)
+        ev_forb = ec.resolve_cache_dir(env=eff_env) / "eval-runs"
+        forb_roots = ec._build_forbidden_roots(tr_forb, ev_forb, env=eff_env)
+        ec._assert_outside_forbidden(Path(os.path.realpath(str(target_out))), forb_roots)
+    target_out.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+    tmp_out = target_out.parent / f".{target_out.name}.{os.getpid()}.{time.monotonic_ns()}.tmp"
+    try:
+        ec._write_private_exclusive(tmp_out, json.dumps(verified_delta, ensure_ascii=False, indent=2) + "\n")
+        os.replace(tmp_out, target_out)
+    except Exception:
+        try:
+            tmp_out.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
 
     return {
         "ok": verified_delta["ok"],
@@ -1778,6 +2045,218 @@ def run_verify(
         "projection_ok": verified_delta["projection_ok"],
         "dormant_scan_recommended": dormant_rec,
     }
+
+
+# ---------------------------------------------------------------------------
+# Shared Commit / Lock / Half-Write Helpers
+# ---------------------------------------------------------------------------
+
+def _validate_verified_delta_for_commit(vdata: Any, verified_path: Path) -> dict[str, Any]:
+    if not isinstance(vdata, dict):
+        raise rs.ReviewStateError(f"invalid verified_delta.json: {verified_path}")
+    if vdata.get("unverified_batches"):
+        raise rs.ReviewStateError(
+            f"refusing commit with unverified batches: {vdata['unverified_batches']}"
+        )
+    if vdata.get("ok") is not True or vdata.get("projection_ok") is not True:
+        raise rs.ReviewStateError(
+            f"refusing commit with failed verified_delta (ok={vdata.get('ok')!r}, "
+            f"projection_ok={vdata.get('projection_ok')!r}): {verified_path}"
+        )
+    return vdata
+
+
+def _load_review_state_for_commit(
+    review_path: Path,
+    *,
+    reset_corrupt: bool,
+    cold_rescan_ok: bool,
+    now: datetime.datetime,
+) -> tuple[dict[str, Any], bool]:
+    """Load review state for write paths; ``--reset-corrupt`` requires a full 30-day cold-rescan verified_delta."""
+    try:
+        return rs.load_review_state(review_path, reset_corrupt=False, now=now)
+    except rs.ReviewStateCorruptError:
+        if not reset_corrupt:
+            raise
+        if not cold_rescan_ok:
+            raise rs.ReviewStateCorruptError(
+                "refusing --reset-corrupt commit without a full 30-day cold-rescan verified_delta "
+                "(re-run prepare --reset-corrupt -> verify first)"
+            ) from None
+        return rs.empty_review_state(now=now), True
+
+
+def _same_dir_inode(dir_a: Path, dir_b: Path) -> bool:
+    try:
+        ra = os.path.realpath(str(dir_a))
+        rb = os.path.realpath(str(dir_b))
+        if ra == rb:
+            return True
+        sa = os.stat(ra)
+        sb = os.stat(rb)
+        return sa.st_dev == sb.st_dev and sa.st_ino == sb.st_ino
+    except OSError:
+        return False
+
+
+def _bytes_match_expected_sha(data: bytes | None, expected: Any, *, allow_missing_as_empty: bool) -> bool:
+    if expected is None or expected == "":
+        return data is None
+    if data is None:
+        if not allow_missing_as_empty:
+            return False
+        return hashlib.sha256(b"").hexdigest() == str(expected)
+    return hashlib.sha256(data).hexdigest() == str(expected)
+
+
+def _is_idempotent_personal_half_write(
+    *,
+    cur_p_text: str,
+    p_bom: bool,
+    p_eol: str,
+    raw_accept_items: Sequence[Mapping[str, Any]],
+    expected_sha: Any,
+    personal_table: hw.HotwordsTable,
+    suppress_table: hw.SuppressTable,
+    raw_aliases_by_term: Mapping[str, Sequence[str]],
+) -> bool:
+    """Return True iff ``cur_p_text`` is proven to be the exact post-apply state of ``raw_accept_items``."""
+    if not raw_accept_items:
+        return False
+    for it in raw_accept_items:
+        rec_it, skip_reason = rs.reconcile_proposal_item(
+            it, personal_table, suppress_table, raw_aliases_by_term=raw_aliases_by_term
+        )
+        if rec_it is not None:
+            if it.get("op") != "reposition":
+                return False
+        elif skip_reason not in ("already_in_personal", "already_removed", "already_pinned", "already_unpinned"):
+            return False
+    if apply_ops_to_personal_text(cur_p_text, raw_accept_items, has_bom=p_bom, eol=p_eol) != cur_p_text:
+        return False
+
+    # Prove exact pre-crash bytes via bounded inverse-op reconstruction (blocks concurrent external edits!)
+    candidates: list[str] = [cur_p_text]
+    for it in reversed(raw_accept_items):
+        op = str(it.get("op") or "")
+        canon = str(it.get("canonical") or "")
+        wrong = str(it.get("wrong") or "")
+        if op == "add_term":
+            inv_options = [[{"op": "remove_term", "canonical": canon}]]
+        elif op == "add_alias":
+            inv_options = [
+                [{"op": "remove_alias", "canonical": canon, "wrong": wrong}],
+                [{"op": "remove_term", "canonical": canon}],
+            ]
+        elif op == "pin":
+            inv_options = [[{"op": "unpin", "canonical": canon}]]
+        elif op == "unpin":
+            inv_options = [[{"op": "pin", "canonical": canon}]]
+        else:
+            return False
+        next_cands: list[str] = []
+        for ctext in candidates:
+            for inv_ops in inv_options:
+                rev = apply_ops_to_personal_text(ctext, inv_ops, has_bom=p_bom, eol=p_eol)
+                if rev not in next_cands:
+                    next_cands.append(rev)
+                if len(next_cands) > 16:
+                    return False
+        candidates = next_cands
+
+    for rev_text in candidates:
+        rev_bytes = rev_text.encode("utf-8") if rev_text else None
+        if not _bytes_match_expected_sha(rev_bytes, expected_sha, allow_missing_as_empty=True):
+            continue
+        if apply_ops_to_personal_text(rev_text, raw_accept_items, has_bom=p_bom, eol=p_eol) == cur_p_text:
+            return True
+    return False
+
+
+def _remove_suppress_entries_from_text(
+    text: str,
+    items: Sequence[Mapping[str, Any]],
+    *,
+    has_bom: bool,
+    eol: str,
+    drop_empty_alias_line: bool,
+) -> str:
+    """Inverse helper for ``apply_rejects_to_suppress_text`` during half-write verification."""
+    body = text[1:] if (has_bom and text.startswith("\ufeff")) else text
+    lines = hw._split_physical_lines(body, keepends=True) if body else []
+    whole_rm = {
+        str(it.get("canonical") or "").strip().lower()
+        for it in items
+        if it.get("op") == "add_term"
+    }
+    alias_rm: dict[str, set[str]] = {}
+    for it in items:
+        if it.get("op") == "add_alias":
+            c_low = str(it.get("canonical") or "").strip().lower()
+            w_low = str(it.get("wrong") or "").strip().lower()
+            if c_low and w_low:
+                alias_rm.setdefault(c_low, set()).add(w_low)
+
+    out_lines: list[str] = []
+    for raw_ln in lines:
+        line_no_eol = raw_ln.rstrip("\r\n")
+        line_eol = raw_ln[len(line_no_eol) :] or eol
+        stripped = line_no_eol.strip()
+        if not stripped or stripped.startswith("#"):
+            out_lines.append(raw_ln)
+            continue
+        m_comm = hw._INLINE_COMMENT_RE.search(line_no_eol)
+        code_part = line_no_eol[: m_comm.start()] if m_comm else line_no_eol
+        comment_part = line_no_eol[m_comm.start() :] if m_comm else ""
+        if "<-" in code_part:
+            left, right = code_part.split("<-", 1)
+            term = left.strip()
+            t_low = term.lower()
+            if t_low in alias_rm:
+                rem_al = [a.strip() for a in right.split("|") if a.strip() and a.strip().lower() not in alias_rm[t_low]]
+                if rem_al:
+                    out_lines.append(f"{term} <- {' | '.join(rem_al)}{comment_part}{line_eol}")
+                elif not drop_empty_alias_line:
+                    out_lines.append(f"{term}{comment_part}{line_eol}")
+                continue
+        else:
+            term = code_part.strip()
+            if term.lower() in whole_rm:
+                continue
+        out_lines.append(raw_ln)
+    joined = "".join(out_lines)
+    if not joined:
+        return ""
+    return ("\ufeff" if has_bom else "") + joined
+
+
+def _is_idempotent_suppress_half_write(
+    *,
+    cur_s_text: str,
+    cur_s_bytes: bytes | None,
+    s_bom: bool,
+    s_eol: str,
+    reject_items: Sequence[Mapping[str, Any]],
+    expected_sha: Any,
+) -> bool:
+    """Return True iff ``cur_s_bytes`` is proven to be the exact post-reject state of ``reject_items``."""
+    sup_items = [it for it in reject_items if it.get("op") in ("add_term", "add_alias")]
+    if not sup_items or cur_s_bytes is None:
+        return False
+    if apply_rejects_to_suppress_text(cur_s_text, sup_items, has_bom=s_bom, eol=s_eol) != cur_s_text:
+        return False
+    for drop_empty in (True, False):
+        rev_s = _remove_suppress_entries_from_text(
+            cur_s_text, sup_items, has_bom=s_bom, eol=s_eol, drop_empty_alias_line=drop_empty
+        )
+        rev_bytes = rev_s.encode("utf-8") if rev_s else None
+        if not _bytes_match_expected_sha(rev_bytes, expected_sha, allow_missing_as_empty=False):
+            if rev_s != "" or not _bytes_match_expected_sha(b"", expected_sha, allow_missing_as_empty=False):
+                continue
+        if apply_rejects_to_suppress_text(rev_s, sup_items, has_bom=s_bom, eol=s_eol) == cur_s_text:
+            return True
+    return False
 
 
 # ---------------------------------------------------------------------------
@@ -1798,23 +2277,23 @@ def run_commit_dreaming(
     app_home = review_path.parent
     p_path, s_path = _resolve_personal_and_suppress(personal_path, suppress_path, env=eff_env)
 
-    vdata = _load_json_non_symlink(verified_path)
-    if not isinstance(vdata, dict):
-        raise rs.ReviewStateError(f"invalid verified_delta.json: {verified_path}")
-    if vdata.get("unverified_batches"):
-        raise rs.ReviewStateError(
-            f"refusing commit-dreaming with unverified batches: {vdata['unverified_batches']}"
-        )
+    vdata = _validate_verified_delta_for_commit(_load_json_non_symlink(verified_path), verified_path)
 
     now_dt = now or rs.utc_now()
     today_ymd = now_dt.date().isoformat()
+    cold_rescan_ok = bool(vdata.get("reset_corrupt_cold_rescan") is True)
 
-    with rs.app_home_lock(app_home):
+    with rs.review_and_hotwords_lock(app_home, p_path, env=eff_env):
         # Re-read latest personal.txt, suppress.txt (fail-closed if unreadable), and hotwords-review.json inside lock
         personal_table, suppress_table, raw_aliases_by_term = _load_personal_and_suppress_strict(
             p_path, s_path, env=eff_env
         )
-        state, _ = rs.load_review_state(review_path, reset_corrupt=reset_corrupt, now=now_dt)
+        state, _ = _load_review_state_for_commit(
+            review_path,
+            reset_corrupt=reset_corrupt,
+            cold_rescan_ok=cold_rescan_ok,
+            now=now_dt,
+        )
 
         # 1. Advance cursors ONLY for verified sources with status == "ok"
         new_cursors = rs.advance_cursors(
@@ -1833,26 +2312,17 @@ def run_commit_dreaming(
             personal_table.terms,
             today_ymd=today_ymd,
         )
-        # 4. Merge watchlist updates
+        # 4. Merge watchlist updates & evaluate cross-night promotion (blocking any historical revert_refs)
         watchlist = {k: dict(v) for k, v in (state.get("watchlist") or {}).items()}
         for wu in vdata.get("watchlist_updates") or []:
-            rs.upsert_watchlist_entry(
-                watchlist,
-                kind=str(wu.get("kind") or ("alias" if wu.get("op") == "add_alias" else "term")),
-                canonical=str(wu.get("canonical") or ""),
-                wrong=str(wu.get("wrong") or ""),
-                days=wu.get("days") or (),
-                hosts=wu.get("hosts") or (),
-                sources=wu.get("sources") or (),
-                reason_codes=wu.get("reason_codes") or (),
-                evidence_refs=wu.get("evidence_refs") or (),
-                revert_refs=wu.get("revert_refs") or (),
-                today_ymd=today_ymd,
-            )
+            rs.upsert_watchlist_from_record(watchlist, wu, today_ymd=today_ymd)
+        promoted_from_wl = rs.promote_eligible_watchlist_entries(watchlist, today_ymd=today_ymd)
+        combined_proposals = [*(vdata.get("proposal_items") or ()), *promoted_from_wl]
+
         # 5. Merge pending_proposal (preserves proposal_id, side-by-side conflicts, cap 40 -> overflow to watchlist)
         new_pending, watchlist = rs.merge_pending_proposals(
             state.get("pending_proposal"),
-            vdata.get("proposal_items") or (),
+            combined_proposals,
             window_info=vdata.get("window") or {},
             personal_table=personal_table,
             suppress_table=suppress_table,
@@ -1946,18 +2416,11 @@ def run_show_pending(
 
     # Recompute live 6-provider dual-mode + Stage 2 projection diff on non-conflicting active items
     non_conflict_ops = [it for it in active_items if not it.get("conflict")]
-    old_p_bytes = _read_optional_regular_bytes(p_path)
-    old_p_text, has_bom, eol = _decode_or_empty(old_p_bytes, p_path)
-    old_s_bytes = _read_optional_regular_bytes(s_path)
-    old_s_text, _, _ = _decode_or_empty(old_s_bytes, s_path) if old_s_bytes is not None else ("", False, "\n")
-
-    cand_p_text = apply_ops_to_personal_text(old_p_text, non_conflict_ops, has_bom=has_bom, eol=eol)
-    val_res = _validate_candidate_texts(
-        baseline_personal_text=old_p_text,
-        candidate_personal_text=cand_p_text,
-        candidate_suppress_text=old_s_text if old_s_bytes is not None else None,
-    )
-    dormant_rec, dormant_reasons = _check_dormant_trigger(val_res)
+    old_p_bytes, old_s_bytes, val_res = _preview_ops_against_disk(p_path, s_path, non_conflict_ops)
+    removed_terms_low = {
+        str(it.get("canonical") or "").lower() for it in non_conflict_ops if it.get("op") == "remove_term"
+    }
+    dormant_rec, dormant_reasons = _check_dormant_trigger(val_res, removed_terms_low=removed_terms_low)
 
     return {
         "ok": True,
@@ -1971,7 +2434,7 @@ def run_show_pending(
         "reconciled_skipped": skipped,
         "watchlist_count": len(state.get("watchlist") or {}),
         "personal_sha256": hashlib.sha256(old_p_bytes or b"").hexdigest(),
-        "suppress_sha256": hashlib.sha256(old_s_bytes or b"").hexdigest() if old_s_bytes is not None else None,
+        "suppress_sha256": hashlib.sha256(old_s_bytes).hexdigest() if old_s_bytes is not None else None,
         "validation": val_res,
         "dormant_scan_recommended": dormant_rec,
         "dormant_trigger_reasons": dormant_reasons,
@@ -2058,6 +2521,7 @@ def run_apply(
     personal_path: Path | None = None,
     suppress_path: Path | None = None,
     reset_corrupt: bool = False,
+    dry_run: bool = False,
     now: datetime.datetime | None = None,
     env: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
@@ -2072,38 +2536,43 @@ def run_apply(
 
     vdata: dict[str, Any] | None = None
     if verified_path is not None:
-        vdata = _load_json_non_symlink(verified_path)
-        if not isinstance(vdata, dict):
-            raise rs.ReviewStateError(f"invalid verified file: {verified_path}")
-        if vdata.get("unverified_batches"):
-            raise rs.ReviewStateError(f"refusing apply with unverified batches: {vdata['unverified_batches']}")
+        vdata = _validate_verified_delta_for_commit(_load_json_non_symlink(verified_path), verified_path)
 
     now_dt = now or rs.utc_now()
     today_ymd = now_dt.date().isoformat()
     defer_until_ymd = (now_dt.date() + datetime.timedelta(days=rs.DEFER_COOLDOWN_DAYS)).isoformat()
+    cold_rescan_ok = bool(vdata is not None and vdata.get("reset_corrupt_cold_rescan") is True)
 
-    # Step A (outside lock): snapshot current disk bytes, reconcile candidate subset, and run strict 6-provider gate
-    old_p_bytes = _read_optional_regular_bytes(p_path)
-    old_s_bytes = _read_optional_regular_bytes(s_path)
-    if exp_p_sha := raw_meta.get("expected_personal_sha256"):
-        if hashlib.sha256(old_p_bytes or b"").hexdigest() != str(exp_p_sha):
-            raise hw.HotwordsConcurrentEditError("personal.txt changed on disk before apply; re-run show-pending")
-    if "expected_suppress_sha256" in raw_meta and raw_meta["expected_suppress_sha256"] is not None:
-        cur_s_sha = hashlib.sha256(old_s_bytes).hexdigest() if old_s_bytes is not None else None
-        if cur_s_sha != str(raw_meta["expected_suppress_sha256"]):
-            raise hw.HotwordsConcurrentEditError("suppress.txt changed on disk before apply; re-run show-pending")
-
-    pre_state, _ = rs.load_review_state(review_path, reset_corrupt=reset_corrupt, now=now_dt)
-    personal_table, suppress_table, raw_aliases_by_term = _load_personal_and_suppress_strict(
-        p_path, s_path, env=eff_env
+    # Step A (outside lock): load state, resolve target items (never cross-target!), check CAS hashes, validate subset
+    pre_state, _ = _load_review_state_for_commit(
+        review_path,
+        reset_corrupt=reset_corrupt,
+        cold_rescan_ok=cold_rescan_ok,
+        now=now_dt,
     )
+    pre_pending = pre_state.get("pending_proposal")
+    has_disk_pending = bool(
+        isinstance(pre_pending, dict)
+        and isinstance(pre_pending.get("items"), list)
+        and pre_pending["items"]
+    )
+    if vdata is not None and has_disk_pending:
+        raise rs.ReviewStateError(
+            "refusing apply --verified while an unreviewed pending_proposal exists on disk "
+            "(review/apply the existing pending_proposal first, or merge via commit-dreaming)"
+        )
 
-    # Resolve source items from pending_proposal (and/or manual verified_delta)
+    expected_proposal_id: str | None = None
     source_items: list[dict[str, Any]] = []
-    if pre_state.get("pending_proposal") and isinstance(pre_state["pending_proposal"].get("items"), list):
-        source_items = list(pre_state["pending_proposal"]["items"])
+    if has_disk_pending:
+        assert isinstance(pre_pending, dict)
+        expected_proposal_id = str(pre_pending.get("proposal_id") or "")
+        if raw_meta.get("proposal_id") is not None and str(raw_meta["proposal_id"]) != expected_proposal_id:
+            raise hw.HotwordsConcurrentEditError(
+                f"proposal_id changed on disk (expected {raw_meta['proposal_id']!r}, got {expected_proposal_id!r}); re-run show-pending"
+            )
+        source_items = list(pre_pending["items"])
     elif vdata is not None:
-        # Manual interactive mode directly from verified_delta.json
         for idx, it in enumerate(vdata.get("proposal_items") or [], start=1):
             source_items.append({"id": it.get("id") or f"p{idx}", **it})
 
@@ -2112,42 +2581,84 @@ def run_apply(
     if unknown_ids:
         raise rs.ReviewStateError(f"unknown proposal item id(s) in decisions: {unknown_ids}")
 
-    accept_items: list[dict[str, Any]] = []
+    raw_accept_items: list[dict[str, Any]] = []
     reject_items: list[dict[str, Any]] = []
     defer_items: list[dict[str, Any]] = []
     decided_ids: set[str] = set()
-    skipped_already_applied: list[str] = []
-
     for item_id, dec in decisions_map.items():
         it = items_by_id[item_id]
         if dec == "undecided":
             continue
         decided_ids.add(item_id)
         if dec == "accept":
-            rec_it, skip_reason = rs.reconcile_proposal_item(
-                it, personal_table, suppress_table, raw_aliases_by_term=raw_aliases_by_term
-            )
-            if rec_it is None:
-                if skip_reason == "suppressed":
-                    raise rs.ReviewStateError(
-                        f"cannot accept item {item_id} ({it.get('canonical')}): blocked by suppress.txt"
-                    )
-                skipped_already_applied.append(item_id)
-            else:
-                accept_items.append(rec_it)
+            raw_accept_items.append(it)
         elif dec == "reject":
             reject_items.append(it)
         elif dec == "defer":
             defer_items.append(it)
+
+    old_p_bytes = _read_optional_regular_bytes(p_path)
+    old_s_bytes = _read_optional_regular_bytes(s_path)
+    old_p_text, p_bom, p_eol = _decode_or_empty(old_p_bytes, p_path)
+    old_s_text, s_bom, s_eol = _decode_or_empty(old_s_bytes, s_path)
+    personal_table, suppress_table, raw_aliases_by_term = _load_personal_and_suppress_strict(
+        p_path, s_path, env=eff_env
+    )
+
+    # Pre-check expected hashes (distinguishing omitted vs explicit None/"" nonexistent; allowing exact half-write retry)
+    if "expected_personal_sha256" in raw_meta:
+        exp_p_sha = raw_meta["expected_personal_sha256"]
+        if not _bytes_match_expected_sha(old_p_bytes, exp_p_sha, allow_missing_as_empty=True):
+            if not _is_idempotent_personal_half_write(
+                cur_p_text=old_p_text,
+                p_bom=p_bom,
+                p_eol=p_eol,
+                raw_accept_items=raw_accept_items,
+                expected_sha=exp_p_sha,
+                personal_table=personal_table,
+                suppress_table=suppress_table,
+                raw_aliases_by_term=raw_aliases_by_term,
+            ):
+                raise hw.HotwordsConcurrentEditError(
+                    "personal.txt changed on disk before apply; re-run show-pending"
+                )
+
+    if "expected_suppress_sha256" in raw_meta:
+        exp_s_sha = raw_meta["expected_suppress_sha256"]
+        if not _bytes_match_expected_sha(old_s_bytes, exp_s_sha, allow_missing_as_empty=False):
+            if not _is_idempotent_suppress_half_write(
+                cur_s_text=old_s_text,
+                cur_s_bytes=old_s_bytes,
+                s_bom=s_bom,
+                s_eol=s_eol,
+                reject_items=reject_items,
+                expected_sha=exp_s_sha,
+            ):
+                raise hw.HotwordsConcurrentEditError(
+                    "suppress.txt changed on disk before apply; re-run show-pending"
+                )
+
+    accept_items: list[dict[str, Any]] = []
+    skipped_already_applied: list[str] = []
+    for it in raw_accept_items:
+        item_id = str(it["id"])
+        rec_it, skip_reason = rs.reconcile_proposal_item(
+            it, personal_table, suppress_table, raw_aliases_by_term=raw_aliases_by_term
+        )
+        if rec_it is None:
+            if skip_reason == "suppressed":
+                raise rs.ReviewStateError(
+                    f"cannot accept item {item_id} ({it.get('canonical')}): blocked by suppress.txt"
+                )
+            skipped_already_applied.append(item_id)
+        else:
+            accept_items.append(rec_it)
 
     # Guard against simultaneously accepting mutually exclusive items (e.g. add_term + remove_term)
     accept_copy = [dict(x) for x in accept_items]
     rs._mark_mutually_exclusive_conflicts(accept_copy)
     if any(x.get("conflict") for x in accept_copy):
         raise rs.ReviewStateError("cannot accept mutually exclusive operations on the same term/alias together")
-
-    old_p_text, p_bom, p_eol = _decode_or_empty(old_p_bytes, p_path)
-    old_s_text, s_bom, s_eol = _decode_or_empty(old_s_bytes, s_path)
 
     new_p_text = apply_ops_to_personal_text(old_p_text, accept_items, has_bom=p_bom, eol=p_eol)
     new_s_text = apply_rejects_to_suppress_text(old_s_text, reject_items, has_bom=s_bom, eol=s_eol)
@@ -2159,6 +2670,23 @@ def run_apply(
         candidate_personal_text=new_p_text,
         candidate_suppress_text=subset_sup_text,
     )
+    if dry_run:
+        return {
+            "ok": bool(val_res.get("ok")),
+            "dry_run": True,
+            "cancelled": False,
+            "proposal_id": expected_proposal_id,
+            "applied_personal": False,
+            "applied_suppress": False,
+            "personal_would_change": new_p_text != old_p_text,
+            "suppress_would_change": new_s_text != old_s_text,
+            "accepted_count": len(accept_items),
+            "rejected_count": len(reject_items),
+            "deferred_count": len(defer_items),
+            "skipped_already_applied": skipped_already_applied,
+            "validation": val_res,
+        }
+
     if not val_res.get("ok"):
         raise rs.ReviewStateError(
             "selected subset failed validate_hotwords gate: "
@@ -2174,7 +2702,7 @@ def run_apply(
         )
 
     # Step B (inside strict outer <app_home> -> inner realpath(hotwords/) lock):
-    # Re-read latest hotwords-review.json, CAS-verify personal.txt & suppress.txt, then write in fixed order:
+    # Re-read latest hotwords-review.json, verify proposal_id + item identity + CAS bytes, then write in order:
     #   1. personal.txt -> 2. suppress.txt -> 3. hotwords-review.json
     wrote_personal = False
     wrote_suppress = False
@@ -2191,8 +2719,36 @@ def run_apply(
                 f"suppress.txt ({s_path}) changed on disk before commit; re-read and retry"
             )
 
-        # Re-read latest review state inside lock so concurrent Dreaming updates are preserved
-        latest_state, _ = rs.load_review_state(review_path, reset_corrupt=reset_corrupt, now=now_dt)
+        # Re-read latest review state inside lock and verify proposal_id & decided item identities
+        latest_state, _ = _load_review_state_for_commit(
+            review_path,
+            reset_corrupt=reset_corrupt,
+            cold_rescan_ok=cold_rescan_ok,
+            now=now_dt,
+        )
+        latest_pending = latest_state.get("pending_proposal")
+        if has_disk_pending:
+            if (
+                not isinstance(latest_pending, dict)
+                or str(latest_pending.get("proposal_id") or "") != expected_proposal_id
+            ):
+                raise hw.HotwordsConcurrentEditError(
+                    "pending_proposal changed or cleared concurrently before commit; re-run show-pending"
+                )
+            latest_by_id = {
+                str(it.get("id") or ""): it
+                for it in (latest_pending.get("items") or [])
+                if isinstance(it, dict)
+            }
+            for item_id in decided_ids:
+                if item_id not in latest_by_id or rs._item_merge_key(latest_by_id[item_id]) != rs._item_merge_key(items_by_id[item_id]):
+                    raise hw.HotwordsConcurrentEditError(
+                        f"pending_proposal item {item_id!r} changed concurrently before commit; re-run show-pending"
+                    )
+        elif vdata is not None and isinstance(latest_pending, dict) and latest_pending.get("items"):
+            raise hw.HotwordsConcurrentEditError(
+                "pending_proposal was populated concurrently while applying --verified; re-run show-pending"
+            )
 
         # 1. personal.txt
         if new_p_text != old_p_text:
@@ -2204,14 +2760,15 @@ def run_apply(
                 already_locked=True,
             )
 
-        # 2. suppress.txt
+        # 2. suppress.txt (only pass already_locked=True when suppress.txt lives in the locked hotwords dir!)
         if new_s_text != old_s_text:
+            same_hw_dir = _same_dir_inode(p_path.parent, s_path.parent)
             wrote_suppress = replace_hotwords_file_if_unchanged(
                 s_path,
                 old_s_bytes,
                 new_s_text,
                 env=eff_env,
-                already_locked=True,
+                already_locked=same_hw_dir,
             )
 
         # 3. hotwords-review.json
@@ -2219,32 +2776,25 @@ def run_apply(
         post_suppress = hw.parse_suppress_text(new_s_text, path=s_path, exists=bool(new_s_text or old_s_bytes is not None))
 
         watchlist = {k: dict(v) for k, v in (latest_state.get("watchlist") or {}).items()}
-        for it in [*accept_items, *reject_items]:
-            wkind = "alias" if it.get("op") == "add_alias" else "term"
-            wkey = rs.make_watchlist_key(wkind, str(it.get("canonical") or ""), str(it.get("wrong") or "") if wkind == "alias" else "")
+        for it in [*raw_accept_items, *reject_items]:
+            wkind = rs.watchlist_kind_for_op(str(it.get("op") or ""))
+            wkey = rs.make_watchlist_key(
+                wkind,
+                str(it.get("canonical") or ""),
+                str(it.get("wrong") or "") if wkind in ("alias", "remove_alias") else "",
+            )
             watchlist.pop(wkey, None)
 
         for it in defer_items:
-            op = str(it.get("op") or "")
-            wkind = "alias" if op == "add_alias" else "term"
-            rs.upsert_watchlist_entry(
+            rs.upsert_watchlist_from_record(
                 watchlist,
-                kind=wkind,
-                canonical=str(it.get("canonical") or ""),
-                wrong=str(it.get("wrong") or "") if wkind == "alias" else "",
-                days=it.get("days") or (),
-                hosts=it.get("hosts") or (),
-                sources=it.get("sources") or (),
-                reason_codes=it.get("reason_codes") or (),
-                evidence_refs=it.get("evidence_refs") or (),
-                revert_refs=it.get("revert_refs") or (),
+                it,
+                today_ymd=today_ymd,
                 deferred_at=today_ymd,
                 deferred_until=defer_until_ymd,
-                today_ymd=today_ymd,
             )
 
-        # Update pending_proposal: remove only decided IDs; preserve undecided & any concurrently added items
-        latest_pending = latest_state.get("pending_proposal")
+        # Update pending_proposal: remove only decided IDs; preserve undecided, next_item_seq & concurrently added items
         new_pending: dict[str, Any] | None = None
         if latest_pending and isinstance(latest_pending.get("items"), list):
             remaining_items: list[dict[str, Any]] = []
@@ -2256,9 +2806,15 @@ def run_apply(
                     remaining_items.append(rec_it)
             if remaining_items:
                 rs._mark_mutually_exclusive_conflicts(remaining_items)
+                prev_seq = latest_pending.get("next_item_seq")
+                next_seq = max(
+                    int(prev_seq) if isinstance(prev_seq, int) and not isinstance(prev_seq, bool) else 1,
+                    rs._max_numeric_item_id(latest_pending["items"]) + 1,
+                )
                 new_pending = {
                     **latest_pending,
                     "updated_at": rs.format_iso_utc(now_dt),
+                    "next_item_seq": next_seq,
                     "items": remaining_items,
                 }
         elif vdata is not None:
@@ -2286,19 +2842,7 @@ def run_apply(
                 new_seen, vdata.get("seen_events_delta") or {}, today_ymd=today_ymd
             )
             for wu in vdata.get("watchlist_updates") or []:
-                rs.upsert_watchlist_entry(
-                    watchlist,
-                    kind=str(wu.get("kind") or ("alias" if wu.get("op") == "add_alias" else "term")),
-                    canonical=str(wu.get("canonical") or ""),
-                    wrong=str(wu.get("wrong") or ""),
-                    days=wu.get("days") or (),
-                    hosts=wu.get("hosts") or (),
-                    sources=wu.get("sources") or (),
-                    reason_codes=wu.get("reason_codes") or (),
-                    evidence_refs=wu.get("evidence_refs") or (),
-                    revert_refs=wu.get("revert_refs") or (),
-                    today_ymd=today_ymd,
-                )
+                rs.upsert_watchlist_from_record(watchlist, wu, today_ymd=today_ymd)
 
         new_tfk = rs.sync_term_first_known(
             latest_state.get("term_first_known") or {},
@@ -2322,6 +2866,7 @@ def run_apply(
 
     return {
         "ok": True,
+        "dry_run": False,
         "cancelled": False,
         "applied_personal": wrote_personal,
         "applied_suppress": wrote_suppress,
@@ -2384,6 +2929,11 @@ def run_dormant_scan(
     today_override: str | None = None,
     env: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
+    if days < 1:
+        raise ValueError(f"--days must be >= 1 (got {days})")
+    if min_age_days < 30:
+        raise ValueError(f"--min-age-days must be >= 30 to protect new terms (got {min_age_days})")
+
     eff_env = os.environ if env is None else env
     review_path = rs.resolve_review_state_path(eff_env)
     p_path, s_path = _resolve_personal_and_suppress(personal_path, suppress_path, env=eff_env)
@@ -2397,15 +2947,15 @@ def run_dormant_scan(
     now_dt = rs.utc_now()
     today_date = datetime.date.fromisoformat(today_override) if today_override else now_dt.date()
     until_dt = datetime.datetime.combine(today_date, datetime.time(23, 59, 59), tzinfo=datetime.timezone.utc)
-    since_dt = until_dt - datetime.timedelta(days=max(1, days))
+    since_dt = until_dt - datetime.timedelta(days=days)
 
     norm_host = rs.normalize_host_label(host_label)
-    tr_dir = transcripts_dir.expanduser() if transcripts_dir else resolve_archive_transcripts_dir(create=False)
-    ev_dir = eval_runs_dir.expanduser() if eval_runs_dir else (ec.resolve_cache_dir() / "eval-runs")
+    tr_dir = transcripts_dir.expanduser() if transcripts_dir else resolve_archive_transcripts_dir(env=eff_env, create=False)
+    ev_dir = eval_runs_dir.expanduser() if eval_runs_dir else (ec.resolve_cache_dir(env=eff_env) / "eval-runs")
 
     local_payload = ec.collect_local(
         host=norm_host,
-        days=max(1, days),
+        days=days,
         transcripts_dir=tr_dir,
         eval_runs_dir=ev_dir,
         include_eval_runs=False,
@@ -2416,6 +2966,7 @@ def run_dormant_scan(
         until_ts=rs.format_iso_utc(until_dt),
         known_hotwords=personal_table.terms,
         include_review_events=True,
+        env=eff_env,
     )
 
     hosts_data: list[dict[str, Any]] = [local_payload]
@@ -2430,6 +2981,7 @@ def run_dormant_scan(
 
     # Assess source coverage completeness
     coverage_gaps: list[str] = []
+    ok_sources_count = 0
     for exp_h in expected_hosts:
         nh = rs.normalize_host_label(exp_h)
         if nh not in seen_hosts:
@@ -2437,26 +2989,31 @@ def run_dormant_scan(
     for hd in hosts_data:
         h = rs.normalize_host_label(str(hd.get("host") or "local"))
         for src_name, meta in (hd.get("sources") or {}).items():
-            if (meta or {}).get("status") == "error":
+            st = (meta or {}).get("status")
+            if st == "ok":
+                ok_sources_count += 1
+            elif st == "error":
                 coverage_gaps.append(f"source_error:{h}:{src_name}")
-    coverage_insufficient = bool(coverage_gaps)
+    if ok_sources_count == 0:
+        coverage_gaps.append("no_ok_sources")
 
-    # Collect clean searchable texts across all hosts & sources (filtering ASR hotword loops)
+    # Deduplicate across dual sources first so paired transcript + session counts once (filtering ASR dirty loops)
+    logical_events, _, _ = deduplicate_and_align_events(
+        hosts_data, personal_table=personal_table, seen_events={}
+    )
     corpus_texts: list[str] = []
-    for hd in hosts_data:
-        tr = hd.get("transcripts") or {}
-        for ev in tr.get("review_events") or []:
-            for field_k in ("final", "draft", "text"):
-                val = str(ev.get(field_k) or "")
-                if val and not ec.is_asr_hotword_loop_dirty(val, personal_table.terms):
-                    corpus_texts.append(val)
-        for src_k in ("claude", "codex", "agy"):
-            for ev in (hd.get(src_k) or {}).get("review_events") or []:
-                if ev.get("readonly_context"):
-                    continue
-                val = str(ev.get("raw_text") or ev.get("text") or "")
-                if val and not ec.is_asr_hotword_loop_dirty(val, personal_table.terms):
-                    corpus_texts.append(val)
+    for ev in logical_events:
+        parts: list[str] = []
+        for field_k in ("submitted_user", "final", "draft", "text"):
+            val = str(ev.get(field_k) or "")
+            if val and not ec.is_asr_hotword_loop_dirty(val, personal_table.terms):
+                parts.append(val)
+        if parts:
+            corpus_texts.append("\n".join(dict.fromkeys(parts)))
+
+    if not corpus_texts:
+        coverage_gaps.append("empty_corpus")
+    coverage_insufficient = bool(coverage_gaps)
 
     # Deterministically match every personal.txt entry (canonical + all aliases)
     tfk = state.get("term_first_known") or {}
@@ -2607,6 +3164,7 @@ def main(argv: list[str] | None = None) -> int:
     p_app.add_argument("--personal-path", type=Path, default=None)
     p_app.add_argument("--suppress-path", type=Path, default=None)
     p_app.add_argument("--reset-corrupt", action="store_true")
+    p_app.add_argument("--dry-run", action="store_true", help="Preview 6-provider projection diff for selected subset without writing files")
     p_app.add_argument("--json", action="store_true")
 
     # dormant-scan
@@ -2694,9 +3252,10 @@ def main(argv: list[str] | None = None) -> int:
                 personal_path=args.personal_path,
                 suppress_path=args.suppress_path,
                 reset_corrupt=args.reset_corrupt,
+                dry_run=args.dry_run,
             )
             print(json.dumps(res, ensure_ascii=False, indent=2))
-            return 0
+            return 0 if res.get("ok") else 1
 
         if args.command == "dormant-scan":
             exp_hosts = [h.strip() for h in args.expected_hosts.split(",") if h.strip()]
