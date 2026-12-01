@@ -8,7 +8,7 @@ Stage 2 语音精修器（Refiner）面临两项天然张力：一方面，它�
 
 ## 一、共享前置分块流水线
 
-在进入各厂商专属 API 序列化之前，所有 Stage 2 精修器统一通过 `build_refiner_request_blocks` 生成**静态到动态严格单调排布**的逻辑块序列 `(context_blocks, final_block)`（守护进程准备的单跳原生音频上下文 `attach_single_hop_context` 则复用同源的 `build_refiner_context_chunks`、置顶 `<vocabulary_hints>` 与 `format_workspace_git_block`，不调用 `build_refiner_request_blocks`，也不拼接 Stage 2 专属的 `<asr_draft_to_clean>` 与 `REFINER_TASK_REMINDER`）：
+在进入各厂商专属 API 序列化之前，所有 Stage 2 精修器统一通过 `build_refiner_request_blocks` 生成**静态到动态严格单调排布**的逻辑块序列 `(context_blocks, final_block)`（`AgyRefiner` 在 ACP 序列化阶段会额外施加单次 `175,000` UTF-8 字节硬护栏，见 §2.1 第 4 项；守护进程准备的单跳原生音频上下文 `attach_single_hop_context` 则复用同源的 `build_refiner_context_chunks`、置顶 `<vocabulary_hints>` 与 `format_workspace_git_block`，不调用 `build_refiner_request_blocks`，也不拼接 Stage 2 专属的 `<asr_draft_to_clean>` 与 `REFINER_TASK_REMINDER`）：
 
 ```text
 ┌──────────────────────────────────────────────────────────────────────────────┐
@@ -67,7 +67,7 @@ Stage 2 语音精修器（Refiner）面临两项天然张力：一方面，它�
 | **2. Google 原生 `:generateContent`** | `GeminiRefiner`（`gemini` 且 `base_url` 为空默认，或域名匹配 `googleapis.com` 且路径不含 `/openai`） | 顶层 `systemInstruction.parts[0].text` | 单轮 `contents[0]`（`role="user"`）的前置 `parts[0..k-1]` | 同属 `contents[0].parts[k]` 最末元素 | 无显式 `cachedContents` 生命周期负担，单轮扁平多 `parts` 直接命中服务端隐式前缀缓存 |
 | **3A. OpenRouter 多段 `cache_control`** | `OpenAICompatibleRefiner`（`openrouter` 下 `context_blocks` 非空的 `anthropic/*`，及 `history_blocks >= 2` 的 `google/*`） | `messages[0]`（`role="system"`） | `messages[1]`（`role="user"`）的 `content` 数组前置 `{"type":"text"}` 元素 | `messages[1].content` 数组最末元素 | 按模型族精确注入 `cache_control: {"type":"ephemeral"}` 断点 + 官方 `openrouter.ai` 顶层注入 `session_id` 粘性路由 |
 | **3B. Chat Completions 扁平单字符串** | `OpenAICompatibleRefiner`（`deepseek`、`dashscope`、`volcengine`、`groq`、`siliconflow`、`openai-compatible`、非官方/显式 Chat `openai`、自定义兼容路径 `gemini`，以及 `openrouter` 其余模型、无块 `anthropic/*` 与 `<50K` 单块 `google/*`） | `messages[0]`（`role="system"`） | 与 `final_block` 以 `"\n\n"` 拼成单条连续字符串放入 `messages[1].content` | 位于 `messages[1].content` 字符串最末尾 | 保留首次变化字节前的全部共同前缀供服务端隐式块缓存命中；官方 `openrouter.ai` 注入 `session_id`，官方 `api.openai.com` 注入 `prompt_cache_key` |
-| **4. AGY ACP 常驻增量续接** | `AgyRefiner`（显式配置 `refiner.provider = "agy"`） | 首轮置于 `session/prompt` 头部（`[avi-refiner]\n...`）；**续轮省略** | 冷轮发全量块；热轮经 `_compute_agy_context_delta` 仅发新增尾段 `<session_reference_log>` 块与新开块 | 每轮位于 `session/prompt` 最末尾 | 常驻单 `agy acp` worker（空闲 TTL `60m` + `session/list` 无副作用预热），按真实非 `general` `session_key` 复用服务端 `conversation_id` 多轮 KV 状态 |
+| **4. AGY ACP 常驻增量续接** | `AgyRefiner`（显式配置 `refiner.provider = "agy"`） | 首轮置于 `session/prompt` 头部（`[avi-refiner]\n...`）；**续轮省略** | 冷轮按 `175,000` UTF-8 字节上限保词表并从新往前裁剪（边界块截头保尾）；热轮经 `_compute_agy_context_delta` 仅发新增尾段 `<session_reference_log>` 块与新开块（增量超限时同轮转受限冷轮重建） | 每轮位于 `session/prompt` 最末尾 | 常驻单 `agy acp` worker（空闲 TTL `60m` + `session/list` 无副作用预热），按真实非 `general` `session_key` 复用服务端 `conversation_id` 多轮 KV 状态 |
 
 ### 2.1 各拓扑的关键设计细节与刻意例外
 
@@ -87,10 +87,12 @@ Stage 2 语音精修器（Refiner）面临两项天然张力：一方面，它�
   - 对 `google/*`：由于 OpenRouter 会将 `google/*` 的最后一个 `cache_control` 翻译为同步创建 Gemini `cachedContents` 的重操作，在每轮变化的单活跃块上打断点会引发每轮重建缓存与 `20s+` 延迟尖峰；因此仅当 `history_blocks >= 2`（至少存在一块真正封口不变的 `50K` 历史块或冻结 `prior`）时才在 `offset + history_blocks - 2` 打单个断点，`history_blocks <= 1` 时返回空元组走拓扑 3B 扁平字符串。
 - **官方端点白名单隔离**：仅对官方 `openrouter.ai` 注入 `session_id`、对显式走官方 `api.openai.com` 的 Chat Completions 注入 `prompt_cache_key`；对未知第三方 `openai-compatible` 自定义网关绝不附加非标顶层字段，避免触发严格 Schema 校验的 `400` 报错。
 
-#### 4. `AgyRefiner`：尾块纯追加差分续接与 `general` 硬隔离
-- **尾块增量计算（`_compute_agy_context_delta`）**：对比上次已提交的 `sent_blocks` 与本轮 `context_blocks`。要求除上次最末一块外的所有前置块逐字节相等；上次最末一块若为 `<session_reference_log>`，允许其正文在换行符 `\n` 边界向后纯追加新轮次（将该新增后缀单独包成一个新的 `<session_reference_log>` 增量块发送，再附上后续新开的块与 `final_block`）。这样同会话连续口述无需重传已进 ACP 历史的数十 KB 文本，`<5m` 间隔热轮缓存触发率达 `96%+`。
+#### 4. `AgyRefiner`：尾块纯追加差分续接、`175 KB` UTF-8 硬护栏与 `general` 硬隔离
+- **单次 `session/prompt` `175,000` UTF-8 字节硬护栏（方案 A）**：实测 `agy acp`（v1.5.21）会对单条包装后超过 **`192,000` UTF-8 字节**的 `session/prompt` 执行静默尾部截断（且仍返回正常 `stopReason: "end_turn"`），中文占 3 字节/字时 `200K` 字符长会话冷启动极易直接截掉末尾 `<asr_draft_to_clean>` 与 `<task_reminder>` 引发幻觉。`AgyRefiner` 对实际发往 ACP 的 `prompt_text.encode("utf-8")` 施加 **`_AGY_MAX_PROMPT_BYTES = 175,000`** 硬上限（留约 `17 KB` 首轮包装余量），并在 `_run_acp_session` 入口设显式纵深校验（不影响 `prompt_text=None` 的预热与 `probe_ping`）：
+  - **冷轮保留优先级（`_agy_fit_full_prompt`）**：必保 `[avi-refiner]\n + sys_prompt` 与 `final_block`；若必保基座自身超限，先通过 `build_final_refiner_block(clean_draft)` 剥离 `<workspace_git_status>` 壳重试，仍超限则抛出不可重试 `_AgyRpcError(..., source="payload_too_large")` 零重试降级回 `asr_draft`。其余预算优先整块保留 Block 0 `<vocabulary_hints>`（不做块内截断；若因极端超大草稿被迫省略原本存在的 Block 0，本轮仍正常精修但**不提交可续接 `conversation_id`**，确保下一句正常短口述冷启动拿回完整热词表）；剩余预算对历史块从最新往前精确计费（含 `"\n\n"` 分隔符），首个放不下的 `<session_reference_log>` / `<prior_session_reference>` 边界块经 `_agy_head_cut_reference_block` 按 UTF-8 安全**截头保尾**（扣除原起止壳与 `[… earlier part of this log omitted …]\n` 标记后正文预算 `< 2048 B` 则整块丢弃；对齐前半段 `"\n\n["` 发言边界再退回 `"\n"`，保持原外壳完整且不重跑转义），其前更旧的历史块全部丢弃。
+  - **逻辑水位与尾块增量计算（`_compute_agy_context_delta`）**：`_AgyThreadState.sent_blocks` 始终保存**原始未裁剪的逻辑 `tuple(context_blocks)`** 作为续聊水位（与服务端冷轮实际收到的裁剪子集解耦），`context_chars`/`context_chunks` 维持候选逻辑口径，`has_prior` 则按冷轮 `kept_prior` / 热轮继承精确回写 `RefinerResult.used_prior_session`（避免已整块裁掉的 `prior` 被误报）。正常追加时除上次最末一块外的前置逻辑块逐字节相等，最末 `<session_reference_log>` 块在换行符 `\n` 边界向后纯追加（将该新增后缀单独包成增量块发送，再附上后续新开块与 `final_block`），`<5m` 间隔热轮缓存触发率达 `96%+`；当 `200K` 滑窗真实淘汰最旧块时触发一次干净冷轮重建。
+  - **热轮超限转受限冷轮与零脏状态残留**：热轮先校验 `prefix + final_block`（超限时同样先剥离 `<workspace_git_status>`、仍超限直接 `payload_too_large` 降级）；若加上完整 `delta_blocks` 超限，**不向旧 `conversation_id` 发残缺增量**，直接在同一次 attempt 内转入统一受限冷轮新建会话（`turn_count = 1`）。实际发起 `session/resume` 或 `session/new` 前先清空内存中的 `conversation_id`、`sent_blocks` 与 `has_prior`；仅当 `_run_refiner_retry_loop` 正常返回（`not res.used_fallback`）、未取消、未超总预算且未省略原有词表时才回写状态。`session/resume` 报会话过期/不存在（`source == "conversation"`）或瞬态重试回退均走同一受限冷轮护栏；常规成功裁剪不写入 `RefinerResult.warning`（避免误触 `diagnose` 告警），仅记录 `logger.info`。
 - **`general` 模式与无会话窗口类级硬护栏**：`AgyRefiner.refine` 仅在 `norm_session_key and eff_mode != "general"` 同时成立时才分配和复用 `_AgyThreadState`。因为有状态 ACP 会话中留存着此前轮次的真实语音草稿与精修结果，任何没有精确会话标识的普通窗口或 `general` 通用输入都必须逐句独立新建会话，杜绝跨窗口语境串台。
-- **异常/取消零脏状态残留**：发起 `session/resume` 或 `session/new` 前先清空内存中的 `conversation_id`；仅当 `_run_refiner_retry_loop` 正常返回（`not res.used_fallback`）、未取消且未超总预算时才回写新 `conversation_id` 与 `sent_blocks`。若 `session/resume` 报会话过期/不存在（`source == "conversation"`），当场自动回退发送 `full_prompt` 重建新会话。
 
 ---
 

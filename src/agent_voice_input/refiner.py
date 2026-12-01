@@ -7,6 +7,7 @@ from dataclasses import dataclass, field, replace
 import hashlib
 import http.client
 import json
+import logging
 import os
 from pathlib import Path
 import queue
@@ -137,6 +138,8 @@ from .prompts import (
     strip_vocabulary_hints_echo,
 )
 from .session_ctx import SessionTracker
+
+logger = logging.getLogger(__name__)
 
 DEFAULT_REFINER_PROMPT = REFINER_SYSTEM_PROMPT
 
@@ -3226,13 +3229,151 @@ _AGY_NON_RETRYABLE_SOURCES: frozenset[str] = frozenset(
         "max_tokens",
         "max_turn_requests",
         "cancelled",
+        "payload_too_large",
     }
 )
+# Hard UTF-8 byte ceiling per single ACP ``session/prompt`` text payload.
+# ``agy acp`` silently truncates wrapped prompts past 192,000 UTF-8 bytes; 175,000 leaves
+# ~17 KB headroom for first-turn framing while preserving recent history and the tail draft.
+_AGY_MAX_PROMPT_BYTES = 175_000
+_AGY_HEAD_CUT_OMITTED_MARKER = "[… earlier part of this log omitted …]\n"
+_AGY_MIN_HEAD_CUT_BODY_BYTES = 2048
 _AGY_MAX_THREADS = 64
 _AGY_MAX_LOADED_SESSIONS = 64
 # 60 min idle TTL avoids frequent cold-boot stalls across work/thinking gaps; sleep/shutdown/errors still stop worker immediately.
 _AGY_IDLE_TTL_SEC: float = 3600.0
 _AGY_SESSION_REF_PREFIX = f'<session_reference_log read_only="true">\n{SESSION_REF_HEADER_BODY}'
+
+
+def _agy_head_cut_reference_block(block: str, max_bytes: int) -> str:
+    """Head-cut a wrapped session/prior reference block to fit within ``max_bytes`` UTF-8 bytes.
+
+    Only blocks with a recognized ``<session_reference_log>`` or ``<prior_session_reference>``
+    envelope are eligible. Returns ``""`` when the envelope is unrecognized or fewer than
+    ``_AGY_MIN_HEAD_CUT_BODY_BYTES`` remain for the body after envelope + omission marker.
+    """
+    if max_bytes <= 0:
+        return ""
+    prefix = ""
+    suffix = ""
+    for cand_pre, cand_suf in (
+        (_AGY_SESSION_REF_PREFIX, SESSION_REF_SUFFIX),
+        (PRIOR_SESSION_PREFIX, PRIOR_SESSION_SUFFIX),
+    ):
+        if (
+            block.startswith(cand_pre)
+            and block.endswith(cand_suf)
+            and len(block) >= len(cand_pre) + len(cand_suf)
+        ):
+            prefix, suffix = cand_pre, cand_suf
+            break
+    if not prefix:
+        return ""
+    body = block[len(prefix) : len(block) - len(suffix)]
+    if not body:
+        return ""
+    if len(block.encode("utf-8")) <= max_bytes:
+        return block
+    overhead_bytes = (
+        len(prefix.encode("utf-8"))
+        + len(_AGY_HEAD_CUT_OMITTED_MARKER.encode("utf-8"))
+        + len(suffix.encode("utf-8"))
+    )
+    body_budget = max_bytes - overhead_bytes
+    if body_budget < _AGY_MIN_HEAD_CUT_BODY_BYTES:
+        return ""
+    body_bytes = body.encode("utf-8")
+    cut_pos = len(body_bytes) - body_budget
+    tail_str = body_bytes[cut_pos:].decode("utf-8", errors="ignore")
+    already_turn_start = (
+        cut_pos >= 2
+        and body_bytes[cut_pos - 2 : cut_pos] == b"\n\n"
+        and tail_str.startswith("[")
+    )
+    if not already_turn_start:
+        half = len(tail_str) // 2
+        idx = tail_str.find("\n\n[", 0, half)
+        if idx != -1:
+            tail_str = tail_str[idx + 2 :]
+        elif not (cut_pos >= 1 and body_bytes[cut_pos - 1 : cut_pos] == b"\n"):
+            nl_idx = tail_str.find("\n", 0, half)
+            if nl_idx != -1:
+                tail_str = tail_str[nl_idx + 1 :]
+    if not tail_str.strip():
+        return ""
+    result = f"{prefix}{_AGY_HEAD_CUT_OMITTED_MARKER}{tail_str}{suffix}"
+    return result if len(result.encode("utf-8")) <= max_bytes else ""
+
+
+def _agy_fit_full_prompt(
+    sys_prompt: str,
+    context_blocks: Sequence[str],
+    final_block: str,
+    clean_draft: str,
+    max_bytes: int | None = None,
+) -> tuple[str, bool, bool, bool]:
+    """Assemble a cold-turn AGY prompt within ``max_bytes`` UTF-8 bytes.
+
+    Returns ``(prompt_text, kept_vocab, kept_prior, trimmed)`` where ``kept_vocab`` and
+    ``kept_prior`` indicate whether the emitted prompt includes a ``<vocabulary_hints>``
+    or ``<prior_session_reference>`` block. Raises non-retryable ``_AgyRpcError`` with
+    ``source="payload_too_large"`` if the required head + draft still exceeds ``max_bytes``.
+    """
+    limit = _AGY_MAX_PROMPT_BYTES if max_bytes is None else int(max_bytes)
+    head = f"{_AGY_PROMPT_PREFIX}{sys_prompt}"
+    eff_final = final_block
+    trimmed = False
+    base_bytes = len(f"{head}\n\n{eff_final}".encode("utf-8"))
+    if base_bytes > limit:
+        slim_final = build_final_refiner_block(clean_draft)
+        if slim_final != eff_final:
+            eff_final = slim_final
+            trimmed = True
+            base_bytes = len(f"{head}\n\n{eff_final}".encode("utf-8"))
+        if base_bytes > limit:
+            raise _AgyRpcError(
+                f"agy payload_too_large: required prompt exceeds {limit} UTF-8 bytes",
+                source="payload_too_large",
+            )
+
+    remaining = limit - base_bytes
+    vocab_blk: str | None = None
+    hist_blocks: Sequence[str] = context_blocks
+    if context_blocks and _is_vocab_hints_block(context_blocks[0]):
+        vocab_blk = context_blocks[0]
+        hist_blocks = context_blocks[1:]
+
+    kept_vocab = False
+    kept_prefix: list[str] = []
+    if vocab_blk is not None:
+        vocab_cost = len(vocab_blk.encode("utf-8")) + 2
+        if vocab_cost <= remaining:
+            kept_prefix.append(vocab_blk)
+            remaining -= vocab_cost
+            kept_vocab = True
+        else:
+            trimmed = True
+
+    kept_hist_rev: list[str] = []
+    for idx in range(len(hist_blocks) - 1, -1, -1):
+        blk = hist_blocks[idx]
+        cost = len(blk.encode("utf-8")) + 2
+        if cost <= remaining:
+            kept_hist_rev.append(blk)
+            remaining -= cost
+        else:
+            trimmed = True
+            cut_blk = _agy_head_cut_reference_block(blk, remaining - 2)
+            if cut_blk:
+                kept_hist_rev.append(cut_blk)
+                remaining -= len(cut_blk.encode("utf-8")) + 2
+            break
+    kept_hist_rev.reverse()
+
+    all_blocks = [*kept_prefix, *kept_hist_rev]
+    prompt_text = "\n\n".join((head, *all_blocks, eff_final))
+    kept_prior = any(b.startswith("<prior_session_reference") for b in kept_hist_rev)
+    return prompt_text, kept_vocab, kept_prior, trimmed
 
 
 def _agy_should_probe_session_list(init_res: Mapping[str, Any]) -> bool:
@@ -3313,6 +3454,7 @@ class _AgyThreadState:
     model: str = ""
     effort: str = ""
     prompt_hash: str = ""
+    has_prior: bool = False
     lock: threading.Lock = field(default_factory=threading.Lock)
 
 
@@ -3958,6 +4100,11 @@ class AgyRefiner(BaseRefiner):
             raise _AgyRpcError("agy request cancelled before spawn", source="cancelled")
         if eff_deadline - time.monotonic() <= 0:
             raise _AgyRpcError(f"agy did not finish within {timeout_s:.1f}s", source="hard_timeout")
+        if prompt_text is not None and len(prompt_text.encode("utf-8")) > _AGY_MAX_PROMPT_BYTES:
+            raise _AgyRpcError(
+                f"agy payload_too_large: prompt exceeds {_AGY_MAX_PROMPT_BYTES} UTF-8 bytes",
+                source="payload_too_large",
+            )
 
         worker: _AgyWorker | None = None
         abort_hook_id = 0
@@ -4585,7 +4732,7 @@ class AgyRefiner(BaseRefiner):
             tail_vocabulary=tail_vocabulary,
         )
         ctx_chunks, ctx_chars = _measure_session_context_blocks(context_blocks)
-        used_prior = any(b.startswith("<prior_session_reference") for b in context_blocks)
+        has_input_vocab = bool(context_blocks and _is_vocab_hints_block(context_blocks[0]))
 
         try:
             workdir = self._ensure_agent_workdir()
@@ -4601,7 +4748,7 @@ class AgyRefiner(BaseRefiner):
                 warn,
                 context_chars=ctx_chars,
                 context_chunks=ctx_chunks,
-                used_prior_session=used_prior,
+                used_prior_session=False,
             )
 
         sys_prompt = resolve_refiner_prompt(self.cfg, mode=eff_mode)
@@ -4641,7 +4788,7 @@ class AgyRefiner(BaseRefiner):
                     c_kind,
                     context_chars=ctx_chars,
                     context_chunks=ctx_chunks,
-                    used_prior_session=used_prior,
+                    used_prior_session=False,
                 )
             return _fallback_result(
                 clean_draft,
@@ -4653,7 +4800,7 @@ class AgyRefiner(BaseRefiner):
                 f"agy refiner timed out waiting for {label} (budget={tsec:.2f}s)",
                 context_chars=ctx_chars,
                 context_chunks=ctx_chunks,
-                used_prior_session=used_prior,
+                used_prior_session=False,
             )
 
         if thread_state is not None:
@@ -4665,7 +4812,8 @@ class AgyRefiner(BaseRefiner):
         worker_lock_acquired = False
         worker_busy_marked = False
         keep_worker = False
-        pending_thread_commit: list[tuple[str, int]] = []
+        pending_thread_commit: list[tuple[str, int, bool]] = []
+        effective_used_prior_box: list[bool] = [False]
         thought_stats_box: list[int] = [0, 0]
         try:
             if lock_err := _agy_acquire_lock_until(
@@ -4685,15 +4833,13 @@ class AgyRefiner(BaseRefiner):
                 req_timeout: float, _wall_dl: float | None, _is_first: bool
             ) -> tuple[str, _TokenUsageTuple, int]:
                 pending_thread_commit.clear()
+                effective_used_prior_box[0] = False
                 thought_stats_box[0] = 0
                 thought_stats_box[1] = 0
                 attempt_deadline = min(overall_deadline, self.clock_fn() + req_timeout)
-                full_prompt = (
-                    f"{_AGY_PROMPT_PREFIX}{sys_prompt}\n\n"
-                    + "\n\n".join((*context_blocks, final_block))
-                )
                 resume_cid = ""
                 prev_turns = 0
+                prev_has_prior = False
                 delta_blocks: list[str] = []
                 if thread_state is not None:
                     can_resume_meta = (
@@ -4710,11 +4856,20 @@ class AgyRefiner(BaseRefiner):
                         if ctx_ok:
                             resume_cid = thread_state.conversation_id
                             prev_turns = thread_state.turn_count
+                            prev_has_prior = thread_state.has_prior
                             delta_blocks = computed_delta
+
+                thread_cleared = False
+
+                def _clear_thread_before_acp() -> None:
+                    nonlocal thread_cleared
                     # Clear before running ACP so any timeout/cancel/EOF/RPC failure never leaves a dirty thread behind.
-                    thread_state.conversation_id = ""
-                    thread_state.turn_count = 0
-                    thread_state.sent_blocks = ()
+                    if thread_state is not None and not thread_cleared:
+                        thread_cleared = True
+                        thread_state.conversation_id = ""
+                        thread_state.turn_count = 0
+                        thread_state.sent_blocks = ()
+                        thread_state.has_prior = False
 
                 def _remaining_or_timeout() -> float:
                     rem = attempt_deadline - self.clock_fn()
@@ -4726,69 +4881,120 @@ class AgyRefiner(BaseRefiner):
 
                 wall_attempt_dl = attempt_deadline if self.clock_fn is time.monotonic else None
                 track_sess = thread_state is not None
-                try:
-                    if resume_cid:
-                        resume_prompt = f"{_AGY_PROMPT_PREFIX}" + "\n\n".join((*delta_blocks, final_block))
-                        try:
-                            out_txt, sid, res_mod, usage, init_ms = self._run_acp_session(
-                                agy_bin=agy_bin,
-                                workdir=workdir,
-                                timeout_sec=_remaining_or_timeout(),
-                                deadline=wall_attempt_dl,
-                                prompt_text=resume_prompt,
-                                requested_model=requested_model,
-                                requested_effort=requested_effort,
-                                effort_explicit=effort_explicit,
-                                conversation_id=resume_cid,
-                                is_cancelled=is_cancelled,
-                                cancel_token=cancel_token,
-                                track_loaded_session=track_sess,
-                                thought_stats_out=thought_stats_box,
-                            )
-                            resumed = True
-                        except _AgyRpcError as exc:
-                            if exc.source != "conversation":
-                                raise
-                            thought_stats_box[0] = 0
-                            thought_stats_box[1] = 0
-                            out_txt, sid, res_mod, usage, init_ms = self._run_acp_session(
-                                agy_bin=agy_bin,
-                                workdir=workdir,
-                                timeout_sec=_remaining_or_timeout(),
-                                deadline=wall_attempt_dl,
-                                prompt_text=full_prompt,
-                                requested_model=requested_model,
-                                requested_effort=requested_effort,
-                                effort_explicit=effort_explicit,
-                                conversation_id="",
-                                is_cancelled=is_cancelled,
-                                cancel_token=cancel_token,
-                                track_loaded_session=track_sess,
-                                thought_stats_out=thought_stats_box,
-                            )
-                            resumed = False
-                    else:
-                        out_txt, sid, res_mod, usage, init_ms = self._run_acp_session(
-                            agy_bin=agy_bin,
-                            workdir=workdir,
-                            timeout_sec=_remaining_or_timeout(),
-                            deadline=wall_attempt_dl,
-                            prompt_text=full_prompt,
-                            requested_model=requested_model,
-                            requested_effort=requested_effort,
-                            effort_explicit=effort_explicit,
-                            conversation_id="",
-                            is_cancelled=is_cancelled,
-                            cancel_token=cancel_token,
-                            track_loaded_session=track_sess,
-                            thought_stats_out=thought_stats_box,
+
+                def _run_cold_turn() -> tuple[str, str, str, _TokenUsageTuple, int, bool, bool]:
+                    full_prompt, kept_vocab, kept_prior, trimmed = _agy_fit_full_prompt(
+                        sys_prompt,
+                        context_blocks,
+                        final_block,
+                        clean_draft,
+                        max_bytes=_AGY_MAX_PROMPT_BYTES,
+                    )
+                    if trimmed:
+                        logger.info(
+                            "agy cold prompt trimmed to %d UTF-8 bytes (kept_vocab=%s, kept_prior=%s)",
+                            len(full_prompt.encode("utf-8")),
+                            kept_vocab,
+                            kept_prior,
                         )
+                    can_commit = (not has_input_vocab) or kept_vocab
+                    _clear_thread_before_acp()
+                    out_t, new_sid, new_mod, new_usage, new_init_ms = self._run_acp_session(
+                        agy_bin=agy_bin,
+                        workdir=workdir,
+                        timeout_sec=_remaining_or_timeout(),
+                        deadline=wall_attempt_dl,
+                        prompt_text=full_prompt,
+                        requested_model=requested_model,
+                        requested_effort=requested_effort,
+                        effort_explicit=effort_explicit,
+                        conversation_id="",
+                        is_cancelled=is_cancelled,
+                        cancel_token=cancel_token,
+                        track_loaded_session=track_sess and can_commit,
+                        thought_stats_out=thought_stats_box,
+                    )
+                    return out_t, new_sid, new_mod, new_usage, new_init_ms, kept_prior, can_commit
+
+                try:
+                    run_cold = not resume_cid
+                    resumed = False
+                    turn_has_prior = False
+                    can_commit_sid = True
+                    if resume_cid:
+                        eff_hot_final = final_block
+                        hot_min = f"{_AGY_PROMPT_PREFIX}{eff_hot_final}"
+                        if len(hot_min.encode("utf-8")) > _AGY_MAX_PROMPT_BYTES:
+                            slim_final = build_final_refiner_block(clean_draft)
+                            if slim_final != eff_hot_final:
+                                eff_hot_final = slim_final
+                                hot_min = f"{_AGY_PROMPT_PREFIX}{eff_hot_final}"
+                            if len(hot_min.encode("utf-8")) > _AGY_MAX_PROMPT_BYTES:
+                                raise _AgyRpcError(
+                                    f"agy payload_too_large: required prompt exceeds {_AGY_MAX_PROMPT_BYTES} UTF-8 bytes",
+                                    source="payload_too_large",
+                                )
+                        resume_prompt = f"{_AGY_PROMPT_PREFIX}" + "\n\n".join(
+                            (*delta_blocks, eff_hot_final)
+                        )
+                        resume_bytes = len(resume_prompt.encode("utf-8"))
+                        if resume_bytes > _AGY_MAX_PROMPT_BYTES:
+                            logger.info(
+                                "agy hot delta prompt (%d bytes) exceeds %d-byte limit; rebuilding cold session",
+                                resume_bytes,
+                                _AGY_MAX_PROMPT_BYTES,
+                            )
+                            run_cold = True
+                        else:
+                            _clear_thread_before_acp()
+                            try:
+                                out_txt, sid, res_mod, usage, init_ms = self._run_acp_session(
+                                    agy_bin=agy_bin,
+                                    workdir=workdir,
+                                    timeout_sec=_remaining_or_timeout(),
+                                    deadline=wall_attempt_dl,
+                                    prompt_text=resume_prompt,
+                                    requested_model=requested_model,
+                                    requested_effort=requested_effort,
+                                    effort_explicit=effort_explicit,
+                                    conversation_id=resume_cid,
+                                    is_cancelled=is_cancelled,
+                                    cancel_token=cancel_token,
+                                    track_loaded_session=track_sess,
+                                    thought_stats_out=thought_stats_box,
+                                )
+                                resumed = True
+                                turn_has_prior = prev_has_prior or any(
+                                    b.startswith("<prior_session_reference") for b in delta_blocks
+                                )
+                                can_commit_sid = True
+                            except _AgyRpcError as exc:
+                                if exc.source != "conversation":
+                                    raise
+                                thought_stats_box[0] = 0
+                                thought_stats_box[1] = 0
+                                run_cold = True
+
+                    if run_cold:
+                        (
+                            out_txt,
+                            sid,
+                            res_mod,
+                            usage,
+                            init_ms,
+                            turn_has_prior,
+                            can_commit_sid,
+                        ) = _run_cold_turn()
                         resumed = False
                 except _AgyRpcError as exc:
                     rkind = "never" if exc.source in _AGY_NON_RETRYABLE_SOURCES else "transient"
                     raise _RefinerAttemptError(str(exc), retry_kind=rkind, error_code=exc.source) from None
 
-                pending_thread_commit.append((sid, (prev_turns + 1) if resumed else 1))
+                effective_used_prior_box[0] = turn_has_prior
+                if can_commit_sid:
+                    pending_thread_commit.append(
+                        (sid, (prev_turns + 1) if resumed else 1, turn_has_prior)
+                    )
                 if res_mod:
                     resolved_model_box[0] = res_mod
                 return out_txt, usage, init_ms
@@ -4811,11 +5017,13 @@ class AgyRefiner(BaseRefiner):
                 attempt_fn=_attempt,
                 context_chars=ctx_chars,
                 context_chunks=ctx_chunks,
-                used_prior_session=used_prior,
+                used_prior_session=False,
                 cancel_token=cancel_token,
                 thought_stats_fn=lambda: (thought_stats_box[0], thought_stats_box[1]),
                 has_vocabulary_hints=bool(vocabulary_hints.strip()),
             )
+            if not res.used_fallback:
+                res = replace(res, used_prior_session=effective_used_prior_box[0])
             succeeded = (
                 not res.used_fallback
                 and not self._closed
@@ -4825,13 +5033,14 @@ class AgyRefiner(BaseRefiner):
             if succeeded:
                 keep_worker = self._idle_ttl_sec > 0
                 if thread_state is not None and pending_thread_commit:
-                    committed_sid, committed_turns = pending_thread_commit[-1]
+                    committed_sid, committed_turns, committed_has_prior = pending_thread_commit[-1]
                     thread_state.conversation_id = committed_sid
                     thread_state.turn_count = committed_turns
                     thread_state.sent_blocks = tuple(context_blocks)
                     thread_state.model = requested_model
                     thread_state.effort = effort_key
                     thread_state.prompt_hash = prompt_hash
+                    thread_state.has_prior = committed_has_prior
             return res
         finally:
             try:

@@ -42,17 +42,25 @@ from agent_voice_input.diagnose import (  # noqa: E402
 from agent_voice_input.http_transport import CancelToken  # noqa: E402
 from agent_voice_input.llm_common import AsrResult  # noqa: E402
 from agent_voice_input.refiner import (  # noqa: E402
+    _AGY_HEAD_CUT_OMITTED_MARKER,
     _AGY_IDLE_TTL_SEC,
+    _AGY_MAX_PROMPT_BYTES,
+    _AGY_MIN_HEAD_CUT_BODY_BYTES,
+    _AGY_PROMPT_PREFIX,
+    _AGY_SESSION_REF_PREFIX,
     AgyRefiner,
     NoopRefiner,
     _AgyRpcError,
     _agy_child_env,
     _agy_convert_usage,
+    _agy_fit_full_prompt,
     _agy_group_alive,
+    _agy_head_cut_reference_block,
     _agy_match_effort,
     _agy_match_model,
     _agy_select_reject_option_id,
     _compute_agy_context_delta,
+    build_final_refiner_block,
     create_refiner,
     format_prior_session_reference_chunk,
     format_session_reference_chunk,
@@ -2234,6 +2242,547 @@ class TestAgyRefinerProtocolAndSafety(unittest.TestCase):
             self.assertIn("第二条追加日志", _prompt_text(prompt_calls[1]))
             self.assertIn("Zephyrus", _prompt_text(prompt_calls[2]))
             self.assertIn("Zephyrus", _prompt_text(prompt_calls[3]))
+
+    def test_prompt_budget_exact_equivalence_and_head_cut_boundaries(self) -> None:
+        from agent_voice_input.hotwords import format_stage2_vocabulary_hints
+
+        self.assertEqual(_AGY_MAX_PROMPT_BYTES, 175_000)
+        self.assertEqual(_AGY_MIN_HEAD_CUT_BODY_BYTES, 2048)
+
+        # 1. Below & exact boundary: byte-for-byte identical to legacy prompt assembly
+        sys_p = "SYSTEM_PROMPT_BODY"
+        vocab = format_stage2_vocabulary_hints(["Ghostty", "KestrelDB"])
+        prior = format_prior_session_reference_chunk("[Speaker]\n上个会话历史\n\n[CLI Agent]\n上个回复")
+        b1 = format_session_reference_chunk("[Speaker]\n第一轮中文测试\n\n[CLI Agent]\n第一轮回复")
+        final = build_final_refiner_block("测试草稿", git_context="branch: main")
+        legacy = f"{_AGY_PROMPT_PREFIX}{sys_p}\n\n" + "\n\n".join((vocab, prior, b1, final))
+        exact_bytes = len(legacy.encode("utf-8"))
+
+        fitted_eq, kv_eq, kp_eq, trimmed_eq = _agy_fit_full_prompt(
+            sys_p, (vocab, prior, b1), final, "测试草稿", max_bytes=exact_bytes
+        )
+        self.assertEqual(fitted_eq, legacy)
+        self.assertTrue(kv_eq)
+        self.assertTrue(kp_eq)
+        self.assertFalse(trimmed_eq)
+
+        # 1 byte tighter triggers trimming while staying strictly <= limit
+        fitted_minus1, kv_m1, kp_m1, trimmed_m1 = _agy_fit_full_prompt(
+            sys_p, (vocab, prior, b1), final, "测试草稿", max_bytes=exact_bytes - 1
+        )
+        self.assertTrue(trimmed_m1)
+        self.assertTrue(kv_m1)
+        self.assertFalse(kp_m1)  # oldest block (prior) dropped first
+        self.assertLessEqual(len(fitted_minus1.encode("utf-8")), exact_bytes - 1)
+        self.assertIn(vocab, fitted_minus1)
+        self.assertIn(b1, fitted_minus1)
+        self.assertTrue(fitted_minus1.endswith(final))
+
+        # 2. _agy_head_cut_reference_block: <= 0, body_budget == 0 (no Python [-0:] bug!), < 2048, == 2048, unrecognized shell
+        long_cjk = format_session_reference_chunk(
+            "[Speaker]\n" + ("中文字节边界测试" * 400) + "\n\n[CLI Agent]\n末尾哨兵_CJK_TAIL_99"
+        )
+        overhead = (
+            len(_AGY_SESSION_REF_PREFIX.encode("utf-8"))
+            + len(_AGY_HEAD_CUT_OMITTED_MARKER.encode("utf-8"))
+            + len(_remote_probe.SESSION_REF_SUFFIX.encode("utf-8"))
+        )
+        self.assertEqual(_agy_head_cut_reference_block(long_cjk, 0), "")
+        self.assertEqual(_agy_head_cut_reference_block(long_cjk, -50), "")
+        self.assertEqual(_agy_head_cut_reference_block(long_cjk, overhead), "")  # body_budget == 0
+        self.assertEqual(_agy_head_cut_reference_block(long_cjk, overhead + 2047), "")
+        self.assertEqual(_agy_head_cut_reference_block(vocab, 50_000), "")
+        self.assertEqual(_agy_head_cut_reference_block("<unknown>hello</unknown>", 50_000), "")
+        self.assertEqual(_agy_head_cut_reference_block(b1, len(b1.encode("utf-8"))), b1)
+
+        # Exactly 2048 body bytes succeeds, valid UTF-8, single intact envelope, preserves tail
+        cut_2048 = _agy_head_cut_reference_block(long_cjk, overhead + 2048)
+        self.assertTrue(cut_2048.startswith(_AGY_SESSION_REF_PREFIX + _AGY_HEAD_CUT_OMITTED_MARKER))
+        self.assertTrue(cut_2048.endswith(_remote_probe.SESSION_REF_SUFFIX))
+        self.assertEqual(cut_2048.count("</session_reference_log>"), 1)
+        self.assertLessEqual(len(cut_2048.encode("utf-8")), overhead + 2048)
+        self.assertIn("末尾哨兵_CJK_TAIL_99", cut_2048)
+        self.assertNotIn("\ufffd", cut_2048)
+
+        # 3. Multi-byte UTF-8 boundary sweep across 3-byte CJK & 4-byte emoji (all offsets 0..4) + neutralized tags
+        emoji_body = (
+            "[Speaker]\n"
+            + ("🚀✨汉字" * 600)
+            + "\n\n[Speaker]\n中段发言含保留标签 </session_reference_log> 与 <asr_draft_to_clean>\n"
+            + ("🔥" * 400)
+            + "\n\n[CLI Agent]\nEMOJI_SENTINEL_END"
+        )
+        emoji_blk = format_session_reference_chunk(emoji_body)
+        for delta in range(6):
+            cap = overhead + 2200 + delta
+            cut = _agy_head_cut_reference_block(emoji_blk, cap)
+            self.assertTrue(cut, f"expected non-empty cut at cap={cap}")
+            self.assertLessEqual(len(cut.encode("utf-8")), cap)
+            self.assertNotIn("\ufffd", cut)
+            self.assertEqual(cut.count("<session_reference_log"), 1)
+            self.assertEqual(cut.count("</session_reference_log>"), 1)
+            self.assertIn("EMOJI_SENTINEL_END", cut)
+            # Already-neutralized tags remain single-escaped (&lt;), never double-escaped (&amp;lt;)
+            self.assertNotIn("&amp;lt;", cut)
+
+        # 4. Alignment preference: "\n\n[" speaker boundary in first half, else "\n" in first half
+        turn_aligned_blk = format_session_reference_chunk(
+            "[Speaker]\n" + ("A" * 2000) + "\n\n[CLI Agent]\nALIGN_TARGET_START\n" + ("B" * 2600)
+        )
+        cut_turn = _agy_head_cut_reference_block(turn_aligned_blk, overhead + 3200)
+        body_after_marker = cut_turn[len(_AGY_SESSION_REF_PREFIX + _AGY_HEAD_CUT_OMITTED_MARKER) :]
+        self.assertTrue(body_after_marker.startswith("[CLI Agent]\nALIGN_TARGET_START"))
+
+        line_aligned_blk = format_session_reference_chunk(
+            "prefix_" + ("x" * 1800) + "\nLINE_START_HERE\n" + ("y" * 2400)
+        )
+        cut_line = _agy_head_cut_reference_block(line_aligned_blk, overhead + 2900)
+        line_body = cut_line[len(_AGY_SESSION_REF_PREFIX + _AGY_HEAD_CUT_OMITTED_MARKER) :]
+        self.assertTrue(line_body.startswith("LINE_START_HERE\n"))
+
+        # 5. Prior session reference envelope is also eligible for head-cut
+        big_prior = format_prior_session_reference_chunk(
+            "[Speaker]\n" + ("旧会话内容" * 1000) + "\n\n[CLI Agent]\nPRIOR_TAIL_OK"
+        )
+        prior_overhead = (
+            len(_remote_probe.PRIOR_SESSION_PREFIX.encode("utf-8"))
+            + len(_AGY_HEAD_CUT_OMITTED_MARKER.encode("utf-8"))
+            + len(_remote_probe.PRIOR_SESSION_SUFFIX.encode("utf-8"))
+        )
+        cut_prior = _agy_head_cut_reference_block(big_prior, prior_overhead + 2400)
+        self.assertTrue(
+            cut_prior.startswith(_remote_probe.PRIOR_SESSION_PREFIX + _AGY_HEAD_CUT_OMITTED_MARKER)
+        )
+        self.assertTrue(cut_prior.endswith(_remote_probe.PRIOR_SESSION_SUFFIX))
+        self.assertIn("PRIOR_TAIL_OK", cut_prior)
+
+    def test_prompt_budget_priority_vocab_prior_and_oversized_draft(self) -> None:
+        from agent_voice_input.hotwords import format_stage2_vocabulary_hints
+
+        # 1. Priority order: [vocab, prior, B1, B2, B3] -> keep vocab + B3 + head-cut B2, drop B1 & prior
+        sys_p = "SYS"
+        vocab = format_stage2_vocabulary_hints(["Ghostty", "Antigravity"])
+        prior = format_prior_session_reference_chunk("[Speaker]\n" + ("旧会话" * 2000))
+        b1 = format_session_reference_chunk("[Speaker]\nB1_OLD_" + ("甲" * 2000))
+        b2 = format_session_reference_chunk(
+            "[Speaker]\nB2_HEAD_" + ("乙" * 2000) + "\n\n[CLI Agent]\nB2_TAIL_KEPT"
+        )
+        b3 = format_session_reference_chunk("[Speaker]\nB3_NEWEST_KEEP")
+        final = build_final_refiner_block("简短草稿")
+
+        base_plus_vocab_b3 = len(
+            f"{_AGY_PROMPT_PREFIX}{sys_p}\n\n{vocab}\n\n{b3}\n\n{final}".encode("utf-8")
+        )
+        budget = base_plus_vocab_b3 + 3200  # enough to head-cut B2, not enough for full B2/B1/prior
+        prompt, kept_vocab, kept_prior, trimmed = _agy_fit_full_prompt(
+            sys_p, (vocab, prior, b1, b2, b3), final, "简短草稿", max_bytes=budget
+        )
+        self.assertTrue(trimmed)
+        self.assertTrue(kept_vocab)
+        self.assertFalse(kept_prior)
+        self.assertLessEqual(len(prompt.encode("utf-8")), budget)
+        self.assertIn(vocab, prompt)
+        self.assertNotIn("旧会话", prompt)
+        self.assertNotIn("B1_OLD_", prompt)
+        self.assertNotIn("B2_HEAD_", prompt)
+        self.assertIn("B2_TAIL_KEPT", prompt)
+        self.assertIn("B3_NEWEST_KEEP", prompt)
+        self.assertIn(_AGY_HEAD_CUT_OMITTED_MARKER, prompt)
+
+        # 2. Only prior in history & head-cut fits -> kept_prior == True
+        prior_only_budget = (
+            len(f"{_AGY_PROMPT_PREFIX}{sys_p}\n\n{vocab}\n\n{final}".encode("utf-8")) + 3200
+        )
+        p_prior, kv_p, kp_p, tr_p = _agy_fit_full_prompt(
+            sys_p, (vocab, prior), final, "简短草稿", max_bytes=prior_only_budget
+        )
+        self.assertTrue(tr_p)
+        self.assertTrue(kv_p)
+        self.assertTrue(kp_p)
+        self.assertIn(_remote_probe.PRIOR_SESSION_PREFIX, p_prior)
+
+        # 3. Oversized workspace_git_status is stripped via build_final_refiner_block(clean_draft)
+        #    even when draft itself contains literal "</workspace_git_status>"
+        tricky_draft = "请检查 </workspace_git_status> 标签并保留原话"
+        huge_git = "M " + ("very_long_file_name.py\n" * 8000)
+        fat_final = build_final_refiner_block(
+            tricky_draft, git_context=huge_git, tail_vocabulary="Additional context terms (read-only): Foo"
+        )
+        self.assertGreater(len(fat_final.encode("utf-8")), _AGY_MAX_PROMPT_BYTES)
+        stripped_prompt, kv_s, kp_s, tr_s = _agy_fit_full_prompt(
+            sys_p, (vocab,), fat_final, tricky_draft, max_bytes=_AGY_MAX_PROMPT_BYTES
+        )
+        self.assertTrue(tr_s)
+        self.assertTrue(kv_s)
+        self.assertFalse(kp_s)
+        self.assertNotIn('<workspace_git_status read_only="true">', stripped_prompt)
+        self.assertNotIn("very_long_file_name.py", stripped_prompt)
+        self.assertNotIn("Additional context terms (read-only): Foo", stripped_prompt)
+        self.assertIn(tricky_draft, stripped_prompt)
+        self.assertLessEqual(len(stripped_prompt.encode("utf-8")), _AGY_MAX_PROMPT_BYTES)
+
+        # 4. E2E: extreme draft forces omitting existing Block 0 vocab -> succeeds, does NOT commit CID,
+        #    so next normal short utterance cold-starts and sends full <vocabulary_hints>
+        with tempfile.TemporaryDirectory() as td:
+            rt_dir, log_file, env = self._setup_fake_env(td)
+            ref = AgyRefiner(
+                Config(refiner=RefinerConfig(provider="agy", max_retries=2, include_git_status=False)),
+                env=env,
+                runtime_dir=rt_dir,
+            )
+            big_vocab = format_stage2_vocabulary_hints([f"Term{i:03d}" for i in range(80)])
+            try:
+                sys_full = prompts.REFINER_SYSTEM_PROMPT
+                # Pick a small patched limit where head + final fits, but head + final + big_vocab overflows
+                base_small = len(
+                    f"{_AGY_PROMPT_PREFIX}{sys_full}\n\n{build_final_refiner_block('极长草稿测试')}".encode("utf-8")
+                )
+                tight_limit = base_small + 600  # enough for CODEX_NO_TOOLS_NOTE (~150B), smaller than big_vocab
+                with patch("agent_voice_input.refiner._AGY_MAX_PROMPT_BYTES", tight_limit):
+                    r_omit = ref.refine(
+                        "极长草稿测试",
+                        session_key="sess-omit-vocab",
+                        vocabulary_hints=big_vocab,
+                        fallback_context="some history",
+                    )
+                self.assertEqual(r_omit.used_fallback, "")
+                self.assertEqual(r_omit.warning, "")
+                # CID MUST NOT be committed when existing vocab was omitted
+                st_omit = ref._threads[("sess-omit-vocab", "agent")]
+                self.assertEqual(st_omit.conversation_id, "")
+                self.assertEqual(st_omit.sent_blocks, ())
+
+                # Next normal short utterance under full 175KB budget cold-starts with full vocab
+                r_next = ref.refine(
+                    "恢复正常短句",
+                    session_key="sess-omit-vocab",
+                    vocabulary_hints=big_vocab,
+                    fallback_context="some history",
+                )
+                self.assertEqual(r_next.used_fallback, "")
+                self.assertTrue(ref._threads[("sess-omit-vocab", "agent")].conversation_id)
+            finally:
+                ref.close()
+
+            rpcs = [e for e in _read_jsonl(log_file) if e["event"] == "rpc"]
+            prompts_sent = [e["params"]["prompt"][0]["text"] for e in rpcs if e["method"] == "session/prompt"]
+            new_calls = [e for e in rpcs if e["method"] == "session/new"]
+            self.assertEqual(len(new_calls), 2)
+            self.assertNotIn('<vocabulary_hints read_only="true">', prompts_sent[0])
+            self.assertNotIn("Term000", prompts_sent[0])
+            self.assertIn('<vocabulary_hints read_only="true">', prompts_sent[1])
+            self.assertIn("Term000", prompts_sent[1])
+
+        # 5. E2E: draft itself exceeds 175KB even after stripping workspace -> payload_too_large,
+        #    0 retries, 0 ACP spawns/prompts, fallback to asr_draft, pre-existing thread_state preserved
+        with tempfile.TemporaryDirectory() as td:
+            rt_dir, log_file, env = self._setup_fake_env(td)
+            ref = AgyRefiner(
+                Config(refiner=RefinerConfig(provider="agy", max_retries=2, include_git_status=False)),
+                env=env,
+                runtime_dir=rt_dir,
+            )
+            try:
+                # Seed an existing valid thread_state first
+                r_seed = ref.refine("正常第一句", session_key="sess-huge-draft", fallback_context="seed ctx")
+                self.assertEqual(r_seed.used_fallback, "")
+                seed_cid = ref._threads[("sess-huge-draft", "agent")].conversation_id
+                self.assertTrue(seed_cid)
+                prompts_before = len(
+                    [e for e in _read_jsonl(log_file) if e["event"] == "rpc" and e["method"] == "session/prompt"]
+                )
+
+                huge_draft = "超长草稿" * 16_000  # 192,000 UTF-8 bytes > 175,000
+                r_huge = ref.refine(
+                    huge_draft,
+                    session_key="sess-huge-draft",
+                    fallback_context="seed ctx",
+                )
+                self.assertEqual(r_huge.used_fallback, "asr_draft")
+                self.assertEqual(r_huge.retries, 0)
+                self.assertFalse(r_huge.used_prior_session)
+                self.assertIn("payload_too_large", r_huge.warning)
+                self.assertEqual(r_huge.text, huge_draft)
+                # Pre-existing thread_state untouched because ACP was never called
+                self.assertEqual(ref._threads[("sess-huge-draft", "agent")].conversation_id, seed_cid)
+                prompts_after = len(
+                    [e for e in _read_jsonl(log_file) if e["event"] == "rpc" and e["method"] == "session/prompt"]
+                )
+                self.assertEqual(prompts_after, prompts_before)
+            finally:
+                ref.close()
+
+    def test_prompt_budget_e2e_watermark_hot_overflow_fallback_retry_and_entry_guard(self) -> None:
+        from agent_voice_input.hotwords import format_stage2_vocabulary_hints
+
+        class _MultiChunkTracker:
+            has_bound_session = True
+
+            def __init__(self, prior: str = "", chunks: list[str] | None = None) -> None:
+                self.prior = prior
+                self.chunks = list(chunks or [])
+
+            def get_refiner_context_with_prior(
+                self, session_key: str, **_kw: object
+            ) -> tuple[str, list[str], str]:
+                del session_key
+                return self.prior, list(self.chunks), ""
+
+            def get_state(self, session_key: str) -> object:
+                del session_key
+                return object()
+
+        vocab = format_stage2_vocabulary_hints(["KestrelDB", "Ghostty"])
+
+        # 1. Real 175KB+ 4-turn flow: cold trim (prior dropped -> used_prior_session=False) ->
+        #    hot resume on logical watermark (no rebuild, warning=="") -> rolling eviction clean rebuild -> hot resume again
+        with tempfile.TemporaryDirectory() as td:
+            rt_dir, log_file, env = self._setup_fake_env(td)
+            ref = AgyRefiner(
+                Config(refiner=RefinerConfig(provider="agy", include_git_status=False)),
+                env=env,
+                runtime_dir=rt_dir,
+            )
+            # Each CJK chunk ~96 KB UTF-8; prior ~30 KB -> total ~320 KB > 175 KB
+            prior_txt = "[Speaker]\nPRIOR_MARKER_" + ("旧" * 10_000)
+            c1 = "[Speaker]\nCHUNK1_OLD_" + ("一" * 32_000)
+            c2 = "[Speaker]\nCHUNK2_MID_" + ("二" * 32_000) + "\n\n[CLI Agent]\nCHUNK2_TAIL_SENTINEL"
+            c3 = "[Speaker]\nCHUNK3_NEW_" + ("三" * 24_000) + "\n\n[CLI Agent]\nCHUNK3_END"
+            tracker = _MultiChunkTracker(prior=prior_txt, chunks=[c1, c2, c3])
+            try:
+                # Turn 1: cold start trims >320KB down to <=175KB, drops prior & c1, head-cuts c2, keeps vocab & c3
+                r1 = ref.refine(
+                    "第一句哨兵",
+                    session_key="sess-real-175k",
+                    tracker=tracker,  # type: ignore[arg-type]
+                    vocabulary_hints=vocab,
+                )
+                self.assertEqual(r1.used_fallback, "")
+                self.assertEqual(r1.warning, "")
+                self.assertFalse(r1.used_prior_session)
+                st = ref._threads[("sess-real-175k", "agent")]
+                cid1 = st.conversation_id
+                self.assertTrue(cid1)
+                self.assertEqual(st.turn_count, 1)
+                self.assertFalse(st.has_prior)
+                # Logical watermark MUST store all 5 original untrimmed blocks: [vocab, prior, c1, c2, c3]
+                self.assertEqual(len(st.sent_blocks), 5)
+
+                # Turn 2: append to c3 + open c4 -> MUST hot-resume cid1 without rebuild!
+                c3_ext = c3 + "\n\n[Speaker]\nTURN2_APPEND_DELTA"
+                c4 = "[Speaker]\nCHUNK4_BRAND_NEW"
+                tracker.chunks = [c1, c2, c3_ext, c4]
+                r2 = ref.refine(
+                    "第二句热续聊",
+                    session_key="sess-real-175k",
+                    tracker=tracker,  # type: ignore[arg-type]
+                    vocabulary_hints=vocab,
+                )
+                self.assertEqual(r2.used_fallback, "")
+                self.assertEqual(r2.warning, "")
+                self.assertFalse(r2.used_prior_session)
+                self.assertEqual(st.conversation_id, cid1)
+                self.assertEqual(st.turn_count, 2)
+
+                # Turn 3: rolling window evicts prior & c1 -> clean single cold rebuild
+                tracker.prior = ""
+                tracker.chunks = [c2, c3_ext, c4]
+                r3 = ref.refine(
+                    "第三句滑窗淘汰",
+                    session_key="sess-real-175k",
+                    tracker=tracker,  # type: ignore[arg-type]
+                    vocabulary_hints=vocab,
+                )
+                self.assertEqual(r3.used_fallback, "")
+                cid2 = st.conversation_id
+                self.assertNotEqual(cid2, cid1)
+                self.assertEqual(st.turn_count, 1)
+
+                # Turn 4: c4 appends -> resumes cid2 immediately
+                tracker.chunks = [c2, c3_ext, c4 + "\n\n[CLI Agent]\nTURN4_APPEND"]
+                r4 = ref.refine(
+                    "第四句恢复续聊",
+                    session_key="sess-real-175k",
+                    tracker=tracker,  # type: ignore[arg-type]
+                    vocabulary_hints=vocab,
+                )
+                self.assertEqual(r4.used_fallback, "")
+                self.assertEqual(st.conversation_id, cid2)
+                self.assertEqual(st.turn_count, 2)
+            finally:
+                ref.close()
+
+            rpcs = [e for e in _read_jsonl(log_file) if e["event"] == "rpc"]
+            prompts_sent = [e["params"]["prompt"][0]["text"] for e in rpcs if e["method"] == "session/prompt"]
+            new_calls = [e for e in rpcs if e["method"] == "session/new"]
+            self.assertEqual(len(new_calls), 2)  # Turn 1 and Turn 3 only
+            self.assertEqual(len(prompts_sent), 4)
+            for p_txt in prompts_sent:
+                self.assertLessEqual(len(p_txt.encode("utf-8")), _AGY_MAX_PROMPT_BYTES)
+            self.assertIn("KestrelDB", prompts_sent[0])
+            self.assertIn("CHUNK3_END", prompts_sent[0])
+            self.assertIn("CHUNK2_TAIL_SENTINEL", prompts_sent[0])
+            self.assertNotIn("PRIOR_MARKER_", prompts_sent[0])
+            self.assertNotIn("CHUNK1_OLD_", prompts_sent[0])
+            self.assertIn("TURN2_APPEND_DELTA", prompts_sent[1])
+            self.assertIn("CHUNK4_BRAND_NEW", prompts_sent[1])
+            self.assertNotIn("CHUNK1_OLD_", prompts_sent[1])
+            self.assertNotIn("CHUNK3_NEW_", prompts_sent[1])
+
+        # 2. Hot-turn delta overflow (>175KB) -> never sends partial delta to old CID;
+        #    rebuilds cold session in-place (retries==0, turn_count==1) & updates has_prior accurately
+        with tempfile.TemporaryDirectory() as td:
+            rt_dir, log_file, env = self._setup_fake_env(td)
+            ref = AgyRefiner(
+                Config(refiner=RefinerConfig(provider="agy", include_git_status=False)),
+                env=env,
+                runtime_dir=rt_dir,
+            )
+            tracker = _MultiChunkTracker(
+                prior="[Speaker]\nSMALL_PRIOR_KEPT",
+                chunks=["[Speaker]\n短初始块"],
+            )
+            try:
+                # Turn 1: prior fits -> used_prior_session=True
+                r1 = ref.refine(
+                    "初始句",
+                    session_key="sess-hot-overflow",
+                    tracker=tracker,  # type: ignore[arg-type]
+                )
+                self.assertEqual(r1.used_fallback, "")
+                self.assertTrue(r1.used_prior_session)
+                st = ref._threads[("sess-hot-overflow", "agent")]
+                cid1 = st.conversation_id
+                self.assertTrue(st.has_prior)
+
+                # Turn 2: small normal append -> hot resume inherits used_prior_session=True
+                tracker.chunks = ["[Speaker]\n短初始块\n\n[CLI Agent]\n短回复"]
+                r2 = ref.refine(
+                    "热续聊继承prior",
+                    session_key="sess-hot-overflow",
+                    tracker=tracker,  # type: ignore[arg-type]
+                )
+                self.assertEqual(r2.used_fallback, "")
+                self.assertTrue(r2.used_prior_session)
+                self.assertEqual(st.conversation_id, cid1)
+                self.assertEqual(st.turn_count, 2)
+
+                # Turn 3: huge >190KB delta appended -> triggers cold rebuild in same attempt (retries==0),
+                # prior is evicted by budget so used_prior_session becomes False
+                huge_new_chunk = "[Speaker]\n" + ("巨量增量日志" * 12_000) + "\n\n[CLI Agent]\nHUGE_DELTA_TAIL"
+                tracker.chunks.append(huge_new_chunk)
+                r3 = ref.refine(
+                    "超大增量转冷轮",
+                    session_key="sess-hot-overflow",
+                    tracker=tracker,  # type: ignore[arg-type]
+                )
+                self.assertEqual(r3.used_fallback, "")
+                self.assertEqual(r3.retries, 0)
+                self.assertFalse(r3.used_prior_session)
+                cid2 = st.conversation_id
+                self.assertNotEqual(cid2, cid1)
+                self.assertEqual(st.turn_count, 1)
+                self.assertFalse(st.has_prior)
+            finally:
+                ref.close()
+
+            rpcs = [e for e in _read_jsonl(log_file) if e["event"] == "rpc"]
+            prompt_rpcs = [e for e in rpcs if e["method"] == "session/prompt"]
+            self.assertEqual(len(prompt_rpcs), 3)
+            # Turn 3 MUST NOT have sent any prompt to cid1
+            self.assertEqual(prompt_rpcs[2]["params"]["sessionId"], cid2)
+            p3 = prompt_rpcs[2]["params"]["prompt"][0]["text"]
+            self.assertLessEqual(len(p3.encode("utf-8")), _AGY_MAX_PROMPT_BYTES)
+            self.assertIn("HUGE_DELTA_TAIL", p3)
+
+        # 3. Hot turn succeeds when prefix+final fits even if cold head+final would exceed limit;
+        #    if resume expires (conversation error), cold fallback fails cleanly with payload_too_large
+        with tempfile.TemporaryDirectory() as td:
+            rt_dir, _, env = self._setup_fake_env(td, scenario="resume_expired")
+            ref = AgyRefiner(
+                Config(refiner=RefinerConfig(provider="agy", max_retries=1, include_git_status=False)),
+                env=env,
+                runtime_dir=rt_dir,
+            )
+            try:
+                r1 = ref.refine("种子句", session_key="sess-hot-vs-cold", fallback_context="seed")
+                self.assertEqual(r1.used_fallback, "")
+                # Choose a draft whose hot_min fits under patched limit while sys_prompt + final overflows
+                medium_draft = "d" * 2000
+                hot_min_len = len(f"{_AGY_PROMPT_PREFIX}{build_final_refiner_block(medium_draft)}".encode("utf-8"))
+                tight_hot_only_limit = hot_min_len + 100  # much smaller than sys_prompt (~4KB+) + final
+                with patch("agent_voice_input.refiner._AGY_MAX_PROMPT_BYTES", tight_hot_only_limit):
+                    # Live worker already holds cid -> hot turn succeeds without building cold prompt!
+                    r2 = ref.refine(medium_draft, session_key="sess-hot-vs-cold", fallback_context="seed")
+                    self.assertEqual(r2.used_fallback, "")
+                    # Hot turn with oversized tail_vocabulary strips workspace_git_status and still succeeds on same cid
+                    r2b = ref.refine(
+                        medium_draft,
+                        session_key="sess-hot-vs-cold",
+                        fallback_context="seed",
+                        tail_vocabulary="Additional context terms (read-only): " + ("LongTerm " * 80),
+                    )
+                    self.assertEqual(r2b.used_fallback, "")
+                    # Evict worker so next turn hits fake-agy call_idx==2 resume_expired -> cold fallback -> payload_too_large
+                    self.assertEqual(ref.evict_connections(), 1)
+                    r3 = ref.refine(medium_draft, session_key="sess-hot-vs-cold", fallback_context="seed")
+                    self.assertEqual(r3.used_fallback, "asr_draft")
+                    self.assertEqual(r3.retries, 0)
+                    self.assertIn("payload_too_large", r3.warning)
+            finally:
+                ref.close()
+
+        # 4. Both resume_expired fallback and exit_fail_first transient retry stay <= 175KB
+        for scen in ("resume_expired", "exit_fail_first"):
+            with tempfile.TemporaryDirectory() as td:
+                rt_dir, log_file, env = self._setup_fake_env(td, scenario=scen)
+                ref = AgyRefiner(
+                    Config(refiner=RefinerConfig(provider="agy", max_retries=1, include_git_status=False)),
+                    env=env,
+                    runtime_dir=rt_dir,
+                )
+                huge_fb = "[Speaker]\n" + ("回退重试长上下文" * 10_000) + "\n\n[CLI Agent]\nGUARD_TAIL_OK"
+                try:
+                    if scen == "resume_expired":
+                        r_a = ref.refine("首句", session_key="sess-exp-guard", fallback_context=huge_fb)
+                        self.assertEqual(r_a.used_fallback, "")
+                        self.assertEqual(ref.evict_connections(), 1)
+                        r_b = ref.refine("过期回退句", session_key="sess-exp-guard", fallback_context=huge_fb)
+                        self.assertEqual(r_b.used_fallback, "")
+                    else:
+                        r_retry = ref.refine("瞬态重试句", session_key="sess-retry-guard", fallback_context=huge_fb)
+                        self.assertEqual(r_retry.used_fallback, "")
+                        self.assertEqual(r_retry.retries, 1)
+                finally:
+                    ref.close()
+                rpcs = [e for e in _read_jsonl(log_file) if e["event"] == "rpc" and e["method"] == "session/prompt"]
+                self.assertGreaterEqual(len(rpcs), 1)
+                for ev in rpcs:
+                    txt = ev["params"]["prompt"][0]["text"]
+                    self.assertLessEqual(len(txt.encode("utf-8")), _AGY_MAX_PROMPT_BYTES)
+                    self.assertIn("GUARD_TAIL_OK", txt)
+
+        # 5. Defense-in-depth in _run_acp_session: rejects >175KB prompt_text before spawning worker
+        with tempfile.TemporaryDirectory() as td:
+            rt_dir, log_file, env = self._setup_fake_env(td)
+            ref = AgyRefiner(Config(refiner=RefinerConfig(provider="agy")), env=env, runtime_dir=rt_dir)
+            try:
+                workdir = ref._ensure_agent_workdir()
+                with self.assertRaises(_AgyRpcError) as cm_guard:
+                    ref._run_acp_session(
+                        agy_bin=env["AGY_BIN"],
+                        workdir=workdir,
+                        timeout_sec=5.0,
+                        prompt_text="a" * (_AGY_MAX_PROMPT_BYTES + 1),
+                    )
+                self.assertEqual(cm_guard.exception.source, "payload_too_large")
+                self.assertEqual(len(ref._active_procs), 0)
+                self.assertEqual(_read_jsonl(log_file), [])
+                # prompt_text=None (probe_ping) still works normally
+                st_ping, _, _ = ref.probe_ping()
+                self.assertEqual(st_ping, "OK")
+            finally:
+                ref.close()
 
 
 if __name__ == "__main__":
