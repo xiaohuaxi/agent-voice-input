@@ -6268,19 +6268,24 @@ class SessionTracker:
             state.remote_repo_files = list(repo_f)
             state.remote_shallow_files = list(shallow_f)
             state.remote_skill_names = skills_list
-        elif state.cwd:
-            cached_f = self._remote_files_cache.get((host_name, state.cwd))
-            if cached_f is not None:
-                if (now - float(cached_f[0])) < self.repo_files_cache_ttl_sec:
-                    self._remote_files_cache.move_to_end((host_name, state.cwd))
-                    state.remote_repo_files = list(cached_f[1])
-                    state.remote_shallow_files = list(cached_f[2])
-                    state.remote_skill_names = list(cached_f[4]) if len(cached_f) >= 5 else []
-                else:
-                    self._remote_files_cache.pop((host_name, state.cwd), None)
-                    state.remote_repo_files = []
-                    state.remote_shallow_files = []
-                    state.remote_skill_names = []
+        else:
+            used_valid_cache = False
+            if state.cwd:
+                cached_f = self._remote_files_cache.get((host_name, state.cwd))
+                if cached_f is not None:
+                    if (now - float(cached_f[0])) < self.repo_files_cache_ttl_sec:
+                        self._remote_files_cache.move_to_end((host_name, state.cwd))
+                        state.remote_repo_files = list(cached_f[1])
+                        state.remote_shallow_files = list(cached_f[2])
+                        state.remote_skill_names = list(cached_f[4]) if len(cached_f) >= 5 else []
+                        used_valid_cache = True
+                    else:
+                        self._remote_files_cache.pop((host_name, state.cwd), None)
+                        state.remote_repo_files = []
+                        state.remote_shallow_files = []
+                        state.remote_skill_names = []
+            if skills_list and not used_valid_cache:
+                state.remote_skill_names = skills_list
 
     def _apply_remote_probe_response(
         self,

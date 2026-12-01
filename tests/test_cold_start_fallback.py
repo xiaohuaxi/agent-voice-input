@@ -8787,6 +8787,7 @@ class TestColdStartBudgetAndAgyDiskSupplement(unittest.TestCase):
                 st1 = tracker._apply_remote_probe_response(host_cfg, parsed_err)
                 assert st1 is not None
                 self.assertNotIn((host_cfg.name, st1.cwd), tracker._remote_files_cache)
+                self.assertEqual(st1.remote_skill_names, ["demo-skill"])
 
                 # Next request for the same session MUST still request include_repo_files=True
                 req_next, _ = tracker._build_remote_req_and_key(
