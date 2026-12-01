@@ -948,6 +948,8 @@ def _validate_probe_response_schema(data: dict[str, Any]) -> dict[str, Any]:
         if raw_scan_st in ("not_requested", "complete", "scan_incomplete", "transient_error")
         else "not_requested"
     )
+    raw_files_inc = data.get("files_included")
+    files_inc_val: bool | None = raw_files_inc if isinstance(raw_files_inc, bool) else None
     return {
         "ok": True,
         "v": proto_v,
@@ -963,7 +965,7 @@ def _validate_probe_response_schema(data: dict[str, Any]) -> dict[str, Any]:
         "repo_files": _clean_repo_files(),
         "shallow_files": _clean_str_list("shallow_files", 32),
         "skill_names": _clean_skill_names(),
-        "files_included": bool(data.get("files_included")),
+        "files_included": files_inc_val,
         "transcript_incomplete": bool(data.get("transcript_incomplete")),
         "turns": turns_out,
         "prior_turns": prior_turns_out,

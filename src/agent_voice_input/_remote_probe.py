@@ -5392,6 +5392,7 @@ def run_probe(
     cli = str(hit["cli"])
     sid = str(hit["session_id"])
     jpath = str(hit.get("jsonl_path") or "")
+    had_jsonl_path = bool(jpath)
     if cli == "agy" and jpath:
         p_j = Path(jpath)
         if p_j.name == "transcript.jsonl":
@@ -5402,6 +5403,7 @@ def run_probe(
     if jpath and cli in ("codex", "claude", "agy"):
         jpath = _resolve_safe_transcript_path(cli, jpath, home)
 
+    path_recheck_failed = had_jsonl_path and not jpath
     cur_etag = _file_etag(jpath) if jpath else ""
     req_etag = str(req.get("etag") or "").strip()
     req_skey = str(req.get("session_key_hint") or "").strip()
@@ -5427,10 +5429,16 @@ def run_probe(
         and (not req_skey or req_skey == f"{cli}:{sid}")
     )
 
-    transcript_incomplete = False
+    transcript_incomplete = path_recheck_failed
     if is_not_modified:
         eff_cwd = _normalize_cwd(str(hit.get("cwd") or ""))
         kept_turns: list[tuple[str, str]] = []
+        evicted_chunks = 0
+        compaction_count = 0
+    elif path_recheck_failed:
+        eff_cwd = _normalize_cwd(str(hit.get("cwd") or ""))
+        cur_etag = ""
+        kept_turns = []
         evicted_chunks = 0
         compaction_count = 0
     else:

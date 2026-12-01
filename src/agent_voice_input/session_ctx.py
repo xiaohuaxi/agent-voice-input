@@ -6313,7 +6313,12 @@ class SessionTracker:
         repo_f = list(resp.get("repo_files") or [])
         shallow_f = list(resp.get("shallow_files") or [])
         skill_n = list(resp.get("skill_names") or [])
-        files_inc = bool(resp.get("files_included") or repo_f or shallow_f or skill_n)
+        raw_files_inc = resp.get("files_included")
+        files_inc = (
+            raw_files_inc
+            if isinstance(raw_files_inc, bool)
+            else bool(repo_f or shallow_f or skill_n)
+        )
         eff_max_chars = (
             max(0, int(req_max_chars))
             if req_max_chars is not None

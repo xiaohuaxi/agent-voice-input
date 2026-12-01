@@ -8653,6 +8653,168 @@ class TestColdStartBudgetAndAgyDiskSupplement(unittest.TestCase):
             self.assertEqual(resp_ok.get("shallow_files"), [])
             self.assertTrue(resp_ok.get("files_included"))
 
+    def test_remote_probe_outer_path_recheck_failure_marks_incomplete_and_preserves_state(self) -> None:
+        from agent_voice_input.config import RemoteConfig, RemoteHostConfig
+        from agent_voice_input.remote_ssh import _validate_probe_response_schema
+        from agent_voice_input.session_ctx import SessionTracker
+
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td) / "home"
+            repo = home / "repos" / "recheck-fail-repo"
+            repo.mkdir(parents=True)
+            sid = "bbbbbbbb-1111-4111-8111-111111111111"
+            cx_dir = home / ".codex" / "sessions" / "2026" / "05" / "05"
+            cx_dir.mkdir(parents=True)
+            jf = cx_dir / f"rollout-2026-05-05T10-00-00-{sid}.jsonl"
+            jf.write_text(
+                "\n".join(
+                    [
+                        json.dumps({"type": "session_meta", "payload": {"id": sid, "source": "cli", "cwd": str(repo)}}),
+                        json.dumps(
+                            {
+                                "type": "event_msg",
+                                "payload": {
+                                    "type": "item_completed",
+                                    "item": {"type": "UserMessage", "text": "keep existing turn"},
+                                },
+                            }
+                        ),
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+
+            host_cfg = RemoteHostConfig(name="devbox", ssh_target="u@devbox")
+            tracker = SessionTracker(remote_cfg=RemoteConfig(hosts=(host_cfg,)), env={"HOME": str(home)})
+            try:
+                resp1 = _validate_probe_response_schema(
+                    rp_mod.run_probe(
+                        {"v": 2, "token": sid, "cli": "codex", "include_git": False},
+                        env={"HOME": str(home)},
+                        home_dir=home,
+                        proc_root=Path(td) / "no_proc",
+                    )
+                )
+                st1 = tracker._apply_remote_probe_response(host_cfg, resp1)
+                assert st1 is not None
+                etag1 = st1.remote_etag
+                self.assertTrue(etag1)
+                self.assertEqual(st1.clean_turns, [("user", "keep existing turn")])
+
+                # Let session resolution locate the file (call #1), then fail run_probe's outer recheck (call #2)
+                orig_resolve = rp_mod._resolve_safe_transcript_path
+                calls = {"n": 0}
+
+                def _fail_outer_recheck(*args: Any, **kwargs: Any) -> str:
+                    calls["n"] += 1
+                    if calls["n"] >= 2:
+                        return ""
+                    return orig_resolve(*args, **kwargs)
+
+                with patch.object(rp_mod, "_resolve_safe_transcript_path", side_effect=_fail_outer_recheck):
+                    raw_resp2 = rp_mod.run_probe(
+                        {
+                            "v": 2,
+                            "token": sid,
+                            "cli": "codex",
+                            "etag": etag1,
+                            "session_key_hint": f"codex:{sid}",
+                            "include_git": False,
+                        },
+                        env={"HOME": str(home)},
+                        home_dir=home,
+                        proc_root=Path(td) / "no_proc",
+                    )
+                self.assertGreaterEqual(calls["n"], 2)
+                resp2 = _validate_probe_response_schema(raw_resp2)
+                self.assertTrue(resp2.get("ok"))
+                self.assertTrue(resp2.get("transcript_incomplete"))
+                self.assertEqual(resp2.get("etag"), "")
+                self.assertEqual(resp2.get("turns"), [])
+
+                st2 = tracker._apply_remote_probe_response(host_cfg, resp2)
+                assert st2 is not None
+                self.assertEqual(st2.remote_etag, etag1)
+                self.assertEqual(st2.clean_turns, [("user", "keep existing turn")])
+            finally:
+                tracker.close()
+
+    def test_remote_probe_explicit_files_included_false_with_skills_skips_cache_and_legacy_infers(self) -> None:
+        from agent_voice_input.config import RemoteConfig, RemoteHostConfig
+        from agent_voice_input.remote_ssh import _validate_probe_response_schema
+        from agent_voice_input.session_ctx import SessionTracker
+
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td) / "home"
+            plain_dir = home / "repos" / "non-git-with-skill"
+            skill_dir = plain_dir / ".agents" / "skills" / "demo-skill"
+            skill_dir.mkdir(parents=True)
+            (skill_dir / "SKILL.md").write_text("# demo\n", encoding="utf-8")
+            sid = "cccccccc-2222-4222-8222-222222222222"
+            cx_dir = home / ".codex" / "sessions" / "2026" / "05" / "05"
+            cx_dir.mkdir(parents=True)
+            (cx_dir / f"rollout-2026-05-05T10-00-00-{sid}.jsonl").write_text(
+                json.dumps({"type": "session_meta", "payload": {"id": sid, "source": "cli", "cwd": str(plain_dir)}})
+                + "\n",
+                encoding="utf-8",
+            )
+
+            real_plain = os.path.realpath(str(plain_dir))
+            orig_scandir = rp_mod.os.scandir
+
+            def _fail_root_only(path: Any = ".") -> Any:
+                if os.path.realpath(str(path)) == real_plain:
+                    raise OSError("root listing denied")
+                return orig_scandir(path)
+
+            with patch.object(rp_mod.os, "scandir", side_effect=_fail_root_only):
+                raw_err = rp_mod.run_probe(
+                    {"v": 2, "token": sid, "cli": "codex", "probe_budget_sec": 5.0},
+                    env={"HOME": str(home)},
+                    home_dir=home,
+                    proc_root=Path(td) / "no_proc",
+                )
+
+            parsed_err = _validate_probe_response_schema(raw_err)
+            self.assertIs(parsed_err.get("files_included"), False)
+            self.assertEqual(parsed_err.get("shallow_files"), [])
+            self.assertEqual(parsed_err.get("skill_names"), ["demo-skill"])
+
+            host_cfg = RemoteHostConfig(name="devbox", ssh_target="u@devbox")
+            tracker = SessionTracker(remote_cfg=RemoteConfig(hosts=(host_cfg,)), env={"HOME": str(home)})
+            try:
+                st1 = tracker._apply_remote_probe_response(host_cfg, parsed_err)
+                assert st1 is not None
+                self.assertNotIn((host_cfg.name, st1.cwd), tracker._remote_files_cache)
+
+                # Next request for the same session MUST still request include_repo_files=True
+                req_next, _ = tracker._build_remote_req_and_key(
+                    host_cfg,
+                    effective_title=f"codex [codex:{sid}]",
+                    cwd_hint=st1.cwd,
+                    include_git_info=True,
+                )
+                self.assertTrue(req_next["include_repo_files"])
+
+                # Legacy probe response omitting "files_included" still infers completion from non-empty lists
+                legacy_raw = dict(raw_err)
+                legacy_raw.pop("files_included", None)
+                parsed_legacy = _validate_probe_response_schema(legacy_raw)
+                self.assertIsNone(parsed_legacy.get("files_included"))
+                st_leg = tracker._apply_remote_probe_response(host_cfg, parsed_legacy)
+                assert st_leg is not None
+                self.assertIn((host_cfg.name, st_leg.cwd), tracker._remote_files_cache)
+                req_cached, _ = tracker._build_remote_req_and_key(
+                    host_cfg,
+                    effective_title=f"codex [codex:{sid}]",
+                    cwd_hint=st_leg.cwd,
+                    include_git_info=True,
+                )
+                self.assertFalse(req_cached["include_repo_files"])
+            finally:
+                tracker.close()
+
 
 if __name__ == "__main__":
     unittest.main()
