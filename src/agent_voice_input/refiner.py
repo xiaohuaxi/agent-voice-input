@@ -4131,7 +4131,11 @@ class AgyRefiner(BaseRefiner):
                     source="tool",
                 )
 
-        def _send_rpc(payload: Mapping[str, Any]) -> None:
+        def _send_rpc(
+            payload: Mapping[str, Any],
+            *,
+            on_first_write: Callable[[], None] | None = None,
+        ) -> None:
             if worker is None:
                 return
             data = (json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8")
@@ -4173,6 +4177,8 @@ class AgyRefiner(BaseRefiner):
                         if worker.proc.poll() is not None:
                             return
                         raise _AgyRpcError("agy stdin write returned 0 bytes", source="protocol")
+                    if sent == 0 and on_first_write is not None:
+                        on_first_write()
                     sent += n
 
         def _handle_server_msg(msg: Mapping[str, Any]) -> None:
@@ -4253,10 +4259,18 @@ class AgyRefiner(BaseRefiner):
                         emergency_kill = True
                         _check_tools_and_denial()
 
-        def _rpc_call(method: str, params: Mapping[str, Any]) -> Mapping[str, Any]:
+        def _rpc_call(
+            method: str,
+            params: Mapping[str, Any],
+            *,
+            on_first_write: Callable[[], None] | None = None,
+        ) -> Mapping[str, Any]:
             assert worker is not None
             req_id = worker.alloc_req_id()
-            _send_rpc({"jsonrpc": "2.0", "id": req_id, "method": method, "params": params})
+            _send_rpc(
+                {"jsonrpc": "2.0", "id": req_id, "method": method, "params": params},
+                on_first_write=on_first_write,
+            )
             while True:
                 if _is_aborted():
                     raise _AgyRpcError("agy request cancelled", source="cancelled")
@@ -4510,14 +4524,13 @@ class AgyRefiner(BaseRefiner):
                 if track_loaded_session and use_reusable:
                     worker.record_loaded_session(sid, requested_model, effort_key, resolved_model)
 
-            if on_prompt_dispatch is not None:
-                on_prompt_dispatch()
             active_prompt_sid = sid
             try:
                 prompt_res = _unwrap_rpc(
                     _rpc_call(
                         "session/prompt",
                         {"sessionId": sid, "prompt": [{"type": "text", "text": prompt_text}]},
+                        on_first_write=on_prompt_dispatch,
                     ),
                     "session/prompt",
                 )
@@ -5059,8 +5072,11 @@ class AgyRefiner(BaseRefiner):
                     thread_state.prompt_hash = prompt_hash
                     thread_state.has_prior = committed_has_prior
             elif local_payload_reject_box[0] and not acp_touched_box[0] and not self._closed:
-                # Pure-local budget rejection never touched ACP; keep a healthy shared worker alive.
-                keep_worker = self._idle_ttl_sec > 0
+                # Pure-local budget rejection never touched ACP; keep a live healthy shared worker,
+                # while letting an already-exited idle worker take the normal teardown path.
+                with self._state_lock:
+                    worker_alive = self._worker is not None and self._worker.is_alive()
+                keep_worker = self._idle_ttl_sec > 0 and worker_alive
             return res
         finally:
             try:

@@ -2910,6 +2910,122 @@ class TestAgyRefinerProtocolAndSafety(unittest.TestCase):
             # Strictly two direct session/prompt calls (zero initialize, session/resume, or set_config_option)
             self.assertEqual(post_rpcs, ["session/prompt", "session/prompt"])
 
+        # 3. R2 P1: first os.write on session/prompt fails with BrokenPipeError (0 bytes written)
+        #    MUST preserve valid CID so hot retry succeeds on a 173K-byte hot-only draft;
+        #    partial write (>0 bytes) followed by BrokenPipeError MUST clear CID.
+        with tempfile.TemporaryDirectory() as td:
+            rt_dir, log_file, env = self._setup_fake_env(td)
+            ref = AgyRefiner(
+                Config(refiner=RefinerConfig(provider="agy", max_retries=1, include_git_status=False)),
+                env=env,
+                runtime_dir=rt_dir,
+            )
+            try:
+                r1 = ref.refine("种子一", session_key="sess-p1-write0", fallback_context="seed ctx")
+                self.assertEqual(r1.used_fallback, "")
+                st = ref._threads[("sess-p1-write0", "agent")]
+                cid1 = st.conversation_id
+                w1 = ref._worker
+                self.assertIsNotNone(w1)
+                target_fd = w1.stdin_fd  # type: ignore[union-attr]
+
+                orig_write = os.write
+                injected = [False]
+
+                def _fail_first_write_zero_bytes(fd: int, buf: bytes | memoryview) -> int:
+                    if fd == target_fd and not injected[0]:
+                        injected[0] = True
+                        w1.proc.terminate()  # type: ignore[union-attr]
+                        raise BrokenPipeError("broken pipe before any byte written")
+                    return orig_write(fd, buf)
+
+                draft_173k = "a" * 173_000
+                with patch("agent_voice_input.refiner.os.write", side_effect=_fail_first_write_zero_bytes):
+                    r2 = ref.refine(draft_173k, session_key="sess-p1-write0", fallback_context="seed ctx")
+                self.assertTrue(injected[0])
+                self.assertEqual(r2.used_fallback, "")
+                self.assertEqual(r2.retries, 1)
+                self.assertEqual(st.conversation_id, cid1)
+                self.assertEqual(st.turn_count, 2)
+            finally:
+                ref.close()
+
+            events = _read_jsonl(log_file)
+            call2_rpcs = [e for e in events if e["event"] == "rpc" and e["call_idx"] == 2]
+            self.assertIn("session/resume", [e["method"] for e in call2_rpcs])
+            self.assertNotIn("session/new", [e["method"] for e in call2_rpcs])
+
+        with tempfile.TemporaryDirectory() as td:
+            rt_dir, _, env = self._setup_fake_env(td)
+            ref = AgyRefiner(
+                Config(refiner=RefinerConfig(provider="agy", max_retries=0, include_git_status=False)),
+                env=env,
+                runtime_dir=rt_dir,
+            )
+            try:
+                r1 = ref.refine("种子二", session_key="sess-p1-partial", fallback_context="seed ctx")
+                self.assertEqual(r1.used_fallback, "")
+                st = ref._threads[("sess-p1-partial", "agent")]
+                self.assertTrue(st.conversation_id)
+                w1 = ref._worker
+                self.assertIsNotNone(w1)
+                target_fd = w1.stdin_fd  # type: ignore[union-attr]
+
+                orig_write = os.write
+                writes_seen = [0]
+
+                def _partial_write_then_pipe_err(fd: int, buf: bytes | memoryview) -> int:
+                    if fd == target_fd:
+                        writes_seen[0] += 1
+                        if writes_seen[0] == 1:
+                            # Write first 64 bytes -> positive write triggers on_prompt_dispatch!
+                            return orig_write(fd, bytes(buf[:64]))
+                        w1.proc.terminate()  # type: ignore[union-attr]
+                        raise BrokenPipeError("broken pipe after partial prompt write")
+                    return orig_write(fd, buf)
+
+                with patch("agent_voice_input.refiner.os.write", side_effect=_partial_write_then_pipe_err):
+                    r2 = ref.refine("部分写出后断管", session_key="sess-p1-partial", fallback_context="seed ctx")
+                self.assertGreaterEqual(writes_seen[0], 2)
+                self.assertEqual(r2.used_fallback, "asr_draft")
+                # Because positive bytes were written to session/prompt, CID MUST be cleared!
+                self.assertEqual(st.conversation_id, "")
+                self.assertEqual(st.turn_count, 0)
+                self.assertEqual(st.sent_blocks, ())
+            finally:
+                ref.close()
+
+        # 4. R2 P2: pure-local payload_too_large MUST NOT keep or re-arm an already-exited idle worker
+        with tempfile.TemporaryDirectory() as td:
+            rt_dir, _, env = self._setup_fake_env(td)
+            ref = AgyRefiner(
+                Config(refiner=RefinerConfig(provider="agy", max_retries=0, include_git_status=False)),
+                env=env,
+                runtime_dir=rt_dir,
+                idle_ttl_sec=60.0,
+            )
+            try:
+                r1 = ref.refine("种下空闲worker", session_key="sess-dead-w", fallback_context="seed")
+                self.assertEqual(r1.used_fallback, "")
+                st = ref._threads[("sess-dead-w", "agent")]
+                cid1 = st.conversation_id
+                dead_w = ref._worker
+                self.assertIsNotNone(dead_w)
+                # Kill the idle worker process externally so is_alive() becomes False while ref._worker still points to it
+                dead_w.proc.terminate()  # type: ignore[union-attr]
+                dead_w.proc.wait(timeout=2.0)  # type: ignore[union-attr]
+                self.assertFalse(dead_w.is_alive())  # type: ignore[union-attr]
+
+                r_rej = ref.refine("z" * 180_000, session_key="sess-dead-w", fallback_context="seed")
+                self.assertEqual(r_rej.used_fallback, "asr_draft")
+                self.assertIn("payload_too_large", r_rej.warning)
+                # Dead worker MUST be reaped (not kept & re-armed), while valid CID stays intact
+                self.assertIsNone(ref._worker)
+                self.assertIsNone(ref._idle_timer)
+                self.assertEqual(st.conversation_id, cid1)
+            finally:
+                ref.close()
+
 
 if __name__ == "__main__":
     unittest.main()
