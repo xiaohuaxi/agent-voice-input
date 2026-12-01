@@ -2010,7 +2010,9 @@ def _probe_remote_tmux_active_pane(
     sock_arg = (env.get("AVI_REMOTE_TMUX_SOCK") or "").strip()
     tmux_bin = _resolve_remote_tool_bin("tmux", env)
     tmux_cmd = [tmux_bin, "-S", sock_arg] if sock_arg else [tmux_bin]
-    sep = "\x1f"
+    # Printable ASCII delimiter: tmux 3.4–3.5a escapes C0 control bytes (e.g. \x1f -> \037)
+    # in `cmdq_print`, and replaces <= 0x1f with `_` under non-UTF-8 locales.
+    sep = "|AVI_FS|"
     try:
         t_clients = _remaining_stage_timeout(REMOTE_TMUX_TIMEOUT_SEC, deadline)
         if t_clients is None:

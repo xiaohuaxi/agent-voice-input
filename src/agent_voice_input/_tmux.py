@@ -14,15 +14,38 @@ from typing import Any, Callable, Literal, Mapping, Sequence
 _TMUX_PANE_ID_RE = re.compile(r"^%\d+$")
 _CTRL_STRIP_RE = re.compile(r"[\x00-\x1f\x7f]")
 
-_TMUX_CLIENT_FMT = (
-    "CLIENT\x1f#{session_id}\x1f#{window_id}\x1f#{pane_id}"
-    "\x1f#{client_activity}\x1f#{client_tty}\x1f#{client_pid}\x1f#{client_flags}"
-    "\x1f#{socket_path}"
+# Printable ASCII field separator (0x21..0x7e, no '$', '#', '\\', '"', or glob chars):
+# tmux 3.4–3.5a runs `cmdq_print` through `utf8_stravisx(..., VIS_OCTAL|VIS_CSTYLE|VIS_NOSLASH)`
+# which escapes C0 bytes like `\x1f` to `\037`, and `utf8_sanitize()` replaces bytes <= 0x1f
+# (including `\t`) with `_` under non-UTF-8 locales.
+_TMUX_FIELD_SEP = "|AVI_FS|"
+_TMUX_CLIENT_FMT = _TMUX_FIELD_SEP.join(
+    (
+        "CLIENT",
+        "#{session_id}",
+        "#{window_id}",
+        "#{pane_id}",
+        "#{client_activity}",
+        "#{client_tty}",
+        "#{client_pid}",
+        "#{client_flags}",
+        "#{socket_path}",
+    )
 )
-_TMUX_PANE_FMT = (
-    "PANE\x1f#{session_id}\x1f#{window_id}\x1f#{window_active}"
-    "\x1f#{pane_id}\x1f#{pane_active}\x1f#{pane_pid}\x1f#{pane_tty}"
-    "\x1f#{socket_path}\x1f#{pane_current_path}\x1f#{pane_title}"
+_TMUX_PANE_FMT = _TMUX_FIELD_SEP.join(
+    (
+        "PANE",
+        "#{session_id}",
+        "#{window_id}",
+        "#{window_active}",
+        "#{pane_id}",
+        "#{pane_active}",
+        "#{pane_pid}",
+        "#{pane_tty}",
+        "#{socket_path}",
+        "#{pane_current_path}",
+        "#{pane_title}",
+    )
 )
 _MAX_TMUX_SOCKET_TARGETS = 8
 TMUX_PROBE_SOCKET_TIMEOUT_SEC = 1.0
@@ -178,16 +201,21 @@ def resolve_tmux_bin(env: Mapping[str, str] | None = None) -> str:
     return ""
 
 
+def _split_tmux_record(raw_line: str, prefix: str, maxsplit: int) -> list[str] | None:
+    for sep in (_TMUX_FIELD_SEP, "\x1f"):
+        if raw_line.startswith(f"{prefix}{sep}"):
+            return raw_line.split(sep, maxsplit)
+    return None
+
+
 def parse_tmux_clients_output(stdout: str, default_socket: str = "") -> tuple[TmuxClientInfo, ...]:
     """Parse ``CLIENT`` lines from ``list-clients`` output into attached ``TmuxClientInfo`` items."""
     if not stdout:
         return ()
     clients: list[TmuxClientInfo] = []
     for raw_line in stdout.splitlines():
-        if not raw_line.startswith("CLIENT\x1f"):
-            continue
-        parts = raw_line.split("\x1f", 8)
-        if len(parts) < 8:
+        parts = _split_tmux_record(raw_line, "CLIENT", 8)
+        if parts is None or len(parts) < 8:
             continue
         _, sess_id, win_id, pane_id, act_s, c_tty, c_pid_s, flags_s = parts[:8]
         c_sock = parts[8].strip() if len(parts) >= 9 else ""
@@ -223,10 +251,8 @@ def parse_tmux_panes_output(stdout: str, default_socket: str = "") -> tuple[Tmux
         return ()
     panes: list[TmuxPaneInfo] = []
     for raw_line in stdout.splitlines():
-        if not raw_line.startswith("PANE\x1f"):
-            continue
-        parts = raw_line.split("\x1f", 10)
-        if len(parts) < 11:
+        parts = _split_tmux_record(raw_line, "PANE", 10)
+        if parts is None or len(parts) < 11:
             continue
         (
             _,

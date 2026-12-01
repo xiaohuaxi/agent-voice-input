@@ -2941,6 +2941,87 @@ class DarwinTmuxGhosttyUnitTests(unittest.TestCase):
                     pass
             shutil.rmtree(short_dir, ignore_errors=True)
 
+    def test_tmux_format_uses_printable_ascii_separator_for_tmux_3_4_compat(self) -> None:
+        from agent_voice_input import _remote_probe as rp_mod
+        from agent_voice_input import _tmux as tmux_mod
+
+        sep = tmux_mod._TMUX_FIELD_SEP
+        self.assertTrue(sep)
+        # Must stay in printable ASCII (0x21..0x7e) so tmux 3.4-3.5a cmdq_print vis()
+        # does not escape C0 bytes (\x1f -> \037) and utf8_sanitize() does not turn <=0x1f into '_'.
+        for ch in sep:
+            self.assertTrue(0x21 <= ord(ch) <= 0x7E, f"non-printable char {ch!r} in _TMUX_FIELD_SEP")
+            self.assertNotIn(ch, "$#\\\"*?[,")
+        for fmt in (tmux_mod._TMUX_CLIENT_FMT, tmux_mod._TMUX_PANE_FMT):
+            self.assertTrue(all(0x20 <= ord(ch) <= 0x7E for ch in fmt), fmt)
+            self.assertNotIn("\x1f", fmt)
+
+        # Primary printable-ASCII format (including pane_title containing the separator itself)
+        raw_out = "\n".join(
+            [
+                sep.join(["CLIENT", "$0", "@0", "%0", "1700000100", "/dev/pts/2", "4519", "attached,focused,UTF-8", "/tmp/t.sock"]),
+                sep.join(
+                    [
+                        "PANE",
+                        "$0",
+                        "@0",
+                        "1",
+                        "%0",
+                        "1",
+                        "4512",
+                        "/dev/pts/0",
+                        "/tmp/t.sock",
+                        "/tmp/repo-a",
+                        f"claude · repo-a {sep} [#11111111]",
+                    ]
+                ),
+            ]
+        )
+        snap = parse_tmux_probe_output(raw_out)
+        self.assertEqual(len(snap.clients), 1)
+        self.assertEqual(snap.clients[0].pane_id, "%0")
+        self.assertTrue(snap.clients[0].focused)
+        self.assertEqual(snap.clients[0].socket_path, "/tmp/t.sock")
+        self.assertEqual(len(snap.panes), 1)
+        self.assertEqual(snap.panes[0].pane_id, "%0")
+        self.assertEqual(snap.panes[0].current_path, "/tmp/repo-a")
+        self.assertEqual(snap.panes[0].pane_title, f"claude · repo-a {sep} [#11111111]")
+
+        # Remote probe tmux helper must also emit printable-ASCII format strings without \x1f
+        seen_fmts: list[str] = []
+
+        def _fake_remote_tmux(cmd: list[str], **kw: Any) -> subprocess.CompletedProcess[bytes]:
+            if "-F" in cmd:
+                seen_fmts.append(cmd[cmd.index("-F") + 1])
+            if "list-clients" in cmd:
+                return subprocess.CompletedProcess(
+                    cmd,
+                    0,
+                    f"$0{sep}@0{sep}%0{sep}1700000100{sep}attached,focused,UTF-8\n".encode("utf-8"),
+                    b"",
+                )
+            if "list-panes" in cmd:
+                return subprocess.CompletedProcess(
+                    cmd,
+                    0,
+                    f"$0{sep}@0{sep}1{sep}%0{sep}1{sep}4512{sep}/srv/repo{sep}claude {sep} title\n".encode("utf-8"),
+                    b"",
+                )
+            return subprocess.CompletedProcess(cmd, 1, b"", b"")
+
+        with mock.patch.object(rp_mod.subprocess, "run", side_effect=_fake_remote_tmux):
+            res = rp_mod._probe_remote_tmux_active_pane({"PATH": "/usr/bin:/bin"})
+        self.assertIsNotNone(res)
+        assert res is not None
+        self.assertEqual(res["pane_id"], "%0")
+        self.assertEqual(res["pane_pid"], 4512)
+        self.assertEqual(res["cwd"], "/srv/repo")
+        self.assertEqual(res["pane_title"], f"claude {sep} title")
+        self.assertEqual(len(seen_fmts), 2)
+        for fmt in seen_fmts:
+            self.assertTrue(all(0x20 <= ord(ch) <= 0x7E for ch in fmt), fmt)
+            self.assertNotIn("\x1f", fmt)
+
 
 if __name__ == "__main__":
     unittest.main()
