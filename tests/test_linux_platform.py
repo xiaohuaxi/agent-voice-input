@@ -207,9 +207,15 @@ class TestLinuxPlatformRouting(unittest.TestCase):
                 plat_w.stop()
             self.assertFalse(plat_w.is_healthy())
 
-            with mock.patch(
-                "agent_voice_input.platform_linux._is_local_x11_socket_reachable",
-                side_effect=lambda p: p == "/tmp/.X11-unix/X0",
+            with (
+                mock.patch(
+                    "agent_voice_input.platform_linux._is_local_x11_socket_reachable",
+                    side_effect=lambda p: p == "/tmp/.X11-unix/X0",
+                ),
+                mock.patch(
+                    "agent_voice_input.platform_linux._probe_x11_display_auth",
+                    return_value=(True, ""),
+                ),
             ):
                 plat_x = daemon_mod.create_platform(cfg, env=_X11_ENV)
                 try:
@@ -2165,6 +2171,510 @@ class TestLinuxR1ColdReviewRegressions(unittest.TestCase):
                 res2 = plat._get_cached_or_probe_sources()
             self.assertEqual(m_sync2.call_count, 0)
             self.assertEqual(res2[1], "alsa_input.usb_mic")
+        finally:
+            plat.close()
+
+
+class TestLinuxR2ColdReviewRegressions(unittest.TestCase):
+    def test_p0_r2_1_stale_title_hint_in_shared_terminal_never_probes_bg_ssh(self) -> None:
+        """[P0-R2-1] Stale [#id] in shared-PID terminal must never leak to background SSH or remote prefetch."""
+        from agent_voice_input.asr_providers import AsrResult
+        from agent_voice_input.audio_proc import AudioGateResult
+        from agent_voice_input.config import RemoteConfig, RemoteHostConfig
+        from agent_voice_input.refiner import RefinerResult
+
+        with tempfile.TemporaryDirectory(prefix="avi-p0r21-") as td:
+            root = Path(td)
+            proc_root = root / "proc"
+            # Shared gnome-terminal-server (PID 2000) with two tabs:
+            # - Tab 1 (PID 2001): foreground local shell with stale title hint [#deadbeef]
+            # - Tab 2 (PID 2002): background direct `ssh prod-box` (descendant of PID 2000)
+            # - Tab 3 (PID 2003): background tmux client attached to pane running `ssh prod-box`
+            (proc_root / "2000").mkdir(parents=True)
+            (proc_root / "2000" / "stat").write_text("2000 (gnome-terminal-) S 1 2000 2000 0 -1\n", encoding="utf-8")
+            (proc_root / "2001").mkdir()
+            (proc_root / "2001" / "stat").write_text(f"2001 (bash) S 2000 2001 2001 {(136 << 8) | 4} 2001\n", encoding="utf-8")
+            (proc_root / "2002").mkdir()
+            (proc_root / "2002" / "stat").write_text(f"2002 (ssh) S 2000 2002 2002 {(136 << 8) | 5} 2002\n", encoding="utf-8")
+            (proc_root / "2002" / "cmdline").write_bytes(b"ssh\x00prod-box\x00")
+            (proc_root / "2003").mkdir()
+            (proc_root / "2003" / "stat").write_text(f"2003 (tmux) S 2000 2003 2003 {(136 << 8) | 6} 2003\n", encoding="utf-8")
+            (proc_root / "2004").mkdir()
+            (proc_root / "2004" / "stat").write_text(f"2004 (ssh) S 2003 2004 2004 {(136 << 8) | 7} 2004\n", encoding="utf-8")
+            (proc_root / "2004" / "cmdline").write_bytes(b"ssh\x00prod-box\x00")
+
+            bg_pane = TmuxPaneInfo(
+                pane_id="%9",
+                session_id="$1",
+                window_id="@1",
+                pane_tty="/dev/pts/7",
+                pane_pid=2004,
+                current_path=str(root),
+                pane_title="[user@prod-box] /srv/secret-remote-repo",
+                pane_active=True,
+                window_active=True,
+                socket_path="/tmp/tmux-1000/default",
+            )
+            bg_client = TmuxClientInfo(
+                session_id="$1",
+                window_id="@1",
+                pane_id="%9",
+                activity=100.0,
+                client_tty="/dev/pts/6",
+                client_pid=2003,
+                focused=True,
+                socket_path="/tmp/tmux-1000/default",
+            )
+            rcfg = RemoteConfig(
+                hosts=(RemoteHostConfig(name="prod-box", ssh_target="prod-box"),),
+            )
+            probe_calls: list[dict] = []
+
+            class _SpyRemoteMgr:
+                def start_prefetch(self, *a, **kw):
+                    probe_calls.append({"kind": "prefetch", "args": a, "kw": kw})
+                    return True
+
+                def probe_sync(self, *a, **kw):
+                    probe_calls.append({"kind": "sync", "args": a, "kw": kw})
+                    return {"ok": True}
+
+                def close(self) -> None:
+                    pass
+
+            # 1) Direct descendant SSH + background tmux SSH both blocked when allow_unscoped_fallback=False
+            for snap in (
+                TmuxServerSnapshot(clients=(), panes=()),
+                TmuxServerSnapshot(clients=(bg_client,), panes=(bg_pane,)),
+            ):
+                tracker = session_ctx.SessionTracker(
+                    home_dir=root,
+                    runtime_dir=root / "rt",
+                    proc_root=proc_root,
+                    env=_X11_ENV,
+                    remote_cfg=rcfg,
+                    tmux_probe_fn=lambda s=snap: s,
+                )
+                tracker.remote_manager = _SpyRemoteMgr()  # type: ignore[assignment]
+                match = tracker.resolve_session(
+                    window_title="[claude:stale] ~/local [#deadbeef]",
+                    window_tty="",
+                    window_pid=2000,
+                    window_process="gnome-terminal-server",
+                    allow_unscoped_fallback=False,
+                )
+                self.assertIsNone(match, f"stale [#id] leaked background SSH: {match!r}")
+                self.assertFalse(tracker.last_sync_remote_vetoed)
+
+                pref_ok = tracker.prefetch_remote_session(
+                    "[claude:stale] ~/local [#deadbeef]",
+                    window_tty="",
+                    window_pid=2000,
+                    window_process="gnome-terminal-server",
+                    seq_id=1,
+                    allow_unscoped_fallback=False,
+                )
+                self.assertFalse(pref_ok)
+                self.assertEqual(probe_calls, [])
+
+            # 2) Daemon remote prefetch passes allow_unscoped_fallback=False for tty_ambiguous windows
+            cfg = Config()
+            cfg.remote = rcfg
+            plat = platform_linux.LinuxPlatform(cfg, env=_X11_ENV)
+            try:
+                d = daemon_mod.VoiceInputDaemon(
+                    cfg, platform=plat, runtime_dir=root / "rt", env={**_X11_ENV, "GROQ_API_KEY": "gsk_test"}
+                )
+                recorded_pref_kw: list[dict] = []
+                pref_called_evt = threading.Event()
+
+                def _spy_prefetch(title, **kw):
+                    recorded_pref_kw.append({"title": title, **kw})
+                    pref_called_evt.set()
+                    return False
+
+                d.tracker.prefetch_remote_session = _spy_prefetch  # type: ignore[method-assign]
+                ambig_win = ForegroundWindow(
+                    hwnd=0x2A00009,
+                    pid=2000,
+                    process="gnome-terminal-server",
+                    title="[claude:stale] ~/local [#deadbeef]",
+                    tty="",
+                    tty_ambiguous=True,
+                )
+                d._recording_seq_id = 7
+                d._maybe_prefetch_remote(ambig_win, seq_id=7)
+                self.assertTrue(pref_called_evt.wait(timeout=2.0), "_maybe_prefetch_remote did not invoke prefetch")
+                self.assertEqual(len(recorded_pref_kw), 1)
+                self.assertIs(recorded_pref_kw[0].get("allow_unscoped_fallback"), False)
+
+                # 3) Full run_pipeline_once with stale [#id] + background SSH fires NO remote probe
+                #    and passes session=None to the refiner.
+                tracker_full = session_ctx.SessionTracker(
+                    home_dir=root,
+                    runtime_dir=root / "rt",
+                    proc_root=proc_root,
+                    env=_X11_ENV,
+                    remote_cfg=rcfg,
+                    tmux_probe_fn=lambda: TmuxServerSnapshot(clients=(bg_client,), panes=(bg_pane,)),
+                )
+                tracker_full.remote_manager = _SpyRemoteMgr()  # type: ignore[assignment]
+                refine_calls: list[dict] = []
+
+                class _FakeAsr:
+                    def transcribe(self, *_a, **_kw):
+                        return AsrResult(text="check status", provider="groq", model="whisper", latency_ms=5)
+
+                class _FakeRefiner:
+                    def refine(self, raw_text, *, session=None, mode="agent", vocabulary_hints="", **_kw):
+                        refine_calls.append({"session": session, "mode": mode, "hints": vocabulary_hints})
+                        return RefinerResult(text="check status", provider="openai", model="gpt-5-mini", latency_ms=5)
+
+                import io as _io
+                import wave as _wave
+
+                wbuf = _io.BytesIO()
+                with _wave.open(wbuf, "wb") as wf:
+                    wf.setnchannels(1)
+                    wf.setsampwidth(2)
+                    wf.setframerate(16000)
+                    wf.writeframes(b"\x01\x00" * 1600)
+                valid_wav = wbuf.getvalue()
+                fake_gate = AudioGateResult(
+                    passed=True,
+                    reason="ok",
+                    wav_bytes=valid_wav,
+                    duration_sec=1.0,
+                    voiced_sec=0.8,
+                    rms_dbfs=-20.0,
+                    gain_db=0.0,
+                )
+                with mock.patch("agent_voice_input.daemon_pipeline.process_wav", return_value=fake_gate):
+                    daemon_pipeline.run_pipeline_once(
+                        valid_wav,
+                        cfg=cfg,
+                        env=_X11_ENV,
+                        platform=plat,
+                        asr_provider=_FakeAsr(),
+                        refiner=_FakeRefiner(),
+                        tracker=tracker_full,
+                        origin_window=ambig_win,
+                        audio_source="live",
+                        dry_run=True,
+                    )
+                self.assertEqual(probe_calls, [], f"remote probe fired unexpectedly: {probe_calls}")
+                self.assertEqual(len(refine_calls), 1)
+                self.assertIsNone(refine_calls[0]["session"])
+                self.assertNotIn("secret-remote-repo", str(refine_calls[0]["hints"]))
+            finally:
+                d.tracker.close()
+                plat.close()
+
+    def test_p1_r2_1_ipc_cancel_preserves_fifo_and_queue_full_has_no_side_effect(self) -> None:
+        """[P1-R2-1] Queued toggle ahead of cancel preserves FIFO; full queue has zero abort side effect; pre-aborted seq binds cleanly."""
+        with tempfile.TemporaryDirectory(prefix="avi-p1r21-") as td:
+            rt = Path(td)
+            cfg = Config()
+            cfg.audio.beep = False
+            cfg.hotkey.debounce_ms = 0
+            plat = platform_linux.LinuxPlatform(cfg, env=_WAYLAND_ENV)
+
+            # Part A: toggle A blocks in startup; toggle B is queued ahead of cancel -> cancel MUST NOT pre-abort A.
+            a_entered = threading.Event()
+            release_a = threading.Event()
+            abort_calls: list[int] = []
+            start_seqs: list[int] = []
+
+            def _fake_start(runtime_dir, *, loopback=False, seq_id=None):
+                start_seqs.append(int(seq_id or 0))
+                if seq_id == 1:
+                    a_entered.set()
+                    release_a.wait(timeout=3.0)
+                    if abort_calls:
+                        raise MicrophoneUnavailableError(
+                            "recording startup cancelled", reason_code="cancelled", hud_state="cancelled"
+                        )
+                plat._is_recording = True
+
+            def _fake_stop():
+                plat._is_recording = False
+                return b"", "test"
+
+            def _fake_cancel():
+                plat._is_recording = False
+
+            def _fake_abort():
+                abort_calls.append(1)
+                release_a.set()
+
+            d = daemon_mod.VoiceInputDaemon(
+                cfg, platform=plat, runtime_dir=rt, env={**plat.env, "GROQ_API_KEY": "gsk_test"}
+            )
+            d.hud = lambda *a, **kw: None  # type: ignore[method-assign]
+            try:
+                with (
+                    mock.patch.object(plat, "start_recording", side_effect=_fake_start),
+                    mock.patch.object(plat, "stop_recording", side_effect=_fake_stop),
+                    mock.patch.object(plat, "cancel_recording", side_effect=_fake_cancel),
+                    mock.patch.object(plat, "abort_recording_startup", side_effect=_fake_abort),
+                    mock.patch.object(d, "_enqueue_utterance_locked", side_effect=lambda _t: None),
+                ):
+                    srv_th = threading.Thread(target=d.serve_forever, daemon=True)
+                    srv_th.start()
+                    deadline = time.monotonic() + 2.0
+                    while not d.sock_path.exists() and time.monotonic() < deadline:
+                        time.sleep(0.02)
+                    self.assertTrue(d.sock_path.exists())
+                    try:
+                        res_a: dict = {}
+                        res_b: dict = {}
+                        res_c: dict = {}
+
+                        th_a = threading.Thread(
+                            target=lambda: res_a.update(
+                                control_ipc.send_control_command(rt, {"cmd": "toggle", "silent_hud": True}, timeout_sec=5.0)
+                            ),
+                            daemon=True,
+                        )
+                        th_a.start()
+                        self.assertTrue(a_entered.wait(timeout=2.0))
+
+                        # Queue toggle B while A is still blocked in startup.
+                        th_b = threading.Thread(
+                            target=lambda: res_b.update(
+                                control_ipc.send_control_command(rt, {"cmd": "toggle", "silent_hud": True}, timeout_sec=5.0)
+                            ),
+                            daemon=True,
+                        )
+                        th_b.start()
+                        wait_q = time.monotonic() + 2.0
+                        while time.monotonic() < wait_q:
+                            with d._ctrl_trigger_cv:
+                                if len(d._ctrl_trigger_q) >= 1:
+                                    break
+                            time.sleep(0.01)
+                        with d._ctrl_trigger_cv:
+                            self.assertEqual(len(d._ctrl_trigger_q), 1)
+
+                        # Now send cancel behind toggle B -> MUST NOT pre-abort A!
+                        th_c = threading.Thread(
+                            target=lambda: res_c.update(
+                                control_ipc.send_control_command(rt, {"cmd": "cancel", "silent_hud": True}, timeout_sec=5.0)
+                            ),
+                            daemon=True,
+                        )
+                        th_c.start()
+                        wait_q2 = time.monotonic() + 2.0
+                        while time.monotonic() < wait_q2:
+                            with d._ctrl_trigger_cv:
+                                if len(d._ctrl_trigger_q) >= 2:
+                                    break
+                            time.sleep(0.01)
+                        self.assertEqual(abort_calls, [], "cancel ahead-aborted A despite queued toggle B!")
+
+                        # Release A cleanly -> A starts (seq=1), toggle B stops A (seq=1), cancel sees no second recording!
+                        release_a.set()
+                        th_a.join(timeout=3.0)
+                        th_b.join(timeout=3.0)
+                        th_c.join(timeout=3.0)
+                        self.assertEqual(start_seqs, [1], f"unexpected recording starts: {start_seqs}")
+                        self.assertTrue(res_a.get("ok"), f"res_a={res_a}")
+                        self.assertEqual(res_a.get("state"), "recording")
+                        self.assertTrue(res_b.get("ok"), f"res_b={res_b}")
+                        self.assertEqual(res_b.get("seq_id"), 1)
+                        self.assertTrue(res_c.get("ok"), f"res_c={res_c}")
+                        self.assertEqual(res_c.get("cancelled_ids"), [])
+
+                        # Part B: Full control queue -> rejected cancel MUST NOT call abort_recording_startup!
+                        # Use a fresh daemon instance (no worker thread draining _ctrl_trigger_q) for determinism.
+                        abort_calls.clear()
+                        d_full = daemon_mod.VoiceInputDaemon(
+                            cfg, platform=plat, runtime_dir=rt / "full", env={**plat.env, "GROQ_API_KEY": "gsk_test"}
+                        )
+                        with d_full._lock:
+                            d_full._recording_active = True
+                            d_full._recording_seq_id = 99
+                        s_dummy_pairs: list[tuple[socket.socket, socket.socket]] = []
+                        try:
+                            with d_full._ctrl_trigger_cv:
+                                for _ in range(d_full._CTRL_TRIGGER_QUEUE_MAXLEN):
+                                    s1, s2 = socket.socketpair()
+                                    s_dummy_pairs.append((s1, s2))
+                                    d_full._ctrl_trigger_q.append((s1, {"cmd": "toggle"}, None))
+                            s_rej_srv, s_rej_cli = socket.socketpair()
+                            try:
+                                accepted = d_full._dispatch_control_trigger(s_rej_srv, {"cmd": "cancel"})
+                                self.assertFalse(accepted)
+                                self.assertEqual(abort_calls, [], "full queue cancel must have zero abort side effect!")
+                                raw_reply = s_rej_cli.recv(4096).decode("utf-8")
+                                self.assertIn("control queue full", raw_reply)
+                            finally:
+                                s_rej_srv.close()
+                                s_rej_cli.close()
+                        finally:
+                            with d_full._ctrl_trigger_cv:
+                                d_full._ctrl_trigger_q.clear()
+                            for s1, s2 in s_dummy_pairs:
+                                s1.close()
+                                s2.close()
+                            d_full.tracker.close()
+
+                        # Part C: Bound pre_aborted_seq=1 consumes seq=1 without touching newer active recording seq=2!
+                        with d._lock:
+                            d._aborted_startup_seqs.append(1)
+                            d._recording_active = True
+                            d._recording_seq_id = 2
+                            d._rec_seq_id = 2
+                            d.seq_id = 2
+                        resp_bound = d.handle_cancel(pre_aborted_seq=1, silent_hud=True)
+                        self.assertTrue(resp_bound.get("ok"))
+                        self.assertEqual(resp_bound.get("cancelled_recording"), 1)
+                        with d._lock:
+                            self.assertTrue(d._recording_active, "bound cancel for seq=1 must NOT cancel seq=2!")
+                            self.assertEqual(d._recording_seq_id, 2)
+                            d._recording_active = False
+                            d._recording_seq_id = -1
+                    finally:
+                        d._stop_evt.set()
+                        srv_th.join(timeout=2.0)
+            finally:
+                plat.close()
+
+    def test_p1_r2_2_x11_final_recheck_checks_title_before_active_xid(self) -> None:
+        """[P1-R2-2] If active XID switches during final title query, final XID check catches it before xdotool key."""
+        plat = platform_linux.LinuxPlatform(Config(), env=_X11_ENV)
+        try:
+            orig_win = ForegroundWindow(
+                hwnd=0x2A00010, process="gnome-terminal-server", title="[claude:repo-a] ~/a"
+            )
+            state = {"active_xid": 0x2A00010, "title_calls": 0}
+            events: list[str] = []
+            xdotool_calls: list[list[str]] = []
+
+            def _fake_active_xid(*_a, **_kw):
+                events.append(f"xid:{hex(state['active_xid'])}")
+                return state["active_xid"]
+
+            def _fake_title(*_a, **_kw):
+                state["title_calls"] += 1
+                events.append(f"title:{state['title_calls']}")
+                # Simulate user switching to window B during the FINAL (2nd) title query!
+                if state["title_calls"] == 2:
+                    state["active_xid"] = 0x2A00999
+                return "[claude:repo-a] ~/a"
+
+            with (
+                mock.patch.object(plat, "_which", side_effect=lambda n: f"/usr/bin/{n}"),
+                mock.patch.object(plat, "_query_x11_active_xid", side_effect=_fake_active_xid),
+                mock.patch.object(plat, "_query_x11_window_title", side_effect=_fake_title),
+                mock.patch.object(plat, "_is_x11_modifier_held", return_value=False),
+                mock.patch.object(plat, "_backup_x11_clipboard", return_value=None),
+                mock.patch.object(plat, "_write_x11_clipboard_bytes", return_value=True),
+                mock.patch.object(plat, "beep"),
+                mock.patch(
+                    "agent_voice_input.platform_linux.subprocess.run",
+                    side_effect=lambda cmd, **kw: (xdotool_calls.append(list(cmd)), _cp())[1],
+                ),
+            ):
+                out = plat.deliver_text("hello", seq_id=1, origin_window=orig_win)
+            self.assertFalse(out.pasted, "MUST NOT paste after focus switched during final title query!")
+            self.assertTrue(out.clipboard)
+            self.assertEqual(out.reason, "focus_changed")
+            self.assertEqual(xdotool_calls, [])
+            # Verify final title check occurred BEFORE final XID check!
+            self.assertEqual(events[-2:], ["title:2", "xid:0x2a00999"])
+        finally:
+            plat.close()
+
+    def test_p1_r2_4_x11_auth_probe_and_session_validation(self) -> None:
+        """[P1-R2-4] validate_linux_desktop_session rejects X11 display when XAUTHORITY/xprop auth fails."""
+        with mock.patch("agent_voice_input.platform_linux.shutil.which", return_value="/usr/bin/xprop"):
+            with mock.patch(
+                "agent_voice_input.platform_linux.subprocess.run",
+                return_value=_cp(
+                    stderr=b"Authorization required, but no authorization protocol specified\nxprop: unable to open display ':0'\n",
+                    returncode=1,
+                ),
+            ):
+                ok, err = platform_linux._probe_x11_display_auth({"DISPLAY": ":0"})
+            self.assertFalse(ok)
+            self.assertIn("Authorization required", err)
+
+            with mock.patch(
+                "agent_voice_input.platform_linux.subprocess.run",
+                return_value=_cp(stderr=b"Invalid MIT-MAGIC-COOKIE-1 key", returncode=1),
+            ):
+                ok2, err2 = platform_linux._probe_x11_display_auth({"DISPLAY": ":0"})
+            self.assertFalse(ok2)
+            self.assertIn("MIT-MAGIC-COOKIE", err2)
+
+            with mock.patch(
+                "agent_voice_input.platform_linux.subprocess.run",
+                side_effect=subprocess.TimeoutExpired(cmd=["xprop"], timeout=0.3),
+            ):
+                ok_to, err_to = platform_linux._probe_x11_display_auth({"DISPLAY": ":0"})
+            self.assertFalse(ok_to)
+            self.assertEqual(err_to, "x11_auth_timeout")
+
+            with mock.patch(
+                "agent_voice_input.platform_linux.subprocess.run",
+                return_value=_cp(returncode=0),
+            ):
+                ok_good, err_good = platform_linux._probe_x11_display_auth({"DISPLAY": ":0"})
+            self.assertTrue(ok_good)
+            self.assertEqual(err_good, "")
+
+        with mock.patch("agent_voice_input.platform_linux.shutil.which", return_value=None):
+            ok_nox, _ = platform_linux._probe_x11_display_auth({"DISPLAY": ":0"})
+            self.assertTrue(ok_nox)
+
+        with (
+            mock.patch("agent_voice_input.platform_linux._is_local_x11_socket_reachable", return_value=True),
+            mock.patch(
+                "agent_voice_input.platform_linux._probe_x11_display_auth",
+                return_value=(False, "Authorization required"),
+            ),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "x11_auth_failed"):
+                platform_linux.validate_linux_desktop_session({"DISPLAY": ":0", "XDG_SESSION_TYPE": "x11"})
+
+    def test_p2_r2_1_pure_spinner_title_animation_not_drifted(self) -> None:
+        """[P2-R2-1] Pure spinner changes (⠋ -> ⠙) must not trigger false focus_changed drift."""
+        self.assertFalse(platform_linux._x11_terminal_title_drifted("⠋", "⠙"))
+        self.assertFalse(platform_linux._x11_terminal_title_drifted("⠋", "⠙ Claude"))
+        self.assertFalse(platform_linux._x11_terminal_title_drifted("⠋ Claude", "⠙"))
+        self.assertFalse(platform_linux._x11_terminal_title_drifted("⠋ Claude", "⠙ Claude"))
+        self.assertTrue(platform_linux._x11_terminal_title_drifted("⠋ Claude", "⠙ Codex"))
+
+    def test_p2_r2_3_configured_usb_mic_missing_with_builtin_present_uses_short_cooldown(self) -> None:
+        """[P2-R2-3] Missing configured USB mic while built-in mic is present re-probes after 2s short cooldown."""
+        cfg = Config()
+        cfg.audio.linux_source = "alsa_input.usb_mic"
+        plat = platform_linux.LinuxPlatform(cfg, env=_WAYLAND_ENV)
+        try:
+            builtin = platform_linux.PulseSourceInfo(name="alsa_input.builtin", is_monitor=False)
+            usb_mic = platform_linux.PulseSourceInfo(name="alsa_input.usb_mic", is_monitor=False)
+
+            # Cache aged 1.0s (< 2.0s short cooldown) with built-in mic only -> raises without re-probing.
+            plat._source_cache_ts = time.monotonic() - 1.0
+            plat._source_cache_pactl_ok = True
+            plat._source_cache_default = "alsa_input.builtin"
+            plat._source_cache_sources = (builtin,)
+            plat._source_cache_error = ""
+            with mock.patch.object(plat, "_probe_pulse_sources_sync") as m_early:
+                with self.assertRaises(NoMicrophoneError):
+                    plat._resolve_effective_audio_source(loopback=False)
+            self.assertEqual(m_early.call_count, 0)
+
+            # Cache aged 3.0s (> 2.0s short cooldown, << 30.0s healthy TTL) -> synchronously re-probes and recovers!
+            plat._source_cache_ts = time.monotonic() - 3.0
+            replugged = (True, "alsa_input.builtin", (builtin, usb_mic), "")
+            with mock.patch.object(plat, "_probe_pulse_sources_sync", return_value=replugged) as m_reprobe:
+                src_name, is_bt, has_known = plat._resolve_effective_audio_source(loopback=False)
+            self.assertEqual(m_reprobe.call_count, 1)
+            self.assertEqual(src_name, "alsa_input.usb_mic")
+            self.assertFalse(is_bt)
+            self.assertTrue(has_known)
         finally:
             plat.close()
 

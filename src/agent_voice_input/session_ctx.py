@@ -2999,6 +2999,8 @@ class _ResolveCtx:
     neutralize_outer_title: bool = False
     eff_title: str = ""
     tty_matches_tmux_client: bool = False
+    allow_unscoped_fallback: bool = True
+    pinned_tmux: bool = False
     route_evidence: RouteEvidence = field(default_factory=RouteEvidence)
 
 
@@ -4671,9 +4673,13 @@ class SessionTracker:
         """Return True only when ``rctx.active_target`` is positively bound to the focused window."""
         if rctx.active_target is None:
             return False
+        if rctx.pinned_tmux:
+            return True
         client = rctx.active_target[0]
         if rctx.norm_tty and client.client_tty and _tty_matches(client.client_tty, rctx.norm_tty):
             return True
+        if not rctx.allow_unscoped_fallback and not rctx.norm_tty:
+            return False
         if rctx.window_pid > 1 and client.client_pid > 1:
             if client.client_pid == rctx.window_pid:
                 return True
@@ -4694,6 +4700,8 @@ class SessionTracker:
         self, rctx: _ResolveCtx, *, title: str | None = None
     ) -> tuple[bool, SessionMatch | None]:
         """Check positively window-bound tmux pane or window descendant processes for foreground SSH."""
+        if not rctx.allow_unscoped_fallback and not rctx.pinned_tmux and not rctx.norm_tty:
+            return False, None
         eff_title = (rctx.eff_title or rctx.window_title) if title is None else title
         if not rctx.norm_tty and rctx.window_pid > 1:
             self._ensure_resolve_darwin_ptys(rctx)
@@ -5249,6 +5257,8 @@ class SessionTracker:
                     is_real_darwin=is_real_darwin,
                     claimed_claude=claimed_claude,
                     all_tmux_pids=all_tmux_pids,
+                    allow_unscoped_fallback=allow_unscoped_fallback,
+                    pinned_tmux=(pinned_tmux_target is not None),
                 )
 
                 if not rctx.norm_tty and window_pid > 0 and (hint is None or bool(tmux_snap.clients)):
@@ -5259,7 +5269,7 @@ class SessionTracker:
 
                 if pinned_tmux_target is not None:
                     rctx.active_target = pinned_tmux_target
-                else:
+                elif allow_unscoped_fallback or rctx.norm_tty:
                     rctx.active_target = self._select_active_tmux_target(
                         tmux_snap,
                         window_title,
@@ -6601,6 +6611,7 @@ class SessionTracker:
         tmux_pane: str = "",
         seq_id: int = 0,
         include_git_info: bool = True,
+        allow_unscoped_fallback: bool = True,
     ) -> bool:
         """Start non-blocking SSH remote context prefetch during ``start_recording``."""
         if not self.remote_cfg.enabled:
@@ -6615,6 +6626,7 @@ class SessionTracker:
             document=document,
             tmux_socket=tmux_socket,
             tmux_pane=tmux_pane,
+            allow_unscoped_fallback=allow_unscoped_fallback,
         )
         if match is None or match.origin != "remote" or not match.host_name:
             return False

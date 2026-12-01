@@ -53,6 +53,7 @@ def _env_file_overrides_runtime_dir(env_path):
                 if line.split("=", 1)[0].strip() in (
                     "AGENT_VOICE_INPUT_RUNTIME_DIR",
                     "XDG_RUNTIME_DIR",
+                    "XDG_CACHE_HOME",
                 ):
                     return True
     except (OSError, UnicodeDecodeError):

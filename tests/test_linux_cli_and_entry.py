@@ -286,6 +286,68 @@ class TestEntryFastPath(unittest.TestCase):
                 th_a.join(timeout=2.0)
                 th_b.join(timeout=2.0)
 
+    def test_p1_r2_3_fast_path_falls_back_when_dotenv_sets_xdg_cache_home(self) -> None:
+        """[P1-R2-3] .env XDG_CACHE_HOME must force fallback so fast path never hits default ~/.cache daemon A."""
+        with tempfile.TemporaryDirectory(prefix="avi-r23-", dir="/tmp") as td:
+            root = Path(td)
+            home_dir = root / "home"
+            def_cache_rt = home_dir / ".cache" / "agent-voice-input"
+            alt_cache = root / "cache-b"
+            alt_cache_rt = alt_cache / "agent-voice-input"
+            def_cache_rt.mkdir(parents=True)
+            alt_cache_rt.mkdir(parents=True)
+
+            def_app_home = home_dir / ".agent-voice-input"
+            def_app_home.mkdir()
+            (def_app_home / ".env").write_text(f"XDG_CACHE_HOME={alt_cache}\n", encoding="utf-8")
+
+            hits_a: list[dict] = []
+            hits_b: list[dict] = []
+            ready_a = threading.Event()
+            ready_b = threading.Event()
+            stop_evt = threading.Event()
+
+            def _serve(sock_path: Path, hits: list[dict], ready: threading.Event, tag: str) -> None:
+                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as srv:
+                    srv.bind(str(sock_path))
+                    srv.listen(4)
+                    srv.settimeout(0.1)
+                    ready.set()
+                    while not stop_evt.is_set():
+                        try:
+                            conn, _ = srv.accept()
+                        except socket.timeout:
+                            continue
+                        with conn:
+                            raw = conn.recv(4096).decode("utf-8", errors="replace").strip()
+                            if raw:
+                                hits.append(json.loads(raw))
+                            reply = json.dumps({"ok": True, "state": f"from_{tag}", "seq_id": 9}) + "\n"
+                            conn.sendall(reply.encode("utf-8"))
+
+            th_a = threading.Thread(
+                target=_serve, args=(def_cache_rt / "control.sock", hits_a, ready_a, "A"), daemon=True
+            )
+            th_b = threading.Thread(
+                target=_serve, args=(alt_cache_rt / "control.sock", hits_b, ready_b, "B"), daemon=True
+            )
+            th_a.start()
+            th_b.start()
+            self.assertTrue(ready_a.wait(timeout=2.0) and ready_b.wait(timeout=2.0))
+            try:
+                env_no_xdg_rt = {"HOME": str(home_dir)}
+                self.assertIsNone(_entry._try_fast_control_command(["toggle"], env=env_no_xdg_rt))
+                out = io.StringIO()
+                with mock.patch.dict(os.environ, env_no_xdg_rt, clear=True), mock.patch("sys.stdout", out):
+                    self.assertEqual(_entry.main(["toggle"]), 0)
+                self.assertEqual(len(hits_a), 0, f"MUST NOT hit default ~/.cache daemon A: {hits_a}")
+                self.assertEqual(len(hits_b), 1)
+                self.assertIn("from_B", out.getvalue())
+            finally:
+                stop_evt.set()
+                th_a.join(timeout=2.0)
+                th_b.join(timeout=2.0)
+
 
 class TestLinuxCliSubcommands(unittest.TestCase):
     def test_toggle_cli_forwards_desktop_hotkey_and_tmux_args(self) -> None:
@@ -516,6 +578,29 @@ class TestLinuxCliSubcommands(unittest.TestCase):
             self.assertEqual(rc_stale, 1)
             m_stop_x11.assert_not_called()
             self.assertIn("x11_socket_missing", err_stale.getvalue())
+
+            # [P1-R2-4] Live X11 socket with invalid XAUTHORITY -> `restart` fails BEFORE calling _cmd_stop!
+            err_auth = io.StringIO()
+            with (
+                mock.patch.object(cli_mod.sys, "platform", "linux"),
+                mock.patch.dict(
+                    os.environ,
+                    {**stale_x11_env, "DISPLAY": ":0", "XAUTHORITY": str(Path(td) / "stale.Xauthority")},
+                    clear=True,
+                ),
+                mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=False),
+                mock.patch("agent_voice_input.platform_linux._is_local_x11_socket_reachable", return_value=True),
+                mock.patch(
+                    "agent_voice_input.platform_linux._probe_x11_display_auth",
+                    return_value=(False, "Authorization required, but no authorization protocol specified"),
+                ),
+                mock.patch.object(cli_mod, "_cmd_stop") as m_stop_auth,
+                mock.patch("sys.stderr", err_auth),
+            ):
+                rc_auth = cli_mod.main(["restart"])
+            self.assertEqual(rc_auth, 1)
+            m_stop_auth.assert_not_called()
+            self.assertIn("x11_auth_failed", err_auth.getvalue())
 
     def test_doctor_native_linux_wayland_x11_ssh_and_apt_oneliner(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -921,6 +1006,46 @@ class TestLinuxCliSubcommands(unittest.TestCase):
                     self.assertNotIn("SECRET_BG_REPO", str(refine_calls[0]["vocabulary_hints"]))
             finally:
                 srv.close()
+
+            # [P0-R2-2] Close and unlink the Wayland socket (e.g. stale tmux shell after desktop relogin):
+            # detect_linux_session returns kind="inconsistent" ("wayland_socket_missing"), yet
+            # once --file --dry-run and retry --dry-run MUST STILL fail-closed to general mode!
+            wl_sock.unlink(missing_ok=True)
+            stale_envs = (
+                wl_env,  # WAYLAND_DISPLAY=wayland-0 (socket gone) + XDG_SESSION_TYPE=wayland
+                {**{k: v for k, v in wl_env.items() if k != "WAYLAND_DISPLAY"}, "DISPLAY": ":0"},  # XDG_SESSION_TYPE=wayland + XWayland DISPLAY
+            )
+            for s_env in stale_envs:
+                for argv in (
+                    ["once", "--file", str(wav_file), "--dry-run"],
+                    ["retry", "--dry-run"],
+                ):
+                    refine_calls.clear()
+                    out_buf = io.StringIO()
+                    err_buf = io.StringIO()
+                    with (
+                        mock.patch.object(cli_mod.sys, "platform", "linux"),
+                        mock.patch("agent_voice_input.daemon_pipeline.sys.platform", "linux"),
+                        mock.patch.dict(os.environ, s_env, clear=True),
+                        mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=False),
+                        mock.patch("agent_voice_input.daemon_pipeline._effective_is_wsl", return_value=False),
+                        mock.patch("agent_voice_input.daemon_pipeline.process_wav", return_value=fake_gate),
+                        mock.patch("agent_voice_input.daemon_pipeline.create_asr_provider", return_value=_FakeAsr()),
+                        mock.patch("agent_voice_input.daemon_pipeline.create_refiner", return_value=_FakeRefiner()),
+                        mock.patch.object(
+                            SessionTracker,
+                            "sync_session",
+                            side_effect=AssertionError("MUST NOT scan background sessions on stale Wayland"),
+                        ) as m_sync_stale,
+                        mock.patch("sys.stdout", out_buf),
+                        mock.patch("sys.stderr", err_buf),
+                    ):
+                        rc = cli_mod.main(argv)
+                    self.assertEqual(rc, 0, f"stale Wayland argv={argv} stderr={err_buf.getvalue()!r}")
+                    self.assertEqual(m_sync_stale.call_count, 0)
+                    self.assertEqual(len(refine_calls), 1)
+                    self.assertEqual(refine_calls[0]["mode"], "general")
+                    self.assertIsNone(refine_calls[0]["session"])
 
 
 if __name__ == "__main__":

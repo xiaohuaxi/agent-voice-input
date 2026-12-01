@@ -706,7 +706,13 @@ def _is_wayland_unverified_window(
         if sys.platform == "linux" and not _effective_is_wsl(env=env):
             from .linux_env import detect_linux_session
 
-            is_wayland = detect_linux_session(env).kind == "wayland"
+            det = detect_linux_session(env)
+            has_wl_signal = bool((env.get("WAYLAND_DISPLAY") or "").strip()) or (
+                (env.get("XDG_SESSION_TYPE") or "").strip().lower() == "wayland"
+            )
+            is_wayland = det.kind == "wayland" or (
+                has_wl_signal and det.kind in ("inconsistent", "headless")
+            )
     if not is_wayland:
         return False
     has_evidence = (

@@ -219,12 +219,57 @@ def _is_local_x11_socket_reachable(sock_path: str) -> bool:
     return False
 
 
+def _probe_x11_display_auth(
+    env: Mapping[str, str], *, timeout_sec: float = 0.3
+) -> tuple[bool, str]:
+    """Verify local X11 display authorization (e.g. XAUTHORITY) via short-timeout ``xprop``."""
+    xprop_bin = shutil.which("xprop", path=(env.get("PATH") or os.environ.get("PATH")))
+    if not xprop_bin:
+        return True, ""
+    try:
+        proc = subprocess.run(
+            [xprop_bin, "-root", "-notype", "_NET_ACTIVE_WINDOW"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            close_fds=True,
+            env=dict(env),
+            timeout=timeout_sec,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return False, "x11_auth_timeout"
+    except OSError:
+        return True, ""
+    if proc.returncode == 0:
+        return True, ""
+    err_txt = (proc.stderr or b"").decode("utf-8", errors="replace").strip()
+    low = err_txt.lower()
+    if any(
+        tok in low
+        for tok in (
+            "authorization",
+            "invalid mit-magic-cookie",
+            "no protocol specified",
+            "not authorized",
+            "unable to open display",
+            "cannot open display",
+            "can't open display",
+            "couldn't open display",
+        )
+    ):
+        return False, (err_txt[:200] if err_txt else "x11_auth_failed")
+    return True, ""
+
+
 def validate_linux_desktop_session(
     env: Mapping[str, str] | None = None,
     *,
     path_exists: Callable[[str], bool] | None = None,
+    x11_auth_probe: Callable[[Mapping[str, str]], tuple[bool, str]] | None = None,
 ) -> LinuxSession:
     """Validate that the native Linux environment is a supported local graphical desktop session."""
+    eff_env = os.environ if env is None else env
     if path_exists is None:
         def _default_path_exists(p: str) -> bool:
             if p.startswith("/tmp/.X11-unix/X"):
@@ -235,8 +280,20 @@ def validate_linux_desktop_session(
     else:
         eff_exists = path_exists
 
-    sess = detect_linux_session(env, path_exists=eff_exists, check_x11_socket=True)
-    if sess.kind in ("wayland", "x11"):
+    sess = detect_linux_session(eff_env, path_exists=eff_exists, check_x11_socket=True)
+    if sess.kind == "wayland":
+        return sess
+    if sess.kind == "x11":
+        if path_exists is None or x11_auth_probe is not None:
+            auth_fn = _probe_x11_display_auth if x11_auth_probe is None else x11_auth_probe
+            auth_ok, auth_err = auth_fn(eff_env)
+            if not auth_ok:
+                detail = f": {auth_err}" if auth_err else ""
+                raise RuntimeError(
+                    f"Cannot authorize against local X11 display {sess.x11_display!r} "
+                    f"(x11_auth_failed{detail}). Check DISPLAY and XAUTHORITY, or run "
+                    "'agent-voice-input start' in your current local graphical terminal."
+                )
         return sess
     if sess.kind == "ssh":
         raise RuntimeError(
@@ -348,6 +405,7 @@ def _write_clipboard_fork_safe(
                 proc.wait(timeout=0.2)
             except (OSError, subprocess.SubprocessError):
                 pass
+        finally:
             if proc.stdin is not None:
                 try:
                     proc.stdin.close()
@@ -682,7 +740,7 @@ def _x11_terminal_title_drifted(orig_title: str, cur_title: str) -> bool:
         return False
     o_norm = _X11_SPINNER_PREFIX_RE.sub("", o).strip()
     c_norm = _X11_SPINNER_PREFIX_RE.sub("", c).strip()
-    if o_norm and c_norm and o_norm == c_norm:
+    if not o_norm or not c_norm or o_norm == c_norm:
         return False
     return True
 
@@ -1031,17 +1089,42 @@ class LinuxPlatform:
         env_src = (self.env.get("PULSE_SOURCE") or "").strip()
         eff_cfg = cfg_src if (cfg_src and cfg_src.lower() != "default") else (env_src or "default")
 
+        with self._source_cache_lock:
+            prev_ts = self._source_cache_ts
         pactl_ok, def_src, sources, probe_err = self._get_cached_or_probe_sources(
             force_sync=force_sync, timeout_sec=0.5
         )
-        if err := self._classify_pulse_probe_error(
+        err = self._classify_pulse_probe_error(
             pactl_ok=pactl_ok,
             default_src=def_src,
             sources=sources,
             probe_err=probe_err,
             configured_source=eff_cfg,
             allow_monitor=loopback,
-        ):
+        )
+        if err is not None and not force_sync and prev_ts > 0.0:
+            # When another mic (e.g. built-in laptop mic) kept the source cache healthy,
+            # a missing configured USB mic or selection failure still gets the short 2s
+            # cooldown synchronous re-probe instead of waiting out the full 30s TTL.
+            with self._source_cache_lock:
+                cache_age = (
+                    (time.monotonic() - self._source_cache_ts)
+                    if self._source_cache_ts > 0.0
+                    else 0.0
+                )
+            if cache_age > LINUX_SOURCE_ERROR_CACHE_TTL_SEC:
+                pactl_ok, def_src, sources, probe_err = self._probe_pulse_sources_sync(
+                    timeout_sec=0.5
+                )
+                err = self._classify_pulse_probe_error(
+                    pactl_ok=pactl_ok,
+                    default_src=def_src,
+                    sources=sources,
+                    probe_err=probe_err,
+                    configured_source=eff_cfg,
+                    allow_monitor=loopback,
+                )
+        if err is not None:
             self.last_audio_error = redact_secrets(str(err), self.env, cfg=self.cfg)
             raise err
 
@@ -1959,11 +2042,12 @@ class LinuxPlatform:
             if cancelled_fn():
                 return PasteOutcome(False, False, "cancelled", orig_proc)
 
-            # Re-verify XID + terminal tab title and pass single-shot commit gate BEFORE
-            # touching the clipboard so a winning cancel leaves the original clipboard untouched.
+            # Re-verify terminal tab title FIRST, then active XID, and pass single-shot commit gate
+            # BEFORE touching the clipboard so a winning cancel leaves the original clipboard untouched.
             if waited_mod or waited_settle:
-                cur_xid_pre = self._query_x11_active_xid(deadline=eff_deadline, cap_sec=0.15)
-                if cur_xid_pre != expected_xid or _x11_tab_title_drifted():
+                if _x11_tab_title_drifted() or (
+                    self._query_x11_active_xid(deadline=eff_deadline, cap_sec=0.15) != expected_xid
+                ):
                     return _fallback_clipboard("focus_changed", orig_proc)
             if not _confirm_commit():
                 return PasteOutcome(False, False, "cancelled", orig_proc)
@@ -1978,9 +2062,11 @@ class LinuxPlatform:
                     False, False, "clipboard_failed", orig_proc, used_clipboard_paste=False
                 )
 
-            # Post-write focus recheck before sending synthetic paste chord (commit already won).
-            cur_xid_final = self._query_x11_active_xid(deadline=eff_deadline, cap_sec=0.15)
-            if cur_xid_final != expected_xid or _x11_tab_title_drifted():
+            # Post-write focus recheck: check terminal tab title FIRST, then verify active XID
+            # immediately before sending synthetic paste chord to minimize the TOCTOU window.
+            if _x11_tab_title_drifted() or (
+                self._query_x11_active_xid(deadline=eff_deadline, cap_sec=0.15) != expected_xid
+            ):
                 if fallback_clipboard_text is not None and fallback_clipboard_text != text:
                     self._write_x11_clipboard_bytes(
                         fallback_clipboard_text.encode("utf-8"),

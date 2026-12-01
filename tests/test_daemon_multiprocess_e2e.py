@@ -707,6 +707,7 @@ if _SYNC:
         from agent_voice_input import platform_linux as _linux_mod
 
         _linux_mod._is_local_x11_socket_reachable = lambda _p: True
+        _linux_mod._probe_x11_display_auth = lambda _e, **_kw: (True, "")
 '''
         (harness_dir / "sitecustomize.py").write_text(sitecustomize_src, encoding="utf-8")
 

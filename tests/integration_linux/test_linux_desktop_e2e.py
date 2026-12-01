@@ -1693,18 +1693,50 @@ class TestLinuxDesktopE2E(unittest.TestCase):
         tone_wav = tmp_dir / "speech.wav"
         tone_wav.write_bytes(_make_sine_wav_bytes(duration_sec=1.1, freq_hz=440.0, amplitude=0.5))
 
-        def _run_fast_toggle(*extra_args: str) -> subprocess.CompletedProcess[str]:
+        def _make_fast_cli_env() -> dict[str, str]:
             cli_env = dict(daemon_env)
             cli_env.pop("AGENT_VOICE_INPUT_CONFIG", None)
+            cli_env.pop("AGENT_VOICE_INPUT_HOME", None)
+            cli_env.pop("AGENT_VOICE_INPUT_RUNTIME_DIR", None)
+            return cli_env
+
+        def _run_fast_toggle(*extra_args: str) -> subprocess.CompletedProcess[str]:
             return subprocess.run(
                 [sys.executable, str(BIN_CLI), "toggle", *extra_args],
                 stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
-                env=cli_env,
+                env=_make_fast_cli_env(),
                 timeout=15.0,
                 check=False,
             )
+
+        # [P2-R2-4] Verify the real _entry.py fast path is genuinely traversed (without importing
+        # agent_voice_input.cli) when only HOME and XDG_RUNTIME_DIR are isolated.
+        fast_probe = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                (
+                    "import sys; from agent_voice_input._entry import main; "
+                    "rc = main(['cancel']); "
+                    "assert 'agent_voice_input.cli' not in sys.modules, 'fast path unexpectedly imported cli.py'; "
+                    "raise SystemExit(rc)"
+                ),
+            ],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            env=_make_fast_cli_env(),
+            timeout=10.0,
+            check=False,
+        )
+        self.assertEqual(
+            fast_probe.returncode,
+            0,
+            f"_entry.py fast path failed or imported cli.py: stdout={fast_probe.stdout!r} stderr={fast_probe.stderr!r}",
+        )
+        self.assertIn("not cancelled", fast_probe.stdout.lower())
 
         def _wait_utterance_done(prev_seq: int) -> dict[str, Any]:
             def _check() -> dict[str, Any] | None:
@@ -2114,6 +2146,74 @@ class TestLinuxDesktopE2E(unittest.TestCase):
         self.assertIsNone(daemon_proc.poll(), "stale DISPLAY restart MUST NOT kill running local daemon!")
         st_alive2 = send_control_command(rt_dir, {"cmd": "status"}, timeout_sec=2.0)
         self.assertTrue(st_alive2.get("ok"), f"local daemon unresponsive after stale DISPLAY refusal: {st_alive2}")
+
+        # 6c. [P1-R2-4] Live authenticated Xvfb socket with stale/wrong XAUTHORITY -> `restart` MUST exit 1
+        #     with x11_auth_failed and keep the healthy local daemon running!
+        xvfb_bin = shutil.which("Xvfb")
+        xauth_bin = shutil.which("xauth")
+        xprop_bin = shutil.which("xprop")
+        if xvfb_bin and xauth_bin and xprop_bin:
+            auth_dpy_num = next(
+                (n for n in range(181, 230) if not Path(f"/tmp/.X11-unix/X{n}").exists()),
+                None,
+            )
+            self.assertIsNotNone(auth_dpy_num, "no free X11 display number for authenticated Xvfb test")
+            auth_dpy = f":{auth_dpy_num}"
+            good_auth = tmp_dir / "good.Xauthority"
+            bad_auth = tmp_dir / "bad.Xauthority"
+            r_g = subprocess.run(
+                [xauth_bin, "-f", str(good_auth), "add", auth_dpy, ".", "11223344556677889900aabbccddeeff"],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=5.0,
+                check=False,
+            )
+            self.assertEqual(r_g.returncode, 0, f"xauth good failed: {r_g.stderr!r}")
+            r_b = subprocess.run(
+                [xauth_bin, "-f", str(bad_auth), "add", auth_dpy, ".", "00000000000000000000000000000000"],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=5.0,
+                check=False,
+            )
+            self.assertEqual(r_b.returncode, 0, f"xauth bad failed: {r_b.stderr!r}")
+            auth_xvfb = subprocess.Popen(
+                [xvfb_bin, auth_dpy, "-auth", str(good_auth), "-screen", "0", "800x600x24"],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+            self.addCleanup(_terminate_proc, auth_xvfb)
+            _wait_until(
+                lambda: Path(f"/tmp/.X11-unix/X{auth_dpy_num}").exists(),
+                timeout=5.0,
+                interval=0.05,
+                desc=f"authenticated Xvfb {auth_dpy} socket",
+            )
+            bad_auth_env = dict(gnome_env)
+            bad_auth_env["DISPLAY"] = auth_dpy
+            bad_auth_env["XAUTHORITY"] = str(bad_auth)
+            p_bad_auth = subprocess.run(
+                [sys.executable, str(BIN_CLI), "restart"],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                env=bad_auth_env,
+                timeout=10.0,
+                check=False,
+            )
+            self.assertEqual(
+                p_bad_auth.returncode,
+                1,
+                f"expected bad XAUTHORITY restart exit 1, got {p_bad_auth.returncode}: {p_bad_auth.stderr!r}",
+            )
+            self.assertIn("x11_auth_failed", (p_bad_auth.stderr or "").lower())
+            self.assertIsNone(daemon_proc.poll(), "bad XAUTHORITY restart MUST NOT kill running local daemon!")
+            st_alive3 = send_control_command(rt_dir, {"cmd": "status"}, timeout_sec=2.0)
+            self.assertTrue(st_alive3.get("ok"), f"local daemon unresponsive after bad XAUTHORITY refusal: {st_alive3}")
 
         # 7. SSH `doctor --json` marks desktop checks SKIP without failing host checks.
         p_doc = subprocess.run(
