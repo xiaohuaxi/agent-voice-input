@@ -272,7 +272,7 @@ class _LocalResponsesServer:
         self.port = self._httpd.server_address[1]
         self._register_loopback_port(self.port)
         self.base_url = f"http://127.0.0.1:{self.port}/backend-api/codex"
-        self._thread = threading.Thread(target=self._httpd.serve_forever, daemon=True)
+        self._thread = threading.Thread(target=self._httpd.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
         self._thread.start()
 
     @staticmethod
@@ -1092,7 +1092,7 @@ class RefinerProtocolAndFallbackTests(unittest.TestCase):
         volc_body = f"{pad}{volc_secret} trailing_tail"
         self.assertLess(len(pad), 180)
         self.assertGreater(len(pad) + len(volc_secret), 180)
-        cfg_volc = Config(refiner=RefinerConfig(provider="volcengine"))
+        cfg_volc = Config(refiner=RefinerConfig(provider="volcengine", max_retries=0))
         volc_ref = OpenAICompatibleRefiner(
             cfg_volc,
             resolve_credentials(cfg_volc, env),
@@ -1109,7 +1109,7 @@ class RefinerProtocolAndFallbackTests(unittest.TestCase):
 
         gem_body = f"{pad}{gem_secret} trailing_tail"
         self.assertGreater(len(pad) + len(gem_secret), 180)
-        cfg_gem = Config(refiner=RefinerConfig(provider="gemini"))
+        cfg_gem = Config(refiner=RefinerConfig(provider="gemini", max_retries=0))
         gem_ref = GeminiRefiner(
             cfg_gem,
             resolve_credentials(cfg_gem, env),

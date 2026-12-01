@@ -331,7 +331,7 @@ class KeepAlivePoolAndBoundedDnsTests(unittest.TestCase):
 
         srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _OkHandler)
         port = srv.server_address[1]
-        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
         th.start()
         try:
             with (
@@ -1142,7 +1142,7 @@ class HttpProxyKeepAliveTests(unittest.TestCase):
 
         direct_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _DirectOriginHandler)
         direct_port = direct_srv.server_address[1]
-        direct_th = threading.Thread(target=direct_srv.serve_forever, daemon=True)
+        direct_th = threading.Thread(target=direct_srv.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
         direct_th.start()
         try:
             proxy_url = f"http://bob:p%3Ass@127.0.0.1:{proxy.port}"
@@ -1502,7 +1502,7 @@ class HttpProxyKeepAliveTests(unittest.TestCase):
 
         direct_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _DirectProbeHandler)
         direct_port = direct_srv.server_address[1]
-        direct_th = threading.Thread(target=direct_srv.serve_forever, daemon=True)
+        direct_th = threading.Thread(target=direct_srv.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
         direct_th.start()
 
         with tempfile.TemporaryDirectory(prefix="avi-pauth-strip-") as td:

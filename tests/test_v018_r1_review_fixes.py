@@ -795,7 +795,7 @@ class TestV018R1ReviewFixes(unittest.TestCase):
                     self.close_connection = True
 
         srv = _LoopbackHttpServer(("127.0.0.1", 0), _SseHandler)
-        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
         th.start()
         try:
             cfg = Config(
@@ -1197,11 +1197,12 @@ class TestV018R1ReviewFixes(unittest.TestCase):
                 archive=ArchiveConfig(save_audio=True, save_transcripts=True, audio_max_count=10),
                 refiner=RefinerConfig(provider="off"),
             )
-            # Slow fake ffmpeg taking 4.2s (> legacy 4.0s cap) before emitting a valid output file.
+            # Slow fake ffmpeg taking 0.25s before emitting a valid output file;
+            # spy wait_recording_archives to verify once waits with timeout_sec=None (no legacy 4.0s cap).
             slow_ffmpeg = root / "slow_ffmpeg_ok.sh"
             slow_ffmpeg.write_text(
                 "#!/bin/sh\n"
-                "sleep 4.2\n"
+                "sleep 0.25\n"
                 "for last; do :; done\n"
                 "printf 'ID3-FAKE-MP3-DATA' > \"$last\"\n"
                 "exit 0\n",
@@ -1210,7 +1211,9 @@ class TestV018R1ReviewFixes(unittest.TestCase):
             os.chmod(slow_ffmpeg, 0o700)
 
             spawned_threads: list[threading.Thread] = []
+            seen_wait_timeouts: list[float | None] = []
             orig_spawn = audio_mod.spawn_utterance_archive
+            orig_wait = audio_mod.wait_recording_archives
 
             def _spy_spawn(**kw):
                 th = orig_spawn(**kw)
@@ -1218,10 +1221,15 @@ class TestV018R1ReviewFixes(unittest.TestCase):
                     spawned_threads.append(th)
                 return th
 
+            def _spy_wait(threads, *, timeout_sec=None):
+                seen_wait_timeouts.append(timeout_sec)
+                return orig_wait(threads, timeout_sec=timeout_sec)
+
             t0 = time.monotonic()
             with (
                 mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value=str(slow_ffmpeg)),
                 mock.patch("agent_voice_input.daemon_pipeline.spawn_utterance_archive", side_effect=_spy_spawn),
+                mock.patch("agent_voice_input.daemon_pipeline.wait_recording_archives", side_effect=_spy_wait),
             ):
                 res = run_pipeline_once(
                     wav,
@@ -1235,7 +1243,8 @@ class TestV018R1ReviewFixes(unittest.TestCase):
                 )
             elapsed = time.monotonic() - t0
             self.assertTrue(res.ok)
-            self.assertGreaterEqual(elapsed, 4.1)
+            self.assertEqual(seen_wait_timeouts, [None], "once must wait for archives with timeout_sec=None")
+            self.assertGreaterEqual(elapsed, 0.2)
             self.assertEqual(len(spawned_threads), 1)
             self.assertFalse(spawned_threads[0].is_alive(), "once must wait until archive thread finishes")
 

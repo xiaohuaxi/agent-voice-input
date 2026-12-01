@@ -66,6 +66,7 @@ from agent_voice_input._tmux import (  # noqa: E402
     probe_tmux_snapshot,
     resolve_tmux_bin,
 )
+from agent_voice_input.platform_common import PasteOutcome  # noqa: E402
 from agent_voice_input.platform_wsl import (  # noqa: E402
     FfmpegWavRecorder,
     ForegroundWindow,
@@ -93,6 +94,25 @@ class _StubAsr(BaseAsrProvider):
 
 
 class MacOSPlatformAndGhosttyTests(unittest.TestCase):
+    _shared_shim_tmpdir: tempfile.TemporaryDirectory[str] | None = None
+    _shared_shim_bin: Path | None = None
+    _shared_shim_env: dict[str, str] | None = None
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        super().setUpClass()
+        cls._shared_shim_tmpdir = None
+        cls._shared_shim_bin = None
+        cls._shared_shim_env = None
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        if cls._shared_shim_tmpdir is not None:
+            cls._shared_shim_tmpdir.cleanup()
+            cls._shared_shim_tmpdir = None
+        cls._shared_shim_bin = None
+        cls._shared_shim_env = None
+        super().tearDownClass()
     def test_macos_audio_device_config_and_env_precedence(self) -> None:
         # Default is 'default' -> ':default'
         default_cfg = Config()
@@ -2831,6 +2851,8 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
                     time.sleep(0.02)
                 self.assertEqual(rescued_texts, ["保留已有语音不丢字"])
                 self.assertEqual(daemon_lost_perm.state, "idle")
+                self.assertTrue(daemon_lost_perm.last_result.get("ok"), daemon_lost_perm.last_result)
+                self.assertIn("done", [h[0] for h in lost_perm_huds])
             finally:
                 daemon_lost_perm.close()
 
@@ -2845,156 +2867,154 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
                 self.fail(f"AGENT_VOICE_INPUT_CI_NO_SKIP=1: {reason}")
             self.skipTest(reason)
 
+    def _ensure_shared_real_mac_shim(self) -> tuple[Path, dict[str, str]]:
+        cls = type(self)
+        if cls._shared_shim_tmpdir is None:
+            cls._shared_shim_tmpdir = tempfile.TemporaryDirectory(prefix="avi-test-mac-shim-")
+        tmp = Path(cls._shared_shim_tmpdir.name)
+        isolated_env = {
+            **os.environ,
+            "HOME": str(tmp),
+            "XDG_CACHE_HOME": str(tmp / "cache"),
+            "AGENT_VOICE_INPUT_CACHE_DIR": str(tmp / "shim_cache"),
+        }
+        bin_path, err = compile_mac_shim(env=isolated_env, cache_dir=tmp / "shim_cache")
+        self.assertEqual(err, "", f"mac_shim failed to compile: {err}")
+        self.assertIsNotNone(bin_path)
+        assert bin_path is not None
+        self.assertTrue(bin_path.is_file())
+        cls._shared_shim_bin = bin_path
+        cls._shared_shim_env = isolated_env
+        return bin_path, isolated_env
+
     def test_real_swiftc_compiles_mac_shim_and_passes_self_check(self) -> None:
         self._require_macos_swiftc()
-        with tempfile.TemporaryDirectory() as td:
-            tmp = Path(td)
-            isolated_env = {
-                **os.environ,
-                "HOME": str(tmp),
-                "XDG_CACHE_HOME": str(tmp / "cache"),
-                "AGENT_VOICE_INPUT_CACHE_DIR": str(tmp / "shim_cache"),
-            }
-            bin_path, err = compile_mac_shim(env=isolated_env, cache_dir=tmp / "shim_cache")
-            self.assertEqual(err, "", f"mac_shim failed to compile: {err}")
-            self.assertIsNotNone(bin_path)
-            assert bin_path is not None
-            self.assertTrue(bin_path.is_file())
+        bin_path, isolated_env = self._ensure_shared_real_mac_shim()
 
-            proc = subprocess.run(
-                [str(bin_path), "--self-check"],
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                text=True,
-                env=isolated_env,
-                timeout=10,
-                check=False,
-            )
-            self.assertEqual(proc.returncode, 0, f"--self-check failed: stderr={proc.stderr!r} stdout={proc.stdout!r}")
-            self.assertNotIn(
-                "synchronous promise fulfillment requested from a background thread",
-                proc.stderr or "",
-                f"--self-check leaked AppKit background promise warning: {proc.stderr!r}",
-            )
-            payload = json.loads(proc.stdout.strip())
-            self.assertTrue(payload.get("ok"))
-            self.assertEqual(payload.get("mode"), "self-check")
-            self.assertEqual(payload.get("rcontrol_vk"), "0x3E")
-            self.assertEqual(payload.get("rcontrol_mask"), "0x2000")
-            aud_st = payload.get("audio_status")
-            self.assertIsInstance(aud_st, dict)
-            self.assertIsInstance(aud_st.get("hal_ok"), bool)
-            self.assertIn(
-                aud_st.get("mic_auth"),
-                {"authorized", "denied", "restricted", "not_determined", "unknown"},
-            )
+        proc = subprocess.run(
+            [str(bin_path), "--self-check"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            env=isolated_env,
+            timeout=10,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, f"--self-check failed: stderr={proc.stderr!r} stdout={proc.stdout!r}")
+        self.assertNotIn(
+            "synchronous promise fulfillment requested from a background thread",
+            proc.stderr or "",
+            f"--self-check leaked AppKit background promise warning: {proc.stderr!r}",
+        )
+        payload = json.loads(proc.stdout.strip())
+        self.assertTrue(payload.get("ok"))
+        self.assertEqual(payload.get("mode"), "self-check")
+        self.assertEqual(payload.get("rcontrol_vk"), "0x3E")
+        self.assertEqual(payload.get("rcontrol_mask"), "0x2000")
+        aud_st = payload.get("audio_status")
+        self.assertIsInstance(aud_st, dict)
+        self.assertIsInstance(aud_st.get("hal_ok"), bool)
+        self.assertIn(
+            aud_st.get("mic_auth"),
+            {"authorized", "denied", "restricted", "not_determined", "unknown"},
+        )
 
-            as_ok, as_payload, as_err = run_mac_shim_audio_status(bin_path, isolated_env, timeout=5.0)
-            self.assertTrue(as_ok, f"--audio-status failed: {as_err!r}")
-            self.assertEqual(as_payload.get("mode"), "audio-status")
-            as_aud = as_payload.get("audio_status")
-            self.assertIsInstance(as_aud, dict)
-            self.assertIsInstance(as_aud.get("hal_ok"), bool)
+        as_ok, as_payload, as_err = run_mac_shim_audio_status(bin_path, isolated_env, timeout=5.0)
+        self.assertTrue(as_ok, f"--audio-status failed: {as_err!r}")
+        self.assertEqual(as_payload.get("mode"), "audio-status")
+        as_aud = as_payload.get("audio_status")
+        self.assertIsInstance(as_aud, dict)
+        self.assertIsInstance(as_aud.get("hal_ok"), bool)
 
     def test_real_swiftc_mac_shim_bridge_headless_smoke(self) -> None:
         self._require_macos_swiftc()
-        with tempfile.TemporaryDirectory() as td:
-            tmp = Path(td)
-            isolated_env = {
-                **os.environ,
-                "HOME": str(tmp),
-                "XDG_CACHE_HOME": str(tmp / "cache"),
-                "AGENT_VOICE_INPUT_CACHE_DIR": str(tmp / "shim_cache"),
-            }
-            bin_path, err = compile_mac_shim(env=isolated_env, cache_dir=tmp / "shim_cache")
-            self.assertEqual(err, "", f"mac_shim failed to compile: {err}")
-            assert bin_path is not None
+        bin_path, isolated_env = self._ensure_shared_real_mac_shim()
 
-            proc = subprocess.Popen(
-                [str(bin_path), "--mode", "bridge"],
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                encoding="utf-8",
-                env=isolated_env,
-            )
-            lines: list[str] = []
-            eof_evt = threading.Event()
+        proc = subprocess.Popen(
+            [str(bin_path), "--mode", "bridge"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            env=isolated_env,
+        )
+        lines: list[str] = []
+        eof_evt = threading.Event()
 
-            def _reader() -> None:
-                assert proc.stdout is not None
-                try:
-                    for raw in proc.stdout:
-                        lines.append(raw)
-                finally:
-                    eof_evt.set()
-
-            reader_th = threading.Thread(target=_reader, daemon=True)
-            reader_th.start()
-
-            def _wait_for_json(predicate: Callable[[dict[str, Any]], bool], timeout: float = 8.0) -> dict[str, Any]:
-                deadline = time.monotonic() + timeout
-                seen = 0
-                while time.monotonic() < deadline:
-                    while seen < len(lines):
-                        ln = lines[seen].strip()
-                        seen += 1
-                        if not ln:
-                            continue
-                        obj = json.loads(ln)
-                        if isinstance(obj, dict) and predicate(obj):
-                            return obj
-                    if eof_evt.is_set() and seen >= len(lines):
-                        break
-                    time.sleep(0.02)
-                self.fail(f"timed out waiting for bridge JSONL; received lines={lines!r}")
-
+        def _reader() -> None:
+            assert proc.stdout is not None
             try:
-                ready = _wait_for_json(lambda m: m.get("event") == "ready")
-                self.assertIsInstance(ready.get("audio_status"), dict)
-                self.assertIn("ui_culture", ready)
-
-                assert proc.stdin is not None
-                for req in (
-                    {"cmd": "ping", "seq_id": 101},
-                    {"cmd": "audio_status", "seq_id": 102},
-                    {"cmd": "fg_window", "seq_id": 103},
-                ):
-                    proc.stdin.write(json.dumps(req) + "\n")
-                proc.stdin.flush()
-
-                ping_rep = _wait_for_json(lambda m: m.get("type") == "reply" and m.get("seq_id") == 101)
-                self.assertTrue(ping_rep.get("ok"))
-                self.assertEqual(ping_rep.get("reply"), "ping")
-                self.assertIsInstance(ping_rep.get("ax_trusted"), bool)
-                self.assertIsInstance(ping_rep.get("audio_status"), dict)
-
-                aud_rep = _wait_for_json(lambda m: m.get("type") == "reply" and m.get("seq_id") == 102)
-                self.assertTrue(aud_rep.get("ok"))
-                self.assertIsInstance(aud_rep.get("audio_status"), dict)
-
-                fg_rep = _wait_for_json(lambda m: m.get("type") == "reply" and m.get("seq_id") == 103)
-                self.assertTrue(fg_rep.get("ok"))
-                self.assertEqual(fg_rep.get("reply"), "fg_window")
-                self.assertIn("process", fg_rep)
-
-                # Closing stdin must trigger graceful bridge exit with code 0 and no zombie.
-                proc.stdin.close()
-                rc = proc.wait(timeout=6.0)
-                stderr_txt = proc.stderr.read() if proc.stderr is not None else ""
-                self.assertEqual(rc, 0, f"bridge did not exit cleanly on stdin EOF: rc={rc}, stderr={stderr_txt!r}")
+                for raw in proc.stdout:
+                    lines.append(raw)
             finally:
-                if proc.poll() is None:
-                    proc.kill()
-                    proc.wait(timeout=3.0)
-                reader_th.join(timeout=2.0)
-                for pipe in (proc.stdin, proc.stdout, proc.stderr):
-                    if pipe is not None:
-                        try:
-                            pipe.close()
-                        except Exception:
-                            pass
+                eof_evt.set()
+
+        reader_th = threading.Thread(target=_reader, daemon=True)
+        reader_th.start()
+
+        def _wait_for_json(predicate: Callable[[dict[str, Any]], bool], timeout: float = 8.0) -> dict[str, Any]:
+            deadline = time.monotonic() + timeout
+            seen = 0
+            while time.monotonic() < deadline:
+                while seen < len(lines):
+                    ln = lines[seen].strip()
+                    seen += 1
+                    if not ln:
+                        continue
+                    obj = json.loads(ln)
+                    if isinstance(obj, dict) and predicate(obj):
+                        return obj
+                if eof_evt.is_set() and seen >= len(lines):
+                    break
+                time.sleep(0.02)
+            self.fail(f"timed out waiting for bridge JSONL; received lines={lines!r}")
+
+        try:
+            ready = _wait_for_json(lambda m: m.get("event") == "ready")
+            self.assertIsInstance(ready.get("audio_status"), dict)
+            self.assertIn("ui_culture", ready)
+
+            assert proc.stdin is not None
+            for req in (
+                {"cmd": "ping", "seq_id": 101},
+                {"cmd": "audio_status", "seq_id": 102},
+                {"cmd": "fg_window", "seq_id": 103},
+            ):
+                proc.stdin.write(json.dumps(req) + "\n")
+            proc.stdin.flush()
+
+            ping_rep = _wait_for_json(lambda m: m.get("type") == "reply" and m.get("seq_id") == 101)
+            self.assertTrue(ping_rep.get("ok"))
+            self.assertEqual(ping_rep.get("reply"), "ping")
+            self.assertIsInstance(ping_rep.get("ax_trusted"), bool)
+            self.assertIsInstance(ping_rep.get("audio_status"), dict)
+
+            aud_rep = _wait_for_json(lambda m: m.get("type") == "reply" and m.get("seq_id") == 102)
+            self.assertTrue(aud_rep.get("ok"))
+            self.assertIsInstance(aud_rep.get("audio_status"), dict)
+
+            fg_rep = _wait_for_json(lambda m: m.get("type") == "reply" and m.get("seq_id") == 103)
+            self.assertTrue(fg_rep.get("ok"))
+            self.assertEqual(fg_rep.get("reply"), "fg_window")
+            self.assertIn("process", fg_rep)
+
+            # Closing stdin must trigger graceful bridge exit with code 0 and no zombie.
+            proc.stdin.close()
+            rc = proc.wait(timeout=6.0)
+            stderr_txt = proc.stderr.read() if proc.stderr is not None else ""
+            self.assertEqual(rc, 0, f"bridge did not exit cleanly on stdin EOF: rc={rc}, stderr={stderr_txt!r}")
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=3.0)
+            reader_th.join(timeout=2.0)
+            for pipe in (proc.stdin, proc.stdout, proc.stderr):
+                if pipe is not None:
+                    try:
+                        pipe.close()
+                    except Exception:
+                        pass
 
     def test_apple_terminal_tab_tty_shim_hwnd_focus_drift_and_daemon_tmux_paste(self) -> None:
         # 1. is_apple_terminal_app & Terminal Automation error summary

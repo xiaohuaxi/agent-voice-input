@@ -290,7 +290,7 @@ class TestBatch3BE2HttpResponseLimit(unittest.TestCase):
 
         srv = _KeepAliveTestServer(("127.0.0.1", 0), _Handler)
         port = srv.server_address[1]
-        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
         th.start()
         base = f"http://127.0.0.1:{port}"
         evict_all_keepalive_connections()

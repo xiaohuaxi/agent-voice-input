@@ -737,7 +737,7 @@ class RemoteSshLoopbackE2ETests(unittest.TestCase):
         server = ThreadingHTTPServer(("127.0.0.1", 0), _LoopbackHandler)
         port = int(server.server_address[1])
         base_url = f"http://127.0.0.1:{port}/v1"
-        srv_thread = threading.Thread(target=server.serve_forever, daemon=True)
+        srv_thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
         srv_thread.start()
 
         sr = 16000

@@ -47,12 +47,7 @@ jobs:
       - name: Install build, coverage, and twine tooling
         run: python -m pip install --upgrade pip coverage build twine
 
-      - name: Run full offline unit tests (strict ResourceWarning, no silent skips)
-        env:
-          AGENT_VOICE_INPUT_CI_NO_SKIP: "1"
-        run: PYTHONPATH=src python -W error::ResourceWarning -m unittest discover -s tests -v
-
-      - name: Run tiered statement & pure-branch coverage gate
+      - name: Run full offline unit tests & tiered statement/branch coverage gate
         env:
           AGENT_VOICE_INPUT_CI_NO_SKIP: "1"
         run: python scripts/check_coverage.py --require-branch -v

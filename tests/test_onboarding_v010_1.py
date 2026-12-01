@@ -2692,7 +2692,7 @@ class OobeP0CliIntegrationTests(unittest.TestCase):
 
         origin_srv = HTTPServer(("127.0.0.1", 0), _OriginHandler)
         origin_port = origin_srv.server_address[1]
-        origin_thr = threading.Thread(target=origin_srv.serve_forever, daemon=True)
+        origin_thr = threading.Thread(target=origin_srv.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
         origin_thr.start()
 
         class _ProxyHandler(BaseHTTPRequestHandler):
@@ -2729,7 +2729,7 @@ class OobeP0CliIntegrationTests(unittest.TestCase):
 
         proxy_srv = HTTPServer(("127.0.0.1", 0), _ProxyHandler)
         proxy_port = proxy_srv.server_address[1]
-        proxy_thr = threading.Thread(target=proxy_srv.serve_forever, daemon=True)
+        proxy_thr = threading.Thread(target=proxy_srv.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
         proxy_thr.start()
 
         try:

@@ -1338,7 +1338,7 @@ class TestCrossLayerHighValueScenarios(unittest.TestCase):
                     self.end_headers()
 
         srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _RedirectApp)
-        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
         t.start()
         try:
             host, port = srv.server_address[:2]

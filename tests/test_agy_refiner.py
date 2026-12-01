@@ -1727,7 +1727,10 @@ class TestAgyRefinerProtocolAndSafety(unittest.TestCase):
 
             # Doctor output for agy ready vs missing
             buf_doc = io.StringIO()
-            with patch.object(sys, "stdout", buf_doc):
+            with (
+                patch.object(sys, "stdout", buf_doc),
+                patch.object(cli, "_doctor_check_platform", lambda _st: None),
+            ):
                 cli._cmd_doctor(cfg, merged_env, as_json=False, ping=False, remote_ping=False)
             doc_out = buf_doc.getvalue()
             self.assertIn("[refiner]   OK agy (model=gemini-4-hydrogen, api=agy-acp, effort=low", doc_out)
@@ -1735,7 +1738,10 @@ class TestAgyRefinerProtocolAndSafety(unittest.TestCase):
 
             buf_miss = io.StringIO()
             env_miss = {"HOME": str(root / "nohome"), "PATH": "", "AGENT_VOICE_INPUT_RUNTIME_DIR": str(rt_dir)}
-            with patch.object(sys, "stdout", buf_miss):
+            with (
+                patch.object(sys, "stdout", buf_miss),
+                patch.object(cli, "_doctor_check_platform", lambda _st: None),
+            ):
                 rc_miss = cli._cmd_doctor(cfg, env_miss, as_json=False, ping=False, remote_ping=False)
             self.assertEqual(rc_miss, 1)
             self.assertIn("[refiner]   FAIL agy", buf_miss.getvalue())

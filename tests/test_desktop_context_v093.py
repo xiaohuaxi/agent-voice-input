@@ -2383,11 +2383,13 @@ class DesktopGuiContextV093Tests(unittest.TestCase):
                 entered_q = threading.Event()
                 release_q = threading.Event()
                 orig_prior_fn = tracker._get_prior_candidates_cached
+                repo_a_real = os.path.realpath(str(repo_a))
 
                 def _block_prior(cwd: str, *, scope: str = "cli"):
                     res_p = orig_prior_fn(cwd, scope=scope)
-                    entered_q.set()
-                    release_q.wait(timeout=5.0)
+                    if os.path.realpath(cwd) == repo_a_real and not entered_q.is_set():
+                        entered_q.set()
+                        release_q.wait(timeout=5.0)
                     return res_p
 
                 race_errs: list[BaseException] = []
