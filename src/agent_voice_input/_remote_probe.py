@@ -936,7 +936,13 @@ def _file_etag(path: str | Path) -> str:
         return ""
 
 
-def _read_bounded_line(f: BinaryIO, max_bytes: int = MAX_LINE_BYTES) -> tuple[bytes, bool]:
+def _read_bounded_line(
+    f: BinaryIO,
+    max_bytes: int = MAX_LINE_BYTES,
+    *,
+    deadline: float | None = None,
+    incomplete_out: list[bool] | None = None,
+) -> tuple[bytes, bool]:
     """Read one ``\\n``-terminated line up to ``max_bytes`` total bytes; drain remainder if exceeded."""
     line = f.readline(max_bytes + 1)
     if not line:
@@ -945,6 +951,10 @@ def _read_bounded_line(f: BinaryIO, max_bytes: int = MAX_LINE_BYTES) -> tuple[by
         return line, False
     if not line.endswith(b"\n"):
         while True:
+            if deadline is not None and time.monotonic() >= deadline:
+                if incomplete_out is not None:
+                    incomplete_out.append(True)
+                return b"", True
             chunk = f.readline(65536)
             if not chunk or chunk.endswith(b"\n"):
                 break
@@ -4702,11 +4712,14 @@ def _clean_jsonl_file(
     codex_saw_item = False
     claude_just_compacted = False
 
+    def _mark_incomplete() -> None:
+        if incomplete_out is not None:
+            incomplete_out.append(True)
+
     if not jsonl_path:
         return [], "", 0
     if deadline is not None and time.monotonic() >= deadline:
-        if incomplete_out is not None:
-            incomplete_out.append(True)
+        _mark_incomplete()
         return [], "", 0
     eff_path = (
         _resolve_safe_transcript_path(cli, jsonl_path, home, wsl=wsl)
@@ -4714,22 +4727,26 @@ def _clean_jsonl_file(
         else (jsonl_path if os.path.isfile(jsonl_path) else "")
     )
     if not eff_path:
+        _mark_incomplete()
         return [], "", 0
 
     try:
         fd = os.open(eff_path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
     except OSError:
+        _mark_incomplete()
         return [], "", 0
     try:
         st_f = os.fstat(fd)
         if not stat.S_ISREG(st_f.st_mode) or st_f.st_uid != os.getuid():
             os.close(fd)
+            _mark_incomplete()
             return [], "", 0
     except OSError:
         try:
             os.close(fd)
         except OSError:
             pass
+        _mark_incomplete()
         return [], "", 0
 
     try:
@@ -4737,10 +4754,16 @@ def _clean_jsonl_file(
             line_no = 0
             while True:
                 if deadline is not None and time.monotonic() >= deadline:
-                    if incomplete_out is not None:
-                        incomplete_out.append(True)
+                    _mark_incomplete()
                     break
-                raw_line, exceeded = _read_bounded_line(f)
+                raw_line, exceeded = _read_bounded_line(
+                    f,
+                    max_bytes=MAX_LINE_BYTES,
+                    deadline=deadline,
+                    incomplete_out=incomplete_out,
+                )
+                if incomplete_out:
+                    break
                 if not raw_line:
                     break
                 if exceeded or not raw_line.endswith(b"\n"):
@@ -4844,6 +4867,7 @@ def _clean_jsonl_file(
                         if turn_ri is not None:
                             turns.append(turn_ri)
     except OSError:
+        _mark_incomplete()
         return [], "", 0
 
     return turns, discovered_cwd, compaction_count
@@ -5251,7 +5275,12 @@ def _read_remote_repo_files(real_cwd: str, max_files: int = S1_MAX_FILES) -> lis
 
 
 def _read_remote_shallow_files(
-    real_cwd: str, home: Path, *, max_files: int = 20, max_entries: int = 200
+    real_cwd: str,
+    home: Path,
+    *,
+    max_files: int = 20,
+    max_entries: int = 200,
+    completed_out: list[bool] | None = None,
 ) -> list[str]:
     if _is_broad_or_unsafe_workspace_dir(real_cwd, home) or _has_git_worktree(real_cwd, home):
         return []
@@ -5263,7 +5292,7 @@ def _read_remote_shallow_files(
         stem, ext = os.path.splitext(name)
         return ext.lower() in _SHALLOW_DOC_AND_CODE_EXTS and 2 <= len(stem.strip()) <= 64
 
-    def _scan_one(dpath: str, *, include_dirs: bool) -> tuple[list[str], list[str]]:
+    def _scan_one(dpath: str, *, include_dirs: bool) -> tuple[list[str], list[str], bool]:
         nonlocal scanned
         files: list[str] = []
         dirs: list[str] = []
@@ -5285,19 +5314,23 @@ def _read_remote_shallow_files(
                     except OSError:
                         continue
         except OSError:
-            return [], []
+            return [], [], False
         files.sort(key=str.lower)
         dirs.sort(key=lambda p: os.path.basename(p).lower())
-        return files, dirs
+        return files, dirs, True
 
-    root_f, sub_d = _scan_one(real_cwd, include_dirs=True)
+    root_f, sub_d, root_ok = _scan_one(real_cwd, include_dirs=True)
+    if not root_ok:
+        return []
     sub_f: list[str] = []
     for sd in sub_d:
         if scanned >= max_entries or len(root_f) + len(sub_f) >= max_files * 2:
             break
-        lf, _ = _scan_one(sd, include_dirs=False)
+        lf, _, _ = _scan_one(sd, include_dirs=False)
         sub_f.extend(lf)
 
+    if completed_out is not None:
+        completed_out.append(True)
     out: list[str] = []
     seen_low: set[str] = set()
     for fn in (*root_f, *sub_f):
@@ -5459,9 +5492,12 @@ def run_probe(
                         files_scan_completed = True
             elif include_repo_files:
                 if _remaining_stage_timeout(REMOTE_GIT_REPO_TIMEOUT_SEC, probe_deadline) is not None:
-                    shallow_files = _read_remote_shallow_files(real_cwd, home)
+                    shallow_done: list[bool] = []
+                    shallow_files = _read_remote_shallow_files(
+                        real_cwd, home, completed_out=shallow_done
+                    )
                     skill_names = _scan_local_skill_names_dir(real_cwd)
-                    files_scan_completed = True
+                    files_scan_completed = bool(shallow_done)
 
     raw_req_v = req.get("v", 1)
     req_v = (

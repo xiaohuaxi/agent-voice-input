@@ -3922,8 +3922,8 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
                 orig_list_ps = SessionTracker._list_darwin_user_ps_rows
                 allowed_roots = {gui_pid, int(meta["client_pid"]), pane_pid, codex_pid}
 
-                def _scoped_real_ps_rows(tracker_self: SessionTracker):
-                    rows = orig_list_ps(tracker_self)
+                def _scoped_real_ps_rows(tracker_self: SessionTracker, *args, **kwargs):
+                    rows = orig_list_ps(tracker_self, *args, **kwargs)
                     if not rows:
                         return rows
                     keep = set(allowed_roots)

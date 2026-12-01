@@ -1342,8 +1342,8 @@ class TmuxRealIsolatedIntegrationTests(unittest.TestCase):
         _orig_list_rows = SessionTracker._list_darwin_user_ps_rows
         _iso_markers = (str(self.base), str(self.tmux_tmpdir))
 
-        def _isolated_darwin_ps_rows(tracker_self: SessionTracker):
-            rows = _orig_list_rows(tracker_self)
+        def _isolated_darwin_ps_rows(tracker_self: SessionTracker, *args, **kwargs):
+            rows = _orig_list_rows(tracker_self, *args, **kwargs)
             if rows is None:
                 return None
             return [

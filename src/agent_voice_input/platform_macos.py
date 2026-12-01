@@ -2537,9 +2537,13 @@ class MacOSPlatform(JsonlShimMixin):
             return "", ""
         target_tty = normalize_tty_path(win.tty)
         if not target_tty and allow_pid_single_tty and win.pid > 1:
-            try:
-                rows = SessionTracker(env=self.env)._list_darwin_user_ps_rows()
-            except Exception:
+            ps_to = _remaining_fg_timeout(1.5, self._current_fg_deadline())
+            if ps_to is not None:
+                try:
+                    rows = SessionTracker(env=self.env)._list_darwin_user_ps_rows(timeout_sec=ps_to)
+                except Exception:
+                    rows = None
+            else:
                 rows = None
             if rows:
                 tab_ttys, desc_pids = collect_darwin_window_pty_tree(rows, win.pid)

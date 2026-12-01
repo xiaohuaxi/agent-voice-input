@@ -8080,9 +8080,9 @@ class TestColdStartBudgetAndAgyDiskSupplement(unittest.TestCase):
             orig_read_line = rp_mod._read_bounded_line
             read_calls = {"n": 0}
 
-            def _slow_read_line(f: Any) -> tuple[bytes, bool]:
+            def _slow_read_line(f: Any, *args: Any, **kwargs: Any) -> tuple[bytes, bool]:
                 read_calls["n"] += 1
-                res = orig_read_line(f)
+                res = orig_read_line(f, *args, **kwargs)
                 # Advance past probe_budget_sec=2.0 mid-file (after line 2, before EOF)
                 if read_calls["n"] == 2:
                     clock["t"] = 2.5
@@ -8188,9 +8188,9 @@ class TestColdStartBudgetAndAgyDiskSupplement(unittest.TestCase):
             orig_rl = rp_mod._read_bounded_line
             rl_n = {"n": 0}
 
-            def _expire_mid_prior(f: Any) -> tuple[bytes, bool]:
+            def _expire_mid_prior(f: Any, *args: Any, **kwargs: Any) -> tuple[bytes, bool]:
                 rl_n["n"] += 1
-                res = orig_rl(f)
+                res = orig_rl(f, *args, **kwargs)
                 if rl_n["n"] == 2:
                     clock2["t"] = 2.5
                 return res
@@ -8382,6 +8382,276 @@ class TestColdStartBudgetAndAgyDiskSupplement(unittest.TestCase):
                 self.assertFalse(ok4)
                 self.assertTrue(b4.incomplete)
                 self.assertFalse(b4.transient_error)
+
+    def test_remote_probe_jsonl_oserror_marks_incomplete_and_preserves_existing_context(self) -> None:
+        from agent_voice_input.config import RemoteConfig, RemoteHostConfig
+        from agent_voice_input.session_ctx import SessionTracker
+
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td) / "home"
+            repo = home / "repos" / "eio-repo"
+            repo.mkdir(parents=True)
+            sid = "88888888-1111-4111-8111-111111111111"
+            cx_dir = home / ".codex" / "sessions" / "2026" / "05" / "04"
+            cx_dir.mkdir(parents=True)
+            jf = cx_dir / f"rollout-2026-05-04T10-00-00-{sid}.jsonl"
+            turn_lines = [
+                json.dumps({"type": "session_meta", "payload": {"id": sid, "source": "cli", "cwd": str(repo)}}),
+                json.dumps(
+                    {
+                        "type": "event_msg",
+                        "payload": {"type": "item_completed", "item": {"type": "UserMessage", "text": "initial question"}},
+                    }
+                ),
+                json.dumps(
+                    {
+                        "type": "event_msg",
+                        "payload": {"type": "item_completed", "item": {"type": "AgentMessage", "text": "initial answer"}},
+                    }
+                ),
+            ]
+            jf.write_text("\n".join(turn_lines) + "\n", encoding="utf-8")
+
+            host_cfg = RemoteHostConfig(name="devbox", ssh_target="u@devbox")
+            tracker = SessionTracker(remote_cfg=RemoteConfig(hosts=(host_cfg,)), env={"HOME": str(home)})
+            try:
+                resp1 = rp_mod.run_probe(
+                    {"v": 2, "token": sid, "cli": "codex", "include_git": False},
+                    env={"HOME": str(home)},
+                    home_dir=home,
+                    proc_root=Path(td) / "no_proc",
+                )
+                self.assertTrue(resp1.get("ok"))
+                self.assertFalse(resp1.get("transcript_incomplete"))
+                etag1 = str(resp1.get("etag") or "")
+                self.assertTrue(etag1)
+
+                st1 = tracker._apply_remote_probe_response(host_cfg, resp1)
+                assert st1 is not None
+                self.assertEqual(st1.remote_etag, etag1)
+                self.assertEqual(
+                    st1.clean_turns,
+                    [("user", "initial question"), ("assistant", "initial answer")],
+                )
+
+                # Mutate file so stat yields a new ETag, then inject OSError during readline()
+                turn_lines.append(
+                    json.dumps(
+                        {
+                            "type": "event_msg",
+                            "payload": {"type": "item_completed", "item": {"type": "UserMessage", "text": "follow up"}},
+                        }
+                    )
+                )
+                jf.write_text("\n".join(turn_lines) + "\n", encoding="utf-8")
+
+                orig_fdopen = rp_mod.os.fdopen
+
+                class _FailingReader:
+                    def __init__(self, inner: Any) -> None:
+                        self._inner = inner
+
+                    def __enter__(self) -> "_FailingReader":
+                        self._inner.__enter__()
+                        return self
+
+                    def __exit__(self, *exc: Any) -> Any:
+                        return self._inner.__exit__(*exc)
+
+                    def readline(self, size: int = -1) -> bytes:
+                        raise OSError("simulated read error")
+
+                with patch.object(
+                    rp_mod.os,
+                    "fdopen",
+                    side_effect=lambda fd, mode="r", *a, **kw: _FailingReader(orig_fdopen(fd, mode, *a, **kw)),
+                ):
+                    resp_err = rp_mod.run_probe(
+                        {
+                            "v": 2,
+                            "token": sid,
+                            "cli": "codex",
+                            "etag": etag1,
+                            "session_key_hint": f"codex:{sid}",
+                            "include_git": False,
+                        },
+                        env={"HOME": str(home)},
+                        home_dir=home,
+                        proc_root=Path(td) / "no_proc",
+                    )
+                self.assertTrue(resp_err.get("ok"))
+                self.assertTrue(resp_err.get("transcript_incomplete"))
+                self.assertEqual(resp_err.get("etag"), "")
+                self.assertEqual(resp_err.get("turns"), [])
+
+                st_err = tracker._apply_remote_probe_response(host_cfg, resp_err)
+                assert st_err is not None
+                self.assertEqual(st_err.remote_etag, etag1)
+                self.assertEqual(
+                    st_err.clean_turns,
+                    [("user", "initial question"), ("assistant", "initial answer")],
+                )
+
+                # Subsequent healthy probe recovers full turns and advances ETag
+                resp_ok = rp_mod.run_probe(
+                    {
+                        "v": 2,
+                        "token": sid,
+                        "cli": "codex",
+                        "etag": st_err.remote_etag,
+                        "session_key_hint": f"codex:{sid}",
+                        "include_git": False,
+                    },
+                    env={"HOME": str(home)},
+                    home_dir=home,
+                    proc_root=Path(td) / "no_proc",
+                )
+                self.assertTrue(resp_ok.get("ok"))
+                self.assertFalse(resp_ok.get("transcript_incomplete"))
+                st_ok = tracker._apply_remote_probe_response(host_cfg, resp_ok)
+                assert st_ok is not None
+                self.assertNotEqual(st_ok.remote_etag, etag1)
+                self.assertEqual(len(st_ok.clean_turns), 3)
+                self.assertEqual(st_ok.clean_turns[-1], ("user", "follow up"))
+
+                # Valid 0-byte empty transcript still syncs normally with transcript_incomplete=False and non-empty ETag
+                sid_empty = "88888888-2222-4222-8222-222222222222"
+                empty_jf = _write_claude_jsonl(home, str(repo), sid_empty, [])
+                empty_jf.write_text("", encoding="utf-8")
+                self.assertEqual(empty_jf.stat().st_size, 0)
+                resp_empty = rp_mod.run_probe(
+                    {"v": 2, "token": sid_empty, "cli": "claude", "include_git": False},
+                    env={"HOME": str(home)},
+                    home_dir=home,
+                    proc_root=Path(td) / "no_proc",
+                )
+                self.assertTrue(resp_empty.get("ok"))
+                self.assertFalse(resp_empty.get("transcript_incomplete"))
+                self.assertTrue(resp_empty.get("etag"))
+                self.assertEqual(resp_empty.get("turns"), [])
+            finally:
+                tracker.close()
+
+    def test_remote_probe_oversized_line_drain_aborts_at_deadline(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td) / "home"
+            repo = home / "repos" / "oversized-drain-repo"
+            repo.mkdir(parents=True)
+            sid = "99999999-1111-4111-8111-111111111111"
+            cx_dir = home / ".codex" / "sessions" / "2026" / "05" / "04"
+            cx_dir.mkdir(parents=True)
+            jf = cx_dir / f"rollout-2026-05-04T10-00-00-{sid}.jsonl"
+            # Small 320 KiB oversized single line when MAX_LINE_BYTES is patched down to 256
+            meta_line = (
+                json.dumps({"type": "session_meta", "payload": {"id": sid, "source": "cli", "cwd": str(repo)}})
+                + "\n"
+            )
+            oversized_line = ("x" * (65536 * 5)) + "\n"
+            trailing_turn = (
+                json.dumps(
+                    {
+                        "type": "event_msg",
+                        "payload": {"type": "item_completed", "item": {"type": "UserMessage", "text": "after huge"}},
+                    }
+                )
+                + "\n"
+            )
+            jf.write_text(meta_line + oversized_line + trailing_turn, encoding="utf-8")
+
+            clock = {"t": 0.0}
+            drain_reads = {"n": 0}
+            orig_fdopen = rp_mod.os.fdopen
+
+            class _CountingReader:
+                def __init__(self, inner: Any) -> None:
+                    self._inner = inner
+
+                def __enter__(self) -> "_CountingReader":
+                    self._inner.__enter__()
+                    return self
+
+                def __exit__(self, *exc: Any) -> Any:
+                    return self._inner.__exit__(*exc)
+
+                def readline(self, size: int = -1) -> bytes:
+                    data = self._inner.readline(size)
+                    if size == 65536:
+                        drain_reads["n"] += 1
+                        if drain_reads["n"] == 2:
+                            clock["t"] = 2.5
+                    return data
+
+            with (
+                patch.object(rp_mod, "MAX_LINE_BYTES", 256),
+                patch.object(rp_mod.time, "monotonic", side_effect=lambda: clock["t"]),
+                patch.object(
+                    rp_mod.os,
+                    "fdopen",
+                    side_effect=lambda fd, mode="r", *a, **kw: _CountingReader(orig_fdopen(fd, mode, *a, **kw)),
+                ),
+            ):
+                resp = rp_mod.run_probe(
+                    {
+                        "v": 2,
+                        "token": sid,
+                        "cli": "codex",
+                        "include_git": False,
+                        "probe_budget_sec": 2.0,
+                    },
+                    env={"HOME": str(home)},
+                    home_dir=home,
+                    proc_root=Path(td) / "no_proc",
+                )
+
+            self.assertTrue(resp.get("ok"))
+            self.assertTrue(resp.get("transcript_incomplete"))
+            self.assertEqual(resp.get("etag"), "")
+            self.assertEqual(resp.get("turns"), [])
+            self.assertEqual(drain_reads["n"], 2)
+
+    def test_remote_probe_shallow_files_scandir_oserror_sets_files_included_false(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td) / "home"
+            plain_dir = home / "repos" / "non-git-scandir-err"
+            plain_dir.mkdir(parents=True)
+            sid = "aaaaaaaa-2222-4222-8222-222222222222"
+            cx_dir = home / ".codex" / "sessions" / "2026" / "05" / "04"
+            cx_dir.mkdir(parents=True)
+            (cx_dir / f"rollout-2026-05-04T10-00-00-{sid}.jsonl").write_text(
+                json.dumps({"type": "session_meta", "payload": {"id": sid, "source": "cli", "cwd": str(plain_dir)}})
+                + "\n",
+                encoding="utf-8",
+            )
+
+            real_plain = os.path.realpath(str(plain_dir))
+            orig_scandir = rp_mod.os.scandir
+
+            def _fail_root_scandir(path: Any = ".") -> Any:
+                if os.path.realpath(str(path)) == real_plain:
+                    raise OSError("simulated mount unreadable")
+                return orig_scandir(path)
+
+            with patch.object(rp_mod.os, "scandir", side_effect=_fail_root_scandir):
+                resp_err = rp_mod.run_probe(
+                    {"v": 2, "token": sid, "cli": "codex", "probe_budget_sec": 5.0},
+                    env={"HOME": str(home)},
+                    home_dir=home,
+                    proc_root=Path(td) / "no_proc",
+                )
+            self.assertTrue(resp_err.get("ok"))
+            self.assertEqual(resp_err.get("shallow_files"), [])
+            self.assertFalse(resp_err.get("files_included"))
+
+            # Healthy empty non-Git workspace still reports files_included=True
+            resp_ok = rp_mod.run_probe(
+                {"v": 2, "token": sid, "cli": "codex", "probe_budget_sec": 5.0},
+                env={"HOME": str(home)},
+                home_dir=home,
+                proc_root=Path(td) / "no_proc",
+            )
+            self.assertTrue(resp_ok.get("ok"))
+            self.assertEqual(resp_ok.get("shallow_files"), [])
+            self.assertTrue(resp_ok.get("files_included"))
 
 
 if __name__ == "__main__":

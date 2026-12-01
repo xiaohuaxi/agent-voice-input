@@ -509,8 +509,15 @@ def _format_agy_opt_in_tip(
     from .config import detect_codex_local_auth_mode, find_agy_bin
 
     resolved = str(ref_info.get("provider") or "").strip().lower()
-    if resolved == "codex" and detect_codex_local_auth_mode(env) in ("chatgpt", "keyring"):
-        return None
+    if resolved == "codex":
+        raw_auth_mode = ref_info.get("auth_mode")
+        auth_mode = (
+            raw_auth_mode.strip().lower()
+            if isinstance(raw_auth_mode, str) and raw_auth_mode.strip()
+            else detect_codex_local_auth_mode(env)
+        )
+        if auth_mode in ("chatgpt", "keyring"):
+            return None
     if not find_agy_bin(env):
         return None
     cfg_path = _display_config_file_path(cfg, env)

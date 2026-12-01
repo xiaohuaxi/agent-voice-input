@@ -3793,14 +3793,18 @@ class SessionTracker:
             normalize_tty_path(c.client_tty) for c in tmux_snap.clients if c.client_tty
         }
 
-    def _list_darwin_user_ps_rows(self) -> list[tuple[int, int, str, str, list[str]]] | None:
+    def _list_darwin_user_ps_rows(
+        self, *, timeout_sec: float = 1.5
+    ) -> list[tuple[int, int, str, str, list[str]]] | None:
+        if timeout_sec <= 0.0:
+            return None
         try:
             r = subprocess.run(
                 ["ps", "-ww", "-u", str(os.getuid()), "-o", "pid=,ppid=,stat=,tty=,etime=,args="],
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL,
-                timeout=1.5,
+                timeout=timeout_sec,
                 check=False,
             )
         except (OSError, subprocess.SubprocessError):

@@ -1299,6 +1299,93 @@ class TestNestedTimeoutBudgetInvariants(unittest.TestCase):
             self.assertAlmostEqual(seen2[1][1], 0.3, places=3)
             self.assertLess(clock2["t"] + seen2[1][1], origin_outer)
 
+            # Case 3: No-TTY Terminal window + non-empty tmux snapshot -> Darwin ps lookup is clamped to
+            # remaining MACOS_FG_PROBE_BUDGET_SEC and skipped altogether when remaining < 0.05s.
+            non_empty_snap = tmux_mod.TmuxServerSnapshot(
+                clients=(
+                    tmux_mod.TmuxClientInfo(
+                        session_id="$1",
+                        window_id="@1",
+                        pane_id="%1",
+                        client_tty="/dev/ttys009",
+                        client_pid=1001,
+                        socket_path="/tmp/fake-tmux",
+                    ),
+                ),
+                panes=(
+                    tmux_mod.TmuxPaneInfo(
+                        pane_id="%1",
+                        session_id="$1",
+                        window_id="@1",
+                        window_active=True,
+                        pane_active=True,
+                        pane_pid=1002,
+                        pane_tty="/dev/ttys010",
+                        socket_path="/tmp/fake-tmux",
+                        current_path="/tmp",
+                        pane_title="codex",
+                    ),
+                ),
+            )
+
+            # 3a: Remaining budget 0.5s (< 1.5s default) -> ps lookup receives timeout_sec=0.5
+            clock3 = {"t": 0.0}
+            seen_ps: list[float] = []
+
+            def _fake_osa_no_tty(args: list[str], timeout: float = 2.5) -> object:
+                del args, timeout
+                clock3["t"] += 2.5
+                return type("P", (), {"returncode": 0, "stdout": "at1\x1f42\x1f\x1fTerminal\x1f", "stderr": ""})()
+
+            def _fake_tmux_burn(**kw: object) -> object:
+                del kw
+                clock3["t"] += 0.7
+                return non_empty_snap
+
+            def _fake_ps_rows(tracker_self: object, *, timeout_sec: float = 1.5) -> list[object]:
+                del tracker_self
+                seen_ps.append(float(timeout_sec))
+                return []
+
+            with (
+                mock.patch.object(mac_mod.time, "monotonic", side_effect=lambda: clock3["t"]),
+                mock.patch.object(plat, "_run_osascript", side_effect=_fake_osa_no_tty),
+                mock.patch.object(plat, "_resolve_tmux_exe", return_value="/usr/bin/tmux"),
+                mock.patch.object(mac_mod, "probe_tmux_snapshot", side_effect=_fake_tmux_burn),
+                mock.patch.object(sctx_mod.SessionTracker, "_list_darwin_user_ps_rows", _fake_ps_rows),
+            ):
+                plat.get_foreground_window(hint=hint)
+
+            self.assertEqual(len(seen_ps), 1)
+            self.assertAlmostEqual(seen_ps[0], 0.5, places=3)
+            self.assertLess(clock3["t"] + seen_ps[0], origin_outer)
+
+            # 3b: Remaining budget 0.02s (< 0.05s) -> ps lookup is skipped entirely
+            clock4 = {"t": 0.0}
+
+            def _fake_osa_heavy(args: list[str], timeout: float = 2.5) -> object:
+                del args, timeout
+                clock4["t"] += 3.0
+                return type("P", (), {"returncode": 0, "stdout": "at1\x1f42\x1f\x1fTerminal\x1f", "stderr": ""})()
+
+            def _fake_tmux_heavy(**kw: object) -> object:
+                del kw
+                clock4["t"] += 0.68
+                return non_empty_snap
+
+            with (
+                mock.patch.object(mac_mod.time, "monotonic", side_effect=lambda: clock4["t"]),
+                mock.patch.object(plat, "_run_osascript", side_effect=_fake_osa_heavy),
+                mock.patch.object(plat, "_resolve_tmux_exe", return_value="/usr/bin/tmux"),
+                mock.patch.object(mac_mod, "probe_tmux_snapshot", side_effect=_fake_tmux_heavy),
+                mock.patch.object(
+                    sctx_mod.SessionTracker,
+                    "_list_darwin_user_ps_rows",
+                    side_effect=AssertionError("ps lookup must be skipped when focus budget is exhausted"),
+                ),
+            ):
+                plat.get_foreground_window(hint=hint)
+
 
 if __name__ == "__main__":
     unittest.main()

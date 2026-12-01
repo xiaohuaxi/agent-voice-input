@@ -1545,6 +1545,19 @@ class AgyOptInTipCliTests(unittest.TestCase):
                 "local 'agy' CLI detected",
                 _run_already_running(cfg_auto, env_cgpt, running_pipe=pipe_cgpt_run),
             )
+            # Mismatched shell CODEX_HOME: daemon reports auth_mode="chatgpt" while calling shell has no Codex login
+            self.assertNotIn(
+                "local 'agy' CLI detected",
+                _run_already_running(cfg_auto, env_off, running_pipe=pipe_cgpt_run),
+            )
+            # Reverse mismatch: daemon reports auth_mode="api_key" while calling shell has ChatGPT login
+            pipe_apikey_run = {
+                **pipe_cgpt_run,
+                "refiner": {**pipe_cgpt_run["refiner"], "auth_mode": "api_key"},
+            }
+            txt_already_apikey = _run_already_running(cfg_auto, env_cgpt, running_pipe=pipe_apikey_run)
+            self.assertEqual(txt_already_apikey.count("local 'agy' CLI detected"), 1)
+            self.assertIn("currently using codex", txt_already_apikey)
 
             # Fallback to local pipe_info when running daemon status omits `pipeline`
             txt_already_fallback = _run_already_running(cfg_auto, env_off, running_pipe=None)
