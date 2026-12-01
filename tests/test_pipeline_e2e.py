@@ -478,6 +478,7 @@ class FullPipelineLoopbackE2ETests(unittest.TestCase):
                 "XDG_CACHE_HOME": str(cache_dir),
                 "XDG_RUNTIME_DIR": str(rt_dir),
                 "AGENT_VOICE_INPUT_RUNTIME_DIR": str(rt_dir),
+                "DISPLAY": ":99",
             }
             cfg = Config(
                 config_path=str(cfg_path),

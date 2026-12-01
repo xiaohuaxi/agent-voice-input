@@ -2275,16 +2275,18 @@ class DarwinTmuxGhosttyUnitTests(unittest.TestCase):
                 def poll(self) -> None:
                     return None
 
+            start_env_override = {
+                "HOME": str(root),
+                "XDG_RUNTIME_DIR": str(root / "xdg"),
+                "AGENT_VOICE_INPUT_RUNTIME_DIR": str(rt),
+                "TMUX": "/custom/sock/s1,999,0",
+                "TMUX_PANE": "%7",
+                "DISPLAY": ":99",
+            }
             with (
                 mock.patch.dict(
                     os.environ,
-                    {
-                        "HOME": str(root),
-                        "XDG_RUNTIME_DIR": str(root / "xdg"),
-                        "AGENT_VOICE_INPUT_RUNTIME_DIR": str(rt),
-                        "TMUX": "/custom/sock/s1,999,0",
-                        "TMUX_PANE": "%7",
-                    },
+                    start_env_override,
                     clear=False,
                 ),
                 mock.patch(
@@ -2298,8 +2300,13 @@ class DarwinTmuxGhosttyUnitTests(unittest.TestCase):
                 ),
                 mock.patch("sys.stdout"),
             ):
+                clean_start_env = {
+                    k: v
+                    for k, v in os.environ.items()
+                    if k not in ("SSH_CONNECTION", "SSH_TTY", "WAYLAND_DISPLAY", "XDG_SESSION_TYPE")
+                }
                 ns = cli_mod._build_parser().parse_args(["start"])
-                rc_start = cli_mod._cmd_start(ns, dict(os.environ))
+                rc_start = cli_mod._cmd_start(ns, clean_start_env)
             self.assertEqual(rc_start, 0)
             self.assertNotIn("TMUX", captured_popen_env)
             self.assertNotIn("TMUX_PANE", captured_popen_env)

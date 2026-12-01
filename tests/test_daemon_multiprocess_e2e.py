@@ -713,6 +713,7 @@ if _SYNC:
             "XDG_CACHE_HOME": str(cache_home),
             "XDG_RUNTIME_DIR": str(rt_dir),
             "AGENT_VOICE_INPUT_RUNTIME_DIR": str(rt_dir),
+            "DISPLAY": ":99",
             "PYTHONPATH": f"{SRC_ROOT}{os.pathsep}{harness_dir}",
             "PYTHONUNBUFFERED": "1",
             "PYTHONWARNINGS": "error::ResourceWarning",

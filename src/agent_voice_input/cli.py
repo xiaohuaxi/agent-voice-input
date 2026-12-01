@@ -4906,11 +4906,7 @@ def _cmd_start(
     from .diagnose import read_redacted_log_tail
     from .platform_macos import classify_macos_mic_permission
 
-    if linux_err := _linux_desktop_preflight(env):
-        print(linux_err, file=sys.stderr, flush=True)
-        return 1
-
-    rt_dir = get_runtime_dir(env, create=True)
+    rt_dir_probe = get_runtime_dir(env, create=False)
     passed_flags = [f for f, attr in _CLI_OVERRIDE_FLAGS if getattr(args, attr, None)]
     has_overrides = bool(passed_flags)
     creds: ProviderCredentials | None = None
@@ -4928,7 +4924,7 @@ def _cmd_start(
         if ph_state.refiner_key or inv_state.refiner_key:
             pipe_info["refiner"]["ready"] = False
         asr_ready = bool(pipe_info["asr"]["ready"])
-    st = probe_daemon_status(rt_dir, timeout_sec=1.0)
+    st = probe_daemon_status(rt_dir_probe, timeout_sec=1.0) if rt_dir_probe.is_dir() else {"ok": False, "state": "stopped"}
     if st.get("ok"):
         _warn_degraded_shim(st)
         cfg_arg_for_sig = getattr(args, "config", None) or (cfg.config_path if cfg is not None and cfg.config_path else None)
@@ -5001,10 +4997,14 @@ def _cmd_start(
             cfg=cfg,
         )
         print(
-            f"error: cannot verify daemon state in {rt_dir}: {err_note}",
+            f"error: cannot verify daemon state in {rt_dir_probe}: {err_note}",
             file=sys.stderr,
         )
         return 1
+    if linux_err := _linux_desktop_preflight(env):
+        print(linux_err, file=sys.stderr, flush=True)
+        return 1
+    rt_dir = get_runtime_dir(env, create=True)
     child_env = _build_daemon_child_env(os.environ)
     from .audio_proc import resolve_ffmpeg_bin
 

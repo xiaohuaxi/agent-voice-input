@@ -3833,7 +3833,11 @@ class DaemonStateMachineAndSocketTests(unittest.TestCase):
             root = Path(td)
             rt = root / "rt"
             rt.mkdir()
-            env = {"HOME": str(root), "AGENT_VOICE_INPUT_RUNTIME_DIR": str(rt)}
+            env = {
+                "HOME": str(root),
+                "AGENT_VOICE_INPUT_RUNTIME_DIR": str(rt),
+                "DISPLAY": ":99",
+            }
 
             # 1. `start` when already running: prints aligned reload hint with or without CLI overrides
             buf_plain = io.StringIO()

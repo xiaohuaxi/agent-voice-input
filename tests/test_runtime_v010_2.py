@@ -313,7 +313,7 @@ class RuntimeHygieneAndGateV0102Tests(unittest.TestCase):
 
                 err_rst = io.StringIO()
                 with (
-                    mock.patch.dict(os.environ, env_race, clear=True),
+                    mock.patch.dict(os.environ, {**env_race, "DISPLAY": ":99"}, clear=True),
                     mock.patch.object(cli_mod, "_macos_gui_preflight", return_value=cli_mod._MacosGuiPreflight(checked=False)),
                     mock.patch.object(cli_mod, "_cmd_stop", return_value=0),
                     mock.patch.object(cli_mod, "_wait_daemon_lock_free", return_value=False),
@@ -335,6 +335,7 @@ class RuntimeHygieneAndGateV0102Tests(unittest.TestCase):
             env = {
                 "HOME": str(iso_home),
                 "AGENT_VOICE_INPUT_RUNTIME_DIR": str(rt),
+                "DISPLAY": ":99",
                 "DASHSCOPE_API_KEY": "sk-unit-dummy-000000",
             }
             expected_text = "修复后的终端语音文本"

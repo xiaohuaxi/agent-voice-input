@@ -393,6 +393,28 @@ class TestLinuxCliSubcommands(unittest.TestCase):
             self.assertIn("SSH", err_st.getvalue())
             self.assertFalse(rt.exists())
 
+            # Already-running local daemon: `start` remains idempotent (read-only status report)
+            rt_live = Path(td) / "rt_live"
+            rt_live.mkdir(mode=0o700)
+            out_alr = io.StringIO()
+            with (
+                mock.patch.object(cli_mod.sys, "platform", "linux"),
+                mock.patch.dict(
+                    os.environ,
+                    {**ssh_env, "AGENT_VOICE_INPUT_RUNTIME_DIR": str(rt_live)},
+                    clear=True,
+                ),
+                mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=False),
+                mock.patch(
+                    "agent_voice_input.control_ipc.probe_daemon_status",
+                    return_value={"ok": True, "pid": 4242, "state": "idle"},
+                ),
+                mock.patch("sys.stdout", out_alr),
+            ):
+                rc_alr = cli_mod.main(["start"])
+            self.assertEqual(rc_alr, 0)
+            self.assertIn("already running (pid=4242", out_alr.getvalue())
+
     def test_doctor_native_linux_wayland_x11_ssh_and_apt_oneliner(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             base_env = {

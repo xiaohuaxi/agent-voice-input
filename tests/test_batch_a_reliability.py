@@ -1504,9 +1504,10 @@ class TestA5UnifiedDeliveryHudAndDiagnoseContract(unittest.TestCase):
             self.assertFalse(getattr(ctx_file.exception, "_saved_audio_path", ""))
 
             # 2. CLI `retry` delivery exception writes unified telemetry (delivery_status=undelivered_recoverable)
+            cli_env = {**env, "DISPLAY": ":99"}
             err_buf = io.StringIO()
             with (
-                mock.patch.dict(os.environ, env, clear=True),
+                mock.patch.dict(os.environ, cli_env, clear=True),
                 mock.patch("agent_voice_input.daemon.create_platform", return_value=_BoomPlat(_voiced_wav(0.6))),
                 mock.patch("agent_voice_input.daemon_pipeline.create_asr_provider", return_value=_SequenceAsr(["CLI重试投递抛错"])),
                 redirect_stderr(err_buf),
@@ -1518,7 +1519,7 @@ class TestA5UnifiedDeliveryHudAndDiagnoseContract(unittest.TestCase):
             # 3. CLI `once --file` delivery exception writes delivery_status=undelivered_unrecoverable (no retry claim)
             err_once = io.StringIO()
             with (
-                mock.patch.dict(os.environ, env, clear=True),
+                mock.patch.dict(os.environ, cli_env, clear=True),
                 mock.patch("agent_voice_input.daemon.create_platform", return_value=_BoomPlat(_voiced_wav(0.6))),
                 mock.patch("agent_voice_input.daemon_pipeline.create_asr_provider", return_value=_SequenceAsr(["CLI文件投递抛错"])),
                 redirect_stderr(err_once),
