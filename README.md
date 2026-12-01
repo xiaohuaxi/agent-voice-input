@@ -8,7 +8,7 @@
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](https://github.com/xiaohuaxi/agent-voice-input/blob/main/LICENSE)
 
 **Context-aware voice input for CLI coding agents—grounded in your live session, repo, and SSH hosts.**  
-Supports **macOS** and **Windows + WSL2**. Built for **Codex**, **Claude Code**, and **Antigravity CLI (`agy`)**, while working out of the box across desktop IDEs and everyday apps.
+Supports **macOS**, **Ubuntu / Linux desktop (22.04 / 24.04 LTS, GNOME Wayland & X11)**, and **Windows + WSL2**. Built for **Codex**, **Claude Code**, and **Antigravity CLI (`agy`)**, while working out of the box across desktop IDEs and everyday apps.
 
 ```text
 🎙️ What you say casually to your terminal:
@@ -48,7 +48,7 @@ Follow https://github.com/xiaohuaxi/agent-voice-input/blob/main/docs/agent-setup
 (tmp=$(mktemp) && trap 'rm -f "$tmp"' EXIT && curl -fsSL https://raw.githubusercontent.com/xiaohuaxi/agent-voice-input/main/install.sh -o "$tmp" && sh "$tmp")
 ```
 
-*(Already have `uv`? Run `uv tool install --python '>=3.10' agent-voice-input` directly. Need `ffmpeg`? macOS: `brew install ffmpeg` + `xcode-select --install`; WSL2: `sudo apt update && sudo apt install -y ffmpeg`.)*
+*(Already have `uv`? Run `uv tool install --python '>=3.10' agent-voice-input` directly. Host tools: macOS `brew install ffmpeg` + `xcode-select --install`; Ubuntu desktop Wayland `sudo apt install -y ffmpeg pulseaudio-utils wl-clipboard libglib2.0-bin` or X11 `sudo apt install -y ffmpeg pulseaudio-utils x11-utils xclip xdotool libglib2.0-bin` — `install.sh` auto-detects missing tools and prints the exact one-liner; WSL2 `sudo apt update && sudo apt install -y ffmpeg`.)*
 
 <details>
 <summary>Zero-dependency install from git clone (Python &gt;= 3.10 already installed)</summary>
@@ -70,13 +70,18 @@ agent-voice-input init
 #    Mainland China: DASHSCOPE_API_KEY (Bailian: https://bailian.console.aliyun.com/) or DEEPSEEK_API_KEY
 #    Global:         OPENROUTER_API_KEY (https://openrouter.ai/keys), OPENAI_API_KEY, or GEMINI_API_KEY
 #    (Existing local `codex` ChatGPT subscription login is auto-reused first by `auto`,
-#     never Fast; to pin Codex including API-key mode, set `refiner.provider = "codex"`.)
+#     never Fast; to use local `agy`, opt in explicitly with `refiner.provider = "agy"` in config.toml.)
 
-# 3) Verify connectivity & start daemon (first run compiles native shim)
+# 3) Verify connectivity & start daemon (first run compiles native shim on macOS/WSL2)
 agent-voice-input doctor --ping && agent-voice-input start
 ```
 
-- **Default hotkeys**: MacBook built-in keyboards auto-default to **Right Command (`RCommand`)**; desktop Macs (e.g., Mac mini) and Windows/WSL2 default to **Right Ctrl (`RControl`)**. Tap `<= 0.5s` to start/stop; hold `0.8s` to cancel.
+- **Default hotkeys**: MacBook built-in keyboards auto-default to **Right Command (`RCommand`)**; desktop Macs (e.g., Mac mini) and Windows/WSL2 default to **Right Ctrl (`RControl`)** (tap `<= 0.5s` to start/stop; hold `0.8s` to cancel). On **Ubuntu / GNOME**, run `agent-voice-input hotkey setup` (or accept during `init`) to register **`Super+Alt+V`** (toggle) and **`Super+Alt+X`** (cancel) via `gsettings`—zero root, zero `input` group; KDE Plasma users get exact System Settings instructions from `hotkey setup`.
+- **Ubuntu / Linux desktop tips (22.04 & 24.04 LTS, CLI-first)**:
+  - **Wayland global shortcut** (`Super+Alt+V`): conservatively fail-closed (general refinement + clipboard via `wl-copy` with a manual-paste notification, never misbinding background terminals).
+  - **Optional `tmux` pane shortcut (`Alt+V`)**: 1 line in `~/.tmux.conf` (offered during `init`) works identically on Wayland & X11—giving 100% exact CLI repo context and direct `tmux paste-buffer` delivery without touching your clipboard.
+  - **X11 global shortcut**: inspects the active window (`xprop`) for terminal/IDE/app routing and performs focus-verified auto-paste (`xclip` + `xdotool`) with bounded clipboard restore.
+  - Always run `agent-voice-input start` / `restart` in a **local desktop terminal** (SSH/headless sessions are blocked up front without killing a running local desktop daemon; use `once --file <wav> --dry-run` headlessly).
 - **macOS note**: Always run `agent-voice-input start` from your **local GUI terminal** (not over SSH or `launchd`), and grant Microphone (+ Automation/Accessibility as prompted) to that terminal.
 
 ---
@@ -108,7 +113,8 @@ Full 13-provider table, `auto` routing rules, and `config.toml` recipes: [Provid
 ## Daily CLI Cheatsheet
 
 ```bash
-agent-voice-input init [--asr P] [--refiner P] [--hotkey K]   # Initialize ~/.agent-voice-input/
+agent-voice-input init [--asr P] [--refiner P] [--hotkey K]   # Initialize ~/.agent-voice-input/ (GNOME: --setup-hotkey)
+agent-voice-input hotkey setup|status|remove                  # Manage native Linux GNOME shortcuts (KDE instructions)
 agent-voice-input start | restart | stop                      # Manage background daemon
 agent-voice-input status [--history N] [--json]               # Health, active pipeline, archive & hotwords
 agent-voice-input doctor [--ping] [--remote] [--json]         # Audio, shim, credentials, hooks & live ping

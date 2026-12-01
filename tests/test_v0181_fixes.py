@@ -1232,7 +1232,7 @@ class TestOobeFixesV0181(unittest.TestCase):
             home = Path(td) / "fresh_home"
             home.mkdir()
             rt = Path(td) / "rt"
-            env = {"HOME": str(home), "PATH": "", "AGENT_VOICE_INPUT_RUNTIME_DIR": str(rt)}
+            env = {"HOME": str(home), "PATH": "", "AGENT_VOICE_INPUT_RUNTIME_DIR": str(rt), "DISPLAY": ":0"}
 
             class _LiveProc:
                 pid = 51515

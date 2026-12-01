@@ -799,7 +799,7 @@ class TestA6ZeroKeyCurlyQuotesAndInvalidCreds(unittest.TestCase):
                 mock.patch.object(cli_mod, "_run_startup_preflight_ping", return_value=[]),
                 mock.patch("sys.stdout", out_start),
             ):
-                rc_st = cli_mod._cmd_start(args, env, cfg=cfg)
+                rc_st = cli_mod._cmd_start(args, {**env, "DISPLAY": ":0"}, cfg=cfg)
             self.assertEqual(rc_st, 0)
             self.assertIn("DASHSCOPE_API_KEY", out_start.getvalue())
             self.assertIn("non-ASCII", out_start.getvalue())
@@ -1449,7 +1449,7 @@ class AgyOptInTipCliTests(unittest.TestCase):
                 self.assertEqual(rc, 0)
                 return out.getvalue()
 
-            base = {"HOME": str(home), "PATH": str(bin_dir), "AGENT_VOICE_INPUT_RUNTIME_DIR": str(rt)}
+            base = {"HOME": str(home), "PATH": str(bin_dir), "AGENT_VOICE_INPUT_RUNTIME_DIR": str(rt), "DISPLAY": ":0"}
             cfg_auto = Config(config_path=str(cfg_path))
 
             # 1. auto -> off + agy (ready start, restart, and warming-up fallback): exactly 1 Tip each
@@ -1494,7 +1494,13 @@ class AgyOptInTipCliTests(unittest.TestCase):
                 self.assertNotIn("local 'agy' CLI detected", _run_start(cfg_exp, env_ds))
 
             # 6. auto -> off + no agy -> suppressed
-            env_no_agy = {"HOME": str(home), "PATH": "", "AGENT_VOICE_INPUT_RUNTIME_DIR": str(rt), "DOUBAO_SPEECH_API_KEY": "db-unit-key-12345"}
+            env_no_agy = {
+                "HOME": str(home),
+                "PATH": "",
+                "AGENT_VOICE_INPUT_RUNTIME_DIR": str(rt),
+                "DOUBAO_SPEECH_API_KEY": "db-unit-key-12345",
+                "DISPLAY": ":0",
+            }
             self.assertNotIn("local 'agy' CLI detected", _run_start(cfg_auto, env_no_agy))
 
             # 7. Repeat `start` when daemon is already running: emits Tip from the displayed running pipeline

@@ -21,10 +21,8 @@ done
 OS="$(uname -s 2>/dev/null || printf unknown)"
 IS_WSL=0
 [ "$OS" = "Linux" ] && [ -r /proc/version ] && grep -qiE 'microsoft|wsl' /proc/version 2>/dev/null && IS_WSL=1
-if [ "$OS" = "Linux" ] && [ "$IS_WSL" -eq 0 ]; then
-  printf 'Note: Native Linux desktop daemon/hotkeys are not supported yet (CLI works for once --file / SSH).\n'
-elif [ "$OS" != "Darwin" ] && [ "$OS" != "Linux" ]; then
-  printf 'error: unsupported OS (%s). Supports macOS and Windows + WSL2.\n' "$OS" >&2; exit 1
+if [ "$OS" != "Darwin" ] && [ "$OS" != "Linux" ]; then
+  printf 'error: unsupported OS (%s). Supports macOS, Linux (Ubuntu 22.04/24.04), and Windows + WSL2.\n' "$OS" >&2; exit 1
 fi
 
 TMP_UV=""
@@ -142,28 +140,76 @@ else
 fi
 
 MISSING=0
-if ! command -v ffmpeg >/dev/null 2>&1 && [ ! -x /opt/homebrew/bin/ffmpeg ] && [ ! -x /usr/local/bin/ffmpeg ]; then
-  MISSING=1
-  if [ "$OS" = "Darwin" ]; then
-    if command -v brew >/dev/null 2>&1 || [ -x /opt/homebrew/bin/brew ] || [ -x /usr/local/bin/brew ]; then
-      printf '\nMissing ffmpeg. Install with:\n  brew install ffmpeg\n'
-    else
-      printf '\nMissing ffmpeg (Homebrew not found). Install Homebrew first (https://brew.sh), then run:\n  brew install ffmpeg\n'
-    fi
-  elif command -v apt-get >/dev/null 2>&1; then
-    printf '\nMissing ffmpeg. Install with:\n  sudo apt update && sudo apt install -y ffmpeg\n'
-  elif command -v dnf >/dev/null 2>&1; then
-    printf '\nMissing ffmpeg. Install with:\n  sudo dnf install -y ffmpeg\n'
-  elif command -v pacman >/dev/null 2>&1; then
-    printf '\nMissing ffmpeg. Install with:\n  sudo pacman -S ffmpeg\n'
+LINUX_SESS=""
+if [ "$OS" = "Linux" ] && [ "$IS_WSL" -eq 0 ]; then
+  if [ -n "${SSH_CONNECTION:-}" ] || [ -n "${SSH_TTY:-}" ]; then
+    LINUX_SESS="ssh"
+  elif [ -n "${WAYLAND_DISPLAY:-}" ] && [ "${XDG_SESSION_TYPE:-}" != "x11" ] && [ "${XDG_SESSION_TYPE:-}" != "tty" ]; then
+    LINUX_SESS="wayland"
+  elif [ -n "${DISPLAY:-}" ]; then
+    LINUX_SESS="x11"
   else
-    printf '\nMissing ffmpeg. Please install ffmpeg via your system package manager.\n'
+    LINUX_SESS="headless"
   fi
-fi
-if [ "$OS" = "Darwin" ]; then
-  if ! xcode-select -p >/dev/null 2>&1 || ! xcrun --find swiftc >/dev/null 2>&1; then
+  APT_PKGS=""
+  command -v ffmpeg >/dev/null 2>&1 || APT_PKGS="${APT_PKGS} ffmpeg"
+  if [ "$LINUX_SESS" = "wayland" ]; then
+    command -v pactl >/dev/null 2>&1 || APT_PKGS="${APT_PKGS} pulseaudio-utils"
+    command -v wl-copy >/dev/null 2>&1 || APT_PKGS="${APT_PKGS} wl-clipboard"
+    if ! command -v gdbus >/dev/null 2>&1 || ! command -v gsettings >/dev/null 2>&1; then
+      APT_PKGS="${APT_PKGS} libglib2.0-bin"
+    fi
+  elif [ "$LINUX_SESS" = "x11" ]; then
+    command -v pactl >/dev/null 2>&1 || APT_PKGS="${APT_PKGS} pulseaudio-utils"
+    command -v xprop >/dev/null 2>&1 || APT_PKGS="${APT_PKGS} x11-utils"
+    command -v xclip >/dev/null 2>&1 || APT_PKGS="${APT_PKGS} xclip"
+    command -v xdotool >/dev/null 2>&1 || APT_PKGS="${APT_PKGS} xdotool"
+    if ! command -v gdbus >/dev/null 2>&1 || ! command -v gsettings >/dev/null 2>&1; then
+      APT_PKGS="${APT_PKGS} libglib2.0-bin"
+    fi
+  fi
+  APT_PKGS="${APT_PKGS# }"
+  if [ -n "$APT_PKGS" ]; then
     MISSING=1
-    printf '\nMissing Xcode Command Line Tools (swiftc). Install with:\n  xcode-select --install\n'
+    if command -v apt-get >/dev/null 2>&1; then
+      printf '\nMissing host dependencies (%s). Install with:\n  sudo apt install -y %s\n' "$LINUX_SESS" "$APT_PKGS"
+    elif command -v dnf >/dev/null 2>&1; then
+      printf '\nMissing host dependencies (%s). Install equivalents via dnf (missing Debian pkg names: %s).\n' "$LINUX_SESS" "$APT_PKGS"
+    elif command -v pacman >/dev/null 2>&1; then
+      printf '\nMissing host dependencies (%s). Install equivalents via pacman (missing Debian pkg names: %s).\n' "$LINUX_SESS" "$APT_PKGS"
+    else
+      printf '\nMissing host dependencies (%s): %s. Please install via your system package manager.\n' "$LINUX_SESS" "$APT_PKGS"
+    fi
+  elif [ "$LINUX_SESS" = "wayland" ] || [ "$LINUX_SESS" = "x11" ]; then
+    printf '\nHost dependencies (%s): ready\n' "$LINUX_SESS"
+  fi
+  if { [ "$LINUX_SESS" = "wayland" ] || [ "$LINUX_SESS" = "x11" ]; } && ! command -v tmux >/dev/null 2>&1; then
+    printf 'Optional: install tmux (sudo apt install -y tmux) for exact CLI pane context & direct paste on Wayland.\n'
+  fi
+else
+  if ! command -v ffmpeg >/dev/null 2>&1 && [ ! -x /opt/homebrew/bin/ffmpeg ] && [ ! -x /usr/local/bin/ffmpeg ]; then
+    MISSING=1
+    if [ "$OS" = "Darwin" ]; then
+      if command -v brew >/dev/null 2>&1 || [ -x /opt/homebrew/bin/brew ] || [ -x /usr/local/bin/brew ]; then
+        printf '\nMissing ffmpeg. Install with:\n  brew install ffmpeg\n'
+      else
+        printf '\nMissing ffmpeg (Homebrew not found). Install Homebrew first (https://brew.sh), then run:\n  brew install ffmpeg\n'
+      fi
+    elif command -v apt-get >/dev/null 2>&1; then
+      printf '\nMissing ffmpeg. Install with:\n  sudo apt update && sudo apt install -y ffmpeg\n'
+    elif command -v dnf >/dev/null 2>&1; then
+      printf '\nMissing ffmpeg. Install with:\n  sudo dnf install -y ffmpeg\n'
+    elif command -v pacman >/dev/null 2>&1; then
+      printf '\nMissing ffmpeg. Install with:\n  sudo pacman -S ffmpeg\n'
+    else
+      printf '\nMissing ffmpeg. Please install ffmpeg via your system package manager.\n'
+    fi
+  fi
+  if [ "$OS" = "Darwin" ]; then
+    if ! xcode-select -p >/dev/null 2>&1 || ! xcrun --find swiftc >/dev/null 2>&1; then
+      MISSING=1
+      printf '\nMissing Xcode Command Line Tools (swiftc). Install with:\n  xcode-select --install\n'
+    fi
   fi
 fi
 
@@ -177,8 +223,8 @@ if [ -f "$AVI_HOME/config.toml" ]; then
     printf '  1. Restart daemon to load the new version: %s restart\n' "$RUN"
     [ "$MISSING" -eq 0 ] || printf '  (Install the missing host dependency above before running restart.)\n'
   else
-    printf '  1. %s doctor --ping\n' "$RUN"
-    [ "$MISSING" -eq 0 ] || printf '  (Install the missing host dependency above before running doctor.)\n'
+    printf '  1. In a local desktop terminal (not SSH): %s restart\n' "$RUN"
+    [ "$MISSING" -eq 0 ] || printf '  (Install the missing host dependencies above before running restart.)\n'
   fi
 else
   printf '\nNext steps:\n'
@@ -195,8 +241,8 @@ else
     printf '  3. WSL detected — confirm this distro uses WSL2 (not WSL1), then run: %s doctor --ping && %s start\n' "$RUN" "$RUN"
     [ "$MISSING" -eq 0 ] || printf '  (Install the missing host dependency above before running doctor/start.)\n'
   else
-    printf '  3. %s doctor --ping\n' "$RUN"
-    printf '  (Note: the background daemon / hotkey start is currently supported on macOS and Windows + WSL2 only; on native Linux use: %s once --file <wav> --dry-run)\n' "$RUN"
-    [ "$MISSING" -eq 0 ] || printf '  (Install the missing host dependency above before running doctor.)\n'
+    printf '  3. In a local desktop terminal (not SSH): %s doctor --ping && %s start\n' "$RUN" "$RUN"
+    printf '  (On GNOME, '\''%s init'\'' or '\''%s hotkey setup'\'' registers the global shortcut <Super><Alt>v.)\n' "$RUN" "$RUN"
+    [ "$MISSING" -eq 0 ] || printf '  (Install the missing host dependencies above before running doctor/start.)\n'
   fi
 fi

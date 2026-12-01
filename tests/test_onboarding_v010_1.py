@@ -706,7 +706,7 @@ class V0101OnboardingAutoRefinerAndCliTests(unittest.TestCase):
                     buf_db.getvalue(),
                 )
             out_db = buf_db.getvalue()
-            self.assertIn("[platform]  INFO native Linux", out_db)
+            self.assertIn("[platform]  SKIP native Linux", out_db)
             self.assertIn("[refiner]   WARN auto -> off", out_db)
             self.assertIn("asr(doubao): OK", out_db)
             self.assertIn("volc.bigasr.auc_turbo/flash", out_db)
@@ -1186,7 +1186,7 @@ class V0101OnboardingAutoRefinerAndCliTests(unittest.TestCase):
                     mock.patch.object(cli_mod, "_run_startup_preflight_ping", return_value=[]),
                     mock.patch("sys.stdout", buf),
                 ):
-                    rc = cli_mod._cmd_start(parser.parse_args(["start"]), env_in, cfg=cfg_in)
+                    rc = cli_mod._cmd_start(parser.parse_args(["start"]), {**env_in, "DISPLAY": ":0"}, cfg=cfg_in)
                 self.assertEqual(rc, 0)
                 return buf.getvalue()
 
@@ -1284,7 +1284,7 @@ class V0101OnboardingAutoRefinerAndCliTests(unittest.TestCase):
                     mock.patch("sys.stdout", buf),
                     mock.patch("sys.stderr", err_buf),
                 ):
-                    rc = cli_mod._cmd_start(parser.parse_args(["start"]), env_in, cfg=cfg_in)
+                    rc = cli_mod._cmd_start(parser.parse_args(["start"]), {**env_in, "DISPLAY": ":0"}, cfg=cfg_in)
                 self.assertEqual(rc, 0)
                 return buf.getvalue()
 
@@ -1317,7 +1317,7 @@ class V0101OnboardingAutoRefinerAndCliTests(unittest.TestCase):
                     mock.patch.object(cli_mod.time, "sleep", return_value=None),
                     mock.patch("sys.stdout", buf),
                 ):
-                    rc = cli_mod._cmd_start(parser.parse_args(["start"]), env_in, cfg=cfg_in)
+                    rc = cli_mod._cmd_start(parser.parse_args(["start"]), {**env_in, "DISPLAY": ":0"}, cfg=cfg_in)
                 self.assertEqual(rc, 0)
                 return buf.getvalue()
 
@@ -2028,7 +2028,7 @@ class V100ContractAndFirstRunPolishTests(unittest.TestCase):
                     mock.patch("sys.stdout", out_s),
                     mock.patch("sys.stderr", err_s),
                 ):
-                    rc_s = cli_mod._cmd_start(parser.parse_args(["start"]), env_wsl, cfg=Config())
+                    rc_s = cli_mod._cmd_start(parser.parse_args(["start"]), {**env_wsl, "DISPLAY": ":0"}, cfg=Config())
                 self.assertEqual(rc_s, 0)
                 self.assertIn("WARN: ffmpeg not found", err_s.getvalue())
                 self.assertIn(exp_cmd, err_s.getvalue())
@@ -2437,7 +2437,7 @@ class OobeP0CliIntegrationTests(unittest.TestCase):
                     mock.patch.object(cli_mod, "_run_startup_preflight_ping", return_value=[]),
                     mock.patch("sys.stdout", buf),
                 ):
-                    rc = cli_mod._cmd_start(parser.parse_args(["start"]), env, cfg=cfg_in)
+                    rc = cli_mod._cmd_start(parser.parse_args(["start"]), {**env, "DISPLAY": ":0"}, cfg=cfg_in)
                 self.assertEqual(rc, 0)
                 return buf.getvalue()
 
@@ -2598,11 +2598,21 @@ class OobeP0CliIntegrationTests(unittest.TestCase):
             self.assertFalse((home / ".codex").exists())
 
             # Running daemon Next: line respects trigger_mode ("ptt" -> hold, "tap_toggle" -> tap)
+            wsl_ok_probe = {
+                "powershell_ok": True,
+                "ps_version": "5.1",
+                "wasapi_ok": True,
+                "pulse_rdp_ok": True,
+                "winmm_devs": 1,
+                "fg_process": "WindowsTerminal",
+                "fg_title": "codex",
+            }
             for mode, expected_verb in (("ptt", "hold"), ("tap_toggle", "tap")):
                 buf_mode = io.StringIO()
                 with (
                     mock.patch.object(cli_mod.sys, "platform", "linux"),
-                    mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=False),
+                    mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=True),
+                    mock.patch("agent_voice_input.platform_wsl.probe_wsl_host", return_value=wsl_ok_probe),
                     mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
                     mock.patch(
                         "agent_voice_input.control_ipc.probe_daemon_status",
@@ -2611,11 +2621,11 @@ class OobeP0CliIntegrationTests(unittest.TestCase):
                     mock.patch("sys.stdout", buf_mode),
                 ):
                     rc = cli_mod._cmd_doctor(
-                        Config(hotkey=HotkeyConfig(key="ROption", trigger_mode=mode)), env
+                        Config(hotkey=HotkeyConfig(key="RControl", trigger_mode=mode)), env
                     )
                 self.assertEqual(rc, 0)
                 self.assertIn(
-                    f"Next: Ready — daemon is running; {expected_verb} ROption to dictate",
+                    f"Next: Ready — daemon is running; {expected_verb} RControl to dictate",
                     buf_mode.getvalue(),
                 )
 
@@ -2978,7 +2988,10 @@ class OobeP0CliIntegrationTests(unittest.TestCase):
                     mock.patch("sys.stdout", out_deg),
                     mock.patch("sys.stderr", err_deg),
                 ):
-                    self.assertEqual(cli_mod._cmd_start(parser.parse_args(["start"]), env_case, cfg=Config()), 0)
+                    self.assertEqual(
+                        cli_mod._cmd_start(parser.parse_args(["start"]), {**env_case, "DISPLAY": ":0"}, cfg=Config()),
+                        0,
+                    )
                 txt_deg = out_deg.getvalue()
                 self.assertIn(
                     "Hotkey    unavailable (fix warning above, then run 'agent-voice-input restart')",

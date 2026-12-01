@@ -462,6 +462,127 @@ class TestModuleImportDagAndProbeIsolation(unittest.TestCase):
                 f"{py_path.name} still uses inspect.signature reflection compat shell",
             )
 
+    def test_entry_fast_path_toggle_cancel_avoids_heavy_imports_and_matches_runtime_dir(self) -> None:
+        import json
+        import os
+        import socket
+        import subprocess
+        import threading
+
+        from agent_voice_input import _entry
+        from agent_voice_input.config import get_runtime_dir
+
+        # 1. Runtime directory resolution parity with config.get_runtime_dir across env matrix
+        env_cases = [
+            {"HOME": "/tmp/avi-home-1"},
+            {"HOME": "/tmp/avi-home-2", "XDG_CACHE_HOME": "/tmp/avi-cache-2"},
+            {"HOME": "/tmp/avi-home-3", "XDG_CACHE_HOME": "~/my-cache"},
+            {"HOME": "/tmp/avi-home-4", "XDG_RUNTIME_DIR": "/run/user/1000"},
+            {"HOME": "/tmp/avi-home-5", "XDG_RUNTIME_DIR": "relative/path"},
+            {"HOME": "/tmp/avi-home-6", "AGENT_VOICE_INPUT_RUNTIME_DIR": "/tmp/explicit-rt"},
+            {"HOME": "/tmp/avi-home-7", "AGENT_VOICE_INPUT_RUNTIME_DIR": "~/rt-custom"},
+        ]
+        for case_env in env_cases:
+            self.assertEqual(
+                _entry._resolve_fast_runtime_dir(case_env),
+                str(get_runtime_dir(case_env, create=False)),
+                f"runtime_dir mismatch for env={case_env!r}",
+            )
+        # Custom config or invalid runtime_dir must decline fast path (return None -> fallback to cli.main)
+        self.assertIsNone(_entry._resolve_fast_runtime_dir({"AGENT_VOICE_INPUT_CONFIG": "/tmp/c.toml"}))
+        self.assertIsNone(_entry._resolve_fast_runtime_dir({"AGENT_VOICE_INPUT_RUNTIME_DIR": "relative/rt"}))
+
+        # 2. Cold subprocess fast-path toggle & cancel against a live AF_UNIX socket: zero heavy imports
+        with tempfile.TemporaryDirectory(prefix="avi-fast-") as td:
+            rt_dir = Path(td)
+            sock_path = rt_dir / "control.sock"
+            received: list[dict[str, object]] = []
+            ready_evt = threading.Event()
+
+            def _serve() -> None:
+                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as srv:
+                    srv.bind(str(sock_path))
+                    srv.listen(4)
+                    srv.settimeout(5.0)
+                    ready_evt.set()
+                    for _ in range(2):
+                        conn, _ = srv.accept()
+                        with conn:
+                            raw = conn.recv(8192).decode("utf-8").strip()
+                            req = json.loads(raw)
+                            received.append(req)
+                            if req.get("cmd") == "toggle":
+                                resp = {"ok": True, "state": "recording", "seq_id": 7}
+                            else:
+                                resp = {"ok": True, "cancelled_ids": [7], "state": "idle"}
+                            conn.sendall((json.dumps(resp) + "\n").encode("utf-8"))
+
+            th = threading.Thread(target=_serve, daemon=True)
+            th.start()
+            self.assertTrue(ready_evt.wait(timeout=3.0))
+
+            heavy_check = (
+                "heavy = [m for m in ("
+                "'argparse', 'urllib', 'tomllib', 'pathlib', "
+                "'agent_voice_input.cli', 'agent_voice_input.config', 'agent_voice_input.daemon', "
+                "'agent_voice_input.control_ipc', 'agent_voice_input.platform_linux', "
+                "'agent_voice_input.linux_hotkeys', 'agent_voice_input.asr_providers', "
+                "'agent_voice_input.refiner'"
+                ") if m in sys.modules]; "
+                "assert not heavy, f'fast path loaded heavy modules: {heavy}'"
+            )
+            sub_env = {
+                "PYTHONPATH": str(SRC_DIR),
+                "AGENT_VOICE_INPUT_RUNTIME_DIR": str(rt_dir),
+                "PATH": os.environ.get("PATH", ""),
+            }
+            code_toggle = (
+                "import sys; from agent_voice_input._entry import main; "
+                "rc = main(['toggle', '--desktop-hotkey', '--tmux-socket', '/tmp/t.sock', "
+                "'--tmux-pane', '%2', '--tmux-client-tty', '/dev/pts/3']); "
+                "assert rc == 0; " + heavy_check
+            )
+            p1 = subprocess.run(
+                [sys.executable, "-c", code_toggle],
+                env=sub_env,
+                capture_output=True,
+                text=True,
+                timeout=10,
+                check=False,
+            )
+            self.assertEqual(p1.returncode, 0, p1.stderr or p1.stdout)
+            self.assertIn("recording (seq=7)", p1.stdout)
+
+            code_cancel = (
+                "import sys; from agent_voice_input._entry import main; "
+                "rc = main(['cancel']); assert rc == 0; " + heavy_check
+            )
+            p2 = subprocess.run(
+                [sys.executable, "-c", code_cancel],
+                env=sub_env,
+                capture_output=True,
+                text=True,
+                timeout=10,
+                check=False,
+            )
+            self.assertEqual(p2.returncode, 0, p2.stderr or p2.stdout)
+            self.assertIn("cancelled (seq=7, state=idle)", p2.stdout)
+            th.join(timeout=3.0)
+
+            self.assertEqual(
+                received,
+                [
+                    {
+                        "cmd": "toggle",
+                        "desktop_hotkey": True,
+                        "tmux_socket": "/tmp/t.sock",
+                        "tmux_pane": "%2",
+                        "tmux_client_tty": "/dev/pts/3",
+                    },
+                    {"cmd": "cancel"},
+                ],
+            )
+
 
 def _collect_function_local_import_targets(trees: dict[str, ast.Module]) -> dict[str, set[str]]:
     """Collect ``(target_module, symbol)`` imported at call time via function-local ``from .mod import sym``."""

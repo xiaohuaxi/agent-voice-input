@@ -20,7 +20,7 @@ _SRC_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file_
 if os.path.isdir(_SRC_DIR) and _SRC_DIR not in sys.path:
     sys.path.insert(0, _SRC_DIR)
 
-from agent_voice_input.cli import main  # noqa: E402
+from agent_voice_input._entry import main  # noqa: E402
 
 if __name__ == "__main__":
     raise SystemExit(main())

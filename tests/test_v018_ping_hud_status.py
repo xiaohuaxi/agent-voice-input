@@ -447,7 +447,7 @@ class ModelLevelPingAndPreflightTests(unittest.TestCase):
                 ):
                     rc = cli_mod._cmd_start(
                         parser.parse_args(["start"]),
-                        env_in,
+                        {**env_in, "DISPLAY": ":0"},
                         cfg=cfg_in,
                         ping_transport=ping_tx,
                     )

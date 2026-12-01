@@ -1,4 +1,4 @@
-"""CLI entrypoint for agent-voice-input (init, integrate, daemon, start, restart, stop, status, toggle, cancel, once, retry, hotwords, doctor, diagnose, key-test, session-hook)."""
+"""CLI entrypoint for agent-voice-input (init, integrate, hotkey, daemon, start, restart, stop, status, toggle, cancel, once, retry, hotwords, doctor, diagnose, key-test, session-hook)."""
 from __future__ import annotations
 
 import argparse, dataclasses, errno, fcntl, json, locale, os, re, shlex, shutil, signal, socket, stat, subprocess, sys, threading, time, urllib.parse
@@ -726,6 +726,380 @@ def _stage2_only_key_labels(cfg: Config, creds: ProviderCredentials) -> list[str
     return labels
 
 
+_TMUX_SHORTCUT_MARKER: str = "# agent-voice-input: tmux pane voice toggle"
+
+
+def _render_tmux_pane_shortcut_line(env: Mapping[str, str]) -> str:
+    """Build a 1-line ~/.tmux.conf binding that passes exact socket/pane/tty to ``toggle``."""
+    from .linux_hotkeys import build_gnome_hotkey_command
+
+    base_cmd = build_gnome_hotkey_command(["toggle"], env=env)
+    # Escape any single quote inside base_cmd for tmux's single-quoted run-shell string.
+    safe_inner = base_cmd.replace("'", "'\"'\"'")
+    return (
+        "bind-key -n M-v run-shell -b "
+        f"'{safe_inner} --tmux-socket \"#{{socket_path}}\" "
+        "--tmux-pane \"#{pane_id}\" --tmux-client-tty \"#{client_tty}\"'"
+    )
+
+
+def _ensure_tmux_conf_hotkey(tmux_conf: Path, env: Mapping[str, str]) -> str:
+    """Idempotently append the anchored tmux pane voice shortcut line to ``tmux_conf``."""
+    from .config import ConfigError
+
+    real_target = tmux_conf.resolve(strict=False) if tmux_conf.is_symlink() else tmux_conf
+    if real_target.exists() and real_target.is_dir():
+        raise ConfigError(f"cannot edit directory as tmux config: {tmux_conf}")
+
+    existing = ""
+    existed = real_target.is_file()
+    mode = 0o644
+    if existed:
+        try:
+            mode = stat.S_IMODE(os.stat(real_target).st_mode)
+            existing = real_target.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as exc:
+            raise ConfigError(f"cannot read {tmux_conf}: {exc}") from None
+        if _TMUX_SHORTCUT_MARKER in existing:
+            return "kept"
+
+    block = f"{_TMUX_SHORTCUT_MARKER}\n{_render_tmux_pane_shortcut_line(env)}\n"
+    if existing and not existing.endswith("\n"):
+        new_content = existing + "\n\n" + block
+    elif existing:
+        new_content = existing + ("\n" if not existing.endswith("\n\n") else "") + block
+    else:
+        new_content = block
+
+    parent = real_target.parent
+    parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = parent / f".{real_target.name}.avi.{os.getpid()}.{time.monotonic_ns()}.tmp"
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL | nofollow, mode)
+    closed = False
+    try:
+        os.fchmod(fd, mode)
+        fobj = os.fdopen(fd, "w", encoding="utf-8")
+        closed = True
+        with fobj as f:
+            f.write(new_content)
+            f.flush()
+        os.replace(tmp_path, real_target)
+    except Exception:
+        if not closed:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+    return "updated" if existed else "created"
+
+
+def _cmd_hotkey(
+    *,
+    action: str,
+    binding: str | None = None,
+    cancel_binding: str | None = None,
+    no_cancel: bool = False,
+    force: bool = False,
+    as_json: bool = False,
+    env: Mapping[str, str] | None = None,
+) -> int:
+    from .platform_wsl import is_wsl
+
+    src_env = dict(os.environ if env is None else env)
+    act = (action or "").strip().lower()
+    if sys.platform == "darwin" or (sys.platform == "linux" and is_wsl(src_env)) or sys.platform != "linux":
+        plat_tag = "darwin" if sys.platform == "darwin" else ("wsl2" if sys.platform == "linux" else sys.platform)
+        msg = (
+            f"'hotkey {act}' manages native Linux desktop shortcuts (GNOME gsettings / KDE instructions). "
+            "On macOS and Windows/WSL2, configure [hotkey].key in ~/.agent-voice-input/config.toml "
+            "and test with 'agent-voice-input key-test'."
+        )
+        if as_json:
+            print(
+                _json_dumps_stdout(
+                    {
+                        "ok": act == "status",
+                        "supported": False,
+                        "platform": plat_tag,
+                        "action": act,
+                        "message": msg,
+                    },
+                    indent=2,
+                )
+            )
+        else:
+            print(_kv_line("Platform", plat_tag))
+            print(_kv_line("Note", msg))
+        return 0 if act == "status" else 1
+
+    from .linux_env import (
+        DEFAULT_GNOME_CANCEL_BINDING,
+        DEFAULT_GNOME_TOGGLE_BINDING,
+        detect_linux_session,
+    )
+    from .linux_hotkeys import (
+        build_gnome_hotkey_command,
+        get_gnome_hotkey_status,
+        remove_gnome_hotkeys,
+        setup_gnome_hotkeys,
+    )
+
+    sess = detect_linux_session(src_env)
+    toggle_cmd = build_gnome_hotkey_command(["toggle", "--desktop-hotkey"], env=src_env)
+    cancel_cmd = build_gnome_hotkey_command(["cancel"], env=src_env)
+    tmux_line = _render_tmux_pane_shortcut_line(src_env)
+
+    if sess.desktop == "kde":
+        steps = [
+            "Open KDE System Settings -> Keyboard -> Shortcuts (Plasma 5: Shortcuts -> Custom Shortcuts)",
+            "Click 'Add New -> Command or Script...'",
+            f"Toggle command: {toggle_cmd}  (recommended shortcut: Meta+Alt+V)",
+            f"Cancel command: {cancel_cmd}  (recommended shortcut: Meta+Alt+X)",
+            f"Optional tmux pane shortcut (~/.tmux.conf): {tmux_line}",
+        ]
+        if act == "remove":
+            steps = [
+                "Open KDE System Settings -> Keyboard -> Shortcuts",
+                "Delete the 'Agent Voice Input (Toggle)' and 'Agent Voice Input (Cancel)' custom entries",
+            ]
+        if as_json:
+            print(
+                _json_dumps_stdout(
+                    {
+                        "ok": True,
+                        "desktop": "kde",
+                        "session_kind": sess.kind,
+                        "action": act,
+                        "manual_required": True,
+                        "toggle_command": toggle_cmd,
+                        "cancel_command": cancel_cmd,
+                        "tmux_binding": tmux_line,
+                        "instructions": steps,
+                    },
+                    indent=2,
+                )
+            )
+        else:
+            print(_kv_line("Desktop", f"KDE Plasma ({sess.kind})"))
+            print(_kv_line("Note", "KDE shortcuts are configured via Plasma System Settings:"))
+            for idx, step in enumerate(steps, 1):
+                print(f"          {idx}. {step}")
+        return 0
+
+    if sess.desktop != "gnome":
+        if sess.kind in ("ssh", "headless"):
+            err_msg = (
+                f"no local GNOME desktop session detected ({sess.kind}); "
+                "run 'agent-voice-input hotkey setup' inside a local Ubuntu/GNOME desktop terminal"
+            )
+            if as_json:
+                print(
+                    _json_dumps_stdout(
+                        {
+                            "ok": act == "status",
+                            "desktop": sess.desktop,
+                            "session_kind": sess.kind,
+                            "action": act,
+                            "skipped": True,
+                            "error": err_msg,
+                            "toggle_command": toggle_cmd,
+                            "cancel_command": cancel_cmd,
+                        },
+                        indent=2,
+                    )
+                )
+            else:
+                print(_kv_line("Session", sess.kind))
+                print(_kv_line("Note" if act == "status" else "Error", err_msg), file=(sys.stdout if act == "status" else sys.stderr))
+            return 0 if act == "status" else 1
+
+        if as_json:
+            print(
+                _json_dumps_stdout(
+                    {
+                        "ok": True,
+                        "desktop": sess.desktop,
+                        "session_kind": sess.kind,
+                        "action": act,
+                        "manual_required": True,
+                        "toggle_command": toggle_cmd,
+                        "cancel_command": cancel_cmd,
+                        "tmux_binding": tmux_line,
+                    },
+                    indent=2,
+                )
+            )
+        else:
+            print(_kv_line("Desktop", f"{sess.desktop} ({sess.kind})"))
+            print(_kv_line("Toggle", toggle_cmd))
+            print(_kv_line("Cancel", cancel_cmd))
+            print(_kv_line("Tmux", tmux_line))
+            print(_kv_line("Note", "Bind the Toggle/Cancel commands in your desktop environment's shortcut settings."))
+        return 0
+
+    if act == "status":
+        res = get_gnome_hotkey_status(env=src_env)
+        if as_json:
+            print(
+                _json_dumps_stdout(
+                    {"desktop": "gnome", "session_kind": sess.kind, **res},
+                    indent=2,
+                )
+            )
+            return 0 if res.get("ok") else 1
+        print(_kv_line("Desktop", f"GNOME ({sess.kind})"))
+        if not res.get("ok"):
+            print(_kv_line("Error", str(res.get("error") or "failed to read GNOME keybindings")), file=sys.stderr)
+            return 1
+        t_slot = res.get("toggle") or {}
+        c_slot = res.get("cancel") or {}
+        if t_slot.get("registered"):
+            valid_note = "" if t_slot.get("command_valid") else " [WARNING: command executable not found]"
+            print(_kv_line("Toggle", f"{t_slot.get('binding')} -> {t_slot.get('command')}{valid_note}"))
+        else:
+            print(_kv_line("Toggle", "not configured"))
+        if c_slot.get("registered"):
+            valid_note = "" if c_slot.get("command_valid") else " [WARNING: command executable not found]"
+            print(_kv_line("Cancel", f"{c_slot.get('binding')} -> {c_slot.get('command')}{valid_note}"))
+        else:
+            print(_kv_line("Cancel", "not configured"))
+        for conf in res.get("conflicts") or []:
+            print(_kv_line("Conflict", f"{conf.get('slot')} conflicts with {conf.get('source')} ({conf.get('binding')})"))
+        if not res.get("configured"):
+            print(_kv_line("Next", "run 'agent-voice-input hotkey setup'"))
+        return 0
+
+    if act == "setup":
+        eff_toggle = (binding or "").strip() or DEFAULT_GNOME_TOGGLE_BINDING
+        eff_cancel = None if no_cancel else ((cancel_binding or "").strip() or DEFAULT_GNOME_CANCEL_BINDING)
+        res = setup_gnome_hotkeys(
+            binding=eff_toggle,
+            cancel_binding=eff_cancel,
+            env=src_env,
+            force=bool(force),
+        )
+        if as_json:
+            print(
+                _json_dumps_stdout(
+                    {"desktop": "gnome", "session_kind": sess.kind, "action": "setup", **res},
+                    indent=2,
+                )
+            )
+            return 0 if res.get("ok") else 1
+        if res.get("ok"):
+            print(_kv_line("Desktop", f"GNOME ({sess.kind})"))
+            print(_kv_line("Toggle", f"{res['toggle_binding']} -> {res['toggle_command']}"))
+            if res.get("cancel_binding"):
+                print(_kv_line("Cancel", f"{res['cancel_binding']} -> {res['cancel_command']}"))
+            else:
+                print(_kv_line("Cancel", "disabled (--no-cancel)"))
+            if res.get("conflicts"):
+                c_txt = ", ".join(f"{c.get('slot')} vs {c.get('source')}" for c in res["conflicts"])
+                print(_kv_line("Warning", f"registered with --force despite conflicts: {c_txt}"))
+            print(_kv_line("Next", f"press {res['toggle_binding']} after 'agent-voice-input start'"))
+            return 0
+        if res.get("error") == "hotkey_conflict":
+            print("error: GNOME shortcut conflict detected:", file=sys.stderr)
+            for conf in res.get("conflicts") or []:
+                print(
+                    f"  - {conf.get('slot')}: {conf.get('binding')} conflicts with {conf.get('source')}",
+                    file=sys.stderr,
+                )
+            print(
+                "Fix: choose another key (e.g. 'agent-voice-input hotkey setup --binding \"<Super><Shift>v\"') "
+                "or pass --force to override.",
+                file=sys.stderr,
+            )
+            return 1
+        print(f"error: {res.get('error') or 'failed to register GNOME shortcuts'}", file=sys.stderr)
+        return 1
+
+    if act == "remove":
+        res = remove_gnome_hotkeys(env=src_env)
+        if as_json:
+            print(
+                _json_dumps_stdout(
+                    {"desktop": "gnome", "session_kind": sess.kind, "action": "remove", **res},
+                    indent=2,
+                )
+            )
+            return 0 if res.get("ok") else 1
+        if res.get("ok"):
+            removed = res.get("removed_paths") or []
+            if removed:
+                print(_kv_line("Hotkey", f"removed {len(removed)} GNOME custom shortcut(s)"))
+            else:
+                print(_kv_line("Hotkey", "no agent-voice-input GNOME custom shortcuts were registered"))
+            return 0
+        print(f"error: {res.get('error') or 'failed to remove GNOME shortcuts'}", file=sys.stderr)
+        return 1
+
+    print(f"error: unsupported hotkey action: {action!r}", file=sys.stderr)
+    return 2
+
+
+def _cmd_linux_key_test(env: Mapping[str, str], *, as_json: bool = False) -> int:
+    """Native Linux handler for ``key-test`` (never falls back to WSL PowerShell)."""
+    from .linux_env import detect_linux_session
+    from .linux_hotkeys import get_gnome_hotkey_status
+
+    sess = detect_linux_session(env)
+    hk_status: dict[str, Any] | None = None
+    if sess.kind in ("wayland", "x11") and sess.desktop == "gnome":
+        hk_status = get_gnome_hotkey_status(env=env)
+    payload: dict[str, Any] = {
+        "ok": True,
+        "platform": "linux",
+        "session_kind": sess.kind,
+        "desktop": sess.desktop,
+        "supported_raw_key_test": False,
+        "message": (
+            "Native Linux uses desktop shortcuts (e.g. GNOME custom keybindings or tmux Alt+V) "
+            "instead of a low-level raw keyboard hook. Use 'agent-voice-input hotkey status' "
+            "to inspect shortcuts and 'agent-voice-input toggle' to test triggering the daemon."
+        ),
+        "next": ["agent-voice-input hotkey status", "agent-voice-input toggle"],
+    }
+    if hk_status is not None:
+        payload["hotkey_status"] = hk_status
+    if as_json:
+        print(_json_dumps_stdout(payload, indent=2))
+        return 0
+    print(_kv_line("Platform", f"native Linux ({sess.desktop} / {sess.kind})"))
+    print(_kv_line("Note", payload["message"]))
+    if hk_status is not None and hk_status.get("ok"):
+        t_slot = hk_status.get("toggle") or {}
+        if hk_status.get("configured"):
+            print(_kv_line("Hotkey", f"GNOME toggle={t_slot.get('binding')} (registered)"))
+        else:
+            print(_kv_line("Hotkey", "GNOME shortcut not configured (run 'agent-voice-input hotkey setup')"))
+    print(_kv_line("Next", "run 'agent-voice-input hotkey status' or 'agent-voice-input toggle'"))
+    return 0
+
+
+def _linux_desktop_preflight(env: Mapping[str, str]) -> str | None:
+    """Validate native Linux desktop session BEFORE stopping old daemon or creating runtime files."""
+    if sys.platform != "linux":
+        return None
+    from .platform_wsl import is_wsl
+
+    if is_wsl(env):
+        return None
+    from .platform_linux import validate_linux_desktop_session
+
+    try:
+        validate_linux_desktop_session(env)
+    except RuntimeError as exc:
+        return f"error: {exc}"
+    return None
+
+
 def _cmd_init(
     config_path: str | Path | None = None,
     *,
@@ -733,6 +1107,8 @@ def _cmd_init(
     asr_provider: str | None = None,
     refiner_provider: str | None = None,
     hotkey: str | None = None,
+    setup_hotkey: bool | None = None,
+    input_fn: Callable[[str], str] | None = None,
     env: Mapping[str, str] | None = None,
     home_dir: str | Path | None = None,
 ) -> int:
@@ -1127,7 +1503,176 @@ def _cmd_init(
         platform_name=("darwin" if plat_tag == "darwin" else "linux"),
     ):
         print(tip_line)
+
+    if plat_tag == "linux":
+        _init_linux_desktop_shortcuts(
+            eff_env,
+            setup_hotkey=setup_hotkey,
+            input_fn=input_fn,
+            home_dir=home_dir,
+        )
     return 0
+
+
+def _init_linux_desktop_shortcuts(
+    env: Mapping[str, str],
+    *,
+    setup_hotkey: bool | None = None,
+    input_fn: Callable[[str], str] | None = None,
+    home_dir: str | Path | None = None,
+) -> None:
+    """Handle GNOME shortcut setup and optional idempotent ~/.tmux.conf pane binding during ``init``."""
+    from ._tmux import resolve_tmux_bin
+    from .linux_env import (
+        DEFAULT_GNOME_CANCEL_BINDING,
+        DEFAULT_GNOME_TOGGLE_BINDING,
+        detect_linux_session,
+    )
+    from .linux_hotkeys import setup_gnome_hotkeys
+
+    sess = detect_linux_session(env)
+    if sess.kind not in ("wayland", "x11"):
+        if setup_hotkey is True:
+            print(
+                _kv_line(
+                    "Hotkey",
+                    f"skipped GNOME setup ({sess.kind} session; run 'agent-voice-input hotkey setup' in a local desktop terminal)",
+                )
+            )
+        return
+
+    if sess.desktop == "kde":
+        if setup_hotkey is not False:
+            print(
+                _kv_line(
+                    "Hotkey",
+                    "KDE Plasma detected; run 'agent-voice-input hotkey setup' for Plasma shortcut instructions",
+                )
+            )
+        return
+
+    if sess.desktop != "gnome":
+        if setup_hotkey is True:
+            print(
+                _kv_line(
+                    "Hotkey",
+                    f"desktop={sess.desktop}; run 'agent-voice-input hotkey setup' for exact toggle/cancel commands",
+                )
+            )
+        return
+
+    if setup_hotkey is False:
+        return
+
+    is_interactive = (input_fn is not None) or (sys.stdin.isatty() and sys.stdout.isatty())
+    prompt_fn = input_fn if input_fn is not None else input
+    tmux_bin = resolve_tmux_bin(env)
+    tmux_line = _render_tmux_pane_shortcut_line(env) if tmux_bin else ""
+
+    if setup_hotkey is None and not is_interactive:
+        print(
+            _kv_line(
+                "Hotkey",
+                f"GNOME ({sess.kind}) detected; run 'agent-voice-input hotkey setup' "
+                f"(or 'agent-voice-input init --setup-hotkey') to register {DEFAULT_GNOME_TOGGLE_BINDING}",
+            )
+        )
+        if tmux_bin:
+            print(
+                _kv_line(
+                    "Tmux",
+                    f"optional ~/.tmux.conf pane shortcut (Wayland/X11 exact CLI context): {tmux_line}",
+                )
+            )
+        return
+
+    want_gnome = True
+    if setup_hotkey is None:
+        try:
+            ans = (
+                prompt_fn(
+                    f"Register GNOME global shortcuts ({DEFAULT_GNOME_TOGGLE_BINDING} toggle, "
+                    f"{DEFAULT_GNOME_CANCEL_BINDING} cancel)? [Y/n]: "
+                )
+                or ""
+            ).strip().lower()
+        except (EOFError, KeyboardInterrupt):
+            ans = "n"
+        want_gnome = ans in ("", "y", "yes")
+
+    if want_gnome:
+        hk_res = setup_gnome_hotkeys(env=env)
+        if hk_res.get("ok"):
+            print(
+                _kv_line(
+                    "Hotkey",
+                    f"registered GNOME shortcuts ({hk_res['toggle_binding']} toggle, "
+                    f"{hk_res['cancel_binding']} cancel)",
+                )
+            )
+        elif hk_res.get("error") == "hotkey_conflict":
+            print(
+                _kv_line(
+                    "Warning",
+                    "GNOME default shortcut conflicts with an existing binding; "
+                    "run 'agent-voice-input hotkey setup --binding \"<Super><Shift>v\"'",
+                )
+            )
+        else:
+            print(
+                _kv_line(
+                    "Warning",
+                    f"could not register GNOME shortcuts ({hk_res.get('error') or 'unknown error'})",
+                )
+            )
+
+    if tmux_bin:
+        eff_home = (
+            Path(home_dir)
+            if home_dir is not None
+            else Path((env.get("HOME") or os.path.expanduser("~") or "").strip())
+        )
+        tmux_conf = eff_home / ".tmux.conf"
+        if setup_hotkey is None:
+            try:
+                ans_tmux = (
+                    prompt_fn(
+                        f"Add optional Alt+V tmux pane shortcut to {tmux_conf} "
+                        "(recommended for Wayland CLI repo context & direct paste)? [y/N]: "
+                    )
+                    or ""
+                ).strip().lower()
+            except (EOFError, KeyboardInterrupt):
+                ans_tmux = "n"
+            if ans_tmux in ("y", "yes"):
+                try:
+                    t_state = _ensure_tmux_conf_hotkey(tmux_conf, env)
+                    if t_state == "kept":
+                        print(_kv_line("Tmux", f"shortcut already present in {tmux_conf}"))
+                    else:
+                        print(
+                            _kv_line(
+                                "Tmux",
+                                f"{t_state} {tmux_conf} with Alt+V voice toggle (reload via: tmux source-file {tmux_conf})",
+                            )
+                        )
+                except Exception as exc:
+                    print(_kv_line("Warning", f"could not update {tmux_conf}: {exc}"))
+            else:
+                print(_kv_line("Tmux", f"skipped ~/.tmux.conf (add manually later: {tmux_line})"))
+        else:
+            print(
+                _kv_line(
+                    "Tmux",
+                    f"detected tmux; optional 1-line ~/.tmux.conf pane shortcut: {tmux_line}",
+                )
+            )
+        print(
+            _kv_line(
+                "Tip",
+                "for multi-window CLI session binding, run 'agent-voice-input integrate'",
+            )
+        )
 
 
 def _build_ping_http_spec(
@@ -1956,6 +2501,12 @@ class _DoctorState:
     daemon_shim_error: str = ""
     daemon_error: str = ""
     macos_hotkey_listen_missing: bool = False
+    linux_session_kind: str = ""
+    linux_desktop: str = ""
+    linux_is_desktop: bool = False
+    linux_hotkey_configured: bool = False
+    linux_hotkey_binding: str = ""
+    linux_host_report: dict[str, Any] = dataclasses.field(default_factory=dict)
     config_arg: str = ""
     failed_sections: set[str] = dataclasses.field(default_factory=set)
     match: Any = None
@@ -2323,6 +2874,238 @@ def _doctor_check_wsl_host(st: _DoctorState) -> None:
                 )
 
 
+def _linux_missing_apt_packages(
+    info: Mapping[str, Any],
+    *,
+    ffmpeg_ok: bool,
+) -> list[str]:
+    """Return ordered deduplicated Debian/Ubuntu apt packages missing for the detected Linux session."""
+    sess_kind = str(info.get("session_kind") or "").strip().lower()
+    desktop = str(info.get("desktop") or "other").strip().lower()
+    tools = info.get("tools") if isinstance(info.get("tools"), Mapping) else {}
+    pkgs: list[str] = []
+
+    def _add(pkg: str) -> None:
+        if pkg not in pkgs:
+            pkgs.append(pkg)
+
+    if not ffmpeg_ok and not tools.get("ffmpeg"):
+        _add("ffmpeg")
+    if sess_kind not in ("wayland", "x11"):
+        return pkgs
+    if not tools.get("pactl"):
+        _add("pulseaudio-utils")
+    if sess_kind == "wayland":
+        if not tools.get("wl_copy"):
+            _add("wl-clipboard")
+        if not tools.get("gdbus") or (desktop == "gnome" and not tools.get("gsettings")):
+            _add("libglib2.0-bin")
+    elif sess_kind == "x11":
+        if not tools.get("xprop"):
+            _add("x11-utils")
+        if not tools.get("xclip"):
+            _add("xclip")
+        if not tools.get("xdotool"):
+            _add("xdotool")
+        if not tools.get("gdbus") or (desktop == "gnome" and not tools.get("gsettings")):
+            _add("libglib2.0-bin")
+    return pkgs
+
+
+def _doctor_check_linux_host(st: _DoctorState) -> None:
+    from .platform_linux import probe_linux_host
+
+    st.platform_kind = "linux"
+    info = probe_linux_host(st.cfg, st.env)
+    sess_kind = str(info.get("session_kind") or "headless").strip().lower()
+    desktop = str(info.get("desktop") or "other").strip().lower()
+    is_desktop = bool(info.get("is_desktop"))
+    tools = info.get("tools") if isinstance(info.get("tools"), Mapping) else {}
+
+    st.linux_session_kind = sess_kind
+    st.linux_desktop = desktop
+    st.linux_is_desktop = is_desktop
+    st.linux_host_report = dict(info)
+
+    # [platform]
+    if sess_kind == "wayland":
+        st.emit(
+            f"[platform]  OK Ubuntu/Linux ({desktop} / wayland; global shortcut copies to clipboard — "
+            "bind tmux Alt+V for CLI repo context & direct pane paste)"
+        )
+    elif sess_kind == "x11":
+        if tools.get("xclip") and tools.get("xdotool"):
+            x11_cap = "window routing + auto-paste & clipboard restore ready"
+        else:
+            x11_cap = "clipboard-only (install x11-utils, xclip & xdotool for window routing & auto-paste)"
+        st.emit(f"[platform]  OK Ubuntu/Linux ({desktop} / x11; {x11_cap})")
+    elif sess_kind in ("ssh", "headless"):
+        st.emit(
+            f"[platform]  SKIP native Linux ({sess_kind}; desktop daemon requires a local graphical session; "
+            "CLI 'once --file --dry-run' ready)"
+        )
+    else:
+        st.mark_failed("host")
+        st.emit(
+            f"[platform]  FAIL native Linux inconsistent session ({info.get('session_reason')}; "
+            f"WAYLAND_DISPLAY={info.get('wayland_display')!r}, DISPLAY={info.get('x11_display')!r})"
+        )
+        st.emit_fix("run 'agent-voice-input doctor' / 'start' in a local graphical terminal session")
+
+    # [audio]
+    pulse_ok = bool(info.get("pulse_ok"))
+    pulse_err = str(info.get("pulse_error") or "").strip()
+    def_src = str(info.get("default_source") or "").strip()
+    sel_src = str(info.get("selected_source") or "").strip()
+    def_is_mon = bool(info.get("default_is_monitor"))
+    has_mic = bool(info.get("has_physical_mic"))
+    mic_cnt = int(info.get("non_monitor_source_count") or 0)
+    if not is_desktop:
+        if pulse_ok and has_mic:
+            st.emit(f"[audio]     OK pulse/pipewire (default={def_src or 'default'}, physical_mics={mic_cnt})")
+        else:
+            detail = pulse_err or ("default source is loopback monitor" if def_is_mon else "no physical microphone")
+            st.emit(f"[audio]     SKIP ({sess_kind}; {detail})")
+    else:
+        if not tools.get("pactl"):
+            st.mark_failed("host")
+            st.emit("[audio]     FAIL pactl not found (cannot probe PulseAudio/PipeWire sources)")
+        elif not pulse_ok:
+            st.mark_failed("host")
+            st.emit(f"[audio]     FAIL PulseAudio/PipeWire unreachable ({pulse_err or 'connection failed'})")
+            st.emit_fix("check audio daemon with 'pactl info' (or restart pipewire-pulse / pulseaudio)")
+        elif not has_mic:
+            st.mark_failed("host")
+            st.emit(
+                f"[audio]     FAIL no physical microphone source found "
+                f"(default={def_src or '-'}, non_monitor_sources=0)"
+            )
+            st.emit_fix(
+                "connect/enable a microphone and inspect 'pactl list short sources' "
+                "(or configure [audio].linux_source in config.toml)"
+            )
+        elif def_is_mon and not sel_src:
+            st.mark_failed("host")
+            st.emit(
+                f"[audio]     FAIL default audio source is a loopback monitor ({def_src}); "
+                f"physical_mics={mic_cnt}"
+            )
+            st.emit_fix(
+                "select a physical input in Sound Settings or run 'pactl set-default-source <source>' "
+                "(see 'pactl list short sources')"
+            )
+        else:
+            src_disp = sel_src or def_src or "default"
+            st.emit(f"[audio]     OK pulse/pipewire (source={src_disp}, physical_mics={mic_cnt})")
+
+    # [hotkey]
+    if not is_desktop:
+        st.emit(f"[hotkey]    SKIP ({sess_kind}; desktop shortcuts require a local graphical session)")
+    elif desktop == "gnome":
+        hk = info.get("hotkey_status") if isinstance(info.get("hotkey_status"), Mapping) else {}
+        if hk.get("gsettings_available") is False:
+            st.emit("[hotkey]    WARN gsettings not found (required for GNOME custom shortcut setup)")
+        elif not hk.get("ok"):
+            st.emit(f"[hotkey]    WARN GNOME gsettings check failed ({hk.get('error') or 'unknown error'})")
+        else:
+            t_slot = hk.get("toggle") if isinstance(hk.get("toggle"), Mapping) else {}
+            c_slot = hk.get("cancel") if isinstance(hk.get("cancel"), Mapping) else {}
+            conflicts = hk.get("conflicts") if isinstance(hk.get("conflicts"), list) else []
+            if hk.get("configured"):
+                st.linux_hotkey_configured = True
+                st.linux_hotkey_binding = str(t_slot.get("binding") or "")
+                if not t_slot.get("command_valid"):
+                    st.emit(
+                        f"[hotkey]    WARN GNOME toggle={st.linux_hotkey_binding} points to missing executable "
+                        f"({t_slot.get('command')})"
+                    )
+                    st.emit_fix("agent-voice-input hotkey setup")
+                elif conflicts:
+                    c_desc = ", ".join(
+                        f"{c.get('slot')} vs {c.get('source')}" for c in conflicts[:3] if isinstance(c, Mapping)
+                    )
+                    st.emit(f"[hotkey]    WARN GNOME toggle={st.linux_hotkey_binding} conflicts with {c_desc}")
+                    st.emit_fix("agent-voice-input hotkey setup --binding '<Super><Shift>v'")
+                else:
+                    c_note = (
+                        f", cancel={c_slot.get('binding')}"
+                        if (c_slot.get("registered") and c_slot.get("binding"))
+                        else ""
+                    )
+                    st.emit(
+                        f"[hotkey]    OK GNOME custom shortcut (toggle={st.linux_hotkey_binding}{c_note})"
+                    )
+            else:
+                st.emit("[hotkey]    WARN GNOME custom shortcut not registered yet")
+                st.emit_fix("agent-voice-input hotkey setup")
+    elif desktop == "kde":
+        st.emit(
+            "[hotkey]    INFO KDE Plasma detected "
+            "(configure custom shortcut manually; run 'agent-voice-input hotkey setup' for exact commands)"
+        )
+    else:
+        st.emit(
+            f"[hotkey]    INFO desktop={desktop} "
+            "(bind 'agent-voice-input toggle --desktop-hotkey' in your WM/DE; "
+            "run 'agent-voice-input hotkey setup' for commands)"
+        )
+
+    if is_desktop and sess_kind == "wayland" and (
+        st.cfg.hotkey.scope in ("terminals", "coding") or st.cfg.hotkey.ignore_apps
+    ):
+        st.emit(
+            f"[hotkey]    NOTE Wayland global shortcut cannot inspect foreground app name for "
+            f"scope={st.cfg.hotkey.scope!r}/ignore_apps; use tmux Alt+V or X11 for app-scoped filtering"
+        )
+
+    # [clipboard]
+    if not is_desktop:
+        st.emit(f"[clipboard] SKIP ({sess_kind}; desktop clipboard requires a local graphical session)")
+    elif sess_kind == "wayland":
+        if tools.get("wl_copy"):
+            st.emit(f"[clipboard] OK wl-copy ({tools['wl_copy']})")
+        elif tools.get("xclip") and info.get("x11_display"):
+            st.emit(
+                f"[clipboard] WARN wl-copy not found; using XWayland xclip fallback ({tools['xclip']}) — "
+                "install wl-clipboard for reliable native Wayland clipboard sync"
+            )
+        else:
+            st.mark_failed("host")
+            st.emit("[clipboard] FAIL wl-copy not found (required for Wayland clipboard delivery)")
+    elif sess_kind == "x11":
+        has_xprop = bool(tools.get("xprop"))
+        has_xclip = bool(tools.get("xclip"))
+        has_xdotool = bool(tools.get("xdotool"))
+        if has_xprop and has_xclip and has_xdotool:
+            st.emit("[clipboard] OK xclip + xdotool + xprop (X11 auto-paste & window routing ready)")
+        elif has_xclip:
+            missing_x = [n for n, ok in (("xprop", has_xprop), ("xdotool", has_xdotool)) if not ok]
+            st.emit(
+                f"[clipboard] WARN xclip OK, missing {', '.join(missing_x)} "
+                "(clipboard-only until x11-utils & xdotool are installed)"
+            )
+        else:
+            st.mark_failed("host")
+            st.emit("[clipboard] FAIL xclip not found (required for X11 clipboard delivery)")
+
+    # [hud]
+    if not is_desktop:
+        st.emit(f"[hud]       SKIP ({sess_kind}; desktop notifications require a local graphical session)")
+    elif info.get("notify_ok"):
+        srv = str(info.get("notify_server") or "").strip()
+        srv_note = f" ({srv[:60]})" if srv else ""
+        st.emit(f"[hud]       OK gdbus org.freedesktop.Notifications{srv_note}")
+    else:
+        n_err = str(info.get("notify_error") or "notification service unavailable").strip()
+        st.emit(f"[hud]       WARN {n_err} (daemon will still run without HUD toast notifications)")
+
+    # Single copyable apt install command for all missing Wayland/X11 desktop packages
+    if is_desktop:
+        missing_pkgs = _linux_missing_apt_packages(info, ffmpeg_ok=st.ffmpeg_ok)
+        if missing_pkgs:
+            st.emit_fix("sudo apt install -y " + " ".join(missing_pkgs))
+
+
 def _doctor_check_platform(st: _DoctorState) -> None:
     from .platform_wsl import is_wsl
 
@@ -2331,9 +3114,7 @@ def _doctor_check_platform(st: _DoctorState) -> None:
     elif is_wsl(st.env):
         _doctor_check_wsl_host(st)
     else:
-        st.emit(
-            "[platform]  INFO native Linux (native global hotkey/HUD require macOS or WSL2; CLI 'once --file' ready)"
-        )
+        _doctor_check_linux_host(st)
 
 
 def _is_dotenv_template_placeholder(value: str) -> bool:
@@ -3052,9 +3833,21 @@ def _doctor_check_daemon_and_session(st: _DoctorState) -> None:
         bundle_id=st.fg_bundle_id,
         document=st.fg_document,
     )
-    st.emit(
-        f"[session]   {st.match.session_key + ' (' + st.match.matched_by + ')' if st.match else 'none matched (will use empty context)'}"
+    sess_base = (
+        f"{st.match.session_key} ({st.match.matched_by})"
+        if st.match
+        else "none matched (will use empty context)"
     )
+    if st.platform_kind == "linux" and st.linux_host_report:
+        ltools = st.linux_host_report.get("tools")
+        has_tmux = bool(isinstance(ltools, Mapping) and ltools.get("tmux"))
+        if has_tmux:
+            tc = int(st.linux_host_report.get("tmux_clients") or 0)
+            tp = int(st.linux_host_report.get("tmux_panes") or 0)
+            sess_base = f"{sess_base} | tmux=ok (clients={tc}, panes={tp})"
+        else:
+            sess_base = f"{sess_base} | tmux=not installed (optional)"
+    st.emit(f"[session]   {sess_base}")
     st.emit(f"[hooks]     {_inspect_hook_summary(st.env, st.rt_dir)}")
     from .integrate import inspect_integrations
 
@@ -3475,6 +4268,8 @@ def _doctor_emit_json_report(st: _DoctorState, *, include_ping: bool) -> None:
         "fixes": st.fixes,
         "lines": st.lines_out,
     }
+    if st.platform_kind == "linux" and st.linux_host_report:
+        report["linux"] = st.linux_host_report
     if include_ping:
         report["ping"] = st.ping_results
     print(_json_dumps_stdout(_redact_json_obj(report), indent=2))
@@ -3504,7 +4299,7 @@ def _format_doctor_next_line(st: _DoctorState) -> str:
             if not ref_detail:
                 ref_info = st.pipeline.get("refiner") if isinstance(st.pipeline.get("refiner"), Mapping) else {}
                 ref_detail = str(ref_info.get("reason") or "")
-            if st.platform_kind == "linux":
+            if st.platform_kind == "linux" and not st.linux_is_desktop:
                 return (
                     "Next: fix the Stage 2 refiner FAIL above (see Fix:), or bypass Stage 2 now with "
                     f"'agent-voice-input once{cfg_flag} --file <wav> --dry-run --refiner off' "
@@ -3534,6 +4329,18 @@ def _format_doctor_next_line(st: _DoctorState) -> str:
     if st.daemon_state == "unresponsive":
         return f"Next: daemon is unresponsive; run 'agent-voice-input diagnose' or 'agent-voice-input restart{cfg_flag}'"
     if st.daemon_running:
+        if st.platform_kind == "linux":
+            if st.linux_desktop == "gnome" and not st.linux_hotkey_configured:
+                return (
+                    "Next: daemon is running; run 'agent-voice-input hotkey setup' to register "
+                    "the GNOME shortcut, then press it to dictate"
+                )
+            if st.linux_hotkey_binding:
+                return f"Next: Ready — daemon is running; press {st.linux_hotkey_binding} to dictate"
+            return (
+                "Next: Ready — daemon is running; trigger via your desktop shortcut, "
+                "tmux Alt+V, or 'agent-voice-input toggle'"
+            )
         hk = (st.cfg.hotkey.key or "RControl").strip() or "RControl"
         if st.macos_hotkey_listen_missing:
             return (
@@ -3547,6 +4354,15 @@ def _format_doctor_next_line(st: _DoctorState) -> str:
             else "tap"
         )
         return f"Next: Ready — daemon is running; {verb} {hk} to dictate"
+    if st.platform_kind == "linux":
+        if not st.linux_is_desktop:
+            return (
+                f"Next: {st.linux_session_kind or 'headless'} Linux — run "
+                f"'agent-voice-input once{cfg_flag} --file <wav> --dry-run' "
+                "(or run 'agent-voice-input start' in a local desktop terminal)"
+            )
+        if st.linux_desktop == "gnome" and not st.linux_hotkey_configured:
+            return f"Next: run 'agent-voice-input hotkey setup && agent-voice-input start{cfg_flag}'"
     return f"Next: run 'agent-voice-input start{cfg_flag}' to start the background daemon"
 
 
@@ -3655,8 +4471,31 @@ def _run_wav_or_live(
             )
             return 1
 
-    rt_dir = get_runtime_dir(env, create=True)
     is_native_linux = sys.platform == "linux" and not is_wsl(env)
+    if is_native_linux and not dry_run:
+        from .linux_env import detect_linux_session
+
+        sess_once = detect_linux_session(env)
+        if sess_once.kind not in ("wayland", "x11"):
+            if wav_file is not None:
+                print(
+                    f"error: native Linux {sess_once.kind} session has no desktop display for clipboard/paste delivery "
+                    "(no cloud API call was made).\n"
+                    "Fix: pass '--dry-run' to transcribe without desktop delivery "
+                    "(e.g. 'agent-voice-input once --file <wav> --dry-run'), "
+                    "or run in a local graphical terminal.",
+                    file=sys.stderr,
+                )
+            else:
+                print(
+                    f"error: native Linux {sess_once.kind} session has no desktop display for live recording/delivery.\n"
+                    "Fix: run 'agent-voice-input once' in a local graphical terminal, "
+                    "or transcribe a file with 'agent-voice-input once --file <wav> --dry-run'.",
+                    file=sys.stderr,
+                )
+            return 1
+
+    rt_dir = get_runtime_dir(env, create=True)
     plat = (
         None
         if (wav_file is not None and dry_run and (title is not None or is_native_linux))
@@ -4066,6 +4905,10 @@ def _cmd_start(
     )
     from .diagnose import read_redacted_log_tail
     from .platform_macos import classify_macos_mic_permission
+
+    if linux_err := _linux_desktop_preflight(env):
+        print(linux_err, file=sys.stderr, flush=True)
+        return 1
 
     rt_dir = get_runtime_dir(env, create=True)
     passed_flags = [f for f, attr in _CLI_OVERRIDE_FLAGS if getattr(args, attr, None)]
@@ -5686,6 +6529,77 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Atomically overwrite existing config.toml (preserves existing .env and .gitignore)",
     )
+    p_init_hk = p_init.add_mutually_exclusive_group()
+    p_init_hk.add_argument(
+        "--setup-hotkey",
+        action="store_true",
+        dest="setup_hotkey",
+        default=None,
+        help="On native Linux GNOME, register desktop global shortcuts without prompting",
+    )
+    p_init_hk.add_argument(
+        "--no-setup-hotkey",
+        action="store_false",
+        dest="setup_hotkey",
+        help="Skip native Linux GNOME/tmux shortcut setup prompts during init",
+    )
+    p_hk = sub.add_parser(
+        "hotkey",
+        help="Manage native Linux desktop global shortcuts (GNOME setup/status/remove, KDE instructions)",
+    )
+    hk_sub = p_hk.add_subparsers(dest="hotkey_action", required=True)
+    p_hk_setup = hk_sub.add_parser(
+        "setup",
+        help="Register GNOME custom shortcuts (or print KDE Plasma shortcut instructions)",
+    )
+    p_hk_setup.add_argument(
+        "--binding",
+        default=None,
+        help="GNOME toggle accelerator (default: <Super><Alt>v)",
+    )
+    p_hk_setup.add_argument(
+        "--cancel-binding",
+        default=None,
+        help="GNOME cancel accelerator (default: <Super><Alt>x)",
+    )
+    p_hk_setup.add_argument(
+        "--no-cancel",
+        action="store_true",
+        default=False,
+        help="Register only the toggle shortcut without a separate cancel shortcut",
+    )
+    p_hk_setup.add_argument(
+        "--force",
+        action="store_true",
+        default=False,
+        help="Register GNOME shortcuts even if a keybinding conflict is detected",
+    )
+    p_hk_setup.add_argument(
+        "--json",
+        action="store_true",
+        dest="as_json",
+        help="Emit machine-readable JSON output",
+    )
+    p_hk_status = hk_sub.add_parser(
+        "status",
+        help="Inspect current native Linux desktop shortcut registration and conflicts",
+    )
+    p_hk_status.add_argument(
+        "--json",
+        action="store_true",
+        dest="as_json",
+        help="Emit machine-readable JSON output",
+    )
+    p_hk_remove = hk_sub.add_parser(
+        "remove",
+        help="Remove only agent-voice-input GNOME custom shortcuts (preserves user shortcuts)",
+    )
+    p_hk_remove.add_argument(
+        "--json",
+        action="store_true",
+        dest="as_json",
+        help="Emit machine-readable JSON output",
+    )
     p_int = sub.add_parser(
         "integrate",
         help="Safely inspect, install, or uninstall optional Claude Code / Codex / AGY session hooks",
@@ -5726,6 +6640,27 @@ def _build_parser() -> argparse.ArgumentParser:
         _add_common_flags(sub.add_parser(name, help=help_text), is_sub=True)
     p_toggle = sub.add_parser("toggle", help="Toggle recording start/stop on the running daemon")
     _add_common_flags(p_toggle, is_sub=True)
+    p_toggle.add_argument(
+        "--desktop-hotkey",
+        action="store_true",
+        default=False,
+        help="Mark trigger as coming from a desktop global shortcut (enables debounce & hotkey preflight)",
+    )
+    p_toggle.add_argument(
+        "--tmux-socket",
+        default="",
+        help="Explicit tmux server socket path for targeted pane context and delivery",
+    )
+    p_toggle.add_argument(
+        "--tmux-pane",
+        default="",
+        help="Explicit tmux pane ID (e.g. %%1) for targeted pane context and delivery",
+    )
+    p_toggle.add_argument(
+        "--tmux-client-tty",
+        default="",
+        help="Explicit tmux client TTY path paired with --tmux-pane",
+    )
     p_toggle.add_argument(
         "--json",
         action="store_true",
@@ -5963,6 +6898,12 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     _add_common_flags(p_kt, is_sub=True)
     p_kt.add_argument("--seconds", type=int, default=10, help="Probe duration in seconds (Esc exits early)")
+    p_kt.add_argument(
+        "--json",
+        action="store_true",
+        dest="as_json",
+        help="Emit machine-readable JSON output (native Linux)",
+    )
     p_hook = sub.add_parser("session-hook", help="Update terminal OSC 2 title and session registry from Agent hook stdin")
     p_hook.add_argument("--cli", choices=("auto", "claude", "agy", "gemini"), default="auto", help="Source Agent CLI type")
     p_hook.add_argument("--quiet", action="store_true", help="Suppress JSON '{}' stdout (e.g. when called from statusline)")
@@ -6468,6 +7409,16 @@ def main(argv: list[str] | None = None) -> int:
             as_json=bool(getattr(args, "as_json", False)),
             env=dict(os.environ),
         )
+    if args.subcmd == "hotkey":
+        return _cmd_hotkey(
+            action=str(getattr(args, "hotkey_action", "") or ""),
+            binding=getattr(args, "binding", None),
+            cancel_binding=getattr(args, "cancel_binding", None),
+            no_cancel=bool(getattr(args, "no_cancel", False)),
+            force=bool(getattr(args, "force", False)),
+            as_json=bool(getattr(args, "as_json", False)),
+            env=dict(os.environ),
+        )
     if args.subcmd == "init":
         try:
             return _cmd_init(
@@ -6476,6 +7427,7 @@ def main(argv: list[str] | None = None) -> int:
                 asr_provider=getattr(args, "asr", None),
                 refiner_provider=getattr(args, "refiner", None),
                 hotkey=getattr(args, "hotkey", None),
+                setup_hotkey=getattr(args, "setup_hotkey", None),
             )
         except ConfigError as exc:
             eff_env = _load_env_for_redaction(None, load_env_files_fn=load_env_files, config_error_cls=ConfigError)
@@ -6646,6 +7598,9 @@ def main(argv: list[str] | None = None) -> int:
             if mac_preflight.blocked_non_gui:
                 print(mac_preflight.block_error, file=sys.stderr, flush=True)
                 return 1
+            if linux_err := _linux_desktop_preflight(env):
+                print(linux_err, file=sys.stderr, flush=True)
+                return 1
             rt_dir_rst = get_runtime_dir(env, create=False)
             prev_pid: int | None = None
             if rt_dir_rst.is_dir():
@@ -6681,7 +7636,16 @@ def main(argv: list[str] | None = None) -> int:
             ctrl_timeout = 20.0 if args.subcmd == "toggle" else 8.0
             rt_dir_st = get_runtime_dir(env, create=False)
             ctrl_req: dict[str, Any] = {"cmd": args.subcmd}
-            if args.subcmd == "cancel" and getattr(args, "seq_id", None) is not None:
+            if args.subcmd == "toggle":
+                if bool(getattr(args, "desktop_hotkey", False)):
+                    ctrl_req["desktop_hotkey"] = True
+                if tmux_sock := str(getattr(args, "tmux_socket", "") or "").strip():
+                    ctrl_req["tmux_socket"] = tmux_sock
+                if tmux_pane := str(getattr(args, "tmux_pane", "") or "").strip():
+                    ctrl_req["tmux_pane"] = tmux_pane
+                if tmux_tty := str(getattr(args, "tmux_client_tty", "") or "").strip():
+                    ctrl_req["tmux_client_tty"] = tmux_tty
+            elif getattr(args, "seq_id", None) is not None:
                 ctrl_req["seq_id"] = int(args.seq_id)
             try:
                 resp = send_control_command(
@@ -6733,9 +7697,13 @@ def main(argv: list[str] | None = None) -> int:
                 from .platform_macos import run_macos_key_test
 
                 return run_macos_key_test(cfg, seconds=args.seconds, env=env)
-            from .platform_wsl import run_key_test
+            from .platform_wsl import is_wsl
 
-            return run_key_test(cfg, seconds=args.seconds)
+            if is_wsl(env):
+                from .platform_wsl import run_key_test
+
+                return run_key_test(cfg, seconds=args.seconds)
+            return _cmd_linux_key_test(env, as_json=bool(getattr(args, "as_json", False)))
     except DaemonAlreadyRunningError as exc:
         pid_tag = f" (pid={exc.pid})" if exc.pid else ""
         print(

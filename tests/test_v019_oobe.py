@@ -337,7 +337,10 @@ class Roi1ConfigSigAndReadinessTests(unittest.TestCase):
                 mock.patch("agent_voice_input.control_ipc.probe_daemon_status", return_value=unready_daemon),
                 mock.patch("sys.stdout", out_start2),
             ):
-                self.assertEqual(cli_mod._cmd_start(parser.parse_args(["start"]), env, cfg=cfg), 0)
+                self.assertEqual(
+                    cli_mod._cmd_start(parser.parse_args(["start"]), {**env, "DISPLAY": ":0"}, cfg=cfg),
+                    0,
+                )
             self.assertIn("Notice    running daemon has no Stage 1 ASR key loaded", out_start2.getvalue())
 
     def test_placeholder_state_blocks_init_ready_and_skips_start_preflight_ping(self) -> None:
@@ -384,7 +387,7 @@ class Roi1ConfigSigAndReadinessTests(unittest.TestCase):
                     raise ConnectionRefusedError("stopped")
                 return {"ok": True, "pid": 77777, "state": "idle", "shim_ok": True}
 
-            loaded_env = {**env_init, "DASHSCOPE_API_KEY": "sk-..."}
+            loaded_env = {**env_init, "DASHSCOPE_API_KEY": "sk-...", "DISPLAY": ":0"}
             out_st = io.StringIO()
             with (
                 mock.patch.object(cli_mod.sys, "platform", "linux"),
@@ -569,7 +572,7 @@ class Roi1ConfigSigAndReadinessTests(unittest.TestCase):
             ):
                 rc_st = cli_mod._cmd_start(
                     parser.parse_args(["start", "--config", str(custom_cfg)]),
-                    env,
+                    {**env, "DISPLAY": ":0"},
                     cfg=cfg,
                 )
             self.assertEqual(rc_st, 0)

@@ -264,6 +264,13 @@
 8. **Antigravity 2.0 桌面版 ↔ CLI 同精确目录冷启动先验互通**：当前 Antigravity 2.0 桌面端已支持读取自身 `~/.gemini/antigravity/brain/` 历史作为冷启动先验，后续可在聚合层合并同精确目录（`rank == 2`）的桌面端与 CLI 历史先验，实现跨形态共享近期项目术语；另注：若后续需要支持在 Antigravity 2.0 桌面端侧边栏直接点开镜像 CLI 会话（`CORTEX_TRAJECTORY_SOURCE_CLI`）的实时会话同步，需另补跨目录直读与并发消歧机制。
 9. **Claude Desktop Cowork ↔ 同精确目录 CLI/Code 冷启动上下文互通**：当 Claude Desktop Cowork 显式绑定单一本地项目目录时，按同精确目录借用近期 CLI / Code 会话历史作为冷启动上下文（严格限定明确单目录绑定、宁缺毋滥），进一步提升专词与项目术语精修体验。
 10. **脱离 WSL 的原生 Windows 独立运行**：覆盖未安装 WSL 的纯 Windows 桌面端用户，原生本地直读 Windows 宿主机 `.codex/`、`.gemini/` 与 Claude 会话目录并复用原生 WASAPI 采集与热键/HUD 桥接；针对同时使用 WSL 终端与 Windows 桌面 App 的混合用户，优先评估「原生 Windows 单守护进程 + 轻量 `wsl.exe` 探针（复用现有 SSH 远端探针模型）」的单热键共存架构，避免双系统热键状态机跳跃冲突。
+11. **原生 Ubuntu / Linux 桌面端支持与后续演进（MVP 已落地于未发布主线 `feat/linux-desktop`）**：
+    - **已落地 MVP（Ubuntu 22.04 / 24.04 LTS，CLI 优先，纯标准库零第三方依赖）**：支持 PulseAudio / PipeWire-Pulse 采集（`[audio].linux_source` + `.monitor` 拦截 + 蓝牙 `4.0s` 首帧与无锁取消）、GNOME `gsettings` 自定义快捷键（`agent-voice-input hotkey setup|status|remove`，默认 `<Super><Alt>v` / `<Super><Alt>x`）与 `_entry.py` 极速 `toggle`/`cancel` 通道、可选 `tmux` 窗格内快捷键（Wayland/X11 通用精确上下文 + `tmux paste-buffer` 定向落字）、X11 窗口路由与 `xclip`/`xdotool` 自动粘贴及剪贴板恢复、Wayland 全局快捷键保守 fail-closed + `wl-copy`、`gdbus` 双槽通知 HUD、`pacat`/`pw-cat` 提示音，以及 `install.sh`/`doctor`/`init` 桌面开箱闭环与 SSH 前检保护。
+    - **后续按需评估项（明确延后，不进 MVP）**：
+      - **X11 单键 PTT（`XQueryKeymap`）与 `evdev` 低层按键监听**：避免在 MVP 引入常驻 C-ABI 辅助进程或引导用户加入 `input` 组扩大密码/锁屏安全暴露面，后续按真实需求再评估；
+      - **GNOME Shell 扩展（Wayland 活动窗口探测）**：需维护 GNOME 42（legacy imports）与 GNOME 46+（ESM）两套扩展并要求注销重登，待团队明确需要 Wayland 全局键自动识别前台窗口时再评估；
+      - **Linux 桌面 GUI Agent 应用深度绑定**：当前 MVP 聚焦 CLI Agent（终端 / `tmux`）与 X11 通用 IDE/应用，后续按需扩展原生 Linux 桌面版 AI 客户端会话绑定；
+      - **KDE Wayland 自动快捷键注册**：当前 KDE Plasma 由 `hotkey setup` 输出精确系统设置步骤并与底层 `toggle`/`tmux`/录音/`wl-copy`/`gdbus` HUD 全量共享，后续按需评估 `kwriteconfig` / GlobalShortcuts portal 自动注册。
 
 #### 近期架构复评与技术债跟踪
 

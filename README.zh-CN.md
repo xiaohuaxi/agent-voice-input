@@ -8,7 +8,7 @@
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](https://github.com/xiaohuaxi/agent-voice-input/blob/main/LICENSE)
 
 **专为 CLI Coding Agent 打造的会话感知语音输入——听得懂你的仓库、对话与远端 SSH。**  
-支持 **macOS** 与 **Windows + WSL2**，深度适配 **Codex**、**Claude Code** 与 **Antigravity CLI (`agy`)**，同时开箱覆盖桌面 IDE 与日常桌面应用。
+支持 **macOS**、**Ubuntu / Linux 桌面端（22.04 / 24.04 LTS，GNOME Wayland & X11）** 与 **Windows + WSL2**，深度适配 **Codex**、**Claude Code** 与 **Antigravity CLI (`agy`)**，同时开箱覆盖桌面 IDE 与日常桌面应用。
 
 ```text
 🎙️ 你对着终端随口说：
@@ -47,7 +47,7 @@
 (tmp=$(mktemp) && trap 'rm -f "$tmp"' EXIT && curl -fsSL https://raw.githubusercontent.com/xiaohuaxi/agent-voice-input/main/install.sh -o "$tmp" && sh "$tmp")
 ```
 
-*（本机已有 `uv` 可直接运行 `uv tool install --python '>=3.10' agent-voice-input`。若缺 `ffmpeg`：macOS 执行 `brew install ffmpeg` + `xcode-select --install`；WSL2 执行 `sudo apt update && sudo apt install -y ffmpeg`。）*
+*（本机已有 `uv` 可直接运行 `uv tool install --python '>=3.10' agent-voice-input`。宿主机工具：macOS 执行 `brew install ffmpeg` + `xcode-select --install`；Ubuntu 桌面 Wayland 执行 `sudo apt install -y ffmpeg pulseaudio-utils wl-clipboard libglib2.0-bin`，X11 执行 `sudo apt install -y ffmpeg pulseaudio-utils x11-utils xclip xdotool libglib2.0-bin`——`install.sh` 会自动识别缺项并打印一行可复制的命令；WSL2 执行 `sudo apt update && sudo apt install -y ffmpeg`。）*
 
 <details>
 <summary>国内网络安装排错（下载 <code>uv</code> 或 PyPI / Python 较慢时）</summary>
@@ -87,13 +87,18 @@ agent-voice-input init
 #    国内首选：DASHSCOPE_API_KEY（百炼：https://bailian.console.aliyun.com/）或 DEEPSEEK_API_KEY
 #    海外首选：OPENROUTER_API_KEY（https://openrouter.ai/keys）、OPENAI_API_KEY 或 GEMINI_API_KEY
 #    （本机已有 Codex ChatGPT 订阅登录时 `auto` 默认最先复用，绝不开 Fast；
-#     若要固定走 Codex（含 API Key 模式），可显式设 `refiner.provider = "codex"`。）
+#     若要复用本机 `agy`，请在 config.toml 显式设置 `refiner.provider = "agy"`。）
 
-# 3) 连通性体检并启动后台服务（首次启动需编译原生桥接）
+# 3) 连通性体检并启动后台服务（macOS/WSL2 首次启动需编译原生桥接）
 agent-voice-input doctor --ping && agent-voice-input start
 ```
 
-- **默认热键**：MacBook 内置键盘自动默认 **右 `Command`（`RCommand`）**，台式 Mac（如 Mac mini）与 Windows/WSL2 默认 **右 `Ctrl`（`RControl`）**；短按 `<= 0.5s` 开/停录音，长按 `0.8s` 即时取消。
+- **默认热键**：MacBook 内置键盘自动默认 **右 `Command`（`RCommand`）**，台式 Mac（如 Mac mini）与 Windows/WSL2 默认 **右 `Ctrl`（`RControl`）**（短按 `<= 0.5s` 开/停录音，长按 `0.8s` 即时取消）。**Ubuntu / GNOME 桌面**运行 `agent-voice-input hotkey setup`（或在 `init` 交互引导中确认）即可通过 `gsettings` 一键注册 **`Super+Alt+V`**（开/停）与 **`Super+Alt+X`**（取消），零 root、无需加入 `input` 组；KDE Plasma 用户运行 `hotkey setup` 可直接获取系统设置配置步骤。
+- **Ubuntu / Linux 桌面端提示（22.04 / 24.04 LTS，CLI 优先）**：
+  - **Wayland 全局快捷键**（`Super+Alt+V`）：严格保守隔离（走通用精修 + `wl-copy` 写入剪贴板并弹出手动粘贴通知，绝不误绑或误贴后台终端）。
+  - **可选 `tmux` 窗格内快捷键（`Alt+V`）**：`init` 可一键写入 1 行 `~/.tmux.conf`（Wayland / X11 / GNOME / KDE 通用），按下即携带确切窗格信息，提供 100% 精准 CLI 仓库上下文并直接经 `tmux paste-buffer` 定向落字（不碰剪贴板、不回车）。
+  - **X11 全局快捷键**：通过 `xprop` 识别活动窗口，支持终端 / IDE / 日常应用分流路由及核验焦点后的自动粘贴（`xclip` + `xdotool`）与有界剪贴板恢复。
+  - 请在**本机图形桌面终端**中运行 `agent-voice-input start` / `restart`（SSH / 无头会话会前置拦截且绝不误杀已在本地桌面运行的旧守护进程；无头环境可用 `once --file <wav> --dry-run`）。
 - **macOS 提示**：请务必在**本机图形终端**（如 Ghostty、`Terminal.app`）里执行 `agent-voice-input start`，切勿经 SSH 或 `launchd` 启动，并按提示为该终端授予麦克风（及按需的自动化/辅助功能）权限。
 
 ---
@@ -125,7 +130,8 @@ agent-voice-input doctor --ping && agent-voice-input start
 ## 日常命令速查
 
 ```bash
-agent-voice-input init [--asr P] [--refiner P] [--hotkey K]   # 初始化 ~/.agent-voice-input/
+agent-voice-input init [--asr P] [--refiner P] [--hotkey K]   # 初始化 ~/.agent-voice-input/（GNOME 支持 --setup-hotkey）
+agent-voice-input hotkey setup|status|remove                  # 管理原生 Linux GNOME 快捷键（KDE 输出配置指引）
 agent-voice-input start | restart | stop                      # 启停或重启后台守护进程
 agent-voice-input status [--history N] [--json]               # 运行状态、生效管线、归档与热词摘要
 agent-voice-input doctor [--ping] [--remote] [--json]         # 音频、原生桥接、凭据、钩子与端点探活

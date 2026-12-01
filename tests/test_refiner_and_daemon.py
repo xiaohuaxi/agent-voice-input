@@ -4037,7 +4037,7 @@ class DaemonStateMachineAndSocketTests(unittest.TestCase):
             ):
                 rc_early = cli_mod._cmd_start(
                     parser.parse_args(["start"]),
-                    {**env_sec, "AGENT_VOICE_INPUT_RUNTIME_DIR": str(rt_early)},
+                    {**env_sec, "AGENT_VOICE_INPUT_RUNTIME_DIR": str(rt_early), "DISPLAY": ":0"},
                     cfg=Config(refiner=RefinerConfig(provider="off")),
                 )
             self.assertEqual(rc_early, 1)

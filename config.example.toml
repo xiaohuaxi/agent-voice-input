@@ -20,6 +20,9 @@
 # - macOS: RControl (Right Ctrl, 0x3E) | LControl | RCommand | ROption/RAlt | Fn | F1..F20 | 0xNN
 #   (macOS pitfalls: "ROption" conflicts with Doubao IME; "Fn" conflicts with the macOS Globe key unless
 #    System Settings -> Keyboard -> "Press 🌐 key to" is set to "Do Nothing"; "RShift" conflicts with Chinese IME toggle.)
+# - Native Linux (Ubuntu 22.04/24.04 GNOME/KDE): global shortcuts are registered via desktop shortcut settings
+#   (`agent-voice-input hotkey setup` -> default `<Super><Alt>v` toggle / `<Super><Alt>x` cancel) plus optional
+#   `tmux` pane shortcut (`Alt+V`) for exact CLI repo context and direct pane delivery on Wayland & X11.
 key = "RControl"
 
 # Trigger mode:
@@ -227,7 +230,11 @@ wsl_source = "auto"
 # macOS AVFoundation input device: "default" (system default mic) | device index e.g. "0" | device name
 macos_device = "default"
 
-# Start/stop audio cue (disabled by default to avoid 1-2s RDP audio wake-up lag)
+# Native Linux PulseAudio / PipeWire-Pulse input source:
+# "default" (auto-resolves default non-monitor physical mic; respects PULSE_SOURCE env if set) | exact `pactl` source name
+linux_source = "default"
+
+# Start/stop audio cue (disabled by default to avoid 1-2s RDP audio wake-up lag; uses pacat/pw-cat on native Linux)
 beep = false
 
 # --- Advanced tuning (uncomment to override) ---
@@ -238,7 +245,7 @@ beep = false
 # Max single recording duration in seconds (HUD counts down in final 15s and auto-finishes; 0 disables)
 # max_duration_sec = 600.0
 
-# Tail drain seconds after stopping recording (auto-adapts when unset: 0.65s on WSL2/RDP, 0.20s on macOS)
+# Tail drain seconds after stopping recording (auto-adapts when unset: 0.65s on WSL2/RDP, 0.20s on macOS & native Linux)
 # tail_drain_sec = 0.65
 
 # Silence gate & RMS loudness normalization thresholds (pure stdlib)
