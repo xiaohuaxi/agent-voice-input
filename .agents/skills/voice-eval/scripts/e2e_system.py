@@ -39,7 +39,7 @@ if str(_SRC_ROOT) not in sys.path:
     sys.path.insert(0, str(_SRC_ROOT))
 
 from agent_voice_input import __version__  # noqa: E402
-from agent_voice_input import _tmux, platform_macos, platform_wsl  # noqa: E402
+from agent_voice_input import _tmux, platform_macos, platform_wsl, refiner as refiner_mod  # noqa: E402
 from agent_voice_input._remote_probe import (  # noqa: E402
     _is_agy_subagent,
     _read_claude_root_meta,
@@ -648,6 +648,7 @@ class _ObservingAsrProxy(BaseAsrProvider):
             or getattr(inner, "single_hop", False)
         )
         self.asr_texts: list[str] = []
+        self.last_context: Any = None
         self.fail_error_msg: str = ""
         self._lock = threading.Lock()
 
@@ -660,6 +661,7 @@ class _ObservingAsrProxy(BaseAsrProvider):
         cancel_token: Any = None,
     ) -> Any:
         with self._lock:
+            self.last_context = context
             err_msg = self.fail_error_msg
         if err_msg:
             raise RuntimeError(err_msg)
@@ -1544,22 +1546,42 @@ def main(argv: list[str] | None = None) -> int:
             t_c8_0 = time.monotonic()
             c8_issues: list[str] = []
 
+            _strip_git_vars = (
+                "GIT_DIR",
+                "GIT_WORK_TREE",
+                "GIT_INDEX_FILE",
+                "GIT_COMMON_DIR",
+                "GIT_OBJECT_DIRECTORY",
+                "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+                "GIT_CONFIG_GLOBAL",
+                "GIT_CONFIG_SYSTEM",
+                "GIT_TEMPLATE_DIR",
+            )
+            sanitized_git_read_env = {k: v for k, v in clean_env.items() if k not in _strip_git_vars}
+
             # 8a. Read-only discovery on real host three CLI sources (Codex / Claude / AGY)
             real_home = expand_user_path("~", env=clean_env)
-            scan_target = _REPO_ROOT
-            t_8a_scan0 = time.monotonic()
-            disc8a = discover_cli_prior_sessions_with_status(
-                str(scan_target),
+            t_8a_scan1_0 = time.monotonic()
+            disc8a_primary = discover_cli_prior_sessions_with_status(
+                str(_REPO_ROOT),
                 home=real_home,
             )
-            t_8a_scan_ms = max(0, int(round((time.monotonic() - t_8a_scan0) * 1000)))
-            if not disc8a.candidates:
+            t_8a_scan1_ms = max(0, int(round((time.monotonic() - t_8a_scan1_0) * 1000)))
+            scan_8a_records: list[str] = [
+                f"primary(status={disc8a_primary.status},cands={len(disc8a_primary.candidates)},ms={t_8a_scan1_ms})"
+            ]
+            disc8a = disc8a_primary
+            max_8a_scan_ms = t_8a_scan1_ms
+            if not disc8a_primary.candidates and disc8a_primary.status != "complete":
+                c8_issues.append(f"8a_primary_empty_non_complete(status={disc8a_primary.status})")
+
+            if not disc8a_primary.candidates:
                 gc_proc = subprocess.run(
                     ["git", "-C", str(_REPO_ROOT), "rev-parse", "--git-common-dir"],
                     stdin=subprocess.DEVNULL,
                     capture_output=True,
                     text=True,
-                    env=clean_env,
+                    env=sanitized_git_read_env,
                     timeout=5.0,
                     check=False,
                 )
@@ -1571,18 +1593,22 @@ def main(argv: list[str] | None = None) -> int:
                         gc_path = gc_path.resolve()
                     main_repo = gc_path.parent
                     if main_repo.is_dir() and main_repo != _REPO_ROOT.resolve():
-                        scan_target = main_repo
-                        t_8a_scan0 = time.monotonic()
-                        disc8a = discover_cli_prior_sessions_with_status(
-                            str(scan_target),
+                        t_8a_scan2_0 = time.monotonic()
+                        disc8a_main = discover_cli_prior_sessions_with_status(
+                            str(main_repo),
                             home=real_home,
                         )
-                        t_8a_scan_ms = max(0, int(round((time.monotonic() - t_8a_scan0) * 1000)))
+                        t_8a_scan2_ms = max(0, int(round((time.monotonic() - t_8a_scan2_0) * 1000)))
+                        scan_8a_records.append(
+                            f"main_repo(status={disc8a_main.status},cands={len(disc8a_main.candidates)},ms={t_8a_scan2_ms})"
+                        )
+                        disc8a = disc8a_main
+                        max_8a_scan_ms = max(max_8a_scan_ms, t_8a_scan2_ms)
 
-            if t_8a_scan_ms >= 1500:
-                c8_issues.append(f"8a_slow_scan({t_8a_scan_ms}ms>=1500ms)")
+            if max_8a_scan_ms >= 1500:
+                c8_issues.append(f"8a_slow_scan({max_8a_scan_ms}ms>=1500ms)")
 
-            host_8a_summary = "host_discovery=SKIPPED(0_matching_host_history)"
+            scans_8a_txt = ";".join(scan_8a_records)
             if disc8a.candidates:
                 picked8a, pool8a = select_cold_start_prior_candidate(disc8a.candidates)
                 subagent_leaks = 0
@@ -1614,10 +1640,14 @@ def main(argv: list[str] | None = None) -> int:
                     f"host_discovery=OK(cands={len(disc8a.candidates)},pool={len(pool8a)},"
                     f"picked_cli={picked8a.get('cli') if picked8a else ''},"
                     f"picked_turns={len(picked_turns)},subagents={subagent_leaks},"
-                    f"status={disc8a.status},scan_ms={t_8a_scan_ms})"
+                    f"scans=[{scans_8a_txt}])"
                 )
+            elif disc8a.status == "complete" and disc8a_primary.status == "complete":
+                host_8a_summary = f"host_discovery=SKIPPED(scans=[{scans_8a_txt}])"
             else:
-                host_8a_summary = f"host_discovery=SKIPPED(status={disc8a.status},scan_ms={t_8a_scan_ms})"
+                if disc8a is not disc8a_primary and disc8a.status != "complete":
+                    c8_issues.append(f"8a_fallback_empty_non_complete(status={disc8a.status})")
+                host_8a_summary = f"host_discovery=FAIL(scans=[{scans_8a_txt}])"
 
             # 8b. Isolated 0-turn cold-start live daemon E2E (mini Git repo + isolated HOME; zero host write)
             cs_repo = Path(td) / "cold-start-mini-repo"
@@ -1631,17 +1661,32 @@ def main(argv: list[str] | None = None) -> int:
                 "---\nname: demo-skill\ndescription: Isolated E2E cold-start verification skill.\n---\n\n# Demo Skill\n",
                 encoding="utf-8",
             )
+            iso_git_home = Path(td) / "iso_git_home"
+            iso_git_home.mkdir(parents=True, exist_ok=True)
             git_env_8b = {
-                **clean_env,
+                **sanitized_git_read_env,
+                "HOME": str(iso_git_home),
+                "XDG_CONFIG_HOME": str(iso_git_home / ".config"),
+                "GIT_CONFIG_NOSYSTEM": "1",
                 "GIT_AUTHOR_NAME": "avi-e2e",
                 "GIT_AUTHOR_EMAIL": "avi-e2e@invalid.local",
                 "GIT_COMMITTER_NAME": "avi-e2e",
                 "GIT_COMMITTER_EMAIL": "avi-e2e@invalid.local",
             }
             for g_cmd in (
-                ["git", "init", "-q"],
-                ["git", "add", "-A"],
-                ["git", "commit", "-q", "-m", "init cold-start mini repo"],
+                ["git", "-c", "init.templateDir=", "-c", "core.hooksPath=/dev/null", "init", "-q"],
+                ["git", "-c", "core.hooksPath=/dev/null", "add", "-A"],
+                [
+                    "git",
+                    "-c",
+                    "commit.gpgsign=false",
+                    "-c",
+                    "core.hooksPath=/dev/null",
+                    "commit",
+                    "-q",
+                    "-m",
+                    "init cold-start mini repo",
+                ],
             ):
                 gp = subprocess.run(
                     g_cmd,
@@ -1701,26 +1746,52 @@ def main(argv: list[str] | None = None) -> int:
                 tty=pane_tty,
             )
 
-            cs_tracker = SessionTracker(
-                home_dir=iso_cs_home,
-                env={**e2e_env, "HOME": str(iso_cs_home)},
-                runtime_dir=rt_dir,
-                proc_root=rt_dir / "no_proc",
-                tmux_socket=tmux_sock_path,
-                cold_start_fallback="auto",
-            )
+            cs_tracker: SessionTracker | None = None
             orig_daemon_tracker = daemon.tracker
-            orig_daemon_cfg = daemon.config
+            orig_daemon_cfg = daemon.cfg
+            orig_refiner_cfg = getattr(refiner, "cfg", None)
+            orig_asr_cfg = getattr(asr_proxy._inner, "cfg", None)
+            orig_build_ref_blocks = refiner_mod.build_refiner_request_blocks
             cs_s1_ok = False
+            cs_prior_blk_ok = False
             cs_ctx_chars = 0
             cs_ctx_fallback = ""
             cs_tmux_ok = False
+            cs_captured_ref_reqs: list[tuple[list[str], str]] = []
+            cs_capture_lock = threading.Lock()
             try:
+                cs_tracker = SessionTracker(
+                    home_dir=iso_cs_home,
+                    env={**e2e_env, "HOME": str(iso_cs_home)},
+                    runtime_dir=rt_dir,
+                    proc_root=rt_dir / "no_proc",
+                    tmux_socket=tmux_sock_path,
+                    cold_start_fallback="auto",
+                )
                 daemon.tracker = cs_tracker
-                daemon.config = dataclasses.replace(
+                daemon.cfg = dataclasses.replace(
                     orig_daemon_cfg,
                     refiner=dataclasses.replace(orig_daemon_cfg.refiner, cold_start_fallback="auto"),
                 )
+                if orig_refiner_cfg is not None:
+                    refiner.cfg = dataclasses.replace(
+                        orig_refiner_cfg,
+                        refiner=dataclasses.replace(orig_refiner_cfg.refiner, cold_start_fallback="auto"),
+                    )
+                if orig_asr_cfg is not None:
+                    asr_proxy._inner.cfg = dataclasses.replace(
+                        orig_asr_cfg,
+                        refiner=dataclasses.replace(orig_asr_cfg.refiner, cold_start_fallback="auto"),
+                    )
+
+                def _spy_build_ref_blocks(*b_args: Any, **b_kwargs: Any) -> tuple[list[str], str]:
+                    blks, final_blk = orig_build_ref_blocks(*b_args, **b_kwargs)
+                    with cs_capture_lock:
+                        cs_captured_ref_reqs.append((list(blks), str(final_blk)))
+                    return blks, final_blk
+
+                refiner_mod.build_refiner_request_blocks = _spy_build_ref_blocks  # type: ignore[assignment]
+
                 subprocess.run(
                     [tmux_bin, "-L", sock_name, "select-pane", "-t", pane_id, "-T", f"codex · cold-start-mini-repo [#{cs_new_sid[:8]}]"],
                     stdin=subprocess.DEVNULL,
@@ -1739,19 +1810,67 @@ def main(argv: list[str] | None = None) -> int:
                         cwd=str(cs_repo),
                     )
                 )
+                c8b_marker = f"__AVI_C8B_SEP_{os.getpid()}_{uuid.uuid4().hex[:8]}__"
+                subprocess.run(
+                    [tmux_bin, "-L", sock_name, "send-keys", "-t", pane_id, "-l", c8b_marker],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    env=tmux_clean_env,
+                    timeout=2.0,
+                    check=True,
+                )
+                subprocess.run(
+                    [tmux_bin, "-L", sock_name, "send-keys", "-t", pane_id, "Enter"],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    env=tmux_clean_env,
+                    timeout=2.0,
+                    check=True,
+                )
+                time.sleep(0.05)
+
                 cs_wav = Path(utterance_items[0]["wav_path"]).read_bytes()
                 _cs_seq, rec_cs, asr_cs, fin_cs = _run_daemon_probe_utterance(cs_wav)
                 for priv_s in (asr_cs, fin_cs):
                     if len(priv_s) >= 6:
                         private_replay_prose.append(priv_s)
 
-                cs_session_key = f"codex:{cs_new_sid}"
-                _cs_chunks, cs_git_ctx = cs_tracker.get_refiner_context(cs_session_key)
-                cs_s1_ok = ("demo-skill" in cs_git_ctx) and ("src/cold_router.py" in cs_git_ctx)
                 cs_ctx_chars = int(rec_cs.get("ctx_chars") or 0)
                 cs_ctx_fallback = str(rec_cs.get("ctx_fallback") or "")
+                cs_ref_fb = str(rec_cs.get("refiner_fallback") or "")
+                if cs_ref_fb:
+                    c8_issues.append(f"8b_refiner_fallback({cs_ref_fb!r})")
+
+                if expects_stage2:
+                    with cs_capture_lock:
+                        req_snap = list(cs_captured_ref_reqs)
+                    if not req_snap:
+                        c8_issues.append("8b_no_live_refiner_request")
+                    else:
+                        req_blks, req_final = req_snap[-1]
+                        cs_s1_ok = ("demo-skill" in req_final) and ("src/cold_router.py" in req_final)
+                        cs_prior_blk_ok = any(b.startswith("<prior_session_reference") for b in req_blks)
+                elif asr_proxy.single_hop:
+                    last_asr_ctx = asr_proxy.last_context
+                    sh_blks = tuple(getattr(last_asr_ctx, "context_blocks", ()) or ())
+                    sh_git = str(getattr(last_asr_ctx, "git_block", "") or "")
+                    cs_s1_ok = ("demo-skill" in sh_git) and ("src/cold_router.py" in sh_git)
+                    cs_prior_blk_ok = any(b.startswith("<prior_session_reference") for b in sh_blks)
+                else:
+                    last_asr_ctx = asr_proxy.last_context
+                    hw_all = " ".join(
+                        tuple(getattr(last_asr_ctx, "hotwords", ()) or ())
+                        + tuple(getattr(last_asr_ctx, "dynamic_hotwords", ()) or ())
+                    )
+                    cs_s1_ok = ("demo-skill" in hw_all) or ("cold_router" in hw_all)
+                    cs_prior_blk_ok = True
+
                 if not cs_s1_ok:
-                    c8_issues.append("8b_s1_skill_or_path_missing")
+                    c8_issues.append("8b_s1_skill_or_path_missing_in_live_request")
+                if (expects_stage2 or asr_proxy.single_hop) and not cs_prior_blk_ok:
+                    c8_issues.append("8b_prior_block_missing_in_live_request")
                 if not rec_cs.get("ok") or not rec_cs.get("pasted"):
                     c8_issues.append("8b_failed_or_unpasted")
                 if expects_stage2 or asr_proxy.single_hop:
@@ -1772,14 +1891,27 @@ def main(argv: list[str] | None = None) -> int:
                     timeout=3.0,
                     check=True,
                 )
-                cs_pane_full = "\n".join(ln.strip() for ln in cap_cs.stdout.splitlines() if ln.strip())
-                cs_tmux_ok = _pane_contains_delivered(fin_cs, cs_pane_full)
-                if not cs_tmux_ok:
-                    c8_issues.append("8b_missing_in_tmux")
+                m_pos = cap_cs.stdout.rfind(c8b_marker)
+                if m_pos < 0:
+                    cs_tmux_ok = False
+                    c8_issues.append("8b_tmux_marker_missing")
+                else:
+                    cs_pane_after = "\n".join(
+                        ln.strip() for ln in cap_cs.stdout[m_pos + len(c8b_marker) :].splitlines() if ln.strip()
+                    )
+                    cs_tmux_ok = _pane_contains_delivered(fin_cs, cs_pane_after)
+                    if not cs_tmux_ok:
+                        c8_issues.append("8b_missing_in_tmux_after_marker")
             finally:
+                refiner_mod.build_refiner_request_blocks = orig_build_ref_blocks  # type: ignore[assignment]
                 daemon.tracker = orig_daemon_tracker
-                daemon.config = orig_daemon_cfg
-                cs_tracker.close()
+                daemon.cfg = orig_daemon_cfg
+                if orig_refiner_cfg is not None:
+                    refiner.cfg = orig_refiner_cfg
+                if orig_asr_cfg is not None:
+                    asr_proxy._inner.cfg = orig_asr_cfg
+                if cs_tracker is not None:
+                    cs_tracker.close()
                 platform.set_foreground_window(orig_fg_win)
                 subprocess.run(
                     [tmux_bin, "-L", sock_name, "select-pane", "-t", pane_id, "-T", f"codex · avi [#{sid[:8]}]"],
@@ -1799,8 +1931,8 @@ def main(argv: list[str] | None = None) -> int:
                     "elapsed_ms": c8_ms,
                     "detail": (
                         f"{host_8a_summary}, "
-                        f"iso_0turn_e2e=(s1={cs_s1_ok},ctx_fallback={cs_ctx_fallback},"
-                        f"ctx_chars={cs_ctx_chars},tmux={cs_tmux_ok})"
+                        f"iso_0turn_e2e=(s1={cs_s1_ok},prior_blk={cs_prior_blk_ok},"
+                        f"ctx_fallback={cs_ctx_fallback},ctx_chars={cs_ctx_chars},tmux={cs_tmux_ok})"
                         + (f", issues={'; '.join(c8_issues)}" if c8_issues else "")
                     ),
                 }

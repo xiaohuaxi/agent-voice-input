@@ -7511,7 +7511,7 @@ class TestR6ColdReviewFixes(unittest.TestCase):
             self.assertEqual(build_pipeline_summary(4, res_sh, dry_run=True)["ctx_fallback"], "prior_session")
 
 
-class TestColdStartBudgetAndAgyDbShortCircuit(unittest.TestCase):
+class TestColdStartBudgetAndAgyDiskSupplement(unittest.TestCase):
     def test_local_and_remote_scan_budget_constants_and_run_probe_caps_remote_scan(self) -> None:
         self.assertEqual(rp_mod.COLD_START_MAX_SCAN_SEC, 3.0)
         self.assertEqual(rp_mod.COLD_START_REMOTE_MAX_SCAN_SEC, 0.8)
@@ -7549,24 +7549,29 @@ class TestColdStartBudgetAndAgyDbShortCircuit(unittest.TestCase):
             self.assertTrue(resp.get("ok"))
             self.assertEqual(seen_scan_secs, [rp_mod.COLD_START_REMOTE_MAX_SCAN_SEC])
 
-    def test_agy_db_ok_meeting_goal_short_circuits_brain_dir_scan(self) -> None:
+    def test_agy_db_full_still_supplements_newer_unindexed_disk_session(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             home = Path(td) / "home"
-            repo = Path(td) / "work" / "agy-fast"
+            repo = Path(td) / "work" / "agy-newer-disk"
             repo.mkdir(parents=True)
             now = time.time()
 
             cid1 = "aaaaaaaa-1111-4111-8111-111111111111"
             cid2 = "bbbbbbbb-2222-4222-8222-222222222222"
-            cid_extra = "cccccccc-3333-4333-8333-333333333333"
-            for cid, dt in ((cid1, 10), (cid2, 20), (cid_extra, 30)):
-                _write_agy_jsonl(
-                    home,
-                    str(repo),
-                    cid,
-                    _make_rich_turns(f"AgyDbFast{cid[:4]}", pairs=2, pad_chars=500),
-                    mtime=now - dt,
-                )
+            cid_newest_disk = "cccccccc-3333-4333-8333-333333333333"
+            _write_agy_jsonl(
+                home, str(repo), cid1, _make_rich_turns("AgyDbOlder1", pairs=2, pad_chars=500), mtime=now - 30
+            )
+            _write_agy_jsonl(
+                home, str(repo), cid2, _make_rich_turns("AgyDbOlder2", pairs=2, pad_chars=500), mtime=now - 20
+            )
+            _write_agy_jsonl(
+                home,
+                str(repo),
+                cid_newest_disk,
+                _make_rich_turns("AgyDiskNewest", pairs=2, pad_chars=500),
+                mtime=now - 2,
+            )
 
             agy_dir = home / ".gemini" / "antigravity-cli"
             db_path = agy_dir / "conversation_summaries.db"
@@ -7586,24 +7591,65 @@ class TestColdStartBudgetAndAgyDbShortCircuit(unittest.TestCase):
             conn.commit()
             conn.close()
 
-            broot = agy_dir / "brain"
-            orig_scandir = rp_mod.os.scandir
-            scandir_on_brain: list[str] = []
-
-            def _guard_scandir(path: Any):
-                if os.path.realpath(str(path)) == os.path.realpath(str(broot)):
-                    scandir_on_brain.append(str(path))
-                    raise AssertionError("brain/ scandir should have been short-circuited when DB meets goal")
-                return orig_scandir(path)
-
             budget = rp_mod._PriorScanBudget(max_scan_sec=3.0)
-            with patch.object(rp_mod.os, "scandir", side_effect=_guard_scandir):
-                cands = rp_mod._discover_agy_prior_meta(
-                    str(repo), home, wsl=False, goal=2, budget=budget, file_cache=None
-                )
-            self.assertEqual(scandir_on_brain, [])
-            self.assertEqual({c["session_id"] for c in cands}, {cid1, cid2})
+            cands = rp_mod._discover_agy_prior_meta(
+                str(repo), home, wsl=False, goal=2, budget=budget, file_cache=None
+            )
             self.assertFalse(budget.incomplete)
+            self.assertEqual({c["session_id"] for c in cands}, {cid1, cid2, cid_newest_disk})
+            self.assertEqual(cands[0]["session_id"], cid_newest_disk)
+
+            disc = rp_mod.discover_cli_prior_sessions_with_status(str(repo), home=home, max_keep=1)
+            self.assertEqual(disc.status, "complete")
+            self.assertEqual([c["session_id"] for c in disc.candidates], [cid_newest_disk])
+
+    def test_agy_db_full_of_short_sessions_falls_through_to_substantial_disk_session(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td) / "home"
+            repo = Path(td) / "work" / "agy-short-db"
+            repo.mkdir(parents=True)
+            now = time.time()
+
+            db_cids = [f"{i:08x}-1111-4111-8111-111111111111" for i in range(1, 16)]
+            short_turns = [("user", "hi"), ("assistant", "ok")]
+            for idx, cid in enumerate(db_cids):
+                _write_agy_jsonl(home, str(repo), cid, short_turns, mtime=now - 10 - idx)
+
+            cid_rich_disk = "ffffffff-9999-4999-8999-999999999999"
+            _write_agy_jsonl(
+                home,
+                str(repo),
+                cid_rich_disk,
+                _make_rich_turns("AgyDiskSubstantial", pairs=3, pad_chars=500),
+                mtime=now - 5,
+            )
+
+            agy_dir = home / ".gemini" / "antigravity-cli"
+            db_path = agy_dir / "conversation_summaries.db"
+            conn = sqlite3.connect(str(db_path))
+            conn.execute(
+                "CREATE TABLE conversation_summaries "
+                "(conversation_id TEXT, workspace_uris TEXT, parent_conversation_id TEXT, "
+                "nesting_depth INTEGER, source TEXT, agent_name TEXT)"
+            )
+            conn.executemany(
+                "INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?)",
+                [
+                    (cid, json.dumps([repo.resolve().as_uri()]), "", 0, "CORTEX_TRAJECTORY_SOURCE_CLI", "")
+                    for cid in db_cids
+                ],
+            )
+            conn.commit()
+            conn.close()
+
+            disc = rp_mod.discover_cli_prior_sessions_with_status(str(repo), home=home)
+            self.assertEqual(disc.status, "complete")
+            self.assertEqual([c["session_id"] for c in disc.candidates], [cid_rich_disk])
+            picked, pool = rp_mod.select_cold_start_prior_candidate(disc.candidates)
+            self.assertIsNotNone(picked)
+            assert picked is not None
+            self.assertEqual(picked["session_id"], cid_rich_disk)
+            self.assertEqual(len(pool), 1)
 
     def test_agy_db_partial_under_goal_supplements_from_disk_and_preserves_db_on_timeout(self) -> None:
         with tempfile.TemporaryDirectory() as td:

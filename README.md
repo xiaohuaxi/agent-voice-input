@@ -23,7 +23,7 @@ Supports **macOS** and **Windows + WSL2**. Built for **Codex**, **Claude Code**,
    Check the default of retry_timeout_sec in session_router.py, change it to 15 seconds, and run the unit tests without piping to head.
 ```
 
-- **Grounded in Your Active Context**: Automatically reads the focused terminal, Ghostty split, `tmux` pane, desktop IDE workspace, or whitelisted SSH host—even brand-new sessions inherit recent same-project context instead of guessing cold—fixing filenames, symbols, and mid-sentence self-corrections with 50K block prefix caching.
+- **Grounded in Your Active Context**: Automatically reads the focused terminal, Ghostty split, `tmux` pane, desktop IDE workspace, or whitelisted SSH host—even recognized brand-new sessions in the same directory can borrow recent prior context—fixing filenames, symbols, and mid-sentence self-corrections with 50K block prefix caching.
 - **Anti-Crosstalk & Paste-Only Safety**: Locks onto the origin window on record start, injects directly without touching your clipboard in macOS Ghostty/`tmux` (snapshot & restore elsewhere), falls back to clipboard if focus drifts, and never auto-presses Enter.
 - **Lightweight Pure Standard Library**: Zero third-party Python dependencies (pure Python `>= 3.10` + host `ffmpeg` + thin native shims, no Electron), with local silence gating, long-pause compression, and `retry` recovery for failed clips.
 - **100% Non-Interactive CLI**: Zero `y/n` prompts and structured `--json` diagnostics, designed for both humans and coding agents.

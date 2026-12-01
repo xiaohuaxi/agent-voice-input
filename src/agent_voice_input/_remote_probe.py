@@ -2995,9 +2995,8 @@ def _discover_agy_prior_meta(
         # Never fall back to disk brain/ scan when the DB veto set is missing or incomplete:
         # avoids leaking DB-only subagents and avoids polluting _PriorFileFingerprintCache.
         return cands
-    if db_status == "ok" and len(cands) >= goal:
-        # DB scan completed cleanly and already found >= goal verified root candidates;
-        # short-circuit before scanning thousands of brain/ directories on disk.
+    if budget.meta_exhausted():
+        cands.sort(key=lambda c: float(c.get("jsonl_mtime") or 0.0), reverse=True)
         return cands
     seen_cids = {str(c.get("session_id") or "").lower() for c in cands} | vetoed_cids
 
@@ -3176,6 +3175,7 @@ def _discover_agy_prior_meta(
                 }
             )
             disk_found += 1
+    cands.sort(key=lambda c: float(c.get("jsonl_mtime") or 0.0), reverse=True)
     return cands
 
 
