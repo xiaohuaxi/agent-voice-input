@@ -7891,8 +7891,9 @@ class TestColdStartBudgetAndAgyDiskSupplement(unittest.TestCase):
 
             def _mono_in_query() -> float:
                 q_calls["n"] += 1
-                # Call 1 = budget init; Call 2 = pre-loop check; Call 3+ = SQLite progress_handler inside IN (...)
-                return 0.0 if q_calls["n"] <= 2 else 10.0
+                # Call 1 = budget init; Call 2 = connect remaining_sec; Call 3 = pre-loop check;
+                # Call 4+ = SQLite progress_handler inside IN (...)
+                return 0.0 if q_calls["n"] <= 3 else 10.0
 
             with (
                 patch.object(rp_mod.time, "monotonic", side_effect=_mono_in_query),
@@ -8039,6 +8040,348 @@ class TestColdStartBudgetAndAgyDiskSupplement(unittest.TestCase):
             self.assertAlmostEqual(seen_calls[2][1], 0.8, places=3)
             self.assertIn("src/app.py", resp.get("repo_files") or [])
             self.assertEqual(resp.get("prior_scan_status"), "scan_incomplete")
+
+    def test_remote_probe_deadline_interrupts_jsonl_deep_read_without_committing_etag(self) -> None:
+        from agent_voice_input.config import RemoteConfig, RemoteHostConfig
+        from agent_voice_input.session_ctx import SessionTracker
+
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td) / "home"
+            repo = home / "repos" / "slow-jsonl-repo"
+            repo.mkdir(parents=True)
+            sid = "77777777-8888-4999-8aaa-bbbbbbbbbbbb"
+            cx_dir = home / ".codex" / "sessions" / "2026" / "05" / "02"
+            cx_dir.mkdir(parents=True)
+            jf = cx_dir / f"rollout-2026-05-02T10-00-00-{sid}.jsonl"
+            lines = [
+                json.dumps({"type": "session_meta", "payload": {"id": sid, "source": "cli", "cwd": str(repo)}}),
+                json.dumps(
+                    {
+                        "type": "event_msg",
+                        "payload": {"type": "item_completed", "item": {"type": "user_message", "text": "first turn content"}},
+                    }
+                ),
+                json.dumps(
+                    {
+                        "type": "event_msg",
+                        "payload": {"type": "item_completed", "item": {"type": "agent_message", "text": "second turn content"}},
+                    }
+                ),
+                json.dumps(
+                    {
+                        "type": "event_msg",
+                        "payload": {"type": "item_completed", "item": {"type": "user_message", "text": "third turn content"}},
+                    }
+                ),
+            ]
+            jf.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+            clock = {"t": 0.0}
+            orig_read_line = rp_mod._read_bounded_line
+            read_calls = {"n": 0}
+
+            def _slow_read_line(f: Any) -> tuple[bytes, bool]:
+                read_calls["n"] += 1
+                res = orig_read_line(f)
+                # Advance past probe_budget_sec=2.0 mid-file (after line 2, before EOF)
+                if read_calls["n"] == 2:
+                    clock["t"] = 2.5
+                return res
+
+            with (
+                patch.object(rp_mod.time, "monotonic", side_effect=lambda: clock["t"]),
+                patch.object(rp_mod, "_read_bounded_line", side_effect=_slow_read_line),
+            ):
+                resp = rp_mod.run_probe(
+                    {
+                        "v": 2,
+                        "token": sid,
+                        "cli": "codex",
+                        "cold_start_fallback": "auto",
+                        "probe_budget_sec": 2.0,
+                    },
+                    env={"HOME": str(home)},
+                    home_dir=home,
+                    proc_root=Path(td) / "no_proc",
+                )
+
+            self.assertTrue(resp.get("ok"))
+            self.assertEqual(resp.get("session_id"), sid)
+            self.assertEqual(resp.get("etag"), "")
+            self.assertEqual(resp.get("turns"), [])
+            self.assertTrue(resp.get("transcript_incomplete"))
+            self.assertFalse(resp.get("files_included"))
+            self.assertEqual(resp.get("prior_scan_status"), "scan_incomplete")
+            # Stopped right after line 2 rather than reading all lines to EOF
+            self.assertEqual(read_calls["n"], 2)
+
+            # Verify SessionTracker preserves existing synced turns & ETag on a transcript_incomplete response
+            host_cfg = RemoteHostConfig(name="devbox", ssh_target="u@devbox")
+            tracker = SessionTracker(remote_cfg=RemoteConfig(hosts=(host_cfg,)), env={"HOME": str(home)})
+            try:
+                st1 = tracker._apply_remote_probe_response(
+                    host_cfg,
+                    {
+                        "ok": True,
+                        "v": 2,
+                        "not_modified": False,
+                        "etag": "100:200",
+                        "cli": "codex",
+                        "session_id": sid,
+                        "cwd": str(repo),
+                        "turns": [["user", "existing turn"], ["assistant", "existing reply"]],
+                        "files_included": True,
+                        "repo_files": ["src/keep.py"],
+                        "prior_scan_status": "complete",
+                    },
+                )
+                assert st1 is not None
+                self.assertEqual(st1.remote_etag, "100:200")
+                self.assertEqual(len(st1.clean_turns), 2)
+
+                st2 = tracker._apply_remote_probe_response(host_cfg, resp)
+                assert st2 is not None
+                self.assertEqual(st2.remote_etag, "100:200")
+                self.assertEqual(st2.clean_turns, [("user", "existing turn"), ("assistant", "existing reply")])
+                self.assertEqual(st2.remote_repo_files, ["src/keep.py"])
+            finally:
+                tracker.close()
+
+    def test_prior_discovery_hard_deadline_caps_grace_reads_and_midfile_deep_read(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td) / "home"
+            repo = Path(td) / "proj"
+            repo.mkdir(parents=True)
+            now = time.time()
+
+            sid1 = "11111111-aaaa-4111-8111-111111111111"
+            sid2 = "22222222-bbbb-4222-8222-222222222222"
+            _write_claude_jsonl(home, str(repo), sid1, _make_rich_turns("PriorOne", pairs=3, pad_chars=500), mtime=now - 5)
+            _write_claude_jsonl(home, str(repo), sid2, _make_rich_turns("PriorTwo", pairs=3, pad_chars=500), mtime=now - 10)
+
+            # 1) When hard_deadline has already expired after metadata scan, NO post-expiry grace deep-read runs.
+            clock = {"t": 0.0}
+            orig_meta = rp_mod._discover_claude_prior_meta
+
+            def _meta_burns_past_hard(*a: Any, **kw: Any) -> Any:
+                res = orig_meta(*a, **kw)
+                clock["t"] = 2.5
+                return res
+
+            with (
+                patch.object(rp_mod.time, "monotonic", side_effect=lambda: clock["t"]),
+                patch.object(rp_mod, "_discover_claude_prior_meta", side_effect=_meta_burns_past_hard),
+                patch.object(
+                    rp_mod,
+                    "_clean_jsonl_file",
+                    side_effect=AssertionError("grace deep-read must not run past hard_deadline"),
+                ),
+            ):
+                disc = rp_mod.discover_cli_prior_sessions_with_status(
+                    str(repo), home=home, max_scan_sec=1.0, hard_deadline=2.0
+                )
+            self.assertEqual(disc.candidates, [])
+            self.assertEqual(disc.status, "scan_incomplete")
+
+            # 2) Mid-file expiry during deep-read aborts cleanly without returning partial turns or polluting cache
+            clock2 = {"t": 0.0}
+            orig_rl = rp_mod._read_bounded_line
+            rl_n = {"n": 0}
+
+            def _expire_mid_prior(f: Any) -> tuple[bytes, bool]:
+                rl_n["n"] += 1
+                res = orig_rl(f)
+                if rl_n["n"] == 2:
+                    clock2["t"] = 2.5
+                return res
+
+            class _SpyCache:
+                def __init__(self) -> None:
+                    self.puts: list[Any] = []
+
+                def get(self, *a: Any, **kw: Any) -> None:
+                    return None
+
+                def put(self, *a: Any, **kw: Any) -> None:
+                    self.puts.append((a, kw))
+
+            spy_cache = _SpyCache()
+            with (
+                patch.object(rp_mod.time, "monotonic", side_effect=lambda: clock2["t"]),
+                patch.object(rp_mod, "_read_bounded_line", side_effect=_expire_mid_prior),
+            ):
+                disc2 = rp_mod.discover_cli_prior_sessions_with_status(
+                    str(repo), home=home, max_scan_sec=1.0, hard_deadline=2.0, file_cache=spy_cache
+                )
+            self.assertEqual(disc2.candidates, [])
+            self.assertEqual(disc2.status, "scan_incomplete")
+            # Metadata discovery may cache file-header cwd (`kind=="meta"`), but interrupted
+            # deep-read MUST NOT cache a truncated `slim` or false `reject` entry.
+            deep_cache_kinds = [p[0][4].get("kind") for p in spy_cache.puts]
+            self.assertTrue(all(k == "meta" for k in deep_cache_kinds), deep_cache_kinds)
+
+    def test_remote_probe_budget_exhausted_skips_file_scan_with_files_included_false(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td) / "home"
+            git_repo = home / "repos" / "budget-exhausted-git"
+            git_repo.mkdir(parents=True)
+            (git_repo / ".git").mkdir()
+            plain_dir = home / "repos" / "budget-exhausted-plain"
+            plain_dir.mkdir(parents=True)
+            (plain_dir / "notes.md").write_text("# hello\n", encoding="utf-8")
+
+            sid_git = "66666666-1111-4111-8111-111111111111"
+            sid_plain = "66666666-2222-4222-8222-222222222222"
+            cx_dir = home / ".codex" / "sessions" / "2026" / "05" / "03"
+            cx_dir.mkdir(parents=True)
+            (cx_dir / f"rollout-2026-05-03T10-00-00-{sid_git}.jsonl").write_text(
+                json.dumps({"type": "session_meta", "payload": {"id": sid_git, "source": "cli", "cwd": str(git_repo)}})
+                + "\n",
+                encoding="utf-8",
+            )
+            (cx_dir / f"rollout-2026-05-03T10-01-00-{sid_plain}.jsonl").write_text(
+                json.dumps({"type": "session_meta", "payload": {"id": sid_plain, "source": "cli", "cwd": str(plain_dir)}})
+                + "\n",
+                encoding="utf-8",
+            )
+
+            # 1) Git repo: session resolution burns all 2.0s -> git status/ls-files skipped -> files_included=False
+            clock = {"t": 0.0}
+
+            def _burn_in_tmux(cmd: list[str], **kw: Any) -> subprocess.CompletedProcess[bytes]:
+                if "list-clients" in cmd:
+                    clock["t"] = 2.0
+                    return subprocess.CompletedProcess(cmd, 1, b"", b"")
+                raise AssertionError(f"git subprocess must not run after budget exhaustion: {cmd}")
+
+            with (
+                patch.object(rp_mod.time, "monotonic", side_effect=lambda: clock["t"]),
+                patch.object(rp_mod.subprocess, "run", side_effect=_burn_in_tmux),
+            ):
+                resp_git = rp_mod.run_probe(
+                    {"v": 2, "token": sid_git, "cli": "codex", "probe_budget_sec": 2.0},
+                    env={"HOME": str(home)},
+                    home_dir=home,
+                    proc_root=Path(td) / "no_proc",
+                )
+            self.assertTrue(resp_git.get("ok"))
+            self.assertEqual(resp_git.get("repo_files"), [])
+            self.assertFalse(resp_git.get("files_included"))
+
+            # 2) Non-Git dir: budget exhausted before shallow scan -> files_included=False
+            clock["t"] = 0.0
+            with (
+                patch.object(rp_mod.time, "monotonic", side_effect=lambda: clock["t"]),
+                patch.object(rp_mod.subprocess, "run", side_effect=_burn_in_tmux),
+            ):
+                resp_plain = rp_mod.run_probe(
+                    {"v": 2, "token": sid_plain, "cli": "codex", "probe_budget_sec": 2.0},
+                    env={"HOME": str(home)},
+                    home_dir=home,
+                    proc_root=Path(td) / "no_proc",
+                )
+            self.assertTrue(resp_plain.get("ok"))
+            self.assertEqual(resp_plain.get("shallow_files"), [])
+            self.assertFalse(resp_plain.get("files_included"))
+
+            # 3) Empty Git repo that actually completes ls-files with rc=0 still reports files_included=True
+            def _empty_git_ok(cmd: list[str], **kw: Any) -> subprocess.CompletedProcess[bytes]:
+                if "list-clients" in cmd:
+                    return subprocess.CompletedProcess(cmd, 1, b"", b"")
+                if "status" in cmd or "ls-files" in cmd:
+                    return subprocess.CompletedProcess(cmd, 0, b"", b"")
+                return subprocess.CompletedProcess(cmd, 0, b"", b"")
+
+            with patch.object(rp_mod.subprocess, "run", side_effect=_empty_git_ok):
+                resp_empty_ok = rp_mod.run_probe(
+                    {"v": 2, "token": sid_git, "cli": "codex", "probe_budget_sec": 5.0},
+                    env={"HOME": str(home)},
+                    home_dir=home,
+                    proc_root=Path(td) / "no_proc",
+                )
+            self.assertTrue(resp_empty_ok.get("ok"))
+            self.assertEqual(resp_empty_ok.get("repo_files"), [])
+            self.assertTrue(resp_empty_ok.get("files_included"))
+
+    def test_agy_sqlite_connect_timeout_clamped_to_remaining_budget(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td) / "home"
+            repo = Path(td) / "work" / "agy-lock-budget"
+            repo.mkdir(parents=True)
+            agy_dir = home / ".gemini" / "antigravity-cli"
+            agy_dir.mkdir(parents=True)
+            db_path = agy_dir / "conversation_summaries.db"
+            conn = sqlite3.connect(str(db_path))
+            conn.execute(
+                "CREATE TABLE conversation_summaries "
+                "(conversation_id TEXT, workspace_uris TEXT, parent_conversation_id TEXT, "
+                "nesting_depth INTEGER, source TEXT, agent_name TEXT)"
+            )
+            conn.commit()
+            conn.close()
+
+            orig_connect = sqlite3.connect
+            seen_timeouts: list[float] = []
+
+            def _spy_connect(*args: Any, **kwargs: Any) -> Any:
+                seen_timeouts.append(float(kwargs.get("timeout", -1.0)))
+                return orig_connect(*args, **kwargs)
+
+            # Remaining budget = 0.05s (< 0.30s default) -> both connect paths pass timeout=0.05
+            clock = {"t": 0.0}
+            with (
+                patch.object(rp_mod.time, "monotonic", side_effect=lambda: clock["t"]),
+                patch("sqlite3.connect", side_effect=_spy_connect),
+            ):
+                b1 = rp_mod._PriorScanBudget(max_scan_sec=1.0)
+                clock["t"] = 0.95
+                _, _, st1 = rp_mod._scan_agy_cli_db_for_prior(str(repo), home, wsl=False, budget=b1)
+                self.assertEqual(st1, "ok")
+
+                clock["t"] = 0.0
+                b2 = rp_mod._PriorScanBudget(max_scan_sec=1.0)
+                clock["t"] = 0.95
+                _, _, ok2 = rp_mod._query_agy_db_vetoed_cids_for_ids(
+                    str(db_path),
+                    ["aaaaaaaa-1111-4111-8111-111111111111"],
+                    target_cwd=str(repo),
+                    home=home,
+                    wsl=False,
+                    budget=b2,
+                )
+                self.assertTrue(ok2)
+
+            self.assertEqual(len(seen_timeouts), 2)
+            self.assertAlmostEqual(seen_timeouts[0], 0.05, places=4)
+            self.assertAlmostEqual(seen_timeouts[1], 0.05, places=4)
+
+            # Expired budget (rem <= 0) -> both return incomplete immediately without calling sqlite3.connect
+            with (
+                patch.object(rp_mod.time, "monotonic", side_effect=lambda: clock["t"]),
+                patch("sqlite3.connect", side_effect=AssertionError("must not connect when budget expired")),
+            ):
+                clock["t"] = 0.0
+                b3 = rp_mod._PriorScanBudget(max_scan_sec=1.0)
+                clock["t"] = 1.05
+                _, _, st3 = rp_mod._scan_agy_cli_db_for_prior(str(repo), home, wsl=False, budget=b3)
+                self.assertEqual(st3, "scan_incomplete")
+                self.assertTrue(b3.incomplete)
+                self.assertFalse(b3.transient_error)
+
+                clock["t"] = 0.0
+                b4 = rp_mod._PriorScanBudget(max_scan_sec=1.0)
+                clock["t"] = 1.05
+                _, _, ok4 = rp_mod._query_agy_db_vetoed_cids_for_ids(
+                    str(db_path),
+                    ["aaaaaaaa-1111-4111-8111-111111111111"],
+                    target_cwd=str(repo),
+                    home=home,
+                    wsl=False,
+                    budget=b4,
+                )
+                self.assertFalse(ok4)
+                self.assertTrue(b4.incomplete)
+                self.assertFalse(b4.transient_error)
 
 
 if __name__ == "__main__":

@@ -7,6 +7,8 @@ from pathlib import Path
 from typing import Any, Callable, Mapping
 
 from ._tmux import (
+    TMUX_PROBE_SOCKET_TIMEOUT_SEC,
+    TMUX_PROBE_TOTAL_TIMEOUT_SEC,
     TmuxServerSnapshot,
     _same_tmux_server,
     parse_tmux_socket_from_env,
@@ -60,6 +62,19 @@ SHIM_SCHEMA_VERSION = 5
 MAC_SHIM_COMPILE_TIMEOUT_SEC: int = 180
 MAC_SHIM_SELF_CHECK_TIMEOUT_SEC: float = 15.0
 MACOS_FFMPEG_STARTUP_TIMEOUT_SEC: float = 2.0
+# Shared ceiling for one get_foreground_window() probe chain (strictly < 4.0s daemon origin timeout).
+MACOS_FG_PROBE_BUDGET_SEC: float = 3.7
+
+
+def _remaining_fg_timeout(
+    cap_sec: float, deadline: float | None, *, min_sec: float = 0.05
+) -> float | None:
+    if deadline is None:
+        return float(cap_sec)
+    rem = deadline - time.monotonic()
+    if rem < min_sec:
+        return None
+    return min(float(cap_sec), rem)
 
 
 def list_mac_shim_sources(swift_source: Path = MAC_SHIM_DIR) -> list[Path]:
@@ -1205,8 +1220,15 @@ class MacOSPlatform(JsonlShimMixin):
             "--debounce-ms", str(self.cfg.hotkey.debounce_ms),
         ]
 
+    def _current_fg_deadline(self) -> float | None:
+        raw = getattr(self._fg_tls, "deadline", None)
+        return float(raw) if isinstance(raw, (int, float)) else None
+
     def _query_ax_title(self) -> str:
-        ax = self._run_osascript(["-e", _FRONTMOST_AXTITLE_SCRIPT], timeout=2.0)
+        to = _remaining_fg_timeout(2.0, self._current_fg_deadline())
+        if to is None:
+            return ""
+        ax = self._run_osascript(["-e", _FRONTMOST_AXTITLE_SCRIPT], timeout=to)
         return ax.stdout.strip() if (ax is not None and ax.returncode == 0) else ""
 
     def _query_frontmost_process_and_title(self) -> tuple[str, str, str, int]:
@@ -1215,8 +1237,12 @@ class MacOSPlatform(JsonlShimMixin):
         self._fg_tls.ax_trusted = None
         self._fg_tls.document = ""
         self._fg_tls.page_url = ""
+        deadline = self._current_fg_deadline()
         if self._has_managed_shim():
-            r = self._shim_rpc({"cmd": "fg_window"}, timeout_sec=1.5)
+            rpc_to = _remaining_fg_timeout(1.5, deadline)
+            if rpc_to is None:
+                return "", "", "", 0
+            r = self._shim_rpc({"cmd": "fg_window"}, timeout_sec=rpc_to)
             if r is not None:
                 app_name = str(r.get("process") or "").strip()
                 bundle_id = str(r.get("bundle_id") or "").strip()
@@ -1235,7 +1261,10 @@ class MacOSPlatform(JsonlShimMixin):
                     return app_name or "Terminal", bundle_id or APPLE_TERMINAL_BUNDLE_ID, shim_title, app_pid
                 return app_name, bundle_id, shim_title, app_pid
 
-        p = self._run_osascript(["-e", _FRONTMOST_APP_SCRIPT], timeout=2.5)
+        osa_to = _remaining_fg_timeout(2.5, deadline)
+        if osa_to is None:
+            return "", "", "", 0
+        p = self._run_osascript(["-e", _FRONTMOST_APP_SCRIPT], timeout=osa_to)
         if p is None or p.returncode != 0 or _APPLE_SEP not in p.stdout:
             return "", "", "", 0
         parts = p.stdout.rstrip("\r\n").split(_APPLE_SEP)
@@ -1253,7 +1282,10 @@ class MacOSPlatform(JsonlShimMixin):
         )
 
     def _query_apple_terminal(self) -> tuple[int, str, str, str] | None:
-        p = self._run_osascript(["-e", _TERMINAL_QUERY_SCRIPT], timeout=2.5)
+        to = _remaining_fg_timeout(2.5, self._current_fg_deadline())
+        if to is None:
+            return None
+        p = self._run_osascript(["-e", _TERMINAL_QUERY_SCRIPT], timeout=to)
         if p is None or p.returncode != 0 or not p.stdout.strip():
             return None
         parts = p.stdout.rstrip("\r\n").split(_APPLE_SEP)
@@ -1274,7 +1306,10 @@ class MacOSPlatform(JsonlShimMixin):
     def _query_iterm2_terminal(self) -> tuple[int, str, str, str] | None:
         if time.monotonic() < self._iterm2_osa_retry_after or not _can_automate_bundle_without_prompt(ITERM2_BUNDLE_ID):
             return None
-        p = self._run_osascript(["-e", _ITERM2_QUERY_SCRIPT], timeout=1.5)
+        to = _remaining_fg_timeout(1.5, self._current_fg_deadline())
+        if to is None:
+            return None
+        p = self._run_osascript(["-e", _ITERM2_QUERY_SCRIPT], timeout=to)
         if p is None:
             return None
         if p.returncode != 0:
@@ -1300,7 +1335,10 @@ class MacOSPlatform(JsonlShimMixin):
         return win_id, eff_title, tab_tty, wname
 
     def _query_ghostty_terminal(self) -> tuple[str, str, str, str, int] | None:
-        p = self._run_osascript(["-e", _GHOSTTY_QUERY_SCRIPT], timeout=2.5)
+        to = _remaining_fg_timeout(2.5, self._current_fg_deadline())
+        if to is None:
+            return None
+        p = self._run_osascript(["-e", _GHOSTTY_QUERY_SCRIPT], timeout=to)
         if p is None or p.returncode != 0 or not p.stdout.strip():
             return None
         parts = p.stdout.rstrip("\r\n").split(_APPLE_SEP)
@@ -1319,16 +1357,29 @@ class MacOSPlatform(JsonlShimMixin):
             t_pid,
         )
 
-    def _append_tmux_pane_title(self, win_title: str, app_name: str, bundle_id: str = "") -> str:
+    def _append_tmux_pane_title(
+        self,
+        win_title: str,
+        app_name: str,
+        bundle_id: str = "",
+    ) -> str:
         tmux_exe = self._resolve_tmux_exe() if self.env.get("TMUX") else ""
         if tmux_exe and (
             not (app_name or bundle_id) or is_macos_terminal_window(app_name, bundle_id)
         ):
+            deadline = self._current_fg_deadline()
+            reserve_sec = float(getattr(self._fg_tls, "tmux_reserve_sec", 0.0) or 0.0)
+            eff_deadline = (
+                deadline - max(0.0, reserve_sec) if deadline is not None else None
+            )
+            pane_to = _remaining_fg_timeout(1.5, eff_deadline, min_sec=0.1)
+            if pane_to is None:
+                return win_title
             tmux_env = {k: v for k, v in self.env.items() if k != "TMUX_PANE"}
             try:
                 tp = subprocess.run(
                     [tmux_exe, "display-message", "-p", "#{pane_title}"],
-                    stdin=subprocess.DEVNULL, capture_output=True, text=True, env=tmux_env, timeout=1.5, check=False,
+                    stdin=subprocess.DEVNULL, capture_output=True, text=True, env=tmux_env, timeout=pane_to, check=False,
                 )
                 if tp.returncode == 0 and tp.stdout.strip():
                     return f"{win_title} {tp.stdout.strip()}".strip()
@@ -1340,6 +1391,17 @@ class MacOSPlatform(JsonlShimMixin):
         return is_macos_terminal_window(window.process, window.bundle_id)
 
     def get_foreground_window(self, *, hint: ForegroundWindow | None = None) -> ForegroundWindow:
+        prev_deadline = getattr(self._fg_tls, "deadline", None)
+        prev_reserve = getattr(self._fg_tls, "tmux_reserve_sec", 0.0)
+        self._fg_tls.deadline = time.monotonic() + MACOS_FG_PROBE_BUDGET_SEC
+        self._fg_tls.tmux_reserve_sec = 0.0
+        try:
+            return self._get_foreground_window_scoped(hint=hint)
+        finally:
+            self._fg_tls.deadline = prev_deadline
+            self._fg_tls.tmux_reserve_sec = prev_reserve
+
+    def _get_foreground_window_scoped(self, *, hint: ForegroundWindow | None = None) -> ForegroundWindow:
         if hint is not None and (hint.process or hint.bundle_id):
             app_name, bundle_id, win_title, app_pid, app_hwnd = (
                 hint.process,
@@ -1390,6 +1452,8 @@ class MacOSPlatform(JsonlShimMixin):
                     return g_win
             if not win_title and not from_shim and ax_trusted is not False:
                 win_title = self._query_ax_title()
+            will_enrich = not (from_shim and app_hwnd <= 0)
+            self._fg_tls.tmux_reserve_sec = 0.4 if will_enrich else 0.0
             g_win = ForegroundWindow(
                 app_hwnd,
                 eff_name,
@@ -1398,7 +1462,7 @@ class MacOSPlatform(JsonlShimMixin):
                 pid=app_pid,
                 ax_trusted=ax_trusted,
             )
-            return self._enrich_window_tmux_target(g_win) if not (from_shim and app_hwnd <= 0) else g_win
+            return self._enrich_window_tmux_target(g_win) if will_enrich else g_win
 
         if is_apple_terminal_app(app_name, bundle_id):
             eff_name = app_name or "Terminal"
@@ -1425,6 +1489,7 @@ class MacOSPlatform(JsonlShimMixin):
                     if not is_other_panel:
                         eff_hwnd = t_wid if t_wid > 0 else app_hwnd
                         merged_title = t_title or win_title
+                        self._fg_tls.tmux_reserve_sec = 0.4
                         return self._enrich_window_tmux_target(
                             ForegroundWindow(
                                 eff_hwnd,
@@ -1439,6 +1504,8 @@ class MacOSPlatform(JsonlShimMixin):
                     saw_other_panel = True
             if not win_title and not from_shim and ax_trusted is not False:
                 win_title = self._query_ax_title()
+            will_enrich = not (from_shim and app_hwnd <= 0) and not saw_other_panel
+            self._fg_tls.tmux_reserve_sec = 0.4 if will_enrich else 0.0
             term_win = ForegroundWindow(
                 app_hwnd,
                 eff_name,
@@ -1447,7 +1514,7 @@ class MacOSPlatform(JsonlShimMixin):
                 pid=app_pid,
                 ax_trusted=ax_trusted,
             )
-            if not (from_shim and app_hwnd <= 0) and not saw_other_panel:
+            if will_enrich:
                 return self._enrich_window_tmux_target(term_win)
             return term_win
 
@@ -1469,6 +1536,7 @@ class MacOSPlatform(JsonlShimMixin):
                         merged_it_title = win_title or it_title
                         if it_title and win_title and it_title not in win_title:
                             merged_it_title = f"{win_title} {it_title}".strip()
+                        self._fg_tls.tmux_reserve_sec = 0.4
                         return self._enrich_window_tmux_target(
                             ForegroundWindow(
                                 eff_hwnd,
@@ -1483,6 +1551,8 @@ class MacOSPlatform(JsonlShimMixin):
                     saw_other_iterm_panel = True
             if hint is not None and not win_title and not from_shim and ax_trusted is not False:
                 win_title = self._query_ax_title()
+            will_enrich = not (from_shim and app_hwnd <= 0) and not saw_other_iterm_panel
+            self._fg_tls.tmux_reserve_sec = 0.4 if will_enrich else 0.0
             iterm_win = ForegroundWindow(
                 app_hwnd,
                 eff_name,
@@ -1492,10 +1562,12 @@ class MacOSPlatform(JsonlShimMixin):
                 ax_trusted=ax_trusted,
                 document=win_doc,
             )
-            if not (from_shim and app_hwnd <= 0) and not saw_other_iterm_panel:
+            if will_enrich:
                 return self._enrich_window_tmux_target(iterm_win)
             return iterm_win
 
+        will_enrich = not (from_shim and app_hwnd <= 0)
+        self._fg_tls.tmux_reserve_sec = 0.4 if will_enrich else 0.0
         other_win = ForegroundWindow(
             app_hwnd,
             app_name,
@@ -1506,7 +1578,7 @@ class MacOSPlatform(JsonlShimMixin):
             document=win_doc,
             page_url=win_page_url,
         )
-        return self._enrich_window_tmux_target(other_win) if not (from_shim and app_hwnd <= 0) else other_win
+        return self._enrich_window_tmux_target(other_win) if will_enrich else other_win
 
     _concurrent_origin_resolve: bool = True
     _GENERIC_TERMINAL_TITLES: frozenset[str] = frozenset(
@@ -2418,6 +2490,9 @@ class MacOSPlatform(JsonlShimMixin):
         return False
 
     def _probe_tmux_for_paste(self) -> TmuxServerSnapshot:
+        total_to = _remaining_fg_timeout(TMUX_PROBE_TOTAL_TIMEOUT_SEC, self._current_fg_deadline())
+        if total_to is None:
+            return TmuxServerSnapshot()
         if self._tmux_probe_fn is not None:
             try:
                 return self._tmux_probe_fn()
@@ -2439,7 +2514,12 @@ class MacOSPlatform(JsonlShimMixin):
             if (self._cache_dir is not None and "TMUX_TMPDIR" not in self.env)
             else self.env
         )
-        return probe_tmux_snapshot(env=probe_env, extra_sockets=extra_socks)
+        return probe_tmux_snapshot(
+            env=probe_env,
+            extra_sockets=extra_socks,
+            timeout_sec=min(TMUX_PROBE_SOCKET_TIMEOUT_SEC, total_to),
+            total_timeout_sec=total_to,
+        )
 
     def _resolve_window_tmux_target(
         self,

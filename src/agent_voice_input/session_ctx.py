@@ -6301,7 +6301,8 @@ class SessionTracker:
         )
         skey = f"remote:{host_cfg.name}:{cli}:{sid}"
         not_mod = bool(resp.get("not_modified") or resp.get("unchanged"))
-        etag = str(resp.get("etag") or "")
+        transcript_incomplete = bool(resp.get("transcript_incomplete"))
+        etag = "" if transcript_incomplete else str(resp.get("etag") or "")
         rem_cwd = _normalize_cwd(str(resp.get("cwd") or ""))
         git_status = str(resp.get("git_status") or "")
         git_hw = list(resp.get("git_hotwords") or [])
@@ -6353,6 +6354,29 @@ class SessionTracker:
                     )
                 state.remote_git_status = git_status
                 state.remote_git_hotwords = git_hw
+                self._update_remote_files_state_locked(
+                    host_cfg.name,
+                    state,
+                    files_included=files_inc,
+                    repo_f=repo_f,
+                    shallow_f=shallow_f,
+                    skill_names=skill_n,
+                    probe_gen=eff_gen,
+                )
+                return state
+
+            if transcript_incomplete and state is not None:
+                self._touch_state_locked(skey)
+                if eff_gen > state.remote_applied_gen:
+                    state.remote_applied_gen = eff_gen
+                if rem_cwd:
+                    state.cwd = rem_cwd
+                    self._retire_prior_on_cwd_change_locked(
+                        state, self._canonical_prior_cwd(rem_cwd, is_remote=True)
+                    )
+                if git_status or git_hw:
+                    state.remote_git_status = git_status
+                    state.remote_git_hotwords = git_hw
                 self._update_remote_files_state_locked(
                     host_cfg.name,
                     state,

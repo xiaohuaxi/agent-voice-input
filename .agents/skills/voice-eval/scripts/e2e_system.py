@@ -85,12 +85,14 @@ from agent_voice_input.session_ctx import SessionTracker, write_session_registry
 def _compute_c1_doctor_timeouts(cfg: Config) -> tuple[float, float]:
     """Compute outer timeouts for offline ``doctor`` and ``doctor --ping`` from active probes."""
     if sys.platform == "darwin":
-        base_offline = max(25.0, float(platform_macos.MAC_SHIM_SELF_CHECK_TIMEOUT_SEC) + 15.0)
-    elif platform_wsl.is_wsl():
-        wsl_sc = float(
-            inspect.signature(platform_wsl.run_win_shim_self_check).parameters["timeout"].default
+        base_offline = max(
+            25.0,
+            float(platform_macos.MAC_SHIM_COMPILE_TIMEOUT_SEC)
+            + float(platform_macos.MAC_SHIM_SELF_CHECK_TIMEOUT_SEC)
+            + 15.0,
         )
-        base_offline = max(25.0, wsl_sc + 15.0)
+    elif platform_wsl.is_wsl():
+        base_offline = max(25.0, float(platform_wsl.WSL_SHIM_COLD_TIMEOUT_SEC) + 15.0)
     else:
         base_offline = 25.0
     asr_probes = 1

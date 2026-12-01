@@ -4108,10 +4108,13 @@ def _cmd_start(
         print(_kv_line("Daemon", f"already running (pid={st.get('pid')}, {st.get('state')})"))
         if reasons:
             print(_kv_line("Notice", "; ".join(reasons)))
+        shown_pipe: Mapping[str, Any] | None = None
         if isinstance(run_pipe, Mapping) and run_pipe:
+            shown_pipe = run_pipe
             for row in _format_pipeline_rows(run_pipe):
                 print(row)
         elif pipe_info is not None and not has_overrides:
+            shown_pipe = pipe_info
             for row in _format_pipeline_rows(pipe_info, cfg=cfg, creds=creds):
                 print(row)
         running_arch = st.get("archive")
@@ -4119,6 +4122,8 @@ def _cmd_start(
             print(_kv_line("Archive", format_archive_summary(running_arch)))
         elif cfg is not None:
             print(_kv_line("Archive", format_archive_summary(cfg.archive)))
+        if agy_tip := _format_agy_opt_in_tip(shown_pipe, cfg=cfg, env=env):
+            print(_kv_line("Tip", agy_tip))
         cfg_flag = _format_cli_config_flag(getattr(args, "config", None), env)
         if has_config_drift and sys.platform == "darwin":
             next_msg = f"run 'agent-voice-input restart{cfg_flag}' (from a local macOS GUI terminal) to apply changes"

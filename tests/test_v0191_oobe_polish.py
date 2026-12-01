@@ -1497,6 +1497,59 @@ class AgyOptInTipCliTests(unittest.TestCase):
             env_no_agy = {"HOME": str(home), "PATH": "", "AGENT_VOICE_INPUT_RUNTIME_DIR": str(rt), "DOUBAO_SPEECH_API_KEY": "db-unit-key-12345"}
             self.assertNotIn("local 'agy' CLI detected", _run_start(cfg_auto, env_no_agy))
 
+            # 7. Repeat `start` when daemon is already running: emits Tip from the displayed running pipeline
+            def _run_already_running(
+                cfg: Config,
+                env: dict[str, str],
+                *,
+                running_pipe: dict[str, object] | None,
+            ) -> str:
+                status_payload: dict[str, object] = {
+                    "ok": True,
+                    "pid": 42424,
+                    "state": "idle",
+                    "shim_ok": True,
+                }
+                if running_pipe is not None:
+                    status_payload["pipeline"] = running_pipe
+                out = io.StringIO()
+                with (
+                    mock.patch.object(cli_mod.sys, "platform", "linux"),
+                    mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=False),
+                    mock.patch("agent_voice_input.control_ipc.probe_daemon_status", return_value=status_payload),
+                    mock.patch("sys.stdout", out),
+                ):
+                    rc = cli_mod._cmd_start(parser.parse_args(["start"]), env, cfg=cfg)
+                self.assertEqual(rc, 0)
+                return out.getvalue()
+
+            pipe_off_run = cfg_mod.explain_pipeline_selection(
+                cfg_auto, cfg_mod.resolve_credentials(cfg_auto, env_off), env_off
+            )
+            txt_already_off = _run_already_running(cfg_auto, env_off, running_pipe=pipe_off_run)
+            self.assertIn("already running (pid=42424, idle)", txt_already_off)
+            self.assertEqual(txt_already_off.count("local 'agy' CLI detected"), 1)
+            self.assertIn("Tip       local 'agy' CLI detected", txt_already_off)
+
+            pipe_ds_run = cfg_mod.explain_pipeline_selection(
+                cfg_auto, cfg_mod.resolve_credentials(cfg_auto, env_ds), env_ds
+            )
+            txt_already_ds = _run_already_running(cfg_auto, env_ds, running_pipe=pipe_ds_run)
+            self.assertEqual(txt_already_ds.count("local 'agy' CLI detected"), 1)
+            self.assertIn("currently using deepseek", txt_already_ds)
+
+            pipe_cgpt_run = cfg_mod.explain_pipeline_selection(
+                cfg_auto, cfg_mod.resolve_credentials(cfg_auto, env_cgpt), env_cgpt
+            )
+            self.assertNotIn(
+                "local 'agy' CLI detected",
+                _run_already_running(cfg_auto, env_cgpt, running_pipe=pipe_cgpt_run),
+            )
+
+            # Fallback to local pipe_info when running daemon status omits `pipeline`
+            txt_already_fallback = _run_already_running(cfg_auto, env_off, running_pipe=None)
+            self.assertEqual(txt_already_fallback.count("local 'agy' CLI detected"), 1)
+
     def test_doctor_agy_opt_in_tip_text_and_json(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)

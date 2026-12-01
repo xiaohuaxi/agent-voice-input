@@ -1214,7 +1214,10 @@ class MetricsAndReplayTests(unittest.TestCase):
         e2e_mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(e2e_mod)
 
-        # C1 dynamic budgets scale with active probes + SSH remotes
+        # C1 dynamic budgets scale with platform cold-start probe ceilings + active probes + SSH remotes
+        from agent_voice_input import platform_macos as mac_mod
+        from agent_voice_input import platform_wsl as wsl_mod
+
         cfg_two_stage = Config(
             refiner=RefinerConfig(provider="codex"),
             remote=RemoteConfig(
@@ -1224,21 +1227,47 @@ class MetricsAndReplayTests(unittest.TestCase):
                 )
             ),
         )
-        off_to, ping_to = e2e_mod._compute_c1_doctor_timeouts(cfg_two_stage)
-        self.assertGreaterEqual(off_to, 25.0)
-        self.assertGreaterEqual(
-            ping_to,
-            off_to + 2.0 * DOCTOR_PING_TIMEOUT_SEC + 2.0 * SSH_DOCTOR_PING_TIMEOUT_SEC,
-        )
-
         cfg_off = Config(refiner=RefinerConfig(provider="off"), remote=RemoteConfig(hosts=()))
-        off_to2, ping_to2 = e2e_mod._compute_c1_doctor_timeouts(cfg_off)
-        self.assertEqual(off_to2, off_to)
+
+        # macOS offline budget covers compile_mac_shim (180s) + run_mac_shim_self_check (15s) + reserve
+        with mock.patch.object(e2e_mod.sys, "platform", "darwin"):
+            mac_off, mac_ping = e2e_mod._compute_c1_doctor_timeouts(cfg_two_stage)
+            mac_off2, mac_ping2 = e2e_mod._compute_c1_doctor_timeouts(cfg_off)
+        self.assertGreaterEqual(
+            mac_off,
+            float(mac_mod.MAC_SHIM_COMPILE_TIMEOUT_SEC) + float(mac_mod.MAC_SHIM_SELF_CHECK_TIMEOUT_SEC),
+        )
+        self.assertEqual(mac_off2, mac_off)
+        self.assertGreaterEqual(
+            mac_ping,
+            mac_off + 2.0 * DOCTOR_PING_TIMEOUT_SEC + 2.0 * SSH_DOCTOR_PING_TIMEOUT_SEC,
+        )
         self.assertAlmostEqual(
-            ping_to - ping_to2,
+            mac_ping - mac_ping2,
             DOCTOR_PING_TIMEOUT_SEC + 2.0 * SSH_DOCTOR_PING_TIMEOUT_SEC,
             places=6,
         )
+
+        # WSL offline budget covers probe_wsl_host() PowerShell -Mode probe (WSL_SHIM_COLD_TIMEOUT_SEC=180s)
+        with (
+            mock.patch.object(e2e_mod.sys, "platform", "linux"),
+            mock.patch.object(e2e_mod.platform_wsl, "is_wsl", return_value=True),
+        ):
+            wsl_off, wsl_ping = e2e_mod._compute_c1_doctor_timeouts(cfg_two_stage)
+        self.assertGreaterEqual(wsl_off, float(wsl_mod.WSL_SHIM_COLD_TIMEOUT_SEC))
+        self.assertGreaterEqual(
+            wsl_ping,
+            wsl_off + 2.0 * DOCTOR_PING_TIMEOUT_SEC + 2.0 * SSH_DOCTOR_PING_TIMEOUT_SEC,
+        )
+
+        # Plain Linux keeps compact 25s offline baseline
+        with (
+            mock.patch.object(e2e_mod.sys, "platform", "linux"),
+            mock.patch.object(e2e_mod.platform_wsl, "is_wsl", return_value=False),
+        ):
+            lin_off, lin_ping = e2e_mod._compute_c1_doctor_timeouts(cfg_off)
+        self.assertEqual(lin_off, 25.0)
+        self.assertGreaterEqual(lin_ping, lin_off + float(DOCTOR_PING_TIMEOUT_SEC))
 
         # C1 subprocess wrapper captures TimeoutExpired gracefully without crashing the suite
         with mock.patch.object(

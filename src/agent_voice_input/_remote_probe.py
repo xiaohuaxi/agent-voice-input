@@ -2582,6 +2582,15 @@ class _PriorScanBudget:
         self.incomplete = False
         self.transient_error = False
 
+    def remaining_sec(self) -> float | None:
+        if self.deadline <= 0.0:
+            return None
+        rem = self.deadline - time.monotonic()
+        if rem <= 0.0:
+            self.incomplete = True
+            return 0.0
+        return rem
+
     def expired(self) -> bool:
         if self.deadline > 0.0 and time.monotonic() >= self.deadline:
             self.incomplete = True
@@ -2756,9 +2765,22 @@ def _query_agy_db_vetoed_cids_for_ids(
     except Exception:
         budget.transient_error = True
         return set(), {}, False
+    rem_sec = budget.remaining_sec()
+    if rem_sec is not None and rem_sec <= 0.0:
+        return set(), {}, False
+    conn_timeout = (
+        min(READONLY_SQLITE_TIMEOUT_SEC, rem_sec)
+        if rem_sec is not None
+        else READONLY_SQLITE_TIMEOUT_SEC
+    )
     uri = f"{Path(safe_db).as_uri()}?mode=ro"
     try:
-        conn = sqlite3.connect(uri, uri=True, timeout=READONLY_SQLITE_TIMEOUT_SEC)
+        conn = sqlite3.connect(uri, uri=True, timeout=conn_timeout)
+    except sqlite3.OperationalError:
+        if budget.expired():
+            return set(), {}, False
+        budget.transient_error = True
+        return set(), {}, False
     except Exception:
         budget.transient_error = True
         return set(), {}, False
@@ -2858,9 +2880,22 @@ def _scan_agy_cli_db_for_prior(
         budget.transient_error = True
         return [], set(), "transient_error"
 
+    rem_sec = budget.remaining_sec()
+    if rem_sec is not None and rem_sec <= 0.0:
+        return [], set(), "scan_incomplete"
+    conn_timeout = (
+        min(READONLY_SQLITE_TIMEOUT_SEC, rem_sec)
+        if rem_sec is not None
+        else READONLY_SQLITE_TIMEOUT_SEC
+    )
     uri = f"{Path(safe_db).as_uri()}?mode=ro"
     try:
-        conn = sqlite3.connect(uri, uri=True, timeout=READONLY_SQLITE_TIMEOUT_SEC)
+        conn = sqlite3.connect(uri, uri=True, timeout=conn_timeout)
+    except sqlite3.OperationalError:
+        if budget.expired():
+            return [], set(), "scan_incomplete"
+        budget.transient_error = True
+        return [], set(), "transient_error"
     except Exception:
         budget.transient_error = True
         return [], set(), "transient_error"
@@ -3680,6 +3715,7 @@ def discover_cli_prior_sessions_with_status(
     max_meta_bytes: int = COLD_START_MAX_META_BYTES,
     max_scan_sec: float = COLD_START_MAX_SCAN_SEC,
     file_cache: Any = None,
+    hard_deadline: float | None = None,
 ) -> PriorDiscovery:
     """Discover substantial exact-cwd historical CLI sessions with scan status telemetry."""
     if _is_broad_or_unsafe_workspace_dir(target_cwd, home, wsl=wsl):
@@ -3693,6 +3729,12 @@ def discover_cli_prior_sessions_with_status(
         max_deep_reads=max_inspect,
         max_scan_sec=max_scan_sec,
     )
+    if hard_deadline is not None:
+        budget.deadline = (
+            min(budget.deadline, float(hard_deadline))
+            if budget.deadline > 0.0
+            else float(hard_deadline)
+        )
 
     raw_cands: list[dict[str, Any]] = []
     raw_cands.extend(
@@ -3768,6 +3810,9 @@ def discover_cli_prior_sessions_with_status(
                 break
             continue
         in_grace = False
+        if hard_deadline is not None and time.monotonic() >= hard_deadline:
+            budget.incomplete = True
+            break
         if budget.expired():
             if len(parsed) >= 2 or grace_reads_used >= grace_max:
                 continue
@@ -3798,7 +3843,21 @@ def discover_cli_prior_sessions_with_status(
                 continue
             grace_reads_used += 1
             grace_clis_tried.add(cli)
-        turns, disc_cwd, _ = _clean_jsonl_file(cli, jpath, home=home, wsl=wsl)
+        if hard_deadline is not None:
+            clean_inc: list[bool] = []
+            turns, disc_cwd, _ = _clean_jsonl_file(
+                cli,
+                jpath,
+                home=home,
+                wsl=wsl,
+                deadline=hard_deadline,
+                incomplete_out=clean_inc,
+            )
+            if clean_inc:
+                budget.incomplete = True
+                break
+        else:
+            turns, disc_cwd, _ = _clean_jsonl_file(cli, jpath, home=home, wsl=wsl)
         fp_after = _stat_file_fingerprint(jpath)
         stable_fp = fp_after is not None and fp_after[:2] == fp_before[:2]
         eff_cand_cwd = disc_cwd or str(c.get("cwd") or "")
@@ -3862,6 +3921,7 @@ def discover_cli_prior_sessions(
     max_scan_sec: float = COLD_START_MAX_SCAN_SEC,
     file_cache: Any = None,
     status_out: list[str] | None = None,
+    hard_deadline: float | None = None,
 ) -> list[dict[str, Any]]:
     """Discover substantial exact-cwd historical CLI sessions (Claude / Codex / agy) without age/branch limits."""
     res = discover_cli_prior_sessions_with_status(
@@ -3874,6 +3934,7 @@ def discover_cli_prior_sessions(
         max_meta_bytes=max_meta_bytes,
         max_scan_sec=max_scan_sec,
         file_cache=file_cache,
+        hard_deadline=hard_deadline,
     )
     if status_out is not None:
         status_out.append(res.status)
@@ -4623,7 +4684,13 @@ def _adjust_mc_counts_after_pop(
 
 
 def _clean_jsonl_file(
-    cli: str, jsonl_path: str, *, home: Path | None = None, wsl: bool = False
+    cli: str,
+    jsonl_path: str,
+    *,
+    home: Path | None = None,
+    wsl: bool = False,
+    deadline: float | None = None,
+    incomplete_out: list[bool] | None = None,
 ) -> tuple[list[tuple[str, str]], str, int]:
     """Return ``(clean_turns, discovered_cwd, compaction_count)``."""
     turns: list[tuple[str, str]] = []
@@ -4636,6 +4703,10 @@ def _clean_jsonl_file(
     claude_just_compacted = False
 
     if not jsonl_path:
+        return [], "", 0
+    if deadline is not None and time.monotonic() >= deadline:
+        if incomplete_out is not None:
+            incomplete_out.append(True)
         return [], "", 0
     eff_path = (
         _resolve_safe_transcript_path(cli, jsonl_path, home, wsl=wsl)
@@ -4665,6 +4736,10 @@ def _clean_jsonl_file(
         with os.fdopen(fd, "rb") as f:
             line_no = 0
             while True:
+                if deadline is not None and time.monotonic() >= deadline:
+                    if incomplete_out is not None:
+                        incomplete_out.append(True)
+                    break
                 raw_line, exceeded = _read_bounded_line(f)
                 if not raw_line:
                     break
@@ -5121,16 +5196,20 @@ def merge_dynamic_hotwords(
 
 
 def _read_remote_repo_structure(
-    real_cwd: str, max_files: int = S1_MAX_FILES, *, deadline: float | None = None
+    real_cwd: str,
+    max_files: int = S1_MAX_FILES,
+    *,
+    deadline: float | None = None,
+    completed_out: list[bool] | None = None,
 ) -> tuple[list[str], list[str]]:
     git_bin = _resolve_remote_tool_bin("git")
     base = [git_bin, "--no-optional-locks", "-c", "core.fsmonitor=false", "-C", real_cwd]
     git_env = {**os.environ, "GIT_NO_LAZY_FETCH": "1"}
 
-    def _run_nul(args: list[str]) -> list[str]:
+    def _run_nul(args: list[str]) -> tuple[list[str], bool]:
         stage_to = _remaining_stage_timeout(REMOTE_GIT_REPO_TIMEOUT_SEC, deadline)
         if stage_to is None:
-            return []
+            return [], False
         try:
             p = subprocess.run(
                 [*base, *args],
@@ -5142,21 +5221,27 @@ def _read_remote_repo_structure(
                 env=git_env,
             )
         except (OSError, subprocess.SubprocessError):
-            return []
+            return [], False
         if p.returncode != 0:
-            return []
-        return _decode_nul_git_paths(p.stdout, max_bytes=262144)
+            return [], False
+        return _decode_nul_git_paths(p.stdout, max_bytes=262144), True
 
-    ls_entries = _run_nul(
+    ls_entries, ls_ok = _run_nul(
         ["ls-files", "-z", "--", ":(glob)*", ":(glob)*/*", ":(glob)*/*/*", ":(glob)*/*/*/*"]
     )
+    if not ls_ok:
+        return [], []
     if not ls_entries:
         if deadline is not None and _remaining_stage_timeout(REMOTE_GIT_REPO_TIMEOUT_SEC, deadline) is None:
             return [], []
+        if completed_out is not None:
+            completed_out.append(True)
         return [], _scan_local_skill_names_dir(real_cwd)
-    log_entries = _run_nul(
+    log_entries, _ = _run_nul(
         ["log", "-z", "-n", "12", "--no-merges", "--no-renames", "--name-only", "--format="]
     )
+    if completed_out is not None:
+        completed_out.append(True)
     return select_repo_structure_from_git(ls_entries, log_entries, max_files=max_files)
 
 
@@ -5309,26 +5394,42 @@ def run_probe(
         and (not req_skey or req_skey == f"{cli}:{sid}")
     )
 
+    transcript_incomplete = False
     if is_not_modified:
         eff_cwd = _normalize_cwd(str(hit.get("cwd") or ""))
         kept_turns: list[tuple[str, str]] = []
         evicted_chunks = 0
         compaction_count = 0
     else:
-        raw_turns, disc_cwd, compaction_count = _clean_jsonl_file(cli, jpath, home=home)
-        eff_cwd = _normalize_cwd(str(hit.get("cwd") or "") or disc_cwd)
-        # When W == 0 (refiner context disabled), keep a bounded recent window for ASR dialog/hotwords
-        # while strictly suppressing Layer 2 refiner prior turns below.
-        turns_cap = max_chars if max_chars > 0 else ASR_RECENT_DIALOG_MAX_CHARS
-        kept_turns, evicted_chunks = trim_turns_chunk_aligned(
-            raw_turns, max_chars=turns_cap, chunk_chars=chunk_chars
+        clean_inc: list[bool] = []
+        raw_turns, disc_cwd, compaction_count = _clean_jsonl_file(
+            cli,
+            jpath,
+            home=home,
+            deadline=probe_deadline,
+            incomplete_out=clean_inc,
         )
+        transcript_incomplete = bool(clean_inc)
+        eff_cwd = _normalize_cwd(str(hit.get("cwd") or "") or disc_cwd)
+        if transcript_incomplete:
+            cur_etag = ""
+            kept_turns = []
+            evicted_chunks = 0
+            compaction_count = 0
+        else:
+            # When W == 0 (refiner context disabled), keep a bounded recent window for ASR dialog/hotwords
+            # while strictly suppressing Layer 2 refiner prior turns below.
+            turns_cap = max_chars if max_chars > 0 else ASR_RECENT_DIALOG_MAX_CHARS
+            kept_turns, evicted_chunks = trim_turns_chunk_aligned(
+                raw_turns, max_chars=turns_cap, chunk_chars=chunk_chars
+            )
 
     git_status = ""
     git_hotwords: list[str] = []
     repo_files: list[str] = []
     shallow_files: list[str] = []
     skill_names: list[str] = []
+    files_scan_completed = False
 
     if include_git and eff_cwd and not _is_broad_or_unsafe_workspace_dir(eff_cwd, home):
         try:
@@ -5346,15 +5447,21 @@ def run_probe(
                 )
                 if include_repo_files:
                     if not git_hotwords:
+                        repo_done: list[bool] = []
                         repo_files, skill_names = _read_remote_repo_structure(
-                            real_cwd, deadline=probe_deadline
+                            real_cwd,
+                            deadline=probe_deadline,
+                            completed_out=repo_done,
                         )
+                        files_scan_completed = bool(repo_done)
                     elif _remaining_stage_timeout(REMOTE_GIT_REPO_TIMEOUT_SEC, probe_deadline) is not None:
                         skill_names = _scan_local_skill_names_dir(real_cwd)
+                        files_scan_completed = True
             elif include_repo_files:
                 if _remaining_stage_timeout(REMOTE_GIT_REPO_TIMEOUT_SEC, probe_deadline) is not None:
                     shallow_files = _read_remote_shallow_files(real_cwd, home)
                     skill_names = _scan_local_skill_names_dir(real_cwd)
+                    files_scan_completed = True
 
     raw_req_v = req.get("v", 1)
     req_v = (
@@ -5379,8 +5486,10 @@ def run_probe(
         "repo_files": repo_files,
         "shallow_files": shallow_files,
         "skill_names": skill_names,
-        "files_included": bool(include_git and include_repo_files),
+        "files_included": bool(files_scan_completed),
     }
+    if transcript_incomplete:
+        resp["transcript_incomplete"] = True
     if not is_not_modified:
         resp["turns"] = [[r, t] for r, t in kept_turns]
         resp["evicted_chunks"] = evicted_chunks
@@ -5402,8 +5511,10 @@ def run_probe(
                 if resp_v == 1
                 else max_chars
             )
-            prior_budget_sec = _remaining_stage_timeout(
-                COLD_START_REMOTE_MAX_SCAN_SEC, probe_deadline
+            prior_budget_sec = (
+                None
+                if transcript_incomplete
+                else _remaining_stage_timeout(COLD_START_REMOTE_MAX_SCAN_SEC, probe_deadline)
             )
             if prior_budget_sec is None:
                 prior_scan_status = "scan_incomplete"
@@ -5417,6 +5528,7 @@ def run_probe(
                     max_chars=eff_prior_window,
                     max_scan_sec=prior_budget_sec,
                     status_out=scan_status_out,
+                    hard_deadline=probe_deadline,
                 )
                 prior_scan_status = scan_status_out[0] if scan_status_out else "complete"
             best_prior, top5_prior = select_cold_start_prior_candidate(

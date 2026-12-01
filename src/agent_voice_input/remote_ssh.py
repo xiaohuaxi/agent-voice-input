@@ -964,6 +964,7 @@ def _validate_probe_response_schema(data: dict[str, Any]) -> dict[str, Any]:
         "shallow_files": _clean_str_list("shallow_files", 32),
         "skill_names": _clean_skill_names(),
         "files_included": bool(data.get("files_included")),
+        "transcript_incomplete": bool(data.get("transcript_incomplete")),
         "turns": turns_out,
         "prior_turns": prior_turns_out,
         "prior_hotwords": _clean_str_list("prior_hotwords", _remote_probe.COLD_START_PRIOR_MAX_HOTWORDS),

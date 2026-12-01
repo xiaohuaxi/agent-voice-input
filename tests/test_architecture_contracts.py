@@ -1039,26 +1039,33 @@ class TestNestedTimeoutBudgetInvariants(unittest.TestCase):
         )
 
         # Verify actual ConnectTimeout passed by RemoteSshManager._run_ssh_probe_once for prefetch, ping, and short cap
+        # Disable multiplexing & pass an isolated runtime_dir so tests never touch host /tmp/avi-ssh-<uid>.
         host = RemoteHostConfig(name="devbox", ssh_target="ubuntu@devbox")
-        rm = rs_mod.RemoteSshManager(RemoteConfig(hosts=(host,)), env={"PATH": "/usr/bin"})
-        try:
-            captured_argvs: list[list[str]] = []
+        with tempfile.TemporaryDirectory() as td_ssh:
+            rm = rs_mod.RemoteSshManager(
+                RemoteConfig(hosts=(host,)),
+                env={"PATH": "/usr/bin"},
+                runtime_dir=Path(td_ssh),
+                enable_multiplexing=False,
+            )
+            try:
+                captured_argvs: list[list[str]] = []
 
-            def _capture_popen(argv: list[str], *a: object, **kw: object) -> object:
-                captured_argvs.append(list(argv))
-                raise OSError("captured")
+                def _capture_popen(argv: list[str], *a: object, **kw: object) -> object:
+                    captured_argvs.append(list(argv))
+                    raise OSError("captured")
 
-            with (
-                mock.patch.object(rs_mod, "resolve_ssh_executable", return_value="/usr/bin/ssh"),
-                mock.patch.object(rs_mod.subprocess, "Popen", side_effect=_capture_popen),
-            ):
-                rm._run_ssh_probe_once(host, {"v": 2, "title": "codex"})
-                rm._run_ssh_probe_once(
-                    host, {"v": 1, "ping_only": True}, timeout_sec=rs_mod.SSH_DOCTOR_PING_TIMEOUT_SEC
-                )
-                rm._run_ssh_probe_once(host, {"v": 2, "title": "codex"}, timeout_sec=2.5)
-        finally:
-            rm.close()
+                with (
+                    mock.patch.object(rs_mod, "resolve_ssh_executable", return_value="/usr/bin/ssh"),
+                    mock.patch.object(rs_mod.subprocess, "Popen", side_effect=_capture_popen),
+                ):
+                    rm._run_ssh_probe_once(host, {"v": 2, "title": "codex"})
+                    rm._run_ssh_probe_once(
+                        host, {"v": 1, "ping_only": True}, timeout_sec=rs_mod.SSH_DOCTOR_PING_TIMEOUT_SEC
+                    )
+                    rm._run_ssh_probe_once(host, {"v": 2, "title": "codex"}, timeout_sec=2.5)
+            finally:
+                rm.close()
 
         def _extract_connect_timeout(argv: list[str]) -> int:
             matches = [a.split("=", 1)[1] for a in argv if a.startswith("ConnectTimeout=")]
@@ -1200,6 +1207,97 @@ class TestNestedTimeoutBudgetInvariants(unittest.TestCase):
         self.assertGreater(origin_outer, osascript_default)
         self.assertGreater(origin_outer, osascript_default + tmux_total)
         self.assertGreater(origin_outer, lsof_default + tmux_total)
+        self.assertLess(mac_mod.MACOS_FG_PROBE_BUDGET_SEC, origin_outer)
+
+        # Verify Apple Terminal full focus chain (AppleScript + tmux display-message + probe_tmux_snapshot)
+        # shares MACOS_FG_PROBE_BUDGET_SEC (< 4.0s origin outer timeout).
+        from unittest import mock
+
+        from agent_voice_input.config import Config
+        from agent_voice_input.platform_common import ForegroundWindow
+
+        with tempfile.TemporaryDirectory() as td_mac:
+            plat = mac_mod.MacOSPlatform(
+                Config(),
+                env={"TMUX": "/tmp/fake-tmux,123,0", "PATH": "/usr/bin"},
+                cache_dir=Path(td_mac),
+            )
+            hint = ForegroundWindow(
+                hwnd=42,
+                process="Terminal",
+                title="Terminal",
+                bundle_id=mac_mod.APPLE_TERMINAL_BUNDLE_ID,
+                pid=999,
+                ax_trusted=True,
+            )
+
+            # Case 1: AppleScript burns 2.5s -> remaining 1.2s -> display-message trimmed to 0.8s (0.4s reserved),
+            # then burns 0.5s -> probe_tmux_snapshot receives remaining 0.7s; total budget <= 3.7s < 4.0s.
+            clock1 = {"t": 0.0}
+            seen1: list[tuple[str, float]] = []
+
+            def _fake_osa1(args: list[str], timeout: float = 2.5) -> object:
+                del args
+                seen1.append(("osa", float(timeout)))
+                clock1["t"] += 2.5
+                return type("P", (), {"returncode": 0, "stdout": "at1\x1f42\x1f/dev/ttys001\x1fTerminal\x1f", "stderr": ""})()
+
+            def _fake_sub1(cmd: list[str], **kw: object) -> object:
+                del cmd
+                seen1.append(("display_message", float(kw["timeout"])))  # type: ignore[arg-type]
+                clock1["t"] += 0.5
+                return type("P", (), {"returncode": 0, "stdout": "codex\n", "stderr": ""})()
+
+            def _fake_tmux1(**kw: object) -> object:
+                seen1.append(("tmux_snap", float(kw["total_timeout_sec"])))  # type: ignore[arg-type]
+                return tmux_mod.TmuxServerSnapshot()
+
+            with (
+                mock.patch.object(mac_mod.time, "monotonic", side_effect=lambda: clock1["t"]),
+                mock.patch.object(plat, "_run_osascript", side_effect=_fake_osa1),
+                mock.patch.object(plat, "_resolve_tmux_exe", return_value="/usr/bin/tmux"),
+                mock.patch.object(mac_mod.subprocess, "run", side_effect=_fake_sub1),
+                mock.patch.object(mac_mod, "probe_tmux_snapshot", side_effect=_fake_tmux1),
+            ):
+                plat.get_foreground_window(hint=hint)
+
+            self.assertEqual([k for k, _ in seen1], ["osa", "display_message", "tmux_snap"])
+            self.assertAlmostEqual(seen1[0][1], 2.5, places=3)
+            self.assertAlmostEqual(seen1[1][1], 0.8, places=3)
+            self.assertAlmostEqual(seen1[2][1], 0.7, places=3)
+            self.assertLess(clock1["t"] + seen1[2][1], origin_outer)
+
+            # Case 2: AppleScript burns 3.4s -> remaining 0.3s -> low-priority display-message is skipped
+            # so probe_tmux_snapshot still gets the full 0.3s remaining within MACOS_FG_PROBE_BUDGET_SEC.
+            clock2 = {"t": 0.0}
+            seen2: list[tuple[str, float]] = []
+
+            def _fake_osa2(args: list[str], timeout: float = 2.5) -> object:
+                del args
+                seen2.append(("osa", float(timeout)))
+                clock2["t"] += 3.4
+                return type("P", (), {"returncode": 0, "stdout": "at1\x1f42\x1f/dev/ttys001\x1fTerminal\x1f", "stderr": ""})()
+
+            def _fake_tmux2(**kw: object) -> object:
+                seen2.append(("tmux_snap", float(kw["total_timeout_sec"])))  # type: ignore[arg-type]
+                return tmux_mod.TmuxServerSnapshot()
+
+            with (
+                mock.patch.object(mac_mod.time, "monotonic", side_effect=lambda: clock2["t"]),
+                mock.patch.object(plat, "_run_osascript", side_effect=_fake_osa2),
+                mock.patch.object(plat, "_resolve_tmux_exe", return_value="/usr/bin/tmux"),
+                mock.patch.object(
+                    mac_mod.subprocess,
+                    "run",
+                    side_effect=AssertionError("display-message must be skipped when budget is tight"),
+                ),
+                mock.patch.object(mac_mod, "probe_tmux_snapshot", side_effect=_fake_tmux2),
+            ):
+                plat.get_foreground_window(hint=hint)
+
+            self.assertEqual([k for k, _ in seen2], ["osa", "tmux_snap"])
+            self.assertAlmostEqual(seen2[1][1], 0.3, places=3)
+            self.assertLess(clock2["t"] + seen2[1][1], origin_outer)
 
 
 if __name__ == "__main__":
