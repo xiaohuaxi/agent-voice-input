@@ -263,9 +263,11 @@ class TestAppScopeWindowTitleScenarios(unittest.TestCase):
         self.assertFalse(match_app_patterns(_Win(), ["code"]))
         self.assertTrue(match_app_patterns(_Win(process="Code.exe"), ["", "   ", "code"]))
 
-        # macOS bare "kitty" without bundle_id is NOT treated as Windows KiTTY SSH client
+        # macOS and native Linux bare "kitty" are NOT Windows KiTTY SSH; explicit Windows/WSL bare "kitty" or kitty.exe IS
         self.assertFalse(is_dedicated_ssh_client_window(_Win(process="kitty", title="zsh"), is_macos=True))
-        self.assertTrue(is_dedicated_ssh_client_window(_Win(process="kitty", title="zsh"), is_macos=False))
+        self.assertFalse(is_dedicated_ssh_client_window(_Win(process="kitty", title="zsh"), is_windows=False))
+        self.assertTrue(is_dedicated_ssh_client_window(_Win(process="kitty", title="zsh"), is_windows=True))
+        self.assertTrue(is_dedicated_ssh_client_window(_Win(process="kitty.exe", title="zsh"), is_macos=False))
 
         # Windows Claude Desktop vs Claude Code CLI in console named claude.exe
         self.assertTrue(

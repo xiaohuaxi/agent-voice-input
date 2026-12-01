@@ -11,6 +11,7 @@ from ._tmux import (
     TMUX_PROBE_TOTAL_TIMEOUT_SEC,
     TmuxServerSnapshot,
     _same_tmux_server,
+    deliver_via_tmux_buffer,
     parse_tmux_socket_from_env,
     preferred_tmux_socket_arg,
     probe_tmux_snapshot,
@@ -2437,57 +2438,17 @@ class MacOSPlatform(JsonlShimMixin):
         target_pane: str = "",
         tmux_env: Mapping[str, str],
     ) -> bool:
-        buf_name = f"avi-{os.getpid()}-{seq_id}-{time.monotonic_ns() & 0xFFFF:04x}"
-        env_dict = dict(tmux_env)
-        loaded = False
-        pasted = False
-        try:
-            lb = subprocess.run(
-                [*tmux_cmd_prefix, "load-buffer", "-b", buf_name, "-"],
-                input=text,
-                text=True,
-                encoding="utf-8",
-                env=env_dict,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                timeout=2.0,
-                check=False,
-            )
-            if lb.returncode != 0:
-                return False
-            loaded = True
-            pb_cmd = [*tmux_cmd_prefix, "paste-buffer", "-d", "-p", "-b", buf_name]
-            if target_pane:
-                pb_cmd.extend(["-t", target_pane])
-            pb = subprocess.run(
-                pb_cmd,
-                stdin=subprocess.DEVNULL,
-                env=env_dict,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                timeout=2.0,
-                check=False,
-            )
-            if pb.returncode == 0:
-                pasted = True
-                return True
-        except (OSError, subprocess.SubprocessError):
-            pass
-        finally:
-            if loaded and not pasted:
-                try:
-                    subprocess.run(
-                        [*tmux_cmd_prefix, "delete-buffer", "-b", buf_name],
-                        stdin=subprocess.DEVNULL,
-                        env=env_dict,
-                        stdout=subprocess.DEVNULL,
-                        stderr=subprocess.DEVNULL,
-                        timeout=1.0,
-                        check=False,
-                    )
-                except (OSError, subprocess.SubprocessError):
-                    pass
-        return False
+        return deliver_via_tmux_buffer(
+            tmux_cmd_prefix,
+            text,
+            seq_id=seq_id,
+            target_pane=target_pane,
+            env=tmux_env,
+            load_timeout_sec=2.0,
+            paste_timeout_sec=2.0,
+            cleanup_timeout_sec=1.0,
+            run_fn=subprocess.run,
+        ).ok
 
     def _probe_tmux_for_paste(self) -> TmuxServerSnapshot:
         total_to = _remaining_fg_timeout(TMUX_PROBE_TOTAL_TIMEOUT_SEC, self._current_fg_deadline())

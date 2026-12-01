@@ -9,7 +9,7 @@ import shutil
 import stat
 import subprocess
 import time
-from typing import Mapping, Sequence
+from typing import Any, Callable, Literal, Mapping, Sequence
 
 _TMUX_PANE_ID_RE = re.compile(r"^%\d+$")
 _CTRL_STRIP_RE = re.compile(r"[\x00-\x1f\x7f]")
@@ -430,3 +430,144 @@ def probe_tmux_snapshot(
                 all_panes.append(p)
 
     return TmuxServerSnapshot(clients=tuple(all_clients), panes=tuple(all_panes))
+
+
+TmuxDeliveryStatus = Literal[
+    "ok",
+    "load_failed",
+    "paste_failed",
+    "paste_timeout_unknown",
+    "deadline_exceeded",
+]
+
+
+@dataclass(frozen=True)
+class TmuxBufferDeliveryResult:
+    status: TmuxDeliveryStatus
+    buffer_name: str = ""
+    detail: str = ""
+
+    @property
+    def ok(self) -> bool:
+        return self.status == "ok"
+
+    @property
+    def definitely_not_pasted(self) -> bool:
+        return self.status in ("load_failed", "deadline_exceeded")
+
+    @property
+    def outcome_unknown(self) -> bool:
+        return self.status == "paste_timeout_unknown"
+
+
+def _step_timeout_sec(
+    cap_sec: float,
+    deadline: float | None,
+    *,
+    min_sec: float = 0.05,
+) -> float | None:
+    if deadline is None:
+        return max(min_sec, float(cap_sec))
+    rem = deadline - time.monotonic()
+    if rem < min_sec:
+        return None
+    return min(float(cap_sec), rem)
+
+
+def deliver_via_tmux_buffer(
+    tmux_cmd_prefix: Sequence[str],
+    text: str,
+    *,
+    seq_id: int,
+    target_pane: str = "",
+    env: Mapping[str, str] | None = None,
+    deadline: float | None = None,
+    load_timeout_sec: float = 2.0,
+    paste_timeout_sec: float = 2.0,
+    cleanup_timeout_sec: float = 0.5,
+    run_fn: Callable[..., subprocess.CompletedProcess[Any]] | None = None,
+) -> TmuxBufferDeliveryResult:
+    """Load ``text`` into an isolated named tmux buffer and paste it into ``target_pane`` with bracketed paste.
+
+    Distinguishes pre-paste failure/deadline expiry (``definitely_not_pasted``) from a
+    ``paste-buffer`` timeout whose side effect on the pane is unknown (``outcome_unknown``),
+    and always attempts ``delete-buffer`` cleanup when a loaded buffer was not confirmed pasted.
+    """
+    runner = subprocess.run if run_fn is None else run_fn
+    prefix = list(tmux_cmd_prefix)
+    buf_name = f"avi-{os.getpid()}-{seq_id}-{time.monotonic_ns() & 0xFFFF:04x}"
+    env_dict = None if env is None else dict(env)
+    loaded = False
+    pasted = False
+
+    def _cleanup_buffer() -> None:
+        clean_to = (
+            max(0.05, float(cleanup_timeout_sec))
+            if deadline is None
+            else min(max(0.05, float(cleanup_timeout_sec)), max(0.1, deadline - time.monotonic()))
+        )
+        try:
+            runner(
+                [*prefix, "delete-buffer", "-b", buf_name],
+                stdin=subprocess.DEVNULL,
+                env=env_dict,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=clean_to,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+    try:
+        load_to = _step_timeout_sec(load_timeout_sec, deadline)
+        if load_to is None:
+            return TmuxBufferDeliveryResult("deadline_exceeded", buf_name, "before_load")
+        try:
+            lb = runner(
+                [*prefix, "load-buffer", "-b", buf_name, "-"],
+                input=text,
+                text=True,
+                encoding="utf-8",
+                env=env_dict,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=load_to,
+                check=False,
+            )
+        except subprocess.TimeoutExpired:
+            loaded = True
+            return TmuxBufferDeliveryResult("load_failed", buf_name, "load_timeout")
+        except (OSError, subprocess.SubprocessError) as exc:
+            return TmuxBufferDeliveryResult("load_failed", buf_name, str(exc))
+        if lb.returncode != 0:
+            return TmuxBufferDeliveryResult("load_failed", buf_name, f"load_rc={lb.returncode}")
+        loaded = True
+
+        paste_to = _step_timeout_sec(paste_timeout_sec, deadline)
+        if paste_to is None:
+            return TmuxBufferDeliveryResult("deadline_exceeded", buf_name, "before_paste")
+        pb_cmd = [*prefix, "paste-buffer", "-d", "-p", "-b", buf_name]
+        if target_pane:
+            pb_cmd.extend(["-t", target_pane])
+        try:
+            pb = runner(
+                pb_cmd,
+                stdin=subprocess.DEVNULL,
+                env=env_dict,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=paste_to,
+                check=False,
+            )
+        except subprocess.TimeoutExpired:
+            return TmuxBufferDeliveryResult("paste_timeout_unknown", buf_name, "paste_timeout")
+        except (OSError, subprocess.SubprocessError) as exc:
+            return TmuxBufferDeliveryResult("paste_failed", buf_name, str(exc))
+        if pb.returncode == 0:
+            pasted = True
+            return TmuxBufferDeliveryResult("ok", buf_name)
+        return TmuxBufferDeliveryResult("paste_failed", buf_name, f"paste_rc={pb.returncode}")
+    finally:
+        if loaded and not pasted:
+            _cleanup_buffer()

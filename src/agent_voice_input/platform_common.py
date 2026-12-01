@@ -150,7 +150,13 @@ def classify_ffmpeg_startup_error(
         )
     if any(
         tok in low
-        for tok in ("device not found", "no such device", "cannot find audio device", "unknown input")
+        for tok in (
+            "device not found",
+            "no such device",
+            "no such entity",
+            "cannot find audio device",
+            "unknown input",
+        )
     ):
         return NoMicrophoneError(f"no microphone input device available ({diagnostic})")
     if has_known_input is True:
@@ -2077,6 +2083,14 @@ class JsonlShimMixin:
             evt.set()
         if worker is not None and worker.is_alive() and worker is not threading.current_thread():
             worker.join(timeout=0.5)
+
+    def abort_recording_startup(self) -> None:
+        """Lock-free safe hook called before acquiring daemon ``_trigger_lock`` on cancel.
+
+        Subclasses with blocking first-frame startup waits override this to wake
+        ``FfmpegWavRecorder.abort()`` immediately; default is a safe no-op.
+        """
+        return None
 
     def close(self) -> None:
         with self._shim_lock:

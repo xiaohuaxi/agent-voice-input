@@ -491,6 +491,7 @@ class UiConfig:
 
 DEFAULT_WSL_TAIL_DRAIN_SEC = 0.65
 DEFAULT_MACOS_TAIL_DRAIN_SEC = 0.20
+DEFAULT_LINUX_TAIL_DRAIN_SEC = 0.20
 
 
 @dataclass
@@ -503,13 +504,23 @@ class AudioConfig:
     max_duration_sec: float = 600.0
     wsl_source: str = "auto"
     macos_device: str = "default"
+    linux_source: str = "default"
     beep: bool = False
     tail_drain_sec: float | None = None
     silence_trim: str = "balanced"
 
-    def effective_tail_drain_sec(self, *, macos: bool = False) -> float:
+    def effective_tail_drain_sec(
+        self, *, macos: bool = False, platform: str | None = None
+    ) -> float:
         if self.tail_drain_sec is not None:
             return self.tail_drain_sec
+        if platform is not None:
+            plat = platform.strip().lower()
+            if plat in ("darwin", "macos", "mac"):
+                return DEFAULT_MACOS_TAIL_DRAIN_SEC
+            if plat in ("linux", "linux-desktop", "ubuntu"):
+                return DEFAULT_LINUX_TAIL_DRAIN_SEC
+            return DEFAULT_WSL_TAIL_DRAIN_SEC
         return DEFAULT_MACOS_TAIL_DRAIN_SEC if macos else DEFAULT_WSL_TAIL_DRAIN_SEC
 
 
@@ -2380,6 +2391,8 @@ def _apply_audio_section(cfg: Config, au: Any) -> None:
             cfg.audio.wsl_source = wsl_val
         elif k == "macos_device":
             cfg.audio.macos_device = _as_str(v, "audio.macos_device").strip()
+        elif k == "linux_source":
+            cfg.audio.linux_source = _as_str(v, "audio.linux_source").strip()
         elif k == "beep":
             cfg.audio.beep = _as_bool(v, "audio.beep")
         elif k == "tail_drain_sec":
@@ -2845,6 +2858,7 @@ _WINDOWS_UNSUPPORTED_HOTKEYS: frozenset[str] = frozenset({"Fn"})
 _MACOS_UNSUPPORTED_HOTKEYS: frozenset[str] = frozenset(
     {"ScrollLock", "Pause", "Insert", "F21", "F22", "F23", "F24"}
 )
+_LINUX_UNSUPPORTED_HOTKEYS: frozenset[str] = frozenset({"Fn"})
 
 HOTKEY_KEY_ALIASES: dict[str, str] = {
     "rcontrol": "RControl",
@@ -2948,6 +2962,14 @@ def validate_hotkey_for_platform(raw: Any, platform: str, name: str = "hotkey.ke
                 "(supported on macOS: RControl, LControl, ROption/RAlt, LOption/LAlt, RShift, LShift, "
                 "RCommand, LCommand, Fn/Globe, CapsLock, Space, F1..F20, or hex 0x00..0xFF)"
             )
+    elif plat in ("linux", "linux-desktop", "ubuntu"):
+        if canon in _LINUX_UNSUPPORTED_HOTKEYS:
+            raise ConfigError(
+                f"{name}: {raw!r} (normalized {canon!r}) is not supported on Linux "
+                "(supported on Linux: RControl, LControl, RAlt, LAlt, RShift, LShift, "
+                "RCommand/RSuper, LCommand/LSuper, CapsLock, ScrollLock, Pause, Insert, Space, "
+                "F1..F24, or hex 0x00..0xFF)"
+            )
     return canon
 
 
@@ -3021,6 +3043,8 @@ def _validate_audio_config(cfg: Config) -> None:
         )
     if not cfg.audio.macos_device or not cfg.audio.macos_device.strip():
         raise ConfigError("audio.macos_device must not be empty")
+    if not cfg.audio.linux_source or not cfg.audio.linux_source.strip():
+        raise ConfigError("audio.linux_source must not be empty")
     if cfg.audio.min_duration_sec < 0 or cfg.audio.min_voiced_sec < 0:
         raise ConfigError("audio min_duration_sec and min_voiced_sec must be >= 0")
     if (

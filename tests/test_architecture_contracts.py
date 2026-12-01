@@ -26,11 +26,15 @@ from agent_voice_input.platform_macos import read_mac_shim_source  # noqa: E402
 from agent_voice_input.platform_wsl import read_win_shim_source  # noqa: E402
 from agent_voice_input.app_scope import (  # noqa: E402
     DEDICATED_SSH_CLIENT_PATTERNS,
+    LINUX_NO_CTRL_SHIFT_V_TERMINALS,
+    LINUX_ONLY_TERMINALS,
+    LINUX_TERMINALS,
     MACOS_TERMINAL_BUNDLE_IDS,
     MACOS_TERMINALS,
     WINDOWS_CTRL_SHIFT_V_PROCS,
     WINDOWS_SHIFT_INSERT_PROCS,
     WINDOWS_TERMINALS,
+    is_linux_terminal_window,
     is_windows_terminal_process,
     resolve_windows_paste_chord,
 )
@@ -155,7 +159,7 @@ class TestModuleImportDagAndProbeIsolation(unittest.TestCase):
     def test_intra_package_imports_form_strict_dag(self) -> None:
         trees = _parse_package_asts()
         known_modules = set(trees.keys())
-        self.assertEqual(len(known_modules), 27)
+        self.assertEqual(len(known_modules), 28)
         init_defined_symbols = {
             t.id
             for stmt in trees["__init__"].body
@@ -243,6 +247,11 @@ class TestModuleImportDagAndProbeIsolation(unittest.TestCase):
             edges["_remote_probe"],
             set(),
             "_remote_probe.py must have zero intra-package dependencies",
+        )
+        self.assertEqual(
+            edges["linux_env"],
+            set(),
+            "linux_env.py must have zero intra-package dependencies",
         )
         for mod_name in (
             "refiner",
@@ -980,6 +989,22 @@ class TestCrossPlatformTerminalSymmetry(unittest.TestCase):
             windows_cross_platform,
             "Cross-platform terminal set drifted between MACOS_TERMINALS and WINDOWS_TERMINALS; "
             "update both platforms or declare genuinely OS-exclusive apps in *_ONLY_TERMINALS.",
+        )
+        self.assertTrue(LINUX_ONLY_TERMINALS.issubset(LINUX_TERMINALS))
+        self.assertTrue(LINUX_ONLY_TERMINALS.isdisjoint(MACOS_TERMINALS))
+        self.assertTrue(LINUX_ONLY_TERMINALS.isdisjoint(WINDOWS_TERMINALS))
+        self.assertTrue(LINUX_NO_CTRL_SHIFT_V_TERMINALS.issubset(LINUX_TERMINALS))
+        linux_cross_platform = LINUX_TERMINALS - LINUX_ONLY_TERMINALS
+        self.assertEqual(
+            linux_cross_platform,
+            macos_cross_platform,
+            "Cross-platform terminal set drifted between LINUX_TERMINALS and MACOS_TERMINALS; "
+            "update all platforms or declare genuinely OS-exclusive apps in *_ONLY_TERMINALS.",
+        )
+        self.assertTrue(
+            is_linux_terminal_window(
+                types.SimpleNamespace(process="gnome-terminal-server", bundle_id="", title="")
+            )
         )
         self.assertIn("warp", WINDOWS_TERMINALS)
         self.assertTrue(is_windows_terminal_process("warp.exe"))

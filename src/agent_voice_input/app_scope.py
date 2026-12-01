@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import os
+from pathlib import Path
 import sys
-from typing import Callable, Iterable, Literal, Protocol
+from typing import Callable, Iterable, Literal, Mapping, Protocol
 
 WindowCategory = Literal["terminal", "coding_gui", "general_gui"]
 
@@ -217,6 +219,102 @@ MACOS_TERMINAL_BUNDLE_IDS: frozenset[str] = frozenset(
     }
 )
 
+LINUX_ONLY_TERMINALS: frozenset[str] = frozenset(
+    {
+        "gnome-terminal",
+        "gnome-terminal-server",
+        "kgx",
+        "org.gnome.console",
+        "ptyxis",
+        "tilix",
+        "terminator",
+        "konsole",
+        "yakuake",
+        "foot",
+        "footclient",
+        "xfce4-terminal",
+        "urxvt",
+        "rxvt-unicode",
+        "st",
+        "xterm",
+        "uxterm",
+        "guake",
+        "warp-terminal",
+        "blackbox",
+        "contour",
+        "sakura",
+        "lxterminal",
+        "mate-terminal",
+        "qterminal",
+    }
+)
+
+LINUX_TERMINALS: frozenset[str] = frozenset(
+    {
+        "wezterm",
+        "wezterm-gui",
+        "alacritty",
+        "ghostty",
+        "kitty",
+        "warp",
+        "hyper",
+        "rio",
+        "tabby",
+    }
+    | LINUX_ONLY_TERMINALS
+)
+
+LINUX_TERMINAL_CLASS_IDS: frozenset[str] = frozenset(
+    {
+        "org.gnome.terminal",
+        "org.gnome.console",
+        "org.gnome.ptyxis",
+        "com.mitchellh.ghostty",
+        "org.wezfurlong.wezterm",
+        "org.alacritty",
+        "io.alacritty",
+        "net.kovidgoyal.kitty",
+        "dev.warp.warp",
+        "org.codeberg.dnkl.foot",
+        "com.raggesilver.blackbox",
+        "org.contourterminal.contour",
+        "com.gexperts.tilix",
+        "org.kde.konsole",
+        "org.kde.yakuake",
+        "org.xfce.terminal",
+    }
+)
+
+LINUX_NO_CTRL_SHIFT_V_TERMINALS: frozenset[str] = frozenset(
+    {
+        "xterm",
+        "uxterm",
+        "urxvt",
+        "rxvt-unicode",
+        "st",
+    }
+)
+
+
+def is_linux_terminal_window(win: WindowLike) -> bool:
+    """Return True when ``win`` matches a native Linux terminal by process name or WM_CLASS."""
+    proc = normalize_app_token(win.process)
+    if proc and proc in LINUX_TERMINALS:
+        return True
+    bid = (win.bundle_id or "").strip().lower()
+    if bid and (bid in LINUX_TERMINALS or bid in LINUX_TERMINAL_CLASS_IDS):
+        return True
+    return False
+
+
+def is_linux_no_ctrl_shift_v_terminal(win: WindowLike) -> bool:
+    """Return True for legacy X11 terminals (e.g. xterm, urxvt, st) without default Ctrl+Shift+V paste."""
+    proc = normalize_app_token(win.process)
+    if proc and proc in LINUX_NO_CTRL_SHIFT_V_TERMINALS:
+        return True
+    bid = (win.bundle_id or "").strip().lower()
+    return bool(bid and bid in LINUX_NO_CTRL_SHIFT_V_TERMINALS)
+
 
 def is_windows_terminal_process(process: str) -> bool:
     p = (process or "").strip().lower()
@@ -272,18 +370,49 @@ DEDICATED_SSH_CLIENT_PATTERNS: tuple[str, ...] = (
 )
 
 
-def is_dedicated_ssh_client_window(win: WindowLike, *, is_macos: bool | None = None) -> bool:
+def _is_windows_or_wsl_host(
+    *,
+    platform_name: str | None = None,
+    env: Mapping[str, str] | None = None,
+    osrelease_path: str | Path = "/proc/sys/kernel/osrelease",
+) -> bool:
+    plat = sys.platform if platform_name is None else platform_name
+    if plat == "win32":
+        return True
+    if plat != "linux":
+        return False
+    src_env = os.environ if env is None else env
+    if src_env.get("WSL_DISTRO_NAME") or src_env.get("WSL_INTEROP"):
+        return True
+    try:
+        return "microsoft" in Path(osrelease_path).read_text(
+            encoding="utf-8", errors="ignore"
+        ).lower()
+    except OSError:
+        return False
+
+
+def is_dedicated_ssh_client_window(
+    win: WindowLike,
+    *,
+    is_macos: bool | None = None,
+    is_windows: bool | None = None,
+) -> bool:
     """Return True when ``win`` is a dedicated SSH client (e.g. PuTTY, KiTTY on Windows, MobaXterm, WindTerm, SecureCRT)."""
     if match_app_patterns(win, DEDICATED_SSH_CLIENT_PATTERNS):
         return True
     raw_proc = (win.process or "").strip().lower()
     if normalize_app_token(raw_proc) == "kitty":
-        bid = (win.bundle_id or "").strip().lower()
-        if bid == "net.kovidgoyal.kitty":
-            return False
-        eff_mac = (sys.platform == "darwin") if is_macos is None else bool(is_macos)
-        if raw_proc.endswith(".exe") or (not bid and not eff_mac):
+        if raw_proc.endswith(".exe"):
             return True
+        bid = (win.bundle_id or "").strip().lower()
+        if bid:
+            return False
+        if is_windows is not None:
+            return bool(is_windows)
+        if is_macos is True:
+            return False
+        return _is_windows_or_wsl_host()
     return False
 
 
@@ -415,12 +544,14 @@ def is_antigravity_ide_window(win: WindowLike) -> bool:
 
 
 def is_terminal_window(win: WindowLike) -> bool:
-    """Return True when ``win`` is a known Windows/macOS terminal or dedicated SSH client."""
+    """Return True when ``win`` is a known Windows/macOS/Linux terminal or dedicated SSH client."""
     bid = (win.bundle_id or "").strip().lower()
     if bid and bid in MACOS_TERMINAL_BUNDLE_IDS:
         return True
     proc = normalize_app_token(win.process)
     if proc and (proc in WINDOWS_TERMINALS or proc in MACOS_TERMINALS):
+        return True
+    if is_linux_terminal_window(win):
         return True
     return is_dedicated_ssh_client_window(win)
 

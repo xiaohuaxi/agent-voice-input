@@ -56,6 +56,7 @@ TIER_1_MODULES: tuple[str, ...] = (
     "llm_common",
     "config",
     "hotwords",
+    "linux_env",
 )
 
 TIER_2_MODULES: tuple[str, ...] = (

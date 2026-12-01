@@ -247,6 +247,12 @@ def format_copied_hud_text(reason: str = "", lang: str = "en") -> str:
         return "✓ 已复制(需开启自动化权限)" if zh else "✓ Copied (grant Automation)"
     if "hotkey_held" in low or "key_held" in low:
         return "✓ 已复制(检测到按键按住)" if zh else "✓ Copied (modifier held)"
+    if "manual_paste" in low or "focus_unknown" in low:
+        return (
+            "✓ 已复制，请按 Ctrl+Shift+V / Ctrl+V 粘贴"
+            if zh
+            else "✓ Copied — press Ctrl+Shift+V / Ctrl+V to paste"
+        )
     if "send_input_failed" in low:
         return "✓ 已复制(无法自动粘贴)" if zh else "✓ Copied (manual paste needed)"
     pair = _STATIC_HUD_COPY["copied"]
