@@ -2668,6 +2668,9 @@ def probe_linux_host(
         "delivery_mode": delivery_mode,
         "tools": tools,
         "ui_lang": resolve_ui_language(eff_cfg.ui.language, env=eff_env),
+        # X11 display authorization defaults (tri-state: ok / auth_failed / unverifiable)
+        "x11_auth_status": "",
+        "x11_auth_error": "",
         # Audio defaults
         "pulse_ok": False,
         "pulse_error": "",
@@ -2691,6 +2694,19 @@ def probe_linux_host(
         "notify_server": "",
         "notify_error": "",
     }
+
+    # 0. X11 display authorization probe (cap 300ms within shared 2.5s deadline, X11 only)
+    if sess.kind == "x11":
+        x11_cap = _step_timeout(0.3, eff_deadline)
+        if x11_cap is not None:
+            auth_st, auth_err = _probe_x11_display_auth(eff_env, timeout_sec=x11_cap)
+            info["x11_auth_status"] = auth_st
+            info["x11_auth_error"] = redact_secrets(auth_err, eff_env, cfg=eff_cfg) if auth_err else ""
+        else:
+            info["x11_auth_status"] = "unverifiable"
+            info["x11_auth_error"] = "deadline_exceeded"
+        if info["x11_auth_status"] == "auth_failed":
+            info["delivery_mode"] = "x11_auth_failed"
 
     # 1. Audio probe via pactl (cap 800ms within shared deadline)
     if tools["pactl"]:

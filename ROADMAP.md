@@ -291,6 +291,7 @@
 - **全仓时间预算与紧超时阈值系统梳理（发版后专项）**：系统梳理仓库内各类启动编译、会话发现扫描、网络建连与进程探活的时间预算，清晰区分「防真实挂起或慢挂载卡死的宽容安全网」与「过度自我设限、易在慢盘或大索引下误杀正常请求的紧阈值」，优先以条目数/字节数上限与精确短路替代脆性紧时间门槛。
 - **Ghostty 直投改走标准输入传参（延后项）**：当前 macOS Ghostty 直投通过 `osascript` `argv` 传递口述文本；后续在真实 Ghostty 环境验证 JXA（`osascript -l JavaScript` 读取 `stdin`）对中文、引号与换行符的保真度后，切换为 `stdin` 传参以消除短暂进程命令行参数暴露面（同时避免使用同样可见的环境变量传参）。
 - **平台录音生命周期异步交接复评（已复评结案 · 转为条件触发式前置清理）**：已在 `v0.15.0` 发布后完成专项架构复评，确认 `MacOSPlatform`（`15s` 首帧授权等待、`0.45s` 尾音 `tail_drain`、热插拔自动恢复与 `close()` 收敛）与 `WslPlatform`（跨进程 WASAPI 管道三态写回执与停录/取消代次交接）约 **75%–80%** 属硬件、操作系统与跨进程边界的固有复杂度，当前 Daemon 生产运行路径已达 `0 P0 / 0 P1` 稳定基线；已完成无痛卫生清理（补齐双端状态不变量与锁序注释，并为 `WslPlatform.stop_recording()` 增加 `_expected_gen` 错代保护与 `cancel_recording()` 强杀前 writer 归属复核，闭合仅限平台直调并发的理论 P1）并正式结案。显式单会话状态机重构（macOS `phase`/`stop_intent` + 单一 `_live_recs`、WSL `_WslRecSession`）转为**条件触发式前置清理**，待未来启动「脱离 WSL 的原生 Windows 独立运行」或扩展 macOS 运行期音频采集能力前再分端实施。
+- **`daemon.py` 控制 FIFO 队列与首帧启动/取消状态交接复评（待专项评估）**：在原生 Linux 桌面端多轮冷审（R1–R4）过程中，`daemon.py` 控制套接字 FIFO 队列与跨线程首帧启动/取消的状态交接（`pre_abort_seq`、启动焦点探测后消费队头紧随 `cancel`、平台 `abort_recording_startup` 与 `handle_cancel` 衔接）逐步积累了多处细粒度竞态护栏；后续可做专项复评，评估以更简明的一体化状态机进一步收敛同步复杂度。
 
 #### `v1.0` 正式版日常长稳签收（Production Readiness Gate）
 

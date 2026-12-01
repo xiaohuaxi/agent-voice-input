@@ -27,6 +27,8 @@ def _make_linux_probe(
     session_kind: str = "wayland",
     desktop: str = "gnome",
     tools: dict[str, str] | None = None,
+    x11_auth_status: str | None = None,
+    x11_auth_error: str = "",
     pulse_ok: bool = True,
     has_physical_mic: bool = True,
     default_is_monitor: bool = False,
@@ -54,6 +56,12 @@ def _make_linux_probe(
     if tools is not None:
         base_tools.update(tools)
     is_desktop = session_kind in ("wayland", "x11")
+    eff_x11_auth = (
+        x11_auth_status
+        if x11_auth_status is not None
+        else (("ok" if base_tools.get("xprop") else "unverifiable") if session_kind == "x11" else "")
+    )
+    eff_x11_err = x11_auth_error or ("xprop_missing" if (session_kind == "x11" and eff_x11_auth == "unverifiable" and not base_tools.get("xprop")) else "")
     hk = (
         hotkey_status
         if hotkey_status is not None
@@ -90,6 +98,8 @@ def _make_linux_probe(
         "delivery_mode": "wayland_clipboard_only" if session_kind == "wayland" else ("x11_auto_paste" if session_kind == "x11" else "non_desktop"),
         "tools": base_tools,
         "ui_lang": "en",
+        "x11_auth_status": eff_x11_auth,
+        "x11_auth_error": eff_x11_err,
         "pulse_ok": pulse_ok,
         "pulse_error": "" if pulse_ok else "connection refused",
         "configured_source": "default",
@@ -779,6 +789,136 @@ class TestLinuxCliSubcommands(unittest.TestCase):
             self.assertIn("[hotkey]    SKIP (ssh", joined)
             self.assertIn("[clipboard] SKIP (ssh", joined)
             self.assertIn("[hud]       SKIP (ssh", joined)
+
+    def test_p2_r4_2_doctor_x11_reports_auth_failed_and_unverifiable_without_ready(self) -> None:
+        """[R4 P2] probe_linux_host reuses tri-state X11 auth within deadline; doctor never claims ready on failure/unverifiable."""
+        import time
+
+        from agent_voice_input import platform_linux
+
+        with tempfile.TemporaryDirectory(prefix="avi-p2r42-") as td:
+            x11_env = {
+                "HOME": td,
+                "PATH": "/usr/bin",
+                "AGENT_VOICE_INPUT_RUNTIME_DIR": str(Path(td) / "rt"),
+                "DASHSCOPE_API_KEY": "sk-unit-dummy-0001",
+                "DISPLAY": ":0",
+                "XDG_SESSION_TYPE": "x11",
+                "XDG_CURRENT_DESKTOP": "ubuntu:GNOME",
+            }
+
+            # 1. probe_linux_host calls _probe_x11_display_auth with bounded remaining deadline
+            seen_timeouts: list[float] = []
+
+            def _fake_x11_auth(_env, *, timeout_sec: float = 0.3):
+                seen_timeouts.append(timeout_sec)
+                return "auth_failed", "Authorization required, but no authorization protocol specified"
+
+            with (
+                mock.patch("agent_voice_input.platform_linux.shutil.which", side_effect=lambda n, **_kw: f"/usr/bin/{n}"),
+                mock.patch("agent_voice_input.platform_linux.resolve_tmux_bin", return_value=""),
+                mock.patch("agent_voice_input.platform_linux._probe_x11_display_auth", side_effect=_fake_x11_auth),
+                mock.patch(
+                    "agent_voice_input.platform_linux._probe_pulse_with_pactl",
+                    return_value=(True, "mic0", [], ""),
+                ),
+                mock.patch(
+                    "agent_voice_input.platform_linux.get_gnome_hotkey_status",
+                    return_value={"ok": True, "configured": True, "conflicts": []},
+                ),
+                mock.patch(
+                    "agent_voice_input.platform_linux.subprocess.run",
+                    return_value=subprocess.CompletedProcess(["gdbus"], 0, stdout="('gs','G','46','1.2')\n", stderr=""),
+                ),
+            ):
+                info_fail = platform_linux.probe_linux_host(Config(), env=x11_env)
+            self.assertEqual(len(seen_timeouts), 1)
+            self.assertGreater(seen_timeouts[0], 0.0)
+            self.assertLessEqual(seen_timeouts[0], 0.3)
+            self.assertEqual(info_fail["x11_auth_status"], "auth_failed")
+            self.assertEqual(info_fail["delivery_mode"], "x11_auth_failed")
+
+            # Exhausted deadline -> unverifiable (deadline_exceeded) without invoking _probe_x11_display_auth
+            with (
+                mock.patch("agent_voice_input.platform_linux.shutil.which", side_effect=lambda n, **_kw: f"/usr/bin/{n}"),
+                mock.patch("agent_voice_input.platform_linux.resolve_tmux_bin", return_value=""),
+                mock.patch("agent_voice_input.platform_linux._probe_x11_display_auth") as m_auth_expired,
+            ):
+                info_exp = platform_linux.probe_linux_host(
+                    Config(), env=x11_env, deadline=time.monotonic() - 0.1
+                )
+            m_auth_expired.assert_not_called()
+            self.assertEqual(info_exp["x11_auth_status"], "unverifiable")
+            self.assertEqual(info_exp["x11_auth_error"], "deadline_exceeded")
+
+            # 2. doctor on X11 auth_failed (even with all tools installed) -> rc=1, FAIL, never says ready
+            probe_auth_fail = _make_linux_probe(
+                session_kind="x11",
+                desktop="gnome",
+                x11_auth_status="auth_failed",
+                x11_auth_error="Invalid MIT-MAGIC-COOKIE-1 key",
+            )
+            buf_fail = io.StringIO()
+            with (
+                mock.patch.object(cli_mod.sys, "platform", "linux"),
+                mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=False),
+                mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
+                mock.patch("agent_voice_input.platform_linux.probe_linux_host", return_value=probe_auth_fail),
+                mock.patch("agent_voice_input.control_ipc.probe_daemon_status", return_value={"ok": False, "state": "stopped"}),
+                mock.patch("sys.stdout", buf_fail),
+            ):
+                rc_fail = cli_mod._cmd_doctor(Config(), x11_env)
+            self.assertEqual(rc_fail, 1)
+            out_fail = buf_fail.getvalue()
+            self.assertIn("[platform]  FAIL Ubuntu/Linux (gnome / x11; X11 display authorization failed", out_fail)
+            self.assertIn("[clipboard] FAIL X11 display authorization failed", out_fail)
+            self.assertNotIn("auto-paste & clipboard restore ready", out_fail)
+            self.assertNotIn("auto-paste & window routing ready", out_fail)
+
+            # 3. doctor on X11 unverifiable (all tools installed, e.g. localized/unknown error) -> WARN, never says ready
+            probe_unver = _make_linux_probe(
+                session_kind="x11",
+                desktop="gnome",
+                x11_auth_status="unverifiable",
+                x11_auth_error="xprop_rc_1",
+            )
+            buf_unver = io.StringIO()
+            with (
+                mock.patch.object(cli_mod.sys, "platform", "linux"),
+                mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=False),
+                mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
+                mock.patch("agent_voice_input.platform_linux.probe_linux_host", return_value=probe_unver),
+                mock.patch("agent_voice_input.control_ipc.probe_daemon_status", return_value={"ok": False, "state": "stopped"}),
+                mock.patch("sys.stdout", buf_unver),
+            ):
+                rc_unver = cli_mod._cmd_doctor(Config(), x11_env)
+            self.assertEqual(rc_unver, 0)
+            out_unver = buf_unver.getvalue()
+            self.assertIn("[platform]  WARN Ubuntu/Linux (gnome / x11; tools installed, display authorization unverified", out_unver)
+            self.assertIn("[clipboard] WARN xclip + xdotool + xprop installed, but X11 display authorization unverified", out_unver)
+            self.assertNotIn("auto-paste & clipboard restore ready", out_unver)
+            self.assertNotIn("auto-paste & window routing ready", out_unver)
+
+            # 4. doctor on X11 ok (all tools installed) -> OK + ready
+            probe_ok = _make_linux_probe(
+                session_kind="x11",
+                desktop="gnome",
+                x11_auth_status="ok",
+            )
+            buf_ok = io.StringIO()
+            with (
+                mock.patch.object(cli_mod.sys, "platform", "linux"),
+                mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=False),
+                mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
+                mock.patch("agent_voice_input.platform_linux.probe_linux_host", return_value=probe_ok),
+                mock.patch("agent_voice_input.control_ipc.probe_daemon_status", return_value={"ok": False, "state": "stopped"}),
+                mock.patch("sys.stdout", buf_ok),
+            ):
+                rc_ok = cli_mod._cmd_doctor(Config(), x11_env)
+            self.assertEqual(rc_ok, 0)
+            out_ok = buf_ok.getvalue()
+            self.assertIn("[platform]  OK Ubuntu/Linux (gnome / x11; window routing + auto-paste & clipboard restore ready)", out_ok)
+            self.assertIn("[clipboard] OK xclip + xdotool + xprop (X11 auto-paste & window routing ready)", out_ok)
 
     def test_init_gnome_setup_hotkey_and_idempotent_tmux_conf(self) -> None:
         with tempfile.TemporaryDirectory() as td:

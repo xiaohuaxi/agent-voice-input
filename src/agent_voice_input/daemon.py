@@ -1248,6 +1248,39 @@ class VoiceInputDaemon:
 
             if mode == "start":
                 self._cancel_max_duration_timer()
+                queued_cancel = self._pop_queued_start_cancel(cur_seq)
+                if queued_cancel is not None:
+                    cancel_conn, cancel_req = queued_cancel
+                    cancel_silent = bool(eff_silent or cancel_req.get("silent_hud"))
+                    with self._lock:
+                        if self._recording_active and self._recording_seq_id == cur_seq:
+                            self._clear_recording_state_locked()
+                        self.seq_id += 1
+                        self._rec_seq_id = self.seq_id
+                        self._last_trigger_ts = self.clock_fn()
+                        resume_state = self._recompute_state_locked()
+                        final_seq = self.seq_id
+                    if not cancel_silent:
+                        resume_state = self._emit_recording_cancel_hud(show_cancelled_toast=True)
+                        self.platform.beep("error")
+                    try:
+                        self._send_control_reply(
+                            cancel_conn,
+                            {
+                                "ok": True,
+                                "cancelled_recording": cur_seq,
+                                "cancelled_ids": [cur_seq],
+                                "committed_ids": [],
+                                "state": resume_state,
+                                "seq_id": final_seq,
+                            },
+                        )
+                    finally:
+                        try:
+                            cancel_conn.close()
+                        except OSError:
+                            pass
+                    return {"ok": False, "ignored": "cancelled", "state": resume_state, "seq_id": cur_seq}
                 rec_started = False
                 origin_probe = _OriginWindowProbe(self.platform, window, cur_seq)
                 try:
@@ -2866,6 +2899,29 @@ class VoiceInputDaemon:
                     pconn.close()
                 except OSError:
                     pass
+
+    def _pop_queued_start_cancel(self, cur_seq: int) -> tuple[socket.socket, dict[str, Any]] | None:
+        """Consume an immediately-following matching IPC cancel before opening the recorder.
+
+        Lock order: caller holds ``_trigger_lock`` (not ``_lock``) -> acquires ``_ctrl_trigger_cv``
+        (never acquires ``_trigger_lock`` inside ``_ctrl_trigger_cv``).
+        """
+        if threading.current_thread() is not self._ctrl_trigger_worker:
+            return None
+        with self._ctrl_trigger_cv:
+            if self._stop_evt.is_set() or not self._ctrl_trigger_q:
+                return None
+            head_conn, head_req, _ = self._ctrl_trigger_q[0]
+            if str(head_req.get("cmd") or "") != "cancel" or bool(head_req.get("only_inflight")):
+                return None
+            try:
+                head_seq = _parse_optional_seq_id(head_req.get("seq_id"))
+            except ValueError:
+                return None
+            if head_seq is not None and head_seq != cur_seq:
+                return None
+            self._ctrl_trigger_q.popleft()
+            return head_conn, head_req
 
     def _abort_recording_startup_if_seq(self, expected_seq: int) -> int | None:
         """Interrupt a blocking first-frame startup only if ``expected_seq`` is actively starting.

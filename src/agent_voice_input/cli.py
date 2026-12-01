@@ -2928,6 +2928,8 @@ def _doctor_check_linux_host(st: _DoctorState) -> None:
     st.linux_desktop = desktop
     st.linux_is_desktop = is_desktop
     st.linux_host_report = dict(info)
+    x11_auth_status = str(info.get("x11_auth_status") or "").strip().lower()
+    x11_auth_err = str(info.get("x11_auth_error") or "").strip()
 
     # [platform]
     if sess_kind == "wayland":
@@ -2936,11 +2938,27 @@ def _doctor_check_linux_host(st: _DoctorState) -> None:
             "bind tmux Alt+V for CLI repo context & direct pane paste)"
         )
     elif sess_kind == "x11":
-        if tools.get("xclip") and tools.get("xdotool"):
-            x11_cap = "window routing + auto-paste & clipboard restore ready"
+        if x11_auth_status == "auth_failed":
+            st.mark_failed("host")
+            auth_note = f": {x11_auth_err}" if x11_auth_err else ""
+            st.emit(f"[platform]  FAIL Ubuntu/Linux ({desktop} / x11; X11 display authorization failed{auth_note})")
+            st.emit_fix("check DISPLAY and XAUTHORITY, or run in your current local graphical terminal")
+        elif x11_auth_status == "ok":
+            if tools.get("xclip") and tools.get("xdotool"):
+                x11_cap = "window routing + auto-paste & clipboard restore ready"
+            else:
+                x11_cap = "clipboard-only (install x11-utils, xclip & xdotool for window routing & auto-paste)"
+            st.emit(f"[platform]  OK Ubuntu/Linux ({desktop} / x11; {x11_cap})")
         else:
-            x11_cap = "clipboard-only (install x11-utils, xclip & xdotool for window routing & auto-paste)"
-        st.emit(f"[platform]  OK Ubuntu/Linux ({desktop} / x11; {x11_cap})")
+            auth_note = f": {x11_auth_err}" if x11_auth_err else ""
+            if tools.get("xclip") and tools.get("xdotool"):
+                x11_cap = f"tools installed, display authorization unverified{auth_note}"
+            else:
+                x11_cap = (
+                    f"clipboard-only, display authorization unverified{auth_note} "
+                    "(install x11-utils, xclip & xdotool for window routing & auto-paste)"
+                )
+            st.emit(f"[platform]  WARN Ubuntu/Linux ({desktop} / x11; {x11_cap})")
     elif sess_kind in ("ssh", "headless"):
         st.emit(
             f"[platform]  SKIP native Linux ({sess_kind}; desktop daemon requires a local graphical session; "
@@ -3078,8 +3096,19 @@ def _doctor_check_linux_host(st: _DoctorState) -> None:
         has_xprop = bool(tools.get("xprop"))
         has_xclip = bool(tools.get("xclip"))
         has_xdotool = bool(tools.get("xdotool"))
-        if has_xprop and has_xclip and has_xdotool:
-            st.emit("[clipboard] OK xclip + xdotool + xprop (X11 auto-paste & window routing ready)")
+        if x11_auth_status == "auth_failed":
+            st.mark_failed("host")
+            auth_note = f" ({x11_auth_err})" if x11_auth_err else ""
+            st.emit(f"[clipboard] FAIL X11 display authorization failed{auth_note}; auto-paste & clipboard unavailable")
+        elif has_xprop and has_xclip and has_xdotool:
+            if x11_auth_status == "ok":
+                st.emit("[clipboard] OK xclip + xdotool + xprop (X11 auto-paste & window routing ready)")
+            else:
+                auth_note = f": {x11_auth_err}" if x11_auth_err else ""
+                st.emit(
+                    f"[clipboard] WARN xclip + xdotool + xprop installed, "
+                    f"but X11 display authorization unverified{auth_note}"
+                )
         elif has_xclip:
             missing_x = [n for n, ok in (("xprop", has_xprop), ("xdotool", has_xdotool)) if not ok]
             st.emit(

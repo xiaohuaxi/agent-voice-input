@@ -2997,6 +2997,203 @@ class TestLinuxR2ColdReviewRegressions(unittest.TestCase):
             finally:
                 plat.close()
 
+    def test_p1_r4_1_cancel_during_start_focus_probe_skips_recorder_and_preserves_inflight_a(self) -> None:
+        """[R4 P1] Cancel arriving during X11 start focus probe must skip start_recording() and keep inflight A."""
+        from agent_voice_input import control_ipc, daemon as daemon_mod
+        from agent_voice_input.asr_providers import AsrResult
+        from agent_voice_input.audio_proc import AudioGateResult
+        from agent_voice_input.refiner import RefinerResult
+
+        with tempfile.TemporaryDirectory(prefix="avi-p1r41-", dir="/tmp") as td:
+            rt = Path(td) / "rt"
+            rt.mkdir(mode=0o700)
+            cfg = Config()
+            cfg.audio.beep = False
+            cfg.hotkey.debounce_ms = 0
+            cfg.hotkey.scope = "all"
+            plat = platform_linux.LinuxPlatform(cfg, env={**_X11_ENV, "PATH": "/usr/bin"})
+            import io as _io
+            import wave as _wave
+
+            wav_buf = _io.BytesIO()
+            with _wave.open(wav_buf, "wb") as wf:
+                wf.setnchannels(1)
+                wf.setsampwidth(2)
+                wf.setframerate(16000)
+                wf.writeframes(platform_linux._generate_sine_pcm16(440.0, duration_ms=600, amplitude=0.35))
+            valid_wav = wav_buf.getvalue()
+            a_in_refiner = threading.Event()
+            release_refiner = threading.Event()
+            fg_probe_entered = threading.Event()
+            release_fg_probe = threading.Event()
+            delivered: list[tuple[int | None, str]] = []
+            start_rec_seqs: list[int | None] = []
+            fake_clock = [100.0]
+
+            fake_gate = AudioGateResult(
+                passed=True,
+                reason="ok",
+                wav_bytes=valid_wav,
+                duration_sec=0.6,
+                voiced_sec=0.5,
+                rms_dbfs=-18.0,
+                gain_db=0.0,
+            )
+
+            class _FakeASR:
+                def transcribe(self, wav_bytes: bytes, **kw) -> AsrResult:
+                    return AsrResult(text="keep utterance A", provider="groq", model="whisper", latency_ms=5)
+
+            class _SlowRefiner:
+                def refine(self, asr_res: AsrResult, **kw) -> RefinerResult:
+                    a_in_refiner.set()
+                    release_refiner.wait(timeout=5.0)
+                    raw_txt = asr_res.text if hasattr(asr_res, "text") else str(asr_res)
+                    return RefinerResult(text=raw_txt, provider="openai", model="gpt-5-mini", latency_ms=5)
+
+            orig_start_recording = plat.start_recording
+
+            def _counting_start_recording(*args, **kwargs):
+                start_rec_seqs.append(kwargs.get("seq_id"))
+                return orig_start_recording(*args, **kwargs)
+
+            def _blocking_fg_window() -> ForegroundWindow:
+                if a_in_refiner.is_set():
+                    fg_probe_entered.set()
+                    release_fg_probe.wait(timeout=3.0)
+                return ForegroundWindow(process="gnome-terminal", title="Terminal")
+
+            def _fake_deliver(text: str, *, seq_id: int | None = None, **_kw) -> PasteOutcome:
+                delivered.append((seq_id, text))
+                return PasteOutcome(pasted=True, clipboard=True, reason="ok")
+
+            class _QuickRec:
+                last_stderr = ""
+                last_returncode = None
+
+                def reset_abort(self) -> None:
+                    pass
+
+                def start(self, *_a, **_kw) -> None:
+                    pass
+
+                def stop(self, **_kw) -> bytes:
+                    return valid_wav
+
+                def diagnostic_summary(self) -> str:
+                    return ""
+
+            d = daemon_mod.VoiceInputDaemon(
+                cfg,
+                platform=plat,
+                asr_provider=_FakeASR(),
+                refiner=_SlowRefiner(),
+                runtime_dir=rt,
+                env={**plat.env, "GROQ_API_KEY": "gsk_test"},
+                clock_fn=lambda: fake_clock[0],
+            )
+            d.hud = lambda *a, **kw: None  # type: ignore[method-assign]
+            try:
+                with (
+                    mock.patch("agent_voice_input.daemon_pipeline.process_wav", return_value=fake_gate),
+                    mock.patch.object(plat, "_resolve_effective_audio_source", return_value=("default", False, True)),
+                    mock.patch.object(plat, "_new_recorder", return_value=_QuickRec()),
+                    mock.patch.object(plat, "start_recording", side_effect=_counting_start_recording),
+                    mock.patch.object(plat, "get_foreground_window", side_effect=_blocking_fg_window),
+                    mock.patch.object(plat, "deliver_text", side_effect=_fake_deliver),
+                    mock.patch.object(d, "_maybe_prefetch_remote", return_value=None),
+                ):
+                    srv_th = threading.Thread(target=d.serve_forever, daemon=True)
+                    srv_th.start()
+                    dl = time.monotonic() + 2.0
+                    while not d.sock_path.exists() and time.monotonic() < dl:
+                        time.sleep(0.02)
+                    self.assertTrue(d.sock_path.exists())
+                    try:
+                        # 1. Start and stop utterance A (seq=1); wait until A is in refiner.
+                        r_a1 = control_ipc.send_control_command(rt, {"cmd": "toggle", "silent_hud": True}, timeout_sec=5.0)
+                        self.assertTrue(r_a1.get("ok"), r_a1)
+                        seq_a = r_a1["seq_id"]
+                        fake_clock[0] += 1.0
+                        r_a2 = control_ipc.send_control_command(rt, {"cmd": "toggle", "silent_hud": True}, timeout_sec=5.0)
+                        self.assertTrue(r_a2.get("ok"), r_a2)
+                        self.assertTrue(a_in_refiner.wait(timeout=3.0), "utterance A did not enter refiner")
+                        self.assertEqual(start_rec_seqs, [seq_a])
+
+                        # 2. Send X11 desktop_hotkey toggle for B; pauses in get_foreground_window().
+                        fake_clock[0] += 1.0
+                        res_start_b: dict = {}
+                        th_start_b = threading.Thread(
+                            target=lambda: res_start_b.update(
+                                control_ipc.send_control_command(
+                                    rt,
+                                    {"cmd": "toggle", "desktop_hotkey": True, "silent_hud": True},
+                                    timeout_sec=5.0,
+                                )
+                            ),
+                            daemon=True,
+                        )
+                        th_start_b.start()
+                        self.assertTrue(fg_probe_entered.wait(timeout=2.0), "X11 start focus probe did not enter")
+
+                        # 3. Send IPC cancel while start focus probe is running; verify it sits at queue head.
+                        res_cancel: dict = {}
+                        th_cancel = threading.Thread(
+                            target=lambda: res_cancel.update(
+                                control_ipc.send_control_command(
+                                    rt, {"cmd": "cancel", "silent_hud": True}, timeout_sec=5.0
+                                )
+                            ),
+                            daemon=True,
+                        )
+                        th_cancel.start()
+                        wq = time.monotonic() + 2.0
+                        queued_cmds: list[str] = []
+                        while time.monotonic() < wq:
+                            with d._ctrl_trigger_cv:
+                                if len(d._ctrl_trigger_q) >= 1:
+                                    queued_cmds = [str(item[1].get("cmd") or "") for item in d._ctrl_trigger_q]
+                                    break
+                            time.sleep(0.01)
+                        self.assertEqual(queued_cmds, ["cancel"])
+
+                        # 4. Release start focus probe -> B must consume queued cancel WITHOUT calling start_recording().
+                        release_fg_probe.set()
+                        th_start_b.join(timeout=3.0)
+                        th_cancel.join(timeout=3.0)
+
+                        self.assertEqual(
+                            start_rec_seqs,
+                            [seq_a],
+                            f"B must NOT call start_recording() after queued cancel: {start_rec_seqs}",
+                        )
+                        self.assertFalse(res_start_b.get("ok"), res_start_b)
+                        self.assertEqual(res_start_b.get("ignored"), "cancelled", res_start_b)
+                        seq_b = res_start_b.get("seq_id")
+                        self.assertTrue(res_cancel.get("ok"), res_cancel)
+                        self.assertEqual(res_cancel.get("cancelled_recording"), seq_b, res_cancel)
+                        self.assertEqual(res_cancel.get("cancelled_ids"), [seq_b], res_cancel)
+
+                        # 5. Release refiner -> inflight utterance A MUST still complete and deliver!
+                        release_refiner.set()
+                        idle_dl = time.monotonic() + 3.0
+                        while time.monotonic() < idle_dl:
+                            if delivered:
+                                break
+                            time.sleep(0.01)
+                        self.assertEqual(
+                            delivered,
+                            [(seq_a, "keep utterance A")],
+                            f"inflight utterance A must NOT be cancelled by B's cancel: {delivered}",
+                        )
+                    finally:
+                        release_fg_probe.set()
+                        release_refiner.set()
+                        d._stop_evt.set()
+                        srv_th.join(timeout=2.0)
+            finally:
+                plat.close()
+
     @staticmethod
     def _capture_exc(fn, out: list[BaseException]) -> None:
         try:
