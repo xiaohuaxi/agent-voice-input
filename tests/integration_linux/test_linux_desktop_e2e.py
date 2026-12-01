@@ -1760,6 +1760,53 @@ class TestLinuxDesktopE2E(unittest.TestCase):
             )
             self.assertEqual(r.returncode, 0, f"paplay failed: {r.stderr!r}")
 
+        def _collect_4a_diag(st_snap: dict[str, Any]) -> str:
+            def _run_diag_cmd(args: list[str]) -> str:
+                try:
+                    pr = subprocess.run(
+                        args,
+                        stdin=subprocess.DEVNULL,
+                        capture_output=True,
+                        text=True,
+                        env=wl_env,
+                        timeout=3.0,
+                        check=False,
+                    )
+                    return f"rc={pr.returncode} out={pr.stdout!r} err={pr.stderr!r}"
+                except Exception as exc:
+                    return f"exc={exc!r}"
+
+            diag_file = rt_dir / "diag.jsonl"
+            diag_tail = ""
+            if diag_file.is_file():
+                diag_tail = "\n".join(
+                    diag_file.read_text(encoding="utf-8", errors="replace").splitlines()[-5:]
+                )
+            pa_txt = pane_a_log.read_text(encoding="utf-8", errors="replace") if pane_a_log.is_file() else "<missing>"
+            pb_txt = pane_b_log.read_text(encoding="utf-8", errors="replace") if pane_b_log.is_file() else "<missing>"
+            ow = daemon._origin_win
+            ow_info = {
+                "process": ow.process,
+                "tty": ow.tty,
+                "tmux_pane": ow.tmux_pane,
+                "tmux_socket": ow.tmux_socket,
+                "origin_drifted": ow.origin_drifted,
+                "title": ow.title,
+            }
+            return (
+                f"\nst_4a={st_snap!r}"
+                f"\norigin_win={ow_info!r}"
+                f"\nasr_requests={len(server.asr_requests)} ({server.asr_requests!r})"
+                f"\nrefiner_requests={len(server.refiner_requests)}"
+                f"\npane_a_log={pa_txt!r} pane_b_log={pb_txt!r}"
+                f"\ntmux_ver={_run_diag_cmd([tmux_bin, '-V'])}"
+                f"\ntmux_clients={_run_diag_cmd([tmux_bin, '-S', str(tmux_sock), 'list-clients', '-F', '#{session_id}|#{window_id}|#{pane_id}|#{client_tty}|#{client_pid}|#{client_flags}|#{socket_path}'])}"
+                f"\ntmux_panes={_run_diag_cmd([tmux_bin, '-S', str(tmux_sock), 'list-panes', '-a', '-F', '#{session_id}|#{window_id}|#{window_active}|#{pane_id}|#{pane_active}|#{pane_pid}|#{pane_tty}|#{socket_path}|#{pane_title}'])}"
+                f"\ntmux_buffers={_run_diag_cmd([tmux_bin, '-S', str(tmux_sock), 'list-buffers'])}"
+                f"\nwl_paste={_run_diag_cmd([wl_paste, '--no-newline'])}"
+                f"\ndiag_jsonl_tail={diag_tail!r}"
+            )
+
         # --- Sub-case 4A: Explicit tmux binding -> single paste-buffer into repo-a, zero residual buffers ---
         text_4a = "精确绑定 repo-a 窗格单次落字测试"
         server.refined_text = text_4a
@@ -1773,14 +1820,22 @@ class TestLinuxDesktopE2E(unittest.TestCase):
         self.assertEqual(p2.returncode, 0, f"toggle stop failed: stdout={p2.stdout!r} stderr={p2.stderr!r}")
 
         st_4a = _wait_utterance_done(0)
-        seq_4a = int(st_4a["last_result"]["seq_id"])
-
-        _wait_until(
-            lambda: pane_a_log.is_file() and text_4a in pane_a_log.read_text(encoding="utf-8", errors="replace"),
-            timeout=4.0,
-            interval=0.05,
-            desc="pane_a receiving tmux paste-buffer text",
+        lr_4a = st_4a.get("last_result") if isinstance(st_4a.get("last_result"), dict) else {}
+        self.assertTrue(
+            lr_4a.get("ok") and lr_4a.get("pasted") and lr_4a.get("paste_reason") == "tmux",
+            f"Sub-case 4A utterance did not paste via tmux:{_collect_4a_diag(st_4a)}",
         )
+        seq_4a = int(lr_4a["seq_id"])
+
+        try:
+            _wait_until(
+                lambda: pane_a_log.is_file() and text_4a in pane_a_log.read_text(encoding="utf-8", errors="replace"),
+                timeout=4.0,
+                interval=0.05,
+                desc="pane_a receiving tmux paste-buffer text",
+            )
+        except AssertionError as exc:
+            raise AssertionError(f"{exc}{_collect_4a_diag(st_4a)}") from exc
         got_a = pane_a_log.read_text(encoding="utf-8", errors="replace")
         self.assertEqual(got_a.count(text_4a), 1, f"expected single paste in repo-a, got: {got_a!r}")
         self.assertEqual(
