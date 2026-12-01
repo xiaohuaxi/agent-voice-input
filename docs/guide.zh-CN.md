@@ -81,6 +81,8 @@
 运行 `agent-voice-input hotwords list --json` 检查是否临近一/二阶段预算或存在告警，把低频过时词裁掉、把跨项目高频词加 `!` 置顶，先出 diff 给我确认后再改。
 ```
 
+如需基于真实转录与历史会话做定期 AI 驱动增量复盘（配合 `suppress.txt` 与 `# keep` 保护），详见 [hotwords-ai-driven-review.md](hotwords-ai-driven-review.md)。
+
 ---
 
 ## 进阶配置、本地归档与 CLI 参数
@@ -89,7 +91,7 @@
 - **渠道默认模型与界面语言**：`model = ""` 时自动匹配渠道默认模型；CLI 切换 `provider` 且未传 `--*-model` 时重置为新渠道默认。`ui.language` 支持 `"auto"`、`"zh"`、`"en"` 及 BCP 47 标签（如 `"zh-CN"` / `"en-US"`）。
 - **两段式 vs 单跳协议（`asr.api`、`asr.doubao_resource_id`）**：`"auto"` 将专用 STT 路由至两段式，将原生 `gemini`、百炼 `qwen*-omni*`、官方 OpenAI `gpt-audio-1.5` / `gpt-audio-mini` 或显式 `asr.api = "chat-completions"` 路由至单跳（共享 50K `<session_reference_log>` 块、`>= 3s` 内存压 `64 kbps` MP3、上限 `610s`；默认跳过二阶段，除非 `refiner.force_on_single_hop = true`）。DeepSeek 官方 ASR 仅支持 `asr.api = "auto"`。
 - **二阶段协议与思考档位（`refiner.api`、`effort`、`session_max_turns`）**：`refiner.api = "auto"` 将 `codex` 与官方 `openai` 路由至无状态 HTTP `/responses`（`store=false`、`stream=true`），`agy` 走 `agy acp` stdio JSON-RPC，`gemini` 走 `:generateContent`，其余走 `/chat/completions`。`asr.effort` / `refiner.effort` 默认留空 `""`（精修端 `codex`/`agy`/`openai`/`openrouter` 为 `"low"`，其余及一阶段单跳为 `"none"`），支持 `"default"` 或 `"none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max"`。`agy` 的 `refiner.session_max_turns = 0` 按 200K 淘汰或词表变化自然轮换。
-- **附加偏好指令、前缀缓存与冷启动回退**：通过 `refiner.extra_instructions` 追加个人偏好（上限 20 条 / 2,000 字，两段式与单跳统一生效）。近期对话（`context_max_chars = 200000`）按 `50K` 封口块前置，末尾拼装 `<workspace_git_status>` 与 `<asr_draft_to_clean>`。新开空/极短会话时，`cold_start_fallback = "auto"`（或 `"hotwords"` / `"off"`）从同目录历史会话补热词并前置 1 块冻结的 `<= 25K` `<prior_session_reference>`。
+- **附加偏好指令、前缀缓存与冷启动回退**：通过 `refiner.extra_instructions` 追加个人偏好（上限 20 条 / 2,000 字，两段式与单跳统一生效）。近期对话（`context_max_chars = 200000`）按 `50K` 封口块前置，末尾拼装 `<workspace_git_status>` 与 `<asr_draft_to_clean>`。新开空/极短会话时，`cold_start_fallback = "auto"`（或 `"hotwords"` / `"off"`）从同目录历史会话补热词并前置 1 块冻结的 `<= 40K` `<prior_session_reference>`。详见 [context-routing.md](context-routing.md) 与 [refiner-context-and-caching.md](refiner-context-and-caching.md)。
 - **静音压缩、同渠道重试与可选本地归档（`[audio]`、`max_retries`、`[archive]`）**：
   - `[audio].silence_trim = "balanced" | "conservative" | "off"` 上传前压缩长思考停顿；支持最长 10 分钟口述（超 3 分钟按停顿自动切分）；失败或取消在途任务的录音以 `0600` 暂存于 `failed/`（24h 内最多 10 条）——建议用 `agent-voice-input retry --list` 查看并以 `agent-voice-input retry 1 --dry-run` 无粘贴安全重跑（仍会请求所配云端模型；默认 `retry` 会尝试向当前前台窗口粘贴）。
   - 两阶段默认 `max_retries = 2`（`0..10`），受阶段 `timeout_sec` 与 9 秒建连/TLS 上限约束。

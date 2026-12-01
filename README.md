@@ -23,7 +23,7 @@ Supports **macOS** and **Windows + WSL2**. Built for **Codex**, **Claude Code**,
    Check the default of retry_timeout_sec in session_router.py, change it to 15 seconds, and run the unit tests without piping to head.
 ```
 
-- **Grounded in Your Active Context**: Automatically reads the focused terminal, Ghostty split, `tmux` pane, desktop IDE workspace, or whitelisted SSH host—fixing filenames, symbols, and mid-sentence self-corrections with 50K block prefix caching.
+- **Grounded in Your Active Context**: Automatically reads the focused terminal, Ghostty split, `tmux` pane, desktop IDE workspace, or whitelisted SSH host—even brand-new sessions inherit recent same-project context instead of guessing cold—fixing filenames, symbols, and mid-sentence self-corrections with 50K block prefix caching.
 - **Anti-Crosstalk & Paste-Only Safety**: Locks onto the origin window on record start, injects directly without touching your clipboard in macOS Ghostty/`tmux` (snapshot & restore elsewhere), falls back to clipboard if focus drifts, and never auto-presses Enter.
 - **Lightweight Pure Standard Library**: Zero third-party Python dependencies (pure Python `>= 3.10` + host `ffmpeg` + thin native shims, no Electron), with local silence gating, long-pause compression, and `retry` recovery for failed clips.
 - **100% Non-Interactive CLI**: Zero `y/n` prompts and structured `--json` diagnostics, designed for both humans and coding agents.
@@ -120,7 +120,7 @@ agent-voice-input integrate [--status] [--dry-run] [--json]   # Optional multi-w
 agent-voice-input key-test                                    # Inspect raw key scancodes / modifiers
 ```
 
-- **Personal hotwords**: Edit `~/.agent-voice-input/hotwords/personal.txt` (or run `agent-voice-input hotwords add Term --pin --alias ...`) to pin project names and fix recurring mishearings; hot-reloads on the next utterance.
+- **Personal hotwords**: Edit `~/.agent-voice-input/hotwords/personal.txt` (or run `agent-voice-input hotwords add Term --pin --alias ...`) to pin project names and fix recurring mishearings; hot-reloads on the next utterance. For periodic AI-assisted review from real transcripts & sessions, see the [AI-driven hotword review guide (zh-CN)](https://github.com/xiaohuaxi/agent-voice-input/blob/main/docs/hotwords-ai-driven-review.md).
 - **Upgrade / Uninstall**:
   - Upgrade: `uv tool upgrade agent-voice-input && agent-voice-input restart` (or re-run `install.sh`).
   - Uninstall program *(preserves personal config & hotwords by default)*: `agent-voice-input stop && uv tool uninstall agent-voice-input` (optionally run `agent-voice-input integrate --uninstall` first); for complete cleanup of personal config, `.env` API keys, hotwords, caches, and shell auto-start, see the [full uninstall checklist](https://github.com/xiaohuaxi/agent-voice-input/blob/main/docs/guide.md#auto-start-upgrade-uninstall--file-locations) (`~/.agent-voice-input/`, `~/.cache/agent-voice-input/`, `~/Library/Caches/agent-voice-input/` on macOS, `%LOCALAPPDATA%\agent-voice-input\cache` on Windows/WSL2).
@@ -138,7 +138,7 @@ agent-voice-input key-test                                    # Inspect raw key 
 - [AI Agent Setup & Troubleshooting Contract](https://github.com/xiaohuaxi/agent-voice-input/blob/main/docs/agent-setup.md) — deterministic setup guide for Coding Agents
 - [Providers, Models & `config.toml` Recipes](https://github.com/xiaohuaxi/agent-voice-input/blob/main/docs/providers.md) — all 13 providers, two-stage vs. single-hop, auto-routing
 - [User Guide, Compatibility Matrix, Hotwords & FAQ](https://github.com/xiaohuaxi/agent-voice-input/blob/main/docs/guide.md) — macOS TCC, WSL2 WASAPI, hotwords, 14-field archiving, CLI flags, PEP 668 & proxy FAQ
-- [Optional Multi-Window Hooks & SSH Remote Setup](https://github.com/xiaohuaxi/agent-voice-input/blob/main/integrations/README.md) · [Context Routing Architecture (zh-CN)](https://github.com/xiaohuaxi/agent-voice-input/blob/main/docs/context-routing.md)
+- [Optional Multi-Window Hooks & SSH Remote Setup](https://github.com/xiaohuaxi/agent-voice-input/blob/main/integrations/README.md) · Architecture (zh-CN): [Context Routing](https://github.com/xiaohuaxi/agent-voice-input/blob/main/docs/context-routing.md) · [Refiner Context & Prefix Caching](https://github.com/xiaohuaxi/agent-voice-input/blob/main/docs/refiner-context-and-caching.md) · [AI-Driven Hotword Review](https://github.com/xiaohuaxi/agent-voice-input/blob/main/docs/hotwords-ai-driven-review.md)
 - Templates: [`config.example.toml`](https://github.com/xiaohuaxi/agent-voice-input/blob/main/config.example.toml) · [`config.example.env`](https://github.com/xiaohuaxi/agent-voice-input/blob/main/config.example.env) · [`install.sh`](https://github.com/xiaohuaxi/agent-voice-input/blob/main/install.sh)
 
 ## Security, Acknowledgments & License

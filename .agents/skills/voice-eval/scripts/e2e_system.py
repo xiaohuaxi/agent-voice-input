@@ -40,6 +40,13 @@ if str(_SRC_ROOT) not in sys.path:
 
 from agent_voice_input import __version__  # noqa: E402
 from agent_voice_input import _tmux, platform_macos, platform_wsl  # noqa: E402
+from agent_voice_input._remote_probe import (  # noqa: E402
+    _is_agy_subagent,
+    _read_claude_root_meta,
+    _read_codex_root_meta,
+    discover_cli_prior_sessions_with_status,
+    select_cold_start_prior_candidate,
+)
 from agent_voice_input.asr_providers import BaseAsrProvider, ChatAudioAsrProvider, GeminiAudioProvider, create_asr_provider  # noqa: E402
 from agent_voice_input.audio_proc import (  # noqa: E402
     AudioConfig,
@@ -880,7 +887,7 @@ def main(argv: list[str] | None = None) -> int:
         tmux_sock_path = ""
         try:
             ns = subprocess.run(
-                [tmux_bin, "-L", sock_name, "-f", "/dev/null", "new-session", "-d", "-s", "e2e", "-x", "200", "-y", "50", "sh", "-c", "cat >/dev/null"],
+                [tmux_bin, "-L", sock_name, "-f", "/dev/null", "new-session", "-d", "-s", "e2e", "-x", "200", "-y", "50", "sh", "-c", "stty -icanon; exec cat >/dev/null"],
                 stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
@@ -1529,6 +1536,272 @@ def main(argv: list[str] | None = None) -> int:
                         f"non_git_2turn=({ng1_chars}->{ng2_chars} chars, shallow_files={shallow_extracted}), "
                         f"ssh_veto_terminal_and_putty={ssh_veto_ok}"
                         + (f", issues={'; '.join(ctx_iso_issues)}" if ctx_iso_issues else "")
+                    ),
+                }
+            )
+
+            # Subcheck 8: Cold-start real-host read-only discovery (8a) + isolated 0-turn live E2E (8b)
+            t_c8_0 = time.monotonic()
+            c8_issues: list[str] = []
+
+            # 8a. Read-only discovery on real host three CLI sources (Codex / Claude / AGY)
+            real_home = expand_user_path("~", env=clean_env)
+            scan_target = _REPO_ROOT
+            t_8a_scan0 = time.monotonic()
+            disc8a = discover_cli_prior_sessions_with_status(
+                str(scan_target),
+                home=real_home,
+            )
+            t_8a_scan_ms = max(0, int(round((time.monotonic() - t_8a_scan0) * 1000)))
+            if not disc8a.candidates:
+                gc_proc = subprocess.run(
+                    ["git", "-C", str(_REPO_ROOT), "rev-parse", "--git-common-dir"],
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    env=clean_env,
+                    timeout=5.0,
+                    check=False,
+                )
+                if gc_proc.returncode == 0 and (gc_raw := (gc_proc.stdout or "").strip()):
+                    gc_path = Path(gc_raw)
+                    if not gc_path.is_absolute():
+                        gc_path = (_REPO_ROOT / gc_path).resolve()
+                    else:
+                        gc_path = gc_path.resolve()
+                    main_repo = gc_path.parent
+                    if main_repo.is_dir() and main_repo != _REPO_ROOT.resolve():
+                        scan_target = main_repo
+                        t_8a_scan0 = time.monotonic()
+                        disc8a = discover_cli_prior_sessions_with_status(
+                            str(scan_target),
+                            home=real_home,
+                        )
+                        t_8a_scan_ms = max(0, int(round((time.monotonic() - t_8a_scan0) * 1000)))
+
+            if t_8a_scan_ms >= 1500:
+                c8_issues.append(f"8a_slow_scan({t_8a_scan_ms}ms>=1500ms)")
+
+            host_8a_summary = "host_discovery=SKIPPED(0_matching_host_history)"
+            if disc8a.candidates:
+                picked8a, pool8a = select_cold_start_prior_candidate(disc8a.candidates)
+                subagent_leaks = 0
+                for cand in disc8a.candidates:
+                    c_cli = str(cand.get("cli") or "").strip().lower()
+                    c_path = str(cand.get("jsonl_path") or "")
+                    if not c_path:
+                        subagent_leaks += 1
+                        continue
+                    if c_cli == "agy":
+                        if _is_agy_subagent(c_path):
+                            subagent_leaks += 1
+                    elif c_cli == "codex":
+                        ok_root, _rsid, _rcwd = _read_codex_root_meta(c_path)
+                        if not ok_root:
+                            subagent_leaks += 1
+                    elif c_cli == "claude":
+                        ok_root, _rsid, _rcwd = _read_claude_root_meta(
+                            c_path, allow_empty_or_meta_only=False
+                        )
+                        if not ok_root:
+                            subagent_leaks += 1
+                picked_turns = list(picked8a.get("tail_turns") or ()) if picked8a else []
+                if not picked8a or not picked_turns:
+                    c8_issues.append("8a_empty_picked_tail_turns")
+                if subagent_leaks > 0:
+                    c8_issues.append(f"8a_subagent_leaks({subagent_leaks})")
+                host_8a_summary = (
+                    f"host_discovery=OK(cands={len(disc8a.candidates)},pool={len(pool8a)},"
+                    f"picked_cli={picked8a.get('cli') if picked8a else ''},"
+                    f"picked_turns={len(picked_turns)},subagents={subagent_leaks},"
+                    f"status={disc8a.status},scan_ms={t_8a_scan_ms})"
+                )
+            else:
+                host_8a_summary = f"host_discovery=SKIPPED(status={disc8a.status},scan_ms={t_8a_scan_ms})"
+
+            # 8b. Isolated 0-turn cold-start live daemon E2E (mini Git repo + isolated HOME; zero host write)
+            cs_repo = Path(td) / "cold-start-mini-repo"
+            (cs_repo / "src").mkdir(parents=True, exist_ok=True)
+            (cs_repo / ".agents" / "skills" / "demo-skill").mkdir(parents=True, exist_ok=True)
+            (cs_repo / "src" / "cold_router.py").write_text(
+                "def route_cold_start(cwd: str) -> str:\n    return cwd\n",
+                encoding="utf-8",
+            )
+            (cs_repo / ".agents" / "skills" / "demo-skill" / "SKILL.md").write_text(
+                "---\nname: demo-skill\ndescription: Isolated E2E cold-start verification skill.\n---\n\n# Demo Skill\n",
+                encoding="utf-8",
+            )
+            git_env_8b = {
+                **clean_env,
+                "GIT_AUTHOR_NAME": "avi-e2e",
+                "GIT_AUTHOR_EMAIL": "avi-e2e@invalid.local",
+                "GIT_COMMITTER_NAME": "avi-e2e",
+                "GIT_COMMITTER_EMAIL": "avi-e2e@invalid.local",
+            }
+            for g_cmd in (
+                ["git", "init", "-q"],
+                ["git", "add", "-A"],
+                ["git", "commit", "-q", "-m", "init cold-start mini repo"],
+            ):
+                gp = subprocess.run(
+                    g_cmd,
+                    cwd=str(cs_repo),
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    env=git_env_8b,
+                    timeout=5.0,
+                    check=False,
+                )
+                if gp.returncode != 0:
+                    c8_issues.append(f"8b_git_failed({' '.join(g_cmd)})")
+                    break
+
+            iso_cs_home = Path(td) / "iso_cs_home"
+            hist_day_dir = iso_cs_home / ".codex" / "sessions" / "2026" / "05" / "01"
+            new_day_dir = iso_cs_home / ".codex" / "sessions" / "2026" / "05" / "02"
+            hist_day_dir.mkdir(parents=True, exist_ok=True)
+            new_day_dir.mkdir(parents=True, exist_ok=True)
+
+            cs_hist_sid = "33333333-4444-4555-8666-777777777777"
+            cs_hist_rollout = hist_day_dir / f"rollout-2026-05-01T10-00-00-{cs_hist_sid}.jsonl"
+            cs_hist_rollout.write_text(
+                json.dumps(
+                    {"type": "session_meta", "payload": {"id": cs_hist_sid, "source": "cli", "cwd": str(cs_repo)}}
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            for t_idx in range(1, 5):
+                _append_codex_turn(
+                    cs_hist_rollout,
+                    t_idx,
+                    f"第 {t_idx} 轮请检查 src/cold_router.py 与 demo-skill 的冷启动上下文拼接策略，避免误把空会话当冷猜测。",
+                    f"第 {t_idx} 轮已核实 src/cold_router.py 与 .agents/skills/demo-skill/SKILL.md，确认冷启动回退保留历史上下文与项目索引。\n"
+                    + ("# cold-start historical context verification detail line\n" * 6),
+                )
+
+            cs_new_sid = "44444444-5555-4666-8777-888888888888"
+            cs_new_rollout = new_day_dir / f"rollout-2026-05-02T10-00-00-{cs_new_sid}.jsonl"
+            cs_new_rollout.write_text(
+                json.dumps(
+                    {"type": "session_meta", "payload": {"id": cs_new_sid, "source": "cli", "cwd": str(cs_repo)}}
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            write_session_registry_entry(
+                rt_dir,
+                cli="codex",
+                session_id=cs_new_sid,
+                jsonl_path=str(cs_new_rollout),
+                cwd=str(cs_repo),
+                tmux_pane=pane_id,
+                tmux_socket=tmux_sock_path,
+                tty=pane_tty,
+            )
+
+            cs_tracker = SessionTracker(
+                home_dir=iso_cs_home,
+                env={**e2e_env, "HOME": str(iso_cs_home)},
+                runtime_dir=rt_dir,
+                proc_root=rt_dir / "no_proc",
+                tmux_socket=tmux_sock_path,
+                cold_start_fallback="auto",
+            )
+            orig_daemon_tracker = daemon.tracker
+            orig_daemon_cfg = daemon.config
+            cs_s1_ok = False
+            cs_ctx_chars = 0
+            cs_ctx_fallback = ""
+            cs_tmux_ok = False
+            try:
+                daemon.tracker = cs_tracker
+                daemon.config = dataclasses.replace(
+                    orig_daemon_cfg,
+                    refiner=dataclasses.replace(orig_daemon_cfg.refiner, cold_start_fallback="auto"),
+                )
+                subprocess.run(
+                    [tmux_bin, "-L", sock_name, "select-pane", "-t", pane_id, "-T", f"codex · cold-start-mini-repo [#{cs_new_sid[:8]}]"],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    env=tmux_clean_env,
+                    timeout=2.0,
+                    check=False,
+                )
+                platform.set_foreground_window(
+                    ForegroundWindow(
+                        hwnd=7171,
+                        process="WindowsTerminal",
+                        title=f"codex · cold-start-mini-repo [codex:#{cs_new_sid[:8]}]",
+                        tty=pane_tty,
+                        cwd=str(cs_repo),
+                    )
+                )
+                cs_wav = Path(utterance_items[0]["wav_path"]).read_bytes()
+                _cs_seq, rec_cs, asr_cs, fin_cs = _run_daemon_probe_utterance(cs_wav)
+                for priv_s in (asr_cs, fin_cs):
+                    if len(priv_s) >= 6:
+                        private_replay_prose.append(priv_s)
+
+                cs_session_key = f"codex:{cs_new_sid}"
+                _cs_chunks, cs_git_ctx = cs_tracker.get_refiner_context(cs_session_key)
+                cs_s1_ok = ("demo-skill" in cs_git_ctx) and ("src/cold_router.py" in cs_git_ctx)
+                cs_ctx_chars = int(rec_cs.get("ctx_chars") or 0)
+                cs_ctx_fallback = str(rec_cs.get("ctx_fallback") or "")
+                if not cs_s1_ok:
+                    c8_issues.append("8b_s1_skill_or_path_missing")
+                if not rec_cs.get("ok") or not rec_cs.get("pasted"):
+                    c8_issues.append("8b_failed_or_unpasted")
+                if expects_stage2 or asr_proxy.single_hop:
+                    if cs_ctx_fallback != "prior_session":
+                        c8_issues.append(f"8b_ctx_fallback({cs_ctx_fallback!r}!='prior_session')")
+                    if cs_ctx_chars <= 0:
+                        c8_issues.append(f"8b_ctx_chars({cs_ctx_chars}<=0)")
+                elif cs_ctx_fallback not in ("prior_session", "prior_hotwords"):
+                    c8_issues.append(f"8b_ctx_fallback({cs_ctx_fallback!r})")
+
+                time.sleep(0.06)
+                cap_cs = subprocess.run(
+                    [tmux_bin, "-L", sock_name, "capture-pane", "-p", "-J", "-S", "-", "-t", pane_id],
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    env=tmux_clean_env,
+                    timeout=3.0,
+                    check=True,
+                )
+                cs_pane_full = "\n".join(ln.strip() for ln in cap_cs.stdout.splitlines() if ln.strip())
+                cs_tmux_ok = _pane_contains_delivered(fin_cs, cs_pane_full)
+                if not cs_tmux_ok:
+                    c8_issues.append("8b_missing_in_tmux")
+            finally:
+                daemon.tracker = orig_daemon_tracker
+                daemon.config = orig_daemon_cfg
+                cs_tracker.close()
+                platform.set_foreground_window(orig_fg_win)
+                subprocess.run(
+                    [tmux_bin, "-L", sock_name, "select-pane", "-t", pane_id, "-T", f"codex · avi [#{sid[:8]}]"],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    env=tmux_clean_env,
+                    timeout=2.0,
+                    check=False,
+                )
+
+            c8_ms = max(0, int(round((time.monotonic() - t_c8_0) * 1000)))
+            checks.append(
+                {
+                    "id": "C8_cold_start_real_discovery",
+                    "ok": not c8_issues,
+                    "elapsed_ms": c8_ms,
+                    "detail": (
+                        f"{host_8a_summary}, "
+                        f"iso_0turn_e2e=(s1={cs_s1_ok},ctx_fallback={cs_ctx_fallback},"
+                        f"ctx_chars={cs_ctx_chars},tmux={cs_tmux_ok})"
+                        + (f", issues={'; '.join(c8_issues)}" if c8_issues else "")
                     ),
                 }
             )

@@ -7511,5 +7511,158 @@ class TestR6ColdReviewFixes(unittest.TestCase):
             self.assertEqual(build_pipeline_summary(4, res_sh, dry_run=True)["ctx_fallback"], "prior_session")
 
 
+class TestColdStartBudgetAndAgyDbShortCircuit(unittest.TestCase):
+    def test_local_and_remote_scan_budget_constants_and_run_probe_caps_remote_scan(self) -> None:
+        self.assertEqual(rp_mod.COLD_START_MAX_SCAN_SEC, 3.0)
+        self.assertEqual(rp_mod.COLD_START_REMOTE_MAX_SCAN_SEC, 0.8)
+
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td) / "home"
+            repo = home / "repos" / "remote-budget-demo"
+            repo.mkdir(parents=True)
+            sid = "77777777-8888-4999-8aaa-bbbbbbbbbbbb"
+            cx_dir = home / ".codex" / "sessions" / "2026" / "05" / "01"
+            cx_dir.mkdir(parents=True)
+            jf = cx_dir / f"rollout-2026-05-01T10-00-00-{sid}.jsonl"
+            jf.write_text(
+                json.dumps({"type": "session_meta", "payload": {"id": sid, "source": "cli", "cwd": str(repo)}}) + "\n",
+                encoding="utf-8",
+            )
+
+            seen_scan_secs: list[float] = []
+            orig_discover = rp_mod.discover_cli_prior_sessions
+
+            def _spy_discover(*args: Any, **kwargs: Any):
+                seen_scan_secs.append(float(kwargs.get("max_scan_sec", -1.0)))
+                return orig_discover(*args, **kwargs)
+
+            with patch.object(rp_mod, "discover_cli_prior_sessions", side_effect=_spy_discover):
+                resp = rp_mod.run_probe(
+                    {
+                        "v": 2,
+                        "token": sid,
+                        "cli": "codex",
+                        "cold_start_fallback": "auto",
+                    },
+                    home_dir=home,
+                )
+            self.assertTrue(resp.get("ok"))
+            self.assertEqual(seen_scan_secs, [rp_mod.COLD_START_REMOTE_MAX_SCAN_SEC])
+
+    def test_agy_db_ok_meeting_goal_short_circuits_brain_dir_scan(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td) / "home"
+            repo = Path(td) / "work" / "agy-fast"
+            repo.mkdir(parents=True)
+            now = time.time()
+
+            cid1 = "aaaaaaaa-1111-4111-8111-111111111111"
+            cid2 = "bbbbbbbb-2222-4222-8222-222222222222"
+            cid_extra = "cccccccc-3333-4333-8333-333333333333"
+            for cid, dt in ((cid1, 10), (cid2, 20), (cid_extra, 30)):
+                _write_agy_jsonl(
+                    home,
+                    str(repo),
+                    cid,
+                    _make_rich_turns(f"AgyDbFast{cid[:4]}", pairs=2, pad_chars=500),
+                    mtime=now - dt,
+                )
+
+            agy_dir = home / ".gemini" / "antigravity-cli"
+            db_path = agy_dir / "conversation_summaries.db"
+            conn = sqlite3.connect(str(db_path))
+            conn.execute(
+                "CREATE TABLE conversation_summaries "
+                "(conversation_id TEXT, workspace_uris TEXT, parent_conversation_id TEXT, "
+                "nesting_depth INTEGER, source TEXT, agent_name TEXT)"
+            )
+            conn.executemany(
+                "INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?)",
+                [
+                    (cid1, json.dumps([repo.resolve().as_uri()]), "", 0, "CORTEX_TRAJECTORY_SOURCE_CLI", ""),
+                    (cid2, json.dumps([repo.resolve().as_uri()]), "", 0, "CORTEX_TRAJECTORY_SOURCE_CLI", ""),
+                ],
+            )
+            conn.commit()
+            conn.close()
+
+            broot = agy_dir / "brain"
+            orig_scandir = rp_mod.os.scandir
+            scandir_on_brain: list[str] = []
+
+            def _guard_scandir(path: Any):
+                if os.path.realpath(str(path)) == os.path.realpath(str(broot)):
+                    scandir_on_brain.append(str(path))
+                    raise AssertionError("brain/ scandir should have been short-circuited when DB meets goal")
+                return orig_scandir(path)
+
+            budget = rp_mod._PriorScanBudget(max_scan_sec=3.0)
+            with patch.object(rp_mod.os, "scandir", side_effect=_guard_scandir):
+                cands = rp_mod._discover_agy_prior_meta(
+                    str(repo), home, wsl=False, goal=2, budget=budget, file_cache=None
+                )
+            self.assertEqual(scandir_on_brain, [])
+            self.assertEqual({c["session_id"] for c in cands}, {cid1, cid2})
+            self.assertFalse(budget.incomplete)
+
+    def test_agy_db_partial_under_goal_supplements_from_disk_and_preserves_db_on_timeout(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td) / "home"
+            repo = Path(td) / "work" / "agy-partial"
+            repo.mkdir(parents=True)
+            now = time.time()
+
+            cid_db = "dddddddd-4444-4444-8444-444444444444"
+            cid_disk = "eeeeeeee-5555-4555-8555-555555555555"
+            _write_agy_jsonl(
+                home, str(repo), cid_db, _make_rich_turns("AgyDbOne", pairs=2, pad_chars=500), mtime=now - 10
+            )
+            _write_agy_jsonl(
+                home, str(repo), cid_disk, _make_rich_turns("AgyDiskTwo", pairs=2, pad_chars=500), mtime=now - 5
+            )
+
+            agy_dir = home / ".gemini" / "antigravity-cli"
+            db_path = agy_dir / "conversation_summaries.db"
+            conn = sqlite3.connect(str(db_path))
+            conn.execute(
+                "CREATE TABLE conversation_summaries "
+                "(conversation_id TEXT, workspace_uris TEXT, parent_conversation_id TEXT, "
+                "nesting_depth INTEGER, source TEXT, agent_name TEXT)"
+            )
+            conn.execute(
+                "INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?)",
+                (cid_db, json.dumps([repo.resolve().as_uri()]), "", 0, "CORTEX_TRAJECTORY_SOURCE_CLI", ""),
+            )
+            conn.commit()
+            conn.close()
+
+            # 1) Normal budget: DB has 1 (< goal=2), so disk scan supplements cid_disk -> both returned
+            budget_ok = rp_mod._PriorScanBudget(max_scan_sec=3.0)
+            cands_both = rp_mod._discover_agy_prior_meta(
+                str(repo), home, wsl=False, goal=2, budget=budget_ok, file_cache=None
+            )
+            self.assertEqual({c["session_id"] for c in cands_both}, {cid_db, cid_disk})
+            self.assertFalse(budget_ok.incomplete)
+
+            # 2) Disk supplement expires right after DB completes -> DB candidate is preserved!
+            clock_state = {"t": 0.0}
+            orig_db_scan = rp_mod._scan_agy_cli_db_for_prior
+
+            def _db_then_expire(*args: Any, **kwargs: Any):
+                res = orig_db_scan(*args, **kwargs)
+                clock_state["t"] = 5.0
+                return res
+
+            with patch.object(rp_mod.time, "monotonic", side_effect=lambda: clock_state["t"]), patch.object(
+                rp_mod, "_scan_agy_cli_db_for_prior", side_effect=_db_then_expire
+            ):
+                budget_exp = rp_mod._PriorScanBudget(max_scan_sec=1.0)
+                cands_preserved = rp_mod._discover_agy_prior_meta(
+                    str(repo), home, wsl=False, goal=2, budget=budget_exp, file_cache=None
+                )
+            self.assertEqual([c["session_id"] for c in cands_preserved], [cid_db])
+            self.assertTrue(budget_exp.incomplete)
+
+
 if __name__ == "__main__":
     unittest.main()

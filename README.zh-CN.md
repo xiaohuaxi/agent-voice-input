@@ -22,7 +22,7 @@
    帮我查一下 session_router.py 里面 retry_timeout_sec 的默认值，改成 15 秒，跑一下单测，别接管道 head。
 ```
 
-- **听得懂当前仓库与对话**：自动锁定焦点终端、Ghostty 分屏、`tmux` 窗格、桌面 IDE 工作区或白名单 SSH 主机，结合 50K 分块前缀缓存精准还原文件名、标识符并消解口语改口。
+- **听得懂当前仓库与对话**：自动锁定焦点终端、Ghostty 分屏、`tmux` 窗格、桌面 IDE 工作区或白名单 SSH 主机——即便新开空会话也能自动衔接近期同项目上下文而不盲猜——结合 50K 分块前缀缓存精准还原文件名、标识符并消解口语改口。
 - **窗口防串台 + 只粘贴不回车**：按下即锁起点窗口，macOS Ghostty/`tmux` 零剪贴板直投（其余窗口快照还原不污染剪贴板），焦点切走自动退回剪贴板，默认绝不自动回车。
 - **纯标准库零第三方依赖**：纯 Python `>= 3.10` 标准库 + 宿主机 `ffmpeg` + 轻量原生桥接（无 Electron），内置静音门控、自适应长停顿压缩与失败录音 `retry` 恢复。
 - **100% 非交互 CLI**：全命令零 `y/n` 弹窗并支持 `--json` 结构化自检，人机皆可顺畅驾驭。
@@ -137,7 +137,7 @@ agent-voice-input integrate [--status] [--dry-run] [--json]   # 按需安全接�
 agent-voice-input key-test                                    # 测试按键扫描码与修饰键捕获
 ```
 
-- **个人热词**：编辑 `~/.agent-voice-input/hotwords/personal.txt`（或运行 `agent-voice-input hotwords add 词条 --pin --alias ...`）即可置顶专名并修正顽固空耳，下一次口述自动热加载。
+- **个人热词**：编辑 `~/.agent-voice-input/hotwords/personal.txt`（或运行 `agent-voice-input hotwords add 词条 --pin --alias ...`）即可置顶专名并修正顽固空耳，下一次口述自动热加载；如需基于真实转录与会话做定期 AI 增量复盘，详见[AI 驱动热词增量复盘指南](https://github.com/xiaohuaxi/agent-voice-input/blob/main/docs/hotwords-ai-driven-review.md)。
 - **升级 / 卸载**：
   - 升级：`uv tool upgrade agent-voice-input && agent-voice-input restart`（或重跑 `install.sh`）。
   - 卸载程序 *（默认保留配置与热词）*：`agent-voice-input stop && uv tool uninstall agent-voice-input`（如曾装过 CLI 钩子可先跑 `agent-voice-input integrate --uninstall`）；如需彻底清理个人配置、`.env` API Key、热词、缓存与自启行，按[使用指南卸载清单](https://github.com/xiaohuaxi/agent-voice-input/blob/main/docs/guide.zh-CN.md#随终端自启升级卸载与文件位置)一并删除 `~/.agent-voice-input/`、`~/.cache/agent-voice-input/`、`~/Library/Caches/agent-voice-input/`（macOS）与 `%LOCALAPPDATA%\agent-voice-input\cache`（Windows/WSL2）。
@@ -155,7 +155,7 @@ agent-voice-input key-test                                    # 测试按键扫�
 - [AI Agent 一站式安装与排障契约（英文）](https://github.com/xiaohuaxi/agent-voice-input/blob/main/docs/agent-setup.md) — 供 Claude Code / Codex / AGY 执行的确定性接入指南
 - [模型选型、渠道矩阵与配置配方](https://github.com/xiaohuaxi/agent-voice-input/blob/main/docs/providers.zh-CN.md) — 13 个内置渠道、两段式 vs 单跳与常用配方
 - [使用指南、兼容性矩阵、热词管理与 FAQ](https://github.com/xiaohuaxi/agent-voice-input/blob/main/docs/guide.zh-CN.md) — macOS TCC、WSL2 WASAPI、热词、14 字段归档、CLI 参数、PEP 668 与代理排错
-- [可选多窗口钩子](https://github.com/xiaohuaxi/agent-voice-input/blob/main/integrations/README.zh-CN.md) · [SSH 远端接入](https://github.com/xiaohuaxi/agent-voice-input/blob/main/integrations/README.zh-CN.md#5-ssh-远端-linux-主机零安装直连--可选单文件标题钩子) · [会话路由与防串台设计](https://github.com/xiaohuaxi/agent-voice-input/blob/main/docs/context-routing.md)
+- [可选多窗口钩子](https://github.com/xiaohuaxi/agent-voice-input/blob/main/integrations/README.zh-CN.md) · [SSH 远端接入](https://github.com/xiaohuaxi/agent-voice-input/blob/main/integrations/README.zh-CN.md#5-ssh-远端-linux-主机零安装直连--可选单文件标题钩子) · 架构专题：[会话路由与防串台](https://github.com/xiaohuaxi/agent-voice-input/blob/main/docs/context-routing.md) · [精修上下文与前缀缓存](https://github.com/xiaohuaxi/agent-voice-input/blob/main/docs/refiner-context-and-caching.md) · [AI 驱动热词复盘](https://github.com/xiaohuaxi/agent-voice-input/blob/main/docs/hotwords-ai-driven-review.md)
 - 配置模板与安装脚本：[`config.example.toml`](https://github.com/xiaohuaxi/agent-voice-input/blob/main/config.example.toml) · [`config.example.env`](https://github.com/xiaohuaxi/agent-voice-input/blob/main/config.example.env) · [`install.sh`](https://github.com/xiaohuaxi/agent-voice-input/blob/main/install.sh)
 
 ## 安全、致谢与许可

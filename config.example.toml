@@ -198,7 +198,7 @@ extra_instructions = []
 # context_max_chars = 200000
 
 # Cold-start fallback when active coding session is empty/very short:
-# "auto" (hotwords + <=25K frozen prior same-cwd session block) | "hotwords" | "off"
+# "auto" (hotwords + <=40K frozen prior same-cwd session block) | "hotwords" | "off"
 # cold_start_fallback = "auto"
 
 # Custom endpoint URL (required when provider = "openai-compatible") & custom API key env var

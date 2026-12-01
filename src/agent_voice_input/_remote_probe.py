@@ -48,7 +48,8 @@ COLD_START_AGY_SCAN_LIMIT = 48
 COLD_START_CLAUDE_PROJ_SCAN_LIMIT = 64
 COLD_START_MAX_ENTRIES_PER_SOURCE = 2048
 COLD_START_MAX_META_BYTES = 8 * 1024 * 1024
-COLD_START_MAX_SCAN_SEC = 0.20
+COLD_START_MAX_SCAN_SEC = 3.0
+COLD_START_REMOTE_MAX_SCAN_SEC = 0.8
 
 _RESERVED_BOUNDARY_TAGS: tuple[str, ...] = (
     "vocabulary_hints",
@@ -2994,6 +2995,10 @@ def _discover_agy_prior_meta(
         # Never fall back to disk brain/ scan when the DB veto set is missing or incomplete:
         # avoids leaking DB-only subagents and avoids polluting _PriorFileFingerprintCache.
         return cands
+    if db_status == "ok" and len(cands) >= goal:
+        # DB scan completed cleanly and already found >= goal verified root candidates;
+        # short-circuit before scanning thousands of brain/ directories on disk.
+        return cands
     seen_cids = {str(c.get("session_id") or "").lower() for c in cands} | vetoed_cids
 
     broot = home / ".gemini" / "antigravity-cli" / "brain"
@@ -3618,12 +3623,12 @@ def discover_cli_prior_sessions_with_status(
     if budget.deadline > 0.0:
         now_before_agy = time.monotonic()
         rem_total = max(0.0, budget.deadline - now_before_agy)
-        deep_reserve = min(float(max_scan_sec) * 0.3, 0.06) if has_non_agy_cands else 0.0
+        deep_reserve = min(float(max_scan_sec) * 0.25, 0.3) if has_non_agy_cands else 0.0
         agy_avail = max(0.0, rem_total - deep_reserve)
-        agy_scan_sec = min(agy_avail, float(max_scan_sec) * 0.4, 0.08)
+        agy_scan_sec = min(agy_avail, float(max_scan_sec) * 0.5, 1.5)
     else:
         agy_scan_sec = 0.0
-    if budget.deadline > 0.0 and agy_scan_sec <= 0.0:
+    if budget.deadline > 0.0 and agy_scan_sec <= 1e-9:
         budget.incomplete = True
     else:
         agy_budget = _PriorScanBudget(
@@ -5282,6 +5287,7 @@ def run_probe(
                 home=home,
                 wsl=False,
                 max_chars=eff_prior_window,
+                max_scan_sec=COLD_START_REMOTE_MAX_SCAN_SEC,
                 status_out=scan_status_out,
             )
             prior_scan_status = scan_status_out[0] if scan_status_out else "complete"
