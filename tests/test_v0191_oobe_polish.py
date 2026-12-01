@@ -1278,5 +1278,400 @@ class TestColdReviewFixes(unittest.TestCase):
             self.assertIn("quota/billing error for 'codex'", txt)
 
 
+def _make_fake_exec(directory: Path, name: str) -> Path:
+    directory.mkdir(parents=True, exist_ok=True)
+    p = directory / name
+    p.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    p.chmod(0o755)
+    return p
+
+
+class AgyOptInTipCliTests(unittest.TestCase):
+    """Offline tests for the zero-subprocess local-agy opt-in tip under refiner.provider = 'auto'."""
+
+    def test_format_agy_opt_in_tip_matrix_and_zero_subprocess(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            home = root / "home"
+            bin_dir = root / "bin"
+            home.mkdir()
+            _make_fake_exec(bin_dir, "agy")
+            cfg_path = home / ".agent-voice-input" / "config.toml"
+
+            def _base_env(**extra: str) -> dict[str, str]:
+                env = {"HOME": str(home), "PATH": str(bin_dir)}
+                env.update(extra)
+                return env
+
+            with (
+                mock.patch("subprocess.run", side_effect=AssertionError("subprocess.run must not be called")),
+                mock.patch("subprocess.Popen", side_effect=AssertionError("subprocess.Popen must not be called")),
+            ):
+                # Defensive None / malformed pipe inputs
+                self.assertIsNone(cli_mod._format_agy_opt_in_tip(None, cfg=None, env=_base_env()))
+                self.assertIsNone(cli_mod._format_agy_opt_in_tip({}, cfg=Config(), env=_base_env()))
+                self.assertIsNone(cli_mod._format_agy_opt_in_tip({"refiner": "bad"}, cfg=Config(), env=_base_env()))
+
+                # 1. auto -> off + agy present -> tip mentions keychain & config.toml path
+                cfg_auto = Config(config_path=str(cfg_path))
+                env_off = _base_env(DOUBAO_SPEECH_API_KEY="db-unit-key-12345")
+                pipe_off = cfg_mod.explain_pipeline_selection(cfg_auto, cfg_mod.resolve_credentials(cfg_auto, env_off), env_off)
+                tip_off = cli_mod._format_agy_opt_in_tip(pipe_off, cfg=cfg_auto, env=env_off)
+                self.assertIsNotNone(tip_off)
+                assert tip_off is not None
+                self.assertIn("local 'agy' CLI detected", tip_off)
+                self.assertIn("keychain", tip_off)
+                self.assertIn('provider = "agy"', tip_off)
+                self.assertIn(str(cfg_path), tip_off)
+                self.assertNotIn("\n", tip_off)
+
+                # 2. auto -> deepseek + agy present -> tip mentions current provider
+                env_ds = _base_env(DEEPSEEK_API_KEY="sk-ds-unit-12345")
+                pipe_ds = cfg_mod.explain_pipeline_selection(cfg_auto, cfg_mod.resolve_credentials(cfg_auto, env_ds), env_ds)
+                tip_ds = cli_mod._format_agy_opt_in_tip(pipe_ds, cfg=cfg_auto, env=env_ds)
+                self.assertIsNotNone(tip_ds)
+                assert tip_ds is not None
+                self.assertIn("local 'agy' CLI detected", tip_ds)
+                self.assertIn("currently using deepseek", tip_ds)
+                self.assertIn('provider = "agy"', tip_ds)
+                self.assertIn(str(cfg_path), tip_ds)
+
+                # 3. auto -> codex (chatgpt subscription) + agy present -> None
+                codex_chatgpt = root / "codex_chatgpt"
+                codex_chatgpt.mkdir()
+                (codex_chatgpt / "auth.json").write_text(
+                    json.dumps({"auth_mode": "chatgpt", "tokens": {"access_token": "tok-sub-123"}}),
+                    encoding="utf-8",
+                )
+                env_cgpt = _base_env(CODEX_HOME=str(codex_chatgpt), DOUBAO_SPEECH_API_KEY="db-unit-key-12345")
+                pipe_cgpt = cfg_mod.explain_pipeline_selection(cfg_auto, cfg_mod.resolve_credentials(cfg_auto, env_cgpt), env_cgpt)
+                self.assertEqual(pipe_cgpt["refiner"]["provider"], "codex")
+                self.assertIsNone(cli_mod._format_agy_opt_in_tip(pipe_cgpt, cfg=cfg_auto, env=env_cgpt))
+
+                # 4. auto -> codex (keyring local auth) + agy present -> None
+                codex_kr = root / "codex_keyring"
+                codex_kr.mkdir()
+                (codex_kr / "config.toml").write_text('cli_auth_credentials_store = "keyring"\n', encoding="utf-8")
+                _make_fake_exec(bin_dir, "codex")
+                env_kr = _base_env(CODEX_HOME=str(codex_kr), DOUBAO_SPEECH_API_KEY="db-unit-key-12345")
+                pipe_kr = cfg_mod.explain_pipeline_selection(cfg_auto, cfg_mod.resolve_credentials(cfg_auto, env_kr), env_kr)
+                self.assertEqual(pipe_kr["refiner"]["provider"], "codex")
+                self.assertEqual(cfg_mod.detect_codex_local_auth_mode(env_kr), "keyring")
+                self.assertIsNone(cli_mod._format_agy_opt_in_tip(pipe_kr, cfg=cfg_auto, env=env_kr))
+
+                # 5. auto -> codex (api_key fallback) + agy present -> tip emitted
+                codex_ak = root / "codex_apikey"
+                codex_ak.mkdir()
+                (codex_ak / "auth.json").write_text(
+                    json.dumps({"auth_mode": "api_key", "OPENAI_API_KEY": "sk-codex-unit-123"}),
+                    encoding="utf-8",
+                )
+                env_ak = _base_env(CODEX_HOME=str(codex_ak), DOUBAO_SPEECH_API_KEY="db-unit-key-12345")
+                pipe_ak = cfg_mod.explain_pipeline_selection(cfg_auto, cfg_mod.resolve_credentials(cfg_auto, env_ak), env_ak)
+                self.assertEqual(pipe_ak["refiner"]["provider"], "codex")
+                self.assertEqual(cfg_mod.detect_codex_local_auth_mode(env_ak), "api_key")
+                tip_ak = cli_mod._format_agy_opt_in_tip(pipe_ak, cfg=cfg_auto, env=env_ak)
+                self.assertIsNotNone(tip_ak)
+                assert tip_ak is not None
+                self.assertIn("currently using codex", tip_ak)
+
+                # 6. auto + single-hop passthrough (bypassed=True) + agy present -> None
+                env_sh = _base_env(GEMINI_API_KEY="gm-unit-key-12345")
+                pipe_sh = cfg_mod.explain_pipeline_selection(cfg_auto, cfg_mod.resolve_credentials(cfg_auto, env_sh), env_sh)
+                self.assertTrue(pipe_sh["refiner"]["bypassed"])
+                self.assertIsNone(cli_mod._format_agy_opt_in_tip(pipe_sh, cfg=cfg_auto, env=env_sh))
+
+                # 7. Explicit refiner.provider (off / deepseek / agy) + agy present -> None
+                for explicit_prov in ("off", "deepseek", "agy"):
+                    cfg_exp = Config(refiner=RefinerConfig(provider=explicit_prov), config_path=str(cfg_path))
+                    pipe_exp = cfg_mod.explain_pipeline_selection(cfg_exp, cfg_mod.resolve_credentials(cfg_exp, env_ds), env_ds)
+                    self.assertIsNone(cli_mod._format_agy_opt_in_tip(pipe_exp, cfg=cfg_exp, env=env_ds))
+
+                # 8. auto -> off + no agy binary -> None
+                env_no_agy = {"HOME": str(home), "PATH": "", "DOUBAO_SPEECH_API_KEY": "db-unit-key-12345"}
+                pipe_no_agy = cfg_mod.explain_pipeline_selection(cfg_auto, cfg_mod.resolve_credentials(cfg_auto, env_no_agy), env_no_agy)
+                self.assertIsNone(cli_mod._format_agy_opt_in_tip(pipe_no_agy, cfg=cfg_auto, env=env_no_agy))
+
+    def test_start_and_restart_agy_opt_in_tip(self) -> None:
+        parser = cli_mod._build_parser()
+
+        class _LiveProc:
+            pid = 42424
+            returncode = None
+
+            def poll(self) -> None:
+                return None
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            home = root / "home"
+            rt = root / "rt"
+            bin_dir = root / "bin"
+            home.mkdir()
+            rt.mkdir()
+            _make_fake_exec(bin_dir, "agy")
+            cfg_path = home / ".agent-voice-input" / "config.toml"
+
+            def _run_start(
+                cfg: Config,
+                env: dict[str, str],
+                *,
+                warming_up: bool = False,
+                restarted_from_pid: int | None = None,
+            ) -> str:
+                calls = [0]
+
+                def _ctrl(_rt: Path, _req: dict[str, object], timeout_sec: float = 1.0) -> dict[str, object]:
+                    del _rt, _req, timeout_sec
+                    calls[0] += 1
+                    if warming_up or calls[0] == 1:
+                        raise ConnectionRefusedError("not ready")
+                    return {"ok": True, "pid": 42424, "state": "idle", "shim_ok": True}
+
+                out = io.StringIO()
+                with (
+                    mock.patch.object(cli_mod.sys, "platform", "linux"),
+                    mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=False),
+                    mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
+                    mock.patch("agent_voice_input.control_ipc.send_control_command", side_effect=_ctrl),
+                    mock.patch.object(cli_mod.subprocess, "Popen", return_value=_LiveProc()),
+                    mock.patch.object(cli_mod, "MACOS_START_WAIT_SEC", 0.0 if warming_up else 2.0),
+                    mock.patch.object(cli_mod, "_run_startup_preflight_ping", return_value=[]),
+                    mock.patch.object(cli_mod, "_format_integrate_tip_lines", return_value=[]),
+                    mock.patch("sys.stdout", out),
+                ):
+                    rc = cli_mod._cmd_start(
+                        parser.parse_args(["start"]),
+                        env,
+                        cfg=cfg,
+                        restarted_from_pid=restarted_from_pid,
+                    )
+                self.assertEqual(rc, 0)
+                return out.getvalue()
+
+            base = {"HOME": str(home), "PATH": str(bin_dir), "AGENT_VOICE_INPUT_RUNTIME_DIR": str(rt)}
+            cfg_auto = Config(config_path=str(cfg_path))
+
+            # 1. auto -> off + agy (ready start, restart, and warming-up fallback): exactly 1 Tip each
+            env_off = {**base, "DOUBAO_SPEECH_API_KEY": "db-unit-key-12345"}
+            txt_start = _run_start(cfg_auto, env_off)
+            self.assertEqual(txt_start.count("local 'agy' CLI detected"), 1)
+            self.assertIn("Tip       local 'agy' CLI detected", txt_start)
+            self.assertIn('provider = "agy"', txt_start)
+
+            txt_restart = _run_start(cfg_auto, env_off, restarted_from_pid=11111)
+            self.assertIn("restarted (pid=11111 -> 42424)", txt_restart)
+            self.assertEqual(txt_restart.count("local 'agy' CLI detected"), 1)
+
+            txt_warm = _run_start(cfg_auto, env_off, warming_up=True)
+            self.assertIn("socket warming up", txt_warm)
+            self.assertEqual(txt_warm.count("local 'agy' CLI detected"), 1)
+            self.assertIn("Tip       local 'agy' CLI detected", txt_warm)
+
+            # 2. auto -> deepseek + agy -> mentions currently using deepseek
+            env_ds = {**base, "DEEPSEEK_API_KEY": "sk-ds-unit-12345"}
+            txt_ds = _run_start(cfg_auto, env_ds)
+            self.assertEqual(txt_ds.count("local 'agy' CLI detected"), 1)
+            self.assertIn("currently using deepseek", txt_ds)
+
+            # 3. auto -> codex (chatgpt) + agy -> suppressed
+            codex_dir = root / "codex_sub"
+            codex_dir.mkdir()
+            (codex_dir / "auth.json").write_text(
+                json.dumps({"auth_mode": "chatgpt", "tokens": {"access_token": "tok-sub-123"}}),
+                encoding="utf-8",
+            )
+            env_cgpt = {**base, "CODEX_HOME": str(codex_dir), "DOUBAO_SPEECH_API_KEY": "db-unit-key-12345"}
+            self.assertNotIn("local 'agy' CLI detected", _run_start(cfg_auto, env_cgpt))
+
+            # 4. auto + single-hop bypassed + agy -> suppressed
+            env_sh = {**base, "GEMINI_API_KEY": "gm-unit-key-12345"}
+            self.assertNotIn("local 'agy' CLI detected", _run_start(cfg_auto, env_sh))
+
+            # 5. explicit off / deepseek / agy + agy -> suppressed
+            for prov in ("off", "deepseek", "agy"):
+                cfg_exp = Config(refiner=RefinerConfig(provider=prov), config_path=str(cfg_path))
+                self.assertNotIn("local 'agy' CLI detected", _run_start(cfg_exp, env_ds))
+
+            # 6. auto -> off + no agy -> suppressed
+            env_no_agy = {"HOME": str(home), "PATH": "", "AGENT_VOICE_INPUT_RUNTIME_DIR": str(rt), "DOUBAO_SPEECH_API_KEY": "db-unit-key-12345"}
+            self.assertNotIn("local 'agy' CLI detected", _run_start(cfg_auto, env_no_agy))
+
+    def test_doctor_agy_opt_in_tip_text_and_json(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            home = root / "home"
+            rt = root / "rt"
+            bin_dir = root / "bin"
+            home.mkdir()
+            rt.mkdir()
+            _make_fake_exec(bin_dir, "agy")
+            cfg_path = home / ".agent-voice-input" / "config.toml"
+
+            def _run_doctor(cfg: Config, env: dict[str, str], *, as_json: bool = False) -> tuple[int, str]:
+                out = io.StringIO()
+                with (
+                    mock.patch.object(cli_mod.sys, "platform", "linux"),
+                    mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=False),
+                    mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
+                    mock.patch("agent_voice_input.control_ipc.probe_daemon_status", return_value={"ok": False, "state": "stopped"}),
+                    mock.patch("sys.stdout", out),
+                ):
+                    rc = cli_mod._cmd_doctor(cfg, env, as_json=as_json)
+                return rc, out.getvalue()
+
+            base = {"HOME": str(home), "PATH": str(bin_dir), "AGENT_VOICE_INPUT_RUNTIME_DIR": str(rt)}
+            cfg_auto = Config(config_path=str(cfg_path))
+
+            # 1. auto -> off + agy: exit 0, NOTE emitted, --json valid & preserves schema
+            env_off = {**base, "DOUBAO_SPEECH_API_KEY": "db-unit-key-12345"}
+            rc_txt, txt_off = _run_doctor(cfg_auto, env_off)
+            self.assertEqual(rc_txt, 0)
+            self.assertEqual(txt_off.count("[refiner]   NOTE local 'agy' CLI detected"), 1)
+            self.assertIn('provider = "agy"', txt_off)
+            self.assertNotIn("FAIL", txt_off)
+
+            rc_js, raw_js = _run_doctor(cfg_auto, env_off, as_json=True)
+            self.assertEqual(rc_js, 0)
+            rep = json.loads(raw_js)
+            self.assertTrue(rep["ok"])
+            self.assertEqual(rep["fixes"], [])
+            self.assertEqual(rep["refiner"]["configured_provider"], "auto")
+            self.assertEqual(rep["refiner"]["resolved_provider"], "off")
+            note_lines = [ln for ln in rep["lines"] if "[refiner]   NOTE local 'agy' CLI detected" in ln]
+            self.assertEqual(len(note_lines), 1)
+
+            # 2. auto -> deepseek + agy: exit 0, mentions deepseek
+            env_ds = {**base, "DEEPSEEK_API_KEY": "sk-ds-unit-12345"}
+            rc_ds, txt_ds = _run_doctor(cfg_auto, env_ds)
+            self.assertEqual(rc_ds, 0)
+            self.assertEqual(txt_ds.count("[refiner]   NOTE local 'agy' CLI detected"), 1)
+            self.assertIn("currently using deepseek", txt_ds)
+
+            # 3. auto -> codex (chatgpt) + agy -> suppressed
+            codex_dir = root / "codex_sub"
+            codex_dir.mkdir()
+            (codex_dir / "auth.json").write_text(
+                json.dumps({"auth_mode": "chatgpt", "tokens": {"access_token": "tok-sub-123"}}),
+                encoding="utf-8",
+            )
+            env_cgpt = {**base, "CODEX_HOME": str(codex_dir), "DOUBAO_SPEECH_API_KEY": "db-unit-key-12345"}
+            rc_cg, txt_cg = _run_doctor(cfg_auto, env_cgpt)
+            self.assertEqual(rc_cg, 0)
+            self.assertNotIn("local 'agy' CLI detected", txt_cg)
+
+            # 4. auto + single-hop bypassed + agy -> suppressed
+            env_sh = {**base, "GEMINI_API_KEY": "gm-unit-key-12345"}
+            rc_sh, txt_sh = _run_doctor(cfg_auto, env_sh)
+            self.assertEqual(rc_sh, 0)
+            self.assertNotIn("local 'agy' CLI detected", txt_sh)
+
+            # 5. explicit off / deepseek / agy + agy -> suppressed
+            for prov in ("off", "deepseek", "agy"):
+                cfg_exp = Config(refiner=RefinerConfig(provider=prov), config_path=str(cfg_path))
+                rc_exp, txt_exp = _run_doctor(cfg_exp, env_ds)
+                self.assertEqual(rc_exp, 0)
+                self.assertNotIn("local 'agy' CLI detected", txt_exp)
+
+            # 6. auto -> off + no agy -> suppressed
+            env_no_agy = {"HOME": str(home), "PATH": "", "AGENT_VOICE_INPUT_RUNTIME_DIR": str(rt), "DOUBAO_SPEECH_API_KEY": "db-unit-key-12345"}
+            rc_na, txt_na = _run_doctor(cfg_auto, env_no_agy)
+            self.assertEqual(rc_na, 0)
+            self.assertNotIn("local 'agy' CLI detected", txt_na)
+
+    def test_init_agy_opt_in_tip_ready_and_unready(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            bin_dir = root / "bin"
+            _make_fake_exec(bin_dir, "agy")
+
+            def _run_init(
+                name: str,
+                *,
+                with_agy: bool = True,
+                extra_env: dict[str, str] | None = None,
+                extra_args: list[str] | None = None,
+            ) -> str:
+                home = root / f"home_{name}"
+                rt = root / f"rt_{name}"
+                home.mkdir(parents=True, exist_ok=True)
+                rt.mkdir(parents=True, exist_ok=True)
+                env: dict[str, str] = {
+                    "HOME": str(home),
+                    "PATH": str(bin_dir) if with_agy else "",
+                    "AGENT_VOICE_INPUT_RUNTIME_DIR": str(rt),
+                }
+                if extra_env:
+                    env.update(extra_env)
+                out = io.StringIO()
+                with (
+                    mock.patch.dict(os.environ, env, clear=True),
+                    mock.patch.object(cli_mod.sys, "platform", "linux"),
+                    mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
+                    mock.patch.object(cli_mod, "_format_integrate_tip_lines", return_value=[]),
+                    mock.patch("sys.stdout", out),
+                ):
+                    rc = cli_mod.main(["init", *(extra_args or [])])
+                self.assertEqual(rc, 0)
+                return out.getvalue()
+
+            # 1. not asr_ready (first-time init, no keys) + agy -> emits Tip
+            txt_unready = _run_init("unready_agy")
+            self.assertEqual(txt_unready.count("local 'agy' CLI detected"), 1)
+            self.assertIn("Tip       local 'agy' CLI detected", txt_unready)
+            self.assertIn('provider = "agy"', txt_unready)
+
+            # 2. not asr_ready + codex chatgpt login + agy -> Refiner line shown, agy Tip suppressed
+            codex_dir = root / "codex_sub"
+            codex_dir.mkdir()
+            (codex_dir / "auth.json").write_text(
+                json.dumps({"auth_mode": "chatgpt", "tokens": {"access_token": "tok-sub-123"}}),
+                encoding="utf-8",
+            )
+            txt_unready_cg = _run_init("unready_codex", extra_env={"CODEX_HOME": str(codex_dir)})
+            self.assertIn("Refiner   codex", txt_unready_cg)
+            self.assertNotIn("local 'agy' CLI detected", txt_unready_cg)
+
+            # 3. asr_ready + auto -> off + agy -> Tip emitted, Note does not repeat agy parenthetical
+            txt_ready_off = _run_init("ready_off", extra_env={"DOUBAO_SPEECH_API_KEY": "db-unit-key-12345"})
+            self.assertEqual(txt_ready_off.count("local 'agy' CLI detected"), 1)
+            self.assertIn("Tip       local 'agy' CLI detected", txt_ready_off)
+            self.assertNotIn("for Antigravity CLI", txt_ready_off)
+
+            # 4. asr_ready + auto -> deepseek + agy -> Tip mentions currently using deepseek
+            txt_ready_ds = _run_init("ready_ds", extra_env={"DEEPSEEK_API_KEY": "sk-ds-unit-12345"})
+            self.assertEqual(txt_ready_ds.count("local 'agy' CLI detected"), 1)
+            self.assertIn("currently using deepseek", txt_ready_ds)
+
+            # 5. asr_ready + auto -> codex (chatgpt) + agy -> suppressed
+            txt_ready_cg = _run_init(
+                "ready_codex",
+                extra_env={"CODEX_HOME": str(codex_dir), "DOUBAO_SPEECH_API_KEY": "db-unit-key-12345"},
+            )
+            self.assertNotIn("local 'agy' CLI detected", txt_ready_cg)
+
+            # 6. asr_ready + single-hop bypassed + agy -> suppressed
+            txt_ready_sh = _run_init("ready_sh", extra_env={"GEMINI_API_KEY": "gm-unit-key-12345"})
+            self.assertNotIn("local 'agy' CLI detected", txt_ready_sh)
+
+            # 7. explicit --refiner off / deepseek / agy + agy -> suppressed
+            for prov in ("off", "deepseek", "agy"):
+                txt_exp = _run_init(
+                    f"ready_exp_{prov}",
+                    extra_env={"DEEPSEEK_API_KEY": "sk-ds-unit-12345"},
+                    extra_args=["--refiner", prov],
+                )
+                self.assertNotIn("local 'agy' CLI detected", txt_exp)
+
+            # 8. auto -> off + no agy -> suppressed (original Note parenthetical preserved)
+            txt_no_agy = _run_init(
+                "ready_no_agy",
+                with_agy=False,
+                extra_env={"DOUBAO_SPEECH_API_KEY": "db-unit-key-12345"},
+            )
+            self.assertNotIn("local 'agy' CLI detected", txt_no_agy)
+            self.assertIn("for Antigravity CLI", txt_no_agy)
+
+
 if __name__ == "__main__":
     unittest.main()

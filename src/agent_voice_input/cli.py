@@ -490,6 +490,41 @@ def _format_integrate_tip_lines(
     ]
 
 
+def _format_agy_opt_in_tip(
+    pipe: Mapping[str, Any] | None,
+    *,
+    cfg: Config | None,
+    env: Mapping[str, str],
+) -> str | None:
+    """Zero-subprocess tip when local ``agy`` CLI is installed but excluded from ``refiner.provider = 'auto'``."""
+    if cfg is None or not isinstance(pipe, Mapping):
+        return None
+    ref_info = pipe.get("refiner")
+    if not isinstance(ref_info, Mapping):
+        return None
+    if str(ref_info.get("configured_provider") or "").strip().lower() != "auto":
+        return None
+    if bool(ref_info.get("bypassed")):
+        return None
+    from .config import detect_codex_local_auth_mode, find_agy_bin
+
+    resolved = str(ref_info.get("provider") or "").strip().lower()
+    if resolved == "codex" and detect_codex_local_auth_mode(env) in ("chatgpt", "keyring"):
+        return None
+    if not find_agy_bin(env):
+        return None
+    cfg_path = _display_config_file_path(cfg, env)
+    if resolved == "off":
+        return (
+            "local 'agy' CLI detected (not auto-selected because keychain login/billing cannot be "
+            f'verified offline); set provider = "agy" under [refiner] in {cfg_path} to enable Stage 2 refinement'
+        )
+    return (
+        f"local 'agy' CLI detected (not auto-selected; currently using {resolved}); "
+        f'set provider = "agy" under [refiner] in {cfg_path} to use local agy for Stage 2 refinement'
+    )
+
+
 def _format_pipeline_rows(
     pipeline: Mapping[str, Any] | None,
     *,
@@ -996,6 +1031,7 @@ def _cmd_init(
         pipe["refiner"]["ready"] = False
     asr_ready = bool(pipe["asr"]["ready"])
     codex_mode = detect_codex_local_auth_mode(eff_env)
+    agy_tip = _format_agy_opt_in_tip(pipe, cfg=eff_cfg, env=eff_env)
 
     cfg_flag = f" --config {shlex.quote(cli_cfg_str)}" if cli_cfg_str else ""
     print()
@@ -1012,12 +1048,13 @@ def _cmd_init(
             and str(ref_info.get("provider") or "") == "off"
             and not bool(ref_info.get("bypassed"))
         ):
+            agy_tail = "" if agy_tip else ' (for Antigravity CLI, set refiner.provider = "agy" explicitly)'
             print(
                 _kv_line(
                     "Note",
                     "Stage 1 ASR can dictate raw transcripts right away. "
                     "For Stage 2 refinement, add an LLM key (e.g. DEEPSEEK_API_KEY / DASHSCOPE_API_KEY / OPENROUTER_API_KEY) "
-                    "or run 'codex login' (for Antigravity CLI, set refiner.provider = \"agy\" explicitly).",
+                    f"or run 'codex login'{agy_tail}.",
                 )
             )
         else:
@@ -1027,6 +1064,8 @@ def _cmd_init(
                     f"No need to edit {cred_target_label} unless you want a different provider.",
                 )
             )
+        if agy_tip:
+            print(_kv_line("Tip", agy_tip))
         print(
             _kv_line(
                 "Next",
@@ -1058,6 +1097,8 @@ def _cmd_init(
                     "codex (local login ready — just add 1 Stage 1 speech key)",
                 )
             )
+        if agy_tip:
+            print(_kv_line("Tip", agy_tip))
         pad = " " * _KV_LABEL_WIDTH
         quoted_env = shlex.quote(cred_target_label)
         mac_edit_note = (
@@ -2652,6 +2693,8 @@ def _sync_doctor_pipeline_placeholders(st: _DoctorState) -> None:
 
 def _emit_doctor_pipeline(st: _DoctorState) -> None:
     _sync_doctor_pipeline_placeholders(st)
+    if agy_tip := _format_agy_opt_in_tip(st.pipeline, cfg=st.cfg, env=st.env):
+        st.emit(f"[refiner]   NOTE {agy_tip}")
     _rebuild_doctor_pipeline_summary(st.pipeline)
     st.emit(f"[pipeline]  {st.pipeline['summary']}")
 
@@ -4367,6 +4410,8 @@ def _cmd_start(
                         )
                 for tip_line in _format_integrate_tip_lines(env):
                     print(tip_line)
+                if agy_tip := _format_agy_opt_in_tip(pipe_info, cfg=cfg, env=env):
+                    print(_kv_line("Tip", agy_tip))
                 if cfg is not None and creds is not None and pipe_info is not None:
                     try:
                         for lbl, val in _run_startup_preflight_ping(
@@ -4432,6 +4477,8 @@ def _cmd_start(
                 print(_kv_line("Warning", _format_start_missing_key_warning(cfg, env)))
         if hk_row := _format_start_hotkey_row(cfg, hotkey_ready=False, warming_up=True):
             print(_kv_line(hk_row[0], hk_row[1]))
+    if agy_tip := _format_agy_opt_in_tip(pipe_info, cfg=cfg, env=env):
+        print(_kv_line("Tip", agy_tip))
     return 0
 
 
