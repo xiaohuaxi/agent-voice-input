@@ -2938,17 +2938,24 @@ def _doctor_check_linux_host(st: _DoctorState) -> None:
             "bind tmux Alt+V for CLI repo context & direct pane paste)"
         )
     elif sess_kind == "x11":
-        has_x11_auto_tools = bool(tools.get("xprop") and tools.get("xclip") and tools.get("xdotool"))
+        has_xclip = bool(tools.get("xclip"))
+        has_x11_auto_tools = bool(tools.get("xprop") and has_xclip and tools.get("xdotool"))
         if x11_auth_status == "auth_failed":
             st.mark_failed("host")
             auth_note = f": {x11_auth_err}" if x11_auth_err else ""
             st.emit(f"[platform]  FAIL Ubuntu/Linux ({desktop} / x11; X11 display authorization failed{auth_note})")
             st.emit_fix("check DISPLAY and XAUTHORITY, or run in your current local graphical terminal")
+        elif not has_xclip:
+            st.mark_failed("host")
+            st.emit(
+                f"[platform]  FAIL Ubuntu/Linux ({desktop} / x11; xclip not found — "
+                "clipboard delivery unavailable)"
+            )
         elif x11_auth_status == "ok":
             if has_x11_auto_tools:
                 x11_cap = "window routing + auto-paste & clipboard restore ready"
             else:
-                x11_cap = "clipboard-only (install x11-utils, xclip & xdotool for window routing & auto-paste)"
+                x11_cap = "clipboard-only (install x11-utils & xdotool for window routing & auto-paste)"
             st.emit(f"[platform]  OK Ubuntu/Linux ({desktop} / x11; {x11_cap})")
         else:
             auth_note = f": {x11_auth_err}" if x11_auth_err else ""
@@ -2957,7 +2964,7 @@ def _doctor_check_linux_host(st: _DoctorState) -> None:
             else:
                 x11_cap = (
                     f"clipboard-only, display authorization unverified{auth_note} "
-                    "(install x11-utils, xclip & xdotool for window routing & auto-paste)"
+                    "(install x11-utils & xdotool for window routing & auto-paste)"
                 )
             st.emit(f"[platform]  WARN Ubuntu/Linux ({desktop} / x11; {x11_cap})")
     elif sess_kind in ("ssh", "headless"):

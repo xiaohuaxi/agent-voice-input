@@ -896,6 +896,58 @@ class TestLinuxCliSubcommands(unittest.TestCase):
             self.assertNotIn("auto-paste & clipboard restore ready", noxprop_lines)
             self.assertNotIn("auto-paste & window routing ready", noxprop_lines)
 
+            # Missing ONLY xclip (xprop & xdotool present, display auth ok) ->
+            # delivery_mode MUST be x11_clipboard_missing (never x11_clipboard_only),
+            # doctor --json and plain text both fail with rc=1 and consistent [platform]/[clipboard] FAIL lines.
+            buf_noxclip_json = io.StringIO()
+            buf_noxclip_txt = io.StringIO()
+            with (
+                mock.patch.object(cli_mod.sys, "platform", "linux"),
+                mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=False),
+                mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
+                mock.patch(
+                    "agent_voice_input.platform_linux.shutil.which",
+                    side_effect=lambda n, **_kw: None if n == "xclip" else f"/usr/bin/{n}",
+                ),
+                mock.patch("agent_voice_input.platform_linux.resolve_tmux_bin", return_value=""),
+                mock.patch("agent_voice_input._tmux.resolve_tmux_bin", return_value=""),
+                mock.patch(
+                    "agent_voice_input.platform_linux._probe_pulse_with_pactl",
+                    return_value=(True, "mic0", [platform_linux.PulseSourceInfo(name="mic0", is_monitor=False)], ""),
+                ),
+                mock.patch(
+                    "agent_voice_input.platform_linux.get_gnome_hotkey_status",
+                    return_value={"ok": True, "configured": True, "conflicts": []},
+                ),
+                mock.patch(
+                    "agent_voice_input.platform_linux.subprocess.run",
+                    side_effect=lambda cmd, **kw: subprocess.CompletedProcess(
+                        cmd,
+                        0,
+                        stdout=("('gs','G','46','1.2')\n" if kw.get("text") else b"_NET_ACTIVE_WINDOW(WINDOW): window id # 0x1\n"),
+                        stderr=("" if kw.get("text") else b""),
+                    ),
+                ),
+                mock.patch("agent_voice_input.control_ipc.probe_daemon_status", return_value={"ok": False, "state": "stopped"}),
+            ):
+                with mock.patch("sys.stdout", buf_noxclip_json):
+                    rc_noxclip_json = cli_mod._cmd_doctor(Config(), x11_env, as_json=True)
+                with mock.patch("sys.stdout", buf_noxclip_txt):
+                    rc_noxclip_txt = cli_mod._cmd_doctor(Config(), x11_env, as_json=False)
+            self.assertEqual(rc_noxclip_json, 1)
+            self.assertEqual(rc_noxclip_txt, 1)
+            doc_noxclip = json.loads(buf_noxclip_json.getvalue())
+            self.assertFalse(doc_noxclip["ok"])
+            self.assertEqual(doc_noxclip["linux"]["x11_auth_status"], "ok")
+            self.assertEqual(doc_noxclip["linux"]["delivery_mode"], "x11_clipboard_missing")
+            noxclip_json_lines = "\n".join(doc_noxclip["lines"])
+            noxclip_txt = buf_noxclip_txt.getvalue()
+            for rendered in (noxclip_json_lines, noxclip_txt):
+                self.assertIn("[platform]  FAIL Ubuntu/Linux (gnome / x11; xclip not found", rendered)
+                self.assertIn("[clipboard] FAIL xclip not found (required for X11 clipboard delivery)", rendered)
+                self.assertNotIn("clipboard-only", rendered)
+                self.assertNotIn("auto-paste & clipboard restore ready", rendered)
+
             # 2. doctor on X11 auth_failed (even with all tools installed) -> rc=1, FAIL, never says ready
             probe_auth_fail = _make_linux_probe(
                 session_kind="x11",

@@ -2745,9 +2745,12 @@ def probe_linux_host(
         else:
             info["x11_auth_status"] = "unverifiable"
             info["x11_auth_error"] = "deadline_exceeded"
-        has_x11_auto_tools = bool(tools["xprop"] and tools["xclip"] and tools["xdotool"])
+        has_xclip = bool(tools["xclip"])
+        has_x11_auto_tools = bool(tools["xprop"] and has_xclip and tools["xdotool"])
         if info["x11_auth_status"] == "auth_failed":
             info["delivery_mode"] = "x11_auth_failed"
+        elif not has_xclip:
+            info["delivery_mode"] = "x11_clipboard_missing"
         elif not has_x11_auto_tools:
             info["delivery_mode"] = "x11_clipboard_only"
         elif info["x11_auth_status"] == "ok":
