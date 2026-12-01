@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.20.0] - 2026-12-02
+
 ### Added
 - **Cold-start prior context, compaction rescue, positive-evidence routing & dual-stage workspace vocabulary**:
   - Upgraded Layer 2 `<prior_session_reference>` budget to `min(40_000, max_chars // 2)` with exact final-rendered character accounting (including reserved-tag escaping on both prior and current chunks), safe boundary-turn tail slicing, small-window Layer 1 hotword preservation, 1K-bucket richness-first Top-5 prior selection, and bounded batched read-only `agy` CLI `conversation_summaries.db` discovery with subagent filtering and transient-lock fail-safe retries.
@@ -341,7 +343,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 - **Initial WSL2 release**: Two-stage context-aware voice input daemon and CLI for coding agents (**Codex**, **Claude Code**, **AGY**) on Windows + WSL2, featuring native `win_shim.ps1` WASAPI capture, global hotkey & HUD bridge, active terminal session discovery, `ffmpeg` loudness normalization with local silence gating, and safe paste without auto-pressing `Enter`.
 
-[Unreleased]: https://github.com/xiaohuaxi/agent-voice-input/compare/v0.17.0...HEAD
+[Unreleased]: https://github.com/xiaohuaxi/agent-voice-input/compare/v0.20.0...HEAD
+[0.20.0]: https://github.com/xiaohuaxi/agent-voice-input/compare/v0.19.1...v0.20.0
+[0.19.1]: https://github.com/xiaohuaxi/agent-voice-input/compare/v0.19.0...v0.19.1
+[0.19.0]: https://github.com/xiaohuaxi/agent-voice-input/compare/v0.18.3...v0.19.0
+[0.18.3]: https://github.com/xiaohuaxi/agent-voice-input/compare/v0.18.1...v0.18.3
+[0.18.1]: https://github.com/xiaohuaxi/agent-voice-input/compare/v0.18.0...v0.18.1
+[0.18.0]: https://github.com/xiaohuaxi/agent-voice-input/compare/v0.17.0...v0.18.0
 [0.17.0]: https://github.com/xiaohuaxi/agent-voice-input/compare/v0.16.0...v0.17.0
 [0.16.0]: https://github.com/xiaohuaxi/agent-voice-input/compare/v0.15.0...v0.16.0
 [0.15.0]: https://github.com/xiaohuaxi/agent-voice-input/compare/v0.14.0...v0.15.0
