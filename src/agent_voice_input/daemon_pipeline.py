@@ -19,6 +19,7 @@ from .app_scope import (
     is_claude_desktop_window,
     is_codex_desktop_window,
     is_remote_ide_window,
+    is_terminal_window,
     normalize_app_token,
 )
 from .asr_providers import (
@@ -73,8 +74,6 @@ from .platform_common import (
     NoMicrophoneError,
     PasteOutcome,
 )
-from .platform_macos import is_macos_terminal_window
-from .platform_wsl import is_windows_terminal_process
 from .refiner import (
     BaseRefiner,
     RefinerResult,
@@ -688,15 +687,33 @@ def _classify_window_for_platform(win: ForegroundWindow, platform: Any) -> str:
     if not (win.process or win.bundle_id):
         return "general_gui"
     checker = getattr(platform, "is_allowed_terminal", None)
-    is_term = (
-        (lambda w: bool(checker(w)))
-        if checker is not None
-        else (
-            lambda w: is_windows_terminal_process(w.process)
-            or is_macos_terminal_window(w.process, w.bundle_id)
+    is_term = (lambda w: bool(checker(w))) if checker is not None else is_terminal_window
+    return classify_window_category(win, is_terminal=is_term)
+
+
+def _is_wayland_unverified_window(
+    win: ForegroundWindow,
+    *,
+    platform: Any,
+    window_title_override: str | None,
+) -> bool:
+    """Return True on native Linux Wayland when no foreground window or explicit tmux evidence exists."""
+    sess = getattr(platform, "session", None)
+    if getattr(sess, "kind", "") != "wayland":
+        return False
+    has_evidence = (
+        window_title_override is not None
+        or bool(
+            win.tmux_pane
+            or win.process
+            or win.bundle_id
+            or win.tty
+            or win.cwd
+            or win.surface_id
+            or parse_window_title_hint(win.title) is not None
         )
     )
-    return classify_window_category(win, is_terminal=is_term)
+    return not has_evidence
 
 
 def _resolve_pipeline_window_routing(
@@ -709,6 +726,13 @@ def _resolve_pipeline_window_routing(
     explicit_mode: str,
 ) -> tuple[bool, str]:
     """Return ``(should_sync_session, refiner_mode)`` for ``run_pipeline_once``."""
+    # Wayland fail-closed guard: never probe background tmux/sessions/workspace hotwords when
+    # running on native Linux Wayland without foreground identity or explicit tmux evidence
+    # (including explicit mode="agent" and retry invocations).
+    if _is_wayland_unverified_window(
+        win, platform=platform, window_title_override=window_title_override
+    ):
+        return False, "general"
     m = (explicit_mode or "auto").strip().lower()
     if m == "general":
         return False, "general"

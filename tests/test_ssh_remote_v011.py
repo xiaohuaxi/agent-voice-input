@@ -1427,11 +1427,11 @@ sys.exit(p.returncode)
             finally:
                 daemon.close()
 
-        # 5. Native non-WSL2 Linux desktop clear error boundary on `create_platform()`
+        # 5. Native non-WSL2 headless Linux clear error boundary on `create_platform()`
         with mock.patch("agent_voice_input.daemon.sys.platform", "linux"), mock.patch(
             "agent_voice_input.daemon.is_wsl", return_value=False
         ):
-            with self.assertRaisesRegex(RuntimeError, "Linux desktop host is not yet supported"):
+            with self.assertRaisesRegex(RuntimeError, "No Linux graphical desktop session detected"):
                 create_platform(Config(), env={})
 
     def test_codex_cold_review_regressions(self) -> None:

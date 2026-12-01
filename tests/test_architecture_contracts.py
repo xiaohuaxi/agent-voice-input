@@ -159,7 +159,7 @@ class TestModuleImportDagAndProbeIsolation(unittest.TestCase):
     def test_intra_package_imports_form_strict_dag(self) -> None:
         trees = _parse_package_asts()
         known_modules = set(trees.keys())
-        self.assertEqual(len(known_modules), 28)
+        self.assertEqual(len(known_modules), 30)
         init_defined_symbols = {
             t.id
             for stmt in trees["__init__"].body
@@ -258,6 +258,8 @@ class TestModuleImportDagAndProbeIsolation(unittest.TestCase):
             "platform_common",
             "platform_wsl",
             "platform_macos",
+            "platform_linux",
+            "linux_hotkeys",
             "session_ctx",
             "workspace_ctx",
         ):
@@ -267,11 +269,17 @@ class TestModuleImportDagAndProbeIsolation(unittest.TestCase):
                     edges[mod_name],
                     f"{mod_name}.py must not import asr_providers; use http_transport or llm_common",
                 )
-        for mod_name in ("platform_macos", "refiner", "platform_common"):
+        for mod_name in ("platform_macos", "platform_linux", "linux_hotkeys", "refiner", "platform_common"):
             self.assertNotIn(
                 "platform_wsl",
                 edges[mod_name],
                 f"{mod_name}.py must not import platform_wsl; use platform_common",
+            )
+        for mod_name in ("platform_linux", "linux_hotkeys"):
+            self.assertNotIn(
+                "platform_macos",
+                edges[mod_name],
+                f"{mod_name}.py must not import platform_macos; use platform_common or _tmux",
             )
 
     def test_session_ctx_and_remote_probe_have_zero_duplicate_top_level_definitions(self) -> None:
@@ -393,7 +401,7 @@ class TestModuleImportDagAndProbeIsolation(unittest.TestCase):
             "rc = main(['session-hook', '--cli', 'claude', '--quiet']); "
             "assert rc == 0; "
             "heavy = [m for m in ('asr_providers', 'refiner', 'daemon', 'control_ipc', 'daemon_pipeline', 'http_transport', "
-            "'platform_common', 'platform_wsl', 'platform_macos', 'audio_proc', 'hud', 'prompts') "
+            "'platform_common', 'platform_wsl', 'platform_macos', 'platform_linux', 'linux_hotkeys', 'audio_proc', 'hud', 'prompts') "
             "if f'agent_voice_input.{m}' in sys.modules]; "
             "assert not heavy, f'session-hook loaded heavy modules: {heavy}'"
         )

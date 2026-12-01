@@ -16,6 +16,7 @@ from typing import Any, Callable, Iterator, Mapping, Sequence
 from .app_scope import (
     classify_window_category,
     is_remote_client_window,
+    is_terminal_window,
     match_app_patterns,
 )
 from .asr_providers import (
@@ -129,8 +130,9 @@ from .platform_common import (
     NoMicrophoneError,
     PasteOutcome,
 )
-from .platform_macos import MacOSPlatform, is_macos_terminal_window
-from .platform_wsl import WslPlatform, is_windows_terminal_process, is_wsl
+from .platform_linux import LinuxPlatform, validate_linux_desktop_session
+from .platform_macos import MacOSPlatform
+from .platform_wsl import WslPlatform, is_wsl
 from .refiner import BaseRefiner, RefinerResult, create_refiner
 from .session_ctx import SessionSnapshot, SessionTracker, prune_stale_session_registry
 
@@ -156,14 +158,19 @@ def _validate_unix_socket_path_length(
         )
 
 
-def create_platform(cfg: Config, *, env: Mapping[str, str] | None = None) -> WslPlatform | MacOSPlatform:
+def create_platform(
+    cfg: Config, *, env: Mapping[str, str] | None = None
+) -> WslPlatform | MacOSPlatform | LinuxPlatform:
     if sys.platform == "darwin":
         return MacOSPlatform(cfg, env=env)
-    if sys.platform == "linux" and not is_wsl(env):
-        raise RuntimeError(
-            "Linux desktop host is not yet supported (use macOS or Windows+WSL2 as local voice host)"
-        )
-    return WslPlatform(cfg, env=env)
+    if sys.platform == "linux":
+        if is_wsl(env):
+            return WslPlatform(cfg, env=env)
+        sess = validate_linux_desktop_session(env)
+        return LinuxPlatform(cfg, env=env, session=sess)
+    raise RuntimeError(
+        f"Unsupported platform {sys.platform!r} (supported local voice hosts: macOS, Windows+WSL2, native Linux desktop)"
+    )
 
 
 @dataclass(slots=True)
@@ -936,9 +943,11 @@ class VoiceInputDaemon:
     def _is_terminal_window(self, win: ForegroundWindow) -> bool:
         if (checker := getattr(self.platform, "is_allowed_terminal", None)) is not None:
             return bool(checker(win))
-        return is_windows_terminal_process(win.process) or is_macos_terminal_window(
-            win.process, win.bundle_id
-        )
+        return is_terminal_window(win)
+
+    def _is_wayland_platform(self) -> bool:
+        sess = getattr(self.platform, "session", None)
+        return getattr(sess, "kind", "") == "wayland"
 
     def _should_yield_hotkey(self, win: ForegroundWindow) -> str | None:
         hk = self.cfg.hotkey
@@ -1012,9 +1021,47 @@ class VoiceInputDaemon:
             return None
         return "non_terminal" if scope == "terminals" else "out_of_scope"
 
-    def handle_trigger(self, action: str, window: ForegroundWindow | None = None, *, no_paste: bool = False, silent_hud: bool = False, loopback: bool = False, from_hotkey: bool = False, expected_seq_id: int | None = None, shim_instance_id: int = 0) -> dict[str, Any]:
+    def handle_trigger(
+        self,
+        action: str,
+        window: ForegroundWindow | None = None,
+        *,
+        no_paste: bool = False,
+        silent_hud: bool = False,
+        loopback: bool = False,
+        from_hotkey: bool = False,
+        desktop_hotkey: bool = False,
+        expected_seq_id: int | None = None,
+        shim_instance_id: int = 0,
+    ) -> dict[str, Any]:
         arrival_ts = self.clock_fn()
+        eff_from_hotkey = bool(from_hotkey or desktop_hotkey)
+        eff_debounce_ms = (
+            max(self.cfg.hotkey.debounce_ms, 350)
+            if desktop_hotkey
+            else self.cfg.hotkey.debounce_ms
+        )
         with self._trigger_lock:
+            if (
+                desktop_hotkey
+                and window is None
+                and action in ("toggle", "ptt_start")
+                and not no_paste
+                and not self._is_wayland_platform()
+            ):
+                with self._lock:
+                    should_probe_fg = (
+                        not self._stop_evt.is_set()
+                        and not self._recording_active
+                        and expected_seq_id is None
+                        and (arrival_ts - self._last_trigger_ts) * 1000.0 >= eff_debounce_ms
+                    )
+                if should_probe_fg:
+                    try:
+                        window = self.platform.get_foreground_window()
+                    except Exception:
+                        window = None
+
             queue_full_toast = False
             with self._lock:
                 if self._stop_evt.is_set():
@@ -1022,7 +1069,7 @@ class VoiceInputDaemon:
                 if expected_seq_id is not None and (not self._recording_active or self._recording_seq_id != expected_seq_id):
                     return {"ok": False, "ignored": "stale_seq", "state": self.state, "seq_id": self.seq_id}
                 eff_no_paste, eff_silent = bool(no_paste), bool(silent_hud)
-                if expected_seq_id is None and action in ("toggle", "ptt_start") and (arrival_ts - self._last_trigger_ts) * 1000.0 < self.cfg.hotkey.debounce_ms:
+                if expected_seq_id is None and action in ("toggle", "ptt_start") and (arrival_ts - self._last_trigger_ts) * 1000.0 < eff_debounce_ms:
                     return {"ok": False, "ignored": "debounced", "state": self.state, "seq_id": self.seq_id}
                 if (
                     action == "toggle"
@@ -1046,26 +1093,39 @@ class VoiceInputDaemon:
                 ):
                     self._auto_stop_absorbed = True
                     return {"ok": True, "ignored": "already_stopped", "state": self.state, "seq_id": self.seq_id}
+                now = self.clock_fn()
+                wayland_scope_blocked = False
                 if (
                     action in ("toggle", "ptt_start")
                     and not self._recording_active
                     and not eff_no_paste
-                    and (from_hotkey or window is not None)
+                    and (eff_from_hotkey or window is not None)
                 ):
                     cand_win = window if window is not None else ForegroundWindow()
-                    if (blocked := self._start_gate_reason(cand_win)) is not None:
+                    scope_val = (self.cfg.hotkey.scope or "all").strip().lower()
+                    if (
+                        desktop_hotkey
+                        and self._is_wayland_platform()
+                        and scope_val != "all"
+                        and not (cand_win.tmux_pane and cand_win.tmux_socket)
+                    ):
+                        wayland_scope_blocked = True
+                    elif (blocked := self._start_gate_reason(cand_win)) is not None:
                         return {
                             "ok": False,
                             "ignored": blocked,
                             "state": self.state,
                             "seq_id": self.seq_id,
                         }
-                now = self.clock_fn()
                 resume_state = "idle"
                 stop_hud_stage = "recognizing"
                 cancelled_rec_seq = -1
                 started_silent = False
-                if action == "ptt_cancel":
+                if wayland_scope_blocked:
+                    cur_state, cur_seq = self.state, self.seq_id
+                    self._last_trigger_ts = now
+                    mode = "wayland_scope_unsupported"
+                elif action == "ptt_cancel":
                     if not self._recording_active:
                         return {"ok": True, "state": self.state, "seq_id": self.seq_id}
                     started_silent = self._cur_silent_hud
@@ -1079,7 +1139,7 @@ class VoiceInputDaemon:
                     resume_state = self._recompute_state_locked()
                     mode = "cancel"
                 elif action in ("toggle", "ptt_start") and not self._recording_active:
-                    if from_hotkey and not self._asr_key_ready:
+                    if eff_from_hotkey and not self._asr_key_ready:
                         cur_state, cur_seq = self.state, self.seq_id
                         self._last_trigger_ts = now
                         mode = "preflight_missing_key"
@@ -1105,7 +1165,7 @@ class VoiceInputDaemon:
                         self._recording_trigger_action = action
                         self._recording_shim_id = (
                             int(shim_instance_id or 0)
-                            if (from_hotkey and action == "ptt_start")
+                            if (eff_from_hotkey and action == "ptt_start")
                             else 0
                         )
                         self._last_trigger_ts = now
@@ -1127,6 +1187,25 @@ class VoiceInputDaemon:
                     mode = "stop"
                 else:
                     return {"ok": True, "state": self.state, "seq_id": self.seq_id}
+
+            if mode == "wayland_scope_unsupported":
+                if not eff_silent:
+                    lang_wl = _resolve_effective_ui_language(
+                        self.cfg, env=self.env, platform=self.platform
+                    )
+                    wl_msg = (
+                        '✕ Wayland 全局快捷键无法校验应用范围，请设 scope="all" 或用 tmux 快捷键'
+                        if lang_wl == "zh"
+                        else '✕ Wayland hotkey cannot check app scope; set scope="all" or use tmux hotkey'
+                    )
+                    self._hud("error", text=wl_msg, duration_ms=3600, clear_main=False)
+                    self.platform.beep("error")
+                return {
+                    "ok": False,
+                    "ignored": "wayland_scope_unsupported",
+                    "state": cur_state,
+                    "seq_id": cur_seq,
+                }
 
             if mode == "preflight_missing_key":
                 drifted = self._has_config_drifted()
@@ -1340,6 +1419,19 @@ class VoiceInputDaemon:
         yield_window: ForegroundWindow | None = None,
         from_hold_cancel: bool = False,
     ) -> dict[str, Any]:
+        # Interrupt any blocking first-frame recorder startup BEFORE acquiring _trigger_lock
+        # so cancel responds in <100ms even during a 2.5s/4.0s PulseAudio/Bluetooth startup wait.
+        should_abort_startup = not only_inflight
+        if should_abort_startup and seq_id is not None:
+            with self._lock:
+                should_abort_startup = self._recording_active and self._recording_seq_id == seq_id
+        if should_abort_startup:
+            abort_fn = getattr(self.platform, "abort_recording_startup", None)
+            if callable(abort_fn):
+                try:
+                    abort_fn()
+                except Exception:
+                    pass
         with self._trigger_lock:
             cancel_rec_mode = False
             cancelled_rec_seq = -1
@@ -1965,6 +2057,8 @@ class VoiceInputDaemon:
                         "automation_denied",
                         "hotkey_held",
                         "key_held",
+                        "manual_paste",
+                        "focus_unknown",
                         "send_input_failed",
                     )
                 ):
@@ -2244,8 +2338,27 @@ class VoiceInputDaemon:
                 config_path=self.config_path,
             )
         if cmd in ("toggle", "rec_start", "rec_stop"):
-            win = _window_from_mapping(req) if _has_window_fields(req) else None
-            return self.handle_trigger({"toggle": "toggle", "rec_start": "ptt_start", "rec_stop": "ptt_stop"}[cmd], win, no_paste=bool(req.get("no_paste")), silent_hud=bool(req.get("silent_hud")), loopback=bool(req.get("loopback")))
+            desktop_hotkey = bool(req.get("desktop_hotkey", False))
+            tmux_socket = str(req.get("tmux_socket") or "").strip()
+            tmux_pane = str(req.get("tmux_pane") or "").strip()
+            tmux_client_tty = str(req.get("tmux_client_tty") or "").strip()
+            if tmux_pane and callable(resolve_tmux := getattr(self.platform, "resolve_tmux_trigger", None)):
+                win: ForegroundWindow | None = resolve_tmux(
+                    tmux_socket=tmux_socket,
+                    tmux_pane=tmux_pane,
+                    tmux_client_tty=tmux_client_tty,
+                )
+            else:
+                win = _window_from_mapping(req) if _has_window_fields(req) else None
+            return self.handle_trigger(
+                {"toggle": "toggle", "rec_start": "ptt_start", "rec_stop": "ptt_stop"}[cmd],
+                win,
+                no_paste=bool(req.get("no_paste")),
+                silent_hud=bool(req.get("silent_hud")),
+                loopback=bool(req.get("loopback")),
+                from_hotkey=desktop_hotkey,
+                desktop_hotkey=desktop_hotkey,
+            )
         if cmd == "cancel":
             try:
                 seq_val = _parse_optional_seq_id(req.get("seq_id"))

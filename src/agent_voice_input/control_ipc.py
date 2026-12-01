@@ -54,6 +54,7 @@ _WINDOW_REQ_KEYS: tuple[str, ...] = (
     "pid",
     "tmux_socket",
     "tmux_pane",
+    "tmux_client_tty",
     "document",
     "page_url",
 )
@@ -393,7 +394,7 @@ def _window_from_mapping(m: Mapping[str, Any]) -> ForegroundWindow:
         title=str(m.get("title") or ""),
         bundle_id=str(m.get("bundle_id") or ""),
         surface_id=str(m.get("surface_id") or ""),
-        tty=str(m.get("tty") or ""),
+        tty=str(m.get("tty") or m.get("tmux_client_tty") or ""),
         cwd=str(m.get("cwd") or ""),
         pid=int(m.get("pid") or 0),
         ax_trusted=raw_ax if isinstance(raw_ax, bool) else None,

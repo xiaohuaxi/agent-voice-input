@@ -1,0 +1,2463 @@
+"""Native Linux desktop platform adapter (Ubuntu 22.04/24.04 GNOME Wayland & X11).
+
+Tier 3 platform implementation: pure Python 3.10+ stdlib only (no third-party packages).
+Handles PulseAudio/PipeWire-Pulse capture via FfmpegWavRecorder, Wayland fail-closed /
+X11 xprop+/proc / explicit tmux foreground resolution, monotonic-deadline safe delivery
+(tmux paste-buffer, X11 xclip+xdotool with bounded backup/restore, Wayland wl-copy),
+gdbus dual-slot HUD notifications, pacat/pw-cat PCM beep, and read-only host diagnostics.
+"""
+from __future__ import annotations
+
+import array
+import ctypes
+from dataclasses import replace
+import math
+import os
+from pathlib import Path
+import re
+import shutil
+import signal
+import stat
+import subprocess
+import threading
+import time
+from typing import Any, Callable, Mapping, Sequence
+
+from ._tmux import (
+    TMUX_PROBE_SOCKET_TIMEOUT_SEC,
+    TMUX_PROBE_TOTAL_TIMEOUT_SEC,
+    TmuxClientInfo,
+    TmuxPaneInfo,
+    TmuxServerSnapshot,
+    _is_live_owned_socket,
+    _same_tmux_server,
+    deliver_via_tmux_buffer,
+    preferred_tmux_socket_arg,
+    probe_tmux_snapshot,
+    resolve_tmux_bin,
+)
+from .app_scope import (
+    LINUX_TERMINALS,
+    LINUX_TERMINAL_CLASS_IDS,
+    is_linux_no_ctrl_shift_v_terminal,
+    is_linux_terminal_window,
+)
+from .audio_proc import resolve_ffmpeg_bin
+from .config import Config, is_hermetic_env, redact_secrets
+from .http_transport import sleep_cooperative
+from .hud import (
+    default_hud_duration_ms,
+    format_hud_text,
+    hud_layer_for_state,
+    resolve_ui_language,
+)
+from .linux_env import (
+    LinuxSession,
+    PulseSourceInfo,
+    detect_linux_session,
+    escape_gvariant_string,
+    filter_non_monitor_sources,
+    format_gvariant_hints_dict,
+    is_bluetooth_source,
+    is_monitor_source_name,
+    is_x11_modifier_held,
+    parse_gdbus_notify_id,
+    parse_pactl_default_source,
+    parse_pactl_short_sources,
+    parse_pactl_sources,
+    parse_xprop_active_window,
+    parse_xprop_window_props,
+    select_pulse_input_source,
+)
+from .linux_hotkeys import (
+    get_gnome_hotkey_status,
+    remove_gnome_hotkeys,
+    setup_gnome_hotkeys,
+)
+from .platform_common import (
+    FfmpegWavRecorder,
+    ForegroundWindow,
+    MicrophoneUnavailableError,
+    NoMicrophoneError,
+    PasteOutcome,
+    classify_ffmpeg_startup_error,
+    invoke_recorder_lost_callback,
+    make_once_commit_guard,
+)
+
+LINUX_FG_PROBE_BUDGET_SEC: float = 1.0
+LINUX_DELIVER_BUDGET_SEC: float = 5.0
+LINUX_PROBE_HOST_BUDGET_SEC: float = 2.5
+LINUX_FFMPEG_STARTUP_TIMEOUT_SEC: float = 2.5
+LINUX_BT_FFMPEG_STARTUP_TIMEOUT_SEC: float = 4.0
+LINUX_FFMPEG_STALL_TIMEOUT_SEC: float = 1.8
+LINUX_SOURCE_CACHE_TTL_SEC: float = 30.0
+LINUX_EXPLICIT_TMUX_PROBE_CAP_SEC: float = 0.3
+
+X11_CLIPBOARD_MAX_PNG_BYTES: int = 16 * 1024 * 1024
+X11_CLIPBOARD_MAX_TEXT_BYTES: int = 1 * 1024 * 1024
+X11_PASTE_SETTLE_SEC: float = 0.15
+X11_RESTORE_MIN_REMAINING_SEC: float = 0.5
+
+HUD_GDBUS_TIMEOUT_SEC: float = 0.8
+HUD_CLOSE_TIMEOUT_SEC: float = 0.5
+HUD_MIN_INTERVAL_SEC: float = 0.25
+HUD_BACKOFF_INITIAL_SEC: float = 5.0
+HUD_BACKOFF_MAX_SEC: float = 60.0
+
+BEEP_TIMEOUT_SEC: float = 0.5
+BEEP_DURATION_MS: int = 80
+BEEP_SAMPLE_RATE: int = 16000
+_BEEP_FREQS_HZ: dict[str, float] = {
+    "start": 880.0,
+    "stop": 660.0,
+    "focus": 520.0,
+    "error": 330.0,
+}
+
+_TMUX_PANE_RE = re.compile(r"^%\d+$")
+_LINUX_TTY_PTS_MAJORS = range(136, 144)
+
+
+def _step_timeout(
+    cap_sec: float,
+    deadline: float | None,
+    *,
+    reserve_sec: float = 0.0,
+    min_sec: float = 0.02,
+) -> float | None:
+    if deadline is None:
+        return max(min_sec, float(cap_sec))
+    rem = deadline - time.monotonic() - max(0.0, float(reserve_sec))
+    if rem < min_sec:
+        return None
+    return min(float(cap_sec), rem)
+
+
+def _norm_tty(raw: str) -> str:
+    s = (raw or "").strip()
+    if not s:
+        return ""
+    if s.startswith("/dev/"):
+        return s
+    if s.startswith(("pts/", "tty")):
+        return f"/dev/{s}"
+    return s
+
+
+def _tty_eq(a: str, b: str) -> bool:
+    na, nb = _norm_tty(a), _norm_tty(b)
+    return bool(na and nb and na == nb)
+
+
+def _is_pulse_connection_error(stderr: str) -> bool:
+    low = (stderr or "").lower()
+    return any(
+        tok in low
+        for tok in (
+            "connection failure",
+            "connection refused",
+            "pa_context_connect",
+            "no pulseaudio daemon running",
+            "connection terminated",
+            "failed to connect",
+            "server not running",
+            "no such file or directory",
+        )
+    )
+
+
+def _is_pulse_permission_error(stderr: str) -> bool:
+    low = (stderr or "").lower()
+    return any(
+        tok in low
+        for tok in ("access denied", "permission denied", "operation not permitted")
+    )
+
+
+def validate_linux_desktop_session(
+    env: Mapping[str, str] | None = None,
+    *,
+    path_exists: Callable[[str], bool] = os.path.exists,
+) -> LinuxSession:
+    """Validate that the native Linux environment is a supported local graphical desktop session."""
+    sess = detect_linux_session(env, path_exists=path_exists)
+    if sess.kind in ("wayland", "x11"):
+        return sess
+    if sess.kind == "ssh":
+        raise RuntimeError(
+            "Cannot start Linux desktop daemon inside an SSH session (SSH_CONNECTION/SSH_TTY set). "
+            "Run 'agent-voice-input start' in a local Ubuntu/Linux graphical terminal, "
+            "or use [remote] from your local host (for offline files use 'once --file <wav> --dry-run')."
+        )
+    if sess.kind == "headless":
+        raise RuntimeError(
+            "No Linux graphical desktop session detected (WAYLAND_DISPLAY and DISPLAY are unset). "
+            "Run 'agent-voice-input start' in a local graphical terminal, or use 'once --file <wav> --dry-run'."
+        )
+    raise RuntimeError(
+        f"Inconsistent Linux desktop session ({sess.reason}; "
+        f"WAYLAND_DISPLAY={sess.wayland_display!r}, DISPLAY={sess.x11_display!r}). "
+        "Refusing to fall back to X11 auto-paste; run 'agent-voice-input start' in a local graphical terminal."
+    )
+
+
+def _build_linux_pulse_env(env: Mapping[str, str]) -> dict[str, str]:
+    """Prepare child env for PulseAudio/PipeWire tools without ever touching WSLg paths."""
+    out = dict(env)
+    if not (out.get("XDG_RUNTIME_DIR") or "").strip():
+        uid = os.getuid()
+        cand = f"/run/user/{uid}"
+        try:
+            st = os.lstat(cand)
+            if (
+                stat.S_ISDIR(st.st_mode)
+                and not stat.S_ISLNK(st.st_mode)
+                and st.st_uid == uid
+                and (st.st_mode & 0o777) == 0o700
+            ):
+                out["XDG_RUNTIME_DIR"] = cand
+        except OSError:
+            pass
+    return out
+
+
+def _generate_sine_pcm16(
+    freq_hz: float,
+    *,
+    duration_ms: int = BEEP_DURATION_MS,
+    sample_rate: int = BEEP_SAMPLE_RATE,
+    amplitude: float = 0.22,
+) -> bytes:
+    """Generate 16-bit signed LE mono PCM sine wave with short fade-in/out envelope."""
+    n_samples = max(1, int(sample_rate * max(1, duration_ms) / 1000.0))
+    fade = max(1, min(n_samples // 4, int(sample_rate * 0.005)))
+    samples = array.array("h")
+    two_pi_f = 2.0 * math.pi * float(freq_hz) / float(sample_rate)
+    scale = 32767.0 * max(0.0, min(1.0, float(amplitude)))
+    for i in range(n_samples):
+        env_gain = 1.0
+        if i < fade:
+            env_gain = i / float(fade)
+        elif i >= n_samples - fade:
+            env_gain = max(0.0, (n_samples - 1 - i) / float(fade))
+        val = int(round(math.sin(two_pi_f * i) * scale * env_gain))
+        samples.append(max(-32768, min(32767, val)))
+    return samples.tobytes()
+
+
+def _write_clipboard_fork_safe(
+    cmd: Sequence[str],
+    payload: bytes,
+    *,
+    env: Mapping[str, str],
+    timeout_sec: float,
+) -> bool:
+    """Write ``payload`` to ``wl-copy`` / ``xclip -i`` without hanging on inherited stdio fds.
+
+    ``wl-copy`` and ``xclip`` fork a resident child to serve clipboard selections. We redirect
+    stdout/stderr to DEVNULL, close_fds=True, start_new_session=True, close stdin after writing,
+    wait ONLY for the short-lived parent process, and NEVER kill the process group on success.
+    """
+    proc: subprocess.Popen[bytes] | None = None
+    try:
+        proc = subprocess.Popen(
+            list(cmd),
+            stdin=subprocess.PIPE,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            close_fds=True,
+            start_new_session=True,
+            env=dict(env),
+        )
+    except OSError:
+        return False
+
+    try:
+        assert proc.stdin is not None
+        try:
+            proc.stdin.write(payload)
+            proc.stdin.flush()
+        except BrokenPipeError:
+            pass
+        finally:
+            try:
+                proc.stdin.close()
+            except OSError:
+                pass
+        rc = proc.wait(timeout=max(0.05, float(timeout_sec)))
+        return rc == 0
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        except OSError:
+            try:
+                proc.kill()
+            except ProcessLookupError:
+                pass
+        try:
+            proc.wait(timeout=0.2)
+        except (OSError, subprocess.SubprocessError):
+            pass
+        return False
+    except OSError:
+        try:
+            if proc.poll() is None:
+                os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            pass
+        try:
+            proc.wait(timeout=0.2)
+        except (OSError, subprocess.SubprocessError):
+            pass
+        return False
+
+
+def _read_x11_clipboard_bytes(
+    xclip_bin: str,
+    target: str,
+    *,
+    env: Mapping[str, str],
+    timeout_sec: float,
+    max_bytes: int,
+) -> bytes | None:
+    try:
+        proc = subprocess.run(
+            [xclip_bin, "-selection", "clipboard", "-o", "-t", target],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            close_fds=True,
+            env=dict(env),
+            timeout=max(0.05, float(timeout_sec)),
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0 or proc.stdout is None:
+        return None
+    if len(proc.stdout) > max_bytes:
+        return None
+    return proc.stdout
+
+
+def _probe_pulse_with_pactl(
+    pactl_bin: str,
+    *,
+    env: Mapping[str, str],
+    deadline: float | None = None,
+) -> tuple[bool, str, tuple[PulseSourceInfo, ...], str]:
+    """Run ``LC_ALL=C pactl`` within ``deadline`` and return ``(ok, default_src, sources, error)``."""
+    pactl_env = {**_build_linux_pulse_env(env), "LC_ALL": "C", "LANG": "C"}
+
+    default_src = ""
+    t_def = _step_timeout(0.25, deadline)
+    if t_def is None:
+        return False, "", (), "pactl_timeout"
+    try:
+        p_def = subprocess.run(
+            [pactl_bin, "get-default-source"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            env=pactl_env,
+            timeout=t_def,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return False, "", (), str(exc)
+
+    err_def = (p_def.stderr or "").strip()
+    if p_def.returncode != 0 and (_is_pulse_connection_error(err_def) or _is_pulse_permission_error(err_def)):
+        return False, "", (), err_def
+    if p_def.returncode == 0:
+        default_src = parse_pactl_default_source(p_def.stdout or "")
+
+    if not default_src:
+        t_info = _step_timeout(0.25, deadline)
+        if t_info is not None:
+            try:
+                p_info = subprocess.run(
+                    [pactl_bin, "info"],
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    env=pactl_env,
+                    timeout=t_info,
+                    check=False,
+                )
+            except (OSError, subprocess.SubprocessError) as exc:
+                return False, "", (), str(exc)
+            err_info = (p_info.stderr or "").strip()
+            if p_info.returncode != 0 and (
+                _is_pulse_connection_error(err_info) or _is_pulse_permission_error(err_info)
+            ):
+                return False, "", (), err_info
+            if p_info.returncode == 0:
+                default_src = parse_pactl_default_source(p_info.stdout or "")
+
+    sources: tuple[PulseSourceInfo, ...] = ()
+    t_list = _step_timeout(0.4, deadline)
+    if t_list is None:
+        return False, default_src, (), "pactl_timeout"
+    try:
+        p_list = subprocess.run(
+            [pactl_bin, "list", "sources"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            env=pactl_env,
+            timeout=t_list,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return False, default_src, (), str(exc)
+
+    err_list = (p_list.stderr or "").strip()
+    if p_list.returncode != 0:
+        if _is_pulse_connection_error(err_list) or _is_pulse_permission_error(err_list):
+            return False, default_src, (), err_list
+        t_short = _step_timeout(0.25, deadline)
+        if t_short is not None:
+            try:
+                p_short = subprocess.run(
+                    [pactl_bin, "list", "short", "sources"],
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    env=pactl_env,
+                    timeout=t_short,
+                    check=False,
+                )
+            except (OSError, subprocess.SubprocessError) as exc:
+                return False, default_src, (), str(exc)
+            if p_short.returncode == 0:
+                sources = parse_pactl_short_sources(p_short.stdout or "")
+                return True, default_src, sources, ""
+            return False, default_src, (), (p_short.stderr or err_list or f"rc={p_short.returncode}").strip()
+        return False, default_src, (), err_list or f"rc={p_list.returncode}"
+
+    sources = parse_pactl_sources(p_list.stdout or "")
+    return True, default_src, sources, ""
+
+
+def _read_same_uid_proc_name(proc_root: Path, pid: int, *, uid: int | None = None) -> str:
+    """Read Linux process executable basename from ``/proc/<pid>/exe`` or ``cmdline[0]`` (NEVER ``comm``)."""
+    if pid <= 1:
+        return ""
+    eff_uid = os.getuid() if uid is None else uid
+    pdir = proc_root / str(pid)
+    try:
+        st = os.stat(pdir)
+        if st.st_uid != eff_uid:
+            return ""
+    except OSError:
+        return ""
+
+    try:
+        exe_target = os.readlink(pdir / "exe")
+        if exe_target.endswith(" (deleted)"):
+            exe_target = exe_target[: -len(" (deleted)")]
+        base = os.path.basename(exe_target.strip())
+        if base:
+            return base
+    except OSError:
+        pass
+
+    try:
+        raw_cmd = (pdir / "cmdline").read_bytes()
+        if raw_cmd:
+            argv0 = raw_cmd.split(b"\x00", 1)[0].decode("utf-8", errors="replace").strip()
+            base = os.path.basename(argv0)
+            if base:
+                return base
+    except OSError:
+        pass
+    return ""
+
+
+def _decode_linux_pts_from_tty_nr(tty_nr: int) -> str:
+    if tty_nr <= 0:
+        return ""
+    major = (tty_nr >> 8) & 0xFF
+    if major not in _LINUX_TTY_PTS_MAJORS:
+        return ""
+    minor = (tty_nr & 0xFF) | ((tty_nr >> 12) & 0xFFF00)
+    return f"/dev/pts/{minor}"
+
+
+def _collect_linux_proc_tty_tree(
+    proc_root: Path,
+    root_pid: int,
+    *,
+    uid: int | None = None,
+    deadline: float | None = None,
+) -> tuple[set[str], set[int]]:
+    """Collect descendant ``/dev/pts/*`` TTYs and PIDs under ``root_pid`` (same-UID only, bounded)."""
+    if root_pid <= 1 or not proc_root.is_dir():
+        return set(), set()
+    eff_uid = os.getuid() if uid is None else uid
+    children_by_ppid: dict[int, list[int]] = {}
+    tty_by_pid: dict[int, str] = {}
+
+    try:
+        with os.scandir(proc_root) as it:
+            for entry in it:
+                if deadline is not None and time.monotonic() >= deadline:
+                    break
+                if not entry.name.isdigit():
+                    continue
+                pid_val = int(entry.name)
+                try:
+                    st = os.stat(entry.path)
+                    if st.st_uid != eff_uid:
+                        continue
+                    stat_txt = Path(entry.path, "stat").read_text(encoding="utf-8", errors="replace")
+                except OSError:
+                    continue
+                rparen = stat_txt.rfind(")")
+                if rparen < 0:
+                    continue
+                fields = stat_txt[rparen + 1 :].split()
+                if len(fields) < 5:
+                    continue
+                try:
+                    ppid_val = int(fields[1])
+                    tty_nr = int(fields[4])
+                except ValueError:
+                    continue
+                children_by_ppid.setdefault(ppid_val, []).append(pid_val)
+                tty_path = _decode_linux_pts_from_tty_nr(tty_nr)
+                if not tty_path:
+                    try:
+                        fd0 = os.readlink(os.path.join(entry.path, "fd", "0"))
+                        if fd0.startswith("/dev/pts/"):
+                            tty_path = fd0
+                    except OSError:
+                        pass
+                if tty_path:
+                    tty_by_pid[pid_val] = tty_path
+    except OSError:
+        return set(), set()
+
+    desc_pids: set[int] = set()
+    desc_ttys: set[str] = set()
+    stack: list[int] = list(children_by_ppid.get(root_pid, ()))
+    while stack:
+        cur = stack.pop()
+        if cur in desc_pids:
+            continue
+        desc_pids.add(cur)
+        if t := tty_by_pid.get(cur):
+            desc_ttys.add(t)
+        stack.extend(children_by_ppid.get(cur, ()))
+    return desc_ttys, desc_pids
+
+
+def _normalize_x11_wm_class(wm_class: str, wm_class_instance: str) -> str:
+    cls_low = (wm_class or "").strip().lower()
+    inst_low = (wm_class_instance or "").strip().lower()
+    if cls_low and (cls_low in LINUX_TERMINALS or cls_low in LINUX_TERMINAL_CLASS_IDS):
+        return cls_low
+    if inst_low and (inst_low in LINUX_TERMINALS or inst_low in LINUX_TERMINAL_CLASS_IDS):
+        return inst_low
+    return cls_low or inst_low
+
+
+def _query_x11_modifier_mask_ctypes(display_name: str) -> int | None:
+    """One-shot X11 modifier state query via ``libX11.so.6`` ``XQueryPointer`` (no resident helper)."""
+    try:
+        x11 = ctypes.CDLL("libX11.so.6")
+    except OSError:
+        return None
+    try:
+        x11.XOpenDisplay.argtypes = [ctypes.c_char_p]
+        x11.XOpenDisplay.restype = ctypes.c_void_p
+        x11.XDefaultRootWindow.argtypes = [ctypes.c_void_p]
+        x11.XDefaultRootWindow.restype = ctypes.c_ulong
+        x11.XQueryPointer.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_ulong,
+            ctypes.POINTER(ctypes.c_ulong),
+            ctypes.POINTER(ctypes.c_ulong),
+            ctypes.POINTER(ctypes.c_int),
+            ctypes.POINTER(ctypes.c_int),
+            ctypes.POINTER(ctypes.c_int),
+            ctypes.POINTER(ctypes.c_int),
+            ctypes.POINTER(ctypes.c_uint),
+        ]
+        x11.XQueryPointer.restype = ctypes.c_int
+        x11.XCloseDisplay.argtypes = [ctypes.c_void_p]
+        x11.XCloseDisplay.restype = ctypes.c_int
+
+        dpy_arg = display_name.encode("utf-8") if display_name else None
+        dpy = x11.XOpenDisplay(dpy_arg)
+        if not dpy:
+            return None
+        try:
+            root = x11.XDefaultRootWindow(dpy)
+            root_ret = ctypes.c_ulong(0)
+            child_ret = ctypes.c_ulong(0)
+            rx = ctypes.c_int(0)
+            ry = ctypes.c_int(0)
+            wx = ctypes.c_int(0)
+            wy = ctypes.c_int(0)
+            mask = ctypes.c_uint(0)
+            ok = x11.XQueryPointer(
+                dpy,
+                root,
+                ctypes.byref(root_ret),
+                ctypes.byref(child_ret),
+                ctypes.byref(rx),
+                ctypes.byref(ry),
+                ctypes.byref(wx),
+                ctypes.byref(wy),
+                ctypes.byref(mask),
+            )
+            return int(mask.value) if ok else None
+        finally:
+            x11.XCloseDisplay(dpy)
+    except Exception:
+        return None
+
+
+class LinuxPlatform:
+    """Native Linux desktop host adapter (GNOME Wayland / X11 + PulseAudio/PipeWire-Pulse)."""
+
+    _concurrent_origin_resolve: bool = False
+
+    def __init__(
+        self,
+        cfg: Config,
+        *,
+        env: Mapping[str, str] | None = None,
+        session: LinuxSession | None = None,
+        proc_root: str | Path = "/proc",
+        tmux_probe_fn: Callable[..., TmuxServerSnapshot] | None = None,
+    ) -> None:
+        self.cfg = cfg
+        self._hermetic_env = is_hermetic_env(env)
+        self.env = dict(os.environ if env is None else env)
+        self.session = session if session is not None else detect_linux_session(self.env)
+        self.proc_root = Path(proc_root)
+        self._tmux_probe_fn = tmux_probe_fn
+
+        self._closed = False
+        self._on_event: Callable[[dict[str, Any]], None] | None = None
+        self._recorder_lost_cb: Callable[..., Any] | None = None
+        self._recorder_recovered_cb: Callable[..., Any] | None = None
+        self.last_shim_error: str = ""
+        self.last_audio_error: str = ""
+        self._last_stop_recorder_lost: bool = False
+
+        # Audio recorder & lock-free startup abort state
+        self._ff_rec = FfmpegWavRecorder()
+        self._rec_state_lock = threading.Lock()
+        self._rec_gen: int = 0
+        self._active_rec: Any = None
+        self._spawning_rec: Any = None
+        self._startup_cancel_evt: threading.Event | None = None
+        self._active_seq_id: int | None = None
+        self._is_recording: bool = False
+
+        # PulseAudio/PipeWire source cache (TTL 30s)
+        self._source_cache_lock = threading.Lock()
+        self._source_cache_ts: float = 0.0
+        self._source_cache_pactl_ok: bool | None = None
+        self._source_cache_default: str = ""
+        self._source_cache_sources: tuple[PulseSourceInfo, ...] = ()
+        self._source_cache_error: str = ""
+        self._source_refresh_inflight: bool = False
+
+        # Single-worker gdbus dual-slot HUD state
+        self._hud_cv = threading.Condition()
+        self._hud_worker: threading.Thread | None = None
+        self._hud_stop = False
+        self._hud_pending_main: dict[str, Any] | None = None
+        self._hud_pending_toast: dict[str, Any] | None = None
+        self._hud_pending_closes: list[tuple[str, int, int]] = []
+        self._hud_main_id: int = 0
+        self._hud_toast_id: int = 0
+        self._hud_main_gen: int = 0
+        self._hud_toast_gen: int = 0
+        self._hud_timers: dict[str, threading.Timer] = {}
+        self._hud_last_send_ts: float = 0.0
+        self._hud_backoff_sec: float = 0.0
+        self._hud_backoff_until: float = 0.0
+
+        # Beep single-slot non-blocking guard
+        self._beep_lock = threading.Lock()
+        self._bg_threads: set[threading.Thread] = set()
+
+    # ------------------------------------------------------------------
+    # Lifecycle & health
+    # ------------------------------------------------------------------
+
+    def start(self) -> None:
+        self._closed = False
+        self._schedule_source_cache_refresh()
+
+    def start_event_listener(self, on_hotkey_event: Callable[[dict[str, Any]], None]) -> None:
+        self._closed = False
+        self._on_event = on_hotkey_event
+        self._schedule_source_cache_refresh()
+
+    def is_shim_ok(self) -> bool:
+        return not self._closed
+
+    def is_healthy(self) -> bool:
+        return not self._closed and self.session.kind in ("wayland", "x11")
+
+    def status_info(self) -> dict[str, Any]:
+        with self._source_cache_lock:
+            cache_ok = self._source_cache_pactl_ok
+            cache_def = self._source_cache_default
+            cache_cnt = len(filter_non_monitor_sources(self._source_cache_sources))
+        return {
+            "platform": "linux",
+            "session_kind": self.session.kind,
+            "desktop": self.session.desktop,
+            "healthy": self.is_healthy(),
+            "pulse_ok": cache_ok,
+            "default_source": cache_def,
+            "non_monitor_sources": cache_cnt,
+            "hud_backoff_sec": self._hud_backoff_sec,
+        }
+
+    def set_recorder_lost_callback(self, cb: Callable[..., Any] | None) -> None:
+        self._recorder_lost_cb = cb
+
+    def set_recorder_recovered_callback(self, cb: Callable[..., Any] | None) -> None:
+        self._recorder_recovered_cb = cb
+
+    @property
+    def is_recording(self) -> bool:
+        with self._rec_state_lock:
+            return self._is_recording
+
+    def is_allowed_terminal(self, window: ForegroundWindow) -> bool:
+        if window.tmux_pane and window.tmux_socket:
+            return True
+        return is_linux_terminal_window(window)
+
+    def switch_to_fallback_audio(self) -> bool:
+        return False
+
+    def _which(self, name: str) -> str | None:
+        if "PATH" in self.env:
+            return shutil.which(name, path=self.env.get("PATH"))
+        return shutil.which(name)
+
+    def _resolve_tmux_exe(self) -> str:
+        if found := self._which("tmux"):
+            return found
+        return resolve_tmux_bin(self.env) if ("PATH" in self.env or not self._hermetic_env) else ""
+
+    def _new_recorder(self) -> Any:
+        tmpl = self._ff_rec
+        if type(tmpl) is FfmpegWavRecorder:
+            return FfmpegWavRecorder(cmd_factory=tmpl._cmd_factory)
+        return tmpl
+
+    def _register_bg_thread(self, th: threading.Thread) -> None:
+        self._bg_threads = {t for t in self._bg_threads if t.is_alive()}
+        self._bg_threads.add(th)
+
+    # ------------------------------------------------------------------
+    # Audio source probing & caching (TTL 30s)
+    # ------------------------------------------------------------------
+
+    def _probe_pulse_sources_sync(
+        self, *, timeout_sec: float = 0.5
+    ) -> tuple[bool | None, str, tuple[PulseSourceInfo, ...], str]:
+        pactl_bin = self._which("pactl")
+        if not pactl_bin:
+            with self._source_cache_lock:
+                self._source_cache_ts = time.monotonic()
+                self._source_cache_pactl_ok = None
+                self._source_cache_default = ""
+                self._source_cache_sources = ()
+                self._source_cache_error = "pactl_not_found"
+            return None, "", (), "pactl_not_found"
+
+        deadline = time.monotonic() + max(0.05, float(timeout_sec))
+        ok, def_src, sources, err = _probe_pulse_with_pactl(
+            pactl_bin, env=self.env, deadline=deadline
+        )
+        with self._source_cache_lock:
+            self._source_cache_ts = time.monotonic()
+            self._source_cache_pactl_ok = ok
+            self._source_cache_default = def_src
+            self._source_cache_sources = sources
+            self._source_cache_error = err
+        return ok, def_src, sources, err
+
+    def _schedule_source_cache_refresh(self) -> None:
+        with self._source_cache_lock:
+            if self._closed or self._source_refresh_inflight:
+                return
+            self._source_refresh_inflight = True
+
+        def _refresh() -> None:
+            try:
+                if not self._closed:
+                    self._probe_pulse_sources_sync(timeout_sec=0.8)
+            except Exception:
+                pass
+            finally:
+                with self._source_cache_lock:
+                    self._source_refresh_inflight = False
+
+        th = threading.Thread(target=_refresh, name="avi-linux-pulse-cache", daemon=True)
+        self._register_bg_thread(th)
+        try:
+            th.start()
+        except Exception:
+            with self._source_cache_lock:
+                self._source_refresh_inflight = False
+
+    def _get_cached_or_probe_sources(
+        self, *, force_sync: bool = False, timeout_sec: float = 0.5
+    ) -> tuple[bool | None, str, tuple[PulseSourceInfo, ...], str]:
+        if not force_sync:
+            with self._source_cache_lock:
+                has_cache = self._source_cache_ts > 0.0
+                age = (time.monotonic() - self._source_cache_ts) if has_cache else 0.0
+                cached = (
+                    self._source_cache_pactl_ok,
+                    self._source_cache_default,
+                    self._source_cache_sources,
+                    self._source_cache_error,
+                )
+            if has_cache:
+                if age > LINUX_SOURCE_CACHE_TTL_SEC:
+                    self._schedule_source_cache_refresh()
+                return cached
+        return self._probe_pulse_sources_sync(timeout_sec=timeout_sec)
+
+    def _classify_pulse_probe_error(
+        self,
+        *,
+        pactl_ok: bool | None,
+        default_src: str,
+        sources: Sequence[PulseSourceInfo],
+        probe_err: str,
+        configured_source: str,
+        allow_monitor: bool,
+    ) -> NoMicrophoneError | MicrophoneUnavailableError | None:
+        if pactl_ok is False:
+            if _is_pulse_permission_error(probe_err):
+                return MicrophoneUnavailableError(
+                    f"Linux audio server access denied ({redact_secrets(probe_err, self.env, cfg=self.cfg)})",
+                    reason_code="mic_permission",
+                    hud_state="mic_permission",
+                )
+            return MicrophoneUnavailableError(
+                f"PulseAudio/PipeWire audio server unreachable ({redact_secrets(probe_err, self.env, cfg=self.cfg)})",
+                reason_code="mic_unavailable",
+                hud_state="mic_unavailable",
+            )
+        if pactl_ok is True:
+            selected, reason = select_pulse_input_source(
+                sources,
+                default_source=default_src,
+                configured_source=configured_source,
+                allow_monitor=allow_monitor,
+            )
+            if selected is None:
+                if reason == "configured_not_found":
+                    return NoMicrophoneError(
+                        f"configured Linux audio source not found: {configured_source}"
+                    )
+                if reason == "default_is_monitor":
+                    return NoMicrophoneError(
+                        "default Linux audio source is a monitor loopback (no physical microphone available)"
+                    )
+                return NoMicrophoneError(
+                    "no non-monitor Linux microphone input source available"
+                )
+        return None
+
+    def _resolve_effective_audio_source(
+        self, *, loopback: bool, force_sync: bool = False
+    ) -> tuple[str, bool, bool | None]:
+        cfg_src = (self.cfg.audio.linux_source or "default").strip()
+        env_src = (self.env.get("PULSE_SOURCE") or "").strip()
+        eff_cfg = cfg_src if (cfg_src and cfg_src.lower() != "default") else (env_src or "default")
+
+        pactl_ok, def_src, sources, probe_err = self._get_cached_or_probe_sources(
+            force_sync=force_sync, timeout_sec=0.5
+        )
+        if err := self._classify_pulse_probe_error(
+            pactl_ok=pactl_ok,
+            default_src=def_src,
+            sources=sources,
+            probe_err=probe_err,
+            configured_source=eff_cfg,
+            allow_monitor=loopback,
+        ):
+            self.last_audio_error = redact_secrets(str(err), self.env, cfg=self.cfg)
+            raise err
+
+        if pactl_ok is True:
+            selected, _reason = select_pulse_input_source(
+                sources,
+                default_source=def_src,
+                configured_source=eff_cfg,
+                allow_monitor=loopback,
+            )
+            assert selected is not None
+            return selected.name, (selected.is_bluetooth or is_bluetooth_source(selected.name)), True
+
+        # pactl absent: respect explicit source or pass "default", reject obvious .monitor if not loopback
+        if not loopback and is_monitor_source_name(eff_cfg):
+            raise NoMicrophoneError(f"refusing monitor loopback source: {eff_cfg}")
+        return eff_cfg or "default", is_bluetooth_source(eff_cfg), None
+
+    # ------------------------------------------------------------------
+    # Recording lifecycle & lock-free startup abort
+    # ------------------------------------------------------------------
+
+    def abort_recording_startup(self) -> None:
+        """Lock-free safe hook called before daemon ``_trigger_lock`` to interrupt first-frame wait (<100ms)."""
+        with self._rec_state_lock:
+            cancel_evt = self._startup_cancel_evt
+            spawning = self._spawning_rec
+        if cancel_evt is not None:
+            cancel_evt.set()
+        if spawning is not None:
+            abort_fn = getattr(spawning, "abort", None)
+            if callable(abort_fn):
+                try:
+                    abort_fn()
+                except Exception:
+                    pass
+
+    def _on_recorder_unexpected_exit(self, expected_gen: int, seq_id: int | None) -> None:
+        with self._rec_state_lock:
+            if self._closed or not self._is_recording or self._rec_gen != expected_gen:
+                return
+            rec = self._active_rec
+            self._is_recording = False
+            self._last_stop_recorder_lost = True
+        if rec is not None:
+            self.last_audio_error = rec.diagnostic_summary() or "ffmpeg_unexpected_exit"
+        if (cb := self._recorder_lost_cb) is not None:
+            try:
+                invoke_recorder_lost_callback(cb, seq_id)
+            except Exception:
+                pass
+
+    def start_recording(
+        self,
+        runtime_dir: Path,
+        *,
+        loopback: bool = False,
+        seq_id: int | None = None,
+    ) -> None:
+        self.last_audio_error = ""
+        self._last_stop_recorder_lost = False
+        cancel_evt = threading.Event()
+
+        old_rec: Any = None
+        with self._rec_state_lock:
+            self._rec_gen += 1
+            my_gen = self._rec_gen
+            old_rec = self._active_rec
+            self._active_rec = None
+            self._is_recording = False
+            self._active_seq_id = seq_id
+            self._startup_cancel_evt = cancel_evt
+        if old_rec is not None:
+            try:
+                old_rec.stop(drain_sec=0.0)
+            except Exception:
+                pass
+
+        try:
+            source_name, is_bt, has_known_input = self._resolve_effective_audio_source(
+                loopback=loopback, force_sync=False
+            )
+            if cancel_evt.is_set() or self._closed:
+                raise MicrophoneUnavailableError(
+                    "recording startup cancelled",
+                    reason_code="cancelled",
+                    hud_state="cancelled",
+                )
+
+            rec = self._new_recorder()
+            reset_fn = getattr(rec, "reset_abort", None)
+            if callable(reset_fn):
+                reset_fn()
+
+            with self._rec_state_lock:
+                if self._closed or self._rec_gen != my_gen or cancel_evt.is_set():
+                    raise MicrophoneUnavailableError(
+                        "recording startup cancelled",
+                        reason_code="cancelled",
+                        hud_state="cancelled",
+                    )
+                self._spawning_rec = rec
+
+            startup_to = (
+                LINUX_BT_FFMPEG_STARTUP_TIMEOUT_SEC
+                if is_bt
+                else LINUX_FFMPEG_STARTUP_TIMEOUT_SEC
+            )
+            pulse_env = _build_linux_pulse_env(self.env)
+
+            try:
+                rec.start(
+                    "pulse",
+                    source_name,
+                    runtime_dir,
+                    pulse_env,
+                    verify_startup=True,
+                    startup_timeout_sec=startup_to,
+                    stall_timeout_sec=LINUX_FFMPEG_STALL_TIMEOUT_SEC,
+                    has_known_input=has_known_input,
+                    on_unexpected_exit=lambda g=my_gen, s=seq_id: self._on_recorder_unexpected_exit(
+                        g, s
+                    ),
+                )
+            except BaseException as exc:
+                if cancel_evt.is_set() or self._closed:
+                    raise MicrophoneUnavailableError(
+                        "recording startup cancelled",
+                        reason_code="cancelled",
+                        hud_state="cancelled",
+                    ) from None
+                # Re-probe PulseAudio synchronously on startup failure for accurate classification.
+                cfg_src = (self.cfg.audio.linux_source or "default").strip()
+                env_src = (self.env.get("PULSE_SOURCE") or "").strip()
+                eff_cfg = (
+                    cfg_src
+                    if (cfg_src and cfg_src.lower() != "default")
+                    else (env_src or "default")
+                )
+                p_ok, d_src, srcs, p_err = self._probe_pulse_sources_sync(timeout_sec=0.5)
+                if reprobe_err := self._classify_pulse_probe_error(
+                    pactl_ok=p_ok,
+                    default_src=d_src,
+                    sources=srcs,
+                    probe_err=p_err,
+                    configured_source=eff_cfg,
+                    allow_monitor=loopback,
+                ):
+                    self.last_audio_error = redact_secrets(str(reprobe_err), self.env, cfg=self.cfg)
+                    raise reprobe_err from exc
+                self.last_audio_error = rec.diagnostic_summary() or str(exc)
+                if isinstance(exc, (NoMicrophoneError, MicrophoneUnavailableError)):
+                    raise
+                raise classify_ffmpeg_startup_error(
+                    rec.last_stderr or str(exc),
+                    rec.last_returncode,
+                    diagnostic=rec.diagnostic_summary(),
+                    has_known_input=has_known_input,
+                ) from exc
+
+            with self._rec_state_lock:
+                if self._closed or self._rec_gen != my_gen or cancel_evt.is_set():
+                    stale = True
+                else:
+                    stale = False
+                    self._active_rec = rec
+                    self._is_recording = True
+            if stale:
+                try:
+                    rec.stop(drain_sec=0.0)
+                except Exception:
+                    pass
+                raise MicrophoneUnavailableError(
+                    "recording startup cancelled",
+                    reason_code="cancelled",
+                    hud_state="cancelled",
+                )
+        finally:
+            with self._rec_state_lock:
+                if self._startup_cancel_evt is cancel_evt:
+                    self._startup_cancel_evt = None
+                self._spawning_rec = None
+
+    def stop_recording(self, *, drain: bool = True) -> tuple[bytes, str]:
+        with self._rec_state_lock:
+            self._rec_gen += 1
+            rec = self._active_rec
+            was_recording = self._is_recording
+            self._active_rec = None
+            self._is_recording = False
+        if rec is None:
+            return b"", "pulse"
+        drain_sec = (
+            self.cfg.audio.effective_tail_drain_sec(platform="linux")
+            if (drain and was_recording)
+            else 0.0
+        )
+        wav = rec.stop(drain_sec=drain_sec)
+        if not self.last_audio_error:
+            self.last_audio_error = "" if wav else rec.diagnostic_summary()
+        return wav, "pulse"
+
+    def cancel_recording(self) -> None:
+        self.abort_recording_startup()
+        with self._rec_state_lock:
+            self._rec_gen += 1
+            rec = self._active_rec
+            spawning = self._spawning_rec
+            self._active_rec = None
+            self._is_recording = False
+        for r in (spawning, rec):
+            if r is not None:
+                try:
+                    r.stop(drain_sec=0.0)
+                except Exception:
+                    pass
+
+    # ------------------------------------------------------------------
+    # Foreground window & explicit tmux trigger resolution (1.0s budget)
+    # ------------------------------------------------------------------
+
+    def _probe_tmux(
+        self,
+        *,
+        tmux_socket: str = "",
+        deadline: float | None = None,
+        cap_sec: float = 0.4,
+    ) -> TmuxServerSnapshot:
+        to = _step_timeout(cap_sec, deadline)
+        if to is None:
+            return TmuxServerSnapshot()
+        if self._tmux_probe_fn is not None:
+            try:
+                return self._tmux_probe_fn(tmux_socket=tmux_socket, timeout_sec=to)
+            except TypeError:
+                try:
+                    return self._tmux_probe_fn()
+                except Exception:
+                    return TmuxServerSnapshot()
+            except Exception:
+                return TmuxServerSnapshot()
+        return probe_tmux_snapshot(
+            env=self.env,
+            tmux_socket=tmux_socket or None,
+            timeout_sec=min(TMUX_PROBE_SOCKET_TIMEOUT_SEC, to),
+            total_timeout_sec=min(TMUX_PROBE_TOTAL_TIMEOUT_SEC, to),
+        )
+
+    def _validate_owned_tmux_socket(self, sock_path: str) -> bool:
+        s = (sock_path or "").strip()
+        if not s:
+            return False
+        return _is_live_owned_socket(s)
+
+    def resolve_tmux_trigger(
+        self,
+        *,
+        tmux_socket: str = "",
+        tmux_pane: str = "",
+        tmux_client_tty: str = "",
+        deadline: float | None = None,
+    ) -> ForegroundWindow:
+        """Verify an explicit ``tmux`` keybinding trigger against same-UID socket and live pane."""
+        eff_deadline = (
+            deadline
+            if deadline is not None
+            else (time.monotonic() + LINUX_EXPLICIT_TMUX_PROBE_CAP_SEC)
+        )
+        sock = (tmux_socket or "").strip()
+        pane_id = (tmux_pane or "").strip()
+        client_tty = _norm_tty(tmux_client_tty)
+        if not pane_id or not _TMUX_PANE_RE.match(pane_id):
+            return ForegroundWindow()
+        if not sock or not self._validate_owned_tmux_socket(sock):
+            return ForegroundWindow()
+
+        snap = self._probe_tmux(
+            tmux_socket=sock,
+            deadline=eff_deadline,
+            cap_sec=LINUX_EXPLICIT_TMUX_PROBE_CAP_SEC,
+        )
+        matched_pane: TmuxPaneInfo | None = None
+        for p in snap.panes:
+            if p.pane_id == pane_id and (not p.socket_path or _same_tmux_server(sock, p.socket_path)):
+                matched_pane = p
+                break
+        if matched_pane is None:
+            return ForegroundWindow()
+
+        eff_tty = client_tty
+        if client_tty and snap.clients:
+            tty_clients = [c for c in snap.clients if _tty_eq(c.client_tty, client_tty)]
+            if not tty_clients:
+                return ForegroundWindow()
+            if not any(c.pane_id == pane_id for c in tty_clients):
+                return ForegroundWindow()
+        elif not eff_tty and snap.clients:
+            pane_clients = [c for c in snap.clients if c.pane_id == pane_id and c.client_tty]
+            if len(pane_clients) == 1:
+                eff_tty = _norm_tty(pane_clients[0].client_tty)
+
+        return ForegroundWindow(
+            hwnd=0,
+            process="tmux",
+            title=matched_pane.pane_title,
+            bundle_id="",
+            tty=eff_tty,
+            cwd=matched_pane.current_path,
+            pid=matched_pane.pane_pid,
+            tmux_socket=matched_pane.socket_path or sock,
+            tmux_pane=matched_pane.pane_id,
+        )
+
+    def _run_xprop(
+        self,
+        args: Sequence[str],
+        *,
+        deadline: float | None,
+        cap_sec: float,
+    ) -> str:
+        xprop_bin = self._which("xprop")
+        if not xprop_bin:
+            return ""
+        to = _step_timeout(cap_sec, deadline)
+        if to is None:
+            return ""
+        try:
+            proc = subprocess.run(
+                [xprop_bin, *args],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                env=self.env,
+                timeout=to,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return ""
+        return (proc.stdout or "") if proc.returncode == 0 else ""
+
+    def _query_x11_active_xid(
+        self, *, deadline: float | None, cap_sec: float = 0.08
+    ) -> int:
+        out = self._run_xprop(["-root", "_NET_ACTIVE_WINDOW"], deadline=deadline, cap_sec=cap_sec)
+        return parse_xprop_active_window(out)
+
+    def _get_x11_foreground_window(
+        self, *, deadline: float, probe_tmux: bool = True
+    ) -> ForegroundWindow:
+        xid1 = self._query_x11_active_xid(deadline=deadline, cap_sec=0.08)
+        if xid1 <= 0:
+            return ForegroundWindow()
+
+        prop_out = self._run_xprop(
+            ["-id", f"0x{xid1:x}", "_NET_WM_PID", "WM_CLASS", "_NET_WM_NAME", "WM_NAME"],
+            deadline=deadline,
+            cap_sec=0.12,
+        )
+        props = parse_xprop_window_props(prop_out, xid=xid1)
+        proc_name = _read_same_uid_proc_name(self.proc_root, props.pid)
+        bundle_id = _normalize_x11_wm_class(props.wm_class, props.wm_class_instance)
+        if not proc_name:
+            proc_name = (props.wm_class_instance or props.wm_class or "").strip()
+
+        base_win = ForegroundWindow(
+            hwnd=xid1,
+            process=proc_name,
+            title=props.title,
+            bundle_id=bundle_id,
+            pid=props.pid,
+        )
+
+        win = base_win
+        if probe_tmux and is_linux_terminal_window(base_win) and props.pid > 1:
+            proc_cap = _step_timeout(0.25, deadline, reserve_sec=0.08)
+            if proc_cap is not None:
+                ttys, desc_pids = _collect_linux_proc_tty_tree(
+                    self.proc_root,
+                    props.pid,
+                    deadline=time.monotonic() + proc_cap,
+                )
+                # Shared-process terminals (e.g. gnome-terminal-server with multiple tabs)
+                # yield >1 TTYs: never blindly guess a pane when TTY cannot uniquely converge.
+                if len(ttys) == 1:
+                    only_tty = next(iter(ttys))
+                    tmux_sock, tmux_pane, pane_cwd, pane_title = "", "", "", ""
+                    tmux_cap = _step_timeout(0.4, deadline, reserve_sec=0.08)
+                    if tmux_cap is not None and (
+                        self._tmux_probe_fn is not None or self._resolve_tmux_exe()
+                    ):
+                        snap = self._probe_tmux(
+                            deadline=min(deadline - 0.08, time.monotonic() + tmux_cap),
+                            cap_sec=tmux_cap,
+                        )
+                        hits = [
+                            c
+                            for c in snap.clients
+                            if _tty_eq(c.client_tty, only_tty)
+                            or (c.client_pid > 1 and c.client_pid in desc_pids)
+                        ]
+                        if len(hits) == 1:
+                            cli = hits[0]
+                            for p in snap.panes:
+                                if (
+                                    p.pane_id == cli.pane_id
+                                    and _same_tmux_server(cli.socket_path, p.socket_path)
+                                ):
+                                    tmux_sock = p.socket_path or cli.socket_path
+                                    tmux_pane = p.pane_id
+                                    pane_cwd = p.current_path
+                                    pane_title = p.pane_title
+                                    break
+                    win = replace(
+                        base_win,
+                        tty=only_tty,
+                        cwd=pane_cwd,
+                        tmux_socket=tmux_sock,
+                        tmux_pane=tmux_pane,
+                        title=(base_win.title or pane_title),
+                    )
+
+        # Final re-read of _NET_ACTIVE_WINDOW to detect mid-probe focus drift.
+        xid2 = self._query_x11_active_xid(deadline=deadline, cap_sec=0.08)
+        if xid2 > 0 and xid2 != xid1:
+            return replace(win, origin_drifted=True)
+        return win
+
+    def get_foreground_window(
+        self,
+        *,
+        hint: ForegroundWindow | None = None,
+        tmux_trigger: Mapping[str, str] | None = None,
+        deadline: float | None = None,
+    ) -> ForegroundWindow:
+        eff_deadline = (
+            deadline if deadline is not None else (time.monotonic() + LINUX_FG_PROBE_BUDGET_SEC)
+        )
+        if tmux_trigger is not None:
+            return self.resolve_tmux_trigger(
+                tmux_socket=str(tmux_trigger.get("tmux_socket") or ""),
+                tmux_pane=str(tmux_trigger.get("tmux_pane") or ""),
+                tmux_client_tty=str(tmux_trigger.get("tmux_client_tty") or ""),
+                deadline=eff_deadline,
+            )
+        if hint is not None and hint.tmux_pane and hint.tmux_socket:
+            return self.resolve_tmux_trigger(
+                tmux_socket=hint.tmux_socket,
+                tmux_pane=hint.tmux_pane,
+                tmux_client_tty=hint.tty,
+                deadline=eff_deadline,
+            )
+
+        # Wayland without explicit tmux_trigger: strictly fail-closed, never scan background tmux.
+        if self.session.kind == "wayland":
+            return ForegroundWindow()
+
+        if self.session.kind == "x11":
+            return self._get_x11_foreground_window(deadline=eff_deadline, probe_tmux=True)
+
+        return ForegroundWindow()
+
+    def resolve_foreground_window(self, window: ForegroundWindow | None = None) -> ForegroundWindow:
+        if window is not None and window.tmux_pane and window.tmux_socket:
+            verified = self.resolve_tmux_trigger(
+                tmux_socket=window.tmux_socket,
+                tmux_pane=window.tmux_pane,
+                tmux_client_tty=window.tty,
+            )
+            if not verified.tmux_pane:
+                return replace(window, origin_drifted=True)
+            if window.hwnd > 0 and self.session.kind == "x11":
+                return replace(
+                    verified,
+                    hwnd=window.hwnd,
+                    process=window.process or verified.process,
+                    bundle_id=window.bundle_id,
+                    title=window.title or verified.title,
+                )
+            return verified
+        if window is not None and (window.hwnd > 0 or window.process or window.bundle_id):
+            return window
+        return self.get_foreground_window()
+
+    def origin_resolution_conflicted(
+        self, trigger_win: ForegroundWindow | None, resolved: ForegroundWindow
+    ) -> bool:
+        if trigger_win is None:
+            return False
+        if trigger_win.origin_drifted or resolved.origin_drifted:
+            return True
+        if trigger_win.hwnd > 0 and resolved.hwnd > 0 and trigger_win.hwnd != resolved.hwnd:
+            return True
+        if trigger_win.tmux_pane:
+            if not resolved.tmux_pane or trigger_win.tmux_pane != resolved.tmux_pane:
+                return True
+            if (
+                trigger_win.tmux_socket
+                and resolved.tmux_socket
+                and not _same_tmux_server(trigger_win.tmux_socket, resolved.tmux_socket)
+            ):
+                return True
+        return False
+
+    # ------------------------------------------------------------------
+    # Safe delivery (5.0s single monotonic deadline across all 5 branches)
+    # ------------------------------------------------------------------
+
+    def _is_x11_modifier_held(self) -> bool | None:
+        mask = _query_x11_modifier_mask_ctypes(self.session.x11_display or self.env.get("DISPLAY", ""))
+        if mask is None:
+            return None
+        return is_x11_modifier_held(mask)
+
+    def _write_x11_clipboard_bytes(
+        self,
+        payload: bytes,
+        *,
+        target: str = "UTF8_STRING",
+        deadline: float | None = None,
+        cap_sec: float = 0.4,
+    ) -> bool:
+        xclip_bin = self._which("xclip")
+        if not xclip_bin:
+            return False
+        to = _step_timeout(cap_sec, deadline)
+        if to is None:
+            return False
+        cmd = [xclip_bin, "-selection", "clipboard", "-i"]
+        if target and target != "UTF8_STRING":
+            cmd.extend(["-t", target])
+        return _write_clipboard_fork_safe(cmd, payload, env=self.env, timeout_sec=to)
+
+    def _write_wayland_clipboard_text(
+        self,
+        text: str,
+        *,
+        deadline: float | None = None,
+        cap_sec: float = 1.2,
+    ) -> bool:
+        payload = text.encode("utf-8")
+        wl_copy = self._which("wl-copy")
+        if wl_copy:
+            to = _step_timeout(cap_sec, deadline)
+            if to is None:
+                return False
+            # Never pass --paste-once so user can paste reliably into multiple apps or retries.
+            if _write_clipboard_fork_safe(
+                [wl_copy, "--type", "text/plain;charset=utf-8"],
+                payload,
+                env=self.env,
+                timeout_sec=to,
+            ):
+                return True
+            return False
+
+        # Secondary fallback when wl-copy is absent and XWayland DISPLAY is present.
+        if (self.env.get("DISPLAY") or "").strip():
+            return self._write_x11_clipboard_bytes(
+                payload, target="UTF8_STRING", deadline=deadline, cap_sec=cap_sec
+            )
+        return False
+
+    def _write_persistent_clipboard(
+        self, text: str, *, deadline: float | None = None, cap_sec: float = 1.2
+    ) -> bool:
+        if self.session.kind == "wayland":
+            return self._write_wayland_clipboard_text(text, deadline=deadline, cap_sec=cap_sec)
+        return self._write_x11_clipboard_bytes(
+            text.encode("utf-8"), target="UTF8_STRING", deadline=deadline, cap_sec=cap_sec
+        )
+
+    def _backup_x11_clipboard(
+        self, xclip_bin: str, *, deadline: float
+    ) -> tuple[str, bytes] | None:
+        t_targets = _step_timeout(0.2, deadline, reserve_sec=1.0)
+        if t_targets is None:
+            return None
+        raw_targets = _read_x11_clipboard_bytes(
+            xclip_bin, "TARGETS", env=self.env, timeout_sec=t_targets, max_bytes=65536
+        )
+        if not raw_targets:
+            return None
+        targets = {
+            ln.strip()
+            for ln in raw_targets.decode("utf-8", errors="ignore").splitlines()
+            if ln.strip()
+        }
+        if not targets:
+            return None
+
+        if "image/png" in targets:
+            t_png = _step_timeout(0.4, deadline, reserve_sec=1.0)
+            if t_png is None:
+                return None
+            data = _read_x11_clipboard_bytes(
+                xclip_bin,
+                "image/png",
+                env=self.env,
+                timeout_sec=t_png,
+                max_bytes=X11_CLIPBOARD_MAX_PNG_BYTES,
+            )
+            return ("image/png", data) if data else None
+
+        # Skip restoring rich/complex MIME payloads to avoid degrading formatted clipboard objects.
+        for tgt in targets:
+            low = tgt.lower()
+            if low.startswith(("text/html", "text/rtf", "application/")):
+                return None
+
+        chosen_target = ""
+        if "UTF8_STRING" in targets:
+            chosen_target = "UTF8_STRING"
+        elif "text/plain;charset=utf-8" in targets:
+            chosen_target = "text/plain;charset=utf-8"
+        if not chosen_target:
+            return None
+
+        t_txt = _step_timeout(0.4, deadline, reserve_sec=1.0)
+        if t_txt is None:
+            return None
+        data = _read_x11_clipboard_bytes(
+            xclip_bin,
+            chosen_target,
+            env=self.env,
+            timeout_sec=t_txt,
+            max_bytes=X11_CLIPBOARD_MAX_TEXT_BYTES,
+        )
+        if data is None:
+            return None
+        try:
+            data.decode("utf-8")
+        except UnicodeDecodeError:
+            return None
+        return (chosen_target, data)
+
+    def _verify_live_tmux_pane(
+        self,
+        origin_window: ForegroundWindow,
+        *,
+        deadline: float,
+    ) -> tuple[bool, TmuxPaneInfo | None]:
+        sock = (origin_window.tmux_socket or "").strip()
+        pane_id = (origin_window.tmux_pane or "").strip()
+        if not pane_id or not _TMUX_PANE_RE.match(pane_id):
+            return False, None
+        if sock and not self._validate_owned_tmux_socket(sock):
+            return False, None
+
+        snap = self._probe_tmux(tmux_socket=sock, deadline=deadline, cap_sec=0.3)
+        pane: TmuxPaneInfo | None = None
+        for p in snap.panes:
+            if p.pane_id == pane_id and (not sock or not p.socket_path or _same_tmux_server(sock, p.socket_path)):
+                pane = p
+                break
+        if pane is None:
+            return False, None
+
+        client_tty = _norm_tty(origin_window.tty)
+        if client_tty:
+            matching = [c for c in snap.clients if _tty_eq(c.client_tty, client_tty)]
+            if not matching or not any(c.pane_id == pane_id for c in matching):
+                return False, None
+        else:
+            if snap.clients and not any(c.pane_id == pane_id for c in snap.clients):
+                return False, None
+            if not pane.pane_active or not pane.window_active:
+                return False, None
+
+        if self.session.kind == "x11" and origin_window.hwnd > 0:
+            cur_xid = self._query_x11_active_xid(deadline=deadline, cap_sec=0.15)
+            if cur_xid != origin_window.hwnd:
+                return False, None
+        return True, pane
+
+    def deliver_text(
+        self,
+        text: str,
+        seq_id: int,
+        target_hwnd: int = 0,
+        *,
+        origin_window: ForegroundWindow | None = None,
+        fallback_clipboard_text: str | None = None,
+        suppress_beep: bool | Callable[[], bool] = False,
+        is_cancelled: Callable[[], bool] | None = None,
+        before_clipboard_write: Callable[[], Any] | None = None,
+        before_commit: Callable[[], bool] | None = None,
+        same_window_verifier: Callable[[ForegroundWindow], bool] | None = None,
+        deadline: float | None = None,
+    ) -> PasteOutcome:
+        eff_deadline = (
+            deadline if deadline is not None else (time.monotonic() + LINUX_DELIVER_BUDGET_SEC)
+        )
+        cancelled_fn = lambda: bool(is_cancelled is not None and is_cancelled())
+        if cancelled_fn():
+            return PasteOutcome(False, False, "cancelled", "")
+        _confirm_commit = make_once_commit_guard(cancelled_fn, before_commit)
+        settled = False
+
+        def _ensure_settled() -> bool:
+            nonlocal settled
+            if settled or before_clipboard_write is None:
+                return False
+            settled = True
+            t0 = time.monotonic()
+            ret = before_clipboard_write()
+            return bool(ret) or (time.monotonic() - t0) >= 0.001
+
+        def _is_beep_suppressed() -> bool:
+            return bool(suppress_beep() if callable(suppress_beep) else suppress_beep)
+
+        def _verify_same(cur_win: ForegroundWindow) -> bool:
+            if same_window_verifier is None:
+                return True
+            try:
+                return bool(same_window_verifier(cur_win))
+            except Exception:
+                return False
+
+        def _fallback_clipboard(reason_if_ok: str, fg_proc: str) -> PasteOutcome:
+            _ensure_settled()
+            if not _confirm_commit():
+                return PasteOutcome(False, False, "cancelled", fg_proc)
+            fb_txt = fallback_clipboard_text if fallback_clipboard_text is not None else text
+            clip_ok = self._write_persistent_clipboard(
+                fb_txt, deadline=eff_deadline, cap_sec=1.2
+            )
+            if clip_ok:
+                if not _is_beep_suppressed():
+                    self.beep("focus")
+                return PasteOutcome(
+                    False, True, reason_if_ok, fg_proc, used_clipboard_paste=False
+                )
+            return PasteOutcome(
+                False, False, "clipboard_failed", fg_proc, used_clipboard_paste=False
+            )
+
+        orig_proc = origin_window.process if origin_window is not None else ""
+
+        # Branch 2: Explicit origin_drifted -> persistent clipboard only.
+        if origin_window is not None and origin_window.origin_drifted:
+            return _fallback_clipboard("focus_changed", orig_proc)
+
+        # Branch 3: Verified tmux targeted buffer delivery (Wayland/X11 unified).
+        if origin_window is not None and origin_window.tmux_pane:
+            tmux_bin = self._resolve_tmux_exe()
+            if not tmux_bin:
+                return _fallback_clipboard("tmux_paste_failed", orig_proc)
+            alive_ok, live_pane = self._verify_live_tmux_pane(
+                origin_window, deadline=eff_deadline
+            )
+            if not alive_ok or live_pane is None:
+                return _fallback_clipboard("focus_changed", orig_proc)
+            cur_tmux_win = replace(
+                origin_window,
+                title=live_pane.pane_title or origin_window.title,
+                cwd=live_pane.current_path or origin_window.cwd,
+            )
+            if not _verify_same(cur_tmux_win):
+                return _fallback_clipboard("focus_changed", orig_proc)
+            if not _confirm_commit():
+                return PasteOutcome(False, False, "cancelled", orig_proc)
+
+            sock = live_pane.socket_path or origin_window.tmux_socket
+            cmd_prefix = [tmux_bin]
+            if sock:
+                cmd_prefix.extend(["-S", preferred_tmux_socket_arg(sock)])
+            tmux_env = {k: v for k, v in self.env.items() if k not in ("TMUX", "TMUX_PANE")}
+            res = deliver_via_tmux_buffer(
+                cmd_prefix,
+                text,
+                seq_id=seq_id,
+                target_pane=origin_window.tmux_pane,
+                env=tmux_env,
+                deadline=eff_deadline,
+                load_timeout_sec=1.0,
+                paste_timeout_sec=1.0,
+                cleanup_timeout_sec=0.3,
+                run_fn=subprocess.run,
+            )
+            if res.ok:
+                return PasteOutcome(True, False, "tmux", orig_proc, used_clipboard_paste=False)
+            if res.outcome_unknown:
+                # Never retry or double-paste when paste-buffer timed out with unknown pane side effect.
+                return PasteOutcome(
+                    False, False, "tmux_paste_unconfirmed", orig_proc, used_clipboard_paste=False
+                )
+            return _fallback_clipboard("tmux_paste_failed", orig_proc)
+
+        # Branch 4: X11 non-tmux auto-paste (with bounded modifier wait, backup, verify, restore).
+        expected_xid = (
+            origin_window.hwnd
+            if (origin_window is not None and origin_window.hwnd > 0)
+            else int(target_hwnd or 0)
+        )
+        if self.session.kind == "x11" and expected_xid > 0:
+            if origin_window is not None and is_linux_no_ctrl_shift_v_terminal(origin_window):
+                return _fallback_clipboard("manual_paste", orig_proc)
+            xclip_bin = self._which("xclip")
+            xdotool_bin = self._which("xdotool")
+            if not xclip_bin or not xdotool_bin:
+                return _fallback_clipboard("manual_paste", orig_proc)
+
+            cur_xid = self._query_x11_active_xid(deadline=eff_deadline, cap_sec=0.15)
+            if cur_xid != expected_xid:
+                return _fallback_clipboard("focus_changed", orig_proc)
+            if same_window_verifier is not None:
+                cur_fg = self._get_x11_foreground_window(deadline=eff_deadline, probe_tmux=False)
+                if cur_fg.hwnd != expected_xid or not _verify_same(cur_fg):
+                    return _fallback_clipboard("focus_changed", cur_fg.process or orig_proc)
+
+            # Bounded wait for held modifiers (reserving >=2.5s for commit/paste; never --clearmodifiers).
+            mod_budget = min(1.5, max(0.0, eff_deadline - time.monotonic() - 2.5))
+            mod_deadline = time.monotonic() + mod_budget
+            waited_mod = False
+            while True:
+                if cancelled_fn():
+                    return PasteOutcome(False, False, "cancelled", orig_proc)
+                held = self._is_x11_modifier_held()
+                if held is not True:
+                    break
+                rem_mod = mod_deadline - time.monotonic()
+                if rem_mod <= 0.0:
+                    return _fallback_clipboard("hotkey_held", orig_proc)
+                waited_mod = True
+                sleep_cooperative(
+                    min(0.03, rem_mod), sleep_fn=time.sleep, is_cancelled=cancelled_fn
+                )
+
+            if cancelled_fn():
+                return PasteOutcome(False, False, "cancelled", orig_proc)
+
+            # Bounded clipboard backup (image/png <= 16MiB or UTF-8 <= 1MiB).
+            backup = self._backup_x11_clipboard(xclip_bin, deadline=eff_deadline)
+
+            waited_settle = _ensure_settled()
+            if cancelled_fn():
+                return PasteOutcome(False, False, "cancelled", orig_proc)
+            if waited_mod or waited_settle:
+                cur_xid_mid = self._query_x11_active_xid(deadline=eff_deadline, cap_sec=0.15)
+                if cur_xid_mid != expected_xid:
+                    return _fallback_clipboard("focus_changed", orig_proc)
+
+            if not self._write_x11_clipboard_bytes(
+                text.encode("utf-8"),
+                target="UTF8_STRING",
+                deadline=eff_deadline,
+                cap_sec=0.4,
+            ):
+                return PasteOutcome(
+                    False, False, "clipboard_failed", orig_proc, used_clipboard_paste=False
+                )
+
+            # Final XID check + single-shot commit gate immediately before sending paste key.
+            cur_xid_final = self._query_x11_active_xid(deadline=eff_deadline, cap_sec=0.15)
+            if cur_xid_final != expected_xid:
+                if not _confirm_commit():
+                    return PasteOutcome(False, False, "cancelled", orig_proc)
+                if fallback_clipboard_text is not None and fallback_clipboard_text != text:
+                    self._write_x11_clipboard_bytes(
+                        fallback_clipboard_text.encode("utf-8"),
+                        target="UTF8_STRING",
+                        deadline=eff_deadline,
+                        cap_sec=0.4,
+                    )
+                if not _is_beep_suppressed():
+                    self.beep("focus")
+                return PasteOutcome(
+                    False, True, "focus_changed", orig_proc, used_clipboard_paste=False
+                )
+            if not _confirm_commit():
+                return PasteOutcome(False, False, "cancelled", orig_proc)
+
+            is_term = origin_window is not None and self.is_allowed_terminal(origin_window)
+            chord = "ctrl+shift+v" if is_term else "ctrl+v"
+            key_to = _step_timeout(0.3, eff_deadline)
+            posted_ok = False
+            if key_to is not None:
+                try:
+                    kp = subprocess.run(
+                        [xdotool_bin, "key", chord],
+                        stdin=subprocess.DEVNULL,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        close_fds=True,
+                        env=self.env,
+                        timeout=key_to,
+                        check=False,
+                    )
+                    posted_ok = kp.returncode == 0
+                except (OSError, subprocess.SubprocessError):
+                    posted_ok = False
+
+            if not posted_ok:
+                if fallback_clipboard_text is not None and fallback_clipboard_text != text:
+                    self._write_x11_clipboard_bytes(
+                        fallback_clipboard_text.encode("utf-8"),
+                        target="UTF8_STRING",
+                        deadline=eff_deadline,
+                        cap_sec=0.4,
+                    )
+                if not _is_beep_suppressed():
+                    self.beep("focus")
+                return PasteOutcome(
+                    False, True, "send_input_failed", orig_proc, used_clipboard_paste=False
+                )
+
+            # Settle 150ms, then restore backup ONLY if >=500ms remains and clipboard still equals speech.
+            settle_s = min(X11_PASTE_SETTLE_SEC, max(0.0, eff_deadline - time.monotonic()))
+            if settle_s > 0.0:
+                sleep_cooperative(settle_s, sleep_fn=time.sleep, is_cancelled=cancelled_fn)
+
+            if backup is not None and (eff_deadline - time.monotonic()) >= X11_RESTORE_MIN_REMAINING_SEC:
+                t_chk = _step_timeout(0.25, eff_deadline, reserve_sec=0.1)
+                if t_chk is not None:
+                    cur_clip = _read_x11_clipboard_bytes(
+                        xclip_bin,
+                        "UTF8_STRING",
+                        env=self.env,
+                        timeout_sec=t_chk,
+                        max_bytes=max(len(text.encode("utf-8")) + 64, 4096),
+                    )
+                    if cur_clip == text.encode("utf-8"):
+                        bk_target, bk_bytes = backup
+                        self._write_x11_clipboard_bytes(
+                            bk_bytes,
+                            target=bk_target,
+                            deadline=eff_deadline,
+                            cap_sec=0.35,
+                        )
+
+            return PasteOutcome(True, True, "ok", orig_proc, used_clipboard_paste=True)
+
+        # Branch 5: Wayland non-tmux / X11 without valid focus -> persistent clipboard fallback.
+        reason = "manual_paste" if self.session.kind == "wayland" else "focus_changed"
+        return _fallback_clipboard(reason, orig_proc)
+
+    # ------------------------------------------------------------------
+    # Lightweight dual-slot gdbus HUD (zero hot-path blocking)
+    # ------------------------------------------------------------------
+
+    def hud_level(self, level: float) -> None:
+        """Intentionally ignored on Linux (D-Bus notifications do not render audio waveforms)."""
+        del level
+        return None
+
+    def _ensure_hud_worker_locked(self) -> None:
+        if self._hud_stop or self._closed:
+            return
+        if self._hud_worker is not None and self._hud_worker.is_alive():
+            return
+        th = threading.Thread(target=self._hud_worker_loop, name="avi-linux-hud", daemon=True)
+        self._hud_worker = th
+        th.start()
+
+    def _cancel_hud_timer_locked(self, slot: str) -> None:
+        t = self._hud_timers.pop(slot, None)
+        if t is not None:
+            t.cancel()
+
+    def _schedule_hud_auto_close_locked(self, slot: str, gen: int, duration_ms: int) -> None:
+        self._cancel_hud_timer_locked(slot)
+        if duration_ms <= 0 or self._hud_stop or self._closed:
+            return
+
+        def _on_expire() -> None:
+            with self._hud_cv:
+                if self._hud_stop or self._closed:
+                    return
+                cur_gen = self._hud_main_gen if slot == "main" else self._hud_toast_gen
+                cur_id = self._hud_main_id if slot == "main" else self._hud_toast_id
+                if cur_gen == gen and cur_id > 0:
+                    self._hud_pending_closes.append((slot, gen, cur_id))
+                    self._ensure_hud_worker_locked()
+                    self._hud_cv.notify_all()
+
+        tmr = threading.Timer(duration_ms / 1000.0, _on_expire)
+        tmr.daemon = True
+        self._hud_timers[slot] = tmr
+        tmr.start()
+
+    def hud(
+        self,
+        state: str,
+        text: str = "",
+        duration_ms: int = 0,
+        *,
+        layer: str | None = None,
+        clear_main: bool | None = None,
+        clear_toast: bool | None = None,
+        bg_count: int = 0,
+    ) -> None:
+        if self._closed:
+            return
+        st = (state or "").strip().lower()
+        base_layer = hud_layer_for_state(st)
+
+        with self._hud_cv:
+            if self._hud_stop or self._closed:
+                return
+            if base_layer == "control":
+                close_main = st in ("", "idle", "hide", "hide_all") or clear_main is True
+                close_toast = st in ("hide_toast", "hide_all") or clear_toast is True
+                if close_main:
+                    self._hud_main_gen += 1
+                    self._hud_pending_main = None
+                    self._cancel_hud_timer_locked("main")
+                    if self._hud_main_id > 0:
+                        self._hud_pending_closes.append(("main", self._hud_main_gen, self._hud_main_id))
+                if close_toast:
+                    self._hud_toast_gen += 1
+                    self._hud_pending_toast = None
+                    self._cancel_hud_timer_locked("toast")
+                    if self._hud_toast_id > 0:
+                        self._hud_pending_closes.append(("toast", self._hud_toast_gen, self._hud_toast_id))
+                if self._hud_pending_closes:
+                    self._ensure_hud_worker_locked()
+                    self._hud_cv.notify_all()
+                return
+
+            exp_layer = (layer or "").strip().lower()
+            eff_layer = exp_layer if exp_layer in ("main", "toast") else base_layer
+            eff_text = text
+            if not eff_text:
+                lang = resolve_ui_language(self.cfg.ui.language, env=self.env)
+                eff_text = format_hud_text(
+                    st,
+                    lang,
+                    hotkey=self.cfg.hotkey.key,
+                    trigger_mode=self.cfg.hotkey.trigger_mode,
+                )
+            if bg_count > 0 and st == "recording" and eff_layer == "main":
+                eff_text = f"{eff_text} (+{int(bg_count)})"
+
+            eff_dur = duration_ms if duration_ms > 0 else default_hud_duration_ms(st)
+            if st == "recording" and eff_layer == "main":
+                eff_dur = 0
+                if clear_toast is None:
+                    clear_toast = True
+
+            if clear_main is True and eff_layer != "main":
+                self._hud_main_gen += 1
+                self._hud_pending_main = None
+                self._cancel_hud_timer_locked("main")
+                if self._hud_main_id > 0:
+                    self._hud_pending_closes.append(("main", self._hud_main_gen, self._hud_main_id))
+            if clear_toast is True and eff_layer != "toast":
+                self._hud_toast_gen += 1
+                self._hud_pending_toast = None
+                self._cancel_hud_timer_locked("toast")
+                if self._hud_toast_id > 0:
+                    self._hud_pending_closes.append(("toast", self._hud_toast_gen, self._hud_toast_id))
+
+            item = {
+                "slot": eff_layer,
+                "state": st,
+                "summary": eff_text,
+                "expire_ms": int(eff_dur),
+                "enqueued_ts": time.monotonic(),
+            }
+            if eff_layer == "main":
+                self._hud_main_gen += 1
+                item["gen"] = self._hud_main_gen
+                self._hud_pending_main = item
+                self._cancel_hud_timer_locked("main")
+            else:
+                self._hud_toast_gen += 1
+                item["gen"] = self._hud_toast_gen
+                self._hud_pending_toast = item
+                self._cancel_hud_timer_locked("toast")
+
+            self._ensure_hud_worker_locked()
+            self._hud_cv.notify_all()
+
+    def _run_gdbus_notify(
+        self, *, replaces_id: int, summary: str, expire_ms: int
+    ) -> tuple[bool, int | None]:
+        gdbus_bin = self._which("gdbus")
+        if not gdbus_bin:
+            return False, None
+        hints = format_gvariant_hints_dict(
+            {"transient": True, "urgency": ("byte", 1), "category": "device"}
+        )
+        cmd = [
+            gdbus_bin,
+            "call",
+            "--session",
+            "--dest",
+            "org.freedesktop.Notifications",
+            "--object-path",
+            "/org/freedesktop/Notifications",
+            "--method",
+            "org.freedesktop.Notifications.Notify",
+            escape_gvariant_string("agent-voice-input"),
+            str(max(0, int(replaces_id))),
+            escape_gvariant_string("audio-input-microphone"),
+            escape_gvariant_string(summary),
+            "''",
+            "[]",
+            hints,
+            str(int(expire_ms)),
+        ]
+        try:
+            proc = subprocess.run(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                env=self.env,
+                timeout=HUD_GDBUS_TIMEOUT_SEC,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return False, None
+        if proc.returncode != 0:
+            return False, None
+        return True, parse_gdbus_notify_id(proc.stdout or "")
+
+    def _run_gdbus_close(self, notify_id: int, *, timeout_sec: float = HUD_CLOSE_TIMEOUT_SEC) -> bool:
+        if notify_id <= 0:
+            return True
+        gdbus_bin = self._which("gdbus")
+        if not gdbus_bin:
+            return False
+        cmd = [
+            gdbus_bin,
+            "call",
+            "--session",
+            "--dest",
+            "org.freedesktop.Notifications",
+            "--object-path",
+            "/org/freedesktop/Notifications",
+            "--method",
+            "org.freedesktop.Notifications.CloseNotification",
+            str(int(notify_id)),
+        ]
+        try:
+            proc = subprocess.run(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                env=self.env,
+                timeout=timeout_sec,
+                check=False,
+            )
+            return proc.returncode == 0
+        except (OSError, subprocess.SubprocessError):
+            return False
+
+    def _record_hud_failure(self) -> None:
+        now = time.monotonic()
+        if self._hud_backoff_sec <= 0.0:
+            self._hud_backoff_sec = HUD_BACKOFF_INITIAL_SEC
+        else:
+            self._hud_backoff_sec = min(HUD_BACKOFF_MAX_SEC, self._hud_backoff_sec * 2.0)
+        self._hud_backoff_until = now + self._hud_backoff_sec
+
+    def _record_hud_success(self) -> None:
+        self._hud_backoff_sec = 0.0
+        self._hud_backoff_until = 0.0
+
+    def _hud_worker_loop(self) -> None:
+        while True:
+            close_item: tuple[str, int, int] | None = None
+            notify_item: dict[str, Any] | None = None
+            replaces_id = 0
+
+            with self._hud_cv:
+                while (
+                    not self._hud_stop
+                    and not self._hud_pending_closes
+                    and self._hud_pending_main is None
+                    and self._hud_pending_toast is None
+                ):
+                    self._hud_cv.wait()
+
+                if self._hud_stop:
+                    return
+
+                if self._hud_pending_closes:
+                    close_item = self._hud_pending_closes.pop(0)
+                else:
+                    # Respect rate limit <=4/s (except recording which dispatches promptly).
+                    cand = (
+                        self._hud_pending_main
+                        if self._hud_pending_main is not None
+                        else self._hud_pending_toast
+                    )
+                    assert cand is not None
+                    now = time.monotonic()
+                    if cand["state"] != "recording":
+                        wait_s = (self._hud_last_send_ts + HUD_MIN_INTERVAL_SEC) - now
+                        if wait_s > 0.0:
+                            self._hud_cv.wait(timeout=wait_s)
+                            continue
+                    if self._hud_pending_main is not None:
+                        notify_item = self._hud_pending_main
+                        self._hud_pending_main = None
+                        replaces_id = self._hud_main_id
+                    elif self._hud_pending_toast is not None:
+                        notify_item = self._hud_pending_toast
+                        self._hud_pending_toast = None
+                        replaces_id = self._hud_toast_id
+
+            if close_item is not None:
+                slot, gen, nid = close_item
+                now = time.monotonic()
+                if now >= self._hud_backoff_until:
+                    ok = self._run_gdbus_close(nid)
+                    if ok:
+                        self._record_hud_success()
+                    else:
+                        self._record_hud_failure()
+                with self._hud_cv:
+                    if slot == "main" and self._hud_main_gen == gen and self._hud_main_id == nid:
+                        self._hud_main_id = 0
+                    elif slot == "toast" and self._hud_toast_gen == gen and self._hud_toast_id == nid:
+                        self._hud_toast_id = 0
+                continue
+
+            if notify_item is None:
+                continue
+
+            now = time.monotonic()
+            if now < self._hud_backoff_until:
+                continue
+
+            ok, new_id = self._run_gdbus_notify(
+                replaces_id=replaces_id,
+                summary=str(notify_item["summary"]),
+                expire_ms=int(notify_item["expire_ms"]),
+            )
+            self._hud_last_send_ts = time.monotonic()
+            if not ok:
+                self._record_hud_failure()
+                continue
+            self._record_hud_success()
+
+            slot = str(notify_item["slot"])
+            gen = int(notify_item["gen"])
+            exp_ms = int(notify_item["expire_ms"])
+            with self._hud_cv:
+                eff_id = new_id if (new_id is not None and new_id > 0) else replaces_id
+                if slot == "main":
+                    if self._hud_main_gen == gen:
+                        self._hud_main_id = eff_id
+                        if exp_ms > 0:
+                            self._schedule_hud_auto_close_locked("main", gen, exp_ms)
+                    elif self._hud_pending_main is not None:
+                        if eff_id > 0:
+                            self._hud_main_id = eff_id
+                    elif eff_id > 0:
+                        self._hud_pending_closes.append(("main", self._hud_main_gen, eff_id))
+                else:
+                    if self._hud_toast_gen == gen:
+                        self._hud_toast_id = eff_id
+                        if exp_ms > 0:
+                            self._schedule_hud_auto_close_locked("toast", gen, exp_ms)
+                    elif self._hud_pending_toast is not None:
+                        if eff_id > 0:
+                            self._hud_toast_id = eff_id
+                    elif eff_id > 0:
+                        self._hud_pending_closes.append(("toast", self._hud_toast_gen, eff_id))
+
+    # ------------------------------------------------------------------
+    # Lightweight PCM sine beep (pacat / pw-cat)
+    # ------------------------------------------------------------------
+
+    def beep(self, kind: str) -> None:
+        if not self.cfg.audio.beep or self._closed:
+            return
+        pacat = self._which("pacat")
+        pw_cat = None if pacat else self._which("pw-cat")
+        if not pacat and not pw_cat:
+            return
+        if not self._beep_lock.acquire(blocking=False):
+            return
+
+        freq = _BEEP_FREQS_HZ.get((kind or "").strip().lower(), 440.0)
+        pcm = _generate_sine_pcm16(freq)
+        cmd = (
+            [pacat, "--playback", "--format=s16le", f"--rate={BEEP_SAMPLE_RATE}", "--channels=1", "--raw"]
+            if pacat
+            else [pw_cat, "--playback", "--format", "s16", "--rate", str(BEEP_SAMPLE_RATE), "--channels", "1", "-"]
+        )
+        pulse_env = _build_linux_pulse_env(self.env)
+
+        def _play() -> None:
+            try:
+                subprocess.run(
+                    cmd,
+                    input=pcm,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    close_fds=True,
+                    env=pulse_env,
+                    timeout=BEEP_TIMEOUT_SEC,
+                    check=False,
+                )
+            except (OSError, subprocess.SubprocessError):
+                pass
+            finally:
+                self._beep_lock.release()
+
+        th = threading.Thread(target=_play, name="avi-linux-beep", daemon=True)
+        self._register_bg_thread(th)
+        try:
+            th.start()
+        except Exception:
+            self._beep_lock.release()
+
+    # ------------------------------------------------------------------
+    # Teardown
+    # ------------------------------------------------------------------
+
+    def close(self) -> None:
+        self._closed = True
+        self._on_event = None
+        self.cancel_recording()
+
+        with self._hud_cv:
+            self._hud_stop = True
+            for slot in list(self._hud_timers.keys()):
+                self._cancel_hud_timer_locked(slot)
+            open_main = self._hud_main_id
+            open_toast = self._hud_toast_id
+            self._hud_main_id = 0
+            self._hud_toast_id = 0
+            self._hud_pending_main = None
+            self._hud_pending_toast = None
+            self._hud_pending_closes.clear()
+            hud_worker = self._hud_worker
+            self._hud_worker = None
+            self._hud_cv.notify_all()
+
+        if hud_worker is not None and hud_worker.is_alive() and hud_worker is not threading.current_thread():
+            hud_worker.join(timeout=1.0)
+        if time.monotonic() >= self._hud_backoff_until:
+            for nid in (open_main, open_toast):
+                if nid > 0:
+                    self._run_gdbus_close(nid, timeout_sec=min(HUD_CLOSE_TIMEOUT_SEC, 0.3))
+
+        cur = threading.current_thread()
+        for th in list(self._bg_threads):
+            if th is not cur and th.is_alive():
+                th.join(timeout=0.5)
+        self._bg_threads.clear()
+
+    stop = close
+
+
+# ---------------------------------------------------------------------------
+# Read-only Linux host diagnostics (2.5s single monotonic deadline)
+# ---------------------------------------------------------------------------
+
+
+def probe_linux_host(
+    cfg: Config | None = None,
+    env: Mapping[str, str] | None = None,
+    *,
+    deadline: float | None = None,
+) -> dict[str, Any]:
+    """Read-only Linux host diagnostic probe (shared 2.5s monotonic deadline, never touches clipboard/mic)."""
+    eff_cfg = cfg if cfg is not None else Config()
+    eff_env = dict(os.environ if env is None else env)
+    eff_deadline = (
+        deadline if deadline is not None else (time.monotonic() + LINUX_PROBE_HOST_BUDGET_SEC)
+    )
+    sess = detect_linux_session(eff_env)
+
+    def _find_tool(name: str) -> str:
+        return shutil.which(name, path=eff_env.get("PATH")) or ""
+
+    ffmpeg_bin = ""
+    try:
+        ffmpeg_bin = _find_tool("ffmpeg") or resolve_ffmpeg_bin()
+    except Exception:
+        ffmpeg_bin = ""
+
+    tools = {
+        "ffmpeg": ffmpeg_bin,
+        "pactl": _find_tool("pactl"),
+        "wl_copy": _find_tool("wl-copy"),
+        "xclip": _find_tool("xclip"),
+        "xdotool": _find_tool("xdotool"),
+        "xprop": _find_tool("xprop"),
+        "gdbus": _find_tool("gdbus"),
+        "gsettings": _find_tool("gsettings"),
+        "tmux": resolve_tmux_bin(eff_env),
+        "pacat": _find_tool("pacat"),
+        "pw_cat": _find_tool("pw-cat"),
+    }
+
+    if sess.kind == "wayland":
+        delivery_mode = "wayland_clipboard_only"
+    elif sess.kind == "x11":
+        delivery_mode = "x11_auto_paste" if (tools["xclip"] and tools["xdotool"]) else "x11_clipboard_only"
+    else:
+        delivery_mode = "non_desktop"
+
+    info: dict[str, Any] = {
+        "session_kind": sess.kind,
+        "desktop": sess.desktop,
+        "session_reason": sess.reason,
+        "wayland_display": sess.wayland_display,
+        "x11_display": sess.x11_display,
+        "is_desktop": sess.kind in ("wayland", "x11"),
+        "delivery_mode": delivery_mode,
+        "tools": tools,
+        "ui_lang": resolve_ui_language(eff_cfg.ui.language, env=eff_env),
+        # Audio defaults
+        "pulse_ok": False,
+        "pulse_error": "",
+        "configured_source": (eff_cfg.audio.linux_source or "default").strip(),
+        "default_source": "",
+        "default_is_monitor": False,
+        "selected_source": "",
+        "selected_reason": "",
+        "non_monitor_source_count": 0,
+        "audio_sources": [],
+        "has_physical_mic": False,
+        # Hotkey defaults
+        "hotkey_status": {"skipped": True, "reason": sess.kind},
+        # Tmux defaults
+        "tmux_active": bool((eff_env.get("TMUX") or "").strip()),
+        "tmux_clients": 0,
+        "tmux_panes": 0,
+        # Notification defaults
+        "notify_ok": False,
+        "notify_skipped": sess.kind not in ("wayland", "x11"),
+        "notify_server": "",
+        "notify_error": "",
+    }
+
+    # 1. Audio probe via pactl (cap 800ms within shared deadline)
+    if tools["pactl"]:
+        audio_cap = _step_timeout(0.8, eff_deadline)
+        if audio_cap is not None:
+            p_ok, def_src, sources, p_err = _probe_pulse_with_pactl(
+                tools["pactl"],
+                env=eff_env,
+                deadline=min(eff_deadline, time.monotonic() + audio_cap),
+            )
+            info["pulse_ok"] = p_ok
+            info["pulse_error"] = redact_secrets(p_err, eff_env, cfg=eff_cfg) if p_err else ""
+            info["default_source"] = def_src
+            non_mon = filter_non_monitor_sources(sources)
+            info["non_monitor_source_count"] = len(non_mon)
+            info["audio_sources"] = [s.name for s in sources]
+            info["has_physical_mic"] = len(non_mon) > 0
+            def_obj = next((s for s in sources if s.name == def_src), None)
+            info["default_is_monitor"] = (
+                bool(def_obj.is_monitor) if def_obj is not None else is_monitor_source_name(def_src)
+            )
+            if p_ok:
+                cfg_s = (eff_cfg.audio.linux_source or "default").strip()
+                env_s = (eff_env.get("PULSE_SOURCE") or "").strip()
+                eff_s = cfg_s if (cfg_s and cfg_s.lower() != "default") else (env_s or "default")
+                sel, sel_reason = select_pulse_input_source(
+                    sources, default_source=def_src, configured_source=eff_s, allow_monitor=False
+                )
+                info["selected_source"] = sel.name if sel is not None else ""
+                info["selected_reason"] = sel_reason
+    else:
+        info["pulse_error"] = "pactl not found (install pulseaudio-utils)"
+
+    # 2. GNOME hotkey status (cap 500ms, desktop GNOME only)
+    if sess.kind in ("wayland", "x11"):
+        if sess.desktop == "gnome":
+            hk_cap = _step_timeout(0.5, eff_deadline)
+            if hk_cap is not None:
+                info["hotkey_status"] = get_gnome_hotkey_status(
+                    env=eff_env, deadline=min(eff_deadline, time.monotonic() + hk_cap)
+                )
+            else:
+                info["hotkey_status"] = {"ok": False, "error": "deadline_exceeded"}
+        else:
+            info["hotkey_status"] = {"skipped": True, "reason": f"desktop:{sess.desktop}"}
+
+    # 3. tmux snapshot (cap 400ms, read-only)
+    if tools["tmux"]:
+        tmux_cap = _step_timeout(0.4, eff_deadline)
+        if tmux_cap is not None:
+            snap = probe_tmux_snapshot(
+                env=eff_env,
+                timeout_sec=min(0.3, tmux_cap),
+                total_timeout_sec=tmux_cap,
+            )
+            info["tmux_clients"] = len(snap.clients)
+            info["tmux_panes"] = len(snap.panes)
+
+    # 4. D-Bus Notifications online check (read-only GetServerInformation, cap 400ms, desktop only)
+    if sess.kind in ("wayland", "x11"):
+        if tools["gdbus"]:
+            not_cap = _step_timeout(0.4, eff_deadline)
+            if not_cap is not None:
+                try:
+                    np = subprocess.run(
+                        [
+                            tools["gdbus"],
+                            "call",
+                            "--session",
+                            "--dest",
+                            "org.freedesktop.Notifications",
+                            "--object-path",
+                            "/org/freedesktop/Notifications",
+                            "--method",
+                            "org.freedesktop.Notifications.GetServerInformation",
+                        ],
+                        stdin=subprocess.DEVNULL,
+                        capture_output=True,
+                        text=True,
+                        env=eff_env,
+                        timeout=not_cap,
+                        check=False,
+                    )
+                    if np.returncode == 0:
+                        info["notify_ok"] = True
+                        info["notify_server"] = (np.stdout or "").strip()
+                    else:
+                        info["notify_error"] = redact_secrets(
+                            (np.stderr or np.stdout or f"rc={np.returncode}").strip(),
+                            eff_env,
+                            cfg=eff_cfg,
+                        )
+                except (OSError, subprocess.SubprocessError) as exc:
+                    info["notify_error"] = redact_secrets(str(exc), eff_env, cfg=eff_cfg)
+            else:
+                info["notify_error"] = "deadline_exceeded"
+        else:
+            info["notify_error"] = "gdbus not found (install libglib2.0-bin)"
+
+    return info
+
+
+__all__ = [
+    "BEEP_DURATION_MS",
+    "BEEP_SAMPLE_RATE",
+    "BEEP_TIMEOUT_SEC",
+    "HUD_BACKOFF_INITIAL_SEC",
+    "HUD_BACKOFF_MAX_SEC",
+    "HUD_CLOSE_TIMEOUT_SEC",
+    "HUD_GDBUS_TIMEOUT_SEC",
+    "HUD_MIN_INTERVAL_SEC",
+    "LINUX_BT_FFMPEG_STARTUP_TIMEOUT_SEC",
+    "LINUX_DELIVER_BUDGET_SEC",
+    "LINUX_EXPLICIT_TMUX_PROBE_CAP_SEC",
+    "LINUX_FFMPEG_STALL_TIMEOUT_SEC",
+    "LINUX_FFMPEG_STARTUP_TIMEOUT_SEC",
+    "LINUX_FG_PROBE_BUDGET_SEC",
+    "LINUX_PROBE_HOST_BUDGET_SEC",
+    "LINUX_SOURCE_CACHE_TTL_SEC",
+    "LinuxPlatform",
+    "X11_CLIPBOARD_MAX_PNG_BYTES",
+    "X11_CLIPBOARD_MAX_TEXT_BYTES",
+    "X11_PASTE_SETTLE_SEC",
+    "X11_RESTORE_MIN_REMAINING_SEC",
+    "get_gnome_hotkey_status",
+    "probe_linux_host",
+    "remove_gnome_hotkeys",
+    "setup_gnome_hotkeys",
+    "validate_linux_desktop_session",
+]

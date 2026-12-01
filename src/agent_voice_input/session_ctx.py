@@ -3141,12 +3141,17 @@ class SessionTracker:
             or self._tmux_socket_name
         )
 
-    def _probe_tmux(self, rt_dirs: Sequence[Path] = ()) -> TmuxServerSnapshot:
+    def _probe_tmux(
+        self, rt_dirs: Sequence[Path] = (), *, explicit_socket: str = ""
+    ) -> TmuxServerSnapshot:
         if self._tmux_probe_fn is not None:
             try:
                 return self._tmux_probe_fn()
             except Exception:
                 return TmuxServerSnapshot()
+        eff_sock = (explicit_socket or "").strip()
+        if eff_sock and _is_live_owned_socket(eff_sock):
+            return probe_tmux_snapshot(env=self.env, tmux_socket=eff_sock)
         # Synthetic fake-/proc or proc_root=None tests without an explicit tmux override must never touch host tmux
         if self.proc_root != Path("/proc") and not self._has_explicit_tmux_override():
             return TmuxServerSnapshot()
@@ -5131,7 +5136,9 @@ class SessionTracker:
                 tmux_snap: TmuxServerSnapshot | None = None
                 pinned_tmux_target: tuple[TmuxClientInfo, TmuxPaneInfo] | None = None
                 if orig_tmux_pane:
-                    tmux_snap = self._probe_tmux(rt_dirs=rt_dirs)
+                    tmux_snap = self._probe_tmux(
+                        rt_dirs=rt_dirs, explicit_socket=orig_tmux_sock
+                    )
                     check_target = self._select_active_tmux_target(
                         tmux_snap,
                         window_title,
