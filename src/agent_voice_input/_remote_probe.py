@@ -46,7 +46,7 @@ COLD_START_TOP_K = 5
 COLD_START_CODEX_SCAN_LIMIT = 100
 COLD_START_AGY_SCAN_LIMIT = 48
 COLD_START_CLAUDE_PROJ_SCAN_LIMIT = 64
-COLD_START_MAX_ENTRIES_PER_SOURCE = 2048
+COLD_START_MAX_ENTRIES_PER_SOURCE = 16384
 COLD_START_MAX_META_BYTES = 8 * 1024 * 1024
 COLD_START_MAX_SCAN_SEC = 5.0
 COLD_START_REMOTE_MAX_SCAN_SEC = 3.0
@@ -2906,6 +2906,38 @@ def _scan_agy_cli_db_for_prior(
                                 raw_matched.append((_safe_mtime(safe_tp), cid_low, safe_tp, first_cwd))
                     if db_incomplete:
                         break
+            if not db_incomplete and like_pats:
+                veto_conds: list[str] = []
+                if "parent_conversation_id" in cols:
+                    veto_conds.append(
+                        "(parent_conversation_id IS NOT NULL AND TRIM(parent_conversation_id) != '')"
+                    )
+                if "agent_name" in cols:
+                    veto_conds.append("TRIM(COALESCE(agent_name, '')) = 'avi-refiner'")
+                if veto_conds:
+                    veto_sql = (
+                        "SELECT conversation_id FROM conversation_summaries WHERE "
+                        + " OR ".join(veto_conds)
+                    )
+                    with contextlib.closing(conn.execute(veto_sql)) as vcur:
+                        v_rows = 0
+                        while True:
+                            if budget.expired():
+                                db_incomplete = True
+                                break
+                            vbatch = vcur.fetchmany(256)
+                            if not vbatch:
+                                break
+                            for (raw_vcid,) in vbatch:
+                                v_rows += 1
+                                if (v_rows & 63) == 0 and budget.expired():
+                                    db_incomplete = True
+                                    break
+                                vcid_low = str(raw_vcid or "").strip().lower()
+                                if vcid_low and vcid_low not in seen_cids:
+                                    vetoed_cids.add(vcid_low)
+                            if db_incomplete:
+                                break
     except Exception:
         budget.transient_error = True
         return [], set(), "transient_error"

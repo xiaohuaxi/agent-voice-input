@@ -7709,6 +7709,104 @@ class TestColdStartBudgetAndAgyDiskSupplement(unittest.TestCase):
             self.assertEqual([c["session_id"] for c in cands_preserved], [cid_db])
             self.assertTrue(budget_exp.incomplete)
 
+    def test_agy_db_skips_known_subagents_and_handles_2500_plus_brain_dirs(self) -> None:
+        self.assertEqual(rp_mod.COLD_START_MAX_ENTRIES_PER_SOURCE, 16384)
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td) / "home"
+            real_repo = Path(td) / "work" / "real-target-repo"
+            other_repo = Path(td) / "work" / "unrelated-other-repo"
+            real_repo.mkdir(parents=True)
+            other_repo.mkdir(parents=True)
+            link_repo = Path(td) / "work" / "alias-link-name"
+            link_repo.symlink_to(real_repo)
+
+            now = time.time()
+            broot = home / ".gemini" / "antigravity-cli" / "brain"
+            broot.mkdir(parents=True)
+
+            # Populate 2,500 DB-known subagents / avi-refiner sessions under brain/ (exceeds legacy 2048 cap)
+            db_rows: list[tuple[str, str, str, int, str, str]] = []
+            other_uri = json.dumps([other_repo.resolve().as_uri()])
+            for idx in range(2300):
+                cid = f"10000000-0000-4000-8000-{idx:012d}"
+                (broot / cid).mkdir()
+                db_rows.append(
+                    (cid, other_uri, "99999999-0000-4000-8000-000000000000", 1, "CORTEX_TRAJECTORY_SOURCE_CLI", "")
+                )
+            for idx in range(200):
+                cid = f"20000000-0000-4000-8000-{idx:012d}"
+                (broot / cid).mkdir()
+                db_rows.append((cid, other_uri, "", 0, "CORTEX_TRAJECTORY_SOURCE_CLI", "avi-refiner"))
+
+            # 1) Unindexed fresh root session on real_repo (not in DB at all)
+            cid_unindexed = "aaaaaaaa-1111-4111-8111-111111111111"
+            _write_agy_jsonl(
+                home,
+                str(real_repo),
+                cid_unindexed,
+                _make_rich_turns("FreshUnindexedRoot", pairs=2, pad_chars=450),
+                mtime=now - 5,
+            )
+
+            # 2) DB-indexed root session stored under real_repo URI, queried via symlink alias (different basename)
+            cid_symlink = "bbbbbbbb-2222-4222-8222-222222222222"
+            _write_agy_jsonl(
+                home,
+                str(real_repo),
+                cid_symlink,
+                _make_rich_turns("SymlinkedDbRoot", pairs=2, pad_chars=450),
+                mtime=now - 10,
+            )
+            db_rows.append(
+                (
+                    cid_symlink,
+                    json.dumps([real_repo.resolve().as_uri()]),
+                    "",
+                    0,
+                    "CORTEX_TRAJECTORY_SOURCE_CLI",
+                    "",
+                )
+            )
+
+            db_path = home / ".gemini" / "antigravity-cli" / "conversation_summaries.db"
+            conn = sqlite3.connect(str(db_path))
+            conn.execute(
+                "CREATE TABLE conversation_summaries "
+                "(conversation_id TEXT, workspace_uris TEXT, parent_conversation_id TEXT, "
+                "nesting_depth INTEGER, source TEXT, agent_name TEXT)"
+            )
+            conn.executemany("INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?)", db_rows)
+            conn.commit()
+            conn.close()
+
+            # Default entry cap (16384): completes cleanly and finds both unindexed + symlinked root sessions
+            disc_default = rp_mod.discover_cli_prior_sessions_with_status(str(link_repo), home=home)
+            self.assertEqual(disc_default.status, "complete")
+            self.assertEqual({c["session_id"] for c in disc_default.candidates}, {cid_unindexed, cid_symlink})
+
+            # Tight entry cap (max_entries_per_source=10): proves all 2,500 DB-known subagent/avi-refiner
+            # directories are skipped in memory before consuming dir_entries_seen or disk stat!
+            disc_tight = rp_mod.discover_cli_prior_sessions_with_status(
+                str(link_repo),
+                home=home,
+                max_entries_per_source=10,
+            )
+            self.assertEqual(disc_tight.status, "complete")
+            self.assertEqual({c["session_id"] for c in disc_tight.candidates}, {cid_unindexed, cid_symlink})
+
+            # Budget expiry during the secondary veto SQL query fails safe as scan_incomplete
+            mono_calls = [0]
+
+            def _expire_on_second_query() -> float:
+                mono_calls[0] += 1
+                # Calls 1..3 cover budget init + primary query; call 4+ expires inside veto_sql
+                return 0.0 if mono_calls[0] <= 3 else 10.0
+
+            with patch.object(rp_mod.time, "monotonic", side_effect=_expire_on_second_query):
+                b_exp = rp_mod._PriorScanBudget(max_scan_sec=1.0)
+                _, _, st_exp = rp_mod._scan_agy_cli_db_for_prior(str(link_repo), home, wsl=False, budget=b_exp)
+            self.assertEqual(st_exp, "scan_incomplete")
+
 
 if __name__ == "__main__":
     unittest.main()
