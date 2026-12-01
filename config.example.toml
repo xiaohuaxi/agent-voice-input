@@ -150,7 +150,9 @@ effort = ""
 # Aliases accepted: "doubao"/"volc"/"ark" -> "volcengine", "bailian" -> "dashscope"
 # "auto" prefers confirmed local `codex` ChatGPT subscription login (zero extra API billing), then:
 #   openrouter -> deepseek -> dashscope -> gemini -> volcengine -> openai -> groq -> siliconflow
-# (falls back cleanly to "off" if no Stage 2 credentials exist; "agy" is explicit opt-in only).
+# (then Codex keyring/api_key fallback, else "off").
+# "agy" is explicit opt-in only: its OS-keyring login & billing mode (subscription vs. GCP pay-as-you-go /
+# useG1Credits / GEMINI_API_KEY) cannot be verified offline without spawning a resident `agy acp` subprocess.
 # Built-in default models:
 # - codex             -> "gpt-6-luna" (stateless HTTP /responses; auto-falls back if unavailable on account; never enables Fast mode)
 # - agy               -> "gemini-3.8-flash" (explicit-only local `agy acp` zero-tool text refiner; default effort = "low")

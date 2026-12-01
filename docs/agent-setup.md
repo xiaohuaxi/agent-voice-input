@@ -73,7 +73,7 @@ Read `init`'s stdout carefully: it runs a zero-network local check of existing e
 ### Step 4: Credentials, Provider Routing & Proxy
 
 - **`asr.provider = "auto"`** priority: `dashscope -> doubao -> deepseek -> openai -> gemini -> groq -> openrouter -> siliconflow`.
-- **`refiner.provider = "auto"`** priority: local `codex` CLI in `chatgpt` subscription login mode first (never enables Fast mode), then API-key providers `openrouter -> deepseek -> dashscope -> gemini -> volcengine -> openai -> groq -> siliconflow`, then `codex` in `keyring` / `api_key` mode, else `"off"`. Set `refiner.provider = "codex"` explicitly to pin Codex when other API keys are configured. (`agy` is explicit opt-in only via `refiner.provider = "agy"`.)
+- **`refiner.provider = "auto"`** priority: local `codex` CLI in `chatgpt` subscription login mode first (never enables Fast mode), then API-key providers `openrouter -> deepseek -> dashscope -> gemini -> volcengine -> openai -> groq -> siliconflow`, then `codex` in `keyring` / `api_key` mode, else `"off"`. Set `refiner.provider = "codex"` explicitly to pin Codex when other API keys are configured. (`agy` is explicit opt-in only via `refiner.provider = "agy"`—excluded from `auto` because its OS-keyring login and subscription vs. pay-as-you-go billing state cannot be verified offline without spawning a resident `agy acp` subprocess.)
 - **OpenRouter defaults**: Two-stage `microsoft/mai-transcribe-2` (~`$0.10/hr`, native `keyterms`) + `google/gemini-3.8-flash` (`effort = "low"`). Prefer two-stage over single-hop on OpenRouter.
 
 **Credential checklist**:

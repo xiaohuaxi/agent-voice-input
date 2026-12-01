@@ -60,7 +60,8 @@
 ### 内置 `auto` 自动选路顺序
 
 - **`asr.provider = "auto"`**（默认）：按 `dashscope -> doubao -> deepseek -> openai -> gemini -> groq -> openrouter -> siliconflow` 顺序选用首个已配置凭据的渠道。
-- **`refiner.provider = "auto"`**（默认）：仅当本机 `codex` CLI 为 `chatgpt` 订阅登录态时将其排在最前（绝不开 Fast）；否则按 `openrouter -> deepseek -> dashscope -> gemini -> volcengine -> openai -> groq -> siliconflow` 顺序选用常规 API Key 渠道；若以上均未配置，再回落至 `codex` 的 `keyring` / `api_key` 模式；无可用凭据时降级为 `"off"`。如需固定走 Codex，请显式配置 `refiner.provider = "codex"`。（`agy` 仅通过 `refiner.provider = "agy"` 显式启用。）
+- **`refiner.provider = "auto"`**（默认）：仅当本机 `codex` CLI 为 `chatgpt` 订阅登录态时将其排在最前（绝不开 Fast）；否则按 `openrouter -> deepseek -> dashscope -> gemini -> volcengine -> openai -> groq -> siliconflow` 顺序选用常规 API Key 渠道；若以上均未配置，再回落至 `codex` 的 `keyring` / `api_key` 模式；无可用凭据时降级为 `"off"`。如需固定走 Codex，请显式配置 `refiner.provider = "codex"`。
+  - **为什么 `agy` 不参与 `auto`**：`agy` 默认将凭据保存在操作系统原生密钥环（macOS Keychain / Linux Secret Service / Windows Credential Manager），且同时支持订阅、GCP 按量付费、`useG1Credits` 与 `GEMINI_API_KEY`；在不拉起本地常驻 `agy acp` 子进程的前提下无法离线准确确认其是否已登录且不触发额外计费，因此仅通过 `refiner.provider = "agy"` 显式启用。
 
 > **Codex 订阅说明**：当 `refiner.provider = "auto"` 检测到本机已登录 Codex 时，会默认复用你的 Codex 订阅额度做纯文本精修，无需额外 API 费用。订阅请求仅发往官方 `chatgpt.com` 端点；若登录过期或上游协议变化，只会安全回退为直接贴出语音识别原稿，绝不擅自切去扣费 API。
 

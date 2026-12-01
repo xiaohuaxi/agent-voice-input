@@ -35,7 +35,8 @@ def _render_init_config_toml(
         '# Thinking budget: "" (recommended low-latency default: "none") | "default" | "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max"\n'
         '# effort = ""\n\n'
         "[refiner]\n"
-        '# "auto" prefers local `codex` login, then configured API keys (openrouter -> deepseek -> dashscope -> gemini -> ...), or falls back to "off"\n'
+        '# "auto" prefers confirmed local `codex` ChatGPT subscription login, then configured API keys (openrouter -> deepseek -> dashscope -> gemini -> ...), or falls back to "off"\n'
+        '# To reuse a local Antigravity CLI (`agy`) login instead, set provider = "agy" explicitly (excluded from "auto" because OS-keyring login/billing mode cannot be verified offline)\n'
         f'provider = "{refiner_provider}"\n\n'
         '# Thinking budget: "" (recommended default: "low" for codex/agy/openai/openrouter, "none" elsewhere) | "default" | "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max"\n'
         '# effort = ""\n\n'

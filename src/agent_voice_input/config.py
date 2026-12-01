@@ -164,6 +164,14 @@ ASR_AUTO_PRIORITY: tuple[str, ...] = (
     "siliconflow",
 )
 
+# Deliberate exclusion: "agy" is NOT in REFINER_AUTO_PRIORITY (or auto selection).
+# Unlike Codex (whose auth.json explicitly separates ChatGPT subscription from API-key
+# billing), `agy` stores credentials in the OS keyring (macOS Keychain / Linux Secret
+# Service / Windows Credential Manager) and also supports pay-as-you-go modes (GCP
+# pay-as-you-go, `useG1Credits`, or `modelProvider="gemini"` + `GEMINI_API_KEY`).
+# Without spawning a resident `agy acp` subprocess, its login and billing state cannot
+# be verified offline, so auto-selecting it risks startup failures or unintended billing.
+# Re-evaluate only if `agy` exposes a stable, zero-subprocess offline auth/billing contract.
 REFINER_AUTO_PRIORITY: tuple[str, ...] = (
     "openrouter",
     "deepseek",
@@ -3721,6 +3729,9 @@ def select_refiner_provider(
     if inferred is not None:
         return inferred
 
+    # Only auto-prefer Codex when offline auth.json proves ChatGPT subscription mode;
+    # keyring (unverified offline) and api_key modes fall back after explicit API keys.
+    # `agy` is intentionally never auto-selected (see REFINER_AUTO_PRIORITY note above).
     codex_mode = detect_codex_local_auth_mode(env)
     if codex_mode == "chatgpt":
         return "codex"
