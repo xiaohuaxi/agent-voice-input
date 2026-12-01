@@ -261,7 +261,9 @@
 5. **原生 Gemini 单跳定向补测与后续模型持续跟踪**：主力 ASR / 精修组合及百炼热词上限、OpenRouter 默认 ASR 已在 `v0.18.1` 完成真录音实测收口；后续依托仓外隔离时间点回放基线持续补测原生 Gemini 单跳路径及新一代低延迟模型。
 6. **桌面版全新空会话首轮上下文关联**：在 Antigravity 2.0 与 ChatGPT/Codex 统一桌面端中，新建空对话在首句生成标题前尚无窗口级目录线索，当前保持宁缺毋滥防跨仓串台；后续视桌面端暴露活跃工作区/会话 ID 机制再评估零猜测首轮绑定。
 7. **桌面端后续扩展**：跟进 WSL2 跨系统读取 Windows 宿主机桌面 App 上下文（macOS Claude 桌面版 Code / Cowork 本地会话绑定已于 `v0.15.0` 正式发布）。
-8. **脱离 WSL 的原生 Windows 独立运行**：覆盖未安装 WSL 的纯 Windows 桌面端用户，原生本地直读 Windows 宿主机 `.codex/`、`.gemini/` 与 Claude 会话目录并复用原生 WASAPI 采集与热键/HUD 桥接；针对同时使用 WSL 终端与 Windows 桌面 App 的混合用户，优先评估「原生 Windows 单守护进程 + 轻量 `wsl.exe` 探针（复用现有 SSH 远端探针模型）」的单热键共存架构，避免双系统热键状态机跳跃冲突。
+8. **Antigravity 2.0 桌面版 ↔ CLI 同精确目录冷启动先验互通**：当前 Antigravity 2.0 桌面端已支持读取自身 `~/.gemini/antigravity/brain/` 历史作为冷启动先验，后续可在聚合层合并同精确目录（`rank == 2`）的桌面端与 CLI 历史先验，实现跨形态共享近期项目术语；另注：若后续需要支持在 Antigravity 2.0 桌面端侧边栏直接点开镜像 CLI 会话（`CORTEX_TRAJECTORY_SOURCE_CLI`）的实时会话同步，需另补跨目录直读与并发消歧机制。
+9. **Claude Desktop Cowork ↔ 同精确目录 CLI/Code 冷启动上下文互通**：当 Claude Desktop Cowork 显式绑定单一本地项目目录时，按同精确目录借用近期 CLI / Code 会话历史作为冷启动上下文（严格限定明确单目录绑定、宁缺毋滥），进一步提升专词与项目术语精修体验。
+10. **脱离 WSL 的原生 Windows 独立运行**：覆盖未安装 WSL 的纯 Windows 桌面端用户，原生本地直读 Windows 宿主机 `.codex/`、`.gemini/` 与 Claude 会话目录并复用原生 WASAPI 采集与热键/HUD 桥接；针对同时使用 WSL 终端与 Windows 桌面 App 的混合用户，优先评估「原生 Windows 单守护进程 + 轻量 `wsl.exe` 探针（复用现有 SSH 远端探针模型）」的单热键共存架构，避免双系统热键状态机跳跃冲突。
 
 #### 近期架构复评与技术债跟踪
 

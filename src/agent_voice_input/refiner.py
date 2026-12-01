@@ -4085,6 +4085,7 @@ class AgyRefiner(BaseRefiner):
         track_loaded_session: bool = True,
         warm_backend: bool = False,
         thought_stats_out: list[int] | None = None,
+        on_prompt_dispatch: Callable[[], None] | None = None,
     ) -> tuple[str, str, str, _TokenUsageTuple, int]:
         """Run one ACP turn (reusing the warm ``agy acp`` worker when ``reuse_worker=True``)."""
         t_start = time.monotonic()
@@ -4509,6 +4510,8 @@ class AgyRefiner(BaseRefiner):
                 if track_loaded_session and use_reusable:
                     worker.record_loaded_session(sid, requested_model, effort_key, resolved_model)
 
+            if on_prompt_dispatch is not None:
+                on_prompt_dispatch()
             active_prompt_sid = sid
             try:
                 prompt_res = _unwrap_rpc(
@@ -4812,6 +4815,8 @@ class AgyRefiner(BaseRefiner):
         worker_lock_acquired = False
         worker_busy_marked = False
         keep_worker = False
+        acp_touched_box: list[bool] = [False]
+        local_payload_reject_box: list[bool] = [False]
         pending_thread_commit: list[tuple[str, int, bool]] = []
         effective_used_prior_box: list[bool] = [False]
         thought_stats_box: list[int] = [0, 0]
@@ -4833,6 +4838,7 @@ class AgyRefiner(BaseRefiner):
                 req_timeout: float, _wall_dl: float | None, _is_first: bool
             ) -> tuple[str, _TokenUsageTuple, int]:
                 pending_thread_commit.clear()
+                local_payload_reject_box[0] = False
                 effective_used_prior_box[0] = False
                 thought_stats_box[0] = 0
                 thought_stats_box[1] = 0
@@ -4861,9 +4867,11 @@ class AgyRefiner(BaseRefiner):
 
                 thread_cleared = False
 
-                def _clear_thread_before_acp() -> None:
+                def _clear_thread_state() -> None:
                     nonlocal thread_cleared
-                    # Clear before running ACP so any timeout/cancel/EOF/RPC failure never leaves a dirty thread behind.
+                    # Clear right before dispatching session/prompt (or on explicit conversation expiry)
+                    # so pre-dispatch transient init/spawn errors preserve a still-valid CID, while any
+                    # post-dispatch timeout/cancel/EOF/echo failure never leaves a dirty thread behind.
                     if thread_state is not None and not thread_cleared:
                         thread_cleared = True
                         thread_state.conversation_id = ""
@@ -4898,11 +4906,12 @@ class AgyRefiner(BaseRefiner):
                             kept_prior,
                         )
                     can_commit = (not has_input_vocab) or kept_vocab
-                    _clear_thread_before_acp()
+                    rem_timeout = _remaining_or_timeout()
+                    acp_touched_box[0] = True
                     out_t, new_sid, new_mod, new_usage, new_init_ms = self._run_acp_session(
                         agy_bin=agy_bin,
                         workdir=workdir,
-                        timeout_sec=_remaining_or_timeout(),
+                        timeout_sec=rem_timeout,
                         deadline=wall_attempt_dl,
                         prompt_text=full_prompt,
                         requested_model=requested_model,
@@ -4913,7 +4922,9 @@ class AgyRefiner(BaseRefiner):
                         cancel_token=cancel_token,
                         track_loaded_session=track_sess and can_commit,
                         thought_stats_out=thought_stats_box,
+                        on_prompt_dispatch=_clear_thread_state,
                     )
+                    _clear_thread_state()
                     return out_t, new_sid, new_mod, new_usage, new_init_ms, kept_prior, can_commit
 
                 try:
@@ -4946,12 +4957,13 @@ class AgyRefiner(BaseRefiner):
                             )
                             run_cold = True
                         else:
-                            _clear_thread_before_acp()
                             try:
+                                rem_timeout = _remaining_or_timeout()
+                                acp_touched_box[0] = True
                                 out_txt, sid, res_mod, usage, init_ms = self._run_acp_session(
                                     agy_bin=agy_bin,
                                     workdir=workdir,
-                                    timeout_sec=_remaining_or_timeout(),
+                                    timeout_sec=rem_timeout,
                                     deadline=wall_attempt_dl,
                                     prompt_text=resume_prompt,
                                     requested_model=requested_model,
@@ -4962,7 +4974,9 @@ class AgyRefiner(BaseRefiner):
                                     cancel_token=cancel_token,
                                     track_loaded_session=track_sess,
                                     thought_stats_out=thought_stats_box,
+                                    on_prompt_dispatch=_clear_thread_state,
                                 )
+                                _clear_thread_state()
                                 resumed = True
                                 turn_has_prior = prev_has_prior or any(
                                     b.startswith("<prior_session_reference") for b in delta_blocks
@@ -4971,6 +4985,7 @@ class AgyRefiner(BaseRefiner):
                             except _AgyRpcError as exc:
                                 if exc.source != "conversation":
                                     raise
+                                _clear_thread_state()
                                 thought_stats_box[0] = 0
                                 thought_stats_box[1] = 0
                                 run_cold = True
@@ -4987,6 +5002,8 @@ class AgyRefiner(BaseRefiner):
                         ) = _run_cold_turn()
                         resumed = False
                 except _AgyRpcError as exc:
+                    if exc.source == "payload_too_large" and not acp_touched_box[0]:
+                        local_payload_reject_box[0] = True
                     rkind = "never" if exc.source in _AGY_NON_RETRYABLE_SOURCES else "transient"
                     raise _RefinerAttemptError(str(exc), retry_kind=rkind, error_code=exc.source) from None
 
@@ -5041,6 +5058,9 @@ class AgyRefiner(BaseRefiner):
                     thread_state.effort = effort_key
                     thread_state.prompt_hash = prompt_hash
                     thread_state.has_prior = committed_has_prior
+            elif local_payload_reject_box[0] and not acp_touched_box[0] and not self._closed:
+                # Pure-local budget rejection never touched ACP; keep a healthy shared worker alive.
+                keep_worker = self._idle_ttl_sec > 0
             return res
         finally:
             try:

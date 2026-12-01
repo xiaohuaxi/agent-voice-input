@@ -677,6 +677,24 @@ class Roi2HudClassificationAndRetryTests(unittest.TestCase):
             ),
             "model",
         )
+        # Fixed local prefix 'unknown agy model ' beats broad auth/quota substrings in model names
+        self.assertEqual(
+            _classify_upstream_error(
+                "unknown agy model 'balanced' (available: gemini-4-hydrogen, gemini-4-carbon)"
+            ),
+            "model",
+        )
+        self.assertEqual(
+            _classify_upstream_error(
+                "unknown agy model 'expired-preview' (available: gemini-4-hydrogen)"
+            ),
+            "model",
+        )
+        # Explicit HTTP 401/403/402/429 status codes still take priority, and broad auth/quota keywords work
+        self.assertEqual(_classify_upstream_error("HTTP 401 unknown agy model 'foo'"), "auth")
+        self.assertEqual(_classify_upstream_error("HTTP 429 unknown agy model 'foo'"), "quota")
+        self.assertEqual(_classify_upstream_error("session token expired"), "auth")
+        self.assertEqual(_classify_upstream_error("insufficient balance on account"), "quota")
         self.assertEqual(_classify_upstream_error("unknown model 'gemini-3.8-flash'"), "model")
         self.assertEqual(_classify_upstream_error(""), "unknown")
 

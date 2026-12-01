@@ -1263,8 +1263,10 @@ def _resolve_stage1_context(
                         extra_hw = _dedupe_hotwords_ci([*extra_hw, *zt_prior_hw])
                         st.ctx_fallback = "prior_hotwords"
                     if zt_prior_chunk:
+                        # Keep candidate prior chunk in preparation state only: single-hop marks
+                        # "prior_session" after attaching below, and two-stage reports it from
+                        # RefinerResult.used_prior_session so budget-trimmed priors are not misreported.
                         st.unbound_prior_chunk = zt_prior_chunk
-                        st.ctx_fallback = "prior_session"
                 elif cfg.refiner.cold_start_fallback != "off" and (
                     prior_hw_fn := getattr(tracker, "get_workspace_prior_hotwords", None)
                 ) is not None:

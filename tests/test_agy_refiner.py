@@ -164,6 +164,10 @@ FAKE_AGY_SCRIPT = textwrap.dedent(
         _log({{"event": "rpc", "pid": os.getpid(), "call_idx": call_idx, "method": method, "params": params}})
 
         if method == "initialize":
+            if scenario == "init_fail_on_call2" and call_idx == 2:
+                sys.stderr.write('AGY_ERROR: {{"code": 503, "message": "transient init failure"}}\\n')
+                sys.stderr.flush()
+                sys.exit(3)
             init_res = {{"protocolVersion": 1, "serverInfo": {{"name": "fake-agy"}}}}
             if scenario != "no_list_capability":
                 init_res["agentCapabilities"] = {{"sessionCapabilities": {{"list": {{}}, "resume": {{}}}}}}
@@ -2729,6 +2733,8 @@ class TestAgyRefinerProtocolAndSafety(unittest.TestCase):
                     self.assertEqual(r3.used_fallback, "asr_draft")
                     self.assertEqual(r3.retries, 0)
                     self.assertIn("payload_too_large", r3.warning)
+                    # Confirmed-expired CID MUST be cleared even when cold fallback hits payload_too_large
+                    self.assertEqual(ref._threads[("sess-hot-vs-cold", "agent")].conversation_id, "")
             finally:
                 ref.close()
 
@@ -2783,6 +2789,126 @@ class TestAgyRefinerProtocolAndSafety(unittest.TestCase):
                 self.assertEqual(st_ping, "OK")
             finally:
                 ref.close()
+
+    def test_pre_dispatch_init_error_preserves_cid_and_local_reject_keeps_shared_worker(self) -> None:
+        # 1. P1: transient initialize failure after idle eviction MUST preserve valid CID
+        #    so retry succeeds on hot turn even when a 173K-byte draft only fits hot (not cold)
+        with tempfile.TemporaryDirectory() as td:
+            rt_dir, log_file, env = self._setup_fake_env(td, scenario="init_fail_on_call2")
+            ref = AgyRefiner(
+                Config(refiner=RefinerConfig(provider="agy", max_retries=1, include_git_status=False)),
+                env=env,
+                runtime_dir=rt_dir,
+            )
+            try:
+                r1 = ref.refine("初始短句", session_key="sess-p1-173k", fallback_context="seed ctx")
+                self.assertEqual(r1.used_fallback, "")
+                st = ref._threads[("sess-p1-173k", "agent")]
+                cid1 = st.conversation_id
+                self.assertTrue(cid1)
+                # Simulate idle worker eviction while thread_state retains cid1
+                self.assertEqual(ref.evict_connections(), 1)
+
+                # 173,000 ASCII chars: hot_min (~173.8 KB) <= 175,000 B, while cold head+final (~178+ KB) > 175,000 B
+                draft_173k = "a" * 173_000
+                r2 = ref.refine(draft_173k, session_key="sess-p1-173k", fallback_context="seed ctx")
+                self.assertEqual(r2.used_fallback, "")
+                self.assertEqual(r2.retries, 1)
+                self.assertEqual(st.conversation_id, cid1)
+                self.assertEqual(st.turn_count, 2)
+                self.assertIn(draft_173k, r2.text)
+            finally:
+                ref.close()
+
+            events = _read_jsonl(log_file)
+            spawns = [e for e in events if e["event"] == "spawn"]
+            # spawn 1 (Turn 1), spawn 2 (Turn 2 attempt 1 init fail), spawn 3 (Turn 2 retry hot resume ok)
+            self.assertEqual(len(spawns), 3)
+            call3_rpcs = [e for e in events if e["event"] == "rpc" and e["call_idx"] == 3]
+            self.assertIn("session/resume", [e["method"] for e in call3_rpcs])
+            self.assertNotIn("session/new", [e["method"] for e in call3_rpcs])
+            resume_ev = next(e for e in call3_rpcs if e["method"] == "session/resume")
+            self.assertEqual(resume_ev["params"]["sessionId"], cid1)
+
+        # 2. P2-1: pure-local payload_too_large (hot required, hot delta->cold, cold eviction)
+        #    MUST keep healthy shared worker alive so other sessions & next turn stay hot (zero respawn/resume)
+        class _MutableTracker:
+            has_bound_session = True
+
+            def __init__(self) -> None:
+                self.chunks: dict[str, list[str]] = {}
+
+            def get_refiner_context_with_prior(self, session_key: str, **_kw: object) -> tuple[str, list[str], str]:
+                return "", list(self.chunks.get(session_key, [])), ""
+
+            def get_state(self, session_key: str) -> object:
+                return object() if session_key in self.chunks else None
+
+        with tempfile.TemporaryDirectory() as td:
+            rt_dir, log_file, env = self._setup_fake_env(td)
+            tracker = _MutableTracker()
+            tracker.chunks["sess-shared-A"] = ["[Speaker]\n块A1"]
+            tracker.chunks["sess-shared-B"] = ["[Speaker]\n块B1"]
+            ref = AgyRefiner(
+                Config(refiner=RefinerConfig(provider="agy", max_retries=1, include_git_status=False)),
+                env=env,
+                runtime_dir=rt_dir,
+                idle_ttl_sec=60.0,
+            )
+            try:
+                ra1 = ref.refine("A首句", session_key="sess-shared-A", tracker=tracker)  # type: ignore[arg-type]
+                rb1 = ref.refine("B首句", session_key="sess-shared-B", tracker=tracker)  # type: ignore[arg-type]
+                self.assertEqual((ra1.used_fallback, rb1.used_fallback), ("", ""))
+                worker_before = ref._worker
+                self.assertIsNotNone(worker_before)
+                pid_before = worker_before.proc.pid  # type: ignore[union-attr]
+                cid_a = ref._threads[("sess-shared-A", "agent")].conversation_id
+                cid_b = ref._threads[("sess-shared-B", "agent")].conversation_id
+                rpcs_before = len([e for e in _read_jsonl(log_file) if e["event"] == "rpc"])
+
+                # Case A: hot-turn required payload > 175KB
+                huge_draft = "x" * 180_000
+                ra_hot = ref.refine(huge_draft, session_key="sess-shared-A", tracker=tracker)  # type: ignore[arg-type]
+                self.assertEqual(ra_hot.used_fallback, "asr_draft")
+                self.assertIn("payload_too_large", ra_hot.warning)
+                self.assertIs(ref._worker, worker_before)
+                self.assertEqual(ref._threads[("sess-shared-A", "agent")].conversation_id, cid_a)
+
+                # Case B: hot delta overflows -> cold turn required payload also overflows
+                tracker.chunks["sess-shared-A"] = ["[Speaker]\n块A1", "[Speaker]\n" + ("增量" * 100_000)]
+                ra_delta = ref.refine("a" * 173_000, session_key="sess-shared-A", tracker=tracker)  # type: ignore[arg-type]
+                self.assertEqual(ra_delta.used_fallback, "asr_draft")
+                self.assertIn("payload_too_large", ra_delta.warning)
+                self.assertIs(ref._worker, worker_before)
+                self.assertEqual(ref._threads[("sess-shared-A", "agent")].conversation_id, cid_a)
+
+                # Case C: rolling eviction -> cold turn required payload overflows
+                tracker.chunks["sess-shared-A"] = ["[Speaker]\n完全替换的新块"]
+                ra_evict = ref.refine("a" * 173_000, session_key="sess-shared-A", tracker=tracker)  # type: ignore[arg-type]
+                self.assertEqual(ra_evict.used_fallback, "asr_draft")
+                self.assertIn("payload_too_large", ra_evict.warning)
+                self.assertIs(ref._worker, worker_before)
+
+                # Zero ACP RPCs occurred during all three local rejections
+                self.assertEqual(len([e for e in _read_jsonl(log_file) if e["event"] == "rpc"]), rpcs_before)
+
+                # Follow-up normal turns on sess-shared-B and sess-shared-A both stay hot on exact same worker PID!
+                tracker.chunks["sess-shared-A"] = ["[Speaker]\n块A1"]
+                rb2 = ref.refine("B第二句", session_key="sess-shared-B", tracker=tracker)  # type: ignore[arg-type]
+                ra2 = ref.refine("A第二句", session_key="sess-shared-A", tracker=tracker)  # type: ignore[arg-type]
+                self.assertEqual((rb2.used_fallback, ra2.used_fallback), ("", ""))
+                self.assertIs(ref._worker, worker_before)
+                self.assertEqual(ref._worker.proc.pid, pid_before)  # type: ignore[union-attr]
+                self.assertEqual(ref._threads[("sess-shared-B", "agent")].conversation_id, cid_b)
+                self.assertEqual(ref._threads[("sess-shared-A", "agent")].conversation_id, cid_a)
+            finally:
+                ref.close()
+
+            events = _read_jsonl(log_file)
+            self.assertEqual(len([e for e in events if e["event"] == "spawn"]), 1)
+            post_rpcs = [e["method"] for e in events if e["event"] == "rpc"][rpcs_before:]
+            # Strictly two direct session/prompt calls (zero initialize, session/resume, or set_config_option)
+            self.assertEqual(post_rpcs, ["session/prompt", "session/prompt"])
 
 
 if __name__ == "__main__":

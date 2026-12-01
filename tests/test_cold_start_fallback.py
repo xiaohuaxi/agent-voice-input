@@ -7399,6 +7399,117 @@ class TestR6ColdReviewFixes(unittest.TestCase):
                 )
             self.assertEqual([c["session_id"] for c in res2.candidates], [cl_healthy])
 
+    def test_zero_turn_prior_dropped_by_stage2_refiner_does_not_misreport_prior_session(self) -> None:
+        """P2-2: when Stage 2 trims/drops candidate 0th-turn prior (used_prior_session=False),
+        pipeline summary must NOT report ctx_fallback='prior_session' (preserves 'prior_hotwords' or '')."""
+        from agent_voice_input.daemon_pipeline import (
+            ForegroundWindow,
+            build_pipeline_summary,
+            run_pipeline_once,
+        )
+        from agent_voice_input.refiner import BaseRefiner, RefinerResult
+
+        class _StaticPriorTracker(SessionTracker):
+            def __init__(self, prior_chunk: str, prior_hw: list[str], *, home: Path) -> None:
+                super().__init__(home_dir=home, env={"HOME": str(home)})
+                self._p_chunk = prior_chunk
+                self._p_hw = prior_hw
+
+            @property
+            def last_route_evidence(self) -> Any:
+                return type("_Ev", (), {"zero_turn_cli": "claude", "zero_turn_ambiguous": False})()
+
+            def sync_session(self, *args: Any, **kwargs: Any) -> Any:
+                return None
+
+            def resolve_zero_turn_prior(self, *args: Any, **kwargs: Any) -> tuple[str, list[str]]:
+                return self._p_chunk, list(self._p_hw)
+
+            def build_workspace_hotwords(self, cwd: str) -> list[str]:
+                del cwd
+                return []
+
+        class _FlagRefiner(BaseRefiner):
+            provider_name = "agy"
+
+            def __init__(self, *, used_prior: bool) -> None:
+                self._used_prior = used_prior
+
+            def refine(self, asr_input: Any, **kw: Any) -> RefinerResult:
+                del asr_input, kw
+                return RefinerResult("refined text", "agy", "gemini-4-hydrogen", 5, used_prior_session=self._used_prior)
+
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            repo = home / "proj"
+            repo.mkdir()
+            win = ForegroundWindow(process="Ghostty", title="claude", cwd=str(repo))
+            cfg = Config(
+                refiner=RefinerConfig(provider="agy", cold_start_fallback="auto", include_git_status=False)
+            )
+            # 1. Stage 1 got both prior chunk + prior hotwords, Stage 2 dropped prior -> ctx_fallback == 'prior_hotwords'
+            tr_both = _StaticPriorTracker("[Speaker]\nold", ["KestrelDB"], home=home)
+            res_hw = run_pipeline_once(
+                _make_voiced_wav(),
+                cfg=cfg,
+                env={"HOME": str(home)},
+                tracker=tr_both,
+                asr_provider=_CaptureAsr(text="draft"),
+                refiner=_FlagRefiner(used_prior=False),
+                origin_window=win,
+                dry_run=True,
+            )
+            self.assertTrue(res_hw.ok)
+            self.assertEqual(res_hw.ctx_fallback, "prior_hotwords")
+            self.assertEqual(build_pipeline_summary(1, res_hw, dry_run=True)["ctx_fallback"], "prior_hotwords")
+
+            # 2. Stage 1 got prior chunk ONLY (no prior hotwords), Stage 2 dropped prior -> ctx_fallback == ''
+            tr_chunk_only = _StaticPriorTracker("[Speaker]\nold", [], home=home)
+            res_none = run_pipeline_once(
+                _make_voiced_wav(),
+                cfg=cfg,
+                env={"HOME": str(home)},
+                tracker=tr_chunk_only,
+                asr_provider=_CaptureAsr(text="draft"),
+                refiner=_FlagRefiner(used_prior=False),
+                origin_window=win,
+                dry_run=True,
+            )
+            self.assertTrue(res_none.ok)
+            self.assertEqual(res_none.ctx_fallback, "")
+            self.assertEqual(build_pipeline_summary(2, res_none, dry_run=True)["ctx_fallback"], "")
+
+            # 3. Contrast: when Stage 2 keeps prior (used_prior_session=True) -> ctx_fallback == 'prior_session'
+            res_kept = run_pipeline_once(
+                _make_voiced_wav(),
+                cfg=cfg,
+                env={"HOME": str(home)},
+                tracker=tr_chunk_only,
+                asr_provider=_CaptureAsr(text="draft"),
+                refiner=_FlagRefiner(used_prior=True),
+                origin_window=win,
+                dry_run=True,
+            )
+            self.assertTrue(res_kept.ok)
+            self.assertEqual(res_kept.ctx_fallback, "prior_session")
+            self.assertEqual(build_pipeline_summary(3, res_kept, dry_run=True)["ctx_fallback"], "prior_session")
+
+            # 4. Contrast: single-hop ASR attaching prior chunk directly still reports ctx_fallback == 'prior_session'
+            sh_asr = _CaptureAsr(text="single hop text", single_hop=True)
+            res_sh = run_pipeline_once(
+                _make_voiced_wav(),
+                cfg=cfg,
+                env={"HOME": str(home)},
+                tracker=tr_chunk_only,
+                asr_provider=sh_asr,
+                refiner=_FlagRefiner(used_prior=False),
+                origin_window=win,
+                dry_run=True,
+            )
+            self.assertTrue(res_sh.ok)
+            self.assertEqual(res_sh.ctx_fallback, "prior_session")
+            self.assertEqual(build_pipeline_summary(4, res_sh, dry_run=True)["ctx_fallback"], "prior_session")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -294,7 +294,13 @@ def _classify_upstream_error(text: str) -> str:
         return "missing_ffmpeg"
     if _MISSING_KEY_RE.search(low):
         return "missing_key"
-    if _HTTP_AUTH_CODE_RE.search(low) or any(
+    if _HTTP_AUTH_CODE_RE.search(low):
+        return "auth"
+    if _HTTP_QUOTA_CODE_RE.search(low):
+        return "quota"
+    if low.startswith("unknown agy model "):
+        return "model"
+    if any(
         tok in low
         for tok in (
             "unauthorized",
@@ -307,7 +313,7 @@ def _classify_upstream_error(text: str) -> str:
         )
     ):
         return "auth"
-    if _HTTP_QUOTA_CODE_RE.search(low) or any(
+    if any(
         tok in low
         for tok in (
             "quota",
