@@ -3020,6 +3020,8 @@ class DaemonStateMachineAndSocketTests(unittest.TestCase):
                     self._lk = threading.Lock()
                     self.active = 0
                     self.peak_active = 0
+                    self._arrived = 0
+                    self._five_ready = threading.Event()
 
                 def transcribe(self, wav_bytes: bytes, context: AsrContext | None = None, **_kw: object) -> AsrResult:
                     cid = _chunk_id_from_wav(wav_bytes)
@@ -3027,8 +3029,14 @@ class DaemonStateMachineAndSocketTests(unittest.TestCase):
                         self.active += 1
                         if self.active > self.peak_active:
                             self.peak_active = self.active
+                        self._arrived += 1
+                        wait_for_wave = self._arrived <= 5
+                        if self._arrived >= 5:
+                            self._five_ready.set()
                     try:
-                        time.sleep(0.06 if cid < 2 else 0.02)
+                        if wait_for_wave:
+                            self._five_ready.wait(timeout=2.0)
+                        time.sleep(0.02)
                         return AsrResult(f"第{cid + 1}段", "dashscope", "qwen3-asr-flash", 12, False)
                     finally:
                         with self._lk:
