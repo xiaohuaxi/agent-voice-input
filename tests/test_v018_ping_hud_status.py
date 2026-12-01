@@ -556,6 +556,12 @@ class RefinerFallbackHudTests(unittest.TestCase):
             ("HTTP 401 unauthorized", "精修鉴权失败", "refiner auth error"),
             ("HTTP 429 rate limit exceeded", "精修额度/限流", "refiner quota/limit"),
             ("HTTP 404 model_not_found", "精修模型不可用", "refiner model error"),
+            (
+                "unknown agy model 'gemini-3.8-flash' (available: gemini-4-hydrogen, gemini-4-carbon)",
+                "精修模型不可用",
+                "refiner model error",
+            ),
+            ("unknown model 'gemini-3.8-flash'", "精修模型不可用", "refiner model error"),
             ("request timed out after 5s", "精修超时", "refiner timeout"),
             ("unexpected 502 bad gateway", "精修失败", "refiner failed"),
             ("", "精修失败", "refiner failed"),

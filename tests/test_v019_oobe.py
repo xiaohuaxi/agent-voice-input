@@ -671,6 +671,13 @@ class Roi2HudClassificationAndRetryTests(unittest.TestCase):
         self.assertEqual(_classify_upstream_error("HTTP status 402 payment required"), "quota")
         self.assertEqual(_classify_upstream_error("status=429 too many requests"), "quota")
         self.assertEqual(_classify_upstream_error("HTTP 404 model_not_found"), "model")
+        self.assertEqual(
+            _classify_upstream_error(
+                "unknown agy model 'gemini-3.8-flash' (available: gemini-4-hydrogen, gemini-4-carbon)"
+            ),
+            "model",
+        )
+        self.assertEqual(_classify_upstream_error("unknown model 'gemini-3.8-flash'"), "model")
         self.assertEqual(_classify_upstream_error(""), "unknown")
 
         # format_refiner_fallback_hud_text benefits from duration guard too

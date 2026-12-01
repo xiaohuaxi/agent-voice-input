@@ -329,6 +329,8 @@ def _classify_upstream_error(text: str) -> str:
             "unsupported model",
             "does not exist",
             "no such model",
+            "unknown model",
+            "unknown agy model",
         )
     ):
         return "model"

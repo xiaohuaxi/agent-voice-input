@@ -197,7 +197,7 @@ DEFAULT_ASR_MODELS: dict[str, str] = {
 
 DEFAULT_REFINER_MODELS: dict[str, str] = {
     "codex": "gpt-6-luna",
-    "agy": "gemini-3.8-flash",
+    "agy": "gemini-4-hydrogen",
     "deepseek": "deepseek-flash",
     "dashscope": "qwen3.8-flash",
     "volcengine": "doubao-seed-2-0-mini-260428",

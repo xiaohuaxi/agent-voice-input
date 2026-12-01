@@ -1068,7 +1068,7 @@ class ConfigAndCredentialsTests(unittest.TestCase):
         self.assertEqual(DEFAULT_ASR_MODELS["openai-compatible"], "gpt-4o-mini-transcribe")
 
         self.assertEqual(DEFAULT_REFINER_MODELS["codex"], "gpt-6-luna")
-        self.assertEqual(DEFAULT_REFINER_MODELS["agy"], "gemini-3.8-flash")
+        self.assertEqual(DEFAULT_REFINER_MODELS["agy"], "gemini-4-hydrogen")
         self.assertEqual(DEFAULT_REFINER_MODELS["deepseek"], "deepseek-flash")
         self.assertEqual(DEFAULT_REFINER_MODELS["dashscope"], "qwen3.8-flash")
         self.assertEqual(DEFAULT_REFINER_MODELS["volcengine"], "doubao-seed-2-0-mini-260428")

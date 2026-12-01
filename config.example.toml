@@ -155,7 +155,7 @@ effort = ""
 # useG1Credits / GEMINI_API_KEY) cannot be verified offline without spawning a resident `agy acp` subprocess.
 # Built-in default models:
 # - codex             -> "gpt-6-luna" (stateless HTTP /responses; auto-falls back if unavailable on account; never enables Fast mode)
-# - agy               -> "gemini-3.8-flash" (explicit-only local `agy acp` zero-tool text refiner; default effort = "low")
+# - agy               -> "gemini-4-hydrogen" (explicit-only local `agy acp` zero-tool text refiner; default effort = "low")
 # - deepseek          -> "deepseek-flash"
 # - dashscope         -> "qwen3.8-flash"
 # - volcengine        -> "doubao-seed-2-0-mini-260428"

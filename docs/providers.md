@@ -17,7 +17,7 @@
 
 ## Stage 2 (Refiner) Quality Tiers
 
-- **Tier 1 — Recommended (Best Refinement Quality)**: **`codex`** (`gpt-6-luna`, reuses local Codex CLI login, never enables Fast mode), **`agy`** (`gemini-3.8-flash`, explicit opt-in via local AGY CLI), **`openrouter`** (`google/gemini-3.8-flash`, default `effort = "low"`), **`openai`** (`gpt-6-luna`), and **`gemini`** (`gemini-3.7-flash`). These models handle mid-sentence self-corrections, mixed CN/EN technical terminology, and long-session grounding noticeably better than lightweight domestic models—prefer them whenever refinement quality matters most.
+- **Tier 1 — Recommended (Best Refinement Quality)**: **`codex`** (`gpt-6-luna`, reuses local Codex CLI login, never enables Fast mode), **`agy`** (`gemini-4-hydrogen`, explicit opt-in via local AGY CLI), **`openrouter`** (`google/gemini-3.8-flash`, default `effort = "low"`), **`openai`** (`gpt-6-luna`), and **`gemini`** (`gemini-3.7-flash`). These models handle mid-sentence self-corrections, mixed CN/EN technical terminology, and long-session grounding noticeably better than lightweight domestic models—prefer them whenever refinement quality matters most.
 - **Tier 2 — Budget / Single-Key Convenience**: **`deepseek`** (`deepseek-flash`), **`dashscope`** (`qwen3.8-flash`), and **`volcengine`** (`doubao-seed-2-0-mini-260428`). Fast and inexpensive for 1-key Mainland China setups, with slightly weaker complex edit accuracy than Tier 1.
 
 ## Recommended Combinations by Scenario
@@ -44,7 +44,7 @@ Configuration priority: `CLI flags > ~/.agent-voice-input/config.toml > built-in
 | `provider` | Stages | Status | Built-in Default `asr.model` | Built-in Default `refiner.model` | Credential Source / Env |
 | :--- | :--- | :---: | :--- | :--- | :--- |
 | **`codex`** | `refiner` | `✅` | — | `gpt-6-luna` *(auto-falls back to `gpt-5.4-mini` / `gpt-5-codex-mini` if unavailable on account)* | Local `codex` CLI login *(stateless HTTP `/responses` + 30m safe refresh; never enables Fast mode)* |
-| **`agy`** | `refiner` | `✅` | — | `gemini-3.8-flash` *(default `effort = "low"`; explicit opt-in only, never chosen by `auto`)* | Local `agy` CLI login *(zero-tool `agy acp` stdio JSON-RPC with incremental session resume)* |
+| **`agy`** | `refiner` | `✅` | — | `gemini-4-hydrogen` *(default `effort = "low"`; explicit opt-in only, never chosen by `auto`)* | Local `agy` CLI login *(zero-tool `agy acp` stdio JSON-RPC with incremental session resume)* |
 | **`deepseek`** | `asr`, `refiner` | `✅` | `deepseek-asr` *(official `POST /v1/tools/asr`; `asr.api = "auto"` only; 21-language auto-detect, no hotwords/language params)* | `deepseek-flash` | `DEEPSEEK_API_KEY` *(compat: `API_KEY_DEEPSEEK`; 1 key runs full two-stage)* |
 | **`dashscope`** | `asr`, `refiner` | `✅` | `qwen3-asr-flash` *(or single-hop `qwen3.8-omni-flash`)* | `qwen3.8-flash` | `DASHSCOPE_API_KEY` *(compat: `ALI_API_KEY`)* |
 | **`doubao`** | `asr` | `✅` | `bigmodel` | — | `DOUBAO_SPEECH_API_KEY` *(single-header `X-Api-Key`, no `APP_ID` needed; compat: `DOUBAO_ASR_API_KEY` or legacy `DOUBAO_ASR_APP_ID` + `DOUBAO_ASR_API_KEY`; `asr.doubao_resource_id = "auto"` prefers sync `volc.bigasr.auc_turbo` with cached fallback to `volc.seedasr.auc` / `volc.bigasr.auc`)* |
