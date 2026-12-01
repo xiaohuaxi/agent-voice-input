@@ -23,6 +23,7 @@ from ._remote_probe import (
     COLD_START_FALLBACK_MIN_CHARS,
     COLD_START_TOP_K,
     DEFAULT_REFINER_CONTEXT_MAX_CHARS,
+    READONLY_SQLITE_TIMEOUT_SEC,
     S1_MAX_FILES,
     S1_MAX_SKILLS,
     STAGE1_WORKSPACE_FILES_LIMIT,
@@ -887,7 +888,7 @@ def _open_readonly_sqlite(db_path: Path, *, wsl: bool) -> sqlite3.Connection | N
         return None
     uri = f"{Path(safe_db).as_uri()}?mode=ro"
     try:
-        return sqlite3.connect(uri, uri=True, timeout=0.05)
+        return sqlite3.connect(uri, uri=True, timeout=READONLY_SQLITE_TIMEOUT_SEC)
     except (sqlite3.Error, OSError):
         return None
 
@@ -2889,7 +2890,7 @@ def read_workspace_skill_names(
 def read_repo_structure(
     cwd: str,
     *,
-    timeout_sec: float = 0.8,
+    timeout_sec: float = 2.0,
     max_files: int = S1_MAX_FILES,
     max_skills: int = S1_MAX_SKILLS,
     wsl: bool | None = None,
@@ -2936,7 +2937,7 @@ def read_repo_structure(
 def read_repo_core_files(
     cwd: str,
     *,
-    timeout_sec: float = 0.8,
+    timeout_sec: float = 2.0,
     max_files: int = S1_MAX_FILES,
     wsl: bool | None = None,
     env: Mapping[str, str] | None = None,

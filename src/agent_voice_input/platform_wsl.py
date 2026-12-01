@@ -138,7 +138,7 @@ def run_win_shim_self_check(
     *,
     env: Mapping[str, str] | None = None,
     cache_dir: Path | str | None = None,
-    timeout: float = 15.0,
+    timeout: float = 60.0,
 ) -> tuple[bool, dict[str, Any], str]:
     """Run ``win_shim.ps1 -Mode self-check`` (or ``clip-self-check``) headlessly with closed stdin."""
     if mode not in ("self-check", "clip-self-check"):

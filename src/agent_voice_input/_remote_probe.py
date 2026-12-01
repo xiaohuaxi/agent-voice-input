@@ -48,8 +48,12 @@ COLD_START_AGY_SCAN_LIMIT = 48
 COLD_START_CLAUDE_PROJ_SCAN_LIMIT = 64
 COLD_START_MAX_ENTRIES_PER_SOURCE = 2048
 COLD_START_MAX_META_BYTES = 8 * 1024 * 1024
-COLD_START_MAX_SCAN_SEC = 3.0
-COLD_START_REMOTE_MAX_SCAN_SEC = 0.8
+COLD_START_MAX_SCAN_SEC = 5.0
+COLD_START_REMOTE_MAX_SCAN_SEC = 3.0
+REMOTE_TMUX_TIMEOUT_SEC = 1.5
+REMOTE_GIT_STATUS_TIMEOUT_SEC = 2.0
+REMOTE_GIT_REPO_TIMEOUT_SEC = 1.5
+READONLY_SQLITE_TIMEOUT_SEC = 0.3
 
 _RESERVED_BOUNDARY_TAGS: tuple[str, ...] = (
     "vocabulary_hints",
@@ -1992,7 +1996,7 @@ def _probe_remote_tmux_active_pane(env: Mapping[str, str]) -> dict[str, Any] | N
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
-            timeout=0.5,
+            timeout=REMOTE_TMUX_TIMEOUT_SEC,
             check=False,
         )
         if rc_c.returncode != 0 or not rc_c.stdout.strip():
@@ -2026,7 +2030,7 @@ def _probe_remote_tmux_active_pane(env: Mapping[str, str]) -> dict[str, Any] | N
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
-            timeout=0.5,
+            timeout=REMOTE_TMUX_TIMEOUT_SEC,
             check=False,
         )
         if rc_p.returncode != 0:
@@ -2732,7 +2736,7 @@ def _query_agy_db_vetoed_cids_for_ids(
         return set(), {}, False
     uri = f"{Path(safe_db).as_uri()}?mode=ro"
     try:
-        conn = sqlite3.connect(uri, uri=True, timeout=0.05)
+        conn = sqlite3.connect(uri, uri=True, timeout=READONLY_SQLITE_TIMEOUT_SEC)
     except Exception:
         budget.transient_error = True
         return set(), {}, False
@@ -2824,7 +2828,7 @@ def _scan_agy_cli_db_for_prior(
 
     uri = f"{Path(safe_db).as_uri()}?mode=ro"
     try:
-        conn = sqlite3.connect(uri, uri=True, timeout=0.05)
+        conn = sqlite3.connect(uri, uri=True, timeout=READONLY_SQLITE_TIMEOUT_SEC)
     except Exception:
         budget.transient_error = True
         return [], set(), "transient_error"
@@ -3623,9 +3627,9 @@ def discover_cli_prior_sessions_with_status(
     if budget.deadline > 0.0:
         now_before_agy = time.monotonic()
         rem_total = max(0.0, budget.deadline - now_before_agy)
-        deep_reserve = min(float(max_scan_sec) * 0.25, 0.3) if has_non_agy_cands else 0.0
+        deep_reserve = min(float(max_scan_sec) * 0.25, 0.5) if has_non_agy_cands else 0.0
         agy_avail = max(0.0, rem_total - deep_reserve)
-        agy_scan_sec = min(agy_avail, float(max_scan_sec) * 0.5, 1.5)
+        agy_scan_sec = min(agy_avail, float(max_scan_sec) * 0.5, 2.5)
     else:
         agy_scan_sec = 0.0
     if budget.deadline > 0.0 and agy_scan_sec <= 1e-9:
@@ -4718,7 +4722,7 @@ def _read_remote_git_status(real_cwd: str) -> tuple[str, list[str]]:
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
-            timeout=0.8,
+            timeout=REMOTE_GIT_STATUS_TIMEOUT_SEC,
             check=False,
         )
     except (OSError, subprocess.SubprocessError):
@@ -5035,7 +5039,7 @@ def _read_remote_repo_structure(
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL,
-                timeout=0.6,
+                timeout=REMOTE_GIT_REPO_TIMEOUT_SEC,
                 check=False,
                 env=git_env,
             )

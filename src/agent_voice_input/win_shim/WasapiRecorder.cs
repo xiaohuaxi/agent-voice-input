@@ -82,7 +82,7 @@ public static partial class VoiceWinShim {
     }
 
     private const int AUDCLNT_S_BUFFER_EMPTY = 0x08890001;
-    private const long WasapiStartupFirstFrameTimeoutMs = 850L;
+    private const long WasapiStartupFirstFrameTimeoutMs = 2000L;
     private const long WasapiStallTimeoutMs = 900L;
     private const long WasapiReopenVerifyTimeoutMs = 500L;
 

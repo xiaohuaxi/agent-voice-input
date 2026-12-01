@@ -289,7 +289,7 @@ def _resolve_and_sync_tmux_pane(
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
             env=child_env,
-            timeout=0.4,
+            timeout=1.0,
             check=False,
         )
         if probe.returncode != 0:
@@ -314,7 +314,7 @@ def _resolve_and_sync_tmux_pane(
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             env=child_env,
-            timeout=0.4,
+            timeout=1.0,
             check=False,
         )
         return sock_arg, pane

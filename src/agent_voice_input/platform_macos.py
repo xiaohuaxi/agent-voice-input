@@ -58,6 +58,8 @@ from .session_ctx import (
 MAC_SHIM_DIR = Path(__file__).resolve().with_name("mac_shim")
 SHIM_SCHEMA_VERSION = 5
 MAC_SHIM_COMPILE_TIMEOUT_SEC: int = 180
+MAC_SHIM_SELF_CHECK_TIMEOUT_SEC: float = 15.0
+MACOS_FFMPEG_STARTUP_TIMEOUT_SEC: float = 2.0
 
 
 def list_mac_shim_sources(swift_source: Path = MAC_SHIM_DIR) -> list[Path]:
@@ -607,7 +609,7 @@ def _run_mac_shim_json_mode(
     env: Mapping[str, str],
     *,
     cfg: Config | None = None,
-    timeout: float = 5.0,
+    timeout: float = MAC_SHIM_SELF_CHECK_TIMEOUT_SEC,
 ) -> tuple[bool, dict[str, Any], str]:
     try:
         sc = subprocess.run(
@@ -641,7 +643,7 @@ def run_mac_shim_self_check(
     env: Mapping[str, str],
     *,
     cfg: Config | None = None,
-    timeout: float = 5.0,
+    timeout: float = MAC_SHIM_SELF_CHECK_TIMEOUT_SEC,
 ) -> tuple[bool, dict[str, Any], str]:
     return _run_mac_shim_json_mode(shim_bin, "--self-check", "self-check", env, cfg=cfg, timeout=timeout)
 
@@ -685,7 +687,7 @@ def probe_macos_host(
     try:
         p = subprocess.run(
             [resolve_ffmpeg_bin(), "-nostdin", "-hide_banner", "-f", "avfoundation", "-list_devices", "true", "-i", ""],
-            stdin=subprocess.DEVNULL, capture_output=True, text=True, env=eff_env, timeout=4, check=False,
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, env=eff_env, timeout=8, check=False,
         )
         combined = f"{p.stdout or ''}\n{p.stderr or ''}"
         devs = parse_avfoundation_audio_devices(combined)
@@ -711,7 +713,7 @@ def probe_macos_host(
     ui_cult = ""
     if shim_bin is not None:
         info["mac_shim_bin"] = str(shim_bin)
-        sc_ok, sc_json, sc_err = run_mac_shim_self_check(shim_bin, eff_env, cfg=cfg, timeout=5.0)
+        sc_ok, sc_json, sc_err = run_mac_shim_self_check(shim_bin, eff_env, cfg=cfg)
         info["mac_shim_ok"] = sc_ok
         if sc_ok:
             ui_cult = str(sc_json.get("ui_culture") or "").strip()
@@ -822,7 +824,7 @@ def _is_unique_audio_device_name(st: Mapping[str, Any], uid: str, name: str) -> 
 
 class MacOSPlatform(JsonlShimMixin):
     _shim_graceful = True
-    _shim_ready_timeout = 5.0
+    _shim_ready_timeout = 10.0
     _shim_label = "mac_shim"
 
     def __init__(
@@ -1749,7 +1751,7 @@ class MacOSPlatform(JsonlShimMixin):
             self._spawning_recs[start_gen] = rec_obj
 
         # Spawn and verify FFmpeg completely outside _rec_cond and _audio_cache_lock.
-        startup_timeout = 15.0 if initial_mic_auth == "not_determined" else 0.85
+        startup_timeout = 15.0 if initial_mic_auth == "not_determined" else MACOS_FFMPEG_STARTUP_TIMEOUT_SEC
         start_exc: BaseException | None = None
         try:
             session.rec.start(
@@ -1937,7 +1939,7 @@ class MacOSPlatform(JsonlShimMixin):
                                     session.runtime_dir,
                                     self.env,
                                     verify_startup=True,
-                                    startup_timeout_sec=0.85,
+                                    startup_timeout_sec=MACOS_FFMPEG_STARTUP_TIMEOUT_SEC,
                                     stall_timeout_sec=1.2,
                                     has_known_input=True,
                                     on_unexpected_exit=lambda s=session: self._on_ffmpeg_unexpected_exit(s),

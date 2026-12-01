@@ -49,6 +49,10 @@ def _render_init_config_toml(
 
 _INIT_CONFIG_TOML = _render_init_config_toml()
 
+DOCTOR_PING_TIMEOUT_SEC: float = 10.0
+STARTUP_PREFLIGHT_TIMEOUT_SEC: float = 8.0
+MACOS_START_WAIT_SEC: float = 25.0
+
 _INIT_ENV_TEMPLATE = """\
 # agent-voice-input API credentials (chmod 600)
 # For cloud ASR, uncomment and fill in 1 Stage 1 speech recognition key below
@@ -1325,7 +1329,7 @@ def _probe_stage_ping(
     base_url: str,
     transport: HttpTransport | None,
     cache: dict[tuple[str, str, str], Any],
-    timeout_sec: float = 5.0,
+    timeout_sec: float = DOCTOR_PING_TIMEOUT_SEC,
     target_model: str = "",
     cancel_token: Any = None,
 ) -> tuple[str, int, str]:
@@ -1542,7 +1546,7 @@ def _run_startup_preflight_ping(
     env: dict[str, str],
     pipe_info: Mapping[str, Any],
     transport: HttpTransport | None = None,
-    timeout_sec: float = 3.5,
+    timeout_sec: float = STARTUP_PREFLIGHT_TIMEOUT_SEC,
 ) -> list[tuple[str, str]]:
     """Run bounded non-blocking cold-start preflight checks and return ``(label, text)`` warning rows."""
     from .config import redact_secrets
@@ -1576,7 +1580,7 @@ def _run_startup_preflight_ping(
     # Reserve explicit teardown/reap headroom inside the overall preflight wall-clock budget
     # for local subprocess probes (agy acp and codex app-server run in their own process groups).
     subproc_provs = ("agy", "codex")
-    subproc_reap_reserve = min(1.0, max(0.35, budget * 0.28)) if budget >= 0.5 else (budget * 0.45)
+    subproc_reap_reserve = min(1.5, max(0.35, budget * 0.20)) if budget >= 0.5 else (budget * 0.45)
     subproc_soft_deadline = t_start + max(0.05, budget - subproc_reap_reserve)
     shared_http = False
     if len(tasks) == 2:
@@ -3332,7 +3336,7 @@ def _doctor_run_pings(
             rm_doc = RemoteSshManager(st.cfg.remote, env=st.env, runtime_dir=st.rt_dir)
             try:
                 for h_cfg in st.cfg.remote.hosts:
-                    st_rm, ms_rm, msg_rm = rm_doc.probe_host_ping(h_cfg, timeout_sec=3.0)
+                    st_rm, ms_rm, msg_rm = rm_doc.probe_host_ping(h_cfg)
                     rem_ping_map[h_cfg.name] = {
                         "ssh_target": h_cfg.ssh_target,
                         "status": st_rm,
@@ -4250,7 +4254,7 @@ def _cmd_start(
     )
 
     is_wsl_host = sys.platform != "darwin" and is_wsl(env)
-    start_wait_sec = WSL_SHIM_COLD_TIMEOUT_SEC if is_wsl_host else 10.0
+    start_wait_sec = WSL_SHIM_COLD_TIMEOUT_SEC if is_wsl_host else MACOS_START_WAIT_SEC
     start_t0 = time.monotonic()
     deadline = start_t0 + start_wait_sec
     wsl_progress_announced = False
@@ -4371,7 +4375,7 @@ def _cmd_start(
                             env=env,
                             pipe_info=pipe_info,
                             transport=ping_transport,
-                            timeout_sec=3.5,
+                            timeout_sec=STARTUP_PREFLIGHT_TIMEOUT_SEC,
                         ):
                             print(_kv_line(lbl, val))
                     except Exception:

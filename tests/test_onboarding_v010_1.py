@@ -955,7 +955,7 @@ class V0101OnboardingAutoRefinerAndCliTests(unittest.TestCase):
             self.assertIn("[refiner]   WARN codex", buf_doc_cli_kr.getvalue())
             self.assertFalse(codex_spawn_marker.exists())
 
-            # Codex `--ping` shares a single 5.0s deadline across auth refresh + HTTP probe
+            # Codex `--ping` shares a single DOCTOR_PING_TIMEOUT_SEC deadline across auth refresh + HTTP probe
             seen_ping_timeouts: list[float] = []
 
             def _codex_ping_tx(req: HttpRequest) -> HttpResponse:
@@ -982,7 +982,7 @@ class V0101OnboardingAutoRefinerAndCliTests(unittest.TestCase):
                 )
             self.assertEqual(st_cp, "OK")
             self.assertEqual(len(seen_ping_timeouts), 1)
-            self.assertLess(seen_ping_timeouts[0], 4.98)
+            self.assertLess(seen_ping_timeouts[0], cli_mod.DOCTOR_PING_TIMEOUT_SEC - 0.02)
 
             # P2-4 & P2-6: Symlinked .env -> 0644 target emits [env-perm] WARN;
             # `doctor --json` with secret="true" emits valid JSON with boolean `"ok": true` preserved!
@@ -1298,10 +1298,11 @@ class V0101OnboardingAutoRefinerAndCliTests(unittest.TestCase):
             # Socket warming-up timeout: MUST NOT print Hotkey line when ASR is ready,
             # while missing Stage 1 ASR key Warning still prints independently.
             def _run_warming_up_start(cfg_in: Config, env_in: dict[str, str]) -> str:
-                mono_vals = iter([0.0, 0.5, 11.0])
+                past_deadline = cli_mod.MACOS_START_WAIT_SEC + 1.0
+                mono_vals = iter([0.0, 0.5, past_deadline])
 
                 def _fake_mono() -> float:
-                    return next(mono_vals, 11.0)
+                    return next(mono_vals, past_deadline)
 
                 buf = io.StringIO()
                 with (

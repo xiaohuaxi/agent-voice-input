@@ -453,7 +453,7 @@ class ModelLevelPingAndPreflightTests(unittest.TestCase):
                     )
                 return rc, buf.getvalue()
 
-            # 1. Cold start all OK (shared endpoint sends 1 HTTP call with timeout <= 3.5s)
+            # 1. Cold start all OK (shared endpoint sends 1 HTTP call within STARTUP_PREFLIGHT_TIMEOUT_SEC)
             seen_reqs: list[HttpRequest] = []
 
             def _tx_ok(req: HttpRequest) -> HttpResponse:
@@ -463,7 +463,7 @@ class ModelLevelPingAndPreflightTests(unittest.TestCase):
             rc_ok, out_ok = _run_cold_start(cfg_oa, base_env, _tx_ok)
             self.assertEqual(rc_ok, 0)
             self.assertEqual(len(seen_reqs), 1)
-            self.assertLessEqual(seen_reqs[0].timeout_sec, 3.5)
+            self.assertLessEqual(seen_reqs[0].timeout_sec, cli_mod.STARTUP_PREFLIGHT_TIMEOUT_SEC)
             self.assertNotIn("WARN", out_ok)
 
             # 2. 401 auth failure -> WARN + Fix: with OPENAI_API_KEY, still returns 0

@@ -486,7 +486,7 @@ def collect_live_diagnostics(
     status_obj: dict[str, Any] = {}
     records: list[dict[str, Any]] = []
     if rt_dir.is_dir():
-        status_obj = probe_daemon_status(rt_dir, timeout_sec=0.35, history=last_n)
+        status_obj = probe_daemon_status(rt_dir, timeout_sec=1.5, history=last_n)
         raw_recs = status_obj.get("recent_results")
         if isinstance(raw_recs, list):
             records = [r for r in raw_recs if isinstance(r, dict)]

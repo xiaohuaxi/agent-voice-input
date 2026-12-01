@@ -303,7 +303,7 @@ def probe_tmux_snapshot(
     tmux_socket: str | Path | None = None,
     tmux_socket_name: str | None = None,
     extra_sockets: Sequence[str | Path] = (),
-    timeout_sec: float = 0.4,
+    timeout_sec: float = 1.0,
 ) -> TmuxServerSnapshot:
     """Safely query attached ``tmux`` clients and panes with bounded timeout and ``stdin=DEVNULL``."""
     eff_env = os.environ if env is None else env

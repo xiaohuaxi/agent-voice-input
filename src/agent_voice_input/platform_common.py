@@ -364,7 +364,7 @@ class FfmpegWavRecorder:
         env: Mapping[str, str] | None = None,
         *,
         verify_startup: bool = False,
-        startup_timeout_sec: float = 0.65,
+        startup_timeout_sec: float = 1.8,
         stall_timeout_sec: float = 1.2,
         has_known_input: bool | None = None,
         on_unexpected_exit: Callable[[], None] | None = None,

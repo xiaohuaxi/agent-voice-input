@@ -614,7 +614,7 @@ def _query_pids_open_files_cwds_and_observed(
     pids: Sequence[int],
     proc_root: Path | None = None,
     *,
-    timeout: float = 1.5,
+    timeout: float = 2.5,
 ) -> tuple[dict[int, list[str]], dict[int, str], set[int]]:
     """Query open file paths, CWDs, and observed PID set via ``/proc/<pid>`` or ``lsof``."""
     valid_pids = list(dict.fromkeys(p for p in pids if p > 0))
@@ -686,7 +686,7 @@ def _query_pids_open_files_and_cwds(
     pids: Sequence[int],
     proc_root: Path | None = None,
     *,
-    timeout: float = 1.5,
+    timeout: float = 2.5,
 ) -> tuple[dict[int, list[str]], dict[int, str]]:
     """Query open file paths and CWDs for ``pids`` via ``/proc/<pid>`` or non-blocking ``lsof``."""
     files_by_pid, cwd_by_pid, _ = _query_pids_open_files_cwds_and_observed(
@@ -698,7 +698,7 @@ def _query_pids_open_files_and_cwds(
 def _query_pid_cwd_nonproc(pid: int) -> str:
     if pid <= 0:
         return ""
-    _, cwd_by_pid = _query_pids_open_files_and_cwds((pid,), None, timeout=1.0)
+    _, cwd_by_pid = _query_pids_open_files_and_cwds((pid,), None, timeout=2.0)
     return cwd_by_pid.get(pid, "")
 
 
@@ -2516,7 +2516,7 @@ def _find_storage_session_for_cli(
             except OSError:
                 fd_targets = ()
         elif agent_pid > 0 and is_unpinned_resume:
-            fmap, _ = _query_pids_open_files_and_cwds((agent_pid,), None, timeout=1.0)
+            fmap, _ = _query_pids_open_files_and_cwds((agent_pid,), None, timeout=2.0)
             fd_targets = fmap.get(agent_pid, ())
         fd_by_sid = _extract_claude_fd_matches(
             fd_targets,
@@ -2662,7 +2662,7 @@ def _resolve_by_window_tty_detailed(
         if has_proc_root and proc_root is not None:
             proc_cwd = _read_proc_cwd(proc_root / str(agent_pid))
         else:
-            fmap, cmap = _query_pids_open_files_and_cwds((agent_pid,), None, timeout=1.0)
+            fmap, cmap = _query_pids_open_files_and_cwds((agent_pid,), None, timeout=2.0)
             proc_cwd = cmap.get(agent_pid, "")
             pid_open_files = fmap.get(agent_pid, ())
         eff_cwd = proc_cwd or norm_cwd
@@ -3679,7 +3679,7 @@ class SessionTracker:
         if use_ps and darwin_agents:
             cwd_by_agent: dict[int, str] = {}
             for agent_pid, cli_kind in darwin_agents:
-                fmap, cmap = _query_pids_open_files_and_cwds((agent_pid,), None, timeout=1.0)
+                fmap, cmap = _query_pids_open_files_and_cwds((agent_pid,), None, timeout=2.0)
                 proc_cwd = cmap.get(agent_pid, "")
                 eff_cwd = proc_cwd or pane_cwd
                 if eff_cwd:

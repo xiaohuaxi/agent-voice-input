@@ -4662,7 +4662,7 @@ class AgyRefiner(BaseRefiner):
     def probe_ping(
         self,
         *,
-        timeout_sec: float = 5.0,
+        timeout_sec: float = 10.0,
         cancel_token: CancelToken | None = None,
     ) -> tuple[str, int, str]:
         """Lightweight ``agy acp`` ``initialize`` handshake probe (zero model prompt / zero quota)."""

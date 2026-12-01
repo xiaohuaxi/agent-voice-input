@@ -198,7 +198,7 @@ class _CommitSlot:
 class VoiceInputDaemon:
     MAX_PENDING_UTTERANCES: int = MAX_PENDING_UTTERANCES
     MAX_STAGE2_CONCURRENCY: int = MAX_STAGE2_CONCURRENCY
-    _origin_resolve_timeout_sec: float = 3.0
+    _origin_resolve_timeout_sec: float = 4.0
     _CTRL_TRIGGER_QUEUE_MAXLEN: int = 32
     _IDLE_HOLD_HINT_COOLDOWN_SEC: float = 60.0
     _IDLE_HOLD_HINT_MAX_COUNT: int = 3

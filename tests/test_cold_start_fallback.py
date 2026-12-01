@@ -7513,8 +7513,8 @@ class TestR6ColdReviewFixes(unittest.TestCase):
 
 class TestColdStartBudgetAndAgyDiskSupplement(unittest.TestCase):
     def test_local_and_remote_scan_budget_constants_and_run_probe_caps_remote_scan(self) -> None:
-        self.assertEqual(rp_mod.COLD_START_MAX_SCAN_SEC, 3.0)
-        self.assertEqual(rp_mod.COLD_START_REMOTE_MAX_SCAN_SEC, 0.8)
+        self.assertEqual(rp_mod.COLD_START_MAX_SCAN_SEC, 5.0)
+        self.assertEqual(rp_mod.COLD_START_REMOTE_MAX_SCAN_SEC, 3.0)
 
         with tempfile.TemporaryDirectory() as td:
             home = Path(td) / "home"

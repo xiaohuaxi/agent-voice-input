@@ -5,6 +5,7 @@ import ast
 import builtins
 import dis
 import importlib
+import inspect
 from pathlib import Path
 import re
 import sys
@@ -1003,6 +1004,150 @@ class TestCrossPlatformTerminalSymmetry(unittest.TestCase):
         self.assertEqual(unaccounted, set())
 
         self.assertGreaterEqual(len(MACOS_TERMINAL_BUNDLE_IDS), 10)
+
+
+class TestNestedTimeoutBudgetInvariants(unittest.TestCase):
+    """Lock outer > inner nested-budget invariants across SSH, preflight, ping, shim, audio, and origin probes."""
+
+    def test_ssh_and_remote_probe_nested_budget_invariants(self) -> None:
+        from agent_voice_input import _remote_probe as rp_mod
+        from agent_voice_input import remote_ssh as rs_mod
+        from agent_voice_input import workspace_ctx as wctx_mod
+        from agent_voice_input.config import RemoteConfig
+
+        # remote.timeout_ms default remains 400ms (bounded hot-path wait)
+        self.assertEqual(RemoteConfig().timeout_ms, 400)
+
+        # Outer SSH hard timeout > connect, server-alive, tmux, git, repo, prior scan, sqlite
+        hard = rs_mod.PREFETCH_HARD_TIMEOUT_SEC
+        self.assertEqual(hard, 12.0)
+        self.assertLess(rs_mod.SSH_DEFAULT_CONNECT_TIMEOUT_SEC, hard)
+        self.assertLessEqual(rs_mod.SSH_DEFAULT_CONNECT_TIMEOUT_SEC, rs_mod.SSH_MAX_CONNECT_TIMEOUT_SEC)
+        self.assertLess(rs_mod.SSH_MAX_CONNECT_TIMEOUT_SEC, hard)
+        self.assertLess(rs_mod.SSH_MAX_CONNECT_TIMEOUT_SEC, rs_mod.SSH_DOCTOR_PING_TIMEOUT_SEC)
+        self.assertLess(
+            rs_mod.SSH_SERVER_ALIVE_INTERVAL_SEC * rs_mod.SSH_SERVER_ALIVE_COUNT_MAX,
+            hard,
+        )
+        self.assertLessEqual(
+            rs_mod.SSH_SERVER_ALIVE_INTERVAL_SEC * rs_mod.SSH_SERVER_ALIVE_COUNT_MAX,
+            rs_mod.SSH_DOCTOR_PING_TIMEOUT_SEC,
+        )
+
+        # Every remote probe sub-timeout and their worst-case sequential sum fit strictly inside hard timeout
+        self.assertLess(rp_mod.REMOTE_TMUX_TIMEOUT_SEC, hard)
+        self.assertLess(rp_mod.REMOTE_GIT_STATUS_TIMEOUT_SEC, hard)
+        self.assertLess(rp_mod.REMOTE_GIT_REPO_TIMEOUT_SEC, hard)
+        self.assertLess(rp_mod.COLD_START_REMOTE_MAX_SCAN_SEC, hard)
+        self.assertLess(rp_mod.COLD_START_REMOTE_MAX_SCAN_SEC, rp_mod.COLD_START_MAX_SCAN_SEC)
+        self.assertLess(rp_mod.READONLY_SQLITE_TIMEOUT_SEC, rp_mod.COLD_START_REMOTE_MAX_SCAN_SEC)
+        worst_remote_seq = (
+            2.0 * rp_mod.REMOTE_TMUX_TIMEOUT_SEC
+            + rp_mod.REMOTE_GIT_STATUS_TIMEOUT_SEC
+            + rp_mod.REMOTE_GIT_REPO_TIMEOUT_SEC
+            + rp_mod.COLD_START_REMOTE_MAX_SCAN_SEC
+        )
+        self.assertLess(worst_remote_seq, hard)
+
+        # Local workspace repo scan defaults fit inside local cold-start scan cap
+        self.assertLess(
+            float(inspect.signature(wctx_mod.read_repo_structure).parameters["timeout_sec"].default),
+            rp_mod.COLD_START_MAX_SCAN_SEC,
+        )
+        self.assertLess(
+            float(inspect.signature(wctx_mod.read_repo_core_files).parameters["timeout_sec"].default),
+            rp_mod.COLD_START_MAX_SCAN_SEC,
+        )
+
+    def test_preflight_doctor_ping_and_startup_wait_nested_invariants(self) -> None:
+        from agent_voice_input import asr_providers as asr_mod
+        from agent_voice_input import cli as cli_mod
+        from agent_voice_input import http_transport as http_mod
+        from agent_voice_input import platform_macos as mac_mod
+        from agent_voice_input import platform_wsl as wsl_mod
+        from agent_voice_input import refiner as ref_mod
+
+        # Startup preflight outer (8.0s) > inner subprocess soft deadline (6.5s)
+        preflight = cli_mod.STARTUP_PREFLIGHT_TIMEOUT_SEC
+        self.assertEqual(preflight, 8.0)
+        reap_reserve = min(1.5, max(0.35, preflight * 0.20))
+        inner_soft = preflight - reap_reserve
+        self.assertGreater(inner_soft, 0.0)
+        self.assertLess(inner_soft, preflight)
+        self.assertAlmostEqual(inner_soft, 6.5, places=6)
+
+        # Doctor --ping (10.0s) >= HTTP connect timeout (9.0s) & aligned across Doubao/Agy/Codex/SSH
+        doc_ping = cli_mod.DOCTOR_PING_TIMEOUT_SEC
+        self.assertEqual(doc_ping, 10.0)
+        self.assertGreaterEqual(doc_ping, http_mod.DEFAULT_CONNECT_TIMEOUT_SEC)
+        self.assertGreaterEqual(doc_ping, ref_mod.CODEX_AUTH_RPC_TIMEOUT_SEC)
+        self.assertEqual(
+            float(inspect.signature(cli_mod._probe_stage_ping).parameters["timeout_sec"].default),
+            doc_ping,
+        )
+        self.assertEqual(
+            float(inspect.signature(asr_mod.DoubaoAsrProvider.probe_ping).parameters["timeout_sec"].default),
+            doc_ping,
+        )
+        self.assertEqual(
+            float(inspect.signature(ref_mod.AgyRefiner.probe_ping).parameters["timeout_sec"].default),
+            doc_ping,
+        )
+
+        # Startup wait > shim ready / self-check timeouts on both macOS and WSL2
+        self.assertGreater(cli_mod.MACOS_START_WAIT_SEC, mac_mod.MacOSPlatform._shim_ready_timeout)
+        self.assertGreater(cli_mod.MACOS_START_WAIT_SEC, mac_mod.MAC_SHIM_SELF_CHECK_TIMEOUT_SEC)
+        wsl_self_check = float(
+            inspect.signature(wsl_mod.run_win_shim_self_check).parameters["timeout"].default
+        )
+        self.assertGreater(wsl_mod.WSL_SHIM_COLD_TIMEOUT_SEC, wsl_self_check)
+
+    def test_audio_start_wasapi_and_origin_probe_nested_invariants(self) -> None:
+        from agent_voice_input import _tmux as tmux_mod
+        from agent_voice_input import daemon as daemon_mod
+        from agent_voice_input import platform_common as pcommon_mod
+        from agent_voice_input import platform_macos as mac_mod
+        from agent_voice_input import session_ctx as sctx_mod
+
+        # WASAPI startup chain: first-frame (2000ms) < C# init wait (3000ms) < Python rec_start RPC (4000ms)
+        wasapi_src = (PKG_DIR / "win_shim" / "WasapiRecorder.cs").read_text(encoding="ascii")
+        m_first = re.search(r"WasapiStartupFirstFrameTimeoutMs\s*=\s*(\d+)L", wasapi_src)
+        m_init = re.search(r"ElapsedStopwatchMs\(waitStartTick,\s*Stopwatch\.GetTimestamp\(\)\)\s*>=\s*(\d+)L", wasapi_src)
+        self.assertIsNotNone(m_first)
+        self.assertIsNotNone(m_init)
+        first_ms = int(m_first.group(1))  # type: ignore[union-attr]
+        init_ms = int(m_init.group(1))  # type: ignore[union-attr]
+
+        wsl_src = (PKG_DIR / "platform_wsl.py").read_text(encoding="utf-8")
+        m_rec_rpc = re.search(r'"cmd":\s*"rec_start".*?timeout_sec\s*=\s*([0-9]+(?:\.[0-9]+)?)', wsl_src, re.S)
+        self.assertIsNotNone(m_rec_rpc)
+        rec_rpc_ms = int(round(float(m_rec_rpc.group(1)) * 1000))  # type: ignore[union-attr]
+        self.assertEqual((first_ms, init_ms, rec_rpc_ms), (2000, 3000, 4000))
+        self.assertLess(first_ms, init_ms)
+        self.assertLess(init_ms, rec_rpc_ms)
+
+        # FFmpeg startup timeouts fit inside macOS busy-wait ceiling
+        ff_start_default = float(
+            inspect.signature(pcommon_mod.FfmpegWavRecorder.start).parameters["startup_timeout_sec"].default
+        )
+        self.assertLess(ff_start_default, 4.0)
+        self.assertLess(mac_mod.MACOS_FFMPEG_STARTUP_TIMEOUT_SEC, 4.0)
+
+        # Local origin_probe outer timeout > inner subprocess probes (lsof, tmux, osascript)
+        origin_outer = daemon_mod.VoiceInputDaemon._origin_resolve_timeout_sec
+        lsof_default = float(
+            inspect.signature(sctx_mod._query_pids_open_files_and_cwds).parameters["timeout"].default
+        )
+        tmux_default = float(
+            inspect.signature(tmux_mod.probe_tmux_snapshot).parameters["timeout_sec"].default
+        )
+        osascript_default = float(
+            inspect.signature(mac_mod.MacOSPlatform._run_osascript).parameters["timeout"].default
+        )
+        self.assertGreater(origin_outer, lsof_default)
+        self.assertGreater(origin_outer, tmux_default)
+        self.assertGreater(origin_outer, osascript_default)
+        self.assertGreater(origin_outer, osascript_default + tmux_default)
 
 
 if __name__ == "__main__":

@@ -2137,7 +2137,7 @@ def main(argv: list[str] | None = None) -> int:
                     win_cache_dir = iso_cache_dir / "win_shim_cache"
                     win_cache_dir.mkdir(parents=True, exist_ok=True)
                     sc_ok_raw, sc_json, sc_err = platform_wsl.run_win_shim_self_check(
-                        "self-check", env=clean_env, cache_dir=win_cache_dir, timeout=25.0
+                        "self-check", env=clean_env, cache_dir=win_cache_dir, timeout=60.0
                     )
                     sc_ok, hud_sc_detail = _validate_hud_self_check(
                         sc_ok_raw, sc_json, sc_err, "win_shim -Mode self-check"

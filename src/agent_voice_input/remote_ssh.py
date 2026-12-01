@@ -36,7 +36,12 @@ MAX_COMPRESSED_STDOUT_BYTES = 2 * 1024 * 1024
 MAX_DECOMPRESSED_STDOUT_BYTES = 2 * 1024 * 1024
 MAX_STDERR_BYTES = 4096
 PREFETCH_FRESH_TTL_SEC = 15.0
-PREFETCH_HARD_TIMEOUT_SEC = 2.5
+PREFETCH_HARD_TIMEOUT_SEC = 12.0
+SSH_DEFAULT_CONNECT_TIMEOUT_SEC = 6
+SSH_MAX_CONNECT_TIMEOUT_SEC = 8
+SSH_SERVER_ALIVE_INTERVAL_SEC = 5
+SSH_SERVER_ALIVE_COUNT_MAX = 2
+SSH_DOCTOR_PING_TIMEOUT_SEC = 10.0
 
 BREAKER_CONN_THRESHOLD = 2
 BREAKER_CONN_COOLDOWN_SEC = 60.0
@@ -695,7 +700,7 @@ def build_safe_ssh_argv(
     host_cfg: RemoteHostConfig,
     *,
     runtime_dir: Path | None = None,
-    connect_timeout_sec: int = 2,
+    connect_timeout_sec: int = SSH_DEFAULT_CONNECT_TIMEOUT_SEC,
     enable_multiplexing: bool = True,
 ) -> list[str]:
     """Construct zero-injection ``ssh`` argv ending strictly with ``['--', ssh_target, 'python3', '-']``."""
@@ -746,9 +751,9 @@ def build_safe_ssh_argv(
         "-o",
         f"ConnectTimeout={eff_conn_to}",
         "-o",
-        "ServerAliveInterval=2",
+        f"ServerAliveInterval={SSH_SERVER_ALIVE_INTERVAL_SEC}",
         "-o",
-        "ServerAliveCountMax=1",
+        f"ServerAliveCountMax={SSH_SERVER_ALIVE_COUNT_MAX}",
         "-o",
         "LogLevel=ERROR",
         *mux_args,
@@ -1150,7 +1155,7 @@ class RemoteSshManager:
             return None, f"ssh binary not found: {raw_sbin}", False, False
 
         eff_timeout = max(0.15, float(timeout_sec if timeout_sec is not None else self.hard_timeout_sec))
-        conn_to = max(1, min(5, int(eff_timeout) + 1))
+        conn_to = max(1, min(SSH_MAX_CONNECT_TIMEOUT_SEC, int(eff_timeout) + 1))
         argv = build_safe_ssh_argv(
             ssh_exe,
             host_cfg,
@@ -1550,7 +1555,7 @@ class RemoteSshManager:
                     job.done_evt.wait(timeout=0.15)
 
     def probe_host_ping(
-        self, host_cfg: RemoteHostConfig, *, timeout_sec: float = 3.0
+        self, host_cfg: RemoteHostConfig, *, timeout_sec: float = SSH_DOCTOR_PING_TIMEOUT_SEC
     ) -> tuple[str, int, str]:
         """Synchronous ``doctor --ping`` health check for a configured remote host."""
         t0 = time.monotonic()
