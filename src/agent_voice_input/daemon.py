@@ -1248,7 +1248,7 @@ class VoiceInputDaemon:
 
             if mode == "start":
                 self._cancel_max_duration_timer()
-                queued_cancel = self._pop_queued_start_cancel(cur_seq)
+                queued_cancel = self._pop_queued_start_cancel_or_arm(cur_seq)
                 if queued_cancel is not None:
                     cancel_conn, cancel_req = queued_cancel
                     cancel_silent = bool(eff_silent or cancel_req.get("silent_hud"))
@@ -1282,8 +1282,8 @@ class VoiceInputDaemon:
                             pass
                     return {"ok": False, "ignored": "cancelled", "state": resume_state, "seq_id": cur_seq}
                 rec_started = False
-                origin_probe = _OriginWindowProbe(self.platform, window, cur_seq)
                 try:
+                    origin_probe = _OriginWindowProbe(self.platform, window, cur_seq)
                     eff_loopback = bool(
                         loopback
                         or self.env.get("AGENT_VOICE_INPUT_WASAPI_LOOPBACK") == "1"
@@ -1385,6 +1385,13 @@ class VoiceInputDaemon:
                         restore_main_if_needed=rec_started,
                         clear_recording=True,
                     )
+                finally:
+                    disarm_fn = getattr(self.platform, "disarm_recording_startup", None)
+                    if callable(disarm_fn):
+                        try:
+                            disarm_fn(cur_seq)
+                        except Exception:
+                            pass
 
             self._cancel_max_duration_timer()
             stop_rec_lost = False
@@ -2900,28 +2907,35 @@ class VoiceInputDaemon:
                 except OSError:
                     pass
 
-    def _pop_queued_start_cancel(self, cur_seq: int) -> tuple[socket.socket, dict[str, Any]] | None:
-        """Consume an immediately-following matching IPC cancel before opening the recorder.
+    def _pop_queued_start_cancel_or_arm(self, cur_seq: int) -> tuple[socket.socket, dict[str, Any]] | None:
+        """Atomically consume a matching head IPC cancel OR pre-arm startup abort under ``_ctrl_trigger_cv``.
 
         Lock order: caller holds ``_trigger_lock`` (not ``_lock``) -> acquires ``_ctrl_trigger_cv``
-        (never acquires ``_trigger_lock`` inside ``_ctrl_trigger_cv``).
+        -> (when arming) ``platform._rec_state_lock`` (pure in-memory, zero I/O).
         """
+        arm_fn = getattr(self.platform, "arm_recording_startup", None)
         if threading.current_thread() is not self._ctrl_trigger_worker:
+            if not self._stop_evt.is_set() and callable(arm_fn):
+                arm_fn(cur_seq)
             return None
         with self._ctrl_trigger_cv:
-            if self._stop_evt.is_set() or not self._ctrl_trigger_q:
+            if self._stop_evt.is_set():
                 return None
-            head_conn, head_req, _ = self._ctrl_trigger_q[0]
-            if str(head_req.get("cmd") or "") != "cancel" or bool(head_req.get("only_inflight")):
-                return None
-            try:
-                head_seq = _parse_optional_seq_id(head_req.get("seq_id"))
-            except ValueError:
-                return None
-            if head_seq is not None and head_seq != cur_seq:
-                return None
-            self._ctrl_trigger_q.popleft()
-            return head_conn, head_req
+            if self._ctrl_trigger_q:
+                head_conn, head_req, _ = self._ctrl_trigger_q[0]
+                if str(head_req.get("cmd") or "") == "cancel" and not bool(head_req.get("only_inflight")):
+                    head_seq_valid = True
+                    head_seq: int | None = None
+                    try:
+                        head_seq = _parse_optional_seq_id(head_req.get("seq_id"))
+                    except ValueError:
+                        head_seq_valid = False
+                    if head_seq_valid and (head_seq is None or head_seq == cur_seq):
+                        self._ctrl_trigger_q.popleft()
+                        return head_conn, head_req
+            if callable(arm_fn):
+                arm_fn(cur_seq)
+            return None
 
     def _abort_recording_startup_if_seq(self, expected_seq: int) -> int | None:
         """Interrupt a blocking first-frame startup only if ``expected_seq`` is actively starting.

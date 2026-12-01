@@ -850,6 +850,51 @@ class TestLinuxCliSubcommands(unittest.TestCase):
             m_auth_expired.assert_not_called()
             self.assertEqual(info_exp["x11_auth_status"], "unverifiable")
             self.assertEqual(info_exp["x11_auth_error"], "deadline_exceeded")
+            self.assertEqual(info_exp["delivery_mode"], "x11_unverifiable")
+
+            # Missing xprop (with xclip & xdotool present) -> doctor --json MUST report x11_clipboard_only, never x11_auto_paste
+            buf_noxprop = io.StringIO()
+            with (
+                mock.patch.object(cli_mod.sys, "platform", "linux"),
+                mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=False),
+                mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
+                mock.patch(
+                    "agent_voice_input.platform_linux.shutil.which",
+                    side_effect=lambda n, **_kw: None if n == "xprop" else f"/usr/bin/{n}",
+                ),
+                mock.patch("agent_voice_input.platform_linux.resolve_tmux_bin", return_value=""),
+                mock.patch("agent_voice_input._tmux.resolve_tmux_bin", return_value=""),
+                mock.patch(
+                    "agent_voice_input.platform_linux._probe_pulse_with_pactl",
+                    return_value=(True, "mic0", [platform_linux.PulseSourceInfo(name="mic0", is_monitor=False)], ""),
+                ),
+                mock.patch(
+                    "agent_voice_input.platform_linux.get_gnome_hotkey_status",
+                    return_value={"ok": True, "configured": True, "conflicts": []},
+                ),
+                mock.patch(
+                    "agent_voice_input.platform_linux.subprocess.run",
+                    side_effect=lambda cmd, **kw: subprocess.CompletedProcess(
+                        cmd,
+                        0,
+                        stdout=("('gs','G','46','1.2')\n" if kw.get("text") else b""),
+                        stderr=("" if kw.get("text") else b""),
+                    ),
+                ),
+                mock.patch("agent_voice_input.control_ipc.probe_daemon_status", return_value={"ok": False, "state": "stopped"}),
+                mock.patch("sys.stdout", buf_noxprop),
+            ):
+                rc_noxprop = cli_mod._cmd_doctor(Config(), x11_env, as_json=True)
+            self.assertEqual(rc_noxprop, 0)
+            doc_noxprop = json.loads(buf_noxprop.getvalue())
+            self.assertEqual(doc_noxprop["linux"]["x11_auth_status"], "unverifiable")
+            self.assertEqual(doc_noxprop["linux"]["x11_auth_error"], "xprop_missing")
+            self.assertEqual(doc_noxprop["linux"]["delivery_mode"], "x11_clipboard_only")
+            noxprop_lines = "\n".join(doc_noxprop["lines"])
+            self.assertIn("clipboard-only, display authorization unverified: xprop_missing", noxprop_lines)
+            self.assertIn("missing xprop", noxprop_lines)
+            self.assertNotIn("auto-paste & clipboard restore ready", noxprop_lines)
+            self.assertNotIn("auto-paste & window routing ready", noxprop_lines)
 
             # 2. doctor on X11 auth_failed (even with all tools installed) -> rc=1, FAIL, never says ready
             probe_auth_fail = _make_linux_probe(

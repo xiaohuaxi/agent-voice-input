@@ -785,7 +785,10 @@ class Phase1PrimitivesTests(unittest.TestCase):
             has_known_input=True,
         )
         self.assertIsInstance(err, NoMicrophoneError)
-        self.assertIsNone(JsonlShimMixin().abort_recording_startup())
+        mixin = JsonlShimMixin()
+        self.assertIsNone(mixin.arm_recording_startup(1))
+        self.assertIsNone(mixin.abort_recording_startup())
+        self.assertIsNone(mixin.disarm_recording_startup(1))
 
 
 if __name__ == "__main__":

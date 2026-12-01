@@ -2085,6 +2085,20 @@ class JsonlShimMixin:
         if worker is not None and worker.is_alive() and worker is not threading.current_thread():
             worker.join(timeout=0.5)
 
+    def arm_recording_startup(self, seq_id: int) -> None:
+        """Pre-arm startup cancellation state before entering ``start_recording()``.
+
+        Default is a safe no-op for platforms without blocking first-frame startup waits.
+        """
+        return None
+
+    def disarm_recording_startup(self, seq_id: int) -> None:
+        """Clear a pre-armed startup cancellation slot if ``start_recording()`` did not consume it.
+
+        Default is a safe no-op.
+        """
+        return None
+
     def abort_recording_startup(self, *, expected_seq_id: int | None = None) -> int | None:
         """Lock-free safe hook called before acquiring daemon ``_trigger_lock`` on cancel.
 

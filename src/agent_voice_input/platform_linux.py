@@ -866,6 +866,7 @@ class LinuxPlatform:
         self._active_rec: Any = None
         self._spawning_rec: Any = None
         self._startup_cancel_evt: threading.Event | None = None
+        self._startup_seq_id: int | None = None
         self._active_seq_id: int | None = None
         self._is_recording: bool = False
         self._pending_early_exit_gen: int = 0
@@ -1165,23 +1166,38 @@ class LinuxPlatform:
     # Recording lifecycle & lock-free startup abort
     # ------------------------------------------------------------------
 
+    def arm_recording_startup(self, seq_id: int) -> None:
+        """Pre-arm startup cancellation state in memory (zero I/O) before ``start_recording()``."""
+        with self._rec_state_lock:
+            if self._closed:
+                return
+            self._startup_cancel_evt = threading.Event()
+            self._startup_seq_id = seq_id
+
+    def disarm_recording_startup(self, seq_id: int) -> None:
+        """Clear a pre-armed startup cancellation slot if it still belongs to ``seq_id``."""
+        with self._rec_state_lock:
+            if self._startup_seq_id == seq_id:
+                self._startup_cancel_evt = None
+                self._startup_seq_id = None
+
     def abort_recording_startup(self, *, expected_seq_id: int | None = None) -> int | None:
         """Lock-free safe hook called before daemon ``_trigger_lock`` to interrupt first-frame wait (<100ms).
 
         Returns the aborted ``seq_id`` (or ``0`` when started without ``seq_id``) only when a
-        first-frame startup wait was actively in progress and matched ``expected_seq_id``;
+        first-frame startup wait was armed or actively in progress and matched ``expected_seq_id``;
         otherwise returns ``None``.
         """
         with self._rec_state_lock:
             cancel_evt = self._startup_cancel_evt
             spawning = self._spawning_rec
-            active_seq = self._active_seq_id
+            startup_seq = self._startup_seq_id
             if cancel_evt is None or cancel_evt.is_set():
                 return None
-            if expected_seq_id is not None and active_seq != expected_seq_id:
+            if expected_seq_id is not None and startup_seq != expected_seq_id:
                 return None
             cancel_evt.set()
-            aborted_seq = active_seq if active_seq is not None else 0
+            aborted_seq = startup_seq if startup_seq is not None else 0
         if spawning is not None:
             abort_fn = getattr(spawning, "abort", None)
             if callable(abort_fn):
@@ -1222,8 +1238,6 @@ class LinuxPlatform:
     ) -> None:
         self.last_audio_error = ""
         self._last_stop_recorder_lost = False
-        cancel_evt = threading.Event()
-
         old_rec: Any = None
         with self._rec_state_lock:
             self._rec_gen += 1
@@ -1234,7 +1248,16 @@ class LinuxPlatform:
             self._active_rec = None
             self._is_recording = False
             self._active_seq_id = seq_id
-            self._startup_cancel_evt = cancel_evt
+            if (
+                seq_id is not None
+                and self._startup_seq_id == seq_id
+                and self._startup_cancel_evt is not None
+            ):
+                cancel_evt = self._startup_cancel_evt
+            else:
+                cancel_evt = threading.Event()
+                self._startup_cancel_evt = cancel_evt
+                self._startup_seq_id = seq_id
         if old_rec is not None:
             try:
                 old_rec.stop(drain_sec=0.0)
@@ -1243,9 +1266,24 @@ class LinuxPlatform:
 
         rec: Any = None
         try:
-            source_name, is_bt, has_known_input = self._resolve_effective_audio_source(
-                loopback=loopback, force_sync=False
-            )
+            if cancel_evt.is_set() or self._closed:
+                raise MicrophoneUnavailableError(
+                    "recording startup cancelled",
+                    reason_code="cancelled",
+                    hud_state="cancelled",
+                )
+            try:
+                source_name, is_bt, has_known_input = self._resolve_effective_audio_source(
+                    loopback=loopback, force_sync=False
+                )
+            except BaseException:
+                if cancel_evt.is_set() or self._closed:
+                    raise MicrophoneUnavailableError(
+                        "recording startup cancelled",
+                        reason_code="cancelled",
+                        hud_state="cancelled",
+                    ) from None
+                raise
             if cancel_evt.is_set() or self._closed:
                 raise MicrophoneUnavailableError(
                     "recording startup cancelled",
@@ -1344,6 +1382,7 @@ class LinuxPlatform:
                     self._is_recording = True
                 if self._startup_cancel_evt is cancel_evt:
                     self._startup_cancel_evt = None
+                    self._startup_seq_id = None
                 if self._spawning_rec is rec:
                     self._spawning_rec = None
             if stale:
@@ -1377,6 +1416,7 @@ class LinuxPlatform:
             with self._rec_state_lock:
                 if self._startup_cancel_evt is cancel_evt:
                     self._startup_cancel_evt = None
+                    self._startup_seq_id = None
                 if rec is not None and self._spawning_rec is rec:
                     self._spawning_rec = None
 
@@ -2654,7 +2694,7 @@ def probe_linux_host(
     if sess.kind == "wayland":
         delivery_mode = "wayland_clipboard_only"
     elif sess.kind == "x11":
-        delivery_mode = "x11_auto_paste" if (tools["xclip"] and tools["xdotool"]) else "x11_clipboard_only"
+        delivery_mode = "x11_unverifiable"
     else:
         delivery_mode = "non_desktop"
 
@@ -2705,8 +2745,15 @@ def probe_linux_host(
         else:
             info["x11_auth_status"] = "unverifiable"
             info["x11_auth_error"] = "deadline_exceeded"
+        has_x11_auto_tools = bool(tools["xprop"] and tools["xclip"] and tools["xdotool"])
         if info["x11_auth_status"] == "auth_failed":
             info["delivery_mode"] = "x11_auth_failed"
+        elif not has_x11_auto_tools:
+            info["delivery_mode"] = "x11_clipboard_only"
+        elif info["x11_auth_status"] == "ok":
+            info["delivery_mode"] = "x11_auto_paste"
+        else:
+            info["delivery_mode"] = "x11_unverifiable"
 
     # 1. Audio probe via pactl (cap 800ms within shared deadline)
     if tools["pactl"]:
