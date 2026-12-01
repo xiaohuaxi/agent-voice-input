@@ -7,6 +7,7 @@ Subcommands:
   verify           Deterministic verbatim-existence, morphology, collision, and 6-provider diff gate.
   commit-dreaming  Lock-safe hotwords-review.json merge (NEVER touches personal.txt / suppress.txt; counts-only stdout).
   show-pending     Live reconciliation, deterministic Chinese rendering, and 6-provider diff for pending proposals.
+  set-note         Lock-safe update or clear of the short redacted top-level local_note in hotwords-review.json.
   apply            Four-state human decision application (accept/reject/defer/undecided) in strict lock & write order.
   dormant-scan     60-90 day deterministic dormancy scan with 3 anti-false-kill guardrails.
 """
@@ -1734,6 +1735,7 @@ def run_verify(
                 if isinstance(c, dict):
                     raw_candidates.append(("", c))
         elif isinstance(payload, dict):
+            rs._assert_no_freetext_keys(payload, f"candidates payload ({cp})")
             bid = str(payload.get("batch_id") or "").strip()
             if bid:
                 completed_batches.add(bid)
@@ -2337,6 +2339,9 @@ def run_commit_dreaming(
             "watchlist": watchlist,
             "pending_proposal": new_pending,
         }
+        prev_local_note = rs.get_local_note(state)
+        if prev_local_note:
+            new_state["local_note"] = prev_local_note
         rs.atomic_write_review_state(review_path, new_state)
 
     # Privacy red line: counts-only summary! ZERO terms, aliases, or utterances!
@@ -2367,6 +2372,7 @@ def run_show_pending(
     p_path, s_path = _resolve_personal_and_suppress(personal_path, suppress_path, env=eff_env)
 
     state, existed = rs.load_review_state(review_path, reset_corrupt=False)
+    local_note = rs.get_local_note(state)
     personal_table, suppress_table, raw_aliases_by_term = _load_personal_and_suppress_strict(
         p_path, s_path, env=eff_env
     )
@@ -2375,6 +2381,7 @@ def run_show_pending(
         return {
             "ok": True,
             "state_exists": existed,
+            "local_note": local_note,
             "has_pending": False,
             "proposal_id": None,
             "items": [],
@@ -2413,6 +2420,7 @@ def run_show_pending(
     return {
         "ok": True,
         "state_exists": existed,
+        "local_note": local_note,
         "has_pending": bool(active_items),
         "proposal_id": pending.get("proposal_id"),
         "created_at": pending.get("created_at"),
@@ -2430,6 +2438,8 @@ def run_show_pending(
 
 
 def _print_pending_human(res: Mapping[str, Any]) -> None:
+    if res.get("local_note"):
+        print(f"[本机偏好] {res['local_note']}")
     if not res.get("has_pending"):
         print(f"[INFO] 暂无待审热词提案（watchlist 当前 {res.get('watchlist_count', 0)} 条）。")
         if res.get("reconciled_skipped"):
@@ -2460,6 +2470,58 @@ def _print_pending_human(res: Mapping[str, Any]) -> None:
         print(
             f"  [建议执行 dormant-scan] 触发原因：{', '.join(res.get('dormant_trigger_reasons') or [])}"
         )
+
+
+# ---------------------------------------------------------------------------
+# Subcommand 4b: set-note (lock-safe top-level local_note update/clear)
+# ---------------------------------------------------------------------------
+
+def run_set_note(
+    *,
+    note: str | None = None,
+    clear: bool = False,
+    now: datetime.datetime | None = None,
+    env: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    if clear and note is not None:
+        raise ValueError("specify either --note or --clear, not both")
+    if not clear and note is None:
+        raise ValueError("must specify --note or --clear")
+
+    eff_env = os.environ if env is None else env
+    target_note = "" if clear else rs.sanitize_local_note(note, env=eff_env)
+    review_path = rs.resolve_review_state_path(eff_env)
+    app_home = review_path.parent
+    now_dt = now or rs.utc_now()
+
+    written = False
+    with rs.app_home_lock(app_home):
+        state, existed = rs.load_review_state(review_path, reset_corrupt=False, now=now_dt)
+        if not target_note and not existed:
+            return {
+                "ok": True,
+                "state_existed": False,
+                "written": False,
+                "cleared": True,
+                "local_note": "",
+                "chars": 0,
+            }
+        if target_note:
+            state["local_note"] = target_note
+        else:
+            state.pop("local_note", None)
+        state["updated_at"] = rs.format_iso_utc(now_dt)
+        rs.atomic_write_review_state(review_path, state)
+        written = True
+
+    return {
+        "ok": True,
+        "state_existed": existed,
+        "written": written,
+        "cleared": not bool(target_note),
+        "local_note": target_note,
+        "chars": len(target_note),
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -2862,6 +2924,9 @@ def run_apply(
             "watchlist": watchlist,
             "pending_proposal": new_pending,
         }
+        prev_local_note = rs.get_local_note(latest_state)
+        if prev_local_note:
+            updated_state["local_note"] = prev_local_note
         rs.atomic_write_review_state(review_path, updated_state)
 
     return {
@@ -3188,6 +3253,14 @@ def main(argv: list[str] | None = None) -> int:
     p_show.add_argument("--suppress-path", type=Path, default=None)
     p_show.add_argument("--json", action="store_true")
 
+    # set-note
+    p_note = sub.add_parser("set-note", help="Lock-safe update or clear of top-level local_note preference.")
+    p_note_grp = p_note.add_mutually_exclusive_group(required=True)
+    p_note_grp.add_argument("--note", type=str, default=None, help="Short local preference text (<= 500 chars)")
+    p_note_grp.add_argument("--note-stdin", action="store_true", help="Read local preference text from stdin (avoids process argv exposure)")
+    p_note_grp.add_argument("--clear", action="store_true", help="Clear existing local_note")
+    p_note.add_argument("--json", action="store_true")
+
     # apply
     p_app = sub.add_parser("apply", help="Apply four-state human decisions atomically in strict lock & write order.")
     p_app.add_argument("--decisions", type=str, required=True, help="Path to decisions JSON file or '-' for stdin")
@@ -3273,6 +3346,17 @@ def main(argv: list[str] | None = None) -> int:
                 print(json.dumps(res, ensure_ascii=False, indent=2))
             else:
                 _print_pending_human(res)
+            return 0
+
+        if args.command == "set-note":
+            note_val = sys.stdin.read() if args.note_stdin else args.note
+            res = run_set_note(note=note_val, clear=args.clear)
+            if args.json:
+                print(json.dumps(res, ensure_ascii=False, indent=2))
+            elif res.get("cleared"):
+                print("[OK] 已清除 hotwords-review.json 的 local_note。")
+            else:
+                print(f"[OK] 已更新 hotwords-review.json 的 local_note（{res['chars']} 字符）。")
             return 0
 
         if args.command == "apply":

@@ -10,9 +10,9 @@ description: 冷启动建表、AI 驱动增量复盘、审阅昨夜待审热词�
 ## 安全、隐私与模型红线
 
 - 红线（只读抽取、零正文外泄、仓外独占隔离）：语料抽取与 `prepare` 对所有用户数据源严格只读；中间切片、候选 JSON 与跨端采集包必须落入仓库及数据目录外的新建独占 `0700` 目录与 `0600` 文件（拒绝仓内路径、符号链接与既有非空目录），流程结束后立即删除新建临时目录与双端 `--collect-local` 导出包。严禁将口述原文、`draft`/`final` 或私密专名打印到无人值守 stdout、写入代码仓库或记入公共日志。
-- 红线（白名单 `reason_codes`，禁自由文本理由）：候选 JSON 与 `hotwords-review.json` 严禁包含 `reason`、`reason_text`、`explanation`、`note`、`notes`、`snippet`、`excerpt`、`quote`、`raw_text` 等任何 AI 自由文本字段（`verify` 与状态校验器直接拦截），一律只用白名单 `reason_codes` 枚举与事件 ID。
-- 红线（先拍板后改词表，Dreaming 绝不触碰词表）：**未获用户明确确认前**，严禁修改 `personal.txt` 或 `suppress.txt`。凌晨无人值守 `commit-dreaming` 仅允许原子更新本机 `hotwords-review.json`（推进游标、合并 `watchlist` 与 `pending_proposal`），绝不写入 `personal.txt` 或 `suppress.txt`，且 stdout 仅输出纯计数摘要、绝不打印任何词条。
-- 红线（落盘前硬校验与严格屏蔽门禁）：增量复盘流必须经 `review_cycle.py verify`（及 `apply`）完成原文逐字与纠错链硬校验、写侧零告警校验（0 解析告警、0 条 2 字符别名告警、`<=5` 别名、零碰撞）及 `suppress.txt` 严格门禁；冷启动建表流基于 `extract_corpus.py` 聚类实证筛词，并通过 `validate_hotwords.py` 完成写侧零告警、6 渠道投影与已存在 `suppress.txt` 的严格非零冲突检查。`hotwords-review.json` 遇高版本、软链或 JSON 损坏默认 fail-closed 停机报错，未获用户确认放弃未审状态前不得传 `--reset-corrupt`。
+- 红线（白名单 `reason_codes`，禁自由文本理由）：候选 JSON 与 `hotwords-review.json` 的 `watchlist`/`pending_proposal` 条目严禁包含 `reason`、`reason_text`、`explanation`、`note`、`notes`、`local_note`、`snippet`、`excerpt`、`quote`、`raw_text` 等任何 AI 自由文本字段（`verify` 与状态校验器直接拦截），一律只用白名单 `reason_codes` 枚举与事件 ID；仅状态根对象允许可选 `local_note`（用户明确批准的简短本机偏好，上限 500 字符、拒非换行/制表控制字符、自动脱敏），严禁写入语音原文、词条正文或凭据。
+- 红线（先拍板后改词表，Dreaming 绝不触碰词表）：**未获用户明确确认前**，严禁修改 `personal.txt` 或 `suppress.txt`。凌晨无人值守 `commit-dreaming` 仅允许原子更新本机 `hotwords-review.json`（推进游标、合并 `watchlist` 与 `pending_proposal`，正常读取有效状态时原样保留 `local_note`），绝不写入 `personal.txt` 或 `suppress.txt`，严禁改写 `local_note`，且 stdout 仅输出纯计数摘要、绝不打印任何词条或 `local_note`。
+- 红线（落盘前硬校验与严格屏蔽门禁）：增量复盘流必须经 `review_cycle.py verify`（及 `apply`）完成原文逐字与纠错链硬校验、写侧零告警校验（0 解析告警、0 条 2 字符别名告警、`<=5` 别名、零碰撞）及 `suppress.txt` 严格门禁；冷启动建表流基于 `extract_corpus.py` 聚类实证筛词，并通过 `validate_hotwords.py` 完成写侧零告警、6 渠道投影与已存在 `suppress.txt` 的严格非零冲突检查。`hotwords-review.json` 遇高版本、软链或 JSON 损坏默认 fail-closed 停机报错，未获用户确认放弃未审状态与 `local_note` 前不得传 `--reset-corrupt`。
 - 模型档位：逐批语义阅读 B1 切片统一使用**常规档**模型，不用轻量档凑数，也无需无故升最强档。
 
 ## 前置检查：优先审阅待审提案（`show-pending`）
@@ -25,6 +25,12 @@ python3 .agents/skills/manage-hotwords/scripts/review_cycle.py show-pending --js
 ```
 
 `show-pending` 仅在内存中只读对账，不改写磁盘：
+- 若返回的 `local_note` 非空，按其中的本机偏好执行后续流程（例如本端 `host-label`、默认拉取的远端 SSH 别名与标签等）。仅在交互模式下获用户明确指示记住、更新或清除本机偏好时，先将偏好文本用文件写入工具落入仓外独占 `0700` 目录下的 `0600` 临时文件（不经外层 shell 命令行传正文），再经 `--note-stdin` 重定向持锁原子更新并在退出时（无论成败）立即删除临时目录（清除传 `--clear`），严禁手工直接编辑 `hotwords-review.json`：
+  ```bash
+  # 先以文件写入工具创建 $WORK_DIR/note.txt（chmod 600），再重定向输入（无论成败均清理并保留退出码）
+  (trap 'rm -rf "$WORK_DIR"' EXIT; python3 .agents/skills/manage-hotwords/scripts/review_cycle.py \
+    set-note --note-stdin < "$WORK_DIR/note.txt")
+  ```
 - 若 `has_pending == false` 但 `proposal_id != null`（盘上旧提案的所有条目均已由外部手工处理、归入 `reconciled_skipped`），**先**对该 `proposal_id` 执行一次不带 `--verified` 的空裁决 `apply` 将盘上陈旧提案落盘清空，再进入后续新一轮 `prepare -> verify -> apply --verified`（否则残留的非空盘上提案会阻断 `apply --verified`）：
   ```bash
   printf '{"proposal_id":"%s","decisions":{}}\n' "<proposal_id>" | \
@@ -38,6 +44,7 @@ python3 .agents/skills/manage-hotwords/scripts/review_cycle.py show-pending --js
    - `reject`：永久拒收，`add_term` / `add_alias` 自动追加至 `hotwords/suppress.txt`（既有词的 `pin`/`unpin`/`reposition`/`remove_*` 拒绝不会误屏蔽整词）；
    - `defer`：暂缓退回 `watchlist` 并记录 14 天冷却（到期且在 `deferred_at` 之后出现新一天独立证据才重提）；
    - `undecided`：保留在 `pending_proposal` 供下次继续审阅。
+   - 交互式多选引导：仅限交互模式。当待审项较多且当前宿主支持多选提问工具（如 `ask_question`）时，先说明投影变化与关键取舍，再按操作类型或主题拆成若干紧凑多选组让用户勾选 `accept`，并附一题单选定未勾选项的默认去向（推荐默认 `defer`，保留再单挑永久 `reject` 的入口）；若存在 `[CONFLICT]` 互斥冲突则在选项文案中标明。不支持多选 UI 时退回编号表与简写回复。
 3. 当用户仅部分勾选或调整选择时，先用 `apply --dry-run` 重算所选子集的精确 6 渠道投影 diff 供确认；若跑了 `--dry-run`，将其返回的 `target_personal_sha256` 与 `target_suppress_sha256` 合回 `decisions.json`（保障半写中断后的幂等重试）再执行正式 `apply`：
 
 ```bash
@@ -138,7 +145,7 @@ python3 .agents/skills/manage-hotwords/scripts/review_cycle.py verify \
   --candidates "$WORK_DIR/run/candidates.json"
 ```
 
-5. 向用户展示通过校验的提案项、6 渠道与 Stage 2 投影 diff（若先跑了 `apply --verified "$WORK_DIR/run/verified_delta.json" --decisions ... --dry-run` 预览子集，同样将返回的 `target_*_sha256` 合回 `decisions.json`）；获用户四态确认后执行 `apply --verified "$WORK_DIR/run/verified_delta.json" --decisions "$WORK_DIR/run/decisions.json" && rm -rf "$WORK_DIR"`（一次性推进游标、按序落盘并在成功后清理临时目录，同步删除远端临时包），最后核对 `agent-voice-input hotwords list --json` 中 `diagnostics.warnings_count == 0`。
+5. 按前置检查的提案展示与交互式多选引导规则，向用户呈现通过校验的提案项、6 渠道与 Stage 2 投影 diff（若先跑了 `apply --verified "$WORK_DIR/run/verified_delta.json" --decisions ... --dry-run` 预览子集，同样将返回的 `target_*_sha256` 合回 `decisions.json`）；获用户四态确认后执行 `apply --verified "$WORK_DIR/run/verified_delta.json" --decisions "$WORK_DIR/run/decisions.json" && rm -rf "$WORK_DIR"`（一次性推进游标、按序落盘并在成功后清理临时目录，同步删除远端临时包），最后核对 `agent-voice-input hotwords list --json` 中 `diagnostics.warnings_count == 0`。
 
 ## 流程二：凌晨无人值守定时 Dreaming 模式
 

@@ -27,7 +27,7 @@
 | :--- | :--- | :--- | :--- |
 | `hotwords/personal.txt` | `256 KiB` / `2,000` 条 | 用户 / CLI / `apply`（需人工确认）；守护进程只读热加载 | **运行期唯一生效真源**。保持纯文本所见即所得（`!置顶`、`规范词 <- 误听形`、`#` 注释），绝不混写频次、时间戳等机器状态。 |
 | `hotwords/suppress.txt` | `256 KiB` / `2,000` 条规则 | 用户 / `apply`（当裁决 `reject` 时追加） | **永久拒收黑名单**。拦截不希望再被推荐的整词或危险误听别名；Stage 1 与 Stage 2 运行期热路径**绝不读取**，零识别开销。 |
-| `hotwords-review.json` | `2 MiB` | `review_cycle.py` 独占维护 | **纯本机增量状态**。记录各源游标、已处理事件短哈希、词条建档日期、`watchlist` 与 `pending_proposal`；删除该文件绝不损毁 `personal.txt` 与 `suppress.txt` 两张人工词表，但会清空未审 `pending_proposal`、`defer` 冷却记录与 `term_first_known` 建档词龄并退回近 30 天重扫。 |
+| `hotwords-review.json` | `2 MiB` | `review_cycle.py` 独占维护 | **纯本机增量状态**。记录各源游标、已处理事件短哈希、词条建档日期、`watchlist`、`pending_proposal` 及可选短文本本机偏好 `local_note`；删除该文件绝不损毁 `personal.txt` 与 `suppress.txt` 两张人工词表，但会清空未审 `pending_proposal`、`defer` 冷却记录、`term_first_known` 建档词龄与 `local_note` 并退回近 30 天重扫。 |
 
 **符号链接安全契约**：允许将整个 `hotwords/` 目录（或整个 `~/.agent-voice-input` 家目录）软链至同一 UID 下的受版本管理 dotfiles 仓库，实现多机同步 `personal.txt` 与 `suppress.txt`；但 `personal.txt`、`suppress.txt` 与 `hotwords-review.json` **单文件自身严禁为符号链接**（读写侧统一以 `lstat` + `O_NOFOLLOW` 拦截），防止跨目录覆盖意外目标。
 
@@ -137,6 +137,7 @@
 {
   "schema_version": 1,
   "updated_at": "2026-11-30T04:00:12+00:00",
+  "local_note": "本端 mac，默认经 SSH wsl 汇总 wsl2 语料",
   "cursors": {
     "mac:transcripts": "2026-11-30T04:00:00+00:00",
     "mac:agy": "2026-11-30T04:00:00+00:00"
@@ -200,7 +201,7 @@
 
 关键状态治理不变量：
 
-1. **零自由文本隐私红线**：状态校验器与 `verify` 共同封禁 `reason`、`reason_text`、`explanation`、`note`、`notes`、`snippet`、`excerpt`、`quote`、`raw_text` 字段，防止模型在理由字符串中夹带用户私密口述原话落盘；盘上只存 9 个白名单 `reason_codes` 与短哈希定位符（`<src>:<host>:<YYYY-MM-DD>:<8hex>`），展示时由脚本模板确定性渲染中文说明。
+1. **零自由文本隐私红线与顶层 `local_note` 隔离**：状态校验器与 `verify` 共同封禁候选及状态条目内的 `reason`、`reason_text`、`explanation`、`note`、`notes`、`local_note`、`snippet`、`excerpt`、`quote`、`raw_text` 字段，防止模型在理由字符串中夹带用户私密口述原话落盘；盘上只存 9 个白名单 `reason_codes` 与短哈希定位符（`<src>:<host>:<YYYY-MM-DD>:<8hex>`），展示时由脚本模板确定性渲染中文说明。仅状态根对象允许可选字符串字段 `local_note`（上限 `500` 字符、拒非换行/制表控制字符并经 `redact_secrets` 脱敏，键存在时不可为 `null`），仅用于交互模式下经用户明确指示、由 `review_cycle.py set-note --note-stdin`（或 `--clear`）持外层目录锁原子更新本机工作流与主机偏好，由 `show-pending` 透传；正常读取有效状态时 `apply` 与 `commit-dreaming` 原样保留（遇损坏执行 `--reset-corrupt` 重建时会一并清空；凌晨无人值守 Dreaming 严禁改写或在 stdout 打印 `local_note`）。
 2. **游标单调推进与 `seen_events` 重叠保护**：`cursors` 统一转 UTC 比较且仅对 `status == "ok"` 并完成全部触及批次 `verify` 的来源推进；下次 `prepare` 自动从 `cursor - 48h` 起扫以吸收跨时区/晚落盘记录。`seen_events` 保留 `45` 天、总上限 `20,000` 条，淘汰时优先裁剪 3 天保护窗之前的旧日期；若近 `3` 天重叠窗自身突破 `20,000` 条则抛 `SeenEventsOverflowError` 拒绝提交，宁可报错分拆窗口也不静默破坏 48h 去重。
 3. **`watchlist` 无碰撞键、幂等计频与跨夜晋升**：键采用 `json.dumps([kind, canonical.lower(), wrong.lower()], ensure_ascii=False)` 的 SHA-1 前 12 位（`"{kind}:{12hex}"`，免疫词条自身含分隔符碰撞），以日期集合并集 `days`（保留最近 `12` 天）幂等计频；单日弱证据先沉淀在 `watchlist`，超过 `60` 天无新证据的普通弱项自动衰减，容量封顶 `400` 条且最高优先级保护活跃 `defer` 项；跨夜自动晋升（`promote_eligible_watchlist_entries`）**仅针对 `term` 与 `alias` 两类新增项**——在无任何历史 `revert_refs` 且满足 `can_repropose_deferred`（越过 `deferred_until` 冷却期并在 `deferred_at` 之后出现新一天独立证据）的前提下，`alias` 累积满 `2` 天或具备 `user_correction` 即晋升，`term` 累积满 `2` 天或具备 `user_correction` / 经核实的 `draft_final_diff` 即晋升入 `pending_proposal`。
 4. **`pending_proposal` 多晚合并与四态裁决**：连续多晚运行无人值守 Dreaming 而白天未审阅时，保留原 `proposal_id` 与单调递增的 `next_item_seq`（已决断移除的 `pN` 绝不回填重用），自动与最新 `personal.txt` / `suppress.txt` 对账，同词互斥操作（如 `add_term` 与 `remove_term`、`pin` 与 `unpin`）并列保留并标注 `conflict: true` 交人工裁决，超出 `40` 条上限或单规范词 `5` 别名上限的溢出项回流 `watchlist`。人工审阅支持 `accept`（写 `personal.txt`）、`reject`（写 `suppress.txt`，既有词维护类操作除外）、`defer`（回流 `watchlist` 冷却 14 天）与 `undecided`（留存待审）四态。
@@ -215,7 +216,7 @@
 
 1. 先锁外层 `realpath(<app_home>)` 目录 fd（保护 `hotwords-review.json`）；
 2. 再锁内层 `realpath(hotwords/)` 目录 fd（与 CLI `hotwords add/remove` 的 `hotwords_edit_lock` 互斥）；若两者 `(st_dev, st_ino)` 相同则仅加锁一次避免自死锁；
-3. **无锁计算、持锁微秒提交**：SSH 采集、语料分批、AI 推理及人工交互等待全程**不持锁**；仅在 `commit-dreaming` 或 `apply` 落盘阶段加锁，锁内严禁重入公开 `add_hotwords` / `remove_hotwords`，统一调用 `replace_hotwords_file_if_unchanged(..., already_locked=True)`。
+3. **无锁计算、持锁微秒提交**：SSH 采集、语料分批、AI 推理及人工交互等待全程**不持锁**；仅在 `commit-dreaming` 或 `apply` 落盘阶段按上述双层锁序加锁（`set-note` 仅改写 `hotwords-review.json`，单独持外层 `<app_home>` 目录锁，不锁 `hotwords/`），锁内严禁重入公开 `add_hotwords` / `remove_hotwords`，统一调用 `replace_hotwords_file_if_unchanged(..., already_locked=True)`。
 
 ### 5.2 独立 `2 MiB` 持久原子写与三文件固定写序
 

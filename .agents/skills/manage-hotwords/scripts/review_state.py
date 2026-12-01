@@ -5,8 +5,9 @@ for ``hotwords-review.json`` (v1).
 Privacy invariant:
   ``hotwords-review.json`` stores ONLY structured candidate terms/aliases,
   whitelisted ``reason_codes``, short redacted evidence pointers, cursors,
-  and 12-char event hashes. Free-text AI ``reason`` strings and raw user
-  utterances are strictly forbidden on disk.
+  12-char event hashes, and an optional short redacted top-level ``local_note``
+  for user-approved host/workflow preferences. Free-text AI ``reason`` strings
+  and raw user utterances are strictly forbidden on disk.
 """
 from __future__ import annotations
 
@@ -22,6 +23,7 @@ import secrets
 import stat
 import sys
 import time
+import unicodedata
 from typing import Any, Iterator, Mapping, Sequence
 
 _REPO_ROOT = Path(__file__).resolve().parents[4]
@@ -31,7 +33,7 @@ if not (_REPO_SRC / "agent_voice_input" / "hotwords.py").is_file():
 if not sys.path or sys.path[0] != str(_REPO_SRC):
     sys.path.insert(0, str(_REPO_SRC))
 
-from agent_voice_input.config import ConfigError, resolve_app_home_dir  # noqa: E402
+from agent_voice_input.config import ConfigError, redact_secrets, resolve_app_home_dir  # noqa: E402
 from agent_voice_input.hotwords import (  # noqa: E402
     HotwordsTable,
     SuppressTable,
@@ -60,6 +62,7 @@ WATCHLIST_MAX_REVERT_REFS: int = 5
 DEFER_COOLDOWN_DAYS: int = 14
 
 PENDING_PROPOSAL_MAX_ITEMS: int = 40
+LOCAL_NOTE_MAX_CHARS: int = 500
 
 ALLOWED_SOURCES: frozenset[str] = frozenset({"transcripts", "agy", "codex", "claude"})
 ALLOWED_OPS: frozenset[str] = frozenset({
@@ -112,6 +115,7 @@ _FORBIDDEN_FREETEXT_KEYS: frozenset[str] = frozenset({
     "explanation",
     "note",
     "notes",
+    "local_note",
     "snippet",
     "excerpt",
     "quote",
@@ -372,10 +376,29 @@ def review_and_hotwords_lock(
 # Strict Schema Validation, Fail-Closed Load, and Dedicated 2 MiB Atomic Write
 # ---------------------------------------------------------------------------
 
-def _assert_no_freetext_keys(obj: Mapping[str, Any], ctx: str) -> None:
+def _assert_no_freetext_keys(
+    obj: Mapping[str, Any],
+    ctx: str,
+    *,
+    allow_local_note: bool = False,
+) -> None:
     for bad in _FORBIDDEN_FREETEXT_KEYS:
+        if allow_local_note and bad == "local_note":
+            continue
         if bad in obj and obj[bad] not in (None, "", []):
             raise ReviewStateCorruptError(f"{ctx} contains forbidden free-text field {bad!r}")
+
+
+def _assert_no_freetext_keys_recursive(obj: Any, ctx: str) -> None:
+    if isinstance(obj, Mapping):
+        _assert_no_freetext_keys(obj, ctx)
+        for k, v in obj.items():
+            if isinstance(v, (Mapping, list)):
+                _assert_no_freetext_keys_recursive(v, f"{ctx}.{k}")
+    elif isinstance(obj, list):
+        for idx, elem in enumerate(obj):
+            if isinstance(elem, (Mapping, list)):
+                _assert_no_freetext_keys_recursive(elem, f"{ctx}[{idx}]")
 
 
 def _validate_reason_codes(val: Any, ctx: str) -> list[str]:
@@ -388,6 +411,46 @@ def _validate_str_list(val: Any, ctx: str) -> list[str]:
     if not isinstance(val, list) or any(not isinstance(x, str) for x in val):
         raise ReviewStateCorruptError(f"{ctx} must be a list of strings")
     return list(val)
+
+
+def _has_disallowed_control_chars(text: str) -> bool:
+    return any(unicodedata.category(ch) == "Cc" and ch not in ("\n", "\t") for ch in text)
+
+
+def validate_local_note(val: Any) -> str:
+    """Validate top-level ``local_note`` when present in ``hotwords-review.json``."""
+    if not isinstance(val, str):
+        raise ReviewStateCorruptError("hotwords-review.json 'local_note' must be a string")
+    if _has_disallowed_control_chars(val):
+        raise ReviewStateCorruptError("hotwords-review.json 'local_note' contains disallowed control characters")
+    if len(val) > LOCAL_NOTE_MAX_CHARS:
+        raise ReviewStateCorruptError(
+            f"hotwords-review.json 'local_note' exceeds {LOCAL_NOTE_MAX_CHARS} chars"
+        )
+    return val
+
+
+def get_local_note(state: Mapping[str, Any]) -> str:
+    """Read optional top-level ``local_note`` (returns ``""`` only when the key is absent)."""
+    if "local_note" not in state:
+        return ""
+    return validate_local_note(state["local_note"])
+
+
+def sanitize_local_note(raw: Any, *, env: Mapping[str, str] | None = None) -> str:
+    """Normalize, redact secrets, and enforce length bounds on a user-approved ``local_note``."""
+    if not isinstance(raw, str):
+        raise ReviewStateError("local_note must be a string")
+    normalized = raw.replace("\r\n", "\n").replace("\r", "\n")
+    if _has_disallowed_control_chars(normalized):
+        raise ReviewStateError("local_note contains disallowed control characters")
+    cleaned = normalized.strip()
+    redacted = redact_secrets(cleaned, env=env).strip()
+    if len(redacted) > LOCAL_NOTE_MAX_CHARS:
+        raise ReviewStateError(
+            f"local_note exceeds {LOCAL_NOTE_MAX_CHARS} chars ({len(redacted)} given)"
+        )
+    return redacted
 
 
 def validate_review_state_dict(data: Any) -> dict[str, Any]:
@@ -404,6 +467,10 @@ def validate_review_state_dict(data: Any) -> dict[str, Any]:
         raise ReviewStateSchemaError(
             f"unsupported schema_version={sv} in hotwords-review.json (expected {REVIEW_SCHEMA_VERSION}; refusing to overwrite)"
         )
+
+    _assert_no_freetext_keys(data, "hotwords-review.json", allow_local_note=True)
+    if "local_note" in data:
+        validate_local_note(data["local_note"])
 
     updated_at = data.get("updated_at")
     if not isinstance(updated_at, str) or parse_iso_utc(updated_at) is None:
@@ -441,7 +508,7 @@ def validate_review_state_dict(data: Any) -> dict[str, Any]:
     for wk, entry in watchlist.items():
         if not isinstance(wk, str) or not isinstance(entry, dict):
             raise ReviewStateCorruptError(f"invalid watchlist entry {wk!r}")
-        _assert_no_freetext_keys(entry, f"watchlist[{wk!r}]")
+        _assert_no_freetext_keys_recursive(entry, f"watchlist[{wk!r}]")
         if entry.get("kind") not in ALLOWED_WATCHLIST_KINDS:
             raise ReviewStateCorruptError(f"watchlist[{wk!r}].kind invalid: {entry.get('kind')!r}")
         if not isinstance(entry.get("canonical"), str) or not entry["canonical"].strip():
@@ -468,7 +535,7 @@ def validate_review_state_dict(data: Any) -> dict[str, Any]:
     if pending is not None:
         if not isinstance(pending, dict):
             raise ReviewStateCorruptError("hotwords-review.json 'pending_proposal' must be null or object")
-        _assert_no_freetext_keys(pending, "pending_proposal")
+        _assert_no_freetext_keys_recursive(pending, "pending_proposal")
         if not isinstance(pending.get("proposal_id"), str) or not pending["proposal_id"].strip():
             raise ReviewStateCorruptError("pending_proposal.proposal_id must be a non-empty string")
         for ts_f in ("created_at", "updated_at"):
@@ -570,7 +637,7 @@ def load_review_state(
             return empty_review_state(now=now), True
         raise ReviewStateCorruptError(
             f"corrupt hotwords-review.json ({path}): {exc}. "
-            "Confirm discarding unreviewed pending_proposal / defer cooldowns, then delete this file or pass --reset-corrupt to rebuild losslessly via 30-day rescan."
+            "Confirm discarding unreviewed pending_proposal / defer cooldowns / local_note, then delete this file or pass --reset-corrupt to rebuild via 30-day rescan."
         ) from None
 
     try:
@@ -582,7 +649,7 @@ def load_review_state(
         if reset_corrupt:
             return empty_review_state(now=now), True
         raise ReviewStateCorruptError(
-            f"{exc}. Confirm discarding unreviewed pending_proposal / defer cooldowns, "
+            f"{exc}. Confirm discarding unreviewed pending_proposal / defer cooldowns / local_note, "
             "then delete hotwords-review.json or pass --reset-corrupt to rebuild."
         ) from None
 

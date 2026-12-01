@@ -2564,5 +2564,382 @@ class TestColdReviewR3Regressions(unittest.TestCase):
             self.assertEqual(dorm["dormant_candidates"][0]["suggested_action"], "insufficient_coverage_hold")
 
 
+class TestLocalNotePreference(unittest.TestCase):
+    def test_validate_local_note_compat_bounds_and_item_level_rejection(self) -> None:
+        # Backward compatible: legacy state without local_note validates cleanly
+        st = rs.empty_review_state()
+        self.assertNotIn("local_note", st)
+        self.assertEqual(rs.validate_review_state_dict(st), st)
+
+        # Valid top-level local_note (including \n and \t) passes
+        st_ok = dict(st, local_note="本端 mac\n\t默认经 SSH wsl 汇总 wsl2")
+        self.assertEqual(rs.validate_review_state_dict(st_ok)["local_note"], "本端 mac\n\t默认经 SSH wsl 汇总 wsl2")
+
+        # Explicit null, non-string, ASCII/C1 control chars, or >500 chars -> ReviewStateCorruptError
+        with self.assertRaises(rs.ReviewStateCorruptError):
+            rs.validate_review_state_dict(dict(st, local_note=None))
+        with self.assertRaises(rs.ReviewStateCorruptError):
+            rs.validate_review_state_dict(dict(st, local_note=["bad"]))
+        with self.assertRaises(rs.ReviewStateCorruptError):
+            rs.validate_review_state_dict(dict(st, local_note="abc\x00def"))
+        with self.assertRaises(rs.ReviewStateCorruptError):
+            rs.validate_review_state_dict(dict(st, local_note="abc\x0bdef"))
+        with self.assertRaises(rs.ReviewStateCorruptError):
+            rs.validate_review_state_dict(dict(st, local_note="abc\u0085def"))
+        with self.assertRaises(rs.ReviewStateCorruptError):
+            rs.validate_review_state_dict(dict(st, local_note="a" * (rs.LOCAL_NOTE_MAX_CHARS + 1)))
+
+        # Item-level local_note is strictly forbidden in watchlist & pending_proposal
+        bad_wl = rs.empty_review_state()
+        bad_wl["watchlist"]["term:1234567890ab"] = {
+            "kind": "term",
+            "canonical": "Ghostty",
+            "wrong": "",
+            "first_seen": "2026-11-29",
+            "last_seen": "2026-11-29",
+            "days": ["2026-11-29"],
+            "hosts": ["mac"],
+            "sources": ["agy"],
+            "reason_codes": ["semantic_domain_term"],
+            "evidence_refs": ["agy:mac:2026-11-29:11111111"],
+            "revert_refs": [],
+            "deferred_at": None,
+            "deferred_until": None,
+            "local_note": "leaked item text",
+        }
+        with self.assertRaises(rs.ReviewStateCorruptError):
+            rs.validate_review_state_dict(bad_wl)
+
+        bad_pp = rs.empty_review_state()
+        bad_pp["pending_proposal"] = {
+            "proposal_id": "20261129-040000-abcd",
+            "created_at": "2026-11-29T04:00:00+00:00",
+            "updated_at": "2026-11-29T04:00:00+00:00",
+            "next_item_seq": 2,
+            "window": {},
+            "items": [{
+                "id": "p1",
+                "op": "add_term",
+                "canonical": "Ghostty",
+                "wrong": "",
+                "tier_hint": "plain",
+                "reason_codes": ["semantic_domain_term"],
+                "days": ["2026-11-29"],
+                "hosts": ["mac"],
+                "sources": ["agy"],
+                "evidence_refs": ["agy:mac:2026-11-29:11111111"],
+                "revert_refs": [],
+                "independent_events": 1,
+                "first_proposed_at": "2026-11-29T04:00:00+00:00",
+                "local_note": "leaked proposal text",
+            }],
+        }
+        with self.assertRaises(rs.ReviewStateCorruptError):
+            rs.validate_review_state_dict(bad_pp)
+
+        # Nested pending_proposal.window carrying local_note is also rejected, while term_first_known['note'] stays valid
+        bad_win = rs.empty_review_state()
+        bad_win["pending_proposal"] = {
+            "proposal_id": "20261129-040000-abcd",
+            "created_at": "2026-11-29T04:00:00+00:00",
+            "updated_at": "2026-11-29T04:00:00+00:00",
+            "next_item_seq": 1,
+            "window": {"hosts": ["mac"], "local_note": "nested leak"},
+            "items": [],
+        }
+        with self.assertRaises(rs.ReviewStateCorruptError):
+            rs.validate_review_state_dict(bad_win)
+
+        ok_tfk = rs.empty_review_state()
+        ok_tfk["term_first_known"]["note"] = "2026-11-29"
+        self.assertEqual(rs.validate_review_state_dict(ok_tfk)["term_first_known"]["note"], "2026-11-29")
+
+        # Candidate JSON carrying local_note (either on an item or on the top-level envelope) is rejected by verify
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            env, paths = _make_isolated_env(root)
+            paths["personal"].write_text("!Codex\n", encoding="utf-8")
+            work_dir = root / "work"
+            work_dir.mkdir(mode=0o700)
+            ev_path = work_dir / "events_index.json"
+            ev_path.write_text(json.dumps({
+                "E0001": {
+                    "event_id": "E0001",
+                    "stable_event_id": "ev-1",
+                    "host": "mac",
+                    "source": "agy",
+                    "ts": "2026-11-29T10:00:00+00:00",
+                    "date": "2026-11-29",
+                    "session_id": "s1",
+                    "turn_seq": 1,
+                    "submitted_user": "我想用 Ghostty 终端",
+                    "text": "我想用 Ghostty 终端",
+                }
+            }, ensure_ascii=False), encoding="utf-8")
+            manifest_path = work_dir / "manifest.json"
+            manifest_path.write_text(json.dumps({
+                "schema_version": 1,
+                "work_dir": str(work_dir),
+                "events_index_file": str(ev_path),
+                "batches": [{"batch_id": "batch_001", "event_ids": ["E0001"], "touched_sources": ["mac:agy"]}],
+                "sources_status": {"mac:agy": {"status": "ok"}},
+                "proposed_cursors": {"mac:agy": "2026-11-29T10:00:00+00:00"},
+                "seen_events_delta": {"2026-11-29": ["aabbccddeeff"]},
+                "window": {"from_ts": "2026-11-28T00:00:00+00:00", "to_ts": "2026-11-29T10:00:00+00:00", "hosts": ["mac"]},
+            }, ensure_ascii=False), encoding="utf-8")
+            cand_path = work_dir / "candidates.json"
+            cand_path.write_text(json.dumps({
+                "batches_completed": ["batch_001"],
+                "candidates": [{
+                    "op": "add_term",
+                    "canonical": "Ghostty",
+                    "wrong": "",
+                    "tier_hint": "plain",
+                    "reason_codes": ["semantic_domain_term"],
+                    "cited_event_ids": ["E0001"],
+                    "local_note": "forbidden on candidate",
+                }],
+            }, ensure_ascii=False), encoding="utf-8")
+            ver = rc.run_verify(manifest_path=manifest_path, candidate_paths=[cand_path], env=env)
+            vdata = json.loads(Path(ver["verified_file"]).read_text(encoding="utf-8"))
+            self.assertEqual(len(vdata["proposal_items"]), 0)
+            self.assertEqual(len(vdata["rejected_candidates"]), 1)
+            self.assertEqual(vdata["rejected_candidates"][0]["reason"], "forbidden_freetext_reason")
+
+            bad_env_cand = work_dir / "candidates_bad_envelope.json"
+            bad_env_cand.write_text(json.dumps({
+                "batches_completed": ["batch_001"],
+                "local_note": "forbidden on envelope",
+                "candidates": [],
+            }, ensure_ascii=False), encoding="utf-8")
+            with self.assertRaises(rs.ReviewStateCorruptError):
+                rc.run_verify(manifest_path=manifest_path, candidate_paths=[bad_env_cand], env=env)
+
+    def test_set_note_stdin_lifecycle_redaction_control_chars_and_fail_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            env, paths = _make_isolated_env(root)
+            paths["personal"].write_text("!Codex\n", encoding="utf-8")
+
+            # Clearing when review state does not exist is a no-op (does not create empty state)
+            clr0 = rc.run_set_note(clear=True, env=env)
+            self.assertTrue(clr0["ok"])
+            self.assertFalse(clr0["written"])
+            self.assertFalse(paths["review"].exists())
+
+            # Setting note via --note-stdin initializes state atomically with 0600 mode and redacts secrets
+            fake_secret = "Bearer " + "x" * 24
+            with mock.patch.dict(os.environ, env, clear=True):
+                out_buf = io.StringIO()
+                with (
+                    mock.patch("sys.stdin", io.StringIO(f"  本端 mac，汇总 wsl2 ({fake_secret})\n")),
+                    mock.patch("sys.stdout", out_buf),
+                ):
+                    self.assertEqual(rc.main(["set-note", "--note-stdin", "--json"]), 0)
+                res = json.loads(out_buf.getvalue())
+            self.assertTrue(res["ok"])
+            self.assertTrue(res["written"])
+            self.assertFalse(res["cleared"])
+            self.assertNotIn("x" * 24, res["local_note"])
+            self.assertIn("[REDACTED]", res["local_note"])
+            self.assertTrue(paths["review"].is_file())
+            self.assertEqual(stat.S_IMODE(paths["review"].stat().st_mode), 0o600)
+            saved_note = res["local_note"]
+
+            # show-pending passes local_note through in both JSON and human output
+            pending_json = rc.run_show_pending(env=env)
+            self.assertEqual(pending_json["local_note"], saved_note)
+            with mock.patch.dict(os.environ, env, clear=True):
+                buf = io.StringIO()
+                with mock.patch("sys.stdout", buf):
+                    self.assertEqual(rc.main(["show-pending"]), 0)
+                self.assertIn("[本机偏好]", buf.getvalue())
+                self.assertIn("本端 mac，汇总 wsl2", buf.getvalue())
+
+            # Reject oversized, vertical-tab-only (\x0b), and C1 (\u0085) notes without clearing prior note
+            for bad_note in ("z" * (rs.LOCAL_NOTE_MAX_CHARS + 1), "\x0b", "mac\u0085wsl"):
+                with mock.patch.dict(os.environ, env, clear=True):
+                    err_buf = io.StringIO()
+                    with (
+                        mock.patch("sys.stdin", io.StringIO(bad_note)),
+                        mock.patch("sys.stderr", err_buf),
+                    ):
+                        self.assertEqual(rc.main(["set-note", "--note-stdin"]), 2)
+                self.assertEqual(rc.run_show_pending(env=env)["local_note"], saved_note)
+
+            # Clear removes local_note without losing other fields
+            clr1 = rc.run_set_note(clear=True, env=env)
+            self.assertTrue(clr1["ok"])
+            self.assertTrue(clr1["written"])
+            self.assertTrue(clr1["cleared"])
+            on_disk = json.loads(paths["review"].read_text(encoding="utf-8"))
+            self.assertNotIn("local_note", on_disk)
+            self.assertEqual(rc.run_show_pending(env=env)["local_note"], "")
+
+            # Corrupt state -> set-note fails closed & error warns about discarding local_note
+            paths["review"].write_text("{corrupt", encoding="utf-8")
+            with self.assertRaises(rs.ReviewStateCorruptError) as ctx:
+                rc.run_set_note(note="should fail", env=env)
+            self.assertIn("local_note", str(ctx.exception))
+            self.assertNotIn("losslessly", str(ctx.exception))
+
+    def test_commit_dreaming_apply_and_concurrent_interleave_preserve_latest_local_note(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            env, paths = _make_isolated_env(root)
+            paths["personal"].write_text("!Codex\n", encoding="utf-8")
+            initial_note = "本端 mac，默认经 SSH wsl 汇总 wsl2（唯一哨兵标记_7391）"
+            rc.run_set_note(note=initial_note, env=env)
+
+            day1 = datetime.datetime(2026, 11, 29, 4, 0, 0, tzinfo=datetime.timezone.utc)
+            v_path = root / "verified.json"
+            v_path.write_text(json.dumps({
+                "schema_version": 1,
+                "ok": True,
+                "projection_ok": True,
+                "unverified_batches": [],
+                "completed_batches": ["batch_001"],
+                "window": {
+                    "from_ts": "2026-11-28T00:00:00+00:00",
+                    "to_ts": "2026-11-29T04:00:00+00:00",
+                    "hosts": ["mac"],
+                    "sources_covered": ["mac:agy"],
+                    "sources_incomplete": [],
+                },
+                "verified_cursors": {"mac:agy": "2026-11-29T04:00:00+00:00"},
+                "seen_events_delta": {"2026-11-29": ["aabbccddeeff"]},
+                "proposal_items": [{
+                    "op": "add_term",
+                    "canonical": "Ghostty",
+                    "wrong": "",
+                    "tier_hint": "plain",
+                    "reason_codes": ["semantic_domain_term", "multi_day"],
+                    "days": ["2026-11-28", "2026-11-29"],
+                    "hosts": ["mac"],
+                    "sources": ["agy"],
+                    "evidence_refs": ["agy:mac:2026-11-28:11111111", "agy:mac:2026-11-29:22222222"],
+                    "revert_refs": [],
+                    "independent_events": 2,
+                }],
+                "watchlist_updates": [],
+                "rejected_candidates": [],
+            }, ensure_ascii=False), encoding="utf-8")
+
+            # commit-dreaming preserves local_note on disk AND never emits it to stdout
+            with mock.patch.dict(os.environ, env, clear=True):
+                out_buf = io.StringIO()
+                with mock.patch("sys.stdout", out_buf):
+                    self.assertEqual(rc.main(["commit-dreaming", "--verified", str(v_path)]), 0)
+                dream_stdout = out_buf.getvalue()
+                self.assertNotIn("唯一哨兵标记_7391", dream_stdout)
+                self.assertNotIn("local_note", dream_stdout)
+
+            after_dream = json.loads(paths["review"].read_text(encoding="utf-8"))
+            self.assertEqual(after_dream.get("local_note"), initial_note)
+
+            # Interleave: update local_note AFTER apply's lock-free read but BEFORE its locked commit
+            pending_view = rc.run_show_pending(env=env)
+            self.assertTrue(pending_view["has_pending"])
+            self.assertEqual(pending_view["local_note"], initial_note)
+
+            updated_note = "本端 mac，并发更新后的最新偏好（哨兵_9942）"
+            real_lock = rs.review_and_hotwords_lock
+            interleaved = {"done": False}
+
+            def _interleaving_lock(*args, **kwargs):
+                if not interleaved["done"]:
+                    interleaved["done"] = True
+                    rc.run_set_note(note=updated_note, env=env)
+                return real_lock(*args, **kwargs)
+
+            with mock.patch.object(rs, "review_and_hotwords_lock", side_effect=_interleaving_lock):
+                apply_res = rc.run_apply(
+                    decisions_payload={
+                        "proposal_id": pending_view["proposal_id"],
+                        "expected_personal_sha256": pending_view["personal_sha256"],
+                        "expected_suppress_sha256": pending_view["suppress_sha256"],
+                        "decisions": {"p1": "accept"},
+                    },
+                    now=day1,
+                    env=env,
+                )
+            self.assertTrue(apply_res["ok"])
+            self.assertTrue(interleaved["done"])
+            after_apply = json.loads(paths["review"].read_text(encoding="utf-8"))
+            self.assertEqual(after_apply.get("local_note"), updated_note)
+
+            # apply --verified with half-write retry after concurrent set-note also preserves latest note
+            v2_path = root / "verified2.json"
+            v2_path.write_text(json.dumps({
+                "schema_version": 1,
+                "ok": True,
+                "projection_ok": True,
+                "unverified_batches": [],
+                "completed_batches": ["batch_002"],
+                "window": {
+                    "from_ts": "2026-11-29T04:00:00+00:00",
+                    "to_ts": "2026-11-30T04:00:00+00:00",
+                    "hosts": ["mac"],
+                    "sources_covered": ["mac:agy"],
+                    "sources_incomplete": [],
+                },
+                "verified_cursors": {"mac:agy": "2026-11-30T04:00:00+00:00"},
+                "seen_events_delta": {"2026-11-30": ["112233445566"]},
+                "proposal_items": [{
+                    "op": "add_term",
+                    "canonical": "Worktree",
+                    "wrong": "",
+                    "tier_hint": "plain",
+                    "reason_codes": ["semantic_domain_term", "multi_day"],
+                    "days": ["2026-11-29", "2026-11-30"],
+                    "hosts": ["mac"],
+                    "sources": ["agy"],
+                    "evidence_refs": ["agy:mac:2026-11-29:33333333", "agy:mac:2026-11-30:44444444"],
+                    "revert_refs": [],
+                    "independent_events": 2,
+                }],
+                "watchlist_updates": [],
+                "rejected_candidates": [],
+            }, ensure_ascii=False), encoding="utf-8")
+
+            dry = rc.run_apply(
+                decisions_payload={"decisions": {"p1": "accept"}},
+                verified_path=v2_path,
+                dry_run=True,
+                now=day1 + datetime.timedelta(days=1),
+                env=env,
+            )
+            self.assertTrue(dry["ok"])
+            # Simulate exact half-write: personal.txt already written to target bytes, then concurrent set-note before retry
+            retry_note = "本端 mac，半写重试期间更新的偏好（哨兵_5518）"
+            rc.run_set_note(note=retry_note, env=env)
+            cur_p_text = paths["personal"].read_text(encoding="utf-8")
+            half_p_text = rc.apply_ops_to_personal_text(
+                cur_p_text,
+                [json.loads(v2_path.read_text(encoding="utf-8"))["proposal_items"][0]],
+            )
+            paths["personal"].write_text(half_p_text, encoding="utf-8")
+            self.assertEqual(
+                rc.hashlib.sha256(paths["personal"].read_bytes()).hexdigest(),
+                dry["target_personal_sha256"],
+            )
+            apply_v2 = rc.run_apply(
+                decisions_payload={
+                    "expected_personal_sha256": dry["expected_personal_sha256"],
+                    "expected_suppress_sha256": dry["expected_suppress_sha256"],
+                    "target_personal_sha256": dry["target_personal_sha256"],
+                    "target_suppress_sha256": dry["target_suppress_sha256"],
+                    "decisions": {"p1": "accept"},
+                },
+                verified_path=v2_path,
+                now=day1 + datetime.timedelta(days=1),
+                env=env,
+            )
+            self.assertTrue(apply_v2["ok"])
+            self.assertFalse(apply_v2["applied_personal"])
+            after_v2 = json.loads(paths["review"].read_text(encoding="utf-8"))
+            self.assertEqual(after_v2.get("local_note"), retry_note)
+
+
 if __name__ == "__main__":
     unittest.main()
