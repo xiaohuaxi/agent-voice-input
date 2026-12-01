@@ -315,7 +315,7 @@ class RuntimeHygieneAndGateV0102Tests(unittest.TestCase):
                 with (
                     mock.patch.dict(os.environ, {**env_race, "DISPLAY": ":99"}, clear=True),
                     mock.patch("agent_voice_input.platform_linux._is_local_x11_socket_reachable", return_value=True),
-                    mock.patch("agent_voice_input.platform_linux._probe_x11_display_auth", return_value=(True, "")),
+                    mock.patch("agent_voice_input.platform_linux._probe_x11_display_auth", return_value=("ok", "")),
                     mock.patch.object(cli_mod, "_macos_gui_preflight", return_value=cli_mod._MacosGuiPreflight(checked=False)),
                     mock.patch.object(cli_mod, "_cmd_stop", return_value=0),
                     mock.patch.object(cli_mod, "_wait_daemon_lock_free", return_value=False),

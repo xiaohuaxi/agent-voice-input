@@ -2085,11 +2085,13 @@ class JsonlShimMixin:
         if worker is not None and worker.is_alive() and worker is not threading.current_thread():
             worker.join(timeout=0.5)
 
-    def abort_recording_startup(self) -> None:
+    def abort_recording_startup(self, *, expected_seq_id: int | None = None) -> int | None:
         """Lock-free safe hook called before acquiring daemon ``_trigger_lock`` on cancel.
 
         Subclasses with blocking first-frame startup waits override this to wake
-        ``FfmpegWavRecorder.abort()`` immediately; default is a safe no-op.
+        ``FfmpegWavRecorder.abort()`` immediately and return the aborted ``seq_id``
+        (or ``None`` if no startup wait was active or ``expected_seq_id`` did not match).
+        Default is a safe no-op returning ``None``.
         """
         return None
 

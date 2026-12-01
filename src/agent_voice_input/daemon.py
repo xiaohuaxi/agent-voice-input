@@ -1439,7 +1439,13 @@ class VoiceInputDaemon:
             abort_fn = getattr(self.platform, "abort_recording_startup", None)
             if callable(abort_fn):
                 try:
-                    abort_fn()
+                    if seq_id is not None:
+                        try:
+                            abort_fn(expected_seq_id=seq_id)
+                        except TypeError:
+                            abort_fn()
+                    else:
+                        abort_fn()
                 except Exception:
                     pass
         with self._trigger_lock:
@@ -2861,19 +2867,32 @@ class VoiceInputDaemon:
                 except OSError:
                     pass
 
-    def _abort_recording_startup_if_seq(self, expected_seq: int) -> None:
-        """Interrupt a blocking first-frame startup only if ``expected_seq`` is still the active recording."""
+    def _abort_recording_startup_if_seq(self, expected_seq: int) -> int | None:
+        """Interrupt a blocking first-frame startup only if ``expected_seq`` is actively starting.
+
+        Returns the aborted ``seq_id`` only when the platform actually interrupted a first-frame
+        startup wait; returns ``None`` when recording is already active or stopping.
+        """
         if self._stop_evt.is_set():
-            return
+            return None
         with self._lock:
             if not (self._recording_active and self._recording_seq_id == expected_seq):
-                return
+                return None
         abort_fn = getattr(self.platform, "abort_recording_startup", None)
-        if callable(abort_fn):
+        if not callable(abort_fn):
+            return None
+        try:
             try:
-                abort_fn()
-            except Exception:
-                pass
+                res = abort_fn(expected_seq_id=expected_seq)
+            except TypeError:
+                res = abort_fn()
+        except Exception:
+            return None
+        if isinstance(res, bool):
+            return expected_seq if res else None
+        if isinstance(res, int) and res >= 0:
+            return expected_seq if res in (0, expected_seq) else res
+        return None
 
     def _dispatch_control_trigger(self, conn: socket.socket, req: dict[str, Any]) -> bool:
         enqueued = False
@@ -2886,10 +2905,11 @@ class VoiceInputDaemon:
             elif len(self._ctrl_trigger_q) >= self._CTRL_TRIGGER_QUEUE_MAXLEN:
                 err_msg = "control queue full"
             else:
-                # Only pre-abort an in-progress recording startup when this cancel is accepted
-                # into an empty trigger queue (no queued toggle ahead of it), and bind the
-                # interrupted recording seq_id to this queued cancel so it never hits a later round.
+                # Only attempt startup pre-abort when this cancel is accepted into an empty
+                # trigger queue (no queued toggle ahead of it), and bind pre_aborted_seq ONLY
+                # if abort_recording_startup() actually interrupted an active first-frame wait.
                 was_empty = len(self._ctrl_trigger_q) == 0
+                cand_seq: int | None = None
                 if is_cancel and was_empty and not bool(req.get("only_inflight")):
                     req_seq_valid = True
                     req_seq: int | None = None
@@ -2902,8 +2922,7 @@ class VoiceInputDaemon:
                             if self._recording_active and (
                                 req_seq is None or req_seq == self._recording_seq_id
                             ):
-                                pre_abort_seq = self._recording_seq_id
-                self._ctrl_trigger_q.append((conn, req, pre_abort_seq))
+                                cand_seq = self._recording_seq_id
                 if self._ctrl_trigger_worker is None or not self._ctrl_trigger_worker.is_alive():
                     w = threading.Thread(
                         target=self._ctrl_trigger_worker_loop,
@@ -2913,19 +2932,18 @@ class VoiceInputDaemon:
                     try:
                         w.start()
                     except Exception as exc:
-                        self._ctrl_trigger_q.pop()
-                        pre_abort_seq = None
                         err_msg = self._redact(exc)
                     else:
                         self._ctrl_trigger_worker = w
-                        self._ctrl_trigger_cv.notify()
                         enqueued = True
                 else:
-                    self._ctrl_trigger_cv.notify()
                     enqueued = True
+                if enqueued:
+                    if cand_seq is not None:
+                        pre_abort_seq = self._abort_recording_startup_if_seq(cand_seq)
+                    self._ctrl_trigger_q.append((conn, req, pre_abort_seq))
+                    self._ctrl_trigger_cv.notify()
         if enqueued:
-            if pre_abort_seq is not None:
-                self._abort_recording_startup_if_seq(pre_abort_seq)
             return True
         self._send_control_reply(conn, {"ok": False, "error": err_msg})
         return False

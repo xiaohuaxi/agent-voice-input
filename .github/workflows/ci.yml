@@ -346,6 +346,7 @@ jobs:
               tmux \
               dbus-x11 \
               xterm \
+              xauth \
               x11-utils \
               libglib2.0-bin \
               gsettings-desktop-schemas \

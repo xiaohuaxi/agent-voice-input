@@ -2147,73 +2147,76 @@ class TestLinuxDesktopE2E(unittest.TestCase):
         st_alive2 = send_control_command(rt_dir, {"cmd": "status"}, timeout_sec=2.0)
         self.assertTrue(st_alive2.get("ok"), f"local daemon unresponsive after stale DISPLAY refusal: {st_alive2}")
 
-        # 6c. [P1-R2-4] Live authenticated Xvfb socket with stale/wrong XAUTHORITY -> `restart` MUST exit 1
-        #     with x11_auth_failed and keep the healthy local daemon running!
+        # 6c. [P1-R2-4 / P2-1] Live authenticated Xvfb socket with stale/wrong XAUTHORITY -> `restart`
+        #     MUST exit 1 with x11_auth_failed and keep the healthy local daemon running (never skipped).
         xvfb_bin = shutil.which("Xvfb")
         xauth_bin = shutil.which("xauth")
         xprop_bin = shutil.which("xprop")
-        if xvfb_bin and xauth_bin and xprop_bin:
-            auth_dpy_num = next(
-                (n for n in range(181, 230) if not Path(f"/tmp/.X11-unix/X{n}").exists()),
-                None,
-            )
-            self.assertIsNotNone(auth_dpy_num, "no free X11 display number for authenticated Xvfb test")
-            auth_dpy = f":{auth_dpy_num}"
-            good_auth = tmp_dir / "good.Xauthority"
-            bad_auth = tmp_dir / "bad.Xauthority"
-            r_g = subprocess.run(
-                [xauth_bin, "-f", str(good_auth), "add", auth_dpy, ".", "11223344556677889900aabbccddeeff"],
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                text=True,
-                timeout=5.0,
-                check=False,
-            )
-            self.assertEqual(r_g.returncode, 0, f"xauth good failed: {r_g.stderr!r}")
-            r_b = subprocess.run(
-                [xauth_bin, "-f", str(bad_auth), "add", auth_dpy, ".", "00000000000000000000000000000000"],
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                text=True,
-                timeout=5.0,
-                check=False,
-            )
-            self.assertEqual(r_b.returncode, 0, f"xauth bad failed: {r_b.stderr!r}")
-            auth_xvfb = subprocess.Popen(
-                [xvfb_bin, auth_dpy, "-auth", str(good_auth), "-screen", "0", "800x600x24"],
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                start_new_session=True,
-            )
-            self.addCleanup(_terminate_proc, auth_xvfb)
-            _wait_until(
-                lambda: Path(f"/tmp/.X11-unix/X{auth_dpy_num}").exists(),
-                timeout=5.0,
-                interval=0.05,
-                desc=f"authenticated Xvfb {auth_dpy} socket",
-            )
-            bad_auth_env = dict(gnome_env)
-            bad_auth_env["DISPLAY"] = auth_dpy
-            bad_auth_env["XAUTHORITY"] = str(bad_auth)
-            p_bad_auth = subprocess.run(
-                [sys.executable, str(BIN_CLI), "restart"],
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                text=True,
-                env=bad_auth_env,
-                timeout=10.0,
-                check=False,
-            )
-            self.assertEqual(
-                p_bad_auth.returncode,
-                1,
-                f"expected bad XAUTHORITY restart exit 1, got {p_bad_auth.returncode}: {p_bad_auth.stderr!r}",
-            )
-            self.assertIn("x11_auth_failed", (p_bad_auth.stderr or "").lower())
-            self.assertIsNone(daemon_proc.poll(), "bad XAUTHORITY restart MUST NOT kill running local daemon!")
-            st_alive3 = send_control_command(rt_dir, {"cmd": "status"}, timeout_sec=2.0)
-            self.assertTrue(st_alive3.get("ok"), f"local daemon unresponsive after bad XAUTHORITY refusal: {st_alive3}")
+        self.assertIsNotNone(xvfb_bin, "Xvfb must be installed for authenticated X11 E2E")
+        self.assertIsNotNone(xauth_bin, "xauth must be installed for authenticated X11 E2E")
+        self.assertIsNotNone(xprop_bin, "xprop must be installed for authenticated X11 E2E")
+        assert xvfb_bin is not None and xauth_bin is not None and xprop_bin is not None
+        auth_dpy_num = next(
+            (n for n in range(181, 230) if not Path(f"/tmp/.X11-unix/X{n}").exists()),
+            None,
+        )
+        self.assertIsNotNone(auth_dpy_num, "no free X11 display number for authenticated Xvfb test")
+        auth_dpy = f":{auth_dpy_num}"
+        good_auth = tmp_dir / "good.Xauthority"
+        bad_auth = tmp_dir / "bad.Xauthority"
+        r_g = subprocess.run(
+            [xauth_bin, "-f", str(good_auth), "add", auth_dpy, ".", "11223344556677889900aabbccddeeff"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=5.0,
+            check=False,
+        )
+        self.assertEqual(r_g.returncode, 0, f"xauth good failed: {r_g.stderr!r}")
+        r_b = subprocess.run(
+            [xauth_bin, "-f", str(bad_auth), "add", auth_dpy, ".", "00000000000000000000000000000000"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=5.0,
+            check=False,
+        )
+        self.assertEqual(r_b.returncode, 0, f"xauth bad failed: {r_b.stderr!r}")
+        auth_xvfb = subprocess.Popen(
+            [xvfb_bin, auth_dpy, "-auth", str(good_auth), "-screen", "0", "800x600x24"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        self.addCleanup(_terminate_proc, auth_xvfb)
+        _wait_until(
+            lambda: Path(f"/tmp/.X11-unix/X{auth_dpy_num}").exists(),
+            timeout=5.0,
+            interval=0.05,
+            desc=f"authenticated Xvfb {auth_dpy} socket",
+        )
+        bad_auth_env = dict(gnome_env)
+        bad_auth_env["DISPLAY"] = auth_dpy
+        bad_auth_env["XAUTHORITY"] = str(bad_auth)
+        p_bad_auth = subprocess.run(
+            [sys.executable, str(BIN_CLI), "restart"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            env=bad_auth_env,
+            timeout=10.0,
+            check=False,
+        )
+        self.assertEqual(
+            p_bad_auth.returncode,
+            1,
+            f"expected bad XAUTHORITY restart exit 1, got {p_bad_auth.returncode}: {p_bad_auth.stderr!r}",
+        )
+        self.assertIn("x11_auth_failed", (p_bad_auth.stderr or "").lower())
+        self.assertIsNone(daemon_proc.poll(), "bad XAUTHORITY restart MUST NOT kill running local daemon!")
+        st_alive3 = send_control_command(rt_dir, {"cmd": "status"}, timeout_sec=2.0)
+        self.assertTrue(st_alive3.get("ok"), f"local daemon unresponsive after bad XAUTHORITY refusal: {st_alive3}")
 
         # 7. SSH `doctor --json` marks desktop checks SKIP without failing host checks.
         p_doc = subprocess.run(

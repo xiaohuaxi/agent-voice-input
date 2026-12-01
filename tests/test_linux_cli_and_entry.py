@@ -592,7 +592,7 @@ class TestLinuxCliSubcommands(unittest.TestCase):
                 mock.patch("agent_voice_input.platform_linux._is_local_x11_socket_reachable", return_value=True),
                 mock.patch(
                     "agent_voice_input.platform_linux._probe_x11_display_auth",
-                    return_value=(False, "Authorization required, but no authorization protocol specified"),
+                    return_value=("auth_failed", "Authorization required, but no authorization protocol specified"),
                 ),
                 mock.patch.object(cli_mod, "_cmd_stop") as m_stop_auth,
                 mock.patch("sys.stderr", err_auth),
@@ -601,6 +601,97 @@ class TestLinuxCliSubcommands(unittest.TestCase):
             self.assertEqual(rc_auth, 1)
             m_stop_auth.assert_not_called()
             self.assertIn("x11_auth_failed", err_auth.getvalue())
+
+    def test_p1_r3_2_restart_refuses_unverifiable_x11_and_keeps_live_daemon_alive(self) -> None:
+        """[P1-2] Live daemon online + xprop missing or non-English failure -> restart exits 1 and old PID stays alive."""
+        import threading
+        import time
+
+        from agent_voice_input import control_ipc, daemon as daemon_mod, platform_linux
+
+        with tempfile.TemporaryDirectory(prefix="avi-p1r32-") as td:
+            rt = Path(td) / "rt"
+            rt.mkdir(mode=0o700)
+            base_env = {
+                "HOME": td,
+                "AGENT_VOICE_INPUT_RUNTIME_DIR": str(rt),
+                "DISPLAY": ":0",
+                "XDG_SESSION_TYPE": "x11",
+                "PATH": "/usr/bin:/bin",
+                "GROQ_API_KEY": "gsk_test",
+            }
+            cfg = Config()
+            cfg.audio.beep = False
+            plat = platform_linux.LinuxPlatform(cfg, env=base_env)
+            d = daemon_mod.VoiceInputDaemon(cfg, platform=plat, runtime_dir=rt, env=base_env)
+            d.hud = lambda *a, **kw: None  # type: ignore[method-assign]
+            srv_th = threading.Thread(target=d.serve_forever, daemon=True)
+            srv_th.start()
+            try:
+                dl = time.monotonic() + 2.0
+                while not d.sock_path.exists() and time.monotonic() < dl:
+                    time.sleep(0.02)
+                self.assertTrue(d.sock_path.exists())
+                st_before = control_ipc.send_control_command(rt, {"cmd": "status"}, timeout_sec=2.0)
+                self.assertTrue(st_before.get("ok"), st_before)
+                old_pid = st_before.get("pid")
+                self.assertEqual(old_pid, os.getpid())
+
+                # Case 1: xprop unavailable (missing from PATH) -> restart exits 1, old daemon still alive!
+                err_nox = io.StringIO()
+                with (
+                    mock.patch.object(cli_mod.sys, "platform", "linux"),
+                    mock.patch.dict(os.environ, base_env, clear=True),
+                    mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=False),
+                    mock.patch("agent_voice_input.platform_linux._is_local_x11_socket_reachable", return_value=True),
+                    mock.patch("agent_voice_input.platform_linux.shutil.which", return_value=None),
+                    mock.patch("sys.stderr", err_nox),
+                ):
+                    rc_nox = cli_mod.main(["restart"])
+                self.assertEqual(rc_nox, 1)
+                self.assertIn("x11_auth_unverifiable", err_nox.getvalue())
+                self.assertFalse(d._stop_evt.is_set(), "missing xprop restart MUST NOT stop running daemon!")
+                st_after_nox = control_ipc.send_control_command(rt, {"cmd": "status"}, timeout_sec=2.0)
+                self.assertTrue(st_after_nox.get("ok"))
+                self.assertEqual(st_after_nox.get("pid"), old_pid)
+
+                # Case 2: xprop exits non-zero with non-English stderr -> restart exits 1, old daemon still alive!
+                err_loc = io.StringIO()
+                fake_loc = subprocess.CompletedProcess(
+                    args=["/usr/bin/xprop"],
+                    returncode=1,
+                    stdout=b"",
+                    stderr="xprop: 无法打开显示 ':0'\n".encode("utf-8"),
+                )
+                with (
+                    mock.patch.object(cli_mod.sys, "platform", "linux"),
+                    mock.patch.dict(os.environ, base_env, clear=True),
+                    mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=False),
+                    mock.patch("agent_voice_input.platform_linux._is_local_x11_socket_reachable", return_value=True),
+                    mock.patch("agent_voice_input.platform_linux.shutil.which", return_value="/usr/bin/xprop"),
+                    mock.patch("agent_voice_input.platform_linux.subprocess.run", return_value=fake_loc),
+                    mock.patch("sys.stderr", err_loc),
+                ):
+                    rc_loc = cli_mod.main(["restart"])
+                self.assertEqual(rc_loc, 1)
+                self.assertIn("x11_auth_unverifiable", err_loc.getvalue())
+                self.assertFalse(d._stop_evt.is_set(), "unrecognized xprop error restart MUST NOT stop running daemon!")
+                st_after_loc = control_ipc.send_control_command(rt, {"cmd": "status"}, timeout_sec=2.0)
+                self.assertTrue(st_after_loc.get("ok"))
+                self.assertEqual(st_after_loc.get("pid"), old_pid)
+
+                # Case 3: Cold start preflight (require_verified_x11=False) still allows missing xprop.
+                with (
+                    mock.patch.object(cli_mod.sys, "platform", "linux"),
+                    mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=False),
+                    mock.patch("agent_voice_input.platform_linux._is_local_x11_socket_reachable", return_value=True),
+                    mock.patch("agent_voice_input.platform_linux.shutil.which", return_value=None),
+                ):
+                    self.assertIsNone(cli_mod._linux_desktop_preflight(base_env))
+            finally:
+                d._stop_evt.set()
+                srv_th.join(timeout=2.0)
+                plat.close()
 
     def test_doctor_native_linux_wayland_x11_ssh_and_apt_oneliner(self) -> None:
         with tempfile.TemporaryDirectory() as td:

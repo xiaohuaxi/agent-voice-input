@@ -1083,7 +1083,9 @@ def _cmd_linux_key_test(env: Mapping[str, str], *, as_json: bool = False) -> int
     return 0
 
 
-def _linux_desktop_preflight(env: Mapping[str, str]) -> str | None:
+def _linux_desktop_preflight(
+    env: Mapping[str, str], *, require_verified_x11: bool = False
+) -> str | None:
     """Validate native Linux desktop session BEFORE stopping old daemon or creating runtime files."""
     if sys.platform != "linux":
         return None
@@ -1094,7 +1096,7 @@ def _linux_desktop_preflight(env: Mapping[str, str]) -> str | None:
     from .platform_linux import validate_linux_desktop_session
 
     try:
-        validate_linux_desktop_session(env)
+        validate_linux_desktop_session(env, require_verified_x11=require_verified_x11)
     except RuntimeError as exc:
         return f"error: {exc}"
     return None
@@ -7598,7 +7600,7 @@ def main(argv: list[str] | None = None) -> int:
             if mac_preflight.blocked_non_gui:
                 print(mac_preflight.block_error, file=sys.stderr, flush=True)
                 return 1
-            if linux_err := _linux_desktop_preflight(env):
+            if linux_err := _linux_desktop_preflight(env, require_verified_x11=True):
                 print(linux_err, file=sys.stderr, flush=True)
                 return 1
             rt_dir_rst = get_runtime_dir(env, create=False)

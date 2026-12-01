@@ -214,7 +214,7 @@ class TestLinuxPlatformRouting(unittest.TestCase):
                 ),
                 mock.patch(
                     "agent_voice_input.platform_linux._probe_x11_display_auth",
-                    return_value=(True, ""),
+                    return_value=("ok", ""),
                 ),
             ):
                 plat_x = daemon_mod.create_platform(cfg, env=_X11_ENV)
@@ -2587,7 +2587,7 @@ class TestLinuxR2ColdReviewRegressions(unittest.TestCase):
             plat.close()
 
     def test_p1_r2_4_x11_auth_probe_and_session_validation(self) -> None:
-        """[P1-R2-4] validate_linux_desktop_session rejects X11 display when XAUTHORITY/xprop auth fails."""
+        """[P1-R2-4 / P1-2] 3-state X11 auth probe & strict restart vs cold-start validation."""
         with mock.patch("agent_voice_input.platform_linux.shutil.which", return_value="/usr/bin/xprop"):
             with mock.patch(
                 "agent_voice_input.platform_linux.subprocess.run",
@@ -2596,47 +2596,88 @@ class TestLinuxR2ColdReviewRegressions(unittest.TestCase):
                     returncode=1,
                 ),
             ):
-                ok, err = platform_linux._probe_x11_display_auth({"DISPLAY": ":0"})
-            self.assertFalse(ok)
+                st, err = platform_linux._probe_x11_display_auth({"DISPLAY": ":0"})
+            self.assertEqual(st, "auth_failed")
             self.assertIn("Authorization required", err)
 
             with mock.patch(
                 "agent_voice_input.platform_linux.subprocess.run",
                 return_value=_cp(stderr=b"Invalid MIT-MAGIC-COOKIE-1 key", returncode=1),
             ):
-                ok2, err2 = platform_linux._probe_x11_display_auth({"DISPLAY": ":0"})
-            self.assertFalse(ok2)
+                st2, err2 = platform_linux._probe_x11_display_auth({"DISPLAY": ":0"})
+            self.assertEqual(st2, "auth_failed")
             self.assertIn("MIT-MAGIC-COOKIE", err2)
 
             with mock.patch(
                 "agent_voice_input.platform_linux.subprocess.run",
                 side_effect=subprocess.TimeoutExpired(cmd=["xprop"], timeout=0.3),
             ):
-                ok_to, err_to = platform_linux._probe_x11_display_auth({"DISPLAY": ":0"})
-            self.assertFalse(ok_to)
+                st_to, err_to = platform_linux._probe_x11_display_auth({"DISPLAY": ":0"})
+            self.assertEqual(st_to, "auth_failed")
             self.assertEqual(err_to, "x11_auth_timeout")
 
             with mock.patch(
                 "agent_voice_input.platform_linux.subprocess.run",
                 return_value=_cp(returncode=0),
             ):
-                ok_good, err_good = platform_linux._probe_x11_display_auth({"DISPLAY": ":0"})
-            self.assertTrue(ok_good)
+                st_good, err_good = platform_linux._probe_x11_display_auth({"DISPLAY": ":0"})
+            self.assertEqual(st_good, "ok")
             self.assertEqual(err_good, "")
 
+            # Non-English / unrecognized non-zero exit -> unverifiable (NEVER silently "ok")
+            with mock.patch(
+                "agent_voice_input.platform_linux.subprocess.run",
+                return_value=_cp(stderr="xprop: 无法打开显示 ':0'\n".encode("utf-8"), returncode=1),
+            ):
+                st_loc, err_loc = platform_linux._probe_x11_display_auth({"DISPLAY": ":0"})
+            self.assertEqual(st_loc, "unverifiable")
+            self.assertIn("无法打开显示", err_loc)
+
+            # Spawn OSError -> unverifiable (NEVER silently "ok")
+            with mock.patch(
+                "agent_voice_input.platform_linux.subprocess.run",
+                side_effect=OSError("Permission denied"),
+            ):
+                st_os, err_os = platform_linux._probe_x11_display_auth({"DISPLAY": ":0"})
+            self.assertEqual(st_os, "unverifiable")
+            self.assertIn("Permission denied", err_os)
+
+        # Missing xprop -> unverifiable (NEVER silently "ok")
         with mock.patch("agent_voice_input.platform_linux.shutil.which", return_value=None):
-            ok_nox, _ = platform_linux._probe_x11_display_auth({"DISPLAY": ":0"})
-            self.assertTrue(ok_nox)
+            st_nox, err_nox = platform_linux._probe_x11_display_auth({"DISPLAY": ":0"})
+            self.assertEqual(st_nox, "unverifiable")
+            self.assertEqual(err_nox, "xprop_missing")
 
         with (
             mock.patch("agent_voice_input.platform_linux._is_local_x11_socket_reachable", return_value=True),
             mock.patch(
                 "agent_voice_input.platform_linux._probe_x11_display_auth",
-                return_value=(False, "Authorization required"),
+                return_value=("auth_failed", "Authorization required"),
             ),
         ):
             with self.assertRaisesRegex(RuntimeError, "x11_auth_failed"):
                 platform_linux.validate_linux_desktop_session({"DISPLAY": ":0", "XDG_SESSION_TYPE": "x11"})
+            with self.assertRaisesRegex(RuntimeError, "x11_auth_failed"):
+                platform_linux.validate_linux_desktop_session(
+                    {"DISPLAY": ":0", "XDG_SESSION_TYPE": "x11"}, require_verified_x11=True
+                )
+
+        # Unverifiable X11 auth: cold start allows it, restart (require_verified_x11=True) rejects it!
+        with (
+            mock.patch("agent_voice_input.platform_linux._is_local_x11_socket_reachable", return_value=True),
+            mock.patch(
+                "agent_voice_input.platform_linux._probe_x11_display_auth",
+                return_value=("unverifiable", "xprop_missing"),
+            ),
+        ):
+            sess_cold = platform_linux.validate_linux_desktop_session(
+                {"DISPLAY": ":0", "XDG_SESSION_TYPE": "x11"}, require_verified_x11=False
+            )
+            self.assertEqual(sess_cold.kind, "x11")
+            with self.assertRaisesRegex(RuntimeError, "x11_auth_unverifiable"):
+                platform_linux.validate_linux_desktop_session(
+                    {"DISPLAY": ":0", "XDG_SESSION_TYPE": "x11"}, require_verified_x11=True
+                )
 
     def test_p2_r2_1_pure_spinner_title_animation_not_drifted(self) -> None:
         """[P2-R2-1] Pure spinner changes (⠋ -> ⠙) must not trigger false focus_changed drift."""
@@ -2677,6 +2718,291 @@ class TestLinuxR2ColdReviewRegressions(unittest.TestCase):
             self.assertTrue(has_known)
         finally:
             plat.close()
+
+    def test_p1_r3_1_ipc_cancel_during_stop_probe_still_cancels_inflight_utterance(self) -> None:
+        """[P1-1] Only genuine first-frame startup abort binds pre_aborted_seq; IPC cancel during stop probe cancels inflight A."""
+        # Part A: LinuxPlatform.abort_recording_startup returns seq_id ONLY when interrupting active startup.
+        cfg_a = Config()
+        cfg_a.audio.beep = False
+        plat_a = platform_linux.LinuxPlatform(cfg_a, env=_WAYLAND_ENV)
+        try:
+            self.assertIsNone(plat_a.abort_recording_startup())
+            entered_start = threading.Event()
+            aborted_rec = threading.Event()
+            rec_err: list[BaseException] = []
+
+            class _BlockingRec:
+                last_stderr = ""
+                last_returncode = None
+
+                def reset_abort(self) -> None:
+                    aborted_rec.clear()
+
+                def abort(self) -> None:
+                    aborted_rec.set()
+
+                def start(self, *_a, **_kw) -> None:
+                    entered_start.set()
+                    aborted_rec.wait(timeout=3.0)
+                    if aborted_rec.is_set():
+                        raise RuntimeError("aborted")
+
+                def stop(self, **_kw) -> bytes:
+                    return b""
+
+                def diagnostic_summary(self) -> str:
+                    return ""
+
+            with (
+                mock.patch.object(plat_a, "_resolve_effective_audio_source", return_value=("default", False, True)),
+                mock.patch.object(plat_a, "_new_recorder", return_value=_BlockingRec()),
+            ):
+                th_st = threading.Thread(
+                    target=lambda: (
+                        None
+                        if not True
+                        else self._capture_exc(
+                            lambda: plat_a.start_recording(Path("/tmp"), seq_id=7), rec_err
+                        )
+                    ),
+                    daemon=True,
+                )
+                th_st.start()
+                self.assertTrue(entered_start.wait(timeout=2.0))
+                # Mismatching expected_seq_id returns None and does NOT abort seq=7
+                self.assertIsNone(plat_a.abort_recording_startup(expected_seq_id=6))
+                self.assertFalse(aborted_rec.is_set())
+                # Matching expected_seq_id aborts startup and returns 7; repeat call returns None
+                self.assertEqual(plat_a.abort_recording_startup(expected_seq_id=7), 7)
+                self.assertIsNone(plat_a.abort_recording_startup(expected_seq_id=7))
+                th_st.join(timeout=2.0)
+            self.assertEqual(len(rec_err), 1)
+            self.assertEqual(getattr(rec_err[0], "reason_code", ""), "cancelled")
+
+            # Once startup succeeds (normal recording active), abort_recording_startup returns None.
+            class _QuickRec:
+                last_stderr = ""
+                last_returncode = None
+
+                def reset_abort(self) -> None:
+                    pass
+
+                def start(self, *_a, **_kw) -> None:
+                    pass
+
+                def stop(self, **_kw) -> bytes:
+                    return b""
+
+                def diagnostic_summary(self) -> str:
+                    return ""
+
+            with (
+                mock.patch.object(plat_a, "_resolve_effective_audio_source", return_value=("default", False, True)),
+                mock.patch.object(plat_a, "_new_recorder", return_value=_QuickRec()),
+            ):
+                plat_a.start_recording(Path("/tmp"), seq_id=8)
+                self.assertTrue(plat_a._is_recording)
+                self.assertIsNone(plat_a.abort_recording_startup(expected_seq_id=8))
+                self.assertTrue(plat_a._is_recording)
+                plat_a.stop_recording(drain=False)
+        finally:
+            plat_a.close()
+
+        # Part B: Utterance A in background refiner (uncommitted) + Utterance B recording & stopping
+        #         inside tmux stop probe (control queue empty) -> IPC cancel MUST cancel A too!
+        with tempfile.TemporaryDirectory(prefix="avi-p1r31-") as td:
+            rt = Path(td)
+            cfg = Config()
+            cfg.audio.beep = False
+            cfg.hotkey.debounce_ms = 0
+            cfg.audio.min_speech_sec = 0.0
+            cfg.audio.min_rms = 0.0
+            plat = platform_linux.LinuxPlatform(cfg, env=_WAYLAND_ENV)
+
+            import io as _io
+            import wave as _wave
+
+            wav_buf = _io.BytesIO()
+            with _wave.open(wav_buf, "wb") as wf:
+                wf.setnchannels(1)
+                wf.setsampwidth(2)
+                wf.setframerate(16000)
+                wf.writeframes(platform_linux._generate_sine_pcm16(440.0, duration_ms=600, amplitude=0.35))
+            valid_wav = wav_buf.getvalue()
+
+            a_in_refiner = threading.Event()
+            release_refiner = threading.Event()
+            probe_entered = threading.Event()
+            release_probe = threading.Event()
+            delivered: list[tuple[int | None, str]] = []
+
+            from agent_voice_input.asr_providers import AsrResult
+            from agent_voice_input.audio_proc import AudioGateResult
+            from agent_voice_input.refiner import RefinerResult
+
+            fake_gate = AudioGateResult(
+                passed=True,
+                reason="ok",
+                wav_bytes=valid_wav,
+                duration_sec=0.6,
+                voiced_sec=0.5,
+                rms_dbfs=-18.0,
+                gain_db=0.0,
+            )
+
+            class _FakeASR:
+                def transcribe(self, wav_bytes: bytes, **kw) -> AsrResult:
+                    return AsrResult(text="utterance text", provider="groq", model="whisper", latency_ms=5)
+
+            class _SlowRefiner:
+                def refine(self, text: str, **kw) -> RefinerResult:
+                    a_in_refiner.set()
+                    release_refiner.wait(timeout=5.0)
+                    return RefinerResult(text=text, provider="openai", model="gpt-5-mini", latency_ms=5)
+
+            def _fake_resolve_tmux(**_kw) -> ForegroundWindow:
+                probe_entered.set()
+                release_probe.wait(timeout=3.0)
+                return ForegroundWindow(process="tmux", title="tmux")
+
+            def _fake_deliver(text: str, *, seq_id: int | None = None, **_kw) -> PasteOutcome:
+                delivered.append((seq_id, text))
+                return PasteOutcome(pasted=True, clipboard=True, reason="ok")
+
+            class _QuickRecB:
+                last_stderr = ""
+                last_returncode = None
+
+                def reset_abort(self) -> None:
+                    pass
+
+                def start(self, *_a, **_kw) -> None:
+                    pass
+
+                def stop(self, **_kw) -> bytes:
+                    return valid_wav
+
+                def diagnostic_summary(self) -> str:
+                    return ""
+
+            d = daemon_mod.VoiceInputDaemon(
+                cfg,
+                platform=plat,
+                asr_provider=_FakeASR(),
+                refiner=_SlowRefiner(),
+                runtime_dir=rt,
+                env={**plat.env, "GROQ_API_KEY": "gsk_test"},
+            )
+            d.hud = lambda *a, **kw: None  # type: ignore[method-assign]
+            try:
+                with (
+                    mock.patch("agent_voice_input.daemon_pipeline.process_wav", return_value=fake_gate),
+                    mock.patch.object(plat, "_resolve_effective_audio_source", return_value=("default", False, True)),
+                    mock.patch.object(plat, "_new_recorder", return_value=_QuickRecB()),
+                    mock.patch.object(plat, "resolve_tmux_trigger", side_effect=_fake_resolve_tmux),
+                    mock.patch.object(plat, "deliver_text", side_effect=_fake_deliver),
+                    mock.patch.object(d, "_maybe_prefetch_remote", return_value=None),
+                ):
+                    srv_th = threading.Thread(target=d.serve_forever, daemon=True)
+                    srv_th.start()
+                    dl = time.monotonic() + 2.0
+                    while not d.sock_path.exists() and time.monotonic() < dl:
+                        time.sleep(0.02)
+                    self.assertTrue(d.sock_path.exists())
+                    try:
+                        # 1. Start and stop utterance A (seq=1); wait until A is blocked in refiner.
+                        r_a1 = control_ipc.send_control_command(rt, {"cmd": "toggle", "silent_hud": True}, timeout_sec=5.0)
+                        self.assertTrue(r_a1.get("ok"), r_a1)
+                        seq_a = r_a1["seq_id"]
+                        r_a2 = control_ipc.send_control_command(rt, {"cmd": "toggle", "silent_hud": True}, timeout_sec=5.0)
+                        self.assertTrue(r_a2.get("ok"), r_a2)
+                        self.assertTrue(a_in_refiner.wait(timeout=3.0), "utterance A did not enter refiner")
+
+                        # 2. Start utterance B (seq=2) and verify startup finished (_startup_cancel_evt is None).
+                        r_b1 = control_ipc.send_control_command(rt, {"cmd": "toggle", "silent_hud": True}, timeout_sec=5.0)
+                        self.assertTrue(r_b1.get("ok"), r_b1)
+                        seq_b = r_b1["seq_id"]
+                        self.assertNotEqual(seq_a, seq_b)
+
+                        # 3. Send tmux toggle to stop B; worker pops it (queue empty!) and pauses in resolve_tmux_trigger.
+                        res_stop_b: dict = {}
+                        th_stop = threading.Thread(
+                            target=lambda: res_stop_b.update(
+                                control_ipc.send_control_command(
+                                    rt,
+                                    {"cmd": "toggle", "tmux_pane": "%1", "silent_hud": True},
+                                    timeout_sec=5.0,
+                                )
+                            ),
+                            daemon=True,
+                        )
+                        th_stop.start()
+                        self.assertTrue(probe_entered.wait(timeout=2.0), "stop tmux probe did not start")
+
+                        # 4. Send IPC cancel while stop probe is running (queue empty, B still _recording_active).
+                        res_cancel: dict = {}
+                        th_cancel = threading.Thread(
+                            target=lambda: res_cancel.update(
+                                control_ipc.send_control_command(
+                                    rt, {"cmd": "cancel", "silent_hud": True}, timeout_sec=5.0
+                                )
+                            ),
+                            daemon=True,
+                        )
+                        th_cancel.start()
+                        wq = time.monotonic() + 2.0
+                        queued_pre_aborted: list[int | None] = []
+                        while time.monotonic() < wq:
+                            with d._ctrl_trigger_cv:
+                                if len(d._ctrl_trigger_q) >= 1:
+                                    queued_pre_aborted = [item[2] for item in d._ctrl_trigger_q]
+                                    break
+                            time.sleep(0.01)
+                        self.assertEqual(
+                            queued_pre_aborted,
+                            [None],
+                            f"cancel during stop probe must NOT bind pre_aborted_seq to B: {queued_pre_aborted}",
+                        )
+
+                        # 5. Release stop probe -> B stops -> cancel runs and cancels BOTH A and B!
+                        release_probe.set()
+                        th_stop.join(timeout=3.0)
+                        th_cancel.join(timeout=3.0)
+                        release_refiner.set()
+                        idle_dl = time.monotonic() + 3.0
+                        while time.monotonic() < idle_dl:
+                            with d._lock:
+                                if d._inflight_or_queued_count_locked() == 0:
+                                    break
+                            time.sleep(0.01)
+
+                        self.assertTrue(res_cancel.get("ok"), f"res_cancel={res_cancel}")
+                        cancelled_ids = res_cancel.get("cancelled_ids") or []
+                        self.assertIn(
+                            seq_a,
+                            cancelled_ids,
+                            f"inflight utterance A (seq={seq_a}) was leaked by cancel: {res_cancel}",
+                        )
+                        self.assertIn(
+                            seq_b,
+                            cancelled_ids,
+                            f"utterance B (seq={seq_b}) was not cancelled: {res_cancel}",
+                        )
+                        self.assertEqual(delivered, [], f"cancelled utterances must NOT deliver: {delivered}")
+                    finally:
+                        release_probe.set()
+                        release_refiner.set()
+                        d._stop_evt.set()
+                        srv_th.join(timeout=2.0)
+            finally:
+                plat.close()
+
+    @staticmethod
+    def _capture_exc(fn, out: list[BaseException]) -> None:
+        try:
+            fn()
+        except BaseException as exc:
+            out.append(exc)
 
 
 if __name__ == "__main__":

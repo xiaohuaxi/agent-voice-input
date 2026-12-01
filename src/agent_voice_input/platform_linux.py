@@ -221,11 +221,18 @@ def _is_local_x11_socket_reachable(sock_path: str) -> bool:
 
 def _probe_x11_display_auth(
     env: Mapping[str, str], *, timeout_sec: float = 0.3
-) -> tuple[bool, str]:
-    """Verify local X11 display authorization (e.g. XAUTHORITY) via short-timeout ``xprop``."""
+) -> tuple[str, str]:
+    """Verify local X11 display authorization (e.g. XAUTHORITY) via short-timeout ``xprop``.
+
+    Returns ``(status, detail)`` with explicit 3-state semantics:
+    - ``("ok", "")``: bounded X11 root property request succeeded (exit 0).
+    - ``("auth_failed", detail)``: timed out or failed with a recognized X11 auth/display error.
+    - ``("unverifiable", detail)``: ``xprop`` missing, exec ``OSError``, or non-zero exit whose
+      stderr did not match known English auth/display error keywords (e.g. localized message).
+    """
     xprop_bin = shutil.which("xprop", path=(env.get("PATH") or os.environ.get("PATH")))
     if not xprop_bin:
-        return True, ""
+        return "unverifiable", "xprop_missing"
     try:
         proc = subprocess.run(
             [xprop_bin, "-root", "-notype", "_NET_ACTIVE_WINDOW"],
@@ -238,11 +245,12 @@ def _probe_x11_display_auth(
             check=False,
         )
     except subprocess.TimeoutExpired:
-        return False, "x11_auth_timeout"
-    except OSError:
-        return True, ""
+        return "auth_failed", "x11_auth_timeout"
+    except OSError as exc:
+        detail = str(exc).strip()[:200] or "xprop_exec_error"
+        return "unverifiable", detail
     if proc.returncode == 0:
-        return True, ""
+        return "ok", ""
     err_txt = (proc.stderr or b"").decode("utf-8", errors="replace").strip()
     low = err_txt.lower()
     if any(
@@ -258,15 +266,16 @@ def _probe_x11_display_auth(
             "couldn't open display",
         )
     ):
-        return False, (err_txt[:200] if err_txt else "x11_auth_failed")
-    return True, ""
+        return "auth_failed", (err_txt[:200] if err_txt else "x11_auth_failed")
+    return "unverifiable", (err_txt[:200] if err_txt else f"xprop_rc_{proc.returncode}")
 
 
 def validate_linux_desktop_session(
     env: Mapping[str, str] | None = None,
     *,
     path_exists: Callable[[str], bool] | None = None,
-    x11_auth_probe: Callable[[Mapping[str, str]], tuple[bool, str]] | None = None,
+    x11_auth_probe: Callable[[Mapping[str, str]], tuple[str, str]] | None = None,
+    require_verified_x11: bool = False,
 ) -> LinuxSession:
     """Validate that the native Linux environment is a supported local graphical desktop session."""
     eff_env = os.environ if env is None else env
@@ -284,15 +293,24 @@ def validate_linux_desktop_session(
     if sess.kind == "wayland":
         return sess
     if sess.kind == "x11":
-        if path_exists is None or x11_auth_probe is not None:
+        if path_exists is None or x11_auth_probe is not None or require_verified_x11:
             auth_fn = _probe_x11_display_auth if x11_auth_probe is None else x11_auth_probe
-            auth_ok, auth_err = auth_fn(eff_env)
-            if not auth_ok:
+            auth_status, auth_err = auth_fn(eff_env)
+            if auth_status == "auth_failed":
                 detail = f": {auth_err}" if auth_err else ""
                 raise RuntimeError(
                     f"Cannot authorize against local X11 display {sess.x11_display!r} "
                     f"(x11_auth_failed{detail}). Check DISPLAY and XAUTHORITY, or run "
                     "'agent-voice-input start' in your current local graphical terminal."
+                )
+            if require_verified_x11 and auth_status != "ok":
+                detail = f": {auth_err}" if auth_err else ""
+                raise RuntimeError(
+                    f"Cannot verify local X11 display authorization for {sess.x11_display!r} "
+                    f"(x11_auth_unverifiable{detail}). Refusing to stop the running daemon without "
+                    "a verified X11 session; ensure 'xprop' is installed and on PATH "
+                    "(sudo apt install -y x11-utils) and run 'agent-voice-input restart' "
+                    "in your current local graphical terminal."
                 )
         return sess
     if sess.kind == "ssh":
@@ -1147,13 +1165,23 @@ class LinuxPlatform:
     # Recording lifecycle & lock-free startup abort
     # ------------------------------------------------------------------
 
-    def abort_recording_startup(self) -> None:
-        """Lock-free safe hook called before daemon ``_trigger_lock`` to interrupt first-frame wait (<100ms)."""
+    def abort_recording_startup(self, *, expected_seq_id: int | None = None) -> int | None:
+        """Lock-free safe hook called before daemon ``_trigger_lock`` to interrupt first-frame wait (<100ms).
+
+        Returns the aborted ``seq_id`` (or ``0`` when started without ``seq_id``) only when a
+        first-frame startup wait was actively in progress and matched ``expected_seq_id``;
+        otherwise returns ``None``.
+        """
         with self._rec_state_lock:
             cancel_evt = self._startup_cancel_evt
             spawning = self._spawning_rec
-        if cancel_evt is not None:
+            active_seq = self._active_seq_id
+            if cancel_evt is None or cancel_evt.is_set():
+                return None
+            if expected_seq_id is not None and active_seq != expected_seq_id:
+                return None
             cancel_evt.set()
+            aborted_seq = active_seq if active_seq is not None else 0
         if spawning is not None:
             abort_fn = getattr(spawning, "abort", None)
             if callable(abort_fn):
@@ -1161,6 +1189,7 @@ class LinuxPlatform:
                     abort_fn()
                 except Exception:
                     pass
+        return aborted_seq
 
     def _on_recorder_unexpected_exit(self, expected_gen: int, seq_id: int | None) -> None:
         with self._rec_state_lock:
@@ -1212,6 +1241,7 @@ class LinuxPlatform:
             except Exception:
                 pass
 
+        rec: Any = None
         try:
             source_name, is_bt, has_known_input = self._resolve_effective_audio_source(
                 loopback=loopback, force_sync=False
@@ -1312,6 +1342,10 @@ class LinuxPlatform:
                     stale = False
                     self._active_rec = rec
                     self._is_recording = True
+                if self._startup_cancel_evt is cancel_evt:
+                    self._startup_cancel_evt = None
+                if self._spawning_rec is rec:
+                    self._spawning_rec = None
             if stale:
                 try:
                     rec.stop(drain_sec=0.0)
@@ -1343,7 +1377,8 @@ class LinuxPlatform:
             with self._rec_state_lock:
                 if self._startup_cancel_evt is cancel_evt:
                     self._startup_cancel_evt = None
-                self._spawning_rec = None
+                if rec is not None and self._spawning_rec is rec:
+                    self._spawning_rec = None
 
     def stop_recording(self, *, drain: bool = True) -> tuple[bytes, str]:
         with self._rec_state_lock:
