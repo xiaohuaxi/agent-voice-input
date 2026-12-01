@@ -33,7 +33,7 @@ X11_HELD_MODIFIER_MASK = (
     X11_SHIFT_MASK | X11_CONTROL_MASK | X11_MOD1_MASK | X11_MOD4_MASK
 )
 
-_LOCAL_X11_DISPLAY_RE = re.compile(r"^(?:unix)?:[0-9]+(?:\.[0-9]+)?$")
+_LOCAL_X11_DISPLAY_RE = re.compile(r"^(?:unix)?:([0-9]+)(?:\.[0-9]+)?$")
 _GDBUS_UINT32_RE = re.compile(r"\(\s*uint32\s+(\d+)\s*,?\s*\)")
 _XPROP_HEX_ID_RE = re.compile(r"0x[0-9a-fA-F]+")
 _XPROP_PROP_RE = re.compile(r"^([A-Za-z0-9_]+)(?:\([^)]*\))?\s*=\s*(.*)$")
@@ -129,6 +129,14 @@ def is_local_x11_display(display: str) -> bool:
     return bool(_LOCAL_X11_DISPLAY_RE.match((display or "").strip()))
 
 
+def resolve_x11_socket_path(display: str) -> str:
+    """Resolve a local X11 ``DISPLAY`` (e.g. ``:0``, ``unix:1.0``) to ``/tmp/.X11-unix/X<num>``."""
+    m = _LOCAL_X11_DISPLAY_RE.match((display or "").strip())
+    if m is None:
+        return ""
+    return f"/tmp/.X11-unix/X{m.group(1)}"
+
+
 def resolve_wayland_socket_path(wayland_display: str, xdg_runtime_dir: str = "") -> str:
     """Resolve ``WAYLAND_DISPLAY`` to an absolute socket path (empty if relative without runtime dir)."""
     wd = (wayland_display or "").strip()
@@ -146,6 +154,7 @@ def detect_linux_session(
     env: Mapping[str, str] | None = None,
     *,
     path_exists: Callable[[str], bool] = os.path.exists,
+    check_x11_socket: bool = False,
 ) -> LinuxSession:
     """Classify a native Linux session as wayland, x11, ssh, headless, or inconsistent."""
     src = os.environ if env is None else env
@@ -205,6 +214,15 @@ def detect_linux_session(
             x11_display=x11_display,
         )
     if is_local_x11_display(x11_display):
+        if check_x11_socket:
+            x11_sock = resolve_x11_socket_path(x11_display)
+            if not (x11_sock and path_exists(x11_sock)):
+                return LinuxSession(
+                    kind="inconsistent",
+                    desktop=desktop,
+                    reason="x11_socket_missing",
+                    x11_display=x11_display,
+                )
         return LinuxSession(
             kind="x11",
             desktop=desktop,
@@ -768,5 +786,6 @@ __all__ = [
     "parse_xprop_window_props",
     "remove_gnome_custom_keybinding_paths",
     "resolve_wayland_socket_path",
+    "resolve_x11_socket_path",
     "select_pulse_input_source",
 ]

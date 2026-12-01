@@ -74,6 +74,7 @@ from agent_voice_input.linux_env import (  # noqa: E402
     parse_xprop_window_props,
     remove_gnome_custom_keybinding_paths,
     resolve_wayland_socket_path,
+    resolve_x11_socket_path,
     select_pulse_input_source,
 )
 from agent_voice_input.platform_common import (  # noqa: E402
@@ -118,6 +119,25 @@ class LinuxSessionDetectionTests(unittest.TestCase):
             resolve_wayland_socket_path("/tmp/custom-wayland-0", ""),
             "/tmp/custom-wayland-0",
         )
+        self.assertEqual(resolve_x11_socket_path(":0"), "/tmp/.X11-unix/X0")
+        self.assertEqual(resolve_x11_socket_path("unix:12.0"), "/tmp/.X11-unix/X12")
+        self.assertEqual(resolve_x11_socket_path("localhost:10.0"), "")
+        self.assertEqual(resolve_x11_socket_path(""), "")
+
+        # X11 socket check (check_x11_socket=True) rejects stale DISPLAY when socket is missing
+        x11_ok = detect_linux_session(
+            {"DISPLAY": ":7", "XDG_SESSION_TYPE": "x11"},
+            path_exists=lambda p: p == "/tmp/.X11-unix/X7",
+            check_x11_socket=True,
+        )
+        self.assertEqual(x11_ok.kind, "x11")
+        x11_missing = detect_linux_session(
+            {"DISPLAY": ":99", "XDG_SESSION_TYPE": "x11"},
+            path_exists=lambda _p: False,
+            check_x11_socket=True,
+        )
+        self.assertEqual(x11_missing.kind, "inconsistent")
+        self.assertEqual(x11_missing.reason, "x11_socket_missing")
 
     def test_detect_linux_session_priority_matrix(self) -> None:
         # 1. SSH overrides everything (including ssh -X and stale WAYLAND_DISPLAY)

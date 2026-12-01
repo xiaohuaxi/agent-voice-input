@@ -2289,6 +2289,7 @@ class DarwinTmuxGhosttyUnitTests(unittest.TestCase):
                     start_env_override,
                     clear=False,
                 ),
+                mock.patch("agent_voice_input.platform_linux._is_local_x11_socket_reachable", return_value=True),
                 mock.patch(
                     "agent_voice_input.control_ipc.send_control_command",
                     side_effect=[{"ok": False}, {"ok": True, "pid": 4321}],

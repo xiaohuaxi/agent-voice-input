@@ -1180,6 +1180,7 @@ class V0101OnboardingAutoRefinerAndCliTests(unittest.TestCase):
                 buf = io.StringIO()
                 with (
                     mock.patch.object(cli_mod.sys, "platform", "linux"),
+                    mock.patch("agent_voice_input.platform_linux._is_local_x11_socket_reachable", return_value=True),
                     mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value=""),
                     mock.patch("agent_voice_input.control_ipc.send_control_command", side_effect=_ctrl),
                     mock.patch.object(cli_mod.subprocess, "Popen", return_value=_LiveProc()),
@@ -1278,6 +1279,7 @@ class V0101OnboardingAutoRefinerAndCliTests(unittest.TestCase):
                 err_buf = io.StringIO()
                 with (
                     mock.patch.object(cli_mod.sys, "platform", "linux"),
+                    mock.patch("agent_voice_input.platform_linux._is_local_x11_socket_reachable", return_value=True),
                     mock.patch("agent_voice_input.control_ipc.send_control_command", side_effect=_ctrl),
                     mock.patch.object(cli_mod.subprocess, "Popen", return_value=_LiveProc()),
                     mock.patch.object(cli_mod, "_run_startup_preflight_ping", return_value=[]),
@@ -1308,6 +1310,7 @@ class V0101OnboardingAutoRefinerAndCliTests(unittest.TestCase):
                 with (
                     mock.patch.object(cli_mod.sys, "platform", "linux"),
                     mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=False),
+                    mock.patch("agent_voice_input.platform_linux._is_local_x11_socket_reachable", return_value=True),
                     mock.patch(
                         "agent_voice_input.control_ipc.send_control_command",
                         side_effect=ConnectionRefusedError("not ready yet"),
@@ -2020,6 +2023,7 @@ class V100ContractAndFirstRunPolishTests(unittest.TestCase):
                 out_s, err_s = io.StringIO(), io.StringIO()
                 with (
                     mock.patch.object(cli_mod.sys, "platform", plat_name),
+                    mock.patch("agent_voice_input.platform_linux._is_local_x11_socket_reachable", return_value=True),
                     mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", side_effect=FileNotFoundError("no ffmpeg")),
                     mock.patch("agent_voice_input.platform_macos.compile_mac_shim", return_value=(None, "")),
                     mock.patch("agent_voice_input.control_ipc.send_control_command", side_effect=_ctrl),
@@ -2431,6 +2435,7 @@ class OobeP0CliIntegrationTests(unittest.TestCase):
                 buf = io.StringIO()
                 with (
                     mock.patch.object(cli_mod.sys, "platform", "linux"),
+                    mock.patch("agent_voice_input.platform_linux._is_local_x11_socket_reachable", return_value=True),
                     mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
                     mock.patch("agent_voice_input.control_ipc.send_control_command", side_effect=_ctrl),
                     mock.patch.object(cli_mod.subprocess, "Popen", return_value=_LiveProc()),
@@ -2981,6 +2986,7 @@ class OobeP0CliIntegrationTests(unittest.TestCase):
                 with (
                     mock.patch.object(cli_mod.sys, "platform", "linux"),
                     mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=False),
+                    mock.patch("agent_voice_input.platform_linux._is_local_x11_socket_reachable", return_value=True),
                     mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
                     mock.patch("agent_voice_input.control_ipc.send_control_command", side_effect=_ctrl_degraded),
                     mock.patch.object(cli_mod.subprocess, "Popen", return_value=_FakeProc()),

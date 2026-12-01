@@ -3877,6 +3877,7 @@ class DaemonStateMachineAndSocketTests(unittest.TestCase):
             call_seq: list[str] = []
             with (
                 mock.patch.dict(os.environ, env, clear=True),
+                mock.patch("agent_voice_input.platform_linux._is_local_x11_socket_reachable", return_value=True),
                 mock.patch.object(cli_mod, "_macos_gui_preflight", return_value=cli_mod._MacosGuiPreflight(checked=False)),
                 mock.patch.object(cli_mod, "_cmd_stop", side_effect=lambda _e, **_kw: (call_seq.append("stop") or 0)),
                 mock.patch.object(
@@ -4036,6 +4037,7 @@ class DaemonStateMachineAndSocketTests(unittest.TestCase):
             with (
                 mock.patch("agent_voice_input.control_ipc.send_control_command", side_effect=ConnectionRefusedError("down")),
                 mock.patch.object(cli_mod.sys, "platform", "linux"),
+                mock.patch("agent_voice_input.platform_linux._is_local_x11_socket_reachable", return_value=True),
                 mock.patch.object(cli_mod.subprocess, "Popen", side_effect=fake_early_popen),
                 mock.patch("sys.stderr", early_err),
             ):

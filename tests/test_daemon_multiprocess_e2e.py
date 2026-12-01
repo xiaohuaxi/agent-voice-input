@@ -703,6 +703,10 @@ if _SYNC:
         from agent_voice_input import platform_macos as _mac_mod
 
         _mac_mod.compile_mac_shim = lambda **kwargs: (None, "")
+    elif sys.platform == "linux":
+        from agent_voice_input import platform_linux as _linux_mod
+
+        _linux_mod._is_local_x11_socket_reachable = lambda _p: True
 '''
         (harness_dir / "sitecustomize.py").write_text(sitecustomize_src, encoding="utf-8")
 

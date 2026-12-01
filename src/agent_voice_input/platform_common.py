@@ -45,6 +45,7 @@ class ForegroundWindow:
     document: str = ""
     page_url: str = ""
     origin_drifted: bool = False
+    tty_ambiguous: bool = False
 
     @property
     def app_name(self) -> str:

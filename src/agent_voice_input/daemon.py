@@ -289,6 +289,7 @@ class VoiceInputDaemon:
         self._rec_seq_id: int = 0
         self._recording_active: bool = False
         self._recording_seq_id: int = -1
+        self._last_aborted_startup_seq: int = -1
         self._recording_trigger_action: str = ""
         self._recording_shim_id: int = 0
         self._stopping_capture: bool = False
@@ -1162,6 +1163,7 @@ class VoiceInputDaemon:
                         self._rec_seq_id = cur_seq
                         self._recording_active = True
                         self._recording_seq_id = cur_seq
+                        self._last_aborted_startup_seq = -1
                         self._recording_trigger_action = action
                         self._recording_shim_id = (
                             int(shim_instance_id or 0)
@@ -1336,6 +1338,10 @@ class VoiceInputDaemon:
                             self.platform.cancel_recording()
                         except Exception:
                             pass
+                    if getattr(exc, "reason_code", "") == "cancelled":
+                        with self._lock:
+                            if self._recording_active and self._recording_seq_id == cur_seq:
+                                self._last_aborted_startup_seq = cur_seq
                     return self._handle_capture_failure(
                         cur_seq,
                         exc,
@@ -1481,6 +1487,21 @@ class VoiceInputDaemon:
                     self._rec_seq_id = self.seq_id
                     self._last_trigger_ts = self.clock_fn()
                     resume_state = self._recompute_state_locked()
+                elif (
+                    not only_inflight
+                    and self._last_aborted_startup_seq > 0
+                    and (seq_id is None or seq_id == self._last_aborted_startup_seq)
+                ):
+                    aborted_seq = self._last_aborted_startup_seq
+                    self._last_aborted_startup_seq = -1
+                    idle_resp = {
+                        "ok": True,
+                        "cancelled_recording": aborted_seq,
+                        "cancelled_ids": [aborted_seq],
+                        "committed_ids": [],
+                        "state": self.state,
+                        "seq_id": self.seq_id,
+                    }
                 else:
                     candidates = [
                         t
@@ -2160,6 +2181,7 @@ class VoiceInputDaemon:
                 window_title_override=None,
                 audio_source="live",
                 explicit_mode="auto",
+                env=self.env,
             )
             if not should_sync:
                 return
@@ -2342,7 +2364,7 @@ class VoiceInputDaemon:
             tmux_socket = str(req.get("tmux_socket") or "").strip()
             tmux_pane = str(req.get("tmux_pane") or "").strip()
             tmux_client_tty = str(req.get("tmux_client_tty") or "").strip()
-            if tmux_pane and callable(resolve_tmux := getattr(self.platform, "resolve_tmux_trigger", None)):
+            if (tmux_pane or tmux_socket or tmux_client_tty) and callable(resolve_tmux := getattr(self.platform, "resolve_tmux_trigger", None)):
                 win: ForegroundWindow | None = resolve_tmux(
                     tmux_socket=tmux_socket,
                     tmux_pane=tmux_pane,
@@ -2829,6 +2851,25 @@ class VoiceInputDaemon:
         self._send_control_reply(conn, {"ok": False, "error": err_msg})
         return False
 
+    def _pre_abort_recording_startup_for_cancel(self, req: dict[str, Any]) -> None:
+        """Interrupt any blocking recorder first-frame startup BEFORE queuing cancel into FIFO worker."""
+        if self._stop_evt.is_set() or bool(req.get("only_inflight")):
+            return
+        try:
+            seq_val = _parse_optional_seq_id(req.get("seq_id"))
+        except ValueError:
+            return
+        if seq_val is not None:
+            with self._lock:
+                if not (self._recording_active and self._recording_seq_id == seq_val):
+                    return
+        abort_fn = getattr(self.platform, "abort_recording_startup", None)
+        if callable(abort_fn):
+            try:
+                abort_fn()
+            except Exception:
+                pass
+
     def _handle_control_client(self, conn: socket.socket) -> None:
         handed_off = False
         try:
@@ -2843,6 +2884,8 @@ class VoiceInputDaemon:
             if cmd in ("selftest_wav", "probe_route"):
                 handed_off = self._dispatch_control_async(conn, req, cmd=cmd)
             elif cmd in ("toggle", "rec_start", "rec_stop", "cancel"):
+                if cmd == "cancel":
+                    self._pre_abort_recording_startup_for_cancel(req)
                 handed_off = self._dispatch_control_trigger(conn, req)
             else:
                 resp = self.handle_control(req)

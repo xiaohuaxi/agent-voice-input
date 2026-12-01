@@ -205,6 +205,87 @@ class TestEntryFastPath(unittest.TestCase):
         wrapper = (_REPO_ROOT / "bin" / "agent-voice-input").read_text(encoding="utf-8")
         self.assertIn("from agent_voice_input._entry import main", wrapper)
 
+    def test_fast_path_falls_back_when_app_home_or_default_dotenv_overrides_runtime_dir(self) -> None:
+        """[P1-5] Fast path must never hit default runtime dir A when AGENT_VOICE_INPUT_HOME or .env points to B."""
+        with tempfile.TemporaryDirectory(prefix="avi-p15-") as td:
+            root = Path(td)
+            home_dir = root / "home"
+            home_dir.mkdir()
+            rt_a = root / "rt-a"
+            rt_b = root / "rt-b"
+            (rt_a / "agent-voice-input").mkdir(parents=True)
+            rt_b.mkdir(parents=True)
+
+            hits_a: list[dict] = []
+            hits_b: list[dict] = []
+            ready_a = threading.Event()
+            ready_b = threading.Event()
+            stop_evt = threading.Event()
+
+            def _serve(sock_path: Path, hits: list[dict], ready: threading.Event, tag: str) -> None:
+                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as srv:
+                    srv.bind(str(sock_path))
+                    srv.listen(4)
+                    srv.settimeout(0.1)
+                    ready.set()
+                    while not stop_evt.is_set():
+                        try:
+                            conn, _ = srv.accept()
+                        except socket.timeout:
+                            continue
+                        with conn:
+                            raw = conn.recv(4096).decode("utf-8", errors="replace").strip()
+                            if raw:
+                                hits.append(json.loads(raw))
+                            reply = json.dumps({"ok": True, "state": f"from_{tag}", "seq_id": 7}) + "\n"
+                            conn.sendall(reply.encode("utf-8"))
+
+            th_a = threading.Thread(
+                target=_serve, args=(rt_a / "agent-voice-input" / "control.sock", hits_a, ready_a, "A"), daemon=True
+            )
+            th_b = threading.Thread(
+                target=_serve, args=(rt_b / "control.sock", hits_b, ready_b, "B"), daemon=True
+            )
+            th_a.start()
+            th_b.start()
+            self.assertTrue(ready_a.wait(timeout=2.0) and ready_b.wait(timeout=2.0))
+            try:
+                # Case 1: AGENT_VOICE_INPUT_HOME set -> .env overrides runtime dir to B.
+                alt_home = root / "alt-home"
+                alt_home.mkdir()
+                (alt_home / ".env").write_text(f"AGENT_VOICE_INPUT_RUNTIME_DIR={rt_b}\n", encoding="utf-8")
+                env_alt = {
+                    "HOME": str(home_dir),
+                    "XDG_RUNTIME_DIR": str(rt_a),
+                    "AGENT_VOICE_INPUT_HOME": str(alt_home),
+                }
+                self.assertIsNone(_entry._try_fast_control_command(["toggle"], env=env_alt))
+                out_1 = io.StringIO()
+                with mock.patch.dict(os.environ, env_alt, clear=True), mock.patch("sys.stdout", out_1):
+                    self.assertEqual(_entry.main(["toggle"]), 0)
+                self.assertEqual(len(hits_a), 0, f"MUST NOT hit daemon A: {hits_a}")
+                self.assertEqual(len(hits_b), 1)
+                self.assertIn("from_B", out_1.getvalue())
+
+                # Case 2: Default ~/.agent-voice-input/.env overrides runtime dir to B (no env vars set).
+                def_app_home = home_dir / ".agent-voice-input"
+                def_app_home.mkdir()
+                (def_app_home / ".env").write_text(
+                    f"export AGENT_VOICE_INPUT_RUNTIME_DIR={rt_b}\n", encoding="utf-8"
+                )
+                env_def = {"HOME": str(home_dir), "XDG_RUNTIME_DIR": str(rt_a)}
+                self.assertIsNone(_entry._try_fast_control_command(["cancel"], env=env_def))
+                out_2 = io.StringIO()
+                with mock.patch.dict(os.environ, env_def, clear=True), mock.patch("sys.stdout", out_2):
+                    self.assertEqual(_entry.main(["cancel"]), 0)
+                self.assertEqual(len(hits_a), 0, f"MUST NOT hit daemon A: {hits_a}")
+                self.assertEqual(len(hits_b), 2)
+                self.assertEqual(hits_b[-1].get("cmd"), "cancel")
+            finally:
+                stop_evt.set()
+                th_a.join(timeout=2.0)
+                th_b.join(timeout=2.0)
+
 
 class TestLinuxCliSubcommands(unittest.TestCase):
     def test_toggle_cli_forwards_desktop_hotkey_and_tmux_args(self) -> None:
@@ -414,6 +495,27 @@ class TestLinuxCliSubcommands(unittest.TestCase):
                 rc_alr = cli_mod.main(["start"])
             self.assertEqual(rc_alr, 0)
             self.assertIn("already running (pid=4242", out_alr.getvalue())
+
+            # [P1-7] Dead local X11 DISPLAY (socket missing) -> `restart` fails BEFORE calling _cmd_stop!
+            stale_x11_env = {
+                "HOME": td,
+                "AGENT_VOICE_INPUT_RUNTIME_DIR": str(rt),
+                "DISPLAY": ":199",
+                "XDG_SESSION_TYPE": "x11",
+            }
+            err_stale = io.StringIO()
+            with (
+                mock.patch.object(cli_mod.sys, "platform", "linux"),
+                mock.patch.dict(os.environ, stale_x11_env, clear=True),
+                mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=False),
+                mock.patch("agent_voice_input.platform_linux._is_local_x11_socket_reachable", return_value=False),
+                mock.patch.object(cli_mod, "_cmd_stop") as m_stop_x11,
+                mock.patch("sys.stderr", err_stale),
+            ):
+                rc_stale = cli_mod.main(["restart"])
+            self.assertEqual(rc_stale, 1)
+            m_stop_x11.assert_not_called()
+            self.assertIn("x11_socket_missing", err_stale.getvalue())
 
     def test_doctor_native_linux_wayland_x11_ssh_and_apt_oneliner(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -662,6 +764,37 @@ class TestLinuxCliSubcommands(unittest.TestCase):
             self.assertEqual(p_x11.returncode, 0, p_x11.stderr)
             self.assertIn("sudo apt install -y ffmpeg pulseaudio-utils x11-utils xclip xdotool libglib2.0-bin", p_x11.stdout)
 
+            # [P1-8] Bare Debian/Fedora headless containers (no DISPLAY/WAYLAND_DISPLAY) MUST hit exact CI assertions.
+            headless_apt_env = {"HOME": str(root / "h"), "PATH": str(fake_bin)}
+            p_deb = subprocess.run(
+                ["/bin/sh", str(script), "--dry-run"], env=headless_apt_env, capture_output=True, text=True
+            )
+            self.assertEqual(p_deb.returncode, 0, p_deb.stderr)
+            self.assertIn("Missing ffmpeg.", p_deb.stdout)
+            self.assertIn("sudo apt update && sudo apt install -y ffmpeg", p_deb.stdout)
+
+            # Bare Fedora headless container (dnf only, no apt-get, no ffmpeg)
+            fake_bin_dnf = root / "bin_dnf"
+            fake_bin_dnf.mkdir()
+            (fake_bin_dnf / "uname").write_text("#!/bin/sh\necho Linux\n", encoding="utf-8")
+            (fake_bin_dnf / "dnf").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            (fake_bin_dnf / "uv").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            for name in ("uname", "dnf", "uv"):
+                (fake_bin_dnf / name).chmod(0o755)
+            for helper in ("grep", "printf", "sed", "mktemp", "rm", "dirname"):
+                real = subprocess.run(["which", helper], capture_output=True, text=True).stdout.strip()
+                if real and not (fake_bin_dnf / helper).exists():
+                    os.symlink(real, fake_bin_dnf / helper)
+            p_fed = subprocess.run(
+                ["/bin/sh", str(script), "--dry-run"],
+                env={"HOME": str(root / "h"), "PATH": str(fake_bin_dnf)},
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(p_fed.returncode, 0, p_fed.stderr)
+            self.assertIn("Missing ffmpeg.", p_fed.stdout)
+            self.assertIn("sudo dnf install -y ffmpeg", p_fed.stdout)
+
             # When all Wayland tools exist -> prints ready instead of sudo apt install
             for tool in ("ffmpeg", "pactl", "wl-copy", "gdbus", "gsettings", "tmux"):
                 tp = fake_bin / tool
@@ -671,6 +804,123 @@ class TestLinuxCliSubcommands(unittest.TestCase):
             self.assertEqual(p_ready.returncode, 0, p_ready.stderr)
             self.assertIn("Host dependencies (wayland): ready", p_ready.stdout)
             self.assertNotIn("sudo apt install -y", p_ready.stdout)
+
+    def test_wayland_once_file_and_retry_dry_run_skip_background_session_scan(self) -> None:
+        """[P0-2] Wayland `once --file --dry-run` and `retry --dry-run` MUST NOT scan background sessions."""
+        from agent_voice_input.asr_providers import AsrResult
+        from agent_voice_input.audio_proc import AudioGateResult
+        from agent_voice_input.refiner import RefinerResult
+        from agent_voice_input.session_ctx import SessionTracker
+
+        with tempfile.TemporaryDirectory(prefix="avi-p02-") as td:
+            root = Path(td)
+            home = root / "home"
+            home.mkdir()
+            app_home = home / ".agent-voice-input"
+            app_home.mkdir()
+            (app_home / "config.toml").write_text(
+                '[refiner]\nprovider = "openai"\n',
+                encoding="utf-8",
+            )
+            rt = root / "rt"
+            rt.mkdir()
+            failed_dir = rt / "failed"
+            failed_dir.mkdir()
+            wav_bytes = b"RIFF\x24\x00\x00\x00WAVEfmt \x10\x00\x00\x00\x01\x00\x01\x00\x80>\x00\x00\x00}\x00\x00\x02\x00\x10\x00data\x00\x00\x00\x00"
+            wav_file = root / "sample.wav"
+            wav_file.write_bytes(wav_bytes)
+            (failed_dir / "20261201-010101-1.wav").write_bytes(wav_bytes)
+
+            xdg = root / "xdg"
+            xdg.mkdir()
+            os.chmod(xdg, 0o700)
+            wl_sock = xdg / "wayland-0"
+            srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            try:
+                srv.bind(str(wl_sock))
+                wl_env = {
+                    "HOME": str(home),
+                    "XDG_RUNTIME_DIR": str(xdg),
+                    "AGENT_VOICE_INPUT_RUNTIME_DIR": str(rt),
+                    "WAYLAND_DISPLAY": "wayland-0",
+                    "XDG_SESSION_TYPE": "wayland",
+                    "XDG_CURRENT_DESKTOP": "ubuntu:GNOME",
+                    "GROQ_API_KEY": "gsk_test",
+                    "OPENAI_API_KEY": "sk-test",
+                }
+                refine_calls: list[dict[str, object]] = []
+
+                class _FakeAsr:
+                    def transcribe(self, *_a, **_kw):
+                        return AsrResult(text="hello world", provider="groq", model="whisper", latency_ms=5)
+
+                    def close(self) -> None:
+                        pass
+
+                class _FakeRefiner:
+                    def refine(self, raw_text, *, session=None, mode="agent", vocabulary_hints="", **_kw):
+                        refine_calls.append(
+                            {
+                                "raw_text": raw_text,
+                                "session": session,
+                                "mode": mode,
+                                "vocabulary_hints": vocabulary_hints,
+                            }
+                        )
+                        return RefinerResult(
+                            text="hello world",
+                            provider="openai",
+                            model="gpt-5-mini",
+                            latency_ms=5,
+                        )
+
+                    def close(self) -> None:
+                        pass
+
+                fake_gate = AudioGateResult(
+                    passed=True,
+                    reason="ok",
+                    wav_bytes=wav_bytes,
+                    duration_sec=1.0,
+                    voiced_sec=0.8,
+                    rms_dbfs=-20.0,
+                    gain_db=0.0,
+                )
+
+                for argv in (
+                    ["once", "--file", str(wav_file), "--dry-run"],
+                    ["once", "--file", str(wav_file), "--dry-run", "--title", ""],
+                    ["retry", "--dry-run"],
+                ):
+                    refine_calls.clear()
+                    out_buf = io.StringIO()
+                    err_buf = io.StringIO()
+                    with (
+                        mock.patch.object(cli_mod.sys, "platform", "linux"),
+                        mock.patch("agent_voice_input.daemon_pipeline.sys.platform", "linux"),
+                        mock.patch.dict(os.environ, wl_env, clear=True),
+                        mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=False),
+                        mock.patch("agent_voice_input.daemon_pipeline._effective_is_wsl", return_value=False),
+                        mock.patch("agent_voice_input.daemon_pipeline.process_wav", return_value=fake_gate),
+                        mock.patch("agent_voice_input.daemon_pipeline.create_asr_provider", return_value=_FakeAsr()),
+                        mock.patch("agent_voice_input.daemon_pipeline.create_refiner", return_value=_FakeRefiner()),
+                        mock.patch.object(
+                            SessionTracker,
+                            "sync_session",
+                            side_effect=AssertionError("MUST NOT scan background sessions on Wayland"),
+                        ) as m_sync,
+                        mock.patch("sys.stdout", out_buf),
+                        mock.patch("sys.stderr", err_buf),
+                    ):
+                        rc = cli_mod.main(argv)
+                    self.assertEqual(rc, 0, f"argv={argv} stderr={err_buf.getvalue()!r}")
+                    self.assertEqual(m_sync.call_count, 0, f"argv={argv} called sync_session!")
+                    self.assertEqual(len(refine_calls), 1)
+                    self.assertEqual(refine_calls[0]["mode"], "general", f"argv={argv} got {refine_calls[0]!r}")
+                    self.assertIsNone(refine_calls[0]["session"])
+                    self.assertNotIn("SECRET_BG_REPO", str(refine_calls[0]["vocabulary_hints"]))
+            finally:
+                srv.close()
 
 
 if __name__ == "__main__":

@@ -5121,6 +5121,7 @@ class SessionTracker:
         document: str = "",
         tmux_socket: str = "",
         tmux_pane: str = "",
+        allow_unscoped_fallback: bool = True,
     ) -> SessionMatch | None:
         """Resolve foreground main CLI session via Phase 0 Remote Veto, title O(1) lookup, tmux active pane, TTY/CWD, or fallback."""
         self._tls.last_sync_remote_vetoed = False
@@ -5253,6 +5254,9 @@ class SessionTracker:
                 if not rctx.norm_tty and window_pid > 0 and (hint is None or bool(tmux_snap.clients)):
                     self._ensure_resolve_darwin_ptys(rctx)
 
+                if not allow_unscoped_fallback and pinned_tmux_target is None and not rctx.norm_tty and hint is None:
+                    return None
+
                 if pinned_tmux_target is not None:
                     rctx.active_target = pinned_tmux_target
                 else:
@@ -5317,6 +5321,16 @@ class SessionTracker:
                     )
                     if done_h:
                         return res_h
+                    if not allow_unscoped_fallback and pinned_tmux_target is None and not rctx.norm_tty:
+                        return None
+
+                if (
+                    not allow_unscoped_fallback
+                    and pinned_tmux_target is None
+                    and not rctx.norm_tty
+                    and not (rctx.outer_hint_owned_by_tmux and not rctx.neutralize_outer_title)
+                ):
+                    return None
 
                 rctx.eff_title = (
                     ""
@@ -7144,6 +7158,7 @@ class SessionTracker:
         include_git_info: bool = True,
         cancel_token: Any = None,
         cold_start_fallback: str | None = None,
+        allow_unscoped_fallback: bool = True,
     ) -> SessionSnapshot | None:
         """Resolve (if needed) and incrementally ingest new JSONL lines for the active session."""
         t0 = time.monotonic()
@@ -7164,6 +7179,7 @@ class SessionTracker:
                     document=document,
                     tmux_socket=tmux_socket,
                     tmux_pane=tmux_pane,
+                    allow_unscoped_fallback=allow_unscoped_fallback,
                 )
             )
             if eff_match is None:

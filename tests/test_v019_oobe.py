@@ -271,6 +271,7 @@ class Roi1ConfigSigAndReadinessTests(unittest.TestCase):
             with (
                 mock.patch.object(cli_mod.sys, "platform", "linux"),
                 mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=False),
+                mock.patch("agent_voice_input.platform_linux._is_local_x11_socket_reachable", return_value=True),
                 mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
                 mock.patch("agent_voice_input.control_ipc.probe_daemon_status", return_value=stale_status),
                 mock.patch("sys.stdout", out_doc),
@@ -287,6 +288,7 @@ class Roi1ConfigSigAndReadinessTests(unittest.TestCase):
             with (
                 mock.patch.object(cli_mod.sys, "platform", "linux"),
                 mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=False),
+                mock.patch("agent_voice_input.platform_linux._is_local_x11_socket_reachable", return_value=True),
                 mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
                 mock.patch("agent_voice_input.control_ipc.probe_daemon_status", return_value=stale_status),
                 mock.patch("sys.stdout", out_json),
@@ -323,6 +325,7 @@ class Roi1ConfigSigAndReadinessTests(unittest.TestCase):
             with (
                 mock.patch.object(cli_mod.sys, "platform", "linux"),
                 mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=False),
+                mock.patch("agent_voice_input.platform_linux._is_local_x11_socket_reachable", return_value=True),
                 mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
                 mock.patch("agent_voice_input.control_ipc.probe_daemon_status", return_value=unready_daemon),
                 mock.patch("sys.stdout", out_doc2),
@@ -392,6 +395,7 @@ class Roi1ConfigSigAndReadinessTests(unittest.TestCase):
             with (
                 mock.patch.object(cli_mod.sys, "platform", "linux"),
                 mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=False),
+                mock.patch("agent_voice_input.platform_linux._is_local_x11_socket_reachable", return_value=True),
                 mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
                 mock.patch("agent_voice_input.control_ipc.send_control_command", side_effect=_ctrl),
                 mock.patch.object(cli_mod.subprocess, "Popen", return_value=_LiveProc()),
@@ -1220,6 +1224,7 @@ class Roi6RefinerOnlyBypassAndRoi7IdeTerminalTests(unittest.TestCase):
             with (
                 mock.patch.object(cli_mod.sys, "platform", "linux"),
                 mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=False),
+                mock.patch("agent_voice_input.platform_linux._is_local_x11_socket_reachable", return_value=True),
                 mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
                 mock.patch("agent_voice_input.control_ipc.probe_daemon_status", return_value={"ok": False, "state": "stopped"}),
                 mock.patch("sys.stdout", out_linux),

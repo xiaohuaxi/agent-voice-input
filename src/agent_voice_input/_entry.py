@@ -34,11 +34,39 @@ def _expand_home_fast(raw_path, env):
     return os.path.expanduser(s)
 
 
+def _env_file_overrides_runtime_dir(env_path):
+    """Return True if a default ``.env`` file exists and defines ``AGENT_VOICE_INPUT_RUNTIME_DIR``."""
+    import os
+
+    if not os.path.isfile(env_path):
+        return False
+    try:
+        with open(env_path, "r", encoding="utf-8-sig") as fh:
+            for raw_line in fh:
+                line = raw_line.strip()
+                if not line or line.startswith("#"):
+                    continue
+                if line.startswith("export ") or line.startswith("export\t"):
+                    line = line[6:].strip()
+                if "=" not in line:
+                    continue
+                if line.split("=", 1)[0].strip() in (
+                    "AGENT_VOICE_INPUT_RUNTIME_DIR",
+                    "XDG_RUNTIME_DIR",
+                ):
+                    return True
+    except (OSError, UnicodeDecodeError):
+        return True
+    return False
+
+
 def _resolve_fast_runtime_dir(env):
     """Resolve default runtime_dir matching ``config.get_runtime_dir(env, create=False)``."""
     import os
 
     if (env.get("AGENT_VOICE_INPUT_CONFIG") or "").strip():
+        return None
+    if (env.get("AGENT_VOICE_INPUT_HOME") or "").strip():
         return None
     explicit_rt = (env.get("AGENT_VOICE_INPUT_RUNTIME_DIR") or "").strip()
     if explicit_rt:
@@ -52,6 +80,10 @@ def _resolve_fast_runtime_dir(env):
         if not os.path.isabs(rt_dir):
             return None
         return rt_dir
+
+    default_env_path = os.path.join(_expand_home_fast("~", env), ".agent-voice-input", ".env")
+    if _env_file_overrides_runtime_dir(default_env_path):
+        return None
 
     xdg = (env.get("XDG_RUNTIME_DIR") or "").strip()
     if xdg and os.path.isabs(xdg):

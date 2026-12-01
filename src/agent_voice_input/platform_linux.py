@@ -15,10 +15,13 @@ import math
 import os
 from pathlib import Path
 import re
+import select
 import shutil
 import signal
+import socket
 import stat
 import subprocess
+import sys
 import threading
 import time
 from typing import Any, Callable, Mapping, Sequence
@@ -67,6 +70,7 @@ from .linux_env import (
     parse_pactl_sources,
     parse_xprop_active_window,
     parse_xprop_window_props,
+    resolve_x11_socket_path,
     select_pulse_input_source,
 )
 from .linux_hotkeys import (
@@ -92,6 +96,7 @@ LINUX_FFMPEG_STARTUP_TIMEOUT_SEC: float = 2.5
 LINUX_BT_FFMPEG_STARTUP_TIMEOUT_SEC: float = 4.0
 LINUX_FFMPEG_STALL_TIMEOUT_SEC: float = 1.8
 LINUX_SOURCE_CACHE_TTL_SEC: float = 30.0
+LINUX_SOURCE_ERROR_CACHE_TTL_SEC: float = 2.0
 LINUX_EXPLICIT_TMUX_PROBE_CAP_SEC: float = 0.3
 
 X11_CLIPBOARD_MAX_PNG_BYTES: int = 16 * 1024 * 1024
@@ -175,13 +180,62 @@ def _is_pulse_permission_error(stderr: str) -> bool:
     )
 
 
+def _is_local_x11_socket_reachable(sock_path: str) -> bool:
+    """Verify a local X11 Unix socket (or Linux abstract socket) is actually listening (<200ms)."""
+    if not sock_path:
+        return False
+    try:
+        st = os.stat(sock_path)
+    except OSError:
+        st = None
+    if st is not None:
+        if not stat.S_ISSOCK(st.st_mode):
+            return False
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            s.settimeout(0.2)
+            s.connect(sock_path)
+            return True
+        except OSError:
+            return False
+        finally:
+            try:
+                s.close()
+            except OSError:
+                pass
+    if sys.platform == "linux":
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            s.settimeout(0.1)
+            s.connect("\x00" + sock_path)
+            return True
+        except OSError:
+            return False
+        finally:
+            try:
+                s.close()
+            except OSError:
+                pass
+    return False
+
+
 def validate_linux_desktop_session(
     env: Mapping[str, str] | None = None,
     *,
-    path_exists: Callable[[str], bool] = os.path.exists,
+    path_exists: Callable[[str], bool] | None = None,
 ) -> LinuxSession:
     """Validate that the native Linux environment is a supported local graphical desktop session."""
-    sess = detect_linux_session(env, path_exists=path_exists)
+    if path_exists is None:
+        def _default_path_exists(p: str) -> bool:
+            if p.startswith("/tmp/.X11-unix/X"):
+                return _is_local_x11_socket_reachable(p)
+            return os.path.exists(p)
+
+        eff_exists: Callable[[str], bool] = _default_path_exists
+    else:
+        eff_exists = path_exists
+
+    sess = detect_linux_session(env, path_exists=eff_exists, check_x11_socket=True)
     if sess.kind in ("wayland", "x11"):
         return sess
     if sess.kind == "ssh":
@@ -256,7 +310,8 @@ def _write_clipboard_fork_safe(
     """Write ``payload`` to ``wl-copy`` / ``xclip -i`` without hanging on inherited stdio fds.
 
     ``wl-copy`` and ``xclip`` fork a resident child to serve clipboard selections. We redirect
-    stdout/stderr to DEVNULL, close_fds=True, start_new_session=True, close stdin after writing,
+    stdout/stderr to DEVNULL, close_fds=True, start_new_session=True, use bounded
+    ``communicate(input=payload, timeout=...)`` so stdin writes cannot block indefinitely,
     wait ONLY for the short-lived parent process, and NEVER kill the process group on success.
     """
     proc: subprocess.Popen[bytes] | None = None
@@ -274,19 +329,8 @@ def _write_clipboard_fork_safe(
         return False
 
     try:
-        assert proc.stdin is not None
-        try:
-            proc.stdin.write(payload)
-            proc.stdin.flush()
-        except BrokenPipeError:
-            pass
-        finally:
-            try:
-                proc.stdin.close()
-            except OSError:
-                pass
-        rc = proc.wait(timeout=max(0.05, float(timeout_sec)))
-        return rc == 0
+        proc.communicate(input=payload, timeout=max(0.05, float(timeout_sec)))
+        return proc.returncode == 0
     except subprocess.TimeoutExpired:
         try:
             os.killpg(proc.pid, signal.SIGKILL)
@@ -298,9 +342,17 @@ def _write_clipboard_fork_safe(
             except ProcessLookupError:
                 pass
         try:
-            proc.wait(timeout=0.2)
+            proc.communicate(timeout=0.2)
         except (OSError, subprocess.SubprocessError):
-            pass
+            try:
+                proc.wait(timeout=0.2)
+            except (OSError, subprocess.SubprocessError):
+                pass
+            if proc.stdin is not None:
+                try:
+                    proc.stdin.close()
+                except OSError:
+                    pass
         return False
     except OSError:
         try:
@@ -312,6 +364,11 @@ def _write_clipboard_fork_safe(
             proc.wait(timeout=0.2)
         except (OSError, subprocess.SubprocessError):
             pass
+        if proc.stdin is not None:
+            try:
+                proc.stdin.close()
+            except OSError:
+                pass
         return False
 
 
@@ -323,24 +380,76 @@ def _read_x11_clipboard_bytes(
     timeout_sec: float,
     max_bytes: int,
 ) -> bytes | None:
+    """Read X11 clipboard target streaming up to ``max_bytes + 1`` and aborting immediately if oversized."""
+    proc: subprocess.Popen[bytes] | None = None
     try:
-        proc = subprocess.run(
+        proc = subprocess.Popen(
             [xclip_bin, "-selection", "clipboard", "-o", "-t", target],
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
             close_fds=True,
+            start_new_session=True,
             env=dict(env),
-            timeout=max(0.05, float(timeout_sec)),
-            check=False,
         )
-    except (OSError, subprocess.SubprocessError):
+    except OSError:
         return None
-    if proc.returncode != 0 or proc.stdout is None:
+
+    def _kill_and_reap() -> None:
+        if proc.poll() is None:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            except OSError:
+                try:
+                    proc.kill()
+                except ProcessLookupError:
+                    pass
+        try:
+            proc.wait(timeout=0.2)
+        except (OSError, subprocess.SubprocessError):
+            pass
+        if proc.stdout is not None:
+            try:
+                proc.stdout.close()
+            except OSError:
+                pass
+
+    assert proc.stdout is not None
+    fd = proc.stdout.fileno()
+    buf = bytearray()
+    limit = max(0, int(max_bytes))
+    deadline = time.monotonic() + max(0.05, float(timeout_sec))
+    try:
+        while True:
+            rem = deadline - time.monotonic()
+            if rem <= 0.0:
+                _kill_and_reap()
+                return None
+            r, _, _ = select.select([fd], [], [], min(0.05, rem))
+            if not r:
+                continue
+            chunk_sz = min(65536, (limit + 1) - len(buf))
+            chunk = os.read(fd, max(1, chunk_sz))
+            if not chunk:
+                break
+            buf.extend(chunk)
+            if len(buf) > limit:
+                _kill_and_reap()
+                return None
+        try:
+            proc.stdout.close()
+        except OSError:
+            pass
+        wait_rem = max(0.05, deadline - time.monotonic())
+        rc = proc.wait(timeout=wait_rem)
+        if rc != 0:
+            return None
+        return bytes(buf)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        _kill_and_reap()
         return None
-    if len(proc.stdout) > max_bytes:
-        return None
-    return proc.stdout
 
 
 def _probe_pulse_with_pactl(
@@ -494,18 +603,24 @@ def _collect_linux_proc_tty_tree(
     *,
     uid: int | None = None,
     deadline: float | None = None,
-) -> tuple[set[str], set[int]]:
-    """Collect descendant ``/dev/pts/*`` TTYs and PIDs under ``root_pid`` (same-UID only, bounded)."""
+) -> tuple[set[str], set[int], bool]:
+    """Collect descendant ``/dev/pts/*`` TTYs and PIDs under ``root_pid`` (same-UID only, bounded).
+
+    Returns ``(desc_ttys, desc_pids, truncated)``. When ``truncated`` is True (deadline exceeded
+    or ``/proc`` unreadable), callers MUST NOT treat a partial single-TTY result as unique.
+    """
     if root_pid <= 1 or not proc_root.is_dir():
-        return set(), set()
+        return set(), set(), True
     eff_uid = os.getuid() if uid is None else uid
     children_by_ppid: dict[int, list[int]] = {}
     tty_by_pid: dict[int, str] = {}
+    truncated = False
 
     try:
         with os.scandir(proc_root) as it:
             for entry in it:
                 if deadline is not None and time.monotonic() >= deadline:
+                    truncated = True
                     break
                 if not entry.name.isdigit():
                     continue
@@ -540,7 +655,7 @@ def _collect_linux_proc_tty_tree(
                 if tty_path:
                     tty_by_pid[pid_val] = tty_path
     except OSError:
-        return set(), set()
+        return set(), set(), True
 
     desc_pids: set[int] = set()
     desc_ttys: set[str] = set()
@@ -553,7 +668,23 @@ def _collect_linux_proc_tty_tree(
         if t := tty_by_pid.get(cur):
             desc_ttys.add(t)
         stack.extend(children_by_ppid.get(cur, ()))
-    return desc_ttys, desc_pids
+    return desc_ttys, desc_pids, truncated
+
+
+_X11_SPINNER_PREFIX_RE = re.compile(r"^[\s\u2800-\u28ff\u25d0-\u25d3\u2733\u2734*•·⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]+")
+
+
+def _x11_terminal_title_drifted(orig_title: str, cur_title: str) -> bool:
+    """Return True when both titles are non-empty and changed beyond TUI spinner animation."""
+    o = (orig_title or "").strip()
+    c = (cur_title or "").strip()
+    if not o or not c or o == c:
+        return False
+    o_norm = _X11_SPINNER_PREFIX_RE.sub("", o).strip()
+    c_norm = _X11_SPINNER_PREFIX_RE.sub("", c).strip()
+    if o_norm and c_norm and o_norm == c_norm:
+        return False
+    return True
 
 
 def _normalize_x11_wm_class(wm_class: str, wm_class_instance: str) -> str:
@@ -661,8 +792,10 @@ class LinuxPlatform:
         self._startup_cancel_evt: threading.Event | None = None
         self._active_seq_id: int | None = None
         self._is_recording: bool = False
+        self._pending_early_exit_gen: int = 0
+        self._pending_early_exit_seq: int | None = None
 
-        # PulseAudio/PipeWire source cache (TTL 30s)
+        # PulseAudio/PipeWire source cache (30s healthy TTL, 2s error/empty cooldown)
         self._source_cache_lock = threading.Lock()
         self._source_cache_ts: float = 0.0
         self._source_cache_pactl_ok: bool | None = None
@@ -675,6 +808,7 @@ class LinuxPlatform:
         self._hud_cv = threading.Condition()
         self._hud_worker: threading.Thread | None = None
         self._hud_stop = False
+        self._hud_closed_done = False
         self._hud_pending_main: dict[str, Any] | None = None
         self._hud_pending_toast: dict[str, Any] | None = None
         self._hud_pending_closes: list[tuple[str, int, int]] = []
@@ -832,6 +966,16 @@ class LinuxPlatform:
                     self._source_cache_error,
                 )
             if has_cache:
+                pactl_ok, _def_s, srcs, _err_s = cached
+                is_healthy_cache = (
+                    pactl_ok is True and bool(filter_non_monitor_sources(srcs))
+                ) or pactl_ok is None
+                if not is_healthy_cache:
+                    # Failed or empty/monitor-only probe uses a short cooldown and re-probes
+                    # synchronously once expired so newly plugged mics recover promptly.
+                    if age > LINUX_SOURCE_ERROR_CACHE_TTL_SEC:
+                        return self._probe_pulse_sources_sync(timeout_sec=timeout_sec)
+                    return cached
                 if age > LINUX_SOURCE_CACHE_TTL_SEC:
                     self._schedule_source_cache_refresh()
                 return cached
@@ -937,7 +1081,14 @@ class LinuxPlatform:
 
     def _on_recorder_unexpected_exit(self, expected_gen: int, seq_id: int | None) -> None:
         with self._rec_state_lock:
-            if self._closed or not self._is_recording or self._rec_gen != expected_gen:
+            if self._closed or self._rec_gen != expected_gen:
+                return
+            if not self._is_recording:
+                # Recorder exited immediately after first frames before start_recording() published
+                # active state; record it for this generation so start_recording() delivers the event.
+                if self._spawning_rec is not None:
+                    self._pending_early_exit_gen = expected_gen
+                    self._pending_early_exit_seq = seq_id
                 return
             rec = self._active_rec
             self._is_recording = False
@@ -965,6 +1116,8 @@ class LinuxPlatform:
         with self._rec_state_lock:
             self._rec_gen += 1
             my_gen = self._rec_gen
+            self._pending_early_exit_gen = 0
+            self._pending_early_exit_seq = None
             old_rec = self._active_rec
             self._active_rec = None
             self._is_recording = False
@@ -1058,9 +1211,20 @@ class LinuxPlatform:
                     has_known_input=has_known_input,
                 ) from exc
 
+            early_exit = False
+            early_seq: int | None = seq_id
             with self._rec_state_lock:
                 if self._closed or self._rec_gen != my_gen or cancel_evt.is_set():
                     stale = True
+                elif self._pending_early_exit_gen == my_gen:
+                    stale = False
+                    early_exit = True
+                    early_seq = self._pending_early_exit_seq
+                    self._pending_early_exit_gen = 0
+                    self._pending_early_exit_seq = None
+                    self._active_rec = rec
+                    self._is_recording = False
+                    self._last_stop_recorder_lost = True
                 else:
                     stale = False
                     self._active_rec = rec
@@ -1075,6 +1239,23 @@ class LinuxPlatform:
                     reason_code="cancelled",
                     hud_state="cancelled",
                 )
+            if early_exit:
+                self.last_audio_error = rec.diagnostic_summary() or "ffmpeg_unexpected_exit"
+                if (cb := self._recorder_lost_cb) is not None:
+                    def _fire_early_lost(cb_fn: Callable[..., Any] = cb, sid: int | None = early_seq) -> None:
+                        try:
+                            invoke_recorder_lost_callback(cb_fn, sid)
+                        except Exception:
+                            pass
+
+                    th = threading.Thread(
+                        target=_fire_early_lost, name="avi-linux-early-exit", daemon=True
+                    )
+                    self._register_bg_thread(th)
+                    try:
+                        th.start()
+                    except Exception:
+                        pass
         finally:
             with self._rec_state_lock:
                 if self._startup_cancel_evt is cancel_evt:
@@ -1170,9 +1351,9 @@ class LinuxPlatform:
         pane_id = (tmux_pane or "").strip()
         client_tty = _norm_tty(tmux_client_tty)
         if not pane_id or not _TMUX_PANE_RE.match(pane_id):
-            return ForegroundWindow()
+            return ForegroundWindow(origin_drifted=True)
         if not sock or not self._validate_owned_tmux_socket(sock):
-            return ForegroundWindow()
+            return ForegroundWindow(origin_drifted=True)
 
         snap = self._probe_tmux(
             tmux_socket=sock,
@@ -1185,15 +1366,13 @@ class LinuxPlatform:
                 matched_pane = p
                 break
         if matched_pane is None:
-            return ForegroundWindow()
+            return ForegroundWindow(origin_drifted=True)
 
         eff_tty = client_tty
-        if client_tty and snap.clients:
+        if client_tty:
             tty_clients = [c for c in snap.clients if _tty_eq(c.client_tty, client_tty)]
-            if not tty_clients:
-                return ForegroundWindow()
-            if not any(c.pane_id == pane_id for c in tty_clients):
-                return ForegroundWindow()
+            if not tty_clients or not any(c.pane_id == pane_id for c in tty_clients):
+                return ForegroundWindow(origin_drifted=True)
         elif not eff_tty and snap.clients:
             pane_clients = [c for c in snap.clients if c.pane_id == pane_id and c.client_tty]
             if len(pane_clients) == 1:
@@ -1244,6 +1423,20 @@ class LinuxPlatform:
         out = self._run_xprop(["-root", "_NET_ACTIVE_WINDOW"], deadline=deadline, cap_sec=cap_sec)
         return parse_xprop_active_window(out)
 
+    def _query_x11_window_title(
+        self, xid: int, *, deadline: float | None, cap_sec: float = 0.08
+    ) -> str:
+        if xid <= 0:
+            return ""
+        out = self._run_xprop(
+            ["-id", f"0x{xid:x}", "_NET_WM_NAME", "WM_NAME"],
+            deadline=deadline,
+            cap_sec=cap_sec,
+        )
+        if not out:
+            return ""
+        return parse_xprop_window_props(out, xid=xid).title
+
     def _get_x11_foreground_window(
         self, *, deadline: float, probe_tmux: bool = True
     ) -> ForegroundWindow:
@@ -1271,53 +1464,61 @@ class LinuxPlatform:
         )
 
         win = base_win
-        if probe_tmux and is_linux_terminal_window(base_win) and props.pid > 1:
-            proc_cap = _step_timeout(0.25, deadline, reserve_sec=0.08)
-            if proc_cap is not None:
-                ttys, desc_pids = _collect_linux_proc_tty_tree(
-                    self.proc_root,
-                    props.pid,
-                    deadline=time.monotonic() + proc_cap,
-                )
-                # Shared-process terminals (e.g. gnome-terminal-server with multiple tabs)
-                # yield >1 TTYs: never blindly guess a pane when TTY cannot uniquely converge.
-                if len(ttys) == 1:
-                    only_tty = next(iter(ttys))
-                    tmux_sock, tmux_pane, pane_cwd, pane_title = "", "", "", ""
-                    tmux_cap = _step_timeout(0.4, deadline, reserve_sec=0.08)
-                    if tmux_cap is not None and (
-                        self._tmux_probe_fn is not None or self._resolve_tmux_exe()
-                    ):
-                        snap = self._probe_tmux(
-                            deadline=min(deadline - 0.08, time.monotonic() + tmux_cap),
-                            cap_sec=tmux_cap,
-                        )
-                        hits = [
-                            c
-                            for c in snap.clients
-                            if _tty_eq(c.client_tty, only_tty)
-                            or (c.client_pid > 1 and c.client_pid in desc_pids)
-                        ]
-                        if len(hits) == 1:
-                            cli = hits[0]
-                            for p in snap.panes:
-                                if (
-                                    p.pane_id == cli.pane_id
-                                    and _same_tmux_server(cli.socket_path, p.socket_path)
-                                ):
-                                    tmux_sock = p.socket_path or cli.socket_path
-                                    tmux_pane = p.pane_id
-                                    pane_cwd = p.current_path
-                                    pane_title = p.pane_title
-                                    break
-                    win = replace(
-                        base_win,
-                        tty=only_tty,
-                        cwd=pane_cwd,
-                        tmux_socket=tmux_sock,
-                        tmux_pane=tmux_pane,
-                        title=(base_win.title or pane_title),
+        if probe_tmux and is_linux_terminal_window(base_win):
+            if props.pid <= 1:
+                win = replace(base_win, tty="", tty_ambiguous=True)
+            else:
+                proc_cap = _step_timeout(0.25, deadline, reserve_sec=0.08)
+                if proc_cap is None:
+                    win = replace(base_win, tty="", tty_ambiguous=True)
+                else:
+                    ttys, desc_pids, truncated = _collect_linux_proc_tty_tree(
+                        self.proc_root,
+                        props.pid,
+                        deadline=time.monotonic() + proc_cap,
                     )
+                    # Shared-process terminals (e.g. gnome-terminal-server with multiple tabs)
+                    # or a truncated /proc scan cannot uniquely converge TTY: mark tty_ambiguous
+                    # and clear tty so downstream never binds an unrelated background tmux client.
+                    if truncated or len(ttys) != 1:
+                        win = replace(base_win, tty="", tty_ambiguous=True)
+                    else:
+                        only_tty = next(iter(ttys))
+                        tmux_sock, tmux_pane, pane_cwd, pane_title = "", "", "", ""
+                        tmux_cap = _step_timeout(0.4, deadline, reserve_sec=0.08)
+                        if tmux_cap is not None and (
+                            self._tmux_probe_fn is not None or self._resolve_tmux_exe()
+                        ):
+                            snap = self._probe_tmux(
+                                deadline=min(deadline - 0.08, time.monotonic() + tmux_cap),
+                                cap_sec=tmux_cap,
+                            )
+                            hits = [
+                                c
+                                for c in snap.clients
+                                if _tty_eq(c.client_tty, only_tty)
+                                or (c.client_pid > 1 and c.client_pid in desc_pids)
+                            ]
+                            if len(hits) == 1:
+                                cli = hits[0]
+                                for p in snap.panes:
+                                    if (
+                                        p.pane_id == cli.pane_id
+                                        and _same_tmux_server(cli.socket_path, p.socket_path)
+                                    ):
+                                        tmux_sock = p.socket_path or cli.socket_path
+                                        tmux_pane = p.pane_id
+                                        pane_cwd = p.current_path
+                                        pane_title = p.pane_title
+                                        break
+                        win = replace(
+                            base_win,
+                            tty=only_tty,
+                            cwd=pane_cwd,
+                            tmux_socket=tmux_sock,
+                            tmux_pane=tmux_pane,
+                            title=(base_win.title or pane_title),
+                        )
 
         # Final re-read of _NET_ACTIVE_WINDOW to detect mid-probe focus drift.
         xid2 = self._query_x11_active_xid(deadline=deadline, cap_sec=0.08)
@@ -1360,6 +1561,8 @@ class LinuxPlatform:
         return ForegroundWindow()
 
     def resolve_foreground_window(self, window: ForegroundWindow | None = None) -> ForegroundWindow:
+        if window is not None and window.origin_drifted:
+            return window
         if window is not None and window.tmux_pane and window.tmux_socket:
             verified = self.resolve_tmux_trigger(
                 tmux_socket=window.tmux_socket,
@@ -1700,6 +1903,19 @@ class LinuxPlatform:
             if not xclip_bin or not xdotool_bin:
                 return _fallback_clipboard("manual_paste", orig_proc)
 
+            is_term = origin_window is not None and self.is_allowed_terminal(origin_window)
+            orig_term_title = (
+                (origin_window.title or "").strip()
+                if (is_term and origin_window is not None)
+                else ""
+            )
+
+            def _x11_tab_title_drifted() -> bool:
+                if not orig_term_title:
+                    return False
+                cur_t = self._query_x11_window_title(expected_xid, deadline=eff_deadline, cap_sec=0.08)
+                return _x11_terminal_title_drifted(orig_term_title, cur_t)
+
             cur_xid = self._query_x11_active_xid(deadline=eff_deadline, cap_sec=0.15)
             if cur_xid != expected_xid:
                 return _fallback_clipboard("focus_changed", orig_proc)
@@ -1707,6 +1923,10 @@ class LinuxPlatform:
                 cur_fg = self._get_x11_foreground_window(deadline=eff_deadline, probe_tmux=False)
                 if cur_fg.hwnd != expected_xid or not _verify_same(cur_fg):
                     return _fallback_clipboard("focus_changed", cur_fg.process or orig_proc)
+                if orig_term_title and _x11_terminal_title_drifted(orig_term_title, cur_fg.title):
+                    return _fallback_clipboard("focus_changed", cur_fg.process or orig_proc)
+            elif _x11_tab_title_drifted():
+                return _fallback_clipboard("focus_changed", orig_proc)
 
             # Bounded wait for held modifiers (reserving >=2.5s for commit/paste; never --clearmodifiers).
             mod_budget = min(1.5, max(0.0, eff_deadline - time.monotonic() - 2.5))
@@ -1716,8 +1936,11 @@ class LinuxPlatform:
                 if cancelled_fn():
                     return PasteOutcome(False, False, "cancelled", orig_proc)
                 held = self._is_x11_modifier_held()
-                if held is not True:
+                if held is False:
                     break
+                if held is None:
+                    # Unknown X11 modifier state -> conservatively downgrade to persistent clipboard.
+                    return _fallback_clipboard("hotkey_held", orig_proc)
                 rem_mod = mod_deadline - time.monotonic()
                 if rem_mod <= 0.0:
                     return _fallback_clipboard("hotkey_held", orig_proc)
@@ -1735,10 +1958,15 @@ class LinuxPlatform:
             waited_settle = _ensure_settled()
             if cancelled_fn():
                 return PasteOutcome(False, False, "cancelled", orig_proc)
+
+            # Re-verify XID + terminal tab title and pass single-shot commit gate BEFORE
+            # touching the clipboard so a winning cancel leaves the original clipboard untouched.
             if waited_mod or waited_settle:
-                cur_xid_mid = self._query_x11_active_xid(deadline=eff_deadline, cap_sec=0.15)
-                if cur_xid_mid != expected_xid:
+                cur_xid_pre = self._query_x11_active_xid(deadline=eff_deadline, cap_sec=0.15)
+                if cur_xid_pre != expected_xid or _x11_tab_title_drifted():
                     return _fallback_clipboard("focus_changed", orig_proc)
+            if not _confirm_commit():
+                return PasteOutcome(False, False, "cancelled", orig_proc)
 
             if not self._write_x11_clipboard_bytes(
                 text.encode("utf-8"),
@@ -1750,11 +1978,9 @@ class LinuxPlatform:
                     False, False, "clipboard_failed", orig_proc, used_clipboard_paste=False
                 )
 
-            # Final XID check + single-shot commit gate immediately before sending paste key.
+            # Post-write focus recheck before sending synthetic paste chord (commit already won).
             cur_xid_final = self._query_x11_active_xid(deadline=eff_deadline, cap_sec=0.15)
-            if cur_xid_final != expected_xid:
-                if not _confirm_commit():
-                    return PasteOutcome(False, False, "cancelled", orig_proc)
+            if cur_xid_final != expected_xid or _x11_tab_title_drifted():
                 if fallback_clipboard_text is not None and fallback_clipboard_text != text:
                     self._write_x11_clipboard_bytes(
                         fallback_clipboard_text.encode("utf-8"),
@@ -1767,10 +1993,7 @@ class LinuxPlatform:
                 return PasteOutcome(
                     False, True, "focus_changed", orig_proc, used_clipboard_paste=False
                 )
-            if not _confirm_commit():
-                return PasteOutcome(False, False, "cancelled", orig_proc)
 
-            is_term = origin_window is not None and self.is_allowed_terminal(origin_window)
             chord = "ctrl+shift+v" if is_term else "ctrl+v"
             key_to = _step_timeout(0.3, eff_deadline)
             posted_ok = False
@@ -2139,9 +2362,15 @@ class LinuxPlatform:
             slot = str(notify_item["slot"])
             gen = int(notify_item["gen"])
             exp_ms = int(notify_item["expire_ms"])
+            late_close_id = 0
             with self._hud_cv:
                 eff_id = new_id if (new_id is not None and new_id > 0) else replaces_id
-                if slot == "main":
+                if self._hud_stop or self._closed:
+                    if self._hud_closed_done:
+                        late_close_id = eff_id
+                    elif eff_id > 0:
+                        self._hud_pending_closes.append((slot, gen, eff_id))
+                elif slot == "main":
                     if self._hud_main_gen == gen:
                         self._hud_main_id = eff_id
                         if exp_ms > 0:
@@ -2161,6 +2390,8 @@ class LinuxPlatform:
                             self._hud_toast_id = eff_id
                     elif eff_id > 0:
                         self._hud_pending_closes.append(("toast", self._hud_toast_gen, eff_id))
+            if late_close_id > 0 and time.monotonic() >= self._hud_backoff_until:
+                self._run_gdbus_close(late_close_id, timeout_sec=min(HUD_CLOSE_TIMEOUT_SEC, 0.3))
 
     # ------------------------------------------------------------------
     # Lightweight PCM sine beep (pacat / pw-cat)
@@ -2222,23 +2453,31 @@ class LinuxPlatform:
             self._hud_stop = True
             for slot in list(self._hud_timers.keys()):
                 self._cancel_hud_timer_locked(slot)
-            open_main = self._hud_main_id
-            open_toast = self._hud_toast_id
-            self._hud_main_id = 0
-            self._hud_toast_id = 0
             self._hud_pending_main = None
             self._hud_pending_toast = None
-            self._hud_pending_closes.clear()
             hud_worker = self._hud_worker
             self._hud_worker = None
             self._hud_cv.notify_all()
 
         if hud_worker is not None and hud_worker.is_alive() and hud_worker is not threading.current_thread():
             hud_worker.join(timeout=1.0)
+
+        with self._hud_cv:
+            close_ids: list[int] = []
+            for cand_id in (self._hud_main_id, self._hud_toast_id):
+                if cand_id > 0 and cand_id not in close_ids:
+                    close_ids.append(cand_id)
+            for _slot, _gen, cand_id in self._hud_pending_closes:
+                if cand_id > 0 and cand_id not in close_ids:
+                    close_ids.append(cand_id)
+            self._hud_main_id = 0
+            self._hud_toast_id = 0
+            self._hud_pending_closes.clear()
+            self._hud_closed_done = True
+
         if time.monotonic() >= self._hud_backoff_until:
-            for nid in (open_main, open_toast):
-                if nid > 0:
-                    self._run_gdbus_close(nid, timeout_sec=min(HUD_CLOSE_TIMEOUT_SEC, 0.3))
+            for nid in close_ids:
+                self._run_gdbus_close(nid, timeout_sec=min(HUD_CLOSE_TIMEOUT_SEC, 0.3))
 
         cur = threading.current_thread()
         for th in list(self._bg_threads):

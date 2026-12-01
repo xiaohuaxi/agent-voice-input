@@ -151,6 +151,9 @@ if [ "$OS" = "Linux" ] && [ "$IS_WSL" -eq 0 ]; then
   else
     LINUX_SESS="headless"
   fi
+fi
+
+if [ "$OS" = "Linux" ] && [ "$IS_WSL" -eq 0 ] && { [ "$LINUX_SESS" = "wayland" ] || [ "$LINUX_SESS" = "x11" ]; }; then
   APT_PKGS=""
   command -v ffmpeg >/dev/null 2>&1 || APT_PKGS="${APT_PKGS} ffmpeg"
   if [ "$LINUX_SESS" = "wayland" ]; then
@@ -172,7 +175,7 @@ if [ "$OS" = "Linux" ] && [ "$IS_WSL" -eq 0 ]; then
   if [ -n "$APT_PKGS" ]; then
     MISSING=1
     if command -v apt-get >/dev/null 2>&1; then
-      printf '\nMissing host dependencies (%s). Install with:\n  sudo apt install -y %s\n' "$LINUX_SESS" "$APT_PKGS"
+      printf '\nMissing host dependencies (%s). Install with:\n  sudo apt update && sudo apt install -y %s\n' "$LINUX_SESS" "$APT_PKGS"
     elif command -v dnf >/dev/null 2>&1; then
       printf '\nMissing host dependencies (%s). Install equivalents via dnf (missing Debian pkg names: %s).\n' "$LINUX_SESS" "$APT_PKGS"
     elif command -v pacman >/dev/null 2>&1; then
@@ -180,14 +183,20 @@ if [ "$OS" = "Linux" ] && [ "$IS_WSL" -eq 0 ]; then
     else
       printf '\nMissing host dependencies (%s): %s. Please install via your system package manager.\n' "$LINUX_SESS" "$APT_PKGS"
     fi
-  elif [ "$LINUX_SESS" = "wayland" ] || [ "$LINUX_SESS" = "x11" ]; then
+  else
     printf '\nHost dependencies (%s): ready\n' "$LINUX_SESS"
   fi
-  if { [ "$LINUX_SESS" = "wayland" ] || [ "$LINUX_SESS" = "x11" ]; } && ! command -v tmux >/dev/null 2>&1; then
+  if ! command -v tmux >/dev/null 2>&1; then
     printf 'Optional: install tmux (sudo apt install -y tmux) for exact CLI pane context & direct paste on Wayland.\n'
   fi
 else
-  if ! command -v ffmpeg >/dev/null 2>&1 && [ ! -x /opt/homebrew/bin/ffmpeg ] && [ ! -x /usr/local/bin/ffmpeg ]; then
+  HAS_FFMPEG=0
+  if command -v ffmpeg >/dev/null 2>&1; then
+    HAS_FFMPEG=1
+  elif [ "$OS" = "Darwin" ] && { [ -x /opt/homebrew/bin/ffmpeg ] || [ -x /usr/local/bin/ffmpeg ]; }; then
+    HAS_FFMPEG=1
+  fi
+  if [ "$HAS_FFMPEG" -eq 0 ]; then
     MISSING=1
     if [ "$OS" = "Darwin" ]; then
       if command -v brew >/dev/null 2>&1 || [ -x /opt/homebrew/bin/brew ] || [ -x /usr/local/bin/brew ]; then

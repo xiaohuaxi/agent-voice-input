@@ -207,12 +207,21 @@ class TestLinuxPlatformRouting(unittest.TestCase):
                 plat_w.stop()
             self.assertFalse(plat_w.is_healthy())
 
-            plat_x = daemon_mod.create_platform(cfg, env=_X11_ENV)
-            try:
-                self.assertIsInstance(plat_x, platform_linux.LinuxPlatform)
-                self.assertEqual(plat_x.session.kind, "x11")
-            finally:
-                plat_x.close()
+            with mock.patch(
+                "agent_voice_input.platform_linux._is_local_x11_socket_reachable",
+                side_effect=lambda p: p == "/tmp/.X11-unix/X0",
+            ):
+                plat_x = daemon_mod.create_platform(cfg, env=_X11_ENV)
+                try:
+                    self.assertIsInstance(plat_x, platform_linux.LinuxPlatform)
+                    self.assertEqual(plat_x.session.kind, "x11")
+                finally:
+                    plat_x.close()
+
+                with self.assertRaisesRegex(RuntimeError, "x11_socket_missing"):
+                    daemon_mod.create_platform(
+                        cfg, env={"XDG_SESSION_TYPE": "x11", "DISPLAY": ":199"}
+                    )
 
             with self.assertRaisesRegex(RuntimeError, "inside an SSH session"):
                 daemon_mod.create_platform(cfg, env={"SSH_CONNECTION": "1.2.3.4 22 5.6.7.8 54321"})
@@ -683,14 +692,14 @@ class TestLinuxForegroundAndWaylandFailClosed(unittest.TestCase):
                     self.assertEqual(win.tty, "/dev/pts/2")
                     self.assertEqual(win.cwd, "/home/u/proj")
 
-                    # Mismatched client tty -> rejected (empty ForegroundWindow).
+                    # Mismatched client tty -> rejected (origin_drifted=True so caller never re-probes).
                     self.assertEqual(
                         plat.resolve_tmux_trigger(
                             tmux_socket=str(sock_path),
                             tmux_pane="%9",
                             tmux_client_tty="/dev/pts/99",
                         ),
-                        ForegroundWindow(),
+                        ForegroundWindow(origin_drifted=True),
                     )
                     # Dead pane -> rejected.
                     self.assertEqual(
@@ -699,14 +708,31 @@ class TestLinuxForegroundAndWaylandFailClosed(unittest.TestCase):
                             tmux_pane="%404",
                             tmux_client_tty="/dev/pts/2",
                         ),
-                        ForegroundWindow(),
+                        ForegroundWindow(origin_drifted=True),
+                    )
+                # [P1-2] Specified client_tty when snapshot has zero clients -> rejected.
+                snap_no_clients = TmuxServerSnapshot(clients=(), panes=(live_pane,))
+                with (
+                    mock.patch.object(plat, "_resolve_tmux_exe", return_value="/usr/bin/tmux"),
+                    mock.patch(
+                        "agent_voice_input.platform_linux.probe_tmux_snapshot",
+                        return_value=snap_no_clients,
+                    ),
+                ):
+                    self.assertEqual(
+                        plat.resolve_tmux_trigger(
+                            tmux_socket=str(sock_path),
+                            tmux_pane="%9",
+                            tmux_client_tty="/dev/pts/2",
+                        ),
+                        ForegroundWindow(origin_drifted=True),
                     )
                 # Regular file (not a Unix socket) -> rejected.
                 not_sock = Path(td) / "plain.txt"
                 not_sock.write_text("hi", encoding="utf-8")
                 self.assertEqual(
                     plat.resolve_tmux_trigger(tmux_socket=str(not_sock), tmux_pane="%9"),
-                    ForegroundWindow(),
+                    ForegroundWindow(origin_drifted=True),
                 )
             finally:
                 srv.close()
@@ -1600,6 +1626,547 @@ class TestProbeLinuxHost(unittest.TestCase):
         for c in invoked_cmds:
             base = os.path.basename(c[0])
             self.assertNotIn(base, {"wl-copy", "xclip", "xdotool", "ffmpeg"})
+
+
+# ---------------------------------------------------------------------------
+# 10. R1 Cold-Review Regressions (P0-1, P1-1..P1-7, P2-1..P2-5)
+# ---------------------------------------------------------------------------
+
+
+class TestLinuxR1ColdReviewRegressions(unittest.TestCase):
+    def test_p0_1_shared_terminal_ambiguous_tty_and_truncated_proc_never_bind_bg_tmux(self) -> None:
+        """[P0-1] Multi-tab gnome-terminal-server or truncated /proc scan must never bind background tmux."""
+        with tempfile.TemporaryDirectory() as td:
+            proc_root = Path(td) / "proc"
+            p2000 = proc_root / "2000"
+            p2000.mkdir(parents=True)
+            real_bin = Path(td) / "gnome-terminal-server"
+            real_bin.write_text("", encoding="utf-8")
+            (p2000 / "exe").symlink_to(real_bin)
+            (p2000 / "stat").write_text("2000 (gnome-terminal-) S 1 2000 2000 0 -1\n", encoding="utf-8")
+            # Two tabs: /dev/pts/4 (plain foreground shell) and /dev/pts/5 (background tmux repo A)
+            for pid_num, pts_minor in ((2001, 4), (2002, 5)):
+                p = proc_root / str(pid_num)
+                p.mkdir()
+                tty_nr = (136 << 8) | pts_minor
+                (p / "stat").write_text(f"{pid_num} (bash) S 2000 {pid_num} {pid_num} {tty_nr} -1\n", encoding="utf-8")
+
+            plat = platform_linux.LinuxPlatform(Config(), env=_X11_ENV, proc_root=proc_root)
+            try:
+                def fake_xprop(args, *, deadline, cap_sec):
+                    if "-root" in args:
+                        return "_NET_ACTIVE_WINDOW(WINDOW): window id # 0x2a00009\n"
+                    return (
+                        "_NET_WM_PID(CARDINAL) = 2000\n"
+                        'WM_CLASS(STRING) = "gnome-terminal-server", "Gnome-terminal"\n'
+                        '_NET_WM_NAME(UTF8_STRING) = "user@ubuntu: ~"\n'
+                    )
+
+                with mock.patch.object(plat, "_run_xprop", side_effect=fake_xprop):
+                    win = plat.get_foreground_window()
+                self.assertEqual(win.tty, "")
+                self.assertTrue(win.tty_ambiguous)
+                self.assertEqual(win.process, "gnome-terminal-server")
+
+                # Routing skips sync_session even in agent mode when tty_ambiguous and no title hint!
+                should_sync_auto, mode_auto = daemon_pipeline._resolve_pipeline_window_routing(
+                    win,
+                    platform=plat,
+                    origin_window=win,
+                    window_title_override=None,
+                    audio_source="live",
+                    explicit_mode="auto",
+                )
+                self.assertFalse(should_sync_auto)
+                self.assertEqual(mode_auto, "general")
+
+                should_sync_agent, mode_agent = daemon_pipeline._resolve_pipeline_window_routing(
+                    win,
+                    platform=plat,
+                    origin_window=win,
+                    window_title_override=None,
+                    audio_source="live",
+                    explicit_mode="agent",
+                )
+                self.assertFalse(should_sync_agent)
+                self.assertEqual(mode_agent, "agent")
+
+                # Truncated /proc scan (expired deadline) with single TTY still marks tty_ambiguous=True.
+                p_single = Path(td) / "proc_single"
+                (p_single / "3000").mkdir(parents=True)
+                (p_single / "3000" / "stat").write_text("3000 (gnome-terminal-) S 1 3000 3000 0 -1\n", encoding="utf-8")
+                (p_single / "3001").mkdir()
+                (p_single / "3001" / "stat").write_text(f"3001 (bash) S 3000 3001 3001 {(136 << 8) | 7} -1\n", encoding="utf-8")
+                _ttys, _pids, truncated = platform_linux._collect_linux_proc_tty_tree(
+                    p_single, 3000, deadline=time.monotonic() - 1.0
+                )
+                self.assertTrue(truncated)
+
+                # Direct SessionTracker guard: allow_unscoped_fallback=False blocks background tmux binding
+                # when tty is empty and no title hint matches.
+                bg_pane = TmuxPaneInfo(
+                    pane_id="%1",
+                    session_id="$1",
+                    window_id="@1",
+                    window_active=True,
+                    pane_active=True,
+                    pane_tty="/dev/pts/10",
+                    socket_path="/tmp/tmux-1000/default",
+                    current_path="/repo-a",
+                    pane_title="claude",
+                )
+                bg_client = TmuxClientInfo(
+                    session_id="$1",
+                    window_id="@1",
+                    pane_id="%1",
+                    activity=100.0,
+                    client_tty="/dev/pts/5",
+                    focused=True,
+                    socket_path="/tmp/tmux-1000/default",
+                )
+                tracker = session_ctx.SessionTracker(
+                    home_dir=Path(td),
+                    env=_X11_ENV,
+                    tmux_probe_fn=lambda: TmuxServerSnapshot(clients=(bg_client,), panes=(bg_pane,)),
+                )
+                match = tracker.resolve_session(
+                    window_title="user@ubuntu: ~",
+                    window_tty="",
+                    window_pid=2000,
+                    window_process="gnome-terminal-server",
+                    allow_unscoped_fallback=False,
+                )
+                self.assertIsNone(match)
+            finally:
+                plat.close()
+
+    def test_p1_1_x11_terminal_same_xid_tab_title_drift_vs_spinner_vs_empty_title(self) -> None:
+        """[P1-1] Same-XID terminal tab change -> focus_changed; spinner & empty title -> auto-paste."""
+        plat = platform_linux.LinuxPlatform(Config(), env=_X11_ENV)
+        try:
+            self.assertTrue(
+                platform_linux._x11_terminal_title_drifted("[claude:repo-a] ~/a", "[claude:repo-b] ~/b")
+            )
+            self.assertFalse(
+                platform_linux._x11_terminal_title_drifted("⠋ Claude Code", "⠙ Claude Code")
+            )
+            self.assertFalse(platform_linux._x11_terminal_title_drifted("", "anything"))
+            self.assertFalse(platform_linux._x11_terminal_title_drifted("anything", ""))
+
+            # 1) Tab A -> Tab B on same XID: refuses xdotool key, copies persistently as focus_changed.
+            orig_win = ForegroundWindow(
+                hwnd=0x2A00010, process="gnome-terminal-server", title="[claude:repo-a] ~/a"
+            )
+            xdotool_calls: list[list[str]] = []
+            with (
+                mock.patch.object(plat, "_which", side_effect=lambda n: f"/usr/bin/{n}"),
+                mock.patch.object(plat, "_query_x11_active_xid", return_value=0x2A00010),
+                mock.patch.object(plat, "_query_x11_window_title", return_value="[claude:repo-b] ~/b"),
+                mock.patch.object(plat, "_is_x11_modifier_held", return_value=False),
+                mock.patch.object(plat, "_write_persistent_clipboard", return_value=True) as m_persist,
+                mock.patch.object(plat, "beep"),
+                mock.patch(
+                    "agent_voice_input.platform_linux.subprocess.run",
+                    side_effect=lambda cmd, **kw: (xdotool_calls.append(list(cmd)), _cp())[1],
+                ),
+            ):
+                out_drift = plat.deliver_text("hello", seq_id=1, origin_window=orig_win)
+            self.assertFalse(out_drift.pasted)
+            self.assertTrue(out_drift.clipboard)
+            self.assertEqual(out_drift.reason, "focus_changed")
+            self.assertEqual(m_persist.call_count, 1)
+            self.assertEqual(xdotool_calls, [])
+
+            # 2) Same tab with TUI spinner prefix change -> auto-paste succeeds!
+            orig_spin = ForegroundWindow(
+                hwnd=0x2A00010, process="gnome-terminal-server", title="⠋ Claude Code"
+            )
+            with (
+                mock.patch.object(plat, "_which", side_effect=lambda n: f"/usr/bin/{n}"),
+                mock.patch.object(plat, "_query_x11_active_xid", return_value=0x2A00010),
+                mock.patch.object(plat, "_query_x11_window_title", return_value="⠙ Claude Code"),
+                mock.patch.object(plat, "_is_x11_modifier_held", return_value=False),
+                mock.patch.object(plat, "_backup_x11_clipboard", return_value=None),
+                mock.patch.object(plat, "_write_x11_clipboard_bytes", return_value=True),
+                mock.patch(
+                    "agent_voice_input.platform_linux.subprocess.run",
+                    side_effect=lambda cmd, **kw: (xdotool_calls.append(list(cmd)), _cp())[1],
+                ),
+            ):
+                out_spin = plat.deliver_text("hello", seq_id=2, origin_window=orig_spin)
+            self.assertTrue(out_spin.pasted)
+            self.assertTrue(any("ctrl+shift+v" in c for c in xdotool_calls))
+
+            # 3) Plain X11 terminal with empty OSC title -> auto-paste succeeds without false drift!
+            xdotool_calls.clear()
+            orig_empty = ForegroundWindow(hwnd=0x2A00010, process="gnome-terminal-server", title="")
+            with (
+                mock.patch.object(plat, "_which", side_effect=lambda n: f"/usr/bin/{n}"),
+                mock.patch.object(plat, "_query_x11_active_xid", return_value=0x2A00010),
+                mock.patch.object(plat, "_is_x11_modifier_held", return_value=False),
+                mock.patch.object(plat, "_backup_x11_clipboard", return_value=None),
+                mock.patch.object(plat, "_write_x11_clipboard_bytes", return_value=True),
+                mock.patch(
+                    "agent_voice_input.platform_linux.subprocess.run",
+                    side_effect=lambda cmd, **kw: (xdotool_calls.append(list(cmd)), _cp())[1],
+                ),
+            ):
+                out_empty = plat.deliver_text("hello", seq_id=3, origin_window=orig_empty)
+            self.assertTrue(out_empty.pasted)
+        finally:
+            plat.close()
+
+    def test_p1_2_failed_explicit_tmux_binding_never_recaptures_foreground_window(self) -> None:
+        """[P1-2] Failed explicit tmux trigger preserves origin_drifted=True and never calls get_foreground_window."""
+        plat = platform_linux.LinuxPlatform(Config(), env=_X11_ENV)
+        try:
+            drifted = plat.resolve_tmux_trigger(tmux_socket="/nonexistent/tmux.sock", tmux_pane="%99")
+            self.assertTrue(drifted.origin_drifted)
+            with mock.patch.object(
+                plat, "get_foreground_window", side_effect=AssertionError("MUST NOT re-probe foreground")
+            ):
+                resolved = plat.resolve_foreground_window(drifted)
+            self.assertTrue(resolved.origin_drifted)
+            probe = daemon_pipeline._OriginWindowProbe(plat, drifted, seq_id=1)
+            with mock.patch.object(
+                plat, "get_foreground_window", side_effect=AssertionError("MUST NOT re-probe foreground")
+            ):
+                res2 = probe.resolve(0.5)
+            self.assertTrue(res2.origin_drifted)
+        finally:
+            plat.close()
+
+    def test_p1_3_real_control_sock_cancel_aborts_blocking_startup_and_next_round_recovers(self) -> None:
+        """[P1-3] Real control.sock toggle+cancel interrupts blocking first-frame startup <500ms; next toggle works."""
+        from agent_voice_input.platform_common import FfmpegWavRecorder
+
+        with tempfile.TemporaryDirectory(prefix="avi-p13-") as td:
+            rt = Path(td)
+            fake_block = rt / "fake_block.py"
+            fake_block.write_text("import time\ntime.sleep(10.0)\n", encoding="utf-8")
+            os.chmod(fake_block, 0o700)
+
+            cfg = Config()
+            cfg.audio.beep = False
+            cfg.hotkey.debounce_ms = 0
+            plat = platform_linux.LinuxPlatform(cfg, env=_WAYLAND_ENV)
+            started_evt = threading.Event()
+            mode_box = {"blocking": True}
+
+            class _ObservedBlockRec(FfmpegWavRecorder):
+                def start(self, *args, **kwargs):
+                    started_evt.set()
+                    return super().start(*args, **kwargs)
+
+            def _make_rec():
+                if mode_box["blocking"]:
+                    return _ObservedBlockRec(cmd_factory=lambda fmt, dev: [sys.executable, str(fake_block)])
+                return _DummyRecorder()
+
+            d = daemon_mod.VoiceInputDaemon(
+                cfg, platform=plat, runtime_dir=rt, env={**plat.env, "GROQ_API_KEY": "gsk_test"}
+            )
+            d.hud = lambda *a, **kw: None  # type: ignore[method-assign]
+            try:
+                with (
+                    mock.patch.object(plat, "_new_recorder", side_effect=_make_rec),
+                    mock.patch.object(
+                        plat,
+                        "_resolve_effective_audio_source",
+                        return_value=("alsa_input.mic", False, True),
+                    ),
+                ):
+                    srv_th = threading.Thread(target=d.serve_forever, daemon=True)
+                    srv_th.start()
+                    deadline_sock = time.monotonic() + 2.0
+                    while not d.sock_path.exists() and time.monotonic() < deadline_sock:
+                        time.sleep(0.02)
+                    self.assertTrue(d.sock_path.exists(), "control.sock did not appear")
+                    try:
+                        toggle_box: dict = {}
+
+                        def _send_toggle() -> None:
+                            toggle_box["resp"] = control_ipc.send_control_command(
+                                rt, {"cmd": "toggle", "silent_hud": True}, timeout_sec=5.0
+                            )
+
+                        th = threading.Thread(target=_send_toggle, daemon=True)
+                        th.start()
+                        self.assertTrue(started_evt.wait(timeout=2.0), "blocking recorder never started")
+                        time.sleep(0.05)
+
+                        t0 = time.monotonic()
+                        cancel_resp = control_ipc.send_control_command(
+                            rt, {"cmd": "cancel", "silent_hud": True}, timeout_sec=2.0
+                        )
+                        th.join(timeout=1.5)
+                        elapsed = time.monotonic() - t0
+
+                        self.assertFalse(th.is_alive(), "toggle stayed stuck on control.sock!")
+                        self.assertLess(elapsed, 0.5, f"control.sock cancel took {elapsed:.3f}s")
+                        self.assertTrue(cancel_resp.get("ok"), f"unexpected cancel resp: {cancel_resp}")
+                        self.assertEqual(cancel_resp.get("cancelled_recording"), 1)
+                        self.assertFalse(plat.is_recording)
+
+                        # Next round over control.sock must succeed cleanly!
+                        mode_box["blocking"] = False
+                        next_resp = control_ipc.send_control_command(
+                            rt, {"cmd": "toggle", "silent_hud": True}, timeout_sec=2.0
+                        )
+                        self.assertTrue(next_resp.get("ok"), f"next toggle failed: {next_resp}")
+                        self.assertEqual(next_resp.get("state"), "recording")
+                        self.assertTrue(plat.is_recording)
+                        # Cleanly cancel second round before teardown.
+                        c2 = control_ipc.send_control_command(
+                            rt, {"cmd": "cancel", "silent_hud": True}, timeout_sec=2.0
+                        )
+                        self.assertTrue(c2.get("ok"))
+                    finally:
+                        d._stop_evt.set()
+                        srv_th.join(timeout=2.0)
+            finally:
+                plat.close()
+
+    def test_p1_4_clipboard_write_times_out_when_child_ignores_large_stdin(self) -> None:
+        """[P1-4] Large payload (> pipe buffer) to a child that never reads stdin must time out cleanly."""
+        with tempfile.TemporaryDirectory() as td:
+            sleeper = Path(td) / "ignore_stdin.py"
+            sleeper.write_text("import time\ntime.sleep(10.0)\n", encoding="utf-8")
+            big_payload = b"X" * (512 * 1024)
+            t0 = time.monotonic()
+            ok = platform_linux._write_clipboard_fork_safe(
+                [sys.executable, str(sleeper)],
+                big_payload,
+                env=os.environ,
+                timeout_sec=0.2,
+            )
+            elapsed = time.monotonic() - t0
+            self.assertFalse(ok)
+            self.assertLess(elapsed, 1.0, f"clipboard write blocked for {elapsed:.3f}s")
+
+    def test_p1_6_x11_commit_gate_precedes_clipboard_write(self) -> None:
+        """[P1-6] Winning cancel writes 0 times; winning commit never reports cancelled."""
+        plat = platform_linux.LinuxPlatform(Config(), env=_X11_ENV)
+        orig_win = ForegroundWindow(hwnd=0x2A00020, process="gedit", title="notes.txt")
+        try:
+            # Case 1: before_commit returns False (cancel won) -> clipboard write NEVER called.
+            with (
+                mock.patch.object(plat, "_which", side_effect=lambda n: f"/usr/bin/{n}"),
+                mock.patch.object(plat, "_query_x11_active_xid", return_value=0x2A00020),
+                mock.patch.object(plat, "_is_x11_modifier_held", return_value=False),
+                mock.patch.object(plat, "_backup_x11_clipboard", return_value=None),
+                mock.patch.object(plat, "_write_x11_clipboard_bytes", return_value=True) as m_write,
+            ):
+                out_c = plat.deliver_text(
+                    "secret voice",
+                    seq_id=10,
+                    origin_window=orig_win,
+                    before_commit=lambda: False,
+                )
+            self.assertEqual(out_c.reason, "cancelled")
+            self.assertFalse(out_c.pasted)
+            self.assertFalse(out_c.clipboard)
+            self.assertEqual(m_write.call_count, 0)
+
+            # Case 2: before_commit returns True -> even if cancel arrives right after, never returns cancelled.
+            cancel_flag = {"c": False}
+
+            def _commit_then_late_cancel() -> bool:
+                cancel_flag["c"] = True
+                return True
+
+            with (
+                mock.patch.object(plat, "_which", side_effect=lambda n: f"/usr/bin/{n}"),
+                mock.patch.object(plat, "_query_x11_active_xid", side_effect=[0x2A00020, 0x9999999]),
+                mock.patch.object(plat, "_is_x11_modifier_held", return_value=False),
+                mock.patch.object(plat, "_backup_x11_clipboard", return_value=None),
+                mock.patch.object(plat, "_write_x11_clipboard_bytes", return_value=True) as m_write2,
+                mock.patch.object(plat, "beep"),
+            ):
+                out_ok = plat.deliver_text(
+                    "committed voice",
+                    seq_id=11,
+                    origin_window=orig_win,
+                    is_cancelled=lambda: cancel_flag["c"],
+                    before_commit=_commit_then_late_cancel,
+                )
+            self.assertGreaterEqual(m_write2.call_count, 1)
+            self.assertNotEqual(out_ok.reason, "cancelled")
+            self.assertTrue(out_ok.clipboard)
+        finally:
+            plat.close()
+
+    def test_p1_7_is_local_x11_socket_reachable_live_vs_stale_vs_missing(self) -> None:
+        """[P1-7] Real AF_UNIX socket reachability distinguishes listening server from stale socket file."""
+        with tempfile.TemporaryDirectory(prefix="avi-p17-") as td:
+            live_sock = Path(td) / "X77"
+            srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            try:
+                srv.bind(str(live_sock))
+                srv.listen(1)
+                self.assertTrue(platform_linux._is_local_x11_socket_reachable(str(live_sock)))
+            finally:
+                srv.close()
+            # Socket file still exists on disk but server is closed -> stale -> False!
+            self.assertTrue(live_sock.exists())
+            self.assertFalse(platform_linux._is_local_x11_socket_reachable(str(live_sock)))
+            # Regular file -> False; missing path -> False.
+            reg = Path(td) / "plain"
+            reg.write_text("x", encoding="utf-8")
+            self.assertFalse(platform_linux._is_local_x11_socket_reachable(str(reg)))
+            self.assertFalse(platform_linux._is_local_x11_socket_reachable(str(Path(td) / "missing")))
+            self.assertFalse(platform_linux._is_local_x11_socket_reachable(""))
+
+    def test_p2_1_early_unexpected_exit_during_start_fires_lost_callback(self) -> None:
+        """[P2-1] EOF/exit callback firing before rec.start() returns must still notify daemon."""
+        lost_evt = threading.Event()
+        lost_ids: list[int | None] = []
+
+        def _on_lost(seq_id=None):
+            lost_ids.append(seq_id)
+            lost_evt.set()
+
+        plat = platform_linux.LinuxPlatform(Config(), env=_WAYLAND_ENV)
+        plat.set_recorder_lost_callback(_on_lost)
+        rec = _DummyRecorder(start_hook=lambda _r, kw: kw["on_unexpected_exit"]())
+        try:
+            with (
+                tempfile.TemporaryDirectory() as td,
+                mock.patch.object(plat, "_which", side_effect=lambda n: f"/usr/bin/{n}"),
+                mock.patch.object(plat, "_new_recorder", return_value=rec),
+                mock.patch.object(
+                    plat, "_resolve_effective_audio_source", return_value=("alsa_input.mic", False, True)
+                ),
+            ):
+                plat.start_recording(Path(td), seq_id=77)
+                self.assertFalse(plat.is_recording)
+                self.assertTrue(plat._last_stop_recorder_lost)
+                self.assertTrue(lost_evt.wait(timeout=1.0), "early unexpected exit callback never fired")
+                self.assertEqual(lost_ids, [77])
+        finally:
+            plat.close()
+
+    def test_p2_2_hud_close_closes_in_flight_notify_id(self) -> None:
+        """[P2-2] Notification whose gdbus Notify finishes during close() must still receive CloseNotification."""
+        notify_entered = threading.Event()
+        release_notify = threading.Event()
+        closed_ids: list[int] = []
+
+        plat = platform_linux.LinuxPlatform(Config(), env=_WAYLAND_ENV)
+
+        def fake_notify(*, replaces_id, summary, expire_ms, body="", timeout_sec=0.5):
+            notify_entered.set()
+            release_notify.wait(timeout=2.0)
+            return True, 321
+
+        def fake_close(nid, *, timeout_sec):
+            closed_ids.append(nid)
+            return True
+
+        with (
+            mock.patch.object(plat, "_which", side_effect=lambda n: f"/usr/bin/{n}"),
+            mock.patch.object(plat, "_run_gdbus_notify", side_effect=fake_notify),
+            mock.patch.object(plat, "_run_gdbus_close", side_effect=fake_close),
+        ):
+            plat.hud("recording")
+            self.assertTrue(notify_entered.wait(timeout=1.0))
+
+            def _release_soon() -> None:
+                time.sleep(0.05)
+                release_notify.set()
+
+            th = threading.Thread(target=_release_soon, daemon=True)
+            th.start()
+            plat.close()
+            th.join(timeout=1.0)
+        self.assertIn(321, closed_ids)
+
+    def test_p2_3_unknown_x11_modifier_state_downgrades_to_persistent_clipboard(self) -> None:
+        """[P2-3] _is_x11_modifier_held() returning None conservatively downgrades to persistent clipboard."""
+        plat = platform_linux.LinuxPlatform(Config(), env=_X11_ENV)
+        orig_win = ForegroundWindow(hwnd=0x2A00030, process="gedit", title="doc.txt")
+        try:
+            with (
+                mock.patch.object(plat, "_which", side_effect=lambda n: f"/usr/bin/{n}"),
+                mock.patch.object(plat, "_query_x11_active_xid", return_value=0x2A00030),
+                mock.patch.object(plat, "_is_x11_modifier_held", return_value=None),
+                mock.patch.object(plat, "_write_persistent_clipboard", return_value=True) as m_persist,
+                mock.patch.object(plat, "beep"),
+                mock.patch(
+                    "agent_voice_input.platform_linux.subprocess.run",
+                    side_effect=AssertionError("MUST NOT invoke xdotool when modifier state is unknown"),
+                ),
+            ):
+                out = plat.deliver_text("hello", seq_id=20, origin_window=orig_win)
+            self.assertFalse(out.pasted)
+            self.assertTrue(out.clipboard)
+            self.assertEqual(out.reason, "hotkey_held")
+            self.assertEqual(m_persist.call_count, 1)
+        finally:
+            plat.close()
+
+    def test_p2_4_read_x11_clipboard_aborts_streaming_oversized_payload_early(self) -> None:
+        """[P2-4] Streaming xclip stdout exceeding max_bytes terminates early without buffering full output."""
+        with tempfile.TemporaryDirectory() as td:
+            fake_xclip = Path(td) / "xclip"
+            fake_xclip.write_text(
+                f"#!{sys.executable}\n"
+                "import sys\n"
+                "chunk = b'A' * 65536\n"
+                "for _ in range(64):\n"
+                "    try:\n"
+                "        sys.stdout.buffer.write(chunk)\n"
+                "        sys.stdout.buffer.flush()\n"
+                "    except BrokenPipeError:\n"
+                "        break\n",
+                encoding="utf-8",
+            )
+            fake_xclip.chmod(0o755)
+            data = platform_linux._read_x11_clipboard_bytes(
+                str(fake_xclip),
+                target="image/png",
+                env=os.environ,
+                timeout_sec=1.0,
+                max_bytes=4096,
+            )
+            self.assertIsNone(data)
+
+    def test_p2_5_audio_probe_failure_and_empty_sources_use_short_error_cooldown(self) -> None:
+        """[P2-5] Failed or monitor-only pulse probe recovers synchronously after short error TTL (2s)."""
+        plat = platform_linux.LinuxPlatform(Config(), env=_WAYLAND_ENV)
+        try:
+            # Seed a failed probe cache entry aged 3.0s (> 2.0s error TTL, << 30.0s healthy TTL).
+            now = time.monotonic()
+            plat._source_cache_ts = now - 3.0
+            plat._source_cache_pactl_ok = False
+            plat._source_cache_default = ""
+            plat._source_cache_sources = ()
+            plat._source_cache_error = "daemon_starting"
+
+            healthy_tuple = (
+                True,
+                "alsa_input.usb_mic",
+                (platform_linux.PulseSourceInfo(name="alsa_input.usb_mic", is_monitor=False),),
+                "",
+            )
+            with mock.patch.object(plat, "_probe_pulse_sources_sync", return_value=healthy_tuple) as m_sync:
+                res = plat._get_cached_or_probe_sources()
+            self.assertEqual(m_sync.call_count, 1)
+            self.assertTrue(res[0])
+            self.assertEqual(res[1], "alsa_input.usb_mic")
+
+            # Seed a healthy probe cache aged 5.0s (< 30.0s healthy TTL) -> returns cache without re-probing.
+            plat._source_cache_ts = time.monotonic() - 5.0
+            plat._source_cache_pactl_ok = True
+            plat._source_cache_default = "alsa_input.usb_mic"
+            plat._source_cache_sources = healthy_tuple[2]
+            plat._source_cache_error = ""
+            with mock.patch.object(plat, "_probe_pulse_sources_sync") as m_sync2:
+                res2 = plat._get_cached_or_probe_sources()
+            self.assertEqual(m_sync2.call_count, 0)
+            self.assertEqual(res2[1], "alsa_input.usb_mic")
+        finally:
+            plat.close()
 
 
 if __name__ == "__main__":

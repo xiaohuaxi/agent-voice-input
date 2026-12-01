@@ -8,6 +8,7 @@ import math
 import os
 from pathlib import Path
 import re
+import sys
 import threading
 import time
 from typing import Any, Callable, Mapping, Sequence
@@ -696,13 +697,20 @@ def _is_wayland_unverified_window(
     *,
     platform: Any,
     window_title_override: str | None,
+    env: Mapping[str, str] | None = None,
 ) -> bool:
     """Return True on native Linux Wayland when no foreground window or explicit tmux evidence exists."""
     sess = getattr(platform, "session", None)
-    if getattr(sess, "kind", "") != "wayland":
+    is_wayland = getattr(sess, "kind", "") == "wayland"
+    if not is_wayland and platform is None and env is not None:
+        if sys.platform == "linux" and not _effective_is_wsl(env=env):
+            from .linux_env import detect_linux_session
+
+            is_wayland = detect_linux_session(env).kind == "wayland"
+    if not is_wayland:
         return False
     has_evidence = (
-        window_title_override is not None
+        bool((window_title_override or "").strip())
         or bool(
             win.tmux_pane
             or win.process
@@ -724,18 +732,30 @@ def _resolve_pipeline_window_routing(
     window_title_override: str | None,
     audio_source: str,
     explicit_mode: str,
+    env: Mapping[str, str] | None = None,
 ) -> tuple[bool, str]:
     """Return ``(should_sync_session, refiner_mode)`` for ``run_pipeline_once``."""
     # Wayland fail-closed guard: never probe background tmux/sessions/workspace hotwords when
     # running on native Linux Wayland without foreground identity or explicit tmux evidence
-    # (including explicit mode="agent" and retry invocations).
+    # (including explicit mode="agent", once --file --dry-run, and retry --dry-run invocations).
     if _is_wayland_unverified_window(
-        win, platform=platform, window_title_override=window_title_override
+        win, platform=platform, window_title_override=window_title_override, env=env
     ):
         return False, "general"
     m = (explicit_mode or "auto").strip().lower()
     if m == "general":
         return False, "general"
+    # Shared-process X11 terminal (e.g. gnome-terminal-server with multiple tabs) or truncated
+    # /proc scan could not uniquely converge TTY: never fall back to background tmux scanning
+    # unless an explicit session-hook title fingerprint, tmux pane, or --title override exists.
+    if (
+        win.tty_ambiguous
+        and window_title_override is None
+        and not win.tmux_pane
+        and not win.tty
+        and parse_window_title_hint(win.title) is None
+    ):
+        return False, ("agent" if m == "agent" else "general")
     if m == "agent":
         return True, "agent"
     if window_title_override is not None or bool(
@@ -1219,6 +1239,7 @@ def _resolve_stage1_context(
         window_title_override=window_title_override,
         audio_source=audio_source,
         explicit_mode=explicit_mode,
+        env=env,
     )
     st.should_sync = should_sync
     st.eff_mode = eff_mode
@@ -1227,19 +1248,22 @@ def _resolve_stage1_context(
     origin_drifted = bool(win.origin_drifted and window_title_override is None)
     if should_sync and not origin_drifted:
         if window_title_override is None:
-            st.snap = tracker.sync_session(
-                window_title=win.title,
-                window_tty=win.tty,
-                window_cwd=win.cwd,
-                window_pid=win.pid,
-                window_process=win.process,
-                bundle_id=win.bundle_id,
-                document=win.document,
-                tmux_socket=win.tmux_socket,
-                tmux_pane=win.tmux_pane,
-                cancel_token=cancel_check,
-                cold_start_fallback=cfg.refiner.cold_start_fallback,
-            )
+            sync_kwargs: dict[str, Any] = {
+                "window_title": win.title,
+                "window_tty": win.tty,
+                "window_cwd": win.cwd,
+                "window_pid": win.pid,
+                "window_process": win.process,
+                "bundle_id": win.bundle_id,
+                "document": win.document,
+                "tmux_socket": win.tmux_socket,
+                "tmux_pane": win.tmux_pane,
+                "cancel_token": cancel_check,
+                "cold_start_fallback": cfg.refiner.cold_start_fallback,
+            }
+            if win.tty_ambiguous:
+                sync_kwargs["allow_unscoped_fallback"] = False
+            st.snap = tracker.sync_session(**sync_kwargs)
         else:
             st.snap = tracker.sync_session(
                 window_title=window_title_override,
@@ -2202,7 +2226,7 @@ class _OriginWindowProbe:
         else:
             win_now = (
                 tw
-                if (tw and (tw.title or tw.process or tw.hwnd))
+                if (tw and (tw.origin_drifted or tw.title or tw.process or tw.hwnd))
                 else self._platform.get_foreground_window()
             )
         if tw is not None and not win_now.origin_drifted:

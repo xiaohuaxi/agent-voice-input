@@ -978,7 +978,34 @@ def _start_dbus_with_mock_notifications(
             break
 
     if not bus_addr:
-        err = (proc.stderr.read() if proc.stderr else "")
+        if proc.poll() is None:
+            try:
+                os.killpg(proc.pid, signal.SIGTERM)
+            except OSError:
+                try:
+                    proc.terminate()
+                except OSError:
+                    pass
+        err = ""
+        try:
+            _, err_out = proc.communicate(timeout=1.0)
+            err = err_out or ""
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+            try:
+                _, err_out = proc.communicate(timeout=1.0)
+                err = err_out or ""
+            except (OSError, subprocess.SubprocessError):
+                err = ""
+        except (OSError, subprocess.SubprocessError):
+            err = ""
+        _terminate_proc(proc, kill_pg=True)
         raise AssertionError(f"dbus-run-session mock server failed to start; stdout={buf!r} stderr={err!r}")
     return bus_addr, log_path
 
@@ -1853,11 +1880,12 @@ class TestLinuxDesktopE2E(unittest.TestCase):
         gsettings_bin = shutil.which("gsettings", path=base_env["PATH"])
         assert gsettings_bin, "gsettings binary not found in PATH"
 
+        real_x11_display = _start_xvfb(base_env, self.addCleanup)
         gnome_env = dict(base_env)
         gnome_env["DBUS_SESSION_BUS_ADDRESS"] = bus_addr
         gnome_env["XDG_CURRENT_DESKTOP"] = "ubuntu:GNOME"
         gnome_env["XDG_SESSION_TYPE"] = "x11"
-        gnome_env["DISPLAY"] = ":99"
+        gnome_env["DISPLAY"] = real_x11_display
 
         # 1. Pre-seed user's custom0 slot in isolated dconf via gsettings.
         custom0 = "/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/custom0/"
@@ -2061,6 +2089,31 @@ class TestLinuxDesktopE2E(unittest.TestCase):
         self.assertIsNone(daemon_proc.poll(), "SSH restart MUST NOT kill running local daemon!")
         st_alive = send_control_command(rt_dir, {"cmd": "status"}, timeout_sec=2.0)
         self.assertTrue(st_alive.get("ok"), f"local daemon unresponsive after SSH restart refusal: {st_alive}")
+
+        # 6b. Dead local X11 DISPLAY (e.g. stale :199) -> `restart` MUST exit 1 and keep healthy daemon alive!
+        dead_dpy = ":199"
+        if Path("/tmp/.X11-unix/X199").exists():
+            dead_dpy = ":247"
+        stale_x11_env = dict(gnome_env)
+        stale_x11_env["DISPLAY"] = dead_dpy
+        p_stale = subprocess.run(
+            [sys.executable, str(BIN_CLI), "restart"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            env=stale_x11_env,
+            timeout=10.0,
+            check=False,
+        )
+        self.assertEqual(
+            p_stale.returncode,
+            1,
+            f"expected stale X11 DISPLAY restart exit 1, got {p_stale.returncode}: {p_stale.stderr!r}",
+        )
+        self.assertIn("x11_socket_missing", (p_stale.stderr or "").lower())
+        self.assertIsNone(daemon_proc.poll(), "stale DISPLAY restart MUST NOT kill running local daemon!")
+        st_alive2 = send_control_command(rt_dir, {"cmd": "status"}, timeout_sec=2.0)
+        self.assertTrue(st_alive2.get("ok"), f"local daemon unresponsive after stale DISPLAY refusal: {st_alive2}")
 
         # 7. SSH `doctor --json` marks desktop checks SKIP without failing host checks.
         p_doc = subprocess.run(
