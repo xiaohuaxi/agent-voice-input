@@ -8,6 +8,7 @@ import re
 import shutil
 import stat
 import subprocess
+import time
 from typing import Mapping, Sequence
 
 _TMUX_PANE_ID_RE = re.compile(r"^%\d+$")
@@ -24,6 +25,8 @@ _TMUX_PANE_FMT = (
     "\x1f#{socket_path}\x1f#{pane_current_path}\x1f#{pane_title}"
 )
 _MAX_TMUX_SOCKET_TARGETS = 8
+TMUX_PROBE_SOCKET_TIMEOUT_SEC = 1.0
+TMUX_PROBE_TOTAL_TIMEOUT_SEC = 1.2
 
 
 @dataclass(frozen=True)
@@ -303,7 +306,8 @@ def probe_tmux_snapshot(
     tmux_socket: str | Path | None = None,
     tmux_socket_name: str | None = None,
     extra_sockets: Sequence[str | Path] = (),
-    timeout_sec: float = 1.0,
+    timeout_sec: float = TMUX_PROBE_SOCKET_TIMEOUT_SEC,
+    total_timeout_sec: float | None = TMUX_PROBE_TOTAL_TIMEOUT_SEC,
 ) -> TmuxServerSnapshot:
     """Safely query attached ``tmux`` clients and panes with bounded timeout and ``stdin=DEVNULL``."""
     eff_env = os.environ if env is None else env
@@ -372,7 +376,20 @@ def probe_tmux_snapshot(
         "-F",
         _TMUX_PANE_FMT,
     ]
+    per_sock_to = max(0.05, float(timeout_sec))
+    deadline = (
+        time.monotonic() + max(0.05, float(total_timeout_sec))
+        if total_timeout_sec is not None
+        else None
+    )
     for flag_args, hint_sock in targets:
+        if deadline is not None:
+            rem = deadline - time.monotonic()
+            if rem < 0.05:
+                break
+            eff_to = min(per_sock_to, rem)
+        else:
+            eff_to = per_sock_to
         try:
             proc = subprocess.run(
                 [tmux_bin, *flag_args, *probe_tail],
@@ -380,7 +397,7 @@ def probe_tmux_snapshot(
                 stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL,
                 env=child_env,
-                timeout=timeout_sec,
+                timeout=eff_to,
                 check=False,
             )
         except (OSError, subprocess.SubprocessError):

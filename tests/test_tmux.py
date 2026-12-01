@@ -2867,6 +2867,71 @@ class DarwinTmuxGhosttyUnitTests(unittest.TestCase):
                     assert m_agy_g is not None
                     self.assertEqual((m_agy_g.cli, m_agy_g.session_id), ("agy", sid_agy))
 
+    def test_probe_tmux_snapshot_multi_socket_shares_total_budget(self) -> None:
+        import socket as sock_mod
+        from agent_voice_input import _tmux as tmux_mod
+
+        short_dir = Path(tempfile.mkdtemp(prefix="avi_ts_", dir="/tmp"))
+        sockets: list[sock_mod.socket] = []
+        sock_paths: list[Path] = []
+        try:
+            for idx in range(3):
+                s = sock_mod.socket(sock_mod.AF_UNIX, sock_mod.SOCK_STREAM)
+                p = short_dir / f"s{idx}.sock"
+                s.bind(str(p))
+                sockets.append(s)
+                sock_paths.append(p)
+
+            clock = {"t": 0.0}
+            seen_timeouts: list[float] = []
+
+            def _fake_tmux_run(cmd: list[str], **kw: Any) -> subprocess.CompletedProcess[bytes]:
+                to = float(kw["timeout"])
+                seen_timeouts.append(to)
+                if len(seen_timeouts) == 1:
+                    # First slow socket consumes 0.85s and times out
+                    clock["t"] += 0.85
+                    raise subprocess.TimeoutExpired(cmd=cmd, timeout=to)
+                if len(seen_timeouts) == 2:
+                    # Second slow socket gets only remaining budget (~0.35s) and succeeds just before expiry
+                    clock["t"] += 0.34
+                    out = (
+                        f"CLIENT\x1f$1\x1f@1\x1f%2\x1f100\x1f/dev/ttys002\x1f222\x1fattached,focused\x1f{sock_paths[1]}\n"
+                        f"PANE\x1f$1\x1f@1\x1f1\x1f%2\x1f1\x1f333\x1f/dev/ttys009\x1f{sock_paths[1]}\x1f/tmp/repo\x1fcodex\n"
+                    ).encode("utf-8")
+                    return subprocess.CompletedProcess(cmd, 0, out, b"")
+                raise AssertionError("third socket must be skipped once shared total budget is exhausted")
+
+            with (
+                mock.patch("agent_voice_input._tmux.resolve_tmux_bin", return_value="/usr/bin/tmux"),
+                mock.patch.object(tmux_mod.time, "monotonic", side_effect=lambda: clock["t"]),
+                mock.patch("subprocess.run", side_effect=_fake_tmux_run),
+            ):
+                snap = probe_tmux_snapshot(
+                    env={"TMUX_TMPDIR": str(short_dir / "none")},
+                    extra_sockets=sock_paths,
+                    timeout_sec=tmux_mod.TMUX_PROBE_SOCKET_TIMEOUT_SEC,
+                    total_timeout_sec=tmux_mod.TMUX_PROBE_TOTAL_TIMEOUT_SEC,
+                )
+
+            self.assertEqual(len(seen_timeouts), 2)
+            self.assertAlmostEqual(seen_timeouts[0], tmux_mod.TMUX_PROBE_SOCKET_TIMEOUT_SEC, places=3)
+            self.assertAlmostEqual(
+                seen_timeouts[1],
+                tmux_mod.TMUX_PROBE_TOTAL_TIMEOUT_SEC - 0.85,
+                places=3,
+            )
+            self.assertEqual(len(snap.clients), 1)
+            self.assertEqual(len(snap.panes), 1)
+            self.assertEqual(snap.panes[0].pane_id, "%2")
+        finally:
+            for s in sockets:
+                try:
+                    s.close()
+                except OSError:
+                    pass
+            shutil.rmtree(short_dir, ignore_errors=True)
+
 
 if __name__ == "__main__":
     unittest.main()

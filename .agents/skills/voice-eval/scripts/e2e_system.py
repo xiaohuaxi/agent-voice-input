@@ -19,6 +19,7 @@ from collections import deque
 import contextlib
 import dataclasses
 import hashlib
+import inspect
 import json
 import os
 from pathlib import Path
@@ -57,6 +58,7 @@ from agent_voice_input.audio_proc import (  # noqa: E402
     pack_pcm16_mono_wav,
     process_wav,
 )
+from agent_voice_input.cli import DOCTOR_PING_TIMEOUT_SEC  # noqa: E402
 from agent_voice_input.config import (  # noqa: E402
     Config,
     ensure_secure_dir,
@@ -76,7 +78,78 @@ from agent_voice_input.daemon import (  # noqa: E402
 from agent_voice_input.hotwords import resolve_personal_hotwords_path  # noqa: E402
 from agent_voice_input.platform_wsl import ForegroundWindow, PasteOutcome  # noqa: E402
 from agent_voice_input.refiner import create_refiner  # noqa: E402
+from agent_voice_input.remote_ssh import SSH_DOCTOR_PING_TIMEOUT_SEC  # noqa: E402
 from agent_voice_input.session_ctx import SessionTracker, write_session_registry_entry  # noqa: E402
+
+
+def _compute_c1_doctor_timeouts(cfg: Config) -> tuple[float, float]:
+    """Compute outer timeouts for offline ``doctor`` and ``doctor --ping`` from active probes."""
+    if sys.platform == "darwin":
+        base_offline = max(25.0, float(platform_macos.MAC_SHIM_SELF_CHECK_TIMEOUT_SEC) + 15.0)
+    elif platform_wsl.is_wsl():
+        wsl_sc = float(
+            inspect.signature(platform_wsl.run_win_shim_self_check).parameters["timeout"].default
+        )
+        base_offline = max(25.0, wsl_sc + 15.0)
+    else:
+        base_offline = 25.0
+    asr_probes = 1
+    ref_probes = 1 if (cfg.refiner.provider or "").strip().lower() != "off" else 0
+    remote_hosts = len(cfg.remote.hosts)
+    ping_timeout = (
+        base_offline
+        + (asr_probes + ref_probes) * float(DOCTOR_PING_TIMEOUT_SEC)
+        + remote_hosts * float(SSH_DOCTOR_PING_TIMEOUT_SEC)
+        + 5.0
+    )
+    return base_offline, ping_timeout
+
+
+def _coerce_timeout_stream(val: bytes | str | None) -> str:
+    if val is None:
+        return ""
+    if isinstance(val, bytes):
+        return val.decode("utf-8", errors="replace")
+    return str(val)
+
+
+def _check_c8b_refiner_fallback(
+    refiner_fallback: str, *, expects_stage2: bool, single_hop: bool
+) -> str | None:
+    """Validate C8b ``refiner_fallback`` across two-stage, single-hop passthrough, and pure-ASR modes."""
+    fb = str(refiner_fallback or "").strip()
+    if expects_stage2:
+        return f"8b_refiner_fallback({fb!r})" if fb else None
+    if single_hop:
+        return (
+            f"8b_refiner_fallback({fb!r}!='single_hop_passthrough')"
+            if fb != "single_hop_passthrough"
+            else None
+        )
+    return f"8b_refiner_fallback({fb!r})" if fb else None
+
+
+def _run_c1_doctor_cmd(
+    argv: list[str], *, env: Mapping[str, str], timeout: float
+) -> tuple[int | None, str, str, bool]:
+    try:
+        proc = subprocess.run(
+            argv,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            env=dict(env),
+            timeout=timeout,
+            check=False,
+        )
+        return proc.returncode, (proc.stdout or ""), (proc.stderr or ""), False
+    except subprocess.TimeoutExpired as exc:
+        return (
+            None,
+            _coerce_timeout_stream(exc.stdout),
+            _coerce_timeout_stream(exc.stderr),
+            True,
+        )
 
 
 DEFAULT_UTTERANCE_SPECS: tuple[dict[str, Any], ...] = (
@@ -836,39 +909,39 @@ def main(argv: list[str] | None = None) -> int:
 
         # Subcheck 1: CLI `doctor` (offline) + `doctor --ping` (live endpoint connectivity & auth)
         t_doc0 = time.monotonic()
-        doc_proc = subprocess.run(
+        doc_offline_timeout, doc_ping_timeout = _compute_c1_doctor_timeouts(cfg)
+        doc_rc, doc_stdout, doc_stderr, doc_timed_out = _run_c1_doctor_cmd(
             [sys.executable, str(_REPO_ROOT / "bin" / "agent-voice-input"), "doctor"],
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
             env=e2e_env,
-            timeout=25.0,
-            check=False,
+            timeout=doc_offline_timeout,
         )
-        ping_proc = subprocess.run(
+        ping_rc, ping_stdout, ping_stderr, ping_timed_out = _run_c1_doctor_cmd(
             [sys.executable, str(_REPO_ROOT / "bin" / "agent-voice-input"), "doctor", "--ping"],
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
             env=e2e_env,
-            timeout=30.0,
-            check=False,
+            timeout=doc_ping_timeout,
         )
         doc_ms = max(0, int(round((time.monotonic() - t_doc0) * 1000)))
-        ping_out = (ping_proc.stdout or "") + "\n" + (ping_proc.stderr or "")
-        doc_combined = (doc_proc.stdout or "") + "\n" + (doc_proc.stderr or "") + "\n" + ping_out
+        ping_out = ping_stdout + "\n" + ping_stderr
+        doc_combined = doc_stdout + "\n" + doc_stderr + "\n" + ping_out
         doc_leaked = any(sec in doc_combined for sec in all_secrets)
-        ping_lines = [ln.strip() for ln in (ping_proc.stdout or "").splitlines() if ln.strip().startswith("[ping]")]
+        ping_lines = [ln.strip() for ln in ping_stdout.splitlines() if ln.strip().startswith("[ping]")]
         ping_verified = (
-            ping_proc.returncode == 0
+            (not ping_timed_out)
+            and ping_rc == 0
             and len(ping_lines) >= 1
             and all("FAIL" not in ln for ln in ping_lines)
         )
-        doc_ok = (doc_proc.returncode == 0) and ping_verified and (not doc_leaked)
+        doc_ok = (not doc_timed_out) and (doc_rc == 0) and ping_verified and (not doc_leaked)
         host_note = (
             f"host_daemon=ONLINE(shim_ok={host_daemon_info['shim_ok']})"
             if host_daemon_info["online"]
             else "host_daemon=OFFLINE(untouched)"
+        )
+        offline_summary = (
+            f"TIMEOUT({doc_offline_timeout:.1f}s)" if doc_timed_out else str(doc_rc)
+        )
+        ping_summary = (
+            f"TIMEOUT({doc_ping_timeout:.1f}s)" if ping_timed_out else str(ping_rc)
         )
         checks.append(
             {
@@ -876,8 +949,8 @@ def main(argv: list[str] | None = None) -> int:
                 "ok": doc_ok,
                 "elapsed_ms": doc_ms,
                 "detail": (
-                    f"offline_rc={doc_proc.returncode}, ping_rc={ping_proc.returncode}"
-                    f"(probes={len(ping_lines)},ok={ping_verified}), "
+                    f"offline_rc={offline_summary}, ping_rc={ping_summary}"
+                    f"(probes={len(ping_lines)},ok={ping_verified},budget={doc_ping_timeout:.1f}s), "
                     f"zero_secret_leak={not doc_leaked}, {host_note}"
                 ),
             }
@@ -1840,8 +1913,11 @@ def main(argv: list[str] | None = None) -> int:
                 cs_ctx_chars = int(rec_cs.get("ctx_chars") or 0)
                 cs_ctx_fallback = str(rec_cs.get("ctx_fallback") or "")
                 cs_ref_fb = str(rec_cs.get("refiner_fallback") or "")
-                if cs_ref_fb:
-                    c8_issues.append(f"8b_refiner_fallback({cs_ref_fb!r})")
+                fb_issue = _check_c8b_refiner_fallback(
+                    cs_ref_fb, expects_stage2=expects_stage2, single_hop=asr_proxy.single_hop
+                )
+                if fb_issue:
+                    c8_issues.append(fb_issue)
 
                 if expects_stage2:
                     with cs_capture_lock:

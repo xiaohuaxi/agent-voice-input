@@ -53,7 +53,21 @@ COLD_START_REMOTE_MAX_SCAN_SEC = 3.0
 REMOTE_TMUX_TIMEOUT_SEC = 1.5
 REMOTE_GIT_STATUS_TIMEOUT_SEC = 2.0
 REMOTE_GIT_REPO_TIMEOUT_SEC = 1.5
+REMOTE_PROBE_TOTAL_BUDGET_SEC = 11.0
 READONLY_SQLITE_TIMEOUT_SEC = 0.3
+_SQLITE_PROGRESS_STEP = 1000
+
+
+def _remaining_stage_timeout(
+    cap: float, deadline: float | None, *, min_sec: float = 0.05
+) -> float | None:
+    """Return ``min(cap, remaining)`` against an optional monotonic deadline, or ``None`` if exhausted."""
+    if deadline is None:
+        return cap
+    rem = deadline - time.monotonic()
+    if rem < min_sec:
+        return None
+    return min(cap, rem)
 
 _RESERVED_BOUNDARY_TAGS: tuple[str, ...] = (
     "vocabulary_hints",
@@ -1976,7 +1990,9 @@ def _resolve_remote_tool_bin(name: str, env: Mapping[str, str] | None = None) ->
     return name
 
 
-def _probe_remote_tmux_active_pane(env: Mapping[str, str]) -> dict[str, Any] | None:
+def _probe_remote_tmux_active_pane(
+    env: Mapping[str, str], *, deadline: float | None = None
+) -> dict[str, Any] | None:
     if env.get("AVI_DISABLE_TMUX_PROBE") == "1":
         return None
     if env.get("AVI_REMOTE_PROC_ROOT") and not env.get("AVI_REMOTE_TMUX_SOCK"):
@@ -1986,6 +2002,9 @@ def _probe_remote_tmux_active_pane(env: Mapping[str, str]) -> dict[str, Any] | N
     tmux_cmd = [tmux_bin, "-S", sock_arg] if sock_arg else [tmux_bin]
     sep = "\x1f"
     try:
+        t_clients = _remaining_stage_timeout(REMOTE_TMUX_TIMEOUT_SEC, deadline)
+        if t_clients is None:
+            return None
         rc_c = subprocess.run(
             [
                 *tmux_cmd,
@@ -1996,7 +2015,7 @@ def _probe_remote_tmux_active_pane(env: Mapping[str, str]) -> dict[str, Any] | N
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
-            timeout=REMOTE_TMUX_TIMEOUT_SEC,
+            timeout=t_clients,
             check=False,
         )
         if rc_c.returncode != 0 or not rc_c.stdout.strip():
@@ -2019,6 +2038,9 @@ def _probe_remote_tmux_active_pane(env: Mapping[str, str]) -> dict[str, Any] | N
         clients.sort(reverse=True)
         _act, _foc, c_sid, c_wid, c_pid_tok = clients[0]
 
+        t_panes = _remaining_stage_timeout(REMOTE_TMUX_TIMEOUT_SEC, deadline)
+        if t_panes is None:
+            return None
         rc_p = subprocess.run(
             [
                 *tmux_cmd,
@@ -2030,7 +2052,7 @@ def _probe_remote_tmux_active_pane(env: Mapping[str, str]) -> dict[str, Any] | N
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
-            timeout=REMOTE_TMUX_TIMEOUT_SEC,
+            timeout=t_panes,
             check=False,
         )
         if rc_p.returncode != 0:
@@ -2744,43 +2766,53 @@ def _query_agy_db_vetoed_cids_for_ids(
     matched_cwds: dict[str, str] = {}
     try:
         with contextlib.closing(conn):
-            with contextlib.closing(conn.execute("PRAGMA table_info(conversation_summaries)")) as info_cur:
-                cols = {str(r[1]).lower() for r in info_cur.fetchall() if len(r) > 1}
-            if "conversation_id" not in cols or "workspace_uris" not in cols:
-                return set(), {}, True
-            sel_parent = "parent_conversation_id" if "parent_conversation_id" in cols else "''"
-            sel_depth = "nesting_depth" if "nesting_depth" in cols else "0"
-            sel_src = "source" if "source" in cols else "''"
-            sel_agent = "agent_name" if "agent_name" in cols else "''"
-            uniq = list(dict.fromkeys(c.lower() for c in cids if c))
-            for start in range(0, len(uniq), 256):
-                if budget.expired():
+            conn.set_progress_handler(lambda: 1 if budget.expired() else 0, _SQLITE_PROGRESS_STEP)
+            try:
+                with contextlib.closing(conn.execute("PRAGMA table_info(conversation_summaries)")) as info_cur:
+                    cols = {str(r[1]).lower() for r in info_cur.fetchall() if len(r) > 1}
+                if "conversation_id" not in cols or "workspace_uris" not in cols:
+                    return set(), {}, True
+                sel_parent = "parent_conversation_id" if "parent_conversation_id" in cols else "''"
+                sel_depth = "nesting_depth" if "nesting_depth" in cols else "0"
+                sel_src = "source" if "source" in cols else "''"
+                sel_agent = "agent_name" if "agent_name" in cols else "''"
+                uniq = list(dict.fromkeys(c.lower() for c in cids if c))
+                for start in range(0, len(uniq), 256):
+                    if budget.expired():
+                        return vetoed, matched_cwds, False
+                    chunk = uniq[start : start + 256]
+                    ph = ",".join("?" for _ in chunk)
+                    sql = (
+                        f"SELECT conversation_id, workspace_uris, {sel_parent}, {sel_depth}, {sel_src}, {sel_agent} "
+                        f"FROM conversation_summaries WHERE LOWER(conversation_id) IN ({ph})"
+                    )
+                    with contextlib.closing(conn.execute(sql, chunk)) as cur:
+                        for raw_cid, raw_ws, raw_parent, raw_depth, raw_src, raw_agent in cur.fetchall():
+                            cid_low = str(raw_cid or "").strip().lower()
+                            if not cid_low:
+                                continue
+                            is_v, is_m, fcwd = _classify_agy_db_row_veto(
+                                raw_ws,
+                                raw_parent,
+                                raw_depth,
+                                raw_src,
+                                raw_agent,
+                                target_cwd=target_cwd,
+                                home=home,
+                                wsl=wsl,
+                            )
+                            if is_v:
+                                vetoed.add(cid_low)
+                            elif is_m and fcwd:
+                                matched_cwds[cid_low] = fcwd
+            except sqlite3.OperationalError as exc:
+                if budget.expired() or "interrupted" in str(exc).lower():
+                    budget.incomplete = True
                     return vetoed, matched_cwds, False
-                chunk = uniq[start : start + 256]
-                ph = ",".join("?" for _ in chunk)
-                sql = (
-                    f"SELECT conversation_id, workspace_uris, {sel_parent}, {sel_depth}, {sel_src}, {sel_agent} "
-                    f"FROM conversation_summaries WHERE LOWER(conversation_id) IN ({ph})"
-                )
-                with contextlib.closing(conn.execute(sql, chunk)) as cur:
-                    for raw_cid, raw_ws, raw_parent, raw_depth, raw_src, raw_agent in cur.fetchall():
-                        cid_low = str(raw_cid or "").strip().lower()
-                        if not cid_low:
-                            continue
-                        is_v, is_m, fcwd = _classify_agy_db_row_veto(
-                            raw_ws,
-                            raw_parent,
-                            raw_depth,
-                            raw_src,
-                            raw_agent,
-                            target_cwd=target_cwd,
-                            home=home,
-                            wsl=wsl,
-                        )
-                        if is_v:
-                            vetoed.add(cid_low)
-                        elif is_m and fcwd:
-                            matched_cwds[cid_low] = fcwd
+                raise
+            finally:
+                with contextlib.suppress(Exception):
+                    conn.set_progress_handler(None, 0)
     except Exception:
         budget.transient_error = True
         return set(), {}, False
@@ -2840,104 +2872,115 @@ def _scan_agy_cli_db_for_prior(
     like_pats = _build_agy_workspace_like_patterns(target_cwd, wsl=wsl)
     try:
         with contextlib.closing(conn):
-            with contextlib.closing(conn.execute("PRAGMA table_info(conversation_summaries)")) as info_cur:
-                cols = {str(r[1]).lower() for r in info_cur.fetchall() if len(r) > 1}
-            if "conversation_id" not in cols or "workspace_uris" not in cols:
-                return [], set(), "unsupported_schema"
-            sel_parent = "parent_conversation_id" if "parent_conversation_id" in cols else "''"
-            sel_depth = "nesting_depth" if "nesting_depth" in cols else "0"
-            sel_src = "source" if "source" in cols else "''"
-            sel_agent = "agent_name" if "agent_name" in cols else "''"
-            if like_pats:
-                where_clause = " OR ".join("workspace_uris LIKE ? ESCAPE '\\'" for _ in like_pats)
-                sql = (
-                    f"SELECT conversation_id, workspace_uris, {sel_parent}, {sel_depth}, {sel_src}, {sel_agent} "
-                    f"FROM conversation_summaries WHERE {where_clause}"
-                )
-                params: tuple[Any, ...] = tuple(like_pats)
-            else:
-                sql = (
-                    f"SELECT conversation_id, workspace_uris, {sel_parent}, {sel_depth}, {sel_src}, {sel_agent} "
-                    "FROM conversation_summaries"
-                )
-                params = ()
-            with contextlib.closing(conn.execute(sql, params)) as cur:
-                rows_seen = 0
-                while True:
-                    if budget.expired():
-                        db_incomplete = True
-                        break
-                    batch = cur.fetchmany(256)
-                    if not batch:
-                        break
-                    for raw_cid, raw_ws, raw_parent, raw_depth, raw_src, raw_agent in batch:
-                        rows_seen += 1
-                        if (rows_seen & 63) == 0 and budget.expired():
+            conn.set_progress_handler(lambda: 1 if budget.expired() else 0, _SQLITE_PROGRESS_STEP)
+            try:
+                with contextlib.closing(conn.execute("PRAGMA table_info(conversation_summaries)")) as info_cur:
+                    cols = {str(r[1]).lower() for r in info_cur.fetchall() if len(r) > 1}
+                if "conversation_id" not in cols or "workspace_uris" not in cols:
+                    return [], set(), "unsupported_schema"
+                sel_parent = "parent_conversation_id" if "parent_conversation_id" in cols else "''"
+                sel_depth = "nesting_depth" if "nesting_depth" in cols else "0"
+                sel_src = "source" if "source" in cols else "''"
+                sel_agent = "agent_name" if "agent_name" in cols else "''"
+                if like_pats:
+                    where_clause = " OR ".join("workspace_uris LIKE ? ESCAPE '\\'" for _ in like_pats)
+                    sql = (
+                        f"SELECT conversation_id, workspace_uris, {sel_parent}, {sel_depth}, {sel_src}, {sel_agent} "
+                        f"FROM conversation_summaries WHERE {where_clause}"
+                    )
+                    params: tuple[Any, ...] = tuple(like_pats)
+                else:
+                    sql = (
+                        f"SELECT conversation_id, workspace_uris, {sel_parent}, {sel_depth}, {sel_src}, {sel_agent} "
+                        "FROM conversation_summaries"
+                    )
+                    params = ()
+                with contextlib.closing(conn.execute(sql, params)) as cur:
+                    rows_seen = 0
+                    while True:
+                        if budget.expired():
                             db_incomplete = True
                             break
-                        cid = str(raw_cid or "").strip()
-                        cid_low = cid.lower()
-                        if not cid_low:
-                            continue
-                        is_v, is_m, first_cwd = _classify_agy_db_row_veto(
-                            raw_ws,
-                            raw_parent,
-                            raw_depth,
-                            raw_src,
-                            raw_agent,
-                            target_cwd=target_cwd,
-                            home=home,
-                            wsl=wsl,
-                        )
-                        if is_v:
-                            vetoed_cids.add(cid_low)
-                            continue
-                        if is_m:
-                            if cid_low in seen_cids:
-                                continue
-                            seen_cids.add(cid_low)
-                            tp = _resolve_agy_transcript_path(home, cid, wsl=wsl)
-                            safe_tp = (
-                                _resolve_safe_transcript_path("agy", tp, home, wsl=wsl)
-                                if tp is not None
-                                else ""
-                            )
-                            if safe_tp:
-                                raw_matched.append((_safe_mtime(safe_tp), cid_low, safe_tp, first_cwd))
-                    if db_incomplete:
-                        break
-            if not db_incomplete and like_pats:
-                veto_conds: list[str] = []
-                if "parent_conversation_id" in cols:
-                    veto_conds.append(
-                        "(parent_conversation_id IS NOT NULL AND TRIM(parent_conversation_id) != '')"
-                    )
-                if "agent_name" in cols:
-                    veto_conds.append("TRIM(COALESCE(agent_name, '')) = 'avi-refiner'")
-                if veto_conds:
-                    veto_sql = (
-                        "SELECT conversation_id FROM conversation_summaries WHERE "
-                        + " OR ".join(veto_conds)
-                    )
-                    with contextlib.closing(conn.execute(veto_sql)) as vcur:
-                        v_rows = 0
-                        while True:
-                            if budget.expired():
+                        batch = cur.fetchmany(256)
+                        if not batch:
+                            break
+                        for raw_cid, raw_ws, raw_parent, raw_depth, raw_src, raw_agent in batch:
+                            rows_seen += 1
+                            if (rows_seen & 63) == 0 and budget.expired():
                                 db_incomplete = True
                                 break
-                            vbatch = vcur.fetchmany(256)
-                            if not vbatch:
-                                break
-                            for (raw_vcid,) in vbatch:
-                                v_rows += 1
-                                if (v_rows & 63) == 0 and budget.expired():
+                            cid = str(raw_cid or "").strip()
+                            cid_low = cid.lower()
+                            if not cid_low:
+                                continue
+                            is_v, is_m, first_cwd = _classify_agy_db_row_veto(
+                                raw_ws,
+                                raw_parent,
+                                raw_depth,
+                                raw_src,
+                                raw_agent,
+                                target_cwd=target_cwd,
+                                home=home,
+                                wsl=wsl,
+                            )
+                            if is_v:
+                                vetoed_cids.add(cid_low)
+                                continue
+                            if is_m:
+                                if cid_low in seen_cids:
+                                    continue
+                                seen_cids.add(cid_low)
+                                tp = _resolve_agy_transcript_path(home, cid, wsl=wsl)
+                                safe_tp = (
+                                    _resolve_safe_transcript_path("agy", tp, home, wsl=wsl)
+                                    if tp is not None
+                                    else ""
+                                )
+                                if safe_tp:
+                                    raw_matched.append((_safe_mtime(safe_tp), cid_low, safe_tp, first_cwd))
+                        if db_incomplete:
+                            break
+                if not db_incomplete and like_pats:
+                    veto_conds: list[str] = []
+                    if "parent_conversation_id" in cols:
+                        veto_conds.append(
+                            "(parent_conversation_id IS NOT NULL AND TRIM(parent_conversation_id) != '')"
+                        )
+                    if "agent_name" in cols:
+                        veto_conds.append("TRIM(COALESCE(agent_name, '')) = 'avi-refiner'")
+                    if veto_conds:
+                        veto_sql = (
+                            "SELECT conversation_id FROM conversation_summaries WHERE "
+                            + " OR ".join(veto_conds)
+                        )
+                        with contextlib.closing(conn.execute(veto_sql)) as vcur:
+                            v_rows = 0
+                            while True:
+                                if budget.expired():
                                     db_incomplete = True
                                     break
-                                vcid_low = str(raw_vcid or "").strip().lower()
-                                if vcid_low and vcid_low not in seen_cids:
-                                    vetoed_cids.add(vcid_low)
-                            if db_incomplete:
-                                break
+                                vbatch = vcur.fetchmany(256)
+                                if not vbatch:
+                                    break
+                                for (raw_vcid,) in vbatch:
+                                    v_rows += 1
+                                    if (v_rows & 63) == 0 and budget.expired():
+                                        db_incomplete = True
+                                        break
+                                    vcid_low = str(raw_vcid or "").strip().lower()
+                                    if vcid_low and vcid_low not in seen_cids:
+                                        vetoed_cids.add(vcid_low)
+                                if db_incomplete:
+                                    break
+            except sqlite3.OperationalError as exc:
+                if budget.expired() or "interrupted" in str(exc).lower():
+                    budget.incomplete = True
+                    db_incomplete = True
+                else:
+                    raise
+            finally:
+                with contextlib.suppress(Exception):
+                    conn.set_progress_handler(None, 0)
     except Exception:
         budget.transient_error = True
         return [], set(), "transient_error"
@@ -3048,9 +3091,15 @@ def _discover_agy_prior_meta(
     # Collect brain directories not already covered or vetoed by DB.
     agy_items: list[tuple[float, str, str]] = []
     dir_entries_seen = 0
+    scandir_iterated = 0
+    scandir_timed_out = False
     try:
         with os.scandir(broot) as it:
             for entry in it:
+                scandir_iterated += 1
+                if (scandir_iterated & 127) == 0 and budget.expired():
+                    scandir_timed_out = True
+                    break
                 name = entry.name
                 if name.startswith("."):
                     continue
@@ -3062,6 +3111,7 @@ def _discover_agy_prior_meta(
                     budget.incomplete = True
                     break
                 if (dir_entries_seen & 63) == 0 and budget.expired():
+                    scandir_timed_out = True
                     break
                 try:
                     if not entry.is_dir(follow_symlinks=False):
@@ -3077,6 +3127,9 @@ def _discover_agy_prior_meta(
                 if safe_tp:
                     agy_items.append((_safe_mtime(safe_tp), cid_low, safe_tp))
     except OSError:
+        return cands
+    if scandir_timed_out:
+        cands.sort(key=lambda c: float(c.get("jsonl_mtime") or 0.0), reverse=True)
         return cands
 
     agy_items.sort(key=lambda x: x[0], reverse=True)
@@ -3884,7 +3937,12 @@ def _disambiguate_unscoped_cands(
 
 
 def _resolve_remote_session(
-    req: Mapping[str, Any], home: Path, proc_root: Path, env: Mapping[str, str]
+    req: Mapping[str, Any],
+    home: Path,
+    proc_root: Path,
+    env: Mapping[str, str],
+    *,
+    deadline: float | None = None,
 ) -> tuple[dict[str, Any] | None, str]:
     raw_tok = str(req.get("token") or "").strip().lower()
     raw_cli = str(req.get("cli") or "").strip().lower()
@@ -4048,7 +4106,7 @@ def _resolve_remote_session(
     # This prevents (a) unrelated attached tmux panes from hijacking plain SSH windows (R3-05),
     # and (b) stale `#T [@#h]` passthrough tokens in a focused empty tmux shell from bypassing
     # pane verification via a whole-machine _lookup_by_token (R3-04).
-    tmux_pane = _probe_remote_tmux_active_pane(env)
+    tmux_pane = _probe_remote_tmux_active_pane(env, deadline=deadline)
     if tmux_pane is not None:
         pane_cwd = tmux_pane["cwd"]
         pane_title_s = str(tmux_pane.get("pane_title") or "").strip()
@@ -4735,7 +4793,12 @@ def _has_git_worktree(real_cwd: str, home: Path) -> bool:
     return False
 
 
-def _read_remote_git_status(real_cwd: str) -> tuple[str, list[str]]:
+def _read_remote_git_status(
+    real_cwd: str, *, deadline: float | None = None
+) -> tuple[str, list[str]]:
+    stage_to = _remaining_stage_timeout(REMOTE_GIT_STATUS_TIMEOUT_SEC, deadline)
+    if stage_to is None:
+        return "", []
     git_bin = _resolve_remote_tool_bin("git")
     cmd = [
         git_bin,
@@ -4754,7 +4817,7 @@ def _read_remote_git_status(real_cwd: str) -> tuple[str, list[str]]:
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
-            timeout=REMOTE_GIT_STATUS_TIMEOUT_SEC,
+            timeout=stage_to,
             check=False,
         )
     except (OSError, subprocess.SubprocessError):
@@ -5058,20 +5121,23 @@ def merge_dynamic_hotwords(
 
 
 def _read_remote_repo_structure(
-    real_cwd: str, max_files: int = S1_MAX_FILES
+    real_cwd: str, max_files: int = S1_MAX_FILES, *, deadline: float | None = None
 ) -> tuple[list[str], list[str]]:
     git_bin = _resolve_remote_tool_bin("git")
     base = [git_bin, "--no-optional-locks", "-c", "core.fsmonitor=false", "-C", real_cwd]
     git_env = {**os.environ, "GIT_NO_LAZY_FETCH": "1"}
 
     def _run_nul(args: list[str]) -> list[str]:
+        stage_to = _remaining_stage_timeout(REMOTE_GIT_REPO_TIMEOUT_SEC, deadline)
+        if stage_to is None:
+            return []
         try:
             p = subprocess.run(
                 [*base, *args],
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL,
-                timeout=REMOTE_GIT_REPO_TIMEOUT_SEC,
+                timeout=stage_to,
                 check=False,
                 env=git_env,
             )
@@ -5085,6 +5151,8 @@ def _read_remote_repo_structure(
         ["ls-files", "-z", "--", ":(glob)*", ":(glob)*/*", ":(glob)*/*/*", ":(glob)*/*/*/*"]
     )
     if not ls_entries:
+        if deadline is not None and _remaining_stage_timeout(REMOTE_GIT_REPO_TIMEOUT_SEC, deadline) is None:
+            return [], []
         return [], _scan_local_skill_names_dir(real_cwd)
     log_entries = _run_nul(
         ["log", "-z", "-n", "12", "--no-merges", "--no-renames", "--name-only", "--format="]
@@ -5187,7 +5255,19 @@ def run_probe(
         else Path((eff_env.get("AVI_REMOTE_PROC_ROOT") or "/proc").strip())
     )
 
-    hit, err_reason = _resolve_remote_session(req, home, eff_proc, eff_env)
+    raw_probe_budget = req.get("probe_budget_sec")
+    probe_budget = REMOTE_PROBE_TOTAL_BUDGET_SEC
+    if (
+        isinstance(raw_probe_budget, (int, float))
+        and not isinstance(raw_probe_budget, bool)
+        and raw_probe_budget > 0
+    ):
+        probe_budget = min(REMOTE_PROBE_TOTAL_BUDGET_SEC, float(raw_probe_budget))
+    probe_deadline = time.monotonic() + probe_budget
+
+    hit, err_reason = _resolve_remote_session(
+        req, home, eff_proc, eff_env, deadline=probe_deadline
+    )
     if hit is None:
         return {"ok": False, "reason": err_reason or "not_found"}
 
@@ -5261,15 +5341,20 @@ def run_probe(
             and not _is_broad_or_unsafe_workspace_dir(real_cwd, home)
         ):
             if _has_git_worktree(real_cwd, home):
-                git_status, git_hotwords = _read_remote_git_status(real_cwd)
+                git_status, git_hotwords = _read_remote_git_status(
+                    real_cwd, deadline=probe_deadline
+                )
                 if include_repo_files:
                     if not git_hotwords:
-                        repo_files, skill_names = _read_remote_repo_structure(real_cwd)
-                    else:
+                        repo_files, skill_names = _read_remote_repo_structure(
+                            real_cwd, deadline=probe_deadline
+                        )
+                    elif _remaining_stage_timeout(REMOTE_GIT_REPO_TIMEOUT_SEC, probe_deadline) is not None:
                         skill_names = _scan_local_skill_names_dir(real_cwd)
             elif include_repo_files:
-                shallow_files = _read_remote_shallow_files(real_cwd, home)
-                skill_names = _scan_local_skill_names_dir(real_cwd)
+                if _remaining_stage_timeout(REMOTE_GIT_REPO_TIMEOUT_SEC, probe_deadline) is not None:
+                    shallow_files = _read_remote_shallow_files(real_cwd, home)
+                    skill_names = _scan_local_skill_names_dir(real_cwd)
 
     raw_req_v = req.get("v", 1)
     req_v = (
@@ -5317,16 +5402,23 @@ def run_probe(
                 if resp_v == 1
                 else max_chars
             )
-            scan_status_out: list[str] = []
-            prior_cands = discover_cli_prior_sessions(
-                eff_cwd,
-                home=home,
-                wsl=False,
-                max_chars=eff_prior_window,
-                max_scan_sec=COLD_START_REMOTE_MAX_SCAN_SEC,
-                status_out=scan_status_out,
+            prior_budget_sec = _remaining_stage_timeout(
+                COLD_START_REMOTE_MAX_SCAN_SEC, probe_deadline
             )
-            prior_scan_status = scan_status_out[0] if scan_status_out else "complete"
+            if prior_budget_sec is None:
+                prior_scan_status = "scan_incomplete"
+                prior_cands: list[dict[str, Any]] = []
+            else:
+                scan_status_out: list[str] = []
+                prior_cands = discover_cli_prior_sessions(
+                    eff_cwd,
+                    home=home,
+                    wsl=False,
+                    max_chars=eff_prior_window,
+                    max_scan_sec=prior_budget_sec,
+                    status_out=scan_status_out,
+                )
+                prior_scan_status = scan_status_out[0] if scan_status_out else "complete"
             best_prior, top5_prior = select_cold_start_prior_candidate(
                 prior_cands,
                 max_chars=eff_prior_window,

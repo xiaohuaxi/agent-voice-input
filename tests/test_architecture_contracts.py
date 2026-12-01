@@ -1010,21 +1010,25 @@ class TestNestedTimeoutBudgetInvariants(unittest.TestCase):
     """Lock outer > inner nested-budget invariants across SSH, preflight, ping, shim, audio, and origin probes."""
 
     def test_ssh_and_remote_probe_nested_budget_invariants(self) -> None:
+        from unittest import mock
+
         from agent_voice_input import _remote_probe as rp_mod
         from agent_voice_input import remote_ssh as rs_mod
         from agent_voice_input import workspace_ctx as wctx_mod
-        from agent_voice_input.config import RemoteConfig
+        from agent_voice_input.config import RemoteConfig, RemoteHostConfig
 
         # remote.timeout_ms default remains 400ms (bounded hot-path wait)
         self.assertEqual(RemoteConfig().timeout_ms, 400)
 
-        # Outer SSH hard timeout > connect, server-alive, tmux, git, repo, prior scan, sqlite
+        # Outer SSH hard timeout covers actual ConnectTimeout + full remote probe budget + startup/reply reserve
         hard = rs_mod.PREFETCH_HARD_TIMEOUT_SEC
-        self.assertEqual(hard, 12.0)
-        self.assertLess(rs_mod.SSH_DEFAULT_CONNECT_TIMEOUT_SEC, hard)
-        self.assertLessEqual(rs_mod.SSH_DEFAULT_CONNECT_TIMEOUT_SEC, rs_mod.SSH_MAX_CONNECT_TIMEOUT_SEC)
+        self.assertEqual(hard, 18.0)
+        self.assertEqual(rs_mod.SSH_PREFETCH_HARD_TIMEOUT_SEC, hard)
+        self.assertEqual(rs_mod.SSH_PREFETCH_CONNECT_TIMEOUT_SEC, 6)
+        self.assertEqual(rs_mod.SSH_DEFAULT_CONNECT_TIMEOUT_SEC, rs_mod.SSH_PREFETCH_CONNECT_TIMEOUT_SEC)
+        self.assertLessEqual(rs_mod.SSH_PREFETCH_CONNECT_TIMEOUT_SEC, rs_mod.SSH_MAX_CONNECT_TIMEOUT_SEC)
         self.assertLess(rs_mod.SSH_MAX_CONNECT_TIMEOUT_SEC, hard)
-        self.assertLess(rs_mod.SSH_MAX_CONNECT_TIMEOUT_SEC, rs_mod.SSH_DOCTOR_PING_TIMEOUT_SEC)
+        self.assertLess(rs_mod.SSH_PREFETCH_CONNECT_TIMEOUT_SEC, rs_mod.SSH_DOCTOR_PING_TIMEOUT_SEC)
         self.assertLess(
             rs_mod.SSH_SERVER_ALIVE_INTERVAL_SEC * rs_mod.SSH_SERVER_ALIVE_COUNT_MAX,
             hard,
@@ -1034,20 +1038,62 @@ class TestNestedTimeoutBudgetInvariants(unittest.TestCase):
             rs_mod.SSH_DOCTOR_PING_TIMEOUT_SEC,
         )
 
-        # Every remote probe sub-timeout and their worst-case sequential sum fit strictly inside hard timeout
-        self.assertLess(rp_mod.REMOTE_TMUX_TIMEOUT_SEC, hard)
-        self.assertLess(rp_mod.REMOTE_GIT_STATUS_TIMEOUT_SEC, hard)
-        self.assertLess(rp_mod.REMOTE_GIT_REPO_TIMEOUT_SEC, hard)
-        self.assertLess(rp_mod.COLD_START_REMOTE_MAX_SCAN_SEC, hard)
+        # Verify actual ConnectTimeout passed by RemoteSshManager._run_ssh_probe_once for prefetch, ping, and short cap
+        host = RemoteHostConfig(name="devbox", ssh_target="ubuntu@devbox")
+        rm = rs_mod.RemoteSshManager(RemoteConfig(hosts=(host,)), env={"PATH": "/usr/bin"})
+        try:
+            captured_argvs: list[list[str]] = []
+
+            def _capture_popen(argv: list[str], *a: object, **kw: object) -> object:
+                captured_argvs.append(list(argv))
+                raise OSError("captured")
+
+            with (
+                mock.patch.object(rs_mod, "resolve_ssh_executable", return_value="/usr/bin/ssh"),
+                mock.patch.object(rs_mod.subprocess, "Popen", side_effect=_capture_popen),
+            ):
+                rm._run_ssh_probe_once(host, {"v": 2, "title": "codex"})
+                rm._run_ssh_probe_once(
+                    host, {"v": 1, "ping_only": True}, timeout_sec=rs_mod.SSH_DOCTOR_PING_TIMEOUT_SEC
+                )
+                rm._run_ssh_probe_once(host, {"v": 2, "title": "codex"}, timeout_sec=2.5)
+        finally:
+            rm.close()
+
+        def _extract_connect_timeout(argv: list[str]) -> int:
+            matches = [a.split("=", 1)[1] for a in argv if a.startswith("ConnectTimeout=")]
+            self.assertEqual(len(matches), 1)
+            return int(matches[0])
+
+        prefetch_conn_to = _extract_connect_timeout(captured_argvs[0])
+        ping_conn_to = _extract_connect_timeout(captured_argvs[1])
+        short_conn_to = _extract_connect_timeout(captured_argvs[2])
+        self.assertEqual(prefetch_conn_to, rs_mod.SSH_PREFETCH_CONNECT_TIMEOUT_SEC)
+        self.assertEqual(ping_conn_to, rs_mod.SSH_PREFETCH_CONNECT_TIMEOUT_SEC)
+        self.assertEqual(short_conn_to, 2)
+
+        # Every remote probe sub-timeout and their COMPLETE worst-case sequential sum (2x tmux + git status +
+        # git ls-files + git log + prior scan) fit inside REMOTE_PROBE_TOTAL_BUDGET_SEC, which with ConnectTimeout
+        # and startup/reply reserve fits inside PREFETCH_HARD_TIMEOUT_SEC
+        probe_total = rp_mod.REMOTE_PROBE_TOTAL_BUDGET_SEC
+        self.assertEqual(probe_total, 11.0)
+        self.assertLess(rp_mod.REMOTE_TMUX_TIMEOUT_SEC, probe_total)
+        self.assertLess(rp_mod.REMOTE_GIT_STATUS_TIMEOUT_SEC, probe_total)
+        self.assertLess(rp_mod.REMOTE_GIT_REPO_TIMEOUT_SEC, probe_total)
+        self.assertLess(rp_mod.COLD_START_REMOTE_MAX_SCAN_SEC, probe_total)
         self.assertLess(rp_mod.COLD_START_REMOTE_MAX_SCAN_SEC, rp_mod.COLD_START_MAX_SCAN_SEC)
         self.assertLess(rp_mod.READONLY_SQLITE_TIMEOUT_SEC, rp_mod.COLD_START_REMOTE_MAX_SCAN_SEC)
         worst_remote_seq = (
             2.0 * rp_mod.REMOTE_TMUX_TIMEOUT_SEC
             + rp_mod.REMOTE_GIT_STATUS_TIMEOUT_SEC
-            + rp_mod.REMOTE_GIT_REPO_TIMEOUT_SEC
+            + 2.0 * rp_mod.REMOTE_GIT_REPO_TIMEOUT_SEC
             + rp_mod.COLD_START_REMOTE_MAX_SCAN_SEC
         )
-        self.assertLess(worst_remote_seq, hard)
+        self.assertLessEqual(worst_remote_seq, probe_total)
+        self.assertLessEqual(
+            prefetch_conn_to + probe_total + rs_mod.SSH_PROBE_STARTUP_RESERVE_SEC,
+            hard,
+        )
 
         # Local workspace repo scan defaults fit inside local cold-start scan cap
         self.assertLess(
@@ -1133,21 +1179,27 @@ class TestNestedTimeoutBudgetInvariants(unittest.TestCase):
         self.assertLess(ff_start_default, 4.0)
         self.assertLess(mac_mod.MACOS_FFMPEG_STARTUP_TIMEOUT_SEC, 4.0)
 
-        # Local origin_probe outer timeout > inner subprocess probes (lsof, tmux, osascript)
+        # Local origin_probe outer timeout > inner subprocess probes (lsof, shared multi-socket tmux, osascript)
         origin_outer = daemon_mod.VoiceInputDaemon._origin_resolve_timeout_sec
         lsof_default = float(
             inspect.signature(sctx_mod._query_pids_open_files_and_cwds).parameters["timeout"].default
         )
-        tmux_default = float(
-            inspect.signature(tmux_mod.probe_tmux_snapshot).parameters["timeout_sec"].default
-        )
+        tmux_sig = inspect.signature(tmux_mod.probe_tmux_snapshot)
+        tmux_per_sock = float(tmux_sig.parameters["timeout_sec"].default)
+        tmux_total = float(tmux_sig.parameters["total_timeout_sec"].default)
         osascript_default = float(
             inspect.signature(mac_mod.MacOSPlatform._run_osascript).parameters["timeout"].default
         )
+        self.assertEqual(tmux_per_sock, tmux_mod.TMUX_PROBE_SOCKET_TIMEOUT_SEC)
+        self.assertEqual(tmux_total, tmux_mod.TMUX_PROBE_TOTAL_TIMEOUT_SEC)
+        self.assertGreaterEqual(tmux_total, tmux_per_sock)
+        self.assertGreater(tmux_mod._MAX_TMUX_SOCKET_TARGETS, 1)
+        self.assertLess(tmux_total, tmux_mod._MAX_TMUX_SOCKET_TARGETS * tmux_per_sock)
         self.assertGreater(origin_outer, lsof_default)
-        self.assertGreater(origin_outer, tmux_default)
+        self.assertGreater(origin_outer, tmux_total)
         self.assertGreater(origin_outer, osascript_default)
-        self.assertGreater(origin_outer, osascript_default + tmux_default)
+        self.assertGreater(origin_outer, osascript_default + tmux_total)
+        self.assertGreater(origin_outer, lsof_default + tmux_total)
 
 
 if __name__ == "__main__":

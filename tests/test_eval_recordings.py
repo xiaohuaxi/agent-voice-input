@@ -1202,6 +1202,76 @@ class MetricsAndReplayTests(unittest.TestCase):
             self.assertIn("FrozenTerm (ASR has misheard as: 冻结词)", drift_wav_ref_vocab[0])
             self.assertNotIn("MutatedAfterStage1", drift_wav_ref_vocab[0])
 
+    def test_e2e_system_c1_dynamic_timeouts_and_c8b_single_hop_passthrough(self) -> None:
+        import subprocess
+        from agent_voice_input.cli import DOCTOR_PING_TIMEOUT_SEC
+        from agent_voice_input.config import Config, RefinerConfig, RemoteConfig, RemoteHostConfig
+        from agent_voice_input.remote_ssh import SSH_DOCTOR_PING_TIMEOUT_SEC
+
+        e2e_path = REPO_ROOT / ".agents" / "skills" / "voice-eval" / "scripts" / "e2e_system.py"
+        spec = importlib.util.spec_from_file_location("e2e_system_mod_test", e2e_path)
+        assert spec is not None and spec.loader is not None
+        e2e_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(e2e_mod)
+
+        # C1 dynamic budgets scale with active probes + SSH remotes
+        cfg_two_stage = Config(
+            refiner=RefinerConfig(provider="codex"),
+            remote=RemoteConfig(
+                hosts=(
+                    RemoteHostConfig(name="h1", ssh_target="u@h1"),
+                    RemoteHostConfig(name="h2", ssh_target="u@h2"),
+                )
+            ),
+        )
+        off_to, ping_to = e2e_mod._compute_c1_doctor_timeouts(cfg_two_stage)
+        self.assertGreaterEqual(off_to, 25.0)
+        self.assertGreaterEqual(
+            ping_to,
+            off_to + 2.0 * DOCTOR_PING_TIMEOUT_SEC + 2.0 * SSH_DOCTOR_PING_TIMEOUT_SEC,
+        )
+
+        cfg_off = Config(refiner=RefinerConfig(provider="off"), remote=RemoteConfig(hosts=()))
+        off_to2, ping_to2 = e2e_mod._compute_c1_doctor_timeouts(cfg_off)
+        self.assertEqual(off_to2, off_to)
+        self.assertAlmostEqual(
+            ping_to - ping_to2,
+            DOCTOR_PING_TIMEOUT_SEC + 2.0 * SSH_DOCTOR_PING_TIMEOUT_SEC,
+            places=6,
+        )
+
+        # C1 subprocess wrapper captures TimeoutExpired gracefully without crashing the suite
+        with mock.patch.object(
+            e2e_mod.subprocess,
+            "run",
+            side_effect=subprocess.TimeoutExpired(cmd=["doctor"], timeout=1.0, output=b"partial-out", stderr=b"partial-err"),
+        ):
+            rc, out, err, timed_out = e2e_mod._run_c1_doctor_cmd(["doctor"], env={}, timeout=1.0)
+        self.assertIsNone(rc)
+        self.assertTrue(timed_out)
+        self.assertEqual(out, "partial-out")
+        self.assertEqual(err, "partial-err")
+
+        # C8b refiner_fallback validation: two-stage rejects any fallback; single-hop accepts passthrough only
+        self.assertIsNone(e2e_mod._check_c8b_refiner_fallback("", expects_stage2=True, single_hop=False))
+        self.assertIsNotNone(e2e_mod._check_c8b_refiner_fallback("asr_draft", expects_stage2=True, single_hop=False))
+        self.assertIsNotNone(
+            e2e_mod._check_c8b_refiner_fallback("single_hop_passthrough", expects_stage2=True, single_hop=True)
+        )
+        self.assertIsNone(
+            e2e_mod._check_c8b_refiner_fallback("single_hop_passthrough", expects_stage2=False, single_hop=True)
+        )
+        self.assertIsNotNone(
+            e2e_mod._check_c8b_refiner_fallback("asr_draft", expects_stage2=False, single_hop=True)
+        )
+        self.assertIsNotNone(
+            e2e_mod._check_c8b_refiner_fallback("", expects_stage2=False, single_hop=True)
+        )
+        self.assertIsNone(e2e_mod._check_c8b_refiner_fallback("", expects_stage2=False, single_hop=False))
+        self.assertIsNotNone(
+            e2e_mod._check_c8b_refiner_fallback("asr_draft", expects_stage2=False, single_hop=False)
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

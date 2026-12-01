@@ -36,9 +36,13 @@ MAX_COMPRESSED_STDOUT_BYTES = 2 * 1024 * 1024
 MAX_DECOMPRESSED_STDOUT_BYTES = 2 * 1024 * 1024
 MAX_STDERR_BYTES = 4096
 PREFETCH_FRESH_TTL_SEC = 15.0
-PREFETCH_HARD_TIMEOUT_SEC = 12.0
-SSH_DEFAULT_CONNECT_TIMEOUT_SEC = 6
+# End-to-end budget: ConnectTimeout (6s) + remote probe total budget (11s) + startup/reply reserve (1s) = 18s.
+SSH_PREFETCH_CONNECT_TIMEOUT_SEC = 6
+SSH_DEFAULT_CONNECT_TIMEOUT_SEC = SSH_PREFETCH_CONNECT_TIMEOUT_SEC
 SSH_MAX_CONNECT_TIMEOUT_SEC = 8
+SSH_PROBE_STARTUP_RESERVE_SEC = 1.0
+PREFETCH_HARD_TIMEOUT_SEC = 18.0
+SSH_PREFETCH_HARD_TIMEOUT_SEC = PREFETCH_HARD_TIMEOUT_SEC
 SSH_SERVER_ALIVE_INTERVAL_SEC = 5
 SSH_SERVER_ALIVE_COUNT_MAX = 2
 SSH_DOCTOR_PING_TIMEOUT_SEC = 10.0
@@ -1155,7 +1159,7 @@ class RemoteSshManager:
             return None, f"ssh binary not found: {raw_sbin}", False, False
 
         eff_timeout = max(0.15, float(timeout_sec if timeout_sec is not None else self.hard_timeout_sec))
-        conn_to = max(1, min(SSH_MAX_CONNECT_TIMEOUT_SEC, int(eff_timeout) + 1))
+        conn_to = max(1, min(SSH_PREFETCH_CONNECT_TIMEOUT_SEC, int(eff_timeout)))
         argv = build_safe_ssh_argv(
             ssh_exe,
             host_cfg,

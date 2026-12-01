@@ -7807,6 +7807,239 @@ class TestColdStartBudgetAndAgyDiskSupplement(unittest.TestCase):
                 _, _, st_exp = rp_mod._scan_agy_cli_db_for_prior(str(link_repo), home, wsl=False, budget=b_exp)
             self.assertEqual(st_exp, "scan_incomplete")
 
+    def test_agy_db_sqlite_progress_handler_interrupts_veto_scan_before_first_row(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td) / "home"
+            repo = Path(td) / "work" / "agy-progress-target"
+            other_repo = Path(td) / "work" / "agy-progress-other"
+            repo.mkdir(parents=True)
+            other_repo.mkdir(parents=True)
+            now = time.time()
+
+            # Disk-only candidate that MUST NOT be released if DB veto scan is interrupted mid-SQL!
+            cid_disk_sub = "deadbeef-0000-4000-8000-000000000001"
+            _write_agy_jsonl(
+                home,
+                str(repo),
+                cid_disk_sub,
+                _make_rich_turns("DiskSubagentMustStayVetoed", pairs=2, pad_chars=450),
+                mtime=now - 5,
+            )
+
+            # Populate 4,000 unrelated root rows with ZERO veto matches so veto_sql must scan the entire
+            # table before yielding a first row — exercising SQLite progress_handler interruption directly.
+            other_uri = json.dumps([other_repo.resolve().as_uri()])
+            db_rows = [
+                (f"30000000-0000-4000-8000-{i:012d}", other_uri, "", 0, "CORTEX_TRAJECTORY_SOURCE_CLI", "")
+                for i in range(4000)
+            ]
+            db_path = home / ".gemini" / "antigravity-cli" / "conversation_summaries.db"
+            db_path.parent.mkdir(parents=True, exist_ok=True)
+            conn = sqlite3.connect(str(db_path))
+            conn.execute(
+                "CREATE TABLE conversation_summaries "
+                "(conversation_id TEXT, workspace_uris TEXT, parent_conversation_id TEXT, "
+                "nesting_depth INTEGER, source TEXT, agent_name TEXT)"
+            )
+            conn.executemany("INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?)", db_rows)
+            conn.commit()
+            conn.close()
+
+            # Trigger expiry inside SQLite progress_handler during the secondary veto_sql scan
+            # (after the primary query finishes and before veto_sql returns any row).
+            clock_state = {"t": 0.0, "calls": 0}
+            orig_connect = sqlite3.connect
+            in_veto = {"active": False}
+
+            class _SpyConn(sqlite3.Connection):
+                def execute(self, sql: str, *args: Any, **kwargs: Any):  # type: ignore[override]
+                    if "parent_conversation_id IS NOT NULL" in sql:
+                        in_veto["active"] = True
+                    return super().execute(sql, *args, **kwargs)
+
+            def _mono_progress() -> float:
+                clock_state["calls"] += 1
+                if in_veto["active"]:
+                    # Progress handler runs inside veto_sql before first row is produced
+                    return 10.0
+                return 0.0
+
+            with (
+                patch.object(rp_mod.time, "monotonic", side_effect=_mono_progress),
+                patch.object(rp_mod, "_SQLITE_PROGRESS_STEP", 50),
+                patch("sqlite3.connect", side_effect=lambda *a, **kw: orig_connect(*a, factory=_SpyConn, **kw)),
+            ):
+                b = rp_mod._PriorScanBudget(max_scan_sec=1.0)
+                cands, _veto, st = rp_mod._scan_agy_cli_db_for_prior(str(repo), home, wsl=False, budget=b)
+                self.assertEqual(st, "scan_incomplete")
+                self.assertTrue(b.incomplete)
+                self.assertFalse(b.transient_error)
+                self.assertEqual(cands, [])
+
+                # End-to-end _discover_agy_prior_meta MUST NOT fall through to disk when veto scan was interrupted
+                in_veto["active"] = False
+                b2 = rp_mod._PriorScanBudget(max_scan_sec=1.0)
+                disc_cands = rp_mod._discover_agy_prior_meta(
+                    str(repo), home, wsl=False, goal=2, budget=b2, file_cache=None
+                )
+                self.assertEqual(disc_cands, [])
+                self.assertTrue(b2.incomplete)
+                self.assertFalse(b2.transient_error)
+
+            # Also verify _query_agy_db_vetoed_cids_for_ids interrupts cleanly via progress_handler
+            q_calls = {"n": 0}
+
+            def _mono_in_query() -> float:
+                q_calls["n"] += 1
+                # Call 1 = budget init; Call 2 = pre-loop check; Call 3+ = SQLite progress_handler inside IN (...)
+                return 0.0 if q_calls["n"] <= 2 else 10.0
+
+            with (
+                patch.object(rp_mod.time, "monotonic", side_effect=_mono_in_query),
+                patch.object(rp_mod, "_SQLITE_PROGRESS_STEP", 50),
+            ):
+                b3 = rp_mod._PriorScanBudget(max_scan_sec=1.0)
+                _v3, _m3, ok_v = rp_mod._query_agy_db_vetoed_cids_for_ids(
+                    str(db_path),
+                    [cid_disk_sub],
+                    target_cwd=str(repo),
+                    home=home,
+                    wsl=False,
+                    budget=b3,
+                )
+            self.assertFalse(ok_v)
+            self.assertTrue(b3.incomplete)
+            self.assertFalse(b3.transient_error)
+
+    def test_agy_disk_scandir_skip_known_cids_checks_budget_periodically(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td) / "home"
+            repo = Path(td) / "work" / "agy-skip-budget"
+            other_repo = Path(td) / "work" / "agy-skip-other"
+            repo.mkdir(parents=True)
+            other_repo.mkdir(parents=True)
+            broot = home / ".gemini" / "antigravity-cli" / "brain"
+            broot.mkdir(parents=True)
+
+            # Create 300 DB-vetoed directories so the skip-known-CIDs branch runs > 256 iterations
+            other_uri = json.dumps([other_repo.resolve().as_uri()])
+            db_rows = []
+            for idx in range(300):
+                cid = f"40000000-0000-4000-8000-{idx:012d}"
+                (broot / cid).mkdir()
+                db_rows.append(
+                    (cid, other_uri, "99999999-0000-4000-8000-000000000000", 1, "CORTEX_TRAJECTORY_SOURCE_CLI", "")
+                )
+            db_path = home / ".gemini" / "antigravity-cli" / "conversation_summaries.db"
+            conn = sqlite3.connect(str(db_path))
+            conn.execute(
+                "CREATE TABLE conversation_summaries "
+                "(conversation_id TEXT, workspace_uris TEXT, parent_conversation_id TEXT, "
+                "nesting_depth INTEGER, source TEXT, agent_name TEXT)"
+            )
+            conn.executemany("INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?)", db_rows)
+            conn.commit()
+            conn.close()
+
+            clock = {"t": 0.0}
+            iter_seen = {"n": 0}
+            orig_scandir = rp_mod.os.scandir
+
+            class _CountingScandir:
+                def __init__(self, path: Any) -> None:
+                    self._cm = orig_scandir(path)
+
+                def __enter__(self) -> Any:
+                    self._it = self._cm.__enter__()
+                    return self
+
+                def __exit__(self, *exc: Any) -> Any:
+                    return self._cm.__exit__(*exc)
+
+                def __iter__(self) -> Any:
+                    for entry in self._it:
+                        iter_seen["n"] += 1
+                        if iter_seen["n"] >= 120:
+                            clock["t"] = 10.0
+                        yield entry
+
+            with (
+                patch.object(rp_mod.time, "monotonic", side_effect=lambda: clock["t"]),
+                patch.object(rp_mod.os, "scandir", side_effect=lambda p: _CountingScandir(p)),
+            ):
+                b = rp_mod._PriorScanBudget(max_scan_sec=1.0)
+                cands = rp_mod._discover_agy_prior_meta(
+                    str(repo), home, wsl=False, goal=2, budget=b, file_cache=None
+                )
+            self.assertEqual(cands, [])
+            self.assertTrue(b.incomplete)
+            # Stopped right at the 128-entry periodic check instead of iterating all 300 skipped dirs
+            self.assertEqual(iter_seen["n"], 128)
+
+    def test_remote_probe_total_budget_trims_and_skips_stages_gracefully(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td) / "home"
+            repo = home / "repos" / "budget-trim-repo"
+            repo.mkdir(parents=True)
+            (repo / ".git").mkdir()
+            sid = "88888888-9999-4aaa-8bbb-cccccccccccc"
+            cx_dir = home / ".codex" / "sessions" / "2026" / "05" / "01"
+            cx_dir.mkdir(parents=True)
+            jf = cx_dir / f"rollout-2026-05-01T10-00-00-{sid}.jsonl"
+            jf.write_text(
+                json.dumps({"type": "session_meta", "payload": {"id": sid, "source": "cli", "cwd": str(repo)}}) + "\n",
+                encoding="utf-8",
+            )
+
+            clock = {"t": 0.0}
+            seen_calls: list[tuple[str, float]] = []
+
+            def _fake_subproc_run(cmd: list[str], **kw: Any) -> subprocess.CompletedProcess[bytes]:
+                subcmd = next(
+                    (tok for tok in cmd if tok in ("list-clients", "list-panes", "status", "ls-files", "log")),
+                    "other",
+                )
+                seen_calls.append((subcmd, float(kw.get("timeout", -1.0))))
+                if subcmd == "list-clients":
+                    clock["t"] += 0.4
+                    return subprocess.CompletedProcess(cmd, 1, b"", b"")
+                if subcmd == "status":
+                    clock["t"] += 0.8
+                    return subprocess.CompletedProcess(cmd, 0, b"", b"")
+                if subcmd == "ls-files":
+                    clock["t"] += 0.78
+                    return subprocess.CompletedProcess(cmd, 0, b"src/app.py\0README.md\0", b"")
+                raise AssertionError(f"subprocess {subcmd} must be skipped once probe budget is exhausted")
+
+            with (
+                patch.object(rp_mod.time, "monotonic", side_effect=lambda: clock["t"]),
+                patch.object(rp_mod.subprocess, "run", side_effect=_fake_subproc_run),
+                patch.object(
+                    rp_mod,
+                    "discover_cli_prior_sessions",
+                    side_effect=AssertionError("prior scan must be skipped once probe budget is exhausted"),
+                ),
+            ):
+                resp = rp_mod.run_probe(
+                    {
+                        "v": 2,
+                        "token": sid,
+                        "cli": "codex",
+                        "cold_start_fallback": "auto",
+                        "probe_budget_sec": 2.0,
+                    },
+                    env={"HOME": str(home)},
+                    home_dir=home,
+                    proc_root=Path(td) / "no_proc",
+                )
+            self.assertTrue(resp.get("ok"))
+            self.assertEqual([c[0] for c in seen_calls], ["list-clients", "status", "ls-files"])
+            self.assertAlmostEqual(seen_calls[0][1], 1.5, places=3)
+            self.assertAlmostEqual(seen_calls[1][1], 1.6, places=3)
+            self.assertAlmostEqual(seen_calls[2][1], 0.8, places=3)
+            self.assertIn("src/app.py", resp.get("repo_files") or [])
+            self.assertEqual(resp.get("prior_scan_status"), "scan_incomplete")
+
 
 if __name__ == "__main__":
     unittest.main()
