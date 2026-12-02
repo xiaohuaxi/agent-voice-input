@@ -7,17 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.22.0] - 2026-12-02
+
 ### Added
 - **Full KDE Plasma desktop support (Ubuntu / Kubuntu Plasma 5.24 / 5.27 / 6, Wayland & X11, pure stdlib)**:
   - Added Tier 1 KDE accelerator/Qt key-code conversion (`parse_accel_to_qt_key`, strict 4-element `format_kde_key_tuple`, `qt_key_to_display_label`, `normalize_kde_accel`, `format_kde_accel_for_display`), XDG `.desktop` fail-fast serializer/parsers (`format_kde_exec_line`, `format_kde_desktop_entry` without `X-KDE-Shortcuts`, `is_managed_kde_desktop_entry`, `parse_desktop_exec_line`), and `org.kde.kglobalaccel` / Plasma notification error parsers in `linux_env.py`, plus `kate` / `kdevelop` (`org.kde.kate` / `org.kde.kdevelop`) in `app_scope.CODING_GUI_PATTERNS`.
-  - Added KDE Plasma `kglobalaccel` D-Bus shortcut automation (`setup_kde_hotkeys`, `get_kde_hotkey_status`, `remove_kde_hotkeys`) and unified desktop dispatchers (`setup_linux_hotkeys`, `get_linux_hotkey_status`, `remove_linux_hotkeys`) in `linux_hotkeys.py`: atomically writes `X-AgentVoiceInput-Managed=1` `.desktop` entries under `$XDG_DATA_HOME/kglobalaccel/`, checks conflicts via cross-version `actionList` (never `globalShortcutsByKey`), refuses to overwrite external component bindings even under `--force` while probing a clean free fallback suggestion, waits for `NoSuchComponent` before re-registering when `Exec=` changes, verifies `shortcutKeys` readback (filtering `[0, 0, 0, 0]` placeholders), and strictly unregisters via D-Bus before deleting managed `.desktop` files on `hotkey remove`.
+  - Added KDE Plasma `kglobalaccel` D-Bus shortcut automation (`setup_kde_hotkeys`, `get_kde_hotkey_status`, `remove_kde_hotkeys`) and unified desktop dispatchers (`setup_linux_hotkeys`, `get_linux_hotkey_status`, `remove_linux_hotkeys`) in `linux_hotkeys.py`: atomically writes `X-AgentVoiceInput-Managed=1` `.desktop` entries under `$XDG_DATA_HOME/kglobalaccel/`, checks conflicts via cross-version `actionList` (never `globalShortcutsByKey`), refuses to overwrite external component bindings even under `--force` while probing a clean free fallback suggestion, waits for `NoSuchComponent` before re-registering when `Exec=` changes, verifies `shortcutKeys` readback (filtering `[0, 0, 0, 0]` placeholders), provides deterministic state-driven rollback with `shlex.join`-quoted CLI hints, and strictly unregisters via D-Bus before deleting managed `.desktop` files on `hotkey remove`.
   - Unified `hotkey setup|status|remove`, `init` (removing the KDE early return so Plasma users get automatic shortcut + optional `tmux Alt+V` onboarding), `doctor`, `key-test`, `LinuxPlatform` HUD shortcut-label caching, and `install.sh` (skipping `gsettings` checks on KDE) across GNOME and KDE Plasma, and added a 6th headless `kglobalaccel5` + `gdbus` E2E test scenario (`libkf5globalaccel-bin`) to the Ubuntu 22.04 / 24.04 CI matrix.
+- **Product rationale guides (`docs/why-agent-voice-input.md` & `docs/why-agent-voice-input.zh-CN.md`)**: Added bilingual deep-dive guides explaining how context-aware voice dictation differs from generic system dictation tools across CLI coding agents, remote SSH sessions, desktop IDEs, and personal hotwords.
 
 ### Changed
 - **High-visibility `🔴` recording indicator on native Linux desktop notifications**: Switched the native Linux `recording` notification prefix in `platform_linux.py` from `●` to `🔴` (e.g. `🔴 录音中… (按 F9 结束)` / `🔴 Listening… (press F9 to end)`) while keeping macOS and WSL2 capsule HUD copy unchanged in `hud.py`.
+- **Pain-point-first bilingual README overhaul**: Reorganized `README.md` and `README.zh-CN.md` around real coding-agent dictation pain points, sharpened the platform and verification matrix (including Ubuntu KDE Plasma 5/6), model selection overview, hotwords/SSH highlights, and desktop/mobile visual layout.
 
 ### Fixed
 - **KDE Plasma notification throttling backoff (`ExcessNotificationGeneration`)**: Treated Plasma `libnotificationmanager`'s duplicate-notification throttle error (`ExcessNotificationGeneration`) in `LinuxPlatform._run_gdbus_notify` as a no-op success retaining the existing `replaces_id`, preventing spurious 5s→60s HUD backoff outages.
+- **CI test synchronization hardening**: Synchronized async empty-audio and concurrent refiner worker completion in two timing-sensitive resilience/cancel tests (`tests/test_long_running_resilience.py` and `tests/test_refiner_and_daemon.py`) to eliminate CI scheduling races.
 
 ## [0.21.0] - 2026-12-02
 

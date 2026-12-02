@@ -1,6 +1,6 @@
 # 产品演进路线图（ROADMAP）
 
-> **当前已发布基线**：`v0.21.0`（主干未发布增量归入 [CHANGELOG.md](CHANGELOG.md)；版本号与 PyPI / GitHub Release 实际对外发布严格 1:1 绑定，未发布能力按里程碑组织而不预锁小版本号）
+> **当前已发布基线**：`v0.22.0`（含原生 Linux KDE Plasma 5/6 完整支持与 Linux `🔴` 录音通知；主干未发布增量归入 [CHANGELOG.md](CHANGELOG.md)；版本号与 PyPI / GitHub Release 实际对外发布严格 1:1 绑定，未发布能力按里程碑组织而不预锁小版本号）
 >
 > **工程规范与核心架构文档**：[AGENTS.md](AGENTS.md) · [docs/context-routing.md](docs/context-routing.md) · [docs/refiner-context-and-caching.md](docs/refiner-context-and-caching.md) · [docs/hotwords-ai-driven-review.md](docs/hotwords-ai-driven-review.md)
 
@@ -264,14 +264,17 @@
 8. **Antigravity 2.0 桌面版 ↔ CLI 同精确目录冷启动先验互通**：当前 Antigravity 2.0 桌面端已支持读取自身 `~/.gemini/antigravity/brain/` 历史作为冷启动先验，后续可在聚合层合并同精确目录（`rank == 2`）的桌面端与 CLI 历史先验，实现跨形态共享近期项目术语；另注：若后续需要支持在 Antigravity 2.0 桌面端侧边栏直接点开镜像 CLI 会话（`CORTEX_TRAJECTORY_SOURCE_CLI`）的实时会话同步，需另补跨目录直读与并发消歧机制。
 9. **Claude Desktop Cowork ↔ 同精确目录 CLI/Code 冷启动上下文互通**：当 Claude Desktop Cowork 显式绑定单一本地项目目录时，按同精确目录借用近期 CLI / Code 会话历史作为冷启动上下文（严格限定明确单目录绑定、宁缺毋滥），进一步提升专词与项目术语精修体验。
 10. **脱离 WSL 的原生 Windows 独立运行**：覆盖未安装 WSL 的纯 Windows 桌面端用户，原生本地直读 Windows 宿主机 `.codex/`、`.gemini/` 与 Claude 会话目录并复用原生 WASAPI 采集与热键/HUD 桥接；针对同时使用 WSL 终端与 Windows 桌面 App 的混合用户，优先评估「原生 Windows 单守护进程 + 轻量 `wsl.exe` 探针（复用现有 SSH 远端探针模型）」的单热键共存架构，避免双系统热键状态机跳跃冲突。
-11. **原生 Ubuntu / Linux 桌面端支持与后续演进（GNOME MVP 已于 `v0.21.0` 发布；KDE Plasma 5/6 完整支持已落地于未发布主线）**：
-    - **已发布 / 已落地主线（Ubuntu / Kubuntu 22.04 / 24.04 LTS，前向兼容 26.04，CLI 优先，纯标准库零第三方依赖）**：支持 PulseAudio / PipeWire-Pulse 采集（`[audio].linux_source` + `.monitor` 拦截 + 蓝牙 `4.0s` 首帧与无锁取消）、GNOME `gsettings` 与 KDE Plasma 5/6 `kglobalaccel` D-Bus + `$XDG_DATA_HOME/kglobalaccel/*.desktop` 全局快捷键自动化（`agent-voice-input hotkey setup|status|remove`、冲突检测与空闲备选键建议、KDE 外部占键拒覆与卸载防孤儿保护、默认 `F9` / `Shift+F9`）与 `_entry.py` 极速 `toggle`/`cancel` 通道、可选 `tmux` 窗格内快捷键（Wayland/X11 通用精确上下文 + `tmux paste-buffer` 定向落字）、X11 窗口路由与 `xclip`/`xdotool` 自动粘贴及剪贴板恢复（含 `kate`/`kdevelop` 编码应用分类）、Wayland 全局快捷键保守 fail-closed + `wl-copy`、`gdbus` 双槽通知 HUD（原生 Linux 录音红点 `🔴`、GNOME/KDE 实时键名缓存与 Plasma `ExcessNotificationGeneration` 免退避修复）、`pacat`/`pw-cat`（WAV 头）提示音，以及 `install.sh`/`doctor`/`init` 桌面开箱闭环与 SSH 前检保护（注：KDE 默认启用 Klipper 剪贴板历史，经剪贴板投递的口述文本可能进入 Klipper 历史）。
+11. **原生 Ubuntu / Linux 桌面端支持与后续演进（GNOME MVP 已于 `v0.21.0` 发布；KDE Plasma 5/6 完整支持与 Linux `🔴` 录音通知已于 `v0.22.0` 发布）**：
+    - **已发布（Ubuntu / Kubuntu 22.04 / 24.04 LTS，前向兼容 26.04，CLI 优先，纯标准库零第三方依赖）**：支持 PulseAudio / PipeWire-Pulse 采集（`[audio].linux_source` + `.monitor` 拦截 + 蓝牙 `4.0s` 首帧与无锁取消）、GNOME `gsettings` 与 KDE Plasma 5/6 `kglobalaccel` D-Bus + `$XDG_DATA_HOME/kglobalaccel/*.desktop` 全局快捷键自动化（`agent-voice-input hotkey setup|status|remove`、冲突检测与空闲备选键建议、KDE 外部占键拒覆与卸载防孤儿保护、默认 `F9` / `Shift+F9`）与 `_entry.py` 极速 `toggle`/`cancel` 通道、可选 `tmux` 窗格内快捷键（Wayland/X11 通用精确上下文 + `tmux paste-buffer` 定向落字）、X11 窗口路由与 `xclip`/`xdotool` 自动粘贴及剪贴板恢复（含 `kate`/`kdevelop` 编码应用分类）、Wayland 全局快捷键保守 fail-closed + `wl-copy`、`gdbus` 双槽通知 HUD（原生 Linux 录音红点 `🔴`、GNOME/KDE 实时键名缓存与 Plasma `ExcessNotificationGeneration` 免退避修复）、`pacat`/`pw-cat`（WAV 头）提示音，以及 `install.sh`/`doctor`/`init` 桌面开箱闭环与 SSH 前检保护（注：KDE 默认启用 Klipper 剪贴板历史，经剪贴板投递的口述文本可能进入 Klipper 历史）。
     - **待验项（Ubuntu / Kubuntu 26.04 LTS）**：待手头具备 Ubuntu / Kubuntu 26.04 实机后补跑 GNOME 50 / Mutter 50 与 Plasma 6 / `kglobalacceld` 下 `wl-copy` 剪贴板、全局快捷键与 `gdbus` 通知卡片冒烟验收（Kubuntu 26.04 默认 Wayland，X11 自动粘贴需按需装 `plasma-session-x11`）。
     - **后续按需评估项（明确延后，不进当前主线）**：
       - **X11 单键 PTT（`XQueryKeymap`）与 `evdev` 低层按键监听**：避免引入常驻 C-ABI 辅助进程或引导用户加入 `input` 组扩大密码/锁屏安全暴露面，后续按真实需求再评估；
       - **GNOME Shell 扩展（Wayland 活动窗口探测）**：需维护 GNOME 42（legacy imports）与 GNOME 46+（ESM）两套扩展并要求注销重登，待团队明确需要 Wayland 全局键自动识别前台窗口时再评估；
       - **KDE Wayland 非 `tmux` 前台窗口只读探测（窄评估项）**：若未来 KDE Wayland 出现免自写 D-Bus 线协议、无需临时注入 KWin 脚本的标准只读前台探测途径，再评估非 `tmux` 场景下的只读仓库上下文识别；不规划 `wtype` 自动注入粘贴；
       - **Linux 桌面 GUI Agent 应用深度绑定**：当前聚焦 CLI Agent（终端 / `tmux`）与 X11 通用 IDE/应用，后续按需扩展原生 Linux 桌面版 AI 客户端会话绑定。
+12. **非 Coding Agent 场景的个人口述历史上下文与热词演进**：
+    - **阶段一（个人近期口述上下文）**：依托既有本机转录归档（保留 ASR 语音草稿与精修终稿），在脱离 Coding Agent 的普通桌面应用（如微信、IM、浏览器、文档等）口述时，暂不抓取对方消息或无障碍 DOM，先把**用户自己近期说过的话**（按时间窗或前台应用隔离）作为轻量个人上下文喂给精修器，提升连续口述的指代连贯性与识别准确度；
+    - **阶段二（非 Agent 个人日常热词与轻量上下文）**：基于非 Coding Agent 场景的个人口述历史延伸出个人日常热词、人名与高频场景术语整理机制，逐步维护一套独立于 Coding Agent 的轻量个人上下文；全链路严守显式隐私开关、纯本机存储与跨场景防串台边界。
 
 #### 近期架构复评与技术债跟踪
 
@@ -289,7 +292,7 @@
     - **`AgyRefiner` 方案 B（冷启动/重建分批预注入吃满 `200K` 上下文 + 录音期后台预热，按需演进）**：方案 A 将单次 `session/prompt` 压在 `175,000` UTF-8 字节内（纯中文约 `58K` 字符），超长中文会话冷启动或滑窗重建时会舍弃最旧背景块（实测多轮 ACP 续接的 `cachedReadTokens` 几乎覆盖上一轮全部输入、仅差约 `1` token，占当轮总输入比例随第 2/3/4 轮递进约为 `50%` / `67%` / `75%`）。**触发条件**：当真实长会话冷启动/重建频繁触发方案 A 裁剪，且离线回放证据表明被舍弃的较旧术语实质影响纠错准确率时启动评估——在**已确认会话身份的同一 ACP 会话**上按 `< 175 KB` 分批预注入历史块，并叠加录音期后台预热（在现有 `prepare_session` 仅做 `session/list` 暖进程之上进一步前移）以隐藏额外往返耗时。**验收标准**：末尾草稿哨兵 `100%` 存活、离线回放较旧术语召回相对方案 A 有可观测收益、停录到出字延迟不恶化，以及录音取消或切窗后零错绑与零残留。
     - **Stage 1 动态词（技能名 + 8 席文件词干）真音频声学配对评测**：后续在仓外真实录音回放基线上对新引入的 `.agents/skills` 技能名置顶与工作区文件 8 席限额做真音频声学配对 A/B 评测，验证豆包 / 百炼 / Whisper 等渠道下技能名召回收益与零背词退化。
 - **启发式终端 / SSH 会话身份路由接缝专项复评（待专项评估）**：在冷启动上下文与正证据防误绑多轮冷审（R1–R5）过程中，本地 macOS / Linux 终端与远端 SSH 探针（`session_ctx.py` 与 `_remote_probe.py`）在无钩子启发式路由、Claude 续聊/分叉参数意图、远端 `tmux` 归属判定及第 0→1 句交接状态机上反复暴露跨分支接缝；当前虽已通过收敛猜测边界、统一 Darwin Claude 校验与针对性回归逐步收敛，后续需安排专项架构复评，将分散于本地 `/proc`、macOS `ps`/`lsof`、本地 `tmux` 与 SSH `_remote_probe.py` 的「证据等级 → 归属裁决 → 降级/冻结状态转移」抽为统一清晰的单一裁决契约，防止多端平行分支随迭代再次漂移。
-- **全仓时间预算与紧超时阈值系统梳理（发版后专项）**：系统梳理仓库内各类启动编译、会话发现扫描、网络建连与进程探活的时间预算，清晰区分「防真实挂起或慢挂载卡死的宽容安全网」与「过度自我设限、易在慢盘或大索引下误杀正常请求的紧阈值」，优先以条目数/字节数上限与精确短路替代脆性紧时间门槛。
+- **全仓超时与单调共享预算梳理（下一阶段高优专项）**：系统梳理仓库内各类启动编译、会话发现扫描、网络建连、IPC 与进程探活的超时及单调共享时间预算（`outer > inner` 嵌套不变式），清晰区分「防真实挂起或慢挂载卡死的宽容安全网」与「过度自我设限、易在慢盘或大索引下误杀正常请求的紧阈值」，优先以条目数/字节数上限与精确短路替代脆性紧时间门槛。
 - **Ghostty 直投改走标准输入传参（延后项）**：当前 macOS Ghostty 直投通过 `osascript` `argv` 传递口述文本；后续在真实 Ghostty 环境验证 JXA（`osascript -l JavaScript` 读取 `stdin`）对中文、引号与换行符的保真度后，切换为 `stdin` 传参以消除短暂进程命令行参数暴露面（同时避免使用同样可见的环境变量传参）。
 - **平台录音生命周期异步交接复评（已复评结案 · 转为条件触发式前置清理）**：已在 `v0.15.0` 发布后完成专项架构复评，确认 `MacOSPlatform`（`15s` 首帧授权等待、`0.45s` 尾音 `tail_drain`、热插拔自动恢复与 `close()` 收敛）与 `WslPlatform`（跨进程 WASAPI 管道三态写回执与停录/取消代次交接）约 **75%–80%** 属硬件、操作系统与跨进程边界的固有复杂度，当前 Daemon 生产运行路径已达 `0 P0 / 0 P1` 稳定基线；已完成无痛卫生清理（补齐双端状态不变量与锁序注释，并为 `WslPlatform.stop_recording()` 增加 `_expected_gen` 错代保护与 `cancel_recording()` 强杀前 writer 归属复核，闭合仅限平台直调并发的理论 P1）并正式结案。显式单会话状态机重构（macOS `phase`/`stop_intent` + 单一 `_live_recs`、WSL `_WslRecSession`）转为**条件触发式前置清理**，待未来启动「脱离 WSL 的原生 Windows 独立运行」或扩展 macOS 运行期音频采集能力前再分端实施。
 - **`daemon.py` 控制 FIFO 队列与首帧启动/取消状态交接复评（待专项评估）**：在原生 Linux 桌面端多轮冷审（R1–R4）过程中，`daemon.py` 控制套接字 FIFO 队列与跨线程首帧启动/取消的状态交接（`pre_abort_seq`、启动焦点探测后消费队头紧随 `cancel`、平台 `abort_recording_startup` 与 `handle_cancel` 衔接）逐步积累了多处细粒度竞态护栏；后续可做专项复评，评估以更简明的一体化状态机进一步收敛同步复杂度。
