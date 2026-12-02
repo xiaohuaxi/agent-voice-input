@@ -8,7 +8,7 @@
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](https://github.com/xiaohuaxi/agent-voice-input/blob/main/LICENSE)
 
 **Context-aware voice input for coding agents—grounded in your live session, repo, and SSH hosts.**  
-Works across **macOS**, **Windows (WSL 2 / WSL 3)**, and **Ubuntu desktop (GNOME Wayland & X11)** for **Claude Code**, **Codex**, and **Antigravity (`agy`)**, plus desktop IDEs and everyday apps.
+A lightweight local background service (not an IME replacement) for **macOS**, **Windows (WSL 2 / WSL 3)**, and **Ubuntu desktop**, built for **Claude Code**, **Codex**, and **Antigravity (`agy`)**, plus desktop IDEs and everyday apps.
 
 ```text
 🎙️ What you say casually to your terminal:
@@ -19,27 +19,45 @@ Works across **macOS**, **Windows (WSL 2 / WSL 3)**, and **Ubuntu desktop (GNOME
 ❌ Generic OS dictation:
    Uh check the default retry timeout in session router dot pie change it from 5 seconds to 10 seconds actually wait make it 15 seconds and run the unit tests without piping to head
 
-✅ agent-voice-input (grounded in active Agent session & repo, pasted without Enter):
+✅ agent-voice-input (refined with your active Agent session & repo context):
    Check the default of retry_timeout_sec in session_router.py, change it to 15 seconds, and run the unit tests without piping to head.
 ```
 
-- **Transcribe first, refine with real context**: Reads the live session, workspace files, and your personal hotwords from **Claude Code**, **Codex CLI**, **AGY CLI**, and their macOS desktop apps (with 50K block prefix caching), turning rambling speech, mid-sentence self-corrections, and mixed CN/EN identifiers into clean, send-ready prompts.
-- **No wrong-window pastes, no clobbered clipboard**: Locks onto the origin window and checks held modifiers before pasting. Injects directly without touching your clipboard in macOS Ghostty/`tmux`, snapshots and restores whatever error log or screenshot you copied elsewhere, safely falls back to the clipboard with a notification if focus drifts (or under Wayland global shortcuts), and never auto-presses Enter.
-- **Zero cross-repo crosstalk & remote SSH awareness**: Binds strictly to the focused terminal split, `tmux` pane, or whitelisted SSH host (zero remote install, Python `>= 3.10` only), with fail-closed isolation on Wayland—so parallel repos or quick detours to a browser/chat app never mix contexts.
-- **Zero extra refinement cost**: Reuses your existing local **Codex** (auto-selected on ChatGPT subscription login, never Fast) or **AGY** (opt-in) subscription for Stage 2 refinement, alongside mainstream API models and single-hop options.
-- **Pure-stdlib, local-first & agent-friendly**: Zero third-party Python runtime packages (Python `>= 3.10` + host `ffmpeg` + thin native shims, no Electron), local silence gating and failed-clip `retry`, 100% non-interactive `--json` CLI, and no transcripts or context written to disk by default.
+- **Not an IME—a lightweight local background service**: Works alongside your existing input method with **zero dependencies** (Python `>= 3.10` stdlib only, plus host `ffmpeg` and thin native shims—no Electron), **no backend servers**, and **zero telemetry**. Delivers refined text straight into your active window without losing your existing clipboard contents.
+- **Refines with real Coding Agent context**: Automatically reads live session history and project files from **Claude Code**, **Codex CLI**, **AGY CLI**, and their macOS desktop apps (including cold-start prior context on brand-new sessions and 50K-block prefix caching), turning rambling speech, mid-sentence self-corrections, and mixed CN/EN identifiers straight into send-ready prompts.
+- **Let your Agent curate your hotwords**: Maintain a flat personal glossary with pinned terms and mishearing aliases (`personal.txt`), and let your Coding Agent automatically review past transcripts to extract and maintain domain terms and recurring mishearings—so dictation gets sharper on your project jargon over time.
+- **Remote SSH session awareness**: When SSHing from a macOS or Windows terminal into a remote Linux dev box, add the host to your local whitelist to pull remote Agent session context into refinement with **zero remote installation** (only Python `>= 3.10` on the remote host).
+- **Two-stage vs. single-hop & local subscription reuse**: Defaults to **two-stage** (dedicated ASR + context-aware LLM refiner) and also supports **single-hop** (one multimodal model goes straight from audio + context to refined text). Because single-hop currently works on only a handful of multimodal models, cannot mix dedicated ASR with local subscriptions or fall back to an ASR draft, and can cost more without `< 50K` cache writes, two-stage remains recommended for routine Chinese/technical or long dictation. For Stage 2 refinement, local **Codex** subscription login is reused automatically under `auto`, while **`agy`** requires explicit opt-in (`refiner.provider = "agy"`, since the tool never probes whether you are logged into or subscribed to AGY) and defaults to the fast, lightweight **`gemini-4-hydrogen`** model.
 
 ---
 
 ## Platform Support
 
-| Platform | Status | Hotkey & Feedback | Delivery & Context Scope |
+| Platform | Status | Hotkey & Feedback | Delivery & Scope |
 | :--- | :---: | :--- | :--- |
-| **macOS** *(Apple Silicon / Intel)* | Full | **Right Command** (`RCommand` on MacBook) / **Right Ctrl** (`RControl` on desktop Mac) · Retina bottom capsule HUD with live waveform | Direct zero-clipboard injection in Ghostty/`tmux`, focus-locked auto-paste + clipboard restore elsewhere; CLI agents + **Claude Desktop**, **Antigravity Desktop**, and **ChatGPT/Codex Desktop** |
-| **Windows via WSL 2 / WSL 3** | Full | **Right Ctrl** (`RControl`) globally across Windows · Native HiDPI capsule HUD | Run the daemon inside WSL 2 / WSL 3 to dictate globally into **Windows Terminal and any Windows GUI app** with auto-paste & clipboard restore *(native WASAPI mic capture)* |
-| **Ubuntu Desktop** *(22.04 / 24.04 LTS verified; 26.04 LTS forward-compatible)* | GNOME *(Wayland & X11)* | **`F9`** / **`Shift+F9`** zero-root shortcuts (`gsettings`) + native desktop notifications | CLI-first: **`Alt+V`** inside `tmux` gives exact repo context & direct `tmux` paste on both Wayland & X11; Wayland global `F9` conservatively copies to clipboard (`wl-copy`) to prevent crosstalk; X11 supports focus-verified auto-paste & restore |
+| **macOS** *(Apple Silicon / Intel)* | `✅` Full | **Right Command** (`RCommand` on MacBook) / **Right Ctrl** (`RControl` on desktop Mac) · Retina capsule HUD | Direct zero-clipboard injection in Ghostty & `tmux`, auto-paste elsewhere; CLI agents + macOS **Claude / Antigravity / ChatGPT·Codex Desktop** |
+| **Windows (via WSL 2 / WSL 3)** | `✅` Full | Global **Right Ctrl** (`RControl`) across Windows · Native HiDPI capsule HUD | Run the daemon inside WSL 2 / WSL 3 to dictate globally into **Windows Terminal and any Windows GUI app** *(native WASAPI mic capture)* |
+| **Native Ubuntu Desktop** *(22.04 / 24.04 LTS verified; 26.04 LTS forward-compatible)* | GNOME *(Wayland & X11)* | **`F9`** / **`Shift+F9`** zero-root shortcuts (`gsettings`) + native desktop notifications | `tmux` **`Alt+V`** gives exact repo context & direct `tmux` paste on both Wayland & X11; X11 global `F9` auto-pastes; Wayland global `F9` copies via `wl-copy` · **KDE Plasma** in progress |
 
-> **Not supported / Planned**: **WSL 1** and **standalone Windows without WSL** are not supported. Native **KDE Plasma** shortcut integration is planned *(usable today via manual System Settings shortcuts from `hotkey setup` + `tmux` `Alt+V`)*. Full terminal/IDE matrix: [Compatibility Matrix & User Guide](https://github.com/xiaohuaxi/agent-voice-input/blob/main/docs/guide.md).
+> **Not supported / In progress**: **WSL 1** and **standalone Windows without WSL** are not supported. Native **KDE Plasma** shortcut automation is in progress *(usable today via manual System Settings shortcuts from `hotkey setup` + `tmux` `Alt+V`)*.
+
+---
+
+## Terminal & Agent Compatibility
+
+`✅` Hardware-verified on real devices · `🧪` CI or code-supported, awaiting more real-device feedback
+
+| Category | Terminals & Clients | Status | Notes |
+| :--- | :--- | :---: | :--- |
+| **CLI Coding Agents** | **Claude Code**, **Codex CLI**, **Antigravity CLI (`agy`)** | `✅` | Live session & repo context, cold-start prior, and zero-install remote SSH awareness |
+| **Verified Terminals** | **macOS Ghostty**, **Windows Terminal (WSL 2/3)**, **Local & Remote `tmux`** | `✅` | Daily-driven on real hardware *(Ghostty & `tmux` support direct zero-clipboard injection on macOS/Linux)* |
+| **macOS Desktop Apps** | **Claude Desktop** *(Code & Cowork)*, **Antigravity Desktop**, **ChatGPT / Codex Desktop** | `✅` | Hardware-verified on macOS with read-only local session binding *(Windows desktop editions: `🧪`)* |
+| **Other macOS Terminals** | `Terminal.app`, `iTerm2`, `WezTerm`, `Kitty`, `Alacritty`, `Warp`, `Hyper`, `Rio`, `Tabby` | `🧪` | Built-in detection (`Terminal.app` tab `tty`, `iTerm2` zero-prompt Automation + PTY fallback) |
+| **Linux Desktop Terminals** | `GNOME Terminal`, `Ptyxis` / `Console`, `Konsole`, `Ghostty`, `Kitty`, `Alacritty`, `WezTerm`, `Foot`, `xterm` | `🧪` | Ubuntu 22.04 / 24.04 headless CI verified (`Xvfb` + `openbox` + `xterm`, Weston Wayland, GNOME `gsettings`, `tmux`) |
+| **Other Windows Terminals & SSH Clients** | `WezTerm`, `Alacritty`, `Ghostty`, `Tabby`, `Hyper`, `Rio`, `Warp`, `Mintty`, `PuTTY`, `KiTTY`, `MobaXterm`, `Xshell`, `WindTerm`, `SecureCRT`, `Termius`, `Electerm` | `🧪` | Built-in paste-chord routing (`Ctrl+Shift+V` / `Shift+Insert`) and remote SSH awareness |
+| **Desktop IDEs** | `VS Code`, `Cursor`, `Windsurf`, `Zed`, `JetBrains`, `Xcode`, `Sublime Text` | `🧪` | Workspace `git status` & filename context via title / `AXDocument` *(browsers, IM, and notes also work out of the box in `general` mode)* |
+
+Tried any `🧪` terminal above or another Linux distro on real hardware? Please [open an Issue or PR](https://github.com/xiaohuaxi/agent-voice-input/issues) to let us know—we'll gladly upgrade it to `✅` once confirmed. Full details: [User Guide & Compatibility Matrix](https://github.com/xiaohuaxi/agent-voice-input/blob/main/docs/guide.md).
 
 ---
 
@@ -48,9 +66,9 @@ Works across **macOS**, **Windows (WSL 2 / WSL 3)**, and **Ubuntu desktop (GNOME
 | Stage | Group | Built-in Providers & Default Models | Key / Login |
 | :--- | :--- | :--- | :--- |
 | **Stage 1: ASR** *(Speech-to-Text)* | Recommended | **`dashscope`** (`qwen3-asr-flash`, 150 hotwords, best CN / mixed CN–EN · [Bailian](https://bailian.console.aliyun.com/)), **`openrouter`** (`microsoft/mai-transcribe-2`, ~$0.10/hr · [Keys](https://openrouter.ai/keys)), **`doubao`** (`bigmodel`), **`openai`** (`gpt-transcribe`), **`deepseek`** (`deepseek-asr`) | 1 vendor API key *(auto-detected via `provider = "auto"`)* |
-| **Stage 1: ASR** | Single-Hop & More | **`gemini`** (`gemini-3.7-flash`, native single-hop audio + context; also DashScope `qwen3.8-omni-flash`, OpenAI `gpt-audio-1.5` / `gpt-audio-mini`), **`groq`** (`whisper-large-v3-turbo` `🧪`), **`siliconflow`** (`FunAudioLLM/SenseVoiceSmall` `🧪`), **`openai-compatible`** (`gpt-4o-mini-transcribe` + `base_url` `🧪`) | Vendor key *(loopback `openai-compatible` needs no key)* |
-| **Stage 2: Refiner** *(Context Refinement)* | Zero Extra API Cost *(Local Subscription)* | **`codex`** (`gpt-6-luna` — auto-reused first by `auto` on ChatGPT subscription login, never Fast) · **`agy`** (`gemini-4-hydrogen` — opt-in via `refiner.provider = "agy"`) | Existing local `codex` / `agy` CLI login |
-| **Stage 2: Refiner** | API Models | **`openrouter`** (`google/gemini-3.8-flash`, also routes Claude/OpenAI/Gemini), **`openai`** (`gpt-6-luna`), **`gemini`** (`gemini-3.7-flash`), **`deepseek`** (`deepseek-flash`), **`dashscope`** (`qwen3.8-flash`), **`volcengine`** (`doubao-seed-2-0-mini-260428`), **`groq`** (`llama-3.3-70b-versatile` `🧪`), **`siliconflow`** (`Qwen/Qwen2.5-7B-Instruct` `🧪`), **`openai-compatible`** (`🧪`), or **`off`** | Matching API key *(or 1-key two-stage via `openrouter` / `openai` / `deepseek` / `dashscope`)* |
+| **Stage 1: ASR** | Single-Hop & More | **`gemini`** (`gemini-3.7-flash`, native single-hop; also DashScope `qwen3.8-omni-flash`, OpenAI `gpt-audio-1.5` / `gpt-audio-mini`), **`groq`** (`whisper-large-v3-turbo` `🧪`), **`siliconflow`** (`FunAudioLLM/SenseVoiceSmall` `🧪`), **`openai-compatible`** (`gpt-4o-mini-transcribe` + `base_url` `🧪`) | Vendor key *(loopback `openai-compatible` needs no key)* |
+| **Stage 2: Refiner** *(Context Refinement)* | Zero Extra API Cost *(Local Subscription)* | **`codex`** (`gpt-6-luna` — auto-reused first under `auto` on ChatGPT subscription login) · **`agy`** (`gemini-4-hydrogen` — explicit opt-in via `refiner.provider = "agy"`) | Existing local `codex` / `agy` CLI login |
+| **Stage 2: Refiner** | API Models | **`openrouter`** (`google/gemini-3.8-flash`), **`openai`** (`gpt-6-luna`), **`gemini`** (`gemini-3.7-flash`), **`deepseek`** (`deepseek-flash`), **`dashscope`** (`qwen3.8-flash`), **`volcengine`** (`doubao-seed-2-0-mini-260428`), **`groq`** (`llama-3.3-70b-versatile` `🧪`), **`siliconflow`** (`Qwen/Qwen2.5-7B-Instruct` `🧪`), **`openai-compatible`** (`🧪`), or **`off`** | Matching API key *(or 1-key two-stage via `openrouter` / `openai` / `deepseek` / `dashscope`)* |
 
 Full 13-provider matrix, `auto` routing rules, and `config.toml` recipes: [Providers & Models Guide](https://github.com/xiaohuaxi/agent-voice-input/blob/main/docs/providers.md).
 
@@ -95,8 +113,8 @@ agent-voice-input init
 # 2) Uncomment and add 1 ASR key in ~/.agent-voice-input/.env
 #    Mainland China: DASHSCOPE_API_KEY (Bailian) or DEEPSEEK_API_KEY
 #    Global:         OPENROUTER_API_KEY, OPENAI_API_KEY, or GEMINI_API_KEY
-#    (Local `codex` ChatGPT subscription login is auto-reused first by `auto`, never Fast;
-#     to reuse local `agy`, set `refiner.provider = "agy"` explicitly in config.toml.)
+#    (Local `codex` ChatGPT subscription login is auto-reused under `auto`;
+#     to reuse local `agy` with `gemini-4-hydrogen`, set `refiner.provider = "agy"` in config.toml.)
 
 # 3) Verify connectivity & start daemon (first run compiles native shim on macOS / WSL)
 agent-voice-input doctor --ping && agent-voice-input start
@@ -108,11 +126,11 @@ agent-voice-input doctor --ping && agent-voice-input start
 
 ---
 
-## Privacy & Security Commitments
+## Privacy & Security
 
 - **No Author Servers, Zero Telemetry**: Audio and context go directly from your machine to the provider you explicitly configure (Apache-2.0 open source).
-- **No Audio or Transcripts Stored by Default**: Logs, `status`, and `diag.jsonl` redact secrets and never write speech text, session context, or hotwords. Only failed/cancelled-in-flight clips stash briefly in `failed/` (`0600`, 24h TTL, max 10) for `retry`; optional `[archive]` (`save_transcripts` / `save_audio`) is off by default, `0700`/`0600`, and gitignored.
-- **Least-Privilege Context Reads**: Reads only focused window metadata, plain-text CLI logs, and read-only AGY/Codex/Claude local session indexes—never VS Code/Cursor `state.vscdb` or chat/browser DOM trees. Coding mode sends only recent active dialogue and `git status`/shallow filenames (never your full repo); SSH probing queries only whitelisted hosts with zero remote keys.
+- **No Audio or Transcripts Stored by Default**: Logs, `status`, and `diag.jsonl` redact secrets and never write speech text, session context, or hotwords. Only failed/cancelled-in-flight clips stash briefly in `failed/` (`0600`, 24h TTL, max 10) for `retry`; optional `[archive]` (`save_transcripts` / `save_audio`, used for Agent-assisted hotword review) is off by default, `0700`/`0600`, and gitignored.
+- **Least-Privilege Context Reads**: Reads only focused window metadata, plain-text CLI logs, and read-only AGY/Codex/Claude local session indexes—never VS Code/Cursor `state.vscdb` or chat/browser DOM trees. Coding mode sends only recent active dialogue and `git status`/shallow filenames; SSH probing queries only whitelisted hosts with zero remote keys.
 
 ---
 
@@ -132,7 +150,7 @@ agent-voice-input integrate [--status] [--dry-run] [--json]   # Optional multi-w
 agent-voice-input key-test                                    # Inspect raw key scancodes / modifiers
 ```
 
-- **Personal hotwords**: Edit `~/.agent-voice-input/hotwords/personal.txt` (or run `agent-voice-input hotwords add Term --pin --alias ...`) to pin project names and fix recurring mishearings; hot-reloads immediately. See [AI-driven hotword review (zh-CN)](https://github.com/xiaohuaxi/agent-voice-input/blob/main/docs/hotwords-ai-driven-review.md).
+- **Personal hotwords & AI review**: Edit `~/.agent-voice-input/hotwords/personal.txt` (or run `agent-voice-input hotwords add Term --pin --alias ...`) to pin names and fix recurring mishearings; hot-reloads immediately. See [AI-driven hotword review (zh-CN)](https://github.com/xiaohuaxi/agent-voice-input/blob/main/docs/hotwords-ai-driven-review.md).
 - **Upgrade / Uninstall**: Upgrade with `uv tool upgrade agent-voice-input && agent-voice-input restart`. Uninstall program *(keeps personal config & hotwords)*: `agent-voice-input stop && uv tool uninstall agent-voice-input` *(optional: `integrate --uninstall` first)*; for full cleanup (`~/.agent-voice-input/`, `~/.cache/agent-voice-input/`, `~/Library/Caches/agent-voice-input/`, `%LOCALAPPDATA%\agent-voice-input\cache`), see the [uninstall checklist](https://github.com/xiaohuaxi/agent-voice-input/blob/main/docs/guide.md#auto-start-upgrade-uninstall--file-locations).
 - **Terminal auto-start** *(verify manual `doctor --ping && start` first; never use macOS `launchd`)*: Add to `~/.zshrc` or `~/.bashrc` (standalone primary terminals only—skips SSH, `$TMUX`, and IDE terminals):
   ```bash
