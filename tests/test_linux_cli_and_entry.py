@@ -543,18 +543,100 @@ class TestLinuxCliSubcommands(unittest.TestCase):
                 self.assertEqual(cli_mod.main(["hotkey", "remove"]), 0)
             self.assertIn("removed 1 GNOME custom shortcut", out_rm.getvalue())
 
-            # 2. KDE Plasma prints System Settings instructions
+            # 2. KDE Plasma setup / conflict (with suggested_binding) / status / remove
             kde_env = {**gnome_env, "XDG_CURRENT_DESKTOP": "KDE"}
             out_kde = io.StringIO()
             with (
                 mock.patch.object(cli_mod.sys, "platform", "linux"),
                 mock.patch.dict(os.environ, kde_env, clear=True),
                 mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=False),
+                mock.patch(
+                    "agent_voice_input.linux_hotkeys.setup_kde_hotkeys",
+                    return_value={
+                        "ok": True,
+                        "toggle_binding": "F9",
+                        "cancel_binding": "Shift+F9",
+                        "toggle_command": "/usr/local/bin/agent-voice-input toggle --desktop-hotkey",
+                        "cancel_command": "/usr/local/bin/agent-voice-input cancel",
+                        "paths": ["/tmp/agent-voice-input-toggle.desktop"],
+                        "conflicts": [],
+                        "error": "",
+                    },
+                ) as m_kde_setup,
                 mock.patch("sys.stdout", out_kde),
             ):
                 self.assertEqual(cli_mod.main(["hotkey", "setup"]), 0)
-            self.assertIn("KDE System Settings", out_kde.getvalue())
+            m_kde_setup.assert_called_once()
+            self.assertIn("KDE Plasma", out_kde.getvalue())
+            self.assertIn("Dolphin", out_kde.getvalue())
             self.assertIn("toggle --desktop-hotkey", out_kde.getvalue())
+
+            # KDE external conflict prints owner, force rejection note, and suggested free key
+            err_kde_conf = io.StringIO()
+            with (
+                mock.patch.object(cli_mod.sys, "platform", "linux"),
+                mock.patch.dict(os.environ, kde_env, clear=True),
+                mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=False),
+                mock.patch(
+                    "agent_voice_input.linux_hotkeys.setup_kde_hotkeys",
+                    return_value={
+                        "ok": False,
+                        "error": "hotkey_conflict",
+                        "conflicts": [
+                            {
+                                "slot": "toggle",
+                                "source": "Fake External App",
+                                "component": "fake-external.desktop",
+                                "binding": "F10",
+                            }
+                        ],
+                        "suggested_binding": "Meta+Shift+V",
+                        "force_rejected": True,
+                        "paths": [],
+                    },
+                ),
+                mock.patch("sys.stderr", err_kde_conf),
+            ):
+                self.assertEqual(cli_mod.main(["hotkey", "setup", "--binding", "F10", "--force"]), 1)
+            self.assertIn("Fake External App", err_kde_conf.getvalue())
+            self.assertIn("Meta+Shift+V", err_kde_conf.getvalue())
+            self.assertIn("--force", err_kde_conf.getvalue())
+
+            # KDE status + remove
+            out_kde_st = io.StringIO()
+            with (
+                mock.patch.object(cli_mod.sys, "platform", "linux"),
+                mock.patch.dict(os.environ, kde_env, clear=True),
+                mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=False),
+                mock.patch(
+                    "agent_voice_input.linux_hotkeys.get_kde_hotkey_status",
+                    return_value={
+                        "ok": True,
+                        "configured": True,
+                        "toggle": {"registered": True, "binding": "F9", "command": "/bin/avi", "command_valid": True},
+                        "cancel": {"registered": True, "binding": "Shift+F9", "command": "/bin/avi", "command_valid": True},
+                        "conflicts": [],
+                    },
+                ),
+                mock.patch("sys.stdout", out_kde_st),
+            ):
+                self.assertEqual(cli_mod.main(["hotkey", "status"]), 0)
+            self.assertIn("KDE Plasma", out_kde_st.getvalue())
+            self.assertIn("F9", out_kde_st.getvalue())
+
+            out_kde_rm = io.StringIO()
+            with (
+                mock.patch.object(cli_mod.sys, "platform", "linux"),
+                mock.patch.dict(os.environ, kde_env, clear=True),
+                mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=False),
+                mock.patch(
+                    "agent_voice_input.linux_hotkeys.remove_kde_hotkeys",
+                    return_value={"ok": True, "removed_paths": ["/tmp/a.desktop", "/tmp/b.desktop"], "remaining_paths": [], "error": ""},
+                ),
+                mock.patch("sys.stdout", out_kde_rm),
+            ):
+                self.assertEqual(cli_mod.main(["hotkey", "remove"]), 0)
+            self.assertIn("removed 2 KDE Plasma shortcut", out_kde_rm.getvalue())
 
         # 3. macOS gives clear non-Linux message
         out_mac = io.StringIO()
@@ -1193,6 +1275,105 @@ class TestLinuxCliSubcommands(unittest.TestCase):
             self.assertEqual(cli_mod._ensure_tmux_conf_hotkey(tmux_conf, gnome_env), "kept")
             self.assertEqual(tmux_conf.read_text(encoding="utf-8"), first_text)
 
+            # 4. KDE Plasma init runs full hotkey setup + optional tmux Alt+V onboarding (no early return)
+            kde_home = Path(td) / "kde_home"
+            kde_home.mkdir()
+            kde_env = {**gnome_env, "HOME": str(kde_home), "XDG_CURRENT_DESKTOP": "KDE"}
+            kde_answers = iter(["y", "y"])
+            out_kde_init = io.StringIO()
+            with (
+                mock.patch.object(cli_mod.sys, "platform", "linux"),
+                mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=False),
+                mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
+                mock.patch("agent_voice_input._tmux.resolve_tmux_bin", return_value="/usr/bin/tmux"),
+                mock.patch(
+                    "agent_voice_input.linux_hotkeys.setup_kde_hotkeys",
+                    return_value={"ok": True, "toggle_binding": "F9", "cancel_binding": "Shift+F9"},
+                ) as m_kde_init,
+                mock.patch("sys.stdout", out_kde_init),
+            ):
+                self.assertEqual(
+                    cli_mod._cmd_init(env=kde_env, home_dir=kde_home, input_fn=lambda _p: next(kde_answers)),
+                    0,
+                )
+            m_kde_init.assert_called_once()
+            self.assertIn("registered KDE Plasma shortcuts", out_kde_init.getvalue())
+            kde_tmux = kde_home / ".tmux.conf"
+            self.assertTrue(kde_tmux.is_file())
+            self.assertIn(cli_mod._TMUX_SHORTCUT_MARKER, kde_tmux.read_text(encoding="utf-8"))
+
+    def test_doctor_kde_real_hotkey_status_and_no_gsettings_required(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td) / "home"
+            home.mkdir()
+            (home / ".agent-voice-input").mkdir()
+            (home / ".agent-voice-input" / "config.toml").write_text("", encoding="utf-8")
+            kde_info = _make_linux_probe(
+                session_kind="wayland",
+                desktop="kde",
+                tools={
+                    "ffmpeg": "/usr/bin/ffmpeg",
+                    "pactl": "/usr/bin/pactl",
+                    "wl_copy": "/usr/bin/wl-copy",
+                    "xclip": "",
+                    "xdotool": "",
+                    "xprop": "",
+                    "gdbus": "/usr/bin/gdbus",
+                    "gsettings": "",
+                    "tmux": "/usr/bin/tmux",
+                    "pacat": "/usr/bin/pacat",
+                    "pw_cat": "",
+                },
+                hotkey_status={
+                    "ok": True,
+                    "gdbus_available": True,
+                    "configured": True,
+                    "toggle": {"registered": True, "binding": "F9", "command": "/bin/avi", "command_valid": True},
+                    "cancel": {"registered": True, "binding": "Shift+F9", "command": "/bin/avi", "command_valid": True},
+                    "conflicts": [],
+                },
+            )
+            out_ok = io.StringIO()
+            with (
+                mock.patch.object(cli_mod.sys, "platform", "linux"),
+                mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=False),
+                mock.patch("agent_voice_input.platform_linux.probe_linux_host", return_value=kde_info),
+                mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
+                mock.patch("agent_voice_input.control_ipc.probe_daemon_status", return_value={"ok": False}),
+                mock.patch("sys.stdout", out_ok),
+            ):
+                cli_mod._cmd_doctor(Config(), {"HOME": str(home), "OPENAI_API_KEY": "sk-test"})
+            txt_ok = out_ok.getvalue()
+            self.assertIn("[hotkey]    OK KDE Plasma global shortcut (toggle=F9, cancel=Shift+F9)", txt_ok)
+            self.assertNotIn("libglib2.0-bin", txt_ok)
+            self.assertNotIn("gsettings", txt_ok)
+
+            # Unconfigured KDE -> WARN + Fix + Next suggests hotkey setup && start
+            kde_unreg = dict(
+                kde_info,
+                hotkey_status={
+                    "ok": True,
+                    "gdbus_available": True,
+                    "configured": False,
+                    "toggle": {},
+                    "cancel": {},
+                    "conflicts": [],
+                },
+            )
+            out_warn = io.StringIO()
+            with (
+                mock.patch.object(cli_mod.sys, "platform", "linux"),
+                mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=False),
+                mock.patch("agent_voice_input.platform_linux.probe_linux_host", return_value=kde_unreg),
+                mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
+                mock.patch("agent_voice_input.control_ipc.probe_daemon_status", return_value={"ok": False}),
+                mock.patch("sys.stdout", out_warn),
+            ):
+                cli_mod._cmd_doctor(Config(), {"HOME": str(home), "OPENAI_API_KEY": "sk-test"})
+            txt_warn = out_warn.getvalue()
+            self.assertIn("[hotkey]    WARN KDE Plasma global shortcut not registered yet", txt_warn)
+            self.assertIn("Next: run 'agent-voice-input hotkey setup && agent-voice-input start'", txt_warn)
+
     def test_key_test_native_linux_and_once_headless_guard(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             headless_env = {"HOME": td, "AGENT_VOICE_INPUT_RUNTIME_DIR": td}
@@ -1310,10 +1491,30 @@ class TestLinuxCliSubcommands(unittest.TestCase):
             self.assertIn("sudo dnf install -y ffmpeg", p_fed.stdout)
 
             # When all Wayland tools exist -> prints ready instead of sudo apt install
-            for tool in ("ffmpeg", "pactl", "wl-copy", "gdbus", "gsettings", "tmux"):
+            for tool in ("ffmpeg", "pactl", "wl-copy", "gdbus", "tmux"):
                 tp = fake_bin / tool
                 tp.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
                 tp.chmod(0o755)
+            # KDE Plasma MUST NOT require gsettings (gdbus alone suffices)
+            kde_wl_env = {**wl_env, "XDG_CURRENT_DESKTOP": "KDE"}
+            p_kde_ready = subprocess.run(
+                ["/bin/sh", str(script), "--dry-run"], env=kde_wl_env, capture_output=True, text=True
+            )
+            self.assertEqual(p_kde_ready.returncode, 0, p_kde_ready.stderr)
+            self.assertIn("Host dependencies (wayland): ready", p_kde_ready.stdout)
+            self.assertNotIn("libglib2.0-bin", p_kde_ready.stdout)
+
+            # GNOME still requires gsettings in addition to gdbus
+            gnome_wl_env = {**wl_env, "XDG_CURRENT_DESKTOP": "ubuntu:GNOME"}
+            p_gnome_miss = subprocess.run(
+                ["/bin/sh", str(script), "--dry-run"], env=gnome_wl_env, capture_output=True, text=True
+            )
+            self.assertEqual(p_gnome_miss.returncode, 0, p_gnome_miss.stderr)
+            self.assertIn("libglib2.0-bin", p_gnome_miss.stdout)
+
+            gs_tp = fake_bin / "gsettings"
+            gs_tp.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            gs_tp.chmod(0o755)
             p_ready = subprocess.run(["/bin/sh", str(script), "--dry-run"], env=wl_env, capture_output=True, text=True)
             self.assertEqual(p_ready.returncode, 0, p_ready.stderr)
             self.assertIn("Host dependencies (wayland): ready", p_ready.stdout)

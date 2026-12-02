@@ -1,7 +1,10 @@
-"""GNOME custom keybinding executor (``gsettings``) for native Linux desktop hosts.
+"""Native Linux desktop hotkey executors (GNOME ``gsettings`` & KDE Plasma ``kglobalaccel``).
 
-Tier 3 platform helper: manages deterministic relocatable custom keybinding paths
-for ``agent-voice-input`` without touching user-defined ``custom0``/``custom1`` slots.
+Tier 3 platform helper:
+- GNOME: manages deterministic relocatable custom keybinding paths without touching user slots.
+- KDE Plasma 5/6 (Wayland & X11): manages atomic ``X-AgentVoiceInput-Managed=1`` ``.desktop``
+  entries under ``$XDG_DATA_HOME/kglobalaccel/`` and registers bindings via ``gdbus`` against
+  ``org.kde.kglobalaccel``.
 """
 from __future__ import annotations
 
@@ -9,8 +12,10 @@ import os
 from pathlib import Path
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
+import tempfile
 import time
 from typing import Any, Callable, Mapping, Sequence
 
@@ -20,14 +25,33 @@ from .linux_env import (
     AVI_GNOME_TOGGLE_PATH,
     DEFAULT_GNOME_CANCEL_BINDING,
     DEFAULT_GNOME_TOGGLE_BINDING,
+    DEFAULT_KDE_CANCEL_BINDING,
+    DEFAULT_KDE_TOGGLE_BINDING,
     GNOME_CUSTOM_KEYBINDING_SCHEMA,
     GNOME_MEDIA_KEYS_SCHEMA,
+    KDE_CANCEL_COMPONENT,
+    KDE_CANCEL_FRIENDLY_NAME,
+    KDE_FALLBACK_BINDING_CANDIDATES,
+    KDE_TOGGLE_COMPONENT,
+    KDE_TOGGLE_FRIENDLY_NAME,
+    detect_linux_desktop,
     escape_gvariant_string,
     find_gnome_binding_conflicts,
     format_gsettings_str_list,
+    format_kde_desktop_entry,
+    format_kde_exec_line,
+    format_kde_key_tuple,
+    is_kde_no_such_component_error,
+    is_managed_kde_desktop_entry,
     merge_gnome_custom_keybinding_paths,
     normalize_gnome_accel,
+    normalize_kde_accel,
+    parse_accel_to_qt_key,
+    parse_desktop_exec_line,
     parse_gsettings_str_list,
+    parse_kde_action_list,
+    parse_kde_shortcut_keys,
+    qt_key_to_display_label,
     remove_gnome_custom_keybinding_paths,
 )
 
@@ -42,12 +66,24 @@ _OWNED_KEYBINDING_PATHS: tuple[str, str] = (
     AVI_GNOME_TOGGLE_PATH,
     AVI_GNOME_CANCEL_PATH,
 )
+_OWNED_KDE_COMPONENTS: tuple[str, str] = (
+    KDE_TOGGLE_COMPONENT,
+    KDE_CANCEL_COMPONENT,
+)
 _PASSTHROUGH_ENV_KEYS: tuple[str, ...] = (
     "AGENT_VOICE_INPUT_HOME",
     "AGENT_VOICE_INPUT_CONFIG",
     "AGENT_VOICE_INPUT_RUNTIME_DIR",
 )
 _DEFAULT_GSETTINGS_BUDGET_SEC: float = 4.0
+_DEFAULT_KDE_STATUS_BUDGET_SEC: float = 4.0
+_DEFAULT_KDE_SETUP_BUDGET_SEC: float = 8.0
+_KDE_UNLOAD_POLL_TIMEOUT_SEC: float = 2.0
+_KDE_UNLOAD_POLL_INTERVAL_SEC: float = 0.08
+_KDE_DBUS_DEST = "org.kde.kglobalaccel"
+_KDE_DBUS_PATH = "/kglobalaccel"
+_KDE_DBUS_IFACE = "org.kde.KGlobalAccel"
+_UNSET_BINDING = object()
 
 
 def _step_timeout(
@@ -158,13 +194,13 @@ def resolve_cli_executable(
     return py_exe
 
 
-def build_gnome_hotkey_command(
+def build_hotkey_argv(
     subcommand_args: Sequence[str],
     *,
     env: Mapping[str, str] | None = None,
     cli_path: str | Path | None = None,
-) -> str:
-    """Build a shell-safe absolute command string for ``gsd-media-keys`` (preserving custom AVI env vars)."""
+) -> list[str]:
+    """Build an absolute argv list for desktop hotkey triggers (preserving custom AVI path env vars)."""
     src_env = os.environ if env is None else env
     exe = resolve_cli_executable(src_env, cli_path=cli_path)
     cmd_parts: list[str] = []
@@ -184,7 +220,18 @@ def build_gnome_hotkey_command(
     else:
         cmd_parts.append(exe)
     cmd_parts.extend(str(a) for a in subcommand_args)
-    return " ".join(shlex.quote(tok) for tok in cmd_parts)
+    return cmd_parts
+
+
+def build_gnome_hotkey_command(
+    subcommand_args: Sequence[str],
+    *,
+    env: Mapping[str, str] | None = None,
+    cli_path: str | Path | None = None,
+) -> str:
+    """Build a shell-safe absolute command string for ``gsd-media-keys`` (preserving custom AVI env vars)."""
+    argv = build_hotkey_argv(subcommand_args, env=env, cli_path=cli_path)
+    return " ".join(shlex.quote(tok) for tok in argv)
 
 
 def _is_command_executable_valid(command: str) -> bool:
@@ -699,11 +746,909 @@ def remove_gnome_hotkeys(
     }
 
 
+# ---------------------------------------------------------------------------
+# KDE Plasma kglobalaccel executor (Plasma 5.24 / 5.27 / 6, Wayland & X11)
+# ---------------------------------------------------------------------------
+
+
+def _resolve_gdbus_bin(env: Mapping[str, str]) -> str:
+    found = shutil.which("gdbus", path=env.get("PATH"))
+    if found:
+        return found
+    if "PATH" not in env:
+        for cand in ("/usr/bin/gdbus", "/usr/local/bin/gdbus"):
+            if os.path.isfile(cand) and os.access(cand, os.X_OK):
+                return cand
+    return ""
+
+
+def _run_gdbus(
+    gdbus_bin: str,
+    args: Sequence[str],
+    *,
+    env: Mapping[str, str],
+    deadline: float | None = None,
+    cap_sec: float = 1.0,
+    run_fn: Callable[..., subprocess.CompletedProcess[Any]] | None = None,
+) -> subprocess.CompletedProcess[str] | None:
+    timeout = _step_timeout(cap_sec, deadline)
+    if timeout is None:
+        return None
+    runner = subprocess.run if run_fn is None else run_fn
+    try:
+        return runner(
+            [gdbus_bin, *args],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            env=dict(env),
+            timeout=timeout,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def _kde_kglobalaccel_call(
+    gdbus_bin: str,
+    method: str,
+    *gvariant_args: str,
+    env: Mapping[str, str],
+    deadline: float | None = None,
+    cap_sec: float = 1.0,
+    run_fn: Callable[..., subprocess.CompletedProcess[Any]] | None = None,
+) -> subprocess.CompletedProcess[str] | None:
+    return _run_gdbus(
+        gdbus_bin,
+        [
+            "call",
+            "--session",
+            "--dest",
+            _KDE_DBUS_DEST,
+            "--object-path",
+            _KDE_DBUS_PATH,
+            "--method",
+            f"{_KDE_DBUS_IFACE}.{method}",
+            *gvariant_args,
+        ],
+        env=env,
+        deadline=deadline,
+        cap_sec=cap_sec,
+        run_fn=run_fn,
+    )
+
+
+def _resolve_kde_kglobalaccel_dir(env: Mapping[str, str]) -> Path:
+    xdg_data = (env.get("XDG_DATA_HOME") or "").strip()
+    if xdg_data:
+        return Path(os.path.expanduser(xdg_data)) / "kglobalaccel"
+    home = (env.get("HOME") or os.path.expanduser("~") or "").strip()
+    return Path(os.path.expanduser(home)) / ".local" / "share" / "kglobalaccel"
+
+
+def _inspect_kde_desktop_file(path: Path) -> tuple[bool, bool, str, str]:
+    """Safely inspect a KDE ``.desktop`` file without following symlinks.
+
+    Returns ``(exists, is_managed, exec_line, error)``.
+    """
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return False, False, "", ""
+    except OSError as exc:
+        return False, False, "", f"cannot inspect {path}: {exc}"
+    if stat.S_ISLNK(st.st_mode):
+        return True, False, "", f"refusing symlink desktop entry: {path}"
+    if not stat.S_ISREG(st.st_mode):
+        return True, False, "", f"refusing non-regular file: {path}"
+    try:
+        content = path.read_text(encoding="utf-8", errors="replace")
+    except OSError as exc:
+        return True, False, "", f"cannot read {path}: {exc}"
+    managed = is_managed_kde_desktop_entry(content)
+    return True, managed, parse_desktop_exec_line(content), ""
+
+
+def _atomic_write_kde_desktop_file(path: Path, content: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=str(path.parent),
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as fh:
+            tmp_path = Path(fh.name)
+            fh.write(content)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.chmod(tmp_path, 0o600)
+        os.replace(tmp_path, path)
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def _kde_query_action_list(
+    gdbus_bin: str,
+    qt_key: int,
+    *,
+    env: Mapping[str, str],
+    deadline: float | None,
+    run_fn: Callable[..., subprocess.CompletedProcess[Any]] | None,
+) -> tuple[bool, tuple[str, str, str, str] | None, str]:
+    """Query ``org.kde.KGlobalAccel.actionList(([qt_key, 0, 0, 0],))`` (KF5.92/5.115/KF6 safe)."""
+    proc = _kde_kglobalaccel_call(
+        gdbus_bin,
+        "actionList",
+        format_kde_key_tuple(qt_key),
+        env=env,
+        deadline=deadline,
+        cap_sec=0.8,
+        run_fn=run_fn,
+    )
+    if proc is None:
+        return False, None, "gdbus actionList timed out or failed to execute"
+    if proc.returncode != 0:
+        err = (proc.stderr or proc.stdout or f"rc={proc.returncode}").strip()
+        return False, None, redact_secrets(err, env)
+    return True, parse_kde_action_list(proc.stdout or ""), ""
+
+
+def _kde_query_shortcut_keys(
+    gdbus_bin: str,
+    component: str,
+    friendly_name: str,
+    *,
+    env: Mapping[str, str],
+    deadline: float | None,
+    run_fn: Callable[..., subprocess.CompletedProcess[Any]] | None,
+) -> tuple[bool, list[int], str]:
+    action_id = format_gsettings_str_list([component, "_launch", friendly_name, friendly_name])
+    proc = _kde_kglobalaccel_call(
+        gdbus_bin,
+        "shortcutKeys",
+        action_id,
+        env=env,
+        deadline=deadline,
+        cap_sec=0.8,
+        run_fn=run_fn,
+    )
+    if proc is None:
+        return False, [], "gdbus shortcutKeys timed out or failed to execute"
+    if proc.returncode != 0:
+        err = (proc.stderr or proc.stdout or f"rc={proc.returncode}").strip()
+        return False, [], redact_secrets(err, env)
+    return True, parse_kde_shortcut_keys(proc.stdout or ""), ""
+
+
+def _kde_wait_component_unloaded(
+    gdbus_bin: str,
+    component: str,
+    *,
+    env: Mapping[str, str],
+    deadline: float | None,
+    run_fn: Callable[..., subprocess.CompletedProcess[Any]] | None,
+    poll_interval: float = _KDE_UNLOAD_POLL_INTERVAL_SEC,
+) -> bool:
+    """Wait until ``getComponent(component)`` returns ``NoSuchComponent`` (~0.6s KF5 delay)."""
+    now = time.monotonic()
+    wait_until = now + _KDE_UNLOAD_POLL_TIMEOUT_SEC
+    if deadline is not None:
+        wait_until = min(wait_until, deadline)
+    comp_arg = escape_gvariant_string(component)
+    while True:
+        proc = _kde_kglobalaccel_call(
+            gdbus_bin,
+            "getComponent",
+            comp_arg,
+            env=env,
+            deadline=wait_until,
+            cap_sec=0.5,
+            run_fn=run_fn,
+        )
+        if proc is None:
+            return False
+        if proc.returncode != 0 and is_kde_no_such_component_error(proc.stderr or ""):
+            return True
+        rem = wait_until - time.monotonic()
+        if rem <= 0.0:
+            return False
+        time.sleep(min(poll_interval, rem))
+
+
+def _kde_find_free_suggestion(
+    gdbus_bin: str,
+    *,
+    exclude_qt_keys: set[int],
+    env: Mapping[str, str],
+    deadline: float | None,
+    run_fn: Callable[..., subprocess.CompletedProcess[Any]] | None,
+) -> str:
+    for cand in KDE_FALLBACK_BINDING_CANDIDATES:
+        qt_key = parse_accel_to_qt_key(cand)
+        if qt_key is None or qt_key in exclude_qt_keys:
+            continue
+        ok_q, owner, _err = _kde_query_action_list(
+            gdbus_bin, qt_key, env=env, deadline=deadline, run_fn=run_fn
+        )
+        if ok_q and owner is None:
+            return normalize_kde_accel(cand)
+    return ""
+
+
+def get_kde_hotkey_status(
+    env: Mapping[str, str] | None = None,
+    *,
+    deadline: float | None = None,
+    run_fn: Callable[..., subprocess.CompletedProcess[Any]] | None = None,
+) -> dict[str, Any]:
+    """Inspect current KDE Plasma ``kglobalaccel`` registration and desktop entry validity (read-only)."""
+    src_env = os.environ if env is None else env
+    eff_deadline = (
+        deadline if deadline is not None else (time.monotonic() + _DEFAULT_KDE_STATUS_BUDGET_SEC)
+    )
+    kga_dir = _resolve_kde_kglobalaccel_dir(src_env)
+    toggle_path = kga_dir / KDE_TOGGLE_COMPONENT
+    cancel_path = kga_dir / KDE_CANCEL_COMPONENT
+
+    def _empty_slot(comp: str, p: Path, friendly: str) -> dict[str, Any]:
+        return {
+            "registered": False,
+            "component": comp,
+            "path": str(p),
+            "name": friendly,
+            "command": "",
+            "binding": "",
+            "bindings": [],
+            "command_valid": False,
+            "managed": False,
+        }
+
+    gdbus_bin = _resolve_gdbus_bin(src_env)
+    if not gdbus_bin:
+        return {
+            "ok": False,
+            "gdbus_available": False,
+            "gdbus_bin": "",
+            "configured": False,
+            "toggle": _empty_slot(KDE_TOGGLE_COMPONENT, toggle_path, KDE_TOGGLE_FRIENDLY_NAME),
+            "cancel": _empty_slot(KDE_CANCEL_COMPONENT, cancel_path, KDE_CANCEL_FRIENDLY_NAME),
+            "conflicts": [],
+            "existing_paths": [],
+            "error": "gdbus not found (install libglib2.0-bin)",
+        }
+
+    ok_t, t_keys, err_t = _kde_query_shortcut_keys(
+        gdbus_bin,
+        KDE_TOGGLE_COMPONENT,
+        KDE_TOGGLE_FRIENDLY_NAME,
+        env=src_env,
+        deadline=eff_deadline,
+        run_fn=run_fn,
+    )
+    if not ok_t:
+        return {
+            "ok": False,
+            "gdbus_available": True,
+            "gdbus_bin": gdbus_bin,
+            "configured": False,
+            "toggle": _empty_slot(KDE_TOGGLE_COMPONENT, toggle_path, KDE_TOGGLE_FRIENDLY_NAME),
+            "cancel": _empty_slot(KDE_CANCEL_COMPONENT, cancel_path, KDE_CANCEL_FRIENDLY_NAME),
+            "conflicts": [],
+            "existing_paths": [],
+            "error": err_t,
+        }
+
+    ok_c, c_keys, err_c = _kde_query_shortcut_keys(
+        gdbus_bin,
+        KDE_CANCEL_COMPONENT,
+        KDE_CANCEL_FRIENDLY_NAME,
+        env=src_env,
+        deadline=eff_deadline,
+        run_fn=run_fn,
+    )
+    if not ok_c:
+        return {
+            "ok": False,
+            "gdbus_available": True,
+            "gdbus_bin": gdbus_bin,
+            "configured": False,
+            "toggle": _empty_slot(KDE_TOGGLE_COMPONENT, toggle_path, KDE_TOGGLE_FRIENDLY_NAME),
+            "cancel": _empty_slot(KDE_CANCEL_COMPONENT, cancel_path, KDE_CANCEL_FRIENDLY_NAME),
+            "conflicts": [],
+            "existing_paths": [],
+            "error": err_c,
+        }
+
+    def _build_slot(comp: str, p: Path, friendly: str, keys: list[int]) -> dict[str, Any]:
+        exists, managed, exec_line, _err = _inspect_kde_desktop_file(p)
+        labels = [lbl for k in keys if (lbl := qt_key_to_display_label(k))]
+        cmd = exec_line if (exists and managed) else ""
+        return {
+            "registered": bool(labels),
+            "component": comp,
+            "path": str(p),
+            "name": friendly,
+            "command": cmd,
+            "binding": labels[0] if labels else "",
+            "bindings": labels,
+            "command_valid": bool(exists and managed and _is_command_executable_valid(cmd)),
+            "managed": bool(exists and managed),
+        }
+
+    toggle_slot = _build_slot(KDE_TOGGLE_COMPONENT, toggle_path, KDE_TOGGLE_FRIENDLY_NAME, t_keys)
+    cancel_slot = _build_slot(KDE_CANCEL_COMPONENT, cancel_path, KDE_CANCEL_FRIENDLY_NAME, c_keys)
+    existing_paths = [
+        slot["path"] for slot in (toggle_slot, cancel_slot) if slot["managed"]
+    ]
+    conflicts: list[dict[str, str]] = []
+    if t_keys and c_keys and (set(t_keys) & set(c_keys)):
+        conflicts.append(
+            {
+                "slot": "cancel",
+                "source": KDE_TOGGLE_COMPONENT,
+                "binding": cancel_slot["binding"],
+            }
+        )
+
+    configured = bool(
+        toggle_slot["registered"] and toggle_slot["binding"] and toggle_slot["command"]
+    )
+    return {
+        "ok": True,
+        "gdbus_available": True,
+        "gdbus_bin": gdbus_bin,
+        "configured": configured,
+        "toggle": toggle_slot,
+        "cancel": cancel_slot,
+        "conflicts": conflicts,
+        "existing_paths": existing_paths,
+        "error": "",
+    }
+
+
+def setup_kde_hotkeys(
+    *,
+    binding: str = DEFAULT_KDE_TOGGLE_BINDING,
+    cancel_binding: str | None = DEFAULT_GNOME_CANCEL_BINDING,
+    cli_path: str | Path | None = None,
+    env: Mapping[str, str] | None = None,
+    force: bool = False,
+    deadline: float | None = None,
+    run_fn: Callable[..., subprocess.CompletedProcess[Any]] | None = None,
+) -> dict[str, Any]:
+    """Idempotently register KDE Plasma global shortcuts via ``.desktop`` + ``org.kde.kglobalaccel``."""
+    src_env = os.environ if env is None else env
+    eff_deadline = (
+        deadline if deadline is not None else (time.monotonic() + _DEFAULT_KDE_SETUP_BUDGET_SEC)
+    )
+    gdbus_bin = _resolve_gdbus_bin(src_env)
+    if not gdbus_bin:
+        return {
+            "ok": False,
+            "error": "gdbus not found (install libglib2.0-bin)",
+            "conflicts": [],
+            "paths": [],
+        }
+
+    clean_toggle = (binding or "").strip()
+    toggle_qt = parse_accel_to_qt_key(clean_toggle)
+    if toggle_qt is None:
+        return {
+            "ok": False,
+            "error": f"invalid KDE accelerator binding: {binding!r}",
+            "conflicts": [],
+            "paths": [],
+        }
+    toggle_norm = normalize_kde_accel(clean_toggle)
+
+    clean_cancel = (cancel_binding or "").strip()
+    cancel_qt: int | None = None
+    cancel_norm = ""
+    if clean_cancel:
+        cancel_qt = parse_accel_to_qt_key(clean_cancel)
+        if cancel_qt is None:
+            return {
+                "ok": False,
+                "error": f"invalid KDE cancel accelerator binding: {cancel_binding!r}",
+                "conflicts": [],
+                "paths": [],
+            }
+        cancel_norm = normalize_kde_accel(clean_cancel)
+        if cancel_qt == toggle_qt:
+            return {
+                "ok": False,
+                "error": "hotkey_conflict",
+                "conflicts": [
+                    {
+                        "slot": "cancel",
+                        "source": KDE_TOGGLE_COMPONENT,
+                        "binding": cancel_norm,
+                    }
+                ],
+                "paths": [],
+            }
+
+    try:
+        toggle_exec = format_kde_exec_line(
+            build_hotkey_argv(["toggle", "--desktop-hotkey"], env=src_env, cli_path=cli_path)
+        )
+        cancel_exec = (
+            format_kde_exec_line(build_hotkey_argv(["cancel"], env=src_env, cli_path=cli_path))
+            if clean_cancel
+            else ""
+        )
+    except ValueError as exc:
+        return {
+            "ok": False,
+            "error": redact_secrets(str(exc), src_env),
+            "conflicts": [],
+            "paths": [],
+        }
+
+    kga_dir = _resolve_kde_kglobalaccel_dir(src_env)
+    toggle_path = kga_dir / KDE_TOGGLE_COMPONENT
+    cancel_path = kga_dir / KDE_CANCEL_COMPONENT
+
+    slots_plan: list[tuple[str, str, str, int, str, str, Path]] = [
+        (
+            "toggle",
+            KDE_TOGGLE_COMPONENT,
+            KDE_TOGGLE_FRIENDLY_NAME,
+            toggle_qt,
+            toggle_norm,
+            toggle_exec,
+            toggle_path,
+        )
+    ]
+    if clean_cancel and cancel_qt is not None:
+        slots_plan.append(
+            (
+                "cancel",
+                KDE_CANCEL_COMPONENT,
+                KDE_CANCEL_FRIENDLY_NAME,
+                cancel_qt,
+                cancel_norm,
+                cancel_exec,
+                cancel_path,
+            )
+        )
+
+    # 1. Inspect existing .desktop files (refuse symlinks or unmanaged files).
+    need_pre_unregister: list[str] = []
+    for _slot_name, comp, _friendly, _qt, _norm, new_exec, dpath in slots_plan:
+        exists, managed, old_exec, inspect_err = _inspect_kde_desktop_file(dpath)
+        if inspect_err:
+            return {"ok": False, "error": inspect_err, "conflicts": [], "paths": []}
+        if exists and not managed:
+            return {
+                "ok": False,
+                "error": f"refusing to overwrite unmanaged KDE desktop entry: {dpath}",
+                "conflicts": [],
+                "paths": [],
+            }
+        if exists and old_exec != new_exec:
+            need_pre_unregister.append(comp)
+
+    # 2. Check external key conflicts via actionList (NEVER globalShortcutsByKey).
+    conflicts: list[dict[str, str]] = []
+    for slot_name, comp, _friendly, qt_key, norm_b, _exec, _dpath in slots_plan:
+        ok_al, owner, err_al = _kde_query_action_list(
+            gdbus_bin, qt_key, env=src_env, deadline=eff_deadline, run_fn=run_fn
+        )
+        if not ok_al:
+            return {"ok": False, "error": err_al, "conflicts": [], "paths": []}
+        if owner is not None:
+            owner_comp, owner_act, owner_friendly, _act_friendly = owner
+            if owner_comp not in _OWNED_KDE_COMPONENTS:
+                conflicts.append(
+                    {
+                        "slot": slot_name,
+                        "source": owner_friendly or owner_comp,
+                        "component": owner_comp,
+                        "action": owner_act,
+                        "binding": norm_b,
+                    }
+                )
+            elif owner_comp != comp and owner_comp not in need_pre_unregister:
+                # Key is held by our other owned component (e.g. swapping toggle/cancel): unload first.
+                need_pre_unregister.append(owner_comp)
+
+    if conflicts:
+        # REDLINE: Even with force=True, refuse to overwrite external KDE component bindings.
+        exclude = {toggle_qt} | ({cancel_qt} if cancel_qt is not None else set())
+        suggested = _kde_find_free_suggestion(
+            gdbus_bin,
+            exclude_qt_keys=exclude,
+            env=src_env,
+            deadline=eff_deadline,
+            run_fn=run_fn,
+        )
+        return {
+            "ok": False,
+            "error": "hotkey_conflict",
+            "conflicts": conflicts,
+            "suggested_binding": suggested,
+            "force_rejected": bool(force),
+            "paths": [],
+        }
+
+    # 3. Unload any owned component whose Exec= changed (or whose key is being swapped).
+    for comp in need_pre_unregister:
+        proc_un = _kde_kglobalaccel_call(
+            gdbus_bin,
+            "unregister",
+            escape_gvariant_string(comp),
+            escape_gvariant_string("_launch"),
+            env=src_env,
+            deadline=eff_deadline,
+            cap_sec=0.8,
+            run_fn=run_fn,
+        )
+        if proc_un is None or (
+            proc_un.returncode != 0 and not is_kde_no_such_component_error(proc_un.stderr or "")
+        ):
+            err_txt = (
+                (proc_un.stderr or proc_un.stdout or f"rc={proc_un.returncode}").strip()
+                if proc_un is not None
+                else "gdbus unregister timed out"
+            )
+            return {
+                "ok": False,
+                "error": redact_secrets(f"failed unregistering {comp}: {err_txt}", src_env),
+                "conflicts": [],
+                "paths": [],
+            }
+        if not _kde_wait_component_unloaded(
+            gdbus_bin, comp, env=src_env, deadline=eff_deadline, run_fn=run_fn
+        ):
+            return {
+                "ok": False,
+                "error": (
+                    f"KDE kglobalaccel component {comp} did not unload in time after Exec= update; "
+                    "retry or log out and back in"
+                ),
+                "conflicts": [],
+                "paths": [],
+            }
+
+    # 4. Write managed .desktop files, register via doRegister -> unregister('') -> setForeignShortcutKeys, and verify readback.
+    written_paths: list[str] = []
+    for _slot_name, comp, friendly, qt_key, _norm_b, exec_line, dpath in slots_plan:
+        try:
+            _atomic_write_kde_desktop_file(
+                dpath, format_kde_desktop_entry(name=friendly, exec_line=exec_line)
+            )
+        except OSError as exc:
+            return {
+                "ok": False,
+                "error": redact_secrets(f"failed writing {dpath}: {exc}", src_env),
+                "conflicts": [],
+                "paths": written_paths,
+            }
+        written_paths.append(str(dpath))
+
+        reg_id = format_gsettings_str_list([comp, "", friendly, ""])
+        p_reg = _kde_kglobalaccel_call(
+            gdbus_bin,
+            "doRegister",
+            reg_id,
+            env=src_env,
+            deadline=eff_deadline,
+            cap_sec=0.8,
+            run_fn=run_fn,
+        )
+        if p_reg is None or p_reg.returncode != 0:
+            err_txt = (
+                (p_reg.stderr or p_reg.stdout or f"rc={p_reg.returncode}").strip()
+                if p_reg is not None
+                else "gdbus doRegister timed out"
+            )
+            return {
+                "ok": False,
+                "error": redact_secrets(f"failed doRegister for {comp}: {err_txt}", src_env),
+                "conflicts": [],
+                "paths": written_paths,
+            }
+
+        p_clr = _kde_kglobalaccel_call(
+            gdbus_bin,
+            "unregister",
+            escape_gvariant_string(comp),
+            escape_gvariant_string(""),
+            env=src_env,
+            deadline=eff_deadline,
+            cap_sec=0.8,
+            run_fn=run_fn,
+        )
+        if p_clr is None or (
+            p_clr.returncode != 0 and not is_kde_no_such_component_error(p_clr.stderr or "")
+        ):
+            err_txt = (
+                (p_clr.stderr or p_clr.stdout or f"rc={p_clr.returncode}").strip()
+                if p_clr is not None
+                else "gdbus unregister('') timed out"
+            )
+            return {
+                "ok": False,
+                "error": redact_secrets(f"failed clearing placeholder for {comp}: {err_txt}", src_env),
+                "conflicts": [],
+                "paths": written_paths,
+            }
+
+        launch_id = format_gsettings_str_list([comp, "_launch", friendly, friendly])
+        keys_gv = f"[{format_kde_key_tuple(qt_key)}]"
+        p_set = _kde_kglobalaccel_call(
+            gdbus_bin,
+            "setForeignShortcutKeys",
+            launch_id,
+            keys_gv,
+            env=src_env,
+            deadline=eff_deadline,
+            cap_sec=0.8,
+            run_fn=run_fn,
+        )
+        if p_set is None or p_set.returncode != 0:
+            err_txt = (
+                (p_set.stderr or p_set.stdout or f"rc={p_set.returncode}").strip()
+                if p_set is not None
+                else "gdbus setForeignShortcutKeys timed out"
+            )
+            return {
+                "ok": False,
+                "error": redact_secrets(f"failed setting KDE shortcut for {comp}: {err_txt}", src_env),
+                "conflicts": [],
+                "paths": written_paths,
+            }
+
+        # Mandatory readback verification (catches silent zero-key [0, 0, 0, 0] rejection).
+        ok_rb, actual_keys, err_rb = _kde_query_shortcut_keys(
+            gdbus_bin, comp, friendly, env=src_env, deadline=eff_deadline, run_fn=run_fn
+        )
+        if not ok_rb or qt_key not in actual_keys:
+            detail = err_rb or f"expected Qt key {qt_key}, got {actual_keys!r}"
+            return {
+                "ok": False,
+                "error": redact_secrets(
+                    f"KDE shortcut readback verification failed for {comp}: {detail}", src_env
+                ),
+                "conflicts": [],
+                "paths": written_paths,
+            }
+
+    # 5. If --no-cancel, cleanly unregister and delete managed cancel entry.
+    if not clean_cancel:
+        c_exists, c_managed, _c_exec, c_err = _inspect_kde_desktop_file(cancel_path)
+        p_un_c = _kde_kglobalaccel_call(
+            gdbus_bin,
+            "unregister",
+            escape_gvariant_string(KDE_CANCEL_COMPONENT),
+            escape_gvariant_string("_launch"),
+            env=src_env,
+            deadline=eff_deadline,
+            cap_sec=0.8,
+            run_fn=run_fn,
+        )
+        unreg_c_ok = p_un_c is not None and (
+            p_un_c.returncode == 0 or is_kde_no_such_component_error(p_un_c.stderr or "")
+        )
+        if unreg_c_ok and c_exists and c_managed and not c_err:
+            try:
+                cancel_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    return {
+        "ok": True,
+        "toggle_binding": toggle_norm,
+        "cancel_binding": cancel_norm if clean_cancel else "",
+        "toggle_command": toggle_exec,
+        "cancel_command": cancel_exec if clean_cancel else "",
+        "paths": written_paths,
+        "conflicts": [],
+        "error": "",
+    }
+
+
+def remove_kde_hotkeys(
+    *,
+    env: Mapping[str, str] | None = None,
+    deadline: float | None = None,
+    run_fn: Callable[..., subprocess.CompletedProcess[Any]] | None = None,
+) -> dict[str, Any]:
+    """Remove only ``agent-voice-input`` KDE shortcuts: strictly ``unregister`` BEFORE deleting ``.desktop``."""
+    src_env = os.environ if env is None else env
+    eff_deadline = (
+        deadline if deadline is not None else (time.monotonic() + _DEFAULT_KDE_STATUS_BUDGET_SEC)
+    )
+    gdbus_bin = _resolve_gdbus_bin(src_env)
+    if not gdbus_bin:
+        return {
+            "ok": False,
+            "removed_paths": [],
+            "remaining_paths": [],
+            "error": "gdbus not found (install libglib2.0-bin)",
+        }
+
+    kga_dir = _resolve_kde_kglobalaccel_dir(src_env)
+    removed_paths: list[str] = []
+    remaining_paths: list[str] = []
+    errors: list[str] = []
+
+    for comp in _OWNED_KDE_COMPONENTS:
+        dpath = kga_dir / comp
+        p_un = _kde_kglobalaccel_call(
+            gdbus_bin,
+            "unregister",
+            escape_gvariant_string(comp),
+            escape_gvariant_string("_launch"),
+            env=src_env,
+            deadline=eff_deadline,
+            cap_sec=0.8,
+            run_fn=run_fn,
+        )
+        if p_un is None:
+            errors.append(f"gdbus unregister timed out for {comp}")
+            if dpath.exists():
+                remaining_paths.append(str(dpath))
+            continue
+        if p_un.returncode != 0 and not is_kde_no_such_component_error(p_un.stderr or ""):
+            err_txt = (p_un.stderr or p_un.stdout or f"rc={p_un.returncode}").strip()
+            errors.append(redact_secrets(f"unregister {comp}: {err_txt}", src_env))
+            if dpath.exists():
+                remaining_paths.append(str(dpath))
+            continue
+
+        unreg_true = p_un.returncode == 0 and "(true" in (p_un.stdout or "").lower()
+        exists, managed, _exec, inspect_err = _inspect_kde_desktop_file(dpath)
+        if inspect_err:
+            errors.append(inspect_err)
+            remaining_paths.append(str(dpath))
+            continue
+        if exists and managed:
+            try:
+                dpath.unlink()
+                removed_paths.append(str(dpath))
+            except OSError as exc:
+                errors.append(f"failed removing {dpath}: {exc}")
+                remaining_paths.append(str(dpath))
+        elif exists and not managed:
+            remaining_paths.append(str(dpath))
+        elif unreg_true:
+            removed_paths.append(comp)
+
+    if errors:
+        return {
+            "ok": False,
+            "removed_paths": removed_paths,
+            "remaining_paths": remaining_paths,
+            "error": "; ".join(errors),
+        }
+    return {
+        "ok": True,
+        "removed_paths": removed_paths,
+        "remaining_paths": remaining_paths,
+        "error": "",
+    }
+
+
+# ---------------------------------------------------------------------------
+# Unified native Linux desktop hotkey dispatch (GNOME + KDE Plasma)
+# ---------------------------------------------------------------------------
+
+
+def get_linux_hotkey_status(
+    env: Mapping[str, str] | None = None,
+    *,
+    deadline: float | None = None,
+    run_fn: Callable[..., subprocess.CompletedProcess[Any]] | None = None,
+) -> dict[str, Any]:
+    """Dispatch read-only hotkey status inspection by detected Linux desktop (GNOME vs KDE)."""
+    desktop = detect_linux_desktop(env)
+    if desktop == "gnome":
+        return get_gnome_hotkey_status(env=env, deadline=deadline, run_fn=run_fn)
+    if desktop == "kde":
+        return get_kde_hotkey_status(env=env, deadline=deadline, run_fn=run_fn)
+    return {
+        "ok": False,
+        "skipped": True,
+        "configured": False,
+        "error": f"automatic hotkey status not supported for desktop={desktop!r}",
+    }
+
+
+def setup_linux_hotkeys(
+    *,
+    binding: str | None = None,
+    cancel_binding: str | None | object = _UNSET_BINDING,
+    cli_path: str | Path | None = None,
+    env: Mapping[str, str] | None = None,
+    force: bool = False,
+    deadline: float | None = None,
+    run_fn: Callable[..., subprocess.CompletedProcess[Any]] | None = None,
+) -> dict[str, Any]:
+    """Dispatch desktop hotkey registration by detected Linux desktop (GNOME vs KDE)."""
+    desktop = detect_linux_desktop(env)
+    if desktop == "gnome":
+        eff_binding = (binding or "").strip() or DEFAULT_GNOME_TOGGLE_BINDING
+        eff_cancel = (
+            DEFAULT_GNOME_CANCEL_BINDING
+            if cancel_binding is _UNSET_BINDING
+            else (str(cancel_binding) if cancel_binding is not None else None)
+        )
+        return setup_gnome_hotkeys(
+            binding=eff_binding,
+            cancel_binding=eff_cancel,
+            cli_path=cli_path,
+            env=env,
+            force=force,
+            deadline=deadline,
+            run_fn=run_fn,
+        )
+    if desktop == "kde":
+        eff_binding = (binding or "").strip() or DEFAULT_KDE_TOGGLE_BINDING
+        eff_cancel = (
+            DEFAULT_KDE_CANCEL_BINDING
+            if cancel_binding is _UNSET_BINDING
+            else (str(cancel_binding) if cancel_binding is not None else None)
+        )
+        return setup_kde_hotkeys(
+            binding=eff_binding,
+            cancel_binding=eff_cancel,
+            cli_path=cli_path,
+            env=env,
+            force=force,
+            deadline=deadline,
+            run_fn=run_fn,
+        )
+    return {
+        "ok": False,
+        "error": f"automatic hotkey setup not supported for desktop={desktop!r}",
+        "conflicts": [],
+        "paths": [],
+    }
+
+
+def remove_linux_hotkeys(
+    *,
+    env: Mapping[str, str] | None = None,
+    deadline: float | None = None,
+    run_fn: Callable[..., subprocess.CompletedProcess[Any]] | None = None,
+) -> dict[str, Any]:
+    """Dispatch desktop hotkey removal by detected Linux desktop (GNOME vs KDE)."""
+    desktop = detect_linux_desktop(env)
+    if desktop == "gnome":
+        return remove_gnome_hotkeys(env=env, deadline=deadline, run_fn=run_fn)
+    if desktop == "kde":
+        return remove_kde_hotkeys(env=env, deadline=deadline, run_fn=run_fn)
+    return {
+        "ok": False,
+        "removed_paths": [],
+        "remaining_paths": [],
+        "error": f"automatic hotkey removal not supported for desktop={desktop!r}",
+    }
+
+
 __all__ = [
     "GNOME_CONFLICT_SCHEMAS",
     "build_gnome_hotkey_command",
+    "build_hotkey_argv",
     "get_gnome_hotkey_status",
+    "get_kde_hotkey_status",
+    "get_linux_hotkey_status",
     "remove_gnome_hotkeys",
+    "remove_kde_hotkeys",
+    "remove_linux_hotkeys",
     "resolve_cli_executable",
     "setup_gnome_hotkeys",
+    "setup_kde_hotkeys",
+    "setup_linux_hotkeys",
 ]

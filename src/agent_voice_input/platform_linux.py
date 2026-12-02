@@ -62,7 +62,9 @@ from .linux_env import (
     filter_non_monitor_sources,
     format_gnome_accel_for_display,
     format_gvariant_hints_dict,
+    format_kde_accel_for_display,
     is_bluetooth_source,
+    is_kde_notification_throttled_error,
     is_monitor_source_name,
     is_x11_modifier_held,
     parse_gdbus_notify_id,
@@ -76,8 +78,14 @@ from .linux_env import (
 )
 from .linux_hotkeys import (
     get_gnome_hotkey_status,
+    get_kde_hotkey_status,
+    get_linux_hotkey_status,
     remove_gnome_hotkeys,
+    remove_kde_hotkeys,
+    remove_linux_hotkeys,
     setup_gnome_hotkeys,
+    setup_kde_hotkeys,
+    setup_linux_hotkeys,
 )
 from .platform_common import (
     FfmpegWavRecorder,
@@ -1040,18 +1048,26 @@ class LinuxPlatform:
                 self._source_refresh_inflight = False
 
     # ------------------------------------------------------------------
-    # GNOME shortcut label cache (60s TTL, non-blocking for HUD hot path)
+    # Desktop shortcut label cache (60s TTL, GNOME & KDE Plasma, non-blocking for HUD hot path)
     # ------------------------------------------------------------------
 
-    def _probe_gnome_hotkey_label_sync(self, *, timeout_sec: float = 0.6) -> str:
-        if self.session.kind not in ("wayland", "x11") or self.session.desktop != "gnome":
+    def _probe_hotkey_label_sync(self, *, timeout_sec: float = 0.6) -> str:
+        if self.session.kind not in ("wayland", "x11") or self.session.desktop not in (
+            "gnome",
+            "kde",
+        ):
             with self._hotkey_label_lock:
                 self._hotkey_label_ts = time.monotonic()
                 self._hotkey_label = ""
             return ""
         deadline = time.monotonic() + max(0.05, float(timeout_sec))
+        is_kde = self.session.desktop == "kde"
         try:
-            st = get_gnome_hotkey_status(env=self.env, deadline=deadline)
+            st = (
+                get_kde_hotkey_status(env=self.env, deadline=deadline)
+                if is_kde
+                else get_gnome_hotkey_status(env=self.env, deadline=deadline)
+            )
         except Exception:
             st = {"ok": False}
         now = time.monotonic()
@@ -1060,16 +1076,22 @@ class LinuxPlatform:
             if st.get("ok"):
                 if st.get("configured"):
                     raw_b = str((st.get("toggle") or {}).get("binding") or "")
-                    self._hotkey_label = format_gnome_accel_for_display(raw_b)
+                    self._hotkey_label = (
+                        format_kde_accel_for_display(raw_b)
+                        if is_kde
+                        else format_gnome_accel_for_display(raw_b)
+                    )
                 else:
                     self._hotkey_label = ""
             return self._hotkey_label
+
+    _probe_gnome_hotkey_label_sync = _probe_hotkey_label_sync
 
     def _schedule_hotkey_label_refresh(self) -> None:
         if (
             self._closed
             or self.session.kind not in ("wayland", "x11")
-            or self.session.desktop != "gnome"
+            or self.session.desktop not in ("gnome", "kde")
         ):
             return
         with self._hotkey_label_lock:
@@ -1080,7 +1102,7 @@ class LinuxPlatform:
         def _refresh() -> None:
             try:
                 if not self._closed:
-                    self._probe_gnome_hotkey_label_sync(timeout_sec=0.6)
+                    self._probe_hotkey_label_sync(timeout_sec=0.6)
             except Exception:
                 pass
             finally:
@@ -1096,7 +1118,10 @@ class LinuxPlatform:
                 self._hotkey_label_refresh_inflight = False
 
     def _get_cached_hotkey_label(self) -> str:
-        if self.session.kind not in ("wayland", "x11") or self.session.desktop != "gnome":
+        if self.session.kind not in ("wayland", "x11") or self.session.desktop not in (
+            "gnome",
+            "kde",
+        ):
             return ""
         now = time.monotonic()
         with self._hotkey_label_lock:
@@ -2395,6 +2420,9 @@ class LinuxPlatform:
                     hotkey=rec_hotkey_label,
                     trigger_mode="tap_toggle",
                 )
+                if st == "recording" and eff_text.startswith("● "):
+                    # Native Linux desktop notifications lack macOS/WSL2 colored capsules; use 🔴 for visibility.
+                    eff_text = "🔴 " + eff_text[2:]
             if bg_count > 0 and st == "recording" and eff_layer == "main":
                 eff_text = f"{eff_text} (+{int(bg_count)})"
 
@@ -2479,6 +2507,10 @@ class LinuxPlatform:
         except (OSError, subprocess.SubprocessError):
             return False, None
         if proc.returncode != 0:
+            if is_kde_notification_throttled_error(proc.stderr or ""):
+                # Plasma libnotificationmanager rejects identical notifications within 1s;
+                # treat as a no-op success preserving replaces_id without entering backoff.
+                return True, (replaces_id if replaces_id > 0 else None)
             return False, None
         return True, parse_gdbus_notify_id(proc.stdout or "")
 
@@ -2877,12 +2909,17 @@ def probe_linux_host(
     else:
         info["pulse_error"] = "pactl not found (install pulseaudio-utils)"
 
-    # 2. GNOME hotkey status (cap 500ms, desktop GNOME only)
+    # 2. Desktop hotkey status (cap 500ms, GNOME or KDE Plasma)
     if sess.kind in ("wayland", "x11"):
-        if sess.desktop == "gnome":
+        if sess.desktop in ("gnome", "kde"):
             hk_cap = _step_timeout(0.5, eff_deadline)
             if hk_cap is not None:
-                info["hotkey_status"] = get_gnome_hotkey_status(
+                hk_fn = (
+                    get_gnome_hotkey_status
+                    if sess.desktop == "gnome"
+                    else get_kde_hotkey_status
+                )
+                info["hotkey_status"] = hk_fn(
                     env=eff_env, deadline=min(eff_deadline, time.monotonic() + hk_cap)
                 )
             else:
@@ -2970,8 +3007,14 @@ __all__ = [
     "X11_PASTE_SETTLE_SEC",
     "X11_RESTORE_MIN_REMAINING_SEC",
     "get_gnome_hotkey_status",
+    "get_kde_hotkey_status",
+    "get_linux_hotkey_status",
     "probe_linux_host",
     "remove_gnome_hotkeys",
+    "remove_kde_hotkeys",
+    "remove_linux_hotkeys",
     "setup_gnome_hotkeys",
+    "setup_kde_hotkeys",
+    "setup_linux_hotkeys",
     "validate_linux_desktop_session",
 ]

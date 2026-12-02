@@ -46,6 +46,16 @@ from agent_voice_input.linux_env import (  # noqa: E402
     AVI_GNOME_TOGGLE_PATH,
     DEFAULT_GNOME_CANCEL_BINDING,
     DEFAULT_GNOME_TOGGLE_BINDING,
+    DEFAULT_KDE_CANCEL_BINDING,
+    DEFAULT_KDE_TOGGLE_BINDING,
+    KDE_CANCEL_COMPONENT,
+    KDE_FALLBACK_BINDING_CANDIDATES,
+    KDE_MANAGED_DESKTOP_MARKER,
+    KDE_TOGGLE_COMPONENT,
+    QT_ALT_MOD,
+    QT_CTRL_MOD,
+    QT_META_MOD,
+    QT_SHIFT_MOD,
     X11_CONTROL_MASK,
     X11_MOD1_MASK,
     X11_MOD4_MASK,
@@ -59,20 +69,33 @@ from agent_voice_input.linux_env import (  # noqa: E402
     format_gnome_accel_for_display,
     format_gsettings_str_list,
     format_gvariant_hints_dict,
+    format_kde_accel_for_display,
+    format_kde_desktop_entry,
+    format_kde_exec_line,
+    format_kde_key_tuple,
     is_bluetooth_source,
+    is_kde_no_such_component_error,
+    is_kde_notification_throttled_error,
     is_local_x11_display,
+    is_managed_kde_desktop_entry,
     is_monitor_source_name,
     is_x11_modifier_held,
     merge_gnome_custom_keybinding_paths,
     normalize_gnome_accel,
+    normalize_kde_accel,
+    parse_accel_to_qt_key,
+    parse_desktop_exec_line,
     parse_gdbus_notify_id,
     parse_gsettings_str_list,
+    parse_kde_action_list,
+    parse_kde_shortcut_keys,
     parse_pactl_default_source,
     parse_pactl_short_sources,
     parse_pactl_sources,
     parse_x11_keymap_held_modifiers,
     parse_xprop_active_window,
     parse_xprop_window_props,
+    qt_key_to_display_label,
     remove_gnome_custom_keybinding_paths,
     resolve_wayland_socket_path,
     resolve_x11_socket_path,
@@ -497,6 +520,199 @@ class GnomeGsettingsAndGdbusTests(unittest.TestCase):
         for bad in ("", "   ", "disabled", "<Super>", "<>v", "<Unclosed", "<Super>a<Alt>"):
             self.assertEqual(format_gnome_accel_for_display(bad), "", msg=bad)
 
+    def test_kde_accel_qt_key_conversion_and_four_element_tuple(self) -> None:
+        self.assertEqual(KDE_TOGGLE_COMPONENT, "agent-voice-input-toggle.desktop")
+        self.assertEqual(KDE_CANCEL_COMPONENT, "agent-voice-input-cancel.desktop")
+        self.assertEqual(DEFAULT_KDE_TOGGLE_BINDING, "F9")
+        self.assertEqual(DEFAULT_KDE_CANCEL_BINDING, "Shift+F9")
+        self.assertNotIn("Meta+V", KDE_FALLBACK_BINDING_CANDIDATES)
+        self.assertNotIn("Ctrl+Alt+V", KDE_FALLBACK_BINDING_CANDIDATES)
+
+        # Spike-verified exact Qt codes
+        self.assertEqual(parse_accel_to_qt_key("F9"), 16777272)
+        self.assertEqual(parse_accel_to_qt_key("f9"), 16777272)
+        self.assertEqual(parse_accel_to_qt_key("<Shift>F9"), 50331704)
+        self.assertEqual(parse_accel_to_qt_key("Shift+F9"), 50331704)
+        self.assertEqual(parse_accel_to_qt_key("F1"), 0x01000030)
+        self.assertEqual(parse_accel_to_qt_key("F24"), 0x01000030 + 23)
+
+        # Modifiers (GTK & Qt & mixed), letters, digits, named keys, and common symbols
+        meta_shift_v = QT_META_MOD | QT_SHIFT_MOD | ord("V")
+        self.assertEqual(parse_accel_to_qt_key("<Super><Shift>v"), meta_shift_v)
+        self.assertEqual(parse_accel_to_qt_key("Meta+Shift+V"), meta_shift_v)
+        self.assertEqual(parse_accel_to_qt_key("Shift+Win+v"), meta_shift_v)
+        self.assertEqual(parse_accel_to_qt_key("<Primary><Alt>Space"), QT_CTRL_MOD | QT_ALT_MOD | 0x20)
+        self.assertEqual(parse_accel_to_qt_key("<Control>9"), QT_CTRL_MOD | ord("9"))
+        self.assertEqual(parse_accel_to_qt_key("Ctrl++"), QT_CTRL_MOD | ord("+"))
+        self.assertEqual(parse_accel_to_qt_key("+"), ord("+"))
+        self.assertEqual(parse_accel_to_qt_key("Alt+-"), QT_ALT_MOD | ord("-"))
+        self.assertEqual(parse_accel_to_qt_key("Ctrl+,"), QT_CTRL_MOD | ord(","))
+        self.assertEqual(parse_accel_to_qt_key("Ctrl+Esc"), QT_CTRL_MOD | 0x01000000)
+
+        # Strictly 4-element tuple (REDLINE: prevents KF5 KCrash)
+        self.assertEqual(format_kde_key_tuple(16777272), "([16777272, 0, 0, 0],)")
+        self.assertEqual(format_kde_key_tuple(50331704), "([50331704, 0, 0, 0],)")
+        for bad_qt in (0, -1, True, False, "16777272"):
+            with self.assertRaises(ValueError):
+                format_kde_key_tuple(bad_qt)  # type: ignore[arg-type]
+
+        # Display label & normalization round-trips
+        self.assertEqual(qt_key_to_display_label(16777272), "F9")
+        self.assertEqual(qt_key_to_display_label(50331704), "Shift+F9")
+        self.assertEqual(qt_key_to_display_label(meta_shift_v), "Meta+Shift+V")
+        self.assertEqual(
+            qt_key_to_display_label(QT_META_MOD | QT_CTRL_MOD | QT_ALT_MOD | QT_SHIFT_MOD | ord("9")),
+            "Meta+Ctrl+Alt+Shift+9",
+        )
+        self.assertEqual(qt_key_to_display_label(QT_CTRL_MOD | 0x20), "Ctrl+Space")
+        self.assertEqual(qt_key_to_display_label(QT_ALT_MOD | ord("-")), "Alt+-")
+        self.assertEqual(qt_key_to_display_label(0), "")
+        self.assertEqual(qt_key_to_display_label(-5), "")
+        self.assertEqual(qt_key_to_display_label(True), "")  # type: ignore[arg-type]
+        self.assertEqual(qt_key_to_display_label(0x01009999), "")
+
+        self.assertEqual(normalize_kde_accel("<Super><Shift>v"), "Meta+Shift+V")
+        self.assertEqual(normalize_kde_accel("<Shift>f9"), "Shift+F9")
+        self.assertEqual(format_kde_accel_for_display("<Primary><Alt>f9"), "Ctrl+Alt+F9")
+        self.assertEqual(normalize_kde_accel("bad+key"), "")
+
+        # Invalid / malformed / unsupported accelerators
+        for bad in (
+            "",
+            "   ",
+            "disabled",
+            "none",
+            "<Unclosed",
+            "<Hyper>a",
+            "<Super>",
+            "<Super>a<Alt>",
+            "+F9",
+            "Ctrl+",
+            "Ctrl+++",
+            "++",
+            "Ctrl+ +A",
+            "Ctrl+ +",
+            "UnknownMod+A",
+            "F0",
+            "F25",
+            "Ctrl+K, Ctrl+C",
+            "Ctrl+NotAKey",
+        ):
+            self.assertIsNone(parse_accel_to_qt_key(bad), msg=bad)
+            self.assertEqual(format_kde_accel_for_display(bad), "", msg=bad)
+
+    def test_kde_desktop_entry_exec_serialization_and_parsers(self) -> None:
+        exec_line = format_kde_exec_line(
+            [
+                "/usr/bin/env",
+                "AGENT_VOICE_INPUT_HOME=/tmp/dir with space/a'b",
+                "/home/u/.local/bin/agent-voice-input",
+                "toggle",
+                "--desktop-hotkey",
+            ]
+        )
+        self.assertEqual(
+            exec_line,
+            '/usr/bin/env "AGENT_VOICE_INPUT_HOME=/tmp/dir with space/a\'b" '
+            "/home/u/.local/bin/agent-voice-input toggle --desktop-hotkey",
+        )
+
+        # Fail-fast on empty argv, empty token, %, \, ", `, $, control chars
+        for bad_argv in (
+            [],
+            [""],
+            ["/usr/bin/avi", "bad%f"],
+            ["/usr/bin/avi", "bad\\slash"],
+            ["/usr/bin/avi", 'bad"quote'],
+            ["/usr/bin/avi", "bad`tick"],
+            ["/usr/bin/avi", "bad$var"],
+            ["/usr/bin/avi", "bad\nline"],
+            ["/usr/bin/avi", "bad\x7fdel"],
+        ):
+            with self.assertRaises(ValueError, msg=repr(bad_argv)):
+                format_kde_exec_line(bad_argv)
+
+        desktop_txt = format_kde_desktop_entry(
+            name="Agent Voice Input (Toggle)",
+            exec_line=exec_line,
+        )
+        self.assertIn("Type=Application", desktop_txt)
+        self.assertIn("NoDisplay=true", desktop_txt)
+        self.assertIn("StartupNotify=false", desktop_txt)
+        self.assertIn(KDE_MANAGED_DESKTOP_MARKER, desktop_txt)
+        self.assertNotIn("X-KDE-Shortcuts", desktop_txt)
+        self.assertTrue(is_managed_kde_desktop_entry(desktop_txt))
+        self.assertEqual(parse_desktop_exec_line(desktop_txt), exec_line)
+
+        # Stop parsing at subsequent sections; ignore comments & non-KV lines
+        multi_sec = (
+            "# leading comment\n"
+            "[Other Section]\n"
+            "X-AgentVoiceInput-Managed=1\n"
+            "[Desktop Entry]\n"
+            "# comment\n"
+            "not-a-kv-line\n"
+            "Exec=/usr/bin/avi toggle\n"
+            "[Desktop Action Extra]\n"
+            "Exec=/usr/bin/other\n"
+            "X-AgentVoiceInput-Managed=1\n"
+        )
+        self.assertFalse(is_managed_kde_desktop_entry(multi_sec))
+        self.assertEqual(parse_desktop_exec_line(multi_sec), "/usr/bin/avi toggle")
+
+        for bad_name, bad_exec in (
+            ("", "/bin/true"),
+            ("bad\nname", "/bin/true"),
+            ("ok", ""),
+            ("ok", "/bin/true\r\nX-KDE-Shortcuts=F9"),
+        ):
+            with self.assertRaises(ValueError):
+                format_kde_desktop_entry(name=bad_name, exec_line=bad_exec)
+
+    def test_kde_gdbus_output_and_error_parsers(self) -> None:
+        self.assertIsNone(parse_kde_action_list("(@as [],)"))
+        self.assertIsNone(parse_kde_action_list("([],)"))
+        self.assertIsNone(parse_kde_action_list("(['only', 'two'],)"))
+        self.assertIsNone(parse_kde_action_list("(['', '_launch', 'A', 'B'],)"))
+        self.assertEqual(
+            parse_kde_action_list(
+                "(['fake-external.desktop', '_launch', 'Fake External App', 'Fake External App'],)"
+            ),
+            ("fake-external.desktop", "_launch", "Fake External App", "Fake External App"),
+        )
+        self.assertEqual(
+            parse_kde_action_list("['comp.desktop', '_launch', 'Comp', 'Launch']"),
+            ("comp.desktop", "_launch", "Comp", "Launch"),
+        )
+
+        # shortcutKeys MUST filter [0, 0, 0, 0] and <=0 placeholder items
+        self.assertEqual(parse_kde_shortcut_keys("(@a(ai) [],)"), [])
+        self.assertEqual(parse_kde_shortcut_keys("([([0, 0, 0, 0],)],)"), [])
+        self.assertEqual(parse_kde_shortcut_keys("([([-1, 0, 0, 0],)],)"), [])
+        self.assertEqual(parse_kde_shortcut_keys("([([],)],)"), [])
+        self.assertEqual(parse_kde_shortcut_keys("([([bad, 0, 0, 0],)],)"), [])
+        self.assertEqual(parse_kde_shortcut_keys("([([16777272, 0, 0, 0],)],)"), [16777272])
+        self.assertEqual(
+            parse_kde_shortcut_keys(
+                "([([16777272, 0, 0, 0],), ([0, 0, 0, 0],), ([16777273, 0, 0, 0],)],)"
+            ),
+            [16777272, 16777273],
+        )
+
+        self.assertTrue(
+            is_kde_no_such_component_error(
+                "Error: GDBus.Error:org.kde.kglobalaccel.NoSuchComponent: Component not found"
+            )
+        )
+        self.assertFalse(is_kde_no_such_component_error("org.freedesktop.DBus.Error.ServiceUnknown"))
+
+        self.assertTrue(
+            is_kde_notification_throttled_error(
+                "Error: GDBus.Error:org.freedesktop.Notifications.Error.ExcessNotificationGeneration: ..."
+            )
+        )
+        self.assertFalse(is_kde_notification_throttled_error("org.freedesktop.DBus.Error.NoReply"))
+
 
 class XpropAndModifierTests(unittest.TestCase):
     def test_parse_xprop_active_window_and_window_props(self) -> None:
@@ -572,6 +788,18 @@ class Phase1PrimitivesTests(unittest.TestCase):
         self.assertIn("gnome-terminal-server", LINUX_ONLY_TERMINALS)
         self.assertIn("kitty", LINUX_TERMINALS)
         self.assertIn("xterm", LINUX_NO_CTRL_SHIFT_V_TERMINALS)
+        self.assertNotIn("kate", LINUX_TERMINALS)
+        self.assertNotIn("kdevelop", LINUX_TERMINALS)
+        self.assertFalse(is_linux_terminal_window(_Win(process="kate", bundle_id="org.kde.kate")))
+        self.assertFalse(is_linux_terminal_window(_Win(process="kdevelop", bundle_id="org.kde.kdevelop")))
+        self.assertEqual(
+            classify_window_category(_Win(process="kate", bundle_id="org.kde.kate"), is_terminal=is_linux_terminal_window),
+            "coding_gui",
+        )
+        self.assertEqual(
+            classify_window_category(_Win(process="kdevelop", bundle_id="org.kde.kdevelop"), is_terminal=is_linux_terminal_window),
+            "coding_gui",
+        )
 
         self.assertTrue(is_linux_terminal_window(_Win(process="gnome-terminal-server")))
         self.assertTrue(is_linux_terminal_window(_Win(process="python3", bundle_id="terminator")))

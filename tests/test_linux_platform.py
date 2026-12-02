@@ -3541,8 +3541,8 @@ class TestLinuxRecordingHudHotkeyLabel(unittest.TestCase):
             }
             zh_f9, n_zh = self._capture_recording_summary(env=wl_env, cfg=cfg_zh, gnome_status=f9_status)
             en_f9, n_en = self._capture_recording_summary(env=wl_env, cfg=cfg_en, gnome_status=f9_status)
-            self.assertEqual(zh_f9, "● 录音中… (按 F9 结束)")
-            self.assertEqual(en_f9, "● Listening… (press F9 to end)")
+            self.assertEqual(zh_f9, "🔴 录音中… (按 F9 结束)")
+            self.assertEqual(en_f9, "🔴 Listening… (press F9 to end)")
             self.assertNotIn("右 Ctrl", zh_f9)
             self.assertNotIn("RControl", zh_f9)
             self.assertNotIn("Right Ctrl", en_f9)
@@ -3557,8 +3557,8 @@ class TestLinuxRecordingHudHotkeyLabel(unittest.TestCase):
             }
             zh_sz, _ = self._capture_recording_summary(env=wl_env, cfg=cfg_zh, gnome_status=super_z_status)
             en_sz, _ = self._capture_recording_summary(env=wl_env, cfg=cfg_en, gnome_status=super_z_status)
-            self.assertEqual(zh_sz, "● 录音中… (按 Super+Z 结束)")
-            self.assertEqual(en_sz, "● Listening… (press Super+Z to end)")
+            self.assertEqual(zh_sz, "🔴 录音中… (按 Super+Z 结束)")
+            self.assertEqual(en_sz, "🔴 Listening… (press Super+Z to end)")
 
             # 3) Unregistered GNOME shortcut -> generic prompt (never RControl / 右 Ctrl)
             unreg_status = {
@@ -3568,19 +3568,61 @@ class TestLinuxRecordingHudHotkeyLabel(unittest.TestCase):
             }
             zh_unreg, _ = self._capture_recording_summary(env=wl_env, cfg=cfg_zh, gnome_status=unreg_status)
             en_unreg, _ = self._capture_recording_summary(env=wl_env, cfg=cfg_en, gnome_status=unreg_status)
-            self.assertEqual(zh_unreg, "● 录音中… (再按快捷键结束)")
-            self.assertEqual(en_unreg, "● Listening… (press hotkey to end)")
+            self.assertEqual(zh_unreg, "🔴 录音中… (再按快捷键结束)")
+            self.assertEqual(en_unreg, "🔴 Listening… (press hotkey to end)")
             self.assertNotIn("右 Ctrl", zh_unreg)
             self.assertNotIn("RControl", zh_unreg)
             self.assertNotIn("Right Ctrl", en_unreg)
 
-            # 4) Non-GNOME desktop (KDE) -> skips gsettings completely and shows generic prompt
-            kde_env = {**wl_env, "XDG_CURRENT_DESKTOP": "KDE"}
-            zh_kde, n_kde = self._capture_recording_summary(
-                env=kde_env, cfg=cfg_zh, gnome_status=f9_status, warm_start=False
+            # 4) Non-GNOME/non-KDE desktop (e.g. Sway) -> skips hotkey probing and shows generic prompt
+            sway_env = {**wl_env, "XDG_CURRENT_DESKTOP": "sway"}
+            zh_sway, n_sway = self._capture_recording_summary(
+                env=sway_env, cfg=cfg_zh, gnome_status=f9_status, warm_start=False
             )
-            self.assertEqual(zh_kde, "● 录音中… (再按快捷键结束)")
-            self.assertEqual(n_kde, 0)
+            self.assertEqual(zh_sway, "🔴 录音中… (再按快捷键结束)")
+            self.assertEqual(n_sway, 0)
+
+            # 5) KDE Plasma desktop -> probes get_kde_hotkey_status and renders 🔴 with real KDE key label
+            kde_env = {**wl_env, "XDG_CURRENT_DESKTOP": "KDE"}
+            kde_status = {
+                "ok": True,
+                "configured": True,
+                "toggle": {"registered": True, "binding": "F9", "command": "/usr/bin/avi"},
+            }
+            kde_summaries: list[str] = []
+            kde_notified = threading.Event()
+            plat_kde = platform_linux.LinuxPlatform(cfg_zh, env=kde_env)
+            try:
+                with (
+                    mock.patch(
+                        "agent_voice_input.platform_linux.get_kde_hotkey_status",
+                        return_value=kde_status,
+                    ) as m_kde_st,
+                    mock.patch.object(plat_kde, "_probe_pulse_sources_sync", return_value=(True, "", (), "")),
+                    mock.patch.object(
+                        plat_kde,
+                        "_run_gdbus_notify",
+                        side_effect=lambda *, replaces_id, summary, expire_ms: (
+                            kde_summaries.append(summary),
+                            kde_notified.set(),
+                            (True, 303),
+                        )[-1],
+                    ),
+                    mock.patch.object(plat_kde, "_run_gdbus_close", return_value=True),
+                ):
+                    plat_kde.start()
+                    dl = time.monotonic() + 1.0
+                    while time.monotonic() < dl:
+                        with plat_kde._hotkey_label_lock:
+                            if plat_kde._hotkey_label_ts > 0.0 and not plat_kde._hotkey_label_refresh_inflight:
+                                break
+                        time.sleep(0.005)
+                    plat_kde.hud("recording")
+                    self.assertTrue(kde_notified.wait(timeout=1.5))
+                    m_kde_st.assert_called_once()
+            finally:
+                plat_kde.close()
+            self.assertEqual(kde_summaries[-1], "🔴 录音中… (按 F9 结束)")
 
     def test_recording_hud_is_nonblocking_when_gsettings_slow_and_refreshes_on_ttl(self) -> None:
         with _wayland_env_ctx() as wl_env:
@@ -3622,7 +3664,7 @@ class TestLinuxRecordingHudHotkeyLabel(unittest.TestCase):
                     elapsed = time.monotonic() - t0
                     self.assertLess(elapsed, 0.2, f"hud('recording') blocked for {elapsed:.3f}s")
                     self.assertTrue(notified.wait(timeout=1.0))
-                    self.assertEqual(summaries[-1], "● 录音中… (再按快捷键结束)")
+                    self.assertEqual(summaries[-1], "🔴 录音中… (再按快捷键结束)")
                     self.assertTrue(entered.wait(timeout=1.0))
 
                     # Release background refresh -> next recording shows F9
@@ -3636,7 +3678,7 @@ class TestLinuxRecordingHudHotkeyLabel(unittest.TestCase):
                     notified.clear()
                     plat.hud("recording")
                     self.assertTrue(notified.wait(timeout=1.0))
-                    self.assertEqual(summaries[-1], "● 录音中… (按 F9 结束)")
+                    self.assertEqual(summaries[-1], "🔴 录音中… (按 F9 结束)")
 
                     # Expire TTL -> triggers async refresh to <Super>z without blocking current call
                     with plat._hotkey_label_lock:
@@ -3653,7 +3695,7 @@ class TestLinuxRecordingHudHotkeyLabel(unittest.TestCase):
                     notified.clear()
                     plat.hud("recording")
                     self.assertTrue(notified.wait(timeout=1.0))
-                    self.assertEqual(summaries[-1], "● 录音中… (按 Super+Z 结束)")
+                    self.assertEqual(summaries[-1], "🔴 录音中… (按 Super+Z 结束)")
             finally:
                 release.set()
                 plat.close()
@@ -3724,6 +3766,302 @@ class TestLinuxRecordingHudHotkeyLabel(unittest.TestCase):
                     self.assertEqual(plat._hotkey_label, "F9")
             finally:
                 plat.close()
+
+
+class _FakeKGlobalAccelStore:
+    """In-memory ``org.kde.kglobalaccel`` gdbus double enforcing Spike D-Bus contracts."""
+
+    def __init__(
+        self,
+        *,
+        external_bindings: dict[int, tuple[str, str, str, str]] | None = None,
+        unload_polls_before_gone: int = 1,
+    ) -> None:
+        self.external_bindings: dict[int, tuple[str, str, str, str]] = dict(external_bindings or {})
+        self.components: dict[str, dict[str, Any]] = {}
+        self.unloading_polls: dict[str, int] = {}
+        self.unload_polls_before_gone = unload_polls_before_gone
+        self.calls: list[tuple[str, tuple[str, ...]]] = []
+        self.fail_methods: dict[str, tuple[int, str]] = {}
+
+    def _assert_four_elem_keyseq(self, raw_gv: str) -> list[int]:
+        import re as _re
+
+        matches = _re.findall(r"\(\s*\[([^\[\]]*)\]\s*,?\s*\)", raw_gv)
+        assert matches, f"missing (ai) QKeySequence in {raw_gv!r}"
+        keys: list[int] = []
+        for inner in matches:
+            nums = [int(x.strip()) for x in inner.split(",") if x.strip()]
+            assert len(nums) == 4 and nums[1:] == [0, 0, 0], f"REDLINE: expected 4-element [k,0,0,0], got {nums!r}"
+            keys.append(nums[0])
+        return keys
+
+    def run(self, cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        m_idx = cmd.index("--method")
+        method_full = cmd[m_idx + 1]
+        assert not method_full.endswith("globalShortcutsByKey"), "REDLINE: globalShortcutsByKey forbidden!"
+        method = method_full.rsplit(".", 1)[-1]
+        args = tuple(cmd[m_idx + 2 :])
+        self.calls.append((method, args))
+
+        if method in self.fail_methods:
+            rc, err = self.fail_methods[method]
+            return subprocess.CompletedProcess(cmd, rc, "", err)
+
+        if method == "actionList":
+            qt_key = self._assert_four_elem_keyseq(args[0])[0]
+            if qt_key in self.external_bindings:
+                owner = self.external_bindings[qt_key]
+                return subprocess.CompletedProcess(cmd, 0, f"({list(owner)!r},)\n", "")
+            for comp, cdata in self.components.items():
+                if qt_key in cdata.get("keys", []):
+                    fr = cdata["friendly"]
+                    return subprocess.CompletedProcess(cmd, 0, f"([{comp!r}, '_launch', {fr!r}, {fr!r}],)\n", "")
+            return subprocess.CompletedProcess(cmd, 0, "(@as [],)\n", "")
+
+        if method == "doRegister":
+            action_id = linux_hotkeys.parse_gsettings_str_list(args[0])
+            comp, _act, friendly = action_id[0], action_id[1], action_id[2]
+            self.unloading_polls.pop(comp, None)
+            self.components.setdefault(comp, {"friendly": friendly, "keys": [], "placeholder": True})
+            return subprocess.CompletedProcess(cmd, 0, "()\n", "")
+
+        if method == "unregister":
+            comp = linux_hotkeys._unquote_gvariant_str(args[0])
+            act = linux_hotkeys._unquote_gvariant_str(args[1])
+            if comp not in self.components:
+                return subprocess.CompletedProcess(cmd, 0, "(false,)\n", "")
+            if act == "":
+                self.components[comp]["placeholder"] = False
+                return subprocess.CompletedProcess(cmd, 0, "(true,)\n", "")
+            if act == "_launch":
+                self.components.pop(comp, None)
+                self.unloading_polls[comp] = self.unload_polls_before_gone
+                return subprocess.CompletedProcess(cmd, 0, "(true,)\n", "")
+            return subprocess.CompletedProcess(cmd, 0, "(false,)\n", "")
+
+        if method == "getComponent":
+            comp = linux_hotkeys._unquote_gvariant_str(args[0])
+            if comp in self.unloading_polls:
+                rem = self.unloading_polls[comp]
+                if rem > 0:
+                    self.unloading_polls[comp] = rem - 1
+                    return subprocess.CompletedProcess(cmd, 0, f"(objectpath '/component/{comp}',)\n", "")
+                self.unloading_polls.pop(comp, None)
+            if comp in self.components:
+                return subprocess.CompletedProcess(cmd, 0, f"(objectpath '/component/{comp}',)\n", "")
+            return subprocess.CompletedProcess(
+                cmd,
+                1,
+                "",
+                "Error: GDBus.Error:org.kde.kglobalaccel.NoSuchComponent: Component not found\n",
+            )
+
+        if method == "setForeignShortcutKeys":
+            assert len(args) == 2, f"setForeignShortcutKeys takes exactly 2 args, got {len(args)}: {args!r}"
+            action_id = linux_hotkeys.parse_gsettings_str_list(args[0])
+            comp, _act, friendly = action_id[0], action_id[1], action_id[2]
+            keys = self._assert_four_elem_keyseq(args[1])
+            # Mirror Spike B5: if key is externally held, silently zero out keys to [0, 0, 0, 0].
+            if any(k in self.external_bindings for k in keys):
+                self.components[comp] = {"friendly": friendly, "keys": [0]}
+            else:
+                self.components[comp] = {"friendly": friendly, "keys": list(keys)}
+            return subprocess.CompletedProcess(cmd, 0, "()\n", "")
+
+        if method == "shortcutKeys":
+            action_id = linux_hotkeys.parse_gsettings_str_list(args[0])
+            comp = action_id[0]
+            cdata = self.components.get(comp)
+            if not cdata or not cdata.get("keys"):
+                return subprocess.CompletedProcess(cmd, 0, "(@a(ai) [],)\n", "")
+            tuples = ", ".join(f"([{k}, 0, 0, 0],)" for k in cdata["keys"])
+            return subprocess.CompletedProcess(cmd, 0, f"([{tuples}],)\n", "")
+
+        return subprocess.CompletedProcess(cmd, 1, "", f"unknown method {method}")
+
+
+class KdeHotkeysAndNotificationTests(unittest.TestCase):
+    def test_kde_kglobalaccel_lifecycle_conflict_exec_refresh_and_safe_remove(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            xdg_data = root / "xdg_data"
+            fake_cli = root / "bin" / "agent-voice-input"
+            fake_cli.parent.mkdir(parents=True)
+            fake_cli.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            fake_cli.chmod(0o755)
+            fake_cli_v2 = root / "bin" / "agent-voice-input-v2"
+            fake_cli_v2.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            fake_cli_v2.chmod(0o755)
+
+            kde_env = {
+                "HOME": str(root),
+                "XDG_DATA_HOME": str(xdg_data),
+                "XDG_CURRENT_DESKTOP": "KDE",
+                "XDG_SESSION_TYPE": "wayland",
+                "PATH": "/usr/bin:/bin",
+            }
+            f10_qt = 0x01000039
+            store = _FakeKGlobalAccelStore(
+                external_bindings={
+                    f10_qt: ("fake-external.desktop", "_launch", "Fake External App", "Fake External App")
+                },
+                unload_polls_before_gone=1,
+            )
+
+            with (
+                mock.patch("agent_voice_input.linux_hotkeys._resolve_gdbus_bin", return_value="/usr/bin/gdbus"),
+                mock.patch("agent_voice_input.linux_hotkeys.time.sleep", return_value=None),
+            ):
+                # 1. Fresh setup (F9 / <Shift>F9 -> Shift+F9)
+                res = linux_hotkeys.setup_linux_hotkeys(
+                    cli_path=fake_cli, env=kde_env, run_fn=store.run
+                )
+                self.assertTrue(res["ok"], res)
+                self.assertEqual(res["toggle_binding"], "F9")
+                self.assertEqual(res["cancel_binding"], "Shift+F9")
+                t_file = xdg_data / "kglobalaccel" / linux_hotkeys.KDE_TOGGLE_COMPONENT
+                c_file = xdg_data / "kglobalaccel" / linux_hotkeys.KDE_CANCEL_COMPONENT
+                self.assertTrue(t_file.is_file())
+                self.assertTrue(c_file.is_file())
+                t_txt = t_file.read_text(encoding="utf-8")
+                self.assertIn("X-AgentVoiceInput-Managed=1", t_txt)
+                self.assertIn("StartupNotify=false", t_txt)
+                self.assertNotIn("X-KDE-Shortcuts", t_txt)
+
+                # 2. Read-only status reflects active bindings & valid executable
+                st = linux_hotkeys.get_linux_hotkey_status(env=kde_env, run_fn=store.run)
+                self.assertTrue(st["ok"], st)
+                self.assertTrue(st["configured"])
+                self.assertEqual(st["toggle"]["binding"], "F9")
+                self.assertEqual(st["cancel"]["binding"], "Shift+F9")
+                self.assertTrue(st["toggle"]["command_valid"])
+                self.assertTrue(st["cancel"]["command_valid"])
+
+                # 3. External conflict on F10 rejected EVEN with force=True + suggests clean free key
+                res_conf = linux_hotkeys.setup_kde_hotkeys(
+                    binding="F10",
+                    cancel_binding="Shift+F9",
+                    cli_path=fake_cli,
+                    env=kde_env,
+                    force=True,
+                    run_fn=store.run,
+                )
+                self.assertFalse(res_conf["ok"])
+                self.assertEqual(res_conf["error"], "hotkey_conflict")
+                self.assertTrue(res_conf["force_rejected"])
+                self.assertEqual(res_conf["conflicts"][0]["component"], "fake-external.desktop")
+                self.assertEqual(res_conf["suggested_binding"], "Meta+Shift+V")
+
+                # 4. Exec= change triggers unregister -> poll getComponent -> re-register with new Exec=
+                store.calls.clear()
+                res_v2 = linux_hotkeys.setup_kde_hotkeys(
+                    binding="F9",
+                    cancel_binding="Shift+F9",
+                    cli_path=fake_cli_v2,
+                    env=kde_env,
+                    run_fn=store.run,
+                )
+                self.assertTrue(res_v2["ok"], res_v2)
+                self.assertIn(str(fake_cli_v2), t_file.read_text(encoding="utf-8"))
+                called_methods = [m for m, _a in store.calls]
+                self.assertIn("getComponent", called_methods)
+                self.assertLess(called_methods.index("unregister"), called_methods.index("doRegister"))
+
+                # 5. D-Bus failure during remove MUST preserve .desktop files (zero orphan keybinding)
+                store.fail_methods["unregister"] = (1, "org.freedesktop.DBus.Error.NoReply")
+                res_rm_fail = linux_hotkeys.remove_kde_hotkeys(env=kde_env, run_fn=store.run)
+                self.assertFalse(res_rm_fail["ok"])
+                self.assertTrue(t_file.is_file(), ".desktop MUST NOT be deleted when unregister fails")
+                self.assertTrue(c_file.is_file(), ".desktop MUST NOT be deleted when unregister fails")
+
+                # 6. Clean remove unregisters first, then deletes managed .desktop files
+                store.fail_methods.clear()
+                res_rm = linux_hotkeys.remove_linux_hotkeys(env=kde_env, run_fn=store.run)
+                self.assertTrue(res_rm["ok"], res_rm)
+                self.assertFalse(t_file.exists())
+                self.assertFalse(c_file.exists())
+                st_after = linux_hotkeys.get_kde_hotkey_status(env=kde_env, run_fn=store.run)
+                self.assertTrue(st_after["ok"])
+                self.assertFalse(st_after["configured"])
+
+                # 7. Unmanaged .desktop file protection (never overwrite or delete)
+                t_file.parent.mkdir(parents=True, exist_ok=True)
+                t_file.write_text("[Desktop Entry]\nType=Application\nName=UserOwned\nExec=/bin/true\n", encoding="utf-8")
+                res_unm = linux_hotkeys.setup_kde_hotkeys(cli_path=fake_cli, env=kde_env, run_fn=store.run)
+                self.assertFalse(res_unm["ok"])
+                self.assertIn("unmanaged", res_unm["error"].lower())
+                res_rm_unm = linux_hotkeys.remove_kde_hotkeys(env=kde_env, run_fn=store.run)
+                self.assertTrue(res_rm_unm["ok"])
+                self.assertTrue(t_file.is_file(), "unmanaged .desktop must not be deleted")
+
+                # 8. Invalid Exec character (%) fails fast before touching D-Bus
+                bad_env = {**kde_env, "AGENT_VOICE_INPUT_HOME": "/tmp/bad%home"}
+                res_bad = linux_hotkeys.setup_kde_hotkeys(cli_path=fake_cli, env=bad_env, run_fn=store.run)
+                self.assertFalse(res_bad["ok"])
+                self.assertIn("%", res_bad["error"])
+
+                # 9. Unsupported desktop ("other") returns clean error via unified dispatchers
+                other_env = {**kde_env, "XDG_CURRENT_DESKTOP": "sway"}
+                self.assertFalse(linux_hotkeys.setup_linux_hotkeys(env=other_env, run_fn=store.run)["ok"])
+                self.assertFalse(linux_hotkeys.get_linux_hotkey_status(env=other_env, run_fn=store.run)["ok"])
+                self.assertFalse(linux_hotkeys.remove_linux_hotkeys(env=other_env, run_fn=store.run)["ok"])
+
+    def test_kde_notification_excess_generation_does_not_trigger_backoff(self) -> None:
+        with _wayland_env_ctx() as wl_env:
+            kde_env = {**wl_env, "XDG_CURRENT_DESKTOP": "KDE"}
+            plat = platform_linux.LinuxPlatform(Config(), env=kde_env)
+            try:
+                throttled_proc = subprocess.CompletedProcess(
+                    ["gdbus"],
+                    1,
+                    "",
+                    "Error: GDBus.Error:org.freedesktop.Notifications.Error.ExcessNotificationGeneration: throttled\n",
+                )
+                with (
+                    mock.patch.object(plat, "_which", return_value="/usr/bin/gdbus"),
+                    mock.patch("agent_voice_input.platform_linux.subprocess.run", return_value=throttled_proc),
+                ):
+                    ok, nid = plat._run_gdbus_notify(replaces_id=42, summary="🔴 录音中… (按 F9 结束)", expire_ms=0)
+                self.assertTrue(ok)
+                self.assertEqual(nid, 42)
+                self.assertEqual(plat._hud_backoff_sec, 0.0)
+
+                # Non-throttle D-Bus error still fails and would enter backoff in worker
+                err_proc = subprocess.CompletedProcess(
+                    ["gdbus"], 1, "", "Error: GDBus.Error:org.freedesktop.DBus.Error.ServiceUnknown\n"
+                )
+                with (
+                    mock.patch.object(plat, "_which", return_value="/usr/bin/gdbus"),
+                    mock.patch("agent_voice_input.platform_linux.subprocess.run", return_value=err_proc),
+                ):
+                    ok_err, nid_err = plat._run_gdbus_notify(replaces_id=42, summary="test", expire_ms=0)
+                self.assertFalse(ok_err)
+                self.assertIsNone(nid_err)
+            finally:
+                plat.close()
+
+    def test_probe_linux_host_reports_kde_hotkey_status(self) -> None:
+        with _wayland_env_ctx() as wl_env:
+            kde_env = {**wl_env, "XDG_CURRENT_DESKTOP": "KDE"}
+            fake_kde_st = {
+                "ok": True,
+                "gdbus_available": True,
+                "configured": True,
+                "toggle": {"registered": True, "binding": "F9", "command": "/bin/avi", "command_valid": True},
+                "cancel": {"registered": True, "binding": "Shift+F9", "command": "/bin/avi", "command_valid": True},
+                "conflicts": [],
+            }
+            with (
+                mock.patch("agent_voice_input.platform_linux.get_kde_hotkey_status", return_value=fake_kde_st) as m_kde,
+                mock.patch("agent_voice_input.platform_linux._probe_pulse_with_pactl", return_value=(True, "mic", (), "")),
+                mock.patch("agent_voice_input.platform_linux.shutil.which", return_value=""),
+            ):
+                info = platform_linux.probe_linux_host(Config(), env=kde_env)
+            m_kde.assert_called_once()
+            self.assertEqual(info["desktop"], "kde")
+            self.assertTrue(info["hotkey_status"]["configured"])
+            self.assertEqual(info["hotkey_status"]["toggle"]["binding"], "F9")
 
 
 if __name__ == "__main__":

@@ -302,6 +302,8 @@ class AppScopeAndGlobalDeliveryTests(unittest.TestCase):
             (ForegroundWindow(12, "Antigravity", "agy", bundle_id="com.google.antigravity.insiders"), "coding_gui"),
             (ForegroundWindow(13, "PyCharm", "proj", bundle_id="com.jetbrains.pycharm"), "coding_gui"),
             (ForegroundWindow(14, "Visual Studio Code", "file.py"), "coding_gui"),
+            (ForegroundWindow(141, "kate", "main.py — Kate", bundle_id="org.kde.kate"), "coding_gui"),
+            (ForegroundWindow(142, "kdevelop", "app — KDevelop", bundle_id="org.kde.kdevelop"), "coding_gui"),
             (ForegroundWindow(15, "chrome.exe", "GitHub"), "general_gui"),
             (ForegroundWindow(16, "Safari", "Docs", bundle_id="com.apple.Safari"), "general_gui"),
             (ForegroundWindow(17, "ChatGPT", "New chat", bundle_id="com.openai.chat"), "general_gui"),

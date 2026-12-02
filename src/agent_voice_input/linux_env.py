@@ -24,6 +24,109 @@ AVI_GNOME_CANCEL_PATH = f"{GNOME_CUSTOM_KEYBINDING_BASE}agent-voice-input-cancel
 DEFAULT_GNOME_TOGGLE_BINDING = "F9"
 DEFAULT_GNOME_CANCEL_BINDING = "<Shift>F9"
 
+KDE_TOGGLE_COMPONENT = "agent-voice-input-toggle.desktop"
+KDE_CANCEL_COMPONENT = "agent-voice-input-cancel.desktop"
+KDE_TOGGLE_FRIENDLY_NAME = "Agent Voice Input (Toggle)"
+KDE_CANCEL_FRIENDLY_NAME = "Agent Voice Input (Cancel)"
+KDE_MANAGED_DESKTOP_KEY = "X-AgentVoiceInput-Managed"
+KDE_MANAGED_DESKTOP_MARKER = f"{KDE_MANAGED_DESKTOP_KEY}=1"
+DEFAULT_KDE_TOGGLE_BINDING = "F9"
+DEFAULT_KDE_CANCEL_BINDING = "Shift+F9"
+# Ordered free-key suggestions avoiding Klipper (Meta+V, Ctrl+Alt+V), KWin (Ctrl+F9, Meta+F9), and Yakuake (F12).
+KDE_FALLBACK_BINDING_CANDIDATES: tuple[str, ...] = (
+    "Meta+Shift+V",
+    "Meta+Alt+V",
+    "Ctrl+Alt+Shift+V",
+    "Meta+Shift+F9",
+    "Ctrl+Alt+F9",
+    "F10",
+    "F8",
+)
+
+QT_SHIFT_MOD = 0x02000000
+QT_CTRL_MOD = 0x04000000
+QT_ALT_MOD = 0x08000000
+QT_META_MOD = 0x10000000
+QT_MODIFIER_MASK = QT_SHIFT_MOD | QT_CTRL_MOD | QT_ALT_MOD | QT_META_MOD
+_QT_F1_KEY = 0x01000030
+_QT_F24_KEY = _QT_F1_KEY + 23
+
+_KDE_KEYSEQ_TUPLE_RE = re.compile(r"\(\s*\[([^\[\]]*)\]\s*,?\s*\)")
+_KDE_EXEC_FORBIDDEN_CHARS: frozenset[str] = frozenset("%\\\"`$")
+_KDE_EXEC_QUOTE_CHARS: frozenset[str] = frozenset(" \t'<>~|&;*?#()")
+
+_KDE_MOD_ALIASES: dict[str, tuple[str, int]] = {
+    "meta": ("Meta", QT_META_MOD),
+    "super": ("Meta", QT_META_MOD),
+    "mod4": ("Meta", QT_META_MOD),
+    "win": ("Meta", QT_META_MOD),
+    "ctrl": ("Ctrl", QT_CTRL_MOD),
+    "control": ("Ctrl", QT_CTRL_MOD),
+    "primary": ("Ctrl", QT_CTRL_MOD),
+    "alt": ("Alt", QT_ALT_MOD),
+    "mod1": ("Alt", QT_ALT_MOD),
+    "shift": ("Shift", QT_SHIFT_MOD),
+}
+_QT_NAMED_KEYS: dict[str, tuple[str, int]] = {
+    "esc": ("Escape", 0x01000000),
+    "escape": ("Escape", 0x01000000),
+    "tab": ("Tab", 0x01000001),
+    "backspace": ("Backspace", 0x01000003),
+    "return": ("Return", 0x01000004),
+    "enter": ("Return", 0x01000004),
+    "insert": ("Insert", 0x01000006),
+    "ins": ("Insert", 0x01000006),
+    "delete": ("Delete", 0x01000007),
+    "del": ("Delete", 0x01000007),
+    "pause": ("Pause", 0x01000008),
+    "print": ("Print", 0x01000009),
+    "home": ("Home", 0x01000010),
+    "end": ("End", 0x01000011),
+    "left": ("Left", 0x01000012),
+    "up": ("Up", 0x01000013),
+    "right": ("Right", 0x01000014),
+    "down": ("Down", 0x01000015),
+    "page_up": ("PgUp", 0x01000016),
+    "pageup": ("PgUp", 0x01000016),
+    "pgup": ("PgUp", 0x01000016),
+    "prior": ("PgUp", 0x01000016),
+    "page_down": ("PgDown", 0x01000017),
+    "pagedown": ("PgDown", 0x01000017),
+    "pgdown": ("PgDown", 0x01000017),
+    "next": ("PgDown", 0x01000017),
+    "space": ("Space", 0x20),
+}
+_QT_SYMBOL_KEYS: dict[str, tuple[str, int]] = {
+    "-": ("-", ord("-")),
+    "minus": ("-", ord("-")),
+    "=": ("=", ord("=")),
+    "equal": ("=", ord("=")),
+    "+": ("+", ord("+")),
+    "plus": ("+", ord("+")),
+    "[": ("[", ord("[")),
+    "bracketleft": ("[", ord("[")),
+    "]": ("]", ord("]")),
+    "bracketright": ("]", ord("]")),
+    "\\": ("\\", ord("\\")),
+    "backslash": ("\\", ord("\\")),
+    ";": (";", ord(";")),
+    "semicolon": (";", ord(";")),
+    "'": ("'", ord("'")),
+    "apostrophe": ("'", ord("'")),
+    ",": (",", ord(",")),
+    "comma": (",", ord(",")),
+    ".": (".", ord(".")),
+    "period": (".", ord(".")),
+    "/": ("/", ord("/")),
+    "slash": ("/", ord("/")),
+    "`": ("`", ord("`")),
+    "grave": ("`", ord("`")),
+    "quoteleft": ("`", ord("`")),
+}
+_QT_CODE_TO_DISPLAY: dict[int, str] = {
+    code: label for label, code in (*_QT_NAMED_KEYS.values(), *_QT_SYMBOL_KEYS.values())
+}
+
 # X11 KeyButMask constants (intentionally excluding LockMask=0x02 CapsLock and Mod2Mask=0x10 NumLock).
 X11_SHIFT_MASK = 1 << 0
 X11_CONTROL_MASK = 1 << 2
@@ -778,18 +881,277 @@ def parse_x11_keymap_held_modifiers(
     return frozenset(held)
 
 
+# ---------------------------------------------------------------------------
+# 5. KDE Plasma kglobalaccel & XDG .desktop pure parsers / formatters
+# ---------------------------------------------------------------------------
+
+
+def _split_kde_plus_tokens(rest: str) -> list[str] | None:
+    """Split a Qt-style ``Mod+Mod+Key`` tail while allowing a trailing literal ``+`` key."""
+    if not rest:
+        return None
+    if rest == "+":
+        return ["+"]
+    if rest.endswith("++"):
+        head = rest[:-2]
+        if not head or head.endswith("+"):
+            return None
+        parts = [p.strip() for p in head.split("+")]
+        if any(not p for p in parts):
+            return None
+        parts.append("+")
+        return parts
+    if rest.startswith("+") or rest.endswith("+"):
+        return None
+    parts = [p.strip() for p in rest.split("+")]
+    if any(not p for p in parts):
+        return None
+    return parts
+
+
+def parse_accel_to_qt_key(accel: str) -> int | None:
+    """Parse a GTK (``<Shift>F9``) or Qt/KDE (``Shift+F9``) accelerator into a Qt key code."""
+    s = (accel or "").strip()
+    if not s or s.lower() in ("disabled", "none"):
+        return None
+
+    mod_bits = 0
+    pos = 0
+    while pos < len(s) and s[pos] == "<":
+        m = _GNOME_ACCEL_MOD_RE.match(s, pos)
+        if m is None:
+            return None
+        raw_mod = m.group(1).strip().lower()
+        mod_entry = _KDE_MOD_ALIASES.get(raw_mod)
+        if mod_entry is None:
+            return None
+        mod_bits |= mod_entry[1]
+        pos = m.end()
+
+    rest = s[pos:].strip()
+    if not rest or "<" in rest or ">" in rest:
+        return None
+
+    parts = _split_kde_plus_tokens(rest)
+    if not parts:
+        return None
+    for raw_mod in parts[:-1]:
+        mod_entry = _KDE_MOD_ALIASES.get(raw_mod.lower())
+        if mod_entry is None:
+            return None
+        mod_bits |= mod_entry[1]
+
+    key_tok = parts[-1]
+    key_low = key_tok.lower()
+    if len(key_tok) == 1 and key_tok.isascii() and key_tok.isalpha():
+        base_code = ord(key_tok.upper())
+    elif len(key_tok) == 1 and key_tok.isascii() and key_tok.isdigit():
+        base_code = ord(key_tok)
+    elif key_low.startswith("f") and key_low[1:].isdigit():
+        fn = int(key_low[1:])
+        if not (1 <= fn <= 24):
+            return None
+        base_code = _QT_F1_KEY + (fn - 1)
+    elif key_low in _QT_NAMED_KEYS:
+        base_code = _QT_NAMED_KEYS[key_low][1]
+    elif key_low in _QT_SYMBOL_KEYS:
+        base_code = _QT_SYMBOL_KEYS[key_low][1]
+    else:
+        return None
+
+    return base_code | mod_bits
+
+
+def format_kde_key_tuple(qt_key: int) -> str:
+    """Serialize a Qt key code as a 4-element ``(ai)`` QKeySequence tuple ``([qt_key, 0, 0, 0],)``.
+
+    REDLINE: Always emits 4 elements; 1-element arrays crash KF5 ``kglobalaccel5`` / KWin.
+    """
+    if isinstance(qt_key, bool) or not isinstance(qt_key, int) or qt_key <= 0:
+        raise ValueError(f"invalid Qt key code: {qt_key!r}")
+    return f"([{qt_key}, 0, 0, 0],)"
+
+
+def qt_key_to_display_label(qt_key: int) -> str:
+    """Convert a Qt key code (e.g. ``16777272`` -> ``'F9'``, ``50331704`` -> ``'Shift+F9'``) to a label."""
+    if isinstance(qt_key, bool) or not isinstance(qt_key, int) or qt_key <= 0:
+        return ""
+    base = qt_key & ~QT_MODIFIER_MASK
+    if _QT_F1_KEY <= base <= _QT_F24_KEY:
+        key_label = f"F{base - _QT_F1_KEY + 1}"
+    elif (0x41 <= base <= 0x5A) or (0x30 <= base <= 0x39):
+        key_label = chr(base)
+    elif base in _QT_CODE_TO_DISPLAY:
+        key_label = _QT_CODE_TO_DISPLAY[base]
+    else:
+        return ""
+
+    parts: list[str] = []
+    if qt_key & QT_META_MOD:
+        parts.append("Meta")
+    if qt_key & QT_CTRL_MOD:
+        parts.append("Ctrl")
+    if qt_key & QT_ALT_MOD:
+        parts.append("Alt")
+    if qt_key & QT_SHIFT_MOD:
+        parts.append("Shift")
+    parts.append(key_label)
+    return "+".join(parts)
+
+
+def normalize_kde_accel(accel: str) -> str:
+    """Normalize a GTK or Qt/KDE accelerator string into canonical KDE display form."""
+    qt_key = parse_accel_to_qt_key(accel)
+    return qt_key_to_display_label(qt_key) if qt_key is not None else ""
+
+
+def format_kde_accel_for_display(accel: str) -> str:
+    """Format a GTK or Qt/KDE accelerator string for KDE HUD and CLI display."""
+    return normalize_kde_accel(accel)
+
+
+def format_kde_exec_line(argv: Sequence[str]) -> str:
+    """Serialize ``argv`` as an XDG ``.desktop`` ``Exec=`` line with fail-fast char validation."""
+    if not argv:
+        raise ValueError("KDE Exec argv must not be empty")
+    parts: list[str] = []
+    for raw_arg in argv:
+        arg = str(raw_arg)
+        if not arg:
+            raise ValueError("KDE Exec argv must not contain empty arguments")
+        for ch in arg:
+            code = ord(ch)
+            if code < 0x20 or code == 0x7F or ch in _KDE_EXEC_FORBIDDEN_CHARS:
+                raise ValueError(
+                    f"KDE Exec argument contains unsupported character {ch!r}: {arg!r}"
+                )
+        if any(ch in _KDE_EXEC_QUOTE_CHARS for ch in arg):
+            parts.append(f'"{arg}"')
+        else:
+            parts.append(arg)
+    return " ".join(parts)
+
+
+def format_kde_desktop_entry(*, name: str, exec_line: str) -> str:
+    """Render a managed KDE ``kglobalaccel`` ``.desktop`` file (never writes ``X-KDE-Shortcuts``)."""
+    clean_name = (name or "").strip()
+    clean_exec = (exec_line or "").strip()
+    if not clean_name or any(ch in clean_name for ch in ("\r", "\n", "\x00")):
+        raise ValueError(f"invalid KDE desktop entry Name: {name!r}")
+    if not clean_exec or any(ch in clean_exec for ch in ("\r", "\n", "\x00")):
+        raise ValueError(f"invalid KDE desktop entry Exec: {exec_line!r}")
+    lines = [
+        "[Desktop Entry]",
+        "Type=Application",
+        f"Name={clean_name}",
+        f"Exec={clean_exec}",
+        "Icon=audio-input-microphone",
+        "NoDisplay=true",
+        "StartupNotify=false",
+        "Terminal=false",
+        "X-KDE-GlobalAccel-CommandShortcut=true",
+        KDE_MANAGED_DESKTOP_MARKER,
+    ]
+    return "\n".join(lines) + "\n"
+
+
+def _parse_desktop_entry_kv(content: str) -> dict[str, str]:
+    kv: dict[str, str] = {}
+    in_entry = False
+    for raw_ln in (content or "").splitlines():
+        ln = raw_ln.strip()
+        if not ln or ln.startswith("#"):
+            continue
+        if ln.startswith("[") and ln.endswith("]"):
+            if ln == "[Desktop Entry]":
+                in_entry = True
+                continue
+            if in_entry:
+                break
+            continue
+        if not in_entry or "=" not in ln:
+            continue
+        key, val = ln.split("=", 1)
+        kv[key.strip()] = val.strip()
+    return kv
+
+
+def is_managed_kde_desktop_entry(content: str) -> bool:
+    """Return True when ``content`` is an ``agent-voice-input`` managed ``.desktop`` entry."""
+    return _parse_desktop_entry_kv(content).get(KDE_MANAGED_DESKTOP_KEY) == "1"
+
+
+def parse_desktop_exec_line(content: str) -> str:
+    """Extract the ``Exec=`` value from the ``[Desktop Entry]`` section of a ``.desktop`` file."""
+    return _parse_desktop_entry_kv(content).get("Exec", "")
+
+
+def parse_kde_action_list(output: str) -> tuple[str, str, str, str] | None:
+    """Parse ``gdbus call ... org.kde.KGlobalAccel.actionList`` output into a 4-tuple or None."""
+    s = (output or "").strip()
+    if s.startswith("(") and s.endswith(")"):
+        s = s[1:-1].strip()
+        if s.endswith(","):
+            s = s[:-1].strip()
+    items = parse_gsettings_str_list(s)
+    if len(items) < 4 or not items[0]:
+        return None
+    return (items[0], items[1], items[2], items[3])
+
+
+def parse_kde_shortcut_keys(output: str) -> list[int]:
+    """Parse ``gdbus call ... org.kde.KGlobalAccel.shortcutKeys`` output, filtering ``key <= 0``."""
+    keys: list[int] = []
+    for m in _KDE_KEYSEQ_TUPLE_RE.finditer(output or ""):
+        inner = m.group(1).strip()
+        if not inner:
+            continue
+        raw_parts = [p.strip() for p in inner.split(",")]
+        try:
+            nums = [int(p) for p in raw_parts if p]
+        except ValueError:
+            continue
+        if nums and nums[0] > 0:
+            keys.append(nums[0])
+    return keys
+
+
+def is_kde_no_such_component_error(stderr: str) -> bool:
+    """Return True when ``gdbus`` stderr reports ``org.kde.kglobalaccel.NoSuchComponent``."""
+    return "nosuchcomponent" in (stderr or "").lower()
+
+
+def is_kde_notification_throttled_error(stderr: str) -> bool:
+    """Return True when Plasma rejects duplicate rapid notifications with ``ExcessNotificationGeneration``."""
+    return "excessnotificationgeneration" in (stderr or "").lower()
+
+
 __all__ = [
     "AVI_GNOME_CANCEL_PATH",
     "AVI_GNOME_TOGGLE_PATH",
     "DEFAULT_GNOME_CANCEL_BINDING",
     "DEFAULT_GNOME_TOGGLE_BINDING",
+    "DEFAULT_KDE_CANCEL_BINDING",
+    "DEFAULT_KDE_TOGGLE_BINDING",
     "GNOME_CUSTOM_KEYBINDING_BASE",
     "GNOME_CUSTOM_KEYBINDING_SCHEMA",
     "GNOME_MEDIA_KEYS_SCHEMA",
+    "KDE_CANCEL_COMPONENT",
+    "KDE_CANCEL_FRIENDLY_NAME",
+    "KDE_FALLBACK_BINDING_CANDIDATES",
+    "KDE_MANAGED_DESKTOP_KEY",
+    "KDE_MANAGED_DESKTOP_MARKER",
+    "KDE_TOGGLE_COMPONENT",
+    "KDE_TOGGLE_FRIENDLY_NAME",
     "LinuxDesktopKind",
     "LinuxSession",
     "LinuxSessionKind",
     "PulseSourceInfo",
+    "QT_ALT_MOD",
+    "QT_CTRL_MOD",
+    "QT_META_MOD",
+    "QT_MODIFIER_MASK",
+    "QT_SHIFT_MOD",
     "X11WindowProps",
     "X11_CONTROL_MASK",
     "X11_HELD_MODIFIER_MASK",
@@ -804,20 +1166,33 @@ __all__ = [
     "format_gnome_accel_for_display",
     "format_gsettings_str_list",
     "format_gvariant_hints_dict",
+    "format_kde_accel_for_display",
+    "format_kde_desktop_entry",
+    "format_kde_exec_line",
+    "format_kde_key_tuple",
     "is_bluetooth_source",
+    "is_kde_no_such_component_error",
+    "is_kde_notification_throttled_error",
     "is_local_x11_display",
+    "is_managed_kde_desktop_entry",
     "is_monitor_source_name",
     "is_x11_modifier_held",
     "merge_gnome_custom_keybinding_paths",
     "normalize_gnome_accel",
+    "normalize_kde_accel",
+    "parse_accel_to_qt_key",
+    "parse_desktop_exec_line",
     "parse_gdbus_notify_id",
     "parse_gsettings_str_list",
+    "parse_kde_action_list",
+    "parse_kde_shortcut_keys",
     "parse_pactl_default_source",
     "parse_pactl_short_sources",
     "parse_pactl_sources",
     "parse_x11_keymap_held_modifiers",
     "parse_xprop_active_window",
     "parse_xprop_window_props",
+    "qt_key_to_display_label",
     "remove_gnome_custom_keybinding_paths",
     "resolve_wayland_socket_path",
     "resolve_x11_socket_path",

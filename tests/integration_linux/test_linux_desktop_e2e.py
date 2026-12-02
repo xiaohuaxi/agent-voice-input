@@ -1,13 +1,15 @@
 """Real headless Linux desktop end-to-end integration test suite (Ubuntu 22.04 / 24.04).
 
 Gated behind ``AVI_LINUX_DESKTOP_ITEST=1`` so routine offline ``scripts/check_coverage.py``
-runs stay fast and hermetic. When enabled, exercises 5 real desktop scenarios in fully
+runs stay fast and hermetic. When enabled, exercises 6 real desktop scenarios in fully
 isolated temporary directories (``HOME``, ``AGENT_VOICE_INPUT_HOME``, ``XDG_CONFIG_HOME``,
-``XDG_CACHE_HOME``, ``XDG_RUNTIME_DIR``, ``tmux -S``, ``pulseaudio -n``, ``Xvfb``,
-``openbox``, ``weston --backend=x11-backend.so``, and ``dbus-run-session``):
+``XDG_CACHE_HOME``, ``XDG_STATE_HOME``, ``XDG_RUNTIME_DIR``, ``tmux -S``,
+``pulseaudio -n`` or ``pipewire`` + ``wireplumber`` + ``pipewire-pulse``, ``Xvfb``,
+``openbox``, ``weston``, ``dbus-run-session``, and ``kglobalaccel5``):
 
-1. Real PulseAudio virtual soundcard: ``.monitor``-only rejection (``NoMicrophoneError``)
-   and ``module-remap-source`` virtual mic capture via ``LinuxPlatform`` + ``FfmpegWavRecorder``.
+1. Real PulseAudio / PipeWire-Pulse virtual soundcard: ``.monitor``-only rejection
+   (``NoMicrophoneError``) and ``module-remap-source`` virtual mic capture via
+   ``LinuxPlatform`` + ``FfmpegWavRecorder``.
 2. Real X11 desktop (``Xvfb`` + ``openbox`` + Tkinter windows + ``xterm``):
    foreground window inspection (XID, ``_NET_WM_PID``, ``WM_CLASS``, title, ``/proc/<pid>/exe``),
    same-window auto-paste + clipboard restore, focus-drift interception, and ``xterm`` fallback.
@@ -23,6 +25,10 @@ isolated temporary directories (``HOME``, ``AGENT_VOICE_INPUT_HOME``, ``XDG_CONF
    real ``gdbus`` ``LinuxPlatform.hud()`` against a live Gio ``org.freedesktop.Notifications``
    service, and real CLI SSH preflight (``restart`` refuses without killing local daemon;
    ``doctor --json`` marks desktop checks skipped without failing).
+6. Real KDE Plasma ``kglobalaccel5`` + ``gdbus`` + ``Xvfb`` + ``dbus-run-session``:
+   KDE ``hotkey setup`` / ``status`` / restart persistence / external-conflict ``--force``
+   refusal + free-key suggestion / ``Exec=`` reload waiting ``NoSuchComponent`` / ``🔴`` HUD
+   with ``ExcessNotificationGeneration`` throttle resilience / clean ``hotkey remove``.
 """
 from __future__ import annotations
 
@@ -63,6 +69,7 @@ from agent_voice_input.config import (  # noqa: E402
     Config,
     HotkeyConfig,
     RefinerConfig,
+    UiConfig,
 )
 from agent_voice_input.control_ipc import send_control_command  # noqa: E402
 from agent_voice_input.daemon import VoiceInputDaemon  # noqa: E402
@@ -71,7 +78,11 @@ from agent_voice_input.linux_env import (  # noqa: E402
     AVI_GNOME_TOGGLE_PATH,
     GNOME_CUSTOM_KEYBINDING_SCHEMA,
     GNOME_MEDIA_KEYS_SCHEMA,
+    KDE_CANCEL_COMPONENT,
+    KDE_TOGGLE_COMPONENT,
+    parse_gdbus_notify_id,
     parse_gsettings_str_list,
+    parse_kde_action_list,
     parse_xprop_active_window,
 )
 from agent_voice_input.platform_common import (  # noqa: E402
@@ -165,9 +176,11 @@ def _make_base_env(tmp_dir: Path) -> dict[str, str]:
     home = tmp_dir / "home"
     avi_home = tmp_dir / "avi_home"
     xdg_cfg = tmp_dir / "xdg_config"
+    xdg_data = tmp_dir / "xdg_data"
     xdg_cache = tmp_dir / "xdg_cache"
+    xdg_state = tmp_dir / "xdg_state"
     xdg_rt = tmp_dir / "run"
-    for d in (home, avi_home, xdg_cfg, xdg_cache):
+    for d in (home, avi_home, xdg_cfg, xdg_data, xdg_cache, xdg_state):
         d.mkdir(parents=True, exist_ok=True)
     xdg_rt.mkdir(parents=True, exist_ok=True)
     os.chmod(xdg_rt, 0o700)
@@ -183,7 +196,9 @@ def _make_base_env(tmp_dir: Path) -> dict[str, str]:
             "HOME": str(home),
             "AGENT_VOICE_INPUT_HOME": str(avi_home),
             "XDG_CONFIG_HOME": str(xdg_cfg),
+            "XDG_DATA_HOME": str(xdg_data),
             "XDG_CACHE_HOME": str(xdg_cache),
+            "XDG_STATE_HOME": str(xdg_state),
             "XDG_RUNTIME_DIR": str(xdg_rt),
             "LC_ALL": "C.UTF-8",
             "LANG": "C.UTF-8",
@@ -263,6 +278,89 @@ def _wait_until(
     raise AssertionError(f"Timed out after {timeout:.1f}s waiting for {desc} (last={last_val!r})")
 
 
+def _start_isolated_pipewire_pulse(
+    tmp_dir: Path,
+    base_env: dict[str, str],
+    add_cleanup: Callable[..., None],
+    *,
+    pactl_bin: str,
+) -> dict[str, str]:
+    """Start isolated ``pipewire`` + ``wireplumber`` + ``pipewire-pulse`` under ``dbus-run-session``."""
+    pw_bin = shutil.which("pipewire", path=base_env["PATH"])
+    wp_bin = shutil.which("wireplumber", path=base_env["PATH"])
+    pwp_bin = shutil.which("pipewire-pulse", path=base_env["PATH"])
+    dbus_run = shutil.which("dbus-run-session", path=base_env["PATH"])
+    assert pw_bin and wp_bin and pwp_bin and dbus_run, (
+        "neither pulseaudio nor pipewire+wireplumber+pipewire-pulse+dbus-run-session found in PATH"
+    )
+
+    rt_dir = Path(base_env["XDG_RUNTIME_DIR"])
+    pa_dir = rt_dir / "pulse"
+    pa_dir.mkdir(parents=True, exist_ok=True)
+    os.chmod(pa_dir, 0o700)
+    sock_path = pa_dir / "native"
+
+    pw_runner = tmp_dir / "run_pipewire_pulse.sh"
+    pw_runner.write_text(
+        "#!/bin/sh\n"
+        "set -eu\n"
+        'PIDS=""\n'
+        'cleanup() { [ -n "$PIDS" ] && kill $PIDS 2>/dev/null || true; wait 2>/dev/null || true; }\n'
+        "trap cleanup TERM INT EXIT\n"
+        f'"{pw_bin}" &\n'
+        'PW_PID=$!; PIDS="$PW_PID"\n'
+        'i=0\n'
+        'while [ "$i" -lt 80 ] && [ ! -S "$XDG_RUNTIME_DIR/pipewire-0" ]; do\n'
+        "  sleep 0.05\n"
+        "  i=$((i + 1))\n"
+        "done\n"
+        f'"{wp_bin}" &\n'
+        'WP_PID=$!; PIDS="$PIDS $WP_PID"\n'
+        f'"{pwp_bin}" &\n'
+        'PWP_PID=$!; PIDS="$PIDS $PWP_PID"\n'
+        "wait\n",
+        encoding="utf-8",
+    )
+    os.chmod(pw_runner, 0o700)
+
+    stack_env = dict(base_env)
+    stack_env["PIPEWIRE_RUNTIME_DIR"] = str(rt_dir)
+
+    proc = subprocess.Popen(
+        [dbus_run, "--", "/bin/sh", str(pw_runner)],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        env=stack_env,
+        start_new_session=True,
+        close_fds=True,
+    )
+    add_cleanup(_terminate_proc, proc, kill_pg=True)
+
+    pa_env = dict(base_env)
+    pa_env["PULSE_SERVER"] = f"unix:{sock_path}"
+
+    def _ready() -> bool:
+        if proc.poll() is not None:
+            err = (proc.stderr.read() if proc.stderr else b"").decode("utf-8", errors="replace")
+            raise AssertionError(
+                f"isolated pipewire-pulse stack exited prematurely rc={proc.returncode}: {err}"
+            )
+        r = subprocess.run(
+            [pactl_bin, "info"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            env=pa_env,
+            timeout=2.0,
+            check=False,
+        )
+        return r.returncode == 0
+
+    _wait_until(_ready, timeout=12.0, interval=0.1, desc="isolated pipewire-pulse pactl info")
+    return pa_env
+
+
 def _start_isolated_pulseaudio(
     tmp_dir: Path,
     base_env: dict[str, str],
@@ -270,8 +368,11 @@ def _start_isolated_pulseaudio(
 ) -> dict[str, str]:
     pa_bin = shutil.which("pulseaudio", path=base_env["PATH"])
     pactl_bin = shutil.which("pactl", path=base_env["PATH"])
-    assert pa_bin, "pulseaudio binary not found in PATH"
     assert pactl_bin, "pactl binary not found in PATH"
+    if not pa_bin:
+        return _start_isolated_pipewire_pulse(
+            tmp_dir, base_env, add_cleanup, pactl_bin=pactl_bin
+        )
 
     pa_dir = Path(base_env["XDG_RUNTIME_DIR"]) / "pulse"
     pa_dir.mkdir(parents=True, exist_ok=True)
@@ -318,6 +419,34 @@ def _start_isolated_pulseaudio(
 
     _wait_until(_ready, timeout=8.0, interval=0.05, desc="isolated pulseaudio pactl info")
     return pa_env
+
+
+def _wait_pulse_source_ready(
+    pactl_bin: str,
+    source_name: str,
+    pa_env: dict[str, str],
+) -> None:
+    """Wait until ``source_name`` appears in ``pactl list short sources`` (needed on PipeWire-Pulse)."""
+
+    def _present() -> bool:
+        r = subprocess.run(
+            [pactl_bin, "list", "short", "sources"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            env=pa_env,
+            timeout=2.0,
+            check=False,
+        )
+        if r.returncode != 0:
+            return False
+        for ln in (r.stdout or "").splitlines():
+            parts = ln.split("\t")
+            if len(parts) >= 2 and parts[1].strip() == source_name:
+                return True
+        return False
+
+    _wait_until(_present, timeout=8.0, interval=0.05, desc=f"pulse source {source_name}")
 
 
 def _start_null_sink_carrier(
@@ -845,6 +974,8 @@ IFACE_XML = '''
 '''
 
 next_id = [100]
+last_notify = [None, 0.0]
+throttle_dups = os.environ.get("AVI_MOCK_NOTIFY_THROTTLE_DUPS", "") == "1"
 loop = GLib.MainLoop()
 
 def _append_log(rec):
@@ -861,6 +992,22 @@ def _handle_method(conn, sender, obj_path, iface_name, method_name, params, invo
         return
     if method_name == "Notify":
         app_name, replaces_id, app_icon, summary, body, actions, hints, expire_timeout = params.unpack()
+        now_t = __import__("time").monotonic()
+        if throttle_dups and last_notify[0] == summary and (now_t - last_notify[1]) < 1.5:
+            _append_log(
+                {
+                    "method": "NotifyThrottled",
+                    "replaces_id": int(replaces_id),
+                    "summary": summary,
+                }
+            )
+            invocation.return_dbus_error(
+                "org.freedesktop.Notifications.Error.ExcessNotificationGeneration",
+                "Duplicate notification within throttle window",
+            )
+            return
+        last_notify[0] = summary
+        last_notify[1] = now_t
         if int(replaces_id) > 0:
             nid = int(replaces_id)
         else:
@@ -1137,6 +1284,7 @@ class TestLinuxDesktopE2E(unittest.TestCase):
             check=False,
         )
         self.assertEqual(r_remap.returncode, 0, f"load-module remap-source failed: {r_remap.stderr!r}")
+        _wait_pulse_source_ready(pactl_bin, "avi_test_mic", pa_env)
 
         r_def = subprocess.run(
             [pactl_bin, "set-default-source", "avi_test_mic"],
@@ -1423,6 +1571,7 @@ class TestLinuxDesktopE2E(unittest.TestCase):
             timeout=5.0,
             check=True,
         )
+        _wait_pulse_source_ready(pactl_bin, "avi_test_mic", wl_env)
         subprocess.run(
             [pactl_bin, "set-default-source", "avi_test_mic"],
             stdin=subprocess.DEVNULL,
@@ -2274,6 +2423,435 @@ class TestLinuxDesktopE2E(unittest.TestCase):
             self.assertIn("SKIP", matched[0], f"expected {tag} to be marked SKIP under SSH: {matched[0]!r}")
         failed_sections = doc.get("failed_sections") or []
         self.assertNotIn("host", failed_sections, f"SSH doctor must not fail host section: {doc!r}")
+
+    # ------------------------------------------------------------------
+    # Scenario 6: Real KDE Plasma kglobalaccel5 hotkeys, persistence, conflict & 🔴 HUD
+    # ------------------------------------------------------------------
+
+    def test_06_kde_kglobalaccel_hotkeys_and_hud(self) -> None:
+        tmp_dir, base_env = self._new_isolated_dir("avi-itest-s6-")
+        kga_bin = shutil.which("kglobalaccel5", path=base_env["PATH"])
+        gdbus_bin = shutil.which("gdbus", path=base_env["PATH"])
+        self.assertIsNotNone(
+            kga_bin,
+            "kglobalaccel5 binary not found in PATH (install libkf5globalaccel-bin)",
+        )
+        self.assertIsNotNone(gdbus_bin, "gdbus binary not found in PATH")
+        assert kga_bin is not None and gdbus_bin is not None
+
+        # Ordering redline (Spike P2): XDG_* and Xvfb DISPLAY MUST exist before dbus-run-session.
+        real_x11_display = _start_xvfb(base_env, self.addCleanup)
+        dbus_seed_env = dict(base_env)
+        dbus_seed_env["DISPLAY"] = real_x11_display
+        dbus_seed_env["XDG_CURRENT_DESKTOP"] = "KDE"
+        dbus_seed_env["XDG_SESSION_TYPE"] = "x11"
+        dbus_seed_env["AVI_MOCK_NOTIFY_THROTTLE_DUPS"] = "1"
+
+        bus_addr, notify_log = _start_dbus_with_mock_notifications(
+            tmp_dir, dbus_seed_env, self.addCleanup
+        )
+        kde_env = dict(dbus_seed_env)
+        kde_env["DBUS_SESSION_BUS_ADDRESS"] = bus_addr
+
+        kga_procs: list[subprocess.Popen[bytes]] = []
+
+        def _dbus_kga_owner_pid() -> int:
+            r = subprocess.run(
+                [
+                    gdbus_bin,
+                    "call",
+                    "--session",
+                    "--dest",
+                    "org.freedesktop.DBus",
+                    "--object-path",
+                    "/org/freedesktop/DBus",
+                    "--method",
+                    "org.freedesktop.DBus.GetConnectionUnixProcessID",
+                    "org.kde.kglobalaccel",
+                ],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                env=kde_env,
+                timeout=2.0,
+                check=False,
+            )
+            if r.returncode != 0:
+                return 0
+            return parse_gdbus_notify_id(r.stdout or "") or 0
+
+        def _start_kglobalaccel() -> subprocess.Popen[bytes]:
+            proc = subprocess.Popen(
+                [kga_bin],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                env=kde_env,
+                close_fds=True,
+            )
+            kga_procs.append(proc)
+            self.addCleanup(_terminate_proc, proc)
+
+            # Wait for NameHasOwner (does NOT trigger D-Bus auto-activation) before introspecting.
+            def _owner_ready() -> bool:
+                if proc.poll() is not None:
+                    err = (proc.stderr.read() if proc.stderr else b"").decode("utf-8", errors="replace")
+                    raise AssertionError(f"kglobalaccel5 exited prematurely rc={proc.returncode}: {err}")
+                return _dbus_kga_owner_pid() > 0
+
+            _wait_until(_owner_ready, timeout=10.0, interval=0.05, desc="kglobalaccel5 D-Bus name owned")
+
+            def _ready() -> bool:
+                r = subprocess.run(
+                    [
+                        gdbus_bin,
+                        "introspect",
+                        "--session",
+                        "--dest",
+                        "org.kde.kglobalaccel",
+                        "--object-path",
+                        "/kglobalaccel",
+                    ],
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    env=kde_env,
+                    timeout=3.0,
+                    check=False,
+                )
+                return r.returncode == 0 and "setForeignShortcutKeys" in (r.stdout or "")
+
+            _wait_until(_ready, timeout=10.0, interval=0.05, desc="kglobalaccel5 D-Bus introspect ready")
+            return proc
+
+        def _stop_kglobalaccel(proc: subprocess.Popen[bytes]) -> None:
+            owner_pid = _dbus_kga_owner_pid()
+            _terminate_proc(proc, timeout=4.0)
+            if owner_pid > 0 and owner_pid != proc.pid:
+                try:
+                    os.kill(owner_pid, signal.SIGTERM)
+                except OSError:
+                    pass
+
+            _wait_until(
+                lambda: _dbus_kga_owner_pid() == 0,
+                timeout=5.0,
+                interval=0.05,
+                desc="org.kde.kglobalaccel owner released",
+            )
+
+        kga1 = _start_kglobalaccel()
+
+        # 1. `hotkey setup --json` registers F9 / Shift+F9 against live kglobalaccel5
+        p_set = subprocess.run(
+            [sys.executable, str(BIN_CLI), "hotkey", "setup", "--json"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            env=kde_env,
+            timeout=12.0,
+            check=False,
+        )
+        self.assertEqual(
+            p_set.returncode,
+            0,
+            f"KDE hotkey setup failed: stdout={p_set.stdout!r} stderr={p_set.stderr!r}",
+        )
+        data_set = json.loads(p_set.stdout)
+        self.assertTrue(data_set.get("ok"), data_set)
+        self.assertEqual(data_set.get("desktop"), "kde")
+        self.assertEqual(data_set.get("toggle_binding"), "F9")
+        self.assertEqual(data_set.get("cancel_binding"), "Shift+F9")
+
+        kga_dir = Path(kde_env["XDG_DATA_HOME"]) / "kglobalaccel"
+        t_desktop = kga_dir / KDE_TOGGLE_COMPONENT
+        c_desktop = kga_dir / KDE_CANCEL_COMPONENT
+        self.assertTrue(t_desktop.is_file())
+        self.assertTrue(c_desktop.is_file())
+        t_txt = t_desktop.read_text(encoding="utf-8")
+        self.assertIn("X-AgentVoiceInput-Managed=1", t_txt)
+        self.assertIn("StartupNotify=false", t_txt)
+        self.assertNotIn("X-KDE-Shortcuts", t_txt)
+
+        # 2. `hotkey status --json` readback
+        p_st1 = subprocess.run(
+            [sys.executable, str(BIN_CLI), "hotkey", "status", "--json"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            env=kde_env,
+            timeout=10.0,
+            check=False,
+        )
+        self.assertEqual(p_st1.returncode, 0, f"KDE hotkey status failed: {p_st1.stdout!r} {p_st1.stderr!r}")
+        data_st1 = json.loads(p_st1.stdout)
+        self.assertTrue(data_st1.get("ok"), data_st1)
+        self.assertTrue(data_st1.get("configured"), data_st1)
+        self.assertEqual(data_st1["toggle"]["binding"], "F9")
+        self.assertEqual(data_st1["cancel"]["binding"], "Shift+F9")
+        self.assertTrue(data_st1["toggle"]["command_valid"])
+
+        # 3. Wait for kglobalaccel5 delayed flush (~500ms), restart daemon, verify persistence!
+        cfg_rc = Path(kde_env["XDG_CONFIG_HOME"]) / "kglobalshortcutsrc"
+        _wait_until(
+            lambda: cfg_rc.is_file() and KDE_TOGGLE_COMPONENT in cfg_rc.read_text(encoding="utf-8", errors="replace"),
+            timeout=5.0,
+            interval=0.1,
+            desc="kglobalshortcutsrc flushed to disk",
+        )
+        _stop_kglobalaccel(kga1)
+        kga2 = _start_kglobalaccel()
+
+        p_st2 = subprocess.run(
+            [sys.executable, str(BIN_CLI), "hotkey", "status", "--json"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            env=kde_env,
+            timeout=10.0,
+            check=False,
+        )
+        self.assertEqual(p_st2.returncode, 0, f"KDE status after restart failed: {p_st2.stdout!r} {p_st2.stderr!r}")
+        data_st2 = json.loads(p_st2.stdout)
+        self.assertTrue(data_st2.get("configured"), data_st2)
+        self.assertEqual(data_st2["toggle"]["binding"], "F9")
+        self.assertEqual(data_st2["cancel"]["binding"], "Shift+F9")
+
+        # 4. External占键 F10: even with --force MUST refuse overwrite and return suggested free key
+        ext_comp = "fake-external.desktop"
+        ext_desktop = kga_dir / ext_comp
+        ext_desktop.write_text(
+            "[Desktop Entry]\n"
+            "Type=Application\n"
+            "Name=Fake External App\n"
+            "Exec=/bin/true\n"
+            "NoDisplay=true\n"
+            "StartupNotify=false\n",
+            encoding="utf-8",
+        )
+        for method, m_args in (
+            ("doRegister", [f"['{ext_comp}', '', 'Fake External App', '']"]),
+            ("unregister", [f"'{ext_comp}'", "''"]),
+            (
+                "setForeignShortcutKeys",
+                [f"['{ext_comp}', '_launch', 'Fake External App', 'Fake External App']", "[([16777273, 0, 0, 0],)]"],
+            ),
+        ):
+            r_ext = subprocess.run(
+                [
+                    gdbus_bin,
+                    "call",
+                    "--session",
+                    "--dest",
+                    "org.kde.kglobalaccel",
+                    "--object-path",
+                    "/kglobalaccel",
+                    "--method",
+                    f"org.kde.KGlobalAccel.{method}",
+                    *m_args,
+                ],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                env=kde_env,
+                timeout=5.0,
+                check=False,
+            )
+            self.assertEqual(r_ext.returncode, 0, f"seed external {method} failed: {r_ext.stderr!r}")
+
+        p_conf = subprocess.run(
+            [sys.executable, str(BIN_CLI), "hotkey", "setup", "--binding", "F10", "--force", "--json"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            env=kde_env,
+            timeout=12.0,
+            check=False,
+        )
+        self.assertEqual(p_conf.returncode, 1, f"expected conflict exit 1, got {p_conf.stdout!r}")
+        data_conf = json.loads(p_conf.stdout)
+        self.assertFalse(data_conf.get("ok"), data_conf)
+        self.assertEqual(data_conf.get("error"), "hotkey_conflict")
+        self.assertTrue(data_conf.get("force_rejected"), data_conf)
+        self.assertEqual(data_conf["conflicts"][0]["component"], ext_comp)
+        self.assertTrue(data_conf.get("suggested_binding"), f"missing suggested_binding: {data_conf!r}")
+
+        # Verify external F10 and our F9 are both intact
+        r_al_ext = subprocess.run(
+            [
+                gdbus_bin,
+                "call",
+                "--session",
+                "--dest",
+                "org.kde.kglobalaccel",
+                "--object-path",
+                "/kglobalaccel",
+                "--method",
+                "org.kde.KGlobalAccel.actionList",
+                "([16777273, 0, 0, 0],)",
+            ],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            env=kde_env,
+            timeout=5.0,
+            check=True,
+        )
+        self.assertEqual((parse_kde_action_list(r_al_ext.stdout) or ("",))[0], ext_comp)
+
+        # Clean up external test component
+        subprocess.run(
+            [
+                gdbus_bin,
+                "call",
+                "--session",
+                "--dest",
+                "org.kde.kglobalaccel",
+                "--object-path",
+                "/kglobalaccel",
+                "--method",
+                "org.kde.KGlobalAccel.unregister",
+                f"'{ext_comp}'",
+                "'_launch'",
+            ],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            env=kde_env,
+            timeout=5.0,
+            check=True,
+        )
+        ext_desktop.unlink(missing_ok=True)
+
+        # 5. Modify Exec= (new AGENT_VOICE_INPUT_HOME with space & single quote) -> waits NoSuchComponent & refreshes!
+        avi_home_v2 = tmp_dir / "avi home v2's"
+        avi_home_v2.mkdir(parents=True, exist_ok=True)
+        kde_env_v2 = dict(kde_env)
+        kde_env_v2["AGENT_VOICE_INPUT_HOME"] = str(avi_home_v2)
+
+        p_v2 = subprocess.run(
+            [sys.executable, str(BIN_CLI), "hotkey", "setup", "--json"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            env=kde_env_v2,
+            timeout=15.0,
+            check=False,
+        )
+        self.assertEqual(
+            p_v2.returncode,
+            0,
+            f"KDE Exec= refresh setup failed: stdout={p_v2.stdout!r} stderr={p_v2.stderr!r}",
+        )
+        data_v2 = json.loads(p_v2.stdout)
+        self.assertTrue(data_v2.get("ok"), data_v2)
+        self.assertIn("avi home v2's", data_v2["toggle_command"])
+        self.assertIn("avi home v2's", t_desktop.read_text(encoding="utf-8"))
+
+        # 6. Live gdbus HUD captures 🔴 recording prefix with F9 & survives ExcessNotificationGeneration without backoff
+        plat = LinuxPlatform(Config(ui=UiConfig(language="zh")), env=kde_env_v2)
+        self.addCleanup(plat.close)
+        plat.start()
+        _wait_until(
+            lambda: plat._hotkey_label == "F9",
+            timeout=5.0,
+            interval=0.05,
+            desc="KDE hotkey label cache populated with F9",
+        )
+        plat.hud("recording")
+
+        def _got_red_dot() -> dict[str, Any] | None:
+            for rec in _read_jsonl(notify_log):
+                if rec.get("method") == "Notify" and rec.get("summary") == "🔴 录音中… (按 F9 结束)":
+                    return rec
+            return None
+
+        n_rec = _wait_until(_got_red_dot, timeout=6.0, interval=0.05, desc="KDE 🔴 recording notification")
+        nid_rec = int(n_rec["returned_id"])
+        self.assertGreater(nid_rec, 0)
+
+        # Immediately send identical recording HUD -> mock returns real ExcessNotificationGeneration
+        plat.hud("recording")
+
+        def _got_throttled() -> dict[str, Any] | None:
+            for rec in _read_jsonl(notify_log):
+                if rec.get("method") == "NotifyThrottled":
+                    return rec
+            return None
+
+        _wait_until(_got_throttled, timeout=6.0, interval=0.05, desc="Plasma ExcessNotificationGeneration")
+        # Give worker a tick to process the throttled reply, then verify zero backoff & follow-up delivery works!
+        time.sleep(0.35)
+        self.assertEqual(plat._hud_backoff_sec, 0.0, "ExcessNotificationGeneration MUST NOT trigger HUD backoff")
+        plat.hud("recognizing")
+
+        def _got_recog() -> dict[str, Any] | None:
+            for rec in _read_jsonl(notify_log):
+                if rec.get("method") == "Notify" and "语音识别" in str(rec.get("summary") or ""):
+                    return rec
+            return None
+
+        n_recog = _wait_until(_got_recog, timeout=6.0, interval=0.05, desc="follow-up recognizing after throttle")
+        self.assertEqual(n_recog["replaces_id"], nid_rec)
+        plat.close()
+
+        # 7. `hotkey remove --json` -> zero orphan .desktop or kglobalaccel5 keybindings after restart
+        p_rm = subprocess.run(
+            [sys.executable, str(BIN_CLI), "hotkey", "remove", "--json"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            env=kde_env_v2,
+            timeout=10.0,
+            check=False,
+        )
+        self.assertEqual(p_rm.returncode, 0, f"KDE hotkey remove failed: {p_rm.stdout!r} {p_rm.stderr!r}")
+        data_rm = json.loads(p_rm.stdout)
+        self.assertTrue(data_rm.get("ok"), data_rm)
+        self.assertFalse(t_desktop.exists(), "toggle .desktop still exists after remove")
+        self.assertFalse(c_desktop.exists(), "cancel .desktop still exists after remove")
+
+        # Wait ~0.7s for kglobalaccel5 delayed cleanup flush before restart
+        time.sleep(0.8)
+        _stop_kglobalaccel(kga2)
+        _start_kglobalaccel()
+
+        p_st3 = subprocess.run(
+            [sys.executable, str(BIN_CLI), "hotkey", "status", "--json"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            env=kde_env_v2,
+            timeout=10.0,
+            check=False,
+        )
+        self.assertEqual(p_st3.returncode, 0, f"KDE status after remove failed: {p_st3.stdout!r} {p_st3.stderr!r}")
+        data_st3 = json.loads(p_st3.stdout)
+        self.assertFalse(data_st3.get("configured"), data_st3)
+        self.assertFalse(data_st3["toggle"]["registered"])
+        self.assertFalse(data_st3["cancel"]["registered"])
+
+        r_al_after = subprocess.run(
+            [
+                gdbus_bin,
+                "call",
+                "--session",
+                "--dest",
+                "org.kde.kglobalaccel",
+                "--object-path",
+                "/kglobalaccel",
+                "--method",
+                "org.kde.KGlobalAccel.actionList",
+                "([16777272, 0, 0, 0],)",
+            ],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            env=kde_env_v2,
+            timeout=5.0,
+            check=True,
+        )
+        self.assertIsNone(parse_kde_action_list(r_al_after.stdout), f"orphan F9 remained: {r_al_after.stdout!r}")
 
 
 if __name__ == "__main__":

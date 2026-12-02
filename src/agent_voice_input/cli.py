@@ -816,7 +816,7 @@ def _cmd_hotkey(
     if sys.platform == "darwin" or (sys.platform == "linux" and is_wsl(src_env)) or sys.platform != "linux":
         plat_tag = "darwin" if sys.platform == "darwin" else ("wsl2" if sys.platform == "linux" else sys.platform)
         msg = (
-            f"'hotkey {act}' manages native Linux desktop shortcuts (GNOME gsettings / KDE instructions). "
+            f"'hotkey {act}' manages native Linux desktop shortcuts (GNOME gsettings / KDE Plasma kglobalaccel). "
             "On macOS and Windows/WSL2, configure [hotkey].key in ~/.agent-voice-input/config.toml "
             "and test with 'agent-voice-input key-test'."
         )
@@ -841,13 +841,15 @@ def _cmd_hotkey(
     from .linux_env import (
         DEFAULT_GNOME_CANCEL_BINDING,
         DEFAULT_GNOME_TOGGLE_BINDING,
+        DEFAULT_KDE_CANCEL_BINDING,
+        DEFAULT_KDE_TOGGLE_BINDING,
         detect_linux_session,
     )
     from .linux_hotkeys import (
         build_gnome_hotkey_command,
-        get_gnome_hotkey_status,
-        remove_gnome_hotkeys,
-        setup_gnome_hotkeys,
+        get_linux_hotkey_status,
+        remove_linux_hotkeys,
+        setup_linux_hotkeys,
     )
 
     sess = detect_linux_session(src_env)
@@ -855,70 +857,36 @@ def _cmd_hotkey(
     cancel_cmd = build_gnome_hotkey_command(["cancel"], env=src_env)
     tmux_line = _render_tmux_pane_shortcut_line(src_env)
 
-    if sess.desktop == "kde":
-        steps = [
-            "Open KDE System Settings -> Keyboard -> Shortcuts (Plasma 5: Shortcuts -> Custom Shortcuts)",
-            "Click 'Add New -> Command or Script...'",
-            f"Toggle command: {toggle_cmd}  (recommended shortcut: F9)",
-            f"Cancel command: {cancel_cmd}  (recommended shortcut: Shift+F9)",
-            f"Optional tmux pane shortcut (~/.tmux.conf): {tmux_line}",
-        ]
-        if act == "remove":
-            steps = [
-                "Open KDE System Settings -> Keyboard -> Shortcuts",
-                "Delete the 'Agent Voice Input (Toggle)' and 'Agent Voice Input (Cancel)' custom entries",
-            ]
+    if sess.kind in ("ssh", "headless"):
+        err_msg = (
+            f"no local Linux desktop session detected ({sess.kind}); "
+            "run 'agent-voice-input hotkey setup' inside a local Ubuntu/Kubuntu desktop terminal"
+        )
         if as_json:
             print(
                 _json_dumps_stdout(
                     {
-                        "ok": True,
-                        "desktop": "kde",
+                        "ok": act == "status",
+                        "desktop": sess.desktop,
                         "session_kind": sess.kind,
                         "action": act,
-                        "manual_required": True,
+                        "skipped": True,
+                        "error": err_msg,
                         "toggle_command": toggle_cmd,
                         "cancel_command": cancel_cmd,
-                        "tmux_binding": tmux_line,
-                        "instructions": steps,
                     },
                     indent=2,
                 )
             )
         else:
-            print(_kv_line("Desktop", f"KDE Plasma ({sess.kind})"))
-            print(_kv_line("Note", "KDE shortcuts are configured via Plasma System Settings:"))
-            for idx, step in enumerate(steps, 1):
-                print(f"          {idx}. {step}")
-        return 0
-
-    if sess.desktop != "gnome":
-        if sess.kind in ("ssh", "headless"):
-            err_msg = (
-                f"no local GNOME desktop session detected ({sess.kind}); "
-                "run 'agent-voice-input hotkey setup' inside a local Ubuntu/GNOME desktop terminal"
+            print(_kv_line("Session", sess.kind))
+            print(
+                _kv_line("Note" if act == "status" else "Error", err_msg),
+                file=(sys.stdout if act == "status" else sys.stderr),
             )
-            if as_json:
-                print(
-                    _json_dumps_stdout(
-                        {
-                            "ok": act == "status",
-                            "desktop": sess.desktop,
-                            "session_kind": sess.kind,
-                            "action": act,
-                            "skipped": True,
-                            "error": err_msg,
-                            "toggle_command": toggle_cmd,
-                            "cancel_command": cancel_cmd,
-                        },
-                        indent=2,
-                    )
-                )
-            else:
-                print(_kv_line("Session", sess.kind))
-                print(_kv_line("Note" if act == "status" else "Error", err_msg), file=(sys.stdout if act == "status" else sys.stderr))
-            return 0 if act == "status" else 1
+        return 0 if act == "status" else 1
 
+    if sess.desktop not in ("gnome", "kde"):
         if as_json:
             print(
                 _json_dumps_stdout(
@@ -943,19 +911,24 @@ def _cmd_hotkey(
             print(_kv_line("Note", "Bind the Toggle/Cancel commands in your desktop environment's shortcut settings."))
         return 0
 
+    is_kde = sess.desktop == "kde"
+    desktop_label = "KDE Plasma" if is_kde else "GNOME"
+    default_toggle = DEFAULT_KDE_TOGGLE_BINDING if is_kde else DEFAULT_GNOME_TOGGLE_BINDING
+    default_cancel = DEFAULT_KDE_CANCEL_BINDING if is_kde else DEFAULT_GNOME_CANCEL_BINDING
+
     if act == "status":
-        res = get_gnome_hotkey_status(env=src_env)
+        res = get_linux_hotkey_status(env=src_env)
         if as_json:
             print(
                 _json_dumps_stdout(
-                    {"desktop": "gnome", "session_kind": sess.kind, **res},
+                    {"desktop": sess.desktop, "session_kind": sess.kind, **res},
                     indent=2,
                 )
             )
             return 0 if res.get("ok") else 1
-        print(_kv_line("Desktop", f"GNOME ({sess.kind})"))
+        print(_kv_line("Desktop", f"{desktop_label} ({sess.kind})"))
         if not res.get("ok"):
-            print(_kv_line("Error", str(res.get("error") or "failed to read GNOME keybindings")), file=sys.stderr)
+            print(_kv_line("Error", str(res.get("error") or f"failed to read {desktop_label} keybindings")), file=sys.stderr)
             return 1
         t_slot = res.get("toggle") or {}
         c_slot = res.get("cancel") or {}
@@ -976,9 +949,9 @@ def _cmd_hotkey(
         return 0
 
     if act == "setup":
-        eff_toggle = (binding or "").strip() or DEFAULT_GNOME_TOGGLE_BINDING
-        eff_cancel = None if no_cancel else ((cancel_binding or "").strip() or DEFAULT_GNOME_CANCEL_BINDING)
-        res = setup_gnome_hotkeys(
+        eff_toggle = (binding or "").strip() or default_toggle
+        eff_cancel = None if no_cancel else ((cancel_binding or "").strip() or default_cancel)
+        res = setup_linux_hotkeys(
             binding=eff_toggle,
             cancel_binding=eff_cancel,
             env=src_env,
@@ -987,13 +960,13 @@ def _cmd_hotkey(
         if as_json:
             print(
                 _json_dumps_stdout(
-                    {"desktop": "gnome", "session_kind": sess.kind, "action": "setup", **res},
+                    {"desktop": sess.desktop, "session_kind": sess.kind, "action": "setup", **res},
                     indent=2,
                 )
             )
             return 0 if res.get("ok") else 1
         if res.get("ok"):
-            print(_kv_line("Desktop", f"GNOME ({sess.kind})"))
+            print(_kv_line("Desktop", f"{desktop_label} ({sess.kind})"))
             print(_kv_line("Toggle", f"{res['toggle_binding']} -> {res['toggle_command']}"))
             if res.get("cancel_binding"):
                 print(_kv_line("Cancel", f"{res['cancel_binding']} -> {res['cancel_command']}"))
@@ -1002,30 +975,67 @@ def _cmd_hotkey(
             if res.get("conflicts"):
                 c_txt = ", ".join(f"{c.get('slot')} vs {c.get('source')}" for c in res["conflicts"])
                 print(_kv_line("Warning", f"registered with --force despite conflicts: {c_txt}"))
+            if is_kde and res.get("toggle_binding") == "F9":
+                print(
+                    _kv_line(
+                        "Note",
+                        "global F9 overrides in-app F9 on KDE (e.g. Dolphin Places sidebar); "
+                        "change anytime with 'agent-voice-input hotkey setup --binding \"Meta+Shift+V\"'",
+                    )
+                )
             print(_kv_line("Next", f"press {res['toggle_binding']} after 'agent-voice-input start'"))
             return 0
         if res.get("error") == "hotkey_conflict":
-            print("error: GNOME shortcut conflict detected:", file=sys.stderr)
+            print(f"error: {desktop_label} shortcut conflict detected:", file=sys.stderr)
             for conf in res.get("conflicts") or []:
+                comp_note = (
+                    f" [{conf.get('component')}]"
+                    if conf.get("component") and conf.get("component") != conf.get("source")
+                    else ""
+                )
                 print(
-                    f"  - {conf.get('slot')}: {conf.get('binding')} conflicts with {conf.get('source')}",
+                    f"  - {conf.get('slot')}: {conf.get('binding')} conflicts with {conf.get('source')}{comp_note}",
                     file=sys.stderr,
                 )
+            if is_kde:
+                if res.get("force_rejected"):
+                    print(
+                        "Note: KDE refuses to overwrite external component shortcuts even with --force.",
+                        file=sys.stderr,
+                    )
+                suggested = str(res.get("suggested_binding") or "").strip()
+                if suggested:
+                    print(
+                        f"Fix: choose a free shortcut, e.g. 'agent-voice-input hotkey setup --binding \"{suggested}\"'",
+                        file=sys.stderr,
+                    )
+                else:
+                    print(
+                        "Fix: choose another key (e.g. 'agent-voice-input hotkey setup --binding \"Meta+Shift+V\"')",
+                        file=sys.stderr,
+                    )
+            else:
+                print(
+                    "Fix: choose another key (e.g. 'agent-voice-input hotkey setup --binding \"<Super><Shift>v\"') "
+                    "or pass --force to override.",
+                    file=sys.stderr,
+                )
+            return 1
+        print(f"error: {res.get('error') or f'failed to register {desktop_label} shortcuts'}", file=sys.stderr)
+        if is_kde:
             print(
-                "Fix: choose another key (e.g. 'agent-voice-input hotkey setup --binding \"<Super><Shift>v\"') "
-                "or pass --force to override.",
+                f"Fallback: configure manually in KDE System Settings -> Keyboard -> Shortcuts "
+                f"(Toggle: {toggle_cmd} | Cancel: {cancel_cmd})",
                 file=sys.stderr,
             )
-            return 1
-        print(f"error: {res.get('error') or 'failed to register GNOME shortcuts'}", file=sys.stderr)
         return 1
 
     if act == "remove":
-        res = remove_gnome_hotkeys(env=src_env)
+        res = remove_linux_hotkeys(env=src_env)
         if as_json:
             print(
                 _json_dumps_stdout(
-                    {"desktop": "gnome", "session_kind": sess.kind, "action": "remove", **res},
+                    {"desktop": sess.desktop, "session_kind": sess.kind, "action": "remove", **res},
                     indent=2,
                 )
             )
@@ -1033,11 +1043,13 @@ def _cmd_hotkey(
         if res.get("ok"):
             removed = res.get("removed_paths") or []
             if removed:
-                print(_kv_line("Hotkey", f"removed {len(removed)} GNOME custom shortcut(s)"))
+                noun = "KDE Plasma shortcut(s)" if is_kde else "GNOME custom shortcut(s)"
+                print(_kv_line("Hotkey", f"removed {len(removed)} {noun}"))
             else:
-                print(_kv_line("Hotkey", "no agent-voice-input GNOME custom shortcuts were registered"))
+                noun = "KDE Plasma shortcuts" if is_kde else "GNOME custom shortcuts"
+                print(_kv_line("Hotkey", f"no agent-voice-input {noun} were registered"))
             return 0
-        print(f"error: {res.get('error') or 'failed to remove GNOME shortcuts'}", file=sys.stderr)
+        print(f"error: {res.get('error') or f'failed to remove {desktop_label} shortcuts'}", file=sys.stderr)
         return 1
 
     print(f"error: unsupported hotkey action: {action!r}", file=sys.stderr)
@@ -1047,12 +1059,13 @@ def _cmd_hotkey(
 def _cmd_linux_key_test(env: Mapping[str, str], *, as_json: bool = False) -> int:
     """Native Linux handler for ``key-test`` (never falls back to WSL PowerShell)."""
     from .linux_env import detect_linux_session
-    from .linux_hotkeys import get_gnome_hotkey_status
+    from .linux_hotkeys import get_linux_hotkey_status
 
     sess = detect_linux_session(env)
     hk_status: dict[str, Any] | None = None
-    if sess.kind in ("wayland", "x11") and sess.desktop == "gnome":
-        hk_status = get_gnome_hotkey_status(env=env)
+    if sess.kind in ("wayland", "x11") and sess.desktop in ("gnome", "kde"):
+        hk_status = get_linux_hotkey_status(env=env)
+    desktop_label = "KDE Plasma" if sess.desktop == "kde" else "GNOME"
     payload: dict[str, Any] = {
         "ok": True,
         "platform": "linux",
@@ -1060,7 +1073,7 @@ def _cmd_linux_key_test(env: Mapping[str, str], *, as_json: bool = False) -> int
         "desktop": sess.desktop,
         "supported_raw_key_test": False,
         "message": (
-            "Native Linux uses desktop shortcuts (e.g. GNOME custom keybindings or tmux Alt+V) "
+            "Native Linux uses desktop shortcuts (e.g. GNOME/KDE global shortcuts or tmux Alt+V) "
             "instead of a low-level raw keyboard hook. Use 'agent-voice-input hotkey status' "
             "to inspect shortcuts and 'agent-voice-input toggle' to test triggering the daemon."
         ),
@@ -1076,9 +1089,9 @@ def _cmd_linux_key_test(env: Mapping[str, str], *, as_json: bool = False) -> int
     if hk_status is not None and hk_status.get("ok"):
         t_slot = hk_status.get("toggle") or {}
         if hk_status.get("configured"):
-            print(_kv_line("Hotkey", f"GNOME toggle={t_slot.get('binding')} (registered)"))
+            print(_kv_line("Hotkey", f"{desktop_label} toggle={t_slot.get('binding')} (registered)"))
         else:
-            print(_kv_line("Hotkey", "GNOME shortcut not configured (run 'agent-voice-input hotkey setup')"))
+            print(_kv_line("Hotkey", f"{desktop_label} shortcut not configured (run 'agent-voice-input hotkey setup')"))
     print(_kv_line("Next", "run 'agent-voice-input hotkey status' or 'agent-voice-input toggle'"))
     return 0
 
@@ -1523,14 +1536,16 @@ def _init_linux_desktop_shortcuts(
     input_fn: Callable[[str], str] | None = None,
     home_dir: str | Path | None = None,
 ) -> None:
-    """Handle GNOME shortcut setup and optional idempotent ~/.tmux.conf pane binding during ``init``."""
+    """Handle GNOME/KDE Plasma shortcut setup and optional idempotent ~/.tmux.conf pane binding during ``init``."""
     from ._tmux import resolve_tmux_bin
     from .linux_env import (
         DEFAULT_GNOME_CANCEL_BINDING,
         DEFAULT_GNOME_TOGGLE_BINDING,
+        DEFAULT_KDE_CANCEL_BINDING,
+        DEFAULT_KDE_TOGGLE_BINDING,
         detect_linux_session,
     )
-    from .linux_hotkeys import setup_gnome_hotkeys
+    from .linux_hotkeys import setup_linux_hotkeys
 
     sess = detect_linux_session(env)
     if sess.kind not in ("wayland", "x11"):
@@ -1538,22 +1553,12 @@ def _init_linux_desktop_shortcuts(
             print(
                 _kv_line(
                     "Hotkey",
-                    f"skipped GNOME setup ({sess.kind} session; run 'agent-voice-input hotkey setup' in a local desktop terminal)",
+                    f"skipped desktop shortcut setup ({sess.kind} session; run 'agent-voice-input hotkey setup' in a local desktop terminal)",
                 )
             )
         return
 
-    if sess.desktop == "kde":
-        if setup_hotkey is not False:
-            print(
-                _kv_line(
-                    "Hotkey",
-                    "KDE Plasma detected; run 'agent-voice-input hotkey setup' for Plasma shortcut instructions",
-                )
-            )
-        return
-
-    if sess.desktop != "gnome":
+    if sess.desktop not in ("gnome", "kde"):
         if setup_hotkey is True:
             print(
                 _kv_line(
@@ -1566,6 +1571,11 @@ def _init_linux_desktop_shortcuts(
     if setup_hotkey is False:
         return
 
+    is_kde = sess.desktop == "kde"
+    desktop_label = "KDE Plasma" if is_kde else "GNOME"
+    def_toggle = DEFAULT_KDE_TOGGLE_BINDING if is_kde else DEFAULT_GNOME_TOGGLE_BINDING
+    def_cancel = DEFAULT_KDE_CANCEL_BINDING if is_kde else DEFAULT_GNOME_CANCEL_BINDING
+
     is_interactive = (input_fn is not None) or (sys.stdin.isatty() and sys.stdout.isatty())
     prompt_fn = input_fn if input_fn is not None else input
     tmux_bin = resolve_tmux_bin(env)
@@ -1575,8 +1585,8 @@ def _init_linux_desktop_shortcuts(
         print(
             _kv_line(
                 "Hotkey",
-                f"GNOME ({sess.kind}) detected; run 'agent-voice-input hotkey setup' "
-                f"(or 'agent-voice-input init --setup-hotkey') to register {DEFAULT_GNOME_TOGGLE_BINDING}",
+                f"{desktop_label} ({sess.kind}) detected; run 'agent-voice-input hotkey setup' "
+                f"(or 'agent-voice-input init --setup-hotkey') to register {def_toggle}",
             )
         )
         if tmux_bin:
@@ -1588,43 +1598,53 @@ def _init_linux_desktop_shortcuts(
             )
         return
 
-    want_gnome = True
+    want_desktop_hotkey = True
     if setup_hotkey is None:
         try:
             ans = (
                 prompt_fn(
-                    f"Register GNOME global shortcuts ({DEFAULT_GNOME_TOGGLE_BINDING} toggle, "
-                    f"{DEFAULT_GNOME_CANCEL_BINDING} cancel)? [Y/n]: "
+                    f"Register {desktop_label} global shortcuts ({def_toggle} toggle, "
+                    f"{def_cancel} cancel)? [Y/n]: "
                 )
                 or ""
             ).strip().lower()
         except (EOFError, KeyboardInterrupt):
             ans = "n"
-        want_gnome = ans in ("", "y", "yes")
+        want_desktop_hotkey = ans in ("", "y", "yes")
 
-    if want_gnome:
-        hk_res = setup_gnome_hotkeys(env=env)
+    if want_desktop_hotkey:
+        hk_res = setup_linux_hotkeys(env=env)
         if hk_res.get("ok"):
             print(
                 _kv_line(
                     "Hotkey",
-                    f"registered GNOME shortcuts ({hk_res['toggle_binding']} toggle, "
+                    f"registered {desktop_label} shortcuts ({hk_res['toggle_binding']} toggle, "
                     f"{hk_res['cancel_binding']} cancel)",
                 )
             )
+            if is_kde and hk_res.get("toggle_binding") == "F9":
+                print(
+                    _kv_line(
+                        "Note",
+                        "global F9 overrides in-app F9 on KDE (e.g. Dolphin Places sidebar); "
+                        "change anytime with 'agent-voice-input hotkey setup --binding \"Meta+Shift+V\"'",
+                    )
+                )
         elif hk_res.get("error") == "hotkey_conflict":
+            suggested = str(hk_res.get("suggested_binding") or "").strip()
+            alt_key = suggested or ("Meta+Shift+V" if is_kde else "<Super><Shift>v")
             print(
                 _kv_line(
                     "Warning",
-                    "GNOME default shortcut conflicts with an existing binding; "
-                    "run 'agent-voice-input hotkey setup --binding \"<Super><Shift>v\"'",
+                    f"{desktop_label} default shortcut conflicts with an existing binding; "
+                    f"run 'agent-voice-input hotkey setup --binding \"{alt_key}\"'",
                 )
             )
         else:
             print(
                 _kv_line(
                     "Warning",
-                    f"could not register GNOME shortcuts ({hk_res.get('error') or 'unknown error'})",
+                    f"could not register {desktop_label} shortcuts ({hk_res.get('error') or 'unknown error'})",
                 )
             )
 
@@ -3067,10 +3087,42 @@ def _doctor_check_linux_host(st: _DoctorState) -> None:
                 st.emit("[hotkey]    WARN GNOME custom shortcut not registered yet")
                 st.emit_fix("agent-voice-input hotkey setup")
     elif desktop == "kde":
-        st.emit(
-            "[hotkey]    INFO KDE Plasma detected "
-            "(configure custom shortcut manually; run 'agent-voice-input hotkey setup' for exact commands)"
-        )
+        hk = info.get("hotkey_status") if isinstance(info.get("hotkey_status"), Mapping) else {}
+        if hk.get("gdbus_available") is False:
+            st.emit("[hotkey]    WARN gdbus not found (required for KDE Plasma shortcut setup)")
+        elif not hk.get("ok"):
+            st.emit(f"[hotkey]    WARN KDE Plasma kglobalaccel check failed ({hk.get('error') or 'unknown error'})")
+        else:
+            t_slot = hk.get("toggle") if isinstance(hk.get("toggle"), Mapping) else {}
+            c_slot = hk.get("cancel") if isinstance(hk.get("cancel"), Mapping) else {}
+            conflicts = hk.get("conflicts") if isinstance(hk.get("conflicts"), list) else []
+            if hk.get("configured"):
+                st.linux_hotkey_configured = True
+                st.linux_hotkey_binding = str(t_slot.get("binding") or "")
+                if not t_slot.get("command_valid"):
+                    st.emit(
+                        f"[hotkey]    WARN KDE Plasma toggle={st.linux_hotkey_binding} points to missing executable "
+                        f"({t_slot.get('command')})"
+                    )
+                    st.emit_fix("agent-voice-input hotkey setup")
+                elif conflicts:
+                    c_desc = ", ".join(
+                        f"{c.get('slot')} vs {c.get('source')}" for c in conflicts[:3] if isinstance(c, Mapping)
+                    )
+                    st.emit(f"[hotkey]    WARN KDE Plasma toggle={st.linux_hotkey_binding} conflicts with {c_desc}")
+                    st.emit_fix("agent-voice-input hotkey setup --binding 'Meta+Shift+V'")
+                else:
+                    c_note = (
+                        f", cancel={c_slot.get('binding')}"
+                        if (c_slot.get("registered") and c_slot.get("binding"))
+                        else ""
+                    )
+                    st.emit(
+                        f"[hotkey]    OK KDE Plasma global shortcut (toggle={st.linux_hotkey_binding}{c_note})"
+                    )
+            else:
+                st.emit("[hotkey]    WARN KDE Plasma global shortcut not registered yet")
+                st.emit_fix("agent-voice-input hotkey setup")
     else:
         st.emit(
             f"[hotkey]    INFO desktop={desktop} "
@@ -4369,10 +4421,11 @@ def _format_doctor_next_line(st: _DoctorState) -> str:
         return f"Next: daemon is unresponsive; run 'agent-voice-input diagnose' or 'agent-voice-input restart{cfg_flag}'"
     if st.daemon_running:
         if st.platform_kind == "linux":
-            if st.linux_desktop == "gnome" and not st.linux_hotkey_configured:
+            if st.linux_desktop in ("gnome", "kde") and not st.linux_hotkey_configured:
+                desk_name = "KDE Plasma" if st.linux_desktop == "kde" else "GNOME"
                 return (
                     "Next: daemon is running; run 'agent-voice-input hotkey setup' to register "
-                    "the GNOME shortcut, then press it to dictate"
+                    f"the {desk_name} shortcut, then press it to dictate"
                 )
             if st.linux_hotkey_binding:
                 return f"Next: Ready — daemon is running; press {st.linux_hotkey_binding} to dictate"
@@ -4400,7 +4453,7 @@ def _format_doctor_next_line(st: _DoctorState) -> str:
                 f"'agent-voice-input once{cfg_flag} --file <wav> --dry-run' "
                 "(or run 'agent-voice-input start' in a local desktop terminal)"
             )
-        if st.linux_desktop == "gnome" and not st.linux_hotkey_configured:
+        if st.linux_desktop in ("gnome", "kde") and not st.linux_hotkey_configured:
             return f"Next: run 'agent-voice-input hotkey setup && agent-voice-input start{cfg_flag}'"
     return f"Next: run 'agent-voice-input start{cfg_flag}' to start the background daemon"
 
@@ -6577,32 +6630,32 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         dest="setup_hotkey",
         default=None,
-        help="On native Linux GNOME, register desktop global shortcuts without prompting",
+        help="On native Linux GNOME / KDE Plasma, register desktop global shortcuts without prompting",
     )
     p_init_hk.add_argument(
         "--no-setup-hotkey",
         action="store_false",
         dest="setup_hotkey",
-        help="Skip native Linux GNOME/tmux shortcut setup prompts during init",
+        help="Skip native Linux GNOME/KDE/tmux shortcut setup prompts during init",
     )
     p_hk = sub.add_parser(
         "hotkey",
-        help="Manage native Linux desktop global shortcuts (GNOME setup/status/remove, KDE instructions)",
+        help="Manage native Linux desktop global shortcuts (GNOME gsettings & KDE Plasma kglobalaccel)",
     )
     hk_sub = p_hk.add_subparsers(dest="hotkey_action", required=True)
     p_hk_setup = hk_sub.add_parser(
         "setup",
-        help="Register GNOME custom shortcuts (or print KDE Plasma shortcut instructions)",
+        help="Register GNOME or KDE Plasma global shortcuts (default F9 shadows in-app F9 e.g. Dolphin sidebar)",
     )
     p_hk_setup.add_argument(
         "--binding",
         default=None,
-        help="GNOME toggle accelerator (default: F9)",
+        help="Desktop toggle accelerator (default: F9; note: shadows Dolphin in-app F9 on KDE)",
     )
     p_hk_setup.add_argument(
         "--cancel-binding",
         default=None,
-        help="GNOME cancel accelerator (default: <Shift>F9)",
+        help="Desktop cancel accelerator (default: <Shift>F9 on GNOME / Shift+F9 on KDE)",
     )
     p_hk_setup.add_argument(
         "--no-cancel",
@@ -6614,7 +6667,7 @@ def _build_parser() -> argparse.ArgumentParser:
         "--force",
         action="store_true",
         default=False,
-        help="Register GNOME shortcuts even if a keybinding conflict is detected",
+        help="Register GNOME shortcuts even if a conflict is detected (KDE always refuses external conflicts)",
     )
     p_hk_setup.add_argument(
         "--json",
@@ -6634,7 +6687,7 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     p_hk_remove = hk_sub.add_parser(
         "remove",
-        help="Remove only agent-voice-input GNOME custom shortcuts (preserves user shortcuts)",
+        help="Remove only agent-voice-input GNOME/KDE shortcuts (preserves user shortcuts)",
     )
     p_hk_remove.add_argument(
         "--json",

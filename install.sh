@@ -154,12 +154,19 @@ if [ "$OS" = "Linux" ] && [ "$IS_WSL" -eq 0 ]; then
 fi
 
 if [ "$OS" = "Linux" ] && [ "$IS_WSL" -eq 0 ] && { [ "$LINUX_SESS" = "wayland" ] || [ "$LINUX_SESS" = "x11" ]; }; then
+  IS_KDE=0
+  case "${XDG_CURRENT_DESKTOP:-}:${XDG_SESSION_DESKTOP:-}" in
+    *[Gg][Nn][Oo][Mm][Ee]*) IS_KDE=0 ;;
+    *[Kk][Dd][Ee]*|*[Pp][Ll][Aa][Ss][Mm][Aa]*) IS_KDE=1 ;;
+  esac
   APT_PKGS=""
   command -v ffmpeg >/dev/null 2>&1 || APT_PKGS="${APT_PKGS} ffmpeg"
   if [ "$LINUX_SESS" = "wayland" ]; then
     command -v pactl >/dev/null 2>&1 || APT_PKGS="${APT_PKGS} pulseaudio-utils"
     command -v wl-copy >/dev/null 2>&1 || APT_PKGS="${APT_PKGS} wl-clipboard"
-    if ! command -v gdbus >/dev/null 2>&1 || ! command -v gsettings >/dev/null 2>&1; then
+    if [ "$IS_KDE" -eq 1 ]; then
+      command -v gdbus >/dev/null 2>&1 || APT_PKGS="${APT_PKGS} libglib2.0-bin"
+    elif ! command -v gdbus >/dev/null 2>&1 || ! command -v gsettings >/dev/null 2>&1; then
       APT_PKGS="${APT_PKGS} libglib2.0-bin"
     fi
   elif [ "$LINUX_SESS" = "x11" ]; then
@@ -167,7 +174,9 @@ if [ "$OS" = "Linux" ] && [ "$IS_WSL" -eq 0 ] && { [ "$LINUX_SESS" = "wayland" ]
     command -v xprop >/dev/null 2>&1 || APT_PKGS="${APT_PKGS} x11-utils"
     command -v xclip >/dev/null 2>&1 || APT_PKGS="${APT_PKGS} xclip"
     command -v xdotool >/dev/null 2>&1 || APT_PKGS="${APT_PKGS} xdotool"
-    if ! command -v gdbus >/dev/null 2>&1 || ! command -v gsettings >/dev/null 2>&1; then
+    if [ "$IS_KDE" -eq 1 ]; then
+      command -v gdbus >/dev/null 2>&1 || APT_PKGS="${APT_PKGS} libglib2.0-bin"
+    elif ! command -v gdbus >/dev/null 2>&1 || ! command -v gsettings >/dev/null 2>&1; then
       APT_PKGS="${APT_PKGS} libglib2.0-bin"
     fi
   fi
@@ -251,7 +260,7 @@ else
     [ "$MISSING" -eq 0 ] || printf '  (Install the missing host dependency above before running doctor/start.)\n'
   else
     printf '  3. In a local desktop terminal (not SSH): %s doctor --ping && %s start\n' "$RUN" "$RUN"
-    printf '  (On GNOME, '\''%s init'\'' or '\''%s hotkey setup'\'' registers the global shortcut F9.)\n' "$RUN" "$RUN"
+    printf '  (On GNOME / KDE Plasma, '\''%s init'\'' or '\''%s hotkey setup'\'' registers the global shortcut F9.)\n' "$RUN" "$RUN"
     [ "$MISSING" -eq 0 ] || printf '  (Install the missing host dependencies above before running doctor/start.)\n'
   fi
 fi

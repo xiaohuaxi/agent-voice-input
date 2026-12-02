@@ -349,6 +349,7 @@ jobs:
               xauth \
               x11-utils \
               libglib2.0-bin \
+              libkf5globalaccel-bin \
               gsettings-desktop-schemas \
               gnome-settings-daemon-common \
               dconf-gsettings-backend \
