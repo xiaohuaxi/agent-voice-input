@@ -1,7 +1,7 @@
 """macOS native bridge: AVFoundation capture, Ghostty split-aware input, and mac_shim hotkey/HUD."""
 from __future__ import annotations
 
-from dataclasses import replace
+from dataclasses import dataclass, replace
 import hashlib, json, os, platform as py_platform, re, shutil, subprocess, sys, threading, time
 from pathlib import Path
 from typing import Any, Callable, Mapping
@@ -9,6 +9,7 @@ from typing import Any, Callable, Mapping
 from ._tmux import (
     TMUX_PROBE_SOCKET_TIMEOUT_SEC,
     TMUX_PROBE_TOTAL_TIMEOUT_SEC,
+    TmuxBufferDeliveryResult,
     TmuxServerSnapshot,
     _same_tmux_server,
     deliver_via_tmux_buffer,
@@ -17,7 +18,7 @@ from ._tmux import (
     probe_tmux_snapshot,
     resolve_tmux_bin,
 )
-from .http_transport import sleep_cooperative
+from .cancel import deadline_after, sleep_cooperative, step_timeout
 from .app_scope import (
     APPLE_TERMINAL_BUNDLE_ID,
     GHOSTTY_BUNDLE_ID,
@@ -38,12 +39,16 @@ from .config import (
 )
 from .hud import resolve_ui_language
 from .platform_common import (
+    PASTE_KEY_STATE_UNAVAIL_TIMEOUT_SEC,
     FfmpegWavRecorder,
     ForegroundWindow,
     JsonlShimMixin,
     MicrophoneUnavailableError,
     NoMicrophoneError,
+    PasteHoldDeadlineTracker,
     PasteOutcome,
+    effective_paste_hold_timeout_sec,
+    idle_paste_hold_timeout_sec,
     invoke_recorder_lost_callback,
     invoke_recorder_recovered_callback,
     make_once_commit_guard,
@@ -65,17 +70,31 @@ MAC_SHIM_SELF_CHECK_TIMEOUT_SEC: float = 15.0
 MACOS_FFMPEG_STARTUP_TIMEOUT_SEC: float = 2.0
 # Shared ceiling for one get_foreground_window() probe chain (strictly < 4.0s daemon origin timeout).
 MACOS_FG_PROBE_BUDGET_SEC: float = 3.7
+# Split Swift native paste validity (2.8s) from Python RPC confirmation window (5.0s).
+MACOS_PASTE_CLIP_DEADLINE_MS: int = 2800
+MACOS_PASTE_CLIP_RPC_TIMEOUT_SEC: float = 5.0
+# Post-release delivery work safety net (fg recheck soft cap 3.0s + paste RPC 5.0s = 8.0s).
+MACOS_DELIVER_WORK_BUDGET_SEC: float = 8.0
+MACOS_DELIVER_FG_RECHECK_BUDGET_SEC: float = 3.0
+
+
+@dataclass(frozen=True)
+class _FrontmostProbeResult:
+    process: str = ""
+    bundle_id: str = ""
+    title: str = ""
+    pid: int = 0
+    hwnd: int = 0
+    from_shim: bool = False
+    ax_trusted: bool | None = None
+    document: str = ""
+    page_url: str = ""
 
 
 def _remaining_fg_timeout(
     cap_sec: float, deadline: float | None, *, min_sec: float = 0.05
 ) -> float | None:
-    if deadline is None:
-        return float(cap_sec)
-    rem = deadline - time.monotonic()
-    if rem < min_sec:
-        return None
-    return min(float(cap_sec), rem)
+    return step_timeout(cap_sec, deadline, min_sec=min_sec, clock=time.monotonic)
 
 
 def list_mac_shim_sources(swift_source: Path = MAC_SHIM_DIR) -> list[Path]:
@@ -416,19 +435,18 @@ def check_macos_clt_ready(env: Mapping[str, str] | None = None) -> tuple[bool, s
 _MAC_SHIM_COMPILE_LOCK = threading.Lock()
 
 
-def compile_mac_shim(
+def _compute_mac_shim_bin_path(
     *,
     env: Mapping[str, str] | None = None,
     cache_dir: Path | None = None,
     swift_source: Path = MAC_SHIM_DIR,
-    swiftc_bin: str | None = None,
     cfg: Config | None = None,
-    announce: bool = False,
-) -> tuple[Path | None, str]:
+    create_dir: bool = False,
+) -> tuple[Path | None, list[Path], str]:
     src_env = os.environ if env is None else env
     source_files = list_mac_shim_sources(swift_source)
     if not source_files:
-        return None, f"mac_shim Swift sources not found at {swift_source}"
+        return None, [], f"mac_shim Swift sources not found at {swift_source}"
     h = hashlib.sha256()
     h.update(f"schema={SHIM_SCHEMA_VERSION}\n".encode("utf-8"))
     is_dir_source = swift_source.is_dir()
@@ -443,17 +461,55 @@ def compile_mac_shim(
             h.update(raw)
             h.update(b"\0")
     except OSError as exc:
-        return None, redact_secrets(f"cannot read {swift_source}: {exc}", src_env, cfg=cfg)
+        return None, [], redact_secrets(f"cannot read {swift_source}: {exc}", src_env, cfg=cfg)
 
     arch = (py_platform.machine() or "unknown").lower()
     digest = h.hexdigest()[:16]
-    try:
-        target_dir = ensure_secure_dir(cache_dir if cache_dir is not None else get_macos_cache_dir(src_env, create=False))
-    except Exception as exc:
-        return None, redact_secrets(f"cannot prepare mac_shim cache dir: {exc}", src_env, cfg=cfg)
+    base_dir = cache_dir if cache_dir is not None else get_macos_cache_dir(src_env, create=False)
+    if create_dir:
+        try:
+            target_dir = ensure_secure_dir(base_dir)
+        except Exception as exc:
+            return None, [], redact_secrets(f"cannot prepare mac_shim cache dir: {exc}", src_env, cfg=cfg)
+    else:
+        target_dir = base_dir
+    return target_dir / f"mac_shim-{arch}-{digest}", source_files, ""
 
-    bin_name = f"mac_shim-{arch}-{digest}"
-    bin_path = target_dir / bin_name
+
+def _find_cached_mac_shim_bin(
+    *,
+    env: Mapping[str, str] | None = None,
+    cache_dir: Path | None = None,
+    swift_source: Path = MAC_SHIM_DIR,
+    cfg: Config | None = None,
+) -> Path | None:
+    """Return an already-compiled mac_shim binary without ever invoking swiftc."""
+    bin_path, _sources, _err = _compute_mac_shim_bin_path(
+        env=env, cache_dir=cache_dir, swift_source=swift_source, cfg=cfg, create_dir=False
+    )
+    if bin_path is not None and bin_path.is_file() and not bin_path.is_symlink() and os.access(bin_path, os.X_OK):
+        return bin_path
+    return None
+
+
+def compile_mac_shim(
+    *,
+    env: Mapping[str, str] | None = None,
+    cache_dir: Path | None = None,
+    swift_source: Path = MAC_SHIM_DIR,
+    swiftc_bin: str | None = None,
+    cfg: Config | None = None,
+    announce: bool = False,
+) -> tuple[Path | None, str]:
+    src_env = os.environ if env is None else env
+    bin_path, source_files, err = _compute_mac_shim_bin_path(
+        env=src_env, cache_dir=cache_dir, swift_source=swift_source, cfg=cfg, create_dir=True
+    )
+    if bin_path is None:
+        return None, err
+    arch = (py_platform.machine() or "unknown").lower()
+    target_dir = bin_path.parent
+    bin_name = bin_path.name
     if bin_path.is_file() and not bin_path.is_symlink() and os.access(bin_path, os.X_OK):
         return bin_path, ""
 
@@ -861,7 +917,6 @@ class MacOSPlatform(JsonlShimMixin):
         self._shim_cmd_factory = shim_cmd_factory
         self._tmux_probe_fn = tmux_probe_fn
         self._self_check_fn = self_check_fn
-        self._fg_tls = threading.local()
         self._ff_rec = FfmpegWavRecorder()
         self._recorder_lost_cb: Callable[..., Any] | None = None
         self._recorder_recovered_cb: Callable[..., Any] | None = None
@@ -1056,13 +1111,14 @@ class MacOSPlatform(JsonlShimMixin):
             and self._shim_cmd_factory is None
             and getattr(self._ff_rec, "_cmd_factory", None) is None
         ):
-            bin_path, _err = compile_mac_shim(
-                env=self.env, cache_dir=self._cache_dir, cfg=self.cfg, announce=False
+            # Never trigger synchronous swiftc compilation on hot paths; only use an already-cached binary.
+            bin_path = _find_cached_mac_shim_bin(
+                env=self.env, cache_dir=self._cache_dir, cfg=self.cfg
             )
             if bin_path is None:
                 return None
             sc_ok, sc_json, _sc_err = run_mac_shim_audio_status(
-                bin_path, self.env, cfg=self.cfg, timeout=max(1.5, timeout_sec)
+                bin_path, self.env, cfg=self.cfg, timeout=max(0.05, float(timeout_sec))
             )
             if not sc_ok:
                 return None
@@ -1221,69 +1277,97 @@ class MacOSPlatform(JsonlShimMixin):
             "--debounce-ms", str(self.cfg.hotkey.debounce_ms),
         ]
 
-    def _current_fg_deadline(self) -> float | None:
-        raw = getattr(self._fg_tls, "deadline", None)
-        return float(raw) if isinstance(raw, (int, float)) else None
-
-    def _query_ax_title(self) -> str:
-        to = _remaining_fg_timeout(2.0, self._current_fg_deadline())
+    def _query_ax_title(self, *, deadline: float | None = None) -> str:
+        to = _remaining_fg_timeout(2.0, deadline)
         if to is None:
             return ""
         ax = self._run_osascript(["-e", _FRONTMOST_AXTITLE_SCRIPT], timeout=to)
         return ax.stdout.strip() if (ax is not None and ax.returncode == 0) else ""
 
-    def _query_frontmost_process_and_title(self) -> tuple[str, str, str, int]:
-        self._fg_tls.hwnd = 0
-        self._fg_tls.from_shim = False
-        self._fg_tls.ax_trusted = None
-        self._fg_tls.document = ""
-        self._fg_tls.page_url = ""
-        deadline = self._current_fg_deadline()
+    def _query_frontmost_probe(self, *, deadline: float | None = None) -> _FrontmostProbeResult:
         if self._has_managed_shim():
             rpc_to = _remaining_fg_timeout(1.5, deadline)
             if rpc_to is None:
-                return "", "", "", 0
-            r = self._shim_rpc({"cmd": "fg_window"}, timeout_sec=rpc_to)
+                return _FrontmostProbeResult()
+            if (
+                deadline is not None
+                and getattr(self._shim_rpc, "__func__", None) is JsonlShimMixin._shim_rpc
+            ):
+                r = self._shim_rpc(
+                    {"cmd": "fg_window"},
+                    timeout_sec=rpc_to,
+                    allow_retry=False,
+                    deadline=deadline,
+                )
+            else:
+                try:
+                    r = self._shim_rpc(
+                        {"cmd": "fg_window"},
+                        timeout_sec=rpc_to,
+                        allow_retry=False,
+                    )
+                except TypeError:
+                    r = self._shim_rpc({"cmd": "fg_window"}, timeout_sec=rpc_to)
             if r is not None:
                 app_name = str(r.get("process") or "").strip()
                 bundle_id = str(r.get("bundle_id") or "").strip()
                 app_pid = int(r.get("pid") or 0)
-                self._fg_tls.hwnd = int(r.get("hwnd") or 0)
-                self._fg_tls.from_shim = True
+                app_hwnd = int(r.get("hwnd") or 0)
                 raw_ax = r.get("ax_trusted")
-                self._fg_tls.ax_trusted = raw_ax if isinstance(raw_ax, bool) else None
+                ax_trusted = raw_ax if isinstance(raw_ax, bool) else None
                 raw_doc = str(r.get("document") or "").strip()
-                self._fg_tls.document = raw_doc if raw_doc.lower().startswith("file://") else ""
-                self._fg_tls.page_url = str(r.get("page_url") or "").strip()
+                doc = raw_doc if raw_doc.lower().startswith("file://") else ""
+                page_url = str(r.get("page_url") or "").strip()
                 shim_title = str(r.get("title") or "").strip()
                 if is_ghostty_app(app_name, bundle_id):
-                    return app_name or "Ghostty", bundle_id or GHOSTTY_BUNDLE_ID, shim_title, app_pid
-                if is_apple_terminal_app(app_name, bundle_id):
-                    return app_name or "Terminal", bundle_id or APPLE_TERMINAL_BUNDLE_ID, shim_title, app_pid
-                return app_name, bundle_id, shim_title, app_pid
+                    app_name = app_name or "Ghostty"
+                    bundle_id = bundle_id or GHOSTTY_BUNDLE_ID
+                elif is_apple_terminal_app(app_name, bundle_id):
+                    app_name = app_name or "Terminal"
+                    bundle_id = bundle_id or APPLE_TERMINAL_BUNDLE_ID
+                return _FrontmostProbeResult(
+                    process=app_name,
+                    bundle_id=bundle_id,
+                    title=shim_title,
+                    pid=app_pid,
+                    hwnd=app_hwnd,
+                    from_shim=True,
+                    ax_trusted=ax_trusted,
+                    document=doc,
+                    page_url=page_url,
+                )
 
         osa_to = _remaining_fg_timeout(2.5, deadline)
         if osa_to is None:
-            return "", "", "", 0
+            return _FrontmostProbeResult()
         p = self._run_osascript(["-e", _FRONTMOST_APP_SCRIPT], timeout=osa_to)
         if p is None or p.returncode != 0 or _APPLE_SEP not in p.stdout:
-            return "", "", "", 0
+            return _FrontmostProbeResult()
         parts = p.stdout.rstrip("\r\n").split(_APPLE_SEP)
         try:
             app_pid = int(parts[2].strip()) if len(parts) > 2 and parts[2].strip() else 0
         except ValueError:
             app_pid = 0
         raw_osa_doc = parts[4].strip() if len(parts) > 4 else ""
-        self._fg_tls.document = raw_osa_doc if raw_osa_doc.lower().startswith("file://") else ""
-        return (
-            parts[0].strip() if len(parts) > 0 else "",
-            parts[1].strip() if len(parts) > 1 else "",
-            parts[3].strip() if len(parts) > 3 else "",
-            app_pid,
+        doc = raw_osa_doc if raw_osa_doc.lower().startswith("file://") else ""
+        return _FrontmostProbeResult(
+            process=parts[0].strip() if len(parts) > 0 else "",
+            bundle_id=parts[1].strip() if len(parts) > 1 else "",
+            title=parts[3].strip() if len(parts) > 3 else "",
+            pid=app_pid,
+            document=doc,
         )
 
-    def _query_apple_terminal(self) -> tuple[int, str, str, str] | None:
-        to = _remaining_fg_timeout(2.5, self._current_fg_deadline())
+    def _query_frontmost_process_and_title(
+        self, *, deadline: float | None = None
+    ) -> tuple[str, str, str, int]:
+        probe = self._query_frontmost_probe(deadline=deadline)
+        return probe.process, probe.bundle_id, probe.title, probe.pid
+
+    def _query_apple_terminal(
+        self, *, deadline: float | None = None
+    ) -> tuple[int, str, str, str] | None:
+        to = _remaining_fg_timeout(2.5, deadline)
         if to is None:
             return None
         p = self._run_osascript(["-e", _TERMINAL_QUERY_SCRIPT], timeout=to)
@@ -1304,10 +1388,12 @@ class MacOSPlatform(JsonlShimMixin):
         eff_title = f"{wname} {tcustom}".strip() if (tcustom and tcustom not in wname) else (wname or tcustom)
         return win_id, eff_title, tab_tty, wname
 
-    def _query_iterm2_terminal(self) -> tuple[int, str, str, str] | None:
+    def _query_iterm2_terminal(
+        self, *, deadline: float | None = None
+    ) -> tuple[int, str, str, str] | None:
         if time.monotonic() < self._iterm2_osa_retry_after or not _can_automate_bundle_without_prompt(ITERM2_BUNDLE_ID):
             return None
-        to = _remaining_fg_timeout(1.5, self._current_fg_deadline())
+        to = _remaining_fg_timeout(1.5, deadline)
         if to is None:
             return None
         p = self._run_osascript(["-e", _ITERM2_QUERY_SCRIPT], timeout=to)
@@ -1335,8 +1421,10 @@ class MacOSPlatform(JsonlShimMixin):
         eff_title = f"{wname} {sname}".strip() if (sname and sname not in wname) else (wname or sname)
         return win_id, eff_title, tab_tty, wname
 
-    def _query_ghostty_terminal(self) -> tuple[str, str, str, str, int] | None:
-        to = _remaining_fg_timeout(2.5, self._current_fg_deadline())
+    def _query_ghostty_terminal(
+        self, *, deadline: float | None = None
+    ) -> tuple[str, str, str, str, int] | None:
+        to = _remaining_fg_timeout(2.5, deadline)
         if to is None:
             return None
         p = self._run_osascript(["-e", _GHOSTTY_QUERY_SCRIPT], timeout=to)
@@ -1358,20 +1446,31 @@ class MacOSPlatform(JsonlShimMixin):
             t_pid,
         )
 
+    def _call_query_ghostty_terminal(
+        self, *, deadline: float | None = None
+    ) -> tuple[str, str, str, str, int] | None:
+        if getattr(self._query_ghostty_terminal, "__func__", None) is MacOSPlatform._query_ghostty_terminal:
+            return self._query_ghostty_terminal(deadline=deadline)
+        try:
+            return self._query_ghostty_terminal(deadline=deadline)
+        except TypeError:
+            return self._query_ghostty_terminal()
+
     def _append_tmux_pane_title(
         self,
         win_title: str,
         app_name: str,
         bundle_id: str = "",
+        *,
+        deadline: float | None = None,
+        reserve_sec: float = 0.0,
     ) -> str:
         tmux_exe = self._resolve_tmux_exe() if self.env.get("TMUX") else ""
         if tmux_exe and (
             not (app_name or bundle_id) or is_macos_terminal_window(app_name, bundle_id)
         ):
-            deadline = self._current_fg_deadline()
-            reserve_sec = float(getattr(self._fg_tls, "tmux_reserve_sec", 0.0) or 0.0)
             eff_deadline = (
-                deadline - max(0.0, reserve_sec) if deadline is not None else None
+                deadline - max(0.0, float(reserve_sec)) if deadline is not None else None
             )
             pane_to = _remaining_fg_timeout(1.5, eff_deadline, min_sec=0.1)
             if pane_to is None:
@@ -1391,18 +1490,23 @@ class MacOSPlatform(JsonlShimMixin):
     def is_allowed_terminal(self, window: ForegroundWindow) -> bool:
         return is_macos_terminal_window(window.process, window.bundle_id)
 
-    def get_foreground_window(self, *, hint: ForegroundWindow | None = None) -> ForegroundWindow:
-        prev_deadline = getattr(self._fg_tls, "deadline", None)
-        prev_reserve = getattr(self._fg_tls, "tmux_reserve_sec", 0.0)
-        self._fg_tls.deadline = time.monotonic() + MACOS_FG_PROBE_BUDGET_SEC
-        self._fg_tls.tmux_reserve_sec = 0.0
-        try:
-            return self._get_foreground_window_scoped(hint=hint)
-        finally:
-            self._fg_tls.deadline = prev_deadline
-            self._fg_tls.tmux_reserve_sec = prev_reserve
+    def get_foreground_window(
+        self,
+        *,
+        hint: ForegroundWindow | None = None,
+        deadline: float | None = None,
+    ) -> ForegroundWindow:
+        eff_deadline = deadline_after(MACOS_FG_PROBE_BUDGET_SEC, clock=time.monotonic)
+        if deadline is not None:
+            eff_deadline = min(eff_deadline, float(deadline))
+        return self._get_foreground_window_scoped(hint=hint, deadline=eff_deadline)
 
-    def _get_foreground_window_scoped(self, *, hint: ForegroundWindow | None = None) -> ForegroundWindow:
+    def _get_foreground_window_scoped(
+        self,
+        *,
+        hint: ForegroundWindow | None = None,
+        deadline: float | None = None,
+    ) -> ForegroundWindow:
         if hint is not None and (hint.process or hint.bundle_id):
             app_name, bundle_id, win_title, app_pid, app_hwnd = (
                 hint.process,
@@ -1424,53 +1528,72 @@ class MacOSPlatform(JsonlShimMixin):
                 and not from_shim
                 and ax_trusted is not False
             ):
-                win_title = self._query_ax_title()
+                win_title = self._query_ax_title(deadline=deadline)
         else:
-            self._fg_tls.hwnd = 0
-            self._fg_tls.from_shim = False
-            self._fg_tls.ax_trusted = None
-            self._fg_tls.document = ""
-            self._fg_tls.page_url = ""
-            app_name, bundle_id, win_title, app_pid = self._query_frontmost_process_and_title()
-            app_hwnd = int(getattr(self._fg_tls, "hwnd", 0) or 0)
-            from_shim = bool(getattr(self._fg_tls, "from_shim", False))
-            ax_trusted = getattr(self._fg_tls, "ax_trusted", None)
-            win_doc = str(getattr(self._fg_tls, "document", "") or "")
-            win_page_url = str(getattr(self._fg_tls, "page_url", "") or "")
+            if (
+                getattr(self._query_frontmost_process_and_title, "__func__", None)
+                is MacOSPlatform._query_frontmost_process_and_title
+            ):
+                probe = self._query_frontmost_probe(deadline=deadline)
+            else:
+                try:
+                    p_name, p_bundle, p_title, p_pid = self._query_frontmost_process_and_title(
+                        deadline=deadline
+                    )
+                except TypeError:
+                    p_name, p_bundle, p_title, p_pid = self._query_frontmost_process_and_title()
+                probe = _FrontmostProbeResult(
+                    process=p_name, bundle_id=p_bundle, title=p_title, pid=p_pid
+                )
+            app_name = probe.process
+            bundle_id = probe.bundle_id
+            win_title = probe.title
+            app_pid = probe.pid
+            app_hwnd = probe.hwnd
+            from_shim = probe.from_shim
+            ax_trusted = probe.ax_trusted
+            win_doc = probe.document
+            win_page_url = probe.page_url
 
         if is_ghostty_app(app_name, bundle_id):
             eff_name, eff_bundle = app_name or "Ghostty", bundle_id or GHOSTTY_BUNDLE_ID
             if not (from_shim and app_hwnd <= 0):
-                if (g_info := self._query_ghostty_terminal()) is not None:
+                if (g_info := self._call_query_ghostty_terminal(deadline=deadline)) is not None:
                     surface_id, g_title, tty, cwd, t_pid = g_info
                     g_win = self._enrich_window_tmux_target(
                         ForegroundWindow(
                             app_hwnd, eff_name, g_title, eff_bundle, surface_id, tty, cwd, t_pid, ax_trusted=ax_trusted
-                        )
+                        ),
+                        deadline=deadline,
                     )
                     if hint is not None and self.origin_resolution_conflicted(hint, g_win):
                         return replace(hint, origin_drifted=True)
                     return g_win
             if not win_title and not from_shim and ax_trusted is not False:
-                win_title = self._query_ax_title()
+                win_title = self._query_ax_title(deadline=deadline)
             will_enrich = not (from_shim and app_hwnd <= 0)
-            self._fg_tls.tmux_reserve_sec = 0.4 if will_enrich else 0.0
             g_win = ForegroundWindow(
                 app_hwnd,
                 eff_name,
-                self._append_tmux_pane_title(win_title, eff_name, eff_bundle),
+                self._append_tmux_pane_title(
+                    win_title,
+                    eff_name,
+                    eff_bundle,
+                    deadline=deadline,
+                    reserve_sec=0.4 if will_enrich else 0.0,
+                ),
                 eff_bundle,
                 pid=app_pid,
                 ax_trusted=ax_trusted,
             )
-            return self._enrich_window_tmux_target(g_win) if will_enrich else g_win
+            return self._enrich_window_tmux_target(g_win, deadline=deadline) if will_enrich else g_win
 
         if is_apple_terminal_app(app_name, bundle_id):
             eff_name = app_name or "Terminal"
             eff_bundle = bundle_id or APPLE_TERMINAL_BUNDLE_ID
             saw_other_panel = False
             if not (from_shim and app_hwnd <= 0):
-                if (t_info := self._query_apple_terminal()) is not None:
+                if (t_info := self._query_apple_terminal(deadline=deadline)) is not None:
                     t_wid, t_title, t_tty, t_wname = t_info
                     is_other_panel = bool(
                         (
@@ -1490,33 +1613,44 @@ class MacOSPlatform(JsonlShimMixin):
                     if not is_other_panel:
                         eff_hwnd = t_wid if t_wid > 0 else app_hwnd
                         merged_title = t_title or win_title
-                        self._fg_tls.tmux_reserve_sec = 0.4
                         return self._enrich_window_tmux_target(
                             ForegroundWindow(
                                 eff_hwnd,
                                 eff_name,
-                                self._append_tmux_pane_title(merged_title, eff_name, eff_bundle),
+                                self._append_tmux_pane_title(
+                                    merged_title,
+                                    eff_name,
+                                    eff_bundle,
+                                    deadline=deadline,
+                                    reserve_sec=0.4,
+                                ),
                                 eff_bundle,
                                 tty=t_tty,
                                 pid=app_pid,
                                 ax_trusted=ax_trusted,
-                            )
+                            ),
+                            deadline=deadline,
                         )
                     saw_other_panel = True
             if not win_title and not from_shim and ax_trusted is not False:
-                win_title = self._query_ax_title()
+                win_title = self._query_ax_title(deadline=deadline)
             will_enrich = not (from_shim and app_hwnd <= 0) and not saw_other_panel
-            self._fg_tls.tmux_reserve_sec = 0.4 if will_enrich else 0.0
             term_win = ForegroundWindow(
                 app_hwnd,
                 eff_name,
-                self._append_tmux_pane_title(win_title, eff_name, eff_bundle),
+                self._append_tmux_pane_title(
+                    win_title,
+                    eff_name,
+                    eff_bundle,
+                    deadline=deadline,
+                    reserve_sec=0.4 if will_enrich else 0.0,
+                ),
                 eff_bundle,
                 pid=app_pid,
                 ax_trusted=ax_trusted,
             )
             if will_enrich:
-                return self._enrich_window_tmux_target(term_win)
+                return self._enrich_window_tmux_target(term_win, deadline=deadline)
             return term_win
 
         if is_iterm2_app(app_name, bundle_id):
@@ -1524,7 +1658,7 @@ class MacOSPlatform(JsonlShimMixin):
             eff_bundle = bundle_id or ITERM2_BUNDLE_ID
             saw_other_iterm_panel = False
             if not (from_shim and app_hwnd <= 0):
-                if (it_info := self._query_iterm2_terminal()) is not None:
+                if (it_info := self._query_iterm2_terminal(deadline=deadline)) is not None:
                     it_wid, it_title, it_tty, it_wname = it_info
                     is_other_iterm_panel = bool(
                         win_title
@@ -1537,49 +1671,65 @@ class MacOSPlatform(JsonlShimMixin):
                         merged_it_title = win_title or it_title
                         if it_title and win_title and it_title not in win_title:
                             merged_it_title = f"{win_title} {it_title}".strip()
-                        self._fg_tls.tmux_reserve_sec = 0.4
                         return self._enrich_window_tmux_target(
                             ForegroundWindow(
                                 eff_hwnd,
                                 eff_name,
-                                self._append_tmux_pane_title(merged_it_title, eff_name, eff_bundle),
+                                self._append_tmux_pane_title(
+                                    merged_it_title,
+                                    eff_name,
+                                    eff_bundle,
+                                    deadline=deadline,
+                                    reserve_sec=0.4,
+                                ),
                                 eff_bundle,
                                 tty=it_tty,
                                 pid=app_pid,
                                 ax_trusted=ax_trusted,
-                            )
+                            ),
+                            deadline=deadline,
                         )
                     saw_other_iterm_panel = True
             if hint is not None and not win_title and not from_shim and ax_trusted is not False:
-                win_title = self._query_ax_title()
+                win_title = self._query_ax_title(deadline=deadline)
             will_enrich = not (from_shim and app_hwnd <= 0) and not saw_other_iterm_panel
-            self._fg_tls.tmux_reserve_sec = 0.4 if will_enrich else 0.0
             iterm_win = ForegroundWindow(
                 app_hwnd,
                 eff_name,
-                self._append_tmux_pane_title(win_title, eff_name, eff_bundle),
+                self._append_tmux_pane_title(
+                    win_title,
+                    eff_name,
+                    eff_bundle,
+                    deadline=deadline,
+                    reserve_sec=0.4 if will_enrich else 0.0,
+                ),
                 eff_bundle,
                 pid=app_pid,
                 ax_trusted=ax_trusted,
                 document=win_doc,
             )
             if will_enrich:
-                return self._enrich_window_tmux_target(iterm_win)
+                return self._enrich_window_tmux_target(iterm_win, deadline=deadline)
             return iterm_win
 
         will_enrich = not (from_shim and app_hwnd <= 0)
-        self._fg_tls.tmux_reserve_sec = 0.4 if will_enrich else 0.0
         other_win = ForegroundWindow(
             app_hwnd,
             app_name,
-            self._append_tmux_pane_title(win_title, app_name, bundle_id),
+            self._append_tmux_pane_title(
+                win_title,
+                app_name,
+                bundle_id,
+                deadline=deadline,
+                reserve_sec=0.4 if will_enrich else 0.0,
+            ),
             bundle_id,
             pid=app_pid,
             ax_trusted=ax_trusted,
             document=win_doc,
             page_url=win_page_url,
         )
-        return self._enrich_window_tmux_target(other_win) if will_enrich else other_win
+        return self._enrich_window_tmux_target(other_win, deadline=deadline) if will_enrich else other_win
 
     _concurrent_origin_resolve: bool = True
     _GENERIC_TERMINAL_TITLES: frozenset[str] = frozenset(
@@ -1640,17 +1790,18 @@ class MacOSPlatform(JsonlShimMixin):
     def resolve_foreground_window(self, window: ForegroundWindow | None = None) -> ForegroundWindow:
         if window is None:
             return self.get_foreground_window()
+        fg_dl = deadline_after(MACOS_FG_PROBE_BUDGET_SEC, clock=time.monotonic)
         if is_ghostty_app(window.process, window.bundle_id):
             if window.surface_id or (window.title and not self._which("osascript")):
-                return self._enrich_window_tmux_target(window)
+                return self._enrich_window_tmux_target(window, deadline=fg_dl)
             return self.get_foreground_window(hint=window)
         if is_apple_terminal_app(window.process, window.bundle_id):
             if window.tty or (window.title and not self._which("osascript")):
-                return self._enrich_window_tmux_target(window)
+                return self._enrich_window_tmux_target(window, deadline=fg_dl)
             return self.get_foreground_window(hint=window)
         if is_iterm2_app(window.process, window.bundle_id):
             if window.tty or (window.title and not self._which("osascript")):
-                return self._enrich_window_tmux_target(window)
+                return self._enrich_window_tmux_target(window, deadline=fg_dl)
             return self.get_foreground_window(hint=window)
         if (
             window.surface_id
@@ -1658,9 +1809,9 @@ class MacOSPlatform(JsonlShimMixin):
             or (window.ax_trusted is not None and not self.env.get("TMUX"))
             or (window.hwnd and not self._which("osascript"))
         ):
-            return self._enrich_window_tmux_target(window)
+            return self._enrich_window_tmux_target(window, deadline=fg_dl)
         if window.title and not window.process and not window.bundle_id:
-            return self._enrich_window_tmux_target(window)
+            return self._enrich_window_tmux_target(window, deadline=fg_dl)
         return self.get_foreground_window(hint=window)
 
     def beep(self, kind: str) -> None:
@@ -2437,21 +2588,64 @@ class MacOSPlatform(JsonlShimMixin):
         seq_id: int,
         target_pane: str = "",
         tmux_env: Mapping[str, str],
-    ) -> bool:
+        deadline: float | None = None,
+    ) -> TmuxBufferDeliveryResult:
         return deliver_via_tmux_buffer(
             tmux_cmd_prefix,
             text,
             seq_id=seq_id,
             target_pane=target_pane,
             env=tmux_env,
+            deadline=deadline,
             load_timeout_sec=2.0,
             paste_timeout_sec=2.0,
             cleanup_timeout_sec=1.0,
             run_fn=subprocess.run,
-        ).ok
+        )
 
-    def _probe_tmux_for_paste(self) -> TmuxServerSnapshot:
-        total_to = _remaining_fg_timeout(TMUX_PROBE_TOTAL_TIMEOUT_SEC, self._current_fg_deadline())
+    def _invoke_tmux_buffer_delivery(
+        self,
+        tmux_cmd_prefix: list[str],
+        text: str,
+        *,
+        seq_id: int,
+        target_pane: str = "",
+        tmux_env: Mapping[str, str],
+        deadline: float | None = None,
+    ) -> TmuxBufferDeliveryResult:
+        if getattr(self._deliver_via_tmux_buffer, "__func__", None) is MacOSPlatform._deliver_via_tmux_buffer:
+            raw: Any = self._deliver_via_tmux_buffer(
+                tmux_cmd_prefix,
+                text,
+                seq_id=seq_id,
+                target_pane=target_pane,
+                tmux_env=tmux_env,
+                deadline=deadline,
+            )
+        else:
+            try:
+                raw = self._deliver_via_tmux_buffer(
+                    tmux_cmd_prefix,
+                    text,
+                    seq_id=seq_id,
+                    target_pane=target_pane,
+                    tmux_env=tmux_env,
+                    deadline=deadline,
+                )
+            except TypeError:
+                raw = self._deliver_via_tmux_buffer(
+                    tmux_cmd_prefix,
+                    text,
+                    seq_id=seq_id,
+                    target_pane=target_pane,
+                    tmux_env=tmux_env,
+                )
+        if isinstance(raw, TmuxBufferDeliveryResult):
+            return raw
+        return TmuxBufferDeliveryResult("ok" if bool(raw) else "paste_failed")
+
+    def _probe_tmux_for_paste(self, *, deadline: float | None = None) -> TmuxServerSnapshot:
+        total_to = _remaining_fg_timeout(TMUX_PROBE_TOTAL_TIMEOUT_SEC, deadline)
         if total_to is None:
             return TmuxServerSnapshot()
         if self._tmux_probe_fn is not None:
@@ -2488,17 +2682,18 @@ class MacOSPlatform(JsonlShimMixin):
         *,
         allow_pid_single_tty: bool = True,
         strict_tty: bool = False,
+        deadline: float | None = None,
     ) -> tuple[str, str]:
         if (win.process or win.bundle_id) and not is_macos_terminal_window(win.process, win.bundle_id):
             return "", ""
         if self._tmux_probe_fn is None and not self._resolve_tmux_exe():
             return "", ""
-        snap = self._probe_tmux_for_paste()
+        snap = self._probe_tmux_for_paste(deadline=deadline)
         if not snap.clients or not snap.panes:
             return "", ""
         target_tty = normalize_tty_path(win.tty)
         if not target_tty and allow_pid_single_tty and win.pid > 1:
-            ps_to = _remaining_fg_timeout(1.5, self._current_fg_deadline())
+            ps_to = _remaining_fg_timeout(1.5, deadline)
             if ps_to is not None:
                 try:
                     rows = SessionTracker(env=self.env)._list_darwin_user_ps_rows(timeout_sec=ps_to)
@@ -2552,10 +2747,12 @@ class MacOSPlatform(JsonlShimMixin):
                     return (pane.socket_path or client.socket_path or env_sock), pane.pane_id
         return "", ""
 
-    def _enrich_window_tmux_target(self, win: ForegroundWindow) -> ForegroundWindow:
+    def _enrich_window_tmux_target(
+        self, win: ForegroundWindow, *, deadline: float | None = None
+    ) -> ForegroundWindow:
         if win.tmux_pane or (win.ax_trusted is not None and win.hwnd <= 0 and not win.tty):
             return win
-        sock_path, pane_id = self._resolve_window_tmux_target(win)
+        sock_path, pane_id = self._resolve_window_tmux_target(win, deadline=deadline)
         if not pane_id:
             return win
         return replace(win, tmux_socket=sock_path, tmux_pane=pane_id)
@@ -2570,6 +2767,7 @@ class MacOSPlatform(JsonlShimMixin):
         allow_pid_single_tty: bool = False,
         origin_window: ForegroundWindow | None = None,
         before_commit: Callable[[], bool] | None = None,
+        deadline: float | None = None,
     ) -> str:
         orig_pane = (origin_window.tmux_pane or "").strip() if origin_window is not None else ""
         orig_sock = (origin_window.tmux_socket or "").strip() if origin_window is not None else ""
@@ -2581,6 +2779,7 @@ class MacOSPlatform(JsonlShimMixin):
             probe_win,
             allow_pid_single_tty=allow_pid_single_tty,
             strict_tty=True,
+            deadline=deadline,
         )
         if not pane_id:
             return "focus_changed" if orig_pane else ""
@@ -2595,44 +2794,70 @@ class MacOSPlatform(JsonlShimMixin):
         if sock_path:
             cmd_prefix.extend(["-S", preferred_tmux_socket_arg(sock_path)])
         tmux_env = {k: v for k, v in self.env.items() if k not in ("TMUX", "TMUX_PANE")}
-        pasted = self._deliver_via_tmux_buffer(
+        res = self._invoke_tmux_buffer_delivery(
             cmd_prefix,
             text,
             seq_id=seq_id,
             target_pane=pane_id,
             tmux_env=tmux_env,
+            deadline=deadline,
         )
-        if pasted:
+        if res.ok:
             return "tmux"
+        if res.outcome_unknown:
+            return "tmux_paste_unconfirmed"
         return "tmux_paste_failed" if orig_pane else ""
 
-    _PASTE_KEY_STATE_UNAVAIL_TIMEOUT_SEC: float = 4.0
+    _PASTE_KEY_STATE_UNAVAIL_TIMEOUT_SEC: float = PASTE_KEY_STATE_UNAVAIL_TIMEOUT_SEC
 
     def _idle_paste_hold_timeout_sec(self) -> float:
-        return max(5.0, (self.cfg.hotkey.effective_hold_cancel_ms() / 1000.0) + 2.0)
+        return idle_paste_hold_timeout_sec(self.cfg)
 
     def _effective_paste_hold_timeout_sec(self) -> float:
-        if self._paste_hold_timeout_sec is not None:
-            return max(0.0, float(self._paste_hold_timeout_sec))
-        if self.cfg.hotkey.trigger_mode != "ptt":
-            return self._idle_paste_hold_timeout_sec()
-        return max(15.0, float(self.cfg.audio.max_duration_sec) + 2.0)
+        return effective_paste_hold_timeout_sec(self.cfg, self._paste_hold_timeout_sec)
 
-    def _query_shim_key_state(self, *, immediate: bool = False) -> bool | None:
+    def _query_shim_key_state(
+        self,
+        *,
+        immediate: bool = False,
+        timeout_sec: float = 0.8,
+        deadline: float | None = None,
+    ) -> bool | None:
         if not self._has_managed_shim():
             return None
         req: dict[str, Any] = {"cmd": "key_state"}
         if immediate:
             req["immediate"] = True
         try:
-            res = self._shim_rpc(req, timeout_sec=0.8, allow_retry=False)
+            if (
+                deadline is not None
+                and getattr(self._shim_rpc, "__func__", None) is JsonlShimMixin._shim_rpc
+            ):
+                res = self._shim_rpc(
+                    req,
+                    timeout_sec=timeout_sec,
+                    allow_retry=False,
+                    deadline=deadline,
+                )
+            else:
+                res = self._shim_rpc(req, timeout_sec=timeout_sec, allow_retry=False)
         except Exception:
             return None
         if not isinstance(res, dict) or res.get("ok") is not True:
             return None
         return bool(res.get("hotkey_held"))
 
-    def _poll_shim_key_state(self, *, immediate: bool = False) -> bool | None:
+    def _poll_shim_key_state(
+        self,
+        *,
+        immediate: bool = False,
+        timeout_sec: float = 0.8,
+        deadline: float | None = None,
+    ) -> bool | None:
+        if getattr(self._query_shim_key_state, "__func__", None) is MacOSPlatform._query_shim_key_state:
+            return self._query_shim_key_state(
+                immediate=immediate, timeout_sec=timeout_sec, deadline=deadline
+            )
         if immediate:
             try:
                 return self._query_shim_key_state(immediate=True)
@@ -2640,14 +2865,35 @@ class MacOSPlatform(JsonlShimMixin):
                 return self._query_shim_key_state()
         return self._query_shim_key_state()
 
-    def _query_paste_foreground_window(self) -> ForegroundWindow:
-        fg = self.get_foreground_window()
+    def _query_paste_foreground_window(
+        self, *, deadline: float | None = None
+    ) -> ForegroundWindow:
+        if getattr(self.get_foreground_window, "__func__", None) is MacOSPlatform.get_foreground_window:
+            fg = self.get_foreground_window(deadline=deadline)
+        else:
+            try:
+                fg = self.get_foreground_window(deadline=deadline)
+            except TypeError:
+                fg = self.get_foreground_window()
         if (
             "get_foreground_window" in self.__dict__
             or type(self).get_foreground_window is not MacOSPlatform.get_foreground_window
         ) and not fg.tmux_pane:
-            fg = self._enrich_window_tmux_target(fg)
+            fg = self._enrich_window_tmux_target(fg, deadline=deadline)
         return fg
+
+    def _call_query_paste_foreground_window(
+        self, *, deadline: float | None = None
+    ) -> ForegroundWindow:
+        if (
+            getattr(self._query_paste_foreground_window, "__func__", None)
+            is MacOSPlatform._query_paste_foreground_window
+        ):
+            return self._query_paste_foreground_window(deadline=deadline)
+        try:
+            return self._query_paste_foreground_window(deadline=deadline)
+        except TypeError:
+            return self._query_paste_foreground_window()
 
     def _deliver_to_ghostty_surface(
         self,
@@ -2656,8 +2902,12 @@ class MacOSPlatform(JsonlShimMixin):
         *,
         on_direct_success: Callable[[str, str], PasteOutcome],
         on_fallback: Callable[[str, str], PasteOutcome],
+        deadline: float | None = None,
     ) -> PasteOutcome:
-        p = self._run_osascript(["-e", _GHOSTTY_INPUT_SCRIPT, "--", surface_id, text], timeout=2.5)
+        osa_to = _remaining_fg_timeout(2.5, deadline)
+        if osa_to is None:
+            return on_fallback("osascript_unavailable", "Ghostty")
+        p = self._run_osascript(["-e", _GHOSTTY_INPUT_SCRIPT, "--", surface_id, text], timeout=osa_to)
         if p is None:
             return on_fallback("osascript_unavailable", "Ghostty")
         if p.returncode != 0:
@@ -2666,7 +2916,19 @@ class MacOSPlatform(JsonlShimMixin):
         verdict = p.stdout.strip()
         if verdict == "ok":
             return on_direct_success("ok", "Ghostty")
-        cur_proc = self._query_frontmost_process_and_title()[0] if verdict == "not_frontmost" else "Ghostty"
+        if verdict == "not_frontmost":
+            if (
+                getattr(self._query_frontmost_process_and_title, "__func__", None)
+                is MacOSPlatform._query_frontmost_process_and_title
+            ):
+                cur_proc = self._query_frontmost_process_and_title(deadline=deadline)[0]
+            else:
+                try:
+                    cur_proc = self._query_frontmost_process_and_title(deadline=deadline)[0]
+                except TypeError:
+                    cur_proc = self._query_frontmost_process_and_title()[0]
+        else:
+            cur_proc = "Ghostty"
         return on_fallback("focus_changed", cur_proc)
 
     def _shim_supports_paste_clip(self) -> bool:
@@ -2751,10 +3013,14 @@ class MacOSPlatform(JsonlShimMixin):
             "cmd": "paste_cmd_v",
             "text": text,
             "force_clipboard_only": True,
-            "deadline_ms": 1150,
+            "deadline_ms": MACOS_PASTE_CLIP_DEADLINE_MS,
         }
         try:
-            res = self._shim_rpc(req, timeout_sec=1.5, allow_retry=False)
+            res = self._shim_rpc(
+                req,
+                timeout_sec=MACOS_PASTE_CLIP_RPC_TIMEOUT_SEC,
+                allow_retry=False,
+            )
         except Exception:
             res = None
         if isinstance(res, dict) and res.get("ok") is True and bool(res.get("clipboard")):
@@ -2773,13 +3039,21 @@ class MacOSPlatform(JsonlShimMixin):
         is_beep_suppressed: Callable[[], bool],
     ) -> PasteOutcome:
         cur_proc = expected_fg.process
-        req: dict[str, Any] = {"cmd": "paste_cmd_v", "text": text, "deadline_ms": 1150}
+        req: dict[str, Any] = {
+            "cmd": "paste_cmd_v",
+            "text": text,
+            "deadline_ms": MACOS_PASTE_CLIP_DEADLINE_MS,
+        }
         if fallback_clipboard_text is not None and fallback_clipboard_text != text:
             req["fallback_text"] = fallback_clipboard_text
         self._populate_paste_expectations(req, origin_window=origin_window, expected_fg=expected_fg)
         res: dict[str, Any] | None = None
         try:
-            res = self._shim_rpc(req, timeout_sec=1.5, allow_retry=False)
+            res = self._shim_rpc(
+                req,
+                timeout_sec=MACOS_PASTE_CLIP_RPC_TIMEOUT_SEC,
+                allow_retry=False,
+            )
         except Exception:
             res = None
         if isinstance(res, dict) and res.get("ok") is True and "clipboard" in res:
@@ -2796,6 +3070,28 @@ class MacOSPlatform(JsonlShimMixin):
                 )
             if not clip_ok:
                 raw_reason = str(res.get("reason") or "clipboard_failed")
+                if raw_reason == "paste_deadline_exceeded":
+                    # Swift confirmed deadline expired BEFORE writing clipboard or posting Cmd+V:
+                    # safely persist fallback text via the single shim pasteboard owner so no text is lost.
+                    fb_txt = fallback_clipboard_text if fallback_clipboard_text is not None else text
+                    fb_ok, fb_reason = self._copy_via_shim_clip(fb_txt)
+                    if fb_ok:
+                        if not is_beep_suppressed():
+                            self.beep("focus")
+                        return PasteOutcome(
+                            False,
+                            True,
+                            "paste_deadline_exceeded",
+                            eff_fg_proc,
+                            used_clipboard_paste=False,
+                        )
+                    return PasteOutcome(
+                        False,
+                        False,
+                        fb_reason or "paste_deadline_exceeded",
+                        eff_fg_proc,
+                        used_clipboard_paste=False,
+                    )
                 return PasteOutcome(False, False, raw_reason, eff_fg_proc, used_clipboard_paste=False)
             raw_reason = str(res.get("reason") or "cgevent_failed")
             post_reason = (
@@ -2886,6 +3182,7 @@ class MacOSPlatform(JsonlShimMixin):
         def _direct_success(reason_ok: str, fg_proc: str) -> PasteOutcome:
             return PasteOutcome(True, False, reason_ok, fg_proc, used_clipboard_paste=False)
 
+        pre_hold_deadline = deadline_after(MACOS_DELIVER_WORK_BUDGET_SEC, clock=time.monotonic)
         if origin_window is not None and origin_window.origin_drifted:
             return _fallback_to_clipboard("focus_changed", origin_window.process or "")
         if origin_window is not None and origin_window.surface_id and not origin_window.tmux_pane:
@@ -2896,6 +3193,7 @@ class MacOSPlatform(JsonlShimMixin):
                 origin_window.surface_id,
                 on_direct_success=_direct_success,
                 on_fallback=_fallback_to_clipboard,
+                deadline=pre_hold_deadline,
             )
         unknown_origin = origin_window is None or not (
             origin_window.process
@@ -2906,7 +3204,11 @@ class MacOSPlatform(JsonlShimMixin):
             or origin_window.tmux_pane
         )
         try:
-            fg = self._query_paste_foreground_window()
+            first_fg_dl = min(
+                pre_hold_deadline,
+                deadline_after(MACOS_FG_PROBE_BUDGET_SEC, clock=time.monotonic),
+            )
+            fg = self._call_query_paste_foreground_window(deadline=first_fg_dl)
         except Exception:
             if same_window_verifier is not None:
                 return _fallback_to_clipboard("focus_changed", origin_window.process if origin_window else "")
@@ -2924,6 +3226,7 @@ class MacOSPlatform(JsonlShimMixin):
                 fg.surface_id,
                 on_direct_success=_direct_success,
                 on_fallback=_fallback_to_clipboard,
+                deadline=pre_hold_deadline,
             )
         if (
             self._is_focus_drifted(origin_window, fg)
@@ -2940,7 +3243,7 @@ class MacOSPlatform(JsonlShimMixin):
             eff_sock = ""
             target_p = ""
             if origin_window is not None and origin_window.tmux_pane:
-                cur_sock, cur_pane = self._resolve_window_tmux_target(fg)
+                cur_sock, cur_pane = self._resolve_window_tmux_target(fg, deadline=pre_hold_deadline)
                 if (
                     not cur_pane
                     or cur_pane != origin_window.tmux_pane
@@ -2963,8 +3266,21 @@ class MacOSPlatform(JsonlShimMixin):
                 if eff_sock
                 else {k: v for k, v in self.env.items() if k != "TMUX_PANE"}
             )
-            if self._deliver_via_tmux_buffer(cmd_prefix, text, seq_id=seq_id, target_pane=target_p, tmux_env=tmux_env):
+            tmux_res = self._invoke_tmux_buffer_delivery(
+                cmd_prefix,
+                text,
+                seq_id=seq_id,
+                target_pane=target_p,
+                tmux_env=tmux_env,
+                deadline=pre_hold_deadline,
+            )
+            if tmux_res.ok:
                 return _direct_success("tmux", fg.process)
+            if tmux_res.outcome_unknown:
+                # paste-buffer timed out with unknown pane side effect: NEVER fall through to Cmd+V or clipboard!
+                return PasteOutcome(
+                    False, False, "tmux_paste_unconfirmed", fg.process, used_clipboard_paste=False
+                )
             if target_p:
                 return _fallback_to_clipboard("tmux_paste_failed", fg.process)
         eff_tty = normalize_tty_path(fg.tty)
@@ -2977,11 +3293,16 @@ class MacOSPlatform(JsonlShimMixin):
                 allow_pid_single_tty=not bool(eff_tty),
                 origin_window=origin_window,
                 before_commit=_confirm_commit,
+                deadline=pre_hold_deadline,
             )
             if tmux_out == "cancelled":
                 return PasteOutcome(False, False, "cancelled", fg.process)
             if tmux_out == "tmux":
                 return _direct_success("tmux", fg.process)
+            if tmux_out == "tmux_paste_unconfirmed":
+                return PasteOutcome(
+                    False, False, "tmux_paste_unconfirmed", fg.process, used_clipboard_paste=False
+                )
             if tmux_out in ("focus_changed", "tmux_paste_failed"):
                 return _fallback_to_clipboard(tmux_out, fg.process)
 
@@ -2989,35 +3310,22 @@ class MacOSPlatform(JsonlShimMixin):
         if cancelled_fn():
             return PasteOutcome(False, False, "cancelled", fg.process)
 
+        # Clock 1: Dual-mode key-release wait (completely separated from post-release delivery budget).
         waited_for_key = False
-        effective_deadline_fn: Callable[[float], float] | None = None
-        hold_timeout_sec = 0.0
         if self._has_managed_shim():
             hold_timeout_sec = self._effective_paste_hold_timeout_sec()
-            hold_deadline = time.monotonic() + hold_timeout_sec
             ptt_dynamic_idle = (
                 self._paste_hold_timeout_sec is None
                 and self.cfg.hotkey.trigger_mode == "ptt"
             )
             idle_timeout = self._idle_paste_hold_timeout_sec() if ptt_dynamic_idle else 0.0
-            idle_since: float | None = None
-            unavail_since: float | None = None
-
-            def _effective_deadline(now_ts: float) -> float:
-                nonlocal idle_since
-                eff = hold_deadline
-                if ptt_dynamic_idle:
-                    if self.is_recording:
-                        idle_since = None
-                    else:
-                        if idle_since is None:
-                            idle_since = now_ts
-                        eff = min(eff, idle_since + idle_timeout)
-                if unavail_since is not None:
-                    eff = min(eff, unavail_since + self._PASTE_KEY_STATE_UNAVAIL_TIMEOUT_SEC)
-                return eff
-
-            effective_deadline_fn = _effective_deadline
+            hold_tracker = PasteHoldDeadlineTracker(
+                start_ts=time.monotonic(),
+                hold_timeout_sec=hold_timeout_sec,
+                ptt_dynamic_idle=ptt_dynamic_idle,
+                idle_timeout_sec=idle_timeout,
+                unavail_timeout_sec=self._PASTE_KEY_STATE_UNAVAIL_TIMEOUT_SEC,
+            )
 
             while True:
                 if cancelled_fn():
@@ -3025,9 +3333,19 @@ class MacOSPlatform(JsonlShimMixin):
                 if not self._has_managed_shim():
                     return _fallback_to_clipboard("focus_changed", fg.process)
                 poll_started = time.monotonic()
-                if waited_for_key and (_effective_deadline(poll_started) - poll_started) <= 0.0:
+                eff_hold_dl = hold_tracker.effective_deadline(
+                    poll_started, is_recording=self.is_recording
+                )
+                rem_before = eff_hold_dl - poll_started
+                if waited_for_key and rem_before <= 0.0:
                     return _fallback_to_clipboard("hotkey_held", fg.process)
-                key_state = self._poll_shim_key_state(immediate=False)
+                single_zero_probe = (not waited_for_key) and (hold_timeout_sec <= 0.0)
+                ks_timeout = 0.8 if single_zero_probe else min(0.8, max(0.05, rem_before))
+                key_state = self._poll_shim_key_state(
+                    immediate=False,
+                    timeout_sec=ks_timeout,
+                    deadline=None if single_zero_probe else eff_hold_dl,
+                )
                 if cancelled_fn():
                     return PasteOutcome(False, False, "cancelled", fg.process)
                 if not self._has_managed_shim():
@@ -3035,10 +3353,9 @@ class MacOSPlatform(JsonlShimMixin):
                 if key_state is False:
                     needs_immediate = self._shim_supports_key_state_immediate()
                     if not needs_immediate:
-                        unavail_since = None
+                        hold_tracker.clear_key_state_unavailable()
                     now_flush = time.monotonic()
-                    eff_deadline = _effective_deadline(now_flush)
-                    rem_flush = eff_deadline - now_flush
+                    rem_flush = hold_tracker.remaining(now_flush, is_recording=self.is_recording)
                     if (waited_for_key or hold_timeout_sec > 0.0) and rem_flush <= 0.0:
                         return _fallback_to_clipboard("hotkey_held", fg.process)
                     flush_wait = min(0.05, max(0.005, rem_flush)) if rem_flush > 0.0 else 0.005
@@ -3048,35 +3365,46 @@ class MacOSPlatform(JsonlShimMixin):
                     if not flushed:
                         waited_for_key = True
                         now_after_flush = time.monotonic()
-                        rem = _effective_deadline(now_after_flush) - now_after_flush
+                        rem = hold_tracker.remaining(now_after_flush, is_recording=self.is_recording)
                         if rem <= 0.0:
                             return _fallback_to_clipboard("hotkey_held", fg.process)
                         if (now_after_flush - now_flush) < 0.005:
                             sleep_cooperative(min(0.05, rem), sleep_fn=time.sleep, is_cancelled=cancelled_fn)
                         continue
                     now_post_flush = time.monotonic()
-                    if (waited_for_key or hold_timeout_sec > 0.0) and (_effective_deadline(now_post_flush) - now_post_flush) <= 0.0:
+                    eff_imm_dl = hold_tracker.effective_deadline(
+                        now_post_flush, is_recording=self.is_recording
+                    )
+                    rem_post_flush = eff_imm_dl - now_post_flush
+                    if (waited_for_key or hold_timeout_sec > 0.0) and rem_post_flush <= 0.0:
                         return _fallback_to_clipboard("hotkey_held", fg.process)
                     if needs_immediate:
                         imm_started = now_post_flush
-                        imm_state = self._poll_shim_key_state(immediate=True)
+                        imm_to = 0.8 if single_zero_probe else min(0.8, max(0.05, rem_post_flush))
+                        imm_state = self._poll_shim_key_state(
+                            immediate=True,
+                            timeout_sec=imm_to,
+                            deadline=None if single_zero_probe else eff_imm_dl,
+                        )
                         if cancelled_fn():
                             return PasteOutcome(False, False, "cancelled", fg.process)
                         if not self._has_managed_shim():
                             return _fallback_to_clipboard("focus_changed", fg.process)
                         if imm_state is False:
-                            unavail_since = None
+                            hold_tracker.clear_key_state_unavailable()
                             now_after_imm = time.monotonic()
-                            if (waited_for_key or hold_timeout_sec > 0.0) and (_effective_deadline(now_after_imm) - now_after_imm) <= 0.0:
+                            if (
+                                (waited_for_key or hold_timeout_sec > 0.0)
+                                and hold_tracker.remaining(now_after_imm, is_recording=self.is_recording) <= 0.0
+                            ):
                                 return _fallback_to_clipboard("hotkey_held", fg.process)
                             break
                         now_imm_fail = time.monotonic()
                         if imm_state is None:
-                            if unavail_since is None:
-                                unavail_since = imm_started
+                            hold_tracker.mark_key_state_unavailable(imm_started)
                         else:
-                            unavail_since = None
-                        rem = _effective_deadline(now_imm_fail) - now_imm_fail
+                            hold_tracker.clear_key_state_unavailable()
+                        rem = hold_tracker.remaining(now_imm_fail, is_recording=self.is_recording)
                         if rem <= 0.0:
                             return _fallback_to_clipboard("hotkey_held", fg.process)
                         waited_for_key = True
@@ -3085,11 +3413,10 @@ class MacOSPlatform(JsonlShimMixin):
                     break
                 now_poll = time.monotonic()
                 if key_state is None:
-                    if unavail_since is None:
-                        unavail_since = poll_started
+                    hold_tracker.mark_key_state_unavailable(poll_started)
                 else:
-                    unavail_since = None
-                rem = _effective_deadline(now_poll) - now_poll
+                    hold_tracker.clear_key_state_unavailable()
+                rem = hold_tracker.remaining(now_poll, is_recording=self.is_recording)
                 if rem <= 0.0:
                     return _fallback_to_clipboard("hotkey_held", fg.process)
                 waited_for_key = True
@@ -3097,15 +3424,25 @@ class MacOSPlatform(JsonlShimMixin):
 
         if cancelled_fn():
             return PasteOutcome(False, False, "cancelled", fg.process)
+        # Clock 2: Independent post-release delivery work safety net (never triggers hotkey_held!).
+        post_hold_deadline = deadline_after(MACOS_DELIVER_WORK_BUDGET_SEC, clock=time.monotonic)
         if waited_for_settle or waited_for_key or same_window_verifier is not None:
+            prev_fg_proc = fg.process
+            fg_recheck_deadline = min(
+                post_hold_deadline,
+                deadline_after(MACOS_DELIVER_FG_RECHECK_BUDGET_SEC, clock=time.monotonic),
+            )
             try:
-                fg = self._query_paste_foreground_window()
+                fg = self._call_query_paste_foreground_window(deadline=fg_recheck_deadline)
             except Exception:
                 if same_window_verifier is not None:
-                    return _fallback_to_clipboard("focus_changed", fg.process)
+                    return _fallback_to_clipboard("focus_changed", prev_fg_proc)
                 raise
+            fg_recheck_timed_out = time.monotonic() >= fg_recheck_deadline
             if (
-                self._is_focus_drifted(origin_window, fg)
+                fg_recheck_timed_out
+                or fg.origin_drifted
+                or self._is_focus_drifted(origin_window, fg)
                 or (
                     unknown_origin
                     and (fg.process or fg.bundle_id)
@@ -3113,12 +3450,7 @@ class MacOSPlatform(JsonlShimMixin):
                 )
                 or not _verify_same_window(fg)
             ):
-                return _fallback_to_clipboard("focus_changed", fg.process)
-
-        if effective_deadline_fn is not None and (waited_for_key or hold_timeout_sec > 0.0):
-            now_pre_commit = time.monotonic()
-            if now_pre_commit >= effective_deadline_fn(now_pre_commit):
-                return _fallback_to_clipboard("hotkey_held", fg.process)
+                return _fallback_to_clipboard("focus_changed", fg.process or prev_fg_proc)
 
         if not _confirm_commit():
             return PasteOutcome(False, False, "cancelled", fg.process)

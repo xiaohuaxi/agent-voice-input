@@ -1444,9 +1444,11 @@ class TestConcurrencyRaces(unittest.TestCase):
                         th.join(timeout=10.0)
                         self.assertFalse(th.is_alive())
 
-                    # Wait up to 2.0s for background backoff respawn to reach stable generation >= 4
+                    # Wait up to 2.0s for background backoff respawn to reach stable generation >= 4;
+                    # feed lightweight HUD frames while gen <= 3 so fast async beep/hud bursts don't leave gen 3 idle at handled < 3.
                     heal_deadline = time.monotonic() + 2.0
                     while time.monotonic() < heal_deadline and spawn_gen[0] < 4:
+                        plat.hud("recording")
                         time.sleep(0.02)
                     self.assertGreaterEqual(spawn_gen[0], 4)
                     ping_ok = plat._shim_rpc({"cmd": "ping"}, timeout_sec=1.5)

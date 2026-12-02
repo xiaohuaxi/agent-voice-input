@@ -371,7 +371,7 @@ struct MacShimMain {
                             }()
                             let forceClipboardOnly = parseOptionalBool(obj["force_clipboard_only"]) ?? false
                             let reqDeadlineMs = (obj["deadline_ms"] as? Int) ?? ((obj["deadline_ms"] as? NSNumber)?.intValue ?? 0)
-                            let effectiveBudgetMs: UInt64 = (reqDeadlineMs > 0) ? UInt64(min(reqDeadlineMs, 10_000)) : 1250
+                            let effectiveBudgetMs: UInt64 = (reqDeadlineMs > 0) ? UInt64(min(reqDeadlineMs, 10_000)) : 2800
                             let pasteDeadlineMs: UInt64 = enqueuedMs &+ effectiveBudgetMs
                             let normProc: (String) -> String = { raw in
                                 let low = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -447,7 +447,8 @@ struct MacShimMain {
                                     return
                                 }
                                 if monotonicMs() >= pasteDeadlineMs {
-                                    replyPaste(false, pasteTextOpt != nil ? false : nil, "shim_paste_unconfirmed", "", true)
+                                    // Expired before writing pasteboard or posting Cmd+V: safe for Python to persist clipboard fallback.
+                                    replyPaste(false, pasteTextOpt != nil ? false : nil, "paste_deadline_exceeded", "", true)
                                     return
                                 }
                                 guard CGPreflightPostEventAccess() else {
@@ -481,7 +482,7 @@ struct MacShimMain {
                                     let postedOk = postEventsIfWithinDeadline(events: events, deadlineMonoMs: pasteDeadlineMs) { ev in
                                         ev.post(tap: .cghidEventTap)
                                     }
-                                    replyPaste(postedOk, nil, postedOk ? "ok" : "shim_paste_unconfirmed", focus.fgName, true)
+                                    replyPaste(postedOk, nil, postedOk ? "ok" : "paste_deadline_exceeded", focus.fgName, true)
                                     return
                                 }
 
@@ -490,7 +491,8 @@ struct MacShimMain {
                                 pasteboardGuard.captureSnapshotAsync(deadlineMonoMs: pasteDeadlineMs) { preChangeCount, snap in
                                     // (b) Single pre-write gate on main thread: deadline -> focus -> modifier/hotkey held
                                     if monotonicMs() >= pasteDeadlineMs {
-                                        replyPaste(false, false, "shim_paste_unconfirmed", "", true)
+                                        // Snapshot is read-only; pasteboard has NOT been written yet -> report paste_deadline_exceeded.
+                                        replyPaste(false, false, "paste_deadline_exceeded", "", true)
                                         return
                                     }
                                     let focus = checkFocus()

@@ -1481,7 +1481,7 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
         self.assertIn("audioQueryQueue", src)
         self.assertIn("windowQueryQueue", src)
         self.assertIn("eventEmitQueue", src)
-        self.assertIn("static let defaultMaxCaptureMs: UInt64 = 200", src)
+        self.assertIn("static let defaultMaxCaptureMs: UInt64 = 500", src)
         self.assertIn("--pasteboard-worker", src)
         self.assertIn("--audio-status", src)
         self.assertIn("private final class PasteboardWorkerClient", src)
@@ -2658,7 +2658,8 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
             plat_prod_once = MacOSPlatform(Config(), env=cli_env, cache_dir=tmp / "c_iso_prod")
             with (
                 mock.patch("agent_voice_input.platform_macos.sys.platform", "darwin"),
-                mock.patch("agent_voice_input.platform_macos.compile_mac_shim", return_value=(fake_shim_bin, "")) as mock_prod_comp,
+                mock.patch("agent_voice_input.platform_macos._find_cached_mac_shim_bin", return_value=fake_shim_bin),
+                mock.patch("agent_voice_input.platform_macos.compile_mac_shim") as mock_prod_comp,
                 mock.patch(
                     "agent_voice_input.platform_macos.run_mac_shim_audio_status",
                     return_value=(True, {"ok": True, "mode": "audio-status", "audio_status": sc_payload["audio_status"]}, ""),
@@ -2668,8 +2669,9 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
                 with self.assertRaises(MicrophoneUnavailableError) as prod_once_err:
                     plat_prod_once.start_recording(rt_cli)
             self.assertEqual(prod_once_err.exception.reason_code, "mic_permission")
-            mock_prod_comp.assert_called_once()
+            mock_prod_comp.assert_not_called()
             mock_prod_as.assert_called_once()
+            self.assertAlmostEqual(float(mock_prod_as.call_args.kwargs.get("timeout", 0.0)), 0.8, places=3)
             mock_prod_sc.assert_not_called()
 
             # 6. First-prompt TCC dialog denied AND ffmpeg exits early (_on_recorder_lost):
@@ -3229,7 +3231,8 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
                 out_pb_to = plat_dtmux.deliver_text("粘贴缓冲超时清理", seq_id=61, origin_window=origin_dtmux)
                 paste_buf_timeout[0] = False
                 self.assertFalse(out_pb_to.pasted)
-                self.assertEqual(out_pb_to.reason, "tmux_paste_failed")
+                self.assertFalse(out_pb_to.clipboard)
+                self.assertEqual(out_pb_to.reason, "tmux_paste_unconfirmed")
                 self.assertEqual([c[c.index("-S") + 2] for c in tmux_cmds], ["load-buffer", "paste-buffer", "delete-buffer"])
                 self.assertTrue(all(enc == "utf-8" for enc in seen_encodings), f"expected utf-8 encodings, got {seen_encodings}")
 
@@ -4875,7 +4878,7 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
                 self.assertEqual(beeps, [])
                 out_clip_ok = plat.deliver_text("显式deadline检查", seq_id=130, origin_window=origin)
                 self.assertTrue(out_clip_ok.pasted)
-                self.assertEqual(seen_mac_deadlines, [(True, 1150, 1.5), (False, 1150, 1.5)])
+                self.assertEqual(seen_mac_deadlines, [(True, 2800, 5.0), (False, 2800, 5.0)])
 
                 # 9. Degraded legacy non-paste_clip path (caps cleared after shim exit/restart):
                 #    RPC timeout on _post_cmd_v MUST NOT perform a second pbcopy overwrite (A+B)
@@ -5492,20 +5495,76 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
                         return {"ok": True, "posted": True, "clipboard": True, "reason": "ok"}
                     return {"ok": True}
 
+                # 5e-1. Post-release focus recheck gets its own independent 3.0s clock (separate from hold_deadline):
+                #       taking 0.3s across the old 1005.0 boundary after key release still pastes cleanly!
                 plat_clip._shim_rpc = clip_expire_during_focus_recheck  # type: ignore[method-assign]
-                out_focus_exp = plat_clip.deliver_text(
-                    "焦点复核跨过期限禁止提交粘贴",
+                out_focus_ok = plat_clip.deliver_text(
+                    "松键后二次焦点0.3s正常粘贴",
                     seq_id=11,
+                    origin_window=origin_iterm,
+                    fallback_clipboard_text="不应触发兜底",
+                )
+                self.assertTrue(out_focus_ok.pasted)
+                self.assertEqual(out_focus_ok.reason, "ok")
+                self.assertEqual(paste_attempts_5e[0], 1)
+                self.assertEqual(fg_calls_5e[0], 2)
+                self.assertEqual(ks_calls_5e, [False, False, True])
+                self.assertEqual(clip_only_5e, [])
+                self.assertEqual(pbcopy_payloads, [])
+
+                # 5e-2. When post-release focus recheck exceeds its own 3.0s soft cap, safely degrade to
+                #       clipboard with reason="focus_changed" (NEVER misreport "hotkey_held"!).
+                fake_now[0] = 1100.0
+                fg_calls_5e2 = [0]
+                paste_attempts_5e2 = [0]
+                clip_only_5e2: list[str] = []
+                ks_calls_5e2: list[bool] = []
+
+                def clip_slow_focus_recheck(
+                    payload: dict[str, object], timeout_sec: float = 1.5, **kw: object
+                ) -> dict[str, object]:
+                    del timeout_sec, kw
+                    op = payload.get("cmd")
+                    if op == "fg_window":
+                        fg_calls_5e2[0] += 1
+                        if fg_calls_5e2[0] >= 2:
+                            fake_now[0] += 3.2
+                        return {
+                            "ok": True,
+                            "hwnd": 100,
+                            "process": "iTerm2",
+                            "bundle_id": "com.googlecode.iterm2",
+                            "pid": 512,
+                            "title": "claude [#abcd1234]",
+                            "ax_trusted": True,
+                        }
+                    if op == "key_state":
+                        ks_calls_5e2.append(bool(payload.get("immediate")))
+                        if len(ks_calls_5e2) == 1:
+                            return {"ok": True, "hotkey_held": True}
+                        fake_now[0] = 1101.0
+                        return {"ok": True, "hotkey_held": False}
+                    if op == "paste_cmd_v":
+                        if payload.get("force_clipboard_only"):
+                            clip_only_5e2.append(str(payload.get("text") or ""))
+                            return {"ok": True, "posted": False, "clipboard": True, "reason": "clipboard_only"}
+                        paste_attempts_5e2[0] += 1
+                        return {"ok": True, "posted": True, "clipboard": True, "reason": "ok"}
+                    return {"ok": True}
+
+                plat_clip._shim_rpc = clip_slow_focus_recheck  # type: ignore[method-assign]
+                out_focus_exp = plat_clip.deliver_text(
+                    "焦点复核超3秒安全降级仅复制",
+                    seq_id=12,
                     origin_window=origin_iterm,
                     fallback_clipboard_text="焦点复核超期兜底",
                 )
                 self.assertFalse(out_focus_exp.pasted)
                 self.assertTrue(out_focus_exp.clipboard)
-                self.assertEqual(out_focus_exp.reason, "hotkey_held")
-                self.assertEqual(paste_attempts_5e[0], 0)
-                self.assertEqual(fg_calls_5e[0], 2)
-                self.assertEqual(ks_calls_5e, [False, False, True])
-                self.assertEqual(clip_only_5e, ["焦点复核超期兜底"])
+                self.assertEqual(out_focus_exp.reason, "focus_changed")
+                self.assertEqual(paste_attempts_5e2[0], 0)
+                self.assertEqual(fg_calls_5e2[0], 2)
+                self.assertEqual(clip_only_5e2, ["焦点复核超期兜底"])
                 self.assertEqual(pbcopy_payloads, [])
 
             # 6. Real _event_worker flush barrier on key_state == False (both [False] and [True, False]):

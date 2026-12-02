@@ -20,8 +20,8 @@ from .app_scope import (
     resolve_windows_paste_chord,
 )
 from .audio_proc import pack_pcm16_mono_wav, resolve_ffmpeg_bin
+from .cancel import deadline_after, sleep_cooperative, step_timeout
 from .config import Config, ConfigError, redact_secrets, validate_hotkey_for_platform
-from .http_transport import sleep_cooperative
 from .hud import resolve_ui_language
 from .platform_common import (
     FfmpegWavRecorder,
@@ -29,9 +29,12 @@ from .platform_common import (
     JsonlShimMixin,
     MicrophoneUnavailableError,
     NoMicrophoneError,
+    PasteHoldDeadlineTracker,
     PasteOutcome,
     _ShimWriteTimeout,
     classify_ffmpeg_startup_error,
+    effective_paste_hold_timeout_sec,
+    idle_paste_hold_timeout_sec,
     invoke_recorder_lost_callback,
     invoke_recorder_recovered_callback,
     make_once_commit_guard,
@@ -45,6 +48,9 @@ WSLG_PULSE_SOCK = "/mnt/wslg/PulseServer"
 SHIM_SCRIPT = Path(__file__).resolve().with_name("win_shim.ps1")
 WIN_SHIM_DIR = Path(__file__).resolve().with_name("win_shim")
 WSL_SHIM_COLD_TIMEOUT_SEC: float = 180.0
+WSL_FG_PROBE_BUDGET_SEC: float = 3.0
+WSL_DELIVER_WORK_BUDGET_SEC: float = 8.0
+WSL_DELIVER_FG_RECHECK_BUDGET_SEC: float = 3.0
 _WSL_SLOW_START_NOTICE_SEC: float = 2.0
 WSL_COLD_START_PROGRESS_MSG: str = (
     "[agent-voice-input] Initializing Windows helper "
@@ -372,6 +378,11 @@ class WslPlatform(JsonlShimMixin):
         self._rec_stop_timeout_sec: float = 15.0
         self._init_shim_bridge()
 
+    @property
+    def is_recording(self) -> bool:
+        with self._winmm_state_lock:
+            return bool(self._rec_mode) or self._winmm_starting
+
     def set_recorder_lost_callback(self, cb: Callable[..., Any] | None) -> None:
         self._recorder_lost_cb = cb
 
@@ -473,20 +484,51 @@ class WslPlatform(JsonlShimMixin):
     def is_allowed_terminal(self, window: ForegroundWindow) -> bool:
         return is_windows_terminal_process(window.process)
 
-    def get_foreground_window(self) -> ForegroundWindow:
-        if self._has_managed_shim():
-            try:
-                r = self._shim_rpc({"cmd": "fg_window"}, timeout_sec=3.0) or {}
-                return ForegroundWindow(int(r.get("hwnd") or 0), str(r.get("process") or ""), str(r.get("title") or ""))
-            except Exception:
-                pass
-        info = probe_wsl_host(self.cfg, self.env)
-        return ForegroundWindow(int(info.get("fg_hwnd") or 0), str(info.get("fg_process") or ""), str(info.get("fg_title") or ""))
+    def get_foreground_window(self, *, deadline: float | None = None) -> ForegroundWindow:
+        if not self._has_managed_shim():
+            # Never fall back to the 180s cold probe_wsl_host() on hot paths;
+            # mark origin_drifted=True so win_shim.ps1 cannot match an arbitrary terminal.
+            return ForegroundWindow(origin_drifted=True)
+        rpc_to = step_timeout(WSL_FG_PROBE_BUDGET_SEC, deadline, min_sec=0.05, clock=time.monotonic)
+        if rpc_to is None:
+            return ForegroundWindow(origin_drifted=True)
+        try:
+            if (
+                deadline is not None
+                and getattr(self._shim_rpc, "__func__", None) is JsonlShimMixin._shim_rpc
+            ):
+                r = self._shim_rpc(
+                    {"cmd": "fg_window"},
+                    timeout_sec=rpc_to,
+                    allow_retry=False,
+                    deadline=deadline,
+                )
+            else:
+                r = self._shim_rpc(
+                    {"cmd": "fg_window"},
+                    timeout_sec=rpc_to,
+                    allow_retry=False,
+                )
+        except Exception:
+            return ForegroundWindow(origin_drifted=True)
+        if not isinstance(r, dict) or r.get("ok") is False or "error" in r:
+            return ForegroundWindow(origin_drifted=True)
+        hwnd = int(r.get("hwnd") or 0)
+        proc = str(r.get("process") or "")
+        title = str(r.get("title") or "")
+        if hwnd <= 0 and not proc and not title:
+            return ForegroundWindow(origin_drifted=True)
+        return ForegroundWindow(hwnd, proc, title)
 
     def beep(self, kind: str) -> None:
         if self.cfg.audio.beep and self._has_managed_shim():
-            try: self._shim_rpc({"cmd": "beep", "kind": kind}, timeout_sec=1.5)
-            except Exception: pass
+            try:
+                self._enqueue_shim_async(
+                    {"cmd": "beep", "kind": kind, "seq_id": 0},
+                    deadline_sec=0.5,
+                )
+            except Exception:
+                pass
 
     @staticmethod
     def _classify_wasapi_start_error(err: str) -> NoMicrophoneError | MicrophoneUnavailableError:
@@ -766,7 +808,8 @@ class WslPlatform(JsonlShimMixin):
             if self._closed:
                 return b"", "winmm"
             if drain_sec > 0.0:
-                time.sleep(drain_sec)
+                if self._close_evt.wait(drain_sec):
+                    return b"", "winmm"
             stop_req: dict[str, Any] = {"cmd": "rec_stop", "rec_gen": stop_gen}
             if _discard:
                 stop_req["discard"] = True
@@ -871,17 +914,56 @@ class WslPlatform(JsonlShimMixin):
         return False
 
     def _idle_paste_hold_timeout_sec(self) -> float:
-        return max(5.0, (self.cfg.hotkey.effective_hold_cancel_ms() / 1000.0) + 2.0)
+        return idle_paste_hold_timeout_sec(self.cfg)
 
     def _effective_paste_hold_timeout_sec(self) -> float:
-        if self._paste_hold_timeout_sec is not None:
-            return max(0.0, float(self._paste_hold_timeout_sec))
-        if self.cfg.hotkey.trigger_mode != "ptt":
-            return self._idle_paste_hold_timeout_sec()
-        return max(15.0, float(self.cfg.audio.max_duration_sec) + 2.0)
+        return effective_paste_hold_timeout_sec(self.cfg, self._paste_hold_timeout_sec)
 
-    def _dispatch_paste_rpc(self, req: dict[str, Any], timeout_sec: float = 5.0) -> dict[str, Any]:
+    def _query_paste_foreground_window(self, *, deadline: float | None = None) -> ForegroundWindow:
+        if getattr(self.get_foreground_window, "__func__", None) is WslPlatform.get_foreground_window:
+            return self.get_foreground_window(deadline=deadline)
+        try:
+            return self.get_foreground_window(deadline=deadline)
+        except TypeError:
+            return self.get_foreground_window()
+
+    def _dispatch_paste_rpc(
+        self,
+        req: dict[str, Any],
+        timeout_sec: float = 5.0,
+        *,
+        deadline: float | None = None,
+    ) -> dict[str, Any]:
+        if (
+            deadline is not None
+            and getattr(self._shim_rpc, "__func__", None) is JsonlShimMixin._shim_rpc
+        ):
+            return (
+                self._shim_rpc(
+                    req,
+                    timeout_sec=timeout_sec,
+                    allow_retry=False,
+                    deadline=deadline,
+                )
+                or {}
+            )
         return self._shim_rpc(req, timeout_sec=timeout_sec, allow_retry=False) or {}
+
+    def _call_dispatch_paste_rpc(
+        self,
+        req: dict[str, Any],
+        timeout_sec: float = 5.0,
+        *,
+        deadline: float | None = None,
+    ) -> dict[str, Any]:
+        if getattr(self._dispatch_paste_rpc, "__func__", None) is WslPlatform._dispatch_paste_rpc:
+            return self._dispatch_paste_rpc(req, timeout_sec=timeout_sec, deadline=deadline)
+        if deadline is not None:
+            try:
+                return self._dispatch_paste_rpc(req, timeout_sec=timeout_sec, deadline=deadline)
+            except TypeError:
+                pass
+        return self._dispatch_paste_rpc(req, timeout_sec=timeout_sec)
 
     def deliver_text(
         self,
@@ -905,7 +987,11 @@ class WslPlatform(JsonlShimMixin):
         cancelled_fn = lambda: bool(is_cancelled is not None and is_cancelled())
         _confirm_commit = make_once_commit_guard(cancelled_fn, before_commit)
 
-        def _fallback_clipboard_via_shim(reason: str = "focus_changed") -> PasteOutcome:
+        def _fallback_clipboard_via_shim(
+            reason: str = "focus_changed",
+            *,
+            rpc_deadline: float | None = None,
+        ) -> PasteOutcome:
             if not _confirm_commit():
                 return PasteOutcome(False, False, "cancelled", "")
             fb_req: dict[str, Any] = {
@@ -924,7 +1010,7 @@ class WslPlatform(JsonlShimMixin):
             if bool(suppress_beep() if callable(suppress_beep) else suppress_beep):
                 fb_req["suppress_beep"] = True
             try:
-                res_fb = self._dispatch_paste_rpc(fb_req, timeout_sec=5.0)
+                res_fb = self._call_dispatch_paste_rpc(fb_req, timeout_sec=5.0, deadline=rpc_deadline)
             except Exception:
                 return PasteOutcome(False, False, "shim_paste_unconfirmed", origin_proc, used_clipboard_paste=False)
             if not isinstance(res_fb, dict) or res_fb.get("ok") is False or "error" in res_fb or "clipboard" not in res_fb:
@@ -956,7 +1042,17 @@ class WslPlatform(JsonlShimMixin):
             orig_session_tok = orig_hint.session_token
 
         hold_timeout_sec = self._effective_paste_hold_timeout_sec()
-        hold_deadline = time.monotonic() + hold_timeout_sec
+        ptt_dynamic_idle = (
+            self._paste_hold_timeout_sec is None
+            and self.cfg.hotkey.trigger_mode == "ptt"
+        )
+        idle_timeout = self._idle_paste_hold_timeout_sec() if ptt_dynamic_idle else 0.0
+        hold_tracker = PasteHoldDeadlineTracker(
+            start_ts=time.monotonic(),
+            hold_timeout_sec=hold_timeout_sec,
+            ptt_dynamic_idle=ptt_dynamic_idle,
+            idle_timeout_sec=idle_timeout,
+        )
         waited_for_key = False
         if not self._closed and self._shim is not None and self._shim.poll() is None:
             while True:
@@ -964,17 +1060,29 @@ class WslPlatform(JsonlShimMixin):
                     return PasteOutcome(False, False, "cancelled", "")
                 if self._closed or self._shim is None or self._shim.poll() is not None:
                     break
+                poll_started = time.monotonic()
+                eff_hold_dl = hold_tracker.effective_deadline(poll_started, is_recording=self.is_recording)
+                rem_before = eff_hold_dl - poll_started
+                if waited_for_key and rem_before <= 0.0:
+                    return _fallback_clipboard_via_shim("hotkey_held")
+                single_zero_probe = (not waited_for_key) and (hold_timeout_sec <= 0.0)
+                ks_timeout = 0.8 if single_zero_probe else min(0.8, max(0.05, rem_before))
                 try:
-                    ks = self._dispatch_paste_rpc({"cmd": "key_state"}, timeout_sec=0.8)
+                    ks = self._call_dispatch_paste_rpc(
+                        {"cmd": "key_state"},
+                        timeout_sec=ks_timeout,
+                        deadline=None if single_zero_probe else eff_hold_dl,
+                    )
                 except Exception:
                     return PasteOutcome(False, False, "shim_paste_unconfirmed", origin_proc, used_clipboard_paste=False)
                 if cancelled_fn():
                     return PasteOutcome(False, False, "cancelled", "")
                 if not isinstance(ks, dict) or ks.get("ok") is False or "error" in ks:
                     return PasteOutcome(False, False, "shim_paste_unconfirmed", origin_proc, used_clipboard_paste=False)
+                hold_tracker.clear_key_state_unavailable()
                 if not ks.get("hotkey_held"):
                     now_flush = time.monotonic()
-                    rem_flush = hold_deadline - now_flush
+                    rem_flush = hold_tracker.remaining(now_flush, is_recording=self.is_recording)
                     if (waited_for_key or hold_timeout_sec > 0.0) and rem_flush <= 0.0:
                         return _fallback_clipboard_via_shim("hotkey_held")
                     flush_wait = min(0.05, max(0.005, rem_flush)) if rem_flush > 0.0 else 0.005
@@ -984,16 +1092,19 @@ class WslPlatform(JsonlShimMixin):
                     if not flushed:
                         waited_for_key = True
                         now_after_flush = time.monotonic()
-                        rem = hold_deadline - now_after_flush
+                        rem = hold_tracker.remaining(now_after_flush, is_recording=self.is_recording)
                         if rem <= 0.0:
                             return _fallback_clipboard_via_shim("hotkey_held")
                         if (now_after_flush - now_flush) < 0.005:
                             sleep_cooperative(min(0.05, rem), sleep_fn=time.sleep, is_cancelled=cancelled_fn)
                         continue
-                    if (waited_for_key or hold_timeout_sec > 0.0) and (hold_deadline - time.monotonic()) <= 0.0:
+                    if (
+                        (waited_for_key or hold_timeout_sec > 0.0)
+                        and hold_tracker.remaining(time.monotonic(), is_recording=self.is_recording) <= 0.0
+                    ):
                         return _fallback_clipboard_via_shim("hotkey_held")
                     break
-                rem_ks = hold_deadline - time.monotonic()
+                rem_ks = hold_tracker.remaining(time.monotonic(), is_recording=self.is_recording)
                 if rem_ks <= 0.0:
                     return _fallback_clipboard_via_shim("hotkey_held")
                 waited_for_key = True
@@ -1001,14 +1112,20 @@ class WslPlatform(JsonlShimMixin):
 
         if cancelled_fn():
             return PasteOutcome(False, False, "cancelled", "")
+        # Post-release delivery work gets its own independent safety net, separate from key-release wait.
+        work_deadline = deadline_after(WSL_DELIVER_WORK_BUDGET_SEC, clock=time.monotonic)
         if same_window_verifier is not None:
             try:
-                cur_fg = self.get_foreground_window()
-                verified = bool(same_window_verifier(cur_fg))
+                fg_dl = min(
+                    work_deadline,
+                    deadline_after(WSL_DELIVER_FG_RECHECK_BUDGET_SEC, clock=time.monotonic),
+                )
+                cur_fg = self._query_paste_foreground_window(deadline=fg_dl)
+                verified = (not cur_fg.origin_drifted) and bool(same_window_verifier(cur_fg))
             except Exception:
                 verified = False
             if not verified:
-                return _fallback_clipboard_via_shim()
+                return _fallback_clipboard_via_shim(rpc_deadline=work_deadline)
         if not _confirm_commit():
             return PasteOutcome(False, False, "cancelled", "")
         req: dict[str, Any] = {
@@ -1028,7 +1145,7 @@ class WslPlatform(JsonlShimMixin):
         if bool(suppress_beep() if callable(suppress_beep) else suppress_beep):
             req["suppress_beep"] = True
         try:
-            res = self._dispatch_paste_rpc(req, timeout_sec=5.0)
+            res = self._call_dispatch_paste_rpc(req, timeout_sec=5.0, deadline=work_deadline)
         except Exception:
             # RPC timed out or reply lost: NEVER send a second blind clipboard-overwrite RPC;
             # return unconfirmed so daemon stashes WAV in failed/ for retry.

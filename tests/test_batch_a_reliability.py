@@ -736,7 +736,8 @@ class TestA2WslRecStopTimeoutRetry(unittest.TestCase):
             finally:
                 plat_err.close()
 
-            # 3. Contrast: explicit same-rec_gen retry returns WAV on single-slot shim vs not_recording on legacy shim
+            # 3. Contrast: after reply timeout (no auto-resend), an explicit caller-level same-rec_gen
+            #    follow-up returns WAV on single-slot shim vs not_recording on legacy shim
             for mode_name, expect_wav in (("legacy_lose", b""), ("single_slot", sample_wav)):
                 plat_cmp = WslPlatform(
                     cfg,
@@ -754,11 +755,17 @@ class TestA2WslRecStopTimeoutRetry(unittest.TestCase):
                 try:
                     plat_cmp.start_recording(rt)
                     gen_id = plat_cmp._winmm_gen
+                    with self.assertRaises(queue.Empty):
+                        plat_cmp._shim_rpc(
+                            {"cmd": "rec_stop", "rec_gen": gen_id},
+                            timeout_sec=0.10,
+                            allow_retry=True,
+                        )
                     res_retry = (
                         plat_cmp._shim_rpc(
                             {"cmd": "rec_stop", "rec_gen": gen_id},
-                            timeout_sec=0.20,
-                            allow_retry=True,
+                            timeout_sec=2.0,
+                            allow_retry=False,
                         )
                         or {}
                     )
@@ -767,12 +774,12 @@ class TestA2WslRecStopTimeoutRetry(unittest.TestCase):
                 finally:
                     plat_cmp.close()
 
-    def test_a2_shared_queue_captures_late_first_reply_for_retryable_rpc(self) -> None:
-        # When an explicit retryable RPC times out at 0.18s while Attempt 0's reply arrives at 0.28s
-        # (and Attempt 1 would take 0.65s), the shared wait queue catches Attempt 0's reply without dropping it.
+    def test_a2_reply_timeout_never_resends_even_when_allow_retry_true(self) -> None:
+        # Even with explicit allow_retry=True, a reply timeout (queue.Empty) MUST NEVER resend
+        # a second RPC over the pipe or extend the single rpc_deadline.
         sample_wav = _voiced_wav(0.5)
         sample_b64 = base64.b64encode(sample_wav).decode("ascii")
-        late_first_shim = r"""
+        slow_reply_shim = r"""
 import base64, json, sys, threading, time
 
 wav_b64 = sys.argv[1]
@@ -797,11 +804,9 @@ for raw in sys.stdin:
         emit({"type": "reply", "reply": "rec_start", "seq_id": seq, "ok": True, "rec_error": ""})
     elif op == "rec_stop":
         stop_count[0] += 1
-        n = stop_count[0]
         rec_gen = int(msg.get("rec_gen") or 0)
-        delay = 0.48 if n == 1 else 1.6
-        def _send_later(s=seq, g=rec_gen, d=delay):
-            time.sleep(d)
+        def _send_later(s=seq, g=rec_gen):
+            time.sleep(0.45)
             emit({
                 "type": "reply",
                 "reply": "rec_stop",
@@ -813,6 +818,8 @@ for raw in sys.stdin:
                 "rec_error": "",
             })
         threading.Thread(target=_send_later, daemon=True).start()
+    elif op == "dump":
+        emit({"type": "reply", "reply": "dump", "seq_id": seq, "ok": True, "stop_count": stop_count[0]})
     elif op == "quit":
         break
     else:
@@ -824,22 +831,21 @@ for raw in sys.stdin:
             plat = WslPlatform(
                 cfg,
                 env={},
-                shim_cmd_factory=lambda: [sys.executable, "-u", "-c", late_first_shim, sample_b64],
+                shim_cmd_factory=lambda: [sys.executable, "-u", "-c", slow_reply_shim, sample_b64],
             )
             try:
                 plat.start_recording(rt)
                 t0 = time.monotonic()
-                res = (
+                with self.assertRaises(queue.Empty):
                     plat._shim_rpc(
                         {"cmd": "rec_stop", "rec_gen": plat._winmm_gen},
-                        timeout_sec=0.35,
+                        timeout_sec=0.18,
                         allow_retry=True,
                     )
-                    or {}
-                )
                 elapsed = time.monotonic() - t0
-                self.assertEqual(base64.b64decode(res.get("wav_b64") or ""), sample_wav)
-                self.assertLess(elapsed, 1.2)
+                self.assertLess(elapsed, 0.42, f"reply timeout must not double budget ({elapsed:.3f}s)")
+                dump = plat._shim_rpc({"cmd": "dump"}, timeout_sec=1.5) or {}
+                self.assertEqual(dump.get("stop_count"), 1, "reply timeout must never resend RPC")
                 with plat._shim_lock:
                     self.assertEqual(plat._pending, {})
             finally:

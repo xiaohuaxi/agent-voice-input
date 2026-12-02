@@ -1696,8 +1696,8 @@ class DaemonStateMachineAndSocketTests(unittest.TestCase):
         try:
             plat.start_event_listener(on_evt)
             self.assertEqual(spawns[0], 1)
-            # First beep crashes gen=1 shim mid-RPC; _shim_rpc must self-heal into gen=2 and succeed!
-            res = plat._shim_rpc({"cmd": "beep", "kind": "start"}, timeout_sec=3.0)
+            # First beep crashes gen=1 shim mid-RPC; explicit allow_retry=True must self-heal into gen=2 and succeed!
+            res = plat._shim_rpc({"cmd": "beep", "kind": "start"}, timeout_sec=3.0, allow_retry=True)
             self.assertTrue(res.get("ok"))
             self.assertGreaterEqual(spawns[0], 2)
             self.assertTrue(evt_done.wait(timeout=3.0))
