@@ -817,32 +817,29 @@ def _format_hotkey_conflict_suggestion(
     req_toggle = (requested_binding or "").strip()
     req_cancel = (requested_cancel_binding or "").strip()
 
+    def _fmt_cmd(*extra_args: str) -> str:
+        return shlex.join(["agent-voice-input", "hotkey", "setup", *extra_args])
+
     if conflict_slots == {"cancel"}:
         alt_cancel = suggested_cancel or suggested or default_cancel
-        toggle_prefix = f'--binding "{req_toggle}" ' if req_toggle else ""
-        return (
-            f"'agent-voice-input hotkey setup {toggle_prefix}--cancel-binding \"{alt_cancel}\"' "
-            f"or 'agent-voice-input hotkey setup {toggle_prefix}--no-cancel'"
-        )
+        prefix = ["--binding", req_toggle] if req_toggle else []
+        cmd_alt = _fmt_cmd(*prefix, "--cancel-binding", alt_cancel)
+        cmd_nc = _fmt_cmd(*prefix, "--no-cancel")
+        return f"{cmd_alt} or {cmd_nc}"
     if "toggle" in conflict_slots and "cancel" in conflict_slots:
         alt_toggle = suggested or default_toggle
         alt_cancel = suggested_cancel or (default_cancel if default_cancel != alt_toggle else "")
         if alt_cancel and alt_cancel != alt_toggle:
-            return (
-                f"'agent-voice-input hotkey setup --binding \"{alt_toggle}\" "
-                f"--cancel-binding \"{alt_cancel}\"' "
-                f"(or 'agent-voice-input hotkey setup --binding \"{alt_toggle}\" --no-cancel')"
-            )
-        return f"'agent-voice-input hotkey setup --binding \"{alt_toggle}\" --no-cancel'"
+            cmd_both = _fmt_cmd("--binding", alt_toggle, "--cancel-binding", alt_cancel)
+            cmd_nc = _fmt_cmd("--binding", alt_toggle, "--no-cancel")
+            return f"{cmd_both} (or {cmd_nc})"
+        return _fmt_cmd("--binding", alt_toggle, "--no-cancel")
     alt_toggle = suggested or default_toggle
     if no_cancel:
-        return f"'agent-voice-input hotkey setup --binding \"{alt_toggle}\" --no-cancel'"
+        return _fmt_cmd("--binding", alt_toggle, "--no-cancel")
     if req_cancel:
-        return (
-            f"'agent-voice-input hotkey setup --binding \"{alt_toggle}\" "
-            f"--cancel-binding \"{req_cancel}\"'"
-        )
-    return f"'agent-voice-input hotkey setup --binding \"{alt_toggle}\"'"
+        return _fmt_cmd("--binding", alt_toggle, "--cancel-binding", req_cancel)
+    return _fmt_cmd("--binding", alt_toggle)
 
 
 def _cmd_hotkey(

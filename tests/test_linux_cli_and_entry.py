@@ -630,11 +630,11 @@ class TestLinuxCliSubcommands(unittest.TestCase):
             ):
                 self.assertEqual(cli_mod.main(["hotkey", "setup"]), 1)
             cancel_err_txt = err_kde_cancel_conf.getvalue()
-            self.assertIn('--cancel-binding "Meta+Shift+V"', cancel_err_txt)
+            self.assertIn("--cancel-binding Meta+Shift+V", cancel_err_txt)
             self.assertIn("--no-cancel", cancel_err_txt)
             self.assertNotIn("--binding ", cancel_err_txt)
 
-            # KDE cancel-only conflict with custom --binding F8 MUST preserve --binding "F8" in suggestions
+            # KDE cancel-only conflict with custom --binding F8 MUST preserve --binding F8 in suggestions
             err_kde_custom_t = io.StringIO()
             with (
                 mock.patch.object(cli_mod.sys, "platform", "linux"),
@@ -662,8 +662,52 @@ class TestLinuxCliSubcommands(unittest.TestCase):
             ):
                 self.assertEqual(cli_mod.main(["hotkey", "setup", "--binding", "F8"]), 1)
             custom_t_txt = err_kde_custom_t.getvalue()
-            self.assertIn('--binding "F8" --cancel-binding "Meta+Shift+V"', custom_t_txt)
-            self.assertIn('--binding "F8" --no-cancel', custom_t_txt)
+            self.assertIn("--binding F8 --cancel-binding Meta+Shift+V", custom_t_txt)
+            self.assertIn("--binding F8 --no-cancel", custom_t_txt)
+
+            # Backtick key name (legal in KDE) MUST be shell-quoted via shlex.join for safe copy-paste round-trip
+            import shlex as _shlex
+
+            err_kde_backtick = io.StringIO()
+            with (
+                mock.patch.object(cli_mod.sys, "platform", "linux"),
+                mock.patch.dict(os.environ, kde_env, clear=True),
+                mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=False),
+                mock.patch(
+                    "agent_voice_input.linux_hotkeys.setup_kde_hotkeys",
+                    return_value={
+                        "ok": False,
+                        "error": "hotkey_conflict",
+                        "conflicts": [
+                            {
+                                "slot": "cancel",
+                                "source": "External Cancel App",
+                                "component": "ext-cancel.desktop",
+                                "binding": "Shift+F9",
+                            }
+                        ],
+                        "suggested_binding": "Meta+Shift+V",
+                        "force_rejected": False,
+                        "paths": [],
+                    },
+                ),
+                mock.patch("sys.stderr", err_kde_backtick),
+            ):
+                self.assertEqual(cli_mod.main(["hotkey", "setup", "--binding", "Meta+`"]), 1)
+            bt_lines = [
+                ln.strip() for ln in err_kde_backtick.getvalue().splitlines() if ln.strip().startswith("Fix:")
+            ]
+            self.assertEqual(len(bt_lines), 1, err_kde_backtick.getvalue())
+            bt_body = bt_lines[0].split("e.g. ", 1)[1]
+            bt_cmd_alt, bt_cmd_nc = bt_body.split(" or ", 1)
+            self.assertEqual(
+                _shlex.split(bt_cmd_alt),
+                ["agent-voice-input", "hotkey", "setup", "--binding", "Meta+`", "--cancel-binding", "Meta+Shift+V"],
+            )
+            self.assertEqual(
+                _shlex.split(bt_cmd_nc),
+                ["agent-voice-input", "hotkey", "setup", "--binding", "Meta+`", "--no-cancel"],
+            )
 
             # KDE toggle-only conflict with custom --cancel-binding or --no-cancel MUST preserve it
             err_kde_custom_c = io.StringIO()
@@ -693,7 +737,7 @@ class TestLinuxCliSubcommands(unittest.TestCase):
             ):
                 self.assertEqual(cli_mod.main(["hotkey", "setup", "--cancel-binding", "Shift+F8"]), 1)
             self.assertIn(
-                '--binding "Meta+Shift+V" --cancel-binding "Shift+F8"',
+                "--binding Meta+Shift+V --cancel-binding Shift+F8",
                 err_kde_custom_c.getvalue(),
             )
 
@@ -723,7 +767,7 @@ class TestLinuxCliSubcommands(unittest.TestCase):
                 mock.patch("sys.stderr", err_kde_custom_nc),
             ):
                 self.assertEqual(cli_mod.main(["hotkey", "setup", "--no-cancel"]), 1)
-            self.assertIn('--binding "Meta+Shift+V" --no-cancel', err_kde_custom_nc.getvalue())
+            self.assertIn("--binding Meta+Shift+V --no-cancel", err_kde_custom_nc.getvalue())
 
             # KDE both toggle & cancel conflict suggests both --binding and --cancel-binding
             err_kde_both_conf = io.StringIO()
@@ -750,8 +794,8 @@ class TestLinuxCliSubcommands(unittest.TestCase):
             ):
                 self.assertEqual(cli_mod.main(["hotkey", "setup"]), 1)
             both_err_txt = err_kde_both_conf.getvalue()
-            self.assertIn('--binding "Meta+Shift+V"', both_err_txt)
-            self.assertIn('--cancel-binding "Alt+Shift+V"', both_err_txt)
+            self.assertIn("--binding Meta+Shift+V", both_err_txt)
+            self.assertIn("--cancel-binding Alt+Shift+V", both_err_txt)
             self.assertIn("--no-cancel", both_err_txt)
 
             # KDE status + remove
@@ -1488,7 +1532,7 @@ class TestLinuxCliSubcommands(unittest.TestCase):
                     0,
                 )
             init_conf_txt = out_kde_init_conf.getvalue()
-            self.assertIn('--cancel-binding "Meta+Shift+V"', init_conf_txt)
+            self.assertIn("--cancel-binding Meta+Shift+V", init_conf_txt)
             self.assertIn("--no-cancel", init_conf_txt)
             self.assertNotIn("--binding ", init_conf_txt)
 
