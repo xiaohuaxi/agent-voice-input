@@ -1724,6 +1724,238 @@ class TestPhase1ColdReviewRegressions(unittest.TestCase):
         finally:
             bridge2.close()
 
+    def test_r3_p1_compile_mac_shim_kills_process_group_descendants_fast(self) -> None:
+        import os
+        import signal
+        from agent_voice_input.platform_macos import compile_mac_shim
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            cache_dir = tmp / "cache"
+            swift_src = tmp / "Dummy.swift"
+            swift_src.write_text("let x = 1\n", encoding="utf-8")
+            child_pid_file = tmp / "child.pid"
+            child_script = tmp / "fake_frontend.py"
+            child_script.write_text(
+                "import os, sys, time\n"
+                "pid_tmp = sys.argv[1] + '.tmp'\n"
+                "with open(pid_tmp, 'w', encoding='utf-8') as f:\n"
+                "    f.write(str(os.getpid()))\n"
+                "os.replace(pid_tmp, sys.argv[1])\n"
+                "time.sleep(30)\n",
+                encoding="utf-8",
+            )
+            fake_swiftc = tmp / "driver_swiftc.sh"
+            fake_swiftc.write_text(
+                "#!/bin/sh\n"
+                f"\"{sys.executable}\" \"{child_script}\" \"{child_pid_file}\" &\n"
+                "wait\n",
+                encoding="utf-8",
+            )
+            fake_swiftc.chmod(0o700)
+
+            stop_evt = threading.Event()
+            child_pid_box: list[int] = []
+            t_stop_box: list[float] = []
+
+            def _trigger_stop() -> None:
+                dl = time.monotonic() + 5.0
+                while time.monotonic() < dl and not child_pid_file.exists():
+                    time.sleep(0.01)
+                if child_pid_file.exists():
+                    child_pid_box.append(int(child_pid_file.read_text(encoding="utf-8").strip()))
+                t_stop_box.append(time.monotonic())
+                stop_evt.set()
+
+            stopper = threading.Thread(target=_trigger_stop, daemon=True)
+            stopper.start()
+            try:
+                bin_path, err = compile_mac_shim(
+                    env={"HOME": str(tmp), "PATH": os.environ.get("PATH", "/usr/bin:/bin")},
+                    cache_dir=cache_dir,
+                    swift_source=swift_src,
+                    swiftc_bin=str(fake_swiftc),
+                    stop_evt=stop_evt,
+                )
+                t_done = time.monotonic()
+                stopper.join(timeout=2.0)
+
+                self.assertIsNone(bin_path)
+                self.assertIn("cancelled", err.lower())
+                self.assertEqual(len(child_pid_box), 1)
+                self.assertEqual(len(t_stop_box), 1)
+                self.assertLess(t_done - t_stop_box[0], 1.0)
+                self.assertEqual(list(cache_dir.glob("*.tmp")), [])
+
+                child_pid = child_pid_box[0]
+                dead = False
+                reap_dl = time.monotonic() + 0.5
+                while time.monotonic() < reap_dl:
+                    try:
+                        os.kill(child_pid, 0)
+                    except ProcessLookupError:
+                        dead = True
+                        break
+                    time.sleep(0.01)
+                self.assertTrue(dead, f"descendant pid {child_pid} survived compile_mac_shim stop")
+            finally:
+                if child_pid_box:
+                    try:
+                        os.kill(child_pid_box[0], signal.SIGKILL)
+                    except OSError:
+                        pass
+
+    def test_r3_p1_macos_paste_fallback_bounds_timeout_and_deadline_ms_by_post_hold_deadline(self) -> None:
+        from agent_voice_input import platform_macos as mac_mod
+        from agent_voice_input.platform_common import _ShimWriteTimeout
+        from agent_voice_input.platform_macos import (
+            MACOS_PASTE_CLIP_DEADLINE_MS,
+            MACOS_PASTE_CLIP_RPC_TIMEOUT_SEC,
+            MacOSPlatform,
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            plat = MacOSPlatform(
+                Config(), env={"HOME": td, "AGENT_VOICE_INPUT_SWIFTC": "none"}, cache_dir=Path(td) / "mc"
+            )
+            origin = ForegroundWindow(hwnd=88, process="Notes", title="Memo", bundle_id="com.apple.Notes", pid=800)
+            plat._has_managed_shim = lambda: True  # type: ignore[method-assign]
+            plat._shim_caps = frozenset({"paste_clip"})
+            plat._flush_shim_events = lambda timeout_sec=0.05: True  # type: ignore[method-assign]
+            plat._query_paste_foreground_window = lambda deadline=None: origin  # type: ignore[method-assign]
+            plat.beep = lambda _k: None  # type: ignore[method-assign]
+
+            now = [1000.0]
+
+            with mock.patch.object(mac_mod.time, "monotonic", side_effect=lambda: now[0]):
+                # 1) paste_not_sent: first hop consumes 6.5s of 8.0s budget -> 1.5s left for fallback
+                calls_1: list[tuple[dict[str, object], float]] = []
+
+                def _rpc_not_sent_1500ms(
+                    payload: dict[str, object], timeout_sec: float = 5.0, *, allow_retry: bool = False
+                ):
+                    del allow_retry
+                    if payload.get("cmd") == "key_state":
+                        return {"ok": True, "hotkey_held": False}
+                    calls_1.append((dict(payload), timeout_sec))
+                    if not payload.get("force_clipboard_only"):
+                        now[0] += 6.5
+                        raise _ShimWriteTimeout("shim_stdin_write_timeout", write_status="not_sent")
+                    return {"ok": True, "posted": False, "clipboard": True, "reason": "clipboard_only", "fg_process": "Notes"}
+
+                plat._shim_rpc = _rpc_not_sent_1500ms  # type: ignore[method-assign]
+                out_1 = plat.deliver_text("预算扣减1", seq_id=1, origin_window=origin)
+                self.assertFalse(out_1.pasted)
+                self.assertTrue(out_1.clipboard)
+                self.assertEqual(out_1.reason, "paste_not_sent")
+                self.assertEqual(len(calls_1), 2)
+                self.assertAlmostEqual(calls_1[0][1], MACOS_PASTE_CLIP_RPC_TIMEOUT_SEC, places=3)
+                self.assertEqual(calls_1[0][0]["deadline_ms"], MACOS_PASTE_CLIP_DEADLINE_MS)
+                self.assertAlmostEqual(calls_1[1][1], 1.5, places=3)
+                self.assertEqual(calls_1[1][0]["deadline_ms"], 1150)
+                self.assertLess(int(calls_1[1][0]["deadline_ms"]), calls_1[1][1] * 1000)
+
+                # 2) paste_deadline_exceeded: first hop consumes 7.0s -> 1.0s left for fallback
+                calls_2: list[tuple[dict[str, object], float]] = []
+
+                def _rpc_dl_exceeded_1000ms(
+                    payload: dict[str, object], timeout_sec: float = 5.0, *, allow_retry: bool = False
+                ):
+                    del allow_retry
+                    if payload.get("cmd") == "key_state":
+                        return {"ok": True, "hotkey_held": False}
+                    calls_2.append((dict(payload), timeout_sec))
+                    if not payload.get("force_clipboard_only"):
+                        now[0] += 7.0
+                        return {
+                            "ok": True,
+                            "posted": False,
+                            "clipboard": False,
+                            "reason": "paste_deadline_exceeded",
+                            "fg_process": "Notes",
+                        }
+                    return {"ok": True, "posted": False, "clipboard": True, "reason": "clipboard_only", "fg_process": "Notes"}
+
+                plat._shim_rpc = _rpc_dl_exceeded_1000ms  # type: ignore[method-assign]
+                out_2 = plat.deliver_text("预算扣减2", seq_id=2, origin_window=origin)
+                self.assertFalse(out_2.pasted)
+                self.assertTrue(out_2.clipboard)
+                self.assertEqual(out_2.reason, "paste_deadline_exceeded")
+                self.assertEqual(len(calls_2), 2)
+                self.assertAlmostEqual(calls_2[1][1], 1.0, places=3)
+                self.assertEqual(calls_2[1][0]["deadline_ms"], 650)
+                self.assertLess(int(calls_2[1][0]["deadline_ms"]), calls_2[1][1] * 1000)
+
+                # 3) paste_not_sent: first hop consumes 7.7s -> 0.3s left (<= 0.4s) -> short-circuit skip fallback
+                calls_3: list[dict[str, object]] = []
+
+                def _rpc_not_sent_exhausted(
+                    payload: dict[str, object], timeout_sec: float = 5.0, *, allow_retry: bool = False
+                ):
+                    del timeout_sec, allow_retry
+                    if payload.get("cmd") == "key_state":
+                        return {"ok": True, "hotkey_held": False}
+                    calls_3.append(dict(payload))
+                    now[0] += 7.7
+                    raise _ShimWriteTimeout("shim_stdin_write_timeout", write_status="not_sent")
+
+                plat._shim_rpc = _rpc_not_sent_exhausted  # type: ignore[method-assign]
+                out_3 = plat.deliver_text("预算耗尽跳过1", seq_id=3, origin_window=origin)
+                self.assertFalse(out_3.pasted)
+                self.assertFalse(out_3.clipboard)
+                self.assertEqual(out_3.reason, "paste_not_sent")
+                self.assertEqual(len(calls_3), 1)
+
+                # 4) paste_deadline_exceeded: first hop consumes 7.8s -> 0.2s left (<= 0.4s) -> short-circuit skip fallback
+                calls_4: list[dict[str, object]] = []
+
+                def _rpc_dl_exceeded_exhausted(
+                    payload: dict[str, object], timeout_sec: float = 5.0, *, allow_retry: bool = False
+                ):
+                    del timeout_sec, allow_retry
+                    if payload.get("cmd") == "key_state":
+                        return {"ok": True, "hotkey_held": False}
+                    calls_4.append(dict(payload))
+                    now[0] += 7.8
+                    return {
+                        "ok": True,
+                        "posted": False,
+                        "clipboard": False,
+                        "reason": "paste_deadline_exceeded",
+                        "fg_process": "Notes",
+                    }
+
+                plat._shim_rpc = _rpc_dl_exceeded_exhausted  # type: ignore[method-assign]
+                out_4 = plat.deliver_text("预算耗尽跳过2", seq_id=4, origin_window=origin)
+                self.assertFalse(out_4.pasted)
+                self.assertFalse(out_4.clipboard)
+                self.assertEqual(out_4.reason, "paste_not_sent")
+                self.assertEqual(len(calls_4), 1)
+
+                # 5) Already-exhausted deadline before primary paste RPC -> short-circuit without sending any RPC
+                calls_5: list[dict[str, object]] = []
+
+                def _rpc_must_not_send(
+                    payload: dict[str, object], timeout_sec: float = 5.0, *, allow_retry: bool = False
+                ):
+                    del timeout_sec, allow_retry
+                    calls_5.append(dict(payload))
+                    return {"ok": True, "posted": True, "clipboard": True}
+
+                plat._shim_rpc = _rpc_must_not_send  # type: ignore[method-assign]
+                out_5 = plat._deliver_cmd_v_via_shim_clip(
+                    "入参预算已耗尽",
+                    origin_window=origin,
+                    expected_fg=origin,
+                    fallback_clipboard_text=None,
+                    is_beep_suppressed=lambda: True,
+                    deadline=now[0] + 0.3,
+                )
+                self.assertFalse(out_5.pasted)
+                self.assertFalse(out_5.clipboard)
+                self.assertEqual(out_5.reason, "paste_not_sent")
+                self.assertEqual(calls_5, [])
+
 
 if __name__ == "__main__":
     unittest.main()

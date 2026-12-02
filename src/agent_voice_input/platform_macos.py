@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
-import hashlib, json, os, platform as py_platform, re, shutil, stat, subprocess, sys, threading, time
+import hashlib, json, os, platform as py_platform, re, shutil, signal, stat, subprocess, sys, threading, time
 from pathlib import Path
 from typing import Any, Callable, Mapping
 
@@ -518,24 +518,39 @@ def _find_cached_mac_shim_bin(
 
 
 def _terminate_compile_proc(proc: subprocess.Popen[str]) -> None:
-    if proc.poll() is None:
-        try:
-            proc.terminate()
-        except OSError:
-            pass
-        try:
-            proc.communicate(timeout=1.0)
-        except subprocess.TimeoutExpired:
+    def _signal_group(sig: int, fallback: Callable[[], None]) -> None:
+        pid = getattr(proc, "pid", None)
+        if isinstance(pid, int) and pid > 0 and hasattr(os, "killpg"):
             try:
-                proc.kill()
+                os.killpg(pid, sig)
+                return
             except OSError:
                 pass
+        try:
+            fallback()
+        except OSError:
+            pass
+
+    try:
+        if getattr(proc, "returncode", None) is None:
+            _signal_group(signal.SIGTERM, proc.terminate)
             try:
-                proc.communicate(timeout=1.0)
+                proc.wait(timeout=0.5)
+            except subprocess.TimeoutExpired:
+                _signal_group(signal.SIGKILL, proc.kill)
+                try:
+                    proc.wait(timeout=0.5)
+                except Exception:
+                    pass
             except Exception:
                 pass
-        except Exception:
-            pass
+    finally:
+        for stream in (getattr(proc, "stdout", None), getattr(proc, "stderr", None)):
+            if stream is not None:
+                try:
+                    stream.close()
+                except OSError:
+                    pass
 
 
 def compile_mac_shim(
@@ -608,6 +623,7 @@ def compile_mac_shim(
                 stderr=subprocess.PIPE,
                 text=True,
                 env=dict(src_env),
+                start_new_session=True,
             )
             while True:
                 if stop_evt is not None and stop_evt.is_set():
@@ -3126,27 +3142,53 @@ class MacOSPlatform(JsonlShimMixin):
         )
         return False, reason, cur_proc
 
+    @staticmethod
+    def _bounded_paste_clip_budget(
+        timeout_sec: float, deadline: float | None
+    ) -> tuple[float, int] | None:
+        if deadline is None:
+            eff_timeout = float(timeout_sec)
+        else:
+            rem_sec = float(deadline) - time.monotonic()
+            if rem_sec <= 0.4:
+                return None
+            eff_timeout = min(float(timeout_sec), rem_sec)
+        deadline_ms = max(
+            200,
+            min(MACOS_PASTE_CLIP_DEADLINE_MS, int((eff_timeout - 0.35) * 1000)),
+        )
+        return eff_timeout, deadline_ms
+
     def _copy_via_shim_clip(
-        self, text: str, *, timeout_sec: float = MACOS_PASTE_CLIP_RPC_TIMEOUT_SEC
+        self,
+        text: str,
+        *,
+        timeout_sec: float = MACOS_PASTE_CLIP_RPC_TIMEOUT_SEC,
+        deadline: float | None = None,
     ) -> tuple[bool, str]:
+        budget = self._bounded_paste_clip_budget(timeout_sec, deadline)
+        if budget is None:
+            return False, "paste_not_sent"
+        eff_timeout, deadline_ms = budget
         req: dict[str, Any] = {
             "cmd": "paste_cmd_v",
             "text": text,
             "force_clipboard_only": True,
-            "deadline_ms": MACOS_PASTE_CLIP_DEADLINE_MS,
+            "deadline_ms": deadline_ms,
         }
         try:
             if getattr(self._shim_rpc, "__func__", None) is JsonlShimMixin._shim_rpc:
                 res = self._shim_rpc(
                     req,
-                    timeout_sec=timeout_sec,
+                    timeout_sec=eff_timeout,
                     allow_retry=False,
+                    deadline=deadline,
                     raise_not_sent=True,
                 )
             else:
                 res = self._shim_rpc(
                     req,
-                    timeout_sec=timeout_sec,
+                    timeout_sec=eff_timeout,
                     allow_retry=False,
                 )
         except _ShimWriteTimeout as exc:
@@ -3173,12 +3215,23 @@ class MacOSPlatform(JsonlShimMixin):
         expected_fg: ForegroundWindow,
         fallback_clipboard_text: str | None,
         is_beep_suppressed: Callable[[], bool],
+        deadline: float | None = None,
     ) -> PasteOutcome:
         cur_proc = expected_fg.process
+        budget = self._bounded_paste_clip_budget(MACOS_PASTE_CLIP_RPC_TIMEOUT_SEC, deadline)
+        if budget is None:
+            return PasteOutcome(
+                False,
+                False,
+                "paste_not_sent",
+                cur_proc,
+                used_clipboard_paste=False,
+            )
+        eff_timeout, deadline_ms = budget
         req: dict[str, Any] = {
             "cmd": "paste_cmd_v",
             "text": text,
-            "deadline_ms": MACOS_PASTE_CLIP_DEADLINE_MS,
+            "deadline_ms": deadline_ms,
         }
         if fallback_clipboard_text is not None and fallback_clipboard_text != text:
             req["fallback_text"] = fallback_clipboard_text
@@ -3189,14 +3242,15 @@ class MacOSPlatform(JsonlShimMixin):
             if getattr(self._shim_rpc, "__func__", None) is JsonlShimMixin._shim_rpc:
                 res = self._shim_rpc(
                     req,
-                    timeout_sec=MACOS_PASTE_CLIP_RPC_TIMEOUT_SEC,
+                    timeout_sec=eff_timeout,
                     allow_retry=False,
+                    deadline=deadline,
                     raise_not_sent=True,
                 )
             else:
                 res = self._shim_rpc(
                     req,
-                    timeout_sec=MACOS_PASTE_CLIP_RPC_TIMEOUT_SEC,
+                    timeout_sec=eff_timeout,
                     allow_retry=False,
                 )
         except _ShimWriteTimeout as exc:
@@ -3210,11 +3264,11 @@ class MacOSPlatform(JsonlShimMixin):
         if confirmed_not_sent:
             # Confirmed zero bytes sent to shim stdin: safe to attempt one bounded
             # persistent clipboard-only fallback without risking a duplicate Cmd+V.
-            # Reuse MACOS_PASTE_CLIP_RPC_TIMEOUT_SEC (> Swift 2800ms deadline) so Python never
-            # reports failure before Swift's native deadline expires.
+            # Bound fallback by the shared post-hold deadline (and tighten Swift deadline_ms)
+            # so Python never reports failure before Swift's native deadline expires.
             fb_txt = fallback_clipboard_text if fallback_clipboard_text is not None else text
             fb_ok, fb_reason = self._copy_via_shim_clip(
-                fb_txt, timeout_sec=MACOS_PASTE_CLIP_RPC_TIMEOUT_SEC
+                fb_txt, timeout_sec=MACOS_PASTE_CLIP_RPC_TIMEOUT_SEC, deadline=deadline
             )
             if fb_ok:
                 if not is_beep_suppressed():
@@ -3251,7 +3305,9 @@ class MacOSPlatform(JsonlShimMixin):
                     # Swift confirmed deadline expired BEFORE writing clipboard or posting Cmd+V:
                     # safely persist fallback text via the single shim pasteboard owner so no text is lost.
                     fb_txt = fallback_clipboard_text if fallback_clipboard_text is not None else text
-                    fb_ok, fb_reason = self._copy_via_shim_clip(fb_txt)
+                    fb_ok, fb_reason = self._copy_via_shim_clip(
+                        fb_txt, timeout_sec=MACOS_PASTE_CLIP_RPC_TIMEOUT_SEC, deadline=deadline
+                    )
                     if fb_ok:
                         if not is_beep_suppressed():
                             self.beep("focus")
@@ -3649,6 +3705,7 @@ class MacOSPlatform(JsonlShimMixin):
                 expected_fg=fg,
                 fallback_clipboard_text=fallback_clipboard_text,
                 is_beep_suppressed=_is_beep_suppressed,
+                deadline=post_hold_deadline,
             )
         clip_ok = self._copy_to_clipboard(text)
         if not clip_ok:
