@@ -180,6 +180,31 @@ def invoke_recorder_recovered_callback(
     cb(gap_ms)
 
 
+def invoke_same_window_verifier(
+    verifier: Callable[..., bool] | None,
+    cur_fg: ForegroundWindow,
+    *,
+    deadline: float | None = None,
+) -> bool:
+    """Invoke a ``same_window_verifier`` with deadline propagation and post-return expiry check."""
+    if verifier is None:
+        return True
+    if deadline is not None and time.monotonic() >= deadline:
+        return False
+    try:
+        if deadline is not None and getattr(verifier, "_accepts_deadline", False):
+            ok = bool(verifier(cur_fg, deadline=deadline))
+        else:
+            ok = bool(verifier(cur_fg))
+    except Exception:
+        return False
+    if not ok:
+        return False
+    if deadline is not None and time.monotonic() >= deadline:
+        return False
+    return True
+
+
 def classify_ffmpeg_startup_error(
     stderr: str,
     rc: int | None,
@@ -1421,14 +1446,20 @@ class JsonlShimMixin:
         ignore_cooldown: bool = False,
         deadline: float | None = None,
         cancel_token: CancelToken | None = None,
+        stop_evt: threading.Event | None = None,
     ) -> bool:
+        def _stop_requested() -> bool:
+            return bool(
+                self._close_evt.is_set()
+                or (stop_evt is not None and stop_evt.is_set())
+                or (cancel_token is not None and cancel_token.is_cancelled())
+            )
+
         if self._closed:
             if self._shim_graceful:
                 return False
             raise RuntimeError(f"{type(self).__name__} is closed")
-        if self._shim_disabled:
-            return False
-        if cancel_token is not None and cancel_token.is_cancelled():
+        if self._shim_disabled or _stop_requested():
             return False
 
         if deadline is not None:
@@ -1439,7 +1470,7 @@ class JsonlShimMixin:
                     if self._shim_graceful:
                         return False
                     raise RuntimeError(f"{type(self).__name__} is closed")
-                if self._shim_disabled:
+                if self._shim_disabled or _stop_requested():
                     return False
                 if self._is_shim_ready_locked():
                     return True
@@ -1466,14 +1497,18 @@ class JsonlShimMixin:
                     while not self._closed and not self._shim_disabled:
                         if self._is_shim_ready_locked():
                             return True
-                        if cancel_token is not None and cancel_token.is_cancelled():
+                        if _stop_requested():
                             return False
                         if not self._spawning_shim and not self._bg_ensure_active:
                             return False
                         rem_w = eff_deadline - time.monotonic()
                         if rem_w <= 0.0:
                             return False
-                        wait_slice = min(rem_w, 0.02) if cancel_token is not None else rem_w
+                        wait_slice = (
+                            min(rem_w, 0.02)
+                            if (cancel_token is not None or stop_evt is not None)
+                            else rem_w
+                        )
                         self._shim_cond.wait(timeout=wait_slice)
                     if self._closed:
                         if self._shim_graceful:
@@ -1493,18 +1528,22 @@ class JsonlShimMixin:
             with self._shim_lock:
                 wait_deadline = time.monotonic() + max(0.2, float(self._shim_ready_timeout) + 0.5)
                 while self._spawning_shim and not self._closed and not self._shim_disabled:
-                    if cancel_token is not None and cancel_token.is_cancelled():
+                    if _stop_requested():
                         return False
                     rem_w = wait_deadline - time.monotonic()
                     if rem_w <= 0.0:
                         break
-                    wait_slice = min(rem_w, 0.05) if cancel_token is not None else rem_w
+                    wait_slice = (
+                        min(rem_w, 0.05)
+                        if (cancel_token is not None or stop_evt is not None)
+                        else rem_w
+                    )
                     self._shim_cond.wait(timeout=wait_slice)
                 if self._closed:
                     if self._shim_graceful:
                         return False
                     raise RuntimeError(f"{type(self).__name__} is closed")
-                if self._shim_disabled:
+                if self._shim_disabled or _stop_requested():
                     return False
                 if self._is_shim_ready_locked():
                     return True
@@ -1528,7 +1567,7 @@ class JsonlShimMixin:
             cmd: list[str] | None = None
             build_config_err: str | None = None
             with self._shim_build_lock:
-                if not self._closed and not self._shim_disabled:
+                if not self._closed and not self._shim_disabled and not _stop_requested():
                     try:
                         cmd = self._build_shim_cmd()
                     except ConfigError as exc:
@@ -1539,7 +1578,7 @@ class JsonlShimMixin:
                     if self._shim_graceful:
                         return False
                     raise RuntimeError(f"{type(self).__name__} is closed")
-                if self._shim_disabled:
+                if self._shim_disabled or _stop_requested():
                     return False
                 if build_config_err is not None:
                     self._disable_shim_once(build_config_err)
@@ -1550,31 +1589,52 @@ class JsonlShimMixin:
                         return False
                     raise RuntimeError(self.last_shim_error or f"{self._shim_label} unavailable")
                 self._ready.clear()
-                proc_ready = threading.Event()
-                try:
-                    proc = subprocess.Popen(
-                        cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                        text=True, encoding="utf-8", errors="replace", bufsize=1,
-                        env=self.env if self._shim_graceful else None,
-                    )
-                except OSError as exc:
-                    if self._shim_graceful:
-                        self._disable_shim_once(f"failed to spawn {self._shim_label}: {exc}")
-                        return False
-                    raise
-                writer = _ShimWriter(proc, on_poison=self._on_writer_poison)
-                self._live_writers[id(proc)] = writer
-                self._spawned_shim = proc
-                self._shim_writer = writer
-                self._shim = proc
-                self._shim_instance_id += 1
-                setattr(proc, "_shim_instance_id", self._shim_instance_id)
-                reader_th = threading.Thread(
-                    target=self._shim_reader, args=(proc, proc_ready), daemon=True
+
+            # Spawn subprocess outside _shim_lock so slow cold Popen() never stalls
+            # short-deadline probes or concurrent close().
+            proc_ready = threading.Event()
+            try:
+                spawned_proc = subprocess.Popen(
+                    cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                    text=True, encoding="utf-8", errors="replace", bufsize=1,
+                    env=self.env if self._shim_graceful else None,
                 )
-                setattr(proc, "_shim_reader_th", reader_th)
-                reader_th.start()
-                spawn_started = True
+            except OSError as exc:
+                if self._shim_graceful:
+                    with self._shim_lock:
+                        self._disable_shim_once(f"failed to spawn {self._shim_label}: {exc}")
+                    return False
+                raise
+
+            reap_unclaimed: subprocess.Popen[str] | None = None
+            closed_after_popen = False
+            with self._shim_lock:
+                if self._closed or self._shim_disabled or _stop_requested() or self._shim is not None:
+                    self._spawning_shim = False
+                    self._shim_cond.notify_all()
+                    claimed_spawn = False
+                    reap_unclaimed = spawned_proc
+                    closed_after_popen = self._closed and not self._shim_graceful
+                else:
+                    proc = spawned_proc
+                    writer = _ShimWriter(proc, on_poison=self._on_writer_poison)
+                    self._live_writers[id(proc)] = writer
+                    self._spawned_shim = proc
+                    self._shim_writer = writer
+                    self._shim = proc
+                    self._shim_instance_id += 1
+                    setattr(proc, "_shim_instance_id", self._shim_instance_id)
+                    reader_th = threading.Thread(
+                        target=self._shim_reader, args=(proc, proc_ready), daemon=True
+                    )
+                    setattr(proc, "_shim_reader_th", reader_th)
+                    reader_th.start()
+                    spawn_started = True
+            if reap_unclaimed is not None:
+                self._reap_owned_shim(reap_unclaimed)
+                if closed_after_popen:
+                    raise RuntimeError(f"{type(self).__name__} is closed")
+                return False
         finally:
             if claimed_spawn and not spawn_started:
                 with self._shim_lock:
@@ -1585,13 +1645,22 @@ class JsonlShimMixin:
         if not spawn_started:
             return False
         assert proc is not None and proc_ready is not None
-        proc_ready.wait(timeout=self._shim_ready_timeout)
+        aborted_by_stop = False
+        ready_end = time.monotonic() + max(0.0, float(self._shim_ready_timeout))
+        while not proc_ready.is_set():
+            if self._closed or _stop_requested():
+                aborted_by_stop = True
+                break
+            rem_r = ready_end - time.monotonic()
+            if rem_r <= 0.0:
+                break
+            proc_ready.wait(timeout=min(0.05, rem_r))
         reap_failed: subprocess.Popen[str] | None = None
         closed_err = False
         with self._shim_lock:
             self._spawning_shim = False
             self._shim_cond.notify_all()
-            if self._closed:
+            if self._closed or aborted_by_stop:
                 if self._shim is proc:
                     self._shim = None
                     self._shim_writer = None
@@ -1599,7 +1668,7 @@ class JsonlShimMixin:
                     self._spawned_ready = False
                     self._shim_caps = frozenset()
                 reap_failed = proc
-                closed_err = not self._shim_graceful
+                closed_err = self._closed and not self._shim_graceful
             else:
                 ok = (
                     not self._shim_disabled
@@ -1636,7 +1705,7 @@ class JsonlShimMixin:
         self._reap_owned_shim(reap_failed)
         if closed_err:
             raise RuntimeError(f"{type(self).__name__} is closed")
-        if not ignore_cooldown:
+        if not aborted_by_stop and not ignore_cooldown:
             self._schedule_respawn_if_needed()
         return False
 
@@ -1957,6 +2026,7 @@ class JsonlShimMixin:
         target_writer: _ShimWriter | None = None,
         deadline: float | None = None,
         cancel_token: CancelToken | None = None,
+        raise_not_sent: bool = False,
     ) -> dict[str, Any] | None:
         if cancel_token is not None:
             cancel_token.checkpoint()
@@ -1999,6 +2069,11 @@ class JsonlShimMixin:
                     ):
                         if cancel_token is not None:
                             cancel_token.checkpoint()
+                        if raise_not_sent:
+                            raise _ShimWriteTimeout(
+                                self.last_shim_error or f"{self._shim_label} unavailable",
+                                write_status="not_sent",
+                            )
                         if self._shim_graceful:
                             return None
                         raise RuntimeError(self.last_shim_error or f"{self._shim_label} unavailable")
@@ -2088,9 +2163,9 @@ class JsonlShimMixin:
                             return None
                         raise RuntimeError(str(res["error"]))
                     return res
-                except _ShimWriteTimeout:
+                except _ShimWriteTimeout as exc:
                     _unregister_all()
-                    if self._shim_graceful:
+                    if self._shim_graceful and not (raise_not_sent and exc.write_status == "not_sent"):
                         return None
                     raise
                 except queue.Empty:
@@ -2113,7 +2188,7 @@ class JsonlShimMixin:
                     ):
                         last_exc = exc
                         continue
-                    if self._shim_graceful:
+                    if self._shim_graceful and not raise_not_sent:
                         return None
                     raise
             if self._shim_graceful:
@@ -2124,14 +2199,20 @@ class JsonlShimMixin:
         finally:
             _unregister_all()
 
-    def start_event_listener(self, on_hotkey_event: Callable[[dict[str, Any]], None]) -> None:
+    def start_event_listener(
+        self,
+        on_hotkey_event: Callable[[dict[str, Any]], None],
+        *,
+        stop_evt: threading.Event | None = None,
+    ) -> None:
         self._closed = False
         self._close_evt.clear()
         self._shim_disabled = False
         self._on_event = on_hotkey_event
         self._ensure_event_worker()
-        if not self._ensure_shim():
-            self._schedule_respawn_if_needed()
+        if not self._ensure_shim(stop_evt=stop_evt):
+            if stop_evt is None or not stop_evt.is_set():
+                self._schedule_respawn_if_needed()
 
     def hud(
         self,

@@ -1717,6 +1717,7 @@ class TestPhase1BStructuralContracts(unittest.TestCase):
             daemon_mod._CLOSE_JOIN_TIMEOUT_SEC + daemon_mod._PLATFORM_CLOSE_RESERVE_SEC,
         )
         self.assertGreaterEqual(dp_mod.ONCE_ARCHIVE_WAIT_SAFETY_SEC, 10.0)
+        self.assertLess(dp_mod.ONCE_ARCHIVE_TRANSCODE_BUDGET_SEC, dp_mod.ONCE_ARCHIVE_WAIT_SAFETY_SEC - 3.0)
         self.assertGreaterEqual(dp_mod.LOCAL_OPTIONAL_CONTEXT_SOFT_CAP_SEC, 2.0)
         self.assertLessEqual(dp_mod.LOCAL_OPTIONAL_CONTEXT_SOFT_CAP_SEC, 3.0)
 

@@ -95,6 +95,7 @@ from .platform_common import (
     PasteOutcome,
     classify_ffmpeg_startup_error,
     invoke_recorder_lost_callback,
+    invoke_same_window_verifier,
     make_once_commit_guard,
 )
 
@@ -927,7 +928,13 @@ class LinuxPlatform:
         self._schedule_source_cache_refresh()
         self._schedule_hotkey_label_refresh()
 
-    def start_event_listener(self, on_hotkey_event: Callable[[dict[str, Any]], None]) -> None:
+    def start_event_listener(
+        self,
+        on_hotkey_event: Callable[[dict[str, Any]], None],
+        *,
+        stop_evt: threading.Event | None = None,
+    ) -> None:
+        del stop_evt
         self._closed = False
         self._on_event = on_hotkey_event
         self._schedule_source_cache_refresh()
@@ -2075,12 +2082,7 @@ class LinuxPlatform:
             return bool(suppress_beep() if callable(suppress_beep) else suppress_beep)
 
         def _verify_same(cur_win: ForegroundWindow) -> bool:
-            if same_window_verifier is None:
-                return True
-            try:
-                return bool(same_window_verifier(cur_win))
-            except Exception:
-                return False
+            return invoke_same_window_verifier(same_window_verifier, cur_win, deadline=eff_deadline)
 
         def _fallback_clipboard(reason_if_ok: str, fg_proc: str) -> PasteOutcome:
             _ensure_settled()

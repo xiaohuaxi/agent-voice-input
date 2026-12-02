@@ -3827,7 +3827,7 @@ class TestBatch1BConcurrencyFixes(unittest.TestCase):
                 os.close(rb_fd)
 
     def test_r5_p1_4_hud_never_blocks_during_slow_shim_respawn(self) -> None:
-        """P1 #4 + R2 P1 #2: hud('hide') and hud_level() return immediately (<50ms) even while Popen() holds _shim_lock for 350ms+."""
+        """P1 #4 + R2 P1 #2 + Phase 1 P2-1: hud('hide') and hud_level() return immediately (<50ms) and Popen() runs outside _shim_lock."""
         class _SlowRespawnBridge(JsonlShimMixin):
             _shim_graceful = False
             _shim_ready_timeout = 5.0
@@ -3861,22 +3861,23 @@ class TestBatch1BConcurrencyFixes(unittest.TestCase):
         try:
             with mock.patch("agent_voice_input.platform_common.subprocess.Popen", side_effect=_slow_popen):
                 respawn_th.start()
-                self.assertTrue(popen_entered.wait(timeout=1.0), "Popen() inside _shim_lock did not start")
+                self.assertTrue(popen_entered.wait(timeout=1.0), "Popen() during _ensure_shim did not start")
                 acquired = bridge._shim_lock.acquire(blocking=False)
                 if acquired:
                     bridge._shim_lock.release()
-                self.assertFalse(acquired, "_shim_lock must actually be held during Popen()")
+                self.assertTrue(acquired, "_shim_lock must NOT be held during slow Popen() (P2-1)")
+                self.assertTrue(bridge._spawning_shim, "_spawning_shim must remain set while Popen() runs")
                 t0 = time.monotonic()
                 self.assertIsNone(bridge._ready_shim_writer())
                 bridge.hud("hide")
                 bridge.hud("recording")
                 bridge.hud_level(0.75)
                 dt = time.monotonic() - t0
-                self.assertLess(dt, 0.40, f"hud/hud_level blocked while Popen() held _shim_lock ({dt:.3f}s)")
+                self.assertLess(dt, 0.40, f"hud/hud_level blocked during slow Popen() ({dt:.3f}s)")
                 time.sleep(0.35)
                 self.assertTrue(
                     respawn_th.is_alive(),
-                    "Popen() should still be holding _shim_lock after 350ms while hud already returned",
+                    "Popen() should still be running after 350ms while hud already returned",
                 )
         finally:
             allow_popen_finish.set()

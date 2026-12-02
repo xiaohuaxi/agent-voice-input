@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
-import hashlib, json, os, platform as py_platform, re, shutil, subprocess, sys, threading, time
+import hashlib, json, os, platform as py_platform, re, shutil, stat, subprocess, sys, threading, time
 from pathlib import Path
 from typing import Any, Callable, Mapping
 
@@ -47,10 +47,12 @@ from .platform_common import (
     NoMicrophoneError,
     PasteHoldDeadlineTracker,
     PasteOutcome,
+    _ShimWriteTimeout,
     effective_paste_hold_timeout_sec,
     idle_paste_hold_timeout_sec,
     invoke_recorder_lost_callback,
     invoke_recorder_recovered_callback,
+    invoke_same_window_verifier,
     make_once_commit_guard,
     stream_key_test_proc,
 )
@@ -487,9 +489,31 @@ def _find_cached_mac_shim_bin(
     bin_path, _sources, _err = _compute_mac_shim_bin_path(
         env=env, cache_dir=cache_dir, swift_source=swift_source, cfg=cfg, create_dir=False
     )
-    if bin_path is not None and bin_path.is_file() and not bin_path.is_symlink() and os.access(bin_path, os.X_OK):
-        return bin_path
-    return None
+    if bin_path is None:
+        return None
+    owner_uid = os.getuid()
+    try:
+        dir_st = os.lstat(bin_path.parent)
+        bin_st = os.lstat(bin_path)
+    except OSError:
+        return None
+    if (
+        stat.S_ISLNK(dir_st.st_mode)
+        or not stat.S_ISDIR(dir_st.st_mode)
+        or dir_st.st_uid != owner_uid
+        or (dir_st.st_mode & 0o022) != 0
+    ):
+        return None
+    if (
+        stat.S_ISLNK(bin_st.st_mode)
+        or not stat.S_ISREG(bin_st.st_mode)
+        or bin_st.st_uid != owner_uid
+        or (bin_st.st_mode & 0o022) != 0
+    ):
+        return None
+    if not os.access(bin_path, os.X_OK):
+        return None
+    return bin_path
 
 
 def compile_mac_shim(
@@ -2990,7 +3014,16 @@ class MacOSPlatform(JsonlShimMixin):
             req: dict[str, Any] = {"cmd": "paste_cmd_v", "deadline_ms": 750}
             self._populate_paste_expectations(req, origin_window=origin_window, expected_fg=expected_fg)
             try:
-                res = self._shim_rpc(req, timeout_sec=1.0, allow_retry=False)
+                if getattr(self._shim_rpc, "__func__", None) is JsonlShimMixin._shim_rpc:
+                    res = self._shim_rpc(req, timeout_sec=1.0, allow_retry=False, raise_not_sent=True)
+                else:
+                    res = self._shim_rpc(req, timeout_sec=1.0, allow_retry=False)
+            except _ShimWriteTimeout as exc:
+                if exc.write_status == "not_sent":
+                    return False, "paste_not_sent", cur_proc
+                return False, "shim_paste_unconfirmed", cur_proc
+            except BrokenPipeError:
+                return False, "paste_not_sent", cur_proc
             except Exception:
                 # Never fall back to osascript after an in-flight RPC error/timeout to prevent double paste.
                 return False, "shim_paste_unconfirmed", cur_proc
@@ -3023,7 +3056,9 @@ class MacOSPlatform(JsonlShimMixin):
         )
         return False, reason, cur_proc
 
-    def _copy_via_shim_clip(self, text: str) -> tuple[bool, str]:
+    def _copy_via_shim_clip(
+        self, text: str, *, timeout_sec: float = MACOS_PASTE_CLIP_RPC_TIMEOUT_SEC
+    ) -> tuple[bool, str]:
         req: dict[str, Any] = {
             "cmd": "paste_cmd_v",
             "text": text,
@@ -3033,7 +3068,7 @@ class MacOSPlatform(JsonlShimMixin):
         try:
             res = self._shim_rpc(
                 req,
-                timeout_sec=MACOS_PASTE_CLIP_RPC_TIMEOUT_SEC,
+                timeout_sec=timeout_sec,
                 allow_retry=False,
             )
         except Exception:
@@ -3063,14 +3098,53 @@ class MacOSPlatform(JsonlShimMixin):
             req["fallback_text"] = fallback_clipboard_text
         self._populate_paste_expectations(req, origin_window=origin_window, expected_fg=expected_fg)
         res: dict[str, Any] | None = None
+        confirmed_not_sent = False
         try:
-            res = self._shim_rpc(
-                req,
-                timeout_sec=MACOS_PASTE_CLIP_RPC_TIMEOUT_SEC,
-                allow_retry=False,
-            )
+            if getattr(self._shim_rpc, "__func__", None) is JsonlShimMixin._shim_rpc:
+                res = self._shim_rpc(
+                    req,
+                    timeout_sec=MACOS_PASTE_CLIP_RPC_TIMEOUT_SEC,
+                    allow_retry=False,
+                    raise_not_sent=True,
+                )
+            else:
+                res = self._shim_rpc(
+                    req,
+                    timeout_sec=MACOS_PASTE_CLIP_RPC_TIMEOUT_SEC,
+                    allow_retry=False,
+                )
+        except _ShimWriteTimeout as exc:
+            confirmed_not_sent = exc.write_status == "not_sent"
+            res = None
+        except BrokenPipeError:
+            confirmed_not_sent = True
+            res = None
         except Exception:
             res = None
+        if confirmed_not_sent:
+            # Confirmed zero bytes sent to shim stdin: safe to attempt one bounded
+            # persistent clipboard-only fallback without risking a duplicate Cmd+V.
+            fb_txt = fallback_clipboard_text if fallback_clipboard_text is not None else text
+            fb_ok, _fb_reason = self._copy_via_shim_clip(
+                fb_txt, timeout_sec=min(1.5, MACOS_PASTE_CLIP_RPC_TIMEOUT_SEC)
+            )
+            if fb_ok:
+                if not is_beep_suppressed():
+                    self.beep("focus")
+                return PasteOutcome(
+                    False,
+                    True,
+                    "paste_not_sent",
+                    cur_proc,
+                    used_clipboard_paste=False,
+                )
+            return PasteOutcome(
+                False,
+                False,
+                "paste_not_sent",
+                cur_proc,
+                used_clipboard_paste=False,
+            )
         if isinstance(res, dict) and res.get("ok") is True and "clipboard" in res:
             posted_ok = bool(res.get("posted"))
             clip_ok = bool(res.get("clipboard"))
@@ -3163,13 +3237,8 @@ class MacOSPlatform(JsonlShimMixin):
             settle_ret = before_clipboard_write()
             return bool(settle_ret) or (time.monotonic() - t_settle0) >= 0.001
 
-        def _verify_same_window(cur_fg: ForegroundWindow) -> bool:
-            if same_window_verifier is None:
-                return True
-            try:
-                return bool(same_window_verifier(cur_fg))
-            except Exception:
-                return False
+        def _verify_same_window(cur_fg: ForegroundWindow, *, deadline: float | None = None) -> bool:
+            return invoke_same_window_verifier(same_window_verifier, cur_fg, deadline=deadline)
 
         def _is_beep_suppressed() -> bool:
             return bool(suppress_beep() if callable(suppress_beep) else suppress_beep)
@@ -3250,7 +3319,7 @@ class MacOSPlatform(JsonlShimMixin):
                 and (fg.process or fg.bundle_id)
                 and not self.is_allowed_terminal(fg)
             )
-            or not _verify_same_window(fg)
+            or not _verify_same_window(fg, deadline=first_fg_dl)
         ):
             return _fallback_to_clipboard("focus_changed", fg.process)
         fg_is_term = self.is_allowed_terminal(fg)
@@ -3463,7 +3532,8 @@ class MacOSPlatform(JsonlShimMixin):
                     and (fg.process or fg.bundle_id)
                     and not self.is_allowed_terminal(fg)
                 )
-                or not _verify_same_window(fg)
+                or not _verify_same_window(fg, deadline=fg_recheck_deadline)
+                or time.monotonic() >= fg_recheck_deadline
             ):
                 return _fallback_to_clipboard("focus_changed", fg.process or prev_fg_proc)
 

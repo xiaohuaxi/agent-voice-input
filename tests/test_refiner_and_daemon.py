@@ -4813,13 +4813,12 @@ class SerialPipelineAndPasteBoundaryTests(unittest.TestCase):
         self.assertNotIn("force_clipboard_only", paste_single[0])
         self.assertEqual(paste_single[0].get("fallback_text"), "前段\n\n粘贴瞬间按住修饰键")
 
-        # 5. RPC timeout / unconfirmed reply -> NEVER sends second blind clipboard overwrite; returns shim_paste_unconfirmed
-        #    so daemon stashes WAV in failed/ for retry.
+        # 5. Post-send paste RPC timeout / unconfirmed reply -> NEVER sends second blind clipboard overwrite;
+        #    returns shim_paste_unconfirmed so daemon stashes WAV in failed/ for retry.
         for bad_kind, bad_rpc in (
             ("timeout", lambda payload, timeout_sec=3.0, *, allow_retry=True: (_ for _ in ()).throw(queue.Empty()) if payload.get("cmd") == "paste" else {"ok": True, "hotkey_held": False}),
             ("empty_reply", lambda payload, timeout_sec=3.0, *, allow_retry=True: {} if payload.get("cmd") == "paste" else {"ok": True, "hotkey_held": False}),
             ("error_reply", lambda payload, timeout_sec=3.0, *, allow_retry=True: {"ok": False, "error": "pipe_broken"} if payload.get("cmd") == "paste" else {"ok": True, "hotkey_held": False}),
-            ("key_state_timeout", lambda payload, timeout_sec=3.0, *, allow_retry=True: (_ for _ in ()).throw(TimeoutError("ks_timeout"))),
         ):
             seen_bad: list[dict[str, object]] = []
 
@@ -4837,6 +4836,23 @@ class SerialPipelineAndPasteBoundaryTests(unittest.TestCase):
                 any(r.get("force_clipboard_only") for r in seen_bad),
                 msg=f"{bad_kind}: must never send blind force_clipboard_only overwrite",
             )
+
+        # 5a. Pre-paste key_state timeout (no paste RPC sent yet) -> attempts bounded clipboard-only fallback
+        #     and reports pre-paste reason key_state_unavailable rather than shim_paste_unconfirmed.
+        seen_ks_fail: list[dict[str, object]] = []
+
+        def _ks_all_timeout(payload: dict[str, object], timeout_sec: float = 3.0, *, allow_retry: bool = True) -> dict[str, object]:
+            seen_ks_fail.append(dict(payload))
+            raise TimeoutError("ks_timeout")
+
+        plat._shim_rpc = _ks_all_timeout  # type: ignore[method-assign]
+        out_ks_fail = plat.deliver_text("键态超时降级", seq_id=14, target_hwnd=321, origin_window=origin)
+        self.assertFalse(out_ks_fail.pasted)
+        self.assertFalse(out_ks_fail.clipboard)
+        self.assertFalse(out_ks_fail.used_clipboard_paste)
+        self.assertEqual(out_ks_fail.reason, "key_state_unavailable")
+        self.assertEqual([r.get("cmd") for r in seen_ks_fail], ["key_state", "paste"])
+        self.assertIs(seen_ks_fail[1].get("force_clipboard_only"), True)
 
         # 5b. End-to-end with VoiceInputDaemon: paste RPC timeout stashes WAV into failed/ and triggers paste_failed_retry HUD
         with tempfile.TemporaryDirectory() as td:

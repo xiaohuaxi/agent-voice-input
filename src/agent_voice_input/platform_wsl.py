@@ -37,6 +37,7 @@ from .platform_common import (
     idle_paste_hold_timeout_sec,
     invoke_recorder_lost_callback,
     invoke_recorder_recovered_callback,
+    invoke_same_window_verifier,
     make_once_commit_guard,
     stream_key_test_proc,
 )
@@ -49,6 +50,7 @@ SHIM_SCRIPT = Path(__file__).resolve().with_name("win_shim.ps1")
 WIN_SHIM_DIR = Path(__file__).resolve().with_name("win_shim")
 WSL_SHIM_COLD_TIMEOUT_SEC: float = 180.0
 WSL_FG_PROBE_BUDGET_SEC: float = 3.0
+WSL_STANDALONE_FG_PROBE_TIMEOUT_SEC: float = 5.0
 WSL_DELIVER_WORK_BUDGET_SEC: float = 8.0
 WSL_DELIVER_FG_RECHECK_BUDGET_SEC: float = 3.0
 _WSL_SLOW_START_NOTICE_SEC: float = 2.0
@@ -516,6 +518,61 @@ class WslPlatform(JsonlShimMixin):
         hwnd = int(r.get("hwnd") or 0)
         proc = str(r.get("process") or "")
         title = str(r.get("title") or "")
+        if hwnd <= 0 and not proc and not title:
+            return ForegroundWindow(origin_drifted=True)
+        return ForegroundWindow(hwnd, proc, title)
+
+    def probe_standalone_foreground_window(
+        self, *, timeout_sec: float = WSL_STANDALONE_FG_PROBE_TIMEOUT_SEC
+    ) -> ForegroundWindow:
+        """Bounded one-shot foreground sample for standalone CLI commands (``once`` / ``retry``).
+
+        Uses the active managed shim if already running; otherwise executes a bounded
+        ``win_shim.ps1 -Mode probe`` call so standalone ``once`` / ``retry`` retain
+        same-window auto-paste and session binding without risking 180s probes on daemon hot paths.
+        """
+        eff_to = max(0.1, float(timeout_sec))
+        if self._has_managed_shim():
+            return self.get_foreground_window(deadline=deadline_after(eff_to, clock=time.monotonic))
+        ps_exe = resolve_powershell_exe(self.env)
+        if not ps_exe:
+            return ForegroundWindow(origin_drifted=True)
+        try:
+            p = subprocess.run(
+                [
+                    ps_exe,
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Sta",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-File",
+                    to_windows_path(SHIM_SCRIPT),
+                    "-Mode",
+                    "probe",
+                ],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                env=dict(self.env),
+                timeout=eff_to,
+                check=False,
+            )
+        except Exception:
+            return ForegroundWindow(origin_drifted=True)
+        if p.returncode != 0 or not p.stdout.strip():
+            return ForegroundWindow(origin_drifted=True)
+        try:
+            d = json.loads(p.stdout.strip().splitlines()[-1])
+        except Exception:
+            return ForegroundWindow(origin_drifted=True)
+        if not isinstance(d, dict) or d.get("ok") is False or "error" in d:
+            return ForegroundWindow(origin_drifted=True)
+        hwnd = int(d.get("hwnd") or 0)
+        proc = str(d.get("process") or "")
+        title = str(d.get("title") or "")
         if hwnd <= 0 and not proc and not title:
             return ForegroundWindow(origin_drifted=True)
         return ForegroundWindow(hwnd, proc, title)
@@ -1074,11 +1131,35 @@ class WslPlatform(JsonlShimMixin):
                         deadline=None if single_zero_probe else eff_hold_dl,
                     )
                 except Exception:
-                    return PasteOutcome(False, False, "shim_paste_unconfirmed", origin_proc, used_clipboard_paste=False)
+                    ks_fb = _fallback_clipboard_via_shim(
+                        "key_state_unavailable",
+                        rpc_deadline=deadline_after(WSL_DELIVER_WORK_BUDGET_SEC, clock=time.monotonic),
+                    )
+                    if ks_fb.clipboard:
+                        return ks_fb
+                    return PasteOutcome(
+                        False,
+                        False,
+                        "key_state_unavailable" if ks_fb.reason == "shim_paste_unconfirmed" else ks_fb.reason,
+                        origin_proc,
+                        used_clipboard_paste=False,
+                    )
                 if cancelled_fn():
                     return PasteOutcome(False, False, "cancelled", "")
                 if not isinstance(ks, dict) or ks.get("ok") is False or "error" in ks:
-                    return PasteOutcome(False, False, "shim_paste_unconfirmed", origin_proc, used_clipboard_paste=False)
+                    ks_fb = _fallback_clipboard_via_shim(
+                        "key_state_unavailable",
+                        rpc_deadline=deadline_after(WSL_DELIVER_WORK_BUDGET_SEC, clock=time.monotonic),
+                    )
+                    if ks_fb.clipboard:
+                        return ks_fb
+                    return PasteOutcome(
+                        False,
+                        False,
+                        "key_state_unavailable" if ks_fb.reason == "shim_paste_unconfirmed" else ks_fb.reason,
+                        origin_proc,
+                        used_clipboard_paste=False,
+                    )
                 hold_tracker.clear_key_state_unavailable()
                 if not ks.get("hotkey_held"):
                     now_flush = time.monotonic()
@@ -1121,7 +1202,11 @@ class WslPlatform(JsonlShimMixin):
                     deadline_after(WSL_DELIVER_FG_RECHECK_BUDGET_SEC, clock=time.monotonic),
                 )
                 cur_fg = self._query_paste_foreground_window(deadline=fg_dl)
-                verified = (not cur_fg.origin_drifted) and bool(same_window_verifier(cur_fg))
+                verified = (
+                    (not cur_fg.origin_drifted)
+                    and time.monotonic() < fg_dl
+                    and invoke_same_window_verifier(same_window_verifier, cur_fg, deadline=fg_dl)
+                )
             except Exception:
                 verified = False
             if not verified:
@@ -1146,6 +1231,20 @@ class WslPlatform(JsonlShimMixin):
             req["suppress_beep"] = True
         try:
             res = self._call_dispatch_paste_rpc(req, timeout_sec=5.0, deadline=work_deadline)
+        except (_ShimWriteTimeout, BrokenPipeError) as exc:
+            if isinstance(exc, BrokenPipeError) or exc.write_status == "not_sent":
+                # Confirmed zero bytes sent for paste RPC: safe to try one bounded clipboard-only fallback.
+                ns_fb = _fallback_clipboard_via_shim("paste_not_sent", rpc_deadline=work_deadline)
+                if ns_fb.clipboard:
+                    return ns_fb
+                return PasteOutcome(
+                    False,
+                    False,
+                    "paste_not_sent" if ns_fb.reason == "shim_paste_unconfirmed" else ns_fb.reason,
+                    origin_proc,
+                    used_clipboard_paste=False,
+                )
+            return PasteOutcome(False, False, "shim_paste_unconfirmed", origin_proc, used_clipboard_paste=False)
         except Exception:
             # RPC timed out or reply lost: NEVER send a second blind clipboard-overwrite RPC;
             # return unconfirmed so daemon stashes WAV in failed/ for retry.

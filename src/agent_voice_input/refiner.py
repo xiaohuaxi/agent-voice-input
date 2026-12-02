@@ -473,6 +473,8 @@ def build_refiner_context_chunks(
     fallback_context: str = "",
     workspace_cwd: str = "",
     unbound_prior_chunk: str = "",
+    optional_deadline: float | None = None,
+    cancel_token: Any = None,
 ) -> tuple[list[str], str]:
     max_chars = max(0, int(cfg.refiner.context_max_chars))
     include_git = bool(cfg.refiner.include_git_status)
@@ -487,11 +489,24 @@ def build_refiner_context_chunks(
             ctx_kw["workspace_cwd"] = workspace_cwd
         with_prior_fn = getattr(tracker, "get_refiner_context_with_prior", None)
         if callable(with_prior_fn):
+            if (
+                (optional_deadline is not None or cancel_token is not None)
+                and getattr(with_prior_fn, "__func__", None) is SessionTracker.get_refiner_context_with_prior
+            ):
+                ctx_kw["deadline"] = optional_deadline
+                ctx_kw["cancel_token"] = cancel_token
             prior_chunk, raw_chunks, git_ctx = with_prior_fn(
                 session_key, **ctx_kw, allow_prior=allow_prior
             )
         else:
-            raw_chunks, git_ctx = tracker.get_refiner_context(session_key, **ctx_kw)
+            get_ctx_fn = tracker.get_refiner_context
+            if (
+                (optional_deadline is not None or cancel_token is not None)
+                and getattr(get_ctx_fn, "__func__", None) is SessionTracker.get_refiner_context
+            ):
+                ctx_kw["deadline"] = optional_deadline
+                ctx_kw["cancel_token"] = cancel_token
+            raw_chunks, git_ctx = get_ctx_fn(session_key, **ctx_kw)
     if (
         not prior_chunk
         and not session_key
@@ -549,6 +564,8 @@ def attach_single_hop_context(
     workspace_cwd: str = "",
     vocabulary_hints: str = "",
     unbound_prior_chunk: str = "",
+    optional_deadline: float | None = None,
+    cancel_token: Any = None,
 ) -> AsrContext:
     eff_mode = (mode or "agent").strip().lower() or "agent"
     vocab_blk = vocabulary_hints.strip()
@@ -572,6 +589,8 @@ def attach_single_hop_context(
         fallback_context=base_ctx.dialog_text,
         workspace_cwd=workspace_cwd,
         unbound_prior_chunk=unbound_prior_chunk,
+        optional_deadline=optional_deadline,
+        cancel_token=cancel_token,
     )
     if vocab_blk:
         context_blocks = [vocab_blk, *context_blocks]

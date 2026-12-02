@@ -2315,25 +2315,35 @@ def _find_claude_meta_by_local_id(
 
 
 def _scan_claude_session_metas(
-    home: Path, subdir_name: str, *, wsl: bool
+    home: Path,
+    subdir_name: str,
+    *,
+    wsl: bool,
+    deadline: float | None = None,
 ) -> tuple[list[_ClaudeMetaSummary], bool]:
     """Incremental stat-cached scan of ``local_*.json`` across Claude & Claude-3p.
 
     Returns ``(summaries, had_io_error)``. Callers performing title disambiguation must
     fail closed when ``had_io_error`` is ``True`` so unreadable candidates cannot hide conflicts.
     """
+    if deadline is not None and time.monotonic() >= deadline:
+        return [], True
     cur_uid = os.getuid() if hasattr(os, "getuid") else None
     out: list[_ClaudeMetaSummary] = []
     scanned_bases: list[str] = []
     live_paths: set[str] = set()
     acct_dirs, had_io_error = _iter_claude_account_dirs(home, subdir_name, wsl=wsl)
     for base_dir, acct_dir in acct_dirs:
+        if deadline is not None and time.monotonic() >= deadline:
+            return [], True
         b_pfx = str(base_dir) + os.sep
         if b_pfx not in scanned_bases:
             scanned_bases.append(b_pfx)
         try:
             with os.scandir(acct_dir) as file_it:
                 for f_e in file_it:
+                    if deadline is not None and time.monotonic() >= deadline:
+                        return [], True
                     fname = f_e.name
                     if not (fname.startswith("local_") and fname.endswith(".json")):
                         continue
@@ -2801,6 +2811,7 @@ def resolve_claude_desktop_session_by_title(
     home: Path | None = None,
     wsl: bool | None = None,
     env: Mapping[str, str] | None = None,
+    deadline: float | None = None,
 ) -> SessionMatch | None:
     """Resolve a Claude Desktop Code or Cowork session via exact AXWebArea route URL or Code-title fallback.
 
@@ -2811,6 +2822,8 @@ def resolve_claude_desktop_session_by_title(
     stat-cached scanning (failing closed on multi-SID ties), while bare ``" - Claude"`` titles
     fail closed to prevent cloud Chat from matching same-titled Cowork sessions.
     """
+    if deadline is not None and time.monotonic() >= deadline:
+        return None
     eff_env = os.environ if env is None else env
     eff_home = home if home is not None else Path((eff_env.get("HOME") or "").strip() or Path.home())
     eff_wsl = _effective_is_wsl(wsl, env)
@@ -2820,11 +2833,15 @@ def resolve_claude_desktop_session_by_title(
         return None
     if route_kind == "code":
         hits = _find_claude_meta_by_local_id(eff_home, "claude-code-sessions", route_local_sid, wsl=eff_wsl)
+        if deadline is not None and time.monotonic() >= deadline:
+            return None
         return _finalize_claude_code_candidates(
             [(h, True) for h in hits], home=eff_home, wsl=eff_wsl, env=eff_env
         )
     if route_kind == "cowork":
         hits = _find_claude_meta_by_local_id(eff_home, "local-agent-mode-sessions", route_local_sid, wsl=eff_wsl)
+        if deadline is not None and time.monotonic() >= deadline:
+            return None
         return _finalize_claude_cowork_candidates(
             [(h, True) for h in hits], home=eff_home, wsl=eff_wsl, env=eff_env
         )
@@ -2834,8 +2851,10 @@ def resolve_claude_desktop_session_by_title(
     mode_kind, stripped_title = _parse_claude_desktop_window_title(window_title)
     if mode_kind != "code" or not stripped_title:
         return None
-    summaries, had_io_error = _scan_claude_session_metas(eff_home, "claude-code-sessions", wsl=eff_wsl)
-    if had_io_error or not summaries:
+    summaries, had_io_error = _scan_claude_session_metas(
+        eff_home, "claude-code-sessions", wsl=eff_wsl, deadline=deadline
+    )
+    if had_io_error or not summaries or (deadline is not None and time.monotonic() >= deadline):
         return None
 
     trunc_prefix = _compute_trunc_prefix(stripped_title)
@@ -3032,7 +3051,13 @@ def discover_antigravity_ide_prior_sessions(
         if deadline is not None and time.monotonic() >= deadline:
             budget_cut = True
             break
-        turns, _, _ = _clean_jsonl_file("agy", str(tp), home=None)
+        clean_inc: list[bool] = []
+        turns, _, _ = _clean_jsonl_file(
+            "agy", str(tp), home=None, deadline=deadline, incomplete_out=clean_inc
+        )
+        if clean_inc:
+            budget_cut = True
+            break
         slim = build_slim_prior_candidate(
             cli="agy",
             session_id=cid,
@@ -3120,7 +3145,13 @@ def discover_antigravity_ide_prior_sessions(
         inspected += 1
         ev = _load_agy_ide_evidence(cid_dir, tp, st, home, wsl=eff_wsl, env=env)
         if _agy_ide_evidence_matches_exact_workspace(ev, safe_ws, home, wsl=eff_wsl):
-            turns, _, _ = _clean_jsonl_file("agy", str(tp), home=None)
+            legacy_inc: list[bool] = []
+            turns, _, _ = _clean_jsonl_file(
+                "agy", str(tp), home=None, deadline=deadline, incomplete_out=legacy_inc
+            )
+            if legacy_inc:
+                budget_cut = True
+                break
             slim = build_slim_prior_candidate(
                 cli="agy",
                 session_id=cid,

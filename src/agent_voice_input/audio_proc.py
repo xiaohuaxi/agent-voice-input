@@ -1309,10 +1309,14 @@ def archive_recording_audio(
             exe = None
 
         if exe is not None:
+            transcode_dl = time.monotonic() + max(0.05, float(timeout_sec))
             for ext, fmt_args in (
                 (".mp3", ("-f", "mp3", "-c:a", "libmp3lame", "-b:a", "64k")),
                 (".m4a", ("-f", "ipod", "-c:a", "aac", "-b:a", "64k")),
             ):
+                rem_tc = transcode_dl - time.monotonic()
+                if rem_tc <= 0.0:
+                    break
                 tmp_out = rec_dir / f".rec-out-{uniq}{ext}"
                 tmp_candidates.append(tmp_out)
                 # Pre-create 0600 target before ffmpeg writes into it so encoded bytes are never world-readable
@@ -1335,7 +1339,7 @@ def archive_recording_audio(
                         *fmt_args,
                         str(tmp_out),
                     ],
-                    timeout_sec=timeout_sec,
+                    timeout_sec=rem_tc,
                     stop_evt=stop_evt,
                     shutdown_grace_sec=shutdown_grace_sec,
                 )
@@ -1508,6 +1512,7 @@ def run_utterance_archive(
     ffmpeg_bin: str = "/usr/bin/ffmpeg",
     stop_evt: threading.Event | None = None,
     shutdown_grace_sec: float = 1.5,
+    transcode_timeout_sec: float = 15.0,
 ) -> tuple[Path | None, Path | None]:
     """Sequentially archive audio (if enabled) and then append the 14-field transcript record (if enabled)."""
     audio_path: Path | None = None
@@ -1521,6 +1526,7 @@ def run_utterance_archive(
                 max_count=audio_max_count,
                 ffmpeg_bin=ffmpeg_bin,
                 now_ts=record_ts,
+                timeout_sec=transcode_timeout_sec,
                 utterance_id=utterance_id,
                 stop_evt=stop_evt,
                 shutdown_grace_sec=shutdown_grace_sec,

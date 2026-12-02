@@ -553,5 +553,787 @@ class TestMacOSPasteDeadlineTmuxAndNoTls(unittest.TestCase):
                 self.assertEqual(seen_timeouts, [0.35])
 
 
+class TestPhase1ColdReviewRegressions(unittest.TestCase):
+    """Regression suite for Phase 1 independent cold-review P0/P1/P2 fixes."""
+
+    @staticmethod
+    def _voiced_wav(duration_sec: float = 0.6) -> bytes:
+        import math
+        import struct
+        from agent_voice_input.audio_proc import pack_pcm16_mono_wav
+
+        n = int(16000 * duration_sec)
+        pcm = struct.pack(
+            f"<{n}h",
+            *(int(12000 * math.sin(2.0 * math.pi * 440.0 * i / 16000.0)) for i in range(n)),
+        )
+        return pack_pcm16_mono_wav(pcm, sample_rate=16000)
+
+    def test_p0_1_wsl_empty_hotkey_window_never_resamples_window_b_and_cli_live_window_preserved(self) -> None:
+        from agent_voice_input.asr_providers import AsrResult, BaseAsrProvider
+        from agent_voice_input.daemon import VoiceInputDaemon
+        from agent_voice_input.daemon_pipeline import _OriginWindowProbe
+        from agent_voice_input.refiner import NoopRefiner
+
+        class _StaticAsr(BaseAsrProvider):
+            provider_name = "stub"
+            model = "stub"
+
+            def __init__(self) -> None:
+                self.model = "stub"
+
+            def transcribe(self, wav_bytes: bytes, context: object = None, **kw: object) -> AsrResult:
+                del wav_bytes, context, kw
+                return AsrResult(text="绝不误贴B", provider="stub", model="stub", latency_ms=5)
+
+        wav = self._voiced_wav()
+        win_b = ForegroundWindow(hwnd=999, process="Code.exe", title="Window B")
+
+        with tempfile.TemporaryDirectory() as td:
+            rt = Path(td) / "rt"
+            rt.mkdir()
+            plat = WslPlatform(Config(audio=AudioConfig(wsl_source="pulse", tail_drain_sec=0.0)), env={"HOME": td})
+            plat._has_managed_shim = lambda: True  # type: ignore[method-assign]
+            plat.get_foreground_window = lambda deadline=None: win_b  # type: ignore[method-assign]
+            plat.start_recording = lambda *a, **kw: None  # type: ignore[method-assign]
+            plat.stop_recording = lambda *a, **kw: (wav, "pulse")  # type: ignore[method-assign]
+            plat.beep = lambda *_a, **_kw: None  # type: ignore[method-assign]
+            plat.hud = lambda *_a, **_kw: None  # type: ignore[method-assign]
+            paste_reqs: list[dict[str, object]] = []
+
+            def _fake_rpc(payload: dict[str, object], timeout_sec: float = 5.0, *, allow_retry: bool = False):
+                del timeout_sec, allow_retry
+                paste_reqs.append(dict(payload))
+                return {
+                    "ok": True,
+                    "pasted": False,
+                    "clipboard": True,
+                    "reason": "focus_changed",
+                    "fg_process": "Code",
+                }
+
+            plat._shim_rpc = _fake_rpc  # type: ignore[method-assign]
+
+            # 1) CLI live-window path (window=None) MUST still sample live foreground window B.
+            cli_probe = _OriginWindowProbe(plat, None, seq_id=1)
+            self.assertEqual(cli_probe.resolve(1.0), win_b)
+
+            # 2) Native hotkey event with empty window fields MUST mark origin_drifted=True,
+            #    NEVER resample B, and MUST force clipboard-only on delivery.
+            daemon = VoiceInputDaemon(
+                Config(),
+                env={"HOME": td},
+                runtime_dir=rt,
+                platform=plat,
+                asr_provider=_StaticAsr(),
+                refiner=NoopRefiner(),
+            )
+            try:
+                daemon._asr_key_ready = True
+                daemon._on_platform_event(
+                    {"event": "ptt_start", "hwnd": 0, "process": "", "title": "", "_shim_instance_id": 1}
+                )
+                self.assertTrue(daemon._recording_active)
+                self.assertTrue(daemon._origin_win.origin_drifted, "empty hotkey window must stay origin_drifted")
+                self.assertEqual(daemon._origin_win.hwnd, 0)
+
+                daemon._on_platform_event(
+                    {"event": "ptt_stop", "hwnd": 999, "process": "Code.exe", "title": "Window B", "_shim_instance_id": 1}
+                )
+                dl = time.monotonic() + 5.0
+                while time.monotonic() < dl and not daemon.last_result:
+                    time.sleep(0.02)
+                self.assertTrue(daemon.last_result)
+                self.assertTrue(daemon.last_result.get("ok"))
+                self.assertEqual(len(paste_reqs), 1)
+                self.assertIs(paste_reqs[0].get("force_clipboard_only"), True)
+            finally:
+                daemon.close()
+
+    def test_p1_1_wsl_standalone_once_retry_samples_foreground_and_degrades_safely(self) -> None:
+        import json
+        import subprocess
+        from agent_voice_input import cli as cli_mod
+        from agent_voice_input import daemon_pipeline as dp_mod
+        from agent_voice_input.platform_common import PasteOutcome
+
+        wav = self._voiced_wav()
+        with tempfile.TemporaryDirectory() as td:
+            wav_path = Path(td) / "sample.wav"
+            wav_path.write_bytes(wav)
+            env_wsl = {"HOME": td, "AGENT_VOICE_INPUT_RUNTIME_DIR": str(Path(td) / "rt")}
+
+            # Case 1: Bounded standalone probe succeeds -> keeps valid origin_window (origin_drifted=False)
+            seen_origins: list[ForegroundWindow | None] = []
+            seen_timeouts: list[float] = []
+
+            def _fake_ps_ok(cmd: list[str], **kw: object) -> subprocess.CompletedProcess[str]:
+                del cmd
+                seen_timeouts.append(float(kw["timeout"]))  # type: ignore[arg-type]
+                return subprocess.CompletedProcess(
+                    ["powershell.exe"],
+                    0,
+                    json.dumps({"ok": True, "hwnd": 321, "process": "WindowsTerminal", "title": "codex · demo"}) + "\n",
+                    "",
+                )
+
+            def _capture_pipeline(raw_wav: object, **kw: object) -> dp_mod.PipelineResult:
+                del raw_wav
+                seen_origins.append(kw.get("origin_window"))  # type: ignore[arg-type]
+                return dp_mod.PipelineResult(
+                    seq_id=1,
+                    audio_source="file",
+                    ok=True,
+                    final_text="ok",
+                    paste=PasteOutcome(True, True, "ok", "WindowsTerminal", used_clipboard_paste=True),
+                )
+
+            plat_ok = WslPlatform(Config(), env=env_wsl)
+            with (
+                mock.patch.object(wsl_mod, "resolve_powershell_exe", return_value="/mnt/c/ps.exe"),
+                mock.patch.object(wsl_mod, "to_windows_path", return_value="C:\\win_shim.ps1"),
+                mock.patch.object(wsl_mod.subprocess, "run", side_effect=_fake_ps_ok),
+                mock.patch("agent_voice_input.daemon.create_platform", return_value=plat_ok),
+                mock.patch("agent_voice_input.daemon_pipeline.run_pipeline_once", side_effect=_capture_pipeline),
+            ):
+                rc_ok = cli_mod._run_wav_or_live(
+                    wav_file=wav_path,
+                    audio_source="retry",
+                    duration=0.0,
+                    dry_run=False,
+                    title=None,
+                    cfg=Config(),
+                    env=env_wsl,
+                )
+            self.assertEqual(rc_ok, 0)
+            self.assertEqual(seen_timeouts, [wsl_mod.WSL_STANDALONE_FG_PROBE_TIMEOUT_SEC])
+            self.assertEqual(len(seen_origins), 1)
+            orig_ok = seen_origins[0]
+            self.assertIsNotNone(orig_ok)
+            assert orig_ok is not None
+            self.assertFalse(orig_ok.origin_drifted)
+            self.assertEqual((orig_ok.hwnd, orig_ok.process, orig_ok.title), (321, "WindowsTerminal", "codex · demo"))
+
+            # Case 2: Standalone probe times out -> marks origin_drifted=True (safe clipboard-only)
+            seen_origins.clear()
+            plat_to = WslPlatform(Config(), env=env_wsl)
+            with (
+                mock.patch.object(wsl_mod, "resolve_powershell_exe", return_value="/mnt/c/ps.exe"),
+                mock.patch.object(wsl_mod, "to_windows_path", return_value="C:\\win_shim.ps1"),
+                mock.patch.object(
+                    wsl_mod.subprocess,
+                    "run",
+                    side_effect=subprocess.TimeoutExpired(["powershell.exe"], 5.0),
+                ),
+                mock.patch("agent_voice_input.daemon.create_platform", return_value=plat_to),
+                mock.patch("agent_voice_input.daemon_pipeline.run_pipeline_once", side_effect=_capture_pipeline),
+            ):
+                rc_to = cli_mod._run_wav_or_live(
+                    wav_file=wav_path,
+                    audio_source="file",
+                    duration=0.0,
+                    dry_run=False,
+                    title=None,
+                    cfg=Config(),
+                    env=env_wsl,
+                )
+            self.assertEqual(rc_to, 0)
+            self.assertEqual(len(seen_origins), 1)
+            self.assertIsNotNone(seen_origins[0])
+            self.assertTrue(seen_origins[0].origin_drifted)  # type: ignore[union-attr]
+
+    def test_p1_2_once_archive_transcode_budget_preserves_wav_fallback_jsonl_and_cleans_temps(self) -> None:
+        import json
+        from agent_voice_input import audio_proc as audio_mod
+        from agent_voice_input import daemon_pipeline as dp_mod
+        from agent_voice_input.asr_providers import AsrResult, BaseAsrProvider
+        from agent_voice_input.config import ArchiveConfig
+        from agent_voice_input.refiner import NoopRefiner
+
+        class _StaticAsr(BaseAsrProvider):
+            provider_name = "stub"
+            model = "stub"
+
+            def __init__(self) -> None:
+                self.model = "stub"
+
+            def transcribe(self, wav_bytes: bytes, context: object = None, **kw: object) -> AsrResult:
+                del wav_bytes, context, kw
+                return AsrResult(text="归档回退不截断", provider="stub", model="stub", latency_ms=5)
+
+        wav = self._voiced_wav()
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td) / "home"
+            rt = Path(td) / "rt"
+            home.mkdir()
+            rt.mkdir()
+            slow_ff = Path(td) / "slow_ffmpeg.sh"
+            slow_ff.write_text(f"#!{sys.executable}\nimport time\ntime.sleep(5.0)\n", encoding="utf-8")
+            slow_ff.chmod(0o700)
+
+            env_arch = {"HOME": str(home), "AGENT_VOICE_INPUT_HOME": str(home / ".agent-voice-input")}
+            cfg = Config(archive=ArchiveConfig(save_audio=True, save_transcripts=True))
+            t0 = time.monotonic()
+            with (
+                mock.patch.object(dp_mod, "ONCE_ARCHIVE_TRANSCODE_BUDGET_SEC", 0.15),
+                mock.patch.object(dp_mod, "ONCE_ARCHIVE_WAIT_SAFETY_SEC", 4.0),
+                mock.patch.object(audio_mod, "resolve_ffmpeg_bin", return_value=str(slow_ff)),
+            ):
+                res = dp_mod.run_pipeline_once(
+                    wav,
+                    cfg=cfg,
+                    asr_provider=_StaticAsr(),
+                    refiner=NoopRefiner(),
+                    dry_run=True,
+                    runtime_dir=rt,
+                    env=env_arch,
+                )
+            dt = time.monotonic() - t0
+            self.assertTrue(res.ok)
+            self.assertLess(dt, 2.5, f"once archive should abort slow transcode and finish cleanly ({dt:.3f}s)")
+
+            audio_dir = home / ".agent-voice-input" / "audio"
+            tx_dir = home / ".agent-voice-input" / "transcripts"
+            wav_files = sorted(p.name for p in audio_dir.glob("*.wav"))
+            rec_temps = sorted(p.name for p in audio_dir.glob(".rec-*"))
+            jsonl_files = sorted(tx_dir.glob("*.jsonl"))
+            self.assertEqual(len(wav_files), 1, f"expected 1 WAV fallback, got {wav_files}")
+            self.assertEqual(rec_temps, [], f"temp files leaked: {rec_temps}")
+            self.assertEqual(len(jsonl_files), 1, "transcript JSONL must be appended after WAV fallback")
+            rec = json.loads(jsonl_files[0].read_text(encoding="utf-8").strip().splitlines()[-1])
+            self.assertEqual(rec["audio_file"], wav_files[0])
+            self.assertEqual(rec["final"], "归档回退不截断")
+
+    def test_p1_4_single_hop_reuses_stage1_deadline_and_agy_deep_read_honors_deadline(self) -> None:
+        import json
+        from agent_voice_input import daemon_pipeline as dp_mod
+        from agent_voice_input import session_ctx as sctx_mod
+        from agent_voice_input import workspace_ctx as wctx_mod
+        from agent_voice_input.config import RefinerConfig
+
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td) / "home"
+            repo = Path(td) / "slow_repo"
+            home.mkdir()
+            repo.mkdir()
+            sess_dir = home / ".claude" / "projects" / "testproj"
+            sess_dir.mkdir(parents=True)
+            jpath = sess_dir / "sid123.jsonl"
+            jpath.write_text(
+                json.dumps({"type": "user", "message": {"role": "user", "content": "check single hop"}}) + "\n",
+                encoding="utf-8",
+            )
+            tracker = sctx_mod.SessionTracker(home_dir=home, env={"HOME": str(home)})
+            match = sctx_mod.SessionMatch(
+                cli="claude",
+                session_id="sid123",
+                jsonl_path=str(jpath),
+                cwd=str(repo),
+                matched_by="title",
+            )
+            tracker.resolve_session = lambda *a, **kw: match  # type: ignore[method-assign]
+
+            git_calls: list[float | None] = []
+            repo_calls: list[float | None] = []
+
+            def _slow_git(cwd: str, *, env=None, deadline=None, cancel_token=None, timed_out_out=None):
+                del cwd, env, cancel_token
+                git_calls.append(deadline)
+                time.sleep(0.12)
+                if timed_out_out is not None:
+                    timed_out_out.append(True)
+                return "", []
+
+            def _spy_repo(cwd: str, *, env=None, deadline=None, cancel_token=None, timed_out_out=None):
+                del cwd, env, cancel_token, timed_out_out
+                repo_calls.append(deadline)
+                return ["a.py"], []
+
+            st = dp_mod._Stage1State(t_total0=time.monotonic(), queue_wait_ms=0, win=ForegroundWindow())
+            cfg = Config(refiner=RefinerConfig(include_git_status=True))
+            try:
+                with (
+                    mock.patch.object(sctx_mod, "read_git_status_summary", side_effect=_slow_git),
+                    mock.patch.object(sctx_mod, "read_repo_structure", side_effect=_spy_repo),
+                ):
+                    dp_mod._resolve_stage1_context(
+                        st,
+                        cfg=cfg,
+                        env={"HOME": str(home)},
+                        tracker=tracker,
+                        platform=None,
+                        origin_window=ForegroundWindow(1, "Terminal", "claude"),
+                        window_title_override="claude",
+                        audio_source="file",
+                        explicit_mode="agent",
+                        cancel_check=None,
+                        optional_soft_cap_sec=0.06,
+                        attach_single_hop=True,
+                    )
+            finally:
+                tracker.close()
+
+            self.assertEqual(len(git_calls), 1, "single-hop attach must NOT rescan slow git repo after Stage 1 cap")
+            self.assertEqual(len(repo_calls), 0, "repo scan must be skipped once shared Stage 1 optional deadline expired")
+
+            # AGY deep JSONL read forwards deadline & incomplete_out and flags scan_incomplete
+            agy_brain = home / ".gemini" / "antigravity" / "brain" / "11111111-1111-1111-1111-111111111111"
+            agy_logs = agy_brain / ".system_generated" / "logs"
+            agy_logs.mkdir(parents=True)
+            tp = agy_logs / "transcript.jsonl"
+            tp.write_text(json.dumps({"role": "user", "content": "hello"}) + "\n", encoding="utf-8")
+            status_out: list[str] = []
+            seen_clean_kw: list[dict[str, object]] = []
+
+            def _spy_clean(cli: str, path: str, *, home=None, wsl=False, deadline=None, incomplete_out=None):
+                del cli, path, home, wsl
+                seen_clean_kw.append({"deadline": deadline, "has_inc": incomplete_out is not None})
+                if incomplete_out is not None:
+                    incomplete_out.append(True)
+                return [], "", 0
+
+            with (
+                mock.patch.object(
+                    wctx_mod,
+                    "_scan_agy_ide_db_for_prior",
+                    return_value=([(time.time(), "11111111-1111-1111-1111-111111111111", tp)], set(), True),
+                ),
+                mock.patch.object(wctx_mod, "_clean_jsonl_file", side_effect=_spy_clean),
+            ):
+                cands = wctx_mod.discover_antigravity_ide_prior_sessions(
+                    str(repo),
+                    home=home,
+                    wsl=False,
+                    env={"HOME": str(home)},
+                    deadline=deadline_after(5.0),
+                    status_out=status_out,
+                )
+            self.assertEqual(cands, [])
+            self.assertEqual(status_out, ["scan_incomplete"])
+            self.assertEqual(len(seen_clean_kw), 1)
+            self.assertIsNotNone(seen_clean_kw[0]["deadline"])
+            self.assertTrue(seen_clean_kw[0]["has_inc"])
+
+    def test_p1_5_desktop_verifier_receives_deadline_and_slow_recheck_downgrades_to_clipboard(self) -> None:
+        from agent_voice_input import daemon_pipeline as dp_mod
+        from agent_voice_input import session_ctx as sctx_mod
+
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            tracker = sctx_mod.SessionTracker(home_dir=home, env={"HOME": td})
+            try:
+                # 1) _make_desktop_same_window_verifier forwards deadline and rejects post-return timeout
+                orig_claude = ForegroundWindow(
+                    hwnd=55,
+                    process="Claude",
+                    title="Task A - Claude Code",
+                    bundle_id="com.anthropic.claudefordesktop",
+                )
+                st_c = dp_mod._Stage1State(
+                    t_total0=time.monotonic(),
+                    queue_wait_ms=0,
+                    win=orig_claude,
+                    claude_promoted_sid="sid-claude-1",
+                )
+                verifier_c = dp_mod._make_desktop_same_window_verifier(st_c, tracker=tracker, env={"HOME": td})
+                self.assertIsNotNone(verifier_c)
+                assert verifier_c is not None
+                seen_dl: list[float | None] = []
+                fake_t = [100.0]
+
+                def _slow_claude_resolve(*a: object, deadline: float | None = None, **kw: object):
+                    del a, kw
+                    seen_dl.append(deadline)
+                    fake_t[0] = 105.0  # exceeds deadline=102.0
+                    return sctx_mod.SessionMatch(
+                        cli="claude", session_id="sid-claude-1", jsonl_path="/tmp/a.jsonl", cwd=td, matched_by="title"
+                    )
+
+                with (
+                    mock.patch.object(dp_mod.time, "monotonic", side_effect=lambda: fake_t[0]),
+                    mock.patch.object(dp_mod, "resolve_claude_desktop_session_by_title", side_effect=_slow_claude_resolve),
+                ):
+                    self.assertFalse(verifier_c(orig_claude, deadline=102.0))
+                self.assertEqual(seen_dl, [102.0])
+
+                # 2) macOS deliver_text downgrades to clipboard-only when verifier overruns fg_recheck_deadline
+                plat_mac = MacOSPlatform(
+                    Config(), env={"HOME": td, "AGENT_VOICE_INPUT_SWIFTC": "none"}, cache_dir=Path(td) / "mc"
+                )
+                plat_mac._has_managed_shim = lambda: True  # type: ignore[method-assign]
+                plat_mac._shim_caps = frozenset({"paste_clip"})
+                plat_mac._flush_shim_events = lambda timeout_sec=0.05: True  # type: ignore[method-assign]
+                plat_mac._query_paste_foreground_window = lambda deadline=None: orig_claude  # type: ignore[method-assign]
+                plat_mac.beep = lambda *_a, **_kw: None  # type: ignore[method-assign]
+                mac_rpcs: list[dict[str, object]] = []
+                mac_clock = [200.0]
+
+                def _mac_rpc(payload: dict[str, object], timeout_sec: float = 5.0, *, allow_retry: bool = False):
+                    del timeout_sec, allow_retry
+                    mac_rpcs.append(dict(payload))
+                    if payload.get("cmd") == "key_state":
+                        return {"ok": True, "hotkey_held": False}
+                    return {"ok": True, "posted": False, "clipboard": True, "reason": "clipboard_only", "fg_process": "Claude"}
+
+                plat_mac._shim_rpc = _mac_rpc  # type: ignore[method-assign]
+                ver_calls = [0]
+
+                def _slow_verifier(cur_fg: ForegroundWindow, *, deadline: float | None = None) -> bool:
+                    del cur_fg, deadline
+                    ver_calls[0] += 1
+                    if ver_calls[0] == 2:
+                        mac_clock[0] += 10.0  # exceed post-hold fg_recheck_deadline
+                    return True
+
+                setattr(_slow_verifier, "_accepts_deadline", True)
+                with (
+                    mock.patch.object(mac_mod.time, "monotonic", side_effect=lambda: mac_clock[0]),
+                    mock.patch("agent_voice_input.platform_common.time.monotonic", side_effect=lambda: mac_clock[0]),
+                ):
+                    out_mac = plat_mac.deliver_text(
+                        "慢复核禁粘贴", seq_id=1, origin_window=orig_claude, same_window_verifier=_slow_verifier
+                    )
+                self.assertFalse(out_mac.pasted)
+                self.assertTrue(out_mac.clipboard)
+                self.assertEqual(out_mac.reason, "focus_changed")
+                paste_cmds = [r for r in mac_rpcs if r.get("cmd") == "paste_cmd_v"]
+                self.assertEqual(len(paste_cmds), 1)
+                self.assertIs(paste_cmds[0].get("force_clipboard_only"), True)
+
+                # 3) WSL deliver_text downgrades to clipboard-only when verifier overruns fg_dl
+                plat_wsl = WslPlatform(Config(), env={"HOME": td})
+                plat_wsl._has_managed_shim = lambda: True  # type: ignore[method-assign]
+                orig_wsl = ForegroundWindow(hwnd=88, process="Code", title="Codex")
+                plat_wsl._query_paste_foreground_window = lambda deadline=None: orig_wsl  # type: ignore[method-assign]
+                wsl_rpcs: list[dict[str, object]] = []
+                wsl_clock = [300.0]
+
+                def _wsl_rpc(payload: dict[str, object], timeout_sec: float = 5.0, *, allow_retry: bool = False):
+                    del timeout_sec, allow_retry
+                    wsl_rpcs.append(dict(payload))
+                    return {"ok": True, "pasted": False, "clipboard": True, "reason": "focus_changed", "fg_process": "Code"}
+
+                plat_wsl._shim_rpc = _wsl_rpc  # type: ignore[method-assign]
+
+                def _slow_wsl_ver(cur_fg: ForegroundWindow, *, deadline: float | None = None) -> bool:
+                    del cur_fg, deadline
+                    wsl_clock[0] += 10.0
+                    return True
+
+                setattr(_slow_wsl_ver, "_accepts_deadline", True)
+                with (
+                    mock.patch.object(wsl_mod.time, "monotonic", side_effect=lambda: wsl_clock[0]),
+                    mock.patch("agent_voice_input.platform_common.time.monotonic", side_effect=lambda: wsl_clock[0]),
+                ):
+                    out_wsl = plat_wsl.deliver_text(
+                        "WSL慢复核禁粘贴", seq_id=2, origin_window=orig_wsl, same_window_verifier=_slow_wsl_ver
+                    )
+                self.assertFalse(out_wsl.pasted)
+                self.assertTrue(out_wsl.clipboard)
+                self.assertEqual(len(wsl_rpcs), 1)
+                self.assertIs(wsl_rpcs[0].get("force_clipboard_only"), True)
+            finally:
+                tracker.close()
+
+    def test_p1_6_daemon_cold_start_proc_ready_wait_aborts_on_stop_and_releases_lock(self) -> None:
+        from agent_voice_input.asr_providers import AsrResult, BaseAsrProvider
+        from agent_voice_input.control_ipc import acquire_daemon_lock, release_daemon_lock
+        from agent_voice_input.daemon import VoiceInputDaemon
+        from agent_voice_input.refiner import NoopRefiner
+
+        class _StaticAsr(BaseAsrProvider):
+            provider_name = "stub"
+            model = "stub"
+
+            def __init__(self) -> None:
+                self.model = "stub"
+
+            def transcribe(self, wav_bytes: bytes, context: object = None, **kw: object) -> AsrResult:
+                del wav_bytes, context, kw
+                return AsrResult(text="x", provider="stub", model="stub", latency_ms=1)
+
+        never_ready_script = "import time\ntime.sleep(30.0)\n"
+
+        class _ColdShimPlatform(_TestShimBridge):
+            _shim_ready_timeout = 30.0
+
+            def hud(self, *a: object, **kw: object) -> None:
+                pass
+
+            def beep(self, *a: object, **kw: object) -> None:
+                pass
+
+            def cancel_recording(self) -> None:
+                pass
+
+            def is_healthy(self) -> bool:
+                return False
+
+            def status_info(self) -> dict[str, object]:
+                return {"platform": "test"}
+
+        with tempfile.TemporaryDirectory(prefix="avi-p16-") as td:
+            rt = Path(td)
+            plat = _ColdShimPlatform(lambda: [sys.executable, "-u", "-c", never_ready_script], graceful=True)
+            daemon = VoiceInputDaemon(
+                Config(),
+                env={"HOME": td},
+                runtime_dir=rt,
+                platform=plat,
+                asr_provider=_StaticAsr(),
+                refiner=NoopRefiner(),
+            )
+            timer = threading.Timer(0.10, daemon._stop_evt.set)
+            timer.daemon = True
+            timer.start()
+            t0 = time.monotonic()
+            try:
+                daemon.serve_forever()
+            finally:
+                timer.cancel()
+            dt = time.monotonic() - t0
+            self.assertLess(dt, 2.5, f"cold-start proc_ready wait must abort promptly on stop_evt ({dt:.3f}s)")
+            self.assertFalse((rt / "control.sock").exists(), "must skip srv.bind when stopped during cold start")
+            # Lock must have been cleanly released in finally.
+            lk = acquire_daemon_lock(rt, rt / "daemon.lock", rt / "daemon.pid")
+            release_daemon_lock(lk)
+
+    def test_p2_0_find_cached_mac_shim_bin_checks_lstat_uid_symlink_and_permissions(self) -> None:
+        import os
+
+        with tempfile.TemporaryDirectory() as td:
+            cache_dir = Path(td) / "cache"
+            cache_dir.mkdir(mode=0o700)
+            os.chmod(cache_dir, 0o700)
+            src_file = Path(td) / "fake.swift"
+            src_file.write_text("// swift\n", encoding="utf-8")
+
+            expected_bin, _, _ = mac_mod._compute_mac_shim_bin_path(
+                cache_dir=cache_dir, swift_source=src_file, create_dir=False
+            )
+            assert expected_bin is not None
+            expected_bin.write_bytes(b"#!/bin/sh\n")
+            os.chmod(expected_bin, 0o700)
+
+            # 1) Clean 0700 dir + 0700 binary owned by current UID (even under macOS /var symlink) -> accepted
+            self.assertEqual(
+                mac_mod._find_cached_mac_shim_bin(cache_dir=cache_dir, swift_source=src_file),
+                expected_bin,
+            )
+
+            # 2) Group-writable binary -> rejected
+            os.chmod(expected_bin, 0o770)
+            self.assertIsNone(mac_mod._find_cached_mac_shim_bin(cache_dir=cache_dir, swift_source=src_file))
+            os.chmod(expected_bin, 0o700)
+
+            # 3) Group-writable cache dir -> rejected
+            os.chmod(cache_dir, 0o770)
+            self.assertIsNone(mac_mod._find_cached_mac_shim_bin(cache_dir=cache_dir, swift_source=src_file))
+            os.chmod(cache_dir, 0o700)
+
+            # 4) Symlink binary -> rejected
+            real_bin = Path(td) / "real_bin"
+            real_bin.write_bytes(b"#!/bin/sh\n")
+            os.chmod(real_bin, 0o700)
+            expected_bin.unlink()
+            expected_bin.symlink_to(real_bin)
+            self.assertIsNone(mac_mod._find_cached_mac_shim_bin(cache_dir=cache_dir, swift_source=src_file))
+            expected_bin.unlink()
+            expected_bin.write_bytes(b"#!/bin/sh\n")
+            os.chmod(expected_bin, 0o700)
+
+            # 5) Symlink cache dir -> rejected
+            link_dir = Path(td) / "cache_link"
+            link_dir.symlink_to(cache_dir)
+            self.assertIsNone(mac_mod._find_cached_mac_shim_bin(cache_dir=link_dir, swift_source=src_file))
+
+            # 6) Cross-UID owner -> rejected
+            real_lstat = os.lstat
+
+            def _other_uid_lstat(p: object) -> os.stat_result:
+                st = real_lstat(p)
+                vals = list(st)
+                vals[4] = os.getuid() + 12345  # st_uid
+                return os.stat_result(vals)
+
+            with mock.patch.object(mac_mod.os, "lstat", side_effect=_other_uid_lstat):
+                self.assertIsNone(mac_mod._find_cached_mac_shim_bin(cache_dir=cache_dir, swift_source=src_file))
+
+    def test_p2_1_shim_popen_runs_outside_lock_without_blocking_deadline_or_close(self) -> None:
+        import subprocess
+        from agent_voice_input import platform_common as pcommon_mod
+
+        entered_popen = threading.Event()
+        release_popen = threading.Event()
+        spawned_procs: list[subprocess.Popen[str]] = []
+        real_popen = subprocess.Popen
+        ok_script = (
+            "import json, sys\n"
+            "sys.stdout.write(json.dumps({'event': 'ready'}) + '\\n'); sys.stdout.flush()\n"
+            "for raw in sys.stdin:\n"
+            "    if raw.strip(): break\n"
+        )
+
+        def _slow_popen(*a: object, **kw: object) -> subprocess.Popen[str]:
+            entered_popen.set()
+            release_popen.wait(timeout=5.0)
+            p = real_popen(*a, **kw)
+            spawned_procs.append(p)
+            return p
+
+        bridge = _TestShimBridge(lambda: [sys.executable, "-u", "-c", ok_script], graceful=True)
+        bg_th = threading.Thread(target=bridge._ensure_shim, daemon=True)
+        with mock.patch.object(pcommon_mod.subprocess, "Popen", side_effect=_slow_popen):
+            bg_th.start()
+            self.assertTrue(entered_popen.wait(timeout=2.0), "background _ensure_shim must enter Popen")
+
+            # Short-deadline RPC must NOT block waiting for _shim_lock while Popen is stuck.
+            t0 = time.monotonic()
+            res = bridge._shim_rpc({"cmd": "ping"}, timeout_sec=0.10)
+            self.assertIsNone(res)
+            self.assertLess(time.monotonic() - t0, 0.45)
+
+            # close() must NOT block waiting for _shim_lock while Popen is stuck.
+            t1 = time.monotonic()
+            bridge.close()
+            self.assertLess(time.monotonic() - t1, 0.45)
+
+            release_popen.set()
+            bg_th.join(timeout=3.0)
+
+        self.assertEqual(len(spawned_procs), 1)
+        self.assertIsNotNone(spawned_procs[0].poll(), "process returned after close() must be reaped")
+        self.assertIsNone(bridge._shim)
+
+    def test_p2_2_presend_not_sent_and_wsl_key_state_allow_clipboard_fallback_while_partial_stays_unconfirmed(self) -> None:
+        from agent_voice_input.platform_common import _ShimWriteTimeout
+
+        # 0) Graceful JsonlShimMixin._shim_rpc with raise_not_sent=True surfaces pre-send not_sent vs None
+        graceful_bridge = _TestShimBridge(lambda: None, graceful=True)
+        try:
+            self.assertIsNone(graceful_bridge._shim_rpc({"cmd": "ping"}, timeout_sec=0.1))
+            with self.assertRaises(_ShimWriteTimeout) as cm_ns:
+                graceful_bridge._shim_rpc({"cmd": "paste_cmd_v"}, timeout_sec=0.1, raise_not_sent=True)
+            self.assertEqual(cm_ns.exception.write_status, "not_sent")
+        finally:
+            graceful_bridge.close()
+
+        # 1) macOS paste_clip: not_sent tries one bounded clipboard fallback -> reason="paste_not_sent";
+        #    partial write timeout stays conservative -> reason="shim_paste_unconfirmed", zero fallback.
+        with tempfile.TemporaryDirectory() as td:
+            plat_mac = MacOSPlatform(
+                Config(), env={"HOME": td, "AGENT_VOICE_INPUT_SWIFTC": "none"}, cache_dir=Path(td) / "mc"
+            )
+            origin = ForegroundWindow(hwnd=42, process="Notes", title="Memo", bundle_id="com.apple.Notes", pid=700)
+            plat_mac._has_managed_shim = lambda: True  # type: ignore[method-assign]
+            plat_mac._shim_caps = frozenset({"paste_clip"})
+            plat_mac._flush_shim_events = lambda timeout_sec=0.05: True  # type: ignore[method-assign]
+            plat_mac._query_paste_foreground_window = lambda deadline=None: origin  # type: ignore[method-assign]
+            beeps: list[str] = []
+            plat_mac.beep = lambda k: beeps.append(k)  # type: ignore[method-assign]
+
+            mac_calls: list[dict[str, object]] = []
+
+            def _mac_not_sent_then_clip_ok(payload: dict[str, object], timeout_sec: float = 5.0, *, allow_retry: bool = False):
+                del timeout_sec, allow_retry
+                mac_calls.append(dict(payload))
+                if payload.get("cmd") == "key_state":
+                    return {"ok": True, "hotkey_held": False}
+                if not payload.get("force_clipboard_only"):
+                    raise _ShimWriteTimeout("shim_stdin_write_timeout", write_status="not_sent")
+                return {"ok": True, "posted": False, "clipboard": True, "reason": "clipboard_only", "fg_process": "Notes"}
+
+            plat_mac._shim_rpc = _mac_not_sent_then_clip_ok  # type: ignore[method-assign]
+            out_ns = plat_mac.deliver_text("写前未发兜底复制", seq_id=1, origin_window=origin)
+            self.assertFalse(out_ns.pasted)
+            self.assertTrue(out_ns.clipboard)
+            self.assertEqual(out_ns.reason, "paste_not_sent")
+            self.assertEqual(beeps, ["focus"])
+            self.assertEqual(sum(1 for r in mac_calls if r.get("force_clipboard_only")), 1)
+
+            # partial write timeout -> strictly shim_paste_unconfirmed, zero fallback!
+            mac_calls.clear()
+            beeps.clear()
+
+            def _mac_partial(payload: dict[str, object], timeout_sec: float = 5.0, *, allow_retry: bool = False):
+                del timeout_sec, allow_retry
+                mac_calls.append(dict(payload))
+                if payload.get("cmd") == "key_state":
+                    return {"ok": True, "hotkey_held": False}
+                raise _ShimWriteTimeout("shim_stdin_partial_write_timeout", write_status="partial")
+
+            plat_mac._shim_rpc = _mac_partial  # type: ignore[method-assign]
+            out_part = plat_mac.deliver_text("半写保守", seq_id=2, origin_window=origin)
+            self.assertFalse(out_part.pasted)
+            self.assertFalse(out_part.clipboard)
+            self.assertEqual(out_part.reason, "shim_paste_unconfirmed")
+            self.assertEqual(sum(1 for r in mac_calls if r.get("force_clipboard_only")), 0)
+
+        # 2) WSL: key_state error & paste not_sent allow bounded clipboard fallback; paste partial stays unconfirmed.
+        plat_wsl = WslPlatform(Config(), env={})
+
+        class _AliveShim:
+            def poll(self) -> None:
+                return None
+
+        plat_wsl._shim = _AliveShim()  # type: ignore[assignment]
+        plat_wsl._flush_shim_events = lambda timeout_sec=0.05: True  # type: ignore[method-assign]
+        orig_wsl = ForegroundWindow(hwnd=101, process="WindowsTerminal", title="codex")
+
+        # 2a) key_state timeout -> clipboard-only fallback succeeds
+        wsl_ks_calls: list[dict[str, object]] = []
+
+        def _wsl_ks_fail_clip_ok(payload: dict[str, object], timeout_sec: float = 5.0, *, allow_retry: bool = False):
+            del timeout_sec, allow_retry
+            wsl_ks_calls.append(dict(payload))
+            if payload.get("cmd") == "key_state":
+                raise queue.Empty()
+            return {"ok": True, "pasted": False, "clipboard": True, "reason": "clipboard_only", "fg_process": "WindowsTerminal"}
+
+        plat_wsl._shim_rpc = _wsl_ks_fail_clip_ok  # type: ignore[method-assign]
+        out_ks = plat_wsl.deliver_text("WSL键态超时兜底", seq_id=3, origin_window=orig_wsl)
+        self.assertFalse(out_ks.pasted)
+        self.assertTrue(out_ks.clipboard)
+        self.assertEqual(out_ks.reason, "key_state_unavailable")
+        self.assertEqual(len(wsl_ks_calls), 2)
+        self.assertIs(wsl_ks_calls[1].get("force_clipboard_only"), True)
+
+        # 2b) paste not_sent -> clipboard-only fallback succeeds
+        wsl_ns_calls: list[dict[str, object]] = []
+
+        def _wsl_not_sent_clip_ok(payload: dict[str, object], timeout_sec: float = 5.0, *, allow_retry: bool = False):
+            del timeout_sec, allow_retry
+            wsl_ns_calls.append(dict(payload))
+            if payload.get("cmd") == "key_state":
+                return {"ok": True, "hotkey_held": False}
+            if not payload.get("force_clipboard_only"):
+                raise _ShimWriteTimeout("shim_stdin_write_timeout", write_status="not_sent")
+            return {"ok": True, "pasted": False, "clipboard": True, "reason": "clipboard_only", "fg_process": "WindowsTerminal"}
+
+        plat_wsl._shim_rpc = _wsl_not_sent_clip_ok  # type: ignore[method-assign]
+        out_wsl_ns = plat_wsl.deliver_text("WSL未发兜底", seq_id=4, origin_window=orig_wsl)
+        self.assertFalse(out_wsl_ns.pasted)
+        self.assertTrue(out_wsl_ns.clipboard)
+        self.assertEqual(out_wsl_ns.reason, "paste_not_sent")
+        self.assertEqual(sum(1 for r in wsl_ns_calls if r.get("force_clipboard_only")), 1)
+
+        # 2c) paste partial -> conservative shim_paste_unconfirmed, zero fallback
+        wsl_part_calls: list[dict[str, object]] = []
+
+        def _wsl_partial(payload: dict[str, object], timeout_sec: float = 5.0, *, allow_retry: bool = False):
+            del timeout_sec, allow_retry
+            wsl_part_calls.append(dict(payload))
+            if payload.get("cmd") == "key_state":
+                return {"ok": True, "hotkey_held": False}
+            raise _ShimWriteTimeout("shim_stdin_partial_write_timeout", write_status="partial")
+
+        plat_wsl._shim_rpc = _wsl_partial  # type: ignore[method-assign]
+        out_wsl_part = plat_wsl.deliver_text("WSL半写保守", seq_id=5, origin_window=orig_wsl)
+        self.assertFalse(out_wsl_part.pasted)
+        self.assertFalse(out_wsl_part.clipboard)
+        self.assertEqual(out_wsl_part.reason, "shim_paste_unconfirmed")
+        self.assertEqual(sum(1 for r in wsl_part_calls if r.get("force_clipboard_only")), 0)
+
+
 if __name__ == "__main__":
     unittest.main()

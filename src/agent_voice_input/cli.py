@@ -4637,7 +4637,11 @@ def _run_wav_or_live(
         else create_platform(cfg, env=env)
     )
     try:
-        win = ForegroundWindow(0, "", title or "") if plat is None else plat.get_foreground_window()
+        if plat is None:
+            win = ForegroundWindow(0, "", title or "")
+        else:
+            standalone_probe = getattr(plat, "probe_standalone_foreground_window", None)
+            win = standalone_probe() if callable(standalone_probe) else plat.get_foreground_window()
         if wav_file is not None:
             raw_wav: bytes | str | Path = wav_file
             src = audio_source

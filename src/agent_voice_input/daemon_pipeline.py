@@ -909,7 +909,9 @@ def _make_desktop_same_window_verifier(
     orig_title = (orig_win.title or "").strip()
     orig_bundle = (orig_win.bundle_id or "").strip().lower()
 
-    def _verify(cur_win: ForegroundWindow) -> bool:
+    def _verify(cur_win: ForegroundWindow, *, deadline: float | None = None) -> bool:
+        if deadline is not None and time.monotonic() >= deadline:
+            return False
         if cur_win is None or (
             not cur_win.hwnd
             and not (cur_win.process or "").strip()
@@ -948,23 +950,51 @@ def _make_desktop_same_window_verifier(
                 if f"{cur_rk}:{cur_rsid.lower()}" != claude_route_id:
                     return False
             try:
-                re_match = resolve_claude_desktop_session_by_title(
-                    cur_title, page_url=cur_page_url, home=tracker.home, env=env
-                )
+                if deadline is not None:
+                    re_match = resolve_claude_desktop_session_by_title(
+                        cur_title,
+                        page_url=cur_page_url,
+                        home=tracker.home,
+                        env=env,
+                        deadline=deadline,
+                    )
+                else:
+                    re_match = resolve_claude_desktop_session_by_title(
+                        cur_title, page_url=cur_page_url, home=tracker.home, env=env
+                    )
             except Exception:
+                return False
+            if deadline is not None and time.monotonic() >= deadline:
                 return False
             return bool(re_match is not None and re_match.session_id == bound_sid)
         if cur_title == orig_title:
             return True
         try:
             if kind == "codex":
-                re_match = resolve_codex_desktop_session_by_title(cur_title, home=tracker.home, env=env)
+                if deadline is not None:
+                    re_match = resolve_codex_desktop_session_by_title(
+                        cur_title, home=tracker.home, env=env, deadline=deadline
+                    )
+                else:
+                    re_match = resolve_codex_desktop_session_by_title(
+                        cur_title, home=tracker.home, env=env
+                    )
             else:
-                re_match = resolve_antigravity_ide_session_by_title(cur_title, home=tracker.home, env=env)
+                if deadline is not None:
+                    re_match = resolve_antigravity_ide_session_by_title(
+                        cur_title, home=tracker.home, env=env, deadline=deadline
+                    )
+                else:
+                    re_match = resolve_antigravity_ide_session_by_title(
+                        cur_title, home=tracker.home, env=env
+                    )
         except Exception:
+            return False
+        if deadline is not None and time.monotonic() >= deadline:
             return False
         return bool(re_match is not None and re_match.session_id == bound_sid)
 
+    setattr(_verify, "_accepts_deadline", True)
     return _verify
 
 
@@ -1185,6 +1215,8 @@ def _maybe_spawn_utterance_archive(
     archive_sink: Callable[[threading.Thread], None] | None,
     creds: ProviderCredentials | None = None,
     stop_evt: threading.Event | None = None,
+    transcode_timeout_sec: float | None = None,
+    shutdown_grace_sec: float | None = None,
 ) -> threading.Thread | None:
     """Spawn one ordered background archive task (audio first -> transcript JSONL) after delivery."""
     if not (cfg.archive.save_audio or cfg.archive.save_transcripts):
@@ -1241,29 +1273,34 @@ def _maybe_spawn_utterance_archive(
             except Exception:
                 transcripts_dir = None
 
-        th = spawn_utterance_archive(
-            utterance_id=uid,
-            record_ts=rec_ts,
-            ts_iso=ts_iso,
-            mode=rec["mode"],
-            agent=rec["agent"],
-            agent_session_id=rec["agent_session_id"],
-            duration_sec=rec["duration_sec"],
-            asr_provider=rec["asr_provider"],
-            asr_model=rec["asr_model"],
-            refiner_provider=rec["refiner_provider"],
-            refiner_model=rec["refiner_model"],
-            refiner_fallback=rec["refiner_fallback"],
-            draft=rec["draft"],
-            final=rec["final"],
-            raw_wav_bytes=arch_bytes,
-            save_audio=bool(cfg.archive.save_audio and audio_dir is not None and arch_bytes),
-            save_transcripts=bool(cfg.archive.save_transcripts and transcripts_dir is not None),
-            audio_max_count=cfg.archive.audio_max_count,
-            audio_dir=audio_dir,
-            transcripts_dir=transcripts_dir,
-            stop_evt=stop_evt,
-        )
+        spawn_kw: dict[str, Any] = {
+            "utterance_id": uid,
+            "record_ts": rec_ts,
+            "ts_iso": ts_iso,
+            "mode": rec["mode"],
+            "agent": rec["agent"],
+            "agent_session_id": rec["agent_session_id"],
+            "duration_sec": rec["duration_sec"],
+            "asr_provider": rec["asr_provider"],
+            "asr_model": rec["asr_model"],
+            "refiner_provider": rec["refiner_provider"],
+            "refiner_model": rec["refiner_model"],
+            "refiner_fallback": rec["refiner_fallback"],
+            "draft": rec["draft"],
+            "final": rec["final"],
+            "raw_wav_bytes": arch_bytes,
+            "save_audio": bool(cfg.archive.save_audio and audio_dir is not None and arch_bytes),
+            "save_transcripts": bool(cfg.archive.save_transcripts and transcripts_dir is not None),
+            "audio_max_count": cfg.archive.audio_max_count,
+            "audio_dir": audio_dir,
+            "transcripts_dir": transcripts_dir,
+            "stop_evt": stop_evt,
+        }
+        if transcode_timeout_sec is not None:
+            spawn_kw["transcode_timeout_sec"] = transcode_timeout_sec
+        if shutdown_grace_sec is not None:
+            spawn_kw["shutdown_grace_sec"] = shutdown_grace_sec
+        th = spawn_utterance_archive(**spawn_kw)
         if th is not None and archive_sink is not None:
             archive_sink(th)
         return th
@@ -1281,6 +1318,7 @@ def _is_ephemeral_workspace_snapshot(snap: SessionSnapshot | None) -> bool:
 
 
 LOCAL_OPTIONAL_CONTEXT_SOFT_CAP_SEC: float = 2.5
+ONCE_ARCHIVE_TRANSCODE_BUDGET_SEC: float = 9.0
 ONCE_ARCHIVE_WAIT_SAFETY_SEC: float = 15.0
 
 
@@ -1332,6 +1370,7 @@ def _resolve_stage1_context(
     origin_drifted = bool(win.origin_drifted and window_title_override is None)
     eff_cancel: Any = cancel_token if cancel_token is not None else cancel_check
     real_tracker = type(tracker) is SessionTracker
+    stage1_opt_dl = deadline_after(optional_soft_cap_sec)
 
     try:
         if _is_cancelled():
@@ -1352,7 +1391,7 @@ def _resolve_stage1_context(
                     "cold_start_fallback": cfg.refiner.cold_start_fallback,
                 }
                 if real_tracker:
-                    sync_kwargs["optional_budget_sec"] = optional_soft_cap_sec
+                    sync_kwargs["optional_deadline"] = stage1_opt_dl
                 if win.tty_ambiguous:
                     sync_kwargs["allow_unscoped_fallback"] = False
                 st.snap = tracker.sync_session(**sync_kwargs)
@@ -1363,7 +1402,7 @@ def _resolve_stage1_context(
                     "cold_start_fallback": cfg.refiner.cold_start_fallback,
                 }
                 if real_tracker:
-                    ov_kwargs["optional_budget_sec"] = optional_soft_cap_sec
+                    ov_kwargs["optional_deadline"] = stage1_opt_dl
                 st.snap = tracker.sync_session(**ov_kwargs)
             st.remote_vetoed = bool(getattr(tracker, "last_sync_remote_vetoed", False))
             route_ev = getattr(tracker, "last_route_evidence", None)
@@ -1386,7 +1425,7 @@ def _resolve_stage1_context(
                     safe_cwd, getattr(tracker, "home", None), wsl=eff_wsl
                 ):
                     st.workspace_cwd = safe_cwd
-                    opt_dl = deadline_after(optional_soft_cap_sec)
+                    opt_dl = stage1_opt_dl
                     if not _is_cancelled() and not _opt_expired(opt_dl):
                         if real_tracker:
                             extra_hw = tracker.build_workspace_hotwords(
@@ -1450,7 +1489,7 @@ def _resolve_stage1_context(
                 and not (getattr(win, "document", "") or "").strip()
                 and (win.title or "").strip().lower() in _AGY_DESKTOP_REJECT_TITLES
             )
-            opt_dl = deadline_after(optional_soft_cap_sec)
+            opt_dl = stage1_opt_dl
             agy_db_veto: list[str] = []
             if (
                 is_agy_ide
@@ -1544,7 +1583,7 @@ def _resolve_stage1_context(
         elif eff_mode == "general" and (win.process or win.bundle_id):
             codex_match = None
             claude_match = None
-            opt_dl = deadline_after(optional_soft_cap_sec)
+            opt_dl = stage1_opt_dl
             if (
                 not origin_drifted
                 and (explicit_mode or "auto").strip().lower() != "general"
@@ -1565,6 +1604,7 @@ def _resolve_stage1_context(
                         page_url=getattr(win, "page_url", ""),
                         home=tracker.home,
                         env=env,
+                        deadline=opt_dl,
                     )
             if codex_match is not None and not _is_cancelled():
                 eff_mode = "agent"
@@ -1652,6 +1692,8 @@ def _resolve_stage1_context(
             workspace_cwd=st.workspace_cwd,
             vocabulary_hints=st.vocabulary_hints,
             unbound_prior_chunk=st.unbound_prior_chunk,
+            optional_deadline=stage1_opt_dl,
+            cancel_token=eff_cancel,
         )
         if eff_mode != "general" and any(
             b.startswith("<prior_session_reference") for b in asr_ctx.context_blocks
@@ -1863,6 +1905,7 @@ def run_pipeline_once(
     eff_refiner = refiner or create_refiner(cfg, eff_creds, env=env, runtime_dir=runtime_dir)
     can_save_failed = runtime_dir is not None and audio_source not in ("file", "selftest_wav", "retry")
     local_archive_threads: list[threading.Thread] = []
+    once_archive_stop_evt = threading.Event() if archive_sink is None else None
     stashed_once = False
     stashed_path = ""
     cancel_check = _make_cancel_check(seq_id, is_current_seq, is_cancelled, cancel_token)
@@ -2093,6 +2136,11 @@ def run_pipeline_once(
                     audio_source=audio_source,
                     archive_sink=eff_sink,
                     creds=eff_creds,
+                    stop_evt=once_archive_stop_evt,
+                    transcode_timeout_sec=(
+                        ONCE_ARCHIVE_TRANSCODE_BUDGET_SEC if archive_sink is None else None
+                    ),
+                    shutdown_grace_sec=(0.0 if archive_sink is None else None),
                 )
             return res_done
         except Exception as exc:
@@ -2117,11 +2165,16 @@ def run_pipeline_once(
             tr_cl()
         if local_archive_threads:
             if cancel_token is not None:
-                wait_recording_archives(
-                    local_archive_threads,
-                    timeout_sec=ONCE_ARCHIVE_WAIT_SAFETY_SEC,
-                    cancel_token=cancel_token,
-                )
+                def _abort_once_archive() -> None:
+                    if once_archive_stop_evt is not None:
+                        once_archive_stop_evt.set()
+
+                with cancel_token.on_cancel(_abort_once_archive):
+                    wait_recording_archives(
+                        local_archive_threads,
+                        timeout_sec=ONCE_ARCHIVE_WAIT_SAFETY_SEC,
+                        cancel_token=cancel_token,
+                    )
             else:
                 wait_recording_archives(
                     local_archive_threads,
@@ -2385,7 +2438,11 @@ class _OriginWindowProbe:
         self._err: list[BaseException | None] = [None]
         self._done: threading.Event | None = None
         self._spawn_failed = False
-        if callable(self._resolver) and bool(getattr(platform, "_concurrent_origin_resolve", False)):
+        if (
+            not (trigger_win is not None and trigger_win.origin_drifted)
+            and callable(self._resolver)
+            and bool(getattr(platform, "_concurrent_origin_resolve", False))
+        ):
             done_evt = threading.Event()
             self._done = done_evt
             res_fn = self._resolver
@@ -2406,6 +2463,8 @@ class _OriginWindowProbe:
 
     def resolve(self, timeout_sec: float) -> ForegroundWindow:
         tw = self._trigger_win
+        if tw is not None and tw.origin_drifted:
+            return tw
         if self._spawn_failed:
             win_now = replace(tw, origin_drifted=True) if tw is not None else ForegroundWindow(origin_drifted=True)
         elif self._done is not None:

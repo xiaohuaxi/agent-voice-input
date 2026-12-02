@@ -7523,6 +7523,8 @@ class SessionTracker:
         chunk_chars: int | None = None,
         workspace_cwd: str = "",
         allow_prior: bool | None = None,
+        deadline: float | None = None,
+        cancel_token: Any = None,
     ) -> tuple[str, list[str], str]:
         """Return ``(frozen_prior_chunk, dialog_chunks, git_context_text)`` with natural eviction."""
         eff_allow_prior = (
@@ -7590,18 +7592,24 @@ class SessionTracker:
             )
 
         git_status, git_hw = (
-            self._get_git_info(cwd) if include_git_status else ("", [])
+            self._get_git_info(cwd, deadline=deadline, cancel_token=cancel_token)
+            if include_git_status
+            else ("", [])
         )
         repo_files: list[str] = []
         skill_names: list[str] = []
         shallow_files: list[str] = []
         if include_git_status and cwd:
             if git_hw:
-                skill_names = self._get_skill_names(cwd)
+                skill_names = self._get_skill_names(cwd, deadline=deadline, cancel_token=cancel_token)
             else:
-                repo_files, skill_names = self._get_repo_structure(cwd)
+                repo_files, skill_names = self._get_repo_structure(
+                    cwd, deadline=deadline, cancel_token=cancel_token
+                )
                 if not repo_files:
-                    shallow_files = self._get_shallow_files(cwd)
+                    shallow_files = self._get_shallow_files(
+                        cwd, deadline=deadline, cancel_token=cancel_token
+                    )
         eff_local_cwd = (
             cwd if (include_git_status and cwd and not is_wsl_slow_mount_path(cwd, env=self.env)) else ""
         )
@@ -7627,6 +7635,8 @@ class SessionTracker:
         include_git_status: bool = True,
         chunk_chars: int | None = None,
         workspace_cwd: str = "",
+        deadline: float | None = None,
+        cancel_token: Any = None,
     ) -> tuple[list[str], str]:
         """Return ``(dialog_chunks, git_context_text)`` separated for message-boundary prefix caching."""
         _, dialog_chunks, git_ctx = self.get_refiner_context_with_prior(
@@ -7636,6 +7646,8 @@ class SessionTracker:
             chunk_chars=chunk_chars,
             workspace_cwd=workspace_cwd,
             allow_prior=False,
+            deadline=deadline,
+            cancel_token=cancel_token,
         )
         return dialog_chunks, git_ctx
 

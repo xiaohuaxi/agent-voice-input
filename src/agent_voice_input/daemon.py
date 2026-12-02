@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from collections import deque
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import json
 import os
 from pathlib import Path
@@ -128,6 +128,7 @@ from .hud import (
 )
 from .platform_common import (
     ForegroundWindow,
+    JsonlShimMixin,
     MicrophoneUnavailableError,
     NoMicrophoneError,
     PasteOutcome,
@@ -2860,9 +2861,27 @@ class VoiceInputDaemon:
                 if isinstance(raw_sid, int) and not isinstance(raw_sid, bool) and raw_sid > 0
                 else 0
             )
+            win = _window_from_mapping(m)
+            if (
+                ev in ("toggle", "ptt_start")
+                and any(
+                    k in m
+                    for k in ("hwnd", "process", "title", "bundle_id", "surface_id", "tty", "tmux_pane")
+                )
+                and win.hwnd <= 0
+                and not win.process
+                and not win.title
+                and not win.bundle_id
+                and not win.surface_id
+                and not win.tty
+                and not win.tmux_pane
+            ):
+                # Native hotkey sampled the foreground window and got empty identity:
+                # mark origin_drifted=True so _OriginWindowProbe never re-samples a later window B.
+                win = replace(win, origin_drifted=True)
             self.handle_trigger(
                 ev,
-                _window_from_mapping(m),
+                win,
                 from_hotkey=True,
                 shim_instance_id=shim_id,
             )
@@ -3091,7 +3110,21 @@ class VoiceInputDaemon:
             srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
             self._srv_sock = srv
             write_daemon_pid_file(self.pid_path)
-            self.platform.start_event_listener(self._on_platform_event)
+            if self._stop_evt.is_set() or sig_stop.is_set():
+                return
+            start_listener = self.platform.start_event_listener
+            if getattr(start_listener, "__func__", None) in (
+                JsonlShimMixin.start_event_listener,
+                LinuxPlatform.start_event_listener,
+            ):
+                start_listener(self._on_platform_event, stop_evt=self._stop_evt)
+            else:
+                try:
+                    start_listener(self._on_platform_event, stop_evt=self._stop_evt)
+                except TypeError:
+                    start_listener(self._on_platform_event)
+            if self._stop_evt.is_set() or sig_stop.is_set():
+                return
             srv.bind(str(self.sock_path)); os.chmod(self.sock_path, 0o600); srv.listen(8); srv.settimeout(0.3)
             if (
                 self.cfg.refiner.provider.strip().lower() == "auto"
