@@ -742,8 +742,10 @@ class RuntimeHygieneAndGateV0102Tests(unittest.TestCase):
         self.assertIn("win-shim:", ci_txt)
         self.assertIn("windows-latest", ci_txt)
         self.assertIn("-Mode self-check", ci_txt)
+        self.assertIn("macos-15", ci_txt)
         self.assertIn("windows-latest", pub_txt)
-        self.assertIn("macos-latest", pub_txt)
+        self.assertIn("runs-on: macos-15", pub_txt)
+        self.assertNotIn("runs-on: macos-latest", pub_txt)
         self.assertIn("-Mode self-check", pub_txt)
         for wf_name, wf_txt in (("ci.yml", ci_txt), ("publish.yml", pub_txt)):
             self.assertIn("scripts/check_package.py", wf_txt, wf_name)

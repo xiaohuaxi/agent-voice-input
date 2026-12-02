@@ -33,15 +33,50 @@ jobs:
 
       - name: Install ffmpeg, tmux, and openssh-server for integration tests
         run: |
-          pkgs=""
-          command -v ffmpeg >/dev/null 2>&1 || pkgs="$pkgs ffmpeg"
-          command -v tmux >/dev/null 2>&1 || pkgs="$pkgs tmux"
+          set -euo pipefail
+          pkgs=()
+          command -v ffmpeg >/dev/null 2>&1 || pkgs+=(ffmpeg)
+          command -v tmux >/dev/null 2>&1 || pkgs+=(tmux)
           if ! command -v sshd >/dev/null 2>&1 && [ ! -x /usr/sbin/sshd ]; then
-            pkgs="$pkgs openssh-server"
+            pkgs+=(openssh-server)
           fi
-          if [ -n "$pkgs" ]; then
-            sudo DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15 update
-            sudo DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15 install -y --no-install-recommends $pkgs
+          if [ "${#pkgs[@]}" -gt 0 ]; then
+            apt_opts=(-o Acquire::Retries=3 -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 -o Acquire::ForceIPv4=true)
+            ok=0
+            for attempt in 1 2 3; do
+              echo "apt-get attempt ${attempt}/3 (download timeout=120s): ${pkgs[*]}"
+              if timeout -k 10s 60s sudo DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a \
+                   apt-get "${apt_opts[@]}" update \
+                 && timeout -k 10s 120s sudo DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a \
+                   apt-get "${apt_opts[@]}" install -y --no-install-recommends --download-only "${pkgs[@]}"; then
+                sudo DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a \
+                  apt-get install -y --no-install-recommends "${pkgs[@]}"
+                ok=1
+                break
+              fi
+              echo "::warning::apt-get attempt ${attempt} failed or stalled on slow mirror; switching mirror and retrying with cached .deb files"
+              sudo rm -rf /var/cache/apt/archives/partial/* /var/lib/apt/lists/partial/* || true
+              if [ "$attempt" -eq 1 ]; then
+                mirror_primary="http://archive.ubuntu.com/ubuntu"
+                mirror_backup="http://azure.archive.ubuntu.com/ubuntu"
+              else
+                mirror_primary="http://us.archive.ubuntu.com/ubuntu"
+                mirror_backup="http://archive.ubuntu.com/ubuntu"
+              fi
+              if [ -f /etc/apt/apt-mirrors.txt ]; then
+                printf '%s\n' "$mirror_primary" "$mirror_backup" | sudo tee /etc/apt/apt-mirrors.txt >/dev/null
+              fi
+              for f in /etc/apt/sources.list /etc/apt/sources.list.d/ubuntu.sources; do
+                if [ -f "$f" ]; then
+                  sudo sed -i -E "s#https?://[a-z0-9.-]*archive\.ubuntu\.com/ubuntu#${mirror_primary}#g" "$f" || true
+                fi
+              done
+              sleep 2
+            done
+            if [ "$ok" -ne 1 ]; then
+              echo "::error::apt-get install failed after 3 attempts"
+              exit 1
+            fi
           fi
 
       - name: Install build, coverage, and twine tooling
@@ -129,9 +164,14 @@ jobs:
           path: dist/
           if-no-files-found: error
 
+  # Note: GitHub's `macos-latest` currently maps to the scarce `macos-26-arm64`
+  # pool (frequently queueing 15m+ and timing out releases). Pin to `macos-15`
+  # (Apple Silicon ARM64, seconds-level allocation) while keeping the full
+  # native mac_shim compile, --self-check, --audio-status, bridge smoke, and
+  # Darwin PTY/tmux verification via tests/test_macos_platform.py.
   macos-shim-check:
-    name: macOS shim compile & self-check (macos-latest)
-    runs-on: macos-latest
+    name: macOS shim compile & self-check (macos-15)
+    runs-on: macos-15
     timeout-minutes: 10
     steps:
       - name: Checkout repository
@@ -142,18 +182,15 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Install tmux and ffmpeg if missing (macOS)
+      - name: Install tmux if missing (macOS)
         env:
           HOMEBREW_NO_AUTO_UPDATE: "1"
           HOMEBREW_NO_INSTALL_CLEANUP: "1"
           HOMEBREW_NO_ENV_HINTS: "1"
           HOMEBREW_NO_ANALYTICS: "1"
         run: |
-          pkgs=""
-          command -v tmux >/dev/null 2>&1 || pkgs="$pkgs tmux"
-          command -v ffmpeg >/dev/null 2>&1 || pkgs="$pkgs ffmpeg"
-          if [ -n "$pkgs" ]; then
-            brew install $pkgs
+          if ! command -v tmux >/dev/null 2>&1; then
+            brew install tmux
           fi
 
       - name: Compile mac_shim, run --self-check, and run macOS platform verification
@@ -161,21 +198,6 @@ jobs:
           AGENT_VOICE_INPUT_CI_NO_SKIP: "1"
         run: |
           set -euo pipefail
-          ISO_DIR="$(mktemp -d "${RUNNER_TEMP}/avi-mac-shim-XXXXXX")"
-          trap 'rm -rf "$ISO_DIR"' EXIT
-          mkdir -p "$ISO_DIR/cache" "$ISO_DIR/run"
-          chmod 700 "$ISO_DIR/run"
-          XDG_CACHE_HOME="$ISO_DIR/cache" XDG_RUNTIME_DIR="$ISO_DIR/run" PYTHONPATH=src python - <<'PY'
-          import os
-          from agent_voice_input.platform_macos import compile_mac_shim, run_mac_shim_self_check
-
-          iso_env = dict(os.environ)
-          bin_path, err = compile_mac_shim(env=iso_env)
-          assert not err and bin_path is not None and bin_path.is_file(), f"mac_shim compile failed: {err}"
-          ok, payload, sc_err = run_mac_shim_self_check(bin_path, iso_env)
-          assert ok and payload.get("ok") is True, f"mac_shim --self-check failed: {sc_err} {payload}"
-          print(f"mac_shim --self-check passed: {payload}")
-          PY
           PYTHONPATH=src python -W error::ResourceWarning -m unittest tests/test_macos_platform.py -v
 
   win-shim-check:

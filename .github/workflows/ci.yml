@@ -7,23 +7,111 @@ on:
   pull_request:
     branches:
       - main
+  workflow_dispatch:
+    inputs:
+      include_macos_26:
+        description: "Also run install.sh native smoke on macos-26 (scarce runner pool; may queue 10-15m)"
+        type: boolean
+        required: false
+        default: false
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
 
 jobs:
+  changes:
+    name: Detect change scope & build test matrix
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      docs_only: ${{ steps.scope.outputs.docs_only }}
+      test_matrix: ${{ steps.scope.outputs.test_matrix }}
+      install_native_os: ${{ steps.scope.outputs.install_native_os }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+
+      - name: Classify changed files (docs-only fast path vs full matrix)
+        id: scope
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          INCLUDE_MACOS_26: ${{ inputs.include_macos_26 == true && 'true' || 'false' }}
+        run: |
+          set -euo pipefail
+          docs_only="false"
+          changed_files=""
+
+          if [ "$EVENT_NAME" = "pull_request" ] && [ -n "$PR_BASE" ]; then
+            git fetch --no-tags --depth=50 origin "$PR_BASE" 2>/dev/null || true
+            if git merge-base "$PR_BASE" HEAD >/dev/null 2>&1; then
+              changed_files="$(git diff --name-only "$PR_BASE"...HEAD)"
+            fi
+          elif [ "$EVENT_NAME" = "push" ] && [ -n "$PUSH_BEFORE" ] && [ "$PUSH_BEFORE" != "0000000000000000000000000000000000000000" ]; then
+            if ! git cat-file -e "${PUSH_BEFORE}^{commit}" 2>/dev/null; then
+              git fetch --no-tags --depth=50 origin "$PUSH_BEFORE" 2>/dev/null || true
+            fi
+            if git merge-base --is-ancestor "$PUSH_BEFORE" HEAD 2>/dev/null; then
+              changed_files="$(git diff --name-only "$PUSH_BEFORE" HEAD)"
+            fi
+          fi
+
+          if [ -n "$changed_files" ]; then
+            all_docs="true"
+            while IFS= read -r path; do
+              [ -z "$path" ] && continue
+              case "$path" in
+                README.md|README.zh-CN.md|CHANGELOG.md|ROADMAP.md|SECURITY.md|AGENTS.md|LICENSE|integrations/README.md|integrations/README.zh-CN.md|docs/*.md|docs/*/*.md)
+                  ;;
+                *)
+                  all_docs="false"
+                  break
+                  ;;
+              esac
+            done <<< "$changed_files"
+            docs_only="$all_docs"
+          fi
+
+          # Note: GitHub's `macos-latest` currently maps to the scarce `macos-26-arm64`
+          # pool (frequently queueing 10-15m or timing out). Pin routine CI runs to
+          # `macos-15` (Apple Silicon ARM64, seconds-level allocation) and keep
+          # `macos-26` opt-in via workflow_dispatch.
+          if [ "$docs_only" = "true" ]; then
+            test_matrix='{"include":[{"os":"ubuntu-latest","python-version":"3.12"}]}'
+          else
+            test_matrix='{"include":[{"os":"ubuntu-latest","python-version":"3.10"},{"os":"ubuntu-latest","python-version":"3.11"},{"os":"ubuntu-latest","python-version":"3.12"},{"os":"ubuntu-latest","python-version":"3.13"},{"os":"ubuntu-latest","python-version":"3.14"},{"os":"macos-15","python-version":"3.12"}]}'
+          fi
+
+          if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "$INCLUDE_MACOS_26" = "true" ]; then
+            install_native_os='["ubuntu-22.04","ubuntu-24.04","macos-15","macos-26"]'
+          else
+            install_native_os='["ubuntu-22.04","ubuntu-24.04","macos-15"]'
+          fi
+
+          echo "docs_only=$docs_only"
+          echo "changed_files:"
+          printf '%s\n' "$changed_files"
+          {
+            echo "docs_only=$docs_only"
+            echo "test_matrix=$test_matrix"
+            echo "install_native_os=$install_native_os"
+          } >> "$GITHUB_OUTPUT"
+
   test:
     name: Unit tests (${{ matrix.os }}, Python ${{ matrix.python-version }})
+    needs: changes
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     strategy:
       fail-fast: false
-      matrix:
-        os: [ubuntu-latest]
-        python-version: ["3.10", "3.11", "3.12", "3.13", "3.14"]
-        include:
-          - os: macos-latest
-            python-version: "3.12"
+      matrix: ${{ fromJSON(needs.changes.outputs.test_matrix) }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -52,15 +140,50 @@ jobs:
       - name: Install ffmpeg, tmux, and openssh-server for integration tests (Linux)
         if: runner.os == 'Linux'
         run: |
-          pkgs=""
-          command -v ffmpeg >/dev/null 2>&1 || pkgs="$pkgs ffmpeg"
-          command -v tmux >/dev/null 2>&1 || pkgs="$pkgs tmux"
+          set -euo pipefail
+          pkgs=()
+          command -v ffmpeg >/dev/null 2>&1 || pkgs+=(ffmpeg)
+          command -v tmux >/dev/null 2>&1 || pkgs+=(tmux)
           if ! command -v sshd >/dev/null 2>&1 && [ ! -x /usr/sbin/sshd ]; then
-            pkgs="$pkgs openssh-server"
+            pkgs+=(openssh-server)
           fi
-          if [ -n "$pkgs" ]; then
-            sudo DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15 update
-            sudo DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15 install -y --no-install-recommends $pkgs
+          if [ "${#pkgs[@]}" -gt 0 ]; then
+            apt_opts=(-o Acquire::Retries=3 -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 -o Acquire::ForceIPv4=true)
+            ok=0
+            for attempt in 1 2 3; do
+              echo "apt-get attempt ${attempt}/3 (download timeout=120s): ${pkgs[*]}"
+              if timeout -k 10s 60s sudo DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a \
+                   apt-get "${apt_opts[@]}" update \
+                 && timeout -k 10s 120s sudo DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a \
+                   apt-get "${apt_opts[@]}" install -y --no-install-recommends --download-only "${pkgs[@]}"; then
+                sudo DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a \
+                  apt-get install -y --no-install-recommends "${pkgs[@]}"
+                ok=1
+                break
+              fi
+              echo "::warning::apt-get attempt ${attempt} failed or stalled on slow mirror; switching mirror and retrying with cached .deb files"
+              sudo rm -rf /var/cache/apt/archives/partial/* /var/lib/apt/lists/partial/* || true
+              if [ "$attempt" -eq 1 ]; then
+                mirror_primary="http://archive.ubuntu.com/ubuntu"
+                mirror_backup="http://azure.archive.ubuntu.com/ubuntu"
+              else
+                mirror_primary="http://us.archive.ubuntu.com/ubuntu"
+                mirror_backup="http://archive.ubuntu.com/ubuntu"
+              fi
+              if [ -f /etc/apt/apt-mirrors.txt ]; then
+                printf '%s\n' "$mirror_primary" "$mirror_backup" | sudo tee /etc/apt/apt-mirrors.txt >/dev/null
+              fi
+              for f in /etc/apt/sources.list /etc/apt/sources.list.d/ubuntu.sources; do
+                if [ -f "$f" ]; then
+                  sudo sed -i -E "s#https?://[a-z0-9.-]*archive\.ubuntu\.com/ubuntu#${mirror_primary}#g" "$f" || true
+                fi
+              done
+              sleep 2
+            done
+            if [ "$ok" -ne 1 ]; then
+              echo "::error::apt-get install failed after 3 attempts"
+              exit 1
+            fi
           fi
 
       - name: Run offline unit tests with tiered statement & pure-branch coverage gate
@@ -314,6 +437,8 @@ jobs:
 
   linux-desktop-integration:
     name: Linux headless desktop E2E (${{ matrix.os }})
+    needs: changes
+    if: needs.changes.outputs.docs_only != 'true'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     strategy:
@@ -327,33 +452,67 @@ jobs:
       - name: Install headless Linux desktop test stack (${{ matrix.os }})
         run: |
           set -euo pipefail
-          sudo DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a \
-            apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15 update
-          sudo DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a \
-            apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15 install -y --no-install-recommends \
-              python3 \
-              python3-tk \
-              python3-gi \
-              ffmpeg \
-              pulseaudio \
-              pulseaudio-utils \
-              xvfb \
-              openbox \
-              xdotool \
-              xclip \
-              wl-clipboard \
-              weston \
-              tmux \
-              dbus-x11 \
-              xterm \
-              xauth \
-              x11-utils \
-              libglib2.0-bin \
-              libkf5globalaccel-bin \
-              gsettings-desktop-schemas \
-              gnome-settings-daemon-common \
-              dconf-gsettings-backend \
-              dconf-cli
+          pkgs=(
+            python3
+            python3-tk
+            python3-gi
+            ffmpeg
+            pulseaudio
+            pulseaudio-utils
+            xvfb
+            openbox
+            xdotool
+            xclip
+            wl-clipboard
+            weston
+            tmux
+            dbus-x11
+            xterm
+            xauth
+            x11-utils
+            libglib2.0-bin
+            libkf5globalaccel-bin
+            gsettings-desktop-schemas
+            gnome-settings-daemon-common
+            dconf-gsettings-backend
+            dconf-cli
+          )
+          apt_opts=(-o Acquire::Retries=3 -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 -o Acquire::ForceIPv4=true)
+          ok=0
+          for attempt in 1 2 3; do
+            echo "apt-get desktop stack attempt ${attempt}/3 (download timeout=150s)"
+            if timeout -k 10s 60s sudo DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a \
+                 apt-get "${apt_opts[@]}" update \
+               && timeout -k 10s 150s sudo DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a \
+                 apt-get "${apt_opts[@]}" install -y --no-install-recommends --download-only "${pkgs[@]}"; then
+              sudo DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a \
+                apt-get install -y --no-install-recommends "${pkgs[@]}"
+              ok=1
+              break
+            fi
+            echo "::warning::apt-get desktop stack attempt ${attempt} failed or stalled on slow mirror; switching mirror and retrying with cached .deb files"
+            sudo rm -rf /var/cache/apt/archives/partial/* /var/lib/apt/lists/partial/* || true
+            if [ "$attempt" -eq 1 ]; then
+              mirror_primary="http://archive.ubuntu.com/ubuntu"
+              mirror_backup="http://azure.archive.ubuntu.com/ubuntu"
+            else
+              mirror_primary="http://us.archive.ubuntu.com/ubuntu"
+              mirror_backup="http://archive.ubuntu.com/ubuntu"
+            fi
+            if [ -f /etc/apt/apt-mirrors.txt ]; then
+              printf '%s\n' "$mirror_primary" "$mirror_backup" | sudo tee /etc/apt/apt-mirrors.txt >/dev/null
+            fi
+            for f in /etc/apt/sources.list /etc/apt/sources.list.d/ubuntu.sources; do
+              if [ -f "$f" ]; then
+                sudo sed -i -E "s#https?://[a-z0-9.-]*archive\.ubuntu\.com/ubuntu#${mirror_primary}#g" "$f" || true
+              fi
+            done
+            sleep 2
+          done
+          if [ "$ok" -ne 1 ]; then
+            echo "::error::apt-get desktop stack install failed after 3 attempts"
+            exit 1
+          fi
 
       - name: Run native Linux headless desktop E2E suite
         env:
@@ -366,6 +525,8 @@ jobs:
 
   win-shim:
     name: Windows shim wheel self-check, Win32ClipStore & large JSONL pipe (windows-latest)
+    needs: changes
+    if: needs.changes.outputs.docs_only != 'true'
     runs-on: windows-latest
     timeout-minutes: 10
     steps:
@@ -611,12 +772,14 @@ jobs:
 
   install-sh-native:
     name: install.sh native smoke (${{ matrix.os }})
+    needs: changes
+    if: needs.changes.outputs.docs_only != 'true'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 10
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-22.04, ubuntu-24.04, macos-15, macos-26]
+        os: ${{ fromJSON(needs.changes.outputs.install_native_os) }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -694,6 +857,8 @@ jobs:
 
   install-sh-containers:
     name: install.sh bare-distro smoke (${{ matrix.distro }})
+    needs: changes
+    if: needs.changes.outputs.docs_only != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     strategy:
@@ -737,8 +902,8 @@ jobs:
             "${{ matrix.image }}" \
             sh -eu -c '
               if [ "$PKG_MGR" = "apt" ]; then
-                apt-get -o Acquire::Retries=3 update >/dev/null
-                DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=3 install -y --no-install-recommends curl ca-certificates tar gzip >/dev/null
+                apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 update >/dev/null
+                DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 install -y --no-install-recommends curl ca-certificates tar gzip >/dev/null
               elif [ "$PKG_MGR" = "dnf" ]; then
                 pkgs="tar gzip ca-certificates"
                 command -v curl >/dev/null 2>&1 || pkgs="$pkgs curl"
