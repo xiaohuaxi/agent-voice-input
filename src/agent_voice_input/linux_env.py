@@ -21,8 +21,8 @@ GNOME_CUSTOM_KEYBINDING_BASE = (
 )
 AVI_GNOME_TOGGLE_PATH = f"{GNOME_CUSTOM_KEYBINDING_BASE}agent-voice-input-toggle/"
 AVI_GNOME_CANCEL_PATH = f"{GNOME_CUSTOM_KEYBINDING_BASE}agent-voice-input-cancel/"
-DEFAULT_GNOME_TOGGLE_BINDING = "<Super><Alt>v"
-DEFAULT_GNOME_CANCEL_BINDING = "<Super><Alt>x"
+DEFAULT_GNOME_TOGGLE_BINDING = "F9"
+DEFAULT_GNOME_CANCEL_BINDING = "<Shift>F9"
 
 # X11 KeyButMask constants (intentionally excluding LockMask=0x02 CapsLock and Mod2Mask=0x10 NumLock).
 X11_SHIFT_MASK = 1 << 0
@@ -59,6 +59,13 @@ _GNOME_MOD_ORDER: dict[str, int] = {
     "<Shift>": 2,
     "<Super>": 3,
     "<Hyper>": 4,
+}
+_GNOME_MOD_DISPLAY: dict[str, str] = {
+    "<Control>": "Ctrl",
+    "<Alt>": "Alt",
+    "<Shift>": "Shift",
+    "<Super>": "Super",
+    "<Hyper>": "Hyper",
 }
 _GNOME_KEY_ALIASES: dict[str, str] = {
     "esc": "Escape",
@@ -567,21 +574,21 @@ def remove_gnome_custom_keybinding_paths(
     return out
 
 
-def normalize_gnome_accel(accel: str) -> str:
-    """Normalize a GNOME/GTK accelerator string (modifier aliases, order, key case) for comparison."""
+def _parse_gnome_accel(accel: str) -> tuple[list[str], str] | None:
+    """Parse a GNOME/GTK accelerator into ``(ordered_canonical_mods, canonical_key)`` or None."""
     s = (accel or "").strip()
     if not s or s.lower() == "disabled":
-        return ""
+        return None
     mods: list[str] = []
     seen_mods: set[str] = set()
     pos = 0
     while pos < len(s) and s[pos] == "<":
         m = _GNOME_ACCEL_MOD_RE.match(s, pos)
         if m is None:
-            return ""
+            return None
         raw_mod = m.group(1).strip()
         if not raw_mod:
-            return ""
+            return None
         canon_mod = _GNOME_MOD_ALIASES.get(raw_mod.lower(), f"<{raw_mod}>")
         if canon_mod not in seen_mods:
             seen_mods.add(canon_mod)
@@ -589,7 +596,7 @@ def normalize_gnome_accel(accel: str) -> str:
         pos = m.end()
     key = s[pos:].strip()
     if not key or "<" in key or ">" in key:
-        return ""
+        return None
     key_low = key.lower()
     if len(key) == 1 and key.isascii() and key.isalpha():
         canon_key = key_low
@@ -599,8 +606,34 @@ def normalize_gnome_accel(accel: str) -> str:
         canon_key = f"F{int(key_low[1:])}"
     else:
         canon_key = key_low
+    return mods, canon_key
+
+
+def normalize_gnome_accel(accel: str) -> str:
+    """Normalize a GNOME/GTK accelerator string (modifier aliases, order, key case) for comparison."""
+    parsed = _parse_gnome_accel(accel)
+    if parsed is None:
+        return ""
+    mods, canon_key = parsed
     mods.sort(key=lambda m_tok: (_GNOME_MOD_ORDER.get(m_tok, 99), m_tok.lower()))
     return "".join(mods) + canon_key
+
+
+def format_gnome_accel_for_display(accel: str) -> str:
+    """Format a GNOME/GTK accelerator string (e.g. ``'<Super>z'`` -> ``'Super+Z'``) for HUD display."""
+    parsed = _parse_gnome_accel(accel)
+    if parsed is None:
+        return ""
+    mods, canon_key = parsed
+    parts = [_GNOME_MOD_DISPLAY.get(m_tok, m_tok[1:-1]) for m_tok in mods]
+    if len(canon_key) == 1 and canon_key.isascii() and canon_key.isalpha():
+        disp_key = canon_key.upper()
+    elif canon_key == "space":
+        disp_key = "Space"
+    else:
+        disp_key = canon_key
+    parts.append(disp_key)
+    return "+".join(parts)
 
 
 def find_gnome_binding_conflicts(
@@ -768,6 +801,7 @@ __all__ = [
     "escape_gvariant_string",
     "filter_non_monitor_sources",
     "find_gnome_binding_conflicts",
+    "format_gnome_accel_for_display",
     "format_gsettings_str_list",
     "format_gvariant_hints_dict",
     "is_bluetooth_source",

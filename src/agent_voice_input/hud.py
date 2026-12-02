@@ -228,7 +228,16 @@ def format_hud_text(
     zh = (lang or "en").strip().lower() == "zh"
     if st == "recording":
         is_ptt = (trigger_mode or "").strip().lower() in ("ptt", "push_to_talk")
-        hk = format_hotkey_label(hotkey, "zh" if zh else "en")
+        raw_hk = (hotkey or "").strip()
+        if not raw_hk:
+            if zh:
+                return "● 录音中… (松开快捷键结束)" if is_ptt else "● 录音中… (再按快捷键结束)"
+            return (
+                "● Listening… (release hotkey to end)"
+                if is_ptt
+                else "● Listening… (press hotkey to end)"
+            )
+        hk = format_hotkey_label(raw_hk, "zh" if zh else "en")
         if zh:
             sep = " " if (hk and ord(hk[0]) <= 0x7F) else ""
             return f"● 录音中… ({'松开' if is_ptt else '按'}{sep}{hk} 结束)"

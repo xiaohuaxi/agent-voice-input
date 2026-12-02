@@ -76,9 +76,9 @@ agent-voice-input init
 agent-voice-input doctor --ping && agent-voice-input start
 ```
 
-- **Default hotkeys**: MacBook built-in keyboards auto-default to **Right Command (`RCommand`)**; desktop Macs (e.g., Mac mini) and Windows/WSL2 default to **Right Ctrl (`RControl`)** (tap `<= 0.5s` to start/stop; hold `0.8s` to cancel). On **Ubuntu / GNOME**, run `agent-voice-input hotkey setup` (or accept during `init`) to register **`Super+Alt+V`** (toggle) and **`Super+Alt+X`** (cancel) via `gsettings`—zero root, zero `input` group; KDE Plasma users get exact System Settings instructions from `hotkey setup`.
+- **Default hotkeys**: MacBook built-in keyboards auto-default to **Right Command (`RCommand`)**; desktop Macs (e.g., Mac mini) and Windows/WSL2 default to **Right Ctrl (`RControl`)** (tap `<= 0.5s` to start/stop; hold `0.8s` to cancel). On **Ubuntu / GNOME**, run `agent-voice-input hotkey setup` (or accept during `init`) to register **`F9`** (toggle) and **`Shift+F9`** (cancel) via `gsettings`—zero root, zero `input` group; KDE Plasma users get exact System Settings instructions from `hotkey setup`.
 - **Ubuntu / Linux desktop tips (22.04 & 24.04 LTS, CLI-first)**:
-  - **Wayland global shortcut** (`Super+Alt+V`): conservatively fail-closed (general refinement + clipboard via `wl-copy` with a manual-paste notification, never misbinding background terminals).
+  - **Wayland global shortcut** (`F9`): conservatively fail-closed (general refinement + clipboard via `wl-copy` with a manual-paste notification, never misbinding background terminals).
   - **Optional `tmux` pane shortcut (`Alt+V`)**: 1 line in `~/.tmux.conf` (offered during `init`) works identically on Wayland & X11—giving 100% exact CLI repo context and direct `tmux paste-buffer` delivery without touching your clipboard.
   - **X11 global shortcut**: inspects the active window (`xprop`) for terminal/IDE/app routing and performs focus-verified auto-paste (`xclip` + `xdotool`) with bounded clipboard restore.
   - Always run `agent-voice-input start` / `restart` in a **local desktop terminal** (SSH/headless sessions are blocked up front without killing a running local desktop daemon; use `once --file <wav> --dry-run` headlessly).

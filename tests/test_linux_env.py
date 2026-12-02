@@ -56,6 +56,7 @@ from agent_voice_input.linux_env import (  # noqa: E402
     escape_gvariant_string,
     filter_non_monitor_sources,
     find_gnome_binding_conflicts,
+    format_gnome_accel_for_display,
     format_gsettings_str_list,
     format_gvariant_hints_dict,
     is_bluetooth_source,
@@ -446,25 +447,55 @@ class GnomeGsettingsAndGdbusTests(unittest.TestCase):
         self.assertEqual(normalize_gnome_accel("<Unclosed"), "")
         self.assertEqual(normalize_gnome_accel("<Super>a<Alt>"), "")
 
-        self.assertEqual(normalize_gnome_accel(DEFAULT_GNOME_TOGGLE_BINDING), "<Alt><Super>v")
+        self.assertEqual(DEFAULT_GNOME_TOGGLE_BINDING, "F9")
+        self.assertEqual(DEFAULT_GNOME_CANCEL_BINDING, "<Shift>F9")
+        self.assertEqual(normalize_gnome_accel(DEFAULT_GNOME_TOGGLE_BINDING), "F9")
+        self.assertEqual(normalize_gnome_accel("f9"), "F9")
+        self.assertEqual(normalize_gnome_accel(DEFAULT_GNOME_CANCEL_BINDING), "<Shift>F9")
+        self.assertEqual(normalize_gnome_accel("<shift>f9"), "<Shift>F9")
+        self.assertEqual(normalize_gnome_accel("<Super><Alt>v"), "<Alt><Super>v")
         self.assertEqual(normalize_gnome_accel("<Mod4><Mod1>V"), "<Alt><Super>v")
         self.assertEqual(normalize_gnome_accel("<Meta><Alt>v"), "<Alt><Super>v")
         self.assertEqual(normalize_gnome_accel("<Primary><Shift>Esc"), "<Control><Shift>Escape")
         self.assertEqual(normalize_gnome_accel("<Ctrl>f12"), "<Control>F12")
         self.assertEqual(normalize_gnome_accel("<CustomMod>1"), "<CustomMod>1")
-        self.assertEqual(normalize_gnome_accel(DEFAULT_GNOME_CANCEL_BINDING), "<Alt><Super>x")
+        self.assertEqual(normalize_gnome_accel("<Super><Alt>x"), "<Alt><Super>x")
 
         existing = {
             "shell/toggle-message-tray": ["<Super>v"],
             "custom/user0": ["<Mod1><Meta>V", "disabled"],
             "wm/close": ["<Alt>F4"],
+            "custom/user1": ["f9"],
+            "custom/user2": ["<shift>f9"],
         }
+        self.assertEqual(
+            find_gnome_binding_conflicts("F9", existing),
+            [("custom/user1", "f9")],
+        )
+        self.assertEqual(
+            find_gnome_binding_conflicts("<Shift>F9", existing),
+            [("custom/user2", "<shift>f9")],
+        )
+        self.assertEqual(find_gnome_binding_conflicts("F10", existing), [])
         self.assertEqual(
             find_gnome_binding_conflicts("<Super><Alt>v", existing),
             [("custom/user0", "<Mod1><Meta>V")],
         )
         self.assertEqual(find_gnome_binding_conflicts("<Super><Alt>x", existing), [])
         self.assertEqual(find_gnome_binding_conflicts("disabled", existing), [])
+
+    def test_format_gnome_accel_for_display(self) -> None:
+        self.assertEqual(format_gnome_accel_for_display("F9"), "F9")
+        self.assertEqual(format_gnome_accel_for_display("f9"), "F9")
+        self.assertEqual(format_gnome_accel_for_display("<Shift>F9"), "Shift+F9")
+        self.assertEqual(format_gnome_accel_for_display("<Super>z"), "Super+Z")
+        self.assertEqual(format_gnome_accel_for_display("<Super><Alt>v"), "Super+Alt+V")
+        self.assertEqual(format_gnome_accel_for_display("<Primary><Alt>v"), "Ctrl+Alt+V")
+        self.assertEqual(format_gnome_accel_for_display("<Control><Shift>space"), "Ctrl+Shift+Space")
+        self.assertEqual(format_gnome_accel_for_display("<Alt>Esc"), "Alt+Escape")
+        self.assertEqual(format_gnome_accel_for_display("<CustomMod>1"), "CustomMod+1")
+        for bad in ("", "   ", "disabled", "<Super>", "<>v", "<Unclosed", "<Super>a<Alt>"):
+            self.assertEqual(format_gnome_accel_for_display(bad), "", msg=bad)
 
 
 class XpropAndModifierTests(unittest.TestCase):

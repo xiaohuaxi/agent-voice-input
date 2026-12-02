@@ -677,6 +677,47 @@ class HudLanguageConfigAndResolutionTests(unittest.TestCase):
             format_hud_text("recording", "en", hotkey="CapsLock", trigger_mode="ptt"),
             "● Listening… (release CapsLock to end)",
         )
+        # Linux custom shortcut labels & empty hotkey (never falls back to RControl / 右 Ctrl)
+        self.assertEqual(
+            format_hud_text("recording", "zh", hotkey="F9", trigger_mode="tap_toggle"),
+            "● 录音中… (按 F9 结束)",
+        )
+        self.assertEqual(
+            format_hud_text("recording", "en", hotkey="F9", trigger_mode="tap_toggle"),
+            "● Listening… (press F9 to end)",
+        )
+        self.assertEqual(
+            format_hud_text("recording", "zh", hotkey="Super+Z", trigger_mode="tap_toggle"),
+            "● 录音中… (按 Super+Z 结束)",
+        )
+        self.assertEqual(
+            format_hud_text("recording", "en", hotkey="Super+Z", trigger_mode="tap_toggle"),
+            "● Listening… (press Super+Z to end)",
+        )
+        self.assertEqual(
+            format_hud_text("recording", "zh", hotkey="Alt+V", trigger_mode="tap_toggle"),
+            "● 录音中… (按 Alt+V 结束)",
+        )
+        self.assertEqual(
+            format_hud_text("recording", "en", hotkey="Alt+V", trigger_mode="tap_toggle"),
+            "● Listening… (press Alt+V to end)",
+        )
+        self.assertEqual(
+            format_hud_text("recording", "zh", hotkey="", trigger_mode="tap_toggle"),
+            "● 录音中… (再按快捷键结束)",
+        )
+        self.assertEqual(
+            format_hud_text("recording", "en", hotkey="", trigger_mode="tap_toggle"),
+            "● Listening… (press hotkey to end)",
+        )
+        self.assertEqual(
+            format_hud_text("recording", "zh", hotkey="   ", trigger_mode="ptt"),
+            "● 录音中… (松开快捷键结束)",
+        )
+        self.assertEqual(
+            format_hud_text("recording", "en", hotkey="", trigger_mode="ptt"),
+            "● Listening… (release hotkey to end)",
+        )
         self.assertEqual(format_bg_count_badge(-1), "")
         self.assertEqual(format_bg_count_badge(0), "")
         self.assertEqual(format_bg_count_badge(1), "+1")

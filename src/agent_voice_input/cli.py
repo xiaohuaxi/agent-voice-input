@@ -859,8 +859,8 @@ def _cmd_hotkey(
         steps = [
             "Open KDE System Settings -> Keyboard -> Shortcuts (Plasma 5: Shortcuts -> Custom Shortcuts)",
             "Click 'Add New -> Command or Script...'",
-            f"Toggle command: {toggle_cmd}  (recommended shortcut: Meta+Alt+V)",
-            f"Cancel command: {cancel_cmd}  (recommended shortcut: Meta+Alt+X)",
+            f"Toggle command: {toggle_cmd}  (recommended shortcut: F9)",
+            f"Cancel command: {cancel_cmd}  (recommended shortcut: Shift+F9)",
             f"Optional tmux pane shortcut (~/.tmux.conf): {tmux_line}",
         ]
         if act == "remove":
@@ -6594,12 +6594,12 @@ def _build_parser() -> argparse.ArgumentParser:
     p_hk_setup.add_argument(
         "--binding",
         default=None,
-        help="GNOME toggle accelerator (default: <Super><Alt>v)",
+        help="GNOME toggle accelerator (default: F9)",
     )
     p_hk_setup.add_argument(
         "--cancel-binding",
         default=None,
-        help="GNOME cancel accelerator (default: <Super><Alt>x)",
+        help="GNOME cancel accelerator (default: <Shift>F9)",
     )
     p_hk_setup.add_argument(
         "--no-cancel",

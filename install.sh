@@ -251,7 +251,7 @@ else
     [ "$MISSING" -eq 0 ] || printf '  (Install the missing host dependency above before running doctor/start.)\n'
   else
     printf '  3. In a local desktop terminal (not SSH): %s doctor --ping && %s start\n' "$RUN" "$RUN"
-    printf '  (On GNOME, '\''%s init'\'' or '\''%s hotkey setup'\'' registers the global shortcut <Super><Alt>v.)\n' "$RUN" "$RUN"
+    printf '  (On GNOME, '\''%s init'\'' or '\''%s hotkey setup'\'' registers the global shortcut F9.)\n' "$RUN" "$RUN"
     [ "$MISSING" -eq 0 ] || printf '  (Install the missing host dependencies above before running doctor/start.)\n'
   fi
 fi

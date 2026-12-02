@@ -21,7 +21,7 @@
 #   (macOS pitfalls: "ROption" conflicts with Doubao IME; "Fn" conflicts with the macOS Globe key unless
 #    System Settings -> Keyboard -> "Press 🌐 key to" is set to "Do Nothing"; "RShift" conflicts with Chinese IME toggle.)
 # - Native Linux (Ubuntu 22.04/24.04 GNOME/KDE): global shortcuts are registered via desktop shortcut settings
-#   (`agent-voice-input hotkey setup` -> default `<Super><Alt>v` toggle / `<Super><Alt>x` cancel) plus optional
+#   (`agent-voice-input hotkey setup` -> default `F9` toggle / `<Shift>F9` cancel) plus optional
 #   `tmux` pane shortcut (`Alt+V`) for exact CLI repo context and direct pane delivery on Wayland & X11.
 key = "RControl"
 

@@ -30,7 +30,7 @@ from agent_voice_input._tmux import (
     TmuxPaneInfo,
     TmuxServerSnapshot,
 )
-from agent_voice_input.config import Config
+from agent_voice_input.config import Config, HotkeyConfig, UiConfig
 from agent_voice_input.platform_common import (
     ForegroundWindow,
     MicrophoneUnavailableError,
@@ -1552,6 +1552,43 @@ class TestGnomeHotkeys(unittest.TestCase):
                 run_fn=store.run,
             )
             self.assertTrue(res_force["ok"])
+
+    def test_setup_default_bindings_use_f9_and_shift_f9_with_conflict_check(self) -> None:
+        store = _FakeGSettingsStore(
+            initial_custom=None,
+            conflicts={
+                ("org.gnome.desktop.wm.keybindings", "switch-panels"): "['<Alt>F6']",
+            },
+        )
+        with mock.patch("agent_voice_input.linux_hotkeys._resolve_gsettings_bin", return_value="/usr/bin/gsettings"):
+            res = linux_hotkeys.setup_gnome_hotkeys(
+                cli_path="/usr/bin/agent-voice-input",
+                run_fn=store.run,
+            )
+            self.assertTrue(res["ok"], res)
+            self.assertEqual(res["toggle_binding"], "F9")
+            self.assertEqual(res["cancel_binding"], "<Shift>F9")
+            st = linux_hotkeys.get_gnome_hotkey_status(run_fn=store.run)
+            self.assertTrue(st["ok"])
+            self.assertTrue(st["configured"])
+            self.assertEqual(st["toggle"]["binding"], "F9")
+            self.assertEqual(st["cancel"]["binding"], "<Shift>F9")
+            self.assertEqual(st["conflicts"], [])
+
+        store_conf = _FakeGSettingsStore(
+            initial_custom=None,
+            conflicts={
+                ("org.gnome.shell.keybindings", "custom-f9"): "['f9']",
+            },
+        )
+        with mock.patch("agent_voice_input.linux_hotkeys._resolve_gsettings_bin", return_value="/usr/bin/gsettings"):
+            res_c = linux_hotkeys.setup_gnome_hotkeys(
+                cli_path="/usr/bin/agent-voice-input",
+                run_fn=store_conf.run,
+            )
+            self.assertFalse(res_c["ok"])
+            self.assertEqual(res_c["error"], "hotkey_conflict")
+            self.assertEqual(res_c["conflicts"][0]["slot"], "toggle")
 
 
 # ---------------------------------------------------------------------------
@@ -3413,6 +3450,191 @@ class TestLinuxR2ColdReviewRegressions(unittest.TestCase):
             fn()
         except BaseException as exc:
             out.append(exc)
+
+
+class TestLinuxRecordingHudHotkeyLabel(unittest.TestCase):
+    """Verify Ubuntu/Linux recording notification cards show actual GNOME shortcut or generic prompt (never Right Ctrl)."""
+
+    def _capture_recording_summary(
+        self,
+        *,
+        env: dict[str, str],
+        cfg: Config,
+        gnome_status: dict[str, object] | None,
+        warm_start: bool = True,
+    ) -> tuple[str, int]:
+        summaries: list[str] = []
+        notified = threading.Event()
+        calls = {"gnome": 0}
+
+        def fake_gnome_status(**_kw):
+            calls["gnome"] += 1
+            return gnome_status or {"ok": True, "configured": False, "toggle": {}, "cancel": {}}
+
+        def fake_notify(*, replaces_id, summary, expire_ms):
+            summaries.append(summary)
+            notified.set()
+            return True, 101
+
+        plat = platform_linux.LinuxPlatform(cfg, env=env)
+        try:
+            with (
+                mock.patch(
+                    "agent_voice_input.platform_linux.get_gnome_hotkey_status",
+                    side_effect=fake_gnome_status,
+                ),
+                mock.patch.object(plat, "_probe_pulse_sources_sync", return_value=(True, "", (), "")),
+                mock.patch.object(plat, "_run_gdbus_notify", side_effect=fake_notify),
+                mock.patch.object(plat, "_run_gdbus_close", return_value=True),
+            ):
+                if warm_start:
+                    plat.start()
+                    dl = time.monotonic() + 1.0
+                    while time.monotonic() < dl:
+                        with plat._hotkey_label_lock:
+                            if plat._hotkey_label_ts > 0.0 and not plat._hotkey_label_refresh_inflight:
+                                break
+                        time.sleep(0.005)
+                plat.hud("recording")
+                self.assertTrue(notified.wait(timeout=1.5), "recording notification not dispatched")
+        finally:
+            plat.close()
+        return summaries[-1], calls["gnome"]
+
+    def test_recording_hud_shows_registered_f9_and_custom_super_z_never_rcontrol(self) -> None:
+        with _wayland_env_ctx() as wl_env:
+            # 1) Registered F9 (even with cfg.hotkey.key='RControl' and trigger_mode='ptt')
+            cfg_zh = Config(
+                hotkey=HotkeyConfig(key="RControl", trigger_mode="ptt"),
+                ui=UiConfig(language="zh"),
+            )
+            cfg_en = Config(
+                hotkey=HotkeyConfig(key="RControl", trigger_mode="ptt"),
+                ui=UiConfig(language="en"),
+            )
+            f9_status = {
+                "ok": True,
+                "configured": True,
+                "toggle": {"registered": True, "binding": "F9", "command": "/usr/bin/avi"},
+            }
+            zh_f9, n_zh = self._capture_recording_summary(env=wl_env, cfg=cfg_zh, gnome_status=f9_status)
+            en_f9, n_en = self._capture_recording_summary(env=wl_env, cfg=cfg_en, gnome_status=f9_status)
+            self.assertEqual(zh_f9, "● 录音中… (按 F9 结束)")
+            self.assertEqual(en_f9, "● Listening… (press F9 to end)")
+            self.assertNotIn("右 Ctrl", zh_f9)
+            self.assertNotIn("RControl", zh_f9)
+            self.assertNotIn("Right Ctrl", en_f9)
+            self.assertEqual(n_zh, 1)
+            self.assertEqual(n_en, 1)
+
+            # 2) Registered custom <Super>z -> Super+Z
+            super_z_status = {
+                "ok": True,
+                "configured": True,
+                "toggle": {"registered": True, "binding": "<Super>z", "command": "/usr/bin/avi"},
+            }
+            zh_sz, _ = self._capture_recording_summary(env=wl_env, cfg=cfg_zh, gnome_status=super_z_status)
+            en_sz, _ = self._capture_recording_summary(env=wl_env, cfg=cfg_en, gnome_status=super_z_status)
+            self.assertEqual(zh_sz, "● 录音中… (按 Super+Z 结束)")
+            self.assertEqual(en_sz, "● Listening… (press Super+Z to end)")
+
+            # 3) Unregistered GNOME shortcut -> generic prompt (never RControl / 右 Ctrl)
+            unreg_status = {
+                "ok": True,
+                "configured": False,
+                "toggle": {"registered": False, "binding": "", "command": ""},
+            }
+            zh_unreg, _ = self._capture_recording_summary(env=wl_env, cfg=cfg_zh, gnome_status=unreg_status)
+            en_unreg, _ = self._capture_recording_summary(env=wl_env, cfg=cfg_en, gnome_status=unreg_status)
+            self.assertEqual(zh_unreg, "● 录音中… (再按快捷键结束)")
+            self.assertEqual(en_unreg, "● Listening… (press hotkey to end)")
+            self.assertNotIn("右 Ctrl", zh_unreg)
+            self.assertNotIn("RControl", zh_unreg)
+            self.assertNotIn("Right Ctrl", en_unreg)
+
+            # 4) Non-GNOME desktop (KDE) -> skips gsettings completely and shows generic prompt
+            kde_env = {**wl_env, "XDG_CURRENT_DESKTOP": "KDE"}
+            zh_kde, n_kde = self._capture_recording_summary(
+                env=kde_env, cfg=cfg_zh, gnome_status=f9_status, warm_start=False
+            )
+            self.assertEqual(zh_kde, "● 录音中… (再按快捷键结束)")
+            self.assertEqual(n_kde, 0)
+
+    def test_recording_hud_is_nonblocking_when_gsettings_slow_and_refreshes_on_ttl(self) -> None:
+        with _wayland_env_ctx() as wl_env:
+            cfg = Config(hotkey=HotkeyConfig(key="RControl"), ui=UiConfig(language="zh"))
+            plat = platform_linux.LinuxPlatform(cfg, env=wl_env)
+            entered = threading.Event()
+            release = threading.Event()
+            summaries: list[str] = []
+            notified = threading.Event()
+            bindings_seq = iter(["F9", "<Super>z"])
+
+            def slow_gnome_status(**_kw):
+                entered.set()
+                release.wait(timeout=2.0)
+                b = next(bindings_seq, "<Super>z")
+                return {
+                    "ok": True,
+                    "configured": True,
+                    "toggle": {"registered": True, "binding": b, "command": "/usr/bin/avi"},
+                }
+
+            def fake_notify(*, replaces_id, summary, expire_ms):
+                summaries.append(summary)
+                notified.set()
+                return True, 202
+
+            try:
+                with (
+                    mock.patch(
+                        "agent_voice_input.platform_linux.get_gnome_hotkey_status",
+                        side_effect=slow_gnome_status,
+                    ),
+                    mock.patch.object(plat, "_run_gdbus_notify", side_effect=fake_notify),
+                    mock.patch.object(plat, "_run_gdbus_close", return_value=True),
+                ):
+                    # First hud("recording") while gsettings is blocked MUST return immediately (0ms non-blocking)
+                    t0 = time.monotonic()
+                    plat.hud("recording")
+                    elapsed = time.monotonic() - t0
+                    self.assertLess(elapsed, 0.2, f"hud('recording') blocked for {elapsed:.3f}s")
+                    self.assertTrue(notified.wait(timeout=1.0))
+                    self.assertEqual(summaries[-1], "● 录音中… (再按快捷键结束)")
+                    self.assertTrue(entered.wait(timeout=1.0))
+
+                    # Release background refresh -> next recording shows F9
+                    release.set()
+                    dl = time.monotonic() + 1.0
+                    while time.monotonic() < dl:
+                        with plat._hotkey_label_lock:
+                            if plat._hotkey_label == "F9" and not plat._hotkey_label_refresh_inflight:
+                                break
+                        time.sleep(0.005)
+                    notified.clear()
+                    plat.hud("recording")
+                    self.assertTrue(notified.wait(timeout=1.0))
+                    self.assertEqual(summaries[-1], "● 录音中… (按 F9 结束)")
+
+                    # Expire TTL -> triggers async refresh to <Super>z without blocking current call
+                    with plat._hotkey_label_lock:
+                        plat._hotkey_label_ts -= platform_linux.LINUX_HOTKEY_LABEL_CACHE_TTL_SEC + 1.0
+                    notified.clear()
+                    plat.hud("recording")
+                    self.assertTrue(notified.wait(timeout=1.0))
+                    dl2 = time.monotonic() + 1.0
+                    while time.monotonic() < dl2:
+                        with plat._hotkey_label_lock:
+                            if plat._hotkey_label == "Super+Z" and not plat._hotkey_label_refresh_inflight:
+                                break
+                        time.sleep(0.005)
+                    notified.clear()
+                    plat.hud("recording")
+                    self.assertTrue(notified.wait(timeout=1.0))
+                    self.assertEqual(summaries[-1], "● 录音中… (按 Super+Z 结束)")
+            finally:
+                release.set()
+                plat.close()
 
 
 if __name__ == "__main__":

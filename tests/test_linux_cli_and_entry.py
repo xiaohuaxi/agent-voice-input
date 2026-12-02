@@ -72,13 +72,13 @@ def _make_linux_probe(
                 "configured": True,
                 "toggle": {
                     "registered": True,
-                    "binding": "<Super><Alt>v",
+                    "binding": "F9",
                     "command": "/usr/local/bin/agent-voice-input toggle --desktop-hotkey",
                     "command_valid": True,
                 },
                 "cancel": {
                     "registered": True,
-                    "binding": "<Super><Alt>x",
+                    "binding": "<Shift>F9",
                     "command": "/usr/local/bin/agent-voice-input cancel",
                     "command_valid": True,
                 },
@@ -445,7 +445,7 @@ class TestLinuxCliSubcommands(unittest.TestCase):
                     return_value={
                         "ok": False,
                         "error": "hotkey_conflict",
-                        "conflicts": [{"slot": "toggle", "source": "wm.toggle", "binding": "<Super><Alt>v"}],
+                        "conflicts": [{"slot": "toggle", "source": "wm.toggle", "binding": "F9"}],
                         "paths": [],
                     },
                 ),
@@ -465,15 +465,15 @@ class TestLinuxCliSubcommands(unittest.TestCase):
                     return_value={
                         "ok": True,
                         "configured": True,
-                        "toggle": {"registered": True, "binding": "<Super><Alt>v", "command": "/bin/avi", "command_valid": True},
-                        "cancel": {"registered": True, "binding": "<Super><Alt>x", "command": "/bin/avi", "command_valid": True},
+                        "toggle": {"registered": True, "binding": "F9", "command": "/bin/avi", "command_valid": True},
+                        "cancel": {"registered": True, "binding": "<Shift>F9", "command": "/bin/avi", "command_valid": True},
                         "conflicts": [],
                     },
                 ),
                 mock.patch("sys.stdout", out_st),
             ):
                 self.assertEqual(cli_mod.main(["hotkey", "status"]), 0)
-            self.assertIn("<Super><Alt>v", out_st.getvalue())
+            self.assertIn("F9", out_st.getvalue())
 
             out_rm = io.StringIO()
             with (
@@ -1055,7 +1055,7 @@ class TestLinuxCliSubcommands(unittest.TestCase):
                 mock.patch("agent_voice_input._tmux.resolve_tmux_bin", return_value="/usr/bin/tmux"),
                 mock.patch(
                     "agent_voice_input.linux_hotkeys.setup_gnome_hotkeys",
-                    return_value={"ok": True, "toggle_binding": "<Super><Alt>v", "cancel_binding": "<Super><Alt>x"},
+                    return_value={"ok": True, "toggle_binding": "F9", "cancel_binding": "<Shift>F9"},
                 ) as m_hk_yes,
                 mock.patch("sys.stdout", out_yes),
             ):
@@ -1076,7 +1076,7 @@ class TestLinuxCliSubcommands(unittest.TestCase):
                 mock.patch("agent_voice_input._tmux.resolve_tmux_bin", return_value="/usr/bin/tmux"),
                 mock.patch(
                     "agent_voice_input.linux_hotkeys.setup_gnome_hotkeys",
-                    return_value={"ok": True, "toggle_binding": "<Super><Alt>v", "cancel_binding": "<Super><Alt>x"},
+                    return_value={"ok": True, "toggle_binding": "F9", "cancel_binding": "<Shift>F9"},
                 ),
                 mock.patch("sys.stdout", out_int),
             ):

@@ -60,6 +60,7 @@ from .linux_env import (
     detect_linux_session,
     escape_gvariant_string,
     filter_non_monitor_sources,
+    format_gnome_accel_for_display,
     format_gvariant_hints_dict,
     is_bluetooth_source,
     is_monitor_source_name,
@@ -97,6 +98,7 @@ LINUX_BT_FFMPEG_STARTUP_TIMEOUT_SEC: float = 4.0
 LINUX_FFMPEG_STALL_TIMEOUT_SEC: float = 1.8
 LINUX_SOURCE_CACHE_TTL_SEC: float = 30.0
 LINUX_SOURCE_ERROR_CACHE_TTL_SEC: float = 2.0
+LINUX_HOTKEY_LABEL_CACHE_TTL_SEC: float = 60.0
 LINUX_EXPLICIT_TMUX_PROBE_CAP_SEC: float = 0.3
 
 X11_CLIPBOARD_MAX_PNG_BYTES: int = 16 * 1024 * 1024
@@ -881,6 +883,12 @@ class LinuxPlatform:
         self._source_cache_error: str = ""
         self._source_refresh_inflight: bool = False
 
+        # Cached GNOME toggle shortcut label for non-blocking recording HUD (60s TTL, GNOME only)
+        self._hotkey_label_lock = threading.Lock()
+        self._hotkey_label_ts: float = 0.0
+        self._hotkey_label: str = ""
+        self._hotkey_label_refresh_inflight: bool = False
+
         # Single-worker gdbus dual-slot HUD state
         self._hud_cv = threading.Condition()
         self._hud_worker: threading.Thread | None = None
@@ -909,11 +917,13 @@ class LinuxPlatform:
     def start(self) -> None:
         self._closed = False
         self._schedule_source_cache_refresh()
+        self._schedule_hotkey_label_refresh()
 
     def start_event_listener(self, on_hotkey_event: Callable[[dict[str, Any]], None]) -> None:
         self._closed = False
         self._on_event = on_hotkey_event
         self._schedule_source_cache_refresh()
+        self._schedule_hotkey_label_refresh()
 
     def is_shim_ok(self) -> bool:
         return not self._closed
@@ -1028,6 +1038,76 @@ class LinuxPlatform:
         except Exception:
             with self._source_cache_lock:
                 self._source_refresh_inflight = False
+
+    # ------------------------------------------------------------------
+    # GNOME shortcut label cache (60s TTL, non-blocking for HUD hot path)
+    # ------------------------------------------------------------------
+
+    def _probe_gnome_hotkey_label_sync(self, *, timeout_sec: float = 0.6) -> str:
+        if self.session.kind not in ("wayland", "x11") or self.session.desktop != "gnome":
+            with self._hotkey_label_lock:
+                self._hotkey_label_ts = time.monotonic()
+                self._hotkey_label = ""
+            return ""
+        deadline = time.monotonic() + max(0.05, float(timeout_sec))
+        try:
+            st = get_gnome_hotkey_status(env=self.env, deadline=deadline)
+        except Exception:
+            st = {"ok": False}
+        now = time.monotonic()
+        with self._hotkey_label_lock:
+            self._hotkey_label_ts = now
+            if st.get("ok"):
+                if st.get("configured"):
+                    raw_b = str((st.get("toggle") or {}).get("binding") or "")
+                    self._hotkey_label = format_gnome_accel_for_display(raw_b)
+                else:
+                    self._hotkey_label = ""
+            return self._hotkey_label
+
+    def _schedule_hotkey_label_refresh(self) -> None:
+        if (
+            self._closed
+            or self.session.kind not in ("wayland", "x11")
+            or self.session.desktop != "gnome"
+        ):
+            return
+        with self._hotkey_label_lock:
+            if self._closed or self._hotkey_label_refresh_inflight:
+                return
+            self._hotkey_label_refresh_inflight = True
+
+        def _refresh() -> None:
+            try:
+                if not self._closed:
+                    self._probe_gnome_hotkey_label_sync(timeout_sec=0.6)
+            except Exception:
+                pass
+            finally:
+                with self._hotkey_label_lock:
+                    self._hotkey_label_refresh_inflight = False
+
+        th = threading.Thread(target=_refresh, name="avi-linux-hotkey-cache", daemon=True)
+        self._register_bg_thread(th)
+        try:
+            th.start()
+        except Exception:
+            with self._hotkey_label_lock:
+                self._hotkey_label_refresh_inflight = False
+
+    def _get_cached_hotkey_label(self) -> str:
+        if self.session.kind not in ("wayland", "x11") or self.session.desktop != "gnome":
+            return ""
+        now = time.monotonic()
+        with self._hotkey_label_lock:
+            label = self._hotkey_label
+            stale = (
+                self._hotkey_label_ts <= 0.0
+                or (now - self._hotkey_label_ts) >= LINUX_HOTKEY_LABEL_CACHE_TTL_SEC
+            )
+        if stale:
+            self._schedule_hotkey_label_refresh()
+        return label
 
     def _get_cached_or_probe_sources(
         self, *, force_sync: bool = False, timeout_sec: float = 0.5
@@ -2277,6 +2357,9 @@ class LinuxPlatform:
             return
         st = (state or "").strip().lower()
         base_layer = hud_layer_for_state(st)
+        rec_hotkey_label = (
+            self._get_cached_hotkey_label() if (st == "recording" and not text) else ""
+        )
 
         with self._hud_cv:
             if self._hud_stop or self._closed:
@@ -2309,8 +2392,8 @@ class LinuxPlatform:
                 eff_text = format_hud_text(
                     st,
                     lang,
-                    hotkey=self.cfg.hotkey.key,
-                    trigger_mode=self.cfg.hotkey.trigger_mode,
+                    hotkey=rec_hotkey_label,
+                    trigger_mode="tap_toggle",
                 )
             if bg_count > 0 and st == "recording" and eff_layer == "main":
                 eff_text = f"{eff_text} (+{int(bg_count)})"
@@ -2874,6 +2957,7 @@ __all__ = [
     "LINUX_FFMPEG_STALL_TIMEOUT_SEC",
     "LINUX_FFMPEG_STARTUP_TIMEOUT_SEC",
     "LINUX_FG_PROBE_BUDGET_SEC",
+    "LINUX_HOTKEY_LABEL_CACHE_TTL_SEC",
     "LINUX_PROBE_HOST_BUDGET_SEC",
     "LINUX_SOURCE_CACHE_TTL_SEC",
     "LinuxPlatform",
