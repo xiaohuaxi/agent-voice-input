@@ -45,7 +45,7 @@ from .app_scope import (
     is_linux_no_ctrl_shift_v_terminal,
     is_linux_terminal_window,
 )
-from .audio_proc import resolve_ffmpeg_bin
+from .audio_proc import pack_pcm16_mono_wav, resolve_ffmpeg_bin
 from .config import Config, is_hermetic_env, redact_secrets
 from .http_transport import sleep_cooperative
 from .hud import (
@@ -2653,18 +2653,22 @@ class LinuxPlatform:
 
         freq = _BEEP_FREQS_HZ.get((kind or "").strip().lower(), 440.0)
         pcm = _generate_sine_pcm16(freq)
-        cmd = (
-            [pacat, "--playback", "--format=s16le", f"--rate={BEEP_SAMPLE_RATE}", "--channels=1", "--raw"]
-            if pacat
-            else [pw_cat, "--playback", "--format", "s16", "--rate", str(BEEP_SAMPLE_RATE), "--channels", "1", "-"]
-        )
+        if pacat:
+            cmd = [pacat, "--playback", "--format=s16le", f"--rate={BEEP_SAMPLE_RATE}", "--channels=1", "--raw"]
+            payload = pcm
+        else:
+            assert pw_cat is not None
+            # Wrap with a standard 44-byte RIFF WAV header so pw-cat auto-detects PCM format
+            # across PipeWire 0.3 / 1.0 / 1.6 without relying on version-specific raw flags.
+            cmd = [pw_cat, "--playback", "-"]
+            payload = pack_pcm16_mono_wav(pcm, sample_rate=BEEP_SAMPLE_RATE)
         pulse_env = _build_linux_pulse_env(self.env)
 
         def _play() -> None:
             try:
                 subprocess.run(
                     cmd,
-                    input=pcm,
+                    input=payload,
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
                     close_fds=True,

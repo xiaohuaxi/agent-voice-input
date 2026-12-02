@@ -3851,6 +3851,206 @@ class TestCommit3PositiveEvidenceAndZeroTurnHandoff(unittest.TestCase):
             finally:
                 tr.close()
 
+    def test_daemon_stage2_forwards_unbound_prior_chunk_on_zero_turn_cold_start(self) -> None:
+        import threading
+
+        from agent_voice_input import daemon as daemon_mod
+        from agent_voice_input import session_ctx as sc
+        from agent_voice_input.platform_common import PasteOutcome
+
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td) / "home"
+            repo = Path(td) / "repo_daemon_zt"
+            proc_root = Path(td) / "proc"
+            home.mkdir()
+            repo.mkdir()
+            proc_root.mkdir()
+
+            btime = 1_760_000_000
+            proc_start_ts = btime + 2000.0
+            prior_sid = "cccc0000-1111-4222-8333-444444444444"
+            _write_claude_jsonl(
+                home,
+                str(repo),
+                prior_sid,
+                _make_rich_turns("DaemonStage2ZeroTurnPrior", pairs=3, pad_chars=500),
+                mtime=proc_start_ts - 600.0,
+            )
+            self._write_fake_linux_proc(
+                proc_root, 5001, comm="zsh", cwd=str(repo), cmdline=["-zsh"],
+                btime=btime, start_offset_sec=1900, ppid=1,
+            )
+            self._write_fake_linux_proc(
+                proc_root, 5002, comm="claude", cwd=str(repo), cmdline=["claude"],
+                btime=btime, start_offset_sec=2000, ppid=5001,
+            )
+            tmux_snap = sc.TmuxServerSnapshot(
+                clients=(
+                    sc.TmuxClientInfo(
+                        session_id="$0",
+                        window_id="@0",
+                        pane_id="%11",
+                        activity=2100.0,
+                        client_tty="/dev/ttys030",
+                        client_pid=5000,
+                        focused=True,
+                        socket_path="/tmp/avi_zt_daemon.sock",
+                    ),
+                ),
+                panes=(
+                    sc.TmuxPaneInfo(
+                        pane_id="%11",
+                        session_id="$0",
+                        window_id="@0",
+                        window_active=True,
+                        pane_active=True,
+                        pane_pid=5001,
+                        pane_tty="/dev/ttys031",
+                        pane_title="claude",
+                        current_path=str(repo),
+                        socket_path="/tmp/avi_zt_daemon.sock",
+                    ),
+                ),
+            )
+            win = ForegroundWindow(
+                hwnd=30,
+                process="ghostty",
+                bundle_id="com.mitchellh.ghostty",
+                title="tmux",
+                tty="/dev/ttys030",
+                cwd=str(repo),
+                tmux_socket="/tmp/avi_zt_daemon.sock",
+                tmux_pane="%11",
+            )
+            wav_bytes = _make_voiced_wav()
+
+            class _FakeZeroTurnPlatform:
+                name = "fake_linux"
+
+                def get_foreground_window(self) -> ForegroundWindow:
+                    return win
+
+                def start_recording(
+                    self, runtime_dir: Path, *, loopback: bool = False, seq_id: int | None = None
+                ) -> None:
+                    del runtime_dir, loopback, seq_id
+
+                def stop_recording(self) -> tuple[bytes, str]:
+                    return wav_bytes, "pulse"
+
+                def cancel_recording(self) -> None:
+                    pass
+
+                def hud(self, state: str, text: str = "", duration_ms: int = 0, **kwargs: object) -> None:
+                    del state, text, duration_ms, kwargs
+
+                def beep(self, kind: str) -> None:
+                    del kind
+
+                def deliver_text(self, text: str, **kwargs: object) -> PasteOutcome:
+                    del text, kwargs
+                    return PasteOutcome(True, True, "ok", "ghostty")
+
+                def close(self) -> None:
+                    pass
+
+            for run_stage2_thread in (True, False):
+                seen_calls: list[tuple[str, str, str, list[str]]] = []
+
+                class _CaptureDaemonRefiner(BaseRefiner):
+                    provider_name = "deepseek"
+
+                    def refine(
+                        self,
+                        asr_input,
+                        *,
+                        session_key: str = "",
+                        tracker=None,
+                        fallback_context: str = "",
+                        is_cancelled=None,
+                        cancel_token=None,
+                        mode: str = "agent",
+                        workspace_cwd: str = "",
+                        vocabulary_hints: str = "",
+                        unbound_prior_chunk: str = "",
+                        tail_vocabulary: str = "",
+                    ) -> RefinerResult:
+                        del is_cancelled, cancel_token
+                        blocks, _ = build_refiner_request_blocks(
+                            cfg,
+                            "hello stage2",
+                            session_key=session_key,
+                            tracker=tracker,
+                            fallback_context=fallback_context,
+                            mode=mode,
+                            workspace_cwd=workspace_cwd,
+                            vocabulary_hints=vocabulary_hints,
+                            unbound_prior_chunk=unbound_prior_chunk,
+                            tail_vocabulary=tail_vocabulary,
+                        )
+                        seen_calls.append(
+                            (threading.current_thread().name, session_key, unbound_prior_chunk, blocks)
+                        )
+                        used_p = any(b.startswith("<prior_session_reference") for b in blocks)
+                        return RefinerResult(
+                            "hello stage2", "deepseek", "m", 1, used_prior_session=used_p
+                        )
+
+                tr = SessionTracker(
+                    home_dir=home,
+                    proc_root=proc_root,
+                    env={"HOME": str(home)},
+                    tmux_probe_fn=lambda: tmux_snap,
+                    cold_start_fallback="auto",
+                )
+                cfg = Config(refiner=RefinerConfig(provider="deepseek", cold_start_fallback="auto"))
+                rt_dir = Path(td) / f"rt_{run_stage2_thread}"
+                rt_dir.mkdir()
+                d = daemon_mod.VoiceInputDaemon(
+                    cfg,
+                    env={"HOME": str(home), "AGENT_VOICE_INPUT_HOME": str(Path(td) / "avi_home")},
+                    runtime_dir=rt_dir,
+                    platform=_FakeZeroTurnPlatform(),
+                    asr_provider=_CaptureAsr(text="hello stage2"),
+                    refiner=_CaptureDaemonRefiner(),
+                    tracker=tr,
+                    paste_settle_sec=0.0,
+                )
+                try:
+                    patch_ctx = (
+                        contextlib.nullcontext()
+                        if run_stage2_thread
+                        else patch.object(daemon_mod, "_will_run_stage2_refiner", return_value=False)
+                    )
+                    with patch_ctx:
+                        d._last_trigger_ts = -1e9
+                        self.assertTrue(d.handle_trigger("ptt_start")["ok"])
+                        d._last_trigger_ts = -1e9
+                        stop_res = d.handle_trigger("ptt_stop")
+                        deadline = time.monotonic() + 5.0
+                        while time.monotonic() < deadline and d.last_result.get("seq_id") != stop_res["seq_id"]:
+                            time.sleep(0.02)
+                    self.assertEqual(d.last_result.get("seq_id"), stop_res["seq_id"])
+                    self.assertTrue(d.last_result.get("ok"), d.last_result)
+                    self.assertEqual(d.last_result.get("ctx_fallback"), "prior_session")
+                    self.assertEqual(len(seen_calls), 1)
+                    th_name, skey, prior_arg, blocks = seen_calls[0]
+                    if run_stage2_thread:
+                        self.assertTrue(th_name.startswith("avi-stage2-"), th_name)
+                    else:
+                        self.assertFalse(th_name.startswith("avi-stage2-"), th_name)
+                    self.assertEqual(skey, "")
+                    self.assertIn("DaemonStage2ZeroTurnPrior", prior_arg)
+                    self.assertTrue(
+                        any(
+                            b.startswith("<prior_session_reference") and "DaemonStage2ZeroTurnPrior" in b
+                            for b in blocks
+                        )
+                    )
+                finally:
+                    d.close()
+                    tr.close()
+
 
 class TestCommit4S1AndDualStageHotwords(unittest.TestCase):
     """Commit 4: S1 compact relative paths + .agents/skills, unified Stage 1/2 dynamic terms, and cache invariance."""

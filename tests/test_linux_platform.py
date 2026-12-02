@@ -1377,15 +1377,16 @@ class TestLinuxHudAndBeep(unittest.TestCase):
         cfg = Config()
         cfg.audio.beep = True
         plat = platform_linux.LinuxPlatform(cfg, env=_WAYLAND_ENV)
-        seen: list[tuple[list[str], int]] = []
+        seen: list[tuple[list[str], bytes]] = []
         done = threading.Event()
 
         def fake_run(cmd, **kwargs):
-            seen.append((list(cmd), len(kwargs.get("input") or b"")))
+            seen.append((list(cmd), bytes(kwargs.get("input") or b"")))
             done.set()
             return _cp("")
 
         try:
+            # 1. pw-cat fallback sends a RIFF WAV header without version-specific raw flags.
             with (
                 mock.patch.object(
                     plat,
@@ -1396,9 +1397,30 @@ class TestLinuxHudAndBeep(unittest.TestCase):
             ):
                 plat.beep("start")
                 self.assertTrue(done.wait(timeout=2.0))
-                self.assertEqual(seen[0][0][:2], ["/usr/bin/pw-cat", "--playback"])
-                # 80ms @ 16kHz * 2 bytes/sample = 2560 bytes.
-                self.assertEqual(seen[0][1], 2560)
+                self.assertEqual(seen[0][0], ["/usr/bin/pw-cat", "--playback", "-"])
+                # 44-byte RIFF/WAVE header + 80ms @ 16kHz * 2 bytes/sample (2560 bytes) = 2604 bytes.
+                self.assertTrue(seen[0][1].startswith(b"RIFF"))
+                self.assertEqual(seen[0][1][8:12], b"WAVE")
+                self.assertEqual(len(seen[0][1]), 44 + 2560)
+
+            # 2. pacat takes priority and receives raw s16le PCM.
+            seen.clear()
+            done.clear()
+            with (
+                mock.patch.object(
+                    plat,
+                    "_which",
+                    side_effect=lambda n: "/usr/bin/pacat" if n == "pacat" else "/usr/bin/pw-cat",
+                ),
+                mock.patch("agent_voice_input.platform_linux.subprocess.run", side_effect=fake_run),
+            ):
+                plat.beep("stop")
+                self.assertTrue(done.wait(timeout=2.0))
+                self.assertEqual(
+                    seen[0][0],
+                    ["/usr/bin/pacat", "--playback", "--format=s16le", "--rate=16000", "--channels=1", "--raw"],
+                )
+                self.assertEqual(len(seen[0][1]), 2560)
 
             # Disabled beep does nothing.
             cfg.audio.beep = False

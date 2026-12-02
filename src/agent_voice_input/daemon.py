@@ -1969,6 +1969,8 @@ class VoiceInputDaemon:
                 }
                 if st.vocabulary_hints:
                     refine_kw["vocabulary_hints"] = st.vocabulary_hints
+                if st.unbound_prior_chunk:
+                    refine_kw["unbound_prior_chunk"] = st.unbound_prior_chunk
                 slot.stage2_ref_res = self.refiner.refine(st.asr_res, **refine_kw)
                 self._push_completed_stage1_slot(slot)
                 return
@@ -2046,6 +2048,8 @@ class VoiceInputDaemon:
             }
             if st.vocabulary_hints:
                 refine_kw["vocabulary_hints"] = st.vocabulary_hints
+            if st.unbound_prior_chunk:
+                refine_kw["unbound_prior_chunk"] = st.unbound_prior_chunk
             slot.stage2_ref_res = self.refiner.refine(st.asr_res, **refine_kw)
         except Exception as exc:
             if not cancel_fn():
