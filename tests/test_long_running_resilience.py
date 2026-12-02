@@ -2023,6 +2023,20 @@ class PowerResumeAndDaemonLogRotationTests(unittest.TestCase):
                 hud_before_resume = len(plat.hud_calls)
                 with mock.patch("sys.stderr"):
                     daemon._on_platform_event({"event": "ptt_stop", "hwnd": 101, "process": "WindowsTerminal.exe", "title": "codex"})
+                    # Wait deterministically for the async empty-audio worker and its commit HUD callback
+                    # to finish before snapshotting hud_after_stop so power_resume's zero-HUD contract is race-free.
+                    with daemon._queue_cv:
+                        drained = daemon._queue_cv.wait_for(
+                            lambda: (
+                                daemon.state == "idle"
+                                and daemon._raw_pending_count_locked() == 0
+                                and bool(daemon.last_result)
+                            ),
+                            timeout=3.0,
+                        )
+                    self.assertTrue(drained, "ptt_stop async empty-audio worker did not drain to idle")
+                    with daemon._hud_lock:
+                        pass
                     hud_after_stop = len(plat.hud_calls)
                     daemon._on_platform_event({"event": "power_resume", "ts_ms": 99000})
 

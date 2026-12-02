@@ -8445,6 +8445,9 @@ class V092aInflightCancelAndConcurrentStage2Tests(unittest.TestCase):
 
         s1_in_refine = threading.Event()
         s1_release = threading.Event()
+        sc2_lock = threading.Lock()
+        sc2_entered = [0]
+        sc2_both_in_refine = threading.Event()
         unstoppable_hang = threading.Event()
         s2_fast_done = threading.Event()
 
@@ -8509,6 +8512,10 @@ class V092aInflightCancelAndConcurrentStage2Tests(unittest.TestCase):
                     ev = threading.Event()
                     if cancel_token is not None:
                         getattr(cancel_token, "bind_event")(ev)
+                    with sc2_lock:
+                        sc2_entered[0] += 1
+                        if sc2_entered[0] >= 2:
+                            sc2_both_in_refine.set()
                     s1_in_refine.set()
                     ev.wait(timeout=3.0)
                     return RefinerResult(text=raw, provider="codex", model="gpt-6-luna", latency_ms=5, used_fallback="cancelled")
@@ -8576,11 +8583,20 @@ class V092aInflightCancelAndConcurrentStage2Tests(unittest.TestCase):
                 dl = time.monotonic() + 2.0
                 while time.monotonic() < dl and daemon.last_result.get("seq_id") != r_u1["seq_id"]:
                     time.sleep(0.02)
+                with daemon._queue_cv:
+                    sc1_drained = daemon._queue_cv.wait_for(
+                        lambda: daemon._raw_pending_count_locked() == 0 and daemon._stage2_active_count == 0,
+                        timeout=2.0,
+                    )
+                self.assertTrue(sc1_drained)
                 self.assertEqual(plat.pasted_texts, ["精修句1"])
 
                 # 3. Multi-utterance background cancel via hold_cancel:
                 #    2 voiced utterances + 1 silent utterance -> all 3 cancelled, ONLY 2 voiced WAVs stashed!
                 s1_in_refine.clear()
+                sc2_both_in_refine.clear()
+                with sc2_lock:
+                    sc2_entered[0] = 0
                 mode_box[0] = "scenario2"
                 silence_bytes = pack_pcm16_mono_wav(b"\x00\x00" * 8000, sample_rate=16000)
                 plat.wav_queue = [_voiced_wav(), _voiced_wav(), silence_bytes]
@@ -8589,8 +8605,17 @@ class V092aInflightCancelAndConcurrentStage2Tests(unittest.TestCase):
                     daemon.handle_trigger("toggle")
                     daemon._last_trigger_ts = -1e9
                     daemon.handle_trigger("toggle")
-                self.assertTrue(s1_in_refine.wait(timeout=2.0))
+                # Deterministically wait until both voiced utterances have entered Stage 2 (with the 3rd silent
+                # utterance queued behind MAX_STAGE2_CONCURRENCY=2) before firing hold_cancel, then wait for all
+                # 3 cancelled slots to finish commit/stash draining (handle_cancel's internal wait caps at 0.25s).
+                self.assertTrue(sc2_both_in_refine.wait(timeout=3.0))
                 daemon._on_platform_event({"event": "hold_cancel", "hold_ms": 1600})
+                with daemon._queue_cv:
+                    sc2_drained = daemon._queue_cv.wait_for(
+                        lambda: daemon._raw_pending_count_locked() == 0 and daemon._stage2_active_count == 0,
+                        timeout=3.0,
+                    )
+                self.assertTrue(sc2_drained, "cancelled utterances did not finish draining/stashing")
                 self.assertEqual(daemon.state, "idle")
                 self.assertEqual(len(list_failed_audios(rt)), 2)
 
