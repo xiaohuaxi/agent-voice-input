@@ -5,7 +5,7 @@
 [![PyPI version](https://img.shields.io/pypi/v/agent-voice-input.svg)](https://pypi.org/project/agent-voice-input/) [![Python 3.10+](https://img.shields.io/pypi/pyversions/agent-voice-input.svg)](https://pypi.org/project/agent-voice-input/) [![CI](https://github.com/xiaohuaxi/agent-voice-input/actions/workflows/ci.yml/badge.svg)](https://github.com/xiaohuaxi/agent-voice-input/actions/workflows/ci.yml) [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](https://github.com/xiaohuaxi/agent-voice-input/blob/main/LICENSE)
 
 **Session-aware voice input for coding agents—grounded in your live dialogue, repo, and SSH hosts.**  
-A lightweight local background service (not an IME) for **macOS**, **Windows (WSL 2 / WSL 3)**, and **Ubuntu desktop**, purpose-built for **Claude Code**, **Codex**, and **Antigravity (`agy`)**, while working out of the box in IDEs and everyday apps.
+A lightweight local background service (not an IME) for **macOS**, **Windows (WSL 2 / WSL 3)**, and **Ubuntu desktop (GNOME & KDE Plasma)**, purpose-built for **Claude Code**, **Codex**, and **Antigravity (`agy`)**, while working out of the box in IDEs and everyday apps.
 
 ```text
 🎙️ What you say to your terminal:
@@ -23,10 +23,17 @@ A lightweight local background service (not an IME) for **macOS**, **Windows (WS
    15 seconds, and run the unit tests without piping to head.
 ```
 
-- **Not an IME—a zero-dependency local daemon**: Coexists cleanly with your input method using only Python `>= 3.10` stdlib, host `ffmpeg`, and thin native shims (no Electron, no author servers, zero telemetry), delivering text without losing your clipboard.
-- **Grounded in live Coding Agent context**: Reads active session history and repo files from **Claude Code**, **Codex CLI**, **Antigravity (`agy`)**, and macOS desktop apps (with cold-start priors and 50K-block prefix caching) to turn rambling speech and self-corrections into clean prompts.
-- **Agent-curated personal hotwords**: Pin domain terms and mishearing aliases in `personal.txt`, and let your Coding Agent review past transcripts to extract and maintain project vocabulary automatically over time.
-- **Zero-install remote SSH awareness**: Whitelist a remote Linux dev box locally to pull its active Agent session context over SSH—zero remote packages required (only Python `>= 3.10` on the remote host).
+- **Fixes voice input that is blind to your repo and active dialogue**: Automatically grounds prompt refinement in live session history and repository files from **Claude Code**, **Codex**, **Antigravity (`agy`)**, and macOS desktop apps (with cold-start priors and 50K-block prefix caching), so file names, function names, and engineering intent land accurately.
+- **Turns rambling thoughts, mid-sentence self-corrections, and mixed CN–EN speech into ready-to-send prompts**: Even if you pause, backtrack mid-sentence, or mix Chinese and English identifiers, rough spoken thoughts are rewritten directly into clear, structured written instructions—something generic IMEs and verbatim dictation rarely handle.
+- **Ends recurring mishearings of project jargon over time**: Pin domain terms and phonetic/mishearing aliases in `personal.txt`, and let your Coding Agent periodically review past transcripts to extract and maintain your project hotwords automatically.
+- **Keeps voice input working seamlessly over remote SSH**: Records audio and refines prompts on your local host while pulling active remote Agent session context with zero remote installation (only Python `>= 3.10` needed on the remote Linux box), working transparently across SSH and `tmux`.
+- **Not an IME—a zero-dependency, zero-telemetry local service**: Built with Python `>= 3.10` stdlib, host `ffmpeg`, and thin native shims—no author servers, zero telemetry, clean coexistence with your existing input method, and automatic delivery without losing your clipboard.
+
+---
+
+## Why Not Just Built-In Voice?
+
+**Claude Code**, **Codex**, and **Antigravity** now ship built-in dictation or live voice modes that work well for basic single-tool input. In daily engineering workflows, however, structural gaps remain: built-in dictation mostly transcribes speech verbatim rather than rewriting mid-sentence self-corrections against live repo context; shortcuts, Chinese / mixed-language coverage, and account or API-key restrictions vary across tools without a shared custom glossary; and remote SSH or WSL setups still hit microphone isolation barriers. `agent-voice-input` sits one layer lower at the OS input level—giving you one hotkey, one evolving hotword glossary, and local audio capture with context-aware refinement across every agent, SSH host, and desktop app. See the full breakdown and 2026 matrix: [Why `agent-voice-input`? — Motivation & Comparison](https://github.com/xiaohuaxi/agent-voice-input/blob/main/docs/why-agent-voice-input.md).
 
 ---
 
@@ -36,9 +43,9 @@ A lightweight local background service (not an IME) for **macOS**, **Windows (WS
 | :--- | :--- | :--- |
 | ✅ **macOS**<br>*(Apple Silicon & Intel)* | **Right Command** (`RCommand`, MacBook) / **Right Ctrl** (`RControl`, desktop) · Retina capsule HUD | Zero-clipboard injection in Ghostty & `tmux`, auto-paste elsewhere; CLI agents + macOS **Claude / Antigravity / ChatGPT · Codex** desktop apps |
 | ✅ **Windows**<br>*(WSL 2 / WSL 3)* | Global **Right Ctrl** (`RControl`) across Windows · Native HiDPI capsule HUD | Run daemon inside WSL to dictate globally into **Windows Terminal and any Windows GUI app** *(native WASAPI mic capture)* |
-| ✅ **Ubuntu**<br>*(22.04 / 24.04 LTS; 26.04 ready)* | Native GNOME *(Wayland & X11)*: **`F9`** / **`Shift+F9`** via `gsettings` (no root) + desktop notifications | `tmux` **`Alt+V`** gives exact repo context & direct paste on Wayland & X11; X11 `F9` auto-pastes; Wayland `F9` uses `wl-copy` · **KDE** in progress |
+| ✅ **Ubuntu**<br>*(22.04 / 24.04 LTS; 26.04 ready)* | **GNOME** (✅) & **KDE Plasma 5 / 6** (🧪) *(Wayland & X11)*: no-root **`F9`** / **`Shift+F9`** (`gsettings` / `kglobalaccel` D-Bus) + **`🔴`** desktop notifications | `tmux` **`Alt+V`** gives exact repo context & direct paste on Wayland & X11; X11 `F9` auto-pastes with clipboard restore; Wayland `F9` uses `wl-copy` |
 
-> **Platform boundaries**: **WSL 1** and **standalone Windows without WSL** are not supported. **KDE Plasma** native shortcut automation is in progress *(usable today via manual shortcuts from `hotkey setup` + `tmux` `Alt+V`)*. On **macOS**, always run `start` from a local GUI terminal *(never via SSH or `launchd`)*.
+> **Platform boundaries**: **WSL 1** and **standalone Windows without WSL** are not supported. On Ubuntu, **KDE Plasma** (`kglobalaccel` one-command `hotkey setup`) is verified in Ubuntu 22.04 / 24.04 headless CI (🧪) and welcomes real-hardware feedback to light up ✅. On **macOS**, always run `start` from a local GUI terminal *(never via SSH or `launchd`)*.
 
 ---
 
@@ -52,7 +59,7 @@ A lightweight local background service (not an IME) for **macOS**, **Windows (WS
 | ✅ **Verified Terminals** | **macOS Ghostty**, **Windows Terminal (WSL 2/3)**, **local & remote `tmux`** — daily-driven *(Ghostty & `tmux` use zero-clipboard injection on macOS/Linux)* |
 | ✅ **macOS Desktop** | **Claude Desktop** *(Code & Cowork)*, **Antigravity Desktop**, **ChatGPT / Codex Desktop** — read-only local session binding *(Windows desktop editions: 🧪)* |
 | 🧪 **macOS Terminals** | Terminal.app, iTerm2, WezTerm, Kitty, Alacritty, Warp, Hyper, Rio, Tabby — built-in detection (`tty` tab matching & zero-prompt iTerm2 Automation) |
-| 🧪 **Linux Terminals** | GNOME Terminal, Ptyxis / Console, Konsole, Ghostty, Kitty, Alacritty, WezTerm, Foot, xterm — headless CI verified on Ubuntu 22.04 / 24.04 (X11, Wayland & `tmux`) |
+| 🧪 **Linux Terminals** | GNOME Terminal, Ptyxis / Console, Konsole, Ghostty, Kitty, Alacritty, WezTerm, Foot, xterm — headless CI verified on Ubuntu 22.04 / 24.04 across GNOME & KDE Plasma (Wayland, X11 & `tmux`) |
 | 🧪 **Windows & SSH** | WezTerm, Alacritty, Ghostty, Tabby, Hyper, Rio, Warp, Mintty, PuTTY, KiTTY, MobaXterm, Xshell, WindTerm, SecureCRT, Termius, Electerm — paste-chord & SSH routing |
 | 🧪 **Desktop IDEs** | VS Code, Cursor, Windsurf, Zed, JetBrains, Xcode, Sublime Text — workspace `git status` & file context *(browsers, IM & notes work out of the box in `general` mode)* |
 
@@ -131,7 +138,7 @@ agent-voice-input doctor --ping && agent-voice-input start
 
 - **macOS**: Start from a **local GUI terminal** (never SSH or `launchd`) and grant Microphone (+ Automation/Accessibility as prompted). Tap hotkey `<= 0.5s` to start/stop; hold `0.8s` to cancel.
 - **Windows (WSL 2 / WSL 3)**: Run `start` in a local WSL tab to enable global **Right Ctrl** across Windows (tap to start/stop; hold `0.8s` to cancel).
-- **Ubuntu / GNOME**: Run `agent-voice-input hotkey setup` (or accept during `init`) to register `F9` / `Shift+F9` + optional `tmux` `Alt+V`, and run `start` / `restart` from a **local desktop terminal**.
+- **Ubuntu (GNOME / KDE Plasma)**: Run `agent-voice-input hotkey setup` (or accept during `init`) to register `F9` / `Shift+F9` + optional `tmux` `Alt+V`, and run `start` / `restart` from a **local desktop terminal**.
 
 ---
 
@@ -185,7 +192,7 @@ fi
 
 ## Documentation & License
 
-- **Guides**: [AI Agent Setup](https://github.com/xiaohuaxi/agent-voice-input/blob/main/docs/agent-setup.md) · [Providers & Models](https://github.com/xiaohuaxi/agent-voice-input/blob/main/docs/providers.md) · [User Guide & FAQ](https://github.com/xiaohuaxi/agent-voice-input/blob/main/docs/guide.md) · [Multi-Window Hooks & SSH](https://github.com/xiaohuaxi/agent-voice-input/blob/main/integrations/README.md)
+- **Guides**: [Why `agent-voice-input`?](https://github.com/xiaohuaxi/agent-voice-input/blob/main/docs/why-agent-voice-input.md) · [AI Agent Setup](https://github.com/xiaohuaxi/agent-voice-input/blob/main/docs/agent-setup.md) · [Providers & Models](https://github.com/xiaohuaxi/agent-voice-input/blob/main/docs/providers.md) · [User Guide & FAQ](https://github.com/xiaohuaxi/agent-voice-input/blob/main/docs/guide.md) · [Multi-Window Hooks & SSH](https://github.com/xiaohuaxi/agent-voice-input/blob/main/integrations/README.md)
 - **Architecture (zh-CN)**: [Context Routing](https://github.com/xiaohuaxi/agent-voice-input/blob/main/docs/context-routing.md) · [Refiner & Prefix Caching](https://github.com/xiaohuaxi/agent-voice-input/blob/main/docs/refiner-context-and-caching.md) · [AI Hotword Review](https://github.com/xiaohuaxi/agent-voice-input/blob/main/docs/hotwords-ai-driven-review.md)
 - **Templates**: [`config.example.toml`](https://github.com/xiaohuaxi/agent-voice-input/blob/main/config.example.toml) · [`config.example.env`](https://github.com/xiaohuaxi/agent-voice-input/blob/main/config.example.env) · [`install.sh`](https://github.com/xiaohuaxi/agent-voice-input/blob/main/install.sh)
 - **Security**: [SECURITY.md](https://github.com/xiaohuaxi/agent-voice-input/blob/main/SECURITY.md) · **License**: [Apache-2.0](https://github.com/xiaohuaxi/agent-voice-input/blob/main/LICENSE) · **Tests**: `PYTHONPATH=src python3 -m unittest discover -s tests -v`

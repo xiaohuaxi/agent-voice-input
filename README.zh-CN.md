@@ -5,7 +5,7 @@
 [![PyPI version](https://img.shields.io/pypi/v/agent-voice-input.svg)](https://pypi.org/project/agent-voice-input/) [![Python 3.10+](https://img.shields.io/pypi/pyversions/agent-voice-input.svg)](https://pypi.org/project/agent-voice-input/) [![CI](https://github.com/xiaohuaxi/agent-voice-input/actions/workflows/ci.yml/badge.svg)](https://github.com/xiaohuaxi/agent-voice-input/actions/workflows/ci.yml) [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](https://github.com/xiaohuaxi/agent-voice-input/blob/main/LICENSE)
 
 **专为 Coding Agent 打造的会话感知语音输入——听得懂你的仓库、对话与远端 SSH。**  
-轻量级本地后台服务（不是输入法），支持 **macOS**、**Windows（WSL 2 / WSL 3）** 与 **Ubuntu 桌面**，深度适配 **Claude Code**、**Codex** 与 **Antigravity (`agy`)**，同时开箱支持桌面 IDE 与日常应用。
+轻量级本地后台服务（不是输入法），支持 **macOS**、**Windows（WSL 2 / WSL 3）** 与 **Ubuntu 桌面（GNOME & KDE Plasma）**，深度适配 **Claude Code**、**Codex** 与 **Antigravity (`agy`)**，同时开箱支持桌面 IDE 与日常应用。
 
 ```text
 🎙️ 你对着终端随口说：
@@ -21,10 +21,17 @@
    改成 15 秒，跑一下单测，别接管道 head。
 ```
 
-- **不是输入法，而是零依赖本地服务**：与你现有的输入法共存，仅依赖 Python `>= 3.10` 标准库、宿主机 `ffmpeg` 与轻量原生桥接（无 Electron、无作者服务器、零遥测），自动落字且不丢原剪贴板内容。
-- **读懂 Coding Agent 实时上下文**：自动读取 **Claude Code**、**Codex CLI**、**Antigravity (`agy`)** 及 macOS 桌面端的活跃会话与仓库文件（含新会话冷启动先验与 50K 分块前缀缓存），把口语碎碎念、中途改口和中英混杂标识符直接修成可发送提示词。
-- **让 Agent 自动打理个人热词**：在 `personal.txt` 中置顶专名与空耳别名，更可直接让 Coding Agent 复盘历史转录、自动提炼并持续维护项目高频术语与易错词。
-- **远端 SSH 零安装会话感知**：从 macOS 或 Windows 终端 SSH 连入远端 Linux 开发机时，本地加一行白名单即可自动拉取远端 Agent 会话上下文参与精修，远端零安装（仅需 Python `>= 3.10`）。
+- **解决“语音输入不懂你的代码库与当前对话”**：自动结合 **Claude Code**、**Codex**、**Antigravity (`agy`)** 及 macOS 桌面端的实时会话上下文与仓库文件精修提示词（含新会话冷启动先验与 50K 分块前缀缓存），让文件名、函数名和工程意图准确落字。
+- **解决“口语碎碎念、中途改口与中英混杂没法直接当提示词”**：哪怕说话磕巴停顿、中途否定重说或中英混杂，也能直接整理为逻辑清晰、可直接发送的书面指令——普通输入法与纯逐字听写普遍做不到。
+- **解决“项目专词和反复误听永远越用越烦”**：支持在 `personal.txt` 中维护个人词库与空耳/误听别名纠偏，更可让 Coding Agent 定期自动复盘历史转录，持续提炼并维护你的项目热词。
+- **解决“SSH 连上远端开发机后语音输入就失灵”**：始终在本地宿主机完成录音与精修，远端零安装（仅需 Python `>= 3.10`）即可拉取远端 Agent 会话上下文，无缝穿透 SSH 与 `tmux`。
+- **不是输入法，而是零依赖、零遥测的轻量本地服务**：仅依赖 Python `>= 3.10` 标准库、宿主机 `ffmpeg` 与轻量原生桥接，无作者服务器、零遥测，与现有输入法共存且自动落字不丢原剪贴板内容。
+
+---
+
+## 为什么不止于各家自带语音？
+
+**Claude Code**、**Codex** 与 **Antigravity** 如今都已陆续内置语音听写或实时语音对话，能满足单工具内的基础口述需求。但在真实日常研发中仍有几道结构性门槛：内置听写大多只做逐字转写，难以结合当前仓库与会话上下文把中途改口、口语碎碎念重写成干净指令；各家快捷键、中文与中英混说效果、账号与 API Key 权限各自为政，且缺少可共享、可演进的项目热词表；一旦进入多 Agent 并用、WSL 或远端 SSH 环境，本地麦克风与远端会话的音频隔离更是频繁受阻。`agent-voice-input` 站在操作系统输入层，用一套热键、同一份热词库与“本地录音精修 + 跨端上下文感知”打通全部 Agent、SSH 主机与日常桌面应用。完整能力矩阵与深度对比见：[为什么需要 `agent-voice-input`？—— 立项初衷与生态对比](https://github.com/xiaohuaxi/agent-voice-input/blob/main/docs/why-agent-voice-input.zh-CN.md)。
 
 ---
 
@@ -34,9 +41,9 @@
 | :--- | :--- | :--- |
 | ✅ **macOS**<br>*（Apple Silicon / Intel）* | MacBook 默认**右 Command**（`RCommand`），台式 Mac 默认**右 Ctrl**（`RControl`）· Retina 胶囊 HUD | Ghostty 与 `tmux` 零剪贴板直投，其余窗口自动粘贴；支持 CLI Agent 与 **Claude / Antigravity / ChatGPT · Codex** 桌面端 |
 | ✅ **Windows**<br>*（通过 WSL 2 / WSL 3）* | Windows 全局**右 Ctrl**（`RControl`）· 原生 HiDPI 胶囊 HUD | 在 WSL 内运行守护进程，即可在 **Windows Terminal 与任意 Windows GUI 应用**全局口述 *（原生 WASAPI 采集）* |
-| ✅ **Ubuntu 桌面**<br>*（22.04 / 24.04 LTS 已验，26.04 前向兼容）* | 原生 GNOME *（Wayland & X11）*：**`F9`** / **`Shift+F9`** 零 root 快捷键（`gsettings`）+ 系统通知 | `tmux` **`Alt+V`** 在 Wayland 与 X11 下均享精准上下文与定向直投；X11 全局 `F9` 自动粘贴，Wayland 全局 `F9` 走 `wl-copy` · **KDE** 推进中 |
+| ✅ **Ubuntu 桌面**<br>*（22.04 / 24.04 LTS 已验，26.04 前向兼容）* | **GNOME**（✅）与 **KDE Plasma 5 / 6**（🧪）*（Wayland & X11）*：零 root 一键注册 **`F9`** / **`Shift+F9`**（`gsettings` / `kglobalaccel` D-Bus）+ **`🔴`** 桌面通知 | `tmux` **`Alt+V`** 在 Wayland 与 X11 下均享精准上下文与定向直投；X11 全局 `F9` 同窗自动粘贴并恢复剪贴板，Wayland 全局 `F9` 走 `wl-copy` |
 
-> **平台边界说明**：**不支持 WSL 1 及不装 WSL 的纯原生 Windows**。**KDE Plasma** 原生快捷键自动化推进中 *（当前可按 `hotkey setup` 指引手动配置系统快捷键 + `tmux` `Alt+V` 使用）*。**macOS** 请务必在本机图形终端运行 `start` *（不可经 SSH 或 `launchd` 启动）*。
+> **平台边界说明**：**不支持 WSL 1 及不装 WSL 的纯原生 Windows**。Ubuntu 下 **KDE Plasma**（`kglobalaccel` 一键 `hotkey setup`）已通过 Ubuntu 22.04 / 24.04 双版本无头 CI 验证（🧪），欢迎真机实测反馈点亮 ✅。**macOS** 请务必在本机图形终端运行 `start` *（不可经 SSH 或 `launchd` 启动）*。
 
 ---
 
@@ -50,7 +57,7 @@
 | ✅ **已验终端** | **macOS Ghostty**、**Windows Terminal (WSL 2/3)**、**本地与远端 `tmux`** —— 真机日常主力 *（macOS/Linux 下 Ghostty 与 `tmux` 支持零剪贴板直投）* |
 | ✅ **macOS 桌面** | **Claude 桌面版** *（Code & Cowork）*、**Antigravity 桌面版**、**ChatGPT / Codex 桌面版** —— 只读本地会话绑定 *（Windows 桌面版为 🧪）* |
 | 🧪 **macOS 终端** | Terminal.app、iTerm2、WezTerm、Kitty、Alacritty、Warp、Hyper、Rio、Tabby —— 内置识别适配（标签页 `tty` 定位与 iTerm2 零弹窗自动化） |
-| 🧪 **Linux 终端** | GNOME Terminal、Ptyxis / Console、Konsole、Ghostty、Kitty、Alacritty、WezTerm、Foot、xterm —— Ubuntu 22.04 / 24.04 无头 CI 全链路验证 |
+| 🧪 **Linux 终端** | GNOME Terminal、Ptyxis / Console、Konsole、Ghostty、Kitty、Alacritty、WezTerm、Foot、xterm —— Ubuntu 22.04 / 24.04（GNOME & KDE Plasma，Wayland / X11 / `tmux`）无头 CI 全链路验证 |
 | 🧪 **Windows / SSH** | WezTerm、Alacritty、Ghostty、Tabby、Hyper、Rio、Warp、Mintty、PuTTY、KiTTY、MobaXterm、Xshell、WindTerm、SecureCRT、Termius、Electerm —— 内置粘贴路由与 SSH 识别 |
 | 🧪 **桌面 IDE** | VS Code、Cursor、Windsurf、Zed、JetBrains、Xcode、Sublime Text —— 提取工作区 `git status` 与文件名 *（浏览器、IM、笔记等默认 `general` 模式开箱即用）* |
 
@@ -150,7 +157,7 @@ agent-voice-input doctor --ping && agent-voice-input start
 
 - **macOS**：务必在**本机图形终端**（如 Ghostty、`Terminal.app`）运行 `start`（切勿经 SSH 或 `launchd`），并按提示授予麦克风（及按需的自动化/辅助功能）权限。短按热键 `<= 0.5s` 开/停，长按 `0.8s` 取消。
 - **Windows（WSL 2 / WSL 3）**：在本地 WSL 终端标签页运行 `start`，即可在 Windows 全局按**右 Ctrl** 短按开/停、长按 `0.8s` 取消。
-- **Ubuntu / GNOME**：运行 `agent-voice-input hotkey setup`（或在 `init` 引导中确认）绑定 `F9` / `Shift+F9` 与可选 `tmux` `Alt+V`，并在**本机图形桌面终端**运行 `start` / `restart`。
+- **Ubuntu（GNOME / KDE Plasma）**：运行 `agent-voice-input hotkey setup`（或在 `init` 引导中确认）一键注册 `F9` / `Shift+F9` 与可选 `tmux` `Alt+V`，并在**本机图形桌面终端**运行 `start` / `restart`。
 
 ---
 
@@ -204,7 +211,7 @@ fi
 
 ## 文档导航与许可
 
-- **使用指南**：[AI Agent 安装契约（英文）](https://github.com/xiaohuaxi/agent-voice-input/blob/main/docs/agent-setup.md) · [模型选型与渠道指南](https://github.com/xiaohuaxi/agent-voice-input/blob/main/docs/providers.zh-CN.md) · [使用指南、兼容性矩阵与 FAQ](https://github.com/xiaohuaxi/agent-voice-input/blob/main/docs/guide.zh-CN.md) · [多窗口钩子](https://github.com/xiaohuaxi/agent-voice-input/blob/main/integrations/README.zh-CN.md) · [SSH 远端接入](https://github.com/xiaohuaxi/agent-voice-input/blob/main/integrations/README.zh-CN.md#5-ssh-远端-linux-主机零安装直连--可选单文件标题钩子)
+- **使用指南**：[为什么需要它（生态对比）](https://github.com/xiaohuaxi/agent-voice-input/blob/main/docs/why-agent-voice-input.zh-CN.md) · [AI Agent 安装契约（英文）](https://github.com/xiaohuaxi/agent-voice-input/blob/main/docs/agent-setup.md) · [模型选型与渠道指南](https://github.com/xiaohuaxi/agent-voice-input/blob/main/docs/providers.zh-CN.md) · [使用指南、兼容性矩阵与 FAQ](https://github.com/xiaohuaxi/agent-voice-input/blob/main/docs/guide.zh-CN.md) · [多窗口钩子](https://github.com/xiaohuaxi/agent-voice-input/blob/main/integrations/README.zh-CN.md) · [SSH 远端接入](https://github.com/xiaohuaxi/agent-voice-input/blob/main/integrations/README.zh-CN.md#5-ssh-远端-linux-主机零安装直连--可选单文件标题钩子)
 - **架构专题**：[会话路由与防串台](https://github.com/xiaohuaxi/agent-voice-input/blob/main/docs/context-routing.md) · [精修上下文与前缀缓存](https://github.com/xiaohuaxi/agent-voice-input/blob/main/docs/refiner-context-and-caching.md) · [AI 驱动热词复盘](https://github.com/xiaohuaxi/agent-voice-input/blob/main/docs/hotwords-ai-driven-review.md)
 - **模板与脚本**：[`config.example.toml`](https://github.com/xiaohuaxi/agent-voice-input/blob/main/config.example.toml) · [`config.example.env`](https://github.com/xiaohuaxi/agent-voice-input/blob/main/config.example.env) · [`install.sh`](https://github.com/xiaohuaxi/agent-voice-input/blob/main/install.sh)
 - **安全策略**：[SECURITY.md](https://github.com/xiaohuaxi/agent-voice-input/blob/main/SECURITY.md) · **开源许可**：[Apache-2.0](https://github.com/xiaohuaxi/agent-voice-input/blob/main/LICENSE) · **离线单测**：`PYTHONPATH=src python3 -m unittest discover -s tests -v`
