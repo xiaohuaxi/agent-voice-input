@@ -3636,6 +3636,73 @@ class TestLinuxRecordingHudHotkeyLabel(unittest.TestCase):
                 release.set()
                 plat.close()
 
+    def test_gnome_hotkey_cache_preserves_last_label_when_slot_read_times_out(self) -> None:
+        """Timeout during _read_custom_slot must return ok=False and keep previous cached HUD label."""
+        toggle_schema = f"{linux_hotkeys.GNOME_CUSTOM_KEYBINDING_SCHEMA}:{linux_hotkeys.AVI_GNOME_TOGGLE_PATH}"
+        cancel_schema = f"{linux_hotkeys.GNOME_CUSTOM_KEYBINDING_SCHEMA}:{linux_hotkeys.AVI_GNOME_CANCEL_PATH}"
+        store = _FakeGSettingsStore(
+            initial_custom=[linux_hotkeys.AVI_GNOME_TOGGLE_PATH, linux_hotkeys.AVI_GNOME_CANCEL_PATH],
+            conflicts={
+                (toggle_schema, "name"): "'Agent Voice Input (Toggle)'",
+                (toggle_schema, "command"): "'/usr/bin/agent-voice-input toggle --desktop-hotkey'",
+                (toggle_schema, "binding"): "'F9'",
+                (cancel_schema, "name"): "'Agent Voice Input (Cancel)'",
+                (cancel_schema, "command"): "'/usr/bin/agent-voice-input cancel'",
+                (cancel_schema, "binding"): "'<Shift>F9'",
+            },
+        )
+        timeout_toggle_binding = {"active": False}
+
+        def flaky_run(cmd, **kwargs):
+            if (
+                timeout_toggle_binding["active"]
+                and len(cmd) >= 4
+                and cmd[1] == "get"
+                and cmd[2] == toggle_schema
+                and cmd[3] == "binding"
+            ):
+                raise subprocess.TimeoutExpired(cmd=cmd, timeout=kwargs.get("timeout", 0.4))
+            return store.run(cmd, **kwargs)
+
+        with _wayland_env_ctx() as wl_env:
+            cfg = Config(hotkey=HotkeyConfig(key="RControl"), ui=UiConfig(language="zh"))
+            plat = platform_linux.LinuxPlatform(cfg, env=wl_env)
+            try:
+                with (
+                    mock.patch("agent_voice_input.linux_hotkeys._resolve_gsettings_bin", return_value="/usr/bin/gsettings"),
+                    mock.patch("agent_voice_input.linux_hotkeys.subprocess.run", side_effect=flaky_run),
+                ):
+                    # 1) Normal read populates cached label "F9"
+                    self.assertEqual(plat._probe_gnome_hotkey_label_sync(timeout_sec=1.0), "F9")
+
+                    # 2) Timeout while reading toggle slot returns ok=False and preserves cached "F9"
+                    timeout_toggle_binding["active"] = True
+                    st_timeout = linux_hotkeys.get_gnome_hotkey_status(env=wl_env, run_fn=flaky_run)
+                    self.assertFalse(st_timeout["ok"])
+                    self.assertIn("timed out", st_timeout["error"])
+                    self.assertEqual(plat._probe_gnome_hotkey_label_sync(timeout_sec=1.0), "F9")
+
+                    # 3) Deadline exhausted mid-read also returns ok=False and preserves cached "F9"
+                    timeout_toggle_binding["active"] = False
+                    calls = {"n": 0}
+                    base_mono = time.monotonic()
+
+                    def fake_mono() -> float:
+                        calls["n"] += 1
+                        # First check (_read_custom_keybinding_paths) succeeds; slot read exhausts deadline
+                        return base_mono if calls["n"] <= 2 else base_mono + 10.0
+
+                    with mock.patch("agent_voice_input.linux_hotkeys.time.monotonic", side_effect=fake_mono):
+                        st_deadline = linux_hotkeys.get_gnome_hotkey_status(
+                            env=wl_env,
+                            deadline=base_mono + 0.5,
+                            run_fn=store.run,
+                        )
+                    self.assertFalse(st_deadline["ok"])
+                    self.assertEqual(plat._hotkey_label, "F9")
+            finally:
+                plat.close()
+
 
 if __name__ == "__main__":
     unittest.main()

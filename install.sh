@@ -191,9 +191,9 @@ if [ "$OS" = "Linux" ] && [ "$IS_WSL" -eq 0 ] && { [ "$LINUX_SESS" = "wayland" ]
   fi
 else
   HAS_FFMPEG=0
-  if command -v ffmpeg >/dev/null 2>&1; then
+  if command -v ffmpeg >/dev/null 2>&1 || [ -x /usr/local/bin/ffmpeg ]; then
     HAS_FFMPEG=1
-  elif [ "$OS" = "Darwin" ] && { [ -x /opt/homebrew/bin/ffmpeg ] || [ -x /usr/local/bin/ffmpeg ]; }; then
+  elif [ "$OS" = "Darwin" ] && [ -x /opt/homebrew/bin/ffmpeg ]; then
     HAS_FFMPEG=1
   fi
   if [ "$HAS_FFMPEG" -eq 0 ]; then

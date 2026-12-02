@@ -133,6 +133,9 @@ class TestEntryFastPath(unittest.TestCase):
         self.assertIsNone(_entry._parse_fast_control_args(["toggle", "--tmux-socket"]))
         self.assertIsNone(_entry._parse_fast_control_args(["toggle", "--tmux-pane"]))
         self.assertIsNone(_entry._parse_fast_control_args(["toggle", "--tmux-client-tty"]))
+        self.assertIsNone(_entry._parse_fast_control_args(["toggle", "--tmux-pane", "--help"]))
+        self.assertIsNone(_entry._parse_fast_control_args(["toggle", "--tmux-socket", "--json"]))
+        self.assertIsNone(_entry._parse_fast_control_args(["toggle", "--tmux-client-tty", "--desktop-hotkey"]))
         self.assertIsNone(_entry._parse_fast_control_args(["toggle", "-h"]))
 
         self.assertEqual(
@@ -358,6 +361,57 @@ class TestEntryFastPath(unittest.TestCase):
                 th_a.join(timeout=2.0)
                 th_b.join(timeout=2.0)
 
+    def test_fast_path_missing_tmux_value_before_flag_falls_back_without_triggering_socket(self) -> None:
+        """Missing value before a '-' flag must fall back to argparse and never hit control.sock."""
+        with tempfile.TemporaryDirectory(prefix="avi-flag-", dir="/tmp") as td:
+            rt = Path(td)
+            hits: list[dict] = []
+            ready = threading.Event()
+            stop_evt = threading.Event()
+
+            def _serve() -> None:
+                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as srv:
+                    srv.bind(str(rt / "control.sock"))
+                    srv.listen(4)
+                    srv.settimeout(0.1)
+                    ready.set()
+                    while not stop_evt.is_set():
+                        try:
+                            conn, _ = srv.accept()
+                        except socket.timeout:
+                            continue
+                        with conn:
+                            raw = conn.recv(4096).decode("utf-8", errors="replace").strip()
+                            if raw:
+                                hits.append(json.loads(raw))
+                            conn.sendall((json.dumps({"ok": True, "state": "recording", "seq_id": 1}) + "\n").encode("utf-8"))
+
+            th = threading.Thread(target=_serve, daemon=True)
+            th.start()
+            self.assertTrue(ready.wait(timeout=2.0))
+            try:
+                env = {"HOME": td, "AGENT_VOICE_INPUT_RUNTIME_DIR": str(rt)}
+                for argv in (
+                    ["toggle", "--tmux-pane", "--help"],
+                    ["toggle", "--tmux-socket", "--json"],
+                    ["toggle", "--tmux-client-tty", "--desktop-hotkey"],
+                ):
+                    self.assertIsNone(_entry._try_fast_control_command(argv, env=env))
+                    out = io.StringIO()
+                    err = io.StringIO()
+                    with (
+                        mock.patch.dict(os.environ, env, clear=True),
+                        mock.patch("sys.stdout", out),
+                        mock.patch("sys.stderr", err),
+                    ):
+                        with self.assertRaises(SystemExit) as cm:
+                            _entry.main(argv)
+                    self.assertEqual(cm.exception.code, 2, f"argv={argv} stderr={err.getvalue()!r}")
+                self.assertEqual(hits, [], f"MUST NOT trigger live daemon socket on malformed flags: {hits}")
+            finally:
+                stop_evt.set()
+                th.join(timeout=2.0)
+
 
 class TestLinuxCliSubcommands(unittest.TestCase):
     def test_toggle_cli_forwards_desktop_hotkey_and_tmux_args(self) -> None:
@@ -567,6 +621,53 @@ class TestLinuxCliSubcommands(unittest.TestCase):
                 rc_alr = cli_mod.main(["start"])
             self.assertEqual(rc_alr, 0)
             self.assertIn("already running (pid=4242", out_alr.getvalue())
+
+            # Existing symlink runtime dir MUST be rejected before probing daemon status
+            rt_link = Path(td) / "rt_link"
+            rt_link.symlink_to(rt_live)
+            err_link = io.StringIO()
+            with (
+                mock.patch.dict(
+                    os.environ,
+                    {"HOME": td, "AGENT_VOICE_INPUT_RUNTIME_DIR": str(rt_link)},
+                    clear=True,
+                ),
+                mock.patch(
+                    "agent_voice_input.control_ipc.probe_daemon_status",
+                    return_value={"ok": True, "pid": 4242, "state": "idle"},
+                ) as m_probe_link,
+                mock.patch("sys.stderr", err_link),
+            ):
+                rc_link = cli_mod.main(["start"])
+            self.assertEqual(rc_link, 2)
+            self.assertIn("unsafe runtime directory", err_link.getvalue())
+            m_probe_link.assert_not_called()
+
+            # Existing real runtime dir with permissive 0755 mode MUST be tightened to 0700 before returning
+            import stat as stat_mod
+
+            for probe_reply in (
+                {"ok": True, "pid": 4242, "state": "idle"},
+                {"ok": False, "pid": 4242, "state": "unresponsive", "error": "timeout"},
+            ):
+                os.chmod(rt_live, 0o755)
+                self.assertEqual(stat_mod.S_IMODE(os.lstat(rt_live).st_mode), 0o755)
+                out_tight = io.StringIO()
+                with (
+                    mock.patch.dict(
+                        os.environ,
+                        {"HOME": td, "AGENT_VOICE_INPUT_RUNTIME_DIR": str(rt_live)},
+                        clear=True,
+                    ),
+                    mock.patch(
+                        "agent_voice_input.control_ipc.probe_daemon_status",
+                        return_value=probe_reply,
+                    ),
+                    mock.patch("sys.stdout", out_tight),
+                ):
+                    rc_tight = cli_mod.main(["start"])
+                self.assertEqual(rc_tight, 0)
+                self.assertEqual(stat_mod.S_IMODE(os.lstat(rt_live).st_mode), 0o700)
 
             # [P1-7] Dead local X11 DISPLAY (socket missing) -> `restart` fails BEFORE calling _cmd_stop!
             stale_x11_env = {

@@ -124,17 +124,17 @@ def _parse_fast_control_args(args):
             desktop_hotkey = True
             i += 1
         elif tok == "--tmux-socket":
-            if i + 1 >= n:
+            if i + 1 >= n or args[i + 1].startswith("-"):
                 return None
             tmux_socket = args[i + 1]
             i += 2
         elif tok == "--tmux-pane":
-            if i + 1 >= n:
+            if i + 1 >= n or args[i + 1].startswith("-"):
                 return None
             tmux_pane = args[i + 1]
             i += 2
         elif tok == "--tmux-client-tty":
-            if i + 1 >= n:
+            if i + 1 >= n or args[i + 1].startswith("-"):
                 return None
             tmux_client_tty = args[i + 1]
             i += 2

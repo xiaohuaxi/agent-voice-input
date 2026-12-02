@@ -4928,6 +4928,7 @@ def _cmd_start(
 ) -> int:
     from .config import (
         compute_config_signature,
+        ensure_secure_dir,
         explain_pipeline_selection,
         format_archive_summary,
         get_runtime_dir,
@@ -4946,6 +4947,8 @@ def _cmd_start(
     from .platform_macos import classify_macos_mic_permission
 
     rt_dir_probe = get_runtime_dir(env, create=False)
+    if os.path.lexists(rt_dir_probe):
+        ensure_secure_dir(rt_dir_probe)
     passed_flags = [f for f, attr in _CLI_OVERRIDE_FLAGS if getattr(args, attr, None)]
     has_overrides = bool(passed_flags)
     creds: ProviderCredentials | None = None

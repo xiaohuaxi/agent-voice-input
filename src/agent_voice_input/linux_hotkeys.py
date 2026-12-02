@@ -236,7 +236,7 @@ def _read_custom_slot(
     env: Mapping[str, str],
     deadline: float | None,
     run_fn: Callable[..., subprocess.CompletedProcess[Any]] | None,
-) -> dict[str, str]:
+) -> tuple[bool, dict[str, str]]:
     schema_ref = f"{GNOME_CUSTOM_KEYBINDING_SCHEMA}:{path}"
     out: dict[str, str] = {"name": "", "command": "", "binding": ""}
     for key in ("name", "command", "binding"):
@@ -248,9 +248,11 @@ def _read_custom_slot(
             cap_sec=0.4,
             run_fn=run_fn,
         )
-        if proc is not None and proc.returncode == 0:
+        if proc is None:
+            return False, out
+        if proc.returncode == 0:
             out[key] = _unquote_gvariant_str(proc.stdout or "")
-    return out
+    return True, out
 
 
 def _collect_gnome_existing_bindings(
@@ -366,12 +368,27 @@ def get_gnome_hotkey_status(
         }
 
     norm_existing = {p if p.endswith("/") else f"{p}/" for p in existing_paths if p.strip()}
-    toggle_data = _read_custom_slot(
+    toggle_ok, toggle_data = _read_custom_slot(
         gs_bin, AVI_GNOME_TOGGLE_PATH, env=src_env, deadline=eff_deadline, run_fn=run_fn
     )
-    cancel_data = _read_custom_slot(
-        gs_bin, AVI_GNOME_CANCEL_PATH, env=src_env, deadline=eff_deadline, run_fn=run_fn
-    )
+    cancel_ok = False
+    cancel_data: dict[str, str] = {"name": "", "command": "", "binding": ""}
+    if toggle_ok:
+        cancel_ok, cancel_data = _read_custom_slot(
+            gs_bin, AVI_GNOME_CANCEL_PATH, env=src_env, deadline=eff_deadline, run_fn=run_fn
+        )
+    if not toggle_ok or not cancel_ok:
+        return {
+            "ok": False,
+            "gsettings_available": True,
+            "gsettings_bin": gs_bin,
+            "configured": False,
+            "toggle": empty_slot(AVI_GNOME_TOGGLE_PATH),
+            "cancel": empty_slot(AVI_GNOME_CANCEL_PATH),
+            "conflicts": [],
+            "existing_paths": existing_paths,
+            "error": "gsettings timed out or failed to execute",
+        }
     toggle_slot = {
         "registered": AVI_GNOME_TOGGLE_PATH in norm_existing,
         "path": AVI_GNOME_TOGGLE_PATH,
