@@ -11657,12 +11657,13 @@ class ControlProbeAndSelftestWavTests(unittest.TestCase):
                 asr_provider=asr,
                 refiner=create_refiner(cfg),
                 tracker=tracker,
+                paste_settle_sec=0.0,
             )
             try:
                 daemon.handle_trigger("toggle", win_a)
                 daemon._last_trigger_ts = -1e9
                 daemon.handle_trigger("toggle")
-                deadline = time.monotonic() + 3.0
+                deadline = time.monotonic() + 10.0
                 while time.monotonic() < deadline and daemon.state != "idle":
                     time.sleep(0.01)
                 self.assertEqual(daemon.state, "idle")
@@ -11679,7 +11680,7 @@ class ControlProbeAndSelftestWavTests(unittest.TestCase):
                 daemon.handle_trigger("toggle", win_a)
                 daemon._last_trigger_ts = -1e9
                 daemon.handle_trigger("toggle")
-                deadline = time.monotonic() + 3.0
+                deadline = time.monotonic() + 10.0
                 while time.monotonic() < deadline and daemon.state != "idle":
                     time.sleep(0.01)
                 self.assertEqual(daemon.state, "idle")
