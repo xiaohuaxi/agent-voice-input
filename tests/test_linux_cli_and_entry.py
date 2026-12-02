@@ -602,6 +602,67 @@ class TestLinuxCliSubcommands(unittest.TestCase):
             self.assertIn("Meta+Shift+V", err_kde_conf.getvalue())
             self.assertIn("--force", err_kde_conf.getvalue())
 
+            # KDE cancel-only conflict suggests --cancel-binding / --no-cancel (NOT only --binding)
+            err_kde_cancel_conf = io.StringIO()
+            with (
+                mock.patch.object(cli_mod.sys, "platform", "linux"),
+                mock.patch.dict(os.environ, kde_env, clear=True),
+                mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=False),
+                mock.patch(
+                    "agent_voice_input.linux_hotkeys.setup_kde_hotkeys",
+                    return_value={
+                        "ok": False,
+                        "error": "hotkey_conflict",
+                        "conflicts": [
+                            {
+                                "slot": "cancel",
+                                "source": "External Cancel App",
+                                "component": "ext-cancel.desktop",
+                                "binding": "Shift+F9",
+                            }
+                        ],
+                        "suggested_binding": "Meta+Shift+V",
+                        "force_rejected": False,
+                        "paths": [],
+                    },
+                ),
+                mock.patch("sys.stderr", err_kde_cancel_conf),
+            ):
+                self.assertEqual(cli_mod.main(["hotkey", "setup"]), 1)
+            cancel_err_txt = err_kde_cancel_conf.getvalue()
+            self.assertIn('--cancel-binding "Meta+Shift+V"', cancel_err_txt)
+            self.assertIn("--no-cancel", cancel_err_txt)
+            self.assertNotIn("--binding ", cancel_err_txt)
+
+            # KDE both toggle & cancel conflict suggests both --binding and --cancel-binding
+            err_kde_both_conf = io.StringIO()
+            with (
+                mock.patch.object(cli_mod.sys, "platform", "linux"),
+                mock.patch.dict(os.environ, kde_env, clear=True),
+                mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=False),
+                mock.patch(
+                    "agent_voice_input.linux_hotkeys.setup_kde_hotkeys",
+                    return_value={
+                        "ok": False,
+                        "error": "hotkey_conflict",
+                        "conflicts": [
+                            {"slot": "toggle", "source": "App A", "component": "a.desktop", "binding": "F9"},
+                            {"slot": "cancel", "source": "App B", "component": "b.desktop", "binding": "Shift+F9"},
+                        ],
+                        "suggested_binding": "Meta+Shift+V",
+                        "suggested_cancel_binding": "Alt+Shift+V",
+                        "force_rejected": False,
+                        "paths": [],
+                    },
+                ),
+                mock.patch("sys.stderr", err_kde_both_conf),
+            ):
+                self.assertEqual(cli_mod.main(["hotkey", "setup"]), 1)
+            both_err_txt = err_kde_both_conf.getvalue()
+            self.assertIn('--binding "Meta+Shift+V"', both_err_txt)
+            self.assertIn('--cancel-binding "Alt+Shift+V"', both_err_txt)
+            self.assertIn("--no-cancel", both_err_txt)
+
             # KDE status + remove
             out_kde_st = io.StringIO()
             with (
@@ -1301,6 +1362,44 @@ class TestLinuxCliSubcommands(unittest.TestCase):
             kde_tmux = kde_home / ".tmux.conf"
             self.assertTrue(kde_tmux.is_file())
             self.assertIn(cli_mod._TMUX_SHORTCUT_MARKER, kde_tmux.read_text(encoding="utf-8"))
+
+            # 5. KDE Plasma init when ONLY cancel conflicts suggests --cancel-binding / --no-cancel
+            kde_home2 = Path(td) / "kde_home_cancel_conf"
+            kde_home2.mkdir()
+            kde_env2 = {**kde_env, "HOME": str(kde_home2)}
+            out_kde_init_conf = io.StringIO()
+            with (
+                mock.patch.object(cli_mod.sys, "platform", "linux"),
+                mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=False),
+                mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
+                mock.patch("agent_voice_input._tmux.resolve_tmux_bin", return_value=""),
+                mock.patch(
+                    "agent_voice_input.linux_hotkeys.setup_kde_hotkeys",
+                    return_value={
+                        "ok": False,
+                        "error": "hotkey_conflict",
+                        "conflicts": [
+                            {
+                                "slot": "cancel",
+                                "source": "External App",
+                                "component": "ext.desktop",
+                                "binding": "Shift+F9",
+                            }
+                        ],
+                        "suggested_binding": "Meta+Shift+V",
+                        "paths": [],
+                    },
+                ),
+                mock.patch("sys.stdout", out_kde_init_conf),
+            ):
+                self.assertEqual(
+                    cli_mod._cmd_init(env=kde_env2, home_dir=kde_home2, setup_hotkey=True),
+                    0,
+                )
+            init_conf_txt = out_kde_init_conf.getvalue()
+            self.assertIn('--cancel-binding "Meta+Shift+V"', init_conf_txt)
+            self.assertIn("--no-cancel", init_conf_txt)
+            self.assertNotIn("--binding ", init_conf_txt)
 
     def test_doctor_kde_real_hotkey_status_and_no_gsettings_required(self) -> None:
         with tempfile.TemporaryDirectory() as td:

@@ -705,7 +705,7 @@ def _parse_gnome_accel(accel: str) -> tuple[list[str], str] | None:
         canon_key = key_low
     elif key_low in _GNOME_KEY_ALIASES:
         canon_key = _GNOME_KEY_ALIASES[key_low]
-    elif key_low.startswith("f") and key_low[1:].isdigit() and 1 <= int(key_low[1:]) <= 24:
+    elif key_low.startswith("f") and key_low[1:].isascii() and key_low[1:].isdigit() and 1 <= int(key_low[1:]) <= 24:
         canon_key = f"F{int(key_low[1:])}"
     else:
         canon_key = key_low
@@ -947,7 +947,7 @@ def parse_accel_to_qt_key(accel: str) -> int | None:
         base_code = ord(key_tok.upper())
     elif len(key_tok) == 1 and key_tok.isascii() and key_tok.isdigit():
         base_code = ord(key_tok)
-    elif key_low.startswith("f") and key_low[1:].isdigit():
+    elif key_low.startswith("f") and key_low[1:].isascii() and key_low[1:].isdigit():
         fn = int(key_low[1:])
         if not (1 <= fn <= 24):
             return None
@@ -962,17 +962,31 @@ def parse_accel_to_qt_key(accel: str) -> int | None:
     return base_code | mod_bits
 
 
+def format_kde_key_sequence_tuple(seq: Sequence[int]) -> str:
+    """Serialize a 1..4 stroke Qt key sequence as a 4-element ``(ai)`` tuple ``([k0, k1, k2, k3],)``.
+
+    REDLINE: Always emits 4 elements; 1-element arrays crash KF5 ``kglobalaccel5`` / KWin.
+    """
+    strokes = list(seq)
+    if not (1 <= len(strokes) <= 4):
+        raise ValueError(f"invalid Qt key sequence length: {len(strokes)}")
+    padded = [0, 0, 0, 0]
+    for idx, k in enumerate(strokes):
+        if isinstance(k, bool) or not isinstance(k, int) or k <= 0:
+            raise ValueError(f"invalid Qt key code: {k!r}")
+        padded[idx] = k
+    return f"([{padded[0]}, {padded[1]}, {padded[2]}, {padded[3]}],)"
+
+
 def format_kde_key_tuple(qt_key: int) -> str:
     """Serialize a Qt key code as a 4-element ``(ai)`` QKeySequence tuple ``([qt_key, 0, 0, 0],)``.
 
     REDLINE: Always emits 4 elements; 1-element arrays crash KF5 ``kglobalaccel5`` / KWin.
     """
-    if isinstance(qt_key, bool) or not isinstance(qt_key, int) or qt_key <= 0:
-        raise ValueError(f"invalid Qt key code: {qt_key!r}")
-    return f"([{qt_key}, 0, 0, 0],)"
+    return format_kde_key_sequence_tuple((qt_key,))
 
 
-def qt_key_to_display_label(qt_key: int) -> str:
+def qt_key_to_display_label(qt_key: int, *, fallback_hex: bool = False) -> str:
     """Convert a Qt key code (e.g. ``16777272`` -> ``'F9'``, ``50331704`` -> ``'Shift+F9'``) to a label."""
     if isinstance(qt_key, bool) or not isinstance(qt_key, int) or qt_key <= 0:
         return ""
@@ -983,6 +997,10 @@ def qt_key_to_display_label(qt_key: int) -> str:
         key_label = chr(base)
     elif base in _QT_CODE_TO_DISPLAY:
         key_label = _QT_CODE_TO_DISPLAY[base]
+    elif fallback_hex:
+        if base == 0:
+            return f"0x{qt_key:x}"
+        key_label = f"0x{base:x}"
     else:
         return ""
 
@@ -997,6 +1015,12 @@ def qt_key_to_display_label(qt_key: int) -> str:
         parts.append("Shift")
     parts.append(key_label)
     return "+".join(parts)
+
+
+def qt_key_sequence_to_display_label(seq: Sequence[int]) -> str:
+    """Format a 1..4 stroke Qt key sequence (preserving multi-chord & hex fallback for unmapped keys)."""
+    labels = [lbl for k in seq if (lbl := qt_key_to_display_label(k, fallback_hex=True))]
+    return ", ".join(labels)
 
 
 def normalize_kde_accel(accel: str) -> str:
@@ -1099,9 +1123,9 @@ def parse_kde_action_list(output: str) -> tuple[str, str, str, str] | None:
     return (items[0], items[1], items[2], items[3])
 
 
-def parse_kde_shortcut_keys(output: str) -> list[int]:
-    """Parse ``gdbus call ... org.kde.KGlobalAccel.shortcutKeys`` output, filtering ``key <= 0``."""
-    keys: list[int] = []
+def parse_kde_shortcut_sequences(output: str) -> list[tuple[int, ...]]:
+    """Parse ``gdbus call ... org.kde.KGlobalAccel.shortcutKeys`` into positive 1..4 stroke sequences."""
+    seqs: list[tuple[int, ...]] = []
     for m in _KDE_KEYSEQ_TUPLE_RE.finditer(output or ""):
         inner = m.group(1).strip()
         if not inner:
@@ -1111,9 +1135,20 @@ def parse_kde_shortcut_keys(output: str) -> list[int]:
             nums = [int(p) for p in raw_parts if p]
         except ValueError:
             continue
-        if nums and nums[0] > 0:
-            keys.append(nums[0])
-    return keys
+        if not nums or nums[0] <= 0:
+            continue
+        strokes: list[int] = []
+        for n in nums[:4]:
+            if n <= 0:
+                break
+            strokes.append(n)
+        seqs.append(tuple(strokes))
+    return seqs
+
+
+def parse_kde_shortcut_keys(output: str) -> list[int]:
+    """Parse ``gdbus call ... org.kde.KGlobalAccel.shortcutKeys`` output, filtering ``key <= 0``."""
+    return [seq[0] for seq in parse_kde_shortcut_sequences(output)]
 
 
 def is_kde_no_such_component_error(stderr: str) -> bool:
@@ -1169,6 +1204,7 @@ __all__ = [
     "format_kde_accel_for_display",
     "format_kde_desktop_entry",
     "format_kde_exec_line",
+    "format_kde_key_sequence_tuple",
     "format_kde_key_tuple",
     "is_bluetooth_source",
     "is_kde_no_such_component_error",
@@ -1186,12 +1222,14 @@ __all__ = [
     "parse_gsettings_str_list",
     "parse_kde_action_list",
     "parse_kde_shortcut_keys",
+    "parse_kde_shortcut_sequences",
     "parse_pactl_default_source",
     "parse_pactl_short_sources",
     "parse_pactl_sources",
     "parse_x11_keymap_held_modifiers",
     "parse_xprop_active_window",
     "parse_xprop_window_props",
+    "qt_key_sequence_to_display_label",
     "qt_key_to_display_label",
     "remove_gnome_custom_keybinding_paths",
     "resolve_wayland_socket_path",

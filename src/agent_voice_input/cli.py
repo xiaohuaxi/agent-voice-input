@@ -799,6 +799,35 @@ def _ensure_tmux_conf_hotkey(tmux_conf: Path, env: Mapping[str, str]) -> str:
     return "updated" if existed else "created"
 
 
+def _format_hotkey_conflict_suggestion(res: Mapping[str, Any], *, is_kde: bool) -> str:
+    conflict_slots = {
+        str(c.get("slot") or "").strip().lower() for c in (res.get("conflicts") or [])
+    }
+    suggested = str(res.get("suggested_binding") or "").strip()
+    suggested_cancel = str(res.get("suggested_cancel_binding") or "").strip()
+    default_toggle = "Meta+Shift+V" if is_kde else "<Super><Shift>v"
+    default_cancel = "Meta+Shift+X" if is_kde else "<Super><Shift>x"
+
+    if conflict_slots == {"cancel"}:
+        alt_cancel = suggested_cancel or suggested or default_cancel
+        return (
+            f"'agent-voice-input hotkey setup --cancel-binding \"{alt_cancel}\"' "
+            "or 'agent-voice-input hotkey setup --no-cancel'"
+        )
+    if "toggle" in conflict_slots and "cancel" in conflict_slots:
+        alt_toggle = suggested or default_toggle
+        alt_cancel = suggested_cancel or (default_cancel if default_cancel != alt_toggle else "")
+        if alt_cancel and alt_cancel != alt_toggle:
+            return (
+                f"'agent-voice-input hotkey setup --binding \"{alt_toggle}\" "
+                f"--cancel-binding \"{alt_cancel}\"' "
+                f"(or 'agent-voice-input hotkey setup --binding \"{alt_toggle}\" --no-cancel')"
+            )
+        return f"'agent-voice-input hotkey setup --binding \"{alt_toggle}\" --no-cancel'"
+    alt_toggle = suggested or default_toggle
+    return f"'agent-voice-input hotkey setup --binding \"{alt_toggle}\"'"
+
+
 def _cmd_hotkey(
     *,
     action: str,
@@ -997,27 +1026,17 @@ def _cmd_hotkey(
                     f"  - {conf.get('slot')}: {conf.get('binding')} conflicts with {conf.get('source')}{comp_note}",
                     file=sys.stderr,
                 )
+            fix_cmd = _format_hotkey_conflict_suggestion(res, is_kde=is_kde)
             if is_kde:
                 if res.get("force_rejected"):
                     print(
                         "Note: KDE refuses to overwrite external component shortcuts even with --force.",
                         file=sys.stderr,
                     )
-                suggested = str(res.get("suggested_binding") or "").strip()
-                if suggested:
-                    print(
-                        f"Fix: choose a free shortcut, e.g. 'agent-voice-input hotkey setup --binding \"{suggested}\"'",
-                        file=sys.stderr,
-                    )
-                else:
-                    print(
-                        "Fix: choose another key (e.g. 'agent-voice-input hotkey setup --binding \"Meta+Shift+V\"')",
-                        file=sys.stderr,
-                    )
+                print(f"Fix: choose a free shortcut, e.g. {fix_cmd}", file=sys.stderr)
             else:
                 print(
-                    "Fix: choose another key (e.g. 'agent-voice-input hotkey setup --binding \"<Super><Shift>v\"') "
-                    "or pass --force to override.",
+                    f"Fix: choose another key (e.g. {fix_cmd}) or pass --force to override.",
                     file=sys.stderr,
                 )
             return 1
@@ -1631,13 +1650,11 @@ def _init_linux_desktop_shortcuts(
                     )
                 )
         elif hk_res.get("error") == "hotkey_conflict":
-            suggested = str(hk_res.get("suggested_binding") or "").strip()
-            alt_key = suggested or ("Meta+Shift+V" if is_kde else "<Super><Shift>v")
+            fix_cmd = _format_hotkey_conflict_suggestion(hk_res, is_kde=is_kde)
             print(
                 _kv_line(
                     "Warning",
-                    f"{desktop_label} default shortcut conflicts with an existing binding; "
-                    f"run 'agent-voice-input hotkey setup --binding \"{alt_key}\"'",
+                    f"{desktop_label} default shortcut conflicts with an existing binding; run {fix_cmd}",
                 )
             )
         else:

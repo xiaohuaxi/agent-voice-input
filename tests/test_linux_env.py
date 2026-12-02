@@ -72,6 +72,7 @@ from agent_voice_input.linux_env import (  # noqa: E402
     format_kde_accel_for_display,
     format_kde_desktop_entry,
     format_kde_exec_line,
+    format_kde_key_sequence_tuple,
     format_kde_key_tuple,
     is_bluetooth_source,
     is_kde_no_such_component_error,
@@ -89,12 +90,14 @@ from agent_voice_input.linux_env import (  # noqa: E402
     parse_gsettings_str_list,
     parse_kde_action_list,
     parse_kde_shortcut_keys,
+    parse_kde_shortcut_sequences,
     parse_pactl_default_source,
     parse_pactl_short_sources,
     parse_pactl_sources,
     parse_x11_keymap_held_modifiers,
     parse_xprop_active_window,
     parse_xprop_window_props,
+    qt_key_sequence_to_display_label,
     qt_key_to_display_label,
     remove_gnome_custom_keybinding_paths,
     resolve_wayland_socket_path,
@@ -552,11 +555,18 @@ class GnomeGsettingsAndGdbusTests(unittest.TestCase):
         # Strictly 4-element tuple (REDLINE: prevents KF5 KCrash)
         self.assertEqual(format_kde_key_tuple(16777272), "([16777272, 0, 0, 0],)")
         self.assertEqual(format_kde_key_tuple(50331704), "([50331704, 0, 0, 0],)")
+        self.assertEqual(
+            format_kde_key_sequence_tuple((QT_CTRL_MOD | ord("K"), QT_CTRL_MOD | ord("C"))),
+            f"([{QT_CTRL_MOD | ord('K')}, {QT_CTRL_MOD | ord('C')}, 0, 0],)",
+        )
         for bad_qt in (0, -1, True, False, "16777272"):
             with self.assertRaises(ValueError):
                 format_kde_key_tuple(bad_qt)  # type: ignore[arg-type]
+        for bad_seq in ((), (1, 2, 3, 4, 5), (16777272, 0)):
+            with self.assertRaises(ValueError):
+                format_kde_key_sequence_tuple(bad_seq)
 
-        # Display label & normalization round-trips
+        # Display label & normalization round-trips (incl. fallback_hex and multi-chord)
         self.assertEqual(qt_key_to_display_label(16777272), "F9")
         self.assertEqual(qt_key_to_display_label(50331704), "Shift+F9")
         self.assertEqual(qt_key_to_display_label(meta_shift_v), "Meta+Shift+V")
@@ -570,11 +580,27 @@ class GnomeGsettingsAndGdbusTests(unittest.TestCase):
         self.assertEqual(qt_key_to_display_label(-5), "")
         self.assertEqual(qt_key_to_display_label(True), "")  # type: ignore[arg-type]
         self.assertEqual(qt_key_to_display_label(0x01009999), "")
+        self.assertEqual(qt_key_to_display_label(0x01000080, fallback_hex=True), "0x1000080")
+        self.assertEqual(
+            qt_key_to_display_label(QT_CTRL_MOD | 0x01000080, fallback_hex=True),
+            "Ctrl+0x1000080",
+        )
+        self.assertEqual(qt_key_to_display_label(QT_CTRL_MOD, fallback_hex=True), f"0x{QT_CTRL_MOD:x}")
+        self.assertEqual(
+            qt_key_sequence_to_display_label((QT_CTRL_MOD | ord("K"), QT_CTRL_MOD | ord("C"))),
+            "Ctrl+K, Ctrl+C",
+        )
+        self.assertEqual(qt_key_sequence_to_display_label((0x01000080,)), "0x1000080")
+        self.assertEqual(qt_key_sequence_to_display_label(()), "")
 
         self.assertEqual(normalize_kde_accel("<Super><Shift>v"), "Meta+Shift+V")
         self.assertEqual(normalize_kde_accel("<Shift>f9"), "Shift+F9")
         self.assertEqual(format_kde_accel_for_display("<Primary><Alt>f9"), "Ctrl+Alt+F9")
         self.assertEqual(normalize_kde_accel("bad+key"), "")
+
+        # Non-ASCII digits in function key names (e.g. F²) MUST NOT raise ValueError
+        self.assertEqual(normalize_gnome_accel("<Super>F²"), "<Super>f²")
+        self.assertEqual(normalize_gnome_accel("F²"), "f²")
 
         # Invalid / malformed / unsupported accelerators
         for bad in (
@@ -595,6 +621,8 @@ class GnomeGsettingsAndGdbusTests(unittest.TestCase):
             "UnknownMod+A",
             "F0",
             "F25",
+            "F²",
+            "Ctrl+F²",
             "Ctrl+K, Ctrl+C",
             "Ctrl+NotAKey",
         ):
@@ -697,6 +725,15 @@ class GnomeGsettingsAndGdbusTests(unittest.TestCase):
                 "([([16777272, 0, 0, 0],), ([0, 0, 0, 0],), ([16777273, 0, 0, 0],)],)"
             ),
             [16777272, 16777273],
+        )
+        # Multi-chord sequences preserve all positive strokes (up to 4)
+        k_ctrl_k = QT_CTRL_MOD | ord("K")
+        k_ctrl_c = QT_CTRL_MOD | ord("C")
+        self.assertEqual(
+            parse_kde_shortcut_sequences(
+                f"([([{k_ctrl_k}, {k_ctrl_c}, 0, 0],), ([0, 0, 0, 0],), ([1, 2, 3, 4],)],)"
+            ),
+            [(k_ctrl_k, k_ctrl_c), (1, 2, 3, 4)],
         )
 
         self.assertTrue(

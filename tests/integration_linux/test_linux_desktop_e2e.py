@@ -300,6 +300,37 @@ def _start_isolated_pipewire_pulse(
     os.chmod(pa_dir, 0o700)
     sock_path = pa_dir / "native"
 
+    # Disable WirePlumber ALSA/Bluetooth hardware discovery inside the isolated XDG_CONFIG_HOME
+    # (covers both WirePlumber 0.4 Lua config on Ubuntu 22.04 and 0.5 SPA-JSON config on 24.04+).
+    xdg_cfg = Path(base_env["XDG_CONFIG_HOME"])
+    wp_lua_main = xdg_cfg / "wireplumber" / "main.lua.d"
+    wp_lua_main.mkdir(parents=True, exist_ok=True)
+    (wp_lua_main / "99-disable-alsa.lua").write_text(
+        "alsa_monitor.enabled = false\n",
+        encoding="utf-8",
+    )
+    wp_lua_bt = xdg_cfg / "wireplumber" / "bluetooth.lua.d"
+    wp_lua_bt.mkdir(parents=True, exist_ok=True)
+    (wp_lua_bt / "99-disable-bluez.lua").write_text(
+        "bluez_monitor.enabled = false\n",
+        encoding="utf-8",
+    )
+    wp_conf_d = xdg_cfg / "wireplumber" / "wireplumber.conf.d"
+    wp_conf_d.mkdir(parents=True, exist_ok=True)
+    (wp_conf_d / "99-disable-alsa.conf").write_text(
+        "wireplumber.profiles = {\n"
+        "  main = {\n"
+        "    monitor.alsa = disabled\n"
+        "    monitor.alsa-midi = disabled\n"
+        "    monitor.bluez = disabled\n"
+        "    monitor.bluez-midi = disabled\n"
+        "    monitor.v4l2 = disabled\n"
+        "    monitor.libcamera = disabled\n"
+        "  }\n"
+        "}\n",
+        encoding="utf-8",
+    )
+
     pw_runner = tmp_dir / "run_pipewire_pulse.sh"
     pw_runner.write_text(
         "#!/bin/sh\n"
@@ -2593,11 +2624,18 @@ class TestLinuxDesktopE2E(unittest.TestCase):
 
         # 3. Wait for kglobalaccel5 delayed flush (~500ms), restart daemon, verify persistence!
         cfg_rc = Path(kde_env["XDG_CONFIG_HOME"]) / "kglobalshortcutsrc"
+
+        def _cfg_has_both_slots() -> bool:
+            if not cfg_rc.is_file():
+                return False
+            txt = cfg_rc.read_text(encoding="utf-8", errors="replace")
+            return (KDE_TOGGLE_COMPONENT in txt) and (KDE_CANCEL_COMPONENT in txt)
+
         _wait_until(
-            lambda: cfg_rc.is_file() and KDE_TOGGLE_COMPONENT in cfg_rc.read_text(encoding="utf-8", errors="replace"),
+            _cfg_has_both_slots,
             timeout=5.0,
             interval=0.1,
-            desc="kglobalshortcutsrc flushed to disk",
+            desc="kglobalshortcutsrc flushed both slots to disk",
         )
         _stop_kglobalaccel(kga1)
         kga2 = _start_kglobalaccel()
@@ -2676,28 +2714,37 @@ class TestLinuxDesktopE2E(unittest.TestCase):
         self.assertEqual(data_conf["conflicts"][0]["component"], ext_comp)
         self.assertTrue(data_conf.get("suggested_binding"), f"missing suggested_binding: {data_conf!r}")
 
-        # Verify external F10 and our F9 are both intact
-        r_al_ext = subprocess.run(
-            [
-                gdbus_bin,
-                "call",
-                "--session",
-                "--dest",
-                "org.kde.kglobalaccel",
-                "--object-path",
-                "/kglobalaccel",
-                "--method",
-                "org.kde.KGlobalAccel.actionList",
-                "([16777273, 0, 0, 0],)",
-            ],
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            env=kde_env,
-            timeout=5.0,
-            check=True,
-        )
-        self.assertEqual((parse_kde_action_list(r_al_ext.stdout) or ("",))[0], ext_comp)
+        # Verify external F10 and our own F9 / Shift+F9 are all intact
+        for qt_code, expected_comp, label in (
+            (16777273, ext_comp, "external F10"),
+            (16777272, KDE_TOGGLE_COMPONENT, "owned F9"),
+            (50331704, KDE_CANCEL_COMPONENT, "owned Shift+F9"),
+        ):
+            r_al_chk = subprocess.run(
+                [
+                    gdbus_bin,
+                    "call",
+                    "--session",
+                    "--dest",
+                    "org.kde.kglobalaccel",
+                    "--object-path",
+                    "/kglobalaccel",
+                    "--method",
+                    "org.kde.KGlobalAccel.actionList",
+                    f"([{qt_code}, 0, 0, 0],)",
+                ],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                env=kde_env,
+                timeout=5.0,
+                check=True,
+            )
+            self.assertEqual(
+                (parse_kde_action_list(r_al_chk.stdout) or ("",))[0],
+                expected_comp,
+                f"{label} unexpectedly altered after conflict: {r_al_chk.stdout!r}",
+            )
 
         # Clean up external test component
         subprocess.run(
@@ -2747,6 +2794,22 @@ class TestLinuxDesktopE2E(unittest.TestCase):
         self.assertTrue(data_v2.get("ok"), data_v2)
         self.assertIn("avi home v2's", data_v2["toggle_command"])
         self.assertIn("avi home v2's", t_desktop.read_text(encoding="utf-8"))
+
+        p_st_v2 = subprocess.run(
+            [sys.executable, str(BIN_CLI), "hotkey", "status", "--json"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            env=kde_env_v2,
+            timeout=10.0,
+            check=False,
+        )
+        self.assertEqual(p_st_v2.returncode, 0, f"KDE status after Exec= refresh failed: {p_st_v2.stdout!r}")
+        data_st_v2 = json.loads(p_st_v2.stdout)
+        self.assertTrue(data_st_v2.get("configured"), data_st_v2)
+        self.assertEqual(data_st_v2["toggle"]["binding"], "F9")
+        self.assertEqual(data_st_v2["cancel"]["binding"], "Shift+F9")
+        self.assertIn("avi home v2's", data_st_v2["toggle"]["command"])
 
         # 6. Live gdbus HUD captures 🔴 recording prefix with F9 & survives ExcessNotificationGeneration without backoff
         plat = LinuxPlatform(Config(ui=UiConfig(language="zh")), env=kde_env_v2)
@@ -2811,8 +2874,19 @@ class TestLinuxDesktopE2E(unittest.TestCase):
         self.assertFalse(t_desktop.exists(), "toggle .desktop still exists after remove")
         self.assertFalse(c_desktop.exists(), "cancel .desktop still exists after remove")
 
-        # Wait ~0.7s for kglobalaccel5 delayed cleanup flush before restart
-        time.sleep(0.8)
+        # Wait for kglobalaccel5 delayed cleanup flush to persist removal into kglobalshortcutsrc
+        def _cfg_removed_both_slots() -> bool:
+            if not cfg_rc.is_file():
+                return True
+            txt = cfg_rc.read_text(encoding="utf-8", errors="replace")
+            return (KDE_TOGGLE_COMPONENT not in txt) and (KDE_CANCEL_COMPONENT not in txt)
+
+        _wait_until(
+            _cfg_removed_both_slots,
+            timeout=5.0,
+            interval=0.1,
+            desc="kglobalshortcutsrc flushed removal of both slots",
+        )
         _stop_kglobalaccel(kga2)
         _start_kglobalaccel()
 

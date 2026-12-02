@@ -1077,7 +1077,7 @@ class LinuxPlatform:
                 if st.get("configured"):
                     raw_b = str((st.get("toggle") or {}).get("binding") or "")
                     self._hotkey_label = (
-                        format_kde_accel_for_display(raw_b)
+                        (format_kde_accel_for_display(raw_b) or raw_b)
                         if is_kde
                         else format_gnome_accel_for_display(raw_b)
                     )
