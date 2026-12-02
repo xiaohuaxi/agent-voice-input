@@ -18,7 +18,7 @@ import time
 from typing import Any, Callable, Mapping, Protocol
 
 from .audio_proc import pack_pcm16_mono_wav, resolve_ffmpeg_bin
-from .cancel import CancelToken, OperationCancelled, deadline_after
+from .cancel import CancelToken, OperationCancelled, deadline_after, step_timeout
 from .config import Config, ConfigError, normalize_ui_position, redact_secrets
 from .hud import (
     default_hud_duration_ms,
@@ -2332,7 +2332,12 @@ class JsonlShimMixin:
         """
         return None
 
-    def close(self) -> None:
+    def _cancel_recording_for_close(self, deadline: float | None) -> None:
+        del deadline
+        if (cancel := getattr(self, "cancel_recording", None)) is not None:
+            cancel()
+
+    def close(self, *, deadline: float | None = None) -> None:
         with self._shim_lock:
             self._closed = True
             self._close_evt.set()
@@ -2341,9 +2346,9 @@ class JsonlShimMixin:
             self._event_q.put(None)
         self._stop_level_streamer()
         if ev_worker is not None and ev_worker.is_alive() and ev_worker is not threading.current_thread():
-            ev_worker.join(timeout=1.0)
-        if (cancel := getattr(self, "cancel_recording", None)) is not None:
-            cancel()
+            ev_join_to = (step_timeout(1.0, deadline, min_sec=0.05) or 0.05) if deadline is not None else 1.0
+            ev_worker.join(timeout=ev_join_to)
+        self._cancel_recording_for_close(deadline)
         with self._shim_lock:
             proc, self._shim = self._shim, None
             writer, self._shim_writer = self._shim_writer, None
@@ -2361,11 +2366,14 @@ class JsonlShimMixin:
             self._shim_caps = frozenset()
             self._shim_cond.notify_all()
         if proc is not None and proc.poll() is None and writer is not None:
-            if writer.close(send_quit=True, timeout_sec=0.25):
-                try:
-                    proc.wait(timeout=2.0)
-                except Exception:
-                    pass
+            quit_to = (step_timeout(0.25, deadline, min_sec=0.02) or 0.02) if deadline is not None else 0.25
+            if writer.close(send_quit=True, timeout_sec=quit_to):
+                wait_to = step_timeout(2.0, deadline, min_sec=0.05) if deadline is not None else 2.0
+                if wait_to is not None:
+                    try:
+                        proc.wait(timeout=wait_to)
+                    except Exception:
+                        pass
         self._reap_owned_shim(proc)
         for sw in stragglers:
             if sw is not writer:

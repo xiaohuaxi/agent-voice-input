@@ -1546,5 +1546,644 @@ class TestNestedTimeoutBudgetInvariants(unittest.TestCase):
                 plat.get_foreground_window(hint=hint)
 
 
+class TestPhase1BStructuralContracts(unittest.TestCase):
+    """Low-maintenance, high-signal AST redlines and shutdown/Linux/IPC budget contracts."""
+
+    def test_hot_paths_never_reference_cold_probes(self) -> None:
+        hot_methods = {"get_foreground_window", "deliver_text", "start_recording"}
+        banned_refs = {"probe_wsl_host", "compile_mac_shim"}
+        for fname in ("platform_wsl.py", "platform_macos.py"):
+            tree = ast.parse((PKG_DIR / fname).read_text(encoding="utf-8"), fname)
+            found_methods: set[str] = set()
+            for node in ast.walk(tree):
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name in hot_methods:
+                    found_methods.add(node.name)
+                    for sub in ast.walk(node):
+                        if isinstance(sub, ast.Name) and sub.id in banned_refs:
+                            self.fail(f"{fname}:{sub.lineno} hot method {node.name}() references {sub.id}")
+                        if isinstance(sub, ast.Attribute) and sub.attr in banned_refs:
+                            self.fail(f"{fname}:{sub.lineno} hot method {node.name}() references .{sub.attr}")
+            self.assertEqual(found_methods, hot_methods, f"missing hot methods in {fname}")
+
+    def test_sqlite_connect_restricted_to_single_readonly_entrypoint_and_remote_probe(self) -> None:
+        violations: list[str] = []
+        for py_path in sorted(PKG_DIR.rglob("*.py")):
+            if py_path.name == "_remote_probe.py":
+                continue
+            tree = ast.parse(py_path.read_text(encoding="utf-8"), str(py_path))
+            # Track enclosing function for every node
+            parents: dict[int, ast.AST] = {}
+            for parent in ast.walk(tree):
+                for child in ast.iter_child_nodes(parent):
+                    parents[id(child)] = parent
+            for node in ast.walk(tree):
+                if not isinstance(node, ast.Call):
+                    continue
+                func = node.func
+                is_sqlite_connect = (
+                    isinstance(func, ast.Attribute)
+                    and func.attr == "connect"
+                    and isinstance(func.value, ast.Name)
+                    and func.value.id == "sqlite3"
+                )
+                if not is_sqlite_connect:
+                    continue
+                enclosing = ""
+                cur: ast.AST | None = node
+                while cur is not None:
+                    if isinstance(cur, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                        enclosing = cur.name
+                        break
+                    cur = parents.get(id(cur))
+                if not (py_path.name == "workspace_ctx.py" and enclosing == "_open_readonly_sqlite"):
+                    violations.append(f"{py_path.name}:{node.lineno} (in {enclosing or '<module>'})")
+        self.assertEqual(violations, [], f"direct sqlite3.connect() outside allowed entrypoints: {violations}")
+
+    def test_shim_rpc_default_allow_retry_is_false(self) -> None:
+        from agent_voice_input.platform_common import JsonlShimMixin
+
+        sig = inspect.signature(JsonlShimMixin._shim_rpc)
+        self.assertIn("allow_retry", sig.parameters)
+        self.assertIs(sig.parameters["allow_retry"].default, False)
+
+    def test_platform_macos_has_no_fg_tls_or_threading_local(self) -> None:
+        tree = ast.parse((PKG_DIR / "platform_macos.py").read_text(encoding="utf-8"), "platform_macos.py")
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Name) and node.id == "_fg_tls":
+                self.fail(f"platform_macos.py:{node.lineno} must not reference _fg_tls")
+            if isinstance(node, ast.Attribute) and node.attr == "_fg_tls":
+                self.fail(f"platform_macos.py:{node.lineno} must not reference ._fg_tls")
+            if (
+                isinstance(node, ast.Attribute)
+                and node.attr == "local"
+                and isinstance(node.value, ast.Name)
+                and node.value.id == "threading"
+            ):
+                self.fail(f"platform_macos.py:{node.lineno} must not use threading.local")
+
+    def test_entry_cli_shared_ipc_timeouts_and_zero_heavy_or_pkg_imports(self) -> None:
+        from agent_voice_input import _entry as entry_mod
+        from agent_voice_input import cli as cli_mod
+
+        self.assertIs(cli_mod.FAST_IPC_TIMEOUTS, entry_mod.FAST_IPC_TIMEOUTS)
+        self.assertEqual(set(entry_mod.FAST_IPC_TIMEOUTS.keys()), {"toggle", "cancel"})
+        self.assertGreater(entry_mod.FAST_IPC_TIMEOUTS["toggle"], entry_mod.FAST_IPC_TIMEOUTS["cancel"])
+
+        # _entry.py top-level imports must remain strictly limited to `sys` + zero-import package root constants
+        entry_tree = ast.parse((PKG_DIR / "_entry.py").read_text(encoding="utf-8"), "_entry.py")
+        top_imports: list[str] = []
+        for stmt in entry_tree.body:
+            if isinstance(stmt, ast.Import):
+                top_imports.extend(alias.name for alias in stmt.names)
+            elif isinstance(stmt, ast.ImportFrom):
+                top_imports.append(f"from {'.' * stmt.level}{stmt.module or ''}")
+        self.assertEqual(top_imports, ["sys", "from ."])
+
+        # Inside _entry.py functions, only lightweight stdlib + deferred cli.main in main()
+        allowed_entry_local = {"json", "os", "socket", "time"}
+        for node in ast.walk(entry_tree):
+            if isinstance(node, ast.FunctionDef):
+                for sub in ast.walk(node):
+                    if isinstance(sub, ast.Import):
+                        for alias in sub.names:
+                            self.assertIn(
+                                alias.name,
+                                allowed_entry_local,
+                                f"_entry.py:{sub.lineno} imports heavy module {alias.name!r}",
+                            )
+                    elif isinstance(sub, ast.ImportFrom):
+                        self.assertEqual(node.name, "main", f"unexpected ImportFrom in _entry.{node.name}")
+                        self.assertEqual(sub.module, "agent_voice_input.cli")
+
+        # cli.py must import FAST_IPC_TIMEOUTS from the shared zero-import package root
+        cli_tree = ast.parse((PKG_DIR / "cli.py").read_text(encoding="utf-8"), "cli.py")
+        cli_imports_fast = any(
+            isinstance(n, ast.ImportFrom)
+            and n.level == 1
+            and n.module is None
+            and any(a.name == "FAST_IPC_TIMEOUTS" for a in n.names)
+            for n in ast.walk(cli_tree)
+        )
+        self.assertTrue(cli_imports_fast, "cli.py must import shared FAST_IPC_TIMEOUTS from .")
+
+        # _remote_probe.py must stay 100% self-contained (zero package-internal imports)
+        rp_tree = ast.parse((PKG_DIR / "_remote_probe.py").read_text(encoding="utf-8"), "_remote_probe.py")
+        for node in ast.walk(rp_tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    self.assertFalse(
+                        alias.name.startswith("agent_voice_input"),
+                        f"_remote_probe.py:{node.lineno} imports package module {alias.name}",
+                    )
+            elif isinstance(node, ast.ImportFrom):
+                self.assertEqual(
+                    node.level, 0, f"_remote_probe.py:{node.lineno} must not use relative imports"
+                )
+                mod = node.module or ""
+                self.assertFalse(
+                    mod.startswith("agent_voice_input"),
+                    f"_remote_probe.py:{node.lineno} imports package module {mod}",
+                )
+
+    def test_shutdown_and_linux_budget_invariants(self) -> None:
+        from agent_voice_input import cli as cli_mod
+        from agent_voice_input import control_ipc as ipc_mod
+        from agent_voice_input import daemon as daemon_mod
+        from agent_voice_input import daemon_pipeline as dp_mod
+        from agent_voice_input import linux_hotkeys as lhk_mod
+        from agent_voice_input import platform_linux as linux_mod
+
+        # Shutdown single source of truth & outer > inner invariants
+        self.assertEqual(ipc_mod.DAEMON_CLOSE_BUDGET_SEC, 12.0)
+        self.assertEqual(
+            ipc_mod.DAEMON_STOP_GRACEFUL_TIMEOUT_SEC,
+            ipc_mod.DAEMON_CLOSE_BUDGET_SEC + 3.0,
+        )
+        sig_stop = inspect.signature(cli_mod._cmd_stop)
+        self.assertEqual(
+            float(sig_stop.parameters["graceful_timeout_sec"].default),
+            ipc_mod.DAEMON_STOP_GRACEFUL_TIMEOUT_SEC,
+        )
+        self.assertEqual(
+            float(sig_stop.parameters["term_timeout_sec"].default),
+            ipc_mod.DAEMON_STOP_TERM_TIMEOUT_SEC,
+        )
+        self.assertGreater(
+            ipc_mod.DAEMON_STOP_GRACEFUL_TIMEOUT_SEC,
+            ipc_mod.DAEMON_CLOSE_BUDGET_SEC,
+        )
+        self.assertGreater(
+            ipc_mod.DAEMON_CLOSE_BUDGET_SEC,
+            daemon_mod._CLOSE_JOIN_TIMEOUT_SEC + daemon_mod._PLATFORM_CLOSE_RESERVE_SEC,
+        )
+        self.assertGreaterEqual(dp_mod.ONCE_ARCHIVE_WAIT_SAFETY_SEC, 10.0)
+        self.assertGreaterEqual(dp_mod.LOCAL_OPTIONAL_CONTEXT_SOFT_CAP_SEC, 2.0)
+        self.assertLessEqual(dp_mod.LOCAL_OPTIONAL_CONTEXT_SOFT_CAP_SEC, 3.0)
+
+        # Linux focus, delivery, probe, and hotkeys budget invariants
+        origin_outer = daemon_mod.VoiceInputDaemon._origin_resolve_timeout_sec
+        self.assertLess(linux_mod.LINUX_FG_PROBE_BUDGET_SEC, origin_outer)
+        self.assertGreaterEqual(linux_mod.LINUX_DELIVER_BUDGET_SEC, 5.0)
+        self.assertGreaterEqual(
+            linux_mod.LINUX_PROBE_HOST_BUDGET_SEC, linux_mod.LINUX_FG_PROBE_BUDGET_SEC
+        )
+        self.assertLessEqual(
+            linux_mod.LINUX_FFMPEG_STARTUP_TIMEOUT_SEC,
+            linux_mod.LINUX_BT_FFMPEG_STARTUP_TIMEOUT_SEC,
+        )
+        self.assertGreater(lhk_mod._DEFAULT_GSETTINGS_BUDGET_SEC, 0.0)
+        self.assertGreater(lhk_mod._DEFAULT_KDE_STATUS_BUDGET_SEC, 0.0)
+        self.assertGreater(
+            lhk_mod._DEFAULT_KDE_SETUP_BUDGET_SEC,
+            lhk_mod._KDE_ROLLBACK_BUDGET_SEC + lhk_mod._KDE_UNLOAD_POLL_TIMEOUT_SEC,
+        )
+
+    def test_except_base_exception_audit_never_silently_swallows_operation_cancelled(self) -> None:
+        # Audited non-raising boundaries that store exceptions for caller-thread re-raise or startup cleanup
+        audited_non_raising = {
+            ("http_transport.py", "_worker"),
+            ("daemon_pipeline.py", "_bg"),
+            ("platform_macos.py", "start_recording"),
+        }
+        seen_non_raising: set[tuple[str, str]] = set()
+        violations: list[str] = []
+
+        for py_path in sorted(PKG_DIR.rglob("*.py")):
+            tree = ast.parse(py_path.read_text(encoding="utf-8"), str(py_path))
+            parents: dict[int, ast.AST] = {}
+            for parent in ast.walk(tree):
+                for child in ast.iter_child_nodes(parent):
+                    parents[id(child)] = parent
+
+            for node in ast.walk(tree):
+                if not isinstance(node, ast.ExceptHandler):
+                    continue
+                is_be = False
+                if isinstance(node.type, ast.Name) and node.type.id == "BaseException":
+                    is_be = True
+                elif isinstance(node.type, ast.Tuple):
+                    is_be = any(
+                        isinstance(elt, ast.Name) and elt.id == "BaseException"
+                        for elt in node.type.elts
+                    )
+                if not is_be:
+                    continue
+
+                enclosing = "<module>"
+                cur: ast.AST | None = node
+                while cur is not None:
+                    if isinstance(cur, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                        enclosing = cur.name
+                        break
+                    cur = parents.get(id(cur))
+
+                has_raise = any(isinstance(sub, ast.Raise) for sub in ast.walk(node))
+                if not has_raise:
+                    key = (py_path.name, enclosing)
+                    seen_non_raising.add(key)
+                    if key not in audited_non_raising:
+                        violations.append(f"{py_path.name}:{node.lineno} in {enclosing}()")
+
+        self.assertEqual(
+            violations,
+            [],
+            f"un-audited `except BaseException:` without raise (risks swallowing OperationCancelled): {violations}",
+        )
+        self.assertEqual(
+            seen_non_raising,
+            audited_non_raising,
+            f"stale entries in audited BaseException allowlist: {audited_non_raising - seen_non_raising}",
+        )
+
+
+class TestPhase1BRealBoundaryGuards(unittest.TestCase):
+    """Real stdlib boundary tests (upper-bound timing only to stay rock-solid on slow CI)."""
+
+    def test_control_ipc_and_fast_entry_enforce_total_deadline_under_slow_drip_peer(self) -> None:
+        import io
+        import socket
+        import threading
+        import time
+        from unittest import mock
+
+        from agent_voice_input import _entry as entry_mod
+        from agent_voice_input import control_ipc as ipc_mod
+        from agent_voice_input.cancel import deadline_after
+
+        def _spawn_slow_drip_peer(peer_sock: socket.socket, stop_ev: threading.Event) -> threading.Thread:
+            def _drip() -> None:
+                try:
+                    peer_sock.settimeout(0.5)
+                    try:
+                        peer_sock.recv(4096)
+                    except OSError:
+                        pass
+                    while not stop_ev.is_set():
+                        try:
+                            peer_sock.sendall(b" ")
+                        except OSError:
+                            break
+                        stop_ev.wait(0.03)
+                finally:
+                    try:
+                        peer_sock.close()
+                    except OSError:
+                        pass
+
+            th = threading.Thread(target=_drip, daemon=True)
+            th.start()
+            return th
+
+        # 1. control_ipc._exchange_control_socket via real socketpair
+        c1, s1 = socket.socketpair()
+        stop1 = threading.Event()
+        th1 = _spawn_slow_drip_peer(s1, stop1)
+        try:
+            t0 = time.monotonic()
+            with self.assertRaises((TimeoutError, socket.timeout)):
+                ipc_mod._exchange_control_socket(c1, b'{"cmd":"status"}\n', deadline_after(0.2))
+            self.assertLess(time.monotonic() - t0, 2.0)
+        finally:
+            stop1.set()
+            c1.close()
+            th1.join(timeout=1.0)
+
+        # 2. _entry._exchange_control_socket via real socketpair
+        c2, s2 = socket.socketpair()
+        stop2 = threading.Event()
+        th2 = _spawn_slow_drip_peer(s2, stop2)
+        try:
+            t0 = time.monotonic()
+            with self.assertRaises((TimeoutError, socket.timeout)):
+                entry_mod._exchange_control_socket(c2, b'{"cmd":"cancel"}\n', time.monotonic() + 0.2)
+            self.assertLess(time.monotonic() - t0, 2.0)
+        finally:
+            stop2.set()
+            c2.close()
+            th2.join(timeout=1.0)
+
+        # 3. End-to-end AF_UNIX control.sock slow drip against both send_control_command and _try_fast_control_command
+        with tempfile.TemporaryDirectory(prefix="avi-drip-") as td:
+            rt = Path(td)
+            sock_path = rt / "control.sock"
+            srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            srv_stop = threading.Event()
+            srv.bind(str(sock_path))
+            srv.listen(4)
+            srv.settimeout(0.1)
+            drip_threads: list[threading.Thread] = []
+
+            def _accept_loop() -> None:
+                while not srv_stop.is_set():
+                    try:
+                        conn, _ = srv.accept()
+                    except socket.timeout:
+                        continue
+                    except OSError:
+                        break
+                    drip_threads.append(_spawn_slow_drip_peer(conn, srv_stop))
+
+            acc_th = threading.Thread(target=_accept_loop, daemon=True)
+            acc_th.start()
+            try:
+                t0 = time.monotonic()
+                with self.assertRaises((TimeoutError, socket.timeout)):
+                    ipc_mod.send_control_command(rt, {"cmd": "status"}, timeout_sec=0.2)
+                self.assertLess(time.monotonic() - t0, 2.0)
+
+                err_buf = io.StringIO()
+                t1 = time.monotonic()
+                with (
+                    mock.patch.dict(entry_mod.FAST_IPC_TIMEOUTS, {"cancel": 0.2}),
+                    mock.patch.object(sys, "stderr", err_buf),
+                ):
+                    rc = entry_mod._try_fast_control_command(
+                        ["cancel"],
+                        env={"AGENT_VOICE_INPUT_RUNTIME_DIR": str(rt)},
+                    )
+                self.assertEqual(rc, 1)
+                self.assertIn("timed out", err_buf.getvalue().lower())
+                self.assertLess(time.monotonic() - t1, 2.0)
+            finally:
+                srv_stop.set()
+                srv.close()
+                acc_th.join(timeout=1.0)
+                for dth in drip_threads:
+                    dth.join(timeout=1.0)
+
+    def test_readonly_sqlite_lock_deadline_cancel_and_corruption_boundaries(self) -> None:
+        import sqlite3
+        import threading
+        import time
+
+        from agent_voice_input.cancel import CancelToken, OperationCancelled, deadline_after
+        from agent_voice_input.workspace_ctx import open_readonly_sqlite
+
+        with tempfile.TemporaryDirectory(prefix="avi-sql-") as td:
+            root = Path(td)
+            db_path = root / "test.sqlite"
+            wconn = sqlite3.connect(str(db_path), isolation_level=None)
+            try:
+                wconn.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, val TEXT)")
+                wconn.executemany("INSERT INTO items VALUES (?, ?)", [(i, f"v{i}") for i in range(200)])
+
+                # 1. Pre-expired deadline & pre-cancelled token short-circuit immediately
+                with self.assertRaises(TimeoutError):
+                    with open_readonly_sqlite(
+                        db_path, wsl=False, deadline=time.monotonic() - 0.1, raise_on_error=True
+                    ):
+                        pass
+                pre_tok = CancelToken()
+                pre_tok.cancel("already_done")
+                with self.assertRaises(OperationCancelled) as cm_pre:
+                    with open_readonly_sqlite(
+                        db_path, wsl=False, cancel_token=pre_tok, raise_on_error=True
+                    ):
+                        pass
+                self.assertEqual(cm_pre.exception.reason, "already_done")
+
+                # 2. Exclusive lock wait clamped by deadline (min(0.3, rem))
+                wconn.execute("BEGIN EXCLUSIVE")
+                wconn.execute("INSERT INTO items VALUES (9999, 'locked')")
+                t0 = time.monotonic()
+                with self.assertRaises(sqlite3.OperationalError) as cm_lock:
+                    with open_readonly_sqlite(
+                        db_path, wsl=False, deadline=deadline_after(0.08), raise_on_error=True
+                    ) as rconn:
+                        self.assertIsNotNone(rconn)
+                        rconn.execute("SELECT COUNT(*) FROM items").fetchone()  # type: ignore[union-attr]
+                self.assertIn("locked", str(cm_lock.exception).lower())
+                self.assertLess(time.monotonic() - t0, 2.0)
+                wconn.execute("ROLLBACK")
+            finally:
+                wconn.close()
+
+            heavy_sql = (
+                "WITH RECURSIVE cnt(x) AS ("
+                "SELECT 1 UNION ALL SELECT x + 1 FROM cnt WHERE x < 50000000"
+                ") SELECT SUM(x) FROM cnt"
+            )
+
+            # 3. Slow query interrupted via set_progress_handler at deadline
+            t1 = time.monotonic()
+            with self.assertRaises(TimeoutError):
+                with open_readonly_sqlite(
+                    db_path, wsl=False, deadline=deadline_after(0.12), raise_on_error=True
+                ) as rconn:
+                    self.assertIsNotNone(rconn)
+                    rconn.execute(heavy_sql).fetchone()  # type: ignore[union-attr]
+            self.assertLess(time.monotonic() - t1, 2.5)
+
+            # 4. Cross-thread cancel_token.cancel() interrupts via conn.interrupt()
+            tok = CancelToken()
+            started = threading.Event()
+
+            def _canceller() -> None:
+                started.wait(timeout=1.0)
+                time.sleep(0.04)
+                tok.cancel("user_cancelled")
+
+            cth = threading.Thread(target=_canceller, daemon=True)
+            cth.start()
+            t2 = time.monotonic()
+            try:
+                with self.assertRaises(OperationCancelled) as cm_c:
+                    with open_readonly_sqlite(
+                        db_path, wsl=False, cancel_token=tok, raise_on_error=True
+                    ) as rconn:
+                        self.assertIsNotNone(rconn)
+                        started.set()
+                        rconn.execute(heavy_sql).fetchone()  # type: ignore[union-attr]
+                self.assertEqual(cm_c.exception.reason, "user_cancelled")
+                self.assertLess(time.monotonic() - t2, 2.0)
+            finally:
+                started.set()
+                cth.join(timeout=1.0)
+
+            # 5. Genuine database corruption must preserve original sqlite3.DatabaseError diagnostic
+            corrupt_path = root / "corrupt.sqlite"
+            corrupt_path.write_bytes(b"not-a-valid-sqlite-database-header" * 64)
+            with self.assertRaises(sqlite3.DatabaseError) as cm_bad:
+                with open_readonly_sqlite(
+                    corrupt_path,
+                    wsl=False,
+                    deadline=deadline_after(2.0),
+                    cancel_token=CancelToken(),
+                    raise_on_error=True,
+                ) as bconn:
+                    self.assertIsNotNone(bconn)
+                    bconn.execute("SELECT name FROM sqlite_master").fetchall()  # type: ignore[union-attr]
+            self.assertNotIsInstance(cm_bad.exception, TimeoutError)
+            self.assertIn("not a database", str(cm_bad.exception).lower())
+
+    def test_local_optional_context_soft_cap_preserves_turns_and_avoids_negative_cache_or_cursor_advance(
+        self,
+    ) -> None:
+        import json
+        import time
+        from unittest import mock
+
+        from agent_voice_input.cancel import CancelToken
+        from agent_voice_input.session_ctx import SessionMatch, SessionTracker
+
+        with tempfile.TemporaryDirectory(prefix="avi-optcap-") as td:
+            root = Path(td)
+            ws = root / "repo"
+            ws.mkdir()
+            jsonl = root / "sess.jsonl"
+            jsonl.write_text(
+                json.dumps({"type": "user", "message": {"role": "user", "content": "fix sqlite timeout"}}) + "\n",
+                encoding="utf-8",
+            )
+            match = SessionMatch(
+                cli="claude",
+                session_id="sid-optcap-1",
+                jsonl_path=str(jsonl),
+                cwd=str(ws),
+                matched_by="title_uuid",
+            )
+            tr = SessionTracker(home_dir=root, runtime_dir=root / "rt", env={"HOME": str(root)})
+
+            # 1. Cancelled before sync: must NOT advance incremental byte_offset cursor
+            tok = CancelToken()
+            tok.cancel("cancelled")
+            snap_c = tr.sync_session(match=match, cancel_token=tok, optional_budget_sec=2.5)
+            self.assertIsNone(snap_c)
+            self.assertNotIn(match.session_key, tr._states)
+
+            # 2. Already-expired optional_deadline: preserves complete transcript turns, skips optional git/repo/prior,
+            #    and does NOT write negative cache entries into _git_cache / _repo_cache / _prior_cache
+            with (
+                mock.patch("agent_voice_input.session_ctx.read_git_status_summary") as m_git,
+                mock.patch("agent_voice_input.session_ctx.read_repo_structure") as m_repo,
+            ):
+                snap_ok = tr.sync_session(
+                    match=match,
+                    optional_deadline=time.monotonic() - 0.1,
+                    cold_start_fallback="auto",
+                )
+            self.assertIsNotNone(snap_ok)
+            assert snap_ok is not None
+            self.assertEqual(len(snap_ok.clean_turns), 1)
+            self.assertIn("fix sqlite timeout", snap_ok.clean_turns[0][1])
+            self.assertEqual(m_git.call_count, 0)
+            self.assertEqual(m_repo.call_count, 0)
+            self.assertNotIn(str(ws), tr._git_cache)
+            self.assertNotIn(str(ws), tr._repo_cache)
+            self.assertEqual(len(tr._prior_cache), 0)
+
+    def test_busy_daemon_stop_shares_single_deadline_urgent_sigterm_skips_archive_and_releases_lock(
+        self,
+    ) -> None:
+        import threading
+        import time
+
+        from agent_voice_input import cli as cli_mod
+        from agent_voice_input.asr_providers import AsrResult, BaseAsrProvider
+        from agent_voice_input.config import Config
+        from agent_voice_input.daemon import VoiceInputDaemon
+        from agent_voice_input.platform_common import ForegroundWindow, PasteOutcome
+        from agent_voice_input.refiner import NoopRefiner
+
+        class _DummyAsr(BaseAsrProvider):
+            def __init__(self) -> None:
+                pass
+
+            def transcribe(self, wav_bytes: bytes, context: object = None, **kw: object) -> AsrResult:
+                del wav_bytes, context, kw
+                return AsrResult(text="ok")
+
+        class _SpyPlatform:
+            def __init__(self) -> None:
+                self.close_deadlines: list[float | None] = []
+
+            def start_event_listener(self, cb: object) -> None:
+                del cb
+
+            def get_foreground_window(self) -> ForegroundWindow:
+                return ForegroundWindow()
+
+            def deliver_text(self, *a: object, **kw: object) -> PasteOutcome:
+                del a, kw
+                return PasteOutcome(True, True, "ok", "", False)
+
+            def close(self, *, deadline: float | None = None) -> None:
+                self.close_deadlines.append(deadline)
+
+        with tempfile.TemporaryDirectory(prefix="avi-stop-") as td:
+            rt = Path(td)
+            plat = _SpyPlatform()
+            daemon = VoiceInputDaemon(
+                Config(),
+                platform=plat,
+                asr_provider=_DummyAsr(),
+                refiner=NoopRefiner(),
+                runtime_dir=rt,
+                env={"HOME": td},
+            )
+            daemon.acquire_lock()
+
+            # Attach a slow archive thread blocked on an event
+            archive_release = threading.Event()
+            slow_arch = threading.Thread(target=lambda: archive_release.wait(10.0), daemon=True)
+            slow_arch.start()
+            daemon._register_archive_thread(slow_arch)
+
+            # First _initiate_shutdown locks _close_deadline; second call reuses exact same deadline
+            daemon._initiate_shutdown()
+            dl_first = daemon._close_deadline
+            self.assertIsNotNone(dl_first)
+            time.sleep(0.02)
+            daemon._initiate_shutdown()
+            self.assertEqual(daemon._close_deadline, dl_first)
+
+            # Trigger urgent shutdown via real SIGTERM handler during serve_forever -> close(),
+            # verifying SIGTERM sets _shutdown_urgent_evt, skips slow archive wait, passes locked
+            # deadline to platform.close, and frees daemon.lock.
+            import os
+            import signal
+
+            orig_close = daemon.close
+            urgent_seen_in_close: list[bool] = []
+
+            def _wrapped_close() -> None:
+                def _send_term() -> None:
+                    time.sleep(0.06)
+                    os.kill(os.getpid(), signal.SIGTERM)
+
+                uth = threading.Thread(target=_send_term, daemon=True)
+                uth.start()
+                try:
+                    orig_close()
+                    urgent_seen_in_close.append(daemon._shutdown_urgent_evt.is_set())
+                finally:
+                    uth.join(timeout=1.0)
+
+            t0 = time.monotonic()
+            try:
+                daemon.close = _wrapped_close  # type: ignore[method-assign]
+                daemon.serve_forever()
+                elapsed = time.monotonic() - t0
+            finally:
+                archive_release.set()
+                slow_arch.join(timeout=1.0)
+
+            self.assertEqual(urgent_seen_in_close, [True], "SIGTERM during close must set _shutdown_urgent_evt")
+            self.assertLess(elapsed, 2.0, "urgent SIGTERM must skip slow archive wait during close()")
+            self.assertEqual(plat.close_deadlines, [dl_first])
+            self.assertIsNone(daemon._lock_fd)
+
+            # Confirm daemon.lock is cleanly released and immediately re-claimable
+            claimed_fd = cli_mod._try_claim_daemon_lock(rt, time.monotonic() + 0.5)
+            self.assertIsNotNone(claimed_fd, "daemon.lock must be cleanly released after close()")
+            if claimed_fd is not None:
+                import fcntl
+
+                try:
+                    fcntl.flock(claimed_fd, fcntl.LOCK_UN)
+                finally:
+                    os.close(claimed_fd)
+
+
 if __name__ == "__main__":
     unittest.main()

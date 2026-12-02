@@ -2724,7 +2724,7 @@ class LinuxPlatform:
     # Teardown
     # ------------------------------------------------------------------
 
-    def close(self) -> None:
+    def close(self, *, deadline: float | None = None) -> None:
         self._closed = True
         self._on_event = None
         self.cancel_recording()
@@ -2740,7 +2740,12 @@ class LinuxPlatform:
             self._hud_cv.notify_all()
 
         if hud_worker is not None and hud_worker.is_alive() and hud_worker is not threading.current_thread():
-            hud_worker.join(timeout=1.0)
+            hud_to = (
+                max(0.05, min(1.0, deadline - time.monotonic()))
+                if deadline is not None
+                else 1.0
+            )
+            hud_worker.join(timeout=hud_to)
 
         with self._hud_cv:
             close_ids: list[int] = []
@@ -2757,12 +2762,23 @@ class LinuxPlatform:
 
         if time.monotonic() >= self._hud_backoff_until:
             for nid in close_ids:
-                self._run_gdbus_close(nid, timeout_sec=min(HUD_CLOSE_TIMEOUT_SEC, 0.3))
+                if deadline is not None and time.monotonic() >= deadline:
+                    break
+                close_to = min(HUD_CLOSE_TIMEOUT_SEC, 0.3)
+                if deadline is not None:
+                    close_to = min(close_to, max(0.05, deadline - time.monotonic()))
+                self._run_gdbus_close(nid, timeout_sec=close_to)
 
         cur = threading.current_thread()
         for th in list(self._bg_threads):
             if th is not cur and th.is_alive():
-                th.join(timeout=0.5)
+                if deadline is not None:
+                    rem = deadline - time.monotonic()
+                    if rem <= 0.0:
+                        break
+                    th.join(timeout=min(0.5, rem))
+                else:
+                    th.join(timeout=0.5)
         self._bg_threads.clear()
 
     stop = close

@@ -1198,7 +1198,8 @@ class TestV018R1ReviewFixes(unittest.TestCase):
                 refiner=RefinerConfig(provider="off"),
             )
             # Slow fake ffmpeg taking 0.25s before emitting a valid output file;
-            # spy wait_recording_archives to verify once waits with timeout_sec=None (no legacy 4.0s cap).
+            # spy wait_recording_archives to verify once waits with the generous bounded safety net
+            # (ONCE_ARCHIVE_WAIT_SAFETY_SEC = 15.0s, replacing legacy 4.0s cap and unbounded None).
             slow_ffmpeg = root / "slow_ffmpeg_ok.sh"
             slow_ffmpeg.write_text(
                 "#!/bin/sh\n"
@@ -1221,9 +1222,9 @@ class TestV018R1ReviewFixes(unittest.TestCase):
                     spawned_threads.append(th)
                 return th
 
-            def _spy_wait(threads, *, timeout_sec=None):
+            def _spy_wait(threads, *, timeout_sec=None, **kw):
                 seen_wait_timeouts.append(timeout_sec)
-                return orig_wait(threads, timeout_sec=timeout_sec)
+                return orig_wait(threads, timeout_sec=timeout_sec, **kw)
 
             t0 = time.monotonic()
             with (
@@ -1243,7 +1244,13 @@ class TestV018R1ReviewFixes(unittest.TestCase):
                 )
             elapsed = time.monotonic() - t0
             self.assertTrue(res.ok)
-            self.assertEqual(seen_wait_timeouts, [None], "once must wait for archives with timeout_sec=None")
+            from agent_voice_input.daemon_pipeline import ONCE_ARCHIVE_WAIT_SAFETY_SEC
+
+            self.assertEqual(
+                seen_wait_timeouts,
+                [ONCE_ARCHIVE_WAIT_SAFETY_SEC],
+                "once must wait for archives with bounded ONCE_ARCHIVE_WAIT_SAFETY_SEC",
+            )
             self.assertGreaterEqual(elapsed, 0.2)
             self.assertEqual(len(spawned_threads), 1)
             self.assertFalse(spawned_threads[0].is_alive(), "once must wait until archive thread finishes")

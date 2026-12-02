@@ -6,7 +6,13 @@ from collections.abc import Callable, Collection, Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from . import __version__
+from . import (
+    DAEMON_CLOSE_BUDGET_SEC,
+    DAEMON_STOP_GRACEFUL_TIMEOUT_SEC,
+    DAEMON_STOP_TERM_TIMEOUT_SEC,
+    FAST_IPC_TIMEOUTS,
+    __version__,
+)
 
 if TYPE_CHECKING:
     from .config import Config, ProviderCredentials
@@ -5638,8 +5644,8 @@ def _cmd_stop(
     env: dict[str, str],
     *,
     quiet: bool = False,
-    graceful_timeout_sec: float = 6.0,
-    term_timeout_sec: float = 3.0,
+    graceful_timeout_sec: float = DAEMON_STOP_GRACEFUL_TIMEOUT_SEC,
+    term_timeout_sec: float = DAEMON_STOP_TERM_TIMEOUT_SEC,
 ) -> int:
     from .config import get_runtime_dir
     from .control_ipc import _inspect_daemon_lock_holder, send_control_command
@@ -7765,7 +7771,7 @@ def main(argv: list[str] | None = None) -> int:
             from .control_ipc import send_control_command
 
             as_json = bool(getattr(args, "as_json", False))
-            ctrl_timeout = 20.0 if args.subcmd == "toggle" else 8.0
+            ctrl_timeout = FAST_IPC_TIMEOUTS[args.subcmd]
             rt_dir_st = get_runtime_dir(env, create=False)
             ctrl_req: dict[str, Any] = {"cmd": args.subcmd}
             if args.subcmd == "toggle":

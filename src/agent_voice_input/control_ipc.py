@@ -15,7 +15,14 @@ import sys
 import time
 from typing import Any, Mapping, Sequence
 
-from . import __version__
+from . import (
+    DAEMON_CLOSE_BUDGET_SEC,
+    DAEMON_STOP_GRACEFUL_EXTRA_SEC,
+    DAEMON_STOP_GRACEFUL_TIMEOUT_SEC,
+    DAEMON_STOP_TERM_TIMEOUT_SEC,
+    __version__,
+)
+from .cancel import deadline_after
 from .config import (
     UTTERANCE_ID_RE,
     ensure_secure_dir,
@@ -870,16 +877,55 @@ def write_daemon_pid_file(pid_path: Path) -> None:
         os.close(pid_fd)
 
 
+def _exchange_control_socket(
+    sock: socket.socket,
+    wire: bytes,
+    deadline: float,
+    *,
+    max_bytes: int = CONTROL_RESPONSE_MAX_BYTES,
+) -> bytes:
+    """Send ``wire`` and receive one newline-delimited response under a single monotonic ``deadline``."""
+    view = memoryview(wire)
+    total = len(view)
+    sent = 0
+    while sent < total:
+        rem = deadline - time.monotonic()
+        if rem <= 0.0:
+            raise TimeoutError("control IPC deadline exceeded")
+        sock.settimeout(rem)
+        n = sock.send(view[sent:])
+        if n <= 0:
+            raise OSError("control IPC socket closed while sending")
+        sent += n
+    buf = b""
+    while b"\n" not in buf and len(buf) < max_bytes:
+        rem = deadline - time.monotonic()
+        if rem <= 0.0:
+            raise TimeoutError("control IPC deadline exceeded")
+        sock.settimeout(rem)
+        chunk = sock.recv(16384)
+        if not chunk:
+            break
+        buf += chunk
+    if b"\n" not in buf and len(buf) < max_bytes and time.monotonic() >= deadline:
+        raise TimeoutError("control IPC deadline exceeded")
+    return buf
+
+
 def send_control_command(
     runtime_dir: Path, payload: Mapping[str, Any], timeout_sec: float = 8.0
 ) -> dict[str, Any]:
     sock_path = runtime_dir / "control.sock"
     if not sock_path.exists():
         raise RuntimeError(f"daemon socket not found at {sock_path}")
-    t0 = time.monotonic()
+    eff_timeout = max(0.001, float(timeout_sec))
+    deadline = deadline_after(eff_timeout)
     req_payload = dict(payload)
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
-        s.settimeout(timeout_sec)
+        rem_conn = deadline - time.monotonic()
+        if rem_conn <= 0.0:
+            raise TimeoutError("control IPC deadline exceeded")
+        s.settimeout(rem_conn)
         s.connect(str(sock_path))
         if (
             str(req_payload.get("cmd") or "") == "selftest_wav"
@@ -889,12 +935,10 @@ def send_control_command(
             and math.isfinite(timeout_sec)
             and timeout_sec > 0
         ):
-            rem_budget = max(0.01, float(timeout_sec) - (time.monotonic() - t0))
+            rem_budget = max(0.01, deadline - time.monotonic())
             req_payload["timeout_sec"] = round(rem_budget, 4)
-        s.sendall((json.dumps(req_payload, ensure_ascii=False) + "\n").encode("utf-8"))
-        buf = b""
-        while b"\n" not in buf and len(buf) < CONTROL_RESPONSE_MAX_BYTES and (chunk := s.recv(16384)):
-            buf += chunk
+        wire = (json.dumps(req_payload, ensure_ascii=False) + "\n").encode("utf-8")
+        buf = _exchange_control_socket(s, wire, deadline, max_bytes=CONTROL_RESPONSE_MAX_BYTES)
     if not buf.strip():
         raise _MalformedControlResponseError("empty control response (EOF)")
     return json.loads(buf.decode("utf-8", errors="replace").strip())

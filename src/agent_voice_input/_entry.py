@@ -7,6 +7,8 @@ Intentionally uses only Python 3.0-compatible syntax and top-level ``sys`` so:
 """
 import sys
 
+from . import FAST_IPC_TIMEOUTS
+
 _CONTROL_RESPONSE_MAX_BYTES = 1048576
 
 
@@ -199,6 +201,49 @@ def _format_fast_control_line(cmd, resp):
     return "{0}cancel failed ({1})".format(prefix, err)
 
 
+def _send_all_with_deadline(sock, wire, deadline):
+    """Send all bytes in ``wire`` before monotonic ``deadline``, updating socket timeout per step."""
+    import time
+
+    view = memoryview(wire)
+    total = len(view)
+    sent = 0
+    while sent < total:
+        rem = deadline - time.monotonic()
+        if rem <= 0.0:
+            raise TimeoutError("control IPC deadline exceeded")
+        sock.settimeout(rem)
+        n = sock.send(view[sent:])
+        if n <= 0:
+            raise OSError("control IPC socket closed while sending")
+        sent += n
+
+
+def _recv_line_with_deadline(sock, deadline, max_bytes=_CONTROL_RESPONSE_MAX_BYTES):
+    """Receive one newline-terminated response before monotonic ``deadline``."""
+    import time
+
+    buf = b""
+    while b"\n" not in buf and len(buf) < max_bytes:
+        rem = deadline - time.monotonic()
+        if rem <= 0.0:
+            raise TimeoutError("control IPC deadline exceeded")
+        sock.settimeout(rem)
+        chunk = sock.recv(16384)
+        if not chunk:
+            break
+        buf += chunk
+    if b"\n" not in buf and len(buf) < max_bytes and time.monotonic() >= deadline:
+        raise TimeoutError("control IPC deadline exceeded")
+    return buf
+
+
+def _exchange_control_socket(sock, wire, deadline, max_bytes=_CONTROL_RESPONSE_MAX_BYTES):
+    """Send ``wire`` and receive one line over an already-connected socket under one ``deadline``."""
+    _send_all_with_deadline(sock, wire, deadline)
+    return _recv_line_with_deadline(sock, deadline, max_bytes=max_bytes)
+
+
 def _try_fast_control_command(argv, env=None):
     """Attempt direct ``control.sock`` IPC for pure ``toggle``/``cancel``; returns ``None`` to fall back."""
     args = list(sys.argv[1:] if argv is None else argv)
@@ -210,6 +255,7 @@ def _try_fast_control_command(argv, env=None):
     import json
     import os
     import socket
+    import time
 
     src_env = os.environ if env is None else env
     rt_dir = _resolve_fast_runtime_dir(src_env)
@@ -219,24 +265,24 @@ def _try_fast_control_command(argv, env=None):
     if not os.path.exists(sock_path):
         return None
 
-    timeout_sec = 20.0 if cmd == "toggle" else 8.0
+    timeout_sec = FAST_IPC_TIMEOUTS[cmd]
+    deadline = time.monotonic() + timeout_sec
     sent = False
     buf = b""
     s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     try:
-        s.settimeout(timeout_sec)
+        rem_conn = deadline - time.monotonic()
+        if rem_conn <= 0.0:
+            raise TimeoutError("control IPC deadline exceeded")
+        s.settimeout(rem_conn)
         try:
             s.connect(sock_path)
         except OSError:
             return None
         wire = (json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8")
-        s.sendall(wire)
+        _send_all_with_deadline(s, wire, deadline)
         sent = True
-        while b"\n" not in buf and len(buf) < _CONTROL_RESPONSE_MAX_BYTES:
-            chunk = s.recv(16384)
-            if not chunk:
-                break
-            buf += chunk
+        buf = _recv_line_with_deadline(s, deadline, max_bytes=_CONTROL_RESPONSE_MAX_BYTES)
     except (TimeoutError, socket.timeout):
         sys.stderr.write("agent-voice-input daemon control request timed out\n")
         return 1

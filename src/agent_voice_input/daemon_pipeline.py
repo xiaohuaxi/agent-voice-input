@@ -45,7 +45,7 @@ from .audio_proc import (
     spawn_utterance_archive,
     wait_recording_archives,
 )
-from .cancel import OperationCancelled
+from .cancel import OperationCancelled, deadline_after, remaining
 from .config import (
     AudioConfig,
     Config,
@@ -686,11 +686,8 @@ def _transcribe_wav_chunks(
 
                 all_done = not pending
                 for idx, fut in enumerate(futs):
-                    if fut.done() and not fut.cancelled():
-                        try:
-                            results[idx] = fut.result()
-                        except BaseException:
-                            pass
+                    if fut.done() and not fut.cancelled() and fut.exception() is None:
+                        results[idx] = fut.result()
             finally:
                 pool.shutdown(wait=all_done, cancel_futures=True)
 
@@ -1283,6 +1280,10 @@ def _is_ephemeral_workspace_snapshot(snap: SessionSnapshot | None) -> bool:
     return cli == "workspace" or matched_by == "remote_cwd_only"
 
 
+LOCAL_OPTIONAL_CONTEXT_SOFT_CAP_SEC: float = 2.5
+ONCE_ARCHIVE_WAIT_SAFETY_SEC: float = 15.0
+
+
 def _resolve_stage1_context(
     st: _Stage1State,
     *,
@@ -1295,11 +1296,23 @@ def _resolve_stage1_context(
     audio_source: str,
     explicit_mode: str,
     cancel_check: Callable[[], bool] | None,
+    cancel_token: CancelToken | None = None,
+    optional_soft_cap_sec: float = LOCAL_OPTIONAL_CONTEXT_SOFT_CAP_SEC,
     attach_single_hop: bool = False,
     known_cwds_override: Sequence[str] | None = None,
 ) -> Any:
     """Shared real window routing, session/IDE/desktop context resolution, and hotwords builder."""
     t_sync0 = time.monotonic()
+
+    def _is_cancelled() -> bool:
+        return (cancel_token is not None and cancel_token.is_cancelled()) or (
+            cancel_check is not None and cancel_check()
+        )
+
+    def _opt_expired(dl: float | None) -> bool:
+        rem = remaining(dl)
+        return rem is not None and rem <= 0.0
+
     win = origin_window or (platform.get_foreground_window() if platform else ForegroundWindow())
     st.win = win
     st.window_category = _classify_window_for_platform(win, platform)
@@ -1317,175 +1330,280 @@ def _resolve_stage1_context(
     st.remote_vetoed = False
     extra_hw: list[str] = []
     origin_drifted = bool(win.origin_drifted and window_title_override is None)
-    if should_sync and not origin_drifted:
-        if window_title_override is None:
-            sync_kwargs: dict[str, Any] = {
-                "window_title": win.title,
-                "window_tty": win.tty,
-                "window_cwd": win.cwd,
-                "window_pid": win.pid,
-                "window_process": win.process,
-                "bundle_id": win.bundle_id,
-                "document": win.document,
-                "tmux_socket": win.tmux_socket,
-                "tmux_pane": win.tmux_pane,
-                "cancel_token": cancel_check,
-                "cold_start_fallback": cfg.refiner.cold_start_fallback,
-            }
-            if win.tty_ambiguous:
-                sync_kwargs["allow_unscoped_fallback"] = False
-            st.snap = tracker.sync_session(**sync_kwargs)
-        else:
-            st.snap = tracker.sync_session(
-                window_title=window_title_override,
-                cancel_token=cancel_check,
-                cold_start_fallback=cfg.refiner.cold_start_fallback,
-            )
-        st.remote_vetoed = bool(getattr(tracker, "last_sync_remote_vetoed", False))
-        route_ev = getattr(tracker, "last_route_evidence", None)
-        eff_ws_raw = (
-            (getattr(route_ev, "resolved_cwd", "") or getattr(route_ev, "tmux_pane_cwd", ""))
-            if route_ev is not None
-            else ""
-        ) or win.cwd
-        if (
-            st.snap is None
-            and window_title_override is None
-            and eff_ws_raw
-            and not st.remote_vetoed
-            and not getattr(tracker, "last_sync_target_drifted", False)
-        ):
-            eff_wsl = _effective_is_wsl(env=env)
-            safe_cwd = _resolve_safe_local_dir(eff_ws_raw, wsl=eff_wsl)
-            if safe_cwd and not _is_broad_or_unsafe_workspace_dir(
-                safe_cwd, getattr(tracker, "home", None), wsl=eff_wsl
+    eff_cancel: Any = cancel_token if cancel_token is not None else cancel_check
+    real_tracker = type(tracker) is SessionTracker
+
+    try:
+        if _is_cancelled():
+            pass
+        elif should_sync and not origin_drifted:
+            if window_title_override is None:
+                sync_kwargs: dict[str, Any] = {
+                    "window_title": win.title,
+                    "window_tty": win.tty,
+                    "window_cwd": win.cwd,
+                    "window_pid": win.pid,
+                    "window_process": win.process,
+                    "bundle_id": win.bundle_id,
+                    "document": win.document,
+                    "tmux_socket": win.tmux_socket,
+                    "tmux_pane": win.tmux_pane,
+                    "cancel_token": eff_cancel,
+                    "cold_start_fallback": cfg.refiner.cold_start_fallback,
+                }
+                if real_tracker:
+                    sync_kwargs["optional_budget_sec"] = optional_soft_cap_sec
+                if win.tty_ambiguous:
+                    sync_kwargs["allow_unscoped_fallback"] = False
+                st.snap = tracker.sync_session(**sync_kwargs)
+            else:
+                ov_kwargs: dict[str, Any] = {
+                    "window_title": window_title_override,
+                    "cancel_token": eff_cancel,
+                    "cold_start_fallback": cfg.refiner.cold_start_fallback,
+                }
+                if real_tracker:
+                    ov_kwargs["optional_budget_sec"] = optional_soft_cap_sec
+                st.snap = tracker.sync_session(**ov_kwargs)
+            st.remote_vetoed = bool(getattr(tracker, "last_sync_remote_vetoed", False))
+            route_ev = getattr(tracker, "last_route_evidence", None)
+            eff_ws_raw = (
+                (getattr(route_ev, "resolved_cwd", "") or getattr(route_ev, "tmux_pane_cwd", ""))
+                if route_ev is not None
+                else ""
+            ) or win.cwd
+            if (
+                not _is_cancelled()
+                and st.snap is None
+                and window_title_override is None
+                and eff_ws_raw
+                and not st.remote_vetoed
+                and not getattr(tracker, "last_sync_target_drifted", False)
             ):
-                st.workspace_cwd = safe_cwd
-                extra_hw = tracker.build_workspace_hotwords(st.workspace_cwd)
-                has_zt_cli = bool(
-                    route_ev is not None
-                    and getattr(route_ev, "zero_turn_cli", "")
-                    and not getattr(route_ev, "zero_turn_ambiguous", False)
-                )
-                if (
-                    has_zt_cli
-                    and cfg.refiner.cold_start_fallback != "off"
-                    and (zt_fn := getattr(tracker, "resolve_zero_turn_prior", None)) is not None
+                eff_wsl = _effective_is_wsl(env=env)
+                safe_cwd = _resolve_safe_local_dir(eff_ws_raw, wsl=eff_wsl)
+                if safe_cwd and not _is_broad_or_unsafe_workspace_dir(
+                    safe_cwd, getattr(tracker, "home", None), wsl=eff_wsl
                 ):
-                    zt_prior_chunk, zt_prior_hw = zt_fn(
-                        st.workspace_cwd,
-                        route_evidence=route_ev,
-                        cold_start_fallback=cfg.refiner.cold_start_fallback,
-                        record_pending=(audio_source != "probe_route"),
+                    st.workspace_cwd = safe_cwd
+                    opt_dl = deadline_after(optional_soft_cap_sec)
+                    if not _is_cancelled() and not _opt_expired(opt_dl):
+                        if real_tracker:
+                            extra_hw = tracker.build_workspace_hotwords(
+                                st.workspace_cwd, deadline=opt_dl, cancel_token=eff_cancel
+                            )
+                        else:
+                            extra_hw = tracker.build_workspace_hotwords(st.workspace_cwd)
+                    has_zt_cli = bool(
+                        route_ev is not None
+                        and getattr(route_ev, "zero_turn_cli", "")
+                        and not getattr(route_ev, "zero_turn_ambiguous", False)
                     )
-                    if zt_prior_hw:
-                        extra_hw = _dedupe_hotwords_ci([*extra_hw, *zt_prior_hw])
-                        st.ctx_fallback = "prior_hotwords"
-                    if zt_prior_chunk:
-                        # Keep candidate prior chunk in preparation state only: single-hop marks
-                        # "prior_session" after attaching below, and two-stage reports it from
-                        # RefinerResult.used_prior_session so budget-trimmed priors are not misreported.
-                        st.unbound_prior_chunk = zt_prior_chunk
-                elif cfg.refiner.cold_start_fallback != "off" and (
-                    prior_hw_fn := getattr(tracker, "get_workspace_prior_hotwords", None)
-                ) is not None:
-                    if prior_hw := prior_hw_fn(
-                        st.workspace_cwd,
-                        scope="cli",
-                        cold_start_fallback=cfg.refiner.cold_start_fallback,
+                    if (
+                        not _is_cancelled()
+                        and not _opt_expired(opt_dl)
+                        and has_zt_cli
+                        and cfg.refiner.cold_start_fallback != "off"
+                        and (zt_fn := getattr(tracker, "resolve_zero_turn_prior", None)) is not None
                     ):
-                        extra_hw = _dedupe_hotwords_ci([*extra_hw, *prior_hw])
-                        st.ctx_fallback = "prior_hotwords"
-    elif not origin_drifted and eff_mode == "agent" and (win.process or win.bundle_id):
-        is_agy_ide = is_antigravity_ide_window(win)
-        is_rem_ide = is_remote_ide_window(win)
-        if is_rem_ide:
-            st.remote_vetoed = True
-        skip_legacy_agy = bool(
-            is_agy_ide
-            and not (getattr(win, "document", "") or "").strip()
-            and (win.title or "").strip().lower() in _AGY_DESKTOP_REJECT_TITLES
-        )
-        agy_db_veto: list[str] = []
-        if is_agy_ide and not is_rem_ide and not skip_legacy_agy:
-            ide_match = resolve_antigravity_ide_session_by_title(
-                win.title, home=tracker.home, env=env, veto_out=agy_db_veto
+                        zt_kwargs: dict[str, Any] = {
+                            "route_evidence": route_ev,
+                            "cold_start_fallback": cfg.refiner.cold_start_fallback,
+                            "record_pending": (audio_source != "probe_route"),
+                        }
+                        if real_tracker:
+                            zt_kwargs["deadline"] = opt_dl
+                            zt_kwargs["cancel_token"] = eff_cancel
+                        zt_prior_chunk, zt_prior_hw = zt_fn(st.workspace_cwd, **zt_kwargs)
+                        if zt_prior_hw:
+                            extra_hw = _dedupe_hotwords_ci([*extra_hw, *zt_prior_hw])
+                            st.ctx_fallback = "prior_hotwords"
+                        if zt_prior_chunk:
+                            # Keep candidate prior chunk in preparation state only: single-hop marks
+                            # "prior_session" after attaching below, and two-stage reports it from
+                            # RefinerResult.used_prior_session so budget-trimmed priors are not misreported.
+                            st.unbound_prior_chunk = zt_prior_chunk
+                    elif (
+                        not _is_cancelled()
+                        and not _opt_expired(opt_dl)
+                        and cfg.refiner.cold_start_fallback != "off"
+                        and (prior_hw_fn := getattr(tracker, "get_workspace_prior_hotwords", None))
+                        is not None
+                    ):
+                        ph_kwargs: dict[str, Any] = {
+                            "scope": "cli",
+                            "cold_start_fallback": cfg.refiner.cold_start_fallback,
+                        }
+                        if real_tracker:
+                            ph_kwargs["deadline"] = opt_dl
+                            ph_kwargs["cancel_token"] = eff_cancel
+                        if prior_hw := prior_hw_fn(st.workspace_cwd, **ph_kwargs):
+                            extra_hw = _dedupe_hotwords_ci([*extra_hw, *prior_hw])
+                            st.ctx_fallback = "prior_hotwords"
+        elif not origin_drifted and eff_mode == "agent" and (win.process or win.bundle_id):
+            is_agy_ide = is_antigravity_ide_window(win)
+            is_rem_ide = is_remote_ide_window(win)
+            if is_rem_ide:
+                st.remote_vetoed = True
+            skip_legacy_agy = bool(
+                is_agy_ide
+                and not (getattr(win, "document", "") or "").strip()
+                and (win.title or "").strip().lower() in _AGY_DESKTOP_REJECT_TITLES
             )
-            if ide_match is not None:
-                if ide_match.cwd:
-                    st.workspace_cwd = ide_match.cwd
-                st.snap = tracker.sync_ide_session(
-                    ide_match, cold_start_fallback=cfg.refiner.cold_start_fallback
-                )
-                if st.snap is not None:
-                    st.agy_bound_sid = st.snap.match.session_id or ide_match.session_id
-        if st.snap is None and not skip_legacy_agy and not agy_db_veto:
-            st.workspace_cwd = resolve_ide_workspace_cwd(
-                win,
-                home=tracker.home,
-                known_cwds=(
-                    known_cwds_override
-                    if known_cwds_override is not None
-                    else tracker.active_session_cwds()
-                ),
-                env=env,
-            )
-            if st.workspace_cwd and is_agy_ide:
-                ide_match = resolve_antigravity_ide_session(
-                    st.workspace_cwd, home=tracker.home, env=env
-                )
-                if ide_match is not None:
-                    st.snap = tracker.sync_ide_session(
-                        ide_match, cold_start_fallback=cfg.refiner.cold_start_fallback
-                    )
-        if st.snap is None and st.workspace_cwd:
-            extra_hw = tracker.build_workspace_hotwords(st.workspace_cwd)
-            if cfg.refiner.cold_start_fallback != "off" and (
-                prior_hw_fn := getattr(tracker, "get_workspace_prior_hotwords", None)
-            ) is not None:
-                ide_scope = "agy_ide" if is_agy_ide else "cli"
-                if prior_hw := prior_hw_fn(
-                    st.workspace_cwd,
-                    scope=ide_scope,
-                    cold_start_fallback=cfg.refiner.cold_start_fallback,
-                ):
-                    extra_hw = _dedupe_hotwords_ci([*extra_hw, *prior_hw])
-                    st.ctx_fallback = "prior_hotwords"
-    elif eff_mode == "general" and (win.process or win.bundle_id):
-        codex_match = None
-        claude_match = None
-        if not origin_drifted and (explicit_mode or "auto").strip().lower() != "general":
-            if is_codex_desktop_window(win):
-                codex_match = resolve_codex_desktop_session_by_title(
-                    win.title, home=tracker.home, env=env
-                )
-            elif is_claude_desktop_window(win):
-                claude_match = resolve_claude_desktop_session_by_title(
+            opt_dl = deadline_after(optional_soft_cap_sec)
+            agy_db_veto: list[str] = []
+            if (
+                is_agy_ide
+                and not is_rem_ide
+                and not skip_legacy_agy
+                and not _is_cancelled()
+                and not _opt_expired(opt_dl)
+            ):
+                ide_match = resolve_antigravity_ide_session_by_title(
                     win.title,
-                    page_url=getattr(win, "page_url", ""),
                     home=tracker.home,
                     env=env,
+                    veto_out=agy_db_veto,
+                    deadline=opt_dl,
+                    cancel_token=cancel_token,
                 )
-        if codex_match is not None:
-            eff_mode = "agent"
-            st.eff_mode = "agent"
-            st.workspace_cwd = codex_match.cwd
-            st.codex_promoted_sid = codex_match.session_id
-            st.snap = tracker.sync_ide_session(
-                codex_match, cold_start_fallback=cfg.refiner.cold_start_fallback
-            )
-        elif claude_match is not None:
-            eff_mode = "agent"
-            st.eff_mode = "agent"
-            st.workspace_cwd = claude_match.cwd
-            st.claude_promoted_sid = claude_match.session_id
-            rk, rsid = _parse_claude_desktop_page_url(getattr(win, "page_url", ""))
-            st.claude_promoted_route_id = (
-                f"{rk}:{rsid.lower()}" if (rk in ("code", "cowork") and rsid) else ""
-            )
-            st.snap = tracker.sync_ide_session(
-                claude_match, cold_start_fallback=cfg.refiner.cold_start_fallback
-            )
+                if ide_match is not None and not _is_cancelled():
+                    if ide_match.cwd:
+                        st.workspace_cwd = ide_match.cwd
+                    if real_tracker:
+                        st.snap = tracker.sync_ide_session(
+                            ide_match,
+                            cold_start_fallback=cfg.refiner.cold_start_fallback,
+                            optional_deadline=opt_dl,
+                            cancel_token=eff_cancel,
+                        )
+                    else:
+                        st.snap = tracker.sync_ide_session(
+                            ide_match, cold_start_fallback=cfg.refiner.cold_start_fallback
+                        )
+                    if st.snap is not None:
+                        st.agy_bound_sid = st.snap.match.session_id or ide_match.session_id
+            if (
+                st.snap is None
+                and not skip_legacy_agy
+                and not agy_db_veto
+                and not _is_cancelled()
+                and not _opt_expired(opt_dl)
+            ):
+                st.workspace_cwd = resolve_ide_workspace_cwd(
+                    win,
+                    home=tracker.home,
+                    known_cwds=(
+                        known_cwds_override
+                        if known_cwds_override is not None
+                        else tracker.active_session_cwds()
+                    ),
+                    env=env,
+                )
+                if st.workspace_cwd and is_agy_ide and not _is_cancelled() and not _opt_expired(opt_dl):
+                    ide_match = resolve_antigravity_ide_session(
+                        st.workspace_cwd, home=tracker.home, env=env
+                    )
+                    if ide_match is not None and not _is_cancelled():
+                        if real_tracker:
+                            st.snap = tracker.sync_ide_session(
+                                ide_match,
+                                cold_start_fallback=cfg.refiner.cold_start_fallback,
+                                optional_deadline=opt_dl,
+                                cancel_token=eff_cancel,
+                            )
+                        else:
+                            st.snap = tracker.sync_ide_session(
+                                ide_match, cold_start_fallback=cfg.refiner.cold_start_fallback
+                            )
+            if st.snap is None and st.workspace_cwd and not _is_cancelled() and not _opt_expired(opt_dl):
+                if real_tracker:
+                    extra_hw = tracker.build_workspace_hotwords(
+                        st.workspace_cwd, deadline=opt_dl, cancel_token=eff_cancel
+                    )
+                else:
+                    extra_hw = tracker.build_workspace_hotwords(st.workspace_cwd)
+                if (
+                    not _is_cancelled()
+                    and not _opt_expired(opt_dl)
+                    and cfg.refiner.cold_start_fallback != "off"
+                    and (prior_hw_fn := getattr(tracker, "get_workspace_prior_hotwords", None))
+                    is not None
+                ):
+                    ide_scope = "agy_ide" if is_agy_ide else "cli"
+                    ph_kwargs = {
+                        "scope": ide_scope,
+                        "cold_start_fallback": cfg.refiner.cold_start_fallback,
+                    }
+                    if real_tracker:
+                        ph_kwargs["deadline"] = opt_dl
+                        ph_kwargs["cancel_token"] = eff_cancel
+                    if prior_hw := prior_hw_fn(st.workspace_cwd, **ph_kwargs):
+                        extra_hw = _dedupe_hotwords_ci([*extra_hw, *prior_hw])
+                        st.ctx_fallback = "prior_hotwords"
+        elif eff_mode == "general" and (win.process or win.bundle_id):
+            codex_match = None
+            claude_match = None
+            opt_dl = deadline_after(optional_soft_cap_sec)
+            if (
+                not origin_drifted
+                and (explicit_mode or "auto").strip().lower() != "general"
+                and not _is_cancelled()
+                and not _opt_expired(opt_dl)
+            ):
+                if is_codex_desktop_window(win):
+                    codex_match = resolve_codex_desktop_session_by_title(
+                        win.title,
+                        home=tracker.home,
+                        env=env,
+                        deadline=opt_dl,
+                        cancel_token=cancel_token,
+                    )
+                elif is_claude_desktop_window(win):
+                    claude_match = resolve_claude_desktop_session_by_title(
+                        win.title,
+                        page_url=getattr(win, "page_url", ""),
+                        home=tracker.home,
+                        env=env,
+                    )
+            if codex_match is not None and not _is_cancelled():
+                eff_mode = "agent"
+                st.eff_mode = "agent"
+                st.workspace_cwd = codex_match.cwd
+                st.codex_promoted_sid = codex_match.session_id
+                if real_tracker:
+                    st.snap = tracker.sync_ide_session(
+                        codex_match,
+                        cold_start_fallback=cfg.refiner.cold_start_fallback,
+                        optional_deadline=opt_dl,
+                        cancel_token=eff_cancel,
+                    )
+                else:
+                    st.snap = tracker.sync_ide_session(
+                        codex_match, cold_start_fallback=cfg.refiner.cold_start_fallback
+                    )
+            elif claude_match is not None and not _is_cancelled():
+                eff_mode = "agent"
+                st.eff_mode = "agent"
+                st.workspace_cwd = claude_match.cwd
+                st.claude_promoted_sid = claude_match.session_id
+                rk, rsid = _parse_claude_desktop_page_url(getattr(win, "page_url", ""))
+                st.claude_promoted_route_id = (
+                    f"{rk}:{rsid.lower()}" if (rk in ("code", "cowork") and rsid) else ""
+                )
+                if real_tracker:
+                    st.snap = tracker.sync_ide_session(
+                        claude_match,
+                        cold_start_fallback=cfg.refiner.cold_start_fallback,
+                        optional_deadline=opt_dl,
+                        cancel_token=eff_cancel,
+                    )
+                else:
+                    st.snap = tracker.sync_ide_session(
+                        claude_match, cold_start_fallback=cfg.refiner.cold_start_fallback
+                    )
+    except OperationCancelled:
+        pass
 
     if (
         eff_mode != "general"
@@ -1642,9 +1760,14 @@ def _execute_stage1(
         audio_source=audio_source,
         explicit_mode=explicit_mode,
         cancel_check=cancel_check,
+        cancel_token=cancel_token,
         attach_single_hop=_is_single_hop_asr_provider(eff_asr),
         known_cwds_override=known_cwds_override,
     )
+
+    if c_rsn := cancel_reason_fn():
+        st.skipped_reason = c_rsn
+        return
 
     if (
         audio_source != "selftest_wav"
@@ -1993,7 +2116,17 @@ def run_pipeline_once(
         if owns_tracker and (tr_cl := getattr(eff_tracker, "close", None)) is not None:
             tr_cl()
         if local_archive_threads:
-            wait_recording_archives(local_archive_threads, timeout_sec=None)
+            if cancel_token is not None:
+                wait_recording_archives(
+                    local_archive_threads,
+                    timeout_sec=ONCE_ARCHIVE_WAIT_SAFETY_SEC,
+                    cancel_token=cancel_token,
+                )
+            else:
+                wait_recording_archives(
+                    local_archive_threads,
+                    timeout_sec=ONCE_ARCHIVE_WAIT_SAFETY_SEC,
+                )
 
 
 def make_isolated_probe_tracker(tracker: Any) -> tuple[Any, bool]:

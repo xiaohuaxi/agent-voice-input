@@ -134,6 +134,7 @@ from .app_scope import (
     is_remote_ide_window,
     parse_ide_window_title,
 )
+from .cancel import CancelToken, OperationCancelled, deadline_after, remaining
 from .llm_common import AsrContext, normalize_reference_block_body
 from .config import RemoteConfig, RemoteHostConfig, ensure_secure_dir, get_runtime_dir
 from .remote_ssh import (
@@ -3010,6 +3011,26 @@ DEFAULT_PENDING_PRIOR_TTL_SEC = 600.0
 DEFAULT_PENDING_PRIOR_MAX_ENTRIES = 16
 
 
+def _is_cancelled_signal(cancel_token: Any) -> bool:
+    if cancel_token is None:
+        return False
+    if isinstance(cancel_token, CancelToken):
+        return cancel_token.is_cancelled()
+    if callable(cancel_token):
+        return bool(cancel_token())
+    is_c = getattr(cancel_token, "is_cancelled", None)
+    return bool(is_c()) if callable(is_c) else False
+
+
+def _as_cancel_token(cancel_token: Any) -> CancelToken | None:
+    return cancel_token if isinstance(cancel_token, CancelToken) else None
+
+
+def _deadline_expired(deadline: float | None) -> bool:
+    rem = remaining(deadline)
+    return rem is not None and rem <= 0.0
+
+
 class SessionTracker:
     """Thread-safe stateful session resolver and incremental JSONL clean-turn extractor."""
 
@@ -5740,7 +5761,13 @@ class SessionTracker:
                 self._reset_state(state, path)
             return
 
-    def _get_git_info(self, cwd: str) -> tuple[str, list[str]]:
+    def _get_git_info(
+        self,
+        cwd: str,
+        *,
+        deadline: float | None = None,
+        cancel_token: Any = None,
+    ) -> tuple[str, list[str]]:
         if not cwd or is_wsl_slow_mount_path(cwd, env=self.env):
             return "", []
         now = time.monotonic()
@@ -5749,7 +5776,21 @@ class SessionTracker:
             if cached is not None and (now - cached[0]) < self.git_cache_ttl_sec:
                 self._git_cache.move_to_end(cwd)
                 return cached[1], list(cached[2])
-        status_txt, hw = read_git_status_summary(cwd, env=self.env)
+        if _is_cancelled_signal(cancel_token) or _deadline_expired(deadline):
+            return "", []
+        timed_out: list[bool] = []
+        if deadline is None and cancel_token is None:
+            status_txt, hw = read_git_status_summary(cwd, env=self.env, timed_out_out=timed_out)
+        else:
+            status_txt, hw = read_git_status_summary(
+                cwd,
+                env=self.env,
+                deadline=deadline,
+                cancel_token=_as_cancel_token(cancel_token),
+                timed_out_out=timed_out,
+            )
+        if timed_out or _is_cancelled_signal(cancel_token):
+            return status_txt, list(hw)
         now_write = time.monotonic()
         with self._lock:
             self._put_bounded_ttl_cache_locked(
@@ -5767,6 +5808,9 @@ class SessionTracker:
         cache: OrderedDict[str, tuple[float, list[str]]],
         cwd: str,
         loader: Callable[[str], list[str]],
+        *,
+        deadline: float | None = None,
+        cancel_token: Any = None,
     ) -> list[str]:
         if not cwd or is_wsl_slow_mount_path(cwd, env=self.env):
             return []
@@ -5776,7 +5820,11 @@ class SessionTracker:
             if cached is not None and (now - cached[0]) < self.repo_files_cache_ttl_sec:
                 cache.move_to_end(cwd)
                 return list(cached[1])
+        if _is_cancelled_signal(cancel_token) or _deadline_expired(deadline):
+            return []
         files = loader(cwd)
+        if _is_cancelled_signal(cancel_token) or _deadline_expired(deadline):
+            return list(files)
         now_write = time.monotonic()
         with self._lock:
             self._put_bounded_ttl_cache_locked(
@@ -5789,7 +5837,13 @@ class SessionTracker:
             )
         return list(files)
 
-    def _get_repo_structure(self, cwd: str) -> tuple[list[str], list[str]]:
+    def _get_repo_structure(
+        self,
+        cwd: str,
+        *,
+        deadline: float | None = None,
+        cancel_token: Any = None,
+    ) -> tuple[list[str], list[str]]:
         if not cwd or is_wsl_slow_mount_path(cwd, env=self.env):
             return [], []
         now = time.monotonic()
@@ -5805,7 +5859,21 @@ class SessionTracker:
                 self._repo_cache.move_to_end(cwd)
                 self._skill_cache.move_to_end(cwd)
                 return list(cached_r[1]), list(cached_s[1])
-        files, skills = read_repo_structure(cwd, env=self.env)
+        if _is_cancelled_signal(cancel_token) or _deadline_expired(deadline):
+            return [], []
+        timed_out: list[bool] = []
+        if deadline is None and cancel_token is None:
+            files, skills = read_repo_structure(cwd, env=self.env, timed_out_out=timed_out)
+        else:
+            files, skills = read_repo_structure(
+                cwd,
+                env=self.env,
+                deadline=deadline,
+                cancel_token=_as_cancel_token(cancel_token),
+                timed_out_out=timed_out,
+            )
+        if timed_out or _is_cancelled_signal(cancel_token):
+            return list(files), list(skills)
         now_write = time.monotonic()
         with self._lock:
             self._put_bounded_ttl_cache_locked(
@@ -5826,18 +5894,44 @@ class SessionTracker:
             )
         return list(files), list(skills)
 
-    def _get_repo_files(self, cwd: str) -> list[str]:
-        files, _ = self._get_repo_structure(cwd)
+    def _get_repo_files(
+        self,
+        cwd: str,
+        *,
+        deadline: float | None = None,
+        cancel_token: Any = None,
+    ) -> list[str]:
+        files, _ = self._get_repo_structure(cwd, deadline=deadline, cancel_token=cancel_token)
         return files
 
-    def _get_skill_names(self, cwd: str) -> list[str]:
+    def _get_skill_names(
+        self,
+        cwd: str,
+        *,
+        deadline: float | None = None,
+        cancel_token: Any = None,
+    ) -> list[str]:
         return self._get_cached_files(
-            self._skill_cache, cwd, lambda c: read_workspace_skill_names(c, env=self.env)
+            self._skill_cache,
+            cwd,
+            lambda c: read_workspace_skill_names(c, env=self.env),
+            deadline=deadline,
+            cancel_token=cancel_token,
         )
 
-    def _get_shallow_files(self, cwd: str) -> list[str]:
+    def _get_shallow_files(
+        self,
+        cwd: str,
+        *,
+        deadline: float | None = None,
+        cancel_token: Any = None,
+    ) -> list[str]:
         return self._get_cached_files(
-            self._shallow_cache, cwd, lambda c: read_workspace_shallow_files(c, home=self.home, env=self.env)
+            self._shallow_cache,
+            cwd,
+            lambda c: read_workspace_shallow_files(c, home=self.home, env=self.env),
+            deadline=deadline,
+            cancel_token=cancel_token,
         )
 
     def _fallback_workspace_stems(self, cwd: str) -> list[str]:
@@ -5852,17 +5946,36 @@ class SessionTracker:
                 )
             )
 
-    def build_workspace_hotwords(self, workspace_cwd: str) -> list[str]:
+    def build_workspace_hotwords(
+        self,
+        workspace_cwd: str,
+        *,
+        deadline: float | None = None,
+        cancel_token: Any = None,
+    ) -> list[str]:
         if not workspace_cwd or is_wsl_slow_mount_path(workspace_cwd, env=self.env):
             return []
-        _, git_hw = self._get_git_info(workspace_cwd)
+        if _is_cancelled_signal(cancel_token) or _deadline_expired(deadline):
+            return []
+        _, git_hw = self._get_git_info(workspace_cwd, deadline=deadline, cancel_token=cancel_token)
         compact_git_hw = _compact_git_hotwords(git_hw)
-        if compact_git_hw:
-            ws_files: list[str] = []
-            skill_names = self._get_skill_names(workspace_cwd)
-        else:
-            repo_files, skill_names = self._get_repo_structure(workspace_cwd)
-            ws_files = repo_files or self._get_shallow_files(workspace_cwd)
+        ws_files: list[str] = []
+        skill_names: list[str] = []
+        if not _is_cancelled_signal(cancel_token) and not _deadline_expired(deadline):
+            if compact_git_hw:
+                skill_names = self._get_skill_names(
+                    workspace_cwd, deadline=deadline, cancel_token=cancel_token
+                )
+            else:
+                repo_files, skill_names = self._get_repo_structure(
+                    workspace_cwd, deadline=deadline, cancel_token=cancel_token
+                )
+                if not repo_files and not _is_cancelled_signal(cancel_token) and not _deadline_expired(deadline):
+                    ws_files = self._get_shallow_files(
+                        workspace_cwd, deadline=deadline, cancel_token=cancel_token
+                    )
+                else:
+                    ws_files = repo_files
         return merge_dynamic_hotwords(
             skill_names=skill_names,
             git_hotwords=compact_git_hw,
@@ -5908,6 +6021,8 @@ class SessionTracker:
         *,
         scope: str = "cli",
         status_out: list[str] | None = None,
+        deadline: float | None = None,
+        cancel_token: Any = None,
     ) -> list[dict[str, Any]]:
         eff_wsl = _effective_is_wsl(env=self.env)
         if not cwd or _is_broad_or_unsafe_workspace_dir(cwd, self.home, wsl=eff_wsl):
@@ -5931,20 +6046,49 @@ class SessionTracker:
                 if status_out is not None:
                     status_out.append("complete")
                 return list(cached[1])
+        if _is_cancelled_signal(cancel_token) or _deadline_expired(deadline):
+            self._tls.last_prior_discovery_status = "scan_incomplete"
+            if status_out is not None:
+                status_out.append("scan_incomplete")
+            return []
         disc_status: list[str] = []
         if scope == "agy_ide":
-            found = discover_antigravity_ide_prior_sessions(
-                canon, home=self.home, wsl=eff_wsl, env=self.env, status_out=disc_status
-            )
+            if deadline is None and cancel_token is None:
+                found = discover_antigravity_ide_prior_sessions(
+                    canon, home=self.home, wsl=eff_wsl, env=self.env, status_out=disc_status
+                )
+            else:
+                found = discover_antigravity_ide_prior_sessions(
+                    canon,
+                    home=self.home,
+                    wsl=eff_wsl,
+                    env=self.env,
+                    status_out=disc_status,
+                    deadline=deadline,
+                    cancel_token=_as_cancel_token(cancel_token),
+                )
         else:
-            found = discover_cli_prior_sessions(
-                cwd,
-                home=self.home,
-                wsl=eff_wsl,
-                file_cache=self._prior_file_cache,
-                status_out=disc_status,
-            )
+            if deadline is None:
+                found = discover_cli_prior_sessions(
+                    cwd,
+                    home=self.home,
+                    wsl=eff_wsl,
+                    file_cache=self._prior_file_cache,
+                    status_out=disc_status,
+                )
+            else:
+                found = discover_cli_prior_sessions(
+                    cwd,
+                    home=self.home,
+                    wsl=eff_wsl,
+                    file_cache=self._prior_file_cache,
+                    status_out=disc_status,
+                    hard_deadline=deadline,
+                )
         eff_status = disc_status[0] if disc_status else "complete"
+        if _is_cancelled_signal(cancel_token) or _deadline_expired(deadline):
+            if eff_status == "complete" and not found:
+                eff_status = "scan_incomplete"
         self._tls.last_prior_discovery_status = eff_status
         if status_out is not None:
             status_out.append(eff_status)
@@ -5968,6 +6112,8 @@ class SessionTracker:
         *,
         scope: str = "cli",
         cold_start_fallback: str | None = None,
+        deadline: float | None = None,
+        cancel_token: Any = None,
     ) -> list[str]:
         """Extract Layer 1 high-frequency technical identifiers from recent same-cwd prior sessions."""
         eff_fb = (
@@ -5977,7 +6123,11 @@ class SessionTracker:
         )
         if eff_fb == "off" or not workspace_cwd:
             return []
-        cands = self._get_prior_candidates_cached(workspace_cwd, scope=scope)
+        if _is_cancelled_signal(cancel_token) or _deadline_expired(deadline):
+            return []
+        cands = self._get_prior_candidates_cached(
+            workspace_cwd, scope=scope, deadline=deadline, cancel_token=cancel_token
+        )
         if not cands:
             return []
         _, top5 = select_cold_start_prior_candidate(cands, max_chars=self.context_max_chars)
@@ -5990,6 +6140,8 @@ class SessionTracker:
         route_evidence: RouteEvidence | None = None,
         cold_start_fallback: str | None = None,
         record_pending: bool = True,
+        deadline: float | None = None,
+        cancel_token: Any = None,
     ) -> tuple[str, tuple[str, ...]]:
         """Resolve a frozen Layer 2 prior body + Layer 1 hotwords for a zero-turn local CLI terminal.
 
@@ -5998,6 +6150,8 @@ class SessionTracker:
         selected prior keyed by canonical directory (bounded 16 entries / TTL) so utterance #1
         seamlessly adopts the exact same frozen bytes once the new session transcript appears.
         """
+        if _is_cancelled_signal(cancel_token):
+            return "", ()
         ev = route_evidence if route_evidence is not None else self.last_route_evidence
         if (
             ev.remote_vetoed
@@ -6023,7 +6177,11 @@ class SessionTracker:
         if eff_fb != "auto" or body_cap <= 0:
             hw = tuple(
                 self.get_workspace_prior_hotwords(
-                    workspace_cwd, scope="cli", cold_start_fallback=eff_fb
+                    workspace_cwd,
+                    scope="cli",
+                    cold_start_fallback=eff_fb,
+                    deadline=deadline,
+                    cancel_token=cancel_token,
                 )
             )
             return "", hw
@@ -6047,9 +6205,15 @@ class SessionTracker:
                     self._pending_priors.move_to_end(pending_key)
                     return existing.prior_chunk, existing.prior_hotwords
 
+        if _is_cancelled_signal(cancel_token) or _deadline_expired(deadline):
+            return "", ()
         disc_status: list[str] = []
         cands = self._get_prior_candidates_cached(
-            workspace_cwd, scope="cli", status_out=disc_status
+            workspace_cwd,
+            scope="cli",
+            status_out=disc_status,
+            deadline=deadline,
+            cancel_token=cancel_token,
         )
         eff_disc_status = disc_status[0] if disc_status else "complete"
         if not cands:
@@ -6834,6 +6998,8 @@ class SessionTracker:
         prefer_match_cwd: bool = False,
         cold_start_fallback: str | None = None,
         allow_pending_handoff: bool = True,
+        optional_deadline: float | None = None,
+        cancel_token: Any = None,
     ) -> SessionSnapshot:
         eff_fb = (
             self.cold_start_fallback
@@ -6852,6 +7018,16 @@ class SessionTracker:
             )
 
             state = self._states.get(eff_match.session_key)
+            if _is_cancelled_signal(cancel_token):
+                return SessionSnapshot(
+                    match=eff_match,
+                    clean_turns=tuple(state.clean_turns) if state is not None else (),
+                    generation=state.generation if state is not None else 0,
+                    git_status="",
+                    hotwords=(),
+                    byte_offset=state.byte_offset if state is not None else 0,
+                    prior_hotwords_used=False,
+                )
             if state is None:
                 state = SessionState(
                     session_key=eff_match.session_key,
@@ -6989,13 +7165,29 @@ class SessionTracker:
             self._pin_state_locked(state_key)
 
         try:
-            if need_prior_discovery:
+            if (
+                need_prior_discovery
+                and not _is_cancelled_signal(cancel_token)
+                and not _deadline_expired(optional_deadline)
+            ):
                 self._tls.last_prior_discovery_status = "complete"
-                prior_cands = self._get_prior_candidates_cached(eff_cwd, scope=prior_scope)
+                if optional_deadline is None and cancel_token is None:
+                    prior_cands = self._get_prior_candidates_cached(eff_cwd, scope=prior_scope)
+                else:
+                    prior_cands = self._get_prior_candidates_cached(
+                        eff_cwd,
+                        scope=prior_scope,
+                        deadline=optional_deadline,
+                        cancel_token=cancel_token,
+                    )
                 disc_status = str(getattr(self._tls, "last_prior_discovery_status", "complete") or "complete")
                 is_transient_err = disc_status == "transient_error"
                 is_scan_incomplete = disc_status == "scan_incomplete"
                 scan_incomplete_or_err = is_transient_err or is_scan_incomplete
+                soft_cap_cut = bool(
+                    is_scan_incomplete
+                    and (_is_cancelled_signal(cancel_token) or _deadline_expired(optional_deadline))
+                )
                 best_prior, top5_prior = select_cold_start_prior_candidate(
                     prior_cands,
                     max_chars=eff_max_for_prior,
@@ -7069,12 +7261,12 @@ class SessionTracker:
                                 want_prior_hotwords
                                 and not cur_st.cold_start_prior_hotwords_checked
                             )
-                            if scan_incomplete_or_err and (need_chunk_still or need_hw_still):
+                            if scan_incomplete_or_err and not soft_cap_cut and (need_chunk_still or need_hw_still):
                                 cur_st.cold_start_prior_needs_retry = True
                                 cur_st.cold_start_prior_retry_after = (
                                     time.monotonic() + self.prior_retry_cooldown_sec
                                 )
-                            else:
+                            elif not soft_cap_cut:
                                 cur_st.cold_start_prior_needs_retry = False
                                 cur_st.cold_start_prior_retry_after = 0.0
 
@@ -7105,17 +7297,27 @@ class SessionTracker:
                 self._unpin_state_locked(state_key)
 
         git_status, raw_git_hw = (
-            self._get_git_info(eff_cwd) if (include_git_info and eff_cwd) else ("", [])
+            self._get_git_info(
+                eff_cwd, deadline=optional_deadline, cancel_token=cancel_token
+            )
+            if (include_git_info and eff_cwd)
+            else ("", [])
         )
         git_hw = _compact_git_hotwords(raw_git_hw)
         local_skills: list[str] = []
         local_ws_files: list[str] = []
-        if include_git_info and eff_cwd:
+        if include_git_info and eff_cwd and not _is_cancelled_signal(cancel_token):
             if git_hw:
-                local_skills = self._get_skill_names(eff_cwd)
+                local_skills = self._get_skill_names(
+                    eff_cwd, deadline=optional_deadline, cancel_token=cancel_token
+                )
             else:
-                repo_f, local_skills = self._get_repo_structure(eff_cwd)
-                local_ws_files = repo_f or self._get_shallow_files(eff_cwd)
+                repo_f, local_skills = self._get_repo_structure(
+                    eff_cwd, deadline=optional_deadline, cancel_token=cancel_token
+                )
+                local_ws_files = repo_f or self._get_shallow_files(
+                    eff_cwd, deadline=optional_deadline, cancel_token=cancel_token
+                )
         turn_hw = extract_turn_hotwords(turns_tuple)
         merged_hw = tuple(
             merge_dynamic_hotwords(
@@ -7144,6 +7346,8 @@ class SessionTracker:
         *,
         include_git_info: bool = True,
         cold_start_fallback: str | None = None,
+        optional_deadline: float | None = None,
+        cancel_token: Any = None,
     ) -> SessionSnapshot:
         """Incrementally ingest a matched desktop IDE conversation without touching ``sync_session``."""
         return self._sync_resolved_match(
@@ -7152,6 +7356,8 @@ class SessionTracker:
             prefer_match_cwd=True,
             cold_start_fallback=cold_start_fallback,
             allow_pending_handoff=False,
+            optional_deadline=optional_deadline,
+            cancel_token=cancel_token,
         )
 
     def sync_session(
@@ -7171,12 +7377,16 @@ class SessionTracker:
         cancel_token: Any = None,
         cold_start_fallback: str | None = None,
         allow_unscoped_fallback: bool = True,
+        optional_budget_sec: float | None = None,
+        optional_deadline: float | None = None,
     ) -> SessionSnapshot | None:
         """Resolve (if needed) and incrementally ingest new JSONL lines for the active session."""
         t0 = time.monotonic()
         self._tls.last_sync_remote_vetoed = False
         self._tls.last_sync_target_drifted = False
         self._tls.last_route_evidence = RouteEvidence()
+        if _is_cancelled_signal(cancel_token):
+            return None
         with self._lock:
             eff_match = (
                 match
@@ -7196,6 +7406,8 @@ class SessionTracker:
             )
             if eff_match is None:
                 return None
+        if _is_cancelled_signal(cancel_token):
+            return None
         if eff_match.origin == "remote":
             self._tls.last_sync_remote_vetoed = True
             self._commit_route_evidence(None)
@@ -7208,10 +7420,15 @@ class SessionTracker:
                 elapsed_ms=resolve_ms,
                 cold_start_fallback=cold_start_fallback,
             )
+        eff_opt_dl = optional_deadline
+        if eff_opt_dl is None and optional_budget_sec is not None:
+            eff_opt_dl = deadline_after(optional_budget_sec)
         return self._sync_resolved_match(
             eff_match,
             include_git_info=include_git_info,
             cold_start_fallback=cold_start_fallback,
+            optional_deadline=eff_opt_dl,
+            cancel_token=cancel_token,
         )
 
     def sync_session_with_route(

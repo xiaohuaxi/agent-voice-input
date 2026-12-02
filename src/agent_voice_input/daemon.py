@@ -33,6 +33,7 @@ from .audio_proc import (
     save_failed_audio,
     wait_recording_archives,
 )
+from .cancel import deadline_after
 from .config import (
     Config,
     ensure_secure_dir,
@@ -51,6 +52,7 @@ from .config import (
 from .control_ipc import (
     CONTROL_REQUEST_MAX_BYTES,
     CONTROL_REQUEST_READ_TIMEOUT_SEC,
+    DAEMON_CLOSE_BUDGET_SEC,
     DAEMON_LOG_FILENAME,
     DEFAULT_DAEMON_LOG_MAX_BYTES,
     DIAG_FILENAME,
@@ -139,6 +141,7 @@ from .session_ctx import SessionSnapshot, SessionTracker, prune_stale_session_re
 _LOG_ROTATE_CHECK_INTERVAL_SEC: float = 60.0
 _FAILED_PRUNE_CHECK_INTERVAL_SEC: float = 3600.0
 _CLOSE_JOIN_TIMEOUT_SEC: float = 3.0
+_PLATFORM_CLOSE_RESERVE_SEC: float = 2.5
 _UNIX_SOCK_MAX_BYTES_DARWIN: int = 103
 _UNIX_SOCK_MAX_BYTES_LINUX: int = 107
 
@@ -284,6 +287,8 @@ class VoiceInputDaemon:
         self._hud_lock = threading.Lock()
         self._lock = threading.Lock()
         self._stop_evt = threading.Event()
+        self._shutdown_urgent_evt = threading.Event()
+        self._close_deadline: float | None = None
         self._queue_cv = threading.Condition(self._lock)
         self.state, self.seq_id, self._last_trigger_ts = "idle", 0, -1e9
         self._rec_seq_id: int = 0
@@ -2332,6 +2337,8 @@ class VoiceInputDaemon:
             )
 
         with self._queue_cv:
+            if self._close_deadline is None:
+                self._close_deadline = deadline_after(DAEMON_CLOSE_BUDGET_SEC)
             self._stop_evt.set()
             for s in self._commit_queue:
                 _collect(s.task, s)
@@ -3049,11 +3056,34 @@ class VoiceInputDaemon:
                 except OSError:
                     pass
 
+    def _lock_close_deadline(self) -> float:
+        """Create and lock the unique monotonic close deadline on first shutdown entry."""
+        with self._lock:
+            if self._close_deadline is None:
+                self._close_deadline = deadline_after(DAEMON_CLOSE_BUDGET_SEC)
+            return self._close_deadline
+
+    def request_urgent_shutdown(self) -> None:
+        """Accelerate an in-progress shutdown (e.g. on SIGTERM) by skipping optional archive waits."""
+        self._shutdown_urgent_evt.set()
+        self._stop_evt.set()
+
     def serve_forever(self) -> None:
         sig_stop = threading.Event()
         is_main = threading.current_thread() is threading.main_thread()
-        prev_int = signal.signal(signal.SIGINT, lambda *_: sig_stop.set()) if is_main else None
-        prev_term = signal.signal(signal.SIGTERM, lambda *_: sig_stop.set()) if is_main else None
+
+        def _on_sigint(*_args: Any) -> None:
+            sig_stop.set()
+            self._stop_evt.set()
+
+        def _on_sigterm(*_args: Any) -> None:
+            if self._stop_evt.is_set() or sig_stop.is_set():
+                self._shutdown_urgent_evt.set()
+            sig_stop.set()
+            self._stop_evt.set()
+
+        prev_int = signal.signal(signal.SIGINT, _on_sigint) if is_main else None
+        prev_term = signal.signal(signal.SIGTERM, _on_sigterm) if is_main else None
         try:
             _validate_unix_socket_path_length(self.sock_path)
             self.acquire_lock()
@@ -3084,6 +3114,7 @@ class VoiceInputDaemon:
                 self._handle_control_client(conn)
         finally:
             try:
+                self._lock_close_deadline()
                 self.close()
             finally:
                 if is_main and prev_int is not None:
@@ -3096,16 +3127,36 @@ class VoiceInputDaemon:
             self._archive_threads = {t for t in self._archive_threads if t.is_alive()}
             self._archive_threads.add(th)
 
-    def wait_pending_archives(self, timeout_sec: float = 4.0) -> None:
+    def wait_pending_archives(
+        self,
+        timeout_sec: float = 4.0,
+        *,
+        abort_evt: threading.Event | None = None,
+    ) -> None:
+        eff_abort = abort_evt if abort_evt is not None else self._shutdown_urgent_evt
+        if eff_abort.is_set():
+            return
         with self._lock:
             pending = [t for t in self._archive_threads if t.is_alive()]
         if pending:
-            wait_recording_archives(pending, timeout_sec=timeout_sec)
+            wait_recording_archives(pending, timeout_sec=timeout_sec, abort_evt=eff_abort)
         with self._lock:
             self._archive_threads = {t for t in self._archive_threads if t.is_alive()}
 
+    def _close_platform(self, close_deadline: float) -> None:
+        close_fn = self.platform.close
+        try:
+            close_fn(deadline=close_deadline)
+        except TypeError as exc:
+            msg = str(exc)
+            if "deadline" in msg or "unexpected keyword argument" in msg:
+                close_fn()
+            else:
+                raise
+
     def close(self) -> None:
         try:
+            close_dl = self._lock_close_deadline()
             if self._srv_sock is not None:
                 try: self._srv_sock.close()
                 except OSError: pass
@@ -3114,13 +3165,22 @@ class VoiceInputDaemon:
                 self.sock_path.unlink(missing_ok=True)
                 self.pid_path.unlink(missing_ok=True)
             bg_threads = self._initiate_shutdown()
-            join_deadline = time.monotonic() + _CLOSE_JOIN_TIMEOUT_SEC
+            non_platform_dl = max(time.monotonic(), close_dl - _PLATFORM_CLOSE_RESERVE_SEC)
+            join_deadline = min(time.monotonic() + _CLOSE_JOIN_TIMEOUT_SEC, non_platform_dl)
             cur_th = threading.current_thread()
             for th in bg_threads:
+                if self._shutdown_urgent_evt.is_set():
+                    break
                 if (rem := join_deadline - time.monotonic()) <= 0:
                     break
                 if th.is_alive() and th is not cur_th:
-                    th.join(timeout=rem)
+                    while th.is_alive():
+                        if self._shutdown_urgent_evt.is_set():
+                            break
+                        rem = join_deadline - time.monotonic()
+                        if rem <= 0:
+                            break
+                        th.join(timeout=min(0.05, rem))
             do_close_refiner = False
             do_close_tracker = False
             with self._lock:
@@ -3145,8 +3205,14 @@ class VoiceInputDaemon:
             # Deliberate exception: if an active control worker still holds shared refiner/tracker
             # past the bounded join deadline, defer final close() to that worker's finally block
             # so shutdown stays bounded while preventing both mid-use teardown and resource leaks.
-            self.wait_pending_archives(timeout_sec=4.5)
-            self.platform.close()
+            if not self._shutdown_urgent_evt.is_set():
+                archive_rem = max(0.0, (close_dl - _PLATFORM_CLOSE_RESERVE_SEC) - time.monotonic())
+                if archive_rem > 0.0:
+                    self.wait_pending_archives(
+                        timeout_sec=min(4.5, archive_rem),
+                        abort_evt=self._shutdown_urgent_evt,
+                    )
+            self._close_platform(close_dl)
         finally:
             # Never unlink daemon.lock: unlinking causes a classic inode race allowing two concurrent daemons.
             lock_fd, self._lock_fd = self._lock_fd, None

@@ -16,8 +16,10 @@ import subprocess
 import sys
 import threading
 import time
-from typing import Any, BinaryIO, Iterable, Mapping, Sequence
+from typing import Any, BinaryIO, Iterable, Iterator, Mapping, Sequence
 import urllib.parse
+
+from .cancel import CancelToken, OperationCancelled, remaining, step_timeout
 
 from ._remote_probe import (
     COLD_START_FALLBACK_MIN_CHARS,
@@ -873,8 +875,28 @@ def _stat_agy_annotation_mtime(root: Path, cid: str) -> float:
     return float(lst.st_mtime) if stat.S_ISREG(lst.st_mode) else 0.0
 
 
-def _open_readonly_sqlite(db_path: Path, *, wsl: bool) -> sqlite3.Connection | None:
-    """Open a regular local SQLite DB read-only without ``immutable=1`` (WAL-safe, rejects symlinks)."""
+def _open_readonly_sqlite(
+    db_path: Path,
+    *,
+    wsl: bool,
+    deadline: float | None = None,
+    cancel_token: CancelToken | None = None,
+    raise_on_error: bool = False,
+) -> sqlite3.Connection | None:
+    """Open a regular local SQLite DB read-only without ``immutable=1`` (WAL-safe, rejects symlinks).
+
+    Clamps lock-wait ``timeout`` to ``min(READONLY_SQLITE_TIMEOUT_SEC, rem)`` and short-circuits
+    when ``cancel_token`` is already cancelled or ``deadline`` has already expired.
+    """
+    if cancel_token is not None and cancel_token.is_cancelled():
+        if raise_on_error:
+            raise OperationCancelled(cancel_token.reason or "cancelled")
+        return None
+    rem = remaining(deadline)
+    if rem is not None and rem <= 0.0:
+        if raise_on_error:
+            raise TimeoutError("readonly sqlite deadline exceeded")
+        return None
     if is_wsl_slow_mount_path(str(db_path), wsl=wsl):
         return None
     try:
@@ -886,11 +908,129 @@ def _open_readonly_sqlite(db_path: Path, *, wsl: bool) -> sqlite3.Connection | N
     safe_db = _safe_realpath(str(db_path), wsl=wsl)
     if not safe_db:
         return None
+    rem = remaining(deadline)
+    if cancel_token is not None and cancel_token.is_cancelled():
+        if raise_on_error:
+            raise OperationCancelled(cancel_token.reason or "cancelled")
+        return None
+    if rem is not None and rem <= 0.0:
+        if raise_on_error:
+            raise TimeoutError("readonly sqlite deadline exceeded")
+        return None
+    lock_timeout = READONLY_SQLITE_TIMEOUT_SEC if rem is None else min(READONLY_SQLITE_TIMEOUT_SEC, rem)
     uri = f"{Path(safe_db).as_uri()}?mode=ro"
     try:
-        return sqlite3.connect(uri, uri=True, timeout=READONLY_SQLITE_TIMEOUT_SEC)
+        return sqlite3.connect(uri, uri=True, timeout=lock_timeout)
     except (sqlite3.Error, OSError):
+        if raise_on_error:
+            raise
         return None
+
+
+@contextlib.contextmanager
+def _guard_readonly_sqlite(
+    conn: sqlite3.Connection,
+    *,
+    deadline: float | None = None,
+    cancel_token: CancelToken | None = None,
+) -> Iterator[sqlite3.Connection]:
+    """Guard an open read-only SQLite connection with progress handler + cross-thread ``interrupt()``.
+
+    Only classifies ``sqlite3.OperationalError("interrupted")`` confirmed to be triggered by
+    ``deadline`` or ``cancel_token`` as ``TimeoutError`` / ``OperationCancelled``; genuine database
+    corruption or other SQLite errors propagate untouched. Always clears the progress handler,
+    unbinds the cancel hook, and closes ``conn`` on exit.
+    """
+    state_lock = threading.Lock()
+    closed = False
+    guard_reason = ""
+
+    def _progress() -> int:
+        nonlocal guard_reason
+        if cancel_token is not None and cancel_token.is_cancelled():
+            guard_reason = "cancelled"
+            return 1
+        if deadline is not None and time.monotonic() >= deadline:
+            guard_reason = "timeout"
+            return 1
+        return 0
+
+    def _interrupt() -> None:
+        nonlocal guard_reason
+        with state_lock:
+            if closed:
+                return
+            guard_reason = "cancelled"
+            if hasattr(conn, "interrupt"):
+                try:
+                    conn.interrupt()
+                except Exception:
+                    pass
+
+    hook_id = 0
+    if (deadline is not None or cancel_token is not None) and hasattr(conn, "set_progress_handler"):
+        conn.set_progress_handler(_progress, 1000)
+    if cancel_token is not None:
+        hook_id = cancel_token.register_abort(_interrupt)
+    try:
+        if cancel_token is not None and cancel_token.is_cancelled():
+            raise OperationCancelled(cancel_token.reason or "cancelled")
+        if deadline is not None and time.monotonic() >= deadline:
+            raise TimeoutError("readonly sqlite deadline exceeded")
+        yield conn
+    except sqlite3.OperationalError as exc:
+        if "interrupted" in str(exc).lower():
+            if guard_reason == "cancelled" or (
+                cancel_token is not None and cancel_token.is_cancelled()
+            ):
+                reason = (cancel_token.reason if cancel_token is not None else "") or "cancelled"
+                raise OperationCancelled(reason) from exc
+            if guard_reason == "timeout" or (
+                deadline is not None and time.monotonic() >= deadline
+            ):
+                raise TimeoutError("readonly sqlite query timed out") from exc
+        raise
+    finally:
+        if cancel_token is not None and hook_id:
+            cancel_token.unregister_abort(hook_id)
+        with state_lock:
+            closed = True
+            if hasattr(conn, "set_progress_handler"):
+                try:
+                    conn.set_progress_handler(None, 0)
+                except Exception:
+                    pass
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
+@contextlib.contextmanager
+def open_readonly_sqlite(
+    db_path: Path,
+    *,
+    wsl: bool = False,
+    deadline: float | None = None,
+    cancel_token: CancelToken | None = None,
+    raise_on_error: bool = False,
+) -> Iterator[sqlite3.Connection | None]:
+    """Open and guard a local read-only SQLite connection with automatic cleanup."""
+    if deadline is None and cancel_token is None and not raise_on_error:
+        conn = _open_readonly_sqlite(db_path, wsl=wsl)
+    else:
+        conn = _open_readonly_sqlite(
+            db_path,
+            wsl=wsl,
+            deadline=deadline,
+            cancel_token=cancel_token,
+            raise_on_error=raise_on_error,
+        )
+    if conn is None:
+        yield None
+        return
+    with _guard_readonly_sqlite(conn, deadline=deadline, cancel_token=cancel_token) as guarded:
+        yield guarded
 
 
 def _get_sqlite_table_cols(conn: sqlite3.Connection, table_name: str) -> set[str]:
@@ -898,9 +1038,20 @@ def _get_sqlite_table_cols(conn: sqlite3.Connection, table_name: str) -> set[str
         return {str(r[1]).lower() for r in info_cur.fetchall() if len(r) > 1}
 
 
-def _open_agy_ide_db_ro(root: Path, *, wsl: bool) -> sqlite3.Connection | None:
+def _open_agy_ide_db_ro(
+    root: Path,
+    *,
+    wsl: bool,
+    deadline: float | None = None,
+    cancel_token: CancelToken | None = None,
+) -> sqlite3.Connection | None:
     """Open ``<root>/conversation_summaries.db`` read-only without ``immutable=1`` (WAL-safe)."""
-    return _open_readonly_sqlite(root / "conversation_summaries.db", wsl=wsl)
+    return _open_readonly_sqlite(
+        root / "conversation_summaries.db",
+        wsl=wsl,
+        deadline=deadline,
+        cancel_token=cancel_token,
+    )
 
 
 def _get_agy_db_table_cols(conn: sqlite3.Connection) -> set[str]:
@@ -911,21 +1062,28 @@ def _query_agy_ide_db_title_rows(
     root: Path,
     *,
     wsl: bool,
+    deadline: float | None = None,
+    cancel_token: CancelToken | None = None,
 ) -> tuple[list[tuple[str, str, str, Any]], bool]:
     """Read all non-CLI, root-level desktop conversation rows for Python-side Unicode title matching.
 
     Returns ``(rows, db_ok)`` where ``db_ok=False`` indicates ``conversation_summaries.db`` exists
     on disk (including as a symlink) but could not be opened/queried or lacks required columns.
     """
+    if cancel_token is not None and cancel_token.is_cancelled():
+        raise OperationCancelled(cancel_token.reason or "cancelled")
     db_path = root / "conversation_summaries.db"
     if not os.path.lexists(db_path):
         return [], True
-    conn = _open_agy_ide_db_ro(root, wsl=wsl)
+    if deadline is None and cancel_token is None:
+        conn = _open_agy_ide_db_ro(root, wsl=wsl)
+    else:
+        conn = _open_agy_ide_db_ro(root, wsl=wsl, deadline=deadline, cancel_token=cancel_token)
     if conn is None:
         return [], False
     try:
-        with contextlib.closing(conn):
-            cols = _get_agy_db_table_cols(conn)
+        with _guard_readonly_sqlite(conn, deadline=deadline, cancel_token=cancel_token) as gconn:
+            cols = _get_agy_db_table_cols(gconn)
             if "conversation_id" not in cols or "title" not in cols:
                 return [], False
             sel_ws = "workspace_uris" if "workspace_uris" in cols else "''"
@@ -944,7 +1102,7 @@ def _query_agy_ide_db_title_rows(
                 f"SELECT conversation_id, title, {sel_ws}, {sel_lmt} "
                 f"FROM conversation_summaries WHERE {' AND '.join(wheres)}"
             )
-            with contextlib.closing(conn.execute(sql)) as cur:
+            with contextlib.closing(gconn.execute(sql)) as cur:
                 return (
                     [
                         (str(r[0] or ""), str(r[1] or ""), str(r[2] or ""), r[3])
@@ -952,7 +1110,7 @@ def _query_agy_ide_db_title_rows(
                     ],
                     True,
                 )
-    except (sqlite3.Error, OSError):
+    except (sqlite3.Error, OSError, TimeoutError):
         return [], False
 
 
@@ -1047,6 +1205,8 @@ def _scan_agy_ide_db_for_prior(
     wsl: bool,
     excl_low: str,
     env: Mapping[str, str] | None = None,
+    deadline: float | None = None,
+    cancel_token: CancelToken | None = None,
 ) -> tuple[list[tuple[float, str, Path]], set[str], bool]:
     """Scan all DB rows under ``root`` for exact ``safe_ws`` prior candidates and authoritative DB vetoes.
 
@@ -1054,17 +1214,22 @@ def _scan_agy_ide_db_for_prior(
     ``conversation_summaries.db`` exists on disk but failed to open/query so the caller
     must fail closed for that root (skip legacy ``brain/`` fallback).
     """
+    if cancel_token is not None and cancel_token.is_cancelled():
+        raise OperationCancelled(cancel_token.reason or "cancelled")
     db_path = root / "conversation_summaries.db"
     if not os.path.lexists(db_path):
         return [], set(), True
-    conn = _open_agy_ide_db_ro(root, wsl=wsl)
+    if deadline is None and cancel_token is None:
+        conn = _open_agy_ide_db_ro(root, wsl=wsl)
+    else:
+        conn = _open_agy_ide_db_ro(root, wsl=wsl, deadline=deadline, cancel_token=cancel_token)
     if conn is None:
         return [], set(), False
     matched_rows: list[tuple[float, str, Path]] = []
     vetoed_cids: set[str] = set()
     try:
-        with contextlib.closing(conn):
-            cols = _get_agy_db_table_cols(conn)
+        with _guard_readonly_sqlite(conn, deadline=deadline, cancel_token=cancel_token) as gconn:
+            cols = _get_agy_db_table_cols(gconn)
             if "conversation_id" not in cols:
                 return [], set(), False
             sel_ws = "workspace_uris" if "workspace_uris" in cols else "''"
@@ -1076,9 +1241,9 @@ def _scan_agy_ide_db_for_prior(
                 f"SELECT conversation_id, {sel_ws}, {sel_src}, {sel_parent}, {sel_depth}, {sel_agent} "
                 "FROM conversation_summaries"
             )
-            with contextlib.closing(conn.execute(sql)) as cur:
+            with contextlib.closing(gconn.execute(sql)) as cur:
                 rows = cur.fetchall()
-    except (sqlite3.Error, OSError):
+    except (sqlite3.Error, OSError, TimeoutError):
         return [], set(), False
 
     seen_matched: set[str] = set()
@@ -1127,8 +1292,14 @@ def resolve_antigravity_ide_session_by_title(
     wsl: bool | None = None,
     env: Mapping[str, str] | None = None,
     veto_out: list[str] | None = None,
+    deadline: float | None = None,
+    cancel_token: CancelToken | None = None,
 ) -> SessionMatch | None:
     """Resolve an Antigravity 2.0 standalone desktop conversation directly by window title via ``conversation_summaries.db``."""
+    if cancel_token is not None and cancel_token.is_cancelled():
+        raise OperationCancelled(cancel_token.reason or "cancelled")
+    if deadline is not None and time.monotonic() >= deadline:
+        return None
     win_title = (window_title or "").strip()
     if not win_title or win_title.lower() in _AGY_DESKTOP_REJECT_TITLES:
         return None
@@ -1149,11 +1320,18 @@ def resolve_antigravity_ide_session_by_title(
     seen_keys: set[tuple[Path, str]] = set()
 
     for root in _iter_agy_ide_roots(eff_home):
+        if cancel_token is not None and cancel_token.is_cancelled():
+            raise OperationCancelled(cancel_token.reason or "cancelled")
+        if deadline is not None and time.monotonic() >= deadline:
+            _veto("db_error")
+            return None
         real_root = _resolve_safe_local_dir(str(root), wsl=eff_wsl)
         if not real_root:
             continue
         root_path = Path(real_root)
-        rows, db_ok = _query_agy_ide_db_title_rows(root_path, wsl=eff_wsl)
+        rows, db_ok = _query_agy_ide_db_title_rows(
+            root_path, wsl=eff_wsl, deadline=deadline, cancel_token=cancel_token
+        )
         if not db_ok:
             _veto("db_error")
             return None
@@ -1401,21 +1579,29 @@ def _find_codex_rollout_in_sessions(
 
 
 def _lookup_codex_state_rollout(
-    codex_dir: Path, thread_id: str, *, wsl: bool
+    codex_dir: Path,
+    thread_id: str,
+    *,
+    wsl: bool,
+    deadline: float | None = None,
+    cancel_token: CancelToken | None = None,
 ) -> tuple[str, str]:
     """Query ``~/.codex/state_5.sqlite`` ``threads`` for ``rollout_path`` by ``id``.
 
     Distinguishes missing DB / absent row (``"missing"`` -> may scan ``sessions/``) from
     present-but-unverifiable DB (``"unverifiable"`` -> reject to avoid bypassing ``archived=1``).
     """
+    if cancel_token is not None and cancel_token.is_cancelled():
+        raise OperationCancelled(cancel_token.reason or "cancelled")
     state_db = codex_dir / "state_5.sqlite"
     if not os.path.lexists(state_db):
         return "missing", ""
-    conn = _open_readonly_sqlite(state_db, wsl=wsl)
-    if conn is None:
-        return "unverifiable", ""
     try:
-        with contextlib.closing(conn):
+        with open_readonly_sqlite(
+            state_db, wsl=wsl, deadline=deadline, cancel_token=cancel_token
+        ) as conn:
+            if conn is None:
+                return "unverifiable", ""
             cols = _get_sqlite_table_cols(conn, "threads")
             if "id" not in cols or "rollout_path" not in cols or "archived" not in cols:
                 return "unverifiable", ""
@@ -1426,7 +1612,7 @@ def _lookup_codex_state_rollout(
                 )
             ) as cur:
                 row = cur.fetchone()
-    except (sqlite3.Error, OSError):
+    except (sqlite3.Error, OSError, TimeoutError):
         return "unverifiable", ""
     if row is None:
         return "missing", ""
@@ -1446,7 +1632,11 @@ def _resolve_codex_rollout_for_thread(
     *,
     explicit_rollout_path: str | None = None,
     wsl: bool,
+    deadline: float | None = None,
+    cancel_token: CancelToken | None = None,
 ) -> tuple[Path, os.stat_result] | None:
+    if cancel_token is not None and cancel_token.is_cancelled():
+        raise OperationCancelled(cancel_token.reason or "cancelled")
     if not _is_safe_agy_cid(thread_id):
         return None
     safe_sessions = _resolve_safe_local_dir(str(codex_dir / "sessions"), wsl=wsl)
@@ -1466,7 +1656,9 @@ def _resolve_codex_rollout_for_thread(
                 return None
         return _find_codex_rollout_in_sessions(sessions_root, thread_id, wsl=wsl)
 
-    db_status, db_rp = _lookup_codex_state_rollout(codex_dir, thread_id, wsl=wsl)
+    db_status, db_rp = _lookup_codex_state_rollout(
+        codex_dir, thread_id, wsl=wsl, deadline=deadline, cancel_token=cancel_token
+    )
     if db_status in ("archived", "unverifiable"):
         return None
     if db_status == "found":
@@ -1480,13 +1672,22 @@ def _resolve_codex_rollout_for_thread(
     return _find_codex_rollout_in_sessions(sessions_root, thread_id, wsl=wsl)
 
 
-def _query_codex_catalog_rows(db_path: Path, *, wsl: bool) -> list[_CodexCatalogRow]:
+def _query_codex_catalog_rows(
+    db_path: Path,
+    *,
+    wsl: bool,
+    deadline: float | None = None,
+    cancel_token: CancelToken | None = None,
+) -> list[_CodexCatalogRow]:
     """Read all non-missing rows from ``~/.codex/sqlite/codex.db`` ``local_thread_catalog``."""
-    conn = _open_readonly_sqlite(db_path, wsl=wsl)
-    if conn is None:
-        return []
+    if cancel_token is not None and cancel_token.is_cancelled():
+        raise OperationCancelled(cancel_token.reason or "cancelled")
     try:
-        with contextlib.closing(conn):
+        with open_readonly_sqlite(
+            db_path, wsl=wsl, deadline=deadline, cancel_token=cancel_token
+        ) as conn:
+            if conn is None:
+                return []
             cols = _get_sqlite_table_cols(conn, "local_thread_catalog")
             id_col = "thread_id" if "thread_id" in cols else ("id" if "id" in cols else "")
             if (
@@ -1539,7 +1740,7 @@ def _query_codex_catalog_rows(db_path: Path, *, wsl: bool) -> list[_CodexCatalog
             )
             with contextlib.closing(conn.execute(sql)) as cur:
                 raw_rows = cur.fetchall()
-    except (sqlite3.Error, OSError):
+    except (sqlite3.Error, OSError, TimeoutError):
         return []
 
     out: list[_CodexCatalogRow] = []
@@ -1566,13 +1767,22 @@ def _query_codex_catalog_rows(db_path: Path, *, wsl: bool) -> list[_CodexCatalog
     return out
 
 
-def _query_codex_state_desktop_rows(db_path: Path, *, wsl: bool) -> list[_CodexCatalogRow]:
+def _query_codex_state_desktop_rows(
+    db_path: Path,
+    *,
+    wsl: bool,
+    deadline: float | None = None,
+    cancel_token: CancelToken | None = None,
+) -> list[_CodexCatalogRow]:
     """Fallback query against ``~/.codex/state_5.sqlite`` ``threads`` when ``codex.db`` is absent."""
-    conn = _open_readonly_sqlite(db_path, wsl=wsl)
-    if conn is None:
-        return []
+    if cancel_token is not None and cancel_token.is_cancelled():
+        raise OperationCancelled(cancel_token.reason or "cancelled")
     try:
-        with contextlib.closing(conn):
+        with open_readonly_sqlite(
+            db_path, wsl=wsl, deadline=deadline, cancel_token=cancel_token
+        ) as conn:
+            if conn is None:
+                return []
             cols = _get_sqlite_table_cols(conn, "threads")
             title_col = "name" if "name" in cols else ("title" if "title" in cols else "")
             if (
@@ -1605,7 +1815,7 @@ def _query_codex_state_desktop_rows(db_path: Path, *, wsl: bool) -> list[_CodexC
             )
             with contextlib.closing(conn.execute(sql, _CODEX_DESKTOP_ORIGINATORS)) as cur:
                 raw_rows = cur.fetchall()
-    except (sqlite3.Error, OSError):
+    except (sqlite3.Error, OSError, TimeoutError):
         return []
 
     out: list[_CodexCatalogRow] = []
@@ -1658,25 +1868,33 @@ def _collect_codex_title_candidates(
 
 
 def _query_codex_archived_thread_ids(
-    codex_dir: Path, thread_ids: Sequence[str], *, wsl: bool
+    codex_dir: Path,
+    thread_ids: Sequence[str],
+    *,
+    wsl: bool,
+    deadline: float | None = None,
+    cancel_token: CancelToken | None = None,
 ) -> set[str] | None:
     """Batch-query ``state_5.sqlite`` ``threads`` for ``archived != 0`` among ``thread_ids``.
 
     Returns ``None`` if ``state_5.sqlite`` is absent or unreadable (caller falls back to
     single-candidate ``_resolve_codex_rollout_for_thread`` verification).
     """
+    if cancel_token is not None and cancel_token.is_cancelled():
+        raise OperationCancelled(cancel_token.reason or "cancelled")
     unique_ids = list(dict.fromkeys(tid for tid in thread_ids if tid))
     if not unique_ids:
         return set()
     state_db = codex_dir / "state_5.sqlite"
     if not os.path.lexists(state_db):
         return None
-    conn = _open_readonly_sqlite(state_db, wsl=wsl)
-    if conn is None:
-        return None
     archived: set[str] = set()
     try:
-        with contextlib.closing(conn):
+        with open_readonly_sqlite(
+            state_db, wsl=wsl, deadline=deadline, cancel_token=cancel_token
+        ) as conn:
+            if conn is None:
+                return None
             cols = _get_sqlite_table_cols(conn, "threads")
             if "id" not in cols or "archived" not in cols:
                 return None
@@ -1695,7 +1913,7 @@ def _query_codex_archived_thread_ids(
                                 archived.add(str(raw_id or ""))
                         except (TypeError, ValueError):
                             return None
-    except (sqlite3.Error, OSError):
+    except (sqlite3.Error, OSError, TimeoutError):
         return None
     return archived
 
@@ -1706,12 +1924,18 @@ def resolve_codex_desktop_session_by_title(
     home: Path | None = None,
     wsl: bool | None = None,
     env: Mapping[str, str] | None = None,
+    deadline: float | None = None,
+    cancel_token: CancelToken | None = None,
 ) -> SessionMatch | None:
     """Resolve a local-repo Codex Desktop thread by window title via ``~/.codex/sqlite/codex.db`` (or ``state_5.sqlite`` fallback).
 
     Explicitly returns ``None`` whenever any matching candidate is a cloud/non-local conversation
     or when local candidates span multiple distinct repositories.
     """
+    if cancel_token is not None and cancel_token.is_cancelled():
+        raise OperationCancelled(cancel_token.reason or "cancelled")
+    if deadline is not None and time.monotonic() >= deadline:
+        return None
     win_title = (window_title or "").strip()
     if not win_title or win_title.lower() in _CODEX_DESKTOP_REJECT_TITLES:
         return None
@@ -1728,9 +1952,13 @@ def resolve_codex_desktop_session_by_title(
     from_codex_db = os.path.lexists(codex_db_path)
     if from_codex_db:
         # Present codex.db is authoritative: lock/corruption/missing columns must fail closed (never bypass cloud veto).
-        rows = _query_codex_catalog_rows(codex_db_path, wsl=eff_wsl)
+        rows = _query_codex_catalog_rows(
+            codex_db_path, wsl=eff_wsl, deadline=deadline, cancel_token=cancel_token
+        )
     else:
-        rows = _query_codex_state_desktop_rows(codex_dir / "state_5.sqlite", wsl=eff_wsl)
+        rows = _query_codex_state_desktop_rows(
+            codex_dir / "state_5.sqlite", wsl=eff_wsl, deadline=deadline, cancel_token=cancel_token
+        )
     if not rows:
         return None
 
@@ -1766,7 +1994,11 @@ def resolve_codex_desktop_session_by_title(
 
     if from_codex_db and len(validated) > 1:
         archived_ids = _query_codex_archived_thread_ids(
-            codex_dir, [row.thread_id for row, _, _ in validated], wsl=eff_wsl
+            codex_dir,
+            [row.thread_id for row, _, _ in validated],
+            wsl=eff_wsl,
+            deadline=deadline,
+            cancel_token=cancel_token,
         )
         if archived_ids is not None:
             validated = [item for item in validated if item[0].thread_id not in archived_ids]
@@ -1787,6 +2019,8 @@ def resolve_codex_desktop_session_by_title(
         chosen.thread_id,
         explicit_rollout_path=chosen.rollout_path,
         wsl=eff_wsl,
+        deadline=deadline,
+        cancel_token=cancel_token,
     )
     if resolved is None:
         return None
@@ -2727,6 +2961,8 @@ def discover_antigravity_ide_prior_sessions(
     exclude_session_id: str = "",
     max_chars: int = DEFAULT_REFINER_CONTEXT_MAX_CHARS,
     status_out: list[str] | None = None,
+    deadline: float | None = None,
+    cancel_token: CancelToken | None = None,
 ) -> list[dict[str, Any]]:
     """Discover historical desktop Antigravity IDE ``brain/<cid>`` sessions for exact ``workspace_cwd``.
 
@@ -2735,6 +2971,14 @@ def discover_antigravity_ide_prior_sessions(
     Combines Antigravity 2.0 ``conversation_summaries.db`` ``workspace_uris`` matches
     and legacy ``brain/<cid>`` L1 workspace evidence.
     """
+    if cancel_token is not None and cancel_token.is_cancelled():
+        if status_out is not None:
+            status_out.append("scan_incomplete")
+        raise OperationCancelled(cancel_token.reason or "cancelled")
+    if deadline is not None and time.monotonic() >= deadline:
+        if status_out is not None:
+            status_out.append("scan_incomplete")
+        return []
     eff_wsl = _effective_is_wsl(wsl, env)
     safe_ws = _resolve_safe_local_dir(workspace_cwd, wsl=eff_wsl)
     if not safe_ws or _is_broad_or_unsafe_workspace_dir(safe_ws, home, wsl=eff_wsl):
@@ -2745,18 +2989,31 @@ def discover_antigravity_ide_prior_sessions(
 
     parsed: list[dict[str, Any]] = []
     seen_cids: set[str] = set()
+    budget_cut = False
 
     # 1. Antigravity 2.0 standalone desktop: exact workspace_uris matches & authoritative per-root DB vetoes
     db_cands: list[tuple[float, str, Path]] = []
     per_root_vetoes: dict[Path, set[str]] = {}
     failed_db_roots: set[Path] = set()
     for root in _iter_agy_ide_roots(home):
+        if cancel_token is not None and cancel_token.is_cancelled():
+            raise OperationCancelled(cancel_token.reason or "cancelled")
+        if deadline is not None and time.monotonic() >= deadline:
+            budget_cut = True
+            break
         real_root = _resolve_safe_local_dir(str(root), wsl=eff_wsl)
         if not real_root:
             continue
         root_path = Path(real_root)
         matched_rows, vetoed, db_ok = _scan_agy_ide_db_for_prior(
-            root_path, safe_ws, home, wsl=eff_wsl, excl_low=excl_low, env=env
+            root_path,
+            safe_ws,
+            home,
+            wsl=eff_wsl,
+            excl_low=excl_low,
+            env=env,
+            deadline=deadline,
+            cancel_token=cancel_token,
         )
         per_root_vetoes[root_path] = vetoed
         if not db_ok:
@@ -2770,6 +3027,11 @@ def discover_antigravity_ide_prior_sessions(
 
     db_cands.sort(key=lambda item: item[0], reverse=True)
     for mtime, cid, tp in db_cands:
+        if cancel_token is not None and cancel_token.is_cancelled():
+            raise OperationCancelled(cancel_token.reason or "cancelled")
+        if deadline is not None and time.monotonic() >= deadline:
+            budget_cut = True
+            break
         turns, _, _ = _clean_jsonl_file("agy", str(tp), home=None)
         slim = build_slim_prior_candidate(
             cli="agy",
@@ -2788,6 +3050,11 @@ def discover_antigravity_ide_prior_sessions(
     # 2. Legacy VS Code Fork desktop brain/<cid> scan (deduplicated & never resurrecting DB-vetoed CIDs)
     raw_cands: list[tuple[float, str, Path, Path, os.stat_result, Path]] = []
     for root in _iter_agy_ide_roots(home):
+        if budget_cut or (deadline is not None and time.monotonic() >= deadline):
+            budget_cut = True
+            break
+        if cancel_token is not None and cancel_token.is_cancelled():
+            raise OperationCancelled(cancel_token.reason or "cancelled")
         real_root = _resolve_safe_local_dir(str(root), wsl=eff_wsl)
         if not real_root:
             continue
@@ -2843,6 +3110,11 @@ def discover_antigravity_ide_prior_sessions(
     inspected = 0
     legacy_added = 0
     for mtime, cid, cid_dir, tp, st, _ in raw_cands[:64]:
+        if budget_cut or (deadline is not None and time.monotonic() >= deadline):
+            budget_cut = True
+            break
+        if cancel_token is not None and cancel_token.is_cancelled():
+            raise OperationCancelled(cancel_token.reason or "cancelled")
         if _is_agy_subagent(tp):
             continue
         inspected += 1
@@ -2868,7 +3140,12 @@ def discover_antigravity_ide_prior_sessions(
 
     parsed.sort(key=lambda item: float(item.get("jsonl_mtime") or 0.0), reverse=True)
     if status_out is not None:
-        status_out.append("transient_error" if failed_db_roots else "complete")
+        if budget_cut:
+            status_out.append("scan_incomplete")
+        elif failed_db_roots:
+            status_out.append("transient_error")
+        else:
+            status_out.append("complete")
     return parsed[:max_keep]
 
 
@@ -2895,8 +3172,15 @@ def read_repo_structure(
     max_skills: int = S1_MAX_SKILLS,
     wsl: bool | None = None,
     env: Mapping[str, str] | None = None,
+    deadline: float | None = None,
+    cancel_token: CancelToken | None = None,
+    timed_out_out: list[bool] | None = None,
 ) -> tuple[list[str], list[str]]:
     """Return ``(compact_relative_paths, skill_names)`` in one Git pass via shared S1 selector."""
+    if cancel_token is not None and cancel_token.is_cancelled():
+        if timed_out_out is not None:
+            timed_out_out.append(True)
+        return [], []
     eff_wsl = _effective_is_wsl(wsl, env)
     real_cwd = _resolve_safe_local_dir(cwd, wsl=eff_wsl)
     if not real_cwd:
@@ -2904,31 +3188,44 @@ def read_repo_structure(
     base = ["git", "--no-optional-locks", "-c", "core.fsmonitor=false", "-C", real_cwd]
     git_env = {**(env if env is not None else os.environ), "GIT_NO_LAZY_FETCH": "1"}
 
-    def _run_nul(args: list[str]) -> list[str]:
+    def _run_nul(args: list[str]) -> tuple[list[str], bool]:
+        if cancel_token is not None and cancel_token.is_cancelled():
+            return [], True
+        eff_to = step_timeout(timeout_sec, deadline, min_sec=0.05)
+        if eff_to is None:
+            return [], True
         try:
             proc = subprocess.run(
                 [*base, *args],
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL,
-                timeout=timeout_sec,
+                timeout=eff_to,
                 check=False,
                 env=git_env,
             )
-        except (OSError, subprocess.TimeoutExpired):
-            return []
+        except subprocess.TimeoutExpired:
+            return [], True
+        except OSError:
+            return [], False
         if proc.returncode != 0:
-            return []
-        return _decode_nul_git_paths(proc.stdout, max_bytes=262144)
+            return [], False
+        return _decode_nul_git_paths(proc.stdout, max_bytes=262144), False
 
-    ls_entries = _run_nul(
+    ls_entries, ls_timed_out = _run_nul(
         ["ls-files", "-z", "--", ":(glob)*", ":(glob)*/*", ":(glob)*/*/*", ":(glob)*/*/*/*"]
     )
+    if ls_timed_out:
+        if timed_out_out is not None:
+            timed_out_out.append(True)
+        return [], []
     if not ls_entries:
         return [], _scan_local_skill_names_dir(real_cwd, max_skills=max_skills)
-    log_entries = _run_nul(
+    log_entries, log_timed_out = _run_nul(
         ["log", "-z", "-n", "12", "--no-merges", "--no-renames", "--name-only", "--format="]
     )
+    if log_timed_out and timed_out_out is not None:
+        timed_out_out.append(True)
     return select_repo_structure_from_git(
         ls_entries, log_entries, max_files=max_files, max_skills=max_skills
     )
@@ -2956,8 +3253,20 @@ def read_git_status_summary(
     max_lines: int = 40,
     wsl: bool | None = None,
     env: Mapping[str, str] | None = None,
+    deadline: float | None = None,
+    cancel_token: CancelToken | None = None,
+    timed_out_out: list[bool] | None = None,
 ) -> tuple[str, list[str]]:
     """Run read-only ``git status --short`` (<= 1.5s timeout) and extract changed filenames."""
+    if cancel_token is not None and cancel_token.is_cancelled():
+        if timed_out_out is not None:
+            timed_out_out.append(True)
+        return "", []
+    eff_to = step_timeout(timeout_sec, deadline, min_sec=0.05)
+    if eff_to is None:
+        if timed_out_out is not None:
+            timed_out_out.append(True)
+        return "", []
     eff_wsl = _effective_is_wsl(wsl, env)
     real_cwd = _resolve_safe_local_dir(cwd, wsl=eff_wsl)
     if not real_cwd:
@@ -2980,11 +3289,15 @@ def read_git_status_summary(
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
-            timeout=timeout_sec,
+            timeout=eff_to,
             check=False,
             env=git_env,
         )
-    except (OSError, subprocess.TimeoutExpired):
+    except subprocess.TimeoutExpired:
+        if timed_out_out is not None:
+            timed_out_out.append(True)
+        return "", []
+    except OSError:
         return "", []
 
     if proc.returncode != 0:

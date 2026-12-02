@@ -22,6 +22,7 @@ import urllib.parse
 
 from . import __version__
 from .audio_proc import list_failed_audios
+from .cancel import deadline_after
 from .config import (
     Config,
     explain_pipeline_selection,
@@ -38,6 +39,7 @@ from .control_ipc import (
     read_diag_history,
 )
 from .session_ctx import SessionTracker, format_turns_text
+from .workspace_ctx import open_readonly_sqlite
 
 
 def mask_session_key(skey: str) -> str:
@@ -342,49 +344,47 @@ def probe_optional_legacy_codex_sqlite(rt_dir: Path) -> dict[str, Any] | None:
     db_path = rt_dir / "codex-home" / "logs_2.sqlite"
     if not db_path.is_file() or db_path.is_symlink():
         return None
-    uri = f"file:{urllib.parse.quote(str(db_path))}?mode=ro"
     try:
-        conn = sqlite3.connect(uri, uri=True, timeout=0.2)
+        with open_readonly_sqlite(
+            db_path, wsl=False, deadline=deadline_after(1.0), raise_on_error=True
+        ) as conn:
+            if conn is None:
+                return {"present": True, "readable": False}
+            cur = conn.cursor()
+            tables = {
+                str(r[0])
+                for r in cur.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+            }
+            if "logs" not in tables:
+                return {"present": True, "readable": True, "has_logs_table": False}
+            cols = {str(r[1]) for r in cur.execute("PRAGMA table_info(logs)").fetchall()}
+            cutoff_ts = int(time.time()) - 3600
+            where_ts = f"WHERE ts >= {cutoff_ts}" if "ts" in cols else ""
+            proc_cnt = 0
+            if "process_uuid" in cols:
+                row = cur.execute(
+                    f"SELECT COUNT(DISTINCT process_uuid) FROM logs {where_ts}"
+                ).fetchone()
+                proc_cnt = int(row[0] or 0) if row else 0
+            warn_cnt = 0
+            err_cnt = 0
+            if "level" in cols:
+                for lvl, cnt in cur.execute(
+                    f"SELECT UPPER(level), COUNT(*) FROM logs {where_ts} GROUP BY UPPER(level)"
+                ).fetchall():
+                    if lvl == "WARN":
+                        warn_cnt = int(cnt or 0)
+                    elif lvl == "ERROR":
+                        err_cnt = int(cnt or 0)
+            return {
+                "present": True,
+                "readable": True,
+                "recent_1h_processes": proc_cnt,
+                "recent_1h_warns": warn_cnt,
+                "recent_1h_errors": err_cnt,
+            }
     except Exception:
         return {"present": True, "readable": False}
-    try:
-        cur = conn.cursor()
-        tables = {
-            str(r[0])
-            for r in cur.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
-        }
-        if "logs" not in tables:
-            return {"present": True, "readable": True, "has_logs_table": False}
-        cols = {str(r[1]) for r in cur.execute("PRAGMA table_info(logs)").fetchall()}
-        cutoff_ts = int(time.time()) - 3600
-        where_ts = f"WHERE ts >= {cutoff_ts}" if "ts" in cols else ""
-        proc_cnt = 0
-        if "process_uuid" in cols:
-            row = cur.execute(
-                f"SELECT COUNT(DISTINCT process_uuid) FROM logs {where_ts}"
-            ).fetchone()
-            proc_cnt = int(row[0] or 0) if row else 0
-        warn_cnt = 0
-        err_cnt = 0
-        if "level" in cols:
-            for lvl, cnt in cur.execute(
-                f"SELECT UPPER(level), COUNT(*) FROM logs {where_ts} GROUP BY UPPER(level)"
-            ).fetchall():
-                if lvl == "WARN":
-                    warn_cnt = int(cnt or 0)
-                elif lvl == "ERROR":
-                    err_cnt = int(cnt or 0)
-        return {
-            "present": True,
-            "readable": True,
-            "recent_1h_processes": proc_cnt,
-            "recent_1h_warns": warn_cnt,
-            "recent_1h_errors": err_cnt,
-        }
-    except Exception:
-        return {"present": True, "readable": False}
-    finally:
-        conn.close()
 
 
 def _percentile(vals: Sequence[float], pct: float) -> float | None:

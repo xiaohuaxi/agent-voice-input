@@ -1611,22 +1611,52 @@ def wait_recording_archives(
     threads: Iterable[threading.Thread],
     *,
     timeout_sec: float | None = 4.0,
+    deadline: float | None = None,
+    abort_evt: threading.Event | None = None,
+    cancel_token: Any = None,
 ) -> None:
-    """Wait for pending background archive threads (bounded when ``timeout_sec`` is set)."""
-    deadline = (time.monotonic() + max(0.0, float(timeout_sec))) if timeout_sec is not None else None
+    """Wait for pending background archive threads (bounded & interruptible by abort/cancel)."""
+
+    def _aborted() -> bool:
+        if abort_evt is not None and abort_evt.is_set():
+            return True
+        if cancel_token is not None:
+            is_c = getattr(cancel_token, "is_cancelled", None)
+            if callable(is_c) and is_c():
+                return True
+        return False
+
+    if _aborted():
+        return
+    eff_deadline = (
+        deadline
+        if deadline is not None
+        else ((time.monotonic() + max(0.0, float(timeout_sec))) if timeout_sec is not None else None)
+    )
+    interruptible = abort_evt is not None or cancel_token is not None
+    cur = threading.current_thread()
     for th in list(threads):
-        if th is threading.current_thread() or not th.is_alive():
+        if th is cur or not th.is_alive():
             continue
-        if deadline is None:
+        if _aborted():
+            break
+        if eff_deadline is None and not interruptible:
             try:
                 th.join()
             except Exception:
                 pass
             continue
-        rem = deadline - time.monotonic()
-        if rem <= 0:
-            break
-        try:
-            th.join(timeout=rem)
-        except Exception:
-            pass
+        while th.is_alive():
+            if _aborted():
+                return
+            if eff_deadline is None:
+                wait_s = 0.05
+            else:
+                rem = eff_deadline - time.monotonic()
+                if rem <= 0.0:
+                    return
+                wait_s = min(0.05, rem) if interruptible else rem
+            try:
+                th.join(timeout=wait_s)
+            except Exception:
+                break

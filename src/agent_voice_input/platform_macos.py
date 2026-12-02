@@ -2169,7 +2169,7 @@ class MacOSPlatform(JsonlShimMixin):
                                     on_unexpected_exit=lambda s=session: self._on_ffmpeg_unexpected_exit(s),
                                     on_level=self._on_recorder_level,
                                 )
-                            except BaseException:
+                            except Exception:
                                 diag = respawn_rec.diagnostic_summary() or diag
                             else:
                                 with self._rec_cond:
@@ -2413,7 +2413,7 @@ class MacOSPlatform(JsonlShimMixin):
             self.last_audio_error = "" if wav else session.rec.diagnostic_summary()
         return wav, "avfoundation"
 
-    def cancel_recording(self) -> None:
+    def cancel_recording(self, *, deadline: float | None = None) -> None:
         self._stop_level_streamer()
         stop_tok = 0
         with self._rec_cond:
@@ -2427,7 +2427,12 @@ class MacOSPlatform(JsonlShimMixin):
                 session.active = False
                 session.aborted = True
                 self._rec_cond.notify_all()
-                idle = self._wait_session_idle_locked(session, 1.5)
+                idle_wait = (
+                    (step_timeout(1.5, deadline, min_sec=0.05) or 0.05)
+                    if deadline is not None
+                    else 1.5
+                )
+                idle = self._wait_session_idle_locked(session, idle_wait)
                 if idle:
                     stop_tok = self._register_stopping_locked(session.rec)
             else:
@@ -2450,9 +2455,19 @@ class MacOSPlatform(JsonlShimMixin):
         finally:
             self._finish_stopping(stop_tok)
 
-    def close(self) -> None:
-        super().close()
-        deadline = time.monotonic() + 5.0
+    def _cancel_recording_for_close(self, deadline: float | None) -> None:
+        if (
+            deadline is None
+            or "cancel_recording" in self.__dict__
+            or type(self).cancel_recording is not MacOSPlatform.cancel_recording
+        ):
+            self.cancel_recording()
+        else:
+            self.cancel_recording(deadline=deadline)
+
+    def close(self, *, deadline: float | None = None) -> None:
+        eff_deadline = deadline if deadline is not None else deadline_after(5.0)
+        super().close(deadline=eff_deadline)
         aborted_ids: set[int] = set()
         while True:
             with self._rec_cond:
@@ -2469,7 +2484,7 @@ class MacOSPlatform(JsonlShimMixin):
                         self._abort_recorder(rec)
                     except Exception:
                         pass
-            rem = deadline - time.monotonic()
+            rem = eff_deadline - time.monotonic()
             if rem <= 0.0:
                 with self._rec_cond:
                     pending = [t for t in self._rec_cleanup_threads if t.is_alive()]
@@ -2479,7 +2494,7 @@ class MacOSPlatform(JsonlShimMixin):
                     self._rec_cond.wait(timeout=min(0.05, rem))
         cur = threading.current_thread()
         for th in pending:
-            rem = deadline - time.monotonic()
+            rem = eff_deadline - time.monotonic()
             if rem <= 0.0:
                 break
             if th is not cur and th.is_alive():
