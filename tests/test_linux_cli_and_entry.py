@@ -634,6 +634,97 @@ class TestLinuxCliSubcommands(unittest.TestCase):
             self.assertIn("--no-cancel", cancel_err_txt)
             self.assertNotIn("--binding ", cancel_err_txt)
 
+            # KDE cancel-only conflict with custom --binding F8 MUST preserve --binding "F8" in suggestions
+            err_kde_custom_t = io.StringIO()
+            with (
+                mock.patch.object(cli_mod.sys, "platform", "linux"),
+                mock.patch.dict(os.environ, kde_env, clear=True),
+                mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=False),
+                mock.patch(
+                    "agent_voice_input.linux_hotkeys.setup_kde_hotkeys",
+                    return_value={
+                        "ok": False,
+                        "error": "hotkey_conflict",
+                        "conflicts": [
+                            {
+                                "slot": "cancel",
+                                "source": "External Cancel App",
+                                "component": "ext-cancel.desktop",
+                                "binding": "Shift+F9",
+                            }
+                        ],
+                        "suggested_binding": "Meta+Shift+V",
+                        "force_rejected": False,
+                        "paths": [],
+                    },
+                ),
+                mock.patch("sys.stderr", err_kde_custom_t),
+            ):
+                self.assertEqual(cli_mod.main(["hotkey", "setup", "--binding", "F8"]), 1)
+            custom_t_txt = err_kde_custom_t.getvalue()
+            self.assertIn('--binding "F8" --cancel-binding "Meta+Shift+V"', custom_t_txt)
+            self.assertIn('--binding "F8" --no-cancel', custom_t_txt)
+
+            # KDE toggle-only conflict with custom --cancel-binding or --no-cancel MUST preserve it
+            err_kde_custom_c = io.StringIO()
+            with (
+                mock.patch.object(cli_mod.sys, "platform", "linux"),
+                mock.patch.dict(os.environ, kde_env, clear=True),
+                mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=False),
+                mock.patch(
+                    "agent_voice_input.linux_hotkeys.setup_kde_hotkeys",
+                    return_value={
+                        "ok": False,
+                        "error": "hotkey_conflict",
+                        "conflicts": [
+                            {
+                                "slot": "toggle",
+                                "source": "External Toggle App",
+                                "component": "ext-toggle.desktop",
+                                "binding": "F9",
+                            }
+                        ],
+                        "suggested_binding": "Meta+Shift+V",
+                        "force_rejected": False,
+                        "paths": [],
+                    },
+                ),
+                mock.patch("sys.stderr", err_kde_custom_c),
+            ):
+                self.assertEqual(cli_mod.main(["hotkey", "setup", "--cancel-binding", "Shift+F8"]), 1)
+            self.assertIn(
+                '--binding "Meta+Shift+V" --cancel-binding "Shift+F8"',
+                err_kde_custom_c.getvalue(),
+            )
+
+            err_kde_custom_nc = io.StringIO()
+            with (
+                mock.patch.object(cli_mod.sys, "platform", "linux"),
+                mock.patch.dict(os.environ, kde_env, clear=True),
+                mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=False),
+                mock.patch(
+                    "agent_voice_input.linux_hotkeys.setup_kde_hotkeys",
+                    return_value={
+                        "ok": False,
+                        "error": "hotkey_conflict",
+                        "conflicts": [
+                            {
+                                "slot": "toggle",
+                                "source": "External Toggle App",
+                                "component": "ext-toggle.desktop",
+                                "binding": "F9",
+                            }
+                        ],
+                        "suggested_binding": "Meta+Shift+V",
+                        "force_rejected": False,
+                        "paths": [],
+                    },
+                ),
+                mock.patch("sys.stderr", err_kde_custom_nc),
+            ):
+                self.assertEqual(cli_mod.main(["hotkey", "setup", "--no-cancel"]), 1)
+            self.assertIn('--binding "Meta+Shift+V" --no-cancel', err_kde_custom_nc.getvalue())
+
             # KDE both toggle & cancel conflict suggests both --binding and --cancel-binding
             err_kde_both_conf = io.StringIO()
             with (

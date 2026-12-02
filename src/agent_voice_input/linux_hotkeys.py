@@ -1041,60 +1041,100 @@ def _kde_restore_slot(
     env: Mapping[str, str],
     deadline: float | None,
     run_fn: Callable[..., subprocess.CompletedProcess[Any]] | None,
-) -> None:
-    """Best-effort rollback of a single KDE shortcut slot to its pre-mutation file & bindings."""
+) -> tuple[bool, str]:
+    """Best-effort rollback of a single KDE shortcut slot to its pre-mutation file & bindings.
+
+    Returns ``(ok, error_detail)``. For brand-new slots (``existed=False``), strictly unregisters
+    the remote component before unlinking the managed ``.desktop`` file so a failed unregister
+    never leaves an active shortcut without its managed file.
+    """
+    errors: list[str] = []
     if reloaded_new_exec:
-        _kde_unregister_action(
+        un_ok, _un_true, un_err = _kde_unregister_action(
             gdbus_bin, comp, "_launch", env=env, deadline=deadline, run_fn=run_fn
         )
-        _kde_wait_component_unloaded(
-            gdbus_bin, comp, env=env, deadline=deadline, run_fn=run_fn
-        )
-        was_unregistered = True
+        if un_ok:
+            _kde_wait_component_unloaded(
+                gdbus_bin, comp, env=env, deadline=deadline, run_fn=run_fn
+            )
+            was_unregistered = True
+        else:
+            errors.append(f"unregister {comp}: {un_err}")
 
     if file_changed:
         if existed and old_content:
             try:
                 _atomic_write_kde_desktop_file(dpath, old_content)
-            except OSError:
-                pass
+            except OSError as exc:
+                errors.append(f"restore {dpath.name}: {exc}")
         elif not existed:
             if not was_unregistered:
-                _kde_unregister_action(
+                un_ok, _un_true, un_err = _kde_unregister_action(
                     gdbus_bin, comp, "_launch", env=env, deadline=deadline, run_fn=run_fn
                 )
-            try:
-                dpath.unlink(missing_ok=True)
-            except OSError:
-                pass
+                if un_ok:
+                    was_unregistered = True
+                else:
+                    errors.append(
+                        f"unregister {comp} failed (kept {dpath.name} for cleanup): {un_err}"
+                    )
+            if was_unregistered:
+                try:
+                    dpath.unlink(missing_ok=True)
+                except OSError as exc:
+                    errors.append(f"unlink {dpath.name}: {exc}")
 
-    if old_seqs:
-        if was_unregistered:
-            reg_id = format_gsettings_str_list([comp, "", friendly, ""])
-            _kde_kglobalaccel_call(
+    if existed:
+        if old_seqs:
+            if was_unregistered:
+                reg_id = format_gsettings_str_list([comp, "", friendly, ""])
+                p_reg = _kde_kglobalaccel_call(
+                    gdbus_bin,
+                    "doRegister",
+                    reg_id,
+                    env=env,
+                    deadline=deadline,
+                    cap_sec=0.8,
+                    run_fn=run_fn,
+                )
+                if p_reg is None or p_reg.returncode != 0:
+                    errors.append(f"doRegister {comp} failed")
+                else:
+                    _kde_unregister_action(
+                        gdbus_bin, comp, "", env=env, deadline=deadline, run_fn=run_fn
+                    )
+            launch_id = format_gsettings_str_list([comp, "_launch", friendly, friendly])
+            keys_gv = "[" + ", ".join(format_kde_key_sequence_tuple(s) for s in old_seqs) + "]"
+            p_set = _kde_kglobalaccel_call(
                 gdbus_bin,
-                "doRegister",
-                reg_id,
+                "setForeignShortcutKeys",
+                launch_id,
+                keys_gv,
                 env=env,
                 deadline=deadline,
                 cap_sec=0.8,
                 run_fn=run_fn,
             )
-            _kde_unregister_action(
-                gdbus_bin, comp, "", env=env, deadline=deadline, run_fn=run_fn
+            if p_set is None or p_set.returncode != 0:
+                errors.append(f"restore keys for {comp} failed")
+        elif not was_unregistered:
+            # Previously existed as a managed .desktop with empty (disabled) bindings:
+            # explicitly clear any newly written binding so setup failure never enables it.
+            launch_id = format_gsettings_str_list([comp, "_launch", friendly, friendly])
+            p_clr = _kde_kglobalaccel_call(
+                gdbus_bin,
+                "setForeignShortcutKeys",
+                launch_id,
+                "@a(ai) []",
+                env=env,
+                deadline=deadline,
+                cap_sec=0.8,
+                run_fn=run_fn,
             )
-        launch_id = format_gsettings_str_list([comp, "_launch", friendly, friendly])
-        keys_gv = "[" + ", ".join(format_kde_key_sequence_tuple(s) for s in old_seqs) + "]"
-        _kde_kglobalaccel_call(
-            gdbus_bin,
-            "setForeignShortcutKeys",
-            launch_id,
-            keys_gv,
-            env=env,
-            deadline=deadline,
-            cap_sec=0.8,
-            run_fn=run_fn,
-        )
+            if p_clr is None or p_clr.returncode != 0:
+                errors.append(f"clear keys for {comp} failed")
+
+    return (not errors), "; ".join(errors)
 
 
 def _kde_find_free_suggestion(
@@ -1263,9 +1303,14 @@ def setup_kde_hotkeys(
 ) -> dict[str, Any]:
     """Idempotently register KDE Plasma global shortcuts via ``.desktop`` + ``org.kde.kglobalaccel``."""
     src_env = os.environ if env is None else env
+    now_mono = time.monotonic()
     eff_deadline = (
-        deadline if deadline is not None else (time.monotonic() + _DEFAULT_KDE_SETUP_BUDGET_SEC)
+        deadline if deadline is not None else (now_mono + _DEFAULT_KDE_SETUP_BUDGET_SEC)
     )
+    # Reserve rollback headroom inside the caller's absolute deadline so rollback never extends it.
+    total_budget = max(0.0, eff_deadline - now_mono)
+    rollback_reserve = min(_KDE_ROLLBACK_BUDGET_SEC, total_budget * 0.25)
+    forward_deadline = eff_deadline - rollback_reserve
     gdbus_bin = _resolve_gdbus_bin(src_env)
     if not gdbus_bin:
         return {
@@ -1406,7 +1451,7 @@ def setup_kde_hotkeys(
     #    (NEVER globalShortcutsByKey).
     for _slot_name, comp, friendly, _qt, _norm, _exec, _dpath in slots_plan:
         ok_sk, old_seqs, err_sk = _kde_query_shortcut_sequences(
-            gdbus_bin, comp, friendly, env=src_env, deadline=eff_deadline, run_fn=run_fn
+            gdbus_bin, comp, friendly, env=src_env, deadline=forward_deadline, run_fn=run_fn
         )
         if not ok_sk:
             return {"ok": False, "error": err_sk, "conflicts": [], "paths": []}
@@ -1416,7 +1461,7 @@ def setup_kde_hotkeys(
     need_swap_unload: list[str] = []
     for slot_name, comp, _friendly, qt_key, norm_b, _exec, _dpath in slots_plan:
         ok_al, owner, err_al = _kde_query_action_list(
-            gdbus_bin, qt_key, env=src_env, deadline=eff_deadline, run_fn=run_fn
+            gdbus_bin, qt_key, env=src_env, deadline=forward_deadline, run_fn=run_fn
         )
         if not ok_al:
             return {"ok": False, "error": err_al, "conflicts": [], "paths": []}
@@ -1476,7 +1521,7 @@ def setup_kde_hotkeys(
             KDE_CANCEL_COMPONENT,
             KDE_CANCEL_FRIENDLY_NAME,
             env=src_env,
-            deadline=eff_deadline,
+            deadline=forward_deadline,
             run_fn=run_fn,
         )
         if not ok_sk_c:
@@ -1490,67 +1535,71 @@ def setup_kde_hotkeys(
             "old_seqs": old_seqs_c,
         }
 
-    def _rollback_deadline() -> float:
-        return max(eff_deadline, time.monotonic() + _KDE_ROLLBACK_BUDGET_SEC)
+    def _with_rb_err(base_err: str, rb_err: str) -> str:
+        return f"{base_err} (rollback incomplete: {rb_err})" if rb_err else base_err
+
+    def _restore_pre_unloaded(comps: Sequence[str]) -> str:
+        errs: list[str] = []
+        for done_comp in comps:
+            snap = slot_snapshots[done_comp]
+            rb_ok, rb_detail = _kde_restore_slot(
+                gdbus_bin,
+                comp=done_comp,
+                friendly=snap["friendly"],
+                dpath=snap["dpath"],
+                existed=snap["existed"],
+                old_content=snap["old_content"],
+                old_seqs=snap["old_seqs"],
+                file_changed=False,
+                was_unregistered=True,
+                reloaded_new_exec=False,
+                env=src_env,
+                deadline=eff_deadline,
+                run_fn=run_fn,
+            )
+            if not rb_ok and rb_detail:
+                errs.append(rb_detail)
+        return "; ".join(errs)
 
     # 3. Only for cross-slot key swaps/steals, unload the conflicting owned component(s) first.
     pre_unloaded: set[str] = set()
     for comp in need_swap_unload:
         un_ok, _un_true, un_err = _kde_unregister_action(
-            gdbus_bin, comp, "_launch", env=src_env, deadline=eff_deadline, run_fn=run_fn
+            gdbus_bin, comp, "_launch", env=src_env, deadline=forward_deadline, run_fn=run_fn
         )
         if not un_ok:
-            rb_dl = _rollback_deadline()
-            for done_comp in pre_unloaded:
-                snap = slot_snapshots[done_comp]
-                _kde_restore_slot(
-                    gdbus_bin,
-                    comp=done_comp,
-                    friendly=snap["friendly"],
-                    dpath=snap["dpath"],
-                    existed=snap["existed"],
-                    old_content=snap["old_content"],
-                    old_seqs=snap["old_seqs"],
-                    file_changed=False,
-                    was_unregistered=True,
-                    reloaded_new_exec=False,
-                    env=src_env,
-                    deadline=rb_dl,
-                    run_fn=run_fn,
-                )
+            to_restore = list(pre_unloaded)
+            snap_cur = slot_snapshots[comp]
+            ok_chk, chk_seqs, _chk_err = _kde_query_shortcut_sequences(
+                gdbus_bin,
+                comp,
+                snap_cur["friendly"],
+                env=src_env,
+                deadline=eff_deadline,
+                run_fn=run_fn,
+            )
+            if (not ok_chk) or (chk_seqs != snap_cur["old_seqs"]):
+                to_restore.append(comp)
+            rb_err = _restore_pre_unloaded(to_restore)
             return {
                 "ok": False,
-                "error": redact_secrets(f"failed unregistering {comp}: {un_err}", src_env),
+                "error": redact_secrets(
+                    _with_rb_err(f"failed unregistering {comp}: {un_err}", rb_err), src_env
+                ),
                 "conflicts": [],
                 "paths": [],
             }
         pre_unloaded.add(comp)
         if not _kde_wait_component_unloaded(
-            gdbus_bin, comp, env=src_env, deadline=eff_deadline, run_fn=run_fn
+            gdbus_bin, comp, env=src_env, deadline=forward_deadline, run_fn=run_fn
         ):
-            rb_dl = _rollback_deadline()
-            for done_comp in pre_unloaded:
-                snap = slot_snapshots[done_comp]
-                _kde_restore_slot(
-                    gdbus_bin,
-                    comp=done_comp,
-                    friendly=snap["friendly"],
-                    dpath=snap["dpath"],
-                    existed=snap["existed"],
-                    old_content=snap["old_content"],
-                    old_seqs=snap["old_seqs"],
-                    file_changed=False,
-                    was_unregistered=True,
-                    reloaded_new_exec=False,
-                    env=src_env,
-                    deadline=rb_dl,
-                    run_fn=run_fn,
-                )
+            rb_err = _restore_pre_unloaded(list(pre_unloaded))
             return {
                 "ok": False,
-                "error": (
+                "error": _with_rb_err(
                     f"KDE kglobalaccel component {comp} did not unload in time; "
-                    "retry or log out and back in"
+                    "retry or log out and back in",
+                    rb_err,
                 ),
                 "conflicts": [],
                 "paths": [],
@@ -1569,19 +1618,24 @@ def setup_kde_hotkeys(
         file_changed: bool,
         was_unregistered: bool,
         reloaded_new_exec: bool,
-    ) -> None:
-        rb_dl = _rollback_deadline()
+    ) -> str:
+        rb_errs: list[str] = []
         if is_swap_mode:
             # Release any already-completed swap peer so original keys can be restored cleanly.
             for done_comp in completed_swap_comps:
                 _kde_unregister_action(
-                    gdbus_bin, done_comp, "_launch", env=src_env, deadline=rb_dl, run_fn=run_fn
+                    gdbus_bin,
+                    done_comp,
+                    "_launch",
+                    env=src_env,
+                    deadline=eff_deadline,
+                    run_fn=run_fn,
                 )
                 _kde_wait_component_unloaded(
-                    gdbus_bin, done_comp, env=src_env, deadline=rb_dl, run_fn=run_fn
+                    gdbus_bin, done_comp, env=src_env, deadline=eff_deadline, run_fn=run_fn
                 )
             snap_cur = slot_snapshots[comp]
-            _kde_restore_slot(
+            rb_ok, rb_detail = _kde_restore_slot(
                 gdbus_bin,
                 comp=comp,
                 friendly=snap_cur["friendly"],
@@ -1593,14 +1647,16 @@ def setup_kde_hotkeys(
                 was_unregistered=was_unregistered,
                 reloaded_new_exec=reloaded_new_exec,
                 env=src_env,
-                deadline=rb_dl,
+                deadline=eff_deadline,
                 run_fn=run_fn,
             )
+            if not rb_ok and rb_detail:
+                rb_errs.append(rb_detail)
             for other_comp in dict.fromkeys([*pre_unloaded, *completed_swap_comps]):
                 if other_comp == comp:
                     continue
                 snap_o = slot_snapshots[other_comp]
-                _kde_restore_slot(
+                rb_ok_o, rb_detail_o = _kde_restore_slot(
                     gdbus_bin,
                     comp=other_comp,
                     friendly=snap_o["friendly"],
@@ -1612,13 +1668,15 @@ def setup_kde_hotkeys(
                     was_unregistered=True,
                     reloaded_new_exec=False,
                     env=src_env,
-                    deadline=rb_dl,
+                    deadline=eff_deadline,
                     run_fn=run_fn,
                 )
-            return
+                if not rb_ok_o and rb_detail_o:
+                    rb_errs.append(rb_detail_o)
+            return "; ".join(rb_errs)
 
         snap = slot_snapshots[comp]
-        _kde_restore_slot(
+        rb_ok, rb_detail = _kde_restore_slot(
             gdbus_bin,
             comp=comp,
             friendly=snap["friendly"],
@@ -1630,9 +1688,10 @@ def setup_kde_hotkeys(
             was_unregistered=was_unregistered,
             reloaded_new_exec=reloaded_new_exec,
             env=src_env,
-            deadline=rb_dl,
+            deadline=eff_deadline,
             run_fn=run_fn,
         )
+        return "" if rb_ok else rb_detail
 
     for _slot_name, comp, friendly, qt_key, _norm_b, exec_line, dpath in slots_plan:
         snap = slot_snapshots[comp]
@@ -1643,20 +1702,34 @@ def setup_kde_hotkeys(
 
         if exec_changed and not was_unregistered:
             un_ok, _un_true, un_err = _kde_unregister_action(
-                gdbus_bin, comp, "_launch", env=src_env, deadline=eff_deadline, run_fn=run_fn
+                gdbus_bin, comp, "_launch", env=src_env, deadline=forward_deadline, run_fn=run_fn
             )
             if not un_ok:
+                ok_chk, chk_seqs, _chk_err = _kde_query_shortcut_sequences(
+                    gdbus_bin, comp, friendly, env=src_env, deadline=eff_deadline, run_fn=run_fn
+                )
+                cur_unregistered = (not ok_chk) or (chk_seqs != snap["old_seqs"])
+                rb_err = ""
+                if is_swap_mode or cur_unregistered:
+                    rb_err = _rollback_failed_slot(
+                        comp,
+                        file_changed=False,
+                        was_unregistered=cur_unregistered,
+                        reloaded_new_exec=False,
+                    )
                 return {
                     "ok": False,
-                    "error": redact_secrets(f"failed unregistering {comp}: {un_err}", src_env),
+                    "error": redact_secrets(
+                        _with_rb_err(f"failed unregistering {comp}: {un_err}", rb_err), src_env
+                    ),
                     "conflicts": [],
                     "paths": written_paths,
                 }
             was_unregistered = True
             if not _kde_wait_component_unloaded(
-                gdbus_bin, comp, env=src_env, deadline=eff_deadline, run_fn=run_fn
+                gdbus_bin, comp, env=src_env, deadline=forward_deadline, run_fn=run_fn
             ):
-                _rollback_failed_slot(
+                rb_err = _rollback_failed_slot(
                     comp,
                     file_changed=False,
                     was_unregistered=True,
@@ -1664,9 +1737,10 @@ def setup_kde_hotkeys(
                 )
                 return {
                     "ok": False,
-                    "error": (
+                    "error": _with_rb_err(
                         f"KDE kglobalaccel component {comp} did not unload in time after Exec= update; "
-                        "retry or log out and back in"
+                        "retry or log out and back in",
+                        rb_err,
                     ),
                     "conflicts": [],
                     "paths": written_paths,
@@ -1676,7 +1750,7 @@ def setup_kde_hotkeys(
         try:
             _atomic_write_kde_desktop_file(dpath, new_content)
         except OSError as exc:
-            _rollback_failed_slot(
+            rb_err = _rollback_failed_slot(
                 comp,
                 file_changed=False,
                 was_unregistered=was_unregistered,
@@ -1684,7 +1758,9 @@ def setup_kde_hotkeys(
             )
             return {
                 "ok": False,
-                "error": redact_secrets(f"failed writing {dpath}: {exc}", src_env),
+                "error": redact_secrets(
+                    _with_rb_err(f"failed writing {dpath}: {exc}", rb_err), src_env
+                ),
                 "conflicts": [],
                 "paths": written_paths,
             }
@@ -1697,7 +1773,7 @@ def setup_kde_hotkeys(
             "doRegister",
             reg_id,
             env=src_env,
-            deadline=eff_deadline,
+            deadline=forward_deadline,
             cap_sec=0.8,
             run_fn=run_fn,
         )
@@ -1707,7 +1783,7 @@ def setup_kde_hotkeys(
                 if p_reg is not None
                 else "gdbus doRegister timed out"
             )
-            _rollback_failed_slot(
+            rb_err = _rollback_failed_slot(
                 comp,
                 file_changed=file_changed,
                 was_unregistered=was_unregistered,
@@ -1715,17 +1791,19 @@ def setup_kde_hotkeys(
             )
             return {
                 "ok": False,
-                "error": redact_secrets(f"failed doRegister for {comp}: {err_txt}", src_env),
+                "error": redact_secrets(
+                    _with_rb_err(f"failed doRegister for {comp}: {err_txt}", rb_err), src_env
+                ),
                 "conflicts": [],
                 "paths": written_paths,
             }
         reloaded_new_exec = exec_changed
 
         clr_ok, _clr_true, clr_err = _kde_unregister_action(
-            gdbus_bin, comp, "", env=src_env, deadline=eff_deadline, run_fn=run_fn
+            gdbus_bin, comp, "", env=src_env, deadline=forward_deadline, run_fn=run_fn
         )
         if not clr_ok:
-            _rollback_failed_slot(
+            rb_err = _rollback_failed_slot(
                 comp,
                 file_changed=file_changed,
                 was_unregistered=was_unregistered,
@@ -1733,7 +1811,10 @@ def setup_kde_hotkeys(
             )
             return {
                 "ok": False,
-                "error": redact_secrets(f"failed clearing placeholder for {comp}: {clr_err}", src_env),
+                "error": redact_secrets(
+                    _with_rb_err(f"failed clearing placeholder for {comp}: {clr_err}", rb_err),
+                    src_env,
+                ),
                 "conflicts": [],
                 "paths": written_paths,
             }
@@ -1746,7 +1827,7 @@ def setup_kde_hotkeys(
             launch_id,
             keys_gv,
             env=src_env,
-            deadline=eff_deadline,
+            deadline=forward_deadline,
             cap_sec=0.8,
             run_fn=run_fn,
         )
@@ -1756,7 +1837,7 @@ def setup_kde_hotkeys(
                 if p_set is not None
                 else "gdbus setForeignShortcutKeys timed out"
             )
-            _rollback_failed_slot(
+            rb_err = _rollback_failed_slot(
                 comp,
                 file_changed=file_changed,
                 was_unregistered=was_unregistered,
@@ -1764,7 +1845,10 @@ def setup_kde_hotkeys(
             )
             return {
                 "ok": False,
-                "error": redact_secrets(f"failed setting KDE shortcut for {comp}: {err_txt}", src_env),
+                "error": redact_secrets(
+                    _with_rb_err(f"failed setting KDE shortcut for {comp}: {err_txt}", rb_err),
+                    src_env,
+                ),
                 "conflicts": [],
                 "paths": written_paths,
             }
@@ -1772,10 +1856,10 @@ def setup_kde_hotkeys(
         # Mandatory readback verification (catches silent zero-key [0, 0, 0, 0] rejection
         # such as external multi-chord prefix conflicts).
         ok_rb, actual_seqs, err_rb = _kde_query_shortcut_sequences(
-            gdbus_bin, comp, friendly, env=src_env, deadline=eff_deadline, run_fn=run_fn
+            gdbus_bin, comp, friendly, env=src_env, deadline=forward_deadline, run_fn=run_fn
         )
         if not ok_rb or (qt_key,) not in actual_seqs:
-            _rollback_failed_slot(
+            rb_err = _rollback_failed_slot(
                 comp,
                 file_changed=file_changed,
                 was_unregistered=was_unregistered,
@@ -1785,7 +1869,10 @@ def setup_kde_hotkeys(
             return {
                 "ok": False,
                 "error": redact_secrets(
-                    f"KDE shortcut readback verification failed for {comp}: {detail}", src_env
+                    _with_rb_err(
+                        f"KDE shortcut readback verification failed for {comp}: {detail}", rb_err
+                    ),
+                    src_env,
                 ),
                 "conflicts": [],
                 "paths": written_paths,

@@ -43,6 +43,7 @@ import math
 import os
 from pathlib import Path
 import pty
+import re
 import select
 import shutil
 import signal
@@ -85,6 +86,7 @@ from agent_voice_input.linux_env import (  # noqa: E402
     parse_kde_action_list,
     parse_xprop_active_window,
 )
+from agent_voice_input.linux_hotkeys import setup_kde_hotkeys  # noqa: E402
 from agent_voice_input.platform_common import (  # noqa: E402
     ForegroundWindow,
     NoMicrophoneError,
@@ -301,17 +303,18 @@ def _start_isolated_pipewire_pulse(
     sock_path = pa_dir / "native"
 
     # Disable WirePlumber ALSA/Bluetooth hardware discovery inside the isolated XDG_CONFIG_HOME
-    # (covers both WirePlumber 0.4 Lua config on Ubuntu 22.04 and 0.5 SPA-JSON config on 24.04+).
+    # (WirePlumber 0.4 Lua runs 90-enable-all.lua which reads *.enabled when calling enable(),
+    # so disable fragments MUST sort after 50-* and before 90-enable-all.lua; 0.5 uses SPA-JSON).
     xdg_cfg = Path(base_env["XDG_CONFIG_HOME"])
     wp_lua_main = xdg_cfg / "wireplumber" / "main.lua.d"
     wp_lua_main.mkdir(parents=True, exist_ok=True)
-    (wp_lua_main / "99-disable-alsa.lua").write_text(
+    (wp_lua_main / "80-disable-alsa.lua").write_text(
         "alsa_monitor.enabled = false\n",
         encoding="utf-8",
     )
     wp_lua_bt = xdg_cfg / "wireplumber" / "bluetooth.lua.d"
     wp_lua_bt.mkdir(parents=True, exist_ok=True)
-    (wp_lua_bt / "99-disable-bluez.lua").write_text(
+    (wp_lua_bt / "80-disable-bluez.lua").write_text(
         "bluez_monitor.enabled = false\n",
         encoding="utf-8",
     )
@@ -2810,6 +2813,79 @@ class TestLinuxDesktopE2E(unittest.TestCase):
         self.assertEqual(data_st_v2["toggle"]["binding"], "F9")
         self.assertEqual(data_st_v2["cancel"]["binding"], "Shift+F9")
         self.assertIn("avi home v2's", data_st_v2["toggle"]["command"])
+
+        # 5b. Prove kglobalaccel5 actually reloaded & executes the NEW Exec= (not a stale cached command)
+        #     by refreshing Exec= to a marker-writing probe and triggering _launch via invokeShortcut.
+        exec_marker = tmp_dir / "exec_v2_marker.txt"
+        probe_cli = tmp_dir / "probe_exec_v2.sh"
+        probe_cli.write_text(
+            "#!/bin/sh\n"
+            f'printf "%s\\n%s\\n" "${{AGENT_VOICE_INPUT_HOME:-}}" "$*" > "{exec_marker}"\n',
+            encoding="utf-8",
+        )
+        os.chmod(probe_cli, 0o755)
+        res_probe = setup_kde_hotkeys(
+            binding="F9",
+            cancel_binding="Shift+F9",
+            cli_path=probe_cli,
+            env=kde_env_v2,
+        )
+        self.assertTrue(res_probe.get("ok"), f"KDE probe Exec= refresh failed: {res_probe!r}")
+        r_comp = subprocess.run(
+            [
+                gdbus_bin,
+                "call",
+                "--session",
+                "--dest",
+                "org.kde.kglobalaccel",
+                "--object-path",
+                "/kglobalaccel",
+                "--method",
+                "org.kde.KGlobalAccel.getComponent",
+                f"'{KDE_TOGGLE_COMPONENT}'",
+            ],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            env=kde_env_v2,
+            timeout=5.0,
+            check=True,
+        )
+        m_path = re.search(r"'(/component/[^']+)'", r_comp.stdout or "")
+        self.assertIsNotNone(m_path, f"unexpected getComponent reply: {r_comp.stdout!r}")
+        assert m_path is not None
+        comp_obj_path = m_path.group(1)
+        r_inv = subprocess.run(
+            [
+                gdbus_bin,
+                "call",
+                "--session",
+                "--dest",
+                "org.kde.kglobalaccel",
+                "--object-path",
+                comp_obj_path,
+                "--method",
+                "org.kde.kglobalaccel.Component.invokeShortcut",
+                "'_launch'",
+            ],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            env=kde_env_v2,
+            timeout=5.0,
+            check=True,
+        )
+        self.assertEqual(r_inv.returncode, 0, f"invokeShortcut failed: {r_inv.stderr!r}")
+        _wait_until(
+            lambda: exec_marker.is_file() and exec_marker.stat().st_size > 0,
+            timeout=6.0,
+            interval=0.05,
+            desc="refreshed KDE Exec= probe marker written by invokeShortcut",
+        )
+        marker_lines = exec_marker.read_text(encoding="utf-8").splitlines()
+        self.assertGreaterEqual(len(marker_lines), 2, f"unexpected marker content: {marker_lines!r}")
+        self.assertEqual(marker_lines[0], str(avi_home_v2))
+        self.assertIn("toggle --desktop-hotkey", marker_lines[1])
 
         # 6. Live gdbus HUD captures 🔴 recording prefix with F9 & survives ExcessNotificationGeneration without backoff
         plat = LinuxPlatform(Config(ui=UiConfig(language="zh")), env=kde_env_v2)

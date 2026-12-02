@@ -799,7 +799,14 @@ def _ensure_tmux_conf_hotkey(tmux_conf: Path, env: Mapping[str, str]) -> str:
     return "updated" if existed else "created"
 
 
-def _format_hotkey_conflict_suggestion(res: Mapping[str, Any], *, is_kde: bool) -> str:
+def _format_hotkey_conflict_suggestion(
+    res: Mapping[str, Any],
+    *,
+    is_kde: bool,
+    requested_binding: str | None = None,
+    requested_cancel_binding: str | None = None,
+    no_cancel: bool = False,
+) -> str:
     conflict_slots = {
         str(c.get("slot") or "").strip().lower() for c in (res.get("conflicts") or [])
     }
@@ -807,12 +814,15 @@ def _format_hotkey_conflict_suggestion(res: Mapping[str, Any], *, is_kde: bool) 
     suggested_cancel = str(res.get("suggested_cancel_binding") or "").strip()
     default_toggle = "Meta+Shift+V" if is_kde else "<Super><Shift>v"
     default_cancel = "Meta+Shift+X" if is_kde else "<Super><Shift>x"
+    req_toggle = (requested_binding or "").strip()
+    req_cancel = (requested_cancel_binding or "").strip()
 
     if conflict_slots == {"cancel"}:
         alt_cancel = suggested_cancel or suggested or default_cancel
+        toggle_prefix = f'--binding "{req_toggle}" ' if req_toggle else ""
         return (
-            f"'agent-voice-input hotkey setup --cancel-binding \"{alt_cancel}\"' "
-            "or 'agent-voice-input hotkey setup --no-cancel'"
+            f"'agent-voice-input hotkey setup {toggle_prefix}--cancel-binding \"{alt_cancel}\"' "
+            f"or 'agent-voice-input hotkey setup {toggle_prefix}--no-cancel'"
         )
     if "toggle" in conflict_slots and "cancel" in conflict_slots:
         alt_toggle = suggested or default_toggle
@@ -825,6 +835,13 @@ def _format_hotkey_conflict_suggestion(res: Mapping[str, Any], *, is_kde: bool) 
             )
         return f"'agent-voice-input hotkey setup --binding \"{alt_toggle}\" --no-cancel'"
     alt_toggle = suggested or default_toggle
+    if no_cancel:
+        return f"'agent-voice-input hotkey setup --binding \"{alt_toggle}\" --no-cancel'"
+    if req_cancel:
+        return (
+            f"'agent-voice-input hotkey setup --binding \"{alt_toggle}\" "
+            f"--cancel-binding \"{req_cancel}\"'"
+        )
     return f"'agent-voice-input hotkey setup --binding \"{alt_toggle}\"'"
 
 
@@ -1026,7 +1043,13 @@ def _cmd_hotkey(
                     f"  - {conf.get('slot')}: {conf.get('binding')} conflicts with {conf.get('source')}{comp_note}",
                     file=sys.stderr,
                 )
-            fix_cmd = _format_hotkey_conflict_suggestion(res, is_kde=is_kde)
+            fix_cmd = _format_hotkey_conflict_suggestion(
+                res,
+                is_kde=is_kde,
+                requested_binding=binding,
+                requested_cancel_binding=cancel_binding,
+                no_cancel=bool(no_cancel),
+            )
             if is_kde:
                 if res.get("force_rejected"):
                     print(
