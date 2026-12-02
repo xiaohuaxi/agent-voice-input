@@ -2459,16 +2459,33 @@ class TestLinuxDesktopE2E(unittest.TestCase):
         self.assertNotIn("host", failed_sections, f"SSH doctor must not fail host section: {doc!r}")
 
     # ------------------------------------------------------------------
-    # Scenario 6: Real KDE Plasma kglobalaccel5 hotkeys, persistence, conflict & 🔴 HUD
+    # Scenario 6: Real KDE Plasma kglobalacceld / kglobalaccel5 hotkeys, persistence, conflict & 🔴 HUD
     # ------------------------------------------------------------------
+
+    @staticmethod
+    def _find_kglobalaccel_bin(path_env: str) -> str | None:
+        found = shutil.which("kglobalacceld", path=path_env)
+        if found:
+            return found
+        candidates: list[Path] = [
+            Path("/usr/libexec/kglobalacceld"),
+            Path("/usr/lib/libexec/kglobalacceld"),
+        ]
+        usr_lib = Path("/usr/lib")
+        if usr_lib.is_dir():
+            candidates.extend(sorted(usr_lib.glob("*/libexec/kglobalacceld")))
+        for cand in candidates:
+            if cand.is_file() and os.access(cand, os.X_OK):
+                return str(cand)
+        return shutil.which("kglobalaccel5", path=path_env)
 
     def test_06_kde_kglobalaccel_hotkeys_and_hud(self) -> None:
         tmp_dir, base_env = self._new_isolated_dir("avi-itest-s6-")
-        kga_bin = shutil.which("kglobalaccel5", path=base_env["PATH"])
+        kga_bin = self._find_kglobalaccel_bin(base_env["PATH"])
         gdbus_bin = shutil.which("gdbus", path=base_env["PATH"])
         self.assertIsNotNone(
             kga_bin,
-            "kglobalaccel5 binary not found in PATH (install libkf5globalaccel-bin)",
+            "neither kglobalacceld nor kglobalaccel5 binary found (install kglobalacceld or libkf5globalaccel-bin)",
         )
         self.assertIsNotNone(gdbus_bin, "gdbus binary not found in PATH")
         assert kga_bin is not None and gdbus_bin is not None

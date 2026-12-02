@@ -13804,6 +13804,176 @@ class ControlProbeAndSelftestWavTests(unittest.TestCase):
             finally:
                 clear_hotwords_cache()
 
+    def test_multi_chunk_asr_child_token_fast_fail_and_bounded_convergence(self) -> None:
+        from agent_voice_input.cancel import CancelToken
+
+        two_chunk_wav = pack_pcm16_mono_wav([3500, -3500] * 12000 + [0] * 6400 + [3500, -3500] * 12000)
+
+        # 1. Deterministic Barrier + Event race: chunk 1 fails -> batch child token abort hook
+        # immediately wakes blocked chunk 0, raises chunk 1's error, and NEVER cancels parent_tok.
+        parent_tok = CancelToken()
+        both_started = threading.Barrier(2, timeout=2.0)
+        chunk0_aborted = threading.Event()
+        seen_batch_tokens: list[CancelToken] = []
+        idx_lock = threading.Lock()
+        call_counter = [0]
+
+        class _SiblingHookAbortAsr(BaseAsrProvider):
+            provider_name = "openai"
+
+            def __init__(self) -> None:
+                pass
+
+            def transcribe(
+                self,
+                wav_bytes: bytes,
+                context: AsrContext | None = None,
+                *,
+                is_cancelled: object = None,
+                cancel_token: CancelToken | None = None,
+                **_kw: object,
+            ) -> AsrResult:
+                del wav_bytes, context, is_cancelled
+                assert cancel_token is not None
+                with idx_lock:
+                    my_idx = call_counter[0]
+                    call_counter[0] += 1
+                    seen_batch_tokens.append(cancel_token)
+                if my_idx == 0:
+                    with cancel_token.on_cancel(chunk0_aborted.set):
+                        both_started.wait()
+                        woke = chunk0_aborted.wait(timeout=10.0)
+                    if woke:
+                        raise AsrError("HTTP request cancelled")
+                    return AsrResult("late", "openai", "whisper-1", 10, False)
+                both_started.wait()
+                raise AsrError("HTTP 401 (unauthorized)")
+
+        t0 = time.monotonic()
+        with self.assertRaises(AsrError) as cm_fail:
+            _transcribe_wav_chunks(
+                two_chunk_wav,
+                eff_asr=_SiblingHookAbortAsr(),
+                asr_ctx=None,
+                floor_dbfs=-50.0,
+                max_chunk_sec=2.1,
+                cancel_token=parent_tok,
+            )
+        self.assertLess(time.monotonic() - t0, 0.8)
+        self.assertIn("HTTP 401 (unauthorized)", str(cm_fail.exception))
+        self.assertTrue(chunk0_aborted.is_set(), "chunk 0 must be woken immediately via batch child token hook")
+        self.assertEqual(len(seen_batch_tokens), 2)
+        self.assertIs(seen_batch_tokens[0], seen_batch_tokens[1])
+        self.assertIsNot(seen_batch_tokens[0], parent_tok)
+        self.assertEqual(seen_batch_tokens[0].reason, "sibling_failed")
+        self.assertFalse(parent_tok.is_cancelled(), "sibling failure MUST NOT cancel parent token")
+        self.assertEqual(parent_tok.reason, "")
+        self.assertEqual(len(parent_tok._hooks), 0, "child token hook must unlink from parent on exit")
+
+        # 2. Bounded convergence even when a stubborn sibling ignores cancellation (no wait=True hang).
+        stuck_barrier = threading.Barrier(2, timeout=2.0)
+        release_stuck = threading.Event()
+        stuck_exited = threading.Event()
+        idx_lock2 = threading.Lock()
+        call_counter2 = [0]
+
+        class _StubbornSiblingAsr(BaseAsrProvider):
+            provider_name = "openai"
+
+            def __init__(self) -> None:
+                pass
+
+            def transcribe(
+                self,
+                wav_bytes: bytes,
+                context: AsrContext | None = None,
+                **_kw: object,
+            ) -> AsrResult:
+                del wav_bytes, context
+                with idx_lock2:
+                    my_idx = call_counter2[0]
+                    call_counter2[0] += 1
+                if my_idx == 0:
+                    stuck_barrier.wait()
+                    try:
+                        release_stuck.wait(timeout=10.0)
+                    finally:
+                        stuck_exited.set()
+                    return AsrResult("ignored", "openai", "whisper-1", 10, False)
+                stuck_barrier.wait()
+                raise AsrError("HTTP 500 boom")
+
+        try:
+            t1 = time.monotonic()
+            with self.assertRaises(AsrError) as cm_stubborn:
+                _transcribe_wav_chunks(
+                    two_chunk_wav,
+                    eff_asr=_StubbornSiblingAsr(),
+                    asr_ctx=None,
+                    floor_dbfs=-50.0,
+                    max_chunk_sec=2.1,
+                    cancel_token=parent_tok,
+                )
+            self.assertLess(time.monotonic() - t1, 0.8)
+            self.assertIn("HTTP 500 boom", str(cm_stubborn.exception))
+            self.assertFalse(parent_tok.is_cancelled())
+        finally:
+            release_stuck.set()
+            self.assertTrue(stuck_exited.wait(timeout=2.0))
+
+        # 3. Parent cancel cascades through batch child token to wake all blocked chunks cleanly.
+        outer_tok = CancelToken()
+        all_blocked = threading.Barrier(3, timeout=2.0)
+        woken_reasons: list[str] = []
+        woken_lock = threading.Lock()
+
+        class _OuterCancelAsr(BaseAsrProvider):
+            provider_name = "openai"
+
+            def __init__(self) -> None:
+                pass
+
+            def transcribe(
+                self,
+                wav_bytes: bytes,
+                context: AsrContext | None = None,
+                *,
+                cancel_token: CancelToken | None = None,
+                **_kw: object,
+            ) -> AsrResult:
+                del wav_bytes, context
+                assert cancel_token is not None
+                ev = threading.Event()
+                with cancel_token.on_cancel(ev.set):
+                    all_blocked.wait()
+                    ev.wait(timeout=10.0)
+                with woken_lock:
+                    woken_reasons.append(cancel_token.reason)
+                raise AsrError("HTTP request cancelled")
+
+        def _trigger_outer_cancel() -> None:
+            all_blocked.wait()
+            outer_tok.cancel("user_cancelled")
+
+        cancel_th = threading.Thread(target=_trigger_outer_cancel, daemon=True)
+        cancel_th.start()
+        try:
+            t2 = time.monotonic()
+            res_c, n_c, _ = _transcribe_wav_chunks(
+                two_chunk_wav,
+                eff_asr=_OuterCancelAsr(),
+                asr_ctx=None,
+                floor_dbfs=-50.0,
+                max_chunk_sec=2.1,
+                cancel_token=outer_tok,
+            )
+            self.assertLess(time.monotonic() - t2, 1.0)
+            self.assertEqual(n_c, 2)
+            self.assertEqual(res_c.text, "")
+            self.assertEqual(woken_reasons, ["user_cancelled", "user_cancelled"])
+        finally:
+            cancel_th.join(timeout=2.0)
+
 
 if __name__ == "__main__":
     unittest.main()

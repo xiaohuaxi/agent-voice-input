@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import concurrent.futures
+import contextlib
 from dataclasses import dataclass, field, replace
 import hashlib
 import math
@@ -44,6 +45,7 @@ from .audio_proc import (
     spawn_utterance_archive,
     wait_recording_archives,
 )
+from .cancel import OperationCancelled
 from .config import (
     AudioConfig,
     Config,
@@ -98,6 +100,7 @@ from .workspace_ctx import (
 )
 
 MAX_ASR_CHUNK_CONCURRENCY: int = 5
+ASR_CHUNK_ABORT_GRACE_SEC: float = 0.25
 MAX_PENDING_UTTERANCES: int = 8
 MAX_STAGE2_CONCURRENCY: int = 2
 DEFAULT_PASTE_SETTLE_SEC: float = 0.15
@@ -584,50 +587,112 @@ def _transcribe_wav_chunks(
     chunk_secs = tuple(round(c.duration_sec, 2) for c in infos)
     t0 = time.monotonic()
     results: list[AsrResult | None] = [None] * len(infos)
-    abort_evt = threading.Event()
-    if cancel_token is not None:
-        cancel_token.bind_event(abort_evt)
     first_exc_lock = threading.Lock()
-    first_exc: list[Exception] = []
+    first_exc: list[BaseException] = []
 
-    def _chunk_cancelled() -> bool:
-        return abort_evt.is_set() or (cancel_check is not None and cancel_check())
+    def _outer_cancelled() -> bool:
+        return cancel_check is not None and cancel_check()
 
-    def _work(chunk_wav: bytes) -> AsrResult | None:
-        if _chunk_cancelled():
-            return None
-        try:
-            return eff_asr.transcribe(
-                chunk_wav,
-                context=asr_ctx,
-                is_cancelled=_chunk_cancelled,
-                cancel_token=cancel_token,
+    if not _outer_cancelled():
+        tok_cm = (
+            cancel_token.child()
+            if cancel_token is not None
+            else contextlib.nullcontext(CancelToken())
+        )
+        with tok_cm as batch_tok:
+
+            def _chunk_cancelled() -> bool:
+                return batch_tok.is_cancelled() or _outer_cancelled()
+
+            def _work(chunk_wav: bytes) -> AsrResult | None:
+                if _chunk_cancelled():
+                    return None
+                try:
+                    return eff_asr.transcribe(
+                        chunk_wav,
+                        context=asr_ctx,
+                        is_cancelled=_chunk_cancelled,
+                        cancel_token=batch_tok,
+                    )
+                except OperationCancelled:
+                    return None
+                except Exception as exc:
+                    is_cancel_asr_err = isinstance(exc, AsrError) and "cancelled" in str(exc).lower()
+                    if is_cancel_asr_err and (_outer_cancelled() or batch_tok.is_cancelled()):
+                        return None
+                    should_cancel = False
+                    with first_exc_lock:
+                        if not first_exc:
+                            first_exc.append(exc)
+                            should_cancel = True
+                    if should_cancel:
+                        batch_tok.cancel("sibling_failed")
+                    raise
+
+            pool = concurrent.futures.ThreadPoolExecutor(
+                max_workers=min(MAX_ASR_CHUNK_CONCURRENCY, len(infos))
             )
-        except Exception as exc:
-            if (cancel_check is not None and cancel_check()) and isinstance(exc, AsrError) and "cancelled" in str(exc).lower():
-                return None
-            with first_exc_lock:
-                if not abort_evt.is_set():
-                    first_exc.append(exc)
-                    abort_evt.set()
-            raise
-
-    try:
-        with concurrent.futures.ThreadPoolExecutor(max_workers=min(MAX_ASR_CHUNK_CONCURRENCY, len(infos))) as pool:
-            futs = [pool.submit(_work, c.wav_bytes) for c in infos]
+            all_done = False
             try:
+                futs = [pool.submit(_work, c.wav_bytes) for c in infos]
+                pending: set[concurrent.futures.Future[AsrResult | None]] = set(futs)
+                failed_exc: BaseException | None = None
+                while pending:
+                    done, pending = concurrent.futures.wait(
+                        pending,
+                        timeout=0.05 if cancel_check is not None else None,
+                        return_when=concurrent.futures.FIRST_EXCEPTION,
+                    )
+                    for fut in done:
+                        if fut.cancelled():
+                            continue
+                        exc = fut.exception()
+                        if exc is not None:
+                            failed_exc = exc
+                            break
+                    if failed_exc is not None:
+                        break
+                    if _outer_cancelled():
+                        outer_reason = (
+                            cancel_token.reason
+                            if (cancel_token is not None and cancel_token.is_cancelled())
+                            else "cancelled"
+                        )
+                        batch_tok.cancel(outer_reason)
+                        for f in pending:
+                            f.cancel()
+                        if pending:
+                            _, pending = concurrent.futures.wait(
+                                pending,
+                                timeout=ASR_CHUNK_ABORT_GRACE_SEC,
+                                return_when=concurrent.futures.ALL_COMPLETED,
+                            )
+                        break
+
+                if failed_exc is not None:
+                    with first_exc_lock:
+                        err = first_exc[0] if first_exc else failed_exc
+                    batch_tok.cancel("sibling_failed")
+                    for f in pending:
+                        f.cancel()
+                    if pending:
+                        _, pending = concurrent.futures.wait(
+                            pending,
+                            timeout=ASR_CHUNK_ABORT_GRACE_SEC,
+                            return_when=concurrent.futures.ALL_COMPLETED,
+                        )
+                    all_done = not pending
+                    raise err
+
+                all_done = not pending
                 for idx, fut in enumerate(futs):
-                    results[idx] = fut.result()
-            except Exception:
-                abort_evt.set()
-                for f in futs:
-                    f.cancel()
-                if first_exc:
-                    raise first_exc[0]
-                raise
-    finally:
-        if cancel_token is not None:
-            cancel_token.unbind_event(abort_evt)
+                    if fut.done() and not fut.cancelled():
+                        try:
+                            results[idx] = fut.result()
+                        except BaseException:
+                            pass
+            finally:
+                pool.shutdown(wait=all_done, cancel_futures=True)
 
     def _sum_opt(vals: Sequence[int | None]) -> int | None:
         present = [v for v in vals if v is not None]

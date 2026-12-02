@@ -30,6 +30,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+from .cancel import CancelToken, OperationCancelled, sleep_cooperative
 from .config import (
     default_env_file_candidates as _default_env_file_candidates,
     is_loopback_url as _is_loopback_url,
@@ -50,143 +51,6 @@ class HttpTransportError(RuntimeError):
     def __init__(self, message: str, *, retry_kind: str = "never") -> None:
         super().__init__(message)
         self.retry_kind = retry_kind
-
-
-
-class CancelToken:
-    """Thread-safe three-state cancellation & commit token (ACTIVE -> CANCELLED | COMMITTED)."""
-
-    ACTIVE: int = 0
-    CANCELLED: int = 1
-    COMMITTED: int = 2
-
-    __slots__ = ("_lock", "_state", "_reason", "_next_id", "_hooks", "_events")
-
-    def __init__(self) -> None:
-        self._lock = threading.Lock()
-        self._state = 0  # 0: ACTIVE, 1: CANCELLED, 2: COMMITTED
-        self._reason = ""
-        self._next_id = 0
-        self._hooks: dict[int, Callable[[], None]] = {}
-        self._events: set[threading.Event] = set()
-
-    @property
-    def state(self) -> int:
-        with self._lock:
-            return self._state
-
-    @property
-    def reason(self) -> str:
-        with self._lock:
-            return self._reason
-
-    def is_cancelled(self) -> bool:
-        with self._lock:
-            return self._state == 1
-
-    def is_committed(self) -> bool:
-        with self._lock:
-            return self._state == 2
-
-    def try_commit(self) -> bool:
-        """Atomically transition ACTIVE -> COMMITTED. Returns False if already CANCELLED."""
-        with self._lock:
-            if self._state == 1:
-                return False
-            if self._state == 0:
-                self._state = 2
-                self._hooks.clear()
-                self._events.clear()
-            return True
-
-    def _mark_cancelled_locked(
-        self, reason: str
-    ) -> tuple[bool, bool, list[threading.Event], list[Callable[[], None]]]:
-        with self._lock:
-            if self._state == 2:
-                return False, True, [], []
-            if self._state != 0:
-                return False, False, [], []
-            self._state = 1
-            self._reason = reason or "cancelled"
-            events = list(self._events)
-            hooks = list(self._hooks.values())
-            self._events.clear()
-            self._hooks.clear()
-            return True, False, events, hooks
-
-    @staticmethod
-    def cancel_many(
-        tokens: Sequence[CancelToken],
-        reason: str = "cancelled",
-    ) -> tuple[list[CancelToken], list[CancelToken]]:
-        """Transition ALL active tokens to CANCELLED BEFORE firing any event or abort hook."""
-        cancelled: list[CancelToken] = []
-        committed: list[CancelToken] = []
-        events: list[threading.Event] = []
-        hooks: list[Callable[[], None]] = []
-        eff_reason = reason or "cancelled"
-        for tok in tokens:
-            did_cancel, was_committed, evs, hks = tok._mark_cancelled_locked(eff_reason)
-            if did_cancel:
-                cancelled.append(tok)
-                events.extend(evs)
-                hooks.extend(hks)
-            elif was_committed:
-                committed.append(tok)
-        for ev in events:
-            try:
-                ev.set()
-            except Exception:
-                pass
-        for fn in hooks:
-            try:
-                fn()
-            except Exception:
-                pass
-        return cancelled, committed
-
-    def cancel(self, reason: str = "cancelled") -> bool:
-        """Atomically transition ACTIVE -> CANCELLED and fire bound events/hooks outside lock."""
-        cancelled, _ = CancelToken.cancel_many((self,), reason)
-        return bool(cancelled)
-
-    def register_abort(self, fn: Callable[[], None]) -> int:
-        fire_now = False
-        hid = 0
-        with self._lock:
-            if self._state == 1:
-                fire_now = True
-            elif self._state == 0:
-                self._next_id += 1
-                hid = self._next_id
-                self._hooks[hid] = fn
-        if fire_now:
-            try:
-                fn()
-            except Exception:
-                pass
-        return hid
-
-    def unregister_abort(self, hook_id: int) -> None:
-        if not hook_id:
-            return
-        with self._lock:
-            self._hooks.pop(hook_id, None)
-
-    def bind_event(self, ev: threading.Event) -> None:
-        set_now = False
-        with self._lock:
-            if self._state == 1:
-                set_now = True
-            elif self._state == 0:
-                self._events.add(ev)
-        if set_now:
-            ev.set()
-
-    def unbind_event(self, ev: threading.Event) -> None:
-        with self._lock:
-            self._events.discard(ev)
 
 
 @dataclass(frozen=True)
@@ -2927,50 +2791,6 @@ class _ProviderRatePacer:
         finally:
             if acquired_serial:
                 inflight_lock.release()
-
-
-def sleep_cooperative(
-    seconds: float,
-    *,
-    sleep_fn: Callable[[float], None],
-    is_cancelled: Callable[[], bool] | None = None,
-    cancel_token: CancelToken | None = None,
-) -> None:
-    if seconds <= 0:
-        return
-    if (cancel_token is not None and cancel_token.is_cancelled()) or (
-        is_cancelled is not None and is_cancelled()
-    ):
-        return
-    if sleep_fn is time.sleep and cancel_token is not None:
-        ev = threading.Event()
-        cancel_token.bind_event(ev)
-        try:
-            if is_cancelled is None:
-                ev.wait(seconds)
-                return
-            end_ev = time.monotonic() + seconds
-            while True:
-                if is_cancelled() or ev.is_set():
-                    return
-                rem_ev = end_ev - time.monotonic()
-                if rem_ev <= 0:
-                    return
-                if ev.wait(min(0.05, rem_ev)):
-                    return
-        finally:
-            cancel_token.unbind_event(ev)
-    if sleep_fn is not time.sleep or is_cancelled is None or seconds <= 0.1:
-        sleep_fn(seconds)
-        return
-    end = time.monotonic() + seconds
-    while True:
-        if is_cancelled():
-            return
-        rem = end - time.monotonic()
-        if rem <= 0:
-            return
-        sleep_fn(min(0.05, rem))
 
 
 _sleep_cooperative = sleep_cooperative

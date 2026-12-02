@@ -159,7 +159,7 @@ class TestModuleImportDagAndProbeIsolation(unittest.TestCase):
     def test_intra_package_imports_form_strict_dag(self) -> None:
         trees = _parse_package_asts()
         known_modules = set(trees.keys())
-        self.assertEqual(len(known_modules), 30)
+        self.assertEqual(len(known_modules), 31)
         init_defined_symbols = {
             t.id
             for stmt in trees["__init__"].body
@@ -243,6 +243,11 @@ class TestModuleImportDagAndProbeIsolation(unittest.TestCase):
                 _dfs(mod_name)
 
         self.assertEqual(cycles, [], f"Circular module dependencies detected: {cycles}")
+        self.assertEqual(
+            edges["cancel"],
+            set(),
+            "cancel.py must have zero intra-package dependencies",
+        )
         self.assertEqual(
             edges["_remote_probe"],
             set(),

@@ -50,6 +50,7 @@ _SMALL_BATCH_MAX_FILES = 4
 
 TIER_1_MODULES: tuple[str, ...] = (
     "__init__",
+    "cancel",
     "hud",
     "app_scope",
     "prompts",
