@@ -552,18 +552,32 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
 
             def _spy_dir_swiftc(cmd, **_kw):
                 seen_dir_cmds.append(list(cmd))
-                seen_dir_timeouts.append(_kw.get("timeout"))
                 out = Path(cmd[cmd.index("-o") + 1])
                 out.write_text("#!/bin/sh\necho ok\n", encoding="utf-8")
-                return subprocess.CompletedProcess(cmd, 0, "", "")
+
+                class _FakeCompileProc:
+                    returncode = 0
+                    stdout = None
+                    stderr = None
+
+                    def poll(self):
+                        return 0
+
+                    def communicate(self, timeout=None):
+                        seen_dir_timeouts.append(timeout)
+                        return "", ""
+
+                return _FakeCompileProc()
 
             dir_cache = tmp / "dir_cache"
-            with mock.patch("agent_voice_input.platform_macos.subprocess.run", side_effect=_spy_dir_swiftc):
+            with mock.patch("agent_voice_input.platform_macos.subprocess.Popen", side_effect=_spy_dir_swiftc):
                 d1, de1 = compile_mac_shim(env={"HOME": str(tmp)}, cache_dir=dir_cache, swift_source=multi_dir, swiftc_bin="/opt/mock/swiftc")
                 self.assertEqual(de1, "")
                 assert d1 is not None
                 self.assertEqual(len(seen_dir_cmds), 1)
-                self.assertEqual(seen_dir_timeouts, [180])
+                self.assertEqual(len(seen_dir_timeouts), 1)
+                self.assertGreater(float(seen_dir_timeouts[0]), 175.0)
+                self.assertLessEqual(float(seen_dir_timeouts[0]), 180.0)
                 swift_args = [a for a in seen_dir_cmds[0] if a.endswith(".swift")]
                 self.assertEqual([Path(a).name for a in swift_args], ["A.swift", "B.swift"])
 
@@ -2225,12 +2239,24 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
 
             def _spy_swiftc_run(cmd, **_kw):
                 seen_swiftc_argv.append(list(cmd))
-                seen_swiftc_timeouts.append(_kw.get("timeout"))
                 out = Path(cmd[cmd.index("-o") + 1])
                 out.write_text("#!/bin/sh\necho ok\n", encoding="utf-8")
-                return subprocess.CompletedProcess(cmd, 0, "", "")
 
-            with mock.patch("agent_voice_input.platform_macos.subprocess.run", side_effect=_spy_swiftc_run):
+                class _FakeCompileProc:
+                    returncode = 0
+                    stdout = None
+                    stderr = None
+
+                    def poll(self):
+                        return 0
+
+                    def communicate(self, timeout=None):
+                        seen_swiftc_timeouts.append(timeout)
+                        return "", ""
+
+                return _FakeCompileProc()
+
+            with mock.patch("agent_voice_input.platform_macos.subprocess.Popen", side_effect=_spy_swiftc_run):
                 b_fw, e_fw = compile_mac_shim(
                     env={"HOME": str(tmp)},
                     cache_dir=tmp / "fw_cache",
@@ -2240,7 +2266,9 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
             self.assertIsNotNone(b_fw)
             self.assertEqual(e_fw, "")
             self.assertEqual(len(seen_swiftc_argv), 1)
-            self.assertEqual(seen_swiftc_timeouts, [180])
+            self.assertEqual(len(seen_swiftc_timeouts), 1)
+            self.assertGreater(float(seen_swiftc_timeouts[0]), 175.0)
+            self.assertLessEqual(float(seen_swiftc_timeouts[0]), 180.0)
             self.assertIn("AVFoundation", seen_swiftc_argv[0])
             self.assertIn("Security", seen_swiftc_argv[0])
 

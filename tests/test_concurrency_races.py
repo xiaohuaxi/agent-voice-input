@@ -1457,10 +1457,27 @@ class TestConcurrencyRaces(unittest.TestCase):
                     self.assertTrue(ping_ok.get("ok"))
 
                     # Explicit cooldown fast-skip check under _trigger_lock (scheduler-independent):
-                    # Ensure daemon starts from idle (drain hammer utterances first), enter backoff window,
-                    # and verify handle_trigger("ptt_start") invokes hud("recording") while holding
-                    # _trigger_lock and immediately drops the frame without calling _ensure_shim().
+                    # First settle any in-flight respawn worker, detach/reap the live shim under cooldown
+                    # so no new toggle events can be enqueued, flush _event_q to drain any late shim toggle
+                    # events, and drain daemon to idle before asserting handle_trigger("ptt_start").
                     assert isinstance(plat, JsonlShimMixin)
+                    respawn_done_dl = time.monotonic() + 2.0
+                    while time.monotonic() < respawn_done_dl:
+                        with plat._shim_lock:
+                            if not plat._respawn_scheduled:
+                                break
+                        time.sleep(0.01)
+                    with plat._shim_lock:
+                        live_p, plat._shim = plat._shim, None
+                        plat._spawned_shim = None
+                        plat._spawned_ready = False
+                        plat._shim_retry_after = time.monotonic() + 30.0
+                    plat._reap_owned_shim(live_p)
+                    for sp in list(spawned_procs):
+                        rth = getattr(sp, "_shim_reader_th", None)
+                        if isinstance(rth, threading.Thread) and rth.is_alive():
+                            rth.join(timeout=1.0)
+                    self.assertTrue(plat._flush_shim_events(timeout_sec=2.0))
                     if daemon._recording_active:
                         daemon.handle_trigger("ptt_cancel", ForegroundWindow(hwnd=301, process="WindowsTerminal.exe", title="codex"))
                     idle_deadline = time.monotonic() + 5.0
@@ -1476,12 +1493,6 @@ class TestConcurrencyRaces(unittest.TestCase):
                     with daemon._lock:
                         self.assertEqual(daemon._inflight_or_queued_count_locked(), 0)
                         self.assertEqual(daemon._raw_pending_count_locked(), 0)
-                    with plat._shim_lock:
-                        live_p, plat._shim = plat._shim, None
-                        plat._spawned_shim = None
-                        plat._spawned_ready = False
-                        plat._shim_retry_after = time.monotonic() + 30.0
-                    plat._reap_owned_shim(live_p)
                     spawns_before_cd = spawn_gen[0]
                     hud_recording_locked: list[bool] = []
                     hud_ensure_calls: list[tuple[bool, bool]] = []

@@ -49,6 +49,7 @@ from .platform_common import (
     PasteOutcome,
     _ShimWriteTimeout,
     effective_paste_hold_timeout_sec,
+    foreground_identity_matches,
     idle_paste_hold_timeout_sec,
     invoke_recorder_lost_callback,
     invoke_recorder_recovered_callback,
@@ -516,6 +517,27 @@ def _find_cached_mac_shim_bin(
     return bin_path
 
 
+def _terminate_compile_proc(proc: subprocess.Popen[str]) -> None:
+    if proc.poll() is None:
+        try:
+            proc.terminate()
+        except OSError:
+            pass
+        try:
+            proc.communicate(timeout=1.0)
+        except subprocess.TimeoutExpired:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+            try:
+                proc.communicate(timeout=1.0)
+            except Exception:
+                pass
+        except Exception:
+            pass
+
+
 def compile_mac_shim(
     *,
     env: Mapping[str, str] | None = None,
@@ -524,6 +546,7 @@ def compile_mac_shim(
     swiftc_bin: str | None = None,
     cfg: Config | None = None,
     announce: bool = False,
+    stop_evt: threading.Event | None = None,
 ) -> tuple[Path | None, str]:
     src_env = os.environ if env is None else env
     bin_path, source_files, err = _compute_mac_shim_bin_path(
@@ -536,10 +559,14 @@ def compile_mac_shim(
     bin_name = bin_path.name
     if bin_path.is_file() and not bin_path.is_symlink() and os.access(bin_path, os.X_OK):
         return bin_path, ""
+    if stop_evt is not None and stop_evt.is_set():
+        return None, "swiftc compile cancelled"
 
     with _MAC_SHIM_COMPILE_LOCK:
         if bin_path.is_file() and not bin_path.is_symlink() and os.access(bin_path, os.X_OK):
             return bin_path, ""
+        if stop_evt is not None and stop_evt.is_set():
+            return None, "swiftc compile cancelled"
 
         eff_swiftc = swiftc_bin if swiftc_bin is not None else resolve_swiftc_bin(src_env)
         if not eff_swiftc:
@@ -550,6 +577,8 @@ def compile_mac_shim(
             clt_ok, clt_err = check_macos_clt_ready(src_env)
             if not clt_ok:
                 return None, redact_secrets(clt_err, src_env, cfg=cfg)
+            if stop_evt is not None and stop_evt.is_set():
+                return None, "swiftc compile cancelled"
 
         tmp_path = target_dir / f".{bin_name}.{os.getpid()}.{threading.get_ident()}.{time.monotonic_ns()}.tmp"
         mod_cache = ensure_secure_dir(target_dir / "swift-modcache")
@@ -561,29 +590,67 @@ def compile_mac_shim(
             "-o", str(tmp_path),
         ]
         t0 = time.monotonic()
+        compile_deadline = t0 + MAC_SHIM_COMPILE_TIMEOUT_SEC
         if announce:
             print(
                 "[agent-voice-input] Compiling native macOS helper (first run, may take 5-15s)...",
                 file=sys.stderr,
                 flush=True,
             )
+        popen_proc: subprocess.Popen[str] | None = None
+        out_s = ""
+        err_s = ""
         try:
-            proc = subprocess.run(
+            popen_proc = subprocess.Popen(
                 cmd,
                 stdin=subprocess.DEVNULL,
-                capture_output=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
                 text=True,
                 env=dict(src_env),
-                timeout=MAC_SHIM_COMPILE_TIMEOUT_SEC,
-                check=False,
             )
+            while True:
+                if stop_evt is not None and stop_evt.is_set():
+                    _terminate_compile_proc(popen_proc)
+                    tmp_path.unlink(missing_ok=True)
+                    return None, "swiftc compile cancelled"
+                rem = compile_deadline - time.monotonic()
+                if rem <= 0.0:
+                    _terminate_compile_proc(popen_proc)
+                    tmp_path.unlink(missing_ok=True)
+                    return None, redact_secrets(
+                        f"swiftc invocation failed: Command '{eff_swiftc}' timed out after {MAC_SHIM_COMPILE_TIMEOUT_SEC} seconds",
+                        src_env,
+                        cfg=cfg,
+                    )
+                slice_to = min(0.05, rem) if stop_evt is not None else rem
+                try:
+                    out_s, err_s = popen_proc.communicate(timeout=slice_to)
+                    break
+                except subprocess.TimeoutExpired:
+                    continue
         except Exception as exc:
+            if popen_proc is not None:
+                _terminate_compile_proc(popen_proc)
             tmp_path.unlink(missing_ok=True)
             return None, redact_secrets(f"swiftc invocation failed: {exc}", src_env, cfg=cfg)
+        finally:
+            if popen_proc is not None:
+                for stream in (popen_proc.stdout, popen_proc.stderr):
+                    if stream is not None:
+                        try:
+                            stream.close()
+                        except OSError:
+                            pass
 
-        if proc.returncode != 0 or not tmp_path.is_file():
+        if stop_evt is not None and stop_evt.is_set():
             tmp_path.unlink(missing_ok=True)
-            raw_out = (proc.stderr or proc.stdout or "").strip()
+            return None, "swiftc compile cancelled"
+
+        rc = popen_proc.returncode
+        if rc != 0 or not tmp_path.is_file():
+            tmp_path.unlink(missing_ok=True)
+            raw_out = (err_s or out_s or "").strip()
             err_lines = " ".join(raw_out.splitlines())[-280:]
             low = raw_out.lower()
             hint = ""
@@ -592,7 +659,7 @@ def compile_mac_shim(
             elif "xcode-select" in low or "no developer tools" in low or "unable to find utility" in low:
                 hint = " — run 'xcode-select --install'"
             return None, redact_secrets(
-                f"swiftc compile failed (rc={proc.returncode}): {err_lines or 'no output'}{hint}",
+                f"swiftc compile failed (rc={rc}): {err_lines or 'no output'}{hint}",
                 src_env,
                 cfg=cfg,
             )
@@ -1280,7 +1347,7 @@ class MacOSPlatform(JsonlShimMixin):
         except (OSError, subprocess.SubprocessError):
             return None
 
-    def _build_shim_cmd(self) -> list[str] | None:
+    def _build_shim_cmd(self, *, stop_evt: threading.Event | None = None) -> list[str] | None:
         if self._shim_cmd_factory is not None:
             return self._shim_cmd_factory()
         try:
@@ -1288,7 +1355,10 @@ class MacOSPlatform(JsonlShimMixin):
         except ConfigError as exc:
             self.last_shim_error = redact_secrets(str(exc), self.env, cfg=self.cfg)
             return None
-        bin_path, err = compile_mac_shim(env=self.env, cache_dir=self._cache_dir, cfg=self.cfg, announce=True)
+        eff_stop = stop_evt if stop_evt is not None else self._close_evt
+        bin_path, err = compile_mac_shim(
+            env=self.env, cache_dir=self._cache_dir, cfg=self.cfg, announce=True, stop_evt=eff_stop
+        )
         if bin_path is None:
             self.last_shim_error = redact_secrets(err, self.env, cfg=self.cfg)
             return None
@@ -3066,17 +3136,33 @@ class MacOSPlatform(JsonlShimMixin):
             "deadline_ms": MACOS_PASTE_CLIP_DEADLINE_MS,
         }
         try:
-            res = self._shim_rpc(
-                req,
-                timeout_sec=timeout_sec,
-                allow_retry=False,
-            )
+            if getattr(self._shim_rpc, "__func__", None) is JsonlShimMixin._shim_rpc:
+                res = self._shim_rpc(
+                    req,
+                    timeout_sec=timeout_sec,
+                    allow_retry=False,
+                    raise_not_sent=True,
+                )
+            else:
+                res = self._shim_rpc(
+                    req,
+                    timeout_sec=timeout_sec,
+                    allow_retry=False,
+                )
+        except _ShimWriteTimeout as exc:
+            if exc.write_status == "not_sent":
+                return False, "paste_not_sent"
+            return False, "shim_paste_unconfirmed"
+        except BrokenPipeError:
+            return False, "paste_not_sent"
         except Exception:
-            res = None
+            return False, "shim_paste_unconfirmed"
         if isinstance(res, dict) and res.get("ok") is True and bool(res.get("clipboard")):
             return True, str(res.get("reason") or "clipboard_only")
         if isinstance(res, dict) and res.get("reason"):
             return False, str(res.get("reason"))
+        if res is None:
+            return False, "shim_paste_unconfirmed"
         return False, "clipboard_failed"
 
     def _deliver_cmd_v_via_shim_clip(
@@ -3124,9 +3210,11 @@ class MacOSPlatform(JsonlShimMixin):
         if confirmed_not_sent:
             # Confirmed zero bytes sent to shim stdin: safe to attempt one bounded
             # persistent clipboard-only fallback without risking a duplicate Cmd+V.
+            # Reuse MACOS_PASTE_CLIP_RPC_TIMEOUT_SEC (> Swift 2800ms deadline) so Python never
+            # reports failure before Swift's native deadline expires.
             fb_txt = fallback_clipboard_text if fallback_clipboard_text is not None else text
-            fb_ok, _fb_reason = self._copy_via_shim_clip(
-                fb_txt, timeout_sec=min(1.5, MACOS_PASTE_CLIP_RPC_TIMEOUT_SEC)
+            fb_ok, fb_reason = self._copy_via_shim_clip(
+                fb_txt, timeout_sec=MACOS_PASTE_CLIP_RPC_TIMEOUT_SEC
             )
             if fb_ok:
                 if not is_beep_suppressed():
@@ -3141,7 +3229,7 @@ class MacOSPlatform(JsonlShimMixin):
             return PasteOutcome(
                 False,
                 False,
-                "paste_not_sent",
+                fb_reason or "paste_not_sent",
                 cur_proc,
                 used_clipboard_paste=False,
             )
@@ -3536,6 +3624,21 @@ class MacOSPlatform(JsonlShimMixin):
                 or time.monotonic() >= fg_recheck_deadline
             ):
                 return _fallback_to_clipboard("focus_changed", fg.process or prev_fg_proc)
+            if same_window_verifier is not None:
+                # Single lightweight post-verifier foreground check: catches in-window
+                # conversation switches (e.g. A -> B with unchanged window_id) that occurred
+                # while the desktop verifier was querying disk/SQLite.
+                try:
+                    post_fg = self._call_query_paste_foreground_window(deadline=fg_recheck_deadline)
+                except Exception:
+                    return _fallback_to_clipboard("focus_changed", fg.process or prev_fg_proc)
+                if (
+                    time.monotonic() >= fg_recheck_deadline
+                    or not foreground_identity_matches(fg, post_fg)
+                ):
+                    return _fallback_to_clipboard(
+                        "focus_changed", post_fg.process or fg.process or prev_fg_proc
+                    )
 
         if not _confirm_commit():
             return PasteOutcome(False, False, "cancelled", fg.process)

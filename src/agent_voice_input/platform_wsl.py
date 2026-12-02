@@ -34,6 +34,7 @@ from .platform_common import (
     _ShimWriteTimeout,
     classify_ffmpeg_startup_error,
     effective_paste_hold_timeout_sec,
+    foreground_identity_matches,
     idle_paste_hold_timeout_sec,
     invoke_recorder_lost_callback,
     invoke_recorder_recovered_callback,
@@ -121,15 +122,19 @@ def _pulse_env(env: Mapping[str, str]) -> dict[str, str]:
     return {**env, "PULSE_SERVER": f"unix:{native_sock}"} if os.path.exists(native_sock) else dict(env)
 
 
-def to_windows_path(path: str | Path) -> str:
+def to_windows_path(path: str | Path, *, timeout: float = 5.0) -> str:
+    dl = time.monotonic() + max(0.05, float(timeout))
     for wb in ("/usr/bin/wslpath", "/bin/wslpath", "wslpath"):
         if wb == "wslpath" or os.path.isfile(wb):
+            rem = dl - time.monotonic()
+            if rem <= 0.0:
+                raise subprocess.TimeoutExpired([wb, "-w", str(path)], timeout)
             try:
                 p = subprocess.run(
                     [wb, "-w", str(path)],
                     stdin=subprocess.DEVNULL,
                     capture_output=True,
-                    timeout=5,
+                    timeout=rem,
                     check=False,
                 )
             except OSError:
@@ -532,12 +537,23 @@ class WslPlatform(JsonlShimMixin):
         same-window auto-paste and session binding without risking 180s probes on daemon hot paths.
         """
         eff_to = max(0.1, float(timeout_sec))
+        probe_deadline = deadline_after(eff_to, clock=time.monotonic)
         if self._has_managed_shim():
-            return self.get_foreground_window(deadline=deadline_after(eff_to, clock=time.monotonic))
+            return self.get_foreground_window(deadline=probe_deadline)
         ps_exe = resolve_powershell_exe(self.env)
         if not ps_exe:
             return ForegroundWindow(origin_drifted=True)
         try:
+            rem_path = probe_deadline - time.monotonic()
+            if rem_path <= 0.0:
+                return ForegroundWindow(origin_drifted=True)
+            try:
+                win_shim_path = to_windows_path(SHIM_SCRIPT, timeout=rem_path)
+            except TypeError:
+                win_shim_path = to_windows_path(SHIM_SCRIPT)
+            rem_ps = probe_deadline - time.monotonic()
+            if rem_ps <= 0.0:
+                return ForegroundWindow(origin_drifted=True)
             p = subprocess.run(
                 [
                     ps_exe,
@@ -547,7 +563,7 @@ class WslPlatform(JsonlShimMixin):
                     "-ExecutionPolicy",
                     "Bypass",
                     "-File",
-                    to_windows_path(SHIM_SCRIPT),
+                    win_shim_path,
                     "-Mode",
                     "probe",
                 ],
@@ -557,7 +573,7 @@ class WslPlatform(JsonlShimMixin):
                 encoding="utf-8",
                 errors="replace",
                 env=dict(self.env),
-                timeout=eff_to,
+                timeout=rem_ps,
                 check=False,
             )
         except Exception:
@@ -990,17 +1006,16 @@ class WslPlatform(JsonlShimMixin):
         timeout_sec: float = 5.0,
         *,
         deadline: float | None = None,
+        raise_not_sent: bool = False,
     ) -> dict[str, Any]:
-        if (
-            deadline is not None
-            and getattr(self._shim_rpc, "__func__", None) is JsonlShimMixin._shim_rpc
-        ):
+        if getattr(self._shim_rpc, "__func__", None) is JsonlShimMixin._shim_rpc:
             return (
                 self._shim_rpc(
                     req,
                     timeout_sec=timeout_sec,
                     allow_retry=False,
                     deadline=deadline,
+                    raise_not_sent=raise_not_sent,
                 )
                 or {}
             )
@@ -1012,14 +1027,23 @@ class WslPlatform(JsonlShimMixin):
         timeout_sec: float = 5.0,
         *,
         deadline: float | None = None,
+        raise_not_sent: bool = False,
     ) -> dict[str, Any]:
         if getattr(self._dispatch_paste_rpc, "__func__", None) is WslPlatform._dispatch_paste_rpc:
-            return self._dispatch_paste_rpc(req, timeout_sec=timeout_sec, deadline=deadline)
-        if deadline is not None:
+            return self._dispatch_paste_rpc(
+                req, timeout_sec=timeout_sec, deadline=deadline, raise_not_sent=raise_not_sent
+            )
+        if deadline is not None or raise_not_sent:
             try:
-                return self._dispatch_paste_rpc(req, timeout_sec=timeout_sec, deadline=deadline)
+                return self._dispatch_paste_rpc(
+                    req, timeout_sec=timeout_sec, deadline=deadline, raise_not_sent=raise_not_sent
+                )
             except TypeError:
-                pass
+                if deadline is not None:
+                    try:
+                        return self._dispatch_paste_rpc(req, timeout_sec=timeout_sec, deadline=deadline)
+                    except TypeError:
+                        pass
         return self._dispatch_paste_rpc(req, timeout_sec=timeout_sec)
 
     def deliver_text(
@@ -1206,7 +1230,16 @@ class WslPlatform(JsonlShimMixin):
                     (not cur_fg.origin_drifted)
                     and time.monotonic() < fg_dl
                     and invoke_same_window_verifier(same_window_verifier, cur_fg, deadline=fg_dl)
+                    and time.monotonic() < fg_dl
                 )
+                if verified:
+                    # Single lightweight post-verifier foreground check: catches in-window
+                    # conversation switches (e.g. A -> B with unchanged hwnd) during slow DB check.
+                    post_fg = self._query_paste_foreground_window(deadline=fg_dl)
+                    verified = (
+                        time.monotonic() < fg_dl
+                        and foreground_identity_matches(cur_fg, post_fg)
+                    )
             except Exception:
                 verified = False
             if not verified:
@@ -1230,7 +1263,9 @@ class WslPlatform(JsonlShimMixin):
         if bool(suppress_beep() if callable(suppress_beep) else suppress_beep):
             req["suppress_beep"] = True
         try:
-            res = self._call_dispatch_paste_rpc(req, timeout_sec=5.0, deadline=work_deadline)
+            res = self._call_dispatch_paste_rpc(
+                req, timeout_sec=5.0, deadline=work_deadline, raise_not_sent=True
+            )
         except (_ShimWriteTimeout, BrokenPipeError) as exc:
             if isinstance(exc, BrokenPipeError) or exc.write_status == "not_sent":
                 # Confirmed zero bytes sent for paste RPC: safe to try one bounded clipboard-only fallback.

@@ -2174,12 +2174,17 @@ class LinuxPlatform:
                 if (is_term and origin_window is not None)
                 else ""
             )
+            verified_desktop_title: str | None = None
 
             def _x11_tab_title_drifted() -> bool:
-                if not orig_term_title:
+                if not orig_term_title and verified_desktop_title is None:
                     return False
                 cur_t = self._query_x11_window_title(expected_xid, deadline=eff_deadline, cap_sec=0.08)
-                return _x11_terminal_title_drifted(orig_term_title, cur_t)
+                if orig_term_title and _x11_terminal_title_drifted(orig_term_title, cur_t):
+                    return True
+                if verified_desktop_title is not None and cur_t != verified_desktop_title:
+                    return True
+                return False
 
             cur_xid = self._query_x11_active_xid(deadline=eff_deadline, cap_sec=0.15)
             if cur_xid != expected_xid:
@@ -2190,6 +2195,8 @@ class LinuxPlatform:
                     return _fallback_clipboard("focus_changed", cur_fg.process or orig_proc)
                 if orig_term_title and _x11_terminal_title_drifted(orig_term_title, cur_fg.title):
                     return _fallback_clipboard("focus_changed", cur_fg.process or orig_proc)
+                if not is_term:
+                    verified_desktop_title = cur_fg.title
             elif _x11_tab_title_drifted():
                 return _fallback_clipboard("focus_changed", orig_proc)
 
@@ -2224,9 +2231,9 @@ class LinuxPlatform:
             if cancelled_fn():
                 return PasteOutcome(False, False, "cancelled", orig_proc)
 
-            # Re-verify terminal tab title FIRST, then active XID, and pass single-shot commit gate
+            # Re-verify terminal/desktop title FIRST, then active XID, and pass single-shot commit gate
             # BEFORE touching the clipboard so a winning cancel leaves the original clipboard untouched.
-            if waited_mod or waited_settle:
+            if waited_mod or waited_settle or verified_desktop_title is not None:
                 if _x11_tab_title_drifted() or (
                     self._query_x11_active_xid(deadline=eff_deadline, cap_sec=0.15) != expected_xid
                 ):

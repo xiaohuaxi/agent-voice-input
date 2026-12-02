@@ -661,7 +661,11 @@ class TestPhase1ColdReviewRegressions(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             wav_path = Path(td) / "sample.wav"
             wav_path.write_bytes(wav)
-            env_wsl = {"HOME": td, "AGENT_VOICE_INPUT_RUNTIME_DIR": str(Path(td) / "rt")}
+            env_wsl = {
+                "HOME": td,
+                "AGENT_VOICE_INPUT_RUNTIME_DIR": str(Path(td) / "rt"),
+                "WSL_DISTRO_NAME": "Ubuntu",
+            }
 
             # Case 1: Bounded standalone probe succeeds -> keeps valid origin_window (origin_drifted=False)
             seen_origins: list[ForegroundWindow | None] = []
@@ -690,6 +694,7 @@ class TestPhase1ColdReviewRegressions(unittest.TestCase):
 
             plat_ok = WslPlatform(Config(), env=env_wsl)
             with (
+                mock.patch.object(cli_mod.sys, "platform", "linux"),
                 mock.patch.object(wsl_mod, "resolve_powershell_exe", return_value="/mnt/c/ps.exe"),
                 mock.patch.object(wsl_mod, "to_windows_path", return_value="C:\\win_shim.ps1"),
                 mock.patch.object(wsl_mod.subprocess, "run", side_effect=_fake_ps_ok),
@@ -706,7 +711,9 @@ class TestPhase1ColdReviewRegressions(unittest.TestCase):
                     env=env_wsl,
                 )
             self.assertEqual(rc_ok, 0)
-            self.assertEqual(seen_timeouts, [wsl_mod.WSL_STANDALONE_FG_PROBE_TIMEOUT_SEC])
+            self.assertEqual(len(seen_timeouts), 1)
+            self.assertGreater(seen_timeouts[0], 0.0)
+            self.assertLessEqual(seen_timeouts[0], wsl_mod.WSL_STANDALONE_FG_PROBE_TIMEOUT_SEC)
             self.assertEqual(len(seen_origins), 1)
             orig_ok = seen_origins[0]
             self.assertIsNotNone(orig_ok)
@@ -718,6 +725,7 @@ class TestPhase1ColdReviewRegressions(unittest.TestCase):
             seen_origins.clear()
             plat_to = WslPlatform(Config(), env=env_wsl)
             with (
+                mock.patch.object(cli_mod.sys, "platform", "linux"),
                 mock.patch.object(wsl_mod, "resolve_powershell_exe", return_value="/mnt/c/ps.exe"),
                 mock.patch.object(wsl_mod, "to_windows_path", return_value="C:\\win_shim.ps1"),
                 mock.patch.object(
@@ -741,6 +749,41 @@ class TestPhase1ColdReviewRegressions(unittest.TestCase):
             self.assertEqual(len(seen_origins), 1)
             self.assertIsNotNone(seen_origins[0])
             self.assertTrue(seen_origins[0].origin_drifted)  # type: ignore[union-attr]
+
+            # Case 3: to_windows_path and PowerShell share one 5.0s absolute deadline
+            fake_clock = [100.0]
+            shared_path_timeouts: list[float] = []
+            shared_ps_timeouts: list[float] = []
+
+            def _slow_win_path(p: object, *, timeout: float = 5.0) -> str:
+                del p
+                shared_path_timeouts.append(timeout)
+                fake_clock[0] += 3.2
+                return "C:\\win_shim.ps1"
+
+            def _capture_ps_rem(cmd: list[str], **kw: object) -> subprocess.CompletedProcess[str]:
+                del cmd
+                shared_ps_timeouts.append(float(kw["timeout"]))  # type: ignore[arg-type]
+                return subprocess.CompletedProcess(
+                    ["powershell.exe"],
+                    0,
+                    json.dumps({"ok": True, "hwnd": 322, "process": "WindowsTerminal", "title": "codex"}) + "\n",
+                    "",
+                )
+
+            plat_shared = WslPlatform(Config(), env=env_wsl)
+            with (
+                mock.patch.object(wsl_mod.time, "monotonic", side_effect=lambda: fake_clock[0]),
+                mock.patch.object(wsl_mod, "resolve_powershell_exe", return_value="/mnt/c/ps.exe"),
+                mock.patch.object(wsl_mod, "to_windows_path", side_effect=_slow_win_path),
+                mock.patch.object(wsl_mod.subprocess, "run", side_effect=_capture_ps_rem),
+            ):
+                fg_shared = plat_shared.probe_standalone_foreground_window(timeout_sec=5.0)
+            self.assertFalse(fg_shared.origin_drifted)
+            self.assertEqual(len(shared_path_timeouts), 1)
+            self.assertAlmostEqual(shared_path_timeouts[0], 5.0, places=3)
+            self.assertEqual(len(shared_ps_timeouts), 1)
+            self.assertAlmostEqual(shared_ps_timeouts[0], 1.8, places=3)
 
     def test_p1_2_once_archive_transcode_budget_preserves_wav_fallback_jsonl_and_cleans_temps(self) -> None:
         import json
@@ -1333,6 +1376,353 @@ class TestPhase1ColdReviewRegressions(unittest.TestCase):
         self.assertFalse(out_wsl_part.clipboard)
         self.assertEqual(out_wsl_part.reason, "shim_paste_unconfirmed")
         self.assertEqual(sum(1 for r in wsl_part_calls if r.get("force_clipboard_only")), 0)
+
+    def test_r2_p1_macos_paste_not_sent_fallback_timeout_and_unknown_reason_and_wsl_unavailable(self) -> None:
+        from agent_voice_input.platform_common import _ShimWriteTimeout
+        from agent_voice_input.platform_macos import (
+            MACOS_PASTE_CLIP_DEADLINE_MS,
+            MACOS_PASTE_CLIP_RPC_TIMEOUT_SEC,
+            MacOSPlatform,
+        )
+
+        # 1) macOS: paste_not_sent clipboard-only fallback uses timeout >= Swift deadline_ms,
+        #    and unknown fallback reply (None / timeout) preserves shim_paste_unconfirmed.
+        with tempfile.TemporaryDirectory() as td:
+            plat_mac = MacOSPlatform(
+                Config(), env={"HOME": td, "AGENT_VOICE_INPUT_SWIFTC": "none"}, cache_dir=Path(td) / "mc"
+            )
+            origin = ForegroundWindow(hwnd=77, process="Notes", title="Memo", bundle_id="com.apple.Notes", pid=700)
+            plat_mac._has_managed_shim = lambda: True  # type: ignore[method-assign]
+            plat_mac._shim_caps = frozenset({"paste_clip"})
+            plat_mac._flush_shim_events = lambda timeout_sec=0.05: True  # type: ignore[method-assign]
+            plat_mac._query_paste_foreground_window = lambda deadline=None: origin  # type: ignore[method-assign]
+            plat_mac.beep = lambda _k: None  # type: ignore[method-assign]
+
+            seen_fb_timeouts: list[float] = []
+
+            def _mac_not_sent_then_fb_unknown(
+                payload: dict[str, object], timeout_sec: float = 5.0, *, allow_retry: bool = False
+            ):
+                del allow_retry
+                if payload.get("cmd") == "key_state":
+                    return {"ok": True, "hotkey_held": False}
+                if not payload.get("force_clipboard_only"):
+                    raise _ShimWriteTimeout("shim_stdin_write_timeout", write_status="not_sent")
+                seen_fb_timeouts.append(timeout_sec)
+                # Simulate reply timeout / unknown outcome on the fallback RPC
+                return None
+
+            plat_mac._shim_rpc = _mac_not_sent_then_fb_unknown  # type: ignore[method-assign]
+            out_unk = plat_mac.deliver_text("回退超时保留未知原因", seq_id=10, origin_window=origin)
+            self.assertEqual(len(seen_fb_timeouts), 1)
+            self.assertEqual(seen_fb_timeouts[0], MACOS_PASTE_CLIP_RPC_TIMEOUT_SEC)
+            self.assertGreater(seen_fb_timeouts[0], MACOS_PASTE_CLIP_DEADLINE_MS / 1000.0)
+            self.assertFalse(out_unk.pasted)
+            self.assertFalse(out_unk.clipboard)
+            self.assertEqual(out_unk.reason, "shim_paste_unconfirmed")
+
+            # Also verify confirmed not_sent on fallback preserves paste_not_sent
+            def _mac_not_sent_then_fb_not_sent(
+                payload: dict[str, object], timeout_sec: float = 5.0, *, allow_retry: bool = False
+            ):
+                del timeout_sec, allow_retry
+                if payload.get("cmd") == "key_state":
+                    return {"ok": True, "hotkey_held": False}
+                raise _ShimWriteTimeout("shim_stdin_write_timeout", write_status="not_sent")
+
+            plat_mac._shim_rpc = _mac_not_sent_then_fb_not_sent  # type: ignore[method-assign]
+            out_ns2 = plat_mac.deliver_text("回退也未发", seq_id=11, origin_window=origin)
+            self.assertFalse(out_ns2.pasted)
+            self.assertFalse(out_ns2.clipboard)
+            self.assertEqual(out_ns2.reason, "paste_not_sent")
+
+        # 2) WSL: _ensure_shim() unavailable during paste RPC -> raise_not_sent=True classifies as paste_not_sent
+        plat_wsl = WslPlatform(Config(), env={})
+        plat_wsl._ensure_shim = lambda **kw: False  # type: ignore[method-assign]
+        orig_wsl = ForegroundWindow(hwnd=101, process="WindowsTerminal", title="codex")
+        out_unavail = plat_wsl.deliver_text("WSL桥接不可用", seq_id=12, origin_window=orig_wsl)
+        self.assertFalse(out_unavail.pasted)
+        self.assertFalse(out_unavail.clipboard)
+        self.assertEqual(out_unavail.reason, "paste_not_sent")
+
+    def test_r2_p1_desktop_in_window_conversation_switch_within_deadline_blocks_paste(self) -> None:
+        from agent_voice_input.linux_env import LinuxSession
+        from agent_voice_input.platform_linux import LinuxPlatform
+        from agent_voice_input.platform_macos import MacOSPlatform
+
+        # 1) macOS: same_window_verifier returns True within deadline, but conversation switches A -> B
+        #    (same hwnd/process/bundle_id, changed title/page_url) before commit -> clipboard-only!
+        with tempfile.TemporaryDirectory() as td:
+            plat_mac = MacOSPlatform(
+                Config(), env={"HOME": td, "AGENT_VOICE_INPUT_SWIFTC": "none"}, cache_dir=Path(td) / "mc"
+            )
+            conv_a = ForegroundWindow(
+                hwnd=501,
+                process="Claude",
+                title="Conv A - Claude",
+                bundle_id="com.anthropic.claudefordesktop",
+                page_url="https://claude.ai/chat/aaa",
+            )
+            conv_b = ForegroundWindow(
+                hwnd=501,
+                process="Claude",
+                title="Conv B - Claude",
+                bundle_id="com.anthropic.claudefordesktop",
+                page_url="https://claude.ai/chat/bbb",
+            )
+            plat_mac._has_managed_shim = lambda: True  # type: ignore[method-assign]
+            plat_mac._shim_caps = frozenset({"paste_clip"})
+            plat_mac._flush_shim_events = lambda timeout_sec=0.05: True  # type: ignore[method-assign]
+            plat_mac.beep = lambda _k: None  # type: ignore[method-assign]
+
+            current_mac_fg = [conv_a]
+            plat_mac._query_paste_foreground_window = lambda deadline=None: current_mac_fg[0]  # type: ignore[method-assign]
+            verifier_calls = [0]
+
+            def _mac_verifier_switches_during_query(cur: ForegroundWindow, *, deadline: float | None = None) -> bool:
+                del deadline
+                verifier_calls[0] += 1
+                if verifier_calls[0] == 2:
+                    # User switches from Conv A to Conv B in the same window while verifier queries DB
+                    current_mac_fg[0] = conv_b
+                return cur.page_url == "https://claude.ai/chat/aaa"
+
+            mac_paste_rpcs: list[dict[str, object]] = []
+            mac_clip_rpcs: list[dict[str, object]] = []
+
+            def _mac_rpc(payload: dict[str, object], timeout_sec: float = 5.0, *, allow_retry: bool = False):
+                del timeout_sec, allow_retry
+                if payload.get("cmd") == "key_state":
+                    return {"ok": True, "hotkey_held": False}
+                if payload.get("force_clipboard_only"):
+                    mac_clip_rpcs.append(dict(payload))
+                    return {"ok": True, "posted": False, "clipboard": True, "reason": "clipboard_only", "fg_process": "Claude"}
+                mac_paste_rpcs.append(dict(payload))
+                return {"ok": True, "posted": True, "clipboard": True, "reason": "ok", "fg_process": "Claude"}
+
+            plat_mac._shim_rpc = _mac_rpc  # type: ignore[method-assign]
+            out_mac = plat_mac.deliver_text(
+                "绝不能误贴进B",
+                seq_id=20,
+                origin_window=conv_a,
+                same_window_verifier=_mac_verifier_switches_during_query,
+            )
+            self.assertFalse(out_mac.pasted)
+            self.assertTrue(out_mac.clipboard)
+            self.assertEqual(out_mac.reason, "focus_changed")
+            self.assertEqual(mac_paste_rpcs, [])
+            self.assertEqual(len(mac_clip_rpcs), 1)
+            self.assertEqual(verifier_calls[0], 2)
+
+        # 2) WSL: same_window_verifier returns True within deadline, but same hwnd switches title A -> B
+        plat_wsl = WslPlatform(Config(), env={})
+        wsl_a = ForegroundWindow(hwnd=601, process="Claude", title="Conv A - Claude")
+        wsl_b = ForegroundWindow(hwnd=601, process="Claude", title="Conv B - Claude")
+        current_wsl_fg = [wsl_a]
+        plat_wsl.get_foreground_window = lambda deadline=None: current_wsl_fg[0]  # type: ignore[method-assign]
+
+        def _wsl_verifier_switches(cur: ForegroundWindow, *, deadline: float | None = None) -> bool:
+            del deadline
+            current_wsl_fg[0] = wsl_b
+            return cur.title == "Conv A - Claude"
+
+        wsl_rpcs: list[dict[str, object]] = []
+
+        def _wsl_rpc(payload: dict[str, object], timeout_sec: float = 5.0, *, allow_retry: bool = False):
+            del timeout_sec, allow_retry
+            wsl_rpcs.append(dict(payload))
+            return {"ok": True, "pasted": False, "clipboard": True, "reason": "clipboard_only", "fg_process": "Claude"}
+
+        plat_wsl._shim_rpc = _wsl_rpc  # type: ignore[method-assign]
+        out_wsl = plat_wsl.deliver_text(
+            "WSL防误贴B",
+            seq_id=21,
+            origin_window=wsl_a,
+            same_window_verifier=_wsl_verifier_switches,
+        )
+        self.assertFalse(out_wsl.pasted)
+        self.assertTrue(out_wsl.clipboard)
+        self.assertEqual(out_wsl.reason, "focus_changed")
+        self.assertEqual(len(wsl_rpcs), 1)
+        self.assertIs(wsl_rpcs[0].get("force_clipboard_only"), True)
+
+        # 3) Linux X11: same_window_verifier returns True within deadline, but desktop window title switches A -> B
+        #    (same XID) before commit -> degrades to persistent clipboard without sending xdotool key!
+        plat_lin = LinuxPlatform(
+            Config(),
+            env={"DISPLAY": ":0"},
+            session=LinuxSession(kind="x11", desktop="other", reason="test", x11_display=":0"),
+        )
+        lin_a = ForegroundWindow(hwnd=0x1234, process="claude", title="Conv A - Claude", bundle_id="claude")
+        cur_lin_title = ["Conv A - Claude"]
+        plat_lin._which = lambda name: f"/usr/bin/{name}"  # type: ignore[method-assign]
+        plat_lin._query_x11_active_xid = lambda **_kw: 0x1234  # type: ignore[method-assign]
+        plat_lin._get_x11_foreground_window = lambda **_kw: lin_a  # type: ignore[method-assign]
+        plat_lin._query_x11_window_title = lambda xid, **_kw: cur_lin_title[0]  # type: ignore[method-assign]
+        plat_lin._is_x11_modifier_held = lambda: False  # type: ignore[method-assign]
+        plat_lin._backup_x11_clipboard = lambda *a, **kw: None  # type: ignore[method-assign]
+        persisted_clips: list[str] = []
+        plat_lin._write_persistent_clipboard = lambda txt, **_kw: (persisted_clips.append(txt) or True)  # type: ignore[method-assign]
+        plat_lin.beep = lambda _k: None  # type: ignore[method-assign]
+
+        def _lin_verifier_switches(cur: ForegroundWindow, *, deadline: float | None = None) -> bool:
+            del deadline
+            cur_lin_title[0] = "Conv B - Claude"
+            return cur.title == "Conv A - Claude"
+
+        with mock.patch("agent_voice_input.platform_linux.subprocess.run") as mock_xdo:
+            out_lin = plat_lin.deliver_text(
+                "X11防误贴B",
+                seq_id=22,
+                origin_window=lin_a,
+                same_window_verifier=_lin_verifier_switches,
+            )
+        self.assertFalse(out_lin.pasted)
+        self.assertTrue(out_lin.clipboard)
+        self.assertEqual(out_lin.reason, "focus_changed")
+        self.assertEqual(persisted_clips, ["X11防误贴B"])
+        mock_xdo.assert_not_called()
+
+    def test_r2_p1_compile_mac_shim_responds_to_stop_evt_and_cleans_tmp(self) -> None:
+        import os
+        from agent_voice_input import platform_macos as mac_mod
+        from agent_voice_input.platform_macos import MacOSPlatform, compile_mac_shim
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            cache_dir = tmp / "cache"
+            swift_src = tmp / "Dummy.swift"
+            swift_src.write_text("let x = 1\n", encoding="utf-8")
+            marker = tmp / "started.flag"
+            fake_swiftc = tmp / "slow_swiftc.sh"
+            fake_swiftc.write_text(
+                "#!/bin/sh\n"
+                "out=''\n"
+                "while [ $# -gt 0 ]; do\n"
+                "  if [ \"$1\" = '-o' ]; then shift; out=\"$1\"; fi\n"
+                "  shift\n"
+                "done\n"
+                "if [ -n \"$out\" ]; then echo partial > \"$out\"; fi\n"
+                f"echo started > \"{marker}\"\n"
+                "sleep 30\n",
+                encoding="utf-8",
+            )
+            fake_swiftc.chmod(0o700)
+
+            stop_evt = threading.Event()
+
+            def _trigger_stop() -> None:
+                dl = time.monotonic() + 2.0
+                while time.monotonic() < dl and not marker.exists():
+                    time.sleep(0.01)
+                stop_evt.set()
+
+            stopper = threading.Thread(target=_trigger_stop, daemon=True)
+            stopper.start()
+            t0 = time.monotonic()
+            bin_path, err = compile_mac_shim(
+                env={"HOME": str(tmp), "PATH": os.environ.get("PATH", "/usr/bin:/bin")},
+                cache_dir=cache_dir,
+                swift_source=swift_src,
+                swiftc_bin=str(fake_swiftc),
+                stop_evt=stop_evt,
+            )
+            elapsed = time.monotonic() - t0
+            stopper.join(timeout=2.0)
+
+            self.assertIsNone(bin_path)
+            self.assertIn("cancelled", err.lower())
+            self.assertLess(elapsed, 2.5)
+            self.assertEqual(list(cache_dir.glob("*.tmp")), [])
+
+            # Verify MacOSPlatform._build_shim_cmd forwards stop_evt to compile_mac_shim
+            seen_stop: list[object] = []
+
+            def _spy_compile(**kw: object) -> tuple[None, str]:
+                seen_stop.append(kw.get("stop_evt"))
+                return None, "cancelled"
+
+            plat = MacOSPlatform(Config(), env={"HOME": str(tmp)}, cache_dir=cache_dir)
+            with mock.patch.object(mac_mod, "compile_mac_shim", side_effect=_spy_compile):
+                self.assertIsNone(plat._build_shim_cmd(stop_evt=stop_evt))
+            self.assertEqual(seen_stop, [stop_evt])
+
+    def test_r2_p1_popen_thread_start_failure_rolls_back_and_reaps_subprocess(self) -> None:
+        import subprocess
+        from agent_voice_input import platform_common as pc_mod
+
+        sleep_cmd = [sys.executable, "-u", "-c", "import time; time.sleep(30)"]
+
+        # Case 1: _ShimWriter thread start fails -> spawned subprocess is killed/reaped, pipes closed, clean state
+        spawned_1: list[subprocess.Popen[str]] = []
+        orig_popen = subprocess.Popen
+
+        def _track_popen_1(*args: object, **kwargs: object) -> subprocess.Popen[str]:
+            p = orig_popen(*args, **kwargs)  # type: ignore[arg-type]
+            spawned_1.append(p)
+            return p
+
+        orig_thread_start = threading.Thread.start
+
+        def _fail_writer_start(self_th: threading.Thread) -> None:
+            if self_th.name == "avi-shim-writer":
+                raise RuntimeError("can't start new thread (writer)")
+            orig_thread_start(self_th)
+
+        bridge1 = _TestShimBridge(lambda: list(sleep_cmd), graceful=False)
+        try:
+            with (
+                mock.patch.object(pc_mod.subprocess, "Popen", side_effect=_track_popen_1),
+                mock.patch.object(threading.Thread, "start", _fail_writer_start),
+            ):
+                with self.assertRaisesRegex(RuntimeError, "writer"):
+                    bridge1._ensure_shim()
+            self.assertEqual(len(spawned_1), 1)
+            p1 = spawned_1[0]
+            self.assertIsNotNone(p1.poll())
+            self.assertTrue(p1.stdin is None or p1.stdin.closed)
+            self.assertTrue(p1.stdout is None or p1.stdout.closed)
+            self.assertIsNone(bridge1._shim)
+            self.assertIsNone(bridge1._shim_writer)
+            self.assertIsNone(bridge1._spawned_shim)
+            self.assertEqual(bridge1._live_writers, {})
+            self.assertFalse(bridge1._spawning_shim)
+        finally:
+            bridge1.close()
+
+        # Case 2: reader_th.start() fails after writer started -> writer stopped, subprocess reaped, published refs rolled back
+        spawned_2: list[subprocess.Popen[str]] = []
+
+        def _track_popen_2(*args: object, **kwargs: object) -> subprocess.Popen[str]:
+            p = orig_popen(*args, **kwargs)  # type: ignore[arg-type]
+            spawned_2.append(p)
+            return p
+
+        def _fail_reader_start(self_th: threading.Thread) -> None:
+            if getattr(self_th, "_target", None) is not None and getattr(self_th._target, "__name__", "") == "_shim_reader":
+                raise RuntimeError("can't start new thread (reader)")
+            orig_thread_start(self_th)
+
+        bridge2 = _TestShimBridge(lambda: list(sleep_cmd), graceful=False)
+        try:
+            with (
+                mock.patch.object(pc_mod.subprocess, "Popen", side_effect=_track_popen_2),
+                mock.patch.object(threading.Thread, "start", _fail_reader_start),
+            ):
+                with self.assertRaisesRegex(RuntimeError, "reader"):
+                    bridge2._ensure_shim()
+            self.assertEqual(len(spawned_2), 1)
+            p2 = spawned_2[0]
+            self.assertIsNotNone(p2.poll())
+            self.assertTrue(p2.stdin is None or p2.stdin.closed)
+            self.assertTrue(p2.stdout is None or p2.stdout.closed)
+            self.assertIsNone(bridge2._shim)
+            self.assertIsNone(bridge2._shim_writer)
+            self.assertIsNone(bridge2._spawned_shim)
+            self.assertEqual(bridge2._live_writers, {})
+            self.assertFalse(bridge2._spawning_shim)
+        finally:
+            bridge2.close()
 
 
 if __name__ == "__main__":

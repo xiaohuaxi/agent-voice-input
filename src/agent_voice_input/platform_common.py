@@ -53,6 +53,25 @@ class ForegroundWindow:
         return self.process
 
 
+def foreground_identity_matches(expected: ForegroundWindow, current: ForegroundWindow) -> bool:
+    """Compare lightweight foreground window identity fields without re-running DB/session queries."""
+    if current.origin_drifted:
+        return False
+    return (
+        expected.hwnd,
+        expected.process,
+        expected.bundle_id,
+        expected.title,
+        expected.page_url,
+    ) == (
+        current.hwnd,
+        current.process,
+        current.bundle_id,
+        current.title,
+        current.page_url,
+    )
+
+
 @dataclass(frozen=True)
 class PasteOutcome:
     pasted: bool; clipboard: bool; reason: str = "ok"; fg_process: str = ""; used_clipboard_paste: bool = False
@@ -925,14 +944,14 @@ class _ShimWriter:
         self._pipe_closed: bool = False
         self._poison_notified: bool = False
         self._abort_evt = threading.Event()
-        try:
-            setattr(proc, "_shim_writer_obj", self)
-        except Exception:
-            pass
         self._thread = threading.Thread(
             target=self._run, name="avi-shim-writer", daemon=True
         )
         self._thread.start()
+        try:
+            setattr(proc, "_shim_writer_obj", self)
+        except Exception:
+            pass
 
     @property
     def is_open(self) -> bool:
@@ -1371,6 +1390,16 @@ class JsonlShimMixin:
     def _build_shim_cmd(self) -> list[str] | None:
         raise NotImplementedError
 
+    def _call_build_shim_cmd(
+        self, *, stop_evt: threading.Event | None = None
+    ) -> list[str] | None:
+        if stop_evt is not None:
+            try:
+                return self._build_shim_cmd(stop_evt=stop_evt)  # type: ignore[call-arg]
+            except TypeError:
+                pass
+        return self._build_shim_cmd()
+
     def _schedule_respawn_if_needed(self) -> None:
         start_bg = False
         with self._shim_lock:
@@ -1569,7 +1598,7 @@ class JsonlShimMixin:
             with self._shim_build_lock:
                 if not self._closed and not self._shim_disabled and not _stop_requested():
                     try:
-                        cmd = self._build_shim_cmd()
+                        cmd = self._call_build_shim_cmd(stop_evt=stop_evt)
                     except ConfigError as exc:
                         build_config_err = str(exc)
 
@@ -1608,6 +1637,7 @@ class JsonlShimMixin:
 
             reap_unclaimed: subprocess.Popen[str] | None = None
             closed_after_popen = False
+            start_exc: BaseException | None = None
             with self._shim_lock:
                 if self._closed or self._shim_disabled or _stop_requested() or self._shim is not None:
                     self._spawning_shim = False
@@ -1616,22 +1646,39 @@ class JsonlShimMixin:
                     reap_unclaimed = spawned_proc
                     closed_after_popen = self._closed and not self._shim_graceful
                 else:
-                    proc = spawned_proc
-                    writer = _ShimWriter(proc, on_poison=self._on_writer_poison)
-                    self._live_writers[id(proc)] = writer
-                    self._spawned_shim = proc
-                    self._shim_writer = writer
-                    self._shim = proc
-                    self._shim_instance_id += 1
-                    setattr(proc, "_shim_instance_id", self._shim_instance_id)
-                    reader_th = threading.Thread(
-                        target=self._shim_reader, args=(proc, proc_ready), daemon=True
-                    )
-                    setattr(proc, "_shim_reader_th", reader_th)
-                    reader_th.start()
-                    spawn_started = True
+                    try:
+                        proc = spawned_proc
+                        writer = _ShimWriter(proc, on_poison=self._on_writer_poison)
+                        self._live_writers[id(proc)] = writer
+                        self._spawned_shim = proc
+                        self._shim_writer = writer
+                        self._shim = proc
+                        self._shim_instance_id += 1
+                        setattr(proc, "_shim_instance_id", self._shim_instance_id)
+                        reader_th = threading.Thread(
+                            target=self._shim_reader, args=(proc, proc_ready), daemon=True
+                        )
+                        setattr(proc, "_shim_reader_th", reader_th)
+                        reader_th.start()
+                        spawn_started = True
+                    except Exception as exc:
+                        if self._shim is spawned_proc:
+                            self._shim = None
+                        if self._shim_writer is not None and self._shim_writer.proc is spawned_proc:
+                            self._shim_writer = None
+                        if self._spawned_shim is spawned_proc:
+                            self._spawned_shim = None
+                        self._spawned_ready = False
+                        self._shim_caps = frozenset()
+                        self._spawning_shim = False
+                        self._shim_cond.notify_all()
+                        claimed_spawn = False
+                        reap_unclaimed = spawned_proc
+                        start_exc = exc
             if reap_unclaimed is not None:
                 self._reap_owned_shim(reap_unclaimed)
+                if start_exc is not None:
+                    raise start_exc
                 if closed_after_popen:
                     raise RuntimeError(f"{type(self).__name__} is closed")
                 return False
