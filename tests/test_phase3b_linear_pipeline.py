@@ -910,7 +910,8 @@ class TestPhase3BLinearPipeline(unittest.TestCase):
         u2_in_refine = threading.Event()
         u1_release = threading.Event()
         u2_release = threading.Event()
-        u2_checked_gate_false = threading.Event()
+        u2_exited_refine = threading.Event()
+        u2_checked_gate_while_t2_active = threading.Event()
 
         class _SeqAsr(BaseAsrProvider):
             provider_name = "dashscope"
@@ -934,6 +935,7 @@ class TestPhase3BLinearPipeline(unittest.TestCase):
                     return RefinerResult(text="不应落字1", provider="openai", model="gpt-test", latency_ms=5)
                 u2_in_refine.set()
                 u2_release.wait(timeout=3.0)
+                u2_exited_refine.set()
                 return RefinerResult(text="不应抢跑2", provider="openai", model="gpt-test", latency_ms=2)
 
         with tempfile.TemporaryDirectory(prefix="avi-p3-p1-race-") as td:
@@ -968,11 +970,9 @@ class TestPhase3BLinearPipeline(unittest.TestCase):
                 orig_can_commit = daemon._can_commit_locked
 
                 def _spy_can_commit(task: daemon_mod._QueuedUtterance) -> bool:
-                    allowed = orig_can_commit(task)
                     if task is t2 and t1.cancel_token.is_cancelled() and not t2.cancel_token.is_cancelled():
-                        if not allowed:
-                            u2_checked_gate_false.set()
-                    return allowed
+                        u2_checked_gate_while_t2_active.set()
+                    return orig_can_commit(task)
 
                 daemon._can_commit_locked = _spy_can_commit  # type: ignore[method-assign]
 
@@ -983,13 +983,12 @@ class TestPhase3BLinearPipeline(unittest.TestCase):
                 ) -> tuple[bool, bool, list[threading.Event], list[object]]:
                     res = orig_mark(tok, reason)
                     if tok is t1.cancel_token:
-                        # Pause cancel_many right after marking K and before marking K+1,
-                        # and let K+1 finish Stage 2 and probe _can_commit_locked().
+                        # Pause inside handle_cancel's single _commit_cv critical section right after
+                        # marking K and before marking K+1: K+1 exits Stage 2 and must block on _commit_cv
+                        # until K+1 itself is also marked cancelled.
                         u2_release.set()
-                        self.assertTrue(
-                            u2_checked_gate_false.wait(timeout=2.0),
-                            "K+1 must be blocked by K.commit_done during cancel_many gap",
-                        )
+                        self.assertTrue(u2_exited_refine.wait(timeout=2.0))
+                        self.assertFalse(u2_checked_gate_while_t2_active.is_set())
                     return res
 
                 with mock.patch.object(CancelToken, "_mark_cancelled_locked", _racy_mark):
@@ -999,6 +998,7 @@ class TestPhase3BLinearPipeline(unittest.TestCase):
                 self.assertEqual(c_res["cancelled_ids"], [int(u1["seq_id"]), int(u2["seq_id"])])
                 self.assertEqual(c_res["committed_ids"], [])
                 self.assertEqual(plat.delivered, [], "K+1 must never slip past commit gate during cancel-all")
+                self.assertFalse(u2_checked_gate_while_t2_active.is_set())
             finally:
                 u1_release.set()
                 u2_release.set()
@@ -1162,26 +1162,22 @@ class TestPhase3BLinearPipeline(unittest.TestCase):
 
                 daemon._stash_task_wav_once = _delayed_stash2  # type: ignore[method-assign]
 
-                with daemon._commit_cv:
-                    u1_tok = next(t.cancel_token for t in daemon._pipeline_tasks if t.seq_id == int(u1["seq_id"]))
+                orig_fire = CancelToken.fire_cancel_callbacks
 
-                orig_cancel_many = CancelToken.cancel_many
-
-                def _pause_after_cancel_many(
-                    tokens: list[CancelToken], reason: str = "cancelled"
-                ) -> tuple[list[CancelToken], list[CancelToken]]:
-                    res = orig_cancel_many(tokens, reason)
-                    if reason == "cancelled" and u1_tok in tokens:
+                def _pause_after_fire(events: list[threading.Event], hooks: list[object]) -> None:
+                    orig_fire(events, hooks)
+                    if events:
                         # Let worker wake up, win outcome_claimed=True, and pause inside _stash_task_wav_once
-                        # BEFORE handle_cancel enters its _commit_cv classification block.
+                        # BEFORE handle_cancel reaches its immediate_finalize loop.
                         self.assertTrue(stash_entered2.wait(timeout=2.0))
-                    return res
 
                 cancel_box2: list[dict[str, object]] = []
                 cancel_ret2 = threading.Event()
 
                 def _run_cancel2() -> None:
-                    with mock.patch.object(CancelToken, "cancel_many", staticmethod(_pause_after_cancel_many)):
+                    with mock.patch.object(
+                        CancelToken, "fire_cancel_callbacks", staticmethod(_pause_after_fire)
+                    ):
                         cancel_box2.append(daemon.handle_cancel(seq_id=int(u1["seq_id"])))
                     cancel_ret2.set()
 
@@ -1394,6 +1390,425 @@ class TestPhase3BLinearPipeline(unittest.TestCase):
         # Malformed IPv6 URL in make_rate_pacer_key falls back safely instead of raising ValueError
         key = make_rate_pacer_key("openai-compatible", "  http://[::1  ", "secret-val")
         self.assertTrue(key.startswith("openai-compatible|http://[::1|"), key)
+
+    def test_r2_p0_signal_stop_evt_race_with_handle_cancel_never_drops_failed_wav(self) -> None:
+        voiced = _make_voiced_wav()
+        win = ForegroundWindow(hwnd=101, process="WeChat", title="Alice")
+
+        # Subcase A: handle_cancel wins mark_cancelled("cancelled"), then SIGTERM sets _stop_evt
+        # (without calling close()) and worker raises OperationCancelled("shutdown") ->
+        # worker MUST arbitrate cancel("shutdown"), see "cancelled" already won, and stash failed/ WAV.
+        asr_entered_a = threading.Event()
+        asr_release_a = threading.Event()
+
+        class _ShutdownThrowAsr(BaseAsrProvider):
+            provider_name = "dashscope"
+
+            def __init__(self) -> None:
+                pass
+
+            def transcribe(self, wav_bytes: bytes, context: AsrContext | None = None, **_kw: object) -> AsrResult:
+                del wav_bytes, context
+                asr_entered_a.set()
+                asr_release_a.wait(timeout=3.0)
+                raise OperationCancelled("shutdown")
+
+        with tempfile.TemporaryDirectory(prefix="avi-p3-r2-p0a-") as td:
+            tmp = Path(td)
+            rt = tmp / "rt"
+            plat = _DeterministicPlatform(voiced)
+            cfg = Config(
+                refiner=RefinerConfig(provider="none"),
+                hotkey=HotkeyConfig(debounce_ms=0, scope="all"),
+            )
+            daemon = VoiceInputDaemon(
+                cfg,
+                env={"HOME": str(tmp)},
+                runtime_dir=rt,
+                platform=plat,
+                asr_provider=_ShutdownThrowAsr(),
+                refiner=None,
+                tracker=_make_isolated_tracker(tmp),
+                paste_settle_sec=0.0,
+            )
+            try:
+                daemon.handle_trigger("toggle", win)
+                u1 = daemon.handle_trigger("toggle", win)
+                self.assertTrue(asr_entered_a.wait(timeout=2.0))
+
+                orig_fire = CancelToken.fire_cancel_callbacks
+
+                def _signal_after_mark(events: list[threading.Event], hooks: list[object]) -> None:
+                    # Simulate SIGTERM setting _stop_evt right after handle_cancel atomically marked token.
+                    daemon._stop_evt.set()
+                    asr_release_a.set()
+                    orig_fire(events, hooks)
+
+                with mock.patch.object(
+                    CancelToken, "fire_cancel_callbacks", staticmethod(_signal_after_mark)
+                ):
+                    c_res = daemon.handle_cancel(seq_id=int(u1["seq_id"]))
+
+                self.assertTrue(c_res["ok"], c_res)
+                self.assertEqual(c_res["cancelled_ids"], [int(u1["seq_id"])])
+                with daemon._commit_cv:
+                    self.assertTrue(
+                        daemon._commit_cv.wait_for(lambda: daemon._active_workers == 0, timeout=2.0)
+                    )
+                self.assertEqual(
+                    len(list_failed_audios(rt)),
+                    1,
+                    "confirmed user cancel racing SIGTERM must always stash failed/ WAV",
+                )
+            finally:
+                asr_release_a.set()
+                daemon.close()
+
+        # Subcase B: SIGTERM sets _stop_evt after handle_cancel passes initial check and Stage 2 worker
+        # wins cancel("shutdown") before mark_cancelled -> handle_cancel returns ignored="stopping"
+        # and pure shutdown does NOT pollute failed/.
+        refine_entered_b = threading.Event()
+        refine_release_b = threading.Event()
+
+        class _FastAsrB(BaseAsrProvider):
+            provider_name = "dashscope"
+
+            def __init__(self) -> None:
+                pass
+
+            def transcribe(self, wav_bytes: bytes, context: AsrContext | None = None, **_kw: object) -> AsrResult:
+                del wav_bytes, context
+                return AsrResult(text="关停抢先", provider="dashscope", model="qwen3-asr-flash", latency_ms=2)
+
+        class _ShutdownWinRefiner(BaseRefiner):
+            provider_name = "openai"
+
+            def refine(self, asr_input: object, **_kw: object) -> RefinerResult:
+                del asr_input
+                refine_entered_b.set()
+                refine_release_b.wait(timeout=3.0)
+                raise OperationCancelled("shutdown")
+
+        with tempfile.TemporaryDirectory(prefix="avi-p3-r2-p0b-") as td:
+            tmp = Path(td)
+            rt = tmp / "rt"
+            plat = _DeterministicPlatform(voiced)
+            cfg = Config(
+                refiner=RefinerConfig(provider="openai"),
+                hotkey=HotkeyConfig(debounce_ms=0, scope="all"),
+            )
+            daemon = VoiceInputDaemon(
+                cfg,
+                env={"HOME": str(tmp)},
+                runtime_dir=rt,
+                platform=plat,
+                asr_provider=_FastAsrB(),
+                refiner=_ShutdownWinRefiner(),
+                tracker=_make_isolated_tracker(tmp),
+                paste_settle_sec=0.0,
+            )
+            try:
+                daemon.handle_trigger("toggle", win)
+                u1 = daemon.handle_trigger("toggle", win)
+                self.assertTrue(refine_entered_b.wait(timeout=2.0))
+                with daemon._commit_cv:
+                    t1_b = next(t for t in daemon._pipeline_tasks if t.seq_id == int(u1["seq_id"]))
+
+                orig_mark_c = CancelToken.mark_cancelled
+                injected = [False]
+
+                def _inject_shutdown_win(
+                    tok: CancelToken, reason: str = "cancelled"
+                ) -> tuple[bool, list[threading.Event], list[object]]:
+                    if tok is t1_b.cancel_token and not injected[0]:
+                        injected[0] = True
+                        # Simulate SIGTERM firing after handle_cancel selected candidates
+                        # and Stage 2 worker atomically winning cancel("shutdown") before mark_cancelled().
+                        daemon._stop_evt.set()
+                        refine_release_b.set()
+                        deadline = time.monotonic() + 2.0
+                        while not t1_b.cancel_token.is_cancelled() and time.monotonic() < deadline:
+                            time.sleep(0.002)
+                        self.assertTrue(t1_b.cancel_token.is_cancelled())
+                        self.assertEqual(t1_b.cancel_token.reason, "shutdown")
+                    return orig_mark_c(tok, reason)
+
+                with mock.patch.object(CancelToken, "mark_cancelled", _inject_shutdown_win):
+                    c_res_b = daemon.handle_cancel(seq_id=int(u1["seq_id"]))
+                self.assertFalse(c_res_b["ok"], c_res_b)
+                self.assertEqual(c_res_b.get("ignored"), "stopping")
+                self.assertEqual(c_res_b.get("cancelled_ids"), [])
+                with daemon._commit_cv:
+                    self.assertTrue(
+                        daemon._commit_cv.wait_for(lambda: daemon._active_workers == 0, timeout=2.0)
+                    )
+                self.assertEqual(list_failed_audios(rt), [])
+            finally:
+                refine_release_b.set()
+                daemon.close()
+
+        # Subcase C: finalize_commit_slot_outcome returns None when _stop_evt hits during delivery,
+        # while user cancel already won the token -> worker still stashes failed/ WAV.
+        class _FastAsrC(BaseAsrProvider):
+            provider_name = "dashscope"
+
+            def __init__(self) -> None:
+                pass
+
+            def transcribe(self, wav_bytes: bytes, context: AsrContext | None = None, **_kw: object) -> AsrResult:
+                del wav_bytes, context
+                return AsrResult(text="落字前取消", provider="dashscope", model="qwen3-asr-flash", latency_ms=2)
+
+        with tempfile.TemporaryDirectory(prefix="avi-p3-r2-p0c-") as td:
+            tmp = Path(td)
+            rt = tmp / "rt"
+            plat = _DeterministicPlatform(voiced)
+            cfg = Config(
+                refiner=RefinerConfig(provider="none"),
+                hotkey=HotkeyConfig(debounce_ms=0, scope="all"),
+            )
+            daemon = VoiceInputDaemon(
+                cfg,
+                env={"HOME": str(tmp)},
+                runtime_dir=rt,
+                platform=plat,
+                asr_provider=_FastAsrC(),
+                refiner=None,
+                tracker=_make_isolated_tracker(tmp),
+                paste_settle_sec=0.0,
+            )
+            try:
+                def _cancel_and_stop_during_deliver(
+                    text: str, *, seq_id: int, before_commit=None, **_kw: object
+                ) -> PasteOutcome:
+                    del text, before_commit
+                    with daemon._commit_cv:
+                        tok = next(t.cancel_token for t in daemon._pipeline_tasks if t.seq_id == seq_id)
+                    tok.cancel("cancelled")
+                    daemon._stop_evt.set()
+                    raise OperationCancelled("shutdown")
+
+                plat.deliver_text = _cancel_and_stop_during_deliver  # type: ignore[method-assign]
+                daemon.handle_trigger("toggle", win)
+                daemon.handle_trigger("toggle", win)
+                with daemon._commit_cv:
+                    self.assertTrue(
+                        daemon._commit_cv.wait_for(
+                            lambda: daemon._raw_pending_count_locked() == 0 and daemon._active_workers == 0,
+                            timeout=2.0,
+                        )
+                    )
+                self.assertEqual(len(list_failed_audios(rt)), 1)
+            finally:
+                daemon.close()
+
+    def test_r2_p1_batch_cancel_head_self_unwind_cannot_unblock_successor_commit(self) -> None:
+        voiced = _make_voiced_wav()
+        win = ForegroundWindow(hwnd=101, process="WeChat", title="Alice")
+
+        u1_in_refine = threading.Event()
+        u1_proceed_to_checkpoint = threading.Event()
+        u1_entered_finalize = threading.Event()
+        u2_waiting_at_gate = threading.Event()
+
+        class _SeqAsr(BaseAsrProvider):
+            provider_name = "dashscope"
+
+            def __init__(self) -> None:
+                self.n = 0
+
+            def transcribe(self, wav_bytes: bytes, context: AsrContext | None = None, **_kw: object) -> AsrResult:
+                del wav_bytes, context
+                self.n += 1
+                return AsrResult(text=f"退栈竞争{self.n}", provider="dashscope", model="qwen3-asr-flash", latency_ms=2)
+
+        class _CheckpointHeadRefiner(BaseRefiner):
+            provider_name = "openai"
+
+            def refine(
+                self, asr_input: object, *, cancel_token: CancelToken | None = None, **_kw: object
+            ) -> RefinerResult:
+                raw = asr_input.text if isinstance(asr_input, AsrResult) else str(asr_input)
+                if raw == "退栈竞争1":
+                    u1_in_refine.set()
+                    u1_proceed_to_checkpoint.wait(timeout=3.0)
+                    if cancel_token is not None:
+                        cancel_token.checkpoint()
+                    return RefinerResult(text="不应落字1", provider="openai", model="gpt-test", latency_ms=5)
+                return RefinerResult(text="不应穿闸2", provider="openai", model="gpt-test", latency_ms=2)
+
+        with tempfile.TemporaryDirectory(prefix="avi-p3-r2-p1-") as td:
+            tmp = Path(td)
+            rt = tmp / "rt"
+            plat = _DeterministicPlatform(voiced)
+            cfg = Config(
+                refiner=RefinerConfig(provider="openai"),
+                hotkey=HotkeyConfig(debounce_ms=0, scope="all"),
+            )
+            daemon = VoiceInputDaemon(
+                cfg,
+                env={"HOME": str(tmp)},
+                runtime_dir=rt,
+                platform=plat,
+                asr_provider=_SeqAsr(),
+                refiner=_CheckpointHeadRefiner(),
+                tracker=_make_isolated_tracker(tmp),
+                paste_settle_sec=0.0,
+            )
+            try:
+                daemon.handle_trigger("toggle", win)
+                u1 = daemon.handle_trigger("toggle", win)
+                self.assertTrue(u1_in_refine.wait(timeout=2.0))
+
+                orig_can_commit = daemon._can_commit_locked
+
+                def _watch_gate(task: daemon_mod._QueuedUtterance) -> bool:
+                    ok = orig_can_commit(task)
+                    if task.seq_id != int(u1["seq_id"]) and not ok:
+                        u2_waiting_at_gate.set()
+                    return ok
+
+                daemon._can_commit_locked = _watch_gate  # type: ignore[method-assign]
+
+                daemon.handle_trigger("toggle", win)
+                u2 = daemon.handle_trigger("toggle", win)
+                self.assertTrue(
+                    u2_waiting_at_gate.wait(timeout=2.0),
+                    "K+1 must finish Stage 2 and wait at commit gate behind K",
+                )
+
+                with daemon._commit_cv:
+                    t1 = next(t for t in daemon._pipeline_tasks if t.seq_id == int(u1["seq_id"]))
+
+                orig_finalize = daemon._finalize_cancelled_utterance
+
+                def _watch_finalize(task: daemon_mod._QueuedUtterance, **kw: object) -> bool:
+                    if task is t1:
+                        u1_entered_finalize.set()
+                    return orig_finalize(task, **kw)
+
+                daemon._finalize_cancelled_utterance = _watch_finalize  # type: ignore[method-assign]
+
+                orig_mark = CancelToken._mark_cancelled_locked
+
+                def _pause_after_t1_mark(
+                    tok: CancelToken, reason: str
+                ) -> tuple[bool, bool, list[threading.Event], list[object]]:
+                    res = orig_mark(tok, reason)
+                    if tok is t1.cancel_token:
+                        # Right after K is marked cancelled (and BEFORE K+1 is marked), let K hit
+                        # checkpoint() and race straight into _finalize_cancelled_utterance(K).
+                        # Because handle_cancel holds _commit_cv across the entire batch mark,
+                        # K cannot detach itself or notify_all() to wake K+1 before K+1 is marked!
+                        u1_proceed_to_checkpoint.set()
+                        self.assertTrue(
+                            u1_entered_finalize.wait(timeout=2.0),
+                            "K worker must unwind to _finalize_cancelled_utterance before K+1 mark",
+                        )
+                        self.assertEqual(plat.delivered, [])
+                    return res
+
+                with mock.patch.object(CancelToken, "_mark_cancelled_locked", _pause_after_t1_mark):
+                    c_res = daemon.handle_cancel()
+
+                self.assertTrue(c_res["ok"], c_res)
+                self.assertEqual(c_res["cancelled_ids"], [int(u1["seq_id"]), int(u2["seq_id"])])
+                self.assertEqual(c_res["committed_ids"], [])
+                self.assertEqual(plat.delivered, [], "K+1 must never slip past commit gate when K self-unwinds")
+                self.assertEqual(len(list_failed_audios(rt)), 2)
+            finally:
+                u1_proceed_to_checkpoint.set()
+                daemon.close()
+
+    def test_r2_p2_silent_ipc_task_completion_does_not_suppress_visible_cancel_toast(self) -> None:
+        voiced = _make_voiced_wav()
+        win = ForegroundWindow(hwnd=101, process="WeChat", title="Alice")
+
+        u1_wedged = threading.Event()
+        u1_unblock = threading.Event()
+        u2_refine_done = threading.Event()
+        u2_delivered = threading.Event()
+
+        class _SeqAsr(BaseAsrProvider):
+            provider_name = "dashscope"
+
+            def __init__(self) -> None:
+                self.n = 0
+
+            def transcribe(self, wav_bytes: bytes, context: AsrContext | None = None, **_kw: object) -> AsrResult:
+                del wav_bytes, context
+                self.n += 1
+                return AsrResult(text=f"静默竞争{self.n}", provider="dashscope", model="qwen3-asr-flash", latency_ms=2)
+
+        class _HeadStallRefiner(BaseRefiner):
+            provider_name = "openai"
+
+            def refine(self, asr_input: object, **_kw: object) -> RefinerResult:
+                raw = asr_input.text if isinstance(asr_input, AsrResult) else str(asr_input)
+                if raw == "静默竞争1":
+                    u1_wedged.set()
+                    u1_unblock.wait(timeout=3.0)
+                    return RefinerResult(text="可见旧句1", provider="openai", model="gpt-test", latency_ms=50)
+                u2_refine_done.set()
+                return RefinerResult(text="静默后句2", provider="openai", model="gpt-test", latency_ms=2)
+
+        with tempfile.TemporaryDirectory(prefix="avi-p3-r2-p2-") as td:
+            tmp = Path(td)
+            rt = tmp / "rt"
+            plat = _DeterministicPlatform(voiced)
+            cfg = Config(
+                refiner=RefinerConfig(provider="openai"),
+                hotkey=HotkeyConfig(debounce_ms=0, scope="all"),
+            )
+            daemon = VoiceInputDaemon(
+                cfg,
+                env={"HOME": str(tmp)},
+                runtime_dir=rt,
+                platform=plat,
+                asr_provider=_SeqAsr(),
+                refiner=_HeadStallRefiner(),
+                tracker=_make_isolated_tracker(tmp),
+                paste_settle_sec=0.0,
+            )
+            try:
+                # 1. Visible utterance #1 stalls in Stage 2.
+                daemon.handle_trigger("toggle", win)
+                u1 = daemon.handle_trigger("toggle", win)
+                self.assertTrue(u1_wedged.wait(timeout=2.0))
+
+                # 2. Silent IPC utterance #2 (silent_hud=True) finishes Stage 2 and waits at commit gate.
+                daemon.handle_trigger("toggle", win, silent_hud=True)
+                u2 = daemon.handle_trigger("toggle", win, silent_hud=True)
+                self.assertTrue(u2_refine_done.wait(timeout=2.0))
+
+                orig_record = daemon._record_result_locked
+
+                def _watch_record(summary: dict[str, object], **kw: object) -> dict[str, object]:
+                    snap = orig_record(summary, **kw)
+                    if int(summary.get("seq_id") or 0) == int(u2["seq_id"]):
+                        u2_delivered.set()
+                    return snap
+
+                daemon._record_result_locked = _watch_record  # type: ignore[method-assign]
+
+                orig_stash = daemon._stash_task_wav_once
+
+                def _wait_silent_u2_before_sync(task: daemon_mod._QueuedUtterance, **kw: object) -> str:
+                    if task.seq_id == int(u1["seq_id"]):
+                        self.assertTrue(u2_delivered.wait(timeout=2.0))
+                    return orig_stash(task, **kw)
+
+                daemon._stash_task_wav_once = _wait_silent_u2_before_sync  # type: ignore[method-assign]
+
+                c_res = daemon.handle_cancel(seq_id=int(u1["seq_id"]))
+                self.assertTrue(c_res["ok"], c_res)
+                self.assertEqual(daemon.last_result.get("seq_id"), int(u2["seq_id"]))
+                self.assertEqual(daemon._last_visible_result_seq, 0)
+                hud_states = [st for st, _, _ in plat.hud_calls]
+                self.assertIn("cancelled", hud_states, hud_states)
+            finally:
+                u1_unblock.set()
+                daemon.close()
 
 
 if __name__ == "__main__":

@@ -1507,33 +1507,26 @@ class TestV100AuditFixes(unittest.TestCase):
                 with daemon._commit_cv:
                     daemon._pipeline_tasks.append(task)
 
-                cancel_selected = threading.Event()
-                shutdown_cleared_queue = threading.Event()
                 cancel_won_token = threading.Event()
+                shutdown_done = threading.Event()
+                paused_cancel = [False]
 
-                orig_cancel_many = daemon_mod.CancelToken.cancel_many
+                orig_fire = daemon_mod.CancelToken.fire_cancel_callbacks
                 save_calls: list[bytes] = []
                 real_save = daemon_mod.save_failed_audio
 
-                def _coordinated_cancel_many(tokens: Any, reason: str = "cancelled") -> Any:
-                    if reason == "cancelled":
-                        # Step 1: handle_cancel selected active candidate and exited _queue_cv; wait for shutdown to clear queue
-                        cancel_selected.set()
-                        self.assertTrue(shutdown_cleared_queue.wait(timeout=3.0))
-                        res = orig_cancel_many(tokens, reason)
-                        # Step 3: handle_cancel wins the token before shutdown runs cancel_many("shutdown")
+                def _coordinated_fire(events: Any, hooks: Any) -> None:
+                    # Pause handle_cancel right after it atomically marked the token under _commit_cv
+                    # and released the lock; let _initiate_shutdown() clear _pipeline_tasks and stash first.
+                    if not paused_cancel[0]:
+                        paused_cancel[0] = True
                         cancel_won_token.set()
-                        return res
-                    if reason == "shutdown":
-                        # Step 2: shutdown saw active token and cleared queues; let handle_cancel win token first
-                        shutdown_cleared_queue.set()
-                        self.assertTrue(cancel_won_token.wait(timeout=3.0))
-                        return orig_cancel_many(tokens, reason)
-                    return orig_cancel_many(tokens, reason)
+                        self.assertTrue(shutdown_done.wait(timeout=3.0))
+                    orig_fire(events, hooks)
 
                 cancel_res_box: list[dict[str, Any]] = []
                 with mock.patch.object(
-                    daemon_mod.CancelToken, "cancel_many", side_effect=_coordinated_cancel_many
+                    daemon_mod.CancelToken, "fire_cancel_callbacks", staticmethod(_coordinated_fire)
                 ), mock.patch.object(
                     daemon_mod,
                     "save_failed_audio",
@@ -1544,8 +1537,9 @@ class TestV100AuditFixes(unittest.TestCase):
                         daemon=True,
                     )
                     th_cancel.start()
-                    self.assertTrue(cancel_selected.wait(timeout=3.0))
+                    self.assertTrue(cancel_won_token.wait(timeout=3.0))
                     daemon._initiate_shutdown()
+                    shutdown_done.set()
                     th_cancel.join(timeout=3.0)
 
                 self.assertEqual(len(cancel_res_box), 1)
