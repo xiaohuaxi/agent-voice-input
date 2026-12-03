@@ -628,8 +628,13 @@ class HeadlessTmuxPlatform:
     def set_recorder_recovered_callback(self, cb: Callable[..., Any] | None) -> None:
         del cb
 
-    def start_event_listener(self, on_hotkey_event: Callable[[dict[str, Any]], None]) -> None:
-        del on_hotkey_event
+    def start_event_listener(
+        self,
+        on_hotkey_event: Callable[[dict[str, Any]], None],
+        *,
+        stop_evt: threading.Event | None = None,
+    ) -> None:
+        del on_hotkey_event, stop_evt
 
     def is_allowed_terminal(self, window: ForegroundWindow) -> bool:
         del window
@@ -639,12 +644,28 @@ class HeadlessTmuxPlatform:
         with self._lock:
             self._fg_win = win
 
-    def get_foreground_window(self) -> ForegroundWindow:
+    def get_foreground_window(
+        self,
+        *,
+        hint: ForegroundWindow | None = None,
+        deadline: float | None = None,
+        cancel_token: Any = None,
+    ) -> ForegroundWindow:
+        del hint, deadline, cancel_token
         with self._lock:
             return self._fg_win
 
-    def start_recording(self, runtime_dir: Path, *, loopback: bool = False, seq_id: int | None = None) -> None:
+    def start_recording(
+        self,
+        runtime_dir: Path,
+        *,
+        loopback: bool = False,
+        seq_id: int | None = None,
+        cancel_token: Any = None,
+    ) -> None:
         del runtime_dir, loopback, seq_id
+        if cancel_token is not None and callable(getattr(cancel_token, "checkpoint", None)):
+            cancel_token.checkpoint()
         with self._lock:
             if not self._wav_queue:
                 raise RuntimeError("headless wav queue empty")
@@ -657,7 +678,8 @@ class HeadlessTmuxPlatform:
             wav, self._cur_wav = self._cur_wav, b""
         return wav, "e2e_mic"
 
-    def cancel_recording(self) -> None:
+    def cancel_recording(self, *, deadline: float | None = None) -> None:
+        del deadline
         with self._lock:
             self._cur_wav = b""
 
@@ -718,8 +740,8 @@ class HeadlessTmuxPlatform:
             self.delivered_by_seq[seq_id] = text
         return PasteOutcome(True, True, "ok", "tmux", used_clipboard_paste=False)
 
-    def close(self) -> None:
-        pass
+    def close(self, *, deadline: float | None = None) -> None:
+        del deadline
 
 
 class _ObservingAsrProxy(BaseAsrProvider):

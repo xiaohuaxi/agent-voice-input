@@ -285,21 +285,42 @@ class _HeadlessMatrixPlatform:
     def set_recorder_recovered_callback(self, cb: Callable[..., Any] | None) -> None:
         del cb
 
-    def start_event_listener(self, on_hotkey_event: Callable[[dict[str, Any]], None]) -> None:
-        del on_hotkey_event
+    def start_event_listener(
+        self,
+        on_hotkey_event: Callable[[dict[str, Any]], None],
+        *,
+        stop_evt: Any = None,
+    ) -> None:
+        del on_hotkey_event, stop_evt
 
-    def get_foreground_window(self) -> ForegroundWindow:
+    def get_foreground_window(
+        self,
+        *,
+        hint: ForegroundWindow | None = None,
+        deadline: float | None = None,
+        cancel_token: Any = None,
+    ) -> ForegroundWindow:
+        del hint, deadline, cancel_token
         return ForegroundWindow()
 
-    def start_recording(self, runtime_dir: Path, *, loopback: bool = False, seq_id: int | None = None) -> None:
+    def start_recording(
+        self,
+        runtime_dir: Path,
+        *,
+        loopback: bool = False,
+        seq_id: int | None = None,
+        cancel_token: Any = None,
+    ) -> None:
         del runtime_dir, loopback, seq_id
+        if cancel_token is not None and callable(getattr(cancel_token, "checkpoint", None)):
+            cancel_token.checkpoint()
 
     def stop_recording(self, *, drain: bool = True) -> tuple[bytes, str]:
         del drain
         return b"", "headless"
 
-    def cancel_recording(self) -> None:
-        pass
+    def cancel_recording(self, *, deadline: float | None = None) -> None:
+        del deadline
 
     def switch_to_fallback_audio(self) -> bool:
         return False
@@ -314,8 +335,8 @@ class _HeadlessMatrixPlatform:
         del text, seq_id, target_hwnd, kwargs
         return PasteOutcome(False, False, "headless_noop", "headless")
 
-    def close(self) -> None:
-        pass
+    def close(self, *, deadline: float | None = None) -> None:
+        del deadline
 
 
 def _wait_control_socket(rt_dir: Path, timeout_sec: float = 5.0) -> dict[str, Any]:
