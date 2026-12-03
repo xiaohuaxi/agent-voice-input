@@ -2349,7 +2349,7 @@ class TestBatch1BConcurrencyFixes(unittest.TestCase):
 
     def test_r2_p0_2_macos_close_never_allows_ffmpeg_popen_after_close_returns(self) -> None:
         """P0-2: Lock-free spawn + close() convergence ensures zero live orphan FFmpeg when close() returns."""
-        from agent_voice_input.platform_common import FfmpegWavRecorder
+        from agent_voice_input.ffmpeg_recorder import FfmpegWavRecorder
         from agent_voice_input.platform_macos import MacOSPlatform
 
         pcm_src = (
@@ -2421,7 +2421,7 @@ class TestBatch1BConcurrencyFixes(unittest.TestCase):
                 plat.close()
                 close_done.set()
 
-            with mock.patch("agent_voice_input.platform_common.subprocess.Popen", side_effect=_counting_popen):
+            with mock.patch("agent_voice_input.ffmpeg_recorder.subprocess.Popen", side_effect=_counting_popen):
                 th = threading.Thread(target=_run_start, daemon=True)
                 th.start()
                 th_close = threading.Thread(target=_run_close, daemon=True)
@@ -3226,8 +3226,8 @@ class TestBatch1BConcurrencyFixes(unittest.TestCase):
 
     def test_r3_p1_2_macos_handoff_rejects_spawn_when_selected_uid_disconnects(self) -> None:
         """R2 P1-2: MacOSPlatform phase-2 verification rejects commit & kills FFmpeg if selected mic UID disconnects during spawn."""
+        from agent_voice_input.ffmpeg_recorder import FfmpegWavRecorder
         from agent_voice_input.platform_common import (
-            FfmpegWavRecorder,
             MicrophoneUnavailableError,
             NoMicrophoneError,
         )
@@ -3330,7 +3330,7 @@ class TestBatch1BConcurrencyFixes(unittest.TestCase):
                         return p
 
                     try:
-                        with mock.patch("agent_voice_input.platform_common.subprocess.Popen", side_effect=_tracking_popen):
+                        with mock.patch("agent_voice_input.ffmpeg_recorder.subprocess.Popen", side_effect=_tracking_popen):
                             th = threading.Thread(target=_run_start, daemon=True)
                             th.start()
                             self.assertTrue(build_entered.wait(timeout=2.0))
@@ -3456,7 +3456,8 @@ class TestBatch1BConcurrencyFixes(unittest.TestCase):
 
     def test_r4_2_macos_stale_probe_cannot_clobber_newer_disconnect_event_cache(self) -> None:
         """R3-2: Stale macOS audio probe returning after a newer disconnect event must not clobber cache or spawn."""
-        from agent_voice_input.platform_common import FfmpegWavRecorder, MicrophoneUnavailableError
+        from agent_voice_input.ffmpeg_recorder import FfmpegWavRecorder
+        from agent_voice_input.platform_common import MicrophoneUnavailableError
         from agent_voice_input.platform_macos import MacOSPlatform
 
         with tempfile.TemporaryDirectory() as td:
@@ -3505,7 +3506,7 @@ class TestBatch1BConcurrencyFixes(unittest.TestCase):
                 raise AssertionError(f"Popen must not be called when newer cache removed bt-mic: {args} {kwargs}")
 
             try:
-                with mock.patch("agent_voice_input.platform_common.subprocess.Popen", side_effect=_counting_popen):
+                with mock.patch("agent_voice_input.ffmpeg_recorder.subprocess.Popen", side_effect=_counting_popen):
                     th = threading.Thread(target=_run_start, daemon=True)
                     th.start()
                     self.assertTrue(probe_entered.wait(timeout=2.0))
@@ -4327,7 +4328,7 @@ class TestBatch1BConcurrencyFixes(unittest.TestCase):
 
     def test_stage3a_r2_p0_macos_close_aborts_pre_popen_and_15s_first_frame_wait(self) -> None:
         """Stage 3A P0: close() aborts both pre-Popen spawn and 15s first-frame wait with zero live orphans on return."""
-        from agent_voice_input.platform_common import FfmpegWavRecorder
+        from agent_voice_input.ffmpeg_recorder import FfmpegWavRecorder
         from agent_voice_input.platform_macos import MacOSPlatform
 
         with tempfile.TemporaryDirectory() as td:
@@ -4383,7 +4384,7 @@ class TestBatch1BConcurrencyFixes(unittest.TestCase):
 
             with (
                 mock.patch.object(FfmpegWavRecorder, "_build_cmd", _paused_build),
-                mock.patch("agent_voice_input.platform_common.subprocess.Popen", side_effect=_forbid_popen),
+                mock.patch("agent_voice_input.ffmpeg_recorder.subprocess.Popen", side_effect=_forbid_popen),
             ):
                 th_pre = threading.Thread(target=_start_pre, daemon=True)
                 th_close_pre = threading.Thread(target=_close_pre, daemon=True)
@@ -4445,7 +4446,7 @@ class TestBatch1BConcurrencyFixes(unittest.TestCase):
                 except BaseException as exc:
                     errs_15s.append(exc)
 
-            with mock.patch("agent_voice_input.platform_common.subprocess.Popen", side_effect=_capture_popen):
+            with mock.patch("agent_voice_input.ffmpeg_recorder.subprocess.Popen", side_effect=_capture_popen):
                 th_15s = threading.Thread(target=_start_15s, daemon=True)
                 th_15s.start()
                 try:
@@ -4468,7 +4469,7 @@ class TestBatch1BConcurrencyFixes(unittest.TestCase):
 
     def test_stage3a_r2_p1_1_macos_concurrent_stop_and_new_start_zero_crosstalk(self) -> None:
         """Stage 3A P1 #1: Exclusive FfmpegWavRecorder per session eliminates concurrent stop/start crosstalk."""
-        from agent_voice_input.platform_common import FfmpegWavRecorder
+        from agent_voice_input.ffmpeg_recorder import FfmpegWavRecorder
         from agent_voice_input.platform_macos import MacOSPlatform
 
         seg1_src = (
@@ -4559,7 +4560,7 @@ class TestBatch1BConcurrencyFixes(unittest.TestCase):
 
     def test_stage3a_r2_p1_2_macos_normal_stop_during_mic_recovery_preserves_tail_audio(self) -> None:
         """Stage 3A P1 #2: Normal stop_recording() during microphone recovery preserves both pre-drop and recovered tail PCM."""
-        from agent_voice_input.platform_common import FfmpegWavRecorder
+        from agent_voice_input.ffmpeg_recorder import FfmpegWavRecorder
         from agent_voice_input.platform_macos import MacOSPlatform
 
         seg1_src = (
@@ -4657,7 +4658,7 @@ class TestBatch1BConcurrencyFixes(unittest.TestCase):
 
     def test_stage3a_r2_p1_3_ffmpeg_start_reaps_child_when_thread_start_fails(self) -> None:
         """Stage 3A P1 #3: Any failure after Popen (e.g. watchdog Thread.start() error) immediately reaps the child."""
-        from agent_voice_input.platform_common import FfmpegWavRecorder
+        from agent_voice_input.ffmpeg_recorder import FfmpegWavRecorder
         from agent_voice_input.platform_macos import MacOSPlatform
 
         pcm_src = (
@@ -4704,7 +4705,7 @@ class TestBatch1BConcurrencyFixes(unittest.TestCase):
             )
             try:
                 with (
-                    mock.patch("agent_voice_input.platform_common.subprocess.Popen", side_effect=_track_popen),
+                    mock.patch("agent_voice_input.ffmpeg_recorder.subprocess.Popen", side_effect=_track_popen),
                     mock.patch.object(threading.Thread, "start", _fail_watchdog_start),
                 ):
                     with self.assertRaises(RuntimeError):
@@ -4733,7 +4734,7 @@ class TestBatch1BConcurrencyFixes(unittest.TestCase):
 
             rec_b = FfmpegWavRecorder(cmd_factory=lambda _f, _s: [sys.executable, "-c", pcm_src])
             with (
-                mock.patch("agent_voice_input.platform_common.subprocess.Popen", side_effect=_track_popen_b),
+                mock.patch("agent_voice_input.ffmpeg_recorder.subprocess.Popen", side_effect=_track_popen_b),
                 mock.patch.object(threading.Thread, "start", _fail_reader_start),
             ):
                 with self.assertRaises(RuntimeError):
@@ -4829,7 +4830,7 @@ class TestBatch1BConcurrencyFixes(unittest.TestCase):
 
     def test_stage3a_r3_p0_macos_close_wakes_tail_drain_and_reaps_child(self) -> None:
         """Stage 3A R3 P0: close() immediately wakes in-flight tail_drain (<0.3s) with child dead on return, while normal stop keeps tail audio."""
-        from agent_voice_input.platform_common import FfmpegWavRecorder
+        from agent_voice_input.ffmpeg_recorder import FfmpegWavRecorder
         from agent_voice_input.platform_macos import MacOSPlatform
 
         tail_src = (
@@ -4933,7 +4934,7 @@ class TestBatch1BConcurrencyFixes(unittest.TestCase):
 
     def test_stage3a_r3_p1_2_macos_stop_before_commit_preserves_initial_pcm(self) -> None:
         """Stage 3A R3 P1 #2: Normal stop_recording() after first 8192B PCM arrives but before _cur_session commits preserves audio."""
-        from agent_voice_input.platform_common import FfmpegWavRecorder
+        from agent_voice_input.ffmpeg_recorder import FfmpegWavRecorder
         from agent_voice_input.platform_macos import MacOSPlatform
 
         pcm_payload = b"\x5a\xa5" * 4096
@@ -4998,7 +4999,7 @@ class TestBatch1BConcurrencyFixes(unittest.TestCase):
 
             try:
                 plat._check_selected_input_disconnected = _paused_check  # type: ignore[method-assign]
-                with mock.patch("agent_voice_input.platform_common.subprocess.Popen", side_effect=_track_popen):
+                with mock.patch("agent_voice_input.ffmpeg_recorder.subprocess.Popen", side_effect=_track_popen):
                     th_start = threading.Thread(target=_run_start, daemon=True)
                     th_start.start()
                     self.assertTrue(phase2_entered.wait(timeout=2.0), "start_recording did not reach pre-commit Phase 2")

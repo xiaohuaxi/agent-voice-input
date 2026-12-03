@@ -23,9 +23,9 @@ from .app_scope import (
 from .audio_proc import pack_pcm16_mono_wav, resolve_ffmpeg_bin
 from .cancel import CancelToken, OperationCancelled, deadline_after, sleep_cooperative, step_timeout
 from .config import Config, ConfigError, redact_secrets, validate_hotkey_for_platform
+from .ffmpeg_recorder import FfmpegWavRecorder, stream_key_test_proc
 from .hud import resolve_ui_language
 from .platform_common import (
-    FfmpegWavRecorder,
     ForegroundWindow,
     JsonlShimMixin,
     MicrophoneUnavailableError,
@@ -33,7 +33,6 @@ from .platform_common import (
     PasteHoldDeadlineTracker,
     PasteOutcome,
     _ShimWriteTimeout,
-    classify_ffmpeg_startup_error,
     effective_paste_hold_timeout_sec,
     foreground_identity_matches,
     idle_paste_hold_timeout_sec,
@@ -41,7 +40,6 @@ from .platform_common import (
     invoke_recorder_recovered_callback,
     invoke_same_window_verifier,
     make_once_commit_guard,
-    stream_key_test_proc,
 )
 from .session_ctx import parse_window_title_hint
 

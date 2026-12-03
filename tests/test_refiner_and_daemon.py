@@ -39,8 +39,8 @@ from agent_voice_input.daemon import (  # noqa: E402
     run_pipeline_once,
     send_control_command,
 )
+from agent_voice_input.ffmpeg_recorder import FfmpegWavRecorder  # noqa: E402
 from agent_voice_input.platform_wsl import (  # noqa: E402
-    FfmpegWavRecorder,
     ForegroundWindow,
     MicrophoneUnavailableError,
     NoMicrophoneError,
@@ -3171,8 +3171,9 @@ class DaemonStateMachineAndSocketTests(unittest.TestCase):
         import subprocess
         from agent_voice_input.config import AudioConfig
         from agent_voice_input.hud import format_hud_text
+        from agent_voice_input.ffmpeg_recorder import FfmpegWavRecorder
         from agent_voice_input.platform_macos import MacOSPlatform, probe_macos_host
-        from agent_voice_input.platform_wsl import FfmpegWavRecorder, NoMicrophoneError, WslPlatform
+        from agent_voice_input.platform_wsl import NoMicrophoneError, WslPlatform
 
         self.assertEqual(format_hud_text("no_mic", "zh"), "✕ 无可用麦克风")
         self.assertEqual(format_hud_text("no_mic", "en"), "✕ No microphone found")

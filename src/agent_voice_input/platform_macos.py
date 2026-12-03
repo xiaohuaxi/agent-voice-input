@@ -38,10 +38,10 @@ from .config import (
     redact_secrets,
     validate_hotkey_for_platform,
 )
+from .ffmpeg_recorder import FfmpegWavRecorder, stream_key_test_proc
 from .hud import resolve_ui_language
 from .platform_common import (
     PASTE_KEY_STATE_UNAVAIL_TIMEOUT_SEC,
-    FfmpegWavRecorder,
     ForegroundWindow,
     JsonlShimMixin,
     MicrophoneUnavailableError,
@@ -56,7 +56,6 @@ from .platform_common import (
     invoke_recorder_recovered_callback,
     invoke_same_window_verifier,
     make_once_commit_guard,
-    stream_key_test_proc,
 )
 from .session_ctx import (
     SessionTracker,

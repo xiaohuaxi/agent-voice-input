@@ -310,6 +310,7 @@ class TestModuleImportDagAndProbeIsolation(unittest.TestCase):
             "refiner_responses",
             "refiner",
             "platform_common",
+            "ffmpeg_recorder",
             "platform_wsl",
             "platform_macos",
             "platform_linux",
@@ -342,6 +343,7 @@ class TestModuleImportDagAndProbeIsolation(unittest.TestCase):
                 "daemon_pipeline",
                 "control_ipc",
                 "platform_common",
+                "ffmpeg_recorder",
                 "platform_wsl",
                 "platform_macos",
                 "platform_linux",
@@ -407,12 +409,41 @@ class TestModuleImportDagAndProbeIsolation(unittest.TestCase):
             "refiner_responses",
             "refiner",
             "platform_common",
+            "ffmpeg_recorder",
         ):
             self.assertNotIn(
                 "platform_wsl",
                 edges[mod_name],
                 f"{mod_name}.py must not import platform_wsl; use platform_common",
             )
+        self.assertNotIn(
+            "ffmpeg_recorder",
+            edges["platform_common"],
+            "platform_common.py must not import ffmpeg_recorder",
+        )
+        for mod_name in ("platform_common", "ffmpeg_recorder"):
+            for forbidden_plat_dep in (
+                "platform_macos",
+                "platform_linux",
+                "linux_hotkeys",
+                "refiner_core",
+                "refiner_agy",
+                "refiner_responses",
+                "refiner",
+                "daemon",
+                "daemon_pipeline",
+                "control_ipc",
+                "session_ctx",
+                "workspace_ctx",
+                "workspace_agy",
+                "workspace_codex",
+                "workspace_claude",
+            ):
+                self.assertNotIn(
+                    forbidden_plat_dep,
+                    edges[mod_name],
+                    f"{mod_name}.py must not import {forbidden_plat_dep}",
+                )
         for mod_name in ("platform_linux", "linux_hotkeys"):
             self.assertNotIn(
                 "platform_macos",
@@ -575,7 +606,7 @@ class TestModuleImportDagAndProbeIsolation(unittest.TestCase):
             "rc = main(['session-hook', '--cli', 'claude', '--quiet']); "
             "assert rc == 0; "
             "heavy = [m for m in ('asr_base', 'asr_doubao', 'asr_providers', 'refiner_core', 'refiner_agy', 'refiner_responses', 'refiner', 'daemon', 'control_ipc', 'daemon_pipeline', 'http_transport', "
-            "'platform_common', 'platform_wsl', 'platform_macos', 'platform_linux', 'linux_hotkeys', 'audio_proc', 'hud', 'prompts', "
+            "'platform_common', 'ffmpeg_recorder', 'platform_wsl', 'platform_macos', 'platform_linux', 'linux_hotkeys', 'audio_proc', 'hud', 'prompts', "
             "'workspace_ctx', 'workspace_agy', 'workspace_codex', 'workspace_claude', "
             "'cli_common', 'cli_ping', 'cli_hotwords', 'cli_doctor', 'cli_setup', 'cli_run') "
             "if f'agent_voice_input.{m}' in sys.modules]; "
@@ -704,7 +735,8 @@ class TestModuleImportDagAndProbeIsolation(unittest.TestCase):
                 "'agent_voice_input.cli_hotwords', 'agent_voice_input.cli_doctor', "
                 "'agent_voice_input.cli_setup', 'agent_voice_input.cli_run', "
                 "'agent_voice_input.config', 'agent_voice_input.daemon', "
-                "'agent_voice_input.control_ipc', 'agent_voice_input.platform_linux', "
+                "'agent_voice_input.control_ipc', 'agent_voice_input.platform_common', "
+                "'agent_voice_input.ffmpeg_recorder', 'agent_voice_input.platform_linux', "
                 "'agent_voice_input.linux_hotkeys', 'agent_voice_input.asr_base', "
                 "'agent_voice_input.asr_doubao', 'agent_voice_input.asr_providers', "
                 "'agent_voice_input.refiner_core', 'agent_voice_input.refiner_agy', "
@@ -1506,7 +1538,7 @@ class TestNestedTimeoutBudgetInvariants(unittest.TestCase):
     def test_audio_start_wasapi_and_origin_probe_nested_invariants(self) -> None:
         from agent_voice_input import _tmux as tmux_mod
         from agent_voice_input import daemon as daemon_mod
-        from agent_voice_input import platform_common as pcommon_mod
+        from agent_voice_input import ffmpeg_recorder as ffrec_mod
         from agent_voice_input import platform_macos as mac_mod
         from agent_voice_input import platform_wsl as wsl_mod
         from agent_voice_input import session_ctx as sctx_mod
@@ -1533,7 +1565,7 @@ class TestNestedTimeoutBudgetInvariants(unittest.TestCase):
 
         # FFmpeg startup timeouts fit inside macOS busy-wait ceiling
         ff_start_default = float(
-            inspect.signature(pcommon_mod.FfmpegWavRecorder.start).parameters["startup_timeout_sec"].default
+            inspect.signature(ffrec_mod.FfmpegWavRecorder.start).parameters["startup_timeout_sec"].default
         )
         self.assertEqual(ff_start_default, 6.0)
         self.assertEqual(mac_mod.MACOS_FFMPEG_STARTUP_TIMEOUT_SEC, 6.0)

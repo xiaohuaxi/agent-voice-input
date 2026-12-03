@@ -81,6 +81,7 @@ TIER_2_MODULES: tuple[str, ...] = (
 
 TIER_3_MODULES: tuple[str, ...] = (
     "platform_common",
+    "ffmpeg_recorder",
     "platform_wsl",
     "platform_macos",
     "platform_linux",

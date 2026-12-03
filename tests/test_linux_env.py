@@ -104,10 +104,10 @@ from agent_voice_input.linux_env import (  # noqa: E402
     resolve_x11_socket_path,
     select_pulse_input_source,
 )
+from agent_voice_input.ffmpeg_recorder import classify_ffmpeg_startup_error  # noqa: E402
 from agent_voice_input.platform_common import (  # noqa: E402
     JsonlShimMixin,
     NoMicrophoneError,
-    classify_ffmpeg_startup_error,
 )
 
 

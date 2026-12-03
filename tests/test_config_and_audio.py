@@ -1909,7 +1909,7 @@ class AudioProcTests(unittest.TestCase):
         self.assertEqual(pcm_le, b"\x34\x12\xcd\xab")
 
     def test_streaming_pipe_recorder_zero_loss_on_sigkill_and_live_ffmpeg_drain(self) -> None:
-        from agent_voice_input.platform_wsl import FfmpegWavRecorder
+        from agent_voice_input.ffmpeg_recorder import FfmpegWavRecorder
 
         # 1. Blocked source ignoring SIGTERM (simulates RDPSource blocked in pa_simple_read):
         #    must finish via SIGKILL in <0.4s (no 2.5s SIGINT hang) and preserve every flushed PCM byte.
@@ -1993,7 +1993,8 @@ class AudioProcTests(unittest.TestCase):
         self.assertEqual(seen_drains, [0.65, 0.0, 0.20, 0.0])
 
     def test_ffmpeg_recorder_stderr_observability_and_pulse_env_fallback(self) -> None:
-        from agent_voice_input.platform_wsl import FfmpegWavRecorder, _pulse_env
+        from agent_voice_input.ffmpeg_recorder import FfmpegWavRecorder
+        from agent_voice_input.platform_wsl import _pulse_env
 
         err_src = (
             "import sys\n"

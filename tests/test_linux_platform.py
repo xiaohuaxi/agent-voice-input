@@ -445,7 +445,7 @@ class TestLinuxAudioCapture(unittest.TestCase):
             orig_new_rec = plat._new_recorder
 
             # Use real FfmpegWavRecorder pointed at python3 fake_ffmpeg.py (zero frames -> blocks 2.5s).
-            from agent_voice_input.platform_common import FfmpegWavRecorder
+            from agent_voice_input.ffmpeg_recorder import FfmpegWavRecorder
 
             started_evt = threading.Event()
 
@@ -1904,7 +1904,7 @@ class TestLinuxR1ColdReviewRegressions(unittest.TestCase):
 
     def test_p1_3_real_control_sock_cancel_aborts_blocking_startup_and_next_round_recovers(self) -> None:
         """[P1-3] Real control.sock toggle+cancel interrupts blocking first-frame startup <500ms; next toggle works."""
-        from agent_voice_input.platform_common import FfmpegWavRecorder
+        from agent_voice_input.ffmpeg_recorder import FfmpegWavRecorder
 
         with tempfile.TemporaryDirectory(prefix="avi-p13-") as td:
             rt = Path(td)

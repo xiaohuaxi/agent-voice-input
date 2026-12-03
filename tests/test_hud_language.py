@@ -42,13 +42,13 @@ from agent_voice_input.hud import (  # noqa: E402
     recording_countdown_warn_sec,
     resolve_ui_language,
 )
+from agent_voice_input.ffmpeg_recorder import FfmpegWavRecorder  # noqa: E402
 from agent_voice_input.platform_macos import (  # noqa: E402
     read_mac_shim_source,
     MacOSPlatform,
     probe_macos_host,
 )
 from agent_voice_input.platform_wsl import (  # noqa: E402
-    FfmpegWavRecorder,
     ForegroundWindow,
     POWERSHELL_EXE,
     WINDOWS_TERMINALS,

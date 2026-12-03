@@ -14,8 +14,8 @@ from unittest import mock
 
 from agent_voice_input.cancel import CancelToken, OperationCancelled
 from agent_voice_input.config import AudioConfig, Config
+from agent_voice_input.ffmpeg_recorder import FfmpegWavRecorder
 from agent_voice_input.platform_common import (
-    FfmpegWavRecorder,
     MicrophoneUnavailableError,
     _ShimWriter,
 )

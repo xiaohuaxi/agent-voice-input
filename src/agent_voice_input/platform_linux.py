@@ -89,13 +89,12 @@ from .linux_hotkeys import (
     setup_kde_hotkeys,
     setup_linux_hotkeys,
 )
+from .ffmpeg_recorder import FfmpegWavRecorder, classify_ffmpeg_startup_error
 from .platform_common import (
-    FfmpegWavRecorder,
     ForegroundWindow,
     MicrophoneUnavailableError,
     NoMicrophoneError,
     PasteOutcome,
-    classify_ffmpeg_startup_error,
     invoke_recorder_lost_callback,
     invoke_same_window_verifier,
     make_once_commit_guard,

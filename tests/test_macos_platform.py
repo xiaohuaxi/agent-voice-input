@@ -70,9 +70,9 @@ from agent_voice_input._tmux import (  # noqa: E402
     probe_tmux_snapshot,
     resolve_tmux_bin,
 )
+from agent_voice_input.ffmpeg_recorder import FfmpegWavRecorder  # noqa: E402
 from agent_voice_input.platform_common import PasteOutcome  # noqa: E402
 from agent_voice_input.platform_wsl import (  # noqa: E402
-    FfmpegWavRecorder,
     ForegroundWindow,
     MicrophoneUnavailableError,
     NoMicrophoneError,
