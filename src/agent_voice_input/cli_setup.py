@@ -402,7 +402,7 @@ _TMUX_SHORTCUT_MARKER: str = "# agent-voice-input: tmux pane voice toggle"
 
 def _render_tmux_pane_shortcut_line(env: Mapping[str, str]) -> str:
     """Build a 1-line ~/.tmux.conf binding that passes exact socket/pane/tty to ``toggle``."""
-    from .linux_hotkeys import build_gnome_hotkey_command
+    from .linux_hotkeys_gnome import build_gnome_hotkey_command
 
     base_cmd = build_gnome_hotkey_command(["toggle"], env=env)
     # Escape any single quote inside base_cmd for tmux's single-quoted run-shell string.
@@ -560,11 +560,11 @@ def _cmd_hotkey(
         detect_linux_session,
     )
     from .linux_hotkeys import (
-        build_gnome_hotkey_command,
         get_linux_hotkey_status,
         remove_linux_hotkeys,
         setup_linux_hotkeys,
     )
+    from .linux_hotkeys_gnome import build_gnome_hotkey_command
 
     sess = detect_linux_session(src_env)
     toggle_cmd = build_gnome_hotkey_command(["toggle", "--desktop-hotkey"], env=src_env)

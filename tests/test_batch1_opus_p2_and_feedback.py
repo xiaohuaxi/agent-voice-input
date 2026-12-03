@@ -51,10 +51,8 @@ from agent_voice_input.http_transport import (  # noqa: E402
 )
 from agent_voice_input.hud import format_refiner_fallback_hud_text  # noqa: E402
 from agent_voice_input.linux_env import LinuxSession  # noqa: E402
-from agent_voice_input.linux_hotkeys import (  # noqa: E402
-    describe_linux_hotkey_status,
-    get_gnome_hotkey_status,
-)
+from agent_voice_input.linux_hotkeys import describe_linux_hotkey_status  # noqa: E402
+from agent_voice_input.linux_hotkeys_gnome import get_gnome_hotkey_status  # noqa: E402
 from agent_voice_input.platform_common import ForegroundWindow, JsonlShimMixin, PasteOutcome  # noqa: E402
 from agent_voice_input.platform_linux import LinuxPlatform  # noqa: E402
 from agent_voice_input.refiner import probe_api_key_refiner_inference  # noqa: E402
@@ -891,24 +889,24 @@ class TestColdReviewFixes(unittest.TestCase):
 
         # 2. get_gnome_hotkey_status(..., include_conflicts=False) skips _collect_gnome_existing_bindings
         with (
-            mock.patch("agent_voice_input.linux_hotkeys._resolve_gsettings_bin", return_value="/usr/bin/gsettings"),
+            mock.patch("agent_voice_input.linux_hotkeys_gnome._resolve_gsettings_bin", return_value="/usr/bin/gsettings"),
             mock.patch(
-                "agent_voice_input.linux_hotkeys._read_custom_keybinding_paths",
+                "agent_voice_input.linux_hotkeys_gnome._read_custom_keybinding_paths",
                 return_value=(True, ["/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/agent-voice-input-toggle/"], ""),
             ),
             mock.patch(
-                "agent_voice_input.linux_hotkeys._read_custom_slot",
+                "agent_voice_input.linux_hotkeys_gnome._read_custom_slot",
                 side_effect=[
                     (True, {"name": "AVI", "command": "/usr/bin/env agent-voice-input toggle", "binding": "<Super>v"}),
                     (True, {"name": "", "command": "", "binding": ""}),
                 ],
             ),
             mock.patch(
-                "agent_voice_input.linux_hotkeys._is_command_executable_valid",
+                "agent_voice_input.linux_hotkeys_gnome._is_command_executable_valid",
                 return_value=True,
             ),
             mock.patch(
-                "agent_voice_input.linux_hotkeys._collect_gnome_existing_bindings",
+                "agent_voice_input.linux_hotkeys_gnome._collect_gnome_existing_bindings",
                 side_effect=AssertionError("conflict scan must not run when include_conflicts=False"),
             ),
         ):

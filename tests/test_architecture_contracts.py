@@ -319,6 +319,9 @@ class TestModuleImportDagAndProbeIsolation(unittest.TestCase):
             "platform_wsl",
             "platform_macos",
             "platform_linux",
+            "linux_hotkeys_common",
+            "linux_hotkeys_gnome",
+            "linux_hotkeys_kde",
             "linux_hotkeys",
             "session_model",
             "session_discovery",
@@ -355,6 +358,9 @@ class TestModuleImportDagAndProbeIsolation(unittest.TestCase):
                 "platform_wsl",
                 "platform_macos",
                 "platform_linux",
+                "linux_hotkeys_common",
+                "linux_hotkeys_gnome",
+                "linux_hotkeys_kde",
                 "linux_hotkeys",
             ):
                 self.assertNotIn(
@@ -411,6 +417,9 @@ class TestModuleImportDagAndProbeIsolation(unittest.TestCase):
         for mod_name in (
             "platform_macos",
             "platform_linux",
+            "linux_hotkeys_common",
+            "linux_hotkeys_gnome",
+            "linux_hotkeys_kde",
             "linux_hotkeys",
             "refiner_core",
             "refiner_agy",
@@ -433,6 +442,9 @@ class TestModuleImportDagAndProbeIsolation(unittest.TestCase):
             for forbidden_plat_dep in (
                 "platform_macos",
                 "platform_linux",
+                "linux_hotkeys_common",
+                "linux_hotkeys_gnome",
+                "linux_hotkeys_kde",
                 "linux_hotkeys",
                 "refiner_core",
                 "refiner_agy",
@@ -455,7 +467,13 @@ class TestModuleImportDagAndProbeIsolation(unittest.TestCase):
                     edges[mod_name],
                     f"{mod_name}.py must not import {forbidden_plat_dep}",
                 )
-        for mod_name in ("platform_linux", "linux_hotkeys"):
+        for mod_name in (
+            "platform_linux",
+            "linux_hotkeys_common",
+            "linux_hotkeys_gnome",
+            "linux_hotkeys_kde",
+            "linux_hotkeys",
+        ):
             self.assertNotIn(
                 "platform_macos",
                 edges[mod_name],
@@ -517,6 +535,9 @@ class TestModuleImportDagAndProbeIsolation(unittest.TestCase):
                 "platform_wsl",
                 "platform_macos",
                 "platform_linux",
+                "linux_hotkeys_common",
+                "linux_hotkeys_gnome",
+                "linux_hotkeys_kde",
                 "linux_hotkeys",
                 "cli_common",
                 "cli_ping",
@@ -588,6 +609,26 @@ class TestModuleImportDagAndProbeIsolation(unittest.TestCase):
             edges["hotwords_edit"],
             {"config", "hotwords"},
             "hotwords_edit.py must depend solely on config.py and hotwords.py",
+        )
+        self.assertEqual(
+            edges["linux_hotkeys_common"],
+            set(),
+            "linux_hotkeys_common.py must have zero intra-package dependencies",
+        )
+        self.assertEqual(
+            edges["linux_hotkeys_gnome"],
+            {"config", "linux_env", "linux_hotkeys_common"},
+            "linux_hotkeys_gnome.py must depend solely on config, linux_env, and linux_hotkeys_common (no KDE/dispatcher dep)",
+        )
+        self.assertEqual(
+            edges["linux_hotkeys_kde"],
+            {"config", "linux_env", "linux_hotkeys_common"},
+            "linux_hotkeys_kde.py must depend solely on config, linux_env, and linux_hotkeys_common (no GNOME/dispatcher dep)",
+        )
+        self.assertEqual(
+            edges["linux_hotkeys"],
+            {"linux_env", "linux_hotkeys_common", "linux_hotkeys_gnome", "linux_hotkeys_kde"},
+            "linux_hotkeys.py must stay a thin dispatcher over linux_env and linux_hotkeys_{common,gnome,kde}",
         )
 
     def test_session_ctx_and_remote_probe_have_zero_duplicate_top_level_definitions(self) -> None:
@@ -723,7 +764,8 @@ class TestModuleImportDagAndProbeIsolation(unittest.TestCase):
             "rc = main(['session-hook', '--cli', 'claude', '--quiet']); "
             "assert rc == 0; "
             "heavy = [m for m in ('asr_base', 'asr_doubao', 'asr_providers', 'refiner_core', 'refiner_agy', 'refiner_responses', 'refiner', 'daemon', 'control_ipc', 'daemon_pipeline', 'http_retry', 'http_transport', "
-            "'platform_common', 'ffmpeg_recorder', 'platform_wsl', 'platform_macos', 'platform_linux', 'linux_hotkeys', 'audio_proc', 'hud', 'prompts', "
+            "'platform_common', 'ffmpeg_recorder', 'platform_wsl', 'platform_macos', 'platform_linux', "
+            "'linux_hotkeys_common', 'linux_hotkeys_gnome', 'linux_hotkeys_kde', 'linux_hotkeys', 'audio_proc', 'hud', 'prompts', "
             "'workspace_ctx', 'workspace_agy', 'workspace_codex', 'workspace_claude', "
             "'session_model', 'session_discovery', 'session_registry', 'session_ctx', "
             "'remote_foreground', 'remote_ssh', "
@@ -859,7 +901,8 @@ class TestModuleImportDagAndProbeIsolation(unittest.TestCase):
                 "'agent_voice_input.control_ipc', 'agent_voice_input.http_retry', "
                 "'agent_voice_input.http_transport', 'agent_voice_input.platform_common', "
                 "'agent_voice_input.ffmpeg_recorder', 'agent_voice_input.platform_linux', "
-                "'agent_voice_input.linux_hotkeys', 'agent_voice_input.asr_base', "
+                "'agent_voice_input.linux_hotkeys_common', 'agent_voice_input.linux_hotkeys_gnome', "
+                "'agent_voice_input.linux_hotkeys_kde', 'agent_voice_input.linux_hotkeys', 'agent_voice_input.asr_base', "
                 "'agent_voice_input.asr_doubao', 'agent_voice_input.asr_providers', "
                 "'agent_voice_input.refiner_core', 'agent_voice_input.refiner_agy', "
                 "'agent_voice_input.refiner_responses', 'agent_voice_input.refiner', "
@@ -2043,7 +2086,8 @@ class TestPhase1BStructuralContracts(unittest.TestCase):
         from agent_voice_input import control_ipc as ipc_mod
         from agent_voice_input import daemon as daemon_mod
         from agent_voice_input import daemon_pipeline as dp_mod
-        from agent_voice_input import linux_hotkeys as lhk_mod
+        from agent_voice_input import linux_hotkeys_gnome as lhk_gnome_mod
+        from agent_voice_input import linux_hotkeys_kde as lhk_kde_mod
         from agent_voice_input import platform_linux as linux_mod
 
         # Shutdown single source of truth & outer > inner invariants
@@ -2085,11 +2129,11 @@ class TestPhase1BStructuralContracts(unittest.TestCase):
             linux_mod.LINUX_FFMPEG_STARTUP_TIMEOUT_SEC,
             linux_mod.LINUX_BT_FFMPEG_STARTUP_TIMEOUT_SEC,
         )
-        self.assertGreater(lhk_mod._DEFAULT_GSETTINGS_BUDGET_SEC, 0.0)
-        self.assertGreater(lhk_mod._DEFAULT_KDE_STATUS_BUDGET_SEC, 0.0)
+        self.assertGreater(lhk_gnome_mod._DEFAULT_GSETTINGS_BUDGET_SEC, 0.0)
+        self.assertGreater(lhk_kde_mod._DEFAULT_KDE_STATUS_BUDGET_SEC, 0.0)
         self.assertGreater(
-            lhk_mod._DEFAULT_KDE_SETUP_BUDGET_SEC,
-            lhk_mod._KDE_ROLLBACK_BUDGET_SEC + lhk_mod._KDE_UNLOAD_POLL_TIMEOUT_SEC,
+            lhk_kde_mod._DEFAULT_KDE_SETUP_BUDGET_SEC,
+            lhk_kde_mod._KDE_ROLLBACK_BUDGET_SEC + lhk_kde_mod._KDE_UNLOAD_POLL_TIMEOUT_SEC,
         )
 
     def test_except_base_exception_audit_never_silently_swallows_operation_cancelled(self) -> None:

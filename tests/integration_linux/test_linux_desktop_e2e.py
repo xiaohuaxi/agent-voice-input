@@ -86,7 +86,7 @@ from agent_voice_input.linux_env import (  # noqa: E402
     parse_kde_action_list,
     parse_xprop_active_window,
 )
-from agent_voice_input.linux_hotkeys import setup_kde_hotkeys  # noqa: E402
+from agent_voice_input.linux_hotkeys_kde import setup_kde_hotkeys  # noqa: E402
 from agent_voice_input.platform_common import (  # noqa: E402
     ForegroundWindow,
     NoMicrophoneError,

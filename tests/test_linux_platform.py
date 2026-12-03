@@ -20,6 +20,9 @@ from agent_voice_input import (
     daemon_pipeline,
     linux_env,
     linux_hotkeys,
+    linux_hotkeys_common,
+    linux_hotkeys_gnome,
+    linux_hotkeys_kde,
     platform_linux,
     platform_macos,
     platform_wsl,
@@ -1486,8 +1489,8 @@ class TestGnomeHotkeys(unittest.TestCase):
         store = _FakeGSettingsStore(
             initial_custom=[c0, c1],
             conflicts={
-                (f"{linux_hotkeys.GNOME_CUSTOM_KEYBINDING_SCHEMA}:{c0}", "binding"): "'<Super>t'",
-                (f"{linux_hotkeys.GNOME_CUSTOM_KEYBINDING_SCHEMA}:{c1}", "binding"): "'<Super>e'",
+                (f"{linux_env.GNOME_CUSTOM_KEYBINDING_SCHEMA}:{c0}", "binding"): "'<Super>t'",
+                (f"{linux_env.GNOME_CUSTOM_KEYBINDING_SCHEMA}:{c1}", "binding"): "'<Super>e'",
             },
         )
         env = {
@@ -1495,8 +1498,8 @@ class TestGnomeHotkeys(unittest.TestCase):
             "AGENT_VOICE_INPUT_HOME": "/home/u/.avi-custom",
             "AGENT_VOICE_INPUT_CONFIG": "/home/u/cfg.toml",
         }
-        with mock.patch("agent_voice_input.linux_hotkeys._resolve_gsettings_bin", return_value="/usr/bin/gsettings"):
-            res1 = linux_hotkeys.setup_gnome_hotkeys(
+        with mock.patch("agent_voice_input.linux_hotkeys_gnome._resolve_gsettings_bin", return_value="/usr/bin/gsettings"):
+            res1 = linux_hotkeys_gnome.setup_gnome_hotkeys(
                 binding="<Super><Alt>v",
                 cancel_binding="<Super><Alt>x",
                 cli_path="/opt/bin/agent-voice-input",
@@ -1505,21 +1508,21 @@ class TestGnomeHotkeys(unittest.TestCase):
             )
             self.assertTrue(res1["ok"], res1)
             self.assertEqual(res1["paths"][:2], [c0, c1])
-            self.assertIn(linux_hotkeys.AVI_GNOME_TOGGLE_PATH, res1["paths"])
-            self.assertIn(linux_hotkeys.AVI_GNOME_CANCEL_PATH, res1["paths"])
+            self.assertIn(linux_env.AVI_GNOME_TOGGLE_PATH, res1["paths"])
+            self.assertIn(linux_env.AVI_GNOME_CANCEL_PATH, res1["paths"])
             self.assertIn("/usr/bin/env", res1["toggle_command"])
             self.assertIn("AGENT_VOICE_INPUT_HOME=/home/u/.avi-custom", res1["toggle_command"])
             self.assertIn("/opt/bin/agent-voice-input toggle --desktop-hotkey", res1["toggle_command"])
 
             # Child keys MUST be written BEFORE parent custom-keybindings array!
             parent_idx = next(
-                i for i, w in enumerate(store.write_log) if w == ("set", linux_hotkeys.GNOME_MEDIA_KEYS_SCHEMA, "custom-keybindings")
+                i for i, w in enumerate(store.write_log) if w == ("set", linux_env.GNOME_MEDIA_KEYS_SCHEMA, "custom-keybindings")
             )
             self.assertGreater(parent_idx, 0)
             self.assertEqual(parent_idx, len(store.write_log) - 1)
 
             # Second call is 100% idempotent (no duplicate paths, no self-conflict).
-            res2 = linux_hotkeys.setup_gnome_hotkeys(
+            res2 = linux_hotkeys_gnome.setup_gnome_hotkeys(
                 binding="<Super><Alt>v",
                 cancel_binding="<Super><Alt>x",
                 cli_path="/opt/bin/agent-voice-input",
@@ -1530,19 +1533,19 @@ class TestGnomeHotkeys(unittest.TestCase):
             self.assertEqual(res2["paths"], res1["paths"])
 
             # Status reports configured=True, zero conflicts.
-            st = linux_hotkeys.get_gnome_hotkey_status(env=env, run_fn=store.run)
+            st = linux_hotkeys_gnome.get_gnome_hotkey_status(env=env, run_fn=store.run)
             self.assertTrue(st["ok"])
             self.assertTrue(st["configured"])
             self.assertEqual(st["conflicts"], [])
 
             # Remove detaches parent array BEFORE resetting child keys and preserves custom0/custom1!
             store.write_log.clear()
-            rem = linux_hotkeys.remove_gnome_hotkeys(env=env, run_fn=store.run)
+            rem = linux_hotkeys_gnome.remove_gnome_hotkeys(env=env, run_fn=store.run)
             self.assertTrue(rem["ok"], rem)
             self.assertEqual(rem["remaining_paths"], [c0, c1])
             self.assertEqual(
                 store.write_log[0],
-                ("set", linux_hotkeys.GNOME_MEDIA_KEYS_SCHEMA, "custom-keybindings"),
+                ("set", linux_env.GNOME_MEDIA_KEYS_SCHEMA, "custom-keybindings"),
             )
             self.assertTrue(all(w[0] == "reset" for w in store.write_log[1:]))
 
@@ -1553,9 +1556,9 @@ class TestGnomeHotkeys(unittest.TestCase):
                 ("org.gnome.desktop.wm.keybindings", "switch-windows"): "['<Alt><Super>v']",
             },
         )
-        with mock.patch("agent_voice_input.linux_hotkeys._resolve_gsettings_bin", return_value="/usr/bin/gsettings"):
+        with mock.patch("agent_voice_input.linux_hotkeys_gnome._resolve_gsettings_bin", return_value="/usr/bin/gsettings"):
             # Normalized conflict (<Super><Alt>v == <Alt><Super>v) refuses write without force.
-            res_conf = linux_hotkeys.setup_gnome_hotkeys(
+            res_conf = linux_hotkeys_gnome.setup_gnome_hotkeys(
                 binding="<Super><Alt>v",
                 cancel_binding="<Super><Alt>x",
                 cli_path="/usr/bin/agent-voice-input",
@@ -1567,7 +1570,7 @@ class TestGnomeHotkeys(unittest.TestCase):
             self.assertEqual(store.write_log, [])
 
             # force=True proceeds even with conflict.
-            res_force = linux_hotkeys.setup_gnome_hotkeys(
+            res_force = linux_hotkeys_gnome.setup_gnome_hotkeys(
                 binding="<Super><Alt>v",
                 cancel_binding="<Super><Alt>x",
                 cli_path="/usr/bin/agent-voice-input",
@@ -1583,15 +1586,15 @@ class TestGnomeHotkeys(unittest.TestCase):
                 ("org.gnome.desktop.wm.keybindings", "switch-panels"): "['<Alt>F6']",
             },
         )
-        with mock.patch("agent_voice_input.linux_hotkeys._resolve_gsettings_bin", return_value="/usr/bin/gsettings"):
-            res = linux_hotkeys.setup_gnome_hotkeys(
+        with mock.patch("agent_voice_input.linux_hotkeys_gnome._resolve_gsettings_bin", return_value="/usr/bin/gsettings"):
+            res = linux_hotkeys_gnome.setup_gnome_hotkeys(
                 cli_path="/usr/bin/agent-voice-input",
                 run_fn=store.run,
             )
             self.assertTrue(res["ok"], res)
             self.assertEqual(res["toggle_binding"], "F9")
             self.assertEqual(res["cancel_binding"], "<Shift>F9")
-            st = linux_hotkeys.get_gnome_hotkey_status(run_fn=store.run)
+            st = linux_hotkeys_gnome.get_gnome_hotkey_status(run_fn=store.run)
             self.assertTrue(st["ok"])
             self.assertTrue(st["configured"])
             self.assertEqual(st["toggle"]["binding"], "F9")
@@ -1604,8 +1607,8 @@ class TestGnomeHotkeys(unittest.TestCase):
                 ("org.gnome.shell.keybindings", "custom-f9"): "['f9']",
             },
         )
-        with mock.patch("agent_voice_input.linux_hotkeys._resolve_gsettings_bin", return_value="/usr/bin/gsettings"):
-            res_c = linux_hotkeys.setup_gnome_hotkeys(
+        with mock.patch("agent_voice_input.linux_hotkeys_gnome._resolve_gsettings_bin", return_value="/usr/bin/gsettings"):
+            res_c = linux_hotkeys_gnome.setup_gnome_hotkeys(
                 cli_path="/usr/bin/agent-voice-input",
                 run_fn=store_conf.run,
             )
@@ -3708,10 +3711,10 @@ class TestLinuxRecordingHudHotkeyLabel(unittest.TestCase):
 
     def test_gnome_hotkey_cache_preserves_last_label_when_slot_read_times_out(self) -> None:
         """Timeout during _read_custom_slot must return ok=False and keep previous cached HUD label."""
-        toggle_schema = f"{linux_hotkeys.GNOME_CUSTOM_KEYBINDING_SCHEMA}:{linux_hotkeys.AVI_GNOME_TOGGLE_PATH}"
-        cancel_schema = f"{linux_hotkeys.GNOME_CUSTOM_KEYBINDING_SCHEMA}:{linux_hotkeys.AVI_GNOME_CANCEL_PATH}"
+        toggle_schema = f"{linux_env.GNOME_CUSTOM_KEYBINDING_SCHEMA}:{linux_env.AVI_GNOME_TOGGLE_PATH}"
+        cancel_schema = f"{linux_env.GNOME_CUSTOM_KEYBINDING_SCHEMA}:{linux_env.AVI_GNOME_CANCEL_PATH}"
         store = _FakeGSettingsStore(
-            initial_custom=[linux_hotkeys.AVI_GNOME_TOGGLE_PATH, linux_hotkeys.AVI_GNOME_CANCEL_PATH],
+            initial_custom=[linux_env.AVI_GNOME_TOGGLE_PATH, linux_env.AVI_GNOME_CANCEL_PATH],
             conflicts={
                 (toggle_schema, "name"): "'Agent Voice Input (Toggle)'",
                 (toggle_schema, "command"): "'/usr/bin/agent-voice-input toggle --desktop-hotkey'",
@@ -3739,15 +3742,15 @@ class TestLinuxRecordingHudHotkeyLabel(unittest.TestCase):
             plat = platform_linux.LinuxPlatform(cfg, env=wl_env)
             try:
                 with (
-                    mock.patch("agent_voice_input.linux_hotkeys._resolve_gsettings_bin", return_value="/usr/bin/gsettings"),
-                    mock.patch("agent_voice_input.linux_hotkeys.subprocess.run", side_effect=flaky_run),
+                    mock.patch("agent_voice_input.linux_hotkeys_gnome._resolve_gsettings_bin", return_value="/usr/bin/gsettings"),
+                    mock.patch("agent_voice_input.linux_hotkeys_gnome.subprocess.run", side_effect=flaky_run),
                 ):
                     # 1) Normal read populates cached label "F9"
                     self.assertEqual(plat._probe_gnome_hotkey_label_sync(timeout_sec=1.0), "F9")
 
                     # 2) Timeout while reading toggle slot returns ok=False and preserves cached "F9"
                     timeout_toggle_binding["active"] = True
-                    st_timeout = linux_hotkeys.get_gnome_hotkey_status(env=wl_env, run_fn=flaky_run)
+                    st_timeout = linux_hotkeys_gnome.get_gnome_hotkey_status(env=wl_env, run_fn=flaky_run)
                     self.assertFalse(st_timeout["ok"])
                     self.assertIn("timed out", st_timeout["error"])
                     self.assertEqual(plat._probe_gnome_hotkey_label_sync(timeout_sec=1.0), "F9")
@@ -3762,8 +3765,8 @@ class TestLinuxRecordingHudHotkeyLabel(unittest.TestCase):
                         # First check (_read_custom_keybinding_paths) succeeds; slot read exhausts deadline
                         return base_mono if calls["n"] <= 2 else base_mono + 10.0
 
-                    with mock.patch("agent_voice_input.linux_hotkeys.time.monotonic", side_effect=fake_mono):
-                        st_deadline = linux_hotkeys.get_gnome_hotkey_status(
+                    with mock.patch("agent_voice_input.linux_hotkeys_gnome.time.monotonic", side_effect=fake_mono):
+                        st_deadline = linux_hotkeys_gnome.get_gnome_hotkey_status(
                             env=wl_env,
                             deadline=base_mono + 0.5,
                             run_fn=store.run,
@@ -3857,7 +3860,7 @@ class _FakeKGlobalAccelStore:
             return subprocess.CompletedProcess(cmd, 0, "(@as [],)\n", "")
 
         if method == "doRegister":
-            action_id = linux_hotkeys.parse_gsettings_str_list(args[0])
+            action_id = linux_env.parse_gsettings_str_list(args[0])
             comp, act, friendly = action_id[0], action_id[1], action_id[2]
             # Mirror KF5.92 KGlobalAccelD::doRegister: while a half-unloaded component
             # still exists awaiting GC (comp in unloading_polls), an empty-action
@@ -3868,8 +3871,8 @@ class _FakeKGlobalAccelStore:
             return subprocess.CompletedProcess(cmd, 0, "()\n", "")
 
         if method == "unregister":
-            comp = linux_hotkeys._unquote_gvariant_str(args[0])
-            act = linux_hotkeys._unquote_gvariant_str(args[1])
+            comp = linux_hotkeys_gnome._unquote_gvariant_str(args[0])
+            act = linux_hotkeys_gnome._unquote_gvariant_str(args[1])
             if comp not in self.components:
                 return subprocess.CompletedProcess(cmd, 0, "(false,)\n", "")
             if act == "":
@@ -3882,7 +3885,7 @@ class _FakeKGlobalAccelStore:
             return subprocess.CompletedProcess(cmd, 0, "(false,)\n", "")
 
         if method == "getComponent":
-            comp = linux_hotkeys._unquote_gvariant_str(args[0])
+            comp = linux_hotkeys_gnome._unquote_gvariant_str(args[0])
             if comp in self.unloading_polls:
                 rem = self.unloading_polls[comp]
                 if rem > 0:
@@ -3900,7 +3903,7 @@ class _FakeKGlobalAccelStore:
 
         if method == "setForeignShortcutKeys":
             assert len(args) == 2, f"setForeignShortcutKeys takes exactly 2 args, got {len(args)}: {args!r}"
-            action_id = linux_hotkeys.parse_gsettings_str_list(args[0])
+            action_id = linux_env.parse_gsettings_str_list(args[0])
             comp, _act, friendly = action_id[0], action_id[1], action_id[2]
             seqs = self._assert_four_elem_keyseqs(args[1])
             # Mirror KF5.92 KGlobalAccelD::setForeignShortcutKeys: when the component or its
@@ -3926,7 +3929,7 @@ class _FakeKGlobalAccelStore:
             return subprocess.CompletedProcess(cmd, 0, "()\n", "")
 
         if method == "shortcutKeys":
-            action_id = linux_hotkeys.parse_gsettings_str_list(args[0])
+            action_id = linux_env.parse_gsettings_str_list(args[0])
             comp = action_id[0]
             cdata = self.components.get(comp)
             if not cdata or not cdata.get("seqs"):
@@ -3966,8 +3969,8 @@ class KdeHotkeysAndNotificationTests(unittest.TestCase):
             )
 
             with (
-                mock.patch("agent_voice_input.linux_hotkeys._resolve_gdbus_bin", return_value="/usr/bin/gdbus"),
-                mock.patch("agent_voice_input.linux_hotkeys.time.sleep", return_value=None),
+                mock.patch("agent_voice_input.linux_hotkeys_kde._resolve_gdbus_bin", return_value="/usr/bin/gdbus"),
+                mock.patch("agent_voice_input.linux_hotkeys_kde.time.sleep", return_value=None),
             ):
                 # 1. Fresh setup (F9 / <Shift>F9 -> Shift+F9)
                 res = linux_hotkeys.setup_linux_hotkeys(
@@ -3976,8 +3979,8 @@ class KdeHotkeysAndNotificationTests(unittest.TestCase):
                 self.assertTrue(res["ok"], res)
                 self.assertEqual(res["toggle_binding"], "F9")
                 self.assertEqual(res["cancel_binding"], "Shift+F9")
-                t_file = xdg_data / "kglobalaccel" / linux_hotkeys.KDE_TOGGLE_COMPONENT
-                c_file = xdg_data / "kglobalaccel" / linux_hotkeys.KDE_CANCEL_COMPONENT
+                t_file = xdg_data / "kglobalaccel" / linux_env.KDE_TOGGLE_COMPONENT
+                c_file = xdg_data / "kglobalaccel" / linux_env.KDE_CANCEL_COMPONENT
                 self.assertTrue(t_file.is_file())
                 self.assertTrue(c_file.is_file())
                 t_txt = t_file.read_text(encoding="utf-8")
@@ -3995,7 +3998,7 @@ class KdeHotkeysAndNotificationTests(unittest.TestCase):
                 self.assertTrue(st["cancel"]["command_valid"])
 
                 # 3. External conflict on F10 rejected EVEN with force=True + suggests clean free key
-                res_conf = linux_hotkeys.setup_kde_hotkeys(
+                res_conf = linux_hotkeys_kde.setup_kde_hotkeys(
                     binding="F10",
                     cancel_binding="Shift+F9",
                     cli_path=fake_cli,
@@ -4011,7 +4014,7 @@ class KdeHotkeysAndNotificationTests(unittest.TestCase):
 
                 # 4. Exec= change triggers unregister -> poll getComponent -> re-register with new Exec=
                 store.calls.clear()
-                res_v2 = linux_hotkeys.setup_kde_hotkeys(
+                res_v2 = linux_hotkeys_kde.setup_kde_hotkeys(
                     binding="F9",
                     cancel_binding="Shift+F9",
                     cli_path=fake_cli_v2,
@@ -4026,7 +4029,7 @@ class KdeHotkeysAndNotificationTests(unittest.TestCase):
 
                 # 5. D-Bus failure during remove MUST preserve .desktop files (zero orphan keybinding)
                 store.fail_methods["unregister"] = (1, "org.freedesktop.DBus.Error.NoReply")
-                res_rm_fail = linux_hotkeys.remove_kde_hotkeys(env=kde_env, run_fn=store.run)
+                res_rm_fail = linux_hotkeys_kde.remove_kde_hotkeys(env=kde_env, run_fn=store.run)
                 self.assertFalse(res_rm_fail["ok"])
                 self.assertTrue(t_file.is_file(), ".desktop MUST NOT be deleted when unregister fails")
                 self.assertTrue(c_file.is_file(), ".desktop MUST NOT be deleted when unregister fails")
@@ -4037,23 +4040,23 @@ class KdeHotkeysAndNotificationTests(unittest.TestCase):
                 self.assertTrue(res_rm["ok"], res_rm)
                 self.assertFalse(t_file.exists())
                 self.assertFalse(c_file.exists())
-                st_after = linux_hotkeys.get_kde_hotkey_status(env=kde_env, run_fn=store.run)
+                st_after = linux_hotkeys_kde.get_kde_hotkey_status(env=kde_env, run_fn=store.run)
                 self.assertTrue(st_after["ok"])
                 self.assertFalse(st_after["configured"])
 
                 # 7. Unmanaged .desktop file protection (never overwrite or delete)
                 t_file.parent.mkdir(parents=True, exist_ok=True)
                 t_file.write_text("[Desktop Entry]\nType=Application\nName=UserOwned\nExec=/bin/true\n", encoding="utf-8")
-                res_unm = linux_hotkeys.setup_kde_hotkeys(cli_path=fake_cli, env=kde_env, run_fn=store.run)
+                res_unm = linux_hotkeys_kde.setup_kde_hotkeys(cli_path=fake_cli, env=kde_env, run_fn=store.run)
                 self.assertFalse(res_unm["ok"])
                 self.assertIn("unmanaged", res_unm["error"].lower())
-                res_rm_unm = linux_hotkeys.remove_kde_hotkeys(env=kde_env, run_fn=store.run)
+                res_rm_unm = linux_hotkeys_kde.remove_kde_hotkeys(env=kde_env, run_fn=store.run)
                 self.assertTrue(res_rm_unm["ok"])
                 self.assertTrue(t_file.is_file(), "unmanaged .desktop must not be deleted")
 
                 # 8. Invalid Exec character (%) fails fast before touching D-Bus
                 bad_env = {**kde_env, "AGENT_VOICE_INPUT_HOME": "/tmp/bad%home"}
-                res_bad = linux_hotkeys.setup_kde_hotkeys(cli_path=fake_cli, env=bad_env, run_fn=store.run)
+                res_bad = linux_hotkeys_kde.setup_kde_hotkeys(cli_path=fake_cli, env=bad_env, run_fn=store.run)
                 self.assertFalse(res_bad["ok"])
                 self.assertIn("%", res_bad["error"])
 
@@ -4123,7 +4126,7 @@ class KdeHotkeysAndNotificationTests(unittest.TestCase):
         import inspect
 
         # Info #10: setup_kde_hotkeys default cancel_binding uses DEFAULT_KDE_CANCEL_BINDING
-        sig = inspect.signature(linux_hotkeys.setup_kde_hotkeys)
+        sig = inspect.signature(linux_hotkeys_kde.setup_kde_hotkeys)
         self.assertEqual(sig.parameters["cancel_binding"].default, linux_env.DEFAULT_KDE_CANCEL_BINDING)
 
         with tempfile.TemporaryDirectory() as td:
@@ -4145,46 +4148,46 @@ class KdeHotkeysAndNotificationTests(unittest.TestCase):
                 "XDG_SESSION_TYPE": "wayland",
                 "PATH": "/usr/bin:/bin",
             }
-            t_file = kga_dir / linux_hotkeys.KDE_TOGGLE_COMPONENT
-            c_file = kga_dir / linux_hotkeys.KDE_CANCEL_COMPONENT
+            t_file = kga_dir / linux_env.KDE_TOGGLE_COMPONENT
+            c_file = kga_dir / linux_env.KDE_CANCEL_COMPONENT
 
             # 1. P0 #1: remove_kde_hotkeys & setup --no-cancel MUST NOT call unregister on unmanaged entries
             t_file.write_text("[Desktop Entry]\nType=Application\nName=UserToggle\nExec=/bin/true\n", encoding="utf-8")
             c_file.write_text("[Desktop Entry]\nType=Application\nName=UserCancel\nExec=/bin/true\n", encoding="utf-8")
             store = _FakeKGlobalAccelStore()
-            store.components[linux_hotkeys.KDE_TOGGLE_COMPONENT] = {
+            store.components[linux_env.KDE_TOGGLE_COMPONENT] = {
                 "friendly": "UserToggle",
                 "seqs": [(16777272, 0, 0, 0)],
             }
-            store.components[linux_hotkeys.KDE_CANCEL_COMPONENT] = {
+            store.components[linux_env.KDE_CANCEL_COMPONENT] = {
                 "friendly": "UserCancel",
                 "seqs": [(50331704, 0, 0, 0)],
             }
             with (
-                mock.patch("agent_voice_input.linux_hotkeys._resolve_gdbus_bin", return_value="/usr/bin/gdbus"),
-                mock.patch("agent_voice_input.linux_hotkeys.time.sleep", return_value=None),
+                mock.patch("agent_voice_input.linux_hotkeys_kde._resolve_gdbus_bin", return_value="/usr/bin/gdbus"),
+                mock.patch("agent_voice_input.linux_hotkeys_kde.time.sleep", return_value=None),
             ):
-                res_rm = linux_hotkeys.remove_kde_hotkeys(env=kde_env, run_fn=store.run)
+                res_rm = linux_hotkeys_kde.remove_kde_hotkeys(env=kde_env, run_fn=store.run)
                 self.assertTrue(res_rm["ok"], res_rm)
                 unreg_calls = [c for c in store.calls if c[0] == "unregister"]
                 self.assertEqual(len(unreg_calls), 0, f"unregister MUST NOT be called on unmanaged entries: {unreg_calls}")
                 self.assertTrue(t_file.is_file())
                 self.assertTrue(c_file.is_file())
-                self.assertIn(linux_hotkeys.KDE_TOGGLE_COMPONENT, store.components)
-                self.assertIn(linux_hotkeys.KDE_CANCEL_COMPONENT, store.components)
+                self.assertIn(linux_env.KDE_TOGGLE_COMPONENT, store.components)
+                self.assertIn(linux_env.KDE_CANCEL_COMPONENT, store.components)
 
                 # Now make toggle managed (or absent) while cancel remains unmanaged -> --no-cancel must refuse with 0 unregister calls
                 t_file.unlink()
-                store.components.pop(linux_hotkeys.KDE_TOGGLE_COMPONENT, None)
+                store.components.pop(linux_env.KDE_TOGGLE_COMPONENT, None)
                 store.calls.clear()
-                res_nc_unm = linux_hotkeys.setup_kde_hotkeys(
+                res_nc_unm = linux_hotkeys_kde.setup_kde_hotkeys(
                     binding="F9", cancel_binding=None, cli_path=fake_cli, env=kde_env, run_fn=store.run
                 )
                 self.assertFalse(res_nc_unm["ok"])
                 self.assertIn("unmanaged", res_nc_unm["error"].lower())
                 self.assertEqual([c for c in store.calls if c[0] == "unregister"], [])
                 self.assertTrue(c_file.is_file())
-                self.assertEqual(store.components[linux_hotkeys.KDE_CANCEL_COMPONENT]["seqs"], [(50331704, 0, 0, 0)])
+                self.assertEqual(store.components[linux_env.KDE_CANCEL_COMPONENT]["seqs"], [(50331704, 0, 0, 0)])
 
                 # Symlink on cancel desktop entry -> inspect_err rejects before unregister
                 c_file.unlink()
@@ -4192,22 +4195,22 @@ class KdeHotkeysAndNotificationTests(unittest.TestCase):
                 symlink_target.write_text("[Desktop Entry]\nType=Application\n", encoding="utf-8")
                 c_file.symlink_to(symlink_target)
                 store.calls.clear()
-                res_nc_sym = linux_hotkeys.setup_kde_hotkeys(
+                res_nc_sym = linux_hotkeys_kde.setup_kde_hotkeys(
                     binding="F9", cancel_binding=None, cli_path=fake_cli, env=kde_env, run_fn=store.run
                 )
                 self.assertFalse(res_nc_sym["ok"])
                 self.assertIn("symlink", res_nc_sym["error"].lower())
                 self.assertEqual([c for c in store.calls if c[0] == "unregister"], [])
                 store.calls.clear()
-                res_rm_sym = linux_hotkeys.remove_kde_hotkeys(env=kde_env, run_fn=store.run)
+                res_rm_sym = linux_hotkeys_kde.remove_kde_hotkeys(env=kde_env, run_fn=store.run)
                 self.assertFalse(res_rm_sym["ok"])
                 cancel_sym_unregs = [
-                    c for c in store.calls if c[0] == "unregister" and linux_hotkeys.KDE_CANCEL_COMPONENT in c[1][0]
+                    c for c in store.calls if c[0] == "unregister" and linux_env.KDE_CANCEL_COMPONENT in c[1][0]
                 ]
                 self.assertEqual(cancel_sym_unregs, [])
-                self.assertIn(linux_hotkeys.KDE_CANCEL_COMPONENT, store.components)
+                self.assertIn(linux_env.KDE_CANCEL_COMPONENT, store.components)
                 c_file.unlink()
-                store.components.pop(linux_hotkeys.KDE_CANCEL_COMPONENT, None)
+                store.components.pop(linux_env.KDE_CANCEL_COMPONENT, None)
 
                 # 2. P0/P1 #2: External multi-chord prefix conflict (Ctrl+K, Ctrl+C) clears key on setForeignShortcutKeys,
                 #    setup MUST detect readback failure AND restore original F9 binding!
@@ -4218,16 +4221,16 @@ class KdeHotkeysAndNotificationTests(unittest.TestCase):
                         ((ctrl_k, ctrl_c), ("kate.desktop", "comment", "Kate", "Comment"))
                     ]
                 )
-                res_init = linux_hotkeys.setup_kde_hotkeys(
+                res_init = linux_hotkeys_kde.setup_kde_hotkeys(
                     binding="F9", cancel_binding="Shift+F9", cli_path=fake_cli, env=kde_env, run_fn=store.run
                 )
                 self.assertTrue(res_init["ok"], res_init)
-                res_prefix = linux_hotkeys.setup_kde_hotkeys(
+                res_prefix = linux_hotkeys_kde.setup_kde_hotkeys(
                     binding="Ctrl+K", cancel_binding="Shift+F9", cli_path=fake_cli, env=kde_env, run_fn=store.run
                 )
                 self.assertFalse(res_prefix["ok"])
                 self.assertIn("readback", res_prefix["error"].lower())
-                st_after_prefix = linux_hotkeys.get_kde_hotkey_status(env=kde_env, run_fn=store.run)
+                st_after_prefix = linux_hotkeys_kde.get_kde_hotkey_status(env=kde_env, run_fn=store.run)
                 self.assertTrue(st_after_prefix["ok"])
                 self.assertEqual(st_after_prefix["toggle"]["binding"], "F9", "original F9 MUST be restored")
                 self.assertEqual(st_after_prefix["cancel"]["binding"], "Shift+F9")
@@ -4235,11 +4238,11 @@ class KdeHotkeysAndNotificationTests(unittest.TestCase):
                 # 3. P1 #3: setup --no-cancel MUST NOT swallow unregister or unlink failures
                 def _fail_cancel_unreg(cmd, **kw):
                     if "--method" in cmd and cmd[cmd.index("--method") + 1].endswith(".unregister"):
-                        if linux_hotkeys.KDE_CANCEL_COMPONENT in " ".join(cmd):
+                        if linux_env.KDE_CANCEL_COMPONENT in " ".join(cmd):
                             return subprocess.CompletedProcess(cmd, 1, "", "DBus.Error.NoReply")
                     return store.run(cmd, **kw)
 
-                res_nc_db_err = linux_hotkeys.setup_kde_hotkeys(
+                res_nc_db_err = linux_hotkeys_kde.setup_kde_hotkeys(
                     binding="F9", cancel_binding=None, cli_path=fake_cli, env=kde_env, run_fn=_fail_cancel_unreg
                 )
                 self.assertFalse(res_nc_db_err["ok"])
@@ -4249,11 +4252,11 @@ class KdeHotkeysAndNotificationTests(unittest.TestCase):
                 # Unexpected unregister stdout (not true/false) must also fail explicitly
                 def _bad_unreg_reply(cmd, **kw):
                     if "--method" in cmd and cmd[cmd.index("--method") + 1].endswith(".unregister"):
-                        if linux_hotkeys.KDE_CANCEL_COMPONENT in " ".join(cmd):
+                        if linux_env.KDE_CANCEL_COMPONENT in " ".join(cmd):
                             return subprocess.CompletedProcess(cmd, 0, "(garbage,)\n", "")
                     return store.run(cmd, **kw)
 
-                res_nc_bad_reply = linux_hotkeys.setup_kde_hotkeys(
+                res_nc_bad_reply = linux_hotkeys_kde.setup_kde_hotkeys(
                     binding="F9", cancel_binding=None, cli_path=fake_cli, env=kde_env, run_fn=_bad_unreg_reply
                 )
                 self.assertFalse(res_nc_bad_reply["ok"])
@@ -4268,7 +4271,7 @@ class KdeHotkeysAndNotificationTests(unittest.TestCase):
                     orig_unlink(self_path, *args, **kwargs)
 
                 with mock.patch.object(Path, "unlink", _fail_cancel_unlink):
-                    res_nc_unlink_err = linux_hotkeys.setup_kde_hotkeys(
+                    res_nc_unlink_err = linux_hotkeys_kde.setup_kde_hotkeys(
                         binding="F9", cancel_binding=None, cli_path=fake_cli, env=kde_env, run_fn=store.run
                     )
                 self.assertFalse(res_nc_unlink_err["ok"])
@@ -4276,7 +4279,7 @@ class KdeHotkeysAndNotificationTests(unittest.TestCase):
 
                 # Re-register cancel cleanly before testing P1 #4 (KF5 GC completes between invocations)
                 store.unloading_polls.clear()
-                res_re = linux_hotkeys.setup_kde_hotkeys(
+                res_re = linux_hotkeys_kde.setup_kde_hotkeys(
                     binding="F9", cancel_binding="Shift+F9", cli_path=fake_cli, env=kde_env, run_fn=store.run
                 )
                 self.assertTrue(res_re["ok"], res_re)
@@ -4285,26 +4288,26 @@ class KdeHotkeysAndNotificationTests(unittest.TestCase):
                 #    unregister cancel and MUST restore toggle's old F9 binding!
                 store.calls.clear()
                 with mock.patch(
-                    "agent_voice_input.linux_hotkeys._atomic_write_kde_desktop_file",
+                    "agent_voice_input.linux_hotkeys_kde._atomic_write_kde_desktop_file",
                     side_effect=OSError("No space left on device"),
                 ):
-                    res_enospc = linux_hotkeys.setup_kde_hotkeys(
+                    res_enospc = linux_hotkeys_kde.setup_kde_hotkeys(
                         binding="F9", cancel_binding="Shift+F9", cli_path=fake_cli_v2, env=kde_env, run_fn=store.run
                     )
                 self.assertFalse(res_enospc["ok"])
                 self.assertIn("no space", res_enospc["error"].lower())
                 cancel_unregs = [
-                    a for m, a in store.calls if m == "unregister" and linux_hotkeys.KDE_CANCEL_COMPONENT in a[0]
+                    a for m, a in store.calls if m == "unregister" and linux_env.KDE_CANCEL_COMPONENT in a[0]
                 ]
                 self.assertEqual(cancel_unregs, [], "cancel slot must not be pre-unregistered when toggle write fails")
-                st_after_enospc = linux_hotkeys.get_kde_hotkey_status(env=kde_env, run_fn=store.run)
+                st_after_enospc = linux_hotkeys_kde.get_kde_hotkey_status(env=kde_env, run_fn=store.run)
                 self.assertTrue(st_after_enospc["configured"])
                 self.assertEqual(st_after_enospc["toggle"]["binding"], "F9")
                 self.assertEqual(st_after_enospc["cancel"]["binding"], "Shift+F9")
                 self.assertEqual(
                     linux_env.parse_desktop_exec_line(t_file.read_text(encoding="utf-8")),
                     linux_env.format_kde_exec_line(
-                        linux_hotkeys.build_hotkey_argv(
+                        linux_hotkeys_common.build_hotkey_argv(
                             ["toggle", "--desktop-hotkey"], env=kde_env, cli_path=fake_cli
                         )
                     ),
@@ -4314,31 +4317,31 @@ class KdeHotkeysAndNotificationTests(unittest.TestCase):
                 # Second slot fails during Exec= update -> toggle keeps v2, cancel restored to v1 + Shift+F9
                 def _fail_cancel_set(cmd, **kw):
                     if "--method" in cmd and cmd[cmd.index("--method") + 1].endswith(".setForeignShortcutKeys"):
-                        if linux_hotkeys.KDE_CANCEL_COMPONENT in " ".join(cmd) and str(fake_cli_v2) in c_file.read_text(encoding="utf-8"):
+                        if linux_env.KDE_CANCEL_COMPONENT in " ".join(cmd) and str(fake_cli_v2) in c_file.read_text(encoding="utf-8"):
                             return subprocess.CompletedProcess(cmd, 1, "", "simulated cancel set fail")
                     return store.run(cmd, **kw)
 
-                res_c_fail = linux_hotkeys.setup_kde_hotkeys(
+                res_c_fail = linux_hotkeys_kde.setup_kde_hotkeys(
                     binding="F9", cancel_binding="Shift+F9", cli_path=fake_cli_v2, env=kde_env, run_fn=_fail_cancel_set
                 )
                 self.assertFalse(res_c_fail["ok"])
-                st_partial = linux_hotkeys.get_kde_hotkey_status(env=kde_env, run_fn=store.run)
+                st_partial = linux_hotkeys_kde.get_kde_hotkey_status(env=kde_env, run_fn=store.run)
                 self.assertEqual(st_partial["toggle"]["binding"], "F9")
                 self.assertEqual(st_partial["cancel"]["binding"], "Shift+F9", "cancel slot MUST be restored on failure")
                 self.assertEqual(
                     linux_env.parse_desktop_exec_line(c_file.read_text(encoding="utf-8")),
                     linux_env.format_kde_exec_line(
-                        linux_hotkeys.build_hotkey_argv(["cancel"], env=kde_env, cli_path=fake_cli)
+                        linux_hotkeys_common.build_hotkey_argv(["cancel"], env=kde_env, cli_path=fake_cli)
                     ),
                 )
                 self.assertNotIn(str(fake_cli_v2), c_file.read_text(encoding="utf-8"))
 
                 # Cross-slot swap (F9 <-> Shift+F9) succeeds AND rolls back cleanly if second slot fails
-                res_swap = linux_hotkeys.setup_kde_hotkeys(
+                res_swap = linux_hotkeys_kde.setup_kde_hotkeys(
                     binding="Shift+F9", cancel_binding="F9", cli_path=fake_cli_v2, env=kde_env, run_fn=store.run
                 )
                 self.assertTrue(res_swap["ok"], res_swap)
-                st_swapped = linux_hotkeys.get_kde_hotkey_status(env=kde_env, run_fn=store.run)
+                st_swapped = linux_hotkeys_kde.get_kde_hotkey_status(env=kde_env, run_fn=store.run)
                 self.assertEqual(st_swapped["toggle"]["binding"], "Shift+F9")
                 self.assertEqual(st_swapped["cancel"]["binding"], "F9")
 
@@ -4349,25 +4352,25 @@ class KdeHotkeysAndNotificationTests(unittest.TestCase):
                         swap_fail_once["armed"]
                         and "--method" in cmd
                         and cmd[cmd.index("--method") + 1].endswith(".setForeignShortcutKeys")
-                        and linux_hotkeys.KDE_CANCEL_COMPONENT in " ".join(cmd)
+                        and linux_env.KDE_CANCEL_COMPONENT in " ".join(cmd)
                     ):
                         swap_fail_once["armed"] = False
                         return subprocess.CompletedProcess(cmd, 1, "", "swap second slot error")
                     return store.run(cmd, **kw)
 
-                res_swap_rb = linux_hotkeys.setup_kde_hotkeys(
+                res_swap_rb = linux_hotkeys_kde.setup_kde_hotkeys(
                     binding="F9", cancel_binding="Shift+F9", cli_path=fake_cli_v2, env=kde_env, run_fn=_fail_second_swap_slot
                 )
                 self.assertFalse(res_swap_rb["ok"])
-                st_swap_rb = linux_hotkeys.get_kde_hotkey_status(env=kde_env, run_fn=store.run)
+                st_swap_rb = linux_hotkeys_kde.get_kde_hotkey_status(env=kde_env, run_fn=store.run)
                 self.assertEqual(st_swap_rb["toggle"]["binding"], "Shift+F9")
                 self.assertEqual(st_swap_rb["cancel"]["binding"], "F9")
 
                 # 5. P2 #8: Unmapped media key & multi-chord sequence in Plasma -> status/HUD stay registered & intact
                 media_key = 0x01000080
-                store.components[linux_hotkeys.KDE_TOGGLE_COMPONENT]["seqs"] = [(media_key, 0, 0, 0)]
-                store.components[linux_hotkeys.KDE_CANCEL_COMPONENT]["seqs"] = [(ctrl_k, ctrl_c, 0, 0)]
-                st_custom = linux_hotkeys.get_kde_hotkey_status(env=kde_env, run_fn=store.run)
+                store.components[linux_env.KDE_TOGGLE_COMPONENT]["seqs"] = [(media_key, 0, 0, 0)]
+                store.components[linux_env.KDE_CANCEL_COMPONENT]["seqs"] = [(ctrl_k, ctrl_c, 0, 0)]
+                st_custom = linux_hotkeys_kde.get_kde_hotkey_status(env=kde_env, run_fn=store.run)
                 self.assertTrue(st_custom["ok"], st_custom)
                 self.assertTrue(st_custom["configured"])
                 self.assertTrue(st_custom["toggle"]["registered"])
@@ -4408,28 +4411,28 @@ class KdeHotkeysAndNotificationTests(unittest.TestCase):
                 "XDG_SESSION_TYPE": "wayland",
                 "PATH": "/usr/bin:/bin",
             }
-            t_file = kga_dir / linux_hotkeys.KDE_TOGGLE_COMPONENT
-            c_file = kga_dir / linux_hotkeys.KDE_CANCEL_COMPONENT
+            t_file = kga_dir / linux_env.KDE_TOGGLE_COMPONENT
+            c_file = kga_dir / linux_env.KDE_CANCEL_COMPONENT
 
             with (
-                mock.patch("agent_voice_input.linux_hotkeys._resolve_gdbus_bin", return_value="/usr/bin/gdbus"),
-                mock.patch("agent_voice_input.linux_hotkeys.time.sleep", return_value=None),
+                mock.patch("agent_voice_input.linux_hotkeys_kde._resolve_gdbus_bin", return_value="/usr/bin/gdbus"),
+                mock.patch("agent_voice_input.linux_hotkeys_kde.time.sleep", return_value=None),
             ):
                 # 1. R2 P0 #1: One-way steal (toggle steals cancel's Shift+F9) + Exec= change;
                 #    cancel is pre-unloaded, then toggle unregister fails -> MUST restore cancel & keep toggle!
                 store = _FakeKGlobalAccelStore()
-                res_seed = linux_hotkeys.setup_kde_hotkeys(
+                res_seed = linux_hotkeys_kde.setup_kde_hotkeys(
                     binding="F9", cancel_binding="Shift+F9", cli_path=fake_cli, env=kde_env, run_fn=store.run
                 )
                 self.assertTrue(res_seed["ok"], res_seed)
 
                 def _fail_toggle_unreg_only(cmd: list[str], **kw: Any) -> subprocess.CompletedProcess[str]:
                     if "--method" in cmd and cmd[cmd.index("--method") + 1].endswith(".unregister"):
-                        if linux_hotkeys.KDE_TOGGLE_COMPONENT in " ".join(cmd):
+                        if linux_env.KDE_TOGGLE_COMPONENT in " ".join(cmd):
                             return subprocess.CompletedProcess(cmd, 1, "", "DBus.Error.NoReply")
                     return store.run(cmd, **kw)
 
-                res_p0 = linux_hotkeys.setup_kde_hotkeys(
+                res_p0 = linux_hotkeys_kde.setup_kde_hotkeys(
                     binding="Shift+F9",
                     cancel_binding="F10",
                     cli_path=fake_cli_v2,
@@ -4438,7 +4441,7 @@ class KdeHotkeysAndNotificationTests(unittest.TestCase):
                 )
                 self.assertFalse(res_p0["ok"])
                 self.assertIn("failed unregistering", res_p0["error"].lower())
-                st_p0 = linux_hotkeys.get_kde_hotkey_status(env=kde_env, run_fn=store.run)
+                st_p0 = linux_hotkeys_kde.get_kde_hotkey_status(env=kde_env, run_fn=store.run)
                 self.assertTrue(st_p0["configured"])
                 self.assertEqual(st_p0["toggle"]["binding"], "F9")
                 self.assertEqual(st_p0["cancel"]["binding"], "Shift+F9", "pre_unloaded cancel MUST be restored")
@@ -4452,14 +4455,14 @@ class KdeHotkeysAndNotificationTests(unittest.TestCase):
                         drop_once["armed"]
                         and "--method" in cmd
                         and cmd[cmd.index("--method") + 1].endswith(".unregister")
-                        and linux_hotkeys.KDE_TOGGLE_COMPONENT in " ".join(cmd)
+                        and linux_env.KDE_TOGGLE_COMPONENT in " ".join(cmd)
                     ):
                         drop_once["armed"] = False
                         store.run(cmd, **kw)
                         return subprocess.CompletedProcess(cmd, 1, "", "DBus.Error.NoReply")
                     return store.run(cmd, **kw)
 
-                res_p0_drop = linux_hotkeys.setup_kde_hotkeys(
+                res_p0_drop = linux_hotkeys_kde.setup_kde_hotkeys(
                     binding="Shift+F9",
                     cancel_binding="F10",
                     cli_path=fake_cli_v2,
@@ -4468,7 +4471,7 @@ class KdeHotkeysAndNotificationTests(unittest.TestCase):
                 )
                 self.assertFalse(res_p0_drop["ok"])
                 self.assertNotIn("rollback incomplete", res_p0_drop["error"].lower())
-                st_p0_drop = linux_hotkeys.get_kde_hotkey_status(env=kde_env, run_fn=store.run)
+                st_p0_drop = linux_hotkeys_kde.get_kde_hotkey_status(env=kde_env, run_fn=store.run)
                 self.assertEqual(st_p0_drop["toggle"]["binding"], "F9")
                 self.assertEqual(st_p0_drop["cancel"]["binding"], "Shift+F9")
 
@@ -4491,7 +4494,7 @@ class KdeHotkeysAndNotificationTests(unittest.TestCase):
                         return subprocess.CompletedProcess(cmd, 1, "", "DBus.Error.NoReply")
                     return store2.run(cmd, **kw)
 
-                res_p1_keep = linux_hotkeys.setup_kde_hotkeys(
+                res_p1_keep = linux_hotkeys_kde.setup_kde_hotkeys(
                     binding="F9",
                     cancel_binding="Shift+F9",
                     cli_path=fake_cli,
@@ -4505,10 +4508,10 @@ class KdeHotkeysAndNotificationTests(unittest.TestCase):
                     "managed .desktop MUST be kept when fresh-install rollback unregister fails",
                 )
                 # Subsequent `hotkey remove` can now cleanly remove both remote shortcut and .desktop
-                res_cleanup = linux_hotkeys.remove_kde_hotkeys(env=kde_env, run_fn=store2.run)
+                res_cleanup = linux_hotkeys_kde.remove_kde_hotkeys(env=kde_env, run_fn=store2.run)
                 self.assertTrue(res_cleanup["ok"], res_cleanup)
                 self.assertFalse(t_file.is_file())
-                self.assertNotIn(linux_hotkeys.KDE_TOGGLE_COMPONENT, store2.components)
+                self.assertNotIn(linux_env.KDE_TOGGLE_COMPONENT, store2.components)
 
                 # Contrast: when rollback unregister succeeds, fresh-install .desktop IS unlinked cleanly
                 store2.unloading_polls.clear()
@@ -4524,7 +4527,7 @@ class KdeHotkeysAndNotificationTests(unittest.TestCase):
                         return subprocess.CompletedProcess(cmd, 1, "", "DBus.Error.NoReply")
                     return store2.run(cmd, **kw)
 
-                res_p1_del = linux_hotkeys.setup_kde_hotkeys(
+                res_p1_del = linux_hotkeys_kde.setup_kde_hotkeys(
                     binding="F9",
                     cancel_binding="Shift+F9",
                     cli_path=fake_cli,
@@ -4534,22 +4537,22 @@ class KdeHotkeysAndNotificationTests(unittest.TestCase):
                 self.assertFalse(res_p1_del["ok"])
                 self.assertNotIn("rollback incomplete", res_p1_del["error"].lower())
                 self.assertFalse(t_file.is_file(), "managed .desktop should be unlinked once unregister succeeds")
-                self.assertNotIn(linux_hotkeys.KDE_TOGGLE_COMPONENT, store2.components)
+                self.assertNotIn(linux_env.KDE_TOGGLE_COMPONENT, store2.components)
 
                 # 3. R2 P1 #3: Existing managed .desktop with EMPTY (disabled) bindings snapshot ->
                 #    if readback fails after setForeignShortcutKeys, rollback MUST clear keys (@a(ai) [])!
                 store3 = _FakeKGlobalAccelStore()
-                res_seed3 = linux_hotkeys.setup_kde_hotkeys(
+                res_seed3 = linux_hotkeys_kde.setup_kde_hotkeys(
                     binding="F9", cancel_binding="Shift+F9", cli_path=fake_cli, env=kde_env, run_fn=store3.run
                 )
                 self.assertTrue(res_seed3["ok"], res_seed3)
                 # Simulate user clearing toggle binding in Plasma System Settings while keeping managed .desktop
-                store3.components[linux_hotkeys.KDE_TOGGLE_COMPONENT]["seqs"] = []
+                store3.components[linux_env.KDE_TOGGLE_COMPONENT]["seqs"] = []
                 empty_rb_armed = {"fail_once": False}
 
                 def _fail_first_readback_after_set(cmd: list[str], **kw: Any) -> subprocess.CompletedProcess[str]:
                     m = cmd[cmd.index("--method") + 1].rsplit(".", 1)[-1]
-                    if m == "setForeignShortcutKeys" and linux_hotkeys.KDE_TOGGLE_COMPONENT in " ".join(cmd):
+                    if m == "setForeignShortcutKeys" and linux_env.KDE_TOGGLE_COMPONENT in " ".join(cmd):
                         if "@a(ai) []" not in " ".join(cmd):
                             empty_rb_armed["fail_once"] = True
                         return store3.run(cmd, **kw)
@@ -4558,7 +4561,7 @@ class KdeHotkeysAndNotificationTests(unittest.TestCase):
                         return subprocess.CompletedProcess(cmd, 1, "", "DBus.Error.NoReply")
                     return store3.run(cmd, **kw)
 
-                res_empty_rb = linux_hotkeys.setup_kde_hotkeys(
+                res_empty_rb = linux_hotkeys_kde.setup_kde_hotkeys(
                     binding="F9",
                     cancel_binding="Shift+F9",
                     cli_path=fake_cli,
@@ -4566,7 +4569,7 @@ class KdeHotkeysAndNotificationTests(unittest.TestCase):
                     run_fn=_fail_first_readback_after_set,
                 )
                 self.assertFalse(res_empty_rb["ok"])
-                st_empty_after = linux_hotkeys.get_kde_hotkey_status(env=kde_env, run_fn=store3.run)
+                st_empty_after = linux_hotkeys_kde.get_kde_hotkey_status(env=kde_env, run_fn=store3.run)
                 self.assertTrue(st_empty_after["ok"])
                 self.assertFalse(
                     st_empty_after["toggle"]["registered"],
@@ -4583,7 +4586,7 @@ class KdeHotkeysAndNotificationTests(unittest.TestCase):
                 caller_deadline = 104.0  # 4s total -> 1s rollback reserve, forward_deadline=103.0
                 observed_timeouts: list[tuple[str, float, float]] = []
                 store4 = _FakeKGlobalAccelStore()
-                res_seed4 = linux_hotkeys.setup_kde_hotkeys(
+                res_seed4 = linux_hotkeys_kde.setup_kde_hotkeys(
                     binding="F9", cancel_binding="Shift+F9", cli_path=fake_cli, env=kde_env, run_fn=store4.run
                 )
                 self.assertTrue(res_seed4["ok"], res_seed4)
@@ -4599,8 +4602,8 @@ class KdeHotkeysAndNotificationTests(unittest.TestCase):
                         fake_clock["t"] = 103.1
                     return store4.run(cmd, **kw)
 
-                with mock.patch("agent_voice_input.linux_hotkeys.time.monotonic", side_effect=lambda: fake_clock["t"]):
-                    res_dl = linux_hotkeys.setup_kde_hotkeys(
+                with mock.patch("agent_voice_input.linux_hotkeys_kde.time.monotonic", side_effect=lambda: fake_clock["t"]):
+                    res_dl = linux_hotkeys_kde.setup_kde_hotkeys(
                         binding="F8",
                         cancel_binding="Shift+F9",
                         cli_path=fake_cli,
@@ -4617,7 +4620,7 @@ class KdeHotkeysAndNotificationTests(unittest.TestCase):
                         f"{m_name} timeout={t_out} at t={call_t} exceeded caller deadline {caller_deadline}",
                     )
                 # Confirm rollback actually ran inside the reserved [103.1, 104.0] window and restored F9
-                st_dl = linux_hotkeys.get_kde_hotkey_status(env=kde_env, run_fn=store4.run)
+                st_dl = linux_hotkeys_kde.get_kde_hotkey_status(env=kde_env, run_fn=store4.run)
                 self.assertEqual(st_dl["toggle"]["binding"], "F9")
 
     def test_kde_r3_state_driven_rollback_half_unloaded_swap_new_slot_and_empty_exec(self) -> None:
@@ -4640,17 +4643,17 @@ class KdeHotkeysAndNotificationTests(unittest.TestCase):
                 "XDG_SESSION_TYPE": "wayland",
                 "PATH": "/usr/bin:/bin",
             }
-            t_file = kga_dir / linux_hotkeys.KDE_TOGGLE_COMPONENT
-            c_file = kga_dir / linux_hotkeys.KDE_CANCEL_COMPONENT
+            t_file = kga_dir / linux_env.KDE_TOGGLE_COMPONENT
+            c_file = kga_dir / linux_env.KDE_CANCEL_COMPONENT
 
             with (
-                mock.patch("agent_voice_input.linux_hotkeys._resolve_gdbus_bin", return_value="/usr/bin/gdbus"),
-                mock.patch("agent_voice_input.linux_hotkeys.time.sleep", return_value=None),
+                mock.patch("agent_voice_input.linux_hotkeys_kde._resolve_gdbus_bin", return_value="/usr/bin/gdbus"),
+                mock.patch("agent_voice_input.linux_hotkeys_kde.time.sleep", return_value=None),
             ):
                 # 1. R3 P0: Half-unloaded KF5 window (_launch deleted, component STILL present
                 #    for multiple getComponent polls) after unregister reply is lost.
                 store_p0 = _FakeKGlobalAccelStore(unload_polls_before_gone=2)
-                res_seed = linux_hotkeys.setup_kde_hotkeys(
+                res_seed = linux_hotkeys_kde.setup_kde_hotkeys(
                     binding="F9", cancel_binding="Shift+F9", cli_path=fake_cli, env=kde_env, run_fn=store_p0.run
                 )
                 self.assertTrue(res_seed["ok"], res_seed)
@@ -4665,7 +4668,7 @@ class KdeHotkeysAndNotificationTests(unittest.TestCase):
                     if (
                         drop_p0["armed"]
                         and m == "unregister"
-                        and linux_hotkeys.KDE_TOGGLE_COMPONENT in " ".join(cmd)
+                        and linux_env.KDE_TOGGLE_COMPONENT in " ".join(cmd)
                         and "'_launch'" in cmd
                     ):
                         drop_p0["armed"] = False
@@ -4674,7 +4677,7 @@ class KdeHotkeysAndNotificationTests(unittest.TestCase):
                         return subprocess.CompletedProcess(cmd, 1, "", "DBus.Error.NoReply")
                     return store_p0.run(cmd, **kw)
 
-                res_p0 = linux_hotkeys.setup_kde_hotkeys(
+                res_p0 = linux_hotkeys_kde.setup_kde_hotkeys(
                     binding="Shift+F9",
                     cancel_binding="F10",
                     cli_path=fake_cli_v2,
@@ -4683,12 +4686,12 @@ class KdeHotkeysAndNotificationTests(unittest.TestCase):
                 )
                 self.assertFalse(res_p0["ok"])
                 self.assertNotIn("rollback incomplete", res_p0["error"].lower())
-                st_p0 = linux_hotkeys.get_kde_hotkey_status(env=kde_env, run_fn=store_p0.run)
+                st_p0 = linux_hotkeys_kde.get_kde_hotkey_status(env=kde_env, run_fn=store_p0.run)
                 self.assertEqual(st_p0["toggle"]["binding"], "F9", "toggle F9 MUST be restored after half-unloaded GC")
                 self.assertEqual(st_p0["cancel"]["binding"], "Shift+F9")
                 # Verify rollback waited for getComponent(NoSuchComponent) before doRegister on toggle
                 toggle_methods = [
-                    m for m, a in store_p0.calls if any(linux_hotkeys.KDE_TOGGLE_COMPONENT in x for x in a)
+                    m for m, a in store_p0.calls if any(linux_env.KDE_TOGGLE_COMPONENT in x for x in a)
                 ]
                 self.assertIn("getComponent", toggle_methods)
                 self.assertIn("doRegister", toggle_methods)
@@ -4696,7 +4699,7 @@ class KdeHotkeysAndNotificationTests(unittest.TestCase):
 
                 # Same half-unloaded window when component never unloads before deadline -> MUST name the slot
                 store_p0_stuck = _FakeKGlobalAccelStore(unload_polls_before_gone=999)
-                res_seed_s = linux_hotkeys.setup_kde_hotkeys(
+                res_seed_s = linux_hotkeys_kde.setup_kde_hotkeys(
                     binding="F9", cancel_binding="Shift+F9", cli_path=fake_cli, env=kde_env, run_fn=store_p0_stuck.run
                 )
                 self.assertTrue(res_seed_s["ok"], res_seed_s)
@@ -4709,7 +4712,7 @@ class KdeHotkeysAndNotificationTests(unittest.TestCase):
                     if (
                         drop_stuck["armed"]
                         and m == "unregister"
-                        and linux_hotkeys.KDE_TOGGLE_COMPONENT in " ".join(cmd)
+                        and linux_env.KDE_TOGGLE_COMPONENT in " ".join(cmd)
                         and "'_launch'" in cmd
                     ):
                         drop_stuck["armed"] = False
@@ -4717,8 +4720,8 @@ class KdeHotkeysAndNotificationTests(unittest.TestCase):
                         return subprocess.CompletedProcess(cmd, 1, "", "DBus.Error.NoReply")
                     return store_p0_stuck.run(cmd, **kw)
 
-                with mock.patch("agent_voice_input.linux_hotkeys.time.monotonic", side_effect=lambda: fake_clock["t"]):
-                    res_stuck = linux_hotkeys.setup_kde_hotkeys(
+                with mock.patch("agent_voice_input.linux_hotkeys_kde.time.monotonic", side_effect=lambda: fake_clock["t"]):
+                    res_stuck = linux_hotkeys_kde.setup_kde_hotkeys(
                         binding="F9",
                         cancel_binding="Shift+F9",
                         cli_path=fake_cli_v2,
@@ -4728,7 +4731,7 @@ class KdeHotkeysAndNotificationTests(unittest.TestCase):
                     )
                 self.assertFalse(res_stuck["ok"])
                 self.assertIn("rollback incomplete", res_stuck["error"].lower())
-                self.assertIn(linux_hotkeys.KDE_TOGGLE_COMPONENT, res_stuck["error"])
+                self.assertIn(linux_env.KDE_TOGGLE_COMPONENT, res_stuck["error"])
 
                 # 2. R3 P1: Swap rollback where ONLY cancel existed beforehand (toggle is brand-new,
                 #    existed=False), toggle steals cancel's Shift+F9 and succeeds, then cancel fails
@@ -4736,25 +4739,25 @@ class KdeHotkeysAndNotificationTests(unittest.TestCase):
                 t_file.unlink(missing_ok=True)
                 c_file.unlink(missing_ok=True)
                 store_p1 = _FakeKGlobalAccelStore()
-                res_seed_p1 = linux_hotkeys.setup_kde_hotkeys(
+                res_seed_p1 = linux_hotkeys_kde.setup_kde_hotkeys(
                     binding="F9", cancel_binding="Shift+F9", cli_path=fake_cli, env=kde_env, run_fn=store_p1.run
                 )
                 self.assertTrue(res_seed_p1["ok"], res_seed_p1)
                 # Simulate prior partial cleanup where toggle was removed but cancel remained
                 t_file.unlink()
-                store_p1.components.pop(linux_hotkeys.KDE_TOGGLE_COMPONENT, None)
+                store_p1.components.pop(linux_env.KDE_TOGGLE_COMPONENT, None)
                 store_p1.unloading_polls.clear()
 
                 def _swap_new_toggle_fail_cancel_and_unreg(cmd: list[str], **kw: Any) -> subprocess.CompletedProcess[str]:
                     m = cmd[cmd.index("--method") + 1].rsplit(".", 1)[-1]
                     joined = " ".join(cmd)
-                    if m == "setForeignShortcutKeys" and linux_hotkeys.KDE_CANCEL_COMPONENT in joined:
+                    if m == "setForeignShortcutKeys" and linux_env.KDE_CANCEL_COMPONENT in joined:
                         return subprocess.CompletedProcess(cmd, 1, "", "simulated cancel set error")
-                    if m == "unregister" and linux_hotkeys.KDE_TOGGLE_COMPONENT in joined and "'_launch'" in cmd:
+                    if m == "unregister" and linux_env.KDE_TOGGLE_COMPONENT in joined and "'_launch'" in cmd:
                         return subprocess.CompletedProcess(cmd, 1, "", "DBus.Error.NoReply")
                     return store_p1.run(cmd, **kw)
 
-                res_p1 = linux_hotkeys.setup_kde_hotkeys(
+                res_p1 = linux_hotkeys_kde.setup_kde_hotkeys(
                     binding="Shift+F9",
                     cancel_binding="F10",
                     cli_path=fake_cli,
@@ -4768,7 +4771,7 @@ class KdeHotkeysAndNotificationTests(unittest.TestCase):
                     "brand-new toggle .desktop MUST be preserved when swap rollback unregister fails",
                 )
                 # Subsequent `hotkey remove` can cleanly unregister & delete the preserved file
-                res_p1_rm = linux_hotkeys.remove_kde_hotkeys(env=kde_env, run_fn=store_p1.run)
+                res_p1_rm = linux_hotkeys_kde.remove_kde_hotkeys(env=kde_env, run_fn=store_p1.run)
                 self.assertTrue(res_p1_rm["ok"], res_p1_rm)
                 self.assertFalse(t_file.exists())
                 self.assertFalse(c_file.exists())
@@ -4776,18 +4779,18 @@ class KdeHotkeysAndNotificationTests(unittest.TestCase):
                 # 3. R3 Item 3: Empty-snapshot slot + Exec= update + rollback unregister fails ->
                 #    MUST still clear newly written key via @a(ai) [] so new key does not stay active!
                 store_emp = _FakeKGlobalAccelStore()
-                res_seed_e = linux_hotkeys.setup_kde_hotkeys(
+                res_seed_e = linux_hotkeys_kde.setup_kde_hotkeys(
                     binding="F9", cancel_binding="Shift+F9", cli_path=fake_cli, env=kde_env, run_fn=store_emp.run
                 )
                 self.assertTrue(res_seed_e["ok"], res_seed_e)
                 # User disabled toggle shortcut while keeping managed .desktop
-                store_emp.components[linux_hotkeys.KDE_TOGGLE_COMPONENT]["seqs"] = []
+                store_emp.components[linux_env.KDE_TOGGLE_COMPONENT]["seqs"] = []
                 emp_state = {"after_set": False}
 
                 def _empty_exec_fail_readback_and_rb_unreg(cmd: list[str], **kw: Any) -> subprocess.CompletedProcess[str]:
                     m = cmd[cmd.index("--method") + 1].rsplit(".", 1)[-1]
                     joined = " ".join(cmd)
-                    if m == "setForeignShortcutKeys" and linux_hotkeys.KDE_TOGGLE_COMPONENT in joined:
+                    if m == "setForeignShortcutKeys" and linux_env.KDE_TOGGLE_COMPONENT in joined:
                         if "@a(ai) []" not in joined:
                             emp_state["after_set"] = True
                         return store_emp.run(cmd, **kw)
@@ -4796,7 +4799,7 @@ class KdeHotkeysAndNotificationTests(unittest.TestCase):
                         return subprocess.CompletedProcess(cmd, 1, "", "DBus.Error.NoReply")
                     if (
                         m == "unregister"
-                        and linux_hotkeys.KDE_TOGGLE_COMPONENT in joined
+                        and linux_env.KDE_TOGGLE_COMPONENT in joined
                         and "'_launch'" in cmd
                         and str(fake_cli_v2) in t_file.read_text(encoding="utf-8")
                     ):
@@ -4804,7 +4807,7 @@ class KdeHotkeysAndNotificationTests(unittest.TestCase):
                         return subprocess.CompletedProcess(cmd, 1, "", "DBus.Error.NoReply")
                     return store_emp.run(cmd, **kw)
 
-                res_emp = linux_hotkeys.setup_kde_hotkeys(
+                res_emp = linux_hotkeys_kde.setup_kde_hotkeys(
                     binding="F9",
                     cancel_binding="Shift+F9",
                     cli_path=fake_cli_v2,
@@ -4813,7 +4816,7 @@ class KdeHotkeysAndNotificationTests(unittest.TestCase):
                 )
                 self.assertFalse(res_emp["ok"])
                 self.assertIn("rollback incomplete", res_emp["error"].lower())
-                st_emp = linux_hotkeys.get_kde_hotkey_status(env=kde_env, run_fn=store_emp.run)
+                st_emp = linux_hotkeys_kde.get_kde_hotkey_status(env=kde_env, run_fn=store_emp.run)
                 self.assertFalse(
                     st_emp["toggle"]["registered"],
                     "newly written F9 MUST be cleared even when Exec= rollback unregister fails",

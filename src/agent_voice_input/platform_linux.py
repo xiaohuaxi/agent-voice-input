@@ -77,17 +77,8 @@ from .linux_env import (
     resolve_x11_socket_path,
     select_pulse_input_source,
 )
-from .linux_hotkeys import (
-    get_gnome_hotkey_status,
-    get_kde_hotkey_status,
-    get_linux_hotkey_status,
-    remove_gnome_hotkeys,
-    remove_kde_hotkeys,
-    remove_linux_hotkeys,
-    setup_gnome_hotkeys,
-    setup_kde_hotkeys,
-    setup_linux_hotkeys,
-)
+from .linux_hotkeys_gnome import get_gnome_hotkey_status
+from .linux_hotkeys_kde import get_kde_hotkey_status
 from .ffmpeg_recorder import FfmpegWavRecorder, classify_ffmpeg_startup_error
 from .platform_common import (
     ForegroundWindow,
