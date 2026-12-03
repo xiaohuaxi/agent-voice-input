@@ -2437,6 +2437,18 @@ def classify_delivered_commit_hud(
     return delivery_failed, eff_skip, hud_st, beep_k
 
 
+def _has_window_identity(win: ForegroundWindow | None) -> bool:
+    return win is not None and bool(
+        win.hwnd > 0
+        or win.process
+        or win.bundle_id
+        or win.title
+        or win.surface_id
+        or win.tty
+        or win.tmux_pane
+    )
+
+
 class _OriginWindowProbe:
     """Cancellable background foreground-window resolver started alongside recording start."""
 
@@ -2475,9 +2487,8 @@ class _OriginWindowProbe:
             self._immediate = trigger_win
             return
         has_resolver = callable(self._resolver)
-        if not has_resolver and trigger_win is not None and (
-            trigger_win.title or trigger_win.process or trigger_win.hwnd
-        ):
+        if not has_resolver and _has_window_identity(trigger_win):
+            assert trigger_win is not None
             self._immediate = self._apply_conflict_check(trigger_win)
             return
 
@@ -2525,7 +2536,21 @@ class _OriginWindowProbe:
         tw = self._trigger_win
         if tw is not None and not win_now.origin_drifted:
             conflict_fn = getattr(self._platform, "origin_resolution_conflicted", None)
-            if callable(conflict_fn) and conflict_fn(tw, win_now):
+            if callable(conflict_fn):
+                if conflict_fn(tw, win_now):
+                    return replace(tw, origin_drifted=True)
+            elif (
+                (tw.hwnd > 0 and win_now.hwnd > 0 and tw.hwnd != win_now.hwnd)
+                or (tw.bundle_id and win_now.bundle_id and tw.bundle_id.lower() != win_now.bundle_id.lower())
+                or (
+                    not (tw.bundle_id and win_now.bundle_id)
+                    and tw.process
+                    and win_now.process
+                    and tw.process.lower() != win_now.process.lower()
+                )
+                or (tw.surface_id and win_now.surface_id and tw.surface_id != win_now.surface_id)
+                or (tw.tmux_pane and (not win_now.tmux_pane or tw.tmux_pane != win_now.tmux_pane))
+            ):
                 return replace(tw, origin_drifted=True)
         return win_now
 
@@ -2534,18 +2559,8 @@ class _OriginWindowProbe:
     ) -> ForegroundWindow:
         if sampled is None:
             return self._drifted_fallback()
-        if require_identity:
-            has_identity = bool(
-                sampled.hwnd > 0
-                or sampled.process
-                or sampled.bundle_id
-                or sampled.title
-                or sampled.surface_id
-                or sampled.tty
-                or sampled.tmux_pane
-            )
-            if not has_identity:
-                return self._drifted_fallback()
+        if require_identity and not _has_window_identity(sampled):
+            return self._drifted_fallback()
         return self._apply_conflict_check(sampled)
 
     @property

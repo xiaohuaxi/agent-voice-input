@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import io
+import json
 from pathlib import Path
+import socket
 import tempfile
 import threading
 import time
@@ -551,6 +553,720 @@ class TestCaptureLaneB1(unittest.TestCase):
             finally:
                 allow_err.set()
                 d_err.close()
+
+    def test_p1_3_shim_disconnected_queued_behind_ptt_start_auto_stops_on_lane(self) -> None:
+        """P1-3: shim_disconnected enters capture_lane FIFO and matches _recording_shim_id on lane."""
+        with tempfile.TemporaryDirectory(prefix="avi-b1-p13-") as td:
+            plat = _FakeB1Platform()
+            stop1_entered = threading.Event()
+            allow_stop1 = threading.Event()
+            orig_stop = plat.stop_recording
+
+            def _gated_stop(*, drain: bool = True) -> tuple[bytes, str]:
+                if plat.stop_calls == 0:
+                    stop1_entered.set()
+                    allow_stop1.wait(timeout=3.0)
+                return orig_stop(drain=drain)
+
+            plat.stop_recording = _gated_stop  # type: ignore[method-assign]
+            d = self._make_daemon(Path(td), plat)
+            try:
+                # Start recording #1 and begin stopping it (holding capture_lane busy).
+                r1 = d.handle_trigger("toggle", ForegroundWindow(101, "Ghostty", "zsh"), silent_hud=True)
+                self.assertTrue(r1.get("ok"), r1)
+                stop_th = threading.Thread(
+                    target=lambda: d.handle_trigger("toggle", silent_hud=True),
+                    daemon=True,
+                )
+                stop_th.start()
+                self.assertTrue(stop1_entered.wait(timeout=2.0))
+
+                # While capture_lane is still draining stop #1, native shim emits ptt_start(55)
+                # immediately followed by shim_disconnected(55) from the event thread (wait=False).
+                d._on_platform_event_async(
+                    {
+                        "event": "ptt_start",
+                        "hwnd": 101,
+                        "process": "Ghostty",
+                        "title": "zsh",
+                        "_shim_instance_id": 55,
+                    }
+                )
+                d._on_platform_event_async({"event": "shim_disconnected", "_shim_instance_id": 55})
+
+                # Unblock stop #1 -> lane executes ptt_start(55) then shim_disconnected(55) in FIFO order.
+                allow_stop1.set()
+                stop_th.join(timeout=2.0)
+
+                deadline = time.monotonic() + 2.0
+                while time.monotonic() < deadline:
+                    with d._lock:
+                        if plat.stop_calls >= 2 and not d._recording_active and d._capture_phase == "idle":
+                            break
+                    time.sleep(0.01)
+                self.assertEqual(plat.stop_calls, 2)
+                self.assertFalse(plat.is_recording)
+                with d._lock:
+                    self.assertFalse(d._recording_active)
+                    self.assertEqual(d._capture_phase, "idle")
+
+                # Mismatched shim_instance_id queued behind ptt_start(56) must NOT stop PTT #3.
+                d._on_platform_event(
+                    {
+                        "event": "ptt_start",
+                        "hwnd": 101,
+                        "process": "Ghostty",
+                        "title": "zsh",
+                        "_shim_instance_id": 56,
+                    },
+                    wait=True,
+                )
+                res_stale = d._handle_shim_disconnected({"event": "shim_disconnected", "_shim_instance_id": 55})
+                self.assertEqual(res_stale.get("ignored"), "not_matching_ptt")
+                self.assertTrue(d._recording_active)
+                d.handle_trigger("ptt_cancel", silent_hud=True)
+            finally:
+                allow_stop1.set()
+                d.close()
+
+    def test_p1_4_windowless_ipc_toggle_locks_lightweight_origin_and_drifts_on_failure(self) -> None:
+        """P1-4: windowless IPC toggle locks Window A before start_recording and marks origin_drifted on failure/conflict."""
+        # Subcase A: WSL-style platform (no resolve_foreground_window) switches from A -> B during slow start_recording.
+        class _WslLikePlatform(_FakeB1Platform):
+            resolve_foreground_window = None  # type: ignore[assignment]
+
+        with tempfile.TemporaryDirectory(prefix="avi-b1-p14a-") as td:
+            plat = _WslLikePlatform()
+            cur_fg = [ForegroundWindow(hwnd=101, process="WindowsTerminal.exe", title="Tab A")]
+            plat._fg_hook = lambda: cur_fg[0]
+
+            def _switch_during_start(*, seq_id: int | None = None, cancel_token: CancelToken | None = None) -> None:
+                del seq_id, cancel_token
+                # User switches focus to Window B while mic is starting!
+                cur_fg[0] = ForegroundWindow(hwnd=202, process="chrome.exe", title="Tab B")
+
+            plat._start_hook = _switch_during_start
+            d = self._make_daemon(Path(td), plat)
+            try:
+                gate_ok = AudioGateResult(
+                    passed=True,
+                    reason="ok",
+                    wav_bytes=plat.wav_bytes,
+                    duration_sec=0.5,
+                    voiced_sec=0.4,
+                    rms_dbfs=-18.0,
+                    gain_db=0.0,
+                )
+                with mock.patch("agent_voice_input.daemon_pipeline.process_wav", return_value=gate_ok):
+                    r_start = d.handle_trigger("toggle", silent_hud=True)
+                    self.assertTrue(r_start.get("ok"), r_start)
+                    with d._lock:
+                        self.assertEqual(d._origin_win.hwnd, 101)
+                        self.assertEqual(d._origin_win.title, "Tab A")
+                        self.assertFalse(d._origin_win.origin_drifted)
+                    r_stop = d.handle_trigger("toggle", silent_hud=True)
+                    self.assertTrue(r_stop.get("ok"), r_stop)
+                    deadline = time.monotonic() + 2.0
+                    while time.monotonic() < deadline and not plat.deliveries:
+                        time.sleep(0.01)
+                    self.assertEqual(len(plat.deliveries), 1)
+                    _, origin = plat.deliveries[0]
+                    assert origin is not None
+                    self.assertEqual(origin.hwnd, 101)
+                    self.assertFalse(origin.origin_drifted)
+            finally:
+                d.close()
+
+        # Subcase B: Platform WITH resolve_foreground_window returning Window B detects conflict against lightweight Window A.
+        with tempfile.TemporaryDirectory(prefix="avi-b1-p14b-") as td:
+            plat_b = _FakeB1Platform()
+            plat_b.get_foreground_window = lambda: ForegroundWindow(hwnd=101, process="Ghostty", title="zsh")  # type: ignore[method-assign]
+            plat_b.resolve_foreground_window = lambda _w=None: ForegroundWindow(hwnd=202, process="Safari", title="Docs")  # type: ignore[method-assign]
+            d_b = self._make_daemon(Path(td), plat_b)
+            try:
+                gate_ok = AudioGateResult(
+                    passed=True,
+                    reason="ok",
+                    wav_bytes=plat_b.wav_bytes,
+                    duration_sec=0.5,
+                    voiced_sec=0.4,
+                    rms_dbfs=-18.0,
+                    gain_db=0.0,
+                )
+                with mock.patch("agent_voice_input.daemon_pipeline.process_wav", return_value=gate_ok):
+                    r_start = d_b.handle_trigger("toggle", silent_hud=True)
+                    self.assertTrue(r_start.get("ok"), r_start)
+                    r_stop = d_b.handle_trigger("toggle", silent_hud=True)
+                    self.assertTrue(r_stop.get("ok"), r_stop)
+                    deadline = time.monotonic() + 2.0
+                    while time.monotonic() < deadline and not plat_b.deliveries:
+                        time.sleep(0.01)
+                    self.assertEqual(len(plat_b.deliveries), 1)
+                    _, origin_b = plat_b.deliveries[0]
+                    assert origin_b is not None
+                    self.assertTrue(origin_b.origin_drifted, f"expected conflict drift, got {origin_b}")
+            finally:
+                d_b.close()
+
+        # Subcase C: Lightweight foreground probe failure marks origin_drifted=True immediately (never re-samples B).
+        with tempfile.TemporaryDirectory(prefix="avi-b1-p14c-") as td:
+            plat_c = _WslLikePlatform()
+            calls = {"n": 0}
+
+            def _fail_first_then_b() -> ForegroundWindow:
+                calls["n"] += 1
+                if calls["n"] == 1:
+                    raise RuntimeError("fg_window rpc timeout")
+                return ForegroundWindow(hwnd=202, process="chrome.exe", title="Window B")
+
+            plat_c._fg_hook = _fail_first_then_b
+            d_c = self._make_daemon(Path(td), plat_c)
+            try:
+                r_start = d_c.handle_trigger("toggle", silent_hud=True)
+                self.assertTrue(r_start.get("ok"), r_start)
+                with d_c._lock:
+                    self.assertTrue(d_c._origin_win.origin_drifted)
+                self.assertEqual(calls["n"], 1, "must not re-sample Window B after initial probe failed")
+                d_c.handle_trigger("ptt_cancel", silent_hud=True)
+            finally:
+                d_c.close()
+
+    def test_p1_5_atomic_fast_cancel_or_enqueue_for_ipc_and_try_commit_loss(self) -> None:
+        """P1-5: single-lock fast-cancel-or-enqueue works for IPC cancel socket and try_commit() loss fallback."""
+        with tempfile.TemporaryDirectory(prefix="avi-b1-p15-") as td:
+            plat = _FakeB1Platform()
+            entered = threading.Event()
+
+            def _slow_start(*, seq_id: int | None = None, cancel_token: CancelToken | None = None) -> None:
+                del seq_id
+                entered.set()
+                assert cancel_token is not None
+                wait_event(threading.Event(), timeout=15.0, cancel_token=cancel_token)
+                cancel_token.checkpoint()
+
+            plat._start_hook = _slow_start
+            d = self._make_daemon(Path(td), plat)
+            try:
+                # 1. IPC socket cancel atomically fast-cancels blocked starting session.
+                start_res: dict[str, Any] = {}
+                th_start = threading.Thread(
+                    target=lambda: start_res.update(
+                        d.handle_trigger("toggle", ForegroundWindow(101, "Ghostty", "zsh"), silent_hud=True)
+                    ),
+                    daemon=True,
+                )
+                th_start.start()
+                self.assertTrue(entered.wait(timeout=2.0))
+
+                c_sock, s_sock = socket.socketpair()
+                try:
+                    c_sock.settimeout(2.0)
+                    handed_off = d._dispatch_control_trigger(s_sock, {"cmd": "cancel", "silent_hud": True})
+                    self.assertTrue(handed_off)
+                    raw_reply = c_sock.recv(4096)
+                    reply = json.loads(raw_reply.decode("utf-8").strip())
+                finally:
+                    c_sock.close()
+                    try:
+                        s_sock.close()
+                    except OSError:
+                        pass
+                th_start.join(timeout=2.0)
+                self.assertTrue(reply.get("ok"), reply)
+                self.assertEqual(reply.get("cancelled_recording"), 1)
+                self.assertEqual(start_res.get("ignored"), "cancelled")
+
+                # 2. If tok.cancel() loses to try_commit(), cancel atomically falls back to FIFO enqueue and cancels live recording.
+                plat._start_hook = None
+                entered2 = threading.Event()
+                allow_finish2 = threading.Event()
+                orig_cancel_tok = CancelToken.cancel
+
+                def _race_start2(*, seq_id: int | None = None, cancel_token: CancelToken | None = None) -> None:
+                    del seq_id
+                    entered2.set()
+                    allow_finish2.wait(timeout=2.0)
+                    assert cancel_token is not None
+                    # Commit right before returning so a concurrent tok.cancel() loses the race!
+                    cancel_token.try_commit()
+
+                plat._start_hook = _race_start2
+                start2_res: dict[str, Any] = {}
+                th_start2 = threading.Thread(
+                    target=lambda: start2_res.update(
+                        d.handle_trigger("toggle", ForegroundWindow(101, "Ghostty", "zsh"), silent_hud=True)
+                    ),
+                    daemon=True,
+                )
+                th_start2.start()
+                self.assertTrue(entered2.wait(timeout=2.0))
+                allow_finish2.set()
+
+                def _delayed_cancel_losing_race(tok_self: CancelToken, reason: str = "cancelled") -> bool:
+                    # Ensure try_commit() wins first so cancel() returns False and takes fallback enqueue path!
+                    dl = time.monotonic() + 1.0
+                    while time.monotonic() < dl and not tok_self.is_committed():
+                        time.sleep(0.002)
+                    return orig_cancel_tok(tok_self, reason)
+
+                with mock.patch.object(CancelToken, "cancel", _delayed_cancel_losing_race):
+                    cancel2_res = d.handle_cancel(silent_hud=True)
+                th_start2.join(timeout=2.0)
+                self.assertTrue(cancel2_res.get("ok"), cancel2_res)
+                self.assertFalse(d._recording_active)
+                self.assertFalse(plat.is_recording)
+            finally:
+                allow_finish2.set() if "allow_finish2" in locals() else None
+                d.close()
+
+    def test_p1_6_arrival_ts_debounce_prevents_swallowing_backlogged_keys(self) -> None:
+        """P1-6: _last_trigger_ts uses arrival_ts so backlogged keys during slow start or cancel are never debounced."""
+        with tempfile.TemporaryDirectory(prefix="avi-b1-p16-") as td:
+            now = [100.0]
+            plat = _FakeB1Platform()
+            entered = threading.Event()
+            release = threading.Event()
+
+            def _slow_first_start(*, seq_id: int | None = None, cancel_token: CancelToken | None = None) -> None:
+                del cancel_token
+                if seq_id == 1:
+                    entered.set()
+                    release.wait(timeout=3.0)
+
+            plat._start_hook = _slow_first_start
+            cfg = Config()
+            cfg.audio.beep = False
+            cfg.hotkey.debounce_ms = 0
+            cfg.hotkey.scope = "all"
+            d = VoiceInputDaemon(
+                cfg,
+                platform=plat,
+                asr_provider=_StaticASR(),
+                refiner=_PassRefiner(),
+                runtime_dir=Path(td),
+                env={"GROQ_API_KEY": "gsk_test"},
+                clock_fn=lambda: now[0],
+            )
+            try:
+                win = ForegroundWindow(101, "Ghostty", "zsh")
+                r1_box: dict[str, Any] = {}
+                th1 = threading.Thread(
+                    target=lambda: r1_box.update(d.handle_trigger("toggle", win, silent_hud=True)),
+                    daemon=True,
+                )
+                th1.start()
+                self.assertTrue(entered.wait(timeout=2.0))
+
+                # User presses stop at t=100.5 and next start at t=101.1 while start #1 is still blocked.
+                r2_box: dict[str, Any] = {}
+                r3_box: dict[str, Any] = {}
+                now[0] = 100.5
+                th2 = threading.Thread(
+                    target=lambda: r2_box.update(d.handle_trigger("toggle", win, silent_hud=True)),
+                    daemon=True,
+                )
+                th2.start()
+                dl = time.monotonic() + 1.0
+                while time.monotonic() < dl:
+                    with d._lock:
+                        if len(d._capture_q) >= 1:
+                            break
+                    time.sleep(0.005)
+                now[0] = 101.1
+                th3 = threading.Thread(
+                    target=lambda: r3_box.update(d.handle_trigger("toggle", win, silent_hud=True)),
+                    daemon=True,
+                )
+                th3.start()
+                dl = time.monotonic() + 1.0
+                while time.monotonic() < dl:
+                    with d._lock:
+                        if len(d._capture_q) >= 2:
+                            break
+                    time.sleep(0.005)
+
+                # Slow start #1 finishes at execution time t=102.0 (> 101.1!).
+                now[0] = 102.0
+                release.set()
+                th1.join(timeout=2.0)
+                th2.join(timeout=2.0)
+                th3.join(timeout=2.0)
+
+                self.assertTrue(r1_box.get("ok"), r1_box)
+                self.assertTrue(r2_box.get("ok"), r2_box)
+                # Key 3 must NOT be debounced as negative delta (101.1 - 102.0 < 0)!
+                self.assertTrue(r3_box.get("ok"), r3_box)
+                self.assertEqual(r3_box.get("state"), "recording", r3_box)
+                self.assertTrue(d._recording_active)
+                d.handle_trigger("ptt_cancel", silent_hud=True)
+
+                # Also verify fast-cancel cleanup time does not advance _last_trigger_ts past queued next key.
+                now[0] = 200.0
+                entered_c = threading.Event()
+                release_c = threading.Event()
+
+                def _slow_cancel_start(*, seq_id: int | None = None, cancel_token: CancelToken | None = None) -> None:
+                    del seq_id
+                    entered_c.set()
+                    assert cancel_token is not None
+                    wait_event(threading.Event(), timeout=5.0, cancel_token=cancel_token)
+                    # Simulate slow cleanup advancing execution clock to 201.5 before returning.
+                    now[0] = 201.5
+                    release_c.wait(timeout=2.0)
+                    cancel_token.checkpoint()
+
+                plat._start_hook = _slow_cancel_start
+                th_cs = threading.Thread(
+                    target=lambda: d.handle_trigger("toggle", win, silent_hud=True),
+                    daemon=True,
+                )
+                th_cs.start()
+                self.assertTrue(entered_c.wait(timeout=2.0))
+
+                now[0] = 200.3
+                cancel_box: dict[str, Any] = {}
+                th_cc = threading.Thread(
+                    target=lambda: cancel_box.update(d.handle_cancel(silent_hud=True)),
+                    daemon=True,
+                )
+                th_cc.start()
+                dl = time.monotonic() + 1.0
+                while time.monotonic() < dl and now[0] < 201.5:
+                    time.sleep(0.005)
+                # Next start arrives at t=200.9 (after cancel arrival 200.3, before cleanup finishes at 201.5).
+                plat._start_hook = None
+                now[0] = 200.9
+                next_box: dict[str, Any] = {}
+                th_next = threading.Thread(
+                    target=lambda: next_box.update(d.handle_trigger("toggle", win, silent_hud=True)),
+                    daemon=True,
+                )
+                th_next.start()
+                dl = time.monotonic() + 1.0
+                while time.monotonic() < dl:
+                    with d._lock:
+                        if len(d._capture_q) >= 1:
+                            break
+                    time.sleep(0.005)
+                now[0] = 201.5
+                release_c.set()
+                th_cs.join(timeout=2.0)
+                th_cc.join(timeout=2.0)
+                th_next.join(timeout=2.0)
+                self.assertTrue(cancel_box.get("ok"), cancel_box)
+                self.assertTrue(next_box.get("ok"), next_box)
+                self.assertEqual(next_box.get("state"), "recording", next_box)
+                d.handle_trigger("ptt_cancel", silent_hud=True)
+            finally:
+                release.set()
+                d.close()
+
+    def test_p2_1_already_stopped_absorbs_toggle_during_auto_stop_and_recorder_lost_drain(self) -> None:
+        """P2-1: toggle arriving during auto-stop or recorder_lost stop_recording() drain is absorbed as already_stopped."""
+        with tempfile.TemporaryDirectory(prefix="avi-b1-p21-") as td:
+            now = [10.0]
+            plat = _FakeB1Platform()
+            stop_entered = threading.Event()
+            stop_release = threading.Event()
+            return_empty = [False]
+            orig_stop = plat.stop_recording
+
+            def _slow_stop(*, drain: bool = True) -> tuple[bytes, str]:
+                stop_entered.set()
+                stop_release.wait(timeout=3.0)
+                if return_empty[0]:
+                    plat.stop_calls += 1
+                    plat.is_recording = False
+                    return b"", "fake-mic"
+                return orig_stop(drain=drain)
+
+            plat.stop_recording = _slow_stop  # type: ignore[method-assign]
+            cfg = Config()
+            cfg.audio.beep = False
+            cfg.hotkey.debounce_ms = 0
+            cfg.hotkey.scope = "all"
+            d = VoiceInputDaemon(
+                cfg,
+                platform=plat,
+                asr_provider=_StaticASR(),
+                refiner=_PassRefiner(),
+                runtime_dir=Path(td),
+                env={"GROQ_API_KEY": "gsk_test"},
+                clock_fn=lambda: now[0],
+            )
+            try:
+                win = ForegroundWindow(101, "Ghostty", "zsh")
+                # Subcase A: max-duration auto-stop drain
+                r1 = d.handle_trigger("toggle", win, silent_hud=True)
+                self.assertTrue(r1.get("ok"), r1)
+                seq1 = r1["seq_id"]
+
+                now[0] = 20.0
+                th_auto = threading.Thread(
+                    target=lambda: d.handle_trigger("toggle", expected_seq_id=seq1, silent_hud=True),
+                    daemon=True,
+                )
+                th_auto.start()
+                self.assertTrue(stop_entered.wait(timeout=2.0))
+
+                # User taps toggle at t=20.3 while auto-stop is still draining.
+                now[0] = 20.3
+                user_box: dict[str, Any] = {}
+                th_user = threading.Thread(
+                    target=lambda: user_box.update(d.handle_trigger("toggle", win, silent_hud=True)),
+                    daemon=True,
+                )
+                th_user.start()
+                dl = time.monotonic() + 1.0
+                while time.monotonic() < dl:
+                    with d._lock:
+                        if len(d._capture_q) >= 1:
+                            break
+                    time.sleep(0.005)
+
+                # Drain finishes at t=20.8.
+                now[0] = 20.8
+                stop_release.set()
+                th_auto.join(timeout=2.0)
+                th_user.join(timeout=2.0)
+
+                self.assertTrue(user_box.get("ok"), user_box)
+                self.assertEqual(user_box.get("ignored"), "already_stopped", user_box)
+                self.assertFalse(d._recording_active)
+
+                # Single-use absorption: a subsequent toggle at t=21.0 starts a fresh recording!
+                now[0] = 21.0
+                r_next = d.handle_trigger("toggle", win, silent_hud=True)
+                self.assertTrue(r_next.get("ok"), r_next)
+                self.assertEqual(r_next.get("state"), "recording", r_next)
+                seq2 = r_next["seq_id"]
+
+                # Subcase B: recorder_lost drain with no valid audio (fails gate, not inflight).
+                stop_entered.clear()
+                stop_release.clear()
+                return_empty[0] = True
+                now[0] = 35.0
+                d._on_recorder_lost_async(seq_id=seq2)
+                self.assertTrue(stop_entered.wait(timeout=2.0))
+
+                now[0] = 35.3
+                user_lost_box: dict[str, Any] = {}
+                th_user_lost = threading.Thread(
+                    target=lambda: user_lost_box.update(d.handle_trigger("toggle", win, silent_hud=True)),
+                    daemon=True,
+                )
+                th_user_lost.start()
+                dl = time.monotonic() + 1.0
+                while time.monotonic() < dl:
+                    with d._lock:
+                        if len(d._capture_q) >= 1:
+                            break
+                    time.sleep(0.005)
+
+                now[0] = 35.8
+                stop_release.set()
+                th_user_lost.join(timeout=2.0)
+                self.assertTrue(user_lost_box.get("ok"), user_lost_box)
+                self.assertEqual(user_lost_box.get("ignored"), "already_stopped", user_lost_box)
+                self.assertFalse(d._recording_active)
+            finally:
+                stop_release.set()
+                d.close()
+
+    def test_p2_2_native_ptt_cancel_fast_aborts_slow_ptt_startup_and_preserves_bg_refiner(self) -> None:
+        """P2-2: native ptt_cancel fast-aborts & head-aborts matching PTT startup without toast or cancelling bg refiner."""
+        with tempfile.TemporaryDirectory(prefix="avi-b1-p22-") as td:
+            plat = _FakeB1Platform()
+            ref_entered = threading.Event()
+            ref_release = threading.Event()
+
+            class _SlowRefiner:
+                def refine(self, asr_res: Any, **kw: Any) -> RefinerResult:
+                    del kw
+                    ref_entered.set()
+                    ref_release.wait(timeout=5.0)
+                    txt = asr_res.text if hasattr(asr_res, "text") else str(asr_res)
+                    return RefinerResult(text=f"refined:{txt}", provider="openai", model="gpt-5-mini", latency_ms=5)
+
+            cfg = Config()
+            cfg.audio.beep = False
+            cfg.hotkey.debounce_ms = 0
+            cfg.hotkey.scope = "all"
+            d = VoiceInputDaemon(
+                cfg,
+                platform=plat,
+                asr_provider=_StaticASR(),
+                refiner=_SlowRefiner(),
+                runtime_dir=Path(td),
+                env={"GROQ_API_KEY": "gsk_test"},
+            )
+            try:
+                gate_ok = AudioGateResult(
+                    passed=True,
+                    reason="ok",
+                    wav_bytes=plat.wav_bytes,
+                    duration_sec=0.5,
+                    voiced_sec=0.4,
+                    rms_dbfs=-18.0,
+                    gain_db=0.0,
+                )
+                win = ForegroundWindow(101, "Ghostty", "zsh")
+                with mock.patch("agent_voice_input.daemon_pipeline.process_wav", return_value=gate_ok):
+                    # Utterance #1 enters background refining.
+                    self.assertTrue(d.handle_trigger("toggle", win, silent_hud=True)["ok"])
+                    self.assertTrue(d.handle_trigger("toggle", win, silent_hud=True)["ok"])
+                    self.assertTrue(ref_entered.wait(timeout=2.0))
+
+                    # Utterance #2 starts via native ptt_start(77) and blocks in 15s start_recording().
+                    start2_entered = threading.Event()
+                    saw_cancelled = threading.Event()
+
+                    def _blocked_ptt_start(*, seq_id: int | None = None, cancel_token: CancelToken | None = None) -> None:
+                        del seq_id
+                        start2_entered.set()
+                        assert cancel_token is not None
+                        try:
+                            wait_event(threading.Event(), timeout=15.0, cancel_token=cancel_token)
+                            cancel_token.checkpoint()
+                        except OperationCancelled:
+                            saw_cancelled.set()
+                            raise
+
+                    plat._start_hook = _blocked_ptt_start
+                    plat.hud_calls.clear()
+                    d._on_platform_event_async(
+                        {
+                            "event": "ptt_start",
+                            "hwnd": 101,
+                            "process": "Ghostty",
+                            "title": "zsh",
+                            "_shim_instance_id": 77,
+                        }
+                    )
+                    self.assertTrue(start2_entered.wait(timeout=2.0))
+
+                    # Native ptt_cancel(77) fast-aborts slow PTT startup!
+                    t0 = time.monotonic()
+                    d._on_platform_event_async(
+                        {
+                            "event": "ptt_cancel",
+                            "hwnd": 101,
+                            "process": "Ghostty",
+                            "title": "zsh",
+                            "_shim_instance_id": 77,
+                        }
+                    )
+                    self.assertTrue(saw_cancelled.wait(timeout=1.0), "ptt_cancel did not fast-abort PTT startup!")
+                    self.assertLess(time.monotonic() - t0, 1.0)
+
+                    dl = time.monotonic() + 2.0
+                    while time.monotonic() < dl:
+                        with d._lock:
+                            if d._capture_phase == "idle" and not d._recording_active:
+                                break
+                        time.sleep(0.01)
+                    self.assertEqual(d._capture_phase, "idle")
+                    # Must NOT emit "cancelled" toast (show_cancelled_toast=False).
+                    self.assertNotIn("cancelled", [st for st, _ in plat.hud_calls])
+
+                    # Queued head-cancel test: queue [ptt_start(77), ptt_cancel(77)] behind a busy stop/start -> never calls start_recording!
+                    starts_before = plat.start_calls
+                    gate_busy = threading.Event()
+                    busy_entered = threading.Event()
+                    plat._start_hook = lambda **_kw: (busy_entered.set(), gate_busy.wait(timeout=2.0))
+                    d._on_platform_event_async(
+                        {"event": "toggle", "hwnd": 101, "process": "Ghostty", "title": "zsh"}
+                    )
+                    self.assertTrue(busy_entered.wait(timeout=2.0))
+                    d._on_platform_event_async(
+                        {"event": "toggle", "hwnd": 101, "process": "Ghostty", "title": "zsh"}
+                    )
+                    d._on_platform_event_async(
+                        {"event": "ptt_start", "hwnd": 101, "process": "Ghostty", "title": "zsh", "_shim_instance_id": 77}
+                    )
+                    d._on_platform_event_async(
+                        {"event": "ptt_cancel", "hwnd": 101, "process": "Ghostty", "title": "zsh", "_shim_instance_id": 77}
+                    )
+                    plat.hud_calls.clear()
+                    gate_busy.set()
+                    dl = time.monotonic() + 2.0
+                    while time.monotonic() < dl:
+                        with d._lock:
+                            if not d._capture_q and d._capture_phase == "idle":
+                                break
+                        time.sleep(0.01)
+                    # Only the 1 busy toggle started; queued ptt_start was head-cancelled before start_recording()!
+                    self.assertEqual(plat.start_calls, starts_before + 1)
+                    self.assertNotIn("cancelled", [st for st, _ in plat.hud_calls])
+
+                    # Background utterance #1 was NEVER cancelled by ptt_cancel and delivers normally!
+                    ref_release.set()
+                    dl = time.monotonic() + 3.0
+                    while time.monotonic() < dl and not plat.deliveries:
+                        time.sleep(0.01)
+                    self.assertEqual(len(plat.deliveries), 1)
+                    self.assertEqual(plat.deliveries[0][0], "refined:hello world")
+            finally:
+                ref_release.set()
+                d.close()
+
+    def test_p2_3_macos_concurrent_origin_probe_prefetches_remote_once(self) -> None:
+        """P2-3: concurrent origin probe finishing before start_recording returns triggers _maybe_prefetch_remote only once."""
+        with tempfile.TemporaryDirectory(prefix="avi-b1-p23a-") as td:
+            plat = _FakeB1Platform()
+            plat._concurrent_origin_resolve = True  # type: ignore[attr-defined]
+            probe_done = threading.Event()
+            resolved_win = ForegroundWindow(hwnd=101, process="Ghostty", title="ssh prod")
+
+            def _fast_resolve(win: ForegroundWindow) -> ForegroundWindow:
+                del win
+                probe_done.set()
+                return resolved_win
+
+            plat._fg_hook = _fast_resolve
+
+            def _wait_probe_then_start(*, seq_id: int | None = None, cancel_token: CancelToken | None = None) -> None:
+                del seq_id, cancel_token
+                # Guarantee concurrent probe completes BEFORE start_recording() returns!
+                probe_done.wait(timeout=2.0)
+                time.sleep(0.03)
+
+            plat._start_hook = _wait_probe_then_start
+            d = self._make_daemon(Path(td), plat)
+            try:
+                prefetch_calls: list[tuple[ForegroundWindow, int]] = []
+                d._maybe_prefetch_remote = lambda w, *, seq_id: prefetch_calls.append((w, seq_id))  # type: ignore[method-assign]
+                r_start = d.handle_trigger(
+                    "toggle",
+                    ForegroundWindow(hwnd=101, process="Ghostty", title=""),
+                    silent_hud=True,
+                )
+                self.assertTrue(r_start.get("ok"), r_start)
+                self.assertEqual(len(prefetch_calls), 1, f"expected single prefetch, got {prefetch_calls}")
+                d.handle_trigger("ptt_cancel", silent_hud=True)
+            finally:
+                d.close()
+
+        # Immediate non-async probe (WSL-style, no resolve_foreground_window) still dispatches prefetch once via peek().
+        class _ImmediatePlatform(_FakeB1Platform):
+            resolve_foreground_window = None  # type: ignore[assignment]
+
+        with tempfile.TemporaryDirectory(prefix="avi-b1-p23b-") as td:
+            plat_imm = _ImmediatePlatform()
+            d_imm = self._make_daemon(Path(td), plat_imm)
+            try:
+                prefetch_calls_imm: list[tuple[ForegroundWindow, int]] = []
+                d_imm._maybe_prefetch_remote = lambda w, *, seq_id: prefetch_calls_imm.append((w, seq_id))  # type: ignore[method-assign]
+                r_start = d_imm.handle_trigger(
+                    "toggle",
+                    ForegroundWindow(hwnd=101, process="WindowsTerminal.exe", title="ssh prod"),
+                    silent_hud=True,
+                )
+                self.assertTrue(r_start.get("ok"), r_start)
+                self.assertEqual(len(prefetch_calls_imm), 1, f"expected single immediate prefetch, got {prefetch_calls_imm}")
+                d_imm.handle_trigger("ptt_cancel", silent_hud=True)
+            finally:
+                d_imm.close()
 
 
 if __name__ == "__main__":
