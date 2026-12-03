@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.23.0] - 2026-12-03
+
 ### Changed
 - **Zero-dependency cancellation core & fast-fail chunked ASR**: Extracted a standalone cancellation and monotonic-deadline core (`cancel.py` with `OperationCancelled` and derivable child tokens) and refactored concurrent multi-chunk ASR to abort immediately on cancellation or first chunk failure.
 - **"Fast cancel + generous safety net" timeout & shutdown policy**: Standardized immediate cancellation paired with generous outer safety-net budgets across graceful shutdown (including `SIGTERM` emergency archiving), end-to-end control IPC deadlines, local read-only SQLite query interruption, and a 2.5 s soft cap on optional context gathering.
@@ -16,7 +18,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 - **Native shim, WSL2, and macOS paste/focus reliability**: Eliminated doubled default shim RPC retries and hot-path synchronous cold-start blocking; removed the 180 s WSL hot-path cold probe, guarded against pasting into empty focus windows, and fixed WSL push-to-talk idle lock contention; fixed macOS Swift pre-write clipboard timeouts misreporting dropped text, prevented potential double-paste on uncertain `tmux` paste timeouts, relaxed macOS clipboard snapshot and paste confirmation clocks, and removed macOS thread-local foreground caching (`_fg_tls`).
-- **Ubuntu 26.04 Plasma 6 desktop E2E test compatibility**: Adapted KDE desktop E2E test lookup for Ubuntu 26.04 Plasma 6 (`kglobalacceld`).
+- **Startup HUD, Codex model/refiner diagnostics & Linux hotkey feedback**: Raised startup HUD delay to avoid transient flashes on fast captures, improved Codex model/refiner error surfacing and Linux hotkey registration feedback, and hardened Ubuntu 26.04 Plasma 6 (`kglobalacceld`) and PipeWire-Pulse offline test isolation.
 
 ## [0.22.0] - 2026-12-02
 

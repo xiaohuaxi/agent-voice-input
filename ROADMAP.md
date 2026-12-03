@@ -1,6 +1,6 @@
 # 产品演进路线图（ROADMAP）
 
-> **当前已发布基线**：`v0.22.0`（含原生 Linux KDE Plasma 5/6 完整支持与 Linux `🔴` 录音通知；主干未发布增量归入 [CHANGELOG.md](CHANGELOG.md)；版本号与 PyPI / GitHub Release 实际对外发布严格 1:1 绑定，未发布能力按里程碑组织而不预锁小版本号）
+> **当前已发布基线**：`v0.23.0`（含零依赖取消核与宽容安全网超时体系、全平台单所有者录音控制面、线性化双工后处理管线与派生 HUD、实时推理 `doctor --ping` 及跨端原生桥接可靠度加固；主干未发布增量归入 [CHANGELOG.md](CHANGELOG.md)；版本号与 PyPI / GitHub Release 实际对外发布严格 1:1 绑定，未发布能力按里程碑组织而不预锁小版本号）
 >
 > **工程规范与核心架构文档**：[AGENTS.md](AGENTS.md) · [docs/context-routing.md](docs/context-routing.md) · [docs/refiner-context-and-caching.md](docs/refiner-context-and-caching.md) · [docs/hotwords-ai-driven-review.md](docs/hotwords-ai-driven-review.md)
 
