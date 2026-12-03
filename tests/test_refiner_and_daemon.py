@@ -14002,21 +14002,23 @@ class ControlProbeAndSelftestWavTests(unittest.TestCase):
             all_blocked.wait()
             outer_tok.cancel("user_cancelled")
 
+        from agent_voice_input.cancel import OperationCancelled
+
         cancel_th = threading.Thread(target=_trigger_outer_cancel, daemon=True)
         cancel_th.start()
         try:
             t2 = time.monotonic()
-            res_c, n_c, _ = _transcribe_wav_chunks(
-                two_chunk_wav,
-                eff_asr=_OuterCancelAsr(),
-                asr_ctx=None,
-                floor_dbfs=-50.0,
-                max_chunk_sec=2.1,
-                cancel_token=outer_tok,
-            )
+            with self.assertRaises(OperationCancelled) as cm_oc:
+                _transcribe_wav_chunks(
+                    two_chunk_wav,
+                    eff_asr=_OuterCancelAsr(),
+                    asr_ctx=None,
+                    floor_dbfs=-50.0,
+                    max_chunk_sec=2.1,
+                    cancel_token=outer_tok,
+                )
             self.assertLess(time.monotonic() - t2, 1.0)
-            self.assertEqual(n_c, 2)
-            self.assertEqual(res_c.text, "")
+            self.assertEqual(cm_oc.exception.reason, "user_cancelled")
             self.assertEqual(woken_reasons, ["user_cancelled", "user_cancelled"])
         finally:
             cancel_th.join(timeout=2.0)

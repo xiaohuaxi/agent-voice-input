@@ -92,6 +92,7 @@ from .daemon_pipeline import (
     _Stage1State,
     _derive_failed_label,
     _execute_stage1,
+    _execute_stage2_refine,
     _existing_recoverable_retry_audio,
     _has_window_identity,
     _is_single_hop_asr_provider,
@@ -2890,22 +2891,22 @@ class VoiceInputDaemon:
                 return
             assert st.asr_res is not None
             if not _will_run_stage2_refiner(self.cfg, self.refiner, st.asr_res):
-                refine_kw: dict[str, Any] = {
-                    "session_key": st.snap.session_key if st.snap else "",
-                    "tracker": self.tracker,
-                    "fallback_context": st.asr_ctx_dialog,
-                    "is_cancelled": cancel_fn,
-                    "cancel_token": task.cancel_token,
-                    "mode": st.eff_mode,
-                    "workspace_cwd": st.workspace_cwd,
-                }
-                if st.vocabulary_hints:
-                    refine_kw["vocabulary_hints"] = st.vocabulary_hints
-                if st.unbound_prior_chunk:
-                    refine_kw["unbound_prior_chunk"] = st.unbound_prior_chunk
-                slot.stage2_ref_res = self.refiner.refine(st.asr_res, **refine_kw)
+                slot.stage2_ref_res = _execute_stage2_refine(
+                    st,
+                    refiner=self.refiner,
+                    tracker=self.tracker,
+                    is_cancelled=cancel_fn,
+                    cancel_token=task.cancel_token,
+                    cancel_reason_fn=reason_fn,
+                )
                 self._push_completed_stage1_slot(slot)
                 return
+        except OperationCancelled as cancel_exc:
+            st.skipped_reason = cancel_exc.reason or reason_fn() or "cancelled"
+            if task.origin_cancel_token is not None:
+                task.origin_cancel_token.cancel(st.skipped_reason)
+            self._push_completed_stage1_slot(slot)
+            return
         except Exception as exc:
             if rsn := reason_fn():
                 st.skipped_reason = rsn
@@ -2967,22 +2968,23 @@ class VoiceInputDaemon:
         task = slot.task
         st = slot.st
         cancel_fn = lambda: self._stop_evt.is_set() or task.cancel_token.is_cancelled()
+        reason_fn = lambda: (
+            "shutdown"
+            if self._stop_evt.is_set()
+            else ((task.cancel_token.reason or "cancelled") if task.cancel_token.is_cancelled() else "")
+        )
         try:
-            assert st.asr_res is not None
-            refine_kw: dict[str, Any] = {
-                "session_key": st.snap.session_key if st.snap else "",
-                "tracker": self.tracker,
-                "fallback_context": st.asr_ctx_dialog,
-                "is_cancelled": cancel_fn,
-                "cancel_token": task.cancel_token,
-                "mode": st.eff_mode,
-                "workspace_cwd": st.workspace_cwd,
-            }
-            if st.vocabulary_hints:
-                refine_kw["vocabulary_hints"] = st.vocabulary_hints
-            if st.unbound_prior_chunk:
-                refine_kw["unbound_prior_chunk"] = st.unbound_prior_chunk
-            slot.stage2_ref_res = self.refiner.refine(st.asr_res, **refine_kw)
+            slot.stage2_ref_res = _execute_stage2_refine(
+                st,
+                refiner=self.refiner,
+                tracker=self.tracker,
+                is_cancelled=cancel_fn,
+                cancel_token=task.cancel_token,
+                cancel_reason_fn=reason_fn,
+            )
+        except OperationCancelled as cancel_exc:
+            if not st.skipped_reason:
+                st.skipped_reason = cancel_exc.reason or reason_fn() or "cancelled"
         except Exception as exc:
             if not cancel_fn():
                 slot.exc = exc
@@ -3609,6 +3611,7 @@ class VoiceInputDaemon:
                 platform=self.platform,
                 known_cwds_snap=known_cwds_snap,
                 cancel_fn=cancel_fn,
+                cancel_token=cancel_token,
             )
         finally:
             if acquired_tracker:
@@ -3676,6 +3679,9 @@ class VoiceInputDaemon:
                             if is_selftest
                             else self._execute_probe_route(req, cancel_token=cancel_tok)
                         )
+                    except OperationCancelled as cancel_exc:
+                        rsn = cancel_exc.reason or "cancelled"
+                        resp = {"ok": False, "error": "daemon stopping" if rsn == "shutdown" else rsn}
                     except Exception as exc:
                         resp = {"ok": False, "error": self._redact(exc)}
                     with self._lock:

@@ -37,6 +37,7 @@ from ._remote_probe import (
     _RESERVED_BOUNDARY_TAG_RE,
     _neutralize_reserved_boundary_tags,
 )
+from .cancel import OperationCancelled
 from .http_transport import (
     CancelToken,
     DEFAULT_CONNECT_TIMEOUT_SEC,
@@ -1043,141 +1044,143 @@ def _run_refiner_retry_loop(
             used_prior_session=used_prior_session,
         )
 
-    while True:
+    def _check_cancel() -> None:
+        if cancel_token is not None:
+            cancel_token.checkpoint()
         if cancelled():
-            return _fb(_cancel_kind())
-        pacer_key = pacer_key_fn()
-        secrets = secrets_fn()
-        try:
-            if clock_fn() > deadline:
-                raise _RefinerAttemptError(
-                    f"Refiner HTTP request timed out before send (budget={tsec:.2f}s)",
-                    retry_kind="transient",
-                )
+            raise OperationCancelled(_cancel_kind())
+
+    try:
+        while True:
+            _check_cancel()
+            pacer_key = pacer_key_fn()
+            secrets = secrets_fn()
             try:
-                with _RATE_PACER.guard(
-                    pacer_key,
-                    deadline=deadline,
-                    clock_fn=clock_fn,
-                    sleep_fn=sleep_fn,
-                    is_cancelled=cancelled,
-                    cancel_token=cancel_token,
-                ) as pacer_waited:
-                    if cancelled():
-                        return _fb(_cancel_kind())
-                    now_send = clock_fn()
-                    if now_send > deadline:
-                        raise _RefinerAttemptError(
-                            f"Refiner HTTP request timed out before send (budget={tsec:.2f}s)",
-                            retry_kind="transient",
-                        )
-                    raw_rem = deadline - now_send
-                    req_timeout = (
-                        tsec
-                        if (retries_used == 0 and not pacer_waited and raw_rem >= tsec - 0.02)
-                        else min(tsec, max(0.005, raw_rem))
+                if clock_fn() > deadline:
+                    raise _RefinerAttemptError(
+                        f"Refiner HTTP request timed out before send (budget={tsec:.2f}s)",
+                        retry_kind="transient",
                     )
-                    wall_dl = deadline if clock_fn is time.monotonic else None
-                    is_first = first_attempt
-                    first_attempt = False
-                    out_txt, usage, step_init_ms = attempt_fn(req_timeout, wall_dl, is_first)
-                    if is_first:
-                        total_init_ms = step_init_ms
-            except _RefinerAttemptError:
-                raise
-            except Exception as exc:
-                raise _RefinerAttemptError(str(exc), retry_kind=classify_transport_error(exc)) from None
-
-            if cancelled():
-                return _fb(_cancel_kind())
-            if clock_fn() > deadline + 1e-9:
-                raise _RefinerAttemptError(
-                    f"Refiner HTTP response exceeded timeout budget ({tsec:.2f}s)",
-                    retry_kind="transient",
-                )
-            if _is_protocol_block_echo(out_txt, clean_draft):
-                raise _RefinerAttemptError("refiner echoed protocol block", retry_kind="never")
-            thought_chunks, thought_chars = (
-                thought_stats_fn() if thought_stats_fn is not None else (0, 0)
-            )
-            return RefinerResult(
-                _clean_out(out_txt, clean_draft, strip_vocab_echo=has_vocabulary_hints),
-                provider_name,
-                _cur_model(),
-                _ms(t0, clock_fn),
-                retries=retries_used,
-                input_tokens=usage[0],
-                cached_input_tokens=usage[1],
-                output_tokens=usage[2],
-                reasoning_tokens=usage[3],
-                init_ms=total_init_ms,
-                context_chars=context_chars,
-                context_chunks=context_chunks,
-                used_prior_session=used_prior_session,
-                thought_chunks=max(0, int(thought_chunks)),
-                thought_chars=max(0, int(thought_chars)),
-            )
-        except _RefinerAttemptError as err:
-            if cancelled():
-                return _fb(_cancel_kind())
-            if err.http_status == 401 and on_401_refresh is not None and not refreshed_401:
-                refreshed_401 = True
                 try:
-                    on_401_refresh()
-                    continue
-                except Exception as ref_exc:
-                    if cancelled():
-                        return _fb(_cancel_kind())
-                    safe_401 = redact_secrets(
-                        f"{err}; refresh failed: {ref_exc}",
-                        env,
-                        cfg=cfg,
-                        extra_secrets=secrets_fn(),
+                    with _RATE_PACER.guard(
+                        pacer_key,
+                        deadline=deadline,
+                        clock_fn=clock_fn,
+                        sleep_fn=sleep_fn,
+                        is_cancelled=cancelled,
+                        cancel_token=cancel_token,
+                    ) as pacer_waited:
+                        _check_cancel()
+                        now_send = clock_fn()
+                        if now_send > deadline:
+                            raise _RefinerAttemptError(
+                                f"Refiner HTTP request timed out before send (budget={tsec:.2f}s)",
+                                retry_kind="transient",
+                            )
+                        raw_rem = deadline - now_send
+                        req_timeout = (
+                            tsec
+                            if (retries_used == 0 and not pacer_waited and raw_rem >= tsec - 0.02)
+                            else min(tsec, max(0.005, raw_rem))
+                        )
+                        wall_dl = deadline if clock_fn is time.monotonic else None
+                        is_first = first_attempt
+                        first_attempt = False
+                        out_txt, usage, step_init_ms = attempt_fn(req_timeout, wall_dl, is_first)
+                        if is_first:
+                            total_init_ms = step_init_ms
+                except _RefinerAttemptError:
+                    raise
+                except Exception as exc:
+                    raise _RefinerAttemptError(str(exc), retry_kind=classify_transport_error(exc)) from None
+
+                _check_cancel()
+                if clock_fn() > deadline + 1e-9:
+                    raise _RefinerAttemptError(
+                        f"Refiner HTTP response exceeded timeout budget ({tsec:.2f}s)",
+                        retry_kind="transient",
                     )
-                    return _fb("asr_draft", safe_401)
-
-            if on_model_fallback is not None and not switched_model and on_model_fallback(err):
-                switched_model = True
-                continue
-
-            now_err = clock_fn()
-            if err.retry_kind == "rate_limit":
-                _RATE_PACER.note_rate_limit(
-                    pacer_key,
-                    now=now_err,
-                    retry_after_sec=err.retry_after_sec,
-                    is_concurrency=err.is_concurrency_limit,
+                if _is_protocol_block_echo(out_txt, clean_draft):
+                    raise _RefinerAttemptError("refiner echoed protocol block", retry_kind="never")
+                thought_chunks, thought_chars = (
+                    thought_stats_fn() if thought_stats_fn is not None else (0, 0)
                 )
-            can_retry = err.retry_kind in ("rate_limit", "transient") and retries_used < max_retries
-            if can_retry:
-                rem = deadline - now_err
-                if rem <= 0.02 or (err.retry_after_sec is not None and err.retry_after_sec >= rem):
-                    can_retry = False
-                else:
-                    delay = compute_retry_delay(
-                        err.retry_kind,
-                        retries_used + 1,
+                return RefinerResult(
+                    _clean_out(out_txt, clean_draft, strip_vocab_echo=has_vocabulary_hints),
+                    provider_name,
+                    _cur_model(),
+                    _ms(t0, clock_fn),
+                    retries=retries_used,
+                    input_tokens=usage[0],
+                    cached_input_tokens=usage[1],
+                    output_tokens=usage[2],
+                    reasoning_tokens=usage[3],
+                    init_ms=total_init_ms,
+                    context_chars=context_chars,
+                    context_chunks=context_chunks,
+                    used_prior_session=used_prior_session,
+                    thought_chunks=max(0, int(thought_chunks)),
+                    thought_chars=max(0, int(thought_chars)),
+                )
+            except _RefinerAttemptError as err:
+                _check_cancel()
+                if err.http_status == 401 and on_401_refresh is not None and not refreshed_401:
+                    refreshed_401 = True
+                    try:
+                        on_401_refresh()
+                        continue
+                    except Exception as ref_exc:
+                        _check_cancel()
+                        safe_401 = redact_secrets(
+                            f"{err}; refresh failed: {ref_exc}",
+                            env,
+                            cfg=cfg,
+                            extra_secrets=secrets_fn(),
+                        )
+                        return _fb("asr_draft", safe_401)
+
+                if on_model_fallback is not None and not switched_model and on_model_fallback(err):
+                    switched_model = True
+                    continue
+
+                now_err = clock_fn()
+                if err.retry_kind == "rate_limit":
+                    _RATE_PACER.note_rate_limit(
+                        pacer_key,
+                        now=now_err,
                         retry_after_sec=err.retry_after_sec,
-                        rand_fn=rand_fn,
+                        is_concurrency=err.is_concurrency_limit,
                     )
-                    if delay >= rem - 0.01:
+                can_retry = err.retry_kind in ("rate_limit", "transient") and retries_used < max_retries
+                if can_retry:
+                    rem = deadline - now_err
+                    if rem <= 0.02 or (err.retry_after_sec is not None and err.retry_after_sec >= rem):
                         can_retry = False
                     else:
-                        sleep_cooperative(
-                            delay,
-                            sleep_fn=sleep_fn,
-                            is_cancelled=cancelled,
-                            cancel_token=cancel_token,
+                        delay = compute_retry_delay(
+                            err.retry_kind,
+                            retries_used + 1,
+                            retry_after_sec=err.retry_after_sec,
+                            rand_fn=rand_fn,
                         )
-                        if cancelled():
-                            return _fb(_cancel_kind())
-                        if (deadline - clock_fn()) <= 0:
+                        if delay >= rem - 0.01:
                             can_retry = False
-            if cancelled():
-                return _fb(_cancel_kind())
-            if not can_retry:
-                return _fb("asr_draft", redact_secrets(str(err), env, cfg=cfg, extra_secrets=secrets))
-            retries_used += 1
+                        else:
+                            sleep_cooperative(
+                                delay,
+                                sleep_fn=sleep_fn,
+                                is_cancelled=cancelled,
+                                cancel_token=cancel_token,
+                            )
+                            _check_cancel()
+                            if (deadline - clock_fn()) <= 0:
+                                can_retry = False
+                _check_cancel()
+                if not can_retry:
+                    return _fb("asr_draft", redact_secrets(str(err), env, cfg=cfg, extra_secrets=secrets))
+                retries_used += 1
+    except OperationCancelled as cancel_exc:
+        return _fb(cancel_exc.reason or _cancel_kind())
 
 
 class BaseRefiner:

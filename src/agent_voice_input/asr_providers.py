@@ -36,6 +36,7 @@ from .audio_proc import (
     encode_wav_to_mp3_bytes,
     pack_pcm16_mono_wav,
 )
+from .cancel import OperationCancelled
 from .config import (
     CREDENTIAL_ENV_ORDER,
     DASHSCOPE_COMPAT_BASE_URL,
@@ -1509,6 +1510,16 @@ class DoubaoAsrProvider(BaseAsrProvider):
             )
         return rem
 
+    @staticmethod
+    def _checkpoint_cancel(
+        cancel_token: CancelToken | None,
+        is_cancelled: Callable[[], bool] | None,
+    ) -> None:
+        if cancel_token is not None:
+            cancel_token.checkpoint()
+        if is_cancelled is not None and is_cancelled():
+            raise OperationCancelled("cancelled")
+
     def transcribe(
         self,
         wav_bytes: bytes,
@@ -1562,17 +1573,10 @@ class DoubaoAsrProvider(BaseAsrProvider):
         retries_box = [0]
 
         for mode, rid in candidates:
-            if eff_cancelled is not None and eff_cancelled():
-                return AsrResult(
-                    text="",
-                    provider=self.provider_name,
-                    model=model,
-                    latency_ms=max(0, int(round((self.clock_fn() - t0) * 1000))),
-                    retries=retries_box[0],
-                )
+            self._checkpoint_cancel(cancel_token, eff_cancelled)
             try:
                 if mode == "flash":
-                    text, cancelled = self._run_flash(
+                    text = self._run_flash(
                         base_url,
                         auth_hdrs,
                         rid,
@@ -1586,7 +1590,7 @@ class DoubaoAsrProvider(BaseAsrProvider):
                         cancel_token=cancel_token,
                     )
                 else:
-                    text, cancelled = self._run_submit_and_query(
+                    text = self._run_submit_and_query(
                         base_url,
                         auth_hdrs,
                         rid,
@@ -1600,12 +1604,13 @@ class DoubaoAsrProvider(BaseAsrProvider):
                         is_cancelled=eff_cancelled,
                         cancel_token=cancel_token,
                     )
-                if not cancelled and is_auto_slot:
+                self._checkpoint_cancel(cancel_token, eff_cancelled)
+                if is_auto_slot:
                     with _DOUBAO_SLOT_LOCK:
                         _DOUBAO_SLOT_CACHE[cache_key] = (mode, rid)
                 latency_ms = max(0, int(round((self.clock_fn() - t0) * 1000)))
                 return AsrResult(
-                    text="" if cancelled else strip_lenticular_artifacts(text).strip(),
+                    text=strip_lenticular_artifacts(text).strip(),
                     provider=self.provider_name,
                     model=model,
                     latency_ms=latency_ms,
@@ -1769,12 +1774,11 @@ class DoubaoAsrProvider(BaseAsrProvider):
         retries_box: list[int] | None = None,
         is_cancelled: Callable[[], bool] | None = None,
         cancel_token: CancelToken | None = None,
-    ) -> tuple[str, bool]:
+    ) -> str:
         max_retries = max(0, int(self.cfg.asr.max_retries))
         rbox = retries_box if retries_box is not None else [0]
         while True:
-            if is_cancelled is not None and is_cancelled():
-                return "", True
+            self._checkpoint_cancel(cancel_token, is_cancelled)
             try:
                 rem = self._remaining_timeout(deadline, rid, "flash", secrets, budget_sec=budget_sec)
                 req_id = str(uuid.uuid4())
@@ -1808,16 +1812,14 @@ class DoubaoAsrProvider(BaseAsrProvider):
                     non_json = bool(resp.body.strip())
                 api_code, api_msg = self._extract_doubao_status(resp, data, secrets)
                 if api_code == "20000003":
-                    return "", False
+                    return ""
                 if (
                     resp.status == 200
                     and not non_json
                     and (api_code == "20000000" or (not api_code and "result" in data))
                 ):
                     res = data.get("result")
-                    return (
-                        str(res.get("text") or "").strip() if isinstance(res, dict) else ""
-                    ), False
+                    return str(res.get("text") or "").strip() if isinstance(res, dict) else ""
                 is_rl, _ = _is_doubao_rate_limit(resp.status, api_code, api_msg)
                 if not is_rl and self._is_recoverable_slot_error(resp.status, api_code, api_msg):
                     raise _DoubaoSlotUnavailableError(api_code or str(resp.status), api_msg)
@@ -1840,8 +1842,7 @@ class DoubaoAsrProvider(BaseAsrProvider):
                     api_msg=api_msg,
                 )
             except AsrError as err:
-                if is_cancelled is not None and is_cancelled():
-                    return "", True
+                self._checkpoint_cancel(cancel_token, is_cancelled)
                 if not self._maybe_backoff_before_retry(
                     err,
                     retries_used=rbox[0],
@@ -1851,8 +1852,7 @@ class DoubaoAsrProvider(BaseAsrProvider):
                     is_cancelled=is_cancelled,
                     cancel_token=cancel_token,
                 ):
-                    if is_cancelled is not None and is_cancelled():
-                        return "", True
+                    self._checkpoint_cancel(cancel_token, is_cancelled)
                     raise
                 rbox[0] += 1
 
@@ -1871,15 +1871,14 @@ class DoubaoAsrProvider(BaseAsrProvider):
         retries_box: list[int] | None = None,
         is_cancelled: Callable[[], bool] | None = None,
         cancel_token: CancelToken | None = None,
-    ) -> tuple[str, bool]:
+    ) -> str:
         max_retries = max(0, int(self.cfg.asr.max_retries))
         rbox = retries_box if retries_box is not None else [0]
         common_headers: dict[str, str] = {}
 
         # Phase 1: submit task (retries on rate_limit / transient errors)
         while True:
-            if is_cancelled is not None and is_cancelled():
-                return "", True
+            self._checkpoint_cancel(cancel_token, is_cancelled)
             try:
                 rem = self._remaining_timeout(deadline, rid, "submit", secrets, budget_sec=budget_sec)
                 req_id = str(uuid.uuid4())
@@ -1913,7 +1912,7 @@ class DoubaoAsrProvider(BaseAsrProvider):
                     sub_non_json = bool(submit_resp.body.strip())
                 sub_code, sub_msg = self._extract_doubao_status(submit_resp, submit_data, secrets)
                 if sub_code == "20000003":
-                    return "", False
+                    return ""
                 if submit_resp.status == 200 and sub_code == "20000000":
                     break
                 is_rl, _ = _is_doubao_rate_limit(submit_resp.status, sub_code, sub_msg)
@@ -1940,8 +1939,7 @@ class DoubaoAsrProvider(BaseAsrProvider):
                     api_msg=sub_msg,
                 )
             except AsrError as err:
-                if is_cancelled is not None and is_cancelled():
-                    return "", True
+                self._checkpoint_cancel(cancel_token, is_cancelled)
                 if not self._maybe_backoff_before_retry(
                     err,
                     retries_used=rbox[0],
@@ -1951,8 +1949,7 @@ class DoubaoAsrProvider(BaseAsrProvider):
                     is_cancelled=is_cancelled,
                     cancel_token=cancel_token,
                 ):
-                    if is_cancelled is not None and is_cancelled():
-                        return "", True
+                    self._checkpoint_cancel(cancel_token, is_cancelled)
                     raise
                 rbox[0] += 1
 
@@ -1963,8 +1960,7 @@ class DoubaoAsrProvider(BaseAsrProvider):
         need_poll_sleep = True
 
         while True:
-            if is_cancelled is not None and is_cancelled():
-                return "", True
+            self._checkpoint_cancel(cancel_token, is_cancelled)
             try:
                 if need_poll_sleep:
                     rem_before_sleep = self._remaining_timeout(
@@ -1976,8 +1972,7 @@ class DoubaoAsrProvider(BaseAsrProvider):
                         is_cancelled=is_cancelled,
                         cancel_token=cancel_token,
                     )
-                    if is_cancelled is not None and is_cancelled():
-                        return "", True
+                    self._checkpoint_cancel(cancel_token, is_cancelled)
                 need_poll_sleep = True
                 rem_for_query = self._remaining_timeout(
                     deadline, rid, "query", secrets, budget_sec=budget_sec
@@ -2007,11 +2002,9 @@ class DoubaoAsrProvider(BaseAsrProvider):
                 q_code, q_msg = self._extract_doubao_status(q_resp, q_data, secrets)
                 if q_code == "20000000" and q_resp.status == 200 and not q_non_json:
                     res = q_data.get("result")
-                    return (
-                        str(res.get("text") or "").strip() if isinstance(res, dict) else ""
-                    ), False
+                    return str(res.get("text") or "").strip() if isinstance(res, dict) else ""
                 if q_code == "20000003":
-                    return "", False
+                    return ""
                 if q_code in ("20000001", "20000002"):
                     total_elapsed = self.clock_fn() - t0
                     poll_elapsed = self.clock_fn() - poll_t0
@@ -2043,8 +2036,7 @@ class DoubaoAsrProvider(BaseAsrProvider):
                     api_msg=q_msg,
                 )
             except AsrError as err:
-                if is_cancelled is not None and is_cancelled():
-                    return "", True
+                self._checkpoint_cancel(cancel_token, is_cancelled)
                 if not self._maybe_backoff_before_retry(
                     err,
                     retries_used=rbox[0],
@@ -2054,8 +2046,7 @@ class DoubaoAsrProvider(BaseAsrProvider):
                     is_cancelled=is_cancelled,
                     cancel_token=cancel_token,
                 ):
-                    if is_cancelled is not None and is_cancelled():
-                        return "", True
+                    self._checkpoint_cancel(cancel_token, is_cancelled)
                     raise
                 rbox[0] += 1
                 need_poll_sleep = False
