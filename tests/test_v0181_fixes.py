@@ -689,6 +689,12 @@ class TestOobeFixesV0181(unittest.TestCase):
 
             def _ok_ping_tx(req: object) -> HttpResponse:
                 ping_urls.append(str(getattr(req, "url", "")))
+                if str(getattr(req, "method", "GET")).upper() == "POST":
+                    return HttpResponse(
+                        status=200,
+                        headers={},
+                        body=b'{"id":"r1","status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"OK"}]}]}',
+                    )
                 return HttpResponse(status=200, headers={}, body=b'{"data":[]}')
 
             buf_c1 = io.StringIO()

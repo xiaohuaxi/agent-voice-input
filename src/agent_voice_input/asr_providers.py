@@ -1631,7 +1631,7 @@ class DoubaoAsrProvider(BaseAsrProvider):
             extra_secrets=secrets,
         )
 
-    def probe_ping(self, *, timeout_sec: float = 10.0) -> tuple[str, int, str]:
+    def probe_ping(self, *, timeout_sec: float = 30.0) -> tuple[str, int, str]:
         """Lightweight online connectivity, auth, and slot probe for Doubao BigModel ASR (1.0/2.0)."""
         t0 = self.clock_fn()
         budget = max(0.5, float(timeout_sec))

@@ -296,6 +296,7 @@
 - **Ghostty 直投改走标准输入传参（延后项）**：当前 macOS Ghostty 直投通过 `osascript` `argv` 传递口述文本；后续在真实 Ghostty 环境验证 JXA（`osascript -l JavaScript` 读取 `stdin`）对中文、引号与换行符的保真度后，切换为 `stdin` 传参以消除短暂进程命令行参数暴露面（同时避免使用同样可见的环境变量传参）。
 - **平台录音生命周期异步交接复评（已复评结案 · 转为条件触发式前置清理）**：已在 `v0.15.0` 发布后完成专项架构复评，确认 `MacOSPlatform`（`15s` 首帧授权等待、`0.45s` 尾音 `tail_drain`、热插拔自动恢复与 `close()` 收敛）与 `WslPlatform`（跨进程 WASAPI 管道三态写回执与停录/取消代次交接）约 **75%–80%** 属硬件、操作系统与跨进程边界的固有复杂度，当前 Daemon 生产运行路径已达 `0 P0 / 0 P1` 稳定基线；已完成无痛卫生清理（补齐双端状态不变量与锁序注释，并为 `WslPlatform.stop_recording()` 增加 `_expected_gen` 错代保护与 `cancel_recording()` 强杀前 writer 归属复核，闭合仅限平台直调并发的理论 P1）并正式结案。显式单会话状态机重构（macOS `phase`/`stop_intent` + 单一 `_live_recs`、WSL `_WslRecSession`）转为**条件触发式前置清理**，待未来启动「原生 Windows 桌面支持」或扩展 macOS 运行期音频采集能力前再分端实施。
 - **`daemon.py` 录音控制面与后台管线收敛（已落地于未发布主线；保留可选长尾）**：已将录音控制面收敛为单所有者串行 `capture_lane` + 三端可取消 `start_recording`（含 Windows `win_shim` 异步 WASAPI 起录）+ 起录 `try_commit()` 原子裁决，拆除了原 4 锁抢先取消机与 3 处平台断连转发线程；后台管线线性化为固定 `N=2` 全句工人 + 有序提交闸口 + `OperationCancelled` 异常退栈 + 纯推导 HUD，并统一实时守护与 `once` 精修路径。**可选长尾（按需观察）**：精修器预热锁与正常精修路径的进一步解耦（如后续实机出现预热持锁阻塞口述精修再拆离，当前保持简洁不预过度拆分）。
+- **大文件按自然职责模块化整理（规划中）**：针对 `session_ctx.py`、`cli.py`、`refiner.py`、`config.py`、`platform_macos.py` 等数千行核心大文件，后续择机按自然职责边界进行模块整理（坚持克制切分、不强行拆碎为过细碎片文件，不引入冗余抽象层与循环依赖，同步维护既有导入兼容与覆盖率分档），核心目标是让人工与 AI 审查能够轻松整文件通读上下文，从而显著提升后续开发与代码审查质量。
 
 #### `v1.0` 正式版日常长稳签收（Production Readiness Gate）
 

@@ -9,6 +9,7 @@ import sqlite3
 import tempfile
 import threading
 import time
+from typing import Any
 import unittest
 from unittest import mock
 
@@ -963,6 +964,422 @@ class StatusContractAndJsonCleanupTests(unittest.TestCase):
                 rc2 = cli_mod._cmd_stop(env)
             self.assertEqual(rc2, 1)
             self.assertIn("could not confirm daemon stop", err_buf2.getvalue())
+
+
+class DoctorLiveInferencePingTests(unittest.TestCase):
+    @staticmethod
+    def _make_fake_jwt(*, exp: int, account_id: str = "acct_live_probe") -> str:
+        import base64
+
+        def _b64(obj: dict[str, object]) -> str:
+            raw = json.dumps(obj, separators=(",", ":")).encode("utf-8")
+            return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+
+        hdr = _b64({"alg": "RS256", "typ": "JWT"})
+        pl = _b64(
+            {
+                "exp": exp,
+                "https://api.openai.com/auth": {"chatgpt_account_id": account_id},
+            }
+        )
+        return f"{hdr}.{pl}.sigtest"
+
+    def test_doctor_ping_cli_flags_help_and_stderr_progress_purity(self) -> None:
+        parser = cli_mod._build_parser()
+        ns_def = parser.parse_args(["doctor", "--ping"])
+        self.assertTrue(ns_def.ping)
+        self.assertFalse(ns_def.no_infer)
+        ns_ni = parser.parse_args(["doctor", "--ping", "--no-infer"])
+        self.assertTrue(ns_ni.ping)
+        self.assertTrue(ns_ni.no_infer)
+
+        # Verify doctor --help documents 30s timeout and --no-infer (no stale 5s text)
+        doc_help = next(
+            act.choices["doctor"].format_help()
+            for act in parser._actions
+            if isinstance(getattr(act, "choices", None), dict) and "doctor" in act.choices
+        )
+        self.assertIn("30s", doc_help)
+        self.assertIn("--no-infer", doc_help)
+        self.assertNotIn("5s online", doc_help)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            rt = root / "rt"
+            env = {
+                "HOME": str(root / "home"),
+                "PATH": "",
+                "AGENT_VOICE_INPUT_RUNTIME_DIR": str(rt),
+                "DEEPSEEK_API_KEY": "sk-ds-stderr-check-0001",
+            }
+            cfg = Config(
+                asr=AsrConfig(provider="deepseek"),
+                refiner=RefinerConfig(provider="deepseek", model="deepseek-flash"),
+            )
+
+            def _ok_tx(req: HttpRequest) -> HttpResponse:
+                if req.method == "POST":
+                    return HttpResponse(200, {}, b'{"choices":[{"message":{"content":"OK"}}]}')
+                return HttpResponse(200, {}, b'{"data":[{"id":"deepseek-flash"}]}')
+
+            # Human mode emits probing notice on stderr
+            out_h, err_h = io.StringIO(), io.StringIO()
+            with (
+                mock.patch.object(cli_mod.sys, "platform", "linux"),
+                mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=False),
+                mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
+                mock.patch("sys.stdout", out_h),
+                mock.patch("sys.stderr", err_h),
+            ):
+                rc_h = cli_mod._cmd_doctor(cfg, env, ping=True, as_json=False, transport=_ok_tx)
+            self.assertEqual(rc_h, 0, out_h.getvalue())
+            self.assertIn("probing active endpoints", err_h.getvalue())
+            self.assertIn("30s", err_h.getvalue())
+
+            # JSON mode keeps stdout pure JSON and stderr completely silent
+            out_j, err_j = io.StringIO(), io.StringIO()
+            with (
+                mock.patch.object(cli_mod.sys, "platform", "linux"),
+                mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=False),
+                mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
+                mock.patch("sys.stdout", out_j),
+                mock.patch("sys.stderr", err_j),
+            ):
+                rc_j = cli_mod._cmd_doctor(cfg, env, ping=True, as_json=True, transport=_ok_tx)
+            self.assertEqual(rc_j, 0, out_j.getvalue())
+            self.assertEqual(err_j.getvalue(), "")
+            rep_j = json.loads(out_j.getvalue())
+            self.assertTrue(rep_j["ping"]["refiner"]["verified_inference"])
+
+    def test_codex_subscription_doctor_ping_live_ok_invalid_model_400_sse_error_401_refresh_and_no_infer(self) -> None:
+        from agent_voice_input.refiner import CodexRefiner, _CachedCodexCredentials
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            home = root / "home"
+            rt = root / "rt"
+            codex_dir = home / ".codex"
+            codex_dir.mkdir(parents=True)
+            jwt_tok = self._make_fake_jwt(exp=int(time.time()) + 3600)
+            (codex_dir / "auth.json").write_text(
+                json.dumps(
+                    {
+                        "auth_mode": "chatgpt",
+                        "tokens": {"access_token": jwt_tok, "account_id": "acct_live_probe"},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            env = {
+                "HOME": str(home),
+                "CODEX_HOME": str(codex_dir),
+                "PATH": "",
+                "AGENT_VOICE_INPUT_RUNTIME_DIR": str(rt),
+                "DEEPSEEK_API_KEY": "sk-ds-codex-ping-test",
+            }
+            cfg_ok = Config(
+                asr=AsrConfig(provider="deepseek"),
+                refiner=RefinerConfig(provider="codex", model="gpt-6-luna"),
+            )
+
+            # 1. Valid Codex subscription live inference SSE stream -> rc=0, verified_inference=True, non-Fast, 0 tools
+            seen_posts: list[HttpRequest] = []
+
+            def _tx_sse_ok(req: HttpRequest) -> HttpResponse:
+                if "deepseek" in req.url:
+                    return HttpResponse(200, {}, b'{"data":[{"id":"deepseek-flash"}]}')
+                seen_posts.append(req)
+                sse = (
+                    b'event: response.output_text.delta\n'
+                    b'data: {"type":"response.output_text.delta","delta":"OK"}\n\n'
+                    b'event: response.completed\n'
+                    b'data: {"type":"response.completed","response":{"output":[{"type":"message","content":[{"type":"output_text","text":"OK"}]}]}}\n\n'
+                )
+                return HttpResponse(200, {}, sse)
+
+            out_ok = io.StringIO()
+            with (
+                mock.patch.object(cli_mod.sys, "platform", "linux"),
+                mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=False),
+                mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
+                mock.patch("sys.stdout", out_ok),
+            ):
+                rc_ok = cli_mod._cmd_doctor(cfg_ok, env, ping=True, as_json=True, transport=_tx_sse_ok)
+            self.assertEqual(rc_ok, 0, out_ok.getvalue())
+            rep_ok = json.loads(out_ok.getvalue())
+            self.assertTrue(rep_ok["ping"]["refiner"]["verified_inference"])
+            self.assertIn("live inference verified: model=gpt-6-luna", rep_ok["ping"]["refiner"]["detail"])
+            self.assertEqual(len(seen_posts), 1)
+            self.assertEqual(seen_posts[0].method, "POST")
+            self.assertEqual(seen_posts[0].url, "https://chatgpt.com/backend-api/codex/responses")
+            body_obj = json.loads(seen_posts[0].body.decode("utf-8"))
+            self.assertEqual(body_obj["model"], "gpt-6-luna")
+            self.assertTrue(body_obj["stream"])
+            self.assertFalse(body_obj["store"])
+            self.assertEqual(body_obj["tools"], [])
+            self.assertEqual(body_obj["tool_choice"], "none")
+            self.assertNotIn("service_tier", body_obj)
+            self.assertNotIn("max_output_tokens", body_obj)
+            self.assertNotIn("max_tokens", body_obj)
+            self.assertEqual(seen_posts[0].headers.get("ChatGPT-Account-ID"), "acct_live_probe")
+            self.assertEqual(seen_posts[0].headers.get("x-codex-routing-hint"), "model=gpt-6-luna")
+
+            # 2. Invalid Codex model -> HTTP 400 MUST fail with rc=1 and NEVER switch fallback model
+            cfg_bad = Config(
+                asr=AsrConfig(provider="deepseek"),
+                refiner=RefinerConfig(provider="codex", model="gpt-nonexistent-999"),
+            )
+            bad_400_calls: list[str] = []
+
+            def _tx_400_model(req: HttpRequest) -> HttpResponse:
+                if "deepseek" in req.url:
+                    return HttpResponse(200, {}, b'{"data":[{"id":"deepseek-flash"}]}')
+                bad_400_calls.append(json.loads(req.body.decode("utf-8"))["model"])
+                return HttpResponse(
+                    400,
+                    {},
+                    b'{"detail":"The \'gpt-nonexistent-999\' model is not supported when using Codex with a ChatGPT account."}',
+                )
+
+            out_400 = io.StringIO()
+            with (
+                mock.patch.object(cli_mod.sys, "platform", "linux"),
+                mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=False),
+                mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
+                mock.patch("sys.stdout", out_400),
+            ):
+                rc_400 = cli_mod._cmd_doctor(cfg_bad, env, ping=True, as_json=True, transport=_tx_400_model)
+            self.assertEqual(rc_400, 1, out_400.getvalue())
+            rep_400 = json.loads(out_400.getvalue())
+            self.assertEqual(rep_400["ping"]["refiner"]["status"], "FAIL")
+            self.assertFalse(rep_400["ping"]["refiner"]["verified_inference"])
+            self.assertIn("gpt-nonexistent-999", rep_400["ping"]["refiner"]["detail"])
+            self.assertEqual(bad_400_calls, ["gpt-nonexistent-999"])
+
+            # 3. Invalid Codex model -> HTTP 200 SSE stream `error` event MUST fail with rc=1 and NEVER switch model
+            bad_sse_calls: list[str] = []
+
+            def _tx_200_sse_err(req: HttpRequest) -> HttpResponse:
+                if "deepseek" in req.url:
+                    return HttpResponse(200, {}, b'{"data":[{"id":"deepseek-flash"}]}')
+                bad_sse_calls.append(json.loads(req.body.decode("utf-8"))["model"])
+                sse_err = (
+                    b'event: error\n'
+                    b'data: {"type":"error","error":{"code":"model_not_found","message":"The model `gpt-nonexistent-999` does not exist"}}\n\n'
+                )
+                return HttpResponse(200, {}, sse_err)
+
+            out_sse = io.StringIO()
+            with (
+                mock.patch.object(cli_mod.sys, "platform", "linux"),
+                mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=False),
+                mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
+                mock.patch("sys.stdout", out_sse),
+            ):
+                rc_sse = cli_mod._cmd_doctor(cfg_bad, env, ping=True, as_json=True, transport=_tx_200_sse_err)
+            self.assertEqual(rc_sse, 1, out_sse.getvalue())
+            rep_sse = json.loads(out_sse.getvalue())
+            self.assertEqual(rep_sse["ping"]["refiner"]["status"], "FAIL")
+            self.assertFalse(rep_sse["ping"]["refiner"]["verified_inference"])
+            self.assertIn("gpt-nonexistent-999", rep_sse["ping"]["refiner"]["detail"])
+            self.assertEqual(bad_sse_calls, ["gpt-nonexistent-999"])
+
+            # 4. Codex subscription HTTP 401 -> allows 1 refresh capped at min(10.0, rem) and succeeds on retry
+            jwt_new = self._make_fake_jwt(exp=int(time.time()) + 7200)
+            seen_auth_timeouts: list[float] = []
+            seen_bearers: list[str] = []
+
+            def _fake_resolve(self_ref: CodexRefiner, *, force_refresh: bool = False, auth_timeout_sec: float | None = None, **_kw: object) -> _CachedCodexCredentials:
+                if auth_timeout_sec is not None:
+                    seen_auth_timeouts.append(float(auth_timeout_sec))
+                tok = jwt_new if force_refresh else jwt_tok
+                return _CachedCodexCredentials(
+                    mode="chatgpt",
+                    token=tok,
+                    account_id="acct_live_probe",
+                    exp=int(time.time()) + 3600,
+                )
+
+            def _tx_401_then_ok(req: HttpRequest) -> HttpResponse:
+                seen_bearers.append(req.headers.get("Authorization", ""))
+                if len(seen_bearers) == 1:
+                    return HttpResponse(401, {}, b'{"detail":"token expired"}')
+                return HttpResponse(
+                    200,
+                    {},
+                    b'event: response.completed\ndata: {"type":"response.completed","response":{"output":[{"type":"message","content":[{"type":"output_text","text":"OK"}]}]}}\n\n',
+                )
+
+            with mock.patch.object(CodexRefiner, "_resolve_codex_credentials", _fake_resolve):
+                st_401_ok, _, msg_401_ok = cli_mod._probe_stage_ping(
+                    stage="refiner",
+                    provider="codex",
+                    cfg=cfg_ok,
+                    creds=resolve_credentials(cfg_ok, env),
+                    env=env,
+                    base_url="",
+                    transport=_tx_401_then_ok,
+                    cache={},
+                    allow_inference=True,
+                )
+            self.assertEqual(st_401_ok, "OK", msg_401_ok)
+            self.assertEqual(len(seen_bearers), 2)
+            self.assertNotEqual(seen_bearers[0], seen_bearers[1])
+            self.assertTrue(all(t <= 10.0 for t in seen_auth_timeouts), seen_auth_timeouts)
+
+            # 5. Codex subscription `--no-infer`: zero POST, honest unverified detail, verified_inference=False, rc=0
+            ni_methods: list[str] = []
+
+            def _tx_ni(req: HttpRequest) -> HttpResponse:
+                ni_methods.append(f"{req.method} {req.url}")
+                if "deepseek" in req.url:
+                    return HttpResponse(200, {}, b'{"data":[{"id":"deepseek-flash"}]}')
+                return HttpResponse(405, {}, b"")
+
+            out_ni = io.StringIO()
+            with (
+                mock.patch.object(cli_mod.sys, "platform", "linux"),
+                mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=False),
+                mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
+                mock.patch("sys.stdout", out_ni),
+            ):
+                rc_ni = cli_mod._cmd_doctor(cfg_ok, env, ping=True, no_infer=True, as_json=True, transport=_tx_ni)
+            self.assertEqual(rc_ni, 0, out_ni.getvalue())
+            rep_ni = json.loads(out_ni.getvalue())
+            self.assertEqual(rep_ni["ping"]["refiner"]["status"], "OK")
+            self.assertFalse(rep_ni["ping"]["refiner"]["verified_inference"])
+            self.assertIn("model access not verified", rep_ni["ping"]["refiner"]["detail"])
+            self.assertIn("--no-infer", rep_ni["ping"]["refiner"]["detail"])
+            self.assertFalse(any(m.startswith("POST ") for m in ni_methods), ni_methods)
+
+    def test_api_key_refiners_live_inference_and_start_preflight_zero_inference(self) -> None:
+        # 1. OpenAI official (/responses non-streaming), Gemini (:generateContent), OpenRouter (/chat/completions)
+        cases = [
+            (
+                "openai",
+                "gpt-6-luna",
+                {"OPENAI_API_KEY": "sk-oa-live-0001"},
+                "https://api.openai.com/v1/responses",
+                b'{"id":"r1","status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"OK"}]}]}',
+            ),
+            (
+                "gemini",
+                "gemini-3.7-flash",
+                {"GEMINI_API_KEY": "AIza-gem-live-0001"},
+                "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.7-flash:generateContent",
+                b'{"candidates":[{"finishReason":"STOP","content":{"parts":[{"text":"OK"}]}}]}',
+            ),
+            (
+                "openrouter",
+                "google/gemini-3.8-flash",
+                {"OPENROUTER_API_KEY": "sk-or-live-0001"},
+                "https://openrouter.ai/api/v1/chat/completions",
+                b'{"choices":[{"finish_reason":"stop","message":{"content":"OK"}}]}',
+            ),
+        ]
+        for prov, mdl, env_map, expected_url, ok_body in cases:
+            cfg_c = Config(refiner=RefinerConfig(provider=prov, model=mdl))
+            creds_c = resolve_credentials(cfg_c, env_map)
+            seen_reqs: list[HttpRequest] = []
+
+            def _tx_ok(req: HttpRequest, _body: bytes = ok_body) -> HttpResponse:
+                seen_reqs.append(req)
+                return HttpResponse(200, {}, _body)
+
+            st_ok, _, msg_ok = cli_mod._probe_stage_ping(
+                stage="refiner",
+                provider=prov,
+                cfg=cfg_c,
+                creds=creds_c,
+                env=env_map,
+                base_url=cfg_c.refiner.effective_base_url(prov),
+                transport=_tx_ok,
+                cache={},
+                target_model=mdl,
+                allow_inference=True,
+            )
+            self.assertEqual(st_ok, "OK", f"{prov}: {msg_ok}")
+            self.assertIn(f"live inference verified: model={mdl}", msg_ok)
+            self.assertEqual(len(seen_reqs), 1)
+            self.assertEqual(seen_reqs[0].method, "POST")
+            self.assertEqual(seen_reqs[0].url, expected_url)
+            body_json = json.loads(seen_reqs[0].body.decode("utf-8"))
+            self.assertNotIn("max_tokens", body_json)
+            self.assertNotIn("max_output_tokens", body_json)
+            self.assertNotIn("max_completion_tokens", body_json)
+            self.assertNotIn("service_tier", body_json)
+            if prov != "gemini":
+                self.assertIs(body_json.get("stream"), False)
+
+            # Invalid model (HTTP 404) MUST fail clearly without fallback
+            st_404, _, msg_404 = cli_mod._probe_stage_ping(
+                stage="refiner",
+                provider=prov,
+                cfg=cfg_c,
+                creds=creds_c,
+                env=env_map,
+                base_url=cfg_c.refiner.effective_base_url(prov),
+                transport=lambda _r: HttpResponse(404, {}, b'{"error":{"message":"model not found"}}'),
+                cache={},
+                target_model=mdl,
+                allow_inference=True,
+            )
+            self.assertEqual(st_404, "FAIL", f"{prov}: {msg_404}")
+            self.assertIn(mdl, msg_404)
+
+        # 2. OpenRouter --no-infer and paginated /models --no-infer honestly state model access not verified
+        cfg_or = Config(refiner=RefinerConfig(provider="openrouter", model="google/gemini-3.8-flash"))
+        env_or = {"OPENROUTER_API_KEY": "sk-or-ni-0001"}
+        st_or_ni, _, msg_or_ni = cli_mod._probe_stage_ping(
+            stage="refiner",
+            provider="openrouter",
+            cfg=cfg_or,
+            creds=resolve_credentials(cfg_or, env_or),
+            env=env_or,
+            base_url=cfg_or.refiner.effective_base_url("openrouter"),
+            transport=lambda _r: HttpResponse(200, {}, b'{"data":{"label":"ok"}}'),
+            cache={},
+            allow_inference=False,
+        )
+        self.assertEqual(st_or_ni, "OK")
+        self.assertIn("model access not verified", msg_or_ni)
+        self.assertIn("--no-infer", msg_or_ni)
+
+        # 3. _run_startup_preflight_ping MUST always pass allow_inference=False (zero inference on start)
+        cfg_pre = Config(
+            asr=AsrConfig(provider="deepseek"),
+            refiner=RefinerConfig(provider="openai", model="gpt-6-luna"),
+        )
+        env_pre = {"DEEPSEEK_API_KEY": "sk-ds-pre", "OPENAI_API_KEY": "sk-oa-pre"}
+        creds_pre = resolve_credentials(cfg_pre, env_pre)
+        pipe_pre = {
+            "asr": {"provider": "deepseek", "model": "deepseek-asr", "ready": True},
+            "refiner": {"provider": "openai", "model": "gpt-6-luna", "ready": True, "bypassed": False},
+        }
+        seen_allow_flags: list[tuple[str, bool]] = []
+        orig_probe = cli_mod._probe_stage_ping
+
+        def _spy_probe(**kw: Any) -> tuple[str, int, str]:
+            seen_allow_flags.append((str(kw["stage"]), bool(kw.get("allow_inference"))))
+            return orig_probe(**kw)
+
+        pre_methods: list[str] = []
+
+        def _pre_tx(req: HttpRequest) -> HttpResponse:
+            pre_methods.append(req.method)
+            return HttpResponse(200, {}, b'{"data":[{"id":"gpt-6-luna"}]}')
+
+        with mock.patch.object(cli_mod, "_probe_stage_ping", side_effect=_spy_probe):
+            rows = cli_mod._run_startup_preflight_ping(
+                cfg=cfg_pre,
+                creds=creds_pre,
+                env=env_pre,
+                pipe_info=pipe_pre,
+                transport=_pre_tx,
+            )
+        self.assertEqual(rows, [])
+        self.assertEqual(sorted(seen_allow_flags), [("asr", False), ("refiner", False)])
+        self.assertTrue(all(m == "GET" for m in pre_methods), pre_methods)
 
 
 if __name__ == "__main__":

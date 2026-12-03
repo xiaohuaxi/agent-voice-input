@@ -1288,21 +1288,29 @@ class TestNestedTimeoutBudgetInvariants(unittest.TestCase):
         self.assertLess(inner_soft, preflight)
         self.assertAlmostEqual(inner_soft, 6.5, places=6)
 
-        # Doctor --ping (10.0s) >= HTTP connect timeout (9.0s) & aligned across Doubao/Agy/Codex/SSH
+        # Doctor --ping (30.0s) >= HTTP connect timeout (9.0s) & Codex auth RPC (10.0s), aligned across probes;
+        # start preflight stays strictly zero-inference and shorter (8.0s < 30.0s).
         doc_ping = cli_mod.DOCTOR_PING_TIMEOUT_SEC
-        self.assertEqual(doc_ping, 10.0)
+        self.assertEqual(doc_ping, 30.0)
+        self.assertLess(preflight, doc_ping)
         self.assertGreaterEqual(doc_ping, http_mod.DEFAULT_CONNECT_TIMEOUT_SEC)
         self.assertGreaterEqual(doc_ping, ref_mod.CODEX_AUTH_RPC_TIMEOUT_SEC)
-        self.assertEqual(
-            float(inspect.signature(cli_mod._probe_stage_ping).parameters["timeout_sec"].default),
-            doc_ping,
-        )
+        probe_sig = inspect.signature(cli_mod._probe_stage_ping)
+        self.assertEqual(float(probe_sig.parameters["timeout_sec"].default), doc_ping)
+        self.assertIs(probe_sig.parameters["allow_inference"].default, False)
         self.assertEqual(
             float(inspect.signature(asr_mod.DoubaoAsrProvider.probe_ping).parameters["timeout_sec"].default),
             doc_ping,
         )
+        agy_ping_sig = inspect.signature(ref_mod.AgyRefiner.probe_ping)
+        self.assertEqual(float(agy_ping_sig.parameters["timeout_sec"].default), doc_ping)
+        self.assertIs(agy_ping_sig.parameters["allow_inference"].default, False)
         self.assertEqual(
-            float(inspect.signature(ref_mod.AgyRefiner.probe_ping).parameters["timeout_sec"].default),
+            float(inspect.signature(ref_mod.CodexRefiner.probe_live_inference).parameters["timeout_sec"].default),
+            doc_ping,
+        )
+        self.assertEqual(
+            float(inspect.signature(ref_mod.probe_api_key_refiner_inference).parameters["timeout_sec"].default),
             doc_ping,
         )
 

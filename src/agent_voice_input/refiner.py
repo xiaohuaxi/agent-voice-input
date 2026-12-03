@@ -2649,6 +2649,7 @@ class CodexRefiner(OpenAIResponsesRefiner):
         force_refresh: bool = False,
         is_cancelled: Callable[[], bool] | None = None,
         cancel_token: CancelToken | None = None,
+        auth_timeout_sec: float | None = None,
     ) -> _CachedCodexCredentials:
         eff_cancelled = _combine_cancel_check(is_cancelled, cancel_token)
         while not self._auth_lock.acquire(timeout=0.05):
@@ -2744,8 +2745,13 @@ class CodexRefiner(OpenAIResponsesRefiner):
                         return cur
 
             try:
+                eff_auth_timeout = (
+                    float(self.cfg.refiner.timeout_sec)
+                    if auth_timeout_sec is None
+                    else float(auth_timeout_sec)
+                )
                 rpc_method, rpc_token = self._call_codex_get_auth_status(
-                    timeout_sec=min(CODEX_AUTH_RPC_TIMEOUT_SEC, float(self.cfg.refiner.timeout_sec)),
+                    timeout_sec=min(CODEX_AUTH_RPC_TIMEOUT_SEC, max(0.05, eff_auth_timeout)),
                     is_cancelled=is_cancelled,
                     cancel_token=cancel_token,
                 )
@@ -2815,6 +2821,130 @@ class CodexRefiner(OpenAIResponsesRefiner):
         return self._to_auth_target(
             self._resolve_codex_credentials(force_refresh=force_refresh, is_cancelled=is_cancelled)
         )
+
+    def probe_live_inference(
+        self,
+        *,
+        target_model: str = "",
+        timeout_sec: float = 30.0,
+        auth_hint: str = "",
+        cancel_token: CancelToken | None = None,
+    ) -> tuple[str, int, str]:
+        """Run a minimal live pure-text inference probe against the resolved target model (no fallback/Fast)."""
+        t0 = time.monotonic()
+        codex_budget = max(0.05, float(timeout_sec))
+        deadline = t0 + codex_budget
+        eff_model = (target_model or "").strip() or self.cfg.refiner.effective_model("codex")
+        eff_cancelled = lambda: self._closed or (cancel_token is not None and cancel_token.is_cancelled())
+
+        def _cancelled_result() -> tuple[str, int, str]:
+            ms = max(0, int(round((time.monotonic() - t0) * 1000)))
+            if cancel_token is not None and cancel_token.is_cancelled() and cancel_token.reason == "timeout":
+                return "FAIL", ms, f"FAIL ({ms}ms: Codex ping timed out after {codex_budget:.1f}s)"
+            return "FAIL", ms, f"FAIL ({ms}ms: Codex ping cancelled)"
+
+        try:
+            validate_effort_value(self.cfg.refiner.effort, "refiner.effort", allow_empty=True)
+            eff_effort = self.cfg.refiner.effective_effort("codex")
+            c_item = self._resolve_codex_credentials(
+                force_refresh=False,
+                cancel_token=cancel_token,
+                auth_timeout_sec=min(CODEX_AUTH_RPC_TIMEOUT_SEC, codex_budget),
+            )
+            if eff_cancelled():
+                return _cancelled_result()
+            auth_target = self._to_auth_target(c_item)
+            for attempt in range(2):
+                if eff_cancelled():
+                    return _cancelled_result()
+                rem_sec = deadline - time.monotonic()
+                if rem_sec <= 0.05:
+                    ms = max(0, int(round((time.monotonic() - t0) * 1000)))
+                    return "FAIL", ms, f"FAIL ({ms}ms: Codex ping exceeded {codex_budget:.1f}s deadline)"
+                extra = tuple(
+                    s for s in (*self._extra_redaction_secrets(auth_target), c_item.token, c_item.account_id) if s
+                )
+                if not auth_target.is_codex_subscription:
+                    eff_tx = self.transport or make_urllib_http_transport(self.env)
+                    return _probe_responses_non_streaming(
+                        provider="codex",
+                        cfg=self.cfg,
+                        env=self.env,
+                        url=auth_target.url,
+                        api_key=auth_target.bearer_token,
+                        target_model=eff_model,
+                        effort=eff_effort,
+                        transport=eff_tx,
+                        t0=t0,
+                        deadline=deadline,
+                        extra_secrets=extra,
+                        auth_hint=auth_hint,
+                        cancel_token=cancel_token,
+                    )
+                if c_item.exp is not None and (c_item.exp - self.time_fn()) <= 0:
+                    ms = max(0, int(round((time.monotonic() - t0) * 1000)))
+                    return "FAIL", ms, "FAIL (Codex JWT expired; Fix: run 'codex login')"
+                session_uuid = str(uuid.uuid4())
+                payload = self._build_payload(
+                    model=eff_model,
+                    effort=eff_effort,
+                    instructions="Reply with OK.",
+                    context_blocks=(),
+                    final_block="Reply OK",
+                    session_uuid=session_uuid,
+                    is_codex_subscription=True,
+                )
+                body_bytes = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+                try:
+                    out_txt, _, _ = self._execute_streaming_attempt(
+                        auth_target=auth_target,
+                        model=eff_model,
+                        session_uuid=session_uuid,
+                        body_bytes=body_bytes,
+                        req_timeout=rem_sec,
+                        wall_deadline=deadline,
+                        secrets=extra,
+                        eff_cancelled=eff_cancelled,
+                        measure_init=False,
+                        t_init_start=t0,
+                        allow_empty_output=False,
+                        cancel_token=cancel_token,
+                    )
+                except _RefinerAttemptError as exc:
+                    if exc.http_status == 401 and attempt == 0 and auth_target.can_refresh_on_401:
+                        rem_refresh = deadline - time.monotonic()
+                        if rem_refresh <= 0.05:
+                            ms = max(0, int(round((time.monotonic() - t0) * 1000)))
+                            return "FAIL", ms, f"FAIL ({ms}ms: Codex ping exceeded {codex_budget:.1f}s deadline)"
+                        c_item = self._resolve_codex_credentials(
+                            force_refresh=True,
+                            cancel_token=cancel_token,
+                            auth_timeout_sec=min(CODEX_AUTH_RPC_TIMEOUT_SEC, rem_refresh),
+                        )
+                        auth_target = self._to_auth_target(c_item)
+                        continue
+                    ms = max(0, int(round((time.monotonic() - t0) * 1000)))
+                    if exc.http_status in (401, 403):
+                        hint_sfx = f"; {auth_hint}" if auth_hint else ""
+                        return "FAIL", ms, f"FAIL (HTTP {exc.http_status} unauthorized, {ms}ms{hint_sfx})"
+                    safe = redact_secrets(str(exc), self.env, cfg=self.cfg, extra_secrets=extra)[:160]
+                    if exc.model_unsupported or exc.http_status == 404:
+                        return "FAIL", ms, f"FAIL ({ms}ms: model '{eff_model}' rejected: {safe})"
+                    return "FAIL", ms, f"FAIL ({ms}ms: {safe})"
+                if eff_cancelled():
+                    return _cancelled_result()
+                ms = max(0, int(round((time.monotonic() - t0) * 1000)))
+                if not out_txt.strip():
+                    return "FAIL", ms, f"FAIL ({ms}ms: empty live inference response for model '{eff_model}')"
+                return "OK", ms, f"OK ({ms}ms, live inference verified: model={eff_model})"
+            ms = max(0, int(round((time.monotonic() - t0) * 1000)))
+            return "FAIL", ms, f"FAIL ({ms}ms: Codex live inference probe failed)"
+        except Exception as exc:
+            ms = max(0, int(round((time.monotonic() - t0) * 1000)))
+            if cancel_token is not None and cancel_token.is_cancelled() and cancel_token.reason == "timeout":
+                return "FAIL", ms, f"FAIL ({ms}ms: Codex ping timed out after {codex_budget:.1f}s)"
+            safe = redact_secrets(str(exc), self.env, cfg=self.cfg, extra_secrets=self._extra_redaction_secrets(None))[:160]
+            return "FAIL", ms, f"FAIL ({ms}ms: {safe})"
 
     def close(self) -> None:
         super().close()
@@ -4722,26 +4852,51 @@ class AgyRefiner(BaseRefiner):
     def probe_ping(
         self,
         *,
-        timeout_sec: float = 10.0,
+        timeout_sec: float = 30.0,
         cancel_token: CancelToken | None = None,
+        allow_inference: bool = False,
     ) -> tuple[str, int, str]:
-        """Lightweight ``agy acp`` ``initialize`` handshake probe (zero model prompt / zero quota)."""
+        """Probe ``agy acp`` (``initialize`` only when ``allow_inference=False``, or minimal live inference turn)."""
         t0 = self.clock_fn()
         agy_bin = find_agy_bin(self.env)
         if not agy_bin:
             return "FAIL", 0, "FAIL (agy CLI not found in PATH)"
+        requested_model = self.cfg.refiner.effective_model("agy")
         try:
             workdir = self._ensure_agent_workdir()
-            _, _, _, _, _ = self._run_acp_session(
+            if not allow_inference:
+                _, _, _, _, _ = self._run_acp_session(
+                    agy_bin=agy_bin,
+                    workdir=workdir,
+                    timeout_sec=timeout_sec,
+                    prompt_text=None,
+                    reuse_worker=False,
+                    cancel_token=cancel_token,
+                )
+                ms = _ms(t0, self.clock_fn)
+                return (
+                    "OK",
+                    ms,
+                    f"OK ({ms}ms, ACP initialize handshake; model access not verified — omit --no-infer to run live inference check)",
+                )
+            validate_effort_value(self.cfg.refiner.effort, "refiner.effort", allow_empty=True)
+            requested_effort = self.cfg.refiner.effective_effort("agy")
+            effort_explicit = self.cfg.refiner.has_explicit_effort("agy")
+            _, _, resolved_model, _, _ = self._run_acp_session(
                 agy_bin=agy_bin,
                 workdir=workdir,
                 timeout_sec=timeout_sec,
-                prompt_text=None,
+                prompt_text=f"{_AGY_PROMPT_PREFIX}Reply OK",
+                requested_model=requested_model,
+                requested_effort=requested_effort,
+                effort_explicit=effort_explicit,
                 reuse_worker=False,
+                track_loaded_session=False,
                 cancel_token=cancel_token,
             )
             ms = _ms(t0, self.clock_fn)
-            return "OK", ms, f"OK ({ms}ms, ACP initialize handshake)"
+            shown_model = resolved_model or requested_model
+            return "OK", ms, f"OK ({ms}ms, live inference verified: model={shown_model})"
         except _AgyRpcError as exc:
             ms = _ms(t0, self.clock_fn)
             if exc.source == "hard_timeout" or (
@@ -4749,7 +4904,8 @@ class AgyRefiner(BaseRefiner):
                 and cancel_token is not None
                 and cancel_token.reason == "timeout"
             ):
-                return "FAIL", ms, f"FAIL ({ms}ms: agy ACP handshake timed out after {float(timeout_sec):.1f}s)"
+                kind_lbl = "live inference probe" if allow_inference else "ACP handshake"
+                return "FAIL", ms, f"FAIL ({ms}ms: agy {kind_lbl} timed out after {float(timeout_sec):.1f}s)"
             safe = redact_secrets(str(exc), self.env, cfg=self.cfg)[:160]
             return "FAIL", ms, f"FAIL ({ms}ms: {safe})"
         except Exception as exc:
@@ -5198,6 +5354,291 @@ class AgyRefiner(BaseRefiner):
         for th in prewarm_threads:
             if th is not cur and th.is_alive():
                 th.join(timeout=1.0)
+
+
+def _probe_responses_non_streaming(
+    *,
+    provider: str,
+    cfg: Config,
+    env: Mapping[str, str],
+    url: str,
+    api_key: str,
+    target_model: str,
+    effort: str,
+    transport: HttpTransport,
+    t0: float,
+    deadline: float,
+    extra_secrets: Sequence[str],
+    auth_hint: str = "",
+    cancel_token: CancelToken | None = None,
+) -> tuple[str, int, str]:
+    """Run a minimal non-streaming ``/responses`` live inference probe (0 tools, no Fast, no fallback)."""
+    rem_sec = deadline - time.monotonic()
+    if rem_sec <= 0.05:
+        ms = max(0, int(round((time.monotonic() - t0) * 1000)))
+        return "FAIL", ms, f"FAIL ({ms}ms: {provider} ping exceeded deadline)"
+    payload: dict[str, Any] = {
+        "model": target_model,
+        "instructions": "Reply with OK.",
+        "input": [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Reply OK"}]}],
+        "tools": [],
+        "tool_choice": "none",
+        "parallel_tool_calls": False,
+        "store": False,
+        "stream": False,
+    }
+    eff = (effort or "").strip().lower()
+    if provider == "openrouter":
+        or_eff = _resolve_openrouter_reasoning_effort(target_model, eff or "none")
+        if or_eff is not None:
+            payload["reasoning"] = {"effort": or_eff}
+    elif eff in _CONCRETE_RESPONSES_EFFORTS:
+        wire_eff = _resolve_openai_reasoning_effort(
+            target_model, eff, allow_max=(provider not in ("openai", "codex"))
+        )
+        if wire_eff is not None:
+            payload["reasoning"] = {"effort": wire_eff}
+    headers = {
+        "Content-Type": "application/json",
+        **({"Authorization": f"Bearer {api_key}"} if api_key else {}),
+    }
+    resp = transport(
+        HttpRequest(
+            url=url,
+            method="POST",
+            headers=headers,
+            body=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+            timeout_sec=rem_sec,
+            connect_timeout_sec=rem_sec,
+            deadline=deadline,
+            cancel_token=cancel_token,
+        )
+    )
+    ms = max(0, int(round((time.monotonic() - t0) * 1000)))
+    if resp.status in (401, 403):
+        hint_sfx = f"; {auth_hint}" if auth_hint else ""
+        return "FAIL", ms, f"FAIL (HTTP {resp.status} unauthorized, {ms}ms{hint_sfx})"
+    raw_text = resp.text().strip()
+    try:
+        parsed = resp.json() if resp.body else {}
+        non_json = not isinstance(parsed, Mapping)
+        data: Mapping[str, Any] = parsed if isinstance(parsed, Mapping) else {}
+    except ValueError:
+        data, non_json = {}, True
+    resp_status_str = str(data.get("status") or "").strip().lower()
+    if resp.status != 200 or non_json or data.get("error") or resp_status_str in ("failed", "incomplete"):
+        err_dict, err_msg = _extract_responses_http_error(data, raw_text) if not non_json else ({}, raw_text)
+        err_code = str(err_dict.get("code") or "").strip()
+        err_type = str(err_dict.get("type") or "").strip()
+        excerpt = redact_secrets(err_msg or resp_status_str, env, cfg=cfg, extra_secrets=extra_secrets)[:140]
+        is_model_err = resp.status == 404 or _is_codex_model_unsupported_text(
+            resp.status, err_code, f"{err_code} {err_type} {err_msg}"
+        )
+        if is_model_err:
+            return (
+                "FAIL",
+                ms,
+                f"FAIL (HTTP {resp.status}, {ms}ms: model '{target_model}' rejected: {excerpt or 'unexpected HTTP status'})",
+            )
+        return "FAIL", ms, f"FAIL (HTTP {resp.status}, {ms}ms: {excerpt or 'unexpected HTTP status'})"
+    out_text_direct = data.get("output_text")
+    txts, saw_refusal = _extract_message_items_text(data.get("output"))
+    if saw_refusal:
+        return "FAIL", ms, f"FAIL ({ms}ms: refiner output refused for model '{target_model}')"
+    final_txt = (
+        out_text_direct.strip()
+        if isinstance(out_text_direct, str) and out_text_direct.strip()
+        else "\n".join(txts).strip()
+    )
+    if not final_txt:
+        return "FAIL", ms, f"FAIL ({ms}ms: empty /responses output for model '{target_model}')"
+    return "OK", ms, f"OK ({ms}ms, live inference verified: model={target_model})"
+
+
+def probe_api_key_refiner_inference(
+    *,
+    provider: str,
+    cfg: Config,
+    creds: ProviderCredentials,
+    env: Mapping[str, str],
+    base_url: str,
+    api_key: str,
+    target_model: str,
+    transport: HttpTransport,
+    timeout_sec: float = 30.0,
+    auth_hint: str = "",
+    cancel_token: CancelToken | None = None,
+) -> tuple[str, int, str]:
+    """Run a minimal non-streaming pure-text inference probe for API-key refiner providers (no fallback/Fast)."""
+    t0 = time.monotonic()
+    budget = max(0.2, float(timeout_sec))
+    deadline = t0 + budget
+    prov = provider.strip().lower()
+    eff_model = (target_model or "").strip() or cfg.refiner.effective_model(prov)
+    extra_sec = tuple(s for s in (*creds.all_secret_values(), api_key) if s)
+    try:
+        validate_effort_value(cfg.refiner.effort, "refiner.effort", allow_empty=True)
+        eff_effort = cfg.refiner.effective_effort(prov)
+        eff_api = cfg.refiner.effective_api(prov)
+        if eff_api == "responses":
+            url = _build_responses_url(base_url, default_base_url=OPENAI_DEFAULT_BASE_URL)
+            return _probe_responses_non_streaming(
+                provider=prov,
+                cfg=cfg,
+                env=env,
+                url=url,
+                api_key=api_key,
+                target_model=eff_model,
+                effort=eff_effort,
+                transport=transport,
+                t0=t0,
+                deadline=deadline,
+                extra_secrets=extra_sec,
+                auth_hint=auth_hint,
+                cancel_token=cancel_token,
+            )
+
+        if eff_api == "gemini":
+            base = (base_url.strip() or GEMINI_DEFAULT_BASE_URL).rstrip("/")
+            model_path = eff_model if eff_model.startswith("models/") else f"models/{eff_model}"
+            url = f"{base}/{model_path}:generateContent"
+            gen_cfg = build_gemini_generation_config(eff_model, eff_effort, temperature=0.0)
+            payload: dict[str, Any] = {
+                "contents": [{"role": "user", "parts": [{"text": "Reply OK"}]}],
+                "generationConfig": gen_cfg,
+            }
+            headers = {"x-goog-api-key": api_key, "Content-Type": "application/json"}
+            resp = transport(
+                HttpRequest(
+                    url=url,
+                    method="POST",
+                    headers=headers,
+                    body=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+                    timeout_sec=budget,
+                    connect_timeout_sec=budget,
+                    deadline=deadline,
+                    cancel_token=cancel_token,
+                )
+            )
+            ms = max(0, int(round((time.monotonic() - t0) * 1000)))
+            if resp.status in (401, 403):
+                hint_sfx = f"; {auth_hint}" if auth_hint else ""
+                return "FAIL", ms, f"FAIL (HTTP {resp.status} unauthorized, {ms}ms{hint_sfx})"
+            try:
+                parsed = resp.json() if resp.body else {}
+                non_json = not isinstance(parsed, Mapping)
+                data: Mapping[str, Any] = parsed if isinstance(parsed, Mapping) else {}
+            except ValueError:
+                data, non_json = {}, True
+            if non_json or resp.status != 200 or (data.get("error") and not data.get("candidates")):
+                raw_err = data.get("error") if isinstance(data, Mapping) else None
+                err_dict = raw_err if isinstance(raw_err, Mapping) else {}
+                err_msg = str(err_dict.get("message") or resp.text().strip())
+                excerpt = redact_secrets(err_msg, env, cfg=cfg, extra_secrets=extra_sec)[:140]
+                if resp.status == 404 or _is_codex_model_unsupported_text(
+                    resp.status, str(err_dict.get("status") or ""), err_msg
+                ):
+                    return (
+                        "FAIL",
+                        ms,
+                        f"FAIL (HTTP {resp.status}, {ms}ms: model '{eff_model}' rejected: {excerpt or 'unexpected status'})",
+                    )
+                return "FAIL", ms, f"FAIL (HTTP {resp.status}, {ms}ms: {excerpt or 'unexpected status'})"
+            if isinstance(pf := data.get("promptFeedback"), Mapping) and pf.get("blockReason"):
+                return "FAIL", ms, f"FAIL ({ms}ms: Gemini generateContent blocked ({pf.get('blockReason')}))"
+            cands = data.get("candidates")
+            cand0 = cands[0] if isinstance(cands, list) and cands and isinstance(cands[0], Mapping) else {}
+            fin = str(cand0.get("finishReason") or "").strip().upper()
+            if fin in _GEMINI_BLOCKED_FINISH_REASONS:
+                return "FAIL", ms, f"FAIL ({ms}ms: Gemini generateContent blocked ({fin}))"
+            parts = ((cand0.get("content") or {}).get("parts") or []) if cand0 else []
+            out_txt = "".join(
+                p["text"]
+                for p in parts
+                if isinstance(p, Mapping) and not p.get("thought") and isinstance(p.get("text"), str)
+            ).strip()
+            if not out_txt:
+                return "FAIL", ms, f"FAIL ({ms}ms: empty Gemini generateContent output for model '{eff_model}')"
+            return "OK", ms, f"OK ({ms}ms, live inference verified: model={eff_model})"
+
+        # OpenAI-compatible /chat/completions (DeepSeek, DashScope, OpenRouter, custom proxies, etc.)
+        if prov == "deepseek":
+            url = resolve_deepseek_endpoint_url(base_url, "/chat/completions")
+        else:
+            base = (base_url.strip() or OPENAI_DEFAULT_BASE_URL).rstrip("/")
+            url = base if base.endswith("/chat/completions") else f"{base}/chat/completions"
+        headers = {
+            "Content-Type": "application/json",
+            **({"Authorization": f"Bearer {api_key}"} if api_key else {}),
+        }
+        chat_payload: dict[str, Any] = {
+            "model": eff_model,
+            "stream": False,
+            "messages": [{"role": "user", "content": "Reply OK"}],
+        }
+        if not _is_openai_reasoning_model(eff_model):
+            chat_payload["temperature"] = 0.0
+        apply_chat_effort_params(
+            chat_payload,
+            provider=prov,
+            model=eff_model,
+            effort=eff_effort,
+            base_url=url,
+        )
+        resp = transport(
+            HttpRequest(
+                url=url,
+                method="POST",
+                headers=headers,
+                body=json.dumps(chat_payload, ensure_ascii=False).encode("utf-8"),
+                timeout_sec=budget,
+                connect_timeout_sec=budget,
+                deadline=deadline,
+                cancel_token=cancel_token,
+            )
+        )
+        ms = max(0, int(round((time.monotonic() - t0) * 1000)))
+        if resp.status in (401, 403):
+            hint_sfx = f"; {auth_hint}" if auth_hint else ""
+            return "FAIL", ms, f"FAIL (HTTP {resp.status} unauthorized, {ms}ms{hint_sfx})"
+        try:
+            parsed = resp.json() if resp.body else {}
+            non_json = not isinstance(parsed, Mapping)
+            data = parsed if isinstance(parsed, Mapping) else {}
+        except ValueError:
+            data, non_json = {}, True
+        compat_err = None if non_json else extract_openai_compat_error(data)
+        if non_json or resp.status != 200 or compat_err is not None:
+            raw_err = compat_err[0] if compat_err is not None else (data.get("error") if isinstance(data, Mapping) else None)
+            err_dict = raw_err if isinstance(raw_err, Mapping) else {}
+            err_code = str(err_dict.get("code") or "").strip()
+            err_msg = (
+                compat_err[1]
+                if compat_err is not None
+                else (str(err_dict.get("message") or "") if err_dict else resp.text().strip())
+            )
+            excerpt = redact_secrets(err_msg, env, cfg=cfg, extra_secrets=extra_sec)[:140]
+            if resp.status == 404 or _is_codex_model_unsupported_text(
+                resp.status, err_code, f"{err_code} {err_msg}"
+            ):
+                return (
+                    "FAIL",
+                    ms,
+                    f"FAIL (HTTP {resp.status}, {ms}ms: model '{eff_model}' rejected: {excerpt or 'unexpected status'})",
+                )
+            return "FAIL", ms, f"FAIL (HTTP {resp.status}, {ms}ms: {excerpt or 'unexpected status'})"
+        choices = data.get("choices")
+        c0 = choices[0] if isinstance(choices, list) and choices and isinstance(choices[0], Mapping) else {}
+        fin = str(c0.get("finish_reason") or "").strip().lower()
+        if fin in ("content_filter", "safety"):
+            return "FAIL", ms, f"FAIL ({ms}ms: refiner output blocked ({fin}))"
+        if not extract_chat_message_text(data):
+            return "FAIL", ms, f"FAIL ({ms}ms: empty choices[0].message.content for model '{eff_model}')"
+        return "OK", ms, f"OK ({ms}ms, live inference verified: model={eff_model})"
+    except Exception as exc:
+        ms = max(0, int(round((time.monotonic() - t0) * 1000)))
+        safe = redact_secrets(str(exc), env, cfg=cfg, extra_secrets=extra_sec)[:160]
+        return "FAIL", ms, f"FAIL ({ms}ms: {safe})"
 
 
 def create_refiner(

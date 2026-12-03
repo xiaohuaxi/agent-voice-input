@@ -35,6 +35,7 @@ from agent_voice_input.config import (  # noqa: E402
     select_refiner_provider,
 )
 from agent_voice_input.daemon_pipeline import PipelineResult, build_pipeline_summary  # noqa: E402
+from agent_voice_input.http_transport import HttpResponse  # noqa: E402
 from agent_voice_input.diagnose import (  # noqa: E402
     _DIAG_NUMERIC_FIELDS,
     diagnose_record_flags,
@@ -1706,9 +1707,92 @@ class TestAgyRefinerProtocolAndSafety(unittest.TestCase):
             )
             self.assertEqual(st_ok, "OK")
             self.assertIn("ACP initialize handshake", msg_ok)
-            # Confirm zero session/new or session/prompt calls during ping
+            self.assertIn("model access not verified", msg_ok)
+            # Confirm zero session/new or session/prompt calls during allow_inference=False ping
             ping_methods = [e["method"] for e in _read_jsonl(log_file) if e["event"] == "rpc"]
             self.assertEqual(ping_methods, ["initialize"])
+
+            # allow_inference=True runs full ACP initialize -> session/new -> session/set_config_option -> session/prompt
+            log_live = root / "agy_live.jsonl"
+            env_live = dict(env_ok, AGY_TEST_LOG=str(log_live))
+            st_live, _ms_live, msg_live = cli._probe_stage_ping(
+                stage="refiner",
+                provider="agy",
+                cfg=cfg,
+                creds=creds,
+                env=env_live,
+                base_url="",
+                transport=None,
+                cache={},
+                allow_inference=True,
+            )
+            self.assertEqual(st_live, "OK", msg_live)
+            self.assertIn("live inference verified", msg_live)
+            live_methods = [e["method"] for e in _read_jsonl(log_live) if e["event"] == "rpc"]
+            self.assertIn("initialize", live_methods)
+            self.assertIn("session/new", live_methods)
+            self.assertIn("session/prompt", live_methods)
+
+            # allow_inference=True rejects unknown/unavailable AGY model with FAIL (no silent fallback)
+            cfg_bad_agy = Config(
+                asr=cfg.asr,
+                refiner=RefinerConfig(provider="agy", model="gemini-nonexistent-999"),
+            )
+            st_bad_m, _ms_bad_m, msg_bad_m = cli._probe_stage_ping(
+                stage="refiner",
+                provider="agy",
+                cfg=cfg_bad_agy,
+                creds=creds,
+                env=env_live,
+                base_url="",
+                transport=None,
+                cache={},
+                allow_inference=True,
+            )
+            self.assertEqual(st_bad_m, "FAIL", msg_bad_m)
+            self.assertIn("unknown agy model", msg_bad_m)
+
+            # doctor --ping (default live inference) vs doctor --ping --no-infer (zero prompt)
+            buf_doc_live = io.StringIO()
+            with (
+                patch.object(sys, "stdout", buf_doc_live),
+                patch.object(cli, "_doctor_check_platform", lambda _st: None),
+                patch.object(cli, "_doctor_check_env_and_ffmpeg", lambda st: setattr(st, "ffmpeg_ok", True)),
+            ):
+                rc_doc_live = cli._cmd_doctor(
+                    cfg,
+                    env_live,
+                    as_json=True,
+                    ping=True,
+                    no_infer=False,
+                    transport=lambda _r: HttpResponse(200, {}, b'{"data":[{"id":"gpt-transcribe"}]}'),
+                )
+            self.assertEqual(rc_doc_live, 0, buf_doc_live.getvalue())
+            rep_live = json.loads(buf_doc_live.getvalue())
+            self.assertTrue(rep_live["ping"]["refiner"]["verified_inference"])
+            self.assertIn("live inference verified", rep_live["ping"]["refiner"]["detail"])
+
+            log_ni = root / "agy_ni.jsonl"
+            env_ni = dict(env_ok, AGY_TEST_LOG=str(log_ni))
+            buf_doc_ni = io.StringIO()
+            with (
+                patch.object(sys, "stdout", buf_doc_ni),
+                patch.object(cli, "_doctor_check_platform", lambda _st: None),
+                patch.object(cli, "_doctor_check_env_and_ffmpeg", lambda st: setattr(st, "ffmpeg_ok", True)),
+            ):
+                rc_doc_ni = cli._cmd_doctor(
+                    cfg,
+                    env_ni,
+                    as_json=True,
+                    ping=True,
+                    no_infer=True,
+                    transport=lambda _r: HttpResponse(200, {}, b'{"data":[{"id":"gpt-transcribe"}]}'),
+                )
+            self.assertEqual(rc_doc_ni, 0, buf_doc_ni.getvalue())
+            rep_ni = json.loads(buf_doc_ni.getvalue())
+            self.assertFalse(rep_ni["ping"]["refiner"]["verified_inference"])
+            self.assertIn("model access not verified", rep_ni["ping"]["refiner"]["detail"])
+            self.assertEqual([e["method"] for e in _read_jsonl(log_ni) if e["event"] == "rpc"], ["initialize"])
 
             # Ping failure path
             env_fail = dict(env_ok, AGY_TEST_SCENARIO="ping_fail")

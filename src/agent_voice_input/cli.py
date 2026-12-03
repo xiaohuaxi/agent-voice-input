@@ -56,7 +56,7 @@ def _render_init_config_toml(
 
 _INIT_CONFIG_TOML = _render_init_config_toml()
 
-DOCTOR_PING_TIMEOUT_SEC: float = 10.0
+DOCTOR_PING_TIMEOUT_SEC: float = 30.0
 STARTUP_PREFLIGHT_TIMEOUT_SEC: float = 8.0
 MACOS_START_WAIT_SEC: float = 25.0
 
@@ -1980,6 +1980,12 @@ def _should_verify_ping_model_list(
     )
 
 
+def _ping_unverified_model_suffix(stage: str) -> str:
+    if stage == "refiner":
+        return "connectivity/auth only; model access not verified — omit --no-infer to run live inference check"
+    return "connectivity/auth only; model access not verified"
+
+
 def _verify_ping_model_membership(
     *,
     model_ids: frozenset[str] | None,
@@ -1988,18 +1994,21 @@ def _verify_ping_model_membership(
     ms: int,
     shared: bool,
     is_gemini_native: bool,
+    stage: str = "refiner",
 ) -> tuple[str, int, str]:
     raw_target = target_model.strip()
     norm_target = raw_target[7:] if (is_gemini_native and raw_target.startswith("models/")) else raw_target
-    if norm_target and model_ids and is_complete and norm_target not in model_ids:
-        return (
-            "FAIL",
-            ms,
-            f"FAIL (HTTP 200, {ms}ms: model '{raw_target}' not enabled or not found for this account; "
-            "enable it in console or update config.toml)",
-        )
     sfx = ", shared endpoint" if shared else ""
-    return "OK", ms, f"OK ({ms}ms{sfx})"
+    if norm_target and model_ids and is_complete:
+        if norm_target not in model_ids:
+            return (
+                "FAIL",
+                ms,
+                f"FAIL (HTTP 200, {ms}ms: model '{raw_target}' not enabled or not found for this account; "
+                "enable it in console or update config.toml)",
+            )
+        return "OK", ms, f"OK ({ms}ms{sfx})"
+    return "OK", ms, f"OK ({ms}ms{sfx}, {_ping_unverified_model_suffix(stage)})"
 
 
 def _resolve_stage_http_key(
@@ -2040,6 +2049,7 @@ def _probe_stage_ping(
     timeout_sec: float = DOCTOR_PING_TIMEOUT_SEC,
     target_model: str = "",
     cancel_token: Any = None,
+    allow_inference: bool = False,
 ) -> tuple[str, int, str]:
     from .config import (
         OPENAI_DEFAULT_BASE_URL,
@@ -2052,7 +2062,7 @@ def _probe_stage_ping(
         _validate_request_url,
         make_urllib_http_transport,
     )
-    from .refiner import CodexRefiner
+    from .refiner import CodexRefiner, probe_api_key_refiner_inference
 
     prov = provider.strip().lower()
     budget = max(0.2, float(timeout_sec))
@@ -2075,6 +2085,13 @@ def _probe_stage_ping(
         )
         ref = CodexRefiner(ping_cfg, creds, env=env, transport=transport)
         try:
+            if allow_inference and stage == "refiner":
+                return ref.probe_live_inference(
+                    target_model=eff_model,
+                    timeout_sec=codex_budget,
+                    auth_hint=_provider_auth_fix_hint("codex", stage="refiner", cfg=cfg, env=env),
+                    cancel_token=cancel_token,
+                )
             c_item = ref._resolve_codex_credentials(force_refresh=False, cancel_token=cancel_token)
             extra = tuple(s for s in (*creds.all_secret_values(), c_item.token, c_item.account_id) if s)
             if cancel_token is not None and cancel_token.is_cancelled():
@@ -2111,6 +2128,7 @@ def _probe_stage_ping(
                         ms=ms,
                         shared=False,
                         is_gemini_native=False,
+                        stage="refiner",
                     )
                 if resp.status in (401, 403):
                     hint = _provider_auth_fix_hint("codex", stage="refiner", cfg=cfg, env=env)
@@ -2139,7 +2157,11 @@ def _probe_stage_ping(
                 )
                 ms = max(0, int(round((time.monotonic() - t0) * 1000)))
                 if resp.status in (200, 405):
-                    return "OK", ms, f"OK ({ms}ms, TLS+endpoint reachable)"
+                    return (
+                        "OK",
+                        ms,
+                        f"OK ({ms}ms, TLS+endpoint reachable; model access not verified — omit --no-infer to run live inference check)",
+                    )
                 excerpt = redact_secrets(resp.text().strip(), env, cfg=cfg, extra_secrets=extra)[:140]
                 return "FAIL", ms, f"FAIL (HTTP {resp.status}, {ms}ms: {excerpt or 'unreachable'})"
             conn, _ = ref._pool.acquire(
@@ -2150,7 +2172,11 @@ def _probe_stage_ping(
             finally:
                 _close_quietly(conn)
             ms = max(0, int(round((time.monotonic() - t0) * 1000)))
-            return "OK", ms, f"OK ({ms}ms, TLS handshake + JWT valid)"
+            return (
+                "OK",
+                ms,
+                f"OK ({ms}ms, TLS handshake + JWT valid; model access not verified — omit --no-infer to run live inference check)",
+            )
         except Exception as exc:
             ms = max(0, int(round((time.monotonic() - t0) * 1000)))
             if cancel_token is not None and cancel_token.is_cancelled() and cancel_token.reason == "timeout":
@@ -2165,15 +2191,37 @@ def _probe_stage_ping(
         agy_budget = max(0.05, float(timeout_sec))
         ping_cfg = dataclasses.replace(
             cfg,
-            refiner=dataclasses.replace(cfg.refiner, timeout_sec=min(float(cfg.refiner.timeout_sec), agy_budget)),
+            refiner=dataclasses.replace(
+                cfg.refiner,
+                model=eff_model,
+                timeout_sec=min(float(cfg.refiner.timeout_sec), agy_budget),
+            ),
         )
         ref_agy = AgyRefiner(ping_cfg, creds, env=env)
         try:
-            return ref_agy.probe_ping(timeout_sec=agy_budget, cancel_token=cancel_token)
+            return ref_agy.probe_ping(
+                timeout_sec=agy_budget,
+                cancel_token=cancel_token,
+                allow_inference=bool(allow_inference and stage == "refiner"),
+            )
         finally:
             ref_agy.close()
 
     key_val = _resolve_stage_http_key(stage, prov, cfg, creds)
+    if allow_inference and stage == "refiner":
+        return probe_api_key_refiner_inference(
+            provider=prov,
+            cfg=cfg,
+            creds=creds,
+            env=env,
+            base_url=base_url,
+            api_key=key_val,
+            target_model=eff_model,
+            transport=eff_tx,
+            timeout_sec=budget,
+            auth_hint=_provider_auth_fix_hint(prov, stage=stage, cfg=cfg, env=env),
+            cancel_token=cancel_token,
+        )
     extra_sec = tuple(s for s in (*creds.all_secret_values(), key_val) if s)
     t0 = time.monotonic()
     cache_key: tuple[str, str, str] | None = None
@@ -2205,8 +2253,9 @@ def _probe_stage_ping(
                         ms=prev_ms,
                         shared=True,
                         is_gemini_native=is_gemini_native,
+                        stage=stage,
                     )
-                return "OK", prev_ms, f"OK ({prev_ms}ms, shared endpoint)"
+                return "OK", prev_ms, f"OK ({prev_ms}ms, shared endpoint, {_ping_unverified_model_suffix(stage)})"
             return prev_st, prev_ms, prev_msg
         resp = eff_tx(
             HttpRequest(
@@ -2230,8 +2279,9 @@ def _probe_stage_ping(
                     ms=ms,
                     shared=False,
                     is_gemini_native=is_gemini_native,
+                    stage=stage,
                 )
-            return "OK", ms, f"OK ({ms}ms)"
+            return "OK", ms, f"OK ({ms}ms, {_ping_unverified_model_suffix(stage)})"
         if resp.status in (401, 403):
             auth_hint = _provider_auth_fix_hint(prov, stage=stage, cfg=cfg, env=env)
             out = ("FAIL", ms, f"FAIL (HTTP {resp.status} unauthorized, {ms}ms; {auth_hint})")
@@ -2322,6 +2372,7 @@ def _run_startup_preflight_ping(
                 "cache": cache_dict,
                 "timeout_sec": rem_probe,
                 "target_model": mdl,
+                "allow_inference": False,
             }
             if prov in subproc_provs:
                 probe_kw["cancel_token"] = cancel_tokens[idx]
@@ -4296,11 +4347,24 @@ def _doctor_run_pings(
     *,
     ping: bool,
     remote_ping: bool,
+    no_infer: bool = False,
     transport: HttpTransport | None,
 ) -> None:
     from .remote_ssh import RemoteSshManager
 
     if ping:
+        allow_ref_infer = not bool(no_infer)
+        if not st.as_json and (st.asr_ready or st.ref_ping_needed):
+            mode_hint = (
+                "connectivity/auth only"
+                if no_infer
+                else "connectivity & live model inference"
+            )
+            print(
+                f"[ping]      probing active endpoints ({mode_hint}, timeout {int(DOCTOR_PING_TIMEOUT_SEC)}s)...",
+                file=sys.stderr,
+                flush=True,
+            )
         ping_cache: dict[tuple[str, str, str], Any] = {}
         if st.asr_ready:
             st_asr, ms_asr, msg_asr = _probe_stage_ping(
@@ -4313,12 +4377,14 @@ def _doctor_run_pings(
                 transport=transport,
                 cache=ping_cache,
                 target_model=st.eff_asr_model,
+                allow_inference=False,
             )
             st.ping_results["asr"] = {
                 "provider": st.eff_asr,
                 "status": st_asr,
                 "latency_ms": ms_asr,
                 "detail": st.clean(msg_asr),
+                "verified_inference": bool(st.eff_asr == "doubao" and st_asr == "OK"),
             }
             st.emit(f"[ping]      asr({st.eff_asr}): {msg_asr}")
             if st_asr == "FAIL":
@@ -4338,12 +4404,14 @@ def _doctor_run_pings(
                 transport=transport,
                 cache=ping_cache,
                 target_model=st.eff_ref_model,
+                allow_inference=allow_ref_infer,
             )
             st.ping_results["refiner"] = {
                 "provider": st.resolved_ref_prov,
                 "status": st_ref,
                 "latency_ms": ms_ref,
                 "detail": st.clean(msg_ref),
+                "verified_inference": bool(allow_ref_infer and st_ref == "OK"),
             }
             st.emit(f"[ping]      refiner({st.resolved_ref_prov}): {msg_ref}")
             if st_ref == "FAIL":
@@ -4557,6 +4625,7 @@ def _cmd_doctor(
     *,
     ping: bool = False,
     remote_ping: bool = False,
+    no_infer: bool = False,
     as_json: bool = False,
     transport: HttpTransport | None = None,
     config_arg: str | Path | None = None,
@@ -4596,7 +4665,7 @@ def _cmd_doctor(
     _doctor_check_remote_ssh(st)
     _doctor_check_refiner(st)
     st.emit(f"Archive: {format_archive_summary(st.cfg.archive)}")
-    _doctor_run_pings(st, ping=ping, remote_ping=remote_ping, transport=transport)
+    _doctor_run_pings(st, ping=ping, remote_ping=remote_ping, no_infer=no_infer, transport=transport)
     st.emit(_format_doctor_next_line(st))
     if as_json:
         _doctor_emit_json_report(st, include_ping=bool(ping or remote_ping))
@@ -6921,7 +6990,13 @@ def _build_parser() -> argparse.ArgumentParser:
     p_doc.add_argument(
         "--ping",
         action="store_true",
-        help="Run lightweight 5s online connectivity & auth checks for active endpoints",
+        help="Run online connectivity, auth, and short live-inference checks for active endpoints (30s timeout; pass --no-infer to skip live inference)",
+    )
+    p_doc.add_argument(
+        "--no-infer",
+        action="store_true",
+        dest="no_infer",
+        help="With --ping, verify connectivity/credentials only without sending a live inference probe",
     )
     p_doc.add_argument(
         "--remote",
@@ -8014,6 +8089,7 @@ def main(argv: list[str] | None = None) -> int:
                 env,
                 ping=bool(getattr(args, "ping", False)),
                 remote_ping=bool(getattr(args, "remote_ping", False)),
+                no_infer=bool(getattr(args, "no_infer", False)),
                 as_json=bool(getattr(args, "as_json", False)),
                 config_arg=getattr(args, "config", None),
             )

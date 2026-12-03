@@ -758,11 +758,42 @@ class V0101OnboardingAutoRefinerAndCliTests(unittest.TestCase):
             self.assertNotIn("X-Api-Access-Key", db_speech_reqs[0].headers)
             self.assertNotIn("db_speech_key_7777", out_db_speech)
 
-            # 5. `--ping` shared endpoint deduplication (DashScope Stage 1 + auto->dashscope Stage 2 = 1 HTTP GET) & 401 redaction
-            ping_reqs: list[HttpRequest] = []
+            # 5. `--ping --no-infer` shared endpoint deduplication (DashScope Stage 1 + auto->dashscope Stage 2 = 1 HTTP GET)
+            #    and default `--ping` live inference check (1 ASR GET + 1 Refiner POST) & 401 redaction
+            ping_reqs_no_infer: list[HttpRequest] = []
 
-            def _ping_200_tx(req: HttpRequest) -> HttpResponse:
-                ping_reqs.append(req)
+            def _ping_200_no_infer_tx(req: HttpRequest) -> HttpResponse:
+                ping_reqs_no_infer.append(req)
+                return HttpResponse(status=200, headers={}, body=b'{"data":[{"id":"qwen3.8-flash"}]}')
+
+            buf_json_no_infer = io.StringIO()
+            with (
+                mock.patch.object(cli_mod.sys, "platform", "linux"),
+                mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=False),
+                mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
+                mock.patch("sys.stdout", buf_json_no_infer),
+            ):
+                rc_ping_no_infer = cli_mod._cmd_doctor(
+                    cfg_mac, merged_mac, ping=True, no_infer=True, as_json=True, transport=_ping_200_no_infer_tx
+                )
+            self.assertEqual(rc_ping_no_infer, 0)
+            self.assertEqual(len(ping_reqs_no_infer), 1)
+            self.assertEqual(ping_reqs_no_infer[0].url, "https://dashscope.aliyuncs.com/compatible-mode/v1/models")
+            parsed_json_no_infer = json.loads(buf_json_no_infer.getvalue())
+            self.assertTrue(parsed_json_no_infer["ok"])
+            self.assertEqual(parsed_json_no_infer["refiner"]["configured_provider"], "auto")
+            self.assertEqual(parsed_json_no_infer["refiner"]["resolved_provider"], "dashscope")
+            self.assertEqual(parsed_json_no_infer["ping"]["asr"]["status"], "OK")
+            self.assertEqual(parsed_json_no_infer["ping"]["refiner"]["status"], "OK")
+            self.assertFalse(parsed_json_no_infer["ping"]["refiner"]["verified_inference"])
+            self.assertNotIn(secret_ds, buf_json_no_infer.getvalue())
+
+            ping_reqs_live: list[HttpRequest] = []
+
+            def _ping_200_live_tx(req: HttpRequest) -> HttpResponse:
+                ping_reqs_live.append(req)
+                if req.method == "POST":
+                    return HttpResponse(status=200, headers={}, body=b'{"choices":[{"message":{"content":"OK"}}]}')
                 return HttpResponse(status=200, headers={}, body=b'{"data":[{"id":"qwen3.8-flash"}]}')
 
             buf_json_ok = io.StringIO()
@@ -773,20 +804,23 @@ class V0101OnboardingAutoRefinerAndCliTests(unittest.TestCase):
                 mock.patch("sys.stdout", buf_json_ok),
             ):
                 rc_ping_ok = cli_mod._cmd_doctor(
-                    cfg_mac, merged_mac, ping=True, as_json=True, transport=_ping_200_tx
+                    cfg_mac, merged_mac, ping=True, as_json=True, transport=_ping_200_live_tx
                 )
             self.assertEqual(rc_ping_ok, 0)
-            self.assertEqual(len(ping_reqs), 1)
-            self.assertEqual(ping_reqs[0].url, "https://dashscope.aliyuncs.com/compatible-mode/v1/models")
+            self.assertEqual(len(ping_reqs_live), 2)
+            self.assertEqual(ping_reqs_live[0].url, "https://dashscope.aliyuncs.com/compatible-mode/v1/models")
+            self.assertEqual(ping_reqs_live[1].method, "POST")
+            self.assertEqual(
+                ping_reqs_live[1].url, "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions"
+            )
             parsed_json = json.loads(buf_json_ok.getvalue())
             self.assertTrue(parsed_json["ok"])
-            self.assertEqual(parsed_json["refiner"]["configured_provider"], "auto")
-            self.assertEqual(parsed_json["refiner"]["resolved_provider"], "dashscope")
             self.assertEqual(parsed_json["ping"]["asr"]["status"], "OK")
             self.assertEqual(parsed_json["ping"]["refiner"]["status"], "OK")
+            self.assertTrue(parsed_json["ping"]["refiner"]["verified_inference"])
             self.assertNotIn(secret_ds, buf_json_ok.getvalue())
 
-            # OpenRouter `/api/v1/key` verification & HTTP 401 failure with full secret redaction
+            # OpenRouter `/api/v1/key` (--no-infer) & live POST verification + HTTP 401 failure with full secret redaction
             or_secret = "or_test_aaaa4011"
             env_or = {
                 "HOME": str(root / "no_cfg_home"),
@@ -811,7 +845,9 @@ class V0101OnboardingAutoRefinerAndCliTests(unittest.TestCase):
                 mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
                 mock.patch("sys.stdout", buf_401),
             ):
-                self.assertEqual(cli_mod._cmd_doctor(Config(), env_or, ping=True, transport=_ping_401_tx), 1)
+                self.assertEqual(
+                    cli_mod._cmd_doctor(Config(), env_or, ping=True, no_infer=True, transport=_ping_401_tx), 1
+                )
             self.assertEqual(or_urls, ["https://openrouter.ai/api/v1/key"])
             self.assertIn("HTTP 401", buf_401.getvalue())
             self.assertNotIn(or_secret, buf_401.getvalue())
@@ -1207,9 +1243,39 @@ class V0101OnboardingAutoRefinerAndCliTests(unittest.TestCase):
 
             def _ds_ping_tx(req: HttpRequest) -> HttpResponse:
                 ds_ping_urls.append(req.url)
+                if req.method == "POST":
+                    return HttpResponse(status=200, headers={}, body=b'{"choices":[{"message":{"content":"OK"}}]}')
                 return HttpResponse(status=200, headers={}, body=b'{"data":[]}')
 
             env_ds_auto = {**env_base, "DEEPSEEK_API_KEY": "sk-ds-single-key-ready"}
+            # (a) --no-infer shares a single /v1/models GET across ASR + Refiner and marks verified_inference=False
+            buf_ds_doc_ni = io.StringIO()
+            with (
+                mock.patch.object(cli_mod.sys, "platform", "linux"),
+                mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=False),
+                mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
+                mock.patch("sys.stdout", buf_ds_doc_ni),
+            ):
+                rc_ds_ni = cli_mod._cmd_doctor(
+                    Config(), env_ds_auto, ping=True, no_infer=True, as_json=True, transport=_ds_ping_tx
+                )
+            self.assertEqual(rc_ds_ni, 0, buf_ds_doc_ni.getvalue())
+            ds_doc_ni = json.loads(buf_ds_doc_ni.getvalue())
+            self.assertEqual(ds_doc_ni["asr"]["provider"], "deepseek")
+            self.assertEqual(ds_doc_ni["asr"]["model"], "deepseek-asr")
+            self.assertEqual(ds_doc_ni["asr"]["api"], "deepseek-native")
+            self.assertTrue(ds_doc_ni["asr"]["ready"])
+            self.assertFalse(ds_doc_ni["asr"]["single_hop"])
+            self.assertEqual(ds_doc_ni["refiner"]["resolved_provider"], "deepseek")
+            self.assertEqual(ds_doc_ni["ping"]["asr"]["status"], "OK")
+            self.assertEqual(ds_doc_ni["ping"]["refiner"]["status"], "OK")
+            self.assertIn("shared endpoint", ds_doc_ni["ping"]["refiner"]["detail"])
+            self.assertIn("model access not verified", ds_doc_ni["ping"]["refiner"]["detail"])
+            self.assertFalse(ds_doc_ni["ping"]["refiner"]["verified_inference"])
+            self.assertEqual(ds_ping_urls, ["https://api.deepseek.com/v1/models"])
+
+            # (b) default --ping runs live inference POST for Refiner
+            ds_ping_urls.clear()
             buf_ds_doc = io.StringIO()
             with (
                 mock.patch.object(cli_mod.sys, "platform", "linux"),
@@ -1220,16 +1286,13 @@ class V0101OnboardingAutoRefinerAndCliTests(unittest.TestCase):
                 rc_ds = cli_mod._cmd_doctor(Config(), env_ds_auto, ping=True, as_json=True, transport=_ds_ping_tx)
             self.assertEqual(rc_ds, 0, buf_ds_doc.getvalue())
             ds_doc = json.loads(buf_ds_doc.getvalue())
-            self.assertEqual(ds_doc["asr"]["provider"], "deepseek")
-            self.assertEqual(ds_doc["asr"]["model"], "deepseek-asr")
-            self.assertEqual(ds_doc["asr"]["api"], "deepseek-native")
-            self.assertTrue(ds_doc["asr"]["ready"])
-            self.assertFalse(ds_doc["asr"]["single_hop"])
-            self.assertEqual(ds_doc["refiner"]["resolved_provider"], "deepseek")
             self.assertEqual(ds_doc["ping"]["asr"]["status"], "OK")
             self.assertEqual(ds_doc["ping"]["refiner"]["status"], "OK")
-            self.assertIn("shared endpoint", ds_doc["ping"]["refiner"]["detail"])
-            self.assertEqual(ds_ping_urls, ["https://api.deepseek.com/v1/models"])
+            self.assertTrue(ds_doc["ping"]["refiner"]["verified_inference"])
+            self.assertEqual(
+                ds_ping_urls,
+                ["https://api.deepseek.com/v1/models", "https://api.deepseek.com/v1/chat/completions"],
+            )
 
             # Stage 1 key ready + default tap_toggle
             env_ready = {**env_base, "DASHSCOPE_API_KEY": "sk-dash-ready-test-key"}

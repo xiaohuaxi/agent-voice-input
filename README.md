@@ -157,7 +157,7 @@ agent-voice-input init [--asr P] [--refiner P] [--hotkey K]  # Init ~/.agent-voi
 agent-voice-input hotkey setup|status|remove                 # Linux GNOME/KDE shortcuts
 agent-voice-input start | restart | stop                     # Manage background daemon
 agent-voice-input status [--history N] [--json]              # Health, pipeline & hotwords
-agent-voice-input doctor [--ping] [--remote] [--json]        # Check audio, shim, keys & SSH
+agent-voice-input doctor [--ping [--no-infer]] [--remote] [--json]  # Check audio, shim, keys & probe
 agent-voice-input diagnose [--last N] [--json]               # Latency p50, cache & log tail
 agent-voice-input retry --list                               # Stashed (retry 1 --dry-run)
 agent-voice-input hotwords list|check|add|remove|path        # Manage personal.txt glossary
