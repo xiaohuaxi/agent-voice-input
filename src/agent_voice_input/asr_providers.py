@@ -1518,6 +1518,8 @@ class DoubaoAsrProvider(BaseAsrProvider):
         if cancel_token is not None:
             cancel_token.checkpoint()
         if is_cancelled is not None and is_cancelled():
+            if cancel_token is not None:
+                cancel_token.checkpoint()
             raise OperationCancelled("cancelled")
 
     def transcribe(

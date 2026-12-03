@@ -2797,8 +2797,11 @@ _sleep_cooperative = sleep_cooperative
 
 
 def make_rate_pacer_key(provider_name: str, base_url: str, secret: str = "") -> str:
-    parsed = urllib.parse.urlsplit(base_url.strip())
-    host = (parsed.netloc or base_url.strip()).lower()
+    raw_url = base_url.strip()
+    try:
+        host = (urllib.parse.urlsplit(raw_url).netloc or raw_url).lower()
+    except ValueError:
+        host = raw_url.lower()
     fp = hashlib.sha256(secret.encode("utf-8")).hexdigest()[:12] if secret else "anon"
     return f"{provider_name.strip().lower()}|{host}|{fp}"
 

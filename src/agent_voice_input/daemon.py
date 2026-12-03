@@ -211,6 +211,7 @@ class _QueuedUtterance:
     claimed: bool = False
     commit_done: bool = False
     outcome_claimed: bool = False
+    finalize_done: bool = False
     st: _Stage1State | None = None
     root_abort_id: int = 0
     wake_abort_id: int = 0
@@ -555,17 +556,6 @@ class VoiceInputDaemon:
             for t in self._pipeline_tasks
         )
 
-    def _any_seq_present_locked(self, seq_ids: set[int]) -> bool:
-        return any(t.seq_id in seq_ids for t in self._pipeline_tasks)
-
-    def _has_uncancelled_ahead_locked(self, target_seq_ids: set[int]) -> bool:
-        for t in self._pipeline_tasks:
-            if t.seq_id in target_seq_ids:
-                return False
-            if not t.cancel_token.is_cancelled():
-                return True
-        return False
-
     def _derive_bg_stage_locked(self, *, visible_only: bool = False) -> str:
         for t in self._pipeline_tasks:
             if not t.cancel_token.is_cancelled() and (not visible_only or not t.silent_hud):
@@ -694,7 +684,8 @@ class VoiceInputDaemon:
             self._pipeline_workers.extend([None] * (max_workers - len(self._pipeline_workers)))
         elif len(self._pipeline_workers) > max_workers:
             self._pipeline_workers = self._pipeline_workers[:max_workers]
-        target_workers = min(len(self._pipeline_tasks), max_workers)
+        unclaimed = sum(1 for t in self._pipeline_tasks if not t.claimed)
+        target_workers = min(self._active_workers + unclaimed, max_workers)
         alive = sum(1 for w in self._pipeline_workers if w is not None and w.is_alive())
         if alive < target_workers:
             for idx, w in enumerate(self._pipeline_workers):
@@ -780,6 +771,7 @@ class VoiceInputDaemon:
         event_duration_ms: int = 0,
         event_silent: bool = False,
         only_if_seq: int | None = None,
+        max_event_seq: int | None = None,
         skip_if_capture_busy: bool = False,
     ) -> str:
         """Derive expected main-layer HUD from locked state snapshot and emit minimal diff + optional event."""
@@ -796,6 +788,12 @@ class VoiceInputDaemon:
                             only_if_seq is not None
                             and not desired.visible
                             and self._rec_seq_id != only_if_seq
+                        ):
+                            eff_event = ""
+                        if (
+                            eff_event
+                            and max_event_seq is not None
+                            and int(self.last_result.get("seq_id") or 0) > max_event_seq
                         ):
                             eff_event = ""
                         calls, self._last_main_hud = plan_main_hud_transition(
@@ -2450,6 +2448,7 @@ class VoiceInputDaemon:
         origin_tok_snap: CancelToken | None = None
         resume_state = "idle"
         candidates: list[_QueuedUtterance] = []
+        pre_cancel_last_seq = 0
         show_idle_tap_hint = False
         idle_resp: dict[str, Any] | None = None
         with self._lock:
@@ -2502,6 +2501,8 @@ class VoiceInputDaemon:
                     if not t.cancel_token.is_cancelled()
                     and (seq_id is None or t.seq_id == seq_id)
                 ]
+                if candidates:
+                    pre_cancel_last_seq = int(self.last_result.get("seq_id") or 0)
                 if not candidates:
                     now_hc = self.clock_fn()
                     cand_hc_win = yield_window if yield_window is not None else ForegroundWindow()
@@ -2580,10 +2581,11 @@ class VoiceInputDaemon:
         any_visible_cancelled = any(not t.silent_hud for t in cancelled_tasks)
 
         immediate_finalize: list[_QueuedUtterance] = []
-        wait_stage1_ids: set[int] = set()
+        wait_finalize_tasks: list[_QueuedUtterance] = []
         with self._commit_cv:
             for t in cancelled_tasks:
                 if t.outcome_claimed:
+                    wait_finalize_tasks.append(t)
                     continue
                 if not t.claimed:
                     t.claimed = True
@@ -2597,19 +2599,21 @@ class VoiceInputDaemon:
                         self._pipeline_tasks.remove(t)
                     immediate_finalize.append(t)
                 else:
-                    wait_stage1_ids.add(t.seq_id)
+                    wait_finalize_tasks.append(t)
             resume_state = self._recompute_state_locked()
             self._commit_cv.notify_all()
 
         for t in immediate_finalize:
-            self._finalize_cancelled_utterance(t)
+            if not self._finalize_cancelled_utterance(t):
+                wait_finalize_tasks.append(t)
             self._detach_task_hooks(t)
 
         with self._commit_cv:
-            if wait_stage1_ids and not self._has_uncancelled_ahead_locked(wait_stage1_ids):
+            pending_finalize = [t for t in wait_finalize_tasks if not t.finalize_done]
+            if pending_finalize:
                 self._commit_cv.wait_for(
                     lambda: self._stop_evt.is_set()
-                    or not self._any_seq_present_locked(wait_stage1_ids),
+                    or all(t.finalize_done for t in pending_finalize),
                     timeout=0.25,
                 )
             resume_state = self._recompute_state_locked()
@@ -2629,6 +2633,7 @@ class VoiceInputDaemon:
             self._sync_hud(
                 event_state=("cancelled" if not silent_hud else ""),
                 event_silent=False,
+                max_event_seq=max(max(cancelled_ids), pre_cancel_last_seq),
             )
 
         return {
@@ -2771,7 +2776,14 @@ class VoiceInputDaemon:
             eff_gate = gate
             if eff_gate is None and len(task.raw_wav) > 44:
                 try:
-                    eff_gate = process_wav(task.raw_wav, self.cfg.audio)
+                    eff_gate = process_wav(
+                        task.raw_wav,
+                        self.cfg.audio,
+                        reject_steady_noise=(
+                            task.audio_source not in ("retry", "file", "selftest_wav")
+                            and not task.recorder_lost
+                        ),
+                    )
                 except Exception:
                     eff_gate = None
             if eff_gate is None or not eff_gate.passed or not eff_gate.wav_bytes:
@@ -2791,7 +2803,7 @@ class VoiceInputDaemon:
         for prev in self._pipeline_tasks:
             if prev is task:
                 return True
-            if not (prev.commit_done or prev.cancel_token.is_cancelled()):
+            if not prev.commit_done:
                 return False
         return True
 
@@ -2841,50 +2853,60 @@ class VoiceInputDaemon:
             eff_st = st if st is not None else task.st
             self._recompute_state_locked()
             self._commit_cv.notify_all()
-        if self._stop_evt.is_set() or task.cancel_token.reason == "shutdown":
-            return False
-        if eff_st is None:
-            now_ts = time.time()
-            eff_st = _Stage1State(
-                t_total0=time.monotonic(),
-                queue_wait_ms=max(0, int(round((self.clock_fn() - task.enqueued_ts) * 1000))),
-                win=task.origin_win,
-                utterance_id=generate_utterance_id(now_ts),
-                record_ts=now_ts,
-                record_ts_iso=format_local_iso_ts(now_ts),
+        try:
+            cancel_reason = task.cancel_token.reason
+            if cancel_reason == "shutdown" or (
+                cancel_reason != "cancelled" and self._stop_evt.is_set()
+            ):
+                return False
+            if eff_st is None:
+                now_ts = time.time()
+                eff_st = _Stage1State(
+                    t_total0=time.monotonic(),
+                    queue_wait_ms=max(0, int(round((self.clock_fn() - task.enqueued_ts) * 1000))),
+                    win=task.origin_win,
+                    utterance_id=generate_utterance_id(now_ts),
+                    record_ts=now_ts,
+                    record_ts_iso=format_local_iso_ts(now_ts),
+                )
+            saved_p = self._stash_task_wav_once(
+                task,
+                gate=eff_st.gate,
+                snap=eff_st.snap,
+                win=eff_st.win,
+                workspace_cwd=eff_st.workspace_cwd,
+                allow_during_shutdown=(cancel_reason == "cancelled"),
             )
-        saved_p = self._stash_task_wav_once(
-            task,
-            gate=eff_st.gate,
-            snap=eff_st.snap,
-            win=eff_st.win,
-            workspace_cwd=eff_st.workspace_cwd,
-            allow_during_shutdown=(task.cancel_token.reason == "cancelled"),
-        )
-        res_c = _make_pipeline_result(
-            task.seq_id,
-            task.audio_source,
-            eff_st,
-            skipped_reason="cancelled",
-            saved_audio=saved_p,
-        )
-        summary = self._build_summary(
-            task.seq_id,
-            res_c,
-            dry_run=task.no_paste,
-            recorder_lost=task.recorder_lost,
-            recovery_count=task.recovery_count,
-            recovery_gap_ms=task.recovery_gap_ms,
-            audio_error=task.audio_error,
-        )
-        summary.setdefault("id", generate_utterance_id())
-        summary.setdefault("ts", format_local_iso_ts())
-        self._append_diag(summary)
-        with self._commit_cv:
-            self._record_result_locked(summary, allow_older_seq=False)
-            self._recompute_state_locked()
-            self._commit_cv.notify_all()
-        if sync_hud_after:
+            res_c = _make_pipeline_result(
+                task.seq_id,
+                task.audio_source,
+                eff_st,
+                skipped_reason="cancelled",
+                saved_audio=saved_p,
+            )
+            summary = self._build_summary(
+                task.seq_id,
+                res_c,
+                dry_run=task.no_paste,
+                recorder_lost=task.recorder_lost,
+                recovery_count=task.recovery_count,
+                recovery_gap_ms=task.recovery_gap_ms,
+                audio_error=task.audio_error,
+            )
+            summary.setdefault("id", generate_utterance_id())
+            summary.setdefault("ts", format_local_iso_ts())
+            self._append_diag(summary)
+            with self._commit_cv:
+                self._record_result_locked(summary, allow_older_seq=False)
+                task.finalize_done = True
+                self._recompute_state_locked()
+                self._commit_cv.notify_all()
+        finally:
+            if not task.finalize_done:
+                with self._commit_cv:
+                    task.finalize_done = True
+                    self._commit_cv.notify_all()
+        if sync_hud_after and not self._stop_evt.is_set():
             self._sync_hud()
         return True
 
@@ -2965,6 +2987,7 @@ class VoiceInputDaemon:
             with self._commit_cv:
                 task.outcome_claimed = True
                 task.commit_done = True
+                task.finalize_done = True
                 if task in self._pipeline_tasks:
                     self._pipeline_tasks.remove(task)
                 self._record_result_locked(summary)
@@ -2978,6 +3001,7 @@ class VoiceInputDaemon:
             with self._commit_cv:
                 task.outcome_claimed = True
                 task.commit_done = True
+                task.finalize_done = True
                 if task in self._pipeline_tasks:
                     self._pipeline_tasks.remove(task)
                 rec_active = self._recording_active or self._stopping_capture
@@ -3014,9 +3038,9 @@ class VoiceInputDaemon:
         )
         cancel_fn = lambda: self._stop_evt.is_set() or task.cancel_token.is_cancelled()
         reason_fn = lambda: (
-            "shutdown"
-            if self._stop_evt.is_set()
-            else ((task.cancel_token.reason or "cancelled") if task.cancel_token.is_cancelled() else "")
+            (task.cancel_token.reason or "cancelled")
+            if task.cancel_token.is_cancelled()
+            else ("shutdown" if self._stop_evt.is_set() else "")
         )
         with self._lock:
             task.st = st
@@ -3174,6 +3198,8 @@ class VoiceInputDaemon:
                 ),
             )
             if outcome is None:
+                if task.cancel_token.reason == "cancelled":
+                    raise OperationCancelled("cancelled")
                 return
             if outcome[0].get("skipped_reason") == "cancelled":
                 raise OperationCancelled("cancelled")
@@ -3182,12 +3208,16 @@ class VoiceInputDaemon:
             rsn = cancel_exc.reason or reason_fn() or "cancelled"
             if task.origin_cancel_token is not None:
                 task.origin_cancel_token.cancel(rsn)
-            if rsn != "shutdown" and not self._stop_evt.is_set():
-                self._finalize_cancelled_utterance(task, st=st, sync_hud_after=True)
+            if rsn != "shutdown":
+                self._finalize_cancelled_utterance(
+                    task, st=st, sync_hud_after=not self._stop_evt.is_set()
+                )
         finally:
             self._detach_task_hooks(task)
             with self._commit_cv:
                 task.commit_done = True
+                if not task.outcome_claimed:
+                    task.finalize_done = True
                 if task in self._pipeline_tasks:
                     self._pipeline_tasks.remove(task)
                 self._recompute_state_locked()
