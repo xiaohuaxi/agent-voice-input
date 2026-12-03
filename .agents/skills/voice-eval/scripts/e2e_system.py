@@ -59,7 +59,7 @@ from agent_voice_input.audio_proc import (  # noqa: E402
     pack_pcm16_mono_wav,
     process_wav,
 )
-from agent_voice_input.cli import DOCTOR_PING_TIMEOUT_SEC  # noqa: E402
+from agent_voice_input.cli_ping import DOCTOR_PING_TIMEOUT_SEC  # noqa: E402
 from agent_voice_input.config import (  # noqa: E402
     Config,
     ensure_secure_dir,

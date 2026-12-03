@@ -19,6 +19,9 @@ if str(_SRC_ROOT) not in sys.path:
     sys.path.insert(0, str(_SRC_ROOT))
 
 from agent_voice_input import cli as cli_mod  # noqa: E402
+from agent_voice_input import cli_common as cli_common_mod  # noqa: E402
+from agent_voice_input import cli_doctor as cli_doctor_mod  # noqa: E402
+from agent_voice_input import cli_ping as cli_ping_mod  # noqa: E402
 from agent_voice_input.http_transport import HttpRequest, HttpResponse  # noqa: E402
 from agent_voice_input.llm_common import (  # noqa: E402
     AsrResult,
@@ -475,7 +478,7 @@ class V0101OnboardingAutoRefinerAndCliTests(unittest.TestCase):
             out1 = io.StringIO()
             with (
                 mock.patch.dict(os.environ, env, clear=True),
-                mock.patch.object(cli_mod, "_is_macbook_laptop", return_value=False),
+                mock.patch.object(cli_common_mod, "_is_macbook_laptop", return_value=False),
                 mock.patch("sys.stdout", out1),
             ):
                 rc1 = cli_mod.main(["init"])
@@ -601,7 +604,7 @@ class V0101OnboardingAutoRefinerAndCliTests(unittest.TestCase):
                 mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/opt/homebrew/bin/ffmpeg"),
                 mock.patch("sys.stdout", buf),
             ):
-                self.assertEqual(cli_mod._cmd_doctor(cfg_mac, merged_mac), 1)
+                self.assertEqual(cli_doctor_mod._cmd_doctor(cfg_mac, merged_mac), 1)
             self.assertIn("Fix: xcode-select --install", buf.getvalue())
             self.assertIn("[env-perm]  WARN", buf.getvalue())
             self.assertNotIn(secret_ds, buf.getvalue())
@@ -627,7 +630,7 @@ class V0101OnboardingAutoRefinerAndCliTests(unittest.TestCase):
                 mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/opt/homebrew/bin/ffmpeg"),
                 mock.patch("sys.stdout", buf_den),
             ):
-                self.assertEqual(cli_mod._cmd_doctor(cfg_f13, merged_mac), 1)
+                self.assertEqual(cli_doctor_mod._cmd_doctor(cfg_f13, merged_mac), 1)
             out_den = buf_den.getvalue()
             self.assertIn("Privacy_Microphone", out_den)
             self.assertIn("[macos-ax]  WARN", out_den)
@@ -641,7 +644,7 @@ class V0101OnboardingAutoRefinerAndCliTests(unittest.TestCase):
                 mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/opt/homebrew/bin/ffmpeg"),
                 mock.patch("sys.stdout", buf_ax_ok),
             ):
-                self.assertEqual(cli_mod._cmd_doctor(cfg_f13, merged_mac), 0, buf_ax_ok.getvalue())
+                self.assertEqual(cli_doctor_mod._cmd_doctor(cfg_f13, merged_mac), 0, buf_ax_ok.getvalue())
 
             # 3. WSL2: wasapi_ok=True keeps rc=0 even when pulse_rdp_ok=False & winmm_devs=0; all False -> rc=1
             buf_wsl_ok = io.StringIO()
@@ -655,7 +658,7 @@ class V0101OnboardingAutoRefinerAndCliTests(unittest.TestCase):
                 mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
                 mock.patch("sys.stdout", buf_wsl_ok),
             ):
-                self.assertEqual(cli_mod._cmd_doctor(cfg_mac, merged_mac), 0, buf_wsl_ok.getvalue())
+                self.assertEqual(cli_doctor_mod._cmd_doctor(cfg_mac, merged_mac), 0, buf_wsl_ok.getvalue())
             self.assertIn("WASAPI=OK", buf_wsl_ok.getvalue())
 
             buf_wsl_fail = io.StringIO()
@@ -669,7 +672,7 @@ class V0101OnboardingAutoRefinerAndCliTests(unittest.TestCase):
                 mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
                 mock.patch("sys.stdout", buf_wsl_fail),
             ):
-                self.assertEqual(cli_mod._cmd_doctor(cfg_mac, merged_mac), 1)
+                self.assertEqual(cli_doctor_mod._cmd_doctor(cfg_mac, merged_mac), 1)
             self.assertIn("ms-settings:privacy-microphone", buf_wsl_fail.getvalue())
 
             # 4. Native Linux + auto->off (Doubao ASR ready, no Stage 2 credentials) -> rc=0 + doubao 1.0 ping OK
@@ -698,7 +701,7 @@ class V0101OnboardingAutoRefinerAndCliTests(unittest.TestCase):
                 mock.patch("sys.stdout", buf_db),
             ):
                 self.assertEqual(
-                    cli_mod._cmd_doctor(Config(), env_doubao, ping=True, transport=_doubao_ping_tx),
+                    cli_doctor_mod._cmd_doctor(Config(), env_doubao, ping=True, transport=_doubao_ping_tx),
                     0,
                     buf_db.getvalue(),
                 )
@@ -730,7 +733,7 @@ class V0101OnboardingAutoRefinerAndCliTests(unittest.TestCase):
                 mock.patch("sys.stdout", buf_db_speech),
             ):
                 self.assertEqual(
-                    cli_mod._cmd_doctor(
+                    cli_doctor_mod._cmd_doctor(
                         Config(),
                         env_db_speech,
                         ping=True,
@@ -770,7 +773,7 @@ class V0101OnboardingAutoRefinerAndCliTests(unittest.TestCase):
                 mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
                 mock.patch("sys.stdout", buf_json_no_infer),
             ):
-                rc_ping_no_infer = cli_mod._cmd_doctor(
+                rc_ping_no_infer = cli_doctor_mod._cmd_doctor(
                     cfg_mac, merged_mac, ping=True, no_infer=True, as_json=True, transport=_ping_200_no_infer_tx
                 )
             self.assertEqual(rc_ping_no_infer, 0)
@@ -800,7 +803,7 @@ class V0101OnboardingAutoRefinerAndCliTests(unittest.TestCase):
                 mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
                 mock.patch("sys.stdout", buf_json_ok),
             ):
-                rc_ping_ok = cli_mod._cmd_doctor(
+                rc_ping_ok = cli_doctor_mod._cmd_doctor(
                     cfg_mac, merged_mac, ping=True, as_json=True, transport=_ping_200_live_tx
                 )
             self.assertEqual(rc_ping_ok, 0)
@@ -843,7 +846,7 @@ class V0101OnboardingAutoRefinerAndCliTests(unittest.TestCase):
                 mock.patch("sys.stdout", buf_401),
             ):
                 self.assertEqual(
-                    cli_mod._cmd_doctor(Config(), env_or, ping=True, no_infer=True, transport=_ping_401_tx), 1
+                    cli_doctor_mod._cmd_doctor(Config(), env_or, ping=True, no_infer=True, transport=_ping_401_tx), 1
                 )
             self.assertEqual(or_urls, ["https://openrouter.ai/api/v1/key"])
             self.assertIn("HTTP 401", buf_401.getvalue())
@@ -868,12 +871,12 @@ class V0101OnboardingAutoRefinerAndCliTests(unittest.TestCase):
 
         # P2-5: OpenRouter full /chat/completions base_url strips suffix before appending /key;
         # DeepSeek /tools/asr base_url strips suffix and pings /models with Bearer auth.
-        or_url, or_hdr = cli_mod._build_ping_http_spec(
+        or_url, or_hdr = cli_ping_mod._build_ping_http_spec(
             "openrouter", "https://openrouter.ai/api/v1/chat/completions", "sk-or-test"
         )
         self.assertEqual(or_url, "https://openrouter.ai/api/v1/key")
         self.assertEqual(or_hdr["Authorization"], "Bearer sk-or-test")
-        ds_url_full, ds_hdr_full = cli_mod._build_ping_http_spec(
+        ds_url_full, ds_hdr_full = cli_ping_mod._build_ping_http_spec(
             "deepseek", "https://api.deepseek.com/v1/tools/asr", "sk-ds-ping-test"
         )
         self.assertEqual(ds_url_full, "https://api.deepseek.com/v1/models")
@@ -885,7 +888,7 @@ class V0101OnboardingAutoRefinerAndCliTests(unittest.TestCase):
             ("https://proxy.example/v1/tools/asr?tenant=demo", "https://proxy.example/v1/models?tenant=demo"),
             ("https://proxy.example/custom/v1?tenant=demo", "https://proxy.example/custom/v1/models?tenant=demo"),
         ):
-            got_url, _ = cli_mod._build_ping_http_spec("deepseek", raw_ds_base, "sk-ds-ping-test")
+            got_url, _ = cli_ping_mod._build_ping_http_spec("deepseek", raw_ds_base, "sk-ds-ping-test")
             self.assertEqual(got_url, want_ds_ping, msg=f"base_url={raw_ds_base!r}")
 
         with tempfile.TemporaryDirectory() as td:
@@ -968,7 +971,7 @@ class V0101OnboardingAutoRefinerAndCliTests(unittest.TestCase):
                 mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
                 mock.patch("sys.stdout", buf_doc_kr),
             ):
-                self.assertEqual(cli_mod._cmd_doctor(Config(), env_keyring, ping=False), 0, buf_doc_kr.getvalue())
+                self.assertEqual(cli_doctor_mod._cmd_doctor(Config(), env_keyring, ping=False), 0, buf_doc_kr.getvalue())
             self.assertFalse(codex_spawn_marker.exists())
             self.assertIn("[refiner]   WARN auto -> codex", buf_doc_kr.getvalue())
             self.assertIn("auth=keyring", buf_doc_kr.getvalue())
@@ -984,7 +987,7 @@ class V0101OnboardingAutoRefinerAndCliTests(unittest.TestCase):
                 mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
                 mock.patch("sys.stdout", buf_doc_cli_kr),
             ):
-                self.assertEqual(cli_mod._cmd_doctor(cfg_explicit_codex, env_keyring, ping=False), 0)
+                self.assertEqual(cli_doctor_mod._cmd_doctor(cfg_explicit_codex, env_keyring, ping=False), 0)
             self.assertIn("[refiner]   WARN codex", buf_doc_cli_kr.getvalue())
             self.assertFalse(codex_spawn_marker.exists())
 
@@ -1003,7 +1006,7 @@ class V0101OnboardingAutoRefinerAndCliTests(unittest.TestCase):
                     mock.Mock(mode="api_key", token="sk-test-ping-budget", account_id="", exp=None),
                 )[1],
             ):
-                st_cp, _, _ = cli_mod._probe_stage_ping(
+                st_cp, _, _ = cli_ping_mod._probe_stage_ping(
                     stage="refiner",
                     provider="codex",
                     cfg=cfg_explicit_codex,
@@ -1015,7 +1018,7 @@ class V0101OnboardingAutoRefinerAndCliTests(unittest.TestCase):
                 )
             self.assertEqual(st_cp, "OK")
             self.assertEqual(len(seen_ping_timeouts), 1)
-            self.assertLess(seen_ping_timeouts[0], cli_mod.DOCTOR_PING_TIMEOUT_SEC - 0.02)
+            self.assertLess(seen_ping_timeouts[0], cli_ping_mod.DOCTOR_PING_TIMEOUT_SEC - 0.02)
 
             # P2-4 & P2-6: Symlinked .env -> 0644 target emits [env-perm] WARN;
             # `doctor --json` with secret="true" emits valid JSON with boolean `"ok": true` preserved!
@@ -1034,7 +1037,7 @@ class V0101OnboardingAutoRefinerAndCliTests(unittest.TestCase):
                 mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
                 mock.patch("sys.stdout", buf_json_bool),
             ):
-                rc_jb = cli_mod._cmd_doctor(Config(), env_bool_sec, ping=False, as_json=True)
+                rc_jb = cli_doctor_mod._cmd_doctor(Config(), env_bool_sec, ping=False, as_json=True)
             self.assertEqual(rc_jb, 0)
             jb_data = json.loads(buf_json_bool.getvalue())
             self.assertIs(jb_data["ok"], True)
@@ -1080,7 +1083,7 @@ class V0101OnboardingAutoRefinerAndCliTests(unittest.TestCase):
             # 1. _inspect_hook_summary detects ~/.gemini/config/hooks.json (preferred), ~/.gemini/hooks.json,
             #    and ~/.gemini/settings.json fallback, deduplicates across all 3 paths, and follows symlinked configs.
             self.assertEqual(
-                cli_mod._inspect_hook_summary(env_base, rt),
+                cli_doctor_mod._inspect_hook_summary(env_base, rt),
                 "hooks=none configured (optional), active_registry_entries=0",
             )
             gemini_dir = home / ".gemini"
@@ -1095,7 +1098,7 @@ class V0101OnboardingAutoRefinerAndCliTests(unittest.TestCase):
             # 1a. ~/.gemini/config/hooks.json alone hits gemini/agy
             cfg_hooks_json.write_text(agy_hook_payload, encoding="utf-8")
             self.assertEqual(
-                cli_mod._inspect_hook_summary(env_base, rt),
+                cli_doctor_mod._inspect_hook_summary(env_base, rt),
                 "hooks=gemini/agy, active_registry_entries=0",
             )
             # 1b. Multi-path dedup when all 3 Gemini/AGY hook paths coexist
@@ -1104,18 +1107,18 @@ class V0101OnboardingAutoRefinerAndCliTests(unittest.TestCase):
                 '{"hooks":{"SessionStart":[{"command":"agent-voice-input session-hook --cli gemini"}]}}\n',
                 encoding="utf-8",
             )
-            all_three_summary = cli_mod._inspect_hook_summary(env_base, rt)
+            all_three_summary = cli_doctor_mod._inspect_hook_summary(env_base, rt)
             self.assertEqual(all_three_summary, "hooks=gemini/agy, active_registry_entries=0")
             self.assertEqual(all_three_summary.count("gemini/agy"), 1)
 
             cfg_hooks_json.unlink()
-            both_summary = cli_mod._inspect_hook_summary(env_base, rt)
+            both_summary = cli_doctor_mod._inspect_hook_summary(env_base, rt)
             self.assertEqual(both_summary, "hooks=gemini/agy, active_registry_entries=0")
             self.assertEqual(both_summary.count("gemini/agy"), 1)
 
             hooks_json.unlink()
             self.assertEqual(
-                cli_mod._inspect_hook_summary(env_base, rt),
+                cli_doctor_mod._inspect_hook_summary(env_base, rt),
                 "hooks=gemini/agy, active_registry_entries=0",
             )
             settings_json.unlink()
@@ -1126,7 +1129,7 @@ class V0101OnboardingAutoRefinerAndCliTests(unittest.TestCase):
             cfg_hooks_json.symlink_to(dotfiles_dir / "missing_dangling.json")
             hooks_json.symlink_to(dotfiles_dir / "missing_dangling_legacy.json")
             self.assertEqual(
-                cli_mod._inspect_hook_summary(env_base, rt),
+                cli_doctor_mod._inspect_hook_summary(env_base, rt),
                 "hooks=none configured (optional), active_registry_entries=0",
             )
             cfg_hooks_json.unlink()
@@ -1136,7 +1139,7 @@ class V0101OnboardingAutoRefinerAndCliTests(unittest.TestCase):
             real_agy_hooks.write_text(agy_hook_payload, encoding="utf-8")
             cfg_hooks_json.symlink_to(real_agy_hooks)
             self.assertEqual(
-                cli_mod._inspect_hook_summary(env_base, rt),
+                cli_doctor_mod._inspect_hook_summary(env_base, rt),
                 "hooks=gemini/agy, active_registry_entries=0",
             )
 
@@ -1149,13 +1152,13 @@ class V0101OnboardingAutoRefinerAndCliTests(unittest.TestCase):
             )
             (claude_dir / "settings.json").symlink_to(real_claude_settings)
             self.assertEqual(
-                cli_mod._inspect_hook_summary(env_base, rt),
+                cli_doctor_mod._inspect_hook_summary(env_base, rt),
                 "hooks=claude, gemini/agy, active_registry_entries=0",
             )
 
             # 2. Init template two-stage split, MacBook hotkey note, and next-step guidance
             out_init = io.StringIO()
-            with mock.patch.object(cli_mod, "_is_macbook_laptop", return_value=False), mock.patch("sys.stdout", out_init):
+            with mock.patch.object(cli_common_mod, "_is_macbook_laptop", return_value=False), mock.patch("sys.stdout", out_init):
                 self.assertEqual(cli_mod._cmd_init(env=env_base, home_dir=home), 0)
             init_txt = out_init.getvalue()
             self.assertIn("Stage 1", init_txt)
@@ -1217,7 +1220,7 @@ class V0101OnboardingAutoRefinerAndCliTests(unittest.TestCase):
                     mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value=""),
                     mock.patch("agent_voice_input.control_ipc.send_control_command", side_effect=_ctrl),
                     mock.patch.object(cli_mod.subprocess, "Popen", return_value=_LiveProc()),
-                    mock.patch.object(cli_mod, "_run_startup_preflight_ping", return_value=[]),
+                    mock.patch.object(cli_ping_mod, "_run_startup_preflight_ping", return_value=[]),
                     mock.patch("sys.stdout", buf),
                 ):
                     rc = cli_mod._cmd_start(parser.parse_args(["start"]), {**env_in, "DISPLAY": ":0"}, cfg=cfg_in)
@@ -1253,7 +1256,7 @@ class V0101OnboardingAutoRefinerAndCliTests(unittest.TestCase):
                 mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
                 mock.patch("sys.stdout", buf_ds_doc_ni),
             ):
-                rc_ds_ni = cli_mod._cmd_doctor(
+                rc_ds_ni = cli_doctor_mod._cmd_doctor(
                     Config(), env_ds_auto, ping=True, no_infer=True, as_json=True, transport=_ds_ping_tx
                 )
             self.assertEqual(rc_ds_ni, 0, buf_ds_doc_ni.getvalue())
@@ -1280,7 +1283,7 @@ class V0101OnboardingAutoRefinerAndCliTests(unittest.TestCase):
                 mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
                 mock.patch("sys.stdout", buf_ds_doc),
             ):
-                rc_ds = cli_mod._cmd_doctor(Config(), env_ds_auto, ping=True, as_json=True, transport=_ds_ping_tx)
+                rc_ds = cli_doctor_mod._cmd_doctor(Config(), env_ds_auto, ping=True, as_json=True, transport=_ds_ping_tx)
             self.assertEqual(rc_ds, 0, buf_ds_doc.getvalue())
             ds_doc = json.loads(buf_ds_doc.getvalue())
             self.assertEqual(ds_doc["ping"]["asr"]["status"], "OK")
@@ -1343,7 +1346,7 @@ class V0101OnboardingAutoRefinerAndCliTests(unittest.TestCase):
                     mock.patch("agent_voice_input.platform_linux._probe_x11_display_auth", return_value=("ok", "")),
                     mock.patch("agent_voice_input.control_ipc.send_control_command", side_effect=_ctrl),
                     mock.patch.object(cli_mod.subprocess, "Popen", return_value=_LiveProc()),
-                    mock.patch.object(cli_mod, "_run_startup_preflight_ping", return_value=[]),
+                    mock.patch.object(cli_ping_mod, "_run_startup_preflight_ping", return_value=[]),
                     mock.patch("sys.stdout", buf),
                     mock.patch("sys.stderr", err_buf),
                 ):
@@ -1797,7 +1800,7 @@ class V100ContractAndFirstRunPolishTests(unittest.TestCase):
                 mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
                 mock.patch("sys.stdout", buf_nomic),
             ):
-                self.assertEqual(cli_mod._cmd_doctor(Config(), env_wsl), 1)
+                self.assertEqual(cli_doctor_mod._cmd_doctor(Config(), env_wsl), 1)
             out_nomic = buf_nomic.getvalue()
             self.assertIn("WASAPI=FAIL (mic_permission:0x80070005)", out_nomic)
             self.assertIn("ms-settings:privacy-microphone", out_nomic)
@@ -1821,7 +1824,7 @@ class V100ContractAndFirstRunPolishTests(unittest.TestCase):
                 mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
                 mock.patch("sys.stdout", buf_winmm_fail),
             ):
-                self.assertEqual(cli_mod._cmd_doctor(Config(audio=AudioConfig(wsl_source="wasapi")), env_wsl), 1)
+                self.assertEqual(cli_doctor_mod._cmd_doctor(Config(audio=AudioConfig(wsl_source="wasapi")), env_wsl), 1)
             self.assertIn("WASAPI=FAIL", buf_winmm_fail.getvalue())
 
             # auto + custom AGENT_VOICE_INPUT_PULSE_SOURCE selects Pulse backend & checks custom source (even when RDPSource=False & wasapi_ok=False)
@@ -1875,7 +1878,7 @@ class V100ContractAndFirstRunPolishTests(unittest.TestCase):
                 mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
                 mock.patch("sys.stdout", buf_custom_pulse),
             ):
-                self.assertEqual(cli_mod._cmd_doctor(Config(), env_custom_pulse), 0, buf_custom_pulse.getvalue())
+                self.assertEqual(cli_doctor_mod._cmd_doctor(Config(), env_custom_pulse), 0, buf_custom_pulse.getvalue())
             self.assertIn("PulseAudio (alsa_input.usb-Blue_Yeti)=OK", buf_custom_pulse.getvalue())
 
             # Host-incompatible hotkey flagged by doctor on WSL2 (Fn) and macOS (F24)
@@ -1890,7 +1893,7 @@ class V100ContractAndFirstRunPolishTests(unittest.TestCase):
                 mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
                 mock.patch("sys.stdout", buf_wsl_badhk),
             ):
-                self.assertEqual(cli_mod._cmd_doctor(Config(hotkey=HotkeyConfig(key="Fn")), env_wsl), 1)
+                self.assertEqual(cli_doctor_mod._cmd_doctor(Config(hotkey=HotkeyConfig(key="Fn")), env_wsl), 1)
             self.assertIn("[hotkey]    FAIL", buf_wsl_badhk.getvalue())
             self.assertIn("Windows/WSL2", buf_wsl_badhk.getvalue())
 
@@ -1912,7 +1915,7 @@ class V100ContractAndFirstRunPolishTests(unittest.TestCase):
                 mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
                 mock.patch("sys.stdout", buf_pulse),
             ):
-                self.assertEqual(cli_mod._cmd_doctor(Config(audio=AudioConfig(wsl_source="pulse")), env_wsl), 0)
+                self.assertEqual(cli_doctor_mod._cmd_doctor(Config(audio=AudioConfig(wsl_source="pulse")), env_wsl), 0)
 
             # PowerShell failure surfaces ps_error + ExecutionPolicy hint
             buf_psfail = io.StringIO()
@@ -1931,7 +1934,7 @@ class V100ContractAndFirstRunPolishTests(unittest.TestCase):
                 mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
                 mock.patch("sys.stdout", buf_psfail),
             ):
-                self.assertEqual(cli_mod._cmd_doctor(Config(), env_wsl), 1)
+                self.assertEqual(cli_doctor_mod._cmd_doctor(Config(), env_wsl), 1)
             self.assertIn("ConstrainedLanguage", buf_psfail.getvalue())
             self.assertIn("[win-shim]  HINT", buf_psfail.getvalue())
 
@@ -1961,7 +1964,7 @@ class V100ContractAndFirstRunPolishTests(unittest.TestCase):
                 mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/opt/homebrew/bin/ffmpeg"),
                 mock.patch("sys.stdout", buf_nd),
             ):
-                self.assertEqual(cli_mod._cmd_doctor(Config(), env_wsl), 0, buf_nd.getvalue())
+                self.assertEqual(cli_doctor_mod._cmd_doctor(Config(), env_wsl), 0, buf_nd.getvalue())
             self.assertIn("[macos-tcc] INFO", buf_nd.getvalue())
 
             probe_mac_lic = {
@@ -1977,7 +1980,7 @@ class V100ContractAndFirstRunPolishTests(unittest.TestCase):
                 mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/opt/homebrew/bin/ffmpeg"),
                 mock.patch("sys.stdout", buf_lic),
             ):
-                self.assertEqual(cli_mod._cmd_doctor(Config(), env_wsl), 1)
+                self.assertEqual(cli_doctor_mod._cmd_doctor(Config(), env_wsl), 1)
             self.assertIn("Fix: sudo xcodebuild -license accept", buf_lic.getvalue())
             self.assertNotIn("Fix: xcode-select --install", buf_lic.getvalue())
 
@@ -1988,7 +1991,7 @@ class V100ContractAndFirstRunPolishTests(unittest.TestCase):
                 mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/opt/homebrew/bin/ffmpeg"),
                 mock.patch("sys.stdout", buf_mac_badhk),
             ):
-                self.assertEqual(cli_mod._cmd_doctor(Config(hotkey=HotkeyConfig(key="F24")), env_wsl), 1)
+                self.assertEqual(cli_doctor_mod._cmd_doctor(Config(hotkey=HotkeyConfig(key="F24")), env_wsl), 1)
             self.assertIn("[hotkey]    FAIL", buf_mac_badhk.getvalue())
             self.assertIn("macOS", buf_mac_badhk.getvalue())
 
@@ -2006,19 +2009,19 @@ class V100ContractAndFirstRunPolishTests(unittest.TestCase):
                 '{"metadata": {"permissions": [{"command": "voice-title.sh"}]}}', encoding="utf-8"
             )
             (codex_dir / "config.toml").write_text('[tui]\nterminal_title = ["spinner"]\n# session-hook\n', encoding="utf-8")
-            self.assertIn("hooks=none configured (optional)", cli_mod._inspect_hook_summary(env_wsl, rt))
+            self.assertIn("hooks=none configured (optional)", cli_doctor_mod._inspect_hook_summary(env_wsl, rt))
 
             (claude_dir / "settings.json").write_text(
                 '{"permissions": {"allow": ["Bash(agent-voice-input session-hook *)"]}}', encoding="utf-8"
             )
-            self.assertIn("hooks=none configured (optional)", cli_mod._inspect_hook_summary(env_wsl, rt))
+            self.assertIn("hooks=none configured (optional)", cli_doctor_mod._inspect_hook_summary(env_wsl, rt))
 
             # Positive case: Codex native [tui].terminal_title containing "thread-id" MUST match
             (codex_dir / "config.toml").write_text(
                 '[tui]\nterminal_title = ["spinner", "project-name", "thread-title", "thread-id"]\n',
                 encoding="utf-8",
             )
-            self.assertIn("hooks=codex", cli_mod._inspect_hook_summary(env_wsl, rt))
+            self.assertIn("hooks=codex", cli_doctor_mod._inspect_hook_summary(env_wsl, rt))
 
             # Positive cases: official repo Claude/Gemini hook JSON schemas + voice-title.sh + Codex notify
             claude_official = json.loads(
@@ -2034,7 +2037,7 @@ class V100ContractAndFirstRunPolishTests(unittest.TestCase):
                 'notify = ["agent-voice-input", "session-hook", "--cli", "codex"]\n',
                 encoding="utf-8",
             )
-            hook_sum = cli_mod._inspect_hook_summary(env_wsl, rt)
+            hook_sum = cli_doctor_mod._inspect_hook_summary(env_wsl, rt)
             self.assertIn("claude", hook_sum)
             self.assertIn("gemini/agy", hook_sum)
             self.assertIn("codex", hook_sum)
@@ -2065,7 +2068,7 @@ class V100ContractAndFirstRunPolishTests(unittest.TestCase):
                 mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
                 mock.patch("agent_voice_input.control_ipc.send_control_command", side_effect=_wsl_slow_ctrl),
                 mock.patch.object(cli_mod.subprocess, "Popen", return_value=_FakeProc()),
-                mock.patch.object(cli_mod, "_run_startup_preflight_ping", return_value=[]),
+                mock.patch.object(cli_ping_mod, "_run_startup_preflight_ping", return_value=[]),
                 mock.patch.object(cli_mod.time, "monotonic", side_effect=lambda: next(wsl_times, 25.0)),
                 mock.patch.object(cli_mod.time, "sleep", return_value=None),
                 mock.patch("sys.stdout", out_wsl_slow),
@@ -2091,7 +2094,7 @@ class V100ContractAndFirstRunPolishTests(unittest.TestCase):
                     mock.patch("agent_voice_input.platform_macos.compile_mac_shim", return_value=(None, "")),
                     mock.patch("agent_voice_input.control_ipc.send_control_command", side_effect=_ctrl),
                     mock.patch.object(cli_mod.subprocess, "Popen", return_value=_FakeProc()),
-                    mock.patch.object(cli_mod, "_run_startup_preflight_ping", return_value=[]),
+                    mock.patch.object(cli_ping_mod, "_run_startup_preflight_ping", return_value=[]),
                     mock.patch("sys.stdout", out_s),
                     mock.patch("sys.stderr", err_s),
                 ):
@@ -2119,20 +2122,20 @@ class OobeP0CliIntegrationTests(unittest.TestCase):
         # 1. Non-darwin always returns False without invoking subprocess
         with (
             mock.patch("sys.platform", "linux"),
-            mock.patch.object(cli_mod.subprocess, "run", side_effect=AssertionError("must not run on linux")),
+            mock.patch.object(cli_common_mod.subprocess, "run", side_effect=AssertionError("must not run on linux")),
         ):
-            self.assertFalse(cli_mod._is_macbook_laptop())
+            self.assertFalse(cli_common_mod._is_macbook_laptop())
 
         # 2. Intel/M1 MacBook via sysctl hw.model -> True directly
         with (
             mock.patch("sys.platform", "darwin"),
             mock.patch.object(
-                cli_mod.subprocess,
+                cli_common_mod.subprocess,
                 "run",
                 return_value=subprocess.CompletedProcess(["sysctl"], 0, stdout="MacBookPro18,1\n", stderr=""),
             ) as m_run,
         ):
-            self.assertTrue(cli_mod._is_macbook_laptop())
+            self.assertTrue(cli_common_mod._is_macbook_laptop())
             self.assertEqual(m_run.call_count, 1)
 
         # 3. Desktop Macs (Mac mini / Mac Studio / iMac / Mac Pro) -> False directly
@@ -2140,12 +2143,12 @@ class OobeP0CliIntegrationTests(unittest.TestCase):
             with (
                 mock.patch("sys.platform", "darwin"),
                 mock.patch.object(
-                    cli_mod.subprocess,
+                    cli_common_mod.subprocess,
                     "run",
                     return_value=subprocess.CompletedProcess(["sysctl"], 0, stdout=f"{desktop_model}\n", stderr=""),
                 ) as m_run,
             ):
-                self.assertFalse(cli_mod._is_macbook_laptop(), desktop_model)
+                self.assertFalse(cli_common_mod._is_macbook_laptop(), desktop_model)
                 self.assertEqual(m_run.call_count, 1)
 
         # 4. Apple Silicon Mac16,10 (M4 Mac mini) -> sysctl generic, pmset AC Power only -> False
@@ -2156,9 +2159,9 @@ class OobeP0CliIntegrationTests(unittest.TestCase):
 
         with (
             mock.patch("sys.platform", "darwin"),
-            mock.patch.object(cli_mod.subprocess, "run", side_effect=_run_mini),
+            mock.patch.object(cli_common_mod.subprocess, "run", side_effect=_run_mini),
         ):
-            self.assertFalse(cli_mod._is_macbook_laptop())
+            self.assertFalse(cli_common_mod._is_macbook_laptop())
 
         # 5. Apple Silicon Mac15,3 (M3 MacBook Air) -> sysctl generic, pmset has InternalBattery -> True
         def _run_mba(cmd, **_kw):
@@ -2173,20 +2176,20 @@ class OobeP0CliIntegrationTests(unittest.TestCase):
 
         with (
             mock.patch("sys.platform", "darwin"),
-            mock.patch.object(cli_mod.subprocess, "run", side_effect=_run_mba),
+            mock.patch.object(cli_common_mod.subprocess, "run", side_effect=_run_mba),
         ):
-            self.assertTrue(cli_mod._is_macbook_laptop())
+            self.assertTrue(cli_common_mod._is_macbook_laptop())
 
         # 6. Subprocess errors / timeouts fall back conservatively to False
         with (
             mock.patch("sys.platform", "darwin"),
             mock.patch.object(
-                cli_mod.subprocess,
+                cli_common_mod.subprocess,
                 "run",
                 side_effect=subprocess.TimeoutExpired(cmd="sysctl", timeout=0.5),
             ),
         ):
-            self.assertFalse(cli_mod._is_macbook_laptop())
+            self.assertFalse(cli_common_mod._is_macbook_laptop())
 
     def test_init_env_aware_macbook_vs_desktop_flags_and_summaries(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -2200,7 +2203,7 @@ class OobeP0CliIntegrationTests(unittest.TestCase):
             with (
                 mock.patch.dict(os.environ, env_mb, clear=True),
                 mock.patch("sys.platform", "darwin"),
-                mock.patch.object(cli_mod, "_is_macbook_laptop", return_value=True),
+                mock.patch.object(cli_common_mod, "_is_macbook_laptop", return_value=True),
                 mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/opt/homebrew/bin/ffmpeg"),
                 mock.patch("sys.stdout", out_mb),
             ):
@@ -2215,7 +2218,7 @@ class OobeP0CliIntegrationTests(unittest.TestCase):
             with (
                 mock.patch.dict(os.environ, env_mb, clear=True),
                 mock.patch("sys.platform", "darwin"),
-                mock.patch.object(cli_mod, "_is_macbook_laptop", return_value=True),
+                mock.patch.object(cli_common_mod, "_is_macbook_laptop", return_value=True),
                 mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/opt/homebrew/bin/ffmpeg"),
                 mock.patch("sys.stdout", out_mb_exp),
             ):
@@ -2237,7 +2240,7 @@ class OobeP0CliIntegrationTests(unittest.TestCase):
             with (
                 mock.patch.dict(os.environ, env_mini, clear=True),
                 mock.patch("sys.platform", "darwin"),
-                mock.patch.object(cli_mod, "_is_macbook_laptop", return_value=False),
+                mock.patch.object(cli_common_mod, "_is_macbook_laptop", return_value=False),
                 mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/opt/homebrew/bin/ffmpeg"),
                 mock.patch("sys.stdout", out_mini),
             ):
@@ -2339,10 +2342,10 @@ class OobeP0CliIntegrationTests(unittest.TestCase):
                 encoding="utf-8",
             )
 
-            self.assertTrue(cli_mod._command_matches_voice_hook(CLAUDE_HOOK_COMMAND))
-            self.assertTrue(cli_mod._command_matches_voice_hook(AGY_HOOK_COMMAND))
-            self.assertTrue(cli_mod._command_matches_voice_hook("~/.local/bin/voice-title.sh"))
-            self.assertFalse(cli_mod._command_matches_voice_hook("echo hello"))
+            self.assertTrue(cli_doctor_mod._command_matches_voice_hook(CLAUDE_HOOK_COMMAND))
+            self.assertTrue(cli_doctor_mod._command_matches_voice_hook(AGY_HOOK_COMMAND))
+            self.assertTrue(cli_doctor_mod._command_matches_voice_hook("~/.local/bin/voice-title.sh"))
+            self.assertFalse(cli_doctor_mod._command_matches_voice_hook("echo hello"))
 
             env = {
                 "HOME": str(home),
@@ -2373,12 +2376,12 @@ class OobeP0CliIntegrationTests(unittest.TestCase):
             buf_mb = io.StringIO()
             with (
                 mock.patch("sys.platform", "darwin"),
-                mock.patch.object(cli_mod, "_is_macbook_laptop", return_value=True),
+                mock.patch.object(cli_common_mod, "_is_macbook_laptop", return_value=True),
                 mock.patch("agent_voice_input.platform_macos.probe_macos_host", return_value=probe_ok),
                 mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/opt/homebrew/bin/ffmpeg"),
                 mock.patch("sys.stdout", buf_mb),
             ):
-                self.assertEqual(cli_mod._cmd_doctor(Config(), env), 0)
+                self.assertEqual(cli_doctor_mod._cmd_doctor(Config(), env), 0)
             txt_mb = buf_mb.getvalue()
             self.assertIn("[hotkey]    WARN", txt_mb)
             self.assertIn("RCommand", txt_mb)
@@ -2389,12 +2392,12 @@ class OobeP0CliIntegrationTests(unittest.TestCase):
             buf_mini = io.StringIO()
             with (
                 mock.patch("sys.platform", "darwin"),
-                mock.patch.object(cli_mod, "_is_macbook_laptop", return_value=False),
+                mock.patch.object(cli_common_mod, "_is_macbook_laptop", return_value=False),
                 mock.patch("agent_voice_input.platform_macos.probe_macos_host", return_value=probe_ok),
                 mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/opt/homebrew/bin/ffmpeg"),
                 mock.patch("sys.stdout", buf_mini),
             ):
-                self.assertEqual(cli_mod._cmd_doctor(Config(), env), 0)
+                self.assertEqual(cli_doctor_mod._cmd_doctor(Config(), env), 0)
             self.assertNotIn("[hotkey]    WARN", buf_mini.getvalue())
 
             # 3. doctor --json emits structured `hooks` field with claude/codex/agy entries
@@ -2409,7 +2412,7 @@ class OobeP0CliIntegrationTests(unittest.TestCase):
                 mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
                 mock.patch("sys.stdout", buf_js),
             ):
-                self.assertEqual(cli_mod._cmd_doctor(Config(), env, as_json=True), 0)
+                self.assertEqual(cli_doctor_mod._cmd_doctor(Config(), env, as_json=True), 0)
             rep = json.loads(buf_js.getvalue())
             self.assertIn("hooks", rep)
             self.assertEqual(rep["hooks"]["necessity"], "recommended")
@@ -2432,7 +2435,7 @@ class OobeP0CliIntegrationTests(unittest.TestCase):
                 ),
                 mock.patch("sys.stdout", buf_run),
             ):
-                self.assertEqual(cli_mod._cmd_doctor(Config(), env), 0)
+                self.assertEqual(cli_doctor_mod._cmd_doctor(Config(), env), 0)
             self.assertIn("Next: Ready", buf_run.getvalue())
 
             buf_drift = io.StringIO()
@@ -2446,7 +2449,7 @@ class OobeP0CliIntegrationTests(unittest.TestCase):
                 ),
                 mock.patch("sys.stdout", buf_drift),
             ):
-                self.assertEqual(cli_mod._cmd_doctor(Config(), env), 0)
+                self.assertEqual(cli_doctor_mod._cmd_doctor(Config(), env), 0)
             self.assertIn("Next: run 'agent-voice-input restart'", buf_drift.getvalue())
 
             buf_fail = io.StringIO()
@@ -2457,7 +2460,7 @@ class OobeP0CliIntegrationTests(unittest.TestCase):
                 mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
                 mock.patch("sys.stdout", buf_fail),
             ):
-                self.assertEqual(cli_mod._cmd_doctor(Config(), env_nokey), 1)
+                self.assertEqual(cli_doctor_mod._cmd_doctor(Config(), env_nokey), 1)
             self.assertIn("Next: fix the FAIL item(s) above (see Fix:)", buf_fail.getvalue())
             self.assertIn("agent-voice-input doctor --ping", buf_fail.getvalue())
 
@@ -2502,7 +2505,7 @@ class OobeP0CliIntegrationTests(unittest.TestCase):
                     mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
                     mock.patch("agent_voice_input.control_ipc.send_control_command", side_effect=_ctrl),
                     mock.patch.object(cli_mod.subprocess, "Popen", return_value=_LiveProc()),
-                    mock.patch.object(cli_mod, "_run_startup_preflight_ping", return_value=[]),
+                    mock.patch.object(cli_ping_mod, "_run_startup_preflight_ping", return_value=[]),
                     mock.patch("sys.stdout", buf),
                 ):
                     rc = cli_mod._cmd_start(parser.parse_args(["start"]), {**env, "DISPLAY": ":0"}, cfg=cfg_in)
@@ -2652,9 +2655,9 @@ class OobeP0CliIntegrationTests(unittest.TestCase):
                 mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
             ):
                 with mock.patch("sys.stdout", buf_txt):
-                    self.assertEqual(cli_mod._cmd_doctor(Config(), env, as_json=False), 0)
+                    self.assertEqual(cli_doctor_mod._cmd_doctor(Config(), env, as_json=False), 0)
                 with mock.patch("sys.stdout", buf_json):
-                    self.assertEqual(cli_mod._cmd_doctor(Config(), env, as_json=True), 0)
+                    self.assertEqual(cli_doctor_mod._cmd_doctor(Config(), env, as_json=True), 0)
 
             txt_out = buf_txt.getvalue()
             rep = json.loads(buf_json.getvalue())
@@ -2688,7 +2691,7 @@ class OobeP0CliIntegrationTests(unittest.TestCase):
                     ),
                     mock.patch("sys.stdout", buf_mode),
                 ):
-                    rc = cli_mod._cmd_doctor(
+                    rc = cli_doctor_mod._cmd_doctor(
                         Config(hotkey=HotkeyConfig(key="RControl", trigger_mode=mode)), env
                     )
                 self.assertEqual(rc, 0)
@@ -2891,7 +2894,7 @@ class OobeP0CliIntegrationTests(unittest.TestCase):
                         mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
                         mock.patch("sys.stdout", buf_ping),
                     ):
-                        rc_ping = cli_mod._cmd_doctor(cfg_p, env_p, ping=True)
+                        rc_ping = cli_doctor_mod._cmd_doctor(cfg_p, env_p, ping=True)
                     self.assertEqual(rc_ping, 0, buf_ping.getvalue())
                     self.assertIn("[ping]      asr(openai-compatible): OK", buf_ping.getvalue())
                     self.assertGreaterEqual(len(proxy_hits), 3, proxy_hits)
@@ -2923,7 +2926,7 @@ class OobeP0CliIntegrationTests(unittest.TestCase):
                     mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
                     mock.patch("sys.stdout", buf_socks),
                 ):
-                    self.assertEqual(cli_mod._cmd_doctor(Config(), socks_env), 0)
+                    self.assertEqual(cli_doctor_mod._cmd_doctor(Config(), socks_env), 0)
                 txt_socks = buf_socks.getvalue()
                 self.assertIn("[proxy]     WARN", txt_socks)
                 self.assertIn("HTTPS_PROXY=http://127.0.0.1:<port>", txt_socks)
@@ -2982,7 +2985,7 @@ class OobeP0CliIntegrationTests(unittest.TestCase):
                 mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
                 mock.patch("sys.stdout", buf_doc_ark),
             ):
-                self.assertEqual(cli_mod._cmd_doctor(cfg_after, env_after), 1)
+                self.assertEqual(cli_doctor_mod._cmd_doctor(cfg_after, env_after), 1)
             txt_doc_ark = buf_doc_ark.getvalue()
             self.assertIn("[asr]       selected=auto (none configured; no Stage 1 ASR key found) -> FAIL (MISSING KEY)", txt_doc_ark)
             self.assertNotIn("selected=dashscope", txt_doc_ark)
@@ -3001,7 +3004,7 @@ class OobeP0CliIntegrationTests(unittest.TestCase):
                 mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
                 mock.patch("sys.stdout", buf_doc_fresh),
             ):
-                self.assertEqual(cli_mod._cmd_doctor(Config(), env_fresh), 1)
+                self.assertEqual(cli_doctor_mod._cmd_doctor(Config(), env_fresh), 1)
             txt_doc_fresh = buf_doc_fresh.getvalue()
             self.assertIn("run 'agent-voice-input init' then", txt_doc_fresh)
             self.assertIn("OPENAI_API_KEY", txt_doc_fresh)
@@ -3014,7 +3017,7 @@ class OobeP0CliIntegrationTests(unittest.TestCase):
             with (
                 mock.patch.dict(os.environ, env_mac, clear=True),
                 mock.patch("sys.platform", "darwin"),
-                mock.patch.object(cli_mod, "_is_macbook_laptop", return_value=False),
+                mock.patch.object(cli_common_mod, "_is_macbook_laptop", return_value=False),
                 mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/opt/homebrew/bin/ffmpeg"),
                 mock.patch(
                     "agent_voice_input.platform_macos.check_macos_clt_ready",
@@ -3054,7 +3057,7 @@ class OobeP0CliIntegrationTests(unittest.TestCase):
                     mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
                     mock.patch("agent_voice_input.control_ipc.send_control_command", side_effect=_ctrl_degraded),
                     mock.patch.object(cli_mod.subprocess, "Popen", return_value=_FakeProc()),
-                    mock.patch.object(cli_mod, "_run_startup_preflight_ping", return_value=[]),
+                    mock.patch.object(cli_ping_mod, "_run_startup_preflight_ping", return_value=[]),
                     mock.patch("sys.stdout", out_deg),
                     mock.patch("sys.stderr", err_deg),
                 ):
@@ -3169,7 +3172,7 @@ class OobeP0CliIntegrationTests(unittest.TestCase):
                 mock.patch("sys.stdout", out_js),
                 mock.patch("sys.stderr", err_js),
             ):
-                self.assertEqual(cli_mod._cmd_doctor(Config(), env_wsl, as_json=True), 0)
+                self.assertEqual(cli_doctor_mod._cmd_doctor(Config(), env_wsl, as_json=True), 0)
             self.assertEqual(err_js.getvalue(), "")
             self.assertTrue(json.loads(out_js.getvalue())["ok"])
 
@@ -3199,7 +3202,7 @@ class OobeP0CliIntegrationTests(unittest.TestCase):
                 mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
                 mock.patch("agent_voice_input.control_ipc.send_control_command", side_effect=_cold_ctrl),
                 mock.patch.object(cli_mod.subprocess, "Popen", return_value=_FakeProc()),
-                mock.patch.object(cli_mod, "_run_startup_preflight_ping", return_value=[]),
+                mock.patch.object(cli_ping_mod, "_run_startup_preflight_ping", return_value=[]),
                 mock.patch.object(cli_mod.time, "monotonic", side_effect=lambda: next(times_cold, 190.0)),
                 mock.patch.object(cli_mod.time, "sleep", return_value=None),
                 mock.patch("sys.stdout", out_cold),
@@ -3228,7 +3231,7 @@ class OobeP0CliIntegrationTests(unittest.TestCase):
                 mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
                 mock.patch("agent_voice_input.control_ipc.send_control_command", side_effect=_warm_ctrl),
                 mock.patch.object(cli_mod.subprocess, "Popen", return_value=_FakeProc()),
-                mock.patch.object(cli_mod, "_run_startup_preflight_ping", return_value=[]),
+                mock.patch.object(cli_ping_mod, "_run_startup_preflight_ping", return_value=[]),
                 mock.patch.object(cli_mod.time, "monotonic", side_effect=lambda: next(times_warm, 190.0)),
                 mock.patch.object(cli_mod.time, "sleep", return_value=None),
                 mock.patch("sys.stdout", out_warm),
@@ -3718,7 +3721,7 @@ class OobeP0CliIntegrationTests(unittest.TestCase):
                     mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
                     mock.patch("sys.stdout", out_doc_txt),
                 ):
-                    rc_dt = cli_mod._cmd_doctor(cfg, eff_env, as_json=False)
+                    rc_dt = cli_doctor_mod._cmd_doctor(cfg, eff_env, as_json=False)
                 self.assertEqual(rc_dt, 0, out_doc_txt.getvalue())
                 dt = out_doc_txt.getvalue()
                 self.assertIn("[migrate]   INFO legacy config found in", dt)
@@ -3734,7 +3737,7 @@ class OobeP0CliIntegrationTests(unittest.TestCase):
                     mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
                     mock.patch("sys.stdout", out_doc_js),
                 ):
-                    rc_dj = cli_mod._cmd_doctor(cfg, eff_env, as_json=True)
+                    rc_dj = cli_doctor_mod._cmd_doctor(cfg, eff_env, as_json=True)
                 self.assertEqual(rc_dj, 0)
                 raw_doc_json = out_doc_js.getvalue()
                 doc_obj = json.loads(raw_doc_json)
@@ -3785,7 +3788,7 @@ class OobeP0CliIntegrationTests(unittest.TestCase):
                     mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
                     mock.patch("sys.stdout", out_doc_ok),
                 ):
-                    rc_dok = cli_mod._cmd_doctor(cfg, eff_env, as_json=False)
+                    rc_dok = cli_doctor_mod._cmd_doctor(cfg, eff_env, as_json=False)
                 self.assertEqual(rc_dok, 0)
                 self.assertIn("[hotwords]  OK ", out_doc_ok.getvalue())
                 self.assertIn("total=2, stage2=2/350", out_doc_ok.getvalue())

@@ -18,6 +18,8 @@ import unittest
 from unittest import mock
 
 import agent_voice_input.cli as cli_mod
+from agent_voice_input import cli_common as cli_common_mod
+from agent_voice_input import cli_doctor as cli_doctor_mod
 from agent_voice_input.config import AsrConfig, Config, HotkeyConfig, RefinerConfig
 from agent_voice_input.control_ipc import (
     DIAG_FILENAME,
@@ -277,12 +279,12 @@ class TestB1StartAxTipHudAndDoctor(unittest.TestCase):
             out = io.StringIO()
             with (
                 mock.patch("sys.platform", "darwin"),
-                mock.patch.object(cli_mod, "_is_macbook_laptop", return_value=False),
+                mock.patch.object(cli_common_mod, "_is_macbook_laptop", return_value=False),
                 mock.patch("agent_voice_input.platform_macos.probe_macos_host", return_value=probe_fail_aud),
                 mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/opt/homebrew/bin/ffmpeg"),
                 mock.patch("sys.stdout", out),
             ):
-                rc = cli_mod._cmd_doctor(cfg, env)
+                rc = cli_doctor_mod._cmd_doctor(cfg, env)
             self.assertEqual(rc, 1)
             lines = out.getvalue().splitlines()
             aud_idx = next(i for i, ln in enumerate(lines) if ln.startswith("[macos-aud]"))
@@ -308,7 +310,7 @@ class TestB1StartAxTipHudAndDoctor(unittest.TestCase):
                 mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
                 mock.patch("sys.stdout", out_hw),
             ):
-                cli_mod._cmd_doctor(cfg_no_s1_hw, env)
+                cli_doctor_mod._cmd_doctor(cfg_no_s1_hw, env)
             self.assertIn("stage1_hotwords=unsupported (stage2 only)", out_hw.getvalue())
 
 

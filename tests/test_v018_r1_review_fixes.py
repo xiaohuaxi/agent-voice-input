@@ -27,6 +27,8 @@ if str(_SRC_DIR) not in sys.path:
 
 from agent_voice_input import audio_proc as audio_mod
 from agent_voice_input import cli as cli_mod
+from agent_voice_input import cli_doctor as cli_doctor_mod
+from agent_voice_input import cli_ping as cli_ping_mod
 from agent_voice_input import config as cfg_mod
 from agent_voice_input import integrate as integrate_mod
 from agent_voice_input import llm_common as llm_mod
@@ -608,7 +610,7 @@ class TestV018R1ReviewFixes(unittest.TestCase):
             creds_single = resolve_credentials(cfg_single, env_single)
             pipe_single = cfg_mod.explain_pipeline_selection(cfg_single, creds_single, env_single)
             t0 = time.monotonic()
-            rows_single = cli_mod._run_startup_preflight_ping(
+            rows_single = cli_ping_mod._run_startup_preflight_ping(
                 cfg=cfg_single,
                 creds=creds_single,
                 env=env_single,
@@ -628,7 +630,7 @@ class TestV018R1ReviewFixes(unittest.TestCase):
             creds_shared = resolve_credentials(cfg_shared, env_single)
             pipe_shared = cfg_mod.explain_pipeline_selection(cfg_shared, creds_shared, env_single)
             t0 = time.monotonic()
-            rows_shared = cli_mod._run_startup_preflight_ping(
+            rows_shared = cli_ping_mod._run_startup_preflight_ping(
                 cfg=cfg_shared,
                 creds=creds_shared,
                 env=env_single,
@@ -659,8 +661,8 @@ class TestV018R1ReviewFixes(unittest.TestCase):
                 return "OK", 1500, "OK"
 
             t0 = time.monotonic()
-            with mock.patch.object(cli_mod, "_probe_stage_ping", side_effect=_slow_probe_stage):
-                rows_dual = cli_mod._run_startup_preflight_ping(
+            with mock.patch.object(cli_ping_mod, "_probe_stage_ping", side_effect=_slow_probe_stage):
+                rows_dual = cli_ping_mod._run_startup_preflight_ping(
                     cfg=cfg_dual,
                     creds=creds_dual,
                     env=env_dual,
@@ -1066,10 +1068,10 @@ class TestV018R1ReviewFixes(unittest.TestCase):
             }
             cfg = Config(refiner=RefinerConfig(provider="off"))
             with (
-                mock.patch.object(cli_mod, "_doctor_check_platform", lambda st: None),
+                mock.patch.object(cli_doctor_mod, "_doctor_check_platform", lambda st: None),
                 mock.patch("sys.stdout", new_callable=io.StringIO),
             ):
-                cli_mod._cmd_doctor(cfg, env)
+                cli_doctor_mod._cmd_doctor(cfg, env)
             self.assertFalse(missing_rt.exists(), "doctor must not create missing runtime_dir")
 
             existing_rt = root / "existing_rt"
@@ -1077,10 +1079,10 @@ class TestV018R1ReviewFixes(unittest.TestCase):
             os.chmod(existing_rt, 0o755)
             env2 = {**env, "AGENT_VOICE_INPUT_RUNTIME_DIR": str(existing_rt)}
             with (
-                mock.patch.object(cli_mod, "_doctor_check_platform", lambda st: None),
+                mock.patch.object(cli_doctor_mod, "_doctor_check_platform", lambda st: None),
                 mock.patch("sys.stdout", new_callable=io.StringIO),
             ):
-                cli_mod._cmd_doctor(cfg, env2)
+                cli_doctor_mod._cmd_doctor(cfg, env2)
             self.assertEqual(stat.S_IMODE(existing_rt.stat().st_mode), 0o755)
 
     def test_p2_3_integrate_install_upgrades_legacy_managed_hooks_in_place(self) -> None:
@@ -1303,7 +1305,7 @@ class TestV018R1ReviewFixes(unittest.TestCase):
             }
 
             t0 = time.monotonic()
-            rows = cli_mod._run_startup_preflight_ping(
+            rows = cli_ping_mod._run_startup_preflight_ping(
                 cfg=cfg,
                 creds=creds,
                 env=env,
@@ -1548,7 +1550,7 @@ class TestV018R1ReviewFixes(unittest.TestCase):
             }
 
             t0 = time.monotonic()
-            rows = cli_mod._run_startup_preflight_ping(
+            rows = cli_ping_mod._run_startup_preflight_ping(
                 cfg=cfg,
                 creds=creds,
                 env=env,

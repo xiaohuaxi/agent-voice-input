@@ -19,6 +19,7 @@ if str(_SRC_DIR) not in sys.path:
     sys.path.insert(0, str(_SRC_DIR))
 
 from agent_voice_input import _entry, cli as cli_mod  # noqa: E402
+from agent_voice_input import cli_doctor as cli_doctor_mod  # noqa: E402
 from agent_voice_input.config import Config  # noqa: E402
 
 
@@ -1109,7 +1110,7 @@ class TestLinuxCliSubcommands(unittest.TestCase):
                 mock.patch("agent_voice_input.control_ipc.probe_daemon_status", return_value={"ok": False, "state": "stopped"}),
                 mock.patch("sys.stdout", buf_wl),
             ):
-                rc = cli_mod._cmd_doctor(Config(), base_env)
+                rc = cli_doctor_mod._cmd_doctor(Config(), base_env)
             self.assertEqual(rc, 1)
             out_wl = buf_wl.getvalue()
             self.assertIn("[platform]  OK Ubuntu/Linux (gnome / wayland", out_wl)
@@ -1135,7 +1136,7 @@ class TestLinuxCliSubcommands(unittest.TestCase):
                 mock.patch("agent_voice_input.control_ipc.probe_daemon_status", return_value={"ok": False, "state": "stopped"}),
                 mock.patch("sys.stdout", buf_x11),
             ):
-                rc_x = cli_mod._cmd_doctor(Config(), base_env)
+                rc_x = cli_doctor_mod._cmd_doctor(Config(), base_env)
             self.assertEqual(rc_x, 0)
             out_x11 = buf_x11.getvalue()
             self.assertIn("Fix: sudo apt install -y x11-utils xdotool", out_x11)
@@ -1159,7 +1160,7 @@ class TestLinuxCliSubcommands(unittest.TestCase):
                 mock.patch("agent_voice_input.control_ipc.probe_daemon_status", return_value={"ok": False, "state": "stopped"}),
                 mock.patch("sys.stdout", buf_ssh),
             ):
-                rc_ssh = cli_mod._cmd_doctor(Config(), base_env, as_json=True)
+                rc_ssh = cli_doctor_mod._cmd_doctor(Config(), base_env, as_json=True)
             self.assertEqual(rc_ssh, 0)
             doc_json = json.loads(buf_ssh.getvalue())
             self.assertEqual(doc_json["linux"]["session_kind"], "ssh")
@@ -1263,7 +1264,7 @@ class TestLinuxCliSubcommands(unittest.TestCase):
                 mock.patch("agent_voice_input.control_ipc.probe_daemon_status", return_value={"ok": False, "state": "stopped"}),
                 mock.patch("sys.stdout", buf_noxprop),
             ):
-                rc_noxprop = cli_mod._cmd_doctor(Config(), x11_env, as_json=True)
+                rc_noxprop = cli_doctor_mod._cmd_doctor(Config(), x11_env, as_json=True)
             self.assertEqual(rc_noxprop, 0)
             doc_noxprop = json.loads(buf_noxprop.getvalue())
             self.assertEqual(doc_noxprop["linux"]["x11_auth_status"], "unverifiable")
@@ -1310,9 +1311,9 @@ class TestLinuxCliSubcommands(unittest.TestCase):
                 mock.patch("agent_voice_input.control_ipc.probe_daemon_status", return_value={"ok": False, "state": "stopped"}),
             ):
                 with mock.patch("sys.stdout", buf_noxclip_json):
-                    rc_noxclip_json = cli_mod._cmd_doctor(Config(), x11_env, as_json=True)
+                    rc_noxclip_json = cli_doctor_mod._cmd_doctor(Config(), x11_env, as_json=True)
                 with mock.patch("sys.stdout", buf_noxclip_txt):
-                    rc_noxclip_txt = cli_mod._cmd_doctor(Config(), x11_env, as_json=False)
+                    rc_noxclip_txt = cli_doctor_mod._cmd_doctor(Config(), x11_env, as_json=False)
             self.assertEqual(rc_noxclip_json, 1)
             self.assertEqual(rc_noxclip_txt, 1)
             doc_noxclip = json.loads(buf_noxclip_json.getvalue())
@@ -1343,7 +1344,7 @@ class TestLinuxCliSubcommands(unittest.TestCase):
                 mock.patch("agent_voice_input.control_ipc.probe_daemon_status", return_value={"ok": False, "state": "stopped"}),
                 mock.patch("sys.stdout", buf_fail),
             ):
-                rc_fail = cli_mod._cmd_doctor(Config(), x11_env)
+                rc_fail = cli_doctor_mod._cmd_doctor(Config(), x11_env)
             self.assertEqual(rc_fail, 1)
             out_fail = buf_fail.getvalue()
             self.assertIn("[platform]  FAIL Ubuntu/Linux (gnome / x11; X11 display authorization failed", out_fail)
@@ -1367,7 +1368,7 @@ class TestLinuxCliSubcommands(unittest.TestCase):
                 mock.patch("agent_voice_input.control_ipc.probe_daemon_status", return_value={"ok": False, "state": "stopped"}),
                 mock.patch("sys.stdout", buf_unver),
             ):
-                rc_unver = cli_mod._cmd_doctor(Config(), x11_env)
+                rc_unver = cli_doctor_mod._cmd_doctor(Config(), x11_env)
             self.assertEqual(rc_unver, 0)
             out_unver = buf_unver.getvalue()
             self.assertIn("[platform]  WARN Ubuntu/Linux (gnome / x11; tools installed, display authorization unverified", out_unver)
@@ -1390,7 +1391,7 @@ class TestLinuxCliSubcommands(unittest.TestCase):
                 mock.patch("agent_voice_input.control_ipc.probe_daemon_status", return_value={"ok": False, "state": "stopped"}),
                 mock.patch("sys.stdout", buf_ok),
             ):
-                rc_ok = cli_mod._cmd_doctor(Config(), x11_env)
+                rc_ok = cli_doctor_mod._cmd_doctor(Config(), x11_env)
             self.assertEqual(rc_ok, 0)
             out_ok = buf_ok.getvalue()
             self.assertIn("[platform]  OK Ubuntu/Linux (gnome / x11; window routing + auto-paste & clipboard restore ready)", out_ok)
@@ -1576,7 +1577,7 @@ class TestLinuxCliSubcommands(unittest.TestCase):
                 mock.patch("agent_voice_input.control_ipc.probe_daemon_status", return_value={"ok": False}),
                 mock.patch("sys.stdout", out_ok),
             ):
-                cli_mod._cmd_doctor(Config(), {"HOME": str(home), "OPENAI_API_KEY": "sk-test"})
+                cli_doctor_mod._cmd_doctor(Config(), {"HOME": str(home), "OPENAI_API_KEY": "sk-test"})
             txt_ok = out_ok.getvalue()
             self.assertIn("[hotkey]    OK KDE Plasma global shortcut (toggle=F9, cancel=Shift+F9)", txt_ok)
             self.assertNotIn("libglib2.0-bin", txt_ok)
@@ -1603,7 +1604,7 @@ class TestLinuxCliSubcommands(unittest.TestCase):
                 mock.patch("agent_voice_input.control_ipc.probe_daemon_status", return_value={"ok": False}),
                 mock.patch("sys.stdout", out_warn),
             ):
-                cli_mod._cmd_doctor(Config(), {"HOME": str(home), "OPENAI_API_KEY": "sk-test"})
+                cli_doctor_mod._cmd_doctor(Config(), {"HOME": str(home), "OPENAI_API_KEY": "sk-test"})
             txt_warn = out_warn.getvalue()
             self.assertIn("[hotkey]    WARN KDE Plasma global shortcut not registered yet", txt_warn)
             self.assertIn("Next: run 'agent-voice-input hotkey setup && agent-voice-input start'", txt_warn)

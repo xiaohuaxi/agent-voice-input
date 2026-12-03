@@ -23,6 +23,8 @@ if str(_SRC_ROOT) not in sys.path:
     sys.path.insert(0, str(_SRC_ROOT))
 
 from agent_voice_input import cli as cli_mod  # noqa: E402
+from agent_voice_input import cli_common as cli_common_mod  # noqa: E402
+from agent_voice_input import cli_doctor as cli_doctor_mod  # noqa: E402
 from agent_voice_input.asr_base import AsrError, BaseAsrProvider  # noqa: E402
 from agent_voice_input.llm_common import AsrContext, AsrResult  # noqa: E402
 from agent_voice_input.audio_proc import (  # noqa: E402
@@ -345,7 +347,7 @@ class Batch3AConfigContractTests(unittest.TestCase):
                     },
                     clear=False,
                 ),
-                mock.patch.object(cli_mod, "_is_macbook_laptop", return_value=True),
+                mock.patch.object(cli_common_mod, "_is_macbook_laptop", return_value=True),
                 mock.patch.object(cli_mod, "_cmd_start", side_effect=_fake_cmd_start),
             ):
                 rc1 = cli_mod.main(["start"])
@@ -1276,30 +1278,30 @@ class Batch3ADiagAndStatusTests(unittest.TestCase):
             # doctor text & --json include Archive: / archive dict
             buf_txt = io.StringIO()
             with (
-                mock.patch.object(cli_mod, "_doctor_check_env_and_ffmpeg"),
-                mock.patch.object(cli_mod, "_doctor_check_platform"),
-                mock.patch.object(cli_mod, "_doctor_check_asr"),
-                mock.patch.object(cli_mod, "_doctor_check_hotwords"),
-                mock.patch.object(cli_mod, "_doctor_check_daemon_and_session"),
-                mock.patch.object(cli_mod, "_doctor_check_remote_ssh"),
-                mock.patch.object(cli_mod, "_doctor_check_refiner"),
+                mock.patch.object(cli_doctor_mod, "_doctor_check_env_and_ffmpeg"),
+                mock.patch.object(cli_doctor_mod, "_doctor_check_platform"),
+                mock.patch.object(cli_doctor_mod, "_doctor_check_asr"),
+                mock.patch.object(cli_doctor_mod, "_doctor_check_hotwords"),
+                mock.patch.object(cli_doctor_mod, "_doctor_check_daemon_and_session"),
+                mock.patch.object(cli_doctor_mod, "_doctor_check_remote_ssh"),
+                mock.patch.object(cli_doctor_mod, "_doctor_check_refiner"),
                 contextlib.redirect_stdout(buf_txt),
             ):
-                cli_mod._cmd_doctor(cfg, {"HOME": td, "AGENT_VOICE_INPUT_RUNTIME_DIR": str(rt)}, as_json=False)
+                cli_doctor_mod._cmd_doctor(cfg, {"HOME": td, "AGENT_VOICE_INPUT_RUNTIME_DIR": str(rt)}, as_json=False)
             self.assertIn("Archive: transcripts=on, audio=on (unlimited)", buf_txt.getvalue())
 
             buf_json = io.StringIO()
             with (
-                mock.patch.object(cli_mod, "_doctor_check_env_and_ffmpeg"),
-                mock.patch.object(cli_mod, "_doctor_check_platform"),
-                mock.patch.object(cli_mod, "_doctor_check_asr"),
-                mock.patch.object(cli_mod, "_doctor_check_hotwords"),
-                mock.patch.object(cli_mod, "_doctor_check_daemon_and_session"),
-                mock.patch.object(cli_mod, "_doctor_check_remote_ssh"),
-                mock.patch.object(cli_mod, "_doctor_check_refiner"),
+                mock.patch.object(cli_doctor_mod, "_doctor_check_env_and_ffmpeg"),
+                mock.patch.object(cli_doctor_mod, "_doctor_check_platform"),
+                mock.patch.object(cli_doctor_mod, "_doctor_check_asr"),
+                mock.patch.object(cli_doctor_mod, "_doctor_check_hotwords"),
+                mock.patch.object(cli_doctor_mod, "_doctor_check_daemon_and_session"),
+                mock.patch.object(cli_doctor_mod, "_doctor_check_remote_ssh"),
+                mock.patch.object(cli_doctor_mod, "_doctor_check_refiner"),
                 contextlib.redirect_stdout(buf_json),
             ):
-                cli_mod._cmd_doctor(cfg, {"HOME": td, "AGENT_VOICE_INPUT_RUNTIME_DIR": str(rt)}, as_json=True)
+                cli_doctor_mod._cmd_doctor(cfg, {"HOME": td, "AGENT_VOICE_INPUT_RUNTIME_DIR": str(rt)}, as_json=True)
             doc_json = json.loads(buf_json.getvalue())
             self.assertEqual(
                 doc_json["archive"],

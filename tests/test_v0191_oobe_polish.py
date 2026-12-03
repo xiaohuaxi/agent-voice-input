@@ -17,6 +17,9 @@ from unittest import mock
 import wave
 
 from agent_voice_input import cli as cli_mod
+from agent_voice_input import cli_common as cli_common_mod
+from agent_voice_input import cli_doctor as cli_doctor_mod
+from agent_voice_input import cli_ping as cli_ping_mod
 from agent_voice_input import config as cfg_mod
 from agent_voice_input import control_ipc as ipc_mod
 from agent_voice_input import daemon as daemon_mod
@@ -273,7 +276,7 @@ class TestA2DoctorShimAndStatusDrift(unittest.TestCase):
                 mock.patch("agent_voice_input.control_ipc.probe_daemon_status", return_value=dst_degraded),
                 mock.patch("sys.stdout", out_txt),
             ):
-                rc = cli_mod._cmd_doctor(cfg, env, config_arg=str(cfg_file))
+                rc = cli_doctor_mod._cmd_doctor(cfg, env, config_arg=str(cfg_file))
             self.assertEqual(rc, 1)
             txt = out_txt.getvalue()
             self.assertNotIn(secret, txt)
@@ -289,7 +292,7 @@ class TestA2DoctorShimAndStatusDrift(unittest.TestCase):
                 mock.patch("agent_voice_input.control_ipc.probe_daemon_status", return_value=dst_degraded),
                 mock.patch("sys.stdout", out_json),
             ):
-                cli_mod._cmd_doctor(cfg, env, as_json=True, config_arg=str(cfg_file))
+                cli_doctor_mod._cmd_doctor(cfg, env, as_json=True, config_arg=str(cfg_file))
             rep = json.loads(out_json.getvalue())
             self.assertFalse(rep["ok"])
             self.assertIs(rep["daemon"]["shim_ok"], False)
@@ -306,7 +309,7 @@ class TestA2DoctorShimAndStatusDrift(unittest.TestCase):
                 mock.patch("agent_voice_input.control_ipc.probe_daemon_status", return_value=dst_ok),
                 mock.patch("sys.stdout", out_im),
             ):
-                rc_im = cli_mod._cmd_doctor(cfg, env, config_arg=str(cfg_file))
+                rc_im = cli_doctor_mod._cmd_doctor(cfg, env, config_arg=str(cfg_file))
             self.assertEqual(rc_im, 0)
             im_txt = out_im.getvalue()
             self.assertNotIn("Ready — daemon is running", im_txt)
@@ -433,7 +436,7 @@ class TestA3PathAGuardrails(unittest.TestCase):
                     "agent_voice_input.control_ipc.send_control_command",
                     return_value={"ok": True, "pid": 7777, "state": "idle", "shim_ok": True},
                 ),
-                mock.patch.object(cli_mod, "_run_startup_preflight_ping", return_value=[]),
+                mock.patch.object(cli_ping_mod, "_run_startup_preflight_ping", return_value=[]),
                 mock.patch("sys.stderr", err_buf),
                 mock.patch("sys.stdout", out_buf),
             ):
@@ -758,7 +761,7 @@ class TestA6ZeroKeyCurlyQuotesAndInvalidCreds(unittest.TestCase):
                 mock.patch("agent_voice_input.control_ipc.probe_daemon_status", return_value={"ok": False, "state": "stopped"}),
                 mock.patch("sys.stdout", out_doc),
             ):
-                rc_doc = cli_mod._cmd_doctor(cfg, env)
+                rc_doc = cli_doctor_mod._cmd_doctor(cfg, env)
             self.assertEqual(rc_doc, 1)
             self.assertIn("FAIL (INVALID KEY)", out_doc.getvalue())
             self.assertIn("non-ASCII", out_doc.getvalue())
@@ -799,7 +802,7 @@ class TestA6ZeroKeyCurlyQuotesAndInvalidCreds(unittest.TestCase):
                     "agent_voice_input.control_ipc.send_control_command",
                     return_value={"ok": True, "pid": 8888, "state": "idle", "shim_ok": True},
                 ),
-                mock.patch.object(cli_mod, "_run_startup_preflight_ping", return_value=[]),
+                mock.patch.object(cli_ping_mod, "_run_startup_preflight_ping", return_value=[]),
                 mock.patch("sys.stdout", out_start),
             ):
                 rc_st = cli_mod._cmd_start(args, {**env, "DISPLAY": ":0"}, cfg=cfg)
@@ -907,7 +910,7 @@ class TestA7InstallShAndA8PingAndDocs(unittest.TestCase):
                 mock.patch("agent_voice_input.control_ipc.probe_daemon_status", return_value={"ok": False, "state": "stopped"}),
                 mock.patch("sys.stdout", out_to),
             ):
-                rc_to = cli_mod._cmd_doctor(cfg, env, ping=True, transport=_tx_timeout)
+                rc_to = cli_doctor_mod._cmd_doctor(cfg, env, ping=True, transport=_tx_timeout)
             self.assertEqual(rc_to, 1)
             self.assertIn("HTTPS_PROXY", out_to.getvalue())
 
@@ -923,7 +926,7 @@ class TestA7InstallShAndA8PingAndDocs(unittest.TestCase):
                 mock.patch("agent_voice_input.control_ipc.probe_daemon_status", return_value={"ok": False, "state": "stopped"}),
                 mock.patch("sys.stdout", out_q),
             ):
-                rc_q = cli_mod._cmd_doctor(cfg, env, ping=True, transport=_tx_quota)
+                rc_q = cli_doctor_mod._cmd_doctor(cfg, env, ping=True, transport=_tx_quota)
             self.assertEqual(rc_q, 1)
             self.assertIn("quota/billing", out_q.getvalue())
 
@@ -1197,7 +1200,7 @@ class TestColdReviewFixes(unittest.TestCase):
                 mock.patch("agent_voice_input.control_ipc.probe_daemon_status", return_value={"ok": False, "state": "stopped"}),
                 mock.patch("sys.stdout", out_json),
             ):
-                rc = cli_mod._cmd_doctor(cfg, env, as_json=True)
+                rc = cli_doctor_mod._cmd_doctor(cfg, env, as_json=True)
             self.assertEqual(rc, 1)
             rep = json.loads(out_json.getvalue())
             self.assertNotIn("deepseek", rep["pipeline"]["asr"]["alternatives"])
@@ -1225,15 +1228,15 @@ class TestColdReviewFixes(unittest.TestCase):
         )
         creds = cfg_mod.resolve_credentials(cfg, env)
         # Active stages DO report their custom api_key_env corruption
-        asr_inv = cli_mod._stage_invalid_credential("asr", "openai-compatible", cfg, creds, env)
-        ref_inv = cli_mod._stage_invalid_credential("refiner", "openai-compatible", cfg, creds, env)
+        asr_inv = cli_common_mod._stage_invalid_credential("asr", "openai-compatible", cfg, creds, env)
+        ref_inv = cli_common_mod._stage_invalid_credential("refiner", "openai-compatible", cfg, creds, env)
         self.assertIsNotNone(asr_inv)
         self.assertEqual(asr_inv[0], "MY_BAD_ASR_KEY")
         self.assertIsNotNone(ref_inv)
         self.assertEqual(ref_inv[0], "MY_BAD_REF_KEY")
         # Healthy alternatives must NOT be marked invalid because of active custom api_key_env
-        self.assertFalse(cli_mod._is_alternative_provider_invalid("asr", "openai", cfg, creds, env))
-        self.assertFalse(cli_mod._is_alternative_provider_invalid("refiner", "deepseek", cfg, creds, env))
+        self.assertFalse(cli_doctor_mod._is_alternative_provider_invalid("asr", "openai", cfg, creds, env))
+        self.assertFalse(cli_doctor_mod._is_alternative_provider_invalid("refiner", "deepseek", cfg, creds, env))
 
     def test_p2_8_codex_api_key_empty_body_429_triggers_quota_fix_not_unauthorized(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -1273,7 +1276,7 @@ class TestColdReviewFixes(unittest.TestCase):
                 mock.patch("agent_voice_input.control_ipc.probe_daemon_status", return_value={"ok": False, "state": "stopped"}),
                 mock.patch("sys.stdout", out_buf),
             ):
-                rc = cli_mod._cmd_doctor(cfg, env, ping=True, transport=_tx)
+                rc = cli_doctor_mod._cmd_doctor(cfg, env, ping=True, transport=_tx)
             self.assertEqual(rc, 1)
             txt = out_buf.getvalue()
             self.assertNotIn("429, ", txt.split("unauthorized")[0] if "unauthorized" in txt else "")
@@ -1311,15 +1314,15 @@ class AgyOptInTipCliTests(unittest.TestCase):
                 mock.patch("subprocess.Popen", side_effect=AssertionError("subprocess.Popen must not be called")),
             ):
                 # Defensive None / malformed pipe inputs
-                self.assertIsNone(cli_mod._format_agy_opt_in_tip(None, cfg=None, env=_base_env()))
-                self.assertIsNone(cli_mod._format_agy_opt_in_tip({}, cfg=Config(), env=_base_env()))
-                self.assertIsNone(cli_mod._format_agy_opt_in_tip({"refiner": "bad"}, cfg=Config(), env=_base_env()))
+                self.assertIsNone(cli_common_mod._format_agy_opt_in_tip(None, cfg=None, env=_base_env()))
+                self.assertIsNone(cli_common_mod._format_agy_opt_in_tip({}, cfg=Config(), env=_base_env()))
+                self.assertIsNone(cli_common_mod._format_agy_opt_in_tip({"refiner": "bad"}, cfg=Config(), env=_base_env()))
 
                 # 1. auto -> off + agy present -> tip mentions keychain & config.toml path
                 cfg_auto = Config(config_path=str(cfg_path))
                 env_off = _base_env(DOUBAO_SPEECH_API_KEY="db-unit-key-12345")
                 pipe_off = cfg_mod.explain_pipeline_selection(cfg_auto, cfg_mod.resolve_credentials(cfg_auto, env_off), env_off)
-                tip_off = cli_mod._format_agy_opt_in_tip(pipe_off, cfg=cfg_auto, env=env_off)
+                tip_off = cli_common_mod._format_agy_opt_in_tip(pipe_off, cfg=cfg_auto, env=env_off)
                 self.assertIsNotNone(tip_off)
                 assert tip_off is not None
                 self.assertIn("local 'agy' CLI detected", tip_off)
@@ -1331,7 +1334,7 @@ class AgyOptInTipCliTests(unittest.TestCase):
                 # 2. auto -> deepseek + agy present -> tip mentions current provider
                 env_ds = _base_env(DEEPSEEK_API_KEY="sk-ds-unit-12345")
                 pipe_ds = cfg_mod.explain_pipeline_selection(cfg_auto, cfg_mod.resolve_credentials(cfg_auto, env_ds), env_ds)
-                tip_ds = cli_mod._format_agy_opt_in_tip(pipe_ds, cfg=cfg_auto, env=env_ds)
+                tip_ds = cli_common_mod._format_agy_opt_in_tip(pipe_ds, cfg=cfg_auto, env=env_ds)
                 self.assertIsNotNone(tip_ds)
                 assert tip_ds is not None
                 self.assertIn("local 'agy' CLI detected", tip_ds)
@@ -1349,7 +1352,7 @@ class AgyOptInTipCliTests(unittest.TestCase):
                 env_cgpt = _base_env(CODEX_HOME=str(codex_chatgpt), DOUBAO_SPEECH_API_KEY="db-unit-key-12345")
                 pipe_cgpt = cfg_mod.explain_pipeline_selection(cfg_auto, cfg_mod.resolve_credentials(cfg_auto, env_cgpt), env_cgpt)
                 self.assertEqual(pipe_cgpt["refiner"]["provider"], "codex")
-                self.assertIsNone(cli_mod._format_agy_opt_in_tip(pipe_cgpt, cfg=cfg_auto, env=env_cgpt))
+                self.assertIsNone(cli_common_mod._format_agy_opt_in_tip(pipe_cgpt, cfg=cfg_auto, env=env_cgpt))
 
                 # 4. auto -> codex (keyring local auth) + agy present -> None
                 codex_kr = root / "codex_keyring"
@@ -1360,7 +1363,7 @@ class AgyOptInTipCliTests(unittest.TestCase):
                 pipe_kr = cfg_mod.explain_pipeline_selection(cfg_auto, cfg_mod.resolve_credentials(cfg_auto, env_kr), env_kr)
                 self.assertEqual(pipe_kr["refiner"]["provider"], "codex")
                 self.assertEqual(cfg_mod.detect_codex_local_auth_mode(env_kr), "keyring")
-                self.assertIsNone(cli_mod._format_agy_opt_in_tip(pipe_kr, cfg=cfg_auto, env=env_kr))
+                self.assertIsNone(cli_common_mod._format_agy_opt_in_tip(pipe_kr, cfg=cfg_auto, env=env_kr))
 
                 # 5. auto -> codex (api_key fallback) + agy present -> tip emitted
                 codex_ak = root / "codex_apikey"
@@ -1373,7 +1376,7 @@ class AgyOptInTipCliTests(unittest.TestCase):
                 pipe_ak = cfg_mod.explain_pipeline_selection(cfg_auto, cfg_mod.resolve_credentials(cfg_auto, env_ak), env_ak)
                 self.assertEqual(pipe_ak["refiner"]["provider"], "codex")
                 self.assertEqual(cfg_mod.detect_codex_local_auth_mode(env_ak), "api_key")
-                tip_ak = cli_mod._format_agy_opt_in_tip(pipe_ak, cfg=cfg_auto, env=env_ak)
+                tip_ak = cli_common_mod._format_agy_opt_in_tip(pipe_ak, cfg=cfg_auto, env=env_ak)
                 self.assertIsNotNone(tip_ak)
                 assert tip_ak is not None
                 self.assertIn("currently using codex", tip_ak)
@@ -1382,18 +1385,18 @@ class AgyOptInTipCliTests(unittest.TestCase):
                 env_sh = _base_env(GEMINI_API_KEY="gm-unit-key-12345")
                 pipe_sh = cfg_mod.explain_pipeline_selection(cfg_auto, cfg_mod.resolve_credentials(cfg_auto, env_sh), env_sh)
                 self.assertTrue(pipe_sh["refiner"]["bypassed"])
-                self.assertIsNone(cli_mod._format_agy_opt_in_tip(pipe_sh, cfg=cfg_auto, env=env_sh))
+                self.assertIsNone(cli_common_mod._format_agy_opt_in_tip(pipe_sh, cfg=cfg_auto, env=env_sh))
 
                 # 7. Explicit refiner.provider (off / deepseek / agy) + agy present -> None
                 for explicit_prov in ("off", "deepseek", "agy"):
                     cfg_exp = Config(refiner=RefinerConfig(provider=explicit_prov), config_path=str(cfg_path))
                     pipe_exp = cfg_mod.explain_pipeline_selection(cfg_exp, cfg_mod.resolve_credentials(cfg_exp, env_ds), env_ds)
-                    self.assertIsNone(cli_mod._format_agy_opt_in_tip(pipe_exp, cfg=cfg_exp, env=env_ds))
+                    self.assertIsNone(cli_common_mod._format_agy_opt_in_tip(pipe_exp, cfg=cfg_exp, env=env_ds))
 
                 # 8. auto -> off + no agy binary -> None
                 env_no_agy = {"HOME": str(home), "PATH": "", "DOUBAO_SPEECH_API_KEY": "db-unit-key-12345"}
                 pipe_no_agy = cfg_mod.explain_pipeline_selection(cfg_auto, cfg_mod.resolve_credentials(cfg_auto, env_no_agy), env_no_agy)
-                self.assertIsNone(cli_mod._format_agy_opt_in_tip(pipe_no_agy, cfg=cfg_auto, env=env_no_agy))
+                self.assertIsNone(cli_common_mod._format_agy_opt_in_tip(pipe_no_agy, cfg=cfg_auto, env=env_no_agy))
 
     def test_start_and_restart_agy_opt_in_tip(self) -> None:
         parser = cli_mod._build_parser()
@@ -1441,7 +1444,7 @@ class AgyOptInTipCliTests(unittest.TestCase):
                     mock.patch("agent_voice_input.control_ipc.send_control_command", side_effect=_ctrl),
                     mock.patch.object(cli_mod.subprocess, "Popen", return_value=_LiveProc()),
                     mock.patch.object(cli_mod, "MACOS_START_WAIT_SEC", 0.0 if warming_up else 2.0),
-                    mock.patch.object(cli_mod, "_run_startup_preflight_ping", return_value=[]),
+                    mock.patch.object(cli_ping_mod, "_run_startup_preflight_ping", return_value=[]),
                     mock.patch.object(cli_mod, "_format_integrate_tip_lines", return_value=[]),
                     mock.patch("sys.stdout", out),
                 ):
@@ -1594,7 +1597,7 @@ class AgyOptInTipCliTests(unittest.TestCase):
                     mock.patch("agent_voice_input.control_ipc.probe_daemon_status", return_value={"ok": False, "state": "stopped"}),
                     mock.patch("sys.stdout", out),
                 ):
-                    rc = cli_mod._cmd_doctor(cfg, env, as_json=as_json)
+                    rc = cli_doctor_mod._cmd_doctor(cfg, env, as_json=as_json)
                 return rc, out.getvalue()
 
             base = {"HOME": str(home), "PATH": str(bin_dir), "AGENT_VOICE_INPUT_RUNTIME_DIR": str(rt)}

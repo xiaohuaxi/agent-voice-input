@@ -1788,6 +1788,7 @@ class DaemonStateMachineAndSocketTests(unittest.TestCase):
         import io
         from unittest import mock
         from agent_voice_input import cli as cli_mod
+        from agent_voice_input import cli_doctor as cli_doctor_mod
 
         parser = cli_mod._build_parser()
 
@@ -1875,7 +1876,7 @@ class DaemonStateMachineAndSocketTests(unittest.TestCase):
                 mock.patch("sys.platform", "linux"),
                 mock.patch("sys.stdout", buf),
             ):
-                rc = cli_mod._cmd_doctor(cfg, merged_env)
+                rc = cli_doctor_mod._cmd_doctor(cfg, merged_env)
             out = buf.getvalue()
             self.assertEqual(rc, 0, out)
             self.assertIn("selected=openrouter (model=microsoft/mai-transcribe-2, api=audio-transcriptions, effort=none (recommended)) -> OK", out)
@@ -1899,7 +1900,7 @@ class DaemonStateMachineAndSocketTests(unittest.TestCase):
                 mock.patch("sys.platform", "linux"),
                 mock.patch("sys.stdout", buf_doc_codex),
             ):
-                rc_doc_codex = cli_mod._cmd_doctor(cfg_doc_codex, env_doc_codex)
+                rc_doc_codex = cli_doctor_mod._cmd_doctor(cfg_doc_codex, env_doc_codex)
             out_doc_codex = buf_doc_codex.getvalue()
             self.assertEqual(rc_doc_codex, 0, out_doc_codex)
             self.assertIn("OK codex", out_doc_codex)
@@ -1927,7 +1928,7 @@ class DaemonStateMachineAndSocketTests(unittest.TestCase):
                 mock.patch("sys.platform", "linux"),
                 mock.patch("sys.stdout", buf_loop_ok),
             ):
-                self.assertEqual(cli_mod._cmd_doctor(cfg_loop_ok, loop_env), 0, buf_loop_ok.getvalue())
+                self.assertEqual(cli_doctor_mod._cmd_doctor(cfg_loop_ok, loop_env), 0, buf_loop_ok.getvalue())
 
             cfg_loop_asr_miss = Config()
             cfg_loop_asr_miss.asr.provider = "openai-compatible"
@@ -1941,7 +1942,7 @@ class DaemonStateMachineAndSocketTests(unittest.TestCase):
                 mock.patch("sys.platform", "linux"),
                 mock.patch("sys.stdout", buf_asr_miss),
             ):
-                rc_asr_miss = cli_mod._cmd_doctor(cfg_loop_asr_miss, loop_env)
+                rc_asr_miss = cli_doctor_mod._cmd_doctor(cfg_loop_asr_miss, loop_env)
             self.assertEqual(rc_asr_miss, 1, buf_asr_miss.getvalue())
             self.assertIn("MISSING KEY", buf_asr_miss.getvalue())
             self.assertIn("asr_custom=not set", buf_asr_miss.getvalue())
@@ -1962,7 +1963,7 @@ class DaemonStateMachineAndSocketTests(unittest.TestCase):
                 mock.patch("sys.platform", "linux"),
                 mock.patch("sys.stdout", buf_ref_miss),
             ):
-                rc_ref_miss = cli_mod._cmd_doctor(cfg_loop_ref_miss, loop_env)
+                rc_ref_miss = cli_doctor_mod._cmd_doctor(cfg_loop_ref_miss, loop_env)
             self.assertEqual(rc_ref_miss, 1, buf_ref_miss.getvalue())
             self.assertIn("[refiner]   FAIL (MISSING KEY) openai-compatible", buf_ref_miss.getvalue())
 
@@ -1982,7 +1983,7 @@ class DaemonStateMachineAndSocketTests(unittest.TestCase):
             err_buf = io.StringIO()
             with (
                 mock.patch.dict(os.environ, {"HOME": td, "AGENT_VOICE_INPUT_RUNTIME_DIR": str(rt)}, clear=True),
-                mock.patch.object(cli_mod, "_cmd_doctor", side_effect=RuntimeError(f"boom {custom_uuid_secret}")),
+                mock.patch.object(cli_doctor_mod, "_cmd_doctor", side_effect=RuntimeError(f"boom {custom_uuid_secret}")),
                 mock.patch("sys.stderr", err_buf),
             ):
                 rc_err = cli_mod.main(["doctor"])
@@ -1993,7 +1994,7 @@ class DaemonStateMachineAndSocketTests(unittest.TestCase):
             err_cfg_buf = io.StringIO()
             with (
                 mock.patch.dict(os.environ, {"HOME": td, "AGENT_VOICE_INPUT_RUNTIME_DIR": str(rt)}, clear=True),
-                mock.patch.object(cli_mod, "_cmd_doctor", side_effect=ConfigError(f"bad cfg {custom_uuid_secret}")),
+                mock.patch.object(cli_doctor_mod, "_cmd_doctor", side_effect=ConfigError(f"bad cfg {custom_uuid_secret}")),
                 mock.patch("sys.stderr", err_cfg_buf),
             ):
                 rc_cfg_err = cli_mod.main(["doctor"])
@@ -7989,7 +7990,7 @@ class Step3ReviewFixesAndRecordingArchiveTests(unittest.TestCase):
 
             # _cmd_doctor reports single-hop passthrough bypass and succeeds (rc=0) even without Codex login
             import io
-            from agent_voice_input import cli as cli_mod
+            from agent_voice_input import cli_doctor as cli_doctor_mod
 
             cfg_doc_sh = Config(refiner=RefinerConfig(provider="codex"))
             cfg_doc_sh.asr.provider = "dashscope"
@@ -8002,7 +8003,7 @@ class Step3ReviewFixesAndRecordingArchiveTests(unittest.TestCase):
                 mock.patch("sys.platform", "linux"),
                 mock.patch("sys.stdout", buf_doc_sh),
             ):
-                rc_doc_sh = cli_mod._cmd_doctor(cfg_doc_sh, no_codex_env)
+                rc_doc_sh = cli_doctor_mod._cmd_doctor(cfg_doc_sh, no_codex_env)
             self.assertEqual(rc_doc_sh, 0, buf_doc_sh.getvalue())
             self.assertIn("bypassed (single-hop ASR passthrough", buf_doc_sh.getvalue())
 

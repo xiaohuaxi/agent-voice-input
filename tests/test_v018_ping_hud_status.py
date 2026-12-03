@@ -14,6 +14,8 @@ import unittest
 from unittest import mock
 
 from agent_voice_input import cli as cli_mod
+from agent_voice_input import cli_doctor as cli_doctor_mod
+from agent_voice_input import cli_ping as cli_ping_mod
 from agent_voice_input.asr_base import BaseAsrProvider
 from agent_voice_input.llm_common import AsrResult
 from agent_voice_input.config import AsrConfig, Config, HotkeyConfig, RefinerConfig, UiConfig, resolve_credentials
@@ -145,7 +147,7 @@ class _FailingFallbackRefiner(BaseRefiner):
 class ModelLevelPingAndPreflightTests(unittest.TestCase):
     def test_gemini_page_size_and_model_list_verification_matrix(self) -> None:
         # 1. Gemini URL uses pageSize=1000
-        g_url, g_hdrs = cli_mod._build_ping_http_spec("gemini", "", "AIza-test-key-0001")
+        g_url, g_hdrs = cli_ping_mod._build_ping_http_spec("gemini", "", "AIza-test-key-0001")
         self.assertIn("pageSize=1000", g_url)
         self.assertNotIn("pageSize=1&", g_url)
         self.assertFalse(g_url.endswith("pageSize=1"))
@@ -156,7 +158,7 @@ class ModelLevelPingAndPreflightTests(unittest.TestCase):
         creds_g = resolve_credentials(cfg_g, env_g)
 
         # 2. Gemini model present (stripped models/ prefix) -> OK
-        st_ok, _, msg_ok = cli_mod._probe_stage_ping(
+        st_ok, _, msg_ok = cli_ping_mod._probe_stage_ping(
             stage="asr",
             provider="gemini",
             cfg=cfg_g,
@@ -174,7 +176,7 @@ class ModelLevelPingAndPreflightTests(unittest.TestCase):
         self.assertEqual(st_ok, "OK", msg_ok)
 
         # 3. Gemini model missing + complete list -> FAIL
-        st_miss, _, msg_miss = cli_mod._probe_stage_ping(
+        st_miss, _, msg_miss = cli_ping_mod._probe_stage_ping(
             stage="asr",
             provider="gemini",
             cfg=cfg_g,
@@ -194,7 +196,7 @@ class ModelLevelPingAndPreflightTests(unittest.TestCase):
         self.assertIn("gemini-3.7-flash", msg_miss)
 
         # 4. Gemini paginated response (nextPageToken present) -> NO false positive
-        st_page, _, msg_page = cli_mod._probe_stage_ping(
+        st_page, _, msg_page = cli_ping_mod._probe_stage_ping(
             stage="asr",
             provider="gemini",
             cfg=cfg_g,
@@ -215,7 +217,7 @@ class ModelLevelPingAndPreflightTests(unittest.TestCase):
 
         # 5. Empty models list or non-JSON -> NO false positive
         for raw_body in (b'{"models":[]}', b"not-json", b'{"unexpected":1}'):
-            st_emp, _, _ = cli_mod._probe_stage_ping(
+            st_emp, _, _ = cli_ping_mod._probe_stage_ping(
                 stage="asr",
                 provider="gemini",
                 cfg=cfg_g,
@@ -244,7 +246,7 @@ class ModelLevelPingAndPreflightTests(unittest.TestCase):
             return HttpResponse(200, {}, b'{"data":[{"id":"deepseek-chat"}]}')
 
         cache: dict = {}
-        st_asr, _, msg_asr = cli_mod._probe_stage_ping(
+        st_asr, _, msg_asr = cli_ping_mod._probe_stage_ping(
             stage="asr",
             provider="deepseek",
             cfg=cfg_ds,
@@ -255,7 +257,7 @@ class ModelLevelPingAndPreflightTests(unittest.TestCase):
             cache=cache,
             target_model="deepseek-asr",
         )
-        st_ref, _, msg_ref = cli_mod._probe_stage_ping(
+        st_ref, _, msg_ref = cli_ping_mod._probe_stage_ping(
             stage="refiner",
             provider="deepseek",
             cfg=cfg_ds,
@@ -286,7 +288,7 @@ class ModelLevelPingAndPreflightTests(unittest.TestCase):
             return HttpResponse(200, {}, b'{"data":[{"id":"gpt-6-luna"},{"id":"gpt-transcribe"}]}')
 
         oa_cache: dict = {}
-        st_oa_asr, _, msg_oa_asr = cli_mod._probe_stage_ping(
+        st_oa_asr, _, msg_oa_asr = cli_ping_mod._probe_stage_ping(
             stage="asr",
             provider="openai",
             cfg=cfg_oa,
@@ -297,7 +299,7 @@ class ModelLevelPingAndPreflightTests(unittest.TestCase):
             cache=oa_cache,
             target_model="gpt-transcribe-missing",
         )
-        st_oa_ref, _, msg_oa_ref = cli_mod._probe_stage_ping(
+        st_oa_ref, _, msg_oa_ref = cli_ping_mod._probe_stage_ping(
             stage="refiner",
             provider="openai",
             cfg=cfg_oa,
@@ -320,7 +322,7 @@ class ModelLevelPingAndPreflightTests(unittest.TestCase):
         env_dash = {"DASHSCOPE_API_KEY": "sk-dash-0001"}
         creds_dash = resolve_credentials(cfg_dash_stt, env_dash)
         dash_tx = lambda _req: HttpResponse(200, {}, b'{"data":[{"id":"qwen3.8-flash"}]}')
-        st_dstt, _, _ = cli_mod._probe_stage_ping(
+        st_dstt, _, _ = cli_ping_mod._probe_stage_ping(
             stage="asr",
             provider="dashscope",
             cfg=cfg_dash_stt,
@@ -331,7 +333,7 @@ class ModelLevelPingAndPreflightTests(unittest.TestCase):
             cache={},
             target_model="qwen3-asr-flash",
         )
-        st_domni, _, msg_domni = cli_mod._probe_stage_ping(
+        st_domni, _, msg_domni = cli_ping_mod._probe_stage_ping(
             stage="asr",
             provider="dashscope",
             cfg=cfg_dash_omni,
@@ -351,7 +353,7 @@ class ModelLevelPingAndPreflightTests(unittest.TestCase):
             b'{"data":[{"id":"other"}],"has_more":true}',
             b'{"data":[{"id":"other"}],"next_page":"page-2"}',
         ):
-            st_pg, _, _ = cli_mod._probe_stage_ping(
+            st_pg, _, _ = cli_ping_mod._probe_stage_ping(
                 stage="refiner",
                 provider="openai",
                 cfg=cfg_oa,
@@ -374,7 +376,7 @@ class ModelLevelPingAndPreflightTests(unittest.TestCase):
             seen_or_url.append(req.url)
             return HttpResponse(200, {}, b'{"data":{"label":"ok"}}')
 
-        st_or, _, _ = cli_mod._probe_stage_ping(
+        st_or, _, _ = cli_ping_mod._probe_stage_ping(
             stage="refiner",
             provider="openrouter",
             cfg=cfg_or,
@@ -389,7 +391,7 @@ class ModelLevelPingAndPreflightTests(unittest.TestCase):
         self.assertTrue(seen_or_url[0].endswith("/key"))
 
         # 6. 401/403 includes explicit env var name + ~/.agent-voice-input/.env
-        st_401, _, msg_401 = cli_mod._probe_stage_ping(
+        st_401, _, msg_401 = cli_ping_mod._probe_stage_ping(
             stage="refiner",
             provider="openai",
             cfg=cfg_oa,
@@ -468,7 +470,7 @@ class ModelLevelPingAndPreflightTests(unittest.TestCase):
             rc_ok, out_ok = _run_cold_start(cfg_oa, base_env, _tx_ok)
             self.assertEqual(rc_ok, 0)
             self.assertEqual(len(seen_reqs), 1)
-            self.assertLessEqual(seen_reqs[0].timeout_sec, cli_mod.STARTUP_PREFLIGHT_TIMEOUT_SEC)
+            self.assertLessEqual(seen_reqs[0].timeout_sec, cli_ping_mod.STARTUP_PREFLIGHT_TIMEOUT_SEC)
             self.assertNotIn("WARN", out_ok)
 
             # 2. 401 auth failure -> WARN + Fix: with OPENAI_API_KEY, still returns 0
@@ -1033,7 +1035,7 @@ class DoctorLiveInferencePingTests(unittest.TestCase):
                 mock.patch("sys.stdout", out_h),
                 mock.patch("sys.stderr", err_h),
             ):
-                rc_h = cli_mod._cmd_doctor(cfg, env, ping=True, as_json=False, transport=_ok_tx)
+                rc_h = cli_doctor_mod._cmd_doctor(cfg, env, ping=True, as_json=False, transport=_ok_tx)
             self.assertEqual(rc_h, 0, out_h.getvalue())
             self.assertIn("probing active endpoints", err_h.getvalue())
             self.assertIn("30s", err_h.getvalue())
@@ -1047,7 +1049,7 @@ class DoctorLiveInferencePingTests(unittest.TestCase):
                 mock.patch("sys.stdout", out_j),
                 mock.patch("sys.stderr", err_j),
             ):
-                rc_j = cli_mod._cmd_doctor(cfg, env, ping=True, as_json=True, transport=_ok_tx)
+                rc_j = cli_doctor_mod._cmd_doctor(cfg, env, ping=True, as_json=True, transport=_ok_tx)
             self.assertEqual(rc_j, 0, out_j.getvalue())
             self.assertEqual(err_j.getvalue(), "")
             rep_j = json.loads(out_j.getvalue())
@@ -1106,7 +1108,7 @@ class DoctorLiveInferencePingTests(unittest.TestCase):
                 mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
                 mock.patch("sys.stdout", out_ok),
             ):
-                rc_ok = cli_mod._cmd_doctor(cfg_ok, env, ping=True, as_json=True, transport=_tx_sse_ok)
+                rc_ok = cli_doctor_mod._cmd_doctor(cfg_ok, env, ping=True, as_json=True, transport=_tx_sse_ok)
             self.assertEqual(rc_ok, 0, out_ok.getvalue())
             rep_ok = json.loads(out_ok.getvalue())
             self.assertTrue(rep_ok["ping"]["refiner"]["verified_inference"])
@@ -1150,7 +1152,7 @@ class DoctorLiveInferencePingTests(unittest.TestCase):
                 mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
                 mock.patch("sys.stdout", out_400),
             ):
-                rc_400 = cli_mod._cmd_doctor(cfg_bad, env, ping=True, as_json=True, transport=_tx_400_model)
+                rc_400 = cli_doctor_mod._cmd_doctor(cfg_bad, env, ping=True, as_json=True, transport=_tx_400_model)
             self.assertEqual(rc_400, 1, out_400.getvalue())
             rep_400 = json.loads(out_400.getvalue())
             self.assertEqual(rep_400["ping"]["refiner"]["status"], "FAIL")
@@ -1178,7 +1180,7 @@ class DoctorLiveInferencePingTests(unittest.TestCase):
                 mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
                 mock.patch("sys.stdout", out_sse),
             ):
-                rc_sse = cli_mod._cmd_doctor(cfg_bad, env, ping=True, as_json=True, transport=_tx_200_sse_err)
+                rc_sse = cli_doctor_mod._cmd_doctor(cfg_bad, env, ping=True, as_json=True, transport=_tx_200_sse_err)
             self.assertEqual(rc_sse, 1, out_sse.getvalue())
             rep_sse = json.loads(out_sse.getvalue())
             self.assertEqual(rep_sse["ping"]["refiner"]["status"], "FAIL")
@@ -1213,7 +1215,7 @@ class DoctorLiveInferencePingTests(unittest.TestCase):
                 )
 
             with mock.patch.object(CodexRefiner, "_resolve_codex_credentials", _fake_resolve):
-                st_401_ok, _, msg_401_ok = cli_mod._probe_stage_ping(
+                st_401_ok, _, msg_401_ok = cli_ping_mod._probe_stage_ping(
                     stage="refiner",
                     provider="codex",
                     cfg=cfg_ok,
@@ -1245,7 +1247,7 @@ class DoctorLiveInferencePingTests(unittest.TestCase):
                 mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
                 mock.patch("sys.stdout", out_ni),
             ):
-                rc_ni = cli_mod._cmd_doctor(cfg_ok, env, ping=True, no_infer=True, as_json=True, transport=_tx_ni)
+                rc_ni = cli_doctor_mod._cmd_doctor(cfg_ok, env, ping=True, no_infer=True, as_json=True, transport=_tx_ni)
             self.assertEqual(rc_ni, 0, out_ni.getvalue())
             rep_ni = json.loads(out_ni.getvalue())
             self.assertEqual(rep_ni["ping"]["refiner"]["status"], "OK")
@@ -1288,7 +1290,7 @@ class DoctorLiveInferencePingTests(unittest.TestCase):
                 seen_reqs.append(req)
                 return HttpResponse(200, {}, _body)
 
-            st_ok, _, msg_ok = cli_mod._probe_stage_ping(
+            st_ok, _, msg_ok = cli_ping_mod._probe_stage_ping(
                 stage="refiner",
                 provider=prov,
                 cfg=cfg_c,
@@ -1314,7 +1316,7 @@ class DoctorLiveInferencePingTests(unittest.TestCase):
                 self.assertIs(body_json.get("stream"), False)
 
             # Invalid model (HTTP 404) MUST fail clearly without fallback
-            st_404, _, msg_404 = cli_mod._probe_stage_ping(
+            st_404, _, msg_404 = cli_ping_mod._probe_stage_ping(
                 stage="refiner",
                 provider=prov,
                 cfg=cfg_c,
@@ -1332,7 +1334,7 @@ class DoctorLiveInferencePingTests(unittest.TestCase):
         # 2. OpenRouter --no-infer and paginated /models --no-infer honestly state model access not verified
         cfg_or = Config(refiner=RefinerConfig(provider="openrouter", model="google/gemini-3.8-flash"))
         env_or = {"OPENROUTER_API_KEY": "sk-or-ni-0001"}
-        st_or_ni, _, msg_or_ni = cli_mod._probe_stage_ping(
+        st_or_ni, _, msg_or_ni = cli_ping_mod._probe_stage_ping(
             stage="refiner",
             provider="openrouter",
             cfg=cfg_or,
@@ -1359,7 +1361,7 @@ class DoctorLiveInferencePingTests(unittest.TestCase):
             "refiner": {"provider": "openai", "model": "gpt-6-luna", "ready": True, "bypassed": False},
         }
         seen_allow_flags: list[tuple[str, bool]] = []
-        orig_probe = cli_mod._probe_stage_ping
+        orig_probe = cli_ping_mod._probe_stage_ping
 
         def _spy_probe(**kw: Any) -> tuple[str, int, str]:
             seen_allow_flags.append((str(kw["stage"]), bool(kw.get("allow_inference"))))
@@ -1371,8 +1373,8 @@ class DoctorLiveInferencePingTests(unittest.TestCase):
             pre_methods.append(req.method)
             return HttpResponse(200, {}, b'{"data":[{"id":"gpt-6-luna"}]}')
 
-        with mock.patch.object(cli_mod, "_probe_stage_ping", side_effect=_spy_probe):
-            rows = cli_mod._run_startup_preflight_ping(
+        with mock.patch.object(cli_ping_mod, "_probe_stage_ping", side_effect=_spy_probe):
+            rows = cli_ping_mod._run_startup_preflight_ping(
                 cfg=cfg_pre,
                 creds=creds_pre,
                 env=env_pre,

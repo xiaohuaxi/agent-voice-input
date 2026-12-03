@@ -20,6 +20,8 @@ if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
 from agent_voice_input import _remote_probe, cli, prompts  # noqa: E402
+from agent_voice_input import cli_doctor  # noqa: E402
+from agent_voice_input import cli_ping  # noqa: E402
 from agent_voice_input.config import (  # noqa: E402
     DEFAULT_REFINER_EFFORTS,
     DEFAULT_REFINER_MODELS,
@@ -1697,7 +1699,7 @@ class TestAgyRefinerProtocolAndSafety(unittest.TestCase):
                 config_path=cfg_path, env=env_ok, home_dir=root, load_default_env_files=False
             )
             creds = resolve_credentials(cfg, merged_env)
-            st_ok, _ms_ok, msg_ok = cli._probe_stage_ping(
+            st_ok, _ms_ok, msg_ok = cli_ping._probe_stage_ping(
                 stage="refiner",
                 provider="agy",
                 cfg=cfg,
@@ -1717,7 +1719,7 @@ class TestAgyRefinerProtocolAndSafety(unittest.TestCase):
             # allow_inference=True runs full ACP initialize -> session/new -> session/set_config_option -> session/prompt
             log_live = root / "agy_live.jsonl"
             env_live = dict(env_ok, AGY_TEST_LOG=str(log_live))
-            st_live, _ms_live, msg_live = cli._probe_stage_ping(
+            st_live, _ms_live, msg_live = cli_ping._probe_stage_ping(
                 stage="refiner",
                 provider="agy",
                 cfg=cfg,
@@ -1740,7 +1742,7 @@ class TestAgyRefinerProtocolAndSafety(unittest.TestCase):
                 asr=cfg.asr,
                 refiner=RefinerConfig(provider="agy", model="gemini-nonexistent-999"),
             )
-            st_bad_m, _ms_bad_m, msg_bad_m = cli._probe_stage_ping(
+            st_bad_m, _ms_bad_m, msg_bad_m = cli_ping._probe_stage_ping(
                 stage="refiner",
                 provider="agy",
                 cfg=cfg_bad_agy,
@@ -1758,10 +1760,10 @@ class TestAgyRefinerProtocolAndSafety(unittest.TestCase):
             buf_doc_live = io.StringIO()
             with (
                 patch.object(sys, "stdout", buf_doc_live),
-                patch.object(cli, "_doctor_check_platform", lambda _st: None),
-                patch.object(cli, "_doctor_check_env_and_ffmpeg", lambda st: setattr(st, "ffmpeg_ok", True)),
+                patch.object(cli_doctor, "_doctor_check_platform", lambda _st: None),
+                patch.object(cli_doctor, "_doctor_check_env_and_ffmpeg", lambda st: setattr(st, "ffmpeg_ok", True)),
             ):
-                rc_doc_live = cli._cmd_doctor(
+                rc_doc_live = cli_doctor._cmd_doctor(
                     cfg,
                     env_live,
                     as_json=True,
@@ -1779,10 +1781,10 @@ class TestAgyRefinerProtocolAndSafety(unittest.TestCase):
             buf_doc_ni = io.StringIO()
             with (
                 patch.object(sys, "stdout", buf_doc_ni),
-                patch.object(cli, "_doctor_check_platform", lambda _st: None),
-                patch.object(cli, "_doctor_check_env_and_ffmpeg", lambda st: setattr(st, "ffmpeg_ok", True)),
+                patch.object(cli_doctor, "_doctor_check_platform", lambda _st: None),
+                patch.object(cli_doctor, "_doctor_check_env_and_ffmpeg", lambda st: setattr(st, "ffmpeg_ok", True)),
             ):
-                rc_doc_ni = cli._cmd_doctor(
+                rc_doc_ni = cli_doctor._cmd_doctor(
                     cfg,
                     env_ni,
                     as_json=True,
@@ -1798,7 +1800,7 @@ class TestAgyRefinerProtocolAndSafety(unittest.TestCase):
 
             # Ping failure path
             env_fail = dict(env_ok, AGY_TEST_SCENARIO="ping_fail")
-            st_fail, _ms_fail, msg_fail = cli._probe_stage_ping(
+            st_fail, _ms_fail, msg_fail = cli_ping._probe_stage_ping(
                 stage="refiner",
                 provider="agy",
                 cfg=cfg,
@@ -1815,9 +1817,9 @@ class TestAgyRefinerProtocolAndSafety(unittest.TestCase):
             buf_doc = io.StringIO()
             with (
                 patch.object(sys, "stdout", buf_doc),
-                patch.object(cli, "_doctor_check_platform", lambda _st: None),
+                patch.object(cli_doctor, "_doctor_check_platform", lambda _st: None),
             ):
-                cli._cmd_doctor(cfg, merged_env, as_json=False, ping=False, remote_ping=False)
+                cli_doctor._cmd_doctor(cfg, merged_env, as_json=False, ping=False, remote_ping=False)
             doc_out = buf_doc.getvalue()
             self.assertIn("[refiner]   OK agy (model=gemini-4-hydrogen, api=agy-acp, effort=low", doc_out)
             self.assertIn(str(fake_agy), doc_out)
@@ -1826,9 +1828,9 @@ class TestAgyRefinerProtocolAndSafety(unittest.TestCase):
             env_miss = {"HOME": str(root / "nohome"), "PATH": "", "AGENT_VOICE_INPUT_RUNTIME_DIR": str(rt_dir)}
             with (
                 patch.object(sys, "stdout", buf_miss),
-                patch.object(cli, "_doctor_check_platform", lambda _st: None),
+                patch.object(cli_doctor, "_doctor_check_platform", lambda _st: None),
             ):
-                rc_miss = cli._cmd_doctor(cfg, env_miss, as_json=False, ping=False, remote_ping=False)
+                rc_miss = cli_doctor._cmd_doctor(cfg, env_miss, as_json=False, ping=False, remote_ping=False)
             self.assertEqual(rc_miss, 1)
             self.assertIn("[refiner]   FAIL agy", buf_miss.getvalue())
             self.assertIn("agy CLI not found", buf_miss.getvalue())

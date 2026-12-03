@@ -10,6 +10,7 @@ from unittest import mock
 import uuid
 
 from agent_voice_input import cli as cli_mod
+from agent_voice_input import cli_ping as cli_ping_mod
 from agent_voice_input.config import (
     CODEX_SUBSCRIPTION_BASE_URL,
     Config,
@@ -672,7 +673,7 @@ class TestBundle4CodexSubscriptionUrlSecurity(unittest.TestCase):
             # _probe_stage_ping (both custom transport & default TLS probe) rejects custom base_url with 0 I/O
             ping_env = {"HOME": str(home)}
             ping_creds = resolve_credentials(cfg_bad, ping_env)
-            st_tx, _, msg_tx = cli_mod._probe_stage_ping(
+            st_tx, _, msg_tx = cli_ping_mod._probe_stage_ping(
                 stage="refiner",
                 provider="codex",
                 cfg=cfg_bad,
@@ -691,7 +692,7 @@ class TestBundle4CodexSubscriptionUrlSecurity(unittest.TestCase):
                 "acquire",
                 side_effect=AssertionError("TLS socket connect must not happen on non-official subscription base_url"),
             ):
-                st_tls, _, msg_tls = cli_mod._probe_stage_ping(
+                st_tls, _, msg_tls = cli_ping_mod._probe_stage_ping(
                     stage="refiner",
                     provider="codex",
                     cfg=cfg_bad,

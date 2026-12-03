@@ -1204,7 +1204,7 @@ class MetricsAndReplayTests(unittest.TestCase):
 
     def test_e2e_system_c1_dynamic_timeouts_and_c8b_single_hop_passthrough(self) -> None:
         import subprocess
-        from agent_voice_input.cli import DOCTOR_PING_TIMEOUT_SEC
+        from agent_voice_input.cli_ping import DOCTOR_PING_TIMEOUT_SEC
         from agent_voice_input.config import Config, RefinerConfig, RemoteConfig, RemoteHostConfig
         from agent_voice_input.remote_ssh import SSH_DOCTOR_PING_TIMEOUT_SEC
 

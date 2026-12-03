@@ -18,6 +18,9 @@ if str(_SRC_DIR) not in sys.path:
     sys.path.insert(0, str(_SRC_DIR))
 
 from agent_voice_input import cli as cli_mod  # noqa: E402
+from agent_voice_input import cli_common as cli_common_mod  # noqa: E402
+from agent_voice_input import cli_doctor as cli_doctor_mod  # noqa: E402
+from agent_voice_input import cli_ping as cli_ping_mod  # noqa: E402
 from agent_voice_input.asr_base import AsrError, BaseAsrProvider  # noqa: E402
 from agent_voice_input.llm_common import AsrResult  # noqa: E402
 from agent_voice_input.audio_proc import AudioError  # noqa: E402
@@ -278,7 +281,7 @@ class Roi1ConfigSigAndReadinessTests(unittest.TestCase):
                 mock.patch("agent_voice_input.control_ipc.probe_daemon_status", return_value=stale_status),
                 mock.patch("sys.stdout", out_doc),
             ):
-                rc_doc = cli_mod._cmd_doctor(cfg, env)
+                rc_doc = cli_doctor_mod._cmd_doctor(cfg, env)
             self.assertEqual(rc_doc, 0)
             txt_doc = out_doc.getvalue()
             self.assertNotIn("Next: Ready", txt_doc)
@@ -296,7 +299,7 @@ class Roi1ConfigSigAndReadinessTests(unittest.TestCase):
                 mock.patch("agent_voice_input.control_ipc.probe_daemon_status", return_value=stale_status),
                 mock.patch("sys.stdout", out_json),
             ):
-                self.assertEqual(cli_mod._cmd_doctor(cfg, env, as_json=True), 0)
+                self.assertEqual(cli_doctor_mod._cmd_doctor(cfg, env, as_json=True), 0)
             rep = json.loads(out_json.getvalue())
             self.assertTrue(rep["daemon"]["config_drift"])
             self.assertFalse(rep["daemon"]["code_drift"])
@@ -334,7 +337,7 @@ class Roi1ConfigSigAndReadinessTests(unittest.TestCase):
                 mock.patch("agent_voice_input.control_ipc.probe_daemon_status", return_value=unready_daemon),
                 mock.patch("sys.stdout", out_doc2),
             ):
-                self.assertEqual(cli_mod._cmd_doctor(cfg, env), 0)
+                self.assertEqual(cli_doctor_mod._cmd_doctor(cfg, env), 0)
             self.assertNotIn("Next: Ready", out_doc2.getvalue())
             self.assertIn("running daemon has no Stage 1 ASR key loaded", out_doc2.getvalue())
 
@@ -607,7 +610,7 @@ class Roi1ConfigSigAndReadinessTests(unittest.TestCase):
                 mock.patch("sys.stdout", out_doc_drift),
             ):
                 self.assertEqual(
-                    cli_mod._cmd_doctor(cfg, env, config_arg=str(custom_cfg)),
+                    cli_doctor_mod._cmd_doctor(cfg, env, config_arg=str(custom_cfg)),
                     0,
                 )
             self.assertIn(f"agent-voice-input restart {quoted_cfg}", out_doc_drift.getvalue())
@@ -627,7 +630,7 @@ class Roi1ConfigSigAndReadinessTests(unittest.TestCase):
                 mock.patch("sys.stdout", out_doc_to),
             ):
                 self.assertEqual(
-                    cli_mod._cmd_doctor(cfg, env, ping=True, transport=_tx_to, config_arg=str(custom_cfg)),
+                    cli_doctor_mod._cmd_doctor(cfg, env, ping=True, transport=_tx_to, config_arg=str(custom_cfg)),
                     1,
                 )
             self.assertIn(
@@ -650,7 +653,7 @@ class Roi1ConfigSigAndReadinessTests(unittest.TestCase):
                 mock.patch("sys.stdout", out_doc_auth),
             ):
                 self.assertEqual(
-                    cli_mod._cmd_doctor(cfg, env, ping=True, transport=_tx_auth, config_arg=str(custom_cfg)),
+                    cli_doctor_mod._cmd_doctor(cfg, env, ping=True, transport=_tx_auth, config_arg=str(custom_cfg)),
                     1,
                 )
             self.assertIn(f"agent-voice-input start {quoted_cfg}", out_doc_auth.getvalue())
@@ -1031,14 +1034,14 @@ class Roi4MacosNonGuiGuardTests(unittest.TestCase):
             with (
                 mock.patch.dict(os.environ, env, clear=True),
                 mock.patch("sys.platform", "darwin"),
-                mock.patch.object(cli_mod, "_is_macbook_laptop", return_value=False),
+                mock.patch.object(cli_common_mod, "_is_macbook_laptop", return_value=False),
                 mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/opt/homebrew/bin/ffmpeg"),
                 mock.patch("agent_voice_input.platform_macos.compile_mac_shim", return_value=(fake_shim, "")) as m_comp,
                 mock.patch("agent_voice_input.platform_macos.run_mac_shim_self_check", return_value=(True, gui_sc, "")) as m_sc,
                 mock.patch.object(cli_mod, "_cmd_stop", return_value=0) as m_stop,
                 mock.patch("agent_voice_input.control_ipc.send_control_command", side_effect=_ctrl),
                 mock.patch.object(cli_mod.subprocess, "Popen", return_value=_LiveProc()),
-                mock.patch.object(cli_mod, "_run_startup_preflight_ping", return_value=[]),
+                mock.patch.object(cli_ping_mod, "_run_startup_preflight_ping", return_value=[]),
                 mock.patch("sys.stdout", out_ok),
                 mock.patch("sys.stderr", err_ok),
             ):
@@ -1054,13 +1057,13 @@ class Roi4MacosNonGuiGuardTests(unittest.TestCase):
             with (
                 mock.patch.dict(os.environ, env_allow, clear=True),
                 mock.patch("sys.platform", "darwin"),
-                mock.patch.object(cli_mod, "_is_macbook_laptop", return_value=False),
+                mock.patch.object(cli_common_mod, "_is_macbook_laptop", return_value=False),
                 mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/opt/homebrew/bin/ffmpeg"),
                 mock.patch("agent_voice_input.platform_macos.compile_mac_shim", return_value=(fake_shim, "")),
                 mock.patch("agent_voice_input.platform_macos.run_mac_shim_self_check", return_value=(True, non_gui_sc, "")),
                 mock.patch("agent_voice_input.control_ipc.send_control_command", side_effect=_ctrl),
                 mock.patch.object(cli_mod.subprocess, "Popen", return_value=_LiveProc()),
-                mock.patch.object(cli_mod, "_run_startup_preflight_ping", return_value=[]),
+                mock.patch.object(cli_ping_mod, "_run_startup_preflight_ping", return_value=[]),
                 mock.patch("sys.stdout", io.StringIO()),
                 mock.patch("sys.stderr", io.StringIO()),
             ):
@@ -1072,13 +1075,13 @@ class Roi4MacosNonGuiGuardTests(unittest.TestCase):
                 with (
                     mock.patch.dict(os.environ, env, clear=True),
                     mock.patch("sys.platform", "darwin"),
-                    mock.patch.object(cli_mod, "_is_macbook_laptop", return_value=False),
+                    mock.patch.object(cli_common_mod, "_is_macbook_laptop", return_value=False),
                     mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/opt/homebrew/bin/ffmpeg"),
                     mock.patch("agent_voice_input.platform_macos.compile_mac_shim", return_value=(fake_shim, "")),
                     mock.patch("agent_voice_input.platform_macos.run_mac_shim_self_check", return_value=probe_ret),
                     mock.patch("agent_voice_input.control_ipc.send_control_command", side_effect=_ctrl),
                     mock.patch.object(cli_mod.subprocess, "Popen", return_value=_LiveProc()),
-                    mock.patch.object(cli_mod, "_run_startup_preflight_ping", return_value=[]),
+                    mock.patch.object(cli_ping_mod, "_run_startup_preflight_ping", return_value=[]),
                     mock.patch("sys.stdout", io.StringIO()),
                     mock.patch("sys.stderr", io.StringIO()),
                 ):
@@ -1200,7 +1203,7 @@ class Roi6RefinerOnlyBypassAndRoi7IdeTerminalTests(unittest.TestCase):
                 mock.patch("agent_voice_input.control_ipc.probe_daemon_status", return_value={"ok": False, "state": "stopped"}),
                 mock.patch("sys.stdout", out_auth),
             ):
-                rc_auth = cli_mod._cmd_doctor(cfg, env, ping=True, transport=_tx_auth)
+                rc_auth = cli_doctor_mod._cmd_doctor(cfg, env, ping=True, transport=_tx_auth)
             self.assertEqual(rc_auth, 1)
             self.assertIn("run 'agent-voice-input start' now", out_auth.getvalue())
             self.assertIn("raw transcript", out_auth.getvalue())
@@ -1220,7 +1223,7 @@ class Roi6RefinerOnlyBypassAndRoi7IdeTerminalTests(unittest.TestCase):
                 mock.patch("agent_voice_input.control_ipc.probe_daemon_status", return_value={"ok": False, "state": "stopped"}),
                 mock.patch("sys.stdout", out_to),
             ):
-                rc_to = cli_mod._cmd_doctor(cfg, env, ping=True, transport=_tx_to)
+                rc_to = cli_doctor_mod._cmd_doctor(cfg, env, ping=True, transport=_tx_to)
             self.assertEqual(rc_to, 1)
             self.assertIn("once --duration 4 --dry-run --refiner off", out_to.getvalue())
 
@@ -1235,7 +1238,7 @@ class Roi6RefinerOnlyBypassAndRoi7IdeTerminalTests(unittest.TestCase):
                 mock.patch("agent_voice_input.control_ipc.probe_daemon_status", return_value={"ok": False, "state": "stopped"}),
                 mock.patch("sys.stdout", out_linux),
             ):
-                rc_linux = cli_mod._cmd_doctor(cfg, env, ping=True, transport=_tx_auth)
+                rc_linux = cli_doctor_mod._cmd_doctor(cfg, env, ping=True, transport=_tx_auth)
             self.assertEqual(rc_linux, 1)
             next_linux = [ln for ln in out_linux.getvalue().splitlines() if ln.startswith("Next:")][-1]
             self.assertIn("once --file <wav> --dry-run --refiner off", next_linux)
@@ -1255,7 +1258,7 @@ class Roi6RefinerOnlyBypassAndRoi7IdeTerminalTests(unittest.TestCase):
                 ),
                 mock.patch("sys.stdout", out_unresp),
             ):
-                rc_unresp = cli_mod._cmd_doctor(cfg, env, ping=True, transport=_tx_auth)
+                rc_unresp = cli_doctor_mod._cmd_doctor(cfg, env, ping=True, transport=_tx_auth)
             self.assertEqual(rc_unresp, 1)
             self.assertIn("daemon is unresponsive", out_unresp.getvalue())
             self.assertIn("agent-voice-input restart", out_unresp.getvalue())
@@ -1271,7 +1274,7 @@ class Roi6RefinerOnlyBypassAndRoi7IdeTerminalTests(unittest.TestCase):
                 mock.patch("agent_voice_input.control_ipc.probe_daemon_status", return_value={"ok": False, "state": "stopped"}),
                 mock.patch("sys.stdout", out_host),
             ):
-                rc_host = cli_mod._cmd_doctor(cfg, env, ping=True, transport=_tx_auth)
+                rc_host = cli_doctor_mod._cmd_doctor(cfg, env, ping=True, transport=_tx_auth)
             self.assertEqual(rc_host, 1)
             self.assertIn("Next: fix the FAIL item(s) above (see Fix:)", out_host.getvalue())
             self.assertNotIn("raw transcript", out_host.getvalue())
@@ -1294,7 +1297,7 @@ class Roi6RefinerOnlyBypassAndRoi7IdeTerminalTests(unittest.TestCase):
                 mock.patch("agent_voice_input.control_ipc.probe_daemon_status", return_value=stale_daemon),
                 mock.patch("sys.stdout", out_drift),
             ):
-                rc_drift = cli_mod._cmd_doctor(cfg, env, ping=True, transport=_tx_auth)
+                rc_drift = cli_doctor_mod._cmd_doctor(cfg, env, ping=True, transport=_tx_auth)
             self.assertEqual(rc_drift, 1)
             self.assertIn("Next: run 'agent-voice-input restart' to apply config changes", out_drift.getvalue())
 

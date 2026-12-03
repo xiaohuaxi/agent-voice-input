@@ -22,6 +22,8 @@ if str(_REPO_ROOT / "src") not in sys.path:
 from agent_voice_input import __version__  # noqa: E402
 from agent_voice_input import _entry as entry_mod  # noqa: E402
 from agent_voice_input import cli as cli_mod  # noqa: E402
+from agent_voice_input import cli_doctor as cli_doctor_mod  # noqa: E402
+from agent_voice_input import cli_ping as cli_ping_mod  # noqa: E402
 from agent_voice_input.config import (  # noqa: E402
     AudioConfig,
     AsrConfig,
@@ -419,7 +421,7 @@ class TestOobeFixesV0181(unittest.TestCase):
                 mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
                 mock.patch("sys.stdout", buf),
             ):
-                rc = cli_mod._cmd_doctor(cfg, merged_env)
+                rc = cli_doctor_mod._cmd_doctor(cfg, merged_env)
             out = buf.getvalue()
             self.assertEqual(rc, 1)
             self.assertIn("[asr]       selected=dashscope", out)
@@ -454,7 +456,7 @@ class TestOobeFixesV0181(unittest.TestCase):
                 mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
                 mock.patch("sys.stdout", buf_json),
             ):
-                rc_json = cli_mod._cmd_doctor(
+                rc_json = cli_doctor_mod._cmd_doctor(
                     cfg, merged_env, ping=True, as_json=True, transport=_forbidden_ping_tx  # type: ignore[arg-type]
                 )
             self.assertEqual(rc_json, 1)
@@ -492,7 +494,7 @@ class TestOobeFixesV0181(unittest.TestCase):
                 mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
                 mock.patch("sys.stdout", buf2),
             ):
-                rc2 = cli_mod._cmd_doctor(cfg2, merged_env2)
+                rc2 = cli_doctor_mod._cmd_doctor(cfg2, merged_env2)
             self.assertEqual(rc2, 0, buf2.getvalue())
 
             # 3. Placeholder-like value ONLY in global process env (absent from .env) is NEVER flagged
@@ -513,7 +515,7 @@ class TestOobeFixesV0181(unittest.TestCase):
                 mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
                 mock.patch("sys.stdout", buf3),
             ):
-                rc3 = cli_mod._cmd_doctor(cfg3, merged_env3)
+                rc3 = cli_doctor_mod._cmd_doctor(cfg3, merged_env3)
             self.assertEqual(rc3, 0, buf3.getvalue())
             self.assertNotIn("still uses a template placeholder", buf3.getvalue())
 
@@ -555,7 +557,7 @@ class TestOobeFixesV0181(unittest.TestCase):
                 mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
                 mock.patch("sys.stdout", buf_txt),
             ):
-                rc_txt = cli_mod._cmd_doctor(
+                rc_txt = cli_doctor_mod._cmd_doctor(
                     cfg, merged_env, ping=True, transport=_forbidden_ping_tx  # type: ignore[arg-type]
                 )
             out_txt = buf_txt.getvalue()
@@ -576,7 +578,7 @@ class TestOobeFixesV0181(unittest.TestCase):
                 mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
                 mock.patch("sys.stdout", buf_json),
             ):
-                rc_json = cli_mod._cmd_doctor(
+                rc_json = cli_doctor_mod._cmd_doctor(
                     cfg, merged_env, ping=True, as_json=True, transport=_forbidden_ping_tx  # type: ignore[arg-type]
                 )
             self.assertEqual(rc_json, 1)
@@ -604,7 +606,7 @@ class TestOobeFixesV0181(unittest.TestCase):
                 mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
                 mock.patch("sys.stdout", buf_both),
             ):
-                rc_both = cli_mod._cmd_doctor(
+                rc_both = cli_doctor_mod._cmd_doctor(
                     cfg_both, merged_env_both, ping=True, transport=_forbidden_ping_tx  # type: ignore[arg-type]
                 )
             out_both = buf_both.getvalue()
@@ -644,7 +646,7 @@ class TestOobeFixesV0181(unittest.TestCase):
                 mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
                 mock.patch("sys.stdout", buf_single),
             ):
-                rc_single = cli_mod._cmd_doctor(cfg_single, merged_env_single)
+                rc_single = cli_doctor_mod._cmd_doctor(cfg_single, merged_env_single)
             out_single = buf_single.getvalue()
             self.assertEqual(rc_single, 0, out_single)
             self.assertIn("[asr]       selected=doubao", out_single)
@@ -704,7 +706,7 @@ class TestOobeFixesV0181(unittest.TestCase):
                 mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
                 mock.patch("sys.stdout", buf_c1),
             ):
-                rc_c1 = cli_mod._cmd_doctor(
+                rc_c1 = cli_doctor_mod._cmd_doctor(
                     cfg_c1, env_c1, ping=True, transport=_ok_ping_tx  # type: ignore[arg-type]
                 )
             out_c1 = buf_c1.getvalue()
@@ -746,7 +748,7 @@ class TestOobeFixesV0181(unittest.TestCase):
                 mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
                 mock.patch("sys.stdout", buf_c2),
             ):
-                rc_c2 = cli_mod._cmd_doctor(
+                rc_c2 = cli_doctor_mod._cmd_doctor(
                     cfg_c2, env_c2, ping=True, transport=_ok_ping_tx_c2  # type: ignore[arg-type]
                 )
             out_c2 = buf_c2.getvalue()
@@ -802,14 +804,14 @@ class TestOobeFixesV0181(unittest.TestCase):
                 mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
                 mock.patch("sys.stdout", buf),
             ):
-                rc = cli_mod._cmd_doctor(cfg, merged_env)
+                rc = cli_doctor_mod._cmd_doctor(cfg, merged_env)
             with (
                 mock.patch("sys.platform", "linux"),
                 mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=False),
                 mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
                 mock.patch("sys.stdout", buf_json),
             ):
-                rc_j = cli_mod._cmd_doctor(cfg, merged_env, as_json=True)
+                rc_j = cli_doctor_mod._cmd_doctor(cfg, merged_env, as_json=True)
             self.assertEqual((rc, rc_j), (1, 1))
             out = buf.getvalue()
             pl = [ln for ln in out.splitlines() if ln.startswith("[pipeline]")][0]
@@ -851,7 +853,7 @@ class TestOobeFixesV0181(unittest.TestCase):
                 mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
                 mock.patch("sys.stdout", buf_sh),
             ):
-                rc_sh = cli_mod._cmd_doctor(cfg_sh, env_sh, as_json=True)
+                rc_sh = cli_doctor_mod._cmd_doctor(cfg_sh, env_sh, as_json=True)
             self.assertEqual(rc_sh, 1)
             doc_sh = json.loads(buf_sh.getvalue())
             self.assertIn("placeholder key in .env: GEMINI_API_KEY", doc_sh["pipeline"]["summary"])
@@ -893,14 +895,14 @@ class TestOobeFixesV0181(unittest.TestCase):
                 mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
                 mock.patch("sys.stdout", buf_asr_txt),
             ):
-                rc_asr_txt = cli_mod._cmd_doctor(cfg_asr, env_asr)
+                rc_asr_txt = cli_doctor_mod._cmd_doctor(cfg_asr, env_asr)
             with (
                 mock.patch("sys.platform", "linux"),
                 mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=False),
                 mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
                 mock.patch("sys.stdout", buf_asr_json),
             ):
-                rc_asr_json = cli_mod._cmd_doctor(cfg_asr, env_asr, as_json=True)
+                rc_asr_json = cli_doctor_mod._cmd_doctor(cfg_asr, env_asr, as_json=True)
             self.assertEqual((rc_asr_txt, rc_asr_json), (1, 1))
             pl_asr = [ln for ln in buf_asr_txt.getvalue().splitlines() if ln.startswith("[pipeline]")][0]
             self.assertNotIn("asr=[", pl_asr)
@@ -934,14 +936,14 @@ class TestOobeFixesV0181(unittest.TestCase):
                 mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
                 mock.patch("sys.stdout", buf_ref_txt),
             ):
-                rc_ref_txt = cli_mod._cmd_doctor(cfg_ref, env_ref)
+                rc_ref_txt = cli_doctor_mod._cmd_doctor(cfg_ref, env_ref)
             with (
                 mock.patch("sys.platform", "linux"),
                 mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=False),
                 mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
                 mock.patch("sys.stdout", buf_ref_json),
             ):
-                rc_ref_json = cli_mod._cmd_doctor(cfg_ref, env_ref, as_json=True)
+                rc_ref_json = cli_doctor_mod._cmd_doctor(cfg_ref, env_ref, as_json=True)
             self.assertEqual((rc_ref_txt, rc_ref_json), (1, 1))
             pl_ref = [ln for ln in buf_ref_txt.getvalue().splitlines() if ln.startswith("[pipeline]")][0]
             self.assertNotIn("refiner=[", pl_ref)
@@ -997,14 +999,14 @@ class TestOobeFixesV0181(unittest.TestCase):
                 mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
                 mock.patch("sys.stdout", buf_txt),
             ):
-                rc_txt = cli_mod._cmd_doctor(cfg, merged_env)
+                rc_txt = cli_doctor_mod._cmd_doctor(cfg, merged_env)
             with (
                 mock.patch("sys.platform", "linux"),
                 mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=False),
                 mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
                 mock.patch("sys.stdout", buf_json),
             ):
-                rc_json = cli_mod._cmd_doctor(cfg, merged_env, as_json=True)
+                rc_json = cli_doctor_mod._cmd_doctor(cfg, merged_env, as_json=True)
             self.assertEqual((rc_txt, rc_json), (1, 1))
             out_txt = buf_txt.getvalue()
             self.assertIn("[refiner]   FAIL auto -> codex", out_txt)
@@ -1265,7 +1267,7 @@ class TestOobeFixesV0181(unittest.TestCase):
                 mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value=""),
                 mock.patch("agent_voice_input.control_ipc.send_control_command", side_effect=_ctrl),
                 mock.patch.object(cli_mod.subprocess, "Popen", return_value=_LiveProc()),
-                mock.patch.object(cli_mod, "_run_startup_preflight_ping", return_value=[]),
+                mock.patch.object(cli_ping_mod, "_run_startup_preflight_ping", return_value=[]),
                 mock.patch("sys.stdout", out),
                 mock.patch("sys.stderr", err),
             ):
@@ -1323,7 +1325,7 @@ class TestOobeFixesV0181(unittest.TestCase):
                 mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
                 mock.patch("sys.stdout", buf),
             ):
-                rc = cli_mod._cmd_doctor(Config(), env)
+                rc = cli_doctor_mod._cmd_doctor(Config(), env)
             self.assertEqual(rc, 0, buf.getvalue())
             # Local GUI session with stale SSH_* env reports SSH environment variable detected (non-failing NOTE)
             self.assertIn("[macos-tcc] NOTE SSH environment variable detected", buf.getvalue())
@@ -1337,7 +1339,7 @@ class TestOobeFixesV0181(unittest.TestCase):
                 mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
                 mock.patch("sys.stdout", buf_rem),
             ):
-                rc_rem = cli_mod._cmd_doctor(Config(), env)
+                rc_rem = cli_doctor_mod._cmd_doctor(Config(), env)
             self.assertEqual(rc_rem, 0, buf_rem.getvalue())
             self.assertIn("[macos-tcc] NOTE remote/SSH shell detected", buf_rem.getvalue())
 
@@ -1402,7 +1404,7 @@ class TestOobeFixesV0181(unittest.TestCase):
                 mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
                 mock.patch("sys.stdout", buf_nodef),
             ):
-                self.assertEqual(cli_mod._cmd_doctor(Config(), env_wsl), 1)
+                self.assertEqual(cli_doctor_mod._cmd_doctor(Config(), env_wsl), 1)
             out_nodef = buf_nodef.getvalue()
             self.assertIn("ms-settings:sound", out_nodef)
             self.assertIn(str(fake_cmd), out_nodef)
@@ -1425,7 +1427,7 @@ class TestOobeFixesV0181(unittest.TestCase):
                 mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
                 mock.patch("sys.stdout", buf_interop),
             ):
-                self.assertEqual(cli_mod._cmd_doctor(Config(), env_wsl), 1)
+                self.assertEqual(cli_doctor_mod._cmd_doctor(Config(), env_wsl), 1)
             self.assertIn("open a new Windows Terminal WSL tab", buf_interop.getvalue())
 
             # 4. Explicit wsl_source="pulse" with unavailable Pulse source -> FAIL + PulseAudio fix (not WARN + WASAPI privacy fix)
@@ -1451,7 +1453,7 @@ class TestOobeFixesV0181(unittest.TestCase):
                 mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
                 mock.patch("sys.stdout", buf_pulse),
             ):
-                self.assertEqual(cli_mod._cmd_doctor(cfg_pulse, env_wsl_pulse), 1)
+                self.assertEqual(cli_doctor_mod._cmd_doctor(cfg_pulse, env_wsl_pulse), 1)
             out_pulse = buf_pulse.getvalue()
             self.assertIn("PulseAudio (missing_pulse_mic)=FAIL", out_pulse)
             self.assertIn("pactl list short sources", out_pulse)

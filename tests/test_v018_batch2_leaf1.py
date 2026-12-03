@@ -14,6 +14,7 @@ from unittest import mock
 from agent_voice_input import asr_base
 from agent_voice_input import asr_providers
 from agent_voice_input import cli
+from agent_voice_input import cli_doctor
 from agent_voice_input import control_ipc
 from agent_voice_input.asr_base import AsrError, BaseAsrProvider
 from agent_voice_input.asr_doubao import DoubaoAsrProvider
@@ -312,7 +313,7 @@ class TestD4ExtraInstructions(unittest.TestCase):
             cfg_two = Config(refiner=RefinerConfig(provider="gemini", extra_instructions=(secret_rule, "Second rule")))
             cfg_two.asr.provider = "dashscope"
             creds_two = resolve_credentials(cfg_two, env)
-            st_two = cli._DoctorState(
+            st_two = cli_doctor._DoctorState(
                 cfg=cfg_two,
                 creds=creds_two,
                 env=env,
@@ -323,7 +324,7 @@ class TestD4ExtraInstructions(unittest.TestCase):
                 asr_is_single_hop=False,
                 pipeline=explain_pipeline_selection(cfg_two, creds_two, env),
             )
-            cli._doctor_check_refiner(st_two)
+            cli_doctor._doctor_check_refiner(st_two)
             out = "\n".join(st_two.lines_out)
             self.assertIn("extra_instructions=2", out)
             self.assertNotIn(secret_rule, out)
@@ -333,7 +334,7 @@ class TestD4ExtraInstructions(unittest.TestCase):
             cfg_one = Config(refiner=RefinerConfig(provider="gemini", extra_instructions=(secret_rule, "Second rule")))
             cfg_one.asr.provider = "gemini"
             creds_one = resolve_credentials(cfg_one, env)
-            st_one = cli._DoctorState(
+            st_one = cli_doctor._DoctorState(
                 cfg=cfg_one,
                 creds=creds_one,
                 env=env,
@@ -344,7 +345,7 @@ class TestD4ExtraInstructions(unittest.TestCase):
                 asr_is_single_hop=True,
                 pipeline=explain_pipeline_selection(cfg_one, creds_one, env),
             )
-            cli._doctor_check_refiner(st_one)
+            cli_doctor._doctor_check_refiner(st_one)
             out2 = "\n".join(st_one.lines_out)
             self.assertIn("extra_instructions=2", out2)
             self.assertNotIn(secret_rule, out2)

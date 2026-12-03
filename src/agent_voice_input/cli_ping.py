@@ -1,0 +1,702 @@
+"""CLI online endpoint probing and startup preflight ping helpers."""
+from __future__ import annotations
+
+import dataclasses, json, threading, time, urllib.parse
+from collections.abc import Mapping
+from typing import TYPE_CHECKING, Any
+
+from .cli_common import _display_config_file_path, _display_env_file_path
+
+if TYPE_CHECKING:
+    from .config import Config, ProviderCredentials
+    from .http_transport import HttpTransport
+
+
+DOCTOR_PING_TIMEOUT_SEC: float = 30.0
+
+
+STARTUP_PREFLIGHT_TIMEOUT_SEC: float = 8.0
+
+
+def _build_ping_http_spec(
+    provider: str,
+    base_url: str,
+    key: str,
+) -> tuple[str, dict[str, str]]:
+    from .config import (
+        DASHSCOPE_COMPAT_BASE_URL,
+        GEMINI_DEFAULT_BASE_URL,
+        OPENAI_DEFAULT_BASE_URL,
+        OPENROUTER_DEFAULT_BASE_URL,
+        _host_matches_domain,
+        is_gemini_native_url,
+        resolve_deepseek_endpoint_url,
+    )
+
+    prov = provider.strip().lower()
+    if prov == "deepseek":
+        return (
+            resolve_deepseek_endpoint_url(base_url, "/models"),
+            ({"Authorization": f"Bearer {key}"} if key else {}),
+        )
+    b = base_url.strip().rstrip("/")
+    for sfx in ("/chat/completions", "/audio/transcriptions", "/responses"):
+        if b.endswith(sfx):
+            b = b[: -len(sfx)]
+            break
+    if prov == "gemini" and is_gemini_native_url(b):
+        root = b or GEMINI_DEFAULT_BASE_URL.rstrip("/")
+        return f"{root}/models?pageSize=1000", {"x-goog-api-key": key}
+    if prov == "openrouter":
+        if not b or _host_matches_domain(b, "openrouter.ai"):
+            root = b or OPENROUTER_DEFAULT_BASE_URL
+            return f"{root}/key", {"Authorization": f"Bearer {key}"}
+        return f"{b}/models", {"Authorization": f"Bearer {key}"}
+    if prov == "dashscope":
+        if not b:
+            url = f"{DASHSCOPE_COMPAT_BASE_URL}/models"
+        elif "/compatible-mode" in b:
+            host_root = b.split("/compatible-mode", 1)[0]
+            url = f"{host_root}/compatible-mode/v1/models"
+        elif b.endswith("/api/v1") or "/multimodal-generation" in b:
+            host_root = b.split("/api/v1", 1)[0]
+            url = f"{host_root}/compatible-mode/v1/models"
+        elif b.endswith("/models"):
+            url = b
+        else:
+            url = f"{b}/models"
+        return url, {"Authorization": f"Bearer {key}"}
+    root = b or OPENAI_DEFAULT_BASE_URL
+    url = root if root.endswith("/models") else f"{root}/models"
+    return url, ({"Authorization": f"Bearer {key}"} if key else {})
+
+
+def _provider_auth_fix_hint(
+    provider: str,
+    *,
+    stage: str,
+    cfg: Config,
+    env: Mapping[str, str] | None = None,
+) -> str:
+    from .config import CREDENTIAL_ENV_ORDER
+
+    prov = provider.strip().lower()
+    env_path = _display_env_file_path(env, config_path=cfg.config_path or None)
+    explicit_env = (cfg.asr.api_key_env if stage == "asr" else cfg.refiner.api_key_env).strip()
+    if explicit_env:
+        return f"check {explicit_env} in {env_path}"
+    if prov == "codex":
+        return f"check OPENAI_API_KEY or run 'codex login' (or check {env_path})"
+    cred_key = "doubao_key" if prov == "doubao" else prov
+    envs = CREDENTIAL_ENV_ORDER.get(cred_key)
+    if envs:
+        return f"check {envs[0]} in {env_path}"
+    return f"check OPENAI_API_KEY (or {stage}.api_key_env) in {env_path}"
+
+
+def _parse_ping_model_list(
+    body: bytes, *, is_gemini_native: bool
+) -> tuple[frozenset[str] | None, bool]:
+    """Parse GET /models response into ``(model_ids, is_complete)``; returns ``(None, False)`` if empty/unparseable."""
+    if not body:
+        return None, False
+    try:
+        data = json.loads(body.decode("utf-8", errors="replace"))
+    except ValueError:
+        return None, False
+    if not isinstance(data, Mapping):
+        return None, False
+
+    if is_gemini_native:
+        items = data.get("models")
+        if not isinstance(items, list) or not items:
+            return None, False
+        has_next = bool(str(data.get("nextPageToken") or data.get("next_page_token") or "").strip())
+        ids: set[str] = set()
+        for item in items:
+            if not isinstance(item, Mapping):
+                continue
+            raw_name = str(item.get("name") or "").strip()
+            if raw_name:
+                ids.add(raw_name[7:] if raw_name.startswith("models/") else raw_name)
+        return (frozenset(ids), not has_next) if ids else (None, False)
+
+    items = data.get("data")
+    if not isinstance(items, list) or not items:
+        return None, False
+    has_more = data.get("has_more") is True
+    next_tok = (
+        data.get("next_page")
+        or data.get("nextPageToken")
+        or data.get("next_page_token")
+        or data.get("next_cursor")
+        or data.get("next")
+    )
+    has_next = has_more or (
+        bool(next_tok) if isinstance(next_tok, bool) else bool(str(next_tok or "").strip())
+    )
+    ids = set()
+    for item in items:
+        if not isinstance(item, Mapping):
+            continue
+        mid = str(item.get("id") or "").strip()
+        if mid:
+            ids.add(mid)
+    return (frozenset(ids), not has_next) if ids else (None, False)
+
+
+def _should_verify_ping_model_list(
+    *,
+    stage: str,
+    provider: str,
+    url: str,
+    cfg: Config,
+    target_model: str,
+    base_url: str,
+) -> bool:
+    """Return True only when ``url`` is a /models catalog covering ``stage`` without dedicated-STT false positives."""
+    from .config import is_dashscope_omni_chat_model, resolve_asr_api
+
+    path = urllib.parse.urlsplit(url).path.rstrip("/").lower()
+    if not path.endswith("/models"):
+        return False
+    prov = provider.strip().lower()
+    if stage == "refiner":
+        return True
+    if prov in ("openai", "gemini"):
+        return True
+    # Dedicated STT endpoints (e.g. DeepSeek /tools/asr, DashScope qwen3-asr-flash, Groq/SiliconFlow STT)
+    # are often omitted from chat /models catalogs; only verify Stage 1 when using explicit chat-completions single-hop.
+    try:
+        eff_api = resolve_asr_api(prov, target_model, cfg.asr.api, base_url)
+    except Exception:
+        return False
+    return eff_api == "chat-completions" and (
+        prov != "dashscope" or is_dashscope_omni_chat_model(target_model, base_url)
+    )
+
+
+def _ping_unverified_model_suffix(stage: str) -> str:
+    if stage == "refiner":
+        return "connectivity/auth only; model access not verified — omit --no-infer to run live inference check"
+    return "connectivity/auth only; model access not verified"
+
+
+def _verify_ping_model_membership(
+    *,
+    model_ids: frozenset[str] | None,
+    is_complete: bool,
+    target_model: str,
+    ms: int,
+    shared: bool,
+    is_gemini_native: bool,
+    stage: str = "refiner",
+) -> tuple[str, int, str]:
+    raw_target = target_model.strip()
+    norm_target = raw_target[7:] if (is_gemini_native and raw_target.startswith("models/")) else raw_target
+    sfx = ", shared endpoint" if shared else ""
+    if norm_target and model_ids and is_complete:
+        if norm_target not in model_ids:
+            return (
+                "FAIL",
+                ms,
+                f"FAIL (HTTP 200, {ms}ms: model '{raw_target}' not enabled or not found for this account; "
+                "enable it in console or update config.toml)",
+            )
+        return "OK", ms, f"OK ({ms}ms{sfx})"
+    return "OK", ms, f"OK ({ms}ms{sfx}, {_ping_unverified_model_suffix(stage)})"
+
+
+def _resolve_stage_http_key(
+    stage: str, provider: str, cfg: Config, creds: ProviderCredentials
+) -> str:
+    custom_item = creds.asr_custom if stage == "asr" else creds.refiner_custom
+    explicit_env_name = (cfg.asr.api_key_env if stage == "asr" else cfg.refiner.api_key_env).strip()
+    if explicit_env_name:
+        return custom_item.value if custom_item is not None else ""
+    v_item = creds.for_provider(provider)
+    return v_item.value if v_item is not None else ""
+
+
+def _http_ping_cache_key(
+    stage: str, provider: str, cfg: Config, creds: ProviderCredentials, base_url: str
+) -> tuple[str, str, str] | None:
+    prov = provider.strip().lower()
+    if prov in ("doubao", "codex", "agy"):
+        return None
+    try:
+        key_val = _resolve_stage_http_key(stage, prov, cfg, creds)
+        url, _ = _build_ping_http_spec(prov, base_url, key_val)
+        return ("http", url, key_val)
+    except Exception:
+        return None
+
+
+def _probe_stage_ping(
+    *,
+    stage: str,
+    provider: str,
+    cfg: Config,
+    creds: ProviderCredentials,
+    env: dict[str, str],
+    base_url: str,
+    transport: HttpTransport | None,
+    cache: dict[tuple[str, str, str], Any],
+    timeout_sec: float = DOCTOR_PING_TIMEOUT_SEC,
+    target_model: str = "",
+    cancel_token: Any = None,
+    allow_inference: bool = False,
+) -> tuple[str, int, str]:
+    from .config import (
+        OPENAI_DEFAULT_BASE_URL,
+        is_gemini_native_url,
+        redact_secrets,
+    )
+    from .http_transport import (
+        HttpRequest,
+        _close_quietly,
+        _validate_request_url,
+        make_urllib_http_transport,
+    )
+    from .refiner import probe_api_key_refiner_inference
+    from .refiner_core import (
+        _is_forbidden_chatgpt_backend_api_url,
+        _sanitize_probe_excerpt,
+    )
+    from .refiner_responses import CodexRefiner
+
+    prov = provider.strip().lower()
+    budget = max(0.2, float(timeout_sec))
+    eff_model = (target_model or "").strip() or (
+        cfg.asr.effective_model(prov) if stage == "asr" else cfg.refiner.effective_model(prov)
+    )
+    eff_tx = transport or make_urllib_http_transport(env)
+    if prov == "doubao":
+        from .asr_doubao import DoubaoAsrProvider
+
+        db_prov = DoubaoAsrProvider(cfg, creds, env=env, transport=eff_tx)
+        return db_prov.probe_ping(timeout_sec=budget)
+    if prov == "codex":
+        t0 = time.monotonic()
+        codex_budget = max(0.05, float(timeout_sec))
+        deadline = t0 + codex_budget
+        ping_cfg = dataclasses.replace(
+            cfg,
+            refiner=dataclasses.replace(cfg.refiner, timeout_sec=min(float(cfg.refiner.timeout_sec), codex_budget)),
+        )
+        ref = CodexRefiner(ping_cfg, creds, env=env, transport=transport)
+        try:
+            if allow_inference and stage == "refiner":
+                return ref.probe_live_inference(
+                    target_model=eff_model,
+                    timeout_sec=codex_budget,
+                    auth_hint=_provider_auth_fix_hint("codex", stage="refiner", cfg=cfg, env=env),
+                    cancel_token=cancel_token,
+                )
+            c_item = ref._resolve_codex_credentials(force_refresh=False, cancel_token=cancel_token)
+            extra = tuple(s for s in (*creds.all_secret_values(), c_item.token, c_item.account_id) if s)
+            if cancel_token is not None and cancel_token.is_cancelled():
+                ms = max(0, int(round((time.monotonic() - t0) * 1000)))
+                if cancel_token.reason == "timeout":
+                    return "FAIL", ms, f"FAIL ({ms}ms: Codex ping timed out after {codex_budget:.1f}s)"
+                return "FAIL", ms, f"FAIL ({ms}ms: Codex ping cancelled)"
+            rem_sec = deadline - time.monotonic()
+            if rem_sec <= 0.05:
+                ms = max(0, int(round((time.monotonic() - t0) * 1000)))
+                return "FAIL", ms, f"FAIL ({ms}ms: Codex ping exceeded {codex_budget:.1f}s deadline)"
+            if c_item.mode == "api_key":
+                url, hdrs = _build_ping_http_spec(
+                    "openai", cfg.refiner.base_url or OPENAI_DEFAULT_BASE_URL, c_item.token
+                )
+                if _is_forbidden_chatgpt_backend_api_url(url):
+                    ms = max(0, int(round((time.monotonic() - t0) * 1000)))
+                    return (
+                        "FAIL",
+                        ms,
+                        "FAIL (invalid refiner.base_url for API key auth: "
+                        "chatgpt.com/backend-api/* is reserved for Codex ChatGPT subscription; "
+                        "clear refiner.base_url)",
+                    )
+                resp = eff_tx(
+                    HttpRequest(
+                        url=url,
+                        method="GET",
+                        headers=hdrs,
+                        body=b"",
+                        timeout_sec=rem_sec,
+                        connect_timeout_sec=rem_sec,
+                        cancel_token=cancel_token,
+                    )
+                )
+                ms = max(0, int(round((time.monotonic() - t0) * 1000)))
+                if resp.status == 200:
+                    m_ids, m_complete = _parse_ping_model_list(resp.body, is_gemini_native=False)
+                    return _verify_ping_model_membership(
+                        model_ids=m_ids,
+                        is_complete=m_complete,
+                        target_model=eff_model,
+                        ms=ms,
+                        shared=False,
+                        is_gemini_native=False,
+                        stage="refiner",
+                    )
+                if resp.status in (401, 403):
+                    hint = _provider_auth_fix_hint("codex", stage="refiner", cfg=cfg, env=env)
+                    return "FAIL", ms, f"FAIL (HTTP {resp.status} unauthorized, {ms}ms; {hint})"
+                excerpt = _sanitize_probe_excerpt(resp.text().strip(), env, cfg=cfg, extra_secrets=extra)
+                return "FAIL", ms, f"FAIL (HTTP {resp.status}, {ms}ms: {excerpt or 'unexpected HTTP status'})"
+
+            if c_item.exp is not None and (c_item.exp - ref.time_fn()) <= 0:
+                ms = max(0, int(round((time.monotonic() - t0) * 1000)))
+                return "FAIL", ms, "FAIL (Codex JWT expired; Fix: run 'codex login')"
+            target_url = ref._to_auth_target(c_item).url
+            _, origin = _validate_request_url(target_url)
+            scheme, host, port, _, _ = origin
+            assert port is not None
+            if transport is not None:
+                resp = transport(
+                    HttpRequest(
+                        url=target_url,
+                        method="GET",
+                        headers={"Authorization": f"Bearer {c_item.token}"},
+                        body=b"",
+                        timeout_sec=rem_sec,
+                        connect_timeout_sec=rem_sec,
+                        cancel_token=cancel_token,
+                    )
+                )
+                ms = max(0, int(round((time.monotonic() - t0) * 1000)))
+                if resp.status in (200, 405):
+                    return (
+                        "OK",
+                        ms,
+                        f"OK ({ms}ms, TLS+endpoint reachable; model access not verified — omit --no-infer to run live inference check)",
+                    )
+                excerpt = _sanitize_probe_excerpt(resp.text().strip(), env, cfg=cfg, extra_secrets=extra)
+                return "FAIL", ms, f"FAIL (HTTP {resp.status}, {ms}ms: {excerpt or 'unreachable'})"
+            conn, _ = ref._pool.acquire(
+                scheme, host, port, rem_sec, allow_reuse=False, connect_timeout_sec=rem_sec
+            )
+            try:
+                conn.connect()
+            finally:
+                _close_quietly(conn)
+            ms = max(0, int(round((time.monotonic() - t0) * 1000)))
+            return (
+                "OK",
+                ms,
+                f"OK ({ms}ms, TLS handshake + JWT valid; model access not verified — omit --no-infer to run live inference check)",
+            )
+        except Exception as exc:
+            ms = max(0, int(round((time.monotonic() - t0) * 1000)))
+            if cancel_token is not None and cancel_token.is_cancelled() and cancel_token.reason == "timeout":
+                return "FAIL", ms, f"FAIL ({ms}ms: Codex ping timed out after {codex_budget:.1f}s)"
+            safe = redact_secrets(str(exc), env, cfg=cfg, extra_secrets=ref._extra_redaction_secrets(None))[:160]
+            return "FAIL", ms, f"FAIL ({ms}ms: {safe})"
+        finally:
+            ref.close()
+    if prov == "agy":
+        from .refiner_agy import AgyRefiner
+
+        agy_budget = max(0.05, float(timeout_sec))
+        ping_cfg = dataclasses.replace(
+            cfg,
+            refiner=dataclasses.replace(
+                cfg.refiner,
+                model=eff_model,
+                timeout_sec=min(float(cfg.refiner.timeout_sec), agy_budget),
+            ),
+        )
+        ref_agy = AgyRefiner(ping_cfg, creds, env=env)
+        try:
+            return ref_agy.probe_ping(
+                timeout_sec=agy_budget,
+                cancel_token=cancel_token,
+                allow_inference=bool(allow_inference and stage == "refiner"),
+            )
+        finally:
+            ref_agy.close()
+
+    key_val = _resolve_stage_http_key(stage, prov, cfg, creds)
+    if allow_inference and stage == "refiner":
+        return probe_api_key_refiner_inference(
+            provider=prov,
+            cfg=cfg,
+            creds=creds,
+            env=env,
+            base_url=base_url,
+            api_key=key_val,
+            target_model=eff_model,
+            transport=eff_tx,
+            timeout_sec=budget,
+            auth_hint=_provider_auth_fix_hint(prov, stage=stage, cfg=cfg, env=env),
+            cancel_token=cancel_token,
+        )
+    extra_sec = tuple(s for s in (*creds.all_secret_values(), key_val) if s)
+    t0 = time.monotonic()
+    cache_key: tuple[str, str, str] | None = None
+    try:
+        url, hdrs = _build_ping_http_spec(prov, base_url, key_val)
+        if _is_forbidden_chatgpt_backend_api_url(url):
+            ms = max(0, int(round((time.monotonic() - t0) * 1000)))
+            field_lbl = f"{stage}.base_url" if stage in ("asr", "refiner") else "base_url"
+            return (
+                "FAIL",
+                ms,
+                f"FAIL (invalid {field_lbl}: chatgpt.com/backend-api/* is reserved for Codex ChatGPT subscription; "
+                f"clear {field_lbl})",
+            )
+        is_gemini_native = prov == "gemini" and is_gemini_native_url(base_url)
+        verify_models = _should_verify_ping_model_list(
+            stage=stage,
+            provider=prov,
+            url=url,
+            cfg=cfg,
+            target_model=eff_model,
+            base_url=base_url,
+        )
+        cache_key = ("http", url, key_val)
+        if cache_key in cache:
+            cached = cache[cache_key]
+            if len(cached) >= 5:
+                prev_st, prev_ms, prev_msg, cached_ids, cached_complete = cached[:5]
+            else:
+                prev_st, prev_ms, prev_msg = cached[:3]
+                cached_ids, cached_complete = None, False
+            if prev_st == "OK":
+                if verify_models:
+                    return _verify_ping_model_membership(
+                        model_ids=cached_ids,
+                        is_complete=cached_complete,
+                        target_model=eff_model,
+                        ms=prev_ms,
+                        shared=True,
+                        is_gemini_native=is_gemini_native,
+                        stage=stage,
+                    )
+                return "OK", prev_ms, f"OK ({prev_ms}ms, shared endpoint, {_ping_unverified_model_suffix(stage)})"
+            return prev_st, prev_ms, prev_msg
+        resp = eff_tx(
+            HttpRequest(
+                url=url,
+                method="GET",
+                headers=hdrs,
+                body=b"",
+                timeout_sec=budget,
+                connect_timeout_sec=budget,
+            )
+        )
+        ms = max(0, int(round((time.monotonic() - t0) * 1000)))
+        if resp.status == 200:
+            m_ids, m_complete = _parse_ping_model_list(resp.body, is_gemini_native=is_gemini_native)
+            cache[cache_key] = ("OK", ms, f"OK ({ms}ms)", m_ids, m_complete)
+            if verify_models:
+                return _verify_ping_model_membership(
+                    model_ids=m_ids,
+                    is_complete=m_complete,
+                    target_model=eff_model,
+                    ms=ms,
+                    shared=False,
+                    is_gemini_native=is_gemini_native,
+                    stage=stage,
+                )
+            return "OK", ms, f"OK ({ms}ms, {_ping_unverified_model_suffix(stage)})"
+        if resp.status in (401, 403):
+            auth_hint = _provider_auth_fix_hint(prov, stage=stage, cfg=cfg, env=env)
+            out = ("FAIL", ms, f"FAIL (HTTP {resp.status} unauthorized, {ms}ms; {auth_hint})")
+        else:
+            excerpt = _sanitize_probe_excerpt(resp.text().strip(), env, cfg=cfg, extra_secrets=extra_sec)
+            out = ("FAIL", ms, f"FAIL (HTTP {resp.status}, {ms}ms: {excerpt or 'unexpected status'})")
+    except Exception as exc:
+        ms = max(0, int(round((time.monotonic() - t0) * 1000)))
+        safe = redact_secrets(str(exc), env, cfg=cfg, extra_secrets=extra_sec)[:160]
+        out = ("FAIL", ms, f"FAIL ({ms}ms: {safe})")
+    if cache_key is not None:
+        cache[cache_key] = (*out, None, False)
+    return out
+
+
+def _run_startup_preflight_ping(
+    *,
+    cfg: Config,
+    creds: ProviderCredentials,
+    env: dict[str, str],
+    pipe_info: Mapping[str, Any],
+    transport: HttpTransport | None = None,
+    timeout_sec: float = STARTUP_PREFLIGHT_TIMEOUT_SEC,
+) -> list[tuple[str, str]]:
+    """Run bounded non-blocking cold-start preflight checks and return ``(label, text)`` warning rows."""
+    from .config import redact_secrets
+
+    asr_info = pipe_info.get("asr") if isinstance(pipe_info.get("asr"), Mapping) else {}
+    ref_info = pipe_info.get("refiner") if isinstance(pipe_info.get("refiner"), Mapping) else {}
+    asr_prov = str(asr_info.get("provider") or "").strip().lower()
+    asr_model = str(asr_info.get("model") or "").strip()
+    asr_ready = bool(asr_info.get("ready"))
+    ref_prov = str(ref_info.get("provider") or "").strip().lower()
+    ref_model = str(ref_info.get("model") or "").strip()
+    ref_ready = (
+        bool(ref_info.get("ready"))
+        and not bool(ref_info.get("bypassed"))
+        and ref_prov not in ("", "off")
+    )
+
+    tasks: list[tuple[str, str, str, str]] = []
+    if asr_ready and asr_prov:
+        tasks.append(("asr", asr_prov, cfg.asr.effective_base_url(asr_prov), asr_model))
+    if ref_ready and ref_prov:
+        tasks.append(("refiner", ref_prov, cfg.refiner.effective_base_url(ref_prov), ref_model))
+    if not tasks:
+        return []
+
+    from .cancel import CancelToken
+
+    budget = max(0.05, float(timeout_sec))
+    t_start = time.monotonic()
+    deadline = t_start + budget
+    # Reserve explicit teardown/reap headroom inside the overall preflight wall-clock budget
+    # for local subprocess probes (agy acp and codex app-server run in their own process groups).
+    subproc_provs = ("agy", "codex")
+    subproc_reap_reserve = min(1.5, max(0.35, budget * 0.20)) if budget >= 0.5 else (budget * 0.45)
+    subproc_soft_deadline = t_start + max(0.05, budget - subproc_reap_reserve)
+    shared_http = False
+    if len(tasks) == 2:
+        k0 = _http_ping_cache_key(tasks[0][0], tasks[0][1], cfg, creds, tasks[0][2])
+        k1 = _http_ping_cache_key(tasks[1][0], tasks[1][1], cfg, creds, tasks[1][2])
+        shared_http = k0 is not None and k0 == k1
+
+    slots: list[tuple[str, str, str, int, str] | None] = [None] * len(tasks)
+    done_evts = [threading.Event() for _ in tasks]
+    cancel_tokens = [CancelToken() for _ in tasks]
+
+    def _run_probe_into_slot(
+        idx: int,
+        task: tuple[str, str, str, str],
+        cache_dict: dict[tuple[str, str, str], Any],
+    ) -> None:
+        st_name, prov, burl, mdl = task
+        try:
+            if prov in subproc_provs:
+                rem_probe = max(0.05, subproc_soft_deadline - time.monotonic())
+            else:
+                rem_probe = max(0.05, deadline - time.monotonic())
+            probe_kw: dict[str, Any] = {
+                "stage": st_name,
+                "provider": prov,
+                "cfg": cfg,
+                "creds": creds,
+                "env": env,
+                "base_url": burl,
+                "transport": transport,
+                "cache": cache_dict,
+                "timeout_sec": rem_probe,
+                "target_model": mdl,
+                "allow_inference": False,
+            }
+            if prov in subproc_provs:
+                probe_kw["cancel_token"] = cancel_tokens[idx]
+            st, ms, msg = _probe_stage_ping(**probe_kw)
+            slots[idx] = (st_name, prov, st, ms, msg)
+        except Exception as exc:
+            ms = max(0, int(round((time.monotonic() - t_start) * 1000)))
+            slots[idx] = (st_name, prov, "FAIL", ms, f"FAIL ({ms}ms: {exc})")
+        finally:
+            done_evts[idx].set()
+
+    if len(tasks) == 2 and not shared_http:
+        for idx, task in enumerate(tasks):
+            th = threading.Thread(
+                target=_run_probe_into_slot,
+                args=(idx, task, {}),
+                name=f"avi-preflight-{task[0]}",
+                daemon=True,
+            )
+            th.start()
+    else:
+        shared_cache: dict[tuple[str, str, str], Any] = {}
+
+        def _run_serial() -> None:
+            try:
+                for idx, task in enumerate(tasks):
+                    if time.monotonic() >= deadline:
+                        break
+                    _run_probe_into_slot(idx, task, shared_cache)
+            finally:
+                for evt in done_evts:
+                    evt.set()
+
+        th = threading.Thread(
+            target=_run_serial,
+            name="avi-preflight",
+            daemon=True,
+        )
+        th.start()
+
+    subproc_indices = [idx for idx, (_st, prov, _burl, _mdl) in enumerate(tasks) if prov in subproc_provs]
+    for idx in subproc_indices:
+        soft_rem = subproc_soft_deadline - time.monotonic()
+        if soft_rem > 0.0:
+            done_evts[idx].wait(timeout=soft_rem)
+        if not done_evts[idx].is_set():
+            cancel_tokens[idx].cancel("timeout")
+
+    results: list[tuple[str, str, str, int, str]] = []
+    for idx, (st_name, prov, _burl, _mdl) in enumerate(tasks):
+        rem = deadline - time.monotonic()
+        if rem > 0.0:
+            done_evts[idx].wait(timeout=rem)
+        res = slots[idx]
+        if res is None:
+            elapsed_ms = max(0, int(round((time.monotonic() - t_start) * 1000)))
+            results.append(
+                (
+                    st_name,
+                    prov,
+                    "FAIL",
+                    elapsed_ms,
+                    f"FAIL ({elapsed_ms}ms: preflight timed out after {budget:.1f}s)",
+                )
+            )
+        else:
+            results.append(res)
+
+    all_secrets = tuple(creds.all_secret_values())
+    rows: list[tuple[str, str]] = []
+    for st_name, prov, st, ms, raw_msg in results:
+        if st != "FAIL":
+            continue
+        clean_msg = redact_secrets(raw_msg, env, cfg=cfg, extra_secrets=all_secrets)
+        low = clean_msg.lower()
+        if any(tok in low for tok in ("timed out", "timeout", "exceeded", "deadline")):
+            rows.append(
+                (
+                    "WARN",
+                    f"{st_name}({prov}): network preflight timed out ({ms}ms); daemon started normally",
+                )
+            )
+            rows.append(
+                (
+                    "Fix:",
+                    "check network/proxy or run 'agent-voice-input doctor --ping' later",
+                )
+            )
+        elif "http 401" in low or "http 403" in low or "unauthorized" in low or "jwt expired" in low:
+            rows.append(("WARN", f"{st_name}({prov}): {clean_msg}"))
+            if prov == "codex" and "jwt expired" in low:
+                rows.append(("Fix:", "run 'codex login' then 'agent-voice-input doctor --ping'"))
+            else:
+                hint = _provider_auth_fix_hint(prov, stage=st_name, cfg=cfg, env=env)
+                rows.append(("Fix:", f"{hint}; then run 'agent-voice-input doctor --ping'"))
+        elif "not enabled or not found" in low:
+            rows.append(("WARN", f"{st_name}({prov}): {clean_msg}"))
+            cfg_disp = _display_config_file_path(cfg, env)
+            rows.append(
+                (
+                    "Fix:",
+                    f"enable the model in console or update {cfg_disp}, then run 'agent-voice-input restart'",
+                )
+            )
+        else:
+            rows.append(("WARN", f"{st_name}({prov}): {clean_msg} (daemon started normally)"))
+            rows.append(("Fix:", "run 'agent-voice-input doctor --ping' to troubleshoot"))
+    return rows

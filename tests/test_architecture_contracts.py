@@ -419,6 +419,30 @@ class TestModuleImportDagAndProbeIsolation(unittest.TestCase):
                 edges[mod_name],
                 f"{mod_name}.py must not import platform_macos; use platform_common or _tmux",
             )
+        for forbidden_cli_mod in ("cli_ping", "cli_hotwords", "cli_doctor", "cli"):
+            self.assertNotIn(
+                forbidden_cli_mod,
+                edges["cli_common"],
+                f"cli_common.py must not import {forbidden_cli_mod}",
+            )
+        for forbidden_cli_mod in ("cli_hotwords", "cli_doctor", "cli"):
+            self.assertNotIn(
+                forbidden_cli_mod,
+                edges["cli_ping"],
+                f"cli_ping.py must not import {forbidden_cli_mod}",
+            )
+        for forbidden_cli_mod in ("cli_ping", "cli_doctor", "cli"):
+            self.assertNotIn(
+                forbidden_cli_mod,
+                edges["cli_hotwords"],
+                f"cli_hotwords.py must not import {forbidden_cli_mod}",
+            )
+        for forbidden_cli_mod in ("cli_hotwords", "cli"):
+            self.assertNotIn(
+                forbidden_cli_mod,
+                edges["cli_doctor"],
+                f"cli_doctor.py must not import {forbidden_cli_mod}",
+            )
 
     def test_session_ctx_and_remote_probe_have_zero_duplicate_top_level_definitions(self) -> None:
         trees = _parse_package_asts()
@@ -540,7 +564,8 @@ class TestModuleImportDagAndProbeIsolation(unittest.TestCase):
             "assert rc == 0; "
             "heavy = [m for m in ('asr_base', 'asr_doubao', 'asr_providers', 'refiner_core', 'refiner_agy', 'refiner_responses', 'refiner', 'daemon', 'control_ipc', 'daemon_pipeline', 'http_transport', "
             "'platform_common', 'platform_wsl', 'platform_macos', 'platform_linux', 'linux_hotkeys', 'audio_proc', 'hud', 'prompts', "
-            "'workspace_ctx', 'workspace_agy', 'workspace_codex', 'workspace_claude') "
+            "'workspace_ctx', 'workspace_agy', 'workspace_codex', 'workspace_claude', "
+            "'cli_common', 'cli_ping', 'cli_hotwords', 'cli_doctor') "
             "if f'agent_voice_input.{m}' in sys.modules]; "
             "assert not heavy, f'session-hook loaded heavy modules: {heavy}'"
         )
@@ -663,7 +688,9 @@ class TestModuleImportDagAndProbeIsolation(unittest.TestCase):
             heavy_check = (
                 "heavy = [m for m in ("
                 "'argparse', 'urllib', 'tomllib', 'pathlib', "
-                "'agent_voice_input.cli', 'agent_voice_input.config', 'agent_voice_input.daemon', "
+                "'agent_voice_input.cli', 'agent_voice_input.cli_common', 'agent_voice_input.cli_ping', "
+                "'agent_voice_input.cli_hotwords', 'agent_voice_input.cli_doctor', "
+                "'agent_voice_input.config', 'agent_voice_input.daemon', "
                 "'agent_voice_input.control_ipc', 'agent_voice_input.platform_linux', "
                 "'agent_voice_input.linux_hotkeys', 'agent_voice_input.asr_base', "
                 "'agent_voice_input.asr_doubao', 'agent_voice_input.asr_providers', "
@@ -1412,6 +1439,7 @@ class TestNestedTimeoutBudgetInvariants(unittest.TestCase):
     def test_preflight_doctor_ping_and_startup_wait_nested_invariants(self) -> None:
         from agent_voice_input import asr_doubao as asr_doubao_mod
         from agent_voice_input import cli as cli_mod
+        from agent_voice_input import cli_ping as cli_ping_mod
         from agent_voice_input import http_transport as http_mod
         from agent_voice_input import platform_macos as mac_mod
         from agent_voice_input import platform_wsl as wsl_mod
@@ -1420,7 +1448,7 @@ class TestNestedTimeoutBudgetInvariants(unittest.TestCase):
         from agent_voice_input import refiner_responses as ref_resp_mod
 
         # Startup preflight outer (8.0s) > inner subprocess soft deadline (6.5s)
-        preflight = cli_mod.STARTUP_PREFLIGHT_TIMEOUT_SEC
+        preflight = cli_ping_mod.STARTUP_PREFLIGHT_TIMEOUT_SEC
         self.assertEqual(preflight, 8.0)
         reap_reserve = min(1.5, max(0.35, preflight * 0.20))
         inner_soft = preflight - reap_reserve
@@ -1430,12 +1458,12 @@ class TestNestedTimeoutBudgetInvariants(unittest.TestCase):
 
         # Doctor --ping (30.0s) >= HTTP connect timeout (9.0s) & Codex auth RPC (10.0s), aligned across probes;
         # start preflight stays strictly zero-inference and shorter (8.0s < 30.0s).
-        doc_ping = cli_mod.DOCTOR_PING_TIMEOUT_SEC
+        doc_ping = cli_ping_mod.DOCTOR_PING_TIMEOUT_SEC
         self.assertEqual(doc_ping, 30.0)
         self.assertLess(preflight, doc_ping)
         self.assertGreaterEqual(doc_ping, http_mod.DEFAULT_CONNECT_TIMEOUT_SEC)
         self.assertGreaterEqual(doc_ping, ref_resp_mod.CODEX_AUTH_RPC_TIMEOUT_SEC)
-        probe_sig = inspect.signature(cli_mod._probe_stage_ping)
+        probe_sig = inspect.signature(cli_ping_mod._probe_stage_ping)
         self.assertEqual(float(probe_sig.parameters["timeout_sec"].default), doc_ping)
         self.assertIs(probe_sig.parameters["allow_inference"].default, False)
         self.assertEqual(

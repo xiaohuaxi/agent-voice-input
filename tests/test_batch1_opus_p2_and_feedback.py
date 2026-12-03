@@ -20,6 +20,8 @@ if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
 from agent_voice_input import cli as cli_mod  # noqa: E402
+from agent_voice_input import cli_doctor as cli_doctor_mod  # noqa: E402
+from agent_voice_input import cli_ping as cli_ping_mod  # noqa: E402
 from agent_voice_input.asr_base import BaseAsrProvider  # noqa: E402
 from agent_voice_input.llm_common import AsrResult  # noqa: E402
 from agent_voice_input.audio_proc import AudioGateResult, pack_pcm16_mono_wav  # noqa: E402
@@ -446,7 +448,7 @@ class Batch1OpusP2AndFeedbackTests(unittest.TestCase):
 
             # Missing cache
             self.assertEqual(read_codex_models_cache(env), ("missing", []))
-            self.assertEqual(cli_mod._check_codex_model("gpt-6-luna", env), "models_cache.json not found")
+            self.assertEqual(cli_doctor_mod._check_codex_model("gpt-6-luna", env), "models_cache.json not found")
 
             # Non-regular cache path (directory) -> missing
             (codex_dir / "models_cache.json").mkdir()
@@ -457,7 +459,7 @@ class Batch1OpusP2AndFeedbackTests(unittest.TestCase):
             cache = codex_dir / "models_cache.json"
             cache.write_text("", encoding="utf-8")
             self.assertEqual(read_codex_models_cache(env), ("unreadable", []))
-            self.assertEqual(cli_mod._check_codex_model("gpt-6-luna", env), "unreadable models_cache.json")
+            self.assertEqual(cli_doctor_mod._check_codex_model("gpt-6-luna", env), "unreadable models_cache.json")
             cache.write_text("{bad", encoding="utf-8")
             self.assertEqual(read_codex_models_cache(env), ("unreadable", []))
             cache.write_text('{"models": "not-a-list"}', encoding="utf-8")
@@ -469,8 +471,8 @@ class Batch1OpusP2AndFeedbackTests(unittest.TestCase):
                 encoding="utf-8",
             )
             self.assertEqual(resolve_codex_default_model(Config(), env), CODEX_PUBLIC_FALLBACK_MODELS[0])
-            self.assertIn("NOT in models_cache.json", cli_mod._check_codex_model("gpt-6-luna", env))
-            self.assertEqual(cli_mod._check_codex_model("gemini-2.5-flash", env), "present in models_cache.json")
+            self.assertIn("NOT in models_cache.json", cli_doctor_mod._check_codex_model("gpt-6-luna", env))
+            self.assertEqual(cli_doctor_mod._check_codex_model("gemini-2.5-flash", env), "present in models_cache.json")
 
             # Cache with gemini-* AND custom-mini-v1 -> picks custom-mini-v1
             cache.write_text(
@@ -1053,7 +1055,7 @@ class TestColdReviewFixes(unittest.TestCase):
                     refiner=RefinerConfig(provider="codex", base_url=residual_url, model="gpt-5-mini")
                 )
                 creds_codex = resolve_credentials(cfg_codex, env)
-                st_ni, _, msg_ni = cli_mod._probe_stage_ping(
+                st_ni, _, msg_ni = cli_ping_mod._probe_stage_ping(
                     stage="refiner",
                     provider="codex",
                     cfg=cfg_codex,
@@ -1069,7 +1071,7 @@ class TestColdReviewFixes(unittest.TestCase):
                 self.assertEqual(called, [])
 
                 # 2. Same residual URL under allow_inference=True also blocked with 0 HTTP calls
-                st_live, _, msg_live = cli_mod._probe_stage_ping(
+                st_live, _, msg_live = cli_ping_mod._probe_stage_ping(
                     stage="refiner",
                     provider="codex",
                     cfg=cfg_codex,
@@ -1089,7 +1091,7 @@ class TestColdReviewFixes(unittest.TestCase):
             cfg_oa = Config(refiner=RefinerConfig(provider="openai", base_url=bad_consumer_url, model="gpt-5-mini"))
             creds_oa = resolve_credentials(cfg_oa, env)
             for allow_inf in (False, True):
-                st_oa, _, msg_oa = cli_mod._probe_stage_ping(
+                st_oa, _, msg_oa = cli_ping_mod._probe_stage_ping(
                     stage="refiner",
                     provider="openai",
                     cfg=cfg_oa,

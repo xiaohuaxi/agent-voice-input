@@ -28,6 +28,8 @@ def _is_ci() -> bool:
     )
 
 from agent_voice_input import cli as cli_mod  # noqa: E402
+from agent_voice_input import cli_common as cli_common_mod  # noqa: E402
+from agent_voice_input import cli_doctor as cli_doctor_mod  # noqa: E402
 from agent_voice_input.asr_base import BaseAsrProvider  # noqa: E402
 from agent_voice_input.llm_common import AsrContext, AsrResult  # noqa: E402
 from agent_voice_input.audio_proc import pack_pcm16_mono_wav  # noqa: E402
@@ -742,7 +744,7 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
             ), mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/opt/homebrew/bin/ffmpeg"), mock.patch(
                 "sys.stdout", out_buf
             ):
-                rc = cli_mod._cmd_doctor(cfg, env)
+                rc = cli_doctor_mod._cmd_doctor(cfg, env)
             self.assertEqual(rc, 0)
             doc_out = out_buf.getvalue()
             self.assertIn("device=:default", doc_out)
@@ -1102,7 +1104,7 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
             orig_st_init = SessionTracker
             buf = io.StringIO()
             with mock.patch("sys.platform", "darwin"), mock.patch.object(
-                cli_mod, "_is_macbook_laptop", return_value=False
+                cli_common_mod, "_is_macbook_laptop", return_value=False
             ), mock.patch(
                 "agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/opt/homebrew/bin/ffmpeg"
             ), mock.patch(
@@ -1113,7 +1115,7 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
             ), mock.patch(
                 "subprocess.run", side_effect=fake_subproc
             ), mock.patch("sys.stdout", buf):
-                rc = cli_mod._cmd_doctor(Config(refiner=RefinerConfig(provider="off")), env)
+                rc = cli_doctor_mod._cmd_doctor(Config(refiner=RefinerConfig(provider="off")), env)
             self.assertEqual(rc, 0)
             doctor_out = buf.getvalue()
             self.assertIn(f"[session]   codex:{sid_a} (tty_ps)", doctor_out)
@@ -2154,7 +2156,7 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
                 mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/opt/homebrew/bin/ffmpeg"),
                 mock.patch("sys.stdout", doc_buf),
             ):
-                cli_mod._cmd_doctor(Config(refiner=RefinerConfig(provider="off")), {"HOME": str(tmp), "DASHSCOPE_API_KEY": "sk-doc"})
+                cli_doctor_mod._cmd_doctor(Config(refiner=RefinerConfig(provider="off")), {"HOME": str(tmp), "DASHSCOPE_API_KEY": "sk-doc"})
             self.assertIn("MISSING CLT (run 'xcode-select --install')", doc_buf.getvalue())
 
     def test_macos_mic_permission_classification_precheck_and_first_prompt_loop(self) -> None:
@@ -2592,7 +2594,7 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
                 mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/opt/homebrew/bin/ffmpeg"),
                 mock.patch("sys.stdout", doc_ssh_buf),
             ):
-                rc_doc_ssh = cli_mod._cmd_doctor(
+                rc_doc_ssh = cli_doctor_mod._cmd_doctor(
                     Config(refiner=RefinerConfig(provider="off")),
                     {**cli_env, "DASHSCOPE_API_KEY": "sk-doc-ssh"},
                 )
@@ -3784,7 +3786,7 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
                 mock.patch.object(SessionTracker, "resolve_session", return_value=None),
                 mock.patch("sys.stdout", doc_out),
             ):
-                rc_doc = cli_mod._cmd_doctor(
+                rc_doc = cli_doctor_mod._cmd_doctor(
                     Config(refiner=RefinerConfig(provider="off")),
                     {"HOME": str(tmp), "DASHSCOPE_API_KEY": "sk-doc"},
                 )

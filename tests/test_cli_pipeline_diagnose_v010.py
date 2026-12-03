@@ -22,6 +22,9 @@ if str(_SRC_ROOT) not in sys.path:
     sys.path.insert(0, str(_SRC_ROOT))
 
 from agent_voice_input import __version__, cli as cli_mod, http_transport as http_mod  # noqa: E402
+from agent_voice_input import cli_common as cli_common_mod  # noqa: E402
+from agent_voice_input import cli_doctor as cli_doctor_mod  # noqa: E402
+from agent_voice_input import cli_ping as cli_ping_mod  # noqa: E402
 from agent_voice_input.asr_doubao import DoubaoAsrProvider  # noqa: E402
 from agent_voice_input.http_transport import HttpRequest, HttpResponse  # noqa: E402
 from agent_voice_input.audio_proc import pack_pcm16_mono_wav, save_failed_audio  # noqa: E402
@@ -249,7 +252,7 @@ class StartStatusDriftAndHelpTests(unittest.TestCase):
                 ),
                 mock.patch("sys.stdout", out_doc_perm),
             ):
-                rc_doc_perm = cli_mod._cmd_doctor(cfg, env, as_json=True)
+                rc_doc_perm = cli_doctor_mod._cmd_doctor(cfg, env, as_json=True)
             self.assertEqual(rc_doc_perm, 1)
             self.assertEqual(json.loads(out_doc_perm.getvalue())["daemon"]["state"], "error")
 
@@ -304,7 +307,7 @@ class StartStatusDriftAndHelpTests(unittest.TestCase):
                     mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
                     mock.patch("sys.stdout", out_doc_unresp),
                 ):
-                    cli_mod._cmd_doctor(cfg, env, as_json=True)
+                    cli_doctor_mod._cmd_doctor(cfg, env, as_json=True)
                 doc_u = json.loads(out_doc_unresp.getvalue())
                 self.assertEqual(doc_u["daemon"]["state"], "unresponsive")
                 self.assertEqual(doc_u["daemon"]["pid"], os.getpid())
@@ -362,7 +365,7 @@ class StartStatusDriftAndHelpTests(unittest.TestCase):
                 mock.patch("agent_voice_input.control_ipc.send_control_command", return_value=dict(drifted_resp)),
                 mock.patch("sys.stdout", out_doc_drift),
             ):
-                rc_doc_drift = cli_mod._cmd_doctor(cfg, env, as_json=True)
+                rc_doc_drift = cli_doctor_mod._cmd_doctor(cfg, env, as_json=True)
             self.assertEqual(rc_doc_drift, 0)
             doc_d = json.loads(out_doc_drift.getvalue())
             self.assertTrue(doc_d["daemon"]["code_drift"])
@@ -1093,7 +1096,7 @@ class OfficialDiagnoseSubcommandTests(unittest.TestCase):
         cfg.asr.base_url = f"https://[invalid-ipv6/v1?k={secret}"
         env = {"DEEPSEEK_API_KEY": secret}
         creds = resolve_credentials(cfg, env)
-        st, _ms, msg = cli_mod._probe_stage_ping(
+        st, _ms, msg = cli_ping_mod._probe_stage_ping(
             stage="asr",
             provider="deepseek",
             cfg=cfg,
@@ -1273,7 +1276,7 @@ class CliTextUxDriftAndIntegrateTipTests(unittest.TestCase):
                 mock.patch("agent_voice_input.control_ipc.send_control_command", return_value=dict(fake_code_drift)),
                 mock.patch("sys.stdout", out_doc),
             ):
-                rc_doc = cli_mod._cmd_doctor(cfg, env_base)
+                rc_doc = cli_doctor_mod._cmd_doctor(cfg, env_base)
             self.assertEqual(rc_doc, 0)
             doc_txt = out_doc.getvalue()
             self.assertIn("[daemon]    WARN code updated on disk (000000000000 ->", doc_txt)
@@ -1331,7 +1334,7 @@ class CliTextUxDriftAndIntegrateTipTests(unittest.TestCase):
                     mock.patch("agent_voice_input.platform_macos.compile_mac_shim", return_value=(None, "")),
                     mock.patch("agent_voice_input.control_ipc.send_control_command", side_effect=_ctrl),
                     mock.patch.object(cli_mod.subprocess, "Popen", return_value=_LiveProc()),
-                    mock.patch.object(cli_mod, "_run_startup_preflight_ping", return_value=[]),
+                    mock.patch.object(cli_ping_mod, "_run_startup_preflight_ping", return_value=[]),
                     mock.patch("sys.stdout", buf),
                     mock.patch("sys.stderr", io.StringIO()),
                 ):
@@ -1452,10 +1455,10 @@ class CliTextUxDriftAndIntegrateTipTests(unittest.TestCase):
 
         fake_hw_path = Path(surrogate_path_str)
         with (
-            mock.patch.object(cli_mod.os, "lstat", side_effect=FileNotFoundError),
-            mock.patch.object(cli_mod.os.path, "realpath", side_effect=lambda p: p),
+            mock.patch.object(cli_common_mod.os, "lstat", side_effect=FileNotFoundError),
+            mock.patch.object(cli_common_mod.os.path, "realpath", side_effect=lambda p: p),
         ):
-            info = cli_mod._inspect_hotwords_path_info(fake_hw_path)
+            info = cli_common_mod._inspect_hotwords_path_info(fake_hw_path)
         self.assertEqual(info["path"], "/tmp/中文家目录/hotwords/personal.txt")
         self.assertEqual(info["realpath"], "/tmp/中文家目录/hotwords/personal.txt")
         self.assertEqual(info["dir"], "/tmp/中文家目录/hotwords")
@@ -1466,7 +1469,7 @@ class CliTextUxDriftAndIntegrateTipTests(unittest.TestCase):
             encoding = "ascii"
 
         with mock.patch("sys.stdout", _AsciiOut()):
-            dumped = cli_mod._json_dumps_stdout(info, indent=2)
+            dumped = cli_common_mod._json_dumps_stdout(info, indent=2)
         self.assertTrue(dumped.isascii(), dumped)
         parsed = json.loads(dumped)
         self.assertEqual(parsed["path"], "/tmp/中文家目录/hotwords/personal.txt")
@@ -1484,7 +1487,7 @@ class CliTextUxDriftAndIntegrateTipTests(unittest.TestCase):
             cfg = Config()
             doc_env = {"AGENT_VOICE_INPUT_HOME": surrogate_home}
             creds = resolve_credentials(cfg, doc_env)
-            st = cli_mod._DoctorState(
+            st = cli_doctor_mod._DoctorState(
                 cfg=cfg,
                 env=doc_env,
                 creds=creds,
@@ -1494,16 +1497,16 @@ class CliTextUxDriftAndIntegrateTipTests(unittest.TestCase):
                 pipeline=explain_pipeline_selection(cfg, creds, doc_env),
             )
             with (
-                mock.patch.object(cli_mod.os, "lstat", side_effect=FileNotFoundError),
-                mock.patch.object(cli_mod.os.path, "realpath", side_effect=lambda p: p),
+                mock.patch.object(cli_common_mod.os, "lstat", side_effect=FileNotFoundError),
+                mock.patch.object(cli_common_mod.os.path, "realpath", side_effect=lambda p: p),
                 mock.patch("agent_voice_input.hotwords.load_hotwords_table", return_value=HotwordsTable(exists=False)),
             ):
-                cli_mod._doctor_check_hotwords(st)
+                cli_doctor_mod._doctor_check_hotwords(st)
             self.assertEqual(st.hotwords_report["path"], "/tmp/中文家目录/hotwords/personal.txt")
 
             ascii_buf = _AsciiStringIO()
             with mock.patch("sys.stdout", ascii_buf):
-                cli_mod._doctor_emit_json_report(st, include_ping=False)
+                cli_doctor_mod._doctor_emit_json_report(st, include_ping=False)
             raw_doc_json = ascii_buf.getvalue()
             self.assertTrue(raw_doc_json.isascii(), raw_doc_json)
             doc_parsed = json.loads(raw_doc_json)

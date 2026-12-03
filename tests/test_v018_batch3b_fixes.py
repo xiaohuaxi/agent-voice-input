@@ -21,6 +21,8 @@ if str(_SRC_DIR) not in sys.path:
 
 from agent_voice_input import audio_proc as audio_mod
 from agent_voice_input import cli as cli_mod
+from agent_voice_input import cli_doctor as cli_doctor_mod
+from agent_voice_input import cli_ping as cli_ping_mod
 from agent_voice_input import config as cfg_mod
 from agent_voice_input import daemon as daemon_mod
 from agent_voice_input import http_transport as http_mod
@@ -610,7 +612,7 @@ class TestBatch3BE6CustomHomeHintsAndDoctorFfmpegEnv(unittest.TestCase):
                 ("openai-compatible", "refiner", Config(refiner=RefinerConfig(provider="openai-compatible", api_key_env="MY_KEY"))),
                 ("unknown_prov", "asr", cfg_loaded),
             ):
-                hint = cli_mod._provider_auth_fix_hint(prov, stage=stage, cfg=c_obj, env=eff_env)
+                hint = cli_ping_mod._provider_auth_fix_hint(prov, stage=stage, cfg=c_obj, env=eff_env)
                 self.assertIn(expected_env_file, hint)
                 self.assertNotIn("~/.agent-voice-input", hint)
                 self.assertNotIn(str(alt_cfg_dir / ".env"), hint)
@@ -627,7 +629,7 @@ class TestBatch3BE6CustomHomeHintsAndDoctorFfmpegEnv(unittest.TestCase):
                 "asr": {"provider": "openai", "model": "gpt-transcribe-missing", "ready": True},
                 "refiner": {"provider": "off", "model": "", "ready": False},
             }
-            rows_model = cli_mod._run_startup_preflight_ping(
+            rows_model = cli_ping_mod._run_startup_preflight_ping(
                 cfg=cfg_oa,
                 creds=creds_oa,
                 env=env_oa,
@@ -638,7 +640,7 @@ class TestBatch3BE6CustomHomeHintsAndDoctorFfmpegEnv(unittest.TestCase):
             self.assertIn(str(alt_cfg_path), joined_model)
             self.assertNotIn("~/.agent-voice-input", joined_model)
 
-            rows_401 = cli_mod._run_startup_preflight_ping(
+            rows_401 = cli_ping_mod._run_startup_preflight_ping(
                 cfg=cfg_oa,
                 creds=creds_oa,
                 env=env_oa,
@@ -666,7 +668,7 @@ class TestBatch3BE6CustomHomeHintsAndDoctorFfmpegEnv(unittest.TestCase):
                     mock.patch("agent_voice_input.refiner_responses.inspect_codex_auth_status", return_value=("FAIL", "not logged in")),
                     mock.patch("sys.stdout", buf),
                 ):
-                    cli_mod._cmd_doctor(cfg_case, env)
+                    cli_doctor_mod._cmd_doctor(cfg_case, env)
                 out = buf.getvalue()
                 self.assertIn(expected_env_file, out)
                 self.assertNotIn("~/.agent-voice-input", out)
@@ -724,7 +726,7 @@ class TestBatch3BE6CustomHomeHintsAndDoctorFfmpegEnv(unittest.TestCase):
                 mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=False),
                 mock.patch("sys.stdout", buf),
             ):
-                rc = cli_mod._cmd_doctor(Config(), env)
+                rc = cli_doctor_mod._cmd_doctor(Config(), env)
             out = buf.getvalue()
             self.assertEqual(rc, 0, out)
             self.assertIn(f"[ffmpeg]    OK ({fake_ff})", out)

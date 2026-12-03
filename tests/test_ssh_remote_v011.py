@@ -27,6 +27,7 @@ if str(SRC_ROOT) not in sys.path:
 
 from agent_voice_input import _remote_probe  # noqa: E402
 from agent_voice_input import cli as cli_mod  # noqa: E402
+from agent_voice_input import cli_doctor as cli_doctor_mod  # noqa: E402
 from agent_voice_input import platform_macos as pmac  # noqa: E402
 from agent_voice_input import session_title as VST  # noqa: E402
 from agent_voice_input._tmux import TmuxClientInfo, TmuxPaneInfo, TmuxServerSnapshot  # noqa: E402
@@ -1390,7 +1391,7 @@ sys.exit(p.returncode)
                     ),
                     mock.patch("sys.stdout", doc_out_off),
                 ):
-                    rc_off = cli_mod._cmd_doctor(cfg, env, ping=False, remote_ping=False, as_json=True)
+                    rc_off = cli_doctor_mod._cmd_doctor(cfg, env, ping=False, remote_ping=False, as_json=True)
                 self.assertEqual(rc_off, 0)
                 self.assertEqual(
                     len(invocations_log.read_text(encoding="utf-8").splitlines()),
@@ -1421,7 +1422,7 @@ sys.exit(p.returncode)
                     ),
                     mock.patch("sys.stdout", doc_out_rem),
                 ):
-                    rc_rem = cli_mod._cmd_doctor(cfg, env, ping=False, remote_ping=True, as_json=True)
+                    rc_rem = cli_doctor_mod._cmd_doctor(cfg, env, ping=False, remote_ping=True, as_json=True)
                 self.assertEqual(rc_rem, 0)
                 rep_rem = json.loads(doc_out_rem.getvalue())
                 self.assertEqual(rep_rem["ping"]["remote"]["devbox"]["status"], "OK")
