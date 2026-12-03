@@ -90,7 +90,7 @@ from agent_voice_input.refiner_responses import (  # noqa: E402
     _InstanceKeepAlivePool,
     _ResponsesAuthTarget,
 )
-from agent_voice_input.remote_ssh import extract_ssh_target_from_argv  # noqa: E402
+from agent_voice_input.remote_foreground import extract_ssh_target_from_argv  # noqa: E402
 from agent_voice_input.session_registry import write_session_registry_entry  # noqa: E402
 
 

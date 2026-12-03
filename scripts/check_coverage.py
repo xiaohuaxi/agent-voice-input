@@ -73,6 +73,7 @@ TIER_2_MODULES: tuple[str, ...] = (
     "session_registry",
     "session_ctx",
     "_remote_probe",
+    "remote_foreground",
     "remote_ssh",
     "workspace_ctx",
     "workspace_agy",

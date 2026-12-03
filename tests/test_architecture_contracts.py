@@ -553,6 +553,21 @@ class TestModuleImportDagAndProbeIsolation(unittest.TestCase):
             edges["http_transport"],
             "http_transport.py must not import http_retry (parallel layers)",
         )
+        self.assertEqual(
+            edges["remote_foreground"],
+            {"app_scope"},
+            "remote_foreground.py must depend solely on app_scope.py (zero dependency on remote_ssh/_remote_probe)",
+        )
+        self.assertNotIn(
+            "remote_foreground",
+            edges["remote_ssh"],
+            "remote_ssh.py must not import remote_foreground (parallel layers)",
+        )
+        self.assertNotIn(
+            "remote_ssh",
+            edges["session_model"],
+            "session_model.py must not import remote_ssh (avoid _remote_probe.py disk read on import)",
+        )
         self.assertNotIn(
             "session_ctx",
             edges["session_registry"],
@@ -695,6 +710,7 @@ class TestModuleImportDagAndProbeIsolation(unittest.TestCase):
             "'platform_common', 'ffmpeg_recorder', 'platform_wsl', 'platform_macos', 'platform_linux', 'linux_hotkeys', 'audio_proc', 'hud', 'prompts', "
             "'workspace_ctx', 'workspace_agy', 'workspace_codex', 'workspace_claude', "
             "'session_model', 'session_discovery', 'session_registry', 'session_ctx', "
+            "'remote_foreground', 'remote_ssh', "
             "'cli_common', 'cli_ping', 'cli_hotwords', 'cli_doctor', 'cli_setup', 'cli_run') "
             "if f'agent_voice_input.{m}' in sys.modules]; "
             "assert not heavy, f'session-hook loaded heavy modules: {heavy}'"
@@ -832,7 +848,8 @@ class TestModuleImportDagAndProbeIsolation(unittest.TestCase):
                 "'agent_voice_input.workspace_ctx', 'agent_voice_input.workspace_agy', "
                 "'agent_voice_input.workspace_codex', 'agent_voice_input.workspace_claude', "
                 "'agent_voice_input.session_model', 'agent_voice_input.session_discovery', "
-                "'agent_voice_input.session_registry', 'agent_voice_input.session_ctx'"
+                "'agent_voice_input.session_registry', 'agent_voice_input.session_ctx', "
+                "'agent_voice_input.remote_foreground', 'agent_voice_input.remote_ssh'"
                 ") if m in sys.modules]; "
                 "assert not heavy, f'fast path loaded heavy modules: {heavy}'"
             )

@@ -93,15 +93,15 @@ from .llm_common import (
     AsrContext,
     normalize_reference_block_body,
 )
-from .remote_ssh import (
+from .remote_foreground import (
     RemoteForegroundInfo,
-    RemoteSshManager,
     collect_local_hostnames,
     detect_remote_foreground,
     extract_local_prompt_cwd,
     extract_ssh_target_from_argv,
     strip_host_tags_from_title,
 )
+from .remote_ssh import RemoteSshManager
 from .session_discovery import (
     _agy_transcript_and_mtime,
     _collect_descendant_pids,

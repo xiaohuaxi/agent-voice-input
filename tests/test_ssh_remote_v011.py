@@ -2523,7 +2523,7 @@ sys.exit(p.returncode)
 
     def test_win_ssh_path_spaces_runtime_setgid_broad_dirs_and_half_open_preservation(self) -> None:
         from agent_voice_input._remote_probe import _is_trusted_runtime_dir
-        from agent_voice_input.remote_ssh import _parse_title_remote_hints
+        from agent_voice_input.remote_foreground import _parse_title_remote_hints
 
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -2558,7 +2558,7 @@ sys.exit(p.returncode)
                 (True, "192.168.1.10", ""),
             )
             # Eternal Terminal (`et`) & general SSH client title + argv recognition
-            from agent_voice_input.remote_ssh import extract_ssh_target_from_argv
+            from agent_voice_input.remote_foreground import extract_ssh_target_from_argv
 
             self.assertEqual(_parse_title_remote_hints("et user@devbox", set()), (True, "devbox", ""))
             self.assertEqual(_parse_title_remote_hints("et -p 2022 prod", set()), (True, "prod", ""))

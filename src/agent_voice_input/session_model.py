@@ -14,7 +14,7 @@ from ._remote_probe import (
     _STRICT_UUID_RE,
     _infer_cli_word,
 )
-from .remote_ssh import (
+from .remote_foreground import (
     parse_window_host_tag,
     strip_host_tags_from_title,
 )
