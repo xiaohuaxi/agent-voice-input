@@ -4035,10 +4035,7 @@ class TestCommit3PositiveEvidenceAndZeroTurnHandoff(unittest.TestCase):
                     self.assertEqual(d.last_result.get("ctx_fallback"), "prior_session")
                     self.assertEqual(len(seen_calls), 1)
                     th_name, skey, prior_arg, blocks = seen_calls[0]
-                    if run_stage2_thread:
-                        self.assertTrue(th_name.startswith("avi-stage2-"), th_name)
-                    else:
-                        self.assertFalse(th_name.startswith("avi-stage2-"), th_name)
+                    self.assertTrue(th_name.startswith("avi-pipeline-worker-"), th_name)
                     self.assertEqual(skey, "")
                     self.assertIn("DaemonStage2ZeroTurnPrior", prior_arg)
                     self.assertTrue(

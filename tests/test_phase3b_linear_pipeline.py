@@ -1,0 +1,644 @@
+"""Deterministic unit tests for Phase 3B: N=2 linear pipeline workers, ordered commit gate, and derived HUD."""
+from __future__ import annotations
+
+import ast
+import math
+from pathlib import Path
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from unittest import mock
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+SRC_DIR = REPO_ROOT / "src"
+if str(SRC_DIR) not in sys.path:
+    sys.path.insert(0, str(SRC_DIR))
+
+from agent_voice_input import daemon as daemon_mod  # noqa: E402
+from agent_voice_input.asr_providers import AsrContext, AsrResult, BaseAsrProvider  # noqa: E402
+from agent_voice_input.audio_proc import list_failed_audios, pack_pcm16_mono_wav  # noqa: E402
+from agent_voice_input.cancel import CancelToken  # noqa: E402
+from agent_voice_input.config import Config, HotkeyConfig, RefinerConfig, UiConfig  # noqa: E402
+from agent_voice_input.daemon import VoiceInputDaemon  # noqa: E402
+from agent_voice_input.daemon_pipeline import PIPELINE_MAX_CONCURRENCY  # noqa: E402
+from agent_voice_input.hud import (  # noqa: E402
+    STARTING_MIC_HUD_COPY,
+    MainHudState,
+    derive_main_hud,
+    plan_main_hud_transition,
+)
+from agent_voice_input.platform_common import ForegroundWindow, PasteOutcome  # noqa: E402
+from agent_voice_input.refiner import BaseRefiner, RefinerResult  # noqa: E402
+from agent_voice_input.session_ctx import SessionTracker  # noqa: E402
+
+
+def _make_voiced_wav(duration_sec: float = 0.8, freq_hz: float = 440.0, amp: int = 12000) -> bytes:
+    sr = 16000
+    n = int(sr * duration_sec)
+    samples = [int(amp * math.sin(2.0 * math.pi * freq_hz * i / sr)) for i in range(n)]
+    return pack_pcm16_mono_wav(samples, sample_rate=sr)
+
+
+class _DeterministicPlatform:
+    def __init__(self, wav: bytes) -> None:
+        self._wav = wav
+        self.last_audio_error = ""
+        self._last_stop_recorder_lost = False
+        self.hud_calls: list[tuple[str, str, dict[str, object]]] = []
+        self.beeps: list[str] = []
+        self.delivered: list[tuple[int, str]] = []
+        self.delivered_evt = threading.Event()
+        self.start_hook = None
+
+    def start_recording(
+        self,
+        runtime_dir: Path,
+        *,
+        loopback: bool = False,
+        seq_id: int | None = None,
+        cancel_token: CancelToken | None = None,
+    ) -> None:
+        del runtime_dir, loopback, seq_id
+        if callable(self.start_hook):
+            self.start_hook(cancel_token=cancel_token)
+
+    def stop_recording(self, drain: bool = True) -> tuple[bytes, str]:
+        del drain
+        return self._wav, "avfoundation"
+
+    def cancel_recording(self) -> None:
+        pass
+
+    def get_foreground_window(self) -> ForegroundWindow:
+        return ForegroundWindow(hwnd=101, process="WeChat", title="Alice")
+
+    def resolve_foreground_window(self, hint: ForegroundWindow | None = None) -> ForegroundWindow:
+        return hint or self.get_foreground_window()
+
+    def deliver_text(
+        self,
+        text: str,
+        *,
+        seq_id: int,
+        target_hwnd: int = 0,
+        origin_window: ForegroundWindow | None = None,
+        before_commit=None,
+        **_kw: object,
+    ) -> PasteOutcome:
+        del target_hwnd, origin_window
+        if callable(before_commit) and not before_commit():
+            return PasteOutcome(False, False, "cancelled", "WeChat")
+        self.delivered.append((seq_id, text))
+        self.delivered_evt.set()
+        return PasteOutcome(True, True, "ok", "WeChat", used_clipboard_paste=True)
+
+    def hud(self, state: str, text: str = "", duration_ms: int = 0, **kw: object) -> None:
+        rec = dict(kw)
+        if duration_ms:
+            rec["duration_ms"] = duration_ms
+        self.hud_calls.append((state, text, rec))
+
+    def beep(self, kind: str) -> None:
+        self.beeps.append(kind)
+
+    def switch_to_fallback_audio(self) -> bool:
+        return False
+
+    def close(self, *, deadline: float | None = None) -> None:
+        del deadline
+
+
+def _make_isolated_tracker(tmp: Path) -> SessionTracker:
+    rt = tmp / "rt"
+    rt.mkdir(parents=True, exist_ok=True)
+    return SessionTracker(home_dir=tmp / "home", runtime_dir=rt, proc_root=None, env={"HOME": str(tmp / "home")})
+
+
+class TestPhase3BLinearPipeline(unittest.TestCase):
+    def test_n2_out_of_order_refine_commits_strictly_in_fifo_order_and_serializes_stage1(self) -> None:
+        voiced = _make_voiced_wav()
+        win = ForegroundWindow(hwnd=101, process="WeChat", title="Alice")
+
+        stage1_overlap = False
+        stage1_in_flight = 0
+        stage1_lock = threading.Lock()
+        u1_entered_refine = threading.Event()
+        u2_finished_refine = threading.Event()
+        u1_release_refine = threading.Event()
+        refine_threads: list[str] = []
+        refine_done_order: list[str] = []
+
+        class _SeqAsr(BaseAsrProvider):
+            provider_name = "dashscope"
+
+            def __init__(self) -> None:
+                self.n = 0
+
+            def transcribe(self, wav_bytes: bytes, context: AsrContext | None = None, **_kw: object) -> AsrResult:
+                nonlocal stage1_in_flight, stage1_overlap
+                del wav_bytes, context
+                with stage1_lock:
+                    stage1_in_flight += 1
+                    if stage1_in_flight > 1:
+                        stage1_overlap = True
+                    self.n += 1
+                    idx = self.n
+                try:
+                    return AsrResult(text=f"草稿{idx}", provider="dashscope", model="qwen3-asr-flash", latency_ms=2)
+                finally:
+                    with stage1_lock:
+                        stage1_in_flight -= 1
+
+        class _OutOfOrderRefiner(BaseRefiner):
+            provider_name = "openai"
+
+            def refine(self, asr_input: object, **_kw: object) -> RefinerResult:
+                raw = asr_input.text if isinstance(asr_input, AsrResult) else str(asr_input)
+                refine_threads.append(threading.current_thread().name)
+                if raw == "草稿1":
+                    u1_entered_refine.set()
+                    u1_release_refine.wait(timeout=3.0)
+                    refine_done_order.append("1")
+                    return RefinerResult(text="精修一", provider="openai", model="gpt-test", latency_ms=10)
+                refine_done_order.append("2")
+                u2_finished_refine.set()
+                return RefinerResult(text="精修二", provider="openai", model="gpt-test", latency_ms=2)
+
+        with tempfile.TemporaryDirectory(prefix="avi-p3b-fifo-") as td:
+            tmp = Path(td)
+            plat = _DeterministicPlatform(voiced)
+            cfg = Config(
+                refiner=RefinerConfig(provider="openai"),
+                hotkey=HotkeyConfig(debounce_ms=0, scope="all"),
+            )
+            daemon = VoiceInputDaemon(
+                cfg,
+                env={"HOME": str(tmp)},
+                runtime_dir=tmp / "rt",
+                platform=plat,
+                asr_provider=_SeqAsr(),
+                refiner=_OutOfOrderRefiner(),
+                tracker=_make_isolated_tracker(tmp),
+                paste_settle_sec=0.0,
+            )
+            try:
+                self.assertEqual(daemon.PIPELINE_MAX_CONCURRENCY, 2)
+                daemon.handle_trigger("toggle", win)
+                r1 = daemon.handle_trigger("toggle", win)
+                self.assertTrue(u1_entered_refine.wait(timeout=2.0))
+
+                daemon.handle_trigger("toggle", win)
+                r2 = daemon.handle_trigger("toggle", win)
+                self.assertTrue(u2_finished_refine.wait(timeout=2.0))
+
+                # #2 finished refining BEFORE #1, yet MUST block at the ordered commit gate until #1 finishes!
+                self.assertEqual(refine_done_order, ["2"])
+                self.assertEqual(plat.delivered, [])
+
+                u1_release_refine.set()
+                with daemon._commit_cv:
+                    drained = daemon._commit_cv.wait_for(
+                        lambda: daemon._raw_pending_count_locked() == 0 and daemon._active_workers == 0,
+                        timeout=3.0,
+                    )
+                self.assertTrue(drained)
+                self.assertFalse(stage1_overlap, "Stage 1 must remain serialized under _stage1_lock")
+                self.assertEqual(refine_done_order, ["2", "1"])
+                self.assertEqual(
+                    plat.delivered,
+                    [(int(r1["seq_id"]), "精修一"), (int(r2["seq_id"]), "精修二")],
+                )
+                self.assertEqual(
+                    set(refine_threads),
+                    {"avi-pipeline-worker-0", "avi-pipeline-worker-1"},
+                )
+            finally:
+                u1_release_refine.set()
+                daemon.close()
+
+    def test_stuck_head_cancel_releases_second_utterance_under_100ms_without_waiting_for_wedged_worker(
+        self,
+    ) -> None:
+        voiced = _make_voiced_wav()
+        win = ForegroundWindow(hwnd=101, process="WeChat", title="Alice")
+
+        u1_wedged = threading.Event()
+        u1_unblock = threading.Event()
+        u2_refine_done = threading.Event()
+
+        class _SeqAsr(BaseAsrProvider):
+            provider_name = "dashscope"
+
+            def __init__(self) -> None:
+                self.n = 0
+
+            def transcribe(self, wav_bytes: bytes, context: AsrContext | None = None, **_kw: object) -> AsrResult:
+                del wav_bytes, context
+                self.n += 1
+                return AsrResult(text=f"阻塞句{self.n}", provider="dashscope", model="qwen3-asr-flash", latency_ms=2)
+
+        class _WedgedHeadRefiner(BaseRefiner):
+            provider_name = "openai"
+
+            def refine(self, asr_input: object, **_kw: object) -> RefinerResult:
+                raw = asr_input.text if isinstance(asr_input, AsrResult) else str(asr_input)
+                if raw == "阻塞句1":
+                    u1_wedged.set()
+                    # Ignores cancel_token completely to simulate an uninterruptible C/driver stall.
+                    u1_unblock.wait(timeout=3.0)
+                    return RefinerResult(text="迟到句1", provider="openai", model="gpt-test", latency_ms=50)
+                u2_refine_done.set()
+                return RefinerResult(text="放行句2", provider="openai", model="gpt-test", latency_ms=2)
+
+        with tempfile.TemporaryDirectory(prefix="avi-p3b-head-") as td:
+            tmp = Path(td)
+            rt = tmp / "rt"
+            plat = _DeterministicPlatform(voiced)
+            cfg = Config(
+                refiner=RefinerConfig(provider="openai"),
+                hotkey=HotkeyConfig(debounce_ms=0, scope="all"),
+            )
+            daemon = VoiceInputDaemon(
+                cfg,
+                env={"HOME": str(tmp)},
+                runtime_dir=rt,
+                platform=plat,
+                asr_provider=_SeqAsr(),
+                refiner=_WedgedHeadRefiner(),
+                tracker=_make_isolated_tracker(tmp),
+                paste_settle_sec=0.0,
+            )
+            try:
+                daemon.handle_trigger("toggle", win)
+                u1 = daemon.handle_trigger("toggle", win)
+                self.assertTrue(u1_wedged.wait(timeout=2.0))
+
+                daemon.handle_trigger("toggle", win)
+                u2 = daemon.handle_trigger("toggle", win)
+                self.assertTrue(u2_refine_done.wait(timeout=2.0))
+                self.assertEqual(plat.delivered, [], "#2 must wait behind active head #1")
+
+                plat.delivered_evt.clear()
+                t0 = time.monotonic()
+                c_res = daemon.handle_cancel(seq_id=int(u1["seq_id"]))
+                self.assertTrue(c_res["ok"], c_res)
+                self.assertEqual(c_res["cancelled_ids"], [int(u1["seq_id"])])
+                self.assertTrue(plat.delivered_evt.wait(timeout=0.5))
+                elapsed_ms = (time.monotonic() - t0) * 1000.0
+
+                self.assertLess(elapsed_ms, 100.0, f"#2 took {elapsed_ms:.1f}ms after cancelling head #1")
+                self.assertEqual(plat.delivered, [(int(u2["seq_id"]), "放行句2")])
+                self.assertEqual(len(list_failed_audios(rt)), 1, "cancelled voiced head #1 must be stashed")
+
+                # Release the wedged worker thread and verify it cleans up without overwriting #2 or double-stashing
+                u1_unblock.set()
+                with daemon._commit_cv:
+                    self.assertTrue(
+                        daemon._commit_cv.wait_for(
+                            lambda: daemon._raw_pending_count_locked() == 0 and daemon._active_workers == 0,
+                            timeout=2.0,
+                        )
+                    )
+                self.assertEqual(plat.delivered, [(int(u2["seq_id"]), "放行句2")])
+                self.assertEqual(daemon.last_result.get("seq_id"), int(u2["seq_id"]))
+                self.assertEqual(len(list_failed_audios(rt)), 1)
+            finally:
+                u1_unblock.set()
+                daemon.close()
+
+    def test_shutdown_propagates_via_root_token_cancels_queued_and_active_and_joins_all_workers(self) -> None:
+        voiced = _make_voiced_wav()
+        win = ForegroundWindow(hwnd=101, process="WeChat", title="Alice")
+
+        both_in_refine = threading.Event()
+        entered_lock = threading.Lock()
+        entered_count = [0]
+        cancel_reasons: list[str] = []
+
+        class _FastAsr(BaseAsrProvider):
+            provider_name = "dashscope"
+
+            def __init__(self) -> None:
+                self.n = 0
+
+            def transcribe(self, wav_bytes: bytes, context: AsrContext | None = None, **_kw: object) -> AsrResult:
+                del wav_bytes, context
+                self.n += 1
+                return AsrResult(text=f"关停句{self.n}", provider="dashscope", model="qwen3-asr-flash", latency_ms=2)
+
+        class _CancellableRefiner(BaseRefiner):
+            provider_name = "openai"
+
+            def refine(self, asr_input: object, *, cancel_token: CancelToken | None = None, **_kw: object) -> RefinerResult:
+                del asr_input
+                ev = threading.Event()
+                if cancel_token is not None:
+                    cancel_token.bind_event(ev)
+                with entered_lock:
+                    entered_count[0] += 1
+                    if entered_count[0] >= 2:
+                        both_in_refine.set()
+                ev.wait(timeout=3.0)
+                if cancel_token is not None:
+                    cancel_token.unbind_event(ev)
+                    cancel_reasons.append(cancel_token.reason)
+                    cancel_token.checkpoint()
+                return RefinerResult(text="不应落字", provider="openai", model="gpt-test", latency_ms=5)
+
+        with tempfile.TemporaryDirectory(prefix="avi-p3b-shut-") as td:
+            tmp = Path(td)
+            rt = tmp / "rt"
+            plat = _DeterministicPlatform(voiced)
+            cfg = Config(
+                refiner=RefinerConfig(provider="openai"),
+                hotkey=HotkeyConfig(debounce_ms=0, scope="all"),
+            )
+            daemon = VoiceInputDaemon(
+                cfg,
+                env={"HOME": str(tmp)},
+                runtime_dir=rt,
+                platform=plat,
+                asr_provider=_FastAsr(),
+                refiner=_CancellableRefiner(),
+                tracker=_make_isolated_tracker(tmp),
+                paste_settle_sec=0.0,
+            )
+            try:
+                # Enqueue 3 utterances: 2 active in N=2 workers + 1 queued waiting
+                for _ in range(3):
+                    daemon.handle_trigger("toggle", win)
+                    daemon.handle_trigger("toggle", win)
+                self.assertTrue(both_in_refine.wait(timeout=2.0))
+                with daemon._lock:
+                    workers = [w for w in daemon._pipeline_workers if w is not None]
+                    queued_tokens = [t.cancel_token for t in daemon._pipeline_tasks]
+                self.assertEqual(len(workers), 2)
+                self.assertEqual({w.name for w in workers}, {"avi-pipeline-worker-0", "avi-pipeline-worker-1"})
+                self.assertEqual(len(queued_tokens), 3)
+
+                daemon.close()
+
+                self.assertTrue(daemon._root_cancel_token.is_cancelled())
+                self.assertEqual(daemon._root_cancel_token.reason, "shutdown")
+                for tok in queued_tokens:
+                    self.assertTrue(tok.is_cancelled())
+                    self.assertEqual(tok.reason, "shutdown")
+                for w in workers:
+                    self.assertFalse(w.is_alive(), f"worker {w.name} did not exit cleanly on close()")
+                self.assertEqual(plat.delivered, [])
+                self.assertEqual(list_failed_audios(rt), [], "shutdown cancellation must not stash failed/ WAVs")
+                self.assertEqual(cancel_reasons, ["shutdown", "shutdown"])
+            finally:
+                daemon.close()
+
+    def test_derived_hud_pure_state_machine_and_daemon_deduplicated_transitions(self) -> None:
+        # 1. Pure derive_main_hud & plan_main_hud_transition full branch coverage
+        idle_s = derive_main_hud(capture_phase="idle")
+        self.assertEqual(idle_s, MainHudState())
+        self.assertFalse(idle_s.visible)
+
+        start_wait = derive_main_hud(capture_phase="starting", startup_hud_shown=False)
+        self.assertEqual(start_wait, MainHudState())
+
+        start_shown = derive_main_hud(
+            capture_phase="starting", startup_hud_shown=True, startup_text=STARTING_MIC_HUD_COPY[1]
+        )
+        self.assertEqual(
+            start_shown,
+            MainHudState(state="processing", text=STARTING_MIC_HUD_COPY[1], layer="main"),
+        )
+
+        rec_0 = derive_main_hud(capture_phase="live", visible_bg_count=0)
+        rec_2 = derive_main_hud(capture_phase="live", visible_bg_count=2)
+        self.assertEqual(rec_0, MainHudState(state="recording", bg_count=0))
+        self.assertEqual(rec_2, MainHudState(state="recording", bg_count=2))
+
+        stop_recog = derive_main_hud(capture_phase="stopping", visible_bg_stage="")
+        stop_ref = derive_main_hud(capture_phase="stopping", visible_bg_stage="refining")
+        self.assertEqual(stop_recog, MainHudState(state="recognizing"))
+        self.assertEqual(stop_ref, MainHudState(state="refining"))
+
+        # Silent capture yields to visible background stage or hidden
+        silent_live_bg = derive_main_hud(
+            capture_phase="live", capture_silent=True, visible_bg_stage="refining"
+        )
+        silent_live_idle = derive_main_hud(capture_phase="live", capture_silent=True)
+        self.assertEqual(silent_live_bg, MainHudState(state="refining"))
+        self.assertEqual(silent_live_idle, MainHudState())
+
+        # Pure diff deduplication: identical prev == desired produces zero HUD calls
+        calls_dup, nxt_dup = plan_main_hud_transition(rec_0, rec_0)
+        self.assertEqual(calls_dup, [])
+        self.assertEqual(nxt_dup, rec_0)
+
+        # Enter starting -> recording -> bg_count badge refresh -> hide
+        calls_start, st1 = plan_main_hud_transition(idle_s, start_shown, clear_toast_on_main_enter=True)
+        self.assertEqual(calls_start, [("processing", STARTING_MIC_HUD_COPY[1], 0, "main", None, True, 0)])
+        self.assertEqual(st1, start_shown)
+
+        calls_rec, st2 = plan_main_hud_transition(st1, rec_2, clear_toast_on_main_enter=True)
+        self.assertEqual(calls_rec, [("recording", "", 0, None, None, True, 2)])
+        self.assertEqual(st2, rec_2)
+
+        calls_badge, st3 = plan_main_hud_transition(st2, rec_0, clear_toast_on_main_enter=True)
+        self.assertEqual(calls_badge, [("recording", "", 0, None, None, False, 0)])
+        self.assertEqual(st3, rec_0)
+
+        calls_hide, st4 = plan_main_hud_transition(st3, idle_s, clear_toast_on_main_enter=True)
+        self.assertEqual(calls_hide, [("hide", "", 0, None, None, True, 0)])
+        self.assertEqual(st4, idle_s)
+
+        # Active desired + toast/copied/done events
+        calls_ev_badge, _ = plan_main_hud_transition(
+            rec_2, rec_0, rec_active=True, event_state="copied", event_text="c", event_duration_ms=5000
+        )
+        self.assertEqual(
+            calls_ev_badge,
+            [
+                ("recording", "", 0, None, None, False, 0),
+                ("copied", "c", 5000, "toast", False, None, 0),
+            ],
+        )
+        calls_ev_enter, _ = plan_main_hud_transition(
+            rec_0,
+            stop_ref,
+            clear_toast_on_main_enter=True,
+            event_state="cancelled",
+        )
+        self.assertEqual(
+            calls_ev_enter,
+            [
+                ("refining", "", 0, None, None, True, 0),
+                ("cancelled", "", 0, None, False, None, 0),
+            ],
+        )
+        calls_ev_rec_toast, _ = plan_main_hud_transition(
+            stop_recog, idle_s, rec_active=True, event_state="copied", event_text="x", event_duration_ms=5000
+        )
+        self.assertEqual(calls_ev_rec_toast, [("copied", "x", 5000, "toast", True, None, 0)])
+        calls_ev_rec_err, _ = plan_main_hud_transition(
+            stop_recog, idle_s, rec_active=True, event_state="error", event_text="e", event_duration_ms=2600
+        )
+        self.assertEqual(calls_ev_rec_err, [("error", "e", 2600, None, True, None, 0)])
+        calls_ev_rec_done, _ = plan_main_hud_transition(
+            stop_recog, idle_s, rec_active=True, event_state="done"
+        )
+        self.assertEqual(calls_ev_rec_done, [("hide", "", 0, None, None, None, 0)])
+        calls_ev_rec_done_hidden, _ = plan_main_hud_transition(
+            idle_s, idle_s, rec_active=True, event_state="done"
+        )
+        self.assertEqual(calls_ev_rec_done_hidden, [])
+        calls_idle_done, _ = plan_main_hud_transition(stop_ref, idle_s, event_state="done")
+        self.assertEqual(calls_idle_done, [("done", "", 0, None, None, None, 0)])
+
+        # 2. Daemon end-to-end HUD lifecycle: idle -> starting(processing) -> recording -> recognizing -> refining -> done(idle)
+        voiced = _make_voiced_wav()
+        win = ForegroundWindow(hwnd=101, process="WeChat", title="Alice")
+        start_gate = threading.Event()
+        starting_hud_seen = threading.Event()
+        asr_gate = threading.Event()
+        asr_entered = threading.Event()
+        refine_gate = threading.Event()
+        refine_entered = threading.Event()
+
+        plat = _DeterministicPlatform(voiced)
+        orig_hud = plat.hud
+
+        def _watch_hud(state: str, text: str = "", duration_ms: int = 0, **kw: object) -> None:
+            orig_hud(state, text=text, duration_ms=duration_ms, **kw)
+            if state == "processing":
+                starting_hud_seen.set()
+
+        plat.hud = _watch_hud  # type: ignore[method-assign]
+        plat.start_hook = lambda **_kw: start_gate.wait(timeout=3.0)
+
+        class _GatedAsr(BaseAsrProvider):
+            provider_name = "dashscope"
+
+            def __init__(self) -> None:
+                pass
+
+            def transcribe(self, wav_bytes: bytes, context: AsrContext | None = None, **_kw: object) -> AsrResult:
+                del wav_bytes, context
+                asr_entered.set()
+                asr_gate.wait(timeout=3.0)
+                return AsrResult(text="测试语音", provider="dashscope", model="qwen3-asr-flash", latency_ms=2)
+
+        class _GatedRefiner(BaseRefiner):
+            provider_name = "openai"
+
+            def refine(self, asr_input: object, **_kw: object) -> RefinerResult:
+                del asr_input
+                refine_entered.set()
+                refine_gate.wait(timeout=3.0)
+                return RefinerResult(text="精修完成", provider="openai", model="gpt-test", latency_ms=2)
+
+        with tempfile.TemporaryDirectory(prefix="avi-p3b-hud-") as td:
+            tmp = Path(td)
+            cfg = Config(
+                refiner=RefinerConfig(provider="openai"),
+                hotkey=HotkeyConfig(debounce_ms=0, scope="all"),
+                ui=UiConfig(language="en"),
+            )
+            daemon = VoiceInputDaemon(
+                cfg,
+                env={"HOME": str(tmp)},
+                runtime_dir=tmp / "rt",
+                platform=plat,
+                asr_provider=_GatedAsr(),
+                refiner=_GatedRefiner(),
+                tracker=_make_isolated_tracker(tmp),
+                paste_settle_sec=0.0,
+            )
+            try:
+                with mock.patch.object(VoiceInputDaemon, "_STARTUP_HUD_DELAY_SEC", 0.03):
+                    start_res: dict[str, object] = {}
+                    th_start = threading.Thread(
+                        target=lambda: start_res.update(daemon.handle_trigger("toggle", win)),
+                        daemon=True,
+                    )
+                    th_start.start()
+                    self.assertTrue(starting_hud_seen.wait(timeout=2.0))
+                    # Redundant _sync_hud() while already showing starting hint must emit zero extra calls
+                    before_sync = len(plat.hud_calls)
+                    daemon._sync_hud()
+                    self.assertEqual(len(plat.hud_calls), before_sync)
+
+                    start_gate.set()
+                    th_start.join(timeout=2.0)
+                    self.assertTrue(start_res.get("ok"), start_res)
+
+                # Redundant _sync_hud() while live recording must emit zero extra calls
+                before_rec_sync = len(plat.hud_calls)
+                daemon._sync_hud()
+                self.assertEqual(len(plat.hud_calls), before_rec_sync)
+
+                r_stop = daemon.handle_trigger("toggle", win)
+                self.assertTrue(r_stop["ok"], r_stop)
+                self.assertTrue(asr_entered.wait(timeout=2.0))
+                # Stop already emitted "recognizing"; worker starting must NOT emit a duplicate "recognizing"
+                asr_gate.set()
+                self.assertTrue(refine_entered.wait(timeout=2.0))
+                refine_gate.set()
+
+                with daemon._commit_cv:
+                    self.assertTrue(
+                        daemon._commit_cv.wait_for(
+                            lambda: daemon._raw_pending_count_locked() == 0 and daemon._active_workers == 0,
+                            timeout=2.0,
+                        )
+                    )
+                self.assertEqual(daemon.state, "idle")
+                self.assertFalse(daemon._main_hud_visible)
+                self.assertEqual(
+                    [st for st, _, _ in plat.hud_calls],
+                    ["processing", "recording", "recognizing", "refining", "done"],
+                )
+            finally:
+                start_gate.set()
+                asr_gate.set()
+                refine_gate.set()
+                daemon.close()
+
+    def test_structural_removal_of_legacy_three_stage_pipeline_glue(self) -> None:
+        self.assertEqual(PIPELINE_MAX_CONCURRENCY, 2)
+        self.assertEqual(VoiceInputDaemon.PIPELINE_MAX_CONCURRENCY, 2)
+
+        # Runtime attribute checks on module & class
+        self.assertFalse(hasattr(daemon_mod, "_CommitSlot"))
+        for removed in (
+            "_commit_worker_loop",
+            "_run_stage2_slot",
+            "_push_completed_stage1_slot",
+            "_enqueue_commit_slot_locked",
+            "_utterance_worker_loop",
+            "_finalize_commit_slot",
+        ):
+            self.assertFalse(hasattr(VoiceInputDaemon, removed), f"legacy method {removed} still exists")
+
+        # AST & source scan of daemon.py confirming zero legacy symbols or dynamic Stage 2 threads remain
+        daemon_src = (SRC_DIR / "agent_voice_input" / "daemon.py").read_text(encoding="utf-8")
+        tree = ast.parse(daemon_src)
+        defined_classes = {n.name for n in ast.walk(tree) if isinstance(n, ast.ClassDef)}
+        defined_funcs = {n.name for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)}
+        self.assertNotIn("_CommitSlot", defined_classes)
+        for forbidden_fn in ("_commit_worker_loop", "_run_stage2_slot", "_utterance_worker_loop"):
+            self.assertNotIn(forbidden_fn, defined_funcs)
+        for forbidden_tok in (
+            "_CommitSlot",
+            "_commit_queue",
+            "_commit_worker_loop",
+            "_run_stage2_slot",
+            "_stage2_slots",
+            "_stage2_threads",
+            "_stage2_active_count",
+            "_rec_hud_ready_seq",
+            "avi-stage2-",
+        ):
+            self.assertNotIn(forbidden_tok, daemon_src, f"legacy token {forbidden_tok!r} still in daemon.py")
+
+
+if __name__ == "__main__":
+    unittest.main()

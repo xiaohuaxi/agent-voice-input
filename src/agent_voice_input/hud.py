@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import array
+from dataclasses import dataclass
 import math
 import os
 import re
@@ -526,11 +527,131 @@ def pcm16le_rms_level(pcm_bytes: bytes | bytearray | memoryview) -> float:
     return (db + 48.0) / 34.0
 
 
+HudCall = tuple[str, str, int, str | None, bool | None, bool | None, int]
+
+
+@dataclass(frozen=True, slots=True)
+class MainHudState:
+    """Desired or last-emitted persistent main-layer HUD state."""
+
+    state: str = ""
+    text: str = ""
+    bg_count: int = 0
+    layer: str | None = None
+
+    @property
+    def visible(self) -> bool:
+        return bool(self.state)
+
+
+def derive_main_hud(
+    *,
+    capture_phase: str = "idle",
+    capture_silent: bool = False,
+    startup_hud_shown: bool = False,
+    startup_text: str = "",
+    visible_bg_stage: str = "",
+    visible_bg_count: int = 0,
+) -> MainHudState:
+    """Purely derive the desired main-layer HUD from a locked daemon state snapshot."""
+    phase = (capture_phase or "idle").strip().lower()
+    bg_stage = (visible_bg_stage or "").strip().lower()
+    bg_cnt = max(0, int(visible_bg_count))
+    if not capture_silent:
+        if phase == "live":
+            return MainHudState(state="recording", bg_count=bg_cnt)
+        if phase == "starting" and startup_hud_shown:
+            return MainHudState(state="processing", text=startup_text, layer="main")
+        if phase == "stopping":
+            return MainHudState(state=(bg_stage or "recognizing"))
+    if bg_stage:
+        return MainHudState(state=bg_stage)
+    return MainHudState()
+
+
+def plan_main_hud_transition(
+    prev: MainHudState,
+    desired: MainHudState,
+    *,
+    rec_active: bool = False,
+    clear_toast_on_main_enter: bool = False,
+    event_state: str = "",
+    event_text: str = "",
+    event_duration_ms: int = 0,
+    event_silent: bool = False,
+) -> tuple[list[HudCall], MainHudState]:
+    """Compute minimal diff HUD calls and next main HUD state for ``prev`` -> ``desired`` + optional event."""
+    calls: list[HudCall] = []
+    ev = (event_state or "").strip().lower()
+
+    if event_silent or not ev:
+        if desired == prev:
+            return calls, prev
+        if desired.visible:
+            if desired.state == "recording" and prev.state == "recording":
+                clr_t: bool | None = False
+            elif clear_toast_on_main_enter:
+                clr_t = True
+            else:
+                clr_t = None
+            calls.append(
+                (desired.state, desired.text, 0, desired.layer, None, clr_t, desired.bg_count)
+            )
+            return calls, desired
+        if prev.visible:
+            calls.append(
+                ("hide", "", 0, None, None, True if clear_toast_on_main_enter else None, 0)
+            )
+        return calls, MainHudState()
+
+    ev_is_toast = is_toast_hud_state(ev)
+    if desired.visible:
+        if desired != prev:
+            if desired.state == "recording" and prev.state == "recording":
+                clr_t = False
+            elif clear_toast_on_main_enter:
+                clr_t = True
+            else:
+                clr_t = None
+            calls.append(
+                (desired.state, desired.text, 0, desired.layer, None, clr_t, desired.bg_count)
+            )
+        if ev == "copied":
+            calls.append(("copied", event_text, event_duration_ms, "toast", False, None, 0))
+        elif ev_is_toast:
+            calls.append((ev, event_text, event_duration_ms, None, False, None, 0))
+        return calls, desired
+
+    if rec_active:
+        if ev == "copied":
+            calls.append(("copied", event_text, event_duration_ms, "toast", True, None, 0))
+        elif ev_is_toast:
+            calls.append((ev, event_text, event_duration_ms, None, True, None, 0))
+        elif prev.visible:
+            calls.append(("hide", "", 0, None, None, None, 0))
+        return calls, MainHudState()
+
+    calls.append(
+        (
+            ev,
+            event_text,
+            event_duration_ms,
+            None,
+            True if ev_is_toast else None,
+            None,
+            0,
+        )
+    )
+    return calls, MainHudState()
+
+
 __all__ = [
     "CANCELLABLE_HUD_STATES",
     "DEFAULT_ERROR_HUD_DURATION_MS",
     "HOLD_CANCEL_HINT_COPY",
     "HUD_STATE_DURATIONS_MS",
+    "HudCall",
+    "MainHudState",
     "POSIX_LOCALE_VARS",
     "STARTING_MIC_HUD_COPY",
     "TAP_MODE_HINT_COPY",
@@ -538,6 +659,7 @@ __all__ = [
     "VALID_UI_LANGUAGES",
     "VALID_UI_POSITIONS",
     "default_hud_duration_ms",
+    "derive_main_hud",
     "format_asr_error_hud_text",
     "format_bg_count_badge",
     "format_config_drift_hud_text",
@@ -558,6 +680,7 @@ __all__ = [
     "normalize_ui_language",
     "normalize_ui_position",
     "pcm16le_rms_level",
+    "plan_main_hud_transition",
     "recording_countdown_warn_sec",
     "resolve_ui_language",
 ]

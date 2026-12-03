@@ -70,7 +70,14 @@ from .hotwords import (
     order_stage2_entries,
     resolve_personal_hotwords_path,
 )
-from .hud import format_asr_error_hud_text, is_toast_hud_state, resolve_ui_language
+from .hud import (
+    MainHudState,
+    derive_main_hud,
+    format_asr_error_hud_text,
+    is_toast_hud_state,
+    plan_main_hud_transition,
+    resolve_ui_language,
+)
 from .platform_common import (
     ForegroundWindow,
     MicrophoneUnavailableError,
@@ -102,7 +109,8 @@ from .workspace_ctx import (
 MAX_ASR_CHUNK_CONCURRENCY: int = 5
 ASR_CHUNK_ABORT_GRACE_SEC: float = 0.25
 MAX_PENDING_UTTERANCES: int = 8
-MAX_STAGE2_CONCURRENCY: int = 2
+PIPELINE_MAX_CONCURRENCY: int = 2
+MAX_STAGE2_CONCURRENCY: int = PIPELINE_MAX_CONCURRENCY
 DEFAULT_PASTE_SETTLE_SEC: float = 0.15
 
 _SAFE_SESSION_ID_CHARS: frozenset[str] = frozenset(
@@ -1718,33 +1726,19 @@ def _resolve_stage1_context(
     return asr_ctx
 
 
-def _execute_stage1(
+def _execute_audio_gate(
     st: _Stage1State,
     raw_wav: bytes | str | Path,
     *,
     cfg: Config,
-    env: Mapping[str, str],
-    tracker: SessionTracker,
-    eff_asr: BaseAsrProvider,
-    eff_refiner: BaseRefiner,
     platform: Any,
-    origin_window: ForegroundWindow | None,
-    window_title_override: str | None,
     audio_source: str,
-    explicit_mode: str,
-    seq_id: int,
-    max_chunk_sec: float | None,
-    is_current_seq: Callable[[int], bool] | None,
-    is_cancelled: Callable[[], bool] | None,
     cancel_token: CancelToken | None,
     cancel_check: Callable[[], bool] | None,
     cancel_reason_fn: Callable[[], str],
-    archive_sink: Callable[[threading.Thread], None] | None,
-    known_cwds_override: Sequence[str] | None = None,
     recorder_lost: bool = False,
-    origin_probe: _OriginWindowProbe | None = None,
-    origin_resolve_timeout_sec: float = 4.0,
-) -> None:
+) -> bool:
+    """Run Stage 1 audio gating into ``st``; return True when audio passed and should enter Stage 1."""
     def _checkpoint() -> None:
         _raise_if_cancelled(
             cancel_token, cancel_check=cancel_check, cancel_reason_fn=cancel_reason_fn
@@ -1758,7 +1752,7 @@ def _execute_stage1(
             else False
         )
         st.skipped_reason = "empty_audio"
-        return
+        return False
 
     _checkpoint()
 
@@ -1799,9 +1793,63 @@ def _execute_stage1(
             st.skipped_reason = "mic_no_stream"
         else:
             st.skipped_reason = gate.reason
-        return
+        return False
 
     _checkpoint()
+    return True
+
+
+def _execute_stage1(
+    st: _Stage1State,
+    raw_wav: bytes | str | Path,
+    *,
+    cfg: Config,
+    env: Mapping[str, str],
+    tracker: SessionTracker,
+    eff_asr: BaseAsrProvider,
+    eff_refiner: BaseRefiner,
+    platform: Any,
+    origin_window: ForegroundWindow | None,
+    window_title_override: str | None,
+    audio_source: str,
+    explicit_mode: str,
+    seq_id: int,
+    max_chunk_sec: float | None,
+    is_current_seq: Callable[[int], bool] | None,
+    is_cancelled: Callable[[], bool] | None,
+    cancel_token: CancelToken | None,
+    cancel_check: Callable[[], bool] | None,
+    cancel_reason_fn: Callable[[], str],
+    archive_sink: Callable[[threading.Thread], None] | None,
+    known_cwds_override: Sequence[str] | None = None,
+    recorder_lost: bool = False,
+    origin_probe: _OriginWindowProbe | None = None,
+    origin_resolve_timeout_sec: float = 4.0,
+    gate_done: bool = False,
+) -> None:
+    def _checkpoint() -> None:
+        _raise_if_cancelled(
+            cancel_token, cancel_check=cancel_check, cancel_reason_fn=cancel_reason_fn
+        )
+
+    if not gate_done:
+        if not _execute_audio_gate(
+            st,
+            raw_wav,
+            cfg=cfg,
+            platform=platform,
+            audio_source=audio_source,
+            cancel_token=cancel_token,
+            cancel_check=cancel_check,
+            cancel_reason_fn=cancel_reason_fn,
+            recorder_lost=recorder_lost,
+        ):
+            return
+    else:
+        _checkpoint()
+
+    assert st.gate is not None
+    gate = st.gate
 
     _ = archive_sink
 
@@ -2991,70 +3039,31 @@ def plan_commit_hud_calls(
     hud_dur_ms: int,
     beep_k: str,
 ) -> tuple[list[tuple[str, str, int, str | None, bool | None, bool | None, int]], str]:
-    """Compute HUD call tuples and beep kind for a finalized commit slot."""
-    hud_calls: list[tuple[str, str, int, str | None, bool | None, bool | None, int]] = []
-    play_beep = ""
-    if silent_hud:
-        if (not rec_active or cur_silent_hud) and not next_vis_stage and main_hud_visible:
-            hud_calls.append(("hide", "", 0, None, None, None, 0))
-    elif rec_active:
-        if (
-            recording_active
-            and not stopping_capture
-            and not cur_silent_hud
-            and main_hud_state == "recording"
-            and vis_inflight != main_hud_bg_count
-        ):
-            hud_calls.append(("recording", "", 0, None, None, False, vis_inflight))
-        elif stopping_capture and not cur_silent_hud:
-            desired_stop_stage = next_vis_stage or "recognizing"
-            if main_hud_state != desired_stop_stage:
-                hud_calls.append((desired_stop_stage, "", 0, None, None, None, 0))
-        elif cur_silent_hud:
-            if next_vis_stage:
-                if main_hud_state != next_vis_stage:
-                    hud_calls.append((next_vis_stage, "", 0, None, None, None, 0))
-            elif main_hud_visible and hud_st != "copied" and not (hud_st and is_toast_hud_state(hud_st)):
-                hud_calls.append(("hide", "", 0, None, None, None, 0))
-        clear_main_for_toast = bool(cur_silent_hud and not next_vis_stage)
-        if hud_st == "copied":
-            hud_calls.append(("copied", copied_hud_text, hud_dur_ms, "toast", clear_main_for_toast, None, 0))
-        elif hud_st and is_toast_hud_state(hud_st):
-            hud_calls.append(
-                (
-                    hud_st,
-                    copied_hud_text,
-                    hud_dur_ms,
-                    None,
-                    clear_main_for_toast,
-                    None,
-                    0,
-                )
-            )
-    elif next_vis_stage:
-        if main_hud_state != next_vis_stage:
-            hud_calls.append((next_vis_stage, "", 0, None, None, None, 0))
-        if hud_st == "copied":
-            hud_calls.append(("copied", copied_hud_text, hud_dur_ms, "toast", False, None, 0))
-        elif hud_st and is_toast_hud_state(hud_st):
-            hud_calls.append(
-                (hud_st, copied_hud_text, hud_dur_ms, None, False, None, 0)
-            )
-        play_beep = beep_k
-    else:
-        if hud_st:
-            hud_calls.append(
-                (
-                    hud_st,
-                    copied_hud_text,
-                    hud_dur_ms,
-                    None,
-                    True if is_toast_hud_state(hud_st) else None,
-                    None,
-                    0,
-                )
-            )
-        elif main_hud_visible:
-            hud_calls.append(("hide", "", 0, None, None, None, 0))
-        play_beep = beep_k
+    """Compute HUD call tuples and beep kind for a finalized utterance via derived main HUD."""
+    capture_phase = (
+        "stopping"
+        if stopping_capture
+        else ("live" if recording_active else "idle")
+    )
+    prev = MainHudState(
+        state=(main_hud_state if main_hud_visible else ""),
+        bg_count=(main_hud_bg_count if (main_hud_visible and main_hud_state == "recording") else 0),
+    )
+    desired = derive_main_hud(
+        capture_phase=capture_phase,
+        capture_silent=cur_silent_hud,
+        visible_bg_stage=next_vis_stage,
+        visible_bg_count=vis_inflight,
+    )
+    eff_rec_active = bool(rec_active or recording_active or stopping_capture)
+    hud_calls, _ = plan_main_hud_transition(
+        prev,
+        desired,
+        rec_active=eff_rec_active,
+        event_state=hud_st,
+        event_text=copied_hud_text,
+        event_duration_ms=hud_dur_ms,
+        event_silent=silent_hud,
+    )
+    play_beep = "" if (silent_hud or eff_rec_active) else beep_k
     return hud_calls, play_beep

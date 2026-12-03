@@ -25,7 +25,7 @@ from agent_voice_input.asr_providers import (  # noqa: E402
 from agent_voice_input.audio_proc import list_failed_audios, pack_pcm16_mono_wav  # noqa: E402
 from agent_voice_input.cancel import CancelToken, OperationCancelled  # noqa: E402
 from agent_voice_input.config import Config, RefinerConfig, resolve_credentials  # noqa: E402
-from agent_voice_input.daemon import VoiceInputDaemon, _CommitSlot, _QueuedUtterance  # noqa: E402
+from agent_voice_input.daemon import VoiceInputDaemon, _QueuedUtterance  # noqa: E402
 from agent_voice_input.daemon_pipeline import (  # noqa: E402
     _IsolatedSessionTrackerView,
     _Stage1State,
@@ -201,7 +201,7 @@ class TestPhase3AUnifiedRefineWiring(unittest.TestCase):
             self.assertIsInstance(kw_once["tracker"], _IsolatedSessionTrackerView)
             self.assertEqual(kw_once["workspace_cwd"], "/tmp/proj-alpha")
 
-            # 2. daemon Stage 2 async slot path (_run_stage2_slot)
+            # 2. daemon linear utterance worker path (two-hop Stage 1 + Stage 2 via run_utterance)
             ref_stage2 = _SpyRefiner()
             plat2 = _MinimalPlatform()
             daemon2 = VoiceInputDaemon(
@@ -215,18 +215,9 @@ class TestPhase3AUnifiedRefineWiring(unittest.TestCase):
             )
             try:
                 task2 = _QueuedUtterance(seq_id=1, raw_wav=voiced, audio_source="live", origin_win=win)
-                st2 = _Stage1State(
-                    t_total0=time.monotonic(),
-                    win=win,
-                    eff_mode="agent",
-                    snap=ephemeral_snap,
-                    tail_vocabulary=str(kw_once["tail_vocabulary"]),
-                    asr_ctx_dialog="prev dialog",
-                    asr_res=AsrResult(text="测试草稿", provider="dashscope", model="m", latency_ms=1),
-                )
-                slot2 = _CommitSlot(task=task2, st=st2)
-                daemon2._run_stage2_slot(slot2)
-                self.assertIsNone(slot2.exc)
+                with daemon2._commit_cv:
+                    daemon2._pipeline_tasks.append(task2)
+                daemon2.run_utterance(task2)
                 self.assertEqual(len(ref_stage2.seen_kwargs), 1)
                 kw_s2 = ref_stage2.seen_kwargs[0]
                 self.assertEqual(kw_s2.get("tail_vocabulary"), kw_once["tail_vocabulary"])
@@ -236,7 +227,7 @@ class TestPhase3AUnifiedRefineWiring(unittest.TestCase):
             finally:
                 daemon2.close()
 
-            # 3. daemon Stage 1 inline refine path (single_hop ASR where _will_run_stage2_refiner is False)
+            # 3. daemon linear utterance worker path (single_hop ASR where _will_run_stage2_refiner is False)
             ref_inline = _SpyRefiner()
             plat3 = _MinimalPlatform()
             daemon3 = VoiceInputDaemon(
@@ -250,7 +241,9 @@ class TestPhase3AUnifiedRefineWiring(unittest.TestCase):
             )
             try:
                 task3 = _QueuedUtterance(seq_id=2, raw_wav=voiced, audio_source="live", origin_win=win)
-                daemon3._run_stage1_for_utterance(task3)
+                with daemon3._commit_cv:
+                    daemon3._pipeline_tasks.append(task3)
+                daemon3.run_utterance(task3)
                 self.assertEqual(len(ref_inline.seen_kwargs), 1)
                 kw_in = ref_inline.seen_kwargs[0]
                 self.assertEqual(kw_in.get("tail_vocabulary"), kw_once["tail_vocabulary"])
@@ -477,25 +470,14 @@ class TestPhase3AOperationCancelledUnwinding(unittest.TestCase):
             )
             try:
                 task = _QueuedUtterance(seq_id=10, raw_wav=voiced, audio_source="avfoundation", origin_win=win)
-                st = _Stage1State(
-                    t_total0=time.monotonic(),
-                    win=win,
-                    eff_mode="general",
-                    asr_res=AsrResult(text="守护草稿", provider="dashscope", model="m", latency_ms=2),
-                )
-                slot = _CommitSlot(task=task, st=st)
-                daemon._stage2_active_count = 1
-                daemon._stage2_slots.add(slot)
+                with daemon._commit_cv:
+                    daemon._pipeline_tasks.append(task)
                 # Must absorb OperationCancelled cleanly without propagating out of worker thread
-                daemon._run_stage2_slot(slot)
-                self.assertIsNone(slot.exc)
-                self.assertEqual(st.skipped_reason, "cancelled")
-                self.assertTrue(slot.done_evt.is_set())
-                self.assertEqual(daemon._stage2_active_count, 0)
-                outcome = daemon._finalize_commit_slot(slot)
-                self.assertIsNotNone(outcome)
-                assert outcome is not None
-                summary, _hud, _dur, _beep = outcome
+                daemon.run_utterance(task)
+                self.assertTrue(task.commit_done)
+                self.assertEqual(daemon._raw_pending_count_locked(), 0)
+                summary = daemon.last_result
+                self.assertEqual(summary.get("seq_id"), 10)
                 self.assertFalse(summary["ok"])
                 self.assertEqual(summary["skipped_reason"], "cancelled")
                 self.assertTrue(summary.get("saved_audio"))

@@ -5357,9 +5357,8 @@ class SerialPipelineAndPasteBoundaryTests(unittest.TestCase):
                     st = orig_recompute()
                     if (
                         target_seq8[0] > 0
-                        and daemon._active_task is not None
-                        and daemon._active_task.seq_id == target_seq8[0]
-                        and threading.current_thread().name == "avi-utterance-worker"
+                        and any(t.seq_id == target_seq8[0] and t.claimed for t in daemon._pipeline_tasks)
+                        and threading.current_thread().name.startswith("avi-pipeline-worker-")
                         and not popped_t8.is_set()
                     ):
                         popped_t8.set()
@@ -5371,7 +5370,7 @@ class SerialPipelineAndPasteBoundaryTests(unittest.TestCase):
 
                 class _GateWorkerHudLock:
                     def __enter__(self_lock) -> Any:
-                        if popped_t8.is_set() and threading.current_thread().name == "avi-utterance-worker":
+                        if popped_t8.is_set() and threading.current_thread().name.startswith("avi-pipeline-worker-"):
                             allow_worker_trigger_lock.wait(timeout=2.0)
                         return orig_hlock.__enter__()
 
@@ -7680,8 +7679,8 @@ class Step3ReviewFixesAndRecordingArchiveTests(unittest.TestCase):
                 # Wait for background utterance worker to finish processing empty audio back to idle
                 with daemon._queue_cv:
                     self.assertTrue(
-                        daemon._queue_cv.wait_for(
-                            lambda: daemon.state == "idle" and daemon._active_task is None and not daemon._utterance_queue,
+                        daemon._commit_cv.wait_for(
+                            lambda: daemon.state == "idle" and daemon._active_workers == 0 and not daemon._pipeline_tasks,
                             timeout=2.0,
                         )
                     )
@@ -8613,9 +8612,9 @@ class V092aInflightCancelAndConcurrentStage2Tests(unittest.TestCase):
                 dl = time.monotonic() + 2.0
                 while time.monotonic() < dl and daemon.last_result.get("seq_id") != r_u1["seq_id"]:
                     time.sleep(0.02)
-                with daemon._queue_cv:
-                    sc1_drained = daemon._queue_cv.wait_for(
-                        lambda: daemon._raw_pending_count_locked() == 0 and daemon._stage2_active_count == 0,
+                with daemon._commit_cv:
+                    sc1_drained = daemon._commit_cv.wait_for(
+                        lambda: daemon._raw_pending_count_locked() == 0 and daemon._active_workers == 0,
                         timeout=2.0,
                     )
                 self.assertTrue(sc1_drained)
@@ -8640,9 +8639,9 @@ class V092aInflightCancelAndConcurrentStage2Tests(unittest.TestCase):
                 # 3 cancelled slots to finish commit/stash draining (handle_cancel's internal wait caps at 0.25s).
                 self.assertTrue(sc2_both_in_refine.wait(timeout=3.0))
                 daemon._on_platform_event({"event": "hold_cancel", "hold_ms": 1600})
-                with daemon._queue_cv:
-                    sc2_drained = daemon._queue_cv.wait_for(
-                        lambda: daemon._raw_pending_count_locked() == 0 and daemon._stage2_active_count == 0,
+                with daemon._commit_cv:
+                    sc2_drained = daemon._commit_cv.wait_for(
+                        lambda: daemon._raw_pending_count_locked() == 0 and daemon._active_workers == 0,
                         timeout=3.0,
                     )
                 self.assertTrue(sc2_drained, "cancelled utterances did not finish draining/stashing")
@@ -9334,7 +9333,8 @@ class V092aInflightCancelAndConcurrentStage2Tests(unittest.TestCase):
         """When a silent_hud task is in refining (global state=refining) while a visible task is in
         recognizing (visible_only=recognizing), stop-error and cancel HUD paths MUST preserve the
         visible task's main pill instead of clearing it due to global_state != visible_stage."""
-        from agent_voice_input.daemon import _CommitSlot, _QueuedUtterance, _Stage1State
+        from agent_voice_input.daemon import _QueuedUtterance, _Stage1State
+        from agent_voice_input.hud import MainHudState
         from agent_voice_input.platform_common import MicrophoneUnavailableError
         from agent_voice_input.refiner import BaseRefiner
 
@@ -9389,8 +9389,10 @@ class V092aInflightCancelAndConcurrentStage2Tests(unittest.TestCase):
                     origin_win=ForegroundWindow(1, "WindowsTerminal.exe", "term"),
                     no_paste=False,
                     silent_hud=True,
+                    stage="refining",
+                    claimed=True,
+                    st=_Stage1State(t_total0=0.0),
                 )
-                silent_slot = _CommitSlot(task=silent_task, st=_Stage1State(t_total0=0.0), stage="refining")
                 vis_task = _QueuedUtterance(
                     seq_id=102,
                     raw_wav=voiced,
@@ -9408,12 +9410,11 @@ class V092aInflightCancelAndConcurrentStage2Tests(unittest.TestCase):
                     silent_hud=False,
                 )
                 with daemon._lock:
-                    daemon._commit_queue.append(silent_slot)
-                    daemon._utterance_queue.append(vis_task)
-                    daemon._utterance_queue.append(extra_vis)
+                    daemon._pipeline_tasks.append(silent_task)
+                    daemon._pipeline_tasks.append(vis_task)
+                    daemon._pipeline_tasks.append(extra_vis)
                     daemon.seq_id = 103
-                    daemon._main_hud_state = "recognizing"
-                    daemon._main_hud_visible = True
+                    daemon._last_main_hud = MainHudState(state="recognizing")
                     self.assertEqual(daemon._recompute_state_locked(), "refining")
                     self.assertEqual(daemon._derive_bg_stage_locked(visible_only=True), "recognizing")
 
@@ -9444,8 +9445,7 @@ class V092aInflightCancelAndConcurrentStage2Tests(unittest.TestCase):
                 self.assertEqual(plat.hud_log, [("cancelled", {"clear_main": False})])
             finally:
                 with daemon._lock:
-                    daemon._commit_queue.clear()
-                    daemon._utterance_queue.clear()
+                    daemon._pipeline_tasks.clear()
                 daemon.close()
 
     def test_win_shim_dll_cache_and_clip_guard_static_contracts(self) -> None:
@@ -13505,7 +13505,7 @@ class ControlProbeAndSelftestWavTests(unittest.TestCase):
                     paste_settle_sec=0.0,
                 )
                 try:
-                    # 1. Agent mode (terminal foreground) via real hotkey queue -> _run_stage2_slot()
+                    # 1. Agent mode (terminal foreground) via real hotkey queue -> linear pipeline worker
                     plat.fg = ForegroundWindow(hwnd=101, process="WindowsTerminal", title="codex")
                     daemon._last_trigger_ts = -1e9
                     self.assertTrue(daemon.handle_trigger("ptt_start")["ok"])
@@ -13516,13 +13516,13 @@ class ControlProbeAndSelftestWavTests(unittest.TestCase):
                         time.sleep(0.02)
                     self.assertEqual(daemon.last_result.get("seq_id"), s1["seq_id"])
                     self.assertEqual(len(seen_calls), 1)
-                    self.assertTrue(seen_calls[0][0].startswith("avi-stage2-"), seen_calls[0][0])
+                    self.assertTrue(seen_calls[0][0].startswith("avi-pipeline-worker-"), seen_calls[0][0])
                     self.assertEqual(seen_calls[0][1], "agent")
                     self.assertIn("CodingCrate (ASR has misheard as: 科丁)", seen_calls[0][2])
                     self.assertIn("GlobalName (ASR has misheard as: 格洛博)", seen_calls[0][2])
                     self.assertIn("ChatFriend (ASR has misheard as: 查特)", seen_calls[0][2])
 
-                    # 2. General mode (general GUI foreground) via real hotkey queue -> _run_stage2_slot()
+                    # 2. General mode (general GUI foreground) via real hotkey queue -> linear pipeline worker
                     plat.fg = ForegroundWindow(hwnd=202, process="WeChat", title="微信")
                     daemon._last_trigger_ts = -1e9
                     self.assertTrue(daemon.handle_trigger("ptt_start")["ok"])
@@ -13533,7 +13533,7 @@ class ControlProbeAndSelftestWavTests(unittest.TestCase):
                         time.sleep(0.02)
                     self.assertEqual(daemon.last_result.get("seq_id"), s2["seq_id"])
                     self.assertEqual(len(seen_calls), 2)
-                    self.assertTrue(seen_calls[1][0].startswith("avi-stage2-"), seen_calls[1][0])
+                    self.assertTrue(seen_calls[1][0].startswith("avi-pipeline-worker-"), seen_calls[1][0])
                     self.assertEqual(seen_calls[1][1], "general")
                     # Unified personal Block 0 is identical across agent & general
                     self.assertEqual(seen_calls[1][2], seen_calls[0][2])

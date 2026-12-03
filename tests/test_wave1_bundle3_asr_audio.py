@@ -740,14 +740,17 @@ class SteadyNoiseGateTests(unittest.TestCase):
                     silent_hud=True,
                     recorder_lost=True,
                 )
-                with mock.patch.object(daemon, "_push_completed_stage1_slot") as m_push:
-                    daemon._run_stage1_for_utterance(task)
-                m_push.assert_called_once()
-                slot = m_push.call_args[0][0]
-                self.assertEqual(slot.st.skipped_reason, "")
-                self.assertIsNotNone(slot.st.gate)
-                self.assertTrue(slot.st.gate.passed)
-                self.assertFalse(slot.st.gate.steady_noise_gated)
+                with daemon._commit_cv:
+                    daemon._pipeline_tasks.append(task)
+                daemon.run_utterance(task)
+                self.assertIsNotNone(task.st)
+                assert task.st is not None
+                self.assertEqual(task.st.skipped_reason, "")
+                self.assertIsNotNone(task.st.gate)
+                assert task.st.gate is not None
+                self.assertTrue(task.st.gate.passed)
+                self.assertFalse(task.st.gate.steady_noise_gated)
+                self.assertTrue(daemon.last_result.get("ok"), daemon.last_result)
             finally:
                 daemon.tracker.close()
 

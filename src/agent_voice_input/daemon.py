@@ -34,7 +34,7 @@ from .audio_proc import (
     save_failed_audio,
     wait_recording_archives,
 )
-from .cancel import OperationCancelled, deadline_after
+from .cancel import OperationCancelled, deadline_after, spawn_cancellable
 from .config import (
     Config,
     ensure_secure_dir,
@@ -87,18 +87,22 @@ from .daemon_pipeline import (
     MAX_ASR_CHUNK_CONCURRENCY,
     MAX_PENDING_UTTERANCES,
     MAX_STAGE2_CONCURRENCY,
+    PIPELINE_MAX_CONCURRENCY,
     PipelineResult,
     _OriginWindowProbe,
     _Stage1State,
     _derive_failed_label,
+    _execute_audio_gate,
     _execute_stage1,
     _execute_stage2_refine,
     _existing_recoverable_retry_audio,
     _has_window_identity,
     _is_single_hop_asr_provider,
     _make_desktop_same_window_verifier,
+    _make_pipeline_result,
     _may_run_stage2_refiner,
     _maybe_spawn_utterance_archive,
+    _raise_if_cancelled,
     _resolve_effective_ui_language,
     _resolve_pipeline_window_routing,
     _resolve_stage1_context,
@@ -108,7 +112,6 @@ from .daemon_pipeline import (
     classify_capture_error,
     finalize_commit_slot_outcome,
     make_isolated_probe_tracker,
-    plan_commit_hud_calls,
     run_pipeline_once,
     run_probe_route_request,
     run_selftest_wav_request,
@@ -120,7 +123,10 @@ from .hotwords import (
 )
 from .http_transport import evict_all_keepalive_connections
 from .hud import (
+    HudCall,
+    MainHudState,
     _classify_upstream_error,
+    derive_main_hud,
     format_asr_error_hud_text,
     format_config_drift_hud_text,
     format_copied_hud_text,
@@ -129,6 +135,7 @@ from .hud import (
     format_starting_mic_hud_text,
     format_tap_mode_hint_hud_text,
     format_too_short_hud_text,
+    plan_main_hud_transition,
 )
 from .platform_common import (
     ForegroundWindow,
@@ -200,6 +207,13 @@ class _QueuedUtterance:
     saved_audio: str = ""
     origin_probe: _OriginWindowProbe | None = None
     origin_cancel_token: CancelToken | None = None
+    stage: str = "recognizing"
+    claimed: bool = False
+    commit_done: bool = False
+    outcome_claimed: bool = False
+    st: _Stage1State | None = None
+    root_abort_id: int = 0
+    wake_abort_id: int = 0
 
 
 class _StartupCancelWaiter:
@@ -283,18 +297,9 @@ class _CaptureCommand:
     exc: Exception | None = None
 
 
-@dataclass(slots=True, eq=False)
-class _CommitSlot:
-    task: _QueuedUtterance
-    st: _Stage1State
-    stage: str = "recognizing"
-    done_evt: threading.Event = field(default_factory=threading.Event)
-    stage2_ref_res: RefinerResult | None = None
-    exc: Exception | None = None
-
-
 class VoiceInputDaemon:
     MAX_PENDING_UTTERANCES: int = MAX_PENDING_UTTERANCES
+    PIPELINE_MAX_CONCURRENCY: int = PIPELINE_MAX_CONCURRENCY
     MAX_STAGE2_CONCURRENCY: int = MAX_STAGE2_CONCURRENCY
     _origin_resolve_timeout_sec: float = 4.0
     _STARTUP_HUD_DELAY_SEC: float = 0.3
@@ -371,19 +376,25 @@ class VoiceInputDaemon:
         self._last_idle_hold_hint_ts: float = -1e9
         self.clock_fn, self.sleep_fn = clock_fn, sleep_fn
         self._paste_settle_sec = max(0.0, float(paste_settle_sec))
-        # Strict global lock hierarchy: _hud_lock (H) -> _lock / _queue_cv / _capture_cv (L) -> Leaf locks
+        # Strict global lock hierarchy:
+        # _stage1_lock / _deliver_lock -> _hud_lock (H) -> _lock / _commit_cv / _capture_cv (L) -> Leaf locks
         self._hud_lock = threading.Lock()
         self._lock = threading.Lock()
+        self._stage1_lock = threading.Lock()
+        self._stage1_active: bool = False
         self._stop_evt = threading.Event()
         self._shutdown_urgent_evt = threading.Event()
+        self._root_cancel_token = CancelToken()
         self._close_deadline: float | None = None
-        self._queue_cv = threading.Condition(self._lock)
+        self._commit_cv = threading.Condition(self._lock)
+        self._queue_cv = self._commit_cv
         self._capture_cv = threading.Condition(self._lock)
         self._capture_q: deque[_CaptureCommand] = deque()
         self._capture_thread: threading.Thread | None = None
         self._capture_phase: str = "idle"  # "idle" | "starting" | "live" | "stopping"
         self._startup_session: _StartupSession | None = None
         self._startup_hud_shown: bool = False
+        self._startup_hud_text: str = ""
         self._startup_hud_timer: threading.Timer | None = None
         self._origin_probe: _OriginWindowProbe | None = None
         self._origin_cancel_token: CancelToken | None = None
@@ -395,24 +406,17 @@ class VoiceInputDaemon:
         self._recording_shim_id: int = 0
         self._stopping_capture: bool = False
         self._stopping_silent_hud: bool = False
-        self._utterance_queue: deque[_QueuedUtterance] = deque()
-        self._commit_queue: deque[_CommitSlot] = deque()
-        self._active_task: _QueuedUtterance | None = None
-        self._worker_thread: threading.Thread | None = None
-        self._commit_thread: threading.Thread | None = None
-        self._stage2_active_count: int = 0
-        self._stage2_slots: set[_CommitSlot] = set()
-        self._stage2_threads: set[threading.Thread] = set()
+        self._pipeline_tasks: deque[_QueuedUtterance] = deque()
+        self._pipeline_workers: list[threading.Thread | None] = [None] * max(1, int(self.PIPELINE_MAX_CONCURRENCY))
+        self._active_workers: int = 0
         self._batch_unpasted_clips: list[str] = []
         self._clipboard_busy_until: float = -1e9
-        self._main_hud_state: str = ""
-        self._main_hud_visible: bool = False
-        self._main_hud_bg_count: int = 0
+        self._last_main_hud: MainHudState = MainHudState()
         self._origin_win, self.last_result, self._srv_sock = ForegroundWindow(), {}, None
         self.recent_results: deque[dict[str, Any]] = deque(maxlen=RECENT_RESULTS_MAXLEN)
         self._cur_no_paste, self._cur_silent_hud = False, False
         self._rec_recovery_count, self._rec_recovery_gap_ms = 0, 0
-        self._rec_hud_ready_seq, self._pending_recovery_toast_seq = -1, -1
+        self._pending_recovery_toast_seq: int = -1
         self._recorder_lost_seq, self._recorder_lost_ts, self._recorder_lost_stop_absorbed = -1, -1e9, False
         self._recorder_lost_start_ts: float = -1e9
         self._auto_stop_seq, self._auto_stop_ts, self._auto_stop_absorbed = -1, -1e9, False
@@ -494,10 +498,27 @@ class VoiceInputDaemon:
         self._lock_fd = acquire_daemon_lock(self.runtime_dir, self.lock_path, self.pid_path)
         self._owns_runtime_files = True
 
-    def _record_result_locked(self, summary: dict[str, Any]) -> dict[str, Any]:
+    @property
+    def _main_hud_state(self) -> str:
+        return self._last_main_hud.state
+
+    @property
+    def _main_hud_visible(self) -> bool:
+        return self._last_main_hud.visible
+
+    @property
+    def _main_hud_bg_count(self) -> int:
+        return self._last_main_hud.bg_count
+
+    def _record_result_locked(
+        self, summary: dict[str, Any], *, allow_older_seq: bool = True
+    ) -> dict[str, Any]:
         summary.setdefault("id", generate_utterance_id())
         summary.setdefault("ts", format_local_iso_ts())
-        self.last_result = summary
+        prev_seq = int(self.last_result.get("seq_id") or 0) if self.last_result else 0
+        new_seq = int(summary.get("seq_id") or 0)
+        if allow_older_seq or not self.last_result or new_seq >= prev_seq:
+            self.last_result = summary
         snap = dict(summary)
         self.recent_results.append(snap)
         return snap
@@ -512,34 +533,33 @@ class VoiceInputDaemon:
             return not self._stop_evt.is_set() and self.seq_id == seq_id
 
     def _iter_pipeline_tasks_locked(self) -> Iterator[tuple[_QueuedUtterance, str]]:
-        for s in self._commit_queue:
-            yield s.task, (s.stage or "refining")
-        if self._active_task is not None:
-            yield self._active_task, "recognizing"
-        for t in self._utterance_queue:
-            yield t, "recognizing"
+        for t in self._pipeline_tasks:
+            yield t, (t.stage or "recognizing")
 
     def _inflight_or_queued_count_locked(self) -> int:
-        return sum(1 for t, _ in self._iter_pipeline_tasks_locked() if not t.cancel_token.is_cancelled())
+        return sum(1 for t in self._pipeline_tasks if not t.cancel_token.is_cancelled())
 
     def _visible_inflight_count_locked(self) -> int:
         return sum(
             1
-            for t, _ in self._iter_pipeline_tasks_locked()
+            for t in self._pipeline_tasks
             if not t.cancel_token.is_cancelled() and not t.silent_hud
         )
 
     def _raw_pending_count_locked(self) -> int:
-        return len(self._commit_queue) + (1 if self._active_task is not None else 0) + len(self._utterance_queue)
+        return len(self._pipeline_tasks)
 
     def _is_seq_inflight_locked(self, seq_id: int) -> bool:
-        return any(t.seq_id == seq_id and not t.cancel_token.is_cancelled() for t, _ in self._iter_pipeline_tasks_locked())
+        return any(
+            t.seq_id == seq_id and not t.cancel_token.is_cancelled()
+            for t in self._pipeline_tasks
+        )
 
     def _any_seq_present_locked(self, seq_ids: set[int]) -> bool:
-        return any(t.seq_id in seq_ids for t, _ in self._iter_pipeline_tasks_locked())
+        return any(t.seq_id in seq_ids for t in self._pipeline_tasks)
 
     def _has_uncancelled_ahead_locked(self, target_seq_ids: set[int]) -> bool:
-        for t, _ in self._iter_pipeline_tasks_locked():
+        for t in self._pipeline_tasks:
             if t.seq_id in target_seq_ids:
                 return False
             if not t.cancel_token.is_cancelled():
@@ -547,9 +567,9 @@ class VoiceInputDaemon:
         return False
 
     def _derive_bg_stage_locked(self, *, visible_only: bool = False) -> str:
-        for t, stg in self._iter_pipeline_tasks_locked():
+        for t in self._pipeline_tasks:
             if not t.cancel_token.is_cancelled() and (not visible_only or not t.silent_hud):
-                return stg
+                return t.stage or "recognizing"
         return ""
 
     def _recompute_state_locked(self) -> str:
@@ -562,7 +582,7 @@ class VoiceInputDaemon:
         else:
             st = "idle"
         self.state = st
-        if st == "idle" and not self._commit_queue and self._active_task is None and not self._utterance_queue:
+        if st == "idle" and not self._pipeline_tasks:
             self._batch_unpasted_clips.clear()
         return st
 
@@ -574,13 +594,14 @@ class VoiceInputDaemon:
         self._capture_phase = "idle"
         self._startup_session = None
         self._startup_hud_shown = False
+        self._startup_hud_text = ""
         self._recording_active = False
         self._recording_seq_id = -1
         self._recording_trigger_action = ""
         self._recording_shim_id = 0
         self._cur_no_paste, self._cur_silent_hud = False, False
         self._rec_recovery_count, self._rec_recovery_gap_ms = 0, 0
-        self._rec_hud_ready_seq, self._pending_recovery_toast_seq = -1, -1
+        self._pending_recovery_toast_seq = -1
         self._origin_probe = None
         self._origin_cancel_token = None
 
@@ -618,7 +639,7 @@ class VoiceInputDaemon:
         if self._stop_evt.is_set() or startup_tok.is_cancelled() or startup_tok.is_committed():
             return
         with self._hud_lock:
-            calls: list[tuple[str, str, int, str | None, bool | None, bool | None, int]] = []
+            calls: list[HudCall] = []
             with self._lock:
                 sess = self._startup_session
                 if (
@@ -634,36 +655,61 @@ class VoiceInputDaemon:
                     lang = _resolve_effective_ui_language(
                         self.cfg, env=self.env, platform=self.platform
                     )
-                    start_txt = format_starting_mic_hud_text(lang)
+                    self._startup_hud_text = format_starting_mic_hud_text(lang)
                     self._startup_hud_shown = True
-                    self._update_main_hud_visibility_locked("processing")
-                    calls.append(("processing", start_txt, 0, "main", None, True, 0))
+                    desired = self._derive_main_hud_locked()
+                    calls, self._last_main_hud = plan_main_hud_transition(
+                        self._last_main_hud,
+                        desired,
+                        rec_active=True,
+                        clear_toast_on_main_enter=True,
+                    )
             self._emit_hud_calls_unlocked(calls)
 
-    def _enqueue_utterance_locked(self, task: _QueuedUtterance) -> None:
-        self._utterance_queue.append(task)
-        if self._worker_thread is None or not self._worker_thread.is_alive():
-            w = threading.Thread(
-                target=self._utterance_worker_loop,
-                name="avi-utterance-worker",
-                daemon=True,
-            )
-            self._worker_thread = w
-            w.start()
-        self._queue_cv.notify_all()
+    def _wake_commit_waiters(self) -> None:
+        with self._commit_cv:
+            self._commit_cv.notify_all()
 
-    def _enqueue_commit_slot_locked(self, slot: _CommitSlot) -> None:
-        self._commit_queue.append(slot)
-        if self._commit_thread is None or not self._commit_thread.is_alive():
-            c = threading.Thread(
-                target=self._commit_worker_loop,
-                name="avi-commit-worker",
-                daemon=True,
+    def _prepare_utterance_hooks(self, task: _QueuedUtterance) -> None:
+        """Bind root shutdown propagation & commit-gate wakeup hooks outside ``self._lock``."""
+        if not task.wake_abort_id:
+            task.wake_abort_id = task.cancel_token.register_abort(self._wake_commit_waiters)
+        if not task.root_abort_id:
+            task.root_abort_id = self._root_cancel_token.register_abort(
+                lambda t=task: t.cancel_token.cancel(self._root_cancel_token.reason or "shutdown")
             )
-            self._commit_thread = c
-            c.start()
-        self._recompute_state_locked()
-        self._queue_cv.notify_all()
+
+    def _detach_task_hooks(self, task: _QueuedUtterance) -> None:
+        rid, task.root_abort_id = task.root_abort_id, 0
+        if rid:
+            self._root_cancel_token.unregister_abort(rid)
+        wid, task.wake_abort_id = task.wake_abort_id, 0
+        if wid:
+            task.cancel_token.unregister_abort(wid)
+
+    def _enqueue_utterance_locked(self, task: _QueuedUtterance) -> None:
+        self._pipeline_tasks.append(task)
+        max_workers = max(1, int(self.PIPELINE_MAX_CONCURRENCY))
+        if len(self._pipeline_workers) < max_workers:
+            self._pipeline_workers.extend([None] * (max_workers - len(self._pipeline_workers)))
+        elif len(self._pipeline_workers) > max_workers:
+            self._pipeline_workers = self._pipeline_workers[:max_workers]
+        target_workers = min(len(self._pipeline_tasks), max_workers)
+        alive = sum(1 for w in self._pipeline_workers if w is not None and w.is_alive())
+        if alive < target_workers:
+            for idx, w in enumerate(self._pipeline_workers):
+                if alive >= target_workers:
+                    break
+                if w is None or not w.is_alive():
+                    self._pipeline_workers[idx] = spawn_cancellable(
+                        self._pipeline_worker_loop,
+                        args=(idx,),
+                        name=f"avi-pipeline-worker-{idx}",
+                        daemon=True,
+                        start=True,
+                    )
+                    alive += 1
+        self._commit_cv.notify_all()
 
     def _cancel_max_duration_timer(self) -> None:
         with self._lock:
@@ -710,10 +756,66 @@ class VoiceInputDaemon:
     def _redact(self, exc: Exception) -> str:
         return self._redact_str(str(exc))
 
-    def _update_main_hud_visibility_locked(
+    def _derive_main_hud_locked(self) -> MainHudState:
+        capture_silent = (
+            self._stopping_silent_hud
+            if self._capture_phase == "stopping"
+            else self._cur_silent_hud
+        )
+        return derive_main_hud(
+            capture_phase=self._capture_phase,
+            capture_silent=capture_silent,
+            startup_hud_shown=self._startup_hud_shown,
+            startup_text=self._startup_hud_text,
+            visible_bg_stage=self._derive_bg_stage_locked(visible_only=True),
+            visible_bg_count=self._visible_inflight_count_locked(),
+        )
+
+    def _sync_hud(
+        self,
+        *,
+        clear_toast_on_main_enter: bool = False,
+        event_state: str = "",
+        event_text: str = "",
+        event_duration_ms: int = 0,
+        event_silent: bool = False,
+        only_if_seq: int | None = None,
+        skip_if_capture_busy: bool = False,
+    ) -> str:
+        """Derive expected main-layer HUD from locked state snapshot and emit minimal diff + optional event."""
+        with self._hud_lock:
+            calls: list[HudCall] = []
+            with self._lock:
+                cur_state = self._recompute_state_locked()
+                if not self._stop_evt.is_set():
+                    rec_active = self._recording_active or self._stopping_capture
+                    if not (skip_if_capture_busy and rec_active):
+                        desired = self._derive_main_hud_locked()
+                        eff_event = event_state
+                        if (
+                            only_if_seq is not None
+                            and not desired.visible
+                            and self._rec_seq_id != only_if_seq
+                        ):
+                            eff_event = ""
+                        calls, self._last_main_hud = plan_main_hud_transition(
+                            self._last_main_hud,
+                            desired,
+                            rec_active=rec_active,
+                            clear_toast_on_main_enter=clear_toast_on_main_enter,
+                            event_state=eff_event,
+                            event_text=event_text,
+                            event_duration_ms=event_duration_ms,
+                            event_silent=event_silent,
+                        )
+            self._emit_hud_calls_unlocked(calls)
+        return cur_state
+
+    def _apply_direct_hud_to_last_main_locked(
         self,
         state: str,
         *,
+        text: str = "",
         layer: str | None = None,
         clear_main: bool | None = None,
         bg_count: int = 0,
@@ -722,22 +824,17 @@ class VoiceInputDaemon:
         lyr = (layer or "").strip().lower()
         if lyr == "toast":
             if clear_main is True:
-                self._main_hud_state = ""
-                self._main_hud_visible = False
-                self._main_hud_bg_count = 0
+                self._last_main_hud = MainHudState()
             return
         if st in ("recording", "recognizing", "processing", "refining"):
-            self._main_hud_state = st
-            self._main_hud_visible = True
-            self._main_hud_bg_count = max(0, int(bg_count)) if st == "recording" else 0
-        elif st in ("hide", "hide_all", "idle", "done", "copied"):
-            self._main_hud_state = ""
-            self._main_hud_visible = False
-            self._main_hud_bg_count = 0
-        elif clear_main is True:
-            self._main_hud_state = ""
-            self._main_hud_visible = False
-            self._main_hud_bg_count = 0
+            self._last_main_hud = MainHudState(
+                state=st,
+                text=text,
+                bg_count=(max(0, int(bg_count)) if st == "recording" else 0),
+                layer=layer,
+            )
+        elif st in ("hide", "hide_all", "idle", "done", "copied") or clear_main is True:
+            self._last_main_hud = MainHudState()
 
     def _invoke_platform_hud_unlocked(
         self,
@@ -858,101 +955,12 @@ class VoiceInputDaemon:
     ) -> None:
         with self._hud_lock:
             with self._lock:
-                self._update_main_hud_visibility_locked(
-                    state, layer=layer, clear_main=clear_main, bg_count=bg_count
+                self._apply_direct_hud_to_last_main_locked(
+                    state, text=text, layer=layer, clear_main=clear_main, bg_count=bg_count
                 )
             self._emit_hud_calls_unlocked(
                 [(state, text, duration_ms, layer, clear_main, clear_toast, bg_count)]
             )
-
-    def _maybe_emit_bg_main_hud(self, desired_stage: str) -> None:
-        if self._stop_evt.is_set():
-            return
-        with self._hud_lock:
-            calls: list[tuple[str, str, int, str | None, bool | None, bool | None, int]] = []
-            with self._lock:
-                if not self._stop_evt.is_set() and not self._recording_active:
-                    self._recompute_state_locked()
-                    vis_st = self._derive_bg_stage_locked(visible_only=True)
-                    if vis_st == desired_stage and self._main_hud_state != desired_stage:
-                        self._update_main_hud_visibility_locked(desired_stage)
-                        calls.append((desired_stage, "", 0, None, None, None, 0))
-            self._emit_hud_calls_unlocked(calls)
-
-    def _sync_main_hud_after_silent_end(self, *, allow_during_stopping: bool = False) -> str:
-        """Restore active background HUD or hide a stale visible main HUD without emitting toasts or beeps."""
-        with self._hud_lock:
-            calls: list[tuple[str, str, int, str | None, bool | None, bool | None, int]] = []
-            with self._lock:
-                cur_state = self._recompute_state_locked()
-                vis_bg = self._derive_bg_stage_locked(visible_only=True)
-                rec_busy = (
-                    self._recording_active
-                    if allow_during_stopping
-                    else (self._recording_active or self._stopping_capture)
-                )
-                if not self._stop_evt.is_set() and not rec_busy:
-                    if vis_bg:
-                        if self._main_hud_state != vis_bg:
-                            calls.append((vis_bg, "", 0, None, None, None, 0))
-                    elif self._main_hud_visible:
-                        calls.append(("hide", "", 0, None, None, None, 0))
-                    for st_n, _, _, lyr_n, clr_m_n, _, _ in calls:
-                        self._update_main_hud_visibility_locked(st_n, layer=lyr_n, clear_main=clr_m_n)
-            self._emit_hud_calls_unlocked(calls)
-        return cur_state
-
-    def _emit_recording_cancel_hud(self, *, show_cancelled_toast: bool) -> str:
-        with self._hud_lock:
-            calls: list[tuple[str, str, int, str | None, bool | None, bool | None, int]] = []
-            with self._lock:
-                cur_state = self._recompute_state_locked()
-                vis_bg = self._derive_bg_stage_locked(visible_only=True)
-                rec_busy = self._recording_active or self._stopping_capture
-                if not self._stop_evt.is_set() and not rec_busy:
-                    if show_cancelled_toast:
-                        if vis_bg:
-                            if self._main_hud_state != vis_bg:
-                                calls.append((vis_bg, "", 0, None, None, True, 0))
-                            calls.append(("cancelled", "", 0, None, False, None, 0))
-                        else:
-                            calls.append(("cancelled", "", 0, None, True, None, 0))
-                    else:
-                        calls.append(((vis_bg if vis_bg else "hide"), "", 0, None, None, True, 0))
-                    for st_n, _, _, lyr_n, clr_m_n, _, _ in calls:
-                        self._update_main_hud_visibility_locked(st_n, layer=lyr_n, clear_main=clr_m_n)
-            self._emit_hud_calls_unlocked(calls)
-        return cur_state
-
-    def _emit_capture_error_hud(
-        self,
-        *,
-        cur_seq: int,
-        toast_state: str,
-        hud_text: str = "",
-        duration_ms: int = 0,
-        restore_main_if_needed: bool = True,
-        clear_main_if_idle: bool = True,
-    ) -> None:
-        with self._hud_lock:
-            calls: list[tuple[str, str, int, str | None, bool | None, bool | None, int]] = []
-            with self._lock:
-                if not self._stop_evt.is_set():
-                    rec_busy = self._recording_active or self._stopping_capture
-                    vis_bg = self._derive_bg_stage_locked(visible_only=True)
-                    still_cur = not rec_busy and self._rec_seq_id == cur_seq
-                    if rec_busy:
-                        pass
-                    elif vis_bg:
-                        if restore_main_if_needed and self._main_hud_state != vis_bg:
-                            calls.append((vis_bg, "", 0, None, None, None, 0))
-                        calls.append((toast_state, hud_text, duration_ms, None, False, None, 0))
-                    elif still_cur:
-                        clr_m = True if clear_main_if_idle else bool(self._main_hud_visible)
-                        calls.append((toast_state, hud_text, duration_ms, None, clr_m, None, 0))
-                    for st_n, _, _, lyr_n, clr_m_n, _, _ in calls:
-                        self._update_main_hud_visibility_locked(st_n, layer=lyr_n, clear_main=clr_m_n)
-            self._emit_hud_calls_unlocked(calls)
 
     def _on_recorder_recovered(self, gap_ms: int = 0, *, seq_id: int | None = None) -> None:
         norm_gap = max(0, int(gap_ms or 0))
@@ -966,7 +974,7 @@ class VoiceInputDaemon:
             self._rec_recovery_count += 1
             self._rec_recovery_gap_ms += norm_gap
             if not self._cur_silent_hud and norm_gap >= 250:
-                if self._rec_hud_ready_seq == rec_seq:
+                if self._capture_phase == "live" and self._last_main_hud.state == "recording":
                     emit_toast = True
                 else:
                     self._pending_recovery_toast_seq = rec_seq
@@ -1070,11 +1078,11 @@ class VoiceInputDaemon:
                 lost_snap = self._record_result_locked(lr_lost)
             self._append_diag(lost_snap)
             if not eff_silent:
-                self._emit_capture_error_hud(
-                    cur_seq=cur_seq,
-                    toast_state=toast_st,
-                    duration_ms=toast_dur,
-                    restore_main_if_needed=True,
+                self._sync_hud(
+                    event_state=toast_st,
+                    event_duration_ms=toast_dur,
+                    only_if_seq=cur_seq,
+                    skip_if_capture_busy=True,
                 )
                 self.platform.beep("error")
             return {"ok": False, "skipped_reason": lr_lost["skipped_reason"], "seq_id": cur_seq}
@@ -1093,7 +1101,8 @@ class VoiceInputDaemon:
             origin_probe=origin_probe_snap,
             origin_cancel_token=origin_tok_snap,
         )
-        with self._queue_cv:
+        self._prepare_utterance_hooks(task)
+        with self._commit_cv:
             self._capture_phase = "idle"
             self._stopping_capture = False
             self._stopping_silent_hud = False
@@ -1101,21 +1110,25 @@ class VoiceInputDaemon:
                 self._recompute_state_locked()
                 if origin_tok_snap is not None:
                     origin_tok_snap.cancel("shutdown")
-                return {"ok": False, "ignored": "stopping", "seq_id": cur_seq}
-            if self._rec_seq_id == cur_seq:
-                self._recorder_lost_seq = cur_seq
-                self._recorder_lost_start_ts = lost_start_ts
-                self._recorder_lost_ts = lost_ts
-                self._recorder_lost_stop_absorbed = False
-            self._enqueue_utterance_locked(task)
-            self._recompute_state_locked()
+                stopping_abort = True
+            else:
+                stopping_abort = False
+                if self._rec_seq_id == cur_seq:
+                    self._recorder_lost_seq = cur_seq
+                    self._recorder_lost_start_ts = lost_start_ts
+                    self._recorder_lost_ts = lost_ts
+                    self._recorder_lost_stop_absorbed = False
+                self._enqueue_utterance_locked(task)
+                self._recompute_state_locked()
+        if stopping_abort:
+            self._detach_task_hooks(task)
+            return {"ok": False, "ignored": "stopping", "seq_id": cur_seq}
         if not eff_silent:
-            self._emit_capture_error_hud(
-                cur_seq=cur_seq,
-                toast_state="mic_disconnected",
-                duration_ms=3200,
-                restore_main_if_needed=True,
-                clear_main_if_idle=False,
+            self._sync_hud(
+                event_state="mic_disconnected",
+                event_duration_ms=3200,
+                only_if_seq=cur_seq,
+                skip_if_capture_busy=True,
             )
             self.platform.beep("error")
         return {"ok": True, "seq_id": cur_seq}
@@ -1198,15 +1211,15 @@ class VoiceInputDaemon:
             lr_snap = self._record_result_locked(lr)
         self._append_diag(lr_snap)
         if still_cur and not eff_silent:
-            self._emit_capture_error_hud(
-                cur_seq=cur_seq,
-                toast_state=err_hud_state,
-                hud_text=err_hud_text,
-                duration_ms=err_hud_dur,
-                restore_main_if_needed=restore_main_if_needed,
+            self._sync_hud(
+                event_state=err_hud_state,
+                event_text=err_hud_text,
+                event_duration_ms=err_hud_dur,
+                only_if_seq=cur_seq,
+                skip_if_capture_busy=True,
             )
         elif still_cur and eff_silent and sync_main_if_silent:
-            self._sync_main_hud_after_silent_end()
+            self._sync_hud(skip_if_capture_busy=True)
         if not eff_silent:
             self.platform.beep("error")
         out_err: dict[str, Any] = {"ok": False, "error": err, "state": err_state, "seq_id": cur_seq}
@@ -1677,6 +1690,7 @@ class VoiceInputDaemon:
                 self._capture_phase = "idle"
                 self._startup_session = None
                 self._startup_hud_shown = False
+                self._startup_hud_text = ""
             if is_shutdown:
                 stop_st = self._recompute_state_locked()
                 final_seq = self.seq_id
@@ -1702,10 +1716,14 @@ class VoiceInputDaemon:
         show_toast = bool(winner.show_cancelled_toast) if winner is not None else True
         is_ptt_winner = bool(winner.is_ptt_cancel) if winner is not None else False
         if not cancel_silent:
-            resume_state = self._emit_recording_cancel_hud(show_cancelled_toast=show_toast)
+            resume_state = self._sync_hud(
+                clear_toast_on_main_enter=True,
+                event_state=("cancelled" if show_toast else ""),
+                skip_if_capture_busy=True,
+            )
             self.platform.beep("error")
         elif not eff_silent:
-            resume_state = self._sync_main_hud_after_silent_end()
+            resume_state = self._sync_hud(skip_if_capture_busy=True)
         if winner is not None:
             winner_resp = (
                 {"ok": True, "state": resume_state, "seq_id": final_seq}
@@ -1909,7 +1927,7 @@ class VoiceInputDaemon:
                 else:
                     self._cur_no_paste, self._cur_silent_hud = bool(no_paste), bool(silent_hud)
                     self._rec_recovery_count, self._rec_recovery_gap_ms = 0, 0
-                    self._rec_hud_ready_seq, self._pending_recovery_toast_seq = -1, -1
+                    self._pending_recovery_toast_seq = -1
                     self._recorder_lost_seq, self._recorder_lost_ts, self._recorder_lost_stop_absorbed = -1, -1e9, False
                     self._recorder_lost_start_ts = -1e9
                     self._auto_stop_seq, self._auto_stop_ts, self._auto_stop_absorbed = -1, -1e9, False
@@ -2034,8 +2052,10 @@ class VoiceInputDaemon:
             )
             cancel_silent = bool(eff_silent or queued_head_cancel.payload.get("silent_hud"))
             if not cancel_silent:
-                resume_state = self._emit_recording_cancel_hud(
-                    show_cancelled_toast=not is_ptt_head
+                resume_state = self._sync_hud(
+                    clear_toast_on_main_enter=True,
+                    event_state=("cancelled" if not is_ptt_head else ""),
+                    skip_if_capture_busy=True,
                 )
                 self.platform.beep("error")
             head_resp = (
@@ -2061,10 +2081,13 @@ class VoiceInputDaemon:
             self._cancel_remote_prefetch(seq_id=cancelled_rec_seq if cancelled_rec_seq > 0 else None)
             self.platform.cancel_recording()
             if not eff_silent:
-                resume_state = self._emit_recording_cancel_hud(show_cancelled_toast=False)
+                resume_state = self._sync_hud(
+                    clear_toast_on_main_enter=True,
+                    skip_if_capture_busy=True,
+                )
                 self.platform.beep("error")
             elif not started_silent:
-                resume_state = self._sync_main_hud_after_silent_end()
+                resume_state = self._sync_hud(skip_if_capture_busy=True)
             return {"ok": True, "state": resume_state, "seq_id": cur_seq}
 
         if mode == "start":
@@ -2181,6 +2204,7 @@ class VoiceInputDaemon:
                                 self._capture_phase = "live"
                                 self._startup_session = None
                                 self._startup_hud_shown = False
+                                self._startup_hud_text = ""
                 if not committed:
                     return self._finish_aborted_startup(
                         startup_sess,
@@ -2199,28 +2223,10 @@ class VoiceInputDaemon:
                     return {"ok": False, "ignored": "stopping", "state": stop_st, "seq_id": cur_seq}
 
                 if not eff_silent:
-                    with self._hud_lock:
-                        rec_hud_calls: list[
-                            tuple[str, str, int, str | None, bool | None, bool | None, int]
-                        ] = []
-                        with self._lock:
-                            if (
-                                not self._stop_evt.is_set()
-                                and self._recording_active
-                                and self._recording_seq_id == cur_seq
-                            ):
-                                bg_cnt = self._visible_inflight_count_locked()
-                                self._update_main_hud_visibility_locked(
-                                    "recording", bg_count=bg_cnt
-                                )
-                                rec_hud_calls.append(
-                                    ("recording", "", 0, None, None, True, bg_cnt)
-                                )
-                        self._emit_hud_calls_unlocked(rec_hud_calls)
+                    self._sync_hud(clear_toast_on_main_enter=True)
                 flush_rec_toast = False
                 with self._lock:
                     if self._recording_active and self._recording_seq_id == cur_seq:
-                        self._rec_hud_ready_seq = cur_seq
                         flush_rec_toast = (
                             self._pending_recovery_toast_seq == cur_seq and not eff_silent
                         )
@@ -2299,24 +2305,8 @@ class VoiceInputDaemon:
         self._cancel_max_duration_timer()
         self._cancel_startup_hud_timer()
         stop_rec_lost = False
-        if not eff_silent and not self._stop_evt.is_set():
-            with self._hud_lock:
-                stop_hud_calls: list[
-                    tuple[str, str, int, str | None, bool | None, bool | None, int]
-                ] = []
-                with self._lock:
-                    if not self._stop_evt.is_set():
-                        eff_stop_stage = (
-                            self._derive_bg_stage_locked(visible_only=True) or "recognizing"
-                        )
-                        if self._main_hud_state != eff_stop_stage:
-                            self._update_main_hud_visibility_locked(eff_stop_stage)
-                            stop_hud_calls.append(
-                                (eff_stop_stage, "", 0, None, None, None, 0)
-                            )
-                self._emit_hud_calls_unlocked(stop_hud_calls)
-        elif not started_silent and not self._stop_evt.is_set():
-            self._sync_main_hud_after_silent_end(allow_during_stopping=True)
+        if not self._stop_evt.is_set() and (not eff_silent or not started_silent):
+            self._sync_hud()
         def _mark_auto_stop_done() -> None:
             if expected_seq_id is None:
                 return
@@ -2363,7 +2353,8 @@ class VoiceInputDaemon:
             origin_probe=origin_probe_snap,
             origin_cancel_token=origin_tok_snap,
         )
-        with self._queue_cv:
+        self._prepare_utterance_hooks(task)
+        with self._commit_cv:
             self._capture_phase = "idle"
             self._stopping_capture = False
             self._stopping_silent_hud = False
@@ -2371,9 +2362,14 @@ class VoiceInputDaemon:
                 if origin_tok_snap is not None:
                     origin_tok_snap.cancel("shutdown")
                 stop_out_state = self._recompute_state_locked()
-                return {"ok": False, "ignored": "stopping", "state": stop_out_state, "seq_id": cur_seq}
-            self._enqueue_utterance_locked(task)
-            out_state = self._recompute_state_locked()
+                stopping_abort = True
+            else:
+                stopping_abort = False
+                self._enqueue_utterance_locked(task)
+                out_state = self._recompute_state_locked()
+        if stopping_abort:
+            self._detach_task_hooks(task)
+            return {"ok": False, "ignored": "stopping", "state": stop_out_state, "seq_id": cur_seq}
         return {"ok": True, "state": out_state, "seq_id": cur_seq}
 
     def _enqueue_cancel_cmd(
@@ -2551,10 +2547,14 @@ class VoiceInputDaemon:
             self._cancel_remote_prefetch(seq_id=cancelled_rec_seq)
             self.platform.cancel_recording()
             if not eff_rec_silent:
-                resume_state = self._emit_recording_cancel_hud(show_cancelled_toast=True)
+                resume_state = self._sync_hud(
+                    clear_toast_on_main_enter=True,
+                    event_state="cancelled",
+                    skip_if_capture_busy=True,
+                )
                 self.platform.beep("error")
             elif not started_rec_silent:
-                resume_state = self._sync_main_hud_after_silent_end()
+                resume_state = self._sync_hud(skip_if_capture_busy=True)
             return {
                 "ok": True,
                 "cancelled_recording": cancelled_rec_seq,
@@ -2572,22 +2572,47 @@ class VoiceInputDaemon:
             otok = tok_to_task[tok].origin_cancel_token
             if otok is not None:
                 otok.cancel("cancelled")
-        cancelled_ids = [tok_to_task[tok].seq_id for tok in cancelled_toks]
+        cancelled_tasks = [tok_to_task[tok] for tok in cancelled_toks]
+        cancelled_ids = [t.seq_id for t in cancelled_tasks]
         committed_ids = [tok_to_task[tok].seq_id for tok in committed_toks]
         for cid in cancelled_ids:
             self._cancel_remote_prefetch(seq_id=cid)
-        any_visible_cancelled = any(not tok_to_task[tok].silent_hud for tok in cancelled_toks)
-        cancelled_set = set(cancelled_ids)
+        any_visible_cancelled = any(not t.silent_hud for t in cancelled_tasks)
 
-        with self._queue_cv:
+        immediate_finalize: list[_QueuedUtterance] = []
+        wait_stage1_ids: set[int] = set()
+        with self._commit_cv:
+            for t in cancelled_tasks:
+                if t.outcome_claimed:
+                    continue
+                if not t.claimed:
+                    t.claimed = True
+                    t.commit_done = True
+                    if t in self._pipeline_tasks:
+                        self._pipeline_tasks.remove(t)
+                    immediate_finalize.append(t)
+                elif t.stage == "refining":
+                    t.commit_done = True
+                    if t in self._pipeline_tasks:
+                        self._pipeline_tasks.remove(t)
+                    immediate_finalize.append(t)
+                else:
+                    wait_stage1_ids.add(t.seq_id)
             resume_state = self._recompute_state_locked()
-            self._queue_cv.notify_all()
-            if cancelled_set and not self._has_uncancelled_ahead_locked(cancelled_set):
-                self._queue_cv.wait_for(
-                    lambda: self._stop_evt.is_set() or not self._any_seq_present_locked(cancelled_set),
+            self._commit_cv.notify_all()
+
+        for t in immediate_finalize:
+            self._finalize_cancelled_utterance(t)
+            self._detach_task_hooks(t)
+
+        with self._commit_cv:
+            if wait_stage1_ids and not self._has_uncancelled_ahead_locked(wait_stage1_ids):
+                self._commit_cv.wait_for(
+                    lambda: self._stop_evt.is_set()
+                    or not self._any_seq_present_locked(wait_stage1_ids),
                     timeout=0.25,
                 )
-                resume_state = self._recompute_state_locked()
+            resume_state = self._recompute_state_locked()
             cur_seq_now = self.seq_id
 
         if not cancelled_ids:
@@ -2601,46 +2626,10 @@ class VoiceInputDaemon:
             }
 
         if any_visible_cancelled:
-            with self._hud_lock:
-                cancel_calls: list[tuple[str, str, int, str | None, bool | None, bool | None, int]] = []
-                with self._lock:
-                    cur_rec = self._recording_active and not self._stopping_capture
-                    cur_stopping = self._stopping_capture and not self._stopping_silent_hud
-                    cur_vis_bg = self._derive_bg_stage_locked(visible_only=True)
-                    cur_vis_cnt = self._visible_inflight_count_locked()
-                    self._recompute_state_locked()
-                    if not self._stop_evt.is_set():
-                        if cur_rec:
-                            if (
-                                not self._cur_silent_hud
-                                and self._main_hud_state == "recording"
-                                and cur_vis_cnt != self._main_hud_bg_count
-                            ):
-                                cancel_calls.append(("recording", "", 0, None, None, False, cur_vis_cnt))
-                            if not silent_hud:
-                                cancel_calls.append(("cancelled", "", 0, None, False, None, 0))
-                        elif not silent_hud:
-                            if cur_stopping:
-                                cancel_calls.append(("cancelled", "", 0, None, False, None, 0))
-                            elif cur_vis_bg:
-                                if self._main_hud_state != cur_vis_bg:
-                                    cancel_calls.append((cur_vis_bg, "", 0, None, None, None, 0))
-                                cancel_calls.append(("cancelled", "", 0, None, False, None, 0))
-                            else:
-                                cancel_calls.append(("cancelled", "", 0, None, True, None, 0))
-                        else:
-                            if cur_stopping:
-                                pass
-                            elif cur_vis_bg:
-                                if self._main_hud_state != cur_vis_bg:
-                                    cancel_calls.append((cur_vis_bg, "", 0, None, None, None, 0))
-                            elif self._main_hud_visible:
-                                cancel_calls.append(("hide", "", 0, None, None, None, 0))
-                        for st_n, _, _, lyr_n, clr_m_n, _, bg_n in cancel_calls:
-                            self._update_main_hud_visibility_locked(
-                                st_n, layer=lyr_n, clear_main=clr_m_n, bg_count=bg_n
-                            )
-                self._emit_hud_calls_unlocked(cancel_calls)
+            self._sync_hud(
+                event_state=("cancelled" if not silent_hud else ""),
+                event_silent=False,
+            )
 
         return {
             "ok": True,
@@ -2796,41 +2785,223 @@ class VoiceInputDaemon:
             task.saved_audio = str(saved) if saved is not None else ""
             return task.saved_audio
 
-    def _utterance_worker_loop(self) -> None:
+    def _can_commit_locked(self, task: _QueuedUtterance) -> bool:
+        if self._stop_evt.is_set() or task.cancel_token.is_cancelled():
+            return True
+        for prev in self._pipeline_tasks:
+            if prev is task:
+                return True
+            if not (prev.commit_done or prev.cancel_token.is_cancelled()):
+                return False
+        return True
+
+    def _pipeline_worker_loop(self, worker_idx: int) -> None:
+        _ = worker_idx
         while True:
-            with self._queue_cv:
-                while not self._stop_evt.is_set() and (
-                    not self._utterance_queue
-                    or (
-                        self._stage2_active_count >= self.MAX_STAGE2_CONCURRENCY
-                        and not self._utterance_queue[0].cancel_token.is_cancelled()
-                    )
-                ):
-                    self._queue_cv.wait()
+            task: _QueuedUtterance | None = None
+            with self._commit_cv:
+                while not self._stop_evt.is_set():
+                    for cand in self._pipeline_tasks:
+                        if not cand.claimed:
+                            cand.claimed = True
+                            task = cand
+                            break
+                    if task is not None:
+                        break
+                    self._commit_cv.wait()
                 if self._stop_evt.is_set():
-                    self._active_task = None
                     self._recompute_state_locked()
-                    self._queue_cv.notify_all()
+                    self._commit_cv.notify_all()
                     return
-                task = self._utterance_queue.popleft()
-                self._active_task = task
+                self._active_workers += 1
                 self._recompute_state_locked()
-            if not task.silent_hud and not self._stop_evt.is_set() and not task.cancel_token.is_cancelled():
-                self._maybe_emit_bg_main_hud("recognizing")
-            self._run_stage1_for_utterance(task)
+            assert task is not None
+            try:
+                self.run_utterance(task)
+            finally:
+                with self._commit_cv:
+                    self._active_workers = max(0, self._active_workers - 1)
+                    self._recompute_state_locked()
+                    self._commit_cv.notify_all()
 
-    def _push_completed_stage1_slot(self, slot: _CommitSlot) -> None:
-        slot.done_evt.set()
-        with self._queue_cv:
-            if self._active_task is slot.task:
-                self._active_task = None
-            if self._stop_evt.is_set():
+    def _finalize_cancelled_utterance(
+        self,
+        task: _QueuedUtterance,
+        *,
+        st: _Stage1State | None = None,
+        sync_hud_after: bool = False,
+    ) -> bool:
+        with self._commit_cv:
+            if task.outcome_claimed:
+                return False
+            task.outcome_claimed = True
+            task.commit_done = True
+            if task in self._pipeline_tasks:
+                self._pipeline_tasks.remove(task)
+            eff_st = st if st is not None else task.st
+            self._recompute_state_locked()
+            self._commit_cv.notify_all()
+        if self._stop_evt.is_set() or task.cancel_token.reason == "shutdown":
+            return False
+        if eff_st is None:
+            now_ts = time.time()
+            eff_st = _Stage1State(
+                t_total0=time.monotonic(),
+                queue_wait_ms=max(0, int(round((self.clock_fn() - task.enqueued_ts) * 1000))),
+                win=task.origin_win,
+                utterance_id=generate_utterance_id(now_ts),
+                record_ts=now_ts,
+                record_ts_iso=format_local_iso_ts(now_ts),
+            )
+        saved_p = self._stash_task_wav_once(
+            task,
+            gate=eff_st.gate,
+            snap=eff_st.snap,
+            win=eff_st.win,
+            workspace_cwd=eff_st.workspace_cwd,
+            allow_during_shutdown=(task.cancel_token.reason == "cancelled"),
+        )
+        res_c = _make_pipeline_result(
+            task.seq_id,
+            task.audio_source,
+            eff_st,
+            skipped_reason="cancelled",
+            saved_audio=saved_p,
+        )
+        summary = self._build_summary(
+            task.seq_id,
+            res_c,
+            dry_run=task.no_paste,
+            recorder_lost=task.recorder_lost,
+            recovery_count=task.recovery_count,
+            recovery_gap_ms=task.recovery_gap_ms,
+            audio_error=task.audio_error,
+        )
+        summary.setdefault("id", generate_utterance_id())
+        summary.setdefault("ts", format_local_iso_ts())
+        self._append_diag(summary)
+        with self._commit_cv:
+            self._record_result_locked(summary, allow_older_seq=False)
+            self._recompute_state_locked()
+            self._commit_cv.notify_all()
+        if sync_hud_after:
+            self._sync_hud()
+        return True
+
+    def _format_commit_hud_text(
+        self,
+        st: _Stage1State,
+        summary: Mapping[str, Any],
+        hud_st: str,
+    ) -> str:
+        if hud_st == "copied":
+            paste_reason = str(summary.get("paste_reason") or "")
+            low_pr = paste_reason.strip().lower()
+            if any(
+                tok in low_pr
+                for tok in (
+                    "accessibility_denied",
+                    "automation_denied",
+                    "hotkey_held",
+                    "key_held",
+                    "manual_paste",
+                    "focus_unknown",
+                    "send_input_failed",
+                )
+            ):
+                return format_copied_hud_text(
+                    paste_reason,
+                    _resolve_effective_ui_language(
+                        self.cfg, env=self.env, platform=self.platform
+                    ),
+                )
+        elif hud_st == "empty" and str(summary.get("skipped_reason") or "").strip().lower() == "too_short":
+            return format_too_short_hud_text(
+                _resolve_effective_ui_language(
+                    self.cfg, env=self.env, platform=self.platform
+                )
+            )
+        elif hud_st == "refiner_fallback":
+            return format_refiner_fallback_hud_text(
+                str(summary.get("refiner_warning") or ""),
+                copied_only=bool(not summary.get("pasted") and summary.get("clipboard")),
+                lang=_resolve_effective_ui_language(
+                    self.cfg, env=self.env, platform=self.platform
+                ),
+            )
+        elif hud_st in ("error", "error_retry"):
+            err_str = str(summary.get("error") or "")
+            lang_eff = _resolve_effective_ui_language(
+                self.cfg, env=self.env, platform=self.platform
+            )
+            saved_retry = hud_st == "error_retry"
+            if (
+                st.asr_res is None
+                and _classify_upstream_error(err_str) in ("auth", "quota")
+                and self._has_config_drifted()
+            ):
+                return format_config_drift_hud_text(
+                    saved_for_retry=saved_retry,
+                    lang=lang_eff,
+                )
+            return format_asr_error_hud_text(
+                err_str,
+                saved_for_retry=saved_retry,
+                lang=lang_eff,
+            )
+        return ""
+
+    def _publish_utterance_outcome(
+        self,
+        task: _QueuedUtterance,
+        st: _Stage1State,
+        outcome: tuple[dict[str, Any], str, int, str],
+    ) -> None:
+        summary, hud_st, hud_dur_ms, beep_k = outcome
+        summary.setdefault("id", generate_utterance_id())
+        summary.setdefault("ts", format_local_iso_ts())
+        self._append_diag(summary)
+        if self._stop_evt.is_set():
+            with self._commit_cv:
+                task.outcome_claimed = True
+                task.commit_done = True
+                if task in self._pipeline_tasks:
+                    self._pipeline_tasks.remove(task)
+                self._record_result_locked(summary)
                 self._recompute_state_locked()
-                self._queue_cv.notify_all()
-                return
-            self._enqueue_commit_slot_locked(slot)
+                self._commit_cv.notify_all()
+            return
+        copied_hud_text = self._format_commit_hud_text(st, summary, hud_st)
+        play_beep = ""
+        with self._hud_lock:
+            hud_calls: list[HudCall] = []
+            with self._commit_cv:
+                task.outcome_claimed = True
+                task.commit_done = True
+                if task in self._pipeline_tasks:
+                    self._pipeline_tasks.remove(task)
+                rec_active = self._recording_active or self._stopping_capture
+                self._recompute_state_locked()
+                self._record_result_locked(summary)
+                self._commit_cv.notify_all()
+                if not self._stop_evt.is_set():
+                    desired = self._derive_main_hud_locked()
+                    hud_calls, self._last_main_hud = plan_main_hud_transition(
+                        self._last_main_hud,
+                        desired,
+                        rec_active=rec_active,
+                        event_state=hud_st,
+                        event_text=copied_hud_text,
+                        event_duration_ms=hud_dur_ms,
+                        event_silent=task.silent_hud,
+                    )
+                    play_beep = "" if (task.silent_hud or rec_active) else beep_k
+            self._emit_hud_calls_unlocked(hud_calls)
+        if play_beep:
+            self.platform.beep(play_beep)
 
-    def _run_stage1_for_utterance(self, task: _QueuedUtterance) -> None:
+    def run_utterance(self, task: _QueuedUtterance) -> None:
+        """Execute one utterance end-to-end on a single linear pipeline worker thread."""
         q_wait_ms = max(0, int(round((self.clock_fn() - task.enqueued_ts) * 1000)))
         now_ts = time.time()
         st = _Stage1State(
@@ -2841,346 +3012,186 @@ class VoiceInputDaemon:
             record_ts=now_ts,
             record_ts_iso=format_local_iso_ts(now_ts),
         )
-        slot = _CommitSlot(task=task, st=st)
         cancel_fn = lambda: self._stop_evt.is_set() or task.cancel_token.is_cancelled()
         reason_fn = lambda: (
             "shutdown"
             if self._stop_evt.is_set()
             else ((task.cancel_token.reason or "cancelled") if task.cancel_token.is_cancelled() else "")
         )
-
-        if self._stop_evt.is_set():
-            with self._queue_cv:
-                if self._active_task is task:
-                    self._active_task = None
-                self._recompute_state_locked()
-                self._queue_cv.notify_all()
-            return
-
+        with self._lock:
+            task.st = st
+        stage2_ref_res: RefinerResult | None = None
+        run_exc: Exception | None = None
         try:
-            _execute_stage1(
-                st,
-                task.raw_wav,
-                cfg=self.cfg,
-                env=self.env,
-                tracker=self.tracker,
-                eff_asr=self.asr_provider,
-                eff_refiner=self.refiner,
-                platform=self.platform,
-                origin_window=task.origin_win,
-                window_title_override=None,
-                audio_source=task.audio_source,
-                explicit_mode="auto",
-                seq_id=task.seq_id,
-                max_chunk_sec=None,
-                is_current_seq=None,
-                is_cancelled=cancel_fn,
-                cancel_token=task.cancel_token,
-                cancel_check=cancel_fn,
-                cancel_reason_fn=reason_fn,
-                archive_sink=self._register_archive_thread,
-                recorder_lost=task.recorder_lost,
-                origin_probe=task.origin_probe,
-                origin_resolve_timeout_sec=self._origin_resolve_timeout_sec,
+            if not task.silent_hud and not cancel_fn():
+                self._sync_hud()
+            _raise_if_cancelled(
+                task.cancel_token, cancel_check=cancel_fn, cancel_reason_fn=reason_fn
             )
-            task.origin_win = st.win
-            if st.skipped_reason:
-                if task.origin_cancel_token is not None:
-                    task.origin_cancel_token.cancel(st.skipped_reason)
-                self._push_completed_stage1_slot(slot)
-                return
-            assert st.asr_res is not None
-            if not _will_run_stage2_refiner(self.cfg, self.refiner, st.asr_res):
-                slot.stage2_ref_res = _execute_stage2_refine(
+
+            # 1. Audio gate (lock-free, CPU-only)
+            try:
+                gate_ok = _execute_audio_gate(
                     st,
-                    refiner=self.refiner,
-                    tracker=self.tracker,
-                    is_cancelled=cancel_fn,
+                    task.raw_wav,
+                    cfg=self.cfg,
+                    platform=self.platform,
+                    audio_source=task.audio_source,
                     cancel_token=task.cancel_token,
+                    cancel_check=cancel_fn,
                     cancel_reason_fn=reason_fn,
+                    recorder_lost=task.recorder_lost,
                 )
-                self._push_completed_stage1_slot(slot)
-                return
-        except OperationCancelled as cancel_exc:
-            st.skipped_reason = cancel_exc.reason or reason_fn() or "cancelled"
-            if task.origin_cancel_token is not None:
-                task.origin_cancel_token.cancel(st.skipped_reason)
-            self._push_completed_stage1_slot(slot)
-            return
-        except Exception as exc:
-            if rsn := reason_fn():
-                st.skipped_reason = rsn
-            else:
-                slot.exc = exc
-            self._push_completed_stage1_slot(slot)
-            return
+            except Exception as exc:
+                if rsn := reason_fn():
+                    raise OperationCancelled(rsn) from None
+                run_exc = exc
+                gate_ok = False
 
-        # Hand off to bounded concurrent Stage 2 (outside Stage 1 try/except so slot is never double-enqueued)
-        th_s2 = threading.Thread(
-            target=self._run_stage2_slot,
-            args=(slot,),
-            name=f"avi-stage2-{task.seq_id}",
-            daemon=True,
-        )
-        with self._queue_cv:
-            while (
-                not self._stop_evt.is_set()
-                and not task.cancel_token.is_cancelled()
-                and self._stage2_active_count >= self.MAX_STAGE2_CONCURRENCY
-            ):
-                self._queue_cv.wait(timeout=0.05)
-            if self._active_task is task:
-                self._active_task = None
-            if self._stop_evt.is_set():
-                self._recompute_state_locked()
-                self._queue_cv.notify_all()
-                return
-            if task.cancel_token.is_cancelled():
-                st.skipped_reason = reason_fn() or "cancelled"
-                slot.done_evt.set()
-                self._enqueue_commit_slot_locked(slot)
-                return
-            slot.stage = "refining"
-            task.cancel_token.bind_event(slot.done_evt)
-            self._stage2_active_count += 1
-            self._stage2_slots.add(slot)
-            self._stage2_threads = {t for t in self._stage2_threads if t.is_alive()}
-            self._stage2_threads.add(th_s2)
-            self._enqueue_commit_slot_locked(slot)
-
-        if not task.silent_hud and not cancel_fn():
-            self._maybe_emit_bg_main_hud("refining")
-
-        try:
-            th_s2.start()
-        except Exception as start_exc:
-            slot.exc = start_exc
-            task.cancel_token.unbind_event(slot.done_evt)
-            slot.done_evt.set()
-            with self._queue_cv:
-                self._stage2_active_count = max(0, self._stage2_active_count - 1)
-                self._stage2_slots.discard(slot)
-                self._stage2_threads.discard(th_s2)
-                self._queue_cv.notify_all()
-            return
-
-    def _run_stage2_slot(self, slot: _CommitSlot) -> None:
-        task = slot.task
-        st = slot.st
-        cancel_fn = lambda: self._stop_evt.is_set() or task.cancel_token.is_cancelled()
-        reason_fn = lambda: (
-            "shutdown"
-            if self._stop_evt.is_set()
-            else ((task.cancel_token.reason or "cancelled") if task.cancel_token.is_cancelled() else "")
-        )
-        try:
-            slot.stage2_ref_res = _execute_stage2_refine(
-                st,
-                refiner=self.refiner,
-                tracker=self.tracker,
-                is_cancelled=cancel_fn,
-                cancel_token=task.cancel_token,
-                cancel_reason_fn=reason_fn,
-            )
-        except OperationCancelled as cancel_exc:
-            if not st.skipped_reason:
-                st.skipped_reason = cancel_exc.reason or reason_fn() or "cancelled"
-        except Exception as exc:
-            if not cancel_fn():
-                slot.exc = exc
-        finally:
-            task.cancel_token.unbind_event(slot.done_evt)
-            slot.done_evt.set()
-            with self._queue_cv:
-                self._stage2_active_count = max(0, self._stage2_active_count - 1)
-                self._stage2_slots.discard(slot)
-                self._stage2_threads.discard(threading.current_thread())
-                self._queue_cv.notify_all()
-
-    def _finalize_commit_slot(self, slot: _CommitSlot) -> tuple[dict[str, Any], str, int, str] | None:
-        task, st = slot.task, slot.st
-        return finalize_commit_slot_outcome(
-            task=task,
-            st=st,
-            slot_exc=slot.exc,
-            stage2_ref_res=slot.stage2_ref_res,
-            stop_evt=self._stop_evt,
-            platform=self.platform,
-            tracker=self.tracker,
-            env=self.env,
-            asr_provider=self.asr_provider,
-            refiner=self.refiner,
-            redact_fn=self._redact,
-            summarize_fn=lambda res: self._build_summary(
-                task.seq_id,
-                res,
-                dry_run=task.no_paste,
-                recorder_lost=task.recorder_lost,
-                recovery_count=task.recovery_count,
-                recovery_gap_ms=task.recovery_gap_ms,
-                audio_error=task.audio_error,
-            ),
-            stash_fn=lambda: self._stash_task_wav_once(
-                task, gate=st.gate, snap=st.snap, win=st.win, workspace_cwd=st.workspace_cwd
-            ),
-            deliver_fn=lambda t, txt, win, ver: self._deliver_for_utterance(
-                t, txt, win, same_window_verifier=ver
-            ),
-            on_archive_ready=lambda res_ok: _maybe_spawn_utterance_archive(
-                cfg=self.cfg,
-                env=self.env,
-                raw_wav=task.raw_wav,
-                st=st,
-                res=res_ok,
-                audio_source=task.audio_source,
-                archive_sink=self._register_archive_thread,
-                creds=self.creds,
-                stop_evt=self._stop_evt,
-            ),
-        )
-
-    def _commit_worker_loop(self) -> None:
-        while True:
-            with self._queue_cv:
-                while not self._stop_evt.is_set() and not self._commit_queue:
-                    self._queue_cv.wait()
-                if self._stop_evt.is_set():
-                    self._recompute_state_locked()
-                    self._queue_cv.notify_all()
-                    return
-                slot = self._commit_queue[0]
-
-            while not self._stop_evt.is_set() and not slot.done_evt.wait(timeout=0.05):
-                pass
-
-            if self._stop_evt.is_set():
-                with self._queue_cv:
-                    self._recompute_state_locked()
-                    self._queue_cv.notify_all()
-                return
-
-            outcome = self._finalize_commit_slot(slot)
-            if outcome is None:
-                with self._queue_cv:
-                    if self._commit_queue and self._commit_queue[0] is slot:
-                        self._commit_queue.popleft()
-                    self._recompute_state_locked()
-                    self._queue_cv.notify_all()
-                if self._stop_evt.is_set():
-                    return
-                continue
-
-            summary, hud_st, hud_dur_ms, beep_k = outcome
-            summary.setdefault("id", generate_utterance_id())
-            summary.setdefault("ts", format_local_iso_ts())
-            self._append_diag(summary)
-            if self._stop_evt.is_set():
-                with self._queue_cv:
-                    if self._commit_queue and self._commit_queue[0] is slot:
-                        self._commit_queue.popleft()
-                    self._record_result_locked(summary)
-                    self._recompute_state_locked()
-                    self._queue_cv.notify_all()
-                return
-            copied_hud_text = ""
-            if hud_st == "copied":
-                paste_reason = str(summary.get("paste_reason") or "")
-                low_pr = paste_reason.strip().lower()
-                if any(
-                    tok in low_pr
-                    for tok in (
-                        "accessibility_denied",
-                        "automation_denied",
-                        "hotkey_held",
-                        "key_held",
-                        "manual_paste",
-                        "focus_unknown",
-                        "send_input_failed",
+            # 2. Stage 1 serialized under self._stage1_lock (origin -> context -> ASR)
+            if gate_ok and run_exc is None and not st.skipped_reason:
+                with self._commit_cv:
+                    while (
+                        self._stage1_active
+                        and not self._stop_evt.is_set()
+                        and not task.cancel_token.is_cancelled()
+                    ):
+                        self._commit_cv.wait()
+                    _raise_if_cancelled(
+                        task.cancel_token, cancel_check=cancel_fn, cancel_reason_fn=reason_fn
                     )
-                ):
-                    copied_hud_text = format_copied_hud_text(
-                        paste_reason,
-                        _resolve_effective_ui_language(
-                            self.cfg, env=self.env, platform=self.platform
-                        ),
-                    )
-            elif hud_st == "empty" and str(summary.get("skipped_reason") or "").strip().lower() == "too_short":
-                copied_hud_text = format_too_short_hud_text(
-                    _resolve_effective_ui_language(
-                        self.cfg, env=self.env, platform=self.platform
-                    )
-                )
-            elif hud_st == "refiner_fallback":
-                copied_hud_text = format_refiner_fallback_hud_text(
-                    str(summary.get("refiner_warning") or ""),
-                    copied_only=bool(not summary.get("pasted") and summary.get("clipboard")),
-                    lang=_resolve_effective_ui_language(
-                        self.cfg, env=self.env, platform=self.platform
-                    ),
-                )
-            elif hud_st in ("error", "error_retry"):
-                err_str = str(summary.get("error") or "")
-                lang_eff = _resolve_effective_ui_language(
-                    self.cfg, env=self.env, platform=self.platform
-                )
-                saved_retry = hud_st == "error_retry"
-                if (
-                    slot.st.asr_res is None
-                    and _classify_upstream_error(err_str) in ("auth", "quota")
-                    and self._has_config_drifted()
-                ):
-                    copied_hud_text = format_config_drift_hud_text(
-                        saved_for_retry=saved_retry,
-                        lang=lang_eff,
-                    )
-                else:
-                    copied_hud_text = format_asr_error_hud_text(
-                        err_str,
-                        saved_for_retry=saved_retry,
-                        lang=lang_eff,
-                    )
-
-            task = slot.task
-            play_beep = ""
-            with self._hud_lock:
-                hud_calls: list[tuple[str, str, int, str | None, bool | None, bool | None, int]] = []
-                with self._queue_cv:
-                    if self._commit_queue and self._commit_queue[0] is slot:
-                        self._commit_queue.popleft()
-                    next_vis_stage = self._derive_bg_stage_locked(visible_only=True)
-                    vis_inflight = self._visible_inflight_count_locked()
-                    rec_active = self._recording_active or self._stopping_capture
-                    self._recompute_state_locked()
-                    self._record_result_locked(summary)
-                    self._queue_cv.notify_all()
-                    if not self._stop_evt.is_set():
-                        hud_calls, play_beep = plan_commit_hud_calls(
-                            silent_hud=task.silent_hud,
-                            rec_active=rec_active,
-                            recording_active=self._recording_active,
-                            stopping_capture=self._stopping_capture,
-                            cur_silent_hud=(
-                                self._stopping_silent_hud
-                                if self._stopping_capture
-                                else self._cur_silent_hud
-                            ),
-                            main_hud_state=self._main_hud_state,
-                            main_hud_visible=self._main_hud_visible,
-                            main_hud_bg_count=self._main_hud_bg_count,
-                            next_vis_stage=next_vis_stage,
-                            vis_inflight=vis_inflight,
-                            hud_st=hud_st,
-                            copied_hud_text=copied_hud_text,
-                            hud_dur_ms=hud_dur_ms,
-                            beep_k=beep_k,
+                    self._stage1_active = True
+                try:
+                    with self._stage1_lock:
+                        _execute_stage1(
+                            st,
+                            task.raw_wav,
+                            cfg=self.cfg,
+                            env=self.env,
+                            tracker=self.tracker,
+                            eff_asr=self.asr_provider,
+                            eff_refiner=self.refiner,
+                            platform=self.platform,
+                            origin_window=task.origin_win,
+                            window_title_override=None,
+                            audio_source=task.audio_source,
+                            explicit_mode="auto",
+                            seq_id=task.seq_id,
+                            max_chunk_sec=None,
+                            is_current_seq=None,
+                            is_cancelled=cancel_fn,
+                            cancel_token=task.cancel_token,
+                            cancel_check=cancel_fn,
+                            cancel_reason_fn=reason_fn,
+                            archive_sink=self._register_archive_thread,
+                            recorder_lost=task.recorder_lost,
+                            origin_probe=task.origin_probe,
+                            origin_resolve_timeout_sec=self._origin_resolve_timeout_sec,
+                            gate_done=True,
                         )
-                        for st_n, _, _, lyr_n, clr_m_n, _, bg_n in hud_calls:
-                            self._update_main_hud_visibility_locked(
-                                st_n, layer=lyr_n, clear_main=clr_m_n, bg_count=bg_n
-                            )
-                self._emit_hud_calls_unlocked(hud_calls)
-            if play_beep:
-                self.platform.beep(play_beep)
+                    task.origin_win = st.win
+                except Exception as exc:
+                    if rsn := reason_fn():
+                        raise OperationCancelled(rsn) from None
+                    run_exc = exc
+                finally:
+                    with self._commit_cv:
+                        self._stage1_active = False
+                        self._commit_cv.notify_all()
+
+            if st.skipped_reason and task.origin_cancel_token is not None:
+                task.origin_cancel_token.cancel(st.skipped_reason)
+
+            # 3. Stage 2 refine (up to N=2 concurrent workers, outside _stage1_lock)
+            if run_exc is None and not st.skipped_reason:
+                assert st.asr_res is not None
+                if _will_run_stage2_refiner(self.cfg, self.refiner, st.asr_res):
+                    with self._lock:
+                        task.stage = "refining"
+                        self._recompute_state_locked()
+                    if not task.silent_hud and not cancel_fn():
+                        self._sync_hud()
+                try:
+                    stage2_ref_res = _execute_stage2_refine(
+                        st,
+                        refiner=self.refiner,
+                        tracker=self.tracker,
+                        is_cancelled=cancel_fn,
+                        cancel_token=task.cancel_token,
+                        cancel_reason_fn=reason_fn,
+                    )
+                except Exception as exc:
+                    if rsn := reason_fn():
+                        raise OperationCancelled(rsn) from None
+                    run_exc = exc
+
+            # 4. Ordered commit gate on self._commit_cv (reusing self._lock)
+            with self._commit_cv:
+                while not self._can_commit_locked(task):
+                    self._commit_cv.wait()
+
+            # 5. Pre-commit cancel check -> try_commit() -> irreversible delivery -> archive -> HUD
+            _raise_if_cancelled(
+                task.cancel_token, cancel_check=cancel_fn, cancel_reason_fn=reason_fn
+            )
+            outcome = finalize_commit_slot_outcome(
+                task=task,
+                st=st,
+                slot_exc=run_exc,
+                stage2_ref_res=stage2_ref_res,
+                stop_evt=self._stop_evt,
+                platform=self.platform,
+                tracker=self.tracker,
+                env=self.env,
+                asr_provider=self.asr_provider,
+                refiner=self.refiner,
+                redact_fn=self._redact,
+                summarize_fn=lambda res: self._build_summary(
+                    task.seq_id,
+                    res,
+                    dry_run=task.no_paste,
+                    recorder_lost=task.recorder_lost,
+                    recovery_count=task.recovery_count,
+                    recovery_gap_ms=task.recovery_gap_ms,
+                    audio_error=task.audio_error,
+                ),
+                stash_fn=lambda: self._stash_task_wav_once(
+                    task, gate=st.gate, snap=st.snap, win=st.win, workspace_cwd=st.workspace_cwd
+                ),
+                deliver_fn=lambda t, txt, win, ver: self._deliver_for_utterance(
+                    t, txt, win, same_window_verifier=ver
+                ),
+                on_archive_ready=lambda res_ok: _maybe_spawn_utterance_archive(
+                    cfg=self.cfg,
+                    env=self.env,
+                    raw_wav=task.raw_wav,
+                    st=st,
+                    res=res_ok,
+                    audio_source=task.audio_source,
+                    archive_sink=self._register_archive_thread,
+                    creds=self.creds,
+                    stop_evt=self._stop_evt,
+                ),
+            )
+            if outcome is None:
+                return
+            if outcome[0].get("skipped_reason") == "cancelled":
+                raise OperationCancelled("cancelled")
+            self._publish_utterance_outcome(task, st, outcome)
+        except OperationCancelled as cancel_exc:
+            rsn = cancel_exc.reason or reason_fn() or "cancelled"
+            if task.origin_cancel_token is not None:
+                task.origin_cancel_token.cancel(rsn)
+            if rsn != "shutdown" and not self._stop_evt.is_set():
+                self._finalize_cancelled_utterance(task, st=st, sync_hud_after=True)
+        finally:
+            self._detach_task_hooks(task)
+            with self._commit_cv:
+                task.commit_done = True
+                if task in self._pipeline_tasks:
+                    self._pipeline_tasks.remove(task)
+                self._recompute_state_locked()
+                self._commit_cv.notify_all()
 
     def _maybe_prefetch_remote(self, win: ForegroundWindow, *, seq_id: int) -> None:
         if not self.cfg.remote.enabled or win.origin_drifted:
@@ -3253,27 +3264,29 @@ class VoiceInputDaemon:
         pending_startup_winner: _StartupCancelWaiter | None = None
         seen_ids: set[int] = set()
 
-        def _collect(task: _QueuedUtterance, slot: _CommitSlot | None = None) -> None:
+        def _collect(task: _QueuedUtterance) -> None:
             if task.seq_id in seen_ids:
                 return
             seen_ids.add(task.seq_id)
             tokens_to_abort.append(task.cancel_token)
             if task.origin_cancel_token is not None:
                 tokens_to_abort.append(task.origin_cancel_token)
+            st_cur = task.st
             inflight_candidates.append(
                 (
                     task,
-                    slot.st.gate if slot is not None else None,
-                    slot.st.snap if slot is not None else None,
-                    slot.st.win if slot is not None else task.origin_win,
-                    slot.st.workspace_cwd if slot is not None else "",
+                    st_cur.gate if st_cur is not None else None,
+                    st_cur.snap if st_cur is not None else None,
+                    st_cur.win if st_cur is not None else task.origin_win,
+                    st_cur.workspace_cwd if st_cur is not None else "",
                 )
             )
 
-        with self._queue_cv:
+        with self._commit_cv:
             if self._close_deadline is None:
                 self._close_deadline = deadline_after(DAEMON_CLOSE_BUDGET_SEC)
             self._stop_evt.set()
+            tokens_to_abort.append(self._root_cancel_token)
             if self._startup_session is not None:
                 tokens_to_abort.append(self._startup_session.startup_tok)
                 pending_startup_winner = self._startup_session.cancel_winner
@@ -3283,26 +3296,15 @@ class VoiceInputDaemon:
                 drained_capture_cmds.append(self._capture_q.popleft())
             if self._capture_thread is not None:
                 bg_threads.append(self._capture_thread)
-            for s in self._commit_queue:
-                _collect(s.task, s)
-            for s2 in self._stage2_slots:
-                _collect(s2.task, s2)
-            if self._active_task is not None:
-                _collect(self._active_task)
-            for t in self._utterance_queue:
+            for t in self._pipeline_tasks:
                 _collect(t)
-            self._utterance_queue.clear()
-            self._commit_queue.clear()
+            self._pipeline_tasks.clear()
             self._batch_unpasted_clips.clear()
             self._recompute_state_locked()
             bg_threads.extend(self._control_threads)
-            if self._worker_thread is not None:
-                bg_threads.append(self._worker_thread)
-            if self._commit_thread is not None:
-                bg_threads.append(self._commit_thread)
-            bg_threads.extend(th for th in self._stage2_threads if th.is_alive())
+            bg_threads.extend(w for w in self._pipeline_workers if w is not None)
             tokens_to_abort.extend(self._control_cancel_tokens)
-            self._queue_cv.notify_all()
+            self._commit_cv.notify_all()
             self._capture_cv.notify_all()
 
         for pcmd in drained_capture_cmds:

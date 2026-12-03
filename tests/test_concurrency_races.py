@@ -637,14 +637,11 @@ class TestConcurrencyRaces(unittest.TestCase):
                     finally:
                         stop_status_poller.set()
                         poller_th.join(timeout=1.0)
-                        w_th = daemon._worker_thread
-                        c_th = daemon._commit_thread
-                        s2_ths = list(daemon._stage2_threads)
+                        worker_ths = [th for th in daemon._pipeline_workers if th is not None]
                         daemon.close()
 
-                    for th in [w_th, c_th, *s2_ths]:
-                        if th is not None:
-                            self.assertFalse(th.is_alive(), f"Worker thread {th.name} still alive after close()")
+                    for th in worker_ths:
+                        self.assertFalse(th.is_alive(), f"Worker thread {th.name} still alive after close()")
 
                 delivered_seqs = [seq for seq, _ in plat.delivered]
                 self.assertGreaterEqual(len(delivered_seqs), 15)
@@ -700,14 +697,11 @@ class TestConcurrencyRaces(unittest.TestCase):
                             daemon2.handle_trigger("ptt_stop", win)
                         self.assertTrue(refiner2.first_entered_evt.wait(timeout=2.0))
                         with daemon2._lock:
-                            w2 = daemon2._worker_thread
-                            c2 = daemon2._commit_thread
-                            s2_ths2 = list(daemon2._stage2_threads)
-                        self.assertGreaterEqual(len(s2_ths2), 1)
+                            worker_ths2 = [th for th in daemon2._pipeline_workers if th is not None]
+                        self.assertGreaterEqual(len(worker_ths2), 1)
                         daemon2.close()
-                        for th in [w2, c2, *s2_ths2]:
-                            if th is not None:
-                                self.assertFalse(th.is_alive(), f"Thread {th.name} leaked after close()")
+                        for th in worker_ths2:
+                            self.assertFalse(th.is_alive(), f"Thread {th.name} leaked after close()")
                 finally:
                     daemon2.close()
             finally:
@@ -2826,7 +2820,7 @@ class TestBatch1BConcurrencyFixes(unittest.TestCase):
                 self.assertFalse(stop_out[0]["ok"])
                 self.assertEqual(stop_out[0].get("ignored"), "stopping")
                 with d1._lock:
-                    self.assertEqual(len(d1._utterance_queue), 0)
+                    self.assertEqual(len(d1._pipeline_tasks), 0)
             finally:
                 release_stop.set()
                 d1.close()

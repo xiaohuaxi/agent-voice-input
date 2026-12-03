@@ -21,7 +21,7 @@ from agent_voice_input._tmux import TmuxClientInfo, TmuxPaneInfo, TmuxServerSnap
 from agent_voice_input.asr_providers import AsrResult, BaseAsrProvider
 from agent_voice_input.audio_proc import AudioGateResult
 from agent_voice_input.config import Config, RemoteConfig, RemoteHostConfig
-from agent_voice_input.daemon import VoiceInputDaemon, _CommitSlot, _QueuedUtterance, _Stage1State
+from agent_voice_input.daemon import VoiceInputDaemon, _QueuedUtterance, _Stage1State
 from agent_voice_input.platform_common import ForegroundWindow, PasteOutcome
 from agent_voice_input.platform_macos import GHOSTTY_BUNDLE_ID, MacOSPlatform
 from agent_voice_input.platform_wsl import SHIM_SCRIPT, WslPlatform, list_win_shim_sources, read_win_shim_source, resolve_powershell_exe, to_windows_path
@@ -797,10 +797,10 @@ class TestV100AuditFixes(unittest.TestCase):
                 )
                 task_a.cancel_token.cancel("cancelled")
                 st_a = _Stage1State(t_total0=time.monotonic(), gate=gate_ok, win=task_a.origin_win)
-                slot_a = _CommitSlot(task=task_a, st=st_a)
-                slot_a.done_evt.set()
-                with daemon_a._queue_cv:
-                    daemon_a._commit_queue.append(slot_a)
+                task_a.st = st_a
+                task_a.claimed = True
+                with daemon_a._commit_cv:
+                    daemon_a._pipeline_tasks.append(task_a)
 
                 save_calls_a: list[bytes] = []
                 real_save = daemon_mod.save_failed_audio
@@ -879,10 +879,10 @@ class TestV100AuditFixes(unittest.TestCase):
                 )
                 task_b.cancel_token.cancel("cancelled")
                 st_b = _Stage1State(t_total0=time.monotonic(), gate=gate_ok, win=task_b.origin_win)
-                slot_b = _CommitSlot(task=task_b, st=st_b)
-                slot_b.done_evt.set()
-                with daemon_b._queue_cv:
-                    daemon_b._commit_queue.append(slot_b)
+                task_b.st = st_b
+                task_b.claimed = True
+                with daemon_b._commit_cv:
+                    daemon_b._pipeline_tasks.append(task_b)
 
                 in_save = threading.Event()
                 release_save = threading.Event()
@@ -1502,10 +1502,10 @@ class TestV100AuditFixes(unittest.TestCase):
                     origin_win=ForegroundWindow(1, "Ghostty", "Ghostty", GHOSTTY_BUNDLE_ID),
                 )
                 st = _Stage1State(t_total0=time.monotonic(), gate=gate_ok, win=task.origin_win)
-                slot = _CommitSlot(task=task, st=st)
-                slot.done_evt.set()
-                with daemon._queue_cv:
-                    daemon._commit_queue.append(slot)
+                task.st = st
+                task.claimed = True
+                with daemon._commit_cv:
+                    daemon._pipeline_tasks.append(task)
 
                 cancel_selected = threading.Event()
                 shutdown_cleared_queue = threading.Event()
