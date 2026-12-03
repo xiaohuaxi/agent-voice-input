@@ -439,7 +439,16 @@ class AppScopeAndGlobalDeliveryTests(unittest.TestCase):
                 self.assertTrue(r_wslg["ok"])
                 self.assertEqual(r_wslg["state"], "recording")
                 now[0] += 0.3
-                # Cancel while focused on remote desktop window works cleanly
+                r_cancel_toggle = daemon.handle_cancel()
+                self.assertTrue(r_cancel_toggle["ok"])
+                self.assertEqual(r_cancel_toggle["state"], "idle")
+
+                now[0] += 0.3
+                r_ptt_wslg = daemon.handle_trigger("ptt_start", wslg_win, from_hotkey=True)
+                self.assertTrue(r_ptt_wslg["ok"])
+                self.assertEqual(r_ptt_wslg["state"], "recording")
+                now[0] += 0.3
+                # PTT cancel while focused on remote desktop window works cleanly
                 r_cancel = daemon.handle_trigger(
                     "ptt_cancel", ForegroundWindow(3, "mstsc.exe", "RDP"), from_hotkey=True
                 )

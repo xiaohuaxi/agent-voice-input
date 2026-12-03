@@ -494,7 +494,14 @@ class WslPlatform(JsonlShimMixin):
     def is_allowed_terminal(self, window: ForegroundWindow) -> bool:
         return is_windows_terminal_process(window.process)
 
-    def get_foreground_window(self, *, deadline: float | None = None) -> ForegroundWindow:
+    def get_foreground_window(
+        self,
+        *,
+        deadline: float | None = None,
+        cancel_token: CancelToken | None = None,
+    ) -> ForegroundWindow:
+        if cancel_token is not None and cancel_token.is_cancelled():
+            return ForegroundWindow(origin_drifted=True)
         if not self._has_managed_shim():
             # Never fall back to the 180s cold probe_wsl_host() on hot paths;
             # mark origin_drifted=True so win_shim.ps1 cannot match an arbitrary terminal.
@@ -504,7 +511,7 @@ class WslPlatform(JsonlShimMixin):
             return ForegroundWindow(origin_drifted=True)
         try:
             if (
-                deadline is not None
+                (deadline is not None or cancel_token is not None)
                 and getattr(self._shim_rpc, "__func__", None) is JsonlShimMixin._shim_rpc
             ):
                 r = self._shim_rpc(
@@ -512,6 +519,7 @@ class WslPlatform(JsonlShimMixin):
                     timeout_sec=rpc_to,
                     allow_retry=False,
                     deadline=deadline,
+                    cancel_token=cancel_token,
                 )
             else:
                 r = self._shim_rpc(
@@ -519,7 +527,7 @@ class WslPlatform(JsonlShimMixin):
                     timeout_sec=rpc_to,
                     allow_retry=False,
                 )
-        except Exception:
+        except (Exception, OperationCancelled):
             return ForegroundWindow(origin_drifted=True)
         if not isinstance(r, dict) or r.get("ok") is False or "error" in r:
             return ForegroundWindow(origin_drifted=True)

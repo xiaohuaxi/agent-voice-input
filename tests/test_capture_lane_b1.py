@@ -13,6 +13,7 @@ import unittest
 from unittest import mock
 import wave
 
+from agent_voice_input.app_scope import GHOSTTY_BUNDLE_ID
 from agent_voice_input.asr_providers import AsrResult
 from agent_voice_input.audio_proc import AudioGateResult
 from agent_voice_input.cancel import CancelToken, OperationCancelled, wait_event
@@ -26,7 +27,7 @@ from agent_voice_input.platform_common import (
     PasteOutcome,
 )
 from agent_voice_input.platform_linux import LinuxPlatform, _generate_sine_pcm16
-from agent_voice_input.platform_macos import MacOSPlatform
+from agent_voice_input.platform_macos import MacOSPlatform, _FrontmostProbeResult
 from agent_voice_input.platform_wsl import WslPlatform
 from agent_voice_input.refiner import RefinerResult
 
@@ -776,47 +777,142 @@ class TestCaptureLaneB1(unittest.TestCase):
                 self.assertEqual(reply.get("cancelled_recording"), 1)
                 self.assertEqual(start_res.get("ignored"), "cancelled")
 
-                # 2. If tok.cancel() loses to try_commit(), cancel atomically falls back to FIFO enqueue and cancels live recording.
+                # 2. P1-A: Single-lock arbitration when mark_cancelled() loses to try_commit():
+                #    a third concurrent toggle MUST NOT jump ahead of cancel in _capture_q;
+                #    recording #2 is cancelled (never submitted to ASR) and background utterance #1 survives!
                 plat._start_hook = None
+                ref1_entered = threading.Event()
+                ref1_release = threading.Event()
+                asr_calls = [0]
+
+                class _CountingASR:
+                    def transcribe(self, wav_bytes: bytes, **kw: Any) -> AsrResult:
+                        del wav_bytes, kw
+                        asr_calls[0] += 1
+                        return AsrResult(text=f"utt-{asr_calls[0]}", provider="groq", model="whisper", latency_ms=5)
+
+                class _BlockingRefiner:
+                    def refine(self, asr_res: Any, **kw: Any) -> RefinerResult:
+                        del kw
+                        ref1_entered.set()
+                        ref1_release.wait(timeout=5.0)
+                        txt = asr_res.text if hasattr(asr_res, "text") else str(asr_res)
+                        return RefinerResult(text=f"refined:{txt}", provider="openai", model="gpt-5-mini", latency_ms=5)
+
+                d.asr_provider = _CountingASR()  # type: ignore[assignment]
+                d.refiner = _BlockingRefiner()  # type: ignore[assignment]
+                gate_ok = AudioGateResult(
+                    passed=True,
+                    reason="ok",
+                    wav_bytes=plat.wav_bytes,
+                    duration_sec=0.5,
+                    voiced_sec=0.4,
+                    rms_dbfs=-18.0,
+                    gain_db=0.0,
+                )
                 entered2 = threading.Event()
-                allow_finish2 = threading.Event()
-                orig_cancel_tok = CancelToken.cancel
+                allow_return2 = threading.Event()
+                cancel_saw_commit = threading.Event()
+                toggle3_entering = threading.Event()
+                orig_mark_cancelled = CancelToken.mark_cancelled
 
                 def _race_start2(*, seq_id: int | None = None, cancel_token: CancelToken | None = None) -> None:
                     del seq_id
-                    entered2.set()
-                    allow_finish2.wait(timeout=2.0)
                     assert cancel_token is not None
-                    # Commit right before returning so a concurrent tok.cancel() loses the race!
-                    cancel_token.try_commit()
+                    # Commit before returning while _capture_phase is still "starting" so
+                    # cancel's mark_cancelled() deterministically loses under _capture_cv!
+                    self.assertTrue(cancel_token.try_commit())
+                    entered2.set()
+                    allow_return2.wait(timeout=3.0)
 
-                plat._start_hook = _race_start2
-                start2_res: dict[str, Any] = {}
-                th_start2 = threading.Thread(
-                    target=lambda: start2_res.update(
-                        d.handle_trigger("toggle", ForegroundWindow(101, "Ghostty", "zsh"), silent_hud=True)
-                    ),
-                    daemon=True,
-                )
-                th_start2.start()
-                self.assertTrue(entered2.wait(timeout=2.0))
-                allow_finish2.set()
+                def _contending_mark_cancelled(
+                    tok_self: CancelToken, reason: str = "cancelled"
+                ) -> tuple[bool, list[threading.Event], list[Any]]:
+                    res = orig_mark_cancelled(tok_self, reason)
+                    if not res[0]:
+                        cancel_saw_commit.set()
+                        # Wait while STILL holding _capture_cv so toggle3 is actively contending on _capture_cv!
+                        toggle3_entering.wait(timeout=2.0)
+                        time.sleep(0.03)
+                    return res
 
-                def _delayed_cancel_losing_race(tok_self: CancelToken, reason: str = "cancelled") -> bool:
-                    # Ensure try_commit() wins first so cancel() returns False and takes fallback enqueue path!
-                    dl = time.monotonic() + 1.0
-                    while time.monotonic() < dl and not tok_self.is_committed():
-                        time.sleep(0.002)
-                    return orig_cancel_tok(tok_self, reason)
+                with mock.patch("agent_voice_input.daemon_pipeline.process_wav", return_value=gate_ok):
+                    win = ForegroundWindow(101, "Ghostty", "zsh")
+                    # Put utterance #1 into background refining.
+                    self.assertTrue(d.handle_trigger("toggle", win, silent_hud=True)["ok"])
+                    self.assertTrue(d.handle_trigger("toggle", win, silent_hud=True)["ok"])
+                    self.assertTrue(ref1_entered.wait(timeout=2.0))
 
-                with mock.patch.object(CancelToken, "cancel", _delayed_cancel_losing_race):
-                    cancel2_res = d.handle_cancel(silent_hud=True)
-                th_start2.join(timeout=2.0)
-                self.assertTrue(cancel2_res.get("ok"), cancel2_res)
-                self.assertFalse(d._recording_active)
-                self.assertFalse(plat.is_recording)
+                    # Start utterance #2 (commits token inside _race_start2 and pauses before returning).
+                    plat._start_hook = _race_start2
+                    start2_res: dict[str, Any] = {}
+                    th_start2 = threading.Thread(
+                        target=lambda: start2_res.update(d.handle_trigger("toggle", win, silent_hud=True)),
+                        daemon=True,
+                    )
+                    th_start2.start()
+                    self.assertTrue(entered2.wait(timeout=2.0))
+
+                    cancel2_res: dict[str, Any] = {}
+                    toggle3_res: dict[str, Any] = {}
+                    with mock.patch.object(CancelToken, "mark_cancelled", _contending_mark_cancelled):
+                        th_cancel2 = threading.Thread(
+                            target=lambda: cancel2_res.update(d.handle_cancel(silent_hud=True)),
+                            daemon=True,
+                        )
+                        th_cancel2.start()
+                        self.assertTrue(cancel_saw_commit.wait(timeout=2.0))
+
+                        # Launch competing third toggle WHILE cancel2 holds _capture_cv after losing mark_cancelled.
+                        plat._start_hook = None
+
+                        def _run_toggle3() -> None:
+                            toggle3_entering.set()
+                            toggle3_res.update(d.handle_trigger("toggle", win, silent_hud=True))
+
+                        th_toggle3 = threading.Thread(target=_run_toggle3, daemon=True)
+                        th_toggle3.start()
+
+                        dl = time.monotonic() + 2.0
+                        while time.monotonic() < dl:
+                            with d._lock:
+                                if len(d._capture_q) >= 2:
+                                    break
+                            time.sleep(0.005)
+                        with d._lock:
+                            queued_kinds = [c.kind for c in d._capture_q]
+                        self.assertEqual(
+                            queued_kinds,
+                            ["cancel", "trigger"],
+                            f"third toggle jumped ahead of cancel! queue={queued_kinds}",
+                        )
+                        allow_return2.set()
+                        th_start2.join(timeout=2.0)
+                        th_cancel2.join(timeout=2.0)
+                        th_toggle3.join(timeout=2.0)
+
+                    self.assertTrue(start2_res.get("ok"), start2_res)
+                    seq2 = start2_res["seq_id"]
+                    self.assertTrue(cancel2_res.get("ok"), cancel2_res)
+                    self.assertEqual(cancel2_res.get("cancelled_recording"), seq2, cancel2_res)
+                    # Toggle #3 ran AFTER cancel2 -> started fresh recording #3 rather than submitting #2!
+                    self.assertTrue(toggle3_res.get("ok"), toggle3_res)
+                    self.assertEqual(toggle3_res.get("state"), "recording", toggle3_res)
+                    self.assertTrue(d._recording_active)
+                    self.assertEqual(asr_calls[0], 1, "cancelled utterance #2 must never be submitted to ASR")
+
+                    # Background utterance #1 was NOT killed by cancel2 and delivers cleanly!
+                    ref1_release.set()
+                    dl = time.monotonic() + 3.0
+                    while time.monotonic() < dl and not plat.deliveries:
+                        time.sleep(0.01)
+                    self.assertEqual(len(plat.deliveries), 1)
+                    self.assertEqual(plat.deliveries[0][0], "refined:utt-1")
+                    d.handle_trigger("ptt_cancel", silent_hud=True)
             finally:
-                allow_finish2.set() if "allow_finish2" in locals() else None
+                allow_return2.set() if "allow_return2" in locals() else None
+                toggle3_entering.set() if "toggle3_entering" in locals() else None
+                ref1_release.set() if "ref1_release" in locals() else None
                 d.close()
 
     def test_p1_6_arrival_ts_debounce_prevents_swallowing_backlogged_keys(self) -> None:
@@ -1267,6 +1363,383 @@ class TestCaptureLaneB1(unittest.TestCase):
                 d_imm.handle_trigger("ptt_cancel", silent_hud=True)
             finally:
                 d_imm.close()
+
+    def test_p1_b_live_ptt_cancel_requires_matching_ptt_origin(self) -> None:
+        """P1-B: live hotkey ptt_cancel must not abort IPC toggle recordings or mismatched-shim PTT recordings."""
+        with tempfile.TemporaryDirectory(prefix="avi-b1-p1b-") as td:
+            plat = _FakeB1Platform()
+            d = self._make_daemon(Path(td), plat)
+            try:
+                win = ForegroundWindow(101, "Ghostty", "zsh")
+                # 1. Start live recording via IPC toggle (not ptt_start).
+                r_ipc = d.handle_trigger("toggle", win, silent_hud=True)
+                self.assertTrue(r_ipc.get("ok"), r_ipc)
+                self.assertTrue(d._recording_active)
+
+                # Native hotkey ptt_cancel (e.g. user pressed modifier combo like Ctrl+C) must be ignored!
+                r_ign = d.handle_trigger(
+                    "ptt_cancel",
+                    win,
+                    silent_hud=True,
+                    from_hotkey=True,
+                    shim_instance_id=77,
+                )
+                self.assertTrue(r_ign.get("ok"), r_ign)
+                self.assertEqual(r_ign.get("ignored"), "not_matching_ptt", r_ign)
+                self.assertTrue(d._recording_active)
+                self.assertEqual(plat.cancel_calls, 0)
+
+                # Direct non-hotkey ptt_cancel still works for explicit cleanup.
+                r_clean = d.handle_trigger("ptt_cancel", silent_hud=True)
+                self.assertTrue(r_clean.get("ok"), r_clean)
+                self.assertFalse(d._recording_active)
+                self.assertEqual(plat.cancel_calls, 1)
+
+                # 2. Start live recording via native ptt_start from shim 77.
+                r_ptt = d.handle_trigger(
+                    "ptt_start",
+                    win,
+                    silent_hud=True,
+                    from_hotkey=True,
+                    shim_instance_id=77,
+                )
+                self.assertTrue(r_ptt.get("ok"), r_ptt)
+                self.assertTrue(d._recording_active)
+
+                # Stale hotkey ptt_cancel from a different shim instance (76) must be ignored!
+                r_stale = d.handle_trigger(
+                    "ptt_cancel",
+                    win,
+                    silent_hud=True,
+                    from_hotkey=True,
+                    shim_instance_id=76,
+                )
+                self.assertTrue(r_stale.get("ok"), r_stale)
+                self.assertEqual(r_stale.get("ignored"), "not_matching_ptt", r_stale)
+                self.assertTrue(d._recording_active)
+                self.assertEqual(plat.cancel_calls, 1)
+
+                # Matching shim 77 ptt_cancel aborts cleanly!
+                r_match = d.handle_trigger(
+                    "ptt_cancel",
+                    win,
+                    silent_hud=True,
+                    from_hotkey=True,
+                    shim_instance_id=77,
+                )
+                self.assertTrue(r_match.get("ok"), r_match)
+                self.assertNotIn("ignored", r_match)
+                self.assertFalse(d._recording_active)
+                self.assertEqual(plat.cancel_calls, 2)
+            finally:
+                d.close()
+
+    def test_p1_c_macos_ghostty_windowless_ipc_locks_surface_or_drifts_on_split_switch(self) -> None:
+        """P1-C: windowless IPC in macOS Ghostty locks split A surface_id synchronously or fails closed on missing surface_id."""
+        with tempfile.TemporaryDirectory(prefix="avi-b1-p1c-") as td:
+            tmp = Path(td)
+            env = {"HOME": str(tmp), "AGENT_VOICE_INPUT_SWIFTC": "none", "GROQ_API_KEY": "gsk_test"}
+            cfg = Config()
+            cfg.audio.beep = False
+            cfg.hotkey.debounce_ms = 0
+            cfg.hotkey.scope = "all"
+            wav_bytes = _make_valid_wav()
+            gate_ok = AudioGateResult(
+                passed=True,
+                reason="ok",
+                wav_bytes=wav_bytes,
+                duration_sec=0.5,
+                voiced_sec=0.4,
+                rms_dbfs=-18.0,
+                gain_db=0.0,
+            )
+
+            # Subcase 1: Sync query gets split A before start_recording; switching to split B (same hwnd & title "zsh")
+            #            during start_recording keeps surface_id="surf-A" and NEVER binds or pastes into surf-B.
+            plat1 = MacOSPlatform(cfg, env=env, cache_dir=tmp / "c1")
+            cur_split = ["surf-A"]
+            ghostty_delivered: list[str] = []
+            clipboard_writes: list[str] = []
+
+            plat1._query_frontmost_probe = lambda *, deadline=None, cancel_token=None: _FrontmostProbeResult(  # type: ignore[method-assign]
+                process="Ghostty",
+                bundle_id=GHOSTTY_BUNDLE_ID,
+                title="zsh",
+                pid=901,
+                hwnd=101,
+                from_shim=True,
+                ax_trusted=True,
+            )
+            plat1._query_ghostty_terminal = lambda *, deadline=None: (  # type: ignore[method-assign]
+                cur_split[0],
+                "zsh",
+                "/dev/ttys016",
+                str(tmp),
+                955,
+            )
+
+            def _start_then_switch_to_b(_rt: Path, *, loopback: bool = False, seq_id: int | None = None, cancel_token: CancelToken | None = None) -> None:
+                del _rt, loopback, seq_id, cancel_token
+                cur_split[0] = "surf-B"
+
+            plat1.start_recording = _start_then_switch_to_b  # type: ignore[method-assign]
+            plat1.stop_recording = lambda *, drain=True: (wav_bytes, "avfoundation")  # type: ignore[method-assign]
+            plat1._copy_to_clipboard = lambda txt, **_kw: (clipboard_writes.append(txt), True)[1]  # type: ignore[method-assign]
+            plat1._deliver_to_ghostty_surface = (  # type: ignore[method-assign]
+                lambda txt, sid, *, on_direct_success, on_fallback, deadline=None: (
+                    ghostty_delivered.append(sid),
+                    on_direct_success("ok", "Ghostty")
+                    if sid == cur_split[0]
+                    else on_fallback("focus_changed", "Ghostty"),
+                )[1]
+            )
+            d1 = VoiceInputDaemon(
+                cfg,
+                platform=plat1,
+                asr_provider=_StaticASR(),
+                refiner=_PassRefiner(),
+                runtime_dir=tmp / "rt1",
+                env=env,
+            )
+            try:
+                with mock.patch("agent_voice_input.daemon_pipeline.process_wav", return_value=gate_ok):
+                    r1_s = d1.handle_trigger("toggle", silent_hud=True)
+                    self.assertTrue(r1_s.get("ok"), r1_s)
+                    with d1._lock:
+                        self.assertEqual(d1._origin_win.surface_id, "surf-A")
+                        self.assertFalse(d1._origin_win.origin_drifted)
+                    r1_e = d1.handle_trigger("toggle", silent_hud=True)
+                    seq1 = r1_e["seq_id"]
+                    dl = time.monotonic() + 3.0
+                    while time.monotonic() < dl and d1.last_result.get("seq_id") != seq1:
+                        time.sleep(0.01)
+                    self.assertEqual(d1.last_result.get("seq_id"), seq1)
+                    self.assertEqual(ghostty_delivered, ["surf-A"])
+                    self.assertEqual(d1.last_result.get("delivery_status"), "copied")
+                    self.assertEqual(clipboard_writes, ["hello world"])
+            finally:
+                d1.close()
+
+            # Subcase 2: Sync Ghostty surface_id query returns None (timeout/unavailable); user switches to split B
+            #            and Ghostty AppleScript later returns surf-B. Must fail closed (origin_drifted=True) and
+            #            NEVER merge surf-B into origin_window or call _deliver_to_ghostty_surface!
+            plat2 = MacOSPlatform(cfg, env=env, cache_dir=tmp / "c2")
+            ghostty_ready = [False]
+            ghostty_delivered2: list[str] = []
+            clipboard_writes2: list[str] = []
+
+            plat2._query_frontmost_probe = lambda *, deadline=None, cancel_token=None: _FrontmostProbeResult(  # type: ignore[method-assign]
+                process="Ghostty",
+                bundle_id=GHOSTTY_BUNDLE_ID,
+                title="zsh",
+                pid=901,
+                hwnd=101,
+                from_shim=True,
+                ax_trusted=True,
+            )
+            plat2._query_ghostty_terminal = lambda *, deadline=None: (  # type: ignore[method-assign]
+                ("surf-B", "zsh", "/dev/ttys017", str(tmp), 956) if ghostty_ready[0] else None
+            )
+
+            def _enable_split_b_during_start(_rt: Path, *, loopback: bool = False, seq_id: int | None = None, cancel_token: CancelToken | None = None) -> None:
+                del _rt, loopback, seq_id, cancel_token
+                ghostty_ready[0] = True
+
+            plat2.start_recording = _enable_split_b_during_start  # type: ignore[method-assign]
+            plat2.stop_recording = lambda *, drain=True: (wav_bytes, "avfoundation")  # type: ignore[method-assign]
+            plat2._copy_to_clipboard = lambda txt, **_kw: (clipboard_writes2.append(txt), True)[1]  # type: ignore[method-assign]
+            plat2._deliver_to_ghostty_surface = (  # type: ignore[method-assign]
+                lambda txt, sid, *, on_direct_success, on_fallback, deadline=None: (
+                    ghostty_delivered2.append(sid),
+                    on_direct_success("ok", "Ghostty"),
+                )[1]
+            )
+            d2 = VoiceInputDaemon(
+                cfg,
+                platform=plat2,
+                asr_provider=_StaticASR(),
+                refiner=_PassRefiner(),
+                runtime_dir=tmp / "rt2",
+                env=env,
+            )
+            try:
+                with mock.patch("agent_voice_input.daemon_pipeline.process_wav", return_value=gate_ok):
+                    r2_s = d2.handle_trigger("toggle", silent_hud=True)
+                    self.assertTrue(r2_s.get("ok"), r2_s)
+                    with d2._lock:
+                        self.assertTrue(d2._origin_win.origin_drifted)
+                        self.assertEqual(d2._origin_win.surface_id, "")
+                    r2_e = d2.handle_trigger("toggle", silent_hud=True)
+                    seq2 = r2_e["seq_id"]
+                    dl = time.monotonic() + 3.0
+                    while time.monotonic() < dl and d2.last_result.get("seq_id") != seq2:
+                        time.sleep(0.01)
+                    self.assertEqual(d2.last_result.get("seq_id"), seq2)
+                    self.assertEqual(ghostty_delivered2, [], "must never inject into unverified split B!")
+                    self.assertEqual(d2.last_result.get("delivery_status"), "copied")
+                    self.assertEqual(clipboard_writes2, ["hello world"])
+            finally:
+                d2.close()
+
+    def test_p2_1_auto_stop_exception_records_already_stopped_absorption_window(self) -> None:
+        """P2-1: when auto-stop stop_recording() raises an exception, queued user toggle is still absorbed as already_stopped."""
+        with tempfile.TemporaryDirectory(prefix="avi-b1-p21-err-") as td:
+            now = [10.0]
+            plat = _FakeB1Platform()
+            stop_entered = threading.Event()
+            stop_release = threading.Event()
+
+            def _failing_stop(*, drain: bool = True) -> tuple[bytes, str]:
+                del drain
+                stop_entered.set()
+                stop_release.wait(timeout=3.0)
+                plat.is_recording = False
+                raise RuntimeError("win_shim stop timeout")
+
+            plat.stop_recording = _failing_stop  # type: ignore[method-assign]
+            cfg = Config()
+            cfg.audio.beep = False
+            cfg.hotkey.debounce_ms = 0
+            cfg.hotkey.scope = "all"
+            d = VoiceInputDaemon(
+                cfg,
+                platform=plat,
+                asr_provider=_StaticASR(),
+                refiner=_PassRefiner(),
+                runtime_dir=Path(td),
+                env={"GROQ_API_KEY": "gsk_test"},
+                clock_fn=lambda: now[0],
+            )
+            try:
+                win = ForegroundWindow(101, "Ghostty", "zsh")
+                r1 = d.handle_trigger("toggle", win, silent_hud=True)
+                self.assertTrue(r1.get("ok"), r1)
+                seq1 = r1["seq_id"]
+
+                now[0] = 20.0
+                auto_box: dict[str, Any] = {}
+                th_auto = threading.Thread(
+                    target=lambda: auto_box.update(
+                        d.handle_trigger("toggle", expected_seq_id=seq1, silent_hud=True)
+                    ),
+                    daemon=True,
+                )
+                th_auto.start()
+                self.assertTrue(stop_entered.wait(timeout=2.0))
+
+                # User taps toggle at t=20.3 while failing auto-stop is still in progress.
+                now[0] = 20.3
+                user_box: dict[str, Any] = {}
+                th_user = threading.Thread(
+                    target=lambda: user_box.update(d.handle_trigger("toggle", win, silent_hud=True)),
+                    daemon=True,
+                )
+                th_user.start()
+                dl = time.monotonic() + 1.0
+                while time.monotonic() < dl:
+                    with d._lock:
+                        if len(d._capture_q) >= 1:
+                            break
+                    time.sleep(0.005)
+
+                now[0] = 20.8
+                stop_release.set()
+                th_auto.join(timeout=2.0)
+                th_user.join(timeout=2.0)
+
+                self.assertFalse(auto_box.get("ok"), auto_box)
+                self.assertTrue(user_box.get("ok"), user_box)
+                self.assertEqual(user_box.get("ignored"), "already_stopped", user_box)
+                self.assertFalse(d._recording_active)
+
+                # Single-use absorption: a subsequent toggle at t=21.0 starts fresh recording!
+                now[0] = 21.0
+                r_next = d.handle_trigger("toggle", win, silent_hud=True)
+                self.assertTrue(r_next.get("ok"), r_next)
+                self.assertEqual(r_next.get("state"), "recording", r_next)
+                d.handle_trigger("ptt_cancel", silent_hud=True)
+            finally:
+                stop_release.set()
+                d.close()
+
+    def test_p2_2_windowless_ipc_lightweight_probe_arms_startup_hud_and_honors_cancel_token(self) -> None:
+        """P2-2: startup HUD timer arms before windowless lightweight probe, and cancel_token aborts slow WSL probe immediately."""
+        with tempfile.TemporaryDirectory(prefix="avi-b1-p22-hud-") as td:
+            tmp = Path(td)
+            cfg = Config()
+            cfg.audio.beep = False
+            cfg.hotkey.debounce_ms = 0
+            cfg.hotkey.scope = "all"
+            plat = WslPlatform(cfg, env={"GROQ_API_KEY": "gsk_test"})
+            hud_calls: list[tuple[str, dict[str, Any]]] = []
+            hud_seen = threading.Event()
+
+            def _record_hud(state: str, **kw: Any) -> None:
+                hud_calls.append((state, kw))
+                if state == "processing":
+                    hud_seen.set()
+
+            plat.hud = _record_hud  # type: ignore[method-assign]
+            plat._has_managed_shim = lambda: True  # type: ignore[method-assign]
+
+            probe_entered = threading.Event()
+            seen_deadline: list[float | None] = []
+            seen_tok: list[CancelToken | None] = []
+
+            def _slow_wsl_rpc(
+                _self: Any,
+                payload: dict[str, Any],
+                timeout_sec: float = 5.0,
+                **kw: Any,
+            ) -> dict[str, Any] | None:
+                del _self, payload, timeout_sec
+                seen_deadline.append(kw.get("deadline"))
+                seen_tok.append(kw.get("cancel_token"))
+                probe_entered.set()
+                tok = kw.get("cancel_token")
+                if tok is not None:
+                    wait_event(threading.Event(), timeout=5.0, cancel_token=tok)
+                    tok.checkpoint()
+                return None
+
+            d = VoiceInputDaemon(
+                cfg,
+                platform=plat,
+                asr_provider=_StaticASR(),
+                refiner=_PassRefiner(),
+                runtime_dir=tmp / "rt",
+                env={"GROQ_API_KEY": "gsk_test"},
+            )
+            d._STARTUP_HUD_DELAY_SEC = 0.04
+            try:
+                start_box: dict[str, Any] = {}
+                with mock.patch.object(JsonlShimMixin, "_shim_rpc", _slow_wsl_rpc):
+                    t0 = time.monotonic()
+                    th_start = threading.Thread(
+                        target=lambda: start_box.update(d.handle_trigger("toggle")),
+                        daemon=True,
+                    )
+                    th_start.start()
+                    self.assertTrue(probe_entered.wait(timeout=2.0))
+                    # Startup HUD timer must fire even while blocked inside lightweight origin probe!
+                    self.assertTrue(
+                        hud_seen.wait(timeout=1.0),
+                        f"expected processing startup HUD during slow lightweight probe, got {hud_calls}",
+                    )
+                    # Cancel immediately aborts blocked lightweight probe via startup_tok!
+                    t_cancel = time.monotonic()
+                    r_cancel = d.handle_cancel(silent_hud=True)
+                    th_start.join(timeout=2.0)
+                    self.assertLess(time.monotonic() - t_cancel, 1.0)
+                    self.assertTrue(r_cancel.get("ok"), r_cancel)
+                    self.assertEqual(start_box.get("ignored"), "cancelled", start_box)
+                    self.assertEqual(len(seen_deadline), 1)
+                    self.assertIsNotNone(seen_deadline[0])
+                    assert seen_deadline[0] is not None
+                    self.assertLessEqual(seen_deadline[0] - t0, 1.5)
+                    self.assertIsNotNone(seen_tok[0])
+            finally:
+                d.close()
 
 
 if __name__ == "__main__":

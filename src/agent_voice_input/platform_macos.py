@@ -1378,21 +1378,32 @@ class MacOSPlatform(JsonlShimMixin):
         ax = self._run_osascript(["-e", _FRONTMOST_AXTITLE_SCRIPT], timeout=to)
         return ax.stdout.strip() if (ax is not None and ax.returncode == 0) else ""
 
-    def _query_frontmost_probe(self, *, deadline: float | None = None) -> _FrontmostProbeResult:
+    def _query_frontmost_probe(
+        self,
+        *,
+        deadline: float | None = None,
+        cancel_token: CancelToken | None = None,
+    ) -> _FrontmostProbeResult:
+        if cancel_token is not None and cancel_token.is_cancelled():
+            return _FrontmostProbeResult()
         if self._has_managed_shim():
             rpc_to = _remaining_fg_timeout(1.5, deadline)
             if rpc_to is None:
                 return _FrontmostProbeResult()
             if (
-                deadline is not None
+                (deadline is not None or cancel_token is not None)
                 and getattr(self._shim_rpc, "__func__", None) is JsonlShimMixin._shim_rpc
             ):
-                r = self._shim_rpc(
-                    {"cmd": "fg_window"},
-                    timeout_sec=rpc_to,
-                    allow_retry=False,
-                    deadline=deadline,
-                )
+                try:
+                    r = self._shim_rpc(
+                        {"cmd": "fg_window"},
+                        timeout_sec=rpc_to,
+                        allow_retry=False,
+                        deadline=deadline,
+                        cancel_token=cancel_token,
+                    )
+                except OperationCancelled:
+                    return _FrontmostProbeResult()
             else:
                 try:
                     r = self._shim_rpc(

@@ -85,6 +85,30 @@ class CancelToken:
             self._hooks.clear()
             return True, False, events, hooks
 
+    def mark_cancelled(
+        self, reason: str = "cancelled"
+    ) -> tuple[bool, list[threading.Event], list[Callable[[], None]]]:
+        """Atomically transition ACTIVE -> CANCELLED without firing bound events/hooks yet."""
+        did_cancel, _, events, hooks = self._mark_cancelled_locked(reason or "cancelled")
+        return did_cancel, events, hooks
+
+    @staticmethod
+    def fire_cancel_callbacks(
+        events: Sequence[threading.Event],
+        hooks: Sequence[Callable[[], None]],
+    ) -> None:
+        """Fire events and abort hooks collected from ``mark_cancelled`` outside caller locks."""
+        for ev in events:
+            try:
+                ev.set()
+            except Exception:
+                pass
+        for fn in hooks:
+            try:
+                fn()
+            except Exception:
+                pass
+
     @staticmethod
     def cancel_many(
         tokens: Sequence[CancelToken],
@@ -104,16 +128,7 @@ class CancelToken:
                 hooks.extend(hks)
             elif was_committed:
                 committed.append(tok)
-        for ev in events:
-            try:
-                ev.set()
-            except Exception:
-                pass
-        for fn in hooks:
-            try:
-                fn()
-            except Exception:
-                pass
+        CancelToken.fire_cancel_callbacks(events, hooks)
         return cancelled, committed
 
     def cancel(self, reason: str = "cancelled") -> bool:
