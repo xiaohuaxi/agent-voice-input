@@ -97,6 +97,8 @@ TIER_3_MODULES: tuple[str, ...] = (
     "cli_ping",
     "cli_hotwords",
     "cli_doctor",
+    "cli_setup",
+    "cli_run",
     "cli",
 )
 

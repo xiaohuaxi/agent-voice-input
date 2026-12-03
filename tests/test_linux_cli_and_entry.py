@@ -19,6 +19,8 @@ if str(_SRC_DIR) not in sys.path:
     sys.path.insert(0, str(_SRC_DIR))
 
 from agent_voice_input import _entry, cli as cli_mod  # noqa: E402
+from agent_voice_input import cli_run as cli_run_mod  # noqa: E402
+from agent_voice_input import cli_setup as cli_setup_mod  # noqa: E402
 from agent_voice_input import cli_doctor as cli_doctor_mod  # noqa: E402
 from agent_voice_input.config import Config  # noqa: E402
 
@@ -858,7 +860,7 @@ class TestLinuxCliSubcommands(unittest.TestCase):
                 mock.patch("sys.platform", "linux"),
                 mock.patch.dict(os.environ, ssh_env, clear=True),
                 mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=False),
-                mock.patch.object(cli_mod, "_cmd_stop") as m_stop,
+                mock.patch.object(cli_run_mod, "_cmd_stop") as m_stop,
                 mock.patch("sys.stderr", err_rst),
             ):
                 rc_rst = cli_mod.main(["restart"])
@@ -961,7 +963,7 @@ class TestLinuxCliSubcommands(unittest.TestCase):
                 mock.patch.dict(os.environ, stale_x11_env, clear=True),
                 mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=False),
                 mock.patch("agent_voice_input.platform_linux._is_local_x11_socket_reachable", return_value=False),
-                mock.patch.object(cli_mod, "_cmd_stop") as m_stop_x11,
+                mock.patch.object(cli_run_mod, "_cmd_stop") as m_stop_x11,
                 mock.patch("sys.stderr", err_stale),
             ):
                 rc_stale = cli_mod.main(["restart"])
@@ -984,7 +986,7 @@ class TestLinuxCliSubcommands(unittest.TestCase):
                     "agent_voice_input.platform_linux._probe_x11_display_auth",
                     return_value=("auth_failed", "Authorization required, but no authorization protocol specified"),
                 ),
-                mock.patch.object(cli_mod, "_cmd_stop") as m_stop_auth,
+                mock.patch.object(cli_run_mod, "_cmd_stop") as m_stop_auth,
                 mock.patch("sys.stderr", err_auth),
             ):
                 rc_auth = cli_mod.main(["restart"])
@@ -1077,7 +1079,7 @@ class TestLinuxCliSubcommands(unittest.TestCase):
                     mock.patch("agent_voice_input.platform_linux._is_local_x11_socket_reachable", return_value=True),
                     mock.patch("agent_voice_input.platform_linux.shutil.which", return_value=None),
                 ):
-                    self.assertIsNone(cli_mod._linux_desktop_preflight(base_env))
+                    self.assertIsNone(cli_run_mod._linux_desktop_preflight(base_env))
             finally:
                 d._stop_evt.set()
                 srv_th.join(timeout=2.0)
@@ -1422,7 +1424,7 @@ class TestLinuxCliSubcommands(unittest.TestCase):
                 mock.patch("agent_voice_input.linux_hotkeys.setup_gnome_hotkeys") as m_hk,
                 mock.patch("sys.stdout", out_no),
             ):
-                rc = cli_mod._cmd_init(setup_hotkey=False, env=gnome_env, home_dir=home)
+                rc = cli_setup_mod._cmd_init(setup_hotkey=False, env=gnome_env, home_dir=home)
             self.assertEqual(rc, 0)
             m_hk.assert_not_called()
 
@@ -1439,7 +1441,7 @@ class TestLinuxCliSubcommands(unittest.TestCase):
                 ) as m_hk_yes,
                 mock.patch("sys.stdout", out_yes),
             ):
-                rc = cli_mod._cmd_init(setup_hotkey=True, env=gnome_env, home_dir=home)
+                rc = cli_setup_mod._cmd_init(setup_hotkey=True, env=gnome_env, home_dir=home)
             self.assertEqual(rc, 0)
             m_hk_yes.assert_called_once()
             self.assertIn("registered GNOME shortcuts", out_yes.getvalue())
@@ -1461,15 +1463,15 @@ class TestLinuxCliSubcommands(unittest.TestCase):
                 mock.patch("sys.stdout", out_int),
             ):
                 self.assertEqual(
-                    cli_mod._cmd_init(env=gnome_env, home_dir=home, input_fn=lambda _p: next(answers)),
+                    cli_setup_mod._cmd_init(env=gnome_env, home_dir=home, input_fn=lambda _p: next(answers)),
                     0,
                 )
             tmux_conf = home / ".tmux.conf"
             first_text = tmux_conf.read_text(encoding="utf-8")
-            self.assertEqual(first_text.count(cli_mod._TMUX_SHORTCUT_MARKER), 1)
+            self.assertEqual(first_text.count(cli_setup_mod._TMUX_SHORTCUT_MARKER), 1)
             self.assertIn("--tmux-socket", first_text)
             # Second idempotent call keeps file unchanged
-            self.assertEqual(cli_mod._ensure_tmux_conf_hotkey(tmux_conf, gnome_env), "kept")
+            self.assertEqual(cli_setup_mod._ensure_tmux_conf_hotkey(tmux_conf, gnome_env), "kept")
             self.assertEqual(tmux_conf.read_text(encoding="utf-8"), first_text)
 
             # 4. KDE Plasma init runs full hotkey setup + optional tmux Alt+V onboarding (no early return)
@@ -1490,14 +1492,14 @@ class TestLinuxCliSubcommands(unittest.TestCase):
                 mock.patch("sys.stdout", out_kde_init),
             ):
                 self.assertEqual(
-                    cli_mod._cmd_init(env=kde_env, home_dir=kde_home, input_fn=lambda _p: next(kde_answers)),
+                    cli_setup_mod._cmd_init(env=kde_env, home_dir=kde_home, input_fn=lambda _p: next(kde_answers)),
                     0,
                 )
             m_kde_init.assert_called_once()
             self.assertIn("registered KDE Plasma shortcuts", out_kde_init.getvalue())
             kde_tmux = kde_home / ".tmux.conf"
             self.assertTrue(kde_tmux.is_file())
-            self.assertIn(cli_mod._TMUX_SHORTCUT_MARKER, kde_tmux.read_text(encoding="utf-8"))
+            self.assertIn(cli_setup_mod._TMUX_SHORTCUT_MARKER, kde_tmux.read_text(encoding="utf-8"))
 
             # 5. KDE Plasma init when ONLY cancel conflicts suggests --cancel-binding / --no-cancel
             kde_home2 = Path(td) / "kde_home_cancel_conf"
@@ -1529,7 +1531,7 @@ class TestLinuxCliSubcommands(unittest.TestCase):
                 mock.patch("sys.stdout", out_kde_init_conf),
             ):
                 self.assertEqual(
-                    cli_mod._cmd_init(env=kde_env2, home_dir=kde_home2, setup_hotkey=True),
+                    cli_setup_mod._cmd_init(env=kde_env2, home_dir=kde_home2, setup_hotkey=True),
                     0,
                 )
             init_conf_txt = out_kde_init_conf.getvalue()
@@ -1637,7 +1639,7 @@ class TestLinuxCliSubcommands(unittest.TestCase):
                 mock.patch("agent_voice_input.daemon.create_platform") as m_plat,
                 mock.patch("sys.stderr", err_once),
             ):
-                rc_once = cli_mod._run_wav_or_live(
+                rc_once = cli_run_mod._run_wav_or_live(
                     wav_file=wav,
                     audio_source="file",
                     duration=1.0,

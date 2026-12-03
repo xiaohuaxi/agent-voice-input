@@ -3837,6 +3837,7 @@ class DaemonStateMachineAndSocketTests(unittest.TestCase):
         import io
         from unittest import mock
         from agent_voice_input import cli as cli_mod
+        from agent_voice_input import cli_run as cli_run_mod
 
         parser = cli_mod._build_parser()
         r_pre = parser.parse_args(["--config", "/tmp/c.toml", "--asr", "groq", "restart"])
@@ -3866,7 +3867,7 @@ class DaemonStateMachineAndSocketTests(unittest.TestCase):
                 ),
                 mock.patch("sys.stdout", buf_plain),
             ):
-                rc1 = cli_mod._cmd_start(parser.parse_args(["start"]), env)
+                rc1 = cli_run_mod._cmd_start(parser.parse_args(["start"]), env)
             self.assertEqual(rc1, 0)
             self.assertEqual(
                 buf_plain.getvalue().strip(),
@@ -3882,7 +3883,7 @@ class DaemonStateMachineAndSocketTests(unittest.TestCase):
                 ),
                 mock.patch("sys.stdout", buf_ov),
             ):
-                rc2 = cli_mod._cmd_start(parser.parse_args(["start", "--asr", "groq"]), env)
+                rc2 = cli_run_mod._cmd_start(parser.parse_args(["start", "--asr", "groq"]), env)
             self.assertEqual(rc2, 0)
             self.assertEqual(
                 buf_ov.getvalue().strip(),
@@ -3897,10 +3898,10 @@ class DaemonStateMachineAndSocketTests(unittest.TestCase):
                 mock.patch.dict(os.environ, env, clear=True),
                 mock.patch("agent_voice_input.platform_linux._is_local_x11_socket_reachable", return_value=True),
                 mock.patch("agent_voice_input.platform_linux._probe_x11_display_auth", return_value=("ok", "")),
-                mock.patch.object(cli_mod, "_macos_gui_preflight", return_value=cli_mod._MacosGuiPreflight(checked=False)),
-                mock.patch.object(cli_mod, "_cmd_stop", side_effect=lambda _e, **_kw: (call_seq.append("stop") or 0)),
+                mock.patch.object(cli_run_mod, "_macos_gui_preflight", return_value=cli_run_mod._MacosGuiPreflight(checked=False)),
+                mock.patch.object(cli_run_mod, "_cmd_stop", side_effect=lambda _e, **_kw: (call_seq.append("stop") or 0)),
                 mock.patch.object(
-                    cli_mod,
+                    cli_run_mod,
                     "_cmd_start",
                     side_effect=lambda a, _e, **_kw: (call_seq.append(f"start:{getattr(a, 'asr', None)}") or 0),
                 ),
@@ -3913,7 +3914,7 @@ class DaemonStateMachineAndSocketTests(unittest.TestCase):
             err_buf = io.StringIO()
             with (
                 mock.patch.dict(os.environ, env, clear=True),
-                mock.patch.object(cli_mod, "_cmd_stop", side_effect=lambda _e, **_kw: (call_seq.append("stop") or 0)),
+                mock.patch.object(cli_run_mod, "_cmd_stop", side_effect=lambda _e, **_kw: (call_seq.append("stop") or 0)),
                 mock.patch("sys.stderr", err_buf),
             ):
                 rc_bad = cli_mod.main(["restart", "--config", str(root / "missing.toml")])
@@ -3931,10 +3932,10 @@ class DaemonStateMachineAndSocketTests(unittest.TestCase):
 
             with (
                 mock.patch("agent_voice_input.control_ipc.send_control_command", side_effect=ConnectionRefusedError("dead")),
-                mock.patch.object(cli_mod.os, "kill", side_effect=fake_kill_dead),
+                mock.patch.object(cli_run_mod.os, "kill", side_effect=fake_kill_dead),
                 mock.patch("sys.stdout", io.StringIO()),
             ):
-                self.assertEqual(cli_mod._cmd_stop(env), 0)
+                self.assertEqual(cli_run_mod._cmd_stop(env), 0)
             self.assertFalse(pid_file.exists())
             self.assertFalse(sock_file.exists())
 
@@ -3947,10 +3948,10 @@ class DaemonStateMachineAndSocketTests(unittest.TestCase):
 
             with (
                 mock.patch("agent_voice_input.control_ipc.send_control_command", return_value={"ok": True}),
-                mock.patch.object(cli_mod.os, "kill", side_effect=fake_kill_perm),
+                mock.patch.object(cli_run_mod.os, "kill", side_effect=fake_kill_perm),
                 mock.patch("sys.stdout", io.StringIO()),
             ):
-                self.assertEqual(cli_mod._cmd_stop(env), 0)
+                self.assertEqual(cli_run_mod._cmd_stop(env), 0)
             self.assertTrue(pid_file.exists())
             self.assertTrue(sock_file.exists())
 
@@ -3958,7 +3959,7 @@ class DaemonStateMachineAndSocketTests(unittest.TestCase):
             log_path = rt / "daemon.log"
             small_payload = b"small line\n" * 100
             log_path.write_bytes(small_payload)
-            cli_mod._trim_log_file_if_needed(log_path)
+            cli_run_mod._trim_log_file_if_needed(log_path)
             self.assertEqual(log_path.read_bytes(), small_payload)
 
             lines = [f"line-{i:06d} 中文日志内容校验不截半个UTF8字符\n".encode("utf-8") for i in range(25000)]
@@ -3966,7 +3967,7 @@ class DaemonStateMachineAndSocketTests(unittest.TestCase):
             self.assertGreater(len(big_payload), 1_048_576)
             log_path.write_bytes(big_payload)
             os.chmod(log_path, 0o644)
-            cli_mod._trim_log_file_if_needed(log_path)
+            cli_run_mod._trim_log_file_if_needed(log_path)
 
             trimmed = log_path.read_bytes()
             self.assertLessEqual(len(trimmed), 262_144)
@@ -3982,7 +3983,7 @@ class DaemonStateMachineAndSocketTests(unittest.TestCase):
             target_big.write_bytes(big_payload)
             sym_log = rt / "sym_daemon.log"
             sym_log.symlink_to(target_big)
-            cli_mod._trim_log_file_if_needed(sym_log)
+            cli_run_mod._trim_log_file_if_needed(sym_log)
             self.assertTrue(sym_log.is_symlink())
             self.assertEqual(target_big.stat().st_size, len(big_payload))
 
@@ -4029,7 +4030,7 @@ class DaemonStateMachineAndSocketTests(unittest.TestCase):
                 mock.patch("sys.stdout", warn_out),
                 mock.patch("sys.stderr", warn_err),
             ):
-                self.assertEqual(cli_mod._cmd_start(parser.parse_args(["start"]), env_sec), 0)
+                self.assertEqual(cli_run_mod._cmd_start(parser.parse_args(["start"]), env_sec), 0)
             self.assertIn("already running (pid=2468", warn_out.getvalue())
             self.assertIn("xcode-select --install", warn_err.getvalue())
 
@@ -4058,10 +4059,10 @@ class DaemonStateMachineAndSocketTests(unittest.TestCase):
                 mock.patch("sys.platform", "linux"),
                 mock.patch("agent_voice_input.platform_linux._is_local_x11_socket_reachable", return_value=True),
                 mock.patch("agent_voice_input.platform_linux._probe_x11_display_auth", return_value=("ok", "")),
-                mock.patch.object(cli_mod.subprocess, "Popen", side_effect=fake_early_popen),
+                mock.patch.object(cli_run_mod.subprocess, "Popen", side_effect=fake_early_popen),
                 mock.patch("sys.stderr", early_err),
             ):
-                rc_early = cli_mod._cmd_start(
+                rc_early = cli_run_mod._cmd_start(
                     parser.parse_args(["start"]),
                     {**env_sec, "AGENT_VOICE_INPUT_RUNTIME_DIR": str(rt_early), "DISPLAY": ":0"},
                     cfg=Config(refiner=RefinerConfig(provider="off")),

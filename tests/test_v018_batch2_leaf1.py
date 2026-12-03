@@ -14,6 +14,7 @@ from unittest import mock
 from agent_voice_input import asr_base
 from agent_voice_input import asr_providers
 from agent_voice_input import cli
+from agent_voice_input import cli_run
 from agent_voice_input import cli_doctor
 from agent_voice_input import control_ipc
 from agent_voice_input.asr_base import AsrError, BaseAsrProvider
@@ -576,14 +577,14 @@ class TestM4DaemonControlAndRuntimeDir(unittest.TestCase):
             with (
                 mock.patch.object(control_ipc, "send_control_command", side_effect=OSError("refused")),
                 mock.patch.object(control_ipc, "_inspect_daemon_lock_holder", return_value=(True, 424242)),
-                mock.patch.object(cli, "_try_claim_daemon_lock", side_effect=_claim_after_sigterm),
-                mock.patch.object(cli, "_probe_pid_liveness", side_effect=["alive", "dead", "dead", "dead"]),
-                mock.patch.object(cli, "_is_avi_daemon_pid", return_value=True),
+                mock.patch.object(cli_run, "_try_claim_daemon_lock", side_effect=_claim_after_sigterm),
+                mock.patch.object(cli_run, "_probe_pid_liveness", side_effect=["alive", "dead", "dead", "dead"]),
+                mock.patch.object(cli_run, "_is_avi_daemon_pid", return_value=True),
                 mock.patch("os.kill", side_effect=lambda pid, sig: killed.append((pid, sig))),
                 mock.patch("fcntl.flock", return_value=None),
                 mock.patch("sys.stdout", buf),
             ):
-                rc = cli._cmd_stop(env, graceful_timeout_sec=0.05, term_timeout_sec=0.05)
+                rc = cli_run._cmd_stop(env, graceful_timeout_sec=0.05, term_timeout_sec=0.05)
             self.assertEqual(rc, 0)
             self.assertEqual(killed, [(424242, signal.SIGTERM)])
             self.assertIn("stopped", buf.getvalue())
@@ -595,14 +596,14 @@ class TestM4DaemonControlAndRuntimeDir(unittest.TestCase):
             buf_err = io.StringIO()
             with (
                 mock.patch.object(control_ipc, "send_control_command", side_effect=OSError("refused")),
-                mock.patch.object(cli, "_try_claim_daemon_lock", return_value=None),
-                mock.patch.object(cli, "_probe_pid_liveness", return_value="alive"),
-                mock.patch.object(cli, "_is_avi_daemon_pid", return_value=False),
+                mock.patch.object(cli_run, "_try_claim_daemon_lock", return_value=None),
+                mock.patch.object(cli_run, "_probe_pid_liveness", return_value="alive"),
+                mock.patch.object(cli_run, "_is_avi_daemon_pid", return_value=False),
                 mock.patch("os.kill", side_effect=lambda pid, sig: killed_unrelated.append((pid, sig))),
                 mock.patch("sys.stdout", buf_out),
                 mock.patch("sys.stderr", buf_err),
             ):
-                rc_stuck = cli._cmd_stop(env, graceful_timeout_sec=0.01, term_timeout_sec=0.01)
+                rc_stuck = cli_run._cmd_stop(env, graceful_timeout_sec=0.01, term_timeout_sec=0.01)
             self.assertEqual(rc_stuck, 1)
             self.assertEqual(killed_unrelated, [])
             self.assertNotIn("stopped", buf_out.getvalue())
@@ -614,14 +615,14 @@ class TestM4DaemonControlAndRuntimeDir(unittest.TestCase):
             buf_err3 = io.StringIO()
             with (
                 mock.patch.object(control_ipc, "send_control_command", return_value={"ok": True}),
-                mock.patch.object(cli, "_try_claim_daemon_lock", return_value=None),
-                mock.patch.object(cli, "_probe_pid_liveness", return_value="alive"),
-                mock.patch.object(cli, "_is_avi_daemon_pid", return_value=True),
+                mock.patch.object(cli_run, "_try_claim_daemon_lock", return_value=None),
+                mock.patch.object(cli_run, "_probe_pid_liveness", return_value="alive"),
+                mock.patch.object(cli_run, "_is_avi_daemon_pid", return_value=True),
                 mock.patch("os.kill", return_value=None),
                 mock.patch("sys.stdout", buf_out3),
                 mock.patch("sys.stderr", buf_err3),
             ):
-                rc_held = cli._cmd_stop(env, graceful_timeout_sec=0.01, term_timeout_sec=0.01)
+                rc_held = cli_run._cmd_stop(env, graceful_timeout_sec=0.01, term_timeout_sec=0.01)
             self.assertEqual(rc_held, 1)
             self.assertNotIn("stopped", buf_out3.getvalue())
 

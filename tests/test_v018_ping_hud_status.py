@@ -14,6 +14,7 @@ import unittest
 from unittest import mock
 
 from agent_voice_input import cli as cli_mod
+from agent_voice_input import cli_run as cli_run_mod
 from agent_voice_input import cli_doctor as cli_doctor_mod
 from agent_voice_input import cli_ping as cli_ping_mod
 from agent_voice_input.asr_base import BaseAsrProvider
@@ -449,10 +450,10 @@ class ModelLevelPingAndPreflightTests(unittest.TestCase):
                     mock.patch("agent_voice_input.platform_linux._probe_x11_display_auth", return_value=("ok", "")),
                     mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
                     mock.patch("agent_voice_input.control_ipc.send_control_command", side_effect=_ctrl),
-                    mock.patch.object(cli_mod.subprocess, "Popen", return_value=_LiveProc()),
+                    mock.patch.object(cli_run_mod.subprocess, "Popen", return_value=_LiveProc()),
                     mock.patch("sys.stdout", buf),
                 ):
-                    rc = cli_mod._cmd_start(
+                    rc = cli_run_mod._cmd_start(
                         parser.parse_args(["start"]),
                         {**env_in, "DISPLAY": ":0"},
                         cfg=cfg_in,
@@ -521,7 +522,7 @@ class ModelLevelPingAndPreflightTests(unittest.TestCase):
                 ),
                 mock.patch("sys.stdout", buf_alr),
             ):
-                rc_alr = cli_mod._cmd_start(
+                rc_alr = cli_run_mod._cmd_start(
                     parser.parse_args(["start"]),
                     base_env,
                     cfg=cfg_oa,
@@ -937,13 +938,13 @@ class StatusContractAndJsonCleanupTests(unittest.TestCase):
             err_buf = io.StringIO()
             with (
                 mock.patch("agent_voice_input.control_ipc.send_control_command", return_value={"ok": True, "stopping": True}),
-                mock.patch.object(cli_mod, "_probe_pid_liveness", side_effect=_probe),
-                mock.patch.object(cli_mod, "_is_avi_daemon_pid", return_value=True),
-                mock.patch.object(cli_mod.time, "sleep", return_value=None),
+                mock.patch.object(cli_run_mod, "_probe_pid_liveness", side_effect=_probe),
+                mock.patch.object(cli_run_mod, "_is_avi_daemon_pid", return_value=True),
+                mock.patch.object(cli_run_mod.time, "sleep", return_value=None),
                 mock.patch("sys.stdout", out_buf),
                 mock.patch("sys.stderr", err_buf),
             ):
-                rc = cli_mod._cmd_stop(env)
+                rc = cli_run_mod._cmd_stop(env)
             self.assertEqual(rc, 0, err_buf.getvalue())
             self.assertGreaterEqual(calls[0], 6)
             self.assertIn("stopped (pid=424242)", out_buf.getvalue())
@@ -959,13 +960,13 @@ class StatusContractAndJsonCleanupTests(unittest.TestCase):
             err_buf2 = io.StringIO()
             with (
                 mock.patch("agent_voice_input.control_ipc.send_control_command", return_value={"ok": True, "stopping": True}),
-                mock.patch.object(cli_mod, "_probe_pid_liveness", return_value="alive"),
-                mock.patch.object(cli_mod, "_is_avi_daemon_pid", return_value=True),
-                mock.patch.object(cli_mod.time, "monotonic", side_effect=_tick),
-                mock.patch.object(cli_mod.time, "sleep", return_value=None),
+                mock.patch.object(cli_run_mod, "_probe_pid_liveness", return_value="alive"),
+                mock.patch.object(cli_run_mod, "_is_avi_daemon_pid", return_value=True),
+                mock.patch.object(cli_run_mod.time, "monotonic", side_effect=_tick),
+                mock.patch.object(cli_run_mod.time, "sleep", return_value=None),
                 mock.patch("sys.stderr", err_buf2),
             ):
-                rc2 = cli_mod._cmd_stop(env)
+                rc2 = cli_run_mod._cmd_stop(env)
             self.assertEqual(rc2, 1)
             self.assertIn("could not confirm daemon stop", err_buf2.getvalue())
 

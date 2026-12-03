@@ -20,6 +20,8 @@ if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
 from agent_voice_input import cli as cli_mod  # noqa: E402
+from agent_voice_input import cli_run as cli_run_mod  # noqa: E402
+from agent_voice_input import cli_setup as cli_setup_mod  # noqa: E402
 from agent_voice_input import cli_doctor as cli_doctor_mod  # noqa: E402
 from agent_voice_input import cli_ping as cli_ping_mod  # noqa: E402
 from agent_voice_input.asr_base import BaseAsrProvider  # noqa: E402
@@ -651,7 +653,7 @@ class Batch1OpusP2AndFeedbackTests(unittest.TestCase):
                 mock.patch("sys.stderr", err_buf),
                 mock.patch("sys.stdout", out_buf),
             ):
-                rc = cli_mod._run_wav_or_live(
+                rc = cli_run_mod._run_wav_or_live(
                     wav_file=str(wav_p),
                     audio_source="file",
                     duration=1.0,
@@ -733,17 +735,17 @@ class Batch1OpusP2AndFeedbackTests(unittest.TestCase):
         self.assertNotIn("RControl", txt_sway)
 
         # 5. _format_start_hotkey_row for all 3 Linux states
-        row_reg = cli_mod._format_start_hotkey_row(Config(), hotkey_ready=True, linux_hotkey=hk_reg)
+        row_reg = cli_run_mod._format_start_hotkey_row(Config(), hotkey_ready=True, linux_hotkey=hk_reg)
         self.assertIsNotNone(row_reg)
         assert row_reg is not None
         self.assertIn("press <Super><Shift>v", row_reg[1])
         self.assertIn("<Shift>F9 to cancel", row_reg[1])
 
-        row_unreg = cli_mod._format_start_hotkey_row(Config(), hotkey_ready=True, linux_hotkey=hk_unreg)
+        row_unreg = cli_run_mod._format_start_hotkey_row(Config(), hotkey_ready=True, linux_hotkey=hk_unreg)
         assert row_unreg is not None
         self.assertIn("agent-voice-input hotkey setup", row_unreg[1])
 
-        row_sway = cli_mod._format_start_hotkey_row(Config(), hotkey_ready=True, linux_hotkey=hk_sway)
+        row_sway = cli_run_mod._format_start_hotkey_row(Config(), hotkey_ready=True, linux_hotkey=hk_sway)
         assert row_sway is not None
         self.assertIn("agent-voice-input hotkey status", row_sway[1])
 
@@ -791,7 +793,7 @@ class Batch1OpusP2AndFeedbackTests(unittest.TestCase):
                 tracker.close()
 
         # 7. init config template clarifies Linux desktop uses hotkey setup
-        toml_txt = cli_mod._render_init_config_toml()
+        toml_txt = cli_setup_mod._render_init_config_toml()
         self.assertIn("agent-voice-input hotkey setup", toml_txt)
 
     def test_friend_p2_init_refiner_hint_matches_written_config(self) -> None:
@@ -1326,7 +1328,7 @@ class TestColdReviewFixes(unittest.TestCase):
         )
         self.assertIn("query failed", txt_fail)
         self.assertNotIn("not configured", txt_fail)
-        row_fail = cli_mod._format_start_hotkey_row(Config(), hotkey_ready=True, linux_hotkey=hk_fail)
+        row_fail = cli_run_mod._format_start_hotkey_row(Config(), hotkey_ready=True, linux_hotkey=hk_fail)
         assert row_fail is not None
         self.assertIn("query failed", row_fail[1])
         self.assertNotIn("not configured", row_fail[1])
@@ -1365,7 +1367,7 @@ class TestColdReviewFixes(unittest.TestCase):
         )
         self.assertIn("command invalid", txt_bad)
         self.assertIn("agent-voice-input hotkey setup", txt_bad)
-        row_bad = cli_mod._format_start_hotkey_row(Config(), hotkey_ready=True, linux_hotkey=hk_bad_cmd)
+        row_bad = cli_run_mod._format_start_hotkey_row(Config(), hotkey_ready=True, linux_hotkey=hk_bad_cmd)
         assert row_bad is not None
         self.assertIn("command invalid", row_bad[1])
         self.assertIn("agent-voice-input hotkey setup", row_bad[1])

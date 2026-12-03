@@ -28,6 +28,7 @@ def _is_ci() -> bool:
     )
 
 from agent_voice_input import cli as cli_mod  # noqa: E402
+from agent_voice_input import cli_run as cli_run_mod  # noqa: E402
 from agent_voice_input import cli_common as cli_common_mod  # noqa: E402
 from agent_voice_input import cli_doctor as cli_doctor_mod  # noqa: E402
 from agent_voice_input.asr_base import BaseAsrProvider  # noqa: E402
@@ -2521,7 +2522,7 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
                 mock.patch("sys.stdout", out_running),
                 mock.patch("sys.stderr", err_running),
             ):
-                rc_already = cli_mod._cmd_start(
+                rc_already = cli_run_mod._cmd_start(
                     parser.parse_args(["start"]), cli_env, cfg=Config(refiner=RefinerConfig(provider="off"))
                 )
             self.assertEqual(rc_already, 0)
@@ -2553,11 +2554,11 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
                 mock.patch("agent_voice_input.control_ipc.send_control_command", side_effect=_ctrl_down_then_up),
                 mock.patch("agent_voice_input.platform_macos.compile_mac_shim", return_value=(fake_shim_bin, "")),
                 mock.patch("agent_voice_input.platform_macos.run_mac_shim_self_check", return_value=(True, sc_payload, "")) as mock_sc_fresh,
-                mock.patch.object(cli_mod.subprocess, "Popen", return_value=_LiveProc()) as mock_popen_fresh,
+                mock.patch.object(cli_run_mod.subprocess, "Popen", return_value=_LiveProc()) as mock_popen_fresh,
                 mock.patch("sys.stdout", out_fresh),
                 mock.patch("sys.stderr", err_fresh),
             ):
-                rc_fresh = cli_mod._cmd_start(
+                rc_fresh = cli_run_mod._cmd_start(
                     parser.parse_args(["start"]), cli_env, cfg=Config(refiner=RefinerConfig(provider="off"))
                 )
             self.assertEqual(rc_fresh, 1)
@@ -2642,7 +2643,7 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
                 once_ff_spawns.clear()
                 with mock.patch("agent_voice_input.daemon.create_platform", side_effect=lambda *_a, **_kw: _make_once_plat()):
                     with self.assertRaises(MicrophoneUnavailableError) as once_err_ctx:
-                        cli_mod._run_wav_or_live(
+                        cli_run_mod._run_wav_or_live(
                             wav_file=None,
                             audio_source="live",
                             duration=0.2,

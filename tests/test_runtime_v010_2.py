@@ -22,6 +22,7 @@ if str(_SRC_ROOT) not in sys.path:
     sys.path.insert(0, str(_SRC_ROOT))
 
 from agent_voice_input import cli as cli_mod  # noqa: E402
+from agent_voice_input import cli_run as cli_run_mod  # noqa: E402
 from agent_voice_input.asr_base import BaseAsrProvider  # noqa: E402
 from agent_voice_input.llm_common import AsrResult  # noqa: E402
 from agent_voice_input.audio_proc import (  # noqa: E402
@@ -281,10 +282,10 @@ class RuntimeHygieneAndGateV0102Tests(unittest.TestCase):
                 real_os_kill(pid_arg, sig_arg)
 
             with (
-                mock.patch.object(cli_mod.os, "kill", side_effect=_spy_kill),
+                mock.patch.object(cli_run_mod.os, "kill", side_effect=_spy_kill),
                 redirect_stdout(io.StringIO()),
             ):
-                self.assertEqual(cli_mod._cmd_stop({**env, "AGENT_VOICE_INPUT_RUNTIME_DIR": str(rt_stale_lock)}), 0)
+                self.assertEqual(cli_run_mod._cmd_stop({**env, "AGENT_VOICE_INPUT_RUNTIME_DIR": str(rt_stale_lock)}), 0)
             self.assertEqual(sigterm_targets, [])
             self.assertFalse((rt_stale_lock / "daemon.pid").exists())
             self.assertFalse((rt_stale_lock / "control.sock").exists())
@@ -302,13 +303,13 @@ class RuntimeHygieneAndGateV0102Tests(unittest.TestCase):
                 err_race = io.StringIO()
                 with (
                     mock.patch("agent_voice_input.control_ipc.send_control_command", side_effect=ConnectionRefusedError("starting")),
-                    mock.patch.object(cli_mod.os, "kill", side_effect=ProcessLookupError(3, "gone")),
-                    mock.patch.object(cli_mod.time, "sleep", lambda _s: None),
-                    mock.patch.object(cli_mod.time, "monotonic", side_effect=[0.0, 10.0, 20.0, 30.0]),
+                    mock.patch.object(cli_run_mod.os, "kill", side_effect=ProcessLookupError(3, "gone")),
+                    mock.patch.object(cli_run_mod.time, "sleep", lambda _s: None),
+                    mock.patch.object(cli_run_mod.time, "monotonic", side_effect=[0.0, 10.0, 20.0, 30.0]),
                     redirect_stdout(io.StringIO()),
                     redirect_stderr(err_race),
                 ):
-                    self.assertEqual(cli_mod._cmd_stop(env_race), 1)
+                    self.assertEqual(cli_run_mod._cmd_stop(env_race), 1)
                 self.assertTrue((rt_race / "control.sock").exists())
                 self.assertTrue((rt_race / "daemon.pid").exists())
 
@@ -317,9 +318,9 @@ class RuntimeHygieneAndGateV0102Tests(unittest.TestCase):
                     mock.patch.dict(os.environ, {**env_race, "DISPLAY": ":99"}, clear=True),
                     mock.patch("agent_voice_input.platform_linux._is_local_x11_socket_reachable", return_value=True),
                     mock.patch("agent_voice_input.platform_linux._probe_x11_display_auth", return_value=("ok", "")),
-                    mock.patch.object(cli_mod, "_macos_gui_preflight", return_value=cli_mod._MacosGuiPreflight(checked=False)),
-                    mock.patch.object(cli_mod, "_cmd_stop", return_value=0),
-                    mock.patch.object(cli_mod, "_wait_daemon_lock_free", return_value=False),
+                    mock.patch.object(cli_run_mod, "_macos_gui_preflight", return_value=cli_run_mod._MacosGuiPreflight(checked=False)),
+                    mock.patch.object(cli_run_mod, "_cmd_stop", return_value=0),
+                    mock.patch.object(cli_run_mod, "_wait_daemon_lock_free", return_value=False),
                     redirect_stderr(err_rst),
                 ):
                     rc_rst = cli_mod.main(["restart"])

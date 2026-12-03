@@ -9,6 +9,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -18,6 +19,8 @@ if str(_SRC_DIR) not in sys.path:
     sys.path.insert(0, str(_SRC_DIR))
 
 from agent_voice_input import cli as cli_mod  # noqa: E402
+from agent_voice_input import cli_run as cli_run_mod  # noqa: E402
+from agent_voice_input import cli_setup as cli_setup_mod  # noqa: E402
 from agent_voice_input import cli_common as cli_common_mod  # noqa: E402
 from agent_voice_input import cli_doctor as cli_doctor_mod  # noqa: E402
 from agent_voice_input import cli_ping as cli_ping_mod  # noqa: E402
@@ -311,7 +314,7 @@ class Roi1ConfigSigAndReadinessTests(unittest.TestCase):
                 mock.patch("agent_voice_input.control_ipc.probe_daemon_status", return_value=stale_status),
                 mock.patch("sys.stdout", out_start),
             ):
-                rc_st = cli_mod._cmd_start(parser.parse_args(["start"]), env, cfg=cfg)
+                rc_st = cli_run_mod._cmd_start(parser.parse_args(["start"]), env, cfg=cfg)
             self.assertEqual(rc_st, 0)
             self.assertIn("Notice    config.toml/.env changed since daemon start", out_start.getvalue())
             self.assertIn("local macOS GUI terminal", out_start.getvalue())
@@ -348,7 +351,7 @@ class Roi1ConfigSigAndReadinessTests(unittest.TestCase):
                 mock.patch("sys.stdout", out_start2),
             ):
                 self.assertEqual(
-                    cli_mod._cmd_start(parser.parse_args(["start"]), {**env, "DISPLAY": ":0"}, cfg=cfg),
+                    cli_run_mod._cmd_start(parser.parse_args(["start"]), {**env, "DISPLAY": ":0"}, cfg=cfg),
                     0,
                 )
             self.assertIn("Notice    running daemon has no Stage 1 ASR key loaded", out_start2.getvalue())
@@ -406,10 +409,10 @@ class Roi1ConfigSigAndReadinessTests(unittest.TestCase):
                 mock.patch("agent_voice_input.platform_linux._probe_x11_display_auth", return_value=("ok", "")),
                 mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
                 mock.patch("agent_voice_input.control_ipc.send_control_command", side_effect=_ctrl),
-                mock.patch.object(cli_mod.subprocess, "Popen", return_value=_LiveProc()),
+                mock.patch.object(cli_run_mod.subprocess, "Popen", return_value=_LiveProc()),
                 mock.patch("sys.stdout", out_st),
             ):
-                rc_st = cli_mod._cmd_start(
+                rc_st = cli_run_mod._cmd_start(
                     parser.parse_args(["start"]),
                     loaded_env,
                     cfg=Config(),
@@ -421,8 +424,8 @@ class Roi1ConfigSigAndReadinessTests(unittest.TestCase):
 
     def test_init_missing_host_deps_doubao_single_key_and_openrouter_templates(self) -> None:
         # Templates include OPENROUTER_API_KEY and microsoft/mai-transcribe-2
-        self.assertIn("OPENROUTER_API_KEY", cli_mod._INIT_ENV_TEMPLATE)
-        self.assertIn("microsoft/mai-transcribe-2", cli_mod._INIT_ENV_TEMPLATE)
+        self.assertIn("OPENROUTER_API_KEY", cli_setup_mod._INIT_ENV_TEMPLATE)
+        self.assertIn("microsoft/mai-transcribe-2", cli_setup_mod._INIT_ENV_TEMPLATE)
         ex_env = (_REPO_ROOT / "config.example.env").read_text(encoding="utf-8")
         self.assertIn("OPENROUTER_API_KEY, OPENAI_API_KEY, or GEMINI_API_KEY", ex_env)
 
@@ -499,7 +502,7 @@ class Roi1ConfigSigAndReadinessTests(unittest.TestCase):
             home_d = Path(td) / "home_d"
             home_d.mkdir()
             env_d = {"HOME": str(home_d)}
-            orig_sig_fn = cli_mod.sys.modules["agent_voice_input.config"].compute_config_signature
+            orig_sig_fn = sys.modules["agent_voice_input.config"].compute_config_signature
 
             def _spy_sig(*a, **kw) -> str:
                 events.append("sig")
@@ -582,7 +585,7 @@ class Roi1ConfigSigAndReadinessTests(unittest.TestCase):
                 mock.patch("agent_voice_input.control_ipc.probe_daemon_status", return_value=stale_status),
                 mock.patch("sys.stdout", out_st),
             ):
-                rc_st = cli_mod._cmd_start(
+                rc_st = cli_run_mod._cmd_start(
                     parser.parse_args(["start", "--config", str(custom_cfg)]),
                     {**env, "DISPLAY": ":0"},
                     cfg=cfg,
@@ -829,11 +832,11 @@ class Roi2HudClassificationAndRetryTests(unittest.TestCase):
                 self.assertTrue(d_asr.handle_trigger("toggle")["ok"])
                 self.assertTrue(d_asr.handle_trigger("toggle")["ok"])
                 # Wait for worker + commit thread to finish
-                deadline = cli_mod.time.monotonic() + 5.0
-                while cli_mod.time.monotonic() < deadline:
+                deadline = time.monotonic() + 5.0
+                while time.monotonic() < deadline:
                     if any(c[0] in ("error", "error_retry") for c in plat_asr.hud_calls):
                         break
-                    cli_mod.time.sleep(0.02)
+                    time.sleep(0.02)
                 err_huds = [c for c in plat_asr.hud_calls if c[0] == "error_retry"]
                 self.assertTrue(err_huds, plat_asr.hud_calls)
                 self.assertEqual(err_huds[-1][1], "✕ 语音鉴权失败，已存录音可重试")
@@ -876,7 +879,7 @@ class Roi3OncePreflightAndPromptsTests(unittest.TestCase):
                 mock.patch("agent_voice_input.daemon.create_platform", side_effect=AssertionError("must not open mic")),
                 mock.patch("sys.stderr", err1),
             ):
-                rc1 = cli_mod._run_wav_or_live(
+                rc1 = cli_run_mod._run_wav_or_live(
                     wav_file=None,
                     audio_source="live",
                     duration=1.0,
@@ -895,7 +898,7 @@ class Roi3OncePreflightAndPromptsTests(unittest.TestCase):
                 mock.patch("agent_voice_input.daemon.create_platform", side_effect=AssertionError("must not open mic")),
                 mock.patch("sys.stderr", err2),
             ):
-                rc2 = cli_mod._run_wav_or_live(
+                rc2 = cli_run_mod._run_wav_or_live(
                     wav_file=None,
                     audio_source="live",
                     duration=1.0,
@@ -914,7 +917,7 @@ class Roi3OncePreflightAndPromptsTests(unittest.TestCase):
                     mock.patch("agent_voice_input.daemon.create_platform", side_effect=AssertionError("must not open mic")),
                     mock.patch("sys.stderr", err_empty),
                 ):
-                    rc_emp = cli_mod._run_wav_or_live(
+                    rc_emp = cli_run_mod._run_wav_or_live(
                         wav_file=empty_wav,
                         audio_source="file",
                         duration=1.0,
@@ -952,11 +955,11 @@ class Roi3OncePreflightAndPromptsTests(unittest.TestCase):
                 mock.patch("agent_voice_input.daemon.create_platform", return_value=fake_plat),
                 mock.patch("agent_voice_input.daemon_pipeline.run_pipeline_once", return_value=fake_res),
                 mock.patch("agent_voice_input.daemon_pipeline.build_pipeline_summary", return_value={"ok": True}),
-                mock.patch.object(cli_mod.time, "sleep", lambda _s: None),
+                mock.patch.object(cli_run_mod.time, "sleep", lambda _s: None),
                 mock.patch("sys.stdout", out_buf),
                 mock.patch("sys.stderr", err_buf),
             ):
-                rc = cli_mod._run_wav_or_live(
+                rc = cli_run_mod._run_wav_or_live(
                     wav_file=None,
                     audio_source="live",
                     duration=4.0,
@@ -1002,7 +1005,7 @@ class Roi4MacosNonGuiGuardTests(unittest.TestCase):
                 mock.patch("sys.platform", "darwin"),
                 mock.patch("agent_voice_input.platform_macos.compile_mac_shim", return_value=(fake_shim, "")),
                 mock.patch("agent_voice_input.platform_macos.run_mac_shim_self_check", return_value=(True, non_gui_sc, "")),
-                mock.patch.object(cli_mod, "_cmd_stop", side_effect=AssertionError("must NOT stop live daemon")),
+                mock.patch.object(cli_run_mod, "_cmd_stop", side_effect=AssertionError("must NOT stop live daemon")),
                 mock.patch("sys.stderr", err_block),
             ):
                 rc_blk = cli_mod.main(["restart"])
@@ -1038,9 +1041,9 @@ class Roi4MacosNonGuiGuardTests(unittest.TestCase):
                 mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/opt/homebrew/bin/ffmpeg"),
                 mock.patch("agent_voice_input.platform_macos.compile_mac_shim", return_value=(fake_shim, "")) as m_comp,
                 mock.patch("agent_voice_input.platform_macos.run_mac_shim_self_check", return_value=(True, gui_sc, "")) as m_sc,
-                mock.patch.object(cli_mod, "_cmd_stop", return_value=0) as m_stop,
+                mock.patch.object(cli_run_mod, "_cmd_stop", return_value=0) as m_stop,
                 mock.patch("agent_voice_input.control_ipc.send_control_command", side_effect=_ctrl),
-                mock.patch.object(cli_mod.subprocess, "Popen", return_value=_LiveProc()),
+                mock.patch.object(cli_run_mod.subprocess, "Popen", return_value=_LiveProc()),
                 mock.patch.object(cli_ping_mod, "_run_startup_preflight_ping", return_value=[]),
                 mock.patch("sys.stdout", out_ok),
                 mock.patch("sys.stderr", err_ok),
@@ -1062,7 +1065,7 @@ class Roi4MacosNonGuiGuardTests(unittest.TestCase):
                 mock.patch("agent_voice_input.platform_macos.compile_mac_shim", return_value=(fake_shim, "")),
                 mock.patch("agent_voice_input.platform_macos.run_mac_shim_self_check", return_value=(True, non_gui_sc, "")),
                 mock.patch("agent_voice_input.control_ipc.send_control_command", side_effect=_ctrl),
-                mock.patch.object(cli_mod.subprocess, "Popen", return_value=_LiveProc()),
+                mock.patch.object(cli_run_mod.subprocess, "Popen", return_value=_LiveProc()),
                 mock.patch.object(cli_ping_mod, "_run_startup_preflight_ping", return_value=[]),
                 mock.patch("sys.stdout", io.StringIO()),
                 mock.patch("sys.stderr", io.StringIO()),
@@ -1080,7 +1083,7 @@ class Roi4MacosNonGuiGuardTests(unittest.TestCase):
                     mock.patch("agent_voice_input.platform_macos.compile_mac_shim", return_value=(fake_shim, "")),
                     mock.patch("agent_voice_input.platform_macos.run_mac_shim_self_check", return_value=probe_ret),
                     mock.patch("agent_voice_input.control_ipc.send_control_command", side_effect=_ctrl),
-                    mock.patch.object(cli_mod.subprocess, "Popen", return_value=_LiveProc()),
+                    mock.patch.object(cli_run_mod.subprocess, "Popen", return_value=_LiveProc()),
                     mock.patch.object(cli_ping_mod, "_run_startup_preflight_ping", return_value=[]),
                     mock.patch("sys.stdout", io.StringIO()),
                     mock.patch("sys.stderr", io.StringIO()),
@@ -1315,7 +1318,7 @@ class Roi6RefinerOnlyBypassAndRoi7IdeTerminalTests(unittest.TestCase):
                 {"ZED_TERM": "1"},
             ):
                 with self.subTest(ide_env=ide_env):
-                    lines = cli_mod._format_integrate_tip_lines(
+                    lines = cli_common_mod._format_integrate_tip_lines(
                         {"HOME": str(home), "PATH": "", "WSL_DISTRO_NAME": "Ubuntu", **ide_env},
                         home_dir=home,
                         platform_name="linux",
@@ -1324,7 +1327,7 @@ class Roi6RefinerOnlyBypassAndRoi7IdeTerminalTests(unittest.TestCase):
                     self.assertEqual(lines, [])
 
             # Regular non-tmux WSL2 terminal still emits conditional Tip
-            lines_wsl = cli_mod._format_integrate_tip_lines(
+            lines_wsl = cli_common_mod._format_integrate_tip_lines(
                 {"HOME": str(home), "PATH": "", "WSL_DISTRO_NAME": "Ubuntu"},
                 home_dir=home,
                 platform_name="linux",

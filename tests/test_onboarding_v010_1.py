@@ -19,6 +19,8 @@ if str(_SRC_ROOT) not in sys.path:
     sys.path.insert(0, str(_SRC_ROOT))
 
 from agent_voice_input import cli as cli_mod  # noqa: E402
+from agent_voice_input import cli_run as cli_run_mod  # noqa: E402
+from agent_voice_input import cli_setup as cli_setup_mod  # noqa: E402
 from agent_voice_input import cli_common as cli_common_mod  # noqa: E402
 from agent_voice_input import cli_doctor as cli_doctor_mod  # noqa: E402
 from agent_voice_input import cli_ping as cli_ping_mod  # noqa: E402
@@ -925,14 +927,14 @@ class V0101OnboardingAutoRefinerAndCliTests(unittest.TestCase):
 
             # P1-2a: `init --force --config bad.json` refuses to write TOML into a .json path
             with self.assertRaises(ConfigError):
-                cli_mod._cmd_init(shared_dir / "bad.json", force=True, env=env_clean, home_dir=home)
+                cli_setup_mod._cmd_init(shared_dir / "bad.json", force=True, env=env_clean, home_dir=home)
 
             # P1-2b: Default `init` without --force keeps existing <app_home>/config.toml untouched
             active_toml = cfg_dir_default / "config.toml"
             active_toml.write_text('[refiner]\nprovider = "off"\n', encoding="utf-8")
             out_shadow = io.StringIO()
             with mock.patch("sys.stdout", out_shadow):
-                self.assertEqual(cli_mod._cmd_init(env=env_clean, home_dir=home), 0)
+                self.assertEqual(cli_setup_mod._cmd_init(env=env_clean, home_dir=home), 0)
             self.assertIn("kept", out_shadow.getvalue())
             cfg_after_init, _ = load_config(env=env_clean, home_dir=home)
             self.assertEqual(cfg_after_init.refiner.provider, "off")
@@ -1159,7 +1161,7 @@ class V0101OnboardingAutoRefinerAndCliTests(unittest.TestCase):
             # 2. Init template two-stage split, MacBook hotkey note, and next-step guidance
             out_init = io.StringIO()
             with mock.patch.object(cli_common_mod, "_is_macbook_laptop", return_value=False), mock.patch("sys.stdout", out_init):
-                self.assertEqual(cli_mod._cmd_init(env=env_base, home_dir=home), 0)
+                self.assertEqual(cli_setup_mod._cmd_init(env=env_base, home_dir=home), 0)
             init_txt = out_init.getvalue()
             self.assertIn("Stage 1", init_txt)
             for key_name in (
@@ -1219,11 +1221,11 @@ class V0101OnboardingAutoRefinerAndCliTests(unittest.TestCase):
                     mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=True),
                     mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value=""),
                     mock.patch("agent_voice_input.control_ipc.send_control_command", side_effect=_ctrl),
-                    mock.patch.object(cli_mod.subprocess, "Popen", return_value=_LiveProc()),
+                    mock.patch.object(cli_run_mod.subprocess, "Popen", return_value=_LiveProc()),
                     mock.patch.object(cli_ping_mod, "_run_startup_preflight_ping", return_value=[]),
                     mock.patch("sys.stdout", buf),
                 ):
-                    rc = cli_mod._cmd_start(parser.parse_args(["start"]), {**env_in, "DISPLAY": ":0"}, cfg=cfg_in)
+                    rc = cli_run_mod._cmd_start(parser.parse_args(["start"]), {**env_in, "DISPLAY": ":0"}, cfg=cfg_in)
                 self.assertEqual(rc, 0)
                 return buf.getvalue()
 
@@ -1345,12 +1347,12 @@ class V0101OnboardingAutoRefinerAndCliTests(unittest.TestCase):
                     mock.patch("agent_voice_input.platform_linux._is_local_x11_socket_reachable", return_value=True),
                     mock.patch("agent_voice_input.platform_linux._probe_x11_display_auth", return_value=("ok", "")),
                     mock.patch("agent_voice_input.control_ipc.send_control_command", side_effect=_ctrl),
-                    mock.patch.object(cli_mod.subprocess, "Popen", return_value=_LiveProc()),
+                    mock.patch.object(cli_run_mod.subprocess, "Popen", return_value=_LiveProc()),
                     mock.patch.object(cli_ping_mod, "_run_startup_preflight_ping", return_value=[]),
                     mock.patch("sys.stdout", buf),
                     mock.patch("sys.stderr", err_buf),
                 ):
-                    rc = cli_mod._cmd_start(parser.parse_args(["start"]), {**env_in, "DISPLAY": ":0"}, cfg=cfg_in)
+                    rc = cli_run_mod._cmd_start(parser.parse_args(["start"]), {**env_in, "DISPLAY": ":0"}, cfg=cfg_in)
                 self.assertEqual(rc, 0)
                 return buf.getvalue()
 
@@ -1364,7 +1366,7 @@ class V0101OnboardingAutoRefinerAndCliTests(unittest.TestCase):
             # Socket warming-up timeout: MUST NOT print Hotkey line when ASR is ready,
             # while missing Stage 1 ASR key Warning still prints independently.
             def _run_warming_up_start(cfg_in: Config, env_in: dict[str, str]) -> str:
-                past_deadline = cli_mod.MACOS_START_WAIT_SEC + 1.0
+                past_deadline = cli_run_mod.MACOS_START_WAIT_SEC + 1.0
                 mono_vals = iter([0.0, 0.5, past_deadline])
 
                 def _fake_mono() -> float:
@@ -1380,12 +1382,12 @@ class V0101OnboardingAutoRefinerAndCliTests(unittest.TestCase):
                         "agent_voice_input.control_ipc.send_control_command",
                         side_effect=ConnectionRefusedError("not ready yet"),
                     ),
-                    mock.patch.object(cli_mod.subprocess, "Popen", return_value=_LiveProc()),
-                    mock.patch.object(cli_mod.time, "monotonic", side_effect=_fake_mono),
-                    mock.patch.object(cli_mod.time, "sleep", return_value=None),
+                    mock.patch.object(cli_run_mod.subprocess, "Popen", return_value=_LiveProc()),
+                    mock.patch.object(cli_run_mod.time, "monotonic", side_effect=_fake_mono),
+                    mock.patch.object(cli_run_mod.time, "sleep", return_value=None),
                     mock.patch("sys.stdout", buf),
                 ):
-                    rc = cli_mod._cmd_start(parser.parse_args(["start"]), {**env_in, "DISPLAY": ":0"}, cfg=cfg_in)
+                    rc = cli_run_mod._cmd_start(parser.parse_args(["start"]), {**env_in, "DISPLAY": ":0"}, cfg=cfg_in)
                 self.assertEqual(rc, 0)
                 return buf.getvalue()
 
@@ -2067,13 +2069,13 @@ class V100ContractAndFirstRunPolishTests(unittest.TestCase):
                 mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=True),
                 mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
                 mock.patch("agent_voice_input.control_ipc.send_control_command", side_effect=_wsl_slow_ctrl),
-                mock.patch.object(cli_mod.subprocess, "Popen", return_value=_FakeProc()),
+                mock.patch.object(cli_run_mod.subprocess, "Popen", return_value=_FakeProc()),
                 mock.patch.object(cli_ping_mod, "_run_startup_preflight_ping", return_value=[]),
-                mock.patch.object(cli_mod.time, "monotonic", side_effect=lambda: next(wsl_times, 25.0)),
-                mock.patch.object(cli_mod.time, "sleep", return_value=None),
+                mock.patch.object(cli_run_mod.time, "monotonic", side_effect=lambda: next(wsl_times, 25.0)),
+                mock.patch.object(cli_run_mod.time, "sleep", return_value=None),
                 mock.patch("sys.stdout", out_wsl_slow),
             ):
-                rc_wsl_slow = cli_mod._cmd_start(parser.parse_args(["start"]), env_wsl, cfg=Config())
+                rc_wsl_slow = cli_run_mod._cmd_start(parser.parse_args(["start"]), env_wsl, cfg=Config())
             self.assertEqual(rc_wsl_slow, 0)
             self.assertIn("started (pid=51515)", out_wsl_slow.getvalue())
             self.assertNotIn("socket warming up", out_wsl_slow.getvalue())
@@ -2093,12 +2095,12 @@ class V100ContractAndFirstRunPolishTests(unittest.TestCase):
                     mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", side_effect=FileNotFoundError("no ffmpeg")),
                     mock.patch("agent_voice_input.platform_macos.compile_mac_shim", return_value=(None, "")),
                     mock.patch("agent_voice_input.control_ipc.send_control_command", side_effect=_ctrl),
-                    mock.patch.object(cli_mod.subprocess, "Popen", return_value=_FakeProc()),
+                    mock.patch.object(cli_run_mod.subprocess, "Popen", return_value=_FakeProc()),
                     mock.patch.object(cli_ping_mod, "_run_startup_preflight_ping", return_value=[]),
                     mock.patch("sys.stdout", out_s),
                     mock.patch("sys.stderr", err_s),
                 ):
-                    rc_s = cli_mod._cmd_start(parser.parse_args(["start"]), {**env_wsl, "DISPLAY": ":0"}, cfg=Config())
+                    rc_s = cli_run_mod._cmd_start(parser.parse_args(["start"]), {**env_wsl, "DISPLAY": ":0"}, cfg=Config())
                 self.assertEqual(rc_s, 0)
                 self.assertIn("WARN: ffmpeg not found", err_s.getvalue())
                 self.assertIn(exp_cmd, err_s.getvalue())
@@ -2504,11 +2506,11 @@ class OobeP0CliIntegrationTests(unittest.TestCase):
                     mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=True),
                     mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
                     mock.patch("agent_voice_input.control_ipc.send_control_command", side_effect=_ctrl),
-                    mock.patch.object(cli_mod.subprocess, "Popen", return_value=_LiveProc()),
+                    mock.patch.object(cli_run_mod.subprocess, "Popen", return_value=_LiveProc()),
                     mock.patch.object(cli_ping_mod, "_run_startup_preflight_ping", return_value=[]),
                     mock.patch("sys.stdout", buf),
                 ):
-                    rc = cli_mod._cmd_start(parser.parse_args(["start"]), {**env, "DISPLAY": ":0"}, cfg=cfg_in)
+                    rc = cli_run_mod._cmd_start(parser.parse_args(["start"]), {**env, "DISPLAY": ":0"}, cfg=cfg_in)
                 self.assertEqual(rc, 0)
                 return buf.getvalue()
 
@@ -3056,13 +3058,13 @@ class OobeP0CliIntegrationTests(unittest.TestCase):
                     mock.patch("agent_voice_input.platform_linux._probe_x11_display_auth", return_value=("ok", "")),
                     mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
                     mock.patch("agent_voice_input.control_ipc.send_control_command", side_effect=_ctrl_degraded),
-                    mock.patch.object(cli_mod.subprocess, "Popen", return_value=_FakeProc()),
+                    mock.patch.object(cli_run_mod.subprocess, "Popen", return_value=_FakeProc()),
                     mock.patch.object(cli_ping_mod, "_run_startup_preflight_ping", return_value=[]),
                     mock.patch("sys.stdout", out_deg),
                     mock.patch("sys.stderr", err_deg),
                 ):
                     self.assertEqual(
-                        cli_mod._cmd_start(parser.parse_args(["start"]), {**env_case, "DISPLAY": ":0"}, cfg=Config()),
+                        cli_run_mod._cmd_start(parser.parse_args(["start"]), {**env_case, "DISPLAY": ":0"}, cfg=Config()),
                         0,
                     )
                 txt_deg = out_deg.getvalue()
@@ -3201,14 +3203,14 @@ class OobeP0CliIntegrationTests(unittest.TestCase):
                 mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=True),
                 mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
                 mock.patch("agent_voice_input.control_ipc.send_control_command", side_effect=_cold_ctrl),
-                mock.patch.object(cli_mod.subprocess, "Popen", return_value=_FakeProc()),
+                mock.patch.object(cli_run_mod.subprocess, "Popen", return_value=_FakeProc()),
                 mock.patch.object(cli_ping_mod, "_run_startup_preflight_ping", return_value=[]),
-                mock.patch.object(cli_mod.time, "monotonic", side_effect=lambda: next(times_cold, 190.0)),
-                mock.patch.object(cli_mod.time, "sleep", return_value=None),
+                mock.patch.object(cli_run_mod.time, "monotonic", side_effect=lambda: next(times_cold, 190.0)),
+                mock.patch.object(cli_run_mod.time, "sleep", return_value=None),
                 mock.patch("sys.stdout", out_cold),
                 mock.patch("sys.stderr", err_cold),
             ):
-                rc_cold = cli_mod._cmd_start(parser.parse_args(["start"]), env_wsl, cfg=Config())
+                rc_cold = cli_run_mod._cmd_start(parser.parse_args(["start"]), env_wsl, cfg=Config())
             self.assertEqual(rc_cold, 0)
             self.assertIn("started (pid=81818)", out_cold.getvalue())
             self.assertNotIn("socket warming up", out_cold.getvalue())
@@ -3230,14 +3232,14 @@ class OobeP0CliIntegrationTests(unittest.TestCase):
                 mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=True),
                 mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
                 mock.patch("agent_voice_input.control_ipc.send_control_command", side_effect=_warm_ctrl),
-                mock.patch.object(cli_mod.subprocess, "Popen", return_value=_FakeProc()),
+                mock.patch.object(cli_run_mod.subprocess, "Popen", return_value=_FakeProc()),
                 mock.patch.object(cli_ping_mod, "_run_startup_preflight_ping", return_value=[]),
-                mock.patch.object(cli_mod.time, "monotonic", side_effect=lambda: next(times_warm, 190.0)),
-                mock.patch.object(cli_mod.time, "sleep", return_value=None),
+                mock.patch.object(cli_run_mod.time, "monotonic", side_effect=lambda: next(times_warm, 190.0)),
+                mock.patch.object(cli_run_mod.time, "sleep", return_value=None),
                 mock.patch("sys.stdout", out_warm),
                 mock.patch("sys.stderr", err_warm),
             ):
-                self.assertEqual(cli_mod._cmd_start(parser.parse_args(["start"]), env_wsl, cfg=Config()), 0)
+                self.assertEqual(cli_run_mod._cmd_start(parser.parse_args(["start"]), env_wsl, cfg=Config()), 0)
             self.assertEqual(err_warm.getvalue(), "")
 
     def test_cli_hotwords_aliases_stage2_budget_and_agent_tips(self) -> None:

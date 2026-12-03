@@ -419,29 +419,41 @@ class TestModuleImportDagAndProbeIsolation(unittest.TestCase):
                 edges[mod_name],
                 f"{mod_name}.py must not import platform_macos; use platform_common or _tmux",
             )
-        for forbidden_cli_mod in ("cli_ping", "cli_hotwords", "cli_doctor", "cli"):
+        for forbidden_cli_mod in ("cli_ping", "cli_hotwords", "cli_doctor", "cli_setup", "cli_run", "cli"):
             self.assertNotIn(
                 forbidden_cli_mod,
                 edges["cli_common"],
                 f"cli_common.py must not import {forbidden_cli_mod}",
             )
-        for forbidden_cli_mod in ("cli_hotwords", "cli_doctor", "cli"):
+        for forbidden_cli_mod in ("cli_hotwords", "cli_doctor", "cli_setup", "cli_run", "cli"):
             self.assertNotIn(
                 forbidden_cli_mod,
                 edges["cli_ping"],
                 f"cli_ping.py must not import {forbidden_cli_mod}",
             )
-        for forbidden_cli_mod in ("cli_ping", "cli_doctor", "cli"):
+        for forbidden_cli_mod in ("cli_ping", "cli_doctor", "cli_setup", "cli_run", "cli"):
             self.assertNotIn(
                 forbidden_cli_mod,
                 edges["cli_hotwords"],
                 f"cli_hotwords.py must not import {forbidden_cli_mod}",
             )
-        for forbidden_cli_mod in ("cli_hotwords", "cli"):
+        for forbidden_cli_mod in ("cli_hotwords", "cli_setup", "cli_run", "cli"):
             self.assertNotIn(
                 forbidden_cli_mod,
                 edges["cli_doctor"],
                 f"cli_doctor.py must not import {forbidden_cli_mod}",
+            )
+        for forbidden_cli_mod in ("cli_ping", "cli_hotwords", "cli_doctor", "cli_run", "cli"):
+            self.assertNotIn(
+                forbidden_cli_mod,
+                edges["cli_setup"],
+                f"cli_setup.py must not import {forbidden_cli_mod}",
+            )
+        for forbidden_cli_mod in ("cli_hotwords", "cli_doctor", "cli_setup", "cli"):
+            self.assertNotIn(
+                forbidden_cli_mod,
+                edges["cli_run"],
+                f"cli_run.py must not import {forbidden_cli_mod}",
             )
 
     def test_session_ctx_and_remote_probe_have_zero_duplicate_top_level_definitions(self) -> None:
@@ -565,7 +577,7 @@ class TestModuleImportDagAndProbeIsolation(unittest.TestCase):
             "heavy = [m for m in ('asr_base', 'asr_doubao', 'asr_providers', 'refiner_core', 'refiner_agy', 'refiner_responses', 'refiner', 'daemon', 'control_ipc', 'daemon_pipeline', 'http_transport', "
             "'platform_common', 'platform_wsl', 'platform_macos', 'platform_linux', 'linux_hotkeys', 'audio_proc', 'hud', 'prompts', "
             "'workspace_ctx', 'workspace_agy', 'workspace_codex', 'workspace_claude', "
-            "'cli_common', 'cli_ping', 'cli_hotwords', 'cli_doctor') "
+            "'cli_common', 'cli_ping', 'cli_hotwords', 'cli_doctor', 'cli_setup', 'cli_run') "
             "if f'agent_voice_input.{m}' in sys.modules]; "
             "assert not heavy, f'session-hook loaded heavy modules: {heavy}'"
         )
@@ -690,6 +702,7 @@ class TestModuleImportDagAndProbeIsolation(unittest.TestCase):
                 "'argparse', 'urllib', 'tomllib', 'pathlib', "
                 "'agent_voice_input.cli', 'agent_voice_input.cli_common', 'agent_voice_input.cli_ping', "
                 "'agent_voice_input.cli_hotwords', 'agent_voice_input.cli_doctor', "
+                "'agent_voice_input.cli_setup', 'agent_voice_input.cli_run', "
                 "'agent_voice_input.config', 'agent_voice_input.daemon', "
                 "'agent_voice_input.control_ipc', 'agent_voice_input.platform_linux', "
                 "'agent_voice_input.linux_hotkeys', 'agent_voice_input.asr_base', "
@@ -1438,8 +1451,8 @@ class TestNestedTimeoutBudgetInvariants(unittest.TestCase):
 
     def test_preflight_doctor_ping_and_startup_wait_nested_invariants(self) -> None:
         from agent_voice_input import asr_doubao as asr_doubao_mod
-        from agent_voice_input import cli as cli_mod
         from agent_voice_input import cli_ping as cli_ping_mod
+        from agent_voice_input import cli_run as cli_run_mod
         from agent_voice_input import http_transport as http_mod
         from agent_voice_input import platform_macos as mac_mod
         from agent_voice_input import platform_wsl as wsl_mod
@@ -1483,8 +1496,8 @@ class TestNestedTimeoutBudgetInvariants(unittest.TestCase):
         )
 
         # Startup wait > shim ready / self-check timeouts on both macOS and WSL2
-        self.assertGreater(cli_mod.MACOS_START_WAIT_SEC, mac_mod.MacOSPlatform._shim_ready_timeout)
-        self.assertGreater(cli_mod.MACOS_START_WAIT_SEC, mac_mod.MAC_SHIM_SELF_CHECK_TIMEOUT_SEC)
+        self.assertGreater(cli_run_mod.MACOS_START_WAIT_SEC, mac_mod.MacOSPlatform._shim_ready_timeout)
+        self.assertGreater(cli_run_mod.MACOS_START_WAIT_SEC, mac_mod.MAC_SHIM_SELF_CHECK_TIMEOUT_SEC)
         wsl_self_check = float(
             inspect.signature(wsl_mod.run_win_shim_self_check).parameters["timeout"].default
         )
@@ -1868,7 +1881,7 @@ class TestPhase1BStructuralContracts(unittest.TestCase):
                 )
 
     def test_shutdown_and_linux_budget_invariants(self) -> None:
-        from agent_voice_input import cli as cli_mod
+        from agent_voice_input import cli_run as cli_run_mod
         from agent_voice_input import control_ipc as ipc_mod
         from agent_voice_input import daemon as daemon_mod
         from agent_voice_input import daemon_pipeline as dp_mod
@@ -1881,7 +1894,7 @@ class TestPhase1BStructuralContracts(unittest.TestCase):
             ipc_mod.DAEMON_STOP_GRACEFUL_TIMEOUT_SEC,
             ipc_mod.DAEMON_CLOSE_BUDGET_SEC + 3.0,
         )
-        sig_stop = inspect.signature(cli_mod._cmd_stop)
+        sig_stop = inspect.signature(cli_run_mod._cmd_stop)
         self.assertEqual(
             float(sig_stop.parameters["graceful_timeout_sec"].default),
             ipc_mod.DAEMON_STOP_GRACEFUL_TIMEOUT_SEC,
@@ -2261,7 +2274,7 @@ class TestPhase1BRealBoundaryGuards(unittest.TestCase):
         import threading
         import time
 
-        from agent_voice_input import cli as cli_mod
+        from agent_voice_input import cli_run as cli_run_mod
         from agent_voice_input.asr_base import BaseAsrProvider
         from agent_voice_input.llm_common import AsrResult
         from agent_voice_input.config import Config
@@ -2358,7 +2371,7 @@ class TestPhase1BRealBoundaryGuards(unittest.TestCase):
             self.assertIsNone(daemon._lock_fd)
 
             # Confirm daemon.lock is cleanly released and immediately re-claimable
-            claimed_fd = cli_mod._try_claim_daemon_lock(rt, time.monotonic() + 0.5)
+            claimed_fd = cli_run_mod._try_claim_daemon_lock(rt, time.monotonic() + 0.5)
             self.assertIsNotNone(claimed_fd, "daemon.lock must be cleanly released after close()")
             if claimed_fd is not None:
                 import fcntl

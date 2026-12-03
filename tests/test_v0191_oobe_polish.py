@@ -17,6 +17,8 @@ from unittest import mock
 import wave
 
 from agent_voice_input import cli as cli_mod
+from agent_voice_input import cli_run as cli_run_mod
+from agent_voice_input import cli_setup as cli_setup_mod
 from agent_voice_input import cli_common as cli_common_mod
 from agent_voice_input import cli_doctor as cli_doctor_mod
 from agent_voice_input import cli_ping as cli_ping_mod
@@ -387,16 +389,16 @@ class TestA2DoctorShimAndStatusDrift(unittest.TestCase):
 
 class TestA3PathAGuardrails(unittest.TestCase):
     def test_detect_sandbox_env_and_nonblocking_start_warnings(self) -> None:
-        self.assertIsNone(cli_mod._detect_sandbox_env({}))
-        self.assertIsNone(cli_mod._detect_sandbox_env({"CODEX_SANDBOX": "danger-full-access"}))
-        self.assertIsNone(cli_mod._detect_sandbox_env({"CLAUDE_CODE_SANDBOX": "0"}))
-        self.assertEqual(cli_mod._detect_sandbox_env({"CODEX_SANDBOX": "seatbelt"}), "CODEX_SANDBOX")
+        self.assertIsNone(cli_run_mod._detect_sandbox_env({}))
+        self.assertIsNone(cli_run_mod._detect_sandbox_env({"CODEX_SANDBOX": "danger-full-access"}))
+        self.assertIsNone(cli_run_mod._detect_sandbox_env({"CLAUDE_CODE_SANDBOX": "0"}))
+        self.assertEqual(cli_run_mod._detect_sandbox_env({"CODEX_SANDBOX": "seatbelt"}), "CODEX_SANDBOX")
         self.assertEqual(
-            cli_mod._detect_sandbox_env({"CODEX_SANDBOX_NETWORK_DISABLED": "1"}),
+            cli_run_mod._detect_sandbox_env({"CODEX_SANDBOX_NETWORK_DISABLED": "1"}),
             "CODEX_SANDBOX_NETWORK_DISABLED",
         )
         self.assertEqual(
-            cli_mod._detect_sandbox_env({"CLAUDE_CODE_SANDBOX": "1"}),
+            cli_run_mod._detect_sandbox_env({"CLAUDE_CODE_SANDBOX": "1"}),
             "CLAUDE_CODE_SANDBOX",
         )
 
@@ -415,7 +417,7 @@ class TestA3PathAGuardrails(unittest.TestCase):
             fake_proc = mock.MagicMock()
             fake_proc.poll.return_value = None
             fake_proc.pid = 7777
-            fake_pf = cli_mod._MacosGuiPreflight(
+            fake_pf = cli_run_mod._MacosGuiPreflight(
                 checked=True,
                 shim_bin="/tmp/mac_shim",
                 compile_err="",
@@ -440,7 +442,7 @@ class TestA3PathAGuardrails(unittest.TestCase):
                 mock.patch("sys.stderr", err_buf),
                 mock.patch("sys.stdout", out_buf),
             ):
-                rc = cli_mod._cmd_start(args, env, cfg=cfg, macos_preflight=fake_pf)
+                rc = cli_run_mod._cmd_start(args, env, cfg=cfg, macos_preflight=fake_pf)
             self.assertEqual(rc, 0)
             err_txt = err_buf.getvalue()
             self.assertIn("desktop IDE integrated terminal", err_txt)
@@ -651,7 +653,7 @@ class TestA5TooShortDistinction(unittest.TestCase):
             wav_path.write_bytes(short_wav)
             err_buf = io.StringIO()
             with mock.patch("sys.stderr", err_buf):
-                rc = cli_mod._run_wav_or_live(
+                rc = cli_run_mod._run_wav_or_live(
                     wav_file=wav_path,
                     audio_source="file",
                     duration=1.0,
@@ -698,8 +700,8 @@ class TestA6ZeroKeyCurlyQuotesAndInvalidCreds(unittest.TestCase):
             ex_env.index("Other Supported Stage 1 Providers"),
         )
         self.assertLess(
-            cli_mod._INIT_ENV_TEMPLATE.index("OPENROUTER_API_KEY"),
-            cli_mod._INIT_ENV_TEMPLATE.index("Other Supported Stage 1 Providers"),
+            cli_setup_mod._INIT_ENV_TEMPLATE.index("OPENROUTER_API_KEY"),
+            cli_setup_mod._INIT_ENV_TEMPLATE.index("Other Supported Stage 1 Providers"),
         )
 
         with tempfile.TemporaryDirectory() as td:
@@ -711,7 +713,7 @@ class TestA6ZeroKeyCurlyQuotesAndInvalidCreds(unittest.TestCase):
                 mock.patch("agent_voice_input.platform_macos.check_macos_clt_ready", return_value=(True, "")),
                 mock.patch("sys.stdout", out_buf),
             ):
-                rc = cli_mod._cmd_init(
+                rc = cli_setup_mod._cmd_init(
                     env={"HOME": td, "AGENT_VOICE_INPUT_HOME": str(app_home), "PATH": ""},
                     home_dir=td,
                 )
@@ -747,7 +749,7 @@ class TestA6ZeroKeyCurlyQuotesAndInvalidCreds(unittest.TestCase):
                 mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
                 mock.patch("sys.stdout", out_init),
             ):
-                cli_mod._cmd_init(env=env, home_dir=td)
+                cli_setup_mod._cmd_init(env=env, home_dir=td)
             self.assertIn("DASHSCOPE_API_KEY", out_init.getvalue())
             self.assertIn("non-ASCII", out_init.getvalue())
             self.assertNotIn(bad_secret, out_init.getvalue())
@@ -770,7 +772,7 @@ class TestA6ZeroKeyCurlyQuotesAndInvalidCreds(unittest.TestCase):
             # 3) once
             err_once = io.StringIO()
             with mock.patch("sys.stderr", err_once):
-                rc_once = cli_mod._run_wav_or_live(
+                rc_once = cli_run_mod._run_wav_or_live(
                     wav_file=None,
                     audio_source="live",
                     duration=1.0,
@@ -805,7 +807,7 @@ class TestA6ZeroKeyCurlyQuotesAndInvalidCreds(unittest.TestCase):
                 mock.patch.object(cli_ping_mod, "_run_startup_preflight_ping", return_value=[]),
                 mock.patch("sys.stdout", out_start),
             ):
-                rc_st = cli_mod._cmd_start(args, {**env, "DISPLAY": ":0"}, cfg=cfg)
+                rc_st = cli_run_mod._cmd_start(args, {**env, "DISPLAY": ":0"}, cfg=cfg)
             self.assertEqual(rc_st, 0)
             self.assertIn("DASHSCOPE_API_KEY", out_start.getvalue())
             self.assertIn("non-ASCII", out_start.getvalue())
@@ -1146,7 +1148,7 @@ class TestColdReviewFixes(unittest.TestCase):
     def test_p2_5_desktop_ide_term_programs_parity(self) -> None:
         for ide in ("vscode", "Cursor", "Windsurf", "Zed", "Trae", "Antigravity", "Kiro"):
             self.assertTrue(
-                cli_mod._is_desktop_ide_integrated_terminal({"TERM_PROGRAM": ide}),
+                cli_common_mod._is_desktop_ide_integrated_terminal({"TERM_PROGRAM": ide}),
                 ide,
             )
 
@@ -1442,13 +1444,13 @@ class AgyOptInTipCliTests(unittest.TestCase):
                     mock.patch("agent_voice_input.platform_linux._probe_x11_display_auth", return_value=("ok", "")),
                     mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
                     mock.patch("agent_voice_input.control_ipc.send_control_command", side_effect=_ctrl),
-                    mock.patch.object(cli_mod.subprocess, "Popen", return_value=_LiveProc()),
-                    mock.patch.object(cli_mod, "MACOS_START_WAIT_SEC", 0.0 if warming_up else 2.0),
+                    mock.patch.object(cli_run_mod.subprocess, "Popen", return_value=_LiveProc()),
+                    mock.patch.object(cli_run_mod, "MACOS_START_WAIT_SEC", 0.0 if warming_up else 2.0),
                     mock.patch.object(cli_ping_mod, "_run_startup_preflight_ping", return_value=[]),
-                    mock.patch.object(cli_mod, "_format_integrate_tip_lines", return_value=[]),
+                    mock.patch.object(cli_common_mod, "_format_integrate_tip_lines", return_value=[]),
                     mock.patch("sys.stdout", out),
                 ):
-                    rc = cli_mod._cmd_start(
+                    rc = cli_run_mod._cmd_start(
                         parser.parse_args(["start"]),
                         env,
                         cfg=cfg,
@@ -1533,7 +1535,7 @@ class AgyOptInTipCliTests(unittest.TestCase):
                     mock.patch("agent_voice_input.control_ipc.probe_daemon_status", return_value=status_payload),
                     mock.patch("sys.stdout", out),
                 ):
-                    rc = cli_mod._cmd_start(parser.parse_args(["start"]), env, cfg=cfg)
+                    rc = cli_run_mod._cmd_start(parser.parse_args(["start"]), env, cfg=cfg)
                 self.assertEqual(rc, 0)
                 return out.getvalue()
 
@@ -1688,7 +1690,7 @@ class AgyOptInTipCliTests(unittest.TestCase):
                     mock.patch.dict(os.environ, env, clear=True),
                     mock.patch("sys.platform", "linux"),
                     mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
-                    mock.patch.object(cli_mod, "_format_integrate_tip_lines", return_value=[]),
+                    mock.patch.object(cli_common_mod, "_format_integrate_tip_lines", return_value=[]),
                     mock.patch("sys.stdout", out),
                 ):
                     rc = cli_mod.main(["init", *(extra_args or [])])

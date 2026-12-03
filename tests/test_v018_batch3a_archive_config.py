@@ -23,6 +23,7 @@ if str(_SRC_ROOT) not in sys.path:
     sys.path.insert(0, str(_SRC_ROOT))
 
 from agent_voice_input import cli as cli_mod  # noqa: E402
+from agent_voice_input import cli_run as cli_run_mod  # noqa: E402
 from agent_voice_input import cli_common as cli_common_mod  # noqa: E402
 from agent_voice_input import cli_doctor as cli_doctor_mod  # noqa: E402
 from agent_voice_input.asr_base import AsrError, BaseAsrProvider  # noqa: E402
@@ -348,7 +349,7 @@ class Batch3AConfigContractTests(unittest.TestCase):
                     clear=False,
                 ),
                 mock.patch.object(cli_common_mod, "_is_macbook_laptop", return_value=True),
-                mock.patch.object(cli_mod, "_cmd_start", side_effect=_fake_cmd_start),
+                mock.patch.object(cli_run_mod, "_cmd_start", side_effect=_fake_cmd_start),
             ):
                 rc1 = cli_mod.main(["start"])
                 rc2 = cli_mod.main(["start", "--hotkey", "RControl"])
@@ -1315,7 +1316,7 @@ class Batch3ADiagAndStatusTests(unittest.TestCase):
                 mock.patch("agent_voice_input.control_ipc.probe_daemon_status", return_value=resp),
                 contextlib.redirect_stdout(buf_start),
             ):
-                rc_s = cli_mod._cmd_start(
+                rc_s = cli_run_mod._cmd_start(
                     fake_args,
                     {"HOME": td, "AGENT_VOICE_INPUT_RUNTIME_DIR": str(rt)},
                     cfg=cfg,

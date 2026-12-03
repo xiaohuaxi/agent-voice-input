@@ -655,6 +655,7 @@ class TestPhase1ColdReviewRegressions(unittest.TestCase):
         import json
         import subprocess
         from agent_voice_input import cli as cli_mod
+        from agent_voice_input import cli_run as cli_run_mod
         from agent_voice_input import daemon_pipeline as dp_mod
         from agent_voice_input.platform_common import PasteOutcome
 
@@ -702,7 +703,7 @@ class TestPhase1ColdReviewRegressions(unittest.TestCase):
                 mock.patch("agent_voice_input.daemon.create_platform", return_value=plat_ok),
                 mock.patch("agent_voice_input.daemon_pipeline.run_pipeline_once", side_effect=_capture_pipeline),
             ):
-                rc_ok = cli_mod._run_wav_or_live(
+                rc_ok = cli_run_mod._run_wav_or_live(
                     wav_file=wav_path,
                     audio_source="retry",
                     duration=0.0,
@@ -737,7 +738,7 @@ class TestPhase1ColdReviewRegressions(unittest.TestCase):
                 mock.patch("agent_voice_input.daemon.create_platform", return_value=plat_to),
                 mock.patch("agent_voice_input.daemon_pipeline.run_pipeline_once", side_effect=_capture_pipeline),
             ):
-                rc_to = cli_mod._run_wav_or_live(
+                rc_to = cli_run_mod._run_wav_or_live(
                     wav_file=wav_path,
                     audio_source="file",
                     duration=0.0,

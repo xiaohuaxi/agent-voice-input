@@ -22,6 +22,7 @@ if str(_SRC_ROOT) not in sys.path:
     sys.path.insert(0, str(_SRC_ROOT))
 
 from agent_voice_input import __version__, cli as cli_mod, http_transport as http_mod  # noqa: E402
+from agent_voice_input import cli_run as cli_run_mod  # noqa: E402
 from agent_voice_input import cli_common as cli_common_mod  # noqa: E402
 from agent_voice_input import cli_doctor as cli_doctor_mod  # noqa: E402
 from agent_voice_input import cli_ping as cli_ping_mod  # noqa: E402
@@ -192,10 +193,10 @@ class StartStatusDriftAndHelpTests(unittest.TestCase):
                         "build_id": "000000000000",
                     },
                 ),
-                mock.patch.object(cli_mod.subprocess, "Popen", side_effect=AssertionError("must not spawn")),
+                mock.patch.object(cli_run_mod.subprocess, "Popen", side_effect=AssertionError("must not spawn")),
                 mock.patch("sys.stdout", out_start),
             ):
-                rc_start = cli_mod._cmd_start(parser.parse_args(["start"]), env, cfg=cfg)
+                rc_start = cli_run_mod._cmd_start(parser.parse_args(["start"]), env, cfg=cfg)
             self.assertEqual(rc_start, 0)
             txt_start = out_start.getvalue()
             self.assertIn("Daemon    already running (pid=5678, idle)", txt_start)
@@ -219,7 +220,7 @@ class StartStatusDriftAndHelpTests(unittest.TestCase):
                 ),
                 mock.patch("sys.stdout", out_ov),
             ):
-                rc_ov = cli_mod._cmd_start(parser.parse_args(["start", "--asr", "groq"]), env, cfg=cfg)
+                rc_ov = cli_run_mod._cmd_start(parser.parse_args(["start", "--asr", "groq"]), env, cfg=cfg)
             self.assertEqual(rc_ov, 0)
             self.assertIn("ASR dashscope/qwen3-asr-flash (running)", out_ov.getvalue())
             self.assertNotIn("groq", out_ov.getvalue())
@@ -231,11 +232,11 @@ class StartStatusDriftAndHelpTests(unittest.TestCase):
                     "agent_voice_input.control_ipc.send_control_command",
                     side_effect=PermissionError("EACCES sk-dash-unit-0001"),
                 ),
-                mock.patch.object(cli_mod.subprocess, "Popen", side_effect=AssertionError("must not spawn")),
+                mock.patch.object(cli_run_mod.subprocess, "Popen", side_effect=AssertionError("must not spawn")),
                 mock.patch("sys.stdout", out_perm),
                 mock.patch("sys.stderr", err_perm),
             ):
-                rc_perm = cli_mod._cmd_start(parser.parse_args(["start"]), env, cfg=cfg)
+                rc_perm = cli_run_mod._cmd_start(parser.parse_args(["start"]), env, cfg=cfg)
             self.assertEqual(rc_perm, 1)
             self.assertEqual(out_perm.getvalue(), "")
             self.assertIn("cannot verify daemon state", err_perm.getvalue())
@@ -266,10 +267,10 @@ class StartStatusDriftAndHelpTests(unittest.TestCase):
                 # Idempotent `start` when daemon holds lock / socket unresponsive -> returns 0, NEVER spawns Popen!
                 out_start_unresp = io.StringIO()
                 with (
-                    mock.patch.object(cli_mod.subprocess, "Popen", side_effect=AssertionError("must not spawn")),
+                    mock.patch.object(cli_run_mod.subprocess, "Popen", side_effect=AssertionError("must not spawn")),
                     mock.patch("sys.stdout", out_start_unresp),
                 ):
-                    rc_su = cli_mod._cmd_start(parser.parse_args(["start"]), env, cfg=cfg)
+                    rc_su = cli_run_mod._cmd_start(parser.parse_args(["start"]), env, cfg=cfg)
                 self.assertEqual(rc_su, 0)
                 self.assertIn("Daemon    already running (pid=", out_start_unresp.getvalue())
                 self.assertIn("unresponsive)", out_start_unresp.getvalue())
@@ -1235,7 +1236,7 @@ class CliTextUxDriftAndIntegrateTipTests(unittest.TestCase):
                 mock.patch("agent_voice_input.control_ipc.send_control_command", return_value=dict(fake_code_drift)),
                 mock.patch("sys.stdout", out_two),
             ):
-                rc_2 = cli_mod._cmd_start(
+                rc_2 = cli_run_mod._cmd_start(
                     parser.parse_args(["start", "--asr", "dashscope", "--refiner", "off"]),
                     env_base,
                     cfg=cfg,
@@ -1257,7 +1258,7 @@ class CliTextUxDriftAndIntegrateTipTests(unittest.TestCase):
                 ),
                 mock.patch("sys.stdout", out_three),
             ):
-                rc_3 = cli_mod._cmd_start(
+                rc_3 = cli_run_mod._cmd_start(
                     parser.parse_args(
                         ["start", "--asr", "dashscope", "--asr-model", "qwen3-asr-flash", "--refiner", "off"]
                     ),
@@ -1333,12 +1334,12 @@ class CliTextUxDriftAndIntegrateTipTests(unittest.TestCase):
                     mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
                     mock.patch("agent_voice_input.platform_macos.compile_mac_shim", return_value=(None, "")),
                     mock.patch("agent_voice_input.control_ipc.send_control_command", side_effect=_ctrl),
-                    mock.patch.object(cli_mod.subprocess, "Popen", return_value=_LiveProc()),
+                    mock.patch.object(cli_run_mod.subprocess, "Popen", return_value=_LiveProc()),
                     mock.patch.object(cli_ping_mod, "_run_startup_preflight_ping", return_value=[]),
                     mock.patch("sys.stdout", buf),
                     mock.patch("sys.stderr", io.StringIO()),
                 ):
-                    rc = cli_mod._cmd_start(
+                    rc = cli_run_mod._cmd_start(
                         parser.parse_args(["start"]),
                         env_case,
                         cfg=Config(refiner=RefinerConfig(provider="off")),
@@ -1417,10 +1418,10 @@ class CliTextUxDriftAndIntegrateTipTests(unittest.TestCase):
             stop_live_out = io.StringIO()
             with (
                 mock.patch("agent_voice_input.control_ipc.send_control_command", return_value={"ok": True}),
-                mock.patch.object(cli_mod.os, "kill", side_effect=ProcessLookupError(3, "gone")),
+                mock.patch.object(cli_run_mod.os, "kill", side_effect=ProcessLookupError(3, "gone")),
                 mock.patch("sys.stdout", stop_live_out),
             ):
-                self.assertEqual(cli_mod._cmd_stop({"HOME": str(home), "AGENT_VOICE_INPUT_RUNTIME_DIR": str(rt)}), 0)
+                self.assertEqual(cli_run_mod._cmd_stop({"HOME": str(home), "AGENT_VOICE_INPUT_RUNTIME_DIR": str(rt)}), 0)
             self.assertEqual(stop_live_out.getvalue().strip(), "Daemon    stopped (pid=999998)")
 
             stop_idle_out = io.StringIO()
@@ -1428,7 +1429,7 @@ class CliTextUxDriftAndIntegrateTipTests(unittest.TestCase):
                 mock.patch("agent_voice_input.control_ipc.send_control_command", side_effect=ConnectionRefusedError("down")),
                 mock.patch("sys.stdout", stop_idle_out),
             ):
-                self.assertEqual(cli_mod._cmd_stop({"HOME": str(home), "AGENT_VOICE_INPUT_RUNTIME_DIR": str(rt)}), 0)
+                self.assertEqual(cli_run_mod._cmd_stop({"HOME": str(home), "AGENT_VOICE_INPUT_RUNTIME_DIR": str(rt)}), 0)
             self.assertEqual(stop_idle_out.getvalue().strip(), "Daemon    stopped (not running)")
 
     def test_relative_agent_voice_input_home_clean_exit_2_no_double_traceback(self) -> None:

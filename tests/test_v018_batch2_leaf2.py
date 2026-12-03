@@ -18,6 +18,7 @@ import unittest
 from unittest import mock
 
 import agent_voice_input.cli as cli_mod
+from agent_voice_input import cli_run as cli_run_mod
 from agent_voice_input import cli_common as cli_common_mod
 from agent_voice_input import cli_doctor as cli_doctor_mod
 from agent_voice_input.config import AsrConfig, Config, HotkeyConfig, RefinerConfig
@@ -194,11 +195,11 @@ class TestB1StartAxTipHudAndDoctor(unittest.TestCase):
                         "agent_voice_input.platform_macos.run_mac_shim_self_check",
                         return_value=(True, {"ax_trusted": ax_trusted, "audio_status": {"mic_auth": "authorized"}}, ""),
                     ),
-                    mock.patch("agent_voice_input.cli.subprocess.Popen", return_value=_DummyProc()),
+                    mock.patch("agent_voice_input.cli_run.subprocess.Popen", return_value=_DummyProc()),
                     mock.patch("sys.stdout", out),
                     mock.patch("sys.stderr", err),
                 ):
-                    rc = cli_mod._cmd_start(args, env, cfg=cfg)
+                    rc = cli_run_mod._cmd_start(args, env, cfg=cfg)
                 self.assertEqual(rc, 0, out.getvalue() + err.getvalue())
                 if expect_tip:
                     self.assertIn("Privacy_Accessibility", err.getvalue())

@@ -2152,6 +2152,7 @@ class DarwinTmuxGhosttyUnitTests(unittest.TestCase):
 
     def test_interpreter_unwrapping_anti_self_match_wsl_same_cwd_clients_and_daemon_tmux_env(self) -> None:
         from agent_voice_input import cli as cli_mod
+        from agent_voice_input import cli_run as cli_run_mod
         from agent_voice_input.config import Config
         from agent_voice_input.platform_macos import MacOSPlatform, _normalize_title_for_drift
         from agent_voice_input.platform_wsl import ForegroundWindow
@@ -2297,7 +2298,7 @@ class DarwinTmuxGhosttyUnitTests(unittest.TestCase):
                     side_effect=[{"ok": False}, {"ok": True, "pid": 4321}],
                 ),
                 mock.patch.object(
-                    cli_mod.subprocess,
+                    cli_run_mod.subprocess,
                     "Popen",
                     side_effect=lambda *a, **kw: (captured_popen_env.update(kw.get("env") or {}) or _DummyDaemonProc()),
                 ),
@@ -2309,7 +2310,7 @@ class DarwinTmuxGhosttyUnitTests(unittest.TestCase):
                     if k not in ("SSH_CONNECTION", "SSH_TTY", "WAYLAND_DISPLAY", "XDG_SESSION_TYPE")
                 }
                 ns = cli_mod._build_parser().parse_args(["start"])
-                rc_start = cli_mod._cmd_start(ns, clean_start_env)
+                rc_start = cli_run_mod._cmd_start(ns, clean_start_env)
             self.assertEqual(rc_start, 0)
             self.assertNotIn("TMUX", captured_popen_env)
             self.assertNotIn("TMUX_PANE", captured_popen_env)

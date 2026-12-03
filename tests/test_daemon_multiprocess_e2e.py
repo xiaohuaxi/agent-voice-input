@@ -695,9 +695,9 @@ if _SYNC:
 
     _daemon_mod.create_platform = _fake_create_platform
 
-    from agent_voice_input import cli as _cli_mod
+    from agent_voice_input import cli_ping as _cli_ping_mod
 
-    _cli_mod._run_startup_preflight_ping = lambda **_kwargs: []
+    _cli_ping_mod._run_startup_preflight_ping = lambda **_kwargs: []
 
     if sys.platform == "darwin":
         from agent_voice_input import platform_macos as _mac_mod

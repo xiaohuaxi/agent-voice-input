@@ -27,6 +27,7 @@ if str(_SRC_DIR) not in sys.path:
 
 from agent_voice_input import audio_proc as audio_mod
 from agent_voice_input import cli as cli_mod
+from agent_voice_input import cli_run as cli_run_mod
 from agent_voice_input import cli_doctor as cli_doctor_mod
 from agent_voice_input import cli_ping as cli_ping_mod
 from agent_voice_input import config as cfg_mod
@@ -572,7 +573,7 @@ class TestV018R1ReviewFixes(unittest.TestCase):
             # Verify _cmd_stop default graceful_timeout_sec >= 6.0 (covers daemon close archive wait)
             import inspect
 
-            sig_stop = inspect.signature(cli_mod._cmd_stop)
+            sig_stop = inspect.signature(cli_run_mod._cmd_stop)
             self.assertGreaterEqual(float(sig_stop.parameters["graceful_timeout_sec"].default), 6.0)
 
     def test_p0_5_publish_workflow_guards_publish_and_release_jobs_on_tag_ref(self) -> None:
@@ -693,18 +694,18 @@ class TestV018R1ReviewFixes(unittest.TestCase):
             # Ownership changes from 111111 (old) to 222222 (new instance) before Phase 2 escalation
             with (
                 mock.patch("agent_voice_input.control_ipc.send_control_command", return_value={"ok": True}),
-                mock.patch.object(cli_mod, "_resolve_daemon_target_pid", return_value=111111),
-                mock.patch.object(cli_mod, "_try_claim_daemon_lock", return_value=None),
+                mock.patch.object(cli_run_mod, "_resolve_daemon_target_pid", return_value=111111),
+                mock.patch.object(cli_run_mod, "_try_claim_daemon_lock", return_value=None),
                 mock.patch(
                     "agent_voice_input.control_ipc._inspect_daemon_lock_holder",
                     return_value=(True, 222222),
                 ),
-                mock.patch.object(cli_mod, "_probe_pid_liveness", return_value="alive"),
-                mock.patch.object(cli_mod, "_is_avi_daemon_pid", return_value=True),
-                mock.patch.object(cli_mod.os, "kill", side_effect=_fake_kill),
+                mock.patch.object(cli_run_mod, "_probe_pid_liveness", return_value="alive"),
+                mock.patch.object(cli_run_mod, "_is_avi_daemon_pid", return_value=True),
+                mock.patch.object(cli_run_mod.os, "kill", side_effect=_fake_kill),
                 mock.patch("sys.stderr", new_callable=io.StringIO),
             ):
-                rc = cli_mod._cmd_stop(env, graceful_timeout_sec=0.0, term_timeout_sec=0.0)
+                rc = cli_run_mod._cmd_stop(env, graceful_timeout_sec=0.0, term_timeout_sec=0.0)
 
             self.assertEqual(rc, 1)
             self.assertEqual(killed, [], "must NOT send SIGTERM to new daemon pid=222222")
@@ -715,18 +716,18 @@ class TestV018R1ReviewFixes(unittest.TestCase):
             err_unknown = io.StringIO()
             with (
                 mock.patch("agent_voice_input.control_ipc.send_control_command", side_effect=OSError("no sock")),
-                mock.patch.object(cli_mod, "_resolve_daemon_target_pid", return_value=0),
-                mock.patch.object(cli_mod, "_try_claim_daemon_lock", return_value=None),
+                mock.patch.object(cli_run_mod, "_resolve_daemon_target_pid", return_value=0),
+                mock.patch.object(cli_run_mod, "_try_claim_daemon_lock", return_value=None),
                 mock.patch(
                     "agent_voice_input.control_ipc._inspect_daemon_lock_holder",
                     return_value=(True, 333333),
                 ),
-                mock.patch.object(cli_mod, "_probe_pid_liveness", return_value="alive"),
-                mock.patch.object(cli_mod, "_is_avi_daemon_pid", return_value=True),
-                mock.patch.object(cli_mod.os, "kill", side_effect=_fake_kill),
+                mock.patch.object(cli_run_mod, "_probe_pid_liveness", return_value="alive"),
+                mock.patch.object(cli_run_mod, "_is_avi_daemon_pid", return_value=True),
+                mock.patch.object(cli_run_mod.os, "kill", side_effect=_fake_kill),
                 mock.patch("sys.stderr", err_unknown),
             ):
-                rc2 = cli_mod._cmd_stop(env, graceful_timeout_sec=0.0, term_timeout_sec=0.0)
+                rc2 = cli_run_mod._cmd_stop(env, graceful_timeout_sec=0.0, term_timeout_sec=0.0)
             self.assertEqual(rc2, 1)
             self.assertEqual(killed, [], "must NOT adopt/SIGTERM concurrent instance when initial pid=0")
             self.assertIn("333333", err_unknown.getvalue())
@@ -1624,11 +1625,11 @@ class TestV018R1ReviewFixes(unittest.TestCase):
                 err_buf = io.StringIO()
                 out_buf = io.StringIO()
                 with (
-                    mock.patch.object(cli_mod, "_resolve_daemon_target_pid", return_value=stale_old_pid),
+                    mock.patch.object(cli_run_mod, "_resolve_daemon_target_pid", return_value=stale_old_pid),
                     mock.patch("sys.stderr", err_buf),
                     mock.patch("sys.stdout", out_buf),
                 ):
-                    rc_mismatch = cli_mod._cmd_stop(env, graceful_timeout_sec=1.0, term_timeout_sec=0.5)
+                    rc_mismatch = cli_run_mod._cmd_stop(env, graceful_timeout_sec=1.0, term_timeout_sec=0.5)
                 self.assertEqual(rc_mismatch, 1)
                 self.assertIn("changed before shutdown", err_buf.getvalue())
                 self.assertIn(f"pid={os.getpid()}", err_buf.getvalue())
@@ -1642,11 +1643,11 @@ class TestV018R1ReviewFixes(unittest.TestCase):
                 out_ok = io.StringIO()
                 err_ok = io.StringIO()
                 with (
-                    mock.patch.object(cli_mod, "_probe_pid_liveness", return_value="dead"),
+                    mock.patch.object(cli_run_mod, "_probe_pid_liveness", return_value="dead"),
                     mock.patch("sys.stdout", out_ok),
                     mock.patch("sys.stderr", err_ok),
                 ):
-                    rc_ok = cli_mod._cmd_stop(env, graceful_timeout_sec=3.0, term_timeout_sec=0.5)
+                    rc_ok = cli_run_mod._cmd_stop(env, graceful_timeout_sec=3.0, term_timeout_sec=0.5)
                 self.assertEqual(rc_ok, 0, err_ok.getvalue())
                 srv_th.join(timeout=3.0)
                 self.assertFalse(srv_th.is_alive())
@@ -1689,7 +1690,7 @@ class TestV018R1ReviewFixes(unittest.TestCase):
                     ),
                     mock.patch("sys.stderr", err_unk),
                 ):
-                    rc_unk = cli_mod._cmd_stop(env_unk, graceful_timeout_sec=0.1, term_timeout_sec=0.1)
+                    rc_unk = cli_run_mod._cmd_stop(env_unk, graceful_timeout_sec=0.1, term_timeout_sec=0.1)
                 self.assertEqual(rc_unk, 1)
                 self.assertIn("no initial target pid", err_unk.getvalue())
             finally:
@@ -1710,10 +1711,10 @@ class TestV018R1ReviewFixes(unittest.TestCase):
             with (
                 mock.patch("agent_voice_input.control_ipc._inspect_daemon_lock_holder", return_value=(True, 54321)),
                 mock.patch("agent_voice_input.control_ipc.send_control_command", side_effect=_capture_send),
-                mock.patch.object(cli_mod, "_probe_pid_liveness", return_value="dead"),
+                mock.patch.object(cli_run_mod, "_probe_pid_liveness", return_value="dead"),
                 mock.patch("sys.stdout", io.StringIO()),
             ):
-                rc_rec = cli_mod._cmd_stop(env_rec, graceful_timeout_sec=0.2, term_timeout_sec=0.1)
+                rc_rec = cli_run_mod._cmd_stop(env_rec, graceful_timeout_sec=0.2, term_timeout_sec=0.1)
             self.assertEqual(rc_rec, 0)
             self.assertEqual(captured_payloads, [{"cmd": "shutdown", "expected_pid": 54321}])
 

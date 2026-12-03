@@ -1,7 +1,7 @@
 """Shared CLI formatting, path display, credential state, and host detection helpers."""
 from __future__ import annotations
 
-import dataclasses, json, os, shlex, shutil, stat, subprocess, sys
+import dataclasses, json, os, re, shlex, shutil, stat, subprocess, sys
 from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -409,3 +409,273 @@ def _json_dumps_stdout(obj: Any, *, indent: int | None = None) -> str:
     out_enc = str(getattr(sys.stdout, "encoding", "") or "").strip().lower().replace("_", "-")
     use_ascii = bool(out_enc) and out_enc not in ("utf-8", "utf8")
     return json.dumps(obj, ensure_ascii=use_ascii, indent=indent)
+
+
+_KV_LABEL_WIDTH: int = 10
+
+
+_ZERO_HOOK_MACOS_TERM_PROGRAMS: frozenset[str] = frozenset(
+    {"ghostty", "apple_terminal", "iterm.app"}
+)
+
+
+_DESKTOP_IDE_TERM_PROGRAMS: frozenset[str] = frozenset(
+    {"vscode", "cursor", "windsurf", "zed", "trae", "antigravity", "kiro"}
+)
+
+
+def _kv_line(label: str, value: str) -> str:
+    return f"{label:<{_KV_LABEL_WIDTH}}{value}"
+
+
+def _is_confirmed_zero_hook_env(
+    env: Mapping[str, str], *, platform_name: str | None = None
+) -> bool:
+    """Return True only when the current terminal is confirmed to support zero-hook exact routing."""
+    if (env.get("TMUX") or "").strip():
+        return True
+    plat = platform_name if platform_name is not None else sys.platform
+    if plat == "darwin":
+        term_prog = (env.get("TERM_PROGRAM") or "").strip().lower()
+        if term_prog in _ZERO_HOOK_MACOS_TERM_PROGRAMS:
+            return True
+    return False
+
+
+def _is_desktop_ide_integrated_terminal(env: Mapping[str, str]) -> bool:
+    """Return True when running inside a recognized desktop IDE integrated terminal."""
+    term_prog = (env.get("TERM_PROGRAM") or "").strip().lower()
+    if term_prog in _DESKTOP_IDE_TERM_PROGRAMS:
+        return True
+    if (env.get("TERMINAL_EMULATOR") or "").strip().lower() == "jetbrains-jediterm":
+        return True
+    if (env.get("ZED_TERM") or "").strip().lower() in ("1", "true", "yes"):
+        return True
+    return False
+
+
+def _format_integrate_tip_lines(
+    env: Mapping[str, str],
+    *,
+    home_dir: str | Path | None = None,
+    platform_name: str | None = None,
+    which_fn: Callable[[str], str | None] | None = None,
+) -> list[str]:
+    if _is_confirmed_zero_hook_env(env, platform_name=platform_name) or _is_desktop_ide_integrated_terminal(env):
+        return []
+    from .integrate import inspect_integrations
+    from .platform_wsl import is_wsl
+
+    eff_plat = platform_name if platform_name is not None else sys.platform
+    plat_tag = "darwin" if eff_plat == "darwin" else ("wsl" if is_wsl(env) else "linux")
+    statuses = inspect_integrations(
+        home_dir=home_dir,
+        env=env,
+        platform=plat_tag,
+        which_fn=which_fn if which_fn is not None else _which_from_env(env),
+    )
+    missing = [s.cli for s in statuses if s.installed and not s.configured]
+    if not missing:
+        return []
+    cli_list = ", ".join(missing)
+    pad = " " * _KV_LABEL_WIDTH
+    return [
+        _kv_line("Tip", f"run 'agent-voice-input integrate' (for {cli_list})"),
+        f"{pad}Only needed if running multiple non-tmux windows in the same directory; without it, multi-window sessions may lose context or mix up project terms.",
+    ]
+
+
+def _format_pipeline_rows(
+    pipeline: Mapping[str, Any] | None,
+    *,
+    cfg: Config | None = None,
+    creds: ProviderCredentials | None = None,
+    include_effort: bool = False,
+    show_auto_source: bool = False,
+) -> list[str]:
+    if not isinstance(pipeline, Mapping) or not pipeline:
+        return []
+    asr = pipeline.get("asr")
+    ref = pipeline.get("refiner")
+    if not isinstance(asr, Mapping) and not isinstance(ref, Mapping):
+        summary = str(pipeline.get("summary") or "").strip()
+        return [_kv_line("Pipeline", summary)] if summary else []
+
+    rows: list[str] = []
+    if isinstance(asr, Mapping):
+        a_prov = str(asr.get("provider") or "").strip()
+        a_model = str(asr.get("model") or "").strip()
+        a_base = f"{a_prov} / {a_model}" if (a_prov and a_model) else (a_prov or a_model)
+        a_notes: list[str] = []
+        if asr.get("ready") is False:
+            a_notes.append("missing API key")
+        elif cfg is not None and creds is not None:
+            if cfg.asr.api_key_env.strip():
+                a_notes.append(
+                    creds.asr_custom.source_env
+                    if creds.asr_custom is not None
+                    else cfg.asr.api_key_env.strip()
+                )
+            elif a_prov == "openai-compatible":
+                a_notes.append(creds.openai.source_env if creds.openai is not None else "loopback")
+            else:
+                a_item = creds.for_provider(a_prov)
+                if a_item is not None:
+                    a_notes.append(a_item.source_env)
+        if include_effort and (a_eff := str(asr.get("effort") or "").strip()):
+            if asr.get("single_hop") or a_eff != "none":
+                a_notes.append(f"effort={a_eff}")
+        if a_base:
+            a_note = ", ".join(a_notes)
+            rows.append(_kv_line("ASR", f"{a_base} ({a_note})" if a_note else a_base))
+
+    if isinstance(ref, Mapping):
+        raw_prov = str(ref.get("configured_provider") or "").strip()
+        r_prov = str(ref.get("provider") or "").strip()
+        r_model = str(ref.get("model") or "").strip()
+        if ref.get("bypassed"):
+            r_txt = "bypassed (single-hop ASR)"
+        elif r_prov == "off":
+            if raw_prov == "off":
+                r_txt = "off"
+            elif show_auto_source and raw_prov == "auto":
+                r_txt = "auto -> off (no Stage 2 credentials)"
+            else:
+                r_txt = "off (no Stage 2 credentials)"
+        else:
+            r_base = f"{r_prov} / {r_model}" if (r_prov and r_model) else (r_prov or r_model)
+            r_notes: list[str] = []
+            if show_auto_source and raw_prov == "auto" and r_prov:
+                r_notes.append(f"auto -> {r_prov}")
+            if ref.get("ready") is False:
+                if r_prov == "agy":
+                    r_notes.append("agy CLI not found")
+                elif r_prov == "codex":
+                    r_notes.append("not logged in")
+                else:
+                    r_notes.append("missing API key")
+            elif cfg is not None and creds is not None:
+                if r_prov == "codex":
+                    auth_mode = str(ref.get("auth_mode") or "")
+                    r_notes.append(
+                        {
+                            "chatgpt": "local Codex subscription",
+                            "api_key": "Codex API key",
+                            "keyring": "local Codex keyring",
+                        }.get(auth_mode, "local Codex login")
+                    )
+                elif r_prov == "agy":
+                    r_notes.append("local agy CLI login")
+                elif cfg.refiner.api_key_env.strip():
+                    r_notes.append(
+                        creds.refiner_custom.source_env
+                        if creds.refiner_custom is not None
+                        else cfg.refiner.api_key_env.strip()
+                    )
+                elif r_prov == "openai-compatible":
+                    r_notes.append(creds.openai.source_env if creds.openai is not None else "loopback")
+                else:
+                    r_item = creds.for_provider(r_prov)
+                    if r_item is not None:
+                        r_notes.append(r_item.source_env)
+            if include_effort and (r_eff := str(ref.get("effort") or "").strip()):
+                r_notes.append(f"effort={r_eff}")
+            r_note = ", ".join(r_notes)
+            r_txt = f"{r_base} ({r_note})" if r_note else r_base
+        if r_txt:
+            rows.append(_kv_line("Refiner", r_txt))
+
+    return rows
+
+
+_SAFE_HTTP_ERROR_CATEGORIES: frozenset[str] = frozenset(
+    {
+        "unauthorized",
+        "quota_exceeded",
+        "model_not_found",
+        "forbidden",
+        "rate_limited",
+        "context_length_exceeded",
+        "payload_too_large",
+        "not_found",
+        "bad_request",
+        "timeout",
+        "server_error",
+        "non_json",
+        "upstream_error",
+    }
+)
+
+
+_SAFE_HTTP_SUMMARY_RE = re.compile(r"\bHTTP\s+([1-5]\d{2})\s*\(([a-z_]+)\)")
+
+
+_SAFE_REFINER_REASON_MAP: dict[str, str] = {
+    "missing_key": "missing_key",
+    "auth": "auth_error",
+    "quota": "quota_or_rate_limit",
+    "model": "model_not_found",
+    "timeout": "timeout_or_network",
+}
+
+
+def _format_safe_refiner_warning(raw_warning: Any) -> str:
+    """Map a refiner warning string strictly to a whitelisted safe reason (never echoes raw prose)."""
+    txt = str(raw_warning or "").strip()
+    if not txt:
+        return ""
+    if m := _SAFE_HTTP_SUMMARY_RE.search(txt):
+        status_code, cat = m.group(1), m.group(2)
+        if cat in _SAFE_HTTP_ERROR_CATEGORIES:
+            return f"HTTP {status_code} ({cat})"
+    low = txt.lower()
+    if "protocol block" in low or "echoed protocol" in low:
+        return "protocol_echo"
+    from .hud import _classify_upstream_error
+
+    kind = _classify_upstream_error(txt)
+    return _SAFE_REFINER_REASON_MAP.get(kind, "refiner_error")
+
+
+def _is_personal_hotwords_target(
+    target: Path | None,
+    env: Mapping[str, str] | None = None,
+    *,
+    home_dir: str | Path | None = None,
+) -> bool:
+    """Return True when ``target`` resolves to the user's personal hotwords file."""
+    if target is None:
+        return False
+    from .hotwords import resolve_personal_hotwords_path
+
+    src_env = os.environ if env is None else env
+    candidates: list[Path] = []
+    hw_path = resolve_personal_hotwords_path(env=src_env, home_dir=home_dir)
+    if hw_path is not None:
+        candidates.append(hw_path)
+    if home_dir is not None:
+        candidates.append(Path(home_dir) / ".agent-voice-input" / "hotwords" / "personal.txt")
+    elif raw_home := str(src_env.get("HOME") or "").strip():
+        candidates.append(Path(raw_home) / ".agent-voice-input" / "hotwords" / "personal.txt")
+    try:
+        target_exp = target.expanduser()
+        target_real = os.path.realpath(str(target_exp))
+        target_res = target_exp.resolve(strict=False)
+    except OSError:
+        return False
+    for cand in candidates:
+        try:
+            cand_exp = cand.expanduser()
+            try:
+                if os.path.samefile(str(target_exp), str(cand_exp)):
+                    return True
+            except OSError:
+                pass
+            if (
+                target_real == os.path.realpath(str(cand_exp))
+                or target_res == cand_exp.resolve(strict=False)
+            ):
+                return True
+        except OSError:
+            continue
+    return False

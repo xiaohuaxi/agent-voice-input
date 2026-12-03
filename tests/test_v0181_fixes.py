@@ -22,6 +22,7 @@ if str(_REPO_ROOT / "src") not in sys.path:
 from agent_voice_input import __version__  # noqa: E402
 from agent_voice_input import _entry as entry_mod  # noqa: E402
 from agent_voice_input import cli as cli_mod  # noqa: E402
+from agent_voice_input import cli_run as cli_run_mod  # noqa: E402
 from agent_voice_input import cli_doctor as cli_doctor_mod  # noqa: E402
 from agent_voice_input import cli_ping as cli_ping_mod  # noqa: E402
 from agent_voice_input.config import (  # noqa: E402
@@ -1266,12 +1267,12 @@ class TestOobeFixesV0181(unittest.TestCase):
                 mock.patch("agent_voice_input.platform_linux._probe_x11_display_auth", return_value=("ok", "")),
                 mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value=""),
                 mock.patch("agent_voice_input.control_ipc.send_control_command", side_effect=_ctrl),
-                mock.patch.object(cli_mod.subprocess, "Popen", return_value=_LiveProc()),
+                mock.patch.object(cli_run_mod.subprocess, "Popen", return_value=_LiveProc()),
                 mock.patch.object(cli_ping_mod, "_run_startup_preflight_ping", return_value=[]),
                 mock.patch("sys.stdout", out),
                 mock.patch("sys.stderr", err),
             ):
-                rc = cli_mod._cmd_start(parser.parse_args(["start"]), env, cfg=Config())
+                rc = cli_run_mod._cmd_start(parser.parse_args(["start"]), env, cfg=Config())
             self.assertEqual(rc, 0)
             txt = out.getvalue()
             self.assertIn("agent-voice-input init", txt)
