@@ -1244,9 +1244,17 @@ class TestColdReviewFixes(unittest.TestCase):
         self.assertNotIn("rejected", msg_param)
 
         # 3. Chat completions proxy 404 vs explicit model error
-        cfg_ds = Config(refiner=RefinerConfig(provider="deepseek", api="chat", model="deepseek-chat"))
+        cfg_ds = Config(
+            refiner=RefinerConfig(provider="deepseek", api="chat-completions", model="deepseek-chat")
+        )
         env_ds = {"DEEPSEEK_API_KEY": "sk-ds-p22"}
         creds_ds = resolve_credentials(cfg_ds, env_ds)
+        c404_calls: list[object] = []
+
+        def _c404_transport(req: object) -> HttpResponse:
+            c404_calls.append(req)
+            return HttpResponse(404, {}, b"404 page not found\n")
+
         st_c404, _, msg_c404 = probe_api_key_refiner_inference(
             provider="deepseek",
             cfg=cfg_ds,
@@ -1255,8 +1263,9 @@ class TestColdReviewFixes(unittest.TestCase):
             base_url="https://proxy.example.test/v1",
             api_key="sk-ds-p22",
             target_model="deepseek-chat",
-            transport=lambda _r: HttpResponse(404, {}, b"404 page not found\n"),
+            transport=_c404_transport,
         )
+        self.assertEqual(len(c404_calls), 1)
         self.assertEqual(st_c404, "FAIL")
         self.assertNotIn("rejected", msg_c404)
 
