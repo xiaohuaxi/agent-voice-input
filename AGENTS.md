@@ -28,7 +28,7 @@
 - `integrations/`：各 CLI Agent 的终端标题、会话注册及远端 SSH 标题标记（`integrations/remote/`）接入示例；改动钩子或会话定位契约时，同步核对 `src/agent_voice_input/session_title.py`、`src/agent_voice_input/session_registry.py`、`src/agent_voice_input/session_ctx.py` 与 `integrations/README.md`、`integrations/README.zh-CN.md`。
 - `scripts/check_coverage.py`：分层纯语句与纯分支覆盖率门禁脚本（标准库支持行覆盖快检，分支门禁依赖 `coverage`）。
 - `tests/`：离线单元测试套件。
-- `CHANGELOG.md`、`ROADMAP.md`：根目录版本变更记录与能力里程碑路线图（版本号与实际对外发布 1:1 绑定，未发布变更归入 `[Unreleased]`）；专题技术文档以 `kebab-case`（全小写连字符）放 `docs/` 按需查阅（触及会话匹配、终端或桌面焦点及 SSH 远端防串台路由时，开工前先读 `docs/context-routing.md`；触及精修提示词、参考块标签转义或多 API 前缀缓存时，开工前先读 `docs/refiner-context-and-caching.md`；触及热词屏蔽表、`hotwords-review.json` 或热词增量复盘引擎时，开工前先读 `docs/hotwords-ai-driven-review.md`），不在本文件堆叠实现细节。
+- `CHANGELOG.md`、`ROADMAP.md`：根目录版本变更记录与能力里程碑路线图（版本号与实际对外发布 1:1 绑定，未发布变更归入 `[Unreleased]`；每次打 tag 发版更新 `CHANGELOG.md` 时同步核对 `ROADMAP.md` 基线版本与已发里程碑状态）；专题技术文档以 `kebab-case`（全小写连字符）放 `docs/` 按需查阅（触及会话匹配、终端或桌面焦点及 SSH 远端防串台路由时，开工前先读 `docs/context-routing.md`；触及精修提示词、参考块标签转义或多 API 前缀缓存时，开工前先读 `docs/refiner-context-and-caching.md`；触及热词屏蔽表、`hotwords-review.json` 或热词增量复盘引擎时，开工前先读 `docs/hotwords-ai-driven-review.md`），不在本文件堆叠实现细节。
 
 ## 运行边界与验证
 

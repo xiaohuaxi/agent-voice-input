@@ -2689,5 +2689,33 @@ class TestPhase1BRealBoundaryGuards(unittest.TestCase):
                     os.close(claimed_fd)
 
 
+class TestDocsContractDriftGuards(unittest.TestCase):
+    def test_roadmap_baseline_matches_package_version(self) -> None:
+        from agent_voice_input import __version__
+
+        roadmap_text = (REPO_ROOT / "ROADMAP.md").read_text(encoding="utf-8")
+        m = re.search(r"当前已发布基线[^`]*`v([0-9]+\.[0-9]+\.[0-9]+)`", roadmap_text)
+        self.assertIsNotNone(m, "ROADMAP.md must declare `当前已发布基线` with `vX.Y.Z`")
+        assert m is not None
+        self.assertEqual(
+            m.group(1),
+            __version__,
+            f"ROADMAP.md baseline v{m.group(1)} drifted from agent_voice_input.__version__={__version__!r}",
+        )
+
+    def test_agents_md_tier1_modules_match_coverage_script(self) -> None:
+        tier1_list, _, _ = _load_coverage_tier_modules()
+        agents_text = (REPO_ROOT / "AGENTS.md").read_text(encoding="utf-8")
+        m = re.search(r"第一档纯确定性逻辑核（([^）]+)）", agents_text)
+        self.assertIsNotNone(m, "AGENTS.md must list Tier 1 modules inside `第一档纯确定性逻辑核（...）`")
+        assert m is not None
+        doc_modules = tuple(re.findall(r"`([A-Za-z0-9_]+)`", m.group(1)))
+        self.assertEqual(
+            doc_modules,
+            tier1_list,
+            f"AGENTS.md Tier 1 module list drifted from scripts/check_coverage.py: {doc_modules!r} != {tier1_list!r}",
+        )
+
+
 if __name__ == "__main__":
     unittest.main()
