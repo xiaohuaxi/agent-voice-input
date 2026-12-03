@@ -570,7 +570,8 @@ class TestPhase1ColdReviewRegressions(unittest.TestCase):
         return pack_pcm16_mono_wav(pcm, sample_rate=16000)
 
     def test_p0_1_wsl_empty_hotkey_window_never_resamples_window_b_and_cli_live_window_preserved(self) -> None:
-        from agent_voice_input.asr_providers import AsrResult, BaseAsrProvider
+        from agent_voice_input.asr_base import BaseAsrProvider
+        from agent_voice_input.llm_common import AsrResult
         from agent_voice_input.daemon import VoiceInputDaemon
         from agent_voice_input.daemon_pipeline import _OriginWindowProbe
         from agent_voice_input.refiner import NoopRefiner
@@ -789,7 +790,8 @@ class TestPhase1ColdReviewRegressions(unittest.TestCase):
         import json
         from agent_voice_input import audio_proc as audio_mod
         from agent_voice_input import daemon_pipeline as dp_mod
-        from agent_voice_input.asr_providers import AsrResult, BaseAsrProvider
+        from agent_voice_input.asr_base import BaseAsrProvider
+        from agent_voice_input.llm_common import AsrResult
         from agent_voice_input.config import ArchiveConfig
         from agent_voice_input.refiner import NoopRefiner
 
@@ -1079,7 +1081,8 @@ class TestPhase1ColdReviewRegressions(unittest.TestCase):
                 tracker.close()
 
     def test_p1_6_daemon_cold_start_proc_ready_wait_aborts_on_stop_and_releases_lock(self) -> None:
-        from agent_voice_input.asr_providers import AsrResult, BaseAsrProvider
+        from agent_voice_input.asr_base import BaseAsrProvider
+        from agent_voice_input.llm_common import AsrResult
         from agent_voice_input.control_ipc import acquire_daemon_lock, release_daemon_lock
         from agent_voice_input.daemon import VoiceInputDaemon
         from agent_voice_input.refiner import NoopRefiner

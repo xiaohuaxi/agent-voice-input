@@ -21,13 +21,18 @@ _SRC_ROOT = _REPO_ROOT / "src"
 if str(_SRC_ROOT) not in sys.path:
     sys.path.insert(0, str(_SRC_ROOT))
 
+from agent_voice_input.asr_base import AsrError  # noqa: E402
+from agent_voice_input.asr_doubao import DoubaoAsrProvider, reset_doubao_slot_cache  # noqa: E402
 from agent_voice_input.asr_providers import (  # noqa: E402
-    AsrContext,
-    AsrError,
     CHAT_AUDIO_TASK_REMINDER,
     ChatAudioAsrProvider,
+    create_asr_provider,
+    transcribe,
+)
+from agent_voice_input.audio_proc import pack_pcm16_mono_wav  # noqa: E402
+from agent_voice_input.config import Config, ConfigError, resolve_credentials  # noqa: E402
+from agent_voice_input.http_transport import (  # noqa: E402
     DEFAULT_CONNECT_TIMEOUT_SEC,
-    DoubaoAsrProvider,
     HttpRequest,
     HttpResponse,
     HttpTransportError,
@@ -35,15 +40,11 @@ from agent_voice_input.asr_providers import (  # noqa: E402
     _KeepAlivePool,
     _SameOriginSafeRedirectHandler,
     classify_transport_error,
-    create_asr_provider,
     parse_retry_after,
-    reset_doubao_slot_cache,
     reset_rate_limit_pacers,
-    transcribe,
     urllib_http_transport,
 )
-from agent_voice_input.audio_proc import pack_pcm16_mono_wav  # noqa: E402
-from agent_voice_input.config import Config, ConfigError, resolve_credentials  # noqa: E402
+from agent_voice_input.llm_common import AsrContext  # noqa: E402
 from agent_voice_input.session_ctx import (  # noqa: E402
     SessionTracker,
     encode_claude_project_dir,
@@ -1756,7 +1757,7 @@ class AsrProvidersTests(unittest.TestCase):
             t_http.join(timeout=1.0)
 
         # 2b. Cooperative cancellation wakes threads waiting on _RATE_PACER concurrency inflight_lock within <0.25s!
-        from agent_voice_input.asr_providers import _RATE_PACER
+        from agent_voice_input.http_transport import _RATE_PACER
 
         reset_rate_limit_pacers()
         pkey = "test-conc|host|fp"
@@ -3916,7 +3917,8 @@ class SessionCtxTests(unittest.TestCase):
             self.assertNotIn("repo_files (tracked, unchanged;", git_ctx_dirty)
 
     def test_builtin_hotwords_mode_isolation_and_doubao_whisper_quotas(self) -> None:
-        from agent_voice_input.asr_providers import _build_doubao_corpus_context, _compose_stt_prompt_text
+        from agent_voice_input.asr_base import _compose_stt_prompt_text
+        from agent_voice_input.asr_doubao import _build_doubao_corpus_context
 
         ctx_agent = SessionTracker.build_asr_context(None, extra_hotwords=["UserPriorityTerm"], mode="agent")
         self.assertEqual(ctx_agent.hotwords[0], "UserPriorityTerm")
@@ -4015,11 +4017,9 @@ class SessionCtxTests(unittest.TestCase):
         self.assertTrue(stt_prompt.endswith("、SecondBeta、HighestPriorityAlpha"))
 
     def test_v091_single_hop_sealed_blocks_dashscope_omni_mp3_and_cache_breakpoints(self) -> None:
-        from agent_voice_input.asr_providers import (
-            DashScopeAsrProvider,
-            _coerce_context,
-            openrouter_cache_breakpoints,
-        )
+        from agent_voice_input.asr_base import _coerce_context
+        from agent_voice_input.asr_providers import DashScopeAsrProvider
+        from agent_voice_input.llm_common import openrouter_cache_breakpoints
 
         # 1. _coerce_context preserves context_blocks, git_block, and mode across dataclass & Mapping
         rich_ctx = AsrContext(
@@ -4117,7 +4117,7 @@ class SessionCtxTests(unittest.TestCase):
             git_block='<workspace_git_status read_only="true">\ncwd: /repo\n</workspace_git_status>',
             mode="agent",
         )
-        with mock.patch("agent_voice_input.asr_providers.encode_wav_to_mp3_bytes", return_value=b"FAKE_MP3_BYTES") as mp3_mock:
+        with mock.patch("agent_voice_input.asr_base.encode_wav_to_mp3_bytes", return_value=b"FAKE_MP3_BYTES") as mp3_mock:
             res_ali = ali_prov.transcribe(wav_4s, context=ctx_blocks)
         mp3_mock.assert_called_once()
         self.assertTrue(res_ali.is_single_hop_refined)
@@ -4157,7 +4157,7 @@ class SessionCtxTests(unittest.TestCase):
         cfg_or.asr.provider = "openrouter"
         cfg_or.asr.model = "google/gemini-3.5-flash-lite"
         or_prov = create_asr_provider(cfg_or, resolve_credentials(cfg_or, env), env=env, transport=or_empty_quote_tx)
-        with mock.patch("agent_voice_input.asr_providers.encode_wav_to_mp3_bytes", return_value=None):
+        with mock.patch("agent_voice_input.asr_base.encode_wav_to_mp3_bytes", return_value=None):
             res_or = or_prov.transcribe(wav_4s, context=ctx_blocks)
         self.assertEqual(res_or.text, "")
         or_body = json.loads(captured[0].body.decode("utf-8"))
@@ -4171,7 +4171,8 @@ class SessionCtxTests(unittest.TestCase):
 
         # 5. DashScope qwen3.8-omni-flash explicit effort='low' forwards reasoning_effort='low';
         #    native Gemini 3.8 / 4 clamps ""/'none'->'low' while 3.5-flash-lite uses 'minimal' + extracts audio_tokens
-        from agent_voice_input.asr_providers import GeminiAudioProvider, build_gemini_generation_config
+        from agent_voice_input.asr_providers import GeminiAudioProvider
+        from agent_voice_input.llm_common import build_gemini_generation_config
 
         self.assertEqual(
             build_gemini_generation_config("gemini-3.5-flash-lite", "")["thinkingConfig"],
@@ -4793,7 +4794,7 @@ class SessionCtxTests(unittest.TestCase):
         self.assertNotIn(secret, bad_out.warning)
 
     def test_openai_gpt_transcribe_keywords_and_dashscope_900_budget(self) -> None:
-        from agent_voice_input.asr_providers import _compose_context_text
+        from agent_voice_input.asr_base import _compose_context_text
 
         oai_reqs: list[HttpRequest] = []
 
@@ -5153,7 +5154,7 @@ class SessionCtxTests(unittest.TestCase):
                 # Unprepared direct call loads personal hotwords snapshot ONCE, places identical Block 0 at parts[0],
                 # and puts extra dynamic terms in tail without mixing builtin_hotwords.
                 with mock.patch(
-                    "agent_voice_input.asr_providers.load_hotwords_table",
+                    "agent_voice_input.asr_base.load_hotwords_table",
                     wraps=load_hotwords_table,
                 ) as spy_load:
                     gem_prov.transcribe(
@@ -5177,7 +5178,7 @@ class SessionCtxTests(unittest.TestCase):
 
                 # 3. Unified 350-item / 3,000-char budget across BOTH prepared & unprepared single-hop paths:
                 #    (a) Item cap: 350 short manual entries + 40 dynamic words MUST stay <= 350 items and <= 3,000 chars
-                from agent_voice_input.asr_providers import (
+                from agent_voice_input.asr_base import (
                     _extract_vocab_block_stats,
                     _format_single_hop_tail_vocabulary,
                     _normalize_single_hop_text,
@@ -5298,7 +5299,7 @@ class SessionCtxTests(unittest.TestCase):
                 clear_hotwords_cache()
 
     def test_extract_vocab_block_stats_line_based_preserves_comma_terms(self) -> None:
-        from agent_voice_input.asr_providers import (
+        from agent_voice_input.asr_base import (
             _extract_vocab_block_stats,
             _format_single_hop_tail_vocabulary,
         )
@@ -5389,7 +5390,7 @@ class SessionCtxTests(unittest.TestCase):
                         )[1],
                     )
                     with mock.patch(
-                        "agent_voice_input.asr_providers.load_hotwords_table",
+                        "agent_voice_input.asr_base.load_hotwords_table",
                         side_effect=AssertionError("GeminiAudioProvider must not reload personal.txt"),
                     ):
                         gem_res = gem_prov.transcribe(_sample_wav(), context=ctx_in)
@@ -5425,7 +5426,7 @@ class SessionCtxTests(unittest.TestCase):
                         )[1],
                     )
                     with mock.patch(
-                        "agent_voice_input.asr_providers.load_hotwords_table",
+                        "agent_voice_input.asr_base.load_hotwords_table",
                         side_effect=AssertionError("ChatAudioAsrProvider must not reload personal.txt"),
                     ):
                         chat_res = chat_prov.transcribe(_sample_wav(), context=ctx_in)

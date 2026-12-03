@@ -21,7 +21,8 @@ if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
 from agent_voice_input import cli as cli_mod  # noqa: E402
-from agent_voice_input.asr_providers import AsrResult, BaseAsrProvider  # noqa: E402
+from agent_voice_input.asr_base import BaseAsrProvider  # noqa: E402
+from agent_voice_input.llm_common import AsrResult  # noqa: E402
 from agent_voice_input.audio_proc import (  # noqa: E402
     FAILED_AUDIO_MAX_AGE_SEC,
     get_failed_audio_dir,

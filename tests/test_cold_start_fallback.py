@@ -25,7 +25,7 @@ if str(SRC_DIR) not in sys.path:
 
 from agent_voice_input import _remote_probe as rp_mod  # noqa: E402
 from agent_voice_input import prompts as prompts_mod  # noqa: E402
-from agent_voice_input.asr_providers import BaseAsrProvider  # noqa: E402
+from agent_voice_input.asr_base import BaseAsrProvider  # noqa: E402
 from agent_voice_input.config import (  # noqa: E402
     Config,
     ConfigError,
@@ -4282,7 +4282,7 @@ class TestCommit4S1AndDualStageHotwords(unittest.TestCase):
                 tr.close()
 
     def test_stage2_tail_vocabulary_zero_block0_churn_single_hop_alias_guard_and_echo_guard(self) -> None:
-        from agent_voice_input import asr_providers as ap
+        from agent_voice_input import asr_base as ap
         from agent_voice_input import daemon_pipeline as dp
         from agent_voice_input import hotwords as hw_mod
         from agent_voice_input import refiner as ref_mod
@@ -5196,7 +5196,7 @@ class TestR1ColdReviewFixes(unittest.TestCase):
             self.assertEqual([c["session_id"] for c in res.candidates], [cl_sid])
 
     def test_11_protocol_echo_skills_subsection_and_single_hop_tail_vocab(self) -> None:
-        from agent_voice_input import asr_providers as ap_mod
+        from agent_voice_input import asr_base as ap_mod
         from agent_voice_input import refiner as ref_mod
 
         # Stage 2: standalone skills subsection echo is caught, user literal is preserved
@@ -5898,7 +5898,7 @@ class TestR2ColdReviewFixes(unittest.TestCase):
             self.assertTrue(rem_st.cold_start_prior_needs_retry)
 
     def test_r2_08_single_hop_echo_stripping_preserves_user_speech_and_strips_skills_echo(self) -> None:
-        from agent_voice_input import asr_providers as ap_mod
+        from agent_voice_input import asr_base as ap_mod
 
         sent_tv = "Additional context terms (read-only): Alpha, Beta, Gamma"
         sent_sk = "skills (spelling reference only): voice-eval, manage-hotwords"
@@ -6522,7 +6522,7 @@ class TestR3ColdReviewFixes(unittest.TestCase):
             self.assertFalse(local_st.cold_start_prior_retired)
 
     def test_r3_09_single_hop_empty_header_line_preserved(self) -> None:
-        from agent_voice_input import asr_providers as ap_mod
+        from agent_voice_input import asr_base as ap_mod
 
         sent_sk = "skills (spelling reference only): voice-eval, manage-hotwords"
         sent_tv = "Additional context terms (read-only): Alpha, Beta"

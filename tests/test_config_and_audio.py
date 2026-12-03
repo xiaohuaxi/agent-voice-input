@@ -2627,7 +2627,8 @@ class AudioProcTests(unittest.TestCase):
         self.assertAlmostEqual(len(out_arr) / float(sr), ql_bal.duration_sec - ql_bal.trimmed_sec, places=3)
 
     def test_silence_trim_pipeline_seams_retry_archive_telemetry_and_single_hop(self) -> None:
-        from agent_voice_input.asr_providers import AsrContext, AsrResult, BaseAsrProvider
+        from agent_voice_input.asr_base import BaseAsrProvider
+        from agent_voice_input.llm_common import AsrContext, AsrResult
         from agent_voice_input.audio_proc import list_saved_recordings
         from agent_voice_input.config import ArchiveConfig, RefinerConfig, resolve_archive_audio_dir
         from agent_voice_input.daemon_pipeline import build_pipeline_summary, run_pipeline_once
@@ -2786,7 +2787,7 @@ class AudioProcTests(unittest.TestCase):
             self.assertEqual(asr_sh.seen_wav_lens, asr_norm.seen_wav_lens)
 
             # 4. P1-1 regression: recording passing min_duration_sec=4.0 trims to <4s in failed/, then retry succeeds
-            from agent_voice_input.asr_providers import AsrError
+            from agent_voice_input.asr_base import AsrError
 
             class _FailOnceAsr(BaseAsrProvider):
                 provider_name = "fake"

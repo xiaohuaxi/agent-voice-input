@@ -24,11 +24,8 @@ from .app_scope import (
     is_terminal_window,
     normalize_app_token,
 )
+from .asr_base import AsrError, BaseAsrProvider
 from .asr_providers import (
-    AsrError,
-    AsrResult,
-    BaseAsrProvider,
-    CancelToken,
     ChatAudioAsrProvider,
     GeminiAudioProvider,
     create_asr_provider,
@@ -45,7 +42,7 @@ from .audio_proc import (
     spawn_utterance_archive,
     wait_recording_archives,
 )
-from .cancel import OperationCancelled, deadline_after, remaining, wait_event
+from .cancel import CancelToken, OperationCancelled, deadline_after, remaining, wait_event
 from .config import (
     AudioConfig,
     Config,
@@ -78,6 +75,7 @@ from .hud import (
     plan_main_hud_transition,
     resolve_ui_language,
 )
+from .llm_common import AsrResult
 from .platform_common import (
     ForegroundWindow,
     MicrophoneUnavailableError,

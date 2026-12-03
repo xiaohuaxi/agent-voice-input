@@ -14,14 +14,10 @@ SRC_DIR = REPO_ROOT / "src"
 if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
-from agent_voice_input.asr_providers import (  # noqa: E402
-    AsrContext,
-    AsrResult,
-    BaseAsrProvider,
-    DoubaoAsrProvider,
-    HttpRequest,
-    HttpResponse,
-)
+from agent_voice_input.asr_base import BaseAsrProvider  # noqa: E402
+from agent_voice_input.asr_doubao import DoubaoAsrProvider  # noqa: E402
+from agent_voice_input.http_transport import HttpRequest, HttpResponse  # noqa: E402
+from agent_voice_input.llm_common import AsrContext, AsrResult  # noqa: E402
 from agent_voice_input.audio_proc import list_failed_audios, pack_pcm16_mono_wav  # noqa: E402
 from agent_voice_input.cancel import CancelToken, OperationCancelled  # noqa: E402
 from agent_voice_input.config import Config, RefinerConfig, resolve_credentials  # noqa: E402

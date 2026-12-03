@@ -20,12 +20,8 @@ from .app_scope import (
     is_terminal_window,
     match_app_patterns,
 )
-from .asr_providers import (
-    BaseAsrProvider,
-    CancelToken,
-    _sleep_cooperative,
-    create_asr_provider,
-)
+from .asr_base import BaseAsrProvider
+from .asr_providers import create_asr_provider
 from .audio_proc import (
     AudioGateResult,
     get_failed_audio_dir,
@@ -34,7 +30,13 @@ from .audio_proc import (
     save_failed_audio,
     wait_recording_archives,
 )
-from .cancel import OperationCancelled, deadline_after, spawn_cancellable
+from .cancel import (
+    CancelToken,
+    OperationCancelled,
+    deadline_after,
+    sleep_cooperative as _sleep_cooperative,
+    spawn_cancellable,
+)
 from .config import (
     Config,
     ensure_secure_dir,

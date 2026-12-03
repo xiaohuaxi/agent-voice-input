@@ -36,7 +36,8 @@ from agent_voice_input.app_scope import (  # noqa: E402
     is_remote_ide_window,
     resolve_windows_paste_chord,
 )
-from agent_voice_input.asr_providers import AsrContext, AsrResult, BaseAsrProvider  # noqa: E402
+from agent_voice_input.asr_base import BaseAsrProvider  # noqa: E402
+from agent_voice_input.llm_common import AsrContext, AsrResult  # noqa: E402
 from agent_voice_input.audio_proc import pack_pcm16_mono_wav  # noqa: E402
 from agent_voice_input.config import (  # noqa: E402
     Config,

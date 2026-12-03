@@ -38,7 +38,8 @@ from agent_voice_input.app_scope import (  # noqa: E402
     is_windows_terminal_process,
     resolve_windows_paste_chord,
 )
-from agent_voice_input.asr_providers import BaseAsrProvider, create_asr_provider  # noqa: E402
+from agent_voice_input.asr_base import BaseAsrProvider  # noqa: E402
+from agent_voice_input.asr_providers import create_asr_provider  # noqa: E402
 from agent_voice_input.config import (  # noqa: E402
     ASR_AUTO_PRIORITY,
     CREDENTIAL_ENV_ORDER,
@@ -313,11 +314,27 @@ class TestModuleImportDagAndProbeIsolation(unittest.TestCase):
             "workspace_ctx",
         ):
             if mod_name in edges:
-                self.assertNotIn(
-                    "asr_providers",
-                    edges[mod_name],
-                    f"{mod_name}.py must not import asr_providers; use http_transport or llm_common",
-                )
+                for forbidden_asr_mod in ("asr_base", "asr_doubao", "asr_providers"):
+                    self.assertNotIn(
+                        forbidden_asr_mod,
+                        edges[mod_name],
+                        f"{mod_name}.py must not import {forbidden_asr_mod}; use http_transport or llm_common",
+                    )
+        self.assertNotIn(
+            "asr_doubao",
+            edges["asr_base"],
+            "asr_base.py must not import asr_doubao",
+        )
+        self.assertNotIn(
+            "asr_providers",
+            edges["asr_base"],
+            "asr_base.py must not import asr_providers",
+        )
+        self.assertNotIn(
+            "asr_providers",
+            edges["asr_doubao"],
+            "asr_doubao.py must not import asr_providers",
+        )
         for mod_name in ("platform_macos", "platform_linux", "linux_hotkeys", "refiner", "platform_common"):
             self.assertNotIn(
                 "platform_wsl",
@@ -449,7 +466,7 @@ class TestModuleImportDagAndProbeIsolation(unittest.TestCase):
             "sys.stdin = __import__('io').StringIO('{}'); "
             "rc = main(['session-hook', '--cli', 'claude', '--quiet']); "
             "assert rc == 0; "
-            "heavy = [m for m in ('asr_providers', 'refiner', 'daemon', 'control_ipc', 'daemon_pipeline', 'http_transport', "
+            "heavy = [m for m in ('asr_base', 'asr_doubao', 'asr_providers', 'refiner', 'daemon', 'control_ipc', 'daemon_pipeline', 'http_transport', "
             "'platform_common', 'platform_wsl', 'platform_macos', 'platform_linux', 'linux_hotkeys', 'audio_proc', 'hud', 'prompts') "
             "if f'agent_voice_input.{m}' in sys.modules]; "
             "assert not heavy, f'session-hook loaded heavy modules: {heavy}'"
@@ -575,7 +592,8 @@ class TestModuleImportDagAndProbeIsolation(unittest.TestCase):
                 "'argparse', 'urllib', 'tomllib', 'pathlib', "
                 "'agent_voice_input.cli', 'agent_voice_input.config', 'agent_voice_input.daemon', "
                 "'agent_voice_input.control_ipc', 'agent_voice_input.platform_linux', "
-                "'agent_voice_input.linux_hotkeys', 'agent_voice_input.asr_providers', "
+                "'agent_voice_input.linux_hotkeys', 'agent_voice_input.asr_base', "
+                "'agent_voice_input.asr_doubao', 'agent_voice_input.asr_providers', "
                 "'agent_voice_input.refiner'"
                 ") if m in sys.modules]; "
                 "assert not heavy, f'fast path loaded heavy modules: {heavy}'"
@@ -1316,7 +1334,7 @@ class TestNestedTimeoutBudgetInvariants(unittest.TestCase):
         )
 
     def test_preflight_doctor_ping_and_startup_wait_nested_invariants(self) -> None:
-        from agent_voice_input import asr_providers as asr_mod
+        from agent_voice_input import asr_doubao as asr_doubao_mod
         from agent_voice_input import cli as cli_mod
         from agent_voice_input import http_transport as http_mod
         from agent_voice_input import platform_macos as mac_mod
@@ -1343,7 +1361,7 @@ class TestNestedTimeoutBudgetInvariants(unittest.TestCase):
         self.assertEqual(float(probe_sig.parameters["timeout_sec"].default), doc_ping)
         self.assertIs(probe_sig.parameters["allow_inference"].default, False)
         self.assertEqual(
-            float(inspect.signature(asr_mod.DoubaoAsrProvider.probe_ping).parameters["timeout_sec"].default),
+            float(inspect.signature(asr_doubao_mod.DoubaoAsrProvider.probe_ping).parameters["timeout_sec"].default),
             doc_ping,
         )
         agy_ping_sig = inspect.signature(ref_mod.AgyRefiner.probe_ping)
@@ -2138,7 +2156,8 @@ class TestPhase1BRealBoundaryGuards(unittest.TestCase):
         import time
 
         from agent_voice_input import cli as cli_mod
-        from agent_voice_input.asr_providers import AsrResult, BaseAsrProvider
+        from agent_voice_input.asr_base import BaseAsrProvider
+        from agent_voice_input.llm_common import AsrResult
         from agent_voice_input.config import Config
         from agent_voice_input.daemon import VoiceInputDaemon
         from agent_voice_input.platform_common import ForegroundWindow, PasteOutcome

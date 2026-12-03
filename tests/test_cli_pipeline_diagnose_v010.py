@@ -22,7 +22,8 @@ if str(_SRC_ROOT) not in sys.path:
     sys.path.insert(0, str(_SRC_ROOT))
 
 from agent_voice_input import __version__, cli as cli_mod, http_transport as http_mod  # noqa: E402
-from agent_voice_input.asr_providers import DoubaoAsrProvider, HttpRequest, HttpResponse  # noqa: E402
+from agent_voice_input.asr_doubao import DoubaoAsrProvider  # noqa: E402
+from agent_voice_input.http_transport import HttpRequest, HttpResponse  # noqa: E402
 from agent_voice_input.audio_proc import pack_pcm16_mono_wav, save_failed_audio  # noqa: E402
 from agent_voice_input.config import (  # noqa: E402
     CODEX_SUBSCRIPTION_BASE_URL,

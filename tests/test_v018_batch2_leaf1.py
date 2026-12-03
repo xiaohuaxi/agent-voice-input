@@ -11,18 +11,19 @@ import threading
 import unittest
 from unittest import mock
 
+from agent_voice_input import asr_base
 from agent_voice_input import asr_providers
 from agent_voice_input import cli
 from agent_voice_input import control_ipc
+from agent_voice_input.asr_base import AsrError, BaseAsrProvider
+from agent_voice_input.asr_doubao import DoubaoAsrProvider
 from agent_voice_input.asr_providers import (
-    AsrContext,
-    AsrError,
     AudioTranscriptionsAsrProvider,
     ChatAudioAsrProvider,
     DashScopeAsrProvider,
-    DoubaoAsrProvider,
     GeminiAudioProvider,
 )
+from agent_voice_input.llm_common import AsrContext
 from agent_voice_input.audio_proc import pack_pcm16_mono_wav
 from agent_voice_input.config import (
     Config,
@@ -414,7 +415,7 @@ class TestM3MacOsSilentAllZeroDetection(unittest.TestCase):
         zero_long = pack_pcm16_mono_wav([0] * 12800)  # 0.8s at 16kHz
         zero_short = pack_pcm16_mono_wav([0] * 4800)  # 0.3s at 16kHz
 
-        class _NeverCalledAsr(asr_providers.BaseAsrProvider):
+        class _NeverCalledAsr(BaseAsrProvider):
             provider_name = "dummy"
 
             def __init__(self) -> None:
@@ -734,6 +735,7 @@ class TestB2SanitizationDeadCodeAndCaptureStatus(unittest.TestCase):
                 cx.close()
 
     def test_dead_code_removed_and_capture_failure_records_delivery_status(self) -> None:
+        self.assertFalse(hasattr(asr_base, "_format_vocabulary_hints"))
         self.assertFalse(hasattr(asr_providers, "_format_vocabulary_hints"))
         self.assertFalse(hasattr(SessionTracker, "get_luna_delta"))
         self.assertFalse(hasattr(SessionTracker, "mark_luna_synced"))

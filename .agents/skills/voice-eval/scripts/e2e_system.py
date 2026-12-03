@@ -48,7 +48,8 @@ from agent_voice_input._remote_probe import (  # noqa: E402
     discover_cli_prior_sessions_with_status,
     select_cold_start_prior_candidate,
 )
-from agent_voice_input.asr_providers import BaseAsrProvider, ChatAudioAsrProvider, GeminiAudioProvider, create_asr_provider  # noqa: E402
+from agent_voice_input.asr_base import BaseAsrProvider  # noqa: E402
+from agent_voice_input.asr_providers import ChatAudioAsrProvider, GeminiAudioProvider, create_asr_provider  # noqa: E402
 from agent_voice_input.audio_proc import (  # noqa: E402
     AudioConfig,
     decode_to_16k_mono_pcm,

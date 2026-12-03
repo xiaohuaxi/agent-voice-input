@@ -36,7 +36,7 @@ SRC_DIR = REPO_ROOT / "src"
 if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
-from agent_voice_input.asr_providers import BaseAsrProvider  # noqa: E402
+from agent_voice_input.asr_base import BaseAsrProvider  # noqa: E402
 from agent_voice_input.audio_proc import (  # noqa: E402
     list_failed_audios,
     pack_pcm16_mono_wav,

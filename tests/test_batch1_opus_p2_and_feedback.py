@@ -20,7 +20,8 @@ if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
 from agent_voice_input import cli as cli_mod  # noqa: E402
-from agent_voice_input.asr_providers import AsrResult, BaseAsrProvider  # noqa: E402
+from agent_voice_input.asr_base import BaseAsrProvider  # noqa: E402
+from agent_voice_input.llm_common import AsrResult  # noqa: E402
 from agent_voice_input.audio_proc import AudioGateResult, pack_pcm16_mono_wav  # noqa: E402
 from agent_voice_input.cancel import CancelToken  # noqa: E402
 from agent_voice_input.config import (  # noqa: E402

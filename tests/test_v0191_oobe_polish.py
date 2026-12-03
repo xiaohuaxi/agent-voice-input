@@ -22,7 +22,8 @@ from agent_voice_input import control_ipc as ipc_mod
 from agent_voice_input import daemon as daemon_mod
 from agent_voice_input import daemon_pipeline as dp_mod
 from agent_voice_input import hud as hud_mod
-from agent_voice_input.asr_providers import AsrResult, BaseAsrProvider
+from agent_voice_input.asr_base import BaseAsrProvider
+from agent_voice_input.llm_common import AsrResult
 from agent_voice_input.audio_proc import list_failed_audios
 from agent_voice_input.config import (
     AsrConfig,

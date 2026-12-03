@@ -23,15 +23,13 @@ def _is_ci() -> bool:
         or os.environ.get("AGENT_VOICE_INPUT_CI_NO_SKIP", "").strip().lower() in {"1", "true", "yes"}
     )
 
-from agent_voice_input.asr_providers import (  # noqa: E402
-    AsrContext,
-    AsrError,
-    AsrResult,
-    BaseAsrProvider,
+from agent_voice_input.asr_base import AsrError, BaseAsrProvider  # noqa: E402
+from agent_voice_input.http_transport import (  # noqa: E402
     HttpRequest,
     HttpResponse,
     reset_rate_limit_pacers,
 )
+from agent_voice_input.llm_common import AsrContext, AsrResult  # noqa: E402
 from agent_voice_input.audio_proc import pack_pcm16_mono_wav  # noqa: E402
 from agent_voice_input.config import ArchiveConfig, Config, ConfigError, HotkeyConfig, RefinerConfig, _parse_simple_toml, load_config, load_env_files, parse_toml, resolve_credentials  # noqa: E402
 from agent_voice_input.daemon import (  # noqa: E402
@@ -1345,7 +1343,7 @@ class RefinerProtocolAndFallbackTests(unittest.TestCase):
 
         # 4. Refiner hitting _RATE_PACER queue timeout from a prior 429 Retry-After MUST gracefully
         #    fall back to asr_draft instead of raising an unhandled TimeoutError!
-        from agent_voice_input.asr_providers import _RATE_PACER, make_rate_pacer_key
+        from agent_voice_input.http_transport import _RATE_PACER, make_rate_pacer_key
 
         reset_rate_limit_pacers()
         oai_key = env["OPENAI_API_KEY"]
@@ -2010,7 +2008,8 @@ class DaemonStateMachineAndSocketTests(unittest.TestCase):
             self.assertIn("[REDACTED]", err_cfg_buf.getvalue())
 
     def test_lenticular_artifact_cleanup_and_refiner_anti_truncation_guards(self) -> None:
-        from agent_voice_input.asr_providers import strip_lenticular_artifacts, transcribe
+        from agent_voice_input.asr_providers import transcribe
+        from agent_voice_input.llm_common import strip_lenticular_artifacts
         from agent_voice_input.refiner import REFINER_SYSTEM_PROMPT, build_refiner_request_blocks
 
         # Unmatched inverted '】【' artifacts are stripped without harming legitimate paired brackets
@@ -8019,7 +8018,8 @@ class Step3ReviewFixesAndRecordingArchiveTests(unittest.TestCase):
 
 class V092aInflightCancelAndConcurrentStage2Tests(unittest.TestCase):
     def test_slow_sse_stream_instant_cancel_failed_stash_and_zero_pool_pollution(self) -> None:
-        from agent_voice_input.asr_providers import CancelToken, _KEEPALIVE_POOL, urllib_http_transport
+        from agent_voice_input.cancel import CancelToken
+        from agent_voice_input.http_transport import _KEEPALIVE_POOL, urllib_http_transport
         from agent_voice_input.audio_proc import list_failed_audios
 
         first_delta_received = threading.Event()
@@ -8213,7 +8213,9 @@ class V092aInflightCancelAndConcurrentStage2Tests(unittest.TestCase):
             srv_ka.close()
 
     def test_stage1_backoff_and_doubao_query_polling_cancel_and_retry_source_no_restash(self) -> None:
-        from agent_voice_input.asr_providers import CancelToken, DashScopeAsrProvider, DoubaoAsrProvider
+        from agent_voice_input.asr_doubao import DoubaoAsrProvider
+        from agent_voice_input.asr_providers import DashScopeAsrProvider
+        from agent_voice_input.cancel import CancelToken
         from agent_voice_input.audio_proc import list_failed_audios
 
         reset_rate_limit_pacers()

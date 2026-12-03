@@ -28,7 +28,8 @@ def _is_ci() -> bool:
     )
 
 from agent_voice_input import cli as cli_mod  # noqa: E402
-from agent_voice_input.asr_providers import AsrContext, AsrResult, BaseAsrProvider  # noqa: E402
+from agent_voice_input.asr_base import BaseAsrProvider  # noqa: E402
+from agent_voice_input.llm_common import AsrContext, AsrResult  # noqa: E402
 from agent_voice_input.audio_proc import pack_pcm16_mono_wav  # noqa: E402
 from agent_voice_input.config import AudioConfig, Config, ConfigError, HotkeyConfig, RefinerConfig, load_config  # noqa: E402
 from agent_voice_input.daemon import VoiceInputDaemon, run_pipeline_once  # noqa: E402

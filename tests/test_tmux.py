@@ -1851,7 +1851,8 @@ class TmuxRealIsolatedIntegrationTests(unittest.TestCase):
 
         # 3c. End-to-end WSL2 WslPlatform (hwnd=98765, process="WindowsTerminal", title="Ubuntu", tty="", cwd="", pid=0)
         #     driving VoiceInputDaemon against the real attached tmux server!
-        from agent_voice_input.asr_providers import AsrContext, AsrResult, BaseAsrProvider
+        from agent_voice_input.asr_base import BaseAsrProvider
+        from agent_voice_input.llm_common import AsrContext, AsrResult
         from agent_voice_input.config import Config, RefinerConfig
         from agent_voice_input.daemon import VoiceInputDaemon
         from agent_voice_input.platform_wsl import WslPlatform

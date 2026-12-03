@@ -14,7 +14,8 @@ import unittest
 from unittest import mock
 
 from agent_voice_input import cli as cli_mod
-from agent_voice_input.asr_providers import AsrResult, BaseAsrProvider
+from agent_voice_input.asr_base import BaseAsrProvider
+from agent_voice_input.llm_common import AsrResult
 from agent_voice_input.config import AsrConfig, Config, HotkeyConfig, RefinerConfig, UiConfig, resolve_credentials
 from agent_voice_input.control_ipc import _sanitize_hotwords_status_counts
 from agent_voice_input.daemon import VoiceInputDaemon

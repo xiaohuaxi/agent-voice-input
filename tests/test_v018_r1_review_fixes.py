@@ -31,7 +31,8 @@ from agent_voice_input import config as cfg_mod
 from agent_voice_input import integrate as integrate_mod
 from agent_voice_input import llm_common as llm_mod
 from agent_voice_input import refiner as refiner_mod
-from agent_voice_input.asr_providers import AsrResult, BaseAsrProvider
+from agent_voice_input.asr_base import BaseAsrProvider
+from agent_voice_input.llm_common import AsrResult
 from agent_voice_input.audio_proc import (
     append_transcript_record,
     archive_recording_audio,

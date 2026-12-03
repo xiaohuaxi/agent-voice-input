@@ -60,7 +60,8 @@ from agent_voice_input._remote_probe import (  # noqa: E402
     encode_claude_project_dir,
 )
 from agent_voice_input._tmux import TmuxServerSnapshot  # noqa: E402
-from agent_voice_input.asr_providers import AsrResult, BaseAsrProvider  # noqa: E402
+from agent_voice_input.asr_base import BaseAsrProvider  # noqa: E402
+from agent_voice_input.llm_common import AsrResult  # noqa: E402
 from agent_voice_input.audio_proc import process_wav  # noqa: E402
 from agent_voice_input.config import (  # noqa: E402
     Config,

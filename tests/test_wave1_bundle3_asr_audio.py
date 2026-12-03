@@ -15,22 +15,25 @@ _SRC_ROOT = _REPO_ROOT / "src"
 if str(_SRC_ROOT) not in sys.path:
     sys.path.insert(0, str(_SRC_ROOT))
 
-from agent_voice_input.asr_providers import (  # noqa: E402
-    AsrContext,
+from agent_voice_input.asr_base import (  # noqa: E402
     AsrError,
-    AsrResult,
+    _compose_context_text,
+    _compose_context_text_with_kept,
+)
+from agent_voice_input.asr_providers import (  # noqa: E402
     ChatAudioAsrProvider,
     DashScopeAsrProvider,
     GeminiAudioProvider,
-    HttpRequest,
-    HttpResponse,
-    _compose_context_text,
-    _compose_context_text_with_kept,
     _is_dashscope_hotword_recitation,
     _normalize_recitation_text,
-    reset_rate_limit_pacers,
     transcribe,
 )
+from agent_voice_input.http_transport import (  # noqa: E402
+    HttpRequest,
+    HttpResponse,
+    reset_rate_limit_pacers,
+)
+from agent_voice_input.llm_common import AsrContext, AsrResult  # noqa: E402
 from agent_voice_input.audio_proc import (  # noqa: E402
     AudioGateResult,
     TARGET_SAMPLE_RATE,

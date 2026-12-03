@@ -18,7 +18,8 @@ from unittest import mock
 
 from agent_voice_input import daemon as daemon_mod
 from agent_voice_input._tmux import TmuxClientInfo, TmuxPaneInfo, TmuxServerSnapshot
-from agent_voice_input.asr_providers import AsrResult, BaseAsrProvider
+from agent_voice_input.asr_base import BaseAsrProvider
+from agent_voice_input.llm_common import AsrResult
 from agent_voice_input.audio_proc import AudioGateResult
 from agent_voice_input.config import Config, RemoteConfig, RemoteHostConfig
 from agent_voice_input.daemon import VoiceInputDaemon, _QueuedUtterance, _Stage1State

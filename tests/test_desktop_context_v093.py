@@ -28,17 +28,17 @@ from agent_voice_input.app_scope import (  # noqa: E402
     is_terminal_window,
     parse_ide_window_title,
 )
-from agent_voice_input.asr_providers import (  # noqa: E402
-    AsrContext,
-    AsrResult,
+from agent_voice_input.asr_base import (  # noqa: E402
     BaseAsrProvider,
-    ChatAudioAsrProvider,
-    GeminiAudioProvider,
-    HttpRequest,
-    HttpResponse,
     _coerce_context,
     _normalize_single_hop_text,
 )
+from agent_voice_input.asr_providers import (  # noqa: E402
+    ChatAudioAsrProvider,
+    GeminiAudioProvider,
+)
+from agent_voice_input.http_transport import HttpRequest, HttpResponse  # noqa: E402
+from agent_voice_input.llm_common import AsrContext, AsrResult  # noqa: E402
 from agent_voice_input.audio_proc import pack_pcm16_mono_wav  # noqa: E402
 from agent_voice_input.config import Config, resolve_credentials  # noqa: E402
 from agent_voice_input.daemon import (  # noqa: E402

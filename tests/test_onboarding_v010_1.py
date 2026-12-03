@@ -19,10 +19,9 @@ if str(_SRC_ROOT) not in sys.path:
     sys.path.insert(0, str(_SRC_ROOT))
 
 from agent_voice_input import cli as cli_mod  # noqa: E402
-from agent_voice_input.asr_providers import (  # noqa: E402
+from agent_voice_input.http_transport import HttpRequest, HttpResponse  # noqa: E402
+from agent_voice_input.llm_common import (  # noqa: E402
     AsrResult,
-    HttpRequest,
-    HttpResponse,
     _is_openai_reasoning_model,
     apply_chat_effort_params,
 )

@@ -2076,7 +2076,7 @@ def _probe_stage_ping(
     )
     eff_tx = transport or make_urllib_http_transport(env)
     if prov == "doubao":
-        from .asr_providers import DoubaoAsrProvider
+        from .asr_doubao import DoubaoAsrProvider
 
         db_prov = DoubaoAsrProvider(cfg, creds, env=env, transport=eff_tx)
         return db_prov.probe_ping(timeout_sec=budget)
@@ -2353,7 +2353,7 @@ def _run_startup_preflight_ping(
     if not tasks:
         return []
 
-    from .asr_providers import CancelToken
+    from .cancel import CancelToken
 
     budget = max(0.05, float(timeout_sec))
     t_start = time.monotonic()

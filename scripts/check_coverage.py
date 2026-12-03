@@ -82,6 +82,8 @@ TIER_3_MODULES: tuple[str, ...] = (
     "platform_macos",
     "platform_linux",
     "linux_hotkeys",
+    "asr_base",
+    "asr_doubao",
     "asr_providers",
     "refiner",
     "_entry",

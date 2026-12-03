@@ -23,7 +23,8 @@ if str(_SRC_ROOT) not in sys.path:
     sys.path.insert(0, str(_SRC_ROOT))
 
 from agent_voice_input import cli as cli_mod  # noqa: E402
-from agent_voice_input.asr_providers import AsrContext, AsrError, AsrResult, BaseAsrProvider  # noqa: E402
+from agent_voice_input.asr_base import AsrError, BaseAsrProvider  # noqa: E402
+from agent_voice_input.llm_common import AsrContext, AsrResult  # noqa: E402
 from agent_voice_input.audio_proc import (  # noqa: E402
     AudioError,
     append_transcript_record,
