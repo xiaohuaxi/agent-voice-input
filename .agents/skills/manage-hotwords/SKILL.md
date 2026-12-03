@@ -201,7 +201,7 @@ python3 .agents/skills/manage-hotwords/scripts/validate_hotwords.py \
   ${VAL_ARGS[@]+"${VAL_ARGS[@]}"} "$WORK_DIR/personal_candidate.txt"
 ```
 
-退出码为 `0` 后向用户呈现 6 渠道双模式投影（含相对既有 `personal.txt` 的 diff）与全部 `<-` 别名实证（提醒补充编码会话未覆盖的人名、部门与新立项代号）；获用户确认后通过仓库 `agent_voice_input.hotwords.replace_hotwords_file_if_unchanged`（目录 fd 锁 + CAS 防并发覆盖 + `0600` `fsync` 原子替换）落盘，复核 `agent-voice-input hotwords list --json` 的 `diagnostics.warnings_count == 0` 并在成功后清理仓外临时目录。
+退出码为 `0` 后向用户呈现 6 渠道双模式投影（含相对既有 `personal.txt` 的 diff）与全部 `<-` 别名实证（提醒补充编码会话未覆盖的人名、部门与新立项代号）；获用户确认后通过仓库 `agent_voice_input.hotwords_edit.replace_hotwords_file_if_unchanged`（目录 fd 锁 + CAS 防并发覆盖 + `0600` `fsync` 原子替换）落盘，复核 `agent-voice-input hotwords list --json` 的 `diagnostics.warnings_count == 0` 并在成功后清理仓外临时目录。
 
 ## 误听别名（`<-`）与筛词准则
 

@@ -40,7 +40,15 @@ if str(_SRC_ROOT) not in sys.path:
     sys.path.insert(0, str(_SRC_ROOT))
 
 from agent_voice_input import __version__  # noqa: E402
-from agent_voice_input import _tmux, platform_macos, platform_wsl, refiner_core as refiner_mod  # noqa: E402
+from agent_voice_input import (  # noqa: E402
+    _tmux,
+    platform_macos,
+    platform_wsl,
+    refiner as refiner_mod,
+    refiner_agy as refiner_agy_mod,
+    refiner_core as refiner_core_mod,
+    refiner_responses as refiner_responses_mod,
+)
 from agent_voice_input._remote_probe import (  # noqa: E402
     _is_agy_subagent,
     _read_claude_root_meta,
@@ -1828,7 +1836,16 @@ def main(argv: list[str] | None = None) -> int:
             orig_daemon_cfg = daemon.cfg
             orig_refiner_cfg = getattr(refiner, "cfg", None)
             orig_asr_cfg = getattr(asr_proxy._inner, "cfg", None)
-            orig_build_ref_blocks = refiner_mod.build_refiner_request_blocks
+            _ref_block_mods = (
+                refiner_core_mod,
+                refiner_mod,
+                refiner_responses_mod,
+                refiner_agy_mod,
+            )
+            orig_build_ref_blocks_map = [
+                (_m, _m.build_refiner_request_blocks) for _m in _ref_block_mods
+            ]
+            orig_build_ref_blocks = refiner_core_mod.build_refiner_request_blocks
             cs_s1_ok = False
             cs_prior_blk_ok = False
             cs_ctx_chars = 0
@@ -1867,7 +1884,8 @@ def main(argv: list[str] | None = None) -> int:
                         cs_captured_ref_reqs.append((list(blks), str(final_blk)))
                     return blks, final_blk
 
-                refiner_mod.build_refiner_request_blocks = _spy_build_ref_blocks  # type: ignore[assignment]
+                for _m in _ref_block_mods:
+                    _m.build_refiner_request_blocks = _spy_build_ref_blocks  # type: ignore[assignment]
 
                 subprocess.run(
                     [tmux_bin, "-L", sock_name, "select-pane", "-t", pane_id, "-T", f"codex · cold-start-mini-repo [#{cs_new_sid[:8]}]"],
@@ -1983,7 +2001,8 @@ def main(argv: list[str] | None = None) -> int:
                     if not cs_tmux_ok:
                         c8_issues.append("8b_missing_in_tmux_after_marker")
             finally:
-                refiner_mod.build_refiner_request_blocks = orig_build_ref_blocks  # type: ignore[assignment]
+                for _m, _orig_fn in orig_build_ref_blocks_map:
+                    _m.build_refiner_request_blocks = _orig_fn  # type: ignore[assignment]
                 daemon.tracker = orig_daemon_tracker
                 daemon.cfg = orig_daemon_cfg
                 if orig_refiner_cfg is not None:

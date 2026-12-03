@@ -3004,13 +3004,6 @@ __all__ = [
     "X11_RESTORE_MIN_REMAINING_SEC",
     "get_gnome_hotkey_status",
     "get_kde_hotkey_status",
-    "get_linux_hotkey_status",
     "probe_linux_host",
-    "remove_gnome_hotkeys",
-    "remove_kde_hotkeys",
-    "remove_linux_hotkeys",
-    "setup_gnome_hotkeys",
-    "setup_kde_hotkeys",
-    "setup_linux_hotkeys",
     "validate_linux_desktop_session",
 ]

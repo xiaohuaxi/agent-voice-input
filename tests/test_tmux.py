@@ -2562,10 +2562,7 @@ class DarwinTmuxGhosttyUnitTests(unittest.TestCase):
                     return subprocess.CompletedProcess(cmd, 0, ps_u.encode("utf-8"), b"")
                 return subprocess.CompletedProcess(cmd, 1, b"", b"")
 
-            with (
-                mock.patch("agent_voice_input.session_ctx.subprocess.run", side_effect=fake_lsof_and_ps),
-                mock.patch("agent_voice_input.session_discovery.subprocess.run", side_effect=fake_lsof_and_ps),
-            ):
+            with mock.patch("subprocess.run", side_effect=fake_lsof_and_ps):
                 files_map, cwd_map = _query_pids_open_files_and_cwds([7777], None)
                 self.assertEqual(
                     seen_lsof_cmds[-1][:8],
@@ -2638,10 +2635,7 @@ class DarwinTmuxGhosttyUnitTests(unittest.TestCase):
                     raise subprocess.TimeoutExpired(cmd, 1.5)
                 return subprocess.CompletedProcess(cmd, 1, b"", b"")
 
-            with (
-                mock.patch("agent_voice_input.session_ctx.subprocess.run", side_effect=fake_lsof_timeout),
-                mock.patch("agent_voice_input.session_discovery.subprocess.run", side_effect=fake_lsof_timeout),
-            ):
+            with mock.patch("subprocess.run", side_effect=fake_lsof_timeout):
                 t_cascade = SessionTracker(
                     runtime_dir=rt,
                     home_dir=home,
@@ -2813,8 +2807,7 @@ class DarwinTmuxGhosttyUnitTests(unittest.TestCase):
 
             orig_is_dir = Path.is_dir
             with (
-                mock.patch("agent_voice_input.session_ctx.subprocess.run", side_effect=fake_darwin_subproc),
-                mock.patch("agent_voice_input.session_discovery.subprocess.run", side_effect=fake_darwin_subproc),
+                mock.patch("subprocess.run", side_effect=fake_darwin_subproc),
                 mock.patch.object(
                     Path,
                     "is_dir",

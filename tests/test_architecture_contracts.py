@@ -712,6 +712,37 @@ class TestModuleImportDagAndProbeIsolation(unittest.TestCase):
             + "\n  ".join(missing_globals),
         )
 
+    def test_all_exports_exist_on_every_package_module(self) -> None:
+        dangling_exports: list[str] = []
+        for py_path in sorted(PKG_DIR.glob("*.py")):
+            stem = py_path.stem
+            mod = importlib.import_module(
+                "agent_voice_input" if stem == "__init__" else f"agent_voice_input.{stem}"
+            )
+            if "__all__" not in mod.__dict__:
+                continue
+            exported = mod.__dict__["__all__"]
+            self.assertIsInstance(
+                exported,
+                (list, tuple),
+                f"{stem}.__all__ must be a list or tuple",
+            )
+            for name in exported:
+                if not isinstance(name, str) or not name:
+                    dangling_exports.append(f"{stem}.__all__ contains invalid name {name!r}")
+                    continue
+                if not hasattr(mod, name):
+                    dangling_exports.append(f"{stem}.{name}")
+                else:
+                    getattr(mod, name)
+
+        self.assertEqual(
+            dangling_exports,
+            [],
+            "Dangling __all__ entries found in package modules:\n  "
+            + "\n  ".join(dangling_exports),
+        )
+
     def test_remote_probe_and_package_use_stdlib_only(self) -> None:
         trees = _parse_package_asts()
         probe_tree = trees["_remote_probe"]
@@ -830,6 +861,79 @@ class TestModuleImportDagAndProbeIsolation(unittest.TestCase):
                 src_txt,
                 f"{py_path.name} still uses inspect.signature reflection compat shell",
             )
+
+    def test_cli_session_hook_valid_payload_avoids_heavy_imports(self) -> None:
+        import json
+        import os
+        import subprocess
+
+        sid = "12345678-1234-4123-8123-123456789abc"
+        with tempfile.TemporaryDirectory(prefix="avi-hook-lazy-") as td:
+            td_path = Path(td)
+            iso_home = td_path / "home"
+            iso_avi_home = iso_home / ".agent-voice-input"
+            iso_rt = td_path / "rt"
+            iso_proj = iso_home / "demo-project"
+            iso_proj.mkdir(parents=True, exist_ok=True)
+            iso_tp = iso_home / f"{sid}.jsonl"
+            iso_tp.write_text("", encoding="utf-8")
+
+            payload = json.dumps(
+                {
+                    "session_id": sid,
+                    "cwd": str(iso_proj),
+                    "transcript_path": str(iso_tp),
+                }
+            )
+            code = (
+                "import io, sys; "
+                "from agent_voice_input.cli import main; "
+                f"sys.stdin = io.StringIO({payload!r}); "
+                "rc = main(['session-hook', '--cli', 'claude', '--quiet']); "
+                "assert rc == 0, f'unexpected rc={rc}'; "
+                "heavy = [m for m in ("
+                "'session_ctx', 'remote_ssh', 'daemon', 'control_ipc', 'daemon_pipeline', "
+                "'asr_base', 'asr_doubao', 'asr_providers', "
+                "'refiner_core', 'refiner_agy', 'refiner_responses', 'refiner', "
+                "'http_retry', 'http_transport', 'llm_common', "
+                "'platform_common', 'ffmpeg_recorder', 'platform_wsl', 'platform_macos', 'platform_linux', "
+                "'linux_env', 'linux_hotkeys_common', 'linux_hotkeys_gnome', 'linux_hotkeys_kde', 'linux_hotkeys', "
+                "'audio_proc', 'hud', 'prompts', "
+                "'workspace_agy', 'workspace_codex', 'workspace_claude', "
+                "'hotwords', 'hotwords_budget', 'hotwords_edit', "
+                "'cli_common', 'cli_ping', 'cli_hotwords', 'cli_doctor', 'cli_setup', 'cli_run', "
+                "'archive', 'diag', 'context_sync', 'credentials', 'credentials_codex', 'credentials_agy'"
+                ") if f'agent_voice_input.{m}' in sys.modules]; "
+                "assert not heavy, f'valid session-hook payload loaded heavy modules: {heavy}'"
+            )
+            sub_env = {
+                "PYTHONPATH": str(SRC_DIR),
+                "HOME": str(iso_home),
+                "AGENT_VOICE_INPUT_HOME": str(iso_avi_home),
+                "AGENT_VOICE_INPUT_RUNTIME_DIR": str(iso_rt),
+                "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            }
+            popen_kw: dict[str, object] = {"start_new_session": True} if os.name == "posix" else {}
+            p = subprocess.run(
+                [sys.executable, "-c", code],
+                env=sub_env,
+                capture_output=True,
+                text=True,
+                timeout=10,
+                check=False,
+                **popen_kw,
+            )
+            self.assertEqual(p.returncode, 0, p.stderr or p.stdout)
+
+            reg_file = iso_rt / "sessions" / f"claude-{sid[:8]}.json"
+            self.assertTrue(
+                reg_file.is_file(),
+                f"expected session-hook to write isolated registry entry {reg_file}",
+            )
+            reg_data = json.loads(reg_file.read_text(encoding="utf-8"))
+            self.assertEqual(reg_data.get("session_id"), sid)
+            self.assertEqual(reg_data.get("cli"), "claude")
+            self.assertEqual(reg_data.get("jsonl_path"), str(iso_tp))
 
     def test_entry_fast_path_toggle_cancel_avoids_heavy_imports_and_matches_runtime_dir(self) -> None:
         import json
