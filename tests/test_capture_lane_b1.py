@@ -1295,13 +1295,14 @@ class TestCaptureLaneB1(unittest.TestCase):
                     self.assertEqual(plat.start_calls, starts_before + 1)
                     self.assertNotIn("cancelled", [st for st, _ in plat.hud_calls])
 
-                    # Background utterance #1 was NEVER cancelled by ptt_cancel and delivers normally!
+                    # Background utterance #1 (and the completed busy toggle utterance) were NEVER cancelled
+                    # by either ptt_cancel and both deliver normally once ref_release unblocks!
                     ref_release.set()
                     dl = time.monotonic() + 3.0
-                    while time.monotonic() < dl and not plat.deliveries:
+                    while time.monotonic() < dl and (d.state != "idle" or len(plat.deliveries) < 2):
                         time.sleep(0.01)
-                    self.assertEqual(len(plat.deliveries), 1)
-                    self.assertEqual(plat.deliveries[0][0], "refined:hello world")
+                    self.assertEqual(d.state, "idle")
+                    self.assertEqual([txt for txt, _ in plat.deliveries], ["refined:hello world", "refined:hello world"])
             finally:
                 ref_release.set()
                 d.close()

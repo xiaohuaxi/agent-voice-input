@@ -4435,11 +4435,13 @@ class SerialPipelineAndPasteBoundaryTests(unittest.TestCase):
                 paste_settle_sec=0.15,
             )
             try:
-                # Enqueue segment 1, start segment 2 while segment 1 commits clipboard, then finish segment 2
+                # Enqueue segment 1, start segment 2 while segment 1 commits clipboard, then finish segment 2.
+                # Clear trigger debounce directly instead of mutating now[0] while segment 1's worker thread
+                # concurrently reads clock_fn() to record _last_clipboard_write_ts.
                 daemon.handle_trigger("toggle")
                 now[0] += 0.25
                 s1 = daemon.handle_trigger("toggle")
-                now[0] += 0.25
+                daemon._last_trigger_ts = -1e9
                 daemon.handle_trigger("toggle")
                 dl_s1 = time.monotonic() + 2.0
                 while time.monotonic() < dl_s1 and daemon.last_result.get("seq_id") != s1["seq_id"]:
@@ -4471,6 +4473,7 @@ class SerialPipelineAndPasteBoundaryTests(unittest.TestCase):
     def test_focus_drift_clipboard_double_newline_concat_no_transient_overwrite_and_idle_reset(self) -> None:
         asr_texts = iter(["第一段", "免贴不污染", "第二段", "第三段自动贴", "甲段", "乙段", "新一轮独立口述"])
         seg1_gate = threading.Event()
+        nopaste_gate = threading.Event()
 
         class _SeqAsr(BaseAsrProvider):
             provider_name = "dashscope"
@@ -4482,6 +4485,8 @@ class SerialPipelineAndPasteBoundaryTests(unittest.TestCase):
                 txt = next(asr_texts)
                 if txt == "第一段":
                     seg1_gate.wait(timeout=2.0)
+                elif txt == "免贴不污染":
+                    nopaste_gate.wait(timeout=2.0)
                 return AsrResult(text=txt, provider="dashscope", model="qwen3-asr-flash", latency_ms=5)
 
         class _ClipPlat(_FakePlatform):
@@ -4553,11 +4558,13 @@ class SerialPipelineAndPasteBoundaryTests(unittest.TestCase):
                 self.assertEqual(plat.hud_events[-1].get("layer"), "toast")
                 self.assertIs(plat.hud_events[-1].get("clear_main"), False)
 
-                # Stop segment 2 -> wait no: first test no_paste utterance & selftest_wav in the same active batch!
-                # Wait: finish segment 2 as no_paste=True via control rec_stop, while starting segment 3 before idle!
+                # Stop segment 2 as no_paste=True via control rec_stop, while starting segment 3 before idle!
+                # Gate "免贴不污染" until segment 3 is actively recording so the worker cannot drain to idle in the gap.
                 r_nopaste = daemon.handle_control({"cmd": "rec_stop", "no_paste": True})
                 daemon._last_trigger_ts = -1e9
                 daemon.handle_trigger("toggle")  # keep batch alive (recording segment 3 -> "第二段")
+                self.assertEqual(daemon.state, "recording")
+                nopaste_gate.set()
                 deadline = time.monotonic() + 2.0
                 while time.monotonic() < deadline and daemon.last_result.get("seq_id") != r_nopaste["seq_id"]:
                     time.sleep(0.02)
@@ -4569,6 +4576,8 @@ class SerialPipelineAndPasteBoundaryTests(unittest.TestCase):
                 # Wait: selftest_wav consumed "第二段" from asr_texts! Let's verify _batch_unpasted_clips still == ["第一段"]!
                 self.assertEqual(daemon._batch_unpasted_clips, ["第一段"])
             finally:
+                seg1_gate.set()
+                nopaste_gate.set()
                 daemon.close()
 
         # Clean deterministic check of S1 focus_changed + S2 focus_changed -> S3 simulated paste -> Batch 2 idle reset
@@ -4597,8 +4606,9 @@ class SerialPipelineAndPasteBoundaryTests(unittest.TestCase):
                 paste_settle_sec=0.0,
             )
             try:
-                # Hold worker on S1 by pausing _utterance_queue? Even simpler: record S2 while S1 is running!
-                # Or hold _trigger_lock? Let's enqueue S1 & S2 while S1 is gated!
+                # Hold worker on S1 inside deliver_text; wait for S1 to enter deliver_text (after Stage 1 ASR)
+                # before stopping S2 so the N=2 workers deterministically consume iterator items in FIFO order.
+                s1_entered = threading.Event()
                 s1_hold = threading.Event()
                 orig_deliver = plat2.deliver_text
                 deliver_idx = [0]
@@ -4607,6 +4617,7 @@ class SerialPipelineAndPasteBoundaryTests(unittest.TestCase):
                     deliver_idx[0] += 1
                     if deliver_idx[0] == 1:
                         res = orig_deliver(text, seq_id, target_hwnd, **kw)
+                        s1_entered.set()
                         s1_hold.wait(timeout=2.0)
                         return res
                     return orig_deliver(text, seq_id, target_hwnd, **kw)
@@ -4616,6 +4627,7 @@ class SerialPipelineAndPasteBoundaryTests(unittest.TestCase):
                 daemon2.handle_trigger("toggle")
                 daemon2._last_trigger_ts = -1e9
                 daemon2.handle_trigger("toggle")  # S1 ("第一段")
+                self.assertTrue(s1_entered.wait(timeout=2.0))
                 daemon2._last_trigger_ts = -1e9
                 daemon2.handle_trigger("toggle")
                 daemon2._last_trigger_ts = -1e9
@@ -4644,6 +4656,7 @@ class SerialPipelineAndPasteBoundaryTests(unittest.TestCase):
                 # Batch 2: S4 ("甲段") + S5 ("乙段") focus_changed -> drains to idle -> Batch 3 ("新一轮独立口述")
                 plat2.mode = "focus_changed"
                 plat2.clipboard_history.clear()
+                s4_entered = threading.Event()
                 s4_hold = threading.Event()
                 b2_idx = [0]
 
@@ -4651,6 +4664,7 @@ class SerialPipelineAndPasteBoundaryTests(unittest.TestCase):
                     b2_idx[0] += 1
                     res = orig_deliver(text, seq_id, target_hwnd, **kw)
                     if b2_idx[0] == 1:
+                        s4_entered.set()
                         s4_hold.wait(timeout=2.0)
                     return res
 
@@ -4659,6 +4673,7 @@ class SerialPipelineAndPasteBoundaryTests(unittest.TestCase):
                 daemon2.handle_trigger("toggle")
                 daemon2._last_trigger_ts = -1e9
                 daemon2.handle_trigger("toggle")  # "甲段"
+                self.assertTrue(s4_entered.wait(timeout=2.0))
                 daemon2._last_trigger_ts = -1e9
                 daemon2.handle_trigger("toggle")
                 daemon2._last_trigger_ts = -1e9
@@ -4681,6 +4696,8 @@ class SerialPipelineAndPasteBoundaryTests(unittest.TestCase):
                     time.sleep(0.02)
                 self.assertEqual(plat2.clipboard_history[-1], "新一轮独立口述")
             finally:
+                s1_hold.set()
+                s4_hold.set()
                 daemon2.close()
 
     def test_wsl_deliver_text_hotkey_held_deferral_no_blind_retry_and_hold_timeout_fallback(self) -> None:
