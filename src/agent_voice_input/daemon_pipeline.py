@@ -215,6 +215,29 @@ class PipelineResult:
     record_ts_iso: str = ""
 
 
+_CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]+")
+_MODEL_DISPLAY_MAX_LEN = 80
+
+
+def sanitize_model_display(
+    raw: Any,
+    *,
+    redact_fn: Callable[[str], str] | None = None,
+    max_len: int = _MODEL_DISPLAY_MAX_LEN,
+) -> str:
+    """Redact secrets, strip control characters, collapse whitespace, and cap length for model display."""
+    txt = str(raw or "")
+    if not txt:
+        return ""
+    clean_fn = redact_fn if redact_fn is not None else redact_secrets
+    txt = clean_fn(txt)
+    txt = _CONTROL_CHARS_RE.sub(" ", txt)
+    txt = " ".join(txt.split())
+    if max_len > 3 and len(txt) > max_len:
+        return txt[: max_len - 3].rstrip() + "..."
+    return txt[:max_len]
+
+
 def _derive_delivery_status(res: PipelineResult, *, dry_run: bool) -> str:
     if res.ok:
         if res.paste is None:
@@ -259,7 +282,7 @@ def build_pipeline_summary(
         "asr_provider": res.asr.provider if res.asr else "",
         "asr_model": res.asr.model if res.asr else "",
         "refiner_provider": res.refined.provider if res.refined else "",
-        "refiner_model": res.refined.model if res.refined else "",
+        "refiner_model": sanitize_model_display(res.refined.model, redact_fn=clean_str) if res.refined else "",
         "refiner_fallback": res.refined.used_fallback if res.refined else "",
         "pasted": res.paste.pasted if res.paste else False,
         "clipboard": res.paste.clipboard if res.paste else False,

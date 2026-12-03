@@ -35,6 +35,7 @@ from .linux_env import (
     KDE_TOGGLE_COMPONENT,
     KDE_TOGGLE_FRIENDLY_NAME,
     detect_linux_desktop,
+    detect_linux_session,
     escape_gvariant_string,
     find_gnome_binding_conflicts,
     format_gsettings_str_list,
@@ -2231,8 +2232,47 @@ def remove_linux_hotkeys(
     }
 
 
+def describe_linux_hotkey_status(
+    env: Mapping[str, str] | None = None,
+    *,
+    scope: str = "all",
+    deadline: float | None = None,
+    run_fn: Callable[..., subprocess.CompletedProcess[Any]] | None = None,
+) -> dict[str, Any]:
+    """Return a structured status payload describing the active native Linux desktop shortcut."""
+    sess = detect_linux_session(env)
+    eff_scope = (scope or "all").strip().lower() or "all"
+    base: dict[str, Any] = {
+        "backend": "linux_desktop",
+        "desktop": sess.desktop,
+        "session_kind": sess.kind,
+        "configured": False,
+        "key": "",
+        "cancel_key": "",
+        "trigger_mode": "desktop_shortcut",
+        "scope": eff_scope,
+    }
+    if sess.kind not in ("wayland", "x11") or sess.desktop not in ("gnome", "kde"):
+        base["manual_required"] = True
+        return base
+    eff_deadline = deadline if deadline is not None else (time.monotonic() + 1.5)
+    try:
+        res = get_linux_hotkey_status(env=env, deadline=eff_deadline, run_fn=run_fn)
+    except Exception:
+        return base
+    t_slot = res.get("toggle") if isinstance(res.get("toggle"), Mapping) else {}
+    c_slot = res.get("cancel") if isinstance(res.get("cancel"), Mapping) else {}
+    toggle_key = str(t_slot.get("binding") or "").strip() if t_slot.get("registered") else ""
+    cancel_key = str(c_slot.get("binding") or "").strip() if c_slot.get("registered") else ""
+    base["configured"] = bool(res.get("ok") and res.get("configured") and toggle_key)
+    base["key"] = toggle_key
+    base["cancel_key"] = cancel_key
+    return base
+
+
 __all__ = [
     "GNOME_CONFLICT_SCHEMAS",
+    "describe_linux_hotkey_status",
     "build_gnome_hotkey_command",
     "build_hotkey_argv",
     "get_gnome_hotkey_status",

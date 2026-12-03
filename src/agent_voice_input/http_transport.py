@@ -2519,10 +2519,15 @@ _HTTP_CAT_PARAM_ERR_RE = re.compile(
     r"(?i)\b(?:unsupported|invalid|unknown)\s+(?:parameter|value|argument|field|option|header)\b"
 )
 _HTTP_CAT_MODEL_UNSUPPORTED_RE = re.compile(
-    r"(?i)(?:model_not_found|model_not_supported"
+    r"(?i)(?:model_not_found|model_not_supported|invalid_model|unknown_model|unsupported_model"
+    r"|model_not_allowed|model_not_enabled|model_not_available|model_unavailable"
+    r"|\b(?:invalid|unknown|unsupported|unavailable|unrecognized|disallowed|no\s+such)\s+(?:the\s+)?model\b"
     r"|\bmodel\b[^:;\n]{0,80}?(?:does\s+not\s+exist|is\s+not\s+found|not\s+found"
     r"|is\s+not\s+supported|not\s+supported|is\s+unsupported|unsupported"
-    r"|is\s+unavailable|unavailable|(?:do\s+not|don't)\s+have\s+access|no\s+access)"
+    r"|is\s+invalid|is\s+unknown|is\s+unrecognized"
+    r"|is\s+not\s+allowed|not\s+allowed|is\s+not\s+enabled|not\s+enabled"
+    r"|is\s+not\s+available|not\s+available|is\s+unavailable|unavailable"
+    r"|(?:do\s+not|don't)\s+have\s+access|no\s+access)"
     r"|(?:(?:do\s+not|don't)\s+have\s+access|no\s+access)\s+to\s+(?:the\s+)?model\b)"
 )
 
@@ -2582,7 +2587,17 @@ def classify_http_error_category(
         )
     ):
         return "quota_exceeded"
-    if code_low in ("model_not_found", "model_not_supported") or (
+    if code_low in (
+        "model_not_found",
+        "model_not_supported",
+        "invalid_model",
+        "unknown_model",
+        "unsupported_model",
+        "model_not_allowed",
+        "model_not_enabled",
+        "model_not_available",
+        "model_unavailable",
+    ) or (
         status in (200, 400, 404)
         and not _HTTP_CAT_PARAM_ERR_RE.search(combined)
         and _HTTP_CAT_MODEL_UNSUPPORTED_RE.search(combined)

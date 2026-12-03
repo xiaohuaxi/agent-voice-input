@@ -8140,8 +8140,21 @@ class V092aInflightCancelAndConcurrentStage2Tests(unittest.TestCase):
             _LocalResponsesServer.send_json(handler, 200, {"choices": [{"message": {"content": "干净响应"}}]})
 
         srv_ka = _LocalResponsesServer(responder=ka_responder)
+        loopback_no_proxy_env = {
+            "HTTP_PROXY": "",
+            "http_proxy": "",
+            "HTTPS_PROXY": "",
+            "https_proxy": "",
+            "ALL_PROXY": "",
+            "all_proxy": "",
+            "NO_PROXY": "127.0.0.1,localhost,::1",
+            "no_proxy": "127.0.0.1,localhost,::1",
+        }
         try:
-            with unittest.mock.patch.object(ssl.SSLSocket, "shutdown", _forbid_ssl_shutdown):
+            with (
+                unittest.mock.patch.dict(os.environ, loopback_no_proxy_env, clear=False),
+                unittest.mock.patch.object(ssl.SSLSocket, "shutdown", _forbid_ssl_shutdown),
+            ):
                 tok = CancelToken()
                 err_box: list[Exception] = []
 
@@ -8162,27 +8175,31 @@ class V092aInflightCancelAndConcurrentStage2Tests(unittest.TestCase):
 
                 th = threading.Thread(target=_bg_req, daemon=True)
                 th.start()
-                self.assertTrue(ka_hang_entered.wait(timeout=2.0))
-                t0 = time.monotonic()
-                self.assertTrue(tok.cancel("cancelled"))
-                th.join(timeout=0.5)
-                self.assertFalse(th.is_alive())
-                self.assertLess((time.monotonic() - t0) * 1000.0, 150.0)
-                self.assertEqual(len(err_box), 1)
-                self.assertFalse(ssl_shutdown_called[0])
+                try:
+                    self.assertTrue(ka_hang_entered.wait(timeout=2.0))
+                    t0 = time.monotonic()
+                    self.assertTrue(tok.cancel("cancelled"))
+                    th.join(timeout=0.5)
+                    self.assertFalse(th.is_alive())
+                    self.assertLess((time.monotonic() - t0) * 1000.0, 150.0)
+                    self.assertEqual(len(err_box), 1)
+                    self.assertFalse(ssl_shutdown_called[0])
 
-                # Next request to same origin on _KEEPALIVE_POOL gets a brand-new connection
-                r2 = urllib_http_transport(
-                    HttpRequest(
-                        url=f"http://127.0.0.1:{srv_ka.port}/v1/chat/completions",
-                        method="POST",
-                        headers={"Content-Type": "application/json"},
-                        body=b"{}",
-                        timeout_sec=3.0,
+                    # Next request to same origin on _KEEPALIVE_POOL gets a brand-new connection
+                    r2 = urllib_http_transport(
+                        HttpRequest(
+                            url=f"http://127.0.0.1:{srv_ka.port}/v1/chat/completions",
+                            method="POST",
+                            headers={"Content-Type": "application/json"},
+                            body=b"{}",
+                            timeout_sec=3.0,
+                        )
                     )
-                )
-                self.assertEqual(r2.status, 200)
-                self.assertEqual(srv_ka.accepted_conns, 2)
+                    self.assertEqual(r2.status, 200)
+                    self.assertEqual(srv_ka.accepted_conns, 2)
+                finally:
+                    ka_release.set()
+                    th.join(timeout=1.0)
         finally:
             ka_release.set()
             _KEEPALIVE_POOL.close_all()

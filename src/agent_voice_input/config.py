@@ -3829,21 +3829,36 @@ def select_asr_provider(cfg: Config, creds: ProviderCredentials) -> str:
     return "dashscope"
 
 
-def _read_codex_models_cache_slugs(env: Mapping[str, str] | None = None) -> list[str]:
+_CODEX_LIGHTWEIGHT_MODEL_RE = re.compile(r"(?:^|[^a-z0-9])(?:mini|luna)(?:$|[^a-z0-9])")
+
+
+def _is_codex_lightweight_model_slug(slug: str) -> bool:
+    return bool(_CODEX_LIGHTWEIGHT_MODEL_RE.search((slug or "").strip().lower()))
+
+
+def read_codex_models_cache(env: Mapping[str, str] | None = None) -> tuple[str, list[str]]:
+    """Read ``$CODEX_HOME/models_cache.json`` and return ``(status, ordered_slugs)``."""
     codex_home = resolve_codex_home_dir(env)
     if codex_home is None:
-        return []
+        return "missing", []
     cache_path = codex_home / "models_cache.json"
     try:
         st = os.stat(cache_path)
-        if not stat.S_ISREG(st.st_mode) or not (0 < st.st_size <= 4_194_304):
-            return []
+    except FileNotFoundError:
+        return "missing", []
+    except OSError:
+        return "unreadable", []
+    if not stat.S_ISREG(st.st_mode):
+        return "missing", []
+    if not (0 < st.st_size <= 4_194_304):
+        return "unreadable", []
+    try:
         data = json.loads(cache_path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        return []
+        return "unreadable", []
     models = data.get("models") if isinstance(data, Mapping) else None
     if not isinstance(models, list):
-        return []
+        return "unreadable", []
     slugs: list[str] = []
     seen: set[str] = set()
     for item in models:
@@ -3852,7 +3867,11 @@ def _read_codex_models_cache_slugs(env: Mapping[str, str] | None = None) -> list
             if s and s not in seen:
                 seen.add(s)
                 slugs.append(s)
-    return slugs
+    return "ok", slugs
+
+
+def _read_codex_models_cache_slugs(env: Mapping[str, str] | None = None) -> list[str]:
+    return read_codex_models_cache(env)[1]
 
 
 def resolve_codex_default_model(cfg: Config, env: Mapping[str, str] | None = None) -> str:
@@ -3870,8 +3889,7 @@ def resolve_codex_default_model(cfg: Config, env: Mapping[str, str] | None = Non
         if cand in slug_set:
             return cand
     for s in ordered_slugs:
-        low = s.lower()
-        if "mini" in low or "luna" in low:
+        if _is_codex_lightweight_model_slug(s):
             return s
     return CODEX_PUBLIC_FALLBACK_MODELS[0]
 

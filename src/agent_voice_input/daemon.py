@@ -303,7 +303,7 @@ class VoiceInputDaemon:
     PIPELINE_MAX_CONCURRENCY: int = PIPELINE_MAX_CONCURRENCY
     MAX_STAGE2_CONCURRENCY: int = MAX_STAGE2_CONCURRENCY
     _origin_resolve_timeout_sec: float = 4.0
-    _STARTUP_HUD_DELAY_SEC: float = 0.3
+    _STARTUP_HUD_DELAY_SEC: float = 1.2
     _CTRL_TRIGGER_QUEUE_MAXLEN: int = 32
     _IDLE_HOLD_HINT_COOLDOWN_SEC: float = 60.0
     _IDLE_HOLD_HINT_MAX_COUNT: int = 3
@@ -2810,6 +2810,8 @@ class VoiceInputDaemon:
         for prev in self._pipeline_tasks:
             if prev is task:
                 return True
+            if prev.cancel_token.is_cancelled():
+                continue
             if not prev.commit_done:
                 return False
         return True
@@ -3412,6 +3414,16 @@ class VoiceInputDaemon:
                 hw_status = hw_summary.as_safe_counts_dict()
             except Exception:
                 hw_status = None
+            if isinstance(self.platform, LinuxPlatform):
+                from .linux_hotkeys import describe_linux_hotkey_status
+
+                hotkey_status = describe_linux_hotkey_status(self.env, scope=self.cfg.hotkey.scope)
+            else:
+                hotkey_status = {
+                    "key": self.cfg.hotkey.key,
+                    "trigger_mode": self.cfg.hotkey.trigger_mode,
+                    "scope": self.cfg.hotkey.scope,
+                }
             return build_daemon_status_response(
                 runtime_dir=self.runtime_dir,
                 req=req,
@@ -3428,11 +3440,7 @@ class VoiceInputDaemon:
                 mem_recent_results=mem_snap,
                 hotwords=hw_status,
                 archive=format_archive_status_dict(self.cfg.archive),
-                hotkey={
-                    "key": self.cfg.hotkey.key,
-                    "trigger_mode": self.cfg.hotkey.trigger_mode,
-                    "scope": self.cfg.hotkey.scope,
-                },
+                hotkey=hotkey_status,
                 config_sig=self.config_sig,
                 config_path=self.config_path,
             )

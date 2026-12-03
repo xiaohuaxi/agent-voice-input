@@ -1705,7 +1705,7 @@ class AgyOptInTipCliTests(unittest.TestCase):
                 encoding="utf-8",
             )
             txt_unready_cg = _run_init("unready_codex", extra_env={"CODEX_HOME": str(codex_dir)})
-            self.assertIn("Refiner   codex", txt_unready_cg)
+            self.assertIn("Refiner   auto -> codex", txt_unready_cg)
             self.assertNotIn("local 'agy' CLI detected", txt_unready_cg)
 
             # 3. asr_ready + auto -> off + agy -> Tip emitted, Note does not repeat agy parenthetical

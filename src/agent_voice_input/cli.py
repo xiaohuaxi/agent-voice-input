@@ -31,9 +31,10 @@ def _render_init_config_toml(
         "# For all options & advanced tuning, see config.example.toml\n\n"
         "[hotkey]\n"
         '# Default: "RCommand" on MacBook built-in keyboards, "RControl" on desktop Macs & Windows/WSL2\n'
+        '# Native Linux desktop (GNOME/KDE) ignores `key` / `trigger_mode` below and uses desktop shortcuts via `agent-voice-input hotkey setup` (default `F9` / `Shift+F9`)\n'
         '# Also supports "ROption"/"RAlt", "Fn" (macOS), "F13".."F20", etc. (avoid ROption w/ Doubao IME, Fn w/ Globe key, RShift w/ CN IME)\n'
         f'key = "{hotkey}"\n\n'
-        '# "tap_toggle" (tap <=0.5s to start/stop, hold 0.8s to cancel) | "ptt" (hold to speak)\n'
+        '# macOS & Windows/WSL2 trigger mode: "tap_toggle" (tap <=0.5s to start/stop, hold 0.8s to cancel) | "ptt" (hold to speak)\n'
         'trigger_mode = "tap_toggle"\n\n'
         "[asr]\n"
         '# "auto" selects the first configured API key: dashscope -> doubao -> deepseek -> openai -> gemini -> groq -> openrouter -> siliconflow\n'
@@ -178,7 +179,7 @@ def _add_common_flags(p: argparse.ArgumentParser, *, is_sub: bool = False) -> No
     p.add_argument(
         "--hotkey",
         dest="hotkey",
-        help="Override global hotkey (e.g. RCommand, RControl, ROption, F18)",
+        help="Override global hotkey on macOS & Windows/WSL2 (e.g. RCommand, RControl, ROption, F18; native Linux uses 'hotkey setup')",
         **kw,
     )
     p.add_argument(
@@ -240,19 +241,14 @@ def _cred_label(item: Any, placeholder_keys: Collection[str] = ()) -> str:
 
 
 def _check_codex_model(model: str, env: dict[str, str]) -> str:
-    from .config import resolve_codex_home_dir
+    from .config import read_codex_models_cache
 
-    codex_home = resolve_codex_home_dir(env)
-    if codex_home is None:
+    status, slugs = read_codex_models_cache(env)
+    if status == "missing":
         return "models_cache.json not found"
-    cache = codex_home / "models_cache.json"
-    if not cache.is_file():
-        return "models_cache.json not found"
-    try:
-        slugs = {m.get("slug") for m in (json.loads(cache.read_text(encoding="utf-8")).get("models") or []) if isinstance(m, dict)}
-        return "present in models_cache.json" if model in slugs else f"NOT in models_cache.json ({model})"
-    except Exception:
+    if status != "ok":
         return "unreadable models_cache.json"
+    return "present in models_cache.json" if model in slugs else f"NOT in models_cache.json ({model})"
 
 
 def _is_macos_modifier_hotkey(raw_key: str) -> bool:
@@ -544,6 +540,7 @@ def _format_pipeline_rows(
     cfg: Config | None = None,
     creds: ProviderCredentials | None = None,
     include_effort: bool = False,
+    show_auto_source: bool = False,
 ) -> list[str]:
     if not isinstance(pipeline, Mapping) or not pipeline:
         return []
@@ -588,10 +585,17 @@ def _format_pipeline_rows(
         if ref.get("bypassed"):
             r_txt = "bypassed (single-hop ASR)"
         elif r_prov == "off":
-            r_txt = "off" if raw_prov == "off" else "off (no Stage 2 credentials)"
+            if raw_prov == "off":
+                r_txt = "off"
+            elif show_auto_source and raw_prov == "auto":
+                r_txt = "auto -> off (no Stage 2 credentials)"
+            else:
+                r_txt = "off (no Stage 2 credentials)"
         else:
             r_base = f"{r_prov} / {r_model}" if (r_prov and r_model) else (r_prov or r_model)
             r_notes: list[str] = []
+            if show_auto_source and raw_prov == "auto" and r_prov:
+                r_notes.append(f"auto -> {r_prov}")
             if ref.get("ready") is False:
                 if r_prov == "agy":
                     r_notes.append("agy CLI not found")
@@ -631,6 +635,66 @@ def _format_pipeline_rows(
             rows.append(_kv_line("Refiner", r_txt))
 
     return rows
+
+
+def _format_init_unready_refiner_row(
+    pipe: Mapping[str, Any],
+    *,
+    cfg: Config,
+    creds: ProviderCredentials,
+) -> str | None:
+    """Format the ``Refiner`` line during ``init`` when Stage 1 ASR is not ready yet."""
+    ref_info = pipe.get("refiner")
+    if not isinstance(ref_info, Mapping):
+        return None
+    raw_prov = str(ref_info.get("configured_provider") or "").strip()
+    r_prov = str(ref_info.get("provider") or "").strip()
+    r_model = str(ref_info.get("model") or "").strip()
+    if ref_info.get("bypassed"):
+        return _kv_line("Refiner", "bypassed (single-hop ASR)")
+    if not r_prov:
+        return None
+    prov_lbl = f"auto -> {r_prov}" if raw_prov == "auto" else r_prov
+    if r_prov == "off":
+        if raw_prov == "off":
+            return _kv_line("Refiner", "off (disabled in config)")
+        return _kv_line(
+            "Refiner",
+            "auto -> off (no Stage 2 credentials yet; adding a Stage 1 key below may also enable Stage 2)",
+        )
+    base = f"{prov_lbl} / {r_model}" if r_model else prov_lbl
+    if ref_info.get("ready") is False:
+        if r_prov == "agy":
+            return _kv_line("Refiner", f"{base} (agy CLI not found)")
+        if r_prov == "codex":
+            return _kv_line("Refiner", f"{base} (not logged in; run 'codex login' or switch [refiner].provider)")
+        return _kv_line("Refiner", f"{base} (missing API key)")
+    if r_prov == "codex":
+        auth_mode = str(ref_info.get("auth_mode") or "").strip()
+        if auth_mode == "chatgpt":
+            return _kv_line(
+                "Refiner",
+                f"{base} (local ChatGPT/Codex login detected — reuses your Codex plan/quota; "
+                "add 1 Stage 1 speech key, or switch [refiner].provider if quota is unavailable)",
+            )
+        return _kv_line("Refiner", f"{base} (local login ready — just add 1 Stage 1 speech key)")
+    src_note = ""
+    if r_prov == "agy":
+        src_note = "local agy CLI login"
+    elif cfg.refiner.api_key_env.strip():
+        src_note = (
+            creds.refiner_custom.source_env
+            if creds.refiner_custom is not None
+            else cfg.refiner.api_key_env.strip()
+        )
+    elif r_prov == "openai-compatible":
+        src_note = creds.openai.source_env if creds.openai is not None else "loopback"
+    else:
+        r_item = creds.for_provider(r_prov)
+        if r_item is not None:
+            src_note = r_item.source_env
+    tail = f"{src_note} — add 1 Stage 1 speech key" if src_note else "add 1 Stage 1 speech key"
+    return _kv_line("Refiner", f"{base} ({tail})")
 
 
 def _parse_integrate_cli_targets(raw_cli: list[str] | None) -> str | list[str]:
@@ -1473,7 +1537,6 @@ def _cmd_init(
     if ph_state.refiner_key or inv_state.refiner_key:
         pipe["refiner"]["ready"] = False
     asr_ready = bool(pipe["asr"]["ready"])
-    codex_mode = detect_codex_local_auth_mode(eff_env)
     agy_tip = _format_agy_opt_in_tip(pipe, cfg=eff_cfg, env=eff_env)
 
     cfg_flag = f" --config {shlex.quote(cli_cfg_str)}" if cli_cfg_str else ""
@@ -1483,7 +1546,7 @@ def _cmd_init(
             print(_kv_line("Status", "Stage 1 key found, but host dependency missing (see Warning above)"))
         else:
             print(_kv_line("Status", "ready out of the box (local check; run 'doctor --ping' to verify connectivity)"))
-        for row in _format_pipeline_rows(pipe, cfg=eff_cfg, creds=creds):
+        for row in _format_pipeline_rows(pipe, cfg=eff_cfg, creds=creds, show_auto_source=True):
             print(row)
         ref_info = pipe.get("refiner") if isinstance(pipe.get("refiner"), Mapping) else {}
         if (
@@ -1525,21 +1588,8 @@ def _cmd_init(
                     "Stage 1 speech — still add 1 Stage 1 speech key below.",
                 )
             )
-        if codex_mode == "chatgpt":
-            print(
-                _kv_line(
-                    "Refiner",
-                    "codex (local ChatGPT/Codex login detected — reuses your Codex plan/quota; "
-                    "add 1 Stage 1 speech key, or switch [refiner].provider if quota is unavailable)",
-                )
-            )
-        elif codex_mode != "none":
-            print(
-                _kv_line(
-                    "Refiner",
-                    "codex (local login ready — just add 1 Stage 1 speech key)",
-                )
-            )
+        if ref_row := _format_init_unready_refiner_row(pipe, cfg=eff_cfg, creds=creds):
+            print(ref_row)
         if agy_tip:
             print(_kv_line("Tip", agy_tip))
         pad = " " * _KV_LABEL_WIDTH
@@ -4716,7 +4766,17 @@ def _run_wav_or_live(
                 miss_msg += f" (saved: {res.saved_audio}; recover via 'agent-voice-input retry')"
             print(miss_msg, file=sys.stderr)
         if dry_run and res.asr:
+            from .daemon_pipeline import sanitize_model_display
+
             fb = f" fallback={res.refined.used_fallback}" if (res.refined and res.refined.used_fallback) else ""
+            rsn_tag = ""
+            if res.refined and (
+                (res.refined.used_fallback and res.refined.used_fallback != "single_hop_passthrough")
+                or res.refined.warning
+            ):
+                safe_rsn = _format_safe_refiner_warning(res.refined.warning)
+                if safe_rsn:
+                    rsn_tag = f" reason={safe_rsn}"
             tok_tag = ""
             if res.refined and res.refined.input_tokens is not None:
                 c_tok = res.refined.cached_input_tokens
@@ -4725,7 +4785,16 @@ def _run_wav_or_live(
                     tok_tag = f" tokens={res.refined.input_tokens}(cached={c_tok},{pct:.0f}%)"
                 else:
                     tok_tag = f" tokens={res.refined.input_tokens}"
-            r_tag = f"{res.refined.provider}/{res.refined.model} {res.refined.latency_ms}ms{fb}{tok_tag}" if res.refined else "off"
+            if res.refined:
+                safe_mod = sanitize_model_display(
+                    res.refined.model,
+                    redact_fn=lambda s: redact_secrets(
+                        s, env, cfg=cfg, extra_secrets=creds_ok.all_secret_values()
+                    ),
+                )
+                r_tag = f"{res.refined.provider}/{safe_mod} {res.refined.latency_ms}ms{fb}{rsn_tag}{tok_tag}"
+            else:
+                r_tag = "off"
             ch_tag = f" chunks={res.asr_chunks}" if res.asr_chunks > 1 else ""
             print(
                 f"[session] {res.session.session_key if res.session else 'none'}\n"
@@ -4908,6 +4977,7 @@ def _format_start_hotkey_row(
     *,
     hotkey_ready: bool = True,
     warming_up: bool = False,
+    linux_hotkey: Mapping[str, Any] | None = None,
 ) -> tuple[str, str] | None:
     if not hotkey_ready:
         if warming_up:
@@ -4915,6 +4985,22 @@ def _format_start_hotkey_row(
         return (
             "Hotkey",
             "unavailable (fix warning above, then run 'agent-voice-input restart')",
+        )
+    if isinstance(linux_hotkey, Mapping):
+        toggle_key = str(linux_hotkey.get("key") or "").strip()
+        cancel_key = str(linux_hotkey.get("cancel_key") or "").strip()
+        desktop = str(linux_hotkey.get("desktop") or "").strip()
+        if linux_hotkey.get("configured") and toggle_key:
+            cancel_part = f" ({cancel_key} to cancel)" if cancel_key else ""
+            return ("Hotkey", f"press {toggle_key} to start/stop{cancel_part}")
+        if linux_hotkey.get("manual_required") or desktop not in ("gnome", "kde"):
+            return (
+                "Hotkey",
+                "bind a desktop shortcut to 'agent-voice-input toggle' (run 'agent-voice-input hotkey status' for commands)",
+            )
+        return (
+            "Hotkey",
+            "not configured (run 'agent-voice-input hotkey setup' to register a desktop shortcut, or trigger via 'agent-voice-input toggle')",
         )
     hotkey = (cfg.hotkey.key or "RControl").strip() or "RControl"
     mode = (cfg.hotkey.trigger_mode or "tap_toggle").strip().lower()
@@ -5383,7 +5469,18 @@ def _cmd_start(
                                 "then run 'agent-voice-input restart'",
                             )
                         )
-                    if hk_row := _format_start_hotkey_row(cfg, hotkey_ready=hotkey_ok):
+                    linux_hk: Mapping[str, Any] | None = None
+                    if sys.platform == "linux" and not is_wsl_host:
+                        live_hk = st.get("hotkey")
+                        if isinstance(live_hk, Mapping) and live_hk.get("backend") == "linux_desktop":
+                            linux_hk = live_hk
+                        else:
+                            from .linux_hotkeys import describe_linux_hotkey_status
+
+                            linux_hk = describe_linux_hotkey_status(env, scope=cfg.hotkey.scope)
+                    if hk_row := _format_start_hotkey_row(
+                        cfg, hotkey_ready=hotkey_ok, linux_hotkey=linux_hk
+                    ):
                         print(_kv_line(hk_row[0], hk_row[1]))
                     if (
                         asr_ready
@@ -5393,18 +5490,28 @@ def _cmd_start(
                         and not (rt_dir / DIAG_FILENAME).exists()
                         and not (rt_dir / _LEGACY_DIAG_FILENAME).exists()
                     ):
-                        hk = (cfg.hotkey.key or "RControl").strip() or "RControl"
-                        verb = (
-                            "hold"
-                            if (cfg.hotkey.trigger_mode or "tap_toggle").strip().lower() == "ptt"
-                            else "tap"
-                        )
-                        print(
-                            _kv_line(
-                                "Tip",
-                                f"{verb} {hk} to test live, or run 'agent-voice-input once --duration 4 --dry-run'",
+                        if linux_hk is not None:
+                            tkey = str(linux_hk.get("key") or "").strip()
+                            if linux_hk.get("configured") and tkey:
+                                tip_msg = f"press {tkey} to test live, or run 'agent-voice-input once --duration 4 --dry-run'"
+                            elif linux_hk.get("desktop") in ("gnome", "kde"):
+                                tip_msg = "run 'agent-voice-input hotkey setup' to register a desktop shortcut, or run 'agent-voice-input toggle'"
+                            else:
+                                tip_msg = "trigger via your desktop shortcut or 'agent-voice-input toggle', or run 'agent-voice-input once --duration 4 --dry-run'"
+                            print(_kv_line("Tip", tip_msg))
+                        else:
+                            hk = (cfg.hotkey.key or "RControl").strip() or "RControl"
+                            verb = (
+                                "hold"
+                                if (cfg.hotkey.trigger_mode or "tap_toggle").strip().lower() == "ptt"
+                                else "tap"
                             )
-                        )
+                            print(
+                                _kv_line(
+                                    "Tip",
+                                    f"{verb} {hk} to test live, or run 'agent-voice-input once --duration 4 --dry-run'",
+                                )
+                            )
                 for tip_line in _format_integrate_tip_lines(env):
                     print(tip_line)
                 if agy_tip := _format_agy_opt_in_tip(pipe_info, cfg=cfg, env=env):
@@ -6663,7 +6770,7 @@ def _build_parser() -> argparse.ArgumentParser:
         "--hotkey",
         dest="hotkey",
         default=argparse.SUPPRESS,
-        help="Initial global hotkey to write into config.toml (auto-selects RCommand on MacBook, else RControl)",
+        help="Initial global hotkey for macOS & Windows/WSL2 in config.toml (auto-selects RCommand on MacBook, else RControl; native Linux desktop uses 'hotkey setup', default F9)",
     )
     p_init.add_argument(
         "-f",
@@ -7122,8 +7229,55 @@ def _recover_parsed_text_args(args: argparse.Namespace) -> None:
             setattr(args, attr, _recover_utf8_surrogates(val))
 
 
+_SAFE_HTTP_ERROR_CATEGORIES: frozenset[str] = frozenset(
+    {
+        "unauthorized",
+        "quota_exceeded",
+        "model_not_found",
+        "forbidden",
+        "rate_limited",
+        "context_length_exceeded",
+        "payload_too_large",
+        "not_found",
+        "bad_request",
+        "timeout",
+        "server_error",
+        "non_json",
+        "upstream_error",
+    }
+)
+_SAFE_HTTP_SUMMARY_RE = re.compile(r"\bHTTP\s+([1-5]\d{2})\s*\(([a-z_]+)\)")
+_SAFE_REFINER_REASON_MAP: dict[str, str] = {
+    "missing_key": "missing_key",
+    "auth": "auth_error",
+    "quota": "quota_or_rate_limit",
+    "model": "model_not_found",
+    "timeout": "timeout_or_network",
+}
+
+
+def _format_safe_refiner_warning(raw_warning: Any) -> str:
+    """Map a refiner warning string strictly to a whitelisted safe reason (never echoes raw prose)."""
+    txt = str(raw_warning or "").strip()
+    if not txt:
+        return ""
+    if m := _SAFE_HTTP_SUMMARY_RE.search(txt):
+        status_code, cat = m.group(1), m.group(2)
+        if cat in _SAFE_HTTP_ERROR_CATEGORIES:
+            return f"HTTP {status_code} ({cat})"
+    low = txt.lower()
+    if "protocol block" in low or "echoed protocol" in low:
+        return "protocol_echo"
+    from .hud import _classify_upstream_error
+
+    kind = _classify_upstream_error(txt)
+    return _SAFE_REFINER_REASON_MAP.get(kind, "refiner_error")
+
+
 def _format_last_result_brief(rec: Mapping[str, Any]) -> str:
     """Render a strictly text-free, single-line numeric/status summary for a local diagnostic record."""
+    from .daemon_pipeline import sanitize_model_display
+
     seq = rec.get("seq_id")
     prefix = f"#{seq}" if seq is not None else "#-"
     ok_lbl = (
@@ -7144,8 +7298,15 @@ def _format_last_result_brief(rec: Mapping[str, Any]) -> str:
     if isinstance(tot_ms, (int, float)) and not isinstance(tot_ms, bool):
         parts.append(f"{int(round(tot_ms))}ms")
     fb = str(rec.get("refiner_fallback") or "").strip()
-    if fb and fb != "single_hop_passthrough":
-        parts.append(f"fallback={fb}")
+    raw_warn = str(rec.get("refiner_warning") or "").strip()
+    if (fb and fb != "single_hop_passthrough") or raw_warn:
+        if fb and fb != "single_hop_passthrough":
+            parts.append(f"fallback={fb}")
+        safe_mod = sanitize_model_display(rec.get("refiner_model"))
+        if safe_mod:
+            parts.append(f"model={safe_mod}")
+        if safe_rsn := _format_safe_refiner_warning(raw_warn):
+            parts.append(f"reason={safe_rsn}")
     return " ".join(parts)
 
 
@@ -7180,7 +7341,40 @@ def _format_status_human(
             lines.extend(_format_pipeline_rows(pipe, cfg=cfg, creds=creds, include_effort=True))
 
         live_hk = resp.get("hotkey")
-        if isinstance(live_hk, Mapping) and live_hk:
+        if isinstance(live_hk, Mapping) and live_hk.get("backend") == "linux_desktop":
+            desktop = str(live_hk.get("desktop") or "").strip()
+            desk_lbl = (
+                "KDE Plasma"
+                if desktop == "kde"
+                else ("GNOME" if desktop == "gnome" else (desktop or "Linux desktop"))
+            )
+            scope = (
+                str(live_hk.get("scope") or "").strip().lower()
+                or ((cfg.hotkey.scope or "").strip().lower() if cfg is not None else "")
+                or "all"
+            )
+            toggle_key = str(live_hk.get("key") or "").strip()
+            cancel_key = str(live_hk.get("cancel_key") or "").strip()
+            if live_hk.get("configured") and toggle_key:
+                cancel_part = f", cancel={cancel_key}" if cancel_key else ""
+                lines.append(
+                    _kv_line("Hotkey", f"{toggle_key} ({desk_lbl} shortcut{cancel_part}, scope={scope})")
+                )
+            elif live_hk.get("manual_required") or desktop not in ("gnome", "kde"):
+                lines.append(
+                    _kv_line(
+                        "Hotkey",
+                        f"desktop shortcut / CLI 'toggle' ({desk_lbl}, scope={scope}; run 'agent-voice-input hotkey status' for commands)",
+                    )
+                )
+            else:
+                lines.append(
+                    _kv_line(
+                        "Hotkey",
+                        f"not configured ({desk_lbl}; run 'agent-voice-input hotkey setup')",
+                    )
+                )
+        elif isinstance(live_hk, Mapping) and live_hk:
             hk = (
                 str(live_hk.get("key") or "").strip()
                 or ((cfg.hotkey.key or "").strip() if cfg is not None else "")

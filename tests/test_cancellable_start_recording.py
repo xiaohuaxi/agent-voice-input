@@ -491,9 +491,10 @@ class TestWslCancellableStartRecording(unittest.TestCase):
                 self.assertEqual(discard_calls, [], "must not discard when rec_start was never sent")
                 self.assertEqual(pulse_calls, [], "must not fall back to Pulse when cancelled")
                 self.assertFalse(plat.is_recording)
-                _assert_pid_dead(self, shim_pid)
             finally:
                 plat.close()
+            # Closing the platform must still cleanly reap the background-spawning shim (no orphan).
+            _assert_pid_dead(self, shim_pid)
 
     def test_wsl_cancel_on_rec_start_ok_race_enqueues_discard_and_raises(self) -> None:
         reply_sent = threading.Event()

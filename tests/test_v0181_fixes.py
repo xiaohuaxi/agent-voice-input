@@ -1269,7 +1269,7 @@ class TestOobeFixesV0181(unittest.TestCase):
             self.assertIn("agent-voice-input init", txt)
             self.assertIn("personal.txt", txt)
             self.assertIn("Warning   ffmpeg not found", txt)
-            self.assertIn("Hotkey    tap RControl", txt)
+            self.assertIn("Hotkey    bind a desktop shortcut to 'agent-voice-input toggle'", txt)
 
     def test_macos_ssh_warning_convergence_keeps_authorized_semantics(self) -> None:
         # classify_macos_mic_permission keeps authorized -> None even with SSH env

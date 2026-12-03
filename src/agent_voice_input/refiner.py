@@ -22,7 +22,7 @@ import stat
 import subprocess
 import threading
 import time
-from typing import Any, Callable, Mapping, Sequence
+from typing import Any, Callable, Collection, Mapping, Sequence
 import urllib.parse
 import urllib.request
 import uuid
@@ -111,6 +111,7 @@ from .config import (
     VALID_EFFORTS,
     VALID_REFINER_PROVIDERS,
     _host_matches_domain,
+    _is_codex_lightweight_model_slug,
     _read_codex_models_cache_slugs,
     classify_codex_auth_json,
     ensure_secure_dir,
@@ -239,7 +240,7 @@ class _RefinerAttemptError(RuntimeError):
         is_concurrency_limit: bool = False,
         http_status: int | None = None,
         error_code: str = "",
-        model_unsupported: bool = False,
+        model_unsupported: bool | None = None,
     ) -> None:
         super().__init__(message)
         self.retry_kind = retry_kind
@@ -415,8 +416,8 @@ def _is_codex_model_unsupported_text(
 def _is_codex_model_unsupported_error(err: _RefinerAttemptError) -> bool:
     if err.http_status not in (400, 404, None):
         return False
-    if err.model_unsupported:
-        return True
+    if err.model_unsupported is not None:
+        return bool(err.model_unsupported)
     return _is_codex_model_unsupported_text(err.http_status, err.error_code, str(err))
 
 
@@ -2006,9 +2007,17 @@ class OpenAIResponsesRefiner(BaseRefiner):
     def _select_request_model(self) -> str:
         return self.cfg.refiner.effective_model(self.provider_name)
 
-    def _maybe_switch_fallback_model(self, err: _RefinerAttemptError, current_model: str) -> str | None:
-        _ = (err, current_model)
+    def _maybe_switch_fallback_model(
+        self,
+        err: _RefinerAttemptError,
+        current_model: str,
+        tried_models: Collection[str] = (),
+    ) -> str | None:
+        _ = (err, current_model, tried_models)
         return None
+
+    def _remember_succeeded_fallback_model(self, model: str, identity_key: str) -> None:
+        _ = (model, identity_key)
 
     def refine(
         self,
@@ -2120,15 +2129,20 @@ class OpenAIResponsesRefiner(BaseRefiner):
                 body_box[0] = _encode_body(new_auth, model_box[0])
             auth_box[0] = new_auth
 
+        tried_models: set[str] = {model_box[0]}
+        switched_to_box: list[str] = [""]
+
         def _switch_model(err: _RefinerAttemptError) -> bool:
-            fb_mod = self._maybe_switch_fallback_model(err, model_box[0])
+            fb_mod = self._maybe_switch_fallback_model(err, model_box[0], tried_models=tried_models)
             if not fb_mod:
                 return False
+            tried_models.add(fb_mod)
+            switched_to_box[0] = fb_mod
             model_box[0] = fb_mod
             body_box[0] = _encode_body(auth_box[0], fb_mod)
             return True
 
-        return _run_refiner_retry_loop(
+        res = _run_refiner_retry_loop(
             cfg=self.cfg,
             env=self.env,
             provider_name=self.provider_name,
@@ -2167,6 +2181,9 @@ class OpenAIResponsesRefiner(BaseRefiner):
             cancel_token=cancel_token,
             has_vocabulary_hints=bool(vocabulary_hints.strip()),
         )
+        if not res.used_fallback and switched_to_box[0] and res.model == switched_to_box[0]:
+            self._remember_succeeded_fallback_model(res.model, auth_box[0].identity_key)
+        return res
 
     def evict_connections(self) -> int:
         return self._pool.evict_all()
@@ -2264,11 +2281,17 @@ class CodexRefiner(OpenAIResponsesRefiner):
                 return self._runtime_fallback_model
         return resolve_codex_default_model(self.cfg, self.env if self._explicit_env else None)
 
-    def _pick_runtime_fallback_model(self, failed_model: str) -> str:
+    def _pick_runtime_fallback_model(
+        self,
+        failed_model: str,
+        *,
+        exclude: Collection[str] = (),
+    ) -> str:
+        excluded = set(exclude) | {failed_model}
         slugs = [
             s
             for s in _read_codex_models_cache_slugs(self.env if self._explicit_env else None)
-            if s != failed_model
+            if s not in excluded
         ]
         if slugs:
             slug_set = set(slugs)
@@ -2276,24 +2299,39 @@ class CodexRefiner(OpenAIResponsesRefiner):
                 if cand in slug_set:
                     return cand
             for s in slugs:
-                if "mini" in s.lower() or "luna" in s.lower():
+                if _is_codex_lightweight_model_slug(s):
                     return s
         for cand in CODEX_PUBLIC_FALLBACK_MODELS:
-            if cand != failed_model:
+            if cand not in excluded:
                 return cand
-        return CODEX_PUBLIC_FALLBACK_MODELS[0]
+        return ""
 
-    def _maybe_switch_fallback_model(self, err: _RefinerAttemptError, current_model: str) -> str | None:
+    def _maybe_switch_fallback_model(
+        self,
+        err: _RefinerAttemptError,
+        current_model: str,
+        tried_models: Collection[str] = (),
+    ) -> str | None:
         if self.cfg.refiner.has_explicit_model("codex") or not _is_codex_model_unsupported_error(err):
             return None
+        tried = set(tried_models) | {current_model}
         with self._state_lock:
             if self._runtime_fallback_model:
-                return self._runtime_fallback_model if current_model != self._runtime_fallback_model else None
-            fb = self._pick_runtime_fallback_model(current_model)
-            if not fb or fb == current_model:
+                if current_model == self._runtime_fallback_model:
+                    self._runtime_fallback_model = ""
+                elif self._runtime_fallback_model not in tried:
+                    return self._runtime_fallback_model
+            fb = self._pick_runtime_fallback_model(current_model, exclude=tried)
+            if not fb or fb in tried:
                 return None
-            self._runtime_fallback_model = fb
             return fb
+
+    def _remember_succeeded_fallback_model(self, model: str, identity_key: str) -> None:
+        if self.cfg.refiner.has_explicit_model("codex") or not model:
+            return
+        with self._state_lock:
+            if not self._last_identity_key or self._last_identity_key == identity_key:
+                self._runtime_fallback_model = model
 
     def _resolve_auth_json_path(self) -> Path | None:
         ch = self._resolve_codex_home()

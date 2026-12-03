@@ -278,6 +278,8 @@ class KeepAlivePoolAndBoundedDnsTests(unittest.TestCase):
                 side_effect=AssertionError("blocking socket.gethostbyname must not be called"),
             ),
         ):
+            # Ensure a host-provided lowercase no_proxy cannot shadow the uppercase NO_PROXY under test.
+            os.environ.pop("no_proxy", None)
             self.assertEqual(_resolve_system_proxy_key("https", "127.0.0.1", 443), "")
             self.assertEqual(_resolve_system_proxy_key("https", "api.internal.corp", 443), "")
             self.assertEqual(_resolve_system_proxy_key("https", "dashscope.aliyuncs.com", 443), "")
@@ -334,7 +336,18 @@ class KeepAlivePoolAndBoundedDnsTests(unittest.TestCase):
         th = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
         th.start()
         try:
+            loopback_no_proxy_env = {
+                "HTTP_PROXY": "",
+                "http_proxy": "",
+                "HTTPS_PROXY": "",
+                "https_proxy": "",
+                "ALL_PROXY": "",
+                "all_proxy": "",
+                "NO_PROXY": "127.0.0.1,localhost,::1",
+                "no_proxy": "127.0.0.1,localhost,::1",
+            }
             with (
+                mock.patch.dict(os.environ, loopback_no_proxy_env, clear=False),
                 mock.patch(
                     "urllib.request.proxy_bypass",
                     side_effect=AssertionError("blocking proxy_bypass called during keepalive request"),

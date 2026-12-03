@@ -577,18 +577,22 @@ def _sanitize_archive_status(raw: Mapping[str, Any] | None) -> dict[str, Any] | 
     }
 
 
-def _sanitize_hotkey_status(raw: Mapping[str, Any] | str | None) -> dict[str, str] | None:
+def _sanitize_hotkey_status(raw: Mapping[str, Any] | str | None) -> dict[str, Any] | None:
     """Whitelist safe hotkey summary fields for daemon ``status``."""
     if isinstance(raw, str):
         key = raw.strip()
         return {"key": key} if key else None
     if not isinstance(raw, Mapping):
         return None
-    out: dict[str, str] = {}
-    for field in ("key", "trigger_mode", "scope"):
+    out: dict[str, Any] = {}
+    for field in ("key", "cancel_key", "trigger_mode", "scope", "backend", "desktop", "session_kind"):
         val = raw.get(field)
         if isinstance(val, str) and val.strip():
             out[field] = val.strip()
+    for bfield in ("configured", "manual_required"):
+        bval = raw.get(bfield)
+        if isinstance(bval, bool):
+            out[bfield] = bval
     return out if out else None
 
 

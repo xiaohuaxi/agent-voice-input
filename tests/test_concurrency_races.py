@@ -3070,21 +3070,63 @@ class TestBatch1BConcurrencyFixes(unittest.TestCase):
             enqueue_dt = time.monotonic() - t0
             self.assertLess(enqueue_dt, 0.6, f"HUD + hud_level burst must never block callers ({enqueue_dt:.3f}s)")
 
-            # Now drain the filler bytes so the shim writer flushes its FIFO cleanly before quit.
+            # Drain exactly the filler bytes (never swallowing leading JSON frames), then consume
+            # from r_fd on the main thread until the final "hide" HUD frame arrives so 8 KiB Linux
+            # pipes (under pipe-user-pages-soft) never stall before bridge.close().
             drained = 0
             while drained < filled:
-                drained += len(os.read(r_fd, 65536))
-            bridge.close()
+                chunk = os.read(r_fd, min(65536, filled - drained))
+                if not chunk:
+                    break
+                drained += len(chunk)
+            self.assertEqual(drained, filled)
 
             raw_chunks: list[bytes] = []
-            while True:
-                try:
-                    data = os.read(r_fd, 65536)
+            line_buf = b""
+            saw_hide = False
+            read_deadline = time.monotonic() + 3.0
+            while not saw_hide and time.monotonic() < read_deadline:
+                rem = max(0.0, read_deadline - time.monotonic())
+                ready, _, _ = select.select([r_fd], [], [], min(0.05, rem))
+                if not ready:
+                    continue
+                while True:
+                    try:
+                        data = os.read(r_fd, 65536)
+                    except BlockingIOError:
+                        break
                     if not data:
                         break
                     raw_chunks.append(data)
+                    line_buf += data
+                    while b"\n" in line_buf:
+                        raw_ln, line_buf = line_buf.split(b"\n", 1)
+                        txt_ln = raw_ln.decode("utf-8", errors="replace").strip()
+                        if not txt_ln:
+                            continue
+                        try:
+                            parsed = json.loads(txt_ln)
+                        except ValueError:
+                            continue
+                        if parsed.get("cmd") == "hud" and parsed.get("state") == "hide":
+                            saw_hide = True
+                    if saw_hide:
+                        break
+            self.assertTrue(saw_hide, "writer must deliver final hide HUD frame within timeout")
+            bridge.close()
+
+            tail_deadline = time.monotonic() + 0.5
+            while time.monotonic() < tail_deadline:
+                try:
+                    data = os.read(r_fd, 65536)
                 except BlockingIOError:
+                    ready, _, _ = select.select([r_fd], [], [], 0.02)
+                    if not ready:
+                        break
+                    continue
+                if not data:
                     break
+                raw_chunks.append(data)
             msgs = [json.loads(ln) for ln in b"".join(raw_chunks).decode("utf-8").splitlines() if ln.strip()]
             hud_states = [m["state"] for m in msgs if m.get("cmd") == "hud"]
             lvl_cmds = [m for m in msgs if m.get("cmd") == "hud_level"]

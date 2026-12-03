@@ -352,6 +352,10 @@ def _classify_upstream_error(text: str) -> str:
         for tok in (
             "not found",
             "model_not_found",
+            "model_not_supported",
+            "invalid_model",
+            "invalid model",
+            "model_not_allowed",
             "unsupported model",
             "does not exist",
             "no such model",

@@ -122,6 +122,14 @@ _ENV_KEYS_TO_STRIP: tuple[str, ...] = (
     "WSL_INTEROP",
     "DCONF_PROFILE",
     "GSETTINGS_BACKEND",
+    "HTTP_PROXY",
+    "http_proxy",
+    "HTTPS_PROXY",
+    "https_proxy",
+    "ALL_PROXY",
+    "all_proxy",
+    "NO_PROXY",
+    "no_proxy",
 )
 
 
@@ -206,6 +214,8 @@ def _make_base_env(tmp_dir: Path) -> dict[str, str]:
             "LANG": "C.UTF-8",
             "PYTHONDONTWRITEBYTECODE": "1",
             "PYTHONPATH": str(SRC_ROOT),
+            "NO_PROXY": "127.0.0.1,localhost,::1",
+            "no_proxy": "127.0.0.1,localhost,::1",
         }
     )
     return env
