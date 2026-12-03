@@ -532,7 +532,7 @@ class Batch3AArchiveEngineTests(unittest.TestCase):
 
     def test_transcript_archive_agent_and_session_id_fields(self) -> None:
         from agent_voice_input.daemon_pipeline import PipelineResult, _build_transcript_archive_record
-        from agent_voice_input.session_ctx import SessionSnapshot
+        from agent_voice_input.session_model import SessionSnapshot
         from agent_voice_input.workspace_ctx import SessionMatch
 
         wav = _voiced_wav(0.6)
@@ -718,7 +718,7 @@ class Batch3AArchiveEngineTests(unittest.TestCase):
         self.assertIsNone(rec_gen_forced["agent_session_id"])
 
     def test_transcript_archive_rejects_untrusted_ssh_session_id_and_secrets(self) -> None:
-        from agent_voice_input.session_ctx import SessionSnapshot
+        from agent_voice_input.session_model import SessionSnapshot
         from agent_voice_input.workspace_ctx import SessionMatch
 
         wav = _voiced_wav(0.6)
@@ -818,7 +818,7 @@ class Batch3AArchiveEngineTests(unittest.TestCase):
         from agent_voice_input.config import RemoteConfig, RemoteHostConfig
         from agent_voice_input.daemon_pipeline import PipelineResult, _extract_transcript_agent_fields
         from agent_voice_input.remote_ssh import _validate_probe_response_schema
-        from agent_voice_input.session_ctx import SessionSnapshot
+        from agent_voice_input.session_model import SessionSnapshot
         from agent_voice_input.workspace_ctx import SessionMatch
 
         wav = _voiced_wav(0.6)

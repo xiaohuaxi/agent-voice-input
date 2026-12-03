@@ -38,7 +38,8 @@ from .control_ipc import (
     probe_daemon_status,
     read_diag_history,
 )
-from .session_ctx import SessionTracker, format_turns_text
+from .session_ctx import SessionTracker
+from .session_model import format_turns_text
 from .workspace_ctx import open_readonly_sqlite
 
 

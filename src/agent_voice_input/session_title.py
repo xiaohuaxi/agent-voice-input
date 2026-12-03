@@ -14,15 +14,21 @@ from typing import Any, Callable, Mapping
 from . import _tmux
 from .config import get_runtime_dir
 
-_sctx: Any = None
+_rprobe: Any = None
+_sdisc: Any = None
+_sreg: Any = None
 
 
-def _ensure_sctx() -> None:
-    global _sctx
-    if _sctx is None:
-        from . import session_ctx as mod_sctx
+def _ensure_session_helpers() -> None:
+    global _rprobe, _sdisc, _sreg
+    if _rprobe is None:
+        from . import _remote_probe as mod_rprobe
+        from . import session_discovery as mod_sdisc
+        from . import session_registry as mod_sreg
 
-        _sctx = mod_sctx
+        _rprobe = mod_rprobe
+        _sdisc = mod_sdisc
+        _sreg = mod_sreg
 
 _SID_RE = re.compile(r"^[0-9a-f]{8}[0-9a-f-]{0,56}$")
 _CTRL_RE = re.compile(r"[\x00-\x1f\x7f]")
@@ -103,9 +109,9 @@ def _is_test_runner_proc(comm: str, args: list[str]) -> bool:
 def _has_proc_tty(pdir: Path, tty_nr: int, *, allow_fixture_tty: bool = False) -> bool:
     if tty_nr > 0:
         return True
-    _ensure_sctx()
+    _ensure_session_helpers()
     for fn in ("0", "2"):
-        t = _sctx._readlink_clean(pdir / "fd" / fn)
+        t = _rprobe._readlink_clean(pdir / "fd" / fn)
         if not t or t == "/dev/null":
             continue
         if t.startswith("/dev/pts/") or (t.startswith("/dev/tty") and t != "/dev/tty"):
@@ -118,7 +124,7 @@ def _has_proc_tty(pdir: Path, tty_nr: int, *, allow_fixture_tty: bool = False) -
 def _walk_ancestor(
     pid0: int, proc_root: Path, pred: Callable[[str, list[str]], bool]
 ) -> tuple[int, list[str]]:
-    _ensure_sctx()
+    _ensure_session_helpers()
     cur, seen = pid0, set()
     use_proc = proc_root.is_dir()
     allow_fixture_tty = use_proc and proc_root != Path("/proc")
@@ -136,7 +142,7 @@ def _walk_ancestor(
             is_sl = cur == psid
             has_tty = _has_proc_tty(pdir, tty_nr, allow_fixture_tty=allow_fixture_tty)
         else:
-            pinfo = _sctx.ps_proc_info(cur)
+            pinfo = _sdisc.ps_proc_info(cur)
             if pinfo is None:
                 break
             comm, ppid, tty_path, argv, is_sl = pinfo
@@ -157,7 +163,7 @@ def _find_ancestor_cli(pid0: int, proc_root: Path, target_cli: str) -> tuple[int
     eff_box: list[str] = []
 
     def _pred(comm: str, argv: list[str]) -> bool:
-        cli_k, eff = _sctx._match_cli_process(comm, argv)
+        cli_k, eff = _rprobe._match_cli_process(comm, argv)
         if cli_k == target_cli:
             eff_box[:] = eff
             return True
@@ -168,14 +174,14 @@ def _find_ancestor_cli(pid0: int, proc_root: Path, target_cli: str) -> tuple[int
 
 
 def _find_tty(start_pid: int, proc_root: Path) -> str:
-    _ensure_sctx()
+    _ensure_session_helpers()
     if not proc_root.is_dir():
         cur, seen = start_pid, set()
         for _ in range(32):
             if cur <= 1 or cur in seen:
                 break
             seen.add(cur)
-            pinfo = _sctx.ps_proc_info(cur)
+            pinfo = _sdisc.ps_proc_info(cur)
             if pinfo is None:
                 break
             _comm, ppid, tty_path, _argv, is_sess_leader = pinfo
@@ -205,7 +211,7 @@ def _find_tty(start_pid: int, proc_root: Path) -> str:
             if 136 <= maj <= 143 and os.path.exists(pts):
                 return pts
         for fn in ("0", "2"):
-            t = _sctx._readlink_clean(pdir / "fd" / fn)
+            t = _rprobe._readlink_clean(pdir / "fd" / fn)
             if not t or t == "/dev/null":
                 continue
             is_dev_tty = t.startswith("/dev/pts/") or (
@@ -360,8 +366,8 @@ def update_agy_session(
     lock_file = eff_home / ".gemini" / "antigravity-cli" / "presence" / f"{cid}.lock"
     if not lock_file.is_file():
         return False
-    _ensure_sctx()
-    resolved = _sctx._resolve_agy_transcript_path(eff_home, cid)
+    _ensure_session_helpers()
+    resolved = _rprobe._resolve_agy_transcript_path(eff_home, cid)
     raw_tp = str(payload.get("transcriptPath") or payload.get("transcript_path") or "").strip()
     tp_str = (
         str(resolved)
@@ -369,17 +375,17 @@ def update_agy_session(
         else (
             raw_tp
             if raw_tp and os.path.isfile(raw_tp)
-            else str(_sctx._default_agy_expected_transcript_path(eff_home, cid))
+            else str(_sdisc._default_agy_expected_transcript_path(eff_home, cid))
         )
     )
-    if os.path.isfile(tp_str) and _sctx._is_agy_transcript_subagent(tp_str):
+    if os.path.isfile(tp_str) and _sdisc._is_agy_transcript_subagent(tp_str):
         return False
     cwd, pid0 = _payload_cwd(payload), (os.getpid() if start_pid is None else start_pid)
     agent_pid = 0
     if proc_root.is_dir():
         tty0 = _find_tty(pid0, proc_root)
         agy_pid, eff_args = _find_ancestor_cli(pid0, proc_root, "agy")
-        if not agy_pid or _sctx._is_headless_cli_invocation("agy", eff_args):
+        if not agy_pid or _sdisc._is_headless_cli_invocation("agy", eff_args):
             return False
         anc_tty = _find_tty(agy_pid, proc_root)
         if tty0 and anc_tty and not _tmux._norm_same_path(tty0, anc_tty):
@@ -391,7 +397,7 @@ def update_agy_session(
         )
         try:
             fds = [
-                _sctx._readlink_clean(agy_dir / "fd" / fn)
+                _rprobe._readlink_clean(agy_dir / "fd" / fn)
                 for fn in os.listdir(agy_dir / "fd")
             ]
         except OSError:
@@ -406,11 +412,11 @@ def update_agy_session(
             for t in fds
         ):
             return False
-        cwd = cwd or _sctx._readlink_clean(agy_dir / "cwd")
+        cwd = cwd or _rprobe._readlink_clean(agy_dir / "cwd")
         tty_path = anc_tty or tty0
         agent_pid = agy_pid
     else:
-        if not _sctx.is_agy_presence_lock_held_nonproc(lock_file):
+        if not _sdisc.is_agy_presence_lock_held_nonproc(lock_file):
             return False
         tty0 = _find_tty(pid0, proc_root)
         agy_pid, eff_args = _find_ancestor_cli(pid0, proc_root, "agy")
@@ -418,9 +424,9 @@ def update_agy_session(
         if agy_pid:
             anc_tty = _find_tty(agy_pid, proc_root)
             if not (tty0 and anc_tty and not _tmux._norm_same_path(tty0, anc_tty)):
-                if _sctx._is_headless_cli_invocation("agy", eff_args):
+                if _sdisc._is_headless_cli_invocation("agy", eff_args):
                     return False
-                cwd = cwd or _sctx._query_pid_cwd_nonproc(agy_pid)
+                cwd = cwd or _sdisc._query_pid_cwd_nonproc(agy_pid)
                 agent_pid = agy_pid
                 tty_path = anc_tty or tty0
     host_sfx = _resolve_ssh_host_tag(eff_env, explicit_env=(env is not None), proc_root=proc_root)
@@ -433,7 +439,7 @@ def update_agy_session(
         explicit_env=(env is not None),
     )
     rt = runtime_dir if runtime_dir is not None else get_runtime_dir(eff_env, create=False)
-    _sctx.write_session_registry_entry(
+    _sreg.write_session_registry_entry(
         rt,
         cli="agy",
         session_id=cid,
@@ -461,12 +467,12 @@ def update_claude_session(
     sid = str(payload.get("session_id") or payload.get("sessionId") or "").strip().lower()
     if (payload.get("agent_id") or payload.get("agentId") or "") or not _SID_RE.match(sid):
         return False
-    _ensure_sctx()
+    _ensure_session_helpers()
     eff_home = home or Path((eff_env.get("HOME") or "").strip() or os.path.expanduser("~"))
     cwd = _payload_cwd(payload)
     tp = str(payload.get("transcript_path") or payload.get("transcriptPath") or "").strip()
     if not tp and cwd:
-        encs = _sctx.encode_claude_project_dir(cwd)
+        encs = _rprobe.encode_claude_project_dir(cwd)
         tp = str(eff_home / ".claude" / "projects" / encs[0] / f"{sid}.jsonl") if encs else ""
     if tp and os.path.basename(tp).lower().startswith("agent-"):
         return False
@@ -474,7 +480,7 @@ def update_claude_session(
         tp
         and os.path.isfile(tp)
         and os.path.getsize(tp) > 0
-        and not _sctx._read_claude_root_meta(tp, allow_empty_or_meta_only=True)[0]
+        and not _rprobe._read_claude_root_meta(tp, allow_empty_or_meta_only=True)[0]
     ):
         return False
     pid0 = os.getpid() if start_pid is None else start_pid
@@ -486,18 +492,18 @@ def update_claude_session(
         anc_tty = _find_tty(cl_pid, proc_root)
         # Ignore ancestor across a setsid + fresh PTY boundary (e.g. isolated PTY unit tests)
         if not (tty0 and anc_tty and not _tmux._norm_same_path(tty0, anc_tty)):
-            if _sctx._is_headless_cli_invocation("claude", eff_args):
+            if _sdisc._is_headless_cli_invocation("claude", eff_args):
                 return False
             agent_pid = cl_pid
             tty_path = anc_tty or tty0
             if not cwd:
                 cwd = (
-                    _sctx._readlink_clean(proc_root / str(cl_pid) / "cwd")
+                    _rprobe._readlink_clean(proc_root / str(cl_pid) / "cwd")
                     if proc_root.is_dir()
-                    else _sctx._query_pid_cwd_nonproc(cl_pid)
+                    else _sdisc._query_pid_cwd_nonproc(cl_pid)
                 )
                 if not tp and cwd:
-                    encs = _sctx.encode_claude_project_dir(cwd)
+                    encs = _rprobe.encode_claude_project_dir(cwd)
                     tp = (
                         str(eff_home / ".claude" / "projects" / encs[0] / f"{sid}.jsonl")
                         if encs
@@ -514,7 +520,7 @@ def update_claude_session(
     )
     if tp:
         rt = runtime_dir if runtime_dir is not None else get_runtime_dir(eff_env, create=False)
-        _sctx.write_session_registry_entry(
+        _sreg.write_session_registry_entry(
             rt,
             cli="claude",
             session_id=sid,

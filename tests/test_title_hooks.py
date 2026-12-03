@@ -623,7 +623,7 @@ class TitleHooksAndLinkageTests(unittest.TestCase):
                     raise AssertionError(f"unexpected subprocess cmd: {cmd}")
 
                 cl_sid = "12345678-aaaa-4bbb-8ccc-ddddeeeeffff"
-                with mock.patch("agent_voice_input.session_ctx.subprocess.run", side_effect=fake_subproc_pty):
+                with mock.patch("agent_voice_input.session_discovery.subprocess.run", side_effect=fake_subproc_pty):
                     ok_cl = VST.update_claude_session(
                         {"session_id": cl_sid},
                         home=home,
@@ -699,7 +699,7 @@ class TitleHooksAndLinkageTests(unittest.TestCase):
                 fcntl.flock(fd_ok, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 fcntl.flock(fd_hl, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 with mock.patch(
-                    "agent_voice_input.session_ctx.subprocess.run", side_effect=fake_subproc_ttys
+                    "agent_voice_input.session_discovery.subprocess.run", side_effect=fake_subproc_ttys
                 ), mock.patch(
                     "agent_voice_input.session_title.write_osc2",
                     side_effect=lambda t, s: osc2_calls.append((t, s)) or bool(t),

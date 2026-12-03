@@ -52,17 +52,21 @@ from agent_voice_input.refiner_core import (  # noqa: E402
     RefinerResult,
     build_refiner_request_blocks,
 )
-from agent_voice_input.session_ctx import (  # noqa: E402
-    SessionMatch,
-    SessionSnapshot,
-    SessionTracker,
-    _extract_agy_transcript_cwd,
-    _is_agy_transcript_subagent,
+from agent_voice_input._remote_probe import (  # noqa: E402
     _read_claude_root_meta,
     _read_codex_root_meta,
-    format_turns_text,
-    write_session_registry_entry,
 )
+from agent_voice_input.session_ctx import SessionTracker  # noqa: E402
+from agent_voice_input.session_discovery import (  # noqa: E402
+    _extract_agy_transcript_cwd,
+    _is_agy_transcript_subagent,
+)
+from agent_voice_input.session_model import (  # noqa: E402
+    SessionSnapshot,
+    format_turns_text,
+)
+from agent_voice_input.session_registry import write_session_registry_entry  # noqa: E402
+from agent_voice_input.workspace_ctx import SessionMatch  # noqa: E402
 
 _SAFE_IDENT_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_.-]{3,28}$")
 _HEX_LIKE_RE = re.compile(r"^[0-9a-fA-F-]{8,}$")

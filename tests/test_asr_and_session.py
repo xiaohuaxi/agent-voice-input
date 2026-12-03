@@ -45,13 +45,11 @@ from agent_voice_input.http_transport import (  # noqa: E402
     urllib_http_transport,
 )
 from agent_voice_input.llm_common import AsrContext  # noqa: E402
-from agent_voice_input.session_ctx import (  # noqa: E402
-    SessionTracker,
-    encode_claude_project_dir,
-    is_agy_presence_lock_held_nonproc,
-    parse_window_title_hint,
-    write_session_registry_entry,
-)
+from agent_voice_input._remote_probe import encode_claude_project_dir  # noqa: E402
+from agent_voice_input.session_ctx import SessionTracker  # noqa: E402
+from agent_voice_input.session_discovery import is_agy_presence_lock_held_nonproc  # noqa: E402
+from agent_voice_input.session_model import parse_window_title_hint  # noqa: E402
+from agent_voice_input.session_registry import write_session_registry_entry  # noqa: E402
 
 
 def _sample_wav() -> bytes:
@@ -3082,7 +3080,7 @@ class SessionCtxTests(unittest.TestCase):
                         return subprocess.CompletedProcess(cmd, 1, b"", b"")
                     raise AssertionError(f"unexpected cmd: {cmd}")
 
-                with mock.patch("agent_voice_input.session_ctx.subprocess.run", side_effect=fake_subproc):
+                with mock.patch("agent_voice_input.session_discovery.subprocess.run", side_effect=fake_subproc):
                     # 1. Two Codex splits (plus a headless `codex exec` worker on ttys011 that must be ignored)
                     tty_tables["ttys011"] = (
                         "5001 600 Ss ttys011 -zsh\n"
@@ -3176,7 +3174,10 @@ class SessionCtxTests(unittest.TestCase):
                     # 4c. TTY-less GUI window_pid (e.g. Ghostty app_pid) MUST NOT pollute live_pids on empty tty
                     tty_tables["ttys015"] = ""
                     pid_rows[9999] = "9999 1 S ?? /Applications/Ghostty.app/Contents/MacOS/ghostty\n"
-                    with mock.patch("agent_voice_input.session_ctx._is_pid_alive", side_effect=lambda p: p == 5020):
+                    with (
+                        mock.patch("agent_voice_input.session_ctx._is_pid_alive", side_effect=lambda p: p == 5020),
+                        mock.patch("agent_voice_input.session_registry._is_pid_alive", side_effect=lambda p: p == 5020),
+                    ):
                         # 5. Priority 1: Explicit #tag in window title still takes top precedence over window_tty
                         m_explicit = tracker.resolve_session(
                             f"claude · [#{cl_beta[:8]}]",
@@ -3757,7 +3758,7 @@ class SessionCtxTests(unittest.TestCase):
             self.assertEqual(probe_resp["turns"], [[r, t] for r, t in expected_after_mc])
 
     def test_tech_ident_re_cjk_pascal_kebab_and_negative_guards(self) -> None:
-        from agent_voice_input.session_ctx import extract_turn_hotwords
+        from agent_voice_input.workspace_ctx import extract_turn_hotwords
 
         turns = [
             (
@@ -3816,7 +3817,11 @@ class SessionCtxTests(unittest.TestCase):
         self.assertLess(time.monotonic() - t_redos0, 0.25)
 
     def test_clean_worktree_repo_core_files_and_stage2_spelling_hint(self) -> None:
-        from agent_voice_input.session_ctx import SessionMatch, read_repo_core_files, read_repo_structure
+        from agent_voice_input.workspace_ctx import (
+            SessionMatch,
+            read_repo_core_files,
+            read_repo_structure,
+        )
 
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -3966,7 +3971,8 @@ class SessionCtxTests(unittest.TestCase):
 
         ctx_gen = SessionTracker.build_asr_context(None, extra_hotwords=["UserPriorityTerm"], mode="general")
         self.assertEqual(ctx_gen.hotwords, ["UserPriorityTerm"])
-        from agent_voice_input.session_ctx import SessionMatch, SessionSnapshot
+        from agent_voice_input.session_model import SessionSnapshot
+        from agent_voice_input.workspace_ctx import SessionMatch
         non_null_snap = SessionSnapshot(
             match=SessionMatch(cli="codex", session_id="s1", jsonl_path="/tmp/x.jsonl", cwd="/tmp"),
             clean_turns=(("user", "讨论 SessionTracker"),),

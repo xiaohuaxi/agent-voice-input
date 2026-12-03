@@ -41,7 +41,7 @@ from .platform_common import (
     invoke_same_window_verifier,
     make_once_commit_guard,
 )
-from .session_ctx import parse_window_title_hint
+from .session_model import parse_window_title_hint
 
 POWERSHELL_EXE = "/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe"
 _POWERSHELL_EXE_ROOT_MOUNT = "/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe"

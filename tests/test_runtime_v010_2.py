@@ -46,7 +46,7 @@ from agent_voice_input.platform_wsl import (  # noqa: E402
     run_win_shim_self_check,
 )
 from agent_voice_input.refiner_core import NoopRefiner  # noqa: E402
-from agent_voice_input.session_ctx import (  # noqa: E402
+from agent_voice_input.session_registry import (  # noqa: E402
     SESSION_REGISTRY_PRUNE_INTERVAL_SEC,
     SESSION_REGISTRY_TTL_SEC,
     prune_stale_session_registry,
@@ -526,8 +526,8 @@ class RuntimeHygieneAndGateV0102Tests(unittest.TestCase):
                 return None  # 55003 simulates `ps` transient timeout -> preserved while PID is alive
 
             with (
-                mock.patch("agent_voice_input.session_ctx.os.kill", side_effect=_fake_kill),
-                mock.patch("agent_voice_input.session_ctx.ps_proc_info", side_effect=_fake_ps_info),
+                mock.patch("agent_voice_input.session_registry.os.kill", side_effect=_fake_kill),
+                mock.patch("agent_voice_input.session_registry.ps_proc_info", side_effect=_fake_ps_info),
             ):
                 rem_mac = prune_stale_session_registry(rt_mac, now_ts=now, proc_root=None)
             self.assertEqual(rem_mac, 2)
@@ -538,7 +538,7 @@ class RuntimeHygieneAndGateV0102Tests(unittest.TestCase):
 
             # `write_session_registry_entry` refuses to os.replace without `.registry.lock` shared lock and cleans `.tmp`
             rt_lockfail = ensure_secure_dir(Path(td) / "rt_lockfail")
-            with mock.patch("agent_voice_input.session_ctx._acquire_registry_flock", return_value=None):
+            with mock.patch("agent_voice_input.session_registry._acquire_registry_flock", return_value=None):
                 with self.assertRaises(OSError):
                     write_session_registry_entry(
                         rt_lockfail,
@@ -550,14 +550,17 @@ class RuntimeHygieneAndGateV0102Tests(unittest.TestCase):
             self.assertEqual(list((rt_lockfail / "sessions").glob("*.json")), [])
 
             # `_try_claim_prune_slot` re-reads clock under LOCK_EX so a delayed caller cannot roll back a newer stamp
-            from agent_voice_input.session_ctx import _touch_prune_stamp_locked, _try_claim_prune_slot
+            from agent_voice_input.session_registry import (
+                _touch_prune_stamp_locked,
+                _try_claim_prune_slot,
+            )
 
             rt_clock = ensure_secure_dir(Path(td) / "rt_clock")
             sdir_clock = ensure_secure_dir(rt_clock / "sessions")
             _touch_prune_stamp_locked(sdir_clock, 5000.0)
             # Caller A observed stale `now_wall = 1000.0` before pausing, while B already wrote `5000.0`;
             # inside lock, `time.time()` is `5005.0` -> throttled (`False`) and stamp stays `5000.0`!
-            with mock.patch("agent_voice_input.session_ctx.time.time", return_value=5005.0):
+            with mock.patch("agent_voice_input.session_registry.time.time", return_value=5005.0):
                 self.assertFalse(_try_claim_prune_slot(sdir_clock, 1000.0))
             self.assertAlmostEqual((sdir_clock / ".prune.stamp").stat().st_mtime, 5000.0, places=0)
 
@@ -565,7 +568,7 @@ class RuntimeHygieneAndGateV0102Tests(unittest.TestCase):
             rt_sub = ensure_secure_dir(Path(td) / "rt_sub")
             sub_code = (
                 "import sys; sys.path.insert(0, %r); "
-                "from agent_voice_input.session_ctx import write_session_registry_entry; "
+                "from agent_voice_input.session_registry import write_session_registry_entry; "
                 "write_session_registry_entry(%r, cli='claude', session_id=sys.argv[1], jsonl_path='/tmp/x.jsonl', agent_pid=99999)"
             ) % (str(_SRC_ROOT), str(rt_sub))
             r_s1 = subprocess.run(

@@ -27,7 +27,21 @@ from agent_voice_input.hotwords import (  # noqa: E402
 )
 from agent_voice_input.refiner import create_refiner  # noqa: E402
 from agent_voice_input.refiner_core import attach_single_hop_context  # noqa: E402
-from agent_voice_input.session_ctx import SessionMatch, SessionTracker, _clean_agy_record, _clean_claude_record, _collect_claude_storage_matches, _collect_codex_storage_matches, _extract_agy_transcript_cwd, _extract_codex_item_completed, _extract_codex_response_item, _is_agy_transcript_subagent, _resolve_agy_transcript_path  # noqa: E402
+from agent_voice_input._remote_probe import (  # noqa: E402
+    _clean_agy_record,
+    _clean_claude_record,
+    _extract_codex_item_completed,
+    _extract_codex_response_item,
+    _resolve_agy_transcript_path,
+)
+from agent_voice_input.session_ctx import SessionTracker  # noqa: E402
+from agent_voice_input.session_discovery import (  # noqa: E402
+    _collect_claude_storage_matches,
+    _collect_codex_storage_matches,
+    _extract_agy_transcript_cwd,
+    _is_agy_transcript_subagent,
+)
+from agent_voice_input.workspace_ctx import SessionMatch  # noqa: E402
 
 _REPO_ROOT = _SRC_ROOT.parent
 _TAG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")

@@ -55,7 +55,8 @@ from agent_voice_input.platform_wsl import (  # noqa: E402
 from agent_voice_input.refiner import GeminiRefiner, OpenAICompatibleRefiner, create_refiner  # noqa: E402
 from agent_voice_input.refiner_core import RefinerResult, effective_refiner_timeout_sec  # noqa: E402
 from agent_voice_input.refiner_responses import CodexRefiner, OpenAIResponsesRefiner  # noqa: E402
-from agent_voice_input.session_ctx import SessionTracker, write_session_registry_entry  # noqa: E402
+from agent_voice_input.session_ctx import SessionTracker  # noqa: E402
+from agent_voice_input.session_registry import write_session_registry_entry  # noqa: E402
 
 import base64
 import http.server
@@ -5990,11 +5991,11 @@ class SerialPipelineAndPasteBoundaryTests(unittest.TestCase):
     def test_message_boundary_chunking_git_status_toggle_and_anti_chat_wire_format(self) -> None:
         import concurrent.futures
         import subprocess
-        from agent_voice_input.session_ctx import (
+        from agent_voice_input._remote_probe import (
             DEFAULT_REFINER_CHUNK_CHARS,
             DEFAULT_REFINER_CONTEXT_MAX_CHARS,
-            chunk_turns_for_refiner,
         )
+        from agent_voice_input.session_model import chunk_turns_for_refiner
 
         self.assertEqual(RefinerConfig().context_max_chars, 200000)
         self.assertEqual(DEFAULT_REFINER_CONTEXT_MAX_CHARS, 200000)
@@ -6199,7 +6200,7 @@ class SerialPipelineAndPasteBoundaryTests(unittest.TestCase):
         from agent_voice_input.prompts import CODEX_NO_TOOLS_NOTE
         from agent_voice_input.prompts import REFINER_GENERAL_SYSTEM_PROMPT, REFINER_SYSTEM_PROMPT
         from agent_voice_input.refiner_core import resolve_refiner_prompt
-        from agent_voice_input.session_ctx import SessionMatch
+        from agent_voice_input.workspace_ctx import SessionMatch
 
         expected_agent = f"{REFINER_SYSTEM_PROMPT}{CODEX_NO_TOOLS_NOTE}"
         expected_general = f"{REFINER_GENERAL_SYSTEM_PROMPT}{CODEX_NO_TOOLS_NOTE}"
@@ -7801,7 +7802,7 @@ class Step3ReviewFixesAndRecordingArchiveTests(unittest.TestCase):
         from agent_voice_input.daemon import build_pipeline_summary, run_pipeline_once
         from agent_voice_input.prompts import REFINER_SYSTEM_PROMPT
         from agent_voice_input.refiner_core import NoopRefiner, attach_single_hop_context
-        from agent_voice_input.session_ctx import SessionMatch
+        from agent_voice_input.workspace_ctx import SessionMatch
 
         # 1. prompts.py shared constants match refiner exports and enforce backtick/silence rules on single-hop
         self.assertEqual(prompts.REFINER_SYSTEM_PROMPT, REFINER_SYSTEM_PROMPT)
@@ -11294,7 +11295,7 @@ class ControlProbeAndSelftestWavTests(unittest.TestCase):
 
     def test_probe_route_and_selftest_sanitize_untrusted_matched_by_and_session_key(self) -> None:
         import hashlib
-        from agent_voice_input.session_ctx import SessionSnapshot
+        from agent_voice_input.session_model import SessionSnapshot
         from agent_voice_input.workspace_ctx import SessionMatch
 
         class _UntrustedStubTracker:
@@ -12717,7 +12718,8 @@ class ControlProbeAndSelftestWavTests(unittest.TestCase):
         from unittest import mock
         from agent_voice_input.refiner_agy import AgyRefiner, _AgyThreadState
         from agent_voice_input.refiner_core import BaseRefiner, build_refiner_request_blocks
-        from agent_voice_input.session_ctx import SessionMatch, SessionSnapshot, SessionState
+        from agent_voice_input.session_model import SessionSnapshot, SessionState
+        from agent_voice_input.workspace_ctx import SessionMatch
 
         with tempfile.TemporaryDirectory(prefix="avi-iso-ref-", dir="/tmp") as td:
             root = Path(td)
@@ -12897,7 +12899,8 @@ class ControlProbeAndSelftestWavTests(unittest.TestCase):
         import contextlib
         import sqlite3
         from agent_voice_input.refiner_core import BaseRefiner, build_refiner_request_blocks
-        from agent_voice_input.session_ctx import SessionMatch, SessionSnapshot, SessionState
+        from agent_voice_input.session_model import SessionSnapshot, SessionState
+        from agent_voice_input.workspace_ctx import SessionMatch
 
         with tempfile.TemporaryDirectory(prefix="avi-r3-d-", dir="/tmp") as td:
             root = Path(td)
@@ -13630,7 +13633,7 @@ class ControlProbeAndSelftestWavTests(unittest.TestCase):
         from agent_voice_input.daemon_pipeline import _Stage1State, _resolve_stage1_context, run_probe_route_request
         from agent_voice_input.hotwords import clear_hotwords_cache
         from agent_voice_input.refiner_core import NoopRefiner
-        from agent_voice_input.session_ctx import SessionSnapshot
+        from agent_voice_input.session_model import SessionSnapshot
         from agent_voice_input.workspace_ctx import SessionMatch
 
         with tempfile.TemporaryDirectory() as td:

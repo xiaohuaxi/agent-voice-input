@@ -31,7 +31,9 @@ from agent_voice_input.daemon_pipeline import (  # noqa: E402
 from agent_voice_input.platform_common import ForegroundWindow, PasteOutcome  # noqa: E402
 from agent_voice_input.refiner import OpenAICompatibleRefiner  # noqa: E402
 from agent_voice_input.refiner_core import BaseRefiner, RefinerResult  # noqa: E402
-from agent_voice_input.session_ctx import SessionMatch, SessionSnapshot, SessionTracker  # noqa: E402
+from agent_voice_input.session_ctx import SessionTracker  # noqa: E402
+from agent_voice_input.session_model import SessionSnapshot  # noqa: E402
+from agent_voice_input.workspace_ctx import SessionMatch  # noqa: E402
 
 
 def _make_voiced_wav(duration_sec: float = 0.8, freq_hz: float = 440.0, amp: int = 12000) -> bytes:

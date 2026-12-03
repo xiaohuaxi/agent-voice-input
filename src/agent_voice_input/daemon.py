@@ -151,7 +151,9 @@ from .platform_macos import MacOSPlatform, is_ghostty_app
 from .platform_wsl import WslPlatform, is_wsl
 from .refiner import create_refiner
 from .refiner_core import BaseRefiner, RefinerResult
-from .session_ctx import SessionSnapshot, SessionTracker, prune_stale_session_registry
+from .session_ctx import SessionTracker
+from .session_model import SessionSnapshot
+from .session_registry import prune_stale_session_registry
 
 _LOG_ROTATE_CHECK_INTERVAL_SEC: float = 60.0
 _FAILED_PRUNE_CHECK_INTERVAL_SEC: float = 3600.0

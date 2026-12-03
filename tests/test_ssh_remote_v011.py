@@ -58,33 +58,41 @@ from agent_voice_input.remote_ssh import (  # noqa: E402
     decode_probe_stdout,
     resolve_ssh_executable,
 )
-from agent_voice_input.session_ctx import (  # noqa: E402
-    SessionMatch,
-    SessionState,
-    SessionTracker,
-    TitleHint,
-    _collect_claude_storage_matches,
-    _collect_codex_storage_matches,
+from agent_voice_input._remote_probe import (  # noqa: E402
     _cwd_match_rank,
-    _disambiguate_candidates,
-    _find_storage_session_for_cli,
     _is_broad_or_unsafe_workspace_dir,
-    _lookup_by_short_prefix,
     _match_cli_process,
     _normalize_cwd,
-    _query_pid_codex_rollout_paths,
     _read_trusted_registry_json,
-    _resolve_safe_local_dir,
-    _resolve_valid_agy_root_meta,
-    _scan_nonproc_fallback_sessions,
-    _upgrade_agy_transcript_path,
-    chunk_turns_for_refiner,
     encode_claude_project_dir,
-    parse_window_title_hint,
-    resolve_ide_workspace_cwd,
-    scan_proc_root_sessions,
     trim_turns_chunk_aligned,
+)
+from agent_voice_input.session_ctx import SessionTracker  # noqa: E402
+from agent_voice_input.session_discovery import (  # noqa: E402
+    _collect_claude_storage_matches,
+    _collect_codex_storage_matches,
+    _disambiguate_candidates,
+    _find_storage_session_for_cli,
+    _query_pid_codex_rollout_paths,
+    _resolve_valid_agy_root_meta,
+    _upgrade_agy_transcript_path,
+    scan_proc_root_sessions,
+)
+from agent_voice_input.session_model import (  # noqa: E402
+    SessionState,
+    TitleHint,
+    chunk_turns_for_refiner,
+    parse_window_title_hint,
+)
+from agent_voice_input.session_registry import (  # noqa: E402
+    _lookup_by_short_prefix,
+    _scan_nonproc_fallback_sessions,
     write_session_registry_entry,
+)
+from agent_voice_input.workspace_ctx import (  # noqa: E402
+    SessionMatch,
+    _resolve_safe_local_dir,
+    resolve_ide_workspace_cwd,
 )
 
 

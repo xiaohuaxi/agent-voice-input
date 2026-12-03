@@ -66,7 +66,8 @@ from agent_voice_input.prompts import (
 from agent_voice_input.refiner_agy import AgyRefiner
 from agent_voice_input.refiner_core import resolve_refiner_prompt
 from agent_voice_input.refiner_responses import CodexRefiner
-from agent_voice_input.session_ctx import SessionSnapshot, SessionState, SessionTracker
+from agent_voice_input.session_ctx import SessionTracker
+from agent_voice_input.session_model import SessionSnapshot, SessionState
 
 
 class _DummyPlatform:

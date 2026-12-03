@@ -80,7 +80,8 @@ from agent_voice_input.hotwords import resolve_personal_hotwords_path  # noqa: E
 from agent_voice_input.platform_wsl import ForegroundWindow, PasteOutcome  # noqa: E402
 from agent_voice_input.refiner import create_refiner  # noqa: E402
 from agent_voice_input.remote_ssh import SSH_DOCTOR_PING_TIMEOUT_SEC  # noqa: E402
-from agent_voice_input.session_ctx import SessionTracker, write_session_registry_entry  # noqa: E402
+from agent_voice_input.session_ctx import SessionTracker  # noqa: E402
+from agent_voice_input.session_registry import write_session_registry_entry  # noqa: E402
 
 
 def _compute_c1_doctor_timeouts(cfg: Config) -> tuple[float, float]:

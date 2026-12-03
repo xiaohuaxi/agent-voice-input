@@ -90,7 +90,8 @@ from .refiner_core import (
     build_refiner_context_chunks,
 )
 from .remote_ssh import RemoteSshManager
-from .session_ctx import SessionSnapshot, SessionTracker, parse_window_title_hint
+from .session_ctx import SessionTracker
+from .session_model import SessionSnapshot, parse_window_title_hint
 from .workspace_agy import (
     _AGY_DESKTOP_REJECT_TITLES,
     resolve_antigravity_ide_session,

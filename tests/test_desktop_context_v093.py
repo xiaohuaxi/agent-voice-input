@@ -56,10 +56,10 @@ from agent_voice_input.prompts import (  # noqa: E402
 from agent_voice_input.refiner import GeminiRefiner, OpenAICompatibleRefiner  # noqa: E402
 from agent_voice_input.refiner_core import _clean_out, build_refiner_request_blocks  # noqa: E402
 from agent_voice_input.refiner_responses import OpenAIResponsesRefiner  # noqa: E402
-from agent_voice_input.session_ctx import (  # noqa: E402
+from agent_voice_input.session_ctx import SessionTracker  # noqa: E402
+from agent_voice_input.workspace_ctx import (  # noqa: E402
     BUILTIN_AGENT_HOTWORDS,
     SessionMatch,
-    SessionTracker,
     is_wsl_slow_mount_path,
     read_git_status_summary,
     read_repo_core_files,

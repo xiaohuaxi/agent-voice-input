@@ -78,7 +78,8 @@ from agent_voice_input.platform_wsl import (  # noqa: E402
     NoMicrophoneError,
 )
 from agent_voice_input.refiner import create_refiner  # noqa: E402
-from agent_voice_input.session_ctx import SessionTracker, write_session_registry_entry  # noqa: E402
+from agent_voice_input.session_ctx import SessionTracker  # noqa: E402
+from agent_voice_input.session_registry import write_session_registry_entry  # noqa: E402
 
 
 def _voiced_wav() -> bytes:

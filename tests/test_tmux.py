@@ -37,17 +37,17 @@ from agent_voice_input._tmux import (  # noqa: E402
     parse_tmux_panes_output,
     preferred_tmux_socket_arg,
 )
-from agent_voice_input.session_ctx import (  # noqa: E402
-    SessionTracker,
+from agent_voice_input._tmux import (  # noqa: E402
     TmuxClientInfo,
     TmuxPaneInfo,
     TmuxServerSnapshot,
-    collect_darwin_window_pty_tree,
     parse_tmux_probe_output,
     parse_tmux_socket_from_env,
     probe_tmux_snapshot,
-    write_session_registry_entry,
 )
+from agent_voice_input.session_ctx import SessionTracker  # noqa: E402
+from agent_voice_input.session_discovery import collect_darwin_window_pty_tree  # noqa: E402
+from agent_voice_input.session_registry import write_session_registry_entry  # noqa: E402
 
 
 def _write_fake_proc(
@@ -1328,7 +1328,7 @@ class TmuxRealIsolatedIntegrationTests(unittest.TestCase):
                         self._host_lsof_violations.append(int(tok))
             return _orig_sc_run(cmd, *args, **kwargs)
 
-        _spy_patcher = mock.patch("agent_voice_input.session_ctx.subprocess.run", side_effect=_spy_sc_run)
+        _spy_patcher = mock.patch("agent_voice_input.session_discovery.subprocess.run", side_effect=_spy_sc_run)
         _spy_patcher.start()
         self.addCleanup(_spy_patcher.stop)
         self.addCleanup(lambda: self.assertEqual(self._host_lsof_violations, [], "lsof queried host external PIDs"))
@@ -2081,7 +2081,7 @@ class DarwinTmuxGhosttyUnitTests(unittest.TestCase):
                 tmux_probe_fn=lambda: snap,
             )
 
-            with mock.patch("agent_voice_input.session_ctx.subprocess.run", side_effect=fake_run):
+            with mock.patch("agent_voice_input.session_discovery.subprocess.run", side_effect=fake_run):
                 # 1. Ghostty split on /dev/ttys002 locks onto Client 1 (%0 -> proj_a -> cl_pane0)
                 #    even though Client 2 (%1 -> cl_pane1) has higher activity & newer mtime!
                 m_c1 = tracker.resolve_session(
@@ -2156,7 +2156,7 @@ class DarwinTmuxGhosttyUnitTests(unittest.TestCase):
         from agent_voice_input.config import Config
         from agent_voice_input.platform_macos import MacOSPlatform, _normalize_title_for_drift
         from agent_voice_input.platform_wsl import ForegroundWindow
-        from agent_voice_input.session_ctx import _match_cli_process
+        from agent_voice_input._remote_probe import _match_cli_process
 
         # 1. Interpreter unwrapping (Python/Node/Bun) vs strict anti-self-match on session-hook child args
         self.assertEqual(
@@ -2418,8 +2418,8 @@ class DarwinTmuxGhosttyUnitTests(unittest.TestCase):
     def test_darwin_lsof_unification_headless_filters_stale_claude_fallthrough_and_socket_quota(self) -> None:
         import socket as sock_mod
         from agent_voice_input._tmux import _candidate_default_tmux_sockets
-        from agent_voice_input.session_ctx import (
-            _classify_interactive_cli,
+        from agent_voice_input._remote_probe import _classify_interactive_cli
+        from agent_voice_input.session_discovery import (
             _find_storage_session_for_cli,
             _is_headless_cli_invocation,
             _query_pids_open_files_and_cwds,
@@ -2562,7 +2562,10 @@ class DarwinTmuxGhosttyUnitTests(unittest.TestCase):
                     return subprocess.CompletedProcess(cmd, 0, ps_u.encode("utf-8"), b"")
                 return subprocess.CompletedProcess(cmd, 1, b"", b"")
 
-            with mock.patch("agent_voice_input.session_ctx.subprocess.run", side_effect=fake_lsof_and_ps):
+            with (
+                mock.patch("agent_voice_input.session_ctx.subprocess.run", side_effect=fake_lsof_and_ps),
+                mock.patch("agent_voice_input.session_discovery.subprocess.run", side_effect=fake_lsof_and_ps),
+            ):
                 files_map, cwd_map = _query_pids_open_files_and_cwds([7777], None)
                 self.assertEqual(
                     seen_lsof_cmds[-1][:8],
@@ -2635,7 +2638,10 @@ class DarwinTmuxGhosttyUnitTests(unittest.TestCase):
                     raise subprocess.TimeoutExpired(cmd, 1.5)
                 return subprocess.CompletedProcess(cmd, 1, b"", b"")
 
-            with mock.patch("agent_voice_input.session_ctx.subprocess.run", side_effect=fake_lsof_timeout):
+            with (
+                mock.patch("agent_voice_input.session_ctx.subprocess.run", side_effect=fake_lsof_timeout),
+                mock.patch("agent_voice_input.session_discovery.subprocess.run", side_effect=fake_lsof_timeout),
+            ):
                 t_cascade = SessionTracker(
                     runtime_dir=rt,
                     home_dir=home,
@@ -2808,6 +2814,7 @@ class DarwinTmuxGhosttyUnitTests(unittest.TestCase):
             orig_is_dir = Path.is_dir
             with (
                 mock.patch("agent_voice_input.session_ctx.subprocess.run", side_effect=fake_darwin_subproc),
+                mock.patch("agent_voice_input.session_discovery.subprocess.run", side_effect=fake_darwin_subproc),
                 mock.patch.object(
                     Path,
                     "is_dir",

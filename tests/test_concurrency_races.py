@@ -72,10 +72,10 @@ from agent_voice_input.platform_common import (  # noqa: E402
 )
 from agent_voice_input.platform_wsl import WslPlatform  # noqa: E402
 from agent_voice_input.refiner_core import BaseRefiner, RefinerResult  # noqa: E402
-from agent_voice_input.session_ctx import (  # noqa: E402
-    SessionTracker,
+from agent_voice_input._remote_probe import _read_trusted_registry_json  # noqa: E402
+from agent_voice_input.session_ctx import SessionTracker  # noqa: E402
+from agent_voice_input.session_registry import (  # noqa: E402
     _iter_trusted_registry_records,
-    _read_trusted_registry_json,
     prune_stale_session_registry,
     write_session_registry_entry,
 )
@@ -1174,7 +1174,7 @@ class TestConcurrencyRaces(unittest.TestCase):
                 "import os, sys, time\n"
                 f"sys.path.insert(0, {str(SRC_DIR)!r})\n"
                 "from pathlib import Path\n"
-                "from agent_voice_input.session_ctx import (\n"
+                "from agent_voice_input.session_registry import (\n"
                 "    prune_stale_session_registry,\n"
                 "    write_session_registry_entry,\n"
                 ")\n"

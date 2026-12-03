@@ -315,6 +315,9 @@ class TestModuleImportDagAndProbeIsolation(unittest.TestCase):
             "platform_macos",
             "platform_linux",
             "linux_hotkeys",
+            "session_model",
+            "session_discovery",
+            "session_registry",
             "session_ctx",
             "workspace_ctx",
             "workspace_agy",
@@ -433,6 +436,9 @@ class TestModuleImportDagAndProbeIsolation(unittest.TestCase):
                 "daemon",
                 "daemon_pipeline",
                 "control_ipc",
+                "session_model",
+                "session_discovery",
+                "session_registry",
                 "session_ctx",
                 "workspace_ctx",
                 "workspace_agy",
@@ -487,23 +493,68 @@ class TestModuleImportDagAndProbeIsolation(unittest.TestCase):
                 f"cli_run.py must not import {forbidden_cli_mod}",
             )
 
+        for mod_name in (
+            "session_model",
+            "session_discovery",
+            "session_registry",
+            "session_ctx",
+        ):
+            for forbidden_sess_dep in (
+                "refiner_core",
+                "refiner_agy",
+                "refiner_responses",
+                "refiner",
+                "daemon",
+                "daemon_pipeline",
+                "control_ipc",
+                "platform_common",
+                "ffmpeg_recorder",
+                "platform_wsl",
+                "platform_macos",
+                "platform_linux",
+                "linux_hotkeys",
+                "cli_common",
+                "cli_ping",
+                "cli_hotwords",
+                "cli_doctor",
+                "cli_setup",
+                "cli_run",
+                "cli",
+            ):
+                self.assertNotIn(
+                    forbidden_sess_dep,
+                    edges[mod_name],
+                    f"{mod_name}.py must not import {forbidden_sess_dep}",
+                )
+        for forbidden_sm_dep in ("session_discovery", "session_registry", "session_ctx"):
+            self.assertNotIn(
+                forbidden_sm_dep,
+                edges["session_model"],
+                f"session_model.py must not import {forbidden_sm_dep}",
+            )
+        for forbidden_sd_dep in ("session_registry", "session_ctx"):
+            self.assertNotIn(
+                forbidden_sd_dep,
+                edges["session_discovery"],
+                f"session_discovery.py must not import {forbidden_sd_dep}",
+            )
+        self.assertNotIn(
+            "session_ctx",
+            edges["session_registry"],
+            "session_registry.py must not import session_ctx",
+        )
+
     def test_session_ctx_and_remote_probe_have_zero_duplicate_top_level_definitions(self) -> None:
         trees = _parse_package_asts()
-        ctx_tree = trees["session_ctx"]
         probe_tree = trees["_remote_probe"]
+        session_mods = ("session_model", "session_discovery", "session_registry", "session_ctx")
 
-        ctx_Callables = {
-            n.name for n in ctx_tree.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
-        }
-        probe_callables = {
-            n.name for n in probe_tree.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
-        }
-        self.assertEqual(
-            sorted(ctx_Callables & probe_callables),
-            [],
-            "Duplicate functions/classes re-introduced between session_ctx.py and _remote_probe.py; "
-            "import shared pure helpers from ._remote_probe instead of copy-pasting.",
-        )
+        def _callable_names(tree: ast.Module) -> set[str]:
+            return {
+                n.name
+                for n in tree.body
+                if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+            }
 
         def _assigned_names(tree: ast.Module) -> set[str]:
             out: set[str] = set()
@@ -516,11 +567,31 @@ class TestModuleImportDagAndProbeIsolation(unittest.TestCase):
                     out.add(stmt.target.id)
             return out
 
-        self.assertEqual(
-            sorted(_assigned_names(ctx_tree) & _assigned_names(probe_tree)),
-            [],
-            "Duplicate top-level constants re-introduced between session_ctx.py and _remote_probe.py",
-        )
+        probe_callables = _callable_names(probe_tree)
+        probe_assigned = _assigned_names(probe_tree)
+        seen_defs: dict[str, str] = {}
+        for mod_name in session_mods:
+            mod_tree = trees[mod_name]
+            mod_callables = _callable_names(mod_tree)
+            mod_assigned = _assigned_names(mod_tree)
+            self.assertEqual(
+                sorted(mod_callables & probe_callables),
+                [],
+                f"Duplicate functions/classes re-introduced between {mod_name}.py and _remote_probe.py; "
+                "import shared pure helpers from ._remote_probe instead of copy-pasting.",
+            )
+            self.assertEqual(
+                sorted(mod_assigned & probe_assigned),
+                [],
+                f"Duplicate top-level constants re-introduced between {mod_name}.py and _remote_probe.py",
+            )
+            for sym in sorted(mod_callables | mod_assigned):
+                self.assertNotIn(
+                    sym,
+                    seen_defs,
+                    f"Duplicate top-level definition {sym!r} across {seen_defs.get(sym)}.py and {mod_name}.py",
+                )
+                seen_defs[sym] = mod_name
 
     def test_zero_undefined_module_globals_in_compiled_bytecode(self) -> None:
         builtin_names = set(dir(builtins))
@@ -608,6 +679,7 @@ class TestModuleImportDagAndProbeIsolation(unittest.TestCase):
             "heavy = [m for m in ('asr_base', 'asr_doubao', 'asr_providers', 'refiner_core', 'refiner_agy', 'refiner_responses', 'refiner', 'daemon', 'control_ipc', 'daemon_pipeline', 'http_transport', "
             "'platform_common', 'ffmpeg_recorder', 'platform_wsl', 'platform_macos', 'platform_linux', 'linux_hotkeys', 'audio_proc', 'hud', 'prompts', "
             "'workspace_ctx', 'workspace_agy', 'workspace_codex', 'workspace_claude', "
+            "'session_model', 'session_discovery', 'session_registry', 'session_ctx', "
             "'cli_common', 'cli_ping', 'cli_hotwords', 'cli_doctor', 'cli_setup', 'cli_run') "
             "if f'agent_voice_input.{m}' in sys.modules]; "
             "assert not heavy, f'session-hook loaded heavy modules: {heavy}'"
@@ -742,7 +814,9 @@ class TestModuleImportDagAndProbeIsolation(unittest.TestCase):
                 "'agent_voice_input.refiner_core', 'agent_voice_input.refiner_agy', "
                 "'agent_voice_input.refiner_responses', 'agent_voice_input.refiner', "
                 "'agent_voice_input.workspace_ctx', 'agent_voice_input.workspace_agy', "
-                "'agent_voice_input.workspace_codex', 'agent_voice_input.workspace_claude'"
+                "'agent_voice_input.workspace_codex', 'agent_voice_input.workspace_claude', "
+                "'agent_voice_input.session_model', 'agent_voice_input.session_discovery', "
+                "'agent_voice_input.session_registry', 'agent_voice_input.session_ctx'"
                 ") if m in sys.modules]; "
                 "assert not heavy, f'fast path loaded heavy modules: {heavy}'"
             )
@@ -1542,6 +1616,7 @@ class TestNestedTimeoutBudgetInvariants(unittest.TestCase):
         from agent_voice_input import platform_macos as mac_mod
         from agent_voice_input import platform_wsl as wsl_mod
         from agent_voice_input import session_ctx as sctx_mod
+        from agent_voice_input import session_discovery as sdisc_mod
 
         # WASAPI startup chain: first-frame (6000ms) < C# init wait (7000ms) < Python rec_start RPC (8000ms)
         wasapi_src = (PKG_DIR / "win_shim" / "WasapiRecorder.cs").read_text(encoding="ascii")
@@ -1575,7 +1650,7 @@ class TestNestedTimeoutBudgetInvariants(unittest.TestCase):
         # Local origin_probe outer timeout > inner subprocess probes (lsof, shared multi-socket tmux, osascript)
         origin_outer = daemon_mod.VoiceInputDaemon._origin_resolve_timeout_sec
         lsof_default = float(
-            inspect.signature(sctx_mod._query_pids_open_files_and_cwds).parameters["timeout"].default
+            inspect.signature(sdisc_mod._query_pids_open_files_and_cwds).parameters["timeout"].default
         )
         tmux_sig = inspect.signature(tmux_mod.probe_tmux_snapshot)
         tmux_per_sock = float(tmux_sig.parameters["timeout_sec"].default)
@@ -2252,7 +2327,8 @@ class TestPhase1BRealBoundaryGuards(unittest.TestCase):
         from unittest import mock
 
         from agent_voice_input.cancel import CancelToken
-        from agent_voice_input.session_ctx import SessionMatch, SessionTracker
+        from agent_voice_input.session_ctx import SessionTracker
+        from agent_voice_input.workspace_ctx import SessionMatch
 
         with tempfile.TemporaryDirectory(prefix="avi-optcap-") as td:
             root = Path(td)

@@ -49,7 +49,8 @@ from agent_voice_input.daemon import (  # noqa: E402
     read_diag_history,
 )
 from agent_voice_input.platform_common import ForegroundWindow, PasteOutcome  # noqa: E402
-from agent_voice_input.session_ctx import SessionTracker, encode_claude_project_dir  # noqa: E402
+from agent_voice_input._remote_probe import encode_claude_project_dir  # noqa: E402
+from agent_voice_input.session_ctx import SessionTracker  # noqa: E402
 
 
 def _make_noncanonical_48k_stereo_wav() -> bytes:

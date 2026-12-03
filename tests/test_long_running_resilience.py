@@ -55,7 +55,8 @@ from agent_voice_input.platform_macos import read_mac_shim_source  # noqa: E402
 from agent_voice_input.platform_wsl import list_win_shim_sources, read_win_shim_source  # noqa: E402
 from agent_voice_input.refiner_core import BaseRefiner, RefinerResult  # noqa: E402
 from agent_voice_input.refiner_responses import _InstanceKeepAlivePool  # noqa: E402
-from agent_voice_input.session_ctx import SessionMatch, SessionTracker  # noqa: E402
+from agent_voice_input.session_ctx import SessionTracker  # noqa: E402
+from agent_voice_input.workspace_ctx import SessionMatch  # noqa: E402
 
 
 def _make_paired_conn(host: str = "127.0.0.1", port: int = 8080) -> tuple[_SplitTimeoutHTTPConnection, socket.socket]:

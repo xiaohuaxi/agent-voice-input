@@ -28,11 +28,9 @@ from agent_voice_input.platform_macos import GHOSTTY_BUNDLE_ID, MacOSPlatform
 from agent_voice_input.platform_wsl import SHIM_SCRIPT, WslPlatform, list_win_shim_sources, read_win_shim_source, resolve_powershell_exe, to_windows_path
 from agent_voice_input.refiner_core import BaseRefiner, RefinerResult
 from agent_voice_input.remote_ssh import RemoteSshManager
-from agent_voice_input.session_ctx import (
-    SessionTracker,
-    parse_window_title_hint,
-    write_session_registry_entry,
-)
+from agent_voice_input.session_ctx import SessionTracker
+from agent_voice_input.session_model import parse_window_title_hint
+from agent_voice_input.session_registry import write_session_registry_entry
 
 
 def _make_speech_wav(duration_sec: float = 0.7, sample_rate: int = 16000) -> bytes:

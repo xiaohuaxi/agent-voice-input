@@ -46,7 +46,8 @@ from agent_voice_input.remote_ssh import (  # noqa: E402
     BREAKER_CONN_COOLDOWN_SEC,
     RemoteSshManager,
 )
-from agent_voice_input.session_ctx import SessionTracker, encode_claude_project_dir  # noqa: E402
+from agent_voice_input._remote_probe import encode_claude_project_dir  # noqa: E402
+from agent_voice_input.session_ctx import SessionTracker  # noqa: E402
 
 
 def _find_sshd_bin() -> str | None:

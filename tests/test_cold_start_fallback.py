@@ -58,11 +58,8 @@ from agent_voice_input.remote_ssh import (  # noqa: E402
     build_probe_stdin_payload,
     decode_probe_stdout,
 )
-from agent_voice_input.session_ctx import (  # noqa: E402
-    BUILTIN_AGENT_HOTWORDS,
-    SessionMatch,
-    SessionTracker,
-)
+from agent_voice_input.session_ctx import SessionTracker  # noqa: E402
+from agent_voice_input.workspace_ctx import BUILTIN_AGENT_HOTWORDS, SessionMatch  # noqa: E402
 from agent_voice_input._remote_probe import extract_prior_sessions_hotwords  # noqa: E402
 from agent_voice_input.workspace_agy import discover_antigravity_ide_prior_sessions  # noqa: E402
 
@@ -2999,7 +2996,7 @@ class TestCompactionMCUpgradeCommit2(unittest.TestCase):
                 tracker.close()
 
     def test_three_path_byte_identical_parity_incremental_reread_and_remote_probe(self) -> None:
-        from agent_voice_input.session_ctx import chunk_turns_for_refiner
+        from agent_voice_input.session_model import chunk_turns_for_refiner
 
         with tempfile.TemporaryDirectory() as td:
             home = Path(td) / "home"
@@ -3162,14 +3159,14 @@ class TestCommit3PositiveEvidenceAndZeroTurnHandoff(unittest.TestCase):
         return pdir
 
     def test_ps_etime_parsing_and_proc_start_time(self) -> None:
-        from agent_voice_input import session_ctx as sc
+        from agent_voice_input import session_discovery as sdisc
 
-        self.assertEqual(sc._parse_ps_etime_seconds("05:12"), 312.0)
-        self.assertEqual(sc._parse_ps_etime_seconds("01:02:03"), 3723.0)
-        self.assertEqual(sc._parse_ps_etime_seconds("2-03:04:05"), 2 * 86400 + 3 * 3600 + 245.0)
-        self.assertIsNone(sc._parse_ps_etime_seconds("not-etime"))
+        self.assertEqual(sdisc._parse_ps_etime_seconds("05:12"), 312.0)
+        self.assertEqual(sdisc._parse_ps_etime_seconds("01:02:03"), 3723.0)
+        self.assertEqual(sdisc._parse_ps_etime_seconds("2-03:04:05"), 2 * 86400 + 3 * 3600 + 245.0)
+        self.assertIsNone(sdisc._parse_ps_etime_seconds("not-etime"))
 
-        rows, starts = sc._parse_ps_table_with_start(
+        rows, starts = sdisc._parse_ps_table_with_start(
             " 101 1 S+ ttys001 00:30 codex\n"
             " 102 1 S+ ttys002 /usr/local/bin/claude\n",
             now=2000.0,
@@ -3199,6 +3196,7 @@ class TestCommit3PositiveEvidenceAndZeroTurnHandoff(unittest.TestCase):
 
     def test_codex_observed_fds_without_rollout_is_zero_turn_and_never_binds_stale(self) -> None:
         from agent_voice_input import session_ctx as sc
+        from agent_voice_input import session_discovery as sdisc
 
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -3214,9 +3212,9 @@ class TestCommit3PositiveEvidenceAndZeroTurnHandoff(unittest.TestCase):
 
             # 1) lsof/fd observed for live Codex PID, NO rollout open -> MUST return None (0th turn)
             with patch.object(
-                sc, "_query_pids_codex_rollout_paths_status", return_value=([], True)
+                sdisc, "_query_pids_codex_rollout_paths_status", return_value=([], True)
             ):
-                hit = sc._find_storage_session_for_cli(
+                hit = sdisc._find_storage_session_for_cli(
                     "codex",
                     home=home,
                     proc_root=None,
@@ -3229,9 +3227,9 @@ class TestCommit3PositiveEvidenceAndZeroTurnHandoff(unittest.TestCase):
 
             # 2) If fds cannot be observed, proc_start_ts - 2s still rejects stale rollout
             with patch.object(
-                sc, "_query_pids_codex_rollout_paths_status", return_value=([], False)
+                sdisc, "_query_pids_codex_rollout_paths_status", return_value=([], False)
             ):
-                hit_stale = sc._find_storage_session_for_cli(
+                hit_stale = sdisc._find_storage_session_for_cli(
                     "codex",
                     home=home,
                     proc_root=None,
@@ -3247,9 +3245,9 @@ class TestCommit3PositiveEvidenceAndZeroTurnHandoff(unittest.TestCase):
                 home, str(repo), "fresh-cx-sid", [("user", "new codex turn")], mtime=new_ts - 1.5
             )
             with patch.object(
-                sc, "_query_pids_codex_rollout_paths_status", return_value=([], False)
+                sdisc, "_query_pids_codex_rollout_paths_status", return_value=([], False)
             ):
-                hit_fresh = sc._find_storage_session_for_cli(
+                hit_fresh = sdisc._find_storage_session_for_cli(
                     "codex",
                     home=home,
                     proc_root=None,
@@ -3522,7 +3520,7 @@ class TestCommit3PositiveEvidenceAndZeroTurnHandoff(unittest.TestCase):
                         "etag": "e1",
                     },
                 )
-                from agent_voice_input.session_ctx import SessionSnapshot
+                from agent_voice_input.session_model import SessionSnapshot
 
                 ws_snap = SessionSnapshot(
                     match=SessionMatch(
@@ -6691,6 +6689,7 @@ class TestR4ColdReviewFixes(unittest.TestCase):
 
     def test_r4_03_macos_darwin_scan_passes_files_by_pid_for_claude_unique_fd(self) -> None:
         from agent_voice_input import session_ctx as sc
+        from agent_voice_input import session_registry as sreg
 
         with tempfile.TemporaryDirectory() as td:
             home = Path(td) / "home"
@@ -6724,12 +6723,12 @@ class TestR4ColdReviewFixes(unittest.TestCase):
                 {401: ["claude", "--resume", "name-A"]},
                 [(401, 1, "claude", proc_start, ["claude", "--resume", "name-A"])],
             )
-            with patch.object(sc, "_list_tty_processes_detailed", return_value=tty_ret), patch.object(
-                sc,
+            with patch.object(sreg, "_list_tty_processes_detailed", return_value=tty_ret), patch.object(
+                sreg,
                 "_query_pids_open_files_and_cwds",
                 return_value=({401: [str(path_a)]}, {401: str(repo)}),
             ):
-                hit, stop_fb, _ev = sc._resolve_by_window_tty_detailed(
+                hit, stop_fb, _ev = sreg._resolve_by_window_tty_detailed(
                     "/dev/ttys007",
                     norm_cwd=str(repo),
                     window_title="claude",
@@ -7247,6 +7246,7 @@ class TestR6ColdReviewFixes(unittest.TestCase):
 
     def test_r6_01_macos_tmux_registry_cross_pane_and_foreign_pid_cannot_rebind_forked_parent(self) -> None:
         from agent_voice_input import session_ctx as sc
+        from agent_voice_input import session_registry as sreg
 
         with tempfile.TemporaryDirectory() as td:
             home = Path(td) / "home"
@@ -7303,8 +7303,10 @@ class TestR6ColdReviewFixes(unittest.TestCase):
             # 1) Live registry record belonging to OTHER pane %1 (tty /dev/ttys001, live PID 501):
             # MUST be rejected by pane/tty ownership check -> None, authoritative_empty=True!
             _write_reg(tmux_pane="%1", tmux_socket="/tmp/tmux-test/default", tty="/dev/ttys001", agent_pid=501)
-            with patch.object(sc, "_list_tty_processes_detailed", return_value=darwin_pane2), patch.object(
-                sc, "_is_pid_alive", return_value=True
+            with (
+                patch.object(sc, "_list_tty_processes_detailed", return_value=darwin_pane2),
+                patch.object(sc, "_is_pid_alive", return_value=True),
+                patch.object(sreg, "_is_pid_alive", return_value=True),
             ):
                 hit1, auth_empty1 = mgr._resolve_tmux_active_pane_detailed(pane2, [rt_dir], window_title="")
             self.assertIsNone(hit1)
@@ -7313,8 +7315,10 @@ class TestR6ColdReviewFixes(unittest.TestCase):
             # 2) Live registry record with NO tmux_pane/tty metadata, only foreign alive agent_pid=501:
             # PID 501 is NOT in pane2's darwin_live_pids {100, 200} -> MUST be rejected!
             _write_reg(agent_pid=501)
-            with patch.object(sc, "_list_tty_processes_detailed", return_value=darwin_pane2), patch.object(
-                sc, "_is_pid_alive", return_value=True
+            with (
+                patch.object(sc, "_list_tty_processes_detailed", return_value=darwin_pane2),
+                patch.object(sc, "_is_pid_alive", return_value=True),
+                patch.object(sreg, "_is_pid_alive", return_value=True),
             ):
                 hit2, auth_empty2 = mgr._resolve_tmux_active_pane_detailed(pane2, [rt_dir], window_title="")
             self.assertIsNone(hit2)
@@ -7351,8 +7355,10 @@ class TestR6ColdReviewFixes(unittest.TestCase):
                 [(501, 500, "claude", proc_start, resume_b_argv)],
             )
             _write_reg(tmux_pane="%1", tmux_socket="/tmp/tmux-test/default", tty="/dev/ttys001", agent_pid=501)
-            with patch.object(sc, "_list_tty_processes_detailed", return_value=darwin_pane1), patch.object(
-                sc, "_is_pid_alive", return_value=True
+            with (
+                patch.object(sc, "_list_tty_processes_detailed", return_value=darwin_pane1),
+                patch.object(sc, "_is_pid_alive", return_value=True),
+                patch.object(sreg, "_is_pid_alive", return_value=True),
             ):
                 hit4, _ = mgr._resolve_tmux_active_pane_detailed(pane1, [rt_dir], window_title="")
             self.assertIsNotNone(hit4)

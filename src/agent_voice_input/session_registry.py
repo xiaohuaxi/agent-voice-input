@@ -1,0 +1,1037 @@
+"""Runtime session registry persistence, validation, pruning, and non-/proc fallback lookup."""
+from __future__ import annotations
+
+from dataclasses import dataclass, replace
+import fcntl
+import json
+import os
+from pathlib import Path
+import re
+import stat
+import time
+from typing import Any, Iterator, Mapping, Sequence
+import uuid
+
+from ._remote_probe import (
+    PROC_START_TOLERANCE_SEC,
+    _classify_interactive_cli,
+    _classify_proc_cli,
+    _extract_claude_cmdline_sid,
+    _is_trusted_runtime_dir,
+    _load_codex_thread_names,
+    _normalize_cwd,
+    _ordered_clis,
+    _read_claude_root_meta,
+    _read_codex_root_meta,
+    _read_trusted_registry_json,
+    _resolve_agy_transcript_path,
+    _safe_mtime,
+    _safe_realpath,
+)
+from ._tmux import (
+    _MAX_TMUX_SOCKET_TARGETS,
+    _TMUX_PANE_ID_RE,
+    _is_live_owned_socket,
+    preferred_tmux_socket_arg,
+)
+from .config import ensure_secure_dir
+from .session_discovery import (
+    _build_agy_match,
+    _collect_claude_storage_matches,
+    _collect_codex_storage_matches,
+    _default_agy_expected_transcript_path,
+    _find_storage_session_for_cli,
+    _is_pid_alive,
+    _iter_numeric_proc_dirs,
+    _list_tty_processes_detailed,
+    _pick_unique_leaf_cli,
+    _query_pids_open_files_and_cwds,
+    _read_proc_cwd,
+    _resolve_valid_agy_root_meta,
+    _safe_wsl_glob_files,
+    _upgrade_agy_transcript_path,
+    normalize_tty_path,
+    ps_proc_info,
+)
+from .session_model import (
+    RouteEvidence,
+    TitleHint,
+)
+from .workspace_ctx import (
+    SessionMatch,
+    _effective_is_wsl,
+)
+
+_REG_SID_RE = re.compile(r"^[0-9a-f]{8}[0-9a-f-]{0,56}$")
+_CTRL_STRIP_RE = re.compile(r"[\x00-\x1f\x7f]")
+
+
+# ---------------------------------------------------------------------------
+# Runtime registry & directory lookup helpers
+# ---------------------------------------------------------------------------
+
+def _clean_pos_int(val: Any) -> int:
+    return int(val) if isinstance(val, int) and not isinstance(val, bool) and val > 0 else 0
+
+
+def _extract_record_pid(rec: Mapping[str, Any]) -> int:
+    return _clean_pos_int(rec.get("agent_pid")) or _clean_pos_int(rec.get("pid"))
+
+
+def _iter_trusted_sessions_dirs(runtime_dirs: Sequence[Path]) -> list[tuple[int, Path]]:
+    out: list[tuple[int, Path]] = []
+    for dir_idx, rt_dir in enumerate(runtime_dirs):
+        if _is_trusted_runtime_dir(rt_dir):
+            sdir = rt_dir / "sessions"
+            if _is_trusted_runtime_dir(sdir):
+                out.append((dir_idx, sdir))
+    return out
+
+
+SESSION_REGISTRY_TTL_SEC: float = 7 * 86400.0
+SESSION_REGISTRY_PRUNE_INTERVAL_SEC: float = 3600.0
+_SESSION_REGISTRY_TMP_STALE_SEC: float = 600.0
+_SESSION_REGISTRY_PRUNE_SCAN_LIMIT: int = 512
+_REGISTRY_LOCK_FILENAME: str = ".registry.lock"
+_REGISTRY_PRUNE_STAMP_FILENAME: str = ".prune.stamp"
+
+
+def _is_same_user_pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except (ProcessLookupError, PermissionError, OSError):
+        return False
+
+
+def _acquire_registry_flock(sessions_dir: Path, *, exclusive: bool, blocking: bool) -> int | None:
+    lock_path = sessions_dir / _REGISTRY_LOCK_FILENAME
+    flags = (
+        os.O_RDWR
+        | os.O_CREAT
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    try:
+        fd = os.open(str(lock_path), flags, 0o600)
+    except OSError:
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid():
+            os.close(fd)
+            return None
+        os.fchmod(fd, 0o600)
+        os.set_inheritable(fd, False)
+        op = (fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH) | (0 if blocking else fcntl.LOCK_NB)
+        fcntl.flock(fd, op)
+        return fd
+    except (BlockingIOError, OSError):
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        return None
+
+
+def _release_registry_flock(fd: int | None) -> None:
+    if fd is None:
+        return
+    try:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+    except OSError:
+        pass
+    try:
+        os.close(fd)
+    except OSError:
+        pass
+
+
+def _touch_prune_stamp_locked(sessions_dir: Path, ts: float) -> None:
+    stamp_path = sessions_dir / _REGISTRY_PRUNE_STAMP_FILENAME
+    flags = (
+        os.O_WRONLY
+        | os.O_CREAT
+        | os.O_TRUNC
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    try:
+        sfd = os.open(str(stamp_path), flags, 0o600)
+    except OSError:
+        return
+    try:
+        st = os.fstat(sfd)
+        if stat.S_ISREG(st.st_mode) and st.st_uid == os.getuid():
+            os.fchmod(sfd, 0o600)
+            os.utime(sfd, (ts, ts))
+    except OSError:
+        pass
+    finally:
+        try:
+            os.close(sfd)
+        except OSError:
+            pass
+
+
+def _is_prune_throttled(sessions_dir: Path, now_wall: float) -> bool:
+    stamp_path = sessions_dir / _REGISTRY_PRUNE_STAMP_FILENAME
+    try:
+        st = os.lstat(stamp_path)
+    except OSError:
+        return False
+    if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid():
+        return False
+    elapsed = now_wall - st.st_mtime
+    return 0.0 <= elapsed < SESSION_REGISTRY_PRUNE_INTERVAL_SEC
+
+
+def _try_claim_prune_slot(sessions_dir: Path, now_wall: float) -> bool:
+    if _is_prune_throttled(sessions_dir, now_wall):
+        return False
+    lfd = _acquire_registry_flock(sessions_dir, exclusive=True, blocking=False)
+    if lfd is None:
+        return False
+    try:
+        locked_now = time.time()
+        if _is_prune_throttled(sessions_dir, locked_now):
+            return False
+        _touch_prune_stamp_locked(sessions_dir, locked_now)
+        return True
+    finally:
+        _release_registry_flock(lfd)
+
+
+def _is_nonproc_cli_pid_alive_or_indeterminate(pid: int, expected_cli: str) -> bool:
+    if not expected_cli or not _is_same_user_pid_alive(pid):
+        return False
+    pinfo = ps_proc_info(pid)
+    if pinfo is None:
+        # `ps` timed out or failed transiently: preserve record if the same-user PID is still alive
+        return _is_same_user_pid_alive(pid)
+    return _classify_interactive_cli(pinfo[0], pinfo[3]) == expected_cli
+
+
+def _unlink_if_same_inode(path: str, expected_id: tuple[int, int], cutoff_mtime: float) -> bool:
+    try:
+        st_cur = os.lstat(path)
+        if (
+            not stat.S_ISREG(st_cur.st_mode)
+            or (st_cur.st_dev, st_cur.st_ino) != expected_id
+            or st_cur.st_mtime > cutoff_mtime
+        ):
+            return False
+        os.unlink(path)
+        return True
+    except OSError:
+        return False
+
+
+def prune_stale_session_registry(
+    runtime_dir: str | Path,
+    *,
+    now_ts: float | None = None,
+    max_age_sec: float = SESSION_REGISTRY_TTL_SEC,
+    proc_root: Path | None = Path("/proc"),
+    _stamp_already_touched: bool = False,
+) -> int:
+    """Prune expired (>7d) dead-PID session registry JSONs and stale (>10m) ``.tmp`` files."""
+    rt_path = Path(runtime_dir)
+    sdir = rt_path / "sessions"
+    if not _is_trusted_runtime_dir(rt_path) or not _is_trusted_runtime_dir(sdir):
+        return 0
+
+    now = float(time.time() if now_ts is None else now_ts)
+    eff_max_age = max(0.0, float(max_age_sec))
+    my_uid = os.getuid()
+    use_proc = proc_root is not None and proc_root.is_dir()
+    candidates: list[tuple[str, tuple[int, int], float]] = []
+    scanned = 0
+
+    try:
+        it = os.scandir(sdir)
+    except OSError:
+        return 0
+
+    with it:
+        for entry in it:
+            if scanned >= _SESSION_REGISTRY_PRUNE_SCAN_LIMIT:
+                break
+            scanned += 1
+            try:
+                st = entry.stat(follow_symlinks=False)
+            except OSError:
+                continue
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode) or st.st_uid != my_uid:
+                continue
+            name = entry.name
+            age = now - st.st_mtime
+            inode_id = (st.st_dev, st.st_ino)
+
+            if name.startswith(".") and name.endswith(".tmp"):
+                if age > _SESSION_REGISTRY_TMP_STALE_SEC:
+                    candidates.append((entry.path, inode_id, now - _SESSION_REGISTRY_TMP_STALE_SEC))
+                continue
+
+            if name.startswith(".") or not name.endswith(".json"):
+                continue
+            if age <= eff_max_age:
+                continue
+
+            rec = _read_trusted_registry_json(Path(entry.path))
+            if rec is None:
+                candidates.append((entry.path, inode_id, now - eff_max_age))
+                continue
+
+            agent_pid = _extract_record_pid(rec)
+            cli = str(rec.get("cli") or "").strip().lower()
+            alive = False
+            if agent_pid > 0:
+                if use_proc and proc_root is not None:
+                    pdir = proc_root / str(agent_pid)
+                    try:
+                        pst = os.stat(pdir)
+                    except OSError:
+                        alive = False
+                    else:
+                        alive = (
+                            stat.S_ISDIR(pst.st_mode)
+                            and pst.st_uid == my_uid
+                            and bool(cli)
+                            and _classify_proc_cli(pdir) == cli
+                        )
+                else:
+                    alive = _is_nonproc_cli_pid_alive_or_indeterminate(agent_pid, cli)
+            if alive:
+                continue
+
+            candidates.append((entry.path, inode_id, now - eff_max_age))
+
+    if not candidates and _stamp_already_touched:
+        return 0
+
+    lfd = _acquire_registry_flock(sdir, exclusive=True, blocking=False)
+    if lfd is None:
+        return 0
+    removed = 0
+    try:
+        if not _stamp_already_touched:
+            _touch_prune_stamp_locked(sdir, now)
+        for path_str, inode_id, cutoff_mtime in candidates:
+            if _unlink_if_same_inode(path_str, inode_id, cutoff_mtime):
+                removed += 1
+    finally:
+        _release_registry_flock(lfd)
+
+    return removed
+
+
+def write_session_registry_entry(
+    runtime_dir: str | Path,
+    *,
+    cli: str,
+    session_id: str,
+    jsonl_path: str,
+    cwd: str = "",
+    tmux_pane: str = "",
+    tmux_socket: str = "",
+    tty: str = "",
+    agent_pid: int = 0,
+    pid: int = 0,
+) -> Path:
+    """Atomically write ``${runtime_dir}/sessions/<cli>-<sid[:8]>.json`` (0700 dirs, 0600 file)."""
+    cli_low = cli.strip().lower()
+    if cli_low not in ("codex", "claude", "agy"):
+        raise ValueError(f"unsupported cli for session registry: {cli!r}")
+    sid_low = session_id.strip().lower()
+    if not _REG_SID_RE.match(sid_low):
+        raise ValueError(f"invalid session_id for session registry: {session_id!r}")
+
+    rt_path = ensure_secure_dir(runtime_dir)
+    sessions_dir = ensure_secure_dir(rt_path / "sessions")
+
+    prefix8 = sid_low[:8]
+    target = sessions_dir / f"{cli_low}-{prefix8}.json"
+    nonce = uuid.uuid4().hex[:12]
+    tmp = sessions_dir / f".{cli_low}-{prefix8}.{os.getpid()}.{nonce}.tmp"
+    tty_clean = _CTRL_STRIP_RE.sub("", (tty or "").strip())
+    eff_tty = normalize_tty_path(tty_clean) or tty_clean
+    eff_pid = _clean_pos_int(agent_pid) or _clean_pos_int(pid)
+    payload: dict[str, Any] = {
+        "cli": cli_low,
+        "session_id": sid_low,
+        "cwd": _normalize_cwd(cwd, wsl=_effective_is_wsl()),
+        "tty": eff_tty,
+        "jsonl_path": jsonl_path,
+        "transcript_path": jsonl_path,
+        "updated_at": time.time(),
+    }
+    pane_clean = _CTRL_STRIP_RE.sub("", (tmux_pane or "").strip())
+    if _TMUX_PANE_ID_RE.match(pane_clean):
+        payload["tmux_pane"] = pane_clean
+        sock_clean = _CTRL_STRIP_RE.sub("", (tmux_socket or "").strip())
+        if sock_clean:
+            payload["tmux_socket"] = sock_clean
+    if eff_pid > 0:
+        payload["agent_pid"] = eff_pid
+        payload["pid"] = eff_pid
+    lfd = _acquire_registry_flock(sessions_dir, exclusive=False, blocking=True)
+    if lfd is None:
+        raise OSError(f"cannot acquire session registry lock in {sessions_dir}")
+    try:
+        open_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(str(tmp), open_flags, 0o600)
+        try:
+            os.fchmod(fd, 0o600)
+            os.write(fd, (json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8"))
+        except Exception:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
+        else:
+            os.close(fd)
+        try:
+            os.replace(str(tmp), str(target))
+        except Exception:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
+    finally:
+        _release_registry_flock(lfd)
+
+    try:
+        if _try_claim_prune_slot(sessions_dir, time.time()):
+            prune_stale_session_registry(rt_path, _stamp_already_touched=True)
+    except Exception:
+        pass
+    return target
+
+
+def _iter_trusted_registry_records(
+    runtime_dirs: Sequence[Path],
+    pattern: str = "*.json",
+) -> Iterator[tuple[int, Path, dict[str, Any]]]:
+    for dir_idx, sdir in _iter_trusted_sessions_dirs(runtime_dirs):
+        for reg_file in sdir.glob(pattern):
+            rec = _read_trusted_registry_json(reg_file)
+            if rec is not None:
+                yield dir_idx, reg_file, rec
+
+
+def _validate_registry_record(
+    rec: Mapping[str, Any],
+    *,
+    expected_cli: str,
+    home: Path,
+    proc_root: Path | None,
+    matched_by: str = "registry",
+    fallback_cwd: str = "",
+    codex_names: Mapping[str, str] | None = None,
+) -> tuple[SessionMatch, float, int] | None:
+    sid = str(rec.get("session_id") or "").strip().lower()
+    if not sid:
+        return None
+    agent_pid = _extract_record_pid(rec)
+    if agent_pid > 0 and proc_root is not None:
+        if proc_root.is_dir():
+            if _classify_proc_cli(proc_root / str(agent_pid)) != expected_cli:
+                return None
+        elif not _is_pid_alive(agent_pid):
+            return None
+
+    eff_wsl = _effective_is_wsl()
+    raw_path = str(rec.get("jsonl_path") or rec.get("transcript_path") or "").strip()
+    if eff_wsl and raw_path:
+        safe_raw = _safe_realpath(raw_path, wsl=True)
+        if not safe_raw:
+            return None
+        raw_path = safe_raw
+    reg_cwd = _normalize_cwd(str(rec.get("cwd") or ""), wsl=eff_wsl)
+    try:
+        updated_at = float(rec.get("updated_at") or 0.0)
+    except (TypeError, ValueError):
+        updated_at = 0.0
+
+    if expected_cli == "agy":
+        valid_agy, live_cwd, _ = _resolve_valid_agy_root_meta(sid, home, proc_root)
+        if not valid_agy:
+            return None
+        tp = _resolve_agy_transcript_path(home, sid, wsl=eff_wsl)
+        if tp is not None:
+            raw_path = str(tp)
+        elif raw_path:
+            raw_path = _upgrade_agy_transcript_path(raw_path)
+        else:
+            raw_path = str(_default_agy_expected_transcript_path(home, sid))
+        if not reg_cwd and live_cwd:
+            reg_cwd = live_cwd
+
+    elif expected_cli == "codex":
+        if not raw_path:
+            return None
+        if os.path.isfile(raw_path) and os.path.getsize(raw_path) > 0:
+            is_cli, meta_sid, meta_cwd = _read_codex_root_meta(raw_path, wsl=eff_wsl)
+            if not is_cli:
+                return None
+            sid = sid or meta_sid
+            if not reg_cwd and meta_cwd:
+                reg_cwd = meta_cwd
+
+    elif expected_cli == "claude":
+        if not raw_path:
+            return None
+        if os.path.isfile(raw_path) and os.path.getsize(raw_path) > 0:
+            is_root, meta_sid, meta_cwd = _read_claude_root_meta(
+                raw_path, allow_empty_or_meta_only=True, wsl=eff_wsl
+            )
+            if not is_root:
+                return None
+            sid = sid or meta_sid
+            if not reg_cwd and meta_cwd:
+                reg_cwd = meta_cwd
+    else:
+        return None
+
+    return (
+        SessionMatch(
+            cli=expected_cli,
+            session_id=sid,
+            jsonl_path=raw_path,
+            cwd=reg_cwd or _normalize_cwd(fallback_cwd, wsl=eff_wsl),
+            matched_by=matched_by,
+            pts_mtime=updated_at,
+            jsonl_mtime=_safe_mtime(raw_path),
+            thread_name=(
+                codex_names.get(sid, "") if (expected_cli == "codex" and codex_names) else ""
+            ),
+        ),
+        updated_at,
+        agent_pid,
+    )
+
+
+@dataclass(frozen=True)
+class _RegistryHit:
+    match: SessionMatch
+    agent_pid: int = 0
+    tty: str = ""
+    tmux_pane: str = ""
+    tmux_socket: str = ""
+
+
+def _lookup_in_registry_detailed(
+    hint: TitleHint,
+    runtime_dirs: Sequence[Path],
+    home: Path,
+    proc_root: Path | None,
+    *,
+    matched_by: str = "registry",
+) -> tuple[_RegistryHit | None, bool]:
+    """Return ``(best_registry_hit, saw_stale_exited)``."""
+    prefix8 = hint.session_token[:8].lower()
+    clis = (hint.cli,) if (hint.explicit_cli and hint.cli) else _ordered_clis(hint.cli)
+    hits: list[tuple[int, int, float, _RegistryHit]] = []
+    saw_stale_exited = False
+    has_proc = proc_root is not None and proc_root.is_dir()
+
+    for dir_idx, sdir in _iter_trusted_sessions_dirs(runtime_dirs):
+        for cli_rank, cli in enumerate(clis):
+            if not cli:
+                continue
+            reg_file = sdir / f"{cli}-{prefix8}.json"
+            rec = _read_trusted_registry_json(reg_file)
+            if rec is None:
+                continue
+            sid = str(rec.get("session_id") or "").strip().lower()
+            if not sid or not sid.startswith(hint.session_token):
+                continue
+            rec_pid = _extract_record_pid(rec)
+            if rec_pid > 0 and proc_root is not None:
+                if has_proc:
+                    if _classify_proc_cli(proc_root / str(rec_pid)) != cli:
+                        saw_stale_exited = True
+                        continue
+                elif not _is_pid_alive(rec_pid):
+                    saw_stale_exited = True
+                    continue
+            validated = _validate_registry_record(
+                rec,
+                expected_cli=cli,
+                home=home,
+                proc_root=proc_root,
+                matched_by=matched_by,
+            )
+            if validated is None:
+                continue
+            cand, updated_at, agent_pid = validated
+            rec_tty = normalize_tty_path(str(rec.get("tty") or ""))
+            rec_pane = str(rec.get("tmux_pane") or "").strip()
+            rec_sock = str(rec.get("tmux_socket") or "").strip()
+            hits.append(
+                (
+                    -dir_idx,
+                    -cli_rank,
+                    updated_at,
+                    _RegistryHit(
+                        match=cand,
+                        agent_pid=agent_pid,
+                        tty=rec_tty,
+                        tmux_pane=rec_pane if _TMUX_PANE_ID_RE.match(rec_pane) else "",
+                        tmux_socket=rec_sock,
+                    ),
+                )
+            )
+
+    if not hits:
+        return None, saw_stale_exited
+    hits.sort(key=lambda item: (item[0], item[1], item[2]), reverse=True)
+    return hits[0][3], False
+
+
+def _collect_stale_registry_ttys(
+    hint: TitleHint,
+    runtime_dirs: Sequence[Path],
+) -> set[str]:
+    """Collect exact TTY identifiers recorded on dead local registry entries matching ``hint``."""
+    prefix8 = hint.session_token[:8].lower()
+    clis = (hint.cli,) if (hint.explicit_cli and hint.cli) else _ordered_clis(hint.cli)
+    ttys: set[str] = set()
+    for _dir_idx, sdir in _iter_trusted_sessions_dirs(runtime_dirs):
+        for cli in clis:
+            if not cli:
+                continue
+            rec = _read_trusted_registry_json(sdir / f"{cli}-{prefix8}.json")
+            if rec is None:
+                continue
+            sid = str(rec.get("session_id") or "").strip().lower()
+            if not sid or not sid.startswith(hint.session_token):
+                continue
+            raw_tty = str(rec.get("tty") or "").strip()
+            if raw_tty and raw_tty not in ("?", "??", "-", "/dev/tty", "/dev/null"):
+                ttys.add(raw_tty)
+                norm_t = normalize_tty_path(raw_tty)
+                if norm_t:
+                    ttys.add(norm_t)
+    return ttys
+
+
+def _collect_live_claimed_claude_sids(
+    runtime_dirs: Sequence[Path],
+    proc_root: Path | None,
+) -> dict[str, int]:
+    """Return ``{session_id: agent_pid}`` for Claude sessions actively owned by a live PID."""
+    claimed: dict[str, int] = {}
+    if proc_root is None:
+        return claimed
+    has_proc = proc_root.is_dir()
+    for _, _, rec in _iter_trusted_registry_records(runtime_dirs, "claude-*.json"):
+        sid = str(rec.get("session_id") or "").strip().lower()
+        agent_pid = _extract_record_pid(rec)
+        if sid and agent_pid > 0 and sid not in claimed:
+            is_live = (
+                (_classify_proc_cli(proc_root / str(agent_pid)) == "claude")
+                if has_proc
+                else _is_pid_alive(agent_pid)
+            )
+            if is_live:
+                claimed[sid] = agent_pid
+    if has_proc:
+        for pdir in _iter_numeric_proc_dirs(proc_root):
+            if _classify_proc_cli(pdir) != "claude":
+                continue
+            pinned = _extract_claude_cmdline_sid(pdir)
+            if pinned and pinned not in claimed:
+                claimed[pinned] = int(pdir.name)
+    return claimed
+
+
+def _collect_registry_tmux_sockets(runtime_dirs: Sequence[Path]) -> list[str]:
+    found: list[str] = []
+    seen: set[str] = set()
+    for _, _, rec in _iter_trusted_registry_records(runtime_dirs):
+        raw_sock = str(rec.get("tmux_socket") or "").strip()
+        if not raw_sock or not _is_live_owned_socket(raw_sock):
+            continue
+        real_sock = os.path.realpath(raw_sock)
+        if real_sock not in seen:
+            seen.add(real_sock)
+            found.append(preferred_tmux_socket_arg(raw_sock))
+            if len(found) >= _MAX_TMUX_SOCKET_TARGETS:
+                break
+    return found
+
+
+def _collect_tmux_bound_session_keys(runtime_dirs: Sequence[Path]) -> set[str]:
+    bound: set[str] = set()
+    for _, _, rec in _iter_trusted_registry_records(runtime_dirs):
+        if not str(rec.get("tmux_pane") or "").strip():
+            continue
+        cli = str(rec.get("cli") or "").strip().lower()
+        sid = str(rec.get("session_id") or "").strip().lower()
+        if cli in ("codex", "claude", "agy") and sid:
+            bound.add(f"{cli}:{sid}")
+    return bound
+
+
+# ---------------------------------------------------------------------------
+# Title token, TTY & non-/proc fallback resolution
+# ---------------------------------------------------------------------------
+
+def _lookup_by_full_uuid(
+    hint: TitleHint,
+    home: Path,
+    proc_root: Path | None,
+) -> SessionMatch | None:
+    uid = hint.session_token.lower()
+    clis = (hint.cli,) if (hint.explicit_cli and hint.cli) else _ordered_clis(hint.cli)
+
+    for cli in clis:
+        if cli == "codex":
+            hits = _collect_codex_storage_matches(
+                home,
+                matched_by="title_uuid",
+                file_glob=f"rollout-*-{uid}.jsonl",
+                fallback_sid=uid,
+                codex_names={},
+            )
+            if hits:
+                return hits[0]
+        elif cli == "agy":
+            agy_hit = _build_agy_match(
+                uid, home=home, proc_root=proc_root, matched_by="title_uuid"
+            )
+            if agy_hit is not None:
+                return agy_hit
+        elif cli == "claude":
+            hits = _collect_claude_storage_matches(
+                home,
+                matched_by="title_uuid",
+                file_glob=f"{uid}.jsonl",
+                fallback_sid=uid,
+                allow_empty_global=True,
+            )
+            if hits:
+                return hits[0]
+    return None
+
+
+def _lookup_by_short_prefix(
+    hint: TitleHint,
+    home: Path,
+    proc_root: Path | None,
+    proc_candidates: Sequence[SessionMatch],
+) -> SessionMatch | None:
+    prefix = hint.session_token.lower()
+    clis = (hint.cli,) if (hint.explicit_cli and hint.cli) else _ordered_clis(hint.cli)
+
+    # 1. Prefer live /proc foreground root sessions matching the prefix
+    proc_hits = [
+        c for c in proc_candidates if c.session_id.lower().startswith(prefix) and c.cli in clis
+    ]
+    if proc_hits:
+        proc_hits.sort(
+            key=lambda c: (
+                1 if c.cli == hint.cli else 0,
+                max(c.pts_mtime, c.jsonl_mtime),
+                c.jsonl_mtime,
+            ),
+            reverse=True,
+        )
+        return replace(proc_hits[0], matched_by="title_prefix")
+
+    # 2. Prefix match in session storage directories (strictly active/root sessions only)
+    dir_hits: list[SessionMatch] = []
+    for cli in clis:
+        if cli == "codex":
+            dir_hits.extend(
+                _collect_codex_storage_matches(
+                    home,
+                    matched_by="title_prefix",
+                    file_glob=f"rollout-*-{prefix}*.jsonl",
+                    sid_prefix=prefix,
+                    codex_names={},
+                )
+            )
+        elif cli == "agy":
+            eff_wsl = _effective_is_wsl()
+            for lf_str in _safe_wsl_glob_files(
+                home / ".gemini" / "antigravity-cli" / "presence",
+                1,
+                f"{prefix}*.lock",
+                wsl=eff_wsl,
+            ):
+                cid = Path(lf_str).stem.lower()
+                if cid.startswith(prefix):
+                    agy_hit = _build_agy_match(
+                        cid, home=home, proc_root=proc_root, matched_by="title_prefix"
+                    )
+                    if agy_hit is not None:
+                        dir_hits.append(agy_hit)
+        elif cli == "claude":
+            dir_hits.extend(
+                _collect_claude_storage_matches(
+                    home,
+                    matched_by="title_prefix",
+                    file_glob=f"{prefix}*.jsonl",
+                    sid_prefix=prefix,
+                    allow_empty_global=True,
+                )
+            )
+
+    if not dir_hits:
+        return None
+    dir_hits.sort(key=lambda c: (1 if c.cli == hint.cli else 0, c.jsonl_mtime), reverse=True)
+    return dir_hits[0]
+
+
+def _lookup_tty_in_registry(
+    norm_tty: str,
+    live_pids: set[int],
+    active_cli_set: set[str],
+    runtime_dirs: Sequence[Path],
+    home: Path,
+    proc_root: Path | None,
+    fallback_cwd: str = "",
+) -> SessionMatch | None:
+    codex_names = _load_codex_thread_names(home, wsl=_effective_is_wsl())
+    hits: list[tuple[int, int, float, SessionMatch]] = []
+    for dir_idx, _, rec in _iter_trusted_registry_records(runtime_dirs):
+        reg_tty = normalize_tty_path(str(rec.get("tty") or ""))
+        reg_pid = _extract_record_pid(rec)
+        cli = str(rec.get("cli") or "").strip().lower()
+        if cli not in ("codex", "claude", "agy"):
+            continue
+
+        if reg_pid > 0 and reg_pid in live_pids:
+            pid_rank = 2
+        elif reg_tty == norm_tty:
+            if reg_pid > 0 and not _is_pid_alive(reg_pid):
+                continue
+            if live_pids and cli not in active_cli_set:
+                continue
+            pid_rank = 1
+        else:
+            continue
+
+        validated = _validate_registry_record(
+            rec,
+            expected_cli=cli,
+            home=home,
+            proc_root=proc_root,
+            matched_by="tty_registry",
+            fallback_cwd=fallback_cwd,
+            codex_names=codex_names,
+        )
+        if validated is not None:
+            cand, updated_at, _ = validated
+            hits.append((pid_rank, -dir_idx, updated_at, cand))
+    if not hits:
+        return None
+    hits.sort(key=lambda item: (item[0], item[1], item[2]), reverse=True)
+    return hits[0][3]
+
+
+def _resolve_by_window_tty_detailed(
+    norm_tty: str,
+    *,
+    norm_cwd: str,
+    window_pid: int = 0,
+    window_title: str,
+    runtime_dirs: Sequence[Path],
+    home: Path,
+    proc_root: Path | None,
+    claimed_claude_sids: Mapping[str, int] | None = None,
+) -> tuple[SessionMatch | None, bool, RouteEvidence | None]:
+    """Resolve active session bound to ``norm_tty``; return ``(match, stop_fallback, route_evidence)``."""
+    (
+        live_pids,
+        interactive_agents,
+        has_mux,
+        start_by_pid,
+        argv_by_pid,
+        detailed_rows,
+    ) = _list_tty_processes_detailed(norm_tty, proc_root, window_pid=window_pid)
+    active_cli_set = {cli_k for _pid, cli_k in interactive_agents}
+    focus_id = f"tty:{norm_tty}" if norm_tty else ""
+
+    reg_hit = _lookup_tty_in_registry(
+        norm_tty,
+        live_pids,
+        active_cli_set,
+        runtime_dirs,
+        home,
+        proc_root,
+        fallback_cwd=norm_cwd,
+    )
+    if reg_hit is not None:
+        reg_cli_pids = [pid for pid, cli_k in interactive_agents if cli_k == reg_hit.cli]
+        reg_pid = reg_cli_pids[0] if len(reg_cli_pids) == 1 else 0
+        return (
+            reg_hit,
+            True,
+            RouteEvidence(
+                resolved_cwd=reg_hit.cwd or norm_cwd,
+                focus_id=focus_id,
+                matched_pid=reg_pid,
+            ),
+        )
+
+    cwd_by_agent: dict[int, str] = {}
+    has_proc_root = proc_root is not None and proc_root.is_dir()
+    for agent_pid, cli_kind in interactive_agents:
+        pid_open_files: Sequence[str] | None = None
+        if has_proc_root and proc_root is not None:
+            proc_cwd = _read_proc_cwd(proc_root / str(agent_pid))
+        else:
+            fmap, cmap = _query_pids_open_files_and_cwds((agent_pid,), None, timeout=2.0)
+            proc_cwd = cmap.get(agent_pid, "")
+            pid_open_files = fmap.get(agent_pid, ())
+        eff_cwd = proc_cwd or norm_cwd
+        if eff_cwd:
+            cwd_by_agent[agent_pid] = eff_cwd
+        hit = _find_storage_session_for_cli(
+            cli_kind,
+            home=home,
+            proc_root=proc_root,
+            eff_cwd=eff_cwd,
+            window_title=window_title,
+            agent_pid=agent_pid,
+            matched_by="tty_ps",
+            claimed_claude_sids=claimed_claude_sids,
+            proc_start_ts=start_by_pid.get(agent_pid, 0.0),
+            agent_argv=argv_by_pid.get(agent_pid, ()),
+            open_files=pid_open_files,
+        )
+        if hit is not None:
+            return (
+                hit,
+                True,
+                RouteEvidence(
+                    resolved_cwd=hit.cwd or eff_cwd,
+                    focus_id=focus_id,
+                    matched_pid=agent_pid,
+                ),
+            )
+
+    if interactive_agents:
+        zt_cli, zt_pid, zt_start, _zt_argv, zt_amb = _pick_unique_leaf_cli(detailed_rows)
+        zt_cwd = cwd_by_agent.get(zt_pid, "") or norm_cwd
+        ev = RouteEvidence(
+            resolved_cwd=zt_cwd,
+            focus_id=focus_id,
+            zero_turn_cli=zt_cli,
+            zero_turn_pid=zt_pid,
+            zero_turn_proc_start=zt_start,
+            zero_turn_ambiguous=zt_amb,
+        )
+        return None, True, ev
+    if live_pids and not has_mux:
+        return None, True, RouteEvidence(resolved_cwd=norm_cwd, focus_id=focus_id)
+    return None, False, None
+
+
+def _resolve_by_window_tty(
+    norm_tty: str,
+    *,
+    norm_cwd: str,
+    window_pid: int = 0,
+    window_title: str,
+    runtime_dirs: Sequence[Path],
+    home: Path,
+    proc_root: Path | None,
+    claimed_claude_sids: Mapping[str, int] | None = None,
+) -> tuple[SessionMatch | None, bool]:
+    """Resolve active session bound to ``norm_tty``; return ``(match, stop_fallback)``."""
+    hit, stop_fb, _ev = _resolve_by_window_tty_detailed(
+        norm_tty,
+        norm_cwd=norm_cwd,
+        window_pid=window_pid,
+        window_title=window_title,
+        runtime_dirs=runtime_dirs,
+        home=home,
+        proc_root=proc_root,
+        claimed_claude_sids=claimed_claude_sids,
+    )
+    return hit, stop_fb
+
+
+def _scan_nonproc_fallback_sessions(
+    home: Path,
+    runtime_dirs: Sequence[Path],
+    window_cwd: str = "",
+    *,
+    check_pid_alive: bool = True,
+    min_mtime_by_cli: Mapping[str, float] | None = None,
+    include_unhooked_storage: bool = True,
+) -> list[SessionMatch]:
+    """Fallback for macOS (no ``/proc``): active runtime registry + recent root transcripts."""
+    codex_names = _load_codex_thread_names(home, wsl=_effective_is_wsl())
+    by_key: dict[str, SessionMatch] = {}
+    key_tier: dict[str, int] = {}
+    eff_proc_for_reg: Path | None = Path("/__nonproc__") if check_pid_alive else None
+
+    for dir_idx, _, rec in _iter_trusted_registry_records(runtime_dirs):
+        cli = str(rec.get("cli") or "").strip().lower()
+        if cli not in ("codex", "claude", "agy"):
+            continue
+        validated = _validate_registry_record(
+            rec,
+            expected_cli=cli,
+            home=home,
+            proc_root=eff_proc_for_reg,
+            matched_by="recent_root",
+            codex_names=codex_names,
+        )
+        if validated is None:
+            continue
+        cand, updated_at, _ = validated
+        prev = by_key.get(cand.session_key)
+        prev_tier = key_tier.get(cand.session_key, 999999)
+        if prev is None or (-dir_idx, updated_at) >= (-prev_tier, prev.pts_mtime):
+            by_key[cand.session_key] = cand
+            key_tier[cand.session_key] = dir_idx
+
+    if not include_unhooked_storage:
+        return list(by_key.values())
+
+    cx_min_mt = float((min_mtime_by_cli or {}).get("codex", 0.0) or 0.0)
+    for cand in _collect_codex_storage_matches(
+        home, matched_by="recent_root", limit=24, codex_names=codex_names
+    ):
+        if cx_min_mt > 0.0 and cand.jsonl_mtime < cx_min_mt - PROC_START_TOLERANCE_SEC:
+            continue
+        by_key.setdefault(cand.session_key, cand)
+
+    cl_min_mt = float((min_mtime_by_cli or {}).get("claude", 0.0) or 0.0)
+    for cand in _collect_claude_storage_matches(
+        home,
+        matched_by="recent_root",
+        eff_cwd=window_cwd,
+        allow_empty_global=not bool(window_cwd),
+        limit=24,
+    ):
+        if cl_min_mt > 0.0 and cand.jsonl_mtime < cl_min_mt - PROC_START_TOLERANCE_SEC:
+            continue
+        by_key.setdefault(cand.session_key, cand)
+
+    eff_wsl = _effective_is_wsl()
+    for lf_str in _safe_wsl_glob_files(
+        home / ".gemini" / "antigravity-cli" / "presence", 1, "*.lock", wsl=eff_wsl
+    ):
+        agy_cand = _build_agy_match(
+            Path(lf_str).stem, home=home, proc_root=None, matched_by="recent_root"
+        )
+        if agy_cand is not None:
+            by_key.setdefault(agy_cand.session_key, agy_cand)
+
+    return list(by_key.values())

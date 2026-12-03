@@ -92,10 +92,8 @@ from agent_voice_input.platform_common import (  # noqa: E402
     NoMicrophoneError,
 )
 from agent_voice_input.platform_linux import LinuxPlatform  # noqa: E402
-from agent_voice_input.session_ctx import (  # noqa: E402
-    encode_claude_project_dir,
-    write_session_registry_entry,
-)
+from agent_voice_input._remote_probe import encode_claude_project_dir  # noqa: E402
+from agent_voice_input.session_registry import write_session_registry_entry  # noqa: E402
 
 _ITEST_ENABLED = (
     sys.platform == "linux"

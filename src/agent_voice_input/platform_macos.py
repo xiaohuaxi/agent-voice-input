@@ -57,14 +57,14 @@ from .platform_common import (
     invoke_same_window_verifier,
     make_once_commit_guard,
 )
-from .session_ctx import (
-    SessionTracker,
-    _collect_registry_tmux_sockets,
+from .session_ctx import SessionTracker
+from .session_discovery import (
     _tty_matches,
     collect_darwin_window_pty_tree,
     normalize_tty_path,
-    parse_window_title_hint,
 )
+from .session_model import parse_window_title_hint
+from .session_registry import _collect_registry_tmux_sockets
 
 MAC_SHIM_DIR = Path(__file__).resolve().with_name("mac_shim")
 SHIM_SCHEMA_VERSION = 5

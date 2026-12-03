@@ -57,7 +57,8 @@ from agent_voice_input.platform_wsl import (  # noqa: E402
 )
 from agent_voice_input.refiner import create_refiner  # noqa: E402
 from agent_voice_input.refiner_core import BaseRefiner, RefinerResult  # noqa: E402
-from agent_voice_input.session_ctx import SessionTracker, write_session_registry_entry  # noqa: E402
+from agent_voice_input.session_ctx import SessionTracker  # noqa: E402
+from agent_voice_input.session_registry import write_session_registry_entry  # noqa: E402
 
 
 def _voiced_wav(duration_ms: int = 450, amp: int = 6000) -> bytes:
@@ -694,7 +695,7 @@ class AppScopeAndGlobalDeliveryTests(unittest.TestCase):
             self.assertEqual(sync_calls[0], 1)
 
     def test_wsl_non_terminal_delivery_paste_chords_and_wt_tab_token_conflict(self) -> None:
-        from agent_voice_input.session_ctx import parse_window_title_hint
+        from agent_voice_input.session_model import parse_window_title_hint
 
         plat = WslPlatform(Config(), env={})
         sent_rpcs: list[dict[str, object]] = []
