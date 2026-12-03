@@ -3415,9 +3415,18 @@ class VoiceInputDaemon:
             except Exception:
                 hw_status = None
             if isinstance(self.platform, LinuxPlatform):
-                from .linux_hotkeys import describe_linux_hotkey_status
-
-                hotkey_status = describe_linux_hotkey_status(self.env, scope=self.cfg.hotkey.scope)
+                sess = self.platform.session
+                eff_scope = (self.cfg.hotkey.scope or "all").strip().lower() or "all"
+                hotkey_status: dict[str, Any] = {
+                    "backend": "linux_desktop",
+                    "desktop": sess.desktop,
+                    "session_kind": sess.kind,
+                    "trigger_mode": "desktop_shortcut",
+                    "scope": eff_scope,
+                    "live_queried": False,
+                }
+                if sess.kind not in ("wayland", "x11") or sess.desktop not in ("gnome", "kde"):
+                    hotkey_status["manual_required"] = True
             else:
                 hotkey_status = {
                     "key": self.cfg.hotkey.key,

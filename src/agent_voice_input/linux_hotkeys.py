@@ -373,6 +373,7 @@ def get_gnome_hotkey_status(
     *,
     deadline: float | None = None,
     run_fn: Callable[..., subprocess.CompletedProcess[Any]] | None = None,
+    include_conflicts: bool = True,
 ) -> dict[str, Any]:
     """Inspect current GNOME custom keybinding registration and conflicts (read-only)."""
     src_env = os.environ if env is None else env
@@ -457,8 +458,9 @@ def get_gnome_hotkey_status(
     }
 
     conflicts: list[dict[str, str]] = []
-    if (toggle_slot["registered"] and toggle_slot["binding"]) or (
-        cancel_slot["registered"] and cancel_slot["binding"]
+    if include_conflicts and (
+        (toggle_slot["registered"] and toggle_slot["binding"])
+        or (cancel_slot["registered"] and cancel_slot["binding"])
     ):
         existing_bindings = _collect_gnome_existing_bindings(
             gs_bin, existing_paths, env=src_env, deadline=eff_deadline, run_fn=run_fn
@@ -2145,11 +2147,17 @@ def get_linux_hotkey_status(
     *,
     deadline: float | None = None,
     run_fn: Callable[..., subprocess.CompletedProcess[Any]] | None = None,
+    include_conflicts: bool = True,
 ) -> dict[str, Any]:
     """Dispatch read-only hotkey status inspection by detected Linux desktop (GNOME vs KDE)."""
     desktop = detect_linux_desktop(env)
     if desktop == "gnome":
-        return get_gnome_hotkey_status(env=env, deadline=deadline, run_fn=run_fn)
+        return get_gnome_hotkey_status(
+            env=env,
+            deadline=deadline,
+            run_fn=run_fn,
+            include_conflicts=include_conflicts,
+        )
     if desktop == "kde":
         return get_kde_hotkey_status(env=env, deadline=deadline, run_fn=run_fn)
     return {
@@ -2249,6 +2257,9 @@ def describe_linux_hotkey_status(
         "configured": False,
         "key": "",
         "cancel_key": "",
+        "command_valid": True,
+        "cancel_command_valid": True,
+        "query_failed": False,
         "trigger_mode": "desktop_shortcut",
         "scope": eff_scope,
     }
@@ -2257,16 +2268,33 @@ def describe_linux_hotkey_status(
         return base
     eff_deadline = deadline if deadline is not None else (time.monotonic() + 1.5)
     try:
-        res = get_linux_hotkey_status(env=env, deadline=eff_deadline, run_fn=run_fn)
-    except Exception:
+        res = get_linux_hotkey_status(
+            env=env,
+            deadline=eff_deadline,
+            run_fn=run_fn,
+            include_conflicts=False,
+        )
+    except Exception as exc:
+        base["query_failed"] = True
+        base["error"] = str(exc).strip() or "hotkey query failed"
+        return base
+    if not res.get("ok"):
+        base["query_failed"] = True
+        err_msg = str(res.get("error") or "").strip()
+        if err_msg:
+            base["error"] = err_msg
         return base
     t_slot = res.get("toggle") if isinstance(res.get("toggle"), Mapping) else {}
     c_slot = res.get("cancel") if isinstance(res.get("cancel"), Mapping) else {}
     toggle_key = str(t_slot.get("binding") or "").strip() if t_slot.get("registered") else ""
     cancel_key = str(c_slot.get("binding") or "").strip() if c_slot.get("registered") else ""
-    base["configured"] = bool(res.get("ok") and res.get("configured") and toggle_key)
+    toggle_cmd_valid = bool(t_slot.get("command_valid", True)) if toggle_key else True
+    cancel_cmd_valid = bool(c_slot.get("command_valid", True)) if cancel_key else True
+    base["configured"] = bool(res.get("configured") and toggle_key)
     base["key"] = toggle_key
     base["cancel_key"] = cancel_key
+    base["command_valid"] = toggle_cmd_valid and cancel_cmd_valid
+    base["cancel_command_valid"] = cancel_cmd_valid
     return base
 
 

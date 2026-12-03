@@ -31,6 +31,7 @@ from agent_voice_input.config import (  # noqa: E402
     _is_codex_lightweight_model_slug,
     read_codex_models_cache,
     resolve_codex_default_model,
+    resolve_credentials,
 )
 from agent_voice_input.daemon import VoiceInputDaemon  # noqa: E402
 from agent_voice_input.daemon_pipeline import (  # noqa: E402
@@ -45,15 +46,21 @@ from agent_voice_input.http_transport import (  # noqa: E402
 )
 from agent_voice_input.hud import format_refiner_fallback_hud_text  # noqa: E402
 from agent_voice_input.linux_env import LinuxSession  # noqa: E402
-from agent_voice_input.linux_hotkeys import describe_linux_hotkey_status  # noqa: E402
+from agent_voice_input.linux_hotkeys import (  # noqa: E402
+    describe_linux_hotkey_status,
+    get_gnome_hotkey_status,
+)
 from agent_voice_input.platform_common import ForegroundWindow, JsonlShimMixin, PasteOutcome  # noqa: E402
 from agent_voice_input.platform_linux import LinuxPlatform  # noqa: E402
 from agent_voice_input.refiner import (  # noqa: E402
     BaseRefiner,
     CodexRefiner,
+    OpenAIResponsesRefiner,
     RefinerResult,
     _RefinerAttemptError,
     _is_codex_model_unsupported_error,
+    _is_codex_model_unsupported_text,
+    probe_api_key_refiner_inference,
 )
 from agent_voice_input.session_ctx import SessionTracker  # noqa: E402
 
@@ -319,11 +326,18 @@ class Batch1OpusP2AndFeedbackTests(unittest.TestCase):
                 pass
 
         with tempfile.TemporaryDirectory() as td:
-            rt = Path(td) / "rt"
+            root = Path(td)
+            rt = root / "rt"
             rt.mkdir(parents=True)
-            tracker = SessionTracker(home_dir=Path(td), runtime_dir=rt, env={}, proc_root=None)
+            iso_env = {
+                "HOME": str(root),
+                "CODEX_HOME": str(root / "codex_home"),
+                "AGENT_VOICE_INPUT_HOME": str(root / "avi_home"),
+            }
+            tracker = SessionTracker(home_dir=root, runtime_dir=rt, env=iso_env, proc_root=None)
             daemon = VoiceInputDaemon(
                 Config(hotkey=HotkeyConfig(debounce_ms=0)),
+                env=iso_env,
                 runtime_dir=rt,
                 platform=_StubPlatform(),
                 asr_provider=_SlowAAsr(),
@@ -731,25 +745,45 @@ class Batch1OpusP2AndFeedbackTests(unittest.TestCase):
         assert row_sway is not None
         self.assertIn("agent-voice-input hotkey status", row_sway[1])
 
-        # 6. Daemon status RPC on LinuxPlatform uses describe_linux_hotkey_status
+        # 6. Daemon status RPC on LinuxPlatform returns zero-subprocess metadata (never spawns gsettings/gdbus)
         with tempfile.TemporaryDirectory() as td:
-            rt = Path(td) / "rt"
+            root = Path(td)
+            rt = root / "rt"
             rt.mkdir(parents=True)
-            tracker = SessionTracker(home_dir=Path(td), runtime_dir=rt, env={}, proc_root=None)
+            iso_env = {
+                "HOME": str(root),
+                "CODEX_HOME": str(root / "codex_home"),
+                "AGENT_VOICE_INPUT_HOME": str(root / "avi_home"),
+            }
+            tracker = SessionTracker(home_dir=root, runtime_dir=rt, env=iso_env, proc_root=None)
             plat = LinuxPlatform(
                 Config(),
-                env={},
+                env=iso_env,
                 session=LinuxSession(kind="wayland", desktop="gnome", reason="test", wayland_display="wayland-0"),
             )
-            daemon = VoiceInputDaemon(Config(), runtime_dir=rt, platform=plat, tracker=tracker)
+            daemon = VoiceInputDaemon(
+                Config(),
+                env=iso_env,
+                runtime_dir=rt,
+                platform=plat,
+                tracker=tracker,
+            )
             try:
-                with mock.patch(
-                    "agent_voice_input.linux_hotkeys.describe_linux_hotkey_status",
-                    return_value=hk_reg,
+                with (
+                    mock.patch(
+                        "agent_voice_input.linux_hotkeys.describe_linux_hotkey_status",
+                        side_effect=AssertionError("status IPC must not spawn hotkey query subprocesses"),
+                    ),
+                    mock.patch(
+                        "subprocess.run",
+                        side_effect=AssertionError("status IPC must not spawn subprocesses"),
+                    ),
                 ):
                     st_resp = daemon.handle_control({"cmd": "status"})
                 self.assertEqual(st_resp["hotkey"]["backend"], "linux_desktop")
-                self.assertEqual(st_resp["hotkey"]["key"], "<Super><Shift>v")
+                self.assertEqual(st_resp["hotkey"]["desktop"], "gnome")
+                self.assertEqual(st_resp["hotkey"]["session_kind"], "wayland")
+                self.assertIs(st_resp["hotkey"]["live_queried"], False)
             finally:
                 daemon.close()
                 tracker.close()
@@ -823,6 +857,547 @@ class Batch1OpusP2AndFeedbackTests(unittest.TestCase):
             )
             self.assertIn("Refiner   codex /", txt_ready)
             self.assertIn("auto -> codex", txt_ready)
+
+
+class TestColdReviewFixes(unittest.TestCase):
+    """Targeted regression tests for Batch 1+2 cold-review P1/P2 fixes."""
+
+    def test_p1_1_linux_hotkey_include_conflicts_false_and_cli_status_enrichment(self) -> None:
+        """P1-1: describe_linux_hotkey_status skips conflict scan; CLI status human enriches live_queried=False."""
+        # 1. describe_linux_hotkey_status passes include_conflicts=False
+        with (
+            mock.patch(
+                "agent_voice_input.linux_hotkeys.detect_linux_session",
+                return_value=LinuxSession(kind="wayland", desktop="gnome", reason="test", wayland_display="wayland-0"),
+            ),
+            mock.patch(
+                "agent_voice_input.linux_hotkeys.get_linux_hotkey_status",
+                return_value={
+                    "ok": True,
+                    "configured": True,
+                    "toggle": {"registered": True, "binding": "<Super>v", "command_valid": True},
+                    "cancel": {"registered": False, "binding": "", "command_valid": False},
+                },
+            ) as mock_get,
+        ):
+            res = describe_linux_hotkey_status({}, scope="all")
+        self.assertTrue(res["configured"])
+        self.assertEqual(res["key"], "<Super>v")
+        self.assertIs(mock_get.call_args.kwargs.get("include_conflicts"), False)
+
+        # 2. get_gnome_hotkey_status(..., include_conflicts=False) skips _collect_gnome_existing_bindings
+        with (
+            mock.patch("agent_voice_input.linux_hotkeys._resolve_gsettings_bin", return_value="/usr/bin/gsettings"),
+            mock.patch(
+                "agent_voice_input.linux_hotkeys._read_custom_keybinding_paths",
+                return_value=(True, ["/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/agent-voice-input-toggle/"], ""),
+            ),
+            mock.patch(
+                "agent_voice_input.linux_hotkeys._read_custom_slot",
+                side_effect=[
+                    (True, {"name": "AVI", "command": "/usr/bin/env agent-voice-input toggle", "binding": "<Super>v"}),
+                    (True, {"name": "", "command": "", "binding": ""}),
+                ],
+            ),
+            mock.patch(
+                "agent_voice_input.linux_hotkeys._is_command_executable_valid",
+                return_value=True,
+            ),
+            mock.patch(
+                "agent_voice_input.linux_hotkeys._collect_gnome_existing_bindings",
+                side_effect=AssertionError("conflict scan must not run when include_conflicts=False"),
+            ),
+        ):
+            st_nc = get_gnome_hotkey_status({}, include_conflicts=False)
+        self.assertTrue(st_nc["ok"])
+        self.assertTrue(st_nc["configured"])
+        self.assertEqual(st_nc["conflicts"], [])
+
+        # 3. CLI `status` enriches live_queried=False for human output, while `--json` stays subprocess-free
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            iso_env = {
+                "HOME": str(root),
+                "CODEX_HOME": str(root / "codex_home"),
+                "AGENT_VOICE_INPUT_HOME": str(root / "avi_home"),
+                "AGENT_VOICE_INPUT_RUNTIME_DIR": str(root / "rt"),
+            }
+            raw_daemon_resp = {
+                "ok": True,
+                "pid": 123,
+                "state": "idle",
+                "hotkey": {
+                    "backend": "linux_desktop",
+                    "desktop": "gnome",
+                    "session_kind": "wayland",
+                    "trigger_mode": "desktop_shortcut",
+                    "scope": "coding",
+                    "live_queried": False,
+                },
+            }
+            enriched_hk = {
+                "backend": "linux_desktop",
+                "desktop": "gnome",
+                "session_kind": "wayland",
+                "configured": True,
+                "key": "<Super><Shift>v",
+                "cancel_key": "",
+                "command_valid": True,
+                "query_failed": False,
+                "trigger_mode": "desktop_shortcut",
+                "scope": "coding",
+            }
+            out_human = io.StringIO()
+            with (
+                mock.patch.dict(os.environ, iso_env, clear=True),
+                mock.patch("agent_voice_input.control_ipc.probe_daemon_status", return_value=dict(raw_daemon_resp)),
+                mock.patch(
+                    "agent_voice_input.linux_hotkeys.describe_linux_hotkey_status",
+                    return_value=enriched_hk,
+                ) as mock_desc,
+                mock.patch("sys.stdout", out_human),
+            ):
+                rc_h = cli_mod.main(["status"])
+            self.assertEqual(rc_h, 0)
+            mock_desc.assert_called_once()
+            self.assertIn("<Super><Shift>v", out_human.getvalue())
+
+            out_json = io.StringIO()
+            with (
+                mock.patch.dict(os.environ, iso_env, clear=True),
+                mock.patch("agent_voice_input.control_ipc.probe_daemon_status", return_value=dict(raw_daemon_resp)),
+                mock.patch(
+                    "agent_voice_input.linux_hotkeys.describe_linux_hotkey_status",
+                    side_effect=AssertionError("--json must not invoke desktop hotkey subprocesses"),
+                ),
+                mock.patch("sys.stdout", out_json),
+            ):
+                rc_j = cli_mod.main(["status", "--json"])
+            self.assertEqual(rc_j, 0)
+            payload_j = json.loads(out_json.getvalue())
+            self.assertIs(payload_j["hotkey"]["live_queried"], False)
+
+    def test_p1_2_deepseek_responses_probe_url_matches_production_refiner(self) -> None:
+        """P1-2: probe_api_key_refiner_inference passes provider_name=prov so DeepSeek Responses URL matches refiner."""
+        proxy_base = "https://proxy.example.test/deepseek/v1/chat/completions?tenant=demo"
+        cfg = Config(
+            refiner=RefinerConfig(
+                provider="deepseek",
+                api="responses",
+                base_url=proxy_base,
+                model="deepseek-chat",
+            )
+        )
+        env = {"DEEPSEEK_API_KEY": "sk-ds-probe-test"}
+        creds = resolve_credentials(cfg, env)
+        prod_ref = OpenAIResponsesRefiner(cfg, creds, provider_name="deepseek", env=env)
+        try:
+            prod_url = prod_ref._resolve_endpoint_and_auth().url
+        finally:
+            prod_ref.close()
+
+        seen_urls: list[str] = []
+
+        def _tx(req: HttpRequest) -> HttpResponse:
+            seen_urls.append(req.url)
+            return HttpResponse(
+                200,
+                {},
+                b'{"id":"r1","status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"OK"}]}]}',
+            )
+
+        st, _, msg = probe_api_key_refiner_inference(
+            provider="deepseek",
+            cfg=cfg,
+            creds=creds,
+            env=env,
+            base_url=proxy_base,
+            api_key="sk-ds-probe-test",
+            target_model="deepseek-chat",
+            transport=_tx,
+            timeout_sec=5.0,
+        )
+        self.assertEqual(st, "OK", msg)
+        self.assertEqual(len(seen_urls), 1)
+        self.assertEqual(seen_urls[0], prod_url)
+        self.assertEqual(seen_urls[0], "https://proxy.example.test/deepseek/v1/responses?tenant=demo")
+
+    def test_p1_4_redline_blocks_chatgpt_backend_api_probes_with_zero_http_calls(self) -> None:
+        """P1-4: never emit non-permitted HTTP GET/POST to chatgpt.com/backend-api/* when using API-key mode."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            codex_home = root / "codex_home"
+            codex_home.mkdir()
+            (codex_home / "auth.json").write_text(
+                json.dumps({"auth_mode": "apikey", "OPENAI_API_KEY": "sk-codex-apikey-123"}),
+                encoding="utf-8",
+            )
+            env = {
+                "HOME": str(root),
+                "CODEX_HOME": str(codex_home),
+                "AGENT_VOICE_INPUT_HOME": str(root / "avi_home"),
+                "OPENAI_API_KEY": "sk-oa-test-123",
+            }
+            called: list[HttpRequest] = []
+
+            def _forbid_tx(req: HttpRequest) -> HttpResponse:
+                called.append(req)
+                raise AssertionError(f"forbidden network call: {req.method} {req.url}")
+
+            # 1. Codex api_key mode with residual subscription base_url under --no-infer (allow_inference=False)
+            for residual_url in (
+                "https://chatgpt.com/backend-api/codex",
+                "https://chatgpt.com/backend-api/codex/responses",
+            ):
+                cfg_codex = Config(
+                    refiner=RefinerConfig(provider="codex", base_url=residual_url, model="gpt-5-mini")
+                )
+                creds_codex = resolve_credentials(cfg_codex, env)
+                st_ni, _, msg_ni = cli_mod._probe_stage_ping(
+                    stage="refiner",
+                    provider="codex",
+                    cfg=cfg_codex,
+                    creds=creds_codex,
+                    env=env,
+                    base_url=residual_url,
+                    transport=_forbid_tx,
+                    cache={},
+                    allow_inference=False,
+                )
+                self.assertEqual(st_ni, "FAIL")
+                self.assertIn("refiner.base_url", msg_ni)
+                self.assertEqual(called, [])
+
+                # 2. Same residual URL under allow_inference=True also blocked with 0 HTTP calls
+                st_live, _, msg_live = cli_mod._probe_stage_ping(
+                    stage="refiner",
+                    provider="codex",
+                    cfg=cfg_codex,
+                    creds=creds_codex,
+                    env=env,
+                    base_url=residual_url,
+                    transport=_forbid_tx,
+                    cache={},
+                    allow_inference=True,
+                )
+                self.assertEqual(st_live, "FAIL")
+                self.assertIn("refiner.base_url", msg_live)
+                self.assertEqual(called, [])
+
+            # 3. Non-codex API-key provider pointing at chatgpt.com/backend-api/transcribe (both GET and POST)
+            bad_consumer_url = "https://chatgpt.com/backend-api/transcribe"
+            cfg_oa = Config(refiner=RefinerConfig(provider="openai", base_url=bad_consumer_url, model="gpt-5-mini"))
+            creds_oa = resolve_credentials(cfg_oa, env)
+            for allow_inf in (False, True):
+                st_oa, _, msg_oa = cli_mod._probe_stage_ping(
+                    stage="refiner",
+                    provider="openai",
+                    cfg=cfg_oa,
+                    creds=creds_oa,
+                    env=env,
+                    base_url=bad_consumer_url,
+                    transport=_forbid_tx,
+                    cache={},
+                    allow_inference=allow_inf,
+                )
+                self.assertEqual(st_oa, "FAIL")
+                self.assertIn("refiner.base_url", msg_oa)
+                self.assertEqual(called, [])
+
+    def test_p2_1_codex_account_switch_first_utterance_reselects_model(self) -> None:
+        """P2-1: after switching Codex account, the VERY first utterance re-selects model instead of using old fallback."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            codex_home = root / "codex_home"
+            codex_home.mkdir()
+            (codex_home / "models_cache.json").write_text(
+                json.dumps({"models": [{"slug": "gpt-6-luna"}, {"slug": "gpt-5.4-mini"}]}),
+                encoding="utf-8",
+            )
+            auth_file = codex_home / "auth.json"
+            auth_file.write_text(
+                json.dumps({"auth_mode": "apikey", "OPENAI_API_KEY": "sk-account-a-1111"}),
+                encoding="utf-8",
+            )
+            env = {
+                "HOME": str(root),
+                "CODEX_HOME": str(codex_home),
+                "AGENT_VOICE_INPUT_HOME": str(root / "avi_home"),
+            }
+            cfg = Config(refiner=RefinerConfig(provider="codex", model=""))
+            creds = resolve_credentials(cfg, env)
+
+            sent_models: list[str] = []
+
+            def _tx(req: HttpRequest) -> HttpResponse:
+                body = json.loads(req.body.decode("utf-8"))
+                mdl = str(body.get("model") or "")
+                sent_models.append(mdl)
+                auth_hdr = req.headers.get("Authorization", "")
+                # Account A rejects gpt-6-luna so CodexRefiner falls back to gpt-5.4-mini and remembers it
+                if "sk-account-a-1111" in auth_hdr and mdl == "gpt-6-luna":
+                    return HttpResponse(
+                        400,
+                        {},
+                        b'{"error":{"code":"model_not_found","message":"The model \'gpt-6-luna\' does not exist"}}',
+                    )
+                return HttpResponse(200, {}, _sse_ok_bytes(f"ok:{mdl}"))
+
+            ref = CodexRefiner(cfg, creds, env=env, transport=_tx, sleep_fn=lambda _s: None)
+            try:
+                res_a = ref.refine("hello account a")
+                self.assertFalse(res_a.used_fallback)
+                self.assertEqual(res_a.model, "gpt-5.4-mini")
+                self.assertEqual(ref._runtime_fallback_model, "gpt-5.4-mini")
+
+                # Switch auth.json to Account B (bump mtime so cache invalidates)
+                auth_file.write_text(
+                    json.dumps({"auth_mode": "apikey", "OPENAI_API_KEY": "sk-account-b-2222"}),
+                    encoding="utf-8",
+                )
+                st_now = auth_file.stat()
+                os.utime(auth_file, ns=(st_now.st_atime_ns, st_now.st_mtime_ns + 5_000_000_000))
+
+                sent_models.clear()
+                res_b = ref.refine("hello account b")
+                self.assertFalse(res_b.used_fallback)
+                self.assertEqual(sent_models, ["gpt-6-luna"])
+                self.assertEqual(res_b.model, "gpt-6-luna")
+            finally:
+                ref.close()
+
+    def test_p2_2_param_error_404_classification_and_control_char_sanitization(self) -> None:
+        """P2-2: parameter errors aren't model_not_found; proxy 404 isn't model rejected; control chars stripped."""
+        # 1. Parameter errors mentioning 'model' must NOT be misclassified as model_not_found
+        for msg in (
+            "Unsupported model parameter: temperature",
+            "Invalid model option: top_p",
+            "Unknown model field: foo",
+            "Model parameter 'temperature' is not supported",
+            "Model param 'max_tokens' is invalid",
+        ):
+            self.assertNotEqual(
+                classify_http_error_category(400, error_message=msg),
+                "model_not_found",
+                f"misclassified {msg!r}",
+            )
+            self.assertFalse(_is_codex_model_unsupported_text(400, "", msg), f"misclassified {msg!r}")
+
+        # Real model errors still classify as model_not_found
+        self.assertEqual(
+            classify_http_error_category(400, error_message="Unsupported model: gpt-99"),
+            "model_not_found",
+        )
+
+        # 2. Proxy HTML 404 and route-only JSON 404 must NOT claim "model '...' rejected", and must strip control chars
+        cfg_oa = Config(refiner=RefinerConfig(provider="openai", api="responses", model="gpt-5-mini"))
+        env_oa = {"OPENAI_API_KEY": "sk-oa-p22"}
+        creds_oa = resolve_credentials(cfg_oa, env_oa)
+
+        st_html, _, msg_html = probe_api_key_refiner_inference(
+            provider="openai",
+            cfg=cfg_oa,
+            creds=creds_oa,
+            env=env_oa,
+            base_url="https://proxy.example.test/v1",
+            api_key="sk-oa-p22",
+            target_model="gpt-5-mini",
+            transport=lambda _r: HttpResponse(
+                404, {}, b"<html>\r\n\t\x1b[31m404 Not Found\x1b[0m\n</html>"
+            ),
+        )
+        self.assertEqual(st_html, "FAIL")
+        self.assertNotIn("rejected", msg_html)
+        self.assertNotIn("\r", msg_html)
+        self.assertNotIn("\n", msg_html)
+        self.assertNotIn("\t", msg_html)
+        self.assertNotIn("\x1b", msg_html)
+
+        st_route, _, msg_route = probe_api_key_refiner_inference(
+            provider="openai",
+            cfg=cfg_oa,
+            creds=creds_oa,
+            env=env_oa,
+            base_url="https://proxy.example.test/v1",
+            api_key="sk-oa-p22",
+            target_model="gpt-5-mini",
+            transport=lambda _r: HttpResponse(
+                404, {}, b'{"error":{"message":"Route /v1/responses not found"}}'
+            ),
+        )
+        self.assertEqual(st_route, "FAIL")
+        self.assertNotIn("rejected", msg_route)
+
+        st_param, _, msg_param = probe_api_key_refiner_inference(
+            provider="openai",
+            cfg=cfg_oa,
+            creds=creds_oa,
+            env=env_oa,
+            base_url="https://proxy.example.test/v1",
+            api_key="sk-oa-p22",
+            target_model="gpt-5-mini",
+            transport=lambda _r: HttpResponse(
+                400, {}, b'{"error":{"message":"Unsupported model parameter: temperature"}}'
+            ),
+        )
+        self.assertEqual(st_param, "FAIL")
+        self.assertNotIn("rejected", msg_param)
+
+        # 3. Chat completions proxy 404 vs explicit model error
+        cfg_ds = Config(refiner=RefinerConfig(provider="deepseek", api="chat", model="deepseek-chat"))
+        env_ds = {"DEEPSEEK_API_KEY": "sk-ds-p22"}
+        creds_ds = resolve_credentials(cfg_ds, env_ds)
+        st_c404, _, msg_c404 = probe_api_key_refiner_inference(
+            provider="deepseek",
+            cfg=cfg_ds,
+            creds=creds_ds,
+            env=env_ds,
+            base_url="https://proxy.example.test/v1",
+            api_key="sk-ds-p22",
+            target_model="deepseek-chat",
+            transport=lambda _r: HttpResponse(404, {}, b"404 page not found\n"),
+        )
+        self.assertEqual(st_c404, "FAIL")
+        self.assertNotIn("rejected", msg_c404)
+
+        # 4. Gemini JSON 404 (NOT_FOUND) -> model rejected; Gemini non-JSON HTML 404 -> generic HTTP 404
+        cfg_gem = Config(refiner=RefinerConfig(provider="gemini", model="gemini-bad-99"))
+        env_gem = {"GEMINI_API_KEY": "AIza-gem-p22"}
+        creds_gem = resolve_credentials(cfg_gem, env_gem)
+        st_g_json, _, msg_g_json = probe_api_key_refiner_inference(
+            provider="gemini",
+            cfg=cfg_gem,
+            creds=creds_gem,
+            env=env_gem,
+            base_url=cfg_gem.refiner.effective_base_url("gemini"),
+            api_key="AIza-gem-p22",
+            target_model="gemini-bad-99",
+            transport=lambda _r: HttpResponse(
+                404,
+                {},
+                b'{"error":{"code":404,"status":"NOT_FOUND","message":"models/gemini-bad-99 is not found"}}',
+            ),
+        )
+        self.assertEqual(st_g_json, "FAIL")
+        self.assertIn("model 'gemini-bad-99' rejected", msg_g_json)
+
+        st_g_html, _, msg_g_html = probe_api_key_refiner_inference(
+            provider="gemini",
+            cfg=cfg_gem,
+            creds=creds_gem,
+            env=env_gem,
+            base_url=cfg_gem.refiner.effective_base_url("gemini"),
+            api_key="AIza-gem-p22",
+            target_model="gemini-bad-99",
+            transport=lambda _r: HttpResponse(404, {}, b"<html>\nNot Found\n</html>"),
+        )
+        self.assertEqual(st_g_html, "FAIL")
+        self.assertNotIn("rejected", msg_g_html)
+        self.assertNotIn("\n", msg_g_html)
+
+    def test_p2_3_linux_hotkey_distinguishes_query_failed_unconfigured_and_invalid_command(self) -> None:
+        """P2-3: distinguish query_failed, not configured, and command_valid=False (toggle & cancel) in status & start."""
+        gnome_sess = LinuxSession(kind="wayland", desktop="gnome", reason="test", wayland_display="wayland-0")
+
+        # 1. Query failed (ok=False)
+        with (
+            mock.patch("agent_voice_input.linux_hotkeys.detect_linux_session", return_value=gnome_sess),
+            mock.patch(
+                "agent_voice_input.linux_hotkeys.get_linux_hotkey_status",
+                return_value={"ok": False, "configured": False, "error": "gsettings timed out"},
+            ),
+        ):
+            hk_fail = describe_linux_hotkey_status({})
+        self.assertTrue(hk_fail["query_failed"])
+        self.assertFalse(hk_fail["configured"])
+        txt_fail = "\n".join(
+            cli_mod._format_status_human({"ok": True, "pid": 1, "state": "idle", "hotkey": hk_fail}, cfg=Config())
+        )
+        self.assertIn("query failed", txt_fail)
+        self.assertNotIn("not configured", txt_fail)
+        row_fail = cli_mod._format_start_hotkey_row(Config(), hotkey_ready=True, linux_hotkey=hk_fail)
+        assert row_fail is not None
+        self.assertIn("query failed", row_fail[1])
+        self.assertNotIn("not configured", row_fail[1])
+
+        # 2. Query failed via exception
+        with (
+            mock.patch("agent_voice_input.linux_hotkeys.detect_linux_session", return_value=gnome_sess),
+            mock.patch(
+                "agent_voice_input.linux_hotkeys.get_linux_hotkey_status",
+                side_effect=RuntimeError("dbus unavailable"),
+            ),
+        ):
+            hk_exc = describe_linux_hotkey_status({})
+        self.assertTrue(hk_exc["query_failed"])
+        self.assertIn("dbus unavailable", hk_exc.get("error", ""))
+
+        # 3. Command invalid on toggle slot
+        with (
+            mock.patch("agent_voice_input.linux_hotkeys.detect_linux_session", return_value=gnome_sess),
+            mock.patch(
+                "agent_voice_input.linux_hotkeys.get_linux_hotkey_status",
+                return_value={
+                    "ok": True,
+                    "configured": True,
+                    "toggle": {"registered": True, "binding": "<Super>v", "command_valid": False},
+                    "cancel": {"registered": False, "binding": "", "command_valid": False},
+                },
+            ),
+        ):
+            hk_bad_cmd = describe_linux_hotkey_status({})
+        self.assertTrue(hk_bad_cmd["configured"])
+        self.assertFalse(hk_bad_cmd["command_valid"])
+        self.assertFalse(hk_bad_cmd["query_failed"])
+        txt_bad = "\n".join(
+            cli_mod._format_status_human({"ok": True, "pid": 1, "state": "idle", "hotkey": hk_bad_cmd}, cfg=Config())
+        )
+        self.assertIn("command invalid", txt_bad)
+        self.assertIn("agent-voice-input hotkey setup", txt_bad)
+        row_bad = cli_mod._format_start_hotkey_row(Config(), hotkey_ready=True, linux_hotkey=hk_bad_cmd)
+        assert row_bad is not None
+        self.assertIn("command invalid", row_bad[1])
+        self.assertIn("agent-voice-input hotkey setup", row_bad[1])
+
+        # 4. Command invalid on cancel slot while toggle is valid -> overall command_valid=False
+        with (
+            mock.patch("agent_voice_input.linux_hotkeys.detect_linux_session", return_value=gnome_sess),
+            mock.patch(
+                "agent_voice_input.linux_hotkeys.get_linux_hotkey_status",
+                return_value={
+                    "ok": True,
+                    "configured": True,
+                    "toggle": {"registered": True, "binding": "<Super>v", "command_valid": True},
+                    "cancel": {"registered": True, "binding": "<Shift>F9", "command_valid": False},
+                },
+            ),
+        ):
+            hk_bad_cancel = describe_linux_hotkey_status({})
+        self.assertTrue(hk_bad_cancel["configured"])
+        self.assertFalse(hk_bad_cancel["command_valid"])
+        self.assertFalse(hk_bad_cancel["cancel_command_valid"])
+
+        # 5. Raw daemon live_queried=False payload does NOT misreport "not configured"
+        txt_unqueried = "\n".join(
+            cli_mod._format_status_human(
+                {
+                    "ok": True,
+                    "pid": 1,
+                    "state": "idle",
+                    "hotkey": {
+                        "backend": "linux_desktop",
+                        "desktop": "gnome",
+                        "session_kind": "wayland",
+                        "trigger_mode": "desktop_shortcut",
+                        "scope": "all",
+                        "live_queried": False,
+                    },
+                },
+                cfg=Config(),
+            )
+        )
+        self.assertNotIn("not configured", txt_unqueried)
+        self.assertIn("agent-voice-input hotkey status", txt_unqueried)
 
 
 if __name__ == "__main__":

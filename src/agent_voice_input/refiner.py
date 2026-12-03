@@ -390,13 +390,14 @@ def _resolve_refiner_api_key(
 
 _CODEX_MODEL_UNSUPPORTED_RE = re.compile(
     r"(?i)(?:model_not_found|model_not_supported"
-    r"|\bmodel\b[^:;\n]{0,80}?(?:does\s+not\s+exist|is\s+not\s+found|not\s+found"
+    r"|\bmodel\b(?!\s+(?:parameter|param|value|argument|field|option|setting|config)\b)"
+    r"[^:;\n]{0,80}?(?:does\s+not\s+exist|is\s+not\s+found|not\s+found"
     r"|is\s+not\s+supported|not\s+supported|is\s+unsupported|unsupported"
     r"|is\s+unavailable|unavailable|(?:do\s+not|don't)\s+have\s+access|no\s+access)"
     r"|(?:(?:do\s+not|don't)\s+have\s+access|no\s+access)\s+to\s+(?:the\s+)?model\b)"
 )
 _CODEX_PARAM_OR_CTX_ERR_RE = re.compile(
-    r"(?i)\b(?:unsupported|invalid|unknown)\s+(?:parameter|value|argument|field|option|header)\b"
+    r"(?i)\b(?:unsupported|invalid|unknown)\s+(?:\w+\s+)?(?:parameter|param|value|argument|field|option|header|setting|config)\b"
     r"|context_length_exceeded|maximum\s+context\s+length"
 )
 
@@ -710,6 +711,43 @@ def _validate_codex_subscription_url(url: str) -> None:
             "https://chatgpt.com/backend-api/codex/responses "
             "(clear refiner.base_url or switch to API key auth)"
         )
+
+
+def _is_forbidden_chatgpt_backend_api_url(url: str) -> bool:
+    """Return True if ``url`` targets ChatGPT consumer ``chatgpt.com/backend-api/*`` routes (forbidden for API-key probes)."""
+    parsed = urllib.parse.urlsplit(url)
+    host = (parsed.hostname or "").lower().rstrip(".")
+    if host != "chatgpt.com" and not host.endswith(".chatgpt.com"):
+        return False
+    path_low = urllib.parse.unquote(parsed.path or "").lower()
+    return (
+        path_low == "/backend-api"
+        or path_low.startswith("/backend-api/")
+        or "/backend-api/" in path_low
+    )
+
+
+_PROBE_ANSI_ESCAPE_RE = re.compile(
+    r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])"
+)
+_PROBE_CTRL_WS_RE = re.compile(r"[\r\n\t]+")
+_PROBE_CTRL_OTHER_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]+")
+
+
+def _sanitize_probe_excerpt(
+    raw: str,
+    env: Mapping[str, str],
+    *,
+    cfg: Config | None = None,
+    extra_secrets: Sequence[str] = (),
+    limit: int = 140,
+) -> str:
+    """Redact secrets and strip ANSI/control characters from probe error excerpts."""
+    cleaned = _PROBE_ANSI_ESCAPE_RE.sub("", raw or "")
+    cleaned = _PROBE_CTRL_WS_RE.sub(" ", cleaned)
+    cleaned = _PROBE_CTRL_OTHER_RE.sub("", cleaned)
+    cleaned = " ".join(cleaned.split())
+    return redact_secrets(cleaned, env, cfg=cfg, extra_secrets=tuple(extra_secrets))[:limit]
 
 
 def _derive_session_uuid(session_key: str, fallback_uuid: str) -> str:
@@ -2106,6 +2144,7 @@ class OpenAIResponsesRefiner(BaseRefiner):
                 context_chars=ctx_chars, context_chunks=ctx_chunks,
             )
 
+        model = self._select_request_model()
         model_box = [model]
 
         def _encode_body(target: _ResponsesAuthTarget, req_model: str) -> bytes:
@@ -2124,8 +2163,18 @@ class OpenAIResponsesRefiner(BaseRefiner):
 
         def _refresh_401() -> None:
             new_auth = self._resolve_endpoint_and_auth(force_refresh=True, is_cancelled=eff_cancelled)
+            identity_changed = new_auth.identity_key != auth_box[0].identity_key
             self._sync_auth_identity(new_auth)
-            if new_auth.is_codex_subscription != auth_box[0].is_codex_subscription:
+            model_changed = False
+            if identity_changed:
+                refreshed_model = self._select_request_model()
+                if refreshed_model != model_box[0]:
+                    model_box[0] = refreshed_model
+                    tried_models.clear()
+                    tried_models.add(refreshed_model)
+                    switched_to_box[0] = ""
+                    model_changed = True
+            if model_changed or new_auth.is_codex_subscription != auth_box[0].is_codex_subscription:
                 body_box[0] = _encode_body(new_auth, model_box[0])
             auth_box[0] = new_auth
 
@@ -2927,8 +2976,8 @@ class CodexRefiner(OpenAIResponsesRefiner):
                     if exc.http_status in (401, 403):
                         hint_sfx = f"; {auth_hint}" if auth_hint else ""
                         return "FAIL", ms, f"FAIL (HTTP {exc.http_status} unauthorized, {ms}ms{hint_sfx})"
-                    safe = redact_secrets(str(exc), self.env, cfg=self.cfg, extra_secrets=extra)[:160]
-                    if exc.model_unsupported or exc.http_status == 404:
+                    safe = _sanitize_probe_excerpt(str(exc), self.env, cfg=self.cfg, extra_secrets=extra, limit=160)
+                    if exc.model_unsupported:
                         return "FAIL", ms, f"FAIL ({ms}ms: model '{eff_model}' rejected: {safe})"
                     return "FAIL", ms, f"FAIL ({ms}ms: {safe})"
                 if eff_cancelled():
@@ -5373,6 +5422,15 @@ def _probe_responses_non_streaming(
     cancel_token: CancelToken | None = None,
 ) -> tuple[str, int, str]:
     """Run a minimal non-streaming ``/responses`` live inference probe (0 tools, no Fast, no fallback)."""
+    if _is_forbidden_chatgpt_backend_api_url(url):
+        ms = max(0, int(round((time.monotonic() - t0) * 1000)))
+        return (
+            "FAIL",
+            ms,
+            "FAIL (invalid refiner.base_url for API key auth: "
+            "chatgpt.com/backend-api/* is reserved for Codex ChatGPT subscription; "
+            "clear refiner.base_url)",
+        )
     rem_sec = deadline - time.monotonic()
     if rem_sec <= 0.05:
         ms = max(0, int(round((time.monotonic() - t0) * 1000)))
@@ -5430,9 +5488,21 @@ def _probe_responses_non_streaming(
         err_dict, err_msg = _extract_responses_http_error(data, raw_text) if not non_json else ({}, raw_text)
         err_code = str(err_dict.get("code") or "").strip()
         err_type = str(err_dict.get("type") or "").strip()
-        excerpt = redact_secrets(err_msg or resp_status_str, env, cfg=cfg, extra_secrets=extra_secrets)[:140]
-        is_model_err = resp.status == 404 or _is_codex_model_unsupported_text(
-            resp.status, err_code, f"{err_code} {err_type} {err_msg}"
+        excerpt = _sanitize_probe_excerpt(
+            err_msg or resp_status_str, env, cfg=cfg, extra_secrets=extra_secrets
+        )
+        is_model_err = (not non_json) and (
+            classify_http_error_category(
+                resp.status,
+                non_json=False,
+                error_code=err_code,
+                error_type=err_type,
+                error_message=err_msg,
+            )
+            == "model_not_found"
+            or _is_codex_model_unsupported_text(
+                resp.status, err_code, f"{err_code} {err_type} {err_msg}"
+            )
         )
         if is_model_err:
             return (
@@ -5481,7 +5551,11 @@ def probe_api_key_refiner_inference(
         eff_effort = cfg.refiner.effective_effort(prov)
         eff_api = cfg.refiner.effective_api(prov)
         if eff_api == "responses":
-            url = _build_responses_url(base_url, default_base_url=OPENAI_DEFAULT_BASE_URL)
+            url = _build_responses_url(
+                base_url,
+                default_base_url=OPENAI_DEFAULT_BASE_URL,
+                provider_name=prov,
+            )
             return _probe_responses_non_streaming(
                 provider=prov,
                 cfg=cfg,
@@ -5502,6 +5576,15 @@ def probe_api_key_refiner_inference(
             base = (base_url.strip() or GEMINI_DEFAULT_BASE_URL).rstrip("/")
             model_path = eff_model if eff_model.startswith("models/") else f"models/{eff_model}"
             url = f"{base}/{model_path}:generateContent"
+            if _is_forbidden_chatgpt_backend_api_url(url):
+                ms = max(0, int(round((time.monotonic() - t0) * 1000)))
+                return (
+                    "FAIL",
+                    ms,
+                    "FAIL (invalid refiner.base_url for API key auth: "
+                    "chatgpt.com/backend-api/* is reserved for Codex ChatGPT subscription; "
+                    "clear refiner.base_url)",
+                )
             gen_cfg = build_gemini_generation_config(eff_model, eff_effort, temperature=0.0)
             payload: dict[str, Any] = {
                 "contents": [{"role": "user", "parts": [{"text": "Reply OK"}]}],
@@ -5534,10 +5617,28 @@ def probe_api_key_refiner_inference(
                 raw_err = data.get("error") if isinstance(data, Mapping) else None
                 err_dict = raw_err if isinstance(raw_err, Mapping) else {}
                 err_msg = str(err_dict.get("message") or resp.text().strip())
-                excerpt = redact_secrets(err_msg, env, cfg=cfg, extra_secrets=extra_sec)[:140]
-                if resp.status == 404 or _is_codex_model_unsupported_text(
-                    resp.status, str(err_dict.get("status") or ""), err_msg
-                ):
+                excerpt = _sanitize_probe_excerpt(err_msg, env, cfg=cfg, extra_secrets=extra_sec)
+                err_status = str(err_dict.get("status") or "").strip()
+                is_gemini_404_model = (
+                    not non_json
+                    and resp.status == 404
+                    and isinstance(raw_err, Mapping)
+                    and (err_status.upper() == "NOT_FOUND" or "model" in err_msg.lower())
+                )
+                is_model_err = is_gemini_404_model or (
+                    (not non_json)
+                    and (
+                        classify_http_error_category(
+                            resp.status,
+                            non_json=False,
+                            error_code=err_status,
+                            error_message=err_msg,
+                        )
+                        == "model_not_found"
+                        or _is_codex_model_unsupported_text(resp.status, err_status, err_msg)
+                    )
+                )
+                if is_model_err:
                     return (
                         "FAIL",
                         ms,
@@ -5567,6 +5668,15 @@ def probe_api_key_refiner_inference(
         else:
             base = (base_url.strip() or OPENAI_DEFAULT_BASE_URL).rstrip("/")
             url = base if base.endswith("/chat/completions") else f"{base}/chat/completions"
+        if _is_forbidden_chatgpt_backend_api_url(url):
+            ms = max(0, int(round((time.monotonic() - t0) * 1000)))
+            return (
+                "FAIL",
+                ms,
+                "FAIL (invalid refiner.base_url for API key auth: "
+                "chatgpt.com/backend-api/* is reserved for Codex ChatGPT subscription; "
+                "clear refiner.base_url)",
+            )
         headers = {
             "Content-Type": "application/json",
             **({"Authorization": f"Bearer {api_key}"} if api_key else {}),
@@ -5612,15 +5722,25 @@ def probe_api_key_refiner_inference(
             raw_err = compat_err[0] if compat_err is not None else (data.get("error") if isinstance(data, Mapping) else None)
             err_dict = raw_err if isinstance(raw_err, Mapping) else {}
             err_code = str(err_dict.get("code") or "").strip()
+            err_type = str(err_dict.get("type") or "").strip()
             err_msg = (
                 compat_err[1]
                 if compat_err is not None
                 else (str(err_dict.get("message") or "") if err_dict else resp.text().strip())
             )
-            excerpt = redact_secrets(err_msg, env, cfg=cfg, extra_secrets=extra_sec)[:140]
-            if resp.status == 404 or _is_codex_model_unsupported_text(
-                resp.status, err_code, f"{err_code} {err_msg}"
-            ):
+            excerpt = _sanitize_probe_excerpt(err_msg, env, cfg=cfg, extra_secrets=extra_sec)
+            is_model_err = (not non_json) and (
+                classify_http_error_category(
+                    resp.status,
+                    non_json=False,
+                    error_code=err_code,
+                    error_type=err_type,
+                    error_message=err_msg,
+                )
+                == "model_not_found"
+                or _is_codex_model_unsupported_text(resp.status, err_code, f"{err_code} {err_msg}")
+            )
+            if is_model_err:
                 return (
                     "FAIL",
                     ms,

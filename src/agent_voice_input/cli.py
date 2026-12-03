@@ -2062,7 +2062,12 @@ def _probe_stage_ping(
         _validate_request_url,
         make_urllib_http_transport,
     )
-    from .refiner import CodexRefiner, probe_api_key_refiner_inference
+    from .refiner import (
+        CodexRefiner,
+        _is_forbidden_chatgpt_backend_api_url,
+        _sanitize_probe_excerpt,
+        probe_api_key_refiner_inference,
+    )
 
     prov = provider.strip().lower()
     budget = max(0.2, float(timeout_sec))
@@ -2107,6 +2112,15 @@ def _probe_stage_ping(
                 url, hdrs = _build_ping_http_spec(
                     "openai", cfg.refiner.base_url or OPENAI_DEFAULT_BASE_URL, c_item.token
                 )
+                if _is_forbidden_chatgpt_backend_api_url(url):
+                    ms = max(0, int(round((time.monotonic() - t0) * 1000)))
+                    return (
+                        "FAIL",
+                        ms,
+                        "FAIL (invalid refiner.base_url for API key auth: "
+                        "chatgpt.com/backend-api/* is reserved for Codex ChatGPT subscription; "
+                        "clear refiner.base_url)",
+                    )
                 resp = eff_tx(
                     HttpRequest(
                         url=url,
@@ -2133,7 +2147,7 @@ def _probe_stage_ping(
                 if resp.status in (401, 403):
                     hint = _provider_auth_fix_hint("codex", stage="refiner", cfg=cfg, env=env)
                     return "FAIL", ms, f"FAIL (HTTP {resp.status} unauthorized, {ms}ms; {hint})"
-                excerpt = redact_secrets(resp.text().strip(), env, cfg=cfg, extra_secrets=extra)[:140]
+                excerpt = _sanitize_probe_excerpt(resp.text().strip(), env, cfg=cfg, extra_secrets=extra)
                 return "FAIL", ms, f"FAIL (HTTP {resp.status}, {ms}ms: {excerpt or 'unexpected HTTP status'})"
 
             if c_item.exp is not None and (c_item.exp - ref.time_fn()) <= 0:
@@ -2162,7 +2176,7 @@ def _probe_stage_ping(
                         ms,
                         f"OK ({ms}ms, TLS+endpoint reachable; model access not verified — omit --no-infer to run live inference check)",
                     )
-                excerpt = redact_secrets(resp.text().strip(), env, cfg=cfg, extra_secrets=extra)[:140]
+                excerpt = _sanitize_probe_excerpt(resp.text().strip(), env, cfg=cfg, extra_secrets=extra)
                 return "FAIL", ms, f"FAIL (HTTP {resp.status}, {ms}ms: {excerpt or 'unreachable'})"
             conn, _ = ref._pool.acquire(
                 scheme, host, port, rem_sec, allow_reuse=False, connect_timeout_sec=rem_sec
@@ -2227,6 +2241,15 @@ def _probe_stage_ping(
     cache_key: tuple[str, str, str] | None = None
     try:
         url, hdrs = _build_ping_http_spec(prov, base_url, key_val)
+        if _is_forbidden_chatgpt_backend_api_url(url):
+            ms = max(0, int(round((time.monotonic() - t0) * 1000)))
+            field_lbl = f"{stage}.base_url" if stage in ("asr", "refiner") else "base_url"
+            return (
+                "FAIL",
+                ms,
+                f"FAIL (invalid {field_lbl}: chatgpt.com/backend-api/* is reserved for Codex ChatGPT subscription; "
+                f"clear {field_lbl})",
+            )
         is_gemini_native = prov == "gemini" and is_gemini_native_url(base_url)
         verify_models = _should_verify_ping_model_list(
             stage=stage,
@@ -2286,7 +2309,7 @@ def _probe_stage_ping(
             auth_hint = _provider_auth_fix_hint(prov, stage=stage, cfg=cfg, env=env)
             out = ("FAIL", ms, f"FAIL (HTTP {resp.status} unauthorized, {ms}ms; {auth_hint})")
         else:
-            excerpt = redact_secrets(resp.text().strip(), env, cfg=cfg, extra_secrets=extra_sec)[:140]
+            excerpt = _sanitize_probe_excerpt(resp.text().strip(), env, cfg=cfg, extra_secrets=extra_sec)
             out = ("FAIL", ms, f"FAIL (HTTP {resp.status}, {ms}ms: {excerpt or 'unexpected status'})")
     except Exception as exc:
         ms = max(0, int(round((time.monotonic() - t0) * 1000)))
@@ -5059,8 +5082,18 @@ def _format_start_hotkey_row(
         toggle_key = str(linux_hotkey.get("key") or "").strip()
         cancel_key = str(linux_hotkey.get("cancel_key") or "").strip()
         desktop = str(linux_hotkey.get("desktop") or "").strip()
+        if linux_hotkey.get("query_failed"):
+            return (
+                "Hotkey",
+                "status query failed (run 'agent-voice-input hotkey status' to inspect, or trigger via 'agent-voice-input toggle')",
+            )
         if linux_hotkey.get("configured") and toggle_key:
             cancel_part = f" ({cancel_key} to cancel)" if cancel_key else ""
+            if linux_hotkey.get("command_valid") is False:
+                return (
+                    "Hotkey",
+                    f"{toggle_key}{cancel_part} — command invalid (run 'agent-voice-input hotkey setup' to repair)",
+                )
             return ("Hotkey", f"press {toggle_key} to start/stop{cancel_part}")
         if linux_hotkey.get("manual_required") or desktop not in ("gnome", "kde"):
             return (
@@ -5541,12 +5574,21 @@ def _cmd_start(
                     linux_hk: Mapping[str, Any] | None = None
                     if sys.platform == "linux" and not is_wsl_host:
                         live_hk = st.get("hotkey")
-                        if isinstance(live_hk, Mapping) and live_hk.get("backend") == "linux_desktop":
+                        if (
+                            isinstance(live_hk, Mapping)
+                            and live_hk.get("backend") == "linux_desktop"
+                            and live_hk.get("live_queried") is not False
+                        ):
                             linux_hk = live_hk
                         else:
                             from .linux_hotkeys import describe_linux_hotkey_status
 
-                            linux_hk = describe_linux_hotkey_status(env, scope=cfg.hotkey.scope)
+                            hk_scope = (
+                                str(live_hk.get("scope") or "").strip().lower()
+                                if isinstance(live_hk, Mapping)
+                                else ""
+                            ) or cfg.hotkey.scope
+                            linux_hk = describe_linux_hotkey_status(env, scope=hk_scope)
                     if hk_row := _format_start_hotkey_row(
                         cfg, hotkey_ready=hotkey_ok, linux_hotkey=linux_hk
                     ):
@@ -5561,7 +5603,11 @@ def _cmd_start(
                     ):
                         if linux_hk is not None:
                             tkey = str(linux_hk.get("key") or "").strip()
-                            if linux_hk.get("configured") and tkey:
+                            if linux_hk.get("query_failed"):
+                                tip_msg = "run 'agent-voice-input hotkey status' to check desktop shortcuts, or trigger via 'agent-voice-input toggle'"
+                            elif linux_hk.get("configured") and tkey and linux_hk.get("command_valid") is False:
+                                tip_msg = "run 'agent-voice-input hotkey setup' to repair the desktop shortcut command, or run 'agent-voice-input toggle'"
+                            elif linux_hk.get("configured") and tkey:
                                 tip_msg = f"press {tkey} to test live, or run 'agent-voice-input once --duration 4 --dry-run'"
                             elif linux_hk.get("desktop") in ("gnome", "kde"):
                                 tip_msg = "run 'agent-voice-input hotkey setup' to register a desktop shortcut, or run 'agent-voice-input toggle'"
@@ -7430,16 +7476,38 @@ def _format_status_human(
             )
             toggle_key = str(live_hk.get("key") or "").strip()
             cancel_key = str(live_hk.get("cancel_key") or "").strip()
-            if live_hk.get("configured") and toggle_key:
-                cancel_part = f", cancel={cancel_key}" if cancel_key else ""
+            if live_hk.get("query_failed"):
                 lines.append(
-                    _kv_line("Hotkey", f"{toggle_key} ({desk_lbl} shortcut{cancel_part}, scope={scope})")
+                    _kv_line(
+                        "Hotkey",
+                        f"query failed ({desk_lbl}, scope={scope}; run 'agent-voice-input hotkey status' to inspect)",
+                    )
                 )
+            elif live_hk.get("configured") and toggle_key:
+                cancel_part = f", cancel={cancel_key}" if cancel_key else ""
+                if live_hk.get("command_valid") is False:
+                    lines.append(
+                        _kv_line(
+                            "Hotkey",
+                            f"{toggle_key} ({desk_lbl} shortcut{cancel_part}, command invalid — run 'agent-voice-input hotkey setup')",
+                        )
+                    )
+                else:
+                    lines.append(
+                        _kv_line("Hotkey", f"{toggle_key} ({desk_lbl} shortcut{cancel_part}, scope={scope})")
+                    )
             elif live_hk.get("manual_required") or desktop not in ("gnome", "kde"):
                 lines.append(
                     _kv_line(
                         "Hotkey",
                         f"desktop shortcut / CLI 'toggle' ({desk_lbl}, scope={scope}; run 'agent-voice-input hotkey status' for commands)",
+                    )
+                )
+            elif live_hk.get("live_queried") is False:
+                lines.append(
+                    _kv_line(
+                        "Hotkey",
+                        f"desktop shortcut ({desk_lbl}, scope={scope}; run 'agent-voice-input hotkey status' to inspect)",
                     )
                 )
             else:
@@ -7929,9 +7997,24 @@ def main(argv: list[str] | None = None) -> int:
                 if as_json:
                     print(_json_dumps_stdout(resp, indent=2))
                 else:
+                    status_view: dict[str, Any] = dict(resp)
+                    live_hk = status_view.get("hotkey")
+                    if (
+                        isinstance(live_hk, Mapping)
+                        and live_hk.get("backend") == "linux_desktop"
+                        and live_hk.get("live_queried") is False
+                    ):
+                        from .linux_hotkeys import describe_linux_hotkey_status
+
+                        hk_scope = (
+                            str(live_hk.get("scope") or "").strip().lower()
+                            or ((cfg.hotkey.scope or "").strip().lower() if cfg is not None else "")
+                            or "all"
+                        )
+                        status_view["hotkey"] = describe_linux_hotkey_status(env, scope=hk_scope)
                     creds_st = resolve_credentials(cfg, env) if cfg is not None else None
                     for line in _format_status_human(
-                        resp,
+                        status_view,
                         cfg=cfg,
                         creds=creds_st,
                         show_history=(hist_limit is not None),

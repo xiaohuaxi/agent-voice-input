@@ -589,7 +589,14 @@ def _sanitize_hotkey_status(raw: Mapping[str, Any] | str | None) -> dict[str, An
         val = raw.get(field)
         if isinstance(val, str) and val.strip():
             out[field] = val.strip()
-    for bfield in ("configured", "manual_required"):
+    for bfield in (
+        "configured",
+        "manual_required",
+        "live_queried",
+        "command_valid",
+        "cancel_command_valid",
+        "query_failed",
+    ):
         bval = raw.get(bfield)
         if isinstance(bval, bool):
             out[bfield] = bval

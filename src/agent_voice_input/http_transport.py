@@ -2516,13 +2516,15 @@ def classify_http_failure(
 
 
 _HTTP_CAT_PARAM_ERR_RE = re.compile(
-    r"(?i)\b(?:unsupported|invalid|unknown)\s+(?:parameter|value|argument|field|option|header)\b"
+    r"(?i)\b(?:unsupported|invalid|unknown)\s+(?:\w+\s+)?(?:parameter|param|value|argument|field|option|header|setting|config)\b"
 )
 _HTTP_CAT_MODEL_UNSUPPORTED_RE = re.compile(
     r"(?i)(?:model_not_found|model_not_supported|invalid_model|unknown_model|unsupported_model"
     r"|model_not_allowed|model_not_enabled|model_not_available|model_unavailable"
     r"|\b(?:invalid|unknown|unsupported|unavailable|unrecognized|disallowed|no\s+such)\s+(?:the\s+)?model\b"
-    r"|\bmodel\b[^:;\n]{0,80}?(?:does\s+not\s+exist|is\s+not\s+found|not\s+found"
+    r"(?!\s+(?:parameter|param|value|argument|field|option|setting|config)\b)"
+    r"|\bmodel\b(?!\s+(?:parameter|param|value|argument|field|option|setting|config)\b)"
+    r"[^:;\n]{0,80}?(?:does\s+not\s+exist|is\s+not\s+found|not\s+found"
     r"|is\s+not\s+supported|not\s+supported|is\s+unsupported|unsupported"
     r"|is\s+invalid|is\s+unknown|is\s+unrecognized"
     r"|is\s+not\s+allowed|not\s+allowed|is\s+not\s+enabled|not\s+enabled"
