@@ -60,12 +60,14 @@ from .control_ipc import (
     generate_utterance_id,
 )
 from .hotwords import (
-    format_dynamic_tail_vocabulary,
-    format_stage2_vocabulary_hints,
     load_hotwords_table,
     order_stage1_entries,
     order_stage2_entries,
     resolve_personal_hotwords_path,
+)
+from .hotwords_budget import (
+    format_dynamic_tail_vocabulary,
+    format_stage2_vocabulary_hints,
 )
 from .hud import (
     MainHudState,

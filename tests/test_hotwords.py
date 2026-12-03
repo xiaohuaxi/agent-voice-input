@@ -22,45 +22,49 @@ from agent_voice_input.config import ConfigError
 from agent_voice_input.hotwords import (
     HOTWORDS_MAX_BYTES,
     HOTWORDS_MAX_ENTRIES,
-    HOTWORDS_QUOTA_SPECS,
     MAX_HOTWORD_ALIAS_CHARS,
     MAX_HOTWORD_ALIASES,
     MAX_HOTWORD_TERM_CHARS,
     MIN_HOTWORD_ALIAS_CHARS,
+    AmbiguousAlias,
+    HotwordEntry,
+    HotwordsLineIssue,
+    HotwordsTable,
+    clear_hotwords_cache,
+    dedupe_hotwords_ci,
+    load_hotwords_table,
+    order_stage1_entries,
+    order_stage2_entries,
+    parse_hotwords_text,
+    resolve_personal_hotwords_path,
+    validate_hotword_alias,
+    validate_hotword_aliases,
+    validate_hotword_term,
+)
+from agent_voice_input.hotwords_budget import (
+    HOTWORDS_QUOTA_SPECS,
     SINGLE_HOP_HOTWORDS_MAX_CHARS,
     SINGLE_HOP_HOTWORDS_MAX_ITEMS,
     STAGE2_HOTWORDS_MAX_CHARS,
     STAGE2_HOTWORDS_MAX_ITEMS,
     STAGE2_VOCABULARY_HINTS_PREAMBLE,
-    AmbiguousAlias,
-    HotwordEntry,
-    HotwordsLineIssue,
-    HotwordsTable,
-    add_hotword,
-    add_hotwords,
     budget_hotwords_for_provider,
     budget_openai_keywords,
     budget_stage2_hotwords,
-    clear_hotwords_cache,
-    dedupe_hotwords_ci,
     format_budget_line,
     format_stage2_budget_line,
     format_stage2_entry_line,
     format_stage2_vocabulary_hints,
-    load_hotwords_table,
-    order_stage1_entries,
-    order_stage2_entries,
-    parse_hotwords_text,
     project_stage1_hotwords,
-    remove_hotword,
-    remove_hotwords,
     resolve_hotwords_quota_spec,
-    resolve_personal_hotwords_path,
     sanitize_openai_keyword,
     summarize_stage2_hotwords_budget,
-    validate_hotword_alias,
-    validate_hotword_aliases,
-    validate_hotword_term,
+)
+from agent_voice_input.hotwords_edit import (
+    add_hotword,
+    add_hotwords,
+    remove_hotword,
+    remove_hotwords,
 )
 from agent_voice_input.llm_common import AsrContext
 
@@ -790,13 +794,13 @@ class ReadEditSeparationLockAndSymlinkTests(unittest.TestCase):
             # 2. Atomic write rollback & IO fault injection
             fault_p = tmp / "fault.txt"
             fault_p.write_text("OriginalTerm\n", encoding="utf-8")
-            with mock.patch("agent_voice_input.hotwords.os.replace", side_effect=OSError("ENOSPC")):
+            with mock.patch("agent_voice_input.hotwords_edit.os.replace", side_effect=OSError("ENOSPC")):
                 with self.assertRaises(OSError):
                     add_hotword(fault_p, "NewTerm")
             self.assertEqual(fault_p.read_text(encoding="utf-8"), "OriginalTerm\n")
             self.assertEqual(list(tmp.glob(".*.tmp")), [])
 
-            with mock.patch("agent_voice_input.hotwords.os.fchmod", side_effect=OSError("EPERM")):
+            with mock.patch("agent_voice_input.hotwords_edit.os.fchmod", side_effect=OSError("EPERM")):
                 with self.assertRaises(OSError):
                     add_hotword(fault_p, "NewTerm")
             self.assertEqual(fault_p.read_text(encoding="utf-8"), "OriginalTerm\n")
@@ -807,20 +811,21 @@ class ReadEditSeparationLockAndSymlinkTests(unittest.TestCase):
                 t_err = load_hotwords_table(fault_p, use_cache=False)
                 self.assertFalse(t_err.exists)
                 self.assertEqual(len(t_err.file_warnings), 1)
+            with mock.patch("agent_voice_input.hotwords_edit.os.open", side_effect=OSError("EACCES")):
                 with self.assertRaises(ConfigError):
                     add_hotword(fault_p, "NewTerm")
             with mock.patch("agent_voice_input.hotwords._read_bounded_fd", side_effect=OSError("EIO")):
                 t_io = load_hotwords_table(fault_p, use_cache=False)
                 self.assertFalse(t_io.exists)
                 self.assertEqual(len(t_io.file_warnings), 1)
-            with mock.patch("agent_voice_input.hotwords.os.lstat", side_effect=OSError("EIO")):
+            with mock.patch("agent_voice_input.hotwords_edit.os.lstat", side_effect=OSError("EIO")):
                 with self.assertRaises(ConfigError):
                     add_hotword(fault_p, "NewTerm")
 
             # Remove race when file vanishes between pre-check and lock
             vanish_p = tmp / "vanish.txt"
             vanish_p.write_text("Gone\n", encoding="utf-8")
-            orig_inspect = __import__("agent_voice_input.hotwords", fromlist=["_inspect_writable_target"])._inspect_writable_target
+            orig_inspect = __import__("agent_voice_input.hotwords_edit", fromlist=["_inspect_writable_target"])._inspect_writable_target
             calls = [0]
 
             def _vanish_inspect(path: Path) -> os.stat_result | None:
@@ -829,12 +834,12 @@ class ReadEditSeparationLockAndSymlinkTests(unittest.TestCase):
                     return None
                 return orig_inspect(path)
 
-            with mock.patch("agent_voice_input.hotwords._inspect_writable_target", side_effect=_vanish_inspect):
+            with mock.patch("agent_voice_input.hotwords_edit._inspect_writable_target", side_effect=_vanish_inspect):
                 rm_v = remove_hotword(vanish_p, "Gone")
             self.assertFalse(rm_v.changed)
 
             # _read_full_for_edit open error surfaces ConfigError
-            with mock.patch("agent_voice_input.hotwords.os.open", side_effect=[os.open(str(tmp), os.O_RDONLY), OSError("EACCES")]):
+            with mock.patch("agent_voice_input.hotwords_edit.os.open", side_effect=[os.open(str(tmp), os.O_RDONLY), OSError("EACCES")]):
                 with self.assertRaises(ConfigError):
                     add_hotword(fault_p, "FailOpenEdit")
 
@@ -1366,7 +1371,7 @@ class DualTrackOrderingAndProjectionTests(unittest.TestCase):
             self.assertIn("stage2 (agent: personal):", format_stage2_budget_line(scoped_with_scopes))
 
     def test_format_dynamic_tail_vocabulary_budget_alias_guard_and_sanitization(self) -> None:
-        from agent_voice_input.hotwords import (
+        from agent_voice_input.hotwords_budget import (
             DYNAMIC_TAIL_MAX_CHARS,
             DYNAMIC_TAIL_MAX_ITEMS,
             DYNAMIC_TAIL_VOCAB_PREFIX,

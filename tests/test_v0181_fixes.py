@@ -41,13 +41,15 @@ from agent_voice_input.daemon_pipeline import plan_commit_hud_calls  # noqa: E40
 from agent_voice_input.hotwords import (  # noqa: E402
     DEFAULT_PERSONAL_HOTWORDS_TEMPLATE,
     DEFAULT_PERSONAL_HOTWORDS_TERMS,
+    load_hotwords_table,
+    order_stage2_entries,
+    parse_hotwords_text,
+)
+from agent_voice_input.hotwords_budget import (  # noqa: E402
     HOTWORDS_QUOTA_SPECS,
     budget_hotwords_for_provider,
     budget_stage2_hotwords,
     format_stage2_vocabulary_hints,
-    load_hotwords_table,
-    order_stage2_entries,
-    parse_hotwords_text,
     project_stage1_hotwords,
     summarize_stage2_hotwords_budget,
 )

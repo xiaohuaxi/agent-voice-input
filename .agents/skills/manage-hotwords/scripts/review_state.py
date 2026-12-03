@@ -38,8 +38,10 @@ from agent_voice_input.hotwords import (  # noqa: E402
     HotwordsTable,
     SuppressTable,
     _ensure_hotwords_parent_dirs,
-    _fsync_dir,
     _read_bounded_fd,
+)
+from agent_voice_input.hotwords_edit import (  # noqa: E402
+    _fsync_dir,
     hotwords_edit_lock,
 )
 

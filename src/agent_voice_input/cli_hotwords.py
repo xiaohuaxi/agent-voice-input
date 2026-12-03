@@ -24,11 +24,13 @@ def _hotword_selection_report(
 ) -> dict[str, Any]:
     """Compute Stage 1 (general 100% + agent 70%/30% sim) & Stage 2 selection shared by list/add/check."""
     from .hotwords import (
+        dedupe_hotwords_ci,
+        order_stage2_entries,
+    )
+    from .hotwords_budget import (
         _normalize_stage1_candidate,
         budget_hotwords_for_provider,
         budget_stage2_hotwords,
-        dedupe_hotwords_ci,
-        order_stage2_entries,
         project_stage1_hotwords,
         resolve_hotwords_quota_spec,
         summarize_stage2_hotwords_budget,
@@ -219,16 +221,20 @@ def _format_term_selection_summary(sel: Mapping[str, Any], *, asr_label: str) ->
 def _cmd_hotwords(args: argparse.Namespace, cfg: Config, env: dict[str, str]) -> int:
     from .config import ConfigError, explain_pipeline_selection, resolve_credentials
     from .hotwords import (
-        MAINSTREAM_QUOTA_PROVIDERS,
         MAX_HOTWORD_ALIASES,
-        add_hotwords,
-        budget_hotwords_for_provider,
         check_hotwords_file,
+        load_hotwords_table,
+        resolve_personal_hotwords_path,
+    )
+    from .hotwords_budget import (
+        MAINSTREAM_QUOTA_PROVIDERS,
+        budget_hotwords_for_provider,
         format_budget_line,
         format_stage2_budget_line,
-        load_hotwords_table,
+    )
+    from .hotwords_edit import (
+        add_hotwords,
         remove_hotwords,
-        resolve_personal_hotwords_path,
     )
 
     action = str(getattr(args, "hotwords_action", "") or "").strip().lower()

@@ -1216,11 +1216,13 @@ def _doctor_check_hotwords(st: _DoctorState) -> None:
     from .hotwords import (
         HOTWORDS_MAX_BYTES,
         HOTWORDS_MAX_ENTRIES,
+        load_hotwords_table,
+        resolve_personal_hotwords_path,
+    )
+    from .hotwords_budget import (
         STAGE2_HOTWORDS_MAX_CHARS,
         STAGE2_HOTWORDS_MAX_ITEMS,
-        load_hotwords_table,
         resolve_hotwords_quota_spec,
-        resolve_personal_hotwords_path,
         summarize_stage2_hotwords_budget,
     )
 

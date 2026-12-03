@@ -13191,8 +13191,8 @@ class ControlProbeAndSelftestWavTests(unittest.TestCase):
         from agent_voice_input.hotwords import (
             HotwordEntry,
             clear_hotwords_cache,
-            format_stage2_vocabulary_hints,
         )
+        from agent_voice_input.hotwords_budget import format_stage2_vocabulary_hints
         from agent_voice_input.refiner import GeminiRefiner, OpenAICompatibleRefiner
         from agent_voice_input.refiner_core import BaseRefiner, _clean_out
         from agent_voice_input.refiner_responses import OpenAIResponsesRefiner
@@ -13576,7 +13576,7 @@ class ControlProbeAndSelftestWavTests(unittest.TestCase):
                 clear_hotwords_cache()
 
     def test_vocabulary_hints_echo_strip_guard_noop_novocab_literal_draft_and_normal_echo(self) -> None:
-        from agent_voice_input.hotwords import format_stage2_vocabulary_hints
+        from agent_voice_input.hotwords_budget import format_stage2_vocabulary_hints
         from agent_voice_input.refiner import OpenAICompatibleRefiner
         from agent_voice_input.refiner_core import NoopRefiner
 
@@ -13796,10 +13796,8 @@ class ControlProbeAndSelftestWavTests(unittest.TestCase):
 
     def test_daemon_status_hotwords_whitelist_never_leaks_terms_or_dropped_text(self) -> None:
         from agent_voice_input.control_ipc import build_daemon_status_response
-        from agent_voice_input.hotwords import (
-            clear_hotwords_cache,
-            summarize_stage2_hotwords_budget,
-        )
+        from agent_voice_input.hotwords import clear_hotwords_cache
+        from agent_voice_input.hotwords_budget import summarize_stage2_hotwords_budget
 
         with tempfile.TemporaryDirectory() as td:
             clear_hotwords_cache()

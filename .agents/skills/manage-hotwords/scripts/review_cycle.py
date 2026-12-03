@@ -40,7 +40,9 @@ for _p in (str(_REPO_SRC), str(_SCRIPT_DIR)):
 
 from agent_voice_input.config import ConfigError, resolve_archive_transcripts_dir  # noqa: E402
 from agent_voice_input import hotwords as hw  # noqa: E402
-from agent_voice_input.hotwords import replace_hotwords_file_if_unchanged  # noqa: E402
+from agent_voice_input import hotwords_budget as hwb  # noqa: E402
+from agent_voice_input import hotwords_edit as hwe  # noqa: E402
+from agent_voice_input.hotwords_edit import replace_hotwords_file_if_unchanged  # noqa: E402
 
 import extract_corpus as ec  # noqa: E402
 import review_state as rs  # noqa: E402
@@ -874,7 +876,7 @@ def _decode_or_empty(raw_bytes: bytes | None, path: Path) -> tuple[str, bool, st
         return "", False, "\n"
     text, has_bom = hw._decode_hotwords_bytes(path, raw_bytes)
     lines = hw._split_physical_lines(text, keepends=True)
-    eol = hw._detect_eol(lines) if lines else "\n"
+    eol = hwe._detect_eol(lines) if lines else "\n"
     return text, has_bom, eol
 
 
@@ -895,7 +897,7 @@ def apply_ops_to_personal_text(
     def _find_entry_indices(term_low: str) -> list[int]:
         out: list[int] = []
         for idx, raw_ln in enumerate(lines):
-            parsed = hw._parse_valid_edit_line(raw_ln)
+            parsed = hwe._parse_valid_edit_line(raw_ln)
             if parsed is not None and parsed[0].lower() == term_low:
                 out.append(idx)
         return out
@@ -911,7 +913,7 @@ def apply_ops_to_personal_text(
             idxs = _find_entry_indices(canon_low)
             if idxs:
                 if tier_hint == "pinned":
-                    lines[idxs[0]] = hw._pin_raw_line_in_place(lines[idxs[0]])
+                    lines[idxs[0]] = hwe._pin_raw_line_in_place(lines[idxs[0]])
                 continue
             entry = hw.HotwordEntry(term=canon, aliases=(), pinned=(tier_hint == "pinned"))
             new_ln = entry.format_line() + eol
@@ -919,7 +921,7 @@ def apply_ops_to_personal_text(
                 # Insert right after the last pinned line, or at top if none
                 last_pin = -1
                 for idx, raw_ln in enumerate(lines):
-                    parsed = hw._parse_valid_edit_line(raw_ln)
+                    parsed = hwe._parse_valid_edit_line(raw_ln)
                     if parsed is not None and parsed[2]:
                         last_pin = idx
                 if last_pin >= 0:
@@ -938,7 +940,7 @@ def apply_ops_to_personal_text(
             idxs = _find_entry_indices(canon_low)
             if idxs:
                 first_idx = idxs[0]
-                parsed = hw._parse_valid_edit_line(lines[first_idx])
+                parsed = hwe._parse_valid_edit_line(lines[first_idx])
                 assert parsed is not None
                 cur_term, cur_als, cur_pin = parsed
                 al_lows = {a.lower() for a in cur_als}
@@ -948,7 +950,7 @@ def apply_ops_to_personal_text(
                         aliases=(*cur_als, wrong),
                         pinned=(cur_pin or tier_hint == "pinned"),
                     )
-                    lines[first_idx] = hw._rewrite_raw_line_with_entry(lines[first_idx], merged)
+                    lines[first_idx] = hwe._rewrite_raw_line_with_entry(lines[first_idx], merged)
             else:
                 entry = hw.HotwordEntry(term=canon, aliases=(wrong,), pinned=(tier_hint == "pinned"))
                 _ensure_trailing_eol(lines)
@@ -964,24 +966,24 @@ def apply_ops_to_personal_text(
                 continue
             w_low = wrong.lower()
             for idx in _find_entry_indices(canon_low):
-                parsed = hw._parse_valid_edit_line(lines[idx])
+                parsed = hwe._parse_valid_edit_line(lines[idx])
                 if parsed is None:
                     continue
                 cur_term, cur_als, cur_pin = parsed
                 rem_als = tuple(a for a in cur_als if a.lower() != w_low)
                 if len(rem_als) != len(cur_als):
                     updated = hw.HotwordEntry(term=cur_term, aliases=rem_als, pinned=cur_pin)
-                    lines[idx] = hw._rewrite_raw_line_with_entry(lines[idx], updated)
+                    lines[idx] = hwe._rewrite_raw_line_with_entry(lines[idx], updated)
 
         elif op == "pin":
             idxs = _find_entry_indices(canon_low)
             if idxs:
-                lines[idxs[0]] = hw._pin_raw_line_in_place(lines[idxs[0]])
+                lines[idxs[0]] = hwe._pin_raw_line_in_place(lines[idxs[0]])
 
         elif op == "unpin":
             idxs = _find_entry_indices(canon_low)
             if idxs:
-                lines[idxs[0]] = hw._unpin_raw_line_in_place(lines[idxs[0]])
+                lines[idxs[0]] = hwe._unpin_raw_line_in_place(lines[idxs[0]])
 
         elif op == "reposition":
             idxs = _find_entry_indices(canon_low)
@@ -1097,9 +1099,9 @@ def _check_dormant_trigger(
     reasons: list[str] = []
     s2 = val_res.get("stage2") or {}
     kept = int(s2.get("kept") or 0)
-    max_items = int(s2.get("max_items") or hw.STAGE2_HOTWORDS_MAX_ITEMS)
+    max_items = int(s2.get("max_items") or hwb.STAGE2_HOTWORDS_MAX_ITEMS)
     used_chars = int(s2.get("used_chars") or 0)
-    max_chars = int(s2.get("max_chars") or hw.STAGE2_HOTWORDS_MAX_CHARS)
+    max_chars = int(s2.get("max_chars") or hwb.STAGE2_HOTWORDS_MAX_CHARS)
     if max_items > 0 and kept / max_items >= 0.85:
         reasons.append(f"stage2_items_high_watermark ({kept}/{max_items})")
     if max_chars > 0 and used_chars / max_chars >= 0.85:
@@ -2618,7 +2620,7 @@ def run_apply(
         assert isinstance(pre_pending, dict)
         expected_proposal_id = str(pre_pending.get("proposal_id") or "")
         if raw_meta.get("proposal_id") is not None and str(raw_meta["proposal_id"]) != expected_proposal_id:
-            raise hw.HotwordsConcurrentEditError(
+            raise hwe.HotwordsConcurrentEditError(
                 f"proposal_id changed on disk (expected {raw_meta['proposal_id']!r}, got {expected_proposal_id!r}); re-run show-pending"
             )
         source_items = list(pre_pending["items"])
@@ -2700,7 +2702,7 @@ def run_apply(
                 and target_p_bytes == old_p_bytes
             )
             if not is_exact_half_write:
-                raise hw.HotwordsConcurrentEditError(
+                raise hwe.HotwordsConcurrentEditError(
                     "personal.txt changed on disk before apply; re-run show-pending"
                 )
 
@@ -2717,7 +2719,7 @@ def run_apply(
                 and target_s_bytes == old_s_bytes
             )
             if not is_exact_half_write:
-                raise hw.HotwordsConcurrentEditError(
+                raise hwe.HotwordsConcurrentEditError(
                     "suppress.txt changed on disk before apply; re-run show-pending"
                 )
 
@@ -2773,11 +2775,11 @@ def run_apply(
         cur_p_bytes = _read_optional_regular_bytes(p_path)
         cur_s_bytes = _read_optional_regular_bytes(s_path)
         if cur_p_bytes != old_p_bytes:
-            raise hw.HotwordsConcurrentEditError(
+            raise hwe.HotwordsConcurrentEditError(
                 f"personal.txt ({p_path}) changed on disk before commit; re-read and retry"
             )
         if cur_s_bytes != old_s_bytes:
-            raise hw.HotwordsConcurrentEditError(
+            raise hwe.HotwordsConcurrentEditError(
                 f"suppress.txt ({s_path}) changed on disk before commit; re-read and retry"
             )
 
@@ -2794,7 +2796,7 @@ def run_apply(
                 not isinstance(latest_pending, dict)
                 or str(latest_pending.get("proposal_id") or "") != expected_proposal_id
             ):
-                raise hw.HotwordsConcurrentEditError(
+                raise hwe.HotwordsConcurrentEditError(
                     "pending_proposal changed or cleared concurrently before commit; re-run show-pending"
                 )
             latest_by_id = {
@@ -2804,11 +2806,11 @@ def run_apply(
             }
             for item_id in decided_ids:
                 if item_id not in latest_by_id or _item_apply_identity(latest_by_id[item_id]) != _item_apply_identity(items_by_id[item_id]):
-                    raise hw.HotwordsConcurrentEditError(
+                    raise hwe.HotwordsConcurrentEditError(
                         f"pending_proposal item {item_id!r} changed concurrently before commit; re-run show-pending"
                     )
         elif vdata is not None and isinstance(latest_pending, dict) and latest_pending.get("items"):
-            raise hw.HotwordsConcurrentEditError(
+            raise hwe.HotwordsConcurrentEditError(
                 "pending_proposal was populated concurrently while applying --verified; re-run show-pending"
             )
 
@@ -2957,7 +2959,7 @@ def _extract_personal_line_comments(raw_text: str) -> tuple[set[str], set[str]]:
     keep_lows: set[str] = set()
     life_lows: set[str] = set()
     for raw_ln in hw._split_physical_lines(raw_text, keepends=False):
-        parsed = hw._parse_valid_edit_line(raw_ln)
+        parsed = hwe._parse_valid_edit_line(raw_ln)
         if parsed is None:
             continue
         term_low = parsed[0].lower()

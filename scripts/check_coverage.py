@@ -58,6 +58,7 @@ TIER_1_MODULES: tuple[str, ...] = (
     "config_toml",
     "config",
     "hotwords",
+    "hotwords_budget",
     "linux_env",
 )
 
@@ -66,6 +67,7 @@ TIER_2_MODULES: tuple[str, ...] = (
     "control_ipc",
     "daemon_pipeline",
     "diagnose",
+    "hotwords_edit",
     "http_retry",
     "http_transport",
     "session_model",

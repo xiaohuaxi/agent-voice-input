@@ -573,6 +573,22 @@ class TestModuleImportDagAndProbeIsolation(unittest.TestCase):
             edges["session_registry"],
             "session_registry.py must not import session_ctx",
         )
+        for forbidden_hw_dep in ("hotwords_budget", "hotwords_edit"):
+            self.assertNotIn(
+                forbidden_hw_dep,
+                edges["hotwords"],
+                f"hotwords.py must not import {forbidden_hw_dep}",
+            )
+        self.assertEqual(
+            edges["hotwords_budget"],
+            {"config", "hotwords"},
+            "hotwords_budget.py must depend solely on config.py and hotwords.py",
+        )
+        self.assertEqual(
+            edges["hotwords_edit"],
+            {"config", "hotwords"},
+            "hotwords_edit.py must depend solely on config.py and hotwords.py",
+        )
 
     def test_session_ctx_and_remote_probe_have_zero_duplicate_top_level_definitions(self) -> None:
         trees = _parse_package_asts()
@@ -711,6 +727,7 @@ class TestModuleImportDagAndProbeIsolation(unittest.TestCase):
             "'workspace_ctx', 'workspace_agy', 'workspace_codex', 'workspace_claude', "
             "'session_model', 'session_discovery', 'session_registry', 'session_ctx', "
             "'remote_foreground', 'remote_ssh', "
+            "'hotwords', 'hotwords_budget', 'hotwords_edit', "
             "'cli_common', 'cli_ping', 'cli_hotwords', 'cli_doctor', 'cli_setup', 'cli_run') "
             "if f'agent_voice_input.{m}' in sys.modules]; "
             "assert not heavy, f'session-hook loaded heavy modules: {heavy}'"
@@ -838,6 +855,7 @@ class TestModuleImportDagAndProbeIsolation(unittest.TestCase):
                 "'agent_voice_input.cli_hotwords', 'agent_voice_input.cli_doctor', "
                 "'agent_voice_input.cli_setup', 'agent_voice_input.cli_run', "
                 "'agent_voice_input.config_toml', 'agent_voice_input.config', 'agent_voice_input.daemon', "
+                "'agent_voice_input.hotwords', 'agent_voice_input.hotwords_budget', 'agent_voice_input.hotwords_edit', "
                 "'agent_voice_input.control_ipc', 'agent_voice_input.http_retry', "
                 "'agent_voice_input.http_transport', 'agent_voice_input.platform_common', "
                 "'agent_voice_input.ffmpeg_recorder', 'agent_voice_input.platform_linux', "

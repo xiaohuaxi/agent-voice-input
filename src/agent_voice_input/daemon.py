@@ -119,10 +119,8 @@ from .daemon_pipeline import (
     run_selftest_wav_request,
     validate_selftest_wav_request,
 )
-from .hotwords import (
-    resolve_personal_hotwords_path,
-    summarize_stage2_hotwords_budget,
-)
+from .hotwords import resolve_personal_hotwords_path
+from .hotwords_budget import summarize_stage2_hotwords_budget
 from .http_transport import evict_all_keepalive_connections
 from .hud import (
     HudCall,

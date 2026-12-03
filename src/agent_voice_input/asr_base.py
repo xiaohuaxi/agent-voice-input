@@ -30,19 +30,21 @@ from .config import (
     redact_secrets,
 )
 from .hotwords import (
-    HOTWORDS_QUOTA_SPECS,
     HotwordEntry,
     HotwordsTable,
+    dedupe_hotwords_ci,
+    load_hotwords_table,
+    order_stage1_entries,
+    resolve_personal_hotwords_path,
+)
+from .hotwords_budget import (
+    HOTWORDS_QUOTA_SPECS,
     STAGE2_HOTWORDS_MAX_CHARS,
     STAGE2_HOTWORDS_MAX_ITEMS,
-    dedupe_hotwords_ci,
     extract_vocab_block_stats,
     format_dynamic_tail_vocabulary,
     format_stage2_vocabulary_hints,
-    load_hotwords_table,
-    order_stage1_entries,
     project_stage1_hotwords,
-    resolve_personal_hotwords_path,
 )
 from .http_retry import (
     _RATE_PACER,

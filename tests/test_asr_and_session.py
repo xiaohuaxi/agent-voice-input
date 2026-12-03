@@ -5002,12 +5002,14 @@ class SessionCtxTests(unittest.TestCase):
 
     def test_single_hop_vocabulary_hints_dedup_aliases_cache_breakpoints_and_echo_strip(self) -> None:
         from agent_voice_input.hotwords import (
-            STAGE2_HOTWORDS_MAX_CHARS,
-            STAGE2_HOTWORDS_MAX_ITEMS,
             clear_hotwords_cache,
-            format_stage2_vocabulary_hints,
             load_hotwords_table,
             order_stage2_entries,
+        )
+        from agent_voice_input.hotwords_budget import (
+            STAGE2_HOTWORDS_MAX_CHARS,
+            STAGE2_HOTWORDS_MAX_ITEMS,
+            format_stage2_vocabulary_hints,
         )
         from agent_voice_input.refiner_core import attach_single_hop_context
 
@@ -5307,7 +5309,8 @@ class SessionCtxTests(unittest.TestCase):
             _extract_vocab_block_stats,
             _format_single_hop_tail_vocabulary,
         )
-        from agent_voice_input.hotwords import HotwordEntry, format_stage2_vocabulary_hints
+        from agent_voice_input.hotwords import HotwordEntry
+        from agent_voice_input.hotwords_budget import format_stage2_vocabulary_hints
 
         vocab = format_stage2_vocabulary_hints(
             [

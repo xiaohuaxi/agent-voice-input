@@ -54,9 +54,11 @@ from agent_voice_input.diagnose import (  # noqa: E402
     summarize_diag_records,
 )
 from agent_voice_input.hotwords import (  # noqa: E402
-    add_hotwords,
     clear_hotwords_cache,
     load_hotwords_table,
+)
+from agent_voice_input.hotwords_edit import (  # noqa: E402
+    add_hotwords,
     remove_hotwords,
 )
 from agent_voice_input.hud import (  # noqa: E402

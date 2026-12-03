@@ -18,12 +18,14 @@ from agent_voice_input.control_ipc import parse_diag_ts, read_diag_history  # no
 from agent_voice_input.daemon_pipeline import _may_run_stage2_refiner, _transcribe_wav_chunks  # noqa: E402
 from agent_voice_input.hotwords import (  # noqa: E402
     HotwordsTable,
-    format_stage2_vocabulary_hints,
     load_hotwords_table,
     order_stage1_entries,
     order_stage2_entries,
-    resolve_hotwords_quota_spec,
     resolve_personal_hotwords_path,
+)
+from agent_voice_input.hotwords_budget import (  # noqa: E402
+    format_stage2_vocabulary_hints,
+    resolve_hotwords_quota_spec,
 )
 from agent_voice_input.refiner import create_refiner  # noqa: E402
 from agent_voice_input.refiner_core import attach_single_hop_context  # noqa: E402

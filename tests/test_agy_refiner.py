@@ -2057,7 +2057,7 @@ class TestAgyRefinerProtocolAndSafety(unittest.TestCase):
         self.assertEqual(_compute_agy_context_delta((prior_blk,), [prior_grown]), (False, []))
 
         # Adding leading <vocabulary_hints> when prev_blocks had none MUST force fresh session/new
-        from agent_voice_input.hotwords import format_stage2_vocabulary_hints
+        from agent_voice_input.hotwords_budget import format_stage2_vocabulary_hints
 
         vocab_blk = format_stage2_vocabulary_hints(["Ghostty"])
         self.assertEqual(_compute_agy_context_delta((), [vocab_blk]), (False, []))
@@ -2225,7 +2225,8 @@ class TestAgyRefinerProtocolAndSafety(unittest.TestCase):
                 ref.close()
 
     def test_max_turns_zero_unlimited_and_vocabulary_hints_resume_and_reset(self) -> None:
-        from agent_voice_input.hotwords import HotwordEntry, format_stage2_vocabulary_hints
+        from agent_voice_input.hotwords import HotwordEntry
+        from agent_voice_input.hotwords_budget import format_stage2_vocabulary_hints
 
         class _GrowingTracker:
             has_bound_session = True
@@ -2342,7 +2343,7 @@ class TestAgyRefinerProtocolAndSafety(unittest.TestCase):
             self.assertIn("Zephyrus", _prompt_text(prompt_calls[3]))
 
     def test_prompt_budget_exact_equivalence_and_head_cut_boundaries(self) -> None:
-        from agent_voice_input.hotwords import format_stage2_vocabulary_hints
+        from agent_voice_input.hotwords_budget import format_stage2_vocabulary_hints
 
         self.assertEqual(_AGY_MAX_PROMPT_BYTES, 175_000)
         self.assertEqual(_AGY_MIN_HEAD_CUT_BODY_BYTES, 2048)
@@ -2455,7 +2456,7 @@ class TestAgyRefinerProtocolAndSafety(unittest.TestCase):
         self.assertIn("PRIOR_TAIL_OK", cut_prior)
 
     def test_prompt_budget_priority_vocab_prior_and_oversized_draft(self) -> None:
-        from agent_voice_input.hotwords import format_stage2_vocabulary_hints
+        from agent_voice_input.hotwords_budget import format_stage2_vocabulary_hints
 
         # 1. Priority order: [vocab, prior, B1, B2, B3] -> keep vocab + B3 + head-cut B2, drop B1 & prior
         sys_p = "SYS"
@@ -2611,7 +2612,7 @@ class TestAgyRefinerProtocolAndSafety(unittest.TestCase):
                 ref.close()
 
     def test_prompt_budget_e2e_watermark_hot_overflow_fallback_retry_and_entry_guard(self) -> None:
-        from agent_voice_input.hotwords import format_stage2_vocabulary_hints
+        from agent_voice_input.hotwords_budget import format_stage2_vocabulary_hints
 
         class _MultiChunkTracker:
             has_bound_session = True

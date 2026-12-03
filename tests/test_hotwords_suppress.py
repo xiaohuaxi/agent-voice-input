@@ -21,21 +21,25 @@ from agent_voice_input.config import ConfigError
 from agent_voice_input.hotwords import (
     HOTWORDS_MAX_BYTES,
     SUPPRESS_MAX_RULES,
-    HotwordsConcurrentEditError,
     SuppressConflict,
-    _fsync_dir,
     check_hotwords_file,
     clear_hotwords_cache,
     find_suppress_conflicts,
-    format_stage2_vocabulary_hints,
-    hotwords_edit_lock,
     load_hotwords_table,
     load_suppress_table,
     parse_hotwords_text,
     parse_suppress_text,
-    project_stage1_hotwords,
-    replace_hotwords_file_if_unchanged,
     resolve_suppress_hotwords_path,
+)
+from agent_voice_input.hotwords_budget import (
+    format_stage2_vocabulary_hints,
+    project_stage1_hotwords,
+)
+from agent_voice_input.hotwords_edit import (
+    HotwordsConcurrentEditError,
+    _fsync_dir,
+    hotwords_edit_lock,
+    replace_hotwords_file_if_unchanged,
 )
 
 
@@ -438,7 +442,7 @@ class TestAtomicReplaceIfUnchanged(unittest.TestCase):
             # Prime cache, then fail _fsync_dir with EIO -> cache must already be invalidated after os.replace
             load_hotwords_table(p_path, env=env, use_cache=True)
             with mock.patch(
-                "agent_voice_input.hotwords._fsync_dir",
+                "agent_voice_input.hotwords_edit._fsync_dir",
                 side_effect=OSError(errno.EIO, "dir sync fail"),
             ):
                 with self.assertRaises(OSError):

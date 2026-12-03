@@ -27,7 +27,7 @@ from .cancel import (
     sleep_cooperative as _sleep_cooperative,
 )
 from .config import DOUBAO_DEFAULT_BASE_URL
-from .hotwords import project_stage1_hotwords
+from .hotwords_budget import project_stage1_hotwords
 from .http_retry import (
     _header_ci,
     _is_doubao_rate_limit,

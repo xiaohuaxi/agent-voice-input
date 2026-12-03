@@ -15,25 +15,29 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from agent_voice_input import cli as cli_mod
 from agent_voice_input.hotwords import (
+    HotwordEntry,
+    check_hotwords_file,
+    clear_hotwords_cache,
+    load_hotwords_table,
+    order_stage2_entries,
+    parse_hotwords_text,
+    validate_hotwords_raw_text,
+)
+from agent_voice_input.hotwords_budget import (
     HOTWORDS_QUOTA_SPECS,
     SINGLE_HOP_HOTWORDS_MAX_CHARS,
     SINGLE_HOP_HOTWORDS_MAX_ITEMS,
     STAGE2_HOTWORDS_MAX_CHARS,
     STAGE2_HOTWORDS_MAX_ITEMS,
     STAGE2_VOCABULARY_HINTS_PREAMBLE,
-    HotwordEntry,
+    budget_stage2_hotwords,
+    format_stage2_vocabulary_hints,
+)
+from agent_voice_input.hotwords_edit import (
     add_hotword,
     add_hotwords,
-    budget_stage2_hotwords,
-    check_hotwords_file,
-    clear_hotwords_cache,
-    format_stage2_vocabulary_hints,
-    load_hotwords_table,
-    order_stage2_entries,
-    parse_hotwords_text,
     remove_hotword,
     remove_hotwords,
-    validate_hotwords_raw_text,
 )
 from agent_voice_input.prompts import DICTATION_GOAL_AND_RULES, REFINER_GENERAL_SYSTEM_PROMPT
 
@@ -244,7 +248,7 @@ class TestHotwordsAddTopAndRemoveInPlaceCoreV019(unittest.TestCase):
             real_inspect = cli_mod.__name__  # keep lint quiet
             _ = real_inspect
             with mock.patch(
-                "agent_voice_input.hotwords._inspect_writable_target",
+                "agent_voice_input.hotwords_edit._inspect_writable_target",
                 side_effect=[os.lstat(disappear_hw), None],
             ):
                 r_race = remove_hotwords(disappear_hw, ["Codex"], pin=True, env=env)
@@ -691,7 +695,7 @@ class TestHotwordsAuditFixesV019(unittest.TestCase):
             self.assertIn("dropped by both Stage 1 and Stage 2", out_lt)
 
     def test_p1_2_unpin_in_place_fidelity_and_self_alias_removal(self) -> None:
-        from agent_voice_input.hotwords import _parse_edit_line_raw_parts, _unpin_raw_line_in_place
+        from agent_voice_input.hotwords_edit import _parse_edit_line_raw_parts, _unpin_raw_line_in_place
 
         self.assertEqual(_unpin_raw_line_in_place("PlainNoPin\n"), "PlainNoPin\n")
         self.assertEqual(_unpin_raw_line_in_place("!!Bang <- 感叹词\n"), "\\!Bang <- 感叹词\n")

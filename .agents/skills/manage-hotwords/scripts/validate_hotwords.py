@@ -25,23 +25,29 @@ _REPO_ROOT = Path(__file__).resolve().parents[4]
 _REPO_SRC = _REPO_ROOT / "src"
 
 
-def _import_repo_modules() -> tuple[Any, tuple[str, ...]]:
+def _import_repo_modules() -> tuple[Any, Any, tuple[str, ...]]:
     if not (_REPO_SRC / "agent_voice_input" / "hotwords.py").is_file():
         raise RuntimeError(f"repository source not found under {_REPO_SRC}")
+    if not (_REPO_SRC / "agent_voice_input" / "hotwords_budget.py").is_file():
+        raise RuntimeError(f"repository hotwords_budget.py not found under {_REPO_SRC}")
     if not (_REPO_SRC / "agent_voice_input" / "workspace_ctx.py").is_file():
         raise RuntimeError(f"repository workspace_ctx.py not found under {_REPO_SRC}")
     src_str = str(_REPO_SRC)
     if not sys.path or sys.path[0] != src_str:
         sys.path.insert(0, src_str)
-    from agent_voice_input import hotwords, workspace_ctx  # type: ignore
+    from agent_voice_input import hotwords, hotwords_budget, workspace_ctx  # type: ignore
     from agent_voice_input.workspace_ctx import BUILTIN_AGENT_HOTWORDS  # type: ignore
 
     repo_src_resolved = _REPO_SRC.resolve()
-    for mod_name, mod in (("hotwords.py", hotwords), ("workspace_ctx.py", workspace_ctx)):
+    for mod_name, mod in (
+        ("hotwords.py", hotwords),
+        ("hotwords_budget.py", hotwords_budget),
+        ("workspace_ctx.py", workspace_ctx),
+    ):
         mod_path = Path(mod.__file__).resolve()
         if repo_src_resolved not in mod_path.parents:
             raise RuntimeError(f"expected repo {mod_name} under {_REPO_SRC}, got {mod_path}")
-    return hotwords, tuple(BUILTIN_AGENT_HOTWORDS)
+    return hotwords, hotwords_budget, tuple(BUILTIN_AGENT_HOTWORDS)
 
 
 SAMPLE_DYNAMIC_TERMS: tuple[str, ...] = tuple(f"workspace_sym_{i:02d}" for i in range(1, 21))
@@ -117,7 +123,7 @@ def _validate_raw_untruncated(
 
 
 def _normalized_personal_maps(
-    hw: Any,
+    hwb: Any,
     spec: Any,
     personal_terms: tuple[str, ...],
     pinned_terms: tuple[str, ...],
@@ -129,13 +135,13 @@ def _normalized_personal_maps(
             canonical_by_low.setdefault(w.lower(), w)
     personal_lows: set[str] = set()
     for raw_w in personal_terms:
-        w = hw._normalize_stage1_candidate(raw_w, spec, canonical_by_low)
+        w = hwb._normalize_stage1_candidate(raw_w, spec, canonical_by_low)
         if w:
             personal_lows.add(w.lower())
     pinned_norm: list[str] = []
     seen_pin: set[str] = set()
     for raw_w in pinned_terms:
-        w = hw._normalize_stage1_candidate(raw_w, spec, canonical_by_low)
+        w = hwb._normalize_stage1_candidate(raw_w, spec, canonical_by_low)
         if w and w.lower() not in seen_pin:
             seen_pin.add(w.lower())
             pinned_norm.append(w)
@@ -144,6 +150,7 @@ def _normalized_personal_maps(
 
 def _track_agent_personal_outcomes(
     hw: Any,
+    hwb: Any,
     spec: Any,
     ra: Any,
     personal_terms: tuple[str, ...],
@@ -181,7 +188,7 @@ def _track_agent_personal_outcomes(
     personal_overflow: list[str] = []
     p_overflow_low: set[str] = set()
     for raw_w in p_clean:
-        w = hw._normalize_stage1_candidate(raw_w, spec, canonical_by_low)
+        w = hwb._normalize_stage1_candidate(raw_w, spec, canonical_by_low)
         if w is None:
             personal_dropped_terms.append(raw_w)
             continue
@@ -205,7 +212,7 @@ def _track_agent_personal_outcomes(
             personal_overflow.append(w)
 
     for raw_w in d_clean:
-        w = hw._normalize_stage1_candidate(raw_w, spec, canonical_by_low)
+        w = hwb._normalize_stage1_candidate(raw_w, spec, canonical_by_low)
         if w is None:
             continue
         w_low = w.lower()
@@ -243,7 +250,7 @@ def _track_agent_personal_outcomes(
     if len(personal_kept_terms) == ra.personal_kept and len(personal_dropped_terms) == ra.personal_dropped:
         return personal_kept_terms, personal_dropped_terms
 
-    personal_lows, _ = _normalized_personal_maps(hw, spec, personal_terms, (), (*dynamic_terms, *builtin_terms))
+    personal_lows, _ = _normalized_personal_maps(hwb, spec, personal_terms, (), (*dynamic_terms, *builtin_terms))
     fallback_kept = [w for w in ra.kept if w.lower() in personal_lows][: ra.personal_kept]
     fallback_dropped = [w for w in ra.dropped if w.lower() in personal_lows][: ra.personal_dropped]
     return fallback_kept, fallback_dropped
@@ -259,6 +266,7 @@ def _ordered_ci_diff(old_seq: list[str] | tuple[str, ...], new_seq: list[str] | 
 
 def _compute_projections(
     hw: Any,
+    hwb: Any,
     builtin_terms: tuple[str, ...],
     table: Any,
 ) -> dict[str, Any]:
@@ -289,13 +297,13 @@ def _compute_projections(
     stage1_report: list[dict[str, Any]] = []
     stage1_full: list[dict[str, Any]] = []
     for prov, model in PROJECTION_PROVIDERS:
-        spec = hw.resolve_hotwords_quota_spec(prov, model=model)
-        rg = hw.project_stage1_hotwords(ctx_general, prov, model=model)
-        ra = hw.project_stage1_hotwords(ctx_agent, prov, model=model)
+        spec = hwb.resolve_hotwords_quota_spec(prov, model=model)
+        rg = hwb.project_stage1_hotwords(ctx_general, prov, model=model)
+        ra = hwb.project_stage1_hotwords(ctx_agent, prov, model=model)
 
-        _, pinned_norm_g = _normalized_personal_maps(hw, spec, stage1_terms, pinned_terms, ())
+        _, pinned_norm_g = _normalized_personal_maps(hwb, spec, stage1_terms, pinned_terms, ())
         _, pinned_norm_a = _normalized_personal_maps(
-            hw, spec, stage1_terms, pinned_terms, (*SAMPLE_DYNAMIC_TERMS, *builtin_terms)
+            hwb, spec, stage1_terms, pinned_terms, (*SAMPLE_DYNAMIC_TERMS, *builtin_terms)
         )
 
         g_kept_lows = {w.lower() for w in rg.kept}
@@ -307,7 +315,7 @@ def _compute_projections(
         a_pinned_kept_count = len(pinned_norm_a) - len(a_pinned_dropped)
 
         personal_kept_a, personal_dropped_a = _track_agent_personal_outcomes(
-            hw, spec, ra, stage1_terms, SAMPLE_DYNAMIC_TERMS, builtin_terms
+            hw, hwb, spec, ra, stage1_terms, SAMPLE_DYNAMIC_TERMS, builtin_terms
         )
         last_personal_a = personal_kept_a[-1] if personal_kept_a else ""
         first_personal_dropped_a = personal_dropped_a[0] if personal_dropped_a else ""
@@ -356,7 +364,7 @@ def _compute_projections(
         })
 
     ordered_s2 = hw.order_stage2_entries(table.entries)
-    s2_kept, s2_dropped, s2_used_chars = hw.budget_stage2_hotwords(ordered_s2)
+    s2_kept, s2_dropped, s2_used_chars = hwb.budget_stage2_hotwords(ordered_s2)
     s2_kept_pinned = [e for e in s2_kept if e.pinned]
     return {
         "tiers": {
@@ -374,8 +382,8 @@ def _compute_projections(
             "kept": len(s2_kept),
             "dropped": len(s2_dropped),
             "used_chars": s2_used_chars,
-            "max_items": hw.STAGE2_HOTWORDS_MAX_ITEMS,
-            "max_chars": hw.STAGE2_HOTWORDS_MAX_CHARS,
+            "max_items": hwb.STAGE2_HOTWORDS_MAX_ITEMS,
+            "max_chars": hwb.STAGE2_HOTWORDS_MAX_CHARS,
             "first_dropped": [e.term for e in s2_dropped[:5]],
         },
         "stage2_full": {
@@ -498,7 +506,7 @@ def validate_candidate(
     baseline: Path | None = None,
     suppress: Path | None = None,
 ) -> dict[str, Any]:
-    hw, builtin_terms = _import_repo_modules()
+    hw, hwb, builtin_terms = _import_repo_modules()
     target = path.expanduser()
     raw_text, file_bytes, read_err = _read_bounded_regular(hw, target)
     if read_err or raw_text is None:
@@ -506,7 +514,7 @@ def validate_candidate(
 
     table = hw.parse_hotwords_text(raw_text, path=target, exists=True, size_limit_exceeded=False)
     cli_errors, cli_warnings, raw_aliases_by_term = _validate_raw_untruncated(hw, raw_text, table)
-    cand_proj = _compute_projections(hw, builtin_terms, table)
+    cand_proj = _compute_projections(hw, hwb, builtin_terms, table)
 
     baseline_diff: dict[str, Any] | None = None
     if baseline is not None:
@@ -517,7 +525,7 @@ def validate_candidate(
         base_table = hw.parse_hotwords_text(
             base_raw, path=base_target, exists=True, size_limit_exceeded=False
         )
-        base_proj = _compute_projections(hw, builtin_terms, base_table)
+        base_proj = _compute_projections(hw, hwb, builtin_terms, base_table)
         baseline_diff = _compute_baseline_diff(base_target, base_table, base_proj, table, cand_proj)
 
     suppress_report: dict[str, Any] | None = None

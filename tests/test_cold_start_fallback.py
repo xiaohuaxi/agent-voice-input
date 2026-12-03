@@ -4281,6 +4281,7 @@ class TestCommit4S1AndDualStageHotwords(unittest.TestCase):
         from agent_voice_input import asr_base as ap
         from agent_voice_input import daemon_pipeline as dp
         from agent_voice_input import hotwords as hw_mod
+        from agent_voice_input import hotwords_budget as hwb_mod
         from agent_voice_input import refiner_core as ref_mod
         from agent_voice_input import session_ctx as sc
         from agent_voice_input.llm_common import AsrContext
@@ -4290,13 +4291,13 @@ class TestCommit4S1AndDualStageHotwords(unittest.TestCase):
         big_entries = [hw_mod.HotwordEntry(f"Base{i:03d}") for i in range(349)] + [extra_entry]
         # Force Block 0 to fill before HiddenManual by giving it low rank (plain at index 350 -> dropped if >350)
         full_plus = [hw_mod.HotwordEntry(f"Base{i:03d}") for i in range(340)] + [extra_entry]
-        vocab_blk_small = hw_mod.format_stage2_vocabulary_hints(full_plus[:340])
-        precomputed = hw_mod.format_dynamic_tail_vocabulary(
+        vocab_blk_small = hwb_mod.format_stage2_vocabulary_hints(full_plus[:340])
+        precomputed = hwb_mod.format_dynamic_tail_vocabulary(
             ["隐藏别名", "HiddenManual", "FreshSkill"],
             vocabulary_block=vocab_blk_small,
             manual_entries=full_plus,
         )
-        self.assertEqual(precomputed, f"{hw_mod.DYNAMIC_TAIL_VOCAB_PREFIX}FreshSkill")
+        self.assertEqual(precomputed, f"{hwb_mod.DYNAMIC_TAIL_VOCAB_PREFIX}FreshSkill")
         ctx_pre = AsrContext(
             hotwords=["FreshSkill"],
             dynamic_hotwords=("隐藏别名", "HiddenManual", "FreshSkill"),
@@ -4315,18 +4316,18 @@ class TestCommit4S1AndDualStageHotwords(unittest.TestCase):
 
         # 2. Stage 2 <workspace_git_status> merges tail_vocabulary cleanly with ZERO Block 0 / context_blocks churn
         cfg = Config()
-        vocab_hints = hw_mod.format_stage2_vocabulary_hints([hw_mod.HotwordEntry("Harness", ("哈尼斯",))])
+        vocab_hints = hwb_mod.format_stage2_vocabulary_hints([hw_mod.HotwordEntry("Harness", ("哈尼斯",))])
         blocks_a, final_a = ref_mod.build_refiner_request_blocks(
             cfg,
             "跑一下 voice eval",
             vocabulary_hints=vocab_hints,
-            tail_vocabulary=f"{hw_mod.DYNAMIC_TAIL_VOCAB_PREFIX}voice-eval, router",
+            tail_vocabulary=f"{hwb_mod.DYNAMIC_TAIL_VOCAB_PREFIX}voice-eval, router",
         )
         blocks_b, final_b = ref_mod.build_refiner_request_blocks(
             cfg,
             "跑一下 voice eval",
             vocabulary_hints=vocab_hints,
-            tail_vocabulary=f"{hw_mod.DYNAMIC_TAIL_VOCAB_PREFIX}manage-hotwords, other_mod",
+            tail_vocabulary=f"{hwb_mod.DYNAMIC_TAIL_VOCAB_PREFIX}manage-hotwords, other_mod",
         )
         # Prefix blocks (Block 0) remain 100% byte-identical!
         self.assertEqual(blocks_a, blocks_b)
@@ -4338,7 +4339,7 @@ class TestCommit4S1AndDualStageHotwords(unittest.TestCase):
         final_with_git = ref_mod.build_final_refiner_block(
             "帮我看看",
             git_context="changed_files:\n M src/router.py\nskills (spelling reference only): voice-eval",
-            tail_vocabulary=f"{hw_mod.DYNAMIC_TAIL_VOCAB_PREFIX}voice-eval, router",
+            tail_vocabulary=f"{hwb_mod.DYNAMIC_TAIL_VOCAB_PREFIX}voice-eval, router",
         )
         self.assertEqual(final_with_git.count('<workspace_git_status read_only="true">'), 1)
         self.assertIn("changed_files:", final_with_git)
@@ -4351,7 +4352,7 @@ class TestCommit4S1AndDualStageHotwords(unittest.TestCase):
             "普通句子",
             mode="general",
             vocabulary_hints=vocab_hints,
-            tail_vocabulary=f"{hw_mod.DYNAMIC_TAIL_VOCAB_PREFIX}ShouldLeakNot",
+            tail_vocabulary=f"{hwb_mod.DYNAMIC_TAIL_VOCAB_PREFIX}ShouldLeakNot",
         )
         self.assertNotIn("ShouldLeakNot", final_gen)
         self.assertEqual(blocks_gen, [vocab_hints])

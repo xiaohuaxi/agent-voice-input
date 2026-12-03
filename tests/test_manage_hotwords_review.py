@@ -30,6 +30,7 @@ for _p in (str(_REPO_SRC), str(_SKILL_SCRIPTS)):
         sys.path.insert(0, _p)
 
 from agent_voice_input import hotwords as hw  # noqa: E402
+from agent_voice_input import hotwords_edit as hwe  # noqa: E402
 import extract_corpus as ec  # noqa: E402
 import review_cycle as rc  # noqa: E402
 import review_state as rs  # noqa: E402
@@ -647,7 +648,7 @@ from pathlib import Path
 sys.path.insert(0, {str(_REPO_SRC)!r})
 sys.path.insert(0, {str(_SKILL_SCRIPTS)!r})
 import review_state as rs
-from agent_voice_input import hotwords as hw
+from agent_voice_input import hotwords_edit as hwe
 app_home = Path({str(paths['app_home'])!r})
 p_path = Path({str(paths['personal'])!r})
 with rs.review_and_hotwords_lock(app_home, p_path):
@@ -655,7 +656,7 @@ with rs.review_and_hotwords_lock(app_home, p_path):
     with open({str(events_log)!r}, "a") as f:
         f.write(json.dumps({{"who": "child1_acquired", "t": time.monotonic()}}) + "\\n")
     old_b = p_path.read_bytes()
-    hw.replace_hotwords_file_if_unchanged(p_path, old_b, old_b.decode() + "FromChild1\\n", already_locked=True)
+    hwe.replace_hotwords_file_if_unchanged(p_path, old_b, old_b.decode() + "FromChild1\\n", already_locked=True)
     time.sleep(0.5)
     with open({str(events_log)!r}, "a") as f:
         f.write(json.dumps({{"who": "child1_releasing", "t": time.monotonic()}}) + "\\n")
@@ -664,9 +665,9 @@ with rs.review_and_hotwords_lock(app_home, p_path):
 import json, os, sys, time
 from pathlib import Path
 sys.path.insert(0, {str(_REPO_SRC)!r})
-from agent_voice_input import hotwords as hw
+from agent_voice_input import hotwords_edit as hwe
 p_path = Path({str(paths['personal'])!r})
-hw.add_hotwords(p_path, ["FromChild2"])
+hwe.add_hotwords(p_path, ["FromChild2"])
 with open({str(events_log)!r}, "a") as f:
     f.write(json.dumps({{"who": "child2_done", "t": time.monotonic()}}) + "\\n")
 """
@@ -816,7 +817,7 @@ with open({str(events_log)!r}, "a") as f:
                     by_canon["KeepPending"]["id"]: "undecided",
                 }
             }
-            real_replace = hw.replace_hotwords_file_if_unchanged
+            real_replace = hwe.replace_hotwords_file_if_unchanged
 
             def _fail_on_suppress(target, *a, **kw):
                 if Path(target).name == "suppress.txt":
@@ -887,7 +888,7 @@ with open({str(events_log)!r}, "a") as f:
                 view_before = rc.run_show_pending()
                 kp_id = next(i["id"] for i in view_before["items"] if i["canonical"] == "KeepPending")
                 paths["personal"].write_text(paths["personal"].read_text(encoding="utf-8") + "ExternalManual\n", encoding="utf-8")
-                with self.assertRaises(hw.HotwordsConcurrentEditError):
+                with self.assertRaises(hwe.HotwordsConcurrentEditError):
                     rc.run_apply(decisions_payload={
                         "decisions": {kp_id: "accept"},
                         "expected_personal_sha256": view_before["personal_sha256"],
@@ -1216,7 +1217,7 @@ class TestColdReviewP1Regressions(unittest.TestCase):
             self.assertNotIn("DiskTermOne", paths["personal"].read_text(encoding="utf-8"))
 
             # 2. Stale proposal_id in decisions payload -> HotwordsConcurrentEditError
-            with self.assertRaises(hw.HotwordsConcurrentEditError):
+            with self.assertRaises(hwe.HotwordsConcurrentEditError):
                 rc.run_apply(
                     decisions_payload={"proposal_id": "prop-stale", "decisions": {"p1": "accept"}},
                     now=now_dt,
@@ -1237,7 +1238,7 @@ class TestColdReviewP1Regressions(unittest.TestCase):
                 return state_ret, existed_ret
 
             with mock.patch.object(rc, "_load_review_state_for_commit", side_effect=_swap_p1_inside_lock):
-                with self.assertRaises(hw.HotwordsConcurrentEditError):
+                with self.assertRaises(hwe.HotwordsConcurrentEditError):
                     rc.run_apply(
                         decisions_payload={"proposal_id": "prop-disk-1", "decisions": {"p1": "accept"}},
                         now=now_dt,
@@ -1810,13 +1811,13 @@ class TestColdReviewP1Regressions(unittest.TestCase):
 
             # 2. Concurrently created suppress.txt caught by explicit expected_suppress_sha256: None
             paths["suppress"].write_text("OtherBlocked\n", encoding="utf-8")
-            with self.assertRaises(hw.HotwordsConcurrentEditError):
+            with self.assertRaises(hwe.HotwordsConcurrentEditError):
                 rc.run_apply(decisions_payload=dec_with_targets, now=now_dt, env=env)
             paths["suppress"].unlink()
 
             # 3. Half-write retry WITH expected + target hashes from --dry-run: Step 1 writes personal.txt,
             #    Step 2 fails, then retry with EXACT same dec_with_targets succeeds idempotently!
-            real_replace = hw.replace_hotwords_file_if_unchanged
+            real_replace = hwe.replace_hotwords_file_if_unchanged
 
             def _fail_step2(target, *a, **kw):
                 if Path(target).name == "suppress.txt":
@@ -1830,7 +1831,7 @@ class TestColdReviewP1Regressions(unittest.TestCase):
             # External unrelated edit on top of half-write MUST still fail!
             saved_half_p = paths["personal"].read_text(encoding="utf-8")
             paths["personal"].write_text(saved_half_p + "ManualIntruder\n", encoding="utf-8")
-            with self.assertRaises(hw.HotwordsConcurrentEditError):
+            with self.assertRaises(hwe.HotwordsConcurrentEditError):
                 rc.run_apply(decisions_payload=dec_with_targets, now=now_dt, env=env)
 
             # Restore exact half-written personal.txt -> retry with target hashes succeeds!
@@ -2313,7 +2314,7 @@ class TestColdReviewR2Regressions(unittest.TestCase):
                 return s, ex
 
             with mock.patch.object(rc, "_load_review_state_for_commit", side_effect=_upgrade_tier_in_lock):
-                with self.assertRaises(hw.HotwordsConcurrentEditError):
+                with self.assertRaises(hwe.HotwordsConcurrentEditError):
                     rc.run_apply(
                         decisions_payload={"proposal_id": "th-1", "decisions": {"p1": "accept"}},
                         now=day2, env=env,

@@ -42,10 +42,12 @@ from agent_voice_input.config import (  # noqa: E402
 from agent_voice_input.daemon import run_pipeline_once  # noqa: E402
 from agent_voice_input.hotwords import (  # noqa: E402
     HotwordEntry,
-    format_stage2_vocabulary_hints,
     load_hotwords_table,
     order_stage2_entries,
     resolve_personal_hotwords_path,
+)
+from agent_voice_input.hotwords_budget import (  # noqa: E402
+    format_stage2_vocabulary_hints,
 )
 from agent_voice_input.refiner import create_refiner  # noqa: E402
 from agent_voice_input.refiner_core import (  # noqa: E402

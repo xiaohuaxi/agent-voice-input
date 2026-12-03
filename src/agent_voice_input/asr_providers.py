@@ -62,8 +62,10 @@ from .config import (
 )
 from .hotwords import (
     HotwordEntry,
-    format_stage2_vocabulary_hints,
     order_stage2_entries,
+)
+from .hotwords_budget import (
+    format_stage2_vocabulary_hints,
     project_stage1_hotwords,
 )
 from .http_retry import (
