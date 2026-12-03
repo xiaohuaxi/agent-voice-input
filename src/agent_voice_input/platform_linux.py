@@ -9,6 +9,7 @@ gdbus dual-slot HUD notifications, pacat/pw-cat PCM beep, and read-only host dia
 from __future__ import annotations
 
 import array
+import contextlib
 import ctypes
 from dataclasses import replace
 import math
@@ -46,6 +47,7 @@ from .app_scope import (
     is_linux_terminal_window,
 )
 from .audio_proc import pack_pcm16_mono_wav, resolve_ffmpeg_bin
+from .cancel import CancelToken, OperationCancelled
 from .config import Config, is_hermetic_env, redact_secrets
 from .http_transport import sleep_cooperative
 from .hud import (
@@ -102,8 +104,8 @@ from .platform_common import (
 LINUX_FG_PROBE_BUDGET_SEC: float = 1.0
 LINUX_DELIVER_BUDGET_SEC: float = 5.0
 LINUX_PROBE_HOST_BUDGET_SEC: float = 2.5
-LINUX_FFMPEG_STARTUP_TIMEOUT_SEC: float = 2.5
-LINUX_BT_FFMPEG_STARTUP_TIMEOUT_SEC: float = 4.0
+LINUX_FFMPEG_STARTUP_TIMEOUT_SEC: float = 6.0
+LINUX_BT_FFMPEG_STARTUP_TIMEOUT_SEC: float = 8.0
 LINUX_FFMPEG_STALL_TIMEOUT_SEC: float = 1.8
 LINUX_SOURCE_CACHE_TTL_SEC: float = 30.0
 LINUX_SOURCE_ERROR_CACHE_TTL_SEC: float = 2.0
@@ -1347,7 +1349,10 @@ class LinuxPlatform:
         *,
         loopback: bool = False,
         seq_id: int | None = None,
+        cancel_token: CancelToken | None = None,
     ) -> None:
+        if cancel_token is not None:
+            cancel_token.checkpoint()
         self.last_audio_error = ""
         self._last_stop_recorder_lost = False
         old_rec: Any = None
@@ -1378,6 +1383,8 @@ class LinuxPlatform:
 
         rec: Any = None
         try:
+            if cancel_token is not None:
+                cancel_token.checkpoint()
             if cancel_evt.is_set() or self._closed:
                 raise MicrophoneUnavailableError(
                     "recording startup cancelled",
@@ -1389,6 +1396,8 @@ class LinuxPlatform:
                     loopback=loopback, force_sync=False
                 )
             except BaseException:
+                if cancel_token is not None and cancel_token.is_cancelled():
+                    cancel_token.checkpoint()
                 if cancel_evt.is_set() or self._closed:
                     raise MicrophoneUnavailableError(
                         "recording startup cancelled",
@@ -1396,6 +1405,8 @@ class LinuxPlatform:
                         hud_state="cancelled",
                     ) from None
                 raise
+            if cancel_token is not None:
+                cancel_token.checkpoint()
             if cancel_evt.is_set() or self._closed:
                 raise MicrophoneUnavailableError(
                     "recording startup cancelled",
@@ -1409,6 +1420,8 @@ class LinuxPlatform:
                 reset_fn()
 
             with self._rec_state_lock:
+                if cancel_token is not None and cancel_token.is_cancelled():
+                    cancel_token.checkpoint()
                 if self._closed or self._rec_gen != my_gen or cancel_evt.is_set():
                     raise MicrophoneUnavailableError(
                         "recording startup cancelled",
@@ -1424,21 +1437,50 @@ class LinuxPlatform:
             )
             pulse_env = _build_linux_pulse_env(self.env)
 
+            def _abort_on_cancel(r: Any = rec, ev: threading.Event = cancel_evt) -> None:
+                ev.set()
+                abort_fn = getattr(r, "abort", None)
+                if callable(abort_fn):
+                    try:
+                        abort_fn()
+                    except Exception:
+                        pass
+
+            cancel_ctx = (
+                cancel_token.on_cancel(_abort_on_cancel)
+                if cancel_token is not None
+                else contextlib.nullcontext()
+            )
             try:
-                rec.start(
-                    "pulse",
-                    source_name,
-                    runtime_dir,
-                    pulse_env,
-                    verify_startup=True,
-                    startup_timeout_sec=startup_to,
-                    stall_timeout_sec=LINUX_FFMPEG_STALL_TIMEOUT_SEC,
-                    has_known_input=has_known_input,
-                    on_unexpected_exit=lambda g=my_gen, s=seq_id: self._on_recorder_unexpected_exit(
-                        g, s
-                    ),
-                )
+                with cancel_ctx:
+                    if cancel_token is not None:
+                        cancel_token.checkpoint()
+                    rec.start(
+                        "pulse",
+                        source_name,
+                        runtime_dir,
+                        pulse_env,
+                        verify_startup=True,
+                        startup_timeout_sec=startup_to,
+                        stall_timeout_sec=LINUX_FFMPEG_STALL_TIMEOUT_SEC,
+                        has_known_input=has_known_input,
+                        on_unexpected_exit=lambda g=my_gen, s=seq_id: self._on_recorder_unexpected_exit(
+                            g, s
+                        ),
+                    )
             except BaseException as exc:
+                if isinstance(exc, OperationCancelled):
+                    try:
+                        rec.stop(drain_sec=0.0)
+                    except Exception:
+                        pass
+                    raise
+                if cancel_token is not None and cancel_token.is_cancelled():
+                    try:
+                        rec.stop(drain_sec=0.0)
+                    except Exception:
+                        pass
+                    cancel_token.checkpoint()
                 if cancel_evt.is_set() or self._closed:
                     raise MicrophoneUnavailableError(
                         "recording startup cancelled",
@@ -1476,8 +1518,10 @@ class LinuxPlatform:
 
             early_exit = False
             early_seq: int | None = seq_id
+            cancelled_post = False
             with self._rec_state_lock:
-                if self._closed or self._rec_gen != my_gen or cancel_evt.is_set():
+                cancelled_post = cancel_token is not None and cancel_token.is_cancelled()
+                if cancelled_post or self._closed or self._rec_gen != my_gen or cancel_evt.is_set():
                     stale = True
                 elif self._pending_early_exit_gen == my_gen:
                     stale = False
@@ -1502,6 +1546,8 @@ class LinuxPlatform:
                     rec.stop(drain_sec=0.0)
                 except Exception:
                     pass
+                if cancelled_post and cancel_token is not None:
+                    cancel_token.checkpoint()
                 raise MicrophoneUnavailableError(
                     "recording startup cancelled",
                     reason_code="cancelled",

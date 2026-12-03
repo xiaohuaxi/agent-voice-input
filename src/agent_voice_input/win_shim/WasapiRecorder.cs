@@ -82,7 +82,7 @@ public static partial class VoiceWinShim {
     }
 
     private const int AUDCLNT_S_BUFFER_EMPTY = 0x08890001;
-    private const long WasapiStartupFirstFrameTimeoutMs = 2000L;
+    private const long WasapiStartupFirstFrameTimeoutMs = 6000L;
     private const long WasapiStallTimeoutMs = 900L;
     private const long WasapiReopenVerifyTimeoutMs = 500L;
 
@@ -527,7 +527,7 @@ public static partial class VoiceWinShim {
             MSG pm;
             PeekMessage(out pm, IntPtr.Zero, 0, 0, 0);
             if (StdinClosed || HasPendingStopOrQuitCmd()) { waitAborted = true; break; }
-            if (ElapsedStopwatchMs(waitStartTick, Stopwatch.GetTimestamp()) >= 3000L) break;
+            if (ElapsedStopwatchMs(waitStartTick, Stopwatch.GetTimestamp()) >= 7000L) break;
         }
         if (initSignaled && sess.InitOk && !waitAborted && !StdinClosed && !HasPendingStopOrQuitCmd()) {
             lock (_recSync) {

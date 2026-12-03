@@ -1008,7 +1008,7 @@ class HudLanguageConfigAndResolutionTests(unittest.TestCase):
 
         for wasapi_sym in (
             "AUDCLNT_S_BUFFER_EMPTY = 0x08890001",
-            "WasapiStartupFirstFrameTimeoutMs = 2000L",
+            "WasapiStartupFirstFrameTimeoutMs = 6000L",
             "WasapiStallTimeoutMs = 900L",
             "WasapiReopenVerifyTimeoutMs = 500L",
             "no_mic:0x80070490",

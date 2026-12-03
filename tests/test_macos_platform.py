@@ -2342,7 +2342,7 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
             with mock.patch.object(FfmpegWavRecorder, "start", autospec=True, side_effect=_spy_start):
                 plat_pre.start_recording(rt)
             self.assertEqual(len(ff_spawns), 1)
-            self.assertEqual(seen_timeouts, [2.0])
+            self.assertEqual(seen_timeouts, [6.0])
             plat_pre.cancel_recording()
 
             # 3. First-prompt closed loop: not_determined + has_graphic_session=True -> startup_timeout_sec=15.0;

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from collections import deque
+import contextlib
 from dataclasses import dataclass
 import io
 import json
@@ -18,7 +19,7 @@ import time
 from typing import Any, Callable, Mapping, Protocol
 
 from .audio_proc import pack_pcm16_mono_wav, resolve_ffmpeg_bin
-from .cancel import CancelToken, OperationCancelled, deadline_after, step_timeout
+from .cancel import CancelToken, OperationCancelled, deadline_after, step_timeout, wait_event
 from .config import Config, ConfigError, normalize_ui_position, redact_secrets
 from .hud import (
     default_hud_duration_ms,
@@ -484,7 +485,7 @@ class FfmpegWavRecorder:
         env: Mapping[str, str] | None = None,
         *,
         verify_startup: bool = False,
-        startup_timeout_sec: float = 1.8,
+        startup_timeout_sec: float = 6.0,
         stall_timeout_sec: float = 1.2,
         has_known_input: bool | None = None,
         on_unexpected_exit: Callable[[], None] | None = None,
@@ -833,6 +834,7 @@ def _write_line_to_pipe(
     abort_evt: threading.Event,
     *,
     nonblocking_start: bool = False,
+    cancel_token: CancelToken | None = None,
 ) -> tuple[str, str]:
     """Write one JSONL line to a shim stdin stream with abortable poll deadline.
 
@@ -846,6 +848,8 @@ def _write_line_to_pipe(
     if fd is None:
         if abort_evt.is_set():
             return "not_sent", "closed"
+        if cancel_token is not None and cancel_token.is_cancelled():
+            return "not_sent", "cancelled"
         if not nonblocking_start and time.monotonic() >= deadline:
             return "not_sent", "timeout"
         try:
@@ -866,6 +870,8 @@ def _write_line_to_pipe(
     while written < len(view):
         if abort_evt.is_set():
             return ("partial", "aborted") if written > 0 else ("not_sent", "closed")
+        if written == 0 and cancel_token is not None and cancel_token.is_cancelled():
+            return "not_sent", "cancelled"
         if written == 0 and nonblocking_start:
             wait_s = 0.0
         else:
@@ -910,6 +916,7 @@ class _WriterItem:
     status: str = "not_sent"
     reason: str = ""
     done: threading.Event | None = None
+    cancel_token: CancelToken | None = None
 
 
 class _ShimWriter:
@@ -1000,29 +1007,54 @@ class _ShimWriter:
             except Exception:
                 pass
 
-    def write_sync(self, line: str, deadline: float) -> tuple[str, str]:
+    def write_sync(
+        self,
+        line: str,
+        deadline: float,
+        *,
+        cancel_token: CancelToken | None = None,
+    ) -> tuple[str, str]:
         """Enqueue a synchronous frame and wait for its 3-state receipt (sent/not_sent/partial)."""
+        if cancel_token is not None and cancel_token.is_cancelled():
+            return "not_sent", "cancelled"
         done_evt = threading.Event()
-        item = _WriterItem(line=line, deadline=deadline, is_rpc=True, done=done_evt)
+        item = _WriterItem(
+            line=line,
+            deadline=deadline,
+            is_rpc=True,
+            done=done_evt,
+            cancel_token=cancel_token,
+        )
         with self._cond:
             if self._closed or self._closing or self._poisoned:
                 return "not_sent", "closed"
+            if cancel_token is not None and cancel_token.is_cancelled():
+                return "not_sent", "cancelled"
             if time.monotonic() >= deadline:
                 return "not_sent", "timeout"
             self._fifo.append(item)
             self._cond.notify()
 
         rem = max(0.0, deadline - time.monotonic())
-        if done_evt.wait(timeout=rem):
+        if cancel_token is not None:
+            completed = wait_event(done_evt, timeout=rem, cancel_token=cancel_token, slice_sec=0.01)
+        else:
+            completed = done_evt.wait(timeout=rem)
+        if completed:
             return item.status, item.reason
 
+        cancel_reason = (
+            "cancelled"
+            if (cancel_token is not None and cancel_token.is_cancelled())
+            else "timeout"
+        )
         with self._cond:
             if item.state == "done":
                 return item.status, item.reason
             if item.state == "queued":
                 item.cancelled = True
-                self._finish_item_locked(item, "not_sent", "timeout")
-                return "not_sent", "timeout"
+                self._finish_item_locked(item, "not_sent", cancel_reason)
+                return "not_sent", cancel_reason
         # Writer already picked up this item and checks item.deadline every <=20ms.
         done_evt.wait()
         return item.status, item.reason
@@ -1160,7 +1192,11 @@ class _ShimWriter:
                         else (time.monotonic() + self._TERMINAL_HUD_WRITE_TIMEOUT_SEC)
                     )
                     status, reason = _write_line_to_pipe(
-                        self._pipe, item.line, eff_deadline, self._abort_evt
+                        self._pipe,
+                        item.line,
+                        eff_deadline,
+                        self._abort_evt,
+                        cancel_token=item.cancel_token,
                     )
                     if item.is_quit:
                         with self._cond:
@@ -1444,7 +1480,10 @@ class JsonlShimMixin:
                 cancel_token=cancel_token,
             )
         except TypeError:
-            return self._ensure_shim(ignore_cooldown=ignore_cooldown)
+            try:
+                return self._ensure_shim(ignore_cooldown=ignore_cooldown)
+            except TypeError:
+                return self._ensure_shim()
 
     def _start_bg_ensure_shim(self, *, ignore_cooldown: bool = False) -> None:
         def _run_bg_ensure() -> None:
@@ -1553,41 +1592,53 @@ class JsonlShimMixin:
         proc: subprocess.Popen[str] | None = None
         claimed_spawn = False
         spawn_started = False
+        def _wake_spawn_wait_nonblocking() -> None:
+            if self._shim_lock.acquire(blocking=False):
+                try:
+                    self._shim_cond.notify_all()
+                finally:
+                    self._shim_lock.release()
         try:
-            with self._shim_lock:
-                wait_deadline = time.monotonic() + max(0.2, float(self._shim_ready_timeout) + 0.5)
-                while self._spawning_shim and not self._closed and not self._shim_disabled:
-                    if _stop_requested():
+            spawn_wait_ctx = (
+                cancel_token.on_cancel(_wake_spawn_wait_nonblocking)
+                if cancel_token is not None
+                else contextlib.nullcontext()
+            )
+            with spawn_wait_ctx:
+                with self._shim_lock:
+                    wait_deadline = time.monotonic() + max(0.2, float(self._shim_ready_timeout) + 0.5)
+                    while self._spawning_shim and not self._closed and not self._shim_disabled:
+                        if _stop_requested():
+                            return False
+                        rem_w = wait_deadline - time.monotonic()
+                        if rem_w <= 0.0:
+                            break
+                        wait_slice = (
+                            min(rem_w, 0.05)
+                            if (cancel_token is not None or stop_evt is not None)
+                            else rem_w
+                        )
+                        self._shim_cond.wait(timeout=wait_slice)
+                    if self._closed:
+                        if self._shim_graceful:
+                            return False
+                        raise RuntimeError(f"{type(self).__name__} is closed")
+                    if self._shim_disabled or _stop_requested():
                         return False
-                    rem_w = wait_deadline - time.monotonic()
-                    if rem_w <= 0.0:
-                        break
-                    wait_slice = (
-                        min(rem_w, 0.05)
-                        if (cancel_token is not None or stop_evt is not None)
-                        else rem_w
-                    )
-                    self._shim_cond.wait(timeout=wait_slice)
-                if self._closed:
-                    if self._shim_graceful:
+                    if self._is_shim_ready_locked():
+                        return True
+                    if self._spawning_shim:
                         return False
-                    raise RuntimeError(f"{type(self).__name__} is closed")
-                if self._shim_disabled or _stop_requested():
-                    return False
-                if self._is_shim_ready_locked():
-                    return True
-                if self._spawning_shim:
-                    return False
-                if not ignore_cooldown and time.monotonic() < self._shim_retry_after:
-                    return False
-                dead, self._shim = self._shim, None
-                if self._shim_writer is not None and self._shim_writer.proc is dead:
-                    self._shim_writer = None
-                self._spawned_shim = None
-                self._spawned_ready = False
-                self._shim_caps = frozenset()
-                self._spawning_shim = True
-                claimed_spawn = True
+                    if not ignore_cooldown and time.monotonic() < self._shim_retry_after:
+                        return False
+                    dead, self._shim = self._shim, None
+                    if self._shim_writer is not None and self._shim_writer.proc is dead:
+                        self._shim_writer = None
+                    self._spawned_shim = None
+                    self._spawned_ready = False
+                    self._shim_caps = frozenset()
+                    self._spawning_shim = True
+                    claimed_spawn = True
 
             if dead is not None:
                 self._reap_owned_shim(dead)
@@ -1694,14 +1745,22 @@ class JsonlShimMixin:
         assert proc is not None and proc_ready is not None
         aborted_by_stop = False
         ready_end = time.monotonic() + max(0.0, float(self._shim_ready_timeout))
-        while not proc_ready.is_set():
-            if self._closed or _stop_requested():
+        ready_cancel_ctx = (
+            cancel_token.on_cancel(proc_ready.set)
+            if cancel_token is not None
+            else contextlib.nullcontext()
+        )
+        with ready_cancel_ctx:
+            while not proc_ready.is_set():
+                if self._closed or _stop_requested():
+                    aborted_by_stop = True
+                    break
+                rem_r = ready_end - time.monotonic()
+                if rem_r <= 0.0:
+                    break
+                proc_ready.wait(timeout=min(0.05, rem_r))
+            if not aborted_by_stop and (self._closed or _stop_requested()):
                 aborted_by_stop = True
-                break
-            rem_r = ready_end - time.monotonic()
-            if rem_r <= 0.0:
-                break
-            proc_ready.wait(timeout=min(0.05, rem_r))
         reap_failed: subprocess.Popen[str] | None = None
         closed_err = False
         with self._shim_lock:
@@ -2074,6 +2133,7 @@ class JsonlShimMixin:
         deadline: float | None = None,
         cancel_token: CancelToken | None = None,
         raise_not_sent: bool = False,
+        on_sent: Callable[[_ShimWriter], None] | None = None,
     ) -> dict[str, Any] | None:
         if cancel_token is not None:
             cancel_token.checkpoint()
@@ -2163,18 +2223,30 @@ class JsonlShimMixin:
                     if cancel_token is not None:
                         cancel_token.checkpoint()
                     line = _dump_jsonl({**payload, "seq_id": sid})
-                    write_status, write_reason = sent_writer.write_sync(line, rpc_deadline)
+                    if (
+                        cancel_token is not None
+                        and getattr(sent_writer.write_sync, "__func__", None) is _ShimWriter.write_sync
+                    ):
+                        write_status, write_reason = sent_writer.write_sync(
+                            line, rpc_deadline, cancel_token=cancel_token
+                        )
+                    else:
+                        write_status, write_reason = sent_writer.write_sync(line, rpc_deadline)
                     if write_status == "partial":
                         self._reap_owned_shim(sent_proc)
                         raise _ShimWriteTimeout(
                             "shim_stdin_partial_write_timeout", write_status="partial"
                         )
                     if write_status == "not_sent":
+                        if write_reason == "cancelled" and cancel_token is not None:
+                            cancel_token.checkpoint()
                         if write_reason == "timeout":
                             raise _ShimWriteTimeout(
                                 "shim_stdin_write_timeout", write_status="not_sent"
                             )
                         raise BrokenPipeError(f"shim_stdin_{write_reason or 'closed'}")
+                    if on_sent is not None:
+                        on_sent(sent_writer)
                     if cancel_token is not None:
                         cancel_token.checkpoint()
                     rem_reply = rpc_deadline - time.monotonic()

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import base64
+import contextlib
 import json
 import os
 from pathlib import Path
@@ -20,7 +21,7 @@ from .app_scope import (
     resolve_windows_paste_chord,
 )
 from .audio_proc import pack_pcm16_mono_wav, resolve_ffmpeg_bin
-from .cancel import deadline_after, sleep_cooperative, step_timeout
+from .cancel import CancelToken, OperationCancelled, deadline_after, sleep_cooperative, step_timeout
 from .config import Config, ConfigError, redact_secrets, validate_hotkey_for_platform
 from .hud import resolve_ui_language
 from .platform_common import (
@@ -54,6 +55,8 @@ WSL_FG_PROBE_BUDGET_SEC: float = 3.0
 WSL_STANDALONE_FG_PROBE_TIMEOUT_SEC: float = 5.0
 WSL_DELIVER_WORK_BUDGET_SEC: float = 8.0
 WSL_DELIVER_FG_RECHECK_BUDGET_SEC: float = 3.0
+WSL_WASAPI_REC_START_TIMEOUT_SEC: float = 8.0
+WSL_PULSE_FFMPEG_STARTUP_TIMEOUT_SEC: float = 6.0
 _WSL_SLOW_START_NOTICE_SEC: float = 2.0
 WSL_COLD_START_PROGRESS_MSG: str = (
     "[agent-voice-input] Initializing Windows helper "
@@ -632,7 +635,100 @@ class WslPlatform(JsonlShimMixin):
                 return
         invoke_recorder_lost_callback(self._recorder_lost_cb, expected_seq)
 
-    def start_recording(self, runtime_dir: Path, *, loopback: bool = False, seq_id: int | None = None) -> None:
+    def _enqueue_wasapi_discard(self, rec_gen: int, writer: Any) -> None:
+        if self._closed or writer is None:
+            return
+        discard_req = {"cmd": "rec_stop", "rec_gen": rec_gen, "discard": True}
+        enqueued = self._enqueue_shim_async(
+            discard_req,
+            deadline_sec=0.5,
+            writer=writer,
+        )
+        if not enqueued and not self._closed:
+            self._reap_unowned_writer(writer)
+
+    def _start_pulse_recorder(
+        self,
+        src: str,
+        p_gen: int,
+        runtime_dir: Path,
+        *,
+        seq_id: int | None = None,
+        cancel_token: CancelToken | None = None,
+        fallback_error: str = "",
+    ) -> None:
+        def _abort_ff() -> None:
+            abort_fn = getattr(self._ff_rec, "abort", None)
+            if callable(abort_fn):
+                try:
+                    abort_fn()
+                except Exception:
+                    pass
+
+        cancel_ctx = (
+            cancel_token.on_cancel(_abort_ff)
+            if cancel_token is not None
+            else contextlib.nullcontext()
+        )
+        try:
+            with cancel_ctx:
+                if cancel_token is not None:
+                    cancel_token.checkpoint()
+                self._ff_rec.start(
+                    "pulse",
+                    src,
+                    runtime_dir,
+                    self.env,
+                    verify_startup=True,
+                    startup_timeout_sec=WSL_PULSE_FFMPEG_STARTUP_TIMEOUT_SEC,
+                    on_unexpected_exit=lambda g=p_gen, s=seq_id: self._fire_pulse_lost(g, s),
+                    on_level=self._on_recorder_level,
+                )
+        except OperationCancelled:
+            with self._winmm_state_lock:
+                if self._winmm_gen == p_gen:
+                    self._rec_mode = ""
+                    self._active_seq_id = None
+            self._ff_rec.stop(drain_sec=0.0)
+            raise
+        except Exception:
+            cancelled_now = cancel_token is not None and cancel_token.is_cancelled()
+            with self._winmm_state_lock:
+                if self._winmm_gen == p_gen:
+                    self._rec_mode = ""
+                    self._active_seq_id = None
+            if cancelled_now:
+                self._ff_rec.stop(drain_sec=0.0)
+                assert cancel_token is not None
+                cancel_token.checkpoint()
+            self.last_audio_error = self._ff_rec.diagnostic_summary() or fallback_error
+            raise
+        stale_pulse = False
+        cancelled_post = False
+        with self._winmm_state_lock:
+            cancelled_post = cancel_token is not None and cancel_token.is_cancelled()
+            if cancelled_post or self._closed or self._winmm_gen != p_gen:
+                stale_pulse = True
+                if self._winmm_gen == p_gen:
+                    self._rec_mode = ""
+                    self._active_seq_id = None
+        if stale_pulse:
+            self._ff_rec.stop(drain_sec=0.0)
+            if cancelled_post and cancel_token is not None:
+                cancel_token.checkpoint()
+            raise self._classify_wasapi_start_error("mic_busy:wasapi_aborted")
+        self._start_level_streamer(lambda: self._ff_rec.current_level)
+
+    def start_recording(
+        self,
+        runtime_dir: Path,
+        *,
+        loopback: bool = False,
+        seq_id: int | None = None,
+        cancel_token: CancelToken | None = None,
+    ) -> None:
+        if cancel_token is not None:
+            cancel_token.checkpoint()
         self._stop_level_streamer()
         self.last_audio_error = ""
         eff_loopback = bool(loopback or self.env.get("AGENT_VOICE_INPUT_WASAPI_LOOPBACK") == "1")
@@ -640,6 +736,8 @@ class WslPlatform(JsonlShimMixin):
             with self._winmm_state_lock:
                 if self._closed:
                     raise RuntimeError(f"{type(self).__name__} is closed")
+                if cancel_token is not None:
+                    cancel_token.checkpoint()
                 self._winmm_gen += 1
                 my_gen = self._winmm_gen
                 self._active_seq_id = seq_id
@@ -654,43 +752,110 @@ class WslPlatform(JsonlShimMixin):
                 req["loopback"] = True
 
             target_writer: Any = None
+            sent_writer_ref: list[Any] = [None]
+
+            def _on_rec_start_sent(w: Any) -> None:
+                sent_writer_ref[0] = w
+
             try:
-                if not self._ensure_shim():
+                if not self._call_ensure_shim(cancel_token=cancel_token):
+                    if cancel_token is not None:
+                        cancel_token.checkpoint()
                     raise RuntimeError(self.last_shim_error or f"{self._shim_label} unavailable")
                 target_writer = self._current_shim_writer()
                 if (
                     target_writer is None
                     and getattr(self._shim_rpc, "__func__", None) is JsonlShimMixin._shim_rpc
                 ):
-                    if not self._ensure_shim():
+                    if not self._call_ensure_shim(cancel_token=cancel_token):
+                        if cancel_token is not None:
+                            cancel_token.checkpoint()
                         raise RuntimeError(self.last_shim_error or f"{self._shim_label} unavailable")
                     target_writer = self._current_shim_writer()
                     if target_writer is None:
                         raise BrokenPipeError("shim_not_running")
                 with self._winmm_state_lock:
+                    if cancel_token is not None and cancel_token.is_cancelled():
+                        cancel_token.checkpoint()
                     if self._closed or self._winmm_gen != my_gen:
                         raise self._classify_wasapi_start_error("mic_busy:wasapi_aborted")
                     self._winmm_rpc_dispatched = True
                     self._rec_writer = target_writer
-                res = (
-                    self._shim_rpc(
-                        req,
-                        timeout_sec=4.0,
-                        allow_retry=False,
-                        target_writer=target_writer,
+                if getattr(self._shim_rpc, "__func__", None) is JsonlShimMixin._shim_rpc:
+                    res = (
+                        self._shim_rpc(
+                            req,
+                            timeout_sec=WSL_WASAPI_REC_START_TIMEOUT_SEC,
+                            allow_retry=False,
+                            target_writer=target_writer,
+                            cancel_token=cancel_token,
+                            on_sent=_on_rec_start_sent,
+                        )
+                        or {}
                     )
-                    or {}
-                )
+                elif cancel_token is not None:
+                    try:
+                        res = (
+                            self._shim_rpc(
+                                req,
+                                timeout_sec=WSL_WASAPI_REC_START_TIMEOUT_SEC,
+                                allow_retry=False,
+                                target_writer=target_writer,
+                                cancel_token=cancel_token,
+                            )
+                            or {}
+                        )
+                    except TypeError:
+                        res = (
+                            self._shim_rpc(
+                                req,
+                                timeout_sec=WSL_WASAPI_REC_START_TIMEOUT_SEC,
+                                allow_retry=False,
+                                target_writer=target_writer,
+                            )
+                            or {}
+                        )
+                else:
+                    res = (
+                        self._shim_rpc(
+                            req,
+                            timeout_sec=WSL_WASAPI_REC_START_TIMEOUT_SEC,
+                            allow_retry=False,
+                            target_writer=target_writer,
+                        )
+                        or {}
+                    )
+            except OperationCancelled:
+                discard_writer = sent_writer_ref[0]
+                should_discard_cancel = False
+                with self._winmm_state_lock:
+                    if self._winmm_gen == my_gen:
+                        should_discard_cancel = (discard_writer is not None) and not self._closed
+                        self._winmm_starting = False
+                        self._winmm_rpc_dispatched = False
+                        self._rec_writer = None
+                        self._active_seq_id = None
+                        self._pending_winmm_lost_reason = ""
+                        self._pending_winmm_recovered_gaps.clear()
+                if should_discard_cancel and discard_writer is not None:
+                    self._enqueue_wasapi_discard(my_gen, discard_writer)
+                raise
             except Exception as shim_exc:
+                cancelled_err = cancel_token is not None and cancel_token.is_cancelled()
                 fb_gen = 0
                 should_discard_winmm = False
+                discard_writer_err = sent_writer_ref[0] or target_writer
                 with self._winmm_state_lock:
                     if self._winmm_gen == my_gen:
                         # Only send discard when rec_start was fully written and only the reply timed out
-                        # (queue.Empty). On write_status=="not_sent" (0 bytes) or "partial" (writer already
-                        # closed stdin & reaped shim), never send discard or kill a healthy shim.
+                        # (queue.Empty) or was cancelled after send. On write_status=="not_sent" (0 bytes)
+                        # or "partial" (writer already closed stdin & reaped shim), never send discard.
                         should_discard_winmm = (
-                            isinstance(shim_exc, queue.Empty) and not self._closed
+                            (
+                                (sent_writer_ref[0] is not None)
+                                or isinstance(shim_exc, queue.Empty)
+                            )
+                            and not self._closed
                         )
                         self._winmm_starting = False
                         self._winmm_rpc_dispatched = False
@@ -699,7 +864,8 @@ class WslPlatform(JsonlShimMixin):
                         self._pending_winmm_lost_reason = ""
                         self._pending_winmm_recovered_gaps.clear()
                         if (
-                            not self._closed
+                            not cancelled_err
+                            and not self._closed
                             and not isinstance(shim_exc, (NoMicrophoneError, MicrophoneUnavailableError))
                             and self.cfg.audio.wsl_source == "auto"
                             and not eff_loopback
@@ -710,49 +876,38 @@ class WslPlatform(JsonlShimMixin):
                             self._rec_mode = "pulse"
                             if isinstance(self._ff_rec, FfmpegWavRecorder):
                                 self._ff_rec.reset_abort()
-                if should_discard_winmm and target_writer is not None:
-                    discard_req = {"cmd": "rec_stop", "rec_gen": my_gen, "discard": True}
-                    status = self._write_shim_command(discard_req, writer=target_writer, timeout_sec=0.25)
-                    if status != "sent" and not self._closed:
-                        self._reap_unowned_writer(target_writer)
+                if should_discard_winmm and discard_writer_err is not None:
+                    if cancelled_err:
+                        self._enqueue_wasapi_discard(my_gen, discard_writer_err)
+                    else:
+                        discard_req = {"cmd": "rec_stop", "rec_gen": my_gen, "discard": True}
+                        status = self._write_shim_command(
+                            discard_req, writer=discard_writer_err, timeout_sec=0.25
+                        )
+                        if status != "sent" and not self._closed:
+                            self._reap_unowned_writer(discard_writer_err)
+                if cancelled_err and cancel_token is not None:
+                    cancel_token.checkpoint()
                 self.last_audio_error = str(shim_exc)
                 if fb_gen:
-                    try:
-                        self._ff_rec.start(
-                            "pulse",
-                            self.pulse_source,
-                            runtime_dir,
-                            self.env,
-                            verify_startup=True,
-                            on_unexpected_exit=lambda g=fb_gen, s=seq_id: self._fire_pulse_lost(g, s),
-                            on_level=self._on_recorder_level,
-                        )
-                    except Exception:
-                        with self._winmm_state_lock:
-                            if self._winmm_gen == fb_gen:
-                                self._rec_mode = ""
-                                self._active_seq_id = None
-                        self.last_audio_error = self._ff_rec.diagnostic_summary() or str(shim_exc)
-                        raise
-                    stale_fb = False
-                    with self._winmm_state_lock:
-                        if self._closed or self._winmm_gen != fb_gen:
-                            stale_fb = True
-                            if self._winmm_gen == fb_gen:
-                                self._rec_mode = ""
-                                self._active_seq_id = None
-                    if stale_fb:
-                        self._ff_rec.stop(drain_sec=0.0)
-                        raise self._classify_wasapi_start_error("mic_busy:wasapi_aborted")
-                    self._start_level_streamer(lambda: self._ff_rec.current_level)
+                    self._start_pulse_recorder(
+                        self.pulse_source,
+                        fb_gen,
+                        runtime_dir,
+                        seq_id=seq_id,
+                        cancel_token=cancel_token,
+                        fallback_error=str(shim_exc),
+                    )
                     return
                 raise
             if res.get("ok"):
                 early_lost = ""
                 early_gaps: list[int] = []
                 stale_ok = False
+                cancelled_ok = False
                 with self._winmm_state_lock:
-                    if self._closed or self._winmm_gen != my_gen:
+                    cancelled_ok = cancel_token is not None and cancel_token.is_cancelled()
+                    if cancelled_ok or self._closed or self._winmm_gen != my_gen:
                         stale_ok = True
                         if self._winmm_gen == my_gen:
                             self._winmm_starting = False
@@ -770,10 +925,16 @@ class WslPlatform(JsonlShimMixin):
                         early_gaps = list(self._pending_winmm_recovered_gaps)
                         self._pending_winmm_recovered_gaps.clear()
                 if stale_ok:
-                    if not self._closed and target_writer is not None:
+                    discard_ok_writer = sent_writer_ref[0] or target_writer
+                    if cancelled_ok:
+                        if not self._closed and discard_ok_writer is not None:
+                            self._enqueue_wasapi_discard(my_gen, discard_ok_writer)
+                        assert cancel_token is not None
+                        cancel_token.checkpoint()
+                    if not self._closed and discard_ok_writer is not None:
                         self._write_shim_command(
                             {"cmd": "rec_stop", "rec_gen": my_gen, "discard": True},
-                            writer=target_writer,
+                            writer=discard_ok_writer,
                             timeout_sec=0.25,
                         )
                     self.last_audio_error = "mic_busy:wasapi_aborted"
@@ -800,6 +961,8 @@ class WslPlatform(JsonlShimMixin):
                     self._active_seq_id = None
                     self._pending_winmm_lost_reason = ""
                     self._pending_winmm_recovered_gaps.clear()
+            if cancel_token is not None and cancel_token.is_cancelled():
+                cancel_token.checkpoint()
             err = str(res.get("rec_error") or "winmm rec_start failed")
             self.last_audio_error = err
             # Never fall back to WSLg's dummy RDPSource (which streams silent zeros) when Windows
@@ -808,6 +971,8 @@ class WslPlatform(JsonlShimMixin):
         with self._winmm_state_lock:
             if self._closed:
                 raise RuntimeError(f"{type(self).__name__} is closed")
+            if cancel_token is not None:
+                cancel_token.checkpoint()
             self._winmm_gen += 1
             p_gen = self._winmm_gen
             self._active_seq_id = seq_id
@@ -815,34 +980,13 @@ class WslPlatform(JsonlShimMixin):
             if isinstance(self._ff_rec, FfmpegWavRecorder):
                 self._ff_rec.reset_abort()
         src = "RDPSink.monitor" if (eff_loopback and self.pulse_source == "RDPSource") else self.pulse_source
-        try:
-            self._ff_rec.start(
-                "pulse",
-                src,
-                runtime_dir,
-                self.env,
-                verify_startup=True,
-                on_unexpected_exit=lambda g=p_gen, s=seq_id: self._fire_pulse_lost(g, s),
-                on_level=self._on_recorder_level,
-            )
-        except Exception:
-            with self._winmm_state_lock:
-                if self._winmm_gen == p_gen:
-                    self._rec_mode = ""
-                    self._active_seq_id = None
-            self.last_audio_error = self._ff_rec.diagnostic_summary()
-            raise
-        stale_pulse = False
-        with self._winmm_state_lock:
-            if self._closed or self._winmm_gen != p_gen:
-                stale_pulse = True
-                if self._winmm_gen == p_gen:
-                    self._rec_mode = ""
-                    self._active_seq_id = None
-        if stale_pulse:
-            self._ff_rec.stop(drain_sec=0.0)
-            raise self._classify_wasapi_start_error("mic_busy:wasapi_aborted")
-        self._start_level_streamer(lambda: self._ff_rec.current_level)
+        self._start_pulse_recorder(
+            src,
+            p_gen,
+            runtime_dir,
+            seq_id=seq_id,
+            cancel_token=cancel_token,
+        )
 
     def _reap_unowned_writer(self, writer: Any) -> None:
         if writer is None:

@@ -328,7 +328,7 @@ class TestLinuxAudioCapture(unittest.TestCase):
                     mock.patch("agent_voice_input.platform_linux.subprocess.run", side_effect=fake_run_bt),
                 ):
                     plat.start_recording(Path(td), seq_id=7)
-                    self.assertEqual(rec.start_calls[0]["startup_timeout_sec"], 4.0)
+                    self.assertEqual(rec.start_calls[0]["startup_timeout_sec"], 8.0)
                     self.assertEqual(rec.start_calls[0]["stall_timeout_sec"], 1.8)
                     self.assertEqual(rec.start_calls[0]["device"], "bluez_input.AA_BB_CC_DD_EE_FF.0")
                     plat.stop_recording(drain=False)
@@ -342,7 +342,7 @@ class TestLinuxAudioCapture(unittest.TestCase):
             finally:
                 plat.close()
 
-        # Normal ALSA source uses 2.5s startup timeout (also tests list short sources fallback!).
+        # Normal ALSA source uses 6.0s startup timeout (also tests list short sources fallback!).
         def fake_run_alsa(cmd, **kwargs):
             if cmd[1:] == ["get-default-source"]:
                 return _cp("", stderr="unsupported", returncode=1)
@@ -365,7 +365,7 @@ class TestLinuxAudioCapture(unittest.TestCase):
                     mock.patch("agent_voice_input.platform_linux.subprocess.run", side_effect=fake_run_alsa),
                 ):
                     plat2.start_recording(Path(td), seq_id=1)
-                    self.assertEqual(rec2.start_calls[0]["startup_timeout_sec"], 2.5)
+                    self.assertEqual(rec2.start_calls[0]["startup_timeout_sec"], 6.0)
                     self.assertEqual(rec2.start_calls[0]["stall_timeout_sec"], 1.8)
                     plat2.stop_recording(drain=False)
             finally:

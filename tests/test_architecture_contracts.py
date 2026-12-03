@@ -1319,9 +1319,10 @@ class TestNestedTimeoutBudgetInvariants(unittest.TestCase):
         from agent_voice_input import daemon as daemon_mod
         from agent_voice_input import platform_common as pcommon_mod
         from agent_voice_input import platform_macos as mac_mod
+        from agent_voice_input import platform_wsl as wsl_mod
         from agent_voice_input import session_ctx as sctx_mod
 
-        # WASAPI startup chain: first-frame (2000ms) < C# init wait (3000ms) < Python rec_start RPC (4000ms)
+        # WASAPI startup chain: first-frame (6000ms) < C# init wait (7000ms) < Python rec_start RPC (8000ms)
         wasapi_src = (PKG_DIR / "win_shim" / "WasapiRecorder.cs").read_text(encoding="ascii")
         m_first = re.search(r"WasapiStartupFirstFrameTimeoutMs\s*=\s*(\d+)L", wasapi_src)
         m_init = re.search(r"ElapsedStopwatchMs\(waitStartTick,\s*Stopwatch\.GetTimestamp\(\)\)\s*>=\s*(\d+)L", wasapi_src)
@@ -1331,19 +1332,24 @@ class TestNestedTimeoutBudgetInvariants(unittest.TestCase):
         init_ms = int(m_init.group(1))  # type: ignore[union-attr]
 
         wsl_src = (PKG_DIR / "platform_wsl.py").read_text(encoding="utf-8")
-        m_rec_rpc = re.search(r'"cmd":\s*"rec_start".*?timeout_sec\s*=\s*([0-9]+(?:\.[0-9]+)?)', wsl_src, re.S)
-        self.assertIsNotNone(m_rec_rpc)
-        rec_rpc_ms = int(round(float(m_rec_rpc.group(1)) * 1000))  # type: ignore[union-attr]
-        self.assertEqual((first_ms, init_ms, rec_rpc_ms), (2000, 3000, 4000))
+        self.assertRegex(
+            wsl_src,
+            re.compile(r'"cmd":\s*"rec_start".*?timeout_sec\s*=\s*WSL_WASAPI_REC_START_TIMEOUT_SEC', re.S),
+        )
+        rec_rpc_ms = int(round(wsl_mod.WSL_WASAPI_REC_START_TIMEOUT_SEC * 1000))
+        self.assertEqual((first_ms, init_ms, rec_rpc_ms), (6000, 7000, 8000))
         self.assertLess(first_ms, init_ms)
         self.assertLess(init_ms, rec_rpc_ms)
+        self.assertEqual(wsl_mod.WSL_PULSE_FFMPEG_STARTUP_TIMEOUT_SEC, 6.0)
 
         # FFmpeg startup timeouts fit inside macOS busy-wait ceiling
         ff_start_default = float(
             inspect.signature(pcommon_mod.FfmpegWavRecorder.start).parameters["startup_timeout_sec"].default
         )
-        self.assertLess(ff_start_default, 4.0)
-        self.assertLess(mac_mod.MACOS_FFMPEG_STARTUP_TIMEOUT_SEC, 4.0)
+        self.assertEqual(ff_start_default, 6.0)
+        self.assertEqual(mac_mod.MACOS_FFMPEG_STARTUP_TIMEOUT_SEC, 6.0)
+        self.assertLess(ff_start_default, mac_mod.MACOS_REC_BUSY_WAIT_TIMEOUT_SEC)
+        self.assertLess(mac_mod.MACOS_FFMPEG_STARTUP_TIMEOUT_SEC, mac_mod.MACOS_REC_BUSY_WAIT_TIMEOUT_SEC)
 
         # Local origin_probe outer timeout > inner subprocess probes (lsof, shared multi-socket tmux, osascript)
         origin_outer = daemon_mod.VoiceInputDaemon._origin_resolve_timeout_sec

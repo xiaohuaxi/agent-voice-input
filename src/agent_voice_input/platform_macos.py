@@ -1,6 +1,7 @@
 """macOS native bridge: AVFoundation capture, Ghostty split-aware input, and mac_shim hotkey/HUD."""
 from __future__ import annotations
 
+import contextlib
 from dataclasses import dataclass, replace
 import hashlib, json, os, platform as py_platform, re, shutil, signal, stat, subprocess, sys, threading, time
 from pathlib import Path
@@ -18,7 +19,7 @@ from ._tmux import (
     probe_tmux_snapshot,
     resolve_tmux_bin,
 )
-from .cancel import deadline_after, sleep_cooperative, step_timeout
+from .cancel import CancelToken, OperationCancelled, deadline_after, sleep_cooperative, step_timeout
 from .app_scope import (
     APPLE_TERMINAL_BUNDLE_ID,
     GHOSTTY_BUNDLE_ID,
@@ -70,7 +71,8 @@ MAC_SHIM_DIR = Path(__file__).resolve().with_name("mac_shim")
 SHIM_SCHEMA_VERSION = 5
 MAC_SHIM_COMPILE_TIMEOUT_SEC: int = 180
 MAC_SHIM_SELF_CHECK_TIMEOUT_SEC: float = 15.0
-MACOS_FFMPEG_STARTUP_TIMEOUT_SEC: float = 2.0
+MACOS_FFMPEG_STARTUP_TIMEOUT_SEC: float = 6.0
+MACOS_REC_BUSY_WAIT_TIMEOUT_SEC: float = 7.0
 # Shared ceiling for one get_foreground_window() probe chain (strictly < 4.0s daemon origin timeout).
 MACOS_FG_PROBE_BUDGET_SEC: float = 3.7
 # Split Swift native paste validity (2.8s) from Python RPC confirmation window (5.0s).
@@ -1062,7 +1064,7 @@ class MacOSPlatform(JsonlShimMixin):
         self._stop_rec_seq: int = 0
         self._pending_stop_gen: int = 0
         self._rec_cleanup_threads: set[threading.Thread] = set()
-        self._busy_wait_timeout_sec: float = 4.0
+        self._busy_wait_timeout_sec: float = MACOS_REC_BUSY_WAIT_TIMEOUT_SEC
         self._paste_hold_timeout_sec: float | None = None
         self._iterm2_osa_retry_after: float = 0.0
         self.last_audio_error = ""
@@ -1234,17 +1236,42 @@ class MacOSPlatform(JsonlShimMixin):
             return None
         return self._normalize_and_cache_audio_status(raw_st, expected_event_ver=ver_before)
 
-    def _query_live_audio_status(self, timeout_sec: float = 0.8) -> dict[str, Any] | None:
+    def _query_live_audio_status(
+        self,
+        timeout_sec: float = 0.8,
+        *,
+        cancel_token: CancelToken | None = None,
+    ) -> dict[str, Any] | None:
+        if cancel_token is not None:
+            cancel_token.checkpoint()
         if not self._has_managed_shim():
-            return self._probe_unmanaged_audio_status(timeout_sec=timeout_sec)
+            res_unmanaged = self._probe_unmanaged_audio_status(timeout_sec=timeout_sec)
+            if cancel_token is not None:
+                cancel_token.checkpoint()
+            return res_unmanaged
         with self._audio_cache_lock:
             ver_before = self._audio_event_ver
         try:
-            res = self._shim_rpc({"cmd": "audio_status"}, timeout_sec=timeout_sec, allow_retry=False)
+            if (
+                cancel_token is not None
+                and getattr(self._shim_rpc, "__func__", None) is JsonlShimMixin._shim_rpc
+            ):
+                res = self._shim_rpc(
+                    {"cmd": "audio_status"},
+                    timeout_sec=timeout_sec,
+                    allow_retry=False,
+                    cancel_token=cancel_token,
+                )
+            else:
+                res = self._shim_rpc({"cmd": "audio_status"}, timeout_sec=timeout_sec, allow_retry=False)
         except TypeError:
             res = self._shim_rpc({"cmd": "audio_status"}, timeout_sec=timeout_sec)
         except Exception:
+            if cancel_token is not None:
+                cancel_token.checkpoint()
             return None
+        if cancel_token is not None:
+            cancel_token.checkpoint()
         if not isinstance(res, dict):
             return None
         st = (
@@ -1962,8 +1989,11 @@ class MacOSPlatform(JsonlShimMixin):
         *,
         loopback: bool = False,
         seq_id: int | None = None,
+        cancel_token: CancelToken | None = None,
     ) -> None:
         del loopback
+        if cancel_token is not None:
+            cancel_token.checkpoint()
         self._stop_level_streamer()
         old_session: _MacRecSession | None = None
         old_idle = True
@@ -1988,6 +2018,8 @@ class MacOSPlatform(JsonlShimMixin):
                 old_session.rec.stop(drain_sec=0.0)
             finally:
                 self._finish_stopping(old_stop_tok)
+        if cancel_token is not None:
+            cancel_token.checkpoint()
         if aborted_before_probe:
             return
 
@@ -2001,7 +2033,16 @@ class MacOSPlatform(JsonlShimMixin):
         initial_mic_auth = ""
         is_default_dev = self.audio_dev.lstrip(":").strip().lower() in ("", "default")
         if not self._shim_disabled and not self._closed:
-            live_st = self._query_live_audio_status(timeout_sec=0.8)
+            if (
+                cancel_token is not None
+                and getattr(self._query_live_audio_status, "__func__", None)
+                is MacOSPlatform._query_live_audio_status
+            ):
+                live_st = self._query_live_audio_status(timeout_sec=0.8, cancel_token=cancel_token)
+            else:
+                live_st = self._query_live_audio_status(timeout_sec=0.8)
+            if cancel_token is not None:
+                cancel_token.checkpoint()
             with self._rec_cond:
                 if self._closed or self._rec_gen != start_gen:
                     return
@@ -2053,6 +2094,8 @@ class MacOSPlatform(JsonlShimMixin):
                     had_locked_uid_in_alive = bool(locked_uid and locked_uid in init_alive)
 
         # Phase 1: check cached device state outside _rec_cond, then register in-flight spawn under _rec_cond.
+        if cancel_token is not None:
+            cancel_token.checkpoint()
         disc_pre, has_in_pre, _ = self._check_selected_input_disconnected(
             locked_uid=locked_uid,
             had_locked_uid_in_alive=had_locked_uid_in_alive,
@@ -2069,6 +2112,8 @@ class MacOSPlatform(JsonlShimMixin):
             )
 
         with self._rec_cond:
+            if cancel_token is not None and cancel_token.is_cancelled():
+                cancel_token.checkpoint()
             if self._closed or self._rec_gen != start_gen:
                 return
             rec_obj = self._new_recorder()
@@ -2084,45 +2129,87 @@ class MacOSPlatform(JsonlShimMixin):
             )
             self._spawning_recs[start_gen] = rec_obj
 
+        def _abort_on_cancel(
+            s: _MacRecSession = session,
+            r: Any = rec_obj,
+        ) -> None:
+            try:
+                self._abort_recorder(r)
+            except Exception:
+                pass
+            with self._rec_cond:
+                s.active = False
+                s.aborted = True
+                if self._cur_session is s:
+                    self._cur_session = None
+                self._rec_cond.notify_all()
+
         # Spawn and verify FFmpeg completely outside _rec_cond and _audio_cache_lock.
         startup_timeout = 15.0 if initial_mic_auth == "not_determined" else MACOS_FFMPEG_STARTUP_TIMEOUT_SEC
         start_exc: BaseException | None = None
+        cancel_ctx = (
+            cancel_token.on_cancel(_abort_on_cancel)
+            if cancel_token is not None
+            else contextlib.nullcontext()
+        )
         try:
-            session.rec.start(
-                "avfoundation",
-                f":{self.audio_dev}",
-                runtime_dir,
-                self.env,
-                verify_startup=True,
-                startup_timeout_sec=startup_timeout,
-                stall_timeout_sec=1.2,
-                has_known_input=has_known_input,
-                on_unexpected_exit=lambda s=session: self._on_ffmpeg_unexpected_exit(s),
-                on_level=self._on_recorder_level,
-            )
+            with cancel_ctx:
+                if cancel_token is not None:
+                    cancel_token.checkpoint()
+                session.rec.start(
+                    "avfoundation",
+                    f":{self.audio_dev}",
+                    runtime_dir,
+                    self.env,
+                    verify_startup=True,
+                    startup_timeout_sec=startup_timeout,
+                    stall_timeout_sec=1.2,
+                    has_known_input=has_known_input,
+                    on_unexpected_exit=lambda s=session: self._on_ffmpeg_unexpected_exit(s),
+                    on_level=self._on_recorder_level,
+                )
         except BaseException as exc:
             start_exc = exc
 
         if start_exc is not None:
+            is_token_cancel = (
+                isinstance(start_exc, OperationCancelled)
+                or (cancel_token is not None and cancel_token.is_cancelled())
+            )
             with self._rec_cond:
                 session.active = False
                 session.aborted = True
                 if self._cur_session is session:
                     self._cur_session = None
                 aborted_or_closed = self._closed or self._rec_gen != start_gen
-            if aborted_or_closed:
+            if is_token_cancel or aborted_or_closed:
                 try:
                     session.rec.stop(drain_sec=0.0)
                 finally:
                     with self._rec_cond:
                         self._spawning_recs.pop(start_gen, None)
                         self._rec_cond.notify_all()
+                if is_token_cancel:
+                    if isinstance(start_exc, OperationCancelled):
+                        raise start_exc
+                    assert cancel_token is not None
+                    cancel_token.checkpoint()
+                    raise OperationCancelled("cancelled")  # pragma: no cover - defensive
                 return
             with self._rec_cond:
                 self._spawning_recs.pop(start_gen, None)
                 self._rec_cond.notify_all()
             if session.initial_mic_auth == "not_determined":
-                post_st = self._query_live_audio_status(timeout_sec=0.6)
+                if (
+                    cancel_token is not None
+                    and getattr(self._query_live_audio_status, "__func__", None)
+                    is MacOSPlatform._query_live_audio_status
+                ):
+                    post_st = self._query_live_audio_status(timeout_sec=0.6, cancel_token=cancel_token)
+                else:
+                    post_st = self._query_live_audio_status(timeout_sec=0.6)
+                if cancel_token is not None:
+                    cancel_token.checkpoint()
                 if (perm_err := classify_macos_mic_permission(post_st, self.env)) is not None:
                     self.last_audio_error = "macos_mic_permission"
                     raise perm_err from None
@@ -2135,6 +2222,7 @@ class MacOSPlatform(JsonlShimMixin):
         committed = False
         pending_stop = False
         stale_or_closed = False
+        cancelled_post = False
         disc_post = False
         has_in_post = True
         while True:
@@ -2144,8 +2232,9 @@ class MacOSPlatform(JsonlShimMixin):
                 has_known_input=has_known_input,
             )
             with self._rec_cond:
+                cancelled_post = cancel_token is not None and cancel_token.is_cancelled()
                 stale_or_closed = self._closed or self._rec_gen != start_gen
-                if stale_or_closed or disc_post:
+                if cancelled_post or stale_or_closed or disc_post:
                     session.active = False
                     session.aborted = True
                     break
@@ -2167,6 +2256,8 @@ class MacOSPlatform(JsonlShimMixin):
                 with self._rec_cond:
                     self._spawning_recs.pop(start_gen, None)
                     self._rec_cond.notify_all()
+            if cancelled_post and cancel_token is not None:
+                cancel_token.checkpoint()
             if disc_post and not stale_or_closed:
                 self.last_audio_error = "coreaudio_device_disconnected"
                 if not has_in_post:
