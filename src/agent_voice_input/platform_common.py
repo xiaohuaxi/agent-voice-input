@@ -171,6 +171,10 @@ class RecorderRecoveredCallback(Protocol):
     def __call__(self, gap_ms: int, *, seq_id: int | None = None) -> Any: ...
 
 
+class SilenceAlertCallback(Protocol):
+    def __call__(self, seq_id: int | None, state: str) -> Any: ...
+
+
 def invoke_recorder_lost_callback(
     cb: RecorderLostCallback | Callable[..., Any] | None, seq_id: int | None = None
 ) -> None:
@@ -193,6 +197,19 @@ def invoke_recorder_recovered_callback(
         cb(gap_ms, seq_id=seq_id)
         return
     cb(gap_ms)
+
+
+def invoke_silence_alert_callback(
+    cb: SilenceAlertCallback | Callable[..., Any] | None,
+    seq_id: int | None,
+    state: str,
+) -> None:
+    if cb is None:
+        return
+    try:
+        cb(seq_id, state)
+    except Exception:
+        pass
 
 
 def invoke_same_window_verifier(
@@ -793,7 +810,7 @@ class JsonlShimMixin:
                 )
 
     _INTERNAL_SHIM_EVENTS: frozenset[str] = frozenset(
-        {"rec_lost", "rec_recovered", "audio_devices_changed"}
+        {"rec_lost", "rec_recovered", "rec_silent", "rec_audio_active", "audio_devices_changed"}
     )
 
     def _has_managed_shim(self) -> bool:

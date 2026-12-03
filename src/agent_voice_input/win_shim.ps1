@@ -372,6 +372,10 @@ try {
                     Write-JsonLine @{ event = "rec_lost"; reason = [string]$ev.Reason; rec_gen = [long]$ev.RecGen }
                 } elseif ($ev.Kind -eq "rec_recovered") {
                     Write-JsonLine @{ event = "rec_recovered"; gap_ms = [int]$ev.GapMs; rec_gen = [long]$ev.RecGen }
+                } elseif ($ev.Kind -eq "rec_silent") {
+                    Write-JsonLine @{ event = "rec_silent"; reason = [string]$ev.Reason; rec_gen = [long]$ev.RecGen }
+                } elseif ($ev.Kind -eq "rec_audio_active") {
+                    Write-JsonLine @{ event = "rec_audio_active"; rec_gen = [long]$ev.RecGen }
                 } elseif ($ev.Kind -eq "hold_cancel") {
                     Write-JsonLine @{ event = "hold_cancel"; hold_ms = [int]$ev.HoldMs; hwnd = $ev.Hwnd; process = $ev.Process; title = $ev.Title; ts_ms = $ev.TsMs }
                 } elseif ($ev.Kind -eq "power_resume") {
@@ -478,8 +482,9 @@ try {
                 } elseif ($op -eq "rec_start") {
                     $loopback = if ($null -ne $cmdObj.loopback) { [bool]$cmdObj.loopback } else { $false }
                     $recGen = if ($null -ne $cmdObj.rec_gen) { [long]$cmdObj.rec_gen } else { 0L }
+                    $silPeak = if ($null -ne $cmdObj.silence_peak_threshold) { [int]$cmdObj.silence_peak_threshold } elseif ($null -ne $cmdObj.floor_dbfs) { [VoiceWinShim]::ComputeSilencePeakThreshold([double]$cmdObj.floor_dbfs) } else { 104 }
                     $abortedPrev = $false; $abortedSeq = 0; $abortedErr = ""
-                    [VoiceWinShim]::BeginStartRecording($loopback, $recGen, $seq, [ref]$abortedPrev, [ref]$abortedSeq, [ref]$abortedErr)
+                    [VoiceWinShim]::BeginStartRecording($loopback, $recGen, $seq, $silPeak, [ref]$abortedPrev, [ref]$abortedSeq, [ref]$abortedErr)
                     if ($abortedPrev) {
                         Write-JsonLine @{ type = "reply"; reply = "rec_start"; seq_id = $abortedSeq; ok = $false; rec_error = [string]$abortedErr }
                     }

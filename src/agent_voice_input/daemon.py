@@ -130,11 +130,13 @@ from .hud import (
     format_asr_error_hud_text,
     format_config_drift_hud_text,
     format_copied_hud_text,
+    format_initial_silence_hud_text,
     format_missing_asr_key_hud_text,
     format_refiner_fallback_hud_text,
     format_starting_mic_hud_text,
     format_tap_mode_hint_hud_text,
     format_too_short_hud_text,
+    is_toast_hud_state,
     plan_main_hud_transition,
 )
 from .platform_common import (
@@ -416,12 +418,15 @@ class VoiceInputDaemon:
         self._batch_unpasted_clips: list[str] = []
         self._clipboard_busy_until: float = -1e9
         self._last_main_hud: MainHudState = MainHudState()
+        self._initial_silence_toast_seq: int | None = None
         self._origin_win, self.last_result, self._srv_sock = ForegroundWindow(), {}, None
         self._last_visible_result_seq: int = 0
         self.recent_results: deque[dict[str, Any]] = deque(maxlen=RECENT_RESULTS_MAXLEN)
-        self._cur_no_paste, self._cur_silent_hud = False, False
+        self._cur_no_paste, self._cur_silent_hud, self._cur_loopback = False, False, False
         self._rec_recovery_count, self._rec_recovery_gap_ms = 0, 0
         self._pending_recovery_toast_seq: int = -1
+        self._pending_initial_silence_seq: int = -1
+        self._pending_initial_silence_state: str = ""
         self._recorder_lost_seq, self._recorder_lost_ts, self._recorder_lost_stop_absorbed = -1, -1e9, False
         self._recorder_lost_start_ts: float = -1e9
         self._auto_stop_seq, self._auto_stop_ts, self._auto_stop_absorbed = -1, -1e9, False
@@ -450,6 +455,8 @@ class VoiceInputDaemon:
             setter(self._on_recorder_lost_async)
         if (rec_setter := getattr(self.platform, "set_recorder_recovered_callback", None)) is not None:
             rec_setter(self._on_recorder_recovered)
+        if (sil_setter := getattr(self.platform, "set_silence_alert_callback", None)) is not None:
+            sil_setter(self._on_initial_silence_state)
         try:
             prune_stale_session_registry(self.runtime_dir, proc_root=self.tracker.proc_root)
         except Exception:
@@ -593,9 +600,11 @@ class VoiceInputDaemon:
         self._recording_seq_id = -1
         self._recording_trigger_action = ""
         self._recording_shim_id = 0
-        self._cur_no_paste, self._cur_silent_hud = False, False
+        self._cur_no_paste, self._cur_silent_hud, self._cur_loopback = False, False, False
         self._rec_recovery_count, self._rec_recovery_gap_ms = 0, 0
         self._pending_recovery_toast_seq = -1
+        self._pending_initial_silence_seq = -1
+        self._pending_initial_silence_state = ""
         self._origin_probe = None
         self._origin_cancel_token = None
 
@@ -880,6 +889,15 @@ class VoiceInputDaemon:
         for st_n, txt_n, dur_n, lyr_n, clr_m_n, clr_t_n, bg_n in calls:
             if self._stop_evt.is_set():
                 break
+            st_low = (st_n or "").strip().lower()
+            lyr_low = (lyr_n or "").strip().lower()
+            if (
+                lyr_low == "toast"
+                or (not lyr_low and is_toast_hud_state(st_low))
+                or st_low in ("hide_toast", "hide_all", "idle")
+                or clr_t_n is True
+            ):
+                self._initial_silence_toast_seq = None
             self._invoke_platform_hud_unlocked(
                 st_n,
                 text=txt_n,
@@ -967,6 +985,7 @@ class VoiceInputDaemon:
     def _on_recorder_recovered(self, gap_ms: int = 0, *, seq_id: int | None = None) -> None:
         norm_gap = max(0, int(gap_ms or 0))
         emit_toast = False
+        dismiss_silence_seq: int | None = None
         with self._lock:
             if self._stop_evt.is_set() or not self._recording_active:
                 return
@@ -975,13 +994,79 @@ class VoiceInputDaemon:
             rec_seq = self._recording_seq_id
             self._rec_recovery_count += 1
             self._rec_recovery_gap_ms += norm_gap
+            if self._pending_initial_silence_seq == rec_seq:
+                self._pending_initial_silence_seq = -1
+                self._pending_initial_silence_state = ""
             if not self._cur_silent_hud and norm_gap >= 250:
                 if self._capture_phase == "live" and self._last_main_hud.state == "recording":
                     emit_toast = True
                 else:
                     self._pending_recovery_toast_seq = rec_seq
+            else:
+                dismiss_silence_seq = rec_seq
         if emit_toast:
             self._hud("audio_recovered", clear_main=False)
+        elif dismiss_silence_seq is not None:
+            self._dismiss_initial_silence_toast(dismiss_silence_seq)
+
+    def _dismiss_initial_silence_toast(
+        self,
+        seq_id: int | None,
+        *,
+        allow_during_shutdown: bool = False,
+    ) -> None:
+        with self._hud_lock:
+            if self._initial_silence_toast_seq is None:
+                return
+            if seq_id is not None and self._initial_silence_toast_seq != seq_id:
+                return
+            self._initial_silence_toast_seq = None
+            if allow_during_shutdown:
+                self._invoke_platform_hud_unlocked("hide_toast")
+            else:
+                self._emit_hud_calls_unlocked([("hide_toast", "", 0, None, None, None, 0)])
+
+    def _emit_initial_silence_toast_unlocked(self, seq_id: int, state: str) -> None:
+        lang = _resolve_effective_ui_language(
+            self.cfg, env=self.env, platform=self.platform
+        )
+        msg = format_initial_silence_hud_text(state, lang=lang)
+        self._emit_hud_calls_unlocked(
+            [("mic_no_stream", msg, 6000, "toast", False, None, 0)]
+        )
+        if not self._stop_evt.is_set() and getattr(self.platform, "hud", None) is not None:
+            self._initial_silence_toast_seq = seq_id
+
+    def _on_initial_silence_state(self, seq_id: int | None, state: str) -> None:
+        st = (state or "").strip().lower()
+        if seq_id is None or st not in ("all_zero", "low_level", "active"):
+            return
+        with self._hud_lock:
+            with self._lock:
+                if (
+                    self._stop_evt.is_set()
+                    or not self._recording_active
+                    or self._recording_seq_id != seq_id
+                    or self._cur_loopback
+                    or self._cur_silent_hud
+                ):
+                    return
+                if st == "active":
+                    if self._pending_initial_silence_seq == seq_id:
+                        self._pending_initial_silence_seq = -1
+                        self._pending_initial_silence_state = ""
+                elif self._capture_phase != "live" or self._last_main_hud.state != "recording":
+                    self._pending_initial_silence_seq = seq_id
+                    self._pending_initial_silence_state = st
+                    return
+            if st == "active":
+                if self._initial_silence_toast_seq == seq_id:
+                    self._initial_silence_toast_seq = None
+                    self._emit_hud_calls_unlocked(
+                        [("hide_toast", "", 0, None, None, None, 0)]
+                    )
+                return
+            self._emit_initial_silence_toast_unlocked(seq_id, st)
 
     def _on_recorder_lost_async(self, *, seq_id: int | None = None) -> None:
         self._enqueue_capture_cmd(
@@ -1022,6 +1107,7 @@ class VoiceInputDaemon:
             self._recompute_state_locked()
         self._cancel_max_duration_timer()
         self._cancel_startup_hud_timer()
+        self._dismiss_initial_silence_toast(cur_seq)
         stop_perm_exc: MicrophoneUnavailableError | None = None
         try:
             try:
@@ -1212,6 +1298,8 @@ class VoiceInputDaemon:
                 lr["skipped_reason"] = err_reason
             lr_snap = self._record_result_locked(lr)
         self._append_diag(lr_snap)
+        if still_cur:
+            self._dismiss_initial_silence_toast(cur_seq)
         if still_cur and not eff_silent:
             self._sync_hud(
                 event_state=err_hud_state,
@@ -1675,6 +1763,7 @@ class VoiceInputDaemon:
     ) -> dict[str, Any]:
         self._cancel_startup_hud_timer()
         self._cancel_max_duration_timer()
+        self._dismiss_initial_silence_toast(cur_seq)
         if origin_tok is not None:
             origin_tok.cancel("shutdown" if self._stop_evt.is_set() else "cancelled")
         self._cancel_remote_prefetch(seq_id=cur_seq)
@@ -1928,8 +2017,14 @@ class VoiceInputDaemon:
                     mode = "queue_full"
                 else:
                     self._cur_no_paste, self._cur_silent_hud = bool(no_paste), bool(silent_hud)
+                    self._cur_loopback = bool(
+                        loopback
+                        or self.env.get("AGENT_VOICE_INPUT_WASAPI_LOOPBACK") == "1"
+                    )
                     self._rec_recovery_count, self._rec_recovery_gap_ms = 0, 0
                     self._pending_recovery_toast_seq = -1
+                    self._pending_initial_silence_seq = -1
+                    self._pending_initial_silence_state = ""
                     self._recorder_lost_seq, self._recorder_lost_ts, self._recorder_lost_stop_absorbed = -1, -1e9, False
                     self._recorder_lost_start_ts = -1e9
                     self._auto_stop_seq, self._auto_stop_ts, self._auto_stop_absorbed = -1, -1e9, False
@@ -2078,6 +2173,7 @@ class VoiceInputDaemon:
         if mode == "cancel":
             self._cancel_max_duration_timer()
             self._cancel_startup_hud_timer()
+            self._dismiss_initial_silence_toast(cancelled_rec_seq if cancelled_rec_seq > 0 else None)
             if origin_tok_snap is not None:
                 origin_tok_snap.cancel("cancelled")
             self._cancel_remote_prefetch(seq_id=cancelled_rec_seq if cancelled_rec_seq > 0 else None)
@@ -2227,12 +2323,25 @@ class VoiceInputDaemon:
                 if not eff_silent:
                     self._sync_hud(clear_toast_on_main_enter=True)
                 flush_rec_toast = False
-                with self._lock:
-                    if self._recording_active and self._recording_seq_id == cur_seq:
-                        flush_rec_toast = (
-                            self._pending_recovery_toast_seq == cur_seq and not eff_silent
-                        )
-                        self._pending_recovery_toast_seq = -1
+                with self._hud_lock:
+                    flush_sil_state = ""
+                    with self._lock:
+                        if self._recording_active and self._recording_seq_id == cur_seq:
+                            flush_rec_toast = (
+                                self._pending_recovery_toast_seq == cur_seq and not eff_silent
+                            )
+                            self._pending_recovery_toast_seq = -1
+                            if (
+                                self._pending_initial_silence_seq == cur_seq
+                                and not eff_silent
+                                and not eff_loopback
+                                and not flush_rec_toast
+                            ):
+                                flush_sil_state = self._pending_initial_silence_state
+                            self._pending_initial_silence_seq = -1
+                            self._pending_initial_silence_state = ""
+                    if flush_sil_state:
+                        self._emit_initial_silence_toast_unlocked(cur_seq, flush_sil_state)
                 if flush_rec_toast:
                     self._hud("audio_recovered", clear_main=False)
                 if not eff_silent and not eff_loopback:
@@ -2306,6 +2415,7 @@ class VoiceInputDaemon:
 
         self._cancel_max_duration_timer()
         self._cancel_startup_hud_timer()
+        self._dismiss_initial_silence_toast(cur_seq)
         stop_rec_lost = False
         if not self._stop_evt.is_set() and (not eff_silent or not started_silent):
             self._sync_hud()
@@ -2581,6 +2691,7 @@ class VoiceInputDaemon:
         if cancel_rec_mode:
             self._cancel_max_duration_timer()
             self._cancel_startup_hud_timer()
+            self._dismiss_initial_silence_toast(cancelled_rec_seq)
             if origin_tok_snap is not None:
                 origin_tok_snap.cancel("cancelled")
             self._cancel_remote_prefetch(seq_id=cancelled_rec_seq)
@@ -3341,6 +3452,8 @@ class VoiceInputDaemon:
             if self._close_deadline is None:
                 self._close_deadline = deadline_after(DAEMON_CLOSE_BUDGET_SEC)
             self._stop_evt.set()
+            self._pending_initial_silence_seq = -1
+            self._pending_initial_silence_state = ""
             tokens_to_abort.append(self._root_cancel_token)
             if self._startup_session is not None:
                 tokens_to_abort.append(self._startup_session.startup_tok)
@@ -3362,6 +3475,7 @@ class VoiceInputDaemon:
             self._commit_cv.notify_all()
             self._capture_cv.notify_all()
 
+        self._dismiss_initial_silence_toast(None, allow_during_shutdown=True)
         for pcmd in drained_capture_cmds:
             self._finish_capture_cmd(pcmd, {"ok": False, "error": "daemon stopping"})
 

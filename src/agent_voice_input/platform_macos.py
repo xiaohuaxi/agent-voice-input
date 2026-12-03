@@ -55,6 +55,7 @@ from .platform_common import (
     invoke_recorder_lost_callback,
     invoke_recorder_recovered_callback,
     invoke_same_window_verifier,
+    invoke_silence_alert_callback,
     make_once_commit_guard,
 )
 from .session_ctx import SessionTracker
@@ -1028,6 +1029,7 @@ class MacOSPlatform(JsonlShimMixin):
         self._ff_rec = FfmpegWavRecorder()
         self._recorder_lost_cb: Callable[..., Any] | None = None
         self._recorder_recovered_cb: Callable[..., Any] | None = None
+        self._silence_alert_cb: Callable[..., Any] | None = None
         self._audio_cache_lock = threading.Lock()
         self._audio_event_ver: int = 0
         self._audio_status_known: bool = False
@@ -1122,6 +1124,21 @@ class MacOSPlatform(JsonlShimMixin):
 
     def set_recorder_recovered_callback(self, cb: Callable[..., Any] | None) -> None:
         self._recorder_recovered_cb = cb
+
+    def set_silence_alert_callback(self, cb: Callable[..., Any] | None) -> None:
+        self._silence_alert_cb = cb
+
+    def _on_recorder_silence_state(self, session: _MacRecSession, state: str) -> None:
+        with self._rec_cond:
+            if (
+                self._closed
+                or self._rec_gen != session.gen
+                or not session.active
+                or session.aborted
+            ):
+                return
+            seq_id = session.daemon_seq_id
+        invoke_silence_alert_callback(self._silence_alert_cb, seq_id, state)
 
     def _update_audio_status_cache(
         self,
@@ -1958,7 +1975,7 @@ class MacOSPlatform(JsonlShimMixin):
         seq_id: int | None = None,
         cancel_token: CancelToken | None = None,
     ) -> None:
-        del loopback
+        is_loopback = bool(loopback)
         if cancel_token is not None:
             cancel_token.checkpoint()
         self._stop_level_streamer()
@@ -2123,17 +2140,25 @@ class MacOSPlatform(JsonlShimMixin):
             with cancel_ctx:
                 if cancel_token is not None:
                     cancel_token.checkpoint()
+                start_kw: dict[str, Any] = {
+                    "verify_startup": True,
+                    "startup_timeout_sec": startup_timeout,
+                    "stall_timeout_sec": 1.2,
+                    "has_known_input": has_known_input,
+                    "on_unexpected_exit": lambda s=session: self._on_ffmpeg_unexpected_exit(s),
+                    "on_level": self._on_recorder_level,
+                }
+                if isinstance(session.rec, FfmpegWavRecorder) and not is_loopback:
+                    start_kw["on_silence_state"] = (
+                        lambda st, s=session: self._on_recorder_silence_state(s, st)
+                    )
+                    start_kw["silence_floor_dbfs"] = float(self.cfg.audio.floor_dbfs)
                 session.rec.start(
                     "avfoundation",
                     f":{self.audio_dev}",
                     runtime_dir,
                     self.env,
-                    verify_startup=True,
-                    startup_timeout_sec=startup_timeout,
-                    stall_timeout_sec=1.2,
-                    has_known_input=has_known_input,
-                    on_unexpected_exit=lambda s=session: self._on_ffmpeg_unexpected_exit(s),
-                    on_level=self._on_recorder_level,
+                    **start_kw,
                 )
         except BaseException as exc:
             start_exc = exc

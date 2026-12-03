@@ -23,7 +23,7 @@ from .app_scope import (
 from .audio_proc import pack_pcm16_mono_wav, resolve_ffmpeg_bin
 from .cancel import CancelToken, OperationCancelled, deadline_after, sleep_cooperative, step_timeout
 from .config import Config, ConfigError, redact_secrets, validate_hotkey_for_platform
-from .ffmpeg_recorder import FfmpegWavRecorder, stream_key_test_proc
+from .ffmpeg_recorder import FfmpegWavRecorder, silence_peak_threshold, stream_key_test_proc
 from .hud import resolve_ui_language
 from .platform_common import (
     ForegroundWindow,
@@ -39,6 +39,7 @@ from .platform_common import (
     invoke_recorder_lost_callback,
     invoke_recorder_recovered_callback,
     invoke_same_window_verifier,
+    invoke_silence_alert_callback,
     make_once_commit_guard,
 )
 from .session_model import parse_window_title_hint
@@ -380,8 +381,10 @@ class WslPlatform(JsonlShimMixin):
         self._rec_writer: Any = None
         self._pending_winmm_lost_reason = ""
         self._pending_winmm_recovered_gaps: list[int] = []
+        self._pending_winmm_silence_state = ""
         self._recorder_lost_cb: Callable[..., Any] | None = None
         self._recorder_recovered_cb: Callable[..., Any] | None = None
+        self._silence_alert_cb: Callable[..., Any] | None = None
         self._paste_hold_timeout_sec: float | None = None
         self._rec_stop_timeout_sec: float = 15.0
         self._init_shim_bridge()
@@ -396,6 +399,15 @@ class WslPlatform(JsonlShimMixin):
 
     def set_recorder_recovered_callback(self, cb: Callable[..., Any] | None) -> None:
         self._recorder_recovered_cb = cb
+
+    def set_silence_alert_callback(self, cb: Callable[..., Any] | None) -> None:
+        self._silence_alert_cb = cb
+
+    def _fire_pulse_silence_state(self, gen: int, seq_id: int | None, state: str) -> None:
+        with self._winmm_state_lock:
+            if self._closed or self._winmm_gen != gen or self._rec_mode != "pulse":
+                return
+        invoke_silence_alert_callback(self._silence_alert_cb, seq_id, state)
 
     @staticmethod
     def _parse_event_rec_gen(msg: Mapping[str, Any]) -> int:
@@ -448,6 +460,41 @@ class WslPlatform(JsonlShimMixin):
                     self._pending_winmm_recovered_gaps.append(gap_ms)
             if should_fire_rec:
                 invoke_recorder_recovered_callback(self._recorder_recovered_cb, gap_ms, rec_seq)
+        elif ev == "rec_silent":
+            ev_gen = self._parse_event_rec_gen(msg)
+            if ev_gen <= 0:
+                return
+            reason = str(msg.get("reason") or "").strip().lower()
+            if reason not in ("all_zero", "low_level"):
+                return
+            should_fire_sil = False
+            sil_seq: int | None = None
+            with self._winmm_state_lock:
+                if ev_gen != self._winmm_gen:
+                    return
+                if self._rec_mode == "winmm":
+                    should_fire_sil = True
+                    sil_seq = self._active_seq_id
+                elif self._winmm_starting:
+                    self._pending_winmm_silence_state = reason
+            if should_fire_sil:
+                invoke_silence_alert_callback(self._silence_alert_cb, sil_seq, reason)
+        elif ev == "rec_audio_active":
+            ev_gen = self._parse_event_rec_gen(msg)
+            if ev_gen <= 0:
+                return
+            should_fire_act = False
+            act_seq: int | None = None
+            with self._winmm_state_lock:
+                if ev_gen != self._winmm_gen:
+                    return
+                if self._rec_mode == "winmm":
+                    should_fire_act = True
+                    act_seq = self._active_seq_id
+                elif self._winmm_starting:
+                    self._pending_winmm_silence_state = ""
+            if should_fire_act:
+                invoke_silence_alert_callback(self._silence_alert_cb, act_seq, "active")
 
     def _build_shim_cmd(self) -> list[str]:
         if self._shim_cmd_factory is not None:
@@ -662,6 +709,7 @@ class WslPlatform(JsonlShimMixin):
         seq_id: int | None = None,
         cancel_token: CancelToken | None = None,
         fallback_error: str = "",
+        loopback: bool = False,
     ) -> None:
         def _abort_ff() -> None:
             abort_fn = getattr(self._ff_rec, "abort", None)
@@ -680,15 +728,24 @@ class WslPlatform(JsonlShimMixin):
             with cancel_ctx:
                 if cancel_token is not None:
                     cancel_token.checkpoint()
+                start_kw: dict[str, Any] = {
+                    "verify_startup": True,
+                    "startup_timeout_sec": WSL_PULSE_FFMPEG_STARTUP_TIMEOUT_SEC,
+                    "on_unexpected_exit": lambda g=p_gen, s=seq_id: self._fire_pulse_lost(g, s),
+                    "on_level": self._on_recorder_level,
+                }
+                is_monitor_src = (src or "").strip().lower().endswith(".monitor")
+                if isinstance(self._ff_rec, FfmpegWavRecorder) and not loopback and not is_monitor_src:
+                    start_kw["on_silence_state"] = (
+                        lambda st, g=p_gen, s=seq_id: self._fire_pulse_silence_state(g, s, st)
+                    )
+                    start_kw["silence_floor_dbfs"] = float(self.cfg.audio.floor_dbfs)
                 self._ff_rec.start(
                     "pulse",
                     src,
                     runtime_dir,
                     self.env,
-                    verify_startup=True,
-                    startup_timeout_sec=WSL_PULSE_FFMPEG_STARTUP_TIMEOUT_SEC,
-                    on_unexpected_exit=lambda g=p_gen, s=seq_id: self._fire_pulse_lost(g, s),
-                    on_level=self._on_recorder_level,
+                    **start_kw,
                 )
         except OperationCancelled:
             with self._winmm_state_lock:
@@ -753,7 +810,14 @@ class WslPlatform(JsonlShimMixin):
                 self._rec_writer = None
                 self._pending_winmm_lost_reason = ""
                 self._pending_winmm_recovered_gaps.clear()
-            req: dict[str, Any] = {"cmd": "rec_start", "rec_gen": my_gen}
+                self._pending_winmm_silence_state = ""
+            floor_db = float(self.cfg.audio.floor_dbfs)
+            req: dict[str, Any] = {
+                "cmd": "rec_start",
+                "rec_gen": my_gen,
+                "floor_dbfs": floor_db,
+                "silence_peak_threshold": silence_peak_threshold(floor_db),
+            }
             if eff_loopback:
                 req["loopback"] = True
 
@@ -843,6 +907,7 @@ class WslPlatform(JsonlShimMixin):
                         self._active_seq_id = None
                         self._pending_winmm_lost_reason = ""
                         self._pending_winmm_recovered_gaps.clear()
+                        self._pending_winmm_silence_state = ""
                 if should_discard_cancel and discard_writer is not None:
                     self._enqueue_wasapi_discard(my_gen, discard_writer)
                 raise
@@ -869,6 +934,7 @@ class WslPlatform(JsonlShimMixin):
                         self._active_seq_id = None
                         self._pending_winmm_lost_reason = ""
                         self._pending_winmm_recovered_gaps.clear()
+                        self._pending_winmm_silence_state = ""
                         if (
                             not cancelled_err
                             and not self._closed
@@ -901,6 +967,7 @@ class WslPlatform(JsonlShimMixin):
             if res.get("ok"):
                 early_lost = ""
                 early_gaps: list[int] = []
+                early_silence = ""
                 stale_ok = False
                 cancelled_ok = False
                 with self._winmm_state_lock:
@@ -914,6 +981,7 @@ class WslPlatform(JsonlShimMixin):
                             self._active_seq_id = None
                             self._pending_winmm_lost_reason = ""
                             self._pending_winmm_recovered_gaps.clear()
+                            self._pending_winmm_silence_state = ""
                     else:
                         self._winmm_starting = False
                         self._winmm_rpc_dispatched = False
@@ -922,6 +990,8 @@ class WslPlatform(JsonlShimMixin):
                         self._pending_winmm_lost_reason = ""
                         early_gaps = list(self._pending_winmm_recovered_gaps)
                         self._pending_winmm_recovered_gaps.clear()
+                        early_silence = self._pending_winmm_silence_state
+                        self._pending_winmm_silence_state = ""
                 if stale_ok:
                     discard_ok_writer = sent_writer_ref[0] or target_writer
                     if not self._closed and discard_ok_writer is not None:
@@ -934,6 +1004,8 @@ class WslPlatform(JsonlShimMixin):
                 if early_gaps:
                     for g in early_gaps:
                         invoke_recorder_recovered_callback(self._recorder_recovered_cb, g, seq_id)
+                elif early_silence and not early_lost:
+                    invoke_silence_alert_callback(self._silence_alert_cb, seq_id, early_silence)
                 if early_lost:
                     self.last_audio_error = early_lost
                     if self._recorder_lost_cb is not None:
@@ -950,6 +1022,7 @@ class WslPlatform(JsonlShimMixin):
                     self._active_seq_id = None
                     self._pending_winmm_lost_reason = ""
                     self._pending_winmm_recovered_gaps.clear()
+                    self._pending_winmm_silence_state = ""
             if cancel_token is not None and cancel_token.is_cancelled():
                 cancel_token.checkpoint()
             err = str(res.get("rec_error") or "winmm rec_start failed")
@@ -975,6 +1048,7 @@ class WslPlatform(JsonlShimMixin):
             runtime_dir,
             seq_id=seq_id,
             cancel_token=cancel_token,
+            loopback=eff_loopback,
         )
 
     def _reap_unowned_writer(self, writer: Any) -> None:
@@ -1007,6 +1081,7 @@ class WslPlatform(JsonlShimMixin):
             self._winmm_rpc_dispatched = False
             self._pending_winmm_lost_reason = ""
             self._pending_winmm_recovered_gaps.clear()
+            self._pending_winmm_silence_state = ""
             mode, self._rec_mode = self._rec_mode, ""
         self._stop_level_streamer()
         drain_sec = self.cfg.audio.effective_tail_drain_sec(macos=False) if (drain and mode) else 0.0
@@ -1101,6 +1176,7 @@ class WslPlatform(JsonlShimMixin):
                     self._winmm_rpc_dispatched = False
                     self._pending_winmm_lost_reason = ""
                     self._pending_winmm_recovered_gaps.clear()
+                    self._pending_winmm_silence_state = ""
                     self._rec_mode = ""
                 elif orig_writer is not None and self._rec_writer is not orig_writer:
                     reap_writer = orig_writer

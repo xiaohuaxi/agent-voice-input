@@ -87,6 +87,7 @@ from .platform_common import (
     PasteOutcome,
     invoke_recorder_lost_callback,
     invoke_same_window_verifier,
+    invoke_silence_alert_callback,
     make_once_commit_guard,
 )
 
@@ -857,6 +858,7 @@ class LinuxPlatform:
         self._on_event: Callable[[dict[str, Any]], None] | None = None
         self._recorder_lost_cb: Callable[..., Any] | None = None
         self._recorder_recovered_cb: Callable[..., Any] | None = None
+        self._silence_alert_cb: Callable[..., Any] | None = None
         self.last_shim_error: str = ""
         self.last_audio_error: str = ""
         self._last_stop_recorder_lost: bool = False
@@ -956,6 +958,19 @@ class LinuxPlatform:
 
     def set_recorder_recovered_callback(self, cb: Callable[..., Any] | None) -> None:
         self._recorder_recovered_cb = cb
+
+    def set_silence_alert_callback(self, cb: Callable[..., Any] | None) -> None:
+        self._silence_alert_cb = cb
+
+    def _on_recorder_silence_state(self, gen: int, seq_id: int | None, state: str) -> None:
+        with self._rec_state_lock:
+            if (
+                self._closed
+                or self._rec_gen != gen
+                or (not self._is_recording and self._spawning_rec is None)
+            ):
+                return
+        invoke_silence_alert_callback(self._silence_alert_cb, seq_id, state)
 
     @property
     def is_recording(self) -> bool:
@@ -1390,18 +1405,27 @@ class LinuxPlatform:
                 with cancel_ctx:
                     if cancel_token is not None:
                         cancel_token.checkpoint()
+                    start_kw: dict[str, Any] = {
+                        "verify_startup": True,
+                        "startup_timeout_sec": startup_to,
+                        "stall_timeout_sec": LINUX_FFMPEG_STALL_TIMEOUT_SEC,
+                        "has_known_input": has_known_input,
+                        "on_unexpected_exit": lambda g=my_gen, s=seq_id: self._on_recorder_unexpected_exit(
+                            g, s
+                        ),
+                    }
+                    is_monitor_src = (source_name or "").strip().lower().endswith(".monitor")
+                    if isinstance(rec, FfmpegWavRecorder) and not loopback and not is_monitor_src:
+                        start_kw["on_silence_state"] = (
+                            lambda st, g=my_gen, s=seq_id: self._on_recorder_silence_state(g, s, st)
+                        )
+                        start_kw["silence_floor_dbfs"] = float(self.cfg.audio.floor_dbfs)
                     rec.start(
                         "pulse",
                         source_name,
                         runtime_dir,
                         pulse_env,
-                        verify_startup=True,
-                        startup_timeout_sec=startup_to,
-                        stall_timeout_sec=LINUX_FFMPEG_STALL_TIMEOUT_SEC,
-                        has_known_input=has_known_input,
-                        on_unexpected_exit=lambda g=my_gen, s=seq_id: self._on_recorder_unexpected_exit(
-                            g, s
-                        ),
+                        **start_kw,
                     )
             except BaseException as exc:
                 if isinstance(exc, OperationCancelled):

@@ -122,6 +122,14 @@ STARTING_MIC_HUD_COPY: tuple[str, str] = (
     "◐ 正在启动麦克风…",
     "◐ Starting microphone…",
 )
+INITIAL_SILENCE_ALL_ZERO_HUD_COPY: tuple[str, str] = (
+    "! 麦克风无输入信号，请检查静音/设备",
+    "! No mic signal — check mute/device",
+)
+INITIAL_SILENCE_LOW_LEVEL_HUD_COPY: tuple[str, str] = (
+    "! 尚未检测到声音，请确认麦克风",
+    "! No speech detected yet — check mic",
+)
 
 HUD_STATE_DURATIONS_MS: dict[str, int] = {
     "done": 900,
@@ -482,6 +490,22 @@ def format_starting_mic_hud_text(lang: str = "en") -> str:
     )
 
 
+def format_initial_silence_hud_text(reason: str = "low_level", lang: str = "en") -> str:
+    """Format bilingual toast copy for initial recording silence alerts ('all_zero' | 'low_level')."""
+    zh = (lang or "en").strip().lower() == "zh"
+    if (reason or "").strip().lower() == "all_zero":
+        return (
+            INITIAL_SILENCE_ALL_ZERO_HUD_COPY[0]
+            if zh
+            else INITIAL_SILENCE_ALL_ZERO_HUD_COPY[1]
+        )
+    return (
+        INITIAL_SILENCE_LOW_LEVEL_HUD_COPY[0]
+        if zh
+        else INITIAL_SILENCE_LOW_LEVEL_HUD_COPY[1]
+    )
+
+
 def format_config_drift_hud_text(
     *,
     saved_for_retry: bool = False,
@@ -654,6 +678,8 @@ __all__ = [
     "DEFAULT_ERROR_HUD_DURATION_MS",
     "HOLD_CANCEL_HINT_COPY",
     "HUD_STATE_DURATIONS_MS",
+    "INITIAL_SILENCE_ALL_ZERO_HUD_COPY",
+    "INITIAL_SILENCE_LOW_LEVEL_HUD_COPY",
     "HudCall",
     "MainHudState",
     "POSIX_LOCALE_VARS",
@@ -672,6 +698,7 @@ __all__ = [
     "format_hold_cancel_hint",
     "format_hotkey_label",
     "format_hud_text",
+    "format_initial_silence_hud_text",
     "format_missing_asr_key_hud_text",
     "format_recording_duration",
     "format_refiner_fallback_hud_text",

@@ -68,6 +68,171 @@ public static partial class VoiceWinShim {
         return (float)((db + 48.0) / 34.0);
     }
 
+    public static int ComputeSilencePeakThreshold(double floorDbfs) {
+        if (double.IsNaN(floorDbfs) || double.IsInfinity(floorDbfs)) floorDbfs = -50.0;
+        if (floorDbfs < -120.0) floorDbfs = -120.0;
+        if (floorDbfs > 0.0) floorDbfs = 0.0;
+        int thr = (int)Math.Round(32768.0 * Math.Pow(10.0, floorDbfs / 20.0));
+        if (thr < 1) return 1;
+        if (thr > 32767) return 32767;
+        return thr;
+    }
+
+    public sealed class InitialSilenceTracker {
+        private readonly int _peakThreshold;
+        private readonly int _subframeSamples;
+        private readonly int _subframeBytes;
+        private readonly long _ignoreSamples;
+        private readonly long _activeSamples;
+        private readonly long _allZeroSamples;
+        private readonly long _lowLevelSamples;
+        private readonly byte[] _rem;
+        private int _remLen;
+        private long _seenSamples;
+        private long _monitoredSamples;
+        private long _zeroSamples;
+        private long _voicedSamples;
+        private string _alerted = "";
+        private bool _latched;
+
+        public InitialSilenceTracker(int peakThreshold = 104, int sampleRate = 16000) {
+            _peakThreshold = (peakThreshold < 1) ? 1 : ((peakThreshold > 32767) ? 32767 : peakThreshold);
+            int sr = (sampleRate > 0) ? sampleRate : 16000;
+            int sfSamples = (int)((sr * 10L) / 1000L);
+            _subframeSamples = (sfSamples > 0) ? sfSamples : 1;
+            _subframeBytes = _subframeSamples * 2;
+            _rem = new byte[_subframeBytes];
+            _ignoreSamples = (sr * 250L) / 1000L;
+            _activeSamples = (sr * 120L) / 1000L;
+            _allZeroSamples = sr * 2L;
+            _lowLevelSamples = sr * 5L;
+        }
+
+        public bool IsLatched { get { return _latched; } }
+
+        private string ProcessSubframe(byte[] buf, int offset, bool knownSilent) {
+            int startByte = offset;
+            int remSamples = _subframeSamples;
+            if (_seenSamples < _ignoreSamples) {
+                long skip = _ignoreSamples - _seenSamples;
+                if (remSamples <= skip) {
+                    _seenSamples += remSamples;
+                    return null;
+                }
+                _seenSamples += skip;
+                startByte += (int)skip * 2;
+                remSamples -= (int)skip;
+            }
+            _seenSamples += remSamples;
+            _monitoredSamples += remSamples;
+
+            bool allZero = knownSilent || buf == null;
+            int maxAbs = 0;
+            if (!allZero) {
+                allZero = true;
+                int endByte = startByte + (remSamples * 2);
+                for (int i = startByte; i + 1 < endByte; i += 2) {
+                    short s = (short)(buf[i] | (buf[i + 1] << 8));
+                    if (s != 0) {
+                        allZero = false;
+                        int a = (s == short.MinValue) ? 32768 : Math.Abs((int)s);
+                        if (a > maxAbs) maxAbs = a;
+                    }
+                }
+            }
+
+            if (allZero) {
+                _zeroSamples += remSamples;
+            } else {
+                _zeroSamples = 0;
+                if (maxAbs >= _peakThreshold) {
+                    _voicedSamples += remSamples;
+                    if (_voicedSamples >= _activeSamples) {
+                        _latched = true;
+                        return string.IsNullOrEmpty(_alerted) ? null : "active";
+                    }
+                }
+            }
+
+            if (string.IsNullOrEmpty(_alerted)) {
+                if (allZero && _zeroSamples >= _allZeroSamples) {
+                    _alerted = "all_zero";
+                    return "all_zero";
+                }
+                if (_monitoredSamples >= _lowLevelSamples) {
+                    _alerted = "low_level";
+                    return "low_level";
+                }
+            }
+            return null;
+        }
+
+        public string FeedPcm16(byte[] pcm, int byteCount, bool silentFlag) {
+            if (_latched || byteCount <= 0) return null;
+            bool alertedBefore = !string.IsNullOrEmpty(_alerted);
+            string pendingEvent = null;
+
+            if (silentFlag || pcm == null) {
+                int remBytes = byteCount;
+                if (_remLen > 0) {
+                    int need = _subframeBytes - _remLen;
+                    if (remBytes < need) {
+                        Array.Clear(_rem, _remLen, remBytes);
+                        _remLen += remBytes;
+                        return null;
+                    }
+                    Array.Clear(_rem, _remLen, need);
+                    _remLen = 0;
+                    remBytes -= need;
+                    string ev0 = ProcessSubframe(_rem, 0, false);
+                    if (_latched) return (ev0 == "active" && alertedBefore) ? "active" : null;
+                    if (ev0 != null) pendingEvent = ev0;
+                }
+                while (remBytes >= _subframeBytes) {
+                    remBytes -= _subframeBytes;
+                    string ev = ProcessSubframe(null, 0, true);
+                    if (_latched) return (ev == "active" && alertedBefore) ? "active" : null;
+                    if (ev != null && pendingEvent == null) pendingEvent = ev;
+                }
+                if (remBytes > 0) {
+                    Array.Clear(_rem, 0, remBytes);
+                    _remLen = remBytes;
+                }
+                return pendingEvent;
+            }
+
+            int avail = Math.Min(byteCount, pcm.Length);
+            if (avail <= 0) return null;
+            int pos = 0;
+            if (_remLen > 0) {
+                int need = _subframeBytes - _remLen;
+                if (avail < need) {
+                    Buffer.BlockCopy(pcm, 0, _rem, _remLen, avail);
+                    _remLen += avail;
+                    return null;
+                }
+                Buffer.BlockCopy(pcm, 0, _rem, _remLen, need);
+                _remLen = 0;
+                pos = need;
+                string ev0 = ProcessSubframe(_rem, 0, false);
+                if (_latched) return (ev0 == "active" && alertedBefore) ? "active" : null;
+                if (ev0 != null) pendingEvent = ev0;
+            }
+            while (pos + _subframeBytes <= avail) {
+                string ev = ProcessSubframe(pcm, pos, false);
+                pos += _subframeBytes;
+                if (_latched) return (ev == "active" && alertedBefore) ? "active" : null;
+                if (ev != null && pendingEvent == null) pendingEvent = ev;
+            }
+            if (pos < avail) {
+                int tail = avail - pos;
+                Buffer.BlockCopy(pcm, pos, _rem, 0, tail);
+                _remLen = tail;
+            }
+            return pendingEvent;
+        }
+    }
+
     public static void SetExternalAudioLevel(float level) {
         float clamped = (level < 0f) ? 0f : ((level > 1f) ? 1f : level);
         _extLevel = clamped;
@@ -242,7 +407,7 @@ public static partial class VoiceWinShim {
         }
     }
 
-    private static int DrainWasapiPackets(RecSession sess, IAudioCaptureClient cap, MemoryStream dst, byte[] zeros, ref byte[] scratch, out bool gotFrames) {
+    private static int DrainWasapiPackets(RecSession sess, IAudioCaptureClient cap, MemoryStream dst, byte[] zeros, ref byte[] scratch, out bool gotFrames, InitialSilenceTracker silenceTracker = null) {
         gotFrames = false;
         uint pkt = 0;
         int hr = cap.GetNextPacketSize(out pkt);
@@ -257,16 +422,23 @@ public static partial class VoiceWinShim {
             }
             int nBytes = (int)(frames * 2);
             if (nBytes > 0) {
+                string silEv = null;
                 if ((flags & 2u) != 0 || pData == IntPtr.Zero) {
                     sess.Level = 0f;
                     Interlocked.Exchange(ref sess.LevelTick, (long)GetTickCount64());
                     WriteZeros(dst, zeros, nBytes);
+                    if (silenceTracker != null) silEv = silenceTracker.FeedPcm16(null, nBytes, true);
                 } else {
                     if (scratch == null || scratch.Length < nBytes) scratch = new byte[Math.Max(nBytes, 8192)];
                     Marshal.Copy(pData, scratch, 0, nBytes);
                     dst.Write(scratch, 0, nBytes);
                     sess.Level = ComputePcm16RmsLevel(scratch, nBytes);
                     Interlocked.Exchange(ref sess.LevelTick, (long)GetTickCount64());
+                    if (silenceTracker != null) silEv = silenceTracker.FeedPcm16(scratch, nBytes, false);
+                }
+                if (!string.IsNullOrEmpty(silEv) && sess.Run) {
+                    if (silEv == "active") EnqueueAudioEvent("rec_audio_active", "", 0, sess.RecGen);
+                    else EnqueueAudioEvent("rec_silent", silEv, 0, sess.RecGen);
                 }
                 gotFrames = true;
             }
@@ -278,7 +450,7 @@ public static partial class VoiceWinShim {
         return 0;
     }
 
-    private static bool WaitForWasapiPacket(RecSession sess, IMMDeviceEnumerator en, string deviceId, IAudioCaptureClient cap, MemoryStream dst, byte[] zeros, ref byte[] scratch, long timeoutMs, out long packetTick, out int failHr, out bool endpointInactive) {
+    private static bool WaitForWasapiPacket(RecSession sess, IMMDeviceEnumerator en, string deviceId, IAudioCaptureClient cap, MemoryStream dst, byte[] zeros, ref byte[] scratch, long timeoutMs, out long packetTick, out int failHr, out bool endpointInactive, InitialSilenceTracker silenceTracker = null) {
         long startTick = Stopwatch.GetTimestamp();
         long devCheckTick = startTick;
         packetTick = startTick;
@@ -286,7 +458,7 @@ public static partial class VoiceWinShim {
         endpointInactive = false;
         while (sess.Run && !StdinClosed) {
             bool gotFrames;
-            int hr = DrainWasapiPackets(sess, cap, dst, zeros, ref scratch, out gotFrames);
+            int hr = DrainWasapiPackets(sess, cap, dst, zeros, ref scratch, out gotFrames, silenceTracker);
             long nowTick = Stopwatch.GetTimestamp();
             if (hr < 0) {
                 failHr = hr;
@@ -446,7 +618,7 @@ public static partial class VoiceWinShim {
         if (disposeNow) sess.DisposeResources();
     }
 
-    private static RecSession LaunchWasapiRecSession(bool loopback, long recGen) {
+    private static RecSession LaunchWasapiRecSession(bool loopback, long recGen, int silencePeakThreshold = 104) {
         RecSession sess = new RecSession {
             RecGen = recGen,
             InitEvt = new ManualResetEvent(false),
@@ -457,6 +629,7 @@ public static partial class VoiceWinShim {
             IMMDeviceEnumerator en = null; IMMDevice dev = null; IAudioClient client = null; IAudioCaptureClient cap = null;
             bool started = false;
             bool initNotified = false;
+            InitialSilenceTracker silenceTracker = loopback ? null : new InitialSilenceTracker(silencePeakThreshold, 16000);
             try {
                 en = (IMMDeviceEnumerator)(new MMDeviceEnumeratorComObject());
                 int hr = en.GetDefaultAudioEndpoint(loopback ? 0 : 1, 0, out dev);
@@ -482,7 +655,7 @@ public static partial class VoiceWinShim {
                 long lastDeviceCheckTick = lastPacketTick;
                 if (!loopback) {
                     int initHr; bool initInactive;
-                    if (!WaitForWasapiPacket(sess, en, initialDeviceId, cap, sess.Pcm, zeros, ref scratch, WasapiStartupFirstFrameTimeoutMs, out lastPacketTick, out initHr, out initInactive)) {
+                    if (!WaitForWasapiPacket(sess, en, initialDeviceId, cap, sess.Pcm, zeros, ref scratch, WasapiStartupFirstFrameTimeoutMs, out lastPacketTick, out initHr, out initInactive, silenceTracker)) {
                         sess.Err = initInactive ? "no_mic:wasapi_endpoint_inactive"
                                  : (initHr < 0) ? ClassifyWasapiStartHr(initHr)
                                  : (!sess.Run || StdinClosed || sess.StopEvt.WaitOne(0)) ? "mic_busy:wasapi_aborted"
@@ -499,7 +672,7 @@ public static partial class VoiceWinShim {
                 int reopenCount = 0;
                 while (sess.Run && !sess.StopEvt.WaitOne(10)) {
                     bool gotFrames;
-                    int drainHr = DrainWasapiPackets(sess, cap, sess.Pcm, zeros, ref scratch, out gotFrames);
+                    int drainHr = DrainWasapiPackets(sess, cap, sess.Pcm, zeros, ref scratch, out gotFrames, silenceTracker);
                     long nowTick = Stopwatch.GetTimestamp();
                     if (gotFrames) lastPacketTick = nowTick;
                     if (drainHr >= 0 && ElapsedStopwatchMs(lastDeviceCheckTick, nowTick) >= 200L) {
@@ -578,6 +751,7 @@ public static partial class VoiceWinShim {
                                         if (sess.Run && !StdinClosed) {
                                             lastPacketTick = resumeTick;
                                             lastDeviceCheckTick = resumeTick;
+                                            silenceTracker = null;
                                             EnqueueAudioEvent("rec_recovered", "", gapMs, sess.RecGen);
                                             continue;
                                         }
@@ -660,11 +834,15 @@ public static partial class VoiceWinShim {
     }
 
     public static void BeginStartRecording(bool loopback, long recGen, int seqId, out bool abortedPrev, out int abortedSeqId, out string abortedError) {
+        BeginStartRecording(loopback, recGen, seqId, 104, out abortedPrev, out abortedSeqId, out abortedError);
+    }
+
+    public static void BeginStartRecording(bool loopback, long recGen, int seqId, int silencePeakThreshold, out bool abortedPrev, out int abortedSeqId, out string abortedError) {
         abortedPrev = AbortPendingStartIfMatching(0L, out abortedSeqId, out abortedError);
         int dummyBytes; string dummyErr;
         StopRecording(0L, out dummyBytes, out dummyErr, false);
         ReleaseStoppedRecording(0L);
-        RecSession sess = LaunchWasapiRecSession(loopback, recGen);
+        RecSession sess = LaunchWasapiRecSession(loopback, recGen, silencePeakThreshold);
         PendingRecStart pending = new PendingRecStart {
             Session = sess,
             SeqId = seqId,

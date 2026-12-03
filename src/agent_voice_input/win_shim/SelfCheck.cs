@@ -1022,6 +1022,152 @@ public static partial class VoiceWinShim {
             throw new InvalidOperationException("power_resume check 3g: resume at 2000ms must emit");
     }
 
+    public static void RunInitialSilenceTrackerSelfCheck() {
+        if (ComputeSilencePeakThreshold(-50.0) != 104)
+            throw new InvalidOperationException("silence check 0a: -50 dBFS threshold mismatch");
+        if (ComputeSilencePeakThreshold(-200.0) != 1 || ComputeSilencePeakThreshold(10.0) != 32767)
+            throw new InvalidOperationException("silence check 0b: clamp mismatch");
+
+        byte[] zero50 = new byte[1600];
+        byte[] low50 = new byte[1600];
+        byte[] loud50 = new byte[1600];
+        for (int i = 0; i < 1600; i += 2) {
+            short lv = 20;
+            low50[i] = (byte)(lv & 0xFF);
+            low50[i + 1] = (byte)((lv >> 8) & 0xFF);
+            short hv = 3000;
+            loud50[i] = (byte)(hv & 0xFF);
+            loud50[i + 1] = (byte)((hv >> 8) & 0xFF);
+        }
+
+        // 1) Skip initial 250ms loud key-bounce, then 2.0s all-zero triggers all_zero once;
+        //    later low noise does not re-trigger low_level; 120ms speech emits active and latches forever.
+        InitialSilenceTracker t1 = new InitialSilenceTracker(104, 16000);
+        for (int i = 0; i < 5; i++) {
+            if (t1.FeedPcm16(loud50, loud50.Length, false) != null)
+                throw new InvalidOperationException("silence check 1a: initial 250ms must be ignored");
+        }
+        if (t1.IsLatched)
+            throw new InvalidOperationException("silence check 1b: initial 250ms must not latch");
+        string ev = null;
+        for (int i = 0; i < 39; i++) {
+            ev = t1.FeedPcm16(null, 1600, true);
+            if (ev != null) throw new InvalidOperationException("silence check 1c: all_zero fired early at " + i);
+        }
+        ev = t1.FeedPcm16(zero50, zero50.Length, false);
+        if (ev != "all_zero")
+            throw new InvalidOperationException("silence check 1d: expected all_zero at 2.0s, got " + (ev ?? "null"));
+        for (int i = 0; i < 100; i++) {
+            if (t1.FeedPcm16(low50, low50.Length, false) != null)
+                throw new InvalidOperationException("silence check 1e: low_level must not duplicate after all_zero");
+        }
+        // Short click (100ms < 120ms) must not latch
+        if (t1.FeedPcm16(loud50, loud50.Length, false) != null || t1.FeedPcm16(loud50, loud50.Length, false) != null || t1.IsLatched)
+            throw new InvalidOperationException("silence check 1f: 100ms click latched prematurely");
+        // Third 50ms chunk reaches 150ms >= 120ms -> emits active and latches
+        if (t1.FeedPcm16(loud50, loud50.Length, false) != "active" || !t1.IsLatched)
+            throw new InvalidOperationException("silence check 1g: 120ms speech must emit active and latch");
+        // Post-latch 20s silence must stay silent
+        for (int i = 0; i < 400; i++) {
+            if (t1.FeedPcm16(null, 1600, true) != null)
+                throw new InvalidOperationException("silence check 1h: post-latch silence must never alert");
+        }
+
+        // 2) Tier 2 low_level fires at 5.0s (not 2.0s), then 120ms speech emits active
+        InitialSilenceTracker t2 = new InitialSilenceTracker(104, 16000);
+        for (int i = 0; i < 5; i++) t2.FeedPcm16(zero50, zero50.Length, false);
+        for (int i = 0; i < 99; i++) {
+            if (t2.FeedPcm16(low50, low50.Length, false) != null)
+                throw new InvalidOperationException("silence check 2a: low_level fired early at " + i);
+        }
+        if (t2.FeedPcm16(low50, low50.Length, false) != "low_level")
+            throw new InvalidOperationException("silence check 2b: expected low_level at 5.0s");
+        t2.FeedPcm16(loud50, loud50.Length, false);
+        t2.FeedPcm16(loud50, loud50.Length, false);
+        if (t2.FeedPcm16(loud50, loud50.Length, false) != "active" || !t2.IsLatched)
+            throw new InvalidOperationException("silence check 2c: speech after low_level must emit active");
+
+        // 3) Normal immediate speech after 250ms latches silently (zero events ever)
+        InitialSilenceTracker t3 = new InitialSilenceTracker(104, 16000);
+        for (int i = 0; i < 8; i++) {
+            if (t3.FeedPcm16(loud50, loud50.Length, false) != null)
+                throw new InvalidOperationException("silence check 3a: normal speech emitted event");
+        }
+        if (!t3.IsLatched)
+            throw new InvalidOperationException("silence check 3b: normal speech failed to latch");
+        for (int i = 0; i < 120; i++) {
+            if (t3.FeedPcm16(zero50, zero50.Length, false) != null)
+                throw new InvalidOperationException("silence check 3c: pause after normal speech emitted event");
+        }
+
+        // 4) Subframe invariance (10ms vs 50ms vs odd-byte stream):
+        //    250ms ignored + 40ms zero + 80ms short loud transient + 2.0s zero must NOT latch
+        //    and MUST fire all_zero regardless of chunking (50ms, 10ms, or odd 13-byte slices).
+        int totalMs = 250 + 40 + 80 + 2000;
+        byte[] stream = new byte[totalMs * 32];
+        for (int ms = 290; ms < 370; ms++) {
+            int baseOff = ms * 32;
+            for (int j = 0; j < 32; j += 2) {
+                short hv = 3000;
+                stream[baseOff + j] = (byte)(hv & 0xFF);
+                stream[baseOff + j + 1] = (byte)((hv >> 8) & 0xFF);
+            }
+        }
+        int[] chunkSizes = new int[] { 1600, 320, 13 };
+        for (int ci = 0; ci < chunkSizes.Length; ci++) {
+            int csz = chunkSizes[ci];
+            InitialSilenceTracker ts = new InitialSilenceTracker(104, 16000);
+            string got = null;
+            for (int off = 0; off < stream.Length; off += csz) {
+                int len = Math.Min(csz, stream.Length - off);
+                byte[] part = new byte[len];
+                Buffer.BlockCopy(stream, off, part, 0, len);
+                string r = ts.FeedPcm16(part, len, false);
+                if (r != null) {
+                    if (got != null)
+                        throw new InvalidOperationException("silence check 4a: duplicate event for chunk " + csz);
+                    got = r;
+                }
+            }
+            if (ts.IsLatched || got != "all_zero")
+                throw new InvalidOperationException("silence check 4b: expected all_zero without latch for chunk " + csz + ", got " + (got ?? "null"));
+        }
+
+        // 5) Odd-byte low-level noise (0x0001) + silentFlag transitions must never shift 16-bit alignment
+        InitialSilenceTracker t5 = new InitialSilenceTracker(104, 16000);
+        byte[] oneNoise = new byte[3200]; // 100ms of sample value 1 (LE: 0x01, 0x00)
+        for (int i = 0; i < oneNoise.Length; i += 2) {
+            oneNoise[i] = 1;
+            oneNoise[i + 1] = 0;
+        }
+        // Feed 1 byte first, then remaining 3199 bytes, then silentFlag 2.5s -> must NOT misalign to 0x0100 (256 >= 104)
+        byte[] firstByte = new byte[] { oneNoise[0] };
+        byte[] restNoise = new byte[oneNoise.Length - 1];
+        Buffer.BlockCopy(oneNoise, 1, restNoise, 0, restNoise.Length);
+        if (t5.FeedPcm16(firstByte, 1, false) != null)
+            throw new InvalidOperationException("silence check 5a: 1-byte feed emitted");
+        if (t5.FeedPcm16(restNoise, restNoise.Length, false) != null)
+            throw new InvalidOperationException("silence check 5b: odd-aligned noise emitted");
+        // Feed 250ms total ignored (already 100ms) + 200ms more odd-aligned low noise -> still not latched
+        for (int i = 0; i < 4; i++) {
+            byte[] p1 = new byte[15];
+            byte[] p2 = new byte[oneNoise.Length - 15];
+            Buffer.BlockCopy(oneNoise, 0, p1, 0, 15);
+            Buffer.BlockCopy(oneNoise, 15, p2, 0, p2.Length);
+            t5.FeedPcm16(p1, p1.Length, false);
+            t5.FeedPcm16(p2, p2.Length, false);
+        }
+        if (t5.IsLatched)
+            throw new InvalidOperationException("silence check 5c: odd-byte low noise misaligned and latched");
+        // Now feed 199 bytes silentFlag + 63801 bytes silentFlag (= 64000 bytes = 2.0s) -> must fire all_zero
+        string ev5 = t5.FeedPcm16(null, 199, true);
+        if (ev5 != null)
+            throw new InvalidOperationException("silence check 5d: silentFlag fired early");
+        ev5 = t5.FeedPcm16(null, 64000 - 199, true);
+        if (ev5 != "all_zero")
+            throw new InvalidOperationException("silence check 5e: expected all_zero after odd silentFlag, got " + (ev5 ?? "null"));
+    }
+
     public static int RunHeadlessSelfCheck(out int hotkeyFsmChecks) {
         if (ResolveKeyName("RControl") != 0xA3u) throw new InvalidOperationException("ResolveKeyName RControl failed");
         if (ResolveKeyName("RAlt") != 0xA5u) throw new InvalidOperationException("ResolveKeyName RAlt failed");
@@ -1071,6 +1217,7 @@ public static partial class VoiceWinShim {
         RunClipStateSelfCheck();
         RunStoppedRecSlotSelfCheck();
         RunPendingRecStartSelfCheck();
+        RunInitialSilenceTrackerSelfCheck();
         RunToastSingleSlotSelfCheck();
         RunPowerResumeSelfCheck();
         hotkeyFsmChecks = RunHotkeyFsmSelfCheck();

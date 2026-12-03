@@ -1,10 +1,13 @@
 """FFmpeg streaming WAV recorder, startup error classification, and key-test helper."""
 from __future__ import annotations
 
+import array
+import math
 import os
 from pathlib import Path
 import signal
 import subprocess
+import sys
 import threading
 import time
 from typing import Any, Callable, Mapping
@@ -12,6 +15,142 @@ from typing import Any, Callable, Mapping
 from .audio_proc import pack_pcm16_mono_wav, resolve_ffmpeg_bin
 from .hud import pcm16le_rms_level
 from .platform_common import MicrophoneUnavailableError, NoMicrophoneError
+
+INITIAL_SILENCE_SUBFRAME_MS: int = 10
+INITIAL_SILENCE_IGNORE_SEC: float = 0.25
+INITIAL_SILENCE_ACTIVE_SEC: float = 0.12
+INITIAL_SILENCE_ALL_ZERO_SEC: float = 2.0
+INITIAL_SILENCE_LOW_LEVEL_SEC: float = 5.0
+
+
+def silence_peak_threshold(floor_dbfs: float = -50.0) -> int:
+    """Convert dBFS floor threshold into a 16-bit signed PCM peak amplitude threshold."""
+    db = float(floor_dbfs)
+    if not math.isfinite(db):
+        db = -50.0
+    db = max(-120.0, min(0.0, db))
+    return max(1, min(32767, int(round(32768.0 * (10.0 ** (db / 20.0))))))
+
+
+class InitialSilenceMonitor:
+    """Single-threaded lock-free initial silence detector for 16-bit mono LE PCM streams.
+
+    Buffers arbitrary byte chunks into fixed 10ms analysis subframes (160 samples = 320 bytes
+    at 16 kHz) so chunk framing and odd-byte pipe reads never shift PCM alignment or distort
+    transient rejection. Skips the initial ``ignore_sec`` (0.25s hotkey click bounce), latches
+    permanently once cumulative voiced subframes reach ``active_sec`` (0.12s at
+    ``max_abs >= peak_threshold``), and emits at most one alert (``'all_zero'`` at 2.0s or
+    ``'low_level'`` at 5.0s) followed by one ``'active'`` event if speech starts afterwards.
+    """
+
+    def __init__(
+        self,
+        *,
+        floor_dbfs: float = -50.0,
+        sample_rate: int = 16000,
+        ignore_sec: float = INITIAL_SILENCE_IGNORE_SEC,
+        active_sec: float = INITIAL_SILENCE_ACTIVE_SEC,
+        all_zero_sec: float = INITIAL_SILENCE_ALL_ZERO_SEC,
+        low_level_sec: float = INITIAL_SILENCE_LOW_LEVEL_SEC,
+    ) -> None:
+        self._sample_rate = max(1, int(sample_rate))
+        self._peak_threshold = silence_peak_threshold(floor_dbfs)
+        self._subframe_samples = max(1, (self._sample_rate * INITIAL_SILENCE_SUBFRAME_MS) // 1000)
+        self._subframe_bytes = self._subframe_samples * 2
+        self._ignore_samples = max(0, int(round(max(0.0, float(ignore_sec)) * self._sample_rate)))
+        self._active_samples = max(1, int(round(max(0.0, float(active_sec)) * self._sample_rate)))
+        self._all_zero_samples = max(1, int(round(max(0.0, float(all_zero_sec)) * self._sample_rate)))
+        self._low_level_samples = max(1, int(round(max(0.0, float(low_level_sec)) * self._sample_rate)))
+        self._seen_samples: int = 0
+        self._monitored_samples: int = 0
+        self._zero_samples: int = 0
+        self._voiced_samples: int = 0
+        self._rem = bytearray()
+        self._alerted: str = ""
+        self._latched: bool = False
+
+    @property
+    def peak_threshold(self) -> int:
+        return self._peak_threshold
+
+    @property
+    def latched(self) -> bool:
+        return self._latched
+
+    def _process_subframe(self, frame: memoryview) -> str | None:
+        n_samples = self._subframe_samples
+        if self._seen_samples < self._ignore_samples:
+            skip_samples = self._ignore_samples - self._seen_samples
+            if n_samples <= skip_samples:
+                self._seen_samples += n_samples
+                return None
+            self._seen_samples += skip_samples
+            frame = frame[skip_samples * 2 :]
+            n_samples -= skip_samples
+        self._seen_samples += n_samples
+        self._monitored_samples += n_samples
+
+        all_zero = not any(frame)
+        if all_zero:
+            self._zero_samples += n_samples
+        else:
+            self._zero_samples = 0
+            samples = array.array("h")
+            samples.frombytes(frame)
+            if sys.byteorder != "little":  # pragma: no cover - big-endian host only
+                samples.byteswap()
+            max_abs = max(abs(min(samples)), abs(max(samples)))
+            if max_abs >= self._peak_threshold:
+                self._voiced_samples += n_samples
+                if self._voiced_samples >= self._active_samples:
+                    self._latched = True
+                    return "active" if self._alerted else None
+
+        if not self._alerted:
+            if all_zero and self._zero_samples >= self._all_zero_samples:
+                self._alerted = "all_zero"
+                return "all_zero"
+            if self._monitored_samples >= self._low_level_samples:
+                self._alerted = "low_level"
+                return "low_level"
+        return None
+
+    def feed(self, chunk: bytes | bytearray | memoryview) -> str | None:
+        if self._latched or not chunk:
+            return None
+        view = memoryview(chunk).cast("B")
+        n_bytes = len(view)
+        sf_bytes = self._subframe_bytes
+        alerted_before = bool(self._alerted)
+        event: str | None = None
+        offset = 0
+
+        if self._rem:
+            need = sf_bytes - len(self._rem)
+            if n_bytes < need:
+                self._rem.extend(view)
+                return None
+            self._rem.extend(view[:need])
+            offset = need
+            rem_frame = bytes(self._rem)
+            self._rem.clear()
+            ev = self._process_subframe(memoryview(rem_frame))
+            if self._latched:
+                return "active" if (ev == "active" and alerted_before) else None
+            if ev is not None:
+                event = ev
+
+        while offset + sf_bytes <= n_bytes:
+            ev = self._process_subframe(view[offset : offset + sf_bytes])
+            offset += sf_bytes
+            if self._latched:
+                return "active" if (ev == "active" and alerted_before) else None
+            if ev is not None and event is None:
+                event = ev
+
+        if offset < n_bytes:
+            self._rem.extend(view[offset:])
+        return event
 
 
 def classify_ffmpeg_startup_error(
@@ -92,6 +231,7 @@ class FfmpegWavRecorder:
         self._last_chunk_ts: float = 0.0
         self._unexpected_exit_cb: Callable[[], None] | None = None
         self._level_cb: Callable[[float], None] | None = None
+        self._silence_cb: Callable[[str], None] | None = None
         self._live_level: float = 0.0
         self._live_level_ts: float = 0.0
         self.first_chunk_ts: float = 0.0
@@ -147,6 +287,7 @@ class FfmpegWavRecorder:
         proc: subprocess.Popen[bytes],
         err_reader: threading.Thread,
         err_buf: bytearray,
+        silence_mon: InitialSilenceMonitor | None = None,
     ) -> None:
         read_fn = getattr(pipe, "read1", None) or pipe.read
         try:
@@ -166,6 +307,13 @@ class FfmpegWavRecorder:
                         lvl_cb(lvl)
                     except Exception:
                         pass
+                if silence_mon is not None and (sil_cb := self._silence_cb) is not None:
+                    sil_state = silence_mon.feed(chunk)
+                    if sil_state is not None:
+                        try:
+                            sil_cb(sil_state)
+                        except Exception:
+                            pass
         except Exception:
             pass
         finally:
@@ -279,6 +427,8 @@ class FfmpegWavRecorder:
         has_known_input: bool | None = None,
         on_unexpected_exit: Callable[[], None] | None = None,
         on_level: Callable[[float], None] | None = None,
+        on_silence_state: Callable[[str], None] | None = None,
+        silence_floor_dbfs: float = -50.0,
     ) -> None:
         if self._aborted.is_set():
             raise MicrophoneUnavailableError(
@@ -315,10 +465,15 @@ class FfmpegWavRecorder:
         wd_thr: threading.Thread | None = None
         try:
             assert proc.stdout is not None and proc.stderr is not None
+            silence_mon = (
+                InitialSilenceMonitor(floor_dbfs=silence_floor_dbfs)
+                if on_silence_state is not None
+                else None
+            )
             err_reader = threading.Thread(target=self._read_pipe, args=(proc.stderr, err_buf, 512), daemon=True)
             reader = threading.Thread(
                 target=self._read_stdout,
-                args=(proc.stdout, buf, startup_evt, proc, err_reader, err_buf),
+                args=(proc.stdout, buf, startup_evt, proc, err_reader, err_buf, silence_mon),
                 daemon=True,
             )
             with self._lock:
@@ -343,6 +498,7 @@ class FfmpegWavRecorder:
                 self._last_chunk_ts = 0.0
                 self._unexpected_exit_cb = None
                 self._level_cb = on_level
+                self._silence_cb = on_silence_state
                 self._live_level, self._live_level_ts = 0.0, 0.0
             err_reader.start()
             reader.start()
@@ -462,6 +618,7 @@ class FfmpegWavRecorder:
                     self._last_chunk_ts = 0.0
                     self._unexpected_exit_cb = None
                     self._level_cb = None
+                    self._silence_cb = None
                     self._live_level, self._live_level_ts = 0.0, 0.0
             if wd_evt is not None:
                 wd_evt.set()
@@ -510,6 +667,7 @@ class FfmpegWavRecorder:
             self._stdout_eof = False
             self._unexpected_exit_cb = None
             self._level_cb = None
+            self._silence_cb = None
             self._live_level, self._live_level_ts = 0.0, 0.0
         if startup_evt is not None:
             startup_evt.set()
