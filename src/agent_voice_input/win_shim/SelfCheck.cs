@@ -89,6 +89,70 @@ public static partial class VoiceWinShim {
         }
     }
 
+    public static void RunPendingRecStartSelfCheck() {
+        PendingRecStart prevPending;
+        RecSession prevSess;
+        lock (_recSync) {
+            prevPending = _pendingRecStart;
+            prevSess = _recSess;
+            _pendingRecStart = null;
+            _recSess = null;
+        }
+        try {
+            // 1. In-flight pending start: not ready yet, mismatched rec_gen cancel is ignored, matching rec_gen aborts
+            RecSession s1 = new RecSession { RecGen = 301L, Run = true, InitDone = false, InitOk = false };
+            lock (_recSync) {
+                _pendingRecStart = new PendingRecStart { Session = s1, SeqId = 777, RecGen = 301L, StartTick = Stopwatch.GetTimestamp() };
+            }
+            if (HasPendingRecStartUpdate())
+                throw new InvalidOperationException("PendingRecStart check 1a: in-flight start reported ready");
+            int cSeq; bool cOk; string cErr;
+            if (TryCompletePendingStart(out cSeq, out cOk, out cErr))
+                throw new InvalidOperationException("PendingRecStart check 1b: in-flight start completed prematurely");
+            int aSeq; string aErr;
+            if (AbortPendingStartIfMatching(300L, out aSeq, out aErr) || !s1.Run)
+                throw new InvalidOperationException("PendingRecStart check 1c: mismatched rec_gen aborted pending start");
+            if (!AbortPendingStartIfMatching(301L, out aSeq, out aErr) || aSeq != 777 || aErr != "mic_busy:wasapi_aborted" || s1.Run || _pendingRecStart != null)
+                throw new InvalidOperationException("PendingRecStart check 1d: matching rec_gen abort mismatch");
+
+            // 2. Successful init completion promotes session to _recSess
+            RecSession s2 = new RecSession { RecGen = 302L, Run = true, InitOk = true, InitDone = true };
+            lock (_recSync) {
+                _pendingRecStart = new PendingRecStart { Session = s2, SeqId = 778, RecGen = 302L, StartTick = Stopwatch.GetTimestamp() };
+            }
+            if (!HasPendingRecStartUpdate())
+                throw new InvalidOperationException("PendingRecStart check 2a: completed init not reported ready");
+            if (!TryCompletePendingStart(out cSeq, out cOk, out cErr) || cSeq != 778 || !cOk || !string.IsNullOrEmpty(cErr) || !object.ReferenceEquals(_recSess, s2) || _pendingRecStart != null)
+                throw new InvalidOperationException("PendingRecStart check 2b: successful completion failed to promote _recSess");
+            lock (_recSync) { _recSess = null; }
+
+            // 3. Failed init returns exact error without setting _recSess
+            RecSession s3 = new RecSession { RecGen = 303L, Run = true, InitOk = false, InitDone = true, Err = "mic_busy:wasapi_startup_no_frames" };
+            lock (_recSync) {
+                _pendingRecStart = new PendingRecStart { Session = s3, SeqId = 779, RecGen = 303L, StartTick = Stopwatch.GetTimestamp() };
+            }
+            if (!TryCompletePendingStart(out cSeq, out cOk, out cErr) || cSeq != 779 || cOk || cErr != "mic_busy:wasapi_startup_no_frames" || _recSess != null || _pendingRecStart != null)
+                throw new InvalidOperationException("PendingRecStart check 3: failed init error mismatch");
+
+            // 4. Outer 7000ms init timeout aborts hung startup and reports wasapi_init_timeout
+            RecSession s4 = new RecSession { RecGen = 304L, Run = true, InitOk = false, InitDone = false };
+            long expiredTick = Stopwatch.GetTimestamp() - (long)(Stopwatch.Frequency * 8.0);
+            lock (_recSync) {
+                _pendingRecStart = new PendingRecStart { Session = s4, SeqId = 780, RecGen = 304L, StartTick = expiredTick };
+            }
+            if (!HasPendingRecStartUpdate())
+                throw new InvalidOperationException("PendingRecStart check 4a: timed-out start not reported ready");
+            if (!TryCompletePendingStart(out cSeq, out cOk, out cErr) || cSeq != 780 || cOk || cErr != "mic_busy:wasapi_init_timeout" || s4.Run || _recSess != null || _pendingRecStart != null)
+                throw new InvalidOperationException("PendingRecStart check 4b: timeout completion mismatch");
+        } finally {
+            StopRecStartWatchdog();
+            lock (_recSync) {
+                _pendingRecStart = prevPending;
+                _recSess = prevSess;
+            }
+        }
+    }
+
     private sealed class MemClipStore : IClipStore {
         public uint Seq = 10u;
         public bool Hung = false;
@@ -1006,6 +1070,7 @@ public static partial class VoiceWinShim {
 
         RunClipStateSelfCheck();
         RunStoppedRecSlotSelfCheck();
+        RunPendingRecStartSelfCheck();
         RunToastSingleSlotSelfCheck();
         RunPowerResumeSelfCheck();
         hotkeyFsmChecks = RunHotkeyFsmSelfCheck();

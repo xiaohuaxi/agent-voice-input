@@ -639,12 +639,12 @@ class WslPlatform(JsonlShimMixin):
         if self._closed or writer is None:
             return
         discard_req = {"cmd": "rec_stop", "rec_gen": rec_gen, "discard": True}
-        enqueued = self._enqueue_shim_async(
+        status = self._write_shim_command(
             discard_req,
-            deadline_sec=0.5,
             writer=writer,
+            timeout_sec=0.25,
         )
-        if not enqueued and not self._closed:
+        if status != "sent" and not self._closed:
             self._reap_unowned_writer(writer)
 
     def _start_pulse_recorder(
@@ -877,15 +877,7 @@ class WslPlatform(JsonlShimMixin):
                             if isinstance(self._ff_rec, FfmpegWavRecorder):
                                 self._ff_rec.reset_abort()
                 if should_discard_winmm and discard_writer_err is not None:
-                    if cancelled_err:
-                        self._enqueue_wasapi_discard(my_gen, discard_writer_err)
-                    else:
-                        discard_req = {"cmd": "rec_stop", "rec_gen": my_gen, "discard": True}
-                        status = self._write_shim_command(
-                            discard_req, writer=discard_writer_err, timeout_sec=0.25
-                        )
-                        if status != "sent" and not self._closed:
-                            self._reap_unowned_writer(discard_writer_err)
+                    self._enqueue_wasapi_discard(my_gen, discard_writer_err)
                 if cancelled_err and cancel_token is not None:
                     cancel_token.checkpoint()
                 self.last_audio_error = str(shim_exc)
@@ -926,17 +918,11 @@ class WslPlatform(JsonlShimMixin):
                         self._pending_winmm_recovered_gaps.clear()
                 if stale_ok:
                     discard_ok_writer = sent_writer_ref[0] or target_writer
+                    if not self._closed and discard_ok_writer is not None:
+                        self._enqueue_wasapi_discard(my_gen, discard_ok_writer)
                     if cancelled_ok:
-                        if not self._closed and discard_ok_writer is not None:
-                            self._enqueue_wasapi_discard(my_gen, discard_ok_writer)
                         assert cancel_token is not None
                         cancel_token.checkpoint()
-                    if not self._closed and discard_ok_writer is not None:
-                        self._write_shim_command(
-                            {"cmd": "rec_stop", "rec_gen": my_gen, "discard": True},
-                            writer=discard_ok_writer,
-                            timeout_sec=0.25,
-                        )
                     self.last_audio_error = "mic_busy:wasapi_aborted"
                     raise self._classify_wasapi_start_error("mic_busy:wasapi_aborted")
                 if early_gaps:

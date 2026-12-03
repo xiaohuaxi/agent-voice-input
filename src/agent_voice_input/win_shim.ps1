@@ -355,7 +355,16 @@ try {
     [VoiceWinShim]::StartStdinReader()
     Write-JsonLine @{ event = "ready"; target_vk = ("0x{0:X2}" -f $targetVk); mode = $TriggerMode; wave_in_devs = [VoiceWinShim]::waveInGetNumDevs(); ui_culture = [VoiceWinShim]::GetHostUiCulture() }
     $bridgeReady = $true
+    function Complete-PendingRecStart {
+        $pSeq = 0; $pOk = $false; $pErr = ""
+        if ([VoiceWinShim]::TryCompletePendingStart([ref]$pSeq, [ref]$pOk, [ref]$pErr)) {
+            Write-JsonLine @{ type = "reply"; reply = "rec_start"; seq_id = $pSeq; ok = [bool]$pOk; rec_error = [string]$pErr }
+        }
+    }
     :bridgeLoop while ([VoiceWinShim]::PumpOnce()) {
+        try {
+            Complete-PendingRecStart
+        } catch { }
         try {
             $ev = New-Object ShimEvent
             while ([VoiceWinShim]::EvtQueue.TryDequeue([ref]$ev)) {
@@ -469,15 +478,28 @@ try {
                 } elseif ($op -eq "rec_start") {
                     $loopback = if ($null -ne $cmdObj.loopback) { [bool]$cmdObj.loopback } else { $false }
                     $recGen = if ($null -ne $cmdObj.rec_gen) { [long]$cmdObj.rec_gen } else { 0L }
-                    $recErr = ""; $okStart = [VoiceWinShim]::StartRecording($loopback, $recGen, [ref]$recErr)
-                    Write-JsonLine @{ type = "reply"; reply = "rec_start"; seq_id = $seq; ok = [bool]$okStart; rec_error = [string]$recErr }
+                    $abortedPrev = $false; $abortedSeq = 0; $abortedErr = ""
+                    [VoiceWinShim]::BeginStartRecording($loopback, $recGen, $seq, [ref]$abortedPrev, [ref]$abortedSeq, [ref]$abortedErr)
+                    if ($abortedPrev) {
+                        Write-JsonLine @{ type = "reply"; reply = "rec_start"; seq_id = $abortedSeq; ok = $false; rec_error = [string]$abortedErr }
+                    }
+                    Complete-PendingRecStart
                 } elseif ($op -eq "rec_stop") {
                     $recGen = if ($null -ne $cmdObj.rec_gen) { [long]$cmdObj.rec_gen } else { 0L }
                     $discard = ($null -ne $cmdObj.discard -and [bool]$cmdObj.discard)
                     if ($discard) {
+                        $abortedSeq = 0; $abortedErr = ""
+                        if ([VoiceWinShim]::AbortPendingStartIfMatching($recGen, [ref]$abortedSeq, [ref]$abortedErr)) {
+                            Write-JsonLine @{ type = "reply"; reply = "rec_start"; seq_id = $abortedSeq; ok = $false; rec_error = [string]$abortedErr }
+                        }
                         [VoiceWinShim]::CancelRecording($recGen)
                         Write-JsonLine @{ type = "reply"; reply = "rec_stop"; seq_id = $seq; ok = $false; rec_gen = $recGen; pcm_bytes = 0; wav_b64 = ""; rec_error = "" }
                     } else {
+                        Complete-PendingRecStart
+                        $abortedSeq = 0; $abortedErr = ""
+                        if ([VoiceWinShim]::AbortPendingStartIfMatching($recGen, [ref]$abortedSeq, [ref]$abortedErr)) {
+                            Write-JsonLine @{ type = "reply"; reply = "rec_start"; seq_id = $abortedSeq; ok = $false; rec_error = [string]$abortedErr }
+                        }
                         $pcmBytes = 0; $recErr = ""; $wavBytes = [VoiceWinShim]::StopRecording($recGen, [ref]$pcmBytes, [ref]$recErr, $true)
                         $b64 = if ($wavBytes -and $wavBytes.Length -gt 0) { [Convert]::ToBase64String($wavBytes) } else { "" }
                         $wavBytes = $null
@@ -491,14 +513,27 @@ try {
                     if ($seq -gt 0) { Write-JsonLine @{ type = "reply"; reply = $op; seq_id = $seq; ok = $true; rec_gen = $recGen } }
                 } elseif ($op -eq "rec_cancel") {
                     $recGen = if ($null -ne $cmdObj.rec_gen) { [long]$cmdObj.rec_gen } else { 0L }
+                    $abortedSeq = 0; $abortedErr = ""
+                    if ([VoiceWinShim]::AbortPendingStartIfMatching($recGen, [ref]$abortedSeq, [ref]$abortedErr)) {
+                        Write-JsonLine @{ type = "reply"; reply = "rec_start"; seq_id = $abortedSeq; ok = $false; rec_error = [string]$abortedErr }
+                    }
                     [VoiceWinShim]::CancelRecording($recGen)
                     Write-JsonLine @{ type = "reply"; reply = "rec_cancel"; seq_id = $seq; ok = $true; rec_gen = $recGen }
-                } elseif ($op -eq "quit") { break bridgeLoop }
+                } elseif ($op -eq "quit") {
+                    $abortedSeq = 0; $abortedErr = ""
+                    if ([VoiceWinShim]::AbortPendingStartIfMatching(0L, [ref]$abortedSeq, [ref]$abortedErr)) {
+                        Write-JsonLine @{ type = "reply"; reply = "rec_start"; seq_id = $abortedSeq; ok = $false; rec_error = [string]$abortedErr }
+                    }
+                    break bridgeLoop
+                }
                 else { Write-JsonLine @{ type = "reply"; reply = $op; seq_id = $seq; ok = $false; error = "unknown_cmd:$op" } }
             } catch {
                 if ($seq -gt 0 -or $op -ne "hud_level") { Write-JsonLine @{ type = "reply"; reply = $op; seq_id = $seq; ok = $false; error = [string]$_.Exception.Message } }
             }
         }
+        try {
+            Complete-PendingRecStart
+        } catch { }
     }
 } catch {
     if (-not $bridgeReady) {

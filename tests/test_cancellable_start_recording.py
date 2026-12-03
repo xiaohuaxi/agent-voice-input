@@ -543,6 +543,169 @@ class TestWslCancellableStartRecording(unittest.TestCase):
                 reader.join(timeout=1.0)
                 peer_th.join(timeout=1.0)
 
+    def test_wsl_cancel_and_stale_ok_discard_write_failure_reaps_original_writer(self) -> None:
+        # 1. Cancel after rec_start sent when discard write returns "not_sent" -> must reap original writer1
+        #    while leaving a newer swapped-in writer2 untouched.
+        with tempfile.TemporaryDirectory(prefix="avi-wsl-reap-c-") as td:
+            tmp = Path(td)
+            plat = WslPlatform(Config(audio=AudioConfig(wsl_source="wasapi")), env={"HOME": str(tmp)})
+            plat._use_winmm = True
+            proc1, writer1, reader1 = self._attach_fake_shim(plat)
+            proc2 = _FakePipeShimProc()
+            writer2 = _ShimWriter(proc2)  # type: ignore[arg-type]
+
+            rec_start_seen = threading.Event()
+
+            def _read_w1() -> None:
+                try:
+                    for raw in proc1.peer_in:
+                        msg = json.loads(raw)
+                        if msg.get("cmd") == "rec_start":
+                            rec_start_seen.set()
+                except Exception:
+                    pass
+
+            peer_th = threading.Thread(target=_read_w1, daemon=True)
+            peer_th.start()
+
+            tok = CancelToken()
+            outcome: dict[str, Any] = {}
+            write_calls: list[tuple[dict[str, Any], Any, float]] = []
+            reaped_writers: list[Any] = []
+            orig_reap = plat._reap_unowned_writer
+
+            def _fake_write_cmd(
+                payload: dict[str, Any], *, writer: Any = None, timeout_sec: float = 0.25
+            ) -> str:
+                write_calls.append((dict(payload), writer, float(timeout_sec)))
+                return "not_sent"
+
+            def _spy_reap(w: Any) -> None:
+                reaped_writers.append(w)
+                orig_reap(w)
+
+            def _run() -> None:
+                try:
+                    plat.start_recording(tmp / "rt", seq_id=41, cancel_token=tok)
+                except BaseException as exc:
+                    outcome["exc"] = exc
+
+            try:
+                with (
+                    mock.patch.object(plat, "_write_shim_command", side_effect=_fake_write_cmd),
+                    mock.patch.object(plat, "_reap_unowned_writer", side_effect=_spy_reap),
+                ):
+                    th = threading.Thread(target=_run, daemon=True)
+                    th.start()
+                    self.assertTrue(rec_start_seen.wait(timeout=2.0))
+                    with plat._shim_lock:
+                        plat._shim = proc2  # type: ignore[assignment]
+                        plat._shim_writer = writer2
+                    self.assertTrue(tok.cancel("user_cancel"))
+                    th.join(timeout=2.0)
+                    self.assertFalse(th.is_alive())
+
+                self.assertIsInstance(outcome.get("exc"), OperationCancelled)
+                self.assertEqual(len(write_calls), 1)
+                req_sent, target_w, to_sec = write_calls[0]
+                self.assertEqual(req_sent.get("cmd"), "rec_stop")
+                self.assertIs(req_sent.get("discard"), True)
+                self.assertIs(target_w, writer1)
+                self.assertAlmostEqual(to_sec, 0.25, places=3)
+                self.assertEqual(reaped_writers, [writer1])
+                self.assertIsNotNone(proc1.poll(), "original proc1 must be killed/reaped on discard write failure")
+                self.assertIsNone(proc2.poll(), "newer proc2 must remain untouched")
+            finally:
+                writer1.close(send_quit=False)
+                writer2.close(send_quit=False)
+                plat.close()
+                proc1.close_all()
+                proc2.close_all()
+                reader1.join(timeout=1.0)
+                peer_th.join(timeout=1.0)
+
+        # 2. Non-cancelled stale_ok (generation advanced concurrently before rec_start ok=True returned)
+        #    also checks discard receipt and reaps original writer when receipt != "sent".
+        with tempfile.TemporaryDirectory(prefix="avi-wsl-reap-stale-") as td:
+            tmp = Path(td)
+            plat = WslPlatform(Config(audio=AudioConfig(wsl_source="wasapi")), env={"HOME": str(tmp)})
+            plat._use_winmm = True
+            proc1, writer1, reader1 = self._attach_fake_shim(plat)
+            write_calls2: list[tuple[dict[str, Any], Any, float]] = []
+            reaped_writers2: list[Any] = []
+            orig_reap2 = plat._reap_unowned_writer
+
+            def _peer_bump_and_reply() -> None:
+                try:
+                    for raw in proc1.peer_in:
+                        msg = json.loads(raw)
+                        if msg.get("cmd") == "rec_start":
+                            with plat._winmm_state_lock:
+                                plat._winmm_gen += 1
+                                plat._rec_writer = None
+                            reply = {"type": "reply", "reply": "rec_start", "seq_id": msg["seq_id"], "ok": True}
+                            proc1.peer_out.write(json.dumps(reply) + "\n")
+                            proc1.peer_out.flush()
+                except Exception:
+                    pass
+
+            peer_th2 = threading.Thread(target=_peer_bump_and_reply, daemon=True)
+            peer_th2.start()
+
+            def _fake_write_cmd2(
+                payload: dict[str, Any], *, writer: Any = None, timeout_sec: float = 0.25
+            ) -> str:
+                write_calls2.append((dict(payload), writer, float(timeout_sec)))
+                return "not_sent"
+
+            def _spy_reap2(w: Any) -> None:
+                reaped_writers2.append(w)
+                orig_reap2(w)
+
+            try:
+                with (
+                    mock.patch.object(plat, "_write_shim_command", side_effect=_fake_write_cmd2),
+                    mock.patch.object(plat, "_reap_unowned_writer", side_effect=_spy_reap2),
+                ):
+                    with self.assertRaises(MicrophoneUnavailableError):
+                        plat.start_recording(tmp / "rt", seq_id=42)
+
+                self.assertEqual(len(write_calls2), 1)
+                self.assertEqual(write_calls2[0][0].get("cmd"), "rec_stop")
+                self.assertIs(write_calls2[0][0].get("discard"), True)
+                self.assertIs(write_calls2[0][1], writer1)
+                self.assertAlmostEqual(write_calls2[0][2], 0.25, places=3)
+                self.assertEqual(reaped_writers2, [writer1])
+                self.assertIsNotNone(proc1.poll(), "stale_ok discard failure must reap unowned writer1")
+            finally:
+                writer1.close(send_quit=False)
+                plat.close()
+                proc1.close_all()
+                reader1.join(timeout=1.0)
+                peer_th2.join(timeout=1.0)
+
+    def test_win_shim_bridge_uses_async_wasapi_startup_and_stays_pure_ascii(self) -> None:
+        pkg_dir = Path(__file__).resolve().parents[1] / "src" / "agent_voice_input"
+        ps1_path = pkg_dir / "win_shim.ps1"
+        cs_paths = sorted((pkg_dir / "win_shim").glob("*.cs"))
+        self.assertTrue(cs_paths)
+        for p in [ps1_path, *cs_paths]:
+            raw = p.read_bytes()
+            self.assertFalse(raw.startswith(b"\xef\xbb\xbf"), f"UTF-8 BOM found in {p}")
+            self.assertTrue(all(b <= 0x7F for b in raw), f"non-ASCII byte found in {p}")
+
+        ps1_text = ps1_path.read_text(encoding="ascii")
+        bridge_loop = ps1_text.split(":bridgeLoop while", 1)[1]
+        self.assertNotIn("[VoiceWinShim]::StartRecording(", bridge_loop)
+        self.assertIn("[VoiceWinShim]::BeginStartRecording(", bridge_loop)
+        self.assertIn("[VoiceWinShim]::TryCompletePendingStart(", ps1_text)
+        self.assertIn("Complete-PendingRecStart", bridge_loop)
+        self.assertIn("[VoiceWinShim]::AbortPendingStartIfMatching(", bridge_loop)
+
+        bridge_cs = (pkg_dir / "win_shim" / "NativeBridge.cs").read_text(encoding="ascii")
+        self.assertIn("HasPendingRecStartUpdate()", bridge_cs)
+        self.assertIn("DisposeRecStartWatchdog();", bridge_cs)
+
     def test_wsl_pulse_cancel_during_first_frame_wait_aborts_and_cleans_up(self) -> None:
         with tempfile.TemporaryDirectory(prefix="avi-wsl-pulse-") as td:
             tmp = Path(td)

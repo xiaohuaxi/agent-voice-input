@@ -367,18 +367,19 @@ public static partial class VoiceWinShim {
     private static bool IsQuitTimer(ref MSG m) { return _hasQuitTimer && m.hwnd == IntPtr.Zero && m.message == WM_TIMER; }
 
     public static bool PumpOnce() {
-        if (!CmdQueue.IsEmpty || !EvtQueue.IsEmpty) return true;
+        if (!CmdQueue.IsEmpty || !EvtQueue.IsEmpty || HasPendingRecStartUpdate()) return true;
         if (StdinClosed) return false;
         MSG msg; int r = GetMessage(out msg, IntPtr.Zero, 0, 0);
         if (r <= 0 || IsQuitTimer(ref msg)) return false;
         TranslateMessage(ref msg); DispatchMessage(ref msg);
         MSG pmsg; while (PeekMessage(out pmsg, IntPtr.Zero, 0, 0, 1)) { if (pmsg.message == WM_QUIT || IsQuitTimer(ref pmsg)) return false; TranslateMessage(ref pmsg); DispatchMessage(ref pmsg); }
-        return !StdinClosed || !CmdQueue.IsEmpty || !EvtQueue.IsEmpty;
+        return !StdinClosed || !CmdQueue.IsEmpty || !EvtQueue.IsEmpty || HasPendingRecStartUpdate();
     }
 
     public static void StopHook() {
         int dummyBytes; string dummyErr; StopRecording(0L, out dummyBytes, out dummyErr, false);
         ReleaseStoppedRecording(0L);
+        DisposeRecStartWatchdog();
         StopHoldTimers();
         StopHoldPreviewSafetyTimer();
         if (_holdHintTimer != null) { try { _holdHintTimer.Dispose(); } catch { } _holdHintTimer = null; }

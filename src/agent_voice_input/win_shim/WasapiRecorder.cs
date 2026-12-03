@@ -83,12 +83,14 @@ public static partial class VoiceWinShim {
 
     private const int AUDCLNT_S_BUFFER_EMPTY = 0x08890001;
     private const long WasapiStartupFirstFrameTimeoutMs = 6000L;
+    private const long WasapiStartupInitTimeoutMs = 7000L;
     private const long WasapiStallTimeoutMs = 900L;
     private const long WasapiReopenVerifyTimeoutMs = 500L;
 
     private sealed class RecSession {
         public volatile bool Run = true;
         public volatile bool InitOk = false;
+        public volatile bool InitDone = false;
         public volatile string Err = "";
         public volatile float Level = 0f;
         public long LevelTick = 0L;
@@ -105,6 +107,12 @@ public static partial class VoiceWinShim {
             if (Pcm != null) { try { Pcm.Dispose(); } catch { } Pcm = null; }
         }
     }
+    private sealed class PendingRecStart {
+        public RecSession Session;
+        public int SeqId;
+        public long RecGen;
+        public long StartTick;
+    }
     private sealed class StoppedRecSlot {
         public long RecGen = 0L;
         public byte[] WavBytes = new byte[0];
@@ -113,7 +121,9 @@ public static partial class VoiceWinShim {
     }
     private static readonly object _recSync = new object();
     private static volatile RecSession _recSess = null;
+    private static volatile PendingRecStart _pendingRecStart = null;
     private static StoppedRecSlot _stoppedRecSlot = null;
+    private static System.Windows.Forms.Timer _recStartWatchdogTimer = null;
     private static volatile float _extLevel = 0f;
     private static long _extLevelTick = 0L;
 
@@ -341,9 +351,102 @@ public static partial class VoiceWinShim {
     }
 
     public static bool StartRecording(bool loopback, long recGen, out string error) {
+        int unusedAbortedSeq; string unusedAbortedErr;
+        AbortPendingStartIfMatching(0L, out unusedAbortedSeq, out unusedAbortedErr);
         int dummyBytes; string dummyErr;
         StopRecording(0L, out dummyBytes, out dummyErr, false);
         ReleaseStoppedRecording(0L);
+        RecSession sess = LaunchWasapiRecSession(loopback, recGen);
+        long waitStartTick = Stopwatch.GetTimestamp();
+        bool initSignaled = false;
+        bool waitAborted = false;
+        while (true) {
+            if (sess.InitEvt.WaitOne(15)) { initSignaled = true; break; }
+            MSG pm;
+            PeekMessage(out pm, IntPtr.Zero, 0, 0, 0);
+            if (StdinClosed || HasPendingStopOrQuitCmd()) { waitAborted = true; break; }
+            if (ElapsedStopwatchMs(waitStartTick, Stopwatch.GetTimestamp()) >= 7000L) break;
+        }
+        if (initSignaled && sess.InitOk && !waitAborted && !StdinClosed && !HasPendingStopOrQuitCmd()) {
+            lock (_recSync) {
+                if (sess.InitEvt != null) { try { sess.InitEvt.Dispose(); } catch { } sess.InitEvt = null; }
+                _recSess = sess;
+            }
+            error = "";
+            return true;
+        }
+        AbortPendingSession(sess, initSignaled);
+        if (!initSignaled && !waitAborted) {
+            error = "mic_busy:wasapi_init_timeout";
+        } else if (waitAborted && string.IsNullOrEmpty(sess.Err)) {
+            error = "mic_busy:wasapi_aborted";
+        } else {
+            error = string.IsNullOrEmpty(sess.Err) ? "mic_busy:wasapi_init_failed" : sess.Err;
+        }
+        return false;
+    }
+
+    private static void StopRecStartWatchdog() {
+        if (_recStartWatchdogTimer != null) {
+            try { _recStartWatchdogTimer.Stop(); } catch { }
+        }
+    }
+
+    private static void DisposeRecStartWatchdog() {
+        if (_recStartWatchdogTimer != null) {
+            try { _recStartWatchdogTimer.Stop(); _recStartWatchdogTimer.Dispose(); } catch { }
+            _recStartWatchdogTimer = null;
+        }
+    }
+
+    private static void ArmRecStartWatchdog() {
+        if (_mainTid == 0) return;
+        try {
+            if (_recStartWatchdogTimer == null) {
+                _recStartWatchdogTimer = new System.Windows.Forms.Timer();
+                _recStartWatchdogTimer.Tick += (s, e) => {
+                    PendingRecStart p = _pendingRecStart;
+                    if (p == null || (p.Session != null && p.Session.InitDone)) {
+                        StopRecStartWatchdog();
+                        return;
+                    }
+                    long elapsed = ElapsedStopwatchMs(p.StartTick, Stopwatch.GetTimestamp());
+                    long rem = WasapiStartupInitTimeoutMs - elapsed;
+                    if (rem > 0L) {
+                        _recStartWatchdogTimer.Interval = (int)Math.Max(15L, Math.Min(rem + 10L, WasapiStartupInitTimeoutMs));
+                        return;
+                    }
+                    StopRecStartWatchdog();
+                    if (_mainTid != 0) PostThreadMessage(_mainTid, WM_APP_WAKE, IntPtr.Zero, IntPtr.Zero);
+                };
+            }
+            _recStartWatchdogTimer.Stop();
+            _recStartWatchdogTimer.Interval = (int)WasapiStartupInitTimeoutMs + 20;
+            _recStartWatchdogTimer.Start();
+        } catch { }
+    }
+
+    private static void AbortPendingSession(RecSession sess, bool initSignaled) {
+        if (sess == null) return;
+        sess.Run = false;
+        try { ManualResetEvent se = sess.StopEvt; if (se != null) se.Set(); } catch { }
+        bool joined = false;
+        if (sess.Worker != null) {
+            try { joined = sess.Worker.Join(initSignaled ? 500 : 300); } catch { }
+        } else {
+            joined = true;
+        }
+        bool disposeNow = joined;
+        if (!disposeNow) {
+            lock (_recSync) {
+                if (sess.WorkerDone) disposeNow = true;
+                else sess.Abandoned = true;
+            }
+        }
+        if (disposeNow) sess.DisposeResources();
+    }
+
+    private static RecSession LaunchWasapiRecSession(bool loopback, long recGen) {
         RecSession sess = new RecSession {
             RecGen = recGen,
             InitEvt = new ManualResetEvent(false),
@@ -390,7 +493,9 @@ public static partial class VoiceWinShim {
                 }
                 sess.InitOk = true;
                 initNotified = true;
-                try { sess.InitEvt.Set(); } catch { }
+                try { ManualResetEvent ie = sess.InitEvt; if (ie != null) ie.Set(); } catch { }
+                sess.InitDone = true;
+                if (_mainTid != 0) PostThreadMessage(_mainTid, WM_APP_WAKE, IntPtr.Zero, IntPtr.Zero);
                 int reopenCount = 0;
                 while (sess.Run && !sess.StopEvt.WaitOne(10)) {
                     bool gotFrames;
@@ -508,6 +613,8 @@ public static partial class VoiceWinShim {
                 if (en != null) { try { Marshal.ReleaseComObject(en); } catch { } }
                 if (!initNotified) {
                     try { ManualResetEvent ie = sess.InitEvt; if (ie != null) ie.Set(); } catch { }
+                    sess.InitDone = true;
+                    if (_mainTid != 0) PostThreadMessage(_mainTid, WM_APP_WAKE, IntPtr.Zero, IntPtr.Zero);
                 }
                 bool disposeSelf = false;
                 lock (_recSync) {
@@ -519,44 +626,96 @@ public static partial class VoiceWinShim {
         });
         sess.Worker = t;
         t.IsBackground = true; t.SetApartmentState(ApartmentState.MTA); t.Start();
-        long waitStartTick = Stopwatch.GetTimestamp();
-        bool initSignaled = false;
-        bool waitAborted = false;
-        while (true) {
-            if (sess.InitEvt.WaitOne(15)) { initSignaled = true; break; }
-            MSG pm;
-            PeekMessage(out pm, IntPtr.Zero, 0, 0, 0);
-            if (StdinClosed || HasPendingStopOrQuitCmd()) { waitAborted = true; break; }
-            if (ElapsedStopwatchMs(waitStartTick, Stopwatch.GetTimestamp()) >= 7000L) break;
+        return sess;
+    }
+
+    public static bool HasPendingRecStartUpdate() {
+        PendingRecStart p = _pendingRecStart;
+        if (p == null) return false;
+        if (StdinClosed) return true;
+        RecSession sess = p.Session;
+        if (sess == null || sess.InitDone) return true;
+        return ElapsedStopwatchMs(p.StartTick, Stopwatch.GetTimestamp()) >= WasapiStartupInitTimeoutMs;
+    }
+
+    public static bool AbortPendingStartIfMatching(long recGen, out int abortedSeqId, out string abortedError) {
+        abortedSeqId = 0;
+        abortedError = "";
+        PendingRecStart pending = null;
+        lock (_recSync) {
+            PendingRecStart cur = _pendingRecStart;
+            if (cur != null && (recGen <= 0L || cur.RecGen <= 0L || cur.RecGen == recGen)) {
+                pending = cur;
+                _pendingRecStart = null;
+            }
         }
-        if (initSignaled && sess.InitOk && !waitAborted && !StdinClosed && !HasPendingStopOrQuitCmd()) {
+        if (pending == null) return false;
+        StopRecStartWatchdog();
+        RecSession sess = pending.Session;
+        bool initDone = (sess != null && sess.InitDone);
+        AbortPendingSession(sess, initDone);
+        abortedSeqId = pending.SeqId;
+        abortedError = (sess != null && !string.IsNullOrEmpty(sess.Err)) ? sess.Err : "mic_busy:wasapi_aborted";
+        return true;
+    }
+
+    public static void BeginStartRecording(bool loopback, long recGen, int seqId, out bool abortedPrev, out int abortedSeqId, out string abortedError) {
+        abortedPrev = AbortPendingStartIfMatching(0L, out abortedSeqId, out abortedError);
+        int dummyBytes; string dummyErr;
+        StopRecording(0L, out dummyBytes, out dummyErr, false);
+        ReleaseStoppedRecording(0L);
+        RecSession sess = LaunchWasapiRecSession(loopback, recGen);
+        PendingRecStart pending = new PendingRecStart {
+            Session = sess,
+            SeqId = seqId,
+            RecGen = recGen,
+            StartTick = Stopwatch.GetTimestamp()
+        };
+        lock (_recSync) {
+            _pendingRecStart = pending;
+        }
+        ArmRecStartWatchdog();
+    }
+
+    public static bool TryCompletePendingStart(out int seqId, out bool ok, out string error) {
+        seqId = 0;
+        ok = false;
+        error = "";
+        PendingRecStart pending = _pendingRecStart;
+        if (pending == null) return false;
+        RecSession sess = pending.Session;
+        bool initDone = (sess == null || sess.InitDone);
+        bool waitAborted = StdinClosed;
+        bool timedOut = (!initDone && !waitAborted) && (ElapsedStopwatchMs(pending.StartTick, Stopwatch.GetTimestamp()) >= WasapiStartupInitTimeoutMs);
+        if (!initDone && !waitAborted && !timedOut) return false;
+
+        lock (_recSync) {
+            if (!object.ReferenceEquals(_pendingRecStart, pending)) return false;
+            _pendingRecStart = null;
+        }
+        StopRecStartWatchdog();
+        seqId = pending.SeqId;
+
+        if (initDone && sess != null && sess.InitOk && !waitAborted && !StdinClosed) {
             lock (_recSync) {
                 if (sess.InitEvt != null) { try { sess.InitEvt.Dispose(); } catch { } sess.InitEvt = null; }
                 _recSess = sess;
             }
+            ok = true;
             error = "";
             return true;
         }
-        sess.Run = false;
-        try { sess.StopEvt.Set(); } catch { }
-        bool joined = false;
-        try { joined = t.Join(initSignaled ? 500 : 300); } catch { }
-        bool disposeNow = joined;
-        if (!disposeNow) {
-            lock (_recSync) {
-                if (sess.WorkerDone) disposeNow = true;
-                else sess.Abandoned = true;
-            }
-        }
-        if (disposeNow) sess.DisposeResources();
-        if (!initSignaled && !waitAborted) {
+
+        AbortPendingSession(sess, initDone);
+        if (timedOut) {
             error = "mic_busy:wasapi_init_timeout";
-        } else if (waitAborted && string.IsNullOrEmpty(sess.Err)) {
+        } else if (waitAborted && (sess == null || string.IsNullOrEmpty(sess.Err))) {
             error = "mic_busy:wasapi_aborted";
         } else {
-            error = string.IsNullOrEmpty(sess.Err) ? "mic_busy:wasapi_init_failed" : sess.Err;
+            error = (sess == null || string.IsNullOrEmpty(sess.Err)) ? "mic_busy:wasapi_init_failed" : sess.Err;
         }
-        return false;
+        ok = false;
+        return true;
     }
 
     public static byte[] StopRecording(out string error) {
@@ -584,6 +743,8 @@ public static partial class VoiceWinShim {
     }
 
     public static byte[] StopRecording(long recGen, out int pcmBytes, out string error, bool retainSlot = true) {
+        int unusedAbortedSeq; string unusedAbortedErr;
+        AbortPendingStartIfMatching(recGen, out unusedAbortedSeq, out unusedAbortedErr);
         RecSession sess;
         StoppedRecSlot cached = null;
         lock (_recSync) {
