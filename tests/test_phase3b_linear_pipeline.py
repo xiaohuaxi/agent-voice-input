@@ -33,7 +33,7 @@ from agent_voice_input.config import (  # noqa: E402
 )
 from agent_voice_input.daemon import VoiceInputDaemon  # noqa: E402
 from agent_voice_input.daemon_pipeline import PIPELINE_MAX_CONCURRENCY  # noqa: E402
-from agent_voice_input.http_transport import make_rate_pacer_key  # noqa: E402
+from agent_voice_input.http_retry import make_rate_pacer_key  # noqa: E402
 from agent_voice_input.hud import (  # noqa: E402
     STARTING_MIC_HUD_COPY,
     MainHudState,

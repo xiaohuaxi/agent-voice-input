@@ -1,0 +1,574 @@
+"""HTTP failure classification, Retry-After backoff, and adaptive per-credential rate pacing."""
+from __future__ import annotations
+
+import contextlib
+from dataclasses import dataclass, field
+import datetime
+import email.utils
+import hashlib
+import math
+import random
+import re
+import threading
+import time
+from typing import Any, Callable, Iterator, Mapping
+import urllib.parse
+
+from .cancel import CancelToken, combine_cancel_check, sleep_cooperative
+
+
+def _header_ci(headers: Mapping[str, str], name: str) -> str:
+    target = name.lower()
+    if target in headers:
+        return str(headers[target] or "").strip()
+    for k, v in headers.items():
+        if k.lower() == target:
+            return str(v or "").strip()
+    return ""
+
+
+def parse_retry_after(
+    headers: Mapping[str, str], *, now_epoch: float | None = None
+) -> float | None:
+    """Parse standard ``Retry-After`` (seconds or HTTP-date) or ``Retry-After-Ms`` header."""
+    raw_ms = _header_ci(headers, "retry-after-ms")
+    if raw_ms:
+        try:
+            ms_val = float(raw_ms)
+            if math.isfinite(ms_val) and ms_val >= 0:
+                return ms_val / 1000.0
+        except ValueError:
+            pass
+
+    raw = _header_ci(headers, "retry-after")
+    if not raw:
+        return None
+    try:
+        sec_val = float(raw)
+        if math.isfinite(sec_val) and sec_val >= 0:
+            return sec_val
+    except ValueError:
+        pass
+    try:
+        dt = email.utils.parsedate_to_datetime(raw)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=datetime.timezone.utc)
+        ref = time.time() if now_epoch is None else now_epoch
+        return max(0.0, dt.timestamp() - ref)
+    except Exception:
+        return None
+
+
+_NON_RETRYABLE_HTTP_STATUSES = frozenset({400, 401, 402, 403, 404, 405, 410, 413, 415, 422})
+
+
+def _is_transient_http_status(status: int) -> bool:
+    return status in (408, 425, 500, 502, 503, 504) or (520 <= status <= 529)
+
+
+def _is_doubao_rate_limit(status: int, api_code: str, api_msg: str) -> tuple[bool, bool]:
+    """Return ``(is_rate_limit, is_concurrency_limit)`` for Doubao AUC responses."""
+    if api_code in ("45000131", "45000030"):
+        return False, False
+    low = api_msg.lower()
+    if any(
+        perm in low
+        for perm in (
+            "lifetime",
+            "package exhausted",
+            "trial quota exhausted",
+            "arrearage",
+            "overdue",
+        )
+    ):
+        return False, False
+    is_conc = "concurrency" in low or "concurrent" in low
+    if status == 429:
+        return True, is_conc
+    if any(
+        pat in low
+        for pat in (
+            "quota exceeded for types: qps",
+            "quota exceeded for types: concurrency",
+            "qps limit",
+            "exceeded qps",
+            "qps exceeded",
+            "concurrency limit",
+            "concurrent limit",
+            "too many requests",
+            "rate limit",
+            "ratelimit",
+            "request too frequent",
+            "too frequent",
+        )
+    ):
+        return True, is_conc
+    return False, False
+
+
+def classify_http_failure(
+    provider: str,
+    status: int,
+    headers: Mapping[str, str],
+    data: Mapping[str, Any] | None = None,
+    *,
+    non_json: bool = False,
+    api_code: str = "",
+    api_msg: str = "",
+) -> tuple[str, float | None, bool]:
+    """Classify an HTTP/vendor failure into ``('rate_limit' | 'transient' | 'never', retry_after, is_conc)``."""
+    prov = provider.strip().lower()
+    retry_after = parse_retry_after(headers)
+
+    if non_json:
+        if status == 429:
+            return "rate_limit", retry_after, False
+        if status in _NON_RETRYABLE_HTTP_STATUSES:
+            return "never", None, False
+        if status == 200 or _is_transient_http_status(status):
+            return "transient", retry_after, False
+        return "never", None, False
+
+    payload = data if isinstance(data, Mapping) else {}
+
+    if prov == "doubao":
+        is_rl, is_conc = _is_doubao_rate_limit(status, api_code, api_msg)
+        if is_rl:
+            return "rate_limit", retry_after, is_conc
+        if api_code == "45000131":
+            return "never", None, False
+        if api_code == "55000031" or api_code.startswith("550"):
+            return "transient", retry_after, False
+        if _is_transient_http_status(status):
+            return "transient", retry_after, False
+        return "never", None, False
+
+    if prov == "dashscope":
+        raw_err = payload.get("error")
+        err_dict = raw_err if isinstance(raw_err, Mapping) else {}
+        code_str = str(
+            api_code or payload.get("code") or err_dict.get("code") or err_dict.get("type") or ""
+        ).strip()
+        msg_str = str(
+            api_msg or payload.get("message") or err_dict.get("message") or ""
+        ).lower()
+        code_low = code_str.lower()
+        if any(
+            perm in code_low or perm in msg_str
+            for perm in ("arrearage", "allocationquota", "freetieronly", "invalidapikey")
+        ):
+            return "never", None, False
+        is_conc = "concurrency" in code_low or "concurrency" in msg_str
+        if (
+            status == 429
+            or code_low.startswith("throttling")
+            or "rate_limit" in code_low
+            or "ratelimit" in code_low
+            or "requests rate limit" in msg_str
+        ):
+            return "rate_limit", retry_after, is_conc
+        if (
+            _is_transient_http_status(status)
+            or code_low.startswith(("internalerror", "serviceunavailable", "modelunavailable"))
+            or "system error" in msg_str
+        ):
+            return "transient", retry_after, False
+        return "never", None, False
+
+    if prov == "gemini":
+        pf = payload.get("promptFeedback")
+        if isinstance(pf, Mapping) and pf.get("blockReason"):
+            return "never", None, False
+        raw_err = payload.get("error")
+        err_dict = raw_err if isinstance(raw_err, Mapping) else {}
+        g_status = str(err_dict.get("status") or "").strip().upper()
+        g_code = err_dict.get("code")
+        g_msg = str(err_dict.get("message") or "").lower()
+        if g_status in (
+            "INVALID_ARGUMENT",
+            "PERMISSION_DENIED",
+            "UNAUTHENTICATED",
+            "NOT_FOUND",
+            "FAILED_PRECONDITION",
+        ):
+            return "never", None, False
+        if "billing" in g_msg or "limit: 0" in g_msg:
+            return "never", None, False
+        if status == 429 or g_code == 429 or g_status == "RESOURCE_EXHAUSTED":
+            return "rate_limit", retry_after, ("concurrent" in g_msg)
+        if (
+            _is_transient_http_status(status)
+            or g_code in (500, 502, 503, 504)
+            or g_status in ("UNAVAILABLE", "INTERNAL", "DEADLINE_EXCEEDED")
+        ):
+            return "transient", retry_after, False
+        return "never", None, False
+
+    # OpenRouter / OpenAI / Groq / SiliconFlow / Volcengine Ark / OpenAI-compatible
+    raw_err = payload.get("error")
+    choices = payload.get("choices")
+    choice0 = (
+        choices[0]
+        if isinstance(choices, list) and choices and isinstance(choices[0], Mapping)
+        else {}
+    )
+    if not raw_err and isinstance(choice0.get("error"), Mapping):
+        raw_err = choice0.get("error")
+    err_dict = raw_err if isinstance(raw_err, Mapping) else {}
+    err_code = err_dict.get("code")
+    err_type = str(err_dict.get("type") or "").strip().lower()
+    err_msg = str(err_dict.get("message") or raw_err or "").lower()
+    meta = err_dict.get("metadata")
+    meta_type = str(meta.get("error_type") or "").strip().lower() if isinstance(meta, Mapping) else ""
+    finish_reason = str(choice0.get("finish_reason") or "").strip().lower()
+
+    if status == 402 or err_code == 402:
+        return "never", None, False
+    if (
+        str(err_code).lower() == "insufficient_quota"
+        or err_type == "insufficient_quota"
+        or "check your plan and billing" in err_msg
+    ):
+        return "never", None, False
+    if err_code in _NON_RETRYABLE_HTTP_STATUSES or err_type in (
+        "invalid_request_error",
+        "authentication_error",
+        "permission_error",
+        "not_found_error",
+    ):
+        return "never", None, False
+
+    is_conc = "concurrency" in err_msg or "concurrent" in err_msg
+    if (
+        status == 429
+        or err_code == 429
+        or "rate_limit" in err_type
+        or "rate_limit" in meta_type
+        or "throttl" in err_type
+        or str(err_code).lower() in ("rate_limit_exceeded", "server_overloaded")
+    ):
+        return "rate_limit", retry_after, is_conc
+
+    if (
+        _is_transient_http_status(status)
+        or (isinstance(err_code, int) and _is_transient_http_status(err_code))
+        or meta_type in ("provider_overloaded", "provider_unavailable", "server", "timeout")
+        or err_type in ("server_error", "internal_error", "service_unavailable", "timeout")
+        or (finish_reason == "error" and status == 200)
+    ):
+        return "transient", retry_after, False
+
+    return "never", None, False
+
+
+_HTTP_CAT_PARAM_ERR_RE = re.compile(
+    r"(?i)\b(?:unsupported|invalid|unknown)\s+(?:\w+\s+)?(?:parameter|param|value|argument|field|option|header|setting|config)\b"
+)
+_HTTP_CAT_MODEL_UNSUPPORTED_RE = re.compile(
+    r"(?i)(?:model_not_found|model_not_supported|invalid_model|unknown_model|unsupported_model"
+    r"|model_not_allowed|model_not_enabled|model_not_available|model_unavailable"
+    r"|\b(?:invalid|unknown|unsupported|unavailable|unrecognized|disallowed|no\s+such)\s+(?:the\s+)?model\b"
+    r"(?!\s+(?:parameter|param|value|argument|field|option|setting|config)\b)"
+    r"|\bmodel\b(?!\s+(?:parameter|param|value|argument|field|option|setting|config)\b)"
+    r"[^:;\n]{0,80}?(?:does\s+not\s+exist|is\s+not\s+found|not\s+found"
+    r"|is\s+not\s+supported|not\s+supported|is\s+unsupported|unsupported"
+    r"|is\s+invalid|is\s+unknown|is\s+unrecognized"
+    r"|is\s+not\s+allowed|not\s+allowed|is\s+not\s+enabled|not\s+enabled"
+    r"|is\s+not\s+available|not\s+available|is\s+unavailable|unavailable"
+    r"|(?:do\s+not|don't)\s+have\s+access|no\s+access)"
+    r"|(?:(?:do\s+not|don't)\s+have\s+access|no\s+access)\s+to\s+(?:the\s+)?model\b)"
+)
+
+
+def classify_http_error_category(
+    status: int,
+    *,
+    non_json: bool = False,
+    error_code: str = "",
+    error_type: str = "",
+    error_message: str = "",
+    retry_kind: str = "",
+) -> str:
+    """Map an upstream HTTP/API failure to a bounded, prose-free diagnostic category."""
+    if non_json:
+        if status == 401:
+            return "unauthorized"
+        if status == 402:
+            return "quota_exceeded"
+        if status == 403:
+            return "forbidden"
+        if status == 404:
+            return "not_found"
+        if status == 413:
+            return "payload_too_large"
+        if status == 429:
+            return "rate_limited"
+        if status in (408, 504):
+            return "timeout"
+        if status >= 500:
+            return "server_error"
+        return "non_json"
+
+    code_low = str(error_code or "").strip().lower()
+    type_low = str(error_type or "").strip().lower()
+    msg_low = str(error_message or "").strip().lower()
+    combined = f"{code_low} {type_low} {msg_low}"
+
+    if (
+        status == 401
+        or code_low in ("invalid_api_key", "authentication_error", "unauthenticated", "invalidapikey")
+        or type_low == "authentication_error"
+    ):
+        return "unauthorized"
+    if status == 402 or any(
+        tok in combined
+        for tok in (
+            "insufficient_quota",
+            "quota_exceeded",
+            "arrearage",
+            "allocationquota",
+            "freetieronly",
+            "insufficient_balance",
+            "check your plan and billing",
+            "billing",
+            "credit",
+        )
+    ):
+        return "quota_exceeded"
+    if code_low in (
+        "model_not_found",
+        "model_not_supported",
+        "invalid_model",
+        "unknown_model",
+        "unsupported_model",
+        "model_not_allowed",
+        "model_not_enabled",
+        "model_not_available",
+        "model_unavailable",
+    ) or (
+        status in (200, 400, 404)
+        and not _HTTP_CAT_PARAM_ERR_RE.search(combined)
+        and _HTTP_CAT_MODEL_UNSUPPORTED_RE.search(combined)
+    ):
+        return "model_not_found"
+    if (
+        status == 403
+        or code_low in ("permission_denied", "forbidden")
+        or type_low == "permission_error"
+    ):
+        return "forbidden"
+    if (
+        status == 429
+        or retry_kind == "rate_limit"
+        or any(
+            tok in combined
+            for tok in (
+                "rate_limit",
+                "ratelimit",
+                "throttling",
+                "resource_exhausted",
+                "too_many_requests",
+                "too many requests",
+            )
+        )
+    ):
+        return "rate_limited"
+    if any(
+        tok in combined
+        for tok in ("context_length_exceeded", "maximum context length", "token limit")
+    ):
+        return "context_length_exceeded"
+    if status == 413:
+        return "payload_too_large"
+    if status == 404 or code_low == "not_found" or type_low == "not_found_error":
+        return "not_found"
+    if (
+        status == 400
+        or code_low in ("invalid_request_error", "invalid_argument", "bad_request")
+        or type_low == "invalid_request_error"
+    ):
+        return "bad_request"
+    if (
+        status in (408, 504)
+        or code_low in ("deadline_exceeded", "timeout")
+        or type_low == "timeout"
+    ):
+        return "timeout"
+    if (
+        status >= 500
+        or code_low
+        in ("internal", "unavailable", "server_error", "internal_error", "service_unavailable")
+        or type_low in ("server_error", "internal_error", "service_unavailable")
+        or retry_kind == "transient"
+    ):
+        return "server_error"
+    return "upstream_error"
+
+
+def format_http_error_summary(status: int, category: str, *, prefix: str = "") -> str:
+    """Format a prose-free diagnostic HTTP failure summary ``[prefix ]HTTP <status> (<category>)``."""
+    lead = f"{prefix.strip()} " if prefix and prefix.strip() else ""
+    return f"{lead}HTTP {status} ({category})"
+
+
+def compute_retry_delay(
+    retry_kind: str,
+    retry_index: int,
+    *,
+    retry_after_sec: float | None = None,
+    rand_fn: Callable[[], float] = random.random,
+) -> float:
+    """Compute equal-jitter backoff delay for 1-based ``retry_index`` honoring ``Retry-After``."""
+    idx = max(1, int(retry_index))
+    u = max(0.0, min(1.0, float(rand_fn())))
+    if retry_kind == "rate_limit":
+        cap = min(8.0, float(2**idx))
+    else:
+        cap = min(2.0, 0.25 * float(2 ** (idx - 1)))
+    jittered = cap * (0.5 + 0.5 * u)
+    if retry_after_sec is not None and retry_after_sec > 0:
+        return max(jittered, float(retry_after_sec))
+    return jittered
+
+
+@dataclass
+class _PacerBucket:
+    next_allowed_at: float = 0.0
+    cooldown_until: float = 0.0
+    serialize_until: float = 0.0
+    min_interval_sec: float = 0.55
+    inflight_lock: threading.Lock = field(default_factory=threading.Lock)
+
+
+class _ProviderRatePacer:
+    """Lightweight per-credential request pacer activated ONLY after a real rate-limit event."""
+
+    DEFAULT_MIN_INTERVAL_SEC = 0.55
+    DEFAULT_COOLDOWN_SEC = 60.0
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._buckets: dict[str, _PacerBucket] = {}
+
+    def reset(self) -> None:
+        with self._lock:
+            self._buckets.clear()
+
+    def note_rate_limit(
+        self,
+        key: str,
+        *,
+        now: float,
+        retry_after_sec: float | None = None,
+        is_concurrency: bool = False,
+        min_interval_sec: float = DEFAULT_MIN_INTERVAL_SEC,
+        cooldown_sec: float = DEFAULT_COOLDOWN_SEC,
+    ) -> None:
+        if not key:
+            return
+        with self._lock:
+            b = self._buckets.get(key)
+            if b is None:
+                b = _PacerBucket()
+                self._buckets[key] = b
+            b.min_interval_sec = max(b.min_interval_sec, float(min_interval_sec))
+            b.cooldown_until = max(b.cooldown_until, now + float(cooldown_sec))
+            if is_concurrency:
+                b.serialize_until = max(b.serialize_until, now + float(cooldown_sec))
+            floor_wait = float(retry_after_sec) if (retry_after_sec and retry_after_sec > 0) else b.min_interval_sec
+            b.next_allowed_at = max(b.next_allowed_at, now + floor_wait)
+
+    @contextlib.contextmanager
+    def guard(
+        self,
+        key: str,
+        *,
+        deadline: float | None,
+        clock_fn: Callable[[], float],
+        sleep_fn: Callable[[float], None],
+        is_cancelled: Callable[[], bool] | None = None,
+        cancel_token: CancelToken | None = None,
+    ) -> Iterator[bool]:
+        if not key:
+            yield False
+            return
+        eff_cancelled = combine_cancel_check(is_cancelled, cancel_token)
+        now = clock_fn()
+        with self._lock:
+            b = self._buckets.get(key)
+            if b is None or (now >= b.cooldown_until and now >= b.serialize_until):
+                b = None
+            else:
+                need_serial = now < b.serialize_until
+                inflight_lock = b.inflight_lock
+        if b is None:
+            yield False
+            return
+
+        acquired_serial = False
+        waited = False
+        if need_serial:
+            t_lock = clock_fn()
+            if eff_cancelled is not None or (deadline is not None and clock_fn is time.monotonic):
+                while True:
+                    if eff_cancelled is not None and eff_cancelled():
+                        yield False
+                        return
+                    if deadline is not None and clock_fn is time.monotonic:
+                        rem_lock = deadline - clock_fn()
+                        if rem_lock <= 0:
+                            raise TimeoutError("rate-limit concurrency queue exceeded timeout budget")
+                        step_to = min(0.05, rem_lock) if eff_cancelled is not None else max(0.005, rem_lock)
+                    else:
+                        step_to = 0.05
+                    if inflight_lock.acquire(timeout=max(0.002, step_to)):
+                        acquired_serial = True
+                        break
+                    if deadline is not None and clock_fn is time.monotonic and (deadline - clock_fn()) <= 0:
+                        raise TimeoutError("rate-limit concurrency queue exceeded timeout budget")
+            else:
+                inflight_lock.acquire()
+                acquired_serial = True
+            waited = (clock_fn() - t_lock) > 0.001
+
+        try:
+            with self._lock:
+                now2 = clock_fn()
+                if now2 < b.cooldown_until:
+                    slot_at = max(now2, b.next_allowed_at)
+                    if deadline is not None and slot_at >= deadline:
+                        raise TimeoutError("rate-limit pacing exceeded remaining timeout budget")
+                    b.next_allowed_at = slot_at + b.min_interval_sec
+                    wait_sec = max(0.0, slot_at - now2)
+                else:
+                    wait_sec = 0.0
+            if wait_sec > 0:
+                waited = True
+                sleep_cooperative(
+                    wait_sec,
+                    sleep_fn=sleep_fn,
+                    is_cancelled=eff_cancelled,
+                    cancel_token=cancel_token,
+                )
+            yield waited
+        finally:
+            if acquired_serial:
+                inflight_lock.release()
+
+
+def make_rate_pacer_key(provider_name: str, base_url: str, secret: str = "") -> str:
+    raw_url = base_url.strip()
+    try:
+        host = (urllib.parse.urlsplit(raw_url).netloc or raw_url).lower()
+    except ValueError:
+        host = raw_url.lower()
+    fp = hashlib.sha256(secret.encode("utf-8")).hexdigest()[:12] if secret else "anon"
+    return f"{provider_name.strip().lower()}|{host}|{fp}"
+
+
+_RATE_PACER = _ProviderRatePacer()
+
+
+def reset_rate_limit_pacers() -> None:
+    """Clear process-local adaptive rate-limit pacer state (used in unit tests)."""
+    _RATE_PACER.reset()

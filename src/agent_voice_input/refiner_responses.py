@@ -25,6 +25,7 @@ import urllib.request
 import uuid
 
 from . import __version__
+from .cancel import CancelToken, combine_cancel_check as _combine_cancel_check
 from .config import (
     CODEX_PUBLIC_FALLBACK_MODELS,
     CODEX_SUBSCRIPTION_BASE_URL,
@@ -44,8 +45,13 @@ from .config import (
     resolve_deepseek_endpoint_url,
     validate_effort_value,
 )
+from .http_retry import (
+    classify_http_error_category,
+    classify_http_failure,
+    format_http_error_summary,
+    make_rate_pacer_key,
+)
 from .http_transport import (
-    CancelToken,
     DEFAULT_CONNECT_TIMEOUT_SEC,
     DEFAULT_MAX_RESPONSE_BYTES,
     DEFAULT_MAX_SSE_LINE_BYTES,
@@ -57,7 +63,6 @@ from .http_transport import (
     _KeepAlivePool,
     _can_reuse_pooled_conn,
     _close_quietly,
-    _combine_cancel_check,
     _get_proxies_from_env,
     _is_idle_socket_stale,
     _proxy_bypass_no_dns,
@@ -67,11 +72,7 @@ from .http_transport import (
     _select_system_proxy_url,
     _unregister_conn_abort,
     _validate_request_url,
-    classify_http_error_category,
-    classify_http_failure,
     classify_transport_error,
-    format_http_error_summary,
-    make_rate_pacer_key,
     make_urllib_http_transport,
 )
 from .llm_common import (

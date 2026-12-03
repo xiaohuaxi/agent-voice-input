@@ -42,6 +42,7 @@ from .asr_base import (
     effective_single_hop_timeout_sec,
 )
 from .asr_doubao import DoubaoAsrProvider
+from .cancel import CancelToken, combine_cancel_check as _combine_cancel_check
 from .config import (
     DASHSCOPE_COMPAT_BASE_URL,
     DASHSCOPE_NATIVE_MULTIMODAL_URL,
@@ -65,15 +66,15 @@ from .hotwords import (
     order_stage2_entries,
     project_stage1_hotwords,
 )
-from .http_transport import (
-    CancelToken,
-    HttpRequest,
-    HttpTransport,
-    _combine_cancel_check,
-    _is_loopback_url,
+from .http_retry import (
     classify_http_error_category,
     format_http_error_summary,
     make_rate_pacer_key,
+)
+from .http_transport import (
+    HttpRequest,
+    HttpTransport,
+    _is_loopback_url,
 )
 from .llm_common import (
     AsrContext,

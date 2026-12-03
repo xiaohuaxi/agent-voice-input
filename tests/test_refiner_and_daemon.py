@@ -24,10 +24,10 @@ def _is_ci() -> bool:
     )
 
 from agent_voice_input.asr_base import AsrError, BaseAsrProvider  # noqa: E402
+from agent_voice_input.http_retry import reset_rate_limit_pacers  # noqa: E402
 from agent_voice_input.http_transport import (  # noqa: E402
     HttpRequest,
     HttpResponse,
-    reset_rate_limit_pacers,
 )
 from agent_voice_input.llm_common import AsrContext, AsrResult  # noqa: E402
 from agent_voice_input.audio_proc import pack_pcm16_mono_wav  # noqa: E402
@@ -1338,7 +1338,7 @@ class RefinerProtocolAndFallbackTests(unittest.TestCase):
 
         # 4. Refiner hitting _RATE_PACER queue timeout from a prior 429 Retry-After MUST gracefully
         #    fall back to asr_draft instead of raising an unhandled TimeoutError!
-        from agent_voice_input.http_transport import _RATE_PACER, make_rate_pacer_key
+        from agent_voice_input.http_retry import _RATE_PACER, make_rate_pacer_key
 
         reset_rate_limit_pacers()
         oai_key = env["OPENAI_API_KEY"]
@@ -8749,7 +8749,7 @@ class V092aInflightCancelAndConcurrentStage2Tests(unittest.TestCase):
 
     def test_hold_cancel_full_state_matrix_layered_yield_and_pre_paste_intercept(self) -> None:
         from agent_voice_input.audio_proc import list_failed_audios
-        from agent_voice_input.http_transport import sleep_cooperative
+        from agent_voice_input.cancel import sleep_cooperative
         from agent_voice_input.refiner_core import BaseRefiner
 
         refine_entered = threading.Event()

@@ -44,10 +44,10 @@ from agent_voice_input.daemon_pipeline import (  # noqa: E402
     build_pipeline_summary,
     sanitize_model_display,
 )
+from agent_voice_input.http_retry import classify_http_error_category  # noqa: E402
 from agent_voice_input.http_transport import (  # noqa: E402
     HttpRequest,
     HttpResponse,
-    classify_http_error_category,
 )
 from agent_voice_input.hud import format_refiner_fallback_hud_text  # noqa: E402
 from agent_voice_input.linux_env import LinuxSession  # noqa: E402

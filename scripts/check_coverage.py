@@ -65,6 +65,7 @@ TIER_2_MODULES: tuple[str, ...] = (
     "control_ipc",
     "daemon_pipeline",
     "diagnose",
+    "http_retry",
     "http_transport",
     "session_model",
     "session_discovery",

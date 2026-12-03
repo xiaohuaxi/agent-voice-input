@@ -28,6 +28,7 @@ from ._remote_probe import (
     SESSION_REF_HEADER_BODY,
     SESSION_REF_SUFFIX,
 )
+from .cancel import CancelToken, combine_cancel_check as _combine_cancel_check
 from .config import (
     Config,
     ConfigError,
@@ -39,7 +40,7 @@ from .config import (
     resolve_credentials,
     validate_effort_value,
 )
-from .http_transport import CancelToken, _combine_cancel_check, make_rate_pacer_key
+from .http_retry import make_rate_pacer_key
 from .llm_common import AsrResult, _EMPTY_USAGE, _TokenUsageTuple, _opt_int
 from .refiner_core import (
     BaseRefiner,

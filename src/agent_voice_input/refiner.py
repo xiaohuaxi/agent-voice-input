@@ -22,14 +22,16 @@ from .config import (
     select_refiner_provider,
     validate_effort_value,
 )
+from .http_retry import (
+    classify_http_error_category,
+    classify_http_failure,
+    format_http_error_summary,
+)
 from .http_transport import (
     CancelToken,
     HttpRequest,
     HttpResponse,
     HttpTransport,
-    classify_http_error_category,
-    classify_http_failure,
-    format_http_error_summary,
 )
 from .llm_common import (
     AsrResult,

@@ -193,6 +193,17 @@ class CancelToken:
             self._events.discard(ev)
 
 
+def combine_cancel_check(
+    is_cancelled: Callable[[], bool] | None,
+    cancel_token: CancelToken | None,
+) -> Callable[[], bool] | None:
+    if cancel_token is None:
+        return is_cancelled
+    if is_cancelled is None:
+        return cancel_token.is_cancelled
+    return lambda: cancel_token.is_cancelled() or is_cancelled()
+
+
 def sleep_cooperative(
     seconds: float,
     cancel_token: CancelToken | None = None,

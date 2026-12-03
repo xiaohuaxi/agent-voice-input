@@ -538,6 +538,16 @@ class TestModuleImportDagAndProbeIsolation(unittest.TestCase):
                 edges["session_discovery"],
                 f"session_discovery.py must not import {forbidden_sd_dep}",
             )
+        self.assertEqual(
+            edges["http_retry"],
+            {"cancel"},
+            "http_retry.py must depend solely on cancel.py (zero dependency on http_transport.py)",
+        )
+        self.assertNotIn(
+            "http_retry",
+            edges["http_transport"],
+            "http_transport.py must not import http_retry (parallel layers)",
+        )
         self.assertNotIn(
             "session_ctx",
             edges["session_registry"],
@@ -676,7 +686,7 @@ class TestModuleImportDagAndProbeIsolation(unittest.TestCase):
             "sys.stdin = __import__('io').StringIO('{}'); "
             "rc = main(['session-hook', '--cli', 'claude', '--quiet']); "
             "assert rc == 0; "
-            "heavy = [m for m in ('asr_base', 'asr_doubao', 'asr_providers', 'refiner_core', 'refiner_agy', 'refiner_responses', 'refiner', 'daemon', 'control_ipc', 'daemon_pipeline', 'http_transport', "
+            "heavy = [m for m in ('asr_base', 'asr_doubao', 'asr_providers', 'refiner_core', 'refiner_agy', 'refiner_responses', 'refiner', 'daemon', 'control_ipc', 'daemon_pipeline', 'http_retry', 'http_transport', "
             "'platform_common', 'ffmpeg_recorder', 'platform_wsl', 'platform_macos', 'platform_linux', 'linux_hotkeys', 'audio_proc', 'hud', 'prompts', "
             "'workspace_ctx', 'workspace_agy', 'workspace_codex', 'workspace_claude', "
             "'session_model', 'session_discovery', 'session_registry', 'session_ctx', "
@@ -807,7 +817,8 @@ class TestModuleImportDagAndProbeIsolation(unittest.TestCase):
                 "'agent_voice_input.cli_hotwords', 'agent_voice_input.cli_doctor', "
                 "'agent_voice_input.cli_setup', 'agent_voice_input.cli_run', "
                 "'agent_voice_input.config', 'agent_voice_input.daemon', "
-                "'agent_voice_input.control_ipc', 'agent_voice_input.platform_common', "
+                "'agent_voice_input.control_ipc', 'agent_voice_input.http_retry', "
+                "'agent_voice_input.http_transport', 'agent_voice_input.platform_common', "
                 "'agent_voice_input.ffmpeg_recorder', 'agent_voice_input.platform_linux', "
                 "'agent_voice_input.linux_hotkeys', 'agent_voice_input.asr_base', "
                 "'agent_voice_input.asr_doubao', 'agent_voice_input.asr_providers', "

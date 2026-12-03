@@ -18,21 +18,25 @@ from ._remote_probe import (
     SESSION_REF_HEADER_BODY,
     SESSION_REF_SUFFIX,
 )
-from .cancel import OperationCancelled
-from .config import Config, ProviderCredentials, redact_secrets, resolve_credentials
-from .http_transport import (
+from .cancel import (
     CancelToken,
+    OperationCancelled,
+    combine_cancel_check as _combine_cancel_check,
+    sleep_cooperative,
+)
+from .config import Config, ProviderCredentials, redact_secrets, resolve_credentials
+from .http_retry import (
+    _RATE_PACER,
+    compute_retry_delay,
+    make_rate_pacer_key,
+)
+from .http_transport import (
     HttpRequest,
     HttpResponse,
     HttpTransport,
-    _RATE_PACER,
-    _combine_cancel_check,
     _is_loopback_url,
     classify_transport_error,
-    compute_retry_delay,
-    make_rate_pacer_key,
     make_urllib_http_transport,
-    sleep_cooperative,
     urllib_http_transport,
 )
 from .llm_common import (

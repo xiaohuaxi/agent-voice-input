@@ -31,6 +31,10 @@ from agent_voice_input.asr_providers import (  # noqa: E402
 )
 from agent_voice_input.audio_proc import pack_pcm16_mono_wav  # noqa: E402
 from agent_voice_input.config import Config, ConfigError, resolve_credentials  # noqa: E402
+from agent_voice_input.http_retry import (  # noqa: E402
+    parse_retry_after,
+    reset_rate_limit_pacers,
+)
 from agent_voice_input.http_transport import (  # noqa: E402
     DEFAULT_CONNECT_TIMEOUT_SEC,
     HttpRequest,
@@ -40,8 +44,6 @@ from agent_voice_input.http_transport import (  # noqa: E402
     _KeepAlivePool,
     _SameOriginSafeRedirectHandler,
     classify_transport_error,
-    parse_retry_after,
-    reset_rate_limit_pacers,
     urllib_http_transport,
 )
 from agent_voice_input.llm_common import AsrContext  # noqa: E402
@@ -1755,7 +1757,7 @@ class AsrProvidersTests(unittest.TestCase):
             t_http.join(timeout=1.0)
 
         # 2b. Cooperative cancellation wakes threads waiting on _RATE_PACER concurrency inflight_lock within <0.25s!
-        from agent_voice_input.http_transport import _RATE_PACER
+        from agent_voice_input.http_retry import _RATE_PACER
 
         reset_rate_limit_pacers()
         pkey = "test-conc|host|fp"

@@ -47,11 +47,13 @@ from agent_voice_input.daemon_pipeline import (
     finalize_commit_slot_outcome,
     run_pipeline_once,
 )
+from agent_voice_input.http_retry import (
+    classify_http_error_category,
+    format_http_error_summary,
+)
 from agent_voice_input.http_transport import (
     HttpRequest,
     HttpResponse,
-    classify_http_error_category,
-    format_http_error_summary,
 )
 from agent_voice_input.platform_common import ForegroundWindow, MicrophoneUnavailableError, PasteOutcome
 from agent_voice_input.platform_macos import classify_macos_mic_permission

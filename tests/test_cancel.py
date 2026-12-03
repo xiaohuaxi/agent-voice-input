@@ -7,10 +7,11 @@ import threading
 import time
 import unittest
 
-from agent_voice_input import asr_providers, cancel, http_transport
+from agent_voice_input import asr_providers, cancel, http_retry, http_transport
 from agent_voice_input.cancel import (
     CancelToken,
     OperationCancelled,
+    combine_cancel_check,
     deadline_after,
     remaining,
     sleep_cooperative,
@@ -49,10 +50,32 @@ class TestOperationCancelledAndReexports(unittest.TestCase):
 
     def test_backwards_compatible_reexports(self) -> None:
         self.assertIs(http_transport.CancelToken, cancel.CancelToken)
-        self.assertIs(http_transport.OperationCancelled, cancel.OperationCancelled)
-        self.assertIs(http_transport.sleep_cooperative, cancel.sleep_cooperative)
-        self.assertIs(http_transport._sleep_cooperative, cancel.sleep_cooperative)
+        self.assertIs(http_retry.CancelToken, cancel.CancelToken)
+        self.assertIs(http_retry.combine_cancel_check, cancel.combine_cancel_check)
+        self.assertIs(http_retry.sleep_cooperative, cancel.sleep_cooperative)
         self.assertIs(asr_providers.CancelToken, cancel.CancelToken)
+
+    def test_combine_cancel_check_all_branches(self) -> None:
+        flag = [False]
+        fn = lambda: flag[0]  # noqa: E731
+        tok = CancelToken()
+
+        self.assertIsNone(combine_cancel_check(None, None))
+        self.assertIs(combine_cancel_check(fn, None), fn)
+        only_tok = combine_cancel_check(None, tok)
+        assert only_tok is not None
+        self.assertFalse(only_tok())
+
+        both = combine_cancel_check(fn, tok)
+        assert both is not None
+        self.assertFalse(both())
+        flag[0] = True
+        self.assertTrue(both())
+        flag[0] = False
+        self.assertFalse(both())
+        tok.cancel("stop")
+        self.assertTrue(only_tok())
+        self.assertTrue(both())
 
 
 class TestCancelTokenStateMachine(unittest.TestCase):

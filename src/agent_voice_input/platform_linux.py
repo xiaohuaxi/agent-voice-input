@@ -47,9 +47,8 @@ from .app_scope import (
     is_linux_terminal_window,
 )
 from .audio_proc import pack_pcm16_mono_wav, resolve_ffmpeg_bin
-from .cancel import CancelToken, OperationCancelled
+from .cancel import CancelToken, OperationCancelled, sleep_cooperative
 from .config import Config, is_hermetic_env, redact_secrets
-from .http_transport import sleep_cooperative
 from .hud import (
     default_hud_duration_ms,
     format_hud_text,

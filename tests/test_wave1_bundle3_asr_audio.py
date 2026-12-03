@@ -28,10 +28,10 @@ from agent_voice_input.asr_providers import (  # noqa: E402
     _normalize_recitation_text,
     transcribe,
 )
+from agent_voice_input.http_retry import reset_rate_limit_pacers  # noqa: E402
 from agent_voice_input.http_transport import (  # noqa: E402
     HttpRequest,
     HttpResponse,
-    reset_rate_limit_pacers,
 )
 from agent_voice_input.llm_common import AsrContext, AsrResult  # noqa: E402
 from agent_voice_input.audio_proc import (  # noqa: E402

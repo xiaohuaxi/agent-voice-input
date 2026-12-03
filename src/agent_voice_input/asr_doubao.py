@@ -20,20 +20,24 @@ from .asr_base import (
     _coerce_context,
 )
 from .audio_proc import pack_pcm16_mono_wav
-from .cancel import OperationCancelled
+from .cancel import (
+    CancelToken,
+    OperationCancelled,
+    combine_cancel_check as _combine_cancel_check,
+    sleep_cooperative as _sleep_cooperative,
+)
 from .config import DOUBAO_DEFAULT_BASE_URL
 from .hotwords import project_stage1_hotwords
-from .http_transport import (
-    CancelToken,
-    HttpRequest,
-    HttpResponse,
-    _combine_cancel_check,
+from .http_retry import (
     _header_ci,
     _is_doubao_rate_limit,
-    _sleep_cooperative,
     classify_http_error_category,
     format_http_error_summary,
     make_rate_pacer_key,
+)
+from .http_transport import (
+    HttpRequest,
+    HttpResponse,
 )
 from .llm_common import (
     AsrContext,
