@@ -84,7 +84,7 @@ class _DummyPlatform:
         self.cancel_calls = 0
         self.delivered: list[str] = []
 
-    def start_recording(self, runtime_dir: Path, *, loopback: bool = False, seq_id: int | None = None) -> None:
+    def start_recording(self, runtime_dir: Path, *, loopback: bool = False, seq_id: int | None = None, cancel_token: Any = None) -> None:
         del runtime_dir, loopback, seq_id
         self.start_calls += 1
 
@@ -674,7 +674,7 @@ class TestV100AuditFixes(unittest.TestCase):
             wav_bytes = _make_speech_wav()
             rec_calls = {"start": 0, "stop": 0}
 
-            def _fake_start(rt: Path, *, loopback: bool = False, seq_id: int | None = None) -> None:
+            def _fake_start(rt: Path, *, loopback: bool = False, seq_id: int | None = None, cancel_token: Any = None) -> None:
                 del rt, loopback, seq_id
                 rec_calls["start"] += 1
                 start_evt.set()
@@ -1169,7 +1169,7 @@ class TestV100AuditFixes(unittest.TestCase):
 
             start_switched = threading.Event()
 
-            def _start_rec_with_mid_switch(rt: Path, *, loopback: bool = False, seq_id: int | None = None) -> None:
+            def _start_rec_with_mid_switch(rt: Path, *, loopback: bool = False, seq_id: int | None = None, cancel_token: Any = None) -> None:
                 del rt, loopback, seq_id
                 # User switches tmux pane %1 -> %2 in the SAME Ghostty surface before start_recording returns!
                 snap_box[0] = _make_snap("%2")
@@ -1237,6 +1237,13 @@ class TestV100AuditFixes(unittest.TestCase):
                         }
                     )
                     self.assertTrue(daemon._recording_active)
+                    # Wait for the asynchronous _OriginWindowProbe to complete and write back _origin_win.
+                    probe_dl = time.monotonic() + 2.0
+                    while time.monotonic() < probe_dl:
+                        with daemon._lock:
+                            if daemon._origin_win.origin_drifted:
+                                break
+                        time.sleep(0.01)
                     # Must NOT adopt B (%2 / codex title) as origin; must mark origin_drifted!
                     self.assertTrue(daemon._origin_win.origin_drifted)
                     self.assertNotEqual(daemon._origin_win.tmux_pane, "%2")
@@ -1566,7 +1573,7 @@ class TestV100AuditFixes(unittest.TestCase):
             hud_saw_stopped = []
             rec_running = [False]
 
-            def _fake_start(rt: Path, *, loopback: bool = False, seq_id: int | None = None) -> None:
+            def _fake_start(rt: Path, *, loopback: bool = False, seq_id: int | None = None, cancel_token: Any = None) -> None:
                 del rt, loopback, seq_id
                 rec_running[0] = True
                 call_order.append("start_recording")
@@ -1853,7 +1860,7 @@ class TestV100AuditFixes(unittest.TestCase):
                 release_fg_probe.wait(timeout=3.0)
                 return ("surf-1", "Ghostty", "/dev/ttys005", str(repo_a), 4200)
 
-            def _fast_start_rec(rt: Path, *, loopback: bool = False, seq_id: int | None = None) -> None:
+            def _fast_start_rec(rt: Path, *, loopback: bool = False, seq_id: int | None = None, cancel_token: Any = None) -> None:
                 del rt, loopback, seq_id
                 # Prove true concurrent overlap: origin probe is ALREADY inside _slow_ghostty_query (blocked on
                 # release_fg_probe) BEFORE start_recording returns! Serial order either way would fail/timeout here.
@@ -1914,14 +1921,17 @@ class TestV100AuditFixes(unittest.TestCase):
                         daemon=True,
                     )
                     th.start()
-                    # Verify BOTH started concurrently and start_recording did NOT block on slow Ghostty query!
+                    # Verify BOTH started concurrently and start_recording + capture_lane did NOT block on slow Ghostty query!
                     self.assertTrue(start_rec_entered.wait(timeout=1.5), "start_recording must not wait for slow origin probe")
                     self.assertTrue(fg_probe_entered.wait(timeout=1.5), "origin probe should launch concurrently at t=0")
                     self.assertFalse(release_fg_probe.is_set())
-
-                    release_fg_probe.set()
                     th.join(timeout=3.0)
                     self.assertTrue(trigger_res and trigger_res[0].get("ok"))
+
+                    release_fg_probe.set()
+                    probe_dl = time.monotonic() + 2.0
+                    while time.monotonic() < probe_dl and daemon._origin_win.surface_id != "surf-1":
+                        time.sleep(0.01)
                     # Normal multi-tab Ghostty+tmux user (no switch): origin locks onto %1 without false drift!
                     self.assertFalse(daemon._origin_win.origin_drifted)
                     self.assertEqual(daemon._origin_win.surface_id, "surf-1")
@@ -1965,7 +1975,7 @@ class TestV100AuditFixes(unittest.TestCase):
             ghostty_paste_calls_a: list[tuple[str, str]] = []
             rec_starts_a = [0]
 
-            plat_a.start_recording = lambda rt, *, loopback=False, seq_id=None: rec_starts_a.__setitem__(0, rec_starts_a[0] + 1)  # type: ignore[method-assign]
+            plat_a.start_recording = lambda rt, *, loopback=False, seq_id=None, cancel_token=None: rec_starts_a.__setitem__(0, rec_starts_a[0] + 1)  # type: ignore[method-assign]
             plat_a.stop_recording = lambda *, drain=True: (wav_bytes, "avfoundation")  # type: ignore[method-assign]
             plat_a.hud = lambda *a, **kw: None  # type: ignore[method-assign]
             plat_a.beep = lambda kind: None  # type: ignore[method-assign]
@@ -2005,9 +2015,9 @@ class TestV100AuditFixes(unittest.TestCase):
                     r_start = daemon_a.handle_trigger("toggle", None)
                     self.assertTrue(r_start.get("ok"))
                     self.assertEqual(rec_starts_a[0], 1)
-                    self.assertTrue(daemon_a._origin_win.origin_drifted)
 
-                    # Stop recording while focused on Window B -> MUST NOT direct-paste into B!
+                    # Stop recording while focused on Window B -> Stage 1 origin probe times out to origin_drifted=True,
+                    # so it MUST NOT direct-paste into B!
                     daemon_a.handle_trigger("toggle", None)
                     deadline = time.monotonic() + 3.0
                     while time.monotonic() < deadline and not daemon_a.last_result:
@@ -2042,7 +2052,7 @@ class TestV100AuditFixes(unittest.TestCase):
             rec_starts_b = [0]
             rec_stops_b = [0]
 
-            plat_b.start_recording = lambda rt, *, loopback=False, seq_id=None: rec_starts_b.__setitem__(0, rec_starts_b[0] + 1)  # type: ignore[method-assign]
+            plat_b.start_recording = lambda rt, *, loopback=False, seq_id=None, cancel_token=None: rec_starts_b.__setitem__(0, rec_starts_b[0] + 1)  # type: ignore[method-assign]
             plat_b.stop_recording = lambda *, drain=True: (rec_stops_b.__setitem__(0, rec_stops_b[0] + 1), (wav_bytes, "avfoundation"))[1]  # type: ignore[method-assign]
             plat_b.hud = lambda *a, **kw: None  # type: ignore[method-assign]
             plat_b.beep = lambda kind: None  # type: ignore[method-assign]
@@ -2112,7 +2122,7 @@ class TestV100AuditFixes(unittest.TestCase):
             copied_c: list[str] = []
             ghostty_paste_calls_c: list[tuple[str, str]] = []
 
-            plat_c.start_recording = lambda rt, *, loopback=False, seq_id=None: None  # type: ignore[method-assign]
+            plat_c.start_recording = lambda rt, *, loopback=False, seq_id=None, cancel_token=None: None  # type: ignore[method-assign]
             plat_c.stop_recording = lambda *, drain=True: (wav_bytes, "avfoundation")  # type: ignore[method-assign]
             plat_c.hud = lambda *a, **kw: None  # type: ignore[method-assign]
             plat_c.beep = lambda kind: None  # type: ignore[method-assign]

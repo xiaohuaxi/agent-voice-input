@@ -3931,7 +3931,7 @@ class TestCommit3PositiveEvidenceAndZeroTurnHandoff(unittest.TestCase):
                     return win
 
                 def start_recording(
-                    self, runtime_dir: Path, *, loopback: bool = False, seq_id: int | None = None
+                    self, runtime_dir: Path, *, loopback: bool = False, seq_id: int | None = None, cancel_token: Any = None
                 ) -> None:
                     del runtime_dir, loopback, seq_id
 

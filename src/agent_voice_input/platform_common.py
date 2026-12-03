@@ -750,7 +750,7 @@ class FfmpegWavRecorder:
             except subprocess.TimeoutExpired: continue
         if reader is not None and reader.ident is not None and reader is not threading.current_thread():
             # Lock-safety invariant: join() must keep a finite timeout so stop_recording() held
-            # under Daemon._trigger_lock never deadlocks with an exit callback awaiting _trigger_lock.
+            # under capture_lane never deadlocks with an exit callback enqueuing to capture_lane.
             reader.join(timeout=1.0)
         if err_reader is not None and err_reader.ident is not None and err_reader is not threading.current_thread():
             err_reader.join(timeout=1.0)
@@ -2507,30 +2507,6 @@ class JsonlShimMixin:
             evt.set()
         if worker is not None and worker.is_alive() and worker is not threading.current_thread():
             worker.join(timeout=0.5)
-
-    def arm_recording_startup(self, seq_id: int) -> None:
-        """Pre-arm startup cancellation state before entering ``start_recording()``.
-
-        Default is a safe no-op for platforms without blocking first-frame startup waits.
-        """
-        return None
-
-    def disarm_recording_startup(self, seq_id: int) -> None:
-        """Clear a pre-armed startup cancellation slot if ``start_recording()`` did not consume it.
-
-        Default is a safe no-op.
-        """
-        return None
-
-    def abort_recording_startup(self, *, expected_seq_id: int | None = None) -> int | None:
-        """Lock-free safe hook called before acquiring daemon ``_trigger_lock`` on cancel.
-
-        Subclasses with blocking first-frame startup waits override this to wake
-        ``FfmpegWavRecorder.abort()`` immediately and return the aborted ``seq_id``
-        (or ``None`` if no startup wait was active or ``expected_seq_id`` did not match).
-        Default is a safe no-op returning ``None``.
-        """
-        return None
 
     def _cancel_recording_for_close(self, deadline: float | None) -> None:
         del deadline

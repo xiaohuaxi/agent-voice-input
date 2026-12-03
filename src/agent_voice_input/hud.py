@@ -117,6 +117,10 @@ TOO_SHORT_HUD_COPY: tuple[str, str] = (
     "○ 录音太短，请说完再结束",
     "○ Too short — speak a bit longer",
 )
+STARTING_MIC_HUD_COPY: tuple[str, str] = (
+    "◐ 正在启动麦克风…",
+    "◐ Starting microphone…",
+)
 
 HUD_STATE_DURATIONS_MS: dict[str, int] = {
     "done": 900,
@@ -464,6 +468,15 @@ def format_too_short_hud_text(lang: str = "en") -> str:
     )
 
 
+def format_starting_mic_hud_text(lang: str = "en") -> str:
+    """Format bilingual HUD copy shown when microphone startup exceeds 300ms."""
+    return (
+        STARTING_MIC_HUD_COPY[0]
+        if (lang or "en").strip().lower() == "zh"
+        else STARTING_MIC_HUD_COPY[1]
+    )
+
+
 def format_config_drift_hud_text(
     *,
     saved_for_retry: bool = False,
@@ -519,6 +532,7 @@ __all__ = [
     "HOLD_CANCEL_HINT_COPY",
     "HUD_STATE_DURATIONS_MS",
     "POSIX_LOCALE_VARS",
+    "STARTING_MIC_HUD_COPY",
     "TAP_MODE_HINT_COPY",
     "TOO_SHORT_HUD_COPY",
     "VALID_UI_LANGUAGES",
@@ -535,6 +549,7 @@ __all__ = [
     "format_missing_asr_key_hud_text",
     "format_recording_duration",
     "format_refiner_fallback_hud_text",
+    "format_starting_mic_hud_text",
     "format_tap_mode_hint_hud_text",
     "format_too_short_hud_text",
     "hud_layer_for_state",

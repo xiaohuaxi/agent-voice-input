@@ -428,7 +428,7 @@ class _FakePlatform:
         self.huds.append(state)
         self.hud_events.append({"state": state, "duration_ms": duration_ms, **kw})
 
-    def start_recording(self, runtime_dir: Path, *, loopback: bool = False, seq_id: int | None = None) -> None:
+    def start_recording(self, runtime_dir: Path, *, loopback: bool = False, seq_id: int | None = None, cancel_token: Any = None) -> None:
         return None
 
     def stop_recording(self) -> tuple[bytes, str]:
@@ -1767,9 +1767,17 @@ class DaemonStateMachineAndSocketTests(unittest.TestCase):
                 refiner=create_refiner(Config(refiner=RefinerConfig(provider="off"))),
                 tracker=_isolated_tracker(Path(td)),
             )
+            # Origin probe failures degrade safely to origin_drifted=True without destroying recording;
+            # stop_recording() raising still rolls back state="idle".
             bad_plat.get_foreground_window = lambda: (_ for _ in ()).throw(RuntimeError("fg boom"))  # type: ignore[method-assign]
             r_start = daemon.handle_trigger("toggle")
-            self.assertFalse(r_start["ok"])
+            self.assertTrue(r_start["ok"])
+            self.assertEqual(daemon.state, "recording")
+            self.assertIsNotNone(daemon._origin_probe)
+            assert daemon._origin_probe is not None
+            self.assertTrue(daemon._origin_probe.resolve(1.0).origin_drifted)
+            daemon._last_trigger_ts = -1e9
+            daemon.handle_trigger("ptt_cancel")
             self.assertEqual(daemon.state, "idle")
             self.assertEqual(bad_plat.canceled, 1)
 
@@ -2099,7 +2107,7 @@ class DaemonStateMachineAndSocketTests(unittest.TestCase):
                 ops.append(f"beep:{kind}")
                 super().beep(kind)
 
-            def start_recording(self, runtime_dir: Path, *, loopback: bool = False, seq_id: int | None = None) -> None:
+            def start_recording(self, runtime_dir: Path, *, loopback: bool = False, seq_id: int | None = None, cancel_token: Any = None) -> None:
                 ops.append("start_rec")
 
             def stop_recording(self) -> tuple[bytes, str]:
@@ -2132,10 +2140,10 @@ class DaemonStateMachineAndSocketTests(unittest.TestCase):
             try:
                 self.assertTrue(daemon.handle_trigger("toggle")["ok"])
                 self.assertTrue(hud_recording_evt.wait(timeout=2.0))
-                self.assertEqual(ops[0], "start_rec")
-                self.assertLess(ops.index("start_rec"), ops.index("hud:recording"))
-                self.assertLess(ops.index("start_rec"), ops.index("beep:start"))
-                self.assertLess(ops.index("beep:start"), ops.index("fg_window"))
+                rec_ops = [op for op in ops if op != "fg_window"]
+                self.assertEqual(rec_ops[0], "start_rec")
+                self.assertLess(rec_ops.index("start_rec"), rec_ops.index("hud:recording"))
+                self.assertLess(rec_ops.index("start_rec"), rec_ops.index("beep:start"))
                 ops.clear()
                 daemon._last_trigger_ts = -1e9
                 r_stop = daemon.handle_trigger("toggle")
@@ -2189,7 +2197,7 @@ class DaemonStateMachineAndSocketTests(unittest.TestCase):
             def hud(self, state: str, text: str = "", duration_ms: int = 0, **_kw: object) -> None:
                 drain_ops.append(f"hud:{state}")
 
-            def start_recording(self, runtime_dir: Path, *, loopback: bool = False, seq_id: int | None = None) -> None:
+            def start_recording(self, runtime_dir: Path, *, loopback: bool = False, seq_id: int | None = None, cancel_token: Any = None) -> None:
                 drain_ops.append("start_rec")
 
             def stop_recording(self) -> tuple[bytes, str]:
@@ -2701,7 +2709,7 @@ class DaemonStateMachineAndSocketTests(unittest.TestCase):
             start_calls = [0]
 
             class _CountingFakePlatform(_FakePlatform):
-                def start_recording(self, runtime_dir: Path, *, loopback: bool = False, seq_id: int | None = None) -> None:
+                def start_recording(self, runtime_dir: Path, *, loopback: bool = False, seq_id: int | None = None, cancel_token: Any = None) -> None:
                     start_calls[0] += 1
 
             plat = _CountingFakePlatform(paste_outcome=PasteOutcome(False, True, "focus_changed", "mstsc"))
@@ -2853,8 +2861,12 @@ class DaemonStateMachineAndSocketTests(unittest.TestCase):
                 self.assertEqual(daemon_srv.seq_id, 0)
                 self.assertEqual(plat_srv.huds, [])
 
-                # Terminal event from shim listener starts recording; non-terminal toggle stops it
+                # Terminal event from shim listener starts recording (non-blocking enqueue on capture_lane);
+                # non-terminal toggle stops it
                 plat_srv.listener({"event": "toggle", "hwnd": 77, "process": "WindowsTerminal", "title": "codex"})
+                dl_rec = time.monotonic() + 2.0
+                while time.monotonic() < dl_rec and daemon_srv.state != "recording":
+                    time.sleep(0.01)
                 self.assertEqual(daemon_srv.state, "recording")
                 daemon_srv._last_trigger_ts = -1e9
                 plat_srv.listener({"event": "toggle", "hwnd": 55, "process": "mstsc", "title": "RDP"})
@@ -3424,7 +3436,7 @@ class DaemonStateMachineAndSocketTests(unittest.TestCase):
                 events.append(f"beep:{kind}")
                 super().beep(kind)
 
-            def start_recording(self, runtime_dir: Path, *, loopback: bool = False, seq_id: int | None = None) -> None:
+            def start_recording(self, runtime_dir: Path, *, loopback: bool = False, seq_id: int | None = None, cancel_token: Any = None) -> None:
                 events.append(f"start_rec:loopback={loopback}")
                 if start_exc[0] is not None:
                     raise start_exc[0]
@@ -3468,7 +3480,7 @@ class DaemonStateMachineAndSocketTests(unittest.TestCase):
                 tracker=_isolated_tracker(rt),
             )
             try:
-                # 1. Slow resolve_foreground_window runs AFTER start_recording() has already opened the mic!
+                # 1. Slow resolve_foreground_window runs asynchronously off capture_lane without blocking start!
                 res_box: list[dict[str, object]] = []
                 t = threading.Thread(
                     target=lambda: res_box.append(
@@ -3482,17 +3494,20 @@ class DaemonStateMachineAndSocketTests(unittest.TestCase):
                 )
                 t.start()
                 self.assertTrue(in_resolver.wait(timeout=2.0))
-                # While resolver is still blocked, mic capture is ALREADY running and start beep already played!
+                t.join(timeout=2.0)
+                # handle_trigger returns immediately without waiting for slow resolver!
+                self.assertTrue(res_box and res_box[0]["ok"])
+                self.assertEqual(daemon.state, "recording")
                 self.assertTrue(rec_active[0])
-                self.assertTrue(rec_active_during_resolve[0])
+                rec_events = [e for e in events if e not in ("resolve_enter", "resolve_exit")]
                 self.assertEqual(
-                    events,
-                    ["start_rec:loopback=False", "hud:recording", "beep:start", "resolve_enter"],
+                    rec_events,
+                    ["start_rec:loopback=False", "hud:recording", "beep:start"],
                 )
                 release_resolver.set()
-                t.join(timeout=2.0)
-                self.assertTrue(res_box[0]["ok"])
-                self.assertEqual(daemon.state, "recording")
+                dl_orig = time.monotonic() + 2.0
+                while time.monotonic() < dl_orig and daemon._origin_win.title != "codex [#12345678]":
+                    time.sleep(0.01)
                 self.assertEqual(daemon._origin_win.title, "codex [#12345678]")
 
                 # Cancel clean before next subcase
@@ -3506,34 +3521,27 @@ class DaemonStateMachineAndSocketTests(unittest.TestCase):
                 daemon._last_trigger_ts = -1e9
                 r_loop = daemon.handle_trigger("ptt_start", loopback=True)
                 self.assertTrue(r_loop["ok"])
+                self.assertTrue(in_resolver.wait(timeout=2.0))
                 self.assertEqual(
-                    events,
-                    ["start_rec:loopback=True", "hud:recording", "resolve_enter", "resolve_exit"],
+                    [e for e in events if e not in ("resolve_enter", "resolve_exit")],
+                    ["start_rec:loopback=True", "hud:recording"],
                 )
                 daemon.handle_trigger("ptt_cancel")
 
-                # 3. Resolver raises after start_recording -> cancel_recording() cleans up orphan recorder & rolls back
+                # 3. Resolver raises asynchronously -> recording stays alive and probe degrades safely to origin_drifted=True
                 events.clear()
                 fail_resolve[0] = True
-                fail_cancel[0] = True  # Even if cancel_recording raises, rollback completes cleanly
+                fail_cancel[0] = False
                 daemon._last_trigger_ts = -1e9
-                r_err = daemon.handle_trigger("toggle")
-                self.assertFalse(r_err["ok"])
-                self.assertIn("osascript timed out", str(r_err["error"]))
-                self.assertEqual(daemon.state, "idle")
+                r_deg = daemon.handle_trigger("toggle")
+                self.assertTrue(r_deg["ok"])
+                self.assertEqual(daemon.state, "recording")
+                self.assertTrue(rec_active[0])
+                self.assertIsNotNone(daemon._origin_probe)
+                assert daemon._origin_probe is not None
+                self.assertTrue(daemon._origin_probe.resolve(1.0).origin_drifted)
+                daemon.handle_trigger("ptt_cancel")
                 self.assertFalse(rec_active[0])
-                self.assertEqual(
-                    events,
-                    [
-                        "start_rec:loopback=False",
-                        "hud:recording",
-                        "beep:start",
-                        "resolve_enter",
-                        "cancel_rec",
-                        "hud:error",
-                        "beep:error",
-                    ],
-                )
 
                 # 4. start_recording raising NoMicrophoneError / MicrophoneUnavailableError NEVER flashes hud:recording!
                 fail_resolve[0] = False
@@ -3792,7 +3800,7 @@ class DaemonStateMachineAndSocketTests(unittest.TestCase):
                     hud_seq_order.append((state, kw.get("clear_toast")))
                     super().hud(state, text, duration_ms)
 
-                def start_recording(self, runtime_dir: Path, *, loopback: bool = False, seq_id: int | None = None) -> None:
+                def start_recording(self, runtime_dir: Path, *, loopback: bool = False, seq_id: int | None = None, cancel_token: Any = None) -> None:
                     daemon_er._on_recorder_recovered(350)
 
             plat_er = _EarlyRecoverPlatform()
@@ -5029,7 +5037,7 @@ class SerialPipelineAndPasteBoundaryTests(unittest.TestCase):
             def set_recorder_lost_callback(self, cb):
                 self._lost_cb = cb
 
-            def start_recording(self, runtime_dir: Path, *, loopback: bool = False, seq_id: int | None = None) -> None:
+            def start_recording(self, runtime_dir: Path, *, loopback: bool = False, seq_id: int | None = None, cancel_token: Any = None) -> None:
                 # Starting a new recording resets platform.last_audio_error, just like real WslPlatform/MacOSPlatform
                 self.last_audio_error = ""
 
@@ -5087,7 +5095,13 @@ class SerialPipelineAndPasteBoundaryTests(unittest.TestCase):
                 now[0] += 0.5
                 daemon.handle_trigger("toggle")
                 plat.last_audio_error = "silent_unplug"
-                plat._lost_cb(seq_id=daemon.seq_id)
+                lost_seq_zero = daemon.seq_id
+                plat._lost_cb(seq_id=lost_seq_zero)
+                dl_zero = time.monotonic() + 2.0
+                while time.monotonic() < dl_zero and (
+                    daemon._recording_active or daemon.last_result.get("seq_id") != lost_seq_zero
+                ):
+                    time.sleep(0.01)
                 now[0] += 1.6
                 plat.wav_bytes = _voiced_wav()
                 r_after_window = daemon.handle_trigger("toggle")
@@ -5353,18 +5367,18 @@ class SerialPipelineAndPasteBoundaryTests(unittest.TestCase):
 
                 daemon._recompute_state_locked = hooked_recompute  # type: ignore[method-assign]
 
-                orig_tlock = daemon._trigger_lock
+                orig_hlock = daemon._hud_lock
 
-                class _GateWorkerTriggerLock:
+                class _GateWorkerHudLock:
                     def __enter__(self_lock) -> Any:
                         if popped_t8.is_set() and threading.current_thread().name == "avi-utterance-worker":
                             allow_worker_trigger_lock.wait(timeout=2.0)
-                        return orig_tlock.__enter__()
+                        return orig_hlock.__enter__()
 
                     def __exit__(self_lock, exc_type: Any, exc: Any, tb: Any) -> Any:
-                        return orig_tlock.__exit__(exc_type, exc, tb)
+                        return orig_hlock.__exit__(exc_type, exc, tb)
 
-                daemon._trigger_lock = _GateWorkerTriggerLock()  # type: ignore[assignment]
+                daemon._hud_lock = _GateWorkerHudLock()  # type: ignore[assignment]
                 try:
                     # Block task #6 in ASR while we enqueue silent #7 and normal #8
                     in_s6 = threading.Event()
@@ -5417,7 +5431,7 @@ class SerialPipelineAndPasteBoundaryTests(unittest.TestCase):
                     daemon.handle_trigger("ptt_cancel")
                 finally:
                     allow_worker_trigger_lock.set()
-                    daemon._trigger_lock = orig_tlock  # type: ignore[assignment]
+                    daemon._hud_lock = orig_hlock  # type: ignore[assignment]
                     daemon._recompute_state_locked = orig_recompute  # type: ignore[method-assign]
             finally:
                 daemon.close()
@@ -8714,7 +8728,7 @@ class V092aInflightCancelAndConcurrentStage2Tests(unittest.TestCase):
                 self.cancel_rec_count = 0
                 self.pasted_texts: list[str] = []
 
-            def start_recording(self, runtime_dir: Path, *, loopback: bool = False, seq_id: int | None = None) -> None:
+            def start_recording(self, runtime_dir: Path, *, loopback: bool = False, seq_id: int | None = None, cancel_token: Any = None) -> None:
                 _ = (loopback, seq_id)
                 self.start_count += 1
                 super().start_recording(runtime_dir)
@@ -8887,8 +8901,8 @@ class V092aInflightCancelAndConcurrentStage2Tests(unittest.TestCase):
                 self.assertEqual(plat.pasted_texts, [], "intercepted utterance must never paste")
                 self.assertEqual(len(list_failed_audios(rt)), failed_before_paste + 1)
 
-                # 6) Critical-section yield atomicity: if recording finishes while hold_cancel from a yielded
-                #    remote-desktop window is waiting on _trigger_lock, hold_cancel MUST yield inside the lock
+                # 6) Critical-section yield atomicity: if recording finishes on capture_lane while hold_cancel
+                #    from a yielded remote-desktop window is queued behind it, hold_cancel MUST yield on the lane
                 #    instead of cancelling the earlier background refining task!
                 mode_box[0] = "hold_refine"
                 refine_entered.clear()
@@ -8899,27 +8913,44 @@ class V092aInflightCancelAndConcurrentStage2Tests(unittest.TestCase):
                 daemon.handle_trigger("toggle", ForegroundWindow(hwnd=1, process="WindowsTerminal", title="term"), from_hotkey=True)
                 self.assertEqual(daemon.state, "recording")
 
-                hc_started = threading.Event()
+                stop_entered = threading.Event()
+                release_stop = threading.Event()
+                orig_cancel_rec = plat.cancel_recording
+
+                def _gated_cancel_rec() -> None:
+                    stop_entered.set()
+                    release_stop.wait(timeout=2.0)
+                    orig_cancel_rec()
+
                 hc_done = threading.Event()
 
                 def _late_yield_hc() -> None:
-                    hc_started.set()
                     daemon._on_platform_event({"event": "hold_cancel", "hold_ms": 800, "process": "mstsc.exe", "title": "Remote"})
                     hc_done.set()
 
-                with daemon._trigger_lock:
+                plat.cancel_recording = _gated_cancel_rec  # type: ignore[method-assign]
+                try:
+                    t_end_rec = threading.Thread(
+                        target=lambda: daemon.handle_trigger("ptt_cancel"),
+                        daemon=True,
+                    )
+                    t_end_rec.start()
+                    self.assertTrue(stop_entered.wait(timeout=1.5))
                     t_hc = threading.Thread(target=_late_yield_hc, daemon=True)
                     t_hc.start()
-                    self.assertTrue(hc_started.wait(timeout=1.0))
-                    # Give _late_yield_hc a moment to block on _trigger_lock while _recording_active is still True
-                    time.sleep(0.03)
-                    # Simulate active recording auto-ending before hold_cancel enters the critical section
-                    with daemon._lock:
-                        daemon._recording_active = False
-                        daemon._recording_seq_id = -1
-                        daemon._recompute_state_locked()
-                self.assertTrue(hc_done.wait(timeout=2.0))
-                t_hc.join(timeout=1.0)
+                    dl_hc_q = time.monotonic() + 1.5
+                    while time.monotonic() < dl_hc_q:
+                        with daemon._capture_cv:
+                            if len(daemon._capture_q) >= 1:
+                                break
+                        time.sleep(0.005)
+                    release_stop.set()
+                    t_end_rec.join(timeout=2.0)
+                    self.assertTrue(hc_done.wait(timeout=2.0))
+                    t_hc.join(timeout=1.0)
+                finally:
+                    release_stop.set()
+                    plat.cancel_recording = orig_cancel_rec  # type: ignore[method-assign]
                 self.assertEqual(daemon.state, "refining", "yielded hold_cancel must not cancel background refining after recording ended")
                 # Cleanly cancel the remaining background refining task
                 daemon._on_platform_event({"event": "hold_cancel", "hold_ms": 800, "process": "WindowsTerminal"})

@@ -945,13 +945,10 @@ class WslPlatform(JsonlShimMixin):
                 if early_lost:
                     self.last_audio_error = early_lost
                     if self._recorder_lost_cb is not None:
-                        def _deliver_early_lost(expected_gen: int = my_gen, expected_seq: int | None = seq_id) -> None:
-                            with self._winmm_state_lock:
-                                if self._winmm_gen != expected_gen or self._rec_mode != "winmm":
-                                    return
-                            invoke_recorder_lost_callback(self._recorder_lost_cb, expected_seq)
-
-                        threading.Thread(target=_deliver_early_lost, daemon=True).start()
+                        try:
+                            invoke_recorder_lost_callback(self._recorder_lost_cb, seq_id)
+                        except Exception:
+                            pass
                 return
             with self._winmm_state_lock:
                 if self._winmm_gen == my_gen:

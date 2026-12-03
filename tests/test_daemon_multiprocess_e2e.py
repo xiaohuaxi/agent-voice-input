@@ -111,7 +111,7 @@ class _ScriptedPlatform:
         return hint if (hint and hint.process) else self.get_foreground_window()
 
     def start_recording(
-        self, runtime_dir: Path, *, loopback: bool = False, seq_id: int | None = None
+        self, runtime_dir: Path, *, loopback: bool = False, seq_id: int | None = None, cancel_token: Any = None
     ) -> None:
         del runtime_dir, loopback, seq_id
         with self._lock:
@@ -648,7 +648,7 @@ if _SYNC:
         def resolve_foreground_window(self, hint=None):
             return hint if (hint and hint.process) else self.get_foreground_window()
 
-        def start_recording(self, runtime_dir, *, loopback=False, seq_id=None):
+        def start_recording(self, runtime_dir, *, loopback=False, seq_id=None, cancel_token=None):
             del runtime_dir, loopback, seq_id
             self._rec_active = True
 

@@ -1977,7 +1977,7 @@ class PowerResumeAndDaemonLogRotationTests(unittest.TestCase):
             def resolve_foreground_window(self, hint: ForegroundWindow | None = None) -> ForegroundWindow:
                 return hint if (hint and hint.process) else self.get_foreground_window()
 
-            def start_recording(self, runtime_dir: Path, *, loopback: bool = False, seq_id: int | None = None) -> None:
+            def start_recording(self, runtime_dir: Path, *, loopback: bool = False, seq_id: int | None = None, cancel_token: object = None) -> None:
                 _ = (runtime_dir, loopback, seq_id)
                 self.rec_started += 1
 

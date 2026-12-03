@@ -82,7 +82,7 @@ class _DummyPlatform:
     def get_foreground_window(self) -> ForegroundWindow:
         return ForegroundWindow(1, "Ghostty", "codex")
 
-    def start_recording(self, runtime_dir: Path, *, loopback: bool = False, seq_id: int | None = None) -> None:
+    def start_recording(self, runtime_dir: Path, *, loopback: bool = False, seq_id: int | None = None, cancel_token: object = None) -> None:
         if self._fail_start is not None:
             raise self._fail_start
 

@@ -938,7 +938,7 @@ class _MacRecSession:
     - ``aborted``: True only on hard cancel/close/preemption/busy-timeout (discard audio).
       Intentionally stays False during normal ``stop_recording()`` so an in-flight recovery
       or disconnect worker still salvages captured PCM into ``pcm``.
-    - ``busy``: True while ``_on_ffmpeg_unexpected_exit`` or ``avi-mac-rec-disconnect``
+    - ``busy``: True while ``_on_ffmpeg_unexpected_exit``
       exclusively owns ``rec``; ``start``/``stop``/``cancel`` wait on ``_rec_cond`` until clear.
     - ``pending_exit`` / ``force_lost_reason``: Deferred signals recorded under ``_rec_cond``
       while ``busy`` is True, reconciled before the owning worker clears ``busy``.
@@ -1063,7 +1063,6 @@ class MacOSPlatform(JsonlShimMixin):
         self._stopping_recs: dict[int, Any] = {}
         self._stop_rec_seq: int = 0
         self._pending_stop_gen: int = 0
-        self._rec_cleanup_threads: set[threading.Thread] = set()
         self._busy_wait_timeout_sec: float = MACOS_REC_BUSY_WAIT_TIMEOUT_SEC
         self._paste_hold_timeout_sec: float | None = None
         self._iterm2_osa_retry_after: float = 0.0
@@ -1289,7 +1288,8 @@ class MacOSPlatform(JsonlShimMixin):
         has_input, _default_uid, alive_uids = self._update_audio_status_cache(msg, from_event=True)
         with self._audio_cache_lock:
             ev_ver = self._audio_event_ver
-        claimed_session: _MacRecSession | None = None
+        notify_seq: int | None = None
+        should_notify = False
         with self._rec_cond:
             if ev_ver > self._rec_audio_event_ver:
                 self._rec_audio_event_ver = ev_ver
@@ -1306,60 +1306,17 @@ class MacOSPlatform(JsonlShimMixin):
                     return
                 session.active = False
                 session.force_lost_reason = "coreaudio_device_disconnected"
-                session.busy = True
-                claimed_session = session
-                disc_stop_tok = self._register_stopping_locked(session.rec)
-        if claimed_session is None:
-            return
-
-        def _finish_disconnected_session(
-            s: _MacRecSession = claimed_session,
-            stop_tok: int = disc_stop_tok,
-        ) -> None:
-            try:
-                try:
-                    self._stop_level_streamer()
-                    try:
-                        seg_wav = s.rec.stop(drain_sec=0.0)
-                    finally:
-                        self._finish_stopping(stop_tok)
-                    with self._rec_cond:
-                        if not s.aborted and len(seg_wav) > 44:
-                            s.pcm.extend(seg_wav[44:])
-                finally:
-                    with self._rec_cond:
-                        s.busy = False
-                        self._rec_cond.notify_all()
-                with self._rec_cond:
-                    deliver_lost = not self._closed and not s.aborted and self._cur_session is s
-                if not deliver_lost:
-                    return
-                self.last_audio_error = "coreaudio_device_disconnected"
-                if (lost_cb := self._recorder_lost_cb) is not None:
-                    try:
-                        invoke_recorder_lost_callback(lost_cb, s.daemon_seq_id)
-                    except Exception:
-                        pass
-            finally:
-                with self._rec_cond:
-                    self._rec_cleanup_threads.discard(threading.current_thread())
-
-        th = threading.Thread(
-            target=_finish_disconnected_session,
-            name="avi-mac-rec-disconnect",
-            daemon=True,
-        )
-        with self._rec_cond:
-            self._rec_cleanup_threads = {t for t in self._rec_cleanup_threads if t.is_alive()}
-            self._rec_cleanup_threads.add(th)
-        try:
-            th.start()
-        except Exception:
-            with self._rec_cond:
-                self._rec_cleanup_threads.discard(th)
-                self._stopping_recs.pop(disc_stop_tok, None)
-                claimed_session.busy = False
+                notify_seq = session.daemon_seq_id
+                should_notify = not self._closed
                 self._rec_cond.notify_all()
+        if not should_notify:
+            return
+        self.last_audio_error = "coreaudio_device_disconnected"
+        if (lost_cb := self._recorder_lost_cb) is not None:
+            try:
+                invoke_recorder_lost_callback(lost_cb, notify_seq)
+            except Exception:
+                pass
 
     def _which(self, name: str) -> str | None:
         if "PATH" in self.env:
@@ -2676,7 +2633,6 @@ class MacOSPlatform(JsonlShimMixin):
                 in_flight = list(self._spawning_recs.values()) + list(self._stopping_recs.values())
                 self._rec_cond.notify_all()
                 if not in_flight:
-                    pending = [t for t in self._rec_cleanup_threads if t.is_alive()]
                     break
             for rec in in_flight:
                 if id(rec) not in aborted_ids:
@@ -2687,21 +2643,10 @@ class MacOSPlatform(JsonlShimMixin):
                         pass
             rem = eff_deadline - time.monotonic()
             if rem <= 0.0:
-                with self._rec_cond:
-                    pending = [t for t in self._rec_cleanup_threads if t.is_alive()]
                 break
             with self._rec_cond:
                 if self._spawning_recs or self._stopping_recs:
                     self._rec_cond.wait(timeout=min(0.05, rem))
-        cur = threading.current_thread()
-        for th in pending:
-            rem = eff_deadline - time.monotonic()
-            if rem <= 0.0:
-                break
-            if th is not cur and th.is_alive():
-                th.join(timeout=rem)
-        with self._rec_cond:
-            self._rec_cleanup_threads = {t for t in self._rec_cleanup_threads if t.is_alive()}
 
     def switch_to_fallback_audio(self) -> bool:
         return False

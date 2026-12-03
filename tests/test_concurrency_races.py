@@ -217,7 +217,7 @@ class _TorturePlatform:
             self._next_empty = empty
 
     def start_recording(
-        self, runtime_dir: Path, *, loopback: bool = False, seq_id: int | None = None
+        self, runtime_dir: Path, *, loopback: bool = False, seq_id: int | None = None, cancel_token: Any = None
     ) -> None:
         del runtime_dir, loopback, seq_id
         with self._lock:
@@ -1494,7 +1494,7 @@ class TestConcurrencyRaces(unittest.TestCase):
                         self.assertEqual(daemon._inflight_or_queued_count_locked(), 0)
                         self.assertEqual(daemon._raw_pending_count_locked(), 0)
                     spawns_before_cd = spawn_gen[0]
-                    hud_recording_locked: list[bool] = []
+                    hud_recording_on_lane: list[bool] = []
                     hud_ensure_calls: list[tuple[bool, bool]] = []
                     in_hud_recording = [False]
                     orig_hud = plat.hud
@@ -1502,7 +1502,9 @@ class TestConcurrencyRaces(unittest.TestCase):
 
                     def _spy_hud(state: str, *args: Any, **kwargs: Any) -> None:
                         if state == "recording":
-                            hud_recording_locked.append(daemon._trigger_lock.locked())
+                            hud_recording_on_lane.append(
+                                threading.current_thread() is daemon._capture_thread
+                            )
                             in_hud_recording[0] = True
                             try:
                                 orig_hud(state, *args, **kwargs)
@@ -1512,10 +1514,10 @@ class TestConcurrencyRaces(unittest.TestCase):
                             orig_hud(state, *args, **kwargs)
 
                     def _spy_ensure_shim(*, ignore_cooldown: bool = False) -> bool:
-                        locked_now = daemon._trigger_lock.locked()
+                        on_lane_now = threading.current_thread() is daemon._capture_thread
                         ret = orig_ensure(ignore_cooldown=ignore_cooldown)
                         if not ignore_cooldown and in_hud_recording[0]:
-                            hud_ensure_calls.append((locked_now, ret))
+                            hud_ensure_calls.append((on_lane_now, ret))
                         return ret
 
                     with mock.patch.object(plat, "hud", side_effect=_spy_hud), mock.patch.object(
@@ -1527,11 +1529,11 @@ class TestConcurrencyRaces(unittest.TestCase):
                         )
                     self.assertTrue(r_cd.get("ok"), f"ptt_start unexpectedly skipped: {r_cd}")
                     self.assertEqual(r_cd.get("state"), "recording")
-                    self.assertEqual(hud_recording_locked, [True])
+                    self.assertEqual(hud_recording_on_lane, [True])
                     self.assertEqual(
                         hud_ensure_calls,
                         [],
-                        f"hud('recording') must not call _ensure_shim() under _trigger_lock, got {hud_ensure_calls}",
+                        f"hud('recording') must not call _ensure_shim() on capture_lane, got {hud_ensure_calls}",
                     )
                     self.assertEqual(spawn_gen[0], spawns_before_cd)
                     daemon.handle_trigger(
@@ -1834,7 +1836,7 @@ class TestBatch1BConcurrencyFixes(unittest.TestCase):
 
             class _SlowCapturePlatform(_TorturePlatform):
                 def start_recording(
-                    self, runtime_dir: Path, *, loopback: bool = False, seq_id: int | None = None
+                    self, runtime_dir: Path, *, loopback: bool = False, seq_id: int | None = None, cancel_token: Any = None
                 ) -> None:
                     exec_order.append("start_begin")
                     start_entered.set()
@@ -1922,13 +1924,13 @@ class TestBatch1BConcurrencyFixes(unittest.TestCase):
                 self.assertTrue(stop_box[0]["ok"])
                 self.assertEqual(exec_order, ["start_begin", "start_end", "stop_begin", "stop_end"])
 
-                ctrl_w = daemon._ctrl_trigger_worker
+                ctrl_w = daemon._capture_thread
                 shut_resp = send_control_command(rt, {"cmd": "shutdown"}, timeout_sec=2.0)
                 self.assertTrue(shut_resp["ok"])
                 srv_th.join(timeout=3.0)
                 self.assertFalse(srv_th.is_alive())
                 if ctrl_w is not None:
-                    self.assertFalse(ctrl_w.is_alive(), "control trigger worker leaked after shutdown")
+                    self.assertFalse(ctrl_w.is_alive(), "capture_lane thread leaked after shutdown")
             finally:
                 release_start.set()
                 release_stop.set()
@@ -2181,12 +2183,13 @@ class TestBatch1BConcurrencyFixes(unittest.TestCase):
             plat.close()
 
     def test_macos_internal_audio_disconnect_does_not_block_shim_reader_or_event_worker(self) -> None:
-        """6) Slow rec.stop() on audio_devices_changed runs off _shim_reader/_event_worker threads."""
+        """6) audio_devices_changed notifies daemon non-blockingly without spawning disconnect forwarder thread or blocking _shim_reader."""
         from agent_voice_input.platform_macos import MacOSPlatform, _MacRecSession
 
         stop_entered = threading.Event()
         release_stop = threading.Event()
         lost_fired = threading.Event()
+        lost_seqs: list[int | None] = []
 
         class _SlowStopRec:
             def stop(self, *, drain_sec: float = 0.0) -> bytes:
@@ -2208,7 +2211,9 @@ class TestBatch1BConcurrencyFixes(unittest.TestCase):
                 )
                 with plat._rec_cond:
                     plat._cur_session = sess
-                plat.set_recorder_lost_callback(lambda *, seq_id=None: lost_fired.set())
+                plat.set_recorder_lost_callback(
+                    lambda *, seq_id=None: (lost_seqs.append(seq_id), lost_fired.set())
+                )
 
                 t0 = time.monotonic()
                 plat._on_shim_internal_event(
@@ -2220,11 +2225,16 @@ class TestBatch1BConcurrencyFixes(unittest.TestCase):
                     }
                 )
                 dt = time.monotonic() - t0
-                self.assertLess(dt, 0.6, f"_on_shim_internal_event blocked caller ({dt:.3f}s)")
-                self.assertTrue(stop_entered.wait(timeout=1.0))
+                self.assertLess(dt, 0.2, f"_on_shim_internal_event blocked caller ({dt:.3f}s)")
+                self.assertFalse(stop_entered.is_set(), "slow rec.stop() must be owned by capture_lane, not _shim_reader")
                 self.assertFalse(plat.is_recording)
-                release_stop.set()
-                self.assertTrue(lost_fired.wait(timeout=2.0))
+                self.assertTrue(lost_fired.is_set())
+                self.assertEqual(lost_seqs, [7])
+                self.assertEqual(plat.last_audio_error, "coreaudio_device_disconnected")
+                self.assertFalse(
+                    any(t.name == "avi-mac-rec-disconnect" for t in threading.enumerate()),
+                    "legacy avi-mac-rec-disconnect forwarder thread must not be spawned",
+                )
             finally:
                 release_stop.set()
                 plat.close()
@@ -2657,7 +2667,7 @@ class TestBatch1BConcurrencyFixes(unittest.TestCase):
 
             class _SlowStartPlat(_TorturePlatform):
                 def start_recording(
-                    self, runtime_dir: Path, *, loopback: bool = False, seq_id: int | None = None
+                    self, runtime_dir: Path, *, loopback: bool = False, seq_id: int | None = None, cancel_token: Any = None
                 ) -> None:
                     start_entered.set()
                     release_start.wait(timeout=3.0)
@@ -2731,8 +2741,8 @@ class TestBatch1BConcurrencyFixes(unittest.TestCase):
                 t2.start()
                 dl_q1 = time.monotonic() + 2.0
                 while time.monotonic() < dl_q1:
-                    with daemon._ctrl_trigger_cv:
-                        if len(daemon._ctrl_trigger_q) >= 1:
+                    with daemon._capture_cv:
+                        if len(daemon._capture_q) >= 1:
                             break
                     time.sleep(0.005)
                 t3 = threading.Thread(
@@ -2742,8 +2752,8 @@ class TestBatch1BConcurrencyFixes(unittest.TestCase):
                 t3.start()
                 dl_q2 = time.monotonic() + 2.0
                 while time.monotonic() < dl_q2:
-                    with daemon._ctrl_trigger_cv:
-                        if len(daemon._ctrl_trigger_q) >= 2:
+                    with daemon._capture_cv:
+                        if len(daemon._capture_q) >= 2:
                             break
                     time.sleep(0.005)
 
@@ -2827,7 +2837,7 @@ class TestBatch1BConcurrencyFixes(unittest.TestCase):
 
             class _SlowStartPlat2(_TorturePlatform):
                 def start_recording(
-                    self, runtime_dir: Path, *, loopback: bool = False, seq_id: int | None = None
+                    self, runtime_dir: Path, *, loopback: bool = False, seq_id: int | None = None, cancel_token: Any = None
                 ) -> None:
                     start_entered.set()
                     release_start.wait(timeout=3.0)
@@ -2931,13 +2941,20 @@ class TestBatch1BConcurrencyFixes(unittest.TestCase):
                 tracker=tracker,
                 paste_settle_sec=0.0,
             )
-            orig_lost = daemon._on_recorder_lost
+            orig_lost = daemon._on_recorder_lost_async
+            stop_rec_calls = [0]
+            orig_plat_stop = plat.stop_recording
 
             def _counting_lost(*, seq_id: int | None = None) -> None:
                 lost_cb_count[0] += 1
                 orig_lost(seq_id=seq_id)
 
+            def _counting_stop(*, drain: bool = True) -> tuple[bytes, str]:
+                stop_rec_calls[0] += 1
+                return orig_plat_stop(drain=drain)
+
             plat.set_recorder_lost_callback(_counting_lost)
+            plat.stop_recording = _counting_stop  # type: ignore[method-assign]
             win = ForegroundWindow(hwnd=10, process="Ghostty", title="codex")
             # Pin foreground window resolution so macOS tests never spawn real osascript.
             plat.resolve_foreground_window = lambda w=None: w or win  # type: ignore[method-assign]
@@ -2945,17 +2962,9 @@ class TestBatch1BConcurrencyFixes(unittest.TestCase):
             plat._run_osascript = (  # type: ignore[method-assign]
                 lambda *a, **kw: (_ for _ in ()).throw(AssertionError("unexpected real osascript call"))
             )
-            stop_waiting_busy = threading.Event()
-            orig_wait_idle = plat._wait_session_idle_locked
-
-            def _wrapped_wait_idle(session: Any, timeout_sec: float) -> bool:
-                stop_waiting_busy.set()
-                return orig_wait_idle(session, timeout_sec)
-
-            plat._wait_session_idle_locked = _wrapped_wait_idle  # type: ignore[method-assign]
             try:
                 self.assertTrue(daemon.handle_trigger("ptt_start", win)["ok"])
-                # CoreAudio disconnects while recording is active
+                # CoreAudio disconnects while recording is active -> non-blocking enqueue on capture_lane
                 plat._on_shim_internal_event(
                     {
                         "event": "audio_devices_changed",
@@ -2966,27 +2975,30 @@ class TestBatch1BConcurrencyFixes(unittest.TestCase):
                 )
                 self.assertTrue(stop_entered.wait(timeout=2.0))
 
-                # User releases PTT immediately while async disconnect cleanup is inside rec.stop()
+                # User releases PTT immediately while capture_lane is executing recorder_lost stop_recording()
                 stop_box: list[dict[str, Any]] = []
                 t_stop = threading.Thread(
                     target=lambda: stop_box.append(daemon.handle_trigger("ptt_stop", win)),
                     daemon=True,
                 )
                 t_stop.start()
-                self.assertTrue(
-                    stop_waiting_busy.wait(timeout=2.0),
-                    "ptt_stop must take over the session before releasing disconnect cleanup",
-                )
+                dl_q = time.monotonic() + 2.0
+                while time.monotonic() < dl_q:
+                    with daemon._capture_cv:
+                        if len(daemon._capture_q) >= 1:
+                            break
+                    time.sleep(0.005)
                 release_stop.set()
                 t_stop.join(timeout=2.0)
 
                 self.assertEqual(len(stop_box), 1)
                 self.assertTrue(stop_box[0]["ok"])
                 self.assertEqual(plat.last_audio_error, "coreaudio_device_disconnected")
-                self.assertEqual(lost_cb_count[0], 0, "disconnect callback must not double-finalize")
+                self.assertEqual(lost_cb_count[0], 1)
+                self.assertEqual(stop_rec_calls[0], 1, "capture_lane must stop & finalize exactly once")
 
                 dl = time.monotonic() + 2.0
-                while time.monotonic() < dl and daemon.state != "idle":
+                while time.monotonic() < dl and (daemon.state != "idle" or not daemon.last_result):
                     time.sleep(0.01)
                 lr = daemon.last_result
                 self.assertTrue(lr.get("capture_interrupted"))

@@ -45,7 +45,7 @@ from .audio_proc import (
     spawn_utterance_archive,
     wait_recording_archives,
 )
-from .cancel import OperationCancelled, deadline_after, remaining
+from .cancel import OperationCancelled, deadline_after, remaining, wait_event
 from .config import (
     AudioConfig,
     Config,
@@ -1727,6 +1727,8 @@ def _execute_stage1(
     archive_sink: Callable[[threading.Thread], None] | None,
     known_cwds_override: Sequence[str] | None = None,
     recorder_lost: bool = False,
+    origin_probe: _OriginWindowProbe | None = None,
+    origin_resolve_timeout_sec: float = 4.0,
 ) -> None:
     if isinstance(raw_wav, (bytes, bytearray)) and len(raw_wav) == 0:
         if c_rsn := cancel_reason_fn():
@@ -1791,13 +1793,23 @@ def _execute_stage1(
 
     _ = archive_sink
 
+    eff_origin_win = origin_window
+    if origin_probe is not None:
+        eff_origin_win = origin_probe.resolve(
+            origin_resolve_timeout_sec, cancel_token=cancel_token
+        )
+        st.win = eff_origin_win
+        if c_rsn := cancel_reason_fn():
+            st.skipped_reason = c_rsn
+            return
+
     asr_ctx = _resolve_stage1_context(
         st,
         cfg=cfg,
         env=env,
         tracker=tracker,
         platform=platform,
-        origin_window=origin_window,
+        origin_window=eff_origin_win,
         window_title_override=window_title_override,
         audio_source=audio_source,
         explicit_mode=explicit_mode,
@@ -2426,51 +2438,104 @@ def classify_delivered_commit_hud(
 
 
 class _OriginWindowProbe:
-    """Optional background foreground-window resolver started alongside recording start."""
+    """Cancellable background foreground-window resolver started alongside recording start."""
 
-    __slots__ = ("_platform", "_trigger_win", "_resolver", "_box", "_err", "_done", "_spawn_failed")
+    __slots__ = (
+        "_platform",
+        "_trigger_win",
+        "_resolver",
+        "_cancel_token",
+        "_immediate",
+        "_box",
+        "_err",
+        "_done",
+        "_spawn_failed",
+    )
 
-    def __init__(self, platform: Any, trigger_win: ForegroundWindow | None, seq_id: int) -> None:
+    def __init__(
+        self,
+        platform: Any,
+        trigger_win: ForegroundWindow | None,
+        seq_id: int,
+        *,
+        cancel_token: CancelToken | None = None,
+        on_resolved: Callable[[ForegroundWindow], None] | None = None,
+    ) -> None:
         self._platform = platform
         self._trigger_win = trigger_win
         self._resolver = getattr(platform, "resolve_foreground_window", None)
+        self._cancel_token = cancel_token
+        self._immediate: ForegroundWindow | None = None
         self._box: list[ForegroundWindow | None] = [None]
         self._err: list[BaseException | None] = [None]
         self._done: threading.Event | None = None
         self._spawn_failed = False
-        if (
-            not (trigger_win is not None and trigger_win.origin_drifted)
-            and callable(self._resolver)
-            and bool(getattr(platform, "_concurrent_origin_resolve", False))
+
+        if trigger_win is not None and trigger_win.origin_drifted:
+            self._immediate = trigger_win
+            return
+        has_resolver = callable(self._resolver)
+        if not has_resolver and trigger_win is not None and (
+            trigger_win.title or trigger_win.process or trigger_win.hwnd
         ):
-            done_evt = threading.Event()
-            self._done = done_evt
-            res_fn = self._resolver
+            self._immediate = self._apply_conflict_check(trigger_win)
+            return
 
-            def _bg() -> None:
-                try:
-                    self._box[0] = res_fn(trigger_win)
-                except BaseException as exc:
-                    self._err[0] = exc
-                finally:
-                    done_evt.set()
+        done_evt = threading.Event()
+        self._done = done_evt
+        res_fn = self._resolver if has_resolver else None
 
+        def _bg() -> None:
+            final_win: ForegroundWindow | None = None
             try:
-                threading.Thread(target=_bg, name=f"avi-origin-{seq_id}", daemon=True).start()
-            except Exception:
-                self._done = None
-                self._spawn_failed = True
+                if self._cancel_token is not None and self._cancel_token.is_cancelled():
+                    return
+                if res_fn is not None:
+                    sampled = res_fn(trigger_win)
+                    final_win = self._finalize_sampled(sampled, require_identity=True)
+                else:
+                    sampled = self._platform.get_foreground_window()
+                    final_win = self._finalize_sampled(sampled, require_identity=False)
+                self._box[0] = final_win
+            except BaseException as exc:
+                self._err[0] = exc
+            finally:
+                done_evt.set()
+            if (
+                final_win is not None
+                and on_resolved is not None
+                and (self._cancel_token is None or not self._cancel_token.is_cancelled())
+            ):
+                try:
+                    on_resolved(final_win)
+                except Exception:
+                    pass
 
-    def resolve(self, timeout_sec: float) -> ForegroundWindow:
+        try:
+            threading.Thread(target=_bg, name=f"avi-origin-{seq_id}", daemon=True).start()
+        except Exception:
+            self._done = None
+            self._spawn_failed = True
+
+    def _drifted_fallback(self) -> ForegroundWindow:
         tw = self._trigger_win
-        if tw is not None and tw.origin_drifted:
-            return tw
-        if self._spawn_failed:
-            win_now = replace(tw, origin_drifted=True) if tw is not None else ForegroundWindow(origin_drifted=True)
-        elif self._done is not None:
-            finished = self._done.wait(timeout=timeout_sec)
-            sampled = self._box[0] if finished and self._err[0] is None else None
-            has_identity = sampled is not None and bool(
+        return replace(tw, origin_drifted=True) if tw is not None else ForegroundWindow(origin_drifted=True)
+
+    def _apply_conflict_check(self, win_now: ForegroundWindow) -> ForegroundWindow:
+        tw = self._trigger_win
+        if tw is not None and not win_now.origin_drifted:
+            conflict_fn = getattr(self._platform, "origin_resolution_conflicted", None)
+            if callable(conflict_fn) and conflict_fn(tw, win_now):
+                return replace(tw, origin_drifted=True)
+        return win_now
+
+    def _finalize_sampled(
+        self, sampled: ForegroundWindow | None, *, require_identity: bool
+    ) -> ForegroundWindow:
+        if sampled is None:
+            return self._drifted_fallback()
+        if require_identity:
+            has_identity = bool(
                 sampled.hwnd > 0
                 or sampled.process
                 or sampled.bundle_id
@@ -2480,23 +2545,51 @@ class _OriginWindowProbe:
                 or sampled.tmux_pane
             )
             if not has_identity:
-                win_now = replace(tw, origin_drifted=True) if tw is not None else ForegroundWindow(origin_drifted=True)
+                return self._drifted_fallback()
+        return self._apply_conflict_check(sampled)
+
+    @property
+    def is_ready(self) -> bool:
+        return self._immediate is not None or self._spawn_failed or (self._done is not None and self._done.is_set())
+
+    def peek(self) -> ForegroundWindow | None:
+        if self._immediate is not None:
+            return self._immediate
+        if self._spawn_failed:
+            return self._drifted_fallback()
+        if self._done is not None and self._done.is_set():
+            return self._box[0] if self._err[0] is None and self._box[0] is not None else self._drifted_fallback()
+        return None
+
+    def cancel(self, reason: str = "cancelled") -> None:
+        if self._cancel_token is not None:
+            self._cancel_token.cancel(reason)
+
+    def resolve(
+        self, timeout_sec: float, *, cancel_token: CancelToken | None = None
+    ) -> ForegroundWindow:
+        if self._immediate is not None:
+            return self._immediate
+        if self._spawn_failed:
+            return self._drifted_fallback()
+        done = self._done
+        if done is None:
+            return self._drifted_fallback()
+        if not done.is_set():
+            eff_tok = cancel_token if cancel_token is not None else self._cancel_token
+            if eff_tok is not None and self._cancel_token is not None and eff_tok is not self._cancel_token:
+                hid = eff_tok.register_abort(lambda: self._cancel_token.cancel(eff_tok.reason or "cancelled"))
+                try:
+                    finished = wait_event(done, timeout=timeout_sec, cancel_token=eff_tok)
+                finally:
+                    eff_tok.unregister_abort(hid)
             else:
-                assert sampled is not None
-                win_now = sampled
-        elif callable(self._resolver):
-            win_now = self._resolver(tw)
-        else:
-            win_now = (
-                tw
-                if (tw and (tw.origin_drifted or tw.title or tw.process or tw.hwnd))
-                else self._platform.get_foreground_window()
-            )
-        if tw is not None and not win_now.origin_drifted:
-            conflict_fn = getattr(self._platform, "origin_resolution_conflicted", None)
-            if callable(conflict_fn) and conflict_fn(tw, win_now):
-                win_now = replace(tw, origin_drifted=True)
-        return win_now
+                finished = wait_event(done, timeout=timeout_sec, cancel_token=eff_tok)
+            if not finished:
+                return self._drifted_fallback()
+        if self._err[0] is not None or self._box[0] is None:
+            return self._drifted_fallback()
+        return self._box[0]
 
 
 def classify_capture_error(

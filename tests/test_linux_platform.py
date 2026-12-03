@@ -2431,7 +2431,7 @@ class TestLinuxR2ColdReviewRegressions(unittest.TestCase):
                 plat.close()
 
     def test_p1_r2_1_ipc_cancel_preserves_fifo_and_queue_full_has_no_side_effect(self) -> None:
-        """[P1-R2-1] Queued toggle ahead of cancel preserves FIFO; full queue has zero abort side effect; pre-aborted seq binds cleanly."""
+        """[P1-R2-1] Queued toggle ahead of cancel preserves FIFO; full queue has zero abort side effect; targeted seq cancel preserves newer recording."""
         with tempfile.TemporaryDirectory(prefix="avi-p1r21-") as td:
             rt = Path(td)
             cfg = Config()
@@ -2442,15 +2442,16 @@ class TestLinuxR2ColdReviewRegressions(unittest.TestCase):
             # Part A: toggle A blocks in startup; toggle B is queued ahead of cancel -> cancel MUST NOT pre-abort A.
             a_entered = threading.Event()
             release_a = threading.Event()
-            abort_calls: list[int] = []
+            seen_cancel_tokens: list[object] = []
             start_seqs: list[int] = []
 
-            def _fake_start(runtime_dir, *, loopback=False, seq_id=None):
+            def _fake_start(runtime_dir, *, loopback=False, seq_id=None, cancel_token=None):
                 start_seqs.append(int(seq_id or 0))
+                seen_cancel_tokens.append(cancel_token)
                 if seq_id == 1:
                     a_entered.set()
                     release_a.wait(timeout=3.0)
-                    if abort_calls:
+                    if cancel_token is not None and cancel_token.is_cancelled():
                         raise MicrophoneUnavailableError(
                             "recording startup cancelled", reason_code="cancelled", hud_state="cancelled"
                         )
@@ -2463,10 +2464,6 @@ class TestLinuxR2ColdReviewRegressions(unittest.TestCase):
             def _fake_cancel():
                 plat._is_recording = False
 
-            def _fake_abort():
-                abort_calls.append(1)
-                release_a.set()
-
             d = daemon_mod.VoiceInputDaemon(
                 cfg, platform=plat, runtime_dir=rt, env={**plat.env, "GROQ_API_KEY": "gsk_test"}
             )
@@ -2476,7 +2473,6 @@ class TestLinuxR2ColdReviewRegressions(unittest.TestCase):
                     mock.patch.object(plat, "start_recording", side_effect=_fake_start),
                     mock.patch.object(plat, "stop_recording", side_effect=_fake_stop),
                     mock.patch.object(plat, "cancel_recording", side_effect=_fake_cancel),
-                    mock.patch.object(plat, "abort_recording_startup", side_effect=_fake_abort),
                     mock.patch.object(d, "_enqueue_utterance_locked", side_effect=lambda _t: None),
                 ):
                     srv_th = threading.Thread(target=d.serve_forever, daemon=True)
@@ -2509,12 +2505,12 @@ class TestLinuxR2ColdReviewRegressions(unittest.TestCase):
                         th_b.start()
                         wait_q = time.monotonic() + 2.0
                         while time.monotonic() < wait_q:
-                            with d._ctrl_trigger_cv:
-                                if len(d._ctrl_trigger_q) >= 1:
+                            with d._capture_cv:
+                                if len(d._capture_q) >= 1:
                                     break
                             time.sleep(0.01)
-                        with d._ctrl_trigger_cv:
-                            self.assertEqual(len(d._ctrl_trigger_q), 1)
+                        with d._capture_cv:
+                            self.assertEqual(len(d._capture_q), 1)
 
                         # Now send cancel behind toggle B -> MUST NOT pre-abort A!
                         th_c = threading.Thread(
@@ -2526,11 +2522,15 @@ class TestLinuxR2ColdReviewRegressions(unittest.TestCase):
                         th_c.start()
                         wait_q2 = time.monotonic() + 2.0
                         while time.monotonic() < wait_q2:
-                            with d._ctrl_trigger_cv:
-                                if len(d._ctrl_trigger_q) >= 2:
+                            with d._capture_cv:
+                                if len(d._capture_q) >= 2:
                                     break
                             time.sleep(0.01)
-                        self.assertEqual(abort_calls, [], "cancel ahead-aborted A despite queued toggle B!")
+                        self.assertEqual(len(seen_cancel_tokens), 1)
+                        self.assertFalse(
+                            seen_cancel_tokens[0].is_cancelled(),  # type: ignore[union-attr]
+                            "cancel ahead-aborted A despite queued toggle B!",
+                        )
 
                         # Release A cleanly -> A starts (seq=1), toggle B stops A (seq=1), cancel sees no second recording!
                         release_a.set()
@@ -2545,55 +2545,71 @@ class TestLinuxR2ColdReviewRegressions(unittest.TestCase):
                         self.assertTrue(res_c.get("ok"), f"res_c={res_c}")
                         self.assertEqual(res_c.get("cancelled_ids"), [])
 
-                        # Part B: Full control queue -> rejected cancel MUST NOT call abort_recording_startup!
-                        # Use a fresh daemon instance (no worker thread draining _ctrl_trigger_q) for determinism.
-                        abort_calls.clear()
+                        # Part B: Full control queue -> rejected cancel MUST NOT cancel active startup token!
+                        from agent_voice_input.cancel import CancelToken
+
                         d_full = daemon_mod.VoiceInputDaemon(
                             cfg, platform=plat, runtime_dir=rt / "full", env={**plat.env, "GROQ_API_KEY": "gsk_test"}
                         )
+                        full_tok = CancelToken()
                         with d_full._lock:
                             d_full._recording_active = True
                             d_full._recording_seq_id = 99
+                            d_full._capture_phase = "starting"
+                            d_full._startup_session = daemon_mod._StartupSession(
+                                seq_id=99, startup_tok=full_tok, silent_hud=True
+                            )
                         s_dummy_pairs: list[tuple[socket.socket, socket.socket]] = []
                         try:
-                            with d_full._ctrl_trigger_cv:
+                            with d_full._capture_cv:
                                 for _ in range(d_full._CTRL_TRIGGER_QUEUE_MAXLEN):
                                     s1, s2 = socket.socketpair()
                                     s_dummy_pairs.append((s1, s2))
-                                    d_full._ctrl_trigger_q.append((s1, {"cmd": "toggle"}, None))
+                                    d_full._capture_q.append(
+                                        daemon_mod._CaptureCommand(
+                                            kind="control_ipc",
+                                            payload={"req": {"cmd": "toggle"}, "arrival_ts": 0.0},
+                                            conn=s1,
+                                        )
+                                    )
                             s_rej_srv, s_rej_cli = socket.socketpair()
                             try:
                                 accepted = d_full._dispatch_control_trigger(s_rej_srv, {"cmd": "cancel"})
                                 self.assertFalse(accepted)
-                                self.assertEqual(abort_calls, [], "full queue cancel must have zero abort side effect!")
+                                self.assertFalse(
+                                    full_tok.is_cancelled(),
+                                    "full queue cancel must have zero abort side effect!",
+                                )
                                 raw_reply = s_rej_cli.recv(4096).decode("utf-8")
                                 self.assertIn("control queue full", raw_reply)
                             finally:
                                 s_rej_srv.close()
                                 s_rej_cli.close()
                         finally:
-                            with d_full._ctrl_trigger_cv:
-                                d_full._ctrl_trigger_q.clear()
+                            with d_full._capture_cv:
+                                d_full._capture_q.clear()
                             for s1, s2 in s_dummy_pairs:
                                 s1.close()
                                 s2.close()
-                            d_full.tracker.close()
+                            d_full.close()
 
-                        # Part C: Bound pre_aborted_seq=1 consumes seq=1 without touching newer active recording seq=2!
+                        # Part C: Targeted cancel for seq_id=1 must NOT touch newer active recording seq=2!
                         with d._lock:
-                            d._aborted_startup_seqs.append(1)
                             d._recording_active = True
                             d._recording_seq_id = 2
                             d._rec_seq_id = 2
+                            d._capture_phase = "live"
                             d.seq_id = 2
-                        resp_bound = d.handle_cancel(pre_aborted_seq=1, silent_hud=True)
-                        self.assertTrue(resp_bound.get("ok"))
-                        self.assertEqual(resp_bound.get("cancelled_recording"), 1)
+                        resp_bound = d.handle_cancel(seq_id=1, silent_hud=True)
+                        self.assertFalse(resp_bound.get("ok"))
+                        self.assertEqual(resp_bound.get("ignored"), "not_found")
+                        self.assertEqual(resp_bound.get("cancelled_ids"), [])
                         with d._lock:
-                            self.assertTrue(d._recording_active, "bound cancel for seq=1 must NOT cancel seq=2!")
+                            self.assertTrue(d._recording_active, "targeted cancel for seq=1 must NOT cancel seq=2!")
                             self.assertEqual(d._recording_seq_id, 2)
                             d._recording_active = False
                             d._recording_seq_id = -1
+                            d._capture_phase = "idle"
                     finally:
                         d._stop_evt.set()
                         srv_th.join(timeout=2.0)
@@ -2780,13 +2796,14 @@ class TestLinuxR2ColdReviewRegressions(unittest.TestCase):
             plat.close()
 
     def test_p1_r3_1_ipc_cancel_during_stop_probe_still_cancels_inflight_utterance(self) -> None:
-        """[P1-1] Only genuine first-frame startup abort binds pre_aborted_seq; IPC cancel during stop probe cancels inflight A."""
-        # Part A: LinuxPlatform.abort_recording_startup returns seq_id ONLY when interrupting active startup.
+        """[P1-1] CancelToken aborts active startup cleanly; IPC cancel during stop probe queues and cancels inflight A too."""
+        from agent_voice_input.cancel import CancelToken, OperationCancelled
+
+        # Part A: CancelToken aborts active LinuxPlatform.start_recording startup; committed token cannot cancel live recording.
         cfg_a = Config()
         cfg_a.audio.beep = False
         plat_a = platform_linux.LinuxPlatform(cfg_a, env=_WAYLAND_ENV)
         try:
-            self.assertIsNone(plat_a.abort_recording_startup())
             entered_start = threading.Event()
             aborted_rec = threading.Event()
             rec_err: list[BaseException] = []
@@ -2813,33 +2830,26 @@ class TestLinuxR2ColdReviewRegressions(unittest.TestCase):
                 def diagnostic_summary(self) -> str:
                     return ""
 
+            tok7 = CancelToken()
             with (
                 mock.patch.object(plat_a, "_resolve_effective_audio_source", return_value=("default", False, True)),
                 mock.patch.object(plat_a, "_new_recorder", return_value=_BlockingRec()),
             ):
                 th_st = threading.Thread(
-                    target=lambda: (
-                        None
-                        if not True
-                        else self._capture_exc(
-                            lambda: plat_a.start_recording(Path("/tmp"), seq_id=7), rec_err
-                        )
+                    target=lambda: self._capture_exc(
+                        lambda: plat_a.start_recording(Path("/tmp"), seq_id=7, cancel_token=tok7), rec_err
                     ),
                     daemon=True,
                 )
                 th_st.start()
                 self.assertTrue(entered_start.wait(timeout=2.0))
-                # Mismatching expected_seq_id returns None and does NOT abort seq=7
-                self.assertIsNone(plat_a.abort_recording_startup(expected_seq_id=6))
-                self.assertFalse(aborted_rec.is_set())
-                # Matching expected_seq_id aborts startup and returns 7; repeat call returns None
-                self.assertEqual(plat_a.abort_recording_startup(expected_seq_id=7), 7)
-                self.assertIsNone(plat_a.abort_recording_startup(expected_seq_id=7))
+                self.assertTrue(tok7.cancel("cancelled"))
+                self.assertFalse(tok7.cancel("cancelled"))
                 th_st.join(timeout=2.0)
             self.assertEqual(len(rec_err), 1)
-            self.assertEqual(getattr(rec_err[0], "reason_code", ""), "cancelled")
+            self.assertIsInstance(rec_err[0], OperationCancelled)
 
-            # Once startup succeeds (normal recording active), abort_recording_startup returns None.
+            # Once startup succeeds and token commits, cancel() returns False without touching live recording.
             class _QuickRec:
                 last_stderr = ""
                 last_returncode = None
@@ -2856,13 +2866,15 @@ class TestLinuxR2ColdReviewRegressions(unittest.TestCase):
                 def diagnostic_summary(self) -> str:
                     return ""
 
+            tok8 = CancelToken()
             with (
                 mock.patch.object(plat_a, "_resolve_effective_audio_source", return_value=("default", False, True)),
                 mock.patch.object(plat_a, "_new_recorder", return_value=_QuickRec()),
             ):
-                plat_a.start_recording(Path("/tmp"), seq_id=8)
+                plat_a.start_recording(Path("/tmp"), seq_id=8, cancel_token=tok8)
+                self.assertTrue(tok8.try_commit())
                 self.assertTrue(plat_a._is_recording)
-                self.assertIsNone(plat_a.abort_recording_startup(expected_seq_id=8))
+                self.assertFalse(tok8.cancel("cancelled"))
                 self.assertTrue(plat_a._is_recording)
                 plat_a.stop_recording(drain=False)
         finally:
@@ -3011,18 +3023,20 @@ class TestLinuxR2ColdReviewRegressions(unittest.TestCase):
                         )
                         th_cancel.start()
                         wq = time.monotonic() + 2.0
-                        queued_pre_aborted: list[int | None] = []
+                        queued_kinds: list[str] = []
                         while time.monotonic() < wq:
-                            with d._ctrl_trigger_cv:
-                                if len(d._ctrl_trigger_q) >= 1:
-                                    queued_pre_aborted = [item[2] for item in d._ctrl_trigger_q]
+                            with d._capture_cv:
+                                if len(d._capture_q) >= 1:
+                                    queued_kinds = [item.kind for item in d._capture_q]
                                     break
                             time.sleep(0.01)
                         self.assertEqual(
-                            queued_pre_aborted,
-                            [None],
-                            f"cancel during stop probe must NOT bind pre_aborted_seq to B: {queued_pre_aborted}",
+                            queued_kinds,
+                            ["cancel"],
+                            f"cancel during stop probe must queue onto capture_lane: {queued_kinds}",
                         )
+                        with d._lock:
+                            self.assertIsNone(d._startup_session)
 
                         # 5. Release stop probe -> B stops -> cancel runs and cancels BOTH A and B!
                         release_probe.set()
@@ -3210,9 +3224,9 @@ class TestLinuxR2ColdReviewRegressions(unittest.TestCase):
                         wq = time.monotonic() + 2.0
                         queued_cmds: list[str] = []
                         while time.monotonic() < wq:
-                            with d._ctrl_trigger_cv:
-                                if len(d._ctrl_trigger_q) >= 1:
-                                    queued_cmds = [str(item[1].get("cmd") or "") for item in d._ctrl_trigger_q]
+                            with d._capture_cv:
+                                if len(d._capture_q) >= 1:
+                                    queued_cmds = [item.kind for item in d._capture_q]
                                     break
                             time.sleep(0.01)
                         self.assertEqual(queued_cmds, ["cancel"])
@@ -3255,7 +3269,7 @@ class TestLinuxR2ColdReviewRegressions(unittest.TestCase):
                 plat.close()
 
     def test_p1_r5_cancel_after_queue_unlock_before_start_recording_aborts_b_without_ffmpeg_or_a(self) -> None:
-        """[R5 P1] Cancel arriving after _ctrl_trigger_cv unlock and before start_recording() must pre-abort B, skip ffmpeg, and keep A."""
+        """[R5 P1] Cancel arriving while B is in starting before start_recording() must fast-cancel B via CancelToken, skip ffmpeg, and keep A."""
         from agent_voice_input import control_ipc, daemon as daemon_mod
         from agent_voice_input.asr_providers import AsrResult
         from agent_voice_input.audio_proc import AudioGateResult
@@ -3284,7 +3298,6 @@ class TestLinuxR2ColdReviewRegressions(unittest.TestCase):
             before_start_rec = threading.Event()
             release_before_start_rec = threading.Event()
             delivered: list[tuple[int | None, str]] = []
-            pre_abort_results: list[int | None] = []
             new_rec_calls: list[int] = []
             fake_clock = [100.0]
 
@@ -3326,17 +3339,10 @@ class TestLinuxR2ColdReviewRegressions(unittest.TestCase):
                     return ""
 
             orig_start_recording = plat.start_recording
-            orig_abort_startup = plat.abort_recording_startup
-
-            def _spied_abort(*, expected_seq_id: int | None = None) -> int | None:
-                res = orig_abort_startup(expected_seq_id=expected_seq_id)
-                pre_abort_results.append(res)
-                return res
 
             def _barrier_start_recording(*args, **kwargs):
                 if a_in_refiner.is_set():
-                    # Strictly after _pop_queued_start_cancel_or_arm() released _ctrl_trigger_cv,
-                    # and strictly before orig_start_recording() enters.
+                    # Strictly after capture_lane transitioned to starting and before orig_start_recording() enters.
                     before_start_rec.set()
                     release_before_start_rec.wait(timeout=3.0)
                 return orig_start_recording(*args, **kwargs)
@@ -3365,7 +3371,6 @@ class TestLinuxR2ColdReviewRegressions(unittest.TestCase):
                     mock.patch.object(plat, "_resolve_effective_audio_source", return_value=("default", False, True)),
                     mock.patch.object(plat, "_new_recorder", side_effect=_counting_new_rec),
                     mock.patch.object(plat, "start_recording", side_effect=_barrier_start_recording),
-                    mock.patch.object(plat, "abort_recording_startup", side_effect=_spied_abort),
                     mock.patch.object(
                         plat,
                         "get_foreground_window",
@@ -3391,7 +3396,7 @@ class TestLinuxR2ColdReviewRegressions(unittest.TestCase):
                         self.assertTrue(a_in_refiner.wait(timeout=3.0), "utterance A did not enter refiner")
                         self.assertEqual(len(new_rec_calls), 1)
 
-                        # 2. Start utterance B -> pauses right after _ctrl_trigger_cv unlock, before start_recording().
+                        # 2. Start utterance B -> pauses right after entering starting, before orig_start_recording().
                         fake_clock[0] += 1.0
                         res_start_b: dict = {}
                         th_start_b = threading.Thread(
@@ -3406,8 +3411,11 @@ class TestLinuxR2ColdReviewRegressions(unittest.TestCase):
                         self.assertTrue(before_start_rec.wait(timeout=2.0), "B did not reach pre-start_recording barrier")
                         with d._lock:
                             seq_b = d._recording_seq_id
+                            sess_b = d._startup_session
+                        self.assertIsNotNone(sess_b)
+                        assert sess_b is not None
 
-                        # 3. Send real IPC cancel while B is paused at the barrier -> pre-abort MUST hit cur_seq!
+                        # 3. Send real IPC cancel while B is paused at the barrier -> fast-cancels startup_tok immediately!
                         res_cancel: dict = {}
                         th_cancel = threading.Thread(
                             target=lambda: res_cancel.update(
@@ -3419,17 +3427,13 @@ class TestLinuxR2ColdReviewRegressions(unittest.TestCase):
                         )
                         th_cancel.start()
                         wq = time.monotonic() + 2.0
-                        queued_pre_aborts: list[int | None] = []
-                        while time.monotonic() < wq:
-                            with d._ctrl_trigger_cv:
-                                if len(d._ctrl_trigger_q) >= 1:
-                                    queued_pre_aborts = [item[2] for item in d._ctrl_trigger_q]
-                                    break
+                        while time.monotonic() < wq and not sess_b.startup_tok.is_cancelled():
                             time.sleep(0.01)
-                        self.assertEqual(pre_abort_results, [seq_b])
-                        self.assertEqual(queued_pre_aborts, [seq_b])
+                        self.assertTrue(sess_b.startup_tok.is_cancelled())
+                        with d._lock:
+                            self.assertIsNotNone(sess_b.cancel_winner)
 
-                        # 4. Release barrier -> start_recording() sees armed cancel_evt set, skips ffmpeg, cancels only B.
+                        # 4. Release barrier -> start_recording() sees cancelled cancel_token, skips ffmpeg, cancels only B.
                         release_before_start_rec.set()
                         th_start_b.join(timeout=3.0)
                         th_cancel.join(timeout=3.0)
@@ -3437,15 +3441,16 @@ class TestLinuxR2ColdReviewRegressions(unittest.TestCase):
                         self.assertEqual(
                             len(new_rec_calls),
                             1,
-                            f"B must NOT open ffmpeg/recorder after pre-armed startup cancel: {new_rec_calls}",
+                            f"B must NOT open ffmpeg/recorder after fast startup cancel: {new_rec_calls}",
                         )
                         self.assertFalse(res_start_b.get("ok"), res_start_b)
                         self.assertEqual(res_start_b.get("seq_id"), seq_b, res_start_b)
                         self.assertTrue(res_cancel.get("ok"), res_cancel)
                         self.assertEqual(res_cancel.get("cancelled_recording"), seq_b, res_cancel)
                         self.assertEqual(res_cancel.get("cancelled_ids"), [seq_b], res_cancel)
-                        self.assertIsNone(plat._startup_cancel_evt)
-                        self.assertIsNone(plat._startup_seq_id)
+                        with d._lock:
+                            self.assertIsNone(d._startup_session)
+                            self.assertEqual(d._capture_phase, "idle")
 
                         # 5. Release refiner -> inflight utterance A MUST still complete and deliver!
                         release_refiner.set()

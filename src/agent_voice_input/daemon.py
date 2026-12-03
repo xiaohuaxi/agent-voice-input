@@ -33,7 +33,7 @@ from .audio_proc import (
     save_failed_audio,
     wait_recording_archives,
 )
-from .cancel import deadline_after
+from .cancel import OperationCancelled, deadline_after
 from .config import (
     Config,
     ensure_secure_dir,
@@ -123,6 +123,7 @@ from .hud import (
     format_copied_hud_text,
     format_missing_asr_key_hud_text,
     format_refiner_fallback_hud_text,
+    format_starting_mic_hud_text,
     format_tap_mode_hint_hud_text,
     format_too_short_hud_text,
 )
@@ -194,6 +195,70 @@ class _QueuedUtterance:
     stash_lock: threading.Lock = field(default_factory=threading.Lock)
     stashed_done: bool = False
     saved_audio: str = ""
+    origin_probe: _OriginWindowProbe | None = None
+    origin_cancel_token: CancelToken | None = None
+
+
+class _StartupCancelWaiter:
+    """Single-shot reply box for a caller that won zero-I/O startup cancellation."""
+
+    __slots__ = ("silent_hud", "conn", "done_evt", "result", "_lock", "_replied")
+
+    def __init__(
+        self,
+        *,
+        silent_hud: bool = False,
+        conn: socket.socket | None = None,
+        sync: bool = False,
+    ) -> None:
+        self.silent_hud = silent_hud
+        self.conn = conn
+        self.done_evt: threading.Event | None = threading.Event() if sync else None
+        self.result: dict[str, Any] | None = None
+        self._lock = threading.Lock()
+        self._replied = False
+
+    def resolve(
+        self,
+        resp: dict[str, Any],
+        send_fn: Callable[[socket.socket, Mapping[str, Any]], None],
+    ) -> None:
+        with self._lock:
+            if self._replied:
+                return
+            self._replied = True
+            self.result = resp
+            conn = self.conn
+            self.conn = None
+            ev = self.done_evt
+        if conn is not None:
+            try:
+                send_fn(conn, resp)
+            finally:
+                try:
+                    conn.close()
+                except OSError:
+                    pass
+        if ev is not None:
+            ev.set()
+
+
+@dataclass(slots=True, eq=False)
+class _StartupSession:
+    seq_id: int
+    startup_tok: CancelToken
+    silent_hud: bool
+    cancel_winner: _StartupCancelWaiter | None = None
+
+
+@dataclass(slots=True, eq=False)
+class _CaptureCommand:
+    kind: str  # "trigger" | "cancel" | "recorder_lost" | "control_ipc"
+    payload: dict[str, Any]
+    conn: socket.socket | None = None
+    done_evt: threading.Event | None = None
+    result: dict[str, Any] | None = None
+    exc: Exception | None = None
 
 
 @dataclass(slots=True, eq=False)
@@ -210,6 +275,7 @@ class VoiceInputDaemon:
     MAX_PENDING_UTTERANCES: int = MAX_PENDING_UTTERANCES
     MAX_STAGE2_CONCURRENCY: int = MAX_STAGE2_CONCURRENCY
     _origin_resolve_timeout_sec: float = 4.0
+    _STARTUP_HUD_DELAY_SEC: float = 0.3
     _CTRL_TRIGGER_QUEUE_MAXLEN: int = 32
     _IDLE_HOLD_HINT_COOLDOWN_SEC: float = 60.0
     _IDLE_HOLD_HINT_MAX_COUNT: int = 3
@@ -283,20 +349,26 @@ class VoiceInputDaemon:
         self._last_idle_hold_hint_ts: float = -1e9
         self.clock_fn, self.sleep_fn = clock_fn, sleep_fn
         self._paste_settle_sec = max(0.0, float(paste_settle_sec))
-        # Strict global lock hierarchy: _trigger_lock (T) -> _hud_lock (H) -> _lock / _queue_cv (L) -> Leaf locks
-        self._trigger_lock = threading.Lock()
+        # Strict global lock hierarchy: _hud_lock (H) -> _lock / _queue_cv / _capture_cv (L) -> Leaf locks
         self._hud_lock = threading.Lock()
         self._lock = threading.Lock()
         self._stop_evt = threading.Event()
         self._shutdown_urgent_evt = threading.Event()
         self._close_deadline: float | None = None
         self._queue_cv = threading.Condition(self._lock)
+        self._capture_cv = threading.Condition(self._lock)
+        self._capture_q: deque[_CaptureCommand] = deque()
+        self._capture_thread: threading.Thread | None = None
+        self._capture_phase: str = "idle"  # "idle" | "starting" | "live" | "stopping"
+        self._startup_session: _StartupSession | None = None
+        self._startup_hud_shown: bool = False
+        self._startup_hud_timer: threading.Timer | None = None
+        self._origin_probe: _OriginWindowProbe | None = None
+        self._origin_cancel_token: CancelToken | None = None
         self.state, self.seq_id, self._last_trigger_ts = "idle", 0, -1e9
         self._rec_seq_id: int = 0
         self._recording_active: bool = False
         self._recording_seq_id: int = -1
-        self._last_aborted_startup_seq: int = -1
-        self._aborted_startup_seqs: deque[int] = deque(maxlen=8)
         self._recording_trigger_action: str = ""
         self._recording_shim_id: int = 0
         self._stopping_capture: bool = False
@@ -326,9 +398,6 @@ class VoiceInputDaemon:
         self._deliver_lock = threading.Lock()
         self._selftest_lock = threading.Lock()
         self._probe_sem = threading.BoundedSemaphore(4)
-        self._ctrl_trigger_cv = threading.Condition()
-        self._ctrl_trigger_q: deque[tuple[socket.socket, dict[str, Any], int | None]] = deque()
-        self._ctrl_trigger_worker: threading.Thread | None = None
         self._control_threads: set[threading.Thread] = set()
         self._control_cancel_tokens: set[CancelToken] = set()
         self._refiner_users: int = 0
@@ -345,7 +414,7 @@ class VoiceInputDaemon:
         self._failed_prune_lock = threading.Lock()
         self._last_failed_prune_check: float = -1e9
         if (setter := getattr(self.platform, "set_recorder_lost_callback", None)) is not None:
-            setter(self._on_recorder_lost)
+            setter(self._on_recorder_lost_async)
         if (rec_setter := getattr(self.platform, "set_recorder_recovered_callback", None)) is not None:
             rec_setter(self._on_recorder_recovered)
         try:
@@ -478,6 +547,9 @@ class VoiceInputDaemon:
             return self._recording_active or self._stopping_capture
 
     def _clear_recording_state_locked(self) -> None:
+        self._capture_phase = "idle"
+        self._startup_session = None
+        self._startup_hud_shown = False
         self._recording_active = False
         self._recording_seq_id = -1
         self._recording_trigger_action = ""
@@ -485,6 +557,64 @@ class VoiceInputDaemon:
         self._cur_no_paste, self._cur_silent_hud = False, False
         self._rec_recovery_count, self._rec_recovery_gap_ms = 0, 0
         self._rec_hud_ready_seq, self._pending_recovery_toast_seq = -1, -1
+        self._origin_probe = None
+        self._origin_cancel_token = None
+
+    def _cancel_startup_hud_timer(self) -> None:
+        with self._lock:
+            t, self._startup_hud_timer = self._startup_hud_timer, None
+        if t is not None:
+            t.cancel()
+
+    def _arm_startup_hud_timer(self, seq_id: int, startup_tok: CancelToken) -> None:
+        delay_sec = float(self._STARTUP_HUD_DELAY_SEC)
+        if delay_sec < 0.0:
+            return
+        t = threading.Timer(delay_sec, self._on_startup_hud_delay, args=(seq_id, startup_tok))
+        t.daemon = True
+        start_it = False
+        with self._lock:
+            old, self._startup_hud_timer = self._startup_hud_timer, None
+            if (
+                not self._stop_evt.is_set()
+                and self._capture_phase == "starting"
+                and self._startup_session is not None
+                and self._startup_session.seq_id == seq_id
+                and self._startup_session.startup_tok is startup_tok
+                and not self._cur_silent_hud
+            ):
+                self._startup_hud_timer = t
+                start_it = True
+        if old is not None:
+            old.cancel()
+        if start_it:
+            t.start()
+
+    def _on_startup_hud_delay(self, seq_id: int, startup_tok: CancelToken) -> None:
+        if self._stop_evt.is_set() or startup_tok.is_cancelled() or startup_tok.is_committed():
+            return
+        with self._hud_lock:
+            calls: list[tuple[str, str, int, str | None, bool | None, bool | None, int]] = []
+            with self._lock:
+                sess = self._startup_session
+                if (
+                    not self._stop_evt.is_set()
+                    and self._capture_phase == "starting"
+                    and sess is not None
+                    and sess.seq_id == seq_id
+                    and sess.startup_tok is startup_tok
+                    and not startup_tok.is_cancelled()
+                    and not startup_tok.is_committed()
+                    and not self._cur_silent_hud
+                ):
+                    lang = _resolve_effective_ui_language(
+                        self.cfg, env=self.env, platform=self.platform
+                    )
+                    start_txt = format_starting_mic_hud_text(lang)
+                    self._startup_hud_shown = True
+                    self._update_main_hud_visibility_locked("processing")
+                    calls.append(("processing", start_txt, 0, "main", None, True, 0))
+            self._emit_hud_calls_unlocked(calls)
 
     def _enqueue_utterance_locked(self, task: _QueuedUtterance) -> None:
         self._utterance_queue.append(task)
@@ -521,7 +651,7 @@ class VoiceInputDaemon:
         max_sec = float(self.cfg.audio.max_duration_sec)
         if max_sec <= 0.0:
             return
-        t = threading.Timer(max_sec, self._on_max_duration_timeout, args=(seq_id,))
+        t = threading.Timer(max_sec, self._on_max_duration_timeout_async, args=(seq_id,))
         t.daemon = True
         start_it = False
         with self._lock:
@@ -533,6 +663,14 @@ class VoiceInputDaemon:
             old.cancel()
         if start_it:
             t.start()
+
+    def _on_max_duration_timeout_async(self, seq_id: int) -> None:
+        if self._stop_evt.is_set():
+            return
+        with self._lock:
+            if self._stop_evt.is_set() or not self._recording_active or self._recording_seq_id != seq_id:
+                return
+        self._enqueue_trigger_cmd("toggle", expected_seq_id=seq_id, wait=False)
 
     def _on_max_duration_timeout(self, seq_id: int) -> None:
         if self._stop_evt.is_set():
@@ -811,119 +949,138 @@ class VoiceInputDaemon:
         if emit_toast:
             self._hud("audio_recovered", clear_main=False)
 
+    def _on_recorder_lost_async(self, *, seq_id: int | None = None) -> None:
+        self._enqueue_capture_cmd("recorder_lost", {"seq_id": seq_id}, wait=False)
+
     def _on_recorder_lost(self, *, seq_id: int | None = None) -> None:
-        with self._trigger_lock:
-            with self._lock:
-                if self._stop_evt.is_set() or not self._recording_active:
-                    return
-                if seq_id is not None and self._recording_seq_id != seq_id:
-                    return
-                cur_seq = self._recording_seq_id
-                eff_no_paste = self._cur_no_paste
-                eff_silent = self._cur_silent_hud
-                rec_cnt, rec_gap = self._rec_recovery_count, self._rec_recovery_gap_ms
-                self._clear_recording_state_locked()
-                self._stopping_capture = True
-                self._stopping_silent_hud = eff_silent
-                win_snap = self._origin_win
-                self._recompute_state_locked()
-            self._cancel_max_duration_timer()
-            stop_perm_exc: MicrophoneUnavailableError | None = None
+        wait = threading.current_thread() is not self._capture_thread
+        self._enqueue_capture_cmd("recorder_lost", {"seq_id": seq_id}, wait=wait)
+
+    def _exec_recorder_lost_on_lane(self, *, seq_id: int | None = None) -> dict[str, Any]:
+        with self._lock:
+            if self._stop_evt.is_set() or not self._recording_active:
+                return {"ok": True, "ignored": "not_recording"}
+            if seq_id is not None and self._recording_seq_id != seq_id:
+                return {"ok": True, "ignored": "stale_seq"}
+            cur_seq = self._recording_seq_id
+            eff_no_paste = self._cur_no_paste
+            eff_silent = self._cur_silent_hud
+            rec_cnt, rec_gap = self._rec_recovery_count, self._rec_recovery_gap_ms
+            origin_probe_snap = self._origin_probe
+            origin_tok_snap = self._origin_cancel_token
+            win_snap = self._origin_win
+            self._clear_recording_state_locked()
+            self._capture_phase = "stopping"
+            self._stopping_capture = True
+            self._stopping_silent_hud = eff_silent
+            self._recompute_state_locked()
+        self._cancel_max_duration_timer()
+        self._cancel_startup_hud_timer()
+        stop_perm_exc: MicrophoneUnavailableError | None = None
+        try:
             try:
-                try:
-                    raw_wav, src_used = self.platform.stop_recording(drain=False)
-                except TypeError:
-                    raw_wav, src_used = self.platform.stop_recording()
-            except MicrophoneUnavailableError as exc:
-                raw_wav = bytes(getattr(exc, "_raw_wav", b"") or b"")
-                src_used = str(getattr(exc, "_audio_source", "") or "")
-                if str(getattr(exc, "reason_code", "")) == "mic_permission":
-                    stop_perm_exc = exc
+                raw_wav, src_used = self.platform.stop_recording(drain=False)
+            except TypeError:
+                raw_wav, src_used = self.platform.stop_recording()
+        except MicrophoneUnavailableError as exc:
+            raw_wav = bytes(getattr(exc, "_raw_wav", b"") or b"")
+            src_used = str(getattr(exc, "_audio_source", "") or "")
+            if str(getattr(exc, "reason_code", "")) == "mic_permission":
+                stop_perm_exc = exc
+        except Exception:
+            raw_wav, src_used = b"", ""
+        snap_audio_err = str(getattr(self.platform, "last_audio_error", "") or "")
+        gate = None
+        if len(raw_wav) > 44:
+            try:
+                gate = process_wav(raw_wav, self.cfg.audio, silence_trim="off")
             except Exception:
-                raw_wav, src_used = b"", ""
-            snap_audio_err = str(getattr(self.platform, "last_audio_error", "") or "")
-            gate = None
-            if len(raw_wav) > 44:
-                try:
-                    gate = process_wav(raw_wav, self.cfg.audio, silence_trim="off")
-                except Exception:
-                    gate = None
-            lost_ts = self.clock_fn()
-            if gate is None or not gate.passed:
-                is_perm = stop_perm_exc is not None
-                toast_st = (
-                    str(getattr(stop_perm_exc, "hud_state", "mic_permission") or "mic_permission")
-                    if is_perm
-                    else "mic_disconnected"
-                )
-                toast_dur = 0 if is_perm else 2200
-                lr_lost: dict[str, Any] = {
-                    "seq_id": cur_seq,
-                    "ok": False,
-                    "skipped_reason": "mic_permission" if is_perm else "mic_disconnected",
-                    "audio_source": src_used,
-                    "error": self._redact(stop_perm_exc)
-                    if stop_perm_exc is not None
-                    else self._redact_str(snap_audio_err or "mic_disconnected"),
-                }
-                if not is_perm:
-                    lr_lost["capture_interrupted"] = True
-                    if rec_cnt > 0:
-                        lr_lost["recovery_count"] = rec_cnt
-                        lr_lost["recovery_gap_ms"] = rec_gap
-                with self._lock:
-                    self._stopping_capture = False
-                    self._stopping_silent_hud = False
-                    self._recompute_state_locked()
-                    if not self._recording_active and self._rec_seq_id == cur_seq:
-                        self._recorder_lost_seq = cur_seq
-                        self._recorder_lost_ts = lost_ts
-                        self._recorder_lost_stop_absorbed = False
-                    lost_snap = self._record_result_locked(lr_lost)
-                self._append_diag(lost_snap)
-                if not eff_silent:
-                    self._emit_capture_error_hud(
-                        cur_seq=cur_seq,
-                        toast_state=toast_st,
-                        duration_ms=toast_dur,
-                        restore_main_if_needed=True,
-                    )
-                    self.platform.beep("error")
-                return
-            task = _QueuedUtterance(
-                seq_id=cur_seq,
-                raw_wav=raw_wav,
-                audio_source=src_used,
-                origin_win=win_snap,
-                no_paste=eff_no_paste,
-                silent_hud=eff_silent,
-                recorder_lost=True,
-                recovery_count=rec_cnt,
-                recovery_gap_ms=rec_gap,
-                audio_error=snap_audio_err,
-                enqueued_ts=self.clock_fn(),
+                gate = None
+        lost_ts = self.clock_fn()
+        if gate is None or not gate.passed:
+            if origin_tok_snap is not None:
+                origin_tok_snap.cancel("cancelled")
+            is_perm = stop_perm_exc is not None
+            toast_st = (
+                str(getattr(stop_perm_exc, "hud_state", "mic_permission") or "mic_permission")
+                if is_perm
+                else "mic_disconnected"
             )
-            with self._queue_cv:
+            toast_dur = 0 if is_perm else 2200
+            lr_lost: dict[str, Any] = {
+                "seq_id": cur_seq,
+                "ok": False,
+                "skipped_reason": "mic_permission" if is_perm else "mic_disconnected",
+                "audio_source": src_used,
+                "error": self._redact(stop_perm_exc)
+                if stop_perm_exc is not None
+                else self._redact_str(snap_audio_err or "mic_disconnected"),
+            }
+            if not is_perm:
+                lr_lost["capture_interrupted"] = True
+                if rec_cnt > 0:
+                    lr_lost["recovery_count"] = rec_cnt
+                    lr_lost["recovery_gap_ms"] = rec_gap
+            with self._lock:
+                self._capture_phase = "idle"
                 self._stopping_capture = False
                 self._stopping_silent_hud = False
-                if self._stop_evt.is_set():
-                    self._recompute_state_locked()
-                    return
-                if self._rec_seq_id == cur_seq:
+                self._recompute_state_locked()
+                if not self._recording_active and self._rec_seq_id == cur_seq:
                     self._recorder_lost_seq = cur_seq
                     self._recorder_lost_ts = lost_ts
                     self._recorder_lost_stop_absorbed = False
-                self._enqueue_utterance_locked(task)
-                self._recompute_state_locked()
+                lost_snap = self._record_result_locked(lr_lost)
+            self._append_diag(lost_snap)
             if not eff_silent:
                 self._emit_capture_error_hud(
                     cur_seq=cur_seq,
-                    toast_state="mic_disconnected",
-                    duration_ms=3200,
+                    toast_state=toast_st,
+                    duration_ms=toast_dur,
                     restore_main_if_needed=True,
-                    clear_main_if_idle=False,
                 )
                 self.platform.beep("error")
+            return {"ok": False, "skipped_reason": lr_lost["skipped_reason"], "seq_id": cur_seq}
+        task = _QueuedUtterance(
+            seq_id=cur_seq,
+            raw_wav=raw_wav,
+            audio_source=src_used,
+            origin_win=win_snap,
+            no_paste=eff_no_paste,
+            silent_hud=eff_silent,
+            recorder_lost=True,
+            recovery_count=rec_cnt,
+            recovery_gap_ms=rec_gap,
+            audio_error=snap_audio_err,
+            enqueued_ts=self.clock_fn(),
+            origin_probe=origin_probe_snap,
+            origin_cancel_token=origin_tok_snap,
+        )
+        with self._queue_cv:
+            self._capture_phase = "idle"
+            self._stopping_capture = False
+            self._stopping_silent_hud = False
+            if self._stop_evt.is_set():
+                self._recompute_state_locked()
+                if origin_tok_snap is not None:
+                    origin_tok_snap.cancel("shutdown")
+                return {"ok": False, "ignored": "stopping", "seq_id": cur_seq}
+            if self._rec_seq_id == cur_seq:
+                self._recorder_lost_seq = cur_seq
+                self._recorder_lost_ts = lost_ts
+                self._recorder_lost_stop_absorbed = False
+            self._enqueue_utterance_locked(task)
+            self._recompute_state_locked()
+        if not eff_silent:
+            self._emit_capture_error_hud(
+                cur_seq=cur_seq,
+                toast_state="mic_disconnected",
+                duration_ms=3200,
+                restore_main_if_needed=True,
+                clear_main_if_idle=False,
+            )
+            self.platform.beep("error")
+        return {"ok": True, "seq_id": cur_seq}
 
     def _build_summary(
         self,
@@ -988,6 +1145,7 @@ class VoiceInputDaemon:
                 if still_cur:
                     self._clear_recording_state_locked()
             if clear_stopping:
+                self._capture_phase = "idle"
                 self._stopping_capture = False
                 self._stopping_silent_hud = False
             err_state = self._recompute_state_locked()
@@ -1029,6 +1187,265 @@ class VoiceInputDaemon:
             return None
         return "non_terminal" if scope == "terminals" else "out_of_scope"
 
+    # ------------------------------------------------------------------
+    # Single-owner serial capture_lane & zero-I/O startup cancellation
+    # ------------------------------------------------------------------
+
+    def _ensure_capture_lane_locked(self) -> None:
+        if self._capture_thread is None or not self._capture_thread.is_alive():
+            th = threading.Thread(
+                target=self._capture_lane_loop,
+                name="avi-capture-lane",
+                daemon=True,
+            )
+            th.start()
+            self._capture_thread = th
+
+    def _finish_capture_cmd(
+        self,
+        cmd: _CaptureCommand,
+        resp: dict[str, Any] | None,
+        exc: Exception | None = None,
+    ) -> None:
+        cmd.result = resp
+        cmd.exc = exc
+        if cmd.conn is not None:
+            reply_obj = resp if resp is not None else {"ok": False, "error": self._redact(exc) if exc else "internal error"}
+            try:
+                self._send_control_reply(cmd.conn, reply_obj)
+            finally:
+                try:
+                    cmd.conn.close()
+                except OSError:
+                    pass
+                cmd.conn = None
+        if cmd.done_evt is not None:
+            cmd.done_evt.set()
+
+    def _capture_lane_loop(self) -> None:
+        while True:
+            cmd: _CaptureCommand | None = None
+            drained: list[_CaptureCommand] = []
+            with self._capture_cv:
+                while not self._capture_q and not self._stop_evt.is_set():
+                    self._capture_cv.wait()
+                if self._stop_evt.is_set():
+                    while self._capture_q:
+                        drained.append(self._capture_q.popleft())
+                    break
+                cmd = self._capture_q.popleft()
+            if cmd is None:
+                continue
+            try:
+                resp: dict[str, Any] | None = None
+                if cmd.kind == "trigger":
+                    resp = self._exec_trigger_on_lane(**cmd.payload)
+                elif cmd.kind == "cancel":
+                    resp = self._exec_cancel_on_lane(**cmd.payload)
+                elif cmd.kind == "recorder_lost":
+                    resp = self._exec_recorder_lost_on_lane(**cmd.payload)
+                elif cmd.kind == "control_ipc":
+                    resp = self._exec_control_ipc_on_lane(cmd.payload)
+                self._finish_capture_cmd(cmd, resp)
+            except OperationCancelled:
+                with self._lock:
+                    st_now, seq_now = self.state, self.seq_id
+                self._finish_capture_cmd(
+                    cmd,
+                    {"ok": False, "ignored": "stopping" if self._stop_evt.is_set() else "cancelled", "state": st_now, "seq_id": seq_now},
+                )
+            except Exception as exc:
+                self._finish_capture_cmd(cmd, None, exc)
+        for pcmd in drained:
+            self._finish_capture_cmd(pcmd, {"ok": False, "error": "daemon stopping"})
+
+    def _enqueue_capture_cmd(
+        self,
+        kind: str,
+        payload: dict[str, Any],
+        *,
+        wait: bool,
+        conn: socket.socket | None = None,
+        enforce_queue_limit: bool = False,
+    ) -> tuple[bool, dict[str, Any] | None, str]:
+        if wait and threading.current_thread() is self._capture_thread:
+            if kind == "trigger":
+                return True, self._exec_trigger_on_lane(**payload), ""
+            if kind == "cancel":
+                return True, self._exec_cancel_on_lane(**payload), ""
+            if kind == "recorder_lost":
+                return True, self._exec_recorder_lost_on_lane(**payload), ""
+            if kind == "control_ipc":
+                return True, self._exec_control_ipc_on_lane(payload), ""
+        done_evt = threading.Event() if wait else None
+        cmd = _CaptureCommand(kind=kind, payload=payload, conn=conn, done_evt=done_evt)
+        with self._capture_cv:
+            if self._stop_evt.is_set():
+                return (
+                    False,
+                    {"ok": False, "ignored": "stopping", "state": self.state, "seq_id": self.seq_id},
+                    "daemon stopping",
+                )
+            if enforce_queue_limit and len(self._capture_q) >= self._CTRL_TRIGGER_QUEUE_MAXLEN:
+                return False, None, "control queue full"
+            try:
+                self._ensure_capture_lane_locked()
+            except Exception as exc:
+                return False, None, self._redact(exc)
+            self._capture_q.append(cmd)
+            self._capture_cv.notify()
+        if wait:
+            assert done_evt is not None
+            done_evt.wait()
+            if cmd.exc is not None:
+                raise cmd.exc
+            return True, cmd.result, ""
+        return True, None, ""
+
+    def _enqueue_trigger_cmd(
+        self,
+        action: str,
+        window: ForegroundWindow | None = None,
+        *,
+        no_paste: bool = False,
+        silent_hud: bool = False,
+        loopback: bool = False,
+        from_hotkey: bool = False,
+        desktop_hotkey: bool = False,
+        expected_seq_id: int | None = None,
+        shim_instance_id: int = 0,
+        wait: bool = True,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "action": action,
+            "window": window,
+            "no_paste": no_paste,
+            "silent_hud": silent_hud,
+            "loopback": loopback,
+            "from_hotkey": from_hotkey,
+            "desktop_hotkey": desktop_hotkey,
+            "expected_seq_id": expected_seq_id,
+            "shim_instance_id": shim_instance_id,
+            "arrival_ts": self.clock_fn(),
+        }
+        ok, resp, err = self._enqueue_capture_cmd("trigger", payload, wait=wait)
+        if not ok:
+            return resp if resp is not None else {"ok": False, "error": err or "daemon stopping"}
+        return resp if resp is not None else {"ok": True, "queued": True}
+
+    def _try_fast_cancel_startup(
+        self,
+        *,
+        seq_id: int | None = None,
+        silent_hud: bool = False,
+        only_inflight: bool = False,
+        conn: socket.socket | None = None,
+        sync: bool = False,
+    ) -> tuple[bool, _StartupCancelWaiter | None]:
+        """Zero-I/O startup cancellation under ``self._lock`` racing atomically with ``try_commit()``.
+
+        Returns ``(True, waiter)`` ONLY when this caller won ``startup_tok.cancel("cancelled")``
+        against an active ``starting`` session with an empty capture queue (strict FIFO preserved).
+        """
+        with self._lock:
+            if self._stop_evt.is_set() or only_inflight or self._capture_q:
+                return False, None
+            sess = self._startup_session
+            if (
+                self._capture_phase != "starting"
+                or sess is None
+                or sess.cancel_winner is not None
+            ):
+                return False, None
+            if seq_id is not None and seq_id != sess.seq_id:
+                return False, None
+            waiter = _StartupCancelWaiter(silent_hud=silent_hud, conn=conn, sync=sync)
+            sess.cancel_winner = waiter
+            tok = sess.startup_tok
+        if tok.cancel("cancelled"):
+            return True, waiter
+        with self._lock:
+            if sess.cancel_winner is waiter:
+                sess.cancel_winner = None
+        return False, None
+
+    def _pop_queued_head_cancel_locked(self, cur_seq: int) -> _CaptureCommand | None:
+        if not self._capture_q:
+            return None
+        head = self._capture_q[0]
+        if head.kind != "cancel":
+            return None
+        if bool(head.payload.get("only_inflight")):
+            return None
+        head_seq = head.payload.get("seq_id")
+        if head_seq is None or head_seq == cur_seq:
+            return self._capture_q.popleft()
+        return None
+
+    def _finish_aborted_startup(
+        self,
+        sess: _StartupSession,
+        cur_seq: int,
+        eff_silent: bool,
+        origin_tok: CancelToken | None,
+        *,
+        rec_started: bool,
+    ) -> dict[str, Any]:
+        self._cancel_startup_hud_timer()
+        self._cancel_max_duration_timer()
+        if origin_tok is not None:
+            origin_tok.cancel("shutdown" if self._stop_evt.is_set() else "cancelled")
+        self._cancel_remote_prefetch(seq_id=cur_seq)
+        if rec_started:
+            try:
+                self.platform.cancel_recording()
+            except Exception:
+                pass
+        with self._lock:
+            winner = sess.cancel_winner
+            is_shutdown = self._stop_evt.is_set() or sess.startup_tok.reason == "shutdown"
+            if self._recording_active and self._recording_seq_id == cur_seq:
+                self._clear_recording_state_locked()
+            elif self._startup_session is sess:
+                self._capture_phase = "idle"
+                self._startup_session = None
+                self._startup_hud_shown = False
+            if is_shutdown:
+                stop_st = self._recompute_state_locked()
+                final_seq = self.seq_id
+            else:
+                self.seq_id += 1
+                final_seq = self.seq_id
+                self._rec_seq_id = final_seq
+                self._last_trigger_ts = self.clock_fn()
+                resume_state = self._recompute_state_locked()
+        if is_shutdown:
+            if winner is not None:
+                winner.resolve(
+                    {"ok": False, "ignored": "stopping", "state": stop_st, "seq_id": final_seq},
+                    self._send_control_reply,
+                )
+            return {"ok": False, "ignored": "stopping", "state": stop_st, "seq_id": cur_seq}
+        cancel_silent = bool(eff_silent or (winner.silent_hud if winner is not None else False))
+        if not cancel_silent:
+            resume_state = self._emit_recording_cancel_hud(show_cancelled_toast=True)
+            self.platform.beep("error")
+        elif not eff_silent:
+            resume_state = self._sync_main_hud_after_silent_end()
+        if winner is not None:
+            winner.resolve(
+                {
+                    "ok": True,
+                    "cancelled_recording": cur_seq,
+                    "cancelled_ids": [cur_seq],
+                    "committed_ids": [],
+                    "state": resume_state,
+                    "seq_id": final_seq,
+                },
+                self._send_control_reply,
+            )
+        return {"ok": False, "ignored": "cancelled", "state": resume_state, "seq_id": cur_seq}
+
     def handle_trigger(
         self,
         action: str,
@@ -1042,135 +1459,186 @@ class VoiceInputDaemon:
         expected_seq_id: int | None = None,
         shim_instance_id: int = 0,
     ) -> dict[str, Any]:
-        arrival_ts = self.clock_fn()
+        return self._enqueue_trigger_cmd(
+            action,
+            window,
+            no_paste=no_paste,
+            silent_hud=silent_hud,
+            loopback=loopback,
+            from_hotkey=from_hotkey,
+            desktop_hotkey=desktop_hotkey,
+            expected_seq_id=expected_seq_id,
+            shim_instance_id=shim_instance_id,
+            wait=True,
+        )
+
+    def _exec_trigger_on_lane(
+        self,
+        action: str,
+        window: ForegroundWindow | None = None,
+        *,
+        no_paste: bool = False,
+        silent_hud: bool = False,
+        loopback: bool = False,
+        from_hotkey: bool = False,
+        desktop_hotkey: bool = False,
+        expected_seq_id: int | None = None,
+        shim_instance_id: int = 0,
+        arrival_ts: float | None = None,
+    ) -> dict[str, Any]:
+        eff_arrival = self.clock_fn() if arrival_ts is None else arrival_ts
         eff_from_hotkey = bool(from_hotkey or desktop_hotkey)
         eff_debounce_ms = (
             max(self.cfg.hotkey.debounce_ms, 350)
             if desktop_hotkey
             else self.cfg.hotkey.debounce_ms
         )
-        with self._trigger_lock:
-            if (
-                desktop_hotkey
-                and window is None
-                and action in ("toggle", "ptt_start")
-                and not no_paste
-                and not self._is_wayland_platform()
-            ):
-                with self._lock:
-                    should_probe_fg = (
-                        not self._stop_evt.is_set()
-                        and not self._recording_active
-                        and expected_seq_id is None
-                        and (arrival_ts - self._last_trigger_ts) * 1000.0 >= eff_debounce_ms
-                    )
-                if should_probe_fg:
-                    try:
-                        window = self.platform.get_foreground_window()
-                    except Exception:
-                        window = None
-
-            queue_full_toast = False
+        if (
+            desktop_hotkey
+            and window is None
+            and action in ("toggle", "ptt_start")
+            and not no_paste
+            and not self._is_wayland_platform()
+        ):
             with self._lock:
-                if self._stop_evt.is_set():
-                    return {"ok": False, "ignored": "stopping", "state": self.state, "seq_id": self.seq_id}
-                if expected_seq_id is not None and (not self._recording_active or self._recording_seq_id != expected_seq_id):
-                    return {"ok": False, "ignored": "stale_seq", "state": self.state, "seq_id": self.seq_id}
-                eff_no_paste, eff_silent = bool(no_paste), bool(silent_hud)
-                if expected_seq_id is None and action in ("toggle", "ptt_start") and (arrival_ts - self._last_trigger_ts) * 1000.0 < eff_debounce_ms:
-                    return {"ok": False, "ignored": "debounced", "state": self.state, "seq_id": self.seq_id}
-                if (
-                    action == "toggle"
+                should_probe_fg = (
+                    not self._stop_evt.is_set()
                     and not self._recording_active
-                    and self._rec_seq_id == self._recorder_lost_seq
-                    and not self._recorder_lost_stop_absorbed
-                    and (
-                        self._is_seq_inflight_locked(self._recorder_lost_seq)
-                        or 0.0 <= (arrival_ts - self._recorder_lost_ts) < 1.5
-                    )
-                ):
-                    self._recorder_lost_stop_absorbed = True
-                    return {"ok": True, "ignored": "already_stopped", "state": self.state, "seq_id": self.seq_id}
+                    and expected_seq_id is None
+                    and (eff_arrival - self._last_trigger_ts) * 1000.0 >= eff_debounce_ms
+                )
+            if should_probe_fg:
+                try:
+                    window = self.platform.get_foreground_window()
+                except Exception:
+                    window = None
+
+        queue_full_toast = False
+        queued_head_cancel: _CaptureCommand | None = None
+        startup_sess: _StartupSession | None = None
+        origin_tok: CancelToken | None = None
+        origin_probe_snap: _OriginWindowProbe | None = None
+        origin_tok_snap: CancelToken | None = None
+        with self._lock:
+            if self._stop_evt.is_set():
+                return {"ok": False, "ignored": "stopping", "state": self.state, "seq_id": self.seq_id}
+            if expected_seq_id is not None and (not self._recording_active or self._recording_seq_id != expected_seq_id):
+                return {"ok": False, "ignored": "stale_seq", "state": self.state, "seq_id": self.seq_id}
+            eff_no_paste, eff_silent = bool(no_paste), bool(silent_hud)
+            if expected_seq_id is None and action in ("toggle", "ptt_start") and (eff_arrival - self._last_trigger_ts) * 1000.0 < eff_debounce_ms:
+                return {"ok": False, "ignored": "debounced", "state": self.state, "seq_id": self.seq_id}
+            if (
+                action == "toggle"
+                and not self._recording_active
+                and self._rec_seq_id == self._recorder_lost_seq
+                and not self._recorder_lost_stop_absorbed
+                and (
+                    self._is_seq_inflight_locked(self._recorder_lost_seq)
+                    or 0.0 <= (eff_arrival - self._recorder_lost_ts) < 1.5
+                )
+            ):
+                self._recorder_lost_stop_absorbed = True
+                return {"ok": True, "ignored": "already_stopped", "state": self.state, "seq_id": self.seq_id}
+            if (
+                expected_seq_id is None
+                and action == "toggle"
+                and not self._recording_active
+                and self._rec_seq_id == self._auto_stop_seq
+                and not self._auto_stop_absorbed
+                and 0.0 <= (eff_arrival - self._auto_stop_ts) < 1.5
+            ):
+                self._auto_stop_absorbed = True
+                return {"ok": True, "ignored": "already_stopped", "state": self.state, "seq_id": self.seq_id}
+            now = self.clock_fn()
+            wayland_scope_blocked = False
+            if (
+                action in ("toggle", "ptt_start")
+                and not self._recording_active
+                and not eff_no_paste
+                and (eff_from_hotkey or window is not None)
+            ):
+                cand_win = window if window is not None else ForegroundWindow()
+                scope_val = (self.cfg.hotkey.scope or "all").strip().lower()
                 if (
-                    expected_seq_id is None
-                    and action == "toggle"
-                    and not self._recording_active
-                    and self._rec_seq_id == self._auto_stop_seq
-                    and not self._auto_stop_absorbed
-                    and 0.0 <= (arrival_ts - self._auto_stop_ts) < 1.5
+                    desktop_hotkey
+                    and self._is_wayland_platform()
+                    and scope_val != "all"
+                    and not (cand_win.tmux_pane and cand_win.tmux_socket)
                 ):
-                    self._auto_stop_absorbed = True
-                    return {"ok": True, "ignored": "already_stopped", "state": self.state, "seq_id": self.seq_id}
-                now = self.clock_fn()
-                wayland_scope_blocked = False
-                if (
-                    action in ("toggle", "ptt_start")
-                    and not self._recording_active
-                    and not eff_no_paste
-                    and (eff_from_hotkey or window is not None)
-                ):
-                    cand_win = window if window is not None else ForegroundWindow()
-                    scope_val = (self.cfg.hotkey.scope or "all").strip().lower()
-                    if (
-                        desktop_hotkey
-                        and self._is_wayland_platform()
-                        and scope_val != "all"
-                        and not (cand_win.tmux_pane and cand_win.tmux_socket)
-                    ):
-                        wayland_scope_blocked = True
-                    elif (blocked := self._start_gate_reason(cand_win)) is not None:
-                        return {
-                            "ok": False,
-                            "ignored": blocked,
-                            "state": self.state,
-                            "seq_id": self.seq_id,
-                        }
-                resume_state = "idle"
-                stop_hud_stage = "recognizing"
-                cancelled_rec_seq = -1
-                started_silent = False
-                if wayland_scope_blocked:
+                    wayland_scope_blocked = True
+                elif (blocked := self._start_gate_reason(cand_win)) is not None:
+                    return {
+                        "ok": False,
+                        "ignored": blocked,
+                        "state": self.state,
+                        "seq_id": self.seq_id,
+                    }
+            resume_state = "idle"
+            cancelled_rec_seq = -1
+            started_silent = False
+            if wayland_scope_blocked:
+                cur_state, cur_seq = self.state, self.seq_id
+                self._last_trigger_ts = now
+                mode = "wayland_scope_unsupported"
+            elif action == "ptt_cancel":
+                if not self._recording_active:
+                    return {"ok": True, "state": self.state, "seq_id": self.seq_id}
+                started_silent = self._cur_silent_hud
+                eff_silent = bool(silent_hud or started_silent)
+                cancelled_rec_seq = self._recording_seq_id
+                origin_tok_snap = self._origin_cancel_token
+                self._clear_recording_state_locked()
+                self.seq_id += 1
+                cur_seq = self.seq_id
+                self._rec_seq_id = cur_seq
+                self._last_trigger_ts = now
+                resume_state = self._recompute_state_locked()
+                mode = "cancel"
+            elif action in ("toggle", "ptt_start") and not self._recording_active:
+                if eff_from_hotkey and not self._asr_key_ready:
                     cur_state, cur_seq = self.state, self.seq_id
                     self._last_trigger_ts = now
-                    mode = "wayland_scope_unsupported"
-                elif action == "ptt_cancel":
-                    if not self._recording_active:
-                        return {"ok": True, "state": self.state, "seq_id": self.seq_id}
-                    started_silent = self._cur_silent_hud
-                    eff_silent = bool(silent_hud or started_silent)
-                    cancelled_rec_seq = self._recording_seq_id
-                    self._clear_recording_state_locked()
+                    mode = "preflight_missing_key"
+                elif (
+                    self._inflight_or_queued_count_locked() >= MAX_PENDING_UTTERANCES
+                    or self._raw_pending_count_locked() >= MAX_PENDING_UTTERANCES * 2
+                ):
+                    cur_state, cur_seq = self.state, self.seq_id
+                    queue_full_toast = not eff_silent
+                    mode = "queue_full"
+                else:
+                    self._cur_no_paste, self._cur_silent_hud = bool(no_paste), bool(silent_hud)
+                    self._rec_recovery_count, self._rec_recovery_gap_ms = 0, 0
+                    self._rec_hud_ready_seq, self._pending_recovery_toast_seq = -1, -1
+                    self._recorder_lost_seq, self._recorder_lost_ts, self._recorder_lost_stop_absorbed = -1, -1e9, False
+                    self._auto_stop_seq, self._auto_stop_ts, self._auto_stop_absorbed = -1, -1e9, False
+                    self._origin_win = window if window is not None else ForegroundWindow()
                     self.seq_id += 1
                     cur_seq = self.seq_id
                     self._rec_seq_id = cur_seq
-                    self._last_trigger_ts = now
-                    resume_state = self._recompute_state_locked()
-                    mode = "cancel"
-                elif action in ("toggle", "ptt_start") and not self._recording_active:
-                    if eff_from_hotkey and not self._asr_key_ready:
-                        cur_state, cur_seq = self.state, self.seq_id
-                        self._last_trigger_ts = now
-                        mode = "preflight_missing_key"
-                    elif (
-                        self._inflight_or_queued_count_locked() >= MAX_PENDING_UTTERANCES
-                        or self._raw_pending_count_locked() >= MAX_PENDING_UTTERANCES * 2
-                    ):
-                        cur_state, cur_seq = self.state, self.seq_id
-                        queue_full_toast = not eff_silent
-                        mode = "queue_full"
-                    else:
-                        self._cur_no_paste, self._cur_silent_hud = bool(no_paste), bool(silent_hud)
-                        self._rec_recovery_count, self._rec_recovery_gap_ms = 0, 0
-                        self._rec_hud_ready_seq, self._pending_recovery_toast_seq = -1, -1
-                        self._recorder_lost_seq, self._recorder_lost_ts, self._recorder_lost_stop_absorbed = -1, -1e9, False
-                        self._auto_stop_seq, self._auto_stop_ts, self._auto_stop_absorbed = -1, -1e9, False
-                        self._origin_win = window if window is not None else ForegroundWindow()
+                    queued_head_cancel = self._pop_queued_head_cancel_locked(cur_seq)
+                    if queued_head_cancel is not None:
                         self.seq_id += 1
-                        cur_seq = self.seq_id
-                        self._rec_seq_id = cur_seq
+                        final_cancel_seq = self.seq_id
+                        self._rec_seq_id = final_cancel_seq
+                        self._last_trigger_ts = now
+                        self._clear_recording_state_locked()
+                        resume_state = self._recompute_state_locked()
+                        mode = "head_cancelled"
+                    else:
+                        startup_tok = CancelToken()
+                        startup_sess = _StartupSession(
+                            seq_id=cur_seq,
+                            startup_tok=startup_tok,
+                            silent_hud=eff_silent,
+                        )
+                        origin_tok = CancelToken()
+                        self._capture_phase = "starting"
+                        self._startup_session = startup_sess
+                        self._startup_hud_shown = False
+                        self._origin_cancel_token = origin_tok
                         self._recording_active = True
                         self._recording_seq_id = cur_seq
-                        self._last_aborted_startup_seq = -1
                         self._recording_trigger_action = action
                         self._recording_shim_id = (
                             int(shim_instance_id or 0)
@@ -1180,290 +1648,399 @@ class VoiceInputDaemon:
                         self._last_trigger_ts = now
                         self._recompute_state_locked()
                         mode = "start"
-                elif action in ("toggle", "ptt_stop") and self._recording_active:
-                    cur_seq = self._recording_seq_id
-                    eff_no_paste = bool(no_paste or self._cur_no_paste)
-                    started_silent = self._cur_silent_hud
-                    eff_silent = bool(silent_hud or started_silent)
-                    rec_cnt, rec_gap = self._rec_recovery_count, self._rec_recovery_gap_ms
-                    self._clear_recording_state_locked()
-                    self._stopping_capture = True
-                    self._stopping_silent_hud = eff_silent
-                    if expected_seq_id is None:
-                        self._last_trigger_ts = now
-                    win_snap = self._origin_win
-                    self._recompute_state_locked()
-                    mode = "stop"
+            elif action in ("toggle", "ptt_stop") and self._recording_active:
+                cur_seq = self._recording_seq_id
+                eff_no_paste = bool(no_paste or self._cur_no_paste)
+                started_silent = self._cur_silent_hud
+                eff_silent = bool(silent_hud or started_silent)
+                rec_cnt, rec_gap = self._rec_recovery_count, self._rec_recovery_gap_ms
+                origin_probe_snap = self._origin_probe
+                origin_tok_snap = self._origin_cancel_token
+                win_snap = self._origin_win
+                self._clear_recording_state_locked()
+                self._capture_phase = "stopping"
+                self._stopping_capture = True
+                self._stopping_silent_hud = eff_silent
+                if expected_seq_id is None:
+                    self._last_trigger_ts = now
+                self._recompute_state_locked()
+                mode = "stop"
+            else:
+                return {"ok": True, "state": self.state, "seq_id": self.seq_id}
+
+        if mode == "wayland_scope_unsupported":
+            if not eff_silent:
+                lang_wl = _resolve_effective_ui_language(
+                    self.cfg, env=self.env, platform=self.platform
+                )
+                wl_msg = (
+                    '✕ Wayland 全局快捷键无法校验应用范围，请设 scope="all" 或用 tmux 快捷键'
+                    if lang_wl == "zh"
+                    else '✕ Wayland hotkey cannot check app scope; set scope="all" or use tmux hotkey'
+                )
+                self._hud("error", text=wl_msg, duration_ms=3600, clear_main=False)
+                self.platform.beep("error")
+            return {
+                "ok": False,
+                "ignored": "wayland_scope_unsupported",
+                "state": cur_state,
+                "seq_id": cur_seq,
+            }
+
+        if mode == "preflight_missing_key":
+            drifted = self._has_config_drifted()
+            if not eff_silent:
+                lang_pf = _resolve_effective_ui_language(
+                    self.cfg, env=self.env, platform=self.platform
+                )
+                pf_text = (
+                    format_config_drift_hud_text(saved_for_retry=False, lang=lang_pf)
+                    if drifted
+                    else format_missing_asr_key_hud_text(lang=lang_pf)
+                )
+                self._hud("error", text=pf_text, duration_ms=3200, clear_main=False)
+                self.platform.beep("error")
+            return {
+                "ok": False,
+                "ignored": "config_drift" if drifted else "missing_asr_key",
+                "state": cur_state,
+                "seq_id": cur_seq,
+            }
+
+        if mode == "queue_full":
+            if queue_full_toast:
+                self._hud("queue_full", clear_main=False)
+            return {"ok": False, "ignored": "queue_full", "state": cur_state, "seq_id": cur_seq}
+
+        if mode == "head_cancelled":
+            assert queued_head_cancel is not None
+            cancel_silent = bool(eff_silent or queued_head_cancel.payload.get("silent_hud"))
+            if not cancel_silent:
+                resume_state = self._emit_recording_cancel_hud(show_cancelled_toast=True)
+                self.platform.beep("error")
+            self._finish_capture_cmd(
+                queued_head_cancel,
+                {
+                    "ok": True,
+                    "cancelled_recording": cur_seq,
+                    "cancelled_ids": [cur_seq],
+                    "committed_ids": [],
+                    "state": resume_state,
+                    "seq_id": final_cancel_seq,
+                },
+            )
+            return {"ok": False, "ignored": "cancelled", "state": resume_state, "seq_id": cur_seq}
+
+        if mode == "cancel":
+            self._cancel_max_duration_timer()
+            self._cancel_startup_hud_timer()
+            if origin_tok_snap is not None:
+                origin_tok_snap.cancel("cancelled")
+            self._cancel_remote_prefetch(seq_id=cancelled_rec_seq if cancelled_rec_seq > 0 else None)
+            self.platform.cancel_recording()
+            if not eff_silent:
+                resume_state = self._emit_recording_cancel_hud(show_cancelled_toast=False)
+                self.platform.beep("error")
+            elif not started_silent:
+                resume_state = self._sync_main_hud_after_silent_end()
+            return {"ok": True, "state": resume_state, "seq_id": cur_seq}
+
+        if mode == "start":
+            assert startup_sess is not None and origin_tok is not None
+            startup_tok = startup_sess.startup_tok
+            self._cancel_max_duration_timer()
+            eff_loopback = bool(
+                loopback
+                or self.env.get("AGENT_VOICE_INPUT_WASAPI_LOOPBACK") == "1"
+            )
+
+            def _on_origin_resolved(
+                win_now: ForegroundWindow,
+                *,
+                s_id: int = cur_seq,
+                o_tok: CancelToken = origin_tok,
+                is_lb: bool = eff_loopback,
+            ) -> None:
+                should_prefetch = False
+                with self._lock:
+                    if (
+                        not self._stop_evt.is_set()
+                        and not o_tok.is_cancelled()
+                        and self._recording_active
+                        and self._recording_seq_id == s_id
+                    ):
+                        self._origin_win = win_now
+                        should_prefetch = not is_lb and not win_now.origin_drifted
+                if should_prefetch:
+                    self._maybe_prefetch_remote(win_now, seq_id=s_id)
+
+            def _start_origin_probe() -> _OriginWindowProbe:
+                probe = _OriginWindowProbe(
+                    self.platform,
+                    window,
+                    cur_seq,
+                    cancel_token=origin_tok,
+                    on_resolved=_on_origin_resolved,
+                )
+                with self._lock:
+                    if self._recording_active and self._recording_seq_id == cur_seq:
+                        self._origin_probe = probe
+                return probe
+
+            concurrent_probe = bool(getattr(self.platform, "_concurrent_origin_resolve", False))
+            origin_probe: _OriginWindowProbe | None = (
+                _start_origin_probe() if concurrent_probe else None
+            )
+            if not eff_silent:
+                self._arm_startup_hud_timer(cur_seq, startup_tok)
+
+            rec_started = False
+            try:
+                if loopback:
+                    self.platform.start_recording(
+                        self.runtime_dir,
+                        loopback=True,
+                        seq_id=cur_seq,
+                        cancel_token=startup_tok,
+                    )
                 else:
-                    return {"ok": True, "state": self.state, "seq_id": self.seq_id}
-
-            if mode == "wayland_scope_unsupported":
-                if not eff_silent:
-                    lang_wl = _resolve_effective_ui_language(
-                        self.cfg, env=self.env, platform=self.platform
+                    self.platform.start_recording(
+                        self.runtime_dir,
+                        seq_id=cur_seq,
+                        cancel_token=startup_tok,
                     )
-                    wl_msg = (
-                        '✕ Wayland 全局快捷键无法校验应用范围，请设 scope="all" 或用 tmux 快捷键'
-                        if lang_wl == "zh"
-                        else '✕ Wayland hotkey cannot check app scope; set scope="all" or use tmux hotkey'
+                rec_started = True
+                self._cancel_startup_hud_timer()
+                if not startup_tok.try_commit():
+                    return self._finish_aborted_startup(
+                        startup_sess,
+                        cur_seq,
+                        eff_silent,
+                        origin_tok,
+                        rec_started=True,
                     )
-                    self._hud("error", text=wl_msg, duration_ms=3600, clear_main=False)
-                    self.platform.beep("error")
-                return {
-                    "ok": False,
-                    "ignored": "wayland_scope_unsupported",
-                    "state": cur_state,
-                    "seq_id": cur_seq,
-                }
-
-            if mode == "preflight_missing_key":
-                drifted = self._has_config_drifted()
-                if not eff_silent:
-                    lang_pf = _resolve_effective_ui_language(
-                        self.cfg, env=self.env, platform=self.platform
-                    )
-                    pf_text = (
-                        format_config_drift_hud_text(saved_for_retry=False, lang=lang_pf)
-                        if drifted
-                        else format_missing_asr_key_hud_text(lang=lang_pf)
-                    )
-                    self._hud("error", text=pf_text, duration_ms=3200, clear_main=False)
-                    self.platform.beep("error")
-                return {
-                    "ok": False,
-                    "ignored": "config_drift" if drifted else "missing_asr_key",
-                    "state": cur_state,
-                    "seq_id": cur_seq,
-                }
-
-            if mode == "queue_full":
-                if queue_full_toast:
-                    self._hud("queue_full", clear_main=False)
-                return {"ok": False, "ignored": "queue_full", "state": cur_state, "seq_id": cur_seq}
-
-            if mode == "cancel":
-                self._cancel_max_duration_timer()
-                self._cancel_remote_prefetch(seq_id=cancelled_rec_seq if cancelled_rec_seq > 0 else None)
-                self.platform.cancel_recording()
-                if not eff_silent:
-                    resume_state = self._emit_recording_cancel_hud(show_cancelled_toast=False)
-                    self.platform.beep("error")
-                elif not started_silent:
-                    resume_state = self._sync_main_hud_after_silent_end()
-                return {"ok": True, "state": resume_state, "seq_id": cur_seq}
-
-            if mode == "start":
-                self._cancel_max_duration_timer()
-                queued_cancel = self._pop_queued_start_cancel_or_arm(cur_seq)
-                if queued_cancel is not None:
-                    cancel_conn, cancel_req = queued_cancel
-                    cancel_silent = bool(eff_silent or cancel_req.get("silent_hud"))
-                    with self._lock:
+                stopping_after_commit = False
+                with self._lock:
+                    if self._stop_evt.is_set():
                         if self._recording_active and self._recording_seq_id == cur_seq:
                             self._clear_recording_state_locked()
-                        self.seq_id += 1
-                        self._rec_seq_id = self.seq_id
-                        self._last_trigger_ts = self.clock_fn()
-                        resume_state = self._recompute_state_locked()
-                        final_seq = self.seq_id
-                    if not cancel_silent:
-                        resume_state = self._emit_recording_cancel_hud(show_cancelled_toast=True)
-                        self.platform.beep("error")
-                    try:
-                        self._send_control_reply(
-                            cancel_conn,
-                            {
-                                "ok": True,
-                                "cancelled_recording": cur_seq,
-                                "cancelled_ids": [cur_seq],
-                                "committed_ids": [],
-                                "state": resume_state,
-                                "seq_id": final_seq,
-                            },
-                        )
-                    finally:
-                        try:
-                            cancel_conn.close()
-                        except OSError:
-                            pass
-                    return {"ok": False, "ignored": "cancelled", "state": resume_state, "seq_id": cur_seq}
-                rec_started = False
-                try:
-                    origin_probe = _OriginWindowProbe(self.platform, window, cur_seq)
-                    eff_loopback = bool(
-                        loopback
-                        or self.env.get("AGENT_VOICE_INPUT_WASAPI_LOOPBACK") == "1"
-                    )
-                    if loopback:
-                        self.platform.start_recording(self.runtime_dir, loopback=True, seq_id=cur_seq)
+                        stop_st = self._recompute_state_locked()
+                        stopping_after_commit = True
                     else:
-                        self.platform.start_recording(self.runtime_dir, seq_id=cur_seq)
-                    rec_started = True
-                    if self._stop_evt.is_set():
-                        self._cancel_max_duration_timer()
-                        try:
-                            self.platform.cancel_recording()
-                        except Exception:
-                            pass
+                        if self._recording_active and self._recording_seq_id == cur_seq:
+                            self._capture_phase = "live"
+                            self._startup_session = None
+                            self._startup_hud_shown = False
+                if stopping_after_commit:
+                    self._cancel_max_duration_timer()
+                    origin_tok.cancel("shutdown")
+                    try:
+                        self.platform.cancel_recording()
+                    except Exception:
+                        pass
+                    return {"ok": False, "ignored": "stopping", "state": stop_st, "seq_id": cur_seq}
+
+                if not eff_silent:
+                    with self._hud_lock:
+                        rec_hud_calls: list[
+                            tuple[str, str, int, str | None, bool | None, bool | None, int]
+                        ] = []
                         with self._lock:
-                            if self._recording_active and self._recording_seq_id == cur_seq:
-                                self._clear_recording_state_locked()
-                            stop_st = self._recompute_state_locked()
-                        return {"ok": False, "ignored": "stopping", "state": stop_st, "seq_id": cur_seq}
-                    if not eff_silent:
-                        with self._hud_lock:
-                            rec_hud_calls: list[
-                                tuple[str, str, int, str | None, bool | None, bool | None, int]
-                            ] = []
-                            with self._lock:
-                                if (
-                                    not self._stop_evt.is_set()
-                                    and self._recording_active
-                                    and self._recording_seq_id == cur_seq
-                                ):
-                                    bg_cnt = self._visible_inflight_count_locked()
-                                    self._update_main_hud_visibility_locked(
-                                        "recording", bg_count=bg_cnt
-                                    )
-                                    rec_hud_calls.append(
-                                        ("recording", "", 0, None, None, True, bg_cnt)
-                                    )
-                            self._emit_hud_calls_unlocked(rec_hud_calls)
-                    flush_rec_toast = False
+                            if (
+                                not self._stop_evt.is_set()
+                                and self._recording_active
+                                and self._recording_seq_id == cur_seq
+                            ):
+                                bg_cnt = self._visible_inflight_count_locked()
+                                self._update_main_hud_visibility_locked(
+                                    "recording", bg_count=bg_cnt
+                                )
+                                rec_hud_calls.append(
+                                    ("recording", "", 0, None, None, True, bg_cnt)
+                                )
+                        self._emit_hud_calls_unlocked(rec_hud_calls)
+                flush_rec_toast = False
+                with self._lock:
+                    if self._recording_active and self._recording_seq_id == cur_seq:
+                        self._rec_hud_ready_seq = cur_seq
+                        flush_rec_toast = (
+                            self._pending_recovery_toast_seq == cur_seq and not eff_silent
+                        )
+                        self._pending_recovery_toast_seq = -1
+                if flush_rec_toast:
+                    self._hud("audio_recovered", clear_main=False)
+                if not eff_silent and not eff_loopback:
+                    self.platform.beep("start")
+                if origin_probe is None:
+                    origin_probe = _start_origin_probe()
+                if origin_probe.is_ready and (win_ready := origin_probe.peek()) is not None:
+                    should_pref_now = False
                     with self._lock:
                         if self._recording_active and self._recording_seq_id == cur_seq:
-                            self._rec_hud_ready_seq = cur_seq
-                            flush_rec_toast = (
-                                self._pending_recovery_toast_seq == cur_seq and not eff_silent
-                            )
-                            self._pending_recovery_toast_seq = -1
-                    if flush_rec_toast:
-                        self._hud("audio_recovered", clear_main=False)
-                    if not eff_silent and not eff_loopback:
-                        self.platform.beep("start")
-                    win_now = origin_probe.resolve(self._origin_resolve_timeout_sec)
-                    with self._lock:
-                        if self._stop_evt.is_set():
-                            if self._recording_active and self._recording_seq_id == cur_seq:
-                                self._clear_recording_state_locked()
-                            stop_st_end = self._recompute_state_locked()
-                            stopping_end = True
-                        else:
-                            stopping_end = False
-                            if self._recording_active and self._recording_seq_id == cur_seq:
-                                self._origin_win = win_now
-                    if stopping_end:
-                        self._cancel_max_duration_timer()
-                        try:
-                            self.platform.cancel_recording()
-                        except Exception:
-                            pass
-                        return {"ok": False, "ignored": "stopping", "state": stop_st_end, "seq_id": cur_seq}
-                    if not eff_loopback and not win_now.origin_drifted:
-                        self._maybe_prefetch_remote(win_now, seq_id=cur_seq)
-                    if (
-                        _may_run_stage2_refiner(self.cfg, self.refiner, self.asr_provider)
-                        and (prep_fn := getattr(self.refiner, "prepare_session", None)) is not None
-                    ):
-                        try:
-                            prep_fn("")
-                        except Exception:
-                            pass
-                    self._arm_max_duration_timer(cur_seq)
-                    return {"ok": True, "state": "recording", "seq_id": cur_seq}
-                except Exception as exc:
-                    self._cancel_max_duration_timer()
-                    if rec_started:
-                        try:
-                            self.platform.cancel_recording()
-                        except Exception:
-                            pass
-                    if getattr(exc, "reason_code", "") == "cancelled":
-                        with self._lock:
-                            if self._recording_active and self._recording_seq_id == cur_seq:
-                                self._last_aborted_startup_seq = cur_seq
-                                if cur_seq not in self._aborted_startup_seqs:
-                                    self._aborted_startup_seqs.append(cur_seq)
-                    return self._handle_capture_failure(
-                        cur_seq,
-                        exc,
-                        eff_silent=eff_silent,
-                        restore_main_if_needed=rec_started,
-                        clear_recording=True,
-                    )
-                finally:
-                    disarm_fn = getattr(self.platform, "disarm_recording_startup", None)
-                    if callable(disarm_fn):
-                        try:
-                            disarm_fn(cur_seq)
-                        except Exception:
-                            pass
-
-            self._cancel_max_duration_timer()
-            stop_rec_lost = False
-            if not eff_silent and not self._stop_evt.is_set():
-                with self._hud_lock:
-                    stop_hud_calls: list[
-                        tuple[str, str, int, str | None, bool | None, bool | None, int]
-                    ] = []
-                    with self._lock:
-                        if not self._stop_evt.is_set():
-                            eff_stop_stage = (
-                                self._derive_bg_stage_locked(visible_only=True) or "recognizing"
-                            )
-                            if self._main_hud_state != eff_stop_stage:
-                                self._update_main_hud_visibility_locked(eff_stop_stage)
-                                stop_hud_calls.append(
-                                    (eff_stop_stage, "", 0, None, None, None, 0)
-                                )
-                    self._emit_hud_calls_unlocked(stop_hud_calls)
-            elif not started_silent and not self._stop_evt.is_set():
-                self._sync_main_hud_after_silent_end(allow_during_stopping=True)
-            try:
-                raw_wav, src_used = self.platform.stop_recording()
-                snap_audio_err = str(getattr(self.platform, "last_audio_error", "") or "")
-                stop_rec_lost = bool(getattr(self.platform, "_last_stop_recorder_lost", False))
-                if expected_seq_id is not None:
-                    done_ts = self.clock_fn()
-                    with self._lock:
-                        if self._rec_seq_id == cur_seq:
-                            self._auto_stop_seq = cur_seq
-                            self._auto_stop_ts = done_ts
-                            self._auto_stop_absorbed = False
-                if not eff_silent and not self._stop_evt.is_set():
-                    self.platform.beep("stop")
+                            self._origin_win = win_ready
+                            should_pref_now = not eff_loopback and not win_ready.origin_drifted
+                    if should_pref_now:
+                        self._maybe_prefetch_remote(win_ready, seq_id=cur_seq)
+                if (
+                    _may_run_stage2_refiner(self.cfg, self.refiner, self.asr_provider)
+                    and (prep_fn := getattr(self.refiner, "prepare_session", None)) is not None
+                ):
+                    try:
+                        prep_fn("")
+                    except Exception:
+                        pass
+                self._arm_max_duration_timer(cur_seq)
+                return {"ok": True, "state": "recording", "seq_id": cur_seq}
+            except OperationCancelled:
+                return self._finish_aborted_startup(
+                    startup_sess,
+                    cur_seq,
+                    eff_silent,
+                    origin_tok,
+                    rec_started=rec_started,
+                )
             except Exception as exc:
+                self._cancel_startup_hud_timer()
+                self._cancel_max_duration_timer()
+                if (
+                    startup_tok.is_cancelled()
+                    or not startup_tok.try_commit()
+                    or getattr(exc, "reason_code", "") == "cancelled"
+                ):
+                    return self._finish_aborted_startup(
+                        startup_sess,
+                        cur_seq,
+                        eff_silent,
+                        origin_tok,
+                        rec_started=rec_started,
+                    )
+                origin_tok.cancel("cancelled")
+                if rec_started:
+                    try:
+                        self.platform.cancel_recording()
+                    except Exception:
+                        pass
+                with self._lock:
+                    had_startup_hud = self._startup_hud_shown
                 return self._handle_capture_failure(
                     cur_seq,
                     exc,
                     eff_silent=eff_silent,
-                    restore_main_if_needed=True,
-                    sync_main_if_silent=not started_silent,
-                    clear_stopping=True,
+                    restore_main_if_needed=rec_started or had_startup_hud,
+                    clear_recording=True,
                 )
 
-            task = _QueuedUtterance(
-                seq_id=cur_seq,
-                raw_wav=raw_wav,
-                audio_source=src_used,
-                origin_win=win_snap,
-                no_paste=eff_no_paste,
-                silent_hud=eff_silent,
-                recorder_lost=stop_rec_lost,
-                recovery_count=rec_cnt,
-                recovery_gap_ms=rec_gap,
-                audio_error=snap_audio_err,
-                enqueued_ts=self.clock_fn(),
+        self._cancel_max_duration_timer()
+        self._cancel_startup_hud_timer()
+        stop_rec_lost = False
+        if not eff_silent and not self._stop_evt.is_set():
+            with self._hud_lock:
+                stop_hud_calls: list[
+                    tuple[str, str, int, str | None, bool | None, bool | None, int]
+                ] = []
+                with self._lock:
+                    if not self._stop_evt.is_set():
+                        eff_stop_stage = (
+                            self._derive_bg_stage_locked(visible_only=True) or "recognizing"
+                        )
+                        if self._main_hud_state != eff_stop_stage:
+                            self._update_main_hud_visibility_locked(eff_stop_stage)
+                            stop_hud_calls.append(
+                                (eff_stop_stage, "", 0, None, None, None, 0)
+                            )
+                self._emit_hud_calls_unlocked(stop_hud_calls)
+        elif not started_silent and not self._stop_evt.is_set():
+            self._sync_main_hud_after_silent_end(allow_during_stopping=True)
+        try:
+            raw_wav, src_used = self.platform.stop_recording()
+            snap_audio_err = str(getattr(self.platform, "last_audio_error", "") or "")
+            stop_rec_lost = bool(getattr(self.platform, "_last_stop_recorder_lost", False))
+            if expected_seq_id is not None:
+                done_ts = self.clock_fn()
+                with self._lock:
+                    if self._rec_seq_id == cur_seq:
+                        self._auto_stop_seq = cur_seq
+                        self._auto_stop_ts = done_ts
+                        self._auto_stop_absorbed = False
+            if not eff_silent and not self._stop_evt.is_set():
+                self.platform.beep("stop")
+        except Exception as exc:
+            if origin_tok_snap is not None:
+                origin_tok_snap.cancel("cancelled")
+            return self._handle_capture_failure(
+                cur_seq,
+                exc,
+                eff_silent=eff_silent,
+                restore_main_if_needed=True,
+                sync_main_if_silent=not started_silent,
+                clear_stopping=True,
             )
-            with self._queue_cv:
-                self._stopping_capture = False
-                self._stopping_silent_hud = False
-                if self._stop_evt.is_set():
-                    stop_out_state = self._recompute_state_locked()
-                    return {"ok": False, "ignored": "stopping", "state": stop_out_state, "seq_id": cur_seq}
-                self._enqueue_utterance_locked(task)
-                out_state = self._recompute_state_locked()
-            return {"ok": True, "state": out_state, "seq_id": cur_seq}
+
+        task = _QueuedUtterance(
+            seq_id=cur_seq,
+            raw_wav=raw_wav,
+            audio_source=src_used,
+            origin_win=win_snap,
+            no_paste=eff_no_paste,
+            silent_hud=eff_silent,
+            recorder_lost=stop_rec_lost,
+            recovery_count=rec_cnt,
+            recovery_gap_ms=rec_gap,
+            audio_error=snap_audio_err,
+            enqueued_ts=self.clock_fn(),
+            origin_probe=origin_probe_snap,
+            origin_cancel_token=origin_tok_snap,
+        )
+        with self._queue_cv:
+            self._capture_phase = "idle"
+            self._stopping_capture = False
+            self._stopping_silent_hud = False
+            if self._stop_evt.is_set():
+                if origin_tok_snap is not None:
+                    origin_tok_snap.cancel("shutdown")
+                stop_out_state = self._recompute_state_locked()
+                return {"ok": False, "ignored": "stopping", "state": stop_out_state, "seq_id": cur_seq}
+            self._enqueue_utterance_locked(task)
+            out_state = self._recompute_state_locked()
+        return {"ok": True, "state": out_state, "seq_id": cur_seq}
+
+    def _enqueue_cancel_cmd(
+        self,
+        *,
+        seq_id: int | None = None,
+        silent_hud: bool = False,
+        only_inflight: bool = False,
+        yield_window: ForegroundWindow | None = None,
+        from_hold_cancel: bool = False,
+        wait: bool = True,
+    ) -> dict[str, Any]:
+        # Zero-I/O startup fast cancel under self._lock (racing atomically with try_commit()).
+        hit, waiter = self._try_fast_cancel_startup(
+            seq_id=seq_id,
+            silent_hud=silent_hud,
+            only_inflight=only_inflight,
+            sync=wait,
+        )
+        if hit:
+            if wait and waiter is not None and waiter.done_evt is not None:
+                waiter.done_evt.wait()
+                return (
+                    waiter.result
+                    if waiter.result is not None
+                    else {"ok": False, "ignored": "stopping", "state": self.state, "seq_id": self.seq_id}
+                )
+            return {"ok": True, "queued": True}
+        payload: dict[str, Any] = {
+            "seq_id": seq_id,
+            "silent_hud": silent_hud,
+            "only_inflight": only_inflight,
+            "yield_window": yield_window,
+            "from_hold_cancel": from_hold_cancel,
+        }
+        ok, resp, err = self._enqueue_capture_cmd("cancel", payload, wait=wait)
+        if not ok:
+            return resp if resp is not None else {"ok": False, "error": err or "daemon stopping"}
+        return resp if resp is not None else {"ok": True, "queued": True}
 
     def handle_cancel(
         self,
@@ -1473,260 +2050,227 @@ class VoiceInputDaemon:
         only_inflight: bool = False,
         yield_window: ForegroundWindow | None = None,
         from_hold_cancel: bool = False,
-        pre_aborted_seq: int | None = None,
     ) -> dict[str, Any]:
-        # Interrupt any blocking first-frame recorder startup BEFORE acquiring _trigger_lock
-        # so cancel responds in <100ms even during a 2.5s/4.0s PulseAudio/Bluetooth startup wait.
-        should_abort_startup = not only_inflight and pre_aborted_seq is None
-        if should_abort_startup and seq_id is not None:
-            with self._lock:
-                should_abort_startup = self._recording_active and self._recording_seq_id == seq_id
-        if should_abort_startup:
-            abort_fn = getattr(self.platform, "abort_recording_startup", None)
-            if callable(abort_fn):
-                try:
-                    if seq_id is not None:
-                        try:
-                            abort_fn(expected_seq_id=seq_id)
-                        except TypeError:
-                            abort_fn()
-                    else:
-                        abort_fn()
-                except Exception:
-                    pass
-        with self._trigger_lock:
-            cancel_rec_mode = False
-            cancelled_rec_seq = -1
-            started_rec_silent = False
-            eff_rec_silent = bool(silent_hud)
-            resume_state = "idle"
-            candidates: list[_QueuedUtterance] = []
-            show_idle_tap_hint = False
-            idle_resp: dict[str, Any] | None = None
-            with self._lock:
-                if self._stop_evt.is_set():
-                    return {"ok": False, "ignored": "stopping", "state": self.state, "seq_id": self.seq_id}
-                if (
-                    not self._recording_active
-                    and yield_window is not None
-                    and (yield_window.process or yield_window.bundle_id)
-                    and (yield_reason := self._should_yield_hotkey(yield_window)) is not None
-                ):
-                    return {
-                        "ok": False,
-                        "ignored": yield_reason,
-                        "cancelled_ids": [],
-                        "committed_ids": [],
-                        "state": self.state,
-                        "seq_id": self.seq_id,
-                    }
-                if only_inflight and (
-                    self._recording_active
-                    or self._stopping_capture
-                    or self._inflight_or_queued_count_locked() == 0
-                ):
-                    return {
-                        "ok": False,
-                        "ignored": "not_inflight",
-                        "cancelled_ids": [],
-                        "committed_ids": [],
-                        "state": self.state,
-                        "seq_id": self.seq_id,
-                    }
-                eff_seq_id = (
-                    pre_aborted_seq
-                    if (pre_aborted_seq is not None and seq_id is None)
-                    else seq_id
-                )
-                if (
-                    not only_inflight
-                    and pre_aborted_seq is not None
-                    and pre_aborted_seq in self._aborted_startup_seqs
-                ):
-                    self._aborted_startup_seqs.remove(pre_aborted_seq)
-                    if self._last_aborted_startup_seq == pre_aborted_seq:
-                        self._last_aborted_startup_seq = -1
-                    idle_resp = {
-                        "ok": True,
-                        "cancelled_recording": pre_aborted_seq,
-                        "cancelled_ids": [pre_aborted_seq],
-                        "committed_ids": [],
-                        "state": self.state,
-                        "seq_id": self.seq_id,
-                    }
-                elif self._recording_active and (
-                    eff_seq_id is None or eff_seq_id == self._recording_seq_id
-                ):
-                    cancel_rec_mode = True
-                    cancelled_rec_seq = self._recording_seq_id
-                    started_rec_silent = self._cur_silent_hud
-                    eff_rec_silent = bool(silent_hud or started_rec_silent)
-                    self._clear_recording_state_locked()
-                    self.seq_id += 1
-                    self._rec_seq_id = self.seq_id
-                    self._last_trigger_ts = self.clock_fn()
-                    resume_state = self._recompute_state_locked()
-                elif (
-                    not only_inflight
-                    and pre_aborted_seq is None
-                    and self._last_aborted_startup_seq > 0
-                    and (eff_seq_id is None or eff_seq_id == self._last_aborted_startup_seq)
-                ):
-                    aborted_seq = self._last_aborted_startup_seq
-                    self._last_aborted_startup_seq = -1
-                    if aborted_seq in self._aborted_startup_seqs:
-                        self._aborted_startup_seqs.remove(aborted_seq)
-                    idle_resp = {
-                        "ok": True,
-                        "cancelled_recording": aborted_seq,
-                        "cancelled_ids": [aborted_seq],
-                        "committed_ids": [],
-                        "state": self.state,
-                        "seq_id": self.seq_id,
-                    }
-                else:
-                    candidates = [
-                        t
-                        for t, _ in self._iter_pipeline_tasks_locked()
-                        if not t.cancel_token.is_cancelled()
-                        and (eff_seq_id is None or t.seq_id == eff_seq_id)
-                    ]
-                    if not candidates:
-                        now_hc = self.clock_fn()
-                        cand_hc_win = yield_window if yield_window is not None else ForegroundWindow()
-                        if (
-                            from_hold_cancel
-                            and seq_id is None
-                            and not silent_hud
-                            and self.state == "idle"
-                            and (self.cfg.hotkey.trigger_mode or "tap_toggle").strip().lower()
-                            == "tap_toggle"
-                            and self._start_gate_reason(cand_hc_win) is None
-                            and self._idle_hold_hint_count < self._IDLE_HOLD_HINT_MAX_COUNT
-                            and (now_hc - self._last_idle_hold_hint_ts)
-                            >= self._IDLE_HOLD_HINT_COOLDOWN_SEC
-                        ):
-                            self._idle_hold_hint_count += 1
-                            self._last_idle_hold_hint_ts = now_hc
-                            show_idle_tap_hint = True
-                        idle_resp = {
-                            "ok": seq_id is None,
-                            "ignored": "not_found" if seq_id is not None else "idle",
-                            "cancelled_ids": [],
-                            "committed_ids": [],
-                            "state": self.state,
-                            "seq_id": self.seq_id,
-                        }
+        return self._enqueue_cancel_cmd(
+            seq_id=seq_id,
+            silent_hud=silent_hud,
+            only_inflight=only_inflight,
+            yield_window=yield_window,
+            from_hold_cancel=from_hold_cancel,
+            wait=True,
+        )
 
-            if idle_resp is not None:
-                if show_idle_tap_hint:
-                    hint_txt = format_tap_mode_hint_hud_text(
-                        _resolve_effective_ui_language(
-                            self.cfg, env=self.env, platform=self.platform
-                        )
-                    )
-                    self._hud("empty", text=hint_txt, duration_ms=3600, clear_main=False)
-                return idle_resp
-
-            if cancel_rec_mode:
-                self._cancel_max_duration_timer()
-                self._cancel_remote_prefetch(seq_id=cancelled_rec_seq)
-                self.platform.cancel_recording()
-                if not eff_rec_silent:
-                    resume_state = self._emit_recording_cancel_hud(show_cancelled_toast=True)
-                    self.platform.beep("error")
-                elif not started_rec_silent:
-                    resume_state = self._sync_main_hud_after_silent_end()
-                return {
-                    "ok": True,
-                    "cancelled_recording": cancelled_rec_seq,
-                    "cancelled_ids": [cancelled_rec_seq],
-                    "committed_ids": [],
-                    "state": resume_state,
-                    "seq_id": self.seq_id,
-                }
-
-            tok_to_task = {t.cancel_token: t for t in candidates}
-            cancelled_toks, committed_toks = CancelToken.cancel_many(
-                [t.cancel_token for t in candidates], "cancelled"
-            )
-            cancelled_ids = [tok_to_task[tok].seq_id for tok in cancelled_toks]
-            committed_ids = [tok_to_task[tok].seq_id for tok in committed_toks]
-            for cid in cancelled_ids:
-                self._cancel_remote_prefetch(seq_id=cid)
-            any_visible_cancelled = any(not tok_to_task[tok].silent_hud for tok in cancelled_toks)
-            cancelled_set = set(cancelled_ids)
-
-            with self._queue_cv:
-                resume_state = self._recompute_state_locked()
-                self._queue_cv.notify_all()
-                if cancelled_set and not self._has_uncancelled_ahead_locked(cancelled_set):
-                    self._queue_cv.wait_for(
-                        lambda: self._stop_evt.is_set() or not self._any_seq_present_locked(cancelled_set),
-                        timeout=0.25,
-                    )
-                    resume_state = self._recompute_state_locked()
-                cur_seq_now = self.seq_id
-
-            if not cancelled_ids:
+    def _exec_cancel_on_lane(
+        self,
+        *,
+        seq_id: int | None = None,
+        silent_hud: bool = False,
+        only_inflight: bool = False,
+        yield_window: ForegroundWindow | None = None,
+        from_hold_cancel: bool = False,
+    ) -> dict[str, Any]:
+        cancel_rec_mode = False
+        cancelled_rec_seq = -1
+        started_rec_silent = False
+        eff_rec_silent = bool(silent_hud)
+        origin_tok_snap: CancelToken | None = None
+        resume_state = "idle"
+        candidates: list[_QueuedUtterance] = []
+        show_idle_tap_hint = False
+        idle_resp: dict[str, Any] | None = None
+        with self._lock:
+            if self._stop_evt.is_set():
+                return {"ok": False, "ignored": "stopping", "state": self.state, "seq_id": self.seq_id}
+            if (
+                not self._recording_active
+                and yield_window is not None
+                and (yield_window.process or yield_window.bundle_id)
+                and (yield_reason := self._should_yield_hotkey(yield_window)) is not None
+            ):
                 return {
                     "ok": False,
-                    "ignored": "already_committed",
+                    "ignored": yield_reason,
                     "cancelled_ids": [],
-                    "committed_ids": committed_ids,
-                    "state": resume_state,
-                    "seq_id": cur_seq_now,
+                    "committed_ids": [],
+                    "state": self.state,
+                    "seq_id": self.seq_id,
                 }
+            if only_inflight and (
+                self._recording_active
+                or self._stopping_capture
+                or self._inflight_or_queued_count_locked() == 0
+            ):
+                return {
+                    "ok": False,
+                    "ignored": "not_inflight",
+                    "cancelled_ids": [],
+                    "committed_ids": [],
+                    "state": self.state,
+                    "seq_id": self.seq_id,
+                }
+            if self._recording_active and (
+                seq_id is None or seq_id == self._recording_seq_id
+            ):
+                cancel_rec_mode = True
+                cancelled_rec_seq = self._recording_seq_id
+                started_rec_silent = self._cur_silent_hud
+                eff_rec_silent = bool(silent_hud or started_rec_silent)
+                origin_tok_snap = self._origin_cancel_token
+                self._clear_recording_state_locked()
+                self.seq_id += 1
+                self._rec_seq_id = self.seq_id
+                self._last_trigger_ts = self.clock_fn()
+                resume_state = self._recompute_state_locked()
+            else:
+                candidates = [
+                    t
+                    for t, _ in self._iter_pipeline_tasks_locked()
+                    if not t.cancel_token.is_cancelled()
+                    and (seq_id is None or t.seq_id == seq_id)
+                ]
+                if not candidates:
+                    now_hc = self.clock_fn()
+                    cand_hc_win = yield_window if yield_window is not None else ForegroundWindow()
+                    if (
+                        from_hold_cancel
+                        and seq_id is None
+                        and not silent_hud
+                        and self.state == "idle"
+                        and (self.cfg.hotkey.trigger_mode or "tap_toggle").strip().lower()
+                        == "tap_toggle"
+                        and self._start_gate_reason(cand_hc_win) is None
+                        and self._idle_hold_hint_count < self._IDLE_HOLD_HINT_MAX_COUNT
+                        and (now_hc - self._last_idle_hold_hint_ts)
+                        >= self._IDLE_HOLD_HINT_COOLDOWN_SEC
+                    ):
+                        self._idle_hold_hint_count += 1
+                        self._last_idle_hold_hint_ts = now_hc
+                        show_idle_tap_hint = True
+                    idle_resp = {
+                        "ok": seq_id is None,
+                        "ignored": "not_found" if seq_id is not None else "idle",
+                        "cancelled_ids": [],
+                        "committed_ids": [],
+                        "state": self.state,
+                        "seq_id": self.seq_id,
+                    }
 
-            if any_visible_cancelled:
-                with self._hud_lock:
-                    cancel_calls: list[tuple[str, str, int, str | None, bool | None, bool | None, int]] = []
-                    with self._lock:
-                        cur_rec = self._recording_active and not self._stopping_capture
-                        cur_stopping = self._stopping_capture and not self._stopping_silent_hud
-                        cur_vis_bg = self._derive_bg_stage_locked(visible_only=True)
-                        cur_vis_cnt = self._visible_inflight_count_locked()
-                        self._recompute_state_locked()
-                        if not self._stop_evt.is_set():
-                            if cur_rec:
-                                if (
-                                    not self._cur_silent_hud
-                                    and self._main_hud_state == "recording"
-                                    and cur_vis_cnt != self._main_hud_bg_count
-                                ):
-                                    cancel_calls.append(("recording", "", 0, None, None, False, cur_vis_cnt))
-                                if not silent_hud:
-                                    cancel_calls.append(("cancelled", "", 0, None, False, None, 0))
-                            elif not silent_hud:
-                                if cur_stopping:
-                                    cancel_calls.append(("cancelled", "", 0, None, False, None, 0))
-                                elif cur_vis_bg:
-                                    if self._main_hud_state != cur_vis_bg:
-                                        cancel_calls.append((cur_vis_bg, "", 0, None, None, None, 0))
-                                    cancel_calls.append(("cancelled", "", 0, None, False, None, 0))
-                                else:
-                                    cancel_calls.append(("cancelled", "", 0, None, True, None, 0))
-                            else:
-                                if cur_stopping:
-                                    pass
-                                elif cur_vis_bg:
-                                    if self._main_hud_state != cur_vis_bg:
-                                        cancel_calls.append((cur_vis_bg, "", 0, None, None, None, 0))
-                                elif self._main_hud_visible:
-                                    cancel_calls.append(("hide", "", 0, None, None, None, 0))
-                            for st_n, _, _, lyr_n, clr_m_n, _, bg_n in cancel_calls:
-                                self._update_main_hud_visibility_locked(
-                                    st_n, layer=lyr_n, clear_main=clr_m_n, bg_count=bg_n
-                                )
-                    self._emit_hud_calls_unlocked(cancel_calls)
+        if idle_resp is not None:
+            if show_idle_tap_hint:
+                hint_txt = format_tap_mode_hint_hud_text(
+                    _resolve_effective_ui_language(
+                        self.cfg, env=self.env, platform=self.platform
+                    )
+                )
+                self._hud("empty", text=hint_txt, duration_ms=3600, clear_main=False)
+            return idle_resp
 
+        if cancel_rec_mode:
+            self._cancel_max_duration_timer()
+            self._cancel_startup_hud_timer()
+            if origin_tok_snap is not None:
+                origin_tok_snap.cancel("cancelled")
+            self._cancel_remote_prefetch(seq_id=cancelled_rec_seq)
+            self.platform.cancel_recording()
+            if not eff_rec_silent:
+                resume_state = self._emit_recording_cancel_hud(show_cancelled_toast=True)
+                self.platform.beep("error")
+            elif not started_rec_silent:
+                resume_state = self._sync_main_hud_after_silent_end()
             return {
                 "ok": True,
-                "cancelled_ids": cancelled_ids,
+                "cancelled_recording": cancelled_rec_seq,
+                "cancelled_ids": [cancelled_rec_seq],
+                "committed_ids": [],
+                "state": resume_state,
+                "seq_id": self.seq_id,
+            }
+
+        tok_to_task = {t.cancel_token: t for t in candidates}
+        cancelled_toks, committed_toks = CancelToken.cancel_many(
+            [t.cancel_token for t in candidates], "cancelled"
+        )
+        for tok in cancelled_toks:
+            otok = tok_to_task[tok].origin_cancel_token
+            if otok is not None:
+                otok.cancel("cancelled")
+        cancelled_ids = [tok_to_task[tok].seq_id for tok in cancelled_toks]
+        committed_ids = [tok_to_task[tok].seq_id for tok in committed_toks]
+        for cid in cancelled_ids:
+            self._cancel_remote_prefetch(seq_id=cid)
+        any_visible_cancelled = any(not tok_to_task[tok].silent_hud for tok in cancelled_toks)
+        cancelled_set = set(cancelled_ids)
+
+        with self._queue_cv:
+            resume_state = self._recompute_state_locked()
+            self._queue_cv.notify_all()
+            if cancelled_set and not self._has_uncancelled_ahead_locked(cancelled_set):
+                self._queue_cv.wait_for(
+                    lambda: self._stop_evt.is_set() or not self._any_seq_present_locked(cancelled_set),
+                    timeout=0.25,
+                )
+                resume_state = self._recompute_state_locked()
+            cur_seq_now = self.seq_id
+
+        if not cancelled_ids:
+            return {
+                "ok": False,
+                "ignored": "already_committed",
+                "cancelled_ids": [],
                 "committed_ids": committed_ids,
                 "state": resume_state,
                 "seq_id": cur_seq_now,
             }
+
+        if any_visible_cancelled:
+            with self._hud_lock:
+                cancel_calls: list[tuple[str, str, int, str | None, bool | None, bool | None, int]] = []
+                with self._lock:
+                    cur_rec = self._recording_active and not self._stopping_capture
+                    cur_stopping = self._stopping_capture and not self._stopping_silent_hud
+                    cur_vis_bg = self._derive_bg_stage_locked(visible_only=True)
+                    cur_vis_cnt = self._visible_inflight_count_locked()
+                    self._recompute_state_locked()
+                    if not self._stop_evt.is_set():
+                        if cur_rec:
+                            if (
+                                not self._cur_silent_hud
+                                and self._main_hud_state == "recording"
+                                and cur_vis_cnt != self._main_hud_bg_count
+                            ):
+                                cancel_calls.append(("recording", "", 0, None, None, False, cur_vis_cnt))
+                            if not silent_hud:
+                                cancel_calls.append(("cancelled", "", 0, None, False, None, 0))
+                        elif not silent_hud:
+                            if cur_stopping:
+                                cancel_calls.append(("cancelled", "", 0, None, False, None, 0))
+                            elif cur_vis_bg:
+                                if self._main_hud_state != cur_vis_bg:
+                                    cancel_calls.append((cur_vis_bg, "", 0, None, None, None, 0))
+                                cancel_calls.append(("cancelled", "", 0, None, False, None, 0))
+                            else:
+                                cancel_calls.append(("cancelled", "", 0, None, True, None, 0))
+                        else:
+                            if cur_stopping:
+                                pass
+                            elif cur_vis_bg:
+                                if self._main_hud_state != cur_vis_bg:
+                                    cancel_calls.append((cur_vis_bg, "", 0, None, None, None, 0))
+                            elif self._main_hud_visible:
+                                cancel_calls.append(("hide", "", 0, None, None, None, 0))
+                        for st_n, _, _, lyr_n, clr_m_n, _, bg_n in cancel_calls:
+                            self._update_main_hud_visibility_locked(
+                                st_n, layer=lyr_n, clear_main=clr_m_n, bg_count=bg_n
+                            )
+                self._emit_hud_calls_unlocked(cancel_calls)
+
+        return {
+            "ok": True,
+            "cancelled_ids": cancelled_ids,
+            "committed_ids": committed_ids,
+            "state": resume_state,
+            "seq_id": cur_seq_now,
+        }
 
     def _wait_clipboard_settle(self, cancel_token: CancelToken | None = None) -> bool:
         with self._lock:
@@ -1958,8 +2502,13 @@ class VoiceInputDaemon:
                 cancel_reason_fn=reason_fn,
                 archive_sink=self._register_archive_thread,
                 recorder_lost=task.recorder_lost,
+                origin_probe=task.origin_probe,
+                origin_resolve_timeout_sec=self._origin_resolve_timeout_sec,
             )
+            task.origin_win = st.win
             if st.skipped_reason:
+                if task.origin_cancel_token is not None:
+                    task.origin_cancel_token.cancel(st.skipped_reason)
                 self._push_completed_stage1_slot(slot)
                 return
             assert st.asr_res is not None
@@ -2316,10 +2865,13 @@ class VoiceInputDaemon:
 
     def _initiate_shutdown(self) -> list[threading.Thread]:
         self._cancel_max_duration_timer()
+        self._cancel_startup_hud_timer()
         self._cancel_remote_prefetch(seq_id=None)
         tokens_to_abort: list[CancelToken] = []
         inflight_candidates: list[tuple[_QueuedUtterance, AudioGateResult | None, SessionSnapshot | None, ForegroundWindow, str]] = []
         bg_threads: list[threading.Thread] = []
+        drained_capture_cmds: list[_CaptureCommand] = []
+        pending_startup_winner: _StartupCancelWaiter | None = None
         seen_ids: set[int] = set()
 
         def _collect(task: _QueuedUtterance, slot: _CommitSlot | None = None) -> None:
@@ -2327,6 +2879,8 @@ class VoiceInputDaemon:
                 return
             seen_ids.add(task.seq_id)
             tokens_to_abort.append(task.cancel_token)
+            if task.origin_cancel_token is not None:
+                tokens_to_abort.append(task.origin_cancel_token)
             inflight_candidates.append(
                 (
                     task,
@@ -2341,6 +2895,15 @@ class VoiceInputDaemon:
             if self._close_deadline is None:
                 self._close_deadline = deadline_after(DAEMON_CLOSE_BUDGET_SEC)
             self._stop_evt.set()
+            if self._startup_session is not None:
+                tokens_to_abort.append(self._startup_session.startup_tok)
+                pending_startup_winner = self._startup_session.cancel_winner
+            if self._origin_cancel_token is not None:
+                tokens_to_abort.append(self._origin_cancel_token)
+            while self._capture_q:
+                drained_capture_cmds.append(self._capture_q.popleft())
+            if self._capture_thread is not None:
+                bg_threads.append(self._capture_thread)
             for s in self._commit_queue:
                 _collect(s.task, s)
             for s2 in self._stage2_slots:
@@ -2361,25 +2924,17 @@ class VoiceInputDaemon:
             bg_threads.extend(th for th in self._stage2_threads if th.is_alive())
             tokens_to_abort.extend(self._control_cancel_tokens)
             self._queue_cv.notify_all()
+            self._capture_cv.notify_all()
 
-        drained_ctrl_conns: list[socket.socket] = []
-        with self._ctrl_trigger_cv:
-            while self._ctrl_trigger_q:
-                pending_conn, _, _ = self._ctrl_trigger_q.popleft()
-                drained_ctrl_conns.append(pending_conn)
-            if self._ctrl_trigger_worker is not None:
-                bg_threads.append(self._ctrl_trigger_worker)
-            self._ctrl_trigger_cv.notify_all()
-        for pconn in drained_ctrl_conns:
-            try:
-                self._send_control_reply(pconn, {"ok": False, "error": "daemon stopping"})
-            finally:
-                try:
-                    pconn.close()
-                except OSError:
-                    pass
+        for pcmd in drained_capture_cmds:
+            self._finish_capture_cmd(pcmd, {"ok": False, "error": "daemon stopping"})
 
         CancelToken.cancel_many(tokens_to_abort, "shutdown")
+        if pending_startup_winner is not None:
+            pending_startup_winner.resolve(
+                {"ok": False, "error": "daemon stopping"},
+                self._send_control_reply,
+            )
         for task_c, gate_c, snap_c, win_c, ws_cwd_c in inflight_candidates:
             if task_c.cancel_token.is_cancelled() and task_c.cancel_token.reason == "cancelled":
                 self._stash_task_wav_once(
@@ -2392,9 +2947,7 @@ class VoiceInputDaemon:
                 )
         return bg_threads
 
-    def handle_control(
-        self, req: Mapping[str, Any], *, _pre_aborted_seq: int | None = None
-    ) -> dict[str, Any]:
+    def handle_control(self, req: Mapping[str, Any]) -> dict[str, Any]:
         cmd = str(req.get("cmd") or "status")
         if cmd == "status":
             is_ok_fn = getattr(self.platform, "is_shim_ok", None)
@@ -2483,7 +3036,6 @@ class VoiceInputDaemon:
                 seq_id=seq_val,
                 silent_hud=bool(req.get("silent_hud")),
                 only_inflight=bool(req.get("only_inflight")),
-                pre_aborted_seq=_pre_aborted_seq,
             )
         if cmd == "selftest_wav":
             if self._stop_evt.is_set():
@@ -2806,19 +3358,17 @@ class VoiceInputDaemon:
                 refiner_evicted = int(evict_fn() or 0)
             except Exception:
                 pass
-        # Follow strict global lock hierarchy: _trigger_lock (T) -> _lock (L)
-        with self._trigger_lock:
-            with self._lock:
-                self._last_trigger_ts = -1e9
-                self._clipboard_busy_until = -1e9
-                if not self._recording_active:
-                    self._origin_win = ForegroundWindow()
-                    self._recorder_lost_seq = -1
-                    self._recorder_lost_ts = -1e9
-                    self._recorder_lost_stop_absorbed = False
-                    self._auto_stop_seq = -1
-                    self._auto_stop_ts = -1e9
-                    self._auto_stop_absorbed = False
+        with self._lock:
+            self._last_trigger_ts = -1e9
+            self._clipboard_busy_until = -1e9
+            if not self._recording_active:
+                self._origin_win = ForegroundWindow()
+                self._recorder_lost_seq = -1
+                self._recorder_lost_ts = -1e9
+                self._recorder_lost_stop_absorbed = False
+                self._auto_stop_seq = -1
+                self._auto_stop_ts = -1e9
+                self._auto_stop_absorbed = False
         self._log_info(
             f"power_resume handled (evicted_shared={shared_evicted}, evicted_refiner={refiner_evicted})"
         )
@@ -2828,7 +3378,9 @@ class VoiceInputDaemon:
             "evicted_refiner": refiner_evicted,
         }
 
-    def _handle_shim_disconnected(self, m: Mapping[str, Any]) -> dict[str, Any]:
+    def _handle_shim_disconnected(
+        self, m: Mapping[str, Any], *, wait: bool = True
+    ) -> dict[str, Any]:
         raw_sid = m.get("_shim_instance_id")
         shim_id = (
             int(raw_sid)
@@ -2850,9 +3402,20 @@ class VoiceInputDaemon:
         self._log_info(
             f"shim disconnected during active PTT (seq={target_seq}, shim_id={shim_id}); auto-stopping PTT recording"
         )
-        return self.handle_trigger("ptt_stop", expected_seq_id=target_seq)
+        return self._enqueue_trigger_cmd("ptt_stop", expected_seq_id=target_seq, wait=wait)
 
-    def _on_platform_event(self, m: Mapping[str, Any]) -> None:
+    def _on_platform_event_async(self, m: Mapping[str, Any]) -> None:
+        self._on_platform_event(m, wait=False)
+
+    def _on_platform_event(
+        self, m: Mapping[str, Any], *, wait: bool | None = None
+    ) -> None:
+        if wait is None:
+            cur = threading.current_thread()
+            ev_worker = getattr(self.platform, "_event_worker", None)
+            eff_wait = cur is not ev_worker and cur is not self._capture_thread
+        else:
+            eff_wait = bool(wait)
         ev = str(m.get("event") or "")
         if ev in ("toggle", "ptt_start", "ptt_stop", "ptt_cancel"):
             raw_sid = m.get("_shim_instance_id")
@@ -2879,173 +3442,106 @@ class VoiceInputDaemon:
                 # Native hotkey sampled the foreground window and got empty identity:
                 # mark origin_drifted=True so _OriginWindowProbe never re-samples a later window B.
                 win = replace(win, origin_drifted=True)
-            self.handle_trigger(
+            self._enqueue_trigger_cmd(
                 ev,
                 win,
                 from_hotkey=True,
                 shim_instance_id=shim_id,
+                wait=eff_wait,
             )
         elif ev == "shim_disconnected":
-            self._handle_shim_disconnected(m)
+            self._handle_shim_disconnected(m, wait=eff_wait)
         elif ev == "hold_cancel":
-            self.handle_cancel(yield_window=_window_from_mapping(m), from_hold_cancel=True)
+            self._enqueue_cancel_cmd(
+                yield_window=_window_from_mapping(m),
+                from_hold_cancel=True,
+                wait=eff_wait,
+            )
         elif ev == "cancel":
             try:
                 seq_val = _parse_optional_seq_id(m.get("seq_id"))
             except ValueError:
                 return
-            self.handle_cancel(seq_id=seq_val)
+            self._enqueue_cancel_cmd(seq_id=seq_val, wait=eff_wait)
         elif ev == "power_resume":
             self._handle_power_resume(m)
 
-    def _ctrl_trigger_worker_loop(self) -> None:
-        while True:
-            item: tuple[socket.socket, dict[str, Any], int | None] | None = None
-            drained: list[socket.socket] = []
-            with self._ctrl_trigger_cv:
-                while not self._ctrl_trigger_q and not self._stop_evt.is_set():
-                    self._ctrl_trigger_cv.wait()
-                if self._stop_evt.is_set():
-                    while self._ctrl_trigger_q:
-                        pconn, _, _ = self._ctrl_trigger_q.popleft()
-                        drained.append(pconn)
-                    break
-                item = self._ctrl_trigger_q.popleft()
-            if item is None:
-                continue
-            conn, req, pre_aborted_seq = item
-            try:
-                try:
-                    if pre_aborted_seq is not None and str(req.get("cmd") or "") == "cancel":
-                        resp = self.handle_control(req, _pre_aborted_seq=pre_aborted_seq)
-                    else:
-                        resp = self.handle_control(req)
-                except Exception as exc:
-                    resp = {"ok": False, "error": self._redact(exc)}
-                self._send_control_reply(conn, resp)
-            finally:
-                try:
-                    conn.close()
-                except OSError:
-                    pass
-        for pconn in drained:
-            try:
-                self._send_control_reply(pconn, {"ok": False, "error": "daemon stopping"})
-            finally:
-                try:
-                    pconn.close()
-                except OSError:
-                    pass
-
-    def _pop_queued_start_cancel_or_arm(self, cur_seq: int) -> tuple[socket.socket, dict[str, Any]] | None:
-        """Atomically consume a matching head IPC cancel OR pre-arm startup abort under ``_ctrl_trigger_cv``.
-
-        Lock order: caller holds ``_trigger_lock`` (not ``_lock``) -> acquires ``_ctrl_trigger_cv``
-        -> (when arming) ``platform._rec_state_lock`` (pure in-memory, zero I/O).
-        """
-        arm_fn = getattr(self.platform, "arm_recording_startup", None)
-        if threading.current_thread() is not self._ctrl_trigger_worker:
-            if not self._stop_evt.is_set() and callable(arm_fn):
-                arm_fn(cur_seq)
-            return None
-        with self._ctrl_trigger_cv:
-            if self._stop_evt.is_set():
-                return None
-            if self._ctrl_trigger_q:
-                head_conn, head_req, _ = self._ctrl_trigger_q[0]
-                if str(head_req.get("cmd") or "") == "cancel" and not bool(head_req.get("only_inflight")):
-                    head_seq_valid = True
-                    head_seq: int | None = None
-                    try:
-                        head_seq = _parse_optional_seq_id(head_req.get("seq_id"))
-                    except ValueError:
-                        head_seq_valid = False
-                    if head_seq_valid and (head_seq is None or head_seq == cur_seq):
-                        self._ctrl_trigger_q.popleft()
-                        return head_conn, head_req
-            if callable(arm_fn):
-                arm_fn(cur_seq)
-            return None
-
-    def _abort_recording_startup_if_seq(self, expected_seq: int) -> int | None:
-        """Interrupt a blocking first-frame startup only if ``expected_seq`` is actively starting.
-
-        Returns the aborted ``seq_id`` only when the platform actually interrupted a first-frame
-        startup wait; returns ``None`` when recording is already active or stopping.
-        """
-        if self._stop_evt.is_set():
-            return None
-        with self._lock:
-            if not (self._recording_active and self._recording_seq_id == expected_seq):
-                return None
-        abort_fn = getattr(self.platform, "abort_recording_startup", None)
-        if not callable(abort_fn):
-            return None
-        try:
-            try:
-                res = abort_fn(expected_seq_id=expected_seq)
-            except TypeError:
-                res = abort_fn()
-        except Exception:
-            return None
-        if isinstance(res, bool):
-            return expected_seq if res else None
-        if isinstance(res, int) and res >= 0:
-            return expected_seq if res in (0, expected_seq) else res
-        return None
+    def _exec_control_ipc_on_lane(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        req = payload["req"]
+        arrival_ts = float(payload["arrival_ts"])
+        cmd = str(req.get("cmd") or "")
+        desktop_hotkey = bool(req.get("desktop_hotkey", False))
+        tmux_socket = str(req.get("tmux_socket") or "").strip()
+        tmux_pane = str(req.get("tmux_pane") or "").strip()
+        tmux_client_tty = str(req.get("tmux_client_tty") or "").strip()
+        if (tmux_pane or tmux_socket or tmux_client_tty) and callable(
+            resolve_tmux := getattr(self.platform, "resolve_tmux_trigger", None)
+        ):
+            win: ForegroundWindow | None = resolve_tmux(
+                tmux_socket=tmux_socket,
+                tmux_pane=tmux_pane,
+                tmux_client_tty=tmux_client_tty,
+            )
+        else:
+            win = _window_from_mapping(req) if _has_window_fields(req) else None
+        return self._exec_trigger_on_lane(
+            {"toggle": "toggle", "rec_start": "ptt_start", "rec_stop": "ptt_stop"}[cmd],
+            win,
+            no_paste=bool(req.get("no_paste")),
+            silent_hud=bool(req.get("silent_hud")),
+            loopback=bool(req.get("loopback")),
+            from_hotkey=desktop_hotkey,
+            desktop_hotkey=desktop_hotkey,
+            arrival_ts=arrival_ts,
+        )
 
     def _dispatch_control_trigger(self, conn: socket.socket, req: dict[str, Any]) -> bool:
-        enqueued = False
-        pre_abort_seq: int | None = None
-        err_msg = ""
-        is_cancel = str(req.get("cmd") or "") == "cancel"
-        with self._ctrl_trigger_cv:
-            if self._stop_evt.is_set():
-                err_msg = "daemon stopping"
-            elif len(self._ctrl_trigger_q) >= self._CTRL_TRIGGER_QUEUE_MAXLEN:
-                err_msg = "control queue full"
-            else:
-                # Only attempt startup pre-abort when this cancel is accepted into an empty
-                # trigger queue (no queued toggle ahead of it), and bind pre_aborted_seq ONLY
-                # if abort_recording_startup() actually interrupted an active first-frame wait.
-                was_empty = len(self._ctrl_trigger_q) == 0
-                cand_seq: int | None = None
-                if is_cancel and was_empty and not bool(req.get("only_inflight")):
-                    req_seq_valid = True
-                    req_seq: int | None = None
-                    try:
-                        req_seq = _parse_optional_seq_id(req.get("seq_id"))
-                    except ValueError:
-                        req_seq_valid = False
-                    if req_seq_valid:
-                        with self._lock:
-                            if self._recording_active and (
-                                req_seq is None or req_seq == self._recording_seq_id
-                            ):
-                                cand_seq = self._recording_seq_id
-                if self._ctrl_trigger_worker is None or not self._ctrl_trigger_worker.is_alive():
-                    w = threading.Thread(
-                        target=self._ctrl_trigger_worker_loop,
-                        name="avi-ctrl-trigger",
-                        daemon=True,
-                    )
-                    try:
-                        w.start()
-                    except Exception as exc:
-                        err_msg = self._redact(exc)
-                    else:
-                        self._ctrl_trigger_worker = w
-                        enqueued = True
-                else:
-                    enqueued = True
-                if enqueued:
-                    if cand_seq is not None:
-                        pre_abort_seq = self._abort_recording_startup_if_seq(cand_seq)
-                    self._ctrl_trigger_q.append((conn, req, pre_abort_seq))
-                    self._ctrl_trigger_cv.notify()
-        if enqueued:
+        cmd = str(req.get("cmd") or "")
+        if cmd == "cancel":
+            try:
+                seq_val = _parse_optional_seq_id(req.get("seq_id"))
+            except ValueError as exc:
+                self._send_control_reply(conn, {"ok": False, "error": str(exc)})
+                return False
+            silent_hud = bool(req.get("silent_hud"))
+            only_inflight = bool(req.get("only_inflight"))
+            hit, _ = self._try_fast_cancel_startup(
+                seq_id=seq_val,
+                silent_hud=silent_hud,
+                only_inflight=only_inflight,
+                conn=conn,
+                sync=False,
+            )
+            if hit:
+                return True
+            ok, _, err = self._enqueue_capture_cmd(
+                "cancel",
+                {
+                    "seq_id": seq_val,
+                    "silent_hud": silent_hud,
+                    "only_inflight": only_inflight,
+                    "yield_window": None,
+                    "from_hold_cancel": False,
+                },
+                wait=False,
+                conn=conn,
+                enforce_queue_limit=True,
+            )
+            if ok:
+                return True
+            self._send_control_reply(conn, {"ok": False, "error": err or "daemon stopping"})
+            return False
+
+        ok, _, err = self._enqueue_capture_cmd(
+            "control_ipc",
+            {"req": req, "arrival_ts": self.clock_fn()},
+            wait=False,
+            conn=conn,
+            enforce_queue_limit=True,
+        )
+        if ok:
             return True
-        self._send_control_reply(conn, {"ok": False, "error": err_msg})
+        self._send_control_reply(conn, {"ok": False, "error": err or "daemon stopping"})
         return False
 
     def _handle_control_client(self, conn: socket.socket) -> None:
@@ -3117,12 +3613,12 @@ class VoiceInputDaemon:
                 JsonlShimMixin.start_event_listener,
                 LinuxPlatform.start_event_listener,
             ):
-                start_listener(self._on_platform_event, stop_evt=self._stop_evt)
+                start_listener(self._on_platform_event_async, stop_evt=self._stop_evt)
             else:
                 try:
-                    start_listener(self._on_platform_event, stop_evt=self._stop_evt)
+                    start_listener(self._on_platform_event_async, stop_evt=self._stop_evt)
                 except TypeError:
-                    start_listener(self._on_platform_event)
+                    start_listener(self._on_platform_event_async)
             if self._stop_evt.is_set() or sig_stop.is_set():
                 return
             srv.bind(str(self.sock_path)); os.chmod(self.sock_path, 0o600); srv.listen(8); srv.settimeout(0.3)

@@ -872,14 +872,12 @@ class LinuxPlatform:
         self.last_audio_error: str = ""
         self._last_stop_recorder_lost: bool = False
 
-        # Audio recorder & lock-free startup abort state
+        # Audio recorder state
         self._ff_rec = FfmpegWavRecorder()
         self._rec_state_lock = threading.Lock()
         self._rec_gen: int = 0
         self._active_rec: Any = None
         self._spawning_rec: Any = None
-        self._startup_cancel_evt: threading.Event | None = None
-        self._startup_seq_id: int | None = None
         self._active_seq_id: int | None = None
         self._is_recording: bool = False
         self._pending_early_exit_gen: int = 0
@@ -1277,49 +1275,8 @@ class LinuxPlatform:
         return eff_cfg or "default", is_bluetooth_source(eff_cfg), None
 
     # ------------------------------------------------------------------
-    # Recording lifecycle & lock-free startup abort
+    # Recording lifecycle
     # ------------------------------------------------------------------
-
-    def arm_recording_startup(self, seq_id: int) -> None:
-        """Pre-arm startup cancellation state in memory (zero I/O) before ``start_recording()``."""
-        with self._rec_state_lock:
-            if self._closed:
-                return
-            self._startup_cancel_evt = threading.Event()
-            self._startup_seq_id = seq_id
-
-    def disarm_recording_startup(self, seq_id: int) -> None:
-        """Clear a pre-armed startup cancellation slot if it still belongs to ``seq_id``."""
-        with self._rec_state_lock:
-            if self._startup_seq_id == seq_id:
-                self._startup_cancel_evt = None
-                self._startup_seq_id = None
-
-    def abort_recording_startup(self, *, expected_seq_id: int | None = None) -> int | None:
-        """Lock-free safe hook called before daemon ``_trigger_lock`` to interrupt first-frame wait (<100ms).
-
-        Returns the aborted ``seq_id`` (or ``0`` when started without ``seq_id``) only when a
-        first-frame startup wait was armed or actively in progress and matched ``expected_seq_id``;
-        otherwise returns ``None``.
-        """
-        with self._rec_state_lock:
-            cancel_evt = self._startup_cancel_evt
-            spawning = self._spawning_rec
-            startup_seq = self._startup_seq_id
-            if cancel_evt is None or cancel_evt.is_set():
-                return None
-            if expected_seq_id is not None and startup_seq != expected_seq_id:
-                return None
-            cancel_evt.set()
-            aborted_seq = startup_seq if startup_seq is not None else 0
-        if spawning is not None:
-            abort_fn = getattr(spawning, "abort", None)
-            if callable(abort_fn):
-                try:
-                    abort_fn()
-                except Exception:
-                    pass
-        return aborted_seq
 
     def _on_recorder_unexpected_exit(self, expected_gen: int, seq_id: int | None) -> None:
         with self._rec_state_lock:
@@ -1365,16 +1322,6 @@ class LinuxPlatform:
             self._active_rec = None
             self._is_recording = False
             self._active_seq_id = seq_id
-            if (
-                seq_id is not None
-                and self._startup_seq_id == seq_id
-                and self._startup_cancel_evt is not None
-            ):
-                cancel_evt = self._startup_cancel_evt
-            else:
-                cancel_evt = threading.Event()
-                self._startup_cancel_evt = cancel_evt
-                self._startup_seq_id = seq_id
         if old_rec is not None:
             try:
                 old_rec.stop(drain_sec=0.0)
@@ -1385,7 +1332,7 @@ class LinuxPlatform:
         try:
             if cancel_token is not None:
                 cancel_token.checkpoint()
-            if cancel_evt.is_set() or self._closed:
+            if self._closed:
                 raise MicrophoneUnavailableError(
                     "recording startup cancelled",
                     reason_code="cancelled",
@@ -1398,7 +1345,7 @@ class LinuxPlatform:
             except BaseException:
                 if cancel_token is not None and cancel_token.is_cancelled():
                     cancel_token.checkpoint()
-                if cancel_evt.is_set() or self._closed:
+                if self._closed:
                     raise MicrophoneUnavailableError(
                         "recording startup cancelled",
                         reason_code="cancelled",
@@ -1407,7 +1354,7 @@ class LinuxPlatform:
                 raise
             if cancel_token is not None:
                 cancel_token.checkpoint()
-            if cancel_evt.is_set() or self._closed:
+            if self._closed:
                 raise MicrophoneUnavailableError(
                     "recording startup cancelled",
                     reason_code="cancelled",
@@ -1422,7 +1369,7 @@ class LinuxPlatform:
             with self._rec_state_lock:
                 if cancel_token is not None and cancel_token.is_cancelled():
                     cancel_token.checkpoint()
-                if self._closed or self._rec_gen != my_gen or cancel_evt.is_set():
+                if self._closed or self._rec_gen != my_gen:
                     raise MicrophoneUnavailableError(
                         "recording startup cancelled",
                         reason_code="cancelled",
@@ -1437,8 +1384,7 @@ class LinuxPlatform:
             )
             pulse_env = _build_linux_pulse_env(self.env)
 
-            def _abort_on_cancel(r: Any = rec, ev: threading.Event = cancel_evt) -> None:
-                ev.set()
+            def _abort_on_cancel(r: Any = rec) -> None:
                 abort_fn = getattr(r, "abort", None)
                 if callable(abort_fn):
                     try:
@@ -1481,7 +1427,7 @@ class LinuxPlatform:
                     except Exception:
                         pass
                     cancel_token.checkpoint()
-                if cancel_evt.is_set() or self._closed:
+                if self._closed:
                     raise MicrophoneUnavailableError(
                         "recording startup cancelled",
                         reason_code="cancelled",
@@ -1521,7 +1467,7 @@ class LinuxPlatform:
             cancelled_post = False
             with self._rec_state_lock:
                 cancelled_post = cancel_token is not None and cancel_token.is_cancelled()
-                if cancelled_post or self._closed or self._rec_gen != my_gen or cancel_evt.is_set():
+                if cancelled_post or self._closed or self._rec_gen != my_gen:
                     stale = True
                 elif self._pending_early_exit_gen == my_gen:
                     stale = False
@@ -1536,9 +1482,6 @@ class LinuxPlatform:
                     stale = False
                     self._active_rec = rec
                     self._is_recording = True
-                if self._startup_cancel_evt is cancel_evt:
-                    self._startup_cancel_evt = None
-                    self._startup_seq_id = None
                 if self._spawning_rec is rec:
                     self._spawning_rec = None
             if stale:
@@ -1556,25 +1499,12 @@ class LinuxPlatform:
             if early_exit:
                 self.last_audio_error = rec.diagnostic_summary() or "ffmpeg_unexpected_exit"
                 if (cb := self._recorder_lost_cb) is not None:
-                    def _fire_early_lost(cb_fn: Callable[..., Any] = cb, sid: int | None = early_seq) -> None:
-                        try:
-                            invoke_recorder_lost_callback(cb_fn, sid)
-                        except Exception:
-                            pass
-
-                    th = threading.Thread(
-                        target=_fire_early_lost, name="avi-linux-early-exit", daemon=True
-                    )
-                    self._register_bg_thread(th)
                     try:
-                        th.start()
+                        invoke_recorder_lost_callback(cb, early_seq)
                     except Exception:
                         pass
         finally:
             with self._rec_state_lock:
-                if self._startup_cancel_evt is cancel_evt:
-                    self._startup_cancel_evt = None
-                    self._startup_seq_id = None
                 if rec is not None and self._spawning_rec is rec:
                     self._spawning_rec = None
 
@@ -1598,13 +1528,19 @@ class LinuxPlatform:
         return wav, "pulse"
 
     def cancel_recording(self) -> None:
-        self.abort_recording_startup()
         with self._rec_state_lock:
             self._rec_gen += 1
             rec = self._active_rec
             spawning = self._spawning_rec
             self._active_rec = None
             self._is_recording = False
+        if spawning is not None:
+            abort_fn = getattr(spawning, "abort", None)
+            if callable(abort_fn):
+                try:
+                    abort_fn()
+                except Exception:
+                    pass
         for r in (spawning, rec):
             if r is not None:
                 try:

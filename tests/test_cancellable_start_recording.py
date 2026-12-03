@@ -681,13 +681,10 @@ class TestLinuxCancellableStartRecording(unittest.TestCase):
                 self.assertFalse(plat.is_recording)
                 self.assertIsNone(plat._active_rec)
 
-                # 3. Legacy arm/abort/disarm path with cancel_token=None remains 100% compatible.
-                plat.arm_recording_startup(42)
-                self.assertEqual(plat.abort_recording_startup(expected_seq_id=42), 42)
-                with self.assertRaises(MicrophoneUnavailableError) as cm_leg:
-                    plat.start_recording(tmp / "rt", seq_id=42)
-                self.assertEqual(cm_leg.exception.reason_code, "cancelled")
-                plat.disarm_recording_startup(42)
+                # 3. Legacy arm/abort/disarm hooks removed in Phase 2B (CancelToken is single startup cancel path).
+                self.assertFalse(hasattr(plat, "arm_recording_startup"))
+                self.assertFalse(hasattr(plat, "abort_recording_startup"))
+                self.assertFalse(hasattr(plat, "disarm_recording_startup"))
             finally:
                 plat.close()
 

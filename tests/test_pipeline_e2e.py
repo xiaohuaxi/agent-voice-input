@@ -277,7 +277,7 @@ class _RecordingDeliveryPlatform:
     def resolve_foreground_window(self, hint: ForegroundWindow | None = None) -> ForegroundWindow:
         return hint if (hint and hint.process) else self._window
 
-    def start_recording(self, runtime_dir: Path, *, loopback: bool = False, seq_id: int | None = None) -> None:
+    def start_recording(self, runtime_dir: Path, *, loopback: bool = False, seq_id: int | None = None, cancel_token: Any = None) -> None:
         del runtime_dir, loopback, seq_id
 
     def stop_recording(self, *, drain: bool = True) -> tuple[bytes, str]:
