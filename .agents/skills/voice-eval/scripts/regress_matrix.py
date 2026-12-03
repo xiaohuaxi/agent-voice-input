@@ -87,11 +87,11 @@ from agent_voice_input.session_ctx import (  # noqa: E402
     SessionTracker,
     write_session_registry_entry,
 )
+from agent_voice_input.workspace_agy import _iter_agy_ide_roots  # noqa: E402
+from agent_voice_input.workspace_codex import _CODEX_DESKTOP_ORIGINATORS  # noqa: E402
 from agent_voice_input.workspace_ctx import (  # noqa: E402
-    _CODEX_DESKTOP_ORIGINATORS,
     _effective_is_wsl,
     _get_sqlite_table_cols,
-    _iter_agy_ide_roots,
     _open_readonly_sqlite,
 )
 

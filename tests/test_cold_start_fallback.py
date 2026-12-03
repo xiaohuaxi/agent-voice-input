@@ -63,10 +63,8 @@ from agent_voice_input.session_ctx import (  # noqa: E402
     SessionMatch,
     SessionTracker,
 )
-from agent_voice_input.workspace_ctx import (  # noqa: E402
-    discover_antigravity_ide_prior_sessions,
-    extract_prior_sessions_hotwords,
-)
+from agent_voice_input._remote_probe import extract_prior_sessions_hotwords  # noqa: E402
+from agent_voice_input.workspace_agy import discover_antigravity_ide_prior_sessions  # noqa: E402
 
 
 def _make_voiced_wav(duration_sec: float = 0.6, freq_hz: float = 440.0) -> bytes:
@@ -1766,7 +1764,7 @@ class TestColdStartAstraReviewFixes(unittest.TestCase):
             tracker.close()
 
     def test_p2_agy_ide_evidence_respects_wsl_mnt_symlink_guard(self) -> None:
-        from agent_voice_input import workspace_ctx as ws_mod
+        from agent_voice_input import workspace_agy as ws_mod
 
         with tempfile.TemporaryDirectory() as td:
             home = Path(td) / "home"

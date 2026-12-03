@@ -91,16 +91,20 @@ from .refiner_core import (
 )
 from .remote_ssh import RemoteSshManager
 from .session_ctx import SessionSnapshot, SessionTracker, parse_window_title_hint
-from .workspace_ctx import (
+from .workspace_agy import (
     _AGY_DESKTOP_REJECT_TITLES,
-    _dedupe_hotwords_ci,
-    _effective_is_wsl,
-    _parse_claude_desktop_page_url,
-    _resolve_safe_local_dir,
     resolve_antigravity_ide_session,
     resolve_antigravity_ide_session_by_title,
+)
+from .workspace_claude import (
+    _parse_claude_desktop_page_url,
     resolve_claude_desktop_session_by_title,
-    resolve_codex_desktop_session_by_title,
+)
+from .workspace_codex import resolve_codex_desktop_session_by_title
+from .workspace_ctx import (
+    _dedupe_hotwords_ci,
+    _effective_is_wsl,
+    _resolve_safe_local_dir,
     resolve_ide_workspace_cwd,
 )
 

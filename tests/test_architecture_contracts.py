@@ -316,6 +316,9 @@ class TestModuleImportDagAndProbeIsolation(unittest.TestCase):
             "linux_hotkeys",
             "session_ctx",
             "workspace_ctx",
+            "workspace_agy",
+            "workspace_codex",
+            "workspace_claude",
         ):
             if mod_name in edges:
                 for forbidden_asr_mod in ("asr_base", "asr_doubao", "asr_providers"):
@@ -323,6 +326,44 @@ class TestModuleImportDagAndProbeIsolation(unittest.TestCase):
                         forbidden_asr_mod,
                         edges[mod_name],
                         f"{mod_name}.py must not import {forbidden_asr_mod}; use http_transport or llm_common",
+                    )
+        for mod_name in (
+            "workspace_ctx",
+            "workspace_agy",
+            "workspace_codex",
+            "workspace_claude",
+        ):
+            for forbidden_ws_dep in (
+                "refiner_core",
+                "refiner_agy",
+                "refiner_responses",
+                "refiner",
+                "daemon",
+                "daemon_pipeline",
+                "control_ipc",
+                "platform_common",
+                "platform_wsl",
+                "platform_macos",
+                "platform_linux",
+                "linux_hotkeys",
+            ):
+                self.assertNotIn(
+                    forbidden_ws_dep,
+                    edges[mod_name],
+                    f"{mod_name}.py must not import {forbidden_ws_dep}",
+                )
+        for adapter_mod in ("workspace_agy", "workspace_codex", "workspace_claude"):
+            self.assertNotIn(
+                adapter_mod,
+                edges["workspace_ctx"],
+                f"workspace_ctx.py must not import {adapter_mod}",
+            )
+            for peer_mod in ("workspace_agy", "workspace_codex", "workspace_claude"):
+                if peer_mod != adapter_mod:
+                    self.assertNotIn(
+                        peer_mod,
+                        edges[adapter_mod],
+                        f"{adapter_mod}.py must not import sibling adapter {peer_mod}",
                     )
         self.assertNotIn(
             "asr_doubao",
@@ -498,7 +539,8 @@ class TestModuleImportDagAndProbeIsolation(unittest.TestCase):
             "rc = main(['session-hook', '--cli', 'claude', '--quiet']); "
             "assert rc == 0; "
             "heavy = [m for m in ('asr_base', 'asr_doubao', 'asr_providers', 'refiner_core', 'refiner_agy', 'refiner_responses', 'refiner', 'daemon', 'control_ipc', 'daemon_pipeline', 'http_transport', "
-            "'platform_common', 'platform_wsl', 'platform_macos', 'platform_linux', 'linux_hotkeys', 'audio_proc', 'hud', 'prompts') "
+            "'platform_common', 'platform_wsl', 'platform_macos', 'platform_linux', 'linux_hotkeys', 'audio_proc', 'hud', 'prompts', "
+            "'workspace_ctx', 'workspace_agy', 'workspace_codex', 'workspace_claude') "
             "if f'agent_voice_input.{m}' in sys.modules]; "
             "assert not heavy, f'session-hook loaded heavy modules: {heavy}'"
         )
@@ -626,7 +668,9 @@ class TestModuleImportDagAndProbeIsolation(unittest.TestCase):
                 "'agent_voice_input.linux_hotkeys', 'agent_voice_input.asr_base', "
                 "'agent_voice_input.asr_doubao', 'agent_voice_input.asr_providers', "
                 "'agent_voice_input.refiner_core', 'agent_voice_input.refiner_agy', "
-                "'agent_voice_input.refiner_responses', 'agent_voice_input.refiner'"
+                "'agent_voice_input.refiner_responses', 'agent_voice_input.refiner', "
+                "'agent_voice_input.workspace_ctx', 'agent_voice_input.workspace_agy', "
+                "'agent_voice_input.workspace_codex', 'agent_voice_input.workspace_claude'"
                 ") if m in sys.modules]; "
                 "assert not heavy, f'fast path loaded heavy modules: {heavy}'"
             )

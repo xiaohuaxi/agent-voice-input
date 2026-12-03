@@ -60,24 +60,24 @@ from agent_voice_input.session_ctx import (  # noqa: E402
     BUILTIN_AGENT_HOTWORDS,
     SessionMatch,
     SessionTracker,
-    discover_antigravity_ide_prior_sessions,
     is_wsl_slow_mount_path,
     read_git_status_summary,
     read_repo_core_files,
     read_workspace_shallow_files,
-    resolve_antigravity_ide_session,
-    resolve_antigravity_ide_session_by_title,
-    resolve_codex_desktop_session_by_title,
     resolve_ide_workspace_cwd,
 )
-
-
-from agent_voice_input.workspace_ctx import (  # noqa: E402
+from agent_voice_input.workspace_agy import (  # noqa: E402
+    discover_antigravity_ide_prior_sessions,
+    resolve_antigravity_ide_session,
+    resolve_antigravity_ide_session_by_title,
+)
+from agent_voice_input.workspace_claude import (  # noqa: E402
     _extract_cowork_folders,
     _parse_claude_desktop_page_url,
     _parse_claude_desktop_window_title,
     resolve_claude_desktop_session_by_title,
 )
+from agent_voice_input.workspace_codex import resolve_codex_desktop_session_by_title  # noqa: E402
 from agent_voice_input._remote_probe import encode_claude_project_dir  # noqa: E402
 
 
@@ -696,7 +696,7 @@ class DesktopGuiContextV093Tests(unittest.TestCase):
                 305, "Antigravity", "alpha_engine.py — repo-a — Antigravity", bundle_id="com.google.antigravity"
             )
 
-            with mock.patch("agent_voice_input.workspace_ctx.time.time", return_value=now_ts):
+            with mock.patch("agent_voice_input.workspace_agy.time.time", return_value=now_ts):
                 r1 = run_pipeline_once(
                     _voiced_wav(), cfg=cfg, tracker=tracker, asr_provider=asr, refiner=refiner,
                     platform=_DummyPlatform(agy_win), origin_window=agy_win, audio_source="winmm", dry_run=True, env=env,
@@ -725,7 +725,7 @@ class DesktopGuiContextV093Tests(unittest.TestCase):
                 )
             os.utime(tp_a1, (now_ts - 10, now_ts - 10))
 
-            with mock.patch("agent_voice_input.workspace_ctx.time.time", return_value=now_ts):
+            with mock.patch("agent_voice_input.workspace_agy.time.time", return_value=now_ts):
                 r2 = run_pipeline_once(
                     _voiced_wav(), cfg=cfg, tracker=tracker, asr_provider=asr, refiner=refiner,
                     platform=_DummyPlatform(agy_win), origin_window=agy_win, audio_source="winmm", dry_run=True, env=env,
@@ -1300,7 +1300,7 @@ class DesktopGuiContextV093Tests(unittest.TestCase):
                 603, "Antigravity", "ZephyrPipeline.py — alpha-app — Antigravity", bundle_id="com.google.antigravity"
             )
             # Present-but-corrupt DB must fail closed and veto legacy brain/ fallback
-            with mock.patch("agent_voice_input.workspace_ctx.time.time", return_value=now_ts):
+            with mock.patch("agent_voice_input.workspace_agy.time.time", return_value=now_ts):
                 res_corrupt = run_pipeline_once(
                     _voiced_wav(),
                     cfg=cfg,
@@ -1319,7 +1319,7 @@ class DesktopGuiContextV093Tests(unittest.TestCase):
 
             # True legacy fork without conversation_summaries.db still falls back to ide_brain
             db_path.unlink()
-            with mock.patch("agent_voice_input.workspace_ctx.time.time", return_value=now_ts):
+            with mock.patch("agent_voice_input.workspace_agy.time.time", return_value=now_ts):
                 res_legacy = run_pipeline_once(
                     _voiced_wav(),
                     cfg=cfg,
@@ -2640,7 +2640,7 @@ class DesktopGuiContextV093Tests(unittest.TestCase):
                     resolve_codex_desktop_session_by_title(bad_meta_title, home=home, wsl=False),
                     msg=f"should reject {bad_meta_title}",
                 )
-            with mock.patch("agent_voice_input.workspace_ctx._read_bounded_line", return_value=(b'{"type":"session_meta"}', True)):
+            with mock.patch("agent_voice_input.workspace_codex._read_bounded_line", return_value=(b'{"type":"session_meta"}', True)):
                 self.assertIsNone(resolve_codex_desktop_session_by_title("Exceeded Meta Line", home=home, wsl=False))
 
             # --- Verify P2 #5 (relative cwd rejected; file:// URI accepted) ---
@@ -3149,7 +3149,7 @@ class DesktopGuiContextV093Tests(unittest.TestCase):
                 def close(self) -> None:
                     pass
 
-            with mock.patch("agent_voice_input.workspace_ctx._open_agy_ide_db_ro", return_value=_LockedConn()):
+            with mock.patch("agent_voice_input.workspace_agy._open_agy_ide_db_ro", return_value=_LockedConn()):
                 cands_locked = discover_antigravity_ide_prior_sessions(str(repo_a), home=home, wsl=False, env=env)
             self.assertEqual({c["session_id"] for c in cands_locked}, {"cid-other-root"})
 
@@ -3358,7 +3358,7 @@ class DesktopGuiContextV093Tests(unittest.TestCase):
 
     def test_r2_agy_title_no_transcript_multiroots_db_failclosed_legacy_wsl_uri_and_git_env(self) -> None:
         """R2 polish regressions: AGY full-row veto/multi-root set/DB fail-closed, legacy wsl%2B URI, and git env isolation."""
-        from agent_voice_input.workspace_ctx import (
+        from agent_voice_input.workspace_agy import (
             _AGY_REMOTE_URI_SENTINEL,
             _decode_agy_uri_or_path,
             _query_agy_ide_db_title_rows,
@@ -3490,7 +3490,7 @@ class DesktopGuiContextV093Tests(unittest.TestCase):
             # Lock timeout on second root DB -> fail closed
             db2_path.unlink()
             _write_db(db2_path, [])
-            orig_open_agy = __import__("agent_voice_input.workspace_ctx", fromlist=["_open_agy_ide_db_ro"])._open_agy_ide_db_ro
+            orig_open_agy = __import__("agent_voice_input.workspace_agy", fromlist=["_open_agy_ide_db_ro"])._open_agy_ide_db_ro
 
             class _LockedAgyConn:
                 def execute(self, *_a: object, **_kw: object):
@@ -3500,7 +3500,7 @@ class DesktopGuiContextV093Tests(unittest.TestCase):
                     pass
 
             with mock.patch(
-                "agent_voice_input.workspace_ctx._open_agy_ide_db_ro",
+                "agent_voice_input.workspace_agy._open_agy_ide_db_ro",
                 side_effect=lambda r, *, wsl: _LockedAgyConn() if r.name == "antigravity-ide" else orig_open_agy(r, wsl=wsl),
             ):
                 self.assertIsNone(resolve_antigravity_ide_session_by_title("New Session Same Repo OK", home=home, wsl=False, env=env_local))
@@ -4267,7 +4267,7 @@ class TestClaudeDesktopContextBinding(unittest.TestCase):
                     raise PermissionError("EACCES on sibling candidate")
                 return orig_lstat(p, *a, **kw)  # type: ignore[arg-type]
 
-            with mock.patch("agent_voice_input.workspace_ctx.os.lstat", side_effect=_perm_err_lstat):
+            with mock.patch("agent_voice_input.workspace_claude.os.lstat", side_effect=_perm_err_lstat):
                 # Title fallback MUST fail closed when a sibling candidate's lstat raises PermissionError
                 self.assertIsNone(
                     resolve_claude_desktop_session_by_title(
@@ -4290,7 +4290,7 @@ class TestClaudeDesktopContextBinding(unittest.TestCase):
                     raise FileNotFoundError("vanished mid-scan")
                 return orig_lstat(p, *a, **kw)  # type: ignore[arg-type]
 
-            with mock.patch("agent_voice_input.workspace_ctx.os.lstat", side_effect=_enoent_lstat):
+            with mock.patch("agent_voice_input.workspace_claude.os.lstat", side_effect=_enoent_lstat):
                 m_enoent_ok = resolve_claude_desktop_session_by_title(
                     "Official Pipeline Refactor Updated - Claude Code", home=home, wsl=False, env=env
                 )
@@ -4304,7 +4304,7 @@ class TestClaudeDesktopContextBinding(unittest.TestCase):
                     raise PermissionError("EACCES on Claude-3p org dir")
                 return orig_scandir(p)  # type: ignore[arg-type]
 
-            with mock.patch("agent_voice_input.workspace_ctx.os.scandir", side_effect=_perm_err_scandir):
+            with mock.patch("agent_voice_input.workspace_claude.os.scandir", side_effect=_perm_err_scandir):
                 self.assertIsNone(
                     resolve_claude_desktop_session_by_title(
                         "Official Pipeline Refactor Updated - Claude Code", home=home, wsl=False, env=env
@@ -4365,7 +4365,7 @@ class TestClaudeDesktopContextBinding(unittest.TestCase):
             )
 
             # R3 #3a: 1 MiB oversized single line MUST stop at 512 KiB + 1 without draining the whole line
-            from agent_voice_input.workspace_ctx import _validate_claude_desktop_jsonl
+            from agent_voice_input.workspace_claude import _validate_claude_desktop_jsonl
 
             sid_giant = "66665555-5555-4555-8555-555555555555"
             giant_tp = tmp / "giant_single_line.jsonl"

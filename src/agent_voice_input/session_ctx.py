@@ -147,13 +147,11 @@ from .remote_ssh import (
     parse_window_host_tag,
     strip_host_tags_from_title,
 )
+from .workspace_agy import discover_antigravity_ide_prior_sessions
 from .workspace_ctx import (
     BUILTIN_AGENT_HOTWORDS,
     REPO_FILES_CACHE_TTL_SEC,
     SessionMatch,
-    _AGY_BRAIN_EVIDENCE_CACHE,
-    _AGY_BRAIN_EVIDENCE_LOCK,
-    _AgyIdeEvidence,
     _dedupe_hotwords_ci,
     _effective_is_wsl,
     _expand_home_prefix,
@@ -162,7 +160,6 @@ from .workspace_ctx import (
     _is_inside_git_worktree,
     _keep_tech_token,
     _resolve_safe_local_dir,
-    discover_antigravity_ide_prior_sessions,
     extract_turn_hotwords,
     get_builtin_agent_hotwords,
     is_wsl_slow_mount_path,
@@ -171,9 +168,6 @@ from .workspace_ctx import (
     read_repo_structure,
     read_workspace_shallow_files,
     read_workspace_skill_names,
-    resolve_antigravity_ide_session,
-    resolve_antigravity_ide_session_by_title,
-    resolve_codex_desktop_session_by_title,
     resolve_ide_workspace_cwd,
 )
 

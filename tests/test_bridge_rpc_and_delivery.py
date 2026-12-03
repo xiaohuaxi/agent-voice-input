@@ -853,7 +853,7 @@ class TestPhase1ColdReviewRegressions(unittest.TestCase):
         import json
         from agent_voice_input import daemon_pipeline as dp_mod
         from agent_voice_input import session_ctx as sctx_mod
-        from agent_voice_input import workspace_ctx as wctx_mod
+        from agent_voice_input import workspace_agy as wagy_mod
         from agent_voice_input.config import RefinerConfig
 
         with tempfile.TemporaryDirectory() as td:
@@ -939,13 +939,13 @@ class TestPhase1ColdReviewRegressions(unittest.TestCase):
 
             with (
                 mock.patch.object(
-                    wctx_mod,
+                    wagy_mod,
                     "_scan_agy_ide_db_for_prior",
                     return_value=([(time.time(), "11111111-1111-1111-1111-111111111111", tp)], set(), True),
                 ),
-                mock.patch.object(wctx_mod, "_clean_jsonl_file", side_effect=_spy_clean),
+                mock.patch.object(wagy_mod, "_clean_jsonl_file", side_effect=_spy_clean),
             ):
-                cands = wctx_mod.discover_antigravity_ide_prior_sessions(
+                cands = wagy_mod.discover_antigravity_ide_prior_sessions(
                     str(repo),
                     home=home,
                     wsl=False,
