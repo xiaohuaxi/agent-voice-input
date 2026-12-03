@@ -3227,9 +3227,16 @@ class DaemonStateMachineAndSocketTests(unittest.TestCase):
             # 2. WSL2 WASAPI E_NOTFOUND (0x80070490) fails fast with NoMicrophoneError without dead pulse fallback
             wplat = WslPlatform(Config(), env={})
             wplat._use_winmm = True
-            wplat._shim_rpc = lambda req, timeout_sec=4.0, **_kw: {"ok": False, "rec_error": "wasapi_endpoint_hr_0x80070490"}  # type: ignore[method-assign]
+            wsl_rpc_calls: list[dict[str, object]] = []
+            wplat._ensure_shim = lambda *, ignore_cooldown=False: True  # type: ignore[method-assign]
+            wplat._shim_rpc = lambda req, timeout_sec=4.0, **_kw: (wsl_rpc_calls.append(req) or {"ok": False, "rec_error": "wasapi_endpoint_hr_0x80070490"})  # type: ignore[method-assign]
+            wplat._ff_rec = FfmpegWavRecorder(
+                cmd_factory=lambda _f, _s: (_ for _ in ()).throw(AssertionError("must not fall back to host PulseAudio"))
+            )
             with self.assertRaises(NoMicrophoneError):
                 wplat.start_recording(rt)
+            self.assertEqual(len(wsl_rpc_calls), 1)
+            self.assertEqual(wsl_rpc_calls[0].get("cmd"), "rec_start")
 
             # 3a. Mid-recording disconnect after 0.6s of pure silence (>= min_duration_sec, unvoiced):
             # reports mic_disconnected HUD (2200ms) + single error beep (NOT 'empty' / double beep)!
