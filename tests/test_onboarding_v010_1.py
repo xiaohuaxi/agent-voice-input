@@ -44,16 +44,14 @@ from agent_voice_input.config import (  # noqa: E402
 )
 from agent_voice_input.daemon import VoiceInputDaemon, send_control_command  # noqa: E402
 from agent_voice_input.platform_wsl import list_win_shim_sources, read_win_shim_source  # noqa: E402
-from agent_voice_input.refiner import (  # noqa: E402
-    CODEX_PUBLIC_FALLBACK_MODELS,
-    CodexRefiner,
+from agent_voice_input.config import CODEX_PUBLIC_FALLBACK_MODELS, resolve_codex_default_model  # noqa: E402
+from agent_voice_input.refiner import OpenAICompatibleRefiner, create_refiner  # noqa: E402
+from agent_voice_input.refiner_core import (  # noqa: E402
     NoopRefiner,
-    OpenAICompatibleRefiner,
     _RefinerAttemptError,
     _is_codex_model_unsupported_error,
-    create_refiner,
-    resolve_codex_default_model,
 )
+from agent_voice_input.refiner_responses import CodexRefiner  # noqa: E402
 
 
 def _fake_jwt(exp_offset_sec: int = 7200, account_id: str = "acct-unit-9988") -> str:
@@ -1552,7 +1550,7 @@ class V100ContractAndFirstRunPolishTests(unittest.TestCase):
     def test_wsl_shim_failure_reports_shim_ok_false_and_recovers_when_ready(self) -> None:
         from agent_voice_input.daemon import VoiceInputDaemon
         from agent_voice_input.platform_wsl import WslPlatform
-        from agent_voice_input.refiner import NoopRefiner
+        from agent_voice_input.refiner_core import NoopRefiner
 
         bad_shim_code = (
             "import json, sys\n"
@@ -1640,7 +1638,7 @@ class V100ContractAndFirstRunPolishTests(unittest.TestCase):
         from agent_voice_input.daemon import VoiceInputDaemon
         from agent_voice_input.hud import format_copied_hud_text
         from agent_voice_input.platform_common import ForegroundWindow, PasteOutcome
-        from agent_voice_input.refiner import NoopRefiner
+        from agent_voice_input.refiner_core import NoopRefiner
 
         self.assertEqual(format_copied_hud_text("accessibility_denied", "zh"), "✓ 已复制(需开启辅助功能)")
         self.assertEqual(format_copied_hud_text("accessibility_denied (grant ...)", "en"), "✓ Copied (grant Accessibility)")

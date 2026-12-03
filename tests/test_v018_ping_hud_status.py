@@ -33,7 +33,8 @@ from agent_voice_input.hud import (
     is_toast_hud_state,
 )
 from agent_voice_input.platform_common import ForegroundWindow, PasteOutcome
-from agent_voice_input.refiner import BaseRefiner, RefinerResult, create_refiner
+from agent_voice_input.refiner import create_refiner
+from agent_voice_input.refiner_core import BaseRefiner, RefinerResult
 from agent_voice_input.session_ctx import SessionTracker
 
 
@@ -1053,7 +1054,7 @@ class DoctorLiveInferencePingTests(unittest.TestCase):
             self.assertTrue(rep_j["ping"]["refiner"]["verified_inference"])
 
     def test_codex_subscription_doctor_ping_live_ok_invalid_model_400_sse_error_401_refresh_and_no_infer(self) -> None:
-        from agent_voice_input.refiner import CodexRefiner, _CachedCodexCredentials
+        from agent_voice_input.refiner_responses import CodexRefiner, _CachedCodexCredentials
 
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)

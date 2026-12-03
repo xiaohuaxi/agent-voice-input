@@ -574,7 +574,7 @@ class TestPhase1ColdReviewRegressions(unittest.TestCase):
         from agent_voice_input.llm_common import AsrResult
         from agent_voice_input.daemon import VoiceInputDaemon
         from agent_voice_input.daemon_pipeline import _OriginWindowProbe
-        from agent_voice_input.refiner import NoopRefiner
+        from agent_voice_input.refiner_core import NoopRefiner
 
         class _StaticAsr(BaseAsrProvider):
             provider_name = "stub"
@@ -793,7 +793,7 @@ class TestPhase1ColdReviewRegressions(unittest.TestCase):
         from agent_voice_input.asr_base import BaseAsrProvider
         from agent_voice_input.llm_common import AsrResult
         from agent_voice_input.config import ArchiveConfig
-        from agent_voice_input.refiner import NoopRefiner
+        from agent_voice_input.refiner_core import NoopRefiner
 
         class _StaticAsr(BaseAsrProvider):
             provider_name = "stub"
@@ -1085,7 +1085,7 @@ class TestPhase1ColdReviewRegressions(unittest.TestCase):
         from agent_voice_input.llm_common import AsrResult
         from agent_voice_input.control_ipc import acquire_daemon_lock, release_daemon_lock
         from agent_voice_input.daemon import VoiceInputDaemon
-        from agent_voice_input.refiner import NoopRefiner
+        from agent_voice_input.refiner_core import NoopRefiner
 
         class _StaticAsr(BaseAsrProvider):
             provider_name = "stub"

@@ -53,16 +53,15 @@ from agent_voice_input.linux_hotkeys import (  # noqa: E402
 )
 from agent_voice_input.platform_common import ForegroundWindow, JsonlShimMixin, PasteOutcome  # noqa: E402
 from agent_voice_input.platform_linux import LinuxPlatform  # noqa: E402
-from agent_voice_input.refiner import (  # noqa: E402
+from agent_voice_input.refiner import probe_api_key_refiner_inference  # noqa: E402
+from agent_voice_input.refiner_core import (  # noqa: E402
     BaseRefiner,
-    CodexRefiner,
-    OpenAIResponsesRefiner,
     RefinerResult,
     _RefinerAttemptError,
     _is_codex_model_unsupported_error,
     _is_codex_model_unsupported_text,
-    probe_api_key_refiner_inference,
 )
+from agent_voice_input.refiner_responses import CodexRefiner, OpenAIResponsesRefiner  # noqa: E402
 from agent_voice_input.session_ctx import SessionTracker  # noqa: E402
 
 

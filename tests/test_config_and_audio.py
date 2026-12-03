@@ -2219,7 +2219,7 @@ class AudioProcTests(unittest.TestCase):
             has_codex_local_auth,
             resolve_archive_audio_dir,
         )
-        from agent_voice_input.refiner import CodexRefiner
+        from agent_voice_input.refiner_responses import CodexRefiner
 
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -2636,7 +2636,7 @@ class AudioProcTests(unittest.TestCase):
             _sanitize_diag_record,
             format_live_diagnostics_markdown,
         )
-        from agent_voice_input.refiner import NoopRefiner
+        from agent_voice_input.refiner_core import NoopRefiner
 
         class _RecordingAsr(BaseAsrProvider):
             provider_name = "fake"

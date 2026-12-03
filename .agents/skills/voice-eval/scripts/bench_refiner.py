@@ -47,10 +47,10 @@ from agent_voice_input.hotwords import (  # noqa: E402
     order_stage2_entries,
     resolve_personal_hotwords_path,
 )
-from agent_voice_input.refiner import (  # noqa: E402
+from agent_voice_input.refiner import create_refiner  # noqa: E402
+from agent_voice_input.refiner_core import (  # noqa: E402
     RefinerResult,
     build_refiner_request_blocks,
-    create_refiner,
 )
 from agent_voice_input.session_ctx import (  # noqa: E402
     SessionMatch,

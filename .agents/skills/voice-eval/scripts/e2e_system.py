@@ -40,7 +40,7 @@ if str(_SRC_ROOT) not in sys.path:
     sys.path.insert(0, str(_SRC_ROOT))
 
 from agent_voice_input import __version__  # noqa: E402
-from agent_voice_input import _tmux, platform_macos, platform_wsl, refiner as refiner_mod  # noqa: E402
+from agent_voice_input import _tmux, platform_macos, platform_wsl, refiner_core as refiner_mod  # noqa: E402
 from agent_voice_input._remote_probe import (  # noqa: E402
     _is_agy_subagent,
     _read_claude_root_meta,

@@ -1715,7 +1715,7 @@ class TestPreStopHudBoundariesV0181(unittest.TestCase):
 
     def test_silent_stop_interleaved_with_visible_completion_and_stop_error_hides_hud(self) -> None:
         """P0-1 regression: visible A running -> silent B enters stop -> A finishes -> B stop raises."""
-        from agent_voice_input.refiner import BaseRefiner, RefinerResult
+        from agent_voice_input.refiner_core import BaseRefiner, RefinerResult
 
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
@@ -1851,7 +1851,7 @@ class TestPreStopHudBoundariesV0181(unittest.TestCase):
 
     def test_normal_stop_does_not_miss_background_refining_hud_transition(self) -> None:
         """P1-1 regression: A recognizing -> B enters stop -> A transitions to refining -> B finishes stop."""
-        from agent_voice_input.refiner import BaseRefiner, RefinerResult
+        from agent_voice_input.refiner_core import BaseRefiner, RefinerResult
 
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)

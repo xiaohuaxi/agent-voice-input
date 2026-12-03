@@ -1758,7 +1758,7 @@ class TestLinuxCliSubcommands(unittest.TestCase):
         """[P0-2] Wayland `once --file --dry-run` and `retry --dry-run` MUST NOT scan background sessions."""
         from agent_voice_input.asr_providers import AsrResult
         from agent_voice_input.audio_proc import AudioGateResult
-        from agent_voice_input.refiner import RefinerResult
+        from agent_voice_input.refiner_core import RefinerResult
         from agent_voice_input.session_ctx import SessionTracker
 
         with tempfile.TemporaryDirectory(prefix="avi-p02-") as td:

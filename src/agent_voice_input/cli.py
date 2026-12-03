@@ -2062,12 +2062,12 @@ def _probe_stage_ping(
         _validate_request_url,
         make_urllib_http_transport,
     )
-    from .refiner import (
-        CodexRefiner,
+    from .refiner import probe_api_key_refiner_inference
+    from .refiner_core import (
         _is_forbidden_chatgpt_backend_api_url,
         _sanitize_probe_excerpt,
-        probe_api_key_refiner_inference,
     )
+    from .refiner_responses import CodexRefiner
 
     prov = provider.strip().lower()
     budget = max(0.2, float(timeout_sec))
@@ -2200,7 +2200,7 @@ def _probe_stage_ping(
         finally:
             ref.close()
     if prov == "agy":
-        from .refiner import AgyRefiner
+        from .refiner_agy import AgyRefiner
 
         agy_budget = max(0.05, float(timeout_sec))
         ping_cfg = dataclasses.replace(
@@ -4167,12 +4167,9 @@ def _doctor_check_remote_ssh(st: _DoctorState) -> None:
 
 
 def _doctor_check_refiner(st: _DoctorState) -> None:
-    from .config import find_agy_bin
+    from .config import find_agy_bin, find_codex_bin
     from .llm_common import _missing_key_hint
-    from .refiner import (
-        find_codex_bin,
-        inspect_codex_auth_status,
-    )
+    from .refiner_responses import inspect_codex_auth_status
 
     cfg = st.cfg
     ref_info = st.pipeline["refiner"]

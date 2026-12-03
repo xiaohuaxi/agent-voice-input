@@ -71,7 +71,7 @@ from agent_voice_input.platform_common import (  # noqa: E402
     _reap_shim_proc,
 )
 from agent_voice_input.platform_wsl import WslPlatform  # noqa: E402
-from agent_voice_input.refiner import BaseRefiner, RefinerResult  # noqa: E402
+from agent_voice_input.refiner_core import BaseRefiner, RefinerResult  # noqa: E402
 from agent_voice_input.session_ctx import (  # noqa: E402
     SessionTracker,
     _iter_trusted_registry_records,
@@ -2456,7 +2456,7 @@ class TestBatch1BConcurrencyFixes(unittest.TestCase):
 
     def test_r2_p0_3_agy_worker_readers_close_pipes_after_stop_join_timeout(self) -> None:
         """P0-3: _AgyWorker stdout/stderr readers close streams in finally even if they exit after stop() join timeout."""
-        from agent_voice_input.refiner import _AgyWorker
+        from agent_voice_input.refiner_agy import _AgyWorker
 
         in_r, in_w = os.pipe()
         out_r, out_w = os.pipe()
@@ -2490,7 +2490,7 @@ class TestBatch1BConcurrencyFixes(unittest.TestCase):
         )
         try:
             # Keep out_w/err_w open so reader threads outlive stop()'s join timeout.
-            with mock.patch("agent_voice_input.refiner._agy_stop_process_group", lambda _p, fast=False: None):
+            with mock.patch("agent_voice_input.refiner_agy._agy_stop_process_group", lambda _p, fast=False: None):
                 worker.stop(fast=True)
             self.assertEqual(len(stopped_cb_seen), 1)
             self.assertTrue(stdin_f.closed)

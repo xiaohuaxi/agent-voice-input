@@ -21,7 +21,7 @@ if str(SRC_ROOT) not in sys.path:
 
 from agent_voice_input.asr_providers import AsrResult  # noqa: E402
 from agent_voice_input.audio_proc import pack_pcm16_mono_wav  # noqa: E402
-from agent_voice_input.refiner import RefinerResult, build_refiner_request_blocks  # noqa: E402
+from agent_voice_input.refiner_core import RefinerResult, build_refiner_request_blocks  # noqa: E402
 from agent_voice_input.session_ctx import SessionMatch, SessionTracker  # noqa: E402
 
 

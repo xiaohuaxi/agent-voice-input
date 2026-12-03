@@ -55,7 +55,8 @@ from agent_voice_input.config import (  # noqa: E402
     RefinerConfig,
     resolve_credentials,
 )
-from agent_voice_input.refiner import BaseRefiner, NoopRefiner, create_refiner  # noqa: E402
+from agent_voice_input.refiner import create_refiner  # noqa: E402
+from agent_voice_input.refiner_core import BaseRefiner, NoopRefiner  # noqa: E402
 
 # Python 3.10 does not list Python 3.11+ ``tomllib`` in ``sys.stdlib_module_names``.
 _ALLOWED_STDLIB_MODULES: frozenset[str] = frozenset(
@@ -304,6 +305,9 @@ class TestModuleImportDagAndProbeIsolation(unittest.TestCase):
             "linux_env.py must have zero intra-package dependencies",
         )
         for mod_name in (
+            "refiner_core",
+            "refiner_agy",
+            "refiner_responses",
             "refiner",
             "platform_common",
             "platform_wsl",
@@ -335,7 +339,34 @@ class TestModuleImportDagAndProbeIsolation(unittest.TestCase):
             edges["asr_doubao"],
             "asr_doubao.py must not import asr_providers",
         )
-        for mod_name in ("platform_macos", "platform_linux", "linux_hotkeys", "refiner", "platform_common"):
+        for forbidden_ref_mod in ("refiner_agy", "refiner_responses", "refiner"):
+            self.assertNotIn(
+                forbidden_ref_mod,
+                edges["refiner_core"],
+                f"refiner_core.py must not import {forbidden_ref_mod}",
+            )
+        for forbidden_ref_mod in ("refiner_responses", "refiner"):
+            self.assertNotIn(
+                forbidden_ref_mod,
+                edges["refiner_agy"],
+                f"refiner_agy.py must not import {forbidden_ref_mod}",
+            )
+        for forbidden_ref_mod in ("refiner_agy", "refiner"):
+            self.assertNotIn(
+                forbidden_ref_mod,
+                edges["refiner_responses"],
+                f"refiner_responses.py must not import {forbidden_ref_mod}",
+            )
+        for mod_name in (
+            "platform_macos",
+            "platform_linux",
+            "linux_hotkeys",
+            "refiner_core",
+            "refiner_agy",
+            "refiner_responses",
+            "refiner",
+            "platform_common",
+        ):
             self.assertNotIn(
                 "platform_wsl",
                 edges[mod_name],
@@ -466,7 +497,7 @@ class TestModuleImportDagAndProbeIsolation(unittest.TestCase):
             "sys.stdin = __import__('io').StringIO('{}'); "
             "rc = main(['session-hook', '--cli', 'claude', '--quiet']); "
             "assert rc == 0; "
-            "heavy = [m for m in ('asr_base', 'asr_doubao', 'asr_providers', 'refiner', 'daemon', 'control_ipc', 'daemon_pipeline', 'http_transport', "
+            "heavy = [m for m in ('asr_base', 'asr_doubao', 'asr_providers', 'refiner_core', 'refiner_agy', 'refiner_responses', 'refiner', 'daemon', 'control_ipc', 'daemon_pipeline', 'http_transport', "
             "'platform_common', 'platform_wsl', 'platform_macos', 'platform_linux', 'linux_hotkeys', 'audio_proc', 'hud', 'prompts') "
             "if f'agent_voice_input.{m}' in sys.modules]; "
             "assert not heavy, f'session-hook loaded heavy modules: {heavy}'"
@@ -594,7 +625,8 @@ class TestModuleImportDagAndProbeIsolation(unittest.TestCase):
                 "'agent_voice_input.control_ipc', 'agent_voice_input.platform_linux', "
                 "'agent_voice_input.linux_hotkeys', 'agent_voice_input.asr_base', "
                 "'agent_voice_input.asr_doubao', 'agent_voice_input.asr_providers', "
-                "'agent_voice_input.refiner'"
+                "'agent_voice_input.refiner_core', 'agent_voice_input.refiner_agy', "
+                "'agent_voice_input.refiner_responses', 'agent_voice_input.refiner'"
                 ") if m in sys.modules]; "
                 "assert not heavy, f'fast path loaded heavy modules: {heavy}'"
             )
@@ -1340,6 +1372,8 @@ class TestNestedTimeoutBudgetInvariants(unittest.TestCase):
         from agent_voice_input import platform_macos as mac_mod
         from agent_voice_input import platform_wsl as wsl_mod
         from agent_voice_input import refiner as ref_mod
+        from agent_voice_input import refiner_agy as ref_agy_mod
+        from agent_voice_input import refiner_responses as ref_resp_mod
 
         # Startup preflight outer (8.0s) > inner subprocess soft deadline (6.5s)
         preflight = cli_mod.STARTUP_PREFLIGHT_TIMEOUT_SEC
@@ -1356,7 +1390,7 @@ class TestNestedTimeoutBudgetInvariants(unittest.TestCase):
         self.assertEqual(doc_ping, 30.0)
         self.assertLess(preflight, doc_ping)
         self.assertGreaterEqual(doc_ping, http_mod.DEFAULT_CONNECT_TIMEOUT_SEC)
-        self.assertGreaterEqual(doc_ping, ref_mod.CODEX_AUTH_RPC_TIMEOUT_SEC)
+        self.assertGreaterEqual(doc_ping, ref_resp_mod.CODEX_AUTH_RPC_TIMEOUT_SEC)
         probe_sig = inspect.signature(cli_mod._probe_stage_ping)
         self.assertEqual(float(probe_sig.parameters["timeout_sec"].default), doc_ping)
         self.assertIs(probe_sig.parameters["allow_inference"].default, False)
@@ -1364,11 +1398,11 @@ class TestNestedTimeoutBudgetInvariants(unittest.TestCase):
             float(inspect.signature(asr_doubao_mod.DoubaoAsrProvider.probe_ping).parameters["timeout_sec"].default),
             doc_ping,
         )
-        agy_ping_sig = inspect.signature(ref_mod.AgyRefiner.probe_ping)
+        agy_ping_sig = inspect.signature(ref_agy_mod.AgyRefiner.probe_ping)
         self.assertEqual(float(agy_ping_sig.parameters["timeout_sec"].default), doc_ping)
         self.assertIs(agy_ping_sig.parameters["allow_inference"].default, False)
         self.assertEqual(
-            float(inspect.signature(ref_mod.CodexRefiner.probe_live_inference).parameters["timeout_sec"].default),
+            float(inspect.signature(ref_resp_mod.CodexRefiner.probe_live_inference).parameters["timeout_sec"].default),
             doc_ping,
         )
         self.assertEqual(
@@ -2161,7 +2195,7 @@ class TestPhase1BRealBoundaryGuards(unittest.TestCase):
         from agent_voice_input.config import Config
         from agent_voice_input.daemon import VoiceInputDaemon
         from agent_voice_input.platform_common import ForegroundWindow, PasteOutcome
-        from agent_voice_input.refiner import NoopRefiner
+        from agent_voice_input.refiner_core import NoopRefiner
 
         class _DummyAsr(BaseAsrProvider):
             def __init__(self) -> None:

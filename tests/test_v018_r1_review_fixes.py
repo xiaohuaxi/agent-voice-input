@@ -30,7 +30,7 @@ from agent_voice_input import cli as cli_mod
 from agent_voice_input import config as cfg_mod
 from agent_voice_input import integrate as integrate_mod
 from agent_voice_input import llm_common as llm_mod
-from agent_voice_input import refiner as refiner_mod
+from agent_voice_input import refiner_responses as refiner_responses_mod
 from agent_voice_input.asr_base import BaseAsrProvider
 from agent_voice_input.llm_common import AsrResult
 from agent_voice_input.audio_proc import (
@@ -64,11 +64,14 @@ from agent_voice_input.daemon import VoiceInputDaemon
 from agent_voice_input.daemon_pipeline import build_pipeline_summary, run_pipeline_once
 from agent_voice_input.http_transport import HttpRequest, HttpResponse
 from agent_voice_input.platform_common import ForegroundWindow, PasteOutcome
-from agent_voice_input.refiner import (
+from agent_voice_input.refiner_core import (
     BaseRefiner,
     NoopRefiner,
-    OpenAIResponsesRefiner,
     RefinerResult,
+    _RefinerAttemptError,
+)
+from agent_voice_input.refiner_responses import (
+    OpenAIResponsesRefiner,
     _classify_stream_error_event,
     _parse_responses_sse_lines,
 )
@@ -732,7 +735,7 @@ class TestV018R1ReviewFixes(unittest.TestCase):
     def test_p1_3_responses_sse_stream_enforces_total_and_line_byte_limits_and_closes_conn(self) -> None:
         # 1. Direct unit tests on _parse_responses_sse_lines (single long line & total bytes)
         long_line = b"data: " + (b"x" * 2048) + b"\n\n"
-        with self.assertRaises(refiner_mod._RefinerAttemptError) as ctx_line:
+        with self.assertRaises(_RefinerAttemptError) as ctx_line:
             _parse_responses_sse_lines(
                 io.BytesIO(long_line).readline,
                 provider_name="openai",
@@ -747,7 +750,7 @@ class TestV018R1ReviewFixes(unittest.TestCase):
             f'data: {{"type":"response.output_text.delta","delta":"{"a"*100}"}}\n\n'.encode("utf-8")
             for _ in range(20)
         )
-        with self.assertRaises(refiner_mod._RefinerAttemptError) as ctx_tot:
+        with self.assertRaises(_RefinerAttemptError) as ctx_tot:
             _parse_responses_sse_lines(
                 io.BytesIO(many_events).readline,
                 provider_name="openai",
@@ -812,8 +815,8 @@ class TestV018R1ReviewFixes(unittest.TestCase):
             ref = OpenAIResponsesRefiner(cfg, resolve_credentials(cfg, env), env=env)
             try:
                 with (
-                    mock.patch.object(refiner_mod, "DEFAULT_MAX_RESPONSE_BYTES", 2048),
-                    mock.patch.object(refiner_mod, "DEFAULT_MAX_SSE_LINE_BYTES", 512),
+                    mock.patch.object(refiner_responses_mod, "DEFAULT_MAX_RESPONSE_BYTES", 2048),
+                    mock.patch.object(refiner_responses_mod, "DEFAULT_MAX_SSE_LINE_BYTES", 512),
                 ):
                     mode_box[0] = "over_line"
                     r1 = ref.refine("草稿1")

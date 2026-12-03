@@ -1050,7 +1050,7 @@ class TestColdReviewFixes(unittest.TestCase):
             }
             tracker = SessionTracker(home_dir=Path(td) / "empty", runtime_dir=rt, env=env)
 
-            from agent_voice_input.refiner import BaseRefiner
+            from agent_voice_input.refiner_core import BaseRefiner
 
             class _Crashing401Refiner(BaseRefiner):
                 provider_name = "deepseek"

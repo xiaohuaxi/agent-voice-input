@@ -55,7 +55,8 @@ from agent_voice_input.platform_wsl import (  # noqa: E402
     WslPlatform,
     is_windows_terminal_process,
 )
-from agent_voice_input.refiner import BaseRefiner, RefinerResult, create_refiner  # noqa: E402
+from agent_voice_input.refiner import create_refiner  # noqa: E402
+from agent_voice_input.refiner_core import BaseRefiner, RefinerResult  # noqa: E402
 from agent_voice_input.session_ctx import SessionTracker, write_session_registry_entry  # noqa: E402
 
 

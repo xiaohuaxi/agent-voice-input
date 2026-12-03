@@ -61,7 +61,7 @@ from agent_voice_input.diagnose import (  # noqa: E402
     read_redacted_log_tail,
     summarize_diag_records,
 )
-from agent_voice_input.refiner import NoopRefiner  # noqa: E402
+from agent_voice_input.refiner_core import NoopRefiner  # noqa: E402
 
 
 def _fake_jwt(exp_offset_sec: int = 7200) -> str:

@@ -57,7 +57,7 @@ from agent_voice_input.diagnose import _DIAG_BOOL_FIELDS, _sanitize_diag_record 
 from agent_voice_input.http_transport import CancelToken  # noqa: E402
 from agent_voice_input.llm_common import _GEMINI_BLOCKED_FINISH_REASONS  # noqa: E402
 from agent_voice_input.platform_common import ForegroundWindow  # noqa: E402
-from agent_voice_input.refiner import NoopRefiner  # noqa: E402
+from agent_voice_input.refiner_core import NoopRefiner  # noqa: E402
 from agent_voice_input.session_ctx import SessionTracker  # noqa: E402
 
 

@@ -85,7 +85,7 @@ from agent_voice_input.http_transport import (  # noqa: E402
     HttpTransportError,
     _SameOriginSafeRedirectHandler,
 )
-from agent_voice_input.refiner import (  # noqa: E402
+from agent_voice_input.refiner_responses import (  # noqa: E402
     OpenAIResponsesRefiner,
     _InstanceKeepAlivePool,
     _ResponsesAuthTarget,

@@ -4327,7 +4327,7 @@ class SessionCtxTests(unittest.TestCase):
             DeepSeekAsrProvider,
         )
         from agent_voice_input.daemon import build_pipeline_summary, run_pipeline_once
-        from agent_voice_input.refiner import NoopRefiner
+        from agent_voice_input.refiner_core import NoopRefiner
 
         secret = "ds_test_aaaa1111"
         captured: list[HttpRequest] = []
@@ -4652,12 +4652,8 @@ class SessionCtxTests(unittest.TestCase):
     def test_deepseek_request_id_whitelist_streaming_wav_ipv6_url_and_refiner_urls(self) -> None:
         import struct
         from agent_voice_input.asr_providers import _try_read_wav_duration_sec
-        from agent_voice_input.refiner import (
-            OpenAICompatibleRefiner,
-            OpenAIResponsesRefiner,
-            _build_responses_url,
-            create_refiner,
-        )
+        from agent_voice_input.refiner import OpenAICompatibleRefiner, create_refiner
+        from agent_voice_input.refiner_responses import OpenAIResponsesRefiner, _build_responses_url
 
         secret = "ds_test_aaaa1111"
         env = {"DEEPSEEK_API_KEY": secret}
@@ -5005,7 +5001,7 @@ class SessionCtxTests(unittest.TestCase):
             load_hotwords_table,
             order_stage2_entries,
         )
-        from agent_voice_input.refiner import attach_single_hop_context
+        from agent_voice_input.refiner_core import attach_single_hop_context
 
         with tempfile.TemporaryDirectory() as td:
             clear_hotwords_cache()

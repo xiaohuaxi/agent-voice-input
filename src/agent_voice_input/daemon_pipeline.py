@@ -82,12 +82,12 @@ from .platform_common import (
     NoMicrophoneError,
     PasteOutcome,
 )
-from .refiner import (
+from .refiner import create_refiner
+from .refiner_core import (
     BaseRefiner,
     RefinerResult,
     attach_single_hop_context,
     build_refiner_context_chunks,
-    create_refiner,
 )
 from .remote_ssh import RemoteSshManager
 from .session_ctx import SessionSnapshot, SessionTracker, parse_window_title_hint

@@ -51,7 +51,7 @@ from agent_voice_input.daemon import (  # noqa: E402
 from agent_voice_input.http_transport import CancelToken, HttpTransportError  # noqa: E402
 from agent_voice_input.llm_common import AsrContext, AsrResult  # noqa: E402
 from agent_voice_input.platform_common import ForegroundWindow, PasteOutcome  # noqa: E402
-from agent_voice_input.refiner import BaseRefiner, RefinerResult  # noqa: E402
+from agent_voice_input.refiner_core import BaseRefiner, RefinerResult  # noqa: E402
 from agent_voice_input.session_ctx import SessionTracker  # noqa: E402
 
 

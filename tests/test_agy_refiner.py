@@ -42,7 +42,8 @@ from agent_voice_input.diagnose import (  # noqa: E402
 )
 from agent_voice_input.http_transport import CancelToken  # noqa: E402
 from agent_voice_input.llm_common import AsrResult  # noqa: E402
-from agent_voice_input.refiner import (  # noqa: E402
+from agent_voice_input.refiner import create_refiner  # noqa: E402
+from agent_voice_input.refiner_agy import (  # noqa: E402
     _AGY_HEAD_CUT_OMITTED_MARKER,
     _AGY_IDLE_TTL_SEC,
     _AGY_MAX_PROMPT_BYTES,
@@ -50,19 +51,20 @@ from agent_voice_input.refiner import (  # noqa: E402
     _AGY_PROMPT_PREFIX,
     _AGY_SESSION_REF_PREFIX,
     AgyRefiner,
-    NoopRefiner,
     _AgyRpcError,
     _agy_child_env,
     _agy_convert_usage,
     _agy_fit_full_prompt,
-    _agy_group_alive,
     _agy_head_cut_reference_block,
     _agy_match_effort,
     _agy_match_model,
     _agy_select_reject_option_id,
     _compute_agy_context_delta,
+)
+from agent_voice_input.refiner_core import (  # noqa: E402
+    NoopRefiner,
+    _agy_group_alive,
     build_final_refiner_block,
-    create_refiner,
     format_prior_session_reference_chunk,
     format_session_reference_chunk,
 )
@@ -2532,7 +2534,7 @@ class TestAgyRefinerProtocolAndSafety(unittest.TestCase):
                     f"{_AGY_PROMPT_PREFIX}{sys_full}\n\n{build_final_refiner_block('极长草稿测试')}".encode("utf-8")
                 )
                 tight_limit = base_small + 600  # enough for CODEX_NO_TOOLS_NOTE (~150B), smaller than big_vocab
-                with patch("agent_voice_input.refiner._AGY_MAX_PROMPT_BYTES", tight_limit):
+                with patch("agent_voice_input.refiner_agy._AGY_MAX_PROMPT_BYTES", tight_limit):
                     r_omit = ref.refine(
                         "极长草稿测试",
                         session_key="sess-omit-vocab",
@@ -2805,7 +2807,7 @@ class TestAgyRefinerProtocolAndSafety(unittest.TestCase):
                 medium_draft = "d" * 2000
                 hot_min_len = len(f"{_AGY_PROMPT_PREFIX}{build_final_refiner_block(medium_draft)}".encode("utf-8"))
                 tight_hot_only_limit = hot_min_len + 100  # much smaller than sys_prompt (~4KB+) + final
-                with patch("agent_voice_input.refiner._AGY_MAX_PROMPT_BYTES", tight_hot_only_limit):
+                with patch("agent_voice_input.refiner_agy._AGY_MAX_PROMPT_BYTES", tight_hot_only_limit):
                     # Live worker already holds cid -> hot turn succeeds without building cold prompt!
                     r2 = ref.refine(medium_draft, session_key="sess-hot-vs-cold", fallback_context="seed")
                     self.assertEqual(r2.used_fallback, "")
@@ -3030,7 +3032,7 @@ class TestAgyRefinerProtocolAndSafety(unittest.TestCase):
                     return orig_write(fd, buf)
 
                 draft_173k = "a" * 173_000
-                with patch("agent_voice_input.refiner.os.write", side_effect=_fail_first_write_zero_bytes):
+                with patch("agent_voice_input.refiner_agy.os.write", side_effect=_fail_first_write_zero_bytes):
                     r2 = ref.refine(draft_173k, session_key="sess-p1-write0", fallback_context="seed ctx")
                 self.assertTrue(injected[0])
                 self.assertEqual(r2.used_fallback, "")
@@ -3074,7 +3076,7 @@ class TestAgyRefinerProtocolAndSafety(unittest.TestCase):
                         raise BrokenPipeError("broken pipe after partial prompt write")
                     return orig_write(fd, buf)
 
-                with patch("agent_voice_input.refiner.os.write", side_effect=_partial_write_then_pipe_err):
+                with patch("agent_voice_input.refiner_agy.os.write", side_effect=_partial_write_then_pipe_err):
                     r2 = ref.refine("部分写出后断管", session_key="sess-p1-partial", fallback_context="seed ctx")
                 self.assertGreaterEqual(writes_seen[0], 2)
                 self.assertEqual(r2.used_fallback, "asr_draft")

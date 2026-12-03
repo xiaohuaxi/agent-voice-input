@@ -52,15 +52,9 @@ from agent_voice_input.platform_wsl import (  # noqa: E402
     list_win_shim_sources,
     read_win_shim_source,
 )
-from agent_voice_input.refiner import (  # noqa: E402
-    CodexRefiner,
-    GeminiRefiner,
-    OpenAICompatibleRefiner,
-    OpenAIResponsesRefiner,
-    RefinerResult,
-    create_refiner,
-    effective_refiner_timeout_sec,
-)
+from agent_voice_input.refiner import GeminiRefiner, OpenAICompatibleRefiner, create_refiner  # noqa: E402
+from agent_voice_input.refiner_core import RefinerResult, effective_refiner_timeout_sec  # noqa: E402
+from agent_voice_input.refiner_responses import CodexRefiner, OpenAIResponsesRefiner  # noqa: E402
 from agent_voice_input.session_ctx import SessionTracker, write_session_registry_entry  # noqa: E402
 
 import base64
@@ -178,7 +172,7 @@ class _LocalResponsesServer:
     @classmethod
     def _register_loopback_port(cls, port: int) -> None:
         import urllib.parse
-        import agent_voice_input.refiner as refiner_mod
+        import agent_voice_input.refiner_responses as refiner_mod
 
         with cls._SUB_GUARD_LOCK:
             if not cls._ACTIVE_LOOPBACK_PORTS:
@@ -200,7 +194,7 @@ class _LocalResponsesServer:
 
     @classmethod
     def _unregister_loopback_port(cls, port: int) -> None:
-        import agent_voice_input.refiner as refiner_mod
+        import agent_voice_input.refiner_responses as refiner_mod
 
         with cls._SUB_GUARD_LOCK:
             cls._ACTIVE_LOOPBACK_PORTS.discard(port)
@@ -2010,7 +2004,8 @@ class DaemonStateMachineAndSocketTests(unittest.TestCase):
     def test_lenticular_artifact_cleanup_and_refiner_anti_truncation_guards(self) -> None:
         from agent_voice_input.asr_providers import transcribe
         from agent_voice_input.llm_common import strip_lenticular_artifacts
-        from agent_voice_input.refiner import REFINER_SYSTEM_PROMPT, build_refiner_request_blocks
+        from agent_voice_input.prompts import REFINER_SYSTEM_PROMPT
+        from agent_voice_input.refiner_core import build_refiner_request_blocks
 
         # Unmatched inverted '】【' artifacts are stripped without harming legitimate paired brackets
         self.assertEqual(
@@ -4160,7 +4155,7 @@ class DaemonStateMachineAndSocketTests(unittest.TestCase):
 
 class SerialPipelineAndPasteBoundaryTests(unittest.TestCase):
     def test_serial_multi_utterance_fifo_no_separator_and_ptt_cancel_resumes_bg_stage(self) -> None:
-        from agent_voice_input.refiner import BaseRefiner
+        from agent_voice_input.refiner_core import BaseRefiner
 
         order_lock = threading.Lock()
         events: list[str] = []
@@ -4374,7 +4369,7 @@ class SerialPipelineAndPasteBoundaryTests(unittest.TestCase):
                 daemon.close()
 
     def test_clipboard_settle_pacing_sleeps_only_before_clipboard_write(self) -> None:
-        from agent_voice_input.refiner import BaseRefiner
+        from agent_voice_input.refiner_core import BaseRefiner
 
         now = [100.0]
         timeline: list[tuple[str, float]] = []
@@ -5459,11 +5454,8 @@ class SerialPipelineAndPasteBoundaryTests(unittest.TestCase):
                 daemon.close()
 
     def test_custom_multiline_refiner_prompt_across_codex_gemini_and_openai_compat(self) -> None:
-        from agent_voice_input.refiner import (
-            REFINER_SYSTEM_PROMPT,
-            REFINER_TASK_REMINDER,
-            resolve_refiner_prompt,
-        )
+        from agent_voice_input.prompts import REFINER_SYSTEM_PROMPT, REFINER_TASK_REMINDER
+        from agent_voice_input.refiner_core import resolve_refiner_prompt
 
         from agent_voice_input.prompts import CODEX_NO_TOOLS_NOTE, EXTRA_INSTRUCTIONS_HEADER
         with tempfile.TemporaryDirectory() as td:
@@ -6202,11 +6194,8 @@ class SerialPipelineAndPasteBoundaryTests(unittest.TestCase):
     def test_refiner_general_mode_strips_code_context_and_switches_prompt(self) -> None:
         import subprocess
         from agent_voice_input.prompts import CODEX_NO_TOOLS_NOTE
-        from agent_voice_input.refiner import (
-            REFINER_GENERAL_SYSTEM_PROMPT,
-            REFINER_SYSTEM_PROMPT,
-            resolve_refiner_prompt,
-        )
+        from agent_voice_input.prompts import REFINER_GENERAL_SYSTEM_PROMPT, REFINER_SYSTEM_PROMPT
+        from agent_voice_input.refiner_core import resolve_refiner_prompt
         from agent_voice_input.session_ctx import SessionMatch
 
         expected_agent = f"{REFINER_SYSTEM_PROMPT}{CODEX_NO_TOOLS_NOTE}"
@@ -6354,7 +6343,8 @@ class SerialPipelineAndPasteBoundaryTests(unittest.TestCase):
                 srv_gen.close()
 
     def test_codex_parallel_asr_socket_prewarm_and_hermetic_find_codex_bin(self) -> None:
-        from agent_voice_input.refiner import _DISABLE, find_codex_bin
+        from agent_voice_input.config import find_codex_bin
+        from agent_voice_input.refiner_responses import _DISABLE
         import fcntl
 
         self.assertIn("shell_snapshot", _DISABLE)
@@ -6627,7 +6617,7 @@ class ObservabilityAndDiagLogTests(unittest.TestCase):
     def test_daemon_telemetry_jsonl_permissions_256kb_atomic_trim_and_zero_plaintext(self) -> None:
         import stat
         from agent_voice_input.daemon import DIAG_MAX_BYTES, append_diag_record, read_diag_history
-        from agent_voice_input.refiner import BaseRefiner
+        from agent_voice_input.refiner_core import BaseRefiner
 
         secret_speech = "PRIVATE_USER_SPEECH_UTTERANCE_8821"
         secret_refined = "PRIVATE_REFINED_RESULT_TEXT_7732"
@@ -7190,7 +7180,7 @@ class Step3ReviewFixesAndRecordingArchiveTests(unittest.TestCase):
                     ref_t.close()
 
                 # Also verify compatible gateway `data: [DONE]` marker works cleanly
-                from agent_voice_input.refiner import _parse_responses_sse_lines
+                from agent_voice_input.refiner_responses import _parse_responses_sse_lines
 
                 done_lines = iter(
                     [
@@ -7230,7 +7220,7 @@ class Step3ReviewFixesAndRecordingArchiveTests(unittest.TestCase):
                     th.start()
                     self.assertTrue(in_flight_evt.wait(timeout=2.0))
                     # Simulate concurrent account identity switch while connection is active
-                    from agent_voice_input.refiner import _ResponsesAuthTarget
+                    from agent_voice_input.refiner_responses import _ResponsesAuthTarget
 
                     ref_race._sync_auth_identity(
                         _ResponsesAuthTarget(
@@ -7253,7 +7243,7 @@ class Step3ReviewFixesAndRecordingArchiveTests(unittest.TestCase):
 
     def test_p3_redact_secrets_oauth_jwt_and_find_codex_bin_dict_env(self) -> None:
         from agent_voice_input.config import redact_secrets
-        from agent_voice_input.refiner import find_codex_bin
+        from agent_voice_input.config import find_codex_bin
 
         fake_jwt = _make_fake_jwt(exp=4102444800, account_id="acct-secret-9988")
         rt_val = "rt_" + ("1" * 12)
@@ -7806,7 +7796,8 @@ class Step3ReviewFixesAndRecordingArchiveTests(unittest.TestCase):
         from unittest import mock
         from agent_voice_input import prompts
         from agent_voice_input.daemon import build_pipeline_summary, run_pipeline_once
-        from agent_voice_input.refiner import NoopRefiner, REFINER_SYSTEM_PROMPT, attach_single_hop_context
+        from agent_voice_input.prompts import REFINER_SYSTEM_PROMPT
+        from agent_voice_input.refiner_core import NoopRefiner, attach_single_hop_context
         from agent_voice_input.session_ctx import SessionMatch
 
         # 1. prompts.py shared constants match refiner exports and enforce backtick/silence rules on single-hop
@@ -7990,7 +7981,7 @@ class Step3ReviewFixesAndRecordingArchiveTests(unittest.TestCase):
                 create_refiner(Config(refiner=RefinerConfig(provider="openai-compatible", base_url="https://api.deepseek.com/v1")), env=env)
 
             # _clean_out strips echoed <asr_draft_to_clean> wrapper unless literal tag existed in input draft
-            from agent_voice_input.refiner import _clean_out
+            from agent_voice_input.refiner_core import _clean_out
 
             self.assertEqual(_clean_out("<asr_draft_to_clean>\n精修正文", "原始初稿"), "精修正文")
             self.assertEqual(_clean_out("<asr_draft_to_clean>\n精修正文\n</asr_draft_to_clean>", "原始初稿"), "精修正文")
@@ -8389,7 +8380,7 @@ class V092aInflightCancelAndConcurrentStage2Tests(unittest.TestCase):
 
     def test_out_of_order_stage2_strict_seq_delivery_per_utterance_origin_window_and_queue_wait_ms(self) -> None:
         from agent_voice_input.daemon import read_diag_history
-        from agent_voice_input.refiner import BaseRefiner
+        from agent_voice_input.refiner_core import BaseRefiner
 
         win_a = ForegroundWindow(hwnd=101, process="WindowsTerminal", title="claude · proj-a [#1111aaaa]")
         win_b = ForegroundWindow(hwnd=202, process="WindowsTerminal", title="codex · proj-b [#2222bbbb]")
@@ -8513,7 +8504,7 @@ class V092aInflightCancelAndConcurrentStage2Tests(unittest.TestCase):
         import io
         from agent_voice_input import cli as cli_mod
         from agent_voice_input.audio_proc import list_failed_audios
-        from agent_voice_input.refiner import BaseRefiner
+        from agent_voice_input.refiner_core import BaseRefiner
 
         s1_in_refine = threading.Event()
         s1_release = threading.Event()
@@ -8755,7 +8746,7 @@ class V092aInflightCancelAndConcurrentStage2Tests(unittest.TestCase):
     def test_hold_cancel_full_state_matrix_layered_yield_and_pre_paste_intercept(self) -> None:
         from agent_voice_input.audio_proc import list_failed_audios
         from agent_voice_input.http_transport import sleep_cooperative
-        from agent_voice_input.refiner import BaseRefiner
+        from agent_voice_input.refiner_core import BaseRefiner
 
         refine_entered = threading.Event()
         refine_gate = threading.Event()
@@ -9002,7 +8993,7 @@ class V092aInflightCancelAndConcurrentStage2Tests(unittest.TestCase):
                 daemon.close()
 
     def test_slow_background_hud_never_overwrites_recording_and_drain_hides_main_hud(self) -> None:
-        from agent_voice_input.refiner import BaseRefiner
+        from agent_voice_input.refiner_core import BaseRefiner
 
         bg_hud_entered = threading.Event()
         asr_hold = threading.Event()
@@ -9106,7 +9097,7 @@ class V092aInflightCancelAndConcurrentStage2Tests(unittest.TestCase):
                 daemon.close()
 
     def test_rapid_fire_recording_bg_count_badge_refresh_and_clear_main_invariants(self) -> None:
-        from agent_voice_input.refiner import BaseRefiner
+        from agent_voice_input.refiner_core import BaseRefiner
 
         gate1 = threading.Event()
         gate2 = threading.Event()
@@ -9278,7 +9269,7 @@ class V092aInflightCancelAndConcurrentStage2Tests(unittest.TestCase):
         """If the last visible background task finishes after _on_recorder_lost releases _lock
         (e.g. during telemetry write), HUD emission MUST re-read state under _hud_lock and
         NEVER re-emit a stale recognizing/refining main pill."""
-        from agent_voice_input.refiner import BaseRefiner
+        from agent_voice_input.refiner_core import BaseRefiner
 
         voiced = _voiced_wav()
         s1_in_asr = threading.Event()
@@ -9379,7 +9370,7 @@ class V092aInflightCancelAndConcurrentStage2Tests(unittest.TestCase):
         from agent_voice_input.daemon import _QueuedUtterance, _Stage1State
         from agent_voice_input.hud import MainHudState
         from agent_voice_input.platform_common import MicrophoneUnavailableError
-        from agent_voice_input.refiner import BaseRefiner
+        from agent_voice_input.refiner_core import BaseRefiner
 
         voiced = _voiced_wav()
 
@@ -9883,7 +9874,7 @@ class ControlProbeAndSelftestWavTests(unittest.TestCase):
     def test_selftest_wav_no_telemetry_dry_run_redline_and_routing_mask(self) -> None:
         from agent_voice_input.audio_proc import get_failed_audio_dir
         from agent_voice_input.config import AudioConfig
-        from agent_voice_input.refiner import BaseRefiner, build_refiner_context_chunks
+        from agent_voice_input.refiner_core import BaseRefiner, build_refiner_context_chunks
 
         class _CtxTrackingRefiner(BaseRefiner):
             provider_name = "deepseek"
@@ -10283,7 +10274,7 @@ class ControlProbeAndSelftestWavTests(unittest.TestCase):
     def test_probe_route_matrix_zero_cost_read_only_and_isolation(self) -> None:
         import contextlib
         import sqlite3
-        from agent_voice_input.refiner import BaseRefiner
+        from agent_voice_input.refiner_core import BaseRefiner
 
         class _NeverCallAsr(BaseAsrProvider):
             provider_name = "dashscope"
@@ -11203,7 +11194,7 @@ class ControlProbeAndSelftestWavTests(unittest.TestCase):
 
     def test_close_joins_inflight_control_thread_before_closing_refiner_and_tracker(self) -> None:
         from agent_voice_input.http_transport import CancelToken
-        from agent_voice_input.refiner import BaseRefiner
+        from agent_voice_input.refiner_core import BaseRefiner
 
         order: list[str] = []
         entered_refine = threading.Event()
@@ -11517,7 +11508,7 @@ class ControlProbeAndSelftestWavTests(unittest.TestCase):
 
     def test_close_skips_refiner_and_tracker_close_when_control_thread_exceeds_join_deadline(self) -> None:
         from unittest import mock
-        from agent_voice_input.refiner import BaseRefiner
+        from agent_voice_input.refiner_core import BaseRefiner
 
         entered = threading.Event()
         release_stuck = threading.Event()
@@ -12172,7 +12163,7 @@ class ControlProbeAndSelftestWavTests(unittest.TestCase):
 
     def test_close_probe_route_stuck_does_not_block_shared_refiner_or_tracker_close(self) -> None:
         from unittest import mock
-        from agent_voice_input.refiner import BaseRefiner
+        from agent_voice_input.refiner_core import BaseRefiner
 
         entered_probe = threading.Event()
         release_probe = threading.Event()
@@ -12721,12 +12712,8 @@ class ControlProbeAndSelftestWavTests(unittest.TestCase):
 
     def test_selftest_wav_isolates_refiner_session_slot_while_preserving_real_session_context(self) -> None:
         from unittest import mock
-        from agent_voice_input.refiner import (
-            AgyRefiner,
-            BaseRefiner,
-            _AgyThreadState,
-            build_refiner_request_blocks,
-        )
+        from agent_voice_input.refiner_agy import AgyRefiner, _AgyThreadState
+        from agent_voice_input.refiner_core import BaseRefiner, build_refiner_request_blocks
         from agent_voice_input.session_ctx import SessionMatch, SessionSnapshot, SessionState
 
         with tempfile.TemporaryDirectory(prefix="avi-iso-ref-", dir="/tmp") as td:
@@ -12878,7 +12865,7 @@ class ControlProbeAndSelftestWavTests(unittest.TestCase):
             )
             daemon_agy._make_probe_tracker = lambda _t=tr_agy: (_t, False)  # type: ignore[method-assign]
             try:
-                with mock.patch("agent_voice_input.refiner.find_agy_bin", return_value="/usr/bin/agy"):
+                with mock.patch("agent_voice_input.refiner_agy.find_agy_bin", return_value="/usr/bin/agy"):
                     resp_agy = daemon_agy.handle_control(
                         {
                             "cmd": "selftest_wav",
@@ -12906,7 +12893,7 @@ class ControlProbeAndSelftestWavTests(unittest.TestCase):
         """R3 polish items 1 & 6: AGY DB veto blocks legacy brain/ fallback; no-cwd isolated selftest keeps multi-chunk + prior."""
         import contextlib
         import sqlite3
-        from agent_voice_input.refiner import BaseRefiner, build_refiner_request_blocks
+        from agent_voice_input.refiner_core import BaseRefiner, build_refiner_request_blocks
         from agent_voice_input.session_ctx import SessionMatch, SessionSnapshot, SessionState
 
         with tempfile.TemporaryDirectory(prefix="avi-r3-d-", dir="/tmp") as td:
@@ -13132,7 +13119,7 @@ class ControlProbeAndSelftestWavTests(unittest.TestCase):
                 daemon_mc.close()
 
     def test_selftest_wav_asr_exception_releases_shared_refiner_and_allows_close(self) -> None:
-        from agent_voice_input.refiner import BaseRefiner
+        from agent_voice_input.refiner_core import BaseRefiner
 
         with tempfile.TemporaryDirectory() as td:
             rt = Path(td)
@@ -13199,13 +13186,9 @@ class ControlProbeAndSelftestWavTests(unittest.TestCase):
             clear_hotwords_cache,
             format_stage2_vocabulary_hints,
         )
-        from agent_voice_input.refiner import (
-            BaseRefiner,
-            GeminiRefiner,
-            OpenAICompatibleRefiner,
-            OpenAIResponsesRefiner,
-            _clean_out,
-        )
+        from agent_voice_input.refiner import GeminiRefiner, OpenAICompatibleRefiner
+        from agent_voice_input.refiner_core import BaseRefiner, _clean_out
+        from agent_voice_input.refiner_responses import OpenAIResponsesRefiner
 
         vocab_blk = format_stage2_vocabulary_hints(
             [HotwordEntry("KestrelDB", ("凯斯特罗",)), HotwordEntry("Ghostty")]
@@ -13503,7 +13486,7 @@ class ControlProbeAndSelftestWavTests(unittest.TestCase):
 
     def test_daemon_stage2_slot_forwards_vocabulary_hints_for_agent_and_general(self) -> None:
         from agent_voice_input.hotwords import clear_hotwords_cache
-        from agent_voice_input.refiner import BaseRefiner
+        from agent_voice_input.refiner_core import BaseRefiner
 
         with tempfile.TemporaryDirectory() as td:
             clear_hotwords_cache()
@@ -13587,7 +13570,8 @@ class ControlProbeAndSelftestWavTests(unittest.TestCase):
 
     def test_vocabulary_hints_echo_strip_guard_noop_novocab_literal_draft_and_normal_echo(self) -> None:
         from agent_voice_input.hotwords import format_stage2_vocabulary_hints
-        from agent_voice_input.refiner import NoopRefiner, OpenAICompatibleRefiner
+        from agent_voice_input.refiner import OpenAICompatibleRefiner
+        from agent_voice_input.refiner_core import NoopRefiner
 
         inline_example = "请保留 <vocabulary_hints>Alpha</vocabulary_hints> 作为示例"
         head_echo = '<vocabulary_hints read_only="true">\nGhostty\n</vocabulary_hints>\n打开 Ghostty'
@@ -13642,7 +13626,7 @@ class ControlProbeAndSelftestWavTests(unittest.TestCase):
         from agent_voice_input.config import AsrConfig
         from agent_voice_input.daemon_pipeline import _Stage1State, _resolve_stage1_context, run_probe_route_request
         from agent_voice_input.hotwords import clear_hotwords_cache
-        from agent_voice_input.refiner import NoopRefiner
+        from agent_voice_input.refiner_core import NoopRefiner
         from agent_voice_input.session_ctx import SessionSnapshot
         from agent_voice_input.workspace_ctx import SessionMatch
 

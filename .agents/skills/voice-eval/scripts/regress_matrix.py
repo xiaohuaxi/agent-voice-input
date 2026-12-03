@@ -82,7 +82,7 @@ from agent_voice_input.daemon import (  # noqa: E402
 from agent_voice_input.platform_common import ForegroundWindow, PasteOutcome  # noqa: E402
 from agent_voice_input.platform_macos import is_macos_terminal_window  # noqa: E402
 from agent_voice_input.platform_wsl import is_windows_terminal_process  # noqa: E402
-from agent_voice_input.refiner import BaseRefiner, RefinerResult  # noqa: E402
+from agent_voice_input.refiner_core import BaseRefiner, RefinerResult  # noqa: E402
 from agent_voice_input.session_ctx import (  # noqa: E402
     SessionTracker,
     write_session_registry_entry,

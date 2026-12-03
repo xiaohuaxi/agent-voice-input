@@ -25,7 +25,8 @@ from agent_voice_input.hotwords import (  # noqa: E402
     resolve_hotwords_quota_spec,
     resolve_personal_hotwords_path,
 )
-from agent_voice_input.refiner import attach_single_hop_context, create_refiner  # noqa: E402
+from agent_voice_input.refiner import create_refiner  # noqa: E402
+from agent_voice_input.refiner_core import attach_single_hop_context  # noqa: E402
 from agent_voice_input.session_ctx import SessionMatch, SessionTracker, _clean_agy_record, _clean_claude_record, _collect_claude_storage_matches, _collect_codex_storage_matches, _extract_agy_transcript_cwd, _extract_codex_item_completed, _extract_codex_response_item, _is_agy_transcript_subagent, _resolve_agy_transcript_path  # noqa: E402
 
 _REPO_ROOT = _SRC_ROOT.parent

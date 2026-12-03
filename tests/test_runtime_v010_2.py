@@ -44,7 +44,7 @@ from agent_voice_input.platform_wsl import (  # noqa: E402
     read_win_shim_source,
     run_win_shim_self_check,
 )
-from agent_voice_input.refiner import NoopRefiner  # noqa: E402
+from agent_voice_input.refiner_core import NoopRefiner  # noqa: E402
 from agent_voice_input.session_ctx import (  # noqa: E402
     SESSION_REGISTRY_PRUNE_INTERVAL_SEC,
     SESSION_REGISTRY_TTL_SEC,

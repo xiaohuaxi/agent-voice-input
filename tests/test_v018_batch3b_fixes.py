@@ -663,7 +663,7 @@ class TestBatch3BE6CustomHomeHintsAndDoctorFfmpegEnv(unittest.TestCase):
                     mock.patch("sys.platform", "linux"),
                     mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=False),
                     mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
-                    mock.patch("agent_voice_input.refiner.inspect_codex_auth_status", return_value=("FAIL", "not logged in")),
+                    mock.patch("agent_voice_input.refiner_responses.inspect_codex_auth_status", return_value=("FAIL", "not logged in")),
                     mock.patch("sys.stdout", buf),
                 ):
                     cli_mod._cmd_doctor(cfg_case, env)

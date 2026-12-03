@@ -149,7 +149,8 @@ from .platform_common import (
 from .platform_linux import LinuxPlatform, validate_linux_desktop_session
 from .platform_macos import MacOSPlatform, is_ghostty_app
 from .platform_wsl import WslPlatform, is_wsl
-from .refiner import BaseRefiner, RefinerResult, create_refiner
+from .refiner import create_refiner
+from .refiner_core import BaseRefiner, RefinerResult
 from .session_ctx import SessionSnapshot, SessionTracker, prune_stale_session_registry
 
 _LOG_ROTATE_CHECK_INTERVAL_SEC: float = 60.0

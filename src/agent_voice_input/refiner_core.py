@@ -1,0 +1,894 @@
+"""Shared Stage 2 refiner types, prompt/context builders, retry loop, and base classes."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, replace
+import json
+import os
+import random
+import re
+import time
+from typing import Any, Callable, Mapping, Sequence
+import urllib.parse
+import uuid
+
+from ._remote_probe import (
+    PRIOR_SESSION_PREFIX,
+    PRIOR_SESSION_SUFFIX,
+    SESSION_REF_HEADER_BODY,
+    SESSION_REF_SUFFIX,
+)
+from .cancel import OperationCancelled
+from .config import Config, ProviderCredentials, redact_secrets, resolve_credentials
+from .http_transport import (
+    CancelToken,
+    HttpRequest,
+    HttpResponse,
+    HttpTransport,
+    _RATE_PACER,
+    _combine_cancel_check,
+    _is_loopback_url,
+    classify_transport_error,
+    compute_retry_delay,
+    make_rate_pacer_key,
+    make_urllib_http_transport,
+    sleep_cooperative,
+    urllib_http_transport,
+)
+from .llm_common import (
+    AsrContext,
+    AsrResult,
+    _TokenUsageTuple,
+    _missing_key_hint,
+    normalize_reference_block_body,
+    strip_lenticular_artifacts,
+)
+from .prompts import (
+    CODEX_NO_TOOLS_NOTE,
+    REFINER_GENERAL_SYSTEM_PROMPT,
+    REFINER_SYSTEM_PROMPT,
+    REFINER_TASK_REMINDER,
+    append_extra_instructions,
+    strip_vocabulary_hints_echo,
+)
+from .session_ctx import SessionTracker
+
+DEFAULT_REFINER_PROMPT = REFINER_SYSTEM_PROMPT
+_REFINER_SESSION_UUID_NS = uuid.UUID("7f9c4e12-5a38-4b91-9e24-3c8a1d7f0b62")
+
+
+@dataclass(frozen=True)
+class RefinerResult:
+    text: str
+    provider: str
+    model: str
+    latency_ms: int
+    used_fallback: str = ""
+    warning: str = ""
+    retries: int = 0
+    input_tokens: int | None = None
+    cached_input_tokens: int | None = None
+    output_tokens: int | None = None
+    reasoning_tokens: int | None = None
+    init_ms: int = 0
+    context_chars: int = 0
+    context_chunks: int = 0
+    audio_tokens: int | None = None
+    used_prior_session: bool = False
+    thought_chunks: int = 0
+    thought_chars: int = 0
+
+
+class _RefinerAttemptError(RuntimeError):
+    def __init__(
+        self,
+        message: str,
+        *,
+        retry_kind: str = "never",
+        retry_after_sec: float | None = None,
+        is_concurrency_limit: bool = False,
+        http_status: int | None = None,
+        error_code: str = "",
+        model_unsupported: bool | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.retry_kind = retry_kind
+        self.retry_after_sec = retry_after_sec
+        self.is_concurrency_limit = is_concurrency_limit
+        self.http_status = http_status
+        self.error_code = error_code
+        self.model_unsupported = model_unsupported
+
+
+def _ms(t0: float, clock_fn: Callable[[], float] = time.monotonic) -> int:
+    return max(0, int(round((clock_fn() - t0) * 1000)))
+
+
+def _unpack(asr_input: AsrResult | str) -> tuple[str, bool]:
+    return (
+        (asr_input.text.strip(), asr_input.is_single_hop_refined)
+        if isinstance(asr_input, AsrResult)
+        else (str(asr_input).strip(), False)
+    )
+
+
+def _clean_out(text: str, fallback: str = "", *, strip_vocab_echo: bool = True) -> str:
+    cleaned = strip_lenticular_artifacts(text).strip()
+    if (
+        strip_vocab_echo
+        and cleaned
+        and "<vocabulary_hints" not in fallback.lower()
+        and "</vocabulary_hints>" not in fallback.lower()
+    ):
+        cleaned = strip_vocabulary_hints_echo(cleaned).strip()
+    if cleaned and "<asr_draft_to_clean>" not in fallback and "</asr_draft_to_clean>" not in fallback:
+        if cleaned.startswith("<asr_draft_to_clean>"):
+            cleaned = cleaned.removeprefix("<asr_draft_to_clean>").strip()
+        if cleaned.endswith("</asr_draft_to_clean>"):
+            cleaned = cleaned.removesuffix("</asr_draft_to_clean>").strip()
+    return cleaned or strip_lenticular_artifacts(fallback).strip()
+
+
+_TASK_REMINDER_PHRASE_MARKERS: tuple[str, ...] = (
+    "edit only the dictated draft inside",
+    "zero deliberation: do not spend internal reasoning",
+)
+_TASK_REMINDER_PAIR_RE = re.compile(
+    r"<task_reminder(?:\s[^>\n]*)?>.*?</task_reminder>",
+    re.IGNORECASE | re.DOTALL,
+)
+_TASK_REMINDER_CLOSE_LINE_OR_TAIL_RE = re.compile(
+    r"(?:^[ \t]*</task_reminder>[ \t\r]*$|</task_reminder>\s*$)",
+    re.IGNORECASE | re.MULTILINE,
+)
+_PROTOCOL_HEADER_MARKERS: tuple[str, ...] = (
+    "[read-only background log",
+    "[read-only prior session reference",
+    "additional context terms (read-only):",
+    "skills (spelling reference only):",
+)
+_PROTOCOL_BLOCK_OPEN_RE = re.compile(
+    r"<(session_reference_log|prior_session_reference|workspace_git_status)"
+    r"\b[^>\n]*\bread_only\s*=\s*['\"]true['\"][^>\n]*>",
+    re.IGNORECASE,
+)
+_PROTOCOL_WHOLE_BLOCK_RE = re.compile(
+    r"^\s*<(session_reference_log|prior_session_reference|workspace_git_status)"
+    r"(?:\s[^>\n]*)?>.*</\1>\s*$",
+    re.IGNORECASE | re.DOTALL,
+)
+
+
+def _is_protocol_block_echo(out_txt: str, clean_draft: str) -> bool:
+    """Return True when model output echoes internal ``<task_reminder>`` or protocol reference headers/blocks."""
+    if not out_txt or not out_txt.strip():
+        return False
+    out_low = out_txt.lower()
+    draft_low = clean_draft.lower()
+    for phrase in _TASK_REMINDER_PHRASE_MARKERS:
+        if phrase in out_low and phrase not in draft_low:
+            return True
+    if _TASK_REMINDER_PAIR_RE.search(out_txt) and not _TASK_REMINDER_PAIR_RE.search(clean_draft):
+        return True
+    if _TASK_REMINDER_CLOSE_LINE_OR_TAIL_RE.search(out_txt) and "</task_reminder>" not in draft_low:
+        return True
+    for marker in _PROTOCOL_HEADER_MARKERS:
+        if marker in out_low and marker not in draft_low:
+            return True
+    draft_ro_tags = {m.group(1).lower() for m in _PROTOCOL_BLOCK_OPEN_RE.finditer(clean_draft)}
+    for m in _PROTOCOL_BLOCK_OPEN_RE.finditer(out_txt):
+        if m.group(1).lower() not in draft_ro_tags:
+            return True
+    if (m := _PROTOCOL_WHOLE_BLOCK_RE.match(out_txt)) and f"<{m.group(1).lower()}" not in draft_low:
+        return True
+    return False
+
+
+def _fallback_result(
+    clean_draft: str,
+    provider_name: str,
+    model: str,
+    t0: float,
+    clock_fn: Callable[[], float],
+    fallback: str,
+    warning: str = "",
+    *,
+    retries: int = 0,
+    init_ms: int = 0,
+    context_chars: int = 0,
+    context_chunks: int = 0,
+    used_prior_session: bool = False,
+) -> RefinerResult:
+    return RefinerResult(
+        strip_lenticular_artifacts(clean_draft).strip(),
+        provider_name,
+        model,
+        _ms(t0, clock_fn),
+        fallback,
+        warning,
+        retries=retries,
+        init_ms=init_ms,
+        context_chars=context_chars,
+        context_chunks=context_chunks,
+        used_prior_session=used_prior_session,
+    )
+
+
+def _resolve_refiner_api_key(
+    cfg: Config,
+    creds: ProviderCredentials,
+    provider_name: str,
+    url: str = "",
+) -> str:
+    explicit_env = cfg.refiner.api_key_env.strip()
+    if explicit_env:
+        if creds.refiner_custom is None or not creds.refiner_custom.value:
+            raise RuntimeError(f"configured refiner.api_key_env {explicit_env!r} is not set or empty")
+        return creds.refiner_custom.value
+    item = creds.for_provider(provider_name)
+    if item is not None and item.value:
+        return item.value
+    if provider_name == "openai-compatible" and url and _is_loopback_url(url):
+        return ""
+    raise RuntimeError(_missing_key_hint(provider_name, stage="refiner"))
+
+
+_CODEX_MODEL_UNSUPPORTED_RE = re.compile(
+    r"(?i)(?:model_not_found|model_not_supported"
+    r"|\bmodel\b(?!\s+(?:parameter|param|value|argument|field|option|setting|config)\b)"
+    r"[^:;\n]{0,80}?(?:does\s+not\s+exist|is\s+not\s+found|not\s+found"
+    r"|is\s+not\s+supported|not\s+supported|is\s+unsupported|unsupported"
+    r"|is\s+unavailable|unavailable|(?:do\s+not|don't)\s+have\s+access|no\s+access)"
+    r"|(?:(?:do\s+not|don't)\s+have\s+access|no\s+access)\s+to\s+(?:the\s+)?model\b)"
+)
+_CODEX_PARAM_OR_CTX_ERR_RE = re.compile(
+    r"(?i)\b(?:unsupported|invalid|unknown)\s+(?:\w+\s+)?(?:parameter|param|value|argument|field|option|header|setting|config)\b"
+    r"|context_length_exceeded|maximum\s+context\s+length"
+)
+
+
+def _is_codex_model_unsupported_text(
+    http_status: int | None, error_code: str, raw_msg: str
+) -> bool:
+    if http_status not in (400, 404, None):
+        return False
+    if error_code.strip().lower() in ("model_not_found", "model_not_supported"):
+        return True
+    if _CODEX_PARAM_OR_CTX_ERR_RE.search(raw_msg):
+        return False
+    return bool(_CODEX_MODEL_UNSUPPORTED_RE.search(raw_msg))
+
+
+def _is_codex_model_unsupported_error(err: _RefinerAttemptError) -> bool:
+    if err.http_status not in (400, 404, None):
+        return False
+    if err.model_unsupported is not None:
+        return bool(err.model_unsupported)
+    return _is_codex_model_unsupported_text(err.http_status, err.error_code, str(err))
+
+
+def resolve_refiner_prompt(cfg: Config | None = None, *, mode: str = "agent") -> str:
+    base = REFINER_GENERAL_SYSTEM_PROMPT if mode == "general" else REFINER_SYSTEM_PROMPT
+    extra = cfg.refiner.extra_instructions if cfg is not None else ()
+    return _compose_codex_instructions(append_extra_instructions(base, extra))
+
+
+def _compose_codex_instructions(sys_prompt: str) -> str:
+    base = sys_prompt.strip()
+    return base if "no tools available" in base.lower() else f"{base}{CODEX_NO_TOOLS_NOTE}"
+
+
+def format_prior_session_reference_chunk(text: str) -> str:
+    body = normalize_reference_block_body(text)
+    if not body:
+        return ""
+    return f"{PRIOR_SESSION_PREFIX}{body}{PRIOR_SESSION_SUFFIX}"
+
+
+def format_session_reference_chunk(text: str, *, index: int | None = None) -> str:
+    body = normalize_reference_block_body(text)
+    if not body:
+        return ""
+    idx_attr = f' chunk="{index}"' if index is not None else ""
+    return f'<session_reference_log{idx_attr} read_only="true">\n{SESSION_REF_HEADER_BODY}{body}{SESSION_REF_SUFFIX}'
+
+
+def format_workspace_git_block(git_context: str) -> str:
+    if clean_git := normalize_reference_block_body(git_context):
+        return f'<workspace_git_status read_only="true">\n{clean_git}\n</workspace_git_status>'
+    return ""
+
+
+def build_final_refiner_block(
+    draft_text: str, *, git_context: str = "", tail_vocabulary: str = ""
+) -> str:
+    parts: list[str] = []
+    ws_body = "\n\n".join(
+        seg for seg in ((git_context or "").strip(), (tail_vocabulary or "").strip()) if seg
+    )
+    if git_blk := format_workspace_git_block(ws_body):
+        parts.append(git_blk)
+    parts.append(f"<asr_draft_to_clean>\n{draft_text.strip()}\n</asr_draft_to_clean>")
+    parts.append(REFINER_TASK_REMINDER)
+    return "\n".join(parts)
+
+
+def build_refiner_context_chunks(
+    cfg: Config,
+    *,
+    session_key: str = "",
+    tracker: SessionTracker | None = None,
+    fallback_context: str = "",
+    workspace_cwd: str = "",
+    unbound_prior_chunk: str = "",
+    optional_deadline: float | None = None,
+    cancel_token: Any = None,
+) -> tuple[list[str], str]:
+    max_chars = max(0, int(cfg.refiner.context_max_chars))
+    include_git = bool(cfg.refiner.include_git_status)
+    allow_prior = (cfg.refiner.cold_start_fallback or "auto").strip().lower() == "auto"
+    prior_chunk = ""
+    raw_chunks: list[str] = []
+    git_ctx = ""
+    has_bound_session = bool(getattr(tracker, "has_bound_session", False))
+    if tracker is not None and (session_key or workspace_cwd or has_bound_session):
+        ctx_kw: dict[str, Any] = {"max_chars": max_chars, "include_git_status": include_git}
+        if workspace_cwd:
+            ctx_kw["workspace_cwd"] = workspace_cwd
+        with_prior_fn = getattr(tracker, "get_refiner_context_with_prior", None)
+        if callable(with_prior_fn):
+            if (
+                (optional_deadline is not None or cancel_token is not None)
+                and getattr(with_prior_fn, "__func__", None) is SessionTracker.get_refiner_context_with_prior
+            ):
+                ctx_kw["deadline"] = optional_deadline
+                ctx_kw["cancel_token"] = cancel_token
+            prior_chunk, raw_chunks, git_ctx = with_prior_fn(
+                session_key, **ctx_kw, allow_prior=allow_prior
+            )
+        else:
+            get_ctx_fn = tracker.get_refiner_context
+            if (
+                (optional_deadline is not None or cancel_token is not None)
+                and getattr(get_ctx_fn, "__func__", None) is SessionTracker.get_refiner_context
+            ):
+                ctx_kw["deadline"] = optional_deadline
+                ctx_kw["cancel_token"] = cancel_token
+            raw_chunks, git_ctx = get_ctx_fn(session_key, **ctx_kw)
+    if (
+        not prior_chunk
+        and not session_key
+        and not has_bound_session
+        and allow_prior
+        and max_chars > 0
+        and unbound_prior_chunk
+    ):
+        prior_chunk = unbound_prior_chunk
+    if not prior_chunk and not raw_chunks and max_chars > 0 and fallback_context.strip():
+        if not (tracker is not None and session_key and tracker.get_state(session_key) is not None):
+            fb_trimmed = strip_lenticular_artifacts(fallback_context).strip()
+            if len(fb_trimmed) > max_chars:
+                fb_trimmed = fb_trimmed[-max_chars:]
+            if fb_trimmed:
+                raw_chunks = [fb_trimmed]
+    blocks: list[str] = []
+    if prior_chunk and (p_blk := format_prior_session_reference_chunk(prior_chunk)):
+        blocks.append(p_blk)
+    for chunk in raw_chunks:
+        if f := format_session_reference_chunk(chunk):
+            blocks.append(f)
+    return blocks, git_ctx
+
+
+def _is_vocab_hints_block(block: str) -> bool:
+    return block.lstrip().startswith("<vocabulary_hints")
+
+
+def _measure_session_context_blocks(context_blocks: Sequence[str]) -> tuple[int, int]:
+    """Count session/dialogue reference blocks & chars, excluding static ``<vocabulary_hints>``."""
+    sess_blocks = [b for b in context_blocks if not _is_vocab_hints_block(b)]
+    return len(sess_blocks), sum(len(b) for b in sess_blocks)
+
+
+def attach_single_hop_context(
+    cfg: Config,
+    base_ctx: AsrContext,
+    *,
+    tracker: SessionTracker | None = None,
+    session_key: str = "",
+    mode: str = "agent",
+    workspace_cwd: str = "",
+    vocabulary_hints: str = "",
+    unbound_prior_chunk: str = "",
+    optional_deadline: float | None = None,
+    cancel_token: Any = None,
+) -> AsrContext:
+    eff_mode = (mode or "agent").strip().lower() or "agent"
+    vocab_blk = vocabulary_hints.strip()
+    if eff_mode == "general":
+        return replace(
+            base_ctx,
+            git_status="",
+            dialog_text="",
+            context_blocks=(vocab_blk,) if vocab_blk else (),
+            git_block="",
+            mode="general",
+            single_hop_prepared=True,
+            dynamic_hotwords=(),
+            builtin_hotwords=(),
+            tail_vocabulary="",
+        )
+    context_blocks, git_ctx = build_refiner_context_chunks(
+        cfg,
+        session_key=session_key,
+        tracker=tracker,
+        fallback_context=base_ctx.dialog_text,
+        workspace_cwd=workspace_cwd,
+        unbound_prior_chunk=unbound_prior_chunk,
+        optional_deadline=optional_deadline,
+        cancel_token=cancel_token,
+    )
+    if vocab_blk:
+        context_blocks = [vocab_blk, *context_blocks]
+    return replace(
+        base_ctx,
+        git_status="",
+        dialog_text="",
+        context_blocks=tuple(context_blocks),
+        git_block=format_workspace_git_block(git_ctx),
+        mode=eff_mode,
+        single_hop_prepared=True,
+    )
+
+
+def build_refiner_request_blocks(
+    cfg: Config,
+    clean_draft: str,
+    *,
+    session_key: str = "",
+    tracker: SessionTracker | None = None,
+    fallback_context: str = "",
+    mode: str = "agent",
+    workspace_cwd: str = "",
+    vocabulary_hints: str = "",
+    unbound_prior_chunk: str = "",
+    tail_vocabulary: str = "",
+) -> tuple[list[str], str]:
+    vocab_blk = vocabulary_hints.strip()
+    if mode == "general":
+        blocks = [vocab_blk] if vocab_blk else []
+        return blocks, build_final_refiner_block(clean_draft, git_context="")
+    context_blocks, git_ctx = build_refiner_context_chunks(
+        cfg,
+        session_key=session_key,
+        tracker=tracker,
+        fallback_context=fallback_context,
+        workspace_cwd=workspace_cwd,
+        unbound_prior_chunk=unbound_prior_chunk,
+    )
+    if vocab_blk:
+        context_blocks = [vocab_blk, *context_blocks]
+    return context_blocks, build_final_refiner_block(
+        clean_draft, git_context=git_ctx, tail_vocabulary=tail_vocabulary
+    )
+
+
+def effective_refiner_timeout_sec(configured_sec: float, draft_chars: int) -> float:
+    """Scale Stage 2 timeout for long transcripts (>600 chars) while preserving explicit short timeouts."""
+    base = max(0.05, float(configured_sec))
+    if draft_chars <= 600 or base < 10.0:
+        return base
+    return min(max(base, 240.0), base + (draft_chars - 600) * 0.04)
+
+
+def _is_forbidden_chatgpt_backend_api_url(url: str) -> bool:
+    """Return True if ``url`` targets ChatGPT consumer ``chatgpt.com/backend-api/*`` routes (forbidden for API-key probes)."""
+    parsed = urllib.parse.urlsplit(url)
+    host = (parsed.hostname or "").lower().rstrip(".")
+    if host != "chatgpt.com" and not host.endswith(".chatgpt.com"):
+        return False
+    path_low = urllib.parse.unquote(parsed.path or "").lower()
+    return (
+        path_low == "/backend-api"
+        or path_low.startswith("/backend-api/")
+        or "/backend-api/" in path_low
+    )
+
+
+_PROBE_ANSI_ESCAPE_RE = re.compile(
+    r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])"
+)
+_PROBE_CTRL_WS_RE = re.compile(r"[\r\n\t]+")
+_PROBE_CTRL_OTHER_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]+")
+
+
+def _sanitize_probe_excerpt(
+    raw: str,
+    env: Mapping[str, str],
+    *,
+    cfg: Config | None = None,
+    extra_secrets: Sequence[str] = (),
+    limit: int = 140,
+) -> str:
+    """Redact secrets and strip ANSI/control characters from probe error excerpts."""
+    cleaned = _PROBE_ANSI_ESCAPE_RE.sub("", raw or "")
+    cleaned = _PROBE_CTRL_WS_RE.sub(" ", cleaned)
+    cleaned = _PROBE_CTRL_OTHER_RE.sub("", cleaned)
+    cleaned = " ".join(cleaned.split())
+    return redact_secrets(cleaned, env, cfg=cfg, extra_secrets=tuple(extra_secrets))[:limit]
+
+
+def _derive_session_uuid(session_key: str, fallback_uuid: str) -> str:
+    s = session_key.strip()
+    return str(uuid.uuid5(_REFINER_SESSION_UUID_NS, s)) if s else fallback_uuid
+
+
+def _cancel_fallback_kind(
+    cancel_token: CancelToken | None,
+    is_cancelled: Callable[[], bool] | None,
+) -> str:
+    if cancel_token is not None and cancel_token.is_cancelled():
+        return cancel_token.reason or "cancelled"
+    if is_cancelled is not None and is_cancelled():
+        return "superseded"
+    return ""
+
+
+def _run_refiner_retry_loop(
+    *,
+    cfg: Config,
+    env: Mapping[str, str],
+    provider_name: str,
+    model: str,
+    clean_draft: str,
+    t0: float,
+    tsec: float,
+    clock_fn: Callable[[], float],
+    sleep_fn: Callable[[float], None],
+    rand_fn: Callable[[], float],
+    is_cancelled: Callable[[], bool] | None,
+    pacer_key_fn: Callable[[], str],
+    secrets_fn: Callable[[], Sequence[str]],
+    attempt_fn: Callable[[float, float | None, bool], tuple[str, _TokenUsageTuple, int]],
+    on_401_refresh: Callable[[], None] | None = None,
+    model_fn: Callable[[], str] | None = None,
+    on_model_fallback: Callable[[_RefinerAttemptError], bool] | None = None,
+    context_chars: int = 0,
+    context_chunks: int = 0,
+    used_prior_session: bool = False,
+    cancel_token: CancelToken | None = None,
+    thought_stats_fn: Callable[[], tuple[int, int]] | None = None,
+    has_vocabulary_hints: bool = False,
+) -> RefinerResult:
+    deadline = t0 + tsec
+    max_retries = max(0, int(cfg.refiner.max_retries))
+    retries_used = 0
+    refreshed_401 = False
+    switched_model = False
+    first_attempt = True
+    total_init_ms = 0
+    eff_cancelled = _combine_cancel_check(is_cancelled, cancel_token)
+    cancelled = (lambda: False) if eff_cancelled is None else eff_cancelled
+    _cancel_kind = lambda: _cancel_fallback_kind(cancel_token, is_cancelled) or "superseded"
+    _cur_model = (lambda: model) if model_fn is None else model_fn
+
+    def _fb(kind: str, warn: str = "") -> RefinerResult:
+        return _fallback_result(
+            clean_draft,
+            provider_name,
+            _cur_model(),
+            t0,
+            clock_fn,
+            kind,
+            warn,
+            retries=retries_used,
+            init_ms=total_init_ms,
+            context_chars=context_chars,
+            context_chunks=context_chunks,
+            used_prior_session=used_prior_session,
+        )
+
+    def _check_cancel() -> None:
+        if cancel_token is not None:
+            cancel_token.checkpoint()
+        if cancelled():
+            raise OperationCancelled(_cancel_kind())
+
+    try:
+        while True:
+            _check_cancel()
+            pacer_key = pacer_key_fn()
+            secrets = secrets_fn()
+            try:
+                if clock_fn() > deadline:
+                    raise _RefinerAttemptError(
+                        f"Refiner HTTP request timed out before send (budget={tsec:.2f}s)",
+                        retry_kind="transient",
+                    )
+                try:
+                    with _RATE_PACER.guard(
+                        pacer_key,
+                        deadline=deadline,
+                        clock_fn=clock_fn,
+                        sleep_fn=sleep_fn,
+                        is_cancelled=cancelled,
+                        cancel_token=cancel_token,
+                    ) as pacer_waited:
+                        _check_cancel()
+                        now_send = clock_fn()
+                        if now_send > deadline:
+                            raise _RefinerAttemptError(
+                                f"Refiner HTTP request timed out before send (budget={tsec:.2f}s)",
+                                retry_kind="transient",
+                            )
+                        raw_rem = deadline - now_send
+                        req_timeout = (
+                            tsec
+                            if (retries_used == 0 and not pacer_waited and raw_rem >= tsec - 0.02)
+                            else min(tsec, max(0.005, raw_rem))
+                        )
+                        wall_dl = deadline if clock_fn is time.monotonic else None
+                        is_first = first_attempt
+                        first_attempt = False
+                        out_txt, usage, step_init_ms = attempt_fn(req_timeout, wall_dl, is_first)
+                        if is_first:
+                            total_init_ms = step_init_ms
+                except _RefinerAttemptError:
+                    raise
+                except Exception as exc:
+                    raise _RefinerAttemptError(str(exc), retry_kind=classify_transport_error(exc)) from None
+
+                _check_cancel()
+                if clock_fn() > deadline + 1e-9:
+                    raise _RefinerAttemptError(
+                        f"Refiner HTTP response exceeded timeout budget ({tsec:.2f}s)",
+                        retry_kind="transient",
+                    )
+                if _is_protocol_block_echo(out_txt, clean_draft):
+                    raise _RefinerAttemptError("refiner echoed protocol block", retry_kind="never")
+                thought_chunks, thought_chars = (
+                    thought_stats_fn() if thought_stats_fn is not None else (0, 0)
+                )
+                return RefinerResult(
+                    _clean_out(out_txt, clean_draft, strip_vocab_echo=has_vocabulary_hints),
+                    provider_name,
+                    _cur_model(),
+                    _ms(t0, clock_fn),
+                    retries=retries_used,
+                    input_tokens=usage[0],
+                    cached_input_tokens=usage[1],
+                    output_tokens=usage[2],
+                    reasoning_tokens=usage[3],
+                    init_ms=total_init_ms,
+                    context_chars=context_chars,
+                    context_chunks=context_chunks,
+                    used_prior_session=used_prior_session,
+                    thought_chunks=max(0, int(thought_chunks)),
+                    thought_chars=max(0, int(thought_chars)),
+                )
+            except _RefinerAttemptError as err:
+                _check_cancel()
+                if err.http_status == 401 and on_401_refresh is not None and not refreshed_401:
+                    refreshed_401 = True
+                    try:
+                        on_401_refresh()
+                        continue
+                    except Exception as ref_exc:
+                        _check_cancel()
+                        safe_401 = redact_secrets(
+                            f"{err}; refresh failed: {ref_exc}",
+                            env,
+                            cfg=cfg,
+                            extra_secrets=secrets_fn(),
+                        )
+                        return _fb("asr_draft", safe_401)
+
+                if on_model_fallback is not None and not switched_model and on_model_fallback(err):
+                    switched_model = True
+                    continue
+
+                now_err = clock_fn()
+                if err.retry_kind == "rate_limit":
+                    _RATE_PACER.note_rate_limit(
+                        pacer_key,
+                        now=now_err,
+                        retry_after_sec=err.retry_after_sec,
+                        is_concurrency=err.is_concurrency_limit,
+                    )
+                can_retry = err.retry_kind in ("rate_limit", "transient") and retries_used < max_retries
+                if can_retry:
+                    rem = deadline - now_err
+                    if rem <= 0.02 or (err.retry_after_sec is not None and err.retry_after_sec >= rem):
+                        can_retry = False
+                    else:
+                        delay = compute_retry_delay(
+                            err.retry_kind,
+                            retries_used + 1,
+                            retry_after_sec=err.retry_after_sec,
+                            rand_fn=rand_fn,
+                        )
+                        if delay >= rem - 0.01:
+                            can_retry = False
+                        else:
+                            sleep_cooperative(
+                                delay,
+                                sleep_fn=sleep_fn,
+                                is_cancelled=cancelled,
+                                cancel_token=cancel_token,
+                            )
+                            _check_cancel()
+                            if (deadline - clock_fn()) <= 0:
+                                can_retry = False
+                _check_cancel()
+                if not can_retry:
+                    return _fb("asr_draft", redact_secrets(str(err), env, cfg=cfg, extra_secrets=secrets))
+                retries_used += 1
+    except OperationCancelled as cancel_exc:
+        return _fb(cancel_exc.reason or _cancel_kind())
+
+
+class BaseRefiner:
+    provider_name: str = "off"
+
+    def refine(
+        self,
+        asr_input: AsrResult | str,
+        *,
+        session_key: str = "",
+        tracker: SessionTracker | None = None,
+        fallback_context: str = "",
+        is_cancelled: Callable[[], bool] | None = None,
+        cancel_token: CancelToken | None = None,
+        mode: str = "agent",
+        workspace_cwd: str = "",
+        vocabulary_hints: str = "",
+        unbound_prior_chunk: str = "",
+        tail_vocabulary: str = "",
+    ) -> RefinerResult:
+        raise NotImplementedError
+
+    def prepare_session(self, session_key: str = "") -> None:
+        pass
+
+    def evict_connections(self) -> int:
+        return 0
+
+    def close(self) -> None:
+        pass
+
+
+class _HttpTransportRefiner(BaseRefiner):
+    def __init__(
+        self,
+        cfg: Config,
+        creds: ProviderCredentials | None = None,
+        *,
+        env: Mapping[str, str] | None = None,
+        transport: HttpTransport | None = None,
+        clock_fn: Callable[[], float] = time.monotonic,
+        sleep_fn: Callable[[float], None] = time.sleep,
+        rand_fn: Callable[[], float] = random.random,
+    ) -> None:
+        self.cfg, self.env = cfg, (os.environ if env is None else env)
+        self.creds = creds or resolve_credentials(cfg, self.env)
+        self.transport = transport or (
+            make_urllib_http_transport(self.env) if env is not None else urllib_http_transport
+        )
+        self.clock_fn, self.sleep_fn, self.rand_fn = clock_fn, sleep_fn, rand_fn
+
+    def _send_http(
+        self,
+        *,
+        model: str,
+        clean_draft: str,
+        url: str,
+        headers: Mapping[str, str],
+        payload: Mapping[str, Any],
+        secrets: Sequence[str],
+        pacer_secret: str,
+        t0: float,
+        is_cancelled: Callable[[], bool] | None,
+        cancel_token: CancelToken | None = None,
+        parse_fn: Callable[[HttpResponse], tuple[str, _TokenUsageTuple]],
+        context_chars: int,
+        context_chunks: int,
+        used_prior_session: bool = False,
+        has_vocabulary_hints: bool = False,
+    ) -> RefinerResult:
+        body_bytes = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        tsec = effective_refiner_timeout_sec(self.cfg.refiner.timeout_sec, len(clean_draft))
+        pacer_key = make_rate_pacer_key(self.provider_name, url, pacer_secret)
+
+        def _attempt(req_timeout: float, wall_dl: float | None, _is_first: bool) -> tuple[str, _TokenUsageTuple, int]:
+            resp = self.transport(
+                HttpRequest(
+                    url=url,
+                    method="POST",
+                    headers=headers,
+                    body=body_bytes,
+                    timeout_sec=req_timeout,
+                    deadline=wall_dl,
+                    cancel_token=cancel_token,
+                )
+            )
+            if (cancel_token is not None and cancel_token.is_cancelled()) or (
+                is_cancelled is not None and is_cancelled()
+            ):
+                raise _RefinerAttemptError("Refiner request cancelled", retry_kind="never")
+            out_txt, usage = parse_fn(resp)
+            return out_txt, usage, 0
+
+        return _run_refiner_retry_loop(
+            cfg=self.cfg,
+            env=self.env,
+            provider_name=self.provider_name,
+            model=model,
+            clean_draft=clean_draft,
+            t0=t0,
+            tsec=tsec,
+            clock_fn=self.clock_fn,
+            sleep_fn=self.sleep_fn,
+            rand_fn=self.rand_fn,
+            is_cancelled=is_cancelled,
+            pacer_key_fn=lambda: pacer_key,
+            secrets_fn=lambda: secrets,
+            attempt_fn=_attempt,
+            context_chars=context_chars,
+            context_chunks=context_chunks,
+            used_prior_session=used_prior_session,
+            cancel_token=cancel_token,
+            has_vocabulary_hints=has_vocabulary_hints,
+        )
+
+
+class NoopRefiner(BaseRefiner):
+    provider_name = "off"
+
+    def refine(
+        self,
+        asr_input: AsrResult | str,
+        *,
+        session_key: str = "",
+        tracker: SessionTracker | None = None,
+        fallback_context: str = "",
+        is_cancelled: Callable[[], bool] | None = None,
+        cancel_token: CancelToken | None = None,
+        mode: str = "agent",
+        workspace_cwd: str = "",
+        vocabulary_hints: str = "",
+        unbound_prior_chunk: str = "",
+        tail_vocabulary: str = "",
+    ) -> RefinerResult:
+        draft, single_hop = _unpack(asr_input)
+        if single_hop and isinstance(asr_input, AsrResult):
+            return RefinerResult(
+                strip_lenticular_artifacts(draft).strip(),
+                "off",
+                "",
+                0,
+                "single_hop_passthrough",
+                input_tokens=asr_input.input_tokens,
+                cached_input_tokens=asr_input.cached_input_tokens,
+                output_tokens=asr_input.output_tokens,
+                reasoning_tokens=asr_input.reasoning_tokens,
+                context_chars=asr_input.context_chars,
+                context_chunks=asr_input.context_chunks,
+                audio_tokens=asr_input.audio_tokens,
+            )
+        return RefinerResult(
+            strip_lenticular_artifacts(draft).strip(),
+            "off",
+            "",
+            0,
+            "single_hop_passthrough" if single_hop else "",
+        )
+
+
+def _agy_group_alive(pgid: int) -> bool:
+    try:
+        os.killpg(pgid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:  # pragma: no cover - OS permission edge for process group probe
+        return True

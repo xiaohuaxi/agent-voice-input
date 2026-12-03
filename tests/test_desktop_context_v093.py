@@ -53,13 +53,9 @@ from agent_voice_input.prompts import (  # noqa: E402
     REFINER_GENERAL_SYSTEM_PROMPT,
     SINGLE_HOP_GENERAL_SYSTEM_PROMPT,
 )
-from agent_voice_input.refiner import (  # noqa: E402
-    GeminiRefiner,
-    OpenAICompatibleRefiner,
-    OpenAIResponsesRefiner,
-    _clean_out,
-    build_refiner_request_blocks,
-)
+from agent_voice_input.refiner import GeminiRefiner, OpenAICompatibleRefiner  # noqa: E402
+from agent_voice_input.refiner_core import _clean_out, build_refiner_request_blocks  # noqa: E402
+from agent_voice_input.refiner_responses import OpenAIResponsesRefiner  # noqa: E402
 from agent_voice_input.session_ctx import (  # noqa: E402
     BUILTIN_AGENT_HOTWORDS,
     SessionMatch,

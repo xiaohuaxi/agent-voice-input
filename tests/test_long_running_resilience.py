@@ -53,7 +53,8 @@ from agent_voice_input.http_transport import (  # noqa: E402
 from agent_voice_input.platform_common import ForegroundWindow  # noqa: E402
 from agent_voice_input.platform_macos import read_mac_shim_source  # noqa: E402
 from agent_voice_input.platform_wsl import list_win_shim_sources, read_win_shim_source  # noqa: E402
-from agent_voice_input.refiner import BaseRefiner, RefinerResult, _InstanceKeepAlivePool  # noqa: E402
+from agent_voice_input.refiner_core import BaseRefiner, RefinerResult  # noqa: E402
+from agent_voice_input.refiner_responses import _InstanceKeepAlivePool  # noqa: E402
 from agent_voice_input.session_ctx import SessionMatch, SessionTracker  # noqa: E402
 
 

@@ -29,7 +29,8 @@ from agent_voice_input.daemon_pipeline import (  # noqa: E402
     run_probe_route_request,
 )
 from agent_voice_input.platform_common import ForegroundWindow, PasteOutcome  # noqa: E402
-from agent_voice_input.refiner import BaseRefiner, OpenAICompatibleRefiner, RefinerResult  # noqa: E402
+from agent_voice_input.refiner import OpenAICompatibleRefiner  # noqa: E402
+from agent_voice_input.refiner_core import BaseRefiner, RefinerResult  # noqa: E402
 from agent_voice_input.session_ctx import SessionMatch, SessionSnapshot, SessionTracker  # noqa: E402
 
 

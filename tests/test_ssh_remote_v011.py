@@ -49,7 +49,7 @@ from agent_voice_input.config import (  # noqa: E402
 )
 from agent_voice_input.daemon import VoiceInputDaemon, create_platform, run_pipeline_once  # noqa: E402
 from agent_voice_input.platform_wsl import ForegroundWindow, PasteOutcome  # noqa: E402
-from agent_voice_input.refiner import BaseRefiner, RefinerResult  # noqa: E402
+from agent_voice_input.refiner_core import BaseRefiner, RefinerResult  # noqa: E402
 from agent_voice_input.remote_ssh import (  # noqa: E402
     RemoteSshManager,
     build_probe_stdin_payload,

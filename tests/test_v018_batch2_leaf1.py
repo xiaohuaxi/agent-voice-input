@@ -61,11 +61,9 @@ from agent_voice_input.prompts import (
     SINGLE_HOP_SYSTEM_PROMPT,
     append_extra_instructions,
 )
-from agent_voice_input.refiner import (
-    AgyRefiner,
-    CodexRefiner,
-    resolve_refiner_prompt,
-)
+from agent_voice_input.refiner_agy import AgyRefiner
+from agent_voice_input.refiner_core import resolve_refiner_prompt
+from agent_voice_input.refiner_responses import CodexRefiner
 from agent_voice_input.session_ctx import SessionSnapshot, SessionState, SessionTracker
 
 
@@ -291,7 +289,7 @@ class TestD4ExtraInstructions(unittest.TestCase):
                     agy_seen_prompts.append(str(kw.get("prompt_text", "")))
                     return "agy cleaned", "conv-1", "flash", (10, 0, 5, 0), 12
 
-                with mock.patch("agent_voice_input.refiner.find_agy_bin", return_value="/usr/bin/agy"):
+                with mock.patch("agent_voice_input.refiner_agy.find_agy_bin", return_value="/usr/bin/agy"):
                     with mock.patch.object(agy_ref, "_run_acp_session", side_effect=_fake_run_acp_session):
                         res_agy = agy_ref.refine("口述草稿", mode="agent")
                 self.assertEqual(res_agy.text, "agy cleaned")

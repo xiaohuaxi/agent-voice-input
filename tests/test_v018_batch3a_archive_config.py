@@ -68,7 +68,7 @@ from agent_voice_input.diagnose import (  # noqa: E402
     format_live_diagnostics_markdown,
 )
 from agent_voice_input.platform_common import ForegroundWindow, PasteOutcome  # noqa: E402
-from agent_voice_input.refiner import BaseRefiner, NoopRefiner, RefinerResult  # noqa: E402
+from agent_voice_input.refiner_core import BaseRefiner, NoopRefiner, RefinerResult  # noqa: E402
 from agent_voice_input.session_ctx import SessionTracker  # noqa: E402
 
 

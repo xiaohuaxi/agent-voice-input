@@ -45,9 +45,9 @@ from agent_voice_input.diagnose import (  # noqa: E402
 from agent_voice_input.http_transport import HttpResponse  # noqa: E402
 from agent_voice_input.llm_common import AsrContext, AsrResult  # noqa: E402
 from agent_voice_input.platform_common import ForegroundWindow  # noqa: E402
-from agent_voice_input.refiner import (  # noqa: E402
+from agent_voice_input.refiner import OpenAICompatibleRefiner  # noqa: E402
+from agent_voice_input.refiner_core import (  # noqa: E402
     BaseRefiner,
-    OpenAICompatibleRefiner,
     RefinerResult,
     attach_single_hop_context,
     build_refiner_context_chunks,
@@ -2301,7 +2301,7 @@ class TestColdStartUpgradeCommit1(unittest.TestCase):
         self.assertEqual(rp_mod.slice_prior_turns_tail([("user", "HELLO_WORLD")], max_chars=11), [("user", "D")])
 
         # 3) Reserved boundary tag neutralization expansion accounted for on raw char boundaries
-        from agent_voice_input.refiner import format_prior_session_reference_chunk
+        from agent_voice_input.refiner_core import format_prior_session_reference_chunk
 
         tag_heavy = "<session_reference_log>alpha</session_reference_log>" * 400
         w_small = 10_000
@@ -4285,7 +4285,7 @@ class TestCommit4S1AndDualStageHotwords(unittest.TestCase):
         from agent_voice_input import asr_base as ap
         from agent_voice_input import daemon_pipeline as dp
         from agent_voice_input import hotwords as hw_mod
-        from agent_voice_input import refiner as ref_mod
+        from agent_voice_input import refiner_core as ref_mod
         from agent_voice_input import session_ctx as sc
         from agent_voice_input.llm_common import AsrContext
 
@@ -5062,7 +5062,7 @@ class TestR1ColdReviewFixes(unittest.TestCase):
             self.assertEqual(rem_turns, expected)
 
     def test_08_prior_plus_current_chunk_accounts_for_tag_escaping_expansion(self) -> None:
-        from agent_voice_input import refiner as ref_mod
+        from agent_voice_input import refiner_core as ref_mod
         from agent_voice_input import session_ctx as sc
 
         w = 2000
@@ -5197,7 +5197,7 @@ class TestR1ColdReviewFixes(unittest.TestCase):
 
     def test_11_protocol_echo_skills_subsection_and_single_hop_tail_vocab(self) -> None:
         from agent_voice_input import asr_base as ap_mod
-        from agent_voice_input import refiner as ref_mod
+        from agent_voice_input import refiner_core as ref_mod
 
         # Stage 2: standalone skills subsection echo is caught, user literal is preserved
         self.assertTrue(
@@ -5941,7 +5941,7 @@ class TestR2ColdReviewFixes(unittest.TestCase):
 
     def test_r2_09_budget_and_render_use_identical_normalizer_at_exact_boundary(self) -> None:
         from agent_voice_input import llm_common as lc_mod
-        from agent_voice_input import refiner as ref_mod
+        from agent_voice_input import refiner_core as ref_mod
         from agent_voice_input import session_ctx as sc
 
         # Tier-1 branch coverage for empty/lenticular-only input
@@ -6542,7 +6542,7 @@ class TestR3ColdReviewFixes(unittest.TestCase):
         )
 
     def test_r3_10_prior_half_window_slicing_strips_lenticular_before_tag_escape(self) -> None:
-        from agent_voice_input import refiner as ref_mod
+        from agent_voice_input import refiner_core as ref_mod
 
         max_chars = 5000
         half_cap = max_chars // 2  # 2500
@@ -7604,7 +7604,7 @@ class TestR6ColdReviewFixes(unittest.TestCase):
             build_pipeline_summary,
             run_pipeline_once,
         )
-        from agent_voice_input.refiner import BaseRefiner, RefinerResult
+        from agent_voice_input.refiner_core import BaseRefiner, RefinerResult
 
         class _StaticPriorTracker(SessionTracker):
             def __init__(self, prior_chunk: str, prior_hw: list[str], *, home: Path) -> None:

@@ -29,7 +29,7 @@ from agent_voice_input.platform_common import (
 from agent_voice_input.platform_linux import LinuxPlatform, _generate_sine_pcm16
 from agent_voice_input.platform_macos import MacOSPlatform, _FrontmostProbeResult
 from agent_voice_input.platform_wsl import WslPlatform
-from agent_voice_input.refiner import RefinerResult
+from agent_voice_input.refiner_core import RefinerResult
 
 
 def _make_valid_wav() -> bytes:

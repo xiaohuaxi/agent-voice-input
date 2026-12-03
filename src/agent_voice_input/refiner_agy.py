@@ -1,0 +1,2064 @@
+"""Local Antigravity CLI (``agy acp``) Stage 2 refiner implementation."""
+
+from __future__ import annotations
+
+from collections import OrderedDict
+from dataclasses import dataclass, field, replace
+import hashlib
+import json
+import logging
+import os
+from pathlib import Path
+import queue
+import random
+import re
+import selectors
+import signal
+import stat
+import subprocess
+import threading
+import time
+from typing import Any, Callable, Mapping, Sequence
+import uuid
+
+from . import __version__
+from ._remote_probe import (
+    PRIOR_SESSION_PREFIX,
+    PRIOR_SESSION_SUFFIX,
+    SESSION_REF_HEADER_BODY,
+    SESSION_REF_SUFFIX,
+)
+from .config import (
+    Config,
+    ConfigError,
+    ProviderCredentials,
+    ensure_secure_dir,
+    find_agy_bin,
+    get_runtime_dir,
+    redact_secrets,
+    resolve_credentials,
+    validate_effort_value,
+)
+from .http_transport import CancelToken, _combine_cancel_check, make_rate_pacer_key
+from .llm_common import AsrResult, _EMPTY_USAGE, _TokenUsageTuple, _opt_int
+from .refiner_core import (
+    BaseRefiner,
+    NoopRefiner,
+    RefinerResult,
+    _RefinerAttemptError,
+    _agy_group_alive,
+    _cancel_fallback_kind,
+    _fallback_result,
+    _is_vocab_hints_block,
+    _measure_session_context_blocks,
+    _ms,
+    _run_refiner_retry_loop,
+    _unpack,
+    build_final_refiner_block,
+    build_refiner_request_blocks,
+    effective_refiner_timeout_sec,
+    format_session_reference_chunk,
+    resolve_refiner_prompt,
+)
+from .session_ctx import SessionTracker
+
+logger = logging.getLogger(__name__)
+_AGY_AGENT_NAME = "avi-refiner"
+_AGY_PROMPT_PREFIX = "[avi-refiner]\n"
+_AGY_AGENT_MD_CONTENT = (
+    "---\n"
+    "name: avi-refiner\n"
+    "description: Stateless text-only voice transcript refiner with zero tools.\n"
+    "inheritCustomizations: false\n"
+    "excludeDefaultComponents: true\n"
+    "subagent: false\n"
+    "tools: []\n"
+    "---\n"
+    "You are a stateless, non-conversational voice-dictation text editor with zero tools. "
+    "Do NOT deliberate, analyze rules, or plan answers in internal reasoning—output the cleaned text directly and immediately.\n"
+)
+_AGY_ENV_KEEP: frozenset[str] = frozenset(
+    {
+        "HOME",
+        "PATH",
+        "USER",
+        "LOGNAME",
+        "SHELL",
+        "LANG",
+        "TMPDIR",
+        "TERM",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "NO_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
+        "no_proxy",
+        "SSL_CERT_FILE",
+        "SSL_CERT_DIR",
+        "NODE_EXTRA_CA_CERTS",
+        "GEMINI_API_KEY",
+        "GOOGLE_GEMINI_BASE_URL",
+        "GOOGLE_APPLICATION_CREDENTIALS",
+        "GOOGLE_CLOUD_PROJECT",
+        "GOOGLE_CLOUD_LOCATION",
+        "CLOUDSDK_CONFIG",
+    }
+)
+_AGY_ENV_PREFIXES: tuple[str, ...] = (
+    "AGY_",
+    "ANTIGRAVITY_",
+    "GEMINI_",
+    "GOOGLE_",
+    "XDG_",
+    "LC_",
+)
+_AGY_INTERNAL_TOOLS: frozenset[str] = frozenset({"manage_task", "finish"})
+_AGY_EFFORT_SUFFIXES: tuple[str, ...] = ("low", "medium", "high", "xhigh", "extra", "max")
+_AGY_FILTER_NOTICE = "This request was blocked by Gemini's filters"
+_AGY_REFUSAL_STOPS: frozenset[str] = frozenset({"refusal", "safety", "content_filter"})
+_AGY_KNOWN_ERROR_STOPS: frozenset[str] = frozenset({"max_tokens", "cancelled", "max_turn_requests"})
+_AGY_ERROR_LINE_RE = re.compile(r"AGY_ERROR:\s*(\{.*\})\s*$", re.M)
+_AGY_PRINT_TIMEOUT_RE = re.compile(r"print timeout after \S+ with turn in progress")
+_AGY_RESUME_MISS_RE = re.compile(
+    r"(?:session|conversation).*(?:not found|invalid|unknown|missing|expired)", re.I
+)
+_AGY_NON_RETRYABLE_SOURCES: frozenset[str] = frozenset(
+    {
+        "denied",
+        "tool",
+        "filtered",
+        "refusal",
+        "config",
+        "missing_cli",
+        "max_tokens",
+        "max_turn_requests",
+        "cancelled",
+        "payload_too_large",
+    }
+)
+
+# Hard UTF-8 byte ceiling per single ACP ``session/prompt`` text payload.
+# ``agy acp`` silently truncates wrapped prompts past 192,000 UTF-8 bytes; 175,000 leaves
+# ~17 KB headroom for first-turn framing while preserving recent history and the tail draft.
+_AGY_MAX_PROMPT_BYTES = 175_000
+_AGY_HEAD_CUT_OMITTED_MARKER = "[… earlier part of this log omitted …]\n"
+_AGY_MIN_HEAD_CUT_BODY_BYTES = 2048
+_AGY_MAX_THREADS = 64
+_AGY_MAX_LOADED_SESSIONS = 64
+
+# 60 min idle TTL avoids frequent cold-boot stalls across work/thinking gaps; sleep/shutdown/errors still stop worker immediately.
+_AGY_IDLE_TTL_SEC: float = 3600.0
+_AGY_SESSION_REF_PREFIX = f'<session_reference_log read_only="true">\n{SESSION_REF_HEADER_BODY}'
+
+
+def _agy_head_cut_reference_block(block: str, max_bytes: int) -> str:
+    """Head-cut a wrapped session/prior reference block to fit within ``max_bytes`` UTF-8 bytes.
+
+    Only blocks with a recognized ``<session_reference_log>`` or ``<prior_session_reference>``
+    envelope are eligible. Returns ``""`` when the envelope is unrecognized or fewer than
+    ``_AGY_MIN_HEAD_CUT_BODY_BYTES`` remain for the body after envelope + omission marker.
+    """
+    if max_bytes <= 0:
+        return ""
+    prefix = ""
+    suffix = ""
+    for cand_pre, cand_suf in (
+        (_AGY_SESSION_REF_PREFIX, SESSION_REF_SUFFIX),
+        (PRIOR_SESSION_PREFIX, PRIOR_SESSION_SUFFIX),
+    ):
+        if (
+            block.startswith(cand_pre)
+            and block.endswith(cand_suf)
+            and len(block) >= len(cand_pre) + len(cand_suf)
+        ):
+            prefix, suffix = cand_pre, cand_suf
+            break
+    if not prefix:
+        return ""
+    body = block[len(prefix) : len(block) - len(suffix)]
+    if not body:
+        return ""
+    if len(block.encode("utf-8")) <= max_bytes:
+        return block
+    overhead_bytes = (
+        len(prefix.encode("utf-8"))
+        + len(_AGY_HEAD_CUT_OMITTED_MARKER.encode("utf-8"))
+        + len(suffix.encode("utf-8"))
+    )
+    body_budget = max_bytes - overhead_bytes
+    if body_budget < _AGY_MIN_HEAD_CUT_BODY_BYTES:
+        return ""
+    body_bytes = body.encode("utf-8")
+    cut_pos = len(body_bytes) - body_budget
+    tail_str = body_bytes[cut_pos:].decode("utf-8", errors="ignore")
+    already_turn_start = (
+        cut_pos >= 2
+        and body_bytes[cut_pos - 2 : cut_pos] == b"\n\n"
+        and tail_str.startswith("[")
+    )
+    if not already_turn_start:
+        half = len(tail_str) // 2
+        idx = tail_str.find("\n\n[", 0, half)
+        if idx != -1:
+            tail_str = tail_str[idx + 2 :]
+        elif not (cut_pos >= 1 and body_bytes[cut_pos - 1 : cut_pos] == b"\n"):
+            nl_idx = tail_str.find("\n", 0, half)
+            if nl_idx != -1:
+                tail_str = tail_str[nl_idx + 1 :]
+    if not tail_str.strip():
+        return ""
+    result = f"{prefix}{_AGY_HEAD_CUT_OMITTED_MARKER}{tail_str}{suffix}"
+    return result if len(result.encode("utf-8")) <= max_bytes else ""
+
+
+def _agy_fit_full_prompt(
+    sys_prompt: str,
+    context_blocks: Sequence[str],
+    final_block: str,
+    clean_draft: str,
+    max_bytes: int | None = None,
+) -> tuple[str, bool, bool, bool]:
+    """Assemble a cold-turn AGY prompt within ``max_bytes`` UTF-8 bytes.
+
+    Returns ``(prompt_text, kept_vocab, kept_prior, trimmed)`` where ``kept_vocab`` and
+    ``kept_prior`` indicate whether the emitted prompt includes a ``<vocabulary_hints>``
+    or ``<prior_session_reference>`` block. Raises non-retryable ``_AgyRpcError`` with
+    ``source="payload_too_large"`` if the required head + draft still exceeds ``max_bytes``.
+    """
+    limit = _AGY_MAX_PROMPT_BYTES if max_bytes is None else int(max_bytes)
+    head = f"{_AGY_PROMPT_PREFIX}{sys_prompt}"
+    eff_final = final_block
+    trimmed = False
+    base_bytes = len(f"{head}\n\n{eff_final}".encode("utf-8"))
+    if base_bytes > limit:
+        slim_final = build_final_refiner_block(clean_draft)
+        if slim_final != eff_final:
+            eff_final = slim_final
+            trimmed = True
+            base_bytes = len(f"{head}\n\n{eff_final}".encode("utf-8"))
+        if base_bytes > limit:
+            raise _AgyRpcError(
+                f"agy payload_too_large: required prompt exceeds {limit} UTF-8 bytes",
+                source="payload_too_large",
+            )
+
+    remaining = limit - base_bytes
+    vocab_blk: str | None = None
+    hist_blocks: Sequence[str] = context_blocks
+    if context_blocks and _is_vocab_hints_block(context_blocks[0]):
+        vocab_blk = context_blocks[0]
+        hist_blocks = context_blocks[1:]
+
+    kept_vocab = False
+    kept_prefix: list[str] = []
+    if vocab_blk is not None:
+        vocab_cost = len(vocab_blk.encode("utf-8")) + 2
+        if vocab_cost <= remaining:
+            kept_prefix.append(vocab_blk)
+            remaining -= vocab_cost
+            kept_vocab = True
+        else:
+            trimmed = True
+
+    kept_hist_rev: list[str] = []
+    for idx in range(len(hist_blocks) - 1, -1, -1):
+        blk = hist_blocks[idx]
+        cost = len(blk.encode("utf-8")) + 2
+        if cost <= remaining:
+            kept_hist_rev.append(blk)
+            remaining -= cost
+        else:
+            trimmed = True
+            cut_blk = _agy_head_cut_reference_block(blk, remaining - 2)
+            if cut_blk:
+                kept_hist_rev.append(cut_blk)
+                remaining -= len(cut_blk.encode("utf-8")) + 2
+            break
+    kept_hist_rev.reverse()
+
+    all_blocks = [*kept_prefix, *kept_hist_rev]
+    prompt_text = "\n\n".join((head, *all_blocks, eff_final))
+    kept_prior = any(b.startswith("<prior_session_reference") for b in kept_hist_rev)
+    return prompt_text, kept_vocab, kept_prior, trimmed
+
+
+def _agy_should_probe_session_list(init_res: Mapping[str, Any]) -> bool:
+    caps = init_res.get("agentCapabilities")
+    if isinstance(caps, Mapping):
+        sess_caps = caps.get("sessionCapabilities")
+        if not isinstance(sess_caps, Mapping):
+            sess_caps = caps.get("session_capabilities")
+        if isinstance(sess_caps, Mapping):
+            return "list" in sess_caps
+    return True
+
+
+def _extract_session_ref_body(block: str) -> str | None:
+    if (
+        block.startswith(_AGY_SESSION_REF_PREFIX)
+        and block.endswith(SESSION_REF_SUFFIX)
+        and len(block) >= len(_AGY_SESSION_REF_PREFIX) + len(SESSION_REF_SUFFIX)
+    ):
+        return block[len(_AGY_SESSION_REF_PREFIX) : len(block) - len(SESSION_REF_SUFFIX)]
+    return None
+
+
+def _compute_agy_context_delta(
+    prev_blocks: tuple[str, ...], cur_blocks: Sequence[str]
+) -> tuple[bool, list[str]]:
+    """Return ``(can_resume, delta_blocks)`` for stateful AGY conversation continuation.
+
+    Sealed prefix blocks (including any leading ``<vocabulary_hints>``,
+    ``<prior_session_reference>``, and sealed 50K chunks) must match byte-for-byte; only
+    the previously sent trailing ``<session_reference_log>`` chunk may grow append-only at
+    a newline boundary (plus any newly opened chunks after it).
+    """
+    prev_has_vocab = bool(prev_blocks and _is_vocab_hints_block(prev_blocks[0]))
+    cur_has_vocab = bool(cur_blocks and _is_vocab_hints_block(cur_blocks[0]))
+    if cur_has_vocab and not prev_has_vocab:
+        return False, []
+    n_prev = len(prev_blocks)
+    if n_prev == 0:
+        return True, list(cur_blocks)
+    if len(cur_blocks) < n_prev:
+        return False, []
+    if tuple(cur_blocks[: n_prev - 1]) != prev_blocks[:-1]:
+        return False, []
+
+    prev_last = prev_blocks[-1]
+    cur_same = cur_blocks[n_prev - 1]
+    if cur_same == prev_last:
+        return True, list(cur_blocks[n_prev:])
+
+    prev_body = _extract_session_ref_body(prev_last)
+    cur_body = _extract_session_ref_body(cur_same)
+    if prev_body is None or cur_body is None or not cur_body.startswith(prev_body):
+        return False, []
+
+    tail_added = cur_body[len(prev_body) :]
+    if not tail_added.startswith("\n"):
+        return False, []
+
+    delta: list[str] = []
+    if formatted_tail := format_session_reference_chunk(tail_added):
+        delta.append(formatted_tail)
+    delta.extend(cur_blocks[n_prev:])
+    return True, delta
+
+
+class _AgyRpcError(RuntimeError):
+    def __init__(self, message: str, *, source: str) -> None:
+        super().__init__(message)
+        self.source = source
+
+
+@dataclass
+class _AgyThreadState:
+    conversation_id: str = ""
+    turn_count: int = 0
+    sent_blocks: tuple[str, ...] = ()
+    model: str = ""
+    effort: str = ""
+    prompt_hash: str = ""
+    has_prior: bool = False
+    lock: threading.Lock = field(default_factory=threading.Lock)
+
+
+def _agy_child_env(env: Mapping[str, str]) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for k, v in env.items():
+        if k in ("BASH_ENV", "ENV", "PROMPT_COMMAND", "PYTHONSTARTUP"):
+            continue
+        if k in _AGY_ENV_KEEP or k.startswith(_AGY_ENV_PREFIXES):
+            out[k] = v
+    return out
+
+
+def _agy_select_reject_option_id(options: Any) -> str | None:
+    if not isinstance(options, list):
+        return None
+    valid: list[tuple[str, str]] = []
+    for opt in options:
+        if not isinstance(opt, Mapping):
+            continue
+        oid = opt.get("optionId")
+        kind = opt.get("kind")
+        if not isinstance(oid, str) or not oid.strip() or not isinstance(kind, str) or not kind.strip():
+            continue
+        k_low = kind.strip().lower()
+        o_low = oid.strip().lower()
+        if "allow" in k_low or "allow" in o_low:
+            continue
+        valid.append((oid, k_low))
+    for target in ("reject_once", "reject_always"):
+        for oid, k_low in valid:
+            if k_low == target:
+                return oid
+    return None
+
+
+def _agy_config_entry(config_options: Any, cid: str) -> Mapping[str, Any] | None:
+    for item in config_options or ():
+        if isinstance(item, Mapping) and item.get("id") == cid:
+            return item
+    return None
+
+
+def _agy_option_values(entry: Mapping[str, Any] | None) -> list[str]:
+    if not isinstance(entry, Mapping):
+        return []
+    return [
+        val
+        for opt in (entry.get("options") or ())
+        if isinstance(opt, Mapping) and isinstance((val := opt.get("value")), str) and val
+    ]
+
+
+def _agy_canonical_effort_token(raw: str) -> str:
+    low = raw.strip().lower()
+    if low in ("none", "minimal"):
+        return "low"
+    if low in ("max", "extra"):
+        return "xhigh"
+    return low
+
+
+def _agy_match_model(requested_model: str, available_models: Sequence[str]) -> tuple[str | None, str | None]:
+    if not requested_model.strip():
+        return None, None
+    req = requested_model.strip().lower()
+    if not available_models:
+        raise _AgyRpcError("agy ACP returned an empty model list", source="config")
+    exact = [m for m in available_models if m.lower() == req]
+    if len(exact) == 1:
+        return exact[0], None
+    base, sep, suffix = req.rpartition("-")
+    if sep and base and suffix in _AGY_EFFORT_SUFFIXES:
+        exact_base = [m for m in available_models if m.lower() == base]
+        if len(exact_base) == 1:
+            return exact_base[0], suffix
+    raise _AgyRpcError(
+        f"unknown agy model {requested_model!r} (available: {', '.join(available_models)})",
+        source="config",
+    )
+
+
+_AGY_EFFORT_ORDER: tuple[str, ...] = ("none", "minimal", "low", "medium", "high", "xhigh", "extra")
+
+
+def _agy_match_effort(
+    target_model: str | None,
+    effort: str,
+    *,
+    effort_explicit: bool,
+    implied_effort: str | None,
+    config_options: Sequence[Any],
+) -> str | None:
+    req_e = (effort or "").strip().lower()
+    is_passthrough = req_e in ("", "default")
+    explicit_concrete = None if is_passthrough else req_e
+    if effort_explicit and explicit_concrete and implied_effort:
+        if _agy_canonical_effort_token(explicit_concrete) != _agy_canonical_effort_token(implied_effort):
+            raise _AgyRpcError(
+                f"agy model {target_model!r} suffix effort {implied_effort!r} conflicts with refiner.effort={effort!r}",
+                source="config",
+            )
+    if effort_explicit and explicit_concrete:
+        desired: str | None = explicit_concrete
+    elif implied_effort:
+        desired = implied_effort
+    else:
+        desired = explicit_concrete
+
+    tl_entry = _agy_config_entry(config_options, "thought_level")
+    tl_values = _agy_option_values(tl_entry)
+    if not tl_values:
+        if desired is None or desired == "none":
+            return None
+        if target_model and target_model.lower().endswith(f"-{desired}"):
+            return None
+        if not effort_explicit and not implied_effort:
+            return None
+        raise _AgyRpcError(
+            f"agy model {target_model or '<default>'!r} does not support effort {desired!r}",
+            source="config",
+        )
+    if desired is None:
+        return None
+    if desired == "none":
+        for lvl in _AGY_EFFORT_ORDER:
+            if lvl in tl_values:
+                return lvl
+        return tl_values[0]
+    cand = _agy_canonical_effort_token(desired)
+    if cand == "xhigh" and "extra" in tl_values and "xhigh" not in tl_values:
+        cand = "extra"
+    if cand not in tl_values:
+        raise _AgyRpcError(
+            f"agy model {target_model or '<default>'!r} does not accept effort {desired!r} "
+            f"(available: {', '.join(tl_values)})",
+            source="config",
+        )
+    return cand
+
+
+def _agy_convert_usage(raw_usage: Any) -> _TokenUsageTuple:
+    if not isinstance(raw_usage, Mapping) or not raw_usage:
+        return _EMPTY_USAGE
+    uncached_in = _opt_int(raw_usage.get("inputTokens"))
+    cached_read = _opt_int(raw_usage.get("cachedReadTokens"))
+    out_tok = _opt_int(raw_usage.get("outputTokens"))
+    thought_tok = _opt_int(raw_usage.get("thoughtTokens"))
+    total_in = (uncached_in + (cached_read or 0)) if uncached_in is not None else None
+    if total_in is None and cached_read is None and out_tok is None and thought_tok is None:
+        return _EMPTY_USAGE
+    return (total_in, cached_read, out_tok, thought_tok or 0)
+
+
+_AGY_SAFE_ERR_CODE_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,48}$")
+
+
+def _agy_safe_code(val: Any) -> str:
+    if isinstance(val, int) and not isinstance(val, bool):
+        return str(val)
+    if isinstance(val, str):
+        s = val.strip()
+        if s and _AGY_SAFE_ERR_CODE_RE.match(s):
+            return s
+    return ""
+
+
+def _agy_is_exact_filter_notice(text: str) -> bool:
+    s = text.strip()
+    return s == _AGY_FILTER_NOTICE or s == f"{_AGY_FILTER_NOTICE}."
+
+
+def _agy_check_filter_and_refusal(
+    texts: Sequence[str],
+    *,
+    stop_reason: Any = None,
+    edata: Any = None,
+) -> None:
+    if any(_agy_is_exact_filter_notice(t) for t in texts if t):
+        raise _AgyRpcError(
+            "Gemini safety filter blocked the agy reply",
+            source="filtered",
+        )
+    is_refusal = str(stop_reason or "").strip().lower() in _AGY_REFUSAL_STOPS
+    if not is_refusal and isinstance(edata, Mapping):
+        is_refusal = any(
+            str(edata.get(k) or "").strip().lower() in _AGY_REFUSAL_STOPS
+            for k in ("stopReason", "stop_reason", "finishReason", "finish_reason", "status", "reason")
+        )
+    if is_refusal:
+        raise _AgyRpcError("agy refused the refinement turn", source="refusal")
+
+
+def _agy_safe_stderr_summary(stderr_text: str) -> str:
+    """Extract only validated short structured error codes from ``AGY_ERROR`` (never free-text messages)."""
+    m = _AGY_ERROR_LINE_RE.search(stderr_text)
+    if not m:
+        return ""
+    try:
+        parsed = json.loads(m.group(1))
+    except ValueError:
+        return ""
+    if not isinstance(parsed, Mapping):
+        return ""
+    parts: list[str] = []
+    if code := _agy_safe_code(parsed.get("code")):
+        parts.append(f"code={code}")
+    if etype := _agy_safe_code(parsed.get("type") or parsed.get("status")):
+        parts.append(f"type={etype}")
+    return ", ".join(parts)
+
+
+def _agy_stop_process_group(proc: subprocess.Popen[str], *, fast: bool = False) -> None:
+    pgid = proc.pid
+    if not fast and proc.poll() is None:
+        try:
+            if proc.stdin is not None and not proc.stdin.closed:
+                proc.stdin.close()
+        except OSError:
+            pass
+        grace_dl = time.monotonic() + 0.3
+        while time.monotonic() < grace_dl:
+            if proc.poll() is not None and not _agy_group_alive(pgid):
+                break
+            time.sleep(0.02)
+    stages = (
+        ((signal.SIGTERM, 0.15), (signal.SIGKILL, 1.0))
+        if fast
+        else ((signal.SIGINT, 0.3), (signal.SIGTERM, 0.5), (signal.SIGKILL, 1.0))
+    )
+    for sig, wait_s in stages:
+        if proc.poll() is not None and not _agy_group_alive(pgid):
+            break
+        try:
+            os.killpg(pgid, sig)
+        except (ProcessLookupError, PermissionError):
+            pass
+        dl = time.monotonic() + wait_s
+        while time.monotonic() < dl:
+            if proc.poll() is not None and not _agy_group_alive(pgid):
+                break
+            time.sleep(0.02)
+    try:
+        proc.wait(timeout=1.0)
+    except subprocess.TimeoutExpired:  # pragma: no cover - unkillable D-state process
+        pass
+
+
+def _agy_close_pipes(proc: subprocess.Popen[str]) -> None:
+    for pipe in (proc.stdin, proc.stdout, proc.stderr):
+        if pipe is not None:
+            try:
+                pipe.close()
+            except OSError:
+                pass
+
+
+def _agy_acquire_lock_until(
+    lock: threading.Lock,
+    deadline: float,
+    clock_fn: Callable[[], float],
+    is_aborted: Callable[[], bool],
+) -> str:
+    """Acquire ``lock`` within ``deadline``; returns ``""``, ``"timeout"``, or ``"cancelled"``."""
+    while True:
+        if is_aborted():
+            return "cancelled"
+        rem = deadline - clock_fn()
+        if rem <= 0:
+            return "timeout"
+        if lock.acquire(timeout=min(0.05, max(0.0, rem))):
+            if is_aborted():
+                lock.release()
+                return "cancelled"
+            return ""
+        if is_aborted():
+            return "cancelled"
+
+
+class _AgyWorker:
+    """Single reusable ``agy acp`` subprocess with background stdout/stderr reader threads."""
+
+    def __init__(
+        self,
+        *,
+        agy_bin: str,
+        workdir: Path,
+        proc: subprocess.Popen[str],
+        on_stopped: Callable[[subprocess.Popen[str]], None],
+    ) -> None:
+        assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
+        self.agy_bin = agy_bin
+        self.workdir = workdir
+        self.proc = proc
+        self.stdin_fd = proc.stdin.fileno()
+        os.set_blocking(self.stdin_fd, False)
+        self.events: queue.Queue[tuple[str, Any]] = queue.Queue()
+        self.stderr_lines: list[str] = []
+        self.stderr_lock = threading.Lock()
+        self.next_req_id = 1
+        self.loaded_sessions: OrderedDict[str, tuple[str, str, str]] = OrderedDict()
+        self.closed = False
+        self._stopped = False
+        self._stop_lock = threading.Lock()
+        self._on_stopped = on_stopped
+        self.t_out = threading.Thread(target=self._stdout_reader, daemon=True)
+        self.t_err = threading.Thread(target=self._stderr_reader, daemon=True)
+        self.t_out.start()
+        self.t_err.start()
+
+    def _stdout_reader(self) -> None:
+        assert self.proc.stdout is not None
+        try:
+            for line in self.proc.stdout:
+                self.events.put(("stdout", line))
+        except (OSError, ValueError):
+            pass
+        finally:
+            try:
+                self.proc.stdout.close()
+            except OSError:
+                pass
+            self.events.put(("eof", None))
+
+    def _stderr_reader(self) -> None:
+        assert self.proc.stderr is not None
+        try:
+            for line in self.proc.stderr:
+                with self.stderr_lock:
+                    self.stderr_lines.append(line)
+                    if len(self.stderr_lines) > 200:
+                        del self.stderr_lines[:100]
+        except (OSError, ValueError):
+            pass
+        finally:
+            try:
+                self.proc.stderr.close()
+            except OSError:
+                pass
+
+    def is_alive(self) -> bool:
+        return not self.closed and self.proc.poll() is None
+
+    def stderr_text(self) -> str:
+        with self.stderr_lock:
+            return "".join(self.stderr_lines)
+
+    def clear_stderr(self) -> None:
+        with self.stderr_lock:
+            self.stderr_lines.clear()
+
+    def drain_idle_events(self) -> bool:
+        """Drop stale idle messages; return False if the worker hit EOF or was cancelled."""
+        while True:
+            try:
+                ev_type, _ = self.events.get_nowait()
+            except queue.Empty:
+                return self.is_alive()
+            if ev_type in ("eof", "cancelled"):
+                return False
+
+    def alloc_req_id(self) -> int:
+        rid = self.next_req_id
+        self.next_req_id += 1
+        return rid
+
+    def record_loaded_session(self, sid: str, req_model: str, eff_key: str, res_model: str) -> None:
+        self.loaded_sessions[sid] = (req_model, eff_key, res_model)
+        self.loaded_sessions.move_to_end(sid)
+        while len(self.loaded_sessions) > _AGY_MAX_LOADED_SESSIONS:
+            self.loaded_sessions.popitem(last=False)
+
+    def abort(self) -> None:
+        self.closed = True
+        self.events.put(("cancelled", None))
+        if self.proc.poll() is None:
+            try:
+                os.killpg(self.proc.pid, signal.SIGTERM)
+            except (ProcessLookupError, PermissionError):
+                pass
+
+    def stop(self, *, fast: bool = False) -> None:
+        self.closed = True
+        self.events.put(("cancelled", None))
+        if fast and self.proc.poll() is None:
+            try:
+                os.killpg(self.proc.pid, signal.SIGTERM)
+            except (ProcessLookupError, PermissionError):
+                pass
+        with self._stop_lock:
+            if self._stopped:
+                return
+            self._stopped = True
+            try:
+                _agy_stop_process_group(self.proc, fast=fast)
+            finally:
+                if self.proc.stdin is not None:
+                    try:
+                        self.proc.stdin.close()
+                    except OSError:
+                        pass
+                cur_th = threading.current_thread()
+                if self.t_out is not cur_th:
+                    self.t_out.join(timeout=0.5)
+                if self.t_err is not cur_th:
+                    self.t_err.join(timeout=0.5)
+                if not self.t_out.is_alive() and self.proc.stdout is not None:
+                    try:
+                        self.proc.stdout.close()
+                    except OSError:
+                        pass
+                if not self.t_err.is_alive() and self.proc.stderr is not None:
+                    try:
+                        self.proc.stderr.close()
+                    except OSError:
+                        pass
+                self._on_stopped(self.proc)
+
+
+class AgyRefiner(BaseRefiner):
+    """Stage 2 text refiner backed by local Antigravity CLI (``agy acp``) with zero tools."""
+
+    provider_name = "agy"
+
+    def __init__(
+        self,
+        cfg: Config,
+        creds: ProviderCredentials | None = None,
+        *,
+        env: Mapping[str, str] | None = None,
+        runtime_dir: Path | None = None,
+        clock_fn: Callable[[], float] = time.monotonic,
+        sleep_fn: Callable[[float], None] = time.sleep,
+        rand_fn: Callable[[], float] = random.random,
+        idle_ttl_sec: float = _AGY_IDLE_TTL_SEC,
+    ) -> None:
+        self.cfg = cfg
+        self.env: Mapping[str, str] = os.environ if env is None else env
+        self.creds = creds or resolve_credentials(cfg, self.env)
+        self._runtime_dir = runtime_dir
+        self.clock_fn, self.sleep_fn, self.rand_fn = clock_fn, sleep_fn, rand_fn
+        self._idle_ttl_sec = max(0.0, float(idle_ttl_sec))
+        self._closed = False
+        self._threads_lock = threading.Lock()
+        self._threads: OrderedDict[tuple[str, str], _AgyThreadState] = OrderedDict()
+        self._procs_lock = threading.Lock()
+        self._active_procs: set[subprocess.Popen[str]] = set()
+        self._workdir_lock = threading.Lock()
+        self._worker_lock = threading.Lock()
+        self._state_lock = threading.Lock()
+        self._worker: _AgyWorker | None = None
+        self._worker_busy = False
+        self._worker_is_prewarm = False
+        self._idle_timer: threading.Timer | None = None
+        self._idle_gen = 0
+        self._prewarm_active = 0
+        self._prewarm_threads: set[threading.Thread] = set()
+
+    def _ensure_agent_workdir(self) -> Path:
+        with self._workdir_lock:
+            base_rt = self._runtime_dir if self._runtime_dir is not None else get_runtime_dir(self.env)
+            ensure_secure_dir(base_rt)
+            workdir = ensure_secure_dir(base_rt / "agy-refiner")
+            agents_root = ensure_secure_dir(workdir / ".agents")
+            agents_dir = ensure_secure_dir(agents_root / "agents")
+            agent_md = agents_dir / f"{_AGY_AGENT_NAME}.md"
+            try:
+                st = os.lstat(agent_md)
+            except FileNotFoundError:
+                st = None
+            if st is not None:
+                if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+                    raise ConfigError(f"unsafe agy agent file (not a regular file): {agent_md}")
+                try:
+                    if (
+                        agent_md.read_text(encoding="utf-8") == _AGY_AGENT_MD_CONTENT
+                        and (st.st_mode & 0o777) == 0o600
+                    ):
+                        return workdir
+                except OSError:
+                    pass
+            tmp_path = agents_dir / f".{_AGY_AGENT_NAME}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
+            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+            fd = os.open(str(tmp_path), flags, 0o600)
+            try:
+                os.fchmod(fd, 0o600)
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    fh.write(_AGY_AGENT_MD_CONTENT)
+                os.replace(tmp_path, agent_md)
+            except BaseException:
+                try:
+                    tmp_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                raise
+            return workdir
+
+    def _get_thread_state(self, key: tuple[str, str]) -> _AgyThreadState:
+        with self._threads_lock:
+            state = self._threads.get(key)
+            if state is not None:
+                self._threads.move_to_end(key)
+                return state
+            state = _AgyThreadState()
+            self._threads[key] = state
+            while len(self._threads) > _AGY_MAX_THREADS:
+                self._threads.popitem(last=False)
+            return state
+
+    def _spawn_worker(self, *, agy_bin: str, workdir: Path) -> _AgyWorker:
+        cmd = [
+            agy_bin,
+            "acp",
+            "--agent",
+            _AGY_AGENT_NAME,
+            "--include-default-customizations=false",
+        ]
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                cwd=str(workdir),
+                env=_agy_child_env(self.env),
+                start_new_session=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                bufsize=1,
+            )
+        except FileNotFoundError:
+            raise _AgyRpcError(f"{agy_bin} CLI not found", source="missing_cli") from None
+
+        with self._procs_lock:
+            closed = self._closed
+            if not closed:
+                self._active_procs.add(proc)
+        if closed:
+            try:
+                _agy_stop_process_group(proc, fast=True)
+            finally:
+                _agy_close_pipes(proc)
+            raise _AgyRpcError("agy refiner closed", source="cancelled")
+
+        def _on_stopped(p: subprocess.Popen[str]) -> None:
+            with self._procs_lock:
+                self._active_procs.discard(p)
+
+        try:
+            return _AgyWorker(agy_bin=agy_bin, workdir=workdir, proc=proc, on_stopped=_on_stopped)
+        except BaseException:
+            try:
+                _agy_stop_process_group(proc, fast=True)
+            finally:
+                _agy_close_pipes(proc)
+                _on_stopped(proc)
+            raise
+
+    def _cancel_idle_timer_locked(self) -> None:
+        timer = self._idle_timer
+        self._idle_timer = None
+        self._idle_gen += 1
+        if timer is not None:
+            timer.cancel()
+
+    def _arm_idle_timer_locked(self) -> bool:
+        """Arm idle reaper timer under ``_state_lock``; return False if thread creation failed."""
+        self._cancel_idle_timer_locked()
+        if self._closed or self._worker is None or self._worker_busy or self._idle_ttl_sec <= 0:
+            return True
+        gen = self._idle_gen
+        timer = threading.Timer(self._idle_ttl_sec, self._on_idle_timeout, args=(gen,))
+        timer.daemon = True
+        timer.name = "avi-agy-idle-reaper"
+        try:
+            timer.start()
+        except Exception:
+            self._idle_timer = None
+            return False
+        self._idle_timer = timer
+        return True
+
+    def _on_idle_timeout(self, expected_gen: int) -> None:
+        with self._state_lock:
+            if self._idle_gen != expected_gen or self._worker_busy or self._worker is None:
+                return
+            worker = self._worker
+            self._worker = None
+            self._idle_timer = None
+        worker.stop(fast=False)
+
+    def _discard_worker(self, target: _AgyWorker | None = None, *, fast: bool = True) -> None:
+        with self._state_lock:
+            if target is None or self._worker is target:
+                worker = self._worker
+                self._worker = None
+            else:
+                worker = target
+        if worker is not None:
+            worker.stop(fast=fast)
+
+    def _run_acp_session(
+        self,
+        *,
+        agy_bin: str,
+        workdir: Path,
+        timeout_sec: float,
+        deadline: float | None = None,
+        prompt_text: str | None = None,
+        requested_model: str = "",
+        requested_effort: str = "",
+        effort_explicit: bool = False,
+        conversation_id: str = "",
+        is_cancelled: Callable[[], bool] | None = None,
+        cancel_token: CancelToken | None = None,
+        reuse_worker: bool = True,
+        track_loaded_session: bool = True,
+        warm_backend: bool = False,
+        thought_stats_out: list[int] | None = None,
+        on_prompt_dispatch: Callable[[], None] | None = None,
+    ) -> tuple[str, str, str, _TokenUsageTuple, int]:
+        """Run one ACP turn (reusing the warm ``agy acp`` worker when ``reuse_worker=True``)."""
+        t_start = time.monotonic()
+        timeout_s = max(0.0, float(timeout_sec))
+        eff_deadline = float(deadline) if deadline is not None else (t_start + timeout_s)
+        eff_cancelled = _combine_cancel_check(is_cancelled, cancel_token)
+        use_reusable = bool(reuse_worker)
+
+        def _is_aborted() -> bool:
+            return self._closed or (eff_cancelled is not None and eff_cancelled())
+
+        if _is_aborted():
+            raise _AgyRpcError("agy request cancelled before spawn", source="cancelled")
+        if eff_deadline - time.monotonic() <= 0:
+            raise _AgyRpcError(f"agy did not finish within {timeout_s:.1f}s", source="hard_timeout")
+        if prompt_text is not None and len(prompt_text.encode("utf-8")) > _AGY_MAX_PROMPT_BYTES:
+            raise _AgyRpcError(
+                f"agy payload_too_large: prompt exceeds {_AGY_MAX_PROMPT_BYTES} UTF-8 bytes",
+                source="payload_too_large",
+            )
+
+        worker: _AgyWorker | None = None
+        abort_hook_id = 0
+        emergency_kill = False
+        turn_ok = False
+        active_prompt_sid: str | None = None
+        text_chunks: list[str] = []
+        thought_chunks = 0
+        thought_chars = 0
+        tools_by_id: dict[str, dict[str, Any]] = {}
+        denied_calls: list[bool] = []
+
+        def _check_tools_and_denial() -> None:
+            if denied_calls:
+                raise _AgyRpcError(
+                    "agy ACP permission denied",
+                    source="denied",
+                )
+            bad = [c for c in tools_by_id.values() if c.get("name") and c.get("name") not in _AGY_INTERNAL_TOOLS]
+            if bad:
+                raise _AgyRpcError(
+                    "agy ACP blocked tool call",
+                    source="tool",
+                )
+
+        def _send_rpc(
+            payload: Mapping[str, Any],
+            *,
+            on_first_write: Callable[[], None] | None = None,
+        ) -> None:
+            if worker is None:
+                return
+            data = (json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8")
+            view = memoryview(data)
+            sent = 0
+            total = len(data)
+            sel = selectors.DefaultSelector()
+            with sel:
+                try:
+                    sel.register(worker.stdin_fd, selectors.EVENT_WRITE)
+                except (OSError, ValueError) as exc:
+                    if worker.proc.poll() is not None:
+                        return
+                    raise _AgyRpcError(f"agy stdin register failed: {exc}", source="protocol") from None
+                while sent < total:
+                    if _is_aborted():
+                        raise _AgyRpcError("agy request cancelled", source="cancelled")
+                    rem = eff_deadline - time.monotonic()
+                    if rem <= 0:
+                        raise _AgyRpcError(
+                            f"agy did not finish within {timeout_s:.1f}s", source="hard_timeout"
+                        )
+                    if worker.proc.poll() is not None:
+                        return
+                    ready = sel.select(timeout=min(0.05, max(0.0, rem)))
+                    if not ready:
+                        continue
+                    try:
+                        n = os.write(worker.stdin_fd, view[sent:])
+                    except (BlockingIOError, InterruptedError):
+                        continue
+                    except BrokenPipeError:
+                        return
+                    except OSError as exc:
+                        if worker.proc.poll() is not None:
+                            return
+                        raise _AgyRpcError(f"agy stdin write failed: {exc}", source="protocol") from None
+                    if n == 0:
+                        if worker.proc.poll() is not None:
+                            return
+                        raise _AgyRpcError("agy stdin write returned 0 bytes", source="protocol")
+                    if sent == 0 and on_first_write is not None:
+                        on_first_write()
+                    sent += n
+
+        def _handle_server_msg(msg: Mapping[str, Any]) -> None:
+            nonlocal emergency_kill, thought_chunks, thought_chars
+            if "id" in msg and "method" in msg:
+                method = msg.get("method")
+                if method == "session/request_permission":
+                    params = msg.get("params") if isinstance(msg.get("params"), Mapping) else {}
+                    opts = params.get("options")
+                    rej_id = _agy_select_reject_option_id(opts)
+                    denied_calls.append(True)
+                    if rej_id is not None:
+                        _send_rpc(
+                            {
+                                "jsonrpc": "2.0",
+                                "id": msg["id"],
+                                "result": {"outcome": {"outcome": "selected", "optionId": rej_id}},
+                            }
+                        )
+                    else:
+                        emergency_kill = True
+                        _send_rpc(
+                            {
+                                "jsonrpc": "2.0",
+                                "id": msg["id"],
+                                "result": {"outcome": {"outcome": "cancelled"}},
+                            }
+                        )
+                        _check_tools_and_denial()
+                else:
+                    _send_rpc(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": msg["id"],
+                            "error": {
+                                "code": -32601,
+                                "message": f"Method not supported in agent-voice-input: {method}",
+                            },
+                        }
+                    )
+                return
+
+            if msg.get("method") == "session/update":
+                params = msg.get("params") if isinstance(msg.get("params"), Mapping) else {}
+                upd = params.get("update") if isinstance(params.get("update"), Mapping) else {}
+                st = upd.get("sessionUpdate")
+                if st == "agent_message_chunk":
+                    if active_prompt_sid is None:
+                        return
+                    msg_sid = params.get("sessionId")
+                    if not isinstance(msg_sid, str) or msg_sid != active_prompt_sid:
+                        return
+                    content = upd.get("content")
+                    if isinstance(content, Mapping) and content.get("type") == "text":
+                        chunk_txt = content.get("text")
+                        if isinstance(chunk_txt, str):
+                            text_chunks.append(chunk_txt)
+                elif st == "agent_thought_chunk":
+                    if active_prompt_sid is None:
+                        return
+                    msg_sid = params.get("sessionId")
+                    if not isinstance(msg_sid, str) or msg_sid != active_prompt_sid:
+                        return
+                    thought_chunks += 1
+                    content = upd.get("content")
+                    if isinstance(content, Mapping):
+                        t_txt = content.get("text")
+                        if isinstance(t_txt, str):
+                            thought_chars += len(t_txt)
+                    elif isinstance(content, str):
+                        thought_chars += len(content)
+                elif st in ("tool_call", "tool_call_update"):
+                    tc_id = str(upd.get("toolCallId") or f"anon_{len(tools_by_id)}")
+                    entry = tools_by_id.setdefault(tc_id, {"name": None})
+                    if upd.get("name") or upd.get("title"):
+                        entry["name"] = upd.get("name") or entry["name"] or upd.get("title")
+                    if entry["name"] and entry["name"] not in _AGY_INTERNAL_TOOLS:
+                        emergency_kill = True
+                        _check_tools_and_denial()
+
+        def _rpc_call(
+            method: str,
+            params: Mapping[str, Any],
+            *,
+            on_first_write: Callable[[], None] | None = None,
+        ) -> Mapping[str, Any]:
+            assert worker is not None
+            req_id = worker.alloc_req_id()
+            _send_rpc(
+                {"jsonrpc": "2.0", "id": req_id, "method": method, "params": params},
+                on_first_write=on_first_write,
+            )
+            while True:
+                if _is_aborted():
+                    raise _AgyRpcError("agy request cancelled", source="cancelled")
+                rem = eff_deadline - time.monotonic()
+                if rem <= 0:
+                    raise _AgyRpcError(
+                        f"agy did not finish within {timeout_s:.1f}s", source="hard_timeout"
+                    )
+                try:
+                    ev_type, payload = worker.events.get(timeout=min(0.05, max(0.0, rem)))
+                except queue.Empty:
+                    continue
+                if ev_type == "cancelled":
+                    raise _AgyRpcError("agy request cancelled", source="cancelled")
+                if ev_type == "eof":
+                    worker.t_out.join(timeout=0.3)
+                    worker.t_err.join(timeout=0.3)
+                    try:
+                        worker.proc.wait(timeout=0.3)
+                    except subprocess.TimeoutExpired:
+                        pass
+                    _check_tools_and_denial()
+                    ef = worker.stderr_text()
+                    _agy_check_filter_and_refusal(["".join(text_chunks), ef])
+                    if _AGY_PRINT_TIMEOUT_RE.search(ef):
+                        raise _AgyRpcError("agy hit internal print timeout", source="print_timeout")
+                    rc = worker.proc.returncode
+                    if rc not in (0, None):
+                        safe_detail = _agy_safe_stderr_summary(ef)
+                        suffix = f": {safe_detail}" if safe_detail else ""
+                        raise _AgyRpcError(f"agy exited {rc} during {method}{suffix}", source="exit")
+                    raise _AgyRpcError(
+                        f"agy produced no result for {method} (EOF)",
+                        source="no_result",
+                    )
+                if ev_type == "stdout" and isinstance(payload, str):
+                    line = payload.strip()
+                    if not line.startswith("{"):
+                        continue
+                    try:
+                        msg = json.loads(line)
+                    except ValueError:
+                        continue
+                    if not isinstance(msg, Mapping):
+                        continue
+                    if "method" in msg:
+                        _handle_server_msg(msg)
+                        continue
+                    if msg.get("id") == req_id:
+                        return msg
+
+        def _unwrap_rpc(resp_msg: Mapping[str, Any], method: str) -> Mapping[str, Any]:
+            if method == "session/prompt":
+                _check_tools_and_denial()
+            err_obj = resp_msg.get("error")
+            if err_obj is not None:
+                if isinstance(err_obj, Mapping):
+                    code = err_obj.get("code")
+                    safe_code = _agy_safe_code(code)
+                    raw_msg = str(err_obj.get("message") or "").strip()
+                    edata = err_obj.get("data")
+                else:
+                    code, safe_code, raw_msg, edata = None, "", "", None
+                edata_resp = (
+                    str(edata.get("response"))
+                    if isinstance(edata, Mapping) and isinstance(edata.get("response"), str)
+                    else ""
+                )
+                edata_msg = (
+                    str(edata.get("message"))
+                    if isinstance(edata, Mapping) and isinstance(edata.get("message"), str)
+                    else ""
+                )
+                _agy_check_filter_and_refusal(
+                    ["".join(text_chunks), raw_msg, edata_msg, edata_resp], edata=edata
+                )
+                code_bit = f", code={safe_code}" if safe_code else ""
+                if method == "session/set_config_option" and code in (-32600, -32602):
+                    raise _AgyRpcError(
+                        f"agy rejected config option ({method}{code_bit})", source="config"
+                    )
+                if method == "session/resume" and (
+                    code in (-32600, -32602)
+                    or bool(_AGY_RESUME_MISS_RE.search(f"{raw_msg} {edata_msg}"))
+                ):
+                    raise _AgyRpcError(
+                        f"agy could not resume conversation ({method}{code_bit})",
+                        source="conversation",
+                    )
+                if method == "session/prompt" and isinstance(edata, Mapping):
+                    estatus = str(
+                        edata.get("stopReason") or edata.get("stop_reason") or edata.get("status") or ""
+                    ).strip().lower()
+                    if estatus in ("max_tokens", "cancelled", "max_turn_requests"):
+                        raise _AgyRpcError(
+                            f"agy RPC error ({method}{code_bit}, stopReason={estatus})",
+                            source=estatus,
+                        )
+                raise _AgyRpcError(f"agy RPC error ({method}{code_bit})", source="status")
+            res = resp_msg.get("result")
+            return res if isinstance(res, Mapping) else {}
+
+        try:
+            init_ms = 0
+            reused_worker = False
+            if use_reusable:
+                with self._state_lock:
+                    cand = self._worker
+                if (
+                    cand is not None
+                    and cand.agy_bin == agy_bin
+                    and cand.workdir == workdir
+                    and cand.drain_idle_events()
+                ):
+                    worker = cand
+                    worker.clear_stderr()
+                    reused_worker = True
+                elif cand is not None:
+                    self._discard_worker(cand, fast=True)
+
+            if worker is None:
+                worker = self._spawn_worker(agy_bin=agy_bin, workdir=workdir)
+                if use_reusable:
+                    with self._state_lock:
+                        if self._closed:
+                            emergency_kill = True
+                            raise _AgyRpcError("agy refiner closed", source="cancelled")
+                        self._worker = worker
+
+            if cancel_token is not None:
+                active_w = worker
+
+                def _on_abort() -> None:
+                    nonlocal emergency_kill
+                    emergency_kill = True
+                    active_w.abort()
+
+                abort_hook_id = cancel_token.register_abort(_on_abort)
+
+            if not reused_worker:
+                init_res = _unwrap_rpc(
+                    _rpc_call(
+                        "initialize",
+                        {
+                            "protocolVersion": 1,
+                            "clientInfo": {"name": "agent-voice-input", "version": __version__},
+                        },
+                    ),
+                    "initialize",
+                )
+                if prompt_text is None:
+                    if warm_backend and _agy_should_probe_session_list(init_res):
+                        list_resp = _rpc_call("session/list", {})
+                        list_err = list_resp.get("error")
+                        if list_err is not None:
+                            err_code = list_err.get("code") if isinstance(list_err, Mapping) else None
+                            if err_code != -32601:
+                                _unwrap_rpc(list_resp, "session/list")
+                    init_ms = max(0, int(round((time.monotonic() - t_start) * 1000)))
+                    turn_ok = True
+                    return "", "", "", _EMPTY_USAGE, init_ms
+                init_ms = max(0, int(round((time.monotonic() - t_start) * 1000)))
+            elif prompt_text is None:
+                turn_ok = True
+                return "", "", "", _EMPTY_USAGE, 0
+
+            effort_key = f"{requested_effort}:{'1' if effort_explicit else '0'}"
+            loaded_entry = worker.loaded_sessions.get(conversation_id) if conversation_id else None
+            if (
+                conversation_id
+                and loaded_entry is not None
+                and loaded_entry[0] == requested_model
+                and loaded_entry[1] == effort_key
+            ):
+                # Hot path: live worker already holds this session with configured model & effort.
+                sid = conversation_id
+                resolved_model = loaded_entry[2]
+                worker.loaded_sessions.move_to_end(sid)
+            else:
+                if conversation_id:
+                    sess_res = _unwrap_rpc(
+                        _rpc_call(
+                            "session/resume",
+                            {"sessionId": conversation_id, "cwd": str(workdir), "mcpServers": []},
+                        ),
+                        "session/resume",
+                    )
+                else:
+                    sess_res = _unwrap_rpc(
+                        _rpc_call(
+                            "session/new",
+                            {"cwd": str(workdir), "mcpServers": []},
+                        ),
+                        "session/new",
+                    )
+
+                sid_raw = sess_res.get("sessionId")
+                if not isinstance(sid_raw, str) or not sid_raw.strip():
+                    raise _AgyRpcError("agy did not report a sessionId", source="conversation")
+                sid = sid_raw.strip()
+                if conversation_id and sid != conversation_id:
+                    raise _AgyRpcError(
+                        "agy answered in an unexpected session",
+                        source="conversation",
+                    )
+
+                config_options = list(sess_res.get("configOptions") or ())
+                model_entry = _agy_config_entry(config_options, "model")
+                available_models = _agy_option_values(model_entry)
+                current_model = str(model_entry.get("currentValue") or "") if isinstance(model_entry, Mapping) else ""
+
+                target_model, implied_effort = (
+                    _agy_match_model(requested_model, available_models)
+                    if requested_model.strip()
+                    else (current_model or None, None)
+                )
+                if target_model and target_model != current_model:
+                    cfg_res = _unwrap_rpc(
+                        _rpc_call(
+                            "session/set_config_option",
+                            {"sessionId": sid, "configId": "model", "value": target_model},
+                        ),
+                        "session/set_config_option",
+                    )
+                    if isinstance(cfg_res.get("configOptions"), list):
+                        config_options = list(cfg_res["configOptions"])
+                    model_entry = _agy_config_entry(config_options, "model")
+                    current_model = (
+                        str(model_entry.get("currentValue") or "") if isinstance(model_entry, Mapping) else ""
+                    ) or target_model
+
+                resolved_model = target_model or current_model or requested_model
+                eff_tl = _agy_match_effort(
+                    resolved_model,
+                    requested_effort,
+                    effort_explicit=effort_explicit,
+                    implied_effort=implied_effort,
+                    config_options=config_options,
+                )
+                if eff_tl is not None:
+                    tl_entry = _agy_config_entry(config_options, "thought_level")
+                    current_tl = str(tl_entry.get("currentValue") or "") if isinstance(tl_entry, Mapping) else ""
+                    if eff_tl != current_tl:
+                        _unwrap_rpc(
+                            _rpc_call(
+                                "session/set_config_option",
+                                {"sessionId": sid, "configId": "thought_level", "value": eff_tl},
+                            ),
+                            "session/set_config_option",
+                        )
+                if track_loaded_session and use_reusable:
+                    worker.record_loaded_session(sid, requested_model, effort_key, resolved_model)
+
+            active_prompt_sid = sid
+            try:
+                prompt_res = _unwrap_rpc(
+                    _rpc_call(
+                        "session/prompt",
+                        {"sessionId": sid, "prompt": [{"type": "text", "text": prompt_text}]},
+                        on_first_write=on_prompt_dispatch,
+                    ),
+                    "session/prompt",
+                )
+            finally:
+                active_prompt_sid = None
+            _check_tools_and_denial()
+
+            stop_reason = prompt_res.get("stopReason")
+            streamed = "".join(text_chunks)
+            raw_res_resp = prompt_res.get("response") if isinstance(prompt_res.get("response"), str) else ""
+            out_text = streamed.strip() or raw_res_resp.strip()
+            _agy_check_filter_and_refusal(
+                [out_text],
+                stop_reason=stop_reason,
+                edata=prompt_res,
+            )
+            if stop_reason not in ("end_turn", None):
+                s_low = str(stop_reason).strip().lower()
+                if s_low in _AGY_KNOWN_ERROR_STOPS:
+                    raise _AgyRpcError(f"agy stopReason={s_low}", source=s_low)
+                raise _AgyRpcError("agy ACP unexpected stopReason", source="status")
+
+            if not out_text:
+                raise _AgyRpcError("agy returned an empty answer", source="empty")
+            usage = _agy_convert_usage(prompt_res.get("usage"))
+            if thought_stats_out is not None and len(thought_stats_out) >= 2:
+                thought_stats_out[0] = thought_chunks
+                thought_stats_out[1] = thought_chars
+            turn_ok = True
+            return out_text, sid, resolved_model, usage, init_ms
+        finally:
+            if cancel_token is not None and abort_hook_id:
+                cancel_token.unregister_abort(abort_hook_id)
+            if worker is not None:
+                if not use_reusable:
+                    worker.stop(fast=(not turn_ok) or emergency_kill or _is_aborted())
+                elif not turn_ok or emergency_kill or _is_aborted():
+                    self._discard_worker(worker, fast=True)
+
+    def prepare_session(self, session_key: str = "") -> None:
+        """Asynchronously prewarm ``agy acp`` worker + read-only backend boot (``initialize`` + ``session/list``)."""
+        if self._closed or self._idle_ttl_sec <= 0:
+            return
+        with self._state_lock:
+            if (
+                self._closed
+                or self._prewarm_active > 0
+                or self._worker_busy
+                or (self._worker is not None and self._worker.is_alive())
+            ):
+                return
+            self._prewarm_active += 1
+        th = threading.Thread(target=self._run_prewarm, name="avi-agy-prewarm", daemon=True)
+        with self._state_lock:
+            if self._closed:
+                self._prewarm_active = max(0, self._prewarm_active - 1)
+                return
+            self._prewarm_threads.add(th)
+        try:
+            th.start()
+        except Exception:
+            with self._state_lock:
+                self._prewarm_threads.discard(th)
+                self._prewarm_active = max(0, self._prewarm_active - 1)
+
+    def _run_prewarm(self) -> None:
+        worker_lock_acquired = False
+        worker_busy_marked = False
+        keep_worker = False
+        try:
+            if self._closed or self._idle_ttl_sec <= 0:
+                return
+            agy_bin = find_agy_bin(self.env)
+            if not agy_bin or self._closed:
+                return
+            if not self._worker_lock.acquire(blocking=False):
+                return
+            worker_lock_acquired = True
+            with self._state_lock:
+                if (
+                    self._closed
+                    or self._idle_ttl_sec <= 0
+                    or (self._worker is not None and self._worker.is_alive())
+                ):
+                    return
+                self._cancel_idle_timer_locked()
+                self._worker_busy = True
+                self._worker_is_prewarm = True
+                worker_busy_marked = True
+            workdir = self._ensure_agent_workdir()
+            prewarm_timeout = min(15.0, max(5.0, float(self.cfg.refiner.timeout_sec)))
+            self._run_acp_session(
+                agy_bin=agy_bin,
+                workdir=workdir,
+                timeout_sec=prewarm_timeout,
+                prompt_text=None,
+                reuse_worker=True,
+                warm_backend=True,
+            )
+            keep_worker = not self._closed and self._idle_ttl_sec > 0
+        except Exception:
+            pass
+        finally:
+            try:
+                if worker_busy_marked:
+                    worker_to_stop: _AgyWorker | None = None
+                    stop_fast = not keep_worker
+                    with self._state_lock:
+                        self._worker_busy = False
+                        self._worker_is_prewarm = False
+                        if keep_worker and not self._closed and self._worker is not None:
+                            if not self._arm_idle_timer_locked():
+                                worker_to_stop = self._worker
+                                self._worker = None
+                                stop_fast = False
+                        else:
+                            self._cancel_idle_timer_locked()
+                            worker_to_stop = self._worker
+                            self._worker = None
+                    if worker_to_stop is not None:
+                        worker_to_stop.stop(fast=stop_fast)
+            finally:
+                if worker_lock_acquired:
+                    self._worker_lock.release()
+                with self._state_lock:
+                    self._prewarm_active = max(0, self._prewarm_active - 1)
+                    self._prewarm_threads.discard(threading.current_thread())
+
+    def probe_ping(
+        self,
+        *,
+        timeout_sec: float = 30.0,
+        cancel_token: CancelToken | None = None,
+        allow_inference: bool = False,
+    ) -> tuple[str, int, str]:
+        """Probe ``agy acp`` (``initialize`` only when ``allow_inference=False``, or minimal live inference turn)."""
+        t0 = self.clock_fn()
+        agy_bin = find_agy_bin(self.env)
+        if not agy_bin:
+            return "FAIL", 0, "FAIL (agy CLI not found in PATH)"
+        requested_model = self.cfg.refiner.effective_model("agy")
+        try:
+            workdir = self._ensure_agent_workdir()
+            if not allow_inference:
+                _, _, _, _, _ = self._run_acp_session(
+                    agy_bin=agy_bin,
+                    workdir=workdir,
+                    timeout_sec=timeout_sec,
+                    prompt_text=None,
+                    reuse_worker=False,
+                    cancel_token=cancel_token,
+                )
+                ms = _ms(t0, self.clock_fn)
+                return (
+                    "OK",
+                    ms,
+                    f"OK ({ms}ms, ACP initialize handshake; model access not verified — omit --no-infer to run live inference check)",
+                )
+            validate_effort_value(self.cfg.refiner.effort, "refiner.effort", allow_empty=True)
+            requested_effort = self.cfg.refiner.effective_effort("agy")
+            effort_explicit = self.cfg.refiner.has_explicit_effort("agy")
+            _, _, resolved_model, _, _ = self._run_acp_session(
+                agy_bin=agy_bin,
+                workdir=workdir,
+                timeout_sec=timeout_sec,
+                prompt_text=f"{_AGY_PROMPT_PREFIX}Reply OK",
+                requested_model=requested_model,
+                requested_effort=requested_effort,
+                effort_explicit=effort_explicit,
+                reuse_worker=False,
+                track_loaded_session=False,
+                cancel_token=cancel_token,
+            )
+            ms = _ms(t0, self.clock_fn)
+            shown_model = resolved_model or requested_model
+            return "OK", ms, f"OK ({ms}ms, live inference verified: model={shown_model})"
+        except _AgyRpcError as exc:
+            ms = _ms(t0, self.clock_fn)
+            if exc.source == "hard_timeout" or (
+                exc.source == "cancelled"
+                and cancel_token is not None
+                and cancel_token.reason == "timeout"
+            ):
+                kind_lbl = "live inference probe" if allow_inference else "ACP handshake"
+                return "FAIL", ms, f"FAIL ({ms}ms: agy {kind_lbl} timed out after {float(timeout_sec):.1f}s)"
+            safe = redact_secrets(str(exc), self.env, cfg=self.cfg)[:160]
+            return "FAIL", ms, f"FAIL ({ms}ms: {safe})"
+        except Exception as exc:
+            ms = _ms(t0, self.clock_fn)
+            safe = redact_secrets(str(exc), self.env, cfg=self.cfg)[:160]
+            return "FAIL", ms, f"FAIL ({ms}ms: {safe})"
+
+    def refine(
+        self,
+        asr_input: AsrResult | str,
+        *,
+        session_key: str = "",
+        tracker: SessionTracker | None = None,
+        fallback_context: str = "",
+        is_cancelled: Callable[[], bool] | None = None,
+        cancel_token: CancelToken | None = None,
+        mode: str = "agent",
+        workspace_cwd: str = "",
+        vocabulary_hints: str = "",
+        unbound_prior_chunk: str = "",
+        tail_vocabulary: str = "",
+    ) -> RefinerResult:
+        requested_model = self.cfg.refiner.effective_model("agy")
+        validate_effort_value(self.cfg.refiner.effort, "refiner.effort", allow_empty=True)
+        requested_effort = self.cfg.refiner.effective_effort("agy")
+        clean_draft, single_hop = _unpack(asr_input)
+        if not clean_draft or (single_hop and not self.cfg.refiner.force_on_single_hop):
+            return NoopRefiner().refine(asr_input, mode=mode)
+        t0 = self.clock_fn()
+        if c_kind := _cancel_fallback_kind(cancel_token, is_cancelled):
+            return _fallback_result(clean_draft, self.provider_name, requested_model, t0, self.clock_fn, c_kind)
+
+        agy_bin = find_agy_bin(self.env)
+        if not agy_bin:
+            return _fallback_result(
+                clean_draft,
+                self.provider_name,
+                requested_model,
+                t0,
+                self.clock_fn,
+                "asr_draft",
+                "agy CLI not found in PATH (install Antigravity CLI or set AGY_BIN)",
+            )
+
+        eff_mode = (mode or "agent").strip().lower() or "agent"
+        context_blocks, final_block = build_refiner_request_blocks(
+            self.cfg,
+            clean_draft,
+            session_key=session_key,
+            tracker=tracker,
+            fallback_context=fallback_context,
+            mode=eff_mode,
+            workspace_cwd=workspace_cwd,
+            vocabulary_hints=vocabulary_hints,
+            unbound_prior_chunk=unbound_prior_chunk,
+            tail_vocabulary=tail_vocabulary,
+        )
+        ctx_chunks, ctx_chars = _measure_session_context_blocks(context_blocks)
+        has_input_vocab = bool(context_blocks and _is_vocab_hints_block(context_blocks[0]))
+
+        try:
+            workdir = self._ensure_agent_workdir()
+        except Exception as exc:
+            warn = redact_secrets(str(exc), self.env, cfg=self.cfg)
+            return _fallback_result(
+                clean_draft,
+                self.provider_name,
+                requested_model,
+                t0,
+                self.clock_fn,
+                "asr_draft",
+                warn,
+                context_chars=ctx_chars,
+                context_chunks=ctx_chunks,
+                used_prior_session=False,
+            )
+
+        sys_prompt = resolve_refiner_prompt(self.cfg, mode=eff_mode)
+        prompt_hash = hashlib.sha256(sys_prompt.encode("utf-8")).hexdigest()[:16]
+        effort_explicit = self.cfg.refiner.has_explicit_effort("agy")
+        effort_key = f"{requested_effort}:{'1' if effort_explicit else '0'}"
+        max_turns = max(0, int(self.cfg.refiner.session_max_turns))
+
+        # Only stateful-resume when an explicit session_key identifies a single non-general session;
+        # stateless GUI apps without session_key and general-mode dictation must never share a thread.
+        norm_session_key = session_key.strip()
+        thread_state: _AgyThreadState | None = (
+            self._get_thread_state((norm_session_key, eff_mode))
+            if (norm_session_key and eff_mode != "general")
+            else None
+        )
+
+        tsec = effective_refiner_timeout_sec(self.cfg.refiner.timeout_sec, len(clean_draft))
+        overall_deadline = t0 + tsec
+        eff_cancelled = _combine_cancel_check(is_cancelled, cancel_token)
+        resolved_model_box = [requested_model]
+        secrets: tuple[str, ...] = tuple(self.creds.all_secret_values())
+        pacer_key = make_rate_pacer_key("agy", f"local://{agy_bin}", "")
+
+        def _is_aborted() -> bool:
+            return self._closed or (eff_cancelled is not None and eff_cancelled())
+
+        def _lock_wait_fallback(kind: str, label: str) -> RefinerResult:
+            if kind == "cancelled":
+                c_kind = _cancel_fallback_kind(cancel_token, is_cancelled) or "cancelled"
+                return _fallback_result(
+                    clean_draft,
+                    self.provider_name,
+                    requested_model,
+                    t0,
+                    self.clock_fn,
+                    c_kind,
+                    context_chars=ctx_chars,
+                    context_chunks=ctx_chunks,
+                    used_prior_session=False,
+                )
+            return _fallback_result(
+                clean_draft,
+                self.provider_name,
+                requested_model,
+                t0,
+                self.clock_fn,
+                "asr_draft",
+                f"agy refiner timed out waiting for {label} (budget={tsec:.2f}s)",
+                context_chars=ctx_chars,
+                context_chunks=ctx_chunks,
+                used_prior_session=False,
+            )
+
+        if thread_state is not None:
+            if lock_err := _agy_acquire_lock_until(
+                thread_state.lock, overall_deadline, self.clock_fn, _is_aborted
+            ):
+                return _lock_wait_fallback(lock_err, "session lock")
+
+        worker_lock_acquired = False
+        worker_busy_marked = False
+        keep_worker = False
+        acp_touched_box: list[bool] = [False]
+        local_payload_reject_box: list[bool] = [False]
+        pending_thread_commit: list[tuple[str, int, bool]] = []
+        effective_used_prior_box: list[bool] = [False]
+        thought_stats_box: list[int] = [0, 0]
+        try:
+            if lock_err := _agy_acquire_lock_until(
+                self._worker_lock, overall_deadline, self.clock_fn, _is_aborted
+            ):
+                return _lock_wait_fallback(lock_err, "worker lock")
+            worker_lock_acquired = True
+
+            with self._state_lock:
+                self._cancel_idle_timer_locked()
+                if self._closed:
+                    return _lock_wait_fallback("cancelled", "worker lock")
+                self._worker_busy = True
+                worker_busy_marked = True
+
+            def _attempt(
+                req_timeout: float, _wall_dl: float | None, _is_first: bool
+            ) -> tuple[str, _TokenUsageTuple, int]:
+                pending_thread_commit.clear()
+                local_payload_reject_box[0] = False
+                effective_used_prior_box[0] = False
+                thought_stats_box[0] = 0
+                thought_stats_box[1] = 0
+                attempt_deadline = min(overall_deadline, self.clock_fn() + req_timeout)
+                resume_cid = ""
+                prev_turns = 0
+                prev_has_prior = False
+                delta_blocks: list[str] = []
+                if thread_state is not None:
+                    can_resume_meta = (
+                        bool(thread_state.conversation_id)
+                        and (max_turns == 0 or thread_state.turn_count < max_turns)
+                        and thread_state.model == requested_model
+                        and thread_state.effort == effort_key
+                        and thread_state.prompt_hash == prompt_hash
+                    )
+                    if can_resume_meta:
+                        ctx_ok, computed_delta = _compute_agy_context_delta(
+                            thread_state.sent_blocks, context_blocks
+                        )
+                        if ctx_ok:
+                            resume_cid = thread_state.conversation_id
+                            prev_turns = thread_state.turn_count
+                            prev_has_prior = thread_state.has_prior
+                            delta_blocks = computed_delta
+
+                thread_cleared = False
+
+                def _clear_thread_state() -> None:
+                    nonlocal thread_cleared
+                    # Clear right before dispatching session/prompt (or on explicit conversation expiry)
+                    # so pre-dispatch transient init/spawn errors preserve a still-valid CID, while any
+                    # post-dispatch timeout/cancel/EOF/echo failure never leaves a dirty thread behind.
+                    if thread_state is not None and not thread_cleared:
+                        thread_cleared = True
+                        thread_state.conversation_id = ""
+                        thread_state.turn_count = 0
+                        thread_state.sent_blocks = ()
+                        thread_state.has_prior = False
+
+                def _remaining_or_timeout() -> float:
+                    rem = attempt_deadline - self.clock_fn()
+                    if rem <= 0:
+                        raise _AgyRpcError(
+                            f"agy did not finish within {tsec:.1f}s", source="hard_timeout"
+                        )
+                    return rem
+
+                wall_attempt_dl = attempt_deadline if self.clock_fn is time.monotonic else None
+                track_sess = thread_state is not None
+
+                def _run_cold_turn() -> tuple[str, str, str, _TokenUsageTuple, int, bool, bool]:
+                    full_prompt, kept_vocab, kept_prior, trimmed = _agy_fit_full_prompt(
+                        sys_prompt,
+                        context_blocks,
+                        final_block,
+                        clean_draft,
+                        max_bytes=_AGY_MAX_PROMPT_BYTES,
+                    )
+                    if trimmed:
+                        logger.info(
+                            "agy cold prompt trimmed to %d UTF-8 bytes (kept_vocab=%s, kept_prior=%s)",
+                            len(full_prompt.encode("utf-8")),
+                            kept_vocab,
+                            kept_prior,
+                        )
+                    can_commit = (not has_input_vocab) or kept_vocab
+                    rem_timeout = _remaining_or_timeout()
+                    acp_touched_box[0] = True
+                    out_t, new_sid, new_mod, new_usage, new_init_ms = self._run_acp_session(
+                        agy_bin=agy_bin,
+                        workdir=workdir,
+                        timeout_sec=rem_timeout,
+                        deadline=wall_attempt_dl,
+                        prompt_text=full_prompt,
+                        requested_model=requested_model,
+                        requested_effort=requested_effort,
+                        effort_explicit=effort_explicit,
+                        conversation_id="",
+                        is_cancelled=is_cancelled,
+                        cancel_token=cancel_token,
+                        track_loaded_session=track_sess and can_commit,
+                        thought_stats_out=thought_stats_box,
+                        on_prompt_dispatch=_clear_thread_state,
+                    )
+                    _clear_thread_state()
+                    return out_t, new_sid, new_mod, new_usage, new_init_ms, kept_prior, can_commit
+
+                try:
+                    run_cold = not resume_cid
+                    resumed = False
+                    turn_has_prior = False
+                    can_commit_sid = True
+                    if resume_cid:
+                        eff_hot_final = final_block
+                        hot_min = f"{_AGY_PROMPT_PREFIX}{eff_hot_final}"
+                        if len(hot_min.encode("utf-8")) > _AGY_MAX_PROMPT_BYTES:
+                            slim_final = build_final_refiner_block(clean_draft)
+                            if slim_final != eff_hot_final:
+                                eff_hot_final = slim_final
+                                hot_min = f"{_AGY_PROMPT_PREFIX}{eff_hot_final}"
+                            if len(hot_min.encode("utf-8")) > _AGY_MAX_PROMPT_BYTES:
+                                raise _AgyRpcError(
+                                    f"agy payload_too_large: required prompt exceeds {_AGY_MAX_PROMPT_BYTES} UTF-8 bytes",
+                                    source="payload_too_large",
+                                )
+                        resume_prompt = f"{_AGY_PROMPT_PREFIX}" + "\n\n".join(
+                            (*delta_blocks, eff_hot_final)
+                        )
+                        resume_bytes = len(resume_prompt.encode("utf-8"))
+                        if resume_bytes > _AGY_MAX_PROMPT_BYTES:
+                            logger.info(
+                                "agy hot delta prompt (%d bytes) exceeds %d-byte limit; rebuilding cold session",
+                                resume_bytes,
+                                _AGY_MAX_PROMPT_BYTES,
+                            )
+                            run_cold = True
+                        else:
+                            try:
+                                rem_timeout = _remaining_or_timeout()
+                                acp_touched_box[0] = True
+                                out_txt, sid, res_mod, usage, init_ms = self._run_acp_session(
+                                    agy_bin=agy_bin,
+                                    workdir=workdir,
+                                    timeout_sec=rem_timeout,
+                                    deadline=wall_attempt_dl,
+                                    prompt_text=resume_prompt,
+                                    requested_model=requested_model,
+                                    requested_effort=requested_effort,
+                                    effort_explicit=effort_explicit,
+                                    conversation_id=resume_cid,
+                                    is_cancelled=is_cancelled,
+                                    cancel_token=cancel_token,
+                                    track_loaded_session=track_sess,
+                                    thought_stats_out=thought_stats_box,
+                                    on_prompt_dispatch=_clear_thread_state,
+                                )
+                                _clear_thread_state()
+                                resumed = True
+                                turn_has_prior = prev_has_prior or any(
+                                    b.startswith("<prior_session_reference") for b in delta_blocks
+                                )
+                                can_commit_sid = True
+                            except _AgyRpcError as exc:
+                                if exc.source != "conversation":
+                                    raise
+                                _clear_thread_state()
+                                thought_stats_box[0] = 0
+                                thought_stats_box[1] = 0
+                                run_cold = True
+
+                    if run_cold:
+                        (
+                            out_txt,
+                            sid,
+                            res_mod,
+                            usage,
+                            init_ms,
+                            turn_has_prior,
+                            can_commit_sid,
+                        ) = _run_cold_turn()
+                        resumed = False
+                except _AgyRpcError as exc:
+                    if exc.source == "payload_too_large" and not acp_touched_box[0]:
+                        local_payload_reject_box[0] = True
+                    rkind = "never" if exc.source in _AGY_NON_RETRYABLE_SOURCES else "transient"
+                    raise _RefinerAttemptError(str(exc), retry_kind=rkind, error_code=exc.source) from None
+
+                effective_used_prior_box[0] = turn_has_prior
+                if can_commit_sid:
+                    pending_thread_commit.append(
+                        (sid, (prev_turns + 1) if resumed else 1, turn_has_prior)
+                    )
+                if res_mod:
+                    resolved_model_box[0] = res_mod
+                return out_txt, usage, init_ms
+
+            res = _run_refiner_retry_loop(
+                cfg=self.cfg,
+                env=self.env,
+                provider_name=self.provider_name,
+                model=requested_model,
+                model_fn=lambda: resolved_model_box[0],
+                clean_draft=clean_draft,
+                t0=t0,
+                tsec=tsec,
+                clock_fn=self.clock_fn,
+                sleep_fn=self.sleep_fn,
+                rand_fn=self.rand_fn,
+                is_cancelled=is_cancelled,
+                pacer_key_fn=lambda: pacer_key,
+                secrets_fn=lambda: secrets,
+                attempt_fn=_attempt,
+                context_chars=ctx_chars,
+                context_chunks=ctx_chunks,
+                used_prior_session=False,
+                cancel_token=cancel_token,
+                thought_stats_fn=lambda: (thought_stats_box[0], thought_stats_box[1]),
+                has_vocabulary_hints=bool(vocabulary_hints.strip()),
+            )
+            if not res.used_fallback:
+                res = replace(res, used_prior_session=effective_used_prior_box[0])
+            succeeded = (
+                not res.used_fallback
+                and not self._closed
+                and not (eff_cancelled is not None and eff_cancelled())
+                and self.clock_fn() <= overall_deadline + 1e-9
+            )
+            if succeeded:
+                keep_worker = self._idle_ttl_sec > 0
+                if thread_state is not None and pending_thread_commit:
+                    committed_sid, committed_turns, committed_has_prior = pending_thread_commit[-1]
+                    thread_state.conversation_id = committed_sid
+                    thread_state.turn_count = committed_turns
+                    thread_state.sent_blocks = tuple(context_blocks)
+                    thread_state.model = requested_model
+                    thread_state.effort = effort_key
+                    thread_state.prompt_hash = prompt_hash
+                    thread_state.has_prior = committed_has_prior
+            elif local_payload_reject_box[0] and not acp_touched_box[0] and not self._closed:
+                # Pure-local budget rejection never touched ACP; keep a live healthy shared worker,
+                # while letting an already-exited idle worker take the normal teardown path.
+                with self._state_lock:
+                    worker_alive = self._worker is not None and self._worker.is_alive()
+                keep_worker = self._idle_ttl_sec > 0 and worker_alive
+            return res
+        finally:
+            try:
+                if worker_busy_marked:
+                    worker_to_stop: _AgyWorker | None = None
+                    stop_fast = not keep_worker
+                    with self._state_lock:
+                        self._worker_busy = False
+                        if keep_worker and not self._closed and self._worker is not None:
+                            if not self._arm_idle_timer_locked():
+                                # Timer thread creation failed; reap worker synchronously instead of leaking or raising.
+                                worker_to_stop = self._worker
+                                self._worker = None
+                                stop_fast = False
+                        else:
+                            self._cancel_idle_timer_locked()
+                            worker_to_stop = self._worker
+                            self._worker = None
+                    if worker_to_stop is not None:
+                        worker_to_stop.stop(fast=stop_fast)
+            finally:
+                if worker_lock_acquired:
+                    self._worker_lock.release()
+                if thread_state is not None:
+                    thread_state.lock.release()
+
+    def evict_connections(self) -> int:
+        """Stop any idle (or background prewarming) reusable ``agy acp`` worker (e.g. on ``power_resume``)."""
+        with self._state_lock:
+            self._cancel_idle_timer_locked()
+            if self._worker is None or (self._worker_busy and not self._worker_is_prewarm):
+                return 0
+            worker = self._worker
+            self._worker = None
+            was_prewarm = self._worker_is_prewarm
+        if was_prewarm:
+            worker.abort()
+            worker.stop(fast=True)
+        else:
+            worker.stop(fast=False)
+        return 1
+
+    def close(self) -> None:
+        with self._state_lock:
+            self._closed = True
+            self._cancel_idle_timer_locked()
+            worker = self._worker
+            self._worker = None
+            prewarm_threads = list(self._prewarm_threads)
+        if worker is not None:
+            worker.abort()
+            worker.stop(fast=True)
+        with self._procs_lock:
+            procs = list(self._active_procs)
+            self._active_procs.clear()
+        for proc in procs:
+            _agy_stop_process_group(proc, fast=True)
+        cur = threading.current_thread()
+        for th in prewarm_threads:
+            if th is not cur and th.is_alive():
+                th.join(timeout=1.0)

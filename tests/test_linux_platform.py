@@ -2241,7 +2241,7 @@ class TestLinuxR2ColdReviewRegressions(unittest.TestCase):
         from agent_voice_input.asr_providers import AsrResult
         from agent_voice_input.audio_proc import AudioGateResult
         from agent_voice_input.config import RemoteConfig, RemoteHostConfig
-        from agent_voice_input.refiner import RefinerResult
+        from agent_voice_input.refiner_core import RefinerResult
 
         with tempfile.TemporaryDirectory(prefix="avi-p0r21-") as td:
             root = Path(td)
@@ -2910,7 +2910,7 @@ class TestLinuxR2ColdReviewRegressions(unittest.TestCase):
 
             from agent_voice_input.asr_providers import AsrResult
             from agent_voice_input.audio_proc import AudioGateResult
-            from agent_voice_input.refiner import RefinerResult
+            from agent_voice_input.refiner_core import RefinerResult
 
             fake_gate = AudioGateResult(
                 passed=True,
@@ -3076,7 +3076,7 @@ class TestLinuxR2ColdReviewRegressions(unittest.TestCase):
         from agent_voice_input import control_ipc, daemon as daemon_mod
         from agent_voice_input.asr_providers import AsrResult
         from agent_voice_input.audio_proc import AudioGateResult
-        from agent_voice_input.refiner import RefinerResult
+        from agent_voice_input.refiner_core import RefinerResult
 
         with tempfile.TemporaryDirectory(prefix="avi-p1r41-", dir="/tmp") as td:
             rt = Path(td) / "rt"
@@ -3273,7 +3273,7 @@ class TestLinuxR2ColdReviewRegressions(unittest.TestCase):
         from agent_voice_input import control_ipc, daemon as daemon_mod
         from agent_voice_input.asr_providers import AsrResult
         from agent_voice_input.audio_proc import AudioGateResult
-        from agent_voice_input.refiner import RefinerResult
+        from agent_voice_input.refiner_core import RefinerResult
 
         with tempfile.TemporaryDirectory(prefix="avi-p1r5-", dir="/tmp") as td:
             rt = Path(td) / "rt"
