@@ -38,7 +38,6 @@ from agent_voice_input.config import (  # noqa: E402
     HotkeyConfig,
     ProviderCredentials,
     RefinerConfig,
-    _parse_simple_toml,
     has_codex_local_auth,
     load_config,
     parse_env_text,
@@ -47,6 +46,7 @@ from agent_voice_input.config import (  # noqa: E402
     resolve_credentials,
     select_refiner_provider,
 )
+from agent_voice_input.config_toml import _parse_simple_toml  # noqa: E402
 from agent_voice_input.daemon import VoiceInputDaemon, send_control_command  # noqa: E402
 from agent_voice_input.platform_wsl import list_win_shim_sources, read_win_shim_source  # noqa: E402
 from agent_voice_input.config import CODEX_PUBLIC_FALLBACK_MODELS, resolve_codex_default_model  # noqa: E402

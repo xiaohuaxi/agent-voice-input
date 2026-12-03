@@ -201,7 +201,7 @@ class TestModuleImportDagAndProbeIsolation(unittest.TestCase):
             "Package modules must exactly match scripts/check_coverage.py Tier 1/2/3 union",
         )
         self.assertTrue(
-            {"__init__", "_entry", "cli", "daemon", "cancel", "_remote_probe", "linux_env"}.issubset(
+            {"__init__", "_entry", "cli", "daemon", "cancel", "_remote_probe", "linux_env", "config_toml"}.issubset(
                 known_modules
             ),
             "Critical entrypoints and zero-dependency leaf modules must exist",
@@ -303,6 +303,11 @@ class TestModuleImportDagAndProbeIsolation(unittest.TestCase):
             edges["linux_env"],
             set(),
             "linux_env.py must have zero intra-package dependencies",
+        )
+        self.assertEqual(
+            edges["config_toml"],
+            set(),
+            "config_toml.py must have zero intra-package dependencies",
         )
         for mod_name in (
             "refiner_core",
@@ -816,7 +821,7 @@ class TestModuleImportDagAndProbeIsolation(unittest.TestCase):
                 "'agent_voice_input.cli', 'agent_voice_input.cli_common', 'agent_voice_input.cli_ping', "
                 "'agent_voice_input.cli_hotwords', 'agent_voice_input.cli_doctor', "
                 "'agent_voice_input.cli_setup', 'agent_voice_input.cli_run', "
-                "'agent_voice_input.config', 'agent_voice_input.daemon', "
+                "'agent_voice_input.config_toml', 'agent_voice_input.config', 'agent_voice_input.daemon', "
                 "'agent_voice_input.control_ipc', 'agent_voice_input.http_retry', "
                 "'agent_voice_input.http_transport', 'agent_voice_input.platform_common', "
                 "'agent_voice_input.ffmpeg_recorder', 'agent_voice_input.platform_linux', "

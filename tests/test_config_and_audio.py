@@ -67,7 +67,6 @@ from agent_voice_input.config import (  # noqa: E402
     VALID_EFFORTS,
     VALID_REFINER_PROVIDERS,
     VALID_SILENCE_TRIM,
-    _parse_simple_toml,
     classify_asr_model_api,
     default_config_file_candidates,
     default_env_file_candidates,
@@ -89,6 +88,7 @@ from agent_voice_input.config import (  # noqa: E402
     resolve_target_config_paths,
     select_asr_provider,
 )
+from agent_voice_input.config_toml import TomlParseError, _parse_simple_toml  # noqa: E402
 
 
 def _unpack_wav_samples(wav_bytes: bytes) -> tuple[int, int, int, array.array[int]]:
@@ -203,9 +203,15 @@ class SimpleTomlParserTests(unittest.TestCase):
         ]
         for doc, expected_line in bad_cases:
             with self.subTest(doc=repr(doc)):
-                with self.assertRaises(ConfigError) as ctx:
+                with self.assertRaises(TomlParseError) as ctx:
                     _parse_simple_toml(doc)
                 self.assertIn(expected_line, str(ctx.exception))
+
+        with mock.patch("agent_voice_input.config._stdlib_tomllib", None):
+            self.assertEqual(parse_toml('[hotkey]\nkey = "F8"\n'), {"hotkey": {"key": "F8"}})
+            with self.assertRaises(ConfigError) as fb_ctx:
+                parse_toml('[hotkey\nkey = "F8"')
+            self.assertIn("line 1", str(fb_ctx.exception))
 
 
 class ConfigAndCredentialsTests(unittest.TestCase):

@@ -38,10 +38,10 @@ from agent_voice_input.config import (  # noqa: E402
     ConfigError,
     HotkeyConfig,
     RefinerConfig,
-    _parse_simple_toml,
     load_config,
     parse_toml,
 )
+from agent_voice_input.config_toml import _parse_simple_toml  # noqa: E402
 from agent_voice_input.daemon import VoiceInputDaemon, run_pipeline_once  # noqa: E402
 from agent_voice_input.platform_macos import (  # noqa: E402
     GHOSTTY_BUNDLE_ID,

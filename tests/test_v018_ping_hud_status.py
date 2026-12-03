@@ -907,7 +907,7 @@ class StatusContractAndJsonCleanupTests(unittest.TestCase):
 
     def test_pyproject_toml_parses_with_py310_simple_toml_fallback(self) -> None:
         from agent_voice_input import __version__
-        from agent_voice_input.config import _parse_simple_toml
+        from agent_voice_input.config_toml import _parse_simple_toml
 
         pyproject_path = Path(__file__).resolve().parents[1] / "pyproject.toml"
         parsed = _parse_simple_toml(pyproject_path.read_text(encoding="utf-8"))

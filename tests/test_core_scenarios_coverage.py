@@ -59,7 +59,6 @@ from agent_voice_input.config import (  # noqa: E402
     RemoteHostConfig,
     _infer_provider_from_explicit_asr_hints,
     _infer_provider_from_explicit_refiner_hints,
-    _parse_simple_toml,
     classify_asr_model_api,
     default_config_file_candidates,
     default_env_file_candidates,
@@ -81,6 +80,7 @@ from agent_voice_input.config import (  # noqa: E402
     select_asr_provider,
     select_refiner_provider,
 )
+from agent_voice_input.config_toml import TomlParseError, _parse_simple_toml  # noqa: E402
 from agent_voice_input.http_transport import (  # noqa: E402
     HttpTransportError,
     _SameOriginSafeRedirectHandler,
@@ -777,7 +777,7 @@ class TestConfigTomlAndValidationScenarios(unittest.TestCase):
         ]
         for idx, (doc, expected_msg) in enumerate(bad_cases):
             with self.subTest(case=idx, doc=doc):
-                with self.assertRaisesRegex(ConfigError, expected_msg):
+                with self.assertRaisesRegex(TomlParseError, expected_msg):
                     _parse_simple_toml(doc)
 
     def test_env_json_cli_overrides_and_config_paths(self) -> None:

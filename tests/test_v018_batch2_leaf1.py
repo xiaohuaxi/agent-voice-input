@@ -33,13 +33,13 @@ from agent_voice_input.config import (
     MAX_EXTRA_INSTRUCTIONS_CHARS,
     MAX_EXTRA_INSTRUCTIONS_ITEMS,
     RefinerConfig,
-    _parse_simple_toml,
     get_runtime_dir,
     load_config,
     normalize_extra_instructions,
     parse_toml,
     resolve_credentials,
 )
+from agent_voice_input.config_toml import _parse_simple_toml
 from agent_voice_input.daemon import VoiceInputDaemon, _QueuedUtterance
 from agent_voice_input.daemon_pipeline import (
     _Stage1State,

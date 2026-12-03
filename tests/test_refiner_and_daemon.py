@@ -31,7 +31,8 @@ from agent_voice_input.http_transport import (  # noqa: E402
 )
 from agent_voice_input.llm_common import AsrContext, AsrResult  # noqa: E402
 from agent_voice_input.audio_proc import pack_pcm16_mono_wav  # noqa: E402
-from agent_voice_input.config import ArchiveConfig, Config, ConfigError, HotkeyConfig, RefinerConfig, _parse_simple_toml, load_config, load_env_files, parse_toml, resolve_credentials  # noqa: E402
+from agent_voice_input.config import ArchiveConfig, Config, ConfigError, HotkeyConfig, RefinerConfig, load_config, load_env_files, parse_toml, resolve_credentials  # noqa: E402
+from agent_voice_input.config_toml import _parse_simple_toml  # noqa: E402
 from agent_voice_input.daemon import (  # noqa: E402
     MAX_ASR_CHUNK_CONCURRENCY,
     VoiceInputDaemon,

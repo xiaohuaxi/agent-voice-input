@@ -55,6 +55,7 @@ TIER_1_MODULES: tuple[str, ...] = (
     "app_scope",
     "prompts",
     "llm_common",
+    "config_toml",
     "config",
     "hotwords",
     "linux_env",
