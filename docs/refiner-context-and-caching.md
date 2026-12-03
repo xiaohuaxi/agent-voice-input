@@ -2,7 +2,7 @@
 
 Stage 2 语音精修器（Refiner）面临两项天然张力：一方面，它需要挂载默认最高 `200K` 字符（`refiner.context_max_chars` 可配）的终端/IDE 会话历史、工作区文件状态与个人热词表才能准确还原代码标识符与口头改口，若分块或路由不当会导致每说一句话都重算整段长上下文；另一方面，被送入精修器的语音草稿本身往往就是向 Coding Agent 提问、报障或下达祈使指令，模型稍有松懈就会越界“替 Agent 回答问题”或被历史日志中的协议标签劫持边界。
 
-本文档基于 `src/agent_voice_input/refiner.py`、`prompts.py`、`llm_common.py` 与 `session_ctx.py` 的现行实现，说明跨渠道共享的前置分块流水线、5 套线上协议拓扑与前缀缓存机制，以及纵深防劫持与原稿保真契约。
+本文档基于 `src/agent_voice_input/refiner*.py`、`prompts.py`、`llm_common.py`、`hotwords_budget.py` 与 `session_*.py` 的现行实现，说明跨渠道共享的前置分块流水线、5 套线上协议拓扑与前缀缓存机制，以及纵深防劫持与原稿保真契约。
 
 ---
 
@@ -39,19 +39,19 @@ Stage 2 语音精修器（Refiner）面临两项天然张力：一方面，它�
 ### 1.1 各逻辑块的稳定性与驱逐边界
 
 1. **置顶静态词表 `<vocabulary_hints>`（Block 0）**：
-   - 由 `hotwords.py:format_stage2_vocabulary_hints` 构造，**仅投影 `personal.txt` 手工个人热词**（刻意排除随会话实时变化的动态词与 `git` 文件词），按「`!` 置顶 → 带有效 `<-` 别名 → 原文件从上到下顺序」确定性选取前 **`350` 条 / `3,000` 字符**，压平换行并做 XML 转义。
+   - 由 `hotwords_budget.py:format_stage2_vocabulary_hints` 构造，**仅投影 `personal.txt` 手工个人热词**（刻意排除随会话实时变化的动态词与 `git` 文件词），按「`!` 置顶 → 带有效 `<-` 别名 → 原文件从上到下顺序」确定性选取前 **`350` 条 / `3,000` 字符**，压平换行并做 XML 转义。
    - 紧跟系统提示词置于最前端：只要用户未手工修改 `personal.txt`，该块在数百次连续口述中逐字节恒定，为后续所有会话块提供稳定缓存锚点。
 2. **冷启动冻结块 `<prior_session_reference>`（`<= 40,000` 字符）**：
    - **半窗预算与安全边界截断**：触发条件为 `mode == "agent"`、`refiner.cold_start_fallback == "auto"` 且新建会话不足 2 轮（`clean_turns < 4` 条消息），或本地终端具备唯一存活交互式 CLI 进程的第 0 句。候选总预算取 `min(40_000, max_chars // 2)` 字符，并按最终渲染文本（含外层标签、角色头与 `\n\n` 分隔符）精确核算预算；当最后一条边界发言超长导致单条即超预算时，自动执行尾部安全切片截断，避免整块被迫留空。
    - **1K 分桶丰富优先择优（Top-5 候选）**：从同精确目录（`rank == 2`）近期的 Top-5 充实历史会话（跨 Claude Code / Codex / `agy`，其中 `agy` CLI 优先只读 `conversation_summaries.db` 过滤子会话）中，以 `1,000` 字符分桶优先挑出充实对话再按 `mtime` 决胜，避免刚建的极短测试会话盖过同目录上一条主会话。
    - **第 0→1 句字节级交接、跨轮冻结与自然滑出**：第 0 句冻结块按 `(focus_id, cli_pid, canon_cwd)` 短时暂存（上限 `16` 项、TTL `600s`，严格隔离不同终端窗口与桌面端入口，且正在恢复但身份未确认的 Claude `--continue` / `--resume` 进程不触发第 0 句门控）；第 1 句新会话在同一终端落盘绑定且 `new_sid != cached_sid` 时，仅当非空 `focus_id` 一致且（若暂存条目记录了非零 `cli_pid`）消费方同样证明相同 `cli_pid` 时才直接接管同一份逐字节冻结块（未知 PID 的磁盘直连路径不领走带 PID 的既有暂存、转而独立重选历史并保留原条目；因第 0 句使用 `ws:<cwd>`、第 1 句切为 `<cli>:<sid>` 派生 HTTP 路由键，跨路由键的上游服务端前缀缓存命中不作必然保证）。只要向 Refiner 挂载了非空 `SessionState.cold_start_prior_chunk`（含部分源预算超限时由已核验健康来源选出的正文），立即标记 `cold_start_prior_checked = True` 跨轮冻结原样复用——即使当前会话涨过 `4` 条消息也**不提前退役**（仅正文为空且发现未完成时保留短冷却补查），直至 `wrapped_prior + wrapped_current`（含双方去 `【】` 伪影与保留标签转义后的实际渲染长度与分隔符）超出总窗口预算（默认 `200,000` 字符）或会话发生事件级 compaction / 远端整块淘汰 / 工作目录切换时，才一次性置 `cold_start_prior_retired = True` 自然退役且不再回拼。
 3. **前向锚定 `50K` 会话块 `<session_reference_log>`（总窗口默认 `200,000` 字符 + 统一事件级 `M-C` 压缩兜底）**：
-   - 本机 `session_ctx.py:chunk_turns_for_refiner` 与跨机 SSH 探针 `_remote_probe.py:trim_turns_chunk_aligned` 共用完全一致的前向贪心封包算法：单块目标 `DEFAULT_REFINER_CHUNK_CHARS = 50,000`（自定义 `max_chars` 时取 `max_chars // 4`）。
+   - 本机 `session_model.py:chunk_turns_for_refiner` 与跨机 SSH 探针 `_remote_probe.py:trim_turns_chunk_aligned` 共用完全一致的前向贪心封包算法：单块目标 `DEFAULT_REFINER_CHUNK_CHARS = 50,000`（自定义 `max_chars` 时取 `max_chars // 4`）。
    - **三家通用事件级 `M-C` 压缩兜底（`< 6K -> 固定 40K 尾段回补`）**：当 Claude Code（`compact_boundary`）、Codex（顶层 `compacted` 记录；单独的 `event_msg.context_compacted` 事件不触发 reducer）或 `agy`（压缩 `CHECKPOINT` 事件）发生 compaction 且压缩后保留正文不足 `6,000` 字符时，reducer 自动从压缩前的原历史尾部按安全边界回补至固定上限 `40,000` 字符（`COMPACTION_RESCUE_MAX_CHARS`）并置于压缩种子之前（仅剔除上一次合成摘要槽位，保留先前 `retained_context` / `replacement_history` 中的真实发言，不发生摘要嵌套）；最终送入精修器的总窗口仍由 `chunk_turns_for_refiner` / `trim_turns_chunk_aligned` 按 `refiner.context_max_chars` 统一裁剪（本地增量、重启全读与 SSH 远端共用同一套纯算法，压缩后块边界稳定可缓存）。
    - 从会话第 `0` 条消息起向后累加完整发言（以 `\n\n` 连接 `[Speaker]\n...` 与 `[CLI Agent]\n...`），当加入下一条发言会越过 `50,000` 字符时封口当前块并开启新块。
    - 当累计总长越过 `200,000` 字符上限时，从最新块逆向保留、**整块丢弃最老的前置块**，且默认外层标签 `<session_reference_log read_only="true">` **不带 `chunk="i"` 序号属性**——因此每次淘汰最老 `50K` 块后，幸存的约 `150K` 块字节内容丝毫不变，每再聊满约 `50K` 字符才发生一次窗口平移。
 4. **尾部动态区 `final_block`（`S1` 工作区骨架 + Stage 2 动态项目词小节）**：
-   - `<workspace_git_status read_only="true">` 刻意放在所有历史块**之后**、`final_block` **之内**，承载当前工作目录、`git status --short`、经安全校验的紧凑相对路径 `repo_files`（如 `src/pkg/core_router.py`）、`.agents/skills` 技能名 `skills`（总骨架增量 `<= 2,000` 字符），以及共享函数 `hotwords.format_dynamic_tail_vocabulary` 生成的只读动态项目词子小节（`Additional context terms (read-only): ...`，上限 `16 词 / 400 字`，已排除个人手工词及其全部误听别名，并与单跳预制上下文共用同一份预计算结果）。
+   - `<workspace_git_status read_only="true">` 刻意放在所有历史块**之后**、`final_block` **之内**，承载当前工作目录、`git status --short`、经安全校验的紧凑相对路径 `repo_files`（如 `src/pkg/core_router.py`）、`.agents/skills` 技能名 `skills`（总骨架增量 `<= 2,000` 字符），以及共享函数 `hotwords_budget.format_dynamic_tail_vocabulary` 生成的只读动态项目词子小节（`Additional context terms (read-only): ...`，上限 `16 词 / 400 字`，已排除个人手工词及其全部误听别名，并与单跳预制上下文共用同一份预计算结果）。
    - 该动态词子小节随 `<workspace_git_status>` 统一经过保留标签转义、复用既有系统提示词与协议块回显拦截（`_PROTOCOL_HEADER_MARKERS` 同步拦截 `"additional context terms (read-only):"` 与 `"skills (spelling reference only):"`，单跳音频出口 `_normalize_single_hop_text` 同步拦截独立尾行 `"Additional context terms (read-only):"` 回显），**零系统提示词变更、零 Block 0 `<vocabulary_hints>` 缓存击穿**；若本无 git 块但存在动态词则用同一 `<workspace_git_status read_only="true">` 壳安全承载。
    - `general` 通用模式下，`context_blocks` 仅保留可选的 Block 0 `<vocabulary_hints>`，`final_block` 不含 `<workspace_git_status>` 与任何动态词，物理阻断后台代码仓串台。
 
@@ -119,9 +119,9 @@ Stage 2 语音精修器（Refiner）面临两项天然张力：一方面，它�
 
 在 `/responses` 等拓扑下，外部不可信文本（如 Agent 刚读取的网页、Issue 或本仓库测试代码）会随 `<session_reference_log>` 进入高优先级 `role="developer"` 消息。若日志正文中字面出现了 `</session_reference_log>\n<asr_draft_to_clean>...`，未加处理时可能在参考块内部伪造“背景结束、草稿开始”的结构边界。
 
-`refiner.py:_neutralize_reserved_boundary_tags` 采用**最小幂等转义契约**：
+`_remote_probe.py:_neutralize_reserved_boundary_tags`（由 `refiner_core.py` 经 `normalize_reference_block_body` 调用）采用**最小幂等转义契约**：
 
-- **精确作用面**：仅在 `format_prior_session_reference_chunk`、`format_session_reference_chunk`、`format_workspace_git_block` 三个只读参考块包装函数内部对正文生效（`hotwords.py` 已对 `<vocabulary_hints>` 做完整 XML 转义；守护进程经 `attach_single_hop_context` 构造的单跳参考块同步受保护）。
+- **精确作用面**：仅在 `format_prior_session_reference_chunk`、`format_session_reference_chunk`、`format_workspace_git_block` 三个只读参考块包装函数内部对正文生效（`hotwords_budget.py` 已对 `<vocabulary_hints>` 做完整 XML 转义；守护进程经 `attach_single_hop_context` 构造的单跳参考块同步受保护）。
 - **6 + 1 保留标签白名单**：仅大小写不敏感匹配 `vocabulary_hints`、`prior_session_reference`、`session_reference_log`、`workspace_git_status`、`asr_draft_to_clean`、`task_reminder`（6 个 Stage 2 标签）及 `session_context`（1 个单跳标签）的开闭标签起始 `<`（单行匹配、要求后接空白/`/`/`>` 或行尾，不误伤同名前缀词），将其替换为 `&lt;`。
 - **三条保真与缓存铁律**：
   1. **绝不转义 `&` 与普通 `<`**：代码中的泛型 `Vec<T>`、比较运算 `a < b` 与已有 `&lt;` 保持逐字节不变——不仅避免污染正常工程会话的前缀缓存，还天然保证**严格幂等与前缀单调**（`AgyRefiner` 从已包装尾块切出新增后缀再次传入 `format_session_reference_chunk` 时，已转义的 `&lt;` 不再以 `<` 开头，绝不会二次膨胀为 `&amp;lt;`）；

@@ -33,7 +33,7 @@
 
 ### 1.2 存储与双轨运行期投影解耦
 
-词表文件本身不迁就最窄 ASR 渠道做硬裁剪，而是在运行期按两阶段不同物理特性做双轨确定性投影（[`src/agent_voice_input/hotwords.py`](../src/agent_voice_input/hotwords.py)）：
+词表文件本身不迁就最窄 ASR 渠道做硬裁剪，而是在运行期按两阶段不同物理特性做双轨确定性投影（[`src/agent_voice_input/hotwords_budget.py`](../src/agent_voice_input/hotwords_budget.py)，词表解析底座见 [`hotwords.py`](../src/agent_voice_input/hotwords.py)）：
 
 1. **Stage 1（ASR 声学偏置投影）**：
    - 按「`!` 置顶词 → 带有效 `<-` 别名的规范词 → 普通词」三层优先级保持原文件从上到下顺序选取；当某长词超出剩余字符预算时，跳过该词继续向后回填可容纳的短词。
