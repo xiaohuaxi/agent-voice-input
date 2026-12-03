@@ -173,7 +173,7 @@ class TestLinuxPlatformRouting(unittest.TestCase):
     def test_create_platform_routes_all_os_and_linux_sessions(self) -> None:
         cfg = Config()
 
-        with mock.patch.object(daemon_mod.sys, "platform", "darwin"):
+        with mock.patch("sys.platform", "darwin"):
             plat_mac = daemon_mod.create_platform(cfg, env={})
             try:
                 self.assertIsInstance(plat_mac, platform_macos.MacOSPlatform)
@@ -181,7 +181,7 @@ class TestLinuxPlatformRouting(unittest.TestCase):
                 plat_mac.close()
 
         with (
-            mock.patch.object(daemon_mod.sys, "platform", "linux"),
+            mock.patch("sys.platform", "linux"),
             mock.patch("agent_voice_input.daemon.is_wsl", return_value=True),
         ):
             plat_wsl = daemon_mod.create_platform(cfg, env={})
@@ -191,7 +191,7 @@ class TestLinuxPlatformRouting(unittest.TestCase):
                 plat_wsl.close()
 
         with (
-            mock.patch.object(daemon_mod.sys, "platform", "linux"),
+            mock.patch("sys.platform", "linux"),
             mock.patch("agent_voice_input.daemon.is_wsl", return_value=False),
             _wayland_env_ctx() as wayland_env,
         ):
@@ -239,7 +239,7 @@ class TestLinuxPlatformRouting(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "Inconsistent"):
                 daemon_mod.create_platform(cfg, env={"XDG_SESSION_TYPE": "wayland", "DISPLAY": ":0"})
 
-        with mock.patch.object(daemon_mod.sys, "platform", "freebsd14"):
+        with mock.patch("sys.platform", "freebsd14"):
             with self.assertRaisesRegex(RuntimeError, "Unsupported platform"):
                 daemon_mod.create_platform(cfg, env={})
 

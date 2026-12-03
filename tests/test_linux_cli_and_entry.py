@@ -462,7 +462,7 @@ class TestLinuxCliSubcommands(unittest.TestCase):
             }
             out_setup = io.StringIO()
             with (
-                mock.patch.object(cli_mod.sys, "platform", "linux"),
+                mock.patch("sys.platform", "linux"),
                 mock.patch.dict(os.environ, gnome_env, clear=True),
                 mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=False),
                 mock.patch(
@@ -491,7 +491,7 @@ class TestLinuxCliSubcommands(unittest.TestCase):
             # Conflict without --force -> rc=1
             err_conf = io.StringIO()
             with (
-                mock.patch.object(cli_mod.sys, "platform", "linux"),
+                mock.patch("sys.platform", "linux"),
                 mock.patch.dict(os.environ, gnome_env, clear=True),
                 mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=False),
                 mock.patch(
@@ -511,7 +511,7 @@ class TestLinuxCliSubcommands(unittest.TestCase):
             # Status + remove
             out_st = io.StringIO()
             with (
-                mock.patch.object(cli_mod.sys, "platform", "linux"),
+                mock.patch("sys.platform", "linux"),
                 mock.patch.dict(os.environ, gnome_env, clear=True),
                 mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=False),
                 mock.patch(
@@ -531,7 +531,7 @@ class TestLinuxCliSubcommands(unittest.TestCase):
 
             out_rm = io.StringIO()
             with (
-                mock.patch.object(cli_mod.sys, "platform", "linux"),
+                mock.patch("sys.platform", "linux"),
                 mock.patch.dict(os.environ, gnome_env, clear=True),
                 mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=False),
                 mock.patch(
@@ -547,7 +547,7 @@ class TestLinuxCliSubcommands(unittest.TestCase):
             kde_env = {**gnome_env, "XDG_CURRENT_DESKTOP": "KDE"}
             out_kde = io.StringIO()
             with (
-                mock.patch.object(cli_mod.sys, "platform", "linux"),
+                mock.patch("sys.platform", "linux"),
                 mock.patch.dict(os.environ, kde_env, clear=True),
                 mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=False),
                 mock.patch(
@@ -574,7 +574,7 @@ class TestLinuxCliSubcommands(unittest.TestCase):
             # KDE external conflict prints owner, force rejection note, and suggested free key
             err_kde_conf = io.StringIO()
             with (
-                mock.patch.object(cli_mod.sys, "platform", "linux"),
+                mock.patch("sys.platform", "linux"),
                 mock.patch.dict(os.environ, kde_env, clear=True),
                 mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=False),
                 mock.patch(
@@ -605,7 +605,7 @@ class TestLinuxCliSubcommands(unittest.TestCase):
             # KDE cancel-only conflict suggests --cancel-binding / --no-cancel (NOT only --binding)
             err_kde_cancel_conf = io.StringIO()
             with (
-                mock.patch.object(cli_mod.sys, "platform", "linux"),
+                mock.patch("sys.platform", "linux"),
                 mock.patch.dict(os.environ, kde_env, clear=True),
                 mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=False),
                 mock.patch(
@@ -637,7 +637,7 @@ class TestLinuxCliSubcommands(unittest.TestCase):
             # KDE cancel-only conflict with custom --binding F8 MUST preserve --binding F8 in suggestions
             err_kde_custom_t = io.StringIO()
             with (
-                mock.patch.object(cli_mod.sys, "platform", "linux"),
+                mock.patch("sys.platform", "linux"),
                 mock.patch.dict(os.environ, kde_env, clear=True),
                 mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=False),
                 mock.patch(
@@ -670,7 +670,7 @@ class TestLinuxCliSubcommands(unittest.TestCase):
 
             err_kde_backtick = io.StringIO()
             with (
-                mock.patch.object(cli_mod.sys, "platform", "linux"),
+                mock.patch("sys.platform", "linux"),
                 mock.patch.dict(os.environ, kde_env, clear=True),
                 mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=False),
                 mock.patch(
@@ -712,7 +712,7 @@ class TestLinuxCliSubcommands(unittest.TestCase):
             # KDE toggle-only conflict with custom --cancel-binding or --no-cancel MUST preserve it
             err_kde_custom_c = io.StringIO()
             with (
-                mock.patch.object(cli_mod.sys, "platform", "linux"),
+                mock.patch("sys.platform", "linux"),
                 mock.patch.dict(os.environ, kde_env, clear=True),
                 mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=False),
                 mock.patch(
@@ -743,7 +743,7 @@ class TestLinuxCliSubcommands(unittest.TestCase):
 
             err_kde_custom_nc = io.StringIO()
             with (
-                mock.patch.object(cli_mod.sys, "platform", "linux"),
+                mock.patch("sys.platform", "linux"),
                 mock.patch.dict(os.environ, kde_env, clear=True),
                 mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=False),
                 mock.patch(
@@ -772,7 +772,7 @@ class TestLinuxCliSubcommands(unittest.TestCase):
             # KDE both toggle & cancel conflict suggests both --binding and --cancel-binding
             err_kde_both_conf = io.StringIO()
             with (
-                mock.patch.object(cli_mod.sys, "platform", "linux"),
+                mock.patch("sys.platform", "linux"),
                 mock.patch.dict(os.environ, kde_env, clear=True),
                 mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=False),
                 mock.patch(
@@ -801,7 +801,7 @@ class TestLinuxCliSubcommands(unittest.TestCase):
             # KDE status + remove
             out_kde_st = io.StringIO()
             with (
-                mock.patch.object(cli_mod.sys, "platform", "linux"),
+                mock.patch("sys.platform", "linux"),
                 mock.patch.dict(os.environ, kde_env, clear=True),
                 mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=False),
                 mock.patch(
@@ -822,7 +822,7 @@ class TestLinuxCliSubcommands(unittest.TestCase):
 
             out_kde_rm = io.StringIO()
             with (
-                mock.patch.object(cli_mod.sys, "platform", "linux"),
+                mock.patch("sys.platform", "linux"),
                 mock.patch.dict(os.environ, kde_env, clear=True),
                 mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=False),
                 mock.patch(
@@ -837,7 +837,7 @@ class TestLinuxCliSubcommands(unittest.TestCase):
         # 3. macOS gives clear non-Linux message
         out_mac = io.StringIO()
         with (
-            mock.patch.object(cli_mod.sys, "platform", "darwin"),
+            mock.patch("sys.platform", "darwin"),
             mock.patch("sys.stdout", out_mac),
         ):
             self.assertEqual(cli_mod.main(["hotkey", "status"]), 0)
@@ -854,7 +854,7 @@ class TestLinuxCliSubcommands(unittest.TestCase):
             }
             err_rst = io.StringIO()
             with (
-                mock.patch.object(cli_mod.sys, "platform", "linux"),
+                mock.patch("sys.platform", "linux"),
                 mock.patch.dict(os.environ, ssh_env, clear=True),
                 mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=False),
                 mock.patch.object(cli_mod, "_cmd_stop") as m_stop,
@@ -868,7 +868,7 @@ class TestLinuxCliSubcommands(unittest.TestCase):
 
             err_st = io.StringIO()
             with (
-                mock.patch.object(cli_mod.sys, "platform", "linux"),
+                mock.patch("sys.platform", "linux"),
                 mock.patch.dict(os.environ, ssh_env, clear=True),
                 mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=False),
                 mock.patch("sys.stderr", err_st),
@@ -883,7 +883,7 @@ class TestLinuxCliSubcommands(unittest.TestCase):
             rt_live.mkdir(mode=0o700)
             out_alr = io.StringIO()
             with (
-                mock.patch.object(cli_mod.sys, "platform", "linux"),
+                mock.patch("sys.platform", "linux"),
                 mock.patch.dict(
                     os.environ,
                     {**ssh_env, "AGENT_VOICE_INPUT_RUNTIME_DIR": str(rt_live)},
@@ -956,7 +956,7 @@ class TestLinuxCliSubcommands(unittest.TestCase):
             }
             err_stale = io.StringIO()
             with (
-                mock.patch.object(cli_mod.sys, "platform", "linux"),
+                mock.patch("sys.platform", "linux"),
                 mock.patch.dict(os.environ, stale_x11_env, clear=True),
                 mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=False),
                 mock.patch("agent_voice_input.platform_linux._is_local_x11_socket_reachable", return_value=False),
@@ -971,7 +971,7 @@ class TestLinuxCliSubcommands(unittest.TestCase):
             # [P1-R2-4] Live X11 socket with invalid XAUTHORITY -> `restart` fails BEFORE calling _cmd_stop!
             err_auth = io.StringIO()
             with (
-                mock.patch.object(cli_mod.sys, "platform", "linux"),
+                mock.patch("sys.platform", "linux"),
                 mock.patch.dict(
                     os.environ,
                     {**stale_x11_env, "DISPLAY": ":0", "XAUTHORITY": str(Path(td) / "stale.Xauthority")},
@@ -1029,7 +1029,7 @@ class TestLinuxCliSubcommands(unittest.TestCase):
                 # Case 1: xprop unavailable (missing from PATH) -> restart exits 1, old daemon still alive!
                 err_nox = io.StringIO()
                 with (
-                    mock.patch.object(cli_mod.sys, "platform", "linux"),
+                    mock.patch("sys.platform", "linux"),
                     mock.patch.dict(os.environ, base_env, clear=True),
                     mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=False),
                     mock.patch("agent_voice_input.platform_linux._is_local_x11_socket_reachable", return_value=True),
@@ -1053,7 +1053,7 @@ class TestLinuxCliSubcommands(unittest.TestCase):
                     stderr="xprop: 无法打开显示 ':0'\n".encode("utf-8"),
                 )
                 with (
-                    mock.patch.object(cli_mod.sys, "platform", "linux"),
+                    mock.patch("sys.platform", "linux"),
                     mock.patch.dict(os.environ, base_env, clear=True),
                     mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=False),
                     mock.patch("agent_voice_input.platform_linux._is_local_x11_socket_reachable", return_value=True),
@@ -1071,7 +1071,7 @@ class TestLinuxCliSubcommands(unittest.TestCase):
 
                 # Case 3: Cold start preflight (require_verified_x11=False) still allows missing xprop.
                 with (
-                    mock.patch.object(cli_mod.sys, "platform", "linux"),
+                    mock.patch("sys.platform", "linux"),
                     mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=False),
                     mock.patch("agent_voice_input.platform_linux._is_local_x11_socket_reachable", return_value=True),
                     mock.patch("agent_voice_input.platform_linux.shutil.which", return_value=None),
@@ -1102,7 +1102,7 @@ class TestLinuxCliSubcommands(unittest.TestCase):
             )
             buf_wl = io.StringIO()
             with (
-                mock.patch.object(cli_mod.sys, "platform", "linux"),
+                mock.patch("sys.platform", "linux"),
                 mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=False),
                 mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
                 mock.patch("agent_voice_input.platform_linux.probe_linux_host", return_value=probe_wl_miss),
@@ -1128,7 +1128,7 @@ class TestLinuxCliSubcommands(unittest.TestCase):
             )
             buf_x11 = io.StringIO()
             with (
-                mock.patch.object(cli_mod.sys, "platform", "linux"),
+                mock.patch("sys.platform", "linux"),
                 mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=False),
                 mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
                 mock.patch("agent_voice_input.platform_linux.probe_linux_host", return_value=probe_x11),
@@ -1152,7 +1152,7 @@ class TestLinuxCliSubcommands(unittest.TestCase):
             )
             buf_ssh = io.StringIO()
             with (
-                mock.patch.object(cli_mod.sys, "platform", "linux"),
+                mock.patch("sys.platform", "linux"),
                 mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=False),
                 mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
                 mock.patch("agent_voice_input.platform_linux.probe_linux_host", return_value=probe_ssh),
@@ -1234,7 +1234,7 @@ class TestLinuxCliSubcommands(unittest.TestCase):
             # Missing xprop (with xclip & xdotool present) -> doctor --json MUST report x11_clipboard_only, never x11_auto_paste
             buf_noxprop = io.StringIO()
             with (
-                mock.patch.object(cli_mod.sys, "platform", "linux"),
+                mock.patch("sys.platform", "linux"),
                 mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=False),
                 mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
                 mock.patch(
@@ -1281,7 +1281,7 @@ class TestLinuxCliSubcommands(unittest.TestCase):
             buf_noxclip_json = io.StringIO()
             buf_noxclip_txt = io.StringIO()
             with (
-                mock.patch.object(cli_mod.sys, "platform", "linux"),
+                mock.patch("sys.platform", "linux"),
                 mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=False),
                 mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
                 mock.patch(
@@ -1336,7 +1336,7 @@ class TestLinuxCliSubcommands(unittest.TestCase):
             )
             buf_fail = io.StringIO()
             with (
-                mock.patch.object(cli_mod.sys, "platform", "linux"),
+                mock.patch("sys.platform", "linux"),
                 mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=False),
                 mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
                 mock.patch("agent_voice_input.platform_linux.probe_linux_host", return_value=probe_auth_fail),
@@ -1360,7 +1360,7 @@ class TestLinuxCliSubcommands(unittest.TestCase):
             )
             buf_unver = io.StringIO()
             with (
-                mock.patch.object(cli_mod.sys, "platform", "linux"),
+                mock.patch("sys.platform", "linux"),
                 mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=False),
                 mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
                 mock.patch("agent_voice_input.platform_linux.probe_linux_host", return_value=probe_unver),
@@ -1383,7 +1383,7 @@ class TestLinuxCliSubcommands(unittest.TestCase):
             )
             buf_ok = io.StringIO()
             with (
-                mock.patch.object(cli_mod.sys, "platform", "linux"),
+                mock.patch("sys.platform", "linux"),
                 mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=False),
                 mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
                 mock.patch("agent_voice_input.platform_linux.probe_linux_host", return_value=probe_ok),
@@ -1415,7 +1415,7 @@ class TestLinuxCliSubcommands(unittest.TestCase):
             # 1. --no-setup-hotkey skips GNOME setup
             out_no = io.StringIO()
             with (
-                mock.patch.object(cli_mod.sys, "platform", "linux"),
+                mock.patch("sys.platform", "linux"),
                 mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=False),
                 mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
                 mock.patch("agent_voice_input.linux_hotkeys.setup_gnome_hotkeys") as m_hk,
@@ -1428,7 +1428,7 @@ class TestLinuxCliSubcommands(unittest.TestCase):
             # 2. --setup-hotkey registers GNOME shortcuts non-interactively and shows tmux snippet
             out_yes = io.StringIO()
             with (
-                mock.patch.object(cli_mod.sys, "platform", "linux"),
+                mock.patch("sys.platform", "linux"),
                 mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=False),
                 mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
                 mock.patch("agent_voice_input._tmux.resolve_tmux_bin", return_value="/usr/bin/tmux"),
@@ -1449,7 +1449,7 @@ class TestLinuxCliSubcommands(unittest.TestCase):
             answers = iter(["y", "y"])
             out_int = io.StringIO()
             with (
-                mock.patch.object(cli_mod.sys, "platform", "linux"),
+                mock.patch("sys.platform", "linux"),
                 mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=False),
                 mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
                 mock.patch("agent_voice_input._tmux.resolve_tmux_bin", return_value="/usr/bin/tmux"),
@@ -1478,7 +1478,7 @@ class TestLinuxCliSubcommands(unittest.TestCase):
             kde_answers = iter(["y", "y"])
             out_kde_init = io.StringIO()
             with (
-                mock.patch.object(cli_mod.sys, "platform", "linux"),
+                mock.patch("sys.platform", "linux"),
                 mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=False),
                 mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
                 mock.patch("agent_voice_input._tmux.resolve_tmux_bin", return_value="/usr/bin/tmux"),
@@ -1504,7 +1504,7 @@ class TestLinuxCliSubcommands(unittest.TestCase):
             kde_env2 = {**kde_env, "HOME": str(kde_home2)}
             out_kde_init_conf = io.StringIO()
             with (
-                mock.patch.object(cli_mod.sys, "platform", "linux"),
+                mock.patch("sys.platform", "linux"),
                 mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=False),
                 mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
                 mock.patch("agent_voice_input._tmux.resolve_tmux_bin", return_value=""),
@@ -1569,7 +1569,7 @@ class TestLinuxCliSubcommands(unittest.TestCase):
             )
             out_ok = io.StringIO()
             with (
-                mock.patch.object(cli_mod.sys, "platform", "linux"),
+                mock.patch("sys.platform", "linux"),
                 mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=False),
                 mock.patch("agent_voice_input.platform_linux.probe_linux_host", return_value=kde_info),
                 mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
@@ -1596,7 +1596,7 @@ class TestLinuxCliSubcommands(unittest.TestCase):
             )
             out_warn = io.StringIO()
             with (
-                mock.patch.object(cli_mod.sys, "platform", "linux"),
+                mock.patch("sys.platform", "linux"),
                 mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=False),
                 mock.patch("agent_voice_input.platform_linux.probe_linux_host", return_value=kde_unreg),
                 mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
@@ -1613,7 +1613,7 @@ class TestLinuxCliSubcommands(unittest.TestCase):
             headless_env = {"HOME": td, "AGENT_VOICE_INPUT_RUNTIME_DIR": td}
             out_kt = io.StringIO()
             with (
-                mock.patch.object(cli_mod.sys, "platform", "linux"),
+                mock.patch("sys.platform", "linux"),
                 mock.patch.dict(os.environ, headless_env, clear=True),
                 mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=False),
                 mock.patch("agent_voice_input.platform_wsl.run_key_test") as m_wsl_kt,
@@ -1631,7 +1631,7 @@ class TestLinuxCliSubcommands(unittest.TestCase):
             wav.write_bytes(b"RIFF")
             err_once = io.StringIO()
             with (
-                mock.patch.object(cli_mod.sys, "platform", "linux"),
+                mock.patch("sys.platform", "linux"),
                 mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=False),
                 mock.patch("agent_voice_input.daemon.create_platform") as m_plat,
                 mock.patch("sys.stderr", err_once),
@@ -1845,8 +1845,8 @@ class TestLinuxCliSubcommands(unittest.TestCase):
                     out_buf = io.StringIO()
                     err_buf = io.StringIO()
                     with (
-                        mock.patch.object(cli_mod.sys, "platform", "linux"),
-                        mock.patch("agent_voice_input.daemon_pipeline.sys.platform", "linux"),
+                        mock.patch("sys.platform", "linux"),
+                        mock.patch("sys.platform", "linux"),
                         mock.patch.dict(os.environ, wl_env, clear=True),
                         mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=False),
                         mock.patch("agent_voice_input.daemon_pipeline._effective_is_wsl", return_value=False),
@@ -1888,8 +1888,8 @@ class TestLinuxCliSubcommands(unittest.TestCase):
                     out_buf = io.StringIO()
                     err_buf = io.StringIO()
                     with (
-                        mock.patch.object(cli_mod.sys, "platform", "linux"),
-                        mock.patch("agent_voice_input.daemon_pipeline.sys.platform", "linux"),
+                        mock.patch("sys.platform", "linux"),
+                        mock.patch("sys.platform", "linux"),
                         mock.patch.dict(os.environ, s_env, clear=True),
                         mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=False),
                         mock.patch("agent_voice_input.daemon_pipeline._effective_is_wsl", return_value=False),

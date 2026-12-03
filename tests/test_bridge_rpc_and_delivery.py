@@ -525,7 +525,7 @@ class TestMacOSPasteDeadlineTmuxAndNoTls(unittest.TestCase):
             seen_timeouts: list[float] = []
 
             with (
-                mock.patch.object(mac_mod.sys, "platform", "darwin"),
+                mock.patch("sys.platform", "darwin"),
                 mock.patch.object(
                     mac_mod,
                     "compile_mac_shim",
@@ -694,7 +694,7 @@ class TestPhase1ColdReviewRegressions(unittest.TestCase):
 
             plat_ok = WslPlatform(Config(), env=env_wsl)
             with (
-                mock.patch.object(cli_mod.sys, "platform", "linux"),
+                mock.patch("sys.platform", "linux"),
                 mock.patch.object(wsl_mod, "resolve_powershell_exe", return_value="/mnt/c/ps.exe"),
                 mock.patch.object(wsl_mod, "to_windows_path", return_value="C:\\win_shim.ps1"),
                 mock.patch.object(wsl_mod.subprocess, "run", side_effect=_fake_ps_ok),
@@ -725,7 +725,7 @@ class TestPhase1ColdReviewRegressions(unittest.TestCase):
             seen_origins.clear()
             plat_to = WslPlatform(Config(), env=env_wsl)
             with (
-                mock.patch.object(cli_mod.sys, "platform", "linux"),
+                mock.patch("sys.platform", "linux"),
                 mock.patch.object(wsl_mod, "resolve_powershell_exe", return_value="/mnt/c/ps.exe"),
                 mock.patch.object(wsl_mod, "to_windows_path", return_value="C:\\win_shim.ps1"),
                 mock.patch.object(

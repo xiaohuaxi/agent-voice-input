@@ -239,7 +239,7 @@ class StartStatusDriftAndHelpTests(unittest.TestCase):
 
             out_doc_perm = io.StringIO()
             with (
-                mock.patch.object(cli_mod.sys, "platform", "linux"),
+                mock.patch("sys.platform", "linux"),
                 mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=False),
                 mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
                 mock.patch(
@@ -298,7 +298,7 @@ class StartStatusDriftAndHelpTests(unittest.TestCase):
                 # `doctor` also reports WARN unresponsive (not stopped!)
                 out_doc_unresp = io.StringIO()
                 with (
-                    mock.patch.object(cli_mod.sys, "platform", "linux"),
+                    mock.patch("sys.platform", "linux"),
                     mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=False),
                     mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
                     mock.patch("sys.stdout", out_doc_unresp),
@@ -355,7 +355,7 @@ class StartStatusDriftAndHelpTests(unittest.TestCase):
 
             out_doc_drift = io.StringIO()
             with (
-                mock.patch.object(cli_mod.sys, "platform", "linux"),
+                mock.patch("sys.platform", "linux"),
                 mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=False),
                 mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
                 mock.patch("agent_voice_input.control_ipc.send_control_command", return_value=dict(drifted_resp)),
@@ -1266,7 +1266,7 @@ class CliTextUxDriftAndIntegrateTipTests(unittest.TestCase):
             # Doctor separates [asr] and [keys] (only lists configured keys, no 8x 'not set' spam)
             out_doc = io.StringIO()
             with (
-                mock.patch.object(cli_mod.sys, "platform", "linux"),
+                mock.patch("sys.platform", "linux"),
                 mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=False),
                 mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
                 mock.patch("agent_voice_input.control_ipc.send_control_command", return_value=dict(fake_code_drift)),
@@ -1324,7 +1324,7 @@ class CliTextUxDriftAndIntegrateTipTests(unittest.TestCase):
                 }
                 buf = io.StringIO()
                 with (
-                    mock.patch.object(cli_mod.sys, "platform", plat),
+                    mock.patch("sys.platform", plat),
                     mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=is_wsl_val),
                     mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
                     mock.patch("agent_voice_input.platform_macos.compile_mac_shim", return_value=(None, "")),

@@ -439,7 +439,7 @@ class ModelLevelPingAndPreflightTests(unittest.TestCase):
 
                 buf = io.StringIO()
                 with (
-                    mock.patch.object(cli_mod.sys, "platform", "linux"),
+                    mock.patch("sys.platform", "linux"),
                     mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=False),
                     mock.patch("agent_voice_input.platform_linux._is_local_x11_socket_reachable", return_value=True),
                     mock.patch("agent_voice_input.platform_linux._probe_x11_display_auth", return_value=("ok", "")),
@@ -1025,7 +1025,7 @@ class DoctorLiveInferencePingTests(unittest.TestCase):
             # Human mode emits probing notice on stderr
             out_h, err_h = io.StringIO(), io.StringIO()
             with (
-                mock.patch.object(cli_mod.sys, "platform", "linux"),
+                mock.patch("sys.platform", "linux"),
                 mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=False),
                 mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
                 mock.patch("sys.stdout", out_h),
@@ -1039,7 +1039,7 @@ class DoctorLiveInferencePingTests(unittest.TestCase):
             # JSON mode keeps stdout pure JSON and stderr completely silent
             out_j, err_j = io.StringIO(), io.StringIO()
             with (
-                mock.patch.object(cli_mod.sys, "platform", "linux"),
+                mock.patch("sys.platform", "linux"),
                 mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=False),
                 mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
                 mock.patch("sys.stdout", out_j),
@@ -1099,7 +1099,7 @@ class DoctorLiveInferencePingTests(unittest.TestCase):
 
             out_ok = io.StringIO()
             with (
-                mock.patch.object(cli_mod.sys, "platform", "linux"),
+                mock.patch("sys.platform", "linux"),
                 mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=False),
                 mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
                 mock.patch("sys.stdout", out_ok),
@@ -1143,7 +1143,7 @@ class DoctorLiveInferencePingTests(unittest.TestCase):
 
             out_400 = io.StringIO()
             with (
-                mock.patch.object(cli_mod.sys, "platform", "linux"),
+                mock.patch("sys.platform", "linux"),
                 mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=False),
                 mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
                 mock.patch("sys.stdout", out_400),
@@ -1171,7 +1171,7 @@ class DoctorLiveInferencePingTests(unittest.TestCase):
 
             out_sse = io.StringIO()
             with (
-                mock.patch.object(cli_mod.sys, "platform", "linux"),
+                mock.patch("sys.platform", "linux"),
                 mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=False),
                 mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
                 mock.patch("sys.stdout", out_sse),
@@ -1238,7 +1238,7 @@ class DoctorLiveInferencePingTests(unittest.TestCase):
 
             out_ni = io.StringIO()
             with (
-                mock.patch.object(cli_mod.sys, "platform", "linux"),
+                mock.patch("sys.platform", "linux"),
                 mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=False),
                 mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
                 mock.patch("sys.stdout", out_ni),

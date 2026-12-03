@@ -736,7 +736,7 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
             }
             cfg = Config(refiner=RefinerConfig(provider="off"))
             out_buf = io.StringIO()
-            with mock.patch.object(cli_mod.sys, "platform", "darwin"), mock.patch(
+            with mock.patch("sys.platform", "darwin"), mock.patch(
                 "agent_voice_input.platform_macos.probe_macos_host", return_value=fake_probe
             ), mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/opt/homebrew/bin/ffmpeg"), mock.patch(
                 "sys.stdout", out_buf
@@ -753,7 +753,7 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
             # Verify CLI key-test routes to run_macos_key_test on darwin (never PowerShell)
             cfg_toml = tmp / "k.toml"
             cfg_toml.write_text('[refiner]\nprovider = "off"\n', encoding="utf-8")
-            with mock.patch.object(cli_mod.sys, "platform", "darwin"), mock.patch(
+            with mock.patch("sys.platform", "darwin"), mock.patch(
                 "agent_voice_input.platform_macos.run_macos_key_test", return_value=0
             ) as mock_mkt, mock.patch.dict(os.environ, {"HOME": str(tmp)}, clear=False):
                 rc_kt = cli_mod.main(["key-test", "--config", str(cfg_toml), "--seconds", "3"])
@@ -1100,7 +1100,7 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
             }
             orig_st_init = SessionTracker
             buf = io.StringIO()
-            with mock.patch.object(cli_mod.sys, "platform", "darwin"), mock.patch.object(
+            with mock.patch("sys.platform", "darwin"), mock.patch.object(
                 cli_mod, "_is_macbook_laptop", return_value=False
             ), mock.patch(
                 "agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/opt/homebrew/bin/ffmpeg"
@@ -2148,7 +2148,7 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
             }
             doc_buf = io.StringIO()
             with (
-                mock.patch.object(cli_mod.sys, "platform", "darwin"),
+                mock.patch("sys.platform", "darwin"),
                 mock.patch("agent_voice_input.platform_macos.probe_macos_host", return_value=fake_probe_noclts),
                 mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/opt/homebrew/bin/ffmpeg"),
                 mock.patch("sys.stdout", doc_buf),
@@ -2508,7 +2508,7 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
             # 4a. Already-running branch: returns 0 without calling compile_mac_shim or run_mac_shim_self_check
             out_running, err_running = io.StringIO(), io.StringIO()
             with (
-                mock.patch.object(cli_mod.sys, "platform", "darwin"),
+                mock.patch("sys.platform", "darwin"),
                 mock.patch(
                     "agent_voice_input.control_ipc.send_control_command",
                     return_value={"ok": True, "pid": 4321, "state": "idle", "shim_ok": True},
@@ -2546,7 +2546,7 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
 
             out_fresh, err_fresh = io.StringIO(), io.StringIO()
             with (
-                mock.patch.object(cli_mod.sys, "platform", "darwin"),
+                mock.patch("sys.platform", "darwin"),
                 mock.patch("agent_voice_input.control_ipc.send_control_command", side_effect=_ctrl_down_then_up),
                 mock.patch("agent_voice_input.platform_macos.compile_mac_shim", return_value=(fake_shim_bin, "")),
                 mock.patch("agent_voice_input.platform_macos.run_mac_shim_self_check", return_value=(True, sc_payload, "")) as mock_sc_fresh,
@@ -2586,7 +2586,7 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
             }
             doc_ssh_buf = io.StringIO()
             with (
-                mock.patch.object(cli_mod.sys, "platform", "darwin"),
+                mock.patch("sys.platform", "darwin"),
                 mock.patch("agent_voice_input.platform_macos.probe_macos_host", return_value=fake_probe_ssh),
                 mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/opt/homebrew/bin/ffmpeg"),
                 mock.patch("sys.stdout", doc_ssh_buf),
@@ -2677,7 +2677,7 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
             plat_mock_iso = MacOSPlatform(Config(), env=cli_env, cache_dir=tmp / "c_iso_mock")
             plat_mock_iso._ff_rec = FfmpegWavRecorder(cmd_factory=lambda _f, _s: [sys.executable, "-c", "pass"])
             with (
-                mock.patch("agent_voice_input.platform_macos.sys.platform", "darwin"),
+                mock.patch("sys.platform", "darwin"),
                 mock.patch("agent_voice_input.platform_macos.compile_mac_shim") as mock_iso_comp,
             ):
                 self.assertIsNone(plat_mock_iso._probe_unmanaged_audio_status())
@@ -2685,7 +2685,7 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
 
             plat_prod_once = MacOSPlatform(Config(), env=cli_env, cache_dir=tmp / "c_iso_prod")
             with (
-                mock.patch("agent_voice_input.platform_macos.sys.platform", "darwin"),
+                mock.patch("sys.platform", "darwin"),
                 mock.patch("agent_voice_input.platform_macos._find_cached_mac_shim_bin", return_value=fake_shim_bin),
                 mock.patch("agent_voice_input.platform_macos.compile_mac_shim") as mock_prod_comp,
                 mock.patch(
@@ -3777,7 +3777,7 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
             }
             doc_out = io.StringIO()
             with (
-                mock.patch.object(cli_mod.sys, "platform", "darwin"),
+                mock.patch("sys.platform", "darwin"),
                 mock.patch("agent_voice_input.platform_macos.probe_macos_host", return_value=fake_term_probe),
                 mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/opt/homebrew/bin/ffmpeg"),
                 mock.patch.object(SessionTracker, "resolve_session", return_value=None),

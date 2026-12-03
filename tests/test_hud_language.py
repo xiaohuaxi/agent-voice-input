@@ -1285,7 +1285,7 @@ class HudLanguageConfigAndResolutionTests(unittest.TestCase):
 
         be_arr = array.array("h", [mid_amp, -mid_amp] * 20)
         be_arr.byteswap()
-        with mock.patch("agent_voice_input.hud.sys.byteorder", "big"), mock.patch.dict(sys.modules, {"audioop": None}):
+        with mock.patch("sys.byteorder", "big"), mock.patch.dict(sys.modules, {"audioop": None}):
             self.assertAlmostEqual(pcm16le_rms_level(be_arr.tobytes()), 0.5, delta=0.02)
         for py_file in (_REPO_ROOT / "src" / "agent_voice_input").glob("*.py"):
             tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))

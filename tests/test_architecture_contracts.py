@@ -79,6 +79,33 @@ def _parse_package_asts() -> dict[str, ast.Module]:
     return trees
 
 
+def _load_coverage_tier_modules() -> tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]:
+    cov_script = REPO_ROOT / "scripts" / "check_coverage.py"
+    tree = ast.parse(cov_script.read_text(encoding="utf-8"), filename=str(cov_script))
+    tier_names = ("TIER_1_MODULES", "TIER_2_MODULES", "TIER_3_MODULES")
+    found: dict[str, tuple[str, ...]] = {}
+    for stmt in tree.body:
+        target_name: str | None = None
+        value_node: ast.AST | None = None
+        if isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
+            target_name = stmt.target.id
+            value_node = stmt.value
+        elif (
+            isinstance(stmt, ast.Assign)
+            and len(stmt.targets) == 1
+            and isinstance(stmt.targets[0], ast.Name)
+        ):
+            target_name = stmt.targets[0].id
+            value_node = stmt.value
+        if target_name in tier_names and value_node is not None:
+            raw = ast.literal_eval(value_node)
+            found[target_name] = tuple(str(item) for item in raw)
+    missing = [name for name in tier_names if name not in found]
+    if missing:
+        raise AssertionError(f"Missing coverage tier definitions in {cov_script}: {missing}")
+    return found["TIER_1_MODULES"], found["TIER_2_MODULES"], found["TIER_3_MODULES"]
+
+
 def _collect_compiled_runtime_loads(
     src: str, filename: str = "<mem>"
 ) -> tuple[set[str], set[str]]:
@@ -159,7 +186,24 @@ class TestModuleImportDagAndProbeIsolation(unittest.TestCase):
     def test_intra_package_imports_form_strict_dag(self) -> None:
         trees = _parse_package_asts()
         known_modules = set(trees.keys())
-        self.assertEqual(len(known_modules), 31)
+        tier1_list, tier2_list, tier3_list = _load_coverage_tier_modules()
+        all_tier_entries = (*tier1_list, *tier2_list, *tier3_list)
+        self.assertEqual(
+            len(all_tier_entries),
+            len(set(all_tier_entries)),
+            "Duplicate module entries found across scripts/check_coverage.py Tier 1/2/3",
+        )
+        self.assertEqual(
+            known_modules,
+            set(all_tier_entries),
+            "Package modules must exactly match scripts/check_coverage.py Tier 1/2/3 union",
+        )
+        self.assertTrue(
+            {"__init__", "_entry", "cli", "daemon", "cancel", "_remote_probe", "linux_env"}.issubset(
+                known_modules
+            ),
+            "Critical entrypoints and zero-dependency leaf modules must exist",
+        )
         init_defined_symbols = {
             t.id
             for stmt in trees["__init__"].body

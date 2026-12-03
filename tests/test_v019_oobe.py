@@ -269,7 +269,7 @@ class Roi1ConfigSigAndReadinessTests(unittest.TestCase):
             }
             out_doc = io.StringIO()
             with (
-                mock.patch.object(cli_mod.sys, "platform", "linux"),
+                mock.patch("sys.platform", "linux"),
                 mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=False),
                 mock.patch("agent_voice_input.platform_linux._is_local_x11_socket_reachable", return_value=True),
                 mock.patch("agent_voice_input.platform_linux._probe_x11_display_auth", return_value=("ok", "")),
@@ -287,7 +287,7 @@ class Roi1ConfigSigAndReadinessTests(unittest.TestCase):
             # JSON report exposes daemon.config_drift
             out_json = io.StringIO()
             with (
-                mock.patch.object(cli_mod.sys, "platform", "linux"),
+                mock.patch("sys.platform", "linux"),
                 mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=False),
                 mock.patch("agent_voice_input.platform_linux._is_local_x11_socket_reachable", return_value=True),
                 mock.patch("agent_voice_input.platform_linux._probe_x11_display_auth", return_value=("ok", "")),
@@ -303,7 +303,7 @@ class Roi1ConfigSigAndReadinessTests(unittest.TestCase):
             # Idempotent start surfaces Notice + restart, returns 0
             out_start = io.StringIO()
             with (
-                mock.patch.object(cli_mod.sys, "platform", "darwin"),
+                mock.patch("sys.platform", "darwin"),
                 mock.patch("agent_voice_input.control_ipc.probe_daemon_status", return_value=stale_status),
                 mock.patch("sys.stdout", out_start),
             ):
@@ -325,7 +325,7 @@ class Roi1ConfigSigAndReadinessTests(unittest.TestCase):
             }
             out_doc2 = io.StringIO()
             with (
-                mock.patch.object(cli_mod.sys, "platform", "linux"),
+                mock.patch("sys.platform", "linux"),
                 mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=False),
                 mock.patch("agent_voice_input.platform_linux._is_local_x11_socket_reachable", return_value=True),
                 mock.patch("agent_voice_input.platform_linux._probe_x11_display_auth", return_value=("ok", "")),
@@ -339,7 +339,7 @@ class Roi1ConfigSigAndReadinessTests(unittest.TestCase):
 
             out_start2 = io.StringIO()
             with (
-                mock.patch.object(cli_mod.sys, "platform", "linux"),
+                mock.patch("sys.platform", "linux"),
                 mock.patch("agent_voice_input.control_ipc.probe_daemon_status", return_value=unready_daemon),
                 mock.patch("sys.stdout", out_start2),
             ):
@@ -365,7 +365,7 @@ class Roi1ConfigSigAndReadinessTests(unittest.TestCase):
             out_init = io.StringIO()
             with (
                 mock.patch.dict(os.environ, env_init, clear=True),
-                mock.patch.object(cli_mod.sys, "platform", "linux"),
+                mock.patch("sys.platform", "linux"),
                 mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
                 mock.patch("sys.stdout", out_init),
             ):
@@ -396,7 +396,7 @@ class Roi1ConfigSigAndReadinessTests(unittest.TestCase):
             loaded_env = {**env_init, "DASHSCOPE_API_KEY": "sk-...", "DISPLAY": ":0"}
             out_st = io.StringIO()
             with (
-                mock.patch.object(cli_mod.sys, "platform", "linux"),
+                mock.patch("sys.platform", "linux"),
                 mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=False),
                 mock.patch("agent_voice_input.platform_linux._is_local_x11_socket_reachable", return_value=True),
                 mock.patch("agent_voice_input.platform_linux._probe_x11_display_auth", return_value=("ok", "")),
@@ -434,7 +434,7 @@ class Roi1ConfigSigAndReadinessTests(unittest.TestCase):
             out_noff = io.StringIO()
             with (
                 mock.patch.dict(os.environ, env_doubao, clear=True),
-                mock.patch.object(cli_mod.sys, "platform", "linux"),
+                mock.patch("sys.platform", "linux"),
                 mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", side_effect=AudioError("ffmpeg binary not found")),
                 mock.patch("sys.stdout", out_noff),
             ):
@@ -446,7 +446,7 @@ class Roi1ConfigSigAndReadinessTests(unittest.TestCase):
             out_db = io.StringIO()
             with (
                 mock.patch.dict(os.environ, env_doubao, clear=True),
-                mock.patch.object(cli_mod.sys, "platform", "linux"),
+                mock.patch("sys.platform", "linux"),
                 mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
                 mock.patch("sys.stdout", out_db),
             ):
@@ -574,7 +574,7 @@ class Roi1ConfigSigAndReadinessTests(unittest.TestCase):
             }
             out_st = io.StringIO()
             with (
-                mock.patch.object(cli_mod.sys, "platform", "linux"),
+                mock.patch("sys.platform", "linux"),
                 mock.patch("agent_voice_input.control_ipc.probe_daemon_status", return_value=stale_status),
                 mock.patch("sys.stdout", out_st),
             ):
@@ -598,7 +598,7 @@ class Roi1ConfigSigAndReadinessTests(unittest.TestCase):
             }
             out_doc_drift = io.StringIO()
             with (
-                mock.patch.object(cli_mod.sys, "platform", "linux"),
+                mock.patch("sys.platform", "linux"),
                 mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=True),
                 mock.patch("agent_voice_input.platform_wsl.probe_wsl_host", return_value=wsl_ok),
                 mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
@@ -618,7 +618,7 @@ class Roi1ConfigSigAndReadinessTests(unittest.TestCase):
 
             out_doc_to = io.StringIO()
             with (
-                mock.patch.object(cli_mod.sys, "platform", "linux"),
+                mock.patch("sys.platform", "linux"),
                 mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=True),
                 mock.patch("agent_voice_input.platform_wsl.probe_wsl_host", return_value=wsl_ok),
                 mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
@@ -641,7 +641,7 @@ class Roi1ConfigSigAndReadinessTests(unittest.TestCase):
 
             out_doc_auth = io.StringIO()
             with (
-                mock.patch.object(cli_mod.sys, "platform", "linux"),
+                mock.patch("sys.platform", "linux"),
                 mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=True),
                 mock.patch("agent_voice_input.platform_wsl.probe_wsl_host", return_value=wsl_ok),
                 mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
@@ -995,7 +995,7 @@ class Roi4MacosNonGuiGuardTests(unittest.TestCase):
             err_block = io.StringIO()
             with (
                 mock.patch.dict(os.environ, env, clear=True),
-                mock.patch.object(cli_mod.sys, "platform", "darwin"),
+                mock.patch("sys.platform", "darwin"),
                 mock.patch("agent_voice_input.platform_macos.compile_mac_shim", return_value=(fake_shim, "")),
                 mock.patch("agent_voice_input.platform_macos.run_mac_shim_self_check", return_value=(True, non_gui_sc, "")),
                 mock.patch.object(cli_mod, "_cmd_stop", side_effect=AssertionError("must NOT stop live daemon")),
@@ -1029,7 +1029,7 @@ class Roi4MacosNonGuiGuardTests(unittest.TestCase):
             out_ok, err_ok = io.StringIO(), io.StringIO()
             with (
                 mock.patch.dict(os.environ, env, clear=True),
-                mock.patch.object(cli_mod.sys, "platform", "darwin"),
+                mock.patch("sys.platform", "darwin"),
                 mock.patch.object(cli_mod, "_is_macbook_laptop", return_value=False),
                 mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/opt/homebrew/bin/ffmpeg"),
                 mock.patch("agent_voice_input.platform_macos.compile_mac_shim", return_value=(fake_shim, "")) as m_comp,
@@ -1052,7 +1052,7 @@ class Roi4MacosNonGuiGuardTests(unittest.TestCase):
             ctrl_calls[0] = 0
             with (
                 mock.patch.dict(os.environ, env_allow, clear=True),
-                mock.patch.object(cli_mod.sys, "platform", "darwin"),
+                mock.patch("sys.platform", "darwin"),
                 mock.patch.object(cli_mod, "_is_macbook_laptop", return_value=False),
                 mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/opt/homebrew/bin/ffmpeg"),
                 mock.patch("agent_voice_input.platform_macos.compile_mac_shim", return_value=(fake_shim, "")),
@@ -1070,7 +1070,7 @@ class Roi4MacosNonGuiGuardTests(unittest.TestCase):
                 ctrl_calls[0] = 0
                 with (
                     mock.patch.dict(os.environ, env, clear=True),
-                    mock.patch.object(cli_mod.sys, "platform", "darwin"),
+                    mock.patch("sys.platform", "darwin"),
                     mock.patch.object(cli_mod, "_is_macbook_laptop", return_value=False),
                     mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/opt/homebrew/bin/ffmpeg"),
                     mock.patch("agent_voice_input.platform_macos.compile_mac_shim", return_value=(fake_shim, "")),
@@ -1192,7 +1192,7 @@ class Roi6RefinerOnlyBypassAndRoi7IdeTerminalTests(unittest.TestCase):
 
             out_auth = io.StringIO()
             with (
-                mock.patch.object(cli_mod.sys, "platform", "linux"),
+                mock.patch("sys.platform", "linux"),
                 mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=True),
                 mock.patch("agent_voice_input.platform_wsl.probe_wsl_host", return_value=wsl_ok),
                 mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
@@ -1212,7 +1212,7 @@ class Roi6RefinerOnlyBypassAndRoi7IdeTerminalTests(unittest.TestCase):
 
             out_to = io.StringIO()
             with (
-                mock.patch.object(cli_mod.sys, "platform", "linux"),
+                mock.patch("sys.platform", "linux"),
                 mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=True),
                 mock.patch("agent_voice_input.platform_wsl.probe_wsl_host", return_value=wsl_ok),
                 mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
@@ -1226,7 +1226,7 @@ class Roi6RefinerOnlyBypassAndRoi7IdeTerminalTests(unittest.TestCase):
             # 2b. Native Linux: refiner-only fail recommends once --file <wav>, NEVER start or live --duration
             out_linux = io.StringIO()
             with (
-                mock.patch.object(cli_mod.sys, "platform", "linux"),
+                mock.patch("sys.platform", "linux"),
                 mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=False),
                 mock.patch("agent_voice_input.platform_linux._is_local_x11_socket_reachable", return_value=True),
                 mock.patch("agent_voice_input.platform_linux._probe_x11_display_auth", return_value=("ok", "")),
@@ -1244,7 +1244,7 @@ class Roi6RefinerOnlyBypassAndRoi7IdeTerminalTests(unittest.TestCase):
             # 2c. Unresponsive daemon + refiner-only fail keeps diagnose/restart guidance, never bare start
             out_unresp = io.StringIO()
             with (
-                mock.patch.object(cli_mod.sys, "platform", "linux"),
+                mock.patch("sys.platform", "linux"),
                 mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=True),
                 mock.patch("agent_voice_input.platform_wsl.probe_wsl_host", return_value=wsl_ok),
                 mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
@@ -1263,7 +1263,7 @@ class Roi6RefinerOnlyBypassAndRoi7IdeTerminalTests(unittest.TestCase):
             # 3. Host failure (ffmpeg missing) + refiner failure -> MUST NOT emit refiner-only bypass
             out_host = io.StringIO()
             with (
-                mock.patch.object(cli_mod.sys, "platform", "linux"),
+                mock.patch("sys.platform", "linux"),
                 mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=True),
                 mock.patch("agent_voice_input.platform_wsl.probe_wsl_host", return_value=wsl_ok),
                 mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", side_effect=AudioError("ffmpeg binary not found")),
@@ -1286,7 +1286,7 @@ class Roi6RefinerOnlyBypassAndRoi7IdeTerminalTests(unittest.TestCase):
             }
             out_drift = io.StringIO()
             with (
-                mock.patch.object(cli_mod.sys, "platform", "linux"),
+                mock.patch("sys.platform", "linux"),
                 mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=True),
                 mock.patch("agent_voice_input.platform_wsl.probe_wsl_host", return_value=wsl_ok),
                 mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),

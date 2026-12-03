@@ -817,7 +817,7 @@ class Batch1OpusP2AndFeedbackTests(unittest.TestCase):
                 out = io.StringIO()
                 with (
                     mock.patch.dict(os.environ, env, clear=True),
-                    mock.patch.object(cli_mod.sys, "platform", "linux"),
+                    mock.patch("sys.platform", "linux"),
                     mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=True),
                     mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
                     mock.patch("sys.stdout", out),

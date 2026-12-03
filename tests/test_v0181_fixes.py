@@ -179,7 +179,7 @@ class TestStarterHotwordsInitAndGeneralModeV0181(unittest.TestCase):
             out1 = io.StringIO()
             with (
                 mock.patch.dict(os.environ, env, clear=True),
-                mock.patch.object(cli_mod.sys, "platform", "linux"),
+                mock.patch("sys.platform", "linux"),
                 mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=False),
                 mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
                 mock.patch("sys.stdout", out1),
@@ -201,7 +201,7 @@ class TestStarterHotwordsInitAndGeneralModeV0181(unittest.TestCase):
                 out_keep = io.StringIO()
                 with (
                     mock.patch.dict(os.environ, env, clear=True),
-                    mock.patch.object(cli_mod.sys, "platform", "linux"),
+                    mock.patch("sys.platform", "linux"),
                     mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=False),
                     mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
                     mock.patch("sys.stdout", out_keep),
@@ -311,7 +311,7 @@ class TestOobeFixesV0181(unittest.TestCase):
 
         err_entry = io.StringIO()
         with (
-            mock.patch.object(entry_mod.sys, "version_info", _FakeV((3, 9, 6, "final", 0))),
+            mock.patch("sys.version_info", _FakeV((3, 9, 6, "final", 0))),
             mock.patch("sys.stderr", err_entry),
         ):
             rc_entry = entry_mod.main(["doctor"])
@@ -330,7 +330,7 @@ class TestOobeFixesV0181(unittest.TestCase):
         # Direct cli.main() still enforces the same <3.10 guard for compatibility
         err_cli = io.StringIO()
         with (
-            mock.patch.object(cli_mod.sys, "version_info", _FakeV((3, 9, 6, "final", 0))),
+            mock.patch("sys.version_info", _FakeV((3, 9, 6, "final", 0))),
             mock.patch("sys.stderr", err_cli),
         ):
             rc_cli = cli_mod.main(["doctor"])
@@ -414,7 +414,7 @@ class TestOobeFixesV0181(unittest.TestCase):
             )
             buf = io.StringIO()
             with (
-                mock.patch.object(cli_mod.sys, "platform", "linux"),
+                mock.patch("sys.platform", "linux"),
                 mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=False),
                 mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
                 mock.patch("sys.stdout", buf),
@@ -449,7 +449,7 @@ class TestOobeFixesV0181(unittest.TestCase):
 
             buf_json = io.StringIO()
             with (
-                mock.patch.object(cli_mod.sys, "platform", "linux"),
+                mock.patch("sys.platform", "linux"),
                 mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=False),
                 mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
                 mock.patch("sys.stdout", buf_json),
@@ -487,7 +487,7 @@ class TestOobeFixesV0181(unittest.TestCase):
             )
             buf2 = io.StringIO()
             with (
-                mock.patch.object(cli_mod.sys, "platform", "linux"),
+                mock.patch("sys.platform", "linux"),
                 mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=False),
                 mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
                 mock.patch("sys.stdout", buf2),
@@ -508,7 +508,7 @@ class TestOobeFixesV0181(unittest.TestCase):
             )
             buf3 = io.StringIO()
             with (
-                mock.patch.object(cli_mod.sys, "platform", "linux"),
+                mock.patch("sys.platform", "linux"),
                 mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=False),
                 mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
                 mock.patch("sys.stdout", buf3),
@@ -550,7 +550,7 @@ class TestOobeFixesV0181(unittest.TestCase):
 
             buf_txt = io.StringIO()
             with (
-                mock.patch.object(cli_mod.sys, "platform", "linux"),
+                mock.patch("sys.platform", "linux"),
                 mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=False),
                 mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
                 mock.patch("sys.stdout", buf_txt),
@@ -571,7 +571,7 @@ class TestOobeFixesV0181(unittest.TestCase):
 
             buf_json = io.StringIO()
             with (
-                mock.patch.object(cli_mod.sys, "platform", "linux"),
+                mock.patch("sys.platform", "linux"),
                 mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=False),
                 mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
                 mock.patch("sys.stdout", buf_json),
@@ -599,7 +599,7 @@ class TestOobeFixesV0181(unittest.TestCase):
             )
             buf_both = io.StringIO()
             with (
-                mock.patch.object(cli_mod.sys, "platform", "linux"),
+                mock.patch("sys.platform", "linux"),
                 mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=False),
                 mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
                 mock.patch("sys.stdout", buf_both),
@@ -639,7 +639,7 @@ class TestOobeFixesV0181(unittest.TestCase):
             )
             buf_single = io.StringIO()
             with (
-                mock.patch.object(cli_mod.sys, "platform", "linux"),
+                mock.patch("sys.platform", "linux"),
                 mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=False),
                 mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
                 mock.patch("sys.stdout", buf_single),
@@ -699,7 +699,7 @@ class TestOobeFixesV0181(unittest.TestCase):
 
             buf_c1 = io.StringIO()
             with (
-                mock.patch.object(cli_mod.sys, "platform", "linux"),
+                mock.patch("sys.platform", "linux"),
                 mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=False),
                 mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
                 mock.patch("sys.stdout", buf_c1),
@@ -741,7 +741,7 @@ class TestOobeFixesV0181(unittest.TestCase):
 
             buf_c2 = io.StringIO()
             with (
-                mock.patch.object(cli_mod.sys, "platform", "linux"),
+                mock.patch("sys.platform", "linux"),
                 mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=False),
                 mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
                 mock.patch("sys.stdout", buf_c2),
@@ -797,14 +797,14 @@ class TestOobeFixesV0181(unittest.TestCase):
             buf = io.StringIO()
             buf_json = io.StringIO()
             with (
-                mock.patch.object(cli_mod.sys, "platform", "linux"),
+                mock.patch("sys.platform", "linux"),
                 mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=False),
                 mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
                 mock.patch("sys.stdout", buf),
             ):
                 rc = cli_mod._cmd_doctor(cfg, merged_env)
             with (
-                mock.patch.object(cli_mod.sys, "platform", "linux"),
+                mock.patch("sys.platform", "linux"),
                 mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=False),
                 mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
                 mock.patch("sys.stdout", buf_json),
@@ -846,7 +846,7 @@ class TestOobeFixesV0181(unittest.TestCase):
             )
             buf_sh = io.StringIO()
             with (
-                mock.patch.object(cli_mod.sys, "platform", "linux"),
+                mock.patch("sys.platform", "linux"),
                 mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=False),
                 mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
                 mock.patch("sys.stdout", buf_sh),
@@ -888,14 +888,14 @@ class TestOobeFixesV0181(unittest.TestCase):
             )
             buf_asr_txt, buf_asr_json = io.StringIO(), io.StringIO()
             with (
-                mock.patch.object(cli_mod.sys, "platform", "linux"),
+                mock.patch("sys.platform", "linux"),
                 mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=False),
                 mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
                 mock.patch("sys.stdout", buf_asr_txt),
             ):
                 rc_asr_txt = cli_mod._cmd_doctor(cfg_asr, env_asr)
             with (
-                mock.patch.object(cli_mod.sys, "platform", "linux"),
+                mock.patch("sys.platform", "linux"),
                 mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=False),
                 mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
                 mock.patch("sys.stdout", buf_asr_json),
@@ -929,14 +929,14 @@ class TestOobeFixesV0181(unittest.TestCase):
             )
             buf_ref_txt, buf_ref_json = io.StringIO(), io.StringIO()
             with (
-                mock.patch.object(cli_mod.sys, "platform", "linux"),
+                mock.patch("sys.platform", "linux"),
                 mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=False),
                 mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
                 mock.patch("sys.stdout", buf_ref_txt),
             ):
                 rc_ref_txt = cli_mod._cmd_doctor(cfg_ref, env_ref)
             with (
-                mock.patch.object(cli_mod.sys, "platform", "linux"),
+                mock.patch("sys.platform", "linux"),
                 mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=False),
                 mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
                 mock.patch("sys.stdout", buf_ref_json),
@@ -992,14 +992,14 @@ class TestOobeFixesV0181(unittest.TestCase):
             )
             buf_txt, buf_json = io.StringIO(), io.StringIO()
             with (
-                mock.patch.object(cli_mod.sys, "platform", "linux"),
+                mock.patch("sys.platform", "linux"),
                 mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=False),
                 mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
                 mock.patch("sys.stdout", buf_txt),
             ):
                 rc_txt = cli_mod._cmd_doctor(cfg, merged_env)
             with (
-                mock.patch.object(cli_mod.sys, "platform", "linux"),
+                mock.patch("sys.platform", "linux"),
                 mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=False),
                 mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
                 mock.patch("sys.stdout", buf_json),
@@ -1258,7 +1258,7 @@ class TestOobeFixesV0181(unittest.TestCase):
             err = io.StringIO()
             parser = cli_mod._build_parser()
             with (
-                mock.patch.object(cli_mod.sys, "platform", "linux"),
+                mock.patch("sys.platform", "linux"),
                 mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=False),
                 mock.patch("agent_voice_input.platform_linux._is_local_x11_socket_reachable", return_value=True),
                 mock.patch("agent_voice_input.platform_linux._probe_x11_display_auth", return_value=("ok", "")),
@@ -1318,7 +1318,7 @@ class TestOobeFixesV0181(unittest.TestCase):
             }
             buf = io.StringIO()
             with (
-                mock.patch.object(cli_mod.sys, "platform", "darwin"),
+                mock.patch("sys.platform", "darwin"),
                 mock.patch("agent_voice_input.platform_macos.probe_macos_host", return_value=fake_probe),
                 mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
                 mock.patch("sys.stdout", buf),
@@ -1332,7 +1332,7 @@ class TestOobeFixesV0181(unittest.TestCase):
             fake_probe_remote = {**fake_probe, "caller_is_remote_session": True}
             buf_rem = io.StringIO()
             with (
-                mock.patch.object(cli_mod.sys, "platform", "darwin"),
+                mock.patch("sys.platform", "darwin"),
                 mock.patch("agent_voice_input.platform_macos.probe_macos_host", return_value=fake_probe_remote),
                 mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
                 mock.patch("sys.stdout", buf_rem),
@@ -1385,7 +1385,7 @@ class TestOobeFixesV0181(unittest.TestCase):
             # 2. WASAPI no_default -> ms-settings:sound with resolved absolute cmd.exe (not bare cmd.exe)
             buf_nodef = io.StringIO()
             with (
-                mock.patch.object(cli_mod.sys, "platform", "linux"),
+                mock.patch("sys.platform", "linux"),
                 mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=True),
                 mock.patch("agent_voice_input.platform_wsl.resolve_powershell_exe", return_value=str(fake_ps)),
                 mock.patch(
@@ -1411,7 +1411,7 @@ class TestOobeFixesV0181(unittest.TestCase):
             # 3. Stale WSL_INTEROP (Invalid argument) -> explicit new Windows Terminal tab hint
             buf_interop = io.StringIO()
             with (
-                mock.patch.object(cli_mod.sys, "platform", "linux"),
+                mock.patch("sys.platform", "linux"),
                 mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=True),
                 mock.patch(
                     "agent_voice_input.platform_wsl.probe_wsl_host",
@@ -1433,7 +1433,7 @@ class TestOobeFixesV0181(unittest.TestCase):
             env_wsl_pulse = {**env_wsl, "AGENT_VOICE_INPUT_PULSE_SOURCE": "missing_pulse_mic"}
             buf_pulse = io.StringIO()
             with (
-                mock.patch.object(cli_mod.sys, "platform", "linux"),
+                mock.patch("sys.platform", "linux"),
                 mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=True),
                 mock.patch("agent_voice_input.platform_wsl.resolve_powershell_exe", return_value=str(fake_ps)),
                 mock.patch(

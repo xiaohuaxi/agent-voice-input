@@ -1230,7 +1230,7 @@ class MetricsAndReplayTests(unittest.TestCase):
         cfg_off = Config(refiner=RefinerConfig(provider="off"), remote=RemoteConfig(hosts=()))
 
         # macOS offline budget covers compile_mac_shim (180s) + run_mac_shim_self_check (15s) + reserve
-        with mock.patch.object(e2e_mod.sys, "platform", "darwin"):
+        with mock.patch("sys.platform", "darwin"):
             mac_off, mac_ping = e2e_mod._compute_c1_doctor_timeouts(cfg_two_stage)
             mac_off2, mac_ping2 = e2e_mod._compute_c1_doctor_timeouts(cfg_off)
         self.assertGreaterEqual(
@@ -1250,7 +1250,7 @@ class MetricsAndReplayTests(unittest.TestCase):
 
         # WSL offline budget covers probe_wsl_host() PowerShell -Mode probe (WSL_SHIM_COLD_TIMEOUT_SEC=180s)
         with (
-            mock.patch.object(e2e_mod.sys, "platform", "linux"),
+            mock.patch("sys.platform", "linux"),
             mock.patch.object(e2e_mod.platform_wsl, "is_wsl", return_value=True),
         ):
             wsl_off, wsl_ping = e2e_mod._compute_c1_doctor_timeouts(cfg_two_stage)
@@ -1262,7 +1262,7 @@ class MetricsAndReplayTests(unittest.TestCase):
 
         # Plain Linux keeps compact 25s offline baseline
         with (
-            mock.patch.object(e2e_mod.sys, "platform", "linux"),
+            mock.patch("sys.platform", "linux"),
             mock.patch.object(e2e_mod.platform_wsl, "is_wsl", return_value=False),
         ):
             lin_off, lin_ping = e2e_mod._compute_c1_doctor_timeouts(cfg_off)

@@ -1904,7 +1904,7 @@ class AudioProcTests(unittest.TestCase):
     def test_big_endian_fast_path_returns_canonical_s16le_bytes(self) -> None:
         #Sample 0x1234 in s16le is b'\x34\x12'; on big-endian hosts wave.readframes() swaps to b'\x12\x34'
         wav_le = pack_pcm16_mono_wav(b"\x34\x12\xcd\xab")
-        with mock.patch("wave.sys.byteorder", "big"), mock.patch("agent_voice_input.audio_proc.sys.byteorder", "big"):
+        with mock.patch("sys.byteorder", "big"):
             pcm_le = decode_to_16k_mono_pcm(wav_le)
         self.assertEqual(pcm_le, b"\x34\x12\xcd\xab")
 

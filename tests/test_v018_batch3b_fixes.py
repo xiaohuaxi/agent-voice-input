@@ -660,7 +660,7 @@ class TestBatch3BE6CustomHomeHintsAndDoctorFfmpegEnv(unittest.TestCase):
             ):
                 buf = io.StringIO()
                 with (
-                    mock.patch.object(cli_mod.sys, "platform", "linux"),
+                    mock.patch("sys.platform", "linux"),
                     mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=False),
                     mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
                     mock.patch("agent_voice_input.refiner.inspect_codex_auth_status", return_value=("FAIL", "not logged in")),
@@ -720,7 +720,7 @@ class TestBatch3BE6CustomHomeHintsAndDoctorFfmpegEnv(unittest.TestCase):
             with (
                 mock.patch.dict(os.environ, {"PATH": "/nonexistent_host_path"}, clear=False),
                 mock.patch.object(audio_mod.os.path, "isfile", side_effect=_hide_sys_ffmpeg),
-                mock.patch.object(cli_mod.sys, "platform", "linux"),
+                mock.patch("sys.platform", "linux"),
                 mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=False),
                 mock.patch("sys.stdout", buf),
             ):

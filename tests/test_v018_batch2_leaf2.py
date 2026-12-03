@@ -92,7 +92,7 @@ class TestM1InitEnvProtectionAndIgnoredFlags(unittest.TestCase):
             out1 = io.StringIO()
             with (
                 mock.patch.dict(os.environ, env, clear=True),
-                mock.patch.object(cli_mod.sys, "platform", "linux"),
+                mock.patch("sys.platform", "linux"),
                 mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
                 mock.patch("sys.stdout", out1),
             ):
@@ -108,7 +108,7 @@ class TestM1InitEnvProtectionAndIgnoredFlags(unittest.TestCase):
             out_warn = io.StringIO()
             with (
                 mock.patch.dict(os.environ, env, clear=True),
-                mock.patch.object(cli_mod.sys, "platform", "linux"),
+                mock.patch("sys.platform", "linux"),
                 mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
                 mock.patch("sys.stdout", out_warn),
             ):
@@ -129,7 +129,7 @@ class TestM1InitEnvProtectionAndIgnoredFlags(unittest.TestCase):
             out_force = io.StringIO()
             with (
                 mock.patch.dict(os.environ, env, clear=True),
-                mock.patch.object(cli_mod.sys, "platform", "linux"),
+                mock.patch("sys.platform", "linux"),
                 mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
                 mock.patch("sys.stdout", out_force),
             ):
@@ -180,7 +180,7 @@ class TestB1StartAxTipHudAndDoctor(unittest.TestCase):
                     return {"ok": True, "pid": 43210, "state": "idle", "hotkey_ready": True}
 
                 with (
-                    mock.patch.object(cli_mod.sys, "platform", "darwin"),
+                    mock.patch("sys.platform", "darwin"),
                     mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/opt/homebrew/bin/ffmpeg"),
                     mock.patch("agent_voice_input.control_ipc.probe_daemon_status", return_value={"ok": False, "state": "stopped"}),
                     mock.patch(
@@ -276,7 +276,7 @@ class TestB1StartAxTipHudAndDoctor(unittest.TestCase):
             }
             out = io.StringIO()
             with (
-                mock.patch.object(cli_mod.sys, "platform", "darwin"),
+                mock.patch("sys.platform", "darwin"),
                 mock.patch.object(cli_mod, "_is_macbook_laptop", return_value=False),
                 mock.patch("agent_voice_input.platform_macos.probe_macos_host", return_value=probe_fail_aud),
                 mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/opt/homebrew/bin/ffmpeg"),
@@ -303,7 +303,7 @@ class TestB1StartAxTipHudAndDoctor(unittest.TestCase):
             )
             out_hw = io.StringIO()
             with (
-                mock.patch.object(cli_mod.sys, "platform", "linux"),
+                mock.patch("sys.platform", "linux"),
                 mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=False),
                 mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
                 mock.patch("sys.stdout", out_hw),

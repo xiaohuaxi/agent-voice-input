@@ -266,7 +266,7 @@ class TestA2DoctorShimAndStatusDrift(unittest.TestCase):
             }
             out_txt = io.StringIO()
             with (
-                mock.patch.object(cli_mod.sys, "platform", "darwin"),
+                mock.patch("sys.platform", "darwin"),
                 mock.patch("agent_voice_input.platform_macos.probe_macos_host", return_value=mac_ok),
                 mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/opt/homebrew/bin/ffmpeg"),
                 mock.patch("agent_voice_input.control_ipc.probe_daemon_status", return_value=dst_degraded),
@@ -282,7 +282,7 @@ class TestA2DoctorShimAndStatusDrift(unittest.TestCase):
 
             out_json = io.StringIO()
             with (
-                mock.patch.object(cli_mod.sys, "platform", "darwin"),
+                mock.patch("sys.platform", "darwin"),
                 mock.patch("agent_voice_input.platform_macos.probe_macos_host", return_value=mac_ok),
                 mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/opt/homebrew/bin/ffmpeg"),
                 mock.patch("agent_voice_input.control_ipc.probe_daemon_status", return_value=dst_degraded),
@@ -299,7 +299,7 @@ class TestA2DoctorShimAndStatusDrift(unittest.TestCase):
             dst_ok = {**dst_degraded, "shim_ok": True, "shim_error": ""}
             out_im = io.StringIO()
             with (
-                mock.patch.object(cli_mod.sys, "platform", "darwin"),
+                mock.patch("sys.platform", "darwin"),
                 mock.patch("agent_voice_input.platform_macos.probe_macos_host", return_value=mac_no_im),
                 mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/opt/homebrew/bin/ffmpeg"),
                 mock.patch("agent_voice_input.control_ipc.probe_daemon_status", return_value=dst_ok),
@@ -424,7 +424,7 @@ class TestA3PathAGuardrails(unittest.TestCase):
             err_buf = io.StringIO()
             out_buf = io.StringIO()
             with (
-                mock.patch.object(cli_mod.sys, "platform", "darwin"),
+                mock.patch("sys.platform", "darwin"),
                 mock.patch("agent_voice_input.control_ipc.probe_daemon_status", return_value={"ok": False, "state": "stopped"}),
                 mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/opt/homebrew/bin/ffmpeg"),
                 mock.patch("subprocess.Popen", return_value=fake_proc),
@@ -702,7 +702,7 @@ class TestA6ZeroKeyCurlyQuotesAndInvalidCreds(unittest.TestCase):
             app_home = Path(td) / "avi"
             out_buf = io.StringIO()
             with (
-                mock.patch.object(cli_mod.sys, "platform", "darwin"),
+                mock.patch("sys.platform", "darwin"),
                 mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/opt/homebrew/bin/ffmpeg"),
                 mock.patch("agent_voice_input.platform_macos.check_macos_clt_ready", return_value=(True, "")),
                 mock.patch("sys.stdout", out_buf),
@@ -739,7 +739,7 @@ class TestA6ZeroKeyCurlyQuotesAndInvalidCreds(unittest.TestCase):
             # 1) init
             out_init = io.StringIO()
             with (
-                mock.patch.object(cli_mod.sys, "platform", "linux"),
+                mock.patch("sys.platform", "linux"),
                 mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
                 mock.patch("sys.stdout", out_init),
             ):
@@ -751,7 +751,7 @@ class TestA6ZeroKeyCurlyQuotesAndInvalidCreds(unittest.TestCase):
             # 2) doctor
             out_doc = io.StringIO()
             with (
-                mock.patch.object(cli_mod.sys, "platform", "linux"),
+                mock.patch("sys.platform", "linux"),
                 mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=False),
                 mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
                 mock.patch("agent_voice_input.control_ipc.probe_daemon_status", return_value={"ok": False, "state": "stopped"}),
@@ -787,7 +787,7 @@ class TestA6ZeroKeyCurlyQuotesAndInvalidCreds(unittest.TestCase):
             fake_proc.pid = 8888
             out_start = io.StringIO()
             with (
-                mock.patch.object(cli_mod.sys, "platform", "linux"),
+                mock.patch("sys.platform", "linux"),
                 mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=False),
                 mock.patch("agent_voice_input.platform_linux._is_local_x11_socket_reachable", return_value=True),
                 mock.patch("agent_voice_input.platform_linux._probe_x11_display_auth", return_value=("ok", "")),
@@ -900,7 +900,7 @@ class TestA7InstallShAndA8PingAndDocs(unittest.TestCase):
 
             out_to = io.StringIO()
             with (
-                mock.patch.object(cli_mod.sys, "platform", "linux"),
+                mock.patch("sys.platform", "linux"),
                 mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=False),
                 mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
                 mock.patch("agent_voice_input.control_ipc.probe_daemon_status", return_value={"ok": False, "state": "stopped"}),
@@ -916,7 +916,7 @@ class TestA7InstallShAndA8PingAndDocs(unittest.TestCase):
 
             out_q = io.StringIO()
             with (
-                mock.patch.object(cli_mod.sys, "platform", "linux"),
+                mock.patch("sys.platform", "linux"),
                 mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=False),
                 mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
                 mock.patch("agent_voice_input.control_ipc.probe_daemon_status", return_value={"ok": False, "state": "stopped"}),
@@ -1190,7 +1190,7 @@ class TestColdReviewFixes(unittest.TestCase):
             )
             out_json = io.StringIO()
             with (
-                mock.patch.object(cli_mod.sys, "platform", "linux"),
+                mock.patch("sys.platform", "linux"),
                 mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=False),
                 mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
                 mock.patch("agent_voice_input.control_ipc.probe_daemon_status", return_value={"ok": False, "state": "stopped"}),
@@ -1266,7 +1266,7 @@ class TestColdReviewFixes(unittest.TestCase):
 
             out_buf = io.StringIO()
             with (
-                mock.patch.object(cli_mod.sys, "platform", "linux"),
+                mock.patch("sys.platform", "linux"),
                 mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=False),
                 mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
                 mock.patch("agent_voice_input.control_ipc.probe_daemon_status", return_value={"ok": False, "state": "stopped"}),
@@ -1432,7 +1432,7 @@ class AgyOptInTipCliTests(unittest.TestCase):
 
                 out = io.StringIO()
                 with (
-                    mock.patch.object(cli_mod.sys, "platform", "linux"),
+                    mock.patch("sys.platform", "linux"),
                     mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=False),
                     mock.patch("agent_voice_input.platform_linux._is_local_x11_socket_reachable", return_value=True),
                     mock.patch("agent_voice_input.platform_linux._probe_x11_display_auth", return_value=("ok", "")),
@@ -1524,7 +1524,7 @@ class AgyOptInTipCliTests(unittest.TestCase):
                     status_payload["pipeline"] = running_pipe
                 out = io.StringIO()
                 with (
-                    mock.patch.object(cli_mod.sys, "platform", "linux"),
+                    mock.patch("sys.platform", "linux"),
                     mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=False),
                     mock.patch("agent_voice_input.control_ipc.probe_daemon_status", return_value=status_payload),
                     mock.patch("sys.stdout", out),
@@ -1587,7 +1587,7 @@ class AgyOptInTipCliTests(unittest.TestCase):
             def _run_doctor(cfg: Config, env: dict[str, str], *, as_json: bool = False) -> tuple[int, str]:
                 out = io.StringIO()
                 with (
-                    mock.patch.object(cli_mod.sys, "platform", "linux"),
+                    mock.patch("sys.platform", "linux"),
                     mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=False),
                     mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
                     mock.patch("agent_voice_input.control_ipc.probe_daemon_status", return_value={"ok": False, "state": "stopped"}),
@@ -1682,7 +1682,7 @@ class AgyOptInTipCliTests(unittest.TestCase):
                 out = io.StringIO()
                 with (
                     mock.patch.dict(os.environ, env, clear=True),
-                    mock.patch.object(cli_mod.sys, "platform", "linux"),
+                    mock.patch("sys.platform", "linux"),
                     mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
                     mock.patch.object(cli_mod, "_format_integrate_tip_lines", return_value=[]),
                     mock.patch("sys.stdout", out),

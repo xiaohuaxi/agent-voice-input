@@ -4060,7 +4060,7 @@ class DaemonStateMachineAndSocketTests(unittest.TestCase):
             early_err = io.StringIO()
             with (
                 mock.patch("agent_voice_input.control_ipc.send_control_command", side_effect=ConnectionRefusedError("down")),
-                mock.patch.object(cli_mod.sys, "platform", "linux"),
+                mock.patch("sys.platform", "linux"),
                 mock.patch("agent_voice_input.platform_linux._is_local_x11_socket_reachable", return_value=True),
                 mock.patch("agent_voice_input.platform_linux._probe_x11_display_auth", return_value=("ok", "")),
                 mock.patch.object(cli_mod.subprocess, "Popen", side_effect=fake_early_popen),

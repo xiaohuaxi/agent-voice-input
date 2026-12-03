@@ -1372,7 +1372,7 @@ sys.exit(p.returncode)
                 calls_pre_doc = len(invocations_log.read_text(encoding="utf-8").splitlines())
                 doc_out_off = io.StringIO()
                 with (
-                    mock.patch.object(cli_mod.sys, "platform", "linux"),
+                    mock.patch("sys.platform", "linux"),
                     mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
                     mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=True),
                     mock.patch(
@@ -1403,7 +1403,7 @@ sys.exit(p.returncode)
 
                 doc_out_rem = io.StringIO()
                 with (
-                    mock.patch.object(cli_mod.sys, "platform", "linux"),
+                    mock.patch("sys.platform", "linux"),
                     mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
                     mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=True),
                     mock.patch(
@@ -1428,7 +1428,7 @@ sys.exit(p.returncode)
                 daemon.close()
 
         # 5. Native non-WSL2 headless Linux clear error boundary on `create_platform()`
-        with mock.patch("agent_voice_input.daemon.sys.platform", "linux"), mock.patch(
+        with mock.patch("sys.platform", "linux"), mock.patch(
             "agent_voice_input.daemon.is_wsl", return_value=False
         ):
             with self.assertRaisesRegex(RuntimeError, "No Linux graphical desktop session detected"):
