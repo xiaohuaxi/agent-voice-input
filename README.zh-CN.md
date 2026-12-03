@@ -42,9 +42,9 @@
 | :--- | :--- | :--- |
 | ✅ **macOS**<br>*（Apple Silicon / Intel）* | MacBook 默认**右 Command**（`RCommand`），台式 Mac 默认**右 Ctrl**（`RControl`）· Retina 胶囊 HUD | Ghostty 与 `tmux` 零剪贴板直投，其余窗口自动粘贴；支持 CLI Agent 与 **Claude / Antigravity / ChatGPT · Codex** 桌面端 |
 | ✅ **Windows**<br>*（通过 WSL 2 / WSL 3）* | Windows 全局**右 Ctrl**（`RControl`）· 原生 HiDPI 胶囊 HUD | 在 WSL 内运行守护进程，即可在 **Windows Terminal 与任意 Windows GUI 应用**全局口述 *（原生 WASAPI 采集）* |
-| ✅ **Ubuntu 桌面**<br>*（22.04 / 24.04 LTS 已验，26.04 前向兼容）* | **GNOME**（✅）与 **KDE Plasma 5 / 6**（🧪）*（Wayland & X11）*：零 root 一键注册 **`F9`** / **`Shift+F9`**（`gsettings` / `kglobalaccel` D-Bus）+ **`🔴`** 桌面通知 | `tmux` **`Alt+V`** 在 Wayland 与 X11 下均享精准上下文与定向直投；X11 全局 `F9` 同窗自动粘贴并恢复剪贴板，Wayland 全局 `F9` 走 `wl-copy` |
+| 🧪 **Ubuntu 桌面**<br>*（22.04 / 24.04 / 26.04 LTS）* | **GNOME** 与 **KDE Plasma 5 / 6**（🧪）*（Wayland & X11）*：零 root 一键注册 **`F9`** / **`Shift+F9`**（`gsettings` / `kglobalaccel` D-Bus）+ **`🔴`** 桌面通知 | `tmux` **`Alt+V`** 在 Wayland 与 X11 下均享精准上下文与定向直投；X11 全局 `F9` 同窗自动粘贴并恢复剪贴板，Wayland 全局 `F9` 走 `wl-copy` |
 
-> **平台边界说明**：**不支持 WSL 1 及不装 WSL 的纯原生 Windows**。Ubuntu 下 **KDE Plasma**（`kglobalaccel` 一键 `hotkey setup`）已通过 Ubuntu 22.04 / 24.04 双版本无头 CI 验证（🧪），欢迎真机实测反馈点亮 ✅。**macOS** 请务必在本机图形终端运行 `start` *（不可经 SSH 或 `launchd` 启动）*。
+> **平台边界说明**：**不支持 WSL 1 及不装 WSL 的纯原生 Windows**。**Ubuntu 桌面**（22.04 / 24.04 / 26.04 LTS，含 GNOME 与 KDE Plasma 5 / 6 一键 `hotkey setup`）已在虚拟机与无头 CI 全链路验证（🧪），待更多真实物理桌面实测后点亮 ✅。**macOS** 请务必在本机图形终端运行 `start` *（不可经 SSH 或 `launchd` 启动）*。
 
 ---
 

@@ -44,9 +44,9 @@ A lightweight local background service (not an IME) for **macOS**, **Windows (WS
 | :--- | :--- | :--- |
 | ✅ **macOS**<br>*(Apple Silicon & Intel)* | **Right Command** (`RCommand`, MacBook) / **Right Ctrl** (`RControl`, desktop) · Retina capsule HUD | Zero-clipboard injection in Ghostty & `tmux`, auto-paste elsewhere; CLI agents + macOS **Claude / Antigravity / ChatGPT · Codex** desktop apps |
 | ✅ **Windows**<br>*(WSL 2 / WSL 3)* | Global **Right Ctrl** (`RControl`) across Windows · Native HiDPI capsule HUD | Run daemon inside WSL to dictate globally into **Windows Terminal and any Windows GUI app** *(native WASAPI mic capture)* |
-| ✅ **Ubuntu**<br>*(22.04 / 24.04 LTS; 26.04 ready)* | **GNOME** (✅) & **KDE Plasma 5 / 6** (🧪) *(Wayland & X11)*: no-root **`F9`** / **`Shift+F9`** (`gsettings` / `kglobalaccel` D-Bus) + **`🔴`** desktop notifications | `tmux` **`Alt+V`** gives exact repo context & direct paste on Wayland & X11; X11 `F9` auto-pastes with clipboard restore; Wayland `F9` uses `wl-copy` |
+| 🧪 **Ubuntu**<br>*(22.04 / 24.04 / 26.04 LTS)* | **GNOME** & **KDE Plasma 5 / 6** (🧪) *(Wayland & X11)*: no-root **`F9`** / **`Shift+F9`** (`gsettings` / `kglobalaccel` D-Bus) + **`🔴`** desktop notifications | `tmux` **`Alt+V`** gives exact repo context & direct paste on Wayland & X11; X11 `F9` auto-pastes with clipboard restore; Wayland `F9` uses `wl-copy` |
 
-> **Platform boundaries**: **WSL 1** and **standalone Windows without WSL** are not supported. On Ubuntu, **KDE Plasma** (`kglobalaccel` one-command `hotkey setup`) is verified in Ubuntu 22.04 / 24.04 headless CI (🧪) and welcomes real-hardware feedback to light up ✅. On **macOS**, always run `start` from a local GUI terminal *(never via SSH or `launchd`)*.
+> **Platform boundaries**: **WSL 1** and **standalone Windows without WSL** are not supported. **Ubuntu Desktop** (22.04 / 24.04 / 26.04 LTS, GNOME & KDE Plasma 5 / 6 `hotkey setup`) is verified in VMs and headless CI (🧪), awaiting real-hardware desktop feedback to light up ✅. On **macOS**, always run `start` from a local GUI terminal *(never via SSH or `launchd`)*.
 
 ---
 
