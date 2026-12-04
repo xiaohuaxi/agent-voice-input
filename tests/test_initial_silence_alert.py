@@ -790,6 +790,14 @@ class TestDaemonInitialSilenceHud(unittest.TestCase):
                 self.assertEqual(plat.hud_calls[0][1]["text"], INITIAL_SILENCE_ALL_ZERO_HUD_COPY[1])
                 daemon.handle_trigger("toggle")
                 self.assertIn("hide_toast", [c[0] for c in plat.hud_calls])
+                # Drain seq1's background empty-audio commit + HUD emit before starting seq2,
+                # otherwise seq1's late "empty" toast can race with seq2's silence toast slot.
+                drain_dl = time.monotonic() + 2.0
+                while time.monotonic() < drain_dl and daemon.last_result.get("seq_id") != seq1:
+                    time.sleep(0.005)
+                self.assertEqual(daemon.last_result.get("seq_id"), seq1)
+                with daemon._hud_lock:
+                    pass
 
                 # 2) Cancel dismisses active silence toast
                 seq2 = int(daemon.handle_trigger("toggle")["seq_id"])
