@@ -5,36 +5,31 @@
 [![PyPI version](https://img.shields.io/pypi/v/agent-voice-input.svg)](https://pypi.org/project/agent-voice-input/) [![Python 3.10+](https://img.shields.io/pypi/pyversions/agent-voice-input.svg)](https://pypi.org/project/agent-voice-input/) [![CI](https://github.com/xiaohuaxi/agent-voice-input/actions/workflows/ci.yml/badge.svg)](https://github.com/xiaohuaxi/agent-voice-input/actions/workflows/ci.yml) [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](https://github.com/xiaohuaxi/agent-voice-input/blob/main/LICENSE)
 
 **Session-aware voice input for coding agents—grounded in your live dialogue, repo, and SSH hosts.**  
-A lightweight local background service (not an IME) for **macOS**, **Windows (WSL 2 / WSL 3)**, and **Ubuntu desktop (GNOME & KDE Plasma)**, purpose-built for **Claude Code**, **Codex**, and **Antigravity (`agy`)**, while working out of the box in IDEs and everyday apps.
+A lightweight local background service (not an IME) for **macOS**, **Windows (WSL 2 / WSL 3)**, and **Ubuntu desktop (GNOME & KDE Plasma)**. Built for **Codex**, **Antigravity (`agy`)**, and **Claude Code**—covering both CLI terminals and **macOS desktop apps** (Codex Desktop, Antigravity Desktop, Claude Desktop Code & Cowork; Windows desktop: 🧪)—while working out of the box in IDEs, remote SSH hosts, and everyday apps.
 
-```text
-🎙️ What you say to your terminal:
-   "Uh check the default retry timeout in session router dot py, change it
-    from 5 seconds to 10—actually wait, make it 15—and run the unit tests
-    without piping to head"
+![agent-voice-input before and after refinement](https://raw.githubusercontent.com/xiaohuaxi/agent-voice-input/main/docs/assets/hero-en.png)
 
-❌ Generic OS dictation:
-   Uh check the default retry timeout in session router dot pie change it
-   from 5 seconds to 10 actually wait make it 15 and run the unit tests
-   without piping to head
-
-✅ agent-voice-input (refined with live Agent session & repo context):
-   Check the default retry_timeout_sec in session_router.py, change it to
-   15 seconds, and run the unit tests without piping to head.
-```
-
-- **Fixes voice input that is blind to your repo and active dialogue**: Automatically grounds prompt refinement in live session history and repository files from **Claude Code**, **Codex**, **Antigravity (`agy`)**, and macOS desktop apps (with cold-start priors and 50K-block prefix caching), so file names, function names, and engineering intent land accurately.
-- **Turns rambling thoughts, mid-sentence self-corrections, and mixed CN–EN speech into ready-to-send prompts**: Even if you pause, backtrack mid-sentence, or mix Chinese and English identifiers, rough spoken thoughts are rewritten directly into clear, structured written instructions—something generic IMEs and verbatim dictation rarely handle.
-- **Unhurried dictation with pre-ASR silence trimming**: Before sending audio to ASR, a lightweight pure-stdlib energy-based VAD automatically trims leading/trailing dead air and compresses long mid-recording pauses (`audio.silence_trim = "balanced"`), so you can pause to think or look up docs while cutting latency and API cost; the default 10-minute recording cap is configurable via `audio.max_duration_sec` (e.g., 20 minutes, or `0` for unlimited).
-- **Ends recurring mishearings of project jargon over time**: Pin domain terms and phonetic/mishearing aliases in `personal.txt`, and let your Coding Agent periodically review past transcripts to extract and maintain your project hotwords automatically.
-- **Keeps voice input working seamlessly over remote SSH**: Records audio and refines prompts on your local host while pulling active remote Agent session context with zero remote installation (only Python `>= 3.10` needed on the remote Linux box), working transparently across SSH and `tmux`.
-- **Not an IME—a zero-dependency, zero-telemetry local service**: Built with Python `>= 3.10` stdlib, host `ffmpeg`, and thin native shims—no author servers, zero telemetry, clean coexistence with your existing input method, and automatic delivery without losing your clipboard.
+- **Grounded in your live CLI & desktop agent sessions**: Automatically injects active dialogue and repository context from **Codex**, **Antigravity (`agy`)**, and **Claude Code** CLIs as well as read-only **macOS desktop app** session bindings (Codex Desktop, Antigravity Desktop, Claude Desktop Code & Cowork; Windows desktop: 🧪)—plus cold-start repo priors and zero-install remote SSH awareness—so file paths, symbols, and engineering intent land accurately.
+- **Reuse your existing Codex or Antigravity subscription—zero extra refiner API cost**: Stage 2 AI refinement automatically reuses a local **`codex`** login under `auto` or opts into **`agy`** (`refiner.provider = "agy"`), backed by **50K-block stable prefix caching**. Prefer API billing? A single key (OpenRouter, OpenAI, DeepSeek, or Bailian) covers both stages, keeping monthly cost minimal.
+- **Turns rambling thoughts and self-corrections into ready-to-send prompts**: Speak naturally, pause, backtrack mid-sentence, or mix Chinese and English identifiers; rough speech is rewritten into clear written instructions and pasted back for your review—**never auto-sent**.
+- **Pause-to-think dictation with pure-stdlib VAD silence trimming**: Before calling speech recognition, a lightweight pure-stdlib energy VAD trims leading/trailing silence and compresses long pauses (`audio.silence_trim = "balanced"`), letting you think or check docs mid-dictation while cutting recognition latency and billed audio duration (`audio.max_duration_sec` defaults to 10 min, configurable or `0` for unlimited).
+- **Evolving personal & project hotword glossary**: Pin domain terms and phonetic/mishearing aliases in `personal.txt`, and optionally let your coding agent review past records to keep project terminology accurate across speech recognition and refinement.
+- **Zero-install remote SSH & zero-telemetry local architecture**: Audio capture and refinement stay on your local machine while pulling active remote agent context over SSH/`tmux` with only Python `>= 3.10` on the remote host. Built on Python `>= 3.10` stdlib, host `ffmpeg`, and thin native shims—no author servers, zero telemetry, and clipboard-preserving delivery.
 
 ---
 
-## Why Not Just Built-In Voice?
+## Why Not Built-In Voice, or a Free IME + Agent Skill / Hook?
 
-**Claude Code**, **Codex**, and **Antigravity** now ship built-in dictation or live voice modes that work well for basic single-tool input. In daily engineering workflows, however, structural gaps remain: built-in dictation mostly transcribes speech verbatim rather than rewriting mid-sentence self-corrections against live repo context; shortcuts, Chinese / mixed-language coverage, and account or API-key restrictions vary across tools without a shared custom glossary; and remote SSH or WSL setups still hit microphone isolation barriers. `agent-voice-input` sits one layer lower at the OS input level—giving you one hotkey, one evolving hotword glossary, and local audio capture with context-aware refinement across every agent, SSH host, and desktop app. See the full breakdown and 2026 matrix: [Why `agent-voice-input`? — Motivation & Comparison](https://github.com/xiaohuaxi/agent-voice-input/blob/main/docs/why-agent-voice-input.md).
+**Built-in agent voice**: **Claude Code**, **Codex**, and **Antigravity** now ship built-in dictation or live voice modes that work well for basic single-tool input. In daily engineering workflows, however, built-in dictation mostly transcribes speech verbatim rather than rewriting mid-sentence self-corrections against live repo context; shortcuts, Chinese / mixed-language quality, and account rules vary across tools without a shared glossary; and remote SSH or WSL sessions still run into microphone isolation.
+
+**Why not pair a free OS/third-party voice IME with an Agent Skill or Hook?** That comes up often, and runs into four practical walls:
+
+1. **Current Agent Hooks cannot rewrite your prompt in place**: Codex, Antigravity, and Claude Code do not support replacing the user's submitted message in-place inside a submit hook. Routing cleanup through a Skill or Hook pollutes conversation history with raw misheard drafts plus extra tool calls or follow-up messages—and can add overhead to ordinary typing like `y` or pasted logs.
+2. **Review before you hit Enter—never auto-send**: `agent-voice-input` writes the refined text back into your input box and **never presses Enter automatically**, so paths, shell commands, numbers, and destructive edits are always confirmed by you first. A Skill or Hook can only run *after* you have already submitted.
+3. **Speech recognition itself needs hotwords and project terms**: A generic voice IME has no visibility into your personal glossary or repo symbols during Stage 1 acoustic recognition. Once a filename or code identifier collapses into the wrong homophone at recognition time, text-only post-processing often cannot recover it—and a Skill only lives inside one agent, leaving IDEs, browsers, and remote SSH terminals uncovered.
+4. **Actual running cost is already very low**: Stage 2 refinement can reuse your existing local **Codex** or **Antigravity (`agy`)** subscription at zero extra refiner API cost, and Stage 1 speech recognition after local VAD silence trimming costs pennies per hour of speech.
+
+`agent-voice-input` sits one layer lower at the OS input level—giving you one hotkey, one evolving hotword glossary, and local audio capture with context-aware refinement across every agent, SSH host, IDE, and desktop app. See the full breakdown and 2026 matrix: [Why `agent-voice-input`? — Motivation & Comparison](https://github.com/xiaohuaxi/agent-voice-input/blob/main/docs/why-agent-voice-input.md).
 
 ---
 
@@ -70,14 +65,16 @@ Tried a 🧪 terminal above or another Linux distro on real hardware? [Open an I
 
 ## Supported Models & Providers
 
+![agent-voice-input context-aware architecture](https://raw.githubusercontent.com/xiaohuaxi/agent-voice-input/main/docs/assets/architecture-en.png)
+
 | Stage | Built-in Providers, Default Models & Auth |
 | :--- | :--- |
 | **ASR**<br>*Recommended* | **`dashscope`** (`qwen3-asr-flash`, 150 hotwords, best CN / mixed CN–EN · [Bailian](https://bailian.console.aliyun.com/)), **`openrouter`** (`microsoft/mai-transcribe-2`, ~$0.10/hr · [Keys](https://openrouter.ai/keys)), **`doubao`** (`bigmodel`), **`openai`** (`gpt-transcribe`), **`deepseek`** (`deepseek-asr`) — *1 vendor API key (`auto`-detected)* |
 | **ASR**<br>*Single-Hop+* | **`gemini`** (`gemini-3.7-flash`, native single-hop; also Bailian `qwen3.8-omni-flash`, OpenAI `gpt-audio-1.5` / `gpt-audio-mini`), **`groq`** (`whisper-large-v3-turbo` 🧪), **`siliconflow`** (`FunAudioLLM/SenseVoiceSmall` 🧪), **`openai-compatible`** (`gpt-4o-mini-transcribe` + `base_url` 🧪) — *vendor key (none for loopback)* |
-| **Refiner**<br>*Subscription* | **`codex`** (`gpt-6-luna` — auto-reused first under `auto`) · **`agy`** (`gemini-4-hydrogen` — explicit opt-in via `refiner.provider = "agy"`) — *zero extra API cost via local CLI login* |
+| **Refiner**<br>*Subscription* | **`codex`** (`gpt-6-luna` — auto-reused first under `auto`) · **`agy`** (`gemini-4-hydrogen` — explicit opt-in via `refiner.provider = "agy"`) — *zero extra refiner API cost via local CLI login* |
 | **Refiner**<br>*API Models* | **`openrouter`** (`google/gemini-3.8-flash`), **`openai`** (`gpt-6-luna`), **`gemini`** (`gemini-3.7-flash`), **`deepseek`** (`deepseek-flash`), **`dashscope`** (`qwen3.8-flash`), **`volcengine`** (`doubao-seed-2-0-mini-260428`), **`groq`** (`llama-3.3-70b-versatile` 🧪), **`siliconflow`** (`Qwen/Qwen2.5-7B-Instruct` 🧪), **`openai-compatible`** (🧪), or **`off`** — *matching API key (1 key covers both stages on `openrouter` / `openai` / `deepseek` / `dashscope`)* |
 
-- **Two-stage (default) vs. single-hop**: Two-stage pairs Stage 1 dedicated ASR with a Stage 2 context-aware LLM refiner; single-hop sends audio + context to one multimodal model in a single call. Because single-hop currently works on only a few multimodal models (`gemini-3.7-flash`, Bailian `qwen3.8-omni-flash`, OpenAI `gpt-audio-1.5` / `gpt-audio-mini`), cannot combine dedicated ASR with local subscriptions or keep a Stage 1 transcript fallback, and can cost more on repeated calls without `< 50K` context caching, **two-stage remains recommended** for daily Chinese/technical and long dictation.
+- **Two-stage (default) vs. single-hop**: Two-stage pairs Stage 1 dedicated ASR with a Stage 2 context-aware AI refiner; single-hop sends audio + context to one multimodal model in a single call. Because single-hop currently works on only a few multimodal models (`gemini-3.7-flash`, Bailian `qwen3.8-omni-flash`, OpenAI `gpt-audio-1.5` / `gpt-audio-mini`), cannot combine dedicated ASR with local subscriptions or keep a Stage 1 transcript fallback, and can cost more on repeated calls without `< 50K` context caching, **two-stage remains recommended** for daily Chinese/technical and long dictation.
 - **Reusing local subscriptions**: Under `auto`, Stage 2 automatically reuses an existing local **`codex`** ChatGPT subscription (`gpt-6-luna`). **`agy`** requires explicit opt-in (`refiner.provider = "agy"`, as the tool does not probe whether you are logged into or subscribed to AGY) and defaults to the fast, lightweight **`gemini-4-hydrogen`** model.
 - Full 13-provider matrix, `auto` priority, and `config.toml` recipes: [Providers & Models Guide](https://github.com/xiaohuaxi/agent-voice-input/blob/main/docs/providers.md).
 

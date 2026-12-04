@@ -5,34 +5,31 @@
 [![PyPI version](https://img.shields.io/pypi/v/agent-voice-input.svg)](https://pypi.org/project/agent-voice-input/) [![Python 3.10+](https://img.shields.io/pypi/pyversions/agent-voice-input.svg)](https://pypi.org/project/agent-voice-input/) [![CI](https://github.com/xiaohuaxi/agent-voice-input/actions/workflows/ci.yml/badge.svg)](https://github.com/xiaohuaxi/agent-voice-input/actions/workflows/ci.yml) [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](https://github.com/xiaohuaxi/agent-voice-input/blob/main/LICENSE)
 
 **专为 Coding Agent 打造的会话感知语音输入——听得懂你的仓库、对话与远端 SSH。**  
-轻量级本地后台服务（不是输入法），支持 **macOS**、**Windows（WSL 2 / WSL 3）** 与 **Ubuntu 桌面（GNOME & KDE Plasma）**，深度适配 **Claude Code**、**Codex** 与 **Antigravity (`agy`)**，同时开箱支持桌面 IDE 与日常应用。
+轻量级本地后台服务（不是输入法），支持 **macOS**、**Windows（WSL 2 / WSL 3）** 与 **Ubuntu 桌面（GNOME & KDE Plasma）**。深度适配 **Codex**、**Antigravity (`agy`)** 与 **Claude Code** 的 CLI 及 **macOS 桌面端只读会话绑定**（Codex 桌面版、Antigravity 桌面版、Claude 桌面版 Code & Cowork；Windows 桌面版为 🧪），同时开箱覆盖桌面 IDE、零安装远端 SSH 与日常应用。
 
-```text
-🎙️ 你对着终端随口说：
-   “呃帮我查下 session router 点派里 retry timeout 默认值，
-    从五秒改成十秒——呃不对改成十五秒，跑下单测别接管道 head”
+![agent-voice-input 口语精修前后对比](https://raw.githubusercontent.com/xiaohuaxi/agent-voice-input/main/docs/assets/hero-zh.png)
 
-❌ 普通语音听写：
-   呃帮我查下 session router 点派里 retry timeout 默认值，从5秒
-   改成10秒，呃不对改成15秒，跑下单测别接管道head
-
-✅ agent-voice-input（结合当前仓库与活跃会话精修）：
-   帮我查一下 session_router.py 里 retry_timeout_sec 的默认值，
-   改成 15 秒，跑一下单测，别接管道 head。
-```
-
-- **解决“语音输入不懂你的代码库与当前对话”**：自动结合 **Claude Code**、**Codex**、**Antigravity (`agy`)** 及 macOS 桌面端的实时会话上下文与仓库文件精修提示词（含新会话冷启动先验与 50K 分块前缀缓存），让文件名、函数名和工程意图准确落字。
-- **解决“口语碎碎念、中途改口与中英混杂没法直接当提示词”**：哪怕说话磕巴停顿、中途否定重说或中英混杂，也能直接整理为逻辑清晰、可直接发送的书面指令——普通输入法与纯逐字听写普遍做不到。
-- **边想边说，不着急**：录音结束、送去识别前自动通过纯标准库轻量能量级 VAD 裁掉头尾空白并压缩中间长停顿（`audio.silence_trim = "balanced"`），让你在口述中途可以安心停下来思考、切出去翻看资料再继续说，既提速又省调用成本；单次最长录音默认 10 分钟，也可通过 `audio.max_duration_sec` 按需调长（如 20 分钟或设为 `0` 不限）。
-- **解决“项目专词和反复误听永远越用越烦”**：支持在 `personal.txt` 中维护个人词库与空耳/误听别名纠偏，更可让 Coding Agent 定期自动复盘历史转录，持续提炼并维护你的项目热词。
-- **解决“SSH 连上远端开发机后语音输入就失灵”**：始终在本地宿主机完成录音与精修，远端零安装（仅需 Python `>= 3.10`）即可拉取远端 Agent 会话上下文，无缝穿透 SSH 与 `tmux`。
-- **不是输入法，而是零依赖、零遥测的轻量本地服务**：仅依赖 Python `>= 3.10` 标准库、宿主机 `ffmpeg` 与轻量原生桥接，无作者服务器、零遥测，与现有输入法共存且自动落字不丢原剪贴板内容。
+- **听懂你的代码库与活跃对话（CLI + macOS 桌面端）**：自动注入 **Codex**、**Antigravity (`agy`)** 与 **Claude Code** 的实时会话历史与仓库上下文，同时覆盖 CLI 终端与 **macOS 桌面端只读会话绑定**（Codex 桌面版、Antigravity 桌面版、Claude 桌面版 Code & Cowork；Windows 桌面版为 🧪），配合新会话冷启动先验与零安装远端 SSH 感知，让文件名、函数名和工程意图准确落字。
+- **复用 Codex / Antigravity 本机订阅，免额外精修 API 费**：第 2 阶段 AI 精修可直接复用本机已登录的 **Codex**（`auto` 自动优先）或 **Antigravity (`agy`)**（`refiner.provider = "agy"`）订阅，并内置 **50K 分块稳定前缀缓存**；也可只配 1 把 API Key（如 OpenRouter / OpenAI / DeepSeek / 百炼）同时覆盖语音识别与 AI 精修，配合本地静音裁剪，实际月成本极低。
+- **口语碎碎念、中途改口直出清晰指令**：哪怕说话停顿、中途否定重说或中英混杂，也能直接整理成结构清晰的精修文本填回输入框，由你核对后再发送——**永不自动回车**。
+- **边想边说，纯标准库 VAD 自动裁静音**：送去语音识别前，内置的纯标准库轻量能量级 VAD 会自动裁掉头尾空白并压缩中间长停顿（`audio.silence_trim = "balanced"`），让你口述中途可以安心停下来思考或查资料，同时降低识别延迟与计费时长（单次最长录音默认 10 分钟，可通过 `audio.max_duration_sec` 调长或设 `0` 不限）。
+- **个人与项目热词库持续演进**：在 `personal.txt` 中固定项目专词与空耳/误听别名，还可让 Coding Agent 定期复盘历史记录，持续提炼并维护项目热词，让语音识别与 AI 精修越用越准。
+- **零安装远端 SSH，零依赖、零遥测的本地服务**：始终在本地宿主机完成录音与 AI 精修，远端仅需 Python `>= 3.10` 即可穿透 SSH 与 `tmux` 拉取远端 Agent 会话上下文。基于 Python `>= 3.10` 标准库、宿主机 `ffmpeg` 与轻量原生桥接构建，无作者服务器、零遥测，自动落字且不丢原剪贴板内容。
 
 ---
 
-## 为什么不止于各家自带语音？
+## 为什么不止于内置语音，或免费语音输入法 + Agent Skill / Hook？
 
-**Claude Code**、**Codex** 与 **Antigravity** 如今都已陆续内置语音听写或实时语音对话，能满足单工具内的基础口述需求。但在真实日常研发中仍有几道结构性门槛：内置听写大多只做逐字转写，难以结合当前仓库与会话上下文把中途改口、口语碎碎念重写成干净指令；各家快捷键、中文与中英混说效果、账号与 API Key 权限各自为政，且缺少可共享、可演进的项目热词表；一旦进入多 Agent 并用、WSL 或远端 SSH 环境，本地麦克风与远端会话的音频隔离更是频繁受阻。`agent-voice-input` 站在操作系统输入层，用一套热键、同一份热词库与“本地录音精修 + 跨端上下文感知”打通全部 Agent、SSH 主机与日常桌面应用。完整能力矩阵与深度对比见：[为什么需要 `agent-voice-input`？—— 立项初衷与生态对比](https://github.com/xiaohuaxi/agent-voice-input/blob/main/docs/why-agent-voice-input.zh-CN.md)。
+**各家自带语音**：**Claude Code**、**Codex** 与 **Antigravity** 如今都已内置语音听写或实时语音模式，能满足单工具内的基础口述。但在日常研发里仍有几道结构性门槛：内置听写大多只做逐字识别，难以结合当前仓库与会话上下文把中途改口、口语碎碎念整理成干净指令；各家快捷键、中文与中英混说效果及账号权限各自为政，缺少共享热词表；一旦切到多 Agent、WSL 或远端 SSH，本地麦克风与远端会话的隔离也常卡住流程。
+
+**为什么不用系统/豆包等免费语音输入法 + Agent Skill / Hook 来精修？** 这是最高频的问题，落地时会撞上四道硬约束：
+
+1. **当前 Agent Hook 不支持原地替换用户输入**：Codex、Antigravity 与 Claude Code 目前均不支持在提交 Hook 中原地改写用户消息。绕道 Skill 或 Hook 会在会话历史里留下杂乱的原始误听稿与额外工具调用/补充消息，还可能拖慢普通打字（如回复 `y` 或粘贴报错日志）。
+2. **先核对再回车，绝不自动发送**：`agent-voice-input` 把精修文本填回输入框，**永不自动回车**——路径、命令、数字和删改操作都由你确认后再发；Skill / Hook 只能在回车提交之后才介入。
+3. **语音识别阶段就需要热词与术语校准**：免费输入法在第一阶段声学识别时并不知道你的个人词表与当前仓库术语，文件名或代码符号一旦在识别阶段塌成错误同音词，事后纯靠文本很难还原；而且 Skill 只活在单一 Agent 里，无法覆盖 IDE、浏览器与远端 SSH 终端。
+4. **实际开销极低**：第二阶段 AI 精修可直接复用本机已登录的 **Codex** 或 **Antigravity (`agy`)** 订阅（免额外精修 API 费），第一阶段语音识别经本地 VAD 裁掉静音后，通常只需极低开销。
+
+`agent-voice-input` 站在操作系统输入层，用一套热键、同一份热词库与“本地录音精修 + 跨端上下文感知”打通全部 Agent、SSH 主机、IDE 与日常桌面应用。完整能力矩阵与深度对比见：[为什么需要 `agent-voice-input`？—— 立项初衷与生态对比](https://github.com/xiaohuaxi/agent-voice-input/blob/main/docs/why-agent-voice-input.zh-CN.md)。
 
 ---
 
@@ -68,15 +65,17 @@
 
 ## 支持的模型与服务
 
+![agent-voice-input 上下文感知语音输入架构](https://raw.githubusercontent.com/xiaohuaxi/agent-voice-input/main/docs/assets/architecture-zh.png)
+
 | 阶段 | 内置渠道、默认模型与凭据 |
 | :--- | :--- |
-| **ASR**<br>*主流推荐* | **`dashscope`**（`qwen3-asr-flash`，150 热词，中文/中英混排首选 · [百炼控制台](https://bailian.console.aliyun.com/)）、**`openrouter`**（`microsoft/mai-transcribe-2`，约 `$0.10/小时` · [API Keys](https://openrouter.ai/keys)）、**`doubao`**（`bigmodel`）、**`openai`**（`gpt-transcribe`）、**`deepseek`**（`deepseek-asr`）—— *任意 1 把对应 API Key（`auto` 自动发现）* |
-| **ASR**<br>*单跳 / 更多* | **`gemini`**（`gemini-3.7-flash`，原生单跳；另支持百炼 `qwen3.8-omni-flash`、OpenAI `gpt-audio-1.5` / `gpt-audio-mini`）、**`groq`**（`whisper-large-v3-turbo` 🧪）、**`siliconflow`**（`FunAudioLLM/SenseVoiceSmall` 🧪）、**`openai-compatible`**（`gpt-4o-mini-transcribe` + `base_url` 🧪）—— *对应 API Key（本机回环免 Key）* |
-| **Refiner**<br>*本机订阅* | **`codex`**（`gpt-6-luna` —— `auto` 下自动优先复用）· **`agy`**（`gemini-4-hydrogen` —— 显式设 `refiner.provider = "agy"` 开启）—— *直接复用本机 CLI 登录态，免额外 API 费* |
-| **Refiner**<br>*API 渠道* | **`openrouter`**（`google/gemini-3.8-flash`）、**`openai`**（`gpt-6-luna`）、**`gemini`**（`gemini-3.7-flash`）、**`deepseek`**（`deepseek-flash`）、**`dashscope`**（`qwen3.8-flash`）、**`volcengine`**（`doubao-seed-2-0-mini-260428`）、**`groq`**（`llama-3.3-70b-versatile` 🧪）、**`siliconflow`**（`Qwen/Qwen2.5-7B-Instruct` 🧪）、**`openai-compatible`**（🧪）或 **`off`** —— *对应 API Key（`openrouter` / `openai` / `deepseek` / `dashscope` 可一把 Key 跑通两阶段）* |
+| **语音识别 (ASR)**<br>*主流推荐* | **`dashscope`**（`qwen3-asr-flash`，150 热词，中文/中英混排首选 · [百炼控制台](https://bailian.console.aliyun.com/)）、**`openrouter`**（`microsoft/mai-transcribe-2`，约 `$0.10/小时` · [API Keys](https://openrouter.ai/keys)）、**`doubao`**（`bigmodel`）、**`openai`**（`gpt-transcribe`）、**`deepseek`**（`deepseek-asr`）—— *任意 1 把对应 API Key（`auto` 自动发现）* |
+| **语音识别 (ASR)**<br>*单跳 / 更多* | **`gemini`**（`gemini-3.7-flash`，原生单跳；另支持百炼 `qwen3.8-omni-flash`、OpenAI `gpt-audio-1.5` / `gpt-audio-mini`）、**`groq`**（`whisper-large-v3-turbo` 🧪）、**`siliconflow`**（`FunAudioLLM/SenseVoiceSmall` 🧪）、**`openai-compatible`**（`gpt-4o-mini-transcribe` + `base_url` 🧪）—— *对应 API Key（本机回环免 Key）* |
+| **AI 精修 (Refiner)**<br>*本机订阅* | **`codex`**（`gpt-6-luna` —— `auto` 下自动优先复用）· **`agy`**（`gemini-4-hydrogen` —— 显式设 `refiner.provider = "agy"` 开启）—— *复用本机 CLI 订阅登录态，免额外精修 API 费* |
+| **AI 精修 (Refiner)**<br>*API 渠道* | **`openrouter`**（`google/gemini-3.8-flash`）、**`openai`**（`gpt-6-luna`）、**`gemini`**（`gemini-3.7-flash`）、**`deepseek`**（`deepseek-flash`）、**`dashscope`**（`qwen3.8-flash`）、**`volcengine`**（`doubao-seed-2-0-mini-260428`）、**`groq`**（`llama-3.3-70b-versatile` 🧪）、**`siliconflow`**（`Qwen/Qwen2.5-7B-Instruct` 🧪）、**`openai-compatible`**（🧪）或 **`off`** —— *对应 API Key（`openrouter` / `openai` / `deepseek` / `dashscope` 可一把 Key 跑通两阶段）* |
 
-- **两阶段（默认）vs 单跳（Single-hop）**：默认采用**两阶段**（一阶段专业 ASR + 二阶段上下文 Refiner），也支持**单跳**（单个多模态模型一步从音频加上下文直出精修结果）。单跳目前仅少数多模态模型支持（`gemini-3.7-flash`、百炼 `qwen3.8-omni-flash`、OpenAI `gpt-audio-1.5` / `gpt-audio-mini`），无法混搭专用 ASR 与本机订阅或保留一阶段原稿回退，且部分渠道在 `< 50K` 无缓存时重复调用成本偏高，日常中文/技术长口述仍**推荐两阶段**。
-- **免额外 API 费复用本机订阅**：二阶段精修在 `auto` 下会自动优先复用本机已登录的 **`codex`** 订阅（默认 `gpt-6-luna`）；**`agy`** 需手动显式开启（`refiner.provider = "agy"`，因工具不主动探测本机是否登录或订阅 AGY），默认使用轻量快速的 **`gemini-4-hydrogen`** 模型。
+- **两阶段（默认）vs 单跳（Single-hop）**：默认采用**两阶段**（一阶段专用语音识别 + 二阶段上下文 AI 精修），也支持**单跳**（单个多模态模型一步从音频加上下文直出精修文本）。单跳目前仅少数多模态模型支持（`gemini-3.7-flash`、百炼 `qwen3.8-omni-flash`、OpenAI `gpt-audio-1.5` / `gpt-audio-mini`），无法混搭专用语音识别与本机订阅或保留一阶段初稿回退，且部分渠道在 `< 50K` 无缓存时重复调用成本偏高，日常中文/技术长口述仍**推荐两阶段**。
+- **复用本机订阅免额外精修 API 费**：二阶段 AI 精修在 `auto` 下会自动优先复用本机已登录的 **`codex`** 订阅（默认 `gpt-6-luna`）；**`agy`** 需手动显式开启（`refiner.provider = "agy"`，因工具不主动探测本机是否登录或订阅 AGY），默认使用轻量快速的 **`gemini-4-hydrogen`** 模型。
 - 完整 13 渠道对照表、`auto` 选路规则与配置配方见[模型选型与渠道指南](https://github.com/xiaohuaxi/agent-voice-input/blob/main/docs/providers.zh-CN.md)。
 
 ---
