@@ -7,7 +7,7 @@
 
 以下可选钩子主要服务于**不用 `tmux` 且在同一项目目录多开独立终端窗口**的场景（例如 WSL2 Windows Terminal 同目录多窗，或 macOS 下无 `tty` 查询接口的 WezTerm / Kitty / Alacritty / Warp 多开窗口）。开启后，`agent-voice-input` 可在多窗并发下 **O(1) 精确锁定当前前台根会话**，同时严格排除后台 subagent 与无头子进程。
 
-完整的本地终端、桌面 IDE 与 SSH 远端匹配优先级及防串台边界见 [`docs/context-routing.md`](../docs/context-routing.md)。
+完整的本地终端、桌面 IDE 与 SSH 远端匹配优先级及防串台边界见 [`docs/architecture/context-routing.md`](../docs/architecture/context-routing.md)。
 
 ---
 

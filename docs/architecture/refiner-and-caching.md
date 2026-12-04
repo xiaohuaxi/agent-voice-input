@@ -1,0 +1,125 @@
+# Refiner Context Layout, Prefix Caching & Prompt-Injection Defense
+
+> **Audience**: AI coding agents modifying Stage 2 prompts, reference block chunking, multi-API serialization, prefix caching, or output sanitization.
+> **Modules**: `prompts.py`, `llm_common.py`, `refiner_core.py`, `refiner_responses.py`, `refiner_agy.py`, `refiner.py`, `hotwords_budget.py`, `session_model.py`, `_remote_probe.py`.
+
+## 1. Shared Pre-Serialization Chunk Pipeline
+
+All Stage 2 refiners build `(context_blocks, final_block)` via `refiner_core.py:build_refiner_request_blocks` in strictly **static-to-dynamic monotonic** order.
+- `AgyRefiner` adds a `175,000` B UTF-8 guard in §2.1.
+- Single-hop `attach_single_hop_context` reuses `build_refiner_context_chunks`, Block 0 `<vocabulary_hints>`, and `format_workspace_git_block` without `<asr_draft_to_clean>` / `REFINER_TASK_REMINDER`.
+
+```text
+System Prompt: resolve_refiner_prompt(cfg, mode="agent"|"general")
+  REFINER_HEADER + DICTATION_GOAL_AND_RULES + MODE_GUIDANCE + OUTPUT_LINE
+  + [optional extra_instructions] + CODEX_NO_TOOLS_NOTE  (idempotent, all providers)
+------------------------------------------------------------------------------
+context_blocks[0]      (optional, agent & general, byte-constant across turns)
+  <vocabulary_hints read_only="true">  <= 350 items / 3,000 chars (personal.txt)
+context_blocks[1]      (optional, agent cold-start, <= min(40_000, max_chars//2))
+  <prior_session_reference read_only="true" scope="same_workspace_previous_session">
+context_blocks[m..k-1] (agent only, oldest -> newest, forward-anchored 50K blocks)
+  <session_reference_log read_only="true">  (sealed prefix blocks, byte-frozen)
+  <session_reference_log read_only="true">  (trailing active block, append-only)
+------------------------------------------------------------------------------
+final_block            (per-turn dynamic tail)
+  1. [optional agent] <workspace_git_status read_only="true">
+     (cwd, git status, repo_files, skills <= 2,000 chars + <= 16 / 400c dynamic terms)
+  2. <asr_draft_to_clean> current ASR draft </asr_draft_to_clean>
+  3. <task_reminder> sandwich tail reminder (edit latest draft only, plain text)
+```
+
+### 1.1 Block Stability, Compaction Rescue & Eviction Invariants
+
+- **Block 0 `<vocabulary_hints>` (`hotwords_budget.py:format_stage2_vocabulary_hints`)**:
+  - Projects **manual `personal.txt` only** (zero dynamic/git terms -> byte-constant cache anchor).
+  - Priority: `!` pinned -> valid `<-` aliased -> plain file order; capped at **`350` items / `3,000` chars**, flattened newlines + XML-escaped.
+- **Cold-Start `<prior_session_reference>` (`<= 40,000` chars)**:
+  - Active when `mode == "agent"`, `cold_start_fallback == "auto"`, and `< 4` msgs (or verified local CLI turn-0).
+  - Budget is `min(40_000, max_chars // 2)` on **rendered text**; oversized boundary turns tail-slice (`slice_prior_turns_tail`).
+  - Picks from `rank == 2` same-dir Top-5 sessions (Claude/Codex/`agy`; `1K`-char richness buckets -> `mtime` tie-break).
+  - Turn-0 block caches by `(focus_id, cli_pid, canon_cwd)` (`16` entries, `600s` TTL); turn 1 claims it only on matching non-empty `focus_id` & non-zero `cli_pid` (note: turn 0 routes via `ws:<cwd>`, turn 1 via `<cli>:<sid>`).
+  - Non-empty `SessionState.cold_start_prior_chunk` sets `cold_start_prior_checked = True` and stays **frozen across turns even past 4 msgs**, retiring once (`cold_start_prior_retired = True`, never re-attached) on window overflow (`200K`), compaction, remote eviction, or `cwd` switch.
+- **Forward-Anchored `50K` `<session_reference_log>` & `M-C` Compaction Rescue**:
+  - Local `chunk_turns_for_refiner` and remote `trim_turns_chunk_aligned` share identical forward greedy sealing: **`50,000` chars/chunk** (`DEFAULT_REFINER_CHUNK_CHARS`, or `max_chars // 4`), **`200,000` chars** default window.
+  - Overflow drops oldest sealed block(s); outer tag omits `chunk="i"` so surviving `~150K` stay byte-identical until next `~50K` fill.
+  - **Cross-CLI `M-C` rescue (`apply_compaction`)**: on Claude `compact_boundary`, Codex top-level `compacted` (not `event_msg.context_compacted`), or `agy` `CHECKPOINT`, if retained text `< 6,000` chars (`COMPACTION_THIN_CHARS`), backfills pre-compaction tail up to **`40,000` chars** (`COMPACTION_RESCUE_MAX_CHARS`) ahead of compaction seed (drops only prior synthetic summary slot; preserves `retained_context`/`replacement_history`).
+- **Dynamic Tail `final_block`**:
+  - `<workspace_git_status read_only="true">` sits inside `final_block` (cwd, `git status --short`, `repo_files`, `skills` `<= 2,000` chars + `format_dynamic_tail_vocabulary` `Additional context terms (read-only): ...` `<= 16` items / `400` chars excluding `personal.txt` & aliases; standalone shell if no git block).
+  - Zero Block 0 cache busting.
+  - `general` mode keeps at most Block 0 `<vocabulary_hints>` and omits `<workspace_git_status>` & dynamic terms.
+
+## 2. Five Wire-Protocol Topologies & Prefix Caching
+
+Four active refiner classes (plus `NoopRefiner`) map onto **5 wire topologies**:
+
+- **Responses SSE**:
+  - `OpenAIResponsesRefiner` / `CodexRefiner` (`codex`, default official `openai`, `api="responses"`).
+  - System: `instructions`; `context_blocks`: `input[i]` (`role="developer"`, `input_text`); `final_block`: `input[k]` (`role="user"`).
+  - Cache: `store=False`, `stream=True`, `prompt_cache_key = UUID5`; Codex subscription pins `chatgpt.com` + `session-id`/`thread-id` + affinity cookies.
+- **Google Native (`:generateContent`)**:
+  - `GeminiRefiner` (`gemini` default or `googleapis.com` w/o `/openai`).
+  - System: `systemInstruction.parts[0].text`; `context_blocks` + `final_block`: flat `contents[0].parts[0..k]` (`role="user"`), hitting implicit prefix cache.
+- **OpenRouter Multi-Part (`cache_control`)**:
+  - `OpenAICompatibleRefiner` (`openrouter` non-empty `anthropic/*`; `google/*` w/ `history_blocks >= 2`).
+  - System: `messages[0]`; `messages[1].content` array `{"type":"text"}` + `cache_control: {"type":"ephemeral"}` + top-level `session_id` on `openrouter.ai`.
+- **Chat Completions Flat String**:
+  - `OpenAICompatibleRefiner` (`deepseek`, `dashscope`, `volcengine`, `groq`, `siliconflow`, `openai-compatible`, custom/chat `openai`, compat `gemini`, other `openrouter`).
+  - System: `messages[0]`; `messages[1].content` single `"\n\n"`-joined string (`session_id` on `openrouter.ai`, `prompt_cache_key` on `api.openai.com` only).
+- **AGY ACP Persistent Incremental**:
+  - `AgyRefiner` (`refiner.provider = "agy"`), single persistent `agy acp` worker (`60m` idle TTL, `session/list` warmup).
+  - Cold: `[avi-refiner]\n` header + `175,000` B UTF-8 guard; warm: header omitted, `_compute_agy_context_delta` suffix/new blocks only, reuses `conversation_id` KV state.
+
+### 2.1 Critical Per-Topology Invariants
+
+#### Responses SSE (`refiner_responses.py`)
+- **Locked `role="developer"`**: `chatgpt.com/backend-api/codex/responses` (`store=False`) indexes **only** leading `developer` blocks (`~91%` hit + 128-token page sub-prefix hit inside growing `<50K` block; `role="user"` drops to `0%`). Never downgrade to `user`.
+- **Privacy key**: `_derive_session_uuid` hashes `session_key` (`ws:<cwd>` fallback, then instance UUID) via `UUID5` for `prompt_cache_key` (zero raw path leak).
+- **Codex lock**: `_validate_codex_subscription_url` pins `https://chatgpt.com/backend-api/codex/responses`, `tools=[]`, `tool_choice="none"`, whitelisted `ALLOWED_AFFINITY_COOKIES`.
+
+#### Google Native (`refiner.py:_build_gemini_contents`)
+- Single `role="user"` turn with flat `parts`; **no synthetic `model: "Understood."` turn** (prevents `<50K` Block 0/`prior` invalidation & chat continuation).
+
+#### OpenRouter & Official Host Whitelist (`llm_common.py:openrouter_cache_breakpoints`)
+- `anthropic/*` (non-empty `context_blocks`): `sealed = offset - 1` (`history_blocks <= 1`) else `offset + history_blocks - 2`; breakpoints on `(sealed, total - 1)` filtered by **`idx >= 0`** (avoids `-1` indexing without Block 0).
+- `google/*`: single breakpoint at `offset + history_blocks - 2` **only when `history_blocks >= 2`** (truly sealed block); `<= 1` falls back to the Chat Completions Flat String topology to avoid `20s+` synchronous `cachedContents` rebuilds.
+- Never injects `session_id` / `prompt_cache_key` into custom `openai-compatible` gateways (avoids strict-schema `400`).
+
+#### AGY ACP (`refiner_agy.py`)
+- **`175,000` B UTF-8 hard guard (`_AGY_MAX_PROMPT_BYTES`)**: prevents `agy acp` (v1.5.21) silent tail truncation above `192,000` B UTF-8 (drops `<asr_draft_to_clean>`/`<task_reminder>` while returning `end_turn`), enforced before send and at `_run_acp_session` entry.
+- **Cold retention (`_agy_fit_full_prompt`)**:
+  - Mandatory `[avi-refiner]\n + sys_prompt` + `final_block` (retries w/o `<workspace_git_status>`, else non-retryable `payload_too_large` -> `asr_draft`).
+  - Keeps intact Block 0 (if dropped for huge draft, refines normally but **never commits `conversation_id`**).
+  - Keeps newest history blocks; first overflowing reference block is UTF-8 head-cut (`_agy_head_cut_reference_block`, tail `>= 2048 B`, aligned `"\n\n["` -> `"\n"`, intact tags).
+- **Logical watermark & state hygiene**:
+  - `_AgyThreadState.sent_blocks` keeps **untrimmed** `tuple(context_blocks)` (`has_prior` tracks `kept_prior`).
+  - `_compute_agy_context_delta` sends newline-aligned tail suffix + new blocks (`96%+` `<5m` warm hit).
+  - Over-budget warm delta switches in-attempt to bounded cold rebuild (never sends partial delta to old CID).
+  - Clears CID/`sent_blocks`/`has_prior` only after positive bytes written to `session/prompt` or explicit `source == "conversation"` miss (pre-write failures preserve CID for warm retry); commits only on non-fallback, non-cancelled, in-budget turns with intact Block 0.
+- **`general` hard guard**: `AgyRefiner.refine` reuses `_AgyThreadState` **only** when `norm_session_key and eff_mode != "general"`; otherwise isolates every turn in a fresh session.
+
+## 3. Prompt-Injection Defense, Fidelity & Hard Red Lines
+
+### 3.1 Framing, Zero Deliberation & Sandwich Boundary (`prompts.py`, `config.py`)
+- History uses third-person `[Speaker]` / `[CLI Agent]` (avoids `User`/`Assistant` turn-taking bias).
+- `CODEX_NO_TOOLS_NOTE` appended idempotently everywhere; unset `refiner.effort` defaults to `"low"` (`codex`, `agy`, `openai`, `openrouter`) or `"none"` (others).
+- **Rule 4**: protects A-not-A questions (`是不是/有没有/能不能`) from polarity-flipping deletion or answering.
+- **Rule 6**: preserves native proper nouns unless an explicit `<-` alias in `<vocabulary_hints>` overrides spelling; never wraps identifiers/filenames/commands in unsolicited backticks.
+- **Trailing `<task_reminder>` (`build_final_refiner_block`)**: always immediately follows `<asr_draft_to_clean>`, leveraging recency bias to edit only the latest draft.
+
+### 3.2 `6 + 1` Reserved Boundary Tag Neutralization (`_remote_probe.py:_neutralize_reserved_boundary_tags`)
+- Applied via `normalize_reference_block_body` in `format_prior_session_reference_chunk`, `format_session_reference_chunk`, `format_workspace_git_block`, and single-hop `attach_single_hop_context` (Block 0 uses full XML escaping).
+- Whitelist (7 tags, case-insensitive, single-line followed by whitespace/`/`/`>`/EOL): `vocabulary_hints`, `prior_session_reference`, `session_reference_log`, `workspace_git_status`, `asr_draft_to_clean`, `task_reminder`, `session_context` -> replaces opening `<` with `&lt;`.
+- **Three invariants**:
+  1. **Never** escape `&` or ordinary `<` (`Vec<T>`, `a < b`, existing `&lt;`) -> strictly idempotent & prefix-monotonic (re-wrapping `AgyRefiner` suffix never creates `&amp;lt;`).
+  2. **Never** escape user draft inside `<asr_draft_to_clean>`.
+  3. **Never** run global `html.unescape` on output.
+
+### 3.3 Echo Rejection, Passthrough & Hard Red Lines (`refiner_core.py`)
+- **Unified protocol-block echo rejection**: `_run_refiner_retry_loop` (all 4 active refiners) calls `_is_protocol_block_echo(out_txt, clean_draft)` against `_TASK_REMINDER_PHRASE_MARKERS`, `_PROTOCOL_HEADER_MARKERS` (incl. `"additional context terms (read-only):"`, `"skills (spelling reference only):"`), and `read_only="true"` tags absent from `clean_draft`. Hits raise `_RefinerAttemptError("refiner echoed protocol block", retry_kind="never")` -> `used_fallback="asr_draft"`, fallback HUD, blocks `AgyRefiner` CID commit.
+- `_clean_out` strips benign outer `<asr_draft_to_clean>` / `<vocabulary_hints>` only when absent from `clean_draft`.
+- **Passthrough & fallback no-strip invariant**: `NoopRefiner`, `single_hop_passthrough`, and `_fallback_result` run only `strip_lenticular_artifacts(clean_draft).strip()` (drops empty `【】`), **bypassing `_clean_out`** so dictated tag literals survive intact.
+- **Hard Red Lines**:
+  - Refiner is strictly no-tools plain text; `codex` subprocesses perform auth read/refresh only.
+  - **NEVER enable Fast mode** (`service_tier="fast"` or any param/config/env).
+  - **NEVER call or probe non-Codex ChatGPT `backend-api/*` routes** (`_is_forbidden_chatgpt_backend_api_url`, e.g. `chatgpt.com/backend-api/transcribe`).

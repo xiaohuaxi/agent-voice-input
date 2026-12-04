@@ -7,7 +7,7 @@
 
 Optional hooks are mainly useful when you run **multiple standalone non-`tmux` windows in the same project directory**—for example, Windows Terminal on WSL2 without `tmux`, or macOS terminals without a `tty` query API (WezTerm, Kitty, Alacritty, Warp). With hooks enabled, `agent-voice-input` binds to the foreground root session in **O(1) time** while strictly ignoring background subagents and headless child processes.
 
-For the complete local, desktop IDE, and SSH remote routing matrix, see [`docs/context-routing.md`](../docs/context-routing.md).
+For the complete local, desktop IDE, and SSH remote routing matrix, see [`docs/architecture/context-routing.md`](../docs/architecture/context-routing.md).
 
 ---
 

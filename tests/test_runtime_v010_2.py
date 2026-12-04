@@ -769,7 +769,7 @@ class RuntimeHygieneAndGateV0102Tests(unittest.TestCase):
         self.assertIn("/src/agent_voice_input/mac_shim/BridgeMain.swift", pkg_check_txt)
         self.assertIn("/src/agent_voice_input/_remote_probe.py", pkg_check_txt)
         self.assertIn("/src/agent_voice_input/remote_ssh.py", pkg_check_txt)
-        self.assertIn("/docs/context-routing.md", pkg_check_txt)
+        self.assertIn("/docs/architecture/context-routing.md", pkg_check_txt)
         self.assertIn("/CHANGELOG.md", pkg_check_txt)
         self.assertIn("/ROADMAP.md", pkg_check_txt)
 

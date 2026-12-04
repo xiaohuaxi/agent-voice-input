@@ -1,0 +1,121 @@
+# Hotwords Projection & AI-Driven Incremental Review
+
+> **Audience**: AI coding agents modifying runtime hotword parsing/budgeting, CLI edits, `suppress.txt`, `hotwords-review.json`, or `.agents/skills/manage-hotwords/`.
+> **Modules**: `hotwords.py`, `hotwords_budget.py`, `hotwords_edit.py`, `cli_hotwords.py`; skill `.agents/skills/manage-hotwords/scripts/{review_state,review_cycle,validate_hotwords,extract_corpus}.py`.
+
+## 1. Data Layout, Single-Writer Ownership & Symlink Contract
+
+All personal state lives under `~/.agent-voice-input/` (`AGENT_VOICE_INPUT_HOME` override; `.gitignore` ignores everything except `hotwords/`):
+
+| File | Cap | Writer / Reader | Ownership & Isolation |
+| :--- | :--- | :--- | :--- |
+| `hotwords/personal.txt` | `256 KiB` / `2,000` | User / CLI / `apply`; daemon read-only hot-reload | **Runtime truth**. Plain WYSIWYG (`!pin`, `Term <- alias`, `#` comment). No machine metadata. |
+| `hotwords/suppress.txt` | `256 KiB` / `2,000` | User / `apply` (`reject`) | **Permanent blocklist** (term or alias). **Never read on Stage 1/2 hot paths**. |
+| `hotwords-review.json` | `2 MiB` (`0600`) | `review_cycle.py` exclusive | **Local-only state** (git-ignored). Deleting spares `personal.txt`/`suppress.txt`, resets pending/`defer`/ages/`local_note` to 30d scan. |
+
+- **Symlink contract**: whole `hotwords/` or app home may symlink to same-UID dotfiles; individual files **must never be symlinks** (`lstat` + `O_NOFOLLOW`).
+
+## 2. Dual-Track Runtime Projection (`hotwords.py`, `hotwords_budget.py`)
+
+Storage stays decoupled from narrow ASR caps via deterministic runtime projection:
+
+### 2.1 Stage 1: ASR Acoustic Bias (`project_stage1_hotwords`, `budget_hotwords_for_provider`)
+- Priority: `!` pinned -> valid `<-` aliased canonical -> plain (preserves file order; skips oversized terms and backfills shorter ones).
+- In `agent` mode, reserves **`30%` term slots** for dynamic session/workspace terms (first-pass personal char cap `70%`); unused slots backfill with overflow personal terms then `BUILTIN_AGENT_HOTWORDS`.
+- **Provider quotas (`HOTWORDS_QUOTA_SPECS`)**:
+  - `dashscope` (`qwen3-asr-flash`): **`150` terms / `1,800` chars** (`、` sep)
+  - `doubao`: `50` terms / `1,000` chars (`max_term_chars = 60`, `collapse_file_ext = True`)
+  - `openai_keywords` (`gpt-transcribe`): `50` terms (native `keywords[]`, `sanitize_openai_keywords = True`)
+  - `openrouter_keyterms` (verified models): `50` terms (`max_term_chars = 100`)
+  - `whisper`: `35` terms / `353` chars (`、` sep)
+  - `single_hop`: `350` terms / `3,000` chars (`, ` sep)
+  - Unverified OpenRouter STT & DeepSeek ASR: `0` terms (rely on Stage 2).
+
+### 2.2 Stage 2 & Single-Hop Block 0 (`format_stage2_vocabulary_hints`)
+- Projects **manual `personal.txt` only** (zero dynamic terms -> byte-constant prefix-cache anchor).
+- Priority: `!` pinned -> valid `<-` aliased -> plain file order, capped at **`350` items / `3,000` chars**, expanding `<-` with XML escaping.
+- Dynamic project terms append to `final_block` via `format_dynamic_tail_vocabulary` (`<= 16` items / `400` chars, excluding `personal.txt` & aliases).
+
+## 3. Sandwich AI-Driven Review Pipeline (`review_cycle.py`)
+
+Runtime refiner never auto-edits `personal.txt`. Offline evolution runs a 3-stage sandwich:
+
+1. **Deterministic Unlocked `prepare`**:
+   - Scans `transcripts/` + Claude/Codex/AGY root sessions from `cursor - 48h` (`CURSOR_OVERLAP_HOURS = 48`; cold default `30d`).
+   - Runs `redact_secrets`, strips code/paste/logs/paths/URLs, drops `refiner_fallback = true` and `is_asr_hotword_loop_dirty` (prevents ASR loop recitation from skewing counts or masking dormant terms).
+   - Runs `deduplicate_and_align_events` **before** `seen_events` filtering (skips paired events only when all constituent hashes are seen, preserving 48h-boundary pairs).
+   - **B1 Batching (`build_b1_batches`)**: `25,000–35,000` chars (`~14K–18K` tokens), split at session boundaries (long sessions split at turn boundaries with 2-turn read-only overlap, no duplicate assistant expansion).
+   - Emits `USER:` + `DIFF:` / `USER_REVERT:` by default; attaches `ASST(last)` (skipping progress-only) within `±2` turns **only** on 4 signals (`user_correction_signals`, `assistant_echo_signals`, `user_revert`, `novel_diffs`), deduped by `turn_id`. On-demand lookup via `expand-turns`.
+2. **Mid-Tier AI Reading**:
+   - Reads `batch_*.txt` and emits structured JSON only: `batches_completed` (must include 0-candidate batches or `verify` blocks cursor advance), `op`, `canonical`, `wrong`, `tier_hint`, whitelisted `reason_codes`, `cited_event_ids`.
+3. **Deterministic `verify` Hard Gate**:
+   - **Verbatim grounding**: `add_term` canonical must appear verbatim in pure user text (blocks assistant spillover & hallucination).
+   - **3-chain alias closure & counter-evidence**: `add_alias` must close: (a) `draft -> final` same-span replacement, (b) same/adjacent-turn user self-correction, or (c) user mishearing + `ASST(last)` echo.
+   - **Anti-self-excitation**: `existing_alias_hits` are split from `novel_diffs` and rejected (`existing_alias_self_excitation`).
+   - **Full-index revert scan**: `_scan_all_revert_refs` populates `revert_refs` and blocks reverted `(canonical, wrong)` pairs from `pending_proposal` and watchlist promotion.
+   - **Write-side zero-warning & `suppress.txt` gate**: enforces `<= 48` term chars, `<= 5` aliases, `3..24`-char aliases (rejects `<= 2`-char short aliases, self-aliases, collisions), routes `suppress.txt` hits to `rejected_candidates`, routes single-day weak items to `watchlist`, and outputs 6-provider dual-mode (`general` + `agent+20dyn`) + Stage 2 projection diffs.
+
+### 3.1 Dual-Source Deduplication & `user_revert` Counter-Evidence
+
+- **Tier 1 (`agent + agent_session_id`, cross-host allowed, `[-2m, +30m]`)**:
+  - `tier1_exact`: NFKC-lowercased whitespace/punct-stripped exact match (1:1 consumed).
+  - `tier1_substring`: `norm_len >= 8` substring in unclaimed turn buffer (matched slice consumed).
+  - `tier1_fuzzy_revert`: `norm_len >= 20`, unique `SequenceMatcher >= 0.90` -> diffs `final` vs `submitted_user`, extracts word diffs, `±2`-char homophone context, and `draft -> final -> submitted_user` chain -> `user_revert = true`.
+- **Tier 2 (no session ID / legacy 12-field / `general`, same-host only, `[-2m, +10m]`, `norm_len >= 12`)**:
+  - Merges only on unique exact/substring match (no date-only ambiguity).
+  - Multi-candidate ties or non-exact timestamps with text hits set `uncertain_match = true`, masked in `_effective_vote_stats` against overlapping same-host same-day (`[-2m, +10m]` across UTC midnight) session turns to prevent double-counting.
+
+## 4. `suppress.txt` & `hotwords-review.json` v1 Contract
+
+### 4.1 `suppress.txt` Grammar & Dual-Track Gate (`hotwords.py:parse_suppress_text`)
+- Case-insensitive, `#` comments, half/full-width commas, max `SUPPRESS_MAX_RULES = 2,000`:
+  - `Term`: whole-term block (`add_term` + all `add_alias` for `Term`).
+  - `Term <- wrong1, wrong2`: targeted alias block only.
+- Intentional differences from `personal.txt`: no 5-alias cap, no 2-char warning, shared wrong-form allowed across terms; bare `!` skipped with warning (`\!` escapes literal `!`); **trailing empty `Foo <-`** skipped as invalid (never widens to whole-term `Foo`).
+- **Dual gate**: product `hotwords check` prints `[SUPPRESS WARN]` and exits **`0`** (`personal.txt` wins); skill `validate_hotwords.py --suppress` and `review_cycle.py` fail-closed non-zero on `has_read_error`, line warnings, or conflicts.
+
+### 4.2 `hotwords-review.json` v1 Schema & Governance (`review_state.py`)
+- Pinned `schema_version: 1` (non-int/bool/unknown -> `ReviewStateSchemaError`, never overwritten).
+- Schema keys:
+  - `schema_version`, `updated_at`, optional `local_note`
+  - `cursors`: `{ "<host>:<src>": "<UTC ISO>" }`; `seen_events`: `{ "YYYY-MM-DD": ["<12hex>"] }`
+  - `term_first_known`: `{ "<term_lower>": "YYYY-MM-DD" }`
+  - `watchlist`: `{ "{kind}:{12hex}": { kind, canonical, wrong, first_seen, last_seen, days, hosts, sources, reason_codes, evidence_refs, revert_refs, deferred_at, deferred_until } }`
+  - `pending_proposal`: `{ proposal_id, created_at, updated_at, next_item_seq, window, items[] }` (item keys: `id`, `op`, `canonical`, `wrong`, `tier_hint`, `reason_codes`, `days`, `hosts`, `sources`, `evidence_refs`, `revert_refs`, `independent_events`, `first_proposed_at`).
+- **Privacy line**:
+  - Entries forbid `_FORBIDDEN_FREETEXT_KEYS` (`reason`, `reason_text`, `explanation`, `note`, `notes`, `local_note`, `snippet`, `excerpt`, `quote`, `raw_text`).
+  - Only 9 `ALLOWED_REASON_CODES` (`draft_final_diff`, `user_correction`, `assistant_echo`, `user_revert`, `semantic_domain_term`, `multi_day`, `cross_host`, `budget_pressure_dormant`, `conflict_with_suppress`) + refs `<src>:<host>:<YYYY-MM-DD>:<8hex>` persist.
+  - Root-only `local_note` (`<= 500` chars, non-null if present, redacted) updates only via `set-note --note-stdin`/`--clear` under `app_home_lock`; preserved by `apply`/`commit-dreaming`; never touched/printed by Dreaming.
+- **Cursors & `seen_events`**:
+  - UTC monotonic advance only for `status == "ok"` sources with all touched batches verified.
+  - `seen_events` keeps `45d` / `20,000` cap, pruning `> 3d` first (overflow inside `3d` window raises `SeenEventsOverflowError`).
+- **`watchlist` & promotion**:
+  - Key `"{kind}:{sha1(json.dumps([kind, canonical.lower(), wrong.lower()]))[:12]}"`, union `days` (keep `12`), `60d` decay, `400` cap protecting active `defer` (`14d` cooldown + post-`deferred_at` new-day evidence via `can_repropose_deferred`).
+  - `promote_eligible_watchlist_entries` promotes `term`/`alias` with empty `revert_refs` (`alias`: `>= 2` days or `user_correction`; `term`: `>= 2` days, `user_correction`, or `draft_final_diff`).
+- **`pending_proposal` & 4-state adjudication**:
+  - Multi-night Dreaming keeps `proposal_id` & monotonic `next_item_seq` (never reuses `pN`), reconciles live files, flags exclusive ops `conflict: true`, caps `40` items (overflow -> `watchlist`).
+  - Decisions: `accept` (writes `personal.txt`, no conflicting pair); `reject` (`add_term`/`add_alias` -> `suppress.txt`, maintenance ops never block term); `defer` (`watchlist` + `14d` cooldown); `undecided` (stays pending).
+
+## 5. Lock Ordering, Atomic Writes & Crash Recovery
+
+- **Zero `.lock` files** (keeps git dotfiles clean): directory-fd `fcntl.flock(LOCK_EX)` global lock order (`review_and_hotwords_lock`):
+  1. `realpath(<app_home>)` (`app_home_lock`, protects `hotwords-review.json`).
+  2. `realpath(hotwords/)` (`hotwords_edit_lock`, mutex with CLI `hotwords add/remove`; deduped by `(st_dev, st_ino)`).
+- Compute/AI/UI runs unlocked; microsecond lock only in `commit-dreaming` / `apply` (`set-note` takes `app_home_lock` only) via `replace_hotwords_file_if_unchanged(..., already_locked=True)`.
+- **Atomic writes & 3-file order (no WAL)**:
+  - `atomic_write_review_state` (`2 MiB`, `O_CREAT|O_EXCL|O_NOFOLLOW`, `0600`, `fsync` + `os.replace` + `_fsync_dir`).
+  - `apply` writes strictly: **(1) `personal.txt` -> (2) `suppress.txt` -> (3) `hotwords-review.json`**.
+- **Recovery & CAS idempotence**:
+  - Half-write crash: `show-pending` read-only reconciles (`reconcile_proposal_item`); next `apply` (incl. empty `decisions: {}`) or `commit-dreaming` converges state.
+  - Retrying `apply` with `--dry-run` `expected_*_sha256` + `target_*_sha256` accepts disk matching either `expected` or exact `target`; concurrent edits raise `HotwordsConcurrentEditError`.
+  - Corrupt JSON fails closed until clean 30d cold rescan (`prepare --reset-corrupt` -> `verify` sets `reset_corrupt_cold_rescan = true`) permits `--reset-corrupt`.
+
+## 6. Dormant-Term Governance & Three Guardrails
+
+- **Trigger (`dormant_scan_recommended`)**: Stage 2 `>= 85%` items/chars, or new personal terms crowded out on `dashscope`/`doubao` (`general` or `agent+20dyn`).
+- **`dormant-scan`**: deterministic `90d` verbatim scan (term or alias >= 1 hit -> active; dual-host `--days 90` needs dedicated `--days 90` remote bundle or hits `remote_window_too_short`).
+- **Coverage guard (`coverage_insufficient`)**: missing `--expected-hosts`, short remote window, source error, or empty corpus -> `insufficient_coverage_hold`.
+- **Three guardrails** (enforced in `dormant-scan` **and** `verify` for `budget_pressure_dormant`; never auto-remove `protected_*`, `confirm_only_*`, or `insufficient_coverage_hold`):
+  1. **Age `< 60d`** (`term_first_known`, `--min-age-days >= 30`, or missing) -> `protected_new` (`verify` blocks `remove_term`/`reposition`).
+  2. **Inline `# keep`** (case-insensitive) -> `protected_keep` (`verify` blocks `remove_term`/`reposition`).
+  3. **`!` pinned & personal/life**: `!` -> `confirm_only_pinned` (`verify` blocks `remove_term`); life comment or 2–3 char CN surname (excluding tech suffixes `器/机/端/库/表/码`) -> `confirm_only_personal_life` (human only).

@@ -2,7 +2,7 @@
 
 > **当前已发布基线**：`v0.23.1`（含跨平台起录初始静音提醒、11 个核心大文件自然模块化拆分、中英文 README 视觉配图与亮点刷新，以及 `v0.23.0` 零依赖取消核、单所有者录音控制面、线性化双工管线与实时推理 `doctor --ping`；主干未发布增量归入 [CHANGELOG.md](CHANGELOG.md)；版本号与 PyPI / GitHub Release 实际对外发布严格 1:1 绑定，未发布能力按里程碑组织而不预锁小版本号）
 >
-> **工程规范与核心架构文档**：[AGENTS.md](AGENTS.md) · [docs/context-routing.md](docs/context-routing.md) · [docs/refiner-context-and-caching.md](docs/refiner-context-and-caching.md) · [docs/hotwords-ai-driven-review.md](docs/hotwords-ai-driven-review.md)
+> **工程规范与核心架构文档**：[AGENTS.md](AGENTS.md) · [docs/architecture.md](docs/architecture.md) · [docs/architecture/daemon-and-pipeline.md](docs/architecture/daemon-and-pipeline.md) · [docs/architecture/platform-bridges.md](docs/architecture/platform-bridges.md) · [docs/architecture/context-routing.md](docs/architecture/context-routing.md) · [docs/architecture/refiner-and-caching.md](docs/architecture/refiner-and-caching.md) · [docs/architecture/hotwords.md](docs/architecture/hotwords.md)
 
 本文档定义 `agent-voice-input` 的长期架构边界（Non-goals）、自动化验证分级体系，以及按能力里程碑组织的演进路线。
 
@@ -239,7 +239,7 @@
    - 引入持久化 `0600` `daemon.lock`（`O_CLOEXEC` `flock`）单实例互斥、过期死进程 `sessions/*.json` 节流清理、长静音稀疏叹气/敲击抗幻觉滑窗门控，以及 GitHub Actions `windows-latest` 无头 `win_shim` CI 自检。
 4. **SSH 远端 Linux 零安装跨机上下文感知**：
    - **Phase 0 四路远程防串台硬否决**：零配置阻断本地后台会话误串入专用 SSH 客户端、远端窗口标题、前台 `ssh` 终端或 Remote-SSH IDE（含 macOS `iTerm2` 零弹窗 TCC 预检）；
-   - **白名单无状态只读探针**：配置 `[remote] hosts` 后通过 `ssh -- <target> python3 -` 注入纯标准库探针，支持 ETag 未变短路、正向 `50K` 整块对齐裁剪（与本地增量分块保持逐字节前缀一致，高效复用上游前缀缓存）、热键按下后台异步预取、默认 `400ms` 松键剩余等待预算与主机级熔断器（完整匹配机制见 [docs/context-routing.md](docs/context-routing.md)）。
+   - **白名单无状态只读探针**：配置 `[remote] hosts` 后通过 `ssh -- <target> python3 -` 注入纯标准库探针，支持 ETag 未变短路、正向 `50K` 整块对齐裁剪（与本地增量分块保持逐字节前缀一致，高效复用上游前缀缓存）、热键按下后台异步预取、默认 `400ms` 松键剩余等待预算与主机级熔断器（完整匹配机制见 [docs/architecture/context-routing.md](docs/architecture/context-routing.md)）。
 
 ---
 
@@ -250,7 +250,7 @@
 1. **个人词库与本机语料体系演进（基于 `~/.agent-voice-input/` 预留扩展位）**：
    - **项目级热词（`~/.agent-voice-input/hotwords/projects/<slug>.txt`）**：按“项目 + 个人”生效的可选扩展层，通过文件头 `@match path=` / `@match remote=` 自包含匹配（`path` 优先，支持跨机与跨 SSH）；**安全红线**：绝不自动加载陌生或远端业务仓库内的未授权热词文件（防合法语义 Prompt Injection），团队共享术语表仅支持通过 CLI 显式确认导入。
    - **本机转录语料日志（`~/.agent-voice-input/transcripts/`，已于 `v0.18.0` 正式发布）**：按显式隐私开关 `[archive]`（`save_transcripts` / `save_audio` / `audio_max_count`）落盘 14 字段「ASR 转录草稿 + 精修终稿 + 目标 `agent` / `agent_session_id`」按月 JSONL 语料并与 `audio/<id>.mp3`、`diag.jsonl` 按短 ID 1:1 贯通（受 `.gitignore` 默认拦截、绝不写入上下文/热词/凭据或 `diag.jsonl`），作为复盘、Agent 分析与离线 Dreaming 的原始素材。
-   - **离线 Dreaming 自动挖掘与屏蔽表（`~/.agent-voice-input/hotwords-review.json` + `hotwords/suppress.txt`，已于 `v0.20.0` 正式发布）**：严格单写者隔离（不往 `personal.txt` 写频次或时间戳，删除本机 `hotwords-review.json` 不损人工词库）；独立轻量解析 `hotwords/suppress.txt` 避让用户已永久拒收的整词或定向误听别名（运行期零读取开销，产品 `hotwords check` 宽松告警、Skill 维护流严格拦截）；落地双源跨机 Tier 1 / 同机 Tier 2 去重、`user_revert` 反证识别、防既有别名自激、B1 切片与确定性原文硬校验及沉睡词三道护栏（完整机制见 [docs/hotwords-ai-driven-review.md](docs/hotwords-ai-driven-review.md)）。
+   - **离线 Dreaming 自动挖掘与屏蔽表（`~/.agent-voice-input/hotwords-review.json` + `hotwords/suppress.txt`，已于 `v0.20.0` 正式发布）**：严格单写者隔离（不往 `personal.txt` 写频次或时间戳，删除本机 `hotwords-review.json` 不损人工词库）；独立轻量解析 `hotwords/suppress.txt` 避让用户已永久拒收的整词或定向误听别名（运行期零读取开销，产品 `hotwords check` 宽松告警、Skill 维护流严格拦截）；落地双源跨机 Tier 1 / 同机 Tier 2 去重、`user_revert` 反证识别、防既有别名自激、B1 切片与确定性原文硬校验及沉睡词三道护栏（完整机制见 [docs/architecture/hotwords.md](docs/architecture/hotwords.md)）。
    - **300–1,000+ 条大词库长尾草稿后置召回**：超过 Stage 2 块 0 常驻预算（`350 条 / 3,000 字`）的长尾词，在 Stage 1 ASR 产出草稿后于本机毫秒级检索精确误听，将少量命中临时附在末尾草稿块旁喂给 Stage 2（**不动块 0、不破前缀缓存**）。
    - **配套 AI-native 热词维护 Skill & 预算持续校准**：`.agents/skills/manage-hotwords/` 已升级支持四态提案裁决、单/双端增量复盘、凌晨无人值守 Dreaming 与 6 渠道精确投影 diff；后续基于真人录音回放持续校准强 ASR 配额上限与分桶比例。
    - **百炼 `qwen3-asr-flash` 高词数偶发背词幻觉专项治理**：实机捕捉到百炼 `qwen3-asr-flash` 在 `250 词` + `常用技术术语：A、B、C` 顿号串联下低概率触发“头部命中 → 单调背词吞音”的机理（当前已保守回调 Stage 1 上限至 `150 词 / 1,800 字`，由 Stage 2 `350 条 + 别名` 兜底长尾）；后续按三层方案专项治理：① 后置确定性背词熔断 + 0 热词单次重跑；② 拆掉顿号改为换行隔离格式以切断列举惯性；③ 实机稳定后再重新评估词数上限放宽。
@@ -290,7 +290,7 @@
   - **已落地的缓存修复与架构文档沉淀**：
     - **`openai` 官方渠道默认切至无状态 `/responses`**：`config.py` 中 `provider="openai"` 且未指定自定义第三方 `base_url`（或指向官方 `api.openai.com`）且未显式覆盖 `api` 时，默认路由至 `OpenAIResponsesRefiner`（无状态 `store=false` + `prompt_cache_key`，解决原默认 `chat-completions` 长上下文仅 `2.6%–2.7%` 命中的缺陷，同时为自定义第三方 `base_url` 保守维持 `chat-completions` 兼容，且显式 `api` 覆盖始终优先）；
     - **原生 `GeminiRefiner` 单轮多 `parts`、OpenRouter 粘性路由与断点加固**：原生 Gemini 移除合成 `"Understood."` 改为单轮 `user` 多 `parts` 消除 `< 50K` 单块期 Turn 1 缓存失效；OpenRouter 补齐官方 `session_id` 粘性路由、修正 `anthropic/*` 单活跃块 `idx >= 0` 断点并取消 `google/*` `< 50K` 单块显式写断点；共享层补齐 `6 + 1` 保留边界标签最小幂等转义与统一协议块回显回退；
-    - **跨渠道上下文组织与缓存设计文档沉淀**：已将共享前置分块、5 套线上协议拓扑、防劫持与保真防线完整沉淀至 [docs/refiner-context-and-caching.md](docs/refiner-context-and-caching.md)。
+    - **跨渠道上下文组织与缓存设计文档沉淀**：已将共享前置分块、5 套线上协议拓扑、防劫持与保真防线完整沉淀至 [docs/architecture/refiner-and-caching.md](docs/architecture/refiner-and-caching.md)。
   - **持续跟踪项与回归门禁**：
     - **公开 `api.openai.com` `< 50K` 单块增长与可选渠道亲和键跟进**：持续跟踪官方公开 `api.openai.com` `/responses` 可变尾块读写策略差异（区别于 `chatgpt.com` Codex 后端 128-token 页内子前缀命中）及火山方舟等渠道 `prompt_cache_key` 实测对照；
     - **多渠道真实缓存命中率回归门禁**：将覆盖多块增量续写、`< 50K` 单块增长、词表热更恢复与 `agent`/`general` 分列统计的真实上游复测纳入涉及精修消息结构、角色分配、分块边界或缓存断点改动后的必要回归验证，避免仅跑离线单测而漏测线上缓存退化。

@@ -53,7 +53,7 @@ def _create_minimal_repo(
         "config.example.toml",
         "config.example.env",
         "bin/agent-voice-input",
-        "docs/context-routing.md",
+        "docs/architecture/context-routing.md",
         "scripts/check_coverage.py",
         "scripts/check_package.py",
         "integrations/remote/remote-title-hook.sh",

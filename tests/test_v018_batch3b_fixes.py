@@ -737,7 +737,7 @@ class TestBatch3BE7HygieneChecks(unittest.TestCase):
         remote_hook = (_REPO_ROOT / "integrations" / "remote" / "remote-title-hook.sh").read_text(encoding="utf-8")
         self.assertIn("[#", remote_hook)
         self.assertIn("[@", remote_hook)
-        self.assertIn("docs/context-routing.md", remote_hook)
+        self.assertIn("docs/architecture/context-routing.md", remote_hook)
 
         claude_hook = (_REPO_ROOT / "integrations" / "claude" / "voice-title.sh").read_text(encoding="utf-8")
         self.assertIn("--quiet >/dev/null 2>&1", claude_hook)

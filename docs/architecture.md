@@ -1,0 +1,173 @@
+# Architecture Overview
+
+Cold-start architecture map for coding agents and maintainers working on `agent-voice-input`.
+Read the matching subsystem doc in `docs/architecture/` before modifying code.
+
+## End-to-End Pipeline & Dataflow
+
+```text
+Global Hotkey / CLI IPC (`control.sock`: toggle | rec_start | rec_stop | cancel)
+       |
+       v
+[Capture Lane: single-owner `avi-capture-lane` thread (`daemon.py`)]
+  Start: debounce & scope gate -> capture lightweight origin window
+         -> start platform recorder (AVFoundation / WASAPI / PulseAudio)
+         -> async `_OriginWindowProbe` + `RemoteSshManager` prefetch
+         -> arm `max_duration_sec` timer & `InitialSilenceMonitor`
+  Stop : drain & stop recorder -> enqueue `_QueuedUtterance` (FIFO, cap 8)
+       |
+       v
+[Pipeline Workers: up to `PIPELINE_MAX_CONCURRENCY = 2` (`daemon.py`)]
+  1. Audio Gate (`audio_proc.py`, lock-free):
+       16k mono PCM -> duration / voiced / sparse-click / steady-noise gates
+       -> VAD silence trim (`balanced`|`conservative`, 10ms crossfade)
+       -> RMS normalize (-20 dBFS, <=40 dB gain, 0.99 peak limit)
+  2. Stage 1 (`daemon_pipeline.py`, serialized by `_stage1_lock`):
+       origin probe -> `SessionTracker` context + hotwords
+       -> split >180s (or >610s single-hop) WAV -> parallel ASR (<=5 chunks)
+  3. Stage 2 (`refiner*.py`, concurrent outside `_stage1_lock`):
+       skip if `refiner.provider=off` or single-hop (unless `force_on_single_hop`)
+       -> prefix-cached LLM refinement (raw Stage 1 fallback on error)
+  4. Ordered Commit Gate (`_commit_cv` FIFO by `seq_id`) & Delivery (`_deliver_lock`):
+       `CancelToken.try_commit()` -> focus & key-release guards
+       -> zero-clipboard (`tmux paste-buffer` / Ghostty direct input)
+          OR same-window clipboard paste + delayed restore
+          OR focus-changed / modifier-held persistent clipboard fallback
+       -> `failed/` WAV stash on error/partial/cancel; optional async `[archive]`
+```
+
+## Module Map
+
+### Daemon & Pipeline
+
+| Module | Responsibility |
+| --- | --- |
+| `daemon.py` | `VoiceInputDaemon`: capture lane, 2-worker pipeline, commit gate, HUD diff, shutdown. |
+| `daemon_pipeline.py` | `run_pipeline_once`, Stage 1/2 wiring, chunked ASR, `_OriginWindowProbe`, selftest/probe. |
+| `cancel.py` | `CancelToken` (`ACTIVE -> CANCELLED \| COMMITTED`), `OperationCancelled`, deadlines. |
+| `control_ipc.py` | `control.sock` IPC, `daemon.lock`/`daemon.pid`, `build_id`/`config_sig` drift, `diag.jsonl`. |
+| `audio_proc.py` | 16k WAV decode, silence/noise gates, VAD trim, pause chunking, `failed/`, `[archive]`. |
+| `ffmpeg_recorder.py` | `FfmpegWavRecorder`, stall watchdog, `InitialSilenceMonitor`, startup error taxonomy. |
+| `hud.py` | HUD layers (`control`/`main`/`toast`), bilingual copy, pure `derive_main_hud` diffing. |
+| `diagnose.py` | Read-only live health, `diag.jsonl` allowlist & anomaly flags, redacted log tail. |
+
+### Platform Bridges & Delivery
+
+| Module / Asset | Responsibility |
+| --- | --- |
+| `platform_common.py` | `ForegroundWindow`, `PasteOutcome`, `PasteHoldDeadlineTracker`, `JsonlShimMixin`, `_ShimWriter`. |
+| `platform_macos.py` | macOS adapter: `swiftc` compile/cache, AVFoundation capture, Ghostty/tmux/Cmd+V, TCC. |
+| `mac_shim/*.swift` | Swift helper (`BridgeMain`, `HotkeyEngine`, `WindowProbe`, `ClipboardGuard`, `AudioMonitor`, `HudPanel`, `HudLayout`, `SelfCheck`). |
+| `platform_wsl.py` | WSL2 adapter: `powershell.exe` lookup, WASAPI + PulseAudio fallback, Windows paste. |
+| `win_shim.ps1` + `win_shim/*.cs` | 7-bit ASCII PS 5.1 host + C# DLL (`NativeBridge`, `HotkeyEngine`, `WasapiRecorder`, `ClipboardGuard`, `HudPill`, `SelfCheck`). |
+| `platform_linux.py` | Linux desktop: session validation, PulseAudio, `tmux`/X11/Wayland delivery, `gdbus` HUD. |
+| `linux_env.py` | Pure parsers for Linux session, PulseAudio sources, `gsettings`, `xprop`, X11 modifiers. |
+| `linux_hotkeys*.py` | Linux shortcuts (`linux_hotkeys`, `_common`, `_gnome` `gsettings`, `_kde` `kglobalaccel`). |
+| `app_scope.py` | Window classification (`all`/`coding`/`terminals`), remote-desktop yield, paste chords. |
+| `_tmux.py` | `tmux` server/socket discovery, pane/client snapshots, `load-buffer` / `paste-buffer`. |
+
+### Context & Session Routing
+
+| Module | Responsibility |
+| --- | --- |
+| `session_ctx.py` | `SessionTracker`: local/desktop/remote session resolution, incremental JSONL context. |
+| `session_model.py` | Immutable `SessionSnapshot`, window title hint parser, refiner turn chunking. |
+| `session_discovery.py` | Stateless `/proc`, TTY, Darwin PTY tree, and CLI local storage session discovery. |
+| `session_registry.py` | Runtime session registry persistence, validation, pruning, non-`/proc` fallback. |
+| `session_title.py` | OSC 2 terminal title & registry helper for Claude Code and Antigravity CLI. |
+| `integrate.py` | Idempotent CLI hook installer for Claude Code, Codex CLI, and Antigravity CLI. |
+| `workspace_ctx.py` | Git status, shallow workspace scan, workspace hotwords, shared desktop helpers. |
+| `workspace_{agy,claude,codex}.py` | Desktop binding: Antigravity IDE, Claude Desktop (Code/Cowork), Codex Desktop. |
+| `remote_foreground.py` | Local SSH foreground detection, title/argv host parsing, hostname matching. |
+| `remote_ssh.py`, `_remote_probe.py` | Allowlisted zero-install `ssh <host> python3 -` probe, circuit breaker, async prefetch. |
+
+### ASR, Refiner & HTTP Transport
+
+| Module | Responsibility |
+| --- | --- |
+| `asr_base.py` | `AsrError`, `BaseAsrProvider`, shared context/hotword/single-hop helpers. |
+| `asr_providers.py`, `asr_doubao.py` | Cloud/local ASR factory (`dashscope`, `doubao`, `gemini`, `openai`, `deepseek`, `groq`, `openrouter`, `siliconflow`, `openai-compatible`). |
+| `refiner.py`, `refiner_core.py` | Stage 2 factory, prompt/context chunk builders, retry loop, Stage 1 raw fallback. |
+| `refiner_responses.py` | OpenAI Responses API and Codex subscription Stage 2 refiner. |
+| `refiner_agy.py` | Local Antigravity CLI (`agy acp`) Stage 2 refiner subprocess. |
+| `prompts.py`, `llm_common.py` | Zero-internal-import dictation prompts; cross-stage `AsrResult` & LLM helpers. |
+| `http_transport.py`, `http_retry.py` | Pure-stdlib HTTP/1.1 Keep-Alive client, split timeouts, `CancelToken` abort, pacing. |
+
+### Hotwords, Config & CLI
+
+| Module | Responsibility |
+| --- | --- |
+| `hotwords.py` | Personal hotwords & suppress-table model, parser, stat-validated loader cache. |
+| `hotwords_budget.py` | Provider Stage 1/2 item/char quota projection and prompt hint formatting. |
+| `hotwords_edit.py` | Directory-locked atomic editor and CAS replacement for hotword/suppress files. |
+| `config.py`, `config_toml.py` | `config.toml` loader (`tomllib` 3.11+ / `_parse_simple_toml` 3.10), `CREDENTIAL_ENV_ORDER`, `redact_secrets`. |
+| `_entry.py`, `__init__.py` | Pre-import Python 3.10+ guard, fast `control.sock` IPC (`toggle`/`cancel`), timeout constants. |
+| `cli.py`, `cli_common.py` | Top-level CLI parser/dispatch and shared formatting/path/credential helpers. |
+| `cli_{run,setup,doctor,ping,hotwords}.py` | Subcommands (`start`/`stop`/`restart`/`once`/`retry`, `init`/`integrate`/`hotkey`, `doctor`, `ping`, `hotwords`). |
+
+## Global Invariants & Non-Goals
+
+### Runtime & Host Dependencies
+- **Stdlib-only Python 3.10+**: `src/agent_voice_input/` and `bin/agent-voice-input` use zero third-party Python packages.
+- **Host binaries**:
+  - `ffmpeg`: audio capture, decoding, and optional MP3 archive encoding.
+  - `powershell.exe` (WSL2): native Windows hotkey, WASAPI capture, HUD, and clipboard bridge.
+  - `swiftc` + `osascript` (macOS): on-demand `mac_shim` compilation and Ghostty scripting.
+  - `tmux`, `xclip`, `xdotool`, `wl-copy`, `gdbus`, `gsettings` (Linux): delivery, HUD, and shortcuts.
+
+### Trust Boundary, Privacy & Storage Layout
+- **Single-user desktop model**: Defend cross-trust inputs (OSC 2 titles, HTTP responses, SSH probe JSON) and enforce other-UID privacy (`0700` dirs, `0600` files, `O_NOFOLLOW`).
+- **Non-goals**: No anti-tamper lockouts against same-UID local processes.
+- **Env compatibility**: Preserve `nvm`/`fnm`/Homebrew non-interactive `PATH`, macOS system symlinks, and inherited `setgid`/`sticky` bits.
+- **Zero-prose telemetry**: `redact_secrets` scrubs logs, exceptions, `status`, and `diag.jsonl`. Never write speech prose, session context, or hotword terms into `status`, `daemon.log`, or `diag.jsonl`.
+- **App dir** (`~/.agent-voice-input` / `AGENT_VOICE_INPUT_HOME`):
+  - `config.toml`, `.env`, `hotwords/personal.txt`.
+  - Opt-in `[archive]` (both flags default `false`):
+    - `audio/<id>.mp3` (`audio_max_count=1000`, `0` disables pruning).
+    - `transcripts/YYYY-MM.jsonl` (14-field transcript schema only).
+- **Runtime dir** (`get_runtime_dir()` / `AGENT_VOICE_INPUT_RUNTIME_DIR`, `0700`):
+  - `daemon.lock`, `daemon.pid`, `control.sock`, `daemon.log` (+ `.1`), `diag.jsonl` (<=256 KB).
+  - `failed/*.wav` (`0600`, 24h TTL, max 10) for recoverable post-capture errors and in-pipeline cancels.
+
+### Concurrency, Config & Hard Redlines
+- **Single-owner concurrency**:
+  - `avi-capture-lane` owns capture state transitions.
+  - `_ShimWriter` owns native shim stdin writes and close.
+  - macOS `PasteboardGuard` writes/restores strictly on `DispatchQueue.main`.
+- **Atomic writes**: Persistent state, configs, hotwords, caches, and `failed/` WAVs write a same-dir `0600` temp file then atomically `os.replace` (or `os.link` + unlink).
+- **Config vs env vars**: Keep user knobs in `config.toml`; do not mirror every setting to `AGENT_VOICE_INPUT_*`.
+  - Env vars are reserved for credentials (`CREDENTIAL_ENV_ORDER`, suffix form first, legacy prefix aliases second), bootstrap paths, and low-level hooks.
+- **Redlines**:
+  - Refiners run strictly tool-free text-only.
+  - Never enable Fast mode (`service_tier="fast"` or indirect equivalents).
+  - Never call consumer ChatGPT `backend-api/*` routes outside Codex inference.
+
+### Cross-File Sync Points
+- **Module inventory**: Add/rename/delete `src/agent_voice_input/*.py` -> update tier tables in `scripts/check_coverage.py`.
+- **Bridge assets**: Changes to `win_shim.ps1`, `win_shim/*.cs`, or `mac_shim/*.swift` -> sync:
+  - `pyproject.toml` (`[tool.setuptools.package-data]`)
+  - `MANIFEST.in`
+  - `control_ipc.py` (`compute_package_build_id`)
+  - `scripts/check_package.py`
+- **Config / credentials**: Schema or env changes -> sync:
+  - `config.example.toml` and `config.example.env`
+  - `README.md` and `README.zh-CN.md`
+- **CLI session hooks**: Hook or routing changes -> sync `integrations/` and `integrations/README*.md`.
+
+## Task-to-Doc Routing Index
+
+| Task Domain | Read First |
+| --- | --- |
+| Daemon state machine, capture lane, VAD/gates, `CancelToken`, `failed/` retry, `[archive]`, `control.sock` | `docs/architecture/daemon-and-pipeline.md` |
+| Native shims (`mac_shim`, `win_shim`), `JsonlShimMixin`, clipboard restore, Linux desktop/hotkeys, packaging | `docs/architecture/platform-bridges.md` |
+| Session matching, OSC 2 hooks, IDE/desktop binding, `tmux` routing, SSH remote probe & anti-cross-talk | `docs/architecture/context-routing.md` |
+| Refiner prompts, context chunking, prefix cache reuse, Responses/Codex/`agy` refiner, single-hop ASR | `docs/architecture/refiner-and-caching.md` |
+| Personal hotwords, suppress rules, provider quotas/budgeting, AI-driven incremental review | `docs/architecture/hotwords.md` |
+| Agent-assisted installation, onboarding, and environment setup | `docs/agent-setup.md` |
+| Coverage tiers, branch/statement thresholds, and parallel test runner (`--require-branch` / `--no-coverage`) | `scripts/check_coverage.py` |
+
+## Fast Verification Entrypoints
+
+- Full offline parallel suite + tiered coverage gate: `python3 scripts/check_coverage.py --require-branch` (or `--no-coverage` without `coverage`).
+- Packaging & 7-bit ASCII shim verification: `python3 scripts/check_package.py`.
+- Targeted unit test module: `PYTHONPATH=src python3 -W error::ResourceWarning -m unittest tests/test_<name>.py -v`.

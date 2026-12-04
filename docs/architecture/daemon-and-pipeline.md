@@ -1,0 +1,137 @@
+# Daemon & Pipeline Architecture
+
+Execution model for `daemon.py`, `daemon_pipeline.py`, `audio_proc.py`, `ffmpeg_recorder.py`, `cancel.py`, `control_ipc.py`, `hud.py`, and `diagnose.py`.
+
+## 1. Daemon Lifecycle, State Machine & Control IPC
+
+### Single-Instance Lock & Runtime Files (`control_ipc.py`)
+- `acquire_daemon_lock()` opens `<runtime_dir>/daemon.lock` (`0600`, `O_NOFOLLOW | O_CLOEXEC`), acquires non-blocking `fcntl.flock(LOCK_EX | LOCK_NB)`, and writes PID (`daemon.pid` also written `0600`).
+- `release_daemon_lock()` truncates, unlocks, and closes the fd **without unlinking** `daemon.lock` to prevent inode-replacement races across overlapping restarts.
+- `_validate_unix_socket_path_length()` checks `control.sock` `AF_UNIX` `sun_path` byte length (`103` bytes on macOS, `107` on Linux) before spawning native shims.
+
+### State Machine (`VoiceInputDaemon`)
+```text
+_capture_phase:   idle ---> starting ---> live ---> stopping ---> idle
+                             | (1.2s timer -> "Starting microphone...")
+                             +-> zero-I/O fast-cancel -> idle
+
+self.state (derived deterministically in _recompute_state_locked):
+  recording   if _recording_active
+  <bg_stage>  else head non-cancelled task stage ("recognizing" | "refining")
+  recognizing else if _stopping_capture
+  idle        otherwise (clears _batch_unpasted_clips when _pipeline_tasks empty)
+```
+
+### Control IPC (`control.sock`: newline JSON, 256 KB req / 1 MB resp)
+| Command | Concurrency & Contract |
+| --- | --- |
+| `status` | Lock-snapshot read; optional `history=N` merges `recent_results` (maxlen 20) + `diag.jsonl`. |
+| `toggle` / `rec_start` / `rec_stop` | FIFO on `avi-capture-lane`; `_entry.py` fast path skips heavy imports (`FAST_IPC_TIMEOUTS`: `toggle=20s`). |
+| `cancel` | Optional `seq_id`, `only_inflight`; zero-I/O startup fast-cancel or capture-lane FIFO (`cancel=8s`). |
+| `selftest_wav` | Non-blocking `_selftest_lock` (`selftest_wav busy` on overlap); runs isolated pipeline. |
+| `probe_route` | Bounded by `_probe_sem = BoundedSemaphore(4)` over read-only isolated tracker view. |
+| `shutdown` | Optional `expected_pid` check (`pid_mismatch` guard) -> `_initiate_shutdown()`. |
+
+- **Liveness vs Hang (`probe_daemon_status`)**:
+  - `stopped`: `daemon.lock` free and `control.sock` absent or connection refused.
+  - `unresponsive`: `daemon.lock` held, socket timeout, backlog `EAGAIN`, or malformed reply while socket exists.
+- **Code & Config Drift**:
+  - `compute_package_build_id()` hashes package `*.py`, `win_shim.ps1`, `win_shim/*.cs`, and `mac_shim/*.swift` (12-char SHA-256).
+  - `describe_daemon_drift()` compares running `version`/`build_id`/`config_sig`/`config_path` against disk.
+  - Auth/quota failures or missing-key preflights surface `Config updated — run restart` on HUD when `_has_config_drifted()` is true.
+
+## 2. Audio Capture, Initial Silence Monitor & Audio Gates
+
+### Recorder & Watchdog (`ffmpeg_recorder.py`)
+- `FfmpegWavRecorder` streams 16 kHz mono `s16le` PCM over `stdout` (`-fflags nobuffer -flags low_delay -flush_packets 1`) in an isolated process group (`start_new_session=True`).
+- Startup verification waits up to `startup_timeout_sec` for first PCM bytes and maps stderr to `NoMicrophoneError` vs `MicrophoneUnavailableError` (`mic_permission` / `mic_unavailable`).
+- `_watch_stall` sends `SIGKILL` to the process group if PCM stalls for `stall_timeout_sec`, invoking `on_unexpected_exit` -> `_exec_recorder_lost_on_lane()`.
+- `stop(drain_sec=...)` drains tail audio before `SIGTERM` (`0.18s`) -> `SIGKILL`; `abort()` wakes waits and `SIGKILL`s immediately.
+- **Lock-safety invariant**: `reader.join(timeout=1.0)` is strictly bounded so `stop_recording()` on `avi-capture-lane` never deadlocks with an exit callback enqueuing back onto `avi-capture-lane`.
+
+### Initial Silence Alert (`InitialSilenceMonitor`) & Max Duration Cap
+- Single-threaded lock-free 10 ms subframe (`160` samples) detector fed on the capture reader thread (mirrored in `WasapiRecorder.cs`):
+  - Ignores initial `0.25s` (hotkey click bounce).
+  - Permanently latches once cumulative voiced subframes (`max_abs >= silence_peak_threshold(floor_dbfs)`) reach `0.12s`.
+  - Emits at most one toast (`all_zero` at `2.0s` continuous zero frames; `low_level` at `5.0s` unlatched) and one `active` dismissal if speech starts afterward.
+- **Max Duration Auto-Stop**: `_arm_max_duration_timer()` triggers async `toggle(expected_seq_id=seq_id)` at `audio.max_duration_sec` (default `600.0s`).
+- **Auto-Stop / Lost Absorption**: Manual taps within `1.5s` of auto-stop or `recorder_lost` are absorbed (`already_stopped`) so the user does not accidentally start a fresh recording.
+
+### Pure-Stdlib Audio Gate, VAD Trim & Normalization (`audio_proc.py: process_wav`)
+| Stage | Defaults & Key Behavior |
+| --- | --- |
+| Fast-path decode | `_try_extract_fast_16k_mono_pcm` skips `ffmpeg` for canonical 16k/mono/s16le WAV; non-canonical inputs decode via `ffmpeg`. |
+| Short / silence gate | `min_duration_sec=0.3` -> `too_short`; `min_voiced_sec=0.1` above `floor_dbfs=-50.0` -> `silence` (macOS AVFoundation all-zero `>0.5s` -> `mic_no_stream`). |
+| Sparse click filter | Clips `>=8s` with `<5%` voiced require a `floor_dbfs+10 dB` peak and `>=0.45s` voiced in best 1.5s window (or `concentration >= 0.65`). |
+| Steady-noise filter | `_is_steady_noise_pcm` (live capture only): rejects broadband hiss (`>=3s`, crest `<=9 dB`, dynamic range `<=6.5 dB`, no 300ms burst, ZCR `>=0.32`). |
+| VAD silence trim | `_plan_silence_trim` on clips `>=4s`: `balanced` (`min_pause=1.20s`, keep `0.35s`/`0.25s`, edges `0.30s`/`0.45s`) or `conservative` (`1.60s`); bypassed if saving `<1.0s`; 10 ms linear crossfade. |
+| RMS normalization | Scales voiced RMS to `target_dbfs=-20.0`, capped at `max_gain_db=40.0`, hard-limited at `0.99 * 32767` (`PEAK_LIMIT_INT16`). |
+
+## 3. Pipeline Orchestration, Chunked ASR & Fallbacks
+
+### Two-Lane Concurrency
+- **Capture Lane (`avi-capture-lane`)**: single FIFO thread draining `_capture_q` (`trigger`, `cancel`, `recorder_lost`, `shim_disconnected`, `control_ipc`; IPC cap `32`).
+- **Pipeline Pool**: up to `PIPELINE_MAX_CONCURRENCY = 2` workers (`avi-pipeline-worker-{0,1}`) claiming `_QueuedUtterance` from `_pipeline_tasks` (`MAX_PENDING_UTTERANCES = 8`; overflow shows `queue_full`).
+
+### Linear Utterance Execution (`run_utterance`)
+1. **Audio Gate**: lock-free CPU execution via `_execute_audio_gate()`.
+2. **Stage 1 (serialized under `_stage1_active` + `_stage1_lock`)**:
+   - Resolves `_OriginWindowProbe` (`4.0s` cap) and runs `_resolve_stage1_context()` (session snapshot + hotwords).
+   - Pre-warms stateful refiner via `prepare_session` and executes `_transcribe_wav_chunks()`.
+3. **Chunked ASR (`_transcribe_wav_chunks`)**:
+   - `inspect_wav_chunks()` splits audio exceeding `180.0s` (`610.0s` single-hop, clamped by provider `max_chunk_sec`) at pauses (`300ms` -> `100ms` -> 160ms energy valley).
+   - Runs up to `MAX_ASR_CHUNK_CONCURRENCY = 5` threads under a child `CancelToken`; first chunk error cancels siblings with `0.25s` grace.
+   - Empty chunks passing voiced gating increment `asr_missed_chunks` (`partial_asr` HUD + `failed/` stash).
+4. **Stage 2 Refiner (concurrent across 2 workers outside `_stage1_lock`)**:
+   - Skipped when `refiner.provider == "off"` or `asr_res.is_single_hop_refined` without `force_on_single_hop`.
+   - Refiner errors fall back to Stage 1 raw text with `refiner_fallback` HUD (`4000ms` pasted / `4500ms` copied).
+5. **Ordered Commit Gate (`_commit_cv`)**:
+   - `_can_commit_locked()` blocks until all earlier non-cancelled tasks have `commit_done = True`, preserving spoken dictation order.
+6. **Delivery (`_deliver_lock`) & Publish**:
+   - Enforces `before_commit=task.cancel_token.try_commit` and clipboard settle (`DEFAULT_PASTE_SETTLE_SEC = 0.15s`).
+   - Appends `diag.jsonl`, emits HUD diff, and spawns optional `[archive]`.
+- **WSL2 Audio Fallback**: Empty `pulse`/`winmm` or all-zero `pulse` capture invokes `platform.switch_to_fallback_audio()` (`switched_fallback=True`).
+
+## 4. Cancellation Model (`cancel.py` & `daemon.py`)
+
+- **`CancelToken` Three-State Barrier**: `ACTIVE (0) -> CANCELLED (1) | COMMITTED (2)`.
+  - `OperationCancelled` inherits from `BaseException` so broad `except Exception:` blocks never swallow cancellation.
+  - `try_commit()` atomically locks in delivery before irreversible side effects (tmux/Ghostty paste or clipboard write); late cancels return `committed_ids` (`already_committed`).
+  - `mark_cancelled()` + `fire_cancel_callbacks()` separate lock-protected transitions from outside-lock hooks; `cancel_many()` transitions all target tokens before firing any hook.
+- **Zero-I/O Startup Fast Cancel (`_enqueue_or_fast_cancel_startup`)**:
+  - While `_capture_phase == "starting"`, `cancel` or matching `ptt_cancel` atomically arbitrates `startup_tok.mark_cancelled()` vs `startup_tok.try_commit()` under `_capture_cv`, aborting slow mic startup without queueing behind the capture lane.
+- **Discard vs Stash Rules**:
+  - **In-recording cancel**: calls `platform.cancel_recording()` and discards audio (never writes `failed/`).
+  - **In-pipeline cancel**: user cancel (`reason == "cancelled"`) stashes gate-passing WAV once via `_stash_task_wav_once()` (`task.stash_lock`); daemon `shutdown` skips stashing unless already user-cancelled.
+
+## 5. Persistence: Failed Staging, Retry, Archive & Diagnostics
+
+| Store | Path & Permissions | Retention & Atomicity | Contents & Privacy |
+| --- | --- | --- | --- |
+| Failed audio | `<runtime_dir>/failed/*.wav` (`0700`/`0600`) | Max `10` files, `24h` TTL (pruned hourly + on save); `fsync` temp + `os.link`/`os.replace`. | Normalized WAV on post-capture error, `empty_asr`, `asr_missed_chunks > 0`, or in-pipeline user cancel. |
+| Audio archive | `<app_dir>/audio/<id>.mp3` (`0700`/`0600`) | Opt-in (`archive.save_audio=false`); ring-pruned to `audio_max_count=1000` (`0` disables); fallback `.m4a`/`.wav`. | Raw voiced audio transcoded 16k mono 64 kbps after successful delivery on async `avi-archive` thread. |
+| Transcript archive | `<app_dir>/transcripts/YYYY-MM.jsonl` (`0600`) | Opt-in (`archive.save_transcripts=false`); `_TRANSCRIPT_WRITE_LOCK` + `.transcripts.lock`, torn-tail repair + `ftruncate` rollback. | Strict 14-field JSONL (`id`, `ts`, `mode`, `agent`, `agent_session_id`, `duration_sec`, providers/models, `draft`, `final`, `audio_file`); zero context/hotwords/secrets. |
+| Diagnostic log | `<runtime_dir>/diag.jsonl` (`0600`) | `.diag.lock`; atomically tail-trimmed to `~128 KB` past `256 KB`. | Allowlisted numeric/enum/redacted telemetry only; zero speech/context/hotword text. |
+| Daemon log | `<runtime_dir>/daemon.log` (+ `.1`, `0600`) | Rotated at `2 MiB` with `dup2` fd rebinding and stale-fd self-heal. | Secret-redacted operational notices only. |
+
+- **Retry Flow (`agent-voice-input retry`, `cli_run.py: _cmd_retry`)**:
+  - Replays with `audio_source="retry"`, caps duration/voiced gates to built-in defaults, disables silence re-trimming and steady-noise rejection, and reuses the existing `failed/` path without duplicating on repeat failure.
+- **Live Anomaly Flags (`diagnose.py`)**:
+  - `diagnose_record_flags()` emits `SKIP`, `PARTIAL_ASR`, `FALLBACK`, `NO_SESSION_CTX`, `ASR_SLOW`, `COLD_INIT`, `REFINE_SLOW`, `DELIVER_STALL`, `CACHE_MISS`, and `REASONING_BLOAT`.
+
+## 6. Concurrency Invariants, HUD & Verification
+
+- **Strict Global Lock Hierarchy (never invert; never do blocking I/O under `_hud_lock` or `_lock`)**:
+  ```text
+  (_stage1_lock | _deliver_lock) -> _hud_lock -> (_lock / _commit_cv / _capture_cv) -> leaf locks
+  ```
+  Leaf locks: `CancelToken._lock`, `task.stash_lock`, `_log_rotate_lock`, `_failed_prune_lock`.
+- **Pure HUD Diffing (`hud.py`)**:
+  - `derive_main_hud()` computes desired main-layer state from locked daemon fields.
+  - `plan_main_hud_transition()` emits minimal `HudCall` diffs so upper-slot toasts never overwrite active main pills.
+- **Bounded Shutdown (`close()`)**:
+  - Enforces `DAEMON_CLOSE_BUDGET_SEC = 12.0s` (reserving `2.5s` for `platform.close()`).
+  - Cancels `_root_cancel_token` + all task/control tokens via `CancelToken.cancel_many()`, evicts HTTP keep-alive pools, and defers `refiner.close()` / `tracker.close()` via `_refiner_users` / `_tracker_users` refcounts.
+- **Verification Entrypoints**:
+  - Targeted suites: `tests/test_cancel.py`, `tests/test_cancellable_start_recording.py`, `tests/test_capture_lane_b1.py`, `tests/test_phase3a_pipeline_cancel.py`, `tests/test_phase3b_linear_pipeline.py`, `tests/test_concurrency_races.py`, `tests/test_initial_silence_alert.py`, `tests/test_config_and_audio.py`, `tests/test_daemon_multiprocess_e2e.py`, `tests/test_v018_batch3a_archive_config.py`.
+  - Full parallel gate: `python3 scripts/check_coverage.py --require-branch` (or `--no-coverage`).

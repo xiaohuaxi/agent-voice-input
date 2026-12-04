@@ -5,7 +5,7 @@ description: 冷启动建表、AI 驱动增量复盘、审阅昨夜待审热词�
 
 # 个人热词 AI 增量复盘与维护（manage-hotwords）
 
-面向 macOS、WSL2 与 Linux 环境，围绕 `~/.agent-voice-input/`（受 `AGENT_VOICE_INPUT_HOME` 覆盖）下的生效词表 `hotwords/personal.txt`、屏蔽表 `hotwords/suppress.txt` 与纯本机复盘状态 `hotwords-review.json`，完成待审提案裁决、AI 驱动增量复盘、无人值守定时 Dreaming、沉睡词治理与冷启动建表。既支持 `/manage-hotwords` 显式调用，也支持用户语音口述触发（如审阅昨夜待审热词提案、复盘近期热词、排查误听别名或清理沉睡词）。日常仅增删一两个词条直接运行 `agent-voice-input hotwords add/remove`，无需走本流程。底层去重、状态 Schema 与锁恢复机制详见 `docs/hotwords-ai-driven-review.md`（日常调用无需预读）。
+面向 macOS、WSL2 与 Linux 环境，围绕 `~/.agent-voice-input/`（受 `AGENT_VOICE_INPUT_HOME` 覆盖）下的生效词表 `hotwords/personal.txt`、屏蔽表 `hotwords/suppress.txt` 与纯本机复盘状态 `hotwords-review.json`，完成待审提案裁决、AI 驱动增量复盘、无人值守定时 Dreaming、沉睡词治理与冷启动建表。既支持 `/manage-hotwords` 显式调用，也支持用户语音口述触发（如审阅昨夜待审热词提案、复盘近期热词、排查误听别名或清理沉睡词）。日常仅增删一两个词条直接运行 `agent-voice-input hotwords add/remove`，无需走本流程。底层去重、状态 Schema 与锁恢复机制详见 `docs/architecture/hotwords.md`（日常调用无需预读）。
 
 ## 安全、隐私与模型红线
 

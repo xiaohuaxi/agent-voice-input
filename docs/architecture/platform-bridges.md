@@ -1,0 +1,133 @@
+# Platform Bridges & Delivery Architecture
+
+Bridge protocols, OS-specific capture/hotkey/HUD implementations, clipboard invariants, and packaging sync rules for `platform_common.py`, `platform_macos.py` + `mac_shim/*.swift`, `platform_wsl.py` + `win_shim.ps1` + `win_shim/*.cs`, `platform_linux.py`, and `linux_hotkeys*.py`.
+
+## Platform Capability Matrix
+
+| Host | Hotkey Mechanism | Audio Capture | Zero-Clipboard Delivery | Clipboard Paste + Restore | HUD |
+| --- | --- | --- | --- | --- | --- |
+| **macOS** | `mac_shim` `NSEvent` monitor | `ffmpeg` AVFoundation + CoreAudio monitor | Ghostty `surface_id`; `tmux paste-buffer` | `mac_shim` `PasteboardGuard` + `CGEvent` `Cmd+V` | `mac_shim` floating pill |
+| **WSL2** | `win_shim` `WH_KEYBOARD_LL` | `win_shim` WASAPI (fallback WSLg PulseAudio) | — | `win_shim` `ClipboardGuard` + `SendInput` chord | `win_shim` DPI-aware pill |
+| **Linux X11** | GNOME `gsettings` / KDE `kglobalaccel` -> CLI IPC | `ffmpeg` PulseAudio / PipeWire-Pulse | Verified `tmux paste-buffer` | `xclip` backup/restore + `xdotool key` | `gdbus` desktop notifications |
+| **Linux Wayland** | GNOME `gsettings` / KDE `kglobalaccel` -> CLI IPC | `ffmpeg` PulseAudio / PipeWire-Pulse | Verified `tmux paste-buffer` | Fail-closed `wl-copy` (`manual_paste`) | `gdbus` desktop notifications |
+
+## 1. Shared JSONL Bridge Contract (`platform_common.py`)
+
+`MacOSPlatform` and `WslPlatform` inherit `JsonlShimMixin` to supervise a persistent native helper speaking newline-delimited UTF-8 JSON over `stdin`/`stdout` (`stderr=DEVNULL`).
+
+### Single-Owner Stdin Writer (`_ShimWriter`)
+- One dedicated `avi-shim-writer` thread owns **all** writes and the sole `close()` of `proc.stdin`.
+- Three priority/queue lanes inside `_ShimWriter`:
+  1. Ordered `_fifo`: synchronous RPCs (`write_sync`), HUD updates, cleanup frames, and `{"cmd":"quit"}`.
+  2. Bounded HUD queue (`_HUD_QUEUE_MAXLEN = 64`): evicts oldest mergeable stage frames (`recording`/`recognizing`/`processing`/`refining`) before terminal toasts or hide frames.
+  3. Overwrite-only `_pending_level` slot (`submit_level`): non-blocking `hud_level` frames with zero backlog.
+- `_write_line_to_pipe()` (non-blocking POSIX `select` + `os.write`) returns a strict 3-state receipt:
+  - `"sent"`: complete JSONL line written.
+  - `"not_sent"`: zero bytes entered stdin (timeout/cancelled/closed); healthy shim stays alive.
+  - `"partial"`: truncated prefix entered pipe -> closes stdin, marks `_poisoned`, and calls `_on_writer_poison` to kill/reap the shim so framing never desyncs.
+
+### RPC Semantics, Handshake & Respawn (`JsonlShimMixin`)
+- `_shim_rpc()` assigns monotonic `seq_id`, registers `(proc, req_q)` under `_shim_lock`, and supports `CancelToken` checkpoints + instant wakeup via `_RPC_CANCEL_SENTINEL`.
+- **No Post-Write Retry**: A reply timeout (`queue.Empty`) after bytes were written **never** retries (prevents double-paste or duplicate `rec_start`).
+  - `raise_not_sent=True` distinguishes confirmed zero-byte `_ShimWriteTimeout(write_status="not_sent")` / `BrokenPipeError` from ambiguous in-flight errors.
+- Subprocess spawn runs outside `_shim_lock` (serialized by `_spawning_shim` + `_shim_build_lock`) so cold compiles never stall probes or `close()`.
+- Readiness completes on `{"event":"ready", "caps":[...], "ui_culture":...}`.
+- Startup failures apply exponential backoff (`0.5s` base, `8.0s` cap); post-ready crashes respawn asynchronously via `_shim_respawn_delays = (0.3, 1.0, 2.0, 4.0, 8.0)`.
+- Mid-PTT shim EOF (`ptt_active_in_proc`) emits a synthetic `shim_disconnected` event tagged with `_shim_instance_id` so the daemon cancels stale recording state.
+
+## 2. macOS Bridge (`platform_macos.py` & `mac_shim/*.swift`)
+
+### On-Demand `swiftc` Build & Cache
+- `compile_mac_shim()` SHA-256 hashes `SHIM_SCHEMA_VERSION` + sorted `mac_shim/*.swift` into `<cache_dir>/mac_shim-<arch>-<16hex>` (`0700`, atomic `os.replace`, pruning older binaries for the same arch).
+- Cache directory resolves `AGENT_VOICE_INPUT_CACHE_DIR` -> `XDG_CACHE_HOME` -> `~/Library/Caches/agent-voice-input`.
+- Before invoking `/usr/bin/swiftc`, `check_macos_clt_ready()` runs `xcode-select -p` (`3s` timeout, `stdin=DEVNULL`) so bare macOS without CLT never triggers Apple's blocking GUI install modal.
+- Compiles with `-O -parse-as-library` linking `AppKit`, `ApplicationServices`, `CoreAudio`, `AVFoundation`, `Security` (`180s` cap; `stop_evt` kills the compile process group).
+- `_shim_graceful = True`: missing CLT or fatal early exit disables hotkey/HUD without breaking CLI `toggle`/`once`; cold-start readiness timeout (e.g. XProtect scan) gets up to 2 background retries.
+
+### Audio Capture & TCC Responsible-Process Rule
+- Recording uses `FfmpegWavRecorder` (`avfoundation`, 16 kHz mono PCM) paired with `AudioMonitor.swift` (CoreAudio default-input & device-change listener).
+- **TCC Invariant**: macOS attributes microphone TCC permission to the responsible GUI process.
+  - A daemon started via `sshd` silently receives all-zero PCM frames (`mic_no_stream` after `0.5s`).
+  - Real-mic daemons must start/restart in an authorized local GUI terminal (e.g. Ghostty); SSH sessions may still run unit tests, `swiftc` builds, and `mac_shim --self-check`.
+
+### `mac_shim/*.swift` Components & `PasteboardGuard`
+| Swift File | Role |
+| --- | --- |
+| `BridgeMain.swift` | JSONL dispatch (`ping`, `audio_status`, `fg_window`, `key_state` + `immediate`, `paste_cmd_v` + `paste_clip`, `hud`, `hud_level`, `quit`) and standalone modes (`--self-check`, `--audio-status`, `--pasteboard-worker`, `key-test`). |
+| `HotkeyEngine.swift` | Tap-toggle / PTT / hold-cancel FSM over `NSEvent` global monitor + `CGEventSource`. |
+| `WindowProbe.swift` | `CGWindowList` window ID, AX metadata, and Claude Desktop WebArea title/URL probe. |
+| `ClipboardGuard.swift` | Main-thread `PasteboardGuard` + isolated `--pasteboard-worker` subprocess. |
+| `AudioMonitor.swift` | CoreAudio input enumeration, alive/permission checks, `audio_devices_changed` events. |
+| `HudPanel.swift`, `HudLayout.swift`, `SelfCheck.swift` | Non-activating dual-slot floating pill UI, layout solver, headless self-check suite. |
+
+- **`PasteboardGuard` Invariants**:
+  - All `NSPasteboard` writes and restore timers stay strictly on `DispatchQueue.main`.
+  - `--pasteboard-worker` (lazy single-slot `posix_spawn` child with parent-exit `DispatchSourceProcess` watchdog) reads `<= 10 MiB` of whitelisted types (`.string`, `.rtf`, `.html`, `.png`, `.fileURL`), skipping concealed/transient/own-transient entries.
+  - On read timeout (e.g. hung RDP/Office promised pasteboard), parent immediately `SIGKILL`s + `waitpid`s the worker and skips restore.
+  - Main-thread paste: verify deadline/focus/keys -> drop snapshot if `changeCount` moved during read (no recapture loop) -> write transient text (`org.nspasteboard.TransientType`, `com.agentvoiceinput.transient`) -> record `writtenChangeCount` -> post `CGEvent` `Cmd+V` (`AVI_INJECT_TAG`) -> arm `250ms` timer restoring **only if** `changeCount == writtenChangeCount`.
+
+## 3. WSL2 Bridge (`platform_wsl.py`, `win_shim.ps1`, `win_shim/*.cs`)
+
+### PowerShell Resolution, ASCII & Stdin Rules
+- `resolve_powershell_exe()` checks `/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe`, then `PATH`, then `/c/...` (handles `appendWindowsPath=false` and custom `automount.root = /`); paths convert via `wslpath -w`.
+- **Strict 7-bit ASCII (No BOM)**: `win_shim.ps1` and all `win_shim/*.cs` MUST contain only 7-bit ASCII bytes (`<= 0x7F`, no UTF-8 BOM) so Windows PowerShell 5.1 parses them cleanly regardless of system ANSI code page. Enforced by `scripts/check_package.py`.
+- **Closed Stdin for One-Shot Commands**: `probe`, `self-check`, and `clip-self-check` MUST pass `stdin=subprocess.DEVNULL` to avoid PowerShell stdin hangs; only the persistent bridge keeps stdin open.
+
+### Cached C# DLL, WASAPI Capture & Win32 Components
+- **DLL Cache**: `win_shim.ps1` hashes PS/CLR version + pointer width + sorted `win_shim/*.cs` into `%LOCALAPPDATA%\agent-voice-input\cache\VoiceWinShim_<16hex>.dll`, falling back to merged in-memory `Add-Type` on `CS0016`/`CS1567`. Cold readiness timeout is `WSL_SHIM_COLD_TIMEOUT_SEC = 180.0s`.
+- **Audio Capture**:
+  - `wsl_source = "auto"` prefers Windows WASAPI 16 kHz capture inside `win_shim` (`rec_start` / `rec_stop` base64 WAV / `rec_release` / `rec_cancel`) and falls back to `FfmpegWavRecorder` on WSLg PulseAudio (`/mnt/wslg/PulseServer`, `RDPSource`).
+  - Monotonic `_winmm_gen` (`rec_gen`) correlates `rec_lost`/`rec_recovered`/`rec_silent`/`rec_audio_active` events; `_rec_writer` pins stop/release to the starting shim.
+  - **Lock invariant**: never nest `_winmm_state_lock` with `JsonlShimMixin._shim_lock`.
+
+| C# File | Role |
+| --- | --- |
+| `NativeBridge.cs` | `WH_KEYBOARD_LL` hook, `GetForegroundWindow`/`GetWindowText`, `SendInput` paste chords (`resolve_windows_paste_chord`), `PowerBroadcastWindow`. |
+| `HotkeyEngine.cs` | Windows tap-toggle / PTT / hold-cancel FSM and paste-blocking key state checks. |
+| `WasapiRecorder.cs` | WASAPI 16 kHz capture, automatic device recovery, initial-silence detector, `rec_gen` gating. |
+| `ClipboardGuard.cs` | Hung-owner guard (`IsHungAppWindow`), `<= 10 MiB` snapshot, transient markers (`AgentVoiceInputTransient`, `CanIncludeInClipboardHistory=0`, `CanUploadToCloudClipboard=0`), `250ms` restore (<=3 retries at `60ms`) gated on `GetClipboardSequenceNumber()` + token match. |
+| `HudPill.cs`, `SelfCheck.cs` | Per-monitor DPI-aware WinForms floating HUD pill; headless FSM/layout/clipboard self-check suite. |
+
+## 4. Native Linux Desktop (`platform_linux.py`, `linux_env.py`, `linux_hotkeys*.py`)
+
+- **Session Validation (`validate_linux_desktop_session`)**: Detects Wayland vs X11, verifies local X11 Unix/abstract socket reachability (`<200ms`) and `xprop` display auth (3-state: `ok` / `auth_failed` / `unverifiable`).
+- **Capture & Hotkeys (No Persistent Native Shim)**:
+  - Audio uses `FfmpegWavRecorder` on PulseAudio/PipeWire-Pulse, excluding `.monitor` sources (`8.0s` startup timeout for Bluetooth vs `6.0s` standard).
+  - `linux_hotkeys*.py` registers desktop shortcuts invoking absolute CLI argv (`build_hotkey_argv`, forwarding `AGENT_VOICE_INPUT_{HOME,CONFIG,RUNTIME_DIR}` via `env`):
+    - GNOME: `gsettings` custom keybindings (`linux_hotkeys_gnome.py`).
+    - KDE Plasma 5/6: `kglobalaccel` D-Bus + atomic `.desktop` files with transactional rollback (`linux_hotkeys_kde.py`).
+- **Delivery Precedence (`LinuxPlatform.deliver_text`)**:
+  1. `origin_drifted` -> persistent clipboard fallback.
+  2. Verified `tmux` pane (Wayland & X11) -> zero-clipboard `deliver_via_tmux_buffer()` (`load-buffer` + `paste-buffer`).
+  3. X11 non-tmux (`xclip` + `xdotool`):
+     - Verifies active XID + tab/desktop title; waits `<= 1.5s` for modifier release (`is_x11_modifier_held`, **never** `--clearmodifiers`).
+     - Backs up clipboard (`image/png <= 16 MiB` or `UTF8_STRING <= 1 MiB`), passes `_confirm_commit()`, writes clipboard, re-verifies title & XID before `xdotool key`.
+     - Settles `150ms` and restores only if `>= 500ms` remains and clipboard still equals speech.
+  4. Wayland non-tmux (or unsupported terminal / missing tools) -> fail-closed persistent `wl-copy` (`manual_paste`). Wayland blocks non-`all` desktop `hotkey.scope` unless triggered via `tmux`.
+- **HUD & Beep**: Async dual-slot `gdbus` `org.freedesktop.Notifications` worker (`250ms` min interval, `5s`..`60s` backoff on error/throttling); synthesized PCM beep via `pacat` / `pw-cat`.
+
+## 5. Cross-Platform Delivery & Clipboard Invariants
+
+- **Two-Clock Budget**:
+  - Clock 1 (`PasteHoldDeadlineTracker`) waits for key release (`max_duration_sec + 2s` during PTT recording, `>= 5s` idle, `4.0s` cap when key state unreadable).
+  - Clock 2 (`8.0s` macOS/WSL) starts fresh after release so long key holds never trigger `paste_deadline_exceeded`.
+- **Anti-Cross-Talk Recheck**: Same-window verification invokes `same_window_verifier` (catching desktop conversation switches inside one window) followed by one lightweight `foreground_identity_matches()` recheck closing the DB-query TOCTOU window.
+- **Single Clipboard Writer**: When `mac_shim` (`paste_clip`) or `win_shim` is online, the shim exclusively owns clipboard writes/restores — Python never runs a competing `pbcopy` on the hot path.
+- **Focus / Modifier Fallback**: Focus drift or held modifiers skip paste and write speech persistently, accumulating consecutive unpasted items in `_batch_unpasted_clips` (`\n\n`-joined) until next clipboard paste or `idle`.
+- **No Blind Overwrite**: On `shim_paste_unconfirmed` or `tmux_paste_unconfirmed` (timeout/EOF after send), Python never retries paste or overwrites the clipboard; it returns `pasted=False, clipboard=False` so the daemon stashes WAV in `failed/`.
+
+## 6. Packaging & Verification Sync Points
+
+- **Package Data Sync** (whenever adding/renaming `win_shim.ps1`, `win_shim/*.cs`, or `mac_shim/*.swift`):
+  - `pyproject.toml` (`[tool.setuptools.package-data]`) and `MANIFEST.in`.
+  - `control_ipc.py` (`compute_package_build_id`) so daemon drift detection covers new bridge files.
+  - `scripts/check_package.py` (`CORE_WHEEL_ENTRIES`, `CORE_SDIST_SUFFIXES`, and strict 7-bit ASCII check on Windows shims).
+- **Coverage Tiers (`scripts/check_coverage.py`)**:
+  - Tier 1 (`>=95%` stmt / `>=90%` branch): `app_scope`, `linux_env`.
+  - Tier 2 (`>=85%` / `>=74%`): `_tmux`.
+  - Tier 3: `platform_common`, `platform_macos`, `platform_wsl`, `platform_linux`, `ffmpeg_recorder`, `linux_hotkeys*`.
+- **Verification Entrypoints**:
+  - Bridge & delivery: `tests/test_bridge_rpc_and_delivery.py`, `tests/test_app_scope_and_global_delivery.py`, `tests/test_tmux.py`.
+  - Platform suites: `tests/test_macos_platform.py`, `tests/test_linux_platform.py`, `tests/test_linux_env.py`.
+  - Contracts & packaging: `tests/test_architecture_contracts.py`, `tests/test_check_package.py`, `python3 scripts/check_package.py`.
+  - Native headless checks: `mac_shim --self-check` (`run_mac_shim_self_check`), `win_shim.ps1 -Mode self-check` / `clip-self-check` (`run_win_shim_self_check`).
