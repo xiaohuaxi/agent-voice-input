@@ -943,9 +943,21 @@ class TestA7InstallShAndA8PingAndDocs(unittest.TestCase):
             self.assertIn("UV_DEFAULT_INDEX", txt, fname)
             self.assertIn("UV_PYTHON_INSTALL_MIRROR", txt, fname)
 
-        for fname in ("README.md", "README.zh-CN.md", "docs/guide.md", "docs/guide.zh-CN.md", "docs/agent-setup.md"):
+        for fname in ("docs/guide.md", "docs/guide.zh-CN.md", "docs/agent-setup.md"):
             txt = (_REPO_ROOT / fname).read_text(encoding="utf-8")
             self.assertIn("LOCALAPPDATA", txt, fname)
+
+        self.assertIn(
+            "docs/guide.md#auto-start-upgrade-uninstall--file-locations",
+            (_REPO_ROOT / "README.md").read_text(encoding="utf-8"),
+        )
+        self.assertIn(
+            "docs/guide.zh-CN.md#随终端自启升级卸载与文件位置",
+            (_REPO_ROOT / "README.zh-CN.md").read_text(encoding="utf-8"),
+        )
+
+        for fname in ("README.md", "README.zh-CN.md", "docs/guide.md", "docs/guide.zh-CN.md", "docs/agent-setup.md"):
+            txt = (_REPO_ROOT / fname).read_text(encoding="utf-8")
             self.assertIn("TMUX", txt, fname)
             self.assertIn("zed|Zed|trae|Trae|antigravity|Antigravity|kiro|Kiro", txt, fname)
             self.assertIn("agent-voice-input start >/dev/null 2>&1 &", txt, fname)

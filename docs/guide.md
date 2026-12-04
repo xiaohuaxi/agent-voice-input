@@ -14,10 +14,11 @@
 | **Host OS** | **macOS** *(Apple Silicon / Intel)* | `✅` | Daily driver; native `mac_shim` HUD capsule + system microphone |
 | **Host OS** | **Windows + WSL2** | `✅` | Daily driver; `win_shim` native WASAPI capture + Per-Monitor V2 HiDPI capsule |
 | **Host OS** | **SSH Remote Linux Host** | `✅` | Zero-install remote probe (Python `>= 3.10` only) + local crosstalk blocking; Ubuntu CI real `sshd` E2E |
-| **Host OS** | **Native Linux Desktop / Standalone Windows** | `—` | Global hotkey daemon & `toggle` not yet supported natively; native Linux supports one-shot file transcription without local hotkeys/mic (`once --file <wav> --dry-run` — still calls your configured cloud ASR/refiner provider; `--dry-run` only skips pasting) and headless SSH remote targets |
+| **Host OS** | **Ubuntu Desktop** *(GNOME & KDE Plasma 5/6)* | `🧪` | Ubuntu 22.04 / 24.04 LTS headless CI-verified, forward-compatible with 26.04 LTS (Wayland & X11); PulseAudio/PipeWire capture, `hotkey setup` (`F9` / `Shift+F9`), `🔴` desktop notifications; bound `tmux` pane (`Alt+V`) gives exact repo context & zero-clipboard direct paste; X11 `F9` auto-pastes with clipboard restore; Wayland `F9` copies via `wl-copy` |
+| **Host OS** | **Headless Linux / Standalone Windows (no WSL 2)** | `—` | No local hotkey daemon; headless Linux supports one-shot file transcription (`once --file <wav> --dry-run` — still calls your configured cloud ASR/refiner provider; `--dry-run` only skips pasting) and zero-install SSH remote targets; standalone Windows without WSL 2 is not supported |
 | **Terminal** | **macOS Ghostty** | `✅` | AppleScript zero-clipboard direct injection + same-split `tmux` pane anti-crosstalk + zero-hook full context *(Codex / Claude Code / AGY CLI hardware-verified)* |
 | **Terminal** | **Windows Terminal (WSL2)** | `✅` | `win_shim` transient clipboard + shortcut paste (preserves clipboard) + same-window tab anti-crosstalk + hook/`tmux` precision context *(Codex / Claude Code / AGY CLI hardware-verified)* |
-| **Terminal** | **Local & Remote `tmux`** | `✅` | **macOS**: zero-clipboard direct injection / **WSL2**: `win_shim` transient clipboard + paste; process tree isolated by focused pane; Linux & macOS CI real `tmux` E2E |
+| **Terminal** | **Local & Remote `tmux`** | `✅` | **macOS** & **Linux bound `tmux` pane**: zero-clipboard direct injection / **WSL2**: `win_shim` transient clipboard + paste; process tree isolated by focused pane; Linux & macOS CI real `tmux` E2E |
 | **Terminal** | **Other Built-in Terminals & Dedicated SSH Clients** | `🧪` | Built-in paste-chord routing, anti-crosstalk & client rules (see list below); other CLI agents (OpenCode, Aider, etc.) fall back to workspace `git`/filenames |
 | **Desktop App** | **Antigravity / AGY Desktop** | `✅` *(macOS)* / `🧪` *(Windows)* | Hardware-verified on macOS for **Antigravity 2.0 standalone desktop** (read-only `conversation_summaries.db` + title matching, workspace `git`/filenames + `brain/` incremental cache, thread switching); legacy VS Code Fork also supported *(WSL2 scans WSL paths only)* |
 | **Desktop App** | **ChatGPT / Codex Unified Desktop** | `✅` *(macOS)* / `🧪` *(Windows)* | Hardware-verified on macOS (`com.openai.codex`): reads `~/.codex/sqlite/codex.db` + `~/.codex/sessions/*.jsonl` read-only to promote local repo tasks to `agent` mode, keeps cloud ChatGPT chats in `general` mode, and re-verifies same-window thread switching; Windows (`ChatGPT.exe` / `Codex.exe`) provides refined paste & anti-crosstalk |
@@ -28,7 +29,8 @@
 <details>
 <summary><b>Built-in Terminals & Dedicated SSH Clients (<code>🧪</code>)</b></summary>
 
-- **macOS Terminals**: `Terminal.app`, `iTerm2`, `WezTerm`, `Kitty`, `Alacritty`, `Warp`, `Hyper`, `Rio`, `Tabby`
+- **macOS Terminals**: `Terminal.app` & `iTerm2` (`tty` tab matching & zero-prompt iTerm2 Automation), plus `WezTerm`, `Kitty`, `Alacritty`, `Warp`, `Hyper`, `Rio`, `Tabby` (process-tree / title routing)
+- **Linux Terminals**: `GNOME Terminal`, `Ptyxis / Console`, `Konsole`, `Ghostty`, `Kitty`, `Alacritty`, `WezTerm`, `Foot`, `xterm` *(headless CI verified on Ubuntu 22.04 / 24.04 across GNOME & KDE Plasma; zero-clipboard direct paste applies to bound `tmux` panes)*
 - **Windows Terminals**: `WezTerm`, `Alacritty`, `Ghostty`, `Tabby`, `Hyper`, `Rio`, `Warp`, `Mintty`, `PuTTY`, `KiTTY`
 - **Dedicated SSH Clients**: `MobaXterm`, `Xshell`, `WindTerm`, `SecureCRT`, `Termius`, `Electerm`, `FinalShell`, `RoyalTS`
 
@@ -36,7 +38,7 @@
 
 ---
 
-## Platform Details (macOS TCC & WSL2 WASAPI)
+## Platform Details (macOS, Windows WSL 2 & Ubuntu Desktop)
 
 ### macOS (`Ghostty`, `tmux` & Other Terminals)
 
@@ -53,6 +55,15 @@
 - **Global Scope, Remote-Desktop Yielding & HiDPI Capsule**: Isolated Right Ctrl tap toggles recording across terminals, IDEs, and desktop apps (`hotkey.scope = "all"`, or `"coding"` / `"terminals"`; chords like `RControl+C` pass through untouched) with a Per-Monitor V2 HiDPI capsule. Remote desktop / VM clients (`mstsc`, `vmconnect`, Parsec, RustDesk, etc.) automatically yield triggers (`yield_remote_desktop = true`; bare `msrdc` stays unblocked for Win11 WSLg—non-WSLg AVD / Windows 365 users can add `ignore_apps = ["msrdc"]`). Even inside `tmux`, WSL2 delivers via `win_shim` transient clipboard snapshots + per-process paste shortcuts (`Ctrl+V`, `Ctrl+Shift+V` for WezTerm/Alacritty/Ghostty/Tabby/Hyper/Rio/Warp/WindTerm/SecureCRT/Termius/Electerm, `Shift+Insert` for mintty/PuTTY/KiTTY/MobaXterm/Xshell) without clobbering existing clipboard contents.
 - **Native WASAPI Capture**: Resident `win_shim` captures 16 kHz audio via Windows WASAPI, avoiding WSLg `RDPSource` zero-packet deadlocks; start/stop beeps default to off to avoid RDP audio wake-up lag. First compilation + Defender scan takes ~15–60s+.
 - **Zero-Config `tmux` & Optional Hooks**: Tracks active `tmux` panes without editing `~/.tmux.conf`. Only if you run multiple standalone non-`tmux` windows in the **same directory** do you need `agent-voice-input integrate` (see [`integrations/README.md`](../integrations/README.md)).
+
+### Ubuntu Desktop (GNOME & KDE Plasma 5/6, Wayland & X11)
+
+- **No-Root Desktop Shortcuts & Notifications**: Verified in headless CI on **Ubuntu 22.04 / 24.04 LTS** and forward-compatible with **26.04 LTS** (`🧪`). Register global shortcuts with `agent-voice-input hotkey setup` (or `init --setup-hotkey`; pass `--no-setup-hotkey` to skip prompts in non-interactive shells)—defaults to `F9` toggle / `Shift+F9` cancel via GNOME `gsettings` or KDE Plasma `kglobalaccel` D-Bus (note: on KDE, global `F9` shadows Dolphin's in-app `F9`; change anytime with `--binding "Meta+Shift+V"`). Recording status renders via non-blocking `🔴` desktop notifications (`gdbus`).
+- **Three Delivery & Context Tiers**:
+  - **Bound `tmux` pane (`Alt+V` in `~/.tmux.conf`)**: Works on both Wayland and X11 with exact repo/session context and zero-clipboard `tmux paste-buffer` direct paste.
+  - **X11 global `F9`**: Uses `xprop` + `/proc` window routing and auto-pastes via `xclip` + `xdotool` with bounded clipboard restore.
+  - **Wayland global `F9`**: Runs fail-closed in `general` mode and copies via `wl-copy` for manual paste.
+- **Audio & Host Packages**: Captures via PulseAudio / PipeWire-Pulse (`ffmpeg`, `[audio].linux_source = "default"`, skips `*.monitor` loopback sources). Install `ffmpeg pulseaudio-utils wl-clipboard libglib2.0-bin` on Wayland, or `ffmpeg pulseaudio-utils x11-utils xclip xdotool libglib2.0-bin` on X11.
 
 ---
 
@@ -81,7 +92,7 @@ Voice input just misheard "Harness" as "哈尼斯". Add a mishearing alias with 
 Run `agent-voice-input hotwords list --json`, prune low-frequency or stale entries if we are near Stage 1/2 budgets, pin my highest-frequency cross-project terms with `!`, and show me the diff before applying.
 ```
 
-For periodic AI-driven incremental review from real transcripts and sessions (with `suppress.txt` and `# keep` protection), see [hotwords-ai-driven-review.md](hotwords-ai-driven-review.md).
+For periodic AI-driven incremental review from real transcripts and sessions (with `suppress.txt` and `# keep` protection), see [architecture/hotwords.md](architecture/hotwords.md).
 
 ---
 
@@ -91,7 +102,7 @@ For periodic AI-driven incremental review from real transcripts and sessions (wi
 - **Provider-first defaults & HUD locale**: Leave `model = ""` to use each provider's default; overriding `provider` via CLI without `--*-model` resets to the new provider's default. `ui.language` accepts `"auto"`, `"zh"`, `"en"`, and BCP 47 tags (`"zh-CN"`, `"en-US"`).
 - **Two-stage vs. single-hop (`asr.api`, `asr.doubao_resource_id`)**: `"auto"` routes dedicated STT models (`qwen3-asr-flash`, `doubao`, `deepseek-asr`, `whisper-*`, `*-transcribe`, `SenseVoiceSmall`) to Stage 1 + Stage 2, and routes native `gemini`, DashScope `qwen*-omni*`, official OpenAI `gpt-audio-1.5` / `gpt-audio-mini`, and explicit `asr.api = "chat-completions"` to single-hop (50K `<session_reference_log>` blocks, in-memory `64 kbps` MP3 for `>= 3s` clips, `610s` cap; skips Stage 2 unless `refiner.force_on_single_hop = true`). DeepSeek official ASR supports `asr.api = "auto"` only.
 - **Stage 2 protocol & reasoning budget (`refiner.api`, `effort`, `session_max_turns`)**: `refiner.api = "auto"` uses stateless HTTP `/responses` (`store=false`, `stream=true`) for `codex` and official `openai` (`api.openai.com`), `agy acp` stdio JSON-RPC for `agy`, `:generateContent` for `gemini`, and `/chat/completions` elsewhere. `asr.effort` and `refiner.effort` default to `""` (`"low"` for `codex`/`agy`/`openai`/`openrouter` refinement, `"none"` for Stage 1 single-hop and other Stage 2 providers) and accept `"default"` or `"none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max"`. For `agy`, `refiner.session_max_turns = 0` rotates naturally on 200K eviction or vocabulary changes.
-- **Extra instructions, prefix caching & cold-start fallback**: Append custom preferences via `refiner.extra_instructions` (max 20 items / 2,000 chars; both two-stage and single-hop). Dialogue up to `context_max_chars = 200000` is evicted in `50K` sealed prefix blocks ahead of `<workspace_git_status>` and `<asr_draft_to_clean>`. When an identified coding session starts empty/short, `cold_start_fallback` controls same-directory history reuse: `"auto"` supplements Stage 1 hotwords and prepends one frozen `<= 40K` `<prior_session_reference>` block from recent same-directory sessions, `"hotwords"` supplements Stage 1 hotwords only, and `"off"` disables cold-start history fallback. See [context-routing.md](context-routing.md) and [refiner-context-and-caching.md](refiner-context-and-caching.md) for architecture details.
+- **Extra instructions, prefix caching & cold-start fallback**: Append custom preferences via `refiner.extra_instructions` (max 20 items / 2,000 chars; both two-stage and single-hop). Dialogue up to `context_max_chars = 200000` is evicted in `50K` sealed prefix blocks ahead of `<workspace_git_status>` and `<asr_draft_to_clean>`. When an identified coding session starts empty/short, `cold_start_fallback` controls same-directory history reuse: `"auto"` supplements Stage 1 hotwords and prepends one frozen `<= 40K` `<prior_session_reference>` block from recent same-directory sessions, `"hotwords"` supplements Stage 1 hotwords only, and `"off"` disables cold-start history fallback. See [architecture.md](architecture.md), [architecture/context-routing.md](architecture/context-routing.md), and [architecture/refiner-and-caching.md](architecture/refiner-and-caching.md) for architecture details.
 - **Retries, silence trimming & opt-in local archive (`[audio]`, `max_retries`, `[archive]`)**:
   - `[audio].silence_trim = "balanced" | "conservative" | "off"` compresses long thinking pauses before upload; recordings up to 10 minutes auto-split `> 3 min` clips at pauses; failed/cancelled-in-flight clips stash (`0600`, 24h TTL, max 10) in `failed/` — inspect with `agent-voice-input retry --list` and safely print without pasting via `agent-voice-input retry 1 --dry-run` (still calls your configured cloud provider; bare `retry` attempts to paste into the active window).
   - Both stages default to `max_retries = 2` (`0..10`) under stage `timeout_sec` with a 9s connect/TLS cap.
@@ -127,6 +138,7 @@ For periodic AI-driven incremental review from real transcripts and sessions (wi
   1. **Uninstall program** *(preserves personal config & hotwords by default)*:
      ```bash
      agent-voice-input stop
+     agent-voice-input hotkey remove           # optional (Linux): remove managed desktop shortcuts
      agent-voice-input integrate --uninstall   # optional: remove managed CLI hooks
      uv tool uninstall agent-voice-input       # or rm ~/.local/bin/agent-voice-input
      ```
@@ -147,7 +159,7 @@ For periodic AI-driven incremental review from real transcripts and sessions (wi
 ### Common Gotchas & FAQ
 
 - **Why isn't bare `pip install agent-voice-input` recommended?**  
-  Homebrew Python on macOS and modern Debian/Ubuntu distros enforce **PEP 668 (`externally-managed-environment`)**, causing bare `pip install` outside a virtualenv to fail. Use `install.sh` or `uv tool install --python '>=3.10' agent-voice-input` for an isolated install, or clone the repo and symlink `bin/agent-voice-input` directly with zero dependencies.
+  Homebrew Python on macOS and modern Debian/Ubuntu distros enforce **PEP 668 (`externally-managed-environment`)**, causing bare `pip install` outside a virtualenv to fail. Use `install.sh` or `uv tool install --python '>=3.10' agent-voice-input` for an isolated install, or clone the repo and symlink `bin/agent-voice-input` directly with no third-party Python runtime dependencies.
 - **My MacBook doesn't have a Right Ctrl key—what should I use?**  
   Both `init` and zero-`init` runtime auto-detect MacBook built-in keyboards and default to `key = "RCommand"` (Right Command), while desktop Macs (e.g., Mac mini) and Windows/WSL2 keep `key = "RControl"`. Avoid common macOS conflicts: `ROption` collides with Doubao IME, `Fn` collides with the macOS 🌐 Globe key (to use `Fn`, set System Settings → Keyboard → "Press 🌐 key to" → **Do Nothing**), and `RShift` collides with third-party Chinese IME single-tap toggling. Edit `[hotkey]` in `config.toml`, run `agent-voice-input restart`, or inspect keycodes with `agent-voice-input key-test`.
 - **Why does macOS refuse or record pure silence when I start/restart the daemon over SSH?**  

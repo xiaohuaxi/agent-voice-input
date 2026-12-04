@@ -14,10 +14,11 @@
 | **宿主机** | **macOS** *（Apple Silicon / Intel）* | `✅` | 日常主力；原生 `mac_shim` 胶囊 + 系统麦克风 |
 | **宿主机** | **Windows + WSL2** | `✅` | 日常主力；`win_shim` 原生 WASAPI 采集 + Per-Monitor V2 高分屏胶囊 |
 | **宿主机** | **SSH 远端 Linux 主机** | `✅` | 零远端安装探针（仅需 Python `>= 3.10`）+ 本地防串台；Ubuntu CI 真实 `sshd` E2E 验证 |
-| **宿主机** | **原生 Linux 桌面 / 纯原生 Windows（无 WSL2）** | `—` | 暂不支持守护进程、全局热键与 `toggle`；原生 Linux 当前支持单次文件转写（`once --file <wav> --dry-run`，无需本机热键或麦克风；仍调用已配置的云端 ASR/精修渠道，`--dry-run` 仅跳过粘贴）及作为 SSH 远端目标主机 |
+| **宿主机** | **Ubuntu 桌面** *（GNOME & KDE Plasma 5/6）* | `🧪` | Ubuntu 22.04 / 24.04 LTS 无头 CI 全链路验证，前向兼容 26.04 LTS（Wayland & X11）；PulseAudio/PipeWire 采集、`hotkey setup`（`F9` / `Shift+F9`）与 `🔴` 桌面通知；已绑定 `tmux` pane（`Alt+V`）享精准上下文与零剪贴板直投；X11 `F9` 自动粘贴并恢复剪贴板；Wayland `F9` 走 `wl-copy` |
+| **宿主机** | **无头 Linux / 纯原生 Windows（无 WSL 2）** | `—` | 无本机热键守护进程；无头 Linux 支持单次文件转写（`once --file <wav> --dry-run`，仍调用已配置的云端 ASR/精修渠道，`--dry-run` 仅跳过粘贴）及作为零安装 SSH 远端目标主机；纯原生 Windows（无 WSL 2）不支持 |
 | **终端** | **macOS Ghostty** | `✅` | AppleScript 零剪贴板直投 + 同分屏切 `tmux` pane 防串台 + 零钩子完整上下文 *（Codex / Claude Code / AGY CLI 真机实测）* |
 | **终端** | **Windows Terminal (WSL2)** | `✅` | `win_shim` 瞬态剪贴板 + 快捷键粘贴（不污染原剪贴板）+ 同窗切 Tab 防串台 + 钩子/`tmux` 精准上下文 *（Codex / Claude Code / AGY CLI 真机实测）* |
-| **终端** | **本地 & 远端 `tmux`** | `✅` | **macOS** 零剪贴板直投 / **WSL2** 走 `win_shim` 瞬态剪贴板粘贴；进程树按焦点窗格隔离；Linux & macOS CI 真实 `tmux` E2E 验证 |
+| **终端** | **本地 & 远端 `tmux`** | `✅` | **macOS** 与 **Linux 已绑定 `tmux` pane** 零剪贴板直投 / **WSL2** 走 `win_shim` 瞬态剪贴板粘贴；进程树按焦点窗格隔离；Linux & macOS CI 真实 `tmux` E2E 验证 |
 | **终端** | **其他内置终端与专用 SSH 客户端** | `🧪` | 已内置粘贴键位路由、防串台与识别规则（名单见下方折叠区）；其他 CLI Agent（OpenCode、Aider 等）走工作区 `git`/文件名兜底 |
 | **桌面 App** | **Antigravity / AGY 桌面版** | `✅` *(macOS)* / `🧪` *(Windows)* | **Antigravity 2.0 独立桌面版** macOS 真机实测通过（只读 `conversation_summaries.db` + 标题匹配、工作区 `git`/文件名与 `brain/` 增量缓存及切会话防串台），兼容老版 VS Code Fork *（WSL2 仅扫 WSL 目录）* |
 | **桌面 App** | **ChatGPT / Codex 统一桌面端** | `✅` *(macOS)* / `🧪` *(Windows)* | macOS 真机实测通过（`com.openai.codex`）：只读 `~/.codex/sqlite/codex.db` + `~/.codex/sessions/*.jsonl`，本地仓库任务自动升格 `agent` 模式，普通云端 ChatGPT 保持 `general` 模式，投递前复核同窗切会话；Windows 提供精修落字与锁窗防串台 |
@@ -28,7 +29,8 @@
 <details>
 <summary><b>其他内置终端与专用 SSH 客户端完整清单（<code>🧪</code>）</b></summary>
 
-- **macOS 终端**：`Terminal.app`、`iTerm2`、`WezTerm`、`Kitty`、`Alacritty`、`Warp`、`Hyper`、`Rio`、`Tabby`
+- **macOS 终端**：`Terminal.app` 与 `iTerm2`（标签页 `tty` 定位与 iTerm2 零弹窗自动化），以及 `WezTerm`、`Kitty`、`Alacritty`、`Warp`、`Hyper`、`Rio`、`Tabby`（进程树/标题路由）
+- **Linux 终端**：`GNOME Terminal`、`Ptyxis / Console`、`Konsole`、`Ghostty`、`Kitty`、`Alacritty`、`WezTerm`、`Foot`、`xterm` *（Ubuntu 22.04 / 24.04 GNOME & KDE Plasma 无头 CI 验证；零剪贴板直投仅限已绑定 `tmux` pane）*
 - **Windows 终端**：`WezTerm`、`Alacritty`、`Ghostty`、`Tabby`、`Hyper`、`Rio`、`Warp`、`Mintty`、`PuTTY`、`KiTTY`
 - **专用 SSH 客户端**：`MobaXterm`、`Xshell`、`WindTerm`、`SecureCRT`、`Termius`、`Electerm`、`FinalShell`、`RoyalTS`
 
@@ -36,7 +38,7 @@
 
 ---
 
-## 双平台机制细节（macOS TCC 与 WSL2 WASAPI）
+## 三平台机制细节（macOS、Windows WSL 2 与 Ubuntu 桌面）
 
 ### macOS（`Ghostty`、`tmux` 与其他终端）
 
@@ -53,6 +55,15 @@
 - **全局作用域、远程桌面让行与高分屏胶囊**：默认单击右 Ctrl（`RControl`）在终端、IDE 与桌面应用中开/停录音（`hotkey.scope = "all"`，可选 `"coding"` / `"terminals"`；组合键如 `RControl+C` 原样放行），显示 Per-Monitor V2 高分屏胶囊。聚焦远程桌面/虚拟机客户端（`mstsc`、`vmconnect`、Parsec、RustDesk 等）时静默让行热键（`yield_remote_desktop = true`；默认放行裸 `msrdc` 保护 Win11 WSLg，非 WSLg 的 AVD/Windows 365 用户可加 `ignore_apps = ["msrdc"]`）。WSL2 下即便在 `tmux` 内也走 `win_shim` 瞬态剪贴板快照 + 按进程路由快捷键（`Ctrl+V`、`Ctrl+Shift+V` 或 `Shift+Insert`）且不污染原剪贴板。
 - **原生 WASAPI 采集**：常驻 `win_shim` 调用 Windows WASAPI 16 kHz 采集，避开 WSLg `RDPSource` 休眠零包死锁；起止提示音默认关闭以免触发 RDP 音频唤醒延迟。首次 C# 编译 + Defender 扫描约需 15–60 秒+。
 - **零配置 `tmux` 与可选钩子**：无需改 `~/.tmux.conf` 即追踪焦点 `tmux` 窗格。仅在不用 `tmux` 且**同一目录多开独立窗口**时才需按需执行 `agent-voice-input integrate`（见 [`integrations/README.zh-CN.md`](../integrations/README.zh-CN.md)）。
+
+### Ubuntu 桌面（GNOME & KDE Plasma 5/6，Wayland & X11）
+
+- **零 root 桌面快捷键与通知**：在 **Ubuntu 22.04 / 24.04 LTS** 无头 CI 全链路验证，前向兼容 **26.04 LTS**（`🧪`）。执行 `agent-voice-input hotkey setup`（或 `init --setup-hotkey`；非交互脚本传 `--no-setup-hotkey` 跳过确认）即可经 GNOME `gsettings` 或 KDE Plasma `kglobalaccel` D-Bus 注册全局快捷键（默认 `F9` 开/停、`Shift+F9` 取消；KDE 下全局 `F9` 会覆盖 Dolphin 应用内 `F9`，可随时用 `--binding "Meta+Shift+V"` 修改），录音状态以非阻塞 `🔴` 桌面通知（`gdbus`）提示。
+- **三层投递与上下文策略**：
+  - **已绑定 `tmux` pane（`~/.tmux.conf` 配 `Alt+V`）**：在 Wayland 与 X11 下均享精准仓库/会话上下文与零剪贴板 `tmux paste-buffer` 定向直投。
+  - **X11 全局 `F9`**：通过 `xprop` + `/proc` 路由窗口并由 `xclip` + `xdotool` 同窗自动粘贴与有界剪贴板恢复。
+  - **Wayland 全局 `F9`**：安全退回 `general` 模式，经 `wl-copy` 复制到剪贴板由用户手动粘贴。
+- **音频采集与宿主机依赖**：通过 PulseAudio / PipeWire-Pulse 采集（`ffmpeg`，`[audio].linux_source = "default"`，自动跳过 `*.monitor` 回环源）。Wayland 安装 `ffmpeg pulseaudio-utils wl-clipboard libglib2.0-bin`；X11 安装 `ffmpeg pulseaudio-utils x11-utils xclip xdotool libglib2.0-bin`。
 
 ---
 
@@ -81,7 +92,7 @@
 运行 `agent-voice-input hotwords list --json` 检查是否临近一/二阶段预算或存在告警，把低频过时词裁掉、把跨项目高频词加 `!` 置顶，先出 diff 给我确认后再改。
 ```
 
-如需基于真实转录与历史会话做定期 AI 驱动增量复盘（配合 `suppress.txt` 与 `# keep` 保护），详见 [hotwords-ai-driven-review.md](hotwords-ai-driven-review.md)。
+如需基于真实转录与历史会话做定期 AI 驱动增量复盘（配合 `suppress.txt` 与 `# keep` 保护），详见 [architecture/hotwords.md](architecture/hotwords.md)。
 
 ---
 
@@ -89,9 +100,9 @@
 
 - **统一应用家目录（`~/.agent-voice-input/`）**：`config.toml`、`.env`、`hotwords/personal.txt` 与可选 `audio/`、`transcripts/` 均位于 `~/.agent-voice-input/`（受 `AGENT_VOICE_INPUT_HOME` 覆盖）。`init` 生成默认全忽略、仅放行 `hotwords/` 的 `.gitignore`；`init --force` 仅覆写 `config.toml`，绝不覆盖 `.env`、`personal.txt` 与 `.gitignore`。
 - **渠道默认模型与界面语言**：`model = ""` 时自动匹配渠道默认模型；CLI 切换 `provider` 且未传 `--*-model` 时重置为新渠道默认。`ui.language` 支持 `"auto"`、`"zh"`、`"en"` 及 BCP 47 标签（如 `"zh-CN"` / `"en-US"`）。
-- **两段式 vs 单跳协议（`asr.api`、`asr.doubao_resource_id`）**：`"auto"` 将专用 STT 路由至两段式，将原生 `gemini`、百炼 `qwen*-omni*`、官方 OpenAI `gpt-audio-1.5` / `gpt-audio-mini` 或显式 `asr.api = "chat-completions"` 路由至单跳（共享 50K `<session_reference_log>` 块、`>= 3s` 内存压 `64 kbps` MP3、上限 `610s`；默认跳过二阶段，除非 `refiner.force_on_single_hop = true`）。DeepSeek 官方 ASR 仅支持 `asr.api = "auto"`。
+- **两阶段 vs 单跳协议（`asr.api`、`asr.doubao_resource_id`）**：`"auto"` 将专用 STT 路由至两阶段，将原生 `gemini`、百炼 `qwen*-omni*`、官方 OpenAI `gpt-audio-1.5` / `gpt-audio-mini` 或显式 `asr.api = "chat-completions"` 路由至单跳（共享 50K `<session_reference_log>` 块、`>= 3s` 内存压 `64 kbps` MP3、上限 `610s`；默认跳过二阶段，除非 `refiner.force_on_single_hop = true`）。DeepSeek 官方 ASR 仅支持 `asr.api = "auto"`。
 - **二阶段协议与思考档位（`refiner.api`、`effort`、`session_max_turns`）**：`refiner.api = "auto"` 将 `codex` 与官方 `openai` 路由至无状态 HTTP `/responses`（`store=false`、`stream=true`），`agy` 走 `agy acp` stdio JSON-RPC，`gemini` 走 `:generateContent`，其余走 `/chat/completions`。`asr.effort` / `refiner.effort` 默认留空 `""`（精修端 `codex`/`agy`/`openai`/`openrouter` 为 `"low"`，其余及一阶段单跳为 `"none"`），支持 `"default"` 或 `"none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max"`。`agy` 的 `refiner.session_max_turns = 0` 按 200K 淘汰或词表变化自然轮换。
-- **附加偏好指令、前缀缓存与冷启动回退**：通过 `refiner.extra_instructions` 追加个人偏好（上限 20 条 / 2,000 字，两段式与单跳统一生效）。近期对话（`context_max_chars = 200000`）按 `50K` 封口块前置，末尾拼装 `<workspace_git_status>` 与 `<asr_draft_to_clean>`。已识别的编码会话新开为空/极短时，`cold_start_fallback` 控制同目录历史复用：`"auto"` 同时补一阶段热词并前置 1 块冻结的 `<= 40K` `<prior_session_reference>` 历史正文，`"hotwords"` 仅补一阶段热词，`"off"` 关闭历史回退。详见 [context-routing.md](context-routing.md) 与 [refiner-context-and-caching.md](refiner-context-and-caching.md)。
+- **附加偏好指令、前缀缓存与冷启动回退**：通过 `refiner.extra_instructions` 追加个人偏好（上限 20 条 / 2,000 字，两阶段与单跳统一生效）。近期对话（`context_max_chars = 200000`）按 `50K` 封口块前置，末尾拼装 `<workspace_git_status>` 与 `<asr_draft_to_clean>`。已识别的编码会话新开为空/极短时，`cold_start_fallback` 控制同目录历史复用：`"auto"` 同时补一阶段热词并前置 1 块冻结的 `<= 40K` `<prior_session_reference>` 历史正文，`"hotwords"` 仅补一阶段热词，`"off"` 关闭历史回退。详见 [architecture.md](architecture.md)、[architecture/context-routing.md](architecture/context-routing.md) 与 [architecture/refiner-and-caching.md](architecture/refiner-and-caching.md)。
 - **静音压缩、同渠道重试与可选本地归档（`[audio]`、`max_retries`、`[archive]`）**：
   - `[audio].silence_trim = "balanced" | "conservative" | "off"` 上传前压缩长思考停顿；支持最长 10 分钟口述（超 3 分钟按停顿自动切分）；失败或取消在途任务的录音以 `0600` 暂存于 `failed/`（24h 内最多 10 条）——建议用 `agent-voice-input retry --list` 查看并以 `agent-voice-input retry 1 --dry-run` 无粘贴安全重跑（仍会请求所配云端模型；默认 `retry` 会尝试向当前前台窗口粘贴）。
   - 两阶段默认 `max_retries = 2`（`0..10`），受阶段 `timeout_sec` 与 9 秒建连/TLS 上限约束。
@@ -127,6 +138,7 @@
   1. **卸载程序**（默认保留个人配置与热词，便于日后重装）：
      ```bash
      agent-voice-input stop
+     agent-voice-input hotkey remove           # 可选（Linux）：移除受管桌面快捷键
      agent-voice-input integrate --uninstall   # 可选：移除受管 CLI 钩子
      uv tool uninstall agent-voice-input       # 或 rm ~/.local/bin/agent-voice-input
      ```
@@ -165,7 +177,7 @@
 ### 高频排错 FAQ
 
 - **为什么不推荐直接裸跑 `pip install agent-voice-input`？**  
-  macOS Homebrew Python 与较新 Debian/Ubuntu 系统 Python 默认启用 **PEP 668（`externally-managed-environment`）**，在系统环境裸跑 `pip install` 会报错拦截。请改用 `install.sh` 或 `uv tool install --python '>=3.10' agent-voice-input` 独立安装，或直接克隆仓库软链 `bin/agent-voice-input` 零依赖直跑。
+  macOS Homebrew Python 与较新 Debian/Ubuntu 系统 Python 默认启用 **PEP 668（`externally-managed-environment`）**，在系统环境裸跑 `pip install` 会报错拦截。请改用 `install.sh` 或 `uv tool install --python '>=3.10' agent-voice-input` 独立安装，或直接克隆仓库软链 `bin/agent-voice-input`（无第三方 Python 运行时依赖）。
 - **MacBook 没有右 Ctrl 键怎么办？**  
   无论是否运行过 `init`，MacBook 内置键盘均自动默认 `key = "RCommand"`（右 Command），台式 Mac（Mac mini 等）与 Windows/WSL2 默认 `key = "RControl"`。避坑提示：`ROption` 撞豆包输入法，`Fn` 撞 macOS 系统 🌐 键（如要用 `Fn` 需在 系统设置 → 键盘 将「按下 🌐 键时」设为**不执行任何操作**），`RShift` 撞第三方中文输入法单按切中英文。随时可在 `config.toml` 修改 `[hotkey]` 后 `agent-voice-input restart`，并用 `agent-voice-input key-test` 确认键码。
 - **为什么通过 SSH 在 macOS 上启动/重启守护进程会被拦截或录不到声音？**  
