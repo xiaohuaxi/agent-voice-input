@@ -730,7 +730,7 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
                 "fg_bundle_id": GHOSTTY_BUNDLE_ID,
                 "fg_title": "codex [#fedcba98]",
                 "fg_surface_id": "surf-doc-1",
-                "fg_tty": "/dev/ttys009",
+                "fg_tty": "/dev/ttys999",
                 "fg_cwd": str(tmp),
                 "permissions_hint": "Microphone -> terminal; Automation -> Ghostty",
             }
@@ -741,10 +741,13 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
             }
             cfg = Config(refiner=RefinerConfig(provider="off"))
             out_buf = io.StringIO()
-            with mock.patch("sys.platform", "darwin"), mock.patch(
-                "agent_voice_input.platform_macos.probe_macos_host", return_value=fake_probe
-            ), mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/opt/homebrew/bin/ffmpeg"), mock.patch(
-                "sys.stdout", out_buf
+            with (
+                mock.patch("sys.platform", "darwin"),
+                mock.patch("agent_voice_input.platform_macos.probe_macos_host", return_value=fake_probe),
+                mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/opt/homebrew/bin/ffmpeg"),
+                mock.patch.object(SessionTracker, "_probe_tmux", return_value=TmuxServerSnapshot()),
+                mock.patch.object(SessionTracker, "_find_tty_ssh_target", return_value=None),
+                mock.patch("sys.stdout", out_buf),
             ):
                 rc = cli_doctor_mod._cmd_doctor(cfg, env)
             self.assertEqual(rc, 0)
