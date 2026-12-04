@@ -264,6 +264,9 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
                     shim_hint = ForegroundWindow(hwnd=0, process="Ghostty", title="", bundle_id=GHOSTTY_BUNDLE_ID, pid=901)
                     r_start = daemon.handle_trigger("toggle", shim_hint)
                     self.assertTrue(r_start["ok"])
+                    probe_dl = time.monotonic() + 2.0
+                    while time.monotonic() < probe_dl and daemon._origin_win.surface_id != "surface-split-A":
+                        time.sleep(0.005)
                     self.assertEqual(daemon._origin_win.surface_id, "surface-split-A")
                     self.assertEqual(daemon._origin_win.tty, "/dev/ttys016")
                     self.assertEqual(daemon._origin_win.cwd, "/Users/test/proj")
@@ -4216,6 +4219,9 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
                 cur_surface[0] = "surface-split-B"
                 daemon._last_trigger_ts = -1e9
                 daemon.handle_trigger("toggle")
+                probe_dl = time.monotonic() + 2.0
+                while time.monotonic() < probe_dl and daemon._origin_win.surface_id != "surface-split-B":
+                    time.sleep(0.005)
                 self.assertEqual(daemon._origin_win.surface_id, "surface-split-B")
 
                 # Segment 1 finishes while focused on split B -> Ghostty script reports focus_changed -> pbcopy gets "分屏A未贴第一段"
