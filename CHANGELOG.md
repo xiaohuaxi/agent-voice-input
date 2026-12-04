@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.23.2] - 2026-12-04
+
+### Changed
+- **Streamlined bilingual README & factual alignment**: Trimmed and clarified `README.md`, `README.zh-CN.md`, `docs/guide(.zh-CN).md`, and `docs/why-agent-voice-input(.zh-CN).md` with accurate WSL 2 / Ubuntu desktop / model-routing details and explicit Antigravity (`agy`) vs. Codex subscription reuse guidance.
+- **Closed AGY subscription & Ubuntu desktop agent onboarding**: Aligned `docs/agent-setup.md` with separate Stage 1 ASR and Stage 2 subscription confirmation (`--refiner agy` / `codex`), Ubuntu GNOME & KDE Plasma desktop setup steps, and live verification reporting.
+- **Consolidated English agent-facing architecture docs**: Replaced the three legacy Chinese design notes with `docs/architecture.md` and five focused English architecture guides under `docs/architecture/` (`daemon-and-pipeline.md`, `platform-bridges.md`, `context-routing.md`, `refiner-and-caching.md`, `hotwords.md`) and synced repository, integration, packaging, and test references.
+
 ## [0.23.1] - 2026-12-04
 
 ### Added
@@ -397,7 +404,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 - **Initial WSL2 release**: Two-stage context-aware voice input daemon and CLI for coding agents (**Codex**, **Claude Code**, **AGY**) on Windows + WSL2, featuring native `win_shim.ps1` WASAPI capture, global hotkey & HUD bridge, active terminal session discovery, `ffmpeg` loudness normalization with local silence gating, and safe paste without auto-pressing `Enter`.
 
-[Unreleased]: https://github.com/xiaohuaxi/agent-voice-input/compare/v0.23.1...HEAD
+[Unreleased]: https://github.com/xiaohuaxi/agent-voice-input/compare/v0.23.2...HEAD
+[0.23.2]: https://github.com/xiaohuaxi/agent-voice-input/compare/v0.23.1...v0.23.2
 [0.23.1]: https://github.com/xiaohuaxi/agent-voice-input/compare/v0.23.0...v0.23.1
 [0.23.0]: https://github.com/xiaohuaxi/agent-voice-input/compare/v0.22.0...v0.23.0
 [0.22.0]: https://github.com/xiaohuaxi/agent-voice-input/compare/v0.21.0...v0.22.0

@@ -1,6 +1,6 @@
 """agent-voice-input: Context-aware voice input for CLI coding agents and desktop apps."""
 
-__version__ = "0.23.1"
+__version__ = "0.23.2"
 
 # Zero-import shared IPC & shutdown budget constants (Python 3.0-safe for _entry.py fast path).
 FAST_IPC_TIMEOUTS = {
