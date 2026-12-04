@@ -1,6 +1,6 @@
 # 产品演进路线图（ROADMAP）
 
-> **当前已发布基线**：`v0.23.0`（含零依赖取消核与宽容安全网超时体系、全平台单所有者录音控制面、线性化双工后处理管线与派生 HUD、实时推理 `doctor --ping` 及跨端原生桥接可靠度加固；主干未发布增量归入 [CHANGELOG.md](CHANGELOG.md)；版本号与 PyPI / GitHub Release 实际对外发布严格 1:1 绑定，未发布能力按里程碑组织而不预锁小版本号）
+> **当前已发布基线**：`v0.23.1`（含跨平台起录初始静音提醒、11 个核心大文件自然模块化拆分、中英文 README 视觉配图与亮点刷新，以及 `v0.23.0` 零依赖取消核、单所有者录音控制面、线性化双工管线与实时推理 `doctor --ping`；主干未发布增量归入 [CHANGELOG.md](CHANGELOG.md)；版本号与 PyPI / GitHub Release 实际对外发布严格 1:1 绑定，未发布能力按里程碑组织而不预锁小版本号）
 >
 > **工程规范与核心架构文档**：[AGENTS.md](AGENTS.md) · [docs/context-routing.md](docs/context-routing.md) · [docs/refiner-context-and-caching.md](docs/refiner-context-and-caching.md) · [docs/hotwords-ai-driven-review.md](docs/hotwords-ai-driven-review.md)
 
@@ -256,7 +256,7 @@
    - **百炼 `qwen3-asr-flash` 高词数偶发背词幻觉专项治理**：实机捕捉到百炼 `qwen3-asr-flash` 在 `250 词` + `常用技术术语：A、B、C` 顿号串联下低概率触发“头部命中 → 单调背词吞音”的机理（当前已保守回调 Stage 1 上限至 `150 词 / 1,800 字`，由 Stage 2 `350 条 + 别名` 兜底长尾）；后续按三层方案专项治理：① 后置确定性背词熔断 + 0 热词单次重跑；② 拆掉顿号改为换行隔离格式以切断列举惯性；③ 实机稳定后再重新评估词数上限放宽。
 2. **本地 CLI 订阅精修渠道**：
    - `refiner.provider = "claude"`（`规划中`）：待本机 Claude Code 环境就绪后实测落地无工具精修渠道（`agy` 已于 `v0.12.0` 正式发布）。
-3. **起录初始静音提醒（防蓝牙耳机未佩戴 / 系统挂空麦静默录空，已落地于未发布主线；UX 持续提醒待后续优化）**：在全平台实时采集路径（FFmpeg `InitialSilenceMonitor` 与 Windows WASAPI `InitialSilenceTracker`）统一按 10 ms 固定子帧跳过前 0.25 s 敲键抖动后执行分层监测——连续 2.0 s 全 0 静音或 5.0 s 低底噪未达有效人声时弹出单槽双语非打断 toast 提醒，开口累计 0.12 s 有效人声即自动收起并永久闩锁（不再干扰后续录音中途停顿），同时旁路 loopback 与 `*.monitor` 回放源。**后续 UX 优化**：当前提示复用 `6 s` 自动消失的 toast 槽，后续改为持续驻留并配轻度闪烁/呼吸视觉提醒，直至检测到有效语音或停录/取消为止。
+3. **起录初始静音提醒（防蓝牙耳机未佩戴 / 系统挂空麦静默录空，已于 `v0.23.1` 正式发布；UX 持续提醒待后续优化）**：在全平台实时采集路径（FFmpeg `InitialSilenceMonitor` 与 Windows WASAPI `InitialSilenceTracker`）统一按 10 ms 固定子帧跳过前 0.25 s 敲键抖动后执行分层监测——连续 2.0 s 全 0 静音或 5.0 s 低底噪未达有效人声时弹出单槽双语非打断 toast 提醒，开口累计 0.12 s 有效人声即自动收起并永久闩锁（不再干扰后续录音中途停顿），同时旁路 loopback 与 `*.monitor` 回放源。**后续 UX 优化**：当前提示复用 `6 s` 自动消失的 toast 槽，后续改为持续驻留并配轻度闪烁/呼吸视觉提醒，直至检测到有效语音或停录/取消为止。
 4. **面向非 Python 技术栈用户的极简安装与开箱演进**：降低非 Python 开发者（如 Node.js 等技术栈）的安装与 README 阅读门槛，评估单命令安装脚本、Homebrew tap 等更低心智负担的分发形态。
 5. **原生 Gemini 单跳定向补测与后续模型持续跟踪**：主力 ASR / 精修组合及百炼热词上限、OpenRouter 默认 ASR 已在 `v0.18.1` 完成真录音实测收口；后续依托仓外隔离时间点回放基线持续补测原生 Gemini 单跳路径及新一代低延迟模型。
 6. **桌面版全新空会话首轮上下文关联**：在 Antigravity 2.0、Claude Desktop 与 ChatGPT/Codex 统一桌面端中，新建空对话在首句生成标题/会话 ID 前均保守不绑定本地代码仓，宁缺毋滥防跨仓串台；另据实测，Antigravity 2.0 切回 `No Project` 时无障碍 `AXURL` 仍会残留旧项目参数，后续若探索桌面端 0 轮探测须专门防假阳性。
@@ -303,7 +303,7 @@
 - **Ghostty 直投改走标准输入传参（延后项）**：当前 macOS Ghostty 直投通过 `osascript` `argv` 传递口述文本；后续在真实 Ghostty 环境验证 JXA（`osascript -l JavaScript` 读取 `stdin`）对中文、引号与换行符的保真度后，切换为 `stdin` 传参以消除短暂进程命令行参数暴露面（同时避免使用同样可见的环境变量传参）。
 - **平台录音生命周期异步交接复评（已复评结案 · 转为条件触发式前置清理）**：已在 `v0.15.0` 发布后完成专项架构复评，确认 `MacOSPlatform`（`15s` 首帧授权等待、`0.45s` 尾音 `tail_drain`、热插拔自动恢复与 `close()` 收敛）与 `WslPlatform`（跨进程 WASAPI 管道三态写回执与停录/取消代次交接）约 **75%–80%** 属硬件、操作系统与跨进程边界的固有复杂度，当前 Daemon 生产运行路径已达 `0 P0 / 0 P1` 稳定基线；已完成无痛卫生清理（补齐双端状态不变量与锁序注释，并为 `WslPlatform.stop_recording()` 增加 `_expected_gen` 错代保护与 `cancel_recording()` 强杀前 writer 归属复核，闭合仅限平台直调并发的理论 P1）并正式结案。显式单会话状态机重构（macOS `phase`/`stop_intent` + 单一 `_live_recs`、WSL `_WslRecSession`）转为**条件触发式前置清理**，待未来启动「原生 Windows 桌面支持」或扩展 macOS 运行期音频采集能力前再分端实施。
 - **`daemon.py` 录音控制面与后台管线收敛（已于 `v0.23.0` 正式发布；保留可选长尾）**：已将录音控制面收敛为单所有者串行 `capture_lane` + 三端可取消 `start_recording`（含 Windows `win_shim` 异步 WASAPI 起录）+ 起录 `try_commit()` 原子裁决，拆除了原 4 锁抢先取消机与 3 处平台断连转发线程；后台管线线性化为固定 `N=2` 全句工人 + 有序提交闸口 + `OperationCancelled` 异常退栈 + 纯推导 HUD，并统一实时守护与 `once` 精修路径。**可选长尾（按需观察）**：精修器预热锁与正常精修路径的进一步解耦（如后续实机出现预热持锁阻塞口述精修再拆离，当前保持简洁不预过度拆分）。
-- **大文件按自然职责模块化整理（本轮已完成 · 11 个 A+B 级核心大文件拆分并过双线冷审）**：已完成 11 个 A+B 级核心大文件（`cli.py`、`refiner.py`、`session_ctx.py`、`workspace_ctx.py`、`config.py`、`asr_providers.py`、`hotwords.py`、`linux_hotkeys.py`、`http_transport.py`、`remote_ssh.py`、`platform_common.py`）按自然职责边界的扁平化拆分，全包从 31 个模块演进为 57 个严格单向无环扁平模块，全量单测、分层纯分支覆盖率门禁与双线跨家族独立冷审均已收口通过（零空壳重导出、零循环依赖、打包元数据同步对齐）。**刻意保留与延后边界**：`platform_macos.py` 随「平台录音生命周期异步交接复评」按事件绑定延后（待未来扩展 macOS 音频采集能力前再一并整理）；其余 C 级 6 个中等内聚模块（`daemon.py`、`_remote_probe.py`、`daemon_pipeline.py`、`platform_linux.py`、`audio_proc.py`、`linux_env.py`）刻意保持完整、不强行拆碎。
+- **大文件按自然职责模块化整理（已于 `v0.23.1` 正式发布 · 11 个 A+B 级核心大文件拆分并过双线冷审）**：已完成 11 个 A+B 级核心大文件（`cli.py`、`refiner.py`、`session_ctx.py`、`workspace_ctx.py`、`config.py`、`asr_providers.py`、`hotwords.py`、`linux_hotkeys.py`、`http_transport.py`、`remote_ssh.py`、`platform_common.py`）按自然职责边界的扁平化拆分，全包从 31 个模块演进为 57 个严格单向无环扁平模块，全量单测、分层纯分支覆盖率门禁与双线跨家族独立冷审均已收口通过（零空壳重导出、零循环依赖、打包元数据同步对齐）。**刻意保留与延后边界**：`platform_macos.py` 随「平台录音生命周期异步交接复评」按事件绑定延后（待未来扩展 macOS 音频采集能力前再一并整理）；其余 C 级 6 个中等内聚模块（`daemon.py`、`_remote_probe.py`、`daemon_pipeline.py`、`platform_linux.py`、`audio_proc.py`、`linux_env.py`）刻意保持完整、不强行拆碎。
 
 #### `v1.0` 正式版日常长稳签收（Production Readiness Gate）
 

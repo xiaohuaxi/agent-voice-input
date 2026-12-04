@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.23.1] - 2026-12-04
+
+### Added
+- **Cross-platform initial recording silence alert**: Added live 10 ms sub-frame initial silence monitoring (`InitialSilenceMonitor` on FFmpeg capture and `InitialSilenceTracker` in Windows `win_shim` WASAPI) that skips the initial 0.25 s keypress window and shows a single-slot bilingual non-interrupting HUD alert after 2.0 s of all-zero audio or 5.0 s of sub-speech floor noise (such as an unworn Bluetooth headset or muted/idle mic), automatically dismissing and permanently latching off once 0.12 s of speech is detected while bypassing loopback and `*.monitor` sources.
+- **Bilingual README visuals & refreshed highlights**: Added custom English and Chinese hero and architecture diagrams (`docs/assets/{hero,architecture}-{en,zh}.png`) and refreshed both `README.md` and `README.zh-CN.md` highlights and platform verification badges.
+
+### Changed
+- **Core module natural modularization**: Split 11 large core modules (`cli`, `refiner`, `session_ctx`, `workspace_ctx`, `config`, `asr_providers`, `hotwords`, `linux_hotkeys`, `http_transport`, `remote_ssh`, `platform_common`) into 57 flat, strictly acyclic single-responsibility modules with zero circular dependencies, updated architecture/coverage tier contracts, and added `ROADMAP.md` baseline and Tier 1 drift guards.
+
+### Fixed
+- **CI docs-media fast path, sdist hygiene & test isolation**: Included `docs/assets/*` media files in the CI docs-only fast path while excluding them from `sdist` (`MANIFEST.in` / `check_package.py`), isolated hardcoded `fg_tty` paths from live host PTYs in parallel macOS tests, and aligned `voice-eval` headless `start_recording` stubs with `cancel_token`.
+
 ## [0.23.0] - 2026-12-03
 
 ### Changed
@@ -385,7 +397,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 - **Initial WSL2 release**: Two-stage context-aware voice input daemon and CLI for coding agents (**Codex**, **Claude Code**, **AGY**) on Windows + WSL2, featuring native `win_shim.ps1` WASAPI capture, global hotkey & HUD bridge, active terminal session discovery, `ffmpeg` loudness normalization with local silence gating, and safe paste without auto-pressing `Enter`.
 
-[Unreleased]: https://github.com/xiaohuaxi/agent-voice-input/compare/v0.20.0...HEAD
+[Unreleased]: https://github.com/xiaohuaxi/agent-voice-input/compare/v0.23.1...HEAD
+[0.23.1]: https://github.com/xiaohuaxi/agent-voice-input/compare/v0.23.0...v0.23.1
+[0.23.0]: https://github.com/xiaohuaxi/agent-voice-input/compare/v0.22.0...v0.23.0
+[0.22.0]: https://github.com/xiaohuaxi/agent-voice-input/compare/v0.21.0...v0.22.0
+[0.21.0]: https://github.com/xiaohuaxi/agent-voice-input/compare/v0.20.0...v0.21.0
 [0.20.0]: https://github.com/xiaohuaxi/agent-voice-input/compare/v0.19.1...v0.20.0
 [0.19.1]: https://github.com/xiaohuaxi/agent-voice-input/compare/v0.19.0...v0.19.1
 [0.19.0]: https://github.com/xiaohuaxi/agent-voice-input/compare/v0.18.3...v0.19.0
