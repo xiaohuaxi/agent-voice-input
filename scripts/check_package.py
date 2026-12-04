@@ -91,13 +91,43 @@ _WHEEL_FORBIDDEN_DIRS = frozenset(
         "tests",
         "scripts",
         "docs/benchmarks",
+        "docs/assets",
+        "docs/images",
+        "docs/media",
     }
 )
 _SDIST_FORBIDDEN_DIRS = frozenset(
-    {".agents", ".claude", ".codex", ".git", "__pycache__", "docs/benchmarks"}
+    {
+        ".agents",
+        ".claude",
+        ".codex",
+        ".git",
+        "__pycache__",
+        "docs/benchmarks",
+        "docs/assets",
+        "docs/images",
+        "docs/media",
+    }
 )
 _FORBIDDEN_FILENAMES = frozenset({".DS_Store", ".env"})
-_FORBIDDEN_SUFFIXES = (".pyc", ".pyo", ".wav", ".mp3", ".db", ".sqlite", ".sqlite3")
+_FORBIDDEN_SUFFIXES = (
+    ".pyc",
+    ".pyo",
+    ".wav",
+    ".mp3",
+    ".db",
+    ".sqlite",
+    ".sqlite3",
+    ".png",
+    ".jpg",
+    ".jpeg",
+    ".webp",
+    ".svg",
+    ".gif",
+    ".mp4",
+    ".mov",
+    ".webm",
+)
 
 
 class PackageCheckError(ValueError):
@@ -282,7 +312,7 @@ def _find_forbidden_entries(
             bad.append(raw)
             continue
         name = parts[-1]
-        if name in _FORBIDDEN_FILENAMES or name.endswith(_FORBIDDEN_SUFFIXES):
+        if name in _FORBIDDEN_FILENAMES or name.lower().endswith(_FORBIDDEN_SUFFIXES):
             bad.append(raw)
     return bad
 

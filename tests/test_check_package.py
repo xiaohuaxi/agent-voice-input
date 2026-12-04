@@ -316,6 +316,52 @@ class CheckPackageTests(unittest.TestCase):
             )
             self.assertEqual(summary["sdist_version"], "0.18.0")
 
+        # Reject promotional media assets under docs/ leaked into sdist or wheel,
+        # while allowing clean builds when docs/assets/ exists locally in repo_root
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "repo"
+            dist = Path(td) / "dist"
+            _create_minimal_repo(repo)
+            _build_fake_dists(
+                repo,
+                dist,
+                extra_sdist_files={"docs/assets/hero.png": b"\x89PNG\r\n"},
+            )
+            with self.assertRaises(check_package.PackageCheckError) as ctx:
+                check_package.verify_distributions(repo, dist, expected_version="0.18.0")
+            self.assertIn("docs/assets/hero.png", str(ctx.exception))
+
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "repo"
+            dist = Path(td) / "dist"
+            _create_minimal_repo(repo)
+            _build_fake_dists(
+                repo,
+                dist,
+                extra_sdist_files={"docs/demo.mp4": b"ftypmp42"},
+            )
+            with self.assertRaises(check_package.PackageCheckError) as ctx:
+                check_package.verify_distributions(repo, dist, expected_version="0.18.0")
+            self.assertIn("docs/demo.mp4", str(ctx.exception))
+
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "repo"
+            dist = Path(td) / "dist"
+            _create_minimal_repo(repo)
+            assets_dir = repo / "docs" / "assets"
+            assets_dir.mkdir(parents=True, exist_ok=True)
+            (assets_dir / "hero.png").write_bytes(b"\x89PNG\r\n")
+            (assets_dir / "README.md").write_text("# media notes\n", encoding="utf-8")
+            _build_fake_dists(
+                repo,
+                dist,
+                omit_sdist_files={"docs/assets/hero.png", "docs/assets/README.md"},
+            )
+            summary = check_package.verify_distributions(
+                repo, dist, expected_version="0.18.0"
+            )
+            self.assertEqual(summary["sdist_version"], "0.18.0")
+
         # Reject non-ASCII inside wheel win_shim.ps1
         with tempfile.TemporaryDirectory() as td:
             repo = Path(td) / "repo"

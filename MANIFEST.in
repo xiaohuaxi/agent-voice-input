@@ -12,4 +12,7 @@ recursive-include .github/workflows *.yml
 prune .agents
 prune .claude
 prune docs/benchmarks
+prune docs/assets
+prune docs/images
+prune docs/media
 global-exclude __pycache__ *.py[cod]
