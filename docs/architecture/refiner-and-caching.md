@@ -1,7 +1,7 @@
 # Refiner Context Layout, Prefix Caching & Prompt-Injection Defense
 
 > **Audience**: AI coding agents modifying Stage 2 prompts, reference block chunking, multi-API serialization, prefix caching, or output sanitization.
-> **Modules**: `prompts.py`, `llm_common.py`, `refiner_core.py`, `refiner_responses.py`, `refiner_agy.py`, `refiner.py`, `hotwords_budget.py`, `session_model.py`, `_remote_probe.py`.
+> **Modules**: `prompts.py`, `llm_common.py`, `general_history.py`, `refiner_core.py`, `refiner_responses.py`, `refiner_agy.py`, `refiner.py`, `hotwords_budget.py`, `session_model.py`, `_remote_probe.py`.
 
 ## 1. Shared Pre-Serialization Chunk Pipeline
 
@@ -10,17 +10,17 @@ All Stage 2 refiners build `(context_blocks, final_block)` via `refiner_core.py:
 - Single-hop `attach_single_hop_context` reuses `build_refiner_context_chunks`, Block 0 `<vocabulary_hints>`, and `format_workspace_git_block` without `<asr_draft_to_clean>` / `REFINER_TASK_REMINDER`.
 
 ```text
-System Prompt: resolve_refiner_prompt(cfg, mode="agent"|"general")
-  REFINER_HEADER + DICTATION_GOAL_AND_RULES + MODE_GUIDANCE + OUTPUT_LINE
+System Prompt: resolve_refiner_prompt(cfg, mode="agent"|"general", has_personal_history=bool)
+  REFINER_HEADER + DICTATION_GOAL_AND_RULES + MODE_GUIDANCE [+ GENERAL_PERSONAL_HISTORY_GUIDANCE] + OUTPUT_LINE
   + [optional extra_instructions] + CODEX_NO_TOOLS_NOTE  (idempotent, all providers)
 ------------------------------------------------------------------------------
 context_blocks[0]      (optional, agent & general, byte-constant across turns)
   <vocabulary_hints read_only="true">  <= 350 items / 3,000 chars (personal.txt)
 context_blocks[1]      (optional, agent cold-start, <= min(40_000, max_chars//2))
   <prior_session_reference read_only="true" scope="same_workspace_previous_session">
-context_blocks[m..k-1] (agent only, oldest -> newest, forward-anchored 50K blocks)
-  <session_reference_log read_only="true">  (sealed prefix blocks, byte-frozen)
-  <session_reference_log read_only="true">  (trailing active block, append-only)
+context_blocks[m..k-1] (agent: forward-anchored 50K blocks; OR general opt-in: 10K blocks, 40K cap)
+  <session_reference_log read_only="true">   (agent sealed + active trailing block)
+  <personal_dictation_log read_only="true">  (general opt-in sealed + active trailing block)
 ------------------------------------------------------------------------------
 final_block            (per-turn dynamic tail)
   1. [optional agent] <workspace_git_status read_only="true">
@@ -47,7 +47,14 @@ final_block            (per-turn dynamic tail)
 - **Dynamic Tail `final_block`**:
   - `<workspace_git_status read_only="true">` sits inside `final_block` (cwd, `git status --short`, `repo_files`, `skills` `<= 2,000` chars + `format_dynamic_tail_vocabulary` `Additional context terms (read-only): ...` `<= 16` items / `400` chars excluding `personal.txt` & aliases; standalone shell if no git block).
   - Zero Block 0 cache busting.
-  - `general` mode keeps at most Block 0 `<vocabulary_hints>` and omits `<workspace_git_status>` & dynamic terms.
+  - `general` mode omits `<workspace_git_status>` & dynamic terms. When `[refiner.general_history]` is disabled (default) or empty, `general` keeps at most Block 0 `<vocabulary_hints>` with unchanged `REFINER_GENERAL_SYSTEM_PROMPT` and `REFINER_TASK_REMINDER`.
+- **Opt-In `general` Personal Dictation History (`general_history.py`, Stage 2 only)**:
+  - Pure in-memory (`GeneralHistoryStore`), zero disk I/O, cleared on daemon restart; when disabled (default), the daemon does not instantiate `GeneralHistoryStore` (`None`) and all requests/prompts stay byte-identical. Strictly isolated from `agent` mode (neither read nor written when `eff_mode != "general"`), fail-closed on `origin_drifted` (both read and write blocked), skipped on single-hop passthrough reads, and never injected into Stage 1 ASR or single-hop ASR.
+  - Admission runs strictly inside the ordered commit gate AFTER `try_commit()` and confirmed paste (`pasted == True`), accepting successful Stage 2 refinement (excluding unrefined short-draft empty-output backfills via `RefinerResult.draft_backfilled`) or `single_hop_passthrough`, while excluding cancel, failure, `asr_draft` fallback, focus-drifted `copied_only`, `origin_drifted`, partial ASR (`asr_missed_chunks > 0`), `selftest_wav`, `retry`, `file`, `no_paste`, `refiner=off`, and empty text.
+  - Entries are formatted as `[MM-DD HH:MM App] body` (process/bundle display name only, never window titles) and joined with `"\n\n"` (natively aligned with `_agy_head_cut_reference_block` `"\n\n["`). Each entry runs `normalize_reference_block_body` individually on `append`, while chunk rendering and `format_personal_dictation_chunk` never re-run global lenticular bracket pairing across entries (preserving prefix monotonicity).
+  - Forward-anchored `10,000`-char sealed chunks (`chunk_chars`, `500..max_chars`, default `10000`) within `40,000`-char budget (`max_chars`, allowed `1000..200000`), evicting the oldest whole sealed chunk on overflow (incrementing per-bucket `eviction_epoch`) so surviving sealed `<personal_dictation_log>` blocks remain byte-identical.
+  - `scope = "global"` (default) keeps `session_key = ""` (reusing the default per-daemon shared HTTP cache key); `scope = "app"` buckets losslessly by `bp:`/`bid:`/`proc:` percent-encoded `bundle_id`/`process` (encoding both when present to prevent shared `WM_CLASS` collisions such as `Tk`, with `#<16hex>` SHA-256 suffix when overlong), passes the consistent per-bucket `avi-general:app:<id>` HTTP cache key from turn 1 onward (even when history is empty), enforces a cross-bucket LRU cap (`max(200_000, max_chars * 4)`, max 32 buckets), and skips unknown-app/Wayland utterances.
+  - Priority guidance (`<vocabulary_hints> > <asr_draft_to_clean> > <personal_dictation_log>`) is injected via `REFINER_GENERAL_HISTORY_SYSTEM_PROMPT` only when `<personal_dictation_log>` is actually attached (`REFINER_TASK_REMINDER` and `GENERAL_MODE_GUIDANCE` stay unchanged).
 
 ## 2. Five Wire-Protocol Topologies & Prefix Caching
 
@@ -96,7 +103,10 @@ Four active refiner classes (plus `NoopRefiner`) map onto **5 wire topologies**:
   - `_compute_agy_context_delta` sends newline-aligned tail suffix + new blocks (`96%+` `<5m` warm hit).
   - Over-budget warm delta switches in-attempt to bounded cold rebuild (never sends partial delta to old CID).
   - Clears CID/`sent_blocks`/`has_prior` only after positive bytes written to `session/prompt` or explicit `source == "conversation"` miss (pre-write failures preserve CID for warm retry); commits only on non-fallback, non-cancelled, in-budget turns with intact Block 0.
-- **`general` hard guard**: `AgyRefiner.refine` reuses `_AgyThreadState` **only** when `norm_session_key and eff_mode != "general"`; otherwise isolates every turn in a fresh session.
+- **`general` thread policy (`refiner_agy.py`)**:
+  - When `[refiner.general_history]` is disabled (default), uses `scope = "app"` (no multi-app ACP pool), or carries no `<personal_dictation_log>` blocks, `AgyRefiner.refine` keeps every `general` turn isolated in a fresh ACP session (`thread_state = None`).
+  - When opted in (`general_history.enabled = True`), `scope == "global"`, `eff_mode == "general"`, and `<personal_dictation_log>` is attached, `AgyRefiner` reuses a single persistent ACP thread `("avi-general:global", "general")` capped at `60` turns (`_AGY_GENERAL_HISTORY_MAX_TURNS`, or smaller positive `refiner.session_max_turns`), with `_compute_agy_context_delta` + `_agy_head_cut_reference_block` support for `<personal_dictation_log>`.
+  - **Deliberate state boundary**: Strict post-paste admission governs `GeneralHistoryStore` (committed log). By contrast, the single persistent `AgyRefiner` ACP conversation is a same-process single-user attempt log—deliberately kept outside the ordered commit gate and free of cross-thread invalidation callbacks so `N=2` concurrent bursts stay non-blocking. Un-admitted turns (e.g., focus-drifted `copied_only`) remain inside the ACP attempt log and yield an empty warm delta on the next turn until natural rollover (60 turns or whole-chunk eviction). Both `sent_blocks` byte-prefix mismatch and per-bucket `eviction_epoch` increment trigger automatic cold rebuild (handling even identical-text eviction when `max_chars == chunk_chars`); a cold build whose `<personal_dictation_log>` was head-cut under `175,000` B refines normally without committing CID/`sent_blocks` so the logical watermark never drifts.
 
 ## 3. Prompt-Injection Defense, Fidelity & Hard Red Lines
 
@@ -107,16 +117,16 @@ Four active refiner classes (plus `NoopRefiner`) map onto **5 wire topologies**:
 - **Rule 6**: preserves native proper nouns unless an explicit `<-` alias in `<vocabulary_hints>` overrides spelling; never wraps identifiers/filenames/commands in unsolicited backticks.
 - **Trailing `<task_reminder>` (`build_final_refiner_block`)**: always immediately follows `<asr_draft_to_clean>`, leveraging recency bias to edit only the latest draft.
 
-### 3.2 `6 + 1` Reserved Boundary Tag Neutralization (`_remote_probe.py:_neutralize_reserved_boundary_tags`)
-- Applied via `normalize_reference_block_body` in `format_prior_session_reference_chunk`, `format_session_reference_chunk`, `format_workspace_git_block`, and single-hop `attach_single_hop_context` (Block 0 uses full XML escaping).
-- Whitelist (7 tags, case-insensitive, single-line followed by whitespace/`/`/`>`/EOL): `vocabulary_hints`, `prior_session_reference`, `session_reference_log`, `workspace_git_status`, `asr_draft_to_clean`, `task_reminder`, `session_context` -> replaces opening `<` with `&lt;`.
+### 3.2 `7 + 1` Reserved Boundary Tag Neutralization (`_remote_probe.py:_neutralize_reserved_boundary_tags`)
+- Applied via `normalize_reference_block_body` in `format_prior_session_reference_chunk`, `format_session_reference_chunk`, `format_workspace_git_block`, single-hop `attach_single_hop_context`, and per-entry in `GeneralHistoryStore.append` (plus idempotent boundary neutralization in `format_personal_dictation_chunk`; Block 0 uses full XML escaping).
+- Whitelist (8 tags, case-insensitive, single-line followed by whitespace/`/`/`>`/EOL): `vocabulary_hints`, `prior_session_reference`, `session_reference_log`, `personal_dictation_log`, `workspace_git_status`, `asr_draft_to_clean`, `task_reminder`, `session_context` -> replaces opening `<` with `&lt;`.
 - **Three invariants**:
   1. **Never** escape `&` or ordinary `<` (`Vec<T>`, `a < b`, existing `&lt;`) -> strictly idempotent & prefix-monotonic (re-wrapping `AgyRefiner` suffix never creates `&amp;lt;`).
   2. **Never** escape user draft inside `<asr_draft_to_clean>`.
   3. **Never** run global `html.unescape` on output.
 
 ### 3.3 Echo Rejection, Passthrough & Hard Red Lines (`refiner_core.py`)
-- **Unified protocol-block echo rejection**: `_run_refiner_retry_loop` (all 4 active refiners) calls `_is_protocol_block_echo(out_txt, clean_draft)` against `_TASK_REMINDER_PHRASE_MARKERS`, `_PROTOCOL_HEADER_MARKERS` (incl. `"additional context terms (read-only):"`, `"skills (spelling reference only):"`), and `read_only="true"` tags absent from `clean_draft`. Hits raise `_RefinerAttemptError("refiner echoed protocol block", retry_kind="never")` -> `used_fallback="asr_draft"`, fallback HUD, blocks `AgyRefiner` CID commit.
+- **Unified protocol-block echo rejection**: `_run_refiner_retry_loop` (all 4 active refiners) calls `_is_protocol_block_echo(out_txt, clean_draft)` against `_TASK_REMINDER_PHRASE_MARKERS`, `_PROTOCOL_HEADER_MARKERS` (incl. `"additional context terms (read-only):"`, `"skills (spelling reference only):"`), `read_only="true"` tags, standalone/tail `</personal_dictation_log>`, and mimicked `[MM-DD HH:MM ...]` personal-log entry prefixes absent from `clean_draft`. Hits raise `_RefinerAttemptError("refiner echoed protocol block", retry_kind="never")` -> `used_fallback="asr_draft"`, fallback HUD, blocks `AgyRefiner` CID commit.
 - `_clean_out` strips benign outer `<asr_draft_to_clean>` / `<vocabulary_hints>` only when absent from `clean_draft`.
 - **Passthrough & fallback no-strip invariant**: `NoopRefiner`, `single_hop_passthrough`, and `_fallback_result` run only `strip_lenticular_artifacts(clean_draft).strip()` (drops empty `【】`), **bypassing `_clean_out`** so dictated tag literals survive intact.
 - **Hard Red Lines**:

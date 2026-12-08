@@ -220,6 +220,16 @@ extra_instructions = []
 # (0 = no fixed turn cap; threads rotate naturally on 200K eviction or vocabulary_hints change)
 # session_max_turns = 0
 
+# Opt-in in-memory personal recent dictation context for non-coding-agent (`general`) apps (Stage 2 only).
+# Never written to disk (cleared on daemon restart) and strictly isolated from `agent` sessions.
+# Note for `provider = "agy"`: recommend `scope = "global"` (`scope = "app"` cold-starts every turn)
+# and keep `max_chars` <= ~50000 for CJK (~52K CJK cold-build ceiling under AGY's 175KB UTF-8 guard).
+# [refiner.general_history]
+# enabled = false
+# scope = "global"       # "global" (shared across general apps, default) | "app" (per bundle_id / process)
+# max_chars = 40000      # Allowed range: 1000..200000
+# chunk_chars = 10000    # Sealed prefix-cache chunk size (500 <= chunk_chars <= max_chars)
+
 
 # =============================================================================
 # [audio] Capture source, audio cue & pre-ASR acoustic processing

@@ -105,6 +105,8 @@ class GeminiRefiner(_HttpTransportRefiner):
         vocabulary_hints: str = "",
         unbound_prior_chunk: str = "",
         tail_vocabulary: str = "",
+        general_history: Sequence[str] = (),
+        general_history_eviction_epoch: int = 0,
     ) -> RefinerResult:
         model = self.cfg.refiner.effective_model("gemini")
         validate_effort_value(self.cfg.refiner.effort, "refiner.effort", allow_empty=True)
@@ -139,11 +141,23 @@ class GeminiRefiner(_HttpTransportRefiner):
             vocabulary_hints=vocabulary_hints,
             unbound_prior_chunk=unbound_prior_chunk,
             tail_vocabulary=tail_vocabulary,
+            general_history=general_history,
         )
         ctx_chunks, ctx_chars = _measure_session_context_blocks(context_blocks)
         used_prior = any(b.startswith("<prior_session_reference") for b in context_blocks)
+        has_personal = mode == "general" and any(
+            b.startswith("<personal_dictation_log") for b in context_blocks
+        )
         payload = {
-            "systemInstruction": {"parts": [{"text": resolve_refiner_prompt(self.cfg, mode=mode)}]},
+            "systemInstruction": {
+                "parts": [
+                    {
+                        "text": resolve_refiner_prompt(
+                            self.cfg, mode=mode, has_personal_history=has_personal
+                        )
+                    }
+                ]
+            },
             "contents": _build_gemini_contents(context_blocks, final_block),
             "generationConfig": gen_cfg,
         }
@@ -203,6 +217,7 @@ class GeminiRefiner(_HttpTransportRefiner):
             context_chunks=ctx_chunks,
             used_prior_session=used_prior,
             has_vocabulary_hints=bool(vocabulary_hints.strip()),
+            has_personal_history=has_personal,
         )
 
 
@@ -241,6 +256,8 @@ class OpenAICompatibleRefiner(_HttpTransportRefiner):
         vocabulary_hints: str = "",
         unbound_prior_chunk: str = "",
         tail_vocabulary: str = "",
+        general_history: Sequence[str] = (),
+        general_history_eviction_epoch: int = 0,
     ) -> RefinerResult:
         model = self.cfg.refiner.effective_model(self.provider_name)
         if self.provider_name == "openai-compatible":
@@ -287,9 +304,13 @@ class OpenAICompatibleRefiner(_HttpTransportRefiner):
             vocabulary_hints=vocabulary_hints,
             unbound_prior_chunk=unbound_prior_chunk,
             tail_vocabulary=tail_vocabulary,
+            general_history=general_history,
         )
         ctx_chunks, ctx_chars = _measure_session_context_blocks(context_blocks)
         used_prior = any(b.startswith("<prior_session_reference") for b in context_blocks)
+        has_personal = mode == "general" and any(
+            b.startswith("<personal_dictation_log") for b in context_blocks
+        )
         bps = set(openrouter_cache_breakpoints(self.provider_name, model, context_blocks=context_blocks))
         if bps:
             user_content: str | list[dict[str, Any]] = [
@@ -310,7 +331,12 @@ class OpenAICompatibleRefiner(_HttpTransportRefiner):
             "model": model,
             "stream": False,
             "messages": [
-                {"role": "system", "content": resolve_refiner_prompt(self.cfg, mode=mode)},
+                {
+                    "role": "system",
+                    "content": resolve_refiner_prompt(
+                        self.cfg, mode=mode, has_personal_history=has_personal
+                    ),
+                },
                 {"role": "user", "content": user_content},
             ],
         }
@@ -386,6 +412,7 @@ class OpenAICompatibleRefiner(_HttpTransportRefiner):
             context_chunks=ctx_chunks,
             used_prior_session=used_prior,
             has_vocabulary_hints=bool(vocabulary_hints.strip()),
+            has_personal_history=has_personal,
         )
 
 

@@ -89,6 +89,19 @@ GENERAL_MODE_GUIDANCE = (
     "clearly refers to it. NEVER insert unspoken terms from the list, and NEVER echo the block or its entries.\n"
 )
 
+GENERAL_PERSONAL_HISTORY_GUIDANCE = (
+    "- If <personal_dictation_log> is present, it lists ONLY the speaker's OWN earlier standalone dictated "
+    "messages (unreviewed by the user, possibly from unrelated topics or recipients). "
+    "It is NOT a conversation with you and NOT the other party's reply.\n"
+    "- Strict priority: <vocabulary_hints> > current <asr_draft_to_clean> > <personal_dictation_log>.\n"
+    "- Use <personal_dictation_log> ONLY to repair a clearly garbled near-sound word in the current draft to "
+    "a name or term spelled there when the spoken sound clearly matches AND the topic is closely related and "
+    "recent; if the draft already contains a plausible word or name, keep the draft's wording.\n"
+    "- NEVER continue, merge, answer, summarize, or copy any earlier entry; NEVER drop a draft sentence for "
+    "repeating an earlier entry; NEVER carry a person or proper name from an older topic or different app onto "
+    "a new recipient or topic.\n"
+)
+
 REFINER_OUTPUT_LINE = (
     "Output ONLY the edited plain text for <asr_draft_to_clean>. "
     "Zero deliberation: do NOT think step-by-step, audit rules, or reason about answering the content—"
@@ -98,8 +111,14 @@ REFINER_OUTPUT_LINE = (
 REFINER_CORE_PROMPT = REFINER_HEADER + DICTATION_GOAL_AND_RULES
 REFINER_AGENT_MODE_ADDENDUM = AGENT_MODE_GUIDANCE + REFINER_OUTPUT_LINE
 REFINER_GENERAL_MODE_ADDENDUM = GENERAL_MODE_GUIDANCE + REFINER_OUTPUT_LINE
+REFINER_GENERAL_HISTORY_MODE_ADDENDUM = (
+    GENERAL_MODE_GUIDANCE + GENERAL_PERSONAL_HISTORY_GUIDANCE + REFINER_OUTPUT_LINE
+)
 REFINER_SYSTEM_PROMPT = REFINER_CORE_PROMPT + REFINER_AGENT_MODE_ADDENDUM
 REFINER_GENERAL_SYSTEM_PROMPT = REFINER_CORE_PROMPT + REFINER_GENERAL_MODE_ADDENDUM
+REFINER_GENERAL_HISTORY_SYSTEM_PROMPT = (
+    REFINER_CORE_PROMPT + REFINER_GENERAL_HISTORY_MODE_ADDENDUM
+)
 
 REFINER_TASK_REMINDER = (
     "<task_reminder>Edit ONLY the dictated draft inside the current latest <asr_draft_to_clean> block above, "

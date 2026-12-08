@@ -150,6 +150,12 @@ CODEX_PUBLIC_FALLBACK_MODELS: tuple[str, ...] = (
 )
 VALID_REFINER_APIS = frozenset({"auto", "chat-completions", "responses"})
 VALID_COLD_START_FALLBACKS = frozenset({"auto", "hotwords", "off"})
+VALID_GENERAL_HISTORY_SCOPES = frozenset({"global", "app"})
+MIN_GENERAL_HISTORY_MAX_CHARS: int = 1000
+MAX_GENERAL_HISTORY_MAX_CHARS: int = 200000
+MIN_GENERAL_HISTORY_CHUNK_CHARS: int = 500
+DEFAULT_GENERAL_HISTORY_MAX_CHARS: int = 40000
+DEFAULT_GENERAL_HISTORY_CHUNK_CHARS: int = 10000
 VALID_EFFORTS = frozenset(
     {"default", "none", "minimal", "low", "medium", "high", "xhigh", "max"}
 )
@@ -657,6 +663,32 @@ def normalize_extra_instructions(
 
 
 @dataclass
+class GeneralHistoryConfig:
+    enabled: bool = False
+    scope: str = "global"
+    max_chars: int = DEFAULT_GENERAL_HISTORY_MAX_CHARS
+    chunk_chars: int = DEFAULT_GENERAL_HISTORY_CHUNK_CHARS
+    _chunk_chars_explicit: bool = field(default=False, init=False, repr=False, compare=False)
+
+    def __init__(
+        self,
+        enabled: bool = False,
+        scope: str = "global",
+        max_chars: int = DEFAULT_GENERAL_HISTORY_MAX_CHARS,
+        chunk_chars: Any = _UNSET,
+    ) -> None:
+        self.enabled = enabled
+        self.scope = scope.strip().lower() if isinstance(scope, str) else scope
+        self.max_chars = max_chars
+        if chunk_chars is _UNSET or chunk_chars is None:
+            self.chunk_chars = DEFAULT_GENERAL_HISTORY_CHUNK_CHARS
+            self._chunk_chars_explicit = False
+        else:
+            self.chunk_chars = chunk_chars
+            self._chunk_chars_explicit = True
+
+
+@dataclass
 class RefinerConfig:
     provider: str = "auto"
     model: str = ""
@@ -672,6 +704,7 @@ class RefinerConfig:
     timeout_sec: float = 90.0
     max_retries: int = 2
     force_on_single_hop: bool = False
+    general_history: GeneralHistoryConfig = field(default_factory=GeneralHistoryConfig)
     _model_explicit: bool = field(default=False, init=False, repr=False, compare=False)
     _effort_explicit: bool = field(default=False, init=False, repr=False, compare=False)
 
@@ -1944,6 +1977,25 @@ def _apply_asr_section(
             cfg.asr.api_key_env = ""
 
 
+def _apply_general_history_section(gh: GeneralHistoryConfig, raw: Any) -> None:
+    if not isinstance(raw, Mapping):
+        raise ConfigError("[refiner.general_history] must be a table/object")
+    for k, v in raw.items():
+        if v is None:
+            continue
+        if k == "enabled":
+            gh.enabled = _as_bool(v, "refiner.general_history.enabled")
+        elif k == "scope":
+            gh.scope = _as_str(v, "refiner.general_history.scope").strip().lower()
+        elif k == "max_chars":
+            gh.max_chars = _as_int(v, "refiner.general_history.max_chars")
+        elif k == "chunk_chars":
+            gh.chunk_chars = _as_int(v, "refiner.general_history.chunk_chars")
+            gh._chunk_chars_explicit = True
+        else:
+            raise ConfigError(f"unknown refiner.general_history option {k!r}")
+
+
 def _apply_refiner_section(cfg: Config, ref: Any) -> None:
     if not isinstance(ref, Mapping):
         raise ConfigError("[refiner] must be a table/object")
@@ -2005,6 +2057,8 @@ def _apply_refiner_section(cfg: Config, ref: Any) -> None:
             cfg.refiner.max_retries = _as_int(v, "refiner.max_retries")
         elif k == "force_on_single_hop":
             cfg.refiner.force_on_single_hop = _as_bool(v, "refiner.force_on_single_hop")
+        elif k == "general_history":
+            _apply_general_history_section(cfg.refiner.general_history, v)
         else:
             raise ConfigError(f"unknown refiner option {k!r}")
     if has_explicit_ref_provider and cfg.refiner.provider != prev_ref_provider:
@@ -2669,6 +2723,48 @@ def _validate_refiner_config(cfg: Config, *, env: Mapping[str, str] | None = Non
         or not (0 <= cfg.refiner.max_retries <= 10)
     ):
         raise ConfigError("refiner.max_retries must satisfy 0 <= max_retries <= 10")
+    _validate_general_history_config(cfg.refiner.general_history)
+
+
+def _validate_general_history_config(gh: Any) -> None:
+    if not isinstance(gh, GeneralHistoryConfig):
+        raise ConfigError("[refiner.general_history] must be a GeneralHistoryConfig")
+    if not isinstance(gh.enabled, bool):
+        raise ConfigError(
+            f"refiner.general_history.enabled: invalid boolean value {gh.enabled!r}"
+        )
+    if not isinstance(gh.scope, str):
+        raise ConfigError(
+            f"refiner.general_history.scope: expected string, got {type(gh.scope).__name__}"
+        )
+    norm_scope = gh.scope.strip().lower()
+    if norm_scope not in VALID_GENERAL_HISTORY_SCOPES:
+        raise ConfigError(
+            f"refiner.general_history.scope must be one of {sorted(VALID_GENERAL_HISTORY_SCOPES)}, "
+            f"got {gh.scope!r}"
+        )
+    gh.scope = norm_scope
+    if (
+        isinstance(gh.max_chars, bool)
+        or not isinstance(gh.max_chars, int)
+        or not (MIN_GENERAL_HISTORY_MAX_CHARS <= gh.max_chars <= MAX_GENERAL_HISTORY_MAX_CHARS)
+    ):
+        raise ConfigError(
+            f"refiner.general_history.max_chars must be an integer in "
+            f"{MIN_GENERAL_HISTORY_MAX_CHARS}..{MAX_GENERAL_HISTORY_MAX_CHARS}"
+        )
+    if isinstance(gh.chunk_chars, bool) or not isinstance(gh.chunk_chars, int):
+        raise ConfigError("refiner.general_history.chunk_chars must be an integer")
+    if not gh._chunk_chars_explicit and gh.chunk_chars > gh.max_chars:
+        gh.chunk_chars = max(
+            MIN_GENERAL_HISTORY_CHUNK_CHARS,
+            min(DEFAULT_GENERAL_HISTORY_CHUNK_CHARS, gh.max_chars // 4),
+        )
+    if not (MIN_GENERAL_HISTORY_CHUNK_CHARS <= gh.chunk_chars <= gh.max_chars):
+        raise ConfigError(
+            f"refiner.general_history.chunk_chars must satisfy "
+            f"{MIN_GENERAL_HISTORY_CHUNK_CHARS} <= chunk_chars <= max_chars"
+        )
 
 
 def _validate_remote_config(cfg: Config) -> None:

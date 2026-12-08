@@ -116,7 +116,7 @@ Full comparison—including local open-source ASR (Whisper / Qwen3-ASR) and comm
 - **macOS Terminals**: `Terminal.app` & `iTerm2` (`tty` tab matching & zero-prompt iTerm2 Automation), plus `WezTerm`, `Kitty`, `Alacritty`, `Warp`, `Hyper`, `Rio`, `Tabby` (process-tree / title routing)
 - **Linux Terminals**: `GNOME Terminal`, `Ptyxis / Console`, `Konsole`, `Ghostty`, `Kitty`, `Alacritty`, `WezTerm`, `Foot`, `xterm` — headless CI verified on Ubuntu 22.04 / 24.04 across GNOME & KDE Plasma *(zero-clipboard direct paste applies to bound `tmux` panes)*
 - **Windows Terminals & SSH Clients**: `WezTerm`, `Alacritty`, `Ghostty`, `Tabby`, `Hyper`, `Rio`, `Warp`, `Mintty`, `PuTTY`, `KiTTY`, `MobaXterm`, `Xshell`, `WindTerm`, `SecureCRT`, `Termius`, `Electerm`
-- **Desktop IDEs & Other Apps**: `VS Code`, `Cursor`, `Windsurf`, `Zed`, `JetBrains`, `Xcode`, `Sublime Text` *(workspace `git status` & filenames; browsers, IM & notes work out of the box in `general` mode)*
+- **Desktop IDEs & Other Apps**: `VS Code`, `Cursor`, `Windsurf`, `Zed`, `JetBrains`, `Xcode`, `Sublime Text` *(workspace `git status` & filenames; browsers, IM & notes work out of the box in `general` mode, with opt-in in-memory `[refiner.general_history]`—off by default, cleared on restart, `global` or per-`app` scope sent to Stage 2 refiner only)*
 
 Tried a 🧪 terminal or Linux desktop on real hardware? [Open an Issue or PR](https://github.com/xiaohuaxi/agent-voice-input/issues) to flip it to ✅. Full matrix: [User Guide & Compatibility Matrix](https://github.com/xiaohuaxi/agent-voice-input/blob/main/docs/guide.md).
 

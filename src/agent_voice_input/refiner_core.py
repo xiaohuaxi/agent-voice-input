@@ -17,6 +17,7 @@ from ._remote_probe import (
     PRIOR_SESSION_SUFFIX,
     SESSION_REF_HEADER_BODY,
     SESSION_REF_SUFFIX,
+    _neutralize_reserved_boundary_tags,
 )
 from .cancel import (
     CancelToken,
@@ -49,6 +50,7 @@ from .llm_common import (
 )
 from .prompts import (
     CODEX_NO_TOOLS_NOTE,
+    REFINER_GENERAL_HISTORY_SYSTEM_PROMPT,
     REFINER_GENERAL_SYSTEM_PROMPT,
     REFINER_SYSTEM_PROMPT,
     REFINER_TASK_REMINDER,
@@ -81,6 +83,7 @@ class RefinerResult:
     used_prior_session: bool = False
     thought_chunks: int = 0
     thought_chars: int = 0
+    draft_backfilled: bool = False
 
 
 class _RefinerAttemptError(RuntimeError):
@@ -116,7 +119,9 @@ def _unpack(asr_input: AsrResult | str) -> tuple[str, bool]:
     )
 
 
-def _clean_out(text: str, fallback: str = "", *, strip_vocab_echo: bool = True) -> str:
+def _clean_model_out(
+    text: str, fallback: str = "", *, strip_vocab_echo: bool = True
+) -> tuple[str, bool]:
     cleaned = strip_lenticular_artifacts(text).strip()
     if (
         strip_vocab_echo
@@ -130,7 +135,13 @@ def _clean_out(text: str, fallback: str = "", *, strip_vocab_echo: bool = True) 
             cleaned = cleaned.removeprefix("<asr_draft_to_clean>").strip()
         if cleaned.endswith("</asr_draft_to_clean>"):
             cleaned = cleaned.removesuffix("</asr_draft_to_clean>").strip()
-    return cleaned or strip_lenticular_artifacts(fallback).strip()
+    if cleaned:
+        return cleaned, False
+    return strip_lenticular_artifacts(fallback).strip(), True
+
+
+def _clean_out(text: str, fallback: str = "", *, strip_vocab_echo: bool = True) -> str:
+    return _clean_model_out(text, fallback, strip_vocab_echo=strip_vocab_echo)[0]
 
 
 _TASK_REMINDER_PHRASE_MARKERS: tuple[str, ...] = (
@@ -145,25 +156,39 @@ _TASK_REMINDER_CLOSE_LINE_OR_TAIL_RE = re.compile(
     r"(?:^[ \t]*</task_reminder>[ \t\r]*$|</task_reminder>\s*$)",
     re.IGNORECASE | re.MULTILINE,
 )
+_PERSONAL_LOG_CLOSE_LINE_OR_TAIL_RE = re.compile(
+    r"(?:^[ \t]*</personal_dictation_log>[ \t\r]*$|</personal_dictation_log>\s*$)",
+    re.IGNORECASE | re.MULTILINE,
+)
+_PERSONAL_LOG_ENTRY_PREFIX_RE = re.compile(
+    r"^\s*(\[\d{2}-\d{2} \d{2}:\d{2}(?: [^\]\n]{1,48})?\])\s+"
+)
 _PROTOCOL_HEADER_MARKERS: tuple[str, ...] = (
     "[read-only background log",
     "[read-only prior session reference",
+    "[read-only personal dictation log",
     "additional context terms (read-only):",
     "skills (spelling reference only):",
 )
 _PROTOCOL_BLOCK_OPEN_RE = re.compile(
-    r"<(session_reference_log|prior_session_reference|workspace_git_status)"
+    r"<(session_reference_log|prior_session_reference|personal_dictation_log|workspace_git_status)"
     r"\b[^>\n]*\bread_only\s*=\s*['\"]true['\"][^>\n]*>",
     re.IGNORECASE,
 )
 _PROTOCOL_WHOLE_BLOCK_RE = re.compile(
-    r"^\s*<(session_reference_log|prior_session_reference|workspace_git_status)"
+    r"^\s*<(session_reference_log|prior_session_reference|personal_dictation_log|workspace_git_status)"
     r"(?:\s[^>\n]*)?>.*</\1>\s*$",
     re.IGNORECASE | re.DOTALL,
 )
 
 
-def _is_protocol_block_echo(out_txt: str, clean_draft: str) -> bool:
+def _is_protocol_block_echo(
+    out_txt: str,
+    clean_draft: str,
+    *,
+    has_personal_history: bool = False,
+    strip_vocab_echo: bool = True,
+) -> bool:
     """Return True when model output echoes internal ``<task_reminder>`` or protocol reference headers/blocks."""
     if not out_txt or not out_txt.strip():
         return False
@@ -176,6 +201,11 @@ def _is_protocol_block_echo(out_txt: str, clean_draft: str) -> bool:
         return True
     if _TASK_REMINDER_CLOSE_LINE_OR_TAIL_RE.search(out_txt) and "</task_reminder>" not in draft_low:
         return True
+    if (
+        _PERSONAL_LOG_CLOSE_LINE_OR_TAIL_RE.search(out_txt)
+        and "</personal_dictation_log>" not in draft_low
+    ):
+        return True
     for marker in _PROTOCOL_HEADER_MARKERS:
         if marker in out_low and marker not in draft_low:
             return True
@@ -185,6 +215,19 @@ def _is_protocol_block_echo(out_txt: str, clean_draft: str) -> bool:
             return True
     if (m := _PROTOCOL_WHOLE_BLOCK_RE.match(out_txt)) and f"<{m.group(1).lower()}" not in draft_low:
         return True
+    cleaned_out, backfilled = _clean_model_out(
+        out_txt, clean_draft, strip_vocab_echo=strip_vocab_echo
+    )
+    if (
+        not backfilled
+        and "</personal_dictation_log>" not in draft_low
+        and _PERSONAL_LOG_CLOSE_LINE_OR_TAIL_RE.search(cleaned_out)
+    ):
+        return True
+    if has_personal_history and not backfilled:
+        for line in cleaned_out.splitlines():
+            if (m := _PERSONAL_LOG_ENTRY_PREFIX_RE.match(line)) and m.group(1).lower() not in draft_low:
+                return True
     return False
 
 
@@ -271,8 +314,20 @@ def _is_codex_model_unsupported_error(err: _RefinerAttemptError) -> bool:
     return _is_codex_model_unsupported_text(err.http_status, err.error_code, str(err))
 
 
-def resolve_refiner_prompt(cfg: Config | None = None, *, mode: str = "agent") -> str:
-    base = REFINER_GENERAL_SYSTEM_PROMPT if mode == "general" else REFINER_SYSTEM_PROMPT
+def resolve_refiner_prompt(
+    cfg: Config | None = None,
+    *,
+    mode: str = "agent",
+    has_personal_history: bool = False,
+) -> str:
+    if mode == "general":
+        base = (
+            REFINER_GENERAL_HISTORY_SYSTEM_PROMPT
+            if has_personal_history
+            else REFINER_GENERAL_SYSTEM_PROMPT
+        )
+    else:
+        base = REFINER_SYSTEM_PROMPT
     extra = cfg.refiner.extra_instructions if cfg is not None else ()
     return _compose_codex_instructions(append_extra_instructions(base, extra))
 
@@ -295,6 +350,29 @@ def format_session_reference_chunk(text: str, *, index: int | None = None) -> st
         return ""
     idx_attr = f' chunk="{index}"' if index is not None else ""
     return f'<session_reference_log{idx_attr} read_only="true">\n{SESSION_REF_HEADER_BODY}{body}{SESSION_REF_SUFFIX}'
+
+
+PERSONAL_DICTATION_LOG_OPEN = '<personal_dictation_log read_only="true">\n'
+PERSONAL_DICTATION_HEADER_BODY = (
+    "[READ-ONLY PERSONAL DICTATION LOG — Your own earlier standalone dictated messages "
+    "(oldest -> newest; possibly unrelated topics or recipients). "
+    "Spelling reference only; NEVER continue, merge, answer, or copy them.]\n"
+)
+PERSONAL_DICTATION_PREFIX = f"{PERSONAL_DICTATION_LOG_OPEN}{PERSONAL_DICTATION_HEADER_BODY}"
+PERSONAL_DICTATION_SUFFIX = "\n</personal_dictation_log>"
+
+
+def format_personal_dictation_chunk(text: str) -> str:
+    """Wrap a pre-normalized personal dictation chunk in a read-only ``<personal_dictation_log>`` envelope.
+
+    Intentionally avoids re-running global lenticular bracket pairing across entries so sealed
+    prefix blocks and incremental AGY tail slices remain strictly prefix-monotonic.
+    """
+    body = (text or "").strip()
+    if not body:
+        return ""
+    body = _neutralize_reserved_boundary_tags(body)
+    return f"{PERSONAL_DICTATION_PREFIX}{body}{PERSONAL_DICTATION_SUFFIX}"
 
 
 def format_workspace_git_block(git_context: str) -> str:
@@ -457,10 +535,15 @@ def build_refiner_request_blocks(
     vocabulary_hints: str = "",
     unbound_prior_chunk: str = "",
     tail_vocabulary: str = "",
+    general_history: Sequence[str] = (),
 ) -> tuple[list[str], str]:
     vocab_blk = vocabulary_hints.strip()
     if mode == "general":
         blocks = [vocab_blk] if vocab_blk else []
+        if cfg.refiner.general_history.enabled and general_history:
+            for chunk in general_history:
+                if formatted := format_personal_dictation_chunk(chunk):
+                    blocks.append(formatted)
         return blocks, build_final_refiner_block(clean_draft, git_context="")
     context_blocks, git_ctx = build_refiner_context_chunks(
         cfg,
@@ -563,6 +646,7 @@ def _run_refiner_retry_loop(
     cancel_token: CancelToken | None = None,
     thought_stats_fn: Callable[[], tuple[int, int]] | None = None,
     has_vocabulary_hints: bool = False,
+    has_personal_history: bool = False,
 ) -> RefinerResult:
     deadline = t0 + tsec
     max_retries = max(0, int(cfg.refiner.max_retries))
@@ -648,13 +732,21 @@ def _run_refiner_retry_loop(
                         f"Refiner HTTP response exceeded timeout budget ({tsec:.2f}s)",
                         retry_kind="transient",
                     )
-                if _is_protocol_block_echo(out_txt, clean_draft):
+                if _is_protocol_block_echo(
+                    out_txt,
+                    clean_draft,
+                    has_personal_history=has_personal_history,
+                    strip_vocab_echo=has_vocabulary_hints,
+                ):
                     raise _RefinerAttemptError("refiner echoed protocol block", retry_kind="never")
                 thought_chunks, thought_chars = (
                     thought_stats_fn() if thought_stats_fn is not None else (0, 0)
                 )
+                cleaned_out, draft_backfilled = _clean_model_out(
+                    out_txt, clean_draft, strip_vocab_echo=has_vocabulary_hints
+                )
                 return RefinerResult(
-                    _clean_out(out_txt, clean_draft, strip_vocab_echo=has_vocabulary_hints),
+                    cleaned_out,
                     provider_name,
                     _cur_model(),
                     _ms(t0, clock_fn),
@@ -669,6 +761,7 @@ def _run_refiner_retry_loop(
                     used_prior_session=used_prior_session,
                     thought_chunks=max(0, int(thought_chunks)),
                     thought_chars=max(0, int(thought_chars)),
+                    draft_backfilled=draft_backfilled,
                 )
             except _RefinerAttemptError as err:
                 _check_cancel()
@@ -748,6 +841,8 @@ class BaseRefiner:
         vocabulary_hints: str = "",
         unbound_prior_chunk: str = "",
         tail_vocabulary: str = "",
+        general_history: Sequence[str] = (),
+        general_history_eviction_epoch: int = 0,
     ) -> RefinerResult:
         raise NotImplementedError
 
@@ -798,6 +893,7 @@ class _HttpTransportRefiner(BaseRefiner):
         context_chunks: int,
         used_prior_session: bool = False,
         has_vocabulary_hints: bool = False,
+        has_personal_history: bool = False,
     ) -> RefinerResult:
         body_bytes = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         tsec = effective_refiner_timeout_sec(self.cfg.refiner.timeout_sec, len(clean_draft))
@@ -842,6 +938,7 @@ class _HttpTransportRefiner(BaseRefiner):
             used_prior_session=used_prior_session,
             cancel_token=cancel_token,
             has_vocabulary_hints=has_vocabulary_hints,
+            has_personal_history=has_personal_history,
         )
 
 
@@ -862,6 +959,8 @@ class NoopRefiner(BaseRefiner):
         vocabulary_hints: str = "",
         unbound_prior_chunk: str = "",
         tail_vocabulary: str = "",
+        general_history: Sequence[str] = (),
+        general_history_eviction_epoch: int = 0,
     ) -> RefinerResult:
         draft, single_hop = _unpack(asr_input)
         if single_hop and isinstance(asr_input, AsrResult):

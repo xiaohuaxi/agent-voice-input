@@ -1189,6 +1189,8 @@ class OpenAIResponsesRefiner(BaseRefiner):
         vocabulary_hints: str = "",
         unbound_prior_chunk: str = "",
         tail_vocabulary: str = "",
+        general_history: Sequence[str] = (),
+        general_history_eviction_epoch: int = 0,
     ) -> RefinerResult:
         model = self._select_request_model()
         if self.provider_name == "openai-compatible":
@@ -1225,14 +1227,20 @@ class OpenAIResponsesRefiner(BaseRefiner):
             vocabulary_hints=vocabulary_hints,
             unbound_prior_chunk=unbound_prior_chunk,
             tail_vocabulary=tail_vocabulary,
+            general_history=general_history,
         )
         ctx_chunks, ctx_chars = _measure_session_context_blocks(context_blocks)
         used_prior = any(b.startswith("<prior_session_reference") for b in context_blocks)
+        has_personal = mode == "general" and any(
+            b.startswith("<personal_dictation_log") for b in context_blocks
+        )
         session_uuid = _derive_session_uuid(
             session_key or (f"ws:{workspace_cwd}" if workspace_cwd else ""),
             self._default_session_uuid,
         )
-        instructions = resolve_refiner_prompt(self.cfg, mode=mode)
+        instructions = resolve_refiner_prompt(
+            self.cfg, mode=mode, has_personal_history=has_personal
+        )
         tsec = effective_refiner_timeout_sec(self.cfg.refiner.timeout_sec, len(clean_draft))
 
         t_init0 = self.clock_fn()
@@ -1347,6 +1355,7 @@ class OpenAIResponsesRefiner(BaseRefiner):
             used_prior_session=used_prior,
             cancel_token=cancel_token,
             has_vocabulary_hints=bool(vocabulary_hints.strip()),
+            has_personal_history=has_personal,
         )
         if not res.used_fallback and switched_to_box[0] and res.model == switched_to_box[0]:
             self._remember_succeeded_fallback_model(res.model, auth_box[0].identity_key)

@@ -73,6 +73,7 @@ _RESERVED_BOUNDARY_TAGS: tuple[str, ...] = (
     "vocabulary_hints",
     "prior_session_reference",
     "session_reference_log",
+    "personal_dictation_log",
     "workspace_git_status",
     "asr_draft_to_clean",
     "task_reminder",

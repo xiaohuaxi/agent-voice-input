@@ -60,6 +60,7 @@ from .control_ipc import (
     format_local_iso_ts,
     generate_utterance_id,
 )
+from .general_history import GeneralHistoryStore
 from .hotwords import (
     load_hotwords_table,
     order_stage1_entries,
@@ -88,6 +89,7 @@ from .platform_common import (
 from .refiner import create_refiner
 from .refiner_core import (
     BaseRefiner,
+    NoopRefiner,
     RefinerResult,
     attach_single_hop_context,
     build_refiner_context_chunks,
@@ -2095,6 +2097,63 @@ def _execute_stage1(
         st.skipped_reason = "empty_asr"
 
 
+def _is_refiner_disabled(refiner: Any, refiner_provider: str = "") -> bool:
+    prov = (refiner_provider or "").strip().lower()
+    if prov in ("off", "none", "false", "0", "disabled"):
+        return True
+    if refiner is None:
+        return False
+    if isinstance(refiner, NoopRefiner):
+        return True
+    rprov = str(getattr(refiner, "provider_name", "off") or "").strip().lower()
+    return rprov in ("", "off", "none", "false", "0", "disabled")
+
+
+def _maybe_commit_general_history(
+    *,
+    general_history: GeneralHistoryStore | None,
+    st: _Stage1State,
+    audio_source: str,
+    no_paste: bool,
+    delivery_failed: bool,
+    paste_out: PasteOutcome | None,
+    ref_res: RefinerResult | None,
+    final_text: str,
+    refiner: Any = None,
+    refiner_provider: str = "",
+) -> bool:
+    """Strictly admit confirmed pasted ``general`` refined text (including single-hop passthrough)."""
+    if (
+        general_history is None
+        or not general_history.enabled
+        or st.eff_mode != "general"
+        or audio_source in ("selftest_wav", "retry", "file", "probe_route")
+        or no_paste
+        or delivery_failed
+        or paste_out is None
+        or not bool(paste_out.pasted)
+        or st.win.origin_drifted
+        or st.asr_missed_chunks != 0
+        or ref_res is None
+        or not final_text.strip()
+        or _is_refiner_disabled(refiner, refiner_provider)
+    ):
+        return False
+    is_valid_ref = (
+        not ref_res.used_fallback
+        and not ref_res.draft_backfilled
+        and ref_res.provider not in ("", "off")
+    ) or (ref_res.used_fallback == "single_hop_passthrough")
+    if not is_valid_ref:
+        return False
+    return general_history.append(
+        final_text,
+        process=st.win.process,
+        bundle_id=st.win.bundle_id,
+        ts=st.record_ts or time.time(),
+    )
+
+
 def _build_refine_kwargs(
     st: _Stage1State,
     *,
@@ -2102,6 +2161,9 @@ def _build_refine_kwargs(
     is_cancelled: Callable[[], bool] | None = None,
     cancel_token: CancelToken | None = None,
     isolate_refiner_session: bool = False,
+    general_history_chunks: tuple[str, ...] = (),
+    general_history_cache_key: str = "",
+    general_history_eviction_epoch: int = 0,
 ) -> dict[str, Any]:
     """Build canonical Stage 2 ``refiner.refine`` kwargs shared by daemon and single-shot pipeline."""
     real_skey = _snap_state_key(st.snap)
@@ -2115,6 +2177,13 @@ def _build_refine_kwargs(
         ref_tracker = _IsolatedSessionTrackerView(tracker, real_skey)
         if not ref_workspace_cwd and st.snap is not None and st.snap.match.cwd:
             ref_workspace_cwd = st.snap.match.cwd
+    if (
+        st.eff_mode == "general"
+        and not isolate_refiner_session
+        and not st.win.origin_drifted
+        and general_history_cache_key
+    ):
+        ref_session_key = general_history_cache_key
     refine_kw: dict[str, Any] = {
         "session_key": ref_session_key,
         "tracker": ref_tracker,
@@ -2130,6 +2199,14 @@ def _build_refine_kwargs(
         refine_kw["tail_vocabulary"] = st.tail_vocabulary
     if st.unbound_prior_chunk:
         refine_kw["unbound_prior_chunk"] = st.unbound_prior_chunk
+    if (
+        st.eff_mode == "general"
+        and not isolate_refiner_session
+        and not st.win.origin_drifted
+        and general_history_chunks
+    ):
+        refine_kw["general_history"] = general_history_chunks
+        refine_kw["general_history_eviction_epoch"] = general_history_eviction_epoch
     return refine_kw
 
 
@@ -2142,18 +2219,42 @@ def _execute_stage2_refine(
     cancel_token: CancelToken | None = None,
     cancel_reason_fn: Callable[[], str] | None = None,
     isolate_refiner_session: bool = False,
+    general_history: GeneralHistoryStore | None = None,
+    will_run_stage2: bool = True,
 ) -> RefinerResult:
     """Run Stage 2 refinement with unified parameter wiring and ``OperationCancelled`` unwinding."""
     _raise_if_cancelled(
         cancel_token, cancel_check=is_cancelled, cancel_reason_fn=cancel_reason_fn
     )
     assert st.asr_res is not None
+    gh_chunks: tuple[str, ...] = ()
+    gh_eviction_epoch = 0
+    gh_cache_key = ""
+    if (
+        general_history is not None
+        and general_history.enabled
+        and will_run_stage2
+        and st.eff_mode == "general"
+        and not isolate_refiner_session
+        and not st.win.origin_drifted
+    ):
+        gh_chunks, gh_eviction_epoch = general_history.snapshot_with_epoch(
+            process=st.win.process,
+            bundle_id=st.win.bundle_id,
+        )
+        gh_cache_key = general_history.resolve_cache_key(
+            process=st.win.process,
+            bundle_id=st.win.bundle_id,
+        )
     refine_kw = _build_refine_kwargs(
         st,
         tracker=tracker,
         is_cancelled=is_cancelled,
         cancel_token=cancel_token,
         isolate_refiner_session=isolate_refiner_session,
+        general_history_chunks=gh_chunks,
+        general_history_cache_key=gh_cache_key,
+        general_history_eviction_epoch=gh_eviction_epoch,
     )
     ref_res = refiner.refine(st.asr_res, **refine_kw)
     st.ref_res = ref_res
@@ -2961,6 +3062,8 @@ def finalize_commit_slot_outcome(
     stash_fn: Callable[[], str],
     deliver_fn: Callable[[Any, str, ForegroundWindow, Callable[[ForegroundWindow], bool] | None], PasteOutcome],
     on_archive_ready: Callable[[PipelineResult], None] | None = None,
+    general_history: GeneralHistoryStore | None = None,
+    refiner_provider: str = "",
 ) -> tuple[dict[str, Any], str, int, str] | None:
     """Finalize one completed commit slot into ``(summary, hud_state, hud_duration_ms, beep_kind)``."""
     hud_st, hud_dur_ms, beep_k = "", 0, ""
@@ -3110,6 +3213,18 @@ def finalize_commit_slot_outcome(
         paste=paste_out,
         deliver_ms=deliver_ms,
         saved_audio=saved_p,
+    )
+    _maybe_commit_general_history(
+        general_history=general_history,
+        st=st,
+        audio_source=task.audio_source,
+        no_paste=bool(task.no_paste),
+        delivery_failed=delivery_failed,
+        paste_out=paste_out,
+        ref_res=ref_res,
+        final_text=final_text,
+        refiner=refiner,
+        refiner_provider=refiner_provider,
     )
     if not delivery_failed and on_archive_ready is not None:
         try:

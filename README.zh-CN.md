@@ -123,7 +123,7 @@ agent-voice-input doctor --ping && agent-voice-input start
 - **macOS 终端**：`Terminal.app` 与 `iTerm2`（标签页 `tty` 定位与 iTerm2 零弹窗自动化），以及 `WezTerm`、`Kitty`、`Alacritty`、`Warp`、`Hyper`、`Rio`、`Tabby`（进程树/标题路由）
 - **Linux 终端**：`GNOME Terminal`、`Ptyxis / Console`、`Konsole`、`Ghostty`、`Kitty`、`Alacritty`、`WezTerm`、`Foot`、`xterm` —— Ubuntu 22.04 / 24.04（GNOME & KDE Plasma）无头 CI 验证 *（零剪贴板直投仅限已绑定 `tmux` pane）*
 - **Windows 终端与 SSH 客户端**：`WezTerm`、`Alacritty`、`Ghostty`、`Tabby`、`Hyper`、`Rio`、`Warp`、`Mintty`、`PuTTY`、`KiTTY`、`MobaXterm`、`Xshell`、`WindTerm`、`SecureCRT`、`Termius`、`Electerm`
-- **桌面 IDE 与日常应用**：`VS Code`、`Cursor`、`Windsurf`、`Zed`、`JetBrains`、`Xcode`、`Sublime Text` *（提取工作区 `git status` 与文件名；浏览器、IM、笔记默认 `general` 模式开箱即用）*
+- **桌面 IDE 与日常应用**：`VS Code`、`Cursor`、`Windsurf`、`Zed`、`JetBrains`、`Xcode`、`Sublime Text` *（提取工作区 `git status` 与文件名；浏览器、IM、笔记默认 `general` 模式开箱即用，可按需开启纯内存 `[refiner.general_history]`——默认关闭、重启清空，按 `global` 或 `app` 作用域仅送二阶段精修）*
 
 在真实设备跑通表内 🧪 终端或 Linux 桌面？欢迎[提 Issue 或 PR](https://github.com/xiaohuaxi/agent-voice-input/issues) 点亮 ✅。完整矩阵见[使用指南与兼容性矩阵](https://github.com/xiaohuaxi/agent-voice-input/blob/main/docs/guide.zh-CN.md)。
 

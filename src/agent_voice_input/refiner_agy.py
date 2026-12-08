@@ -45,6 +45,8 @@ from .llm_common import AsrResult, _EMPTY_USAGE, _TokenUsageTuple, _opt_int
 from .refiner_core import (
     BaseRefiner,
     NoopRefiner,
+    PERSONAL_DICTATION_PREFIX,
+    PERSONAL_DICTATION_SUFFIX,
     RefinerResult,
     _RefinerAttemptError,
     _agy_group_alive,
@@ -58,6 +60,7 @@ from .refiner_core import (
     build_final_refiner_block,
     build_refiner_request_blocks,
     effective_refiner_timeout_sec,
+    format_personal_dictation_chunk,
     format_session_reference_chunk,
     resolve_refiner_prompt,
 )
@@ -148,6 +151,8 @@ _AGY_HEAD_CUT_OMITTED_MARKER = "[… earlier part of this log omitted …]\n"
 _AGY_MIN_HEAD_CUT_BODY_BYTES = 2048
 _AGY_MAX_THREADS = 64
 _AGY_MAX_LOADED_SESSIONS = 64
+_AGY_GENERAL_HISTORY_MAX_TURNS = 60
+_AGY_GENERAL_GLOBAL_THREAD_KEY = "avi-general:global"
 
 # 60 min idle TTL avoids frequent cold-boot stalls across work/thinking gaps; sleep/shutdown/errors still stop worker immediately.
 _AGY_IDLE_TTL_SEC: float = 3600.0
@@ -155,11 +160,12 @@ _AGY_SESSION_REF_PREFIX = f'<session_reference_log read_only="true">\n{SESSION_R
 
 
 def _agy_head_cut_reference_block(block: str, max_bytes: int) -> str:
-    """Head-cut a wrapped session/prior reference block to fit within ``max_bytes`` UTF-8 bytes.
+    """Head-cut a wrapped reference block to fit within ``max_bytes`` UTF-8 bytes.
 
-    Only blocks with a recognized ``<session_reference_log>`` or ``<prior_session_reference>``
-    envelope are eligible. Returns ``""`` when the envelope is unrecognized or fewer than
-    ``_AGY_MIN_HEAD_CUT_BODY_BYTES`` remain for the body after envelope + omission marker.
+    Only blocks with a recognized ``<session_reference_log>``, ``<prior_session_reference>``,
+    or ``<personal_dictation_log>`` envelope are eligible. Returns ``""`` when the envelope is
+    unrecognized or fewer than ``_AGY_MIN_HEAD_CUT_BODY_BYTES`` remain for the body after
+    envelope + omission marker.
     """
     if max_bytes <= 0:
         return ""
@@ -168,6 +174,7 @@ def _agy_head_cut_reference_block(block: str, max_bytes: int) -> str:
     for cand_pre, cand_suf in (
         (_AGY_SESSION_REF_PREFIX, SESSION_REF_SUFFIX),
         (PRIOR_SESSION_PREFIX, PRIOR_SESSION_SUFFIX),
+        (PERSONAL_DICTATION_PREFIX, PERSONAL_DICTATION_SUFFIX),
     ):
         if (
             block.startswith(cand_pre)
@@ -296,13 +303,17 @@ def _agy_should_probe_session_list(init_res: Mapping[str, Any]) -> bool:
     return True
 
 
-def _extract_session_ref_body(block: str) -> str | None:
-    if (
-        block.startswith(_AGY_SESSION_REF_PREFIX)
-        and block.endswith(SESSION_REF_SUFFIX)
-        and len(block) >= len(_AGY_SESSION_REF_PREFIX) + len(SESSION_REF_SUFFIX)
+def _extract_appendable_ref_body(block: str) -> tuple[str, str] | None:
+    for kind, prefix, suffix in (
+        ("session", _AGY_SESSION_REF_PREFIX, SESSION_REF_SUFFIX),
+        ("personal", PERSONAL_DICTATION_PREFIX, PERSONAL_DICTATION_SUFFIX),
     ):
-        return block[len(_AGY_SESSION_REF_PREFIX) : len(block) - len(SESSION_REF_SUFFIX)]
+        if (
+            block.startswith(prefix)
+            and block.endswith(suffix)
+            and len(block) >= len(prefix) + len(suffix)
+        ):
+            return kind, block[len(prefix) : len(block) - len(suffix)]
     return None
 
 
@@ -312,9 +323,9 @@ def _compute_agy_context_delta(
     """Return ``(can_resume, delta_blocks)`` for stateful AGY conversation continuation.
 
     Sealed prefix blocks (including any leading ``<vocabulary_hints>``,
-    ``<prior_session_reference>``, and sealed 50K chunks) must match byte-for-byte; only
-    the previously sent trailing ``<session_reference_log>`` chunk may grow append-only at
-    a newline boundary (plus any newly opened chunks after it).
+    ``<prior_session_reference>``, and sealed chunks) must match byte-for-byte; only
+    the previously sent trailing ``<session_reference_log>`` or ``<personal_dictation_log>``
+    chunk may grow append-only at a newline boundary (plus any newly opened chunks after it).
     """
     prev_has_vocab = bool(prev_blocks and _is_vocab_hints_block(prev_blocks[0]))
     cur_has_vocab = bool(cur_blocks and _is_vocab_hints_block(cur_blocks[0]))
@@ -333,17 +344,29 @@ def _compute_agy_context_delta(
     if cur_same == prev_last:
         return True, list(cur_blocks[n_prev:])
 
-    prev_body = _extract_session_ref_body(prev_last)
-    cur_body = _extract_session_ref_body(cur_same)
-    if prev_body is None or cur_body is None or not cur_body.startswith(prev_body):
+    prev_pair = _extract_appendable_ref_body(prev_last)
+    cur_pair = _extract_appendable_ref_body(cur_same)
+    if (
+        prev_pair is None
+        or cur_pair is None
+        or prev_pair[0] != cur_pair[0]
+        or not cur_pair[1].startswith(prev_pair[1])
+    ):
         return False, []
 
+    kind, prev_body = prev_pair
+    cur_body = cur_pair[1]
     tail_added = cur_body[len(prev_body) :]
     if not tail_added.startswith("\n"):
         return False, []
 
     delta: list[str] = []
-    if formatted_tail := format_session_reference_chunk(tail_added):
+    formatted_tail = (
+        format_session_reference_chunk(tail_added)
+        if kind == "session"
+        else format_personal_dictation_chunk(tail_added)
+    )
+    if formatted_tail:
         delta.append(formatted_tail)
     delta.extend(cur_blocks[n_prev:])
     return True, delta
@@ -364,6 +387,7 @@ class _AgyThreadState:
     effort: str = ""
     prompt_hash: str = ""
     has_prior: bool = False
+    eviction_epoch: int = 0
     lock: threading.Lock = field(default_factory=threading.Lock)
 
 
@@ -1636,6 +1660,8 @@ class AgyRefiner(BaseRefiner):
         vocabulary_hints: str = "",
         unbound_prior_chunk: str = "",
         tail_vocabulary: str = "",
+        general_history: Sequence[str] = (),
+        general_history_eviction_epoch: int = 0,
     ) -> RefinerResult:
         requested_model = self.cfg.refiner.effective_model("agy")
         validate_effort_value(self.cfg.refiner.effort, "refiner.effort", allow_empty=True)
@@ -1671,9 +1697,13 @@ class AgyRefiner(BaseRefiner):
             vocabulary_hints=vocabulary_hints,
             unbound_prior_chunk=unbound_prior_chunk,
             tail_vocabulary=tail_vocabulary,
+            general_history=general_history,
         )
         ctx_chunks, ctx_chars = _measure_session_context_blocks(context_blocks)
         has_input_vocab = bool(context_blocks and _is_vocab_hints_block(context_blocks[0]))
+        has_personal_history = eff_mode == "general" and any(
+            b.startswith(PERSONAL_DICTATION_PREFIX) for b in context_blocks
+        )
 
         try:
             workdir = self._ensure_agent_workdir()
@@ -1692,20 +1722,40 @@ class AgyRefiner(BaseRefiner):
                 used_prior_session=False,
             )
 
-        sys_prompt = resolve_refiner_prompt(self.cfg, mode=eff_mode)
+        sys_prompt = resolve_refiner_prompt(
+            self.cfg, mode=eff_mode, has_personal_history=has_personal_history
+        )
         prompt_hash = hashlib.sha256(sys_prompt.encode("utf-8")).hexdigest()[:16]
         effort_explicit = self.cfg.refiner.has_explicit_effort("agy")
         effort_key = f"{requested_effort}:{'1' if effort_explicit else '0'}"
-        max_turns = max(0, int(self.cfg.refiner.session_max_turns))
-
-        # Only stateful-resume when an explicit session_key identifies a single non-general session;
-        # stateless GUI apps without session_key and general-mode dictation must never share a thread.
         norm_session_key = session_key.strip()
-        thread_state: _AgyThreadState | None = (
-            self._get_thread_state((norm_session_key, eff_mode))
-            if (norm_session_key and eff_mode != "general")
-            else None
+        gh_cfg = self.cfg.refiner.general_history
+        is_general_global_thread = (
+            eff_mode == "general"
+            and bool(gh_cfg.enabled)
+            and (gh_cfg.scope or "global").strip().lower() == "global"
+            and has_personal_history
         )
+        cfg_max_turns = max(0, int(self.cfg.refiner.session_max_turns))
+        if is_general_global_thread:
+            max_turns = (
+                min(cfg_max_turns, _AGY_GENERAL_HISTORY_MAX_TURNS)
+                if cfg_max_turns > 0
+                else _AGY_GENERAL_HISTORY_MAX_TURNS
+            )
+            # Contract: ACP conversation is an attempt log while GeneralHistoryStore is the
+            # committed log. Deltas are computed purely from sent_blocks with no cross-thread
+            # invalidation callbacks; un-admitted turns naturally produce an empty warm delta,
+            # while 40K whole-chunk eviction mismatches sent_blocks and triggers cold rebuild.
+            thread_state: _AgyThreadState | None = self._get_thread_state(
+                (_AGY_GENERAL_GLOBAL_THREAD_KEY, "general")
+            )
+        elif norm_session_key and eff_mode != "general":
+            max_turns = cfg_max_turns
+            thread_state = self._get_thread_state((norm_session_key, eff_mode))
+        else:
+            max_turns = cfg_max_turns
+            thread_state = None
 
         tsec = effective_refiner_timeout_sec(self.cfg.refiner.timeout_sec, len(clean_draft))
         overall_deadline = t0 + tsec
@@ -1792,6 +1842,10 @@ class AgyRefiner(BaseRefiner):
                         and thread_state.model == requested_model
                         and thread_state.effort == effort_key
                         and thread_state.prompt_hash == prompt_hash
+                        and (
+                            not is_general_global_thread
+                            or thread_state.eviction_epoch == general_history_eviction_epoch
+                        )
                     )
                     if can_resume_meta:
                         ctx_ok, computed_delta = _compute_agy_context_delta(
@@ -1816,6 +1870,7 @@ class AgyRefiner(BaseRefiner):
                         thread_state.turn_count = 0
                         thread_state.sent_blocks = ()
                         thread_state.has_prior = False
+                        thread_state.eviction_epoch = 0
 
                 def _remaining_or_timeout() -> float:
                     rem = attempt_deadline - self.clock_fn()
@@ -1843,7 +1898,9 @@ class AgyRefiner(BaseRefiner):
                             kept_vocab,
                             kept_prior,
                         )
-                    can_commit = (not has_input_vocab) or kept_vocab
+                    can_commit = ((not has_input_vocab) or kept_vocab) and not (
+                        is_general_global_thread and trimmed
+                    )
                     rem_timeout = _remaining_or_timeout()
                     acp_touched_box[0] = True
                     out_t, new_sid, new_mod, new_usage, new_init_ms = self._run_acp_session(
@@ -1976,6 +2033,7 @@ class AgyRefiner(BaseRefiner):
                 cancel_token=cancel_token,
                 thought_stats_fn=lambda: (thought_stats_box[0], thought_stats_box[1]),
                 has_vocabulary_hints=bool(vocabulary_hints.strip()),
+                has_personal_history=has_personal_history,
             )
             if not res.used_fallback:
                 res = replace(res, used_prior_session=effective_used_prior_box[0])
@@ -1996,6 +2054,9 @@ class AgyRefiner(BaseRefiner):
                     thread_state.effort = effort_key
                     thread_state.prompt_hash = prompt_hash
                     thread_state.has_prior = committed_has_prior
+                    thread_state.eviction_epoch = (
+                        general_history_eviction_epoch if is_general_global_thread else 0
+                    )
             elif local_payload_reject_box[0] and not acp_touched_box[0] and not self._closed:
                 # Pure-local budget rejection never touched ACP; keep a live healthy shared worker,
                 # while letting an already-exited idle worker take the normal teardown path.

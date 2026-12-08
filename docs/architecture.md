@@ -88,6 +88,7 @@ Global Hotkey / CLI IPC (`control.sock`: toggle | rec_start | rec_stop | cancel)
 | `asr_base.py` | `AsrError`, `BaseAsrProvider`, shared context/hotword/single-hop helpers. |
 | `asr_providers.py`, `asr_doubao.py` | Cloud/local ASR factory (`dashscope`, `doubao`, `gemini`, `openai`, `deepseek`, `groq`, `openrouter`, `siliconflow`, `openai-compatible`). |
 | `refiner.py`, `refiner_core.py` | Stage 2 factory, prompt/context chunk builders, retry loop, Stage 1 raw fallback. |
+| `general_history.py` | Pure in-memory `general`-mode personal dictation history (10K sealed chunks, 40K cap, global/app scope, zero disk I/O). |
 | `refiner_responses.py` | OpenAI Responses API and Codex subscription Stage 2 refiner. |
 | `refiner_agy.py` | Local Antigravity CLI (`agy acp`) Stage 2 refiner subprocess. |
 | `prompts.py`, `llm_common.py` | Zero-internal-import dictation prompts; cross-stage `AsrResult` & LLM helpers. |

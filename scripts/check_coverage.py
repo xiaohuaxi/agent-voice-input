@@ -60,6 +60,7 @@ TIER_1_MODULES: tuple[str, ...] = (
     "hotwords",
     "hotwords_budget",
     "linux_env",
+    "general_history",
 )
 
 TIER_2_MODULES: tuple[str, ...] = (

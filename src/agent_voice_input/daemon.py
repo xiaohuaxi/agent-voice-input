@@ -120,6 +120,7 @@ from .daemon_pipeline import (
     run_selftest_wav_request,
     validate_selftest_wav_request,
 )
+from .general_history import GeneralHistoryStore
 from .hotwords import resolve_personal_hotwords_path
 from .hotwords_budget import summarize_stage2_hotwords_budget
 from .http_transport import evict_all_keepalive_connections
@@ -330,6 +331,7 @@ class VoiceInputDaemon:
         log_max_bytes: int = DEFAULT_DAEMON_LOG_MAX_BYTES,
         config_sig: str | None = None,
         config_path: str | None = None,
+        general_history: GeneralHistoryStore | None = None,
     ) -> None:
         self.cfg, self.env = cfg, dict(os.environ if env is None else env)
         self.config_sig: str = (
@@ -367,6 +369,15 @@ class VoiceInputDaemon:
                 elif cfg.refiner.context_max_chars != getattr(tracker, "context_max_chars", cfg.refiner.context_max_chars):
                     tracker.context_max_chars = max(0, int(cfg.refiner.context_max_chars))
         self.asr_provider = asr_provider or create_asr_provider(cfg, self.creds, env=self.env)
+        self.general_history: GeneralHistoryStore | None = (
+            general_history
+            if general_history is not None
+            else (
+                GeneralHistoryStore(cfg.refiner.general_history)
+                if cfg.refiner.general_history.enabled
+                else None
+            )
+        )
         ref_env: Mapping[str, str] | None = self.env if env is not None else None
         self._refiner_env = ref_env
         self.build_id: str = compute_package_build_id()
@@ -3248,7 +3259,8 @@ class VoiceInputDaemon:
             # 3. Stage 2 refine (up to N=2 concurrent workers, outside _stage1_lock)
             if run_exc is None and not st.skipped_reason:
                 assert st.asr_res is not None
-                if _will_run_stage2_refiner(self.cfg, self.refiner, st.asr_res):
+                will_refine = _will_run_stage2_refiner(self.cfg, self.refiner, st.asr_res)
+                if will_refine:
                     with self._lock:
                         task.stage = "refining"
                         self._recompute_state_locked()
@@ -3262,6 +3274,8 @@ class VoiceInputDaemon:
                         is_cancelled=cancel_fn,
                         cancel_token=task.cancel_token,
                         cancel_reason_fn=reason_fn,
+                        general_history=self.general_history,
+                        will_run_stage2=will_refine,
                     )
                 except Exception as exc:
                     if rsn := reason_fn():
@@ -3315,6 +3329,8 @@ class VoiceInputDaemon:
                     creds=self.creds,
                     stop_evt=self._stop_evt,
                 ),
+                general_history=self.general_history,
+                refiner_provider=self.cfg.refiner.provider,
             )
             if outcome is None:
                 if (
