@@ -16,6 +16,12 @@ A lightweight local background service (not an IME) for **macOS**, **Windows (WS
 - **Evolving personal & project hotword glossary**: Pin domain terms and mishearing aliases in `personal.txt`, and optionally let your coding agent review past records to keep terminology sharp across ASR and refinement.
 - **Local capture, zero-install SSH, zero telemetry**: Audio capture, silence trimming, and context selection run locally and connect straight to your chosen model/subscription provider—no author servers, zero telemetry, no remote mic forwarding over SSH (remote hosts need only Python `>= 3.10`), and no third-party Python runtime dependencies.
 
+## Demo
+
+Real terminal recording in **Antigravity (`agy`)** (26s, turn sound on): a natural spoken request with a mid-sentence correction, refined with live session context into an exact prompt referencing `audio_proc.py`, `keep_before_samples`, and `min_pause_samples`.
+
+https://github.com/user-attachments/assets/7c8babf8-1fb3-45bb-a4ff-4ddf4980a36b
+
 ## Quick Start
 
 ### Option A: Let Your Coding Agent Set It Up (Recommended)
