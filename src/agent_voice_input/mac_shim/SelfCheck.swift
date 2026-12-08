@@ -1520,9 +1520,29 @@ func runSelfCheck() -> Int32 {
             )
             try check(zeroPinnedMeta.hwnd == 0 && zeroPinnedMeta.title.isEmpty && zeroPinnedMeta.document.isEmpty, "pinned windowId == 0 never backfills later window B")
 
-            // 10) Hotkey AX gating + Claude Desktop AXWebArea title & URL probe gating, sanitization, shell descent & candidate selection
+            // 10) Hotkey AX gating, multi-instance Ghostty AXTitle gating & Claude Desktop AXWebArea probe gating
             try check(shouldProbeAxForEventKind("ptt_start") && shouldProbeAxForEventKind("toggle"), "start/toggle events allow AX probe")
             try check(!shouldProbeAxForEventKind("ptt_stop") && !shouldProbeAxForEventKind("ptt_cancel") && !shouldProbeAxForEventKind("hold_cancel"), "stop/cancel events skip AX probe")
+            try check(!shouldProbeAxTitle(bundleId: "com.mitchellh.ghostty", appInstances: 0), "ghostty with 0 instances skips AXTitle")
+            try check(!shouldProbeAxTitle(bundleId: "com.mitchellh.ghostty", appInstances: 1), "single-instance ghostty skips AXTitle")
+            try check(shouldProbeAxTitle(bundleId: "com.mitchellh.ghostty", appInstances: 2), "multi-instance ghostty probes AXTitle")
+            try check(shouldProbeAxTitle(bundleId: "COM.MITCHELLH.GHOSTTY", appInstances: 3), "multi-instance ghostty AXTitle check is case-insensitive")
+            try check(shouldProbeAxTitle(bundleId: "com.apple.Terminal", appInstances: 1), "non-ghostty single instance probes AXTitle")
+            try check(shouldProbeAxTitle(bundleId: "", appInstances: 1), "empty bundleId probes AXTitle")
+            try check(isGhosttyBundleId("com.mitchellh.ghostty") && isGhosttyBundleId(" COM.MITCHELLH.GHOSTTY "), "isGhosttyBundleId matches case-insensitively")
+            try check(!isGhosttyBundleId("com.apple.Terminal") && !isGhosttyBundleId(""), "isGhosttyBundleId rejects non-ghostty bundleIds")
+            try check(runningInstanceCount(bundleId: "") == 0, "empty bundleId skips runningInstanceCount enumeration")
+            try check(runningInstanceCount(bundleId: "com.apple.Terminal") == 0, "non-ghostty bundleId skips runningInstanceCount enumeration")
+            try check(runningInstanceCount(bundleId: "com.mitchellh.ghostty", allowProbe: false) == 0, "allowProbe=false skips ghostty runningInstanceCount enumeration")
+            try check(runningInstanceCount(bundleId: "com.mitchellh.ghostty") >= 0, "ghostty runningInstanceCount returns non-negative count")
+            let multiGhosttyDrifted = queryFrontWindowMetadata(
+                pid: 4242,
+                bundleId: "com.mitchellh.ghostty",
+                pinnedWindowId: 101,
+                appInstances: 2,
+                liveWindowNumberProvider: { _ in 202 }
+            )
+            try check(multiGhosttyDrifted.hwnd == 101 && multiGhosttyDrifted.title.isEmpty && multiGhosttyDrifted.document.isEmpty, "multi-instance ghostty drifted pinnedWindowId discards metadata cleanly")
             try check(shouldProbeWebAreaForEventKind("ptt_start") && shouldProbeWebAreaForEventKind("toggle"), "start/toggle events allow deep web area probe")
             try check(!shouldProbeWebAreaForEventKind("ptt_stop") && !shouldProbeWebAreaForEventKind("ptt_cancel") && !shouldProbeWebAreaForEventKind("hold_cancel"), "stop/cancel events skip deep web area probe")
             try check(shouldProbeWebAreaTitle(bundleId: "com.anthropic.claudefordesktop", windowTitle: "", allowDeepProbe: true), "claude desktop allows deep web area probe")

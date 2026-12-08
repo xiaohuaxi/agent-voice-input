@@ -79,6 +79,7 @@ from ._tmux import (
     _same_tmux_server,
     probe_tmux_snapshot,
 )
+from .app_scope import normalize_app_token
 from .cancel import (
     CancelToken,
     deadline_after,
@@ -1938,8 +1939,17 @@ class SessionTracker:
         if rctx.is_real_darwin and rctx.window_pid > 1:
             rctx.darwin_ps_rows = self._list_darwin_user_ps_rows()
             if rctx.darwin_ps_rows:
+                exclude_root = bool(
+                    not rctx.allow_unscoped_fallback
+                    and (
+                        (rctx.bundle_id or "").strip().lower() == "com.mitchellh.ghostty"
+                        or normalize_app_token(rctx.window_process) == "ghostty"
+                    )
+                )
                 rctx.darwin_win_tab_ttys, rctx.darwin_win_desc_pids = collect_darwin_window_pty_tree(
-                    rctx.darwin_ps_rows, rctx.window_pid
+                    rctx.darwin_ps_rows,
+                    rctx.window_pid,
+                    exclude_root_tty=exclude_root,
                 )
                 if len(rctx.darwin_win_tab_ttys) == 1:
                     rctx.norm_tty = next(iter(rctx.darwin_win_tab_ttys))
@@ -1956,11 +1966,25 @@ class SessionTracker:
             if (
                 rctx.active_target is not None
                 and reg_hit.tmux_pane
-                and _same_tmux_server(reg_hit.tmux_socket, rctx.active_target[1].socket_path)
+                and (
+                    not rctx.allow_unscoped_fallback
+                    or _same_tmux_server(reg_hit.tmux_socket, rctx.active_target[1].socket_path)
+                )
             ):
                 rctx.outer_hint_owned_by_tmux = True
-                if reg_hit.tmux_pane != rctx.active_target[1].pane_id:
+                if (
+                    reg_hit.tmux_pane != rctx.active_target[1].pane_id
+                    or not _same_tmux_server(reg_hit.tmux_socket, rctx.active_target[1].socket_path)
+                ):
                     rctx.neutralize_outer_title = True
+                return False, None
+            if (
+                not rctx.allow_unscoped_fallback
+                and reg_hit.tmux_pane
+                and rctx.norm_tty
+                and not early_tty_is_tmux_client
+            ):
+                rctx.stale_hint_fallthrough = True
                 return False, None
             if not reg_hit.tmux_pane and (
                 early_tty_is_tmux_client
@@ -2469,7 +2493,11 @@ class SessionTracker:
                 return _disambiguate_candidates(scoped_list, rctx.eff_title, rctx.norm_cwd, self.home)
             return None
 
-        if rctx.stale_hint_fallthrough or (rctx.is_real_darwin and rctx.window_pid > 0):
+        if (
+            rctx.stale_hint_fallthrough
+            or not rctx.allow_unscoped_fallback
+            or (rctx.is_real_darwin and rctx.window_pid > 0)
+        ):
             return None
 
         if rctx.is_real_darwin:
@@ -2674,17 +2702,21 @@ class SessionTracker:
                 if pinned_tmux_target is not None:
                     rctx.active_target = pinned_tmux_target
                 elif allow_unscoped_fallback or rctx.norm_tty:
+                    eff_allowed_ttys: Collection[str] | None = (
+                        rctx.darwin_win_tab_ttys
+                        if len(rctx.darwin_win_tab_ttys) > 1
+                        else ((rctx.norm_tty,) if (not allow_unscoped_fallback and rctx.norm_tty) else None)
+                    )
+                    eff_allowed_pids: Collection[int] | None = (
+                        rctx.darwin_win_desc_pids if len(rctx.darwin_win_tab_ttys) > 1 else None
+                    )
                     rctx.active_target = self._select_active_tmux_target(
                         tmux_snap,
                         window_title,
                         window_tty=rctx.norm_tty,
                         window_pid=window_pid,
-                        allowed_client_ttys=(
-                            rctx.darwin_win_tab_ttys if len(rctx.darwin_win_tab_ttys) > 1 else None
-                        ),
-                        allowed_client_pids=(
-                            rctx.darwin_win_desc_pids if len(rctx.darwin_win_tab_ttys) > 1 else None
-                        ),
+                        allowed_client_ttys=eff_allowed_ttys,
+                        allowed_client_pids=eff_allowed_pids,
                     )
 
                 rctx.outer_hint_owned_by_tmux = bool(
@@ -2756,17 +2788,21 @@ class SessionTracker:
                 if not orig_tmux_pane and (
                     rctx.stale_hint_fallthrough or rctx.norm_tty or len(rctx.darwin_win_tab_ttys) > 1
                 ):
+                    eff_allowed_ttys2: Collection[str] | None = (
+                        rctx.darwin_win_tab_ttys
+                        if len(rctx.darwin_win_tab_ttys) > 1
+                        else ((rctx.norm_tty,) if (not allow_unscoped_fallback and rctx.norm_tty) else None)
+                    )
+                    eff_allowed_pids2: Collection[int] | None = (
+                        rctx.darwin_win_desc_pids if len(rctx.darwin_win_tab_ttys) > 1 else None
+                    )
                     rctx.active_target = self._select_active_tmux_target(
                         tmux_snap,
                         rctx.eff_title,
                         window_tty=rctx.norm_tty,
                         window_pid=window_pid,
-                        allowed_client_ttys=(
-                            rctx.darwin_win_tab_ttys if len(rctx.darwin_win_tab_ttys) > 1 else None
-                        ),
-                        allowed_client_pids=(
-                            rctx.darwin_win_desc_pids if len(rctx.darwin_win_tab_ttys) > 1 else None
-                        ),
+                        allowed_client_ttys=eff_allowed_ttys2,
+                        allowed_client_pids=eff_allowed_pids2,
                     )
 
                 rctx.tty_matches_tmux_client = bool(

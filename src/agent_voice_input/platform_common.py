@@ -43,6 +43,11 @@ class ForegroundWindow:
     page_url: str = ""
     origin_drifted: bool = False
     tty_ambiguous: bool = False
+    # macOS multi-instance Ghostty metadata (not part of foreground_identity_matches).
+    # app_instances == 0 means unknown (no shim / legacy probe).
+    # ghostty_window_fallback is granted locally only after verified not_frontmost + live recheck.
+    app_instances: int = 0
+    ghostty_window_fallback: bool = False
 
     @property
     def app_name(self) -> str:

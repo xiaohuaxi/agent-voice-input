@@ -27,7 +27,9 @@ from agent_voice_input.platform_common import (
     PasteOutcome,
 )
 from agent_voice_input.platform_linux import LinuxPlatform, _generate_sine_pcm16
-from agent_voice_input.platform_macos import MacOSPlatform, _FrontmostProbeResult
+from agent_voice_input.platform_macos import MacOSPlatform, _APPLE_SEP, _FrontmostProbeResult
+from agent_voice_input._tmux import TmuxClientInfo, TmuxPaneInfo, TmuxServerSnapshot
+from agent_voice_input.session_ctx import SessionTracker
 from agent_voice_input.platform_wsl import WslPlatform
 from agent_voice_input.refiner_core import RefinerResult
 
@@ -1741,6 +1743,359 @@ class TestCaptureLaneB1(unittest.TestCase):
                     self.assertIsNotNone(seen_tok[0])
             finally:
                 d.close()
+
+    def test_p1_d_macos_ghostty_secondary_instance_windowless_ipc_and_hotkey_degrade_safely(self) -> None:
+        """P1-D: verified multi-instance Ghostty P2 degrades to Cmd+V without drifting; unavailable/mismatch still fails closed."""
+        with tempfile.TemporaryDirectory(prefix="avi-b1-p1d-") as td:
+            tmp = Path(td)
+            env = {"HOME": str(tmp), "AGENT_VOICE_INPUT_SWIFTC": "none", "GROQ_API_KEY": "gsk_test"}
+            cfg = Config()
+            cfg.audio.beep = False
+            cfg.hotkey.debounce_ms = 0
+            cfg.hotkey.scope = "all"
+            wav_bytes = _make_valid_wav()
+            gate_ok = AudioGateResult(
+                passed=True,
+                reason="ok",
+                wav_bytes=wav_bytes,
+                duration_sec=0.5,
+                voiced_sec=0.4,
+                rms_dbfs=-18.0,
+                gain_db=0.0,
+            )
+
+            p2_probe = _FrontmostProbeResult(
+                process="Ghostty",
+                bundle_id=GHOSTTY_BUNDLE_ID,
+                title="p2-term",
+                pid=902,
+                hwnd=202,
+                from_shim=True,
+                ax_trusted=True,
+                app_instances=2,
+            )
+            p2_ps_rows = [
+                (902, 1, "Ss", "", ["/Applications/Ghostty.app/Contents/MacOS/ghostty"]),
+                (9020, 902, "Ss", "/dev/ttys020", ["/usr/bin/login", "-fp", "dev"]),
+                (9021, 9020, "S+", "/dev/ttys020", ["-zsh"]),
+            ]
+
+            # Subcase 1: Windowless IPC in P2 -> verified not_frontmost + matching recheck -> ghostty_window_fallback=True -> Cmd+V
+            plat1 = MacOSPlatform(cfg, env=env, cache_dir=tmp / "c1")
+            ghostty_direct_calls: list[str] = []
+            paste_rpcs: list[dict[str, Any]] = []
+            plat1._shim_caps = {"paste_clip", "key_state_immediate"}
+            plat1._has_managed_shim = lambda: True  # type: ignore[method-assign]
+            plat1._flush_shim_events = lambda timeout_sec=0.05: True  # type: ignore[method-assign]
+            plat1._query_frontmost_probe = lambda *, deadline=None, cancel_token=None: p2_probe  # type: ignore[method-assign]
+            plat1._run_osascript = lambda args, *, timeout=2.5: mock.Mock(  # type: ignore[method-assign]
+                returncode=0,
+                stdout=_APPLE_SEP.join(["surf-p1", "p1", "/dev/ttys001", str(tmp), "955", "0"]) + "\n",
+                stderr="",
+            )
+            plat1._shim_rpc = lambda payload, **_kw: (  # type: ignore[method-assign]
+                {"ok": True, "hotkey_held": False}
+                if payload.get("cmd") == "key_state"
+                else (paste_rpcs.append(dict(payload)), {"ok": True, "posted": True, "clipboard": True, "reason": "ok", "fg_process": "Ghostty"})[1]
+            )
+            plat1._deliver_to_ghostty_surface = lambda txt, sid, **kw: (ghostty_direct_calls.append(sid), PasteOutcome(False, True, "focus_changed", "Ghostty"))[1]  # type: ignore[method-assign]
+            plat1.start_recording = lambda _rt, **_kw: None  # type: ignore[method-assign]
+            plat1.stop_recording = lambda *, drain=True: (wav_bytes, "avfoundation")  # type: ignore[method-assign]
+
+            d1 = VoiceInputDaemon(
+                cfg,
+                platform=plat1,
+                asr_provider=_StaticASR(),
+                refiner=_PassRefiner(),
+                runtime_dir=tmp / "rt1",
+                env=env,
+            )
+            try:
+                with mock.patch("agent_voice_input.daemon_pipeline.process_wav", return_value=gate_ok), mock.patch.object(
+                    SessionTracker, "_list_darwin_user_ps_rows", return_value=p2_ps_rows
+                ):
+                    r1_s = d1.handle_trigger("toggle", silent_hud=True)
+                    self.assertTrue(r1_s.get("ok"), r1_s)
+                    with d1._lock:
+                        self.assertFalse(d1._origin_win.origin_drifted)
+                        self.assertTrue(d1._origin_win.ghostty_window_fallback)
+                        self.assertEqual(d1._origin_win.surface_id, "")
+                        self.assertEqual(d1._origin_win.hwnd, 202)
+                    r1_e = d1.handle_trigger("toggle", silent_hud=True)
+                    seq1 = r1_e["seq_id"]
+                    dl = time.monotonic() + 3.0
+                    while time.monotonic() < dl and d1.last_result.get("seq_id") != seq1:
+                        time.sleep(0.01)
+                    self.assertEqual(d1.last_result.get("seq_id"), seq1)
+                    self.assertEqual(d1.last_result.get("delivery_status"), "pasted")
+                    self.assertEqual(ghostty_direct_calls, [])
+                    self.assertEqual(len(paste_rpcs), 1)
+                    self.assertEqual(paste_rpcs[0].get("expect_hwnd"), 202)
+            finally:
+                d1.close()
+
+            # Subcase 2: Multi-instance query unavailable (-1743 / timeout) MUST remain fail-closed (origin_drifted=True, clipboard only)
+            plat2 = MacOSPlatform(cfg, env=env, cache_dir=tmp / "c2")
+            clip2: list[str] = []
+            plat2._query_frontmost_probe = lambda *, deadline=None, cancel_token=None: p2_probe  # type: ignore[method-assign]
+            plat2._run_osascript = lambda args, *, timeout=2.5: mock.Mock(  # type: ignore[method-assign]
+                returncode=1, stdout="", stderr="Not authorized (-1743)"
+            )
+            plat2._copy_to_clipboard = lambda txt, **_kw: (clip2.append(txt), True)[1]  # type: ignore[method-assign]
+            plat2.start_recording = lambda _rt, **_kw: None  # type: ignore[method-assign]
+            plat2.stop_recording = lambda *, drain=True: (wav_bytes, "avfoundation")  # type: ignore[method-assign]
+            d2 = VoiceInputDaemon(
+                cfg,
+                platform=plat2,
+                asr_provider=_StaticASR(),
+                refiner=_PassRefiner(),
+                runtime_dir=tmp / "rt2",
+                env=env,
+            )
+            try:
+                with mock.patch("agent_voice_input.daemon_pipeline.process_wav", return_value=gate_ok):
+                    r2_s = d2.handle_trigger("toggle", silent_hud=True)
+                    self.assertTrue(r2_s.get("ok"), r2_s)
+                    with d2._lock:
+                        self.assertTrue(d2._origin_win.origin_drifted)
+                        self.assertFalse(d2._origin_win.ghostty_window_fallback)
+                    r2_e = d2.handle_trigger("toggle", silent_hud=True)
+                    seq2 = r2_e["seq_id"]
+                    dl = time.monotonic() + 3.0
+                    while time.monotonic() < dl and d2.last_result.get("seq_id") != seq2:
+                        time.sleep(0.01)
+                    self.assertEqual(d2.last_result.get("delivery_status"), "copied")
+                    self.assertEqual(clip2, ["hello world"])
+            finally:
+                d2.close()
+
+            # Subcase 3: Shim hotkey event (app_instances=2) on P2 with background P1 sole tmux client
+            #            verifies sync_session receives allow_unscoped_fallback=False and Cmd+V lands on expect_hwnd=202
+            plat3 = MacOSPlatform(cfg, env=env, cache_dir=tmp / "c3")
+            paste_rpcs3: list[dict[str, Any]] = []
+            seen_allow_unscoped: list[bool] = []
+            plat3._shim_caps = {"paste_clip", "key_state_immediate"}
+            plat3._has_managed_shim = lambda: True  # type: ignore[method-assign]
+            plat3._flush_shim_events = lambda timeout_sec=0.05: True  # type: ignore[method-assign]
+            plat3._query_frontmost_probe = lambda *, deadline=None, cancel_token=None: p2_probe  # type: ignore[method-assign]
+            plat3._run_osascript = lambda args, *, timeout=2.5: mock.Mock(  # type: ignore[method-assign]
+                returncode=0,
+                stdout="not_frontmost\n",
+                stderr="",
+            )
+            plat3._shim_rpc = lambda payload, **_kw: (  # type: ignore[method-assign]
+                {"ok": True, "hotkey_held": False}
+                if payload.get("cmd") == "key_state"
+                else (paste_rpcs3.append(dict(payload)), {"ok": True, "posted": True, "clipboard": True, "reason": "ok", "fg_process": "Ghostty"})[1]
+            )
+            plat3.start_recording = lambda _rt, **_kw: None  # type: ignore[method-assign]
+            plat3.stop_recording = lambda *, drain=True: (wav_bytes, "avfoundation")  # type: ignore[method-assign]
+
+            p1_tmux_snap = TmuxServerSnapshot(
+                clients=(
+                    TmuxClientInfo(
+                        client_tty="/dev/ttys001",
+                        session_id="$1",
+                        window_id="@1",
+                        pane_id="%1",
+                        client_pid=1100,
+                        focused=True,
+                        socket_path=str(tmp / "p1.sock"),
+                    ),
+                ),
+                panes=(
+                    TmuxPaneInfo(
+                        session_id="$1",
+                        window_id="@1",
+                        pane_id="%1",
+                        pane_pid=1101,
+                        pane_tty="/dev/ttys009",
+                        pane_title="p1-claude",
+                        current_path=str(tmp / "p1"),
+                        socket_path=str(tmp / "p1.sock"),
+                        window_active=True,
+                        pane_active=True,
+                    ),
+                ),
+            )
+            tracker3 = SessionTracker(home_dir=tmp, runtime_dir=tmp / "rt3", proc_root=None, env=env)
+            orig_sync = tracker3.sync_session
+
+            def _spy_sync(*args: Any, **kwargs: Any) -> Any:
+                seen_allow_unscoped.append(bool(kwargs.get("allow_unscoped_fallback", True)))
+                return orig_sync(*args, **kwargs)
+
+            tracker3.sync_session = _spy_sync  # type: ignore[method-assign]
+            tracker3._probe_tmux = lambda **_kw: p1_tmux_snap  # type: ignore[method-assign]
+            d3 = VoiceInputDaemon(
+                cfg,
+                platform=plat3,
+                asr_provider=_StaticASR(),
+                refiner=_PassRefiner(),
+                tracker=tracker3,
+                runtime_dir=tmp / "rt3",
+                env=env,
+            )
+            try:
+                with mock.patch("agent_voice_input.daemon_pipeline.process_wav", return_value=gate_ok), mock.patch.object(
+                    SessionTracker, "_list_darwin_user_ps_rows", return_value=p2_ps_rows
+                ):
+                    d3._on_platform_event({
+                        "event": "toggle",
+                        "hwnd": 202,
+                        "process": "Ghostty",
+                        "bundle_id": GHOSTTY_BUNDLE_ID,
+                        "pid": 902,
+                        "title": "p2-term",
+                        "ax_trusted": True,
+                        "app_instances": 2,
+                    })
+                    dl = time.monotonic() + 3.0
+                    while time.monotonic() < dl:
+                        with d3._lock:
+                            if d3._recording_active:
+                                break
+                        time.sleep(0.01)
+                    d3._on_platform_event({
+                        "event": "toggle",
+                        "hwnd": 202,
+                        "process": "Ghostty",
+                        "bundle_id": GHOSTTY_BUNDLE_ID,
+                        "pid": 902,
+                        "title": "p2-term",
+                        "ax_trusted": True,
+                        "app_instances": 2,
+                    })
+                    dl = time.monotonic() + 3.0
+                    while time.monotonic() < dl and not d3.last_result.get("delivery_status"):
+                        time.sleep(0.01)
+                    self.assertEqual(d3.last_result.get("delivery_status"), "pasted")
+                    self.assertEqual(seen_allow_unscoped, [False])
+                    self.assertEqual(len(paste_rpcs3), 1)
+                    self.assertEqual(paste_rpcs3[0].get("expect_hwnd"), 202)
+            finally:
+                d3.close()
+
+            # Subcase 4 (P0-1): Daemon launched inside P1's $TMUX; native hotkey in P2 (app_instances=2)
+            #            when Ghostty AppleScript is denied (-1743) OR times out (None) MUST mark
+            #            origin_drifted=True, skip session sync, skip $TMUX paste-buffer, and keep clipboard only.
+            for label, osa_res in (
+                ("automation_denied", mock.Mock(returncode=1, stdout="", stderr="Not authorized (-1743)")),
+                ("timeout", None),
+            ):
+                p1_sock4 = str(tmp / f"p1-{label}.sock")
+                env4 = {**env, "TMUX": f"{p1_sock4},100,0", "TMUX_PANE": "%1"}
+                plat4 = MacOSPlatform(cfg, env=env4, cache_dir=tmp / f"c4-{label}")
+                tmux_calls4: list[dict[str, Any]] = []
+                paste_rpcs4: list[dict[str, Any]] = []
+                sync_calls4: list[dict[str, Any]] = []
+                clip4: list[str] = []
+                plat4._shim_caps = {"paste_clip", "key_state_immediate"}
+                plat4._has_managed_shim = lambda: True  # type: ignore[method-assign]
+                plat4._flush_shim_events = lambda timeout_sec=0.05: True  # type: ignore[method-assign]
+                plat4._query_frontmost_probe = lambda *, deadline=None, cancel_token=None: p2_probe  # type: ignore[method-assign]
+                plat4._run_osascript = lambda args, *, timeout=2.5, _r=osa_res: _r  # type: ignore[method-assign]
+                plat4._resolve_tmux_exe = lambda: "/opt/homebrew/bin/tmux"  # type: ignore[method-assign]
+                plat4._deliver_via_tmux_buffer = lambda *a, **kw: (tmux_calls4.append(dict(kw)), True)[1]  # type: ignore[method-assign]
+                plat4._shim_rpc = lambda payload, **_kw: (  # type: ignore[method-assign]
+                    {"ok": True, "hotkey_held": False}
+                    if payload.get("cmd") == "key_state"
+                    else (
+                        (clip4.append(str(payload.get("text") or "")), {"ok": True, "posted": False, "clipboard": True, "reason": "clipboard_only"})[1]
+                        if payload.get("force_clipboard_only")
+                        else (paste_rpcs4.append(dict(payload)), {"ok": True, "posted": True, "clipboard": True, "reason": "ok"})[1]
+                    )
+                )
+                plat4.start_recording = lambda _rt, **_kw: None  # type: ignore[method-assign]
+                plat4.stop_recording = lambda *, drain=True: (wav_bytes, "avfoundation")  # type: ignore[method-assign]
+
+                tracker4 = SessionTracker(home_dir=tmp, runtime_dir=tmp / f"rt4-{label}", proc_root=None, env=env4)
+                tracker4.sync_session = lambda *a, **kw: (sync_calls4.append(dict(kw)), None)[1]  # type: ignore[method-assign]
+                d4 = VoiceInputDaemon(
+                    cfg,
+                    platform=plat4,
+                    asr_provider=_StaticASR(),
+                    refiner=_PassRefiner(),
+                    tracker=tracker4,
+                    runtime_dir=tmp / f"rt4-{label}",
+                    env=env4,
+                )
+                try:
+                    with mock.patch("agent_voice_input.daemon_pipeline.process_wav", return_value=gate_ok):
+                        d4._on_platform_event({
+                            "event": "toggle",
+                            "hwnd": 202,
+                            "process": "Ghostty",
+                            "bundle_id": GHOSTTY_BUNDLE_ID,
+                            "pid": 902,
+                            "title": "p2-term",
+                            "ax_trusted": True,
+                            "app_instances": 2,
+                        })
+                        dl = time.monotonic() + 3.0
+                        while time.monotonic() < dl:
+                            with d4._lock:
+                                if d4._recording_active and d4._origin_win.origin_drifted:
+                                    break
+                            time.sleep(0.01)
+                        with d4._lock:
+                            self.assertTrue(d4._origin_win.origin_drifted, label)
+                            self.assertFalse(d4._origin_win.ghostty_window_fallback, label)
+                        d4._on_platform_event({
+                            "event": "toggle",
+                            "hwnd": 202,
+                            "process": "Ghostty",
+                            "bundle_id": GHOSTTY_BUNDLE_ID,
+                            "pid": 902,
+                            "title": "p2-term",
+                            "ax_trusted": True,
+                            "app_instances": 2,
+                        })
+                        dl = time.monotonic() + 3.0
+                        while time.monotonic() < dl and not d4.last_result.get("delivery_status"):
+                            time.sleep(0.01)
+                        self.assertEqual(d4.last_result.get("delivery_status"), "copied", label)
+                        self.assertEqual(sync_calls4, [], f"{label}: drifted origin must not bind session")
+                        self.assertEqual(tmux_calls4, [], f"{label}: drifted origin must not write to $TMUX")
+                        self.assertEqual(paste_rpcs4, [], f"{label}: drifted origin must not post Cmd+V")
+                        self.assertEqual(clip4, ["hello world"], label)
+                finally:
+                    d4.close()
+
+            # Subcase 5 (P1-2): Windowless IPC lightweight origin preserves probe GUI PID when
+            #            single-instance Ghostty terminal query returns terminal.pid == 0.
+            plat5 = MacOSPlatform(cfg, env=env, cache_dir=tmp / "c5")
+            p1_probe = _FrontmostProbeResult(
+                process="Ghostty",
+                bundle_id=GHOSTTY_BUNDLE_ID,
+                title="",
+                pid=901,
+                hwnd=101,
+                from_shim=True,
+                ax_trusted=True,
+                app_instances=1,
+            )
+            plat5._query_frontmost_probe = lambda *, deadline=None, cancel_token=None: p1_probe  # type: ignore[method-assign]
+            plat5._run_osascript = lambda args, *, timeout=2.5: mock.Mock(  # type: ignore[method-assign]
+                returncode=0,
+                stdout=_APPLE_SEP.join(["surf-p1", "zsh", "/dev/ttys001", str(tmp), "0", "1"]) + "\n",
+                stderr="",
+            )
+            d5 = VoiceInputDaemon(
+                cfg,
+                platform=plat5,
+                asr_provider=_StaticASR(),
+                refiner=_PassRefiner(),
+                runtime_dir=tmp / "rt5",
+                env=env,
+            )
+            try:
+                sampled5 = d5._capture_lightweight_origin_window(timeout_sec=1.0)
+                self.assertFalse(sampled5.origin_drifted)
+                self.assertEqual(sampled5.surface_id, "surf-p1")
+                self.assertEqual(sampled5.pid, 901)
+            finally:
+                d5.close()
 
 
 if __name__ == "__main__":

@@ -45,7 +45,9 @@ from agent_voice_input.platform_macos import (  # noqa: E402
     MacOSPlatform,
     SHIM_SCHEMA_VERSION,
     _APPLE_SEP,
+    _FrontmostProbeResult,
     _GHOSTTY_INPUT_SCRIPT,
+    _GHOSTTY_QUERY_SCRIPT,
     _TERMINAL_QUERY_SCRIPT,
     _summarize_osascript_error,
     check_macos_clt_ready,
@@ -70,6 +72,7 @@ from agent_voice_input._tmux import (  # noqa: E402
     probe_tmux_snapshot,
     resolve_tmux_bin,
 )
+from agent_voice_input.control_ipc import _window_from_mapping  # noqa: E402
 from agent_voice_input.ffmpeg_recorder import FfmpegWavRecorder  # noqa: E402
 from agent_voice_input.platform_common import PasteOutcome  # noqa: E402
 from agent_voice_input.platform_wsl import (  # noqa: E402
@@ -211,7 +214,7 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
                         return subprocess.CompletedProcess(cmd, 0, out + "\n", "")
                     if "focused terminal of selected tab of front window" in script and "on run argv" not in script:
                         out = _APPLE_SEP.join(
-                            ["surface-split-A", "codex [#12345678]", "/dev/ttys016", "/Users/test/proj", "955"]
+                            ["surface-split-A", "codex [#12345678]", "/dev/ttys016", "/Users/test/proj", "955", "1"]
                         )
                         return subprocess.CompletedProcess(cmd, 0, out + "\n", "")
                     if "on run argv" in script:
@@ -261,7 +264,9 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
                     tracker=tracker,
                 )
                 try:
-                    shim_hint = ForegroundWindow(hwnd=0, process="Ghostty", title="", bundle_id=GHOSTTY_BUNDLE_ID, pid=901)
+                    shim_hint = ForegroundWindow(
+                        hwnd=0, process="Ghostty", title="", bundle_id=GHOSTTY_BUNDLE_ID, pid=901, app_instances=1
+                    )
                     r_start = daemon.handle_trigger("toggle", shim_hint)
                     self.assertTrue(r_start["ok"])
                     probe_dl = time.monotonic() + 2.0
@@ -844,7 +849,7 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
                     if "focused terminal of selected tab of front window" in script:
                         if not ghostty_query_enabled[0]:
                             return subprocess.CompletedProcess(cmd, 1, "", "appleevents disabled (-1743)")
-                        out = _APPLE_SEP.join(["surf-other-split", "claude [#11111111]", "/dev/ttys020", str(tmp), "789"])
+                        out = _APPLE_SEP.join(["surf-other-split", "claude [#11111111]", "/dev/ttys020", str(tmp), "789", "1"])
                         return subprocess.CompletedProcess(cmd, 0, out + "\n", "")
                     if "first process whose frontmost is true" in script and "character id 31" in script:
                         return subprocess.CompletedProcess(cmd, 0, _APPLE_SEP.join(["Ghostty", GHOSTTY_BUNDLE_ID, "700", ""]) + "\n", "")
@@ -856,7 +861,14 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
                 "agent_voice_input.platform_macos.subprocess.run", side_effect=fake_ghostty_fallback
             ):
                 plat_fb = MacOSPlatform(Config(), env=env, cache_dir=tmp / "cache")
-                fg_fb = plat_fb.get_foreground_window()
+                # Unknown instance count (no shim, app_instances==0) + -1743 fails closed
+                fg_unknown_fail = plat_fb.get_foreground_window()
+                self.assertTrue(fg_unknown_fail.origin_drifted)
+                self.assertEqual(fg_unknown_fail.surface_id, "")
+                # Known single-instance Ghostty (app_instances==1) + -1743 fetches AXTitle and falls back to Cmd+V
+                single_hint = ForegroundWindow(0, "Ghostty", "", GHOSTTY_BUNDLE_ID, pid=700, app_instances=1)
+                fg_fb = plat_fb.get_foreground_window(hint=single_hint)
+                self.assertFalse(fg_fb.origin_drifted)
                 self.assertEqual(fg_fb.surface_id, "")
                 self.assertEqual(fg_fb.title, "claude [#11111111]")
                 self.assertEqual(fg_fb.pid, 700)
@@ -1033,7 +1045,7 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
                     if script == _GHOSTTY_INPUT_SCRIPT:
                         return subprocess.CompletedProcess(cmd, 0, "ok\n", "")
                     if "focused terminal" in script:
-                        out = _APPLE_SEP.join(["surf-alpha", "zsh", "/dev/ttys021", str(proj_a), "4101"])
+                        out = _APPLE_SEP.join(["surf-alpha", "zsh", "/dev/ttys021", str(proj_a), "4101", "1"])
                         return subprocess.CompletedProcess(cmd, 0, out + "\n", "")
                     out = _APPLE_SEP.join(["Ghostty", GHOSTTY_BUNDLE_ID, "676", "zsh"])
                     return subprocess.CompletedProcess(cmd, 0, out + "\n", "")
@@ -4181,7 +4193,7 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
                         ghostty_injected.append((target_sid, payload))
                     return subprocess.CompletedProcess(cmd, 0, ghostty_verdict[0] + "\n", "")
                 if "focused terminal of selected tab of front window" in script:
-                    out = _APPLE_SEP.join([cur_surface[0], "codex", "/dev/ttys011", "/tmp/proj", "950"])
+                    out = _APPLE_SEP.join([cur_surface[0], "codex", "/dev/ttys011", "/tmp/proj", "950", "1"])
                     return subprocess.CompletedProcess(cmd, 0, out + "\n", "")
                 if 'tell application "System Events"' in script:
                     return subprocess.CompletedProcess(cmd, 0, _APPLE_SEP.join(cur_front_app) + "\n", "")
@@ -5995,6 +6007,908 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
                 self.assertEqual(paste_rpcs, [])
                 self.assertEqual([r.get("text") for r in clip_only_rpcs], ["异常兜底文本"])
                 self.assertEqual(copied, [])
+            finally:
+                plat.close()
+
+    def test_ghostty_multi_instance_query_verdict_and_single_instance_zero_regression(self) -> None:
+        """Query verdict parsing distinguishes ok_front/not_frontmost/ok_unknown/unavailable while single-instance stays unchanged."""
+        self.assertIn("frontmost", _GHOSTTY_QUERY_SCRIPT)
+        self.assertIn("-1743", _GHOSTTY_QUERY_SCRIPT)
+
+        with tempfile.TemporaryDirectory(prefix="avi-ghostty-q-") as td:
+            tmp = Path(td)
+            env = {"HOME": str(tmp), "AGENT_VOICE_INPUT_SWIFTC": "none"}
+            cfg = Config()
+            cfg.audio.beep = False
+            plat = MacOSPlatform(cfg, env=env, cache_dir=tmp / "cache")
+            try:
+                # 1. Verdict matrix for _query_ghostty_terminal_ex and legacy _query_ghostty_terminal
+                out_front = _APPLE_SEP.join(["surf-1", "zsh", "/dev/ttys001", str(tmp), "701", "1"]) + "\n"
+                with mock.patch.object(plat, "_run_osascript", return_value=subprocess.CompletedProcess(["osascript"], 0, out_front, "")):
+                    verdict, info = plat._query_ghostty_terminal_ex()
+                    self.assertEqual(verdict, "ok_front")
+                    self.assertEqual(info, ("surf-1", "zsh", "/dev/ttys001", str(tmp), 701))
+                    self.assertEqual(plat._query_ghostty_terminal(), info)
+
+                out_back = _APPLE_SEP.join(["surf-1", "zsh", "/dev/ttys001", str(tmp), "701", "0"]) + "\n"
+                with mock.patch.object(plat, "_run_osascript", return_value=subprocess.CompletedProcess(["osascript"], 0, out_back, "")):
+                    verdict, info = plat._query_ghostty_terminal_ex()
+                    self.assertEqual(verdict, "not_frontmost")
+                    self.assertEqual(info, ("surf-1", "zsh", "/dev/ttys001", str(tmp), 701))
+                    self.assertIsNone(plat._query_ghostty_terminal())
+
+                with mock.patch.object(plat, "_run_osascript", return_value=subprocess.CompletedProcess(["osascript"], 0, "not_frontmost\n", "")):
+                    verdict, info = plat._query_ghostty_terminal_ex()
+                    self.assertEqual(verdict, "not_frontmost")
+                    self.assertIsNone(info)
+                    self.assertIsNone(plat._query_ghostty_terminal())
+
+                out_legacy5 = _APPLE_SEP.join(["surf-5", "codex", "/dev/ttys005", str(tmp), "705"]) + "\n"
+                with mock.patch.object(plat, "_run_osascript", return_value=subprocess.CompletedProcess(["osascript"], 0, out_legacy5, "")):
+                    verdict, info = plat._query_ghostty_terminal_ex()
+                    self.assertEqual(verdict, "ok_unknown")
+                    self.assertEqual(info, ("surf-5", "codex", "/dev/ttys005", str(tmp), 705))
+                    self.assertEqual(plat._query_ghostty_terminal(), info)
+
+                for bad_res in (
+                    None,
+                    subprocess.CompletedProcess(["osascript"], 1, "", "Not authorized (-1743)"),
+                    subprocess.CompletedProcess(["osascript"], 0, "\n", ""),
+                    subprocess.CompletedProcess(["osascript"], 0, _APPLE_SEP.join(["", "zsh", "", "", "0", "1"]) + "\n", ""),
+                ):
+                    with mock.patch.object(plat, "_run_osascript", return_value=bad_res):
+                        verdict, info = plat._query_ghostty_terminal_ex()
+                        self.assertEqual(verdict, "unavailable")
+                        self.assertIsNone(info)
+
+                # 2. Single-instance Ghostty (app_instances == 1) zero regression:
+                #    Even if frontmost flips to "0" before query completes, single instance accepts surface,
+                #    makes ZERO extra probe recheck RPCs, and never scans Darwin ps rows.
+                probe_calls = [0]
+
+                def _single_probe(*, deadline=None, cancel_token=None):
+                    del deadline, cancel_token
+                    probe_calls[0] += 1
+                    return _FrontmostProbeResult(
+                        process="Ghostty",
+                        bundle_id=GHOSTTY_BUNDLE_ID,
+                        title="",
+                        pid=901,
+                        hwnd=101,
+                        from_shim=True,
+                        ax_trusted=True,
+                        app_instances=1,
+                    )
+
+                with mock.patch.object(plat, "_query_frontmost_probe", side_effect=_single_probe), mock.patch.object(
+                    plat, "_run_osascript", return_value=subprocess.CompletedProcess(["osascript"], 0, out_back, "")
+                ), mock.patch.object(SessionTracker, "_list_darwin_user_ps_rows", side_effect=AssertionError("ps must not run for single-instance")):
+                    fg1 = plat.get_foreground_window()
+                self.assertEqual(probe_calls[0], 1)
+                self.assertEqual(fg1.surface_id, "surf-1")
+                self.assertEqual(fg1.pid, 701)
+                self.assertEqual(fg1.app_instances, 1)
+                self.assertFalse(fg1.ghostty_window_fallback)
+
+                # 3. _window_from_mapping & shim fg_window app_instances parsing (and external fallback flag ignored)
+                w_ok = _window_from_mapping({
+                    "hwnd": 202,
+                    "process": "Ghostty",
+                    "bundle_id": GHOSTTY_BUNDLE_ID,
+                    "pid": 902,
+                    "app_instances": 2,
+                    "ghostty_window_fallback": True,
+                })
+                self.assertEqual(w_ok.app_instances, 2)
+                self.assertFalse(w_ok.ghostty_window_fallback)
+                self.assertEqual(_window_from_mapping({"process": "Ghostty", "app_instances": True}).app_instances, 0)
+                self.assertEqual(_window_from_mapping({"process": "Ghostty", "app_instances": "bad"}).app_instances, 0)
+                self.assertEqual(_window_from_mapping({"process": "Ghostty"}).app_instances, 0)
+
+                with mock.patch.object(plat, "_has_managed_shim", return_value=True), mock.patch.object(
+                    plat,
+                    "_shim_rpc",
+                    return_value={
+                        "ok": True,
+                        "hwnd": 202,
+                        "process": "Ghostty",
+                        "bundle_id": GHOSTTY_BUNDLE_ID,
+                        "pid": 902,
+                        "title": "p2-win",
+                        "ax_trusted": True,
+                        "app_instances": 2,
+                    },
+                ):
+                    pr = plat._query_frontmost_probe()
+                self.assertEqual(pr.app_instances, 2)
+                self.assertEqual(pr.hwnd, 202)
+                self.assertEqual(pr.title, "p2-win")
+            finally:
+                plat.close()
+
+    def test_ghostty_multi_instance_p2_fallback_blocks_p1_tmux_and_uses_cmd_v(self) -> None:
+        """Multi-instance P2 not_frontmost degrades cleanly to expect_hwnd Cmd+V and blocks P1/daemon $TMUX cross-talk."""
+        with tempfile.TemporaryDirectory(prefix="avi-ghostty-p2-") as td:
+            tmp = Path(td)
+            p1_sock = str(tmp / "tmux-p1.sock")
+            env = {
+                "HOME": str(tmp),
+                "AGENT_VOICE_INPUT_SWIFTC": "none",
+                "TMUX": f"{p1_sock},100,0",
+                "TMUX_PANE": "%1",
+            }
+            cfg = Config()
+            cfg.audio.beep = False
+            plat = MacOSPlatform(cfg, env=env, cache_dir=tmp / "cache")
+            try:
+                p1_snap = TmuxServerSnapshot(
+                    clients=(
+                        TmuxClientInfo(
+                            client_tty="/dev/ttys001",
+                            session_id="$1",
+                            window_id="@1",
+                            pane_id="%1",
+                            client_pid=1100,
+                            focused=True,
+                            socket_path=p1_sock,
+                        ),
+                    ),
+                    panes=(
+                        TmuxPaneInfo(
+                            session_id="$1",
+                            window_id="@1",
+                            pane_id="%1",
+                            pane_pid=1101,
+                            pane_tty="/dev/ttys009",
+                            pane_title="p1-tmux-pane",
+                            current_path=str(tmp / "p1"),
+                            socket_path=p1_sock,
+                            window_active=True,
+                            pane_active=True,
+                        ),
+                    ),
+                )
+                plat._tmux_probe_fn = lambda: p1_snap
+                p1_back_out = _APPLE_SEP.join(["surf-p1", "p1-zsh", "/dev/ttys001", str(tmp / "p1"), "1100", "0"]) + "\n"
+
+                # P2 GUI process (902) was launched from P1's shell (/dev/ttys001) and owns single tab /dev/ttys020!
+                p2_single_ps_rows = [
+                    (901, 1, "Ss", "", ["/Applications/Ghostty.app/Contents/MacOS/ghostty"]),
+                    (1100, 901, "S+", "/dev/ttys001", ["tmux", "attach"]),
+                    (902, 1100, "Ss", "/dev/ttys001", ["/Applications/Ghostty.app/Contents/MacOS/ghostty"]),
+                    (9020, 902, "Ss", "/dev/ttys020", ["/usr/bin/login", "-fp", "dev"]),
+                    (9021, 9020, "S+", "/dev/ttys020", ["-zsh"]),
+                ]
+                p2_probe = _FrontmostProbeResult(
+                    process="Ghostty",
+                    bundle_id=GHOSTTY_BUNDLE_ID,
+                    title="p2-proj — zsh",
+                    pid=902,
+                    hwnd=202,
+                    from_shim=True,
+                    ax_trusted=True,
+                    app_instances=2,
+                )
+
+                paste_rpcs: list[dict[str, Any]] = []
+                ghostty_input_calls: list[list[str]] = []
+                tmux_deliver_calls: list[dict[str, Any]] = []
+                tmux_title_calls: list[str] = []
+
+                def _fake_shim_rpc(payload: dict[str, Any], **_kw: Any) -> dict[str, Any]:
+                    cmd = payload.get("cmd")
+                    if cmd == "key_state":
+                        return {"ok": True, "hotkey_held": False}
+                    if cmd == "paste_cmd_v":
+                        paste_rpcs.append(dict(payload))
+                        if payload.get("force_clipboard_only"):
+                            return {"ok": True, "posted": False, "clipboard": True, "reason": "clipboard_only"}
+                        return {"ok": True, "posted": True, "clipboard": True, "reason": "ok", "fg_process": "Ghostty"}
+                    return {"ok": True}
+
+                def _fake_osascript(args: list[str], *, timeout: float = 2.5):
+                    del timeout
+                    script = args[1] if len(args) > 1 else ""
+                    if "on run argv" in script:
+                        ghostty_input_calls.append(list(args))
+                        return subprocess.CompletedProcess(["osascript"], 0, "not_frontmost\n", "")
+                    return subprocess.CompletedProcess(["osascript"], 0, p1_back_out, "")
+
+                plat._shim_caps = {"paste_clip", "key_state_immediate"}
+                with mock.patch.object(plat, "_has_managed_shim", return_value=True), mock.patch.object(
+                    plat, "_shim_rpc", side_effect=_fake_shim_rpc
+                ), mock.patch.object(plat, "_flush_shim_events", return_value=True), mock.patch.object(
+                    plat, "_query_frontmost_probe", return_value=p2_probe
+                ), mock.patch.object(plat, "_run_osascript", side_effect=_fake_osascript), mock.patch.object(
+                    plat, "_resolve_tmux_exe", return_value="/opt/homebrew/bin/tmux"
+                ), mock.patch.object(
+                    plat, "_append_tmux_pane_title", side_effect=lambda title, *a, **kw: (tmux_title_calls.append(title), title)[1]
+                ), mock.patch.object(
+                    plat, "_deliver_via_tmux_buffer", side_effect=lambda *a, **kw: (tmux_deliver_calls.append(dict(kw)), True)[1]
+                ), mock.patch.object(
+                    SessionTracker, "_list_darwin_user_ps_rows", return_value=p2_single_ps_rows
+                ):
+                    origin_p2 = plat.get_foreground_window()
+                    self.assertTrue(origin_p2.ghostty_window_fallback)
+                    self.assertFalse(origin_p2.origin_drifted)
+                    self.assertEqual(origin_p2.surface_id, "")
+                    self.assertEqual(origin_p2.cwd, "")
+                    self.assertEqual(origin_p2.pid, 902)
+                    self.assertEqual(origin_p2.hwnd, 202)
+                    self.assertEqual(origin_p2.tty, "/dev/ttys020")
+                    self.assertFalse(origin_p2.tty_ambiguous)
+                    self.assertEqual(origin_p2.tmux_pane, "")
+                    self.assertEqual(origin_p2.title, "p2-proj — zsh")
+                    self.assertEqual(tmux_title_calls, [])
+
+                    # Delivery MUST bypass $TMUX & attached tmux & Ghostty surface script, and use paste_cmd_v(expect_hwnd=202)
+                    out = plat.deliver_text("hello p2", seq_id=1, origin_window=origin_p2)
+                    self.assertTrue(out.pasted)
+                    self.assertEqual(out.reason, "ok")
+                    self.assertEqual(ghostty_input_calls, [])
+                    self.assertEqual(tmux_deliver_calls, [])
+                    self.assertEqual(len(paste_rpcs), 1)
+                    self.assertEqual(paste_rpcs[0].get("expect_hwnd"), 202)
+                    self.assertEqual(paste_rpcs[0].get("expect_bundle_id"), GHOSTTY_BUNDLE_ID)
+
+                    # Even if P2 itself runs a tmux client on /dev/ttys020, window-level fallback STILL uses paste_cmd_v
+                    p2_and_p1_snap = TmuxServerSnapshot(
+                        clients=(
+                            *p1_snap.clients,
+                            TmuxClientInfo(
+                                client_tty="/dev/ttys020",
+                                session_id="$2",
+                                window_id="@2",
+                                pane_id="%2",
+                                client_pid=9021,
+                                focused=True,
+                                socket_path=p1_sock,
+                            ),
+                        ),
+                        panes=(
+                            *p1_snap.panes,
+                            TmuxPaneInfo(
+                                session_id="$2",
+                                window_id="@2",
+                                pane_id="%2",
+                                pane_pid=9022,
+                                pane_tty="/dev/ttys025",
+                                pane_title="p2-tmux",
+                                current_path=str(tmp / "p2"),
+                                socket_path=p1_sock,
+                                window_active=True,
+                                pane_active=True,
+                            ),
+                        ),
+                    )
+                    plat._tmux_probe_fn = lambda: p2_and_p1_snap
+                    paste_rpcs.clear()
+                    out_p2_tmux = plat.deliver_text("hello p2 tmux", seq_id=2, origin_window=origin_p2)
+                    self.assertTrue(out_p2_tmux.pasted)
+                    self.assertEqual(tmux_deliver_calls, [])
+                    self.assertEqual(len(paste_rpcs), 1)
+                    self.assertEqual(paste_rpcs[0].get("expect_hwnd"), 202)
+
+                # Multi-PTY P2 sets tty_ambiguous=True, tty="", and _resolve_window_tmux_target returns empty even with $TMUX
+                p2_multi_ps_rows = [
+                    *p2_single_ps_rows,
+                    (9030, 902, "Ss", "/dev/ttys021", ["/usr/bin/login", "-fp", "dev"]),
+                    (9031, 9030, "S+", "/dev/ttys021", ["-zsh"]),
+                ]
+                with mock.patch.object(plat, "_query_frontmost_probe", return_value=p2_probe), mock.patch.object(
+                    plat, "_run_osascript", side_effect=_fake_osascript
+                ), mock.patch.object(SessionTracker, "_list_darwin_user_ps_rows", return_value=p2_multi_ps_rows):
+                    fg_multi = plat.get_foreground_window()
+                self.assertTrue(fg_multi.ghostty_window_fallback)
+                self.assertTrue(fg_multi.tty_ambiguous)
+                self.assertEqual(fg_multi.tty, "")
+                self.assertEqual(plat._resolve_window_tmux_target(fg_multi), ("", ""))
+
+                # Focus drift checks: switching from P2 to P1 (hwnd 101), Safari, shim disconnect (hwnd=0),
+                # or AXTitle change inside multi-tab P2 all fail closed to clipboard!
+                for drift_fg in (
+                    ForegroundWindow(101, "Ghostty", "p1-zsh", GHOSTTY_BUNDLE_ID, surface_id="surf-p1", pid=1100, app_instances=2),
+                    ForegroundWindow(303, "Safari", "Docs", "com.apple.Safari", pid=500),
+                    ForegroundWindow(0, "Ghostty", "p2-proj — zsh", GHOSTTY_BUNDLE_ID, surface_id="surf-p1", tty="/dev/ttys001", pid=1100),
+                ):
+                    self.assertTrue(plat._is_focus_drifted(origin_p2, drift_fg), f"expected drift for {drift_fg}")
+
+                fg_multi_other_tab = ForegroundWindow(
+                    202,
+                    "Ghostty",
+                    "other-tab — vim",
+                    GHOSTTY_BUNDLE_ID,
+                    pid=902,
+                    ax_trusted=True,
+                    tty_ambiguous=True,
+                    app_instances=2,
+                    ghostty_window_fallback=True,
+                )
+                self.assertTrue(plat._is_focus_drifted(fg_multi, fg_multi_other_tab))
+            finally:
+                plat.close()
+
+    def test_ghostty_multi_instance_races_and_origin_resolution_conflict_rules(self) -> None:
+        """P2->P1 races drift instead of splicing P1 surface; origin_resolution_conflicted respects PID & AXTitle rules."""
+        with tempfile.TemporaryDirectory(prefix="avi-ghostty-race-") as td:
+            tmp = Path(td)
+            env = {"HOME": str(tmp), "AGENT_VOICE_INPUT_SWIFTC": "none"}
+            cfg = Config()
+            cfg.audio.beep = False
+            plat = MacOSPlatform(cfg, env=env, cache_dir=tmp / "cache")
+            try:
+                hint_p2 = ForegroundWindow(
+                    hwnd=202,
+                    process="Ghostty",
+                    title="p2-proj — zsh",
+                    bundle_id=GHOSTTY_BUNDLE_ID,
+                    pid=902,
+                    ax_trusted=True,
+                    app_instances=2,
+                )
+                probe_p1 = _FrontmostProbeResult(
+                    process="Ghostty",
+                    bundle_id=GHOSTTY_BUNDLE_ID,
+                    title="p1-proj — zsh",
+                    pid=901,
+                    hwnd=101,
+                    from_shim=True,
+                    ax_trusted=True,
+                    app_instances=2,
+                )
+                p1_front_out = _APPLE_SEP.join(["surf-p1", "zsh", "/dev/ttys001", str(tmp), "1100", "1"]) + "\n"
+                p1_back_out = _APPLE_SEP.join(["surf-p1", "zsh", "/dev/ttys001", str(tmp), "1100", "0"]) + "\n"
+                p1_legacy_out = _APPLE_SEP.join(["surf-p1", "zsh", "/dev/ttys001", str(tmp), "1100"]) + "\n"
+
+                # Race 1: Hotkey in P2 -> user switches to P1 before AppleScript runs -> P1 answers ok_front,
+                # live recheck sees P1 (pid 901 != 902, hwnd 101 != 202) -> MUST drift and NEVER attach surf-p1!
+                with mock.patch.object(plat, "_run_osascript", return_value=subprocess.CompletedProcess(["osascript"], 0, p1_front_out, "")), mock.patch.object(
+                    plat, "_query_frontmost_probe", return_value=probe_p1
+                ):
+                    res_r1 = plat.resolve_foreground_window(hint_p2)
+                self.assertTrue(res_r1.origin_drifted)
+                self.assertEqual(res_r1.surface_id, "")
+                self.assertFalse(res_r1.ghostty_window_fallback)
+
+                # Race 2: Hotkey in P2 -> query answers not_frontmost -> user switches to P1 before recheck -> MUST drift!
+                with mock.patch.object(plat, "_run_osascript", return_value=subprocess.CompletedProcess(["osascript"], 0, p1_back_out, "")), mock.patch.object(
+                    plat, "_query_frontmost_probe", return_value=probe_p1
+                ):
+                    res_r2 = plat.resolve_foreground_window(hint_p2)
+                self.assertTrue(res_r2.origin_drifted)
+                self.assertFalse(res_r2.ghostty_window_fallback)
+
+                # Race 3: Multi-instance ok_unknown (missing frontmost flag) -> MUST drift!
+                with mock.patch.object(plat, "_run_osascript", return_value=subprocess.CompletedProcess(["osascript"], 0, p1_legacy_out, "")):
+                    res_r3 = plat.resolve_foreground_window(hint_p2)
+                self.assertTrue(res_r3.origin_drifted)
+
+                # Race 4: No-hint delivery probe hits mismatch (fg.origin_drifted=True) -> caught at first deliver_text check!
+                copied: list[str] = []
+                plat._copy_to_clipboard = lambda txt, **_kw: (copied.append(txt), True)[1]  # type: ignore[method-assign]
+                with mock.patch.object(
+                    plat,
+                    "_query_frontmost_probe",
+                    side_effect=[
+                        _FrontmostProbeResult("Ghostty", GHOSTTY_BUNDLE_ID, "p2", 902, 202, True, True, app_instances=2),
+                        probe_p1,
+                    ],
+                ), mock.patch.object(
+                    plat, "_run_osascript", return_value=subprocess.CompletedProcess(["osascript"], 0, p1_front_out, "")
+                ):
+                    out_r4 = plat.deliver_text("race clip", seq_id=9, origin_window=None)
+                self.assertFalse(out_r4.pasted)
+                self.assertTrue(out_r4.clipboard)
+                self.assertEqual(out_r4.reason, "focus_changed")
+                self.assertEqual(copied, ["race clip"])
+
+                # origin_resolution_conflicted rules:
+                # 1) Never compare pid when either side has surface_id (GUI app_pid vs terminal foreground pid)
+                # 2) Exempt plain AXTitle vs terminal.name difference (including custom tab title vs tagged terminal),
+                #    while still catching conflicting explicit session tokens on both sides!
+                trig_p1 = ForegroundWindow(101, "Ghostty", "proj — Custom Tab Title", GHOSTTY_BUNDLE_ID, pid=901, ax_trusted=True, app_instances=2)
+                res_p1 = ForegroundWindow(101, "Ghostty", "zsh", GHOSTTY_BUNDLE_ID, surface_id="surf-p1", tty="/dev/ttys001", pid=1100, ax_trusted=True, app_instances=2)
+                self.assertFalse(plat.origin_resolution_conflicted(trig_p1, res_p1))
+                res_p1_tag = ForegroundWindow(101, "Ghostty", "claude [#aaaaaaaa]", GHOSTTY_BUNDLE_ID, surface_id="surf-p1", tty="/dev/ttys001", pid=1100, ax_trusted=True, app_instances=2)
+                self.assertFalse(plat.origin_resolution_conflicted(trig_p1, res_p1_tag))
+                trig_p1_tag_b = ForegroundWindow(101, "Ghostty", "codex [#bbbbbbbb]", GHOSTTY_BUNDLE_ID, pid=901, ax_trusted=True, app_instances=2)
+                self.assertTrue(plat.origin_resolution_conflicted(trig_p1_tag_b, res_p1_tag))
+
+                # 3) Both non-surface Ghostty windows with different GUI app_pid -> conflicted (even when hwnd==0)
+                trig_ns = ForegroundWindow(0, "Ghostty", "zsh", GHOSTTY_BUNDLE_ID, pid=902, app_instances=2)
+                res_ns = ForegroundWindow(0, "Ghostty", "zsh", GHOSTTY_BUNDLE_ID, pid=901, app_instances=2)
+                self.assertTrue(plat.origin_resolution_conflicted(trig_ns, res_ns))
+
+                # 4) Both surfaced Ghostty windows with different surface_id -> conflicted
+                res_p1_b = ForegroundWindow(101, "Ghostty", "zsh", GHOSTTY_BUNDLE_ID, surface_id="surf-p1-b", pid=1100)
+                self.assertTrue(plat.origin_resolution_conflicted(res_p1, res_p1_b))
+
+                # 5) P1-2: Single-instance Ghostty (app_instances <= 1) and non-AX IPC hints (ax_trusted is None)
+                #    MUST keep strict title conflict check (e.g. split A tagged -> switched to plain split B).
+                for single_inst in (0, 1):
+                    trig_single_a = ForegroundWindow(
+                        101, "Ghostty", "claude [#aaaaaaaa]", GHOSTTY_BUNDLE_ID, pid=901, ax_trusted=True, app_instances=single_inst
+                    )
+                    res_single_b = ForegroundWindow(
+                        101, "Ghostty", "zsh", GHOSTTY_BUNDLE_ID, surface_id="surf-b", tty="/dev/ttys002", pid=1101, ax_trusted=True, app_instances=single_inst
+                    )
+                    self.assertTrue(plat.origin_resolution_conflicted(trig_single_a, res_single_b))
+                trig_ipc_a = ForegroundWindow(
+                    101, "Ghostty", "claude [#aaaaaaaa]", GHOSTTY_BUNDLE_ID, pid=901, ax_trusted=None, app_instances=2
+                )
+                res_ipc_b = ForegroundWindow(
+                    101, "Ghostty", "zsh", GHOSTTY_BUNDLE_ID, surface_id="surf-b", tty="/dev/ttys002", pid=1101, ax_trusted=None, app_instances=2
+                )
+                self.assertTrue(plat.origin_resolution_conflicted(trig_ipc_a, res_ipc_b))
+
+                # 6) P0-1: Multi-instance hint with missing native window number (hwnd=0) MUST fail closed.
+                hint_no_hwnd = ForegroundWindow(
+                    hwnd=0,
+                    process="Ghostty",
+                    title="p2-proj — zsh",
+                    bundle_id=GHOSTTY_BUNDLE_ID,
+                    pid=902,
+                    ax_trusted=True,
+                    app_instances=2,
+                )
+                res_no_hwnd = plat.resolve_foreground_window(hint_no_hwnd)
+                self.assertTrue(res_no_hwnd.origin_drifted)
+                self.assertFalse(res_no_hwnd.ghostty_window_fallback)
+            finally:
+                plat.close()
+
+    def test_ghostty_audit_regressions_p0_2_p0_3_p1_3_p1_4(self) -> None:
+        """Regressions for P0-2 (shim disconnect), P0-3 (unknown instances), P1-3 (P1 unresponsive), P1-4 (frontmost read error)."""
+        # P1-4: _GHOSTTY_QUERY_SCRIPT initializes isFront to unknown "" (never defaults to "1").
+        self.assertIn('set isFront to ""', _GHOSTTY_QUERY_SCRIPT)
+        self.assertNotIn('set isFront to "1"\n    try', _GHOSTTY_QUERY_SCRIPT)
+
+        with tempfile.TemporaryDirectory(prefix="avi-ghostty-audit-") as td:
+            tmp = Path(td)
+            p1_sock = str(tmp / "p1.sock")
+            env = {"HOME": str(tmp), "AGENT_VOICE_INPUT_SWIFTC": "none", "TMUX": f"{p1_sock},100,0", "TMUX_PANE": "%1"}
+            cfg = Config()
+            cfg.audio.beep = False
+            plat = MacOSPlatform(cfg, env=env, cache_dir=tmp / "cache")
+            try:
+                p1_snap = TmuxServerSnapshot(
+                    clients=(
+                        TmuxClientInfo(
+                            client_tty="/dev/ttys001",
+                            session_id="$1",
+                            window_id="@1",
+                            pane_id="%1",
+                            client_pid=1100,
+                            focused=True,
+                            socket_path=p1_sock,
+                        ),
+                    ),
+                    panes=(
+                        TmuxPaneInfo(
+                            session_id="$1",
+                            window_id="@1",
+                            pane_id="%1",
+                            pane_pid=1101,
+                            pane_tty="/dev/ttys009",
+                            pane_title="p1-pane",
+                            current_path=str(tmp / "p1"),
+                            socket_path=p1_sock,
+                            window_active=True,
+                            pane_active=True,
+                        ),
+                    ),
+                )
+                plat._tmux_probe_fn = lambda: p1_snap
+
+                # P1-4: Empty 6th field (frontmost read threw error) -> ok_unknown -> multi-instance drifts!
+                out_empty_front = _APPLE_SEP.join(["surf-p1", "zsh", "/dev/ttys001", str(tmp), "1100", ""]) + "\n"
+                with mock.patch.object(
+                    plat, "_run_osascript", return_value=subprocess.CompletedProcess(["osascript"], 0, out_empty_front, "")
+                ):
+                    verdict, info = plat._query_ghostty_terminal_ex()
+                    self.assertEqual(verdict, "ok_unknown")
+                    self.assertIsNotNone(info)
+                    p2_probe = _FrontmostProbeResult(
+                        "Ghostty", GHOSTTY_BUNDLE_ID, "p2-win", 902, 202, True, True, app_instances=2
+                    )
+                    with mock.patch.object(plat, "_query_frontmost_probe", return_value=p2_probe):
+                        fg_unk = plat.get_foreground_window()
+                    self.assertTrue(fg_unk.origin_drifted)
+                    self.assertEqual(fg_unk.surface_id, "")
+
+                # P0-3: app_instances == 0 (no shim / System Events probe) + frontmost == "0"
+                #       MUST discard all background P1 surface/TTY/tmux fields and mark origin_drifted=True!
+                out_p1_bg = _APPLE_SEP.join(["surf-p1", "p1-zsh", "/dev/ttys001", str(tmp / "p1"), "1100", "0"]) + "\n"
+                no_shim_probe = _FrontmostProbeResult(
+                    "Ghostty", GHOSTTY_BUNDLE_ID, "", 902, 0, False, None, app_instances=0
+                )
+                tmux_calls: list[dict[str, Any]] = []
+                copied_p03: list[str] = []
+                with mock.patch.object(plat, "_query_frontmost_probe", return_value=no_shim_probe), mock.patch.object(
+                    plat, "_run_osascript", return_value=subprocess.CompletedProcess(["osascript"], 0, out_p1_bg, "")
+                ), mock.patch.object(plat, "_resolve_tmux_exe", return_value="/opt/homebrew/bin/tmux"), mock.patch.object(
+                    plat, "_deliver_via_tmux_buffer", side_effect=lambda *a, **kw: (tmux_calls.append(dict(kw)), True)[1]
+                ), mock.patch.object(
+                    plat, "_copy_to_clipboard", side_effect=lambda t: (copied_p03.append(t), True)[1]
+                ):
+                    fg_no_shim = plat.get_foreground_window()
+                    self.assertTrue(fg_no_shim.origin_drifted)
+                    self.assertEqual(fg_no_shim.surface_id, "")
+                    self.assertEqual(fg_no_shim.tty, "")
+                    self.assertEqual(fg_no_shim.cwd, "")
+                    self.assertEqual(fg_no_shim.tmux_pane, "")
+                    self.assertFalse(fg_no_shim.ghostty_window_fallback)
+
+                    out_no_shim = plat.deliver_text("keep safe", seq_id=31, origin_window=fg_no_shim)
+                    self.assertFalse(out_no_shim.pasted)
+                    self.assertTrue(out_no_shim.clipboard)
+                    self.assertEqual(out_no_shim.reason, "focus_changed")
+                    self.assertEqual(tmux_calls, [])
+                    self.assertEqual(copied_p03, ["keep safe"])
+
+                # P0-2: Verified P2 loses shim AFTER foreground sampling passes -> MUST NOT fall back to
+                #       pbcopy + System Events global Cmd+V; safely saves clipboard with shim_unavailable!
+                origin_p2 = ForegroundWindow(
+                    hwnd=202,
+                    process="Ghostty",
+                    title="p2-proj — zsh",
+                    bundle_id=GHOSTTY_BUNDLE_ID,
+                    tty="/dev/ttys020",
+                    pid=902,
+                    ax_trusted=True,
+                    app_instances=2,
+                    ghostty_window_fallback=True,
+                )
+                p2_probe_live = _FrontmostProbeResult(
+                    "Ghostty", GHOSTTY_BUNDLE_ID, "p2-proj — zsh", 902, 202, True, True, app_instances=2
+                )
+                osa_cmd_v_calls: list[list[str]] = []
+                copied_p02: list[str] = []
+                plat._shim_caps = {"paste_clip", "key_state_immediate"}
+                with mock.patch.object(plat, "_has_managed_shim", return_value=False), mock.patch.object(
+                    plat, "_query_frontmost_probe", return_value=p2_probe_live
+                ), mock.patch.object(
+                    plat, "_copy_to_clipboard", side_effect=lambda t: (copied_p02.append(t), True)[1]
+                ), mock.patch.object(
+                    plat,
+                    "_run_osascript",
+                    side_effect=lambda args, *, timeout=2.5: (
+                        osa_cmd_v_calls.append(list(args)),
+                        subprocess.CompletedProcess(["osascript"], 0, "", ""),
+                    )[1],
+                ):
+                    out_disc = plat.deliver_text(
+                        "p2 text",
+                        seq_id=32,
+                        origin_window=origin_p2,
+                        fallback_clipboard_text="p2 fallback",
+                    )
+                self.assertFalse(out_disc.pasted)
+                self.assertTrue(out_disc.clipboard)
+                self.assertEqual(out_disc.reason, "shim_unavailable")
+                self.assertEqual(osa_cmd_v_calls, [])
+                self.assertEqual(copied_p02, ["p2 fallback"])
+
+                # Direct _post_cmd_v guard also refuses unguarded System Events Cmd+V for P2 fallback
+                with mock.patch.object(plat, "_has_managed_shim", return_value=False), mock.patch.object(
+                    plat, "_run_osascript", side_effect=AssertionError("osascript Cmd+V must not run for P2 fallback")
+                ):
+                    ok_v, rsn_v, _ = plat._post_cmd_v(origin_window=origin_p2, expected_fg=origin_p2)
+                self.assertFalse(ok_v)
+                self.assertEqual(rsn_v, "shim_unavailable")
+
+                # P1-3: Verified single-PTY P2 delivery reads native shim probe ONLY — succeeds even
+                #       when background P1 is completely unresponsive (osascript would fail/timeout) and
+                #       never rescans Darwin ps rows; still catches focus drift to P1 / other tab / shim loss.
+                paste_rpcs_p13: list[dict[str, Any]] = []
+
+                def _p13_shim_rpc(payload: dict[str, Any], **_kw: Any) -> dict[str, Any]:
+                    if payload.get("cmd") == "key_state":
+                        return {"ok": True, "hotkey_held": False}
+                    paste_rpcs_p13.append(dict(payload))
+                    return {"ok": True, "posted": True, "clipboard": True, "reason": "ok", "fg_process": "Ghostty"}
+
+                with mock.patch.object(plat, "_has_managed_shim", return_value=True), mock.patch.object(
+                    plat, "_shim_rpc", side_effect=_p13_shim_rpc
+                ), mock.patch.object(plat, "_flush_shim_events", return_value=True), mock.patch.object(
+                    plat, "_query_frontmost_probe", return_value=p2_probe_live
+                ), mock.patch.object(
+                    plat, "_run_osascript", side_effect=AssertionError("P2 delivery must not query background P1")
+                ), mock.patch.object(
+                    SessionTracker,
+                    "_list_darwin_user_ps_rows",
+                    side_effect=AssertionError("P2 delivery must not rescan Darwin PTYs"),
+                ):
+                    out_p13 = plat.deliver_text("p2 unblocked", seq_id=33, origin_window=origin_p2)
+                self.assertTrue(out_p13.pasted)
+                self.assertEqual(out_p13.reason, "ok")
+                self.assertEqual(len(paste_rpcs_p13), 1)
+                self.assertEqual(paste_rpcs_p13[0].get("expect_hwnd"), 202)
+
+                # P1-3 negative checks: switching to P1, another tab inside P2, or losing shim probe all drift
+                for drift_probe in (
+                    _FrontmostProbeResult("Ghostty", GHOSTTY_BUNDLE_ID, "p1-zsh", 901, 101, True, True, app_instances=2),
+                    _FrontmostProbeResult("Ghostty", GHOSTTY_BUNDLE_ID, "other-tab — vim", 902, 202, True, True, app_instances=2),
+                    _FrontmostProbeResult("Ghostty", GHOSTTY_BUNDLE_ID, "p2-proj — zsh", 902, 0, False, None, app_instances=0),
+                    _FrontmostProbeResult("Safari", "com.apple.Safari", "Docs", 500, 303, True, True, app_instances=0),
+                ):
+                    copied_drift: list[str] = []
+                    with mock.patch.object(plat, "_has_managed_shim", return_value=False), mock.patch.object(
+                        plat, "_query_frontmost_probe", return_value=drift_probe
+                    ), mock.patch.object(
+                        plat, "_copy_to_clipboard", side_effect=lambda t: (copied_drift.append(t), True)[1]
+                    ), mock.patch.object(
+                        plat, "_run_osascript", side_effect=AssertionError("must not invoke osascript on drift")
+                    ):
+                        out_dr = plat.deliver_text("drift text", seq_id=34, origin_window=origin_p2)
+                    self.assertFalse(out_dr.pasted, f"expected drift for {drift_probe}")
+                    self.assertEqual(out_dr.reason, "focus_changed", f"expected focus_changed for {drift_probe}")
+                    self.assertEqual(copied_drift, ["drift text"])
+            finally:
+                plat.close()
+
+    def test_ghostty_r2_audit_regressions_unknown_instances_title_loss_and_helpers(self) -> None:
+        """Regressions for R2 P0 (app_instances==0), R2 P1 (P2 title disappears), and R2 P2 cleanups."""
+        with tempfile.TemporaryDirectory(prefix="avi-ghostty-r2-") as td:
+            tmp = Path(td)
+            p1_sock = str(tmp / "p1.sock")
+            env = {
+                "HOME": str(tmp),
+                "AGENT_VOICE_INPUT_SWIFTC": "none",
+                "TMUX": f"{p1_sock},100,0",
+                "TMUX_PANE": "%1",
+            }
+            cfg = Config(refiner=RefinerConfig(provider="off"))
+            cfg.audio.beep = False
+            plat = MacOSPlatform(cfg, env=env, cache_dir=tmp / "cache")
+            try:
+                p1_snap = TmuxServerSnapshot(
+                    clients=(
+                        TmuxClientInfo(
+                            client_tty="/dev/ttys001",
+                            session_id="$1",
+                            window_id="@1",
+                            pane_id="%1",
+                            client_pid=1100,
+                            focused=True,
+                            socket_path=p1_sock,
+                        ),
+                    ),
+                    panes=(
+                        TmuxPaneInfo(
+                            session_id="$1",
+                            window_id="@1",
+                            pane_id="%1",
+                            pane_pid=1101,
+                            pane_tty="/dev/ttys009",
+                            pane_title="p1-pane",
+                            current_path=str(tmp / "p1"),
+                            socket_path=p1_sock,
+                            window_active=True,
+                            pane_active=True,
+                        ),
+                    ),
+                )
+                plat._tmux_probe_fn = lambda: p1_snap
+                no_shim_p2 = _FrontmostProbeResult(
+                    "Ghostty", GHOSTTY_BUNDLE_ID, "", 902, 0, False, None, app_instances=0
+                )
+                no_shim_p1 = _FrontmostProbeResult(
+                    "Ghostty", GHOSTTY_BUNDLE_ID, "", 901, 0, False, None, app_instances=0
+                )
+
+                # R2 P0-A: `once` entry (no shim, app_instances==0), P2 stays frontmost,
+                #          Ghostty query times out or is denied (-1743) -> origin_drifted=True,
+                #          MUST NOT bind session or fall through to empty-target $TMUX delivery!
+                for label, osa_res in (
+                    ("timeout", None),
+                    ("denied_1743", subprocess.CompletedProcess(["osascript"], 1, "", "Not authorized (-1743)")),
+                ):
+                    tmux_calls: list[dict[str, Any]] = []
+                    sync_calls: list[dict[str, Any]] = []
+                    copied: list[str] = []
+                    tracker = SessionTracker(home_dir=tmp, env=env, runtime_dir=tmp / f"rt-{label}", proc_root=tmp / "noproc")
+                    tracker.sync_session = lambda *a, **kw: (sync_calls.append(dict(kw)), None)[1]  # type: ignore[method-assign]
+                    with mock.patch.object(plat, "_query_frontmost_probe", return_value=no_shim_p2), mock.patch.object(
+                        plat, "_run_osascript", return_value=osa_res
+                    ), mock.patch.object(plat, "_resolve_tmux_exe", return_value="/opt/homebrew/bin/tmux"), mock.patch.object(
+                        plat, "_deliver_via_tmux_buffer", side_effect=lambda *a, **kw: (tmux_calls.append(dict(kw)), True)[1]
+                    ), mock.patch.object(
+                        plat, "_deliver_to_ghostty_surface", side_effect=AssertionError("must not deliver to P1 surface")
+                    ), mock.patch.object(
+                        plat, "_copy_to_clipboard", side_effect=lambda t: (copied.append(t), True)[1]
+                    ):
+                        origin = plat.get_foreground_window()
+                        self.assertTrue(origin.origin_drifted, label)
+                        self.assertEqual(origin.surface_id, "", label)
+                        self.assertEqual(origin.tmux_pane, "", label)
+                        self.assertFalse(origin.ghostty_window_fallback, label)
+
+                        res = run_pipeline_once(
+                            _voiced_wav(),
+                            cfg=cfg,
+                            platform=plat,
+                            origin_window=origin,
+                            asr_provider=_StubAsr("keep off p1"),
+                            refiner=create_refiner(cfg),
+                            tracker=tracker,
+                            runtime_dir=tmp / f"rt-{label}",
+                            env=env,
+                        )
+                    self.assertIsNone(res.session, label)
+                    self.assertEqual(sync_calls, [], label)
+                    self.assertEqual(tmux_calls, [], label)
+                    assert res.paste is not None
+                    self.assertFalse(res.paste.pasted, label)
+                    self.assertTrue(res.paste.clipboard, label)
+                    self.assertEqual(res.paste.reason, "focus_changed", label)
+                    self.assertEqual(copied, ["keep off p1"], label)
+
+                # R2 P0-B: `once` entry (no shim, app_instances==0), initial probe samples P2 (pid=902)
+                #          or misses GUI PID (pid=0), focus switches to P1 (pid=901) before AppleScript
+                #          runs -> P1 returns ok_front ("1"), recheck sees pid=901 -> MUST reject P1
+                #          surface and mark origin_drifted=True!
+                out_p1_front = _APPLE_SEP.join(["surf-p1", "p1-zsh", "/dev/ttys001", str(tmp / "p1"), "1100", "1"]) + "\n"
+                no_shim_p0 = _FrontmostProbeResult(
+                    "Ghostty", GHOSTTY_BUNDLE_ID, "", 0, 0, False, None, app_instances=0
+                )
+                for sw_label, init_probe in (
+                    ("pid_switch", no_shim_p2),
+                    ("missing_initial_pid", no_shim_p0),
+                ):
+                    tmux_calls_b: list[dict[str, Any]] = []
+                    sync_calls_b: list[dict[str, Any]] = []
+                    copied_b: list[str] = []
+                    tracker_b = SessionTracker(
+                        home_dir=tmp, env=env, runtime_dir=tmp / f"rt-switch-{sw_label}", proc_root=tmp / "noproc"
+                    )
+                    tracker_b.sync_session = lambda *a, **kw: (sync_calls_b.append(dict(kw)), None)[1]  # type: ignore[method-assign]
+                    with mock.patch.object(
+                        plat, "_query_frontmost_probe", side_effect=[init_probe, no_shim_p1]
+                    ), mock.patch.object(
+                        plat, "_run_osascript", return_value=subprocess.CompletedProcess(["osascript"], 0, out_p1_front, "")
+                    ), mock.patch.object(plat, "_resolve_tmux_exe", return_value="/opt/homebrew/bin/tmux"), mock.patch.object(
+                        plat, "_deliver_via_tmux_buffer", side_effect=lambda *a, **kw: (tmux_calls_b.append(dict(kw)), True)[1]
+                    ), mock.patch.object(
+                        plat, "_deliver_to_ghostty_surface", side_effect=AssertionError("must not deliver to switched P1 surface")
+                    ), mock.patch.object(
+                        plat, "_copy_to_clipboard", side_effect=lambda t: (copied_b.append(t), True)[1]
+                    ):
+                        origin_sw = plat.get_foreground_window()
+                        self.assertTrue(origin_sw.origin_drifted, sw_label)
+                        self.assertEqual(origin_sw.surface_id, "", sw_label)
+                        self.assertEqual(origin_sw.tty, "", sw_label)
+                        self.assertEqual(origin_sw.cwd, "", sw_label)
+                        self.assertEqual(origin_sw.tmux_pane, "", sw_label)
+
+                        res_sw = run_pipeline_once(
+                            _voiced_wav(),
+                            cfg=cfg,
+                            platform=plat,
+                            origin_window=origin_sw,
+                            asr_provider=_StubAsr("do not hijack p1"),
+                            refiner=create_refiner(cfg),
+                            tracker=tracker_b,
+                            runtime_dir=tmp / f"rt-switch-{sw_label}",
+                            env=env,
+                        )
+                    self.assertIsNone(res_sw.session, sw_label)
+                    self.assertEqual(sync_calls_b, [], sw_label)
+                    self.assertEqual(tmux_calls_b, [], sw_label)
+                    assert res_sw.paste is not None
+                    self.assertFalse(res_sw.paste.pasted, sw_label)
+                    self.assertTrue(res_sw.paste.clipboard, sw_label)
+                    self.assertEqual(res_sw.paste.reason, "focus_changed", sw_label)
+                    self.assertEqual(copied_b, ["do not hijack p1"], sw_label)
+
+                # R2 P0-C: app_instances==0 + ok_unknown (empty 6th frontmost field) -> fail closed;
+                #          app_instances==0 + ok_front + stable GUI PID (901 == 901) -> accepted.
+                out_p1_unk = _APPLE_SEP.join(["surf-p1", "p1-zsh", "/dev/ttys001", str(tmp / "p1"), "1100", ""]) + "\n"
+                with mock.patch.object(plat, "_query_frontmost_probe", return_value=no_shim_p1), mock.patch.object(
+                    plat, "_run_osascript", return_value=subprocess.CompletedProcess(["osascript"], 0, out_p1_unk, "")
+                ):
+                    fg_unk0 = plat.get_foreground_window()
+                self.assertTrue(fg_unk0.origin_drifted)
+                self.assertEqual(fg_unk0.surface_id, "")
+
+                with mock.patch.object(plat, "_query_frontmost_probe", return_value=no_shim_p1), mock.patch.object(
+                    plat, "_run_osascript", return_value=subprocess.CompletedProcess(["osascript"], 0, out_p1_front, "")
+                ):
+                    fg_ok0 = plat.get_foreground_window()
+                self.assertFalse(fg_ok0.origin_drifted)
+                self.assertEqual(fg_ok0.surface_id, "surf-p1")
+
+                # R2 P1: Verified P2 started with a non-empty title; P1 later exits so app_instances drops
+                #        to 1 and Swift skips AXTitle on delivery recheck (title=="") -> MUST drift to clipboard!
+                origin_p2_titled = ForegroundWindow(
+                    hwnd=202,
+                    process="Ghostty",
+                    title="claude · repo-a [#11111111]",
+                    bundle_id=GHOSTTY_BUNDLE_ID,
+                    tty="/dev/ttys020",
+                    pid=902,
+                    ax_trusted=True,
+                    app_instances=2,
+                    ghostty_window_fallback=True,
+                )
+                cur_p2_empty_title = ForegroundWindow(
+                    hwnd=202,
+                    process="Ghostty",
+                    title="",
+                    bundle_id=GHOSTTY_BUNDLE_ID,
+                    pid=902,
+                    ax_trusted=True,
+                    app_instances=1,
+                    ghostty_window_fallback=True,
+                )
+                self.assertTrue(plat._is_focus_drifted(origin_p2_titled, cur_p2_empty_title))
+                # Control: when origin had no title (e.g. ax_trusted=False), empty recheck title is not false drift
+                origin_p2_untitled = ForegroundWindow(
+                    hwnd=202,
+                    process="Ghostty",
+                    title="",
+                    bundle_id=GHOSTTY_BUNDLE_ID,
+                    tty="/dev/ttys020",
+                    pid=902,
+                    ax_trusted=False,
+                    app_instances=2,
+                    ghostty_window_fallback=True,
+                )
+                self.assertFalse(plat._is_focus_drifted(origin_p2_untitled, cur_p2_empty_title))
+
+                p2_single_probe_no_title = _FrontmostProbeResult(
+                    "Ghostty", GHOSTTY_BUNDLE_ID, "", 902, 202, True, True, app_instances=1
+                )
+                paste_rpcs_p1: list[dict[str, Any]] = []
+                copied_p1: list[str] = []
+                plat._shim_caps = {"paste_clip", "key_state_immediate"}
+                with mock.patch.object(plat, "_has_managed_shim", return_value=True), mock.patch.object(
+                    plat, "_query_frontmost_probe", return_value=p2_single_probe_no_title
+                ), mock.patch.object(
+                    plat,
+                    "_shim_rpc",
+                    side_effect=lambda payload, **_kw: (
+                        (copied_p1.append(str(payload.get("text") or "")), {"ok": True, "posted": False, "clipboard": True, "reason": "clipboard_only"})[1]
+                        if payload.get("force_clipboard_only")
+                        else (paste_rpcs_p1.append(dict(payload)), {"ok": True, "posted": True, "clipboard": True, "reason": "ok"})[1]
+                    ),
+                ), mock.patch.object(
+                    plat, "_run_osascript", side_effect=AssertionError("must not invoke osascript")
+                ):
+                    out_title_lost = plat.deliver_text("tab a speech", seq_id=35, origin_window=origin_p2_titled)
+                self.assertFalse(out_title_lost.pasted)
+                self.assertTrue(out_title_lost.clipboard)
+                self.assertEqual(out_title_lost.reason, "focus_changed")
+                self.assertEqual(paste_rpcs_p1, [])
+                self.assertEqual(copied_p1, ["tab a speech"])
+
+                # R2 P2-1 (no inspect.signature reflection shell per architecture contract):
+                #          overridden _query_ghostty_terminal works with both deadline-accepting and 0-arg stubs.
+                stub_info = ("surf-stub", "zsh", "/dev/ttys009", str(tmp), 1234)
+                with mock.patch.object(plat, "_query_ghostty_terminal", side_effect=lambda *, deadline=None: stub_info):
+                    res_kw = plat._resolve_ghostty_focus(app_pid=901, app_hwnd=101, app_instances=1, deadline=999.0)
+                self.assertEqual(res_kw.kind, "surface")
+                self.assertEqual(res_kw.info, stub_info)
+                with mock.patch.object(plat, "_query_ghostty_terminal", side_effect=lambda: stub_info):
+                    res_no_kw = plat._resolve_ghostty_focus(app_pid=901, app_hwnd=101, app_instances=1, deadline=999.0)
+                self.assertEqual(res_no_kw.kind, "surface")
+                self.assertEqual(res_no_kw.info, stub_info)
+
+                # R2 P2-3: _query_ghostty_fallback_delivery_window fails fast on shim disconnect/RPC loss
+                #          WITHOUT spawning System Events osascript!
+                with mock.patch.object(plat, "_has_managed_shim", return_value=False), mock.patch.object(
+                    plat, "_run_osascript", side_effect=AssertionError("shim-only probe must not invoke System Events")
+                ):
+                    fg_disc = plat._query_ghostty_fallback_delivery_window()
+                self.assertTrue(fg_disc.origin_drifted)
+
+                with mock.patch.object(plat, "_has_managed_shim", return_value=True), mock.patch.object(
+                    plat, "_shim_rpc", return_value=None
+                ), mock.patch.object(
+                    plat, "_run_osascript", side_effect=AssertionError("shim RPC failure must not fall back to System Events")
+                ):
+                    fg_rpc_none = plat._query_ghostty_fallback_delivery_window()
+                self.assertTrue(fg_rpc_none.origin_drifted)
             finally:
                 plat.close()
 

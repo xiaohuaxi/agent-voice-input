@@ -138,18 +138,22 @@ struct MacShimMain {
             }
             for item in emitted {
                 let appSnap = snapshotFrontmostAppBasic()
-                let pinnedHwnd = queryFrontmostWindowNumber(pid: appSnap.pid)
                 let allowAxProbe = shouldProbeAxForEventKind(item.kind)
                 let allowDeepProbe = shouldProbeWebAreaForEventKind(item.kind)
+                let appInstances = appSnap.pid > 0
+                    ? runningInstanceCount(bundleId: appSnap.bundleId, allowProbe: allowAxProbe)
+                    : 0
+                let pinnedHwnd = queryFrontmostWindowNumber(pid: appSnap.pid)
                 eventEmitQueue.async {
                     let meta = queryFrontWindowMetadata(
                         pid: appSnap.pid,
                         bundleId: appSnap.bundleId,
                         pinnedWindowId: pinnedHwnd,
                         allowAxProbe: allowAxProbe,
-                        allowDeepWebAreaProbe: allowDeepProbe
+                        allowDeepWebAreaProbe: allowDeepProbe,
+                        appInstances: appInstances
                     )
-                    var payload: [String: Any] = ["event": item.kind, "hwnd": meta.hwnd, "process": appSnap.name, "bundle_id": appSnap.bundleId, "pid": appSnap.pid, "title": meta.title, "document": meta.document, "page_url": meta.pageUrl, "ax_trusted": meta.axTrusted, "ts_ms": now]
+                    var payload: [String: Any] = ["event": item.kind, "hwnd": meta.hwnd, "process": appSnap.name, "bundle_id": appSnap.bundleId, "pid": appSnap.pid, "app_instances": appInstances, "title": meta.title, "document": meta.document, "page_url": meta.pageUrl, "ax_trusted": meta.axTrusted, "ts_ms": now]
                     if item.kind == "hold_cancel" { payload["hold_ms"] = item.holdMs }
                     writeJsonLine(payload)
                 }
@@ -339,6 +343,7 @@ struct MacShimMain {
                         switch op {
                         case "fg_window":
                             let appSnap = snapshotFrontmostAppBasic()
+                            let appInstances = appSnap.pid > 0 ? runningInstanceCount(bundleId: appSnap.bundleId) : 0
                             let pinnedHwnd = queryFrontmostWindowNumber(pid: appSnap.pid)
                             windowQueryQueue.async {
                                 let meta = queryFrontWindowMetadata(
@@ -346,9 +351,10 @@ struct MacShimMain {
                                     bundleId: appSnap.bundleId,
                                     pinnedWindowId: pinnedHwnd,
                                     allowAxProbe: true,
-                                    allowDeepWebAreaProbe: true
+                                    allowDeepWebAreaProbe: true,
+                                    appInstances: appInstances
                                 )
-                                writeJsonLine(["type": "reply", "reply": "fg_window", "seq_id": seqId, "ok": true, "hwnd": meta.hwnd, "process": appSnap.name, "bundle_id": appSnap.bundleId, "pid": appSnap.pid, "title": meta.title, "document": meta.document, "page_url": meta.pageUrl, "ax_trusted": meta.axTrusted])
+                                writeJsonLine(["type": "reply", "reply": "fg_window", "seq_id": seqId, "ok": true, "hwnd": meta.hwnd, "process": appSnap.name, "bundle_id": appSnap.bundleId, "pid": appSnap.pid, "app_instances": appInstances, "title": meta.title, "document": meta.document, "page_url": meta.pageUrl, "ax_trusted": meta.axTrusted])
                             }
                         case "key_state":
                             let held = isHotkeyOrModifierHeld()

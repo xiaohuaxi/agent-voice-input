@@ -1471,60 +1471,40 @@ class VoiceInputDaemon:
                 )
                 is MacOSPlatform._query_frontmost_process_and_title
             ):
-                if (
-                    getattr(self.platform._query_frontmost_probe, "__func__", None)
-                    is MacOSPlatform._query_frontmost_probe
-                ):
-                    probe = self.platform._query_frontmost_probe(
-                        deadline=dl,
-                        cancel_token=cancel_token,
-                    )
-                else:
-                    try:
-                        probe = self.platform._query_frontmost_probe(deadline=dl)
-                    except TypeError:
-                        probe = self.platform._query_frontmost_probe()
+                probe = self.platform._query_frontmost_probe(
+                    deadline=dl,
+                    cancel_token=cancel_token,
+                )
                 if cancel_token is not None and cancel_token.is_cancelled():
                     return ForegroundWindow(origin_drifted=True)
-                surface_id = ""
-                g_title = probe.title
-                tty = ""
-                cwd = ""
-                t_pid = probe.pid
                 if is_ghostty_app(probe.process, probe.bundle_id):
-                    if not (probe.from_shim and probe.hwnd <= 0):
-                        g_info = self.platform._call_query_ghostty_terminal(deadline=dl)
-                        if cancel_token is not None and cancel_token.is_cancelled():
-                            return ForegroundWindow(origin_drifted=True)
-                        if g_info is not None:
-                            surface_id, q_title, tty, cwd, q_pid = g_info
-                            if q_title:
-                                g_title = q_title
-                            if q_pid > 0:
-                                t_pid = q_pid
-                    if not surface_id:
-                        return ForegroundWindow(
-                            probe.hwnd,
-                            probe.process or "Ghostty",
-                            probe.title,
-                            probe.bundle_id or GHOSTTY_BUNDLE_ID,
-                            pid=probe.pid,
-                            ax_trusted=probe.ax_trusted,
-                            origin_drifted=True,
-                        )
-                sampled = ForegroundWindow(
-                    probe.hwnd,
-                    probe.process,
-                    g_title,
-                    probe.bundle_id,
-                    surface_id=surface_id,
-                    tty=tty,
-                    cwd=cwd,
-                    pid=t_pid,
-                    document=probe.document,
-                    page_url=probe.page_url,
-                    ax_trusted=probe.ax_trusted,
-                )
+                    sampled = self.platform._resolve_ghostty_window(
+                        app_hwnd=probe.hwnd,
+                        app_name=probe.process,
+                        win_title=probe.title,
+                        bundle_id=probe.bundle_id,
+                        app_pid=probe.pid,
+                        from_shim=probe.from_shim,
+                        ax_trusted=probe.ax_trusted,
+                        app_instances=probe.app_instances,
+                        deadline=dl,
+                        cancel_token=cancel_token,
+                        lightweight_origin=True,
+                        document=probe.document,
+                        page_url=probe.page_url,
+                    )
+                else:
+                    sampled = ForegroundWindow(
+                        probe.hwnd,
+                        probe.process,
+                        probe.title,
+                        probe.bundle_id,
+                        pid=probe.pid,
+                        document=probe.document,
+                        page_url=probe.page_url,
+                        ax_trusted=probe.ax_trusted,
+                        app_instances=probe.app_instances,
+                    )
             elif (
                 isinstance(self.platform, WslPlatform)
                 and getattr(get_fg, "__func__", None) is WslPlatform.get_foreground_window
@@ -1544,6 +1524,7 @@ class VoiceInputDaemon:
             and is_ghostty_app(sampled.process, sampled.bundle_id)
             and not sampled.surface_id
             and not sampled.tmux_pane
+            and not sampled.ghostty_window_fallback
         ):
             return replace(sampled, origin_drifted=True)
         return sampled
@@ -3399,7 +3380,7 @@ class VoiceInputDaemon:
                     "seq_id": seq_id,
                     "include_git_info": inc_git,
                 }
-                if win.tty_ambiguous:
+                if win.tty_ambiguous or win.ghostty_window_fallback:
                     pref_kwargs["allow_unscoped_fallback"] = False
                 pref_fn(win.title, **pref_kwargs)
 

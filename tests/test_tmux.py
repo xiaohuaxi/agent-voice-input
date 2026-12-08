@@ -3024,6 +3024,189 @@ class DarwinTmuxGhosttyUnitTests(unittest.TestCase):
             self.assertTrue(all(0x20 <= ord(ch) <= 0x7E for ch in fmt), fmt)
             self.assertNotIn("\x1f", fmt)
 
+    def test_darwin_gui_root_exclude_root_tty_and_strict_unscoped_tmux_isolation(self) -> None:
+        """GUI root launched from P1 shell excludes inherited TTY; allow_unscoped_fallback=False blocks sole P1 tmux client."""
+        # 1. P2 GUI root (902) inherits P1's /dev/ttys001 (and spawns helper 9029 still on /dev/ttys001),
+        #    while its real tab runs on /dev/ttys020. exclude_root_tty=True must isolate /dev/ttys020.
+        rows = [
+            (902, 1100, "Ss", "/dev/ttys001", ["/Applications/Ghostty.app/Contents/MacOS/ghostty"]),
+            (9029, 902, "S", "/dev/ttys001", ["ghostty-helper"]),
+            (9020, 902, "Ss", "/dev/ttys020", ["/usr/bin/login", "-fp", "dev"]),
+            (9021, 9020, "S+", "/dev/ttys020", ["-zsh"]),
+        ]
+        # Default behavior (non-GUI root) preserves root_tty
+        ttys_default, _ = collect_darwin_window_pty_tree(rows, 902)
+        self.assertEqual(ttys_default, {"/dev/ttys001"})
+        # GUI root mode excludes inherited launcher TTY and finds P2's actual tab TTY
+        ttys_gui, desc_gui = collect_darwin_window_pty_tree(rows, 902, exclude_root_tty=True)
+        self.assertEqual(ttys_gui, {"/dev/ttys020"})
+        self.assertEqual(desc_gui, {9029, 9020, 9021})
+
+        # 2. Sole background P1 tmux client on /dev/ttys001 MUST NOT win when P2 is on non-tmux /dev/ttys020
+        #    with allow_unscoped_fallback=False (both plain title and stale tmux title tag).
+        with tempfile.TemporaryDirectory(prefix="avi-p2-tmux-iso-") as td:
+            root = Path(td)
+            home = root / "home"
+            rt = root / "rt"
+            proj_p1 = home / "repos" / "p1-repo"
+            for d in (rt, proj_p1):
+                d.mkdir(parents=True)
+            sid_p1 = "11111111-2222-3333-4444-555555555555"
+            sess_p1 = _write_codex_rollout(home, sid_p1, str(proj_p1), "p1 task", time.time())
+            p1_sock = str(rt / "p1.sock")
+            write_session_registry_entry(
+                rt,
+                cli="codex",
+                session_id=sid_p1,
+                jsonl_path=str(sess_p1),
+                cwd=str(proj_p1),
+                tty="/dev/ttys009",
+                tmux_socket=p1_sock,
+                tmux_pane="%1",
+                agent_pid=os.getpid(),
+            )
+            p1_snap = TmuxServerSnapshot(
+                clients=(
+                    TmuxClientInfo(
+                        client_tty="/dev/ttys001",
+                        session_id="$1",
+                        window_id="@1",
+                        pane_id="%1",
+                        client_pid=1100,
+                        focused=True,
+                        socket_path=p1_sock,
+                    ),
+                ),
+                panes=(
+                    TmuxPaneInfo(
+                        session_id="$1",
+                        window_id="@1",
+                        pane_id="%1",
+                        pane_pid=os.getpid(),
+                        pane_tty="/dev/ttys009",
+                        pane_title="codex [#11111111]",
+                        current_path=str(proj_p1),
+                        socket_path=p1_sock,
+                        window_active=True,
+                        pane_active=True,
+                    ),
+                ),
+            )
+            tracker = SessionTracker(home_dir=home, runtime_dir=rt, proc_root=None, env={"HOME": str(home)})
+            tracker._probe_tmux = lambda **_kw: p1_snap  # type: ignore[method-assign]
+
+            # Plain P2 shell on /dev/ttys020 -> must NOT cross-talk to P1's sole tmux client!
+            res_plain = tracker.resolve_session(
+                "p2-shell",
+                window_tty="/dev/ttys020",
+                window_pid=902,
+                window_process="Ghostty",
+                bundle_id="com.mitchellh.ghostty",
+                allow_unscoped_fallback=False,
+            )
+            self.assertIsNone(res_plain)
+
+            # Stale P1 tmux tag in P2 title while P2's verified TTY (/dev/ttys020) is NOT a tmux client -> rejected!
+            res_stale_tag = tracker.resolve_session(
+                "codex [#11111111]",
+                window_tty="/dev/ttys020",
+                window_pid=902,
+                window_process="Ghostty",
+                bundle_id="com.mitchellh.ghostty",
+                allow_unscoped_fallback=False,
+            )
+            self.assertIsNone(res_stale_tag)
+
+            # Conversely, when P2's own TTY (/dev/ttys020) IS an attached tmux client, strict mode matches P2's pane!
+            p2_snap = TmuxServerSnapshot(
+                clients=(
+                    *p1_snap.clients,
+                    TmuxClientInfo(
+                        client_tty="/dev/ttys020",
+                        session_id="$1",
+                        window_id="@1",
+                        pane_id="%1",
+                        client_pid=9021,
+                        focused=True,
+                        socket_path=p1_sock,
+                    ),
+                ),
+                panes=p1_snap.panes,
+            )
+            tracker._probe_tmux = lambda **_kw: p2_snap  # type: ignore[method-assign]
+            res_p2_tmux = tracker.resolve_session(
+                "codex [#11111111]",
+                window_tty="/dev/ttys020",
+                window_pid=902,
+                window_process="Ghostty",
+                bundle_id="com.mitchellh.ghostty",
+                allow_unscoped_fallback=False,
+            )
+            self.assertIsNotNone(res_p2_tmux)
+            assert res_p2_tmux is not None
+            self.assertEqual(res_p2_tmux.session_id, "11111111-2222-3333-4444-555555555555")
+
+            # 3. Cross-server stale registry title tag MUST NOT hijack P2 when P2's own TTY
+            #    is bound to a different tmux server socket (P1-1 regression).
+            proj_p2 = home / "repos" / "p2-repo"
+            proj_p2.mkdir(parents=True)
+            sid_p2 = "22222222-3333-4444-5555-666666666666"
+            sess_p2 = _write_codex_rollout(home, sid_p2, str(proj_p2), "p2 task", time.time() + 1.0)
+            p2_sock = str(rt / "p2.sock")
+            write_session_registry_entry(
+                rt,
+                cli="codex",
+                session_id=sid_p2,
+                jsonl_path=str(sess_p2),
+                cwd=str(proj_p2),
+                tty="/dev/ttys025",
+                tmux_socket=p2_sock,
+                tmux_pane="%2",
+                agent_pid=os.getpid(),
+            )
+            cross_sock_snap = TmuxServerSnapshot(
+                clients=(
+                    *p1_snap.clients,
+                    TmuxClientInfo(
+                        client_tty="/dev/ttys020",
+                        session_id="$2",
+                        window_id="@2",
+                        pane_id="%2",
+                        client_pid=9021,
+                        focused=True,
+                        socket_path=p2_sock,
+                    ),
+                ),
+                panes=(
+                    *p1_snap.panes,
+                    TmuxPaneInfo(
+                        session_id="$2",
+                        window_id="@2",
+                        pane_id="%2",
+                        pane_pid=os.getpid(),
+                        pane_tty="/dev/ttys025",
+                        pane_title="zsh",
+                        current_path=str(proj_p2),
+                        socket_path=p2_sock,
+                        window_active=True,
+                        pane_active=True,
+                    ),
+                ),
+            )
+            tracker._probe_tmux = lambda **_kw: cross_sock_snap  # type: ignore[method-assign]
+            res_cross_sock = tracker.resolve_session(
+                "codex [#11111111]",
+                window_tty="/dev/ttys020",
+                window_pid=902,
+                window_process="Ghostty",
+                bundle_id="com.mitchellh.ghostty",
+                allow_unscoped_fallback=False,
+            )
+            self.assertIsNotNone(res_cross_sock)
+            assert res_cross_sock is not None
+            self.assertEqual(res_cross_sock.session_id, sid_p2)
+            self.assertEqual(res_cross_sock.cwd, str(proj_p2))
+
 
 if __name__ == "__main__":
     unittest.main()

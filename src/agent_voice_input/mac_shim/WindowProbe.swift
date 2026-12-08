@@ -24,6 +24,26 @@ func shouldProbeAxForEventKind(_ kind: String) -> Bool {
     return kind == "ptt_start" || kind == "toggle"
 }
 
+let kGhosttyBundleId = "com.mitchellh.ghostty"
+
+func isGhosttyBundleId(_ bundleId: String) -> Bool {
+    bundleId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == kGhosttyBundleId
+}
+
+func runningInstanceCount(bundleId: String, allowProbe: Bool = true) -> Int {
+    guard allowProbe, isGhosttyBundleId(bundleId) else { return 0 }
+    return NSRunningApplication.runningApplications(withBundleIdentifier: kGhosttyBundleId)
+        .filter { !$0.isTerminated }
+        .count
+}
+
+func shouldProbeAxTitle(bundleId: String, appInstances: Int) -> Bool {
+    if isGhosttyBundleId(bundleId) {
+        return appInstances >= 2
+    }
+    return true
+}
+
 func shouldProbeWebAreaForEventKind(_ kind: String) -> Bool {
     return kind == "ptt_start" || kind == "toggle"
 }
@@ -353,6 +373,7 @@ func queryFrontWindowMetadata(
     allowAxProbe: Bool = true,
     allowDeepWebAreaProbe: Bool = true,
     axBudgetMs: UInt64 = 200,
+    appInstances: Int = 1,
     liveWindowNumberProvider: (Int) -> Int = queryFrontmostWindowNumber
 ) -> (hwnd: Int, title: String, document: String, pageUrl: String, axTrusted: Bool) {
     let trusted = AXIsProcessTrusted()
@@ -376,7 +397,8 @@ func queryFrontWindowMetadata(
     var axTitle = ""
     var axDoc = ""
     var axPageUrl = ""
-    if allowAxProbe && bundleId.lowercased() != "com.mitchellh.ghostty" && trusted {
+    let isGhostty = isGhosttyBundleId(bundleId)
+    if allowAxProbe && shouldProbeAxTitle(bundleId: bundleId, appInstances: appInstances) && trusted {
         let deadlineMs = monotonicMs() &+ max(30, axBudgetMs)
         let isClaudeDeepProbe = shouldProbeWebAreaTitle(bundleId: bundleId, windowTitle: "", allowDeepProbe: allowDeepWebAreaProbe)
         func applyOuterTimeout(_ el: AXUIElement, maxCallSec: Float = 0.15) -> Bool {
@@ -410,8 +432,9 @@ func queryFrontWindowMetadata(
                     axTitle = s.trimmingCharacters(in: .whitespacesAndNewlines)
                 }
             }
-            // Claude Desktop routes via AXWebArea URL/title; skip AXDocument to reserve the shared 200ms budget for WebArea routing.
-            if !isClaudeDeepProbe && titleStatus != .cannotComplete && applyOuterTimeout(axWin) {
+            // Claude Desktop routes via AXWebArea URL/title; multi-instance Ghostty only reads AXTitle
+            // for secondary-instance routing/drift detection and never probes AXDocument.
+            if !isClaudeDeepProbe && !isGhostty && titleStatus != .cannotComplete && applyOuterTimeout(axWin) {
                 var docRef: CFTypeRef?
                 if AXUIElementCopyAttributeValue(axWin, kAXDocumentAttribute as CFString, &docRef) == .success, let d = docRef {
                     let s = (d as? String) ?? (d as? URL)?.absoluteString ?? (d as? NSURL)?.absoluteString ?? ""

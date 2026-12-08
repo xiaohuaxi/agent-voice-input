@@ -94,6 +94,25 @@ class _FrontmostProbeResult:
     ax_trusted: bool | None = None
     document: str = ""
     page_url: str = ""
+    app_instances: int = 0
+
+
+@dataclass(frozen=True)
+class _GhosttyFocusResult:
+    kind: str  # "surface" | "secondary" | "mismatch" | "unavailable"
+    info: tuple[str, str, str, str, int] | None = None
+    recheck_title: str = ""
+    recheck_ax_trusted: bool | None = None
+    recheck_app_instances: int = 0
+
+
+def _is_ghostty_window_fallback(win: ForegroundWindow | None) -> bool:
+    return bool(
+        win is not None
+        and win.ghostty_window_fallback
+        and is_ghostty_app(win.process, win.bundle_id)
+        and not win.surface_id
+    )
 
 
 def _remaining_fg_timeout(
@@ -161,9 +180,27 @@ end tell"""
 
 _GHOSTTY_QUERY_SCRIPT = """\
 tell application id "com.mitchellh.ghostty"
-    if not running or (count of windows) is 0 then return ""
-    set t to focused terminal of selected tab of front window
-    set tid to id of t
+    if not running then return ""
+    set isFront to ""
+    try
+        if frontmost then
+            set isFront to "1"
+        else
+            set isFront to "0"
+        end if
+    end try
+    if (count of windows) is 0 then
+        if isFront is "0" then return "not_frontmost"
+        return ""
+    end if
+    try
+        set t to focused terminal of selected tab of front window
+        set tid to id of t
+    on error errMsg number errNum
+        if errNum is -1743 then error errMsg number errNum
+        if isFront is "0" then return "not_frontmost"
+        return ""
+    end try
     set {tname, ttty, tcwd, tpid} to {"", "", "", 0}
     try
         set tname to name of t
@@ -178,7 +215,7 @@ tell application id "com.mitchellh.ghostty"
         set tpid to pid of t
     end try
     set sep to character id 31
-    return tid & sep & tname & sep & ttty & sep & tcwd & sep & (tpid as text)
+    return tid & sep & tname & sep & ttty & sep & tcwd & sep & (tpid as text) & sep & isFront
 end tell"""
 
 _GHOSTTY_INPUT_SCRIPT = """\
@@ -1399,6 +1436,7 @@ class MacOSPlatform(JsonlShimMixin):
         *,
         deadline: float | None = None,
         cancel_token: CancelToken | None = None,
+        shim_only: bool = False,
     ) -> _FrontmostProbeResult:
         if cancel_token is not None and cancel_token.is_cancelled():
             return _FrontmostProbeResult()
@@ -1440,6 +1478,14 @@ class MacOSPlatform(JsonlShimMixin):
                 doc = raw_doc if raw_doc.lower().startswith("file://") else ""
                 page_url = str(r.get("page_url") or "").strip()
                 shim_title = str(r.get("title") or "").strip()
+                raw_inst = r.get("app_instances")
+                if isinstance(raw_inst, bool):
+                    app_instances = 0
+                else:
+                    try:
+                        app_instances = max(0, int(raw_inst or 0))
+                    except (TypeError, ValueError):
+                        app_instances = 0
                 if is_ghostty_app(app_name, bundle_id):
                     app_name = app_name or "Ghostty"
                     bundle_id = bundle_id or GHOSTTY_BUNDLE_ID
@@ -1456,7 +1502,10 @@ class MacOSPlatform(JsonlShimMixin):
                     ax_trusted=ax_trusted,
                     document=doc,
                     page_url=page_url,
+                    app_instances=app_instances,
                 )
+        if shim_only:
+            return _FrontmostProbeResult()
 
         osa_to = _remaining_fg_timeout(2.5, deadline)
         if osa_to is None:
@@ -1542,40 +1591,347 @@ class MacOSPlatform(JsonlShimMixin):
         eff_title = f"{wname} {sname}".strip() if (sname and sname not in wname) else (wname or sname)
         return win_id, eff_title, tab_tty, wname
 
-    def _query_ghostty_terminal(
+    def _query_ghostty_terminal_ex(
         self, *, deadline: float | None = None
-    ) -> tuple[str, str, str, str, int] | None:
+    ) -> tuple[str, tuple[str, str, str, str, int] | None]:
+        """Query Ghostty focused terminal and return ``(verdict, info)``.
+
+        Verdict values:
+        - ``"ok_front"``: receiving Ghostty instance confirmed ``frontmost == true``.
+        - ``"not_frontmost"``: receiving Ghostty instance confirmed ``frontmost == false``
+          (``info`` may still be populated for single-instance zero-regression handling,
+          but MUST be discarded when ``app_instances >= 2``).
+        - ``"ok_unknown"``: legacy 5-field response without ``frontmost`` flag.
+        - ``"unavailable"``: timeout, non-zero exit (incl. ``-1743``), no windows, or empty ID.
+        """
         to = _remaining_fg_timeout(2.5, deadline)
         if to is None:
-            return None
+            return "unavailable", None
         p = self._run_osascript(["-e", _GHOSTTY_QUERY_SCRIPT], timeout=to)
-        if p is None or p.returncode != 0 or not p.stdout.strip():
-            return None
-        parts = p.stdout.rstrip("\r\n").split(_APPLE_SEP)
+        if p is None or p.returncode != 0:
+            return "unavailable", None
+        raw = p.stdout.rstrip("\r\n")
+        stripped = raw.strip()
+        if not stripped:
+            return "unavailable", None
+        if stripped == "not_frontmost":
+            return "not_frontmost", None
+        parts = raw.split(_APPLE_SEP)
         surface_id = parts[0].strip() if len(parts) > 0 else ""
-        if not surface_id:
-            return None
+        if not surface_id or surface_id == "not_frontmost":
+            return "unavailable", None
         try:
             t_pid = int(parts[4].strip()) if len(parts) > 4 and parts[4].strip() else 0
         except ValueError:
             t_pid = 0
-        return (
+        info = (
             surface_id,
             parts[1].strip() if len(parts) > 1 else "",
             parts[2].strip() if len(parts) > 2 else "",
             parts[3].strip() if len(parts) > 3 else "",
             t_pid,
         )
+        front_flag = parts[5].strip() if len(parts) > 5 else ""
+        if front_flag == "1":
+            return "ok_front", info
+        if front_flag == "0":
+            return "not_frontmost", info
+        return "ok_unknown", info
 
-    def _call_query_ghostty_terminal(
+    def _query_ghostty_terminal(
         self, *, deadline: float | None = None
     ) -> tuple[str, str, str, str, int] | None:
-        if getattr(self._query_ghostty_terminal, "__func__", None) is MacOSPlatform._query_ghostty_terminal:
-            return self._query_ghostty_terminal(deadline=deadline)
+        verdict, info = self._query_ghostty_terminal_ex(deadline=deadline)
+        if verdict in ("ok_front", "ok_unknown"):
+            return info
+        return None
+
+    def _recheck_frontmost_probe(
+        self,
+        *,
+        deadline: float | None = None,
+        cancel_token: CancelToken | None = None,
+    ) -> _FrontmostProbeResult:
+        if (
+            getattr(self._query_frontmost_process_and_title, "__func__", None)
+            is MacOSPlatform._query_frontmost_process_and_title
+        ):
+            return self._query_frontmost_probe(deadline=deadline, cancel_token=cancel_token)
         try:
-            return self._query_ghostty_terminal(deadline=deadline)
+            p_name, p_bundle, p_title, p_pid = self._query_frontmost_process_and_title(
+                deadline=deadline
+            )
         except TypeError:
-            return self._query_ghostty_terminal()
+            p_name, p_bundle, p_title, p_pid = self._query_frontmost_process_and_title()
+        return _FrontmostProbeResult(
+            process=p_name, bundle_id=p_bundle, title=p_title, pid=p_pid
+        )
+
+    def _resolve_ghostty_focus(
+        self,
+        *,
+        app_pid: int,
+        app_hwnd: int,
+        app_instances: int,
+        deadline: float | None = None,
+        cancel_token: CancelToken | None = None,
+    ) -> _GhosttyFocusResult:
+        if getattr(self._query_ghostty_terminal, "__func__", None) is MacOSPlatform._query_ghostty_terminal:
+            verdict, info = self._query_ghostty_terminal_ex(deadline=deadline)
+        else:
+            try:
+                info = self._query_ghostty_terminal(deadline=deadline)
+            except TypeError:
+                info = self._query_ghostty_terminal()
+            verdict = "unavailable" if info is None else "ok_front"
+        if cancel_token is not None and cancel_token.is_cancelled():
+            return _GhosttyFocusResult("unavailable")
+        if verdict == "unavailable":
+            return _GhosttyFocusResult("unavailable")
+        if app_instances == 1:
+            if info is not None:
+                return _GhosttyFocusResult("surface", info=info)
+            return _GhosttyFocusResult("unavailable")
+        if app_instances == 0:
+            # Unknown instance count (e.g. no shim / System Events probe): fail closed
+            # on not_frontmost or ok_unknown; on explicit ok_front, recheck the live
+            # frontmost positive GUI PID before accepting the returned surface so a
+            # P2 -> P1 focus switch before AppleScript cannot hijack the origin.
+            if verdict != "ok_front" or info is None:
+                return _GhosttyFocusResult("mismatch")
+            recheck = self._recheck_frontmost_probe(deadline=deadline, cancel_token=cancel_token)
+            if cancel_token is not None and cancel_token.is_cancelled():
+                return _GhosttyFocusResult("unavailable")
+            recheck_is_ghostty = is_ghostty_app(recheck.process, recheck.bundle_id)
+            pid_ok = app_pid > 0 and recheck.pid == app_pid
+            hwnd_ok = (app_hwnd <= 0) or (recheck.hwnd <= 0) or (recheck.hwnd == app_hwnd)
+            if recheck_is_ghostty and pid_ok and hwnd_ok:
+                return _GhosttyFocusResult(
+                    "surface",
+                    info=info,
+                    recheck_title=recheck.title,
+                    recheck_ax_trusted=recheck.ax_trusted,
+                    recheck_app_instances=max(app_instances, recheck.app_instances),
+                )
+            return _GhosttyFocusResult("mismatch")
+        if verdict == "ok_unknown":
+            return _GhosttyFocusResult("mismatch")
+        recheck = self._recheck_frontmost_probe(deadline=deadline, cancel_token=cancel_token)
+        if cancel_token is not None and cancel_token.is_cancelled():
+            return _GhosttyFocusResult("unavailable")
+        recheck_is_ghostty = is_ghostty_app(recheck.process, recheck.bundle_id)
+        if verdict == "ok_front":
+            pid_ok = (app_pid <= 0) or (recheck.pid == app_pid)
+            hwnd_ok = (app_hwnd <= 0) or (recheck.hwnd == app_hwnd)
+            if info is not None and recheck_is_ghostty and pid_ok and hwnd_ok:
+                return _GhosttyFocusResult(
+                    "surface",
+                    info=info,
+                    recheck_title=recheck.title,
+                    recheck_ax_trusted=recheck.ax_trusted,
+                    recheck_app_instances=max(app_instances, recheck.app_instances),
+                )
+            return _GhosttyFocusResult("mismatch")
+        if (
+            recheck_is_ghostty
+            and app_pid > 0
+            and app_hwnd > 0
+            and recheck.pid == app_pid
+            and recheck.hwnd == app_hwnd
+        ):
+            return _GhosttyFocusResult(
+                "secondary",
+                recheck_title=recheck.title,
+                recheck_ax_trusted=recheck.ax_trusted,
+                recheck_app_instances=max(app_instances, recheck.app_instances),
+            )
+        return _GhosttyFocusResult("mismatch")
+
+    def _resolve_ghostty_window(
+        self,
+        *,
+        app_hwnd: int,
+        app_name: str,
+        win_title: str,
+        bundle_id: str,
+        app_pid: int,
+        from_shim: bool,
+        ax_trusted: bool | None,
+        app_instances: int,
+        hint: ForegroundWindow | None = None,
+        deadline: float | None = None,
+        cancel_token: CancelToken | None = None,
+        lightweight_origin: bool = False,
+        document: str = "",
+        page_url: str = "",
+    ) -> ForegroundWindow:
+        """Unified Ghostty focus-to-window resolution shared by foreground probes and origin capture."""
+        eff_name = app_name or "Ghostty"
+        eff_bundle = bundle_id or GHOSTTY_BUNDLE_ID
+
+        def _drifted(eff_inst: int) -> ForegroundWindow:
+            if hint is not None:
+                return replace(
+                    hint,
+                    origin_drifted=True,
+                    app_instances=max(hint.app_instances, eff_inst),
+                )
+            return ForegroundWindow(
+                app_hwnd,
+                eff_name,
+                win_title,
+                eff_bundle,
+                pid=app_pid,
+                ax_trusted=ax_trusted,
+                origin_drifted=True,
+                app_instances=eff_inst,
+            )
+
+        if not (from_shim and app_hwnd <= 0):
+            focus = self._resolve_ghostty_focus(
+                app_pid=app_pid,
+                app_hwnd=app_hwnd,
+                app_instances=app_instances,
+                deadline=deadline,
+                cancel_token=cancel_token,
+            )
+            if cancel_token is not None and cancel_token.is_cancelled():
+                return ForegroundWindow(origin_drifted=True)
+            eff_inst = max(app_instances, focus.recheck_app_instances)
+            if focus.kind == "surface" and focus.info is not None:
+                surface_id, q_title, tty, cwd, q_pid = focus.info
+                if lightweight_origin:
+                    return ForegroundWindow(
+                        app_hwnd,
+                        eff_name,
+                        q_title or win_title,
+                        eff_bundle,
+                        surface_id=surface_id,
+                        tty=tty,
+                        cwd=cwd,
+                        pid=q_pid if q_pid > 0 else app_pid,
+                        document=document,
+                        page_url=page_url,
+                        ax_trusted=ax_trusted,
+                        app_instances=eff_inst,
+                    )
+                g_win = self._enrich_window_tmux_target(
+                    ForegroundWindow(
+                        app_hwnd,
+                        eff_name,
+                        q_title,
+                        eff_bundle,
+                        surface_id,
+                        tty,
+                        cwd,
+                        q_pid,
+                        ax_trusted=ax_trusted,
+                        app_instances=eff_inst,
+                    ),
+                    deadline=deadline,
+                )
+                if hint is not None and self.origin_resolution_conflicted(hint, g_win):
+                    return replace(hint, origin_drifted=True)
+                return g_win
+            if focus.kind == "secondary" and app_hwnd > 0 and app_pid > 0:
+                # Deliberate exception to the single-instance Ghostty surface lock:
+                # a verified secondary Ghostty process (not_frontmost + live recheck
+                # matching exact positive GUI PID & CGWindowNumber) can never obtain
+                # an AppleScript surface_id; degrading to window-level Cmd+V avoids
+                # permanent clipboard-only lockout. Query failures remain fail-closed.
+                sec_win = self._build_ghostty_secondary_window(
+                    hwnd=app_hwnd,
+                    process=eff_name,
+                    title=win_title or focus.recheck_title,
+                    bundle_id=eff_bundle,
+                    app_pid=app_pid,
+                    ax_trusted=ax_trusted if ax_trusted is not None else focus.recheck_ax_trusted,
+                    app_instances=eff_inst,
+                    deadline=deadline,
+                    probe_ptys=not lightweight_origin,
+                )
+                if hint is not None and self.origin_resolution_conflicted(hint, sec_win):
+                    return _drifted(eff_inst)
+                return sec_win
+            if focus.kind == "mismatch" or eff_inst != 1 or lightweight_origin:
+                return _drifted(eff_inst)
+        elif app_instances != 1 or lightweight_origin:
+            return _drifted(app_instances)
+
+        if not win_title and not from_shim and ax_trusted is not False:
+            win_title = self._query_ax_title(deadline=deadline)
+        will_enrich = not (from_shim and app_hwnd <= 0)
+        g_title_fb = self._append_tmux_pane_title(
+            win_title,
+            eff_name,
+            eff_bundle,
+            deadline=deadline,
+            reserve_sec=0.4 if will_enrich else 0.0,
+        )
+        g_win = ForegroundWindow(
+            app_hwnd,
+            eff_name,
+            g_title_fb,
+            eff_bundle,
+            pid=app_pid,
+            ax_trusted=ax_trusted,
+            app_instances=app_instances,
+        )
+        return self._enrich_window_tmux_target(g_win, deadline=deadline) if will_enrich else g_win
+
+    def _build_ghostty_secondary_window(
+        self,
+        *,
+        hwnd: int,
+        process: str,
+        title: str,
+        bundle_id: str,
+        app_pid: int,
+        ax_trusted: bool | None,
+        app_instances: int,
+        deadline: float | None = None,
+        probe_ptys: bool = True,
+    ) -> ForegroundWindow:
+        eff_name = process or "Ghostty"
+        eff_bundle = bundle_id or GHOSTTY_BUNDLE_ID
+        tab_tty = ""
+        tty_ambiguous = False
+        if probe_ptys:
+            tab_ttys: set[str] = set()
+            if app_pid > 1:
+                ps_to = _remaining_fg_timeout(1.0, deadline)
+                if ps_to is not None:
+                    try:
+                        rows = SessionTracker(env=self.env)._list_darwin_user_ps_rows(timeout_sec=ps_to)
+                    except Exception:
+                        rows = None
+                    if rows:
+                        tab_ttys, _ = collect_darwin_window_pty_tree(
+                            rows, app_pid, exclude_root_tty=True
+                        )
+            if len(tab_ttys) == 1:
+                tab_tty = next(iter(tab_ttys))
+            else:
+                tty_ambiguous = True
+        # Deliberately skip _append_tmux_pane_title and _enrich_window_tmux_target:
+        # daemon $TMUX or background P1 tmux clients must never pollute P2's title or
+        # promote a window-level fallback into tmux paste-buffer delivery.
+        return ForegroundWindow(
+            hwnd=hwnd,
+            process=eff_name,
+            title=title,
+            bundle_id=eff_bundle,
+            surface_id="",
+            tty=tab_tty,
+            cwd="",
+            pid=app_pid,
+            ax_trusted=ax_trusted,
+            tmux_socket="",
+            tmux_pane="",
+            tty_ambiguous=tty_ambiguous,
+            app_instances=app_instances,
+            ghostty_window_fallback=True,
+        )
 
     def _append_tmux_pane_title(
         self,
@@ -1641,6 +1997,7 @@ class MacOSPlatform(JsonlShimMixin):
             win_page_url = (hint.page_url or "").strip()
             from_shim = hint.ax_trusted is not None
             ax_trusted = hint.ax_trusted
+            app_instances = hint.app_instances
             if (
                 not is_ghostty_app(app_name, bundle_id)
                 and not is_apple_terminal_app(app_name, bundle_id)
@@ -1651,21 +2008,7 @@ class MacOSPlatform(JsonlShimMixin):
             ):
                 win_title = self._query_ax_title(deadline=deadline)
         else:
-            if (
-                getattr(self._query_frontmost_process_and_title, "__func__", None)
-                is MacOSPlatform._query_frontmost_process_and_title
-            ):
-                probe = self._query_frontmost_probe(deadline=deadline)
-            else:
-                try:
-                    p_name, p_bundle, p_title, p_pid = self._query_frontmost_process_and_title(
-                        deadline=deadline
-                    )
-                except TypeError:
-                    p_name, p_bundle, p_title, p_pid = self._query_frontmost_process_and_title()
-                probe = _FrontmostProbeResult(
-                    process=p_name, bundle_id=p_bundle, title=p_title, pid=p_pid
-                )
+            probe = self._recheck_frontmost_probe(deadline=deadline)
             app_name = probe.process
             bundle_id = probe.bundle_id
             win_title = probe.title
@@ -1675,39 +2018,21 @@ class MacOSPlatform(JsonlShimMixin):
             ax_trusted = probe.ax_trusted
             win_doc = probe.document
             win_page_url = probe.page_url
+            app_instances = probe.app_instances
 
         if is_ghostty_app(app_name, bundle_id):
-            eff_name, eff_bundle = app_name or "Ghostty", bundle_id or GHOSTTY_BUNDLE_ID
-            if not (from_shim and app_hwnd <= 0):
-                if (g_info := self._call_query_ghostty_terminal(deadline=deadline)) is not None:
-                    surface_id, g_title, tty, cwd, t_pid = g_info
-                    g_win = self._enrich_window_tmux_target(
-                        ForegroundWindow(
-                            app_hwnd, eff_name, g_title, eff_bundle, surface_id, tty, cwd, t_pid, ax_trusted=ax_trusted
-                        ),
-                        deadline=deadline,
-                    )
-                    if hint is not None and self.origin_resolution_conflicted(hint, g_win):
-                        return replace(hint, origin_drifted=True)
-                    return g_win
-            if not win_title and not from_shim and ax_trusted is not False:
-                win_title = self._query_ax_title(deadline=deadline)
-            will_enrich = not (from_shim and app_hwnd <= 0)
-            g_win = ForegroundWindow(
-                app_hwnd,
-                eff_name,
-                self._append_tmux_pane_title(
-                    win_title,
-                    eff_name,
-                    eff_bundle,
-                    deadline=deadline,
-                    reserve_sec=0.4 if will_enrich else 0.0,
-                ),
-                eff_bundle,
-                pid=app_pid,
+            return self._resolve_ghostty_window(
+                app_hwnd=app_hwnd,
+                app_name=app_name,
+                win_title=win_title,
+                bundle_id=bundle_id,
+                app_pid=app_pid,
+                from_shim=from_shim,
                 ax_trusted=ax_trusted,
+                app_instances=app_instances,
+                hint=hint,
+                deadline=deadline,
             )
-            return self._enrich_window_tmux_target(g_win, deadline=deadline) if will_enrich else g_win
 
         if is_apple_terminal_app(app_name, bundle_id):
             eff_name = app_name or "Terminal"
@@ -1874,6 +2199,18 @@ class MacOSPlatform(JsonlShimMixin):
             return True
         if trigger_win.surface_id and resolved.surface_id and trigger_win.surface_id != resolved.surface_id:
             return True
+        # Non-surface Ghostty windows both carry GUI app_pid; surface windows carry terminal.pid.
+        # NEVER compare pid when either side has surface_id!
+        if (
+            not trigger_win.surface_id
+            and not resolved.surface_id
+            and is_ghostty_app(trigger_win.process, trigger_win.bundle_id)
+            and is_ghostty_app(resolved.process, resolved.bundle_id)
+            and trigger_win.pid > 1
+            and resolved.pid > 1
+            and trigger_win.pid != resolved.pid
+        ):
+            return True
         if trigger_win.tmux_pane:
             if not resolved.tmux_pane or trigger_win.tmux_pane != resolved.tmux_pane:
                 return True
@@ -1887,15 +2224,33 @@ class MacOSPlatform(JsonlShimMixin):
         r_tty = normalize_tty_path(resolved.tty)
         if t_tty and r_tty and t_tty != r_tty:
             return True
+        # Multi-instance Ghostty shim events carry AXTitle (window title, may legitimately differ from
+        # AppleScript focused terminal.name); when resolving an unsurfaced Ghostty hint to an
+        # authoritative surface_id, still catch conflicting explicit session tokens on both sides
+        # while exempting plain AXTitle vs terminal.name differences.
+        skip_ghostty_surface_title = bool(
+            not trigger_win.surface_id
+            and resolved.surface_id
+            and is_ghostty_app(resolved.process, resolved.bundle_id)
+            and trigger_win.ax_trusted is not None
+            and max(trigger_win.app_instances, resolved.app_instances) >= 2
+        )
         t_title = (trigger_win.title or "").strip()
         r_title = (resolved.title or "").strip()
         if t_title and r_title and t_title.lower() not in self._GENERIC_TERMINAL_TITLES:
             t_hint = parse_window_title_hint(t_title)
             r_hint = parse_window_title_hint(r_title)
             if t_hint is not None or r_hint is not None:
-                if t_hint is None or r_hint is None or t_hint.session_token != r_hint.session_token:
+                if skip_ghostty_surface_title:
+                    if (
+                        t_hint is not None
+                        and r_hint is not None
+                        and t_hint.session_token != r_hint.session_token
+                    ):
+                        return True
+                elif t_hint is None or r_hint is None or t_hint.session_token != r_hint.session_token:
                     return True
-            else:
+            elif not skip_ghostty_surface_title:
                 norm_fn = (
                     _normalize_tmux_title_for_drift
                     if (trigger_win.tmux_pane or resolved.tmux_pane)
@@ -1913,7 +2268,23 @@ class MacOSPlatform(JsonlShimMixin):
             return self.get_foreground_window()
         fg_dl = deadline_after(MACOS_FG_PROBE_BUDGET_SEC, clock=time.monotonic)
         if is_ghostty_app(window.process, window.bundle_id):
-            if window.surface_id or (window.title and not self._which("osascript")):
+            if _is_ghostty_window_fallback(window):
+                if not window.tty and not window.tty_ambiguous:
+                    return self._build_ghostty_secondary_window(
+                        hwnd=window.hwnd,
+                        process=window.process,
+                        title=window.title,
+                        bundle_id=window.bundle_id,
+                        app_pid=window.pid,
+                        ax_trusted=window.ax_trusted,
+                        app_instances=window.app_instances,
+                        deadline=fg_dl,
+                        probe_ptys=True,
+                    )
+                return window
+            if window.surface_id or (
+                window.title and window.app_instances < 2 and not self._which("osascript")
+            ):
                 return self._enrich_window_tmux_target(window, deadline=fg_dl)
             return self.get_foreground_window(hint=window)
         if is_apple_terminal_app(window.process, window.bundle_id):
@@ -2716,6 +3087,30 @@ class MacOSPlatform(JsonlShimMixin):
             return True
         if origin.surface_id and current.surface_id and origin.surface_id != current.surface_id:
             return True
+        if origin.surface_id and current.ghostty_window_fallback:
+            return True
+        if origin.ghostty_window_fallback:
+            if current.hwnd <= 0 or current.surface_id:
+                return True
+            if origin.pid > 1 and current.pid > 1 and origin.pid != current.pid:
+                return True
+            if current.ghostty_window_fallback:
+                orig_tty_fb = normalize_tty_path(origin.tty)
+                cur_tty_fb = normalize_tty_path(current.tty)
+                if orig_tty_fb and cur_tty_fb and orig_tty_fb != cur_tty_fb:
+                    return True
+                orig_title_fb = (origin.title or "").strip()
+                cur_title_fb = (current.title or "").strip()
+                if orig_title_fb and not cur_title_fb:
+                    return True
+                if orig_title_fb and cur_title_fb:
+                    o_hint_fb = parse_window_title_hint(orig_title_fb)
+                    c_hint_fb = parse_window_title_hint(cur_title_fb)
+                    if o_hint_fb is not None and c_hint_fb is not None:
+                        return o_hint_fb.session_token != c_hint_fb.session_token
+                    if _normalize_title_for_drift(orig_title_fb) != _normalize_title_for_drift(cur_title_fb):
+                        return True
+                return False
         if (
             not self.is_allowed_terminal(origin)
             and (origin.process or origin.bundle_id)
@@ -2880,6 +3275,10 @@ class MacOSPlatform(JsonlShimMixin):
         strict_tty: bool = False,
         deadline: float | None = None,
     ) -> tuple[str, str]:
+        if _is_ghostty_window_fallback(win):
+            return "", ""
+        if win.tty_ambiguous and not normalize_tty_path(win.tty):
+            return "", ""
         if (win.process or win.bundle_id) and not is_macos_terminal_window(win.process, win.bundle_id):
             return "", ""
         if self._tmux_probe_fn is None and not self._resolve_tmux_exe():
@@ -2920,7 +3319,12 @@ class MacOSPlatform(JsonlShimMixin):
                 if _tty_matches(client.client_tty, target_tty) and pane.pane_id:
                     return (pane.socket_path or client.socket_path), pane.pane_id
             return "", ""
-        if not strict_tty and not win.surface_id and (raw_tmux := (self.env.get("TMUX") or "").strip()):
+        if (
+            not strict_tty
+            and not win.surface_id
+            and not (is_ghostty_app(win.process, win.bundle_id) and win.app_instances >= 2)
+            and (raw_tmux := (self.env.get("TMUX") or "").strip())
+        ):
             env_sock = parse_tmux_socket_from_env(raw_tmux)
             scoped_snap = snap
             if env_sock:
@@ -2946,7 +3350,11 @@ class MacOSPlatform(JsonlShimMixin):
     def _enrich_window_tmux_target(
         self, win: ForegroundWindow, *, deadline: float | None = None
     ) -> ForegroundWindow:
-        if win.tmux_pane or (win.ax_trusted is not None and win.hwnd <= 0 and not win.tty):
+        if (
+            win.tmux_pane
+            or _is_ghostty_window_fallback(win)
+            or (win.ax_trusted is not None and win.hwnd <= 0 and not win.tty)
+        ):
             return win
         sock_path, pane_id = self._resolve_window_tmux_target(win, deadline=deadline)
         if not pane_id:
@@ -3078,6 +3486,57 @@ class MacOSPlatform(JsonlShimMixin):
             fg = self._enrich_window_tmux_target(fg, deadline=deadline)
         return fg
 
+    def _query_ghostty_fallback_delivery_window(
+        self, *, deadline: float | None = None
+    ) -> ForegroundWindow:
+        """Native-only foreground check for verified secondary Ghostty delivery.
+
+        Reads GUI PID, CGWindowNumber, and native AXTitle directly from the shim so
+        delivery never blocks on or fails closed due to an unresponsive background P1.
+        """
+        if getattr(self._query_frontmost_probe, "__func__", None) is MacOSPlatform._query_frontmost_probe:
+            probe = self._query_frontmost_probe(deadline=deadline, shim_only=True)
+        else:
+            probe = self._query_frontmost_probe(deadline=deadline)
+        if not (probe.process or probe.bundle_id):
+            return ForegroundWindow(origin_drifted=True)
+        if not is_ghostty_app(probe.process, probe.bundle_id):
+            return ForegroundWindow(
+                hwnd=probe.hwnd,
+                process=probe.process,
+                title=probe.title,
+                bundle_id=probe.bundle_id,
+                pid=probe.pid,
+                ax_trusted=probe.ax_trusted,
+                app_instances=probe.app_instances,
+            )
+        eff_name = probe.process or "Ghostty"
+        eff_bundle = probe.bundle_id or GHOSTTY_BUNDLE_ID
+        if not probe.from_shim or probe.hwnd <= 0 or probe.pid <= 0:
+            return ForegroundWindow(
+                hwnd=probe.hwnd,
+                process=eff_name,
+                title=probe.title,
+                bundle_id=eff_bundle,
+                pid=probe.pid,
+                ax_trusted=probe.ax_trusted,
+                origin_drifted=True,
+                app_instances=probe.app_instances,
+            )
+        return ForegroundWindow(
+            hwnd=probe.hwnd,
+            process=eff_name,
+            title=probe.title,
+            bundle_id=eff_bundle,
+            surface_id="",
+            tty="",
+            cwd="",
+            pid=probe.pid,
+            ax_trusted=probe.ax_trusted,
+            app_instances=probe.app_instances,
+            ghostty_window_fallback=True,
+        )
+
     def _call_query_paste_foreground_window(
         self, *, deadline: float | None = None
     ) -> ForegroundWindow:
@@ -3167,9 +3626,15 @@ class MacOSPlatform(JsonlShimMixin):
         expected_fg: ForegroundWindow | None = None,
     ) -> tuple[bool, str, str]:
         cur_proc = expected_fg.process if expected_fg is not None else ""
+        require_window_guard = (
+            _is_ghostty_window_fallback(origin_window)
+            or _is_ghostty_window_fallback(expected_fg)
+        )
         if self._has_managed_shim():
             req: dict[str, Any] = {"cmd": "paste_cmd_v", "deadline_ms": 750}
             self._populate_paste_expectations(req, origin_window=origin_window, expected_fg=expected_fg)
+            if require_window_guard and int(req.get("expect_hwnd") or 0) <= 0:
+                return False, "focus_changed", cur_proc
             try:
                 if getattr(self._shim_rpc, "__func__", None) is JsonlShimMixin._shim_rpc:
                     res = self._shim_rpc(req, timeout_sec=1.0, allow_retry=False, raise_not_sent=True)
@@ -3202,7 +3667,13 @@ class MacOSPlatform(JsonlShimMixin):
                         res_proc,
                     )
                 return False, raw_reason, res_proc
+            if require_window_guard:
+                return False, "shim_paste_unconfirmed", cur_proc
 
+        if require_window_guard:
+            # Verified secondary Ghostty requires native expect_hwnd enforcement; NEVER fall
+            # back to unguarded System Events global Cmd+V when the shim is unavailable.
+            return False, "shim_unavailable", cur_proc
         p = self._run_osascript(["-e", _CMD_V_SCRIPT], timeout=2.5)
         if p is not None and p.returncode == 0:
             return True, "ok", cur_proc
@@ -3502,12 +3973,23 @@ class MacOSPlatform(JsonlShimMixin):
             or origin_window.tty
             or origin_window.tmux_pane
         )
+        def _probe_delivery_fg(probe_deadline: float | None) -> ForegroundWindow:
+            if (
+                _is_ghostty_window_fallback(origin_window)
+                and getattr(self._query_paste_foreground_window, "__func__", None)
+                is MacOSPlatform._query_paste_foreground_window
+                and getattr(self.get_foreground_window, "__func__", None)
+                is MacOSPlatform.get_foreground_window
+            ):
+                return self._query_ghostty_fallback_delivery_window(deadline=probe_deadline)
+            return self._call_query_paste_foreground_window(deadline=probe_deadline)
+
         try:
             first_fg_dl = min(
                 pre_hold_deadline,
                 deadline_after(MACOS_FG_PROBE_BUDGET_SEC, clock=time.monotonic),
             )
-            fg = self._call_query_paste_foreground_window(deadline=first_fg_dl)
+            fg = _probe_delivery_fg(first_fg_dl)
         except Exception:
             if same_window_verifier is not None:
                 return _fallback_to_clipboard("focus_changed", origin_window.process if origin_window else "")
@@ -3528,7 +4010,8 @@ class MacOSPlatform(JsonlShimMixin):
                 deadline=pre_hold_deadline,
             )
         if (
-            self._is_focus_drifted(origin_window, fg)
+            fg.origin_drifted
+            or self._is_focus_drifted(origin_window, fg)
             or (
                 unknown_origin
                 and (fg.process or fg.bundle_id)
@@ -3538,7 +4021,15 @@ class MacOSPlatform(JsonlShimMixin):
         ):
             return _fallback_to_clipboard("focus_changed", fg.process)
         fg_is_term = self.is_allowed_terminal(fg)
-        if fg_is_term and self.env.get("TMUX") and (tmux_exe := self._resolve_tmux_exe()):
+        bypass_tmux_for_ghostty_fallback = (
+            _is_ghostty_window_fallback(origin_window) or _is_ghostty_window_fallback(fg)
+        )
+        if (
+            fg_is_term
+            and not bypass_tmux_for_ghostty_fallback
+            and self.env.get("TMUX")
+            and (tmux_exe := self._resolve_tmux_exe())
+        ):
             eff_sock = ""
             target_p = ""
             if origin_window is not None and origin_window.tmux_pane:
@@ -3583,7 +4074,11 @@ class MacOSPlatform(JsonlShimMixin):
             if target_p:
                 return _fallback_to_clipboard("tmux_paste_failed", fg.process)
         eff_tty = normalize_tty_path(fg.tty)
-        if fg_is_term and (eff_tty or fg.pid > 1 or (origin_window is not None and origin_window.tmux_pane)):
+        if (
+            fg_is_term
+            and not bypass_tmux_for_ghostty_fallback
+            and (eff_tty or fg.pid > 1 or (origin_window is not None and origin_window.tmux_pane))
+        ):
             tmux_out = self._try_deliver_attached_tmux(
                 text,
                 seq_id=seq_id,
@@ -3732,7 +4227,7 @@ class MacOSPlatform(JsonlShimMixin):
                 deadline_after(MACOS_DELIVER_FG_RECHECK_BUDGET_SEC, clock=time.monotonic),
             )
             try:
-                fg = self._call_query_paste_foreground_window(deadline=fg_recheck_deadline)
+                fg = _probe_delivery_fg(fg_recheck_deadline)
             except Exception:
                 if same_window_verifier is not None:
                     return _fallback_to_clipboard("focus_changed", prev_fg_proc)
@@ -3756,7 +4251,7 @@ class MacOSPlatform(JsonlShimMixin):
                 # conversation switches (e.g. A -> B with unchanged window_id) that occurred
                 # while the desktop verifier was querying disk/SQLite.
                 try:
-                    post_fg = self._call_query_paste_foreground_window(deadline=fg_recheck_deadline)
+                    post_fg = _probe_delivery_fg(fg_recheck_deadline)
                 except Exception:
                     return _fallback_to_clipboard("focus_changed", fg.process or prev_fg_proc)
                 if (
@@ -3767,6 +4262,8 @@ class MacOSPlatform(JsonlShimMixin):
                         "focus_changed", post_fg.process or fg.process or prev_fg_proc
                     )
 
+        if bypass_tmux_for_ghostty_fallback and not self._has_managed_shim():
+            return _fallback_to_clipboard("shim_unavailable", fg.process)
         if not _confirm_commit():
             return PasteOutcome(False, False, "cancelled", fg.process)
         if self._shim_supports_paste_clip():

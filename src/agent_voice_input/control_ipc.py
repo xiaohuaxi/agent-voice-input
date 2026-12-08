@@ -395,6 +395,14 @@ def _has_window_fields(req: Mapping[str, Any]) -> bool:
 
 def _window_from_mapping(m: Mapping[str, Any]) -> ForegroundWindow:
     raw_ax = m.get("ax_trusted")
+    raw_inst = m.get("app_instances")
+    if isinstance(raw_inst, bool):
+        app_instances = 0
+    else:
+        try:
+            app_instances = max(0, int(raw_inst or 0))
+        except (TypeError, ValueError):
+            app_instances = 0
     return ForegroundWindow(
         hwnd=int(m.get("hwnd") or 0),
         process=str(m.get("process") or ""),
@@ -409,6 +417,7 @@ def _window_from_mapping(m: Mapping[str, Any]) -> ForegroundWindow:
         tmux_pane=str(m.get("tmux_pane") or ""),
         document=str(m.get("document") or ""),
         page_url=str(m.get("page_url") or ""),
+        app_instances=app_instances,
     )
 
 

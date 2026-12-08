@@ -1443,6 +1443,8 @@ def _tty_matches(a: str, b: str) -> bool:
 def collect_darwin_window_pty_tree(
     rows: Sequence[tuple[int, int, str, str, list[str]]],
     root_pid: int,
+    *,
+    exclude_root_tty: bool = False,
 ) -> tuple[set[str], set[int]]:
     """Collect ``(tab_ttys, descendant_pids)`` beneath a Darwin GUI terminal ``root_pid``.
 
@@ -1450,6 +1452,9 @@ def collect_darwin_window_pty_tree(
     controlling TTY so nested tool sub-PTYs (e.g. ``agy`` / ``codex`` PTY
     runners) are not mistaken for separate terminal tabs, while
     ``descendant_pids`` captures the full process subtree under ``root_pid``.
+    When ``exclude_root_tty=True`` (used for a known GUI app root that may have
+    inherited its launcher shell's controlling TTY), the root's own TTY is
+    excluded so only newly allocated child tab PTYs are collected.
     """
     if root_pid <= 1 or not rows:
         return set(), set()
@@ -1463,10 +1468,10 @@ def collect_darwin_window_pty_tree(
     descendant_pids: set[int] = set()
     tab_ttys: set[str] = set()
     root_tty = tty_by_pid.get(root_pid, "")
-    if root_tty:
+    if root_tty and not exclude_root_tty:
         tab_ttys.add(root_tty)
 
-    queue: list[tuple[int, bool]] = [(root_pid, bool(root_tty))]
+    queue: list[tuple[int, bool]] = [(root_pid, bool(root_tty) and not exclude_root_tty)]
     seen: set[int] = {root_pid}
     while queue:
         cur, has_tab_tty = queue.pop(0)
@@ -1476,6 +1481,8 @@ def collect_darwin_window_pty_tree(
             seen.add(ch)
             descendant_pids.add(ch)
             ch_tty = tty_by_pid.get(ch, "")
+            if exclude_root_tty and root_tty and ch_tty and _tty_matches(ch_tty, root_tty):
+                ch_tty = ""
             next_has_tty = has_tab_tty or bool(ch_tty)
             if not has_tab_tty and ch_tty:
                 tab_ttys.add(ch_tty)

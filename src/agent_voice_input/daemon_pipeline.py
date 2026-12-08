@@ -1447,7 +1447,7 @@ def _resolve_stage1_context(
             }
             if real_tracker:
                 sync_kwargs["optional_deadline"] = stage1_opt_dl
-            if win.tty_ambiguous:
+            if win.tty_ambiguous or win.ghostty_window_fallback:
                 sync_kwargs["allow_unscoped_fallback"] = False
             st.snap = tracker.sync_session(**sync_kwargs)
         else:
