@@ -27,6 +27,7 @@ from agent_voice_input._remote_probe import (  # noqa: E402
     _RESERVED_BOUNDARY_TAGS,
     _neutralize_reserved_boundary_tags,
 )
+from agent_voice_input.app_scope import GROKBOT_BUNDLE_ID  # noqa: E402
 from agent_voice_input.asr_base import BaseAsrProvider  # noqa: E402
 from agent_voice_input.cancel import CancelToken  # noqa: E402
 from agent_voice_input.config import (  # noqa: E402
@@ -43,6 +44,7 @@ from agent_voice_input.config import (  # noqa: E402
 from agent_voice_input.config_toml import _parse_simple_toml  # noqa: E402
 from agent_voice_input.daemon import VoiceInputDaemon, _QueuedUtterance  # noqa: E402
 from agent_voice_input.daemon_pipeline import (  # noqa: E402
+    _OriginWindowProbe,
     _Stage1State,
     _execute_stage2_refine,
     build_pipeline_summary,
@@ -81,7 +83,21 @@ from agent_voice_input.refiner_core import (  # noqa: E402
 )
 from agent_voice_input.refiner_responses import OpenAIResponsesRefiner  # noqa: E402
 from agent_voice_input.session_ctx import SessionTracker  # noqa: E402
+from agent_voice_input.workspace_grokbot import (  # noqa: E402
+    GROKBOT_MATCHED_BY,
+    read_grokbot_selection,
+)
 from tests.test_agy_refiner import FAKE_AGY_SCRIPT  # noqa: E402
+from tests.test_grokbot_session import (  # noqa: E402
+    _SLOT_A,
+    _UUID_A,
+    _UUID_B,
+    _bot_entry,
+    _persist_dir,
+    _setup_grokbot_env,
+    _user_entry,
+    _write_blob_atomic,
+)
 
 
 def _make_test_wav(duration_sec: float = 0.8, freq: float = 440.0, amp: float = 0.25) -> bytes:
@@ -256,6 +272,7 @@ def _run_daemon_utterance(
     audio_source: str = "avfoundation",
     no_paste: bool = False,
     cancel_token: CancelToken | None = None,
+    origin_probe: _OriginWindowProbe | None = None,
     timeout_sec: float = 10.0,
 ) -> _QueuedUtterance:
     task = _QueuedUtterance(
@@ -266,6 +283,7 @@ def _run_daemon_utterance(
         cancel_token=cancel_token or CancelToken(),
         no_paste=no_paste,
         silent_hud=True,
+        origin_probe=origin_probe,
     )
     with daemon._commit_cv:
         daemon._enqueue_utterance_locked(task)
@@ -2772,6 +2790,212 @@ class TestGeneralHistoryRealWorldE2EScenarios(unittest.TestCase):
         )
         self.assertEqual(res_gm_hist.used_fallback, "asr_draft")
         self.assertEqual(res_gm_hist.text, log_draft)
+
+
+class TestGrokBotAndGeneralHistorySeam(unittest.TestCase):
+    """Cross-feature integration seams between macOS Grok Bot sessions and GeneralHistoryStore."""
+
+    def test_seam_active_grokbot_agent_mode_neither_reads_nor_writes_general_history(self) -> None:
+        """(a) Active Grok Bot conversation promotes to agent mode and neither reads nor writes GeneralHistoryStore."""
+        wav_bytes = _make_test_wav(duration_sec=0.5)
+        cfg = Config(
+            refiner=RefinerConfig(
+                provider="deepseek",
+                general_history=GeneralHistoryConfig(enabled=True, scope="global"),
+            )
+        )
+        store = GeneralHistoryStore(cfg.refiner.general_history, tz=_UTC8)
+        store.append("私聊前置个人口述", process="WeChat", ts=_ts(2026, 12, 8, 9, 0))
+        snap_before = store.snapshot()
+
+        grok_win = ForegroundWindow(
+            hwnd=42,
+            process="Grok Bot",
+            bundle_id=GROKBOT_BUNDLE_ID,
+            title="Grok Bot",
+        )
+        seen_verifiers: list[bool] = []
+
+        def _deliver(txt: str, kw: dict) -> PasteOutcome:
+            verifier = kw.get("same_window_verifier")
+            seen_verifiers.append(callable(verifier))
+            self.assertTrue(callable(verifier))
+            self.assertTrue(verifier(grok_win))
+            return PasteOutcome(True, True, "ok", "Grok Bot", True)
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            _setup_grokbot_env(
+                td_path,
+                slot=_SLOT_A,
+                agent_id=_UUID_A,
+                entries=[
+                    _user_entry(1, "帮我看一下 Grok Bot 里的 replica 同步逻辑"),
+                    _bot_entry(2, "已经定位到 workspace_grokbot.py 的增量游标逻辑"),
+                ],
+            )
+            env = {"HOME": str(td_path), "DEEPSEEK_API_KEY": "sk-test"}
+            asr = _RecordingAsr("把 Grok Bot 的游标校验再收紧一点")
+            refiner = _SpyRefiner(out_text="把 Grok Bot 的游标校验再收紧一点。")
+            tracker = SessionTracker(home_dir=td_path, runtime_dir=td_path / "rt", env=env)
+            daemon = VoiceInputDaemon(
+                cfg,
+                env=env,
+                runtime_dir=td_path / "rt",
+                platform=_MinimalFakePlatform(deliver_fn=_deliver),
+                asr_provider=asr,
+                refiner=refiner,
+                tracker=tracker,
+                general_history=store,
+            )
+            try:
+                task = _run_daemon_utterance(daemon, wav_bytes, seq_id=1, win=grok_win)
+                last_res = dict(daemon.last_result or {})
+                self.assertEqual(last_res.get("mode"), "agent")
+                self.assertIsNotNone(task.st)
+                assert task.st is not None and task.st.snap is not None
+                self.assertEqual(task.st.snap.match.matched_by, GROKBOT_MATCHED_BY)
+                self.assertTrue(str(last_res.get("session_key", "")).startswith("grokbot:"))
+                self.assertTrue(last_res.get("pasted"))
+                self.assertEqual(seen_verifiers, [True])
+
+                # Refiner ran in agent mode with Grok Bot session key and ZERO general_history injection
+                self.assertEqual(len(refiner.calls), 1)
+                call = refiner.calls[0]
+                self.assertEqual(call["mode"], "agent")
+                self.assertEqual(call["general_history"], ())
+                self.assertEqual(call["general_history_eviction_epoch"], 0)
+                self.assertTrue(call["session_key"])
+                self.assertFalse(call["session_key"].startswith("general:"))
+
+                # Active Grok Bot utterance must NOT be written into GeneralHistoryStore
+                self.assertEqual(store.snapshot(), snap_before)
+            finally:
+                daemon.close()
+
+    def test_seam_empty_grokbot_degraded_general_switch_bot_drift_isolates_general_history(self) -> None:
+        """(b) Empty-conversation Grok Bot degrades to general with same_window_verifier; switching bots
+        either pre-Stage1 (origin_drifted) or pre-delivery (verifier rejects -> clipboard) preserves
+        GeneralHistoryStore read/write isolation boundaries."""
+        import urllib.parse
+
+        wav_bytes = _make_test_wav(duration_sec=0.5)
+        cfg = Config(
+            refiner=RefinerConfig(
+                provider="deepseek",
+                general_history=GeneralHistoryConfig(enabled=True, scope="global"),
+            )
+        )
+        grok_win = ForegroundWindow(
+            hwnd=43,
+            process="Grok Bot",
+            bundle_id=GROKBOT_BUNDLE_ID,
+            title="Grok Bot",
+        )
+        acct = urllib.parse.quote(_SLOT_A, safe="!'()*")
+        sel_key = f"sand.client.slice.account.{acct}.selection.last-agent"
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            root = _persist_dir(td_path)
+            _setup_grokbot_env(td_path, slot=_SLOT_A, agent_id=_UUID_A, entries=[])
+            env = {"HOME": str(td_path), "DEEPSEEK_API_KEY": "sk-test"}
+
+            # --- Case 1: Empty Grok Bot binds verifier in Stage 1; user switches bot during Stage 2 ---
+            store1 = GeneralHistoryStore(cfg.refiner.general_history, tz=_UTC8)
+            store1.append("私聊前置个人口述", process="WeChat", ts=_ts(2026, 12, 8, 9, 0))
+            snap1_before = store1.snapshot()
+
+            class _SwitchingRefiner(_SpyRefiner):
+                def refine(self, asr_input, **kw):
+                    # User switches from Bot A to Bot B while Stage 2 is running
+                    _write_blob_atomic(root, sel_key, {"schemaVersion": 1, "value": {"agentId": _UUID_B}})
+                    return super().refine(asr_input, **kw)
+
+            verifier_results: list[bool] = []
+
+            def _deliver_with_verifier(txt: str, kw: dict) -> PasteOutcome:
+                ow = kw.get("origin_window")
+                if ow is not None and ow.origin_drifted:
+                    return PasteOutcome(pasted=False, clipboard=True, reason="origin_drifted", fg_process="Grok Bot")
+                verifier = kw.get("same_window_verifier")
+                self.assertTrue(callable(verifier), "empty Grok Bot must attach same_window_verifier")
+                ok = bool(verifier(grok_win))
+                verifier_results.append(ok)
+                if not ok:
+                    return PasteOutcome(pasted=False, clipboard=True, reason="window_changed", fg_process="Grok Bot")
+                return PasteOutcome(pasted=True, clipboard=True, reason="ok", fg_process="Grok Bot")
+
+            refiner1 = _SwitchingRefiner(out_text="新对话首句，但中途切走了。")
+            daemon1 = VoiceInputDaemon(
+                cfg,
+                env=env,
+                runtime_dir=td_path / "rt1",
+                platform=_MinimalFakePlatform(deliver_fn=_deliver_with_verifier),
+                asr_provider=_RecordingAsr("新对话首句但中途切走了"),
+                refiner=refiner1,
+                tracker=SessionTracker(home_dir=td_path, runtime_dir=td_path / "rt1", env=env),
+                general_history=store1,
+            )
+            try:
+                _run_daemon_utterance(daemon1, wav_bytes, seq_id=1, win=grok_win)
+                last1 = dict(daemon1.last_result or {})
+                self.assertEqual(last1.get("mode"), "general")
+                self.assertFalse(last1.get("pasted"))
+                self.assertEqual(verifier_results, [False])
+                # Stage 2 ran while still validly on Bot A (general mode), so read was allowed...
+                self.assertEqual(len(refiner1.calls), 1)
+                self.assertEqual(refiner1.calls[0]["mode"], "general")
+                self.assertEqual(refiner1.calls[0]["general_history"], snap1_before)
+                # ...but delivery fell back to clipboard (pasted=False), so write MUST be blocked!
+                self.assertEqual(store1.snapshot(), snap1_before)
+            finally:
+                daemon1.close()
+
+            # --- Case 2: User switches bot during recording (before Stage 1), marking origin_drifted ---
+            _write_blob_atomic(root, sel_key, {"schemaVersion": 1, "value": {"agentId": _UUID_A}})
+            sel_a = read_grokbot_selection(home=td_path, env=env)
+            self.assertIsNotNone(sel_a)
+            assert sel_a is not None
+            probe = _OriginWindowProbe(
+                _MinimalFakePlatform(),
+                grok_win,
+                1,
+                grokbot_home=td_path,
+                grokbot_env=env,
+                initial_grokbot_selection=sel_a,
+                initial_grokbot_checked=True,
+            )
+            # Switch to Bot B before Stage 1 runs -> Stage 1 detects drift and sets origin_drifted=True
+            _write_blob_atomic(root, sel_key, {"schemaVersion": 1, "value": {"agentId": _UUID_B}})
+
+            store2 = GeneralHistoryStore(cfg.refiner.general_history, tz=_UTC8)
+            store2.append("私聊前置个人口述", process="WeChat", ts=_ts(2026, 12, 8, 9, 5))
+            snap2_before = store2.snapshot()
+            refiner2 = _SpyRefiner(out_text="录音中途切 Bot 的口述。")
+            daemon2 = VoiceInputDaemon(
+                cfg,
+                env=env,
+                runtime_dir=td_path / "rt2",
+                platform=_MinimalFakePlatform(deliver_fn=_deliver_with_verifier),
+                asr_provider=_RecordingAsr("录音中途切 Bot 的口述"),
+                refiner=refiner2,
+                tracker=SessionTracker(home_dir=td_path, runtime_dir=td_path / "rt2", env=env),
+                general_history=store2,
+            )
+            try:
+                _run_daemon_utterance(daemon2, wav_bytes, seq_id=2, win=grok_win, origin_probe=probe)
+                last2 = dict(daemon2.last_result or {})
+                self.assertEqual(last2.get("mode"), "general")
+                self.assertFalse(last2.get("pasted"))
+                # origin_drifted=True MUST block both reading and writing GeneralHistoryStore!
+                self.assertEqual(len(refiner2.calls), 1)
+                self.assertEqual(refiner2.calls[0]["mode"], "general")
+                self.assertEqual(refiner2.calls[0]["general_history"], ())
+                self.assertEqual(refiner2.calls[0]["session_key"], "")
+                self.assertEqual(store2.snapshot(), snap2_before)
+            finally:
+                daemon2.close()
 
 
 if __name__ == "__main__":

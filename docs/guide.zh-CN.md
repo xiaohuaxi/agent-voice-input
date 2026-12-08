@@ -23,6 +23,7 @@
 | **桌面 App** | **Antigravity / AGY 桌面版** | `✅` *(macOS)* / `🧪` *(Windows)* | **Antigravity 2.0 独立桌面版** macOS 真机实测通过（只读 `conversation_summaries.db` + 标题匹配、工作区 `git`/文件名与 `brain/` 增量缓存及切会话防串台），兼容老版 VS Code Fork *（WSL2 仅扫 WSL 目录）* |
 | **桌面 App** | **ChatGPT / Codex 统一桌面端** | `✅` *(macOS)* / `🧪` *(Windows)* | macOS 真机实测通过（`com.openai.codex`）：只读 `~/.codex/sqlite/codex.db` + `~/.codex/sessions/*.jsonl`，本地仓库任务自动升格 `agent` 模式，普通云端 ChatGPT 保持 `general` 模式，投递前复核同窗切会话；Windows 提供精修落字与锁窗防串台 |
 | **桌面 App** | **Claude 桌面版** | `✅` *(macOS)* / `🧪` *(Windows)* | macOS 真机实测通过（`com.anthropic.claudefordesktop`）：**Code & Cowork** 本地会话绑定（有界只读 `AXWebArea` 探测、`Claude`/`Claude-3p` 扫描、`50K` 缓存与投递前复核），云端 Chat 保持 `general` 模式；Windows 提供精修落字与锁窗防串台 |
+| **桌面 App** | **Grok Bot** | `🧪` *(macOS)* | macOS 原生只读会话绑定（`com.anysphere.sand`）：活跃对话自动升格 `agent` 模式并挂载 `50K` 增量 replica 缓存与投递前 Bot/账号切换复核，空对话安全降级为 `general` 模式 |
 | **桌面 App** | **其他桌面 IDE** | `🧪` | IDE（**VS Code**、**Cursor**、**Windsurf**、**JetBrains**、**Zed** 等）走 `coding_gui` 挂载工作区 `git`/文件名；在 IDE 内置终端运行 CLI Agent 同样按 `coding_gui` 处理（跳过 CLI `sync_session` 与内置终端分屏区分） |
 | **桌面 App** | **其他任意桌面 App** *（浏览器、IM、笔记、邮件等）* | `⚪` | 默认 `hotkey.scope = "all"` 走 `general` 通用润色模式（仅挂个人热词，精修落字 + 锁窗防串台） |
 

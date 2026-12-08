@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **macOS Grok Bot native read-only desktop session support**: Added read-only session binding for macOS **Grok Bot** (`com.anysphere.sand`, `workspace_grokbot.py`), promoting active conversations to `agent` mode with `50K` incremental replica caching, pre-delivery bot/account switch verification, and safe `general`-mode fallback on empty conversations.
+- **Opt-in in-memory personal dictation history for `general` mode**: Added `[refiner.general_history]` (`enabled = false` by default, `scope = "global" | "app"`, `max_chars = 40000`, `chunk_chars = 10000`, pure in-memory with zero disk I/O and cleared on restart) to feed recent confirmed `general`-mode dictations as sealed Stage 2 reference chunks with prefix-cache reuse, echo interception, and strict isolation from `agent` mode.
+
+### Fixed
+- **macOS multi-instance Ghostty focus & cross-instance `tmux` routing**: Fixed focus-change verification and foreground window resolution when multiple Ghostty instances run simultaneously, preventing background instances from hijacking `tmux` pane context or paste delivery.
+
 ## [0.23.2] - 2026-12-04
 
 ### Changed
