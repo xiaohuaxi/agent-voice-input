@@ -81,6 +81,7 @@ TIER_2_MODULES: tuple[str, ...] = (
     "workspace_agy",
     "workspace_codex",
     "workspace_claude",
+    "workspace_grokbot",
     "session_title",
     "integrate",
     "_tmux",

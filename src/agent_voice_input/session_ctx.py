@@ -11,6 +11,7 @@ Supports ``codex``, ``claude`` (Claude Code), and ``agy`` (Antigravity CLI) acro
 """
 from __future__ import annotations
 
+from bisect import bisect_left, bisect_right
 from collections import OrderedDict
 from dataclasses import dataclass, field, replace
 import hashlib
@@ -140,7 +141,9 @@ from .session_model import (
     SessionState,
     TitleHint,
     _infer_cli_word_from_title,
+    _resolve_refiner_chunk_params,
     chunk_turns_for_refiner,
+    compute_sealed_turn_boundaries,
     parse_window_title_hint,
 )
 from .session_registry import (
@@ -158,6 +161,12 @@ from .session_registry import (
     _validate_registry_record,
 )
 from .workspace_agy import discover_antigravity_ide_prior_sessions
+from .workspace_grokbot import (
+    GROKBOT_CLI,
+    GROKBOT_MATCHED_BY,
+    parse_grokbot_replica,
+    read_grokbot_replica_if_changed,
+)
 from .workspace_ctx import (
     REPO_FILES_CACHE_TTL_SEC,
     SessionMatch,
@@ -318,6 +327,7 @@ _AUTHORITATIVE_DESKTOP_MATCHED_BY: tuple[str, ...] = (
     "codex_desktop_db",
     "claude_desktop_code",
     "claude_desktop_cowork",
+    GROKBOT_MATCHED_BY,
 )
 
 
@@ -2885,6 +2895,11 @@ class SessionTracker:
         state.codex_saw_item_completed = False
         state.claude_just_compacted = False
         state.claude_seen_audit_ids.clear()
+        state.replica_cursor = None
+        state.replica_turn_seqs.clear()
+        state.replica_entry_identities = ()
+        state.replica_sealed_boundaries.clear()
+        state.replica_chunk_params = None
         state.generation += 1
 
     def _consume_parsed_record(self, state: SessionState, obj: Mapping[str, Any]) -> None:
@@ -3033,6 +3048,135 @@ class SessionTracker:
             return True
         nread, digest = _hash_file_prefix(f, state.byte_offset)
         return nread == state.byte_offset and digest == state.prefix_hasher.digest()
+
+    @staticmethod
+    def _has_consistent_replica_overlap(state: SessionState, rep: Any) -> bool:
+        """Return True when a lower-max_seq snapshot still belongs to the same conversation.
+
+        Primary check compares immutable raw entry identities ``(seq, id, timestampMs)``
+        (including non-text event entries) across the overlapping seq range so a coincidental
+        common phrase cannot mask a real reset and event-heavy windows survive tail edits.
+        Falls back to strict all-turn overlap (requiring >=2 turns or a non-trivial turn)
+        only when synthetic test fixtures omit both ``id`` and ``timestampMs``.
+        """
+        if rep.min_seq < 0 or rep.max_seq < 0:
+            return False
+        prev_ids = state.replica_entry_identities
+        new_ids = rep.entry_identities
+        if prev_ids and new_ids:
+            prev_by_seq = {s: (eid, ts) for s, eid, ts in prev_ids}
+            common = [
+                (prev_by_seq[s], (eid, ts))
+                for s, eid, ts in new_ids
+                if s in prev_by_seq
+            ]
+            if not common:
+                return False
+            has_identity = any(
+                bool(p_id or n_id or p_ts is not None or n_ts is not None)
+                for (p_id, p_ts), (n_id, n_ts) in common
+            )
+            if has_identity:
+                return all(prev_ident == new_ident for prev_ident, new_ident in common)
+
+        if not rep.turns or not state.replica_turn_seqs:
+            return False
+        seqs = state.replica_turn_seqs
+        turns = state.clean_turns
+        lo = bisect_left(seqs, rep.min_seq)
+        hi = bisect_right(seqs, rep.max_seq, lo)
+        if lo >= hi:
+            return False
+        existing_by_seq = {seqs[i]: turns[i] for i in range(lo, hi)}
+        new_by_seq = {s: (r, t) for s, r, t in rep.turns}
+        if existing_by_seq != new_by_seq:
+            return False
+        return (
+            len(existing_by_seq) >= 2
+            or len(next(iter(existing_by_seq.values()))[1]) > 16
+        )
+
+    def _ingest_grokbot_replica(self, state: SessionState) -> None:
+        """Ingest a whole-document Grok Bot replica JSON with O(1) stat short-circuit and overlap sync."""
+        status, raw, start_stat, end_stat = read_grokbot_replica_if_changed(
+            state.jsonl_path, state.verified_stat
+        )
+        if status == "unchanged":
+            return
+        if status != "read" or raw is None or start_stat is None or end_stat is None:
+            return
+        rep = parse_grokbot_replica(raw)
+        if rep is None:
+            return
+
+        cur_cursor = state.replica_cursor
+        if cur_cursor is not None:
+            prev_epoch, last_seq = cur_cursor
+            epoch_changed = bool(prev_epoch and rep.epoch and rep.epoch != prev_epoch)
+            if epoch_changed:
+                need_rebuild = True
+            elif rep.max_seq < last_seq:
+                need_rebuild = not self._has_consistent_replica_overlap(state, rep)
+            else:
+                need_rebuild = False
+        else:
+            prev_epoch = ""
+            need_rebuild = True
+
+        if need_rebuild:
+            if cur_cursor is not None:
+                self._reset_state(state, state.jsonl_path)
+            state.clean_turns.extend((r, t) for _, r, t in rep.turns)
+            state.replica_turn_seqs.extend(s for s, _, _ in rep.turns)
+            new_epoch = rep.epoch
+        else:
+            new_epoch = rep.epoch or prev_epoch
+            seqs = state.replica_turn_seqs
+            turns = state.clean_turns
+            # Preserve slid-out turns (seq < rep.min_seq), reconcile the overlapping 200-entry
+            # window in-place, and roll back sealed_boundaries only from the first mutated index
+            # so earlier unaffected 50K chunks remain byte-identical.
+            win_start = bisect_left(seqs, rep.min_seq) if rep.min_seq >= 0 else len(seqs)
+            old_count = len(seqs) - win_start
+            new_turns = rep.turns
+            new_count = len(new_turns)
+            match_len = 0
+            limit = min(old_count, new_count)
+            while match_len < limit:
+                idx = win_start + match_len
+                ns, nr, nt = new_turns[match_len]
+                if seqs[idx] != ns or turns[idx] != (nr, nt):
+                    break
+                match_len += 1
+            first_diff_idx = win_start + match_len
+            if match_len < old_count or match_len < new_count:
+                del turns[first_diff_idx:]
+                del seqs[first_diff_idx:]
+                for s, r, t in new_turns[match_len:]:
+                    turns.append((r, t))
+                    seqs.append(s)
+                if state.replica_sealed_boundaries:
+                    state.replica_sealed_boundaries = [
+                        b for b in state.replica_sealed_boundaries if b <= first_diff_idx
+                    ]
+
+        max_c, eff_c = state.replica_chunk_params or _resolve_refiner_chunk_params(
+            self.context_max_chars, None
+        )
+        state.replica_chunk_params = (max_c, eff_c)
+        state.replica_sealed_boundaries = compute_sealed_turn_boundaries(
+            state.clean_turns,
+            max_chars=max_c,
+            chunk_chars=eff_c,
+            existing_boundaries=state.replica_sealed_boundaries,
+        )
+        state.replica_cursor = (new_epoch, rep.max_seq)
+        state.replica_entry_identities = rep.entry_identities
+        state.file_id = (end_stat[0], end_stat[1])
+        state.last_mtime_ns = end_stat[3]
+        state.last_ctime_ns = end_stat[4]
+        state.byte_offset = 0
+        state.verified_stat = end_stat if end_stat == start_stat else None
 
     def _ingest_jsonl_delta(self, state: SessionState) -> None:
         path = state.jsonl_path
@@ -4427,7 +4571,10 @@ class SessionTracker:
         )
         need_prior_discovery = False
         authoritative_cwd = eff_match.matched_by in _AUTHORITATIVE_DESKTOP_MATCHED_BY
-        allow_cold_start_prior = eff_match.matched_by != "claude_desktop_cowork"
+        allow_cold_start_prior = eff_match.matched_by not in (
+            "claude_desktop_cowork",
+            GROKBOT_MATCHED_BY,
+        )
         prior_scope = "agy_ide" if eff_match.matched_by in ("ide_brain", "ide_db_title") else "cli"
         with self._lock:
             norm_path = (
@@ -4436,7 +4583,8 @@ class SessionTracker:
                 else eff_match.jsonl_path
             )
 
-            state = self._states.get(eff_match.session_key)
+            eff_state_key = eff_match.state_key
+            state = self._states.get(eff_state_key)
             if _is_cancelled_signal(cancel_token):
                 return SessionSnapshot(
                     match=eff_match,
@@ -4449,16 +4597,16 @@ class SessionTracker:
                 )
             if state is None:
                 state = SessionState(
-                    session_key=eff_match.session_key,
+                    session_key=eff_state_key,
                     cli=eff_match.cli,
                     session_id=eff_match.session_id,
                     jsonl_path=norm_path,
                     cwd=eff_match.cwd,
                     matched_by=eff_match.matched_by,
                 )
-                self._put_state_locked(eff_match.session_key, state)
+                self._put_state_locked(eff_state_key, state)
             else:
-                self._touch_state_locked(eff_match.session_key)
+                self._touch_state_locked(eff_state_key)
                 if eff_match.matched_by and (authoritative_cwd or not state.matched_by):
                     state.matched_by = eff_match.matched_by
                 if authoritative_cwd:
@@ -4468,7 +4616,10 @@ class SessionTracker:
                 if norm_path != state.jsonl_path:
                     self._reset_state(state, norm_path)
 
-            self._ingest_jsonl_delta(state)
+            if state.cli == GROKBOT_CLI:
+                self._ingest_grokbot_replica(state)
+            else:
+                self._ingest_jsonl_delta(state)
 
             if authoritative_cwd:
                 state.cwd = eff_match.cwd
@@ -4998,8 +5149,27 @@ class SessionTracker:
                 self._touch_state_locked(session_key)
             turns_copy = list(state.clean_turns) if state is not None else []
             cwd = eff_ws or (state.cwd if state is not None else "")
+            sealed_bounds: tuple[int, ...] = ()
+            if state is not None and state.cli == GROKBOT_CLI and max_chars > 0:
+                req_params = _resolve_refiner_chunk_params(max_chars, chunk_chars)
+                if state.replica_chunk_params is None or (
+                    state.replica_chunk_params != req_params
+                    and not state.replica_sealed_boundaries
+                ):
+                    state.replica_chunk_params = req_params
+                if state.replica_chunk_params == req_params:
+                    state.replica_sealed_boundaries = compute_sealed_turn_boundaries(
+                        turns_copy,
+                        max_chars=req_params[0],
+                        chunk_chars=req_params[1],
+                        existing_boundaries=state.replica_sealed_boundaries,
+                    )
+                    sealed_bounds = tuple(state.replica_sealed_boundaries)
             dialog_chunks = chunk_turns_for_refiner(
-                turns_copy, max_chars=max_chars, chunk_chars=chunk_chars
+                turns_copy,
+                max_chars=max_chars,
+                chunk_chars=chunk_chars,
+                sealed_boundaries=sealed_bounds,
             )
             prior_chunk = self._resolve_prior_chunk_for_window_locked(
                 state,

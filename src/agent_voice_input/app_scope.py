@@ -587,6 +587,19 @@ def is_claude_desktop_window(win: WindowLike) -> bool:
     return False
 
 
+GROKBOT_BUNDLE_ID = "com.anysphere.sand"
+
+
+def is_grokbot_desktop_window(win: WindowLike) -> bool:
+    """Return True when ``win`` belongs to the macOS Grok Bot desktop app (not a terminal)."""
+    if is_terminal_window(win):
+        return False
+    bid = (win.bundle_id or "").strip().lower()
+    if bid:
+        return bid == GROKBOT_BUNDLE_ID
+    return normalize_app_token(win.process) == "grok bot"
+
+
 @dataclass(frozen=True)
 class IdeTitleInfo:
     root_name: str = ""

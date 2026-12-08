@@ -331,6 +331,7 @@ class TestModuleImportDagAndProbeIsolation(unittest.TestCase):
             "workspace_agy",
             "workspace_codex",
             "workspace_claude",
+            "workspace_grokbot",
         ):
             if mod_name in edges:
                 for forbidden_asr_mod in ("asr_base", "asr_doubao", "asr_providers"):
@@ -344,6 +345,7 @@ class TestModuleImportDagAndProbeIsolation(unittest.TestCase):
             "workspace_agy",
             "workspace_codex",
             "workspace_claude",
+            "workspace_grokbot",
         ):
             for forbidden_ws_dep in (
                 "refiner_core",
@@ -368,13 +370,13 @@ class TestModuleImportDagAndProbeIsolation(unittest.TestCase):
                     edges[mod_name],
                     f"{mod_name}.py must not import {forbidden_ws_dep}",
                 )
-        for adapter_mod in ("workspace_agy", "workspace_codex", "workspace_claude"):
+        for adapter_mod in ("workspace_agy", "workspace_codex", "workspace_claude", "workspace_grokbot"):
             self.assertNotIn(
                 adapter_mod,
                 edges["workspace_ctx"],
                 f"workspace_ctx.py must not import {adapter_mod}",
             )
-            for peer_mod in ("workspace_agy", "workspace_codex", "workspace_claude"):
+            for peer_mod in ("workspace_agy", "workspace_codex", "workspace_claude", "workspace_grokbot"):
                 if peer_mod != adapter_mod:
                     self.assertNotIn(
                         peer_mod,
@@ -461,6 +463,7 @@ class TestModuleImportDagAndProbeIsolation(unittest.TestCase):
                 "workspace_agy",
                 "workspace_codex",
                 "workspace_claude",
+                "workspace_grokbot",
             ):
                 self.assertNotIn(
                     forbidden_plat_dep,
@@ -797,7 +800,7 @@ class TestModuleImportDagAndProbeIsolation(unittest.TestCase):
             "heavy = [m for m in ('asr_base', 'asr_doubao', 'asr_providers', 'refiner_core', 'refiner_agy', 'refiner_responses', 'refiner', 'daemon', 'control_ipc', 'daemon_pipeline', 'http_retry', 'http_transport', "
             "'platform_common', 'ffmpeg_recorder', 'platform_wsl', 'platform_macos', 'platform_linux', "
             "'linux_hotkeys_common', 'linux_hotkeys_gnome', 'linux_hotkeys_kde', 'linux_hotkeys', 'audio_proc', 'hud', 'prompts', "
-            "'workspace_ctx', 'workspace_agy', 'workspace_codex', 'workspace_claude', "
+            "'workspace_ctx', 'workspace_agy', 'workspace_codex', 'workspace_claude', 'workspace_grokbot', "
             "'session_model', 'session_discovery', 'session_registry', 'session_ctx', "
             "'remote_foreground', 'remote_ssh', "
             "'hotwords', 'hotwords_budget', 'hotwords_edit', "
@@ -899,7 +902,7 @@ class TestModuleImportDagAndProbeIsolation(unittest.TestCase):
                 "'platform_common', 'ffmpeg_recorder', 'platform_wsl', 'platform_macos', 'platform_linux', "
                 "'linux_env', 'linux_hotkeys_common', 'linux_hotkeys_gnome', 'linux_hotkeys_kde', 'linux_hotkeys', "
                 "'audio_proc', 'hud', 'prompts', "
-                "'workspace_agy', 'workspace_codex', 'workspace_claude', "
+                "'workspace_agy', 'workspace_codex', 'workspace_claude', 'workspace_grokbot', "
                 "'hotwords', 'hotwords_budget', 'hotwords_edit', "
                 "'cli_common', 'cli_ping', 'cli_hotwords', 'cli_doctor', 'cli_setup', 'cli_run', "
                 "'archive', 'diag', 'context_sync', 'credentials', 'credentials_codex', 'credentials_agy'"
@@ -1012,6 +1015,7 @@ class TestModuleImportDagAndProbeIsolation(unittest.TestCase):
                 "'agent_voice_input.refiner_responses', 'agent_voice_input.refiner', "
                 "'agent_voice_input.workspace_ctx', 'agent_voice_input.workspace_agy', "
                 "'agent_voice_input.workspace_codex', 'agent_voice_input.workspace_claude', "
+                "'agent_voice_input.workspace_grokbot', "
                 "'agent_voice_input.session_model', 'agent_voice_input.session_discovery', "
                 "'agent_voice_input.session_registry', 'agent_voice_input.session_ctx', "
                 "'agent_voice_input.remote_foreground', 'agent_voice_input.remote_ssh'"

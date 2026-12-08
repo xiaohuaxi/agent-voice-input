@@ -93,6 +93,7 @@ from .daemon_pipeline import (
     PipelineResult,
     _OriginWindowProbe,
     _Stage1State,
+    _capture_grokbot_origin_selection,
     _derive_failed_label,
     _execute_audio_gate,
     _execute_stage1,
@@ -2203,6 +2204,12 @@ class VoiceInputDaemon:
                     if self._recording_active and self._recording_seq_id == cur_seq:
                         self._origin_win = window
 
+            origin_grokbot_sel, origin_grokbot_checked = _capture_grokbot_origin_selection(
+                window,
+                home=getattr(self.tracker, "home", None),
+                env=self.env,
+            )
+
             prefetch_dispatched = False
 
             def _on_origin_resolved(
@@ -2239,6 +2246,10 @@ class VoiceInputDaemon:
                     cur_seq,
                     cancel_token=origin_tok,
                     on_resolved=_on_origin_resolved,
+                    grokbot_home=getattr(self.tracker, "home", None),
+                    grokbot_env=self.env,
+                    initial_grokbot_selection=origin_grokbot_sel,
+                    initial_grokbot_checked=origin_grokbot_checked,
                 )
                 with self._lock:
                     if self._recording_active and self._recording_seq_id == cur_seq:

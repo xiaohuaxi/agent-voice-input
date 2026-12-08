@@ -20,6 +20,7 @@ from .app_scope import (
     is_antigravity_ide_window,
     is_claude_desktop_window,
     is_codex_desktop_window,
+    is_grokbot_desktop_window,
     is_remote_ide_window,
     is_terminal_window,
     normalize_app_token,
@@ -104,6 +105,12 @@ from .workspace_claude import (
     resolve_claude_desktop_session_by_title,
 )
 from .workspace_codex import resolve_codex_desktop_session_by_title
+from .workspace_grokbot import (
+    GROKBOT_MATCHED_BY,
+    GrokbotSelection,
+    read_grokbot_selection,
+    resolve_grokbot_desktop_session,
+)
 from .workspace_ctx import (
     _dedupe_hotwords_ci,
     _effective_is_wsl,
@@ -150,6 +157,7 @@ _KNOWN_MATCHED_BY: frozenset[str] = frozenset(
         "codex_desktop_db",
         "claude_desktop_code",
         "claude_desktop_cowork",
+        GROKBOT_MATCHED_BY,
         "explicit",
         "remote",
         "remote_ssh",
@@ -870,6 +878,12 @@ def _resolve_pipeline_window_routing(
     m = (explicit_mode or "auto").strip().lower()
     if m == "general":
         return False, "general"
+    if window_title_override is None and is_grokbot_desktop_window(win):
+        # Dedicated Grok Bot desktop route: never enter terminal sync_session, background tmux,
+        # remote prefetch, or IDE workspace_cwd fallback (even under explicit mode="agent" or
+        # polluted cwd/tty metadata). Stage 1 dynamically elevates to "agent" only when the
+        # selected replica contains valid conversation turns.
+        return False, "general"
     # Shared-process X11 terminal (e.g. gnome-terminal-server with multiple tabs) or truncated
     # /proc scan could not uniquely converge TTY: never fall back to background tmux scanning
     # unless an explicit session-hook title fingerprint, tmux pane, or --title override exists.
@@ -935,6 +949,8 @@ class _Stage1State:
     claude_promoted_sid: str = ""
     claude_promoted_route_id: str = ""
     agy_bound_sid: str = ""
+    grokbot_bound_sid: str = ""
+    grokbot_bound_account: str = ""
     utterance_id: str = ""
     record_ts: float = 0.0
     record_ts_iso: str = ""
@@ -948,13 +964,20 @@ def _make_desktop_same_window_verifier(
     tracker: SessionTracker,
     env: Mapping[str, str],
 ) -> Callable[[ForegroundWindow], bool] | None:
-    """Return a same-window conversation verifier for Codex desktop, Claude Desktop, or AGY 2.0 deliveries."""
+    """Return a same-window conversation verifier for Codex, Claude, AGY 2.0, or Grok Bot desktop deliveries."""
     orig_win = st.win
     codex_sid = st.codex_promoted_sid
     claude_sid = st.claude_promoted_sid
     claude_route_id = st.claude_promoted_route_id
     agy_sid = st.agy_bound_sid
-    if (not codex_sid and not claude_sid and not agy_sid) or orig_win.origin_drifted:
+    grokbot_sid = st.grokbot_bound_sid
+    grokbot_account = st.grokbot_bound_account
+    if (
+        not codex_sid
+        and not claude_sid
+        and not agy_sid
+        and not grokbot_sid
+    ) or orig_win.origin_drifted:
         return None
     if codex_sid:
         kind = "codex"
@@ -962,9 +985,12 @@ def _make_desktop_same_window_verifier(
     elif claude_sid:
         kind = "claude"
         bound_sid = claude_sid
-    else:
+    elif agy_sid:
         kind = "agy"
         bound_sid = agy_sid
+    else:
+        kind = "grokbot"
+        bound_sid = grokbot_sid
     orig_title = (orig_win.title or "").strip()
     orig_bundle = (orig_win.bundle_id or "").strip().lower()
 
@@ -995,8 +1021,10 @@ def _make_desktop_same_window_verifier(
             is_target_app = is_codex_desktop_window(cur_win)
         elif kind == "claude":
             is_target_app = is_claude_desktop_window(cur_win)
-        else:
+        elif kind == "agy":
             is_target_app = is_antigravity_ide_window(cur_win)
+        else:
+            is_target_app = is_grokbot_desktop_window(cur_win)
         if not same_window or not (is_target_app or same_desktop_proc or same_desktop_bundle):
             return True
         cur_title = (cur_win.title or "").strip()
@@ -1026,6 +1054,20 @@ def _make_desktop_same_window_verifier(
             if deadline is not None and time.monotonic() >= deadline:
                 return False
             return bool(re_match is not None and re_match.session_id == bound_sid)
+        if kind == "grokbot":
+            try:
+                cur_sel = read_grokbot_selection(
+                    home=tracker.home, env=env, deadline=deadline
+                )
+            except Exception:
+                return False
+            if deadline is not None and time.monotonic() >= deadline:
+                return False
+            if cur_sel is None:
+                return False
+            if grokbot_account and cur_sel.account_encoded != grokbot_account:
+                return False
+            return cur_sel.agent_id.lower() == bound_sid.lower()
         if cur_title == orig_title:
             return True
         try:
@@ -1381,6 +1423,25 @@ ONCE_ARCHIVE_TRANSCODE_BUDGET_SEC: float = 9.0
 ONCE_ARCHIVE_WAIT_SAFETY_SEC: float = 15.0
 
 
+def _snap_state_key(snap: SessionSnapshot | None) -> str:
+    """Return internal account-scoped state/refiner key while preserving public ``session_key``."""
+    if snap is None:
+        return ""
+    return str(getattr(snap, "state_key", "") or snap.session_key or "")
+
+
+def _capture_grokbot_origin_selection(
+    win: ForegroundWindow | None,
+    *,
+    home: Path | None,
+    env: Mapping[str, str] | None,
+) -> tuple[GrokbotSelection | None, bool]:
+    """Capture O(1) Grok Bot ``(account, agentId)`` at recording start when foreground is Grok Bot."""
+    if win is None or win.origin_drifted or not is_grokbot_desktop_window(win):
+        return None, False
+    return read_grokbot_selection(home=home, env=env), True
+
+
 def _resolve_stage1_context(
     st: _Stage1State,
     *,
@@ -1397,6 +1458,8 @@ def _resolve_stage1_context(
     optional_soft_cap_sec: float = LOCAL_OPTIONAL_CONTEXT_SOFT_CAP_SEC,
     attach_single_hop: bool = False,
     known_cwds_override: Sequence[str] | None = None,
+    grokbot_origin_selection: GrokbotSelection | None = None,
+    grokbot_origin_checked: bool = False,
 ) -> Any:
     """Shared real window routing, session/IDE/desktop context resolution, and hotwords builder."""
     t_sync0 = time.monotonic()
@@ -1632,12 +1695,64 @@ def _resolve_stage1_context(
     elif eff_mode == "general" and (win.process or win.bundle_id):
         codex_match = None
         claude_match = None
+        grokbot_match = None
         opt_dl = stage1_opt_dl
-        if (
-            not origin_drifted
-            and (explicit_mode or "auto").strip().lower() != "general"
-            and not _opt_expired(opt_dl)
-        ):
+        allow_desktop_context = (explicit_mode or "auto").strip().lower() != "general"
+        if not origin_drifted and is_grokbot_desktop_window(win):
+            _checkpoint()
+            if grokbot_origin_checked:
+                if grokbot_origin_selection is None:
+                    # Recording started in Grok Bot without a verifiable selected bot identity:
+                    # keep delivery on clipboard so mid-ASR bot selection cannot mis-paste.
+                    st.win = replace(win, origin_drifted=True)
+                    origin_drifted = True
+                else:
+                    st.grokbot_bound_sid = grokbot_origin_selection.agent_id
+                    st.grokbot_bound_account = grokbot_origin_selection.account_encoded
+                    if not _opt_expired(opt_dl):
+                        cur_sel = read_grokbot_selection(
+                            home=tracker.home,
+                            env=env,
+                            deadline=opt_dl,
+                        )
+                        if (
+                            cur_sel is None
+                            or cur_sel.account_encoded != grokbot_origin_selection.account_encoded
+                            or cur_sel.agent_id != grokbot_origin_selection.agent_id
+                        ):
+                            st.win = replace(win, origin_drifted=True)
+                            origin_drifted = True
+                        elif allow_desktop_context:
+                            grokbot_match = resolve_grokbot_desktop_session(
+                                home=tracker.home,
+                                env=env,
+                                deadline=opt_dl,
+                                selection=grokbot_origin_selection,
+                            )
+            else:
+                grok_sel = (
+                    read_grokbot_selection(
+                        home=tracker.home,
+                        env=env,
+                        deadline=opt_dl,
+                    )
+                    if not _opt_expired(opt_dl)
+                    else None
+                )
+                if grok_sel is not None:
+                    st.grokbot_bound_sid = grok_sel.agent_id
+                    st.grokbot_bound_account = grok_sel.account_encoded
+                    if allow_desktop_context:
+                        grokbot_match = resolve_grokbot_desktop_session(
+                            home=tracker.home,
+                            env=env,
+                            deadline=opt_dl,
+                            selection=grok_sel,
+                        )
+                else:
+                    st.win = replace(win, origin_drifted=True)
+                    origin_drifted = True
+        elif not origin_drifted and allow_desktop_context and not _opt_expired(opt_dl):
             _checkpoint()
             if is_codex_desktop_window(win):
                 codex_match = resolve_codex_desktop_session_by_title(
@@ -1692,6 +1807,24 @@ def _resolve_stage1_context(
                 st.snap = tracker.sync_ide_session(
                     claude_match, cold_start_fallback=cfg.refiner.cold_start_fallback
                 )
+        elif grokbot_match is not None:
+            if real_tracker:
+                grok_snap = tracker.sync_ide_session(
+                    grokbot_match,
+                    include_git_info=False,
+                    cold_start_fallback=cfg.refiner.cold_start_fallback,
+                    optional_deadline=opt_dl,
+                    cancel_token=eff_cancel,
+                )
+            else:
+                grok_snap = tracker.sync_ide_session(
+                    grokbot_match,
+                    cold_start_fallback=cfg.refiner.cold_start_fallback,
+                )
+            if grok_snap is not None and grok_snap.clean_turns:
+                eff_mode = "agent"
+                st.eff_mode = "agent"
+                st.snap = grok_snap
 
     _checkpoint()
     if (
@@ -1737,7 +1870,7 @@ def _resolve_stage1_context(
             cfg,
             asr_ctx,
             tracker=tracker if (st.snap is not None or st.workspace_cwd) else None,
-            session_key=st.snap.session_key if st.snap else "",
+            session_key=_snap_state_key(st.snap),
             mode=eff_mode,
             workspace_cwd=st.workspace_cwd,
             vocabulary_hints=st.vocabulary_hints,
@@ -1882,11 +2015,15 @@ def _execute_stage1(
     _ = archive_sink
 
     eff_origin_win = origin_window
+    grokbot_origin_sel: GrokbotSelection | None = None
+    grokbot_origin_checked = False
     if origin_probe is not None:
         eff_origin_win = origin_probe.resolve(
             origin_resolve_timeout_sec, cancel_token=cancel_token
         )
         st.win = eff_origin_win
+        grokbot_origin_sel = origin_probe.grokbot_selection
+        grokbot_origin_checked = origin_probe.grokbot_checked
         _checkpoint()
 
     asr_ctx = _resolve_stage1_context(
@@ -1903,6 +2040,8 @@ def _execute_stage1(
         cancel_token=cancel_token,
         attach_single_hop=_is_single_hop_asr_provider(eff_asr),
         known_cwds_override=known_cwds_override,
+        grokbot_origin_selection=grokbot_origin_sel,
+        grokbot_origin_checked=grokbot_origin_checked,
     )
 
     _checkpoint()
@@ -1917,7 +2056,7 @@ def _execute_stage1(
             prep_skey = (
                 ""
                 if _is_ephemeral_workspace_snapshot(st.snap)
-                else (st.snap.session_key if st.snap else "")
+                else _snap_state_key(st.snap)
             )
             prep_fn(prep_skey)
         except Exception:
@@ -1965,7 +2104,7 @@ def _build_refine_kwargs(
     isolate_refiner_session: bool = False,
 ) -> dict[str, Any]:
     """Build canonical Stage 2 ``refiner.refine`` kwargs shared by daemon and single-shot pipeline."""
-    real_skey = st.snap.session_key if st.snap else ""
+    real_skey = _snap_state_key(st.snap)
     is_ephemeral_ws = _is_ephemeral_workspace_snapshot(st.snap)
     ref_session_key = "" if (isolate_refiner_session or is_ephemeral_ws) else real_skey
     ref_tracker: Any = tracker
@@ -2054,6 +2193,7 @@ def run_pipeline_once(
     queue_wait_ms: int = 0,
     known_cwds_override: Sequence[str] | None = None,
     isolate_refiner_session: bool = False,
+    origin_probe: _OriginWindowProbe | None = None,
 ) -> PipelineResult:
     eff_env = os.environ if env is None else env
     eff_creds = creds or resolve_credentials(cfg, eff_env)
@@ -2164,6 +2304,7 @@ def run_pipeline_once(
                 cancel_reason_fn=_cancel_reason,
                 archive_sink=eff_sink,
                 known_cwds_override=known_cwds_override,
+                origin_probe=origin_probe,
             )
             if st.skipped_reason:
                 sr = st.skipped_reason
@@ -2396,7 +2537,7 @@ def run_probe_route_request(
     else:
         ctx_blocks, _ = build_refiner_context_chunks(
             cfg,
-            session_key=st.snap.session_key if st.snap else "",
+            session_key=_snap_state_key(st.snap),
             tracker=probe_tracker if (st.snap is not None or st.workspace_cwd) else None,
             fallback_context=st.asr_ctx_dialog,
             workspace_cwd=st.workspace_cwd,
@@ -2604,6 +2745,10 @@ class _OriginWindowProbe:
         "_err",
         "_done",
         "_spawn_failed",
+        "_grokbot_home",
+        "_grokbot_env",
+        "_grokbot_selection",
+        "_grokbot_checked",
     )
 
     def __init__(
@@ -2614,6 +2759,10 @@ class _OriginWindowProbe:
         *,
         cancel_token: CancelToken | None = None,
         on_resolved: Callable[[ForegroundWindow], None] | None = None,
+        grokbot_home: Path | None = None,
+        grokbot_env: Mapping[str, str] | None = None,
+        initial_grokbot_selection: GrokbotSelection | None = None,
+        initial_grokbot_checked: bool = False,
     ) -> None:
         self._platform = platform
         self._trigger_win = trigger_win
@@ -2624,14 +2773,22 @@ class _OriginWindowProbe:
         self._err: list[BaseException | None] = [None]
         self._done: threading.Event | None = None
         self._spawn_failed = False
+        self._grokbot_home = grokbot_home
+        self._grokbot_env = grokbot_env
+        self._grokbot_selection: GrokbotSelection | None = initial_grokbot_selection
+        self._grokbot_checked: bool = bool(initial_grokbot_checked)
 
         if trigger_win is not None and trigger_win.origin_drifted:
+            self._grokbot_selection = None
+            self._grokbot_checked = False
             self._immediate = trigger_win
             return
         has_resolver = callable(self._resolver)
         if not has_resolver and _has_window_identity(trigger_win):
             assert trigger_win is not None
-            self._immediate = self._apply_conflict_check(trigger_win)
+            imm = self._apply_conflict_check(trigger_win)
+            self._capture_grokbot_origin(imm)
+            self._immediate = imm
             return
 
         done_evt = threading.Event()
@@ -2649,6 +2806,7 @@ class _OriginWindowProbe:
                 else:
                     sampled = self._platform.get_foreground_window()
                     final_win = self._finalize_sampled(sampled, require_identity=False)
+                self._capture_grokbot_origin(final_win)
                 self._box[0] = final_win
             except BaseException as exc:
                 self._err[0] = exc
@@ -2669,6 +2827,26 @@ class _OriginWindowProbe:
         except Exception:
             self._done = None
             self._spawn_failed = True
+
+    def _capture_grokbot_origin(self, final_win: ForegroundWindow) -> None:
+        if final_win.origin_drifted or not is_grokbot_desktop_window(final_win):
+            self._grokbot_selection = None
+            self._grokbot_checked = False
+            return
+        if not self._grokbot_checked:
+            self._grokbot_selection = read_grokbot_selection(
+                home=self._grokbot_home,
+                env=self._grokbot_env,
+            )
+            self._grokbot_checked = True
+
+    @property
+    def grokbot_selection(self) -> GrokbotSelection | None:
+        return self._grokbot_selection
+
+    @property
+    def grokbot_checked(self) -> bool:
+        return self._grokbot_checked
 
     def _drifted_fallback(self) -> ForegroundWindow:
         tw = self._trigger_win

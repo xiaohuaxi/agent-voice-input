@@ -51,6 +51,11 @@ class SessionState:
     codex_saw_item_completed: bool = False
     claude_just_compacted: bool = False
     claude_seen_audit_ids: set[str] = field(default_factory=set)
+    replica_cursor: tuple[str, int] | None = None
+    replica_turn_seqs: list[int] = field(default_factory=list)
+    replica_entry_identities: tuple[tuple[int, str, int | None], ...] = ()
+    replica_sealed_boundaries: list[int] = field(default_factory=list)
+    replica_chunk_params: tuple[int, int] | None = None
     is_remote: bool = False
     host_name: str = ""
     remote_etag: str = ""
@@ -88,6 +93,10 @@ class SessionSnapshot:
     @property
     def session_key(self) -> str:
         return self.match.session_key
+
+    @property
+    def state_key(self) -> str:
+        return self.match.state_key
 
     def format_dialog(self, max_chars: int = 16000) -> str:
         return format_turns_text(self.clean_turns, max_chars=max_chars)
@@ -185,22 +194,10 @@ def format_turns_text(turns: Sequence[tuple[str, str]], max_chars: int = 16000) 
     return "\n\n".join(blocks)
 
 
-def chunk_turns_for_refiner(
-    turns: Sequence[tuple[str, str]],
-    *,
-    max_chars: int = DEFAULT_REFINER_CONTEXT_MAX_CHARS,
-    chunk_chars: int | None = None,
-) -> list[str]:
-    """Pack turns into deterministic fixed-boundary text chunks with ~1/4-window eviction.
-
-    Chunks are anchored from ``turns[0]`` forward (~1/4 of ``max_chars`` by default, e.g. 50K
-    for 200K) and evicted in whole-chunk steps once ``max_chars`` is exceeded, keeping the
-    remaining ~3/4 prefix byte-identical across subsequent turns.
-    Uses third-party transcript labels (``[Speaker]`` / ``[CLI Agent]``) rather than
-    ``[Assistant]`` so Stage 2 refiners do not mistake downstream agent turns for their own.
-    """
-    if not turns or max_chars <= 0:
-        return []
+def _resolve_refiner_chunk_params(
+    max_chars: int,
+    chunk_chars: int | None,
+) -> tuple[int, int]:
     default_chunk = (
         DEFAULT_REFINER_CHUNK_CHARS
         if max_chars == DEFAULT_REFINER_CONTEXT_MAX_CHARS
@@ -208,16 +205,87 @@ def chunk_turns_for_refiner(
     )
     target_chunk = max(256, default_chunk) if chunk_chars is None else int(chunk_chars)
     eff_chunk = max(256, min(target_chunk, max(256, max_chars // 2)))
+    return max_chars, eff_chunk
+
+
+def _format_refiner_turn_entry(role: str, text: str, max_chars: int) -> str:
+    tag = "Speaker" if role == "user" else "CLI Agent"
+    prefix = f"[{tag}]\n"
+    entry = f"{prefix}{text}"
+    if len(entry) > max_chars:
+        rem = max(0, max_chars - len(prefix))
+        return f"{prefix}{text[-rem:]}" if rem > 0 else prefix.rstrip()
+    return entry
+
+
+def compute_sealed_turn_boundaries(
+    turns: Sequence[tuple[str, str]],
+    *,
+    max_chars: int = DEFAULT_REFINER_CONTEXT_MAX_CHARS,
+    chunk_chars: int | None = None,
+    existing_boundaries: Sequence[int] = (),
+) -> list[int]:
+    """Return monotonic turn-index cut points separating sealed chunks from the open tail."""
+    n_turns = len(turns)
+    if n_turns == 0 or max_chars <= 0:
+        return []
+    _, eff_chunk = _resolve_refiner_chunk_params(max_chars, chunk_chars)
+    boundaries: list[int] = []
+    prev_b = 0
+    for b in existing_boundaries:
+        if prev_b < b <= n_turns:
+            boundaries.append(b)
+            prev_b = b
+    cur_len = 0
+    has_cur = False
+    for idx in range(prev_b, n_turns):
+        role, text = turns[idx]
+        entry = _format_refiner_turn_entry(role, text, max_chars)
+        sep = 2 if has_cur else 0
+        if has_cur and cur_len + sep + len(entry) > eff_chunk:
+            boundaries.append(idx)
+            cur_len = len(entry)
+        else:
+            cur_len += sep + len(entry)
+            has_cur = True
+    return boundaries
+
+
+def chunk_turns_for_refiner(
+    turns: Sequence[tuple[str, str]],
+    *,
+    max_chars: int = DEFAULT_REFINER_CONTEXT_MAX_CHARS,
+    chunk_chars: int | None = None,
+    sealed_boundaries: Sequence[int] = (),
+) -> list[str]:
+    """Pack turns into deterministic fixed-boundary text chunks with ~1/4-window eviction.
+
+    Chunks are anchored from ``turns[0]`` forward (~1/4 of ``max_chars`` by default, e.g. 50K
+    for 200K) and evicted in whole-chunk steps once ``max_chars`` is exceeded, keeping the
+    remaining ~3/4 prefix byte-identical across subsequent turns. When ``sealed_boundaries`` is
+    supplied (e.g. Grok Bot streaming replicas), already-sealed prefix chunks keep their exact
+    cut points and are never reopened even if a later turn in the open tail shrinks.
+    Uses third-party transcript labels (``[Speaker]`` / ``[CLI Agent]``) rather than
+    ``[Assistant]`` so Stage 2 refiners do not mistake downstream agent turns for their own.
+    """
+    if not turns or max_chars <= 0:
+        return []
+    _, eff_chunk = _resolve_refiner_chunk_params(max_chars, chunk_chars)
     chunks: list[str] = []
+    n_turns = len(turns)
+    start_idx = 0
+    for b in sealed_boundaries:
+        if start_idx < b <= n_turns:
+            seg = [
+                _format_refiner_turn_entry(role, text, max_chars)
+                for role, text in turns[start_idx:b]
+            ]
+            chunks.append("\n\n".join(seg))
+            start_idx = b
     cur: list[str] = []
     cur_len = 0
-    for role, text in turns:
-        tag = "Speaker" if role == "user" else "CLI Agent"
-        prefix = f"[{tag}]\n"
-        entry = f"{prefix}{text}"
-        if len(entry) > max_chars:
-            rem = max(0, max_chars - len(prefix))
-            entry = f"{prefix}{text[-rem:]}" if rem > 0 else prefix.rstrip()
+    for role, text in turns[start_idx:]:
+        entry = _format_refiner_turn_entry(role, text, max_chars)
         sep = 2 if cur else 0
         if cur and cur_len + sep + len(entry) > eff_chunk:
             chunks.append("\n\n".join(cur))

@@ -77,7 +77,7 @@ Global Hotkey / CLI IPC (`control.sock`: toggle | rec_start | rec_stop | cancel)
 | `session_title.py` | OSC 2 terminal title & registry helper for Claude Code and Antigravity CLI. |
 | `integrate.py` | Idempotent CLI hook installer for Claude Code, Codex CLI, and Antigravity CLI. |
 | `workspace_ctx.py` | Git status, shallow workspace scan, workspace hotwords, shared desktop helpers. |
-| `workspace_{agy,claude,codex}.py` | Desktop binding: Antigravity IDE, Claude Desktop (Code/Cowork), Codex Desktop. |
+| `workspace_{agy,claude,codex,grokbot}.py` | Desktop binding: Antigravity IDE, Claude Desktop (Code/Cowork), Codex Desktop, macOS Grok Bot. |
 | `remote_foreground.py` | Local SSH foreground detection, title/argv host parsing, hostname matching. |
 | `remote_ssh.py`, `_remote_probe.py` | Allowlisted zero-install `ssh <host> python3 -` probe, circuit breaker, async prefetch. |
 

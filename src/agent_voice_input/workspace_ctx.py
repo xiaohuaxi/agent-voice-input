@@ -45,23 +45,31 @@ from .app_scope import (
 
 @dataclass(frozen=True)
 class SessionMatch:
-    cli: str  # "codex" | "claude" | "agy" | "workspace" | "remote"
+    cli: str  # "codex" | "claude" | "agy" | "grokbot" | "workspace" | "remote"
     session_id: str
     jsonl_path: str
     cwd: str = ""
-    matched_by: str = ""  # "registry" | "title_uuid" | "title_prefix" | "tmux_registry" | "tmux_pane_title" | "tmux_proc_scan" | "tty_registry" | "tty_ps" | "proc_scan" | "recent_root" | "ide_brain" | "ide_db_title" | "codex_desktop_db" | "claude_desktop_code" | "claude_desktop_cowork" | "remote_*"
+    matched_by: str = ""  # "registry" | "title_uuid" | "title_prefix" | "tmux_registry" | "tmux_pane_title" | "tmux_proc_scan" | "tty_registry" | "tty_ps" | "proc_scan" | "recent_root" | "ide_brain" | "ide_db_title" | "codex_desktop_db" | "claude_desktop_code" | "claude_desktop_cowork" | "grokbot_selection" | "remote_*"
     pts_mtime: float = 0.0
     jsonl_mtime: float = 0.0
     thread_name: str = ""
     origin: str = "local"
     host_name: str = ""
     remote_title: str = ""
+    account_scope: str = ""
 
     @property
     def session_key(self) -> str:
         if self.origin == "remote" and self.host_name:
             return f"remote:{self.host_name}:{self.cli}:{self.session_id}"
         return f"{self.cli}:{self.session_id}"
+
+    @property
+    def state_key(self) -> str:
+        """Internal tracker/refiner cache key scoped by opaque ``account_scope`` when set."""
+        if self.account_scope:
+            return f"{self.session_key}@{self.account_scope}"
+        return self.session_key
 
 
 # ---------------------------------------------------------------------------
