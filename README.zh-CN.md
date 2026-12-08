@@ -16,6 +16,12 @@
 - **持续演进的个人与项目热词库**：在 `personal.txt` 中固定项目专词与误听别名，还可让 Coding Agent 定期复盘历史记录，让识别与精修越用越准。
 - **本机采集处理、零安装 SSH、零遥测**：在本机完成录音、静音裁剪与上下文选取，再直连你选择的模型或订阅渠道（无作者中转服务器、零遥测）；使用远端 SSH 无需转发麦克风（远端仅需 Python `>= 3.10`）；无第三方 Python 运行时依赖。
 
+## 演示
+
+在 **Antigravity (`agy`)** 中的真实终端录屏（23 秒，建议开启声音）：自然口播并中途改口，结合当前会话上下文自动精修为包含 `audio_proc.py`、`keep_before_samples`、`min_pause_samples` 等准确代码标识符的指令。
+
+https://github.com/user-attachments/assets/418410b4-9dca-494e-af5a-5e695e78fe42
+
 ## 快速上手
 
 ### 方式 A：让 Coding Agent 帮你装好配好（推荐）
@@ -126,7 +132,7 @@ agent-voice-input doctor --ping && agent-voice-input start
 ## 隐私与安全
 
 - **无作者服务器、零遥测**：在本机完成录音、静音裁剪与上下文选取，再直连你配置的模型或订阅渠道，无作者中转服务（Apache-2.0 开源）。
-- **默认关闭录音与转录归档（失败录音暂存 24h 供重试）**：日志、`status` 与 `diag.jsonl` 均做凭据脱敏，绝不写口述原文、上下文或热词。仅进入处理管线后失败或管线内取消的有效录音会以 `0600` 暂存 `failed/`（24h 恢复期内最多 10 条）供 `retry`（录音期间主动取消直接丢弃）；可选 `[archive]`（`save_transcripts` / `save_audio`）默认关闭、`0700`/`0600` 且受 `.gitignore` 拦截。
+- **默认关闭录音与语音识别文本归档（失败录音暂存 24h 供重试）**：日志、`status` 与 `diag.jsonl` 均做凭据脱敏，绝不写口述原文、上下文或热词。仅进入处理管线后失败或管线内取消的有效录音会以 `0600` 暂存 `failed/`（24h 恢复期内最多 10 条）供 `retry`（录音期间主动取消直接丢弃）；可选 `[archive]`（`save_transcripts` / `save_audio`）默认关闭、`0700`/`0600` 且受 `.gitignore` 拦截。
 - **最小权限上下文读取**：在受支持的编码窗口读取前台窗口元数据、相关对话片段、只读 `git status` 与工作区文件名，绝不读 VS Code/Cursor `state.vscdb` 或浏览器/聊天正文 DOM（Claude 桌面版仅读顶层路由 URL 与窗口标题）。远端 SSH 上下文**仅对白名单主机启用**，复用本机既有 SSH 认证且不存远端凭据。
 
 ## 常用命令与文档索引
