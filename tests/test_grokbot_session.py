@@ -620,9 +620,10 @@ class TestGrokbotSlidingWindowAndCache(unittest.TestCase):
             blocks_before, _ = build_refiner_context_chunks(
                 cfg, session_key=match.state_key, tracker=tracker, workspace_cwd=""
             )
+            quoted_slot = urllib.parse.quote(_SLOT_A, safe="!'()*")
             _write_blob_atomic(
                 _persist_dir(home),
-                f"sand.client.slice.account.{urllib.parse.quote(_SLOT_A, safe='!\'()*')}.transcript.replicas.{_UUID_A}",
+                f"sand.client.slice.account.{quoted_slot}.transcript.replicas.{_UUID_A}",
                 _make_replica_doc(all_entries[10:210], epoch="ep-slide"),
             )
             snap3 = tracker.sync_ide_session(match, include_git_info=False)
