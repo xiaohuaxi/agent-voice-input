@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.24.0] - 2026-12-09
+
 ### Added
 - **macOS Grok Bot native read-only desktop session support**: Added read-only session binding for macOS **Grok Bot** (`com.anysphere.sand`, `workspace_grokbot.py`), promoting active conversations to `agent` mode with `50K` incremental replica caching, pre-delivery bot/account switch verification, and safe `general`-mode fallback on empty conversations.
 - **Opt-in in-memory personal dictation history for `general` mode**: Added `[refiner.general_history]` (`enabled = false` by default, `scope = "global" | "app"`, `max_chars = 40000`, `chunk_chars = 10000`, pure in-memory with zero disk I/O and cleared on restart) to feed recent confirmed `general`-mode dictations as sealed Stage 2 reference chunks with prefix-cache reuse, echo interception, and strict isolation from `agent` mode.
@@ -411,7 +413,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 - **Initial WSL2 release**: Two-stage context-aware voice input daemon and CLI for coding agents (**Codex**, **Claude Code**, **AGY**) on Windows + WSL2, featuring native `win_shim.ps1` WASAPI capture, global hotkey & HUD bridge, active terminal session discovery, `ffmpeg` loudness normalization with local silence gating, and safe paste without auto-pressing `Enter`.
 
-[Unreleased]: https://github.com/xiaohuaxi/agent-voice-input/compare/v0.23.2...HEAD
+[Unreleased]: https://github.com/xiaohuaxi/agent-voice-input/compare/v0.24.0...HEAD
+[0.24.0]: https://github.com/xiaohuaxi/agent-voice-input/compare/v0.23.2...v0.24.0
 [0.23.2]: https://github.com/xiaohuaxi/agent-voice-input/compare/v0.23.1...v0.23.2
 [0.23.1]: https://github.com/xiaohuaxi/agent-voice-input/compare/v0.23.0...v0.23.1
 [0.23.0]: https://github.com/xiaohuaxi/agent-voice-input/compare/v0.22.0...v0.23.0

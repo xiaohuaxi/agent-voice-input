@@ -1,6 +1,6 @@
 # 产品演进路线图（ROADMAP）
 
-> **当前已发布基线**：`v0.23.2`（含双语 README 精简与事实勘误、AGY 订阅复用与 Ubuntu 桌面 Agent 安装流程闭环、纯英文 `docs/architecture.md` 与 `docs/architecture/` 架构文档体系，以及 `v0.23.1` 跨平台起录初始静音提醒与 11 个核心大文件自然模块化拆分；主干未发布增量归入 [CHANGELOG.md](CHANGELOG.md)；版本号与 PyPI / GitHub Release 实际对外发布严格 1:1 绑定，未发布能力按里程碑组织而不预锁小版本号）
+> **当前已发布基线**：`v0.24.0`（含 macOS Grok Bot 原生只读桌面会话绑定、`general` 模式可选纯内存个人口述历史上下文 `[refiner.general_history]`、macOS 多实例 Ghostty 焦点判定与跨实例 `tmux` 防串台修复，以及 `v0.23.2` 双语 README 精简与纯英文 `docs/architecture/` 架构文档体系；主干未发布增量归入 [CHANGELOG.md](CHANGELOG.md)；版本号与 PyPI / GitHub Release 实际对外发布严格 1:1 绑定，未发布能力按里程碑组织而不预锁小版本号）
 >
 > **工程规范与核心架构文档**：[AGENTS.md](AGENTS.md) · [docs/architecture.md](docs/architecture.md) · [docs/architecture/daemon-and-pipeline.md](docs/architecture/daemon-and-pipeline.md) · [docs/architecture/platform-bridges.md](docs/architecture/platform-bridges.md) · [docs/architecture/context-routing.md](docs/architecture/context-routing.md) · [docs/architecture/refiner-and-caching.md](docs/architecture/refiner-and-caching.md) · [docs/architecture/hotwords.md](docs/architecture/hotwords.md)
 
@@ -260,7 +260,7 @@
 4. **面向非 Python 技术栈用户的极简安装与开箱演进**：降低非 Python 开发者（如 Node.js 等技术栈）的安装与 README 阅读门槛，评估单命令安装脚本、Homebrew tap 等更低心智负担的分发形态。
 5. **原生 Gemini 单跳定向补测与后续模型持续跟踪**：主力 ASR / 精修组合及百炼热词上限、OpenRouter 默认 ASR 已在 `v0.18.1` 完成真录音实测收口；后续依托仓外隔离时间点回放基线持续补测原生 Gemini 单跳路径及新一代低延迟模型。
 6. **桌面版全新空会话首轮上下文关联**：在 Antigravity 2.0、Claude Desktop 与 ChatGPT/Codex 统一桌面端中，新建空对话在首句生成标题/会话 ID 前均保守不绑定本地代码仓，宁缺毋滥防跨仓串台；另据实测，Antigravity 2.0 切回 `No Project` 时无障碍 `AXURL` 仍会残留旧项目参数，后续若探索桌面端 0 轮探测须专门防假阳性。
-7. **桌面端后续扩展**：跟进 WSL2 跨系统读取 Windows 宿主机桌面 App 上下文（macOS Claude 桌面版 Code / Cowork 本地会话绑定已于 `v0.15.0` 正式发布；macOS **Grok Bot** `com.anysphere.sand` 原生只读会话绑定、增量 replica 缓存与切 Bot 防串台已合入主干 `[Unreleased]`，待实机回归与发版）。
+7. **桌面端后续扩展**：跟进 WSL2 跨系统读取 Windows 宿主机桌面 App 上下文（macOS Claude 桌面版 Code / Cowork 本地会话绑定已于 `v0.15.0` 正式发布；macOS **Grok Bot** `com.anysphere.sand` 原生只读会话绑定、增量 replica 缓存与切 Bot 防串台已于 `v0.24.0` 正式发布）。
 8. **Antigravity 2.0 桌面版 ↔ CLI 同精确目录冷启动先验互通**：当前 Antigravity 2.0 桌面端已支持读取自身 `~/.gemini/antigravity/brain/` 历史作为冷启动先验，后续可在聚合层合并同精确目录（`rank == 2`）的桌面端与 CLI 历史先验，实现跨形态共享近期项目术语；另注：若后续需要支持在 Antigravity 2.0 桌面端侧边栏直接点开镜像 CLI 会话（`CORTEX_TRAJECTORY_SOURCE_CLI`）的实时会话同步，需另补跨目录直读与并发消歧机制。
 9. **Claude Desktop Cowork ↔ 同精确目录 CLI/Code 冷启动上下文互通**：当 Claude Desktop Cowork 显式绑定单一本地项目目录时，按同精确目录借用近期 CLI / Code 会话历史作为冷启动上下文（严格限定明确单目录绑定、宁缺毋滥），进一步提升专词与项目术语精修体验。
 10. **Windows 无 WSL 用户支持（原生 Windows 桌面底座暂缓；转向评估 Agent 代配最小 WSL2 方案）**：
@@ -275,7 +275,7 @@
       - **KDE Wayland 非 `tmux` 前台窗口只读探测（窄评估项）**：若未来 KDE Wayland 出现免自写 D-Bus 线协议、无需临时注入 KWin 脚本的标准只读前台探测途径，再评估非 `tmux` 场景下的只读仓库上下文识别；不规划 `wtype` 自动注入粘贴；
       - **Linux 桌面 GUI Agent 应用深度绑定**：当前聚焦 CLI Agent（终端 / `tmux`）与 X11 通用 IDE/应用，后续按需扩展原生 Linux 桌面版 AI 客户端会话绑定。
 12. **非 Coding Agent 场景的个人口述历史上下文与热词演进**：
-    - **阶段一（个人近期口述上下文 · 主干已完成待实机验证）**：已合入主干 `[Unreleased]`（`[refiner.general_history]`，默认关闭）：采用纯内存、零落盘、重启清空的 `GeneralHistoryStore`（`scope = "global" | "app"`、`10K` 封口块、`40K` 上限），在 `general` 模式普通桌面应用（微信、IM、浏览器、文档等）口述时不碰对方消息或无障碍 DOM，仅将用户自己近期已确认上屏的口述以只读参考块喂给二阶段精修器（复用多渠道前缀缓存、严防回声复述，并与 `agent` 模式彻底隔离）；待实机口述与基准验证收口后随下版本发布；
+    - **阶段一（个人近期口述上下文 · 已于 `v0.24.0` 正式发布）**：已于 `v0.24.0` 正式发布（`[refiner.general_history]`，默认关闭）：采用纯内存、零落盘、重启清空的 `GeneralHistoryStore`（`scope = "global" | "app"`、`10K` 封口块、`40K` 上限），在 `general` 模式普通桌面应用（微信、IM、浏览器、文档等）口述时不碰对方消息或无障碍 DOM，仅将用户自己近期已确认上屏的口述以只读参考块喂给二阶段精修器（复用多渠道前缀缓存、严防回声复述，并与 `agent` 模式彻底隔离）；
     - **阶段二（非 Agent 个人日常热词与轻量上下文）**：基于非 Coding Agent 场景的个人口述历史延伸出个人日常热词、人名与高频场景术语整理机制，逐步维护一套独立于 Coding Agent 的轻量个人上下文；全链路严守显式隐私开关、纯本机存储与跨场景防串台边界。
 13. **Agent 提交通道 Hook 内精修与外部免费语音输入法协作（调研已沉淀 · 备选思路留档）**：
     - **三家实证硬边界（2026 核实）**：Claude Code（`SessionStart` + `UserPromptSubmit`，CLI/IDE/Desktop Code 标签页）、Codex（`SessionStart` + `UserPromptSubmit`，需固定命令行经 `/hooks` 一次性信任）、Antigravity（`SessionStart` 支持 `injectSteps`，无 `UserPromptSubmit`，`PreInvocation` 因工具轮复触发且写轨迹不可用于逐轮注入）；**三家均不支持原地改写用户原消息**，仅支持旁路上下文注入或硬阻断。
