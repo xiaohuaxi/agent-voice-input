@@ -2714,8 +2714,15 @@ class TestBatch1BConcurrencyFixes(unittest.TestCase):
             srv_th.start()
             try:
                 dl = time.monotonic() + 3.0
-                while time.monotonic() < dl and not daemon.sock_path.exists():
+                while time.monotonic() < dl:
+                    try:
+                        if send_control_command(rt, {"cmd": "status"}, timeout_sec=0.5).get("ok"):
+                            break
+                    except Exception:
+                        pass
                     time.sleep(0.01)
+                else:
+                    self.fail("control.sock did not become ready")
                 res_start: list[dict[str, Any]] = []
                 res_stop: list[dict[str, Any]] = []
                 res_cancel: list[dict[str, Any]] = []

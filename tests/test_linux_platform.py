@@ -50,6 +50,21 @@ def _cp(stdout: str | bytes = "", stderr: str | bytes = "", returncode: int = 0)
     return subprocess.CompletedProcess(args=["fake"], returncode=returncode, stdout=stdout, stderr=stderr)
 
 
+def _wait_control_sock_ready(runtime_dir: Path, *, timeout: float = 3.0) -> dict:
+    """Wait until control.sock is listening and accepts a status RPC (avoids bind->listen race)."""
+    deadline = time.monotonic() + timeout
+    last_err: Exception | None = None
+    while time.monotonic() < deadline:
+        try:
+            resp = control_ipc.send_control_command(runtime_dir, {"cmd": "status"}, timeout_sec=0.5)
+            if resp.get("ok"):
+                return resp
+        except Exception as exc:
+            last_err = exc
+        time.sleep(0.01)
+    raise AssertionError(f"control.sock did not become ready within {timeout}s (last_err={last_err!r})")
+
+
 @contextmanager
 def _wayland_env_ctx(extra: dict[str, str] | None = None):
     """Create a real AF_UNIX Wayland socket inside a temp XDG_RUNTIME_DIR for authentic session detection."""
@@ -1947,10 +1962,7 @@ class TestLinuxR1ColdReviewRegressions(unittest.TestCase):
                 ):
                     srv_th = threading.Thread(target=d.serve_forever, daemon=True)
                     srv_th.start()
-                    deadline_sock = time.monotonic() + 2.0
-                    while not d.sock_path.exists() and time.monotonic() < deadline_sock:
-                        time.sleep(0.02)
-                    self.assertTrue(d.sock_path.exists(), "control.sock did not appear")
+                    _wait_control_sock_ready(rt)
                     try:
                         toggle_box: dict = {}
 
@@ -2480,10 +2492,7 @@ class TestLinuxR2ColdReviewRegressions(unittest.TestCase):
                 ):
                     srv_th = threading.Thread(target=d.serve_forever, daemon=True)
                     srv_th.start()
-                    deadline = time.monotonic() + 2.0
-                    while not d.sock_path.exists() and time.monotonic() < deadline:
-                        time.sleep(0.02)
-                    self.assertTrue(d.sock_path.exists())
+                    _wait_control_sock_ready(rt)
                     try:
                         res_a: dict = {}
                         res_b: dict = {}
@@ -2980,10 +2989,7 @@ class TestLinuxR2ColdReviewRegressions(unittest.TestCase):
                 ):
                     srv_th = threading.Thread(target=d.serve_forever, daemon=True)
                     srv_th.start()
-                    dl = time.monotonic() + 2.0
-                    while not d.sock_path.exists() and time.monotonic() < dl:
-                        time.sleep(0.02)
-                    self.assertTrue(d.sock_path.exists())
+                    _wait_control_sock_ready(rt)
                     try:
                         # 1. Start and stop utterance A (seq=1); wait until A is blocked in refiner.
                         r_a1 = control_ipc.send_control_command(rt, {"cmd": "toggle", "silent_hud": True}, timeout_sec=5.0)
@@ -3182,10 +3188,7 @@ class TestLinuxR2ColdReviewRegressions(unittest.TestCase):
                 ):
                     srv_th = threading.Thread(target=d.serve_forever, daemon=True)
                     srv_th.start()
-                    dl = time.monotonic() + 2.0
-                    while not d.sock_path.exists() and time.monotonic() < dl:
-                        time.sleep(0.02)
-                    self.assertTrue(d.sock_path.exists())
+                    _wait_control_sock_ready(rt)
                     try:
                         # 1. Start and stop utterance A (seq=1); wait until A is in refiner.
                         r_a1 = control_ipc.send_control_command(rt, {"cmd": "toggle", "silent_hud": True}, timeout_sec=5.0)
@@ -3384,10 +3387,7 @@ class TestLinuxR2ColdReviewRegressions(unittest.TestCase):
                 ):
                     srv_th = threading.Thread(target=d.serve_forever, daemon=True)
                     srv_th.start()
-                    dl = time.monotonic() + 2.0
-                    while not d.sock_path.exists() and time.monotonic() < dl:
-                        time.sleep(0.02)
-                    self.assertTrue(d.sock_path.exists())
+                    _wait_control_sock_ready(rt)
                     try:
                         # 1. Start and stop utterance A; wait until A enters refiner.
                         r_a1 = control_ipc.send_control_command(rt, {"cmd": "toggle", "silent_hud": True}, timeout_sec=5.0)

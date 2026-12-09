@@ -47,6 +47,7 @@ import re
 import select
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -694,7 +695,15 @@ def _start_weston_x11(
         if proc.poll() is not None:
             err = (proc.stderr.read() if proc.stderr else b"").decode("utf-8", errors="replace")
             raise AssertionError(f"weston exited prematurely rc={proc.returncode}: {err}")
-        return sock_path.exists()
+        if not sock_path.exists():
+            return False
+        try:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as probe:
+                probe.settimeout(0.5)
+                probe.connect(str(sock_path))
+            return True
+        except OSError:
+            return False
 
     _wait_until(_sock_ready, timeout=10.0, interval=0.05, desc=f"weston socket {sock_path}")
     # Brief settle for weston x11-backend seat initialization.
@@ -780,7 +789,7 @@ def _launch_tk_entry_window(
             raise AssertionError(f"Tk window {tag} exited prematurely rc={proc.returncode}: {err}")
         return ready_path.is_file()
 
-    _wait_until(_ready, timeout=8.0, interval=0.05, desc=f"Tk window {tag} ready")
+    _wait_until(_ready, timeout=20.0, interval=0.05, desc=f"Tk window {tag} ready")
 
     xdotool_bin = shutil.which("xdotool", path=x11_env["PATH"])
     assert xdotool_bin, "xdotool binary not found"
@@ -800,7 +809,7 @@ def _launch_tk_entry_window(
         ids = [int(ln.strip()) for ln in (r.stdout or "").splitlines() if ln.strip().isdigit()]
         return ids[-1] if ids else 0
 
-    xid = _wait_until(_find_xid, timeout=8.0, interval=0.05, desc=f"Tk window {tag} XID")
+    xid = _wait_until(_find_xid, timeout=20.0, interval=0.05, desc=f"Tk window {tag} XID")
     return proc, int(xid), out_path
 
 

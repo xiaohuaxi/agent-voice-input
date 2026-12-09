@@ -5,6 +5,8 @@ import io
 import json
 import os
 from pathlib import Path
+import shlex
+import shutil
 import socket
 import subprocess
 import sys
@@ -1020,12 +1022,19 @@ class TestLinuxCliSubcommands(unittest.TestCase):
             srv_th = threading.Thread(target=d.serve_forever, daemon=True)
             srv_th.start()
             try:
-                dl = time.monotonic() + 2.0
-                while not d.sock_path.exists() and time.monotonic() < dl:
-                    time.sleep(0.02)
-                self.assertTrue(d.sock_path.exists())
-                st_before = control_ipc.send_control_command(rt, {"cmd": "status"}, timeout_sec=2.0)
-                self.assertTrue(st_before.get("ok"), st_before)
+                dl = time.monotonic() + 3.0
+                st_before: dict[str, object] = {}
+                last_err: Exception | None = None
+                while time.monotonic() < dl:
+                    try:
+                        resp = control_ipc.send_control_command(rt, {"cmd": "status"}, timeout_sec=0.5)
+                        if resp.get("ok"):
+                            st_before = resp
+                            break
+                    except Exception as exc:
+                        last_err = exc
+                    time.sleep(0.01)
+                self.assertTrue(st_before.get("ok"), f"control.sock not ready: {st_before or last_err!r}")
                 old_pid = st_before.get("pid")
                 self.assertEqual(old_pid, os.getpid())
 
@@ -1669,8 +1678,20 @@ class TestLinuxCliSubcommands(unittest.TestCase):
             (fake_bin / "uv").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
             for name in ("uname", "apt-get", "uv"):
                 (fake_bin / name).chmod(0o755)
+            # Simulate native Linux (non-WSL) even when running tests on a WSL2 host:
+            # intercept install.sh's `/proc/version` probe via a PATH shim for `grep`.
+            real_grep = shutil.which("grep") or "/usr/bin/grep"
+            grep_shim = (
+                "#!/bin/sh\n"
+                'for arg in "$@"; do\n'
+                '  [ "$arg" = "/proc/version" ] && exit 1\n'
+                "done\n"
+                f'exec {shlex.quote(real_grep)} "$@"\n'
+            )
+            (fake_bin / "grep").write_text(grep_shim, encoding="utf-8")
+            (fake_bin / "grep").chmod(0o755)
             # Symlink minimal POSIX helpers needed by install.sh
-            for helper in ("grep", "printf", "sed", "mktemp", "rm", "dirname"):
+            for helper in ("printf", "sed", "mktemp", "rm", "dirname"):
                 real = subprocess.run(["which", helper], capture_output=True, text=True).stdout.strip()
                 if real and not (fake_bin / helper).exists():
                     os.symlink(real, fake_bin / helper)
@@ -1713,7 +1734,9 @@ class TestLinuxCliSubcommands(unittest.TestCase):
             (fake_bin_dnf / "uv").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
             for name in ("uname", "dnf", "uv"):
                 (fake_bin_dnf / name).chmod(0o755)
-            for helper in ("grep", "printf", "sed", "mktemp", "rm", "dirname"):
+            (fake_bin_dnf / "grep").write_text(grep_shim, encoding="utf-8")
+            (fake_bin_dnf / "grep").chmod(0o755)
+            for helper in ("printf", "sed", "mktemp", "rm", "dirname"):
                 real = subprocess.run(["which", helper], capture_output=True, text=True).stdout.strip()
                 if real and not (fake_bin_dnf / helper).exists():
                     os.symlink(real, fake_bin_dnf / helper)
