@@ -40,7 +40,10 @@ from .control_ipc import (
 )
 from .session_ctx import SessionTracker
 from .session_model import format_turns_text
-from .workspace_ctx import open_readonly_sqlite
+from .workspace_ctx import (
+    open_readonly_sqlite,
+    sanitize_matched_by_value,
+)
 
 
 def mask_session_key(skey: str) -> str:
@@ -206,6 +209,7 @@ _DIAG_ENUM_FIELDS: frozenset[str] = frozenset(
         "paste_reason",
         "delivery_status",
         "ctx_fallback",
+        "matched_by",
     }
 )
 _VALID_CTX_FALLBACK_ENUMS: frozenset[str] = frozenset(
@@ -221,6 +225,10 @@ _DIAG_TEXT_FIELDS: frozenset[str] = frozenset(
 )
 _ASR_REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9_.:/-]{1,128}$")
 _DIAG_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+
+
+def _sanitize_diag_matched_by(raw: Any) -> str:
+    return sanitize_matched_by_value(raw, fallback_unknown=False)
 
 
 def _clean_single_line(text: str, redact_fn: Any, *, max_chars: int = 200) -> str:
@@ -259,6 +267,8 @@ def _sanitize_diag_record(rec: Mapping[str, Any], redact_fn: Any) -> dict[str, A
                 val = ""
             elif k == "delivery_status" and val not in _VALID_DELIVERY_STATUS_ENUMS:
                 val = ""
+            elif k == "matched_by":
+                val = _sanitize_diag_matched_by(val)
             clean[k] = val
     for k in _DIAG_TEXT_FIELDS:
         if k in rec and isinstance(rec[k], str) and rec[k].strip():
@@ -515,10 +525,18 @@ def collect_live_diagnostics(
                 j_size = os.path.getsize(snap.match.jsonl_path)
             except OSError:
                 j_size = 0
+            is_remote_match = (
+                str(getattr(snap.match, "origin", "") or "").strip().lower() == "remote"
+                or bool(str(getattr(snap.match, "host_name", "") or "").strip())
+            )
+            clean_matched_by = sanitize_matched_by_value(
+                getattr(snap.match, "matched_by", ""),
+                is_remote=is_remote_match,
+            )
             sess_meta = {
                 "matched": True,
                 "session_tag": mask_session_key(snap.session_key),
-                "matched_by": snap.match.matched_by,
+                "matched_by": clean_matched_by,
                 "turns": len(snap.clean_turns),
                 "generation": snap.generation,
                 "dialog_chars": len(format_turns_text(snap.clean_turns, max_chars=250_000)),

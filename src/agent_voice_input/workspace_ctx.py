@@ -72,6 +72,66 @@ class SessionMatch:
         return self.session_key
 
 
+GROKBOT_MATCHED_BY = "grokbot_selection"
+
+KNOWN_MATCHED_BY: frozenset[str] = frozenset(
+    {
+        "registry",
+        "title_uuid",
+        "title_prefix",
+        "tty_registry",
+        "tty_ps",
+        "proc_scan",
+        "recent_root",
+        "tmux",
+        "tmux_pane",
+        "tmux_registry",
+        "tmux_pane_title",
+        "tmux_proc_scan",
+        "ide_brain",
+        "ide_db_title",
+        "codex_desktop_db",
+        "claude_desktop_code",
+        "claude_desktop_cowork",
+        GROKBOT_MATCHED_BY,
+        "explicit",
+        "remote",
+        "remote_ssh",
+        "remote_cache",
+        "remote_whitelist",
+        "remote_proc",
+        "remote_registry",
+        "remote_title_token",
+        "remote_cwd",
+        "remote_cwd_only",
+        "remote_tmux_title",
+        "remote_tmux_proc",
+    }
+)
+
+
+def sanitize_matched_by_value(
+    raw: Any,
+    *,
+    is_remote: bool = False,
+    fallback_unknown: bool = True,
+) -> str:
+    """Validate ``matched_by`` against the closed ``KNOWN_MATCHED_BY`` allowlist.
+
+    When ``fallback_unknown`` is True (live pipeline/snapshot emission), unknown non-empty
+    values collapse to ``"remote"`` or ``"other"``. When False (historical diag record
+    reading), only ``KNOWN_MATCHED_BY | {"other"}`` pass and unknown values clear to ``""``.
+    """
+    val = str(raw or "").strip()
+    if not val:
+        return ""
+    if val in KNOWN_MATCHED_BY:
+        return val
+    if not fallback_unknown:
+        return "other" if val == "other" else ""
+    return "remote" if is_remote else "other"
+
+
 # ---------------------------------------------------------------------------
 # Git status & technical identifier hotword extraction
 # ---------------------------------------------------------------------------

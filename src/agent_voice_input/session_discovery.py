@@ -456,48 +456,135 @@ def _collect_open_agy_presence_cids(
 is_agy_presence_lock_held_nonproc = _is_flock_held
 
 
-def _resolve_valid_agy_root_meta(
+def _pid_holds_agy_lock_file(
+    files: Sequence[str],
+    expected_lock_real: str,
+    *,
+    wsl: bool,
+) -> bool:
+    for target in files:
+        if not target.endswith(".lock") or "/presence/" not in target.replace("\\", "/"):
+            continue
+        target_real = _safe_realpath(target, wsl=wsl)
+        if target_real and target_real == expected_lock_real:
+            return True
+    return False
+
+
+def _inspect_agy_root_meta(
     cid: str,
     home: Path,
     proc_root: Path | None = None,
-) -> tuple[bool, str, float]:
-    """Return ``(is_valid_root, cwd, pts_mtime)`` for an ``agy`` conversation ID."""
+    *,
+    owner_pid: int = 0,
+) -> tuple[str, str, float]:
+    """Return ``(status, cwd, pts_mtime)`` for an ``agy`` conversation ID.
+
+    ``status`` distinguishes:
+    - ``"valid"``: confirmed live root session (lock held, and by ``owner_pid`` when specified);
+    - ``"lock_released"``: structurally valid non-subagent conversation whose lock is
+      confirmed released/unheld (e.g. in-process ``/resume`` switched away);
+    - ``"owner_unverified"``: lock exists/is held globally, but ``owner_pid`` FDs could not
+      be observed (e.g. ``lsof`` failure/timeout or unreadable ``/proc/<pid>/fd``);
+    - ``"invalid"``: malformed ID, unsafe WSL path, or subagent transcript.
+    """
     cid_low = cid.strip().lower()
-    if not cid_low:
-        return False, "", 0.0
+    if (
+        not cid_low
+        or "\x00" in cid_low
+        or "/" in cid_low
+        or "\\" in cid_low
+        or cid_low in (".", "..")
+    ):
+        return "invalid", "", 0.0
     eff_wsl = _effective_is_wsl()
     safe_presence = _safe_wsl_dir(
         home / ".gemini" / "antigravity-cli" / "presence", wsl=eff_wsl
     )
     if safe_presence is None:
-        return False, "", 0.0
+        return "invalid", "", 0.0
+
+    # Check subagent before missing-lock so a retired subagent never masquerades as lock_released.
+    tp = _resolve_agy_transcript_path(home, cid_low, wsl=eff_wsl)
+    if tp is not None and _is_agy_transcript_subagent(tp):
+        return "invalid", "", 0.0
+
     lock_candidate = safe_presence / f"{cid_low}.lock"
     if eff_wsl:
         safe_lock = _safe_realpath(str(lock_candidate), wsl=True)
-        if not safe_lock or not os.path.isfile(safe_lock):
-            return False, "", 0.0
+        if not safe_lock:
+            return "invalid", "", 0.0
+        if not os.path.isfile(safe_lock):
+            return "lock_released", "", 0.0
         lock_file = Path(safe_lock)
     else:
+        if lock_candidate.is_symlink() and not lock_candidate.is_file():
+            return "invalid", "", 0.0
         if not lock_candidate.is_file():
-            return False, "", 0.0
+            return "lock_released", "", 0.0
         lock_file = lock_candidate
 
-    tp = _resolve_agy_transcript_path(home, cid_low, wsl=eff_wsl)
-    if tp is not None and _is_agy_transcript_subagent(tp):
-        return False, "", 0.0
-
     if proc_root is not None and proc_root.is_dir():
+        if owner_pid > 0:
+            pid_dir = proc_root / str(owner_pid)
+            if _classify_proc_cli(pid_dir) != "agy":
+                return "lock_released", "", 0.0
+            files_by_pid, cwd_by_pid, observed_pids = _query_pids_open_files_cwds_and_observed(
+                (owner_pid,), proc_root
+            )
+            if owner_pid not in observed_pids:
+                return "owner_unverified", "", 0.0
+            expected_lock_real = _safe_realpath(str(lock_file), wsl=eff_wsl)
+            if not expected_lock_real:
+                return "invalid", "", 0.0
+            if _pid_holds_agy_lock_file(
+                files_by_pid.get(owner_pid, ()), expected_lock_real, wsl=eff_wsl
+            ):
+                return "valid", cwd_by_pid.get(owner_pid, ""), _read_proc_pts_mtime(pid_dir)
+            return "lock_released", "", 0.0
         _, open_locks = _collect_open_agy_presence_cids(proc_root)
         info = open_locks.get(cid_low)
         if info is None:
-            return False, "", 0.0
-        return True, info[1], info[2]
+            return "lock_released", "", 0.0
+        return "valid", info[1], info[2]
 
     held = is_agy_presence_lock_held_nonproc(lock_file)
     if not held:
-        return False, "", 0.0
+        return "lock_released", "", 0.0
+    if owner_pid > 0 and proc_root is not None:
+        files_by_pid, cwd_by_pid, observed_pids = _query_pids_open_files_cwds_and_observed(
+            (owner_pid,), None
+        )
+        if owner_pid not in observed_pids:
+            return "owner_unverified", "", 0.0
+        expected_lock_real = _safe_realpath(str(lock_file), wsl=eff_wsl)
+        if not expected_lock_real:
+            return "invalid", "", 0.0
+        if not _pid_holds_agy_lock_file(
+            files_by_pid.get(owner_pid, ()), expected_lock_real, wsl=eff_wsl
+        ):
+            return "lock_released", "", 0.0
+        agy_cwd = (
+            cwd_by_pid.get(owner_pid, "")
+            or (_extract_agy_transcript_cwd(tp, wsl=eff_wsl) if tp is not None else "")
+        )
+        return "valid", agy_cwd, 0.0
     agy_cwd = _extract_agy_transcript_cwd(tp, wsl=eff_wsl) if tp is not None else ""
-    return True, agy_cwd, 0.0
+    return "valid", agy_cwd, 0.0
+
+
+def _resolve_valid_agy_root_meta(
+    cid: str,
+    home: Path,
+    proc_root: Path | None = None,
+    *,
+    owner_pid: int = 0,
+) -> tuple[bool, str, float]:
+    """Return ``(is_valid_root, cwd, pts_mtime)`` for an ``agy`` conversation ID."""
+    status, agy_cwd, pts_mtime = _inspect_agy_root_meta(
+        cid, home, proc_root, owner_pid=owner_pid
+    )
+    return status == "valid", agy_cwd, pts_mtime
 
 
 # ---------------------------------------------------------------------------
@@ -669,9 +756,12 @@ def _build_agy_match(
     proc_root: Path | None,
     matched_by: str,
     fallback_cwd: str = "",
+    owner_pid: int = 0,
 ) -> SessionMatch | None:
     cid_low = cid.strip().lower()
-    valid_agy, live_cwd, live_pts = _resolve_valid_agy_root_meta(cid_low, home, proc_root)
+    valid_agy, live_cwd, live_pts = _resolve_valid_agy_root_meta(
+        cid_low, home, proc_root, owner_pid=owner_pid
+    )
     if not valid_agy:
         return None
     eff_wsl = _effective_is_wsl()
@@ -827,6 +917,8 @@ def scan_proc_root_sessions(
     allowed_pids: set[int] | None = None,
     excluded_pids: set[int] | None = None,
     claimed_claude_sids: Mapping[str, int] | None = None,
+    allow_claude_mtime_heuristic: bool = True,
+    pids_by_key_out: dict[str, set[int]] | None = None,
 ) -> list[SessionMatch]:
     """Discover active foreground root sessions for ``codex``, ``agy``, and ``claude``."""
     if not proc_root.is_dir():
@@ -864,6 +956,16 @@ def scan_proc_root_sessions(
     codex_names = _load_codex_thread_names(home, wsl=eff_wsl)
     by_key: dict[str, SessionMatch] = {}
 
+    def _record_cand(cand: SessionMatch, owner_pid: int) -> None:
+        if pids_by_key_out is not None:
+            pids_by_key_out.setdefault(cand.session_key, set()).add(owner_pid)
+        prev = by_key.get(cand.session_key)
+        if prev is None or (cand.pts_mtime, cand.jsonl_mtime) > (
+            prev.pts_mtime,
+            prev.jsonl_mtime,
+        ):
+            by_key[cand.session_key] = cand
+
     for pid, proc_dir, cli_kind, pts_mtime in live_proc_entries:
         proc_cwd = cwd_by_pid.get(pid, "")
         open_files = files_by_pid.get(pid, ())
@@ -897,12 +999,7 @@ def scan_proc_root_sessions(
                     jsonl_mtime=j_mtime,
                     thread_name=codex_names.get(sid, ""),
                 )
-                prev = by_key.get(cand.session_key)
-                if prev is None or (cand.pts_mtime, cand.jsonl_mtime) > (
-                    prev.pts_mtime,
-                    prev.jsonl_mtime,
-                ):
-                    by_key[cand.session_key] = cand
+                _record_cand(cand, pid)
 
         elif cli_kind == "agy":
             if agy_root_dir is None:
@@ -931,12 +1028,7 @@ def scan_proc_root_sessions(
                     pts_mtime=pts_mtime,
                     jsonl_mtime=j_mtime,
                 )
-                prev = by_key.get(cand.session_key)
-                if prev is None or (cand.pts_mtime, cand.jsonl_mtime) > (
-                    prev.pts_mtime,
-                    prev.jsonl_mtime,
-                ):
-                    by_key[cand.session_key] = cand
+                _record_cand(cand, pid)
 
         elif cli_kind == "claude":
             if not proc_cwd or claude_projects_dir is None:
@@ -977,7 +1069,9 @@ def scan_proc_root_sessions(
                 elif len(fd_by_sid) > 1:
                     # Multiple distinct root transcripts open without a pinned SID: stay ambiguous.
                     continue
-            if chosen is None and (pinned_sid or not is_unpinned_resume):
+            if chosen is None and (
+                pinned_sid or (allow_claude_mtime_heuristic and not is_unpinned_resume)
+            ):
                 best_pinned: SessionMatch | None = None
                 best_unclaimed: SessionMatch | None = None
                 for enc in encode_claude_project_dir(proc_cwd, wsl=eff_wsl):
@@ -1013,12 +1107,7 @@ def scan_proc_root_sessions(
                                     best_unclaimed = cand
                 chosen = best_pinned if pinned_sid else best_unclaimed
             if chosen is not None:
-                prev = by_key.get(chosen.session_key)
-                if prev is None or (chosen.pts_mtime, chosen.jsonl_mtime) > (
-                    prev.pts_mtime,
-                    prev.jsonl_mtime,
-                ):
-                    by_key[chosen.session_key] = chosen
+                _record_cand(chosen, pid)
 
     return list(by_key.values())
 
@@ -1276,6 +1365,8 @@ def _find_storage_session_for_cli(
     proc_start_ts: float = 0.0,
     agent_argv: Sequence[str] = (),
     open_files: Sequence[str] | None = None,
+    allow_claude_mtime_heuristic: bool = True,
+    allow_agy_global_lock_fallback: bool = True,
 ) -> SessionMatch | None:
     eff_wsl = _effective_is_wsl()
     if cli_kind == "codex":
@@ -1357,6 +1448,8 @@ def _find_storage_session_for_cli(
             # Unpinned --continue / --resume <name> with no unique open transcript FD:
             # never guess from same-directory disk files (prevents cross-window misbinding).
             return None
+        if not pinned_sid and not allow_claude_mtime_heuristic:
+            return None
         cands = _collect_claude_storage_matches(
             home,
             matched_by=matched_by,
@@ -1403,6 +1496,8 @@ def _find_storage_session_for_cli(
             ]
             if pid_cands:
                 return _disambiguate_candidates(pid_cands, window_title, eff_cwd, home)
+        if not allow_agy_global_lock_fallback:
+            return None
         matched_cands: list[SessionMatch] = []
         unknown_cwd_cands: list[SessionMatch] = []
         for lf_str in _safe_wsl_glob_files(presence_dir, 1, "*.lock", wsl=eff_wsl):

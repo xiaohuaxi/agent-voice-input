@@ -9,7 +9,7 @@ from pathlib import Path
 import re
 import stat
 import time
-from typing import Any, Iterator, Mapping, Sequence
+from typing import Any, Collection, Iterator, Mapping, Sequence
 import uuid
 
 from ._remote_probe import (
@@ -24,6 +24,7 @@ from ._remote_probe import (
     _read_claude_root_meta,
     _read_codex_root_meta,
     _read_trusted_registry_json,
+    _readlink_clean,
     _resolve_agy_transcript_path,
     _safe_mtime,
     _safe_realpath,
@@ -41,14 +42,17 @@ from .session_discovery import (
     _collect_codex_storage_matches,
     _default_agy_expected_transcript_path,
     _find_storage_session_for_cli,
+    _inspect_agy_root_meta,
     _is_pid_alive,
     _iter_numeric_proc_dirs,
     _list_tty_processes_detailed,
     _pick_unique_leaf_cli,
+    _query_pid_agy_lock_cids,
     _query_pids_open_files_and_cwds,
     _read_proc_cwd,
-    _resolve_valid_agy_root_meta,
+    _read_proc_tty_path,
     _safe_wsl_glob_files,
+    _tty_matches,
     _upgrade_agy_transcript_path,
     normalize_tty_path,
     ps_proc_info,
@@ -437,6 +441,8 @@ def _validate_registry_record(
     matched_by: str = "registry",
     fallback_cwd: str = "",
     codex_names: Mapping[str, str] | None = None,
+    agy_lock_released_out: list[bool] | None = None,
+    agy_owner_unverified_out: list[bool] | None = None,
 ) -> tuple[SessionMatch, float, int] | None:
     sid = str(rec.get("session_id") or "").strip().lower()
     if not sid:
@@ -463,8 +469,14 @@ def _validate_registry_record(
         updated_at = 0.0
 
     if expected_cli == "agy":
-        valid_agy, live_cwd, _ = _resolve_valid_agy_root_meta(sid, home, proc_root)
-        if not valid_agy:
+        agy_status, live_cwd, _ = _inspect_agy_root_meta(
+            sid, home, proc_root, owner_pid=agent_pid
+        )
+        if agy_status != "valid":
+            if agy_status == "lock_released" and agy_lock_released_out is not None:
+                agy_lock_released_out.append(True)
+            elif agy_status == "owner_unverified" and agy_owner_unverified_out is not None:
+                agy_owner_unverified_out.append(True)
             return None
         tp = _resolve_agy_transcript_path(home, sid, wsl=eff_wsl)
         if tp is not None:
@@ -529,6 +541,51 @@ class _RegistryHit:
     tmux_socket: str = ""
 
 
+def _follow_live_agy_pid_switch(
+    rec_pid: int,
+    rec: Mapping[str, Any],
+    *,
+    home: Path,
+    proc_root: Path,
+) -> tuple[str, tuple[SessionMatch, float] | None]:
+    """Resolve the new session of a live non-tmux ``agy`` PID after in-process ``/resume``.
+
+    Returns ``("switched", (match, updated_at))`` when ``rec_pid`` stays on ``rec.tty`` and
+    holds exactly one valid non-subagent ``presence/<cid>.lock``; ``("tty_drifted", None)``
+    when ``rec_pid`` moved to a different TTY; or ``("unresolved", None)`` when it holds 0 or
+    >=2 valid root locks (fail-closed).
+    """
+    pid_dir = proc_root / str(rec_pid)
+    rec_tty = normalize_tty_path(str(rec.get("tty") or ""))
+    if rec_tty:
+        pid_tty = _read_proc_tty_path(pid_dir) or _readlink_clean(pid_dir / "fd" / "0")
+        if pid_tty and not _tty_matches(pid_tty, rec_tty):
+            return "tty_drifted", None
+    cids = _query_pid_agy_lock_cids(rec_pid, proc_root)
+    if not cids:
+        return "unresolved", None
+    valid: list[SessionMatch] = []
+    for cid in cids:
+        cand = _build_agy_match(
+            cid,
+            home=home,
+            proc_root=proc_root,
+            matched_by="proc_scan",
+            owner_pid=rec_pid,
+        )
+        if cand is not None:
+            valid.append(cand)
+            if len(valid) > 1:
+                return "unresolved", None
+    if len(valid) != 1:
+        return "unresolved", None
+    try:
+        updated_at = float(rec.get("updated_at") or 0.0)
+    except (TypeError, ValueError):
+        updated_at = 0.0
+    return "switched", (valid[0], updated_at)
+
+
 def _lookup_in_registry_detailed(
     hint: TitleHint,
     runtime_dirs: Sequence[Path],
@@ -536,11 +593,15 @@ def _lookup_in_registry_detailed(
     proc_root: Path | None,
     *,
     matched_by: str = "registry",
+    follow_live_agy_pid: bool = False,
+    excluded_pids: Collection[int] | None = None,
+    agy_switch_unresolved_out: list[bool] | None = None,
+    agy_owner_unverified_out: list[bool] | None = None,
 ) -> tuple[_RegistryHit | None, bool]:
     """Return ``(best_registry_hit, saw_stale_exited)``."""
     prefix8 = hint.session_token[:8].lower()
     clis = (hint.cli,) if (hint.explicit_cli and hint.cli) else _ordered_clis(hint.cli)
-    hits: list[tuple[int, int, float, _RegistryHit]] = []
+    hits: list[tuple[int, int, int, float, _RegistryHit]] = []
     saw_stale_exited = False
     has_proc = proc_root is not None and proc_root.is_dir()
 
@@ -564,14 +625,68 @@ def _lookup_in_registry_detailed(
                 elif not _is_pid_alive(rec_pid):
                     saw_stale_exited = True
                     continue
+            agy_lock_released: list[bool] = []
+            agy_owner_unverified: list[bool] = []
             validated = _validate_registry_record(
                 rec,
                 expected_cli=cli,
                 home=home,
                 proc_root=proc_root,
                 matched_by=matched_by,
+                agy_lock_released_out=(
+                    agy_lock_released
+                    if (cli == "agy" and rec_pid > 0 and proc_root is not None)
+                    else None
+                ),
+                agy_owner_unverified_out=(
+                    agy_owner_unverified
+                    if (cli == "agy" and rec_pid > 0 and proc_root is not None)
+                    else None
+                ),
             )
             if validated is None:
+                if agy_owner_unverified:
+                    if agy_owner_unverified_out is not None:
+                        agy_owner_unverified_out.append(True)
+                elif agy_lock_released:
+                    rec_pane = str(rec.get("tmux_pane") or "").strip()
+                    if (
+                        follow_live_agy_pid
+                        and has_proc
+                        and proc_root is not None
+                        and not rec_pane
+                        and (excluded_pids is None or rec_pid not in excluded_pids)
+                    ):
+                        sw_status, switched = _follow_live_agy_pid_switch(
+                            rec_pid,
+                            rec,
+                            home=home,
+                            proc_root=proc_root,
+                        )
+                        if sw_status == "switched" and switched is not None:
+                            cand_b, updated_at_b = switched
+                            rec_tty = normalize_tty_path(str(rec.get("tty") or ""))
+                            hits.append(
+                                (
+                                    0,
+                                    -dir_idx,
+                                    -cli_rank,
+                                    updated_at_b,
+                                    _RegistryHit(
+                                        match=cand_b,
+                                        agent_pid=rec_pid,
+                                        tty=rec_tty,
+                                        tmux_pane="",
+                                        tmux_socket="",
+                                    ),
+                                )
+                            )
+                        elif sw_status == "tty_drifted":
+                            saw_stale_exited = True
+                        elif agy_switch_unresolved_out is not None:
+                            agy_switch_unresolved_out.append(True)
+                    else:
+                        saw_stale_exited = True
                 continue
             cand, updated_at, agent_pid = validated
             rec_tty = normalize_tty_path(str(rec.get("tty") or ""))
@@ -579,6 +694,7 @@ def _lookup_in_registry_detailed(
             rec_sock = str(rec.get("tmux_socket") or "").strip()
             hits.append(
                 (
+                    1,
                     -dir_idx,
                     -cli_rank,
                     updated_at,
@@ -594,8 +710,8 @@ def _lookup_in_registry_detailed(
 
     if not hits:
         return None, saw_stale_exited
-    hits.sort(key=lambda item: (item[0], item[1], item[2]), reverse=True)
-    return hits[0][3], False
+    hits.sort(key=lambda item: (item[0], item[1], item[2], item[3]), reverse=True)
+    return hits[0][4], False
 
 
 def _collect_stale_registry_ttys(

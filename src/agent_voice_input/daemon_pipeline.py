@@ -108,7 +108,6 @@ from .workspace_claude import (
 )
 from .workspace_codex import resolve_codex_desktop_session_by_title
 from .workspace_grokbot import (
-    GROKBOT_MATCHED_BY,
     GrokbotSelection,
     read_grokbot_selection,
     resolve_grokbot_desktop_session,
@@ -118,6 +117,7 @@ from .workspace_ctx import (
     _effective_is_wsl,
     _resolve_safe_local_dir,
     resolve_ide_workspace_cwd,
+    sanitize_matched_by_value,
 )
 
 MAX_ASR_CHUNK_CONCURRENCY: int = 5
@@ -139,40 +139,6 @@ _SUSPICIOUS_SESSION_SECRET_RE: re.Pattern[str] = re.compile(
     r"(?:^|[._-])(?:sk[-_]|pk_|rk_|gsk_|gh[pousr]_|github_pat_|glpat-|xox[bpar]-|"
     r"aiza|akia|asia|bearer|eyj[a-z0-9_-]{5,}\.|hf_|npm_|pypi-|ya29\.)",
     re.IGNORECASE,
-)
-_KNOWN_MATCHED_BY: frozenset[str] = frozenset(
-    {
-        "registry",
-        "title_uuid",
-        "title_prefix",
-        "tty_registry",
-        "tty_ps",
-        "proc_scan",
-        "recent_root",
-        "tmux",
-        "tmux_pane",
-        "tmux_registry",
-        "tmux_pane_title",
-        "tmux_proc_scan",
-        "ide_brain",
-        "ide_db_title",
-        "codex_desktop_db",
-        "claude_desktop_code",
-        "claude_desktop_cowork",
-        GROKBOT_MATCHED_BY,
-        "explicit",
-        "remote",
-        "remote_ssh",
-        "remote_cache",
-        "remote_whitelist",
-        "remote_proc",
-        "remote_registry",
-        "remote_title_token",
-        "remote_cwd",
-        "remote_cwd_only",
-        "remote_tmux_title",
-        "remote_tmux_proc",
-    }
 )
 _HARD_CANCEL_REASONS: tuple[str, ...] = (
     "cancelled",
@@ -294,6 +260,7 @@ def build_pipeline_summary(
         "mode": res.mode,
         "switched_fallback": res.switched_fallback,
         "session_key": res.session.session_key if res.session else "",
+        "matched_by": _sanitize_matched_by(res.session),
         "asr_provider": res.asr.provider if res.asr else "",
         "asr_model": res.asr.model if res.asr else "",
         "refiner_provider": res.refined.provider if res.refined else "",
@@ -416,15 +383,10 @@ def _sanitize_matched_by(snap: SessionSnapshot | None) -> str:
     if snap is None:
         return ""
     m = getattr(snap, "match", None)
-    raw = str(getattr(m, "matched_by", "") or "").strip()
-    if not raw:
-        return ""
-    if raw in _KNOWN_MATCHED_BY:
-        return raw
     is_remote = str(getattr(m, "origin", "") or "").strip().lower() == "remote" or bool(
         str(getattr(m, "host_name", "") or "").strip()
     )
-    return "remote" if is_remote else "other"
+    return sanitize_matched_by_value(getattr(m, "matched_by", ""), is_remote=is_remote)
 
 
 def _workspace_basename(cwd: str) -> str:

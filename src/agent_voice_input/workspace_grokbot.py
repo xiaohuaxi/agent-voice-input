@@ -14,10 +14,9 @@ from typing import Any, Mapping
 import urllib.parse
 
 from .app_scope import GROKBOT_BUNDLE_ID
-from .workspace_ctx import SessionMatch
+from .workspace_ctx import GROKBOT_MATCHED_BY, SessionMatch
 
 GROKBOT_CLI = "grokbot"
-GROKBOT_MATCHED_BY = "grokbot_selection"
 
 _PERSIST_REL: tuple[str, ...] = (
     "Library",
