@@ -678,27 +678,34 @@ final class PasteboardGuard {
         return captured.isEmpty ? .unpreserved : .items(captured)
     }
 
-    func writePersistentFallback(_ text: String) -> Bool {
+    func writePersistentFallback(
+        _ text: String,
+        afterWriteHook: (() -> Void)? = nil
+    ) -> (written: Bool, ownedChangeCount: Int?) {
         cancelPendingRestore()
         writtenChangeCount = -1
         let pb = pasteboardProvider()
-        pb.clearContents()
-        if text.isEmpty {
-            return true
+        let ownedCount = pb.clearContents()
+        let wrote: Bool = text.isEmpty ? true : pb.setString(text, forType: .string)
+        guard wrote else {
+            return (false, nil)
         }
-        return pb.setString(text, forType: .string)
+        afterWriteHook?()
+        let verifiedSeq: Int? = (pb.changeCount == ownedCount) ? ownedCount : nil
+        return (true, verifiedSeq)
     }
 
     func writePersistentFallbackIfWithinDeadline(
         _ text: String,
         deadlineMonoMs: UInt64,
-        nowMs: () -> UInt64 = monotonicMs
-    ) -> (written: Bool, reason: String) {
+        nowMs: () -> UInt64 = monotonicMs,
+        afterWriteHook: (() -> Void)? = nil
+    ) -> (written: Bool, reason: String, ownedChangeCount: Int?) {
         if deadlineMonoMs > 0 && nowMs() >= deadlineMonoMs {
-            return (false, "paste_deadline_exceeded")
+            return (false, "paste_deadline_exceeded", nil)
         }
-        let ok = writePersistentFallback(text)
-        return (ok, ok ? "clipboard_only" : "clipboard_failed")
+        let (ok, ownedSeq) = writePersistentFallback(text, afterWriteHook: afterWriteHook)
+        return (ok, ok ? "clipboard_only" : "clipboard_failed", ownedSeq)
     }
 
     func captureSnapshotAsync(

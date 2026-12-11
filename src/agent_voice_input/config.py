@@ -539,6 +539,16 @@ class ArchiveConfig:
     audio_max_count: int = 1000
 
 
+DEFAULT_DEFERRED_PASTE_TIMEOUT_SEC = 0
+MIN_DEFERRED_PASTE_TIMEOUT_SEC = 10
+MAX_DEFERRED_PASTE_TIMEOUT_SEC = 600
+
+
+@dataclass
+class DeliveryConfig:
+    deferred_paste_timeout_sec: int = DEFAULT_DEFERRED_PASTE_TIMEOUT_SEC
+
+
 def format_archive_status_dict(archive: ArchiveConfig | Mapping[str, Any]) -> dict[str, Any]:
     """Return a JSON-safe, text-free summary dict for ``[archive]`` configuration."""
     if isinstance(archive, Mapping):
@@ -822,6 +832,7 @@ class Config:
     ui: UiConfig = field(default_factory=UiConfig)
     audio: AudioConfig = field(default_factory=AudioConfig)
     archive: ArchiveConfig = field(default_factory=ArchiveConfig)
+    delivery: DeliveryConfig = field(default_factory=DeliveryConfig)
     asr: AsrConfig = field(default_factory=AsrConfig)
     refiner: RefinerConfig = field(default_factory=RefinerConfig)
     remote: RemoteConfig = field(default_factory=RemoteConfig)
@@ -1899,6 +1910,18 @@ def _apply_archive_section(cfg: Config, arch: Any) -> None:
             raise ConfigError(f"unknown archive option {k!r}")
 
 
+def _apply_delivery_section(cfg: Config, deliv: Any) -> None:
+    if not isinstance(deliv, Mapping):
+        raise ConfigError("[delivery] must be a table/object")
+    for k, v in deliv.items():
+        if v is None:
+            continue
+        if k == "deferred_paste_timeout_sec":
+            cfg.delivery.deferred_paste_timeout_sec = _as_int(v, "delivery.deferred_paste_timeout_sec")
+        else:
+            raise ConfigError(f"unknown delivery option {k!r}")
+
+
 def _apply_asr_section(
     cfg: Config,
     asr: Any,
@@ -2105,6 +2128,7 @@ _SECTION_APPLIERS: dict[str, Callable[[Config, Any], None]] = {
     "ui": _apply_ui_section,
     "audio": _apply_audio_section,
     "archive": _apply_archive_section,
+    "delivery": _apply_delivery_section,
     "asr": _apply_asr_section,
     "refiner": _apply_refiner_section,
     "remote": _apply_remote_section,
@@ -2790,11 +2814,20 @@ def _validate_remote_config(cfg: Config) -> None:
             raise ConfigError(f"remote.hosts: duplicate host name {h.name!r}")
 
 
+def _validate_delivery_config(cfg: Config) -> None:
+    v = cfg.delivery.deferred_paste_timeout_sec
+    if isinstance(v, bool) or not isinstance(v, int) or (v != 0 and not (MIN_DEFERRED_PASTE_TIMEOUT_SEC <= v <= MAX_DEFERRED_PASTE_TIMEOUT_SEC)):
+        raise ConfigError(
+            f"delivery.deferred_paste_timeout_sec must be 0 (disabled) or an integer between {MIN_DEFERRED_PASTE_TIMEOUT_SEC} and {MAX_DEFERRED_PASTE_TIMEOUT_SEC}"
+        )
+
+
 def _validate_config(cfg: Config, *, env: Mapping[str, str] | None = None) -> None:
     _validate_hotkey_config(cfg)
     _validate_ui_config(cfg)
     _validate_audio_config(cfg)
     _validate_archive_config(cfg)
+    _validate_delivery_config(cfg)
     _validate_asr_config(cfg, env=env)
     _validate_refiner_config(cfg, env=env)
     _validate_remote_config(cfg)

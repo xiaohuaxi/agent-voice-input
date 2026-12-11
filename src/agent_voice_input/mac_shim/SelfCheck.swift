@@ -1257,14 +1257,14 @@ func runSelfCheck() -> Int32 {
                 deadlineMonoMs: 1000,
                 nowMs: { 1000 }
             )
-            try check(!expiredFb.written && expiredFb.reason == "paste_deadline_exceeded", "pb force_clipboard_only expired deadline refuses write")
+            try check(!expiredFb.written && expiredFb.reason == "paste_deadline_exceeded" && expiredFb.ownedChangeCount == nil, "pb force_clipboard_only expired deadline refuses write")
             try check(pbg.restorePending && testPb.string(forType: .string) == "voice_before_drift", "pb expired force_clipboard_only left clipboard and timer intact")
             let validFb = pbg.writePersistentFallbackIfWithinDeadline(
                 "fallback_keep",
                 deadlineMonoMs: 1001,
                 nowMs: { 1000 }
             )
-            try check(validFb.written && validFb.reason == "clipboard_only", "pb persistent fallback within deadline")
+            try check(validFb.written && validFb.reason == "clipboard_only" && validFb.ownedChangeCount == testPb.changeCount, "pb persistent fallback within deadline")
             let fbTypes = testPb.pasteboardItems?.first?.types ?? []
             try check(!pbg.restorePending && !fbTypes.contains(PasteboardGuard.transientType), "pb fallback cancelled timer & omitted transient marker")
             let waitCancelledUntil = Date().addingTimeInterval(0.12)
@@ -1595,6 +1595,67 @@ func runSelfCheck() -> Int32 {
                 ("Claude", "app://localhost/epitaxy"),
             ])
             try check(selBlank.title == "Claude" && selBlank.pageUrl == "app://localhost/epitaxy", "selectPreferredWebAreaResult preserves blank app:// route for Python fail-closed check")
+
+            // 11) Deferred auto-paste lightweight probe gating, 50ms shared AXTitle budget,
+            //     paste_shortcut_seq / key_count_available, & atomic owned persistent fallback clipboard_seq
+            try check(shouldQueryDeferredHwnd(wantBundleId: "", currentBundleId: "com.apple.Safari"), "deferred_probe empty wantBundleId allows CGWindowList")
+            try check(shouldQueryDeferredHwnd(wantBundleId: "com.mitchellh.ghostty", currentBundleId: "COM.MITCHELLH.GHOSTTY"), "deferred_probe matches wantBundleId case-insensitively")
+            try check(!shouldQueryDeferredHwnd(wantBundleId: "com.mitchellh.ghostty", currentBundleId: "com.apple.Safari"), "deferred_probe skips CGWindowList when frontmost bundle differs")
+            try check(!shouldQueryDeferredHwnd(wantBundleId: "com.mitchellh.ghostty", currentBundleId: ""), "deferred_probe skips CGWindowList when frontmost bundle empty")
+            try check(shouldProbeDeferredTitle(wantTitleForHwnd: 42, currentHwnd: 42), "deferred_probe probes AXTitle only when hwnd matches wantTitleForHwnd")
+            try check(!shouldProbeDeferredTitle(wantTitleForHwnd: 0, currentHwnd: 42), "deferred_probe skips AXTitle when wantTitleForHwnd == 0")
+            try check(!shouldProbeDeferredTitle(wantTitleForHwnd: 42, currentHwnd: 99), "deferred_probe skips AXTitle when hwnd differs")
+            try check(resolveFastAxRemainingTimeoutSec(nowMs: 1000, deadlineMs: 1050) == 0.05, "shared 50ms AXTitle budget full remaining")
+            try check(resolveFastAxRemainingTimeoutSec(nowMs: 1040, deadlineMs: 1050) == 0.01, "shared 50ms AXTitle budget shrinks across calls")
+            try check(resolveFastAxRemainingTimeoutSec(nowMs: 1045, deadlineMs: 1050) == nil, "shared 50ms AXTitle budget stops at <=5ms floor")
+            try check(resolveFastAxRemainingTimeoutSec(nowMs: 1060, deadlineMs: 1050) == nil, "shared 50ms AXTitle budget stops after deadline")
+            try check(queryWindowAxTitleFast(pid: 0, budgetMs: 50).isEmpty, "queryWindowAxTitleFast returns empty for pid <= 0")
+            try check(isPasteShortcutEvent(keyCode: kVirtualKeyAnsiV, modifierFlags: [.command]), "paste_shortcut_seq matches Cmd+V")
+            try check(isPasteShortcutEvent(keyCode: kVirtualKeyAnsiV, modifierFlags: [.command, .shift]), "paste_shortcut_seq matches Cmd+Shift+V")
+            try check(isPasteShortcutEvent(keyCode: kVirtualKeyAnsiV, modifierFlags: [.command, .option, .shift]), "paste_shortcut_seq matches Cmd+Opt+Shift+V")
+            try check(!isPasteShortcutEvent(keyCode: kVirtualKeyAnsiV, modifierFlags: []), "paste_shortcut_seq ignores plain V")
+            try check(!isPasteShortcutEvent(keyCode: kVirtualKeyAnsiV, modifierFlags: [.control]), "paste_shortcut_seq ignores Ctrl+V")
+            try check(!isPasteShortcutEvent(keyCode: 8, modifierFlags: [.command]), "paste_shortcut_seq ignores Cmd+C")
+            _ = NSEvent.pressedMouseButtons
+            let combinedKeyCount = Int(CGEventSource.counterForEventType(.combinedSessionState, eventType: .keyDown))
+            try check(combinedKeyCount >= 0, "CGEventSource combinedSessionState keyDown counter readable")
+            let keyCountAvail = CGPreflightListenEventAccess()
+            _ = keyCountAvail
+            let dpPb = NSPasteboard(name: NSPasteboard.Name("avi.selfcheck.dp.\(ProcessInfo.processInfo.processIdentifier).\(monotonicMs())"))
+            let dpGuard = PasteboardGuard(pasteboard: dpPb)
+            defer {
+                dpGuard.shutdown()
+                dpPb.releaseGlobally()
+            }
+            let dpBeforeCc = dpGuard.currentChangeCount
+            let (dpWritten, dpReason, dpOwnedCc) = dpGuard.writePersistentFallbackIfWithinDeadline(
+                "deferred_fallback_check",
+                deadlineMonoMs: monotonicMs() &+ 2000
+            )
+            try check(dpWritten && dpReason == "clipboard_only", "persistent fallback write succeeded for deferred_paste")
+            try check(dpOwnedCc != nil && dpOwnedCc != dpBeforeCc && dpOwnedCc == dpPb.changeCount, "persistent fallback returns exact owned NSPasteboard changeCount")
+            try check(dpPb.string(forType: .string) == "deferred_fallback_check", "persistent fallback stored exact text")
+            // Concurrent external copy in micro-window -> writePersistentFallback must NOT adopt foreign changeCount
+            let (dpRaceWritten, dpRaceReason, dpRaceCc) = dpGuard.writePersistentFallbackIfWithinDeadline(
+                "deferred_fallback_raced",
+                deadlineMonoMs: monotonicMs() &+ 2000,
+                afterWriteHook: {
+                    dpPb.clearContents()
+                    _ = dpPb.setString("user_external_copy", forType: .string)
+                }
+            )
+            try check(dpRaceWritten && dpRaceReason == "clipboard_only" && dpRaceCc == nil, "persistent fallback returns nil clipboard_seq on concurrent overwrite")
+            try check(dpPb.string(forType: .string) == "user_external_copy", "concurrent user copy preserved")
+            let dpReplyWithSeq = buildPasteCmdVReplyPayload(
+                seqId: 7, ok: true, posted: false, clip: true, reason: "clipboard_only", fgName: "",
+                clipSeq: dpOwnedCc, pasteShortcutSeq: 5
+            )
+            try check((dpReplyWithSeq["clipboard_seq"] as? Int) == dpOwnedCc && (dpReplyWithSeq["paste_shortcut_seq"] as? Int) == 5, "persistent fallback reply atomically includes clipboard_seq and paste_shortcut_seq")
+            let dpReplyNoSeq = buildPasteCmdVReplyPayload(
+                seqId: 8, ok: true, posted: false, clip: true, reason: "clipboard_only", fgName: "",
+                clipSeq: nil, pasteShortcutSeq: 5
+            )
+            try check(dpReplyNoSeq["clipboard_seq"] == nil && dpReplyNoSeq["paste_shortcut_seq"] == nil, "raced persistent fallback reply omits both clipboard_seq and paste_shortcut_seq")
         }
 
         let hudLayoutCases = try runHudLayoutSelfCheck()

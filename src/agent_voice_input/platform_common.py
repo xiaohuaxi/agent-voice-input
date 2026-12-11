@@ -48,6 +48,8 @@ class ForegroundWindow:
     # ghostty_window_fallback is granted locally only after verified not_frontmost + live recheck.
     app_instances: int = 0
     ghostty_window_fallback: bool = False
+    # Unpolluted native macOS AXTitle captured at origin (never appended with tmux/AppleScript titles).
+    raw_ax_title: str = ""
 
     @property
     def app_name(self) -> str:
@@ -76,6 +78,14 @@ def foreground_identity_matches(expected: ForegroundWindow, current: ForegroundW
 @dataclass(frozen=True)
 class PasteOutcome:
     pasted: bool; clipboard: bool; reason: str = "ok"; fg_process: str = ""; used_clipboard_paste: bool = False
+    clipboard_seq: int | None = None; shim_instance_id: int = 0; paste_shortcut_seq: int | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class DeferredProbeResult:
+    bundle_id: str = ""; app_pid: int = 0; hwnd: int = 0; title: str = ""
+    clipboard_seq: int | None = None; mouse_buttons_down: bool = False; modifiers_down: bool = False; key_down_count: int | None = None
+    key_count_available: bool = False; paste_shortcut_seq: int = 0; app_instances: int = 0
 
 
 class NoMicrophoneError(RuntimeError):
@@ -1279,6 +1289,33 @@ class JsonlShimMixin:
     def _current_shim_writer(self) -> _ShimWriter | None:
         with self._shim_lock:
             return self._get_writer_locked(self._shim)
+
+    def current_shim_instance_id(self) -> int:
+        with self._shim_lock:
+            if self._closed or self._shim is None or self._shim.poll() is not None:
+                return 0
+            return int(getattr(self._shim, "_shim_instance_id", 0) or 0)
+
+    def _shim_supports_deferred_paste(self) -> bool:
+        return self._has_managed_shim() and ("deferred_paste" in self._shim_caps)
+
+    def _get_live_writer_for_instance(self, shim_instance_id: int) -> _ShimWriter | None:
+        if shim_instance_id <= 0:
+            return None
+        with self._shim_lock:
+            if (self._closed or self._shim_disabled or self._shim is None or self._shim.poll() is not None
+                    or (self._shim is self._spawned_shim and not self._spawned_ready)):
+                return None
+            if int(getattr(self._shim, "_shim_instance_id", 0) or 0) != shim_instance_id:
+                return None
+            w = self._get_writer_locked(self._shim)
+            return w if (w is not None and w.is_open) else None
+
+    def deferred_paste_probe(self, shim_instance_id: int, **_: Any) -> DeferredProbeResult | None:
+        return None
+
+    def deferred_paste_direct(self, text: str, origin_win: ForegroundWindow, **_: Any) -> str:
+        return "aborted"
 
     def _ready_shim_writer(self) -> _ShimWriter | None:
         """Return the current shim writer iff already alive & ready (never blocks or spawns)."""

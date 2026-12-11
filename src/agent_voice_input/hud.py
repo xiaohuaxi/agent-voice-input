@@ -263,6 +263,8 @@ def format_copied_hud_text(reason: str = "", lang: str = "en") -> str:
     """Format bilingual HUD copy for clipboard-only fallback reasons without adding new visual states."""
     low = (reason or "").strip().lower()
     zh = (lang or "en").strip().lower() == "zh"
+    if "deferred_armed" in low:
+        return "✓ 已复制 · 切回自动填入" if zh else "✓ Copied · auto-paste on return"
     if "accessibility_denied" in low:
         return "✓ 已复制(需开启辅助功能)" if zh else "✓ Copied (grant Accessibility)"
     if "automation_denied" in low:
@@ -526,6 +528,11 @@ def format_config_drift_hud_text(
     )
 
 
+def format_deferred_pasted_hud_text(lang: str = "en") -> str:
+    """Format short bilingual toast copy when deferred auto-paste succeeds."""
+    return "✓ 已自动填入" if (lang or "en").strip().lower() == "zh" else "✓ Auto-pasted"
+
+
 def format_missing_asr_key_hud_text(lang: str = "en") -> str:
     """Format fixed bilingual HUD copy when starting hotkey dictation without a Stage 1 ASR key."""
     return (
@@ -695,6 +702,7 @@ __all__ = [
     "format_config_drift_hud_text",
     "format_copied_hud_text",
     "format_countdown_hint",
+    "format_deferred_pasted_hud_text",
     "format_hold_cancel_hint",
     "format_hotkey_label",
     "format_hud_text",

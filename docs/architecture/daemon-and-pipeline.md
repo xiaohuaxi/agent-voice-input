@@ -1,6 +1,6 @@
 # Daemon & Pipeline Architecture
 
-Execution model for `daemon.py`, `daemon_pipeline.py`, `audio_proc.py`, `ffmpeg_recorder.py`, `cancel.py`, `control_ipc.py`, `hud.py`, and `diagnose.py`.
+Execution model for `daemon.py`, `daemon_pipeline.py`, `deferred_paste.py`, `audio_proc.py`, `ffmpeg_recorder.py`, `cancel.py`, `control_ipc.py`, `hud.py`, and `diagnose.py`.
 
 ## 1. Daemon Lifecycle, State Machine & Control IPC
 
@@ -89,6 +89,7 @@ self.state (derived deterministically in _recompute_state_locked):
    - `_can_commit_locked()` blocks until all earlier non-cancelled tasks have `commit_done = True`, preserving spoken dictation order.
 6. **Delivery (`_deliver_lock`) & Publish**:
    - Enforces `before_commit=task.cancel_token.try_commit` and clipboard settle (`DEFAULT_PASTE_SETTLE_SEC = 0.15s`).
+   - On macOS single-instance Ghostty / `tmux` `focus_changed` fallback with `delivery.deferred_paste_timeout_sec > 0`, optionally arms `DeferredPasteController` (`deferred_paste.py`: single leaf lock `_dp_lock`, lazy `avi-deferred-paste` thread, monotonic `_gen` captured at recording start, dual-clock timeout, one-shot delivery under non-blocking `_deliver_lock`).
    - Appends `diag.jsonl`, emits HUD diff, and spawns optional `[archive]`.
 - **WSL2 Audio Fallback**: Empty `pulse`/`winmm` or all-zero `pulse` capture invokes `platform.switch_to_fallback_audio()` (`switched_fallback=True`).
 
@@ -125,7 +126,7 @@ self.state (derived deterministically in _recompute_state_locked):
   ```text
   (_stage1_lock | _deliver_lock) -> _hud_lock -> (_lock / _commit_cv / _capture_cv) -> leaf locks
   ```
-  Leaf locks: `CancelToken._lock`, `task.stash_lock`, `_log_rotate_lock`, `_failed_prune_lock`.
+  Leaf locks: `CancelToken._lock`, `task.stash_lock`, `DeferredPasteController._dp_lock`, `_log_rotate_lock`, `_failed_prune_lock`.
 - **Pure HUD Diffing (`hud.py`)**:
   - `derive_main_hud()` computes desired main-layer state from locked daemon fields.
   - `plan_main_hud_transition()` emits minimal `HudCall` diffs so upper-slot toasts never overwrite active main pills.

@@ -418,6 +418,7 @@ def _window_from_mapping(m: Mapping[str, Any]) -> ForegroundWindow:
         document=str(m.get("document") or ""),
         page_url=str(m.get("page_url") or ""),
         app_instances=app_instances,
+        raw_ax_title=str(m.get("ax_title") or m.get("raw_ax_title") or "").strip(),
     )
 
 

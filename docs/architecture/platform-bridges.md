@@ -53,7 +53,7 @@ Bridge protocols, OS-specific capture/hotkey/HUD implementations, clipboard inva
 ### `mac_shim/*.swift` Components & `PasteboardGuard`
 | Swift File | Role |
 | --- | --- |
-| `BridgeMain.swift` | JSONL dispatch (`ping`, `audio_status`, `fg_window`, `key_state` + `immediate`, `paste_cmd_v` + `paste_clip`, `hud`, `hud_level`, `quit`) and standalone modes (`--self-check`, `--audio-status`, `--pasteboard-worker`, `key-test`). |
+| `BridgeMain.swift` | JSONL dispatch (`ping`, `audio_status`, `fg_window`, `key_state` + `immediate`, `deferred_probe`, `paste_cmd_v` + `paste_clip` returning `clipboard_seq`, `hud`, `hud_level`, `quit`), sleep/lock `session_inactive` forwarding, and standalone modes (`--self-check`, `--audio-status`, `--pasteboard-worker`, `key-test`). |
 | `HotkeyEngine.swift` | Tap-toggle / PTT / hold-cancel FSM over `NSEvent` global monitor + `CGEventSource`. |
 | `WindowProbe.swift` | `CGWindowList` window ID, AX metadata, and Claude Desktop WebArea title/URL probe. |
 | `ClipboardGuard.swift` | Main-thread `PasteboardGuard` + isolated `--pasteboard-worker` subprocess. |
@@ -119,7 +119,7 @@ Bridge protocols, OS-specific capture/hotkey/HUD implementations, clipboard inva
   - Clock 2 (`8.0s` macOS/WSL) starts fresh after release so long key holds never trigger `paste_deadline_exceeded`.
 - **Anti-Cross-Talk Recheck**: Same-window verification invokes `same_window_verifier` (catching desktop conversation switches inside one window) followed by one lightweight `foreground_identity_matches()` recheck closing the DB-query TOCTOU window.
 - **Single Clipboard Writer**: When `mac_shim` (`paste_clip`) or `win_shim` is online, the shim exclusively owns clipboard writes/restores — Python never runs a competing `pbcopy` on the hot path.
-- **Focus / Modifier Fallback**: Focus drift or held modifiers skip paste and write speech persistently, accumulating consecutive unpasted items in `_batch_unpasted_clips` (`\n\n`-joined) until next clipboard paste or `idle`.
+- **Focus / Modifier Fallback & Deferred Auto-Paste**: Focus drift or held modifiers skip paste and write speech persistently, accumulating consecutive unpasted items in `_batch_unpasted_clips` (`\n\n`-joined) until next clipboard paste or `idle`. When `[delivery].deferred_paste_timeout_sec > 0` on macOS, single-utterance `focus_changed` fallbacks from single-instance Ghostty or macOS `tmux` bind the shim's atomic `clipboard_seq` and `_shim_instance_id`, poll lightweight `deferred_probe` (zero `CGWindowList` off-app, zero `AXTitle` off-window, zero AppleScript), and deliver once via `deferred_paste_direct()` (Ghostty `input text` or `tmux paste-buffer`, never `Cmd+V`) after input release and 350 ms quiet settle.
 - **No Blind Overwrite**: On `shim_paste_unconfirmed` or `tmux_paste_unconfirmed` (timeout/EOF after send), Python never retries paste or overwrites the clipboard; it returns `pasted=False, clipboard=False` so the daemon stashes WAV in `failed/`.
 
 ## 6. Packaging & Verification Sync Points

@@ -111,7 +111,7 @@ agent-voice-input doctor --ping && agent-voice-input start
 
 | 系统平台 | 热键与反馈 | 已验投递与能力范围 |
 | :--- | :--- | :--- |
-| ✅ **macOS**<br>*（Apple Silicon / Intel）* | **右 Command**（`RCommand`，MacBook）/ **右 Ctrl**（`RControl`，台式机）· Retina 胶囊 HUD | **Ghostty** 与 **`tmux`** 零剪贴板直投，其余窗口自动粘贴并尽力恢复原剪贴板；支持 CLI Agent（**Claude Code**、**Codex CLI**、**`agy`**）与 **macOS 桌面端只读本地会话绑定**（**Claude 桌面版** Code & Cowork、**Antigravity 桌面版**、**ChatGPT / Codex 桌面版**、**Grok Bot**） |
+| ✅ **macOS**<br>*（Apple Silicon / Intel）* | **右 Command**（`RCommand`，MacBook）/ **右 Ctrl**（`RControl`，台式机）· Retina 胶囊 HUD | **Ghostty** 与 **`tmux`** 零剪贴板直投（支持可选 `[delivery].deferred_paste_timeout_sec` 切回自动续贴），其余窗口自动粘贴并尽力恢复原剪贴板；支持 CLI Agent（**Claude Code**、**Codex CLI**、**`agy`**）与 **macOS 桌面端只读本地会话绑定**（**Claude 桌面版** Code & Cowork、**Antigravity 桌面版**、**ChatGPT / Codex 桌面版**、**Grok Bot**） |
 | ✅ **Windows**<br>*（WSL 2）* | Windows 全局**右 Ctrl**（`RControl`）· 原生 HiDPI 胶囊 HUD | 在 WSL 2 运行守护进程即可在 **Windows Terminal 与任意 Windows GUI 应用**全局口述 *（原生 WASAPI 采集）*；Windows 桌面版 **Claude / Codex** 提供精修落字与锁窗防串台 *（不支持本地会话绑定；WSL 2 下 Antigravity 仅扫 WSL 目录，🧪）* |
 | 🧪 **Ubuntu 桌面**<br>*（22.04 / 24.04 CI 验证；26.04 前向兼容）* | **GNOME** & **KDE Plasma 5 / 6** *（Wayland & X11）*：零 root **`F9`** / **`Shift+F9`** + **`🔴`** 桌面通知 | 已绑定 **`tmux`** 窗格（`Alt+V`）在 Wayland 与 X11 下享精准上下文与零剪贴板直投；X11 全局 `F9` 同窗自动粘贴并恢复剪贴板；Wayland 全局 `F9` 走 `wl-copy` 复制待贴 |
 

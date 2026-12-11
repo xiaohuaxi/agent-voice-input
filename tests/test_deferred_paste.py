@@ -1,0 +1,1783 @@
+"""Unit & integration tests for macOS deferred auto-paste (Phase 1: Ghostty + tmux)."""
+from __future__ import annotations
+
+import io
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from unittest import mock
+
+SRC_DIR = Path(__file__).resolve().parents[1] / "src"
+if str(SRC_DIR) not in sys.path:
+    sys.path.insert(0, str(SRC_DIR))
+
+from agent_voice_input._tmux import TmuxBufferDeliveryResult
+from agent_voice_input.asr_base import AsrResult, BaseAsrProvider
+from agent_voice_input.cancel import CancelToken
+from agent_voice_input.config import (
+    Config,
+    ConfigError,
+    DeliveryConfig,
+    load_config,
+)
+from agent_voice_input.config_toml import _parse_simple_toml
+from agent_voice_input.daemon import VoiceInputDaemon, _QueuedUtterance, _Stage1State
+from agent_voice_input.deferred_paste import (
+    DeferredPasteController,
+    is_deferred_paste_eligible,
+)
+from agent_voice_input.hud import (
+    format_copied_hud_text,
+    format_deferred_pasted_hud_text,
+)
+from agent_voice_input.platform_common import (
+    DeferredProbeResult,
+    ForegroundWindow,
+    PasteOutcome,
+)
+from agent_voice_input.platform_macos import MacOSPlatform
+from agent_voice_input.refiner_core import NoopRefiner
+
+
+def _ghostty_win(
+    *,
+    hwnd: int = 101,
+    title: str = "tab-1",
+    raw_ax_title: str = "",
+    surface_id: str = "surf-uuid-1",
+    tmux_socket: str = "",
+    tmux_pane: str = "",
+    origin_drifted: bool = False,
+    tty_ambiguous: bool = False,
+    app_instances: int = 1,
+    ghostty_window_fallback: bool = False,
+) -> ForegroundWindow:
+    return ForegroundWindow(
+        hwnd=hwnd,
+        process="Ghostty",
+        title=title,
+        bundle_id="com.mitchellh.ghostty",
+        surface_id=surface_id,
+        tty="/dev/ttys001",
+        tmux_socket=tmux_socket,
+        tmux_pane=tmux_pane,
+        origin_drifted=origin_drifted,
+        tty_ambiguous=tty_ambiguous,
+        app_instances=app_instances,
+        ghostty_window_fallback=ghostty_window_fallback,
+        raw_ax_title=raw_ax_title,
+    )
+
+
+def _terminal_tmux_win(
+    *,
+    hwnd: int = 202,
+    title: str = "tmux-1",
+    raw_ax_title: str = "",
+    tmux_socket: str = "/tmp/tmux-501/default",
+    tmux_pane: str = "%3",
+) -> ForegroundWindow:
+    return ForegroundWindow(
+        hwnd=hwnd,
+        process="Terminal",
+        title=title,
+        bundle_id="com.apple.Terminal",
+        tty="/dev/ttys002",
+        tmux_socket=tmux_socket,
+        tmux_pane=tmux_pane,
+        raw_ax_title=raw_ax_title,
+    )
+
+
+def _probe_res(
+    *,
+    bundle_id: str = "com.apple.Safari",
+    app_pid: int = 0,
+    hwnd: int = 0,
+    title: str = "",
+    clipboard_seq: int | None = 10,
+    mouse_buttons_down: bool = False,
+    modifiers_down: bool = False,
+    key_down_count: int | None = 5,
+    key_count_available: bool = True,
+    paste_shortcut_seq: int = 0,
+    app_instances: int = 1,
+) -> DeferredProbeResult:
+    return DeferredProbeResult(
+        bundle_id=bundle_id,
+        app_pid=app_pid,
+        hwnd=hwnd,
+        title=title,
+        clipboard_seq=clipboard_seq,
+        mouse_buttons_down=mouse_buttons_down,
+        modifiers_down=modifiers_down,
+        key_down_count=key_down_count,
+        key_count_available=key_count_available,
+        paste_shortcut_seq=paste_shortcut_seq,
+        app_instances=app_instances,
+    )
+
+
+class _DummyAsr(BaseAsrProvider):
+    provider_name = "dummy"
+
+    def __init__(self) -> None:
+        pass
+
+    def transcribe(self, wav_bytes: bytes, **kwargs):
+        del wav_bytes, kwargs
+        return AsrResult(text="hello deferred", provider="dummy", model="m1")
+
+
+class TestDeferredPasteConfigAndHud(unittest.TestCase):
+    def test_default_disabled_and_valid_bounds_tomllib_and_py310_parser(self) -> None:
+        cfg_def = Config()
+        self.assertEqual(cfg_def.delivery.deferred_paste_timeout_sec, 0)
+
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "config.toml"
+            for val in (0, 10, 120, 600):
+                toml_txt = f"[delivery]\ndeferred_paste_timeout_sec = {val}\n"
+                p.write_text(toml_txt, encoding="utf-8")
+                cfg, _ = load_config(config_path=p, env={"HOME": td}, load_default_env_files=False)
+                self.assertEqual(cfg.delivery.deferred_paste_timeout_sec, val)
+                parsed_310 = _parse_simple_toml(toml_txt)
+                self.assertEqual(parsed_310["delivery"]["deferred_paste_timeout_sec"], val)
+                with mock.patch("agent_voice_input.config._stdlib_tomllib", None):
+                    cfg_fb, _ = load_config(config_path=p, env={"HOME": td}, load_default_env_files=False)
+                    self.assertEqual(cfg_fb.delivery.deferred_paste_timeout_sec, val)
+
+    def test_invalid_delivery_config_values_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "config.toml"
+            bad_cases = [
+                "[delivery]\ndeferred_paste_timeout_sec = -1\n",
+                "[delivery]\ndeferred_paste_timeout_sec = 1\n",
+                "[delivery]\ndeferred_paste_timeout_sec = 9\n",
+                "[delivery]\ndeferred_paste_timeout_sec = 601\n",
+                "[delivery]\ndeferred_paste_timeout_sec = true\n",
+                "[delivery]\ndeferred_paste_timeout_sec = 30.5\n",
+                '[delivery]\ndeferred_paste_timeout_sec = "abc"\n',
+                "[delivery]\nunknown_key = 1\n",
+                'delivery = "bad"\n',
+            ]
+            for raw in bad_cases:
+                p.write_text(raw, encoding="utf-8")
+                with self.assertRaises(ConfigError, msg=f"expected ConfigError for {raw!r}"):
+                    load_config(config_path=p, env={"HOME": td}, load_default_env_files=False)
+
+    def test_hud_bilingual_copy(self) -> None:
+        self.assertEqual(format_copied_hud_text("deferred_armed", "zh"), "✓ 已复制 · 切回自动填入")
+        self.assertEqual(format_copied_hud_text("deferred_armed", "en"), "✓ Copied · auto-paste on return")
+        self.assertEqual(format_copied_hud_text("focus_changed", "zh"), "✓ 已复制(窗口已切换)")
+        self.assertEqual(format_deferred_pasted_hud_text("zh"), "✓ 已自动填入")
+        self.assertEqual(format_deferred_pasted_hud_text("en"), "✓ Auto-pasted")
+
+
+class TestDeferredPasteEligibility(unittest.TestCase):
+    def test_allowlist_positive_and_negative(self) -> None:
+        self.assertTrue(is_deferred_paste_eligible(_ghostty_win(), platform_kind="macos"))
+        self.assertTrue(is_deferred_paste_eligible(_terminal_tmux_win(), platform_kind="macos"))
+        self.assertTrue(
+            is_deferred_paste_eligible(
+                _ghostty_win(tmux_socket="/tmp/tmux-501/default", tmux_pane="%9"),
+                platform_kind="macos",
+            )
+        )
+        # Non-macOS rejected
+        self.assertFalse(is_deferred_paste_eligible(_ghostty_win(), platform_kind="wsl"))
+        self.assertFalse(is_deferred_paste_eligible(_ghostty_win(), platform_kind="linux"))
+        self.assertFalse(is_deferred_paste_eligible(_ghostty_win(), platform_kind=""))
+        # Multi-instance Ghostty (including primary instance with valid surface_id) / drifted / ambiguous / missing hwnd rejected
+        self.assertFalse(
+            is_deferred_paste_eligible(
+                _ghostty_win(app_instances=2),
+                platform_kind="macos",
+            )
+        )
+        # Ghostty with non-empty tmux_pane but empty tmux_socket strictly rejected (never falls back to Ghostty surface!)
+        self.assertFalse(
+            is_deferred_paste_eligible(
+                _ghostty_win(tmux_pane="%9", tmux_socket=""),
+                platform_kind="macos",
+            )
+        )
+        self.assertFalse(
+            is_deferred_paste_eligible(
+                _terminal_tmux_win(tmux_pane="%3", tmux_socket=""),
+                platform_kind="macos",
+            )
+        )
+        self.assertFalse(
+            is_deferred_paste_eligible(
+                _ghostty_win(surface_id="", ghostty_window_fallback=True),
+                platform_kind="macos",
+            )
+        )
+        self.assertFalse(
+            is_deferred_paste_eligible(_ghostty_win(ghostty_window_fallback=True), platform_kind="macos")
+        )
+        self.assertFalse(
+            is_deferred_paste_eligible(_ghostty_win(origin_drifted=True), platform_kind="macos")
+        )
+        self.assertFalse(
+            is_deferred_paste_eligible(_ghostty_win(tty_ambiguous=True), platform_kind="macos")
+        )
+        self.assertFalse(
+            is_deferred_paste_eligible(_ghostty_win(hwnd=0), platform_kind="macos")
+        )
+        # Terminal.app without tmux rejected (no Cmd+V channel in Phase 1)
+        self.assertFalse(
+            is_deferred_paste_eligible(
+                ForegroundWindow(hwnd=202, process="Terminal", bundle_id="com.apple.Terminal", tty="/dev/ttys002"),
+                platform_kind="macos",
+            )
+        )
+        # Non-terminal apps rejected (Safari, WeChat, Grok Bot, VS Code)
+        for proc, bid in (
+            ("Safari", "com.apple.Safari"),
+            ("WeChat", "com.tencent.xinWeChat"),
+            ("Grok Bot", "com.grokbot.desktop"),
+            ("Code", "com.microsoft.VSCode"),
+        ):
+            self.assertFalse(
+                is_deferred_paste_eligible(
+                    ForegroundWindow(hwnd=303, process=proc, bundle_id=bid, surface_id="x", tmux_pane="%1", tmux_socket="/tmp/s"),
+                    platform_kind="macos",
+                )
+            )
+
+
+class TestDeferredPasteController(unittest.TestCase):
+    def _make_controller(
+        self,
+        *,
+        probe_fn,
+        deliver_fn=None,
+        deliver_lock: threading.Lock | None = None,
+        clock_fn=time.monotonic,
+        wall_clock_fn=time.time,
+        on_pasted_locked=None,
+        on_pasted_after=None,
+        poll_interval_sec: float = 0.015,
+        input_release_step_sec: float = 0.01,
+        input_release_max_sec: float = 0.08,
+        settle_sec: float = 0.025,
+    ) -> DeferredPasteController:
+        return DeferredPasteController(
+            platform_kind="macos",
+            deliver_lock=deliver_lock or threading.Lock(),
+            probe_fn=probe_fn,
+            deliver_fn=deliver_fn or (lambda *a, **kw: True),
+            root_cancel_token=CancelToken(),
+            on_pasted_locked=on_pasted_locked,
+            on_pasted_after=on_pasted_after,
+            clock_fn=clock_fn,
+            wall_clock_fn=wall_clock_fn,
+            poll_interval_sec=poll_interval_sec,
+            input_release_step_sec=input_release_step_sec,
+            input_release_max_sec=input_release_max_sec,
+            settle_sec=settle_sec,
+        )
+
+    def test_disabled_zero_threads_created(self) -> None:
+        ctrl = self._make_controller(probe_fn=lambda *a, **kw: None)
+        gen = ctrl.bump_generation("rec")
+        self.assertFalse(
+            ctrl.try_arm(
+                capture_gen=gen,
+                origin_win=_ghostty_win(),
+                text="hi",
+                seq_id=1,
+                clipboard_seq=10,
+                shim_instance_id=1,
+                timeout_sec=0,
+            )
+        )
+        self.assertFalse(ctrl.has_worker_thread())
+        self.assertFalse(ctrl.is_armed())
+        ctrl.close()
+
+    def test_cross_app_return_auto_pastes_once(self) -> None:
+        win = _ghostty_win()
+        state = {"in_origin": False}
+        delivered: list[tuple[str, int, int, int | None]] = []
+        done_evt = threading.Event()
+        after_events: list[int] = []
+        locked_cleared: list[bool] = []
+
+        def _probe(shim_id: int, **kw):
+            self.assertEqual(shim_id, 7)
+            if not state["in_origin"]:
+                return _probe_res(bundle_id="com.apple.Safari", hwnd=0, clipboard_seq=42, key_down_count=5)
+            return _probe_res(bundle_id="com.mitchellh.ghostty", hwnd=101, clipboard_seq=42, key_down_count=5)
+
+        def _deliver(text, origin_win, *, seq_id, expected_clipboard_seq, shim_instance_id, expected_key_down_count, **kw):
+            delivered.append((text, seq_id, expected_clipboard_seq, expected_key_down_count))
+            return True
+
+        ctrl = self._make_controller(
+            probe_fn=_probe,
+            deliver_fn=_deliver,
+            on_pasted_locked=lambda: locked_cleared.append(True),
+            on_pasted_after=lambda sid, w: (after_events.append(sid), done_evt.set()),
+        )
+        try:
+            gen = ctrl.bump_generation("rec")
+            armed = ctrl.try_arm(
+                capture_gen=gen, origin_win=win, text="deploy now", seq_id=3,
+                clipboard_seq=42, shim_instance_id=7, timeout_sec=60,
+            )
+            self.assertTrue(armed)
+            self.assertTrue(ctrl.has_worker_thread())
+            self.assertTrue(ctrl.is_armed())
+            state["in_origin"] = True
+            self.assertTrue(done_evt.wait(timeout=1.5))
+            self.assertEqual(delivered, [("deploy now", 3, 42, 5)])
+            self.assertEqual(locked_cleared, [True])
+            self.assertEqual(after_events, [3])
+            self.assertFalse(ctrl.is_armed())
+            # Stays disarmed (one-shot)
+            time.sleep(0.06)
+            self.assertEqual(len(delivered), 1)
+        finally:
+            ctrl.close()
+
+    def test_same_window_tab_switch_away_and_return_via_ax_title(self) -> None:
+        # Polluted title (e.g. with tmux pane appended) differs from raw_ax_title; controller compares raw_ax_title only!
+        win = _ghostty_win(title="claude-code extra-pane", raw_ax_title="claude-code")
+        phase = {"cur": "tab2"}  # tab2 -> safari -> tab2 -> tab1
+        delivered: list[str] = []
+        deliver_attempts: list[str] = []
+        done_evt = threading.Event()
+        seen_title_hwnds: list[int] = []
+
+        def _probe(shim_id: int, *, want_bundle_id="", want_title_for_hwnd=0, **kw):
+            seen_title_hwnds.append(want_title_for_hwnd)
+            cur = phase["cur"]
+            if cur == "safari":
+                return _probe_res(bundle_id="com.apple.Safari", hwnd=0, title="", clipboard_seq=9, key_down_count=2)
+            if cur == "tab2":
+                return _probe_res(bundle_id="com.mitchellh.ghostty", hwnd=101, title="other-tab", clipboard_seq=9, key_down_count=2)
+            return _probe_res(bundle_id="com.mitchellh.ghostty", hwnd=101, title="claude-code", clipboard_seq=9, key_down_count=2)
+
+        def _deliver(txt, *a, **kw):
+            deliver_attempts.append(phase["cur"])
+            if phase["cur"] != "tab1":
+                return "wrong_target"
+            delivered.append(txt)
+            return "pasted"
+
+        ctrl = self._make_controller(
+            probe_fn=_probe,
+            deliver_fn=_deliver,
+            on_pasted_after=lambda sid, w: done_evt.set(),
+        )
+        try:
+            gen = ctrl.bump_generation("rec")
+            self.assertTrue(
+                ctrl.try_arm(
+                    capture_gen=gen, origin_win=win, text="tab return ok", seq_id=5,
+                    clipboard_seq=9, shim_instance_id=2, timeout_sec=60,
+                )
+            )
+            time.sleep(0.04)
+            self.assertEqual(delivered, [])
+            self.assertEqual(deliver_attempts, [])
+            # Leave window to Safari -> switches mode to "away" without disarming
+            phase["cur"] = "safari"
+            time.sleep(0.04)
+            self.assertTrue(ctrl.is_armed())
+            # Return to Ghostty Tab 2 (wrong surface) -> single wrong_target check transitions back to same_window_away (no spam!)
+            phase["cur"] = "tab2"
+            time.sleep(0.10)
+            self.assertTrue(ctrl.is_armed())
+            self.assertEqual(delivered, [])
+            self.assertEqual(deliver_attempts.count("tab2"), 1)
+            # Switch back to Tab 1 -> triggers delivery!
+            phase["cur"] = "tab1"
+            self.assertTrue(done_evt.wait(timeout=1.5))
+            self.assertEqual(delivered, ["tab return ok"])
+            self.assertIn(101, seen_title_hwnds)
+        finally:
+            ctrl.close()
+
+    def test_cross_app_return_to_wrong_tab_preserves_slot_until_right_tab(self) -> None:
+        win = _ghostty_win(title="surface-A", raw_ax_title="tab-A")
+        phase = {"cur": "safari"}
+        delivered: list[str] = []
+        attempts: list[str] = []
+        done_evt = threading.Event()
+
+        def _probe(*a, **kw):
+            cur = phase["cur"]
+            if cur == "safari":
+                return _probe_res(bundle_id="com.apple.Safari", hwnd=0, title="", clipboard_seq=12, key_down_count=3)
+            if cur == "tabB":
+                return _probe_res(bundle_id="com.mitchellh.ghostty", hwnd=101, title="tab-B", clipboard_seq=12, key_down_count=3)
+            return _probe_res(bundle_id="com.mitchellh.ghostty", hwnd=101, title="tab-A", clipboard_seq=12, key_down_count=3)
+
+        def _deliver(txt, *a, **kw):
+            attempts.append(phase["cur"])
+            if phase["cur"] != "tabA":
+                return "wrong_target"
+            delivered.append(txt)
+            return "pasted"
+
+        ctrl = self._make_controller(
+            probe_fn=_probe,
+            deliver_fn=_deliver,
+            on_pasted_after=lambda *a: done_evt.set(),
+        )
+        try:
+            g = ctrl.bump_generation("rec")
+            self.assertTrue(
+                ctrl.try_arm(capture_gen=g, origin_win=win, text="cross-app tab ok", seq_id=7, clipboard_seq=12, shim_instance_id=1, timeout_sec=60)
+            )
+            # Return from Safari to wrong tab (tab-B) -> wrong_target preserves slot & parks on away_title="tab-B" (no spam!)
+            phase["cur"] = "tabB"
+            time.sleep(0.10)
+            self.assertTrue(ctrl.is_armed())
+            self.assertEqual(delivered, [])
+            self.assertEqual(attempts, ["tabB"])
+            # Switch to correct tab (tab-A) -> delivers once!
+            phase["cur"] = "tabA"
+            self.assertTrue(done_evt.wait(timeout=1.5))
+            self.assertEqual(delivered, ["cross-app tab ok"])
+        finally:
+            ctrl.close()
+
+    def test_cross_app_dynamic_title_update_and_same_title_wrong_tab_no_spam(self) -> None:
+        # Case A: background agent updates Tab 1 title while user is in Safari -> returning to Tab 1 still auto-pastes!
+        win = _ghostty_win(title="claude-old", raw_ax_title="claude-old")
+        state_a = {"in_origin": False}
+        delivered_a: list[str] = []
+        done_a = threading.Event()
+
+        def _probe_a(*a, **kw):
+            if not state_a["in_origin"]:
+                return _probe_res(bundle_id="com.apple.Safari", hwnd=0, title="", clipboard_seq=14, key_down_count=4)
+            return _probe_res(bundle_id="com.mitchellh.ghostty", hwnd=101, title="claude-updated-live", clipboard_seq=14, key_down_count=4)
+
+        ctrl_a = self._make_controller(
+            probe_fn=_probe_a,
+            deliver_fn=lambda txt, *a, **kw: (delivered_a.append(txt), "pasted")[1],
+            on_pasted_after=lambda *a: done_a.set(),
+        )
+        try:
+            ga = ctrl_a.bump_generation("rec")
+            self.assertTrue(ctrl_a.try_arm(capture_gen=ga, origin_win=win, text="dynamic title ok", seq_id=11, clipboard_seq=14, shim_instance_id=1, timeout_sec=60))
+            state_a["in_origin"] = True
+            self.assertTrue(done_a.wait(timeout=1.5))
+            self.assertEqual(delivered_a, ["dynamic title ok"])
+        finally:
+            ctrl_a.close()
+
+        # Case B: wrong tab shares exact same title as origin ("zsh") -> wrong_target parks without 400ms AppleScript spam,
+        #         and leaving window then returning to right tab succeeds.
+        win_b = _ghostty_win(title="zsh", raw_ax_title="zsh")
+        phase_b = {"cur": "safari"}
+        attempts_b: list[str] = []
+        delivered_b: list[str] = []
+        done_b = threading.Event()
+
+        def _probe_b(*a, **kw):
+            if phase_b["cur"] == "safari":
+                return _probe_res(bundle_id="com.apple.Safari", hwnd=0, title="", clipboard_seq=15, key_down_count=6)
+            return _probe_res(bundle_id="com.mitchellh.ghostty", hwnd=101, title="zsh", clipboard_seq=15, key_down_count=6)
+
+        def _deliver_b(txt, *a, **kw):
+            attempts_b.append(phase_b["cur"])
+            if phase_b["cur"] != "tabA":
+                return "wrong_target"
+            delivered_b.append(txt)
+            return "pasted"
+
+        ctrl_b = self._make_controller(
+            probe_fn=_probe_b,
+            deliver_fn=_deliver_b,
+            on_pasted_after=lambda *a: done_b.set(),
+        )
+        try:
+            gb = ctrl_b.bump_generation("rec")
+            self.assertTrue(ctrl_b.try_arm(capture_gen=gb, origin_win=win_b, text="same title ok", seq_id=12, clipboard_seq=15, shim_instance_id=1, timeout_sec=60))
+            phase_b["cur"] = "tabB"
+            time.sleep(0.12)
+            self.assertTrue(ctrl_b.is_armed())
+            self.assertEqual(attempts_b, ["tabB"])  # called ONCE, zero polling spam!
+            # Leave to Safari then return to right tab A
+            phase_b["cur"] = "safari"
+            time.sleep(0.05)
+            phase_b["cur"] = "tabA"
+            self.assertTrue(done_b.wait(timeout=1.5))
+            self.assertEqual(delivered_b, ["same title ok"])
+        finally:
+            ctrl_b.close()
+
+    def test_same_window_identical_or_empty_raw_ax_title_refuses_arm(self) -> None:
+        win = _ghostty_win(title="same-title", raw_ax_title="same-title")
+        ctrl = self._make_controller(
+            probe_fn=lambda *a, **kw: _probe_res(
+                bundle_id="com.mitchellh.ghostty", hwnd=101, title="same-title", clipboard_seq=11
+            )
+        )
+        gen = ctrl.bump_generation("rec")
+        self.assertFalse(
+            ctrl.try_arm(
+                capture_gen=gen, origin_win=win, text="hi", seq_id=1,
+                clipboard_seq=11, shim_instance_id=1, timeout_sec=60,
+            )
+        )
+        # Empty probe title also refuses
+        ctrl2 = self._make_controller(
+            probe_fn=lambda *a, **kw: _probe_res(
+                bundle_id="com.mitchellh.ghostty", hwnd=101, title="", clipboard_seq=11
+            )
+        )
+        g2 = ctrl2.bump_generation("rec")
+        self.assertFalse(
+            ctrl2.try_arm(
+                capture_gen=g2, origin_win=win, text="hi", seq_id=1,
+                clipboard_seq=11, shim_instance_id=1, timeout_sec=60,
+            )
+        )
+        # Terminal with polluted title ("Terminal — tmux-pane") but matching raw_ax_title ("Terminal") refuses false arm!
+        term_win = _terminal_tmux_win(title="Terminal tmux-pane", raw_ax_title="Terminal")
+        ctrl3 = self._make_controller(
+            probe_fn=lambda *a, **kw: _probe_res(
+                bundle_id="com.apple.Terminal", hwnd=202, title="Terminal", clipboard_seq=11
+            )
+        )
+        g3 = ctrl3.bump_generation("rec")
+        self.assertFalse(
+            ctrl3.try_arm(
+                capture_gen=g3, origin_win=term_win, text="hi", seq_id=1,
+                clipboard_seq=11, shim_instance_id=1, timeout_sec=60,
+            )
+        )
+        # Missing raw_ax_title on same window refuses arm even if title differs from probe.title
+        no_raw_win = _terminal_tmux_win(title="Terminal tmux-pane", raw_ax_title="")
+        g4 = ctrl3.bump_generation("rec")
+        self.assertFalse(
+            ctrl3.try_arm(
+                capture_gen=g4, origin_win=no_raw_win, text="hi", seq_id=1,
+                clipboard_seq=11, shim_instance_id=1, timeout_sec=60,
+            )
+        )
+        ctrl.close()
+        ctrl2.close()
+        ctrl3.close()
+
+    def test_mouse_drag_release_succeeds_and_held_timeout_aborts(self) -> None:
+        win = _ghostty_win()
+        # Case A: mouse released within 800ms budget -> delivers
+        step = {"n": 0}
+        done_evt = threading.Event()
+        delivered: list[str] = []
+
+        def _probe_release(*a, **kw):
+            step["n"] += 1
+            if step["n"] == 1:
+                return _probe_res(bundle_id="com.apple.Finder", hwnd=0, clipboard_seq=5, key_down_count=10)
+            if step["n"] <= 3:
+                return _probe_res(bundle_id="com.mitchellh.ghostty", hwnd=101, clipboard_seq=5, mouse_buttons_down=True, key_down_count=10)
+            return _probe_res(bundle_id="com.mitchellh.ghostty", hwnd=101, clipboard_seq=5, mouse_buttons_down=False, key_down_count=10)
+
+        ctrl = self._make_controller(
+            probe_fn=_probe_release,
+            deliver_fn=lambda txt, *a, **kw: (delivered.append(txt), True)[1],
+            on_pasted_after=lambda *a: done_evt.set(),
+            input_release_step_sec=0.01,
+            input_release_max_sec=0.25,
+        )
+        try:
+            gen = ctrl.bump_generation("rec")
+            self.assertTrue(ctrl.try_arm(capture_gen=gen, origin_win=win, text="after drag", seq_id=1, clipboard_seq=5, shim_instance_id=1, timeout_sec=60))
+            self.assertTrue(done_evt.wait(timeout=1.5))
+            self.assertEqual(delivered, ["after drag"])
+        finally:
+            ctrl.close()
+
+        # Case B: modifier stays held beyond max -> disarms one-shot without delivery
+        called_b: list[str] = []
+        n_b = {"n": 0}
+
+        def _probe_stuck(*a, **kw):
+            n_b["n"] += 1
+            if n_b["n"] == 1:
+                return _probe_res(bundle_id="com.apple.Safari", hwnd=0, clipboard_seq=6, key_down_count=1)
+            return _probe_res(bundle_id="com.mitchellh.ghostty", hwnd=101, clipboard_seq=6, modifiers_down=True, key_down_count=1)
+
+        ctrl_b = self._make_controller(
+            probe_fn=_probe_stuck,
+            deliver_fn=lambda txt, *a, **kw: (called_b.append(txt), True)[1],
+            input_release_step_sec=0.01,
+            input_release_max_sec=0.03,
+        )
+        try:
+            gb = ctrl_b.bump_generation("rec")
+            self.assertTrue(ctrl_b.try_arm(capture_gen=gb, origin_win=win, text="never", seq_id=2, clipboard_seq=6, shim_instance_id=1, timeout_sec=60))
+            deadline = time.monotonic() + 1.0
+            while ctrl_b.is_armed() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertFalse(ctrl_b.is_armed())
+            self.assertEqual(called_b, [])
+        finally:
+            ctrl_b.close()
+
+        # Case C: probe returns released AFTER 800ms release deadline elapsed -> post-probe check disarms!
+        mono_c = {"t": 100.0}
+        n_c = {"n": 0}
+        called_c: list[str] = []
+
+        def _probe_late_release(*a, **kw):
+            n_c["n"] += 1
+            if n_c["n"] == 1:
+                return _probe_res(bundle_id="com.apple.Safari", hwnd=0, clipboard_seq=8, key_down_count=1)
+            if n_c["n"] == 2:
+                return _probe_res(bundle_id="com.mitchellh.ghostty", hwnd=101, clipboard_seq=8, modifiers_down=True, key_down_count=1)
+            # Simulate slow probe crossing release_deadline before returning modifiers_down=False
+            mono_c["t"] += 1.0
+            return _probe_res(bundle_id="com.mitchellh.ghostty", hwnd=101, clipboard_seq=8, modifiers_down=False, key_down_count=1)
+
+        ctrl_c = self._make_controller(
+            probe_fn=_probe_late_release,
+            deliver_fn=lambda txt, *a, **kw: (called_c.append(txt), True)[1],
+            clock_fn=lambda: mono_c["t"],
+            input_release_step_sec=0.01,
+            input_release_max_sec=0.5,
+        )
+        try:
+            gc = ctrl_c.bump_generation("rec")
+            self.assertTrue(ctrl_c.try_arm(capture_gen=gc, origin_win=win, text="late release", seq_id=3, clipboard_seq=8, shim_instance_id=1, timeout_sec=60))
+            # Advance fake clock slightly to let release step finish so 3rd probe fires
+            deadline = time.monotonic() + 1.0
+            while ctrl_c.is_armed() and time.monotonic() < deadline:
+                mono_c["t"] += 0.02
+                time.sleep(0.01)
+            self.assertFalse(ctrl_c.is_armed())
+            self.assertEqual(called_c, [])
+        finally:
+            ctrl_c.close()
+
+    def test_keydown_during_settle_disarms_without_double_paste(self) -> None:
+        win = _ghostty_win()
+        calls = {"n": 0}
+        delivered: list[str] = []
+
+        def _probe(*a, **kw):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return _probe_res(bundle_id="com.apple.Safari", hwnd=0, clipboard_seq=20, key_down_count=100)
+            if calls["n"] == 2:
+                return _probe_res(bundle_id="com.mitchellh.ghostty", hwnd=101, clipboard_seq=20, key_down_count=100)
+            # User typed during 350ms settle
+            return _probe_res(bundle_id="com.mitchellh.ghostty", hwnd=101, clipboard_seq=20, key_down_count=101)
+
+        ctrl = self._make_controller(
+            probe_fn=_probe,
+            deliver_fn=lambda txt, *a, **kw: (delivered.append(txt), True)[1],
+        )
+        try:
+            gen = ctrl.bump_generation("rec")
+            self.assertTrue(ctrl.try_arm(capture_gen=gen, origin_win=win, text="no double", seq_id=1, clipboard_seq=20, shim_instance_id=1, timeout_sec=60))
+            deadline = time.monotonic() + 1.0
+            while ctrl.is_armed() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertFalse(ctrl.is_armed())
+            self.assertEqual(delivered, [])
+        finally:
+            ctrl.close()
+
+    def test_cmd_v_before_first_return_poll_disarms_without_double_paste(self) -> None:
+        """Astra P0-1: user switches back and immediately presses Cmd+V BEFORE first return poll."""
+        win = _ghostty_win()
+        calls = {"n": 0}
+        delivered: list[str] = []
+
+        def _probe(*a, **kw):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                # Armed while away: key_down_count=10, paste_shortcut_seq=3
+                return _probe_res(bundle_id="com.apple.Safari", hwnd=0, clipboard_seq=25, key_down_count=10, paste_shortcut_seq=3)
+            # User returned & pressed Cmd+V BEFORE this poll: key_down_count=11, paste_shortcut_seq=4 (and stays 11 afterwards!)
+            return _probe_res(bundle_id="com.mitchellh.ghostty", hwnd=101, clipboard_seq=25, key_down_count=11, paste_shortcut_seq=4)
+
+        ctrl = self._make_controller(
+            probe_fn=_probe,
+            deliver_fn=lambda txt, *a, **kw: (delivered.append(txt), True)[1],
+        )
+        try:
+            gen = ctrl.bump_generation("rec")
+            self.assertTrue(ctrl.try_arm(capture_gen=gen, origin_win=win, text="no manual double", seq_id=1, clipboard_seq=25, shim_instance_id=1, timeout_sec=60))
+            deadline = time.monotonic() + 1.0
+            while ctrl.is_armed() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertFalse(ctrl.is_armed())
+            self.assertEqual(delivered, [])
+        finally:
+            ctrl.close()
+
+    def test_cmd_v_between_clipboard_write_and_arm_refuses_arm(self) -> None:
+        """Astra R2 P1-2: write reply reports paste_shortcut_seq=5, arm probe sees 6 -> refuses arm."""
+        win = _ghostty_win()
+        ctrl = self._make_controller(
+            probe_fn=lambda *a, **kw: _probe_res(
+                bundle_id="com.apple.Safari", hwnd=0, clipboard_seq=26, key_down_count=10, paste_shortcut_seq=6
+            )
+        )
+        try:
+            gen = ctrl.bump_generation("rec")
+            self.assertFalse(
+                ctrl.try_arm(
+                    capture_gen=gen, origin_win=win, text="already pasted manually", seq_id=2,
+                    clipboard_seq=26, shim_instance_id=1, paste_shortcut_seq=5, timeout_sec=60,
+                )
+            )
+            self.assertFalse(ctrl.is_armed())
+            self.assertFalse(ctrl.has_worker_thread())
+        finally:
+            ctrl.close()
+
+    def test_cancel_matching_during_inflight_delivery_blocks_pre_commit_check(self) -> None:
+        """Astra R2 P1-1: exact cancel_matching(seq_id) while _consume_and_deliver is in-flight blocks commit."""
+        win = _ghostty_win()
+        in_deliver = threading.Event()
+        release_deliver = threading.Event()
+        pre_commit_after_cancel: list[bool] = []
+        step = {"n": 0}
+
+        def _probe(*a, **kw):
+            step["n"] += 1
+            if step["n"] == 1:
+                return _probe_res(bundle_id="com.apple.Safari", hwnd=0, clipboard_seq=27, key_down_count=3)
+            return _probe_res(bundle_id="com.mitchellh.ghostty", hwnd=101, clipboard_seq=27, key_down_count=3)
+
+        def _deliver(txt, *a, pre_commit_check=None, **kw):
+            del txt, a, kw
+            assert pre_commit_check is not None
+            self.assertTrue(pre_commit_check())
+            in_deliver.set()
+            release_deliver.wait(timeout=2.0)
+            ok_now = bool(pre_commit_check())
+            pre_commit_after_cancel.append(ok_now)
+            return "pasted" if ok_now else "aborted"
+
+        ctrl = self._make_controller(probe_fn=_probe, deliver_fn=_deliver)
+        try:
+            gen = ctrl.bump_generation("rec")
+            self.assertTrue(
+                ctrl.try_arm(
+                    capture_gen=gen, origin_win=win, text="cancel in flight", seq_id=42,
+                    clipboard_seq=27, shim_instance_id=1, timeout_sec=60,
+                )
+            )
+            self.assertTrue(in_deliver.wait(timeout=1.5))
+            # Unrelated seq_id still returns False and does not invalidate pre_commit_check
+            self.assertFalse(ctrl.cancel_matching(999))
+            # Matching seq_id returns True and immediately invalidates pre_commit_check!
+            self.assertTrue(ctrl.cancel_matching(42))
+            release_deliver.set()
+            deadline = time.monotonic() + 1.5
+            while not pre_commit_after_cancel and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertEqual(pre_commit_after_cancel, [False])
+            self.assertFalse(ctrl.is_armed())
+        finally:
+            release_deliver.set()
+            ctrl.close()
+
+    def test_cancel_matching_stale_inflight_a_does_not_invalidate_new_generation_b(self) -> None:
+        """Astra R3 P1: A in-flight -> B bumps gen_b -> cancel_matching(A_seq) must NOT stale gen_b or block B arming."""
+        win = _ghostty_win()
+        in_deliver_a = threading.Event()
+        release_deliver_a = threading.Event()
+        a_pre_commit_res: list[bool] = []
+        phase = {"cur": "away"}
+
+        def _probe(*a, **kw):
+            if phase["cur"] == "away":
+                return _probe_res(bundle_id="com.apple.Safari", hwnd=0, clipboard_seq=28, key_down_count=4)
+            return _probe_res(bundle_id="com.mitchellh.ghostty", hwnd=101, clipboard_seq=28, key_down_count=4)
+
+        def _deliver(txt, *a, pre_commit_check=None, **kw):
+            del txt, a, kw
+            assert pre_commit_check is not None
+            in_deliver_a.set()
+            release_deliver_a.wait(timeout=2.0)
+            ok_now = bool(pre_commit_check())
+            a_pre_commit_res.append(ok_now)
+            return "pasted" if ok_now else "aborted"
+
+        ctrl = self._make_controller(probe_fn=_probe, deliver_fn=_deliver)
+        try:
+            gen_a = ctrl.bump_generation("rec_a")
+            self.assertTrue(
+                ctrl.try_arm(
+                    capture_gen=gen_a, origin_win=win, text="utt A", seq_id=101,
+                    clipboard_seq=28, shim_instance_id=1, timeout_sec=60,
+                )
+            )
+            phase["cur"] = "origin"
+            self.assertTrue(in_deliver_a.wait(timeout=1.5))
+
+            # B starts recording and gets gen_b while A is still in-flight
+            gen_b = ctrl.bump_generation("rec_b")
+            self.assertFalse(ctrl.is_generation_stale(gen_b))
+
+            # Cancelling old in-flight A_seq must NOT bump gen_b!
+            self.assertFalse(ctrl.cancel_matching(101))
+            self.assertFalse(ctrl.is_generation_stale(gen_b))
+
+            release_deliver_a.set()
+            deadline = time.monotonic() + 1.5
+            while not a_pre_commit_res and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertEqual(a_pre_commit_res, [False])
+
+            # B finishes with focus away -> try_arm(capture_gen=gen_b) succeeds!
+            phase["cur"] = "away"
+            self.assertTrue(
+                ctrl.try_arm(
+                    capture_gen=gen_b, origin_win=win, text="utt B", seq_id=102,
+                    clipboard_seq=28, shim_instance_id=1, timeout_sec=60,
+                )
+            )
+            self.assertTrue(ctrl.is_armed())
+        finally:
+            release_deliver_a.set()
+            ctrl.close()
+
+    def test_key_count_unavailable_refuses_arm_and_second_ghostty_disarms(self) -> None:
+        win = _ghostty_win()
+        # key_count_available=False refuses arming immediately
+        ctrl_no_perm = self._make_controller(
+            probe_fn=lambda *a, **kw: _probe_res(
+                bundle_id="com.apple.Safari", hwnd=0, clipboard_seq=30, key_down_count=0, key_count_available=False
+            )
+        )
+        try:
+            g = ctrl_no_perm.bump_generation("rec")
+            self.assertFalse(
+                ctrl_no_perm.try_arm(capture_gen=g, origin_win=win, text="blocked", seq_id=1, clipboard_seq=30, shim_instance_id=1, timeout_sec=60)
+            )
+            self.assertFalse(ctrl_no_perm.has_worker_thread())
+        finally:
+            ctrl_no_perm.close()
+
+        # Second Ghostty instance launched during wait disarms silently
+        step = {"n": 0}
+        delivered: list[str] = []
+
+        def _probe_multi(*a, **kw):
+            step["n"] += 1
+            if step["n"] == 1:
+                return _probe_res(bundle_id="com.apple.Safari", hwnd=0, clipboard_seq=31, app_instances=0)
+            return _probe_res(bundle_id="com.mitchellh.ghostty", hwnd=101, clipboard_seq=31, app_instances=2)
+
+        ctrl_m = self._make_controller(
+            probe_fn=_probe_multi,
+            deliver_fn=lambda txt, *a, **kw: (delivered.append(txt), True)[1],
+        )
+        try:
+            gm = ctrl_m.bump_generation("rec")
+            self.assertTrue(ctrl_m.try_arm(capture_gen=gm, origin_win=win, text="no multi", seq_id=2, clipboard_seq=31, shim_instance_id=1, timeout_sec=60))
+            deadline = time.monotonic() + 1.0
+            while ctrl_m.is_armed() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertFalse(ctrl_m.is_armed())
+            self.assertEqual(delivered, [])
+        finally:
+            ctrl_m.close()
+
+    def test_clipboard_change_or_shim_disconnect_disarms(self) -> None:
+        win = _ghostty_win()
+        for bad_probe in (
+            _probe_res(bundle_id="com.apple.Safari", hwnd=0, clipboard_seq=99),
+            None,
+        ):
+            step = {"n": 0}
+
+            def _probe(*a, _bad=bad_probe, _st=step, **kw):
+                _st["n"] += 1
+                if _st["n"] == 1:
+                    return _probe_res(bundle_id="com.apple.Safari", hwnd=0, clipboard_seq=50)
+                return _bad
+
+            ctrl = self._make_controller(probe_fn=_probe)
+            try:
+                g = ctrl.bump_generation("rec")
+                self.assertTrue(ctrl.try_arm(capture_gen=g, origin_win=win, text="x", seq_id=1, clipboard_seq=50, shim_instance_id=1, timeout_sec=60))
+                deadline = time.monotonic() + 1.0
+                while ctrl.is_armed() and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                self.assertFalse(ctrl.is_armed())
+            finally:
+                ctrl.close()
+
+    def test_wall_clock_expiry_disarms_across_sleep(self) -> None:
+        win = _ghostty_win()
+        wall_now = {"t": 1000.0}
+        mono_now = {"t": 10.0}
+        delivered: list[str] = []
+
+        def _probe(*a, **kw):
+            # Even if window is back, wall clock jumped past deadline (laptop slept 20min)
+            return _probe_res(
+                bundle_id="com.apple.Safari" if wall_now["t"] < 1500.0 else "com.mitchellh.ghostty",
+                hwnd=0 if wall_now["t"] < 1500.0 else 101,
+                clipboard_seq=7,
+            )
+
+        ctrl = self._make_controller(
+            probe_fn=_probe,
+            deliver_fn=lambda txt, *a, **kw: (delivered.append(txt), True)[1],
+            clock_fn=lambda: mono_now["t"],
+            wall_clock_fn=lambda: wall_now["t"],
+        )
+        try:
+            g = ctrl.bump_generation("rec")
+            self.assertTrue(ctrl.try_arm(capture_gen=g, origin_win=win, text="sleep test", seq_id=1, clipboard_seq=7, shim_instance_id=1, timeout_sec=60))
+            wall_now["t"] = 2000.0  # monotonic barely moved, wall clock jumped +1000s
+            deadline = time.monotonic() + 1.0
+            while ctrl.is_armed() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertFalse(ctrl.is_armed())
+            self.assertEqual(delivered, [])
+        finally:
+            ctrl.close()
+
+    def test_deliver_lock_busy_aborts_nonblocking_and_disarms(self) -> None:
+        win = _ghostty_win()
+        dlock = threading.Lock()
+        dlock.acquire()
+        step = {"n": 0}
+        delivered: list[str] = []
+
+        def _probe(*a, **kw):
+            step["n"] += 1
+            if step["n"] == 1:
+                return _probe_res(bundle_id="com.apple.Safari", hwnd=0, clipboard_seq=3, key_down_count=1)
+            return _probe_res(bundle_id="com.mitchellh.ghostty", hwnd=101, clipboard_seq=3, key_down_count=1)
+
+        ctrl = self._make_controller(
+            probe_fn=_probe,
+            deliver_fn=lambda txt, *a, **kw: (delivered.append(txt), True)[1],
+            deliver_lock=dlock,
+        )
+        try:
+            g = ctrl.bump_generation("rec")
+            self.assertTrue(ctrl.try_arm(capture_gen=g, origin_win=win, text="busy", seq_id=1, clipboard_seq=3, shim_instance_id=1, timeout_sec=60))
+            deadline = time.monotonic() + 1.0
+            while ctrl.is_armed() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertFalse(ctrl.is_armed())
+            self.assertEqual(delivered, [])
+        finally:
+            dlock.release()
+            ctrl.close()
+
+    def test_generation_prevents_stale_utterance_a_arming_after_b_started(self) -> None:
+        win = _ghostty_win()
+        ctrl = self._make_controller(
+            probe_fn=lambda *a, **kw: _probe_res(bundle_id="com.apple.Safari", hwnd=0, clipboard_seq=8)
+        )
+        try:
+            gen_a = ctrl.bump_generation("rec_a")
+            _gen_b = ctrl.bump_generation("rec_b")
+            # Utterance A finishes late and attempts to arm with stale gen_a
+            self.assertFalse(
+                ctrl.try_arm(
+                    capture_gen=gen_a, origin_win=win, text="late A", seq_id=1,
+                    clipboard_seq=8, shim_instance_id=1, timeout_sec=60,
+                )
+            )
+            self.assertFalse(ctrl.is_armed())
+            self.assertFalse(ctrl.has_worker_thread())
+        finally:
+            ctrl.close()
+
+    def test_close_exits_promptly_during_long_poll(self) -> None:
+        win = _ghostty_win()
+        ctrl = self._make_controller(
+            probe_fn=lambda *a, **kw: _probe_res(bundle_id="com.apple.Safari", hwnd=0, clipboard_seq=1),
+            poll_interval_sec=5.0,
+        )
+        g = ctrl.bump_generation("rec")
+        self.assertTrue(ctrl.try_arm(capture_gen=g, origin_win=win, text="x", seq_id=1, clipboard_seq=1, shim_instance_id=1, timeout_sec=60))
+        t0 = time.monotonic()
+        ctrl.close(timeout_sec=1.0)
+        self.assertLess(time.monotonic() - t0, 0.5)
+        self.assertFalse(ctrl.is_armed())
+
+
+class TestMacOSPlatformDeferredPaste(unittest.TestCase):
+    def _make_macos_plat(self) -> MacOSPlatform:
+        td = tempfile.TemporaryDirectory()
+        self.addCleanup(td.cleanup)
+        cfg = Config(delivery=DeliveryConfig(deferred_paste_timeout_sec=60))
+        plat = MacOSPlatform(cfg, env={"HOME": td.name, "PATH": "/usr/bin:/bin"})
+        return plat
+
+    def _attach_fake_shim(self, plat: MacOSPlatform, *, instance_id: int = 3, caps=("paste_clip", "deferred_paste")):
+        fake_proc = mock.MagicMock()
+        fake_proc.poll.return_value = None
+        fake_proc.stdin = io.StringIO()
+        fake_proc._shim_instance_id = instance_id
+        fake_writer = mock.MagicMock()
+        fake_writer.proc = fake_proc
+        fake_writer.is_open = True
+        plat._shim = fake_proc
+        plat._shim_writer = fake_writer
+        plat._spawned_shim = fake_proc
+        plat._spawned_ready = True
+        plat._shim_caps = frozenset(caps)
+        plat._ready.set()
+        return fake_proc, fake_writer
+
+    def test_fallback_clipboard_propagates_atomic_seq_and_instance_id(self) -> None:
+        plat = self._make_macos_plat()
+        self._attach_fake_shim(plat, instance_id=5)
+        win = _ghostty_win()
+
+        with mock.patch.object(
+            plat, "_run_osascript", return_value=subprocess.CompletedProcess(["osascript"], 0, "focus_changed\n", "")
+        ), mock.patch.object(
+            plat,
+            "_shim_rpc",
+            return_value={
+                "ok": True,
+                "clipboard": True,
+                "reason": "clipboard_only",
+                "clipboard_seq": 77,
+                "paste_shortcut_seq": 5,
+            },
+        ):
+            out = plat.deliver_text("hello", seq_id=1, origin_window=win, suppress_beep=True)
+        self.assertFalse(out.pasted)
+        self.assertTrue(out.clipboard)
+        self.assertEqual(out.reason, "focus_changed")
+        self.assertEqual(out.clipboard_seq, 77)
+        self.assertEqual(out.shim_instance_id, 5)
+        self.assertEqual(out.paste_shortcut_seq, 5)
+
+    def test_deferred_paste_probe_pins_instance_and_never_retries(self) -> None:
+        plat = self._make_macos_plat()
+        _, fake_writer = self._attach_fake_shim(plat, instance_id=4)
+
+        # Wrong instance_id -> returns None without calling _shim_rpc (no respawn!)
+        with mock.patch.object(plat, "_shim_rpc") as m_rpc:
+            self.assertIsNone(plat.deferred_paste_probe(3, want_bundle_id="com.mitchellh.ghostty"))
+            m_rpc.assert_not_called()
+
+        # Matching instance_id -> passes target_writer & allow_retry=False
+        with mock.patch.object(
+            plat,
+            "_shim_rpc",
+            return_value={
+                "ok": True,
+                "bundle_id": "com.mitchellh.ghostty",
+                "app_pid": 999,
+                "app_instances": 1,
+                "hwnd": 101,
+                "title": "tab-1",
+                "clipboard_seq": 42,
+                "mouse_buttons_down": False,
+                "modifiers_down": False,
+                "key_down_count": 12,
+                "key_count_available": True,
+                "paste_shortcut_seq": 7,
+            },
+        ) as m_rpc:
+            res = plat.deferred_paste_probe(4, want_bundle_id="com.mitchellh.ghostty", want_title_for_hwnd=101)
+            self.assertIsNotNone(res)
+            assert res is not None
+            self.assertEqual(res.hwnd, 101)
+            self.assertEqual(res.title, "tab-1")
+            self.assertEqual(res.clipboard_seq, 42)
+            self.assertEqual(res.key_down_count, 12)
+            self.assertTrue(res.key_count_available)
+            self.assertEqual(res.paste_shortcut_seq, 7)
+            self.assertEqual(res.app_instances, 1)
+            _, kw = m_rpc.call_args
+            self.assertIs(kw["target_writer"], fake_writer)
+            self.assertFalse(kw["allow_retry"])
+
+    def test_raw_ax_title_unpolluted_by_terminal_tmux_title_concat(self) -> None:
+        plat = self._make_macos_plat()
+        self._attach_fake_shim(plat, instance_id=4)
+        with mock.patch.object(
+            plat,
+            "_shim_rpc",
+            return_value={
+                "ok": True,
+                "hwnd": 202,
+                "process": "Terminal",
+                "bundle_id": "com.apple.Terminal",
+                "pid": 888,
+                "app_instances": 0,
+                "title": "bash — 80×24",
+                "ax_title": "bash — 80×24",
+                "document": "",
+                "page_url": "",
+                "ax_trusted": True,
+            },
+        ), mock.patch.object(
+            plat, "_query_apple_terminal", return_value=(202, "bash — 80×24", "/dev/ttys002", "bash — 80×24")
+        ), mock.patch.object(
+            plat, "_append_tmux_pane_title", return_value="bash — 80×24 tmux-pane-title"
+        ), mock.patch.object(
+            plat, "_enrich_window_tmux_target", side_effect=lambda w, **kw: w
+        ):
+            fg = plat.get_foreground_window()
+        self.assertEqual(fg.title, "bash — 80×24 tmux-pane-title")
+        self.assertEqual(fg.raw_ax_title, "bash — 80×24")
+
+        # Generic terminal branch (Kitty / WezTerm) also propagates raw_ax_title unpolluted
+        with mock.patch.object(
+            plat,
+            "_shim_rpc",
+            return_value={
+                "ok": True,
+                "hwnd": 303,
+                "process": "kitty",
+                "bundle_id": "net.kovidgoyal.kitty",
+                "pid": 999,
+                "app_instances": 0,
+                "title": "kitty-tab-1",
+                "ax_title": "kitty-tab-1",
+                "document": "",
+                "page_url": "",
+                "ax_trusted": True,
+            },
+        ), mock.patch.object(
+            plat, "_append_tmux_pane_title", return_value="kitty-tab-1 tmux-pane-title"
+        ), mock.patch.object(
+            plat, "_enrich_window_tmux_target", side_effect=lambda w, **kw: w
+        ):
+            fg_kitty = plat.get_foreground_window()
+        self.assertEqual(fg_kitty.title, "kitty-tab-1 tmux-pane-title")
+        self.assertEqual(fg_kitty.raw_ax_title, "kitty-tab-1")
+
+    def test_deferred_paste_direct_ghostty_and_tmux_channels(self) -> None:
+        plat = self._make_macos_plat()
+        self._attach_fake_shim(plat, instance_id=4)
+        g_win = _ghostty_win()
+        ok_probe = _probe_res(
+            bundle_id="com.mitchellh.ghostty", hwnd=101, clipboard_seq=42, key_down_count=10, paste_shortcut_seq=2, app_instances=1
+        )
+
+        # 1) Ghostty single-instance direct input text succeeds & honors remaining_sec cap
+        with mock.patch.object(plat, "deferred_paste_probe", return_value=ok_probe), mock.patch.object(
+            plat, "_run_osascript", return_value=subprocess.CompletedProcess(["osascript"], 0, "ok\n", "")
+        ) as m_osa:
+            self.assertEqual(
+                plat.deferred_paste_direct(
+                    "direct ghostty", g_win, seq_id=1, expected_clipboard_seq=42,
+                    shim_instance_id=4, expected_key_down_count=10, expected_paste_shortcut_seq=2,
+                    remaining_sec=0.6,
+                ),
+                "pasted",
+            )
+            m_osa.assert_called_once()
+            self.assertLessEqual(m_osa.call_args.kwargs["timeout"], 0.6)
+
+        # 1b) Ghostty wrong surface returns "wrong_target" (zero writes, caller preserves slot)
+        with mock.patch.object(plat, "deferred_paste_probe", return_value=ok_probe), mock.patch.object(
+            plat, "_run_osascript", return_value=subprocess.CompletedProcess(["osascript"], 0, "focus_changed\n", "")
+        ):
+            self.assertEqual(
+                plat.deferred_paste_direct(
+                    "wrong ghostty tab", g_win, seq_id=1, expected_clipboard_seq=42,
+                    shim_instance_id=4, expected_key_down_count=10, expected_paste_shortcut_seq=2,
+                ),
+                "wrong_target",
+            )
+
+        # 2) Ghostty fails closed on clipboard_seq, key_count_available=False, paste_shortcut_seq mismatch,
+        #    multi-instance origin or runtime app_instances=2, or Ghostty+tmux_pane without socket; NEVER writes clipboard!
+        bad_probes = [
+            _probe_res(bundle_id="com.mitchellh.ghostty", hwnd=101, clipboard_seq=43, key_down_count=10, paste_shortcut_seq=2),
+            _probe_res(bundle_id="com.mitchellh.ghostty", hwnd=101, clipboard_seq=42, key_down_count=10, key_count_available=False, paste_shortcut_seq=2),
+            _probe_res(bundle_id="com.mitchellh.ghostty", hwnd=101, clipboard_seq=42, key_down_count=10, paste_shortcut_seq=3),
+            _probe_res(bundle_id="com.mitchellh.ghostty", hwnd=101, clipboard_seq=42, key_down_count=10, paste_shortcut_seq=2, app_instances=2),
+        ]
+        for bp in bad_probes:
+            with mock.patch.object(plat, "deferred_paste_probe", return_value=bp), mock.patch.object(
+                plat, "_run_osascript"
+            ) as m_osa, mock.patch.object(plat, "_copy_to_clipboard") as m_pbcopy, mock.patch.object(
+                plat, "_copy_via_shim_clip"
+            ) as m_shim_clip:
+                self.assertEqual(
+                    plat.deferred_paste_direct(
+                        "direct ghostty", g_win, seq_id=1, expected_clipboard_seq=42,
+                        shim_instance_id=4, expected_key_down_count=10, expected_paste_shortcut_seq=2,
+                    ),
+                    "aborted",
+                )
+                m_osa.assert_not_called()
+                m_pbcopy.assert_not_called()
+                m_shim_clip.assert_not_called()
+
+        for bad_win in (
+            _ghostty_win(app_instances=2),
+            _ghostty_win(tmux_pane="%9", tmux_socket=""),
+        ):
+            with mock.patch.object(plat, "deferred_paste_probe", return_value=ok_probe), mock.patch.object(
+                plat, "_run_osascript"
+            ) as m_osa, mock.patch.object(plat, "_copy_to_clipboard") as m_pbcopy, mock.patch.object(
+                plat, "_copy_via_shim_clip"
+            ) as m_shim_clip:
+                self.assertEqual(
+                    plat.deferred_paste_direct(
+                        "direct ghostty", bad_win, seq_id=1, expected_clipboard_seq=42,
+                        shim_instance_id=4, expected_key_down_count=10, expected_paste_shortcut_seq=2,
+                    ),
+                    "aborted",
+                )
+                m_osa.assert_not_called()
+                m_pbcopy.assert_not_called()
+                m_shim_clip.assert_not_called()
+
+        # 3) macOS tmux direct paste-buffer succeeds when pane & socket & probe all match
+        t_win = _terminal_tmux_win()
+        t_probe = _probe_res(bundle_id="com.apple.Terminal", hwnd=202, clipboard_seq=55, key_down_count=8, paste_shortcut_seq=1)
+        with mock.patch.object(plat, "_resolve_tmux_exe", return_value="/opt/homebrew/bin/tmux"), mock.patch.object(
+            plat, "_call_query_paste_foreground_window", return_value=t_win
+        ), mock.patch.object(
+            plat, "_resolve_window_tmux_target", return_value=("/tmp/tmux-501/default", "%3")
+        ), mock.patch.object(
+            plat, "deferred_paste_probe", return_value=t_probe
+        ), mock.patch.object(
+            plat, "_invoke_tmux_buffer_delivery", return_value=TmuxBufferDeliveryResult("ok")
+        ) as m_tmux:
+            self.assertEqual(
+                plat.deferred_paste_direct(
+                    "direct tmux", t_win, seq_id=2, expected_clipboard_seq=55,
+                    shim_instance_id=4, expected_key_down_count=8, expected_paste_shortcut_seq=1,
+                ),
+                "pasted",
+            )
+            m_tmux.assert_called_once()
+            self.assertTrue(callable(m_tmux.call_args.kwargs.get("pre_paste_check")))
+
+        # 3b) macOS tmux wrong tab/pane in same window returns "wrong_target" before invoking tmux load-buffer
+        wrong_tab_win = ForegroundWindow(
+            hwnd=202, process="Terminal", title="tab-2", bundle_id="com.apple.Terminal", tty="/dev/ttys009"
+        )
+        with mock.patch.object(plat, "_resolve_tmux_exe", return_value="/opt/homebrew/bin/tmux"), mock.patch.object(
+            plat, "_call_query_paste_foreground_window", return_value=wrong_tab_win
+        ), mock.patch.object(plat, "_invoke_tmux_buffer_delivery") as m_tmux_wrong:
+            self.assertEqual(
+                plat.deferred_paste_direct(
+                    "wrong tmux tab", t_win, seq_id=2, expected_clipboard_seq=55,
+                    shim_instance_id=4, expected_key_down_count=8, expected_paste_shortcut_seq=1,
+                ),
+                "wrong_target",
+            )
+            m_tmux_wrong.assert_not_called()
+
+        # 4) Non-allowlist Terminal without tmux never pastes (never falls back to Cmd+V)
+        plain_term = ForegroundWindow(hwnd=202, process="Terminal", bundle_id="com.apple.Terminal", tty="/dev/ttys002")
+        self.assertEqual(
+            plat.deferred_paste_direct(
+                "nope", plain_term, seq_id=3, expected_clipboard_seq=55, shim_instance_id=4
+            ),
+            "aborted",
+        )
+
+    def test_deferred_paste_direct_tmux_aborts_between_load_and_paste_and_cleans_buffer(self) -> None:
+        """Astra P0-2 & R2 P0: pre_paste_check re-queries live foreground window between load-buffer and paste-buffer."""
+        plat = self._make_macos_plat()
+        self._attach_fake_shim(plat, instance_id=4)
+        t_win = _terminal_tmux_win()
+        t_probe = _probe_res(bundle_id="com.apple.Terminal", hwnd=202, clipboard_seq=55, key_down_count=8, paste_shortcut_seq=1)
+
+        # Case A: cancellation fires during load-buffer -> paste-buffer skipped, delete-buffer cleans named buffer
+        aborted_flag = {"v": False}
+        cmds_a: list[list[str]] = []
+
+        def _fake_run_a(cmd, **kw):
+            cmds_a.append(list(cmd))
+            if "load-buffer" in cmd:
+                aborted_flag["v"] = True
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        with mock.patch.object(plat, "_resolve_tmux_exe", return_value="/opt/homebrew/bin/tmux"), mock.patch.object(
+            plat, "_call_query_paste_foreground_window", return_value=t_win
+        ), mock.patch.object(
+            plat, "_resolve_window_tmux_target", return_value=("/tmp/tmux-501/default", "%3")
+        ), mock.patch.object(
+            plat, "deferred_paste_probe", return_value=t_probe
+        ), mock.patch("agent_voice_input.platform_macos.subprocess.run", side_effect=_fake_run_a), mock.patch.object(
+            plat, "_copy_to_clipboard"
+        ) as m_pbcopy:
+            res_a = plat.deferred_paste_direct(
+                "abort between load and paste", t_win, seq_id=2, expected_clipboard_seq=55,
+                shim_instance_id=4, expected_key_down_count=8, expected_paste_shortcut_seq=1,
+                is_aborted=lambda: aborted_flag["v"],
+            )
+        self.assertEqual(res_a, "aborted")
+        self.assertTrue(any("load-buffer" in c for c in cmds_a))
+        self.assertFalse(any("paste-buffer" in c for c in cmds_a))
+        self.assertTrue(any("delete-buffer" in c for c in cmds_a))
+        m_pbcopy.assert_not_called()
+
+        # Case B: active tmux pane changes during load-buffer -> paste-buffer skipped & buffer deleted
+        pane_state = {"cur": "%3"}
+        cmds_b: list[list[str]] = []
+
+        def _fake_run_b(cmd, **kw):
+            cmds_b.append(list(cmd))
+            if "load-buffer" in cmd:
+                pane_state["cur"] = "%9"
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        with mock.patch.object(plat, "_resolve_tmux_exe", return_value="/opt/homebrew/bin/tmux"), mock.patch.object(
+            plat, "_call_query_paste_foreground_window", return_value=t_win
+        ), mock.patch.object(
+            plat, "_resolve_window_tmux_target", side_effect=lambda *a, **kw: ("/tmp/tmux-501/default", pane_state["cur"])
+        ), mock.patch.object(
+            plat, "deferred_paste_probe", return_value=t_probe
+        ), mock.patch("agent_voice_input.platform_macos.subprocess.run", side_effect=_fake_run_b):
+            res_b = plat.deferred_paste_direct(
+                "pane switched during load", t_win, seq_id=3, expected_clipboard_seq=55,
+                shim_instance_id=4, expected_key_down_count=8, expected_paste_shortcut_seq=1,
+            )
+        self.assertEqual(res_b, "aborted")
+        self.assertTrue(any("load-buffer" in c for c in cmds_b))
+        self.assertFalse(any("paste-buffer" in c for c in cmds_b))
+        self.assertTrue(any("delete-buffer" in c for c in cmds_b))
+
+        # Case C (Astra R2 P0): user clicks another tab in SAME OS window during load-buffer (old Tab A client still
+        # attached to %3, new Tab B has different TTY/surface -> %9; window hwnd & key_down_count unchanged!)
+        tab_a_fg = _terminal_tmux_win(title="tab-A")
+        tab_b_fg = ForegroundWindow(
+            hwnd=202, process="Terminal", title="tab-B", bundle_id="com.apple.Terminal",
+            tty="/dev/ttys009", tmux_socket="/tmp/tmux-501/default", tmux_pane="%9",
+        )
+        cur_fg_state = {"win": tab_a_fg}
+        cmds_c: list[list[str]] = []
+
+        def _fake_run_c(cmd, **kw):
+            cmds_c.append(list(cmd))
+            if "load-buffer" in cmd:
+                cur_fg_state["win"] = tab_b_fg
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        def _resolve_by_tty(win_arg, **kw):
+            # Old client /dev/ttys002 STILL maps to %3! Only fresh_fg (/dev/ttys009) maps to %9!
+            if win_arg.tty == "/dev/ttys002":
+                return ("/tmp/tmux-501/default", "%3")
+            return ("/tmp/tmux-501/default", "%9")
+
+        with mock.patch.object(plat, "_resolve_tmux_exe", return_value="/opt/homebrew/bin/tmux"), mock.patch.object(
+            plat, "_call_query_paste_foreground_window", side_effect=lambda **kw: cur_fg_state["win"]
+        ) as m_fg, mock.patch.object(
+            plat, "_resolve_window_tmux_target", side_effect=_resolve_by_tty
+        ), mock.patch.object(
+            plat, "deferred_paste_probe", return_value=t_probe
+        ), mock.patch("agent_voice_input.platform_macos.subprocess.run", side_effect=_fake_run_c):
+            res_c = plat.deferred_paste_direct(
+                "mouse tab switch during load", tab_a_fg, seq_id=4, expected_clipboard_seq=55,
+                shim_instance_id=4, expected_key_down_count=8, expected_paste_shortcut_seq=1,
+            )
+        self.assertEqual(res_c, "aborted")
+        self.assertGreaterEqual(m_fg.call_count, 2)
+        self.assertTrue(any("load-buffer" in c for c in cmds_c))
+        self.assertFalse(any("paste-buffer" in c for c in cmds_c))
+        self.assertTrue(any("delete-buffer" in c for c in cmds_c))
+
+    def test_deferred_paste_direct_rejects_session_token_change_on_same_tmux_pane_and_ghostty_surface(self) -> None:
+        """Astra R3 P0: same TTY/socket/pane or same Ghostty surface_id with switched session token must abort."""
+        plat = self._make_macos_plat()
+        self._attach_fake_shim(plat, instance_id=4)
+
+        # 1) Same tmux TTY / socket / pane, switched session token [#aaaa1111] -> [#bbbb2222]
+        orig_tmux = _terminal_tmux_win(title="claude [#aaaa1111]", raw_ax_title="claude [#aaaa1111]")
+        live_tmux_b = _terminal_tmux_win(title="claude [#bbbb2222]", raw_ax_title="claude [#bbbb2222]")
+        live_tmux_dyn = _terminal_tmux_win(title="claude [#aaaa1111] working", raw_ax_title="claude [#aaaa1111] working")
+        t_probe = _probe_res(bundle_id="com.apple.Terminal", hwnd=202, clipboard_seq=55, key_down_count=8, paste_shortcut_seq=1)
+
+        # 1a) Changed before load-buffer -> aborted, zero tmux commands
+        with mock.patch.object(plat, "_resolve_tmux_exe", return_value="/opt/homebrew/bin/tmux"), mock.patch.object(
+            plat, "_call_query_paste_foreground_window", return_value=live_tmux_b
+        ), mock.patch.object(
+            plat, "_resolve_window_tmux_target", return_value=("/tmp/tmux-501/default", "%3")
+        ), mock.patch.object(
+            plat, "deferred_paste_probe", return_value=t_probe
+        ), mock.patch.object(plat, "_invoke_tmux_buffer_delivery") as m_tmux:
+            self.assertEqual(
+                plat.deferred_paste_direct(
+                    "do not cross session", orig_tmux, seq_id=10, expected_clipboard_seq=55,
+                    shim_instance_id=4, expected_key_down_count=8, expected_paste_shortcut_seq=1,
+                ),
+                "aborted",
+            )
+            m_tmux.assert_not_called()
+
+        # 1b) Changed between load-buffer and paste-buffer -> paste-buffer skipped, buffer deleted
+        cur_tmux_fg = {"win": orig_tmux}
+        cmds_tmux: list[list[str]] = []
+
+        def _fake_tmux_run(cmd, **kw):
+            cmds_tmux.append(list(cmd))
+            if "load-buffer" in cmd:
+                cur_tmux_fg["win"] = live_tmux_b
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        with mock.patch.object(plat, "_resolve_tmux_exe", return_value="/opt/homebrew/bin/tmux"), mock.patch.object(
+            plat, "_call_query_paste_foreground_window", side_effect=lambda **kw: cur_tmux_fg["win"]
+        ), mock.patch.object(
+            plat, "_resolve_window_tmux_target", return_value=("/tmp/tmux-501/default", "%3")
+        ), mock.patch.object(
+            plat, "deferred_paste_probe", return_value=t_probe
+        ), mock.patch("agent_voice_input.platform_macos.subprocess.run", side_effect=_fake_tmux_run):
+            self.assertEqual(
+                plat.deferred_paste_direct(
+                    "mid-load session change", orig_tmux, seq_id=11, expected_clipboard_seq=55,
+                    shim_instance_id=4, expected_key_down_count=8, expected_paste_shortcut_seq=1,
+                ),
+                "aborted",
+            )
+        self.assertTrue(any("load-buffer" in c for c in cmds_tmux))
+        self.assertFalse(any("paste-buffer" in c for c in cmds_tmux))
+        self.assertTrue(any("delete-buffer" in c for c in cmds_tmux))
+
+        # 1c) Same session token with dynamic title suffix still pastes normally
+        with mock.patch.object(plat, "_resolve_tmux_exe", return_value="/opt/homebrew/bin/tmux"), mock.patch.object(
+            plat, "_call_query_paste_foreground_window", return_value=live_tmux_dyn
+        ), mock.patch.object(
+            plat, "_resolve_window_tmux_target", return_value=("/tmp/tmux-501/default", "%3")
+        ), mock.patch.object(
+            plat, "deferred_paste_probe", return_value=t_probe
+        ), mock.patch.object(
+            plat, "_invoke_tmux_buffer_delivery", return_value=TmuxBufferDeliveryResult("ok")
+        ) as m_tmux_ok:
+            self.assertEqual(
+                plat.deferred_paste_direct(
+                    "same session dynamic title", orig_tmux, seq_id=12, expected_clipboard_seq=55,
+                    shim_instance_id=4, expected_key_down_count=8, expected_paste_shortcut_seq=1,
+                ),
+                "pasted",
+            )
+            m_tmux_ok.assert_called_once()
+
+        # 2) Same Ghostty surface_id (single-instance non-tmux), switched session token [#aaaa1111] -> [#bbbb2222]
+        orig_ghostty = _ghostty_win(title="codex [#aaaa1111]", raw_ax_title="codex [#aaaa1111]")
+        g_probe = _probe_res(
+            bundle_id="com.mitchellh.ghostty", hwnd=101, clipboard_seq=42,
+            key_down_count=10, paste_shortcut_seq=2, app_instances=1,
+        )
+
+        # 2a) Same surface_id with different session token -> aborted, zero input text osascript
+        with mock.patch.object(
+            plat, "_query_ghostty_terminal_ex",
+            return_value=("ok_front", ("surf-uuid-1", "codex [#bbbb2222]", "/dev/ttys001", "/tmp", 123)),
+        ), mock.patch.object(plat, "deferred_paste_probe", return_value=g_probe), mock.patch.object(
+            plat, "_run_osascript"
+        ) as m_osa:
+            self.assertEqual(
+                plat.deferred_paste_direct(
+                    "wrong ghostty session", orig_ghostty, seq_id=13, expected_clipboard_seq=42,
+                    shim_instance_id=4, expected_key_down_count=10, expected_paste_shortcut_seq=2,
+                ),
+                "aborted",
+            )
+            m_osa.assert_not_called()
+
+        # 2b) Different Ghostty surface_id (split/tab) carrying another session token -> wrong_target (keeps slot!)
+        with mock.patch.object(
+            plat, "_query_ghostty_terminal_ex",
+            return_value=("ok_front", ("surf-uuid-2", "codex [#bbbb2222]", "/dev/ttys002", "/tmp", 124)),
+        ), mock.patch.object(plat, "deferred_paste_probe", return_value=g_probe), mock.patch.object(
+            plat, "_run_osascript"
+        ) as m_osa_other:
+            self.assertEqual(
+                plat.deferred_paste_direct(
+                    "other ghostty split", orig_ghostty, seq_id=14, expected_clipboard_seq=42,
+                    shim_instance_id=4, expected_key_down_count=10, expected_paste_shortcut_seq=2,
+                ),
+                "wrong_target",
+            )
+            m_osa_other.assert_not_called()
+
+        # 2c) Same Ghostty surface_id with same session token (or ordinary dynamic title) -> pastes normally with zero extra AX title read
+        with mock.patch.object(
+            plat, "_query_ghostty_terminal_ex",
+            return_value=("ok_front", ("surf-uuid-1", "codex [#aaaa1111] ✻", "/dev/ttys001", "/tmp", 123)),
+        ), mock.patch.object(plat, "deferred_paste_probe", return_value=g_probe) as m_probe_ok, mock.patch.object(
+            plat, "_run_osascript", return_value=subprocess.CompletedProcess(["osascript"], 0, "ok\n", "")
+        ) as m_osa_ok:
+            self.assertEqual(
+                plat.deferred_paste_direct(
+                    "same ghostty session", orig_ghostty, seq_id=15, expected_clipboard_seq=42,
+                    shim_instance_id=4, expected_key_down_count=10, expected_paste_shortcut_seq=2,
+                ),
+                "pasted",
+            )
+            m_osa_ok.assert_called_once()
+            self.assertEqual(m_probe_ok.call_args.kwargs["want_title_for_hwnd"], 0)
+
+    def test_deferred_paste_direct_ghostty_ax_title_session_token_fallback_aborts(self) -> None:
+        """Astra R4 P0: Ghostty terminal name stays 'shell'; AXTitle session token drift [#aaaa1111] -> [#bbbb2222] must abort."""
+        plat = self._make_macos_plat()
+        self._attach_fake_shim(plat, instance_id=4)
+        orig_ghostty = _ghostty_win(title="shell", raw_ax_title="codex [#aaaa1111]")
+        live_probe_drifted = _probe_res(
+            bundle_id="com.mitchellh.ghostty", hwnd=101, title="codex [#bbbb2222]",
+            clipboard_seq=42, key_down_count=10, paste_shortcut_seq=2, app_instances=1,
+        )
+        with mock.patch.object(
+            plat, "_query_ghostty_terminal_ex",
+            return_value=("ok_front", ("surf-uuid-1", "shell", "/dev/ttys001", "/tmp", 123)),
+        ), mock.patch.object(plat, "deferred_paste_probe", return_value=live_probe_drifted) as m_probe, mock.patch.object(
+            plat, "_run_osascript"
+        ) as m_osa:
+            self.assertEqual(
+                plat.deferred_paste_direct(
+                    "ghostty ax title drift", orig_ghostty, seq_id=16, expected_clipboard_seq=42,
+                    shim_instance_id=4, expected_key_down_count=10, expected_paste_shortcut_seq=2,
+                ),
+                "aborted",
+            )
+            m_probe.assert_called_once()
+            self.assertEqual(m_probe.call_args.kwargs["want_title_for_hwnd"], 101)
+            m_osa.assert_not_called()
+
+
+class _FakeMacPlatformForDaemon:
+    _deferred_platform_kind = "macos"
+
+    def __init__(self, *, deliver_outcome: PasteOutcome) -> None:
+        self.deliver_outcome = deliver_outcome
+        self.hud_calls: list[tuple[str, str, int, dict]] = []
+        self.beeps: list[str] = []
+        self.probe_state = _probe_res(bundle_id="com.apple.Safari", hwnd=0, clipboard_seq=10, key_down_count=1)
+        self.direct_deliveries: list[tuple[str, int]] = []
+        self.direct_done = threading.Event()
+        self.direct_should_succeed = True
+        self.recording = False
+
+    def is_shim_ok(self) -> bool:
+        return True
+
+    def start_recording(self, runtime_dir: Path, **kw) -> None:
+        del runtime_dir, kw
+        self.recording = True
+
+    def stop_recording(self, **kw) -> bytes:
+        del kw
+        self.recording = False
+        return b""
+
+    def cancel_recording(self) -> None:
+        self.recording = False
+
+    def beep(self, kind: str) -> None:
+        self.beeps.append(kind)
+
+    def hud(self, state: str, text: str = "", duration_ms: int = 0, **kw) -> None:
+        self.hud_calls.append((state, text, duration_ms, dict(kw)))
+
+    def deliver_text(self, text: str, seq_id: int, **kw) -> PasteOutcome:
+        del text, seq_id, kw
+        return self.deliver_outcome
+
+    def deferred_paste_probe(self, shim_instance_id: int, **kw) -> DeferredProbeResult | None:
+        del shim_instance_id, kw
+        return self.probe_state
+
+    def deferred_paste_direct(self, text: str, origin_win: ForegroundWindow, *, seq_id: int, **kw) -> str:
+        del origin_win, kw
+        if not self.direct_should_succeed:
+            return "aborted"
+        self.direct_deliveries.append((text, seq_id))
+        self.direct_done.set()
+        return "pasted"
+
+    def close(self, deadline=None) -> None:
+        del deadline
+
+
+class TestDaemonDeferredPasteIntegration(unittest.TestCase):
+    def _make_daemon(self, tmpdir: str, *, timeout_sec: int, outcome: PasteOutcome):
+        cfg = Config(delivery=DeliveryConfig(deferred_paste_timeout_sec=timeout_sec))
+        cfg.ui.language = "zh"
+        cfg.refiner.provider = "off"
+        plat = _FakeMacPlatformForDaemon(deliver_outcome=outcome)
+        d = VoiceInputDaemon(
+            cfg,
+            env={"HOME": tmpdir},
+            runtime_dir=Path(tmpdir) / "rt",
+            platform=plat,
+            asr_provider=_DummyAsr(),
+            refiner=NoopRefiner(),
+        )
+        # Speed up polling/settle for deterministic fast unit tests
+        d._deferred_paste._poll_interval_sec = 0.015
+        d._deferred_paste._settle_sec = 0.02
+        return d, plat
+
+    def test_daemon_arm_toast_return_delivery_and_clear_clips(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            win = _ghostty_win()
+            out = PasteOutcome(False, True, "focus_changed", "Safari", clipboard_seq=10, shim_instance_id=2)
+            d, plat = self._make_daemon(td, timeout_sec=60, outcome=out)
+            try:
+                gen = d._deferred_paste.bump_generation("rec")
+                task = _QueuedUtterance(seq_id=1, raw_wav=b"", audio_source="mic", origin_win=win, deferred_gen=gen)
+                res_out = d._deliver_for_utterance(task, "ship it", win)
+                self.assertEqual(res_out.reason, "focus_changed")
+                self.assertTrue(task.deferred_armed)
+                self.assertTrue(d._deferred_paste.is_armed())
+                self.assertEqual(d._batch_unpasted_clips, ["ship it"])
+                # Verify armed HUD copy via real _publish_utterance_outcome AND verify diag.jsonl omits deferred_paste_armed
+                st = _Stage1State(t_total0=time.monotonic(), queue_wait_ms=0, win=win)
+                summary = {
+                    "seq_id": 1,
+                    "pasted": False,
+                    "clipboard": True,
+                    "paste_reason": "focus_changed",
+                }
+                plat.hud_calls.clear()
+                d._publish_utterance_outcome(task, st, (summary, "copied", 5000, ""))
+                self.assertNotIn("deferred_paste_armed", summary)
+                diag_path = Path(td) / "rt" / "diag.jsonl"
+                self.assertTrue(diag_path.exists())
+                diag_rows = [json.loads(line) for line in diag_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+                self.assertEqual(len(diag_rows), 1)
+                self.assertNotIn("deferred_paste_armed", diag_rows[0])
+                self.assertTrue(any(txt == "✓ 已复制 · 切回自动填入" for _, txt, _, _ in plat.hud_calls))
+                # Return to Ghostty -> triggers deferred direct paste & clears _batch_unpasted_clips
+                plat.probe_state = _probe_res(bundle_id="com.mitchellh.ghostty", hwnd=101, clipboard_seq=10, key_down_count=1)
+                self.assertTrue(plat.direct_done.wait(timeout=1.5))
+                self.assertEqual(plat.direct_deliveries, [("ship it", 1)])
+                # Wait briefly for on_pasted_after HUD call
+                deadline = time.monotonic() + 1.0
+                while not any(t == "✓ 已自动填入" for _, t, _, _ in plat.hud_calls) and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                self.assertEqual(d._batch_unpasted_clips, [])
+                self.assertTrue(any(st == "done" and txt == "✓ 已自动填入" for st, txt, _, _ in plat.hud_calls))
+            finally:
+                d.close()
+
+    def test_daemon_multi_sentence_concat_refuses_arm_and_events_disarm(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            win = _ghostty_win()
+            out = PasteOutcome(False, True, "focus_changed", "Safari", clipboard_seq=10, shim_instance_id=2)
+            d, plat = self._make_daemon(td, timeout_sec=60, outcome=out)
+            try:
+                # Seed an existing unpasted clip -> multi-sentence concat must NOT arm
+                d._batch_unpasted_clips.append("first sentence")
+                gen = d._deferred_paste.bump_generation("rec")
+                task = _QueuedUtterance(seq_id=2, raw_wav=b"", audio_source="mic", origin_win=win, deferred_gen=gen)
+                d._deliver_for_utterance(task, "second sentence", win)
+                self.assertFalse(task.deferred_armed)
+                self.assertFalse(d._deferred_paste.is_armed())
+
+                # Arm a fresh single utterance, then test unrelated cancel(seq_id=999) + exact cancel + events disarming
+                d._batch_unpasted_clips.clear()
+                for ev_kind in ("session_inactive", "power_resume", "shim_disconnected", "idle_cancel", "exact_seq_cancel"):
+                    g = d._deferred_paste.bump_generation("rec")
+                    t = _QueuedUtterance(seq_id=10, raw_wav=b"", audio_source="mic", origin_win=win, deferred_gen=g)
+                    d._deliver_for_utterance(t, "single", win)
+                    self.assertTrue(d._deferred_paste.is_armed(), msg=f"failed to arm before {ev_kind}")
+                    d._batch_unpasted_clips.clear()
+                    # Unrelated cancel(seq_id=999) must return not_found AND NOT disarm slot or bump generation!
+                    gen_before = d._deferred_paste.current_generation()
+                    bad_resp = d._exec_cancel_on_lane(seq_id=999)
+                    self.assertFalse(bad_resp.get("ok"))
+                    self.assertEqual(bad_resp.get("ignored"), "not_found")
+                    self.assertTrue(d._deferred_paste.is_armed())
+                    self.assertEqual(d._deferred_paste.current_generation(), gen_before)
+                    if ev_kind == "session_inactive":
+                        d._on_platform_event({"event": "session_inactive"}, wait=True)
+                    elif ev_kind == "power_resume":
+                        d._on_platform_event({"event": "power_resume"}, wait=True)
+                    elif ev_kind == "shim_disconnected":
+                        d._exec_shim_disconnected_on_lane(shim_id=2)
+                    elif ev_kind == "idle_cancel":
+                        plat.hud_calls.clear()
+                        resp = d._exec_cancel_on_lane()
+                        self.assertTrue(resp.get("ok"))
+                        self.assertTrue(resp.get("cancelled_deferred"))
+                        # Silent disarm contract: no extra cancelled HUD
+                        self.assertFalse(any(st == "cancelled" for st, _, _, _ in plat.hud_calls))
+                    else:
+                        plat.hud_calls.clear()
+                        resp = d._exec_cancel_on_lane(seq_id=10)
+                        self.assertTrue(resp.get("ok"))
+                        self.assertTrue(resp.get("cancelled_deferred"))
+                        self.assertFalse(any(st == "cancelled" for st, _, _, _ in plat.hud_calls))
+                    self.assertFalse(d._deferred_paste.is_armed(), msg=f"still armed after {ev_kind}")
+            finally:
+                d.close()
+
+    def test_daemon_a_inflight_b_starts_recording_a_arrives_late_never_arms(self) -> None:
+        """Daemon-level integration: A in-flight -> B starts recording -> A finishes late -> A cannot arm."""
+        with tempfile.TemporaryDirectory() as td:
+            win = _ghostty_win()
+            out = PasteOutcome(False, True, "focus_changed", "Safari", clipboard_seq=10, shim_instance_id=2)
+            d, plat = self._make_daemon(td, timeout_sec=60, outcome=out)
+            try:
+                # 1) Utterance A starts recording via real trigger lane
+                t0 = time.monotonic()
+                res_a_start = d._exec_trigger_on_lane("ptt_start", win, from_hotkey=False, arrival_ts=t0)
+                self.assertTrue(res_a_start.get("ok"))
+                gen_a = d._recording_deferred_gen
+                seq_a = d._recording_seq_id
+                self.assertGreater(gen_a, 0)
+                # Simulate A finishing recording and entering in-flight pipeline
+                with d._lock:
+                    d._clear_recording_state_locked()
+                    d._recompute_state_locked()
+                task_a = _QueuedUtterance(seq_id=seq_a, raw_wav=b"", audio_source="mic", origin_win=win, deferred_gen=gen_a)
+
+                # 2) Utterance B starts recording via real trigger lane (bumps deferred generation!)
+                res_b_start = d._exec_trigger_on_lane("ptt_start", win, from_hotkey=False, arrival_ts=t0 + 1.0)
+                self.assertTrue(res_b_start.get("ok"))
+                gen_b = d._recording_deferred_gen
+                self.assertGreater(gen_b, gen_a)
+
+                # Unrelated cancel(seq_id=999) while B is recording must NOT invalidate B's deferred_gen!
+                miss_resp = d._exec_cancel_on_lane(seq_id=999)
+                self.assertFalse(miss_resp.get("ok"))
+                self.assertEqual(miss_resp.get("ignored"), "not_found")
+                self.assertFalse(d._deferred_paste.is_generation_stale(gen_b))
+
+                # 3) Utterance A finishes late while B is recording -> MUST NOT arm deferred paste!
+                d._deliver_for_utterance(task_a, "late utterance A", win)
+                self.assertFalse(task_a.deferred_armed)
+                self.assertFalse(d._deferred_paste.is_armed())
+            finally:
+                d.close()
+
+    def test_daemon_paste_shortcut_seq_mismatch_between_write_and_arm_refuses_arm(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            win = _ghostty_win()
+            out = PasteOutcome(
+                False, True, "focus_changed", "Safari",
+                clipboard_seq=10, shim_instance_id=2, paste_shortcut_seq=5,
+            )
+            d, plat = self._make_daemon(td, timeout_sec=60, outcome=out)
+            try:
+                plat.probe_state = _probe_res(
+                    bundle_id="com.apple.Safari", hwnd=0, clipboard_seq=10, key_down_count=1, paste_shortcut_seq=6
+                )
+                gen = d._deferred_paste.bump_generation("rec")
+                task = _QueuedUtterance(seq_id=1, raw_wav=b"", audio_source="mic", origin_win=win, deferred_gen=gen)
+                d._deliver_for_utterance(task, "already manually pasted", win)
+                self.assertFalse(task.deferred_armed)
+                self.assertFalse(d._deferred_paste.is_armed())
+            finally:
+                d.close()
+
+
+if __name__ == "__main__":
+    unittest.main()

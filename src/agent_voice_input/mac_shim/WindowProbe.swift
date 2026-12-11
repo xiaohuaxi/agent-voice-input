@@ -375,26 +375,27 @@ func queryFrontWindowMetadata(
     axBudgetMs: UInt64 = 200,
     appInstances: Int = 1,
     liveWindowNumberProvider: (Int) -> Int = queryFrontmostWindowNumber
-) -> (hwnd: Int, title: String, document: String, pageUrl: String, axTrusted: Bool) {
+) -> (hwnd: Int, title: String, axTitle: String, document: String, pageUrl: String, axTrusted: Bool) {
     let trusted = AXIsProcessTrusted()
-    guard pid > 0 else { return (pinnedWindowId ?? 0, "", "", "", trusted) }
+    guard pid > 0 else { return (pinnedWindowId ?? 0, "", "", "", "", trusted) }
     let effectiveWinNum: Int
     if let pinned = pinnedWindowId {
         if pinned <= 0 {
-            return (0, "", "", "", trusted)
+            return (0, "", "", "", "", trusted)
         }
         if !allowAxProbe {
-            return (pinned, "", "", "", trusted)
+            return (pinned, "", "", "", "", trusted)
         }
         let liveWinNum = liveWindowNumberProvider(pid)
         if liveWinNum != pinned {
-            return (pinned, "", "", "", trusted)
+            return (pinned, "", "", "", "", trusted)
         }
         effectiveWinNum = pinned
     } else {
         effectiveWinNum = liveWindowNumberProvider(pid)
     }
     var axTitle = ""
+    var rawAxTitle = ""
     var axDoc = ""
     var axPageUrl = ""
     let isGhostty = isGhosttyBundleId(bundleId)
@@ -430,6 +431,7 @@ func queryFrontWindowMetadata(
                 titleStatus = AXUIElementCopyAttributeValue(axWin, kAXTitleAttribute as CFString, &titleRef)
                 if titleStatus == .success, let s = titleRef as? String {
                     axTitle = s.trimmingCharacters(in: .whitespacesAndNewlines)
+                    rawAxTitle = axTitle
                 }
             }
             // Claude Desktop routes via AXWebArea URL/title; multi-instance Ghostty only reads AXTitle
@@ -462,11 +464,17 @@ func queryFrontWindowMetadata(
                 }
             }
             if let pinned = pinnedWindowId, pinned > 0, liveWindowNumberProvider(pid) != pinned {
-                return (pinned, "", "", "", trusted)
+                return (pinned, "", "", "", "", trusted)
             }
         }
+    } else if allowAxProbe && isGhostty && appInstances == 1 && trusted {
+        let fastTitle = queryWindowAxTitleFast(pid: pid, budgetMs: 50)
+        if let pinned = pinnedWindowId, pinned > 0, liveWindowNumberProvider(pid) != pinned {
+            return (pinned, "", "", "", "", trusted)
+        }
+        rawAxTitle = fastTitle
     }
-    return (effectiveWinNum, axTitle, axDoc, axPageUrl, trusted)
+    return (effectiveWinNum, axTitle, rawAxTitle, axDoc, axPageUrl, trusted)
 }
 
 func snapshotFrontmostAppBasic() -> (name: String, bundleId: String, pid: Int) {
@@ -475,6 +483,56 @@ func snapshotFrontmostAppBasic() -> (name: String, bundleId: String, pid: Int) {
     let bundleId = app.bundleIdentifier ?? ""
     let pid = Int(app.processIdentifier)
     return (name, bundleId, pid)
+}
+
+func shouldQueryDeferredHwnd(wantBundleId: String, currentBundleId: String) -> Bool {
+    let want = wantBundleId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    if want.isEmpty { return true }
+    let cur = currentBundleId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    return !cur.isEmpty && cur == want
+}
+
+func shouldProbeDeferredTitle(wantTitleForHwnd: Int, currentHwnd: Int) -> Bool {
+    wantTitleForHwnd > 0 && currentHwnd == wantTitleForHwnd
+}
+
+func resolveFastAxRemainingTimeoutSec(
+    nowMs: UInt64,
+    deadlineMs: UInt64,
+    minRemainingMs: UInt64 = 5
+) -> Float? {
+    if nowMs >= deadlineMs { return nil }
+    let remMs = deadlineMs &- nowMs
+    if remMs <= minRemainingMs { return nil }
+    return Float(remMs) / 1000.0
+}
+
+func queryWindowAxTitleFast(pid: Int, budgetMs: UInt64 = 50) -> String {
+    guard pid > 0 && AXIsProcessTrusted() else { return "" }
+    let deadlineMs = monotonicMs() &+ max(10, budgetMs)
+    func applyRemainingTimeout(_ el: AXUIElement) -> Bool {
+        guard let sec = resolveFastAxRemainingTimeoutSec(nowMs: monotonicMs(), deadlineMs: deadlineMs) else {
+            return false
+        }
+        _ = AXUIElementSetMessagingTimeout(el, sec)
+        return true
+    }
+    let axApp = AXUIElementCreateApplication(pid_t(pid))
+    var winRef: CFTypeRef?
+    var st: AXError = .failure
+    if applyRemainingTimeout(axApp) {
+        st = AXUIElementCopyAttributeValue(axApp, kAXFocusedWindowAttribute as CFString, &winRef)
+    }
+    if (st != .success || winRef == nil) && st != .cannotComplete && applyRemainingTimeout(axApp) {
+        st = AXUIElementCopyAttributeValue(axApp, kAXMainWindowAttribute as CFString, &winRef)
+    }
+    guard st == .success, let w = winRef, CFGetTypeID(w) == AXUIElementGetTypeID() else { return "" }
+    let axWin = unsafeBitCast(w, to: AXUIElement.self)
+    guard applyRemainingTimeout(axWin) else { return "" }
+    var titleRef: CFTypeRef?
+    guard AXUIElementCopyAttributeValue(axWin, kAXTitleAttribute as CFString, &titleRef) == .success,
+          let s = titleRef as? String else { return "" }
+    return s.trimmingCharacters(in: .whitespacesAndNewlines)
 }
 
 final class FrontmostWindowFrameCache {

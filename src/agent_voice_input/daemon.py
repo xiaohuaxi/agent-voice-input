@@ -120,6 +120,7 @@ from .daemon_pipeline import (
     run_selftest_wav_request,
     validate_selftest_wav_request,
 )
+from .deferred_paste import DeferredPasteController
 from .general_history import GeneralHistoryStore
 from .hotwords import resolve_personal_hotwords_path
 from .hotwords_budget import summarize_stage2_hotwords_budget
@@ -132,6 +133,7 @@ from .hud import (
     format_asr_error_hud_text,
     format_config_drift_hud_text,
     format_copied_hud_text,
+    format_deferred_pasted_hud_text,
     format_initial_silence_hud_text,
     format_missing_asr_key_hud_text,
     format_refiner_fallback_hud_text,
@@ -222,6 +224,8 @@ class _QueuedUtterance:
     st: _Stage1State | None = None
     root_abort_id: int = 0
     wake_abort_id: int = 0
+    deferred_gen: int = 0
+    deferred_armed: bool = False
 
 
 class _StartupCancelWaiter:
@@ -422,6 +426,7 @@ class VoiceInputDaemon:
         self._recording_seq_id: int = -1
         self._recording_trigger_action: str = ""
         self._recording_shim_id: int = 0
+        self._recording_deferred_gen: int = 0
         self._stopping_capture: bool = False
         self._stopping_silent_hud: bool = False
         self._pipeline_tasks: deque[_QueuedUtterance] = deque()
@@ -446,6 +451,16 @@ class VoiceInputDaemon:
         self._max_dur_timer: threading.Timer | None = None
         self._archive_threads: set[threading.Thread] = set()
         self._deliver_lock = threading.Lock()
+        plat_kind = str(getattr(self.platform, "_deferred_platform_kind", "") or ("macos" if type(self.platform).__name__ == "MacOSPlatform" else "")).strip().lower()
+        self._deferred_paste = DeferredPasteController(
+            platform_kind=plat_kind, deliver_lock=self._deliver_lock,
+            probe_fn=lambda sid, **kw: fn(sid, **kw) if callable(fn := getattr(self.platform, "deferred_paste_probe", None)) else None,
+            deliver_fn=lambda txt, win, **kw: fn(txt, win, **kw) if callable(fn := getattr(self.platform, "deferred_paste_direct", None)) else "aborted",
+            root_cancel_token=self._root_cancel_token,
+            on_pasted_locked=self._on_deferred_pasted_locked,
+            on_pasted_after=self._on_deferred_pasted_after,
+            clock_fn=self.clock_fn,
+        )
         self._selftest_lock = threading.Lock()
         self._probe_sem = threading.BoundedSemaphore(4)
         self._control_threads: set[threading.Thread] = set()
@@ -612,6 +627,7 @@ class VoiceInputDaemon:
         self._recording_seq_id = -1
         self._recording_trigger_action = ""
         self._recording_shim_id = 0
+        self._recording_deferred_gen = 0
         self._cur_no_paste, self._cur_silent_hud, self._cur_loopback = False, False, False
         self._rec_recovery_count, self._rec_recovery_gap_ms = 0, 0
         self._pending_recovery_toast_seq = -1
@@ -1112,6 +1128,7 @@ class VoiceInputDaemon:
             origin_probe_snap = self._origin_probe
             origin_tok_snap = self._origin_cancel_token
             win_snap = self._origin_win
+            rec_deferred_gen = self._recording_deferred_gen
             self._clear_recording_state_locked()
             self._capture_phase = "stopping"
             self._stopping_capture = True
@@ -1200,6 +1217,7 @@ class VoiceInputDaemon:
             enqueued_ts=self.clock_fn(),
             origin_probe=origin_probe_snap,
             origin_cancel_token=origin_tok_snap,
+            deferred_gen=rec_deferred_gen,
         )
         self._prepare_utterance_hooks(task)
         with self._commit_cv:
@@ -1504,6 +1522,7 @@ class VoiceInputDaemon:
                         lightweight_origin=True,
                         document=probe.document,
                         page_url=probe.page_url,
+                        raw_ax_title=probe.raw_ax_title,
                     )
                 else:
                     sampled = ForegroundWindow(
@@ -1516,6 +1535,7 @@ class VoiceInputDaemon:
                         page_url=probe.page_url,
                         ax_trusted=probe.ax_trusted,
                         app_instances=probe.app_instances,
+                        raw_ax_title=probe.raw_ax_title,
                     )
             elif (
                 isinstance(self.platform, WslPlatform)
@@ -1990,6 +2010,7 @@ class VoiceInputDaemon:
                 cancelled_rec_seq = self._recording_seq_id
                 origin_tok_snap = self._origin_cancel_token
                 self._clear_recording_state_locked()
+                self._deferred_paste.bump_generation("cancel")
                 self.seq_id += 1
                 cur_seq = self.seq_id
                 self._rec_seq_id = cur_seq
@@ -2044,6 +2065,7 @@ class VoiceInputDaemon:
                         eff_hc_ts = float(raw_hc_ts) if raw_hc_ts is not None else eff_arrival
                         self._advance_last_trigger_ts_locked(max(eff_arrival, eff_hc_ts))
                         self._clear_recording_state_locked()
+                        self._deferred_paste.bump_generation("head_cancelled")
                         resume_state = self._recompute_state_locked()
                         mode = "head_cancelled"
                     else:
@@ -2065,6 +2087,7 @@ class VoiceInputDaemon:
                         self._recording_seq_id = cur_seq
                         self._recording_trigger_action = action
                         self._recording_shim_id = rec_shim_id
+                        self._recording_deferred_gen = self._deferred_paste.bump_generation("new_recording")
                         self._advance_last_trigger_ts_locked(eff_arrival)
                         self._recompute_state_locked()
                         mode = "start"
@@ -2077,6 +2100,7 @@ class VoiceInputDaemon:
                 origin_probe_snap = self._origin_probe
                 origin_tok_snap = self._origin_cancel_token
                 win_snap = self._origin_win
+                rec_deferred_gen = self._recording_deferred_gen
                 self._clear_recording_state_locked()
                 self._capture_phase = "stopping"
                 self._stopping_capture = True
@@ -2467,6 +2491,7 @@ class VoiceInputDaemon:
             enqueued_ts=self.clock_fn(),
             origin_probe=origin_probe_snap,
             origin_cancel_token=origin_tok_snap,
+            deferred_gen=rec_deferred_gen,
         )
         self._prepare_utterance_hooks(task)
         with self._commit_cv:
@@ -2613,6 +2638,7 @@ class VoiceInputDaemon:
                 eff_rec_silent = bool(silent_hud or started_rec_silent)
                 origin_tok_snap = self._origin_cancel_token
                 self._clear_recording_state_locked()
+                self._deferred_paste.bump_generation("cancel")
                 self.seq_id += 1
                 self._rec_seq_id = self.seq_id
                 self._advance_last_trigger_ts_locked(eff_arrival)
@@ -2625,32 +2651,40 @@ class VoiceInputDaemon:
                     and (seq_id is None or t.seq_id == seq_id)
                 ]
                 if not candidates:
-                    now_hc = self.clock_fn()
-                    cand_hc_win = yield_window if yield_window is not None else ForegroundWindow()
-                    if (
-                        from_hold_cancel
-                        and seq_id is None
-                        and not silent_hud
-                        and self.state == "idle"
-                        and (self.cfg.hotkey.trigger_mode or "tap_toggle").strip().lower()
-                        == "tap_toggle"
-                        and self._start_gate_reason(cand_hc_win) is None
-                        and self._idle_hold_hint_count < self._IDLE_HOLD_HINT_MAX_COUNT
-                        and (now_hc - self._last_idle_hold_hint_ts)
-                        >= self._IDLE_HOLD_HINT_COOLDOWN_SEC
-                    ):
-                        self._idle_hold_hint_count += 1
-                        self._last_idle_hold_hint_ts = now_hc
-                        show_idle_tap_hint = True
-                    idle_resp = {
-                        "ok": seq_id is None,
-                        "ignored": "not_found" if seq_id is not None else "idle",
-                        "cancelled_ids": [],
-                        "committed_ids": [],
-                        "state": self.state,
-                        "seq_id": self.seq_id,
-                    }
+                    had_armed = self._deferred_paste.cancel_matching(seq_id, reason="cancel")
+                    if had_armed:
+                        idle_resp = {"ok": True, "cancelled_deferred": True, "cancelled_ids": [], "committed_ids": [], "state": self.state, "seq_id": self.seq_id}
+                    else:
+                        now_hc = self.clock_fn()
+                        cand_hc_win = yield_window if yield_window is not None else ForegroundWindow()
+                        if (
+                            from_hold_cancel
+                            and seq_id is None
+                            and not silent_hud
+                            and self.state == "idle"
+                            and (self.cfg.hotkey.trigger_mode or "tap_toggle").strip().lower()
+                            == "tap_toggle"
+                            and self._start_gate_reason(cand_hc_win) is None
+                            and self._idle_hold_hint_count < self._IDLE_HOLD_HINT_MAX_COUNT
+                            and (now_hc - self._last_idle_hold_hint_ts)
+                            >= self._IDLE_HOLD_HINT_COOLDOWN_SEC
+                        ):
+                            self._idle_hold_hint_count += 1
+                            self._last_idle_hold_hint_ts = now_hc
+                            show_idle_tap_hint = True
+                        idle_resp = {
+                            "ok": seq_id is None,
+                            "ignored": "not_found" if seq_id is not None else "idle",
+                            "cancelled_ids": [],
+                            "committed_ids": [],
+                            "state": self.state,
+                            "seq_id": self.seq_id,
+                        }
                 else:
+                    if seq_id is None:
+                        self._deferred_paste.bump_generation("cancel")
+                    else:
+                        self._deferred_paste.cancel_matching(seq_id, reason="cancel")
                     pre_cancel_last_seq = self._last_visible_result_seq
                     for t in candidates:
                         did_cancel, evs, hks = t.cancel_token.mark_cancelled("cancelled")
@@ -2789,6 +2823,23 @@ class VoiceInputDaemon:
             with self._lock:
                 self._clipboard_busy_until = now_done + self._paste_settle_sec
 
+    def _on_deferred_pasted_locked(self) -> None:
+        with self._lock:
+            self._batch_unpasted_clips.clear()
+
+    def _on_deferred_pasted_after(self, seq_id: int, origin_win: ForegroundWindow) -> None:
+        self._log_info(f"deferred_paste delivered (seq={seq_id}, target={self._redact_str(origin_win.process or origin_win.bundle_id or '')})")
+        txt = format_deferred_pasted_hud_text(_resolve_effective_ui_language(self.cfg, env=self.env, platform=self.platform))
+        with self._hud_lock:
+            with self._lock:
+                if self._stop_evt.is_set() or self._recording_active or self._stopping_capture:
+                    return
+                main_visible = self._last_main_hud.visible
+            if main_visible:
+                self.platform.hud("done", text=txt, duration_ms=1000, layer="toast", clear_main=False)
+            else:
+                self.platform.hud("done", text=txt, duration_ms=1000, clear_toast=True)
+
     def _deliver_for_utterance(
         self,
         task: _QueuedUtterance,
@@ -2800,6 +2851,10 @@ class VoiceInputDaemon:
         with self._deliver_lock:
             if self._stop_evt.is_set() or task.cancel_token.is_cancelled():
                 return PasteOutcome(False, False, "cancelled", "")
+            if task.audio_source == "retry":
+                self._deferred_paste.bump_generation("retry")
+            else:
+                self._deferred_paste.disarm("before_delivery")
             with self._lock:
                 unpasted_snapshot = list(self._batch_unpasted_clips)
             fallback_txt = "\n\n".join([*unpasted_snapshot, final_text]) if unpasted_snapshot else None
@@ -2827,6 +2882,20 @@ class VoiceInputDaemon:
                         self._batch_unpasted_clips.clear()
                 elif paste_out.clipboard:
                     self._batch_unpasted_clips.append(final_text)
+            if (
+                self.cfg.delivery.deferred_paste_timeout_sec > 0
+                and not task.no_paste
+                and task.audio_source not in ("retry", "file", "selftest_wav")
+                and not paste_out.pasted and paste_out.clipboard and paste_out.reason == "focus_changed"
+                and not unpasted_snapshot and paste_out.clipboard_seq is not None and paste_out.shim_instance_id > 0
+                and task.deferred_gen > 0 and not self._deferred_paste.is_generation_stale(task.deferred_gen)
+            ):
+                task.deferred_armed = self._deferred_paste.try_arm(
+                    capture_gen=task.deferred_gen, origin_win=origin_win, text=final_text, seq_id=task.seq_id,
+                    clipboard_seq=paste_out.clipboard_seq, shim_instance_id=paste_out.shim_instance_id,
+                    paste_shortcut_seq=paste_out.paste_shortcut_seq,
+                    timeout_sec=self.cfg.delivery.deferred_paste_timeout_sec,
+                )
             return paste_out
 
     def _deliver_for_selftest(
@@ -2842,6 +2911,7 @@ class VoiceInputDaemon:
         cancel_token: CancelToken | None = None,
     ) -> PasteOutcome:
         with self._deliver_lock:
+            self._deferred_paste.disarm("before_selftest")
             def _aborted() -> bool:
                 return bool(
                     self._stop_evt.is_set()
@@ -3041,8 +3111,17 @@ class VoiceInputDaemon:
         st: _Stage1State,
         summary: Mapping[str, Any],
         hud_st: str,
+        *,
+        deferred_armed: bool = False,
     ) -> str:
         if hud_st == "copied":
+            if deferred_armed:
+                return format_copied_hud_text(
+                    "deferred_armed",
+                    _resolve_effective_ui_language(
+                        self.cfg, env=self.env, platform=self.platform
+                    ),
+                )
             paste_reason = str(summary.get("paste_reason") or "")
             low_pr = paste_reason.strip().lower()
             if any(
@@ -3120,7 +3199,9 @@ class VoiceInputDaemon:
                 self._recompute_state_locked()
                 self._commit_cv.notify_all()
             return
-        copied_hud_text = self._format_commit_hud_text(st, summary, hud_st)
+        copied_hud_text = self._format_commit_hud_text(
+            st, summary, hud_st, deferred_armed=task.deferred_armed
+        )
         play_beep = ""
         with self._hud_lock:
             hud_calls: list[HudCall] = []
@@ -3476,6 +3557,8 @@ class VoiceInputDaemon:
                 _collect(t)
             self._pipeline_tasks.clear()
             self._batch_unpasted_clips.clear()
+            if (dp_th := self._deferred_paste.shutdown()) is not None:
+                bg_threads.append(dp_th)
             self._recompute_state_locked()
             bg_threads.extend(self._control_threads)
             bg_threads.extend(w for w in self._pipeline_workers if w is not None)
@@ -3928,6 +4011,7 @@ class VoiceInputDaemon:
 
     def _handle_power_resume(self, m: Mapping[str, Any] | None = None) -> dict[str, Any]:
         _ = m
+        self._deferred_paste.bump_generation("power_resume")
         shared_evicted = evict_all_keepalive_connections()
         refiner_evicted = 0
         if callable(evict_fn := getattr(self.refiner, "evict_connections", None)):
@@ -3960,6 +4044,7 @@ class VoiceInputDaemon:
     def _exec_shim_disconnected_on_lane(
         self, *, shim_id: int, arrival_ts: float | None = None
     ) -> dict[str, Any]:
+        self._deferred_paste.bump_generation("shim_disconnected")
         target_seq: int | None = None
         with self._lock:
             if (
@@ -4062,6 +4147,8 @@ class VoiceInputDaemon:
             self._enqueue_cancel_cmd(seq_id=seq_val, wait=eff_wait)
         elif ev == "power_resume":
             self._handle_power_resume(m)
+        elif ev == "session_inactive":
+            self._deferred_paste.bump_generation("session_inactive")
 
     def _exec_control_ipc_on_lane(self, payload: Mapping[str, Any]) -> dict[str, Any]:
         req = payload["req"]

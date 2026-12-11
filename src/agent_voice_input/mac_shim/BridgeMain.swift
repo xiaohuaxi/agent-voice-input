@@ -38,6 +38,38 @@ private func parseOptionalBool(_ raw: Any?) -> Bool? {
     return nil
 }
 
+let kVirtualKeyAnsiV: UInt16 = 9
+
+func isPasteShortcutEvent(keyCode: UInt16, modifierFlags: NSEvent.ModifierFlags) -> Bool {
+    keyCode == kVirtualKeyAnsiV
+        && modifierFlags.intersection([.command, .control, .option]).contains(.command)
+}
+
+func buildPasteCmdVReplyPayload(
+    seqId: Int,
+    ok: Bool,
+    posted: Bool,
+    clip: Bool?,
+    reason: String,
+    fgName: String,
+    clipSeq: Int?,
+    pasteShortcutSeq: Int? = nil
+) -> [String: Any] {
+    var payload: [String: Any] = [
+        "type": "reply", "reply": "paste_cmd_v", "seq_id": seqId, "ok": ok,
+        "posted": posted, "reason": reason,
+    ]
+    if let c = clip { payload["clipboard"] = c }
+    if !fgName.isEmpty { payload["fg_process"] = fgName }
+    if let seq = clipSeq {
+        payload["clipboard_seq"] = seq
+        if let pSeq = pasteShortcutSeq {
+            payload["paste_shortcut_seq"] = pSeq
+        }
+    }
+    return payload
+}
+
 @main
 struct MacShimMain {
     static func main() {
@@ -105,6 +137,9 @@ struct MacShimMain {
         )
         var globalMonitor: Any?
         var wakeObserver: NSObjectProtocol?
+        var sessionInactiveObservers: [NSObjectProtocol] = []
+        var screenLockObserver: NSObjectProtocol?
+        var pasteShortcutSeq: Int = 0
         var powerResumeDebouncer = PowerResumeDebouncer()
         var holdHintWorkItem: DispatchWorkItem?
         var holdCancelWorkItem: DispatchWorkItem?
@@ -118,6 +153,9 @@ struct MacShimMain {
             DispatchQueue.global().asyncAfter(deadline: .now() + 2.0) { Foundation.exit(code) }
             cancelHoldWorkItems()
             if let wo = wakeObserver { NSWorkspace.shared.notificationCenter.removeObserver(wo); wakeObserver = nil }
+            for obs in sessionInactiveObservers { NSWorkspace.shared.notificationCenter.removeObserver(obs) }
+            sessionInactiveObservers.removeAll()
+            if let sl = screenLockObserver { DistributedNotificationCenter.default().removeObserver(sl); screenLockObserver = nil }
             if let gm = globalMonitor { NSEvent.removeMonitor(gm); globalMonitor = nil }
             pasteboardGuard.flushPendingRestore()
             pasteboardGuard.shutdown()
@@ -153,7 +191,7 @@ struct MacShimMain {
                         allowDeepWebAreaProbe: allowDeepProbe,
                         appInstances: appInstances
                     )
-                    var payload: [String: Any] = ["event": item.kind, "hwnd": meta.hwnd, "process": appSnap.name, "bundle_id": appSnap.bundleId, "pid": appSnap.pid, "app_instances": appInstances, "title": meta.title, "document": meta.document, "page_url": meta.pageUrl, "ax_trusted": meta.axTrusted, "ts_ms": now]
+                    var payload: [String: Any] = ["event": item.kind, "hwnd": meta.hwnd, "process": appSnap.name, "bundle_id": appSnap.bundleId, "pid": appSnap.pid, "app_instances": appInstances, "title": meta.title, "ax_title": meta.axTitle, "document": meta.document, "page_url": meta.pageUrl, "ax_trusted": meta.axTrusted, "ts_ms": now]
                     if item.kind == "hold_cancel" { payload["hold_ms"] = item.holdMs }
                     writeJsonLine(payload)
                 }
@@ -230,6 +268,7 @@ struct MacShimMain {
         let sigTermSrc = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
         sigTermSrc.setEventHandler { cleanupAndExit(0) }; sigTermSrc.resume()
 
+        let canMonitorPasteShortcut = CGPreflightListenEventAccess()
         let hasListenAccess = CGPreflightListenEventAccess() || AXIsProcessTrusted()
         let listenMask: NSEvent.EventTypeMask = (!spec.isModifier || isKeyTest || hasListenAccess)
             ? [.flagsChanged, .keyDown, .keyUp]
@@ -243,6 +282,10 @@ struct MacShimMain {
             case .keyDown: rawKind = .keyDown
             case .keyUp: rawKind = .keyUp
             default: return
+            }
+            if !isKeyTest && canMonitorPasteShortcut && rawKind == .keyDown
+                && isPasteShortcutEvent(keyCode: ev.keyCode, modifierFlags: ev.modifierFlags) {
+                pasteShortcutSeq &+= 1
             }
             if isKeyTest && rawKind == .keyDown && ev.keyCode == 0x35 { cleanupAndExit(0) }
 
@@ -285,6 +328,20 @@ struct MacShimMain {
             eventEmitQueue.async {
                 writeJsonLine(["event": "power_resume", "ts_ms": now])
             }
+        }
+        for notifName in [NSWorkspace.willSleepNotification, NSWorkspace.screensDidSleepNotification, NSWorkspace.sessionDidResignActiveNotification] {
+            sessionInactiveObservers.append(NSWorkspace.shared.notificationCenter.addObserver(forName: notifName, object: nil, queue: .main) { _ in
+                let now = monotonicMs()
+                eventEmitQueue.async { writeJsonLine(["event": "session_inactive", "ts_ms": now]) }
+            })
+        }
+        screenLockObserver = DistributedNotificationCenter.default().addObserver(
+            forName: Notification.Name("com.apple.screenIsLocked"),
+            object: nil,
+            queue: .main
+        ) { _ in
+            let now = monotonicMs()
+            eventEmitQueue.async { writeJsonLine(["event": "session_inactive", "ts_ms": now]) }
         }
         var postAccessPrompted = false
         var pasteInFlight = false
@@ -354,7 +411,7 @@ struct MacShimMain {
                                     allowDeepWebAreaProbe: true,
                                     appInstances: appInstances
                                 )
-                                writeJsonLine(["type": "reply", "reply": "fg_window", "seq_id": seqId, "ok": true, "hwnd": meta.hwnd, "process": appSnap.name, "bundle_id": appSnap.bundleId, "pid": appSnap.pid, "app_instances": appInstances, "title": meta.title, "document": meta.document, "page_url": meta.pageUrl, "ax_trusted": meta.axTrusted])
+                                writeJsonLine(["type": "reply", "reply": "fg_window", "seq_id": seqId, "ok": true, "hwnd": meta.hwnd, "process": appSnap.name, "bundle_id": appSnap.bundleId, "pid": appSnap.pid, "app_instances": appInstances, "title": meta.title, "ax_title": meta.axTitle, "document": meta.document, "page_url": meta.pageUrl, "ax_trusted": meta.axTrusted])
                             }
                         case "key_state":
                             let held = isHotkeyOrModifierHeld()
@@ -366,6 +423,43 @@ struct MacShimMain {
                                 eventEmitQueue.async {
                                     writeJsonLine(replyPayload)
                                 }
+                            }
+                        case "deferred_probe":
+                            let wantBundle = (obj["want_bundle_id"] as? String) ?? ""
+                            let wantTitleHwnd = (obj["want_title_for_hwnd"] as? Int) ?? ((obj["want_title_for_hwnd"] as? NSNumber)?.intValue ?? 0)
+                            let frontmost = NSWorkspace.shared.frontmostApplication
+                            let bundleId = (frontmost?.bundleIdentifier ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                            let appPid = Int(frontmost?.processIdentifier ?? 0)
+                            let appInstances = appPid > 0 ? runningInstanceCount(bundleId: bundleId) : 0
+                            let hwnd = (appPid > 0 && shouldQueryDeferredHwnd(wantBundleId: wantBundle, currentBundleId: bundleId)) ? queryFrontmostWindowNumber(pid: appPid) : 0
+                            let mods: CGEventFlags = [.maskShift, .maskControl, .maskAlternate, .maskCommand]
+                            let clipSeq = pasteboardGuard.currentChangeCount
+                            let mouseDown = NSEvent.pressedMouseButtons != 0
+                            let modsDown = !CGEventSource.flagsState(.combinedSessionState).intersection(mods).isEmpty
+                            let keyCountAvailable = canMonitorPasteShortcut && CGPreflightListenEventAccess()
+                            let keyDownCount = Int(CGEventSource.counterForEventType(.combinedSessionState, eventType: .keyDown))
+                            let pasteSeq = keyCountAvailable ? pasteShortcutSeq : 0
+                            let needAxTitle = (appPid > 0 && shouldProbeDeferredTitle(wantTitleForHwnd: wantTitleHwnd, currentHwnd: hwnd))
+                            let sendReply: (String) -> Void = { title in
+                                writeJsonLine([
+                                    "type": "reply", "reply": "deferred_probe", "seq_id": seqId, "ok": true,
+                                    "bundle_id": bundleId, "app_pid": appPid, "app_instances": appInstances,
+                                    "hwnd": hwnd, "title": title,
+                                    "clipboard_seq": clipSeq,
+                                    "mouse_buttons_down": mouseDown,
+                                    "modifiers_down": modsDown,
+                                    "key_down_count": keyDownCount,
+                                    "key_count_available": keyCountAvailable,
+                                    "paste_shortcut_seq": pasteSeq,
+                                ])
+                            }
+                            if needAxTitle {
+                                windowQueryQueue.async {
+                                    let title = queryWindowAxTitleFast(pid: appPid, budgetMs: 50)
+                                    sendReply(title)
+                                }
+                            } else {
+                                sendReply("")
                             }
                         case "paste_cmd_v":
                             let pasteTextOpt = obj["text"] as? String
@@ -395,14 +489,18 @@ struct MacShimMain {
                                     jobDone = true
                                     finishCurrentPasteJob()
                                 }
-                                let replyPaste: (Bool, Bool?, String, String, Bool) -> Void = { posted, clip, reason, fgName, ok in
-                                    var payload: [String: Any] = [
-                                        "type": "reply", "reply": "paste_cmd_v", "seq_id": seqId, "ok": ok,
-                                        "posted": posted, "reason": reason,
-                                    ]
-                                    if let c = clip { payload["clipboard"] = c }
-                                    if !fgName.isEmpty { payload["fg_process"] = fgName }
-                                    writeJsonLine(payload)
+                                let replyPaste: (Bool, Bool?, String, String, Bool, Int?) -> Void = { posted, clip, reason, fgName, ok, clipSeq in
+                                    let pSeq: Int? = (clipSeq != nil && canMonitorPasteShortcut && CGPreflightListenEventAccess()) ? pasteShortcutSeq : nil
+                                    writeJsonLine(buildPasteCmdVReplyPayload(
+                                        seqId: seqId,
+                                        ok: ok,
+                                        posted: posted,
+                                        clip: clip,
+                                        reason: reason,
+                                        fgName: fgName,
+                                        clipSeq: clipSeq,
+                                        pasteShortcutSeq: pSeq
+                                    ))
                                     completeJob()
                                 }
                                 let checkFocus: () -> (matched: Bool, fgName: String) = {
@@ -445,24 +543,24 @@ struct MacShimMain {
                                 // Fast-path: force_clipboard_only persists text on main thread without worker snapshot, focus, or AX checks,
                                 // while still honoring pasteDeadlineMs so an expired request never clobbers a newer user copy.
                                 if forceClipboardOnly, pasteTextOpt != nil {
-                                    let (clipOk, clipReason) = pasteboardGuard.writePersistentFallbackIfWithinDeadline(
+                                    let (clipOk, clipReason, clipSeq) = pasteboardGuard.writePersistentFallbackIfWithinDeadline(
                                         fbText,
                                         deadlineMonoMs: pasteDeadlineMs
                                     )
-                                    replyPaste(false, clipOk, clipReason, "", true)
+                                    replyPaste(false, clipOk, clipReason, "", true, clipSeq)
                                     return
                                 }
                                 if monotonicMs() >= pasteDeadlineMs {
                                     // Expired before writing pasteboard or posting Cmd+V: safe for Python to persist clipboard fallback.
-                                    replyPaste(false, pasteTextOpt != nil ? false : nil, "paste_deadline_exceeded", "", true)
+                                    replyPaste(false, pasteTextOpt != nil ? false : nil, "paste_deadline_exceeded", "", true, nil)
                                     return
                                 }
                                 guard CGPreflightPostEventAccess() else {
                                     if pasteTextOpt != nil {
-                                        let clipOk = pasteboardGuard.writePersistentFallback(fbText)
-                                        replyPaste(false, clipOk, clipOk ? "accessibility_denied" : "clipboard_failed", "", true)
+                                        let (clipOk, clipSeq) = pasteboardGuard.writePersistentFallback(fbText)
+                                        replyPaste(false, clipOk, clipOk ? "accessibility_denied" : "clipboard_failed", "", true, clipSeq)
                                     } else {
-                                        replyPaste(false, nil, "accessibility_denied", "", true)
+                                        replyPaste(false, nil, "accessibility_denied", "", true, nil)
                                     }
                                     if !postAccessPrompted {
                                         postAccessPrompted = true
@@ -473,22 +571,22 @@ struct MacShimMain {
                                 // Legacy Cmd+V only mode (no managed clipboard text)
                                 guard let pasteTxt = pasteTextOpt else {
                                     if isHotkeyOrModifierHeld() {
-                                        replyPaste(false, nil, "key_held", "", false)
+                                        replyPaste(false, nil, "key_held", "", false, nil)
                                         return
                                     }
                                     let focus = checkFocus()
                                     if !focus.matched {
-                                        replyPaste(false, nil, "focus_changed", focus.fgName, true)
+                                        replyPaste(false, nil, "focus_changed", focus.fgName, true, nil)
                                         return
                                     }
                                     guard let events = buildCmdVEvents() else {
-                                        replyPaste(false, nil, "cgevent_failed", focus.fgName, true)
+                                        replyPaste(false, nil, "cgevent_failed", focus.fgName, true, nil)
                                         return
                                     }
                                     let postedOk = postEventsIfWithinDeadline(events: events, deadlineMonoMs: pasteDeadlineMs) { ev in
                                         ev.post(tap: .cghidEventTap)
                                     }
-                                    replyPaste(postedOk, nil, postedOk ? "ok" : "paste_deadline_exceeded", focus.fgName, true)
+                                    replyPaste(postedOk, nil, postedOk ? "ok" : "paste_deadline_exceeded", focus.fgName, true, nil)
                                     return
                                 }
 
@@ -498,40 +596,40 @@ struct MacShimMain {
                                     // (b) Single pre-write gate on main thread: deadline -> focus -> modifier/hotkey held
                                     if monotonicMs() >= pasteDeadlineMs {
                                         // Snapshot is read-only; pasteboard has NOT been written yet -> report paste_deadline_exceeded.
-                                        replyPaste(false, false, "paste_deadline_exceeded", "", true)
+                                        replyPaste(false, false, "paste_deadline_exceeded", "", true, nil)
                                         return
                                     }
                                     let focus = checkFocus()
                                     if !focus.matched {
                                         // (c) Focus drifted: cancel pending restore & persist fallback
-                                        let clipOk = pasteboardGuard.writePersistentFallback(fbText)
-                                        replyPaste(false, clipOk, clipOk ? "focus_changed" : "clipboard_failed", focus.fgName, true)
+                                        let (clipOk, clipSeq) = pasteboardGuard.writePersistentFallback(fbText)
+                                        replyPaste(false, clipOk, clipOk ? "focus_changed" : "clipboard_failed", focus.fgName, true, clipSeq)
                                         return
                                     }
                                     if isHotkeyOrModifierHeld() {
                                         // (c) Modifier/hotkey held: cancel pending restore & persist fallback
-                                        let clipOk = pasteboardGuard.writePersistentFallback(fbText)
-                                        replyPaste(false, clipOk, clipOk ? "key_held" : "clipboard_failed", focus.fgName, true)
+                                        let (clipOk, clipSeq) = pasteboardGuard.writePersistentFallback(fbText)
+                                        replyPaste(false, clipOk, clipOk ? "key_held" : "clipboard_failed", focus.fgName, true, clipSeq)
                                         return
                                     }
                                     // (d) Same window & keys released: if clipboard changed during read, drop snapshot (no recapture, no refusal)
                                     let effectiveSnap: PasteboardGuard.ClipSnap? = (pasteboardGuard.currentChangeCount == preChangeCount) ? snap : nil
                                     guard let events = buildCmdVEvents() else {
-                                        let clipOk = pasteboardGuard.writePersistentFallback(fbText)
-                                        replyPaste(false, clipOk, clipOk ? "cgevent_failed" : "clipboard_failed", focus.fgName, true)
+                                        let (clipOk, clipSeq) = pasteboardGuard.writePersistentFallback(fbText)
+                                        replyPaste(false, clipOk, clipOk ? "cgevent_failed" : "clipboard_failed", focus.fgName, true, clipSeq)
                                         return
                                     }
                                     // Atomic main-thread sequence (<1ms, zero async, zero focus re-check):
                                     // cancel old timer -> write transient text -> record writtenChangeCount -> post Cmd+V -> arm 250ms timer
                                     guard pasteboardGuard.writeTransient(pasteTxt, snap: effectiveSnap) else {
-                                        replyPaste(false, false, "clipboard_failed", focus.fgName, true)
+                                        replyPaste(false, false, "clipboard_failed", focus.fgName, true, nil)
                                         return
                                     }
                                     for ev in events {
                                         ev.post(tap: .cghidEventTap)
                                     }
                                     pasteboardGuard.armPendingRestoreTimer()
-                                    replyPaste(true, true, "ok", focus.fgName, true)
+                                    replyPaste(true, true, "ok", focus.fgName, true, nil)
                                 }
                             }
                             pendingPasteJobs.append(pasteJob)
@@ -581,7 +679,7 @@ struct MacShimMain {
         stdinThread.name = "mac-shim-stdin"
         stdinThread.start()
 
-        writeJsonLine(["event": "ready", "target_vk": String(format: "0x%02X", spec.primaryKeyCode), "mode": triggerMode, "listen_access": hasListenAccess, "ui_culture": hostUiCulture(), "caps": ["paste_clip", "key_state_immediate"], "audio_status": initialAudioStatus])
+        writeJsonLine(["event": "ready", "target_vk": String(format: "0x%02X", spec.primaryKeyCode), "mode": triggerMode, "listen_access": hasListenAccess, "ui_culture": hostUiCulture(), "caps": ["paste_clip", "key_state_immediate", "deferred_paste"], "audio_status": initialAudioStatus])
         app.run(); cleanupAndExit(0)
     }
 }

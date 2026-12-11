@@ -88,6 +88,16 @@ audio_max_count = 1000
 
 
 # =============================================================================
+# [delivery] Delivery behavior & experimental macOS deferred auto-paste
+# =============================================================================
+[delivery]
+# Opt-in deferred auto-paste when focus leaves a macOS single-instance Ghostty or macOS tmux pane
+# during transcription/refinement and returns within the timeout window (never presses Enter).
+# Default: 0 (disabled). Allowed values: 0 or 10..600 seconds.
+# deferred_paste_timeout_sec = 600
+
+
+# =============================================================================
 # [asr] Stage 1 speech-to-text (or single-hop multimodal audio)
 # =============================================================================
 [asr]

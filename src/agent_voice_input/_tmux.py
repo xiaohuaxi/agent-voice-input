@@ -464,6 +464,7 @@ TmuxDeliveryStatus = Literal[
     "paste_failed",
     "paste_timeout_unknown",
     "deadline_exceeded",
+    "aborted_before_paste",
 ]
 
 
@@ -479,7 +480,7 @@ class TmuxBufferDeliveryResult:
 
     @property
     def definitely_not_pasted(self) -> bool:
-        return self.status in ("load_failed", "deadline_exceeded")
+        return self.status in ("load_failed", "deadline_exceeded", "aborted_before_paste")
 
     @property
     def outcome_unknown(self) -> bool:
@@ -512,6 +513,7 @@ def deliver_via_tmux_buffer(
     paste_timeout_sec: float = 2.0,
     cleanup_timeout_sec: float = 0.5,
     run_fn: Callable[..., subprocess.CompletedProcess[Any]] | None = None,
+    pre_paste_check: Callable[[], bool] | None = None,
 ) -> TmuxBufferDeliveryResult:
     """Load ``text`` into an isolated named tmux buffer and paste it into ``target_pane`` with bracketed paste.
 
@@ -569,6 +571,14 @@ def deliver_via_tmux_buffer(
         if lb.returncode != 0:
             return TmuxBufferDeliveryResult("load_failed", buf_name, f"load_rc={lb.returncode}")
         loaded = True
+
+        if pre_paste_check is not None:
+            try:
+                allowed = bool(pre_paste_check())
+            except Exception:
+                allowed = False
+            if not allowed:
+                return TmuxBufferDeliveryResult("aborted_before_paste", buf_name, "pre_paste_check_failed")
 
         paste_to = _step_timeout_sec(paste_timeout_sec, deadline)
         if paste_to is None:
