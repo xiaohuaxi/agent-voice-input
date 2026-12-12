@@ -7,6 +7,7 @@ import io
 import json
 import os
 import queue
+import re
 import select
 import stat
 import subprocess
@@ -73,6 +74,18 @@ def foreground_identity_matches(expected: ForegroundWindow, current: ForegroundW
         current.title,
         current.page_url,
     )
+
+
+_TITLE_SPINNER_PREFIX_RE = re.compile(r"^[\u2800-\u28ff✳✢✶✻✽·•\s]+")
+_TITLE_SPINNER_INLINE_RE = re.compile(r"[\u2800-\u28ff✳✢✶✻✽]+\s*")
+_TITLE_MULTI_WS_RE = re.compile(r"\s+")
+
+
+def normalize_title_for_drift(title: str) -> str:
+    """Strip transient CLI spinner glyphs and collapse whitespace for title-change heuristics."""
+    cleaned = _TITLE_SPINNER_PREFIX_RE.sub("", (title or "").strip())
+    cleaned = _TITLE_SPINNER_INLINE_RE.sub("", cleaned)
+    return _TITLE_MULTI_WS_RE.sub(" ", cleaned).strip()
 
 
 @dataclass(frozen=True)

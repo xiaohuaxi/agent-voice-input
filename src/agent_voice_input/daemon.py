@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from collections import deque
 from dataclasses import dataclass, field, replace
+import datetime
 import json
 import os
 from pathlib import Path
@@ -459,6 +460,7 @@ class VoiceInputDaemon:
             root_cancel_token=self._root_cancel_token,
             on_pasted_locked=self._on_deferred_pasted_locked,
             on_pasted_after=self._on_deferred_pasted_after,
+            log_fn=self._log_info,
             clock_fn=self.clock_fn,
         )
         self._selftest_lock = threading.Lock()
@@ -526,8 +528,9 @@ class VoiceInputDaemon:
     def _log_info(self, message: str) -> None:
         self._maybe_rotate_daemon_log(force=True)
         clean = self._redact(message)
+        ts = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
         try:
-            print(f"[agent-voice-input] INFO: {clean}", file=sys.stderr, flush=True)
+            print(f"{ts} [agent-voice-input] INFO: {clean}", file=sys.stderr, flush=True)
         except Exception:
             pass
 
@@ -2828,7 +2831,7 @@ class VoiceInputDaemon:
             self._batch_unpasted_clips.clear()
 
     def _on_deferred_pasted_after(self, seq_id: int, origin_win: ForegroundWindow) -> None:
-        self._log_info(f"deferred_paste delivered (seq={seq_id}, target={self._redact_str(origin_win.process or origin_win.bundle_id or '')})")
+        del seq_id, origin_win
         txt = format_deferred_pasted_hud_text(_resolve_effective_ui_language(self.cfg, env=self.env, platform=self.platform))
         with self._hud_lock:
             with self._lock:
@@ -4308,11 +4311,9 @@ class VoiceInputDaemon:
                 and self.resolved_refiner_provider == "off"
                 and not _is_single_hop_asr_provider(self.asr_provider)
             ):
-                print(
-                    "[agent-voice-input] INFO: refiner=auto found no Stage 2 credentials; "
-                    "delivering Stage 1 ASR transcripts directly.",
-                    file=sys.stderr,
-                    flush=True,
+                self._log_info(
+                    "refiner=auto found no Stage 2 credentials; "
+                    "delivering Stage 1 ASR transcripts directly."
                 )
             while not self._stop_evt.is_set() and not sig_stop.is_set():
                 try: conn, _ = srv.accept()

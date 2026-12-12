@@ -4,6 +4,7 @@ from __future__ import annotations
 import io
 import json
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -264,6 +265,7 @@ class TestDeferredPasteController(unittest.TestCase):
         wall_clock_fn=time.time,
         on_pasted_locked=None,
         on_pasted_after=None,
+        log_fn=None,
         poll_interval_sec: float = 0.015,
         input_release_step_sec: float = 0.01,
         input_release_max_sec: float = 0.08,
@@ -277,6 +279,7 @@ class TestDeferredPasteController(unittest.TestCase):
             root_cancel_token=CancelToken(),
             on_pasted_locked=on_pasted_locked,
             on_pasted_after=on_pasted_after,
+            log_fn=log_fn,
             clock_fn=clock_fn,
             wall_clock_fn=wall_clock_fn,
             poll_interval_sec=poll_interval_sec,
@@ -1014,6 +1017,409 @@ class TestDeferredPasteController(unittest.TestCase):
         ctrl.close(timeout_sec=1.0)
         self.assertLess(time.monotonic() - t0, 0.5)
         self.assertFalse(ctrl.is_armed())
+
+    def test_same_window_spinner_animation_does_not_consume_wrong_target_retries_and_returns_cleanly(self) -> None:
+        spinners = ("⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏", "✳", "✢", "✶", "✻", "✽")
+
+        # Case A: armed directly in same_window_away on another Ghostty tab running an animated spinner.
+        win_a = _ghostty_win(title="✳ origin-agent", raw_ax_title="✳ origin-agent")
+        st_a = {"phase": "other", "polls": 0}
+        attempts_a: list[str] = []; delivered_a: list[str] = []; logs_a: list[str] = []
+        done_a, enough_a = threading.Event(), threading.Event()
+
+        def _probe_a(*a, **kw):
+            sp = spinners[st_a["polls"] % len(spinners)]
+            st_a["polls"] += 1
+            if st_a["phase"] == "other":
+                if st_a["polls"] >= 14:
+                    enough_a.set()
+                return _probe_res(bundle_id="com.mitchellh.ghostty", hwnd=101, title=f"{sp} other-agent", clipboard_seq=71, key_down_count=4)
+            return _probe_res(bundle_id="com.mitchellh.ghostty", hwnd=101, title=f"{sp} origin-agent", clipboard_seq=71, key_down_count=4)
+
+        def _deliver_a(txt, *a, **kw):
+            attempts_a.append(st_a["phase"])
+            if st_a["phase"] != "origin":
+                return "wrong_target"
+            delivered_a.append(txt)
+            return "pasted"
+
+        ctrl_a = self._make_controller(
+            probe_fn=_probe_a, deliver_fn=_deliver_a, on_pasted_after=lambda *a: done_a.set(),
+            log_fn=logs_a.append, poll_interval_sec=0.008, settle_sec=0.015,
+        )
+        try:
+            ga = ctrl_a.bump_generation("rec")
+            self.assertTrue(ctrl_a.try_arm(capture_gen=ga, origin_win=win_a, text="spinner case A", seq_id=21, clipboard_seq=71, shim_instance_id=1, timeout_sec=60))
+            self.assertTrue(enough_a.wait(timeout=1.5))
+            self.assertTrue(ctrl_a.is_armed())
+            self.assertEqual(attempts_a, [])
+            self.assertEqual([ln for ln in logs_a if "wrong_target" in ln], [])
+            st_a["phase"] = "origin"
+            self.assertTrue(done_a.wait(timeout=1.5))
+            self.assertEqual(attempts_a, ["origin"])
+            self.assertEqual(delivered_a, ["spinner case A"])
+        finally:
+            ctrl_a.close()
+
+        # Case B: away (Safari) -> wrong tab running animated spinner -> single wrong_target re-arms same_window_away;
+        # 12+ spinner ticks must NOT call deliver_fn again or log again; switching back to origin delivers once.
+        win_b = _ghostty_win(title="✳ claude-tab-1", raw_ax_title="✳ claude-tab-1")
+        st_b = {"phase": "safari", "polls": 0}
+        attempts_b: list[str] = []; delivered_b: list[str] = []; logs_b: list[str] = []
+        done_b, enough_b = threading.Event(), threading.Event()
+
+        def _probe_b(*a, **kw):
+            if st_b["phase"] == "safari":
+                return _probe_res(bundle_id="com.apple.Safari", hwnd=0, title="", clipboard_seq=72, key_down_count=9)
+            if st_b["phase"] == "tab2":
+                sp = spinners[st_b["polls"] % len(spinners)]
+                st_b["polls"] += 1
+                if st_b["polls"] >= 16:
+                    enough_b.set()
+                return _probe_res(bundle_id="com.mitchellh.ghostty", hwnd=101, title=f"{sp} codex-tab-2", clipboard_seq=72, key_down_count=9)
+            return _probe_res(bundle_id="com.mitchellh.ghostty", hwnd=101, title="✳ claude-tab-1", clipboard_seq=72, key_down_count=9)
+
+        def _deliver_b(txt, *a, **kw):
+            attempts_b.append(st_b["phase"])
+            if st_b["phase"] != "tab1":
+                return "wrong_target"
+            delivered_b.append(txt)
+            return "pasted"
+
+        ctrl_b = self._make_controller(
+            probe_fn=_probe_b, deliver_fn=_deliver_b, on_pasted_after=lambda *a: done_b.set(),
+            log_fn=logs_b.append, poll_interval_sec=0.008, settle_sec=0.015,
+        )
+        try:
+            gb = ctrl_b.bump_generation("rec")
+            self.assertTrue(ctrl_b.try_arm(capture_gen=gb, origin_win=win_b, text="spinner case B", seq_id=22, clipboard_seq=72, shim_instance_id=1, timeout_sec=60))
+            st_b["phase"] = "tab2"
+            self.assertTrue(enough_b.wait(timeout=1.5))
+            self.assertTrue(ctrl_b.is_armed())
+            self.assertEqual(attempts_b, ["tab2"])
+            wt_logs_b = [ln for ln in logs_b if "wrong_target" in ln]
+            self.assertEqual(len(wt_logs_b), 1)
+            self.assertIn("retries=1/8, mode=same_window_away, parked=false", wt_logs_b[0])
+            st_b["phase"] = "tab1"
+            self.assertTrue(done_b.wait(timeout=1.5))
+            self.assertEqual(delivered_b, ["spinner case B"])
+            self.assertEqual(attempts_b, ["tab2", "tab1"])
+        finally:
+            ctrl_b.close()
+
+        # Case C: identical normalized title differing only by spinner or spinner-only title refuses try_arm;
+        # AND returning from Safari to a wrong tab whose normalized title matches origin immediately parks
+        # (parked=true, reason=title_indistinguishable) with zero further deliver_fn calls across spinner ticks!
+        win_same = _ghostty_win(title="⠋ shared-agent", raw_ax_title="⠋ shared-agent")
+        for idx, probe_title in enumerate(("⠸ shared-agent", "⠋"), start=23):
+            c_refuse = self._make_controller(
+                probe_fn=lambda *a, _t=probe_title, _i=idx, **kw: _probe_res(
+                    bundle_id="com.mitchellh.ghostty", hwnd=101, title=_t, clipboard_seq=50 + _i
+                )
+            )
+            try:
+                g = c_refuse.bump_generation("rec")
+                self.assertFalse(c_refuse.try_arm(capture_gen=g, origin_win=win_same, text="refuse", seq_id=idx, clipboard_seq=50 + idx, shim_instance_id=1, timeout_sec=60))
+            finally:
+                c_refuse.close()
+
+        st_c = {"phase": "safari", "polls": 0}
+        attempts_c: list[str] = []; logs_c: list[str] = []
+        parked_c, polls_after_park_c = threading.Event(), threading.Event()
+
+        def _probe_c(*a, **kw):
+            if st_c["phase"] == "safari":
+                return _probe_res(bundle_id="com.apple.Safari", hwnd=0, title="", clipboard_seq=75, key_down_count=5)
+            sp = spinners[(st_c["polls"] + 3) % len(spinners)]
+            st_c["polls"] += 1
+            if parked_c.is_set() and st_c["polls"] >= 12:
+                polls_after_park_c.set()
+            return _probe_res(bundle_id="com.mitchellh.ghostty", hwnd=101, title=f"{sp} shared-agent", clipboard_seq=75, key_down_count=5)
+
+        def _log_c(msg: str) -> None:
+            logs_c.append(msg)
+            if "reason=title_indistinguishable" in msg:
+                parked_c.set()
+
+        ctrl_c = self._make_controller(
+            probe_fn=_probe_c,
+            deliver_fn=lambda *a, **kw: (attempts_c.append("wrong"), "wrong_target")[1],
+            log_fn=_log_c, poll_interval_sec=0.008, settle_sec=0.0,
+        )
+        try:
+            gc = ctrl_c.bump_generation("rec")
+            self.assertTrue(ctrl_c.try_arm(capture_gen=gc, origin_win=win_same, text="park immediately", seq_id=25, clipboard_seq=75, shim_instance_id=1, timeout_sec=60))
+            st_c["phase"] = "wrong_same_title"
+            self.assertTrue(parked_c.wait(timeout=1.5), msg=f"logs_c={logs_c!r}")
+            self.assertTrue(polls_after_park_c.wait(timeout=1.5))
+            self.assertTrue(ctrl_c.is_armed())
+            self.assertEqual(attempts_c, ["wrong"])
+            wt_c = [ln for ln in logs_c if "wrong_target" in ln]
+            self.assertEqual(len(wt_c), 1)
+            self.assertIn("retries=1/8, mode=same_window_away, parked=true, reason=title_indistinguishable", wt_c[0])
+        finally:
+            ctrl_c.close()
+
+    def test_settle_title_switch_back_to_spinner_variant_of_away_tab_aborts_delivery(self) -> None:
+        win = _ghostty_win(title="✳ tab-A", raw_ax_title="✳ tab-A")
+        step = {"n": 0}
+        delivered: list[str] = []; logs: list[str] = []
+
+        def _probe(*a, **kw):
+            step["n"] += 1
+            if step["n"] == 1:
+                return _probe_res(bundle_id="com.mitchellh.ghostty", hwnd=101, title="⠋ tab-B", clipboard_seq=79, key_down_count=4)
+            if step["n"] == 2:
+                return _probe_res(bundle_id="com.mitchellh.ghostty", hwnd=101, title="✳ tab-A", clipboard_seq=79, key_down_count=4)
+            # During settle, user switched back to wrong tab-B whose spinner ticked from ⠋ to ⠹!
+            return _probe_res(bundle_id="com.mitchellh.ghostty", hwnd=101, title="⠹ tab-B", clipboard_seq=79, key_down_count=4)
+
+        ctrl = self._make_controller(
+            probe_fn=_probe,
+            deliver_fn=lambda txt, *a, **kw: (delivered.append(txt), "pasted")[1],
+            log_fn=logs.append, poll_interval_sec=0.008, settle_sec=0.015,
+        )
+        try:
+            g = ctrl.bump_generation("rec")
+            self.assertTrue(ctrl.try_arm(capture_gen=g, origin_win=win, text="never paste on away tab", seq_id=29, clipboard_seq=79, shim_instance_id=1, timeout_sec=60))
+            deadline = time.monotonic() + 1.5
+            while (ctrl.is_armed() or not any("deferred_paste disarmed" in ln for ln in logs)) and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertFalse(ctrl.is_armed())
+            self.assertEqual(delivered, [])
+            disarm_lines = [ln for ln in logs if "deferred_paste disarmed" in ln]
+            self.assertEqual(disarm_lines, ["deferred_paste disarmed (seq=29, reason=focus_changed)"])
+        finally:
+            ctrl.close()
+
+    def test_inflight_concurrent_invalidation_emits_single_terminal_log(self) -> None:
+        win = _ghostty_win()
+        cases = (
+            ("cancel_before_commit", "cancel", "respect_pre_commit", "disarmed", "reason=manual_cancel"),
+            ("pasted_during_cancel", "cancel", "pasted", "delivered", "target=Ghostty"),
+            ("pasted_during_new_recording", "new_recording", "pasted", "delivered", "target=Ghostty"),
+            ("pasted_during_shutdown", "shutdown", "pasted", "delivered", "target=Ghostty"),
+            ("aborted_during_cancel", "cancel", "aborted", "disarmed", "reason=manual_cancel"),
+            ("aborted_during_new_recording", "new_recording", "aborted", "disarmed", "reason=new_recording"),
+            ("aborted_during_shutdown", "shutdown", "aborted", "disarmed", "reason=close"),
+        )
+        for name, trigger, deliver_mode, expected_kind, expected_frag in cases:
+            with self.subTest(case=name):
+                in_deliver = threading.Event()
+                release_deliver = threading.Event()
+                terminal_evt = threading.Event()
+                logs: list[str] = []
+                phase = {"in_origin": False}
+
+                def _probe(*a, _ph=phase, **kw):
+                    if not _ph["in_origin"]:
+                        return _probe_res(bundle_id="com.apple.Safari", hwnd=0, clipboard_seq=88, key_down_count=3)
+                    return _probe_res(bundle_id="com.mitchellh.ghostty", hwnd=101, clipboard_seq=88, key_down_count=3)
+
+                def _deliver(*a, pre_commit_check=None, _dm=deliver_mode, _in=in_deliver, _rel=release_deliver, **kw):
+                    _in.set()
+                    _rel.wait(timeout=2.0)
+                    if _dm == "respect_pre_commit":
+                        return "pasted" if (pre_commit_check is not None and pre_commit_check()) else "aborted"
+                    return _dm
+
+                def _log(msg: str, _logs=logs, _ev=terminal_evt) -> None:
+                    _logs.append(msg)
+                    if "deferred_paste delivered" in msg or "deferred_paste disarmed" in msg:
+                        _ev.set()
+
+                ctrl = self._make_controller(
+                    probe_fn=_probe, deliver_fn=_deliver, log_fn=_log,
+                    poll_interval_sec=0.008, settle_sec=0.0,
+                )
+                try:
+                    g = ctrl.bump_generation("rec")
+                    self.assertTrue(ctrl.try_arm(capture_gen=g, origin_win=win, text="race test", seq_id=61, clipboard_seq=88, shim_instance_id=1, timeout_sec=60))
+                    phase["in_origin"] = True
+                    self.assertTrue(in_deliver.wait(timeout=1.5))
+                    if trigger == "cancel":
+                        self.assertTrue(ctrl.cancel_matching(61, reason="cancel"))
+                    elif trigger == "new_recording":
+                        ctrl.bump_generation("new_recording")
+                    else:
+                        ctrl.shutdown()
+                    # External invalidation MUST NOT emit a premature disarmed log while in-flight!
+                    self.assertEqual([ln for ln in logs if "disarmed" in ln or "delivered" in ln], [])
+                    release_deliver.set()
+                    self.assertTrue(terminal_evt.wait(timeout=1.5), msg=f"case={name} logs={logs!r}")
+                    ctrl.close()
+                    term_lines = [ln for ln in logs if "deferred_paste delivered" in ln or "deferred_paste disarmed" in ln]
+                    self.assertEqual(len(term_lines), 1, msg=f"case={name} logs={logs!r}")
+                    self.assertIn(f"deferred_paste {expected_kind} (seq=61", term_lines[0])
+                    self.assertIn(expected_frag, term_lines[0])
+                finally:
+                    release_deliver.set()
+                    ctrl.close()
+
+    def test_lifecycle_logs_cover_reasons_anti_spam_and_zero_privacy_leak(self) -> None:
+        secret_speech = "SECRET_SPEECH_DO_NOT_LOG_9911"
+        secret_raw_title = "PRIVATE_RAW_AX_TITLE_8822"
+        secret_title = "PRIVATE_POLLUTED_TITLE_7733"
+        secret_socket = "/tmp/private-tmux-sock-6644/default"
+
+        # 1) Exact elapsed_ms sampled immediately when deliver_fn returns "pasted" (before on_pasted_locked),
+        #    tmux target label, zero privacy leak, and no disarm log when idle.
+        logs_tmux: list[str] = []
+        done_tmux = threading.Event()
+        mono_tmux = {"t": 100.0}
+        phase_tmux = {"in_origin": False}
+        tmux_win = _terminal_tmux_win(
+            title=secret_title, raw_ax_title=secret_raw_title, tmux_socket=secret_socket, tmux_pane="%9"
+        )
+
+        def _probe_tmux(*a, **kw):
+            if not phase_tmux["in_origin"]:
+                return _probe_res(bundle_id="com.apple.Safari", hwnd=0, title="Safari Private", clipboard_seq=81, key_down_count=2)
+            return _probe_res(bundle_id="com.apple.Terminal", hwnd=202, title=secret_raw_title, clipboard_seq=81, key_down_count=2)
+
+        def _deliver_tmux(*a, **kw):
+            mono_tmux["t"] = 100.5  # exact 500ms after arming at 100.0
+            return "pasted"
+
+        ctrl_tmux = self._make_controller(
+            probe_fn=_probe_tmux,
+            deliver_fn=_deliver_tmux,
+            on_pasted_locked=lambda: mono_tmux.__setitem__("t", 105.0),  # post-delivery drift must NOT skew elapsed_ms!
+            on_pasted_after=lambda *a: done_tmux.set(),
+            log_fn=logs_tmux.append,
+            clock_fn=lambda: mono_tmux["t"],
+            poll_interval_sec=0.01,
+            settle_sec=0.0,
+        )
+        try:
+            g = ctrl_tmux.bump_generation("new_recording")
+            self.assertEqual(logs_tmux, [])
+            self.assertTrue(ctrl_tmux.try_arm(capture_gen=g, origin_win=tmux_win, text=secret_speech, seq_id=31, clipboard_seq=81, shim_instance_id=1, timeout_sec=45))
+            phase_tmux["in_origin"] = True
+            self.assertTrue(done_tmux.wait(timeout=1.5))
+            self.assertEqual(
+                logs_tmux,
+                [
+                    "deferred_paste armed (seq=31, target=tmux, timeout_sec=45, mode=away)",
+                    "deferred_paste delivered (seq=31, target=tmux, elapsed_ms=500)",
+                ],
+            )
+            joined_tmux = "\n".join(logs_tmux)
+            for forbidden in (secret_speech, secret_raw_title, secret_title, secret_socket, "%9", "Safari Private"):
+                self.assertNotIn(forbidden, joined_tmux)
+        finally:
+            ctrl_tmux.close()
+
+        # 2) Disarm reasons matrix (probe_failed, clipboard_changed, paste_shortcut, expired, key_activity,
+        #    aborted, manual_cancel, generation_bumped, close) — each emits strictly ONE disarmed log!
+        win_g = _ghostty_win(title=secret_title, raw_ax_title=secret_raw_title)
+        for scenario in (
+            "clipboard_changed", "paste_shortcut", "probe_failed", "expired",
+            "key_activity", "aborted", "manual_cancel", "generation_bumped", "close",
+        ):
+            with self.subTest(disarm_reason=scenario):
+                logs: list[str] = []
+                step = {"n": 0}
+                wall_t = {"t": 1000.0}
+                mono_t = {"t": 50.0}
+
+                def _probe(*a, _sc=scenario, _st=step, **kw):
+                    _st["n"] += 1
+                    if _st["n"] == 1:
+                        return _probe_res(bundle_id="com.apple.Safari", hwnd=0, clipboard_seq=90, key_down_count=5, paste_shortcut_seq=2)
+                    if _sc == "clipboard_changed":
+                        return _probe_res(bundle_id="com.apple.Safari", hwnd=0, clipboard_seq=91, key_down_count=5, paste_shortcut_seq=2)
+                    if _sc == "paste_shortcut":
+                        return _probe_res(bundle_id="com.apple.Safari", hwnd=0, clipboard_seq=90, key_down_count=5, paste_shortcut_seq=3)
+                    if _sc == "probe_failed":
+                        return None
+                    if _sc == "key_activity":
+                        kd = 5 if _st["n"] == 2 else 6
+                        return _probe_res(bundle_id="com.mitchellh.ghostty", hwnd=101, clipboard_seq=90, key_down_count=kd, paste_shortcut_seq=2)
+                    if _sc == "aborted":
+                        return _probe_res(bundle_id="com.mitchellh.ghostty", hwnd=101, clipboard_seq=90, key_down_count=5, paste_shortcut_seq=2)
+                    return _probe_res(bundle_id="com.apple.Safari", hwnd=0, clipboard_seq=90, key_down_count=5, paste_shortcut_seq=2)
+
+                ctrl = self._make_controller(
+                    probe_fn=_probe, deliver_fn=lambda *a, **kw: "aborted", log_fn=logs.append,
+                    clock_fn=(lambda: mono_t["t"]) if scenario == "expired" else time.monotonic,
+                    wall_clock_fn=(lambda: wall_t["t"]) if scenario == "expired" else time.time,
+                    poll_interval_sec=0.01, settle_sec=0.015 if scenario == "key_activity" else 0.0,
+                )
+                try:
+                    g = ctrl.bump_generation("rec")
+                    self.assertTrue(ctrl.try_arm(capture_gen=g, origin_win=win_g, text=secret_speech, seq_id=41, clipboard_seq=90, shim_instance_id=1, paste_shortcut_seq=2, timeout_sec=60))
+                    if scenario == "expired":
+                        wall_t["t"] = 2000.0
+                    elif scenario == "manual_cancel":
+                        self.assertTrue(ctrl.cancel_matching(41, reason="cancel"))
+                    elif scenario == "generation_bumped":
+                        ctrl.bump_generation("")
+                    elif scenario == "close":
+                        ctrl.close()
+                    deadline = time.monotonic() + 1.5
+                    while (ctrl.is_armed() or not any("deferred_paste disarmed" in ln for ln in logs)) and time.monotonic() < deadline:
+                        time.sleep(0.01)
+                    disarm_lines = [ln for ln in logs if "deferred_paste disarmed" in ln]
+                    self.assertEqual(disarm_lines, [f"deferred_paste disarmed (seq=41, reason={scenario})"])
+                    joined = "\n".join(logs)
+                    for forbidden in (secret_speech, secret_raw_title, secret_title):
+                        self.assertNotIn(forbidden, joined)
+                finally:
+                    ctrl.close()
+
+        # 3) wrong_target anti-spam & parked stop: cycling through distinct wrong tabs hits retry_limit=8,
+        #    emits ONLY 2 wrong_target logs, and stops calling deliver_fn once parked!
+        logs_wt: list[str] = []
+        wt_state = {"i": 0, "pending_reprobe": False, "advance_next": False, "deliver_calls": 0}
+        parked_evt = threading.Event()
+
+        def _probe_wt(*a, **kw):
+            if wt_state["i"] == 0:
+                return _probe_res(bundle_id="com.apple.Safari", hwnd=0, title="", clipboard_seq=95, key_down_count=3)
+            if wt_state["pending_reprobe"]:
+                wt_state["pending_reprobe"] = False
+                wt_state["advance_next"] = True
+            elif wt_state["advance_next"]:
+                wt_state["advance_next"] = False
+                wt_state["i"] += 1
+            return _probe_res(bundle_id="com.mitchellh.ghostty", hwnd=101, title=f"PRIVATE_WRONG_TAB_{wt_state['i']}", clipboard_seq=95, key_down_count=3)
+
+        def _deliver_wt(*a, **kw):
+            wt_state["deliver_calls"] += 1
+            wt_state["pending_reprobe"] = True
+            return "wrong_target"
+
+        def _log_wt(msg: str) -> None:
+            logs_wt.append(msg)
+            if "reason=retry_limit" in msg:
+                parked_evt.set()
+
+        ctrl_wt = self._make_controller(
+            probe_fn=_probe_wt, deliver_fn=_deliver_wt, log_fn=_log_wt,
+            poll_interval_sec=0.006, settle_sec=0.0,
+        )
+        try:
+            g = ctrl_wt.bump_generation("rec")
+            self.assertTrue(ctrl_wt.try_arm(capture_gen=g, origin_win=win_g, text=secret_speech, seq_id=55, clipboard_seq=95, shim_instance_id=1, timeout_sec=60))
+            wt_state["i"] = 1
+            self.assertTrue(parked_evt.wait(timeout=2.0), msg=f"logs_wt={logs_wt!r}")
+            calls_at_park = wt_state["deliver_calls"]
+            self.assertEqual(calls_at_park, DeferredPasteController.MAX_WRONG_TARGET_TITLE_RETRIES + 1)
+            time.sleep(0.05)
+            self.assertEqual(wt_state["deliver_calls"], calls_at_park)
+            wt_lines = [ln for ln in logs_wt if "deferred_paste wrong_target" in ln]
+            self.assertEqual(
+                wt_lines,
+                [
+                    "deferred_paste wrong_target (seq=55, target=Ghostty, retries=1/8, mode=same_window_away, parked=false)",
+                    "deferred_paste wrong_target (seq=55, target=Ghostty, retries=8/8, mode=same_window_away, parked=true, reason=retry_limit)",
+                ],
+            )
+            self.assertNotIn("PRIVATE_WRONG_TAB_", "\n".join(logs_wt))
+            self.assertNotIn(secret_raw_title, "\n".join(logs_wt))
+        finally:
+            ctrl_wt.close()
 
 
 class TestMacOSPlatformDeferredPaste(unittest.TestCase):
@@ -1777,6 +2183,62 @@ class TestDaemonDeferredPasteIntegration(unittest.TestCase):
                 self.assertFalse(d._deferred_paste.is_armed())
             finally:
                 d.close()
+
+    def test_daemon_log_timestamps_and_deferred_paste_privacy_and_diag_schema(self) -> None:
+        ts_re = re.compile(r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d{3} \[agent-voice-input\] INFO: ")
+        secret_speech = "CONFIDENTIAL_USER_UTTERANCE_12345"
+        secret_title = "SECRET_WINDOW_TITLE_67890"
+        with tempfile.TemporaryDirectory() as td:
+            win = _ghostty_win(title=secret_title, raw_ax_title=secret_title)
+            out = PasteOutcome(False, True, "focus_changed", "Safari", clipboard_seq=10, shim_instance_id=2)
+            d, plat = self._make_daemon(td, timeout_sec=60, outcome=out)
+            stderr_buf = io.StringIO()
+            try:
+                with mock.patch("sys.stderr", stderr_buf):
+                    # 1) Arm & deliver -> timestamped armed + delivered logs (zero speech/title)
+                    gen1 = d._deferred_paste.bump_generation("rec")
+                    t1 = _QueuedUtterance(seq_id=1, raw_wav=b"", audio_source="mic", origin_win=win, deferred_gen=gen1)
+                    d._deliver_for_utterance(t1, secret_speech, win)
+                    self.assertTrue(t1.deferred_armed)
+                    st = _Stage1State(t_total0=time.monotonic(), queue_wait_ms=0, win=win)
+                    d._publish_utterance_outcome(
+                        t1, st, ({"seq_id": 1, "pasted": False, "clipboard": True, "paste_reason": "focus_changed"}, "copied", 5000, "")
+                    )
+                    plat.probe_state = _probe_res(bundle_id="com.mitchellh.ghostty", hwnd=101, clipboard_seq=10, key_down_count=1)
+                    self.assertTrue(plat.direct_done.wait(timeout=1.5))
+                    deadline = time.monotonic() + 1.0
+                    while "deferred_paste delivered" not in stderr_buf.getvalue() and time.monotonic() < deadline:
+                        time.sleep(0.01)
+
+                    # 2) Arm & disarm via session_inactive -> timestamped disarmed log
+                    plat.probe_state = _probe_res(bundle_id="com.apple.Safari", hwnd=0, clipboard_seq=10, key_down_count=1)
+                    gen2 = d._deferred_paste.bump_generation("rec")
+                    t2 = _QueuedUtterance(seq_id=2, raw_wav=b"", audio_source="mic", origin_win=win, deferred_gen=gen2)
+                    d._deliver_for_utterance(t2, secret_speech, win)
+                    self.assertTrue(t2.deferred_armed)
+                    d._on_platform_event({"event": "session_inactive"}, wait=True)
+                    self.assertFalse(d._deferred_paste.is_armed())
+            finally:
+                d.close()
+
+            raw_logs = stderr_buf.getvalue()
+            lines = [ln for ln in raw_logs.splitlines() if ln.strip()]
+            self.assertGreaterEqual(len(lines), 4, msg=f"unexpected stderr logs: {raw_logs!r}")
+            for ln in lines:
+                self.assertRegex(ln, ts_re)
+            self.assertTrue(any("deferred_paste armed (seq=1, target=Ghostty, timeout_sec=60, mode=away)" in ln for ln in lines))
+            self.assertTrue(any("deferred_paste delivered (seq=1, target=Ghostty, elapsed_ms=" in ln for ln in lines))
+            self.assertTrue(any("deferred_paste disarmed (seq=2, reason=session_inactive)" in ln for ln in lines))
+            self.assertNotIn(secret_speech, raw_logs)
+            self.assertNotIn(secret_title, raw_logs)
+            # diag.jsonl keeps strict one-row-per-utterance schema (zero deferred_paste event rows injected)
+            diag_rows = [
+                json.loads(ln)
+                for ln in (Path(td) / "rt" / "diag.jsonl").read_text(encoding="utf-8").splitlines()
+                if ln.strip()
+            ]
+            self.assertEqual(len(diag_rows), 1)
+            self.assertEqual(diag_rows[0]["seq_id"], 1)
 
 
 if __name__ == "__main__":

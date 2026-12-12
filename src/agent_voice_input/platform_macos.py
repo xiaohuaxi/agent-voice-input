@@ -59,6 +59,7 @@ from .platform_common import (
     invoke_same_window_verifier,
     invoke_silence_alert_callback,
     make_once_commit_guard,
+    normalize_title_for_drift,
 )
 from .session_ctx import SessionTracker
 from .session_discovery import (
@@ -140,10 +141,7 @@ def read_mac_shim_source(swift_source: Path = MAC_SHIM_DIR) -> str:
 SOUND_MAP = {"start": "Tink.aiff", "stop": "Pop.aiff", "focus": "Glass.aiff", "error": "Basso.aiff"}
 
 _APPLE_SEP = "\x1f"
-_SPINNER_PREFIX_RE = re.compile(r"^[\u2800-\u28ff✳✢✶✻✽·•\s]+")
-_SPINNER_INLINE_RE = re.compile(r"[\u2800-\u28ff✳✢✶✻✽]+\s*")
 _TERM_DIM_RE = re.compile(r"\s*(?:[—–-]|\s)\s*\d+\s*[×x]\s*\d+(?=\s|$)")
-_MULTI_WS_RE = re.compile(r"\s+")
 _AVF_AUDIO_DEV_RE = re.compile(r"\[(\d+)\]\s+(.+?)\s*$")
 _OSA_CODE_RE = re.compile(r"\((-?\d+)\)")
 
@@ -762,10 +760,7 @@ def run_macos_key_test(
     return stream_key_test_proc(cmd, env=os.environ if env is None else env)
 
 
-def _normalize_title_for_drift(title: str) -> str:
-    cleaned = _SPINNER_PREFIX_RE.sub("", title.strip())
-    cleaned = _SPINNER_INLINE_RE.sub("", cleaned)
-    return _MULTI_WS_RE.sub(" ", cleaned).strip()
+_normalize_title_for_drift = normalize_title_for_drift
 
 
 def _normalize_tmux_title_for_drift(title: str) -> str:
