@@ -40,11 +40,9 @@ PRIOR_BOUNDARY_TRUNC_MIN_CHARS = 200
 COMPACTION_THIN_CHARS = 6000
 COMPACTION_RESCUE_MAX_CHARS = 40000
 COLD_START_SWEET_MIN_TURNS = 4
-COLD_START_SWEET_MIN_CHARS = 3000
 COLD_START_FALLBACK_MIN_CHARS = 1000
 COLD_START_TOP_K = 5
 COLD_START_CODEX_SCAN_LIMIT = 100
-COLD_START_AGY_SCAN_LIMIT = 48
 COLD_START_CLAUDE_PROJ_SCAN_LIMIT = 64
 COLD_START_MAX_ENTRIES_PER_SOURCE = 16384
 COLD_START_MAX_META_BYTES = 8 * 1024 * 1024
@@ -1008,10 +1006,14 @@ def _resolve_safe_transcript_path(
     return real_p
 
 
-def _readlink_clean(path: Path) -> str:
+def _readlink_clean(path: Path, *, io_err_out: list[bool] | None = None) -> str:
     try:
         t = os.readlink(path)
+    except FileNotFoundError:
+        return ""
     except OSError:
+        if io_err_out is not None:
+            io_err_out.append(True)
         return ""
     return "" if t.endswith(" (deleted)") else t
 
@@ -1502,6 +1504,299 @@ def _is_flock_held(lock_path: Path) -> bool:
                 pass
 
 
+def _parse_remote_record_pid_checked(rec: Mapping[str, Any]) -> tuple[int, bool]:
+    """Return ``(pid, malformed)`` for ``agent_pid`` / legacy ``pid`` (rejecting ``bool``)."""
+    for key in ("agent_pid", "pid"):
+        raw = rec.get(key)
+        if raw is None:
+            continue
+        if isinstance(raw, bool):
+            return 0, True
+        if isinstance(raw, int):
+            if raw > 0:
+                return raw, False
+            if raw < 0:
+                return 0, True
+            continue
+        if isinstance(raw, str):
+            s = raw.strip()
+            if not s:
+                continue
+            if s.isascii() and s.isdigit():
+                if int(s) > 0:
+                    return int(s), False
+                continue
+        return 0, True
+    return 0, False
+
+
+def _probe_path_state(
+    path: str | Path, *, want_dir: bool = False, allow_symlink: bool = True
+) -> str:
+    """Return ``"ok"``, ``"missing"``, or ``"invalid"`` via explicit ``lstat``/``stat``."""
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return "missing"
+    except OSError:
+        return "invalid"
+    if stat.S_ISLNK(st.st_mode):
+        if not allow_symlink:
+            return "invalid"
+        try:
+            st = os.stat(path)
+        except OSError:
+            return "invalid"
+    return "ok" if (stat.S_ISDIR(st.st_mode) if want_dir else stat.S_ISREG(st.st_mode)) else "invalid"
+
+
+def _resolve_agy_brain_sid_dir(
+    home: Path, sid: str, *, wsl: bool = False, preserve_case: bool = False
+) -> tuple[str, str]:
+    """Validate ``brain/<sid>`` under ``home``; forbid symlinked ``brain/<sid>``, allow root symlinks."""
+    if not isinstance(sid, str):
+        return "invalid", ""
+    sid_seg = sid if preserve_case else sid.strip().lower()
+    if not sid_seg or any(ch in sid_seg for ch in ("\x00", "/", "\\")) or sid_seg in (".", ".."):
+        return "invalid", ""
+    cur = home
+    for seg in (".gemini", "antigravity-cli", "brain"):
+        cur = cur / seg
+        if wsl and not _safe_realpath(str(cur), wsl=True):
+            return "invalid", ""
+        st = _probe_path_state(cur, want_dir=True)
+        if st == "invalid":
+            return "invalid", ""
+        if st == "missing":
+            rb = _safe_realpath(str(home / ".gemini" / "antigravity-cli" / "brain"), wsl=wsl)
+            return ("missing", _normalize_cwd(os.path.join(rb, sid_seg))) if rb else ("invalid", "")
+    rb = _safe_realpath(str(cur), wsl=wsl)
+    if not rb:
+        return "invalid", ""
+    exp = _normalize_cwd(os.path.join(rb, sid_seg))
+    st_sid = _probe_path_state(cur / sid_seg, want_dir=True, allow_symlink=False)
+    if st_sid != "ok":
+        return st_sid, (exp if st_sid == "missing" else "")
+    return ("exists", exp) if _safe_realpath(str(cur / sid_seg), wsl=wsl) == exp else ("invalid", "")
+
+
+def _resolve_agy_prior_transcript(home: Path, cid: str, *, wsl: bool = False) -> str:
+    """Resolve an existing ``agy`` prior transcript strictly owned by real ``brain/<cid>``."""
+    sid_st, exp_real = _resolve_agy_brain_sid_dir(home, cid, wsl=wsl, preserve_case=True)
+    if sid_st != "exists" or not exp_real:
+        return ""
+    tp = _resolve_agy_transcript_path(home, cid, wsl=wsl)
+    safe_tp = _resolve_safe_transcript_path("agy", tp, home, wsl=wsl) if tp is not None else ""
+    return safe_tp if (safe_tp and safe_tp.startswith(exp_real.rstrip("/") + "/")) else ""
+
+
+def _is_missing_path_safely_under(raw_p: str, expected_root_real: str) -> bool:
+    if not raw_p or not expected_root_real or not os.path.isabs(raw_p) or ".." in Path(raw_p).parts:
+        return False
+    cur = Path(raw_p).parent
+    while True:
+        st = _probe_path_state(cur, want_dir=True)
+        if st == "ok":
+            break
+        if st == "invalid" or cur.parent == cur:
+            return False
+        cur = cur.parent
+    real_raw = _safe_realpath(raw_p)
+    return bool(real_raw and real_raw.startswith(expected_root_real.rstrip("/") + "/"))
+
+
+def _validate_remote_agy_transcript(home: Path, sid: str, raw_p: str = "") -> tuple[bool, str]:
+    """Validate canonical or registered ``agy`` transcript for ``sid``; returns ``(ok, safe_path)``."""
+    sid_st, exp_real = _resolve_agy_brain_sid_dir(home, sid)
+    if sid_st == "invalid" or not exp_real:
+        return False, ""
+    sid_pfx = exp_real.rstrip("/") + "/"
+
+    def _check_file(cand: str | Path) -> tuple[bool, str | None]:
+        fst = _probe_path_state(cand)
+        if fst == "missing":
+            return True, None
+        if fst == "invalid":
+            return False, None
+        safe_p = _resolve_safe_transcript_path("agy", cand, home)
+        if not safe_p or not safe_p.startswith(sid_pfx):
+            return False, None
+        io_err: list[bool] = []
+        return (False, None) if (_is_agy_subagent(safe_p, io_err_out=io_err) or io_err) else (True, safe_p)
+
+    canon_p = ""
+    if sid_st == "exists":
+        cur_dir = Path(exp_real)
+        logs_ok = True
+        for seg in (".system_generated", "logs"):
+            cur_dir = cur_dir / seg
+            st = _probe_path_state(cur_dir, want_dir=True)
+            if st == "missing":
+                logs_ok = False
+                break
+            real_sub = _safe_realpath(str(cur_dir)) if st == "ok" else ""
+            if not real_sub or not (real_sub == exp_real or real_sub.startswith(sid_pfx)):
+                return False, ""
+        if logs_ok:
+            for fname in ("transcript_full.jsonl", "transcript.jsonl"):
+                ok_f, safe_p = _check_file(cur_dir / fname)
+                if not ok_f:
+                    return False, ""
+                if safe_p is not None:
+                    canon_p = safe_p
+                    break
+
+    if raw_p:
+        if "\x00" in raw_p or not raw_p.endswith(".jsonl"):
+            return False, ""
+        if canon_p and _probe_path_state(raw_p) == "ok" and _safe_realpath(raw_p) == canon_p:
+            return True, canon_p
+        ok_f, safe_p = _check_file(raw_p)
+        if not ok_f:
+            return False, ""
+        if safe_p is not None:
+            return True, canon_p or safe_p
+        if not _is_missing_path_safely_under(raw_p, exp_real):
+            return False, ""
+    return True, canon_p
+
+
+def _inspect_remote_agy_lock(
+    home: Path, proc_root: Path, cid: str, owner_pid: int = 0
+) -> str:
+    """Verify remote ``agy`` presence lock ownership for ``cid`` and ``owner_pid``."""
+    if not isinstance(cid, str) or isinstance(owner_pid, bool) or not isinstance(owner_pid, int) or owner_pid < 0:
+        return "invalid"
+    cid_low = cid.strip().lower()
+    if not cid_low or any(ch in cid_low for ch in ("\x00", "/", "\\")) or cid_low in (".", ".."):
+        return "invalid"
+    # Pre-reject subagent / escaping / unreadable transcripts before missing-lock checks.
+    if not _validate_remote_agy_transcript(home, cid_low)[0]:
+        return "invalid"
+
+    presence_dir = home / ".gemini" / "antigravity-cli" / "presence"
+    lock_cand = presence_dir / f"{cid_low}.lock"
+    try:
+        lst = os.lstat(lock_cand)
+    except FileNotFoundError:
+        return "lock_released"
+    except NotADirectoryError:
+        return "invalid"
+    except OSError:
+        return "owner_unverified"
+    if stat.S_ISLNK(lst.st_mode) or not stat.S_ISREG(lst.st_mode):
+        return "invalid"
+    real_presence = _safe_realpath(str(presence_dir))
+    expected_lock_real = _safe_realpath(str(lock_cand))
+    if not real_presence or expected_lock_real != _normalize_cwd(os.path.join(real_presence, f"{cid_low}.lock")):
+        return "invalid"
+
+    if proc_root.is_dir() and owner_pid > 0:
+        pid_dir = proc_root / str(owner_pid)
+        if not pid_dir.exists():
+            return "lock_released"
+        cli_k = _classify_proc_cli(pid_dir)
+        if cli_k != "agy":
+            if cli_k is None:
+                try:
+                    (pid_dir / "comm").read_bytes()
+                except FileNotFoundError:
+                    return "lock_released"
+                except OSError:
+                    return "owner_unverified"
+            return "lock_released"
+        fd_dir = pid_dir / "fd"
+        try:
+            fd_names = os.listdir(fd_dir)
+        except FileNotFoundError:
+            return "lock_released"
+        except OSError:
+            return "owner_unverified"
+        fd_io_err: list[bool] = []
+        for fn in fd_names:
+            t = _readlink_clean(fd_dir / fn, io_err_out=fd_io_err)
+            if (
+                t and t.endswith(".lock") and "/presence/" in t.replace("\\", "/")
+                and _is_path_under_dir(t, presence_dir) and _safe_realpath(t) == expected_lock_real
+            ):
+                return "valid"
+        return "owner_unverified" if fd_io_err else "lock_released"
+
+    # Deliberate exception: legacy records with owner_pid == 0 or non-/proc remote hosts
+    # cannot inspect /proc/<pid>/fd, so fall back to non-blocking flock presence check.
+    return "valid" if _is_flock_held(lock_cand) else "lock_released"
+
+
+def _validate_remote_registry_entry(
+    c: str,
+    sid: str,
+    rec: Mapping[str, Any],
+    home: Path,
+    proc_root: Path,
+    codex_names: Mapping[str, str],
+    *,
+    matched_by: str,
+    pane_pids: set[int] | None = None,
+) -> tuple[dict[str, Any] | None, str, int]:
+    """Validate one trusted registry record; returns ``(candidate, agy_reject_reason, agy_released_pid)``."""
+    has_proc = proc_root.is_dir()
+    rpid, pid_malformed = _parse_remote_record_pid_checked(rec)
+    raw_p = str(rec.get("jsonl_path") or rec.get("transcript_path") or "").strip()
+    rcwd = _normalize_cwd(str(rec.get("cwd") or ""))
+    if c == "agy":
+        if pid_malformed:
+            return None, "hard_reject", 0
+        if pane_pids is not None and (rpid <= 0 or rpid not in pane_pids):
+            return None, "", 0
+        lock_status = _inspect_remote_agy_lock(home, proc_root, sid, rpid)
+        if lock_status != "valid":
+            if lock_status in ("owner_unverified", "invalid"):
+                return None, "hard_reject", 0
+            if raw_p and not _validate_remote_agy_transcript(home, sid, raw_p)[0]:
+                return None, "hard_reject", 0
+            if rpid > 0 and has_proc and _classify_proc_cli(proc_root / str(rpid)) == "agy":
+                return None, "lock_released", rpid
+            return None, "", 0
+        ok_tp, safe_p = _validate_remote_agy_transcript(home, sid, raw_p)
+        if not ok_tp:
+            return None, "hard_reject", 0
+        proc_cwd = _normalize_cwd(_readlink_clean(proc_root / str(rpid) / "cwd")) if (rpid > 0 and has_proc) else ""
+        if safe_p:
+            raw_p, rcwd, jm_val = safe_p, (rcwd or proc_cwd or _extract_agy_cwd(safe_p)), _safe_mtime(safe_p)
+        else:
+            raw_p, rcwd = "", (rcwd or proc_cwd)
+            jm_val = _safe_mtime(home / ".gemini" / "antigravity-cli" / "presence" / f"{sid}.lock")
+    else:
+        if pid_malformed:
+            return None, "", 0
+        if pane_pids is not None:
+            if rpid <= 0 or rpid not in pane_pids or _classify_proc_cli(proc_root / str(rpid)) != c:
+                return None, "", 0
+        elif rpid > 0 and has_proc and _classify_proc_cli(proc_root / str(rpid)) != c:
+            return None, "", 0
+        raw_p = _resolve_safe_transcript_path(c, raw_p, home)
+        if not raw_p:
+            return None, "", 0
+        if os.path.getsize(raw_p) > 0:
+            ok_m, msid, mcwd = (
+                _read_codex_root_meta(raw_p) if c == "codex"
+                else _read_claude_root_meta(raw_p, allow_empty_or_meta_only=True)
+            )
+            if not ok_m or (msid and msid != sid):
+                return None, "", 0
+            rcwd = rcwd or mcwd
+        jm_val = _safe_mtime(raw_p)
+    try:
+        upd = float(rec.get("updated_at") or 0.0)
+    except (TypeError, ValueError):
+        upd = 0.0
+    return {
+        "cli": c, "session_id": sid, "jsonl_path": raw_p, "cwd": rcwd,
+        "matched_by": matched_by, "pts_mtime": upd, "jsonl_mtime": jm_val,
+        "thread_name": codex_names.get(sid, "") if c == "codex" else "",
+    }, "", 0
+
+
 def _load_codex_thread_names(home: Path, *, wsl: bool = False) -> dict[str, str]:
     out: dict[str, str] = {}
     idx = home / ".codex" / "session_index.jsonl"
@@ -1796,8 +2091,6 @@ def _scan_proc_candidates(
         return []
 
     cx_names = _load_codex_thread_names(home) if codex_names is None else codex_names
-    codex_root = home / ".codex"
-    agy_root = home / ".gemini"
     by_key: dict[str, dict[str, Any]] = {}
     claimed_claude: dict[str, int] | None = None
 
@@ -1842,18 +2135,21 @@ def _scan_proc_candidates(
                             by_key[key] = cand
 
         elif cli_k == "agy":
+            real_pres = _safe_realpath(str(home / ".gemini" / "antigravity-cli" / "presence"))
             for t in fds:
                 if (
                     t
                     and t.endswith(".lock")
                     and "/presence/" in t.replace("\\", "/")
-                    and _is_path_under_dir(t, agy_root)
-                    and os.path.isfile(t)
+                    and real_pres
+                    and _probe_path_state(t) == "ok"
                 ):
                     cid = Path(t).stem.lower()
-                    tp = _resolve_agy_transcript_path(home, cid)
-                    safe_tp = _resolve_safe_transcript_path("agy", tp, home) if tp is not None else ""
-                    if tp is not None and (not safe_tp or _is_agy_subagent(safe_tp)):
+                    real_t = _safe_realpath(t)
+                    if not real_t or real_t != _normalize_cwd(os.path.join(real_pres, f"{cid}.lock")):
+                        continue
+                    ok_tp, safe_tp = _validate_remote_agy_transcript(home, cid)
+                    if not ok_tp:
                         continue
                     jm = _safe_mtime(safe_tp) if safe_tp else _safe_mtime(t)
                     cand = {
@@ -2106,6 +2402,60 @@ def _ordered_clis(preferred: str | None) -> tuple[str, ...]:
     return all_clis
 
 
+def _scan_remote_registry_token(
+    tok: str,
+    clis: Sequence[str],
+    rt_dirs: Sequence[Path],
+    home: Path,
+    proc_root: Path,
+    codex_names: Mapping[str, str],
+    *,
+    matched_by: str,
+    pane_id: str = "",
+    pane_pids: set[int] | None = None,
+    pane_fork_excl: set[str] | None = None,
+) -> tuple[dict[str, Any] | None, bool, bool, set[int]]:
+    reg_hits: list[tuple[int, int, float, dict[str, Any]]] = []
+    agy_blocked = False
+    agy_hard_reject = False
+    released_pids: set[int] = set()
+    p8 = tok[:8]
+    for d_idx, rt_dir in enumerate(rt_dirs):
+        sdir = rt_dir / "sessions"
+        if not _is_trusted_runtime_dir(rt_dir) or not _is_trusted_runtime_dir(sdir):
+            continue
+        for c_rank, c in enumerate(clis):
+            if not c:
+                continue
+            try:
+                files = [sdir / f"{c}-{p8}.json"] if len(tok) >= 8 else sorted(sdir.glob(f"{c}-{tok}*.json"))
+            except OSError:
+                continue
+            for rf in files:
+                rec = _read_trusted_registry_json(rf)
+                if rec is None or (pane_id and str(rec.get("tmux_pane") or "").strip() != pane_id):
+                    continue
+                sid = str(rec.get("session_id") or "").strip().lower()
+                if not sid or not sid.startswith(tok) or (c == "claude" and pane_fork_excl and sid in pane_fork_excl):
+                    continue
+                entry, agy_neg, rel_pid = _validate_remote_registry_entry(
+                    c, sid, rec, home, proc_root, codex_names,
+                    matched_by=matched_by, pane_pids=pane_pids,
+                )
+                if agy_neg:
+                    agy_blocked = True
+                    if agy_neg == "hard_reject":
+                        agy_hard_reject = True
+                    elif rel_pid > 0:
+                        released_pids.add(rel_pid)
+                if entry is not None:
+                    reg_hits.append((-d_idx, -c_rank, entry["pts_mtime"], entry))
+    if not reg_hits:
+        return None, agy_blocked, agy_hard_reject, released_pids
+    reg_hits.sort(key=lambda x: (x[0], x[1], x[2]), reverse=True)
+    return reg_hits[0][3], agy_blocked, agy_hard_reject, released_pids
+
+
 def _lookup_by_token(
     token: str,
     cli_hint: str | None,
@@ -2117,88 +2467,17 @@ def _lookup_by_token(
 ) -> dict[str, Any] | None:
     tok = token.lower()
     clis = (cli_hint,) if (explicit_cli and cli_hint) else _ordered_clis(cli_hint)
-    has_proc = proc_root.is_dir()
 
-    # 1. Trusted 0600 runtime session registry
-    p8 = tok[:8]
-    reg_hits: list[tuple[int, int, float, dict[str, Any]]] = []
-    for d_idx, rt in enumerate(rt_dirs):
-        sdir = rt / "sessions"
-        for c_rank, c in enumerate(clis):
-            if not c:
-                continue
-            reg_files = [sdir / f"{c}-{p8}.json"] if len(tok) >= 8 else sorted(sdir.glob(f"{c}-{tok}*.json"))
-            for rf in reg_files:
-                rec = _read_trusted_registry_json(rf)
-                if rec is None:
-                    continue
-                sid = str(rec.get("session_id") or "").strip().lower()
-                if not sid or not sid.startswith(tok):
-                    continue
-                rpid = rec.get("agent_pid") or rec.get("pid") or 0
-                if isinstance(rpid, int) and not isinstance(rpid, bool) and rpid > 0 and has_proc:
-                    if _classify_proc_cli(proc_root / str(rpid)) != c:
-                        continue
-                raw_p = str(rec.get("jsonl_path") or rec.get("transcript_path") or "").strip()
-                rcwd = _normalize_cwd(str(rec.get("cwd") or ""))
-                if c == "agy":
-                    tp = _resolve_agy_transcript_path(home, sid)
-                    if tp is not None:
-                        safe_p = _resolve_safe_transcript_path("agy", tp, home)
-                        if not safe_p or _is_agy_subagent(safe_p):
-                            continue
-                        raw_p = safe_p
-                    elif raw_p:
-                        safe_p = _resolve_safe_transcript_path("agy", raw_p, home)
-                        if not safe_p or _is_agy_subagent(safe_p):
-                            continue
-                        raw_p = safe_p
-                    else:
-                        continue
-                elif c == "codex":
-                    safe_p = _resolve_safe_transcript_path("codex", raw_p, home)
-                    if not safe_p:
-                        continue
-                    raw_p = safe_p
-                    if os.path.getsize(raw_p) > 0:
-                        ok_c, msid, mcwd = _read_codex_root_meta(raw_p)
-                        if not ok_c or (msid and msid != sid):
-                            continue
-                        rcwd = rcwd or mcwd
-                elif c == "claude":
-                    safe_p = _resolve_safe_transcript_path("claude", raw_p, home)
-                    if not safe_p:
-                        continue
-                    raw_p = safe_p
-                    if os.path.getsize(raw_p) > 0:
-                        ok_cl, msid, mcwd = _read_claude_root_meta(raw_p, allow_empty_or_meta_only=True)
-                        if not ok_cl or (msid and msid != sid):
-                            continue
-                        rcwd = rcwd or mcwd
-                try:
-                    upd = float(rec.get("updated_at") or 0.0)
-                except (TypeError, ValueError):
-                    upd = 0.0
-                reg_hits.append(
-                    (
-                        -d_idx,
-                        -c_rank,
-                        upd,
-                        {
-                            "cli": c,
-                            "session_id": sid,
-                            "jsonl_path": raw_p,
-                            "cwd": rcwd,
-                            "matched_by": "remote_registry",
-                            "pts_mtime": upd,
-                            "jsonl_mtime": _safe_mtime(raw_p),
-                            "thread_name": codex_names.get(sid, "") if c == "codex" else "",
-                        },
-                    )
-                )
-    if reg_hits:
-        reg_hits.sort(key=lambda x: (x[0], x[1], x[2]), reverse=True)
-        return reg_hits[0][3]
+    # 1. Trusted 0600 runtime session registry (valid hits beat negative evidence; fail-closed if none)
+    reg_hit, agy_blocked, _, _ = _scan_remote_registry_token(
+        tok, clis, rt_dirs, home, proc_root, codex_names, matched_by="remote_registry"
+    )
+    if reg_hit is not None:
+        return reg_hit
+    if agy_blocked:
+        clis = tuple(c for c in clis if c != "agy")
+        if not clis:
+            return None
 
     # 2. Live /proc scan matching prefix/UUID
     proc_cands = _scan_proc_candidates(home, proc_root, codex_names=codex_names)
@@ -2266,17 +2545,14 @@ def _lookup_by_token(
                     cid = lf.stem.lower()
                     if not cid.startswith(tok):
                         continue
-                    if not _is_path_under_dir(lf, pdir):
+                    if (
+                        _probe_path_state(lf, allow_symlink=False) != "ok"
+                        or not _is_path_under_dir(lf, pdir)
+                        or not _is_flock_held(lf)
+                    ):
                         continue
-                    if not has_proc and not _is_flock_held(lf):
-                        continue
-                    if has_proc:
-                        # On /proc hosts without live agy match above, reject stale unlocked lock
-                        if not _is_flock_held(lf):
-                            continue
-                    tp = _resolve_agy_transcript_path(home, cid)
-                    safe_tp = _resolve_safe_transcript_path("agy", tp, home) if tp is not None else ""
-                    if safe_tp and not _is_agy_subagent(safe_tp):
+                    ok_tp, safe_tp = _validate_remote_agy_transcript(home, cid)
+                    if ok_tp and safe_tp:
                         dir_hits.append(
                             {
                                 "cli": "agy",
@@ -2354,211 +2630,6 @@ def _iter_codex_rollout_files_desc(
                         return [p for _, p in collected]
     collected.sort(key=lambda x: x[0], reverse=True)
     return [p for _, p in collected]
-
-
-def _scan_storage_for_cwd(
-    target_cwd: str,
-    home: Path,
-    codex_names: Mapping[str, str],
-    *,
-    exact_only: bool = False,
-    codex_limit: int = 32,
-    agy_limit: int = 24,
-    include_claude_global: bool = True,
-    claude_proj_limit: int = COLD_START_CLAUDE_PROJ_SCAN_LIMIT,
-    wsl: bool = False,
-) -> list[dict[str, Any]]:
-    """Tier 2 zero-hook storage scan strictly scoped to ``target_cwd`` (never cross-directory)."""
-    if _is_broad_or_unsafe_workspace_dir(target_cwd, home, wsl=wsl):
-        return []
-    min_rank = 2 if exact_only else 1
-    cands: list[dict[str, Any]] = []
-
-    def _list_claude_dir_jsonl_desc(pdir: Path) -> list[tuple[float, str]]:
-        files: list[tuple[float, str]] = []
-        try:
-            with os.scandir(pdir) as fit:
-                for fentry in fit:
-                    fname = fentry.name
-                    if not fname.endswith(".jsonl") or fname.lower().startswith("agent-"):
-                        continue
-                    try:
-                        fst = fentry.stat(follow_symlinks=False)
-                    except OSError:
-                        continue
-                    if stat.S_ISLNK(fst.st_mode):
-                        if wsl and not _safe_realpath(fentry.path, wsl=True):
-                            continue
-                        fm = _safe_mtime(fentry.path)
-                    elif stat.S_ISREG(fst.st_mode):
-                        fm = fst.st_mtime
-                    else:
-                        continue
-                    files.append((fm, fentry.path))
-        except OSError:
-            return []
-        files.sort(key=lambda item: item[0], reverse=True)
-        return files
-
-    def _append_claude_file(
-        raw_fp: str, *, allow_fallback_cwd: bool, seen_cl: set[str]
-    ) -> tuple[bool, bool]:
-        """Validate and append one Claude JSONL; returns ``(had_valid_meta_cwd, matched)``."""
-        safe_jf = _resolve_safe_transcript_path("claude", raw_fp, home, wsl=wsl)
-        if not safe_jf or safe_jf in seen_cl:
-            return False, False
-        seen_cl.add(safe_jf)
-        ok_cl, sid, mcwd = _read_claude_root_meta(
-            safe_jf, allow_empty_or_meta_only=False, wsl=wsl
-        )
-        if not ok_cl or not sid:
-            return False, False
-        if exact_only or not allow_fallback_cwd:
-            if not mcwd:
-                return False, False
-            eff_mcwd = mcwd
-        else:
-            eff_mcwd = mcwd or target_cwd
-        if _cwd_match_rank(target_cwd, eff_mcwd, home, wsl=wsl) >= min_rank:
-            cands.append(
-                {
-                    "cli": "claude",
-                    "session_id": sid,
-                    "jsonl_path": safe_jf,
-                    "cwd": eff_mcwd,
-                    "matched_by": "remote_cwd",
-                    "pts_mtime": 0.0,
-                    "jsonl_mtime": _safe_mtime(safe_jf),
-                    "thread_name": "",
-                }
-            )
-            return bool(mcwd), True
-        return bool(mcwd), False
-
-    # 1. Claude projects matching encoded target_cwd (exact + symlink-alias / optional global check)
-    seen_cl: set[str] = set()
-    seen_pdirs: set[str] = set()
-    projects_root = home / ".claude" / "projects"
-    real_proot_str = _safe_realpath(str(projects_root), wsl=wsl)
-    projects_root_ok = bool(real_proot_str and os.path.isdir(real_proot_str))
-    eff_projects_root = Path(real_proot_str) if projects_root_ok else projects_root
-
-    if projects_root_ok:
-        for enc in _encode_claude_dirs(target_cwd, wsl=wsl):
-            pdir = eff_projects_root / enc
-            real_pdir = _safe_realpath(str(pdir), wsl=wsl)
-            if (
-                not real_pdir
-                or real_pdir in seen_pdirs
-                or not os.path.isdir(real_pdir)
-                or not _is_path_under_dir(real_pdir, eff_projects_root, wsl=wsl)
-            ):
-                continue
-            seen_pdirs.add(real_pdir)
-            for _, raw_fp in _list_claude_dir_jsonl_desc(Path(real_pdir))[:24]:
-                _append_claude_file(raw_fp, allow_fallback_cwd=True, seen_cl=seen_cl)
-
-    if projects_root_ok and (
-        (include_claude_global and not cands)
-        or (exact_only and len(cands) < COLD_START_TOP_K + 1)
-    ):
-        other_pdirs: list[tuple[float, Path]] = []
-        try:
-            with os.scandir(eff_projects_root) as it:
-                for entry in it:
-                    if entry.name.startswith("."):
-                        continue
-                    real_d = _safe_realpath(entry.path, wsl=wsl)
-                    if (
-                        not real_d
-                        or real_d in seen_pdirs
-                        or not os.path.isdir(real_d)
-                        or not _is_path_under_dir(real_d, eff_projects_root, wsl=wsl)
-                    ):
-                        continue
-                    seen_pdirs.add(real_d)
-                    other_pdirs.append((_safe_mtime(real_d), Path(real_d)))
-        except OSError:
-            other_pdirs = []
-        other_pdirs.sort(key=lambda item: item[0], reverse=True)
-        for _, pdir_cand in other_pdirs[:claude_proj_limit]:
-            dir_files = _list_claude_dir_jsonl_desc(pdir_cand)
-            if not dir_files:
-                continue
-            dir_matched = False
-            for _, raw_fp in dir_files[:8]:
-                had_mcwd, matched = _append_claude_file(
-                    raw_fp, allow_fallback_cwd=False, seen_cl=seen_cl
-                )
-                if matched:
-                    dir_matched = True
-                    break
-                if had_mcwd:
-                    break
-            if dir_matched:
-                for _, raw_fp in dir_files[:24]:
-                    _append_claude_file(raw_fp, allow_fallback_cwd=False, seen_cl=seen_cl)
-
-    # 2. Codex rollouts matching target_cwd (reverse YYYY/MM/DD bounded walk)
-    for safe_cf in _iter_codex_rollout_files_desc(home, max_files=codex_limit, wsl=wsl):
-        ok_c, sid, mcwd = _read_codex_root_meta(safe_cf, wsl=wsl)
-        if ok_c and sid and mcwd and _cwd_match_rank(target_cwd, mcwd, home, wsl=wsl) >= min_rank:
-            cands.append(
-                {
-                    "cli": "codex",
-                    "session_id": sid,
-                    "jsonl_path": safe_cf,
-                    "cwd": mcwd,
-                    "matched_by": "remote_cwd",
-                    "pts_mtime": 0.0,
-                    "jsonl_mtime": _safe_mtime(safe_cf),
-                    "thread_name": codex_names.get(sid, ""),
-                }
-            )
-
-    # 3. Antigravity CLI brain transcripts matching target_cwd (no live presence lock required)
-    broot = home / ".gemini" / "antigravity-cli" / "brain"
-    broot_ok = (
-        bool(_safe_realpath(str(broot), wsl=True)) and broot.is_dir()
-        if wsl
-        else broot.is_dir()
-    )
-    if broot_ok:
-        agy_items: list[tuple[float, str, str]] = []
-        try:
-            with os.scandir(broot) as it:
-                for entry in it:
-                    if entry.name.startswith(".") or not entry.is_dir(follow_symlinks=False):
-                        continue
-                    tp = _resolve_agy_transcript_path(home, entry.name, wsl=wsl)
-                    safe_tp = (
-                        _resolve_safe_transcript_path("agy", tp, home, wsl=wsl)
-                        if tp is not None
-                        else ""
-                    )
-                    if safe_tp:
-                        agy_items.append((_safe_mtime(safe_tp), entry.name.lower(), safe_tp))
-        except OSError:
-            pass
-        agy_items.sort(key=lambda x: x[0], reverse=True)
-        for jm, cid, safe_tp in agy_items[:agy_limit]:
-            if _is_agy_subagent(safe_tp):
-                continue
-            acwd = _extract_agy_cwd(safe_tp, wsl=wsl, strict_system_only=exact_only)
-            if acwd and _cwd_match_rank(target_cwd, acwd, home, wsl=wsl) >= min_rank:
-                cands.append(
-                    {
-                        "cli": "agy",
-                        "session_id": cid,
-                        "jsonl_path": safe_tp,
-                        "cwd": acwd,
-                        "matched_by": "remote_cwd",
-                        "pts_mtime": 0.0,
-                        "jsonl_mtime": jm,
-                        "thread_name": "",
-                    }
-                )
-    return cands
 
 
 class PriorDiscovery(NamedTuple):
@@ -2978,12 +3049,7 @@ def _scan_agy_cli_db_for_prior(
                                 if cid_low in seen_cids:
                                     continue
                                 seen_cids.add(cid_low)
-                                tp = _resolve_agy_transcript_path(home, cid, wsl=wsl)
-                                safe_tp = (
-                                    _resolve_safe_transcript_path("agy", tp, home, wsl=wsl)
-                                    if tp is not None
-                                    else ""
-                                )
+                                safe_tp = _resolve_agy_prior_transcript(home, cid, wsl=wsl)
                                 if safe_tp:
                                     raw_matched.append((_safe_mtime(safe_tp), cid_low, safe_tp, first_cwd))
                         if db_incomplete:
@@ -3166,12 +3232,7 @@ def _discover_agy_prior_meta(
                         continue
                 except OSError:
                     continue
-                tp = _resolve_agy_transcript_path(home, name, wsl=wsl)
-                safe_tp = (
-                    _resolve_safe_transcript_path("agy", tp, home, wsl=wsl)
-                    if tp is not None
-                    else ""
-                )
+                safe_tp = _resolve_agy_prior_transcript(home, name, wsl=wsl)
                 if safe_tp:
                     agy_items.append((_safe_mtime(safe_tp), cid_low, safe_tp))
     except OSError:
@@ -4076,15 +4137,11 @@ def _resolve_remote_session(
         )
 
     def _lookup_pane_bound_registry_token(
-        tok: str,
-        cli_hint: str | None,
-        exp_cli: bool,
-        pane_id: str,
-        pane_pids: set[int],
-    ) -> dict[str, Any] | None:
+        tok: str, cli_hint: str | None, exp_cli: bool, pane_id: str, pane_pids: set[int]
+    ) -> tuple[dict[str, Any] | None, bool, bool, set[int]]:
         if not tok or not pane_id:
-            return None
-        clis = [cli_hint] if (exp_cli and cli_hint) else _ordered_clis(cli_hint)
+            return None, False, False, set()
+        clis = (cli_hint,) if (exp_cli and cli_hint) else _ordered_clis(cli_hint)
         # Collect excluded parent SIDs from any --fork-session Claude process in this pane.
         pane_fork_excl: set[str] = set()
         for ppid in pane_pids:
@@ -4092,89 +4149,11 @@ def _resolve_remote_session(
             if _classify_proc_cli(pdir) == "claude":
                 _, excl_s, _ = _extract_claude_cmdline_intent(pdir)
                 pane_fork_excl.update(excl_s)
-        reg_hits: list[tuple[int, int, float, dict[str, Any]]] = []
-        for d_idx, rt_dir in enumerate(rt_dirs):
-            sdir = rt_dir / "sessions"
-            if not _is_trusted_runtime_dir(rt_dir) or not _is_trusted_runtime_dir(sdir):
-                continue
-            for c_rank, c in enumerate(clis):
-                try:
-                    files = sorted(sdir.glob(f"{c}-{tok[:8]}*.json"))
-                except OSError:
-                    continue
-                for rf in files:
-                    rec = _read_trusted_registry_json(rf)
-                    if rec is None:
-                        continue
-                    if str(rec.get("tmux_pane") or "").strip() != pane_id:
-                        continue
-                    sid = str(rec.get("session_id") or "").strip().lower()
-                    if not sid or not sid.startswith(tok):
-                        continue
-                    if c == "claude" and sid in pane_fork_excl:
-                        continue
-                    raw_pid = rec.get("agent_pid")
-                    try:
-                        agent_pid = int(raw_pid) if raw_pid is not None else 0
-                    except (TypeError, ValueError):
-                        agent_pid = 0
-                    if agent_pid <= 0 or agent_pid not in pane_pids:
-                        continue
-                    if _classify_proc_cli(proc_root / str(agent_pid)) != c:
-                        continue
-                    raw_p = str(rec.get("jsonl_path") or "").strip()
-                    rcwd = _normalize_cwd(str(rec.get("cwd") or ""))
-                    if c == "agy":
-                        tp = _resolve_agy_transcript_path(home, sid)
-                        safe_p = _resolve_safe_transcript_path("agy", tp or raw_p, home) if (tp or raw_p) else ""
-                        if not safe_p or _is_agy_subagent(safe_p):
-                            continue
-                        raw_p = safe_p
-                    elif c == "codex":
-                        safe_p = _resolve_safe_transcript_path("codex", raw_p, home)
-                        if not safe_p:
-                            continue
-                        raw_p = safe_p
-                        if os.path.getsize(raw_p) > 0:
-                            ok_c, msid, mcwd = _read_codex_root_meta(raw_p)
-                            if not ok_c or (msid and msid != sid):
-                                continue
-                            rcwd = rcwd or mcwd
-                    elif c == "claude":
-                        safe_p = _resolve_safe_transcript_path("claude", raw_p, home)
-                        if not safe_p:
-                            continue
-                        raw_p = safe_p
-                        if os.path.getsize(raw_p) > 0:
-                            ok_cl, msid, mcwd = _read_claude_root_meta(raw_p, allow_empty_or_meta_only=True)
-                            if not ok_cl or (msid and msid != sid):
-                                continue
-                            rcwd = rcwd or mcwd
-                    try:
-                        upd = float(rec.get("updated_at") or 0.0)
-                    except (TypeError, ValueError):
-                        upd = 0.0
-                    reg_hits.append(
-                        (
-                            -d_idx,
-                            -c_rank,
-                            upd,
-                            {
-                                "cli": c,
-                                "session_id": sid,
-                                "jsonl_path": raw_p,
-                                "cwd": rcwd,
-                                "matched_by": "remote_tmux_title",
-                                "pts_mtime": upd,
-                                "jsonl_mtime": _safe_mtime(raw_p),
-                                "thread_name": codex_names.get(sid, "") if c == "codex" else "",
-                            },
-                        )
-                    )
-        if not reg_hits:
-            return None
-        reg_hits.sort(key=lambda x: (x[0], x[1], x[2]), reverse=True)
-        return reg_hits[0][3]
+        return _scan_remote_registry_token(
+            tok, clis, rt_dirs, home, proc_root, codex_names,
+            matched_by="remote_tmux_title", pane_id=pane_id,
+            pane_pids=pane_pids, pane_fork_excl=pane_fork_excl,
+        )
 
     # Check active attached remote tmux pane ONLY when the request is positively bound to it.
     # This prevents (a) unrelated attached tmux panes from hijacking plain SSH windows (R3-05),
@@ -4233,44 +4212,68 @@ def _resolve_remote_session(
             eff_tok = raw_tok or (p_tok if (p_tok and _TOKEN_RE.match(p_tok)) else "")
             eff_tcli = raw_cli if raw_tok else (p_cli or "")
             eff_texp = explicit_cli if raw_tok else p_exp
+            agy_blocked = False
+            agy_hard_reject = False
+            agy_released_pids: set[int] = set()
             if eff_tok:
+                pane_id_s = str(tmux_pane.get("pane_id") or "")
+                may_involve_agy = (not eff_texp) or (not eff_tcli) or (eff_tcli == "agy")
+                reg_t_hit: dict[str, Any] | None = None
+                if may_involve_agy:
+                    reg_t_hit, agy_blocked, agy_hard_reject, agy_released_pids = _lookup_pane_bound_registry_token(
+                        eff_tok, eff_tcli or None, eff_texp, pane_id_s, pane_pids
+                    )
+                    if reg_t_hit is not None and reg_t_hit["cli"] == "agy":
+                        return {**reg_t_hit, "cwd": reg_t_hit["cwd"] or pane_cwd}, ""
                 tok_cands = [
-                    c
-                    for c in pane_cands
+                    c for c in pane_cands
                     if c["session_id"].startswith(eff_tok)
                     and (not eff_texp or not eff_tcli or c["cli"] == eff_tcli)
+                    and not (agy_blocked and c["cli"] == "agy")
                 ]
                 if tok_cands:
                     tok_cands.sort(
-                        key=lambda c: (
-                            1 if (eff_tcli and c["cli"] == eff_tcli) else 0,
-                            c["jsonl_mtime"],
-                            c["pts_mtime"],
-                        ),
+                        key=lambda c: (1 if (eff_tcli and c["cli"] == eff_tcli) else 0, c["jsonl_mtime"], c["pts_mtime"]),
                         reverse=True,
                     )
-                    t_hit = dict(tok_cands[0])
-                    t_hit["matched_by"] = "remote_tmux_title"
-                    t_hit["cwd"] = t_hit["cwd"] or pane_cwd
-                    return t_hit, ""
-                reg_t_hit = _lookup_pane_bound_registry_token(
-                    eff_tok, eff_tcli or None, eff_texp, str(tmux_pane.get("pane_id") or ""), pane_pids
-                )
+                    t_hit = tok_cands[0]
+                    return {**t_hit, "matched_by": "remote_tmux_title", "cwd": t_hit["cwd"] or pane_cwd}, ""
+                if not may_involve_agy:
+                    reg_t_hit, agy_blocked, agy_hard_reject, agy_released_pids = _lookup_pane_bound_registry_token(
+                        eff_tok, eff_tcli or None, eff_texp, pane_id_s, pane_pids
+                    )
                 if reg_t_hit is not None:
-                    reg_t_hit = dict(reg_t_hit)
-                    reg_t_hit["cwd"] = reg_t_hit["cwd"] or pane_cwd
-                    return reg_t_hit, ""
+                    return {**reg_t_hit, "cwd": reg_t_hit["cwd"] or pane_cwd}, ""
             if raw_tok:
                 if tok_matches_pane_title:
                     # Stale `#T [@#h]` passthrough token proven to come from THIS pane's title
                     # failed corroboration inside this pane: NEVER return a conflicting sibling
                     # session and NEVER fall back to whole-machine _lookup_by_token.
                     return _make_workspace_fallback(pane_cwd or target_cwd)
+                if agy_blocked:
+                    # Pane-bound agy registry explicitly rejected this outer token (lock released,
+                    # invalid, or owner unverified): terminate instead of escaping to whole-machine lookup.
+                    return None, "not_found"
                 # Outer request carries an explicit session token that is NOT in pane_title and
                 # NOT corroborated in this pane's descendants/registry: NEVER override with a
                 # conflicting session in this pane; fall through to Tier 1 token lookup.
                 pass
             else:
+                if agy_hard_reject:
+                    return _make_workspace_fallback(pane_cwd or target_cwd)
+                if agy_blocked:
+                    c0 = pane_cands[0] if len(pane_cands) == 1 else None
+                    if (
+                        c0 is not None
+                        and c0["cli"] == "agy"
+                        and not c0["session_id"].startswith(eff_tok)
+                        and any(
+                            _inspect_remote_agy_lock(home, proc_root, c0["session_id"], rpid) == "valid"
+                            for rpid in sorted(agy_released_pids)
+                        )
+                    ):
+                        return {**c0, "matched_by": "remote_tmux_proc", "cwd": c0["cwd"] or pane_cwd}, ""
+                    return _make_workspace_fallback(pane_cwd or target_cwd)
                 if pane_cands:
                     best_p, err_p = _disambiguate_unscoped_cands(
                         pane_cands, pane_title_s or title
@@ -4393,9 +4396,6 @@ def _extract_claude_message_text(msg: Any, *, role: str) -> str:
     return _clean_claude_text("\n".join(parts), role=role) if parts else ""
 
 
-_extract_claude_msg_text = _extract_claude_message_text
-
-
 def _clean_claude_record(obj: Mapping[str, Any]) -> tuple[str, str] | None:
     if (
         _is_claude_sidechain_or_subagent(obj)
@@ -4468,9 +4468,6 @@ def _extract_codex_response_item(payload: Mapping[str, Any]) -> tuple[str, str] 
     return (role, joined) if joined else None
 
 
-_extract_codex_resp_item = _extract_codex_response_item
-
-
 def _extract_codex_compacted_parts(
     payload: Mapping[str, Any],
 ) -> tuple[list[tuple[str, str]], int, int]:
@@ -4540,13 +4537,6 @@ def _extract_codex_compacted_parts(
         elif turn not in seen_ret:
             out.append(turn)
     return out, summary_offset, summary_len
-
-
-def _extract_codex_compacted_turns(payload: Mapping[str, Any]) -> list[tuple[str, str]]:
-    return _extract_codex_compacted_parts(payload)[0]
-
-
-_extract_codex_compacted = _extract_codex_compacted_turns
 
 
 _CLAUDE_KEEP_PREFILTER_MARKERS: tuple[bytes, ...] = (
@@ -5272,11 +5262,6 @@ def _read_remote_repo_structure(
     return select_repo_structure_from_git(ls_entries, log_entries, max_files=max_files)
 
 
-def _read_remote_repo_files(real_cwd: str, max_files: int = S1_MAX_FILES) -> list[str]:
-    files, _ = _read_remote_repo_structure(real_cwd, max_files=max_files)
-    return files
-
-
 def _read_remote_shallow_files(
     real_cwd: str,
     home: Path,
@@ -5397,13 +5382,24 @@ def run_probe(
     jpath = str(hit.get("jsonl_path") or "")
     had_jsonl_path = bool(jpath)
     if cli == "agy" and jpath:
-        p_j = Path(jpath)
-        if p_j.name == "transcript.jsonl":
-            full_p = p_j.with_name("transcript_full.jsonl")
-            safe_full = _resolve_safe_transcript_path("agy", full_p, home)
-            if safe_full:
-                jpath = safe_full
-    if jpath and cli in ("codex", "claude", "agy"):
+        sid_st, exp_sid_real = _resolve_agy_brain_sid_dir(home, sid)
+        if sid_st != "exists" or not exp_sid_real:
+            jpath = ""
+        else:
+            sid_pfx = exp_sid_real.rstrip("/") + "/"
+            p_j = Path(jpath)
+            if p_j.name == "transcript.jsonl":
+                full_p = p_j.with_name("transcript_full.jsonl")
+                fst = _probe_path_state(full_p)
+                if fst == "invalid":
+                    jpath = ""
+                elif fst == "ok":
+                    safe_full = _resolve_safe_transcript_path("agy", full_p, home)
+                    jpath = safe_full if (safe_full and safe_full.startswith(sid_pfx)) else ""
+            if jpath:
+                safe_j = _resolve_safe_transcript_path("agy", jpath, home)
+                jpath = safe_j if (safe_j and safe_j.startswith(sid_pfx)) else ""
+    elif jpath and cli in ("codex", "claude"):
         jpath = _resolve_safe_transcript_path(cli, jpath, home)
 
     path_recheck_failed = had_jsonl_path and not jpath

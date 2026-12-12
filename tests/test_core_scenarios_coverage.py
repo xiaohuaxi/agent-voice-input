@@ -1538,6 +1538,9 @@ class TestCrossLayerHighValueScenarios(unittest.TestCase):
                 "AGENT_VOICE_INPUT_RUNTIME_DIR": str(rrt),
                 "AVI_DISABLE_TMUX_PROBE": "1",
             }
+            p_rt = mock.patch.object(_remote_probe, "_candidate_runtime_dirs", return_value=[rrt])
+            p_rt.start()
+            self.addCleanup(p_rt.stop)
 
             # 1. Pure workspace-only fallback (`remote_cwd_only`) + clean worktree `repo_files`
             r_ws = _remote_probe.run_probe({"v": 1, "cwd_hint": "~/repos/core-svc"}, env=env, home_dir=rhome, proc_root=rproc)
@@ -1648,6 +1651,11 @@ class TestCrossLayerHighValueScenarios(unittest.TestCase):
                 + "\n",
                 encoding="utf-8",
             )
+            import fcntl
+
+            pres_dir = rhome / ".gemini" / "antigravity-cli" / "presence"
+            pres_dir.mkdir(parents=True, exist_ok=True)
+            agy_lock_file = pres_dir / f"{agy_cid}.lock"
             write_session_registry_entry(
                 rrt,
                 cli="agy",
@@ -1655,12 +1663,14 @@ class TestCrossLayerHighValueScenarios(unittest.TestCase):
                 jsonl_path=str(agy_compact),
                 cwd=str(git_repo),
             )
-            r_agy = _remote_probe.run_probe(
-                {"v": 1, "token": agy_cid[:8], "cli": "gemini"},
-                env=env,
-                home_dir=rhome,
-                proc_root=rproc,
-            )
+            with open(agy_lock_file, "w", encoding="utf-8") as lf_reg:
+                fcntl.flock(lf_reg.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                r_agy = _remote_probe.run_probe(
+                    {"v": 1, "token": agy_cid[:8], "cli": "gemini"},
+                    env=env,
+                    home_dir=rhome,
+                    proc_root=rproc,
+                )
             self.assertTrue(r_agy["ok"])
             self.assertEqual(r_agy["compaction_count"], 1)
             self.assertEqual(
@@ -1669,8 +1679,6 @@ class TestCrossLayerHighValueScenarios(unittest.TestCase):
             )
 
             # 4. Direct storage & /proc fallback without registry + Codex thread_name disambiguation + flock
-            import fcntl
-
             for reg_f in (rrt / "sessions").glob("*.json"):
                 reg_f.unlink()
 
@@ -1697,9 +1705,6 @@ class TestCrossLayerHighValueScenarios(unittest.TestCase):
             self.assertEqual(r_stor_cx["session_id"], cx_sid)
 
             # AGY presence lock held via real flock in open file descriptor -> Step 3 storage hit
-            pres_dir = rhome / ".gemini" / "antigravity-cli" / "presence"
-            pres_dir.mkdir(parents=True, exist_ok=True)
-            agy_lock_file = pres_dir / f"{agy_cid}.lock"
             with open(agy_lock_file, "w", encoding="utf-8") as lf_handle:
                 fcntl.flock(lf_handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
                 r_stor_agy = _remote_probe.run_probe(
