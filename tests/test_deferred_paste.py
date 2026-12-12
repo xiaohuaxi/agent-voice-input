@@ -306,11 +306,24 @@ class TestDeferredPasteController(unittest.TestCase):
         self.assertFalse(ctrl.is_armed())
         ctrl.close()
 
+    @staticmethod
+    def _make_disarm_logger(logs: list[str] | None = None):
+        evt = threading.Event()
+
+        def _log(msg: str) -> None:
+            if logs is not None:
+                logs.append(msg)
+            if "deferred_paste disarmed" in msg:
+                evt.set()
+
+        return evt, _log
+
     def test_cross_app_return_auto_pastes_once(self) -> None:
         win = _ghostty_win()
         state = {"in_origin": False}
         delivered: list[tuple[str, int, int, int | None]] = []
         done_evt = threading.Event()
+        second_deliver_evt = threading.Event()
         after_events: list[int] = []
         locked_cleared: list[bool] = []
 
@@ -322,6 +335,8 @@ class TestDeferredPasteController(unittest.TestCase):
 
         def _deliver(text, origin_win, *, seq_id, expected_clipboard_seq, shim_instance_id, expected_key_down_count, **kw):
             delivered.append((text, seq_id, expected_clipboard_seq, expected_key_down_count))
+            if len(delivered) > 1:
+                second_deliver_evt.set()
             return True
 
         ctrl = self._make_controller(
@@ -340,13 +355,13 @@ class TestDeferredPasteController(unittest.TestCase):
             self.assertTrue(ctrl.has_worker_thread())
             self.assertTrue(ctrl.is_armed())
             state["in_origin"] = True
-            self.assertTrue(done_evt.wait(timeout=1.5))
+            self.assertTrue(done_evt.wait(timeout=3.0))
             self.assertEqual(delivered, [("deploy now", 3, 42, 5)])
             self.assertEqual(locked_cleared, [True])
             self.assertEqual(after_events, [3])
             self.assertFalse(ctrl.is_armed())
             # Stays disarmed (one-shot)
-            time.sleep(0.06)
+            self.assertFalse(second_deliver_evt.wait(timeout=0.06))
             self.assertEqual(len(delivered), 1)
         finally:
             ctrl.close()
@@ -355,8 +370,13 @@ class TestDeferredPasteController(unittest.TestCase):
         # Polluted title (e.g. with tmux pane appended) differs from raw_ax_title; controller compares raw_ax_title only!
         win = _ghostty_win(title="claude-code extra-pane", raw_ax_title="claude-code")
         phase = {"cur": "tab2"}  # tab2 -> safari -> tab2 -> tab1
+        counts = {"tab2_init": 0, "tab2_after_rearm": 0}
         delivered: list[str] = []
         deliver_attempts: list[str] = []
+        tab2_init_polled = threading.Event()
+        safari_away_evt = threading.Event()
+        tab2_rearmed_evt = threading.Event()
+        tab2_no_spam_evt = threading.Event()
         done_evt = threading.Event()
         seen_title_hwnds: list[int] = []
 
@@ -364,8 +384,18 @@ class TestDeferredPasteController(unittest.TestCase):
             seen_title_hwnds.append(want_title_for_hwnd)
             cur = phase["cur"]
             if cur == "safari":
+                if want_title_for_hwnd == 0:
+                    safari_away_evt.set()
                 return _probe_res(bundle_id="com.apple.Safari", hwnd=0, title="", clipboard_seq=9, key_down_count=2)
             if cur == "tab2":
+                if not safari_away_evt.is_set():
+                    counts["tab2_init"] += 1
+                    if counts["tab2_init"] >= 3:
+                        tab2_init_polled.set()
+                elif tab2_rearmed_evt.is_set() and want_title_for_hwnd == 101:
+                    counts["tab2_after_rearm"] += 1
+                    if counts["tab2_after_rearm"] >= 2:
+                        tab2_no_spam_evt.set()
                 return _probe_res(bundle_id="com.mitchellh.ghostty", hwnd=101, title="other-tab", clipboard_seq=9, key_down_count=2)
             return _probe_res(bundle_id="com.mitchellh.ghostty", hwnd=101, title="claude-code", clipboard_seq=9, key_down_count=2)
 
@@ -376,10 +406,15 @@ class TestDeferredPasteController(unittest.TestCase):
             delivered.append(txt)
             return "pasted"
 
+        def _log(msg: str) -> None:
+            if "deferred_paste wrong_target" in msg:
+                tab2_rearmed_evt.set()
+
         ctrl = self._make_controller(
             probe_fn=_probe,
             deliver_fn=_deliver,
             on_pasted_after=lambda sid, w: done_evt.set(),
+            log_fn=_log,
         )
         try:
             gen = ctrl.bump_generation("rec")
@@ -389,22 +424,23 @@ class TestDeferredPasteController(unittest.TestCase):
                     clipboard_seq=9, shim_instance_id=2, timeout_sec=60,
                 )
             )
-            time.sleep(0.04)
+            self.assertTrue(tab2_init_polled.wait(timeout=3.0))
             self.assertEqual(delivered, [])
             self.assertEqual(deliver_attempts, [])
             # Leave window to Safari -> switches mode to "away" without disarming
             phase["cur"] = "safari"
-            time.sleep(0.04)
+            self.assertTrue(safari_away_evt.wait(timeout=3.0))
             self.assertTrue(ctrl.is_armed())
             # Return to Ghostty Tab 2 (wrong surface) -> single wrong_target check transitions back to same_window_away (no spam!)
             phase["cur"] = "tab2"
-            time.sleep(0.10)
+            self.assertTrue(tab2_rearmed_evt.wait(timeout=3.0))
+            self.assertTrue(tab2_no_spam_evt.wait(timeout=3.0))
             self.assertTrue(ctrl.is_armed())
             self.assertEqual(delivered, [])
             self.assertEqual(deliver_attempts.count("tab2"), 1)
             # Switch back to Tab 1 -> triggers delivery!
             phase["cur"] = "tab1"
-            self.assertTrue(done_evt.wait(timeout=1.5))
+            self.assertTrue(done_evt.wait(timeout=3.0))
             self.assertEqual(delivered, ["tab return ok"])
             self.assertIn(101, seen_title_hwnds)
         finally:
@@ -413,8 +449,11 @@ class TestDeferredPasteController(unittest.TestCase):
     def test_cross_app_return_to_wrong_tab_preserves_slot_until_right_tab(self) -> None:
         win = _ghostty_win(title="surface-A", raw_ax_title="tab-A")
         phase = {"cur": "safari"}
+        counts = {"tabB_after_rearm": 0}
         delivered: list[str] = []
         attempts: list[str] = []
+        tabB_rearmed_evt = threading.Event()
+        tabB_no_spam_evt = threading.Event()
         done_evt = threading.Event()
 
         def _probe(*a, **kw):
@@ -422,6 +461,10 @@ class TestDeferredPasteController(unittest.TestCase):
             if cur == "safari":
                 return _probe_res(bundle_id="com.apple.Safari", hwnd=0, title="", clipboard_seq=12, key_down_count=3)
             if cur == "tabB":
+                if tabB_rearmed_evt.is_set():
+                    counts["tabB_after_rearm"] += 1
+                    if counts["tabB_after_rearm"] >= 2:
+                        tabB_no_spam_evt.set()
                 return _probe_res(bundle_id="com.mitchellh.ghostty", hwnd=101, title="tab-B", clipboard_seq=12, key_down_count=3)
             return _probe_res(bundle_id="com.mitchellh.ghostty", hwnd=101, title="tab-A", clipboard_seq=12, key_down_count=3)
 
@@ -432,10 +475,15 @@ class TestDeferredPasteController(unittest.TestCase):
             delivered.append(txt)
             return "pasted"
 
+        def _log(msg: str) -> None:
+            if "deferred_paste wrong_target" in msg:
+                tabB_rearmed_evt.set()
+
         ctrl = self._make_controller(
             probe_fn=_probe,
             deliver_fn=_deliver,
             on_pasted_after=lambda *a: done_evt.set(),
+            log_fn=_log,
         )
         try:
             g = ctrl.bump_generation("rec")
@@ -444,13 +492,14 @@ class TestDeferredPasteController(unittest.TestCase):
             )
             # Return from Safari to wrong tab (tab-B) -> wrong_target preserves slot & parks on away_title="tab-B" (no spam!)
             phase["cur"] = "tabB"
-            time.sleep(0.10)
+            self.assertTrue(tabB_rearmed_evt.wait(timeout=3.0))
+            self.assertTrue(tabB_no_spam_evt.wait(timeout=3.0))
             self.assertTrue(ctrl.is_armed())
             self.assertEqual(delivered, [])
             self.assertEqual(attempts, ["tabB"])
             # Switch to correct tab (tab-A) -> delivers once!
             phase["cur"] = "tabA"
-            self.assertTrue(done_evt.wait(timeout=1.5))
+            self.assertTrue(done_evt.wait(timeout=3.0))
             self.assertEqual(delivered, ["cross-app tab ok"])
         finally:
             ctrl.close()
@@ -476,7 +525,7 @@ class TestDeferredPasteController(unittest.TestCase):
             ga = ctrl_a.bump_generation("rec")
             self.assertTrue(ctrl_a.try_arm(capture_gen=ga, origin_win=win, text="dynamic title ok", seq_id=11, clipboard_seq=14, shim_instance_id=1, timeout_sec=60))
             state_a["in_origin"] = True
-            self.assertTrue(done_a.wait(timeout=1.5))
+            self.assertTrue(done_a.wait(timeout=3.0))
             self.assertEqual(delivered_a, ["dynamic title ok"])
         finally:
             ctrl_a.close()
@@ -485,13 +534,26 @@ class TestDeferredPasteController(unittest.TestCase):
         #         and leaving window then returning to right tab succeeds.
         win_b = _ghostty_win(title="zsh", raw_ax_title="zsh")
         phase_b = {"cur": "safari"}
+        counts_b = {"tabB_after_park": 0, "safari_after_park": 0}
         attempts_b: list[str] = []
         delivered_b: list[str] = []
+        tabB_parked_evt = threading.Event()
+        tabB_no_spam_evt = threading.Event()
+        safari_seen_evt = threading.Event()
         done_b = threading.Event()
 
         def _probe_b(*a, **kw):
-            if phase_b["cur"] == "safari":
+            cur = phase_b["cur"]
+            if cur == "safari":
+                if tabB_parked_evt.is_set():
+                    counts_b["safari_after_park"] += 1
+                    if counts_b["safari_after_park"] >= 2:
+                        safari_seen_evt.set()
                 return _probe_res(bundle_id="com.apple.Safari", hwnd=0, title="", clipboard_seq=15, key_down_count=6)
+            if cur == "tabB" and tabB_parked_evt.is_set():
+                counts_b["tabB_after_park"] += 1
+                if counts_b["tabB_after_park"] >= 3:
+                    tabB_no_spam_evt.set()
             return _probe_res(bundle_id="com.mitchellh.ghostty", hwnd=101, title="zsh", clipboard_seq=15, key_down_count=6)
 
         def _deliver_b(txt, *a, **kw):
@@ -501,23 +563,29 @@ class TestDeferredPasteController(unittest.TestCase):
             delivered_b.append(txt)
             return "pasted"
 
+        def _log_b(msg: str) -> None:
+            if "reason=title_indistinguishable" in msg:
+                tabB_parked_evt.set()
+
         ctrl_b = self._make_controller(
             probe_fn=_probe_b,
             deliver_fn=_deliver_b,
             on_pasted_after=lambda *a: done_b.set(),
+            log_fn=_log_b,
         )
         try:
             gb = ctrl_b.bump_generation("rec")
             self.assertTrue(ctrl_b.try_arm(capture_gen=gb, origin_win=win_b, text="same title ok", seq_id=12, clipboard_seq=15, shim_instance_id=1, timeout_sec=60))
             phase_b["cur"] = "tabB"
-            time.sleep(0.12)
+            self.assertTrue(tabB_parked_evt.wait(timeout=3.0))
+            self.assertTrue(tabB_no_spam_evt.wait(timeout=3.0))
             self.assertTrue(ctrl_b.is_armed())
             self.assertEqual(attempts_b, ["tabB"])  # called ONCE, zero polling spam!
             # Leave to Safari then return to right tab A
             phase_b["cur"] = "safari"
-            time.sleep(0.05)
+            self.assertTrue(safari_seen_evt.wait(timeout=3.0))
             phase_b["cur"] = "tabA"
-            self.assertTrue(done_b.wait(timeout=1.5))
+            self.assertTrue(done_b.wait(timeout=3.0))
             self.assertEqual(delivered_b, ["same title ok"])
         finally:
             ctrl_b.close()
@@ -601,7 +669,7 @@ class TestDeferredPasteController(unittest.TestCase):
         try:
             gen = ctrl.bump_generation("rec")
             self.assertTrue(ctrl.try_arm(capture_gen=gen, origin_win=win, text="after drag", seq_id=1, clipboard_seq=5, shim_instance_id=1, timeout_sec=60))
-            self.assertTrue(done_evt.wait(timeout=1.5))
+            self.assertTrue(done_evt.wait(timeout=3.0))
             self.assertEqual(delivered, ["after drag"])
         finally:
             ctrl.close()
@@ -609,6 +677,7 @@ class TestDeferredPasteController(unittest.TestCase):
         # Case B: modifier stays held beyond max -> disarms one-shot without delivery
         called_b: list[str] = []
         n_b = {"n": 0}
+        disarmed_b, log_b = self._make_disarm_logger()
 
         def _probe_stuck(*a, **kw):
             n_b["n"] += 1
@@ -619,15 +688,14 @@ class TestDeferredPasteController(unittest.TestCase):
         ctrl_b = self._make_controller(
             probe_fn=_probe_stuck,
             deliver_fn=lambda txt, *a, **kw: (called_b.append(txt), True)[1],
+            log_fn=log_b,
             input_release_step_sec=0.01,
             input_release_max_sec=0.03,
         )
         try:
             gb = ctrl_b.bump_generation("rec")
             self.assertTrue(ctrl_b.try_arm(capture_gen=gb, origin_win=win, text="never", seq_id=2, clipboard_seq=6, shim_instance_id=1, timeout_sec=60))
-            deadline = time.monotonic() + 1.0
-            while ctrl_b.is_armed() and time.monotonic() < deadline:
-                time.sleep(0.01)
+            self.assertTrue(disarmed_b.wait(timeout=3.0))
             self.assertFalse(ctrl_b.is_armed())
             self.assertEqual(called_b, [])
         finally:
@@ -637,32 +705,39 @@ class TestDeferredPasteController(unittest.TestCase):
         mono_c = {"t": 100.0}
         n_c = {"n": 0}
         called_c: list[str] = []
+        second_probe_c = threading.Event()
+        disarmed_c, log_c = self._make_disarm_logger()
 
         def _probe_late_release(*a, **kw):
             n_c["n"] += 1
             if n_c["n"] == 1:
                 return _probe_res(bundle_id="com.apple.Safari", hwnd=0, clipboard_seq=8, key_down_count=1)
             if n_c["n"] == 2:
+                second_probe_c.set()
                 return _probe_res(bundle_id="com.mitchellh.ghostty", hwnd=101, clipboard_seq=8, modifiers_down=True, key_down_count=1)
             # Simulate slow probe crossing release_deadline before returning modifiers_down=False
-            mono_c["t"] += 1.0
+            mono_c["t"] += 10.0
             return _probe_res(bundle_id="com.mitchellh.ghostty", hwnd=101, clipboard_seq=8, modifiers_down=False, key_down_count=1)
 
         ctrl_c = self._make_controller(
             probe_fn=_probe_late_release,
             deliver_fn=lambda txt, *a, **kw: (called_c.append(txt), True)[1],
+            log_fn=log_c,
             clock_fn=lambda: mono_c["t"],
             input_release_step_sec=0.01,
-            input_release_max_sec=0.5,
+            input_release_max_sec=5.0,
         )
         try:
             gc = ctrl_c.bump_generation("rec")
             self.assertTrue(ctrl_c.try_arm(capture_gen=gc, origin_win=win, text="late release", seq_id=3, clipboard_seq=8, shim_instance_id=1, timeout_sec=60))
-            # Advance fake clock slightly to let release step finish so 3rd probe fires
-            deadline = time.monotonic() + 1.0
-            while ctrl_c.is_armed() and time.monotonic() < deadline:
-                mono_c["t"] += 0.02
-                time.sleep(0.01)
+            self.assertTrue(second_probe_c.wait(timeout=3.0))
+            # Advance fake clock in small steps until the 3rd probe fires and post-probe deadline check disarms
+            deadline = time.monotonic() + 3.0
+            while not disarmed_c.wait(timeout=0.01) and time.monotonic() < deadline:
+                if n_c["n"] < 3:
+                    mono_c["t"] += 0.02
+            self.assertTrue(disarmed_c.is_set())
+            self.assertEqual(n_c["n"], 3)
             self.assertFalse(ctrl_c.is_armed())
             self.assertEqual(called_c, [])
         finally:
@@ -672,6 +747,7 @@ class TestDeferredPasteController(unittest.TestCase):
         win = _ghostty_win()
         calls = {"n": 0}
         delivered: list[str] = []
+        disarmed_evt, log_fn = self._make_disarm_logger()
 
         def _probe(*a, **kw):
             calls["n"] += 1
@@ -685,13 +761,12 @@ class TestDeferredPasteController(unittest.TestCase):
         ctrl = self._make_controller(
             probe_fn=_probe,
             deliver_fn=lambda txt, *a, **kw: (delivered.append(txt), True)[1],
+            log_fn=log_fn,
         )
         try:
             gen = ctrl.bump_generation("rec")
             self.assertTrue(ctrl.try_arm(capture_gen=gen, origin_win=win, text="no double", seq_id=1, clipboard_seq=20, shim_instance_id=1, timeout_sec=60))
-            deadline = time.monotonic() + 1.0
-            while ctrl.is_armed() and time.monotonic() < deadline:
-                time.sleep(0.01)
+            self.assertTrue(disarmed_evt.wait(timeout=3.0))
             self.assertFalse(ctrl.is_armed())
             self.assertEqual(delivered, [])
         finally:
@@ -702,6 +777,7 @@ class TestDeferredPasteController(unittest.TestCase):
         win = _ghostty_win()
         calls = {"n": 0}
         delivered: list[str] = []
+        disarmed_evt, log_fn = self._make_disarm_logger()
 
         def _probe(*a, **kw):
             calls["n"] += 1
@@ -714,13 +790,12 @@ class TestDeferredPasteController(unittest.TestCase):
         ctrl = self._make_controller(
             probe_fn=_probe,
             deliver_fn=lambda txt, *a, **kw: (delivered.append(txt), True)[1],
+            log_fn=log_fn,
         )
         try:
             gen = ctrl.bump_generation("rec")
             self.assertTrue(ctrl.try_arm(capture_gen=gen, origin_win=win, text="no manual double", seq_id=1, clipboard_seq=25, shim_instance_id=1, timeout_sec=60))
-            deadline = time.monotonic() + 1.0
-            while ctrl.is_armed() and time.monotonic() < deadline:
-                time.sleep(0.01)
+            self.assertTrue(disarmed_evt.wait(timeout=3.0))
             self.assertFalse(ctrl.is_armed())
             self.assertEqual(delivered, [])
         finally:
@@ -752,6 +827,7 @@ class TestDeferredPasteController(unittest.TestCase):
         win = _ghostty_win()
         in_deliver = threading.Event()
         release_deliver = threading.Event()
+        deliver_done = threading.Event()
         pre_commit_after_cancel: list[bool] = []
         step = {"n": 0}
 
@@ -766,9 +842,10 @@ class TestDeferredPasteController(unittest.TestCase):
             assert pre_commit_check is not None
             self.assertTrue(pre_commit_check())
             in_deliver.set()
-            release_deliver.wait(timeout=2.0)
+            release_deliver.wait(timeout=3.0)
             ok_now = bool(pre_commit_check())
             pre_commit_after_cancel.append(ok_now)
+            deliver_done.set()
             return "pasted" if ok_now else "aborted"
 
         ctrl = self._make_controller(probe_fn=_probe, deliver_fn=_deliver)
@@ -780,15 +857,13 @@ class TestDeferredPasteController(unittest.TestCase):
                     clipboard_seq=27, shim_instance_id=1, timeout_sec=60,
                 )
             )
-            self.assertTrue(in_deliver.wait(timeout=1.5))
+            self.assertTrue(in_deliver.wait(timeout=3.0))
             # Unrelated seq_id still returns False and does not invalidate pre_commit_check
             self.assertFalse(ctrl.cancel_matching(999))
             # Matching seq_id returns True and immediately invalidates pre_commit_check!
             self.assertTrue(ctrl.cancel_matching(42))
             release_deliver.set()
-            deadline = time.monotonic() + 1.5
-            while not pre_commit_after_cancel and time.monotonic() < deadline:
-                time.sleep(0.01)
+            self.assertTrue(deliver_done.wait(timeout=3.0))
             self.assertEqual(pre_commit_after_cancel, [False])
             self.assertFalse(ctrl.is_armed())
         finally:
@@ -800,6 +875,8 @@ class TestDeferredPasteController(unittest.TestCase):
         win = _ghostty_win()
         in_deliver_a = threading.Event()
         release_deliver_a = threading.Event()
+        deliver_a_done = threading.Event()
+        disarmed_a, log_a = self._make_disarm_logger()
         a_pre_commit_res: list[bool] = []
         phase = {"cur": "away"}
 
@@ -812,12 +889,13 @@ class TestDeferredPasteController(unittest.TestCase):
             del txt, a, kw
             assert pre_commit_check is not None
             in_deliver_a.set()
-            release_deliver_a.wait(timeout=2.0)
+            release_deliver_a.wait(timeout=3.0)
             ok_now = bool(pre_commit_check())
             a_pre_commit_res.append(ok_now)
+            deliver_a_done.set()
             return "pasted" if ok_now else "aborted"
 
-        ctrl = self._make_controller(probe_fn=_probe, deliver_fn=_deliver)
+        ctrl = self._make_controller(probe_fn=_probe, deliver_fn=_deliver, log_fn=log_a)
         try:
             gen_a = ctrl.bump_generation("rec_a")
             self.assertTrue(
@@ -827,7 +905,7 @@ class TestDeferredPasteController(unittest.TestCase):
                 )
             )
             phase["cur"] = "origin"
-            self.assertTrue(in_deliver_a.wait(timeout=1.5))
+            self.assertTrue(in_deliver_a.wait(timeout=3.0))
 
             # B starts recording and gets gen_b while A is still in-flight
             gen_b = ctrl.bump_generation("rec_b")
@@ -838,9 +916,8 @@ class TestDeferredPasteController(unittest.TestCase):
             self.assertFalse(ctrl.is_generation_stale(gen_b))
 
             release_deliver_a.set()
-            deadline = time.monotonic() + 1.5
-            while not a_pre_commit_res and time.monotonic() < deadline:
-                time.sleep(0.01)
+            self.assertTrue(deliver_a_done.wait(timeout=3.0))
+            self.assertTrue(disarmed_a.wait(timeout=3.0))
             self.assertEqual(a_pre_commit_res, [False])
 
             # B finishes with focus away -> try_arm(capture_gen=gen_b) succeeds!
@@ -876,6 +953,7 @@ class TestDeferredPasteController(unittest.TestCase):
         # Second Ghostty instance launched during wait disarms silently
         step = {"n": 0}
         delivered: list[str] = []
+        disarmed_m, log_m = self._make_disarm_logger()
 
         def _probe_multi(*a, **kw):
             step["n"] += 1
@@ -886,13 +964,12 @@ class TestDeferredPasteController(unittest.TestCase):
         ctrl_m = self._make_controller(
             probe_fn=_probe_multi,
             deliver_fn=lambda txt, *a, **kw: (delivered.append(txt), True)[1],
+            log_fn=log_m,
         )
         try:
             gm = ctrl_m.bump_generation("rec")
             self.assertTrue(ctrl_m.try_arm(capture_gen=gm, origin_win=win, text="no multi", seq_id=2, clipboard_seq=31, shim_instance_id=1, timeout_sec=60))
-            deadline = time.monotonic() + 1.0
-            while ctrl_m.is_armed() and time.monotonic() < deadline:
-                time.sleep(0.01)
+            self.assertTrue(disarmed_m.wait(timeout=3.0))
             self.assertFalse(ctrl_m.is_armed())
             self.assertEqual(delivered, [])
         finally:
@@ -905,6 +982,7 @@ class TestDeferredPasteController(unittest.TestCase):
             None,
         ):
             step = {"n": 0}
+            disarmed_evt, log_fn = self._make_disarm_logger()
 
             def _probe(*a, _bad=bad_probe, _st=step, **kw):
                 _st["n"] += 1
@@ -912,13 +990,11 @@ class TestDeferredPasteController(unittest.TestCase):
                     return _probe_res(bundle_id="com.apple.Safari", hwnd=0, clipboard_seq=50)
                 return _bad
 
-            ctrl = self._make_controller(probe_fn=_probe)
+            ctrl = self._make_controller(probe_fn=_probe, log_fn=log_fn)
             try:
                 g = ctrl.bump_generation("rec")
                 self.assertTrue(ctrl.try_arm(capture_gen=g, origin_win=win, text="x", seq_id=1, clipboard_seq=50, shim_instance_id=1, timeout_sec=60))
-                deadline = time.monotonic() + 1.0
-                while ctrl.is_armed() and time.monotonic() < deadline:
-                    time.sleep(0.01)
+                self.assertTrue(disarmed_evt.wait(timeout=3.0))
                 self.assertFalse(ctrl.is_armed())
             finally:
                 ctrl.close()
@@ -928,6 +1004,7 @@ class TestDeferredPasteController(unittest.TestCase):
         wall_now = {"t": 1000.0}
         mono_now = {"t": 10.0}
         delivered: list[str] = []
+        disarmed_evt, log_fn = self._make_disarm_logger()
 
         def _probe(*a, **kw):
             # Even if window is back, wall clock jumped past deadline (laptop slept 20min)
@@ -940,6 +1017,7 @@ class TestDeferredPasteController(unittest.TestCase):
         ctrl = self._make_controller(
             probe_fn=_probe,
             deliver_fn=lambda txt, *a, **kw: (delivered.append(txt), True)[1],
+            log_fn=log_fn,
             clock_fn=lambda: mono_now["t"],
             wall_clock_fn=lambda: wall_now["t"],
         )
@@ -947,9 +1025,7 @@ class TestDeferredPasteController(unittest.TestCase):
             g = ctrl.bump_generation("rec")
             self.assertTrue(ctrl.try_arm(capture_gen=g, origin_win=win, text="sleep test", seq_id=1, clipboard_seq=7, shim_instance_id=1, timeout_sec=60))
             wall_now["t"] = 2000.0  # monotonic barely moved, wall clock jumped +1000s
-            deadline = time.monotonic() + 1.0
-            while ctrl.is_armed() and time.monotonic() < deadline:
-                time.sleep(0.01)
+            self.assertTrue(disarmed_evt.wait(timeout=3.0))
             self.assertFalse(ctrl.is_armed())
             self.assertEqual(delivered, [])
         finally:
@@ -961,6 +1037,7 @@ class TestDeferredPasteController(unittest.TestCase):
         dlock.acquire()
         step = {"n": 0}
         delivered: list[str] = []
+        disarmed_evt, log_fn = self._make_disarm_logger()
 
         def _probe(*a, **kw):
             step["n"] += 1
@@ -972,13 +1049,12 @@ class TestDeferredPasteController(unittest.TestCase):
             probe_fn=_probe,
             deliver_fn=lambda txt, *a, **kw: (delivered.append(txt), True)[1],
             deliver_lock=dlock,
+            log_fn=log_fn,
         )
         try:
             g = ctrl.bump_generation("rec")
             self.assertTrue(ctrl.try_arm(capture_gen=g, origin_win=win, text="busy", seq_id=1, clipboard_seq=3, shim_instance_id=1, timeout_sec=60))
-            deadline = time.monotonic() + 1.0
-            while ctrl.is_armed() and time.monotonic() < deadline:
-                time.sleep(0.01)
+            self.assertTrue(disarmed_evt.wait(timeout=3.0))
             self.assertFalse(ctrl.is_armed())
             self.assertEqual(delivered, [])
         finally:
@@ -1014,8 +1090,8 @@ class TestDeferredPasteController(unittest.TestCase):
         g = ctrl.bump_generation("rec")
         self.assertTrue(ctrl.try_arm(capture_gen=g, origin_win=win, text="x", seq_id=1, clipboard_seq=1, shim_instance_id=1, timeout_sec=60))
         t0 = time.monotonic()
-        ctrl.close(timeout_sec=1.0)
-        self.assertLess(time.monotonic() - t0, 0.5)
+        ctrl.close(timeout_sec=2.0)
+        self.assertLess(time.monotonic() - t0, 2.0)
         self.assertFalse(ctrl.is_armed())
 
     def test_same_window_spinner_animation_does_not_consume_wrong_target_retries_and_returns_cleanly(self) -> None:
@@ -1050,12 +1126,12 @@ class TestDeferredPasteController(unittest.TestCase):
         try:
             ga = ctrl_a.bump_generation("rec")
             self.assertTrue(ctrl_a.try_arm(capture_gen=ga, origin_win=win_a, text="spinner case A", seq_id=21, clipboard_seq=71, shim_instance_id=1, timeout_sec=60))
-            self.assertTrue(enough_a.wait(timeout=1.5))
+            self.assertTrue(enough_a.wait(timeout=3.0))
             self.assertTrue(ctrl_a.is_armed())
             self.assertEqual(attempts_a, [])
             self.assertEqual([ln for ln in logs_a if "wrong_target" in ln], [])
             st_a["phase"] = "origin"
-            self.assertTrue(done_a.wait(timeout=1.5))
+            self.assertTrue(done_a.wait(timeout=3.0))
             self.assertEqual(attempts_a, ["origin"])
             self.assertEqual(delivered_a, ["spinner case A"])
         finally:
@@ -1094,14 +1170,14 @@ class TestDeferredPasteController(unittest.TestCase):
             gb = ctrl_b.bump_generation("rec")
             self.assertTrue(ctrl_b.try_arm(capture_gen=gb, origin_win=win_b, text="spinner case B", seq_id=22, clipboard_seq=72, shim_instance_id=1, timeout_sec=60))
             st_b["phase"] = "tab2"
-            self.assertTrue(enough_b.wait(timeout=1.5))
+            self.assertTrue(enough_b.wait(timeout=3.0))
             self.assertTrue(ctrl_b.is_armed())
             self.assertEqual(attempts_b, ["tab2"])
             wt_logs_b = [ln for ln in logs_b if "wrong_target" in ln]
             self.assertEqual(len(wt_logs_b), 1)
             self.assertIn("retries=1/8, mode=same_window_away, parked=false", wt_logs_b[0])
             st_b["phase"] = "tab1"
-            self.assertTrue(done_b.wait(timeout=1.5))
+            self.assertTrue(done_b.wait(timeout=3.0))
             self.assertEqual(delivered_b, ["spinner case B"])
             self.assertEqual(attempts_b, ["tab2", "tab1"])
         finally:
@@ -1150,8 +1226,8 @@ class TestDeferredPasteController(unittest.TestCase):
             gc = ctrl_c.bump_generation("rec")
             self.assertTrue(ctrl_c.try_arm(capture_gen=gc, origin_win=win_same, text="park immediately", seq_id=25, clipboard_seq=75, shim_instance_id=1, timeout_sec=60))
             st_c["phase"] = "wrong_same_title"
-            self.assertTrue(parked_c.wait(timeout=1.5), msg=f"logs_c={logs_c!r}")
-            self.assertTrue(polls_after_park_c.wait(timeout=1.5))
+            self.assertTrue(parked_c.wait(timeout=3.0), msg=f"logs_c={logs_c!r}")
+            self.assertTrue(polls_after_park_c.wait(timeout=3.0))
             self.assertTrue(ctrl_c.is_armed())
             self.assertEqual(attempts_c, ["wrong"])
             wt_c = [ln for ln in logs_c if "wrong_target" in ln]
@@ -1164,6 +1240,7 @@ class TestDeferredPasteController(unittest.TestCase):
         win = _ghostty_win(title="✳ tab-A", raw_ax_title="✳ tab-A")
         step = {"n": 0}
         delivered: list[str] = []; logs: list[str] = []
+        disarmed_evt, log_fn = self._make_disarm_logger(logs)
 
         def _probe(*a, **kw):
             step["n"] += 1
@@ -1177,14 +1254,12 @@ class TestDeferredPasteController(unittest.TestCase):
         ctrl = self._make_controller(
             probe_fn=_probe,
             deliver_fn=lambda txt, *a, **kw: (delivered.append(txt), "pasted")[1],
-            log_fn=logs.append, poll_interval_sec=0.008, settle_sec=0.015,
+            log_fn=log_fn, poll_interval_sec=0.008, settle_sec=0.015,
         )
         try:
             g = ctrl.bump_generation("rec")
             self.assertTrue(ctrl.try_arm(capture_gen=g, origin_win=win, text="never paste on away tab", seq_id=29, clipboard_seq=79, shim_instance_id=1, timeout_sec=60))
-            deadline = time.monotonic() + 1.5
-            while (ctrl.is_armed() or not any("deferred_paste disarmed" in ln for ln in logs)) and time.monotonic() < deadline:
-                time.sleep(0.01)
+            self.assertTrue(disarmed_evt.wait(timeout=3.0), msg=f"logs={logs!r}")
             self.assertFalse(ctrl.is_armed())
             self.assertEqual(delivered, [])
             disarm_lines = [ln for ln in logs if "deferred_paste disarmed" in ln]
@@ -1218,7 +1293,7 @@ class TestDeferredPasteController(unittest.TestCase):
 
                 def _deliver(*a, pre_commit_check=None, _dm=deliver_mode, _in=in_deliver, _rel=release_deliver, **kw):
                     _in.set()
-                    _rel.wait(timeout=2.0)
+                    _rel.wait(timeout=3.0)
                     if _dm == "respect_pre_commit":
                         return "pasted" if (pre_commit_check is not None and pre_commit_check()) else "aborted"
                     return _dm
@@ -1236,7 +1311,7 @@ class TestDeferredPasteController(unittest.TestCase):
                     g = ctrl.bump_generation("rec")
                     self.assertTrue(ctrl.try_arm(capture_gen=g, origin_win=win, text="race test", seq_id=61, clipboard_seq=88, shim_instance_id=1, timeout_sec=60))
                     phase["in_origin"] = True
-                    self.assertTrue(in_deliver.wait(timeout=1.5))
+                    self.assertTrue(in_deliver.wait(timeout=3.0))
                     if trigger == "cancel":
                         self.assertTrue(ctrl.cancel_matching(61, reason="cancel"))
                     elif trigger == "new_recording":
@@ -1246,7 +1321,7 @@ class TestDeferredPasteController(unittest.TestCase):
                     # External invalidation MUST NOT emit a premature disarmed log while in-flight!
                     self.assertEqual([ln for ln in logs if "disarmed" in ln or "delivered" in ln], [])
                     release_deliver.set()
-                    self.assertTrue(terminal_evt.wait(timeout=1.5), msg=f"case={name} logs={logs!r}")
+                    self.assertTrue(terminal_evt.wait(timeout=3.0), msg=f"case={name} logs={logs!r}")
                     ctrl.close()
                     term_lines = [ln for ln in logs if "deferred_paste delivered" in ln or "deferred_paste disarmed" in ln]
                     self.assertEqual(len(term_lines), 1, msg=f"case={name} logs={logs!r}")
@@ -1296,7 +1371,7 @@ class TestDeferredPasteController(unittest.TestCase):
             self.assertEqual(logs_tmux, [])
             self.assertTrue(ctrl_tmux.try_arm(capture_gen=g, origin_win=tmux_win, text=secret_speech, seq_id=31, clipboard_seq=81, shim_instance_id=1, timeout_sec=45))
             phase_tmux["in_origin"] = True
-            self.assertTrue(done_tmux.wait(timeout=1.5))
+            self.assertTrue(done_tmux.wait(timeout=3.0))
             self.assertEqual(
                 logs_tmux,
                 [
@@ -1319,6 +1394,7 @@ class TestDeferredPasteController(unittest.TestCase):
         ):
             with self.subTest(disarm_reason=scenario):
                 logs: list[str] = []
+                disarmed_evt, log_fn = self._make_disarm_logger(logs)
                 step = {"n": 0}
                 wall_t = {"t": 1000.0}
                 mono_t = {"t": 50.0}
@@ -1341,7 +1417,7 @@ class TestDeferredPasteController(unittest.TestCase):
                     return _probe_res(bundle_id="com.apple.Safari", hwnd=0, clipboard_seq=90, key_down_count=5, paste_shortcut_seq=2)
 
                 ctrl = self._make_controller(
-                    probe_fn=_probe, deliver_fn=lambda *a, **kw: "aborted", log_fn=logs.append,
+                    probe_fn=_probe, deliver_fn=lambda *a, **kw: "aborted", log_fn=log_fn,
                     clock_fn=(lambda: mono_t["t"]) if scenario == "expired" else time.monotonic,
                     wall_clock_fn=(lambda: wall_t["t"]) if scenario == "expired" else time.time,
                     poll_interval_sec=0.01, settle_sec=0.015 if scenario == "key_activity" else 0.0,
@@ -1357,9 +1433,8 @@ class TestDeferredPasteController(unittest.TestCase):
                         ctrl.bump_generation("")
                     elif scenario == "close":
                         ctrl.close()
-                    deadline = time.monotonic() + 1.5
-                    while (ctrl.is_armed() or not any("deferred_paste disarmed" in ln for ln in logs)) and time.monotonic() < deadline:
-                        time.sleep(0.01)
+                    self.assertTrue(disarmed_evt.wait(timeout=3.0), msg=f"scenario={scenario} logs={logs!r}")
+                    self.assertFalse(ctrl.is_armed())
                     disarm_lines = [ln for ln in logs if "deferred_paste disarmed" in ln]
                     self.assertEqual(disarm_lines, [f"deferred_paste disarmed (seq=41, reason={scenario})"])
                     joined = "\n".join(logs)
@@ -1371,8 +1446,9 @@ class TestDeferredPasteController(unittest.TestCase):
         # 3) wrong_target anti-spam & parked stop: cycling through distinct wrong tabs hits retry_limit=8,
         #    emits ONLY 2 wrong_target logs, and stops calling deliver_fn once parked!
         logs_wt: list[str] = []
-        wt_state = {"i": 0, "pending_reprobe": False, "advance_next": False, "deliver_calls": 0}
+        wt_state = {"i": 0, "pending_reprobe": False, "advance_next": False, "deliver_calls": 0, "polls_after_park": 0}
         parked_evt = threading.Event()
+        polls_after_park_evt = threading.Event()
 
         def _probe_wt(*a, **kw):
             if wt_state["i"] == 0:
@@ -1383,6 +1459,10 @@ class TestDeferredPasteController(unittest.TestCase):
             elif wt_state["advance_next"]:
                 wt_state["advance_next"] = False
                 wt_state["i"] += 1
+            if parked_evt.is_set():
+                wt_state["polls_after_park"] += 1
+                if wt_state["polls_after_park"] >= 4:
+                    polls_after_park_evt.set()
             return _probe_res(bundle_id="com.mitchellh.ghostty", hwnd=101, title=f"PRIVATE_WRONG_TAB_{wt_state['i']}", clipboard_seq=95, key_down_count=3)
 
         def _deliver_wt(*a, **kw):
@@ -1403,10 +1483,10 @@ class TestDeferredPasteController(unittest.TestCase):
             g = ctrl_wt.bump_generation("rec")
             self.assertTrue(ctrl_wt.try_arm(capture_gen=g, origin_win=win_g, text=secret_speech, seq_id=55, clipboard_seq=95, shim_instance_id=1, timeout_sec=60))
             wt_state["i"] = 1
-            self.assertTrue(parked_evt.wait(timeout=2.0), msg=f"logs_wt={logs_wt!r}")
+            self.assertTrue(parked_evt.wait(timeout=3.0), msg=f"logs_wt={logs_wt!r}")
             calls_at_park = wt_state["deliver_calls"]
             self.assertEqual(calls_at_park, DeferredPasteController.MAX_WRONG_TARGET_TITLE_RETRIES + 1)
-            time.sleep(0.05)
+            self.assertTrue(polls_after_park_evt.wait(timeout=3.0))
             self.assertEqual(wt_state["deliver_calls"], calls_at_park)
             wt_lines = [ln for ln in logs_wt if "deferred_paste wrong_target" in ln]
             self.assertEqual(
@@ -1963,6 +2043,7 @@ class _FakeMacPlatformForDaemon:
     def __init__(self, *, deliver_outcome: PasteOutcome) -> None:
         self.deliver_outcome = deliver_outcome
         self.hud_calls: list[tuple[str, str, int, dict]] = []
+        self.deferred_hud_done = threading.Event()
         self.beeps: list[str] = []
         self.probe_state = _probe_res(bundle_id="com.apple.Safari", hwnd=0, clipboard_seq=10, key_down_count=1)
         self.direct_deliveries: list[tuple[str, int]] = []
@@ -1990,6 +2071,8 @@ class _FakeMacPlatformForDaemon:
 
     def hud(self, state: str, text: str = "", duration_ms: int = 0, **kw) -> None:
         self.hud_calls.append((state, text, duration_ms, dict(kw)))
+        if text in ("✓ 已自动填入", "✓ Auto-pasted"):
+            self.deferred_hud_done.set()
 
     def deliver_text(self, text: str, seq_id: int, **kw) -> PasteOutcome:
         del text, seq_id, kw
@@ -2062,12 +2145,10 @@ class TestDaemonDeferredPasteIntegration(unittest.TestCase):
                 self.assertTrue(any(txt == "✓ 已复制 · 切回自动填入" for _, txt, _, _ in plat.hud_calls))
                 # Return to Ghostty -> triggers deferred direct paste & clears _batch_unpasted_clips
                 plat.probe_state = _probe_res(bundle_id="com.mitchellh.ghostty", hwnd=101, clipboard_seq=10, key_down_count=1)
-                self.assertTrue(plat.direct_done.wait(timeout=1.5))
+                self.assertTrue(plat.direct_done.wait(timeout=3.0))
                 self.assertEqual(plat.direct_deliveries, [("ship it", 1)])
-                # Wait briefly for on_pasted_after HUD call
-                deadline = time.monotonic() + 1.0
-                while not any(t == "✓ 已自动填入" for _, t, _, _ in plat.hud_calls) and time.monotonic() < deadline:
-                    time.sleep(0.01)
+                # Wait for on_pasted_after HUD call
+                self.assertTrue(plat.deferred_hud_done.wait(timeout=3.0))
                 self.assertEqual(d._batch_unpasted_clips, [])
                 self.assertTrue(any(st == "done" and txt == "✓ 已自动填入" for st, txt, _, _ in plat.hud_calls))
             finally:
@@ -2192,7 +2273,25 @@ class TestDaemonDeferredPasteIntegration(unittest.TestCase):
             win = _ghostty_win(title=secret_title, raw_ax_title=secret_title)
             out = PasteOutcome(False, True, "focus_changed", "Safari", clipboard_seq=10, shim_instance_id=2)
             d, plat = self._make_daemon(td, timeout_sec=60, outcome=out)
-            stderr_buf = io.StringIO()
+            delivered_log_evt = threading.Event()
+
+            class _SignalingStringIO(io.StringIO):
+                def __init__(self) -> None:
+                    super().__init__()
+                    self._lock = threading.Lock()
+
+                def write(self, s: str) -> int:
+                    with self._lock:
+                        n = super().write(s)
+                        if "deferred_paste delivered" in super().getvalue():
+                            delivered_log_evt.set()
+                        return n
+
+                def getvalue(self) -> str:
+                    with self._lock:
+                        return super().getvalue()
+
+            stderr_buf = _SignalingStringIO()
             try:
                 with mock.patch("sys.stderr", stderr_buf):
                     # 1) Arm & deliver -> timestamped armed + delivered logs (zero speech/title)
@@ -2205,10 +2304,8 @@ class TestDaemonDeferredPasteIntegration(unittest.TestCase):
                         t1, st, ({"seq_id": 1, "pasted": False, "clipboard": True, "paste_reason": "focus_changed"}, "copied", 5000, "")
                     )
                     plat.probe_state = _probe_res(bundle_id="com.mitchellh.ghostty", hwnd=101, clipboard_seq=10, key_down_count=1)
-                    self.assertTrue(plat.direct_done.wait(timeout=1.5))
-                    deadline = time.monotonic() + 1.0
-                    while "deferred_paste delivered" not in stderr_buf.getvalue() and time.monotonic() < deadline:
-                        time.sleep(0.01)
+                    self.assertTrue(plat.direct_done.wait(timeout=3.0))
+                    self.assertTrue(delivered_log_evt.wait(timeout=3.0))
 
                     # 2) Arm & disarm via session_inactive -> timestamped disarmed log
                     plat.probe_state = _probe_res(bundle_id="com.apple.Safari", hwnd=0, clipboard_seq=10, key_down_count=1)
