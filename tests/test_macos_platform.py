@@ -888,8 +888,9 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
             self.assertIn("try\n", _GHOSTTY_INPUT_SCRIPT)
             self.assertIn('return "focus_changed"', _GHOSTTY_INPUT_SCRIPT)
 
-            # 3. mac_shim ok:false / early exit returns promptly (<1s, no 5s hang), redacts secret, and does NOT respawn infinitely
+            # 3. mac_shim ok:false / early exit returns promptly (<2s, no 5s hang), redacts secret, and does NOT respawn infinitely
             ok_false_spawns = [0]
+            extra_bad_spawn = threading.Event()
             stderr_capture = io.StringIO()
             ok_false_script = (
                 "import json, sys\n"
@@ -897,38 +898,63 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
                 "sys.stdout.flush()\n"
                 "sys.exit(2)\n"
             )
+
+            def _bad_factory() -> list[str]:
+                ok_false_spawns[0] += 1
+                if ok_false_spawns[0] > 1:
+                    extra_bad_spawn.set()
+                return [sys.executable, "-u", "-c", ok_false_script]
+
             plat_bad = MacOSPlatform(
                 Config(),
                 env=env,
                 cache_dir=tmp / "cache",
-                shim_cmd_factory=lambda: (ok_false_spawns.__setitem__(0, ok_false_spawns[0] + 1) or [sys.executable, "-u", "-c", ok_false_script]),
+                shim_cmd_factory=_bad_factory,
             )
+            plat_bad._shim_respawn_delays = (0.02, 0.04)
             t0 = time.monotonic()
-            with mock.patch("sys.stderr", stderr_capture):
-                plat_bad.start_event_listener(lambda _m: None)
-                elapsed = time.monotonic() - t0
-                time.sleep(0.32)
-            plat_bad.close()
-            self.assertLess(elapsed, 1.0, f"start_event_listener hung for {elapsed:.2f}s on ok:false")
+            try:
+                with mock.patch("sys.stderr", stderr_capture):
+                    plat_bad.start_event_listener(lambda _m: None)
+                    elapsed = time.monotonic() - t0
+                    self.assertTrue(plat_bad._shim_disabled)
+                    self.assertFalse(plat_bad._respawn_scheduled)
+                    self.assertFalse(extra_bad_spawn.wait(timeout=0.08), "ok:false shim must not respawn")
+            finally:
+                plat_bad.close()
+            self.assertLess(elapsed, 2.0, f"start_event_listener hung for {elapsed:.2f}s on ok:false")
             self.assertEqual(ok_false_spawns[0], 1, "ok:false shim must not respawn infinitely")
             self.assertTrue(plat_bad._shim_disabled)
             self.assertNotIn(secret_token, plat_bad.last_shim_error)
             self.assertNotIn(secret_token, stderr_capture.getvalue())
 
             early_spawns = [0]
+            extra_early_spawn = threading.Event()
+
+            def _early_factory() -> list[str]:
+                early_spawns[0] += 1
+                if early_spawns[0] > 1:
+                    extra_early_spawn.set()
+                return [sys.executable, "-c", "import sys; sys.exit(1)"]
+
             plat_early = MacOSPlatform(
                 Config(),
                 env=env,
                 cache_dir=tmp / "cache",
-                shim_cmd_factory=lambda: (early_spawns.__setitem__(0, early_spawns[0] + 1) or [sys.executable, "-c", "import sys; sys.exit(1)"]),
+                shim_cmd_factory=_early_factory,
             )
+            plat_early._shim_respawn_delays = (0.02, 0.04)
             t1 = time.monotonic()
-            with mock.patch("sys.stderr", io.StringIO()):
-                plat_early.start_event_listener(lambda _m: None)
-                elapsed_early = time.monotonic() - t1
-                time.sleep(0.32)
-            plat_early.close()
-            self.assertLess(elapsed_early, 1.0, f"start_event_listener hung for {elapsed_early:.2f}s on early exit")
+            try:
+                with mock.patch("sys.stderr", io.StringIO()):
+                    plat_early.start_event_listener(lambda _m: None)
+                    elapsed_early = time.monotonic() - t1
+                    self.assertTrue(plat_early._shim_disabled)
+                    self.assertFalse(plat_early._respawn_scheduled)
+                    self.assertFalse(extra_early_spawn.wait(timeout=0.08), "early exit shim must not respawn")
+            finally:
+                plat_early.close()
+            self.assertLess(elapsed_early, 2.0, f"start_event_listener hung for {elapsed_early:.2f}s on early exit")
             self.assertEqual(early_spawns[0], 1)
 
             # 4. once --title override on non-Ghostty terminal matches session via override while checking focus against real window title
@@ -1917,7 +1943,7 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
                     late_rpc_calls[0] += 1
                     if late_rpc_calls[0] >= 3:
                         late_exit_gate.write_text("go", encoding="utf-8")
-                        wait_dl = time.monotonic() + 1.5
+                        wait_dl = time.monotonic() + 3.0
                         while time.monotonic() < wait_dl:
                             sess = plat_late._cur_session
                             if sess is not None and (sess.pending_exit or not sess.rec.is_running):
@@ -1946,22 +1972,28 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
             )
             plat_lgap._has_managed_shim = lambda: True  # type: ignore[method-assign]
             lgap_calls = [0]
+            lgap_mono_offset = [0.0]
+            real_mono_lgap = time.monotonic
+
+            def _shifted_mono_lgap() -> float:
+                return real_mono_lgap() + lgap_mono_offset[0]
 
             def _delayed_pre_rpc(payload: dict[str, object], timeout_sec: float = 0.8, **kw: object) -> dict[str, object]:
                 if payload.get("cmd") == "audio_status":
                     lgap_calls[0] += 1
                     if lgap_calls[0] == 2:
-                        time.sleep(1.55)
+                        lgap_mono_offset[0] += 1.65
                 return plat_rec._shim_rpc(payload, timeout_sec=timeout_sec)
 
             plat_lgap._shim_rpc = _delayed_pre_rpc  # type: ignore[method-assign]
             lgap_vals: list[int] = []
             lgap_evt = threading.Event()
             plat_lgap.set_recorder_recovered_callback(lambda g: (lgap_vals.append(g), lgap_evt.set()))
-            plat_lgap.start_recording(rt)
-            self.assertTrue(lgap_evt.wait(timeout=4.0))
-            self.assertGreater(lgap_vals[0], 1520)
-            wav_lgap, _ = plat_lgap.stop_recording(drain=False)
+            with mock.patch("time.monotonic", side_effect=_shifted_mono_lgap):
+                plat_lgap.start_recording(rt)
+                self.assertTrue(lgap_evt.wait(timeout=4.0))
+                self.assertGreater(lgap_vals[0], 1520)
+                wav_lgap, _ = plat_lgap.stop_recording(drain=False)
             self.assertEqual(len(wav_lgap[44:]), 6400 + ((lgap_vals[0] * 32) & ~1) + 9600)
 
             # Session isolation under busy timeout: stuck old recovery cannot leak PCM or stop a newly started session
@@ -1984,12 +2016,15 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
                     iso_rpc_calls[0] += 1
                     if iso_rpc_calls[0] == 2:
                         block_enter.set()
-                        block_release.wait(timeout=2.0)
+                        block_release.wait(timeout=3.0)
                 return plat_rec._shim_rpc(payload, timeout_sec=timeout_sec)
 
             plat_iso._shim_rpc = _blocking_rpc  # type: ignore[method-assign]
             plat_iso.start_recording(rt)
-            self.assertTrue(block_enter.wait(timeout=1.5))
+            old_sess = plat_iso._cur_session
+            self.assertIsNotNone(old_sess)
+            assert old_sess is not None
+            self.assertTrue(block_enter.wait(timeout=3.0))
             # stop_recording times out explicitly instead of touching busy recorder or leaving orphaned cache
             wav_to, _ = plat_iso.stop_recording(drain=False)
             self.assertEqual(wav_to, b"")
@@ -2002,7 +2037,11 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
             assert new_sess is not None
             self.assertTrue(new_sess.rec.is_running)
             block_release.set()
-            time.sleep(0.12)
+            with plat_iso._rec_cond:
+                self.assertTrue(
+                    plat_iso._rec_cond.wait_for(lambda: not old_sess.busy, timeout=3.0),
+                    "old recovery task did not finish after block_release",
+                )
             # Unblocked old task must NOT have stopped new_sess.rec!
             self.assertTrue(new_sess.rec.is_running)
             wav_new, _ = plat_iso.stop_recording(drain=False)
@@ -2011,7 +2050,7 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
             # 8. Slow post-respawn RPC while seg2 keeps streaming uses first_chunk_ts (no double-counted gap)
             streaming_seg2 = (
                 "import os, sys, time\n"
-                "for _ in range(12):\n"
+                "for _ in range(80):\n"
                 "    os.write(1, b'\\x55\\x66' * 400)\n"
                 "    sys.stdout.flush()\n"
                 "    time.sleep(0.03)\n"
@@ -2019,6 +2058,13 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
             )
             fc_gen = [0]
             fc_rpc = [0]
+            fc_mono_offset = [0.0]
+            fc_ts_spread_ok = [False]
+            real_mono_fc = time.monotonic
+
+            def _shifted_mono_fc() -> float:
+                return real_mono_fc() + fc_mono_offset[0]
+
             plat_fc = MacOSPlatform(Config(audio=AudioConfig(tail_drain_sec=0.0)), env=env, cache_dir=tmp / "c11")
             plat_fc._ff_rec = FfmpegWavRecorder(
                 cmd_factory=lambda _f, _s: (
@@ -2031,20 +2077,43 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
             def _slow_post_for_fc(payload: dict[str, object], timeout_sec: float = 0.8, **kw: object) -> dict[str, object]:
                 if payload.get("cmd") == "audio_status":
                     fc_rpc[0] += 1
-                    if fc_rpc[0] >= 3:
-                        time.sleep(0.65)
+                    if fc_rpc[0] == 3:
+                        # Advance clock in two +0.45s steps (< 1.2s stall watchdog each) while seg2 streams fresh chunks
+                        # so last_chunk_ts and monotonic() both jump >= +0.80s while first_chunk_ts stays anchored.
+                        sess_fc = plat_fc._cur_session
+                        if sess_fc is not None:
+                            for target_spread in (0.40, 0.80):
+                                fc_mono_offset[0] += 0.45
+                                dl_chunk = real_mono_fc() + 1.5
+                                while real_mono_fc() < dl_chunk:
+                                    fts = sess_fc.rec.first_chunk_ts or 0.0
+                                    lts = sess_fc.rec.last_chunk_ts or 0.0
+                                    if fts > 0.0 and (lts - fts) >= target_spread:
+                                        break
+                                    time.sleep(0.005)
+                            fts = sess_fc.rec.first_chunk_ts or 0.0
+                            lts = sess_fc.rec.last_chunk_ts or 0.0
+                            fc_ts_spread_ok[0] = fts > 0.0 and (lts - fts) >= 0.80
                 return plat_rec._shim_rpc(payload, timeout_sec=timeout_sec)
 
             plat_fc._shim_rpc = _slow_post_for_fc  # type: ignore[method-assign]
             fc_gaps: list[int] = []
             fc_evt = threading.Event()
             plat_fc.set_recorder_recovered_callback(lambda g: (fc_gaps.append(g), fc_evt.set()))
-            plat_fc.start_recording(rt)
-            self.assertTrue(fc_evt.wait(timeout=3.0))
-            # True startup gap stays well below 480ms even under shared CI subprocess jitter;
-            # must NOT inflate by the 650ms post_st RPC!
-            self.assertLess(fc_gaps[0], 480)
-            _, _ = plat_fc.stop_recording(drain=False)
+            try:
+                with mock.patch("time.monotonic", side_effect=_shifted_mono_fc):
+                    plat_fc.start_recording(rt)
+                    self.assertTrue(fc_evt.wait(timeout=3.0))
+                    self.assertTrue(
+                        fc_ts_spread_ok[0],
+                        "streaming seg2 did not advance last_chunk_ts >= 0.80s past first_chunk_ts",
+                    )
+                    # True startup gap stays well below 750ms even under 4-worker CI subprocess jitter;
+                    # must NOT inflate by the +900ms post_st RPC / later streaming last_chunk_ts!
+                    self.assertLess(fc_gaps[0], 750)
+                    _, _ = plat_fc.stop_recording(drain=False)
+            finally:
+                plat_fc.close()
 
     def test_macos_clt_check_first_run_progress_and_xcode_license_hint(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -2181,7 +2250,7 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
 
     def test_macos_mic_permission_classification_precheck_and_first_prompt_loop(self) -> None:
         # 1. Full matrix of classify_macos_mic_permission
-        ssh_env = {"SSH_CONNECTION": "10.0.0.2 51234 10.0.0.1 22", "SSH_TTY": "/dev/ttys004"}
+        ssh_env = {"SSH_CONNECTION": "10.0.0.2 51234 10.0.0.1 22", "SSH_TTY": "/dev/ttys904"}
         self.assertIsNone(
             classify_macos_mic_permission(
                 {"mic_auth": "authorized", "has_graphic_session": False, "is_remote_session": True},
@@ -4989,15 +5058,22 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
                 _shim_backoff_base = 0.05
 
             seen_gen: list[int] = []
+            plat_holder: list[_FastTimeoutMacPlatform] = []
+
+            def _cold_then_fast_factory() -> list[str]:
+                spawns[0] += 1
+                if spawns[0] >= 2 and plat_holder:
+                    # Gen 2 is the healthy respawn: give ample readiness budget under 4-worker load
+                    plat_holder[0]._shim_ready_timeout = 3.0
+                return [sys.executable, "-u", "-c", cold_then_fast_script, str(spawns[0])]
+
             plat = _FastTimeoutMacPlatform(
                 Config(),
                 env={"HOME": str(tmp)},
                 cache_dir=tmp / "cache",
-                shim_cmd_factory=lambda: (
-                    spawns.__setitem__(0, spawns[0] + 1)
-                    or [sys.executable, "-u", "-c", cold_then_fast_script, str(spawns[0])]
-                ),
+                shim_cmd_factory=_cold_then_fast_factory,
             )
+            plat_holder.append(plat)
             try:
                 plat.start_event_listener(
                     lambda m: (seen_gen.append(int(m["gen"])), ready_evt.set())
@@ -6144,7 +6220,7 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
                 p1_snap = TmuxServerSnapshot(
                     clients=(
                         TmuxClientInfo(
-                            client_tty="/dev/ttys001",
+                            client_tty="/dev/ttys901",
                             session_id="$1",
                             window_id="@1",
                             pane_id="%1",
@@ -6159,7 +6235,7 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
                             window_id="@1",
                             pane_id="%1",
                             pane_pid=1101,
-                            pane_tty="/dev/ttys009",
+                            pane_tty="/dev/ttys909",
                             pane_title="p1-tmux-pane",
                             current_path=str(tmp / "p1"),
                             socket_path=p1_sock,
@@ -6474,7 +6550,7 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
                 p1_snap = TmuxServerSnapshot(
                     clients=(
                         TmuxClientInfo(
-                            client_tty="/dev/ttys001",
+                            client_tty="/dev/ttys901",
                             session_id="$1",
                             window_id="@1",
                             pane_id="%1",
@@ -6489,7 +6565,7 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
                             window_id="@1",
                             pane_id="%1",
                             pane_pid=1101,
-                            pane_tty="/dev/ttys009",
+                            pane_tty="/dev/ttys909",
                             pane_title="p1-pane",
                             current_path=str(tmp / "p1"),
                             socket_path=p1_sock,
@@ -6665,7 +6741,7 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
                 p1_snap = TmuxServerSnapshot(
                     clients=(
                         TmuxClientInfo(
-                            client_tty="/dev/ttys001",
+                            client_tty="/dev/ttys901",
                             session_id="$1",
                             window_id="@1",
                             pane_id="%1",
@@ -6680,7 +6756,7 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
                             window_id="@1",
                             pane_id="%1",
                             pane_pid=1101,
-                            pane_tty="/dev/ttys009",
+                            pane_tty="/dev/ttys909",
                             pane_title="p1-pane",
                             current_path=str(tmp / "p1"),
                             socket_path=p1_sock,

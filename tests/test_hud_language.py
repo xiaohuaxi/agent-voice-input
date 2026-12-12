@@ -1312,7 +1312,7 @@ class HudLanguageConfigAndResolutionTests(unittest.TestCase):
         self.assertEqual(rec.current_level, 0.0)
         with tempfile.TemporaryDirectory() as td:
             rec.start("pulse", "RDPSource", Path(td), {})
-            deadline = time.monotonic() + 1.5
+            deadline = time.monotonic() + 3.0
             live = 0.0
             while time.monotonic() < deadline:
                 live = rec.current_level
@@ -1322,9 +1322,13 @@ class HudLanguageConfigAndResolutionTests(unittest.TestCase):
             self.assertGreater(live, 0.65)
             self.assertLessEqual(live, 1.0)
 
-            # Wait >0.25s with no new audio chunks -> current_level automatically decays to 0.0
-            time.sleep(0.28)
-            self.assertEqual(rec.current_level, 0.0)
+            # Advance monotonic clock >0.25s with no new audio chunks -> current_level automatically decays to 0.0
+            real_mono = time.monotonic
+            with mock.patch(
+                "agent_voice_input.ffmpeg_recorder.time.monotonic",
+                side_effect=lambda: real_mono() + 0.5,
+            ):
+                self.assertEqual(rec.current_level, 0.0)
 
             # Inject fresh timestamp then stop() -> immediately resets to 0.0
             rec._live_level = 0.8
@@ -1365,7 +1369,7 @@ class HudLanguageConfigAndResolutionTests(unittest.TestCase):
                 # (wait for each single-slot level to flush before overwriting with the next test point)
                 for raw_lvl, exp_lvl in ((-0.5, 0.0), (0.654321, 0.654), (1.8, 1.0)):
                     plat.hud_level(raw_lvl)
-                    dl_lvl = time.monotonic() + 1.5
+                    dl_lvl = time.monotonic() + 3.0
                     while time.monotonic() < dl_lvl:
                         if log_path.exists():
                             cur_lvls = [
@@ -1391,7 +1395,21 @@ class HudLanguageConfigAndResolutionTests(unittest.TestCase):
                 t_rpc = threading.Thread(target=_hammer_rpc)
                 t_rpc.start()
                 plat.start_recording(tmp_dir)
-                time.sleep(0.20)
+                dl_stream = time.monotonic() + 3.0
+                while time.monotonic() < dl_stream:
+                    if log_path.exists():
+                        try:
+                            cur_msgs = [
+                                json.loads(ln)
+                                for ln in log_path.read_text(encoding="utf-8").splitlines()
+                                if ln.strip()
+                            ]
+                        except (OSError, json.JSONDecodeError):
+                            cur_msgs = []
+                        cur_lvls = [m for m in cur_msgs if m.get("cmd") == "hud_level"]
+                        if len(cur_lvls) >= 5 and any(0.65 < m["level"] < 0.95 for m in cur_lvls[3:]):
+                            break
+                    time.sleep(0.01)
                 t_rpc.join(timeout=3.0)
                 self.assertEqual(rpc_errors, [])
                 wav_mac, src_mac = plat.stop_recording(drain=False)
@@ -1451,7 +1469,20 @@ class HudLanguageConfigAndResolutionTests(unittest.TestCase):
                 wplat.start_event_listener(lambda _e: None)
                 wplat.hud("recording")
                 wplat.start_recording(tmp_dir)
-                time.sleep(0.18)
+                dl_wsl = time.monotonic() + 3.0
+                while time.monotonic() < dl_wsl:
+                    if wsl_log.exists():
+                        try:
+                            cur_w = [
+                                json.loads(ln)
+                                for ln in wsl_log.read_text(encoding="utf-8").splitlines()
+                                if ln.strip()
+                            ]
+                        except (OSError, json.JSONDecodeError):
+                            cur_w = []
+                        if any(m.get("cmd") == "hud_level" and m.get("level", 0.0) > 0.65 for m in cur_w):
+                            break
+                    time.sleep(0.01)
                 wplat.stop_recording(drain=False)
                 self.assertIsNone(wplat._level_thread)
             finally:

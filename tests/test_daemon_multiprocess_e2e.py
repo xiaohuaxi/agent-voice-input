@@ -352,7 +352,7 @@ class DaemonMultiprocessE2ETests(unittest.TestCase):
                 err = proc.stderr.read() if proc.stderr is not None else ""
                 self.fail(f"daemon child exited prematurely rc={proc.returncode}, stderr={err!r}")
             if (runtime_dir / "control.sock").exists():
-                resp = probe_daemon_status(runtime_dir, timeout_sec=1.0)
+                resp = probe_daemon_status(runtime_dir, timeout_sec=2.0)
                 last_resp = resp
                 if resp.get("ok") and resp.get("pid") == proc.pid:
                     return resp
@@ -934,7 +934,7 @@ if _SYNC:
                         os.kill(pid, 15)
                     except OSError:
                         pass
-            dl = time.monotonic() + 2.0
+            dl = time.monotonic() + 4.0
             while time.monotonic() < dl and any(_pid_alive(p) for p in spawned_pids if p > 0):
                 time.sleep(0.02)
             for pid in sorted(p for p in spawned_pids if p > 0):

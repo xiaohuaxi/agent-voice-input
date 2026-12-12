@@ -1433,7 +1433,13 @@ class AsrProvidersTests(unittest.TestCase):
             # 7. Default pool keeps 5 idle warm connections per origin; custom capacity eviction & idle expiry close sockets cleanly
             self.assertEqual(_KeepAlivePool._MAX_IDLE_PER_ORIGIN, 5)
             self.assertEqual(_KEEPALIVE_POOL.max_per_origin, 5)
-            mini_pool = _KeepAlivePool(max_per_origin=2, idle_timeout_sec=0.05)
+            ka_clock = [1000.0, 1700000000.0]
+            mini_pool = _KeepAlivePool(
+                max_per_origin=2,
+                idle_timeout_sec=0.05,
+                mono_fn=lambda: ka_clock[0],
+                wall_fn=lambda: ka_clock[1],
+            )
             conns = [mini_pool._new_connection("http", "127.0.0.1", port, 2.0) for _ in range(3)]
             try:
                 for c in conns:
@@ -1442,7 +1448,8 @@ class AsrProvidersTests(unittest.TestCase):
                     mini_pool.release("http", "127.0.0.1", port, c)
                 # Oldest connection c[0] was evicted & closed immediately
                 self.assertIsNone(conns[0].sock)
-                time.sleep(0.08)
+                ka_clock[0] += 1.0
+                ka_clock[1] += 1.0
                 fresh_c, was_reused = mini_pool.acquire("http", "127.0.0.1", port, 2.0)
                 self.assertFalse(was_reused)
                 fresh_c.close()
@@ -2375,13 +2382,11 @@ class SessionCtxTests(unittest.TestCase):
             same_size_payload = base_rewrite + (b" " * pad_len) + b"\n"
             self.assertEqual(len(same_size_payload), len(old_bytes))
             st_done = os.stat(agy_file)
-            time.sleep(0.02)
             with open(agy_file, "r+b") as f:
                 f.seek(0)
                 f.write(same_size_payload)
                 f.truncate()
-            if os.stat(agy_file).st_mtime_ns == st_done.st_mtime_ns:
-                os.utime(agy_file, ns=(st_done.st_atime_ns, st_done.st_mtime_ns + 1_000_000))
+            os.utime(agy_file, ns=(st_done.st_atime_ns, st_done.st_mtime_ns + 1_000_000))
 
             snap_same_size = tracker.sync_session(match=snap_done.match)
             assert snap_same_size is not None

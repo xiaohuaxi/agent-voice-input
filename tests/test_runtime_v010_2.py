@@ -144,7 +144,7 @@ class RuntimeHygieneAndGateV0102Tests(unittest.TestCase):
                 while time.monotonic() < deadline:
                     if d1.sock_path.exists():
                         try:
-                            st_resp = send_control_command(rt, {"cmd": "status"}, timeout_sec=0.5)
+                            st_resp = send_control_command(rt, {"cmd": "status"}, timeout_sec=2.0)
                             if st_resp.get("ok"):
                                 break
                         except Exception:

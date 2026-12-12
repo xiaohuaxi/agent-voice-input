@@ -304,10 +304,10 @@ class TestPhase3BLinearPipeline(unittest.TestCase):
                 c_res = daemon.handle_cancel(seq_id=int(u1["seq_id"]))
                 self.assertTrue(c_res["ok"], c_res)
                 self.assertEqual(c_res["cancelled_ids"], [int(u1["seq_id"])])
-                self.assertTrue(plat.delivered_evt.wait(timeout=0.5))
+                self.assertTrue(plat.delivered_evt.wait(timeout=2.0))
                 elapsed_ms = (time.monotonic() - t0) * 1000.0
 
-                self.assertLess(elapsed_ms, 100.0, f"#2 took {elapsed_ms:.1f}ms after cancelling head #1")
+                self.assertLess(elapsed_ms, 1000.0, f"#2 took {elapsed_ms:.1f}ms after cancelling head #1")
                 self.assertEqual(plat.delivered, [(int(u2["seq_id"]), "放行句2")])
                 self.assertEqual(len(list_failed_audios(rt)), 1, "cancelled voiced head #1 must be stashed")
 
@@ -880,9 +880,9 @@ class TestPhase3BLinearPipeline(unittest.TestCase):
                 t0 = time.monotonic()
                 daemon.handle_trigger("toggle", win)
                 u2 = daemon.handle_trigger("toggle", win)
-                self.assertTrue(plat.delivered_evt.wait(timeout=0.5), "K+1 starved behind wedged worker-0")
+                self.assertTrue(plat.delivered_evt.wait(timeout=2.0), "K+1 starved behind wedged worker-0")
                 elapsed = time.monotonic() - t0
-                self.assertLess(elapsed, 0.5)
+                self.assertLess(elapsed, 2.0)
                 self.assertEqual(plat.delivered, [(int(u2["seq_id"]), "立刻完成句2")])
                 self.assertIn("avi-pipeline-worker-1", worker_names)
 

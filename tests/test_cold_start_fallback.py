@@ -1257,6 +1257,17 @@ class TestColdStartSshRemoteAndDiagnose(unittest.TestCase):
 
 
 class TestColdStartAstraReviewFixes(unittest.TestCase):
+    def setUp(self) -> None:
+        super().setUp()
+        for target, val in (
+            ("agent_voice_input.session_discovery._list_tty_processes_detailed", (set(), [], False, {}, {}, [])),
+            ("agent_voice_input.session_ctx._list_tty_processes_detailed", (set(), [], False, {}, {}, [])),
+            ("agent_voice_input.session_registry._list_tty_processes_detailed", (set(), [], False, {}, {}, [])),
+            ("agent_voice_input.session_discovery.ps_proc_info_with_start", None),
+        ):
+            p = patch(target, return_value=val)
+            p.start()
+            self.addCleanup(p.stop)
     def test_p1_explicit_exact_cwd_evidence_for_agy_ide_and_claude_dir_collision(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             home = Path(td) / "home"
@@ -1566,14 +1577,14 @@ class TestColdStartAstraReviewFixes(unittest.TestCase):
             snap_rem_tmux = TmuxServerSnapshot(
                 clients=(
                     TmuxClientInfo(
-                        socket_path="/tmp/t.sock", client_tty="/dev/pts/99", client_pid=7000,
+                        socket_path="/tmp/t.sock", client_tty="/dev/pts/999", client_pid=7000,
                         session_id="$0", window_id="@0", pane_id="%0", activity=100,
                     ),
                 ),
                 panes=(
                     TmuxPaneInfo(
                         socket_path="/tmp/t.sock", session_id="$0", window_id="@0", pane_id="%0",
-                        pane_pid=7001, pane_tty="/dev/pts/98", pane_title="other [@other-remote]",
+                        pane_pid=7001, pane_tty="/dev/pts/998", pane_title="other [@other-remote]",
                         current_path=str(repo), pane_active=True, window_active=True,
                     ),
                 ),
@@ -1605,14 +1616,14 @@ class TestColdStartAstraReviewFixes(unittest.TestCase):
             snap_loc_tmux = TmuxServerSnapshot(
                 clients=(
                     TmuxClientInfo(
-                        socket_path="/tmp/t.sock", client_tty="/dev/pts/99", client_pid=7000,
+                        socket_path="/tmp/t.sock", client_tty="/dev/pts/999", client_pid=7000,
                         session_id="$0", window_id="@0", pane_id="%0", activity=100,
                     ),
                 ),
                 panes=(
                     TmuxPaneInfo(
                         socket_path="/tmp/t.sock", session_id="$0", window_id="@0", pane_id="%0",
-                        pane_pid=8001, pane_tty="/dev/pts/98", pane_title="local-shell",
+                        pane_pid=8001, pane_tty="/dev/pts/998", pane_title="local-shell",
                         current_path=str(repo), pane_active=True, window_active=True,
                     ),
                 ),
@@ -3123,6 +3134,17 @@ class TestCompactionMCUpgradeCommit2(unittest.TestCase):
 
 
 class TestCommit3PositiveEvidenceAndZeroTurnHandoff(unittest.TestCase):
+    def setUp(self) -> None:
+        super().setUp()
+        for target, val in (
+            ("agent_voice_input.session_discovery._list_tty_processes_detailed", (set(), [], False, {}, {}, [])),
+            ("agent_voice_input.session_ctx._list_tty_processes_detailed", (set(), [], False, {}, {}, [])),
+            ("agent_voice_input.session_registry._list_tty_processes_detailed", (set(), [], False, {}, {}, [])),
+            ("agent_voice_input.session_discovery.ps_proc_info_with_start", None),
+        ):
+            p = patch(target, return_value=val)
+            p.start()
+            self.addCleanup(p.stop)
     """Commit 3: positive-evidence anti-misbind, tmux pane cwd priority, empty ACP key, and 0th->1st handoff."""
 
     @staticmethod
@@ -3284,7 +3306,7 @@ class TestCommit3PositiveEvidenceAndZeroTurnHandoff(unittest.TestCase):
                 ):
                     self.assertFalse(
                         tr._darwin_is_unhooked_session_live(
-                            old_cand, sc.TmuxServerSnapshot(), norm_tty="/dev/ttys005"
+                            old_cand, sc.TmuxServerSnapshot(), norm_tty="/dev/ttys905"
                         )
                     )
                 # When rollout IS open, it returns True
@@ -3305,7 +3327,7 @@ class TestCommit3PositiveEvidenceAndZeroTurnHandoff(unittest.TestCase):
                     )
                     self.assertTrue(
                         tr._darwin_is_unhooked_session_live(
-                            fresh_cand, sc.TmuxServerSnapshot(), norm_tty="/dev/ttys005"
+                            fresh_cand, sc.TmuxServerSnapshot(), norm_tty="/dev/ttys905"
                         )
                     )
             finally:
@@ -3379,7 +3401,7 @@ class TestCommit3PositiveEvidenceAndZeroTurnHandoff(unittest.TestCase):
                         tr._darwin_is_unhooked_session_live(
                             old_cl_cand,
                             sc.TmuxServerSnapshot(),
-                            rows=[(801, 1, "S+", "/dev/ttys009", ["claude"])],
+                            rows=[(801, 1, "S+", "/dev/ttys909", ["claude"])],
                         )
                     )
             finally:
@@ -3428,7 +3450,7 @@ class TestCommit3PositiveEvidenceAndZeroTurnHandoff(unittest.TestCase):
                         window_id="@0",
                         pane_id="%5",
                         activity=2000.0,
-                        client_tty="/dev/ttys012",
+                        client_tty="/dev/ttys912",
                         client_pid=3000,
                         focused=True,
                         socket_path="/tmp/avi_test.sock",
@@ -3442,7 +3464,7 @@ class TestCommit3PositiveEvidenceAndZeroTurnHandoff(unittest.TestCase):
                         window_active=True,
                         pane_active=True,
                         pane_pid=3001,
-                        pane_tty="/dev/ttys013",
+                        pane_tty="/dev/ttys913",
                         pane_title="zsh",
                         current_path=str(repo_live),
                         socket_path="/tmp/avi_test.sock",
@@ -3461,7 +3483,7 @@ class TestCommit3PositiveEvidenceAndZeroTurnHandoff(unittest.TestCase):
                     process="ghostty",
                     bundle_id="com.mitchellh.ghostty",
                     title="tmux",
-                    tty="/dev/ttys012",
+                    tty="/dev/ttys912",
                     cwd=str(repo_old),  # Stale outer Ghostty CWD!
                     tmux_socket="/tmp/avi_test.sock",
                     tmux_pane="%5",
@@ -3637,7 +3659,7 @@ class TestCommit3PositiveEvidenceAndZeroTurnHandoff(unittest.TestCase):
                         window_id="@0",
                         pane_id="%9",
                         activity=2100.0,
-                        client_tty="/dev/ttys020",
+                        client_tty="/dev/ttys920",
                         client_pid=4000,
                         focused=True,
                         socket_path="/tmp/avi_zt.sock",
@@ -3651,7 +3673,7 @@ class TestCommit3PositiveEvidenceAndZeroTurnHandoff(unittest.TestCase):
                         window_active=True,
                         pane_active=True,
                         pane_pid=4001,
-                        pane_tty="/dev/ttys021",
+                        pane_tty="/dev/ttys921",
                         pane_title="claude",
                         current_path=str(repo),
                         socket_path="/tmp/avi_zt.sock",
@@ -3672,7 +3694,7 @@ class TestCommit3PositiveEvidenceAndZeroTurnHandoff(unittest.TestCase):
                     process="ghostty",
                     bundle_id="com.mitchellh.ghostty",
                     title="tmux",
-                    tty="/dev/ttys020",
+                    tty="/dev/ttys920",
                     cwd=str(repo),
                     tmux_socket="/tmp/avi_zt.sock",
                     tmux_pane="%9",
@@ -3887,7 +3909,7 @@ class TestCommit3PositiveEvidenceAndZeroTurnHandoff(unittest.TestCase):
                         window_id="@0",
                         pane_id="%11",
                         activity=2100.0,
-                        client_tty="/dev/ttys030",
+                        client_tty="/dev/ttys930",
                         client_pid=5000,
                         focused=True,
                         socket_path="/tmp/avi_zt_daemon.sock",
@@ -3901,7 +3923,7 @@ class TestCommit3PositiveEvidenceAndZeroTurnHandoff(unittest.TestCase):
                         window_active=True,
                         pane_active=True,
                         pane_pid=5001,
-                        pane_tty="/dev/ttys031",
+                        pane_tty="/dev/ttys931",
                         pane_title="claude",
                         current_path=str(repo),
                         socket_path="/tmp/avi_zt_daemon.sock",
@@ -3913,7 +3935,7 @@ class TestCommit3PositiveEvidenceAndZeroTurnHandoff(unittest.TestCase):
                 process="ghostty",
                 bundle_id="com.mitchellh.ghostty",
                 title="tmux",
-                tty="/dev/ttys030",
+                tty="/dev/ttys930",
                 cwd=str(repo),
                 tmux_socket="/tmp/avi_zt_daemon.sock",
                 tmux_pane="%11",
@@ -4430,6 +4452,17 @@ class TestCommit4S1AndDualStageHotwords(unittest.TestCase):
 
 
 class TestR1ColdReviewFixes(unittest.TestCase):
+    def setUp(self) -> None:
+        super().setUp()
+        for target, val in (
+            ("agent_voice_input.session_discovery._list_tty_processes_detailed", (set(), [], False, {}, {}, [])),
+            ("agent_voice_input.session_ctx._list_tty_processes_detailed", (set(), [], False, {}, {}, [])),
+            ("agent_voice_input.session_registry._list_tty_processes_detailed", (set(), [], False, {}, {}, [])),
+            ("agent_voice_input.session_discovery.ps_proc_info_with_start", None),
+        ):
+            p = patch(target, return_value=val)
+            p.start()
+            self.addCleanup(p.stop)
     """Targeted regression tests for R1 cold-review P0/P1/P2 findings (01..13)."""
 
     def test_01_claude_fork_session_excludes_parent_sid_local_and_remote(self) -> None:
@@ -4862,7 +4895,7 @@ class TestR1ColdReviewFixes(unittest.TestCase):
             try:
                 ev = sc.RouteEvidence(
                     resolved_cwd=str(repo),
-                    focus_id="tty:/dev/ttys010",
+                    focus_id="tty:/dev/ttys910",
                     zero_turn_cli="codex",
                     zero_turn_pid=42,
                     zero_turn_proc_start=proc_start,
@@ -4908,14 +4941,14 @@ class TestR1ColdReviewFixes(unittest.TestCase):
             try:
                 ev_a = sc.RouteEvidence(
                     resolved_cwd=str(repo),
-                    focus_id="tty:/dev/ttys001",
+                    focus_id="tty:/dev/ttys901",
                     zero_turn_cli="codex",
                     zero_turn_pid=101,
                     zero_turn_proc_start=now - 10,
                 )
                 ev_b = sc.RouteEvidence(
                     resolved_cwd=str(repo),
-                    focus_id="tty:/dev/ttys002",
+                    focus_id="tty:/dev/ttys902",
                     zero_turn_cli="codex",
                     zero_turn_pid=202,
                     zero_turn_proc_start=now - 10,
@@ -4946,7 +4979,7 @@ class TestR1ColdReviewFixes(unittest.TestCase):
                 )
                 with patch.object(tr, "_get_prior_candidates_cached", return_value=[]):
                     tr._tls.last_route_evidence = sc.RouteEvidence(
-                        resolved_cwd=str(repo), focus_id="tty:/dev/ttys001", matched_pid=101
+                        resolved_cwd=str(repo), focus_id="tty:/dev/ttys901", matched_pid=101
                     )
                     tr.sync_ide_session(desk_match, include_git_info=False)
                 self.assertEqual(len(tr._pending_priors), 2)
@@ -4970,7 +5003,7 @@ class TestR1ColdReviewFixes(unittest.TestCase):
                     cli="codex", session_id="term-a-sid-2", jsonl_path=str(term_a_jf), cwd=str(repo)
                 )
                 tr._tls.last_route_evidence = sc.RouteEvidence(
-                    resolved_cwd=str(repo), focus_id="tty:/dev/ttys001", matched_pid=101
+                    resolved_cwd=str(repo), focus_id="tty:/dev/ttys901", matched_pid=101
                 )
                 tr._sync_resolved_match(term_a_match2, include_git_info=False)
                 st_a2 = tr.get_state(term_a_match2.session_key)
@@ -5303,6 +5336,17 @@ class TestR1ColdReviewFixes(unittest.TestCase):
 
 
 class TestR2ColdReviewFixes(unittest.TestCase):
+    def setUp(self) -> None:
+        super().setUp()
+        for target, val in (
+            ("agent_voice_input.session_discovery._list_tty_processes_detailed", (set(), [], False, {}, {}, [])),
+            ("agent_voice_input.session_ctx._list_tty_processes_detailed", (set(), [], False, {}, {}, [])),
+            ("agent_voice_input.session_registry._list_tty_processes_detailed", (set(), [], False, {}, {}, [])),
+            ("agent_voice_input.session_discovery.ps_proc_info_with_start", None),
+        ):
+            p = patch(target, return_value=val)
+            p.start()
+            self.addCleanup(p.stop)
     """Targeted regression tests for every R2 independent cold-review finding (R2-01..R2-10)."""
 
     def test_r2_01_claude_resume_name_no_guess_and_continue_sibling_guard(self) -> None:
@@ -5403,7 +5447,7 @@ class TestR2ColdReviewFixes(unittest.TestCase):
                 window_active=True,
                 pane_active=True,
                 pane_pid=100,
-                pane_tty="/dev/ttys001",
+                pane_tty="/dev/ttys901",
                 current_path=str(repo),
                 pane_title=f"claude · proj [claude:#{parent_sid[:8]}]",
             )
@@ -5628,17 +5672,17 @@ class TestR2ColdReviewFixes(unittest.TestCase):
                 zero_turn_cli="claude",
                 zero_turn_pid=101,
                 zero_turn_proc_start=now - 50,
-                focus_id="tty:/dev/ttys009",
+                focus_id="tty:/dev/ttys909",
             )
             chunk_a0, _ = mgr.resolve_zero_turn_prior(str(repo), route_evidence=ev_a0)
             self.assertIn("PriorForPid101", chunk_a0)
             canon = mgr._canonical_prior_cwd(str(repo), is_remote=False)
-            key_a = ("tty:/dev/ttys009", 101, canon)
+            key_a = ("tty:/dev/ttys909", 101, canon)
             self.assertIn(key_a, mgr._pending_priors)
 
             # Process B on SAME TTY with unknown PID (matched_pid=0, e.g. disk title hit):
             # MUST NOT steal Process A's pending entry (key_a stays intact for PID 101)!
-            mgr._commit_route_evidence(sc.RouteEvidence(focus_id="tty:/dev/ttys009", matched_pid=0))
+            mgr._commit_route_evidence(sc.RouteEvidence(focus_id="tty:/dev/ttys909", matched_pid=0))
             match_b = sc.SessionMatch(
                 cli="claude",
                 session_id=new_b_sid,
@@ -5650,7 +5694,7 @@ class TestR2ColdReviewFixes(unittest.TestCase):
             self.assertIn(key_a, mgr._pending_priors)
 
             # Process A (matched_pid=101) binds: DOES adopt exact frozen pending chunk and pops key_a!
-            mgr._commit_route_evidence(sc.RouteEvidence(focus_id="tty:/dev/ttys009", matched_pid=101))
+            mgr._commit_route_evidence(sc.RouteEvidence(focus_id="tty:/dev/ttys909", matched_pid=101))
             match_a = sc.SessionMatch(
                 cli="claude",
                 session_id=new_a_sid,
@@ -6024,6 +6068,17 @@ class TestR2ColdReviewFixes(unittest.TestCase):
 
 
 class TestR3ColdReviewFixes(unittest.TestCase):
+    def setUp(self) -> None:
+        super().setUp()
+        for target, val in (
+            ("agent_voice_input.session_discovery._list_tty_processes_detailed", (set(), [], False, {}, {}, [])),
+            ("agent_voice_input.session_ctx._list_tty_processes_detailed", (set(), [], False, {}, {}, [])),
+            ("agent_voice_input.session_registry._list_tty_processes_detailed", (set(), [], False, {}, {}, [])),
+            ("agent_voice_input.session_discovery.ps_proc_info_with_start", None),
+        ):
+            p = patch(target, return_value=val)
+            p.start()
+            self.addCleanup(p.stop)
     """Targeted regression tests for every R3 independent cold-review finding (R3-01..R3-10)."""
 
     def test_r3_01_claude_unpinned_resume_and_continue_never_guess_or_mark_zero_turn(self) -> None:
@@ -6193,7 +6248,7 @@ class TestR3ColdReviewFixes(unittest.TestCase):
                 window_active=True,
                 pane_active=True,
                 pane_pid=100,
-                pane_tty="/dev/ttys001",
+                pane_tty="/dev/ttys901",
                 current_path=str(repo),
                 pane_title=f"claude · proj [claude:#{parent_sid[:8]}]",
             )
@@ -6495,7 +6550,7 @@ class TestR3ColdReviewFixes(unittest.TestCase):
                 zero_turn_cli="claude",
                 zero_turn_pid=404,
                 zero_turn_proc_start=now - 10,
-                focus_id="tty:/dev/ttys012",
+                focus_id="tty:/dev/ttys912",
             )
             with patch.object(
                 rp_mod,
@@ -6505,10 +6560,10 @@ class TestR3ColdReviewFixes(unittest.TestCase):
                 chunk0, _ = mgr.resolve_zero_turn_prior(str(repo), route_evidence=ev0)
             self.assertIn("FrozenAcrossTurnFour", chunk0)
             canon = mgr._canonical_prior_cwd(str(repo), is_remote=False)
-            self.assertIn(("tty:/dev/ttys012", 404, canon), mgr._pending_priors)
+            self.assertIn(("tty:/dev/ttys912", 404, canon), mgr._pending_priors)
 
             # Utterance #1 adopts exact chunk0, then grows to 4 turns -> stays frozen, NOT retired!
-            mgr._commit_route_evidence(sc.RouteEvidence(focus_id="tty:/dev/ttys012", matched_pid=404))
+            mgr._commit_route_evidence(sc.RouteEvidence(focus_id="tty:/dev/ttys912", matched_pid=404))
             match_cur = sc.SessionMatch(
                 cli="claude", session_id=cur_sid, jsonl_path=str(cur_path), cwd=str(repo), matched_by="tty_ps"
             )
@@ -6555,6 +6610,17 @@ class TestR3ColdReviewFixes(unittest.TestCase):
 
 
 class TestR4ColdReviewFixes(unittest.TestCase):
+    def setUp(self) -> None:
+        super().setUp()
+        for target, val in (
+            ("agent_voice_input.session_discovery._list_tty_processes_detailed", (set(), [], False, {}, {}, [])),
+            ("agent_voice_input.session_ctx._list_tty_processes_detailed", (set(), [], False, {}, {}, [])),
+            ("agent_voice_input.session_registry._list_tty_processes_detailed", (set(), [], False, {}, {}, [])),
+            ("agent_voice_input.session_discovery.ps_proc_info_with_start", None),
+        ):
+            p = patch(target, return_value=val)
+            p.start()
+            self.addCleanup(p.stop)
     """Targeted regression tests for every R4 independent cold-review finding (R4-01..R4-06)."""
 
     def test_r4_01_plain_ssh_explicit_token_never_hijacked_by_other_tmux_pane(self) -> None:
@@ -6655,7 +6721,7 @@ class TestR4ColdReviewFixes(unittest.TestCase):
                 sc, "_query_pids_open_files_and_cwds", return_value=({301: []}, {301: str(repo)})
             ):
                 self.assertFalse(
-                    mgr._darwin_is_unhooked_session_live(cand_b, empty_tmux, norm_tty="/dev/ttys005")
+                    mgr._darwin_is_unhooked_session_live(cand_b, empty_tmux, norm_tty="/dev/ttys905")
                 )
 
             # 2) Non-tty rows branch: `claude --resume name-A` with NO open FD -> MUST ALSO reject stale title B!
@@ -6671,7 +6737,7 @@ class TestR4ColdReviewFixes(unittest.TestCase):
                 sc, "_query_pids_open_files_and_cwds", return_value=({301: [str(path_b)]}, {301: str(repo)})
             ):
                 self.assertTrue(
-                    mgr._darwin_is_unhooked_session_live(cand_b, empty_tmux, norm_tty="/dev/ttys005")
+                    mgr._darwin_is_unhooked_session_live(cand_b, empty_tmux, norm_tty="/dev/ttys905")
                 )
             with patch.object(
                 sc, "_query_pids_open_files_and_cwds", return_value=({301: [str(path_b)]}, {301: str(repo)})
@@ -6685,7 +6751,7 @@ class TestR4ColdReviewFixes(unittest.TestCase):
                 return_value=({301: [str(path_a), str(path_b)]}, {301: str(repo)}),
             ):
                 self.assertFalse(
-                    mgr._darwin_is_unhooked_session_live(cand_b, empty_tmux, norm_tty="/dev/ttys005")
+                    mgr._darwin_is_unhooked_session_live(cand_b, empty_tmux, norm_tty="/dev/ttys905")
                 )
 
     def test_r4_03_macos_darwin_scan_passes_files_by_pid_for_claude_unique_fd(self) -> None:
@@ -6730,7 +6796,7 @@ class TestR4ColdReviewFixes(unittest.TestCase):
                 return_value=({401: [str(path_a)]}, {401: str(repo)}),
             ):
                 hit, stop_fb, _ev = sreg._resolve_by_window_tty_detailed(
-                    "/dev/ttys007",
+                    "/dev/ttys907",
                     norm_cwd=str(repo),
                     window_title="claude",
                     runtime_dirs=[],
@@ -6849,7 +6915,7 @@ class TestR4ColdReviewFixes(unittest.TestCase):
                 zero_turn_cli="claude",
                 zero_turn_pid=505,
                 zero_turn_proc_start=now - 10,
-                focus_id="tty:/dev/ttys015",
+                focus_id="tty:/dev/ttys915",
             )
             with patch.object(
                 rp_mod,
@@ -6860,12 +6926,12 @@ class TestR4ColdReviewFixes(unittest.TestCase):
             self.assertIn("PartialClaudeToken", chunk0)
             self.assertTrue(any("PartialClaudeToken" in w for w in hw0))
             canon = mgr._canonical_prior_cwd(str(repo), is_remote=False)
-            pending_entry = mgr._pending_priors[("tty:/dev/ttys015", 505, canon)]
+            pending_entry = mgr._pending_priors[("tty:/dev/ttys915", 505, canon)]
             self.assertFalse(pending_entry.hotwords_complete)
 
             # Utterance #1 adopts byte-exact frozen chunk0; while discovery is STILL scan_incomplete,
             # chunk stays frozen AND hotwords remain unchecked with needs_retry=True!
-            mgr._commit_route_evidence(sc.RouteEvidence(focus_id="tty:/dev/ttys015", matched_pid=505))
+            mgr._commit_route_evidence(sc.RouteEvidence(focus_id="tty:/dev/ttys915", matched_pid=505))
             match_cur = sc.SessionMatch(
                 cli="claude", session_id=cur_sid, jsonl_path=str(cur_path), cwd=str(repo), matched_by="tty_ps"
             )
@@ -7022,7 +7088,7 @@ class TestR5ColdReviewFixes(unittest.TestCase):
                 window_active=True,
                 pane_active=True,
                 pane_pid=100,
-                pane_tty="/dev/ttys001",
+                pane_tty="/dev/ttys901",
                 current_path=str(repo),
                 pane_title=f"claude · proj [claude:#{sid_b[:8]}]",
             )
@@ -7131,7 +7197,7 @@ class TestR5ColdReviewFixes(unittest.TestCase):
             tty_a = ({301}, [(301, "claude")], False, {301: proc_start}, {301: argv_a}, [(301, 1, "claude", proc_start, argv_a)])
             with patch.object(sc, "_list_tty_processes_detailed", return_value=tty_a):
                 self.assertFalse(
-                    mgr._darwin_is_unhooked_session_live(cand_b, empty_tmux, norm_tty="/dev/ttys005")
+                    mgr._darwin_is_unhooked_session_live(cand_b, empty_tmux, norm_tty="/dev/ttys905")
                 )
 
             rows_a = [(301, 1, "S+", "ttys005", argv_a)]
@@ -7146,7 +7212,7 @@ class TestR5ColdReviewFixes(unittest.TestCase):
             tty_b = ({301}, [(301, "claude")], False, {301: proc_start}, {301: argv_b}, [(301, 1, "claude", proc_start, argv_b)])
             with patch.object(sc, "_list_tty_processes_detailed", return_value=tty_b):
                 self.assertTrue(
-                    mgr._darwin_is_unhooked_session_live(cand_b, empty_tmux, norm_tty="/dev/ttys005")
+                    mgr._darwin_is_unhooked_session_live(cand_b, empty_tmux, norm_tty="/dev/ttys905")
                 )
             rows_b = [(301, 1, "S+", "ttys005", argv_b)]
             with patch.object(
@@ -7271,7 +7337,7 @@ class TestR6ColdReviewFixes(unittest.TestCase):
                 window_active=True,
                 pane_active=True,
                 pane_pid=100,
-                pane_tty="/dev/ttys002",
+                pane_tty="/dev/ttys902",
                 current_path=str(repo),
                 pane_title=f"claude · proj [claude:#{sid_b[:8]}]",
                 socket_path="/tmp/tmux-test/default",
@@ -7301,9 +7367,9 @@ class TestR6ColdReviewFixes(unittest.TestCase):
                 reg_file.write_text(json.dumps(payload), encoding="utf-8")
                 os.chmod(reg_file, 0o600)
 
-            # 1) Live registry record belonging to OTHER pane %1 (tty /dev/ttys001, live PID 501):
+            # 1) Live registry record belonging to OTHER pane %1 (tty /dev/ttys901, live PID 501):
             # MUST be rejected by pane/tty ownership check -> None, authoritative_empty=True!
-            _write_reg(tmux_pane="%1", tmux_socket="/tmp/tmux-test/default", tty="/dev/ttys001", agent_pid=501)
+            _write_reg(tmux_pane="%1", tmux_socket="/tmp/tmux-test/default", tty="/dev/ttys901", agent_pid=501)
             with (
                 patch.object(sc, "_list_tty_processes_detailed", return_value=darwin_pane2),
                 patch.object(sc, "_is_pid_alive", return_value=True),
@@ -7327,7 +7393,7 @@ class TestR6ColdReviewFixes(unittest.TestCase):
 
             # 3) Registry record matching pane %2 with unknown agent_pid=0 while pane %2 runs --fork-session:
             # MUST still enforce pane --fork-session parent exclusion!
-            _write_reg(tmux_pane="%2", tmux_socket="/tmp/tmux-test/default", tty="/dev/ttys002", agent_pid=0)
+            _write_reg(tmux_pane="%2", tmux_socket="/tmp/tmux-test/default", tty="/dev/ttys902", agent_pid=0)
             with patch.object(sc, "_list_tty_processes_detailed", return_value=darwin_pane2):
                 hit3, auth_empty3 = mgr._resolve_tmux_active_pane_detailed(pane2, [rt_dir], window_title="")
             self.assertIsNone(hit3)
@@ -7341,7 +7407,7 @@ class TestR6ColdReviewFixes(unittest.TestCase):
                 window_active=True,
                 pane_active=True,
                 pane_pid=500,
-                pane_tty="/dev/ttys001",
+                pane_tty="/dev/ttys901",
                 current_path=str(repo),
                 pane_title=f"claude · proj [claude:#{sid_b[:8]}]",
                 socket_path="/tmp/tmux-test/default",
@@ -7355,7 +7421,7 @@ class TestR6ColdReviewFixes(unittest.TestCase):
                 {501: resume_b_argv},
                 [(501, 500, "claude", proc_start, resume_b_argv)],
             )
-            _write_reg(tmux_pane="%1", tmux_socket="/tmp/tmux-test/default", tty="/dev/ttys001", agent_pid=501)
+            _write_reg(tmux_pane="%1", tmux_socket="/tmp/tmux-test/default", tty="/dev/ttys901", agent_pid=501)
             with (
                 patch.object(sc, "_list_tty_processes_detailed", return_value=darwin_pane1),
                 patch.object(sc, "_is_pid_alive", return_value=True),

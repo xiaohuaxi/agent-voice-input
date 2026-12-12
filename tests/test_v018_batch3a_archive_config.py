@@ -1120,11 +1120,14 @@ class Batch3AArchiveEngineTests(unittest.TestCase):
             self.assertEqual(list(tr_dir.glob("*.jsonl")) if tr_dir.exists() else [], [])
 
             # 2. Daemon close() waits for slow in-flight archive thread and links 1:1 ID across all 3 places
+            archive_entered = threading.Event()
+            archive_release = threading.Event()
             archive_finished = threading.Event()
             real_run = run_utterance_archive
 
             def _slow_archive(**kw):
-                time.sleep(0.15)
+                archive_entered.set()
+                archive_release.wait(timeout=3.0)
                 try:
                     return real_run(**kw)
                 finally:
@@ -1152,7 +1155,26 @@ class Batch3AArchiveEngineTests(unittest.TestCase):
                 dl = time.monotonic() + 3.0
                 while time.monotonic() < dl and daemon.last_result.get("seq_id") != res_stop["seq_id"]:
                     time.sleep(0.01)
-                daemon.close()
+                self.assertTrue(archive_entered.wait(timeout=3.0))
+
+                wait_called = threading.Event()
+                orig_wait_archives = daemon.wait_pending_archives
+
+                def _spy_wait_archives(*args: object, **kwargs: object) -> None:
+                    self.assertFalse(
+                        archive_finished.is_set(),
+                        "archive thread must still be in-flight when wait_pending_archives() begins",
+                    )
+                    wait_called.set()
+                    archive_release.set()
+                    orig_wait_archives(*args, **kwargs)
+
+                daemon.wait_pending_archives = _spy_wait_archives  # type: ignore[method-assign]
+                try:
+                    daemon.close()
+                finally:
+                    archive_release.set()
+                self.assertTrue(wait_called.is_set(), "daemon.close() must call wait_pending_archives()")
 
             self.assertTrue(archive_finished.is_set())
             diag_items = read_diag_history(rt, limit=5)

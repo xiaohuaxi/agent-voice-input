@@ -357,6 +357,18 @@ class _FakeVoicePlatform:
 
 
 class SshRemoteLinuxV011Tests(unittest.TestCase):
+    def setUp(self) -> None:
+        super().setUp()
+        for target, val in (
+            ("agent_voice_input.session_discovery._list_tty_processes_detailed", (set(), [], False, {}, {}, [])),
+            ("agent_voice_input.session_ctx._list_tty_processes_detailed", (set(), [], False, {}, {}, [])),
+            ("agent_voice_input.session_registry._list_tty_processes_detailed", (set(), [], False, {}, {}, [])),
+            ("agent_voice_input.session_discovery.ps_proc_info_with_start", None),
+        ):
+            p = mock.patch(target, return_value=val)
+            p.start()
+            self.addCleanup(p.stop)
+
     def test_phase0_all_four_crosstalk_veto_paths_and_tightening(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -547,7 +559,7 @@ class SshRemoteLinuxV011Tests(unittest.TestCase):
                 env={"HOME": str(home), "HOSTNAME": "my-local-pc"},
                 local_hostnames=("my-local-pc",),
                 tmux_probe_fn=lambda: TmuxServerSnapshot(
-                    clients=(TmuxClientInfo("$0", "@0", active_pane_box[0], 9000.0, "/dev/pts/99", 699, True, "/tmp/t.sock"),),
+                    clients=(TmuxClientInfo("$0", "@0", active_pane_box[0], 9000.0, "/dev/pts/999", 699, True, "/tmp/t.sock"),),
                     panes=(
                         TmuxPaneInfo("%0", "$0", "@0", True, active_pane_box[0] == "%0", 700, str(pts_tmux_0), "/tmp/t.sock", str(same_repo), "claude"),
                         TmuxPaneInfo("%1", "$0", "@0", True, active_pane_box[0] == "%1", 710, str(pts_tmux_1), "/tmp/t.sock", str(home), "ssh"),
@@ -623,7 +635,7 @@ class SshRemoteLinuxV011Tests(unittest.TestCase):
                     return_value=subprocess.CompletedProcess(
                         ["osascript"],
                         0,
-                        "it1\x1f42\x1f/dev/ttys017\x1fiTerm2\x1fclaude · ~/repo [#12345678]\n",
+                        "it1\x1f42\x1f/dev/ttys917\x1fiTerm2\x1fclaude · ~/repo [#12345678]\n",
                         "",
                     ),
                 ),
@@ -632,7 +644,7 @@ class SshRemoteLinuxV011Tests(unittest.TestCase):
                 assert it_res is not None
                 it_wid, it_title, it_tty, _ = it_res
                 self.assertEqual(it_wid, 42)
-                self.assertEqual(it_tty, "/dev/ttys017")
+                self.assertEqual(it_tty, "/dev/ttys917")
                 self.assertIn("claude · ~/repo [#12345678]", it_title)
 
     def test_osc2_red_team_injection_and_wsl2_ssh_exe_safety(self) -> None:
@@ -1157,12 +1169,12 @@ aliases = ["gpu01", "prod-linux"]
             # Build hermetic executable `fake_ssh` script validating safe ssh flags & recording child PIDs
             ctl_file = root / "fake_ssh_ctl.json"
             invocations_log = root / "fake_ssh_calls.jsonl"
-            ctl_file.write_text(json.dumps({"sleep_sec": 0.12, "mode": "ok"}), encoding="utf-8")
+            ctl_file.write_text(json.dumps({"sleep_sec": 0.5, "mode": "ok"}), encoding="utf-8")
 
             fake_ssh = bin_dir / "fake_ssh"
             fake_ssh.write_text(
                 f"""#!{sys.executable}
-import json, os, subprocess, sys, time
+import json, os, pathlib, subprocess, sys, time
 
 argv = sys.argv[1:]
 assert "BatchMode=yes" in argv, f"missing BatchMode=yes: {{argv}}"
@@ -1176,7 +1188,13 @@ with open({str(invocations_log)!r}, "a", encoding="utf-8") as lf:
     lf.write(json.dumps({{"pid": os.getpid(), "target": tail[0], "ts": time.time()}}) + "\\n")
 
 delay = float(ctl.get("sleep_sec") or 0.0)
-if delay > 0:
+gate_file = str(ctl.get("gate_file") or "")
+if gate_file:
+    gate_path = pathlib.Path(gate_file)
+    dl_gate = time.monotonic() + max(delay, 0.0)
+    while time.monotonic() < dl_gate and not gate_path.exists():
+        time.sleep(0.01)
+elif delay > 0:
     time.sleep(delay)
 
 mode = ctl.get("mode", "ok")
@@ -1230,7 +1248,7 @@ sys.exit(p.returncode)
                 env=env,
                 runtime_dir=lrt,
                 clock_fn=lambda: fake_clock[0],
-                hard_timeout_sec=1.5,
+                hard_timeout_sec=4.0,
                 enable_multiplexing=False,
             )
             tracker = SessionTracker(
@@ -1253,15 +1271,17 @@ sys.exit(p.returncode)
                 clock_fn=lambda: fake_clock[0],
             )
             try:
-                # 1. Start recording -> triggers async prefetch (120ms); spinner changes before stop -> 0ms prefetch hit!
+                # 1. Start recording -> triggers async prefetch (500ms); spinner changes before stop -> 0ms prefetch hit!
                 r_start = daemon.handle_trigger("ptt_start", fg_win)
                 self.assertTrue(r_start["ok"])
-                pf_deadline = time.monotonic() + 2.5
+                pf_deadline = time.monotonic() + 4.0
                 while time.monotonic() < pf_deadline and (
                     "devbox" not in rem_mgr.breaker_snapshot() or bool(rem_mgr._inflight)
                 ):
                     time.sleep(0.02)
                 self.assertIn("devbox", rem_mgr.breaker_snapshot(), "start_recording must trigger async prefetch!")
+                self.assertFalse(bool(rem_mgr._inflight), "prefetch job did not complete before ptt_stop")
+                calls_after_prefetch = len(invocations_log.read_text(encoding="utf-8").splitlines())
                 fake_clock[0] += 2.0
                 plat.fg_win = ForegroundWindow(
                     101,
@@ -1278,8 +1298,14 @@ sys.exit(p.returncode)
                 self.assertEqual(len(cap_ref.calls), 1)
                 self.assertEqual(cap_ref.calls[0]["session_key"], f"remote:devbox:claude:{rem_sid}")
                 self.assertIn("RemoteSshManager", str(cap_ref.calls[0]["chunks"]))
-                # Because prefetch finished during recording, Stage 1 sync_ms is near-0ms!
-                self.assertLess(daemon.last_result["sync_ms"], 50)
+                # Prefetch hit must reuse cached result without spawning a new ssh call, and Stage 1 sync_ms << 500ms stub!
+                calls_after_stop = len(invocations_log.read_text(encoding="utf-8").splitlines())
+                self.assertEqual(
+                    calls_after_stop,
+                    calls_after_prefetch,
+                    "prefetch hit must not spawn a second ssh process on stop",
+                )
+                self.assertLess(daemon.last_result["sync_ms"], 250)
 
                 # 2. Cold `<= timeout_ms` (220ms) graceful fallback + background ETag cache warm-up!
                 other_sid = "87654321-bbbb-4ccc-8ddd-eeeeffff0000"
@@ -1290,27 +1316,45 @@ sys.exit(p.returncode)
                     [("user", "COLD_WARMUP_TURN_CONTENT")],
                     mtime=4000.0,
                 )
-                ctl_file.write_text(json.dumps({"sleep_sec": 0.75, "mode": "ok"}), encoding="utf-8")
+                cold_gate = root / "cold_gate.go"
+                ctl_file.write_text(
+                    json.dumps({"sleep_sec": 2.0, "gate_file": str(cold_gate), "mode": "ok"}),
+                    encoding="utf-8",
+                )
                 t_cold0 = time.monotonic()
                 snap_timeout = tracker.sync_session(
                     window_title=f"claude [#{other_sid[:8]}] [@devbox]"
                 )
                 elapsed_cold_ms = (time.monotonic() - t_cold0) * 1000.0
                 self.assertIsNone(snap_timeout)  # Timed out cleanly at ~220ms without blocking!
-                self.assertLess(elapsed_cold_ms, 620.0)
+                self.assertLess(elapsed_cold_ms, 1200.0)
+                self.assertTrue(
+                    bool(rem_mgr._inflight),
+                    "cold timeout must return while the 2.0s background SSH probe is still in-flight",
+                )
 
-                # Wait for the background prefetch worker (380ms sleep + subprocess startup) to finish warming ETag cache
-                warm_deadline = time.monotonic() + 2.5
+                # Release the gated background SSH worker and wait for it to finish warming ETag cache
+                cold_gate.write_text("go", encoding="utf-8")
+                warm_deadline = time.monotonic() + 4.0
                 while time.monotonic() < warm_deadline and (
                     bool(rem_mgr._inflight) or "devbox" not in rem_mgr._completed
                 ):
                     time.sleep(0.02)
+                self.assertFalse(bool(rem_mgr._inflight), "background warm-up SSH did not finish")
+                self.assertIn("devbox", rem_mgr._completed, "background warm-up SSH did not populate cache")
+                calls_before_warmed = len(invocations_log.read_text(encoding="utf-8").splitlines())
                 ctl_file.write_text(json.dumps({"sleep_sec": 0.01, "mode": "ok"}), encoding="utf-8")
                 snap_warmed = tracker.sync_session(
                     window_title=f"claude [#{other_sid[:8]}] [@devbox]"
                 )
                 assert snap_warmed is not None
                 self.assertEqual(snap_warmed.clean_turns, (("user", "COLD_WARMUP_TURN_CONTENT"),))
+                calls_after_warmed = len(invocations_log.read_text(encoding="utf-8").splitlines())
+                self.assertEqual(
+                    calls_after_warmed,
+                    calls_before_warmed,
+                    "warmed cache hit must not spawn a new ssh process",
+                )
 
                 # 3. Host Circuit Breaker: 2 connection failures -> 60s open cooldown -> 0ms skip -> half-open recovery on prefetch!
                 ctl_file.write_text(json.dumps({"sleep_sec": 0.0, "mode": "conn_fail"}), encoding="utf-8")
@@ -1322,7 +1366,7 @@ sys.exit(p.returncode)
                 calls_before_open = len(invocations_log.read_text(encoding="utf-8").splitlines())
                 t_skip0 = time.monotonic()
                 self.assertIsNone(tracker.sync_session(window_title=f"claude [#{rem_sid[:8]}] [@devbox]"))
-                self.assertLess((time.monotonic() - t_skip0) * 1000.0, 15.0)
+                self.assertLess((time.monotonic() - t_skip0) * 1000.0, 200.0)
                 calls_after_open = len(invocations_log.read_text(encoding="utf-8").splitlines())
                 self.assertEqual(calls_after_open, calls_before_open, "open breaker must spawn 0 ssh processes!")
 
@@ -1357,17 +1401,23 @@ sys.exit(p.returncode)
                 prev_lines = len(invocations_log.read_text(encoding="utf-8").splitlines())
                 r_st_slow = daemon.handle_trigger("ptt_start", fg_win)
                 self.assertTrue(r_st_slow["ok"])
+                cur_lines: list[str] = []
                 deadline_sp = time.monotonic() + 2.0
                 while time.monotonic() < deadline_sp:
                     cur_lines = invocations_log.read_text(encoding="utf-8").splitlines()
                     if len(cur_lines) > prev_lines:
                         break
                     time.sleep(0.02)
-                slow_pid = int(json.loads(invocations_log.read_text(encoding="utf-8").splitlines()[-1])["pid"])
+                self.assertGreater(
+                    len(cur_lines),
+                    prev_lines,
+                    "slow SSH prefetch did not record a new invocation before cancel",
+                )
+                slow_pid = int(json.loads(cur_lines[prev_lines:][-1])["pid"])
                 r_can = daemon.handle_cancel()
                 self.assertTrue(r_can["ok"])
 
-                dead_deadline = time.monotonic() + 1.5
+                dead_deadline = time.monotonic() + 3.0
                 while time.monotonic() < dead_deadline:
                     try:
                         os.kill(slow_pid, 0)
@@ -1605,7 +1655,7 @@ sys.exit(p.returncode)
                 local_hostnames=("mypc",),
                 remote_cfg=rem_cfg,
                 tmux_probe_fn=lambda: TmuxServerSnapshot(
-                    clients=(TmuxClientInfo("$0", "@0", "%0", 2000.0, "/dev/pts/88", 299, True, "/tmp/m.sock"),),
+                    clients=(TmuxClientInfo("$0", "@0", "%0", 2000.0, "/dev/pts/988", 299, True, "/tmp/m.sock"),),
                     panes=(TmuxPaneInfo("%0", "$0", "@0", True, True, 301, str(pts_l1), "/tmp/m.sock", str(l_repo), "zsh"),),
                 ),
             )

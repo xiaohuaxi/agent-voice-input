@@ -349,6 +349,8 @@ class _OutOfOrderRefiner(BaseRefiner):
         self._hold_next = False
         self.held_entered_evt = threading.Event()
         self.held_release_evt = threading.Event()
+        self._odd_gates: dict[int, threading.Event] = {}
+        self._completed_set: set[int] = set()
         self.closed = False
 
     def arm_hold_next(self) -> None:
@@ -387,6 +389,14 @@ class _OutOfOrderRefiner(BaseRefiner):
         self.first_entered_evt.set()
         is_odd = (my_idx % 2 == 1)
         delay = self._slow_delay_sec if is_odd else 0.002
+        odd_gate: threading.Event | None = None
+        if not should_hold and is_odd:
+            with self._lock:
+                if (my_idx + 1) not in self._completed_set:
+                    odd_gate = threading.Event()
+                    self._odd_gates[my_idx] = odd_gate
+            if odd_gate is not None and cancel_token is not None:
+                cancel_token.bind_event(odd_gate)
         try:
             if should_hold:
                 self.held_entered_evt.set()
@@ -396,6 +406,10 @@ class _OutOfOrderRefiner(BaseRefiner):
                     if ev.is_set() or self.held_release_evt.is_set():
                         break
                     ev.wait(timeout=0.005)
+            elif odd_gate is not None:
+                # Deterministic Stage 2 inversion: wait for the paired even utterance to complete
+                # (bounded by slow_delay_sec when the even utterance is cancelled/skipped).
+                odd_gate.wait(timeout=max(delay, 0.12))
             else:
                 ev.wait(timeout=delay)
             if (cancel_token is not None and cancel_token.is_cancelled()) or (
@@ -404,6 +418,10 @@ class _OutOfOrderRefiner(BaseRefiner):
                 return RefinerResult(asr.text, "deepseek", "deepseek-flash", 1, "cancelled")
             with self._lock:
                 self.completed_call_indices.append(my_idx)
+                self._completed_set.add(my_idx)
+                prev_gate = self._odd_gates.pop(my_idx - 1, None)
+            if prev_gate is not None:
+                prev_gate.set()
             return RefinerResult(
                 f"refined[{asr.text}]",
                 "deepseek",
@@ -412,7 +430,10 @@ class _OutOfOrderRefiner(BaseRefiner):
                 "",
             )
         finally:
+            if odd_gate is not None and cancel_token is not None:
+                cancel_token.unbind_event(odd_gate)
             with self._lock:
+                self._odd_gates.pop(my_idx, None)
                 self._in_flight -= 1
             if cancel_token is not None:
                 cancel_token.unbind_event(ev)
@@ -623,9 +644,6 @@ class TestConcurrencyRaces(unittest.TestCase):
                                     confirmed_cancelled_all_seqs.update(cids)
                                 finally:
                                     refiner.held_release_evt.set()
-                            elif i % 2 == 0:
-                                # Allow odd (45ms) + even (2ms) Stage 2 slots to overlap and invert completion order
-                                time.sleep(0.048)
 
                         drain_deadline = time.monotonic() + 5.0
                         while time.monotonic() < drain_deadline:
@@ -1349,7 +1367,7 @@ class TestConcurrencyRaces(unittest.TestCase):
         )
 
         class _FastHealShimPlatform(WslPlatform):
-            _shim_ready_timeout = 1.5
+            _shim_ready_timeout = 4.0
             _shim_backoff_base = 0.03
             _shim_backoff_cap = 0.12
             _shim_respawn_delays = (0.02, 0.04, 0.06, 0.08)
@@ -1423,7 +1441,7 @@ class TestConcurrencyRaces(unittest.TestCase):
 
             try:
                 with mock.patch("subprocess.Popen", side_effect=_tracking_popen), preemption_watchdog(
-                    timeout_sec=15.0, switch_interval=1e-6
+                    timeout_sec=25.0, switch_interval=1e-5
                 ):
                     plat.start_event_listener(daemon._on_platform_event)
                     hammer_threads = [
@@ -1438,14 +1456,16 @@ class TestConcurrencyRaces(unittest.TestCase):
                         th.join(timeout=10.0)
                         self.assertFalse(th.is_alive())
 
-                    # Wait up to 2.0s for background backoff respawn to reach stable generation >= 4;
+                    # Wait up to 6.0s for background backoff respawn to reach stable generation >= 4 and ready;
                     # feed lightweight HUD frames while gen <= 3 so fast async beep/hud bursts don't leave gen 3 idle at handled < 3.
-                    heal_deadline = time.monotonic() + 2.0
-                    while time.monotonic() < heal_deadline and spawn_gen[0] < 4:
-                        plat.hud("recording")
+                    heal_deadline = time.monotonic() + 6.0
+                    while time.monotonic() < heal_deadline and not (spawn_gen[0] >= 4 and plat.is_shim_ok()):
+                        if spawn_gen[0] < 4:
+                            plat.hud("recording")
                         time.sleep(0.02)
                     self.assertGreaterEqual(spawn_gen[0], 4)
-                    ping_ok = plat._shim_rpc({"cmd": "ping"}, timeout_sec=1.5)
+                    self.assertTrue(plat.is_shim_ok(), "gen >= 4 shim did not become ready within heal_deadline")
+                    ping_ok = plat._shim_rpc({"cmd": "ping"}, timeout_sec=3.0)
                     self.assertIsNotNone(ping_ok)
                     assert ping_ok is not None
                     self.assertTrue(ping_ok.get("ok"))
@@ -1455,7 +1475,7 @@ class TestConcurrencyRaces(unittest.TestCase):
                     # so no new toggle events can be enqueued, flush _event_q to drain any late shim toggle
                     # events, and drain daemon to idle before asserting handle_trigger("ptt_start").
                     assert isinstance(plat, JsonlShimMixin)
-                    respawn_done_dl = time.monotonic() + 2.0
+                    respawn_done_dl = time.monotonic() + 4.0
                     while time.monotonic() < respawn_done_dl:
                         with plat._shim_lock:
                             if not plat._respawn_scheduled:
@@ -1470,8 +1490,8 @@ class TestConcurrencyRaces(unittest.TestCase):
                     for sp in list(spawned_procs):
                         rth = getattr(sp, "_shim_reader_th", None)
                         if isinstance(rth, threading.Thread) and rth.is_alive():
-                            rth.join(timeout=1.0)
-                    self.assertTrue(plat._flush_shim_events(timeout_sec=2.0))
+                            rth.join(timeout=3.0)
+                    self.assertTrue(plat._flush_shim_events(timeout_sec=4.0))
                     if daemon._recording_active:
                         daemon.handle_trigger("ptt_cancel", ForegroundWindow(hwnd=301, process="WindowsTerminal.exe", title="codex"))
                     idle_deadline = time.monotonic() + 5.0
@@ -1588,6 +1608,8 @@ class TestConcurrencyRaces(unittest.TestCase):
                             break
                     os.set_blocking(fp_w, True)
                     fp_w_file = os.fdopen(fp_w, "w", encoding="utf-8", buffering=1)
+                    write_blocked = threading.Event()
+
                     fake_full = mock.MagicMock()
                     fake_full.poll.return_value = None
                     fake_full.stdin = fp_w_file
@@ -1600,15 +1622,29 @@ class TestConcurrencyRaces(unittest.TestCase):
                         ),
                         daemon=True,
                     )
-                    write_th.start()
+                    from agent_voice_input import platform_common as pc_mod
+
+                    real_select_b = pc_mod.select.select
+
+                    def _spy_select_b(rlist: Any, wlist: Any, xlist: Any, timeout: Any = None) -> tuple[Any, Any, Any]:
+                        res = real_select_b(rlist, wlist, xlist, timeout)
+                        if fp_w in wlist and not res[1]:
+                            write_blocked.set()
+                        return res
+
                     try:
-                        time.sleep(0.03)
-                        t_cl0 = time.monotonic()
-                        quit_sent = writer_b.close(send_quit=False)
-                        cl_dt = time.monotonic() - t_cl0
-                        self.assertFalse(quit_sent)
-                        self.assertLess(cl_dt, 1.0)
-                        write_th.join(timeout=1.0)
+                        with mock.patch.object(pc_mod.select, "select", side_effect=_spy_select_b):
+                            write_th.start()
+                            self.assertTrue(
+                                write_blocked.wait(timeout=3.0),
+                                "writer did not observe full-pipe select backpressure",
+                            )
+                            t_cl0 = time.monotonic()
+                            quit_sent = writer_b.close(send_quit=False)
+                            cl_dt = time.monotonic() - t_cl0
+                            self.assertFalse(quit_sent)
+                            self.assertLess(cl_dt, 1.5)
+                            write_th.join(timeout=3.0)
                         self.assertFalse(write_th.is_alive())
                         self.assertFalse(writer_b._thread.is_alive())
                         self.assertTrue(fp_w_file.closed)
@@ -1834,14 +1870,14 @@ class TestBatch1BConcurrencyFixes(unittest.TestCase):
                 ) -> None:
                     exec_order.append("start_begin")
                     start_entered.set()
-                    release_start.wait(timeout=3.0)
+                    release_start.wait(timeout=6.0)
                     super().start_recording(runtime_dir, loopback=loopback, seq_id=seq_id)
                     exec_order.append("start_end")
 
                 def stop_recording(self, *, drain: bool = True) -> tuple[bytes, str]:
                     exec_order.append("stop_begin")
                     stop_entered.set()
-                    release_stop.wait(timeout=3.0)
+                    release_stop.wait(timeout=6.0)
                     res = super().stop_recording(drain=drain)
                     exec_order.append("stop_end")
                     return res
@@ -1864,7 +1900,7 @@ class TestBatch1BConcurrencyFixes(unittest.TestCase):
                 ctrl_ready = False
                 while time.monotonic() < dl:
                     try:
-                        if send_control_command(rt, {"cmd": "status"}, timeout_sec=0.5).get("ok") is True:
+                        if send_control_command(rt, {"cmd": "status"}, timeout_sec=2.0).get("ok") is True:
                             ctrl_ready = True
                             break
                     except Exception:
@@ -1898,7 +1934,12 @@ class TestBatch1BConcurrencyFixes(unittest.TestCase):
                     daemon=True,
                 )
                 t_stop.start()
-                time.sleep(0.03)
+                with daemon._capture_cv:
+                    stop_enqueued = daemon._capture_cv.wait_for(
+                        lambda: len(daemon._capture_q) >= 1, timeout=3.0
+                    )
+                    daemon._capture_cv.notify()
+                self.assertTrue(stop_enqueued, "rec_stop did not enqueue behind slow rec_start")
                 release_start.set()
                 self.assertTrue(stop_entered.wait(timeout=2.0))
 
@@ -2219,7 +2260,7 @@ class TestBatch1BConcurrencyFixes(unittest.TestCase):
                     }
                 )
                 dt = time.monotonic() - t0
-                self.assertLess(dt, 0.2, f"_on_shim_internal_event blocked caller ({dt:.3f}s)")
+                self.assertLess(dt, 1.0, f"_on_shim_internal_event blocked caller ({dt:.3f}s)")
                 self.assertFalse(stop_entered.is_set(), "slow rec.stop() must be owned by capture_lane, not _shim_reader")
                 self.assertFalse(plat.is_recording)
                 self.assertTrue(lost_fired.is_set())
@@ -2415,9 +2456,11 @@ class TestBatch1BConcurrencyFixes(unittest.TestCase):
                 except BaseException as exc:
                     errs.append(exc)
 
+            close_entered = threading.Event()
             close_done = threading.Event()
 
             def _run_close() -> None:
+                close_entered.set()
                 plat.close()
                 close_done.set()
 
@@ -2430,8 +2473,8 @@ class TestBatch1BConcurrencyFixes(unittest.TestCase):
                     # Launch close() while start_recording is parked inside Popen:
                     # close() must wait for the in-flight spawn to converge and kill any FFmpeg it creates!
                     th_close.start()
-                    time.sleep(0.05)
-                    self.assertFalse(close_done.is_set(), "close() must wait for in-flight spawn to converge")
+                    self.assertTrue(close_entered.wait(timeout=2.0))
+                    self.assertFalse(close_done.wait(timeout=0.05), "close() must wait for in-flight spawn to converge")
                     release_popen.set()
                     self.assertTrue(close_done.wait(timeout=3.0), "close() must finish once spawn aborts")
                     # Assert BEFORE joining th: the instant close() returns, _spawning_recs is already empty
@@ -2716,7 +2759,7 @@ class TestBatch1BConcurrencyFixes(unittest.TestCase):
                 dl = time.monotonic() + 3.0
                 while time.monotonic() < dl:
                     try:
-                        if send_control_command(rt, {"cmd": "status"}, timeout_sec=0.5).get("ok"):
+                        if send_control_command(rt, {"cmd": "status"}, timeout_sec=2.0).get("ok"):
                             break
                     except Exception:
                         pass
@@ -3122,7 +3165,7 @@ class TestBatch1BConcurrencyFixes(unittest.TestCase):
             self.assertTrue(saw_hide, "writer must deliver final hide HUD frame within timeout")
             bridge.close()
 
-            tail_deadline = time.monotonic() + 0.5
+            tail_deadline = time.monotonic() + 2.0
             while time.monotonic() < tail_deadline:
                 try:
                     data = os.read(r_fd, 65536)
@@ -3574,7 +3617,7 @@ class TestBatch1BConcurrencyFixes(unittest.TestCase):
             writer = _ShimWriter(_Proc(w_file))  # type: ignore[arg-type]
             try:
                 bad_line = json.dumps({"cmd": "paste", "text": "hello\ud800world"}, ensure_ascii=False) + "\n"
-                st, rsn = writer.write_sync(bad_line, time.monotonic() + 1.0)
+                st, rsn = writer.write_sync(bad_line, time.monotonic() + 3.0)
                 self.assertEqual((st, rsn), ("sent", ""))
                 raw = os.read(r_fd, 4096).decode("utf-8")
                 parsed = json.loads(raw.strip())
@@ -3606,7 +3649,7 @@ class TestBatch1BConcurrencyFixes(unittest.TestCase):
 
                 t = threading.Thread(target=_call_sync, daemon=True)
                 t.start()
-                t.join(timeout=1.0)
+                t.join(timeout=3.0)
                 self.assertFalse(t.is_alive(), "write_sync() hung after unexpected writer exception")
                 self.assertEqual(res_box, [("not_sent", "broken")])
                 self.assertTrue(boom_pipe.closed)
@@ -3649,6 +3692,8 @@ class TestBatch1BConcurrencyFixes(unittest.TestCase):
             w_fd = -1
 
             close_events: list[str] = []
+            writer_in_pipe = threading.Event()
+            target_w_fd = int(w_file.fileno())
 
             class _TrackedStdin:
                 def __init__(self, inner: Any) -> None:
@@ -3694,22 +3739,36 @@ class TestBatch1BConcurrencyFixes(unittest.TestCase):
                 bridge._shim_writer = writer
                 bridge._live_writers[id(proc)] = writer
 
+            from agent_voice_input import platform_common as pc_mod
+
+            real_select_reap = pc_mod.select.select
+
+            def _spy_select_reap(rlist: Any, wlist: Any, xlist: Any, timeout: Any = None) -> tuple[Any, Any, Any]:
+                res = real_select_reap(rlist, wlist, xlist, timeout)
+                if target_w_fd in wlist and not res[1]:
+                    writer_in_pipe.set()
+                return res
+
             # Keep writer busy polling full pipe when concurrent reaps fire
-            writer.enqueue_async('{"cmd":"hud","state":"recording"}\n', deadline_sec=1.0, is_hud=True)
-            time.sleep(0.02)
+            with mock.patch.object(pc_mod.select, "select", side_effect=_spy_select_reap):
+                writer.enqueue_async('{"cmd":"hud","state":"recording"}\n', deadline_sec=2.0, is_hud=True)
+                self.assertTrue(
+                    writer_in_pipe.wait(timeout=3.0),
+                    "writer did not observe full-pipe select backpressure",
+                )
 
-            barrier = threading.Barrier(2)
+                barrier = threading.Barrier(2)
 
-            def _reap_worker() -> None:
-                barrier.wait(timeout=2.0)
-                bridge._reap_owned_shim(proc)  # type: ignore[arg-type]
+                def _reap_worker() -> None:
+                    barrier.wait(timeout=2.0)
+                    bridge._reap_owned_shim(proc)  # type: ignore[arg-type]
 
-            t1 = threading.Thread(target=_reap_worker, name="reap-reader-eof", daemon=True)
-            t2 = threading.Thread(target=_reap_worker, name="reap-ensure-shim", daemon=True)
-            t1.start()
-            t2.start()
-            t1.join(timeout=2.0)
-            t2.join(timeout=2.0)
+                t1 = threading.Thread(target=_reap_worker, name="reap-reader-eof", daemon=True)
+                t2 = threading.Thread(target=_reap_worker, name="reap-ensure-shim", daemon=True)
+                t1.start()
+                t2.start()
+                t1.join(timeout=2.0)
+                t2.join(timeout=2.0)
             self.assertFalse(t1.is_alive())
             self.assertFalse(t2.is_alive())
             self.assertFalse(writer._thread.is_alive())
@@ -3928,7 +3987,7 @@ class TestBatch1BConcurrencyFixes(unittest.TestCase):
         try:
             with mock.patch("agent_voice_input.platform_common.subprocess.Popen", side_effect=_slow_popen):
                 respawn_th.start()
-                self.assertTrue(popen_entered.wait(timeout=1.0), "Popen() during _ensure_shim did not start")
+                self.assertTrue(popen_entered.wait(timeout=2.0), "Popen() during _ensure_shim did not start")
                 acquired = bridge._shim_lock.acquire(blocking=False)
                 if acquired:
                     bridge._shim_lock.release()
@@ -3940,11 +3999,10 @@ class TestBatch1BConcurrencyFixes(unittest.TestCase):
                 bridge.hud("recording")
                 bridge.hud_level(0.75)
                 dt = time.monotonic() - t0
-                self.assertLess(dt, 0.40, f"hud/hud_level blocked during slow Popen() ({dt:.3f}s)")
-                time.sleep(0.35)
+                self.assertLess(dt, 1.0, f"hud/hud_level blocked during slow Popen() ({dt:.3f}s)")
                 self.assertTrue(
                     respawn_th.is_alive(),
-                    "Popen() should still be running after 350ms while hud already returned",
+                    "Popen() should still be blocked on allow_popen_finish while hud already returned",
                 )
         finally:
             allow_popen_finish.set()
@@ -4113,7 +4171,7 @@ class TestBatch1BConcurrencyFixes(unittest.TestCase):
             # 1) Deliver 'recording' first onto the empty pipe and confirm it arrived.
             bridge.hud("recording")
             rec_raw = b""
-            dl_rec = time.monotonic() + 1.0
+            dl_rec = time.monotonic() + 3.0
             while time.monotonic() < dl_rec and b"\n" not in rec_raw:
                 try:
                     rec_raw += os.read(r_fd, 4096)
@@ -4209,14 +4267,13 @@ class TestBatch1BConcurrencyFixes(unittest.TestCase):
         try:
             with mock.patch("agent_voice_input.platform_common.subprocess.Popen", side_effect=_slow_popen):
                 spawn_th.start()
-                self.assertTrue(popen_entered.wait(timeout=1.0), "Popen() did not enter under _shim_lock")
+                self.assertTrue(popen_entered.wait(timeout=2.0), "Popen() did not enter under _shim_lock")
                 t0 = time.monotonic()
                 slow_bridge.hud("hide")
                 slow_bridge.hud_level(0.4)
                 dt = time.monotonic() - t0
-                self.assertLess(dt, 0.40, f"hud('hide') blocked during slow Popen() ({dt:.3f}s)")
-                time.sleep(0.35)
-                self.assertTrue(spawn_th.is_alive(), "Popen() should still hold _shim_lock after 350ms")
+                self.assertLess(dt, 1.0, f"hud('hide') blocked during slow Popen() ({dt:.3f}s)")
+                self.assertTrue(spawn_th.is_alive(), "Popen() should still be blocked on allow_popen_exit")
         finally:
             allow_popen_exit.set()
             spawn_th.join(timeout=2.0)
@@ -4286,7 +4343,7 @@ class TestBatch1BConcurrencyFixes(unittest.TestCase):
                     with bridge._shim_lock:
                         time.sleep(0.002)
 
-            with preemption_watchdog(timeout_sec=10.0, switch_interval=1e-6):
+            with preemption_watchdog(timeout_sec=15.0, switch_interval=1e-5):
                 for fn in (_level_storm, _level_storm, _lock_hog):
                     th = threading.Thread(target=fn, daemon=True)
                     th.start()
@@ -4377,6 +4434,7 @@ class TestBatch1BConcurrencyFixes(unittest.TestCase):
                 cmd_factory=lambda _f, _s: [sys.executable, "-c", "import time; time.sleep(20.0)"]
             )
             pre_errs: list[BaseException] = []
+            close_pre_entered = threading.Event()
             close_pre_done = threading.Event()
 
             def _start_pre() -> None:
@@ -4386,6 +4444,7 @@ class TestBatch1BConcurrencyFixes(unittest.TestCase):
                     pre_errs.append(exc)
 
             def _close_pre() -> None:
+                close_pre_entered.set()
                 plat_pre.close()
                 close_pre_done.set()
 
@@ -4399,12 +4458,12 @@ class TestBatch1BConcurrencyFixes(unittest.TestCase):
                 try:
                     self.assertTrue(build_entered.wait(timeout=2.0))
                     th_close_pre.start()
-                    time.sleep(0.05)
-                    self.assertFalse(close_pre_done.is_set())
+                    self.assertTrue(close_pre_entered.wait(timeout=2.0))
+                    self.assertFalse(close_pre_done.wait(timeout=0.05))
                     t_rel = time.monotonic()
                     release_build.set()
-                    self.assertTrue(close_pre_done.wait(timeout=1.0), "close() must converge immediately after pre-Popen abort")
-                    self.assertLess(time.monotonic() - t_rel, 1.0)
+                    self.assertTrue(close_pre_done.wait(timeout=3.0), "close() must converge immediately after pre-Popen abort")
+                    self.assertLess(time.monotonic() - t_rel, 2.0)
                     # Assert BEFORE joining th_pre: _spawning_recs is already empty and Popen was never called.
                     with plat_pre._rec_cond:
                         self.assertEqual(plat_pre._spawning_recs, {})

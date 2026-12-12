@@ -1476,8 +1476,18 @@ class HttpProxyKeepAliveTests(unittest.TestCase):
                 self.assertEqual(proxy_live.tcp_accepts, 2)
 
                 # 3b. Idle close while sitting in pool: 0ms select probe drops dead socket and reconnects
+                import select as _sel
+
+                with _KEEPALIVE_POOL._lock:
+                    pooled_socks = [
+                        c.sock
+                        for bucket in _KEEPALIVE_POOL._idle.values()
+                        for c, *_ in bucket
+                        if getattr(c, "sock", None) is not None
+                    ]
+                self.assertTrue(pooled_socks, "expected live keepalive socket in _KEEPALIVE_POOL._idle")
                 proxy_live.close_all_client_sockets()
-                time.sleep(0.03)
+                _sel.select(pooled_socks, [], [], 1.0)
                 r3 = urllib_http_transport(HttpRequest("http://127.0.0.1:18080/three", "POST", {}, b"p3", 3.0))
                 self.assertEqual(r3.status, 200)
                 self.assertEqual(proxy_live.tcp_accepts, 3)
@@ -2371,12 +2381,10 @@ class SessionTrackerShortcutAndBoundedCacheTests(unittest.TestCase):
             new_bytes = old_bytes.replace(b"post-compaction-turn", b"overwritten-same-len")
             self.assertEqual(len(new_bytes), len(old_bytes))
             st_pre = os.stat(jsonl_path)
-            time.sleep(0.02)
             with open(jsonl_path, "r+b") as f:
                 f.seek(0)
                 f.write(new_bytes)
-            if os.stat(jsonl_path).st_mtime_ns == st_pre.st_mtime_ns:
-                os.utime(jsonl_path, ns=(st_pre.st_atime_ns, st_pre.st_mtime_ns + 1_000_000))
+            os.utime(jsonl_path, ns=(st_pre.st_atime_ns, st_pre.st_mtime_ns + 1_000_000))
             snap_ow = tracker.sync_session(match=match, include_git_info=False)
             assert snap_ow is not None
             self.assertGreater(snap_ow.generation, snap_comp.generation)

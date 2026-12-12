@@ -1961,10 +1961,11 @@ class AudioProcTests(unittest.TestCase):
                     Path(td),
                     os.environ,
                 )
-                deadline = time.monotonic() + 2.0
-                while not rec_live._buf and time.monotonic() < deadline:
+                # Wait deterministically until real ffmpeg has streamed >= 0.22s (7040 bytes @ 16kHz s16le)
+                deadline = time.monotonic() + 4.0
+                while len(rec_live._buf) < 7040 and time.monotonic() < deadline:
                     time.sleep(0.01)
-                time.sleep(0.22)
+                self.assertGreaterEqual(len(rec_live._buf), 7040)
                 self.assertIsNotNone(rec_live._proc)
                 assert rec_live._proc is not None
                 self.assertIsNone(rec_live._proc.poll())

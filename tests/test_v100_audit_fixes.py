@@ -121,6 +121,18 @@ class _DummyPlatform:
 
 
 class TestV100AuditFixes(unittest.TestCase):
+    def setUp(self) -> None:
+        super().setUp()
+        for target, val in (
+            ("agent_voice_input.session_discovery._list_tty_processes_detailed", (set(), [], False, {}, {}, [])),
+            ("agent_voice_input.session_ctx._list_tty_processes_detailed", (set(), [], False, {}, {}, [])),
+            ("agent_voice_input.session_registry._list_tty_processes_detailed", (set(), [], False, {}, {}, [])),
+            ("agent_voice_input.session_discovery.ps_proc_info_with_start", None),
+        ):
+            p = mock.patch(target, return_value=val)
+            p.start()
+            self.addCleanup(p.stop)
+
     # ------------------------------------------------------------------
     # Fix 1: Ghostty same-surface tmux pane switch isolation & plain Ghostty direct delivery
     # ------------------------------------------------------------------
@@ -157,7 +169,7 @@ class TestV100AuditFixes(unittest.TestCase):
                 cwd=str(repo_a),
                 tmux_pane="%1",
                 tmux_socket=sock_path,
-                tty="/dev/ttys011",
+                tty="/dev/ttys911",
             )
             write_session_registry_entry(
                 rt_dir,
@@ -167,7 +179,7 @@ class TestV100AuditFixes(unittest.TestCase):
                 cwd=str(repo_b),
                 tmux_pane="%2",
                 tmux_socket=sock_path,
-                tty="/dev/ttys012",
+                tty="/dev/ttys912",
             )
 
             def _make_snap(active_pane_id: str) -> TmuxServerSnapshot:
@@ -177,7 +189,7 @@ class TestV100AuditFixes(unittest.TestCase):
                             session_id="$0",
                             window_id="@0",
                             pane_id=active_pane_id,
-                            client_tty="/dev/ttys005",
+                            client_tty="/dev/ttys905",
                             client_pid=5000,
                             socket_path=sock_path,
                         ),
@@ -188,7 +200,7 @@ class TestV100AuditFixes(unittest.TestCase):
                             window_id="@0",
                             pane_id="%1",
                             pane_pid=5001,
-                            pane_tty="/dev/ttys011",
+                            pane_tty="/dev/ttys911",
                             current_path=str(repo_a),
                             pane_title="claude [#aaaaaaaa]",
                             pane_active=(active_pane_id == "%1"),
@@ -200,7 +212,7 @@ class TestV100AuditFixes(unittest.TestCase):
                             window_id="@0",
                             pane_id="%2",
                             pane_pid=5002,
-                            pane_tty="/dev/ttys012",
+                            pane_tty="/dev/ttys912",
                             current_path=str(repo_b),
                             pane_title="claude [#bbbbbbbb]",
                             pane_active=(active_pane_id == "%2"),
@@ -211,7 +223,7 @@ class TestV100AuditFixes(unittest.TestCase):
                 )
 
             snap_box = [_make_snap("%1")]
-            ghostty_query_box = [("surf-1", "Ghostty", "/dev/ttys005", str(tmp), 4200)]
+            ghostty_query_box = [("surf-1", "Ghostty", "/dev/ttys905", str(tmp), 4200)]
 
             plat = MacOSPlatform(
                 Config(),
@@ -351,7 +363,7 @@ class TestV100AuditFixes(unittest.TestCase):
                     self.assertEqual(copied_texts, ["不应贴进窗格B"])
 
                     # 4) Plain Ghostty surface (different tty not attached to tmux) keeps direct surface delivery
-                    ghostty_query_box[0] = ("surf-plain", "zsh", "/dev/ttys009", str(tmp), 4300)
+                    ghostty_query_box[0] = ("surf-plain", "zsh", "/dev/ttys909", str(tmp), 4300)
                     plain_origin = plat.get_foreground_window()
                     self.assertEqual(plain_origin.surface_id, "surf-plain")
                     self.assertEqual(plain_origin.tmux_pane, "")
@@ -905,10 +917,10 @@ class TestV100AuditFixes(unittest.TestCase):
                     self.assertTrue(in_save.wait(timeout=2.0))
                     th_shut_b = threading.Thread(target=daemon_b._initiate_shutdown, daemon=True)
                     th_shut_b.start()
-                    time.sleep(0.05)
+                    self.assertTrue(daemon_b._stop_evt.wait(timeout=3.0), "shutdown did not enter _initiate_shutdown")
                     release_save.set()
-                    th_norm_b.join(timeout=2.0)
-                    th_shut_b.join(timeout=2.0)
+                    th_norm_b.join(timeout=3.0)
+                    th_shut_b.join(timeout=3.0)
 
                 self.assertEqual(len(save_calls_b), 1, "Concurrent normal + shutdown stash must never double-save")
                 self.assertTrue(task_b.saved_audio and Path(task_b.saved_audio).is_file())
@@ -1089,7 +1101,7 @@ class TestV100AuditFixes(unittest.TestCase):
                 cwd=str(repo_a),
                 tmux_pane="%1",
                 tmux_socket=sock_path,
-                tty="/dev/ttys011",
+                tty="/dev/ttys911",
             )
             write_session_registry_entry(
                 rt_dir,
@@ -1099,7 +1111,7 @@ class TestV100AuditFixes(unittest.TestCase):
                 cwd=str(repo_b),
                 tmux_pane="%2",
                 tmux_socket=sock_path,
-                tty="/dev/ttys012",
+                tty="/dev/ttys912",
             )
 
             def _make_snap(active_pane_id: str) -> TmuxServerSnapshot:
@@ -1109,7 +1121,7 @@ class TestV100AuditFixes(unittest.TestCase):
                             session_id="$0",
                             window_id="@0",
                             pane_id=active_pane_id,
-                            client_tty="/dev/ttys005",
+                            client_tty="/dev/ttys905",
                             client_pid=5000,
                             socket_path=sock_path,
                         ),
@@ -1120,7 +1132,7 @@ class TestV100AuditFixes(unittest.TestCase):
                             window_id="@0",
                             pane_id="%1",
                             pane_pid=5001,
-                            pane_tty="/dev/ttys011",
+                            pane_tty="/dev/ttys911",
                             current_path=str(repo_a),
                             pane_title="claude · repo-a [#aaaaaaaa]",
                             pane_active=(active_pane_id == "%1"),
@@ -1132,7 +1144,7 @@ class TestV100AuditFixes(unittest.TestCase):
                             window_id="@0",
                             pane_id="%2",
                             pane_pid=5002,
-                            pane_tty="/dev/ttys012",
+                            pane_tty="/dev/ttys912",
                             current_path=str(repo_b),
                             pane_title="codex · repo-b [#bbbbbbbb]",
                             pane_active=(active_pane_id == "%2"),
@@ -1143,7 +1155,7 @@ class TestV100AuditFixes(unittest.TestCase):
                 )
 
             snap_box = [_make_snap("%1")]
-            ghostty_box = [("surf-1", "claude · repo-a [#aaaaaaaa]", "/dev/ttys005", str(repo_a), 4200)]
+            ghostty_box = [("surf-1", "claude · repo-a [#aaaaaaaa]", "/dev/ttys905", str(repo_a), 4200)]
 
             cfg = Config()
             cfg.audio.beep = False
@@ -1172,7 +1184,7 @@ class TestV100AuditFixes(unittest.TestCase):
                 del rt, loopback, seq_id
                 # User switches tmux pane %1 -> %2 in the SAME Ghostty surface before start_recording returns!
                 snap_box[0] = _make_snap("%2")
-                ghostty_box[0] = ("surf-1", "codex · repo-b [#bbbbbbbb]", "/dev/ttys005", str(repo_b), 4200)
+                ghostty_box[0] = ("surf-1", "codex · repo-b [#bbbbbbbb]", "/dev/ttys905", str(repo_b), 4200)
                 start_switched.set()
 
             plat.start_recording = _start_rec_with_mid_switch  # type: ignore[method-assign]
@@ -1297,7 +1309,7 @@ class TestV100AuditFixes(unittest.TestCase):
                         session_id="$0",
                         window_id="@0",
                         pane_id="%2",
-                        client_tty="/dev/ttys005",
+                        client_tty="/dev/ttys905",
                         client_pid=5000,
                         socket_path=sock_path,
                     ),
@@ -1308,7 +1320,7 @@ class TestV100AuditFixes(unittest.TestCase):
                         window_id="@0",
                         pane_id="%1",
                         pane_pid=5001,
-                        pane_tty="/dev/ttys011",
+                        pane_tty="/dev/ttys911",
                         current_path=str(repo_dir),
                         pane_title="claude [@devbox]",
                         pane_active=False,
@@ -1320,7 +1332,7 @@ class TestV100AuditFixes(unittest.TestCase):
                         window_id="@0",
                         pane_id="%2",
                         pane_pid=5002,
-                        pane_tty="/dev/ttys012",
+                        pane_tty="/dev/ttys912",
                         current_path=str(repo_dir),
                         pane_title="zsh",
                         pane_active=True,
@@ -1371,7 +1383,7 @@ class TestV100AuditFixes(unittest.TestCase):
                         title="claude · app [@devbox]",
                         bundle_id=GHOSTTY_BUNDLE_ID,
                         surface_id="surf-1",
-                        tty="/dev/ttys005",
+                        tty="/dev/ttys905",
                         cwd=str(repo_dir),
                         pid=4200,
                         tmux_socket=sock_path,
@@ -1429,7 +1441,7 @@ class TestV100AuditFixes(unittest.TestCase):
                         title="Ghostty",
                         bundle_id=GHOSTTY_BUNDLE_ID,
                         surface_id="surf-1",
-                        tty="/dev/ttys005",
+                        tty="/dev/ttys905",
                         cwd=str(repo_dir),
                         pid=4200,
                         tmux_socket=sock_path,
@@ -1672,7 +1684,7 @@ class TestV100AuditFixes(unittest.TestCase):
                 close_done = threading.Event()
                 th_close = threading.Thread(target=lambda: (plat.close(), close_done.set()), daemon=True)
                 th_close.start()
-                time.sleep(0.05)
+                self.assertTrue(plat._close_evt.wait(timeout=3.0), "close() did not set _close_evt")
                 release_reap.set()
                 self.assertTrue(close_done.wait(timeout=3.0))
                 if isinstance(reader_th, threading.Thread):
@@ -1783,7 +1795,7 @@ class TestV100AuditFixes(unittest.TestCase):
                         session_id="$0",
                         window_id="@0",
                         pane_id="%1",
-                        client_tty="/dev/ttys005",
+                        client_tty="/dev/ttys905",
                         client_pid=5000,
                         socket_path=sock_path,
                     ),
@@ -1791,7 +1803,7 @@ class TestV100AuditFixes(unittest.TestCase):
                         session_id="$1",
                         window_id="@1",
                         pane_id="%9",
-                        client_tty="/dev/ttys006",
+                        client_tty="/dev/ttys906",
                         client_pid=5009,
                         socket_path=sock_path,
                     ),
@@ -1802,7 +1814,7 @@ class TestV100AuditFixes(unittest.TestCase):
                         window_id="@0",
                         pane_id="%1",
                         pane_pid=5001,
-                        pane_tty="/dev/ttys011",
+                        pane_tty="/dev/ttys911",
                         current_path=str(repo_a),
                         pane_title="claude",
                         pane_active=True,
@@ -1814,7 +1826,7 @@ class TestV100AuditFixes(unittest.TestCase):
                         window_id="@1",
                         pane_id="%9",
                         pane_pid=5010,
-                        pane_tty="/dev/ttys019",
+                        pane_tty="/dev/ttys919",
                         current_path=str(repo_a),
                         pane_title="zsh",
                         pane_active=True,
@@ -1851,7 +1863,7 @@ class TestV100AuditFixes(unittest.TestCase):
             def _slow_ghostty_query() -> tuple[str, str, str, str, int]:
                 fg_probe_entered.set()
                 release_fg_probe.wait(timeout=3.0)
-                return ("surf-1", "Ghostty", "/dev/ttys005", str(repo_a), 4200)
+                return ("surf-1", "Ghostty", "/dev/ttys905", str(repo_a), 4200)
 
             def _fast_start_rec(rt: Path, *, loopback: bool = False, seq_id: int | None = None, cancel_token: Any = None) -> None:
                 del rt, loopback, seq_id

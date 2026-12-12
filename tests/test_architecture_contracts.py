@@ -2482,12 +2482,11 @@ class TestPhase1BRealBoundaryGuards(unittest.TestCase):
 
             # 4. Cross-thread cancel_token.cancel() interrupts via conn.interrupt()
             tok = CancelToken()
-            started = threading.Event()
+            query_running = threading.Event()
 
             def _canceller() -> None:
-                started.wait(timeout=1.0)
-                time.sleep(0.04)
-                tok.cancel("user_cancelled")
+                if query_running.wait(timeout=3.0):
+                    tok.cancel("user_cancelled")
 
             cth = threading.Thread(target=_canceller, daemon=True)
             cth.start()
@@ -2498,13 +2497,20 @@ class TestPhase1BRealBoundaryGuards(unittest.TestCase):
                         db_path, wsl=False, cancel_token=tok, raise_on_error=True
                     ) as rconn:
                         self.assertIsNotNone(rconn)
-                        started.set()
-                        rconn.execute(heavy_sql).fetchone()  # type: ignore[union-attr]
+                        assert rconn is not None
+                        rconn.create_function(
+                            "notify_running", 0, lambda: (query_running.set(), 1)[1]
+                        )
+                        heavy_notifying_sql = heavy_sql.replace(
+                            "SELECT 1 UNION ALL",
+                            "SELECT notify_running() UNION ALL",
+                        )
+                        rconn.execute(heavy_notifying_sql).fetchone()
                 self.assertEqual(cm_c.exception.reason, "user_cancelled")
                 self.assertLess(time.monotonic() - t2, 2.0)
             finally:
-                started.set()
-                cth.join(timeout=1.0)
+                query_running.set()
+                cth.join(timeout=2.0)
 
             # 5. Genuine database corruption must preserve original sqlite3.DatabaseError diagnostic
             corrupt_path = root / "corrupt.sqlite"
@@ -2584,6 +2590,7 @@ class TestPhase1BRealBoundaryGuards(unittest.TestCase):
     ) -> None:
         import threading
         import time
+        from unittest import mock
 
         from agent_voice_input import cli_run as cli_run_mod
         from agent_voice_input.asr_base import BaseAsrProvider
@@ -2633,17 +2640,34 @@ class TestPhase1BRealBoundaryGuards(unittest.TestCase):
 
             # Attach a slow archive thread blocked on an event
             archive_release = threading.Event()
-            slow_arch = threading.Thread(target=lambda: archive_release.wait(10.0), daemon=True)
+            in_archive_join = threading.Event()
+
+            class _ObservedArchiveThread(threading.Thread):
+                def join(self, timeout: float | None = None) -> None:
+                    in_archive_join.set()
+                    super().join(timeout=timeout)
+
+            slow_arch = _ObservedArchiveThread(target=lambda: archive_release.wait(10.0), daemon=True)
             slow_arch.start()
             daemon._register_archive_thread(slow_arch)
 
             # First _initiate_shutdown locks _close_deadline; second call reuses exact same deadline
-            daemon._initiate_shutdown()
-            dl_first = daemon._close_deadline
-            self.assertIsNotNone(dl_first)
-            time.sleep(0.02)
-            daemon._initiate_shutdown()
-            self.assertEqual(daemon._close_deadline, dl_first)
+            from agent_voice_input.cancel import deadline_after as _real_deadline_after
+
+            real_mono = time.monotonic
+            mono_shift = [0.0]
+
+            def _shifted_deadline_after(seconds: float, *, clock: object = None) -> float:
+                eff_clock = (lambda: real_mono() + mono_shift[0]) if clock is None else clock
+                return _real_deadline_after(seconds, clock=eff_clock)  # type: ignore[arg-type]
+
+            with mock.patch("agent_voice_input.daemon.deadline_after", side_effect=_shifted_deadline_after):
+                daemon._initiate_shutdown()
+                dl_first = daemon._close_deadline
+                self.assertIsNotNone(dl_first)
+                mono_shift[0] += 1.0
+                daemon._initiate_shutdown()
+                self.assertEqual(daemon._close_deadline, dl_first)
 
             # Trigger urgent shutdown via real SIGTERM handler during serve_forever -> close(),
             # verifying SIGTERM sets _shutdown_urgent_evt, skips slow archive wait, passes locked
@@ -2655,9 +2679,11 @@ class TestPhase1BRealBoundaryGuards(unittest.TestCase):
             urgent_seen_in_close: list[bool] = []
 
             def _wrapped_close() -> None:
+                stop_uth = threading.Event()
+
                 def _send_term() -> None:
-                    time.sleep(0.06)
-                    os.kill(os.getpid(), signal.SIGTERM)
+                    if in_archive_join.wait(timeout=3.0) and not stop_uth.is_set():
+                        os.kill(os.getpid(), signal.SIGTERM)
 
                 uth = threading.Thread(target=_send_term, daemon=True)
                 uth.start()
@@ -2665,7 +2691,9 @@ class TestPhase1BRealBoundaryGuards(unittest.TestCase):
                     orig_close()
                     urgent_seen_in_close.append(daemon._shutdown_urgent_evt.is_set())
                 finally:
-                    uth.join(timeout=1.0)
+                    stop_uth.set()
+                    in_archive_join.set()
+                    uth.join(timeout=2.0)
 
             t0 = time.monotonic()
             try:
@@ -2682,7 +2710,7 @@ class TestPhase1BRealBoundaryGuards(unittest.TestCase):
             self.assertIsNone(daemon._lock_fd)
 
             # Confirm daemon.lock is cleanly released and immediately re-claimable
-            claimed_fd = cli_run_mod._try_claim_daemon_lock(rt, time.monotonic() + 0.5)
+            claimed_fd = cli_run_mod._try_claim_daemon_lock(rt, time.monotonic() + 2.0)
             self.assertIsNotNone(claimed_fd, "daemon.lock must be cleanly released after close()")
             if claimed_fd is not None:
                 import fcntl

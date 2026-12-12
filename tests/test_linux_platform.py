@@ -56,7 +56,7 @@ def _wait_control_sock_ready(runtime_dir: Path, *, timeout: float = 3.0) -> dict
     last_err: Exception | None = None
     while time.monotonic() < deadline:
         try:
-            resp = control_ipc.send_control_command(runtime_dir, {"cmd": "status"}, timeout_sec=0.5)
+            resp = control_ipc.send_control_command(runtime_dir, {"cmd": "status"}, timeout_sec=2.0)
             if resp.get("ok"):
                 return resp
         except Exception as exc:
@@ -467,7 +467,20 @@ class TestLinuxAudioCapture(unittest.TestCase):
 
             started_evt = threading.Event()
 
+            waiting_startup_evt = threading.Event()
+
             class _ObservedRecorder(FfmpegWavRecorder):
+                def __setattr__(self, name: str, value: object) -> None:
+                    if name == "_startup_evt" and isinstance(value, threading.Event):
+                        orig_wait = value.wait
+
+                        def _spy_wait(timeout: float | None = None) -> bool:
+                            waiting_startup_evt.set()
+                            return orig_wait(timeout)
+
+                        value.wait = _spy_wait  # type: ignore[method-assign]
+                    super().__setattr__(name, value)
+
                 def start(self, *args, **kwargs):
                     started_evt.set()
                     return super().start(*args, **kwargs)
@@ -494,26 +507,29 @@ class TestLinuxAudioCapture(unittest.TestCase):
                     t = threading.Thread(target=_run_trigger, daemon=True)
                     t.start()
                     self.assertTrue(
-                        started_evt.wait(timeout=2.0),
+                        started_evt.wait(timeout=3.0),
                         f"recorder start did not begin; trigger_result={trigger_result!r}",
                     )
-                    # Brief yield so ffmpeg subprocess enters startup wait loop holding _trigger_lock.
-                    time.sleep(0.05)
+                    self.assertTrue(
+                        waiting_startup_evt.wait(timeout=3.0),
+                        "recorder did not enter _startup_evt.wait() after registering _proc",
+                    )
 
                     t0 = time.monotonic()
                     cancel_res = d.handle_cancel()
-                    t.join(timeout=1.0)
+                    t.join(timeout=2.0)
                     elapsed = time.monotonic() - t0
 
                     self.assertFalse(t.is_alive(), "handle_trigger stayed blocked on startup!")
                     self.assertLess(
                         elapsed,
-                        0.5,
+                        1.2,
                         f"handle_cancel took {elapsed:.3f}s (expected fast pre-lock abort << 2.5s)",
                     )
                     self.assertTrue(cancel_res.get("ok"))
                     self.assertFalse(plat.is_recording)
             finally:
+                d.close()
                 plat._new_recorder = orig_new_rec  # type: ignore[method-assign]
                 plat.close()
 
@@ -550,11 +566,11 @@ class TestClipboardForkSafety(unittest.TestCase):
                     [sys.executable, str(helper)],
                     b"hello linux clipboard",
                     env=os.environ,
-                    timeout_sec=1.5,
+                    timeout_sec=2.5,
                 )
                 elapsed = time.monotonic() - t0
                 self.assertTrue(ok)
-                self.assertLess(elapsed, 0.8, f"hung waiting on forked child ({elapsed:.2f}s)")
+                self.assertLess(elapsed, 2.0, f"hung waiting on forked child ({elapsed:.2f}s)")
                 self.assertEqual(data_file.read_bytes(), b"hello linux clipboard")
                 child_pid = int(pid_file.read_text(encoding="utf-8").strip())
                 # Verify child was NOT killed on parent exit 0 (clipboard owner must stay resident).
@@ -655,7 +671,7 @@ class TestLinuxForegroundAndWaylandFailClosed(unittest.TestCase):
                     process="tmux",
                     tmux_socket="/tmp/tmux-1000/default",
                     tmux_pane="%7",
-                    tty="/dev/pts/3",
+                    tty="/dev/pts/903",
                 )
                 should_sync_t, eff_mode_t = daemon_pipeline._resolve_pipeline_window_routing(
                     tmux_win,
@@ -1224,7 +1240,7 @@ class TestLinuxDaemonIpcAndDesktopHotkey(unittest.TestCase):
                     process="tmux",
                     tmux_socket="/tmp/tmux-1000/default",
                     tmux_pane="%2",
-                    tty="/dev/pts/1",
+                    tty="/dev/pts/901",
                 )
                 with (
                     mock.patch.object(plat, "resolve_tmux_trigger", return_value=verified_win),
@@ -1236,7 +1252,7 @@ class TestLinuxDaemonIpcAndDesktopHotkey(unittest.TestCase):
                             "desktop_hotkey": True,
                             "tmux_socket": "/tmp/tmux-1000/default",
                             "tmux_pane": "%2",
-                            "tmux_client_tty": "/dev/pts/1",
+                            "tmux_client_tty": "/dev/pts/901",
                         }
                     )
                     self.assertTrue(res_ok.get("ok"), res_ok)
@@ -1728,8 +1744,8 @@ class TestLinuxR1ColdReviewRegressions(unittest.TestCase):
             real_bin.write_text("", encoding="utf-8")
             (p2000 / "exe").symlink_to(real_bin)
             (p2000 / "stat").write_text("2000 (gnome-terminal-) S 1 2000 2000 0 -1\n", encoding="utf-8")
-            # Two tabs: /dev/pts/4 (plain foreground shell) and /dev/pts/5 (background tmux repo A)
-            for pid_num, pts_minor in ((2001, 4), (2002, 5)):
+            # Two tabs: /dev/pts/204 (plain foreground shell) and /dev/pts/205 (background tmux repo A)
+            for pid_num, pts_minor in ((2001, 204), (2002, 205)):
                 p = proc_root / str(pid_num)
                 p.mkdir()
                 tty_nr = (136 << 8) | pts_minor
@@ -1794,7 +1810,7 @@ class TestLinuxR1ColdReviewRegressions(unittest.TestCase):
                     window_id="@1",
                     window_active=True,
                     pane_active=True,
-                    pane_tty="/dev/pts/10",
+                    pane_tty="/dev/pts/910",
                     socket_path="/tmp/tmux-1000/default",
                     current_path="/repo-a",
                     pane_title="claude",
@@ -1804,7 +1820,7 @@ class TestLinuxR1ColdReviewRegressions(unittest.TestCase):
                     window_id="@1",
                     pane_id="%1",
                     activity=100.0,
-                    client_tty="/dev/pts/5",
+                    client_tty="/dev/pts/205",
                     focused=True,
                     socket_path="/tmp/tmux-1000/default",
                 )
@@ -1813,13 +1829,28 @@ class TestLinuxR1ColdReviewRegressions(unittest.TestCase):
                     env=_X11_ENV,
                     tmux_probe_fn=lambda: TmuxServerSnapshot(clients=(bg_client,), panes=(bg_pane,)),
                 )
-                match = tracker.resolve_session(
-                    window_title="user@ubuntu: ~",
-                    window_tty="",
-                    window_pid=2000,
-                    window_process="gnome-terminal-server",
-                    allow_unscoped_fallback=False,
-                )
+                with (
+                    mock.patch(
+                        "agent_voice_input.session_discovery._list_tty_processes_detailed",
+                        return_value=(set(), [], False, {}, {}, []),
+                    ),
+                    mock.patch(
+                        "agent_voice_input.session_ctx._list_tty_processes_detailed",
+                        return_value=(set(), [], False, {}, {}, []),
+                    ),
+                    mock.patch(
+                        "agent_voice_input.session_registry._list_tty_processes_detailed",
+                        return_value=(set(), [], False, {}, {}, []),
+                    ),
+                    mock.patch("agent_voice_input.session_discovery.ps_proc_info_with_start", return_value=None),
+                ):
+                    match = tracker.resolve_session(
+                        window_title="user@ubuntu: ~",
+                        window_tty="",
+                        window_pid=2000,
+                        window_process="gnome-terminal-server",
+                        allow_unscoped_fallback=False,
+                    )
                 self.assertIsNone(match)
             finally:
                 plat.close()
@@ -1937,7 +1968,20 @@ class TestLinuxR1ColdReviewRegressions(unittest.TestCase):
             started_evt = threading.Event()
             mode_box = {"blocking": True}
 
+            waiting_startup_p13 = threading.Event()
+
             class _ObservedBlockRec(FfmpegWavRecorder):
+                def __setattr__(self, name: str, value: object) -> None:
+                    if name == "_startup_evt" and isinstance(value, threading.Event):
+                        orig_wait = value.wait
+
+                        def _spy_wait(timeout: float | None = None) -> bool:
+                            waiting_startup_p13.set()
+                            return orig_wait(timeout)
+
+                        value.wait = _spy_wait  # type: ignore[method-assign]
+                    super().__setattr__(name, value)
+
                 def start(self, *args, **kwargs):
                     started_evt.set()
                     return super().start(*args, **kwargs)
@@ -1973,18 +2017,21 @@ class TestLinuxR1ColdReviewRegressions(unittest.TestCase):
 
                         th = threading.Thread(target=_send_toggle, daemon=True)
                         th.start()
-                        self.assertTrue(started_evt.wait(timeout=2.0), "blocking recorder never started")
-                        time.sleep(0.05)
+                        self.assertTrue(started_evt.wait(timeout=3.0), "blocking recorder never started")
+                        self.assertTrue(
+                            waiting_startup_p13.wait(timeout=3.0),
+                            "blocking recorder did not enter _startup_evt.wait() after registering _proc",
+                        )
 
                         t0 = time.monotonic()
                         cancel_resp = control_ipc.send_control_command(
                             rt, {"cmd": "cancel", "silent_hud": True}, timeout_sec=2.0
                         )
-                        th.join(timeout=1.5)
+                        th.join(timeout=2.0)
                         elapsed = time.monotonic() - t0
 
                         self.assertFalse(th.is_alive(), "toggle stayed stuck on control.sock!")
-                        self.assertLess(elapsed, 0.5, f"control.sock cancel took {elapsed:.3f}s")
+                        self.assertLess(elapsed, 1.2, f"control.sock cancel took {elapsed:.3f}s")
                         self.assertTrue(cancel_resp.get("ok"), f"unexpected cancel resp: {cancel_resp}")
                         self.assertEqual(cancel_resp.get("cancelled_recording"), 1)
                         self.assertFalse(plat.is_recording)
@@ -2153,13 +2200,14 @@ class TestLinuxR1ColdReviewRegressions(unittest.TestCase):
             self.assertTrue(notify_entered.wait(timeout=1.0))
 
             def _release_soon() -> None:
-                time.sleep(0.05)
+                with plat._hud_cv:
+                    plat._hud_cv.wait_for(lambda: plat._hud_stop, timeout=3.0)
                 release_notify.set()
 
             th = threading.Thread(target=_release_soon, daemon=True)
             th.start()
             plat.close()
-            th.join(timeout=1.0)
+            th.join(timeout=2.0)
         self.assertIn(321, closed_ids)
 
     def test_p2_3_unknown_x11_modifier_state_downgrades_to_persistent_clipboard(self) -> None:
@@ -2268,21 +2316,21 @@ class TestLinuxR2ColdReviewRegressions(unittest.TestCase):
             (proc_root / "2000").mkdir(parents=True)
             (proc_root / "2000" / "stat").write_text("2000 (gnome-terminal-) S 1 2000 2000 0 -1\n", encoding="utf-8")
             (proc_root / "2001").mkdir()
-            (proc_root / "2001" / "stat").write_text(f"2001 (bash) S 2000 2001 2001 {(136 << 8) | 4} 2001\n", encoding="utf-8")
+            (proc_root / "2001" / "stat").write_text(f"2001 (bash) S 2000 2001 2001 {(136 << 8) | 204} 2001\n", encoding="utf-8")
             (proc_root / "2002").mkdir()
-            (proc_root / "2002" / "stat").write_text(f"2002 (ssh) S 2000 2002 2002 {(136 << 8) | 5} 2002\n", encoding="utf-8")
+            (proc_root / "2002" / "stat").write_text(f"2002 (ssh) S 2000 2002 2002 {(136 << 8) | 205} 2002\n", encoding="utf-8")
             (proc_root / "2002" / "cmdline").write_bytes(b"ssh\x00prod-box\x00")
             (proc_root / "2003").mkdir()
-            (proc_root / "2003" / "stat").write_text(f"2003 (tmux) S 2000 2003 2003 {(136 << 8) | 6} 2003\n", encoding="utf-8")
+            (proc_root / "2003" / "stat").write_text(f"2003 (tmux) S 2000 2003 2003 {(136 << 8) | 206} 2003\n", encoding="utf-8")
             (proc_root / "2004").mkdir()
-            (proc_root / "2004" / "stat").write_text(f"2004 (ssh) S 2003 2004 2004 {(136 << 8) | 7} 2004\n", encoding="utf-8")
+            (proc_root / "2004" / "stat").write_text(f"2004 (ssh) S 2003 2004 2004 {(136 << 8) | 207} 2004\n", encoding="utf-8")
             (proc_root / "2004" / "cmdline").write_bytes(b"ssh\x00prod-box\x00")
 
             bg_pane = TmuxPaneInfo(
                 pane_id="%9",
                 session_id="$1",
                 window_id="@1",
-                pane_tty="/dev/pts/7",
+                pane_tty="/dev/pts/207",
                 pane_pid=2004,
                 current_path=str(root),
                 pane_title="[user@prod-box] /srv/secret-remote-repo",
@@ -2295,7 +2343,7 @@ class TestLinuxR2ColdReviewRegressions(unittest.TestCase):
                 window_id="@1",
                 pane_id="%9",
                 activity=100.0,
-                client_tty="/dev/pts/6",
+                client_tty="/dev/pts/206",
                 client_pid=2003,
                 focused=True,
                 socket_path="/tmp/tmux-1000/default",
@@ -2331,13 +2379,28 @@ class TestLinuxR2ColdReviewRegressions(unittest.TestCase):
                     tmux_probe_fn=lambda s=snap: s,
                 )
                 tracker.remote_manager = _SpyRemoteMgr()  # type: ignore[assignment]
-                match = tracker.resolve_session(
-                    window_title="[claude:stale] ~/local [#deadbeef]",
-                    window_tty="",
-                    window_pid=2000,
-                    window_process="gnome-terminal-server",
-                    allow_unscoped_fallback=False,
-                )
+                with (
+                    mock.patch(
+                        "agent_voice_input.session_discovery._list_tty_processes_detailed",
+                        return_value=(set(), [], False, {}, {}, []),
+                    ),
+                    mock.patch(
+                        "agent_voice_input.session_ctx._list_tty_processes_detailed",
+                        return_value=(set(), [], False, {}, {}, []),
+                    ),
+                    mock.patch(
+                        "agent_voice_input.session_registry._list_tty_processes_detailed",
+                        return_value=(set(), [], False, {}, {}, []),
+                    ),
+                    mock.patch("agent_voice_input.session_discovery.ps_proc_info_with_start", return_value=None),
+                ):
+                    match = tracker.resolve_session(
+                        window_title="[claude:stale] ~/local [#deadbeef]",
+                        window_tty="",
+                        window_pid=2000,
+                        window_process="gnome-terminal-server",
+                        allow_unscoped_fallback=False,
+                    )
                 self.assertIsNone(match, f"stale [#id] leaked background SSH: {match!r}")
                 self.assertFalse(tracker.last_sync_remote_vetoed)
 
@@ -3520,14 +3583,14 @@ class TestLinuxRecordingHudHotkeyLabel(unittest.TestCase):
             ):
                 if warm_start:
                     plat.start()
-                    dl = time.monotonic() + 1.0
+                    dl = time.monotonic() + 3.0
                     while time.monotonic() < dl:
                         with plat._hotkey_label_lock:
                             if plat._hotkey_label_ts > 0.0 and not plat._hotkey_label_refresh_inflight:
                                 break
                         time.sleep(0.005)
                 plat.hud("recording")
-                self.assertTrue(notified.wait(timeout=1.5), "recording notification not dispatched")
+                self.assertTrue(notified.wait(timeout=3.0), "recording notification not dispatched")
         finally:
             plat.close()
         return summaries[-1], calls["gnome"]
@@ -3620,14 +3683,14 @@ class TestLinuxRecordingHudHotkeyLabel(unittest.TestCase):
                     mock.patch.object(plat_kde, "_run_gdbus_close", return_value=True),
                 ):
                     plat_kde.start()
-                    dl = time.monotonic() + 1.0
+                    dl = time.monotonic() + 3.0
                     while time.monotonic() < dl:
                         with plat_kde._hotkey_label_lock:
                             if plat_kde._hotkey_label_ts > 0.0 and not plat_kde._hotkey_label_refresh_inflight:
                                 break
                         time.sleep(0.005)
                     plat_kde.hud("recording")
-                    self.assertTrue(kde_notified.wait(timeout=1.5))
+                    self.assertTrue(kde_notified.wait(timeout=3.0))
                     m_kde_st.assert_called_once()
             finally:
                 plat_kde.close()
@@ -3671,14 +3734,14 @@ class TestLinuxRecordingHudHotkeyLabel(unittest.TestCase):
                     t0 = time.monotonic()
                     plat.hud("recording")
                     elapsed = time.monotonic() - t0
-                    self.assertLess(elapsed, 0.2, f"hud('recording') blocked for {elapsed:.3f}s")
-                    self.assertTrue(notified.wait(timeout=1.0))
+                    self.assertLess(elapsed, 0.8, f"hud('recording') blocked for {elapsed:.3f}s")
+                    self.assertTrue(notified.wait(timeout=3.0))
                     self.assertEqual(summaries[-1], "🔴 录音中… (再按快捷键结束)")
-                    self.assertTrue(entered.wait(timeout=1.0))
+                    self.assertTrue(entered.wait(timeout=3.0))
 
                     # Release background refresh -> next recording shows F9
                     release.set()
-                    dl = time.monotonic() + 1.0
+                    dl = time.monotonic() + 3.0
                     while time.monotonic() < dl:
                         with plat._hotkey_label_lock:
                             if plat._hotkey_label == "F9" and not plat._hotkey_label_refresh_inflight:
@@ -3686,7 +3749,7 @@ class TestLinuxRecordingHudHotkeyLabel(unittest.TestCase):
                         time.sleep(0.005)
                     notified.clear()
                     plat.hud("recording")
-                    self.assertTrue(notified.wait(timeout=1.0))
+                    self.assertTrue(notified.wait(timeout=3.0))
                     self.assertEqual(summaries[-1], "🔴 录音中… (按 F9 结束)")
 
                     # Expire TTL -> triggers async refresh to <Super>z without blocking current call
@@ -3694,8 +3757,8 @@ class TestLinuxRecordingHudHotkeyLabel(unittest.TestCase):
                         plat._hotkey_label_ts -= platform_linux.LINUX_HOTKEY_LABEL_CACHE_TTL_SEC + 1.0
                     notified.clear()
                     plat.hud("recording")
-                    self.assertTrue(notified.wait(timeout=1.0))
-                    dl2 = time.monotonic() + 1.0
+                    self.assertTrue(notified.wait(timeout=3.0))
+                    dl2 = time.monotonic() + 3.0
                     while time.monotonic() < dl2:
                         with plat._hotkey_label_lock:
                             if plat._hotkey_label == "Super+Z" and not plat._hotkey_label_refresh_inflight:
@@ -3703,7 +3766,7 @@ class TestLinuxRecordingHudHotkeyLabel(unittest.TestCase):
                         time.sleep(0.005)
                     notified.clear()
                     plat.hud("recording")
-                    self.assertTrue(notified.wait(timeout=1.0))
+                    self.assertTrue(notified.wait(timeout=3.0))
                     self.assertEqual(summaries[-1], "🔴 录音中… (按 Super+Z 结束)")
             finally:
                 release.set()

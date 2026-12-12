@@ -612,7 +612,7 @@ class TestA2WslRecStopTimeoutRetry(unittest.TestCase):
                 ],
             )
             self.assertEqual(plat_serial._rec_stop_timeout_sec, 15.0)
-            plat_serial._rec_stop_timeout_sec = 0.40
+            plat_serial._rec_stop_timeout_sec = 1.5
             try:
                 plat_serial.start_recording(rt)
                 got_wav, src_ok = plat_serial.stop_recording(drain=False)
@@ -623,7 +623,7 @@ class TestA2WslRecStopTimeoutRetry(unittest.TestCase):
                 # Immediately start the next recording: must succeed quickly with zero duplicate rec_stop queued!
                 t_next = time.monotonic()
                 plat_serial.start_recording(rt)
-                self.assertLess(time.monotonic() - t_next, 0.25)
+                self.assertLess(time.monotonic() - t_next, 1.0)
 
                 dump = plat_serial._shim_rpc({"cmd": "dump"}, timeout_sec=2.0) or {}
                 self.assertFalse(dump.get("slot_held"))

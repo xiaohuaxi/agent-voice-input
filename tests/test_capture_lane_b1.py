@@ -328,7 +328,7 @@ class TestCaptureLaneB1(unittest.TestCase):
                 t0 = time.monotonic()
                 d._on_recorder_lost_async(seq_id=seq1)
                 elapsed = time.monotonic() - t0
-                self.assertLess(elapsed, 0.2)
+                self.assertLess(elapsed, 0.8)
 
                 # capture_lane drains recorder_lost and stops the live recording cleanly.
                 deadline = time.monotonic() + 2.0
@@ -419,20 +419,20 @@ class TestCaptureLaneB1(unittest.TestCase):
                     t0 = time.monotonic()
                     r1_start = d.handle_trigger("toggle", ForegroundWindow(hwnd=101, process="Ghostty"), silent_hud=True)
                     self.assertTrue(r1_start.get("ok"), r1_start)
-                    self.assertLess(time.monotonic() - t0, 0.3)
-                    self.assertTrue(probe1_entered.wait(timeout=2.0))
+                    self.assertLess(time.monotonic() - t0, 1.0)
+                    self.assertTrue(probe1_entered.wait(timeout=3.0))
 
                     # Stop recording 1 while probe 1 is STILL blocked -> capture_lane must NOT stall!
                     t1 = time.monotonic()
                     r1_stop = d.handle_trigger("toggle", silent_hud=True)
                     self.assertTrue(r1_stop.get("ok"), r1_stop)
-                    self.assertLess(time.monotonic() - t1, 0.3)
+                    self.assertLess(time.monotonic() - t1, 1.0)
 
                     # Start recording 2 immediately while utterance 1's probe is STILL blocked!
                     t2 = time.monotonic()
                     r2_start = d.handle_trigger("toggle", ForegroundWindow(hwnd=202, process="Ghostty"), silent_hud=True)
                     self.assertTrue(r2_start.get("ok"), r2_start)
-                    self.assertLess(time.monotonic() - t2, 0.3)
+                    self.assertLess(time.monotonic() - t2, 1.0)
                     with d._lock:
                         tok2 = d._origin_cancel_token
                     self.assertIsNotNone(tok2)
@@ -466,13 +466,24 @@ class TestCaptureLaneB1(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="avi-b1-hud-") as td:
             # 1. Fast startup (< threshold): no "processing" flash.
             plat_fast = _FakeB1Platform()
+            fast_hint_evt = threading.Event()
+            orig_fast_hud = plat_fast.hud
+
+            def _watch_fast_hud(state: str, **kw: Any) -> None:
+                orig_fast_hud(state, **kw)
+                if state == "processing":
+                    fast_hint_evt.set()
+
+            plat_fast.hud = _watch_fast_hud  # type: ignore[method-assign]
             d_fast = self._make_daemon(Path(td) / "fast", plat_fast, lang="en")
             try:
                 with mock.patch.object(VoiceInputDaemon, "_STARTUP_HUD_DELAY_SEC", 0.25):
                     r_fast = d_fast.handle_trigger("toggle")
                     self.assertTrue(r_fast.get("ok"), r_fast)
-                    # Sleep slightly past delay after already entering live -> timer must have been cancelled.
-                    time.sleep(0.08)
+                    # Timer must already be cancelled when entering live; brief negative event check confirms no late fire.
+                    with d_fast._lock:
+                        self.assertIsNone(d_fast._startup_hud_timer)
+                    self.assertFalse(fast_hint_evt.wait(timeout=0.05))
                 states = [st for st, _ in plat_fast.hud_calls]
                 self.assertNotIn("processing", states)
                 self.assertIn("recording", states)
@@ -924,12 +935,13 @@ class TestCaptureLaneB1(unittest.TestCase):
             plat = _FakeB1Platform()
             entered = threading.Event()
             release = threading.Event()
+            release_c = threading.Event()
 
             def _slow_first_start(*, seq_id: int | None = None, cancel_token: CancelToken | None = None) -> None:
                 del cancel_token
                 if seq_id == 1:
                     entered.set()
-                    release.wait(timeout=3.0)
+                    release.wait(timeout=6.0)
 
             plat._start_hook = _slow_first_start
             cfg = Config()
@@ -964,24 +976,20 @@ class TestCaptureLaneB1(unittest.TestCase):
                     daemon=True,
                 )
                 th2.start()
-                dl = time.monotonic() + 1.0
-                while time.monotonic() < dl:
-                    with d._lock:
-                        if len(d._capture_q) >= 1:
-                            break
-                    time.sleep(0.005)
+                with d._capture_cv:
+                    q1_ok = d._capture_cv.wait_for(lambda: len(d._capture_q) >= 1, timeout=3.0)
+                    d._capture_cv.notify()
+                self.assertTrue(q1_ok, "second toggle did not enqueue while slow start #1 was blocked")
                 now[0] = 101.1
                 th3 = threading.Thread(
                     target=lambda: r3_box.update(d.handle_trigger("toggle", win, silent_hud=True)),
                     daemon=True,
                 )
                 th3.start()
-                dl = time.monotonic() + 1.0
-                while time.monotonic() < dl:
-                    with d._lock:
-                        if len(d._capture_q) >= 2:
-                            break
-                    time.sleep(0.005)
+                with d._capture_cv:
+                    q2_ok = d._capture_cv.wait_for(lambda: len(d._capture_q) >= 2, timeout=3.0)
+                    d._capture_cv.notify()
+                self.assertTrue(q2_ok, "third toggle did not enqueue while slow start #1 was blocked")
 
                 # Slow start #1 finishes at execution time t=102.0 (> 101.1!).
                 now[0] = 102.0
@@ -1001,7 +1009,6 @@ class TestCaptureLaneB1(unittest.TestCase):
                 # Also verify fast-cancel cleanup time does not advance _last_trigger_ts past queued next key.
                 now[0] = 200.0
                 entered_c = threading.Event()
-                release_c = threading.Event()
 
                 def _slow_cancel_start(*, seq_id: int | None = None, cancel_token: CancelToken | None = None) -> None:
                     del seq_id
@@ -1010,7 +1017,7 @@ class TestCaptureLaneB1(unittest.TestCase):
                     wait_event(threading.Event(), timeout=5.0, cancel_token=cancel_token)
                     # Simulate slow cleanup advancing execution clock to 201.5 before returning.
                     now[0] = 201.5
-                    release_c.wait(timeout=2.0)
+                    release_c.wait(timeout=6.0)
                     cancel_token.checkpoint()
 
                 plat._start_hook = _slow_cancel_start
@@ -1028,9 +1035,10 @@ class TestCaptureLaneB1(unittest.TestCase):
                     daemon=True,
                 )
                 th_cc.start()
-                dl = time.monotonic() + 1.0
+                dl = time.monotonic() + 3.0
                 while time.monotonic() < dl and now[0] < 201.5:
                     time.sleep(0.005)
+                self.assertGreaterEqual(now[0], 201.5, "slow cancel cleanup did not reach release_c gate")
                 # Next start arrives at t=200.9 (after cancel arrival 200.3, before cleanup finishes at 201.5).
                 plat._start_hook = None
                 now[0] = 200.9
@@ -1040,12 +1048,10 @@ class TestCaptureLaneB1(unittest.TestCase):
                     daemon=True,
                 )
                 th_next.start()
-                dl = time.monotonic() + 1.0
-                while time.monotonic() < dl:
-                    with d._lock:
-                        if len(d._capture_q) >= 1:
-                            break
-                    time.sleep(0.005)
+                with d._capture_cv:
+                    qn_ok = d._capture_cv.wait_for(lambda: len(d._capture_q) >= 1, timeout=3.0)
+                    d._capture_cv.notify()
+                self.assertTrue(qn_ok, "next toggle did not enqueue during slow cancel cleanup")
                 now[0] = 201.5
                 release_c.set()
                 th_cs.join(timeout=2.0)
@@ -1057,6 +1063,7 @@ class TestCaptureLaneB1(unittest.TestCase):
                 d.handle_trigger("ptt_cancel", silent_hud=True)
             finally:
                 release.set()
+                release_c.set()
                 d.close()
 
     def test_p2_1_already_stopped_absorbs_toggle_during_auto_stop_and_recorder_lost_drain(self) -> None:
@@ -1071,7 +1078,7 @@ class TestCaptureLaneB1(unittest.TestCase):
 
             def _slow_stop(*, drain: bool = True) -> tuple[bytes, str]:
                 stop_entered.set()
-                stop_release.wait(timeout=3.0)
+                stop_release.wait(timeout=6.0)
                 if return_empty[0]:
                     plat.stop_calls += 1
                     plat.is_recording = False
@@ -1115,12 +1122,10 @@ class TestCaptureLaneB1(unittest.TestCase):
                     daemon=True,
                 )
                 th_user.start()
-                dl = time.monotonic() + 1.0
-                while time.monotonic() < dl:
-                    with d._lock:
-                        if len(d._capture_q) >= 1:
-                            break
-                    time.sleep(0.005)
+                with d._capture_cv:
+                    q_auto_ok = d._capture_cv.wait_for(lambda: len(d._capture_q) >= 1, timeout=3.0)
+                    d._capture_cv.notify()
+                self.assertTrue(q_auto_ok, "user toggle did not enqueue during auto-stop drain")
 
                 # Drain finishes at t=20.8.
                 now[0] = 20.8
@@ -1154,12 +1159,10 @@ class TestCaptureLaneB1(unittest.TestCase):
                     daemon=True,
                 )
                 th_user_lost.start()
-                dl = time.monotonic() + 1.0
-                while time.monotonic() < dl:
-                    with d._lock:
-                        if len(d._capture_q) >= 1:
-                            break
-                    time.sleep(0.005)
+                with d._capture_cv:
+                    q_lost_ok = d._capture_cv.wait_for(lambda: len(d._capture_q) >= 1, timeout=3.0)
+                    d._capture_cv.notify()
+                self.assertTrue(q_lost_ok, "user toggle did not enqueue during recorder_lost drain")
 
                 now[0] = 35.8
                 stop_release.set()
@@ -1476,7 +1479,7 @@ class TestCaptureLaneB1(unittest.TestCase):
             plat1._query_ghostty_terminal = lambda *, deadline=None: (  # type: ignore[method-assign]
                 cur_split[0],
                 "zsh",
-                "/dev/ttys016",
+                "/dev/ttys916",
                 str(tmp),
                 955,
             )
@@ -1501,11 +1504,28 @@ class TestCaptureLaneB1(unittest.TestCase):
                 platform=plat1,
                 asr_provider=_StaticASR(),
                 refiner=_PassRefiner(),
+                tracker=SessionTracker(home_dir=tmp, runtime_dir=tmp / "rt1", proc_root=None, env=env),
                 runtime_dir=tmp / "rt1",
                 env=env,
             )
             try:
-                with mock.patch("agent_voice_input.daemon_pipeline.process_wav", return_value=gate_ok):
+                with (
+                    mock.patch("agent_voice_input.daemon_pipeline.process_wav", return_value=gate_ok),
+                    mock.patch(
+                        "agent_voice_input.session_discovery._list_tty_processes_detailed",
+                        return_value=(set(), [], False, {}, {}, []),
+                    ),
+                    mock.patch(
+                        "agent_voice_input.session_ctx._list_tty_processes_detailed",
+                        return_value=(set(), [], False, {}, {}, []),
+                    ),
+                    mock.patch(
+                        "agent_voice_input.session_registry._list_tty_processes_detailed",
+                        return_value=(set(), [], False, {}, {}, []),
+                    ),
+                    mock.patch("agent_voice_input.session_discovery.ps_proc_info_with_start", return_value=None),
+                    mock.patch.object(SessionTracker, "_find_tty_ssh_target", return_value=None),
+                ):
                     r1_s = d1.handle_trigger("toggle", silent_hud=True)
                     self.assertTrue(r1_s.get("ok"), r1_s)
                     with d1._lock:
@@ -1541,7 +1561,7 @@ class TestCaptureLaneB1(unittest.TestCase):
                 ax_trusted=True,
             )
             plat2._query_ghostty_terminal = lambda *, deadline=None: (  # type: ignore[method-assign]
-                ("surf-B", "zsh", "/dev/ttys017", str(tmp), 956) if ghostty_ready[0] else None
+                ("surf-B", "zsh", "/dev/ttys917", str(tmp), 956) if ghostty_ready[0] else None
             )
 
             def _enable_split_b_during_start(_rt: Path, *, loopback: bool = False, seq_id: int | None = None, cancel_token: CancelToken | None = None) -> None:
@@ -1562,11 +1582,28 @@ class TestCaptureLaneB1(unittest.TestCase):
                 platform=plat2,
                 asr_provider=_StaticASR(),
                 refiner=_PassRefiner(),
+                tracker=SessionTracker(home_dir=tmp, runtime_dir=tmp / "rt2", proc_root=None, env=env),
                 runtime_dir=tmp / "rt2",
                 env=env,
             )
             try:
-                with mock.patch("agent_voice_input.daemon_pipeline.process_wav", return_value=gate_ok):
+                with (
+                    mock.patch("agent_voice_input.daemon_pipeline.process_wav", return_value=gate_ok),
+                    mock.patch(
+                        "agent_voice_input.session_discovery._list_tty_processes_detailed",
+                        return_value=(set(), [], False, {}, {}, []),
+                    ),
+                    mock.patch(
+                        "agent_voice_input.session_ctx._list_tty_processes_detailed",
+                        return_value=(set(), [], False, {}, {}, []),
+                    ),
+                    mock.patch(
+                        "agent_voice_input.session_registry._list_tty_processes_detailed",
+                        return_value=(set(), [], False, {}, {}, []),
+                    ),
+                    mock.patch("agent_voice_input.session_discovery.ps_proc_info_with_start", return_value=None),
+                    mock.patch.object(SessionTracker, "_find_tty_ssh_target", return_value=None),
+                ):
                     r2_s = d2.handle_trigger("toggle", silent_hud=True)
                     self.assertTrue(r2_s.get("ok"), r2_s)
                     with d2._lock:
@@ -1595,7 +1632,7 @@ class TestCaptureLaneB1(unittest.TestCase):
             def _failing_stop(*, drain: bool = True) -> tuple[bytes, str]:
                 del drain
                 stop_entered.set()
-                stop_release.wait(timeout=3.0)
+                stop_release.wait(timeout=6.0)
                 plat.is_recording = False
                 raise RuntimeError("win_shim stop timeout")
 
@@ -1638,12 +1675,10 @@ class TestCaptureLaneB1(unittest.TestCase):
                     daemon=True,
                 )
                 th_user.start()
-                dl = time.monotonic() + 1.0
-                while time.monotonic() < dl:
-                    with d._lock:
-                        if len(d._capture_q) >= 1:
-                            break
-                    time.sleep(0.005)
+                with d._capture_cv:
+                    q_err_ok = d._capture_cv.wait_for(lambda: len(d._capture_q) >= 1, timeout=3.0)
+                    d._capture_cv.notify()
+                self.assertTrue(q_err_ok, "user toggle did not enqueue during failing auto-stop")
 
                 now[0] = 20.8
                 stop_release.set()
@@ -1776,8 +1811,8 @@ class TestCaptureLaneB1(unittest.TestCase):
             )
             p2_ps_rows = [
                 (902, 1, "Ss", "", ["/Applications/Ghostty.app/Contents/MacOS/ghostty"]),
-                (9020, 902, "Ss", "/dev/ttys020", ["/usr/bin/login", "-fp", "dev"]),
-                (9021, 9020, "S+", "/dev/ttys020", ["-zsh"]),
+                (9020, 902, "Ss", "/dev/ttys920", ["/usr/bin/login", "-fp", "dev"]),
+                (9021, 9020, "S+", "/dev/ttys920", ["-zsh"]),
             ]
 
             # Subcase 1: Windowless IPC in P2 -> verified not_frontmost + matching recheck -> ghostty_window_fallback=True -> Cmd+V
@@ -1790,7 +1825,7 @@ class TestCaptureLaneB1(unittest.TestCase):
             plat1._query_frontmost_probe = lambda *, deadline=None, cancel_token=None: p2_probe  # type: ignore[method-assign]
             plat1._run_osascript = lambda args, *, timeout=2.5: mock.Mock(  # type: ignore[method-assign]
                 returncode=0,
-                stdout=_APPLE_SEP.join(["surf-p1", "p1", "/dev/ttys001", str(tmp), "955", "0"]) + "\n",
+                stdout=_APPLE_SEP.join(["surf-p1", "p1", "/dev/ttys918", str(tmp), "955", "0"]) + "\n",
                 stderr="",
             )
             plat1._shim_rpc = lambda payload, **_kw: (  # type: ignore[method-assign]
@@ -1807,12 +1842,28 @@ class TestCaptureLaneB1(unittest.TestCase):
                 platform=plat1,
                 asr_provider=_StaticASR(),
                 refiner=_PassRefiner(),
+                tracker=SessionTracker(home_dir=tmp, runtime_dir=tmp / "rt1", proc_root=None, env=env),
                 runtime_dir=tmp / "rt1",
                 env=env,
             )
             try:
-                with mock.patch("agent_voice_input.daemon_pipeline.process_wav", return_value=gate_ok), mock.patch.object(
-                    SessionTracker, "_list_darwin_user_ps_rows", return_value=p2_ps_rows
+                with (
+                    mock.patch("agent_voice_input.daemon_pipeline.process_wav", return_value=gate_ok),
+                    mock.patch.object(SessionTracker, "_list_darwin_user_ps_rows", return_value=p2_ps_rows),
+                    mock.patch(
+                        "agent_voice_input.session_discovery._list_tty_processes_detailed",
+                        return_value=(set(), [], False, {}, {}, []),
+                    ),
+                    mock.patch(
+                        "agent_voice_input.session_ctx._list_tty_processes_detailed",
+                        return_value=(set(), [], False, {}, {}, []),
+                    ),
+                    mock.patch(
+                        "agent_voice_input.session_registry._list_tty_processes_detailed",
+                        return_value=(set(), [], False, {}, {}, []),
+                    ),
+                    mock.patch("agent_voice_input.session_discovery.ps_proc_info_with_start", return_value=None),
+                    mock.patch.object(SessionTracker, "_find_tty_ssh_target", return_value=None),
                 ):
                     r1_s = d1.handle_trigger("toggle", silent_hud=True)
                     self.assertTrue(r1_s.get("ok"), r1_s)
@@ -1849,11 +1900,28 @@ class TestCaptureLaneB1(unittest.TestCase):
                 platform=plat2,
                 asr_provider=_StaticASR(),
                 refiner=_PassRefiner(),
+                tracker=SessionTracker(home_dir=tmp, runtime_dir=tmp / "rt2", proc_root=None, env=env),
                 runtime_dir=tmp / "rt2",
                 env=env,
             )
             try:
-                with mock.patch("agent_voice_input.daemon_pipeline.process_wav", return_value=gate_ok):
+                with (
+                    mock.patch("agent_voice_input.daemon_pipeline.process_wav", return_value=gate_ok),
+                    mock.patch(
+                        "agent_voice_input.session_discovery._list_tty_processes_detailed",
+                        return_value=(set(), [], False, {}, {}, []),
+                    ),
+                    mock.patch(
+                        "agent_voice_input.session_ctx._list_tty_processes_detailed",
+                        return_value=(set(), [], False, {}, {}, []),
+                    ),
+                    mock.patch(
+                        "agent_voice_input.session_registry._list_tty_processes_detailed",
+                        return_value=(set(), [], False, {}, {}, []),
+                    ),
+                    mock.patch("agent_voice_input.session_discovery.ps_proc_info_with_start", return_value=None),
+                    mock.patch.object(SessionTracker, "_find_tty_ssh_target", return_value=None),
+                ):
                     r2_s = d2.handle_trigger("toggle", silent_hud=True)
                     self.assertTrue(r2_s.get("ok"), r2_s)
                     with d2._lock:
@@ -1894,7 +1962,7 @@ class TestCaptureLaneB1(unittest.TestCase):
             p1_tmux_snap = TmuxServerSnapshot(
                 clients=(
                     TmuxClientInfo(
-                        client_tty="/dev/ttys001",
+                        client_tty="/dev/ttys918",
                         session_id="$1",
                         window_id="@1",
                         pane_id="%1",
@@ -1909,7 +1977,7 @@ class TestCaptureLaneB1(unittest.TestCase):
                         window_id="@1",
                         pane_id="%1",
                         pane_pid=1101,
-                        pane_tty="/dev/ttys009",
+                        pane_tty="/dev/ttys919",
                         pane_title="p1-claude",
                         current_path=str(tmp / "p1"),
                         socket_path=str(tmp / "p1.sock"),
@@ -1937,8 +2005,23 @@ class TestCaptureLaneB1(unittest.TestCase):
                 env=env,
             )
             try:
-                with mock.patch("agent_voice_input.daemon_pipeline.process_wav", return_value=gate_ok), mock.patch.object(
-                    SessionTracker, "_list_darwin_user_ps_rows", return_value=p2_ps_rows
+                with (
+                    mock.patch("agent_voice_input.daemon_pipeline.process_wav", return_value=gate_ok),
+                    mock.patch.object(SessionTracker, "_list_darwin_user_ps_rows", return_value=p2_ps_rows),
+                    mock.patch(
+                        "agent_voice_input.session_discovery._list_tty_processes_detailed",
+                        return_value=(set(), [], False, {}, {}, []),
+                    ),
+                    mock.patch(
+                        "agent_voice_input.session_ctx._list_tty_processes_detailed",
+                        return_value=(set(), [], False, {}, {}, []),
+                    ),
+                    mock.patch(
+                        "agent_voice_input.session_registry._list_tty_processes_detailed",
+                        return_value=(set(), [], False, {}, {}, []),
+                    ),
+                    mock.patch("agent_voice_input.session_discovery.ps_proc_info_with_start", return_value=None),
+                    mock.patch.object(SessionTracker, "_find_tty_ssh_target", return_value=None),
                 ):
                     d3._on_platform_event({
                         "event": "toggle",

@@ -240,7 +240,7 @@ class _LoopbackSshdFixture:
                     f"sshd exited early rc={self.sshd_proc.returncode}: {err_txt.strip()}"
                 )
             try:
-                with socket.create_connection(("127.0.0.1", self.port), timeout=0.15):
+                with socket.create_connection(("127.0.0.1", self.port), timeout=0.5):
                     return
             except OSError:
                 time.sleep(0.02)

@@ -1553,9 +1553,27 @@ class TestAgyRefinerProtocolAndSafety(unittest.TestCase):
                     pid_old = ref._worker.proc.pid  # type: ignore[union-attr]
 
                     tok = CancelToken() if use_cancel else None
+                    prompt2_seen = threading.Event()
                     th = None
                     if tok is not None:
-                        th = threading.Thread(target=lambda: (time.sleep(0.1), tok.cancel("user_cancelled")), daemon=True)
+                        def _cancel_on_prompt2(
+                            lf: Path = log_file,
+                            tk: CancelToken = tok,
+                            seen: threading.Event = prompt2_seen,
+                        ) -> None:
+                            dl_p2 = time.monotonic() + 3.0
+                            while time.monotonic() < dl_p2:
+                                try:
+                                    evs = _read_jsonl(lf)
+                                except (OSError, json.JSONDecodeError):
+                                    evs = []
+                                if sum(1 for e in evs if e.get("event") == "rpc" and e.get("method") == "session/prompt") >= 2:
+                                    seen.set()
+                                    break
+                                time.sleep(0.005)
+                            tk.cancel("user_cancelled")
+
+                        th = threading.Thread(target=_cancel_on_prompt2, daemon=True)
                         th.start()
                     ref.cfg.refiner.timeout_sec = turn2_timeout_s
                     try:
@@ -1565,6 +1583,12 @@ class TestAgyRefinerProtocolAndSafety(unittest.TestCase):
                         if th is not None:
                             th.join(timeout=1.0)
                     self.assertNotEqual(r2.used_fallback, "")
+                    if use_cancel:
+                        self.assertTrue(
+                            prompt2_seen.is_set(),
+                            "fake agy process did not reach second session/prompt before cancel",
+                        )
+                        self.assertEqual(r2.used_fallback, "user_cancelled")
                     self.assertIsNone(ref._worker)
                     self.assertEqual(len(ref._active_procs), 0)
                     self.assertFalse(_agy_group_alive(pid_old))
@@ -1858,7 +1882,11 @@ class TestAgyRefinerProtocolAndSafety(unittest.TestCase):
 
                 # Calling prepare_session again on an already-warm worker is a no-op
                 ref.prepare_session("sess-warm")
-                time.sleep(0.05)
+                with ref._state_lock:
+                    pw_threads = list(ref._prewarm_threads)
+                for pw_th in pw_threads:
+                    pw_th.join(timeout=2.0)
+                self.assertEqual(ref._prewarm_active, 0)
                 self.assertEqual(ref._worker.proc.pid, warm_pid)  # type: ignore[union-attr]
 
                 events_pre = _read_jsonl(log_file)
@@ -1960,7 +1988,12 @@ class TestAgyRefinerProtocolAndSafety(unittest.TestCase):
             )
             try:
                 ref0.prepare_session("sess-nottl")
-                time.sleep(0.05)
+                with ref0._state_lock:
+                    pw_threads0 = list(ref0._prewarm_threads)
+                for pw_th in pw_threads0:
+                    pw_th.join(timeout=2.0)
+                self.assertEqual(ref0._prewarm_active, 0)
+                self.assertEqual(ref0._prewarm_threads, set())
                 self.assertIsNone(ref0._worker)
                 self.assertEqual(_read_jsonl(log_file), [])
             finally:

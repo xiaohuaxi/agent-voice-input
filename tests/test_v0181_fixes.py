@@ -1476,6 +1476,9 @@ class TestPreStopHudBoundariesV0181(unittest.TestCase):
         asr_text: str = "测试文本",
         asr_delay: float = 0.0,
         max_duration_sec: float = 600.0,
+        stop_entered_evt: threading.Event | None = None,
+        stop_release_evt: threading.Event | None = None,
+        asr_release_evt: threading.Event | None = None,
     ) -> tuple[VoiceInputDaemon, list[str], list[tuple[str, dict[str, object]]], threading.Event]:
         events: list[str] = []
         hud_calls: list[tuple[str, dict[str, object]]] = []
@@ -1493,7 +1496,11 @@ class TestPreStopHudBoundariesV0181(unittest.TestCase):
             def stop_recording(self, **kw: object) -> tuple[bytes, str]:
                 del kw
                 events.append("stop_rec_begin")
-                if stop_delay > 0:
+                if stop_entered_evt is not None:
+                    stop_entered_evt.set()
+                if stop_release_evt is not None:
+                    stop_release_evt.wait(timeout=6.0)
+                elif stop_delay > 0:
                     time.sleep(stop_delay)
                 if stop_exc is not None:
                     raise stop_exc
@@ -1530,8 +1537,21 @@ class TestPreStopHudBoundariesV0181(unittest.TestCase):
             provider_name = "dashscope"
 
             def transcribe(self, wav_bytes: bytes, **kw: object) -> AsrResult:
-                del wav_bytes, kw
-                if asr_delay > 0:
+                del wav_bytes
+                cancel_token = kw.get("cancel_token")
+                if asr_release_evt is not None:
+                    if cancel_token is not None and hasattr(cancel_token, "bind_event"):
+                        ev = threading.Event()
+                        cancel_token.bind_event(ev)  # type: ignore[union-attr]
+                        try:
+                            dl_asr = time.monotonic() + 3.0
+                            while time.monotonic() < dl_asr and not ev.is_set() and not asr_release_evt.is_set():
+                                ev.wait(timeout=0.01)
+                        finally:
+                            cancel_token.unbind_event(ev)  # type: ignore[union-attr]
+                    else:
+                        asr_release_evt.wait(timeout=3.0)
+                elif asr_delay > 0:
                     time.sleep(asr_delay)
                 return AsrResult(text=asr_text, provider="dashscope", model="qwen3-asr-flash", latency_ms=5)
 
@@ -1564,7 +1584,7 @@ class TestPreStopHudBoundariesV0181(unittest.TestCase):
     def test_pre_stop_hud_normal_failure_cancel_autostop_silence_and_silent_mode(self) -> None:
         # 1. Normal stop: hud:recognizing fires BEFORE stop_rec_begin; beep:stop fires AFTER stop_rec_end
         with tempfile.TemporaryDirectory() as td:
-            daemon, events, _hud_calls, done_evt = self._make_daemon(Path(td), stop_delay=0.05)
+            daemon, events, _hud_calls, done_evt = self._make_daemon(Path(td))
             try:
                 self.assertTrue(daemon.handle_trigger("toggle")["ok"])
                 events.clear()
@@ -1611,27 +1631,49 @@ class TestPreStopHudBoundariesV0181(unittest.TestCase):
 
         # 4. Cancel arriving during stop_recording() tail_drain: cancels task and clears recognizing HUD
         with tempfile.TemporaryDirectory() as td:
+            stop_entered = threading.Event()
+            stop_release = threading.Event()
+            asr_release = threading.Event()
             daemon, events, _hud_calls, done_evt = self._make_daemon(
-                Path(td), stop_delay=0.12, asr_delay=0.25
+                Path(td),
+                stop_entered_evt=stop_entered,
+                stop_release_evt=stop_release,
+                asr_release_evt=asr_release,
             )
             try:
                 self.assertTrue(daemon.handle_trigger("toggle")["ok"])
                 events.clear()
                 cancel_res: list[dict[str, object]] = []
+                stop_res: list[dict[str, object]] = []
 
-                def _late_cancel() -> None:
-                    time.sleep(0.03)
-                    cancel_res.append(daemon.handle_cancel())
+                t_stop = threading.Thread(target=lambda: stop_res.append(daemon.handle_trigger("toggle")), daemon=True)
+                t_stop.start()
+                self.assertTrue(stop_entered.wait(timeout=3.0), "stop_recording did not start")
 
-                t_c = threading.Thread(target=_late_cancel)
+                t_c = threading.Thread(target=lambda: cancel_res.append(daemon.handle_cancel()), daemon=True)
                 t_c.start()
-                self.assertTrue(daemon.handle_trigger("toggle")["ok"])
-                t_c.join(timeout=2.0)
-                self.assertTrue(done_evt.wait(timeout=2.0))
+                with daemon._capture_cv:
+                    c_enqueued = daemon._capture_cv.wait_for(
+                        lambda: len(daemon._capture_q) >= 1, timeout=3.0
+                    )
+                    daemon._capture_cv.notify()
+                self.assertTrue(c_enqueued, "cancel did not enqueue during stop_recording tail_drain")
+                stop_release.set()
+                t_stop.join(timeout=3.0)
+                t_c.join(timeout=3.0)
+                self.assertTrue(stop_res and stop_res[0].get("ok"))
+                self.assertTrue(done_evt.wait(timeout=3.0))
                 self._wait_idle(daemon)
                 self.assertTrue(cancel_res and cancel_res[0].get("ok"))
+                self.assertIn(
+                    stop_res[0].get("seq_id"),
+                    cancel_res[0].get("cancelled_ids") or [],
+                    f"cancel must target stopped seq_id, got {cancel_res[0]!r}",
+                )
                 self.assertFalse(daemon._main_hud_visible)
             finally:
+                stop_release.set()
+                asr_release.set()
                 daemon.close()
 
         # 5. Max-duration auto-stop: emits hud:recognizing before stop_recording and finishes cleanly

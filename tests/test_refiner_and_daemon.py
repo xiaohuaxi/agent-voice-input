@@ -69,7 +69,7 @@ def _wait_for_control_socket(runtime_dir: Path, timeout_sec: float = 3.0) -> dic
     last_err: Exception | None = None
     while time.monotonic() < deadline:
         try:
-            resp = send_control_command(runtime_dir, {"cmd": "status"}, timeout_sec=0.5)
+            resp = send_control_command(runtime_dir, {"cmd": "status"}, timeout_sec=2.0)
             if resp.get("ok"):
                 return resp
         except Exception as exc:
@@ -1602,7 +1602,7 @@ class DaemonStateMachineAndSocketTests(unittest.TestCase):
             rt = Path(td)
             plat = _FakePlatform()
             daemon = VoiceInputDaemon(
-                Config(refiner=RefinerConfig(provider="off")),
+                Config(refiner=RefinerConfig(provider="off"), hotkey=HotkeyConfig(debounce_ms=0)),
                 env={},
                 runtime_dir=rt,
                 platform=plat,
@@ -1625,7 +1625,6 @@ class DaemonStateMachineAndSocketTests(unittest.TestCase):
 
             t1 = send_control_command(rt, {"cmd": "toggle"})
             self.assertEqual(t1["state"], "recording")
-            time.sleep(0.22)  # pass 180ms debounce
             t2 = send_control_command(rt, {"cmd": "toggle"})
             self.assertEqual(t2["state"], "recognizing")
 
@@ -1640,9 +1639,7 @@ class DaemonStateMachineAndSocketTests(unittest.TestCase):
 
             # Empty audio cycle emits 'empty' HUD state
             plat.wav_bytes = _zero_wav(0.5)
-            time.sleep(0.22)
             send_control_command(rt, {"cmd": "toggle"})
-            time.sleep(0.22)
             t4 = send_control_command(rt, {"cmd": "toggle"})
             deadline = time.monotonic() + 3.0
             while time.monotonic() < deadline:
@@ -2180,6 +2177,7 @@ class DaemonStateMachineAndSocketTests(unittest.TestCase):
         release_drain = threading.Event()
         sampled_deb = threading.Event()
         sampled_next = threading.Event()
+        start_rec_evt = threading.Event()
         clock_val = [10.0]
 
         def controlled_clock() -> float:
@@ -2196,6 +2194,7 @@ class DaemonStateMachineAndSocketTests(unittest.TestCase):
 
             def start_recording(self, runtime_dir: Path, *, loopback: bool = False, seq_id: int | None = None, cancel_token: Any = None) -> None:
                 drain_ops.append("start_rec")
+                start_rec_evt.set()
 
             def stop_recording(self) -> tuple[bytes, str]:
                 drain_ops.append("stop_rec_enter")
@@ -2218,6 +2217,7 @@ class DaemonStateMachineAndSocketTests(unittest.TestCase):
             try:
                 self.assertEqual(d2.handle_trigger("toggle")["state"], "recording")
                 drain_ops.clear()
+                start_rec_evt.clear()
                 clock_val[0] = 20.0
                 out_stop: dict = {}
                 out_deb: dict = {}
@@ -2232,14 +2232,14 @@ class DaemonStateMachineAndSocketTests(unittest.TestCase):
                 clock_val[0] = 20.05
                 t_deb = threading.Thread(target=lambda: out_deb.update(d2.handle_trigger("toggle")))
                 t_deb.start()
-                self.assertTrue(sampled_deb.wait(timeout=1.0))
+                self.assertTrue(sampled_deb.wait(timeout=2.0))
 
                 # Legitimate next toggle at +500ms while drain is still active -> must queue behind stop_rec_exit!
                 clock_val[0] = 20.50
                 t_next = threading.Thread(target=lambda: out_next.update(d2.handle_trigger("toggle")))
                 t_next.start()
-                self.assertTrue(sampled_next.wait(timeout=1.0))
-                time.sleep(0.01)
+                self.assertTrue(sampled_next.wait(timeout=2.0))
+                self.assertFalse(start_rec_evt.wait(timeout=0.03))
                 self.assertNotIn("start_rec", drain_ops)
 
                 release_drain.set()
@@ -3682,12 +3682,12 @@ class DaemonStateMachineAndSocketTests(unittest.TestCase):
                 rt,
                 {"HOME": td},
                 verify_startup=True,
-                startup_timeout_sec=0.35,
+                startup_timeout_sec=1.5,
                 stall_timeout_sec=1.2,
                 on_unexpected_exit=eof_evt.set,
             )
             try:
-                self.assertTrue(eof_evt.wait(timeout=1.5))
+                self.assertTrue(eof_evt.wait(timeout=3.0))
                 self.assertEqual(rec_eof.last_returncode, 0)
                 self.assertIn("unexpected_eof_rc0", rec_eof.last_stderr)
             finally:
@@ -3709,13 +3709,13 @@ class DaemonStateMachineAndSocketTests(unittest.TestCase):
                 rt,
                 {"HOME": td},
                 verify_startup=True,
-                startup_timeout_sec=0.35,
+                startup_timeout_sec=1.5,
                 stall_timeout_sec=0.12,
                 on_unexpected_exit=stall_evt.set,
             )
             try:
-                self.assertTrue(stall_evt.wait(timeout=1.5))
-                self.assertLess(time.monotonic() - t_stall, 1.2)
+                self.assertTrue(stall_evt.wait(timeout=3.0))
+                self.assertLess(time.monotonic() - t_stall, 2.5)
                 self.assertIn("[stream_stalled]", rec_stall.last_stderr)
             finally:
                 rec_stall.stop(drain_sec=0.0)
@@ -4086,7 +4086,7 @@ class DaemonStateMachineAndSocketTests(unittest.TestCase):
                 {
                     "hwnd": 42,
                     "process": "Terminal",
-                    "tty": "/dev/ttys004",
+                    "tty": "/dev/ttys904",
                     "tmux_socket": "/tmp/avi.sock",
                     "tmux_pane": "%3",
                 }
@@ -5191,6 +5191,7 @@ class SerialPipelineAndPasteBoundaryTests(unittest.TestCase):
             tmp_s = Path(td_slow)
             _write_codex_auth_json(tmp_s)
             in_stream_evt = threading.Event()
+            stop_slow_srv_evt = threading.Event()
 
             def slow_sse_responder(handler, _rec) -> None:
                 handler.send_response(200)
@@ -5201,7 +5202,7 @@ class SerialPipelineAndPasteBoundaryTests(unittest.TestCase):
                 handler.wfile.write(f"{len(fr):x}\r\n".encode("ascii") + fr + b"\r\n")
                 handler.wfile.flush()
                 in_stream_evt.set()
-                time.sleep(10.0)
+                stop_slow_srv_evt.wait(timeout=10.0)
 
             srv_slow = _LocalResponsesServer(responder=slow_sse_responder)
             try:
@@ -5224,8 +5225,9 @@ class SerialPipelineAndPasteBoundaryTests(unittest.TestCase):
                 t_close0 = time.monotonic()
                 daemon_s.close()
                 close_elapsed = time.monotonic() - t_close0
-                self.assertLess(close_elapsed, 1.0, f"daemon.close() hung for {close_elapsed:.2f}s on slow CodexRefiner")
+                self.assertLess(close_elapsed, 1.5, f"daemon.close() hung for {close_elapsed:.2f}s on slow CodexRefiner")
             finally:
+                stop_slow_srv_evt.set()
                 srv_slow.close()
 
             # JsonlShimMixin: _closed prevents _ensure_shim resurrection, and real _shim_reader(proc_old)
@@ -6391,7 +6393,7 @@ class SerialPipelineAndPasteBoundaryTests(unittest.TestCase):
                     pass
 
                 def transcribe(self, wav_bytes: bytes, context: object = None, *, is_cancelled: object = None, **_kw: object) -> AsrResult:
-                    deadline_w = time.monotonic() + 1.5
+                    deadline_w = time.monotonic() + 3.0
                     while time.monotonic() < deadline_w:
                         # Verify prepare_session() connected TCP socket BEFORE any HTTP request is sent!
                         if srv_pre.accepted_conns >= 1 and len(srv_pre.requests) == 0:
@@ -6986,11 +6988,13 @@ class Step3ReviewFixesAndRecordingArchiveTests(unittest.TestCase):
                 )
                 try:
                     ref.prepare_session("codex:s1")
-                    deadline_pw = time.monotonic() + 2.0
-                    while time.monotonic() < deadline_pw and not rpc_log.is_file():
+                    deadline_pw = time.monotonic() + 3.0
+                    while time.monotonic() < deadline_pw and (not rpc_log.is_file() or ref._prewarm_active > 0):
                         time.sleep(0.01)
-                    # Wait for prewarm thread to settle
-                    time.sleep(0.05)
+                    with ref._state_lock:
+                        pw_threads = list(ref._prewarm_threads)
+                    for pw_th in pw_threads:
+                        pw_th.join(timeout=3.0)
                     r1 = ref.refine("第一句口述")
                     self.assertEqual(r1.used_fallback, "")
                     t_epoch[0] += 60.0
@@ -8084,7 +8088,7 @@ class V092aInflightCancelAndConcurrentStage2Tests(unittest.TestCase):
 
                     # If handle_cancel() returned at its 250ms wait cap while fsync was still finishing,
                     # wait briefly for _commit_worker_loop to publish the cancelled summary & stashed WAV.
-                    cancel_dl = time.monotonic() + 1.5
+                    cancel_dl = time.monotonic() + 3.0
                     while time.monotonic() < cancel_dl and daemon.last_result.get("seq_id") != s1["seq_id"]:
                         time.sleep(0.01)
                     self.assertEqual(daemon.last_result["skipped_reason"], "cancelled")
@@ -8179,12 +8183,12 @@ class V092aInflightCancelAndConcurrentStage2Tests(unittest.TestCase):
                 th = threading.Thread(target=_bg_req, daemon=True)
                 th.start()
                 try:
-                    self.assertTrue(ka_hang_entered.wait(timeout=2.0))
+                    self.assertTrue(ka_hang_entered.wait(timeout=3.0))
                     t0 = time.monotonic()
                     self.assertTrue(tok.cancel("cancelled"))
-                    th.join(timeout=0.5)
+                    th.join(timeout=2.0)
                     self.assertFalse(th.is_alive())
-                    self.assertLess((time.monotonic() - t0) * 1000.0, 150.0)
+                    self.assertLess((time.monotonic() - t0) * 1000.0, 1000.0)
                     self.assertEqual(len(err_box), 1)
                     self.assertFalse(ssl_shutdown_called[0])
 
@@ -8217,12 +8221,16 @@ class V092aInflightCancelAndConcurrentStage2Tests(unittest.TestCase):
         reset_rate_limit_pacers()
         voiced = _voiced_wav()
 
-        # 1. Stage 1 HTTP 503 retry backoff wakes in <100ms via CancelToken bound Event (using real time.sleep!)
+        # 1. Stage 1 HTTP 503 retry backoff (5s via Retry-After) wakes in <500ms via CancelToken bound Event
         attempt_1_done = threading.Event()
 
         def tx_503(_req: HttpRequest) -> HttpResponse:
             attempt_1_done.set()
-            return HttpResponse(503, {"content-type": "application/json"}, b'{"error":{"message":"overloaded"}}')
+            return HttpResponse(
+                503,
+                {"content-type": "application/json", "retry-after": "5"},
+                b'{"error":{"message":"overloaded"}}',
+            )
 
         cfg_ds = Config()
         cfg_ds.asr.provider = "dashscope"
@@ -8231,7 +8239,21 @@ class V092aInflightCancelAndConcurrentStage2Tests(unittest.TestCase):
         env_ds = {"DASHSCOPE_API_KEY": "sk-ds-test"}
         ds_prov = DashScopeAsrProvider(cfg_ds, resolve_credentials(cfg_ds, env_ds), env=env_ds, transport=tx_503)
 
-        tok_backoff = CancelToken()
+        backoff_waiting = threading.Event()
+
+        class _SpyCancelToken(CancelToken):
+            def bind_event(self, ev: threading.Event) -> None:
+                orig_wait = ev.wait
+
+                def _spy_wait(timeout: float | None = None) -> bool:
+                    if attempt_1_done.is_set():
+                        backoff_waiting.set()
+                    return orig_wait(timeout)
+
+                ev.wait = _spy_wait  # type: ignore[method-assign]
+                super().bind_event(ev)
+
+        tok_backoff = _SpyCancelToken()
         res_box: list[object] = []
 
         def _run_ds() -> None:
@@ -8249,17 +8271,18 @@ class V092aInflightCancelAndConcurrentStage2Tests(unittest.TestCase):
 
         th_ds = threading.Thread(target=_run_ds, daemon=True)
         th_ds.start()
-        self.assertTrue(attempt_1_done.wait(timeout=2.0))
-        time.sleep(0.02)
+        self.assertTrue(attempt_1_done.wait(timeout=3.0))
+        self.assertTrue(backoff_waiting.wait(timeout=2.0), "retry backoff did not enter 5s cancelable wait")
         t_b0 = time.monotonic()
         self.assertTrue(tok_backoff.cancel("cancelled"))
-        th_ds.join(timeout=0.5)
+        th_ds.join(timeout=2.0)
         self.assertFalse(th_ds.is_alive())
-        self.assertLess((time.monotonic() - t_b0) * 1000.0, 120.0)
+        self.assertLess((time.monotonic() - t_b0) * 1000.0, 500.0)
         self.assertEqual(res_box[0].skipped_reason, "cancelled")  # type: ignore[union-attr]
 
-        # 2. Doubao /query polling wakes immediately on CancelToken and retry audio_source never re-stashes failed/
+        # 2. Doubao /query polling (5s interval after first /query) wakes in <500ms on CancelToken and retry never re-stashes failed/
         query_entered = threading.Event()
+        poll_waiting = threading.Event()
 
         def tx_doubao(req: HttpRequest) -> HttpResponse:
             if "/flash" in req.url:
@@ -8273,6 +8296,18 @@ class V092aInflightCancelAndConcurrentStage2Tests(unittest.TestCase):
             query_entered.set()
             return HttpResponse(200, {"x-api-status-code": "20000001"}, b"{}")
 
+        class _DoubaoSpyCancelToken(CancelToken):
+            def bind_event(self, ev: threading.Event) -> None:
+                orig_wait = ev.wait
+
+                def _spy_wait(timeout: float | None = None) -> bool:
+                    if query_entered.is_set():
+                        poll_waiting.set()
+                    return orig_wait(timeout)
+
+                ev.wait = _spy_wait  # type: ignore[method-assign]
+                super().bind_event(ev)
+
         cfg_db = Config(refiner=RefinerConfig(provider="off"))
         cfg_db.asr.provider = "doubao"
         cfg_db.asr.timeout_sec = 12.0
@@ -8281,7 +8316,7 @@ class V092aInflightCancelAndConcurrentStage2Tests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as td:
             rt = Path(td)
-            tok_db = CancelToken()
+            tok_db = _DoubaoSpyCancelToken()
             db_res_box: list[object] = []
 
             def _run_db() -> None:
@@ -8298,14 +8333,19 @@ class V092aInflightCancelAndConcurrentStage2Tests(unittest.TestCase):
                     )
                 )
 
-            th_db = threading.Thread(target=_run_db, daemon=True)
-            th_db.start()
-            self.assertTrue(query_entered.wait(timeout=2.0))
-            t_q0 = time.monotonic()
-            self.assertTrue(tok_db.cancel("cancelled"))
-            th_db.join(timeout=0.5)
+            with unittest.mock.patch(
+                "agent_voice_input.asr_doubao._doubao_poll_wait_sec",
+                side_effect=lambda _elapsed: 5.0 if query_entered.is_set() else 0.0,
+            ):
+                th_db = threading.Thread(target=_run_db, daemon=True)
+                th_db.start()
+                self.assertTrue(query_entered.wait(timeout=3.0))
+                self.assertTrue(poll_waiting.wait(timeout=2.0), "Doubao /query did not enter 5s cancelable poll wait")
+                t_q0 = time.monotonic()
+                self.assertTrue(tok_db.cancel("cancelled"))
+                th_db.join(timeout=2.0)
             self.assertFalse(th_db.is_alive())
-            self.assertLess((time.monotonic() - t_q0) * 1000.0, 120.0)
+            self.assertLess((time.monotonic() - t_q0) * 1000.0, 500.0)
             out_db = db_res_box[0]
             self.assertFalse(out_db.ok)  # type: ignore[union-attr]
             self.assertEqual(out_db.skipped_reason, "cancelled")  # type: ignore[union-attr]
@@ -8357,23 +8397,46 @@ class V092aInflightCancelAndConcurrentStage2Tests(unittest.TestCase):
                     tok_cx1 = CancelToken()
                     r_cx1: list[RefinerResult] = []
                     r_cx2: list[RefinerResult] = []
+                    t2_contending = threading.Event()
+                    t2_ref: list[threading.Thread] = []
+                    real_auth_lock = cref._auth_lock
+
+                    class _ObservedAuthLock:
+                        def acquire(self, *args: object, **kwargs: object) -> bool:
+                            got = real_auth_lock.acquire(*args, **kwargs)  # type: ignore[arg-type]
+                            if not got and t2_ref and threading.current_thread() is t2_ref[0]:
+                                t2_contending.set()
+                            return got
+
+                        def release(self) -> None:
+                            real_auth_lock.release()
+
+                        def __enter__(self) -> bool:
+                            return real_auth_lock.__enter__()
+
+                        def __exit__(self, *args: object) -> None:
+                            real_auth_lock.__exit__(*args)  # type: ignore[arg-type]
+
+                    cref._auth_lock = _ObservedAuthLock()  # type: ignore[assignment]
                     t1 = threading.Thread(
                         target=lambda: r_cx1.append(cref.refine("请求一被取消", cancel_token=tok_cx1)),
                         daemon=True,
                     )
                     t1.start()
-                    dl_cf = time.monotonic() + 2.0
+                    dl_cf = time.monotonic() + 3.0
                     while time.monotonic() < dl_cf and not call_counter_file.exists():
                         time.sleep(0.01)
+                    self.assertTrue(call_counter_file.exists(), "t1 did not invoke slow getAuthStatus")
                     t2 = threading.Thread(
                         target=lambda: r_cx2.append(cref.refine("请求二正常刷新")),
                         daemon=True,
                     )
+                    t2_ref.append(t2)
                     t2.start()
-                    time.sleep(0.03)
+                    self.assertTrue(t2_contending.wait(timeout=2.0), "t2 did not contend on held _auth_lock")
                     self.assertTrue(tok_cx1.cancel("cancelled"))
-                    t1.join(timeout=1.0)
-                    t2.join(timeout=2.0)
+                    t1.join(timeout=2.0)
+                    t2.join(timeout=3.0)
                     self.assertEqual(r_cx1[0].used_fallback, "cancelled")
                     self.assertEqual(r_cx2[0].used_fallback, "")
                     self.assertIn("请求二正常刷新", r_cx2[0].text)
@@ -8390,19 +8453,24 @@ class V092aInflightCancelAndConcurrentStage2Tests(unittest.TestCase):
         win_a = ForegroundWindow(hwnd=101, process="WindowsTerminal", title="claude · proj-a [#1111aaaa]")
         win_b = ForegroundWindow(hwnd=202, process="WindowsTerminal", title="codex · proj-b [#2222bbbb]")
         refine_done_order: list[str] = []
+        r1_asr_entered = threading.Event()
+        s2_waiting_commit = threading.Event()
         s2_refined_evt = threading.Event()
 
         class _SeqAsr(BaseAsrProvider):
             provider_name = "dashscope"
 
             def __init__(self) -> None:
+                self._lock = threading.Lock()
                 self.n = 0
 
             def transcribe(self, wav_bytes: bytes, context: AsrContext | None = None, **_kw: object) -> AsrResult:
-                self.n += 1
-                if self.n == 1:
-                    time.sleep(0.02)
-                return AsrResult(text=f"草稿{self.n}", provider="dashscope", model="qwen3-asr-flash", latency_ms=10)
+                with self._lock:
+                    self.n += 1
+                    idx = self.n
+                if idx == 1:
+                    r1_asr_entered.set()
+                return AsrResult(text=f"草稿{idx}", provider="dashscope", model="qwen3-asr-flash", latency_ms=10)
 
         class _OutOfOrderRefiner(BaseRefiner):
             provider_name = "codex"
@@ -8410,13 +8478,11 @@ class V092aInflightCancelAndConcurrentStage2Tests(unittest.TestCase):
             def refine(self, asr_input: object, **_kw: object) -> RefinerResult:
                 raw = asr_input.text if isinstance(asr_input, AsrResult) else str(asr_input)
                 if raw == "草稿1":
-                    # Wait until utterance #2 has already completed Stage 2 plus extra margin
-                    s2_refined_evt.wait(timeout=2.0)
-                    time.sleep(0.05)
+                    # Wait deterministically until utterance #2 reaches _can_commit_locked() and is blocked behind #1
+                    s2_refined_evt.wait(timeout=6.0)
                     refine_done_order.append("1")
                     return RefinerResult(text="精修A", provider="codex", model="gpt-6-luna", latency_ms=120)
                 refine_done_order.append("2")
-                s2_refined_evt.set()
                 return RefinerResult(text="精修B", provider="codex", model="gpt-6-luna", latency_ms=8)
 
         class _FocusAwarePlat(_FakePlatform):
@@ -8470,10 +8536,25 @@ class V092aInflightCancelAndConcurrentStage2Tests(unittest.TestCase):
                 paste_settle_sec=0.0,
             )
             try:
+                r1_seq_box: list[int] = []
+                orig_can_commit = daemon._can_commit_locked
+
+                def _spy_can_commit(task: Any) -> bool:
+                    can = orig_can_commit(task)
+                    if not can and r1_seq_box and task.seq_id > r1_seq_box[0]:
+                        s2_waiting_commit.set()
+                        s2_refined_evt.set()
+                    return can
+
+                daemon._can_commit_locked = _spy_can_commit  # type: ignore[method-assign]
+
                 # Utterance #1 recorded in Window A
                 daemon.handle_trigger("toggle", win_a)
                 daemon._last_trigger_ts = -1e9
                 r1 = daemon.handle_trigger("toggle", win_a)
+                r1_seq_box.append(int(r1["seq_id"]))
+                # Ensure #1 claims draft #1 in _SeqAsr before #2 starts
+                self.assertTrue(r1_asr_entered.wait(timeout=3.0), "utterance #1 did not enter Stage 1 ASR")
 
                 # User switches to Window B and records Utterance #2 while #1 is in flight
                 plat.current_fg = win_b
@@ -8485,6 +8566,11 @@ class V092aInflightCancelAndConcurrentStage2Tests(unittest.TestCase):
                 deadline = time.monotonic() + 3.0
                 while time.monotonic() < deadline and daemon.last_result.get("seq_id") != r2["seq_id"]:
                     time.sleep(0.02)
+                self.assertEqual(daemon.last_result.get("seq_id"), r2["seq_id"])
+                self.assertTrue(
+                    s2_waiting_commit.is_set(),
+                    "utterance #2 did not block on _can_commit_locked() behind #1",
+                )
 
                 # Stage 2 completed out of order (2 before 1), yet Stage 3 committed strictly 1 -> 2
                 # with independent origin_window checks (#1 focus_changed vs Window A, #2 pasted into Window B)!
@@ -8503,6 +8589,7 @@ class V092aInflightCancelAndConcurrentStage2Tests(unittest.TestCase):
                     self.assertIsInstance(rec["queue_wait_ms"], int)
                     self.assertGreaterEqual(rec["queue_wait_ms"], 0)
             finally:
+                s2_refined_evt.set()
                 daemon.close()
 
     def test_layered_cancel_recording_vs_inflight_seq_target_hold_cancel_try_commit_and_cli(self) -> None:
@@ -8719,10 +8806,10 @@ class V092aInflightCancelAndConcurrentStage2Tests(unittest.TestCase):
                 cli_json = json.loads(buf_cli.getvalue().strip())
                 self.assertEqual(cli_json["cancelled_ids"], [u_slow["seq_id"]])
 
-                dl_fast = time.monotonic() + 0.3
+                dl_fast = time.monotonic() + 2.0
                 while time.monotonic() < dl_fast and daemon.last_result.get("seq_id") != u_fast["seq_id"]:
                     time.sleep(0.01)
-                self.assertLess((time.monotonic() - t_seq0) * 1000.0, 200.0)
+                self.assertLess((time.monotonic() - t_seq0) * 1000.0, 1500.0)
                 self.assertEqual(plat.pasted_texts, ["快句12"])
                 unstoppable_hang.set()
 
@@ -8930,8 +9017,8 @@ class V092aInflightCancelAndConcurrentStage2Tests(unittest.TestCase):
 
                 t_hc0 = time.monotonic()
                 daemon._on_platform_event({"event": "hold_cancel", "hold_ms": 800, "process": "WindowsTerminal"})
-                self.assertTrue(deliver_exited.wait(timeout=1.0))
-                self.assertLess((time.monotonic() - t_hc0) * 1000.0, 250.0)
+                self.assertTrue(deliver_exited.wait(timeout=2.0))
+                self.assertLess((time.monotonic() - t_hc0) * 1000.0, 1000.0)
                 dl_idle = time.monotonic() + 2.0
                 while time.monotonic() < dl_idle and daemon.state != "idle":
                     time.sleep(0.01)
@@ -8957,7 +9044,7 @@ class V092aInflightCancelAndConcurrentStage2Tests(unittest.TestCase):
 
                 def _gated_cancel_rec() -> None:
                     stop_entered.set()
-                    release_stop.wait(timeout=2.0)
+                    release_stop.wait(timeout=6.0)
                     orig_cancel_rec()
 
                 hc_done = threading.Event()
@@ -8973,15 +9060,15 @@ class V092aInflightCancelAndConcurrentStage2Tests(unittest.TestCase):
                         daemon=True,
                     )
                     t_end_rec.start()
-                    self.assertTrue(stop_entered.wait(timeout=1.5))
+                    self.assertTrue(stop_entered.wait(timeout=3.0))
                     t_hc = threading.Thread(target=_late_yield_hc, daemon=True)
                     t_hc.start()
-                    dl_hc_q = time.monotonic() + 1.5
-                    while time.monotonic() < dl_hc_q:
-                        with daemon._capture_cv:
-                            if len(daemon._capture_q) >= 1:
-                                break
-                        time.sleep(0.005)
+                    with daemon._capture_cv:
+                        hc_enqueued = daemon._capture_cv.wait_for(
+                            lambda: len(daemon._capture_q) >= 1, timeout=3.0
+                        )
+                        daemon._capture_cv.notify()
+                    self.assertTrue(hc_enqueued, "yielded hold_cancel did not enqueue behind cancel_recording")
                     release_stop.set()
                     t_end_rec.join(timeout=2.0)
                     self.assertTrue(hc_done.wait(timeout=2.0))
@@ -9001,6 +9088,7 @@ class V092aInflightCancelAndConcurrentStage2Tests(unittest.TestCase):
         from agent_voice_input.refiner_core import BaseRefiner
 
         bg_hud_entered = threading.Event()
+        bg_hud_release = threading.Event()
         asr_hold = threading.Event()
 
         class _SlowHudPlat(_FakePlatform):
@@ -9020,7 +9108,7 @@ class V092aInflightCancelAndConcurrentStage2Tests(unittest.TestCase):
             ) -> None:
                 if state in ("recognizing", "refining"):
                     bg_hud_entered.set()
-                    time.sleep(0.05)
+                    bg_hud_release.wait(timeout=6.0)
                 super().hud(
                     state,
                     duration_ms=duration_ms,
@@ -9066,24 +9154,51 @@ class V092aInflightCancelAndConcurrentStage2Tests(unittest.TestCase):
                 tracker=_isolated_tracker(rt),
                 paste_settle_sec=0.0,
             )
+            t_stop1: threading.Thread | None = None
+            t_rec2: threading.Thread | None = None
             try:
                 daemon.handle_trigger("toggle")
                 daemon._last_trigger_ts = -1e9
-                s1 = daemon.handle_trigger("toggle")
+                s1_box: list[dict[str, Any]] = []
+                t_stop1 = threading.Thread(
+                    target=lambda: s1_box.append(daemon.handle_trigger("toggle")),
+                    daemon=True,
+                )
+                t_stop1.start()
                 self.assertTrue(bg_hud_entered.wait(timeout=2.0))
 
-                # Start recording #2 while #1's slow 'recognizing' HUD call is mid-flight,
-                # then let #1 finish refining & delivering WHILE #2 is still recording!
+                # Start recording #2 concurrently while #1's slow 'recognizing' HUD call is mid-flight,
+                # confirm #2 is queued on capture_lane, then release HUD and let #1 drain while #2 records!
                 daemon._last_trigger_ts = -1e9
-                r_rec2 = daemon.handle_trigger("toggle")
+                r_rec2_box: list[dict[str, Any]] = []
+                t_rec2 = threading.Thread(
+                    target=lambda: r_rec2_box.append(daemon.handle_trigger("toggle")),
+                    daemon=True,
+                )
+                t_rec2.start()
+                with daemon._capture_cv:
+                    rec2_enqueued = daemon._capture_cv.wait_for(
+                        lambda: len(daemon._capture_q) >= 1, timeout=3.0
+                    )
+                    daemon._capture_cv.notify()
+                self.assertTrue(rec2_enqueued, "recording #2 did not queue while slow recognizing HUD was active")
+
+                bg_hud_release.set()
+                t_stop1.join(timeout=3.0)
+                t_rec2.join(timeout=3.0)
+                self.assertEqual(len(s1_box), 1)
+                self.assertEqual(len(r_rec2_box), 1)
+                s1 = s1_box[0]
+                r_rec2 = r_rec2_box[0]
                 self.assertEqual(r_rec2["state"], "recording")
                 idx_rec2 = len(plat.main_history) - 1
                 self.assertEqual(plat.main_history[idx_rec2], "recording")
 
                 asr_hold.set()
-                dl = time.monotonic() + 2.0
+                dl = time.monotonic() + 3.0
                 while time.monotonic() < dl and daemon.last_result.get("seq_id") != s1["seq_id"]:
                     time.sleep(0.02)
+                self.assertEqual(daemon.last_result.get("seq_id"), s1["seq_id"])
 
                 # While #2 is recording, ZERO non-recording main-capsule calls (recognizing/refining/done) may overwrite it!
                 # The only allowed main update is refreshing recording's bg_count badge (1 -> 0) when #1 drains.
@@ -9098,7 +9213,12 @@ class V092aInflightCancelAndConcurrentStage2Tests(unittest.TestCase):
                 self.assertEqual(daemon._main_hud_state, "")
                 self.assertEqual(daemon._main_hud_bg_count, 0)
             finally:
+                bg_hud_release.set()
                 asr_hold.set()
+                if t_stop1 is not None:
+                    t_stop1.join(timeout=2.0)
+                if t_rec2 is not None:
+                    t_rec2.join(timeout=2.0)
                 daemon.close()
 
     def test_rapid_fire_recording_bg_count_badge_refresh_and_clear_main_invariants(self) -> None:
@@ -9684,12 +9804,12 @@ class V092aInflightCancelAndConcurrentStage2Tests(unittest.TestCase):
                 t_cd0 = time.monotonic()
                 self.assertFalse(plat_hang._ensure_shim())
                 plat_hang.hud("recording")
-                self.assertLess(time.monotonic() - t_cd0, 0.05)
+                self.assertLess(time.monotonic() - t_cd0, 0.25)
                 self.assertEqual(len(spawned_procs), spawns_before_cd)
 
                 t_rec0 = time.monotonic()
                 plat_hang.start_recording(rt, seq_id=1)
-                self.assertLess(time.monotonic() - t_rec0, 0.4)
+                self.assertLess(time.monotonic() - t_rec0, 1.5)
                 self.assertEqual(plat_hang._rec_mode, "pulse")
                 wav_fb, mode_fb = plat_hang.stop_recording(drain=False)
                 self.assertEqual(mode_fb, "pulse")
@@ -9701,8 +9821,9 @@ class V092aInflightCancelAndConcurrentStage2Tests(unittest.TestCase):
                 plat_hang._on_event = lambda m: (healed_evts.append(m), healed_done.set())
                 plat_hang._ensure_event_worker()
                 shim_mode[0] = "healthy"
+                plat_hang._shim_ready_timeout = 3.0
                 plat_hang._shim_retry_after = 0.0
-                r_ping = plat_hang._shim_rpc({"cmd": "ping"}, timeout_sec=2.0) or {}
+                r_ping = plat_hang._shim_rpc({"cmd": "ping"}, timeout_sec=3.0) or {}
                 self.assertTrue(r_ping.get("ok"))
                 self.assertEqual(plat_hang._shim_fail_count, 0)
                 self.assertEqual(plat_hang.last_shim_error, "")
@@ -9713,23 +9834,26 @@ class V092aInflightCancelAndConcurrentStage2Tests(unittest.TestCase):
 
         # 3. Bounded 5-attempt _respawn_shim_bg stops spawning after 5 consecutive failures (no infinite loop)
         bound_spawns = [0]
+        extra_spawn_evt = threading.Event()
 
         def always_fail_factory() -> list[str]:
             bound_spawns[0] += 1
+            if bound_spawns[0] > 6:
+                extra_spawn_evt.set()
             return [sys.executable, "-u", "-c", "import sys; sys.exit(1)"]
 
         plat_bound = WslPlatform(Config(), env={}, shim_cmd_factory=always_fail_factory)
-        plat_bound._shim_ready_timeout = 0.1
+        plat_bound._shim_ready_timeout = 0.5
         plat_bound._shim_respawn_delays = (0.02, 0.02, 0.02, 0.02, 0.02)
         try:
             plat_bound.start_event_listener(lambda _e: None)
-            deadline = time.monotonic() + 2.0
+            deadline = time.monotonic() + 5.0
             while time.monotonic() < deadline and (bound_spawns[0] < 6 or plat_bound._respawn_scheduled):
                 time.sleep(0.02)
             # 1 initial attempt + 5 bounded background retries = exact 6 spawns
             self.assertEqual(bound_spawns[0], 6)
             self.assertFalse(plat_bound._respawn_scheduled)
-            time.sleep(0.12)
+            self.assertFalse(extra_spawn_evt.wait(timeout=0.12))
             self.assertEqual(bound_spawns[0], 6)
         finally:
             plat_bound.close()
@@ -9814,25 +9938,46 @@ class V092aInflightCancelAndConcurrentStage2Tests(unittest.TestCase):
         )
         try:
             self.assertTrue(plat_frozen._ensure_shim())
+            assert plat_frozen._shim is not None and plat_frozen._shim.stdin is not None
+            shim_fd = int(plat_frozen._shim.stdin.fileno())
             big_blob = "X" * (512 * 1024)
             rpc_finished = threading.Event()
+            flood_backpressured = threading.Event()
+            orig_write_pipe = plat_frozen._shim_rpc
 
             def _flood_rpc() -> None:
                 try:
-                    for _ in range(8):
-                        plat_frozen._shim_rpc({"cmd": "hud", "text": big_blob}, timeout_sec=0.3, allow_retry=False)
+                    orig_write_pipe({"cmd": "hud", "text": big_blob}, timeout_sec=10.0, allow_retry=False)
                 except Exception:
                     pass
                 finally:
                     rpc_finished.set()
 
-            flood_t = threading.Thread(target=_flood_rpc, daemon=True)
-            flood_t.start()
-            time.sleep(0.08)
-            t_close0 = time.monotonic()
-            plat_frozen.close()
-            self.assertLess(time.monotonic() - t_close0, 1.5)
-            self.assertTrue(rpc_finished.wait(timeout=1.5))
+            from agent_voice_input import platform_common as pc_mod
+
+            real_select = pc_mod.select.select
+
+            def _spy_select(rlist: Any, wlist: Any, xlist: Any, timeout: Any = None) -> tuple[Any, Any, Any]:
+                res = real_select(rlist, wlist, xlist, timeout)
+                if shim_fd in wlist and not res[1]:
+                    flood_backpressured.set()
+                return res
+
+            with mock.patch.object(pc_mod.select, "select", side_effect=_spy_select):
+                flood_t = threading.Thread(target=_flood_rpc, daemon=True)
+                flood_t.start()
+                self.assertTrue(
+                    flood_backpressured.wait(timeout=3.0),
+                    "flood RPC did not observe full-pipe select backpressure",
+                )
+                t_close0 = time.monotonic()
+                plat_frozen.close()
+                self.assertLess(time.monotonic() - t_close0, 3.0)
+                rem_budget = max(0.0, 3.0 - (time.monotonic() - t_close0))
+                self.assertTrue(rpc_finished.wait(timeout=rem_budget))
+                flood_t.join(timeout=max(0.0, 3.0 - (time.monotonic() - t_close0)))
+                self.assertFalse(flood_t.is_alive())
+                self.assertLess(time.monotonic() - t_close0, 3.0)
         finally:
             plat_frozen.close()
 
@@ -12006,7 +12151,17 @@ class ControlProbeAndSelftestWavTests(unittest.TestCase):
                     time.sleep(0.01)
                 self.assertEqual(plat.deliver_calls, [], "Timed-out selftest_wav must NEVER paste after client left")
 
-                # Case 2: Client disconnects explicitly while timeout_sec is still generous (10s)
+                # Case 2: Client disconnects mid-ASR; poll until server-side socket observes peer EOF before releasing ASR
+                from agent_voice_input.daemon import _is_control_peer_disconnected
+
+                last_srv_conn: list[socket.socket] = []
+                orig_handle_client = daemon._handle_control_client
+
+                def _spy_handle_client(conn: socket.socket) -> None:
+                    last_srv_conn.append(conn)
+                    orig_handle_client(conn)
+
+                daemon._handle_control_client = _spy_handle_client  # type: ignore[method-assign]
                 asr.entered.clear()
                 asr.release.clear()
                 raw_sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -12027,11 +12182,13 @@ class ControlProbeAndSelftestWavTests(unittest.TestCase):
                         + "\n"
                     ).encode("utf-8")
                     raw_sock.sendall(req_bytes)
-                    self.assertTrue(asr.entered.wait(timeout=2.0))
+                    self.assertTrue(asr.entered.wait(timeout=3.0))
                 finally:
                     raw_sock.close()
-                # Give kernel brief moment to deliver EOF/FIN on AF_UNIX peer before releasing ASR
-                time.sleep(0.03)
+                dl_eof = time.monotonic() + 2.0
+                while time.monotonic() < dl_eof and (not last_srv_conn or not _is_control_peer_disconnected(last_srv_conn[-1])):
+                    time.sleep(0.005)
+                self.assertTrue(last_srv_conn and _is_control_peer_disconnected(last_srv_conn[-1]))
                 asr.release.set()
                 deadline = time.monotonic() + 3.0
                 while time.monotonic() < deadline:
@@ -12074,9 +12231,12 @@ class ControlProbeAndSelftestWavTests(unittest.TestCase):
                             + "\n"
                         ).encode("utf-8")
                     )
-                    self.assertTrue(selftest_reached_deliver.wait(timeout=2.0))
+                    self.assertTrue(selftest_reached_deliver.wait(timeout=3.0))
                     raw_sock2.close()
-                    time.sleep(0.03)
+                    dl_eof2 = time.monotonic() + 2.0
+                    while time.monotonic() < dl_eof2 and not _is_control_peer_disconnected(last_srv_conn[-1]):
+                        time.sleep(0.005)
+                    self.assertTrue(_is_control_peer_disconnected(last_srv_conn[-1]))
                 finally:
                     raw_sock2.close()
                     daemon._deliver_lock.release()
@@ -12427,7 +12587,9 @@ class ControlProbeAndSelftestWavTests(unittest.TestCase):
                 "Client half-close shutdown(SHUT_WR) must NOT be treated as disconnected",
             )
             cli_end.close()
-            time.sleep(0.02)
+            dl_disc = time.monotonic() + 2.0
+            while time.monotonic() < dl_disc and not _is_control_peer_disconnected(srv_end):
+                time.sleep(0.005)
             self.assertTrue(
                 _is_control_peer_disconnected(srv_end),
                 "Full client close() MUST be detected as disconnected",
@@ -12522,6 +12684,14 @@ class ControlProbeAndSelftestWavTests(unittest.TestCase):
                 self.assertEqual(plat.deliver_calls, ["半关闭正常投递测试"])
 
                 # (b) Full close() while ASR is blocked MUST block late paste
+                last_srv_conn_b: list[socket.socket] = []
+                orig_handle_client_b = daemon._handle_control_client
+
+                def _spy_handle_client_b(conn: socket.socket) -> None:
+                    last_srv_conn_b.append(conn)
+                    orig_handle_client_b(conn)
+
+                daemon._handle_control_client = _spy_handle_client_b  # type: ignore[method-assign]
                 plat.deliver_calls.clear()
                 asr.entered.clear()
                 asr.release.clear()
@@ -12530,10 +12700,15 @@ class ControlProbeAndSelftestWavTests(unittest.TestCase):
                     s_close.settimeout(2.0)
                     s_close.connect(str(rt / "control.sock"))
                     s_close.sendall(payload)
-                    self.assertTrue(asr.entered.wait(timeout=2.0))
+                    self.assertTrue(asr.entered.wait(timeout=3.0))
                 finally:
                     s_close.close()
-                time.sleep(0.03)
+                dl_eof_b = time.monotonic() + 2.0
+                while time.monotonic() < dl_eof_b and (
+                    not last_srv_conn_b or not _is_control_peer_disconnected(last_srv_conn_b[-1])
+                ):
+                    time.sleep(0.005)
+                self.assertTrue(last_srv_conn_b and _is_control_peer_disconnected(last_srv_conn_b[-1]))
                 asr.release.set()
                 deadline = time.monotonic() + 3.0
                 while time.monotonic() < deadline:

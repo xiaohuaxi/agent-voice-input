@@ -1027,7 +1027,7 @@ class TestLinuxCliSubcommands(unittest.TestCase):
                 last_err: Exception | None = None
                 while time.monotonic() < dl:
                     try:
-                        resp = control_ipc.send_control_command(rt, {"cmd": "status"}, timeout_sec=0.5)
+                        resp = control_ipc.send_control_command(rt, {"cmd": "status"}, timeout_sec=2.0)
                         if resp.get("ok"):
                             st_before = resp
                             break

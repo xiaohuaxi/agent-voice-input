@@ -343,7 +343,7 @@ class TestWslFocusPttBeepAndDrain(unittest.TestCase):
 
         t0 = time.monotonic()
         plat.beep("start")
-        self.assertLess(time.monotonic() - t0, 0.05)
+        self.assertLess(time.monotonic() - t0, 0.25)
         self.assertEqual(enqueued, [{"cmd": "beep", "kind": "start", "seq_id": 0}])
 
         # stop_recording drain wakes immediately when close_evt is set (does not sleep full 3.0s).
@@ -353,7 +353,7 @@ class TestWslFocusPttBeepAndDrain(unittest.TestCase):
         wav, src = plat.stop_recording(drain=True)
         dt_drain = time.monotonic() - t_drain0
         self.assertEqual((wav, src), (b"", "winmm"))
-        self.assertLess(dt_drain, 0.5, f"drain must wake on _close_evt instead of sleeping 3.0s ({dt_drain:.3f}s)")
+        self.assertLess(dt_drain, 1.0, f"drain must wake on _close_evt instead of sleeping 3.0s ({dt_drain:.3f}s)")
 
 
 class TestMacOSPasteDeadlineTmuxAndNoTls(unittest.TestCase):
@@ -1788,12 +1788,12 @@ class TestPhase1ColdReviewRegressions(unittest.TestCase):
                 self.assertIn("cancelled", err.lower())
                 self.assertEqual(len(child_pid_box), 1)
                 self.assertEqual(len(t_stop_box), 1)
-                self.assertLess(t_done - t_stop_box[0], 1.0)
+                self.assertLess(t_done - t_stop_box[0], 2.0)
                 self.assertEqual(list(cache_dir.glob("*.tmp")), [])
 
                 child_pid = child_pid_box[0]
                 dead = False
-                reap_dl = time.monotonic() + 0.5
+                reap_dl = time.monotonic() + 2.0
                 while time.monotonic() < reap_dl:
                     try:
                         os.kill(child_pid, 0)

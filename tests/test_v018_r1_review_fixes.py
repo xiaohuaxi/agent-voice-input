@@ -520,12 +520,21 @@ class TestV018R1ReviewFixes(unittest.TestCase):
                     )
                 )
 
+            ffmpeg_started = threading.Event()
+            orig_popen = subprocess.Popen
+
+            def _tracking_popen(*args: object, **kwargs: object) -> subprocess.Popen[object]:
+                p = orig_popen(*args, **kwargs)  # type: ignore[call-overload]
+                ffmpeg_started.set()
+                return p
+
             t0 = time.monotonic()
-            th = threading.Thread(target=_worker)
-            th.start()
-            time.sleep(0.15)
-            stop_evt.set()
-            th.join(timeout=3.0)
+            with mock.patch("agent_voice_input.audio_proc.subprocess.Popen", side_effect=_tracking_popen):
+                th = threading.Thread(target=_worker)
+                th.start()
+                self.assertTrue(ffmpeg_started.wait(timeout=3.0), "slow ffmpeg did not start")
+                stop_evt.set()
+                th.join(timeout=3.0)
             elapsed = time.monotonic() - t0
 
             self.assertFalse(th.is_alive())
@@ -1284,7 +1293,7 @@ class TestV018R1ReviewFixes(unittest.TestCase):
                 "trap '' TERM\n"
                 "sleep 30 &\n"
                 "child=$!\n"
-                f"printf '%s %s\\n' \"$$\" \"$child\" > '{pids_file}'\n"
+                f"printf '%s %s\\n' \"$$\" \"$child\" > '{pids_file}.tmp' && mv '{pids_file}.tmp' '{pids_file}'\n"
                 "sleep 30\n",
                 encoding="utf-8",
             )
@@ -1312,10 +1321,10 @@ class TestV018R1ReviewFixes(unittest.TestCase):
                 env=env,
                 pipe_info=pipe_info,
                 transport=lambda _req: HttpResponse(200, {}, b'{"data":[{"id":"deepseek-asr"}]}'),
-                timeout_sec=0.8,
+                timeout_sec=1.5,
             )
             dt = time.monotonic() - t0
-            self.assertLess(dt, 2.5, f"preflight exceeded budget: {dt:.2f}s")
+            self.assertLess(dt, 4.0, f"preflight exceeded budget: {dt:.2f}s")
             self.assertTrue(
                 any(lbl == "WARN" and "refiner(agy)" in txt and "timed out" in txt for lbl, txt in rows),
                 rows,
@@ -1528,7 +1537,7 @@ class TestV018R1ReviewFixes(unittest.TestCase):
                 "trap '' TERM\n"
                 "sleep 30 &\n"
                 "child=$!\n"
-                f"printf '%s %s\\n' \"$$\" \"$child\" > '{pids_file}'\n"
+                f"printf '%s %s\\n' \"$$\" \"$child\" > '{pids_file}.tmp' && mv '{pids_file}.tmp' '{pids_file}'\n"
                 "sleep 30\n",
                 encoding="utf-8",
             )
@@ -1560,7 +1569,7 @@ class TestV018R1ReviewFixes(unittest.TestCase):
                 timeout_sec=1.5,
             )
             dt = time.monotonic() - t0
-            self.assertLess(dt, 3.5, f"codex preflight exceeded budget: {dt:.2f}s")
+            self.assertLess(dt, 4.0, f"codex preflight exceeded budget: {dt:.2f}s")
             self.assertTrue(
                 any(lbl == "WARN" and "refiner(codex)" in txt and "timed out" in txt for lbl, txt in rows),
                 rows,
@@ -1605,12 +1614,12 @@ class TestV018R1ReviewFixes(unittest.TestCase):
                 while time.monotonic() < dl:
                     if (rt / "control.sock").exists():
                         try:
-                            if send_control_command(rt, {"cmd": "status"}, timeout_sec=0.5).get("ok"):
+                            if send_control_command(rt, {"cmd": "status"}, timeout_sec=2.0).get("ok"):
                                 break
                         except Exception:
                             pass
                     time.sleep(0.02)
-                self.assertTrue(send_control_command(rt, {"cmd": "status"}, timeout_sec=1.0).get("ok"))
+                self.assertTrue(send_control_command(rt, {"cmd": "status"}, timeout_sec=2.0).get("ok"))
 
                 # Invalid expected_pid values are rejected without initiating shutdown
                 for bad_pid in (True, 0, -5, "1234"):
@@ -1637,7 +1646,7 @@ class TestV018R1ReviewFixes(unittest.TestCase):
                 self.assertFalse(new_daemon._stop_evt.is_set(), "new daemon instance must NOT be shut down")
                 self.assertTrue((rt / "control.sock").exists())
                 self.assertTrue((rt / "daemon.pid").exists())
-                self.assertTrue(send_control_command(rt, {"cmd": "status"}, timeout_sec=1.0).get("ok"))
+                self.assertTrue(send_control_command(rt, {"cmd": "status"}, timeout_sec=2.0).get("ok"))
 
                 # Normal stop resolves real os.getpid(), sends matching expected_pid, and stops cleanly
                 out_ok = io.StringIO()

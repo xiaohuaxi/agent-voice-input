@@ -443,14 +443,21 @@ class TestPlatformSilenceRouting(unittest.TestCase):
                     ]
 
                 recov_evt = threading.Event()
+                unexpected_alert_evt = threading.Event()
                 plat.set_recorder_recovered_callback(lambda gap_ms, seq_id=None: recov_evt.set())
+                plat.set_silence_alert_callback(
+                    lambda seq_id, status: (seen.append((seq_id, status)), unexpected_alert_evt.set())
+                )
                 plat._ff_rec = FfmpegWavRecorder(cmd_factory=_respawn_cmd)
                 seen.clear()
                 with mock.patch.object(plat, "_query_live_audio_status", return_value=dict(probe_st)):
                     with mock.patch.object(FfmpegWavRecorder, "start", _spy_start):
                         plat.start_recording(rt, seq_id=13)
                         self.assertTrue(recov_evt.wait(timeout=4.0), "expected respawn recovery")
-                        time.sleep(0.15)
+                        self.assertFalse(
+                            unexpected_alert_evt.wait(timeout=0.08),
+                            "respawn stream must never emit initial silence alerts",
+                        )
                         plat.stop_recording(drain=False)
                 self.assertGreaterEqual(len(captured_kw), 2)
                 self.assertIn("on_silence_state", captured_kw[0])

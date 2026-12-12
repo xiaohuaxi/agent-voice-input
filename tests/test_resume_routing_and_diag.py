@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 from typing import Mapping
@@ -159,6 +160,21 @@ def _write_claude_jsonl(home: Path, sid: str, cwd: str, user_text: str, mtime: f
 
 
 class AgyResumeGapATests(unittest.TestCase):
+    def setUp(self) -> None:
+        super().setUp()
+        orig_run = subprocess.run
+
+        def _block_host_ps(cmd: Any, *args: Any, **kwargs: Any) -> Any:
+            if cmd and Path(str(cmd[0])).name == "ps":
+                return subprocess.CompletedProcess(cmd, 0, b"", b"")
+            return orig_run(cmd, *args, **kwargs)
+
+        for p in (
+            mock.patch("agent_voice_input.session_discovery.subprocess.run", side_effect=_block_host_ps),
+            mock.patch("agent_voice_input.session_discovery.ps_proc_info_with_start", return_value=None),
+        ):
+            p.start()
+            self.addCleanup(p.stop)
     def test_macos_window_tty_agy_in_process_resume_switches_to_b_via_tty_ps(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -179,7 +195,7 @@ class AgyResumeGapATests(unittest.TestCase):
                 session_id=cid_a,
                 jsonl_path=str(tp_a),
                 cwd=str(proj),
-                tty="/dev/ttys005",
+                tty="/dev/ttys905",
                 agent_pid=pid_p,
             )
 
@@ -224,7 +240,7 @@ class AgyResumeGapATests(unittest.TestCase):
             ):
                 hit = tracker.resolve_session(
                     f"agy · ~/repo [#{cid_a[:8]}]",
-                    window_tty="/dev/ttys005",
+                    window_tty="/dev/ttys905",
                 )
             self.assertIsNotNone(hit)
             assert hit is not None
@@ -251,7 +267,7 @@ class AgyResumeGapATests(unittest.TestCase):
                 session_id=cid_a,
                 jsonl_path=str(tp_a),
                 cwd=str(proj),
-                tty="/dev/ttys005",
+                tty="/dev/ttys905",
                 agent_pid=pid_p,
             )
 
@@ -299,7 +315,7 @@ class AgyResumeGapATests(unittest.TestCase):
             ):
                 hit = tracker.resolve_session(
                     f"agy · ~/repo [#{cid_a[:8]}]",
-                    window_tty="/dev/ttys005",
+                    window_tty="/dev/ttys905",
                 )
             self.assertIsNotNone(hit)
             assert hit is not None
@@ -360,7 +376,7 @@ class AgyResumeGapATests(unittest.TestCase):
                 session_id=cid_a,
                 jsonl_path=str(tp_a),
                 cwd=str(proj),
-                tty="/dev/ttys005",
+                tty="/dev/ttys905",
                 agent_pid=pid_p,
             )
 
@@ -410,13 +426,13 @@ class AgyResumeGapATests(unittest.TestCase):
                 self.assertIsNone(
                     tracker.resolve_session(
                         f"agy · ~/repo [#{cid_a[:8]}]",
-                        window_tty="/dev/ttys005",
+                        window_tty="/dev/ttys905",
                     )
                 )
                 self.assertIsNone(
                     tracker.resolve_session(
                         f"run-agy-yolo --conversation={cid_a}",
-                        window_tty="/dev/ttys005",
+                        window_tty="/dev/ttys905",
                     )
                 )
                 self.assertIsNone(
@@ -426,7 +442,7 @@ class AgyResumeGapATests(unittest.TestCase):
             # Same lsof failure inside an active tmux pane title MUST NOT bypass via Stage 1a disk
             # lookup OR Stage 2b global presence/*.lock fallback when ps enumerates live PID P.
             tmux_snap = TmuxServerSnapshot(
-                clients=(TmuxClientInfo("$0", "@0", "%0", 6000.0, "/dev/ttys001", 400, True, "/tmp/m.sock"),),
+                clients=(TmuxClientInfo("$0", "@0", "%0", 6000.0, "/dev/ttys901", 400, True, "/tmp/m.sock"),),
                 panes=(
                     TmuxPaneInfo(
                         "%0",
@@ -435,7 +451,7 @@ class AgyResumeGapATests(unittest.TestCase):
                         True,
                         True,
                         500,
-                        "/dev/ttys005",
+                        "/dev/ttys905",
                         "/tmp/m.sock",
                         str(proj),
                         f"agy · ~/repo [#{cid_a[:8]}]",
@@ -485,7 +501,7 @@ class AgyResumeGapATests(unittest.TestCase):
                 self.assertIsNone(
                     tracker_tm.resolve_session(
                         "tmux",
-                        window_tty="/dev/ttys001",
+                        window_tty="/dev/ttys901",
                     )
                 )
                 mock_pane_ps.assert_called()
@@ -521,7 +537,7 @@ class AgyResumeGapATests(unittest.TestCase):
             ):
                 hit_pos = tracker_tm.resolve_session(
                     "tmux",
-                    window_tty="/dev/ttys001",
+                    window_tty="/dev/ttys901",
                 )
             self.assertIsNotNone(hit_pos)
             assert hit_pos is not None
@@ -595,7 +611,7 @@ class AgyResumeGapATests(unittest.TestCase):
 
             def fake_probe() -> TmuxServerSnapshot:
                 return TmuxServerSnapshot(
-                    clients=(TmuxClientInfo("$0", "@0", "%0", 9000.0, "/dev/pts/1", 400, True, "/tmp/bg.sock"),),
+                    clients=(TmuxClientInfo("$0", "@0", "%0", 9000.0, "/dev/pts/901", 400, True, "/tmp/bg.sock"),),
                     panes=(
                         TmuxPaneInfo("%0", "$0", "@0", True, True, 700, str(pts_tmux), "/tmp/bg.sock", str(proj), "codex"),
                     ),
@@ -818,7 +834,7 @@ class AgyResumeGapATests(unittest.TestCase):
                 fds={"0": str(pts_bg_tm), "3": str(f_cx_bg)},
             )
             bg_snap = TmuxServerSnapshot(
-                clients=(TmuxClientInfo("$0", "@0", "%0", 9000.0, "/dev/pts/1", 410, True, "/tmp/bg2.sock"),),
+                clients=(TmuxClientInfo("$0", "@0", "%0", 9000.0, "/dev/pts/901", 410, True, "/tmp/bg2.sock"),),
                 panes=(
                     TmuxPaneInfo("%0", "$0", "@0", True, True, 710, str(pts_bg_tm), "/tmp/bg2.sock", str(proj), "codex"),
                 ),
@@ -910,7 +926,7 @@ class AgyResumeGapATests(unittest.TestCase):
 
             def fake_probe() -> TmuxServerSnapshot:
                 return TmuxServerSnapshot(
-                    clients=(TmuxClientInfo("$0", "@0", "%0", 6000.0, "/dev/pts/1", 400, True, "/tmp/tm.sock"),),
+                    clients=(TmuxClientInfo("$0", "@0", "%0", 6000.0, "/dev/pts/901", 400, True, "/tmp/tm.sock"),),
                     panes=(
                         TmuxPaneInfo("%0", "$0", "@0", True, True, 500, str(pts0), "/tmp/tm.sock", str(proj), "bash"),
                         TmuxPaneInfo("%1", "$0", "@0", True, False, 600, str(pts1), "/tmp/tm.sock", str(proj), "bash"),
@@ -1009,7 +1025,7 @@ class AgyResumeGapATests(unittest.TestCase):
             )
 
             bg_snap = TmuxServerSnapshot(
-                clients=(TmuxClientInfo("$0", "@0", "%0", 9000.0, "/dev/pts/1", 410, True, "/tmp/bg3.sock"),),
+                clients=(TmuxClientInfo("$0", "@0", "%0", 9000.0, "/dev/pts/901", 410, True, "/tmp/bg3.sock"),),
                 panes=(
                     TmuxPaneInfo("%0", "$0", "@0", True, True, 710, str(pts_bg_tm), "/tmp/bg3.sock", str(proj), "codex"),
                 ),
@@ -1032,6 +1048,21 @@ class AgyResumeGapATests(unittest.TestCase):
 
 
 class FullUuidStaleRegistryGapBTests(unittest.TestCase):
+    def setUp(self) -> None:
+        super().setUp()
+        orig_run = subprocess.run
+
+        def _block_host_ps(cmd: Any, *args: Any, **kwargs: Any) -> Any:
+            if cmd and Path(str(cmd[0])).name == "ps":
+                return subprocess.CompletedProcess(cmd, 0, b"", b"")
+            return orig_run(cmd, *args, **kwargs)
+
+        for p in (
+            mock.patch("agent_voice_input.session_discovery.subprocess.run", side_effect=_block_host_ps),
+            mock.patch("agent_voice_input.session_discovery.ps_proc_info_with_start", return_value=None),
+        ):
+            p.start()
+            self.addCleanup(p.stop)
     def test_linux_no_tty_full_uuid_live_recovery_agy_codex_claude_and_anti_reuse(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -1321,7 +1352,7 @@ class FullUuidStaleRegistryGapBTests(unittest.TestCase):
                 fds={"0": str(pts_tm), "3": str(f_cx_pane)},
             )
             tmux_snap = TmuxServerSnapshot(
-                clients=(TmuxClientInfo("$0", "@0", "%0", 12000.0, "/dev/pts/1", 4000, True, "/tmp/tm2.sock"),),
+                clients=(TmuxClientInfo("$0", "@0", "%0", 12000.0, "/dev/pts/901", 4000, True, "/tmp/tm2.sock"),),
                 panes=(
                     TmuxPaneInfo("%0", "$0", "@0", True, True, 4100, str(pts_tm), "/tmp/tm2.sock", str(proj), "bash"),
                 ),
@@ -1398,7 +1429,7 @@ class FullUuidStaleRegistryGapBTests(unittest.TestCase):
 
             snap_box: list[TmuxServerSnapshot] = [
                 TmuxServerSnapshot(
-                    clients=(TmuxClientInfo("$0", "@0", "%0", 5000.0, "/dev/pts/1", 4000, True, "/tmp/tm3.sock"),),
+                    clients=(TmuxClientInfo("$0", "@0", "%0", 5000.0, "/dev/pts/901", 4000, True, "/tmp/tm3.sock"),),
                     panes=(
                         TmuxPaneInfo("%0", "$0", "@0", True, True, 4100, str(pts_tm), "/tmp/tm3.sock", str(proj), "bash"),
                     ),
@@ -1423,7 +1454,7 @@ class FullUuidStaleRegistryGapBTests(unittest.TestCase):
             os.utime(pts_empty_tm, (5000.0, 5000.0))
             _write_fake_proc(proc, 4200, comm="bash", ppid=1, cwd=str(proj), fds={"0": str(pts_empty_tm)})
             snap_box[0] = TmuxServerSnapshot(
-                clients=(TmuxClientInfo("$0", "@0", "%1", 5000.0, "/dev/pts/1", 4000, True, "/tmp/tm3.sock"),),
+                clients=(TmuxClientInfo("$0", "@0", "%1", 5000.0, "/dev/pts/901", 4000, True, "/tmp/tm3.sock"),),
                 panes=(
                     TmuxPaneInfo("%1", "$0", "@0", True, True, 4200, str(pts_empty_tm), "/tmp/tm3.sock", str(proj), "bash"),
                 ),
@@ -1465,7 +1496,7 @@ class FullUuidStaleRegistryGapBTests(unittest.TestCase):
                 fds={"0": str(pts_plain_cl)},
             )
             snap_box[0] = TmuxServerSnapshot(
-                clients=(TmuxClientInfo("$0", "@0", "%2", 5000.0, "/dev/pts/1", 4000, True, "/tmp/tm3.sock"),),
+                clients=(TmuxClientInfo("$0", "@0", "%2", 5000.0, "/dev/pts/901", 4000, True, "/tmp/tm3.sock"),),
                 panes=(
                     TmuxPaneInfo("%2", "$0", "@0", True, True, 4300, str(pts_plain_cl), "/tmp/tm3.sock", str(proj), "bash"),
                 ),
@@ -1493,7 +1524,7 @@ class FullUuidStaleRegistryGapBTests(unittest.TestCase):
             # 6. Non-empty tmux clients but unresolvable active_target -> outer stale_full_uuid_tmux_only
             #    guard returns None directly without falling into Tier 3 non-tmux fallback.
             snap_box[0] = TmuxServerSnapshot(
-                clients=(TmuxClientInfo("$0", "@0", "%99", 5000.0, "/dev/pts/1", 4000, True, "/tmp/tm3.sock"),),
+                clients=(TmuxClientInfo("$0", "@0", "%99", 5000.0, "/dev/pts/901", 4000, True, "/tmp/tm3.sock"),),
                 panes=(),
             )
             self.assertIsNone(tracker.resolve_session(f"claude --resume {dead_cl}"))

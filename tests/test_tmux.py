@@ -144,6 +144,18 @@ def _write_agy_session(home: Path, cid: str, user_text: str, mtime: float) -> tu
 
 
 class TmuxMockUnitTests(unittest.TestCase):
+    def setUp(self) -> None:
+        super().setUp()
+        for target, val in (
+            ("agent_voice_input.session_discovery._list_tty_processes_detailed", (set(), [], False, {}, {}, [])),
+            ("agent_voice_input.session_ctx._list_tty_processes_detailed", (set(), [], False, {}, {}, [])),
+            ("agent_voice_input.session_registry._list_tty_processes_detailed", (set(), [], False, {}, {}, [])),
+            ("agent_voice_input.session_discovery.ps_proc_info_with_start", None),
+        ):
+            p = mock.patch(target, return_value=val)
+            p.start()
+            self.addCleanup(p.stop)
+
     def test_tmux_env_and_probe_output_parsing_and_multi_client_selection(self) -> None:
         self.assertEqual(
             parse_tmux_socket_from_env("/tmp/tmux-1000/default,54321,0"),
@@ -337,7 +349,7 @@ class TmuxMockUnitTests(unittest.TestCase):
                             window_id="@0",
                             pane_id=cur,
                             activity=9500.0,
-                            client_tty="/dev/pts/99",
+                            client_tty="/dev/pts/999",
                             client_pid=400,
                             focused=True,
                             socket_path="/tmp/mock.sock",
@@ -440,7 +452,7 @@ class TmuxMockUnitTests(unittest.TestCase):
 
             def fake_probe() -> TmuxServerSnapshot:
                 return TmuxServerSnapshot(
-                    clients=(TmuxClientInfo("$0", "@0", "%0", 6000.0, "/dev/pts/9", 400, True, mock_sock),),
+                    clients=(TmuxClientInfo("$0", "@0", "%0", 6000.0, "/dev/pts/909", 400, True, mock_sock),),
                     panes=(
                         TmuxPaneInfo("%0", "$0", "@0", True, True, 500, str(pts0), mock_sock, str(proj), pane_title_box[0]),
                         TmuxPaneInfo("%1", "$0", "@0", True, False, 600, str(pts1), mock_sock, str(proj), "claude"),
@@ -534,7 +546,7 @@ class TmuxMockUnitTests(unittest.TestCase):
 
             def fake_probe() -> TmuxServerSnapshot:
                 return TmuxServerSnapshot(
-                    clients=(TmuxClientInfo("$0", "@0", "%0", client_act[0], "/dev/pts/1", 400, True, "/tmp/m.sock"),),
+                    clients=(TmuxClientInfo("$0", "@0", "%0", client_act[0], "/dev/pts/901", 400, True, "/tmp/m.sock"),),
                     panes=(
                         TmuxPaneInfo(
                             "%0", "$0", "@0", True, True, 500, str(pts_tmux), "/tmp/m.sock", str(proj_tmux), f"agy · ~/proj-alpha [#{agy_cid[:8]}]"
@@ -684,7 +696,7 @@ class TmuxMockUnitTests(unittest.TestCase):
 
             def fake_probe() -> TmuxServerSnapshot:
                 return TmuxServerSnapshot(
-                    clients=(TmuxClientInfo("$0", "@0", "%0", 6000.0, "/dev/pts/9", 400, True, "/tmp/mock.sock"),),
+                    clients=(TmuxClientInfo("$0", "@0", "%0", 6000.0, "/dev/pts/909", 400, True, "/tmp/mock.sock"),),
                     panes=(
                         TmuxPaneInfo("%0", "$0", "@0", True, True, 500, str(pts0), "/tmp/mock.sock", str(proj), pane_title_box[0]),
                         TmuxPaneInfo("%1", "$0", "@0", True, False, 600, str(pts1), "/tmp/mock.sock", str(proj), "claude"),
@@ -804,7 +816,7 @@ class TmuxMockUnitTests(unittest.TestCase):
                 return TmuxServerSnapshot(
                     clients=(
                         TmuxClientInfo(
-                            "$0", "@0", "%0", float(pane_state["activity"]), "/dev/pts/1", 400, True, "/tmp/m.sock"
+                            "$0", "@0", "%0", float(pane_state["activity"]), "/dev/pts/901", 400, True, "/tmp/m.sock"
                         ),
                     ),
                     panes=(
@@ -877,14 +889,14 @@ class TmuxMockUnitTests(unittest.TestCase):
         # 1. Multi-server ($0, @0, %0) socket isolation: Server A and Server B both number from $0/@0/%0!
         multi_snap = TmuxServerSnapshot(
             clients=(
-                TmuxClientInfo("$0", "@0", "%0", 100.0, "/dev/pts/1", 101, False, "/tmp/tmux-1000/srv_a"),
+                TmuxClientInfo("$0", "@0", "%0", 100.0, "/dev/pts/901", 101, False, "/tmp/tmux-1000/srv_a"),
                 # Newer focused client on srv_b with empty pane_id to also exercise session/window fallback
-                TmuxClientInfo("$0", "@0", "", 900.0, "/dev/pts/2", 202, True, "/tmp/tmux-1000/srv_b"),
+                TmuxClientInfo("$0", "@0", "", 900.0, "/dev/pts/902", 202, True, "/tmp/tmux-1000/srv_b"),
             ),
             panes=(
                 # srv_a's %0 appears FIRST in panes tuple — must NOT be matched to srv_b's client!
-                TmuxPaneInfo("%0", "$0", "@0", True, True, 501, "/dev/pts/10", "/tmp/tmux-1000/srv_a", "/repo/a", "bash"),
-                TmuxPaneInfo("%0", "$0", "@0", True, True, 601, "/dev/pts/20", "/tmp/tmux-1000/srv_b", "/repo/b", "bash"),
+                TmuxPaneInfo("%0", "$0", "@0", True, True, 501, "/dev/pts/910", "/tmp/tmux-1000/srv_a", "/repo/a", "bash"),
+                TmuxPaneInfo("%0", "$0", "@0", True, True, 601, "/dev/pts/920", "/tmp/tmux-1000/srv_b", "/repo/b", "bash"),
             ),
         )
         picked = SessionTracker._select_active_tmux_target(multi_snap)
@@ -939,7 +951,7 @@ class TmuxMockUnitTests(unittest.TestCase):
                 runtime_dir=rt,
                 proc_root=None,
                 tmux_probe_fn=lambda: TmuxServerSnapshot(
-                    clients=(TmuxClientInfo("$0", "@0", "%0", act_box[0], "/dev/ttys001", 0, True, "/tmp/mac_tmux.sock"),),
+                    clients=(TmuxClientInfo("$0", "@0", "%0", act_box[0], "/dev/ttys901", 0, True, "/tmp/mac_tmux.sock"),),
                     panes=(
                         TmuxPaneInfo(
                             "%0",
@@ -948,7 +960,7 @@ class TmuxMockUnitTests(unittest.TestCase):
                             True,
                             True,
                             0,
-                            "/dev/ttys002",
+                            "/dev/ttys902",
                             "/tmp/mac_tmux.sock",
                             str(proj_tmux),
                             f"claude · ~/proj-tmux [#{sid_tmux[:8]}]",
@@ -1065,7 +1077,7 @@ class TmuxMockUnitTests(unittest.TestCase):
 
             def fake_probe() -> TmuxServerSnapshot:
                 return TmuxServerSnapshot(
-                    clients=(TmuxClientInfo("$0", "@0", "%0", 7000.0, "/dev/pts/1", 400, True, "/tmp/t.sock"),),
+                    clients=(TmuxClientInfo("$0", "@0", "%0", 7000.0, "/dev/pts/901", 400, True, "/tmp/t.sock"),),
                     panes=(
                         TmuxPaneInfo(
                             "%0", "$0", "@0", True, True, 500, str(pts1), "/tmp/t.sock", str(proj_tab1), pane_title_box[0]
@@ -1211,7 +1223,7 @@ class TmuxMockUnitTests(unittest.TestCase):
             def fake_probe() -> TmuxServerSnapshot:
                 cur = active_pane_box[0]
                 return TmuxServerSnapshot(
-                    clients=(TmuxClientInfo("$0", "@0", cur, 5000.0, "/dev/pts/9", 400, True, "/tmp/same.sock"),),
+                    clients=(TmuxClientInfo("$0", "@0", cur, 5000.0, "/dev/pts/909", 400, True, "/tmp/same.sock"),),
                     panes=(
                         TmuxPaneInfo("%0", "$0", "@0", True, cur == "%0", 500, str(pts0), "/tmp/same.sock", str(proj), pane0_title_box[0]),
                         TmuxPaneInfo("%1", "$0", "@0", True, cur == "%1", 600, str(pts1), "/tmp/same.sock", str(proj), "bash"),
@@ -3026,25 +3038,40 @@ class DarwinTmuxGhosttyUnitTests(unittest.TestCase):
 
     def test_darwin_gui_root_exclude_root_tty_and_strict_unscoped_tmux_isolation(self) -> None:
         """GUI root launched from P1 shell excludes inherited TTY; allow_unscoped_fallback=False blocks sole P1 tmux client."""
-        # 1. P2 GUI root (902) inherits P1's /dev/ttys001 (and spawns helper 9029 still on /dev/ttys001),
-        #    while its real tab runs on /dev/ttys020. exclude_root_tty=True must isolate /dev/ttys020.
+        # 1. P2 GUI root (902) inherits P1's /dev/ttys901 (and spawns helper 9029 still on /dev/ttys901),
+        #    while its real tab runs on /dev/ttys920. exclude_root_tty=True must isolate /dev/ttys920.
         rows = [
-            (902, 1100, "Ss", "/dev/ttys001", ["/Applications/Ghostty.app/Contents/MacOS/ghostty"]),
-            (9029, 902, "S", "/dev/ttys001", ["ghostty-helper"]),
-            (9020, 902, "Ss", "/dev/ttys020", ["/usr/bin/login", "-fp", "dev"]),
-            (9021, 9020, "S+", "/dev/ttys020", ["-zsh"]),
+            (902, 1100, "Ss", "/dev/ttys901", ["/Applications/Ghostty.app/Contents/MacOS/ghostty"]),
+            (9029, 902, "S", "/dev/ttys901", ["ghostty-helper"]),
+            (9020, 902, "Ss", "/dev/ttys920", ["/usr/bin/login", "-fp", "dev"]),
+            (9021, 9020, "S+", "/dev/ttys920", ["-zsh"]),
         ]
         # Default behavior (non-GUI root) preserves root_tty
         ttys_default, _ = collect_darwin_window_pty_tree(rows, 902)
-        self.assertEqual(ttys_default, {"/dev/ttys001"})
+        self.assertEqual(ttys_default, {"/dev/ttys901"})
         # GUI root mode excludes inherited launcher TTY and finds P2's actual tab TTY
         ttys_gui, desc_gui = collect_darwin_window_pty_tree(rows, 902, exclude_root_tty=True)
-        self.assertEqual(ttys_gui, {"/dev/ttys020"})
+        self.assertEqual(ttys_gui, {"/dev/ttys920"})
         self.assertEqual(desc_gui, {9029, 9020, 9021})
 
-        # 2. Sole background P1 tmux client on /dev/ttys001 MUST NOT win when P2 is on non-tmux /dev/ttys020
+        # 2. Sole background P1 tmux client on /dev/ttys901 MUST NOT win when P2 is on non-tmux /dev/ttys920
         #    with allow_unscoped_fallback=False (both plain title and stale tmux title tag).
-        with tempfile.TemporaryDirectory(prefix="avi-p2-tmux-iso-") as td:
+        with (
+            tempfile.TemporaryDirectory(prefix="avi-p2-tmux-iso-") as td,
+            mock.patch(
+                "agent_voice_input.session_discovery._list_tty_processes_detailed",
+                return_value=(set(), [], False, {}, {}, []),
+            ),
+            mock.patch(
+                "agent_voice_input.session_ctx._list_tty_processes_detailed",
+                return_value=(set(), [], False, {}, {}, []),
+            ),
+            mock.patch(
+                "agent_voice_input.session_registry._list_tty_processes_detailed",
+                return_value=(set(), [], False, {}, {}, []),
+            ),
+            mock.patch("agent_voice_input.session_discovery.ps_proc_info_with_start", return_value=None),
+        ):
             root = Path(td)
             home = root / "home"
             rt = root / "rt"
@@ -3060,7 +3087,7 @@ class DarwinTmuxGhosttyUnitTests(unittest.TestCase):
                 session_id=sid_p1,
                 jsonl_path=str(sess_p1),
                 cwd=str(proj_p1),
-                tty="/dev/ttys009",
+                tty="/dev/ttys909",
                 tmux_socket=p1_sock,
                 tmux_pane="%1",
                 agent_pid=os.getpid(),
@@ -3068,7 +3095,7 @@ class DarwinTmuxGhosttyUnitTests(unittest.TestCase):
             p1_snap = TmuxServerSnapshot(
                 clients=(
                     TmuxClientInfo(
-                        client_tty="/dev/ttys001",
+                        client_tty="/dev/ttys901",
                         session_id="$1",
                         window_id="@1",
                         pane_id="%1",
@@ -3083,7 +3110,7 @@ class DarwinTmuxGhosttyUnitTests(unittest.TestCase):
                         window_id="@1",
                         pane_id="%1",
                         pane_pid=os.getpid(),
-                        pane_tty="/dev/ttys009",
+                        pane_tty="/dev/ttys909",
                         pane_title="codex [#11111111]",
                         current_path=str(proj_p1),
                         socket_path=p1_sock,
@@ -3095,10 +3122,10 @@ class DarwinTmuxGhosttyUnitTests(unittest.TestCase):
             tracker = SessionTracker(home_dir=home, runtime_dir=rt, proc_root=None, env={"HOME": str(home)})
             tracker._probe_tmux = lambda **_kw: p1_snap  # type: ignore[method-assign]
 
-            # Plain P2 shell on /dev/ttys020 -> must NOT cross-talk to P1's sole tmux client!
+            # Plain P2 shell on /dev/ttys920 -> must NOT cross-talk to P1's sole tmux client!
             res_plain = tracker.resolve_session(
                 "p2-shell",
-                window_tty="/dev/ttys020",
+                window_tty="/dev/ttys920",
                 window_pid=902,
                 window_process="Ghostty",
                 bundle_id="com.mitchellh.ghostty",
@@ -3106,10 +3133,10 @@ class DarwinTmuxGhosttyUnitTests(unittest.TestCase):
             )
             self.assertIsNone(res_plain)
 
-            # Stale P1 tmux tag in P2 title while P2's verified TTY (/dev/ttys020) is NOT a tmux client -> rejected!
+            # Stale P1 tmux tag in P2 title while P2's verified TTY (/dev/ttys920) is NOT a tmux client -> rejected!
             res_stale_tag = tracker.resolve_session(
                 "codex [#11111111]",
-                window_tty="/dev/ttys020",
+                window_tty="/dev/ttys920",
                 window_pid=902,
                 window_process="Ghostty",
                 bundle_id="com.mitchellh.ghostty",
@@ -3117,12 +3144,12 @@ class DarwinTmuxGhosttyUnitTests(unittest.TestCase):
             )
             self.assertIsNone(res_stale_tag)
 
-            # Conversely, when P2's own TTY (/dev/ttys020) IS an attached tmux client, strict mode matches P2's pane!
+            # Conversely, when P2's own TTY (/dev/ttys920) IS an attached tmux client, strict mode matches P2's pane!
             p2_snap = TmuxServerSnapshot(
                 clients=(
                     *p1_snap.clients,
                     TmuxClientInfo(
-                        client_tty="/dev/ttys020",
+                        client_tty="/dev/ttys920",
                         session_id="$1",
                         window_id="@1",
                         pane_id="%1",
@@ -3136,7 +3163,7 @@ class DarwinTmuxGhosttyUnitTests(unittest.TestCase):
             tracker._probe_tmux = lambda **_kw: p2_snap  # type: ignore[method-assign]
             res_p2_tmux = tracker.resolve_session(
                 "codex [#11111111]",
-                window_tty="/dev/ttys020",
+                window_tty="/dev/ttys920",
                 window_pid=902,
                 window_process="Ghostty",
                 bundle_id="com.mitchellh.ghostty",
@@ -3159,7 +3186,7 @@ class DarwinTmuxGhosttyUnitTests(unittest.TestCase):
                 session_id=sid_p2,
                 jsonl_path=str(sess_p2),
                 cwd=str(proj_p2),
-                tty="/dev/ttys025",
+                tty="/dev/ttys925",
                 tmux_socket=p2_sock,
                 tmux_pane="%2",
                 agent_pid=os.getpid(),
@@ -3168,7 +3195,7 @@ class DarwinTmuxGhosttyUnitTests(unittest.TestCase):
                 clients=(
                     *p1_snap.clients,
                     TmuxClientInfo(
-                        client_tty="/dev/ttys020",
+                        client_tty="/dev/ttys920",
                         session_id="$2",
                         window_id="@2",
                         pane_id="%2",
@@ -3184,7 +3211,7 @@ class DarwinTmuxGhosttyUnitTests(unittest.TestCase):
                         window_id="@2",
                         pane_id="%2",
                         pane_pid=os.getpid(),
-                        pane_tty="/dev/ttys025",
+                        pane_tty="/dev/ttys925",
                         pane_title="zsh",
                         current_path=str(proj_p2),
                         socket_path=p2_sock,
@@ -3196,7 +3223,7 @@ class DarwinTmuxGhosttyUnitTests(unittest.TestCase):
             tracker._probe_tmux = lambda **_kw: cross_sock_snap  # type: ignore[method-assign]
             res_cross_sock = tracker.resolve_session(
                 "codex [#11111111]",
-                window_tty="/dev/ttys020",
+                window_tty="/dev/ttys920",
                 window_pid=902,
                 window_process="Ghostty",
                 bundle_id="com.mitchellh.ghostty",

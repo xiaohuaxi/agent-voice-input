@@ -458,13 +458,13 @@ class V0101OnboardingAutoRefinerAndCliTests(unittest.TestCase):
                 while time.monotonic() < deadline:
                     if (rt / "control.sock").exists():
                         try:
-                            st = send_control_command(rt, {"cmd": "status"}, timeout_sec=0.5)
+                            st = send_control_command(rt, {"cmd": "status"}, timeout_sec=2.0)
                             if st.get("ok"):
                                 break
                         except Exception:
                             pass
                     time.sleep(0.03)
-                send_control_command(rt, {"cmd": "shutdown"}, timeout_sec=1.0)
+                send_control_command(rt, {"cmd": "shutdown"}, timeout_sec=2.0)
                 thr.join(timeout=3.0)
             self.assertEqual(st.get("asr_provider"), "doubao")
             self.assertEqual(st.get("refiner_provider"), "off")
@@ -1000,13 +1000,24 @@ class V0101OnboardingAutoRefinerAndCliTests(unittest.TestCase):
                 seen_ping_timeouts.append(req.timeout_sec)
                 return HttpResponse(status=200, headers={}, body=b'{"data":[]}')
 
-            with mock.patch.object(
-                CodexRefiner,
-                "_resolve_codex_credentials",
-                side_effect=lambda **_kw: (
-                    time.sleep(0.05),
-                    mock.Mock(mode="api_key", token="sk-test-ping-budget", account_id="", exp=None),
-                )[1],
+            real_mono_ping = time.monotonic
+            ping_mono_shift = [0.0]
+
+            def _slow_resolve_creds(**_kw: object) -> object:
+                ping_mono_shift[0] += 0.25
+                return mock.Mock(mode="api_key", token="sk-test-ping-budget", account_id="", exp=None)
+
+            with (
+                mock.patch.object(
+                    cli_ping_mod.time,
+                    "monotonic",
+                    side_effect=lambda: real_mono_ping() + ping_mono_shift[0],
+                ),
+                mock.patch.object(
+                    CodexRefiner,
+                    "_resolve_codex_credentials",
+                    side_effect=_slow_resolve_creds,
+                ),
             ):
                 st_cp, _, _ = cli_ping_mod._probe_stage_ping(
                     stage="refiner",
