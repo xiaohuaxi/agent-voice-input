@@ -1,6 +1,6 @@
 # 产品演进路线图（ROADMAP）
 
-> **当前已发布基线**：`v0.24.0`（含 macOS Grok Bot 原生只读桌面会话绑定、`general` 模式可选纯内存个人口述历史上下文 `[refiner.general_history]`、macOS 多实例 Ghostty 焦点判定与跨实例 `tmux` 防串台修复，以及 `v0.23.2` 双语 README 精简与纯英文 `docs/architecture/` 架构文档体系；主干未发布增量归入 [CHANGELOG.md](CHANGELOG.md)；版本号与 PyPI / GitHub Release 实际对外发布严格 1:1 绑定，未发布能力按里程碑组织而不预锁小版本号）
+> **当前已发布基线**：`v0.25.0`（含 macOS 单实例 Ghostty / `tmux` 焦点回归自动粘贴 `[delivery] deferred_paste_timeout_sec`、`diag.jsonl` / `diagnose` 路由命中来源 `matched_by` 观测、`agy` `/resume` 陈旧标题与完整 UUID 恢复路由修复，以及 `v0.24.0` macOS Grok Bot 原生只读桌面会话绑定、`general` 模式纯内存个人口述历史 `[refiner.general_history]` 与多实例 Ghostty 防串台修复；主干未发布增量归入 [CHANGELOG.md](CHANGELOG.md)；版本号与 PyPI / GitHub Release 实际对外发布严格 1:1 绑定，未发布能力按里程碑组织而不预锁小版本号）
 >
 > **工程规范与核心架构文档**：[AGENTS.md](AGENTS.md) · [docs/architecture.md](docs/architecture.md) · [docs/architecture/daemon-and-pipeline.md](docs/architecture/daemon-and-pipeline.md) · [docs/architecture/platform-bridges.md](docs/architecture/platform-bridges.md) · [docs/architecture/context-routing.md](docs/architecture/context-routing.md) · [docs/architecture/refiner-and-caching.md](docs/architecture/refiner-and-caching.md) · [docs/architecture/hotwords.md](docs/architecture/hotwords.md)
 

@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.25.0] - 2026-12-12
+
+### Added
+- **macOS opt-in deferred auto-paste on focus return**: Added `[delivery] deferred_paste_timeout_sec` (default `0` / disabled, valid `10..600` seconds) for macOS single-instance Ghostty and `tmux` direct injection. When focus moves away during dictation processing, returning to the original target automatically injects the dictated text without touching the system clipboard, guarded by native foreground/clipboard/paste-shortcut/key-activity checks, tab-title spinner normalization, and timestamped lifecycle logs in `daemon.log`.
+- **Diagnostic session-routing visibility**: Added closed-enum `matched_by` tracking to `diag.jsonl` pipeline summaries and `diagnose` output to distinguish registry, title-hint, tmux, and desktop bindings.
+
+### Fixed
+- **`agy` resume stale titles & full-UUID terminal recovery**: Fixed session routing after in-session `/resume` or `--conversation=<uuid>` starts where terminal title fingerprints lag behind the first turn, verifying live `agy` lock ownership on Linux and macOS and safely restoring unique full-UUID sessions without cross-talk or hijacking background `tmux` panes.
+
 ## [0.24.0] - 2026-12-09
 
 ### Added
@@ -413,7 +422,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 - **Initial WSL2 release**: Two-stage context-aware voice input daemon and CLI for coding agents (**Codex**, **Claude Code**, **AGY**) on Windows + WSL2, featuring native `win_shim.ps1` WASAPI capture, global hotkey & HUD bridge, active terminal session discovery, `ffmpeg` loudness normalization with local silence gating, and safe paste without auto-pressing `Enter`.
 
-[Unreleased]: https://github.com/xiaohuaxi/agent-voice-input/compare/v0.24.0...HEAD
+[Unreleased]: https://github.com/xiaohuaxi/agent-voice-input/compare/v0.25.0...HEAD
+[0.25.0]: https://github.com/xiaohuaxi/agent-voice-input/compare/v0.24.0...v0.25.0
 [0.24.0]: https://github.com/xiaohuaxi/agent-voice-input/compare/v0.23.2...v0.24.0
 [0.23.2]: https://github.com/xiaohuaxi/agent-voice-input/compare/v0.23.1...v0.23.2
 [0.23.1]: https://github.com/xiaohuaxi/agent-voice-input/compare/v0.23.0...v0.23.1
