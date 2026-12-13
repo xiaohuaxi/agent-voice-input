@@ -52,6 +52,7 @@ class _FakeB1Platform:
         self.hud_calls: list[tuple[str, dict[str, Any]]] = []
         self.beeps: list[str] = []
         self.deliveries: list[tuple[str, ForegroundWindow | None]] = []
+        self._delivery_cond = threading.Condition()
         self.start_calls = 0
         self.stop_calls = 0
         self.cancel_calls = 0
@@ -107,8 +108,14 @@ class _FakeB1Platform:
         origin_window: ForegroundWindow | None = None,
         **_kw: Any,
     ) -> PasteOutcome:
-        self.deliveries.append((text, origin_window))
+        with self._delivery_cond:
+            self.deliveries.append((text, origin_window))
+            self._delivery_cond.notify_all()
         return PasteOutcome(pasted=True, clipboard=True, reason="ok")
+
+    def wait_deliveries(self, count: int = 1, timeout: float = 3.0) -> bool:
+        with self._delivery_cond:
+            return self._delivery_cond.wait_for(lambda: len(self.deliveries) >= count, timeout=timeout)
 
     def hud(self, state: str, **kwargs: Any) -> None:
         self.hud_calls.append((state, dict(kwargs)))
@@ -284,14 +291,17 @@ class TestCaptureLaneB1(unittest.TestCase):
                 seq_started = sess.seq_id
 
                 # Fire handle_cancel concurrently; it wins startup_tok.cancel("cancelled") under self._lock.
-                th_cancel = threading.Thread(
-                    target=lambda: cancel_res.update(d.handle_cancel(silent_hud=True)),
-                    daemon=True,
-                )
-                th_cancel.start()
-                deadline = time.monotonic() + 2.0
-                while time.monotonic() < deadline and not sess.startup_tok.is_cancelled():
-                    time.sleep(0.005)
+                cancelled_evt = threading.Event()
+                sess.startup_tok.bind_event(cancelled_evt)
+                try:
+                    th_cancel = threading.Thread(
+                        target=lambda: cancel_res.update(d.handle_cancel(silent_hud=True)),
+                        daemon=True,
+                    )
+                    th_cancel.start()
+                    self.assertTrue(cancelled_evt.wait(timeout=3.0))
+                finally:
+                    sess.startup_tok.unbind_event(cancelled_evt)
                 self.assertTrue(sess.startup_tok.is_cancelled())
 
                 # Now let start_recording() return normally! try_commit() MUST return False and call cancel_recording()!
@@ -445,9 +455,7 @@ class TestCaptureLaneB1(unittest.TestCase):
 
                     # Release probe 1 -> utterance 1 finishes Stage 1 with resolved origin title and delivers!
                     probe1_release.set()
-                    deadline = time.monotonic() + 3.0
-                    while time.monotonic() < deadline and not plat.deliveries:
-                        time.sleep(0.01)
+                    self.assertTrue(plat.wait_deliveries(1, timeout=3.0))
                     self.assertEqual(len(plat.deliveries), 1)
                     _, delivered_origin = plat.deliveries[0]
                     self.assertIsNotNone(delivered_origin)
@@ -680,9 +688,7 @@ class TestCaptureLaneB1(unittest.TestCase):
                         self.assertFalse(d._origin_win.origin_drifted)
                     r_stop = d.handle_trigger("toggle", silent_hud=True)
                     self.assertTrue(r_stop.get("ok"), r_stop)
-                    deadline = time.monotonic() + 2.0
-                    while time.monotonic() < deadline and not plat.deliveries:
-                        time.sleep(0.01)
+                    self.assertTrue(plat.wait_deliveries(1, timeout=3.0))
                     self.assertEqual(len(plat.deliveries), 1)
                     _, origin = plat.deliveries[0]
                     assert origin is not None
@@ -712,9 +718,7 @@ class TestCaptureLaneB1(unittest.TestCase):
                     self.assertTrue(r_start.get("ok"), r_start)
                     r_stop = d_b.handle_trigger("toggle", silent_hud=True)
                     self.assertTrue(r_stop.get("ok"), r_stop)
-                    deadline = time.monotonic() + 2.0
-                    while time.monotonic() < deadline and not plat_b.deliveries:
-                        time.sleep(0.01)
+                    self.assertTrue(plat_b.wait_deliveries(1, timeout=3.0))
                     self.assertEqual(len(plat_b.deliveries), 1)
                     _, origin_b = plat_b.deliveries[0]
                     assert origin_b is not None
@@ -886,14 +890,11 @@ class TestCaptureLaneB1(unittest.TestCase):
                         th_toggle3 = threading.Thread(target=_run_toggle3, daemon=True)
                         th_toggle3.start()
 
-                        dl = time.monotonic() + 2.0
-                        while time.monotonic() < dl:
-                            with d._lock:
-                                if len(d._capture_q) >= 2:
-                                    break
-                            time.sleep(0.005)
-                        with d._lock:
+                        with d._capture_cv:
+                            q2_ok = d._capture_cv.wait_for(lambda: len(d._capture_q) >= 2, timeout=3.0)
+                            d._capture_cv.notify()
                             queued_kinds = [c.kind for c in d._capture_q]
+                        self.assertTrue(q2_ok, f"expected 2 queued capture cmds, got {queued_kinds}")
                         self.assertEqual(
                             queued_kinds,
                             ["cancel", "trigger"],
@@ -916,9 +917,7 @@ class TestCaptureLaneB1(unittest.TestCase):
 
                     # Background utterance #1 was NOT killed by cancel2 and delivers cleanly!
                     ref1_release.set()
-                    dl = time.monotonic() + 3.0
-                    while time.monotonic() < dl and not plat.deliveries:
-                        time.sleep(0.01)
+                    self.assertTrue(plat.wait_deliveries(1, timeout=3.0))
                     self.assertEqual(len(plat.deliveries), 1)
                     self.assertEqual(plat.deliveries[0][0], "refined:utt-1")
                     d.handle_trigger("ptt_cancel", silent_hud=True)
@@ -1009,6 +1008,7 @@ class TestCaptureLaneB1(unittest.TestCase):
                 # Also verify fast-cancel cleanup time does not advance _last_trigger_ts past queued next key.
                 now[0] = 200.0
                 entered_c = threading.Event()
+                at_release_c = threading.Event()
 
                 def _slow_cancel_start(*, seq_id: int | None = None, cancel_token: CancelToken | None = None) -> None:
                     del seq_id
@@ -1017,6 +1017,7 @@ class TestCaptureLaneB1(unittest.TestCase):
                     wait_event(threading.Event(), timeout=5.0, cancel_token=cancel_token)
                     # Simulate slow cleanup advancing execution clock to 201.5 before returning.
                     now[0] = 201.5
+                    at_release_c.set()
                     release_c.wait(timeout=6.0)
                     cancel_token.checkpoint()
 
@@ -1035,9 +1036,7 @@ class TestCaptureLaneB1(unittest.TestCase):
                     daemon=True,
                 )
                 th_cc.start()
-                dl = time.monotonic() + 3.0
-                while time.monotonic() < dl and now[0] < 201.5:
-                    time.sleep(0.005)
+                self.assertTrue(at_release_c.wait(timeout=3.0), "slow cancel cleanup did not reach release_c gate")
                 self.assertGreaterEqual(now[0], 201.5, "slow cancel cleanup did not reach release_c gate")
                 # Next start arrives at t=200.9 (after cancel arrival 200.3, before cleanup finishes at 201.5).
                 plat._start_hook = None
@@ -1318,6 +1317,7 @@ class TestCaptureLaneB1(unittest.TestCase):
             plat = _FakeB1Platform()
             plat._concurrent_origin_resolve = True  # type: ignore[attr-defined]
             probe_done = threading.Event()
+            prefetch_done = threading.Event()
             resolved_win = ForegroundWindow(hwnd=101, process="Ghostty", title="ssh prod")
 
             def _fast_resolve(win: ForegroundWindow) -> ForegroundWindow:
@@ -1329,15 +1329,18 @@ class TestCaptureLaneB1(unittest.TestCase):
 
             def _wait_probe_then_start(*, seq_id: int | None = None, cancel_token: CancelToken | None = None) -> None:
                 del seq_id, cancel_token
-                # Guarantee concurrent probe completes BEFORE start_recording() returns!
-                probe_done.wait(timeout=2.0)
-                time.sleep(0.03)
+                # Guarantee concurrent probe completes and dispatches prefetch BEFORE start_recording() returns!
+                self.assertTrue(probe_done.wait(timeout=3.0))
+                self.assertTrue(prefetch_done.wait(timeout=3.0))
 
             plat._start_hook = _wait_probe_then_start
             d = self._make_daemon(Path(td), plat)
             try:
                 prefetch_calls: list[tuple[ForegroundWindow, int]] = []
-                d._maybe_prefetch_remote = lambda w, *, seq_id: prefetch_calls.append((w, seq_id))  # type: ignore[method-assign]
+                d._maybe_prefetch_remote = lambda w, *, seq_id: (  # type: ignore[method-assign]
+                    prefetch_calls.append((w, seq_id)),
+                    prefetch_done.set(),
+                )
                 r_start = d.handle_trigger(
                     "toggle",
                     ForegroundWindow(hwnd=101, process="Ghostty", title=""),

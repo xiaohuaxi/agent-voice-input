@@ -424,16 +424,25 @@ class TestPlatformSilenceRouting(unittest.TestCase):
                 captured_kw.clear()
                 plat._shim_disabled = False
                 call_n = [0]
+                respawn_exit_gate = rt / "respawn_exit.gate"
 
                 def _respawn_cmd(_f: str, _s: str) -> list[str]:
                     call_n[0] += 1
                     if call_n[0] == 1:
-                        # First stream emits short loud PCM then exits unexpectedly -> triggers respawn
+                        # First stream emits short loud PCM then exits once gate is released -> triggers respawn
                         return [
                             sys.executable,
                             "-u",
                             "-c",
-                            "import sys, struct, time; sys.stdout.buffer.write(struct.pack('<800h', *([1000]*800))); sys.stdout.buffer.flush(); time.sleep(0.08)",
+                            (
+                                "import pathlib, struct, sys, time\n"
+                                "sys.stdout.buffer.write(struct.pack('<800h', *([1000]*800)))\n"
+                                "sys.stdout.buffer.flush()\n"
+                                f"gate = pathlib.Path({str(respawn_exit_gate)!r})\n"
+                                "dl = time.monotonic() + 5.0\n"
+                                "while not gate.exists() and time.monotonic() < dl:\n"
+                                "    time.sleep(0.005)\n"
+                            ),
                         ]
                     return [
                         sys.executable,
@@ -453,6 +462,7 @@ class TestPlatformSilenceRouting(unittest.TestCase):
                 with mock.patch.object(plat, "_query_live_audio_status", return_value=dict(probe_st)):
                     with mock.patch.object(FfmpegWavRecorder, "start", _spy_start):
                         plat.start_recording(rt, seq_id=13)
+                        respawn_exit_gate.write_text("go", encoding="utf-8")
                         self.assertTrue(recov_evt.wait(timeout=4.0), "expected respawn recovery")
                         self.assertFalse(
                             unexpected_alert_evt.wait(timeout=0.08),

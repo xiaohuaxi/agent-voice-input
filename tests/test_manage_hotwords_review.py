@@ -641,6 +641,7 @@ class TestConcurrencyCrashRecoveryAndFullLoop(unittest.TestCase):
             # while Child 2 concurrently attempts hw.add_hotwords (acquires hotwords/ lock)
             # and Child 3 attempts app_home_lock. Verify strict ordering without deadlock or lost edits.
             marker_ready = root / "lock_ready"
+            marker_c2_entering = root / "child2_entering"
             events_log = root / "lock_events.jsonl"
             child1_code = f"""
 import json, os, sys, time
@@ -651,13 +652,17 @@ import review_state as rs
 from agent_voice_input import hotwords_edit as hwe
 app_home = Path({str(paths['app_home'])!r})
 p_path = Path({str(paths['personal'])!r})
+c2_marker = Path({str(marker_c2_entering)!r})
 with rs.review_and_hotwords_lock(app_home, p_path):
     Path({str(marker_ready)!r}).write_text("ready")
     with open({str(events_log)!r}, "a") as f:
         f.write(json.dumps({{"who": "child1_acquired", "t": time.monotonic()}}) + "\\n")
     old_b = p_path.read_bytes()
     hwe.replace_hotwords_file_if_unchanged(p_path, old_b, old_b.decode() + "FromChild1\\n", already_locked=True)
-    time.sleep(0.5)
+    dl = time.monotonic() + 5.0
+    while not c2_marker.exists() and time.monotonic() < dl:
+        time.sleep(0.005)
+    time.sleep(0.05)
     with open({str(events_log)!r}, "a") as f:
         f.write(json.dumps({{"who": "child1_releasing", "t": time.monotonic()}}) + "\\n")
 """
@@ -667,6 +672,7 @@ from pathlib import Path
 sys.path.insert(0, {str(_REPO_SRC)!r})
 from agent_voice_input import hotwords_edit as hwe
 p_path = Path({str(paths['personal'])!r})
+Path({str(marker_c2_entering)!r}).write_text("entering")
 hwe.add_hotwords(p_path, ["FromChild2"])
 with open({str(events_log)!r}, "a") as f:
     f.write(json.dumps({{"who": "child2_done", "t": time.monotonic()}}) + "\\n")

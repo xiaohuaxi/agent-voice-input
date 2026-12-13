@@ -3209,8 +3209,11 @@ class TestLinuxR2ColdReviewRegressions(unittest.TestCase):
                     release_fg_probe.wait(timeout=3.0)
                 return ForegroundWindow(process="gnome-terminal", title="Terminal")
 
+            delivered_evt = threading.Event()
+
             def _fake_deliver(text: str, *, seq_id: int | None = None, **_kw) -> PasteOutcome:
                 delivered.append((seq_id, text))
+                delivered_evt.set()
                 return PasteOutcome(pasted=True, clipboard=True, reason="ok")
 
             class _QuickRec:
@@ -3319,11 +3322,7 @@ class TestLinuxR2ColdReviewRegressions(unittest.TestCase):
 
                         # 5. Release refiner -> inflight utterance A MUST still complete and deliver!
                         release_refiner.set()
-                        idle_dl = time.monotonic() + 3.0
-                        while time.monotonic() < idle_dl:
-                            if delivered:
-                                break
-                            time.sleep(0.01)
+                        self.assertTrue(delivered_evt.wait(timeout=3.0), "utterance A did not deliver in time")
                         self.assertEqual(
                             delivered,
                             [(seq_a, "keep utterance A")],
@@ -3420,8 +3419,11 @@ class TestLinuxR2ColdReviewRegressions(unittest.TestCase):
                 new_rec_calls.append(1)
                 return _QuickRec()
 
+            delivered_evt = threading.Event()
+
             def _fake_deliver(text: str, *, seq_id: int | None = None, **_kw) -> PasteOutcome:
                 delivered.append((seq_id, text))
+                delivered_evt.set()
                 return PasteOutcome(pasted=True, clipboard=True, reason="ok")
 
             d = daemon_mod.VoiceInputDaemon(
@@ -3491,10 +3493,13 @@ class TestLinuxR2ColdReviewRegressions(unittest.TestCase):
                             ),
                             daemon=True,
                         )
-                        th_cancel.start()
-                        wq = time.monotonic() + 2.0
-                        while time.monotonic() < wq and not sess_b.startup_tok.is_cancelled():
-                            time.sleep(0.01)
+                        cancelled_b_evt = threading.Event()
+                        sess_b.startup_tok.bind_event(cancelled_b_evt)
+                        try:
+                            th_cancel.start()
+                            self.assertTrue(cancelled_b_evt.wait(timeout=3.0))
+                        finally:
+                            sess_b.startup_tok.unbind_event(cancelled_b_evt)
                         self.assertTrue(sess_b.startup_tok.is_cancelled())
                         with d._lock:
                             self.assertIsNotNone(sess_b.cancel_winner)
@@ -3520,11 +3525,7 @@ class TestLinuxR2ColdReviewRegressions(unittest.TestCase):
 
                         # 5. Release refiner -> inflight utterance A MUST still complete and deliver!
                         release_refiner.set()
-                        idle_dl = time.monotonic() + 3.0
-                        while time.monotonic() < idle_dl:
-                            if delivered:
-                                break
-                            time.sleep(0.01)
+                        self.assertTrue(delivered_evt.wait(timeout=3.0), "utterance A did not deliver in time")
                         self.assertEqual(
                             delivered,
                             [(seq_a, "keep utterance A")],

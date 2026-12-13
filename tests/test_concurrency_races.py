@@ -4630,10 +4630,13 @@ class TestBatch1BConcurrencyFixes(unittest.TestCase):
         from agent_voice_input.platform_macos import MacOSPlatform
 
         seg1_src = (
-            "import os, sys, time\n"
+            "import os, pathlib, sys, time\n"
             "os.write(1, b'\\x11\\x22' * 800)\n"
             "sys.stdout.flush()\n"
-            "time.sleep(0.04)\n"
+            "gate = pathlib.Path(sys.argv[1])\n"
+            "dl = time.monotonic() + 5.0\n"
+            "while not gate.exists() and time.monotonic() < dl:\n"
+            "    time.sleep(0.005)\n"
             "sys.stderr.write('transient glitch\\n')\n"
             "sys.exit(251)\n"
         )
@@ -4658,6 +4661,7 @@ class TestBatch1BConcurrencyFixes(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             rt = Path(td) / "rt"
             rt.mkdir(parents=True, exist_ok=True)
+            seg1_gate = Path(td) / "seg1_exit.gate"
             plat = MacOSPlatform(
                 Config(audio=AudioConfig(tail_drain_sec=0.0)),
                 env={"HOME": td},
@@ -4666,7 +4670,11 @@ class TestBatch1BConcurrencyFixes(unittest.TestCase):
             plat._ff_rec = FfmpegWavRecorder(
                 cmd_factory=lambda _f, _s: (
                     call_n.__setitem__(0, call_n[0] + 1)
-                    or [sys.executable, "-c", seg1_src if call_n[0] == 1 else seg2_src]
+                    or (
+                        [sys.executable, "-c", seg1_src, str(seg1_gate)]
+                        if call_n[0] == 1
+                        else [sys.executable, "-c", seg2_src]
+                    )
                 )
             )
             plat._has_managed_shim = lambda: True  # type: ignore[method-assign]
@@ -4689,6 +4697,7 @@ class TestBatch1BConcurrencyFixes(unittest.TestCase):
             try:
                 with mock.patch.object(FfmpegWavRecorder, "start", autospec=True, side_effect=_sync_start):
                     plat.start_recording(rt, seq_id=1)
+                    seg1_gate.write_text("go", encoding="utf-8")
                     self.assertTrue(respawn_started.wait(timeout=2.5), "respawn did not reach first-frame readiness")
 
                     def _do_stop() -> None:
@@ -4697,12 +4706,11 @@ class TestBatch1BConcurrencyFixes(unittest.TestCase):
                     th_stop = threading.Thread(target=_do_stop, daemon=True)
                     th_stop.start()
                     # Wait until stop_recording() has cleared _cur_session & set session.active=False, waiting on session.busy.
-                    dl = time.monotonic() + 2.0
-                    while time.monotonic() < dl:
-                        with plat._rec_cond:
-                            if plat._cur_session is None:
-                                break
-                        time.sleep(0.005)
+                    with plat._rec_cond:
+                        self.assertTrue(
+                            plat._rec_cond.wait_for(lambda: plat._cur_session is None, timeout=3.0),
+                            "stop_recording did not clear _cur_session",
+                        )
                     allow_respawn_return.set()
                     th_stop.join(timeout=3.0)
 
@@ -5076,13 +5084,11 @@ class TestBatch1BConcurrencyFixes(unittest.TestCase):
 
                     th_stop = threading.Thread(target=_run_stop, daemon=True)
                     th_stop.start()
-                    dl = time.monotonic() + 2.0
-                    while time.monotonic() < dl:
-                        with plat._rec_cond:
-                            if plat._pending_stop_gen == orig_gen:
-                                break
-                        time.sleep(0.005)
                     with plat._rec_cond:
+                        self.assertTrue(
+                            plat._rec_cond.wait_for(lambda: plat._pending_stop_gen == orig_gen, timeout=3.0),
+                            "stop_recording did not register _pending_stop_gen",
+                        )
                         self.assertEqual(plat._pending_stop_gen, orig_gen)
                         self.assertEqual(plat._rec_gen, orig_gen, "normal stop must wait instead of bumping _rec_gen")
 

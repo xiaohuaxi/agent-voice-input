@@ -1471,13 +1471,12 @@ class TestPreStopHudBoundariesV0181(unittest.TestCase):
         tmp: Path,
         *,
         wav: bytes | None = None,
-        stop_delay: float = 0.0,
         stop_exc: Exception | None = None,
         asr_text: str = "测试文本",
-        asr_delay: float = 0.0,
         max_duration_sec: float = 600.0,
         stop_entered_evt: threading.Event | None = None,
         stop_release_evt: threading.Event | None = None,
+        asr_entered_evt: threading.Event | None = None,
         asr_release_evt: threading.Event | None = None,
     ) -> tuple[VoiceInputDaemon, list[str], list[tuple[str, dict[str, object]]], threading.Event]:
         events: list[str] = []
@@ -1500,8 +1499,6 @@ class TestPreStopHudBoundariesV0181(unittest.TestCase):
                     stop_entered_evt.set()
                 if stop_release_evt is not None:
                     stop_release_evt.wait(timeout=6.0)
-                elif stop_delay > 0:
-                    time.sleep(stop_delay)
                 if stop_exc is not None:
                     raise stop_exc
                 events.append("stop_rec_end")
@@ -1539,6 +1536,8 @@ class TestPreStopHudBoundariesV0181(unittest.TestCase):
             def transcribe(self, wav_bytes: bytes, **kw: object) -> AsrResult:
                 del wav_bytes
                 cancel_token = kw.get("cancel_token")
+                if asr_entered_evt is not None:
+                    asr_entered_evt.set()
                 if asr_release_evt is not None:
                     if cancel_token is not None and hasattr(cancel_token, "bind_event"):
                         ev = threading.Event()
@@ -1551,8 +1550,6 @@ class TestPreStopHudBoundariesV0181(unittest.TestCase):
                             cancel_token.unbind_event(ev)  # type: ignore[union-attr]
                     else:
                         asr_release_evt.wait(timeout=3.0)
-                elif asr_delay > 0:
-                    time.sleep(asr_delay)
                 return AsrResult(text=asr_text, provider="dashscope", model="qwen3-asr-flash", latency_ms=5)
 
             def close(self) -> None:
@@ -1679,7 +1676,7 @@ class TestPreStopHudBoundariesV0181(unittest.TestCase):
         # 5. Max-duration auto-stop: emits hud:recognizing before stop_recording and finishes cleanly
         with tempfile.TemporaryDirectory() as td:
             daemon, events, _hud_calls, done_evt = self._make_daemon(
-                Path(td), stop_delay=0.02, max_duration_sec=0.08
+                Path(td), max_duration_sec=0.08
             )
             try:
                 self.assertTrue(daemon.handle_trigger("toggle")["ok"])
@@ -2117,10 +2114,15 @@ class TestPreStopHudBoundariesV0181(unittest.TestCase):
 
         # 4. Visible background task A running -> visible start B -> silent cancel B restores A's stage without toast/beep
         with tempfile.TemporaryDirectory() as td:
-            daemon, events, _hud_calls, done_evt = self._make_daemon(Path(td), asr_delay=0.25)
+            asr_entered = threading.Event()
+            asr_release = threading.Event()
+            daemon, events, _hud_calls, done_evt = self._make_daemon(
+                Path(td), asr_entered_evt=asr_entered, asr_release_evt=asr_release
+            )
             try:
                 self.assertTrue(daemon.handle_trigger("toggle")["ok"])
                 self.assertTrue(daemon.handle_trigger("toggle")["ok"])
+                self.assertTrue(asr_entered.wait(timeout=3.0))
                 self.assertTrue(daemon.handle_trigger("toggle")["ok"])
                 self.assertEqual(daemon._main_hud_state, "recording")
                 events.clear()
@@ -2132,11 +2134,13 @@ class TestPreStopHudBoundariesV0181(unittest.TestCase):
                 self.assertNotIn("hud:cancelled", events)
                 self.assertFalse(any(e.startswith("beep:") for e in events), events)
 
+                asr_release.set()
                 self.assertTrue(done_evt.wait(timeout=2.0))
                 self._wait_idle(daemon)
                 self.assertEqual(daemon.state, "idle")
                 self.assertFalse(daemon._main_hud_visible)
             finally:
+                asr_release.set()
                 daemon.close()
 
 

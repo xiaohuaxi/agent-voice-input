@@ -187,7 +187,11 @@ FAKE_AGY_SCRIPT = textwrap.dedent(
                 _send({{"jsonrpc": "2.0", "id": mid, "error": {{"code": -32000, "message": "backend boot failed"}}}})
                 continue
             if scenario == "slow_prewarm":
-                time.sleep(0.25)
+                gate_path = os.environ.get("FAKE_AGY_GATE", "")
+                if gate_path:
+                    dl_g = time.monotonic() + 5.0
+                    while time.monotonic() < dl_g and not os.path.exists(gate_path):
+                        time.sleep(0.005)
             elif scenario == "hang_prewarm":
                 time.sleep(30.0)
             _send({{"jsonrpc": "2.0", "id": mid, "result": {{"sessions": []}}}})
@@ -1920,22 +1924,51 @@ class TestAgyRefinerProtocolAndSafety(unittest.TestCase):
         # 2. refine() arriving while slow_prewarm is still running waits once and reuses the warmed worker (zero duplicate spawn)
         with tempfile.TemporaryDirectory() as td:
             rt_dir, log_file, env = self._setup_fake_env(td, scenario="slow_prewarm")
+            prewarm_gate = Path(td) / "prewarm.gate"
+            env = dict(env, FAKE_AGY_GATE=str(prewarm_gate))
             ref = AgyRefiner(
                 Config(refiner=RefinerConfig(provider="agy")),
                 env=env,
                 runtime_dir=rt_dir,
                 idle_ttl_sec=60.0,
             )
+            orig_worker_lock = ref._worker_lock
+
+            class _OverlapGateLock:
+                def acquire(self, blocking: bool = True, timeout: float = -1.0) -> bool:
+                    if blocking and ref._worker_is_prewarm and not prewarm_gate.exists():
+                        prewarm_gate.write_text("go", encoding="utf-8")
+                    if timeout < 0:
+                        return orig_worker_lock.acquire(blocking)
+                    return orig_worker_lock.acquire(blocking, timeout)
+
+                def release(self) -> None:
+                    orig_worker_lock.release()
+
+                def locked(self) -> bool:
+                    return orig_worker_lock.locked()
+
+                def __enter__(self) -> bool:
+                    return self.acquire()
+
+                def __exit__(self, *exc: object) -> None:
+                    self.release()
+
+            ref._worker_lock = _OverlapGateLock()  # type: ignore[assignment]
             try:
                 ref.prepare_session("sess-overlap")
-                # Wait briefly until prewarm thread has spawned worker & entered session/list
-                dl = time.monotonic() + 2.0
+                # Wait until prewarm thread has spawned worker & entered session/list
+                dl = time.monotonic() + 3.0
                 while time.monotonic() < dl and not ref._worker_is_prewarm:
                     time.sleep(0.005)
+                self.assertTrue(ref._worker_is_prewarm, "prewarm thread did not enter session/list")
                 r1 = ref.refine("并发重叠到达", session_key="sess-overlap")
+                self.assertTrue(prewarm_gate.exists(), "refine() did not overlap with in-flight prewarm")
                 self.assertEqual(r1.used_fallback, "")
                 self.assertEqual(r1.init_ms, 0)
             finally:
+                if not prewarm_gate.exists():
+                    prewarm_gate.write_text("go", encoding="utf-8")
                 ref.close()
             events = _read_jsonl(log_file)
             self.assertEqual(len([e for e in events if e["event"] == "spawn"]), 1)

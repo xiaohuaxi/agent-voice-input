@@ -2404,11 +2404,18 @@ class DaemonStateMachineAndSocketTests(unittest.TestCase):
         # Multi-chunk sibling abort: chunk 0 enters 4.0s backoff, chunk 1 fails with HTTP 401 ->
         # chunk 0 aborts backoff within <0.4s and _transcribe_wav_chunks raises chunk 1's 401 error!
         from agent_voice_input.asr_providers import create_asr_provider
+        from agent_voice_input.cancel import CancelToken
 
         reset_rate_limit_pacers()
         chunk_idx = [0]
         idx_lock = threading.Lock()
-        both_in = threading.Barrier(2, timeout=1.0)
+        both_in = threading.Barrier(2, timeout=2.0)
+        chunk1_in_backoff = threading.Event()
+        orig_bind_event = CancelToken.bind_event
+
+        def _spy_bind_event(tok_self: CancelToken, ev: threading.Event) -> None:
+            orig_bind_event(tok_self, ev)
+            chunk1_in_backoff.set()
 
         def tx_sibling_abort(_req: HttpRequest) -> HttpResponse:
             both_in.wait()
@@ -2417,7 +2424,7 @@ class DaemonStateMachineAndSocketTests(unittest.TestCase):
                 n = chunk_idx[0]
             if n == 1:
                 return HttpResponse(429, {"Retry-After": "4.0"}, b'{"error":{"message":"slow"}}')
-            time.sleep(0.04)
+            self.assertTrue(chunk1_in_backoff.wait(timeout=2.0), "chunk 1 did not enter backoff wait")
             return HttpResponse(401, {"content-type": "application/json"}, b'{"error":{"message":"Invalid API key"}}')
 
         env_ab = {"OPENAI_API_KEY": "sk-oai-" + ("z" * 16)}
@@ -2426,8 +2433,9 @@ class DaemonStateMachineAndSocketTests(unittest.TestCase):
         prov_ab = create_asr_provider(cfg_ab, resolve_credentials(cfg_ab, env_ab), env=env_ab, transport=tx_sibling_abort)
         two_chunk_wav = pack_pcm16_mono_wav([3500, -3500] * 12000 + [0] * 6400 + [3500, -3500] * 12000)
         t_ab0 = time.monotonic()
-        with self.assertRaises(AsrError) as cm_ab:
-            _transcribe_wav_chunks(two_chunk_wav, eff_asr=prov_ab, asr_ctx=None, floor_dbfs=-50.0, max_chunk_sec=2.1)
+        with unittest.mock.patch.object(CancelToken, "bind_event", _spy_bind_event):
+            with self.assertRaises(AsrError) as cm_ab:
+                _transcribe_wav_chunks(two_chunk_wav, eff_asr=prov_ab, asr_ctx=None, floor_dbfs=-50.0, max_chunk_sec=2.1)
         self.assertLess(time.monotonic() - t_ab0, 0.8)
         self.assertIn("HTTP 401 (unauthorized)", str(cm_ab.exception))
         self.assertNotIn("Invalid API key", str(cm_ab.exception))
@@ -3045,7 +3053,6 @@ class DaemonStateMachineAndSocketTests(unittest.TestCase):
                     try:
                         if wait_for_wave:
                             self._five_ready.wait(timeout=2.0)
-                        time.sleep(0.02)
                         return AsrResult(f"第{cid + 1}段", "dashscope", "qwen3-asr-flash", 12, False)
                     finally:
                         with self._lk:
@@ -3238,11 +3245,15 @@ class DaemonStateMachineAndSocketTests(unittest.TestCase):
 
             # 3a. Mid-recording disconnect after 0.6s of pure silence (>= min_duration_sec, unvoiced):
             # reports mic_disconnected HUD (2200ms) + single error beep (NOT 'empty' / double beep)!
+            short_drop_gate = rt / "short_drop.gate"
             short_drop_src = (
-                "import os, sys, time\n"
+                "import os, pathlib, sys, time\n"
                 "os.write(1, (b'\\x00\\x00' * 9600))\n"  # 0.6s @ 16kHz pure silence before disconnect
                 "sys.stdout.flush()\n"
-                "time.sleep(0.06)\n"
+                f"gate = pathlib.Path({str(short_drop_gate)!r})\n"
+                "dl = time.monotonic() + 5.0\n"
+                "while not gate.exists() and time.monotonic() < dl:\n"
+                "    time.sleep(0.005)\n"
                 "sys.stderr.write('Device unplugged\\n')\n"
                 "sys.exit(251)\n"
             )
@@ -3265,6 +3276,7 @@ class DaemonStateMachineAndSocketTests(unittest.TestCase):
             try:
                 r_short_start = daemon_short.handle_trigger("toggle", ForegroundWindow(0, "Ghostty", "agy", "com.mitchellh.ghostty"))
                 self.assertTrue(r_short_start["ok"])
+                short_drop_gate.write_text("go", encoding="utf-8")
                 deadline = time.monotonic() + 2.0
                 while time.monotonic() < deadline and (
                     daemon_short.state != "idle" or ("mic_disconnected", 2200) not in hud_short or not beep_short
@@ -3289,11 +3301,15 @@ class DaemonStateMachineAndSocketTests(unittest.TestCase):
 
             # 3b. Mid-recording Bluetooth disconnect AFTER capturing 0.8s of speech:
             # alerts user, absorbs user's instinctive 'stop' toggle while ASR is in-flight, AND pastes rescued speech!
+            mid_drop_gate = rt / "mid_drop.gate"
             mid_drop_src = (
-                "import os, sys, time\n"
+                "import os, pathlib, sys, time\n"
                 "os.write(1, (b'\\xe8\\x0e\\x18\\xf1' * 6400))\n"  # 0.8s @ 16kHz s16le voiced audio
                 "sys.stdout.flush()\n"
-                "time.sleep(0.08)\n"
+                f"gate = pathlib.Path({str(mid_drop_gate)!r})\n"
+                "dl = time.monotonic() + 5.0\n"
+                "while not gate.exists() and time.monotonic() < dl:\n"
+                "    time.sleep(0.005)\n"
                 "sys.stderr.write('Input/output error\\n')\n"
                 "sys.exit(251)\n"
             )
@@ -3328,6 +3344,7 @@ class DaemonStateMachineAndSocketTests(unittest.TestCase):
             try:
                 r_start = daemon2.handle_trigger("toggle", ForegroundWindow(0, "Ghostty", "agy", "com.mitchellh.ghostty"))
                 self.assertTrue(r_start["ok"])
+                mid_drop_gate.write_text("go", encoding="utf-8")
                 self.assertTrue(asr_entered.wait(timeout=2.0))
                 # User presses toggle to "finish speaking" while rescue ASR is in-flight: must NOT supersede rescue!
                 daemon2._last_trigger_ts = -1e9
@@ -3668,11 +3685,15 @@ class DaemonStateMachineAndSocketTests(unittest.TestCase):
 
             # FfmpegWavRecorder: rc == 0 unexpected EOF after initial audio fires on_unexpected_exit & records unexpected_eof_rc0
             eof_evt = threading.Event()
+            eof_gate = rt / "eof.gate"
             eof_src = (
-                "import os, sys, time\n"
+                "import os, pathlib, sys, time\n"
                 "os.write(1, b'\\x10\\x00' * 1600)\n"
                 "sys.stdout.flush()\n"
-                "time.sleep(0.05)\n"
+                f"gate = pathlib.Path({str(eof_gate)!r})\n"
+                "dl = time.monotonic() + 5.0\n"
+                "while not gate.exists() and time.monotonic() < dl:\n"
+                "    time.sleep(0.005)\n"
                 "sys.exit(0)\n"
             )
             rec_eof = FfmpegWavRecorder(cmd_factory=lambda _f, _s: [sys.executable, "-c", eof_src])
@@ -3687,6 +3708,7 @@ class DaemonStateMachineAndSocketTests(unittest.TestCase):
                 on_unexpected_exit=eof_evt.set,
             )
             try:
+                eof_gate.write_text("go", encoding="utf-8")
                 self.assertTrue(eof_evt.wait(timeout=3.0))
                 self.assertEqual(rec_eof.last_returncode, 0)
                 self.assertIn("unexpected_eof_rc0", rec_eof.last_stderr)
@@ -9694,8 +9716,7 @@ class V092aInflightCancelAndConcurrentStage2Tests(unittest.TestCase):
 
         # 1. Concurrent _ensure_shim() callers coalesce into 1 Popen and ALL wait until 'ready'
         slow_ready_shim = (
-            "import json, sys, time\n"
-            "time.sleep(0.08)\n"
+            "import json, sys\n"
             "sys.stdout.write(json.dumps({'event': 'ready', 'ui_culture': 'zh-CN'}) + '\\n'); sys.stdout.flush()\n"
             "for ln in sys.stdin:\n"
             "    req = json.loads(ln)\n"
@@ -9705,13 +9726,25 @@ class V092aInflightCancelAndConcurrentStage2Tests(unittest.TestCase):
         )
         conc_spawns = [0]
         conc_lock = threading.Lock()
+        all_waiting = threading.Event()
+        waiting_tids: set[int] = set()
 
         def conc_factory() -> list[str]:
             with conc_lock:
                 conc_spawns[0] += 1
+            all_waiting.wait(timeout=3.0)
             return [sys.executable, "-u", "-c", slow_ready_shim]
 
         plat_conc = WslPlatform(Config(), env={}, shim_cmd_factory=conc_factory)
+        orig_cond_wait = plat_conc._shim_cond.wait
+
+        def _track_cond_wait(timeout: float | None = None) -> bool:
+            waiting_tids.add(threading.get_ident())
+            if len(waiting_tids) >= 4:
+                all_waiting.set()
+            return orig_cond_wait(timeout=timeout)
+
+        plat_conc._shim_cond.wait = _track_cond_wait  # type: ignore[method-assign]
         try:
             barrier = threading.Barrier(5)
             results: list[tuple[bool, bool]] = []
@@ -9729,8 +9762,10 @@ class V092aInflightCancelAndConcurrentStage2Tests(unittest.TestCase):
             for t in threads:
                 t.join(timeout=3.0)
             self.assertEqual(conc_spawns[0], 1)
+            self.assertEqual(len(waiting_tids), 4)
             self.assertEqual(results, [(True, True)] * 5)
         finally:
+            all_waiting.set()
             plat_conc.close()
 
         # 2. Hung unready process is killed & reaped, enters exponential backoff (1->2->4->8s),

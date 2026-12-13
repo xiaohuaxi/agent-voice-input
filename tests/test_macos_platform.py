@@ -1756,10 +1756,13 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
             # seamlessly respawns ffmpeg once, concatenates both PCM segments + silence padding, fires _recorder_recovered_cb
             gen_counter = [0]
             seg1_src = (
-                "import os, sys, time\n"
+                "import os, pathlib, sys, time\n"
                 "os.write(1, b'\\x11\\x22' * 3200)\n"  # 6400 bytes PCM (0.2s)
                 "sys.stdout.flush()\n"
-                "time.sleep(0.05)\n"
+                "gate = pathlib.Path(sys.argv[1])\n"
+                "dl = time.monotonic() + 5.0\n"
+                "while not gate.exists() and time.monotonic() < dl:\n"
+                "    time.sleep(0.005)\n"
                 "sys.stderr.write('transient HFP glitch\\n')\n"
                 "sys.exit(251)\n"
             )
@@ -1771,11 +1774,14 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
             )
 
             seen_respawn_srcs: list[str] = []
+            seg1_rec_gate = tmp / "seg1_rec.gate"
 
             def _respawn_cmd_factory(_fmt: str, src: str) -> list[str]:
                 seen_respawn_srcs.append(src)
                 gen_counter[0] += 1
-                return [sys.executable, "-c", seg1_src if gen_counter[0] == 1 else seg2_src]
+                if gen_counter[0] == 1:
+                    return [sys.executable, "-c", seg1_src, str(seg1_rec_gate)]
+                return [sys.executable, "-c", seg2_src]
 
             recovered_gaps: list[int] = []
             rec_evt = threading.Event()
@@ -1806,6 +1812,7 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
             plat_rec.set_recorder_recovered_callback(lambda gap: (recovered_gaps.append(gap), rec_evt.set()))
 
             plat_rec.start_recording(rt)
+            seg1_rec_gate.write_text("go", encoding="utf-8")
             self.assertTrue(rec_evt.wait(timeout=2.0))
             self.assertEqual(gen_counter[0], 2)
             self.assertEqual(seen_respawn_srcs, [":default", ":FreeClip"])
@@ -1827,11 +1834,16 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
             # 5. No silent drift to another mic B when default_uid changed mid-recording, AND immediate-EOF on
             # respawned child reports lost instead of false recovered!
             drift_gen = [0]
+            seg1_drift_gate = tmp / "seg1_drift.gate"
             plat_drift = MacOSPlatform(Config(audio=AudioConfig(tail_drain_sec=0.0)), env=env, cache_dir=tmp / "c5")
             plat_drift._ff_rec = FfmpegWavRecorder(
                 cmd_factory=lambda _f, _s: (
                     drift_gen.__setitem__(0, drift_gen[0] + 1)
-                    or [sys.executable, "-c", seg1_src if drift_gen[0] == 1 else seg2_src]
+                    or (
+                        [sys.executable, "-c", seg1_src, str(seg1_drift_gate)]
+                        if drift_gen[0] == 1
+                        else [sys.executable, "-c", seg2_src]
+                    )
                 )
             )
             plat_drift._has_managed_shim = lambda: True  # type: ignore[method-assign]
@@ -1855,12 +1867,14 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
             plat_drift.set_recorder_lost_callback(drift_lost.set)
             plat_drift.start_recording(rt)
             cur_def[0] = "mic-b:input"  # Default switched to B while A is still in alive_uids
+            seg1_drift_gate.write_text("go", encoding="utf-8")
             self.assertTrue(drift_lost.wait(timeout=2.0))
             self.assertEqual(drift_gen[0], 1)  # Must NOT respawn onto mic-b!
             wav_drift, _ = plat_drift.stop_recording(drain=False)
             self.assertEqual(wav_drift[44:], b"\x11\x22" * 3200)
 
             imm_eof_gen = [0]
+            seg1_imm_gate = tmp / "seg1_imm.gate"
             imm_eof_seg2 = (
                 "import os, sys\n"
                 "os.write(1, b'\\x55\\x66' * 100)\n"
@@ -1871,7 +1885,11 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
             plat_imm._ff_rec = FfmpegWavRecorder(
                 cmd_factory=lambda _f, _s: (
                     imm_eof_gen.__setitem__(0, imm_eof_gen[0] + 1)
-                    or [sys.executable, "-c", seg1_src if imm_eof_gen[0] == 1 else imm_eof_seg2]
+                    or (
+                        [sys.executable, "-c", seg1_src, str(seg1_imm_gate)]
+                        if imm_eof_gen[0] == 1
+                        else [sys.executable, "-c", imm_eof_seg2]
+                    )
                 )
             )
             plat_imm._has_managed_shim = lambda: True  # type: ignore[method-assign]
@@ -1881,6 +1899,7 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
             plat_imm.set_recorder_lost_callback(imm_lost.set)
             plat_imm.set_recorder_recovered_callback(imm_false_rec.append)
             plat_imm.start_recording(rt)
+            seg1_imm_gate.write_text("go", encoding="utf-8")
             self.assertTrue(imm_lost.wait(timeout=2.0))
             self.assertEqual(imm_false_rec, [])
             wav_imm, _ = plat_imm.stop_recording(drain=False)
@@ -1889,13 +1908,14 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
             # 6. Post-start live CoreAudio verification catches default switch during start() even before
             # audio_devices_changed event is consumed, AND late EOF during post_st RPC is never swallowed.
             switch_rpc_calls = [0]
+            seg1_post_sw_gate = tmp / "seg1_post_sw.gate"
             plat_post_sw = MacOSPlatform(Config(audio=AudioConfig(tail_drain_sec=0.0)), env=env, cache_dir=tmp / "c7")
             plat_post_sw._ff_rec = FfmpegWavRecorder(
-                cmd_factory=lambda _f, _s: [
-                    sys.executable,
-                    "-c",
-                    seg1_src if switch_rpc_calls[0] <= 1 else seg2_src,
-                ]
+                cmd_factory=lambda _f, _s: (
+                    [sys.executable, "-c", seg1_src, str(seg1_post_sw_gate)]
+                    if switch_rpc_calls[0] <= 1
+                    else [sys.executable, "-c", seg2_src]
+                )
             )
             plat_post_sw._has_managed_shim = lambda: True  # type: ignore[method-assign]
 
@@ -1925,6 +1945,7 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
             plat_post_sw.set_recorder_lost_callback(post_sw_lost.set)
             plat_post_sw.set_recorder_recovered_callback(post_sw_false_rec.append)
             plat_post_sw.start_recording(rt)
+            seg1_post_sw_gate.write_text("go", encoding="utf-8")
             self.assertTrue(post_sw_lost.wait(timeout=2.5))
             self.assertEqual(post_sw_false_rec, [])
             self.assertEqual(plat_post_sw.last_audio_error, "coreaudio_default_input_switched")
@@ -1945,11 +1966,16 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
             )
             late_gen = [0]
             late_rpc_calls = [0]
+            seg1_late_gate = tmp / "seg1_late.gate"
             plat_late = MacOSPlatform(Config(audio=AudioConfig(tail_drain_sec=0.0)), env=env, cache_dir=tmp / "c8")
             plat_late._ff_rec = FfmpegWavRecorder(
                 cmd_factory=lambda _f, _s: (
                     late_gen.__setitem__(0, late_gen[0] + 1)
-                    or [sys.executable, "-c", seg1_src if late_gen[0] == 1 else late_eof_seg2]
+                    or (
+                        [sys.executable, "-c", seg1_src, str(seg1_late_gate)]
+                        if late_gen[0] == 1
+                        else [sys.executable, "-c", late_eof_seg2]
+                    )
                 )
             )
             plat_late._has_managed_shim = lambda: True  # type: ignore[method-assign]
@@ -1973,17 +1999,23 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
             plat_late.set_recorder_lost_callback(late_lost.set)
             plat_late.set_recorder_recovered_callback(late_false_rec.append)
             plat_late.start_recording(rt)
+            seg1_late_gate.write_text("go", encoding="utf-8")
             self.assertTrue(late_lost.wait(timeout=2.5))
             self.assertEqual(late_false_rec, [])
             _, _ = plat_late.stop_recording(drain=False)
 
             # 7. >1.5s recovery gap pads full actual silence without 1500ms truncation, AND busy timeout isolates sessions
             long_gap_gen = [0]
+            seg1_lgap_gate = tmp / "seg1_lgap.gate"
             plat_lgap = MacOSPlatform(Config(audio=AudioConfig(tail_drain_sec=0.0)), env=env, cache_dir=tmp / "c9")
             plat_lgap._ff_rec = FfmpegWavRecorder(
                 cmd_factory=lambda _f, _s: (
                     long_gap_gen.__setitem__(0, long_gap_gen[0] + 1)
-                    or [sys.executable, "-c", seg1_src if long_gap_gen[0] == 1 else seg2_src]
+                    or (
+                        [sys.executable, "-c", seg1_src, str(seg1_lgap_gate)]
+                        if long_gap_gen[0] == 1
+                        else [sys.executable, "-c", seg2_src]
+                    )
                 )
             )
             plat_lgap._has_managed_shim = lambda: True  # type: ignore[method-assign]
@@ -2007,6 +2039,7 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
             plat_lgap.set_recorder_recovered_callback(lambda g: (lgap_vals.append(g), lgap_evt.set()))
             with mock.patch("time.monotonic", side_effect=_shifted_mono_lgap):
                 plat_lgap.start_recording(rt)
+                seg1_lgap_gate.write_text("go", encoding="utf-8")
                 self.assertTrue(lgap_evt.wait(timeout=4.0))
                 self.assertGreater(lgap_vals[0], 1520)
                 wav_lgap, _ = plat_lgap.stop_recording(drain=False)
@@ -2016,12 +2049,17 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
             block_enter = threading.Event()
             block_release = threading.Event()
             iso_gen = [0]
+            seg1_iso_gate = tmp / "seg1_iso.gate"
             plat_iso = MacOSPlatform(Config(audio=AudioConfig(tail_drain_sec=0.0)), env=env, cache_dir=tmp / "c10")
             plat_iso._busy_wait_timeout_sec = 0.08
             plat_iso._ff_rec = FfmpegWavRecorder(
                 cmd_factory=lambda _f, _s: (
                     iso_gen.__setitem__(0, iso_gen[0] + 1)
-                    or [sys.executable, "-c", seg1_src if iso_gen[0] == 1 else seg2_src]
+                    or (
+                        [sys.executable, "-c", seg1_src, str(seg1_iso_gate)]
+                        if iso_gen[0] == 1
+                        else [sys.executable, "-c", seg2_src]
+                    )
                 )
             )
             plat_iso._has_managed_shim = lambda: True  # type: ignore[method-assign]
@@ -2040,6 +2078,7 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
             old_sess = plat_iso._cur_session
             self.assertIsNotNone(old_sess)
             assert old_sess is not None
+            seg1_iso_gate.write_text("go", encoding="utf-8")
             self.assertTrue(block_enter.wait(timeout=3.0))
             # stop_recording times out explicitly instead of touching busy recorder or leaving orphaned cache
             wav_to, _ = plat_iso.stop_recording(drain=False)
@@ -2081,11 +2120,16 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
             def _shifted_mono_fc() -> float:
                 return real_mono_fc() + fc_mono_offset[0]
 
+            seg1_fc_gate = tmp / "seg1_fc.gate"
             plat_fc = MacOSPlatform(Config(audio=AudioConfig(tail_drain_sec=0.0)), env=env, cache_dir=tmp / "c11")
             plat_fc._ff_rec = FfmpegWavRecorder(
                 cmd_factory=lambda _f, _s: (
                     fc_gen.__setitem__(0, fc_gen[0] + 1)
-                    or [sys.executable, "-c", seg1_src if fc_gen[0] == 1 else streaming_seg2]
+                    or (
+                        [sys.executable, "-c", seg1_src, str(seg1_fc_gate)]
+                        if fc_gen[0] == 1
+                        else [sys.executable, "-c", streaming_seg2]
+                    )
                 )
             )
             plat_fc._has_managed_shim = lambda: True  # type: ignore[method-assign]
@@ -2119,6 +2163,7 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
             try:
                 with mock.patch("time.monotonic", side_effect=_shifted_mono_fc):
                     plat_fc.start_recording(rt)
+                    seg1_fc_gate.write_text("go", encoding="utf-8")
                     self.assertTrue(fc_evt.wait(timeout=3.0))
                     self.assertTrue(
                         fc_ts_spread_ok[0],
@@ -2814,12 +2859,16 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
             #    reports mic_permission (NOT mic_disconnected!), absorbs follow-up toggle,
             #    while real hardware unplug still preserves mic_disconnected!
             early_exit_after_chunk_src = (
-                "import os, sys, time\n"
+                "import os, pathlib, sys, time\n"
                 "os.write(1, b'\\x00\\x00' * 800)\n"
                 "sys.stdout.flush()\n"
-                "time.sleep(0.08)\n"
+                "gate = pathlib.Path(sys.argv[1])\n"
+                "dl = time.monotonic() + 5.0\n"
+                "while not gate.exists() and time.monotonic() < dl:\n"
+                "    time.sleep(0.005)\n"
                 "sys.exit(1)\n"
             )
+            cur_exit_gate = [tmp / "exit_6a.gate"]
             lost_perm_st: dict[str, object] = {
                 "hal_ok": True,
                 "has_input": True,
@@ -2844,7 +2893,7 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
             plat_lost_perm._ff_rec = FfmpegWavRecorder(
                 cmd_factory=lambda _f, _s: (
                     lost_perm_spawns.__setitem__(0, lost_perm_spawns[0] + 1)
-                    or [sys.executable, "-c", early_exit_after_chunk_src]
+                    or [sys.executable, "-c", early_exit_after_chunk_src, str(cur_exit_gate[0])]
                 )
             )
             plat_lost_perm._has_managed_shim = lambda: True  # type: ignore[method-assign]
@@ -2876,6 +2925,7 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
                 )
                 self.assertTrue(r_lp_start["ok"])
                 lost_perm_st["mic_auth"] = "denied"
+                cur_exit_gate[0].write_text("go", encoding="utf-8")
                 deadline = time.monotonic() + 2.5
                 while time.monotonic() < deadline and (
                     daemon_lost_perm.state != "idle" or not any(h[0] == "mic_permission" for h in lost_perm_huds)
@@ -2895,6 +2945,7 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
                 self.assertEqual(daemon_lost_perm.state, "idle")
 
                 # 6b. Real hardware unplug during not_determined (has_input=False) preserves mic_disconnected!
+                cur_exit_gate[0] = tmp / "exit_6b.gate"
                 lost_perm_st["mic_auth"] = "not_determined"
                 lost_perm_st["has_input"] = True
                 lost_perm_st["alive_uids"] = ["built-in:mic"]
@@ -2909,6 +2960,7 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
                 lost_perm_st["has_input"] = False
                 lost_perm_st["alive_uids"] = []
                 lost_perm_st["mic_auth"] = "denied"
+                cur_exit_gate[0].write_text("go", encoding="utf-8")
                 deadline = time.monotonic() + 2.5
                 while time.monotonic() < deadline and (
                     daemon_lost_perm.state != "idle" or not any(h[0] == "mic_disconnected" for h in lost_perm_huds)
@@ -2955,11 +3007,15 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
                 self.assertEqual(lost_perm_huds[-1], ("mic_disconnected", 2200, {"clear_main": True}))
 
                 # 6d. If valid voiced speech (gate.passed) was already captured before denied + exit, rescue still delivers!
+                exit_6d_gate = tmp / "exit_6d.gate"
                 voiced_exit_src = (
-                    "import os, sys, time\n"
+                    "import os, pathlib, sys, time\n"
                     "os.write(1, b'\\xe8\\x0e\\x18\\xf1' * 4800)\n"
                     "sys.stdout.flush()\n"
-                    "time.sleep(0.08)\n"
+                    f"gate = pathlib.Path({str(exit_6d_gate)!r})\n"
+                    "dl = time.monotonic() + 5.0\n"
+                    "while not gate.exists() and time.monotonic() < dl:\n"
+                    "    time.sleep(0.005)\n"
                     "sys.exit(1)\n"
                 )
                 rescued_texts: list[str] = []
@@ -2982,6 +3038,7 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
                     )["ok"]
                 )
                 lost_perm_st["mic_auth"] = "denied"
+                exit_6d_gate.write_text("go", encoding="utf-8")
                 deadline = time.monotonic() + 2.5
                 while time.monotonic() < deadline and (
                     not rescued_texts or daemon_lost_perm.state != "idle" or not any(h[0] == "done" for h in lost_perm_huds)

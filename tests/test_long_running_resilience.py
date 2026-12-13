@@ -479,7 +479,6 @@ class KeepAlivePoolAndBoundedDnsTests(unittest.TestCase):
 
         def _cancel_soon() -> None:
             if dns_started.wait(timeout=2.0):
-                time.sleep(0.02)
                 tok.cancel("user_cancelled")
 
         canceller = threading.Thread(target=_cancel_soon, daemon=True)
