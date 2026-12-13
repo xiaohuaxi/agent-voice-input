@@ -133,7 +133,7 @@ Tried a 🧪 terminal or Linux desktop on real hardware? [Open an Issue or PR](h
 ```bash
 agent-voice-input init [--asr P] [--refiner P] [--hotkey K]          # Init ~/.agent-voice-input/
 agent-voice-input hotkey setup|status|remove                         # Linux GNOME/KDE shortcuts
-agent-voice-input start | restart | stop                             # Manage background daemon
+agent-voice-input start | restart [--force] | stop                   # Manage background daemon
 agent-voice-input status [--history N] [--json]                      # Health, pipeline & hotwords
 agent-voice-input doctor [--ping [--no-infer]] [--remote] [--json]   # Check audio, shim, keys & probe
 agent-voice-input diagnose [--last N] [--json]                       # Latency p50, cache & log tail

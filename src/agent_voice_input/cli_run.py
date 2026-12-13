@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import argparse, dataclasses, errno, fcntl, os, shlex, signal, stat, subprocess, sys, time
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -28,6 +28,9 @@ if TYPE_CHECKING:
 
 
 MACOS_START_WAIT_SEC: float = 25.0
+RESTART_INFLIGHT_WAIT_SEC: float = 10.0
+RESTART_INFLIGHT_POLL_SEC: float = 0.3
+RESTART_PROBE_TIMEOUT_SEC: float = 1.0
 
 
 _SANDBOX_ENV_DISABLED_VALUES: frozenset[str] = frozenset(
@@ -1258,6 +1261,215 @@ def _resolve_daemon_target_pid(rt_dir: Path) -> int:
     return _read_pid_file(rt_dir / "daemon.pid")
 
 
+def _classify_daemon_busy_status(status: Mapping[str, Any]) -> tuple[str, str, int]:
+    """Classify a ``probe_daemon_status`` result for ``restart`` busy avoidance.
+
+    Returns ``(kind, state, pending_count)`` where ``kind`` is one of
+    ``"recording"``, ``"inflight"``, ``"idle"``, ``"stopped"``, or ``"unresponsive"``.
+    """
+    raw_state = str(status.get("state") or "").strip().lower()
+    raw_pending = status.get("pending_count")
+    if isinstance(raw_pending, bool) or raw_pending is None:
+        pending = 0
+    else:
+        try:
+            pending = max(0, int(raw_pending))
+        except (TypeError, ValueError):
+            pending = 0
+    if status.get("ok") is True:
+        if raw_state == "recording":
+            return ("recording", "recording", pending)
+        if raw_state in ("recognizing", "refining") or pending > 0:
+            return ("inflight", raw_state or "idle", pending)
+        return ("idle", raw_state or "idle", 0)
+    if raw_state == "stopped":
+        return ("stopped", "stopped", 0)
+    return ("unresponsive", raw_state or "unresponsive", 0)
+
+
+def _format_busy_detail(state: str, pending: int) -> str:
+    label = state or "busy"
+    if pending > 0:
+        return f"{label} (pending={pending})"
+    return label
+
+
+def _extract_positive_pid(value: Any) -> int | None:
+    if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+        return value
+    return None
+
+
+def _guard_restart_if_busy(
+    rt_dir: Path,
+    *,
+    expected_pid: int | None = None,
+    wait_sec: float = RESTART_INFLIGHT_WAIT_SEC,
+    poll_sec: float = RESTART_INFLIGHT_POLL_SEC,
+    probe_timeout_sec: float = RESTART_PROBE_TIMEOUT_SEC,
+    clock: Callable[[], float] | None = None,
+    sleep_fn: Callable[[float], None] | None = None,
+    probe_fn: Callable[..., Mapping[str, Any]] | None = None,
+    observed_pid_out: list[int] | None = None,
+) -> int:
+    """Avoid interrupting active recording or in-flight transcription on ``restart``.
+
+    Returns ``0`` to proceed with stop/start, ``1`` to refuse while busy or replaced, or ``130`` on Ctrl+C.
+    """
+    # Deliberately stays CLI-side (no shutdown(if_idle) IPC): keeps the IPC contract unchanged and
+    # accepts the tiny TOCTOU window between status->idle and stop; deferred-paste text is already in clipboard.
+    now_fn = time.monotonic if clock is None else clock
+    do_sleep = time.sleep if sleep_fn is None else sleep_fn
+    if probe_fn is None:
+        from .control_ipc import probe_daemon_status
+
+        probe_fn = probe_daemon_status
+
+    tracked_pid = _extract_positive_pid(expected_pid)
+    if tracked_pid is not None and observed_pid_out is not None:
+        observed_pid_out.append(tracked_pid)
+
+    def _track_or_check_pid(status: Mapping[str, Any], *, waiting: bool) -> int | None:
+        nonlocal tracked_pid
+        is_ok = status.get("ok") is True
+        is_waiting_locked_unresponsive = (
+            waiting
+            and tracked_pid is not None
+            and status.get("state") == "unresponsive"
+            and bool(status.get("lock_held"))
+        )
+        if not is_ok and not is_waiting_locked_unresponsive:
+            return None
+        probe_pid = _extract_positive_pid(status.get("pid"))
+        if probe_pid is None:
+            return None
+        if tracked_pid is None:
+            tracked_pid = probe_pid
+            if observed_pid_out is not None:
+                observed_pid_out.append(probe_pid)
+            return None
+        if probe_pid != tracked_pid:
+            phase = "while waiting" if waiting else "before restart"
+            print(
+                f"daemon instance changed {phase} (pid={tracked_pid} -> {probe_pid}); "
+                "cancelling restart and leaving new daemon untouched.",
+                file=sys.stderr,
+                flush=True,
+            )
+            return 1
+        return None
+
+    try:
+        st = probe_fn(rt_dir, timeout_sec=probe_timeout_sec)
+    except KeyboardInterrupt:
+        print(
+            "restart cancelled while checking daemon state; existing daemon left untouched.",
+            file=sys.stderr,
+            flush=True,
+        )
+        return 130
+
+    if (pid_rc := _track_or_check_pid(st, waiting=False)) is not None:
+        return pid_rc
+
+    kind, state, pending = _classify_daemon_busy_status(st)
+    if kind in ("idle", "stopped"):
+        return 0
+    if kind == "unresponsive":
+        print(
+            f"[agent-voice-input] daemon {state}; proceeding with restart recovery...",
+            file=sys.stderr,
+            flush=True,
+        )
+        return 0
+    if kind == "recording":
+        detail = _format_busy_detail(state, pending)
+        print(
+            f"daemon busy ({detail}): refusing to interrupt active recording; existing daemon left untouched. "
+            "Retry after recording finishes, or pass '--force' to restart immediately.",
+            file=sys.stderr,
+            flush=True,
+        )
+        return 1
+
+    # kind == "inflight"
+    last_busy_state = state
+    last_busy_pending = pending
+    last_probe_unresponsive = False
+    wait_budget = max(0.0, float(wait_sec))
+    poll_interval = max(0.01, float(poll_sec))
+    wait_label = f"{wait_budget:g}s"
+    detail = _format_busy_detail(state, pending)
+    print(
+        f"[agent-voice-input] daemon busy ({detail}); waiting up to {wait_label} for in-flight work to finish "
+        "(press Ctrl+C to cancel, or use '--force' to restart immediately)...",
+        file=sys.stderr,
+        flush=True,
+    )
+    deadline = now_fn() + wait_budget
+    try:
+        while True:
+            remaining = deadline - now_fn()
+            if remaining <= 1e-9:
+                break
+            do_sleep(min(poll_interval, remaining))
+            remaining = deadline - now_fn()
+            if remaining <= 1e-9:
+                break
+            st = probe_fn(rt_dir, timeout_sec=min(probe_timeout_sec, remaining))
+            probe_done_at = now_fn()
+            if (pid_rc := _track_or_check_pid(st, waiting=True)) is not None:
+                return pid_rc
+            kind, state, pending = _classify_daemon_busy_status(st)
+            if kind == "recording":
+                rec_detail = _format_busy_detail(state, pending)
+                print(
+                    f"daemon busy ({rec_detail}): a new recording started while waiting; existing daemon left untouched. "
+                    "Retry after recording finishes, or pass '--force' to restart immediately.",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                return 1
+            if probe_done_at > deadline:
+                if kind == "inflight":
+                    last_busy_state = state
+                    last_busy_pending = pending
+                    last_probe_unresponsive = False
+                elif kind == "unresponsive":
+                    last_probe_unresponsive = True
+                break
+            if kind in ("idle", "stopped"):
+                return 0
+            if kind == "inflight":
+                last_busy_state = state
+                last_busy_pending = pending
+                last_probe_unresponsive = False
+            else:
+                # Daemon was already confirmed busy: never treat a transient timeout/error as idle
+                # or force-stop it; keep consuming the remaining wait budget.
+                last_probe_unresponsive = True
+    except KeyboardInterrupt:
+        print(
+            "restart cancelled while waiting for daemon to become idle; existing daemon left untouched.",
+            file=sys.stderr,
+            flush=True,
+        )
+        return 130
+
+    timeout_detail = _format_busy_detail(last_busy_state, last_busy_pending)
+    if last_probe_unresponsive:
+        busy_label = f"last confirmed: {timeout_detail}; latest status probe unresponsive"
+    else:
+        busy_label = timeout_detail
+    print(
+        f"daemon busy ({busy_label}): still not idle after {wait_label}; existing daemon left untouched. "
+        "Retry shortly, or pass '--force' to restart immediately.",
+        file=sys.stderr,
+        flush=True,
+    )
+    return 1
+
+
 def _try_claim_daemon_lock(rt_dir: Path, deadline: float) -> int | None:
     while True:
         lfd = _try_open_daemon_lock_fd(rt_dir, create=True)
@@ -1286,6 +1498,7 @@ def _cmd_stop(
     env: dict[str, str],
     *,
     quiet: bool = False,
+    expected_pid: int | None = None,
     graceful_timeout_sec: float = DAEMON_STOP_GRACEFUL_TIMEOUT_SEC,
     term_timeout_sec: float = DAEMON_STOP_TERM_TIMEOUT_SEC,
 ) -> int:
@@ -1294,37 +1507,64 @@ def _cmd_stop(
 
     rt_dir = get_runtime_dir(env, create=False)
     pid_file = rt_dir / "daemon.pid"
-    # Resolves unique lock-holder PID from daemon.lock first, falling back to daemon.pid.
-    pid = _resolve_daemon_target_pid(rt_dir)
+    exp_pid = _extract_positive_pid(expected_pid)
+
+    ipc_target_pid = 0
+    if exp_pid is not None:
+        if not rt_dir.is_dir():
+            if not quiet:
+                print(_kv_line("Daemon", "stopped (not running)"))
+            return 0
+        locked_pre, holder_pre = _inspect_daemon_lock_holder(rt_dir)
+        holder_pre_pid = _extract_positive_pid(holder_pre)
+        file_pid = _read_pid_file(pid_file)
+        cur_live_pid: int | None = None
+        if locked_pre and holder_pre_pid is not None:
+            cur_live_pid = holder_pre_pid
+        elif file_pid > 0:
+            file_liveness = _probe_pid_liveness(file_pid)
+            if file_liveness in ("alive", "perm") or (locked_pre and file_pid == exp_pid):
+                cur_live_pid = file_pid
+        if cur_live_pid is not None and cur_live_pid != exp_pid:
+            print(
+                f"error: daemon instance in {rt_dir} changed (current pid={cur_live_pid}, expected pid={exp_pid}); "
+                "refusing to stop the new daemon instance",
+                file=sys.stderr,
+            )
+            return 1
+        if cur_live_pid == exp_pid or locked_pre:
+            pid = exp_pid
+            ipc_target_pid = exp_pid
+        else:
+            pid = 0
+            if (rt_dir / "control.sock").exists():
+                ipc_target_pid = exp_pid
+    else:
+        # Resolves unique lock-holder PID from daemon.lock first, falling back to daemon.pid.
+        pid = _resolve_daemon_target_pid(rt_dir)
+        ipc_target_pid = pid
 
     shutdown_sent = False
     pid_mismatch_actual: int | None = None
-    if pid > 0:
+    if ipc_target_pid > 0:
         try:
             resp = send_control_command(
-                rt_dir, {"cmd": "shutdown", "expected_pid": pid}, timeout_sec=1.5
+                rt_dir, {"cmd": "shutdown", "expected_pid": ipc_target_pid}, timeout_sec=1.5
             )
             if isinstance(resp, Mapping) and resp.get("ok") is False:
                 if str(resp.get("error") or "") == "pid_mismatch":
-                    raw_actual = resp.get("pid")
-                    pid_mismatch_actual = (
-                        raw_actual
-                        if (
-                            isinstance(raw_actual, int)
-                            and not isinstance(raw_actual, bool)
-                            and raw_actual > 0
-                        )
-                        else 0
-                    )
+                    pid_mismatch_actual = _extract_positive_pid(resp.get("pid")) or 0
             else:
                 shutdown_sent = True
+                if pid <= 0:
+                    pid = ipc_target_pid
         except Exception:
             pass
 
     if pid_mismatch_actual is not None:
         actual_note = f"pid={pid_mismatch_actual}" if pid_mismatch_actual > 0 else "unknown pid"
         print(
-            f"error: daemon instance in {rt_dir} changed before shutdown ({actual_note}, initial pid={pid}); "
+            f"error: daemon instance in {rt_dir} changed before shutdown ({actual_note}, initial pid={ipc_target_pid}); "
             "refusing to stop the new daemon instance",
             file=sys.stderr,
         )
@@ -1436,3 +1676,6 @@ def _cmd_stop(
         else:
             print(_kv_line("Daemon", "stopped (not running)"))
     return 0
+
+
+_REAL_CMD_STOP = _cmd_stop

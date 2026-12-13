@@ -140,7 +140,7 @@ agent-voice-input doctor --ping && agent-voice-input start
 ```bash
 agent-voice-input init [--asr P] [--refiner P] [--hotkey K]          # 初始化配置目录与热词表
 agent-voice-input hotkey setup|status|remove                         # 管理 Linux GNOME/KDE 快捷键
-agent-voice-input start | restart | stop                             # 启停或重启后台守护进程
+agent-voice-input start | restart [--force] | stop                   # 启停或重启后台守护进程
 agent-voice-input status [--history N] [--json]                      # 查看状态、管线与热词摘要
 agent-voice-input doctor [--ping [--no-infer]] [--remote] [--json]   # 检查音频、桥接、凭据与探活
 agent-voice-input diagnose [--last N] [--json]                       # 延迟 p50、缓存命中与脱敏日志

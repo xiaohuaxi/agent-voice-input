@@ -212,10 +212,23 @@ def _build_parser() -> argparse.ArgumentParser:
     for name, help_text in (
         ("daemon", "Run the voice input daemon in the foreground"),
         ("start", "Start the background daemon (idempotent if already running)"),
-        ("restart", "Stop and restart the background daemon"),
-        ("stop", "Stop the background daemon"),
     ):
         _add_common_flags(sub.add_parser(name, help=help_text), is_sub=True)
+    p_restart = sub.add_parser(
+        "restart",
+        help="Stop and restart the background daemon (waits for in-flight work; refuses while recording unless --force)",
+    )
+    _add_common_flags(p_restart, is_sub=True)
+    p_restart.add_argument(
+        "--force",
+        action="store_true",
+        default=False,
+        help="Skip recording/in-flight busy checks and restart immediately",
+    )
+    _add_common_flags(
+        sub.add_parser("stop", help="Stop the background daemon"),
+        is_sub=True,
+    )
     p_toggle = sub.add_parser("toggle", help="Toggle recording start/stop on the running daemon")
     _add_common_flags(p_toggle, is_sub=True)
     p_toggle.add_argument(
@@ -1225,9 +1238,11 @@ def main(argv: list[str] | None = None) -> int:
             return _cmd_start(args, env, cfg=cfg)
         if args.subcmd == "restart":
             from .cli_run import (
+                _REAL_CMD_STOP,
                 _build_daemon_child_env,
                 _cmd_start,
                 _cmd_stop,
+                _guard_restart_if_busy,
                 _linux_desktop_preflight,
                 _macos_gui_preflight,
                 _probe_pid_liveness,
@@ -1243,7 +1258,9 @@ def main(argv: list[str] | None = None) -> int:
                 print(linux_err, file=sys.stderr, flush=True)
                 return 1
             rt_dir_rst = get_runtime_dir(env, create=False)
+            locked = False
             prev_pid: int | None = None
+            has_running_sign = False
             if rt_dir_rst.is_dir():
                 from .control_ipc import _inspect_daemon_lock_holder
 
@@ -1254,7 +1271,25 @@ def main(argv: list[str] | None = None) -> int:
                     cand_pid = _read_pid_file(rt_dir_rst / "daemon.pid")
                     if cand_pid > 0 and _probe_pid_liveness(cand_pid) == "alive":
                         prev_pid = cand_pid
-            rc_stop = _cmd_stop(env, quiet=True)
+                has_running_sign = (
+                    prev_pid is not None
+                    or locked
+                    or (rt_dir_rst / "control.sock").exists()
+                )
+            observed_pids: list[int] = []
+            if not bool(getattr(args, "force", False)) and has_running_sign:
+                rc_busy = _guard_restart_if_busy(
+                    rt_dir_rst,
+                    expected_pid=prev_pid,
+                    observed_pid_out=observed_pids,
+                )
+                if rc_busy != 0:
+                    return rc_busy
+            target_stop_pid = prev_pid if prev_pid is not None else (observed_pids[-1] if observed_pids else None)
+            if target_stop_pid is not None and _cmd_stop is _REAL_CMD_STOP:
+                rc_stop = _cmd_stop(env, quiet=True, expected_pid=target_stop_pid)
+            else:
+                rc_stop = _cmd_stop(env, quiet=True)
             if rc_stop != 0:
                 return rc_stop
             if not _wait_daemon_lock_free(rt_dir_rst, timeout_sec=2.0):
@@ -1267,7 +1302,7 @@ def main(argv: list[str] | None = None) -> int:
                 args,
                 env,
                 cfg=cfg,
-                restarted_from_pid=prev_pid,
+                restarted_from_pid=target_stop_pid,
                 macos_preflight=mac_preflight,
             )
         if args.subcmd in ("toggle", "cancel"):
