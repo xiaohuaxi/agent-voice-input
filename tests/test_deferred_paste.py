@@ -2039,6 +2039,57 @@ class TestMacOSPlatformDeferredPaste(unittest.TestCase):
             self.assertEqual(m_probe.call_args.kwargs["want_title_for_hwnd"], 101)
             m_osa.assert_not_called()
 
+    def test_ghostty_deliver_text_token_conflict_arms_deferred_paste_with_full_final_guard(self) -> None:
+        """A1 gap 3: deliver_text Ghostty same-surface token conflict falls back via shim paste_clip
+        preserving clipboard_seq/shim_instance_id, and deferred_paste_direct still enforces final token check."""
+        plat = self._make_macos_plat()
+        self._attach_fake_shim(plat, instance_id=7)
+        plat._shim_caps = {"paste_clip", "deferred_paste"}
+        orig_ghostty = _ghostty_win(title="claude [#aaaa1111]", raw_ax_title="claude [#aaaa1111]")
+
+        with (
+            mock.patch.object(
+                plat, "_query_ghostty_terminal_ex",
+                return_value=("ok_front", ("surf-uuid-1", "claude [#bbbb2222]", "/dev/ttys001", "/tmp", 123)),
+            ),
+            mock.patch.object(
+                plat, "_copy_via_shim_clip",
+                return_value=(True, "clipboard_only", 88, 7, 3),
+            ),
+            mock.patch.object(plat, "_run_osascript", side_effect=AssertionError("must not direct-paste on conflict")),
+            mock.patch.object(plat, "beep"),
+        ):
+            out = plat.deliver_text("for session A", seq_id=20, origin_window=orig_ghostty)
+
+        self.assertFalse(out.pasted)
+        self.assertTrue(out.clipboard)
+        self.assertEqual(out.reason, "focus_changed")
+        self.assertEqual(out.clipboard_seq, 88)
+        self.assertEqual(out.shim_instance_id, 7)
+        self.assertEqual(out.paste_shortcut_seq, 3)
+
+        # Deferred paste final check still aborts while Ghostty stays on session B
+        g_probe = _probe_res(
+            bundle_id="com.mitchellh.ghostty", hwnd=101, clipboard_seq=88,
+            key_down_count=10, paste_shortcut_seq=3, app_instances=1,
+        )
+        with (
+            mock.patch.object(
+                plat, "_query_ghostty_terminal_ex",
+                return_value=("ok_front", ("surf-uuid-1", "claude [#bbbb2222]", "/dev/ttys001", "/tmp", 123)),
+            ),
+            mock.patch.object(plat, "deferred_paste_probe", return_value=g_probe),
+            mock.patch.object(plat, "_run_osascript") as m_osa_b,
+        ):
+            self.assertEqual(
+                plat.deferred_paste_direct(
+                    "for session A", orig_ghostty, seq_id=20, expected_clipboard_seq=88,
+                    shim_instance_id=7, expected_key_down_count=10, expected_paste_shortcut_seq=3,
+                ),
+                "aborted",
+            )
+            m_osa_b.assert_not_called()
+
 
 class _FakeMacPlatformForDaemon:
     _deferred_platform_kind = "macos"

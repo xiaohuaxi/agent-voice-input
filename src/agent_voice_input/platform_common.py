@@ -51,6 +51,8 @@ class ForegroundWindow:
     ghostty_window_fallback: bool = False
     # Unpolluted native macOS AXTitle captured at origin (never appended with tmux/AppleScript titles).
     raw_ax_title: str = ""
+    # True only when Terminal.app / iTerm2 appended a client_tty-scoped tmux pane title onto an untagged title.
+    tmux_title_appended: bool = False
 
     @property
     def app_name(self) -> str:

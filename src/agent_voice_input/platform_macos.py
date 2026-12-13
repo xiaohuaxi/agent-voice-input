@@ -5,13 +5,14 @@ import contextlib
 from dataclasses import dataclass, replace
 import hashlib, json, os, platform as py_platform, re, shutil, signal, stat, subprocess, sys, threading, time
 from pathlib import Path
-from typing import Any, Callable, Mapping
+from typing import Any, Callable, Mapping, Sequence
 
 from ._tmux import (
     TMUX_PROBE_SOCKET_TIMEOUT_SEC,
     TMUX_PROBE_TOTAL_TIMEOUT_SEC,
     TmuxBufferDeliveryResult,
     TmuxServerSnapshot,
+    _TMUX_FIELD_SEP,
     _same_tmux_server,
     deliver_via_tmux_buffer,
     parse_tmux_socket_from_env,
@@ -68,7 +69,7 @@ from .session_discovery import (
     collect_darwin_window_pty_tree,
     normalize_tty_path,
 )
-from .session_model import parse_window_title_hint
+from .session_model import TitleHint, parse_window_title_hint
 from .session_registry import _collect_registry_tmux_sockets
 
 MAC_SHIM_DIR = Path(__file__).resolve().with_name("mac_shim")
@@ -145,6 +146,28 @@ def _allow_unscoped_env_tmux_fallback(
         not normalize_tty_path(tty) and app_instances < 2 and not tty_ambiguous
         and not ghostty_window_fallback and not (surface_id or "").strip()
     )
+
+
+def _extract_session_hint(*titles: str | None) -> TitleHint | None:
+    for title in titles:
+        if not title:
+            continue
+        if (hint := parse_window_title_hint(title)) is not None:
+            return hint
+    return None
+
+
+def _has_conflicting_session_token(
+    orig_titles: str | Sequence[str | None],
+    cur_titles: str | Sequence[str | None],
+) -> bool:
+    orig_seq = (orig_titles,) if isinstance(orig_titles, str) else orig_titles
+    cur_seq = (cur_titles,) if isinstance(cur_titles, str) else cur_titles
+    orig_hint = _extract_session_hint(*orig_seq)
+    if orig_hint is None:
+        return False
+    cur_hint = _extract_session_hint(*cur_seq)
+    return cur_hint is not None and cur_hint.session_token != orig_hint.session_token
 
 
 def _remaining_fg_timeout(
@@ -268,10 +291,25 @@ end run"""
 
 _TERMINAL_QUERY_SCRIPT = """\
 tell application id "com.apple.Terminal"
-    if not running or (count of windows) is 0 then return ""
+    if not running then return ""
+    set isFront to ""
+    try
+        if frontmost then
+            set isFront to "1"
+        else
+            set isFront to "0"
+        end if
+    end try
+    if (count of windows) is 0 then
+        if isFront is "0" then return "not_frontmost"
+        return ""
+    end if
     set w to front window
     try
-        if (miniaturized of w) or not (visible of w) then return ""
+        if (miniaturized of w) or not (visible of w) then
+            if isFront is "0" then return "not_frontmost"
+            return ""
+        end if
     end try
     set wid to 0
     set {wname, ttty, tcustom} to {"", "", ""}
@@ -291,15 +329,30 @@ tell application id "com.apple.Terminal"
         end try
     end try
     set sep to character id 31
-    return "at1" & sep & (wid as text) & sep & ttty & sep & wname & sep & tcustom
+    return "at1" & sep & (wid as text) & sep & ttty & sep & wname & sep & tcustom & sep & isFront
 end tell"""
 
 _ITERM2_QUERY_SCRIPT = """\
 tell application id "com.googlecode.iterm2"
-    if not running or (count of windows) is 0 then return ""
+    if not running then return ""
+    set isFront to ""
+    try
+        if frontmost then
+            set isFront to "1"
+        else
+            set isFront to "0"
+        end if
+    end try
+    if (count of windows) is 0 then
+        if isFront is "0" then return "not_frontmost"
+        return ""
+    end if
     set w to current window
     try
-        if (miniaturized of w) or not (visible of w) then return ""
+        if (miniaturized of w) or not (visible of w) then
+            if isFront is "0" then return "not_frontmost"
+            return ""
+        end if
     end try
     set wid to 0
     set {wname, stty, sname} to {"", "", ""}
@@ -319,7 +372,7 @@ tell application id "com.googlecode.iterm2"
         end try
     end try
     set sep to character id 31
-    return "it1" & sep & (wid as text) & sep & stty & sep & wname & sep & sname
+    return "it1" & sep & (wid as text) & sep & stty & sep & wname & sep & sname & sep & isFront
 end tell"""
 
 _CMD_V_SCRIPT = 'tell application "System Events" to keystroke "v" using command down'
@@ -793,6 +846,14 @@ _normalize_title_for_drift = normalize_title_for_drift
 
 def _normalize_tmux_title_for_drift(title: str) -> str:
     return _normalize_title_for_drift(_TERM_DIM_RE.sub("", title))
+
+
+def _outer_title_matches_hint(hint: ForegroundWindow | None, live_outer_title: str) -> bool:
+    hint_title = (hint.title or "").strip() if hint is not None else ""
+    if not hint_title:
+        return True
+    live_norm = _normalize_tmux_title_for_drift(live_outer_title)
+    return bool(live_norm) and live_norm == _normalize_tmux_title_for_drift(hint_title)
 
 
 def _summarize_osascript_error(stderr: str, *, kind: str) -> str:
@@ -1571,62 +1632,100 @@ class MacOSPlatform(JsonlShimMixin):
         probe = self._query_frontmost_probe(deadline=deadline)
         return probe.process, probe.bundle_id, probe.title, probe.pid
 
-    def _query_apple_terminal(
+    def _query_apple_terminal_ex(
         self, *, deadline: float | None = None
-    ) -> tuple[int, str, str, str] | None:
+    ) -> tuple[str, tuple[int, str, str, str] | None]:
         to = _remaining_fg_timeout(2.5, deadline)
         if to is None:
-            return None
+            return "err", None
         p = self._run_osascript(["-e", _TERMINAL_QUERY_SCRIPT], timeout=to)
-        if p is None or p.returncode != 0 or not p.stdout.strip():
-            return None
-        parts = p.stdout.rstrip("\r\n").split(_APPLE_SEP)
+        if p is None or p.returncode != 0:
+            return "err", None
+        raw = p.stdout.rstrip("\r\n")
+        stripped = raw.strip()
+        if not stripped:
+            return "err", None
+        if stripped == "not_frontmost":
+            return "not_frontmost", None
+        parts = raw.split(_APPLE_SEP)
         if len(parts) < 4 or parts[0] != "at1":
-            return None
+            return "err", None
+        front_flag = parts[5].strip() if len(parts) > 5 else ""
         try:
             win_id = max(0, int(parts[1].strip())) if parts[1].strip() else 0
         except ValueError:
             win_id = 0
         tab_tty = normalize_tty_path(parts[2].strip())
         if not tab_tty and win_id <= 0:
-            return None
+            return ("not_frontmost", None) if front_flag == "0" else ("err", None)
         wname = parts[3].strip()
         tcustom = parts[4].strip() if len(parts) > 4 else ""
         eff_title = f"{wname} {tcustom}".strip() if (tcustom and tcustom not in wname) else (wname or tcustom)
-        return win_id, eff_title, tab_tty, wname
+        info = (win_id, eff_title, tab_tty, wname)
+        if front_flag == "1":
+            return "ok_frontmost", info
+        if front_flag == "0":
+            return "not_frontmost", info
+        return "ok_unknown", info
 
-    def _query_iterm2_terminal(
+    def _query_apple_terminal(
         self, *, deadline: float | None = None
     ) -> tuple[int, str, str, str] | None:
+        verdict, info = self._query_apple_terminal_ex(deadline=deadline)
+        if verdict in ("ok_frontmost", "ok_unknown"):
+            return info
+        return None
+
+    def _query_iterm2_terminal_ex(
+        self, *, deadline: float | None = None
+    ) -> tuple[str, tuple[int, str, str, str] | None]:
         if time.monotonic() < self._iterm2_osa_retry_after or not _can_automate_bundle_without_prompt(ITERM2_BUNDLE_ID):
-            return None
+            return "err", None
         to = _remaining_fg_timeout(1.5, deadline)
         if to is None:
-            return None
+            return "err", None
         p = self._run_osascript(["-e", _ITERM2_QUERY_SCRIPT], timeout=to)
         if p is None:
-            return None
+            return "err", None
         if p.returncode != 0:
             err_low = (p.stderr or "").lower()
             if "-1743" in err_low or "(1743)" in err_low or "-1744" in err_low or "not authorized" in err_low:
                 self._iterm2_osa_retry_after = time.monotonic() + 60.0
-            return None
-        if not p.stdout.strip():
-            return None
-        parts = p.stdout.rstrip("\r\n").split(_APPLE_SEP)
+            return "err", None
+        raw = p.stdout.rstrip("\r\n")
+        stripped = raw.strip()
+        if not stripped:
+            return "err", None
+        if stripped == "not_frontmost":
+            return "not_frontmost", None
+        parts = raw.split(_APPLE_SEP)
         if len(parts) < 4 or parts[0] != "it1":
-            return None
+            return "err", None
+        front_flag = parts[5].strip() if len(parts) > 5 else ""
         try:
             win_id = max(0, int(parts[1].strip())) if parts[1].strip() else 0
         except ValueError:
             win_id = 0
         tab_tty = normalize_tty_path(parts[2].strip())
         if not tab_tty:
-            return None
+            return ("not_frontmost", None) if front_flag == "0" else ("err", None)
         wname = parts[3].strip()
         sname = parts[4].strip() if len(parts) > 4 else ""
         eff_title = f"{wname} {sname}".strip() if (sname and sname not in wname) else (wname or sname)
-        return win_id, eff_title, tab_tty, wname
+        info = (win_id, eff_title, tab_tty, wname)
+        if front_flag == "1":
+            return "ok_frontmost", info
+        if front_flag == "0":
+            return "not_frontmost", info
+        return "ok_unknown", info
+
+    def _query_iterm2_terminal(
+        self, *, deadline: float | None = None
+    ) -> tuple[int, str, str, str] | None:
+        verdict, info = self._query_iterm2_terminal_ex(deadline=deadline)
+        if verdict in ("ok_frontmost", "ok_unknown"):
+            return info
+        return None
 
     def _query_ghostty_terminal_ex(
         self, *, deadline: float | None = None
@@ -1839,11 +1938,13 @@ class MacOSPlatform(JsonlShimMixin):
             if focus.kind == "surface" and focus.info is not None:
                 surface_id, q_title, tty, cwd, q_pid = focus.info
                 eff_raw_ax = raw_ax_title or (hint.raw_ax_title.strip() if hint is not None else "")
-                if eff_raw_ax and q_title and (hint is not None or lightweight_origin):
-                    ax_hint = parse_window_title_hint(eff_raw_ax)
-                    live_hint = parse_window_title_hint(q_title)
-                    if ax_hint is not None and live_hint is not None and ax_hint.session_token != live_hint.session_token:
-                        return _drifted(eff_inst)
+                if (
+                    eff_raw_ax
+                    and q_title
+                    and (hint is not None or lightweight_origin)
+                    and _has_conflicting_session_token((eff_raw_ax,), (q_title,))
+                ):
+                    return _drifted(eff_inst)
                 if lightweight_origin:
                     return ForegroundWindow(
                         app_hwnd,
@@ -1994,6 +2095,7 @@ class MacOSPlatform(JsonlShimMixin):
         reserve_sec: float = 0.0,
         app_instances: int = 0,
         tty_ambiguous: bool = False,
+        client_tty: str = "",
     ) -> str:
         if app_instances >= 2 or tty_ambiguous:
             return win_title
@@ -2008,6 +2110,27 @@ class MacOSPlatform(JsonlShimMixin):
             if pane_to is None:
                 return win_title
             tmux_env = {k: v for k, v in self.env.items() if k != "TMUX_PANE"}
+            norm_client_tty = normalize_tty_path(client_tty)
+            if norm_client_tty and norm_client_tty.startswith("/dev/"):
+                try:
+                    tp = subprocess.run(
+                        [tmux_exe, "list-clients", "-F", f"#{{client_tty}}{_TMUX_FIELD_SEP}#{{pane_title}}"],
+                        stdin=subprocess.DEVNULL, capture_output=True, text=True, env=tmux_env, timeout=pane_to, check=False,
+                    )
+                except (OSError, subprocess.SubprocessError):
+                    return win_title
+                if tp.returncode != 0 or not tp.stdout:
+                    return win_title
+                matched_titles: list[str] = []
+                for line in tp.stdout.splitlines():
+                    if _TMUX_FIELD_SEP not in line:
+                        continue
+                    raw_tty, raw_pane_title = line.split(_TMUX_FIELD_SEP, 1)
+                    if normalize_tty_path(raw_tty) == norm_client_tty:
+                        matched_titles.append(raw_pane_title.strip())
+                if len(matched_titles) == 1 and matched_titles[0]:
+                    return f"{win_title} {matched_titles[0]}".strip()
+                return win_title
             try:
                 tp = subprocess.run(
                     [tmux_exe, "display-message", "-p", "#{pane_title}"],
@@ -2149,7 +2272,28 @@ class MacOSPlatform(JsonlShimMixin):
             multi_instance = app_instances >= 2
             saw_other_panel = False
             if not windowless_shim and not multi_instance:
-                if (t_info := self._query_apple_terminal(deadline=deadline)) is not None:
+                if getattr(self._query_apple_terminal, "__func__", None) is MacOSPlatform._query_apple_terminal:
+                    t_verdict, t_info = self._query_apple_terminal_ex(deadline=deadline)
+                else:
+                    try:
+                        t_info = self._query_apple_terminal(deadline=deadline)
+                    except TypeError:
+                        t_info = self._query_apple_terminal()
+                    t_verdict = "err" if t_info is None else "ok_unknown"
+                if app_instances == 0 and t_verdict == "not_frontmost":
+                    return ForegroundWindow(
+                        app_hwnd,
+                        eff_name,
+                        win_title,
+                        eff_bundle,
+                        pid=app_pid,
+                        ax_trusted=ax_trusted,
+                        tty_ambiguous=True,
+                        origin_drifted=True,
+                        app_instances=app_instances,
+                        raw_ax_title=raw_ax_title,
+                    )
+                if t_info is not None:
                     t_wid, t_title, t_tty, t_wname = t_info
                     is_other_panel = bool(
                         (
@@ -2169,24 +2313,35 @@ class MacOSPlatform(JsonlShimMixin):
                     if not is_other_panel:
                         eff_hwnd = t_wid if t_wid > 0 else app_hwnd
                         merged_title = t_title or win_title
+                        enriched_title = self._append_tmux_pane_title(
+                            merged_title,
+                            eff_name,
+                            eff_bundle,
+                            deadline=deadline,
+                            reserve_sec=0.4,
+                            app_instances=app_instances,
+                            client_tty=t_tty,
+                        )
+                        norm_t_tty = normalize_tty_path(t_tty)
+                        tmux_title_appended = bool(
+                            norm_t_tty
+                            and norm_t_tty.startswith("/dev/")
+                            and _outer_title_matches_hint(hint, t_wname)
+                            and _extract_session_hint(merged_title) is None
+                            and enriched_title != merged_title
+                        )
                         return self._enrich_window_tmux_target(
                             ForegroundWindow(
                                 eff_hwnd,
                                 eff_name,
-                                self._append_tmux_pane_title(
-                                    merged_title,
-                                    eff_name,
-                                    eff_bundle,
-                                    deadline=deadline,
-                                    reserve_sec=0.4,
-                                    app_instances=app_instances,
-                                ),
+                                enriched_title,
                                 eff_bundle,
                                 tty=t_tty,
                                 pid=app_pid,
                                 ax_trusted=ax_trusted,
                                 app_instances=app_instances,
                                 raw_ax_title=raw_ax_title,
+                                tmux_title_appended=tmux_title_appended,
                             ),
                             deadline=deadline,
                         )
@@ -2227,7 +2382,29 @@ class MacOSPlatform(JsonlShimMixin):
             multi_instance = app_instances >= 2
             saw_other_iterm_panel = False
             if not windowless_shim and not multi_instance:
-                if (it_info := self._query_iterm2_terminal(deadline=deadline)) is not None:
+                if getattr(self._query_iterm2_terminal, "__func__", None) is MacOSPlatform._query_iterm2_terminal:
+                    it_verdict, it_info = self._query_iterm2_terminal_ex(deadline=deadline)
+                else:
+                    try:
+                        it_info = self._query_iterm2_terminal(deadline=deadline)
+                    except TypeError:
+                        it_info = self._query_iterm2_terminal()
+                    it_verdict = "err" if it_info is None else "ok_unknown"
+                if app_instances == 0 and it_verdict == "not_frontmost":
+                    return ForegroundWindow(
+                        app_hwnd,
+                        eff_name,
+                        win_title,
+                        eff_bundle,
+                        pid=app_pid,
+                        ax_trusted=ax_trusted,
+                        document=win_doc,
+                        tty_ambiguous=True,
+                        origin_drifted=True,
+                        app_instances=app_instances,
+                        raw_ax_title=raw_ax_title,
+                    )
+                if it_info is not None:
                     it_wid, it_title, it_tty, it_wname = it_info
                     is_other_iterm_panel = bool(
                         win_title
@@ -2240,24 +2417,35 @@ class MacOSPlatform(JsonlShimMixin):
                         merged_it_title = win_title or it_title
                         if it_title and win_title and it_title not in win_title:
                             merged_it_title = f"{win_title} {it_title}".strip()
+                        enriched_it_title = self._append_tmux_pane_title(
+                            merged_it_title,
+                            eff_name,
+                            eff_bundle,
+                            deadline=deadline,
+                            reserve_sec=0.4,
+                            app_instances=app_instances,
+                            client_tty=it_tty,
+                        )
+                        norm_it_tty = normalize_tty_path(it_tty)
+                        tmux_title_appended = bool(
+                            norm_it_tty
+                            and norm_it_tty.startswith("/dev/")
+                            and _outer_title_matches_hint(hint, it_wname)
+                            and _extract_session_hint(merged_it_title) is None
+                            and enriched_it_title != merged_it_title
+                        )
                         return self._enrich_window_tmux_target(
                             ForegroundWindow(
                                 eff_hwnd,
                                 eff_name,
-                                self._append_tmux_pane_title(
-                                    merged_it_title,
-                                    eff_name,
-                                    eff_bundle,
-                                    deadline=deadline,
-                                    reserve_sec=0.4,
-                                    app_instances=app_instances,
-                                ),
+                                enriched_it_title,
                                 eff_bundle,
                                 tty=it_tty,
                                 pid=app_pid,
                                 ax_trusted=ax_trusted,
                                 app_instances=app_instances,
                                 raw_ax_title=raw_ax_title,
+                                tmux_title_appended=tmux_title_appended,
                             ),
                             deadline=deadline,
                         )
@@ -2381,29 +2569,49 @@ class MacOSPlatform(JsonlShimMixin):
         t_title = (trigger_win.title or "").strip()
         r_title = (resolved.title or "").strip()
         if t_title and r_title and t_title.lower() not in self._GENERIC_TERMINAL_TITLES:
-            t_hint = parse_window_title_hint(t_title)
-            r_hint = parse_window_title_hint(r_title)
-            if t_hint is not None or r_hint is not None:
-                if skip_ghostty_surface_title:
-                    if (
-                        t_hint is not None
+            if skip_ghostty_surface_title:
+                if _has_conflicting_session_token((t_title,), (r_title,)):
+                    return True
+            else:
+                t_hint = _extract_session_hint(t_title)
+                r_hint = _extract_session_hint(r_title)
+                if t_hint is not None or r_hint is not None:
+                    r_raw_ax = (resolved.raw_ax_title or "").strip()
+                    t_outer_norm = _normalize_tmux_title_for_drift(t_title)
+                    r_title_norm = _normalize_tmux_title_for_drift(r_title)
+                    tmux_appended_tag = bool(
+                        t_hint is None
                         and r_hint is not None
-                        and t_hint.session_token != r_hint.session_token
+                        and _extract_session_hint(trigger_win.raw_ax_title) is None
+                        and bool(getattr(resolved, "tmux_title_appended", False))
+                        and bool(resolved.tmux_pane)
+                        and not resolved.tty_ambiguous
+                        and not resolved.surface_id
+                        and bool(t_outer_norm)
+                        and r_title_norm.startswith(t_outer_norm + " ")
+                        and (
+                            not r_raw_ax
+                            or (
+                                _extract_session_hint(r_raw_ax) is None
+                                and _normalize_tmux_title_for_drift(r_raw_ax) == t_outer_norm
+                            )
+                        )
+                    )
+                    if not tmux_appended_tag and (
+                        t_hint is None or r_hint is None or t_hint.session_token != r_hint.session_token
                     ):
                         return True
-                elif t_hint is None or r_hint is None or t_hint.session_token != r_hint.session_token:
-                    return True
-            elif not skip_ghostty_surface_title:
-                norm_fn = (
-                    _normalize_tmux_title_for_drift
-                    if (trigger_win.tmux_pane or resolved.tmux_pane)
-                    else _normalize_title_for_drift
-                )
-                t_norm = norm_fn(t_title)
-                r_norm = norm_fn(r_title)
-                if t_norm and r_norm and t_norm != r_norm:
-                    if not (r_norm.startswith(t_norm + " ") or t_norm.startswith(r_norm + " ")):
-                        return True
+                else:
+                    norm_fn = (
+                        _normalize_tmux_title_for_drift
+                        if (trigger_win.tmux_pane or resolved.tmux_pane)
+                        else _normalize_title_for_drift
+                    )
+                    t_norm = norm_fn(t_title)
+                    r_norm = norm_fn(r_title)
+                    if t_norm and r_norm and t_norm != r_norm:
+                        if not (r_norm.startswith(t_norm + " ") or t_norm.startswith(r_norm + " ")):
+                            return True
         return False
 
     def resolve_foreground_window(self, window: ForegroundWindow | None = None) -> ForegroundWindow:
@@ -3249,8 +3457,8 @@ class MacOSPlatform(JsonlShimMixin):
                 if orig_title_fb and not cur_title_fb:
                     return True
                 if orig_title_fb and cur_title_fb:
-                    o_hint_fb = parse_window_title_hint(orig_title_fb)
-                    c_hint_fb = parse_window_title_hint(cur_title_fb)
+                    o_hint_fb = _extract_session_hint(orig_title_fb)
+                    c_hint_fb = _extract_session_hint(cur_title_fb)
                     if o_hint_fb is not None and c_hint_fb is not None:
                         return o_hint_fb.session_token != c_hint_fb.session_token
                     if _normalize_title_for_drift(orig_title_fb) != _normalize_title_for_drift(cur_title_fb):
@@ -3289,16 +3497,12 @@ class MacOSPlatform(JsonlShimMixin):
             and not origin.tmux_pane
             and (not current.tmux_pane or origin.tty_ambiguous)
         ):
-            orig_ax = parse_window_title_hint(origin.raw_ax_title)
-            cur_ax = parse_window_title_hint(current.raw_ax_title)
-            if orig_ax is not None and cur_ax is not None and orig_ax.session_token != cur_ax.session_token:
+            if _has_conflicting_session_token((origin.raw_ax_title,), (current.raw_ax_title,)):
                 return True
         if orig_tty and cur_tty:
             if orig_tty != cur_tty:
                 return True
-            o_hint = parse_window_title_hint(origin.title)
-            c_hint = parse_window_title_hint(current.title)
-            if o_hint is not None and c_hint is not None and o_hint.session_token != c_hint.session_token:
+            if _has_conflicting_session_token((origin.title,), (current.title,)):
                 return True
             if not origin.tmux_pane and current.tmux_pane and origin.title and current.title:
                 if _normalize_tmux_title_for_drift(origin.title) != _normalize_tmux_title_for_drift(current.title):
@@ -3323,8 +3527,8 @@ class MacOSPlatform(JsonlShimMixin):
         if (origin.process or origin.bundle_id) and origin.title and not current.title and current.hwnd <= 0 and not cur_tty:
             return True
         if (origin.process or origin.bundle_id) and origin.title and current.title:
-            o_hint = parse_window_title_hint(origin.title)
-            c_hint = parse_window_title_hint(current.title)
+            o_hint = _extract_session_hint(origin.title)
+            c_hint = _extract_session_hint(current.title)
             if o_hint is not None and c_hint is not None:
                 return o_hint.session_token != c_hint.session_token
             if _normalize_title_for_drift(origin.title) != _normalize_title_for_drift(current.title):
@@ -3427,6 +3631,7 @@ class MacOSPlatform(JsonlShimMixin):
         strict_tty: bool = False,
         deadline: float | None = None,
         ambiguous_out: list[bool] | None = None,
+        pane_title_out: list[str] | None = None,
     ) -> tuple[str, str]:
         if _is_ghostty_window_fallback(win) or _is_multi_instance_terminal_without_surface(win):
             return "", ""
@@ -3478,6 +3683,8 @@ class MacOSPlatform(JsonlShimMixin):
             if selected is not None:
                 client, pane = selected
                 if _tty_matches(client.client_tty, target_tty) and pane.pane_id:
+                    if pane_title_out is not None:
+                        pane_title_out.append(pane.pane_title or "")
                     return (pane.socket_path or client.socket_path), pane.pane_id
             return "", ""
         if (
@@ -3510,6 +3717,8 @@ class MacOSPlatform(JsonlShimMixin):
             if selected is not None:
                 client, pane = selected
                 if pane.pane_id:
+                    if pane_title_out is not None:
+                        pane_title_out.append(pane.pane_title or "")
                     return (pane.socket_path or client.socket_path or env_sock), pane.pane_id
         return "", ""
 
@@ -3524,10 +3733,24 @@ class MacOSPlatform(JsonlShimMixin):
         ):
             return win
         ambiguous_out: list[bool] = []
-        sock_path, pane_id = self._resolve_window_tmux_target(win, deadline=deadline, ambiguous_out=ambiguous_out)
+        pane_title_out: list[str] = []
+        if getattr(self._resolve_window_tmux_target, "__func__", None) is MacOSPlatform._resolve_window_tmux_target:
+            sock_path, pane_id = self._resolve_window_tmux_target(
+                win, deadline=deadline, ambiguous_out=ambiguous_out, pane_title_out=pane_title_out
+            )
+        else:
+            sock_path, pane_id = self._resolve_window_tmux_target(win, deadline=deadline, ambiguous_out=ambiguous_out)
         if not pane_id:
             return replace(win, tty_ambiguous=True) if ambiguous_out and not win.tty_ambiguous else win
-        return replace(win, tmux_socket=sock_path, tmux_pane=pane_id)
+        keep_appended = win.tmux_title_appended
+        if keep_appended and pane_title_out:
+            appended_hint = _extract_session_hint(win.title)
+            snap_hint = _extract_session_hint(pane_title_out[0])
+            if appended_hint is not None and (
+                snap_hint is None or snap_hint.session_token != appended_hint.session_token
+            ):
+                keep_appended = False
+        return replace(win, tmux_socket=sock_path, tmux_pane=pane_id, tmux_title_appended=keep_appended)
 
     def _try_deliver_attached_tmux(
         self,
@@ -3729,10 +3952,49 @@ class MacOSPlatform(JsonlShimMixin):
         on_direct_success: Callable[[str, str], PasteOutcome],
         on_fallback: Callable[[str, str], PasteOutcome],
         deadline: float | None = None,
+        origin_window: ForegroundWindow | None = None,
+        is_cancelled: Callable[[], bool] | None = None,
+        before_commit: Callable[[], bool] | None = None,
     ) -> PasteOutcome:
+        def _query_not_frontmost_process() -> str:
+            if (
+                getattr(self._query_frontmost_process_and_title, "__func__", None)
+                is MacOSPlatform._query_frontmost_process_and_title
+            ):
+                return self._query_frontmost_process_and_title(deadline=deadline)[0]
+            try:
+                return self._query_frontmost_process_and_title(deadline=deadline)[0]
+            except TypeError:
+                return self._query_frontmost_process_and_title()[0]
+
+        if is_cancelled is not None and is_cancelled():
+            return PasteOutcome(False, False, "cancelled", "Ghostty")
+        if (
+            origin_window is not None
+            and _extract_session_hint(origin_window.title, origin_window.raw_ax_title) is not None
+        ):
+            g_verdict, g_info = self._query_ghostty_terminal_ex(deadline=deadline)
+            if is_cancelled is not None and is_cancelled():
+                return PasteOutcome(False, False, "cancelled", "Ghostty")
+            if g_verdict == "not_frontmost":
+                cur_proc = _query_not_frontmost_process()
+                if is_cancelled is not None and is_cancelled():
+                    return PasteOutcome(False, False, "cancelled", "Ghostty")
+                return on_fallback("focus_changed", cur_proc)
+            if g_info is not None and (
+                g_info[0] != surface_id
+                or _has_conflicting_session_token(
+                    (origin_window.title, origin_window.raw_ax_title), (g_info[1],)
+                )
+            ):
+                return on_fallback("focus_changed", "Ghostty")
         osa_to = _remaining_fg_timeout(2.5, deadline)
         if osa_to is None:
             return on_fallback("osascript_unavailable", "Ghostty")
+        if is_cancelled is not None and is_cancelled():
+            return PasteOutcome(False, False, "cancelled", "Ghostty")
+        if before_commit is not None and not before_commit():
+            return PasteOutcome(False, False, "cancelled", "Ghostty")
         p = self._run_osascript(["-e", _GHOSTTY_INPUT_SCRIPT, "--", surface_id, text], timeout=osa_to)
         if p is None:
             return on_fallback("osascript_unavailable", "Ghostty")
@@ -3742,19 +4004,7 @@ class MacOSPlatform(JsonlShimMixin):
         verdict = p.stdout.strip()
         if verdict == "ok":
             return on_direct_success("ok", "Ghostty")
-        if verdict == "not_frontmost":
-            if (
-                getattr(self._query_frontmost_process_and_title, "__func__", None)
-                is MacOSPlatform._query_frontmost_process_and_title
-            ):
-                cur_proc = self._query_frontmost_process_and_title(deadline=deadline)[0]
-            else:
-                try:
-                    cur_proc = self._query_frontmost_process_and_title(deadline=deadline)[0]
-                except TypeError:
-                    cur_proc = self._query_frontmost_process_and_title()[0]
-        else:
-            cur_proc = "Ghostty"
+        cur_proc = _query_not_frontmost_process() if verdict == "not_frontmost" else "Ghostty"
         return on_fallback("focus_changed", cur_proc)
 
     def _shim_supports_paste_clip(self) -> bool:
@@ -4167,6 +4417,20 @@ class MacOSPlatform(JsonlShimMixin):
         if origin_window is not None and origin_window.origin_drifted:
             return _fallback_to_clipboard("focus_changed", origin_window.process or "")
         if origin_window is not None and origin_window.surface_id and not origin_window.tmux_pane:
+            if (
+                getattr(self._deliver_to_ghostty_surface, "__func__", None)
+                is MacOSPlatform._deliver_to_ghostty_surface
+            ):
+                return self._deliver_to_ghostty_surface(
+                    text,
+                    origin_window.surface_id,
+                    on_direct_success=_direct_success,
+                    on_fallback=_fallback_to_clipboard,
+                    deadline=pre_hold_deadline,
+                    origin_window=origin_window,
+                    is_cancelled=cancelled_fn,
+                    before_commit=_confirm_commit,
+                )
             if not _confirm_commit():
                 return PasteOutcome(False, False, "cancelled", "Ghostty")
             return self._deliver_to_ghostty_surface(
@@ -4584,13 +4848,8 @@ class MacOSPlatform(JsonlShimMixin):
         if time.monotonic() >= eff_dl:
             return "aborted"
         is_ghostty_only = (not orig_pane) and is_ghostty_app(origin_win.process, orig_bundle)
-        orig_hint = parse_window_title_hint(origin_win.title) or parse_window_title_hint(origin_win.raw_ax_title)
-
-        def _session_token_drifted(cur_title: str, fallback_title: str = "") -> bool:
-            if orig_hint is None:
-                return False
-            cur_hint = parse_window_title_hint(cur_title) or parse_window_title_hint(fallback_title)
-            return cur_hint is not None and cur_hint.session_token != orig_hint.session_token
+        orig_titles = (origin_win.title, origin_win.raw_ax_title)
+        orig_hint = _extract_session_hint(*orig_titles)
 
         def _final_probe_ok(*, want_title_for_hwnd: int = 0) -> DeferredProbeResult | None:
             if _aborted() or (rem := eff_dl - time.monotonic()) <= 0.05:
@@ -4640,7 +4899,7 @@ class MacOSPlatform(JsonlShimMixin):
                     return "aborted", "", ""
                 if not re_pane or re_pane != orig_pane or not re_sock or not _same_tmux_server(orig_sock, re_sock):
                     return "wrong_target", "", ""
-                if _session_token_drifted(fresh_fg.title, fresh_fg.raw_ax_title):
+                if _has_conflicting_session_token(orig_titles, (fresh_fg.title, fresh_fg.raw_ax_title)):
                     return "aborted", "", ""
                 return "ok", re_sock, re_pane
 
@@ -4673,14 +4932,14 @@ class MacOSPlatform(JsonlShimMixin):
                 if g_info[0] != orig_surface:
                     return "wrong_target"
                 ghostty_live_title = g_info[1]
-                if parse_window_title_hint(ghostty_live_title) is None:
+                if _extract_session_hint(ghostty_live_title) is None:
                     need_ax_title = True
-                elif _session_token_drifted(ghostty_live_title):
+                elif _has_conflicting_session_token(orig_titles, (ghostty_live_title,)):
                     return "aborted"
             probe = _final_probe_ok(want_title_for_hwnd=origin_win.hwnd if need_ax_title else 0)
             if (
                 probe is None
-                or (need_ax_title and _session_token_drifted(ghostty_live_title, probe.title))
+                or (need_ax_title and _has_conflicting_session_token(orig_titles, (ghostty_live_title, probe.title)))
                 or (osa_to := step_timeout(cap_sec, eff_dl, min_sec=0.2)) is None
             ):
                 return "aborted"
