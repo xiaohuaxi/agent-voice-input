@@ -1531,10 +1531,27 @@ func runSelfCheck() -> Int32 {
             try check(shouldProbeAxTitle(bundleId: "", appInstances: 1), "empty bundleId probes AXTitle")
             try check(isGhosttyBundleId("com.mitchellh.ghostty") && isGhosttyBundleId(" COM.MITCHELLH.GHOSTTY "), "isGhosttyBundleId matches case-insensitively")
             try check(!isGhosttyBundleId("com.apple.Terminal") && !isGhosttyBundleId(""), "isGhosttyBundleId rejects non-ghostty bundleIds")
-            try check(runningInstanceCount(bundleId: "") == 0, "empty bundleId skips runningInstanceCount enumeration")
-            try check(runningInstanceCount(bundleId: "com.apple.Terminal") == 0, "non-ghostty bundleId skips runningInstanceCount enumeration")
-            try check(runningInstanceCount(bundleId: "com.mitchellh.ghostty", allowProbe: false) == 0, "allowProbe=false skips ghostty runningInstanceCount enumeration")
-            try check(runningInstanceCount(bundleId: "com.mitchellh.ghostty") >= 0, "ghostty runningInstanceCount returns non-negative count")
+            var queriedInstanceBundles: [String] = []
+            let fakeCountProvider: (String) -> Int = { bid in
+                queriedInstanceBundles.append(bid)
+                switch bid {
+                case "com.mitchellh.ghostty": return 2
+                case "com.apple.Terminal": return 3
+                case "com.googlecode.iterm2": return 4
+                default: return 99
+                }
+            }
+            try check(runningInstanceCount(bundleId: "", countProvider: fakeCountProvider) == 0, "empty bundleId skips runningInstanceCount enumeration")
+            try check(runningInstanceCount(bundleId: "com.apple.Safari", countProvider: fakeCountProvider) == 0, "non-counted bundleId skips runningInstanceCount enumeration")
+            try check(runningInstanceCount(bundleId: "com.mitchellh.ghostty", allowProbe: false, countProvider: fakeCountProvider) == 0, "allowProbe=false skips ghostty runningInstanceCount enumeration")
+            try check(runningInstanceCount(bundleId: "com.apple.Terminal", allowProbe: false, countProvider: fakeCountProvider) == 0, "allowProbe=false skips Terminal runningInstanceCount enumeration")
+            try check(runningInstanceCount(bundleId: "com.googlecode.iterm2", allowProbe: false, countProvider: fakeCountProvider) == 0, "allowProbe=false skips iTerm2 runningInstanceCount enumeration")
+            try check(queriedInstanceBundles.isEmpty, "skipped/non-counted runningInstanceCount never invokes provider")
+            try check(runningInstanceCount(bundleId: " COM.MITCHELLH.GHOSTTY ", countProvider: fakeCountProvider) == 2, "ghostty runningInstanceCount passes canonical bundleId and returns count")
+            try check(runningInstanceCount(bundleId: "com.apple.terminal", countProvider: fakeCountProvider) == 3, "Terminal runningInstanceCount maps lowercase input to canonical com.apple.Terminal")
+            try check(runningInstanceCount(bundleId: "COM.GOOGLECODE.ITERM2", countProvider: fakeCountProvider) == 4, "iTerm2 runningInstanceCount passes canonical com.googlecode.iterm2")
+            try check(queriedInstanceBundles == ["com.mitchellh.ghostty", "com.apple.Terminal", "com.googlecode.iterm2"], "runningInstanceCount queries exact canonical bundleIds for all three terminals")
+            try check(runningInstanceCount(bundleId: "com.mitchellh.ghostty") >= 0 && runningInstanceCount(bundleId: "com.apple.Terminal") >= 0 && runningInstanceCount(bundleId: "com.googlecode.iterm2") >= 0, "live runningInstanceCount returns non-negative counts for all three terminals")
             let multiGhosttyDrifted = queryFrontWindowMetadata(
                 pid: 4242,
                 bundleId: "com.mitchellh.ghostty",

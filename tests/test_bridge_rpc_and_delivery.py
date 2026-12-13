@@ -418,10 +418,10 @@ class TestMacOSPasteDeadlineTmuxAndNoTls(unittest.TestCase):
 
     def test_macos_tmux_paste_timeout_unknown_never_falls_through_to_cmd_v(self) -> None:
         with tempfile.TemporaryDirectory() as td:
-            # Case 1: TMUX env branch (with AND without origin_window)
+            # Case 1: Unscoped TMUX env branch (no explicit TTY, single/unknown instance)
             env_tmux = {"HOME": td, "TMUX": "/tmp/fake-tmux,123,0", "AGENT_VOICE_INPUT_SWIFTC": "none"}
             plat1 = MacOSPlatform(Config(), env=env_tmux, cache_dir=Path(td) / "c1")
-            fg_term = ForegroundWindow(hwnd=55, process="Terminal", title="zsh", bundle_id="com.apple.Terminal", pid=500, tty="/dev/ttys001")
+            fg_term = ForegroundWindow(hwnd=55, process="Terminal", title="zsh", bundle_id="com.apple.Terminal", pid=500, tty="")
             plat1._query_paste_foreground_window = lambda deadline=None: fg_term  # type: ignore[method-assign]
             plat1._resolve_tmux_exe = lambda: "/opt/homebrew/bin/tmux"  # type: ignore[method-assign]
             cmd_v_called = [0]
@@ -446,6 +446,9 @@ class TestMacOSPasteDeadlineTmuxAndNoTls(unittest.TestCase):
             self.assertIsNotNone(seen_deadlines[0], "deliver_via_tmux_buffer must receive a monotonic deadline")
 
             # Case 2: Attached tmux branch without origin_window (no TMUX env var)
+            fg_term_attached = ForegroundWindow(
+                hwnd=55, process="Terminal", title="zsh", bundle_id="com.apple.Terminal", pid=500, tty="/dev/ttys001"
+            )
             snap = TmuxServerSnapshot(
                 clients=(
                     TmuxClientInfo(
@@ -478,7 +481,7 @@ class TestMacOSPasteDeadlineTmuxAndNoTls(unittest.TestCase):
                 cache_dir=Path(td) / "c2",
                 tmux_probe_fn=lambda: snap,
             )
-            plat2._query_paste_foreground_window = lambda deadline=None: fg_term  # type: ignore[method-assign]
+            plat2._query_paste_foreground_window = lambda deadline=None: fg_term_attached  # type: ignore[method-assign]
             plat2._resolve_tmux_exe = lambda: "/opt/homebrew/bin/tmux"  # type: ignore[method-assign]
             plat2._post_cmd_v = lambda **kw: (cmd_v_called.__setitem__(0, cmd_v_called[0] + 1), (True, "ok", "Terminal"))[1]  # type: ignore[method-assign]
             plat2._copy_to_clipboard = lambda _t: (pbcopy_called.__setitem__(0, pbcopy_called[0] + 1), True)[1]  # type: ignore[method-assign]

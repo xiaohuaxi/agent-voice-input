@@ -249,6 +249,7 @@ class TestV100AuditFixes(unittest.TestCase):
                 seq_id: int,
                 target_pane: str = "",
                 tmux_env: Any = None,
+                **_kw: Any,
             ) -> bool:
                 del cmd_prefix, seq_id, tmux_env
                 tmux_deliveries.append((target_pane, text))
@@ -1216,7 +1217,7 @@ class TestV100AuditFixes(unittest.TestCase):
                 ), mock.patch.object(
                     plat,
                     "_deliver_via_tmux_buffer",
-                    side_effect=lambda pfx, txt, *, seq_id, target_pane="", tmux_env=None: (
+                    side_effect=lambda pfx, txt, *, seq_id, target_pane="", tmux_env=None, **_kw: (
                         tmux_deliveries.append((target_pane, txt)),
                         True,
                     )[1],
@@ -1902,7 +1903,7 @@ class TestV100AuditFixes(unittest.TestCase):
                 ), mock.patch.object(
                     plat,
                     "_deliver_via_tmux_buffer",
-                    side_effect=lambda pfx, txt, *, seq_id, target_pane="", tmux_env=None: (
+                    side_effect=lambda pfx, txt, *, seq_id, target_pane="", tmux_env=None, **_kw: (
                         tmux_deliveries.append((target_pane, txt)),
                         True,
                     )[1],

@@ -152,7 +152,7 @@ from .platform_common import (
     PasteOutcome,
 )
 from .platform_linux import LinuxPlatform, validate_linux_desktop_session
-from .platform_macos import MacOSPlatform, is_ghostty_app
+from .platform_macos import MacOSPlatform
 from .platform_wsl import WslPlatform, is_wsl
 from .refiner import create_refiner
 from .refiner_core import BaseRefiner, RefinerResult
@@ -1495,54 +1495,13 @@ class VoiceInputDaemon:
             return ForegroundWindow(origin_drifted=True)
         dl = deadline_after(max(0.05, float(timeout_sec)), clock=time.monotonic)
         try:
-            get_fg = getattr(self.platform, "get_foreground_window", None)
-            if (
-                isinstance(self.platform, MacOSPlatform)
-                and getattr(get_fg, "__func__", None) is MacOSPlatform.get_foreground_window
-                and getattr(
-                    self.platform._query_frontmost_process_and_title, "__func__", None
-                )
-                is MacOSPlatform._query_frontmost_process_and_title
-            ):
-                probe = self.platform._query_frontmost_probe(
-                    deadline=dl,
-                    cancel_token=cancel_token,
-                )
-                if cancel_token is not None and cancel_token.is_cancelled():
-                    return ForegroundWindow(origin_drifted=True)
-                if is_ghostty_app(probe.process, probe.bundle_id):
-                    sampled = self.platform._resolve_ghostty_window(
-                        app_hwnd=probe.hwnd,
-                        app_name=probe.process,
-                        win_title=probe.title,
-                        bundle_id=probe.bundle_id,
-                        app_pid=probe.pid,
-                        from_shim=probe.from_shim,
-                        ax_trusted=probe.ax_trusted,
-                        app_instances=probe.app_instances,
-                        deadline=dl,
-                        cancel_token=cancel_token,
-                        lightweight_origin=True,
-                        document=probe.document,
-                        page_url=probe.page_url,
-                        raw_ax_title=probe.raw_ax_title,
-                    )
-                else:
-                    sampled = ForegroundWindow(
-                        probe.hwnd,
-                        probe.process,
-                        probe.title,
-                        probe.bundle_id,
-                        pid=probe.pid,
-                        document=probe.document,
-                        page_url=probe.page_url,
-                        ax_trusted=probe.ax_trusted,
-                        app_instances=probe.app_instances,
-                        raw_ax_title=probe.raw_ax_title,
-                    )
+            capture_lw = getattr(self.platform, "capture_lightweight_origin", None)
+            if callable(capture_lw):
+                sampled = capture_lw(deadline=dl, cancel_token=cancel_token)
             elif (
                 isinstance(self.platform, WslPlatform)
-                and getattr(get_fg, "__func__", None) is WslPlatform.get_foreground_window
+                and getattr(getattr(self.platform, "get_foreground_window", None), "__func__", None)
+                is WslPlatform.get_foreground_window
             ):
                 sampled = self.platform.get_foreground_window(
                     deadline=dl,
@@ -1554,14 +1513,6 @@ class VoiceInputDaemon:
             return ForegroundWindow(origin_drifted=True)
         if sampled is None or sampled.origin_drifted or not _has_window_identity(sampled):
             return ForegroundWindow(origin_drifted=True)
-        if (
-            isinstance(self.platform, MacOSPlatform)
-            and is_ghostty_app(sampled.process, sampled.bundle_id)
-            and not sampled.surface_id
-            and not sampled.tmux_pane
-            and not sampled.ghostty_window_fallback
-        ):
-            return replace(sampled, origin_drifted=True)
         return sampled
 
     @staticmethod

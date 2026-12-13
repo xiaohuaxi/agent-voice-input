@@ -22,10 +22,25 @@ def _normalize_external_reason(reason: str, default: str) -> str:
     return "manual_cancel" if clean == "cancel" else clean
 
 
+def is_deferred_target_multi_instance(
+    origin_win: ForegroundWindow,
+    *,
+    current_bundle_id: str = "",
+    current_app_instances: int = 0,
+) -> bool:
+    """Return True iff the deferred target app is known to have multiple running instances."""
+    if origin_win.app_instances > 1:
+        return True
+    orig_bundle = (origin_win.bundle_id or "").strip().lower()
+    cur_bundle = (current_bundle_id or "").strip().lower()
+    return bool(orig_bundle and cur_bundle == orig_bundle and current_app_instances > 1)
+
+
 def is_deferred_paste_eligible(origin_win: ForegroundWindow, *, platform_kind: str) -> bool:
     """Return True iff ``origin_win`` matches the macOS Ghostty / tmux direct-paste allowlist."""
     if (platform_kind != "macos" or origin_win.origin_drifted or origin_win.tty_ambiguous
-            or origin_win.ghostty_window_fallback or origin_win.hwnd <= 0):
+            or origin_win.ghostty_window_fallback or origin_win.hwnd <= 0
+            or is_deferred_target_multi_instance(origin_win)):
         return False
     bid = (origin_win.bundle_id or "").strip().lower()
     if not bid:
@@ -40,7 +55,7 @@ def is_deferred_paste_eligible(origin_win: ForegroundWindow, *, platform_kind: s
     if orig_pane:
         return bool(orig_sock)
     if (origin_win.surface_id or "").strip() and (bid == GHOSTTY_BUNDLE_ID or proc == "ghostty"):
-        return origin_win.app_instances <= 1
+        return True
     return False
 
 
@@ -116,7 +131,11 @@ class DeferredPasteController:
         if not probe.key_count_available or probe.key_down_count is None:
             return "key_count_unavailable"
         orig_bundle = slot.origin_win.bundle_id.strip().lower()
-        if not (slot.origin_win.tmux_pane or "").strip() and orig_bundle == GHOSTTY_BUNDLE_ID and probe.app_instances > 1:
+        if is_deferred_target_multi_instance(
+            slot.origin_win,
+            current_bundle_id=probe.bundle_id,
+            current_app_instances=probe.app_instances,
+        ):
             return "multi_instance"
         if not check_target:
             return None
@@ -236,7 +255,11 @@ class DeferredPasteController:
             return False
         if paste_shortcut_seq is not None and probe.paste_shortcut_seq != paste_shortcut_seq:
             return False
-        if not (origin_win.tmux_pane or "").strip() and orig_bundle == GHOSTTY_BUNDLE_ID and probe.app_instances > 1:
+        if is_deferred_target_multi_instance(
+            origin_win,
+            current_bundle_id=probe.bundle_id,
+            current_app_instances=probe.app_instances,
+        ):
             return False
         orig_ax_title = normalize_title_for_drift(origin_win.raw_ax_title or "")
         if probe.bundle_id.lower() != orig_bundle or probe.hwnd != origin_win.hwnd:

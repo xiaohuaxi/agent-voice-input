@@ -6988,6 +6988,432 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
             finally:
                 plat.close()
 
+    def test_capture_lightweight_origin_cancel_multi_instance_and_stub_compat(self) -> None:
+        from agent_voice_input.cancel import CancelToken
+
+        with tempfile.TemporaryDirectory() as td:
+            env = {"HOME": td, "AGENT_VOICE_INPUT_SWIFTC": "none"}
+            plat = MacOSPlatform(Config(), env=env, cache_dir=Path(td))
+            try:
+                # 1) Pre-cancelled token returns drifted without probing
+                tok_pre = CancelToken()
+                tok_pre.cancel()
+                with mock.patch.object(plat, "_query_frontmost_probe", side_effect=AssertionError("must not probe")):
+                    self.assertTrue(plat.capture_lightweight_origin(cancel_token=tok_pre).origin_drifted)
+
+                # 2) Post-probe cancellation returns drifted before Ghostty resolution
+                tok_post = CancelToken()
+
+                def _probe_and_cancel(*, deadline=None, cancel_token=None):
+                    del deadline, cancel_token
+                    tok_post.cancel()
+                    return _FrontmostProbeResult("Ghostty", GHOSTTY_BUNDLE_ID, "zsh", 901, 101, True, True, app_instances=1)
+
+                with (
+                    mock.patch.object(plat, "_query_frontmost_probe", side_effect=_probe_and_cancel),
+                    mock.patch.object(plat, "_resolve_ghostty_window", side_effect=AssertionError("must not resolve")),
+                ):
+                    self.assertTrue(plat.capture_lightweight_origin(cancel_token=tok_post).origin_drifted)
+
+                # 3) Multi-instance Terminal.app & iTerm2 preserve app_instances and set tty_ambiguous=True
+                for proc, bid in (("Terminal", APPLE_TERMINAL_BUNDLE_ID), ("iTerm2", "com.googlecode.iterm2")):
+                    p_multi = _FrontmostProbeResult(proc, bid, "zsh", 701, 88, True, True, app_instances=2)
+                    with mock.patch.object(plat, "_query_frontmost_probe", return_value=p_multi):
+                        w = plat.capture_lightweight_origin()
+                    self.assertFalse(w.origin_drifted)
+                    self.assertEqual(w.app_instances, 2)
+                    self.assertTrue(w.tty_ambiguous)
+
+                # 4) Overridden get_foreground_window stub stays compatible and still drifts unsurfaced Ghostty
+                stub_ghostty = ForegroundWindow(101, "Ghostty", "zsh", GHOSTTY_BUNDLE_ID, pid=901, app_instances=1)
+                with mock.patch.object(plat, "get_foreground_window", return_value=stub_ghostty):
+                    w_stub = plat.capture_lightweight_origin()
+                self.assertTrue(w_stub.origin_drifted)
+                self.assertEqual(w_stub.process, "Ghostty")
+            finally:
+                plat.close()
+
+    def test_tmux_buffer_delivery_no_typeerror_retry_and_cmd_env_helper(self) -> None:
+        from agent_voice_input._tmux import TmuxBufferDeliveryResult
+
+        with tempfile.TemporaryDirectory() as td:
+            env = {"HOME": td, "TMUX": "/tmp/env-sock,1,0", "TMUX_PANE": "%9", "AGENT_VOICE_INPUT_SWIFTC": "none"}
+            plat = MacOSPlatform(Config(), env=env, cache_dir=Path(td))
+            try:
+                # 1) Real internal TypeError propagates immediately with call_count == 1 (never retried!)
+                calls = [0]
+
+                def _boom(*args, **kw):
+                    del args, kw
+                    calls[0] += 1
+                    raise TypeError("internal delivery bug")
+
+                with mock.patch.object(plat, "_deliver_via_tmux_buffer", side_effect=_boom):
+                    with self.assertRaisesRegex(TypeError, "internal delivery bug"):
+                        plat._invoke_tmux_buffer_delivery(
+                            ["tmux"], "hi", seq_id=1, target_pane="%1", tmux_env={}, pre_paste_check=lambda: True
+                        )
+                self.assertEqual(calls[0], 1)
+
+                # 2) pre_paste_check=False forwards to deliver_via_tmux_buffer: skips paste-buffer & cleans buffer
+                ran_cmds: list[list[str]] = []
+
+                def _fake_run(cmd, **_kw):
+                    ran_cmds.append(list(cmd))
+                    return subprocess.CompletedProcess(cmd, 0, "", "")
+
+                with mock.patch("agent_voice_input.platform_macos.subprocess.run", side_effect=_fake_run):
+                    res = plat._invoke_tmux_buffer_delivery(
+                        ["tmux", "-S", "/tmp/s"], "hello", seq_id=2, target_pane="%2",
+                        tmux_env={"HOME": td}, pre_paste_check=lambda: False,
+                    )
+                self.assertIsInstance(res, TmuxBufferDeliveryResult)
+                self.assertFalse(res.ok)
+                self.assertTrue(any("load-buffer" in c for c in ran_cmds))
+                self.assertFalse(any("paste-buffer" in c for c in ran_cmds))
+                self.assertTrue(any("delete-buffer" in c for c in ran_cmds))
+
+                # 3) _build_tmux_delivery_cmd_and_env preserves strip_tmux_env across all 3 paths
+                from agent_voice_input._tmux import preferred_tmux_socket_arg
+
+                exp_sock = preferred_tmux_socket_arg("/tmp/s")
+                cmd1, env1 = plat._build_tmux_delivery_cmd_and_env("/usr/bin/tmux", socket_path="/tmp/s", strip_tmux_env=True)
+                self.assertEqual(cmd1, ["/usr/bin/tmux", "-S", exp_sock])
+                self.assertNotIn("TMUX", env1)
+                self.assertNotIn("TMUX_PANE", env1)
+
+                cmd2, env2 = plat._build_tmux_delivery_cmd_and_env("/usr/bin/tmux", socket_path="", strip_tmux_env=False)
+                self.assertEqual(cmd2, ["/usr/bin/tmux"])
+                self.assertEqual(env2.get("TMUX"), "/tmp/env-sock,1,0")
+                self.assertNotIn("TMUX_PANE", env2)
+
+                cmd3, env3 = plat._build_tmux_delivery_cmd_and_env("/usr/bin/tmux", socket_path="/tmp/s", strip_tmux_env=False)
+                self.assertEqual(cmd3, ["/usr/bin/tmux", "-S", exp_sock])
+                self.assertNotIn("TMUX", env3)
+                self.assertNotIn("TMUX_PANE", env3)
+            finally:
+                plat.close()
+
+    def test_terminal_and_iterm2_multi_instance_isolation_and_window_guard(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            env = {"HOME": td, "TMUX": "/tmp/env-sock,1,0", "AGENT_VOICE_INPUT_SWIFTC": "none"}
+            plat = MacOSPlatform(Config(), env=env, cache_dir=Path(td))
+            try:
+                # 1) Multi-instance Terminal.app & iTerm2 skip AppleScript & $TMUX title append, set tty_ambiguous=True
+                for proc, bid in (("Terminal", APPLE_TERMINAL_BUNDLE_ID), ("iTerm2", "com.googlecode.iterm2")):
+                    hint_multi = ForegroundWindow(88, proc, "zsh", bid, pid=701, ax_trusted=True, app_instances=2)
+                    with (
+                        mock.patch.object(plat, "_query_apple_terminal", side_effect=AssertionError("must skip AppleScript")),
+                        mock.patch.object(plat, "_query_iterm2_terminal", side_effect=AssertionError("must skip AppleScript")),
+                        mock.patch.object(plat, "_resolve_tmux_exe", side_effect=AssertionError("must skip tmux")),
+                    ):
+                        fg = plat.get_foreground_window(hint=hint_multi)
+                    self.assertTrue(fg.tty_ambiguous)
+                    self.assertEqual(fg.app_instances, 2)
+                    self.assertEqual(fg.tty, "")
+
+                    # resolve_foreground_window strips stale tty/tmux_pane and marks tty_ambiguous=True
+                    stale = ForegroundWindow(
+                        88, proc, "zsh", bid, tty="/dev/ttys001", pid=701,
+                        tmux_socket="/tmp/s", tmux_pane="%1", app_instances=2,
+                    )
+                    res_stale = plat.resolve_foreground_window(stale)
+                    self.assertEqual(res_stale.tty, "")
+                    self.assertEqual(res_stale.tmux_pane, "")
+                    self.assertTrue(res_stale.tty_ambiguous)
+
+                # 2) saw_other_panel / windowless_shim set tty_ambiguous=True; plain Automation failure stays False
+                hint_panel = ForegroundWindow(88, "Terminal", "Settings", APPLE_TERMINAL_BUNDLE_ID, pid=701, ax_trusted=True, app_instances=1)
+                with (
+                    mock.patch.object(plat, "_query_apple_terminal", return_value=(77, "zsh", "/dev/ttys001", "zsh")),
+                    mock.patch.object(plat, "_resolve_tmux_exe", side_effect=AssertionError("other panel skips tmux")),
+                ):
+                    fg_panel = plat.get_foreground_window(hint=hint_panel)
+                self.assertTrue(fg_panel.tty_ambiguous)
+
+                hint_auto_fail = ForegroundWindow(88, "Terminal", "zsh", APPLE_TERMINAL_BUNDLE_ID, pid=701, ax_trusted=True, app_instances=1)
+                with (
+                    mock.patch.object(plat, "_query_apple_terminal", return_value=None),
+                    mock.patch.object(plat, "_resolve_tmux_exe", return_value=""),
+                ):
+                    fg_auto = plat.get_foreground_window(hint=hint_auto_fail)
+                self.assertFalse(fg_auto.tty_ambiguous)
+
+                # 3) _is_focus_drifted symmetric positive hwnd + positive GUI pid guard (both directions)
+                m_ok = ForegroundWindow(88, "Terminal", "zsh", APPLE_TERMINAL_BUNDLE_ID, pid=701, app_instances=2, tty_ambiguous=True)
+                s_ok = ForegroundWindow(88, "Terminal", "zsh", APPLE_TERMINAL_BUNDLE_ID, pid=701, app_instances=1)
+                s_bad_pid = ForegroundWindow(88, "Terminal", "zsh", APPLE_TERMINAL_BUNDLE_ID, pid=702, app_instances=1)
+                s_zero_pid = ForegroundWindow(88, "Terminal", "zsh", APPLE_TERMINAL_BUNDLE_ID, pid=0, app_instances=1)
+                s_zero_hwnd = ForegroundWindow(0, "Terminal", "zsh", APPLE_TERMINAL_BUNDLE_ID, pid=701, app_instances=1)
+                self.assertFalse(plat._is_focus_drifted(m_ok, s_ok))
+                self.assertFalse(plat._is_focus_drifted(s_ok, m_ok))
+                self.assertTrue(plat._is_focus_drifted(m_ok, s_bad_pid))
+                self.assertTrue(plat._is_focus_drifted(s_bad_pid, m_ok))
+                self.assertTrue(plat._is_focus_drifted(m_ok, s_zero_pid))
+                self.assertTrue(plat._is_focus_drifted(s_zero_pid, m_ok))
+                self.assertTrue(plat._is_focus_drifted(m_ok, s_zero_hwnd))
+
+                # 4) Single -> multi transition during key-hold wait recomputes window guard & falls back cleanly on shim loss
+                fg_seq = [s_ok, m_ok]
+                key_states = [True, False]
+                copied: list[str] = []
+                shim_online = [True]
+                plat._shim_caps = {"paste_clip"}
+                plat._flush_shim_events = lambda timeout_sec=0.05: True  # type: ignore[method-assign]
+                plat._has_managed_shim = lambda: shim_online[0]  # type: ignore[method-assign]
+
+                def _next_fg(deadline=None):
+                    del deadline
+                    win = fg_seq.pop(0)
+                    if not fg_seq:
+                        shim_online[0] = False  # shim drops right after post-hold recheck sees multi-instance
+                    return win
+
+                with (
+                    mock.patch.object(plat, "_call_query_paste_foreground_window", side_effect=_next_fg),
+                    mock.patch.object(plat, "_poll_shim_key_state", side_effect=lambda **_kw: key_states.pop(0)),
+                    mock.patch.object(plat, "_resolve_tmux_exe", return_value=""),
+                    mock.patch.object(plat, "_copy_to_clipboard", side_effect=lambda t: (copied.append(t), True)[1]),
+                    mock.patch.object(plat, "_run_osascript", side_effect=AssertionError("must NEVER use unguarded System Events")),
+                    mock.patch("agent_voice_input.platform_macos.sleep_cooperative", return_value=None),
+                ):
+                    out = plat.deliver_text("guarded", seq_id=10, origin_window=s_ok)
+                self.assertFalse(out.pasted)
+                self.assertTrue(out.clipboard)
+                self.assertEqual(out.reason, "shim_unavailable")
+                self.assertEqual(copied, ["guarded"])
+
+                # 5) Multi-instance with expect_hwnd <= 0 (origin=None, fg.hwnd=0) falls back to clipboard (6-line precheck)
+                copied2: list[str] = []
+                fg_multi_zero = ForegroundWindow(0, "Terminal", "zsh", APPLE_TERMINAL_BUNDLE_ID, pid=701, app_instances=2, tty_ambiguous=True)
+                plat._has_managed_shim = lambda: True  # type: ignore[method-assign]
+                with (
+                    mock.patch.object(plat, "_call_query_paste_foreground_window", return_value=fg_multi_zero),
+                    mock.patch.object(plat, "_poll_shim_key_state", return_value=False),
+                    mock.patch.object(plat, "_copy_via_shim_clip", side_effect=lambda t, **_kw: (copied2.append(t), (True, "clipboard_only", 9, 1, 0))[1]),
+                    mock.patch.object(plat, "_deliver_cmd_v_via_shim_clip", side_effect=AssertionError("must not paste without expect_hwnd")),
+                ):
+                    out_zero = plat.deliver_text("no-hwnd", seq_id=11, origin_window=None)
+                self.assertFalse(out_zero.pasted)
+                self.assertTrue(out_zero.clipboard)
+                self.assertEqual(out_zero.reason, "focus_changed")
+                self.assertEqual(copied2, ["no-hwnd"])
+            finally:
+                plat.close()
+
+    def test_unscoped_env_tmux_boundary_and_raw_ax_cross_guard(self) -> None:
+        from agent_voice_input._tmux import TmuxClientInfo, TmuxPaneInfo, TmuxServerSnapshot
+        from agent_voice_input.session_ctx import SessionTracker
+
+        with tempfile.TemporaryDirectory() as td:
+            env = {"HOME": td, "TMUX": "/tmp/bg-tmux,123,0", "AGENT_VOICE_INPUT_SWIFTC": "none"}
+            snap = TmuxServerSnapshot(
+                clients=(
+                    TmuxClientInfo(
+                        session_id="$1",
+                        window_id="@1",
+                        pane_id="%1",
+                        client_tty="/dev/ttys001",
+                        client_pid=601,
+                        focused=True,
+                        socket_path="/tmp/bg-tmux",
+                    ),
+                ),
+                panes=(
+                    TmuxPaneInfo(
+                        pane_id="%1",
+                        session_id="$1",
+                        window_id="@1",
+                        window_active=True,
+                        pane_active=True,
+                        pane_pid=602,
+                        pane_tty="/dev/ttys002",
+                        socket_path="/tmp/bg-tmux",
+                        current_path="/tmp",
+                        pane_title="claude [#aaaa1111]",
+                    ),
+                ),
+            )
+            plat = MacOSPlatform(Config(), env=env, cache_dir=Path(td), tmux_probe_fn=lambda: snap)
+            try:
+                # 1) Explicit TTY in tmux with fixed outer title: _append_tmux_pane_title preserved -> A->B detected as focus_changed
+                orig_in_tmux = ForegroundWindow(
+                    55, "Terminal", "my-work claude [#aaaa1111]", APPLE_TERMINAL_BUNDLE_ID,
+                    tty="/dev/ttys001", pid=500, tmux_socket="/tmp/bg-tmux", tmux_pane="%1", raw_ax_title="my-work",
+                )
+                cur_in_tmux_b = ForegroundWindow(
+                    55, "Terminal", "my-work claude [#bbbb2222]", APPLE_TERMINAL_BUNDLE_ID,
+                    tty="/dev/ttys001", pid=500, tmux_socket="/tmp/bg-tmux", tmux_pane="%1", raw_ax_title="my-work",
+                )
+                self.assertTrue(plat._is_focus_drifted(orig_in_tmux, cur_in_tmux_b))
+                self.assertFalse(plat._is_focus_drifted(orig_in_tmux, orig_in_tmux))
+
+                # 2) Explicit TTY plain shell + background $TMUX -> NO unscoped paste-buffer, falls through to Cmd+V
+                plain_fg = ForegroundWindow(
+                    55, "Terminal", "zsh", APPLE_TERMINAL_BUNDLE_ID,
+                    tty="/dev/ttys099", pid=500, raw_ax_title="zsh",
+                )
+                posted = [0]
+                with (
+                    mock.patch.object(plat, "_call_query_paste_foreground_window", return_value=plain_fg),
+                    mock.patch.object(plat, "_resolve_tmux_exe", return_value="/usr/bin/tmux"),
+                    mock.patch.object(plat, "_invoke_tmux_buffer_delivery", side_effect=AssertionError("must not blind-paste into $TMUX")),
+                    mock.patch.object(plat, "_copy_to_clipboard", return_value=True),
+                    mock.patch.object(plat, "_post_cmd_v", side_effect=lambda **_kw: (posted.__setitem__(0, posted[0] + 1), (True, "ok", "Terminal"))[1]),
+                ):
+                    out_plain = plat.deliver_text("plain shell text", seq_id=20, origin_window=plain_fg)
+                self.assertTrue(out_plain.pasted)
+                self.assertEqual(posted[0], 1)
+
+                # 3) Plain non-tmux TTY A->B while inherited $TMUX pane title C stays constant -> 5-line raw_ax_title cross-guard
+                orig_ax_a = ForegroundWindow(
+                    55, "Terminal", "claude [#aaaa1111] claude [#cccccccc]", APPLE_TERMINAL_BUNDLE_ID,
+                    tty="/dev/ttys099", pid=500, raw_ax_title="claude [#aaaa1111]",
+                )
+                cur_ax_b = ForegroundWindow(
+                    55, "Terminal", "claude [#bbbb2222] claude [#cccccccc]", APPLE_TERMINAL_BUNDLE_ID,
+                    tty="/dev/ttys099", pid=500, raw_ax_title="claude [#bbbb2222]",
+                )
+                self.assertTrue(plat._is_focus_drifted(orig_ax_a, cur_ax_b))
+
+                # 4) Multi-PTY PID tree preserves tty_ambiguous=True through _enrich_window_tmux_target and blocks unscoped $TMUX paste-buffer
+                multi_pty_rows = [
+                    (800, 1, "Ss", "", ["/Applications/WezTerm.app/Contents/MacOS/wezterm-gui"]),
+                    (801, 800, "Ss", "/dev/ttys010", ["-zsh"]),
+                    (802, 800, "Ss", "/dev/ttys011", ["-zsh"]),
+                ]
+                wez_win = ForegroundWindow(66, "WezTerm", "zsh", "com.github.wez.wezterm", pid=800)
+                posted_multi = [0]
+                with (
+                    mock.patch.object(SessionTracker, "_list_darwin_user_ps_rows", return_value=multi_pty_rows),
+                    mock.patch.object(plat, "_resolve_tmux_exe", return_value="/usr/bin/tmux"),
+                    mock.patch.object(plat, "_invoke_tmux_buffer_delivery", side_effect=AssertionError("must not blind-paste into $TMUX")),
+                    mock.patch.object(plat, "_copy_to_clipboard", return_value=True),
+                    mock.patch.object(plat, "_post_cmd_v", side_effect=lambda **_kw: (posted_multi.__setitem__(0, posted_multi[0] + 1), (True, "ok", "WezTerm"))[1]),
+                ):
+                    self.assertEqual(plat._resolve_window_tmux_target(wez_win), ("", ""))
+                    enriched_wez = plat._enrich_window_tmux_target(wez_win)
+                    self.assertTrue(enriched_wez.tty_ambiguous)
+                    self.assertEqual(enriched_wez.tmux_pane, "")
+                    with mock.patch.object(plat, "_call_query_paste_foreground_window", return_value=enriched_wez):
+                        out_multi = plat.deliver_text("multi-pty text", seq_id=21, origin_window=enriched_wez)
+                self.assertTrue(out_multi.pasted)
+                self.assertEqual(posted_multi[0], 1)
+
+                # 4b) Multiple descendant tmux clients (no direct tab_ttys) also propagate tty_ambiguous=True
+                multi_client_snap = TmuxServerSnapshot(
+                    clients=(
+                        TmuxClientInfo(session_id="s1", client_tty="/dev/ttys010", client_pid=811, socket_path="/tmp/bg-tmux"),
+                        TmuxClientInfo(session_id="s2", client_tty="/dev/ttys011", client_pid=812, socket_path="/tmp/bg-tmux"),
+                    ),
+                    panes=snap.panes,
+                )
+                multi_client_rows = [
+                    (800, 1, "Ss", "", ["/Applications/WezTerm.app/Contents/MacOS/wezterm-gui"]),
+                    (811, 800, "S+", "", ["tmux", "attach"]),
+                    (812, 800, "S+", "", ["tmux", "attach"]),
+                ]
+                with (
+                    mock.patch.object(plat, "_tmux_probe_fn", lambda: multi_client_snap),
+                    mock.patch.object(SessionTracker, "_list_darwin_user_ps_rows", return_value=multi_client_rows),
+                ):
+                    enriched_desc = plat._enrich_window_tmux_target(wez_win)
+                self.assertTrue(enriched_desc.tty_ambiguous)
+                self.assertEqual(enriched_desc.tmux_pane, "")
+
+                # 5) No-TTY third-party terminal without PTY ambiguity still allows $TMUX fallback
+                with mock.patch.object(SessionTracker, "_list_darwin_user_ps_rows", return_value=[]):
+                    self.assertEqual(plat._resolve_window_tmux_target(wez_win), ("/tmp/bg-tmux", "%1"))
+                    enriched_clean = plat._enrich_window_tmux_target(wez_win)
+                    self.assertFalse(enriched_clean.tty_ambiguous)
+                    self.assertEqual(enriched_clean.tmux_pane, "%1")
+
+                # 6) Multi-instance iTerm2 A (no TTY) -> single-instance same window tab B (with TTY) + inherited $TMUX title A -> blocked
+                orig_iterm_multi_a = ForegroundWindow(
+                    66, "iTerm2", "claude [#aaaa1111]", "com.googlecode.iterm2",
+                    tty="", pid=500, app_instances=2, tty_ambiguous=True, raw_ax_title="claude [#aaaa1111]",
+                )
+                cur_iterm_single_b = ForegroundWindow(
+                    66, "iTerm2", "claude [#bbbb2222] claude [#aaaa1111]", "com.googlecode.iterm2",
+                    tty="/dev/ttys009", pid=500, app_instances=1, raw_ax_title="claude [#bbbb2222]",
+                )
+                cur_iterm_single_b_tmux = ForegroundWindow(
+                    66, "iTerm2", "claude [#bbbb2222] claude [#aaaa1111]", "com.googlecode.iterm2",
+                    tty="/dev/ttys009", pid=500, app_instances=1,
+                    tmux_socket="/tmp/bg-tmux", tmux_pane="%1", raw_ax_title="claude [#bbbb2222]",
+                )
+                cur_iterm_single_same_a = ForegroundWindow(
+                    66, "iTerm2", "claude [#aaaa1111] claude [#aaaa1111]", "com.googlecode.iterm2",
+                    tty="/dev/ttys009", pid=500, app_instances=1, raw_ax_title="claude [#aaaa1111]",
+                )
+                cur_iterm_single_same_a_tmux = ForegroundWindow(
+                    66, "iTerm2", "claude [#aaaa1111] claude [#aaaa1111]", "com.googlecode.iterm2",
+                    tty="/dev/ttys009", pid=500, app_instances=1,
+                    tmux_socket="/tmp/bg-tmux", tmux_pane="%1", raw_ax_title="claude [#aaaa1111]",
+                )
+                self.assertTrue(plat._is_focus_drifted(orig_iterm_multi_a, cur_iterm_single_b))
+                self.assertTrue(plat._is_focus_drifted(orig_iterm_multi_a, cur_iterm_single_b_tmux))
+                self.assertFalse(plat._is_focus_drifted(orig_iterm_multi_a, cur_iterm_single_same_a))
+                self.assertFalse(plat._is_focus_drifted(orig_iterm_multi_a, cur_iterm_single_same_a_tmux))
+                for idx, cur_drifted in enumerate((cur_iterm_single_b, cur_iterm_single_b_tmux)):
+                    with (
+                        mock.patch.object(plat, "_call_query_paste_foreground_window", return_value=cur_drifted),
+                        mock.patch.object(plat, "_resolve_tmux_exe", return_value="/usr/bin/tmux"),
+                        mock.patch.object(plat, "_invoke_tmux_buffer_delivery", side_effect=AssertionError("must not tmux-paste on drift")),
+                        mock.patch.object(plat, "_copy_to_clipboard", return_value=True),
+                        mock.patch.object(plat, "_post_cmd_v", side_effect=AssertionError("must not Cmd+V on tab switch")),
+                    ):
+                        out_iterm_drift = plat.deliver_text("tab b text", seq_id=22 + idx, origin_window=orig_iterm_multi_a)
+                    self.assertFalse(out_iterm_drift.pasted)
+                    self.assertEqual(out_iterm_drift.reason, "focus_changed")
+            finally:
+                plat.close()
+
+    def test_ghostty_single_instance_raw_ax_title_conflict_on_origin(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            env = {"HOME": td, "AGENT_VOICE_INPUT_SWIFTC": "none"}
+            plat = MacOSPlatform(Config(), env=env, cache_dir=Path(td))
+            try:
+                # 1) Hotkey async resolution: hint has title="" and raw_ax_title=A, live terminal.name=B -> origin_drifted
+                hint_a = ForegroundWindow(
+                    101, "Ghostty", "", GHOSTTY_BUNDLE_ID, pid=901,
+                    ax_trusted=True, app_instances=1, raw_ax_title="claude [#aaaa1111]",
+                )
+                live_b = ("surf-b", "claude [#bbbb2222]", "/dev/ttys001", td, 955)
+                with mock.patch.object(plat, "_query_ghostty_terminal_ex", return_value=("ok_front", live_b)):
+                    res_hotkey = plat.get_foreground_window(hint=hint_a)
+                self.assertTrue(res_hotkey.origin_drifted)
+
+                # 2) Lightweight IPC: probe.raw_ax_title=A, live terminal.name=B -> origin_drifted
+                probe_a = _FrontmostProbeResult(
+                    "Ghostty", GHOSTTY_BUNDLE_ID, "", 901, 101, True, True,
+                    app_instances=1, raw_ax_title="claude [#aaaa1111]",
+                )
+                with (
+                    mock.patch.object(plat, "_query_frontmost_probe", return_value=probe_a),
+                    mock.patch.object(plat, "_query_ghostty_terminal_ex", return_value=("ok_front", live_b)),
+                ):
+                    res_lw = plat.capture_lightweight_origin()
+                self.assertTrue(res_lw.origin_drifted)
+
+                # 3) Control: single-sided missing token or matching token -> NOT falsely drifted
+                live_plain = ("surf-a", "zsh", "/dev/ttys001", td, 955)
+                live_same = ("surf-a", "claude [#aaaa1111]", "/dev/ttys001", td, 955)
+                with mock.patch.object(plat, "_query_ghostty_terminal_ex", return_value=("ok_front", live_plain)):
+                    res_plain = plat.get_foreground_window(hint=hint_a)
+                self.assertFalse(res_plain.origin_drifted)
+                self.assertEqual(res_plain.surface_id, "surf-a")
+
+                with (
+                    mock.patch.object(plat, "_query_frontmost_probe", return_value=probe_a),
+                    mock.patch.object(plat, "_query_ghostty_terminal_ex", return_value=("ok_front", live_same)),
+                ):
+                    res_same = plat.capture_lightweight_origin()
+                self.assertFalse(res_same.origin_drifted)
+                self.assertEqual(res_same.surface_id, "surf-a")
+            finally:
+                plat.close()
+
 
 if __name__ == "__main__":
     unittest.main()

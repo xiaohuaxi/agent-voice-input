@@ -31,6 +31,7 @@ from agent_voice_input.daemon import VoiceInputDaemon, _QueuedUtterance, _Stage1
 from agent_voice_input.deferred_paste import (
     DeferredPasteController,
     is_deferred_paste_eligible,
+    is_deferred_target_multi_instance,
 )
 from agent_voice_input.hud import (
     format_copied_hud_text,
@@ -82,6 +83,7 @@ def _terminal_tmux_win(
     raw_ax_title: str = "",
     tmux_socket: str = "/tmp/tmux-501/default",
     tmux_pane: str = "%3",
+    app_instances: int = 1,
 ) -> ForegroundWindow:
     return ForegroundWindow(
         hwnd=hwnd,
@@ -91,6 +93,7 @@ def _terminal_tmux_win(
         tty="/dev/ttys002",
         tmux_socket=tmux_socket,
         tmux_pane=tmux_pane,
+        app_instances=app_instances,
         raw_ax_title=raw_ax_title,
     )
 
@@ -2336,6 +2339,149 @@ class TestDaemonDeferredPasteIntegration(unittest.TestCase):
             ]
             self.assertEqual(len(diag_rows), 1)
             self.assertEqual(diag_rows[0]["seq_id"], 1)
+
+    def test_multi_instance_eligibility_and_cross_app_isolation(self) -> None:
+        # 1) Pure predicate + eligibility reject multi-instance Ghostty/Terminal/iTerm2 even with valid tmux_pane
+        for win in (
+            _ghostty_win(tmux_pane="%1", tmux_socket="/tmp/tmux-501/default", app_instances=2),
+            _terminal_tmux_win(app_instances=2),
+            ForegroundWindow(
+                hwnd=303, process="iTerm2", title="claude", bundle_id="com.googlecode.iterm2",
+                tty="/dev/ttys003", tmux_socket="/tmp/tmux-501/default", tmux_pane="%3", app_instances=2,
+            ),
+        ):
+            self.assertTrue(is_deferred_target_multi_instance(win))
+            self.assertFalse(is_deferred_paste_eligible(win, platform_kind="macos"))
+
+        # 2) Single-instance Ghostty armed -> switching to multi-instance Terminal/iTerm2 MUST NOT disarm
+        orig_g = _ghostty_win(app_instances=1)
+        self.assertFalse(
+            is_deferred_target_multi_instance(orig_g, current_bundle_id="com.apple.Terminal", current_app_instances=2)
+        )
+        self.assertFalse(
+            is_deferred_target_multi_instance(orig_g, current_bundle_id="com.googlecode.iterm2", current_app_instances=3)
+        )
+        self.assertTrue(
+            is_deferred_target_multi_instance(orig_g, current_bundle_id="COM.MITCHELLH.GHOSTTY", current_app_instances=2)
+        )
+
+    def test_multi_instance_controller_arm_and_probe_isolation(self) -> None:
+        orig_g = _ghostty_win(app_instances=1)
+        probe_box = [_probe_res(bundle_id="com.apple.Terminal", hwnd=202, clipboard_seq=11, app_instances=2)]
+        ctrl = DeferredPasteController(
+            platform_kind="macos",
+            deliver_lock=threading.Lock(),
+            probe_fn=lambda *_a, **_kw: probe_box[0],
+            deliver_fn=lambda *_a, **_kw: "pasted",
+            root_cancel_token=CancelToken(),
+            poll_interval_sec=60.0,
+        )
+        try:
+            gen = ctrl.bump_generation("rec")
+            self.assertTrue(
+                ctrl.try_arm(
+                    capture_gen=gen, origin_win=orig_g, text="hello", seq_id=1,
+                    clipboard_seq=11, shim_instance_id=7, timeout_sec=60,
+                )
+            )
+            slot = ctrl._slot
+            assert slot is not None
+            # Keep waiting on other-app multi-instance; disarm on own-app multi-instance
+            self.assertIsNone(
+                ctrl._probe_failure_reason(
+                    _probe_res(bundle_id="com.apple.Terminal", hwnd=202, clipboard_seq=11, app_instances=2),
+                    slot,
+                )
+            )
+            self.assertIsNone(
+                ctrl._probe_failure_reason(
+                    _probe_res(bundle_id="com.googlecode.iterm2", hwnd=303, clipboard_seq=11, app_instances=2),
+                    slot,
+                )
+            )
+            self.assertEqual(
+                ctrl._probe_failure_reason(
+                    _probe_res(bundle_id="com.mitchellh.ghostty", hwnd=101, clipboard_seq=11, app_instances=2),
+                    slot,
+                ),
+                "multi_instance",
+            )
+            # Same-app multi-instance at arm time with DIFFERENT positive hwnd (999 != 101) is rejected
+            probe_box[0] = _probe_res(bundle_id="com.mitchellh.ghostty", hwnd=999, clipboard_seq=12, app_instances=2)
+            gen2 = ctrl.bump_generation("rec2")
+            self.assertFalse(
+                ctrl.try_arm(
+                    capture_gen=gen2, origin_win=orig_g, text="hello", seq_id=2,
+                    clipboard_seq=12, shim_instance_id=7, timeout_sec=60,
+                )
+            )
+            # Control: identical probe with app_instances=1 arms cleanly in away mode
+            probe_box[0] = _probe_res(bundle_id="com.mitchellh.ghostty", hwnd=999, clipboard_seq=13, app_instances=1)
+            gen3 = ctrl.bump_generation("rec3")
+            self.assertTrue(
+                ctrl.try_arm(
+                    capture_gen=gen3, origin_win=orig_g, text="hello", seq_id=3,
+                    clipboard_seq=13, shim_instance_id=7, timeout_sec=60,
+                )
+            )
+        finally:
+            ctrl.close()
+
+    def test_multi_instance_deferred_paste_direct_guards(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            plat = MacOSPlatform(Config(), env={"HOME": td, "AGENT_VOICE_INPUT_SWIFTC": "none"}, cache_dir=Path(td))
+            try:
+                # 1) Multi-instance origin aborts immediately at eligibility gate without resolving tmux or foreground
+                term_multi = _terminal_tmux_win(app_instances=2)
+                with (
+                    mock.patch.object(plat, "_resolve_tmux_exe", return_value="/usr/bin/tmux") as m_tmux,
+                    mock.patch.object(plat, "_call_query_paste_foreground_window") as m_fg,
+                ):
+                    self.assertEqual(
+                        plat.deferred_paste_direct(
+                            "hi", term_multi, seq_id=1, expected_clipboard_seq=5, shim_instance_id=2
+                        ),
+                        "aborted",
+                    )
+                    m_tmux.assert_not_called()
+                    m_fg.assert_not_called()
+
+                # 2) Live foreground tmux recheck sees app_instances >= 2 -> abort before delivery
+                term_single = _terminal_tmux_win(app_instances=1)
+                with (
+                    mock.patch.object(plat, "_resolve_tmux_exe", return_value="/usr/bin/tmux"),
+                    mock.patch.object(plat, "_call_query_paste_foreground_window", return_value=_terminal_tmux_win(app_instances=2)),
+                    mock.patch.object(plat, "_invoke_tmux_buffer_delivery") as m_deliver,
+                ):
+                    self.assertEqual(
+                        plat.deferred_paste_direct(
+                            "hi", term_single, seq_id=2, expected_clipboard_seq=5, shim_instance_id=2
+                        ),
+                        "aborted",
+                    )
+                    m_deliver.assert_not_called()
+
+                # 3) Final probe sees own-app app_instances >= 2 -> abort before delivery
+                with (
+                    mock.patch.object(plat, "_resolve_tmux_exe", return_value="/usr/bin/tmux"),
+                    mock.patch.object(plat, "_call_query_paste_foreground_window", return_value=term_single),
+                    mock.patch.object(plat, "_resolve_window_tmux_target", return_value=("/tmp/tmux-501/default", "%3")),
+                    mock.patch.object(
+                        plat,
+                        "deferred_paste_probe",
+                        return_value=_probe_res(bundle_id="com.apple.Terminal", hwnd=202, clipboard_seq=5, app_instances=2),
+                    ),
+                    mock.patch.object(plat, "_invoke_tmux_buffer_delivery") as m_deliver2,
+                ):
+                    self.assertEqual(
+                        plat.deferred_paste_direct(
+                            "hi", term_single, seq_id=3, expected_clipboard_seq=5, shim_instance_id=2
+                        ),
+                        "aborted",
+                    )
+                    m_deliver2.assert_not_called()
+            finally:
+                plat.close()
 
 
 if __name__ == "__main__":

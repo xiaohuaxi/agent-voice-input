@@ -25,14 +25,36 @@ func shouldProbeAxForEventKind(_ kind: String) -> Bool {
 }
 
 let kGhosttyBundleId = "com.mitchellh.ghostty"
+let kAppleTerminalBundleId = "com.apple.Terminal"
+let kITerm2BundleId = "com.googlecode.iterm2"
+
+private let kInstanceCountedTerminalBundles: [String: String] = [
+    "com.mitchellh.ghostty": kGhosttyBundleId,
+    "com.apple.terminal": kAppleTerminalBundleId,
+    "com.googlecode.iterm2": kITerm2BundleId,
+]
+
+func canonicalInstanceCountedBundleId(_ bundleId: String) -> String? {
+    let norm = bundleId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    return kInstanceCountedTerminalBundles[norm]
+}
 
 func isGhosttyBundleId(_ bundleId: String) -> Bool {
     bundleId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == kGhosttyBundleId
 }
 
-func runningInstanceCount(bundleId: String, allowProbe: Bool = true) -> Int {
-    guard allowProbe, isGhosttyBundleId(bundleId) else { return 0 }
-    return NSRunningApplication.runningApplications(withBundleIdentifier: kGhosttyBundleId)
+func runningInstanceCount(
+    bundleId: String,
+    allowProbe: Bool = true,
+    countProvider: ((String) -> Int)? = nil
+) -> Int {
+    guard allowProbe, let canonicalId = canonicalInstanceCountedBundleId(bundleId) else {
+        return 0
+    }
+    if let provider = countProvider {
+        return max(0, provider(canonicalId))
+    }
+    return NSRunningApplication.runningApplications(withBundleIdentifier: canonicalId)
         .filter { !$0.isTerminated }
         .count
 }
