@@ -32,7 +32,11 @@ from agent_voice_input.daemon_pipeline import (  # noqa: E402
     build_pipeline_summary,
 )
 from agent_voice_input.session_ctx import SessionTracker  # noqa: E402
-from agent_voice_input.session_model import SessionSnapshot, parse_window_title_hint  # noqa: E402
+from agent_voice_input.session_model import (  # noqa: E402
+    SessionSnapshot,
+    TitleHint,
+    parse_window_title_hint,
+)
 from agent_voice_input.session_registry import (  # noqa: E402
     _lookup_in_registry_detailed,
     write_session_registry_entry,
@@ -1686,6 +1690,1964 @@ class DiagMatchedByTests(unittest.TestCase):
                     cfg, env, runtime_dir=rt, last=10, window_title="test"
                 )
             self.assertEqual(payload_v["session_match"]["matched_by"], GROKBOT_MATCHED_BY)
+
+
+class LocalAgyNarrowGapsA2Tests(unittest.TestCase):
+    def setUp(self) -> None:
+        super().setUp()
+        orig_run = subprocess.run
+
+        def _block_host_ps(cmd: object, *args: object, **kwargs: object) -> object:
+            if isinstance(cmd, (list, tuple)) and cmd and Path(str(cmd[0])).name == "ps":
+                return subprocess.CompletedProcess(cmd, 0, b"", b"")
+            return orig_run(cmd, *args, **kwargs)  # type: ignore[arg-type]
+
+        for p in (
+            mock.patch("agent_voice_input.session_discovery.subprocess.run", side_effect=_block_host_ps),
+            mock.patch("agent_voice_input.session_discovery.ps_proc_info_with_start", return_value=None),
+        ):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def test_plain_tty_agy_negative_evidence_blocks_global_lock_fallback_and_preserves_unhooked(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            home, rt, proc = root / "home", root / "rt", root / "proc"
+            proj = root / "repo"
+            for d in (home, rt, proj, proc):
+                d.mkdir(parents=True)
+
+            pts_p = root / "pts_p"
+            pts_p_unver = root / "pts_p_unver"
+            pts_q = root / "pts_q"
+            pts_unhooked = root / "pts_unhooked"
+            for p, mt in (
+                (pts_p, 2000.0),
+                (pts_p_unver, 2100.0),
+                (pts_q, 2200.0),
+                (pts_unhooked, 2300.0),
+            ):
+                p.write_text("", encoding="utf-8")
+                os.utime(p, (mt, mt))
+
+            cid_a = "aaaa1111-1111-4111-8111-111111111111"
+            cid_b = "bbbb2222-2222-4222-8222-222222222222"
+            cid_u = "cccc3333-3333-4333-8333-333333333333"
+            lock_a, tp_a = _write_agy_session(home, cid_a, str(proj), "窗口Q活跃会话A", mtime=3000.0)
+            lock_b, tp_b = _write_agy_session(home, cid_b, str(proj), "窗口P新会话B", mtime=3100.0)
+            lock_u, tp_u = _write_agy_session(home, cid_u, str(proj), "不可核实会话U", mtime=3200.0)
+
+            # Window Q (PID 602 on pts_q, same repo dir) actively holds lock A.
+            _write_fake_proc(
+                proc,
+                602,
+                comm="agy",
+                ppid=1,
+                cwd=str(proj),
+                cmdline=["agy"],
+                fds={"0": str(pts_q), "3": str(lock_a)},
+            )
+            # Window P (PID 601 on pts_p, same repo dir) released lock A and holds 0 locks.
+            _write_fake_proc(
+                proc,
+                601,
+                comm="agy",
+                ppid=1,
+                cwd=str(proj),
+                cmdline=["agy"],
+                fds={"0": str(pts_p)},
+            )
+            write_session_registry_entry(
+                rt,
+                cli="agy",
+                session_id=cid_a,
+                jsonl_path=str(tp_a),
+                cwd=str(proj),
+                tty=str(pts_p),
+                agent_pid=601,
+            )
+
+            tracker = SessionTracker(
+                home_dir=home,
+                runtime_dir=rt,
+                proc_root=proc,
+                tmux_probe_fn=lambda: TmuxServerSnapshot(),
+            )
+
+            # 1a. lock_released on plain TTY: _lookup_tty_in_registry propagates negative evidence,
+            #     blocking _find_storage_session_for_cli global presence/*.lock fallback to Q's A!
+            rel_out: list[bool] = []
+            unver_out: list[bool] = []
+            reg_hit = sreg._lookup_tty_in_registry(
+                str(pts_p),
+                {601},
+                {"agy"},
+                [rt],
+                home,
+                proc,
+                fallback_cwd=str(proj),
+                agy_lock_released_out=rel_out,
+                agy_owner_unverified_out=unver_out,
+            )
+            self.assertIsNone(reg_hit)
+            self.assertEqual(rel_out, [True])
+            self.assertEqual(unver_out, [])
+            self.assertIsNone(
+                tracker.resolve_session("agy · ~/repo", window_tty=str(pts_p), window_cwd=str(proj))
+            )
+            self.assertIsNone(
+                tracker.resolve_session(
+                    f"agy · ~/repo [#{cid_a[:8]}]",
+                    window_tty=str(pts_p),
+                    window_cwd=str(proj),
+                )
+            )
+
+            # 1b. owner_unverified on plain TTY (unreadable /proc/<pid>/fd): also blocks global fallback!
+            _write_fake_proc(
+                proc,
+                603,
+                comm="agy",
+                ppid=1,
+                cwd=str(proj),
+                cmdline=["agy"],
+                fds={"0": str(pts_p_unver)},
+            )
+            write_session_registry_entry(
+                rt,
+                cli="agy",
+                session_id=cid_u,
+                jsonl_path=str(tp_u),
+                cwd=str(proj),
+                tty=str(pts_p_unver),
+                agent_pid=603,
+            )
+            unver_fd_dir = proc / "603" / "fd"
+            orig_listdir = os.listdir
+
+            def _deny_603_fd(path: object = ".") -> list[str]:
+                if Path(os.fspath(path)) == unver_fd_dir:  # type: ignore[arg-type]
+                    raise PermissionError("EACCES")
+                return orig_listdir(path)  # type: ignore[arg-type]
+
+            with mock.patch("agent_voice_input.session_discovery.os.listdir", side_effect=_deny_603_fd):
+                rel_u: list[bool] = []
+                unver_u: list[bool] = []
+                hit_u = sreg._lookup_tty_in_registry(
+                    str(pts_p_unver),
+                    {603},
+                    {"agy"},
+                    [rt],
+                    home,
+                    proc,
+                    fallback_cwd=str(proj),
+                    agy_lock_released_out=rel_u,
+                    agy_owner_unverified_out=unver_u,
+                )
+                self.assertIsNone(hit_u)
+                self.assertEqual(rel_u, [])
+                self.assertEqual(unver_u, [True])
+                self.assertIsNone(
+                    tracker.resolve_session(
+                        "agy · ~/repo", window_tty=str(pts_p_unver), window_cwd=str(proj)
+                    )
+                )
+
+            # 1c. When P released A and now holds its OWN lock B, per-PID FD match still resolves B!
+            os.symlink(str(lock_b), proc / "601" / "fd" / "3")
+            hit_sw = tracker.resolve_session(
+                "agy · ~/repo", window_tty=str(pts_p), window_cwd=str(proj)
+            )
+            self.assertIsNotNone(hit_sw)
+            assert hit_sw is not None
+            self.assertEqual((hit_sw.cli, hit_sw.session_id, hit_sw.matched_by), ("agy", cid_b, "tty_ps"))
+
+            # 1d. Valid registry hit for B on same TTY supersedes older released record A
+            #     and must NOT populate negative evidence out-params.
+            write_session_registry_entry(
+                rt,
+                cli="agy",
+                session_id=cid_b,
+                jsonl_path=str(tp_b),
+                cwd=str(proj),
+                tty=str(pts_p),
+                agent_pid=601,
+            )
+            rel_both: list[bool] = []
+            unver_both: list[bool] = []
+            hit_both = sreg._lookup_tty_in_registry(
+                str(pts_p),
+                {601},
+                {"agy"},
+                [rt],
+                home,
+                proc,
+                fallback_cwd=str(proj),
+                agy_lock_released_out=rel_both,
+                agy_owner_unverified_out=unver_both,
+            )
+            self.assertIsNotNone(hit_both)
+            assert hit_both is not None
+            self.assertEqual(hit_both.session_id, cid_b)
+            self.assertEqual(rel_both, [])
+            self.assertEqual(unver_both, [])
+
+            # 1e. Control (unhooked TTY with NO registry record): retains original global fallback.
+            _write_fake_proc(
+                proc,
+                604,
+                comm="agy",
+                ppid=1,
+                cwd=str(proj),
+                cmdline=["agy"],
+                fds={"0": str(pts_unhooked)},
+            )
+            hit_unhooked = tracker.resolve_session(
+                "agy · ~/repo", window_tty=str(pts_unhooked), window_cwd=str(proj)
+            )
+            self.assertIsNotNone(hit_unhooked)
+            assert hit_unhooked is not None
+            self.assertEqual(
+                (hit_unhooked.cli, hit_unhooked.matched_by),
+                ("agy", "tty_ps"),
+            )
+            self.assertIn(hit_unhooked.session_id, {cid_a, cid_b})
+
+    def test_darwin_tmux_agy_lock_released_and_owner_unverified_block_global_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            home, rt = root / "home", root / "rt"
+            missing_proc = root / "missing_proc"
+            proj = root / "repo"
+            for d in (home, rt, proj):
+                d.mkdir(parents=True)
+
+            cid_a = "aaaa1111-1111-4111-8111-111111111111"
+            cid_b = "bbbb2222-2222-4222-8222-222222222222"
+            _lock_a, tp_a = _write_agy_session(home, cid_a, str(proj), "其他窗格活跃A", mtime=4000.0)
+            lock_b, _tp_b = _write_agy_session(home, cid_b, str(proj), "当前窗格新会话B", mtime=4100.0)
+
+            pane_tty = "/dev/ttys010"
+            tmux_sock = "/tmp/darwin-tm.sock"
+            pane_plain = TmuxPaneInfo(
+                "%0", "$0", "@0", True, True, 700, pane_tty, tmux_sock, str(proj), "agy"
+            )
+            pane_tagged = TmuxPaneInfo(
+                "%0", "$0", "@0", True, True, 700, pane_tty, tmux_sock, str(proj), f"agy [#{cid_a[:8]}]"
+            )
+            tracker = SessionTracker(
+                home_dir=home,
+                runtime_dir=rt,
+                proc_root=missing_proc,
+                tmux_probe_fn=lambda: TmuxServerSnapshot(),
+            )
+            tty_rows = (
+                {700, 701},
+                [(701, "agy")],
+                False,
+                {701: 0.0},
+                {701: ["agy"]},
+                [(701, 700, "agy", 0.0, ["agy"])],
+            )
+
+            # 1. Stage 1b lock_released (registry bound to tmux_pane="%0", PID 701 observed with 0 locks,
+            #    while another window holds lock A globally) -> MUST block global presence/*.lock fallback!
+            write_session_registry_entry(
+                rt,
+                cli="agy",
+                session_id=cid_a,
+                jsonl_path=str(tp_a),
+                cwd=str(proj),
+                tmux_pane="%0",
+                tmux_socket=tmux_sock,
+                tty=pane_tty,
+                agent_pid=701,
+            )
+            with (
+                mock.patch.object(sctx, "_list_tty_processes_detailed", return_value=tty_rows),
+                mock.patch.object(sreg, "_is_pid_alive", return_value=True),
+                mock.patch.object(sdisc, "is_agy_presence_lock_held_nonproc", return_value=True),
+                mock.patch.object(
+                    sdisc,
+                    "_query_pids_open_files_cwds_and_observed",
+                    return_value=({}, {701: str(proj)}, {701}),
+                ),
+            ):
+                hit_rel_1b, auth_empty_1b = tracker._resolve_tmux_active_pane_detailed(
+                    pane_plain, [rt], window_title="tmux"
+                )
+            self.assertIsNone(hit_rel_1b)
+            self.assertTrue(auth_empty_1b)
+
+            # 2. Stage 1b owner_unverified (lsof cannot observe PID 701 -> observed_pids=set()) -> blocked!
+            with (
+                mock.patch.object(sctx, "_list_tty_processes_detailed", return_value=tty_rows),
+                mock.patch.object(sreg, "_is_pid_alive", return_value=True),
+                mock.patch.object(sdisc, "is_agy_presence_lock_held_nonproc", return_value=True),
+                mock.patch.object(
+                    sdisc,
+                    "_query_pids_open_files_cwds_and_observed",
+                    return_value=({}, {}, set()),
+                ),
+            ):
+                hit_unv_1b, auth_empty_unv = tracker._resolve_tmux_active_pane_detailed(
+                    pane_plain, [rt], window_title="tmux"
+                )
+            self.assertIsNone(hit_unv_1b)
+            self.assertTrue(auth_empty_unv)
+
+            # 3. Stage 1b lock_released when PID 701 actually holds new lock B -> per-PID lsof finds B!
+            with (
+                mock.patch.object(sctx, "_list_tty_processes_detailed", return_value=tty_rows),
+                mock.patch.object(sreg, "_is_pid_alive", return_value=True),
+                mock.patch.object(sdisc, "is_agy_presence_lock_held_nonproc", return_value=True),
+                mock.patch.object(
+                    sdisc,
+                    "_query_pids_open_files_cwds_and_observed",
+                    return_value=({701: [str(lock_b)]}, {701: str(proj)}, {701}),
+                ),
+            ):
+                hit_sw_1b, auth_empty_sw = tracker._resolve_tmux_active_pane_detailed(
+                    pane_plain, [rt], window_title="tmux"
+                )
+            self.assertIsNotNone(hit_sw_1b)
+            assert hit_sw_1b is not None
+            self.assertEqual(
+                (hit_sw_1b.cli, hit_sw_1b.session_id, hit_sw_1b.matched_by),
+                ("agy", cid_b, "tmux_proc_scan"),
+            )
+            self.assertFalse(auth_empty_sw)
+
+            # 4. Stage 1a lock_released (pane_title carries [#aaaa1111], registry has tmux_pane="") -> blocked!
+            write_session_registry_entry(
+                rt,
+                cli="agy",
+                session_id=cid_a,
+                jsonl_path=str(tp_a),
+                cwd=str(proj),
+                tty=pane_tty,
+                agent_pid=701,
+            )
+            with (
+                mock.patch.object(sctx, "_list_tty_processes_detailed", return_value=tty_rows),
+                mock.patch.object(sreg, "_is_pid_alive", return_value=True),
+                mock.patch.object(sdisc, "is_agy_presence_lock_held_nonproc", return_value=True),
+                mock.patch.object(
+                    sdisc,
+                    "_query_pids_open_files_cwds_and_observed",
+                    return_value=({}, {701: str(proj)}, {701}),
+                ),
+            ):
+                hit_rel_1a, auth_empty_1a = tracker._resolve_tmux_active_pane_detailed(
+                    pane_tagged, [rt], window_title="tmux"
+                )
+            self.assertIsNone(hit_rel_1a)
+            self.assertTrue(auth_empty_1a)
+
+            # 5. Control: Unhooked Darwin tmux pane (empty runtime dir) retains global lock fallback.
+            rt_empty = root / "rt_empty"
+            rt_empty.mkdir(parents=True)
+            with (
+                mock.patch.object(sctx, "_list_tty_processes_detailed", return_value=tty_rows),
+                mock.patch.object(sdisc, "is_agy_presence_lock_held_nonproc", return_value=True),
+                mock.patch.object(
+                    sdisc,
+                    "_query_pids_open_files_cwds_and_observed",
+                    return_value=({}, {701: str(proj)}, {701}),
+                ),
+            ):
+                hit_unhooked, auth_empty_u = tracker._resolve_tmux_active_pane_detailed(
+                    pane_plain, [rt_empty], window_title="tmux"
+                )
+            self.assertIsNotNone(hit_unhooked)
+            assert hit_unhooked is not None
+            self.assertEqual((hit_unhooked.cli, hit_unhooked.matched_by), ("agy", "tmux_proc_scan"))
+            self.assertFalse(auth_empty_u)
+
+    def test_short_6_and_7_char_tags_enforce_8_char_registry_owner_and_ambiguity_guards(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            home, rt, rt2, proc = root / "home", root / "rt", root / "rt2", root / "proc"
+            proj = root / "repo"
+            for d in (home, rt, rt2, proj, proc):
+                d.mkdir(parents=True)
+
+            pts_1 = root / "pts_1"
+            pts_2 = root / "pts_2"
+            for p, mt in ((pts_1, 3000.0), (pts_2, 3100.0)):
+                p.write_text("", encoding="utf-8")
+                os.utime(p, (mt, mt))
+
+            cid_a = "abcdef01-1111-4111-8111-111111111111"
+            cid_b = "abcdef02-2222-4222-8222-222222222222"
+            cid_unreg = "fedcba01-3333-4333-8333-333333333333"
+            lock_a, tp_a = _write_agy_session(home, cid_a, str(proj), "会话A", mtime=4000.0)
+            lock_b, tp_b = _write_agy_session(home, cid_b, str(proj), "会话B", mtime=4100.0)
+            lock_unreg, _tp_unreg = _write_agy_session(home, cid_unreg, str(proj), "未注册会话", mtime=4200.0)
+
+            _write_fake_proc(
+                proc,
+                801,
+                comm="agy",
+                ppid=1,
+                cwd=str(proj),
+                cmdline=["agy"],
+                fds={"0": str(pts_1), "3": str(lock_a)},
+            )
+            write_session_registry_entry(
+                rt,
+                cli="agy",
+                session_id=cid_a,
+                jsonl_path=str(tp_a),
+                cwd=str(proj),
+                tty=str(pts_1),
+                agent_pid=801,
+            )
+            # Decoy non-hex filename sharing prefix must be ignored by short-prefix scan.
+            decoy_reg = rt / "sessions" / "agy-abcdef01-extra.json"
+            decoy_reg.write_text(
+                json.dumps({"cli": "agy", "session_id": cid_b, "agent_pid": 802, "jsonl_path": str(tp_b)}),
+                encoding="utf-8",
+            )
+            os.chmod(decoy_reg, 0o600)
+
+            tracker = SessionTracker(
+                home_dir=home,
+                runtime_dir=rt,
+                proc_root=proc,
+                tmux_probe_fn=lambda: TmuxServerSnapshot(),
+            )
+
+            # 1. Valid owner: 6-char [#abcdef], 7-char [#abcdef0], and [§abcdef] hit registry cleanly.
+            for tag in ("[#abcdef]", "[#abcdef0]", "[§abcdef]", "[§abcdef0]", "[#abcdef01]"):
+                hit_ok = tracker.resolve_session(f"agy · ~/repo {tag}", window_tty=str(pts_1))
+                self.assertIsNotNone(hit_ok, f"expected hit for {tag}")
+                assert hit_ok is not None
+                self.assertEqual((hit_ok.cli, hit_ok.session_id, hit_ok.matched_by), ("agy", cid_a, "registry"))
+
+            # 2. Different window TTY (pts_2) MUST NOT hijack pts_1's session via 6/7-char short tag!
+            for tag in ("[#abcdef]", "[#abcdef0]"):
+                self.assertIsNone(
+                    tracker.resolve_session(f"agy · ~/repo {tag}", window_tty=str(pts_2)),
+                    f"cross-TTY hijack via {tag}",
+                )
+
+            # 3. Dead registered owner PID while ANOTHER process (PID 802 on pts_2) holds lock_a:
+            #    6/7-char short tag MUST be intercepted by registry (saw_stale_exited=True), never bypassing!
+            _write_fake_proc(
+                proc,
+                802,
+                comm="agy",
+                ppid=1,
+                cwd=str(proj),
+                cmdline=["agy"],
+                fds={"0": str(pts_2), "3": str(lock_a)},
+            )
+            write_session_registry_entry(
+                rt,
+                cli="agy",
+                session_id=cid_a,
+                jsonl_path=str(tp_a),
+                cwd=str(proj),
+                tty=str(pts_1),
+                agent_pid=99801,  # dead PID
+            )
+            (proc / "801" / "fd" / "3").unlink()  # remove old lock link on 801
+            # Remove 801 from proc so pts_1 is an empty shell
+            for p_item in sorted((proc / "801").rglob("*"), reverse=True):
+                if p_item.is_symlink() or p_item.is_file():
+                    p_item.unlink()
+                else:
+                    p_item.rmdir()
+            (proc / "801").rmdir()
+
+            for tag in ("[#abcdef]", "[#abcdef0]"):
+                hint_dead = parse_window_title_hint(f"agy · ~/repo {tag}")
+                assert hint_dead is not None
+                hit_d, stale_d = _lookup_in_registry_detailed(hint_dead, [rt], home, proc)
+                self.assertIsNone(hit_d)
+                self.assertTrue(stale_d, f"expected stale_exited for dead owner on {tag}")
+                self.assertIn(str(pts_1), sreg._collect_stale_registry_ttys(hint_dead, [rt]))
+                self.assertIsNone(tracker.resolve_session(f"agy · ~/repo {tag}"))
+                self.assertIsNone(tracker.resolve_session(f"agy · ~/repo {tag}", window_tty=str(pts_1)))
+
+            # 4. Live owner PID 801 whose lock is released (0 locks) while PID 802 holds lock_a:
+            #    6/7-char short tag MUST fail closed (no bypass to PID 802)!
+            _write_fake_proc(
+                proc,
+                801,
+                comm="agy",
+                ppid=1,
+                cwd=str(proj),
+                cmdline=["agy"],
+                fds={"0": str(pts_1)},
+            )
+            write_session_registry_entry(
+                rt,
+                cli="agy",
+                session_id=cid_a,
+                jsonl_path=str(tp_a),
+                cwd=str(proj),
+                tty=str(pts_1),
+                agent_pid=801,
+            )
+            for tag in ("[#abcdef]", "[#abcdef0]"):
+                self.assertIsNone(tracker.resolve_session(f"agy · ~/repo {tag}"))
+                self.assertIsNone(tracker.resolve_session(f"agy · ~/repo {tag}", window_tty=str(pts_1)))
+
+            # 5. Live owner PID 801 with unreadable /proc/801/fd (owner_unverified) while PID 802 holds lock_a:
+            #    6/7-char short tag MUST fail closed!
+            fd801 = proc / "801" / "fd"
+            orig_listdir = os.listdir
+
+            def _deny_801_fd(path: object = ".") -> list[str]:
+                if Path(os.fspath(path)) == fd801:  # type: ignore[arg-type]
+                    raise PermissionError("EACCES")
+                return orig_listdir(path)  # type: ignore[arg-type]
+
+            with mock.patch("agent_voice_input.session_discovery.os.listdir", side_effect=_deny_801_fd):
+                for tag in ("[#abcdef]", "[#abcdef0]"):
+                    self.assertIsNone(tracker.resolve_session(f"agy · ~/repo {tag}"))
+
+            # 6. Same (cli, sid) across two runtime dirs (rt1 dead + rt2 live) is NOT ambiguous!
+            os.symlink(str(lock_a), proc / "801" / "fd" / "3")
+            write_session_registry_entry(
+                rt,
+                cli="agy",
+                session_id=cid_a,
+                jsonl_path=str(tp_a),
+                cwd=str(proj),
+                tty=str(pts_1),
+                agent_pid=99801,
+            )
+            write_session_registry_entry(
+                rt2,
+                cli="agy",
+                session_id=cid_a,
+                jsonl_path=str(tp_a),
+                cwd=str(proj),
+                tty=str(pts_1),
+                agent_pid=801,
+            )
+            hint_multi_rt = parse_window_title_hint("agy · ~/repo [#abcdef]")
+            assert hint_multi_rt is not None
+            amb_multi: list[bool] = []
+            hit_multi, stale_multi = _lookup_in_registry_detailed(
+                hint_multi_rt, [rt, rt2], home, proc, ambiguous_out=amb_multi
+            )
+            self.assertIsNotNone(hit_multi)
+            assert hit_multi is not None
+            self.assertEqual(hit_multi.match.session_id, cid_a)
+            self.assertFalse(stale_multi)
+            self.assertEqual(amb_multi, [])
+
+            # 7. Multi-candidate ambiguity: agy-abcdef01.json + agy-abcdef02.json share 6 & 7 char prefix.
+            #    Restore PID 801 on lock_a, put PID 802 on lock_b, register both in rt.
+            (proc / "802" / "fd" / "3").unlink()
+            os.symlink(str(lock_b), proc / "802" / "fd" / "3")
+            write_session_registry_entry(
+                rt,
+                cli="agy",
+                session_id=cid_a,
+                jsonl_path=str(tp_a),
+                cwd=str(proj),
+                tty=str(pts_1),
+                agent_pid=801,
+            )
+            write_session_registry_entry(
+                rt,
+                cli="agy",
+                session_id=cid_b,
+                jsonl_path=str(tp_b),
+                cwd=str(proj),
+                tty=str(pts_2),
+                agent_pid=802,
+            )
+            for tag in ("[#abcdef]", "[#abcdef0]"):
+                hint_amb = parse_window_title_hint(f"agy · ~/repo {tag}")
+                assert hint_amb is not None
+                amb_flag: list[bool] = []
+                hit_amb, stale_amb = _lookup_in_registry_detailed(
+                    hint_amb, [rt], home, proc, ambiguous_out=amb_flag
+                )
+                self.assertIsNone(hit_amb)
+                self.assertFalse(stale_amb)
+                self.assertEqual(amb_flag, [True], f"expected ambiguous_out for {tag}")
+                self.assertIsNone(tracker.resolve_session(f"agy · ~/repo {tag}"))
+                self.assertIsNone(tracker.resolve_session(f"agy · ~/repo {tag}", window_tty=str(pts_1)))
+
+            # Even if one of the two colliding sessions is dead, 6/7-char tag stays ambiguous (no hijack)!
+            write_session_registry_entry(
+                rt,
+                cli="agy",
+                session_id=cid_a,
+                jsonl_path=str(tp_a),
+                cwd=str(proj),
+                tty=str(pts_1),
+                agent_pid=99801,
+            )
+            self.assertIsNone(tracker.resolve_session("agy · ~/repo [#abcdef]"))
+            self.assertIsNone(tracker.resolve_session("agy · ~/repo [#abcdef0]"))
+
+            # Full 8-char tags stay unambiguous and resolve exact respective sessions!
+            write_session_registry_entry(
+                rt,
+                cli="agy",
+                session_id=cid_a,
+                jsonl_path=str(tp_a),
+                cwd=str(proj),
+                tty=str(pts_1),
+                agent_pid=801,
+            )
+            hit_8a = tracker.resolve_session(f"agy · ~/repo [#{cid_a[:8]}]", window_tty=str(pts_1))
+            hit_8b = tracker.resolve_session(f"agy · ~/repo [#{cid_b[:8]}]", window_tty=str(pts_2))
+            self.assertIsNotNone(hit_8a)
+            self.assertIsNotNone(hit_8b)
+            assert hit_8a is not None and hit_8b is not None
+            self.assertEqual(hit_8a.session_id, cid_a)
+            self.assertEqual(hit_8b.session_id, cid_b)
+
+            # Ambiguous 6-char tag in tmux pane_title skips _lookup_by_short_prefix in Stage 1a!
+            pane_amb = TmuxPaneInfo(
+                "%9", "$0", "@0", True, True, 0, "/dev/pts/999", "/tmp/amb.sock", str(proj), "agy [#abcdef]"
+            )
+            hit_pane_amb, _ = tracker._resolve_tmux_active_pane_detailed(pane_amb, [rt])
+            self.assertIsNone(hit_pane_amb)
+
+            # 8. Illegal / glob-injection / path-traversal tokens are safely rejected before FS scan.
+            for bad_tok in ("abcdef*", "abcde?", "abc[de]", "../../et", "abcde", "abcdef-1", "", "abcdef/x"):
+                bad_hint = TitleHint(session_token=bad_tok, is_full_uuid=False, cli="agy", explicit_cli=True)
+                self.assertEqual(_lookup_in_registry_detailed(bad_hint, [rt], home, proc), (None, False))
+                self.assertEqual(sreg._collect_stale_registry_ttys(bad_hint, [rt]), set())
+
+            # 9. Control: Unregistered 6-char short tag still resolves via live /proc fallback!
+            _write_fake_proc(
+                proc,
+                803,
+                comm="agy",
+                ppid=1,
+                cwd=str(proj),
+                cmdline=["agy"],
+                fds={"0": str(pts_2), "3": str(lock_unreg)},
+            )
+            hit_unreg = tracker.resolve_session("agy · ~/repo [#fedcba]")
+            self.assertIsNotNone(hit_unreg)
+            assert hit_unreg is not None
+            self.assertEqual(
+                (hit_unreg.cli, hit_unreg.session_id, hit_unreg.matched_by),
+                ("agy", cid_unreg, "title_prefix"),
+            )
+
+    def test_rejected_agy_registry_blocks_global_lock_fallback_across_tty_darwin_tmux_and_multi_rt(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            home = root / "home"
+            rt1, rt2, proc = root / "rt1", root / "rt2", root / "proc"
+            missing_proc = root / "missing_proc"
+            proj = root / "repo"
+            for d in (home, rt1, rt2, proc, proj):
+                d.mkdir(parents=True)
+
+            pts_p = root / "pts_p"
+            pts_q = root / "pts_q"
+            for p, mt in ((pts_p, 3000.0), (pts_q, 3100.0)):
+                p.write_text("", encoding="utf-8")
+                os.utime(p, (mt, mt))
+
+            cid_a = "abcdef01-1111-4111-8111-111111111111"
+            cid_b = "bbbb2222-2222-4222-8222-222222222222"
+            lock_a, tp_a = _write_agy_session(home, cid_a, str(proj), "窗口Q接管的会话A", mtime=4000.0)
+            lock_b, _tp_b = _write_agy_session(home, cid_b, str(proj), "窗口P新会话B", mtime=4100.0)
+            tags = (f"[#{cid_a[:6]}]", f"[#{cid_a[:7]}]", f"[#{cid_a[:8]}]")
+
+            # Window Q (PID 602 on pts_q) holds lock_a; Window P (PID 601 on pts_p) runs agy in SAME repo
+            # with NO lock of its own yet.
+            _write_fake_proc(
+                proc,
+                602,
+                comm="agy",
+                ppid=1,
+                cwd=str(proj),
+                cmdline=["agy"],
+                fds={"0": str(pts_q), "3": str(lock_a)},
+            )
+            _write_fake_proc(
+                proc,
+                601,
+                comm="agy",
+                ppid=1,
+                cwd=str(proj),
+                cmdline=["agy"],
+                fds={"0": str(pts_p)},
+            )
+
+            # 1a. Plain TTY: Q took over A and updated registry to pts_q / PID 602.
+            #     P keeps A's stale 6/7/8-char title tag while running agy in the same repo with no lock.
+            write_session_registry_entry(
+                rt1,
+                cli="agy",
+                session_id=cid_a,
+                jsonl_path=str(tp_a),
+                cwd=str(proj),
+                tty=str(pts_q),
+                agent_pid=602,
+            )
+            tracker = SessionTracker(
+                home_dir=home,
+                runtime_dir=rt1,
+                proc_root=proc,
+                tmux_probe_fn=lambda: TmuxServerSnapshot(),
+            )
+            for tag in tags:
+                self.assertIsNone(
+                    tracker.resolve_session(
+                        f"agy · ~/repo {tag}", window_tty=str(pts_p), window_cwd=str(proj)
+                    ),
+                    f"plain TTY must block tty_ps global fallback after rejecting foreign agy registry ({tag})",
+                )
+
+            # Positive control: when P's own PID 601 holds lock_b, per-PID FD lookup still resolves B!
+            os.symlink(str(lock_b), proc / "601" / "fd" / "3")
+            for tag in tags:
+                hit_b = tracker.resolve_session(
+                    f"agy · ~/repo {tag}", window_tty=str(pts_p), window_cwd=str(proj)
+                )
+                self.assertIsNotNone(hit_b, f"expected own lock B on {tag}")
+                assert hit_b is not None
+                self.assertEqual((hit_b.cli, hit_b.session_id, hit_b.matched_by), ("agy", cid_b, "tty_ps"))
+            (proc / "601" / "fd" / "3").unlink()
+
+            # 1b. Plain TTY: registered owner PID for A exited, while Q in same repo still holds lock_a.
+            write_session_registry_entry(
+                rt1,
+                cli="agy",
+                session_id=cid_a,
+                jsonl_path=str(tp_a),
+                cwd=str(proj),
+                tty=str(pts_p),
+                agent_pid=99601,
+            )
+            for tag in tags:
+                self.assertIsNone(
+                    tracker.resolve_session(
+                        f"agy · ~/repo {tag}", window_tty=str(pts_p), window_cwd=str(proj)
+                    ),
+                    f"plain TTY must block global fallback after dead agy owner ({tag})",
+                )
+            os.symlink(str(lock_b), proc / "601" / "fd" / "3")
+            hit_b_dead = tracker.resolve_session(
+                f"agy · ~/repo {tags[0]}", window_tty=str(pts_p), window_cwd=str(proj)
+            )
+            self.assertIsNotNone(hit_b_dead)
+            assert hit_b_dead is not None
+            self.assertEqual((hit_b_dead.cli, hit_b_dead.session_id, hit_b_dead.matched_by), ("agy", cid_b, "tty_ps"))
+            (proc / "601" / "fd" / "3").unlink()
+
+            # 1c. Multi runtime_dirs on plain TTY: rt1 has P's released record, rt2 has Q's live record.
+            write_session_registry_entry(
+                rt1,
+                cli="agy",
+                session_id=cid_a,
+                jsonl_path=str(tp_a),
+                cwd=str(proj),
+                tty=str(pts_p),
+                agent_pid=601,
+            )
+            write_session_registry_entry(
+                rt2,
+                cli="agy",
+                session_id=cid_a,
+                jsonl_path=str(tp_a),
+                cwd=str(proj),
+                tty=str(pts_q),
+                agent_pid=602,
+            )
+            for order in ([rt1, rt2], [rt2, rt1]):
+                with mock.patch.object(tracker, "_candidate_runtime_dirs", return_value=order):
+                    for tag in tags:
+                        self.assertIsNone(
+                            tracker.resolve_session(
+                                f"agy · ~/repo {tag}", window_tty=str(pts_p), window_cwd=str(proj)
+                            ),
+                            f"multi-rt plain TTY must not hijack A ({tag}, order={order})",
+                        )
+            os.symlink(str(lock_b), proc / "601" / "fd" / "3")
+            with mock.patch.object(tracker, "_candidate_runtime_dirs", return_value=[rt1, rt2]):
+                hit_b_multi = tracker.resolve_session(
+                    f"agy · ~/repo {tags[0]}", window_tty=str(pts_p), window_cwd=str(proj)
+                )
+            self.assertIsNotNone(hit_b_multi)
+            assert hit_b_multi is not None
+            self.assertEqual((hit_b_multi.cli, hit_b_multi.session_id, hit_b_multi.matched_by), ("agy", cid_b, "tty_ps"))
+            (proc / "601" / "fd" / "3").unlink()
+
+            # 2. Darwin tmux path (non-/proc): Q took over A / dead owner / multi runtime_dirs.
+            pane_tty_p = "/dev/ttys010"
+            pane_tty_q = "/dev/ttys011"
+            tmux_sock = "/tmp/darwin-a2-r1.sock"
+            darwin_tracker = SessionTracker(
+                home_dir=home,
+                runtime_dir=rt1,
+                proc_root=missing_proc,
+                tmux_probe_fn=lambda: TmuxServerSnapshot(),
+            )
+            tty_rows_p = (
+                {700, 701},
+                [(701, "agy")],
+                False,
+                {701: 0.0},
+                {701: ["agy"]},
+                [(701, 700, "agy", 0.0, ["agy"])],
+            )
+
+            def _pane_p(tag: str) -> TmuxPaneInfo:
+                return TmuxPaneInfo(
+                    "%0", "$0", "@0", True, True, 700, pane_tty_p, tmux_sock, str(proj), f"agy {tag}"
+                )
+
+            def _alive_701_702(pid: int) -> bool:
+                return pid in (701, 702)
+
+            def _lsof_no_p_lock(pids, _proc_root=None, timeout=2.0):
+                files = {p: [str(lock_a)] for p in pids if p == 702}
+                cwds = {p: str(proj) for p in pids if p in (701, 702)}
+                obs = {p for p in pids if p in (701, 702)}
+                return files, cwds, obs
+
+            def _lsof_p_holds_b(pids, _proc_root=None, timeout=2.0):
+                files = {}
+                for p in pids:
+                    if p == 701:
+                        files[p] = [str(lock_b)]
+                    elif p == 702:
+                        files[p] = [str(lock_a)]
+                cwds = {p: str(proj) for p in pids if p in (701, 702)}
+                obs = {p for p in pids if p in (701, 702)}
+                return files, cwds, obs
+
+            # 2a. Q took over A in pane %2 (PID 702 holds lock_a); P in pane %0 runs agy (PID 701) with 0 locks.
+            write_session_registry_entry(
+                rt1,
+                cli="agy",
+                session_id=cid_a,
+                jsonl_path=str(tp_a),
+                cwd=str(proj),
+                tmux_pane="%2",
+                tmux_socket=tmux_sock,
+                tty=pane_tty_q,
+                agent_pid=702,
+            )
+            with (
+                mock.patch.object(sctx, "_list_tty_processes_detailed", return_value=tty_rows_p),
+                mock.patch.object(sreg, "_is_pid_alive", side_effect=_alive_701_702),
+                mock.patch.object(sctx, "_is_pid_alive", side_effect=_alive_701_702),
+                mock.patch.object(sdisc, "is_agy_presence_lock_held_nonproc", return_value=True),
+                mock.patch.object(
+                    sdisc, "_query_pids_open_files_cwds_and_observed", side_effect=_lsof_no_p_lock
+                ),
+            ):
+                for tag in tags:
+                    hit_d, auth_empty_d = darwin_tracker._resolve_tmux_active_pane_detailed(
+                        _pane_p(tag), [rt1], window_title="tmux"
+                    )
+                    self.assertIsNone(hit_d, f"Darwin tmux must block global fallback on foreign Q reg ({tag})")
+                    self.assertTrue(auth_empty_d)
+
+            # 2b. Dead registered owner PID (99701) in Darwin tmux while Q holds lock_a in same repo.
+            write_session_registry_entry(
+                rt1,
+                cli="agy",
+                session_id=cid_a,
+                jsonl_path=str(tp_a),
+                cwd=str(proj),
+                tmux_pane="%0",
+                tmux_socket=tmux_sock,
+                tty=pane_tty_p,
+                agent_pid=99701,
+            )
+            with (
+                mock.patch.object(sctx, "_list_tty_processes_detailed", return_value=tty_rows_p),
+                mock.patch.object(sreg, "_is_pid_alive", side_effect=_alive_701_702),
+                mock.patch.object(sctx, "_is_pid_alive", side_effect=_alive_701_702),
+                mock.patch.object(sdisc, "is_agy_presence_lock_held_nonproc", return_value=True),
+                mock.patch.object(
+                    sdisc, "_query_pids_open_files_cwds_and_observed", side_effect=_lsof_no_p_lock
+                ),
+            ):
+                for tag in tags:
+                    hit_dd, auth_empty_dd = darwin_tracker._resolve_tmux_active_pane_detailed(
+                        _pane_p(tag), [rt1], window_title="tmux"
+                    )
+                    self.assertIsNone(hit_dd, f"Darwin tmux must block global fallback on dead owner ({tag})")
+                    self.assertTrue(auth_empty_dd)
+
+            # 2c. Multi runtime_dirs in Darwin tmux: rt1 has P released (even without tmux_pane),
+            #     rt2 has Q live in %2 holding lock_a.
+            write_session_registry_entry(
+                rt1,
+                cli="agy",
+                session_id=cid_a,
+                jsonl_path=str(tp_a),
+                cwd=str(proj),
+                tty=pane_tty_p,
+                agent_pid=701,
+            )
+            write_session_registry_entry(
+                rt2,
+                cli="agy",
+                session_id=cid_a,
+                jsonl_path=str(tp_a),
+                cwd=str(proj),
+                tmux_pane="%2",
+                tmux_socket=tmux_sock,
+                tty=pane_tty_q,
+                agent_pid=702,
+            )
+            with (
+                mock.patch.object(sctx, "_list_tty_processes_detailed", return_value=tty_rows_p),
+                mock.patch.object(sreg, "_is_pid_alive", side_effect=_alive_701_702),
+                mock.patch.object(sctx, "_is_pid_alive", side_effect=_alive_701_702),
+                mock.patch.object(sdisc, "is_agy_presence_lock_held_nonproc", return_value=True),
+                mock.patch.object(
+                    sdisc, "_query_pids_open_files_cwds_and_observed", side_effect=_lsof_no_p_lock
+                ),
+            ):
+                for order in ([rt1, rt2], [rt2, rt1]):
+                    for tag in tags:
+                        hit_dm, auth_empty_dm = darwin_tracker._resolve_tmux_active_pane_detailed(
+                            _pane_p(tag), order, window_title="tmux"
+                        )
+                        self.assertIsNone(
+                            hit_dm,
+                            f"Darwin tmux multi-rt must not lose negative evidence ({tag}, order={order})",
+                        )
+                        self.assertTrue(auth_empty_dm)
+
+            # 2d. Positive control in Darwin tmux: when PID 701 holds its own lock_b, Stage 2b binds B!
+            with (
+                mock.patch.object(sctx, "_list_tty_processes_detailed", return_value=tty_rows_p),
+                mock.patch.object(sreg, "_is_pid_alive", side_effect=_alive_701_702),
+                mock.patch.object(sctx, "_is_pid_alive", side_effect=_alive_701_702),
+                mock.patch.object(sdisc, "is_agy_presence_lock_held_nonproc", return_value=True),
+                mock.patch.object(
+                    sdisc, "_query_pids_open_files_cwds_and_observed", side_effect=_lsof_p_holds_b
+                ),
+            ):
+                for tag in tags:
+                    hit_db, auth_empty_db = darwin_tracker._resolve_tmux_active_pane_detailed(
+                        _pane_p(tag), [rt1, rt2], window_title="tmux"
+                    )
+                    self.assertIsNotNone(hit_db, f"Darwin tmux must resolve own lock B ({tag})")
+                    assert hit_db is not None
+                    self.assertEqual(
+                        (hit_db.cli, hit_db.session_id, hit_db.matched_by),
+                        ("agy", cid_b, "tmux_proc_scan"),
+                    )
+                    self.assertFalse(auth_empty_db)
+
+    def test_plain_tty_rejects_detached_tmux_pane_registry_and_resolves_own_session(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            home, rt, proc, proj = root / "home", root / "rt", root / "proc", root / "repo"
+            for d in (home, rt, proc, proj):
+                d.mkdir(parents=True)
+
+            pts_p = root / "pts_p"
+            pts_q = root / "pts_q"
+            pts_r_client = root / "pts_r_client"
+            for p, mt in ((pts_p, 3000.0), (pts_q, 3100.0), (pts_r_client, 3200.0)):
+                p.write_text("", encoding="utf-8")
+                os.utime(p, (mt, mt))
+
+            cid_a = "abcdef01-1111-4111-8111-111111111111"
+            cid_b = "bbbb2222-2222-4222-8222-222222222222"
+            lock_a, tp_a = _write_agy_session(home, cid_a, str(proj), "已detach tmux中的会话A", mtime=4000.0)
+            lock_b, _tp_b = _write_agy_session(home, cid_b, str(proj), "普通终端P的新会话B", mtime=4100.0)
+            tags = (f"[#{cid_a[:6]}]", f"[#{cid_a[:7]}]", f"[#{cid_a[:8]}]")
+
+            # Q holds A inside a detached tmux pane "%2" (no attached tmux clients).
+            _write_fake_proc(
+                proc,
+                902,
+                comm="agy",
+                ppid=1,
+                cwd=str(proj),
+                cmdline=["agy"],
+                fds={"0": str(pts_q), "3": str(lock_a)},
+            )
+            write_session_registry_entry(
+                rt,
+                cli="agy",
+                session_id=cid_a,
+                jsonl_path=str(tp_a),
+                cwd=str(proj),
+                tmux_pane="%2",
+                tmux_socket="/tmp/detached-tmux.sock",
+                tty=str(pts_q),
+                agent_pid=902,
+            )
+
+            # Plain terminal P (PID 901 on pts_p) holds its own session B lock, but still has A's stale tag.
+            _write_fake_proc(
+                proc,
+                901,
+                comm="agy",
+                ppid=1,
+                cwd=str(proj),
+                cmdline=["agy"],
+                fds={"0": str(pts_p), "3": str(lock_b)},
+            )
+
+            detached_snap = TmuxServerSnapshot(
+                clients=(),
+                panes=(
+                    TmuxPaneInfo(
+                        "%2",
+                        "$0",
+                        "@0",
+                        True,
+                        True,
+                        902,
+                        str(pts_q),
+                        "/tmp/detached-tmux.sock",
+                        str(proj),
+                        f"agy {tags[2]}",
+                    ),
+                ),
+            )
+            tracker = SessionTracker(
+                home_dir=home,
+                runtime_dir=rt,
+                proc_root=proc,
+                tmux_probe_fn=lambda: detached_snap,
+            )
+
+            # 1. Plain TTY P (default allow_unscoped_fallback=True) holds B -> rejects detached tmux A, hits B!
+            for tag in tags:
+                hit_b = tracker.resolve_session(
+                    f"agy · ~/repo {tag}", window_tty=str(pts_p), window_cwd=str(proj)
+                )
+                self.assertIsNotNone(hit_b, f"plain TTY holding B must resolve B instead of detached tmux A ({tag})")
+                assert hit_b is not None
+                self.assertEqual((hit_b.cli, hit_b.session_id, hit_b.matched_by), ("agy", cid_b, "tty_ps"))
+
+            # 2. Plain TTY P running agy in same repo with NO lock -> rejects detached tmux A AND blocks global lock!
+            (proc / "901" / "fd" / "3").unlink()
+            for tag in tags:
+                self.assertIsNone(
+                    tracker.resolve_session(
+                        f"agy · ~/repo {tag}", window_tty=str(pts_p), window_cwd=str(proj)
+                    ),
+                    f"plain TTY with no lock must not bind detached tmux A ({tag})",
+                )
+
+            # 3. Even if another window R has an attached tmux client whose active pane Q (or a
+            #    sibling pane on that same server) carries the exact same session tag, plain TTY P
+            #    (not a tmux client) must NOT claim outer_hint_owned_by_tmux, must reject Q's
+            #    tmux_pane record, and must stay scoped to P (None when unlocked, B when locked).
+            for tag in tags:
+                pane_q_same_tag = TmuxPaneInfo(
+                    pane_id="%2",
+                    session_id="$0",
+                    window_id="@0",
+                    window_active=True,
+                    pane_active=True,
+                    pane_pid=902,
+                    pane_tty=str(pts_q),
+                    socket_path="/tmp/detached-tmux.sock",
+                    current_path=str(proj),
+                    pane_title=f"agy {tag}",
+                )
+                attached_other_snap = TmuxServerSnapshot(
+                    clients=(
+                        TmuxClientInfo(
+                            session_id="$0",
+                            window_id="@0",
+                            pane_id="%2",
+                            activity=1000.0,
+                            client_tty=str(pts_r_client),
+                            client_pid=999,
+                            focused=False,
+                            socket_path="/tmp/detached-tmux.sock",
+                        ),
+                    ),
+                    panes=(pane_q_same_tag,),
+                )
+                tracker_other = SessionTracker(
+                    home_dir=home,
+                    runtime_dir=rt,
+                    proc_root=proc,
+                    tmux_probe_fn=lambda snap=attached_other_snap: snap,
+                )
+                selected = tracker_other._select_active_tmux_target(
+                    attached_other_snap,
+                    f"agy · ~/repo {tag}",
+                    window_tty=str(pts_p),
+                )
+                self.assertIsNotNone(selected)
+                assert selected is not None
+                self.assertEqual(selected[1].pane_id, "%2")
+                self.assertIsNone(
+                    tracker_other.resolve_session(
+                        f"agy · ~/repo {tag}", window_tty=str(pts_p), window_cwd=str(proj)
+                    ),
+                    f"plain TTY P must not bind tmux A via other window R's active pane ({tag})",
+                )
+
+                # Also verify sibling pane on window R's server carrying the same tag.
+                sibling_snap = TmuxServerSnapshot(
+                    clients=(
+                        TmuxClientInfo(
+                            session_id="$0",
+                            window_id="@0",
+                            pane_id="%3",
+                            activity=1000.0,
+                            client_tty=str(pts_r_client),
+                            client_pid=999,
+                            focused=False,
+                            socket_path="/tmp/detached-tmux.sock",
+                        ),
+                    ),
+                    panes=(
+                        TmuxPaneInfo(
+                            pane_id="%3",
+                            session_id="$0",
+                            window_id="@0",
+                            window_active=True,
+                            pane_active=True,
+                            pane_pid=998,
+                            pane_tty=str(pts_r_client),
+                            socket_path="/tmp/detached-tmux.sock",
+                            current_path=str(proj),
+                            pane_title="zsh",
+                        ),
+                        TmuxPaneInfo(
+                            pane_id="%2",
+                            session_id="$0",
+                            window_id="@0",
+                            window_active=True,
+                            pane_active=False,
+                            pane_pid=902,
+                            pane_tty=str(pts_q),
+                            socket_path="/tmp/detached-tmux.sock",
+                            current_path=str(proj),
+                            pane_title=f"agy {tag}",
+                        ),
+                    ),
+                )
+                tracker_sibling = SessionTracker(
+                    home_dir=home,
+                    runtime_dir=rt,
+                    proc_root=proc,
+                    tmux_probe_fn=lambda snap=sibling_snap: snap,
+                )
+                self.assertIsNone(
+                    tracker_sibling.resolve_session(
+                        f"agy · ~/repo {tag}", window_tty=str(pts_p), window_cwd=str(proj)
+                    ),
+                    f"plain TTY P must not bind tmux A via other window R's sibling pane ({tag})",
+                )
+
+            os.symlink(str(lock_b), proc / "901" / "fd" / "3")
+            for tag in tags:
+                attached_other_snap_b = TmuxServerSnapshot(
+                    clients=(
+                        TmuxClientInfo(
+                            session_id="$0",
+                            window_id="@0",
+                            pane_id="%2",
+                            activity=1000.0,
+                            client_tty=str(pts_r_client),
+                            client_pid=999,
+                            focused=False,
+                            socket_path="/tmp/detached-tmux.sock",
+                        ),
+                    ),
+                    panes=(
+                        TmuxPaneInfo(
+                            pane_id="%2",
+                            session_id="$0",
+                            window_id="@0",
+                            window_active=True,
+                            pane_active=True,
+                            pane_pid=902,
+                            pane_tty=str(pts_q),
+                            socket_path="/tmp/detached-tmux.sock",
+                            current_path=str(proj),
+                            pane_title=f"agy {tag}",
+                        ),
+                    ),
+                )
+                tracker_other_b = SessionTracker(
+                    home_dir=home,
+                    runtime_dir=rt,
+                    proc_root=proc,
+                    tmux_probe_fn=lambda snap=attached_other_snap_b: snap,
+                )
+                hit_b_other = tracker_other_b.resolve_session(
+                    f"agy · ~/repo {tag}", window_tty=str(pts_p), window_cwd=str(proj)
+                )
+                self.assertIsNotNone(hit_b_other, f"plain TTY holding B must resolve B ({tag})")
+                assert hit_b_other is not None
+                self.assertEqual(
+                    (hit_b_other.cli, hit_b_other.session_id, hit_b_other.matched_by),
+                    ("agy", cid_b, "tty_ps"),
+                )
+
+            # 4. Control: unscoped title lookup (unknown window_tty="") retains detached tmux registry compatibility.
+            hit_unscoped = tracker.resolve_session(f"agy · ~/repo {tags[0]}")
+            self.assertIsNotNone(hit_unscoped)
+            assert hit_unscoped is not None
+            self.assertEqual((hit_unscoped.cli, hit_unscoped.session_id, hit_unscoped.matched_by), ("agy", cid_a, "registry"))
+
+    def test_tmux_client_rejects_foreign_tmux_server_registry_and_resolves_active_pane(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            home, rt, proc, proj = root / "home", root / "rt", root / "proc", root / "repo"
+            for d in (home, rt, proc, proj):
+                d.mkdir(parents=True)
+
+            pts_p_client = root / "pts_p_client"
+            pts_p_pane = root / "pts_p_pane"
+            pts_q_pane = root / "pts_q_pane"
+            for p, mt in ((pts_p_client, 3000.0), (pts_p_pane, 3100.0), (pts_q_pane, 3200.0)):
+                p.write_text("", encoding="utf-8")
+                os.utime(p, (mt, mt))
+
+            sock_p = "/tmp/tmux-server-p.sock"
+            sock_q = "/tmp/tmux-server-q.sock"
+            cid_a = "abcdef01-1111-4111-8111-111111111111"
+            cid_b = "bbbb2222-2222-4222-8222-222222222222"
+            lock_a, tp_a = _write_agy_session(home, cid_a, str(proj), "异服tmux Q的会话A", mtime=4000.0)
+            lock_b, tp_b = _write_agy_session(home, cid_b, str(proj), "当前tmux P窗格的新会话B", mtime=4100.0)
+            tags_a = (f"[#{cid_a[:6]}]", f"[#{cid_a[:7]}]", f"[#{cid_a[:8]}]")
+            tags_b = (f"[#{cid_b[:6]}]", f"[#{cid_b[:7]}]", f"[#{cid_b[:8]}]")
+
+            # Foreign tmux server Q pane %9 holds live session A with valid registry entry.
+            _write_fake_proc(
+                proc,
+                912,
+                comm="agy",
+                ppid=1,
+                cwd=str(proj),
+                cmdline=["agy"],
+                fds={"0": str(pts_q_pane), "3": str(lock_a)},
+            )
+            write_session_registry_entry(
+                rt,
+                cli="agy",
+                session_id=cid_a,
+                jsonl_path=str(tp_a),
+                cwd=str(proj),
+                tmux_pane="%9",
+                tmux_socket=sock_q,
+                tty=str(pts_q_pane),
+                agent_pid=912,
+            )
+
+            # Foreground tmux server P active pane %1 holds live session B (initially locked).
+            _write_fake_proc(
+                proc,
+                911,
+                comm="agy",
+                ppid=1,
+                cwd=str(proj),
+                cmdline=["agy"],
+                fds={"0": str(pts_p_pane), "3": str(lock_b)},
+            )
+
+            snap_p = TmuxServerSnapshot(
+                clients=(
+                    TmuxClientInfo(
+                        session_id="$1",
+                        window_id="@1",
+                        pane_id="%1",
+                        activity=2000.0,
+                        client_tty=str(pts_p_client),
+                        client_pid=910,
+                        focused=True,
+                        socket_path=sock_p,
+                    ),
+                ),
+                panes=(
+                    TmuxPaneInfo(
+                        pane_id="%1",
+                        session_id="$1",
+                        window_id="@1",
+                        window_active=True,
+                        pane_active=True,
+                        pane_pid=911,
+                        pane_tty=str(pts_p_pane),
+                        socket_path=sock_p,
+                        current_path=str(proj),
+                        pane_title="agy",
+                    ),
+                ),
+            )
+            tracker = SessionTracker(
+                home_dir=home,
+                runtime_dir=rt,
+                proc_root=proc,
+                tmux_probe_fn=lambda: snap_p,
+            )
+
+            # 1. Foreground TTY attached to server P (holding B), outer title has stale tag from server Q (A)
+            #    with default allow_unscoped_fallback=True -> rejects foreign Q's A, resolves P's B!
+            for tag in tags_a:
+                hit_b = tracker.resolve_session(
+                    f"agy · ~/repo {tag}", window_tty=str(pts_p_client), window_cwd=str(proj)
+                )
+                self.assertIsNotNone(hit_b, f"tmux server P holding B must resolve B instead of Q's A ({tag})")
+                assert hit_b is not None
+                self.assertEqual(
+                    (hit_b.cli, hit_b.session_id, hit_b.matched_by),
+                    ("agy", cid_b, "tmux_proc_scan"),
+                )
+
+            # 2. Foreground tmux server P pane runs unlocked agy in same repo -> rejects Q's A and returns None!
+            (proc / "911" / "fd" / "3").unlink()
+            for tag in tags_a:
+                self.assertIsNone(
+                    tracker.resolve_session(
+                        f"agy · ~/repo {tag}", window_tty=str(pts_p_client), window_cwd=str(proj)
+                    ),
+                    f"unlocked tmux server P pane must not bind foreign server Q's A ({tag})",
+                )
+
+            # 2b. Darwin non-/proc path: unlocked agy in server P pane must also block global lock fallback!
+            darwin_tracker = SessionTracker(
+                home_dir=home,
+                runtime_dir=rt,
+                proc_root=root / "no_proc",
+                tmux_probe_fn=lambda: snap_p,
+            )
+            tty_rows_p = (
+                {911},
+                [(911, "agy")],
+                False,
+                {911: 4200.0},
+                {911: ["agy"]},
+                [(911, 1, "agy", 4200.0, ["agy"])],
+            )
+            with (
+                mock.patch.object(sctx, "_list_tty_processes_detailed", return_value=tty_rows_p),
+                mock.patch.object(sreg, "_is_pid_alive", side_effect=lambda pid: pid in (911, 912)),
+                mock.patch.object(sctx, "_is_pid_alive", side_effect=lambda pid: pid in (911, 912)),
+                mock.patch.object(sdisc, "is_agy_presence_lock_held_nonproc", return_value=True),
+                mock.patch.object(
+                    sctx,
+                    "_query_pids_open_files_and_cwds",
+                    return_value=({911: ()}, {911: str(proj)}),
+                ),
+                mock.patch.object(
+                    sdisc,
+                    "_query_pids_open_files_cwds_and_observed",
+                    return_value=({911: ()}, {911: str(proj)}, {911}),
+                ),
+            ):
+                for tag in tags_a:
+                    self.assertIsNone(
+                        darwin_tracker.resolve_session(
+                            f"agy · ~/repo {tag}", window_tty=str(pts_p_client), window_cwd=str(proj)
+                        ),
+                        f"Darwin unlocked tmux server P pane must block global lock fallback to Q's A ({tag})",
+                    )
+
+            # 3. Control: unknown window_tty="" (unscoped) retains foreign tmux server registry compatibility.
+            for tag in tags_a:
+                hit_unscoped = tracker.resolve_session(f"agy · ~/repo {tag}")
+                self.assertIsNotNone(hit_unscoped, f"unscoped title lookup must still hit Q's A ({tag})")
+                assert hit_unscoped is not None
+                self.assertEqual(
+                    (hit_unscoped.cli, hit_unscoped.session_id, hit_unscoped.matched_by),
+                    ("agy", cid_a, "registry"),
+                )
+
+            # 4. Control: same tmux server P and same active pane %1 resolves normally via tmux_registry.
+            os.symlink(str(lock_b), proc / "911" / "fd" / "3")
+            write_session_registry_entry(
+                rt,
+                cli="agy",
+                session_id=cid_b,
+                jsonl_path=str(tp_b),
+                cwd=str(proj),
+                tmux_pane="%1",
+                tmux_socket=sock_p,
+                tty=str(pts_p_pane),
+                agent_pid=911,
+            )
+            for tag in tags_b:
+                hit_same = tracker.resolve_session(
+                    f"agy · ~/repo {tag}", window_tty=str(pts_p_client), window_cwd=str(proj)
+                )
+                self.assertIsNotNone(hit_same, f"same-server same-pane tag must resolve B ({tag})")
+                assert hit_same is not None
+                self.assertEqual(
+                    (hit_same.cli, hit_same.session_id, hit_same.matched_by),
+                    ("agy", cid_b, "tmux_registry"),
+                )
+
+    def test_plain_tty_unhooked_stale_tag_rejects_foreign_tmux_and_preserves_control(self) -> None:
+        """Regression A (Astra R2 P1 #1): plain non-tmux TTY with unhooked stale tag matching another window's tmux pane."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            home, rt, proc, proj = root / "home", root / "rt", root / "proc", root / "repo"
+            for d in (home, rt, proc, proj):
+                d.mkdir(parents=True)
+
+            pts_p = root / "pts_p"
+            pts_q = root / "pts_q"
+            pts_r_client = root / "pts_r_client"
+            for p, mt in ((pts_p, 3000.0), (pts_q, 3100.0), (pts_r_client, 3200.0)):
+                p.write_text("", encoding="utf-8")
+                os.utime(p, (mt, mt))
+
+            # Unhooked Codex sessions A (in window R's tmux pane Q) and B (own session on plain TTY P).
+            cx_a = "0196aaaa-1111-7111-8111-111111111111"
+            cx_b = "0196bbbb-2222-7222-8222-222222222222"
+            roll_a = _write_codex_rollout(home, cx_a, str(proj), "异窗tmux窗格Q中的无钩子Codex A", mtime=4000.0)
+            roll_b = _write_codex_rollout(home, cx_b, str(proj), "普通终端P中的无钩子Codex B", mtime=4100.0)
+            cx_tags = (f"[#{cx_a[:6]}]", f"[#{cx_a[:7]}]", f"[#{cx_a[:8]}]", cx_a)
+
+            # No registry entries at all: Q runs unhooked Codex A inside attached tmux on window R.
+            _write_fake_proc(
+                proc,
+                922,
+                comm="codex",
+                ppid=1,
+                cwd=str(proj),
+                cmdline=["codex"],
+                fds={"0": str(pts_q), "3": str(roll_a)},
+            )
+
+            def _make_attached_snap(pane_tag: str, *, as_sibling: bool = False) -> TmuxServerSnapshot:
+                pane_q = TmuxPaneInfo(
+                    pane_id="%2",
+                    session_id="$0",
+                    window_id="@0",
+                    window_active=True,
+                    pane_active=not as_sibling,
+                    pane_pid=922,
+                    pane_tty=str(pts_q),
+                    socket_path="/tmp/other-win-tmux.sock",
+                    current_path=str(proj),
+                    pane_title=f"codex {pane_tag}",
+                )
+                if not as_sibling:
+                    return TmuxServerSnapshot(
+                        clients=(
+                            TmuxClientInfo(
+                                session_id="$0",
+                                window_id="@0",
+                                pane_id="%2",
+                                activity=2000.0,
+                                client_tty=str(pts_r_client),
+                                client_pid=999,
+                                focused=False,
+                                socket_path="/tmp/other-win-tmux.sock",
+                            ),
+                        ),
+                        panes=(pane_q,),
+                    )
+                pane_other = TmuxPaneInfo(
+                    pane_id="%3",
+                    session_id="$0",
+                    window_id="@0",
+                    window_active=True,
+                    pane_active=True,
+                    pane_pid=998,
+                    pane_tty=str(pts_r_client),
+                    socket_path="/tmp/other-win-tmux.sock",
+                    current_path=str(proj),
+                    pane_title="zsh",
+                )
+                return TmuxServerSnapshot(
+                    clients=(
+                        TmuxClientInfo(
+                            session_id="$0",
+                            window_id="@0",
+                            pane_id="%3",
+                            activity=2000.0,
+                            client_tty=str(pts_r_client),
+                            client_pid=999,
+                            focused=False,
+                            socket_path="/tmp/other-win-tmux.sock",
+                        ),
+                    ),
+                    panes=(pane_other, pane_q),
+                )
+
+            # 1a. Plain TTY P has no proc entries at all (empty TTY): must NOT enter _resolve_active_tmux_phase
+            #     nor bind Q's A via global /proc title_prefix / title_uuid!
+            for tag in cx_tags:
+                for as_sibling in (False, True):
+                    snap = _make_attached_snap(tag, as_sibling=as_sibling)
+                    tracker = SessionTracker(
+                        home_dir=home,
+                        runtime_dir=rt,
+                        proc_root=proc,
+                        tmux_probe_fn=lambda s=snap: s,
+                    )
+                    self.assertIsNone(
+                        tracker.resolve_session(
+                            f"codex · ~/repo {tag}", window_tty=str(pts_p), window_cwd=str(proj)
+                        ),
+                        f"empty plain TTY P (no proc) must return None (tag={tag}, sibling={as_sibling})",
+                    )
+
+            # 1b. Plain TTY P is an empty shell (zsh on pts_p): must return None, never Q's A.
+            _write_fake_proc(
+                proc,
+                920,
+                comm="zsh",
+                ppid=1,
+                cwd=str(proj),
+                cmdline=["zsh"],
+                fds={"0": str(pts_p)},
+            )
+            for tag in cx_tags:
+                for as_sibling in (False, True):
+                    snap = _make_attached_snap(tag, as_sibling=as_sibling)
+                    tracker = SessionTracker(
+                        home_dir=home,
+                        runtime_dir=rt,
+                        proc_root=proc,
+                        tmux_probe_fn=lambda s=snap: s,
+                    )
+                    self.assertIsNone(
+                        tracker.resolve_session(
+                            f"codex · ~/repo {tag}", window_tty=str(pts_p), window_cwd=str(proj)
+                        ),
+                        f"plain TTY P empty zsh must return None (tag={tag}, sibling={as_sibling})",
+                    )
+
+            # 2. Plain TTY P runs its own unhooked Codex session B: must resolve B, never Q's A.
+            _write_fake_proc(
+                proc,
+                921,
+                comm="codex",
+                ppid=920,
+                cwd=str(proj),
+                cmdline=["codex"],
+                fds={"0": str(pts_p), "3": str(roll_b)},
+            )
+            for tag in cx_tags:
+                for as_sibling in (False, True):
+                    snap = _make_attached_snap(tag, as_sibling=as_sibling)
+                    tracker = SessionTracker(
+                        home_dir=home,
+                        runtime_dir=rt,
+                        proc_root=proc,
+                        tmux_probe_fn=lambda s=snap: s,
+                    )
+                    hit_b = tracker.resolve_session(
+                        f"codex · ~/repo {tag}", window_tty=str(pts_p), window_cwd=str(proj)
+                    )
+                    self.assertIsNotNone(
+                        hit_b, f"plain TTY P running B must resolve B (tag={tag}, sibling={as_sibling})"
+                    )
+                    assert hit_b is not None
+                    self.assertEqual(
+                        (hit_b.cli, hit_b.session_id, hit_b.matched_by),
+                        ("codex", cx_b, "tty_ps"),
+                    )
+
+            # 3. Plain TTY P runs unlocked agy in same repo while Q holds unhooked agy A (no registry):
+            #    must block global lock fallback and return None!
+            (proc / "921" / "fd" / "3").unlink()
+            (proc / "921" / "fd" / "0").unlink()
+            (proc / "921" / "comm").write_text("zsh\n", encoding="utf-8")
+            (proc / "921" / "stat").write_text(
+                "921 (zsh) S 920 921 921 0 921 0 0 0 0 0 0 0 0 20 0 1 0 100\n", encoding="utf-8"
+            )
+            agy_a = "abcdef01-1111-4111-8111-111111111111"
+            lock_a, _tp_a = _write_agy_session(home, agy_a, str(proj), "异窗tmux无钩子agy A", mtime=4200.0)
+            agy_tags = (f"[#{agy_a[:6]}]", f"[#{agy_a[:7]}]", f"[#{agy_a[:8]}]", agy_a)
+            _write_fake_proc(
+                proc,
+                923,
+                comm="agy",
+                ppid=1,
+                cwd=str(proj),
+                cmdline=["agy"],
+                fds={"0": str(pts_q), "3": str(lock_a)},
+            )
+            _write_fake_proc(
+                proc,
+                924,
+                comm="agy",
+                ppid=920,
+                cwd=str(proj),
+                cmdline=["agy"],
+                fds={"0": str(pts_p)},
+            )
+            for tag in agy_tags:
+                pane_q_agy = TmuxPaneInfo(
+                    pane_id="%2",
+                    session_id="$0",
+                    window_id="@0",
+                    window_active=True,
+                    pane_active=True,
+                    pane_pid=923,
+                    pane_tty=str(pts_q),
+                    socket_path="/tmp/other-win-tmux.sock",
+                    current_path=str(proj),
+                    pane_title=f"agy {tag}",
+                )
+                snap_agy = TmuxServerSnapshot(
+                    clients=(
+                        TmuxClientInfo(
+                            session_id="$0",
+                            window_id="@0",
+                            pane_id="%2",
+                            activity=2000.0,
+                            client_tty=str(pts_r_client),
+                            client_pid=999,
+                            focused=False,
+                            socket_path="/tmp/other-win-tmux.sock",
+                        ),
+                    ),
+                    panes=(pane_q_agy,),
+                )
+                tracker_agy = SessionTracker(
+                    home_dir=home,
+                    runtime_dir=rt,
+                    proc_root=proc,
+                    tmux_probe_fn=lambda s=snap_agy: s,
+                )
+                self.assertIsNone(
+                    tracker_agy.resolve_session(
+                        f"agy · ~/repo {tag}", window_tty=str(pts_p), window_cwd=str(proj)
+                    ),
+                    f"plain TTY P running unlocked agy must block global lock fallback to Q's A ({tag})",
+                )
+
+            # 4. Control: with no foreign tmux conflict, unhooked plain TTY title lookup still works
+            #    for 6/7/8-char tags and full UUID!
+            tracker_ctrl = SessionTracker(
+                home_dir=home,
+                runtime_dir=rt,
+                proc_root=proc,
+                tmux_probe_fn=lambda: TmuxServerSnapshot(clients=(), panes=()),
+            )
+            for tag in cx_tags:
+                hit_ctrl = tracker_ctrl.resolve_session(
+                    f"codex · ~/repo {tag}", window_tty=str(pts_p), window_cwd=str(proj)
+                )
+                self.assertIsNotNone(hit_ctrl, f"control unhooked plain TTY lookup must resolve ({tag})")
+                assert hit_ctrl is not None
+                self.assertEqual((hit_ctrl.cli, hit_ctrl.session_id), ("codex", cx_a))
+
+    def test_darwin_tmux_sibling_pane_stale_tag_blocks_agy_global_lock_fallback(self) -> None:
+        """Regression B (Astra R2 P1 #2): Darwin same tmux server switch from Q(A) to unlocked agy P blocks global lock."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            home, rt, proj = root / "home", root / "rt", root / "repo"
+            for d in (home, rt, proj):
+                d.mkdir(parents=True)
+
+            sock = "/tmp/darwin-same-server.sock"
+            pts_client = "/dev/ttys100"
+            pts_pane_p = "/dev/ttys101"
+            pts_pane_q = "/dev/ttys102"
+
+            cid_a = "abcdef01-1111-4111-8111-111111111111"
+            cid_b = "bbbb2222-2222-4222-8222-222222222222"
+            _lock_a, _tp_a = _write_agy_session(home, cid_a, str(proj), "同服后台窗格Q的会话A", mtime=4000.0)
+            lock_b, _tp_b = _write_agy_session(home, cid_b, str(proj), "当前活动窗格P的新会话B", mtime=4100.0)
+            tags_a = (f"[#{cid_a[:6]}]", f"[#{cid_a[:7]}]", f"[#{cid_a[:8]}]")
+
+            tty_rows_p = (
+                {931},
+                [(931, "agy")],
+                False,
+                {931: 4200.0},
+                {931: ["agy"]},
+                [(931, 1, "agy", 4200.0, ["agy"])],
+            )
+
+            for tag in tags_a:
+                snap = TmuxServerSnapshot(
+                    clients=(
+                        TmuxClientInfo(
+                            session_id="$0",
+                            window_id="@0",
+                            pane_id="%1",
+                            activity=2000.0,
+                            client_tty=pts_client,
+                            client_pid=930,
+                            focused=True,
+                            socket_path=sock,
+                        ),
+                    ),
+                    panes=(
+                        TmuxPaneInfo(
+                            pane_id="%1",
+                            session_id="$0",
+                            window_id="@0",
+                            window_active=True,
+                            pane_active=True,
+                            pane_pid=931,
+                            pane_tty=pts_pane_p,
+                            socket_path=sock,
+                            current_path=str(proj),
+                            pane_title="agy",
+                        ),
+                        TmuxPaneInfo(
+                            pane_id="%2",
+                            session_id="$0",
+                            window_id="@0",
+                            window_active=True,
+                            pane_active=False,
+                            pane_pid=932,
+                            pane_tty=pts_pane_q,
+                            socket_path=sock,
+                            current_path=str(proj),
+                            pane_title=f"agy {tag}",
+                        ),
+                    ),
+                )
+                darwin_tracker = SessionTracker(
+                    home_dir=home,
+                    runtime_dir=rt,
+                    proc_root=root / "no_proc",
+                    tmux_probe_fn=lambda s=snap: s,
+                )
+
+                # 1. Active pane P runs unlocked agy in same repo -> Darwin Stage 2b blocks global lock fallback!
+                with (
+                    mock.patch.object(sctx, "_list_tty_processes_detailed", return_value=tty_rows_p),
+                    mock.patch.object(sreg, "_is_pid_alive", side_effect=lambda pid: pid in (931, 932)),
+                    mock.patch.object(sctx, "_is_pid_alive", side_effect=lambda pid: pid in (931, 932)),
+                    mock.patch.object(sdisc, "is_agy_presence_lock_held_nonproc", return_value=True),
+                    mock.patch.object(
+                        sctx,
+                        "_query_pids_open_files_and_cwds",
+                        return_value=({931: ()}, {931: str(proj)}),
+                    ),
+                    mock.patch.object(
+                        sdisc,
+                        "_query_pids_open_files_cwds_and_observed",
+                        return_value=({931: ()}, {931: str(proj)}, {931}),
+                    ),
+                ):
+                    for w_tty in (pts_client, ""):
+                        self.assertIsNone(
+                            darwin_tracker.resolve_session(
+                                f"agy · ~/repo {tag}", window_tty=w_tty, window_cwd=str(proj)
+                            ),
+                            f"Darwin unlocked tmux pane P must not steal sibling Q's A ({tag}, tty={w_tty!r})",
+                        )
+
+                # 2. Active pane P holds its own session B lock -> resolves B via tmux_proc_scan!
+                with (
+                    mock.patch.object(sctx, "_list_tty_processes_detailed", return_value=tty_rows_p),
+                    mock.patch.object(sreg, "_is_pid_alive", side_effect=lambda pid: pid in (931, 932)),
+                    mock.patch.object(sctx, "_is_pid_alive", side_effect=lambda pid: pid in (931, 932)),
+                    mock.patch.object(sdisc, "is_agy_presence_lock_held_nonproc", return_value=True),
+                    mock.patch.object(
+                        sctx,
+                        "_query_pids_open_files_and_cwds",
+                        return_value=({931: (str(lock_b),)}, {931: str(proj)}),
+                    ),
+                    mock.patch.object(
+                        sdisc,
+                        "_query_pids_open_files_cwds_and_observed",
+                        return_value=({931: (str(lock_b),)}, {931: str(proj)}, {931}),
+                    ),
+                ):
+                    for w_tty in (pts_client, ""):
+                        hit_b = darwin_tracker.resolve_session(
+                            f"agy · ~/repo {tag}", window_tty=w_tty, window_cwd=str(proj)
+                        )
+                        self.assertIsNotNone(
+                            hit_b,
+                            f"Darwin tmux pane P holding B lock must resolve B ({tag}, tty={w_tty!r})",
+                        )
+                        assert hit_b is not None
+                        self.assertEqual(
+                            (hit_b.cli, hit_b.session_id, hit_b.matched_by),
+                            ("agy", cid_b, "tmux_proc_scan"),
+                        )
+
+    def test_wsl_unknown_tty_multi_tmux_clients_keeps_first_client_on_sibling_stale_tag(self) -> None:
+        """Regression (Astra R3): WSL2 unknown TTY keeps project-matched client P instead of reselecting busier Q."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            home, rt, proc = root / "home", root / "rt", root / "proc"
+            proj_p, proj_q = root / "alpha_proj", root / "beta_proj"
+            for d in (home, rt, proc, proj_p, proj_q):
+                d.mkdir(parents=True)
+
+            pts_p_cur = root / "pts_p_cur"
+            pts_p_sib = root / "pts_p_sib"
+            pts_q_cur = root / "pts_q_cur"
+            pts_client_p = root / "pts_client_p"
+            pts_client_q = root / "pts_client_q"
+            for p, mt in (
+                (pts_p_cur, 3000.0),
+                (pts_p_sib, 3100.0),
+                (pts_q_cur, 3200.0),
+                (pts_client_p, 3300.0),
+                (pts_client_q, 3400.0),
+            ):
+                p.write_text("", encoding="utf-8")
+                os.utime(p, (mt, mt))
+
+            cid_a = "abcdef01-1111-4111-8111-111111111111"
+            cid_b = "bbbb2222-2222-4222-8222-222222222222"
+            cid_c = "cccc3333-3333-4333-8333-333333333333"
+            lock_a, _tp_a = _write_agy_session(home, cid_a, str(proj_p), "前台P同服兄弟窗格旧会话A", mtime=4000.0)
+            lock_b, _tp_b = _write_agy_session(home, cid_b, str(proj_p), "前台P当前窗格新会话B", mtime=4100.0)
+            lock_c, _tp_c = _write_agy_session(home, cid_c, str(proj_q), "后台更活跃客户端Q的会话C", mtime=4200.0)
+            tags_a = (f"[#{cid_a[:6]}]", f"[#{cid_a[:7]}]", f"[#{cid_a[:8]}]")
+
+            # P's sibling pane holds A; background client Q holds C.
+            _write_fake_proc(
+                proc,
+                942,
+                comm="agy",
+                ppid=1,
+                cwd=str(proj_p),
+                cmdline=["agy"],
+                fds={"0": str(pts_p_sib), "3": str(lock_a)},
+            )
+            _write_fake_proc(
+                proc,
+                943,
+                comm="agy",
+                ppid=1,
+                cwd=str(proj_q),
+                cmdline=["agy"],
+                fds={"0": str(pts_q_cur), "3": str(lock_c)},
+            )
+
+            sock_p = "/tmp/wsl-tmux-p.sock"
+            sock_q = "/tmp/wsl-tmux-q.sock"
+
+            def _make_snap(tag: str, *, same_server: bool) -> TmuxServerSnapshot:
+                q_sock = sock_p if same_server else sock_q
+                q_sess = "$1" if same_server else "$0"
+                q_win = "@1" if same_server else "@0"
+                q_pane = "%3" if same_server else "%1"
+                return TmuxServerSnapshot(
+                    clients=(
+                        TmuxClientInfo(
+                            session_id="$0",
+                            window_id="@0",
+                            pane_id="%1",
+                            activity=1000.0,
+                            client_tty=str(pts_client_p),
+                            client_pid=940,
+                            focused=False,
+                            socket_path=sock_p,
+                        ),
+                        TmuxClientInfo(
+                            session_id=q_sess,
+                            window_id=q_win,
+                            pane_id=q_pane,
+                            activity=5000.0,
+                            client_tty=str(pts_client_q),
+                            client_pid=950,
+                            focused=True,
+                            socket_path=q_sock,
+                        ),
+                    ),
+                    panes=(
+                        TmuxPaneInfo(
+                            pane_id="%1",
+                            session_id="$0",
+                            window_id="@0",
+                            window_active=True,
+                            pane_active=True,
+                            pane_pid=941,
+                            pane_tty=str(pts_p_cur),
+                            socket_path=sock_p,
+                            current_path=str(proj_p),
+                            pane_title="agy",
+                        ),
+                        TmuxPaneInfo(
+                            pane_id="%2",
+                            session_id="$0",
+                            window_id="@0",
+                            window_active=True,
+                            pane_active=False,
+                            pane_pid=942,
+                            pane_tty=str(pts_p_sib),
+                            socket_path=sock_p,
+                            current_path=str(proj_p),
+                            pane_title=f"agy {tag}",
+                        ),
+                        TmuxPaneInfo(
+                            pane_id=q_pane,
+                            session_id=q_sess,
+                            window_id=q_win,
+                            window_active=True,
+                            pane_active=True,
+                            pane_pid=943,
+                            pane_tty=str(pts_q_cur),
+                            socket_path=q_sock,
+                            current_path=str(proj_q),
+                            pane_title="agy",
+                        ),
+                    ),
+                )
+
+            # 1. Foreground client P's active pane holds its own session B lock:
+            #    must keep P (selected by project dir name) and resolve B, never reselect busier Q -> C.
+            _write_fake_proc(
+                proc,
+                941,
+                comm="agy",
+                ppid=1,
+                cwd=str(proj_p),
+                cmdline=["agy"],
+                fds={"0": str(pts_p_cur), "3": str(lock_b)},
+            )
+            for same_server in (True, False):
+                for tag in tags_a:
+                    snap = _make_snap(tag, same_server=same_server)
+                    tracker = SessionTracker(
+                        home_dir=home,
+                        runtime_dir=rt,
+                        proc_root=proc,
+                        tmux_probe_fn=lambda s=snap: s,
+                    )
+                    hit_b = tracker.resolve_session(
+                        f"agy · ~/alpha_proj {tag}", window_tty="", window_cwd=""
+                    )
+                    self.assertIsNotNone(
+                        hit_b,
+                        f"WSL2 unknown TTY must retain P and resolve B (same_server={same_server}, tag={tag})",
+                    )
+                    assert hit_b is not None
+                    self.assertEqual(
+                        (hit_b.cli, hit_b.session_id, hit_b.matched_by),
+                        ("agy", cid_b, "tmux_proc_scan"),
+                        f"must resolve P's own B, not Q's C or sibling A (same_server={same_server}, tag={tag})",
+                    )
+
+            # 2. Foreground client P's active pane runs unlocked agy (no lock fd):
+            #    must still keep P AND block agy global lock fallback -> return None (neither A nor C).
+            (proc / "941" / "fd" / "3").unlink()
+            lock_b.unlink()
+            for same_server in (True, False):
+                for tag in tags_a:
+                    snap = _make_snap(tag, same_server=same_server)
+                    tracker = SessionTracker(
+                        home_dir=home,
+                        runtime_dir=rt,
+                        proc_root=proc,
+                        tmux_probe_fn=lambda s=snap: s,
+                    )
+                    self.assertIsNone(
+                        tracker.resolve_session(
+                            f"agy · ~/alpha_proj {tag}", window_tty="", window_cwd=""
+                        ),
+                        f"WSL2 unlocked agy on P must return None, never steal A or reselect Q->C (same_server={same_server}, tag={tag})",
+                    )
 
 
 if __name__ == "__main__":

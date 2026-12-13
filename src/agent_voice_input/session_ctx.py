@@ -393,6 +393,7 @@ class _ResolveCtx:
     stale_hint_fallthrough: bool = False
     stale_hint_ttys: set[str] = field(default_factory=set)
     stale_full_uuid_tmux_only: bool = False
+    agy_reg_rejected: bool = False
     neutralize_outer_title: bool = False
     eff_title: str = ""
     tty_matches_tmux_client: bool = False
@@ -822,6 +823,7 @@ class SessionTracker:
         claimed_claude: Mapping[str, int] | None = None,
         evidence_out: list[RouteEvidence] | None = None,
         allow_claude_mtime_heuristic: bool = True,
+        allow_agy_global_lock_fallback: bool = True,
     ) -> tuple[SessionMatch | None, bool]:
         """Two-stage resolution scoped strictly to ``active_pane``; returns ``(match, authoritative_empty)``."""
         has_proc = self.proc_root is not None and self.proc_root.is_dir()
@@ -1001,6 +1003,9 @@ class SessionTracker:
 
         # Stage 1a: Active pane's #{pane_title} [#tag] or full UUID
         pane_agy_unverified: list[bool] = []
+        pane_agy_lock_released: list[bool] = []
+        pane_agy_reg_rejected: list[bool] = []
+        pane_reg_ambiguous: list[bool] = []
         pane_hint = parse_window_title_hint(active_pane.pane_title)
         if pane_hint is not None:
             reg_hit, saw_stale_exited = _lookup_in_registry_detailed(
@@ -1010,6 +1015,9 @@ class SessionTracker:
                 self.proc_root,
                 matched_by="tmux_registry",
                 agy_owner_unverified_out=pane_agy_unverified,
+                agy_lock_released_out=pane_agy_lock_released,
+                agy_reg_rejected_out=pane_agy_reg_rejected,
+                ambiguous_out=pane_reg_ambiguous,
             )
             if reg_hit is not None:
                 reg_pane_mismatch = (
@@ -1036,8 +1044,10 @@ class SessionTracker:
                         ),
                         False,
                     )
+                if reg_hit.match.cli == "agy":
+                    pane_agy_reg_rejected.append(True)
                 saw_stale_exited = True
-            if not saw_stale_exited and not pane_agy_unverified:
+            if not saw_stale_exited and not pane_agy_unverified and not pane_reg_ambiguous:
                 if pane_hint.is_full_uuid:
                     uuid_hit = _lookup_by_full_uuid(pane_hint, self.home, self.proc_root)
                     if uuid_hit is not None and _is_live_in_pane(uuid_hit):
@@ -1075,12 +1085,17 @@ class SessionTracker:
                 home=self.home,
                 proc_root=self.proc_root,
                 matched_by="tmux_registry",
+                agy_lock_released_out=pane_agy_lock_released,
                 agy_owner_unverified_out=pane_agy_unverified,
             )
             if validated is None:
+                if cli == "agy":
+                    pane_agy_reg_rejected.append(True)
                 continue
             cand, updated_at, agent_pid = validated
             if not _is_live_in_pane(cand, agent_pid):
+                if cli == "agy":
+                    pane_agy_reg_rejected.append(True)
                 continue
             pane_reg_hits.append((-dir_idx, updated_at, cand, agent_pid))
 
@@ -1126,7 +1141,13 @@ class SessionTracker:
                     agent_argv=darwin_argvs.get(agent_pid, ()),
                     open_files=fmap.get(agent_pid, ()),
                     allow_claude_mtime_heuristic=allow_claude_mtime_heuristic,
-                    allow_agy_global_lock_fallback=not pane_agy_unverified,
+                    allow_agy_global_lock_fallback=(
+                        allow_agy_global_lock_fallback
+                        and not pane_agy_unverified
+                        and not pane_agy_lock_released
+                        and not pane_agy_reg_rejected
+                        and not pane_reg_ambiguous
+                    ),
                 )
                 if hit is not None:
                     return (
@@ -1184,6 +1205,7 @@ class SessionTracker:
         claimed_claude: Mapping[str, int] | None = None,
         evidence_out: list[RouteEvidence] | None = None,
         allow_claude_mtime_heuristic: bool = True,
+        allow_agy_global_lock_fallback: bool = True,
     ) -> SessionMatch | None:
         hit, _ = self._resolve_tmux_active_pane_detailed(
             active_pane,
@@ -1192,6 +1214,7 @@ class SessionTracker:
             claimed_claude=claimed_claude,
             evidence_out=evidence_out,
             allow_claude_mtime_heuristic=allow_claude_mtime_heuristic,
+            allow_agy_global_lock_fallback=allow_agy_global_lock_fallback,
         )
         return hit
 
@@ -1985,6 +2008,8 @@ class SessionTracker:
         # non-tmux agy PID lock switches only when allow_unscoped_fallback=True.
         agy_switch_unresolved: list[bool] = []
         agy_owner_unverified: list[bool] = []
+        agy_reg_rejected: list[bool] = []
+        reg_ambiguous: list[bool] = []
         reg_hit, saw_stale_exited = _lookup_in_registry_detailed(
             hint,
             rctx.rt_dirs,
@@ -1999,30 +2024,58 @@ class SessionTracker:
             excluded_pids=rctx.all_tmux_pids or None,
             agy_switch_unresolved_out=agy_switch_unresolved,
             agy_owner_unverified_out=agy_owner_unverified,
+            agy_reg_rejected_out=agy_reg_rejected,
+            ambiguous_out=reg_ambiguous,
         )
         if reg_hit is not None:
+            if (
+                reg_hit.tmux_pane
+                and not rctx.norm_tty
+                and rctx.window_pid > 0
+                and not rctx.darwin_ptys_probed
+            ):
+                self._ensure_resolve_darwin_ptys(rctx)
+                if rctx.norm_tty and not early_tty_is_tmux_client:
+                    early_tty_is_tmux_client = any(
+                        c.client_tty and _tty_matches(c.client_tty, rctx.norm_tty)
+                        for c in rctx.tmux_snap.clients
+                    )
+            if (
+                reg_hit.tmux_pane
+                and rctx.norm_tty
+                and not early_tty_is_tmux_client
+            ):
+                rctx.stale_hint_fallthrough = True
+                if reg_hit.match.cli == "agy" or agy_reg_rejected:
+                    rctx.agy_reg_rejected = True
+                return False, None
+            active_target_matches_tty = bool(
+                rctx.active_target is not None
+                and rctx.norm_tty
+                and early_tty_is_tmux_client
+                and rctx.active_target[0].client_tty
+                and _tty_matches(rctx.active_target[0].client_tty, rctx.norm_tty)
+            )
             if (
                 rctx.active_target is not None
                 and reg_hit.tmux_pane
                 and (
                     not rctx.allow_unscoped_fallback
+                    or rctx.pinned_tmux
+                    or active_target_matches_tty
                     or _same_tmux_server(reg_hit.tmux_socket, rctx.active_target[1].socket_path)
                 )
             ):
+                same_srv = _same_tmux_server(
+                    reg_hit.tmux_socket, rctx.active_target[1].socket_path
+                )
                 rctx.outer_hint_owned_by_tmux = True
-                if (
-                    reg_hit.tmux_pane != rctx.active_target[1].pane_id
-                    or not _same_tmux_server(reg_hit.tmux_socket, rctx.active_target[1].socket_path)
-                ):
+                if reg_hit.tmux_pane != rctx.active_target[1].pane_id or not same_srv:
                     rctx.neutralize_outer_title = True
-                return False, None
-            if (
-                not rctx.allow_unscoped_fallback
-                and reg_hit.tmux_pane
-                and rctx.norm_tty
-                and not early_tty_is_tmux_client
-            ):
-                rctx.stale_hint_fallthrough = True
+                    if not same_srv:
+                        rctx.stale_hint_fallthrough = True
+                    if reg_hit.match.cli == "agy" or agy_reg_rejected:
+                        rctx.agy_reg_rejected = True
                 return False, None
             if not reg_hit.tmux_pane and (
                 early_tty_is_tmux_client
@@ -2034,6 +2087,8 @@ class SessionTracker:
                 )
             ):
                 rctx.stale_hint_fallthrough = True
+                if reg_hit.match.cli == "agy" or agy_reg_rejected:
+                    rctx.agy_reg_rejected = True
                 return False, None
             if (
                 not rctx.norm_tty
@@ -2060,7 +2115,7 @@ class SessionTracker:
                 )
             return True, resolved_reg
 
-        if agy_switch_unresolved or agy_owner_unverified:
+        if agy_switch_unresolved or agy_owner_unverified or reg_ambiguous:
             is_rem_unres, rem_unres = self._detect_window_or_tmux_remote_fg(rctx)
             if is_rem_unres:
                 return True, rem_unres
@@ -2118,6 +2173,8 @@ class SessionTracker:
                 return False, None
             rctx.stale_hint_fallthrough = True
             rctx.stale_hint_ttys = _collect_stale_registry_ttys(hint, rctx.rt_dirs)
+            if agy_reg_rejected:
+                rctx.agy_reg_rejected = True
             return False, None
 
         all_proc_cands = (
@@ -2315,6 +2372,7 @@ class SessionTracker:
                 home=self.home,
                 proc_root=self.proc_root,
                 claimed_claude_sids=rctx.claimed_claude,
+                allow_agy_global_lock_fallback=not rctx.agy_reg_rejected,
             )
             if tty_ev is not None:
                 rctx.route_evidence = tty_ev
@@ -2434,6 +2492,7 @@ class SessionTracker:
                 claimed_claude=rctx.claimed_claude,
                 evidence_out=pane_ev_box,
                 allow_claude_mtime_heuristic=not rctx.stale_full_uuid_tmux_only,
+                allow_agy_global_lock_fallback=not rctx.agy_reg_rejected,
             )
             if not tmux_is_scoped and not self._tmux_target_matches_unscoped_title(
                 rctx.eff_title, active_pane, pane_res
@@ -2455,6 +2514,7 @@ class SessionTracker:
                 claimed_claude=rctx.claimed_claude,
                 evidence_out=pane_ev_box2,
                 allow_claude_mtime_heuristic=not rctx.stale_full_uuid_tmux_only,
+                allow_agy_global_lock_fallback=not rctx.agy_reg_rejected,
             )
         )
         if rctx.outer_hint_owned_by_tmux or rctx.tty_matches_tmux_client:
@@ -2826,11 +2886,6 @@ class SessionTracker:
                         allowed_client_pids=eff_allowed_pids,
                     )
 
-                rctx.outer_hint_owned_by_tmux = bool(
-                    hint is not None
-                    and rctx.active_target is not None
-                    and self._outer_hint_belongs_to_tmux(window_title, hint, rctx.active_target[1])
-                )
                 early_tty_is_tmux_client = bool(
                     rctx.norm_tty
                     and any(
@@ -2838,6 +2893,28 @@ class SessionTracker:
                         for c in tmux_snap.clients
                     )
                 )
+                can_claim_outer_hint_for_tmux = bool(
+                    rctx.active_target is not None
+                    and (
+                        rctx.pinned_tmux
+                        or not rctx.norm_tty
+                        or (
+                            early_tty_is_tmux_client
+                            and bool(rctx.active_target[0].client_tty)
+                            and _tty_matches(rctx.active_target[0].client_tty, rctx.norm_tty)
+                        )
+                    )
+                )
+                if (
+                    hint is not None
+                    and rctx.active_target is not None
+                    and self._outer_hint_belongs_to_tmux(window_title, hint, rctx.active_target[1])
+                ):
+                    rctx.outer_hint_owned_by_tmux = True
+                    if not can_claim_outer_hint_for_tmux:
+                        rctx.neutralize_outer_title = True
+                        rctx.stale_hint_fallthrough = True
+                        rctx.agy_reg_rejected = True
                 if rctx.norm_tty and not early_tty_is_tmux_client and (has_proc or is_real_darwin):
                     ssh_tty_early = self._find_tty_ssh_target(
                         rctx.norm_tty, has_proc=has_proc, darwin_ps_rows=rctx.darwin_ps_rows
@@ -2854,19 +2931,45 @@ class SessionTracker:
                         )
                         return self._return_remote_fg(rfg_early)
 
-                if (
-                    hint is not None
-                    and rctx.active_target is not None
-                    and not rctx.outer_hint_owned_by_tmux
-                    and any(
-                        p.pane_id != rctx.active_target[1].pane_id
-                        and _same_tmux_server(p.socket_path, rctx.active_target[1].socket_path)
-                        and self._outer_hint_belongs_to_tmux(window_title, hint, p)
-                        for p in tmux_snap.panes
-                    )
-                ):
-                    rctx.outer_hint_owned_by_tmux = True
-                    rctx.neutralize_outer_title = True
+                if hint is not None and not rctx.outer_hint_owned_by_tmux and tmux_snap.panes:
+                    if rctx.active_target is not None:
+                        _active_pane = rctx.active_target[1]
+                        _other_tmux_pane_hit = any(
+                            self._outer_hint_belongs_to_tmux(window_title, hint, p)
+                            and (
+                                not can_claim_outer_hint_for_tmux
+                                or (
+                                    (
+                                        p.pane_id != _active_pane.pane_id
+                                        or not _same_tmux_server(
+                                            p.socket_path, _active_pane.socket_path
+                                        )
+                                    )
+                                    and (
+                                        bool(rctx.norm_tty)
+                                        or _same_tmux_server(
+                                            p.socket_path, _active_pane.socket_path
+                                        )
+                                    )
+                                )
+                            )
+                            for p in tmux_snap.panes
+                        )
+                    else:
+                        _other_tmux_pane_hit = bool(
+                            rctx.norm_tty
+                            and not early_tty_is_tmux_client
+                            and any(
+                                self._outer_hint_belongs_to_tmux(window_title, hint, p)
+                                for p in tmux_snap.panes
+                            )
+                        )
+                    if _other_tmux_pane_hit:
+                        rctx.outer_hint_owned_by_tmux = True
+                        rctx.neutralize_outer_title = True
+                        if not can_claim_outer_hint_for_tmux:
+                            rctx.stale_hint_fallthrough = True
+                        rctx.agy_reg_rejected = True
 
                 if hint is not None and not rctx.outer_hint_owned_by_tmux:
                     done_h, res_h = self._resolve_explicit_title_hint(
@@ -2923,7 +3026,18 @@ class SessionTracker:
                 if done_tty:
                     return res_tty
 
-                if rctx.active_target is not None:
+                if (
+                    rctx.active_target is not None
+                    and (
+                        rctx.pinned_tmux
+                        or not rctx.norm_tty
+                        or rctx.tty_matches_tmux_client
+                        or (
+                            not rctx.stale_hint_fallthrough
+                            and not rctx.active_target[0].client_tty
+                        )
+                    )
+                ):
                     return self._resolve_active_tmux_phase(rctx)
 
                 if rctx.stale_full_uuid_tmux_only:

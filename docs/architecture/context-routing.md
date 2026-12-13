@@ -27,7 +27,7 @@ All scanners exclude subagents (Claude `isSidechain`/`agentId`; AGY head `[Messa
 - **OSC 2 / `#{pane_title}` formats**: `[claude:#id8]`, `[agy:#id8]`, `[codex:#id8]`, `[#id8]`, `[§id6+]` (6–36 hex or UUID), Codex `thread-id` full UUID.
 - **Registry (`<runtime_dir>/sessions/<cli>-<id8>.json`)**: atomic `0700`/`0600` (`O_NOFOLLOW` + UID check on read), storing `session_id`, `jsonl_path`, `cwd`, `tty`, `tmux_pane`, `agent_pid`.
   - **`>= 8`-char tag**: O(1) registry hit; verifies live `agent_pid > 0` & CLI type (`agy` also checks `presence/<cid>.lock`).
-  - **`6–7`-char tag** or hookless UUID: falls back to live `/proc` root sessions + storage scan, requiring live CLI confirmation.
+  - **`6–7`-char tag**: scans `sessions/<cli>-<prefix>*.json` first (rejecting multi-session ambiguity and verifying owner/TTY/lock on unique hits); falls back to live `/proc` root sessions + storage scan only when unregistered (or hookless UUID), requiring live CLI confirmation.
 - **WSL2 without `tmux`**: `win_shim.ps1` reads Windows Terminal title; `session-hook` or Codex `thread-id` gives O(1) Tier 1 binding across standalone tabs.
 
 ### 2.2 Tier 2: Heuristics, Positive Evidence & Broad-Root Refusal
