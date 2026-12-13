@@ -261,7 +261,7 @@
 5. **原生 Gemini 单跳定向补测与后续模型持续跟踪**：主力 ASR / 精修组合及百炼热词上限、OpenRouter 默认 ASR 已在 `v0.18.1` 完成真录音实测收口；后续依托仓外隔离时间点回放基线持续补测原生 Gemini 单跳路径及新一代低延迟模型。
 6. **桌面版全新空会话首轮上下文关联**：在 Antigravity 2.0、Claude Desktop 与 ChatGPT/Codex 统一桌面端中，新建空对话在首句生成标题/会话 ID 前均保守不绑定本地代码仓，宁缺毋滥防跨仓串台；另据实测，Antigravity 2.0 切回 `No Project` 时无障碍 `AXURL` 仍会残留旧项目参数，后续若探索桌面端 0 轮探测须专门防假阳性。
 7. **桌面端后续扩展**：跟进 WSL2 跨系统读取 Windows 宿主机桌面 App 上下文（macOS Claude 桌面版 Code / Cowork 本地会话绑定已于 `v0.15.0` 正式发布；macOS **Grok Bot** `com.anysphere.sand` 原生只读会话绑定、增量 replica 缓存与切 Bot 防串台已于 `v0.24.0` 正式发布）。
-8. **Antigravity 2.0 桌面版 ↔ CLI 同精确目录冷启动先验互通**：当前 Antigravity 2.0 桌面端已支持读取自身 `~/.gemini/antigravity/brain/` 历史作为冷启动先验，后续可在聚合层合并同精确目录（`rank == 2`）的桌面端与 CLI 历史先验，实现跨形态共享近期项目术语；另注：若后续需要支持在 Antigravity 2.0 桌面端侧边栏直接点开镜像 CLI 会话（`CORTEX_TRAJECTORY_SOURCE_CLI`）的实时会话同步，需另补跨目录直读与并发消歧机制。
+8. **Antigravity 2.0 桌面版 ↔ 全部本地 CLI 同精确目录冷启动先验互通（已于未发布主干闭合；侧边栏镜像 CLI 实时同步仍按条件触发保留）**：已在聚合层闭合同精确目录（`rank == 2`）下 Antigravity 2.0 桌面端与全部本地 CLI（Claude Code / Codex / `agy`）历史先验的双向互通，并补齐多工作区（multi-root workspace）单仓防线（非单一明确工作区不借用、不暴露先验）及永久损坏 DB 不毒化整轮合并的容错边界；另注：若后续需要支持在 Antigravity 2.0 桌面端侧边栏直接点开镜像 CLI 会话（`CORTEX_TRAJECTORY_SOURCE_CLI`）的实时会话同步，仍按条件触发保留，届时需另补跨目录直读与并发消歧机制。
 9. **Claude Desktop Cowork ↔ 同精确目录 CLI/Code 冷启动上下文互通**：当 Claude Desktop Cowork 显式绑定单一本地项目目录时，按同精确目录借用近期 CLI / Code 会话历史作为冷启动上下文（严格限定明确单目录绑定、宁缺毋滥），进一步提升专词与项目术语精修体验。
 10. **Windows 无 WSL 用户支持（原生 Windows 桌面底座暂缓；转向评估 Agent 代配最小 WSL2 方案）**：
     - **原生 Windows 桌面支持（暂缓）**：已完成全仓实证与跨家族可行性评估——现有 `win_shim` 与无 `ffmpeg` 主链路虽可复用，但全仓 POSIX 底座（`AF_UNIX` → 鉴权回环 TCP、`fcntl` / 强制文件锁、`daemon.log` 轮转、无信号停机、防黑框与写线程阻塞等）在零第三方依赖前提下抽象与长期维护代价过高，当前暂不投入原生 Windows 底座开发；Claude Desktop for Windows 亦暂不列入范围；若未来面向普通非编码大众，再单独评估独立桌面壳 / 输入法形态。

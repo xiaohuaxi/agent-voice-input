@@ -84,6 +84,7 @@ from ._tmux import (
 from .app_scope import normalize_app_token
 from .cancel import (
     CancelToken,
+    OperationCancelled,
     deadline_after,
     remaining,
 )
@@ -272,6 +273,79 @@ def _is_meaningful_pane_title(ptitle_low: str) -> bool:
     return len(ptitle_low) >= 4 and ptitle_low not in _GENERIC_SHELL_TITLES
 
 
+_LOCAL_PRIOR_DEFAULT_SCAN_BUDGET_SEC: float = 5.0
+_LOCAL_PRIOR_PRIMARY_BUDGET_FRACTION: float = 0.65
+_PRIOR_STATUS_SEVERITY: dict[str, int] = {
+    "complete": 0,
+    "scan_incomplete": 1,
+    "transient_error": 2,
+}
+
+
+def _merge_local_prior_candidates(
+    primary_cands: Sequence[dict[str, Any]],
+    secondary_cands: Sequence[dict[str, Any]],
+    *,
+    wsl: bool,
+) -> list[dict[str, Any]]:
+    """Deduplicate and merge local CLI and AGY IDE prior candidates without truncating to Top-5."""
+
+    def _dedupe_key(cand: Mapping[str, Any]) -> tuple[str, str]:
+        cli_low = str(cand.get("cli") or "").strip().lower()
+        sid_low = str(cand.get("session_id") or "").strip().lower()
+        if sid_low:
+            return (cli_low, sid_low)
+        raw_path = str(cand.get("jsonl_path") or "").strip()
+        canon_path = (
+            (_safe_realpath(raw_path, wsl=wsl) or _normalize_cwd(raw_path, wsl=wsl))
+            if raw_path
+            else ""
+        )
+        return (cli_low, f"path:{canon_path}")
+
+    def _cand_total_chars(cand: Mapping[str, Any]) -> int:
+        if "total_chars" in cand and cand["total_chars"] is not None:
+            return int(cand["total_chars"])
+        raw_turns = cand.get("tail_turns") if "tail_turns" in cand else (cand.get("turns") or ())
+        return sum(len(t) for _, t in raw_turns)
+
+    def _rank_tuple(cand: Mapping[str, Any], same_side_as_scope: bool) -> tuple[float, int, int, str]:
+        return (
+            float(cand.get("jsonl_mtime") or 0.0),
+            _cand_total_chars(cand),
+            1 if same_side_as_scope else 0,
+            str(cand.get("jsonl_path") or ""),
+        )
+
+    merged: dict[tuple[str, str], tuple[tuple[float, int, int, str], dict[str, Any]]] = {}
+    for same_side, group in ((True, primary_cands), (False, secondary_cands)):
+        for cand in group:
+            key = _dedupe_key(cand)
+            rank = _rank_tuple(cand, same_side)
+            prev = merged.get(key)
+            if prev is None or rank > prev[0]:
+                merged[key] = (rank, cand)
+
+    ordered = [pair[1] for pair in merged.values()]
+    ordered.sort(
+        key=lambda c: (
+            -float(c.get("jsonl_mtime") or 0.0),
+            str(c.get("cli") or "").strip().lower(),
+            str(c.get("session_id") or "").strip().lower(),
+            str(c.get("jsonl_path") or ""),
+        )
+    )
+    return ordered
+
+
+def _combine_prior_discovery_status(first: str, second: str) -> str:
+    return (
+        first
+        if _PRIOR_STATUS_SEVERITY.get(first, 0) >= _PRIOR_STATUS_SEVERITY.get(second, 0)
+        else second
+    )
+
+
 class _PriorFileFingerprintCache:
     """Bounded (<=64 entries) thread-safe LRU cache keyed by ``(cli, path)`` with ``(size, mtime_ns)`` guard.
 
@@ -421,6 +495,13 @@ def _is_cancelled_signal(cancel_token: Any) -> bool:
 
 def _as_cancel_token(cancel_token: Any) -> CancelToken | None:
     return cancel_token if isinstance(cancel_token, CancelToken) else None
+
+
+def _cancel_reason(cancel_token: Any) -> str:
+    tok = _as_cancel_token(cancel_token)
+    if tok is not None and tok.reason:
+        return tok.reason
+    return "cancelled"
 
 
 def _deadline_expired(deadline: float | None) -> bool:
@@ -3813,7 +3894,7 @@ class SessionTracker:
             if status_out is not None:
                 status_out.append("complete")
             return []
-        cache_key = (scope, canon)
+        cache_key = ("local", canon)
         now = time.monotonic()
         with self._lock:
             cached = self._prior_cache.get(cache_key)
@@ -3828,42 +3909,74 @@ class SessionTracker:
             if status_out is not None:
                 status_out.append("scan_incomplete")
             return []
-        disc_status: list[str] = []
-        if scope == "agy_ide":
-            if deadline is None and cancel_token is None:
-                found = discover_antigravity_ide_prior_sessions(
-                    canon, home=self.home, wsl=eff_wsl, env=self.env, status_out=disc_status
-                )
-            else:
-                found = discover_antigravity_ide_prior_sessions(
-                    canon,
-                    home=self.home,
-                    wsl=eff_wsl,
-                    env=self.env,
-                    status_out=disc_status,
-                    deadline=deadline,
-                    cancel_token=_as_cancel_token(cancel_token),
-                )
+
+        now0 = time.monotonic()
+        if deadline is not None:
+            outer_deadline = float(deadline)
+            total_rem = max(0.0, outer_deadline - now0)
         else:
-            if deadline is None:
-                found = discover_cli_prior_sessions(
-                    cwd,
-                    home=self.home,
-                    wsl=eff_wsl,
-                    file_cache=self._prior_file_cache,
-                    status_out=disc_status,
-                )
-            else:
-                found = discover_cli_prior_sessions(
-                    cwd,
-                    home=self.home,
-                    wsl=eff_wsl,
-                    file_cache=self._prior_file_cache,
-                    status_out=disc_status,
-                    hard_deadline=deadline,
-                )
-        eff_status = disc_status[0] if disc_status else "complete"
-        if _is_cancelled_signal(cancel_token) or _deadline_expired(deadline):
+            total_rem = _LOCAL_PRIOR_DEFAULT_SCAN_BUDGET_SEC
+            outer_deadline = now0 + total_rem
+        primary_deadline = now0 + total_rem * _LOCAL_PRIOR_PRIMARY_BUDGET_FRACTION
+        secondary_deadline = outer_deadline
+        eff_cancel = _as_cancel_token(cancel_token)
+
+        def _run_cli(side_deadline: float) -> tuple[list[dict[str, Any]], str]:
+            st: list[str] = []
+            cands = discover_cli_prior_sessions(
+                cwd,
+                home=self.home,
+                wsl=eff_wsl,
+                file_cache=self._prior_file_cache,
+                status_out=st,
+                hard_deadline=side_deadline,
+            )
+            return cands, (st[0] if st else "complete")
+
+        def _run_ide(side_deadline: float) -> tuple[list[dict[str, Any]], str]:
+            st: list[str] = []
+            cands = discover_antigravity_ide_prior_sessions(
+                canon,
+                home=self.home,
+                wsl=eff_wsl,
+                env=self.env,
+                file_cache=self._prior_file_cache,
+                status_out=st,
+                deadline=side_deadline,
+                cancel_token=eff_cancel,
+            )
+            return cands, (st[0] if st else "complete")
+
+        if scope == "agy_ide":
+            primary_fn, secondary_fn = _run_ide, _run_cli
+        else:
+            primary_fn, secondary_fn = _run_cli, _run_ide
+
+        primary_cands, primary_status = primary_fn(primary_deadline)
+        if _is_cancelled_signal(cancel_token):
+            self._tls.last_prior_discovery_status = "scan_incomplete"
+            if status_out is not None:
+                status_out.append("scan_incomplete")
+            raise OperationCancelled(_cancel_reason(cancel_token))
+        if time.monotonic() >= secondary_deadline:
+            secondary_cands: list[dict[str, Any]] = []
+            secondary_status = "scan_incomplete"
+        else:
+            secondary_cands, secondary_status = secondary_fn(secondary_deadline)
+            if _is_cancelled_signal(cancel_token):
+                self._tls.last_prior_discovery_status = "scan_incomplete"
+                if status_out is not None:
+                    status_out.append("scan_incomplete")
+                raise OperationCancelled(_cancel_reason(cancel_token))
+
+        found = _merge_local_prior_candidates(primary_cands, secondary_cands, wsl=eff_wsl)
+        eff_status = _combine_prior_discovery_status(primary_status, secondary_status)
+        if _is_cancelled_signal(cancel_token):
+            self._tls.last_prior_discovery_status = "scan_incomplete"
+            if status_out is not None:
+                status_out.append("scan_incomplete")
+            raise OperationCancelled(_cancel_reason(cancel_token))
+        if _deadline_expired(deadline):
             if eff_status == "complete" and not found:
                 eff_status = "scan_incomplete"
         self._tls.last_prior_discovery_status = eff_status
@@ -3992,6 +4105,8 @@ class SessionTracker:
             deadline=deadline,
             cancel_token=cancel_token,
         )
+        if _is_cancelled_signal(cancel_token):
+            raise OperationCancelled(_cancel_reason(cancel_token))
         eff_disc_status = disc_status[0] if disc_status else "complete"
         if not cands:
             return "", ()
@@ -4002,6 +4117,8 @@ class SessionTracker:
             if self.proc_root is not None
             else {}
         )
+        if _is_cancelled_signal(cancel_token):
+            raise OperationCancelled(_cancel_reason(cancel_token))
         eligible: list[dict[str, Any]] = []
         for cand in cands:
             c_cli = str(cand.get("cli") or "").strip().lower()
@@ -4068,6 +4185,8 @@ class SessionTracker:
                 hotwords_complete=(eff_disc_status == "complete"),
             )
             with self._lock:
+                if _is_cancelled_signal(cancel_token):
+                    raise OperationCancelled(_cancel_reason(cancel_token))
                 expired = [
                     k
                     for k, v in self._pending_priors.items()
@@ -4079,6 +4198,8 @@ class SessionTracker:
                 self._pending_priors.move_to_end(pending_key)
                 while len(self._pending_priors) > self._pending_prior_max_entries:
                     self._pending_priors.popitem(last=False)
+        elif _is_cancelled_signal(cancel_token):
+            raise OperationCancelled(_cancel_reason(cancel_token))
         return prior_chunk, prior_hw
 
     def _build_remote_req_and_key(
@@ -4785,7 +4906,8 @@ class SessionTracker:
         )
         need_prior_discovery = False
         authoritative_cwd = eff_match.matched_by in _AUTHORITATIVE_DESKTOP_MATCHED_BY
-        allow_cold_start_prior = eff_match.matched_by not in (
+        match_prior_eligible = bool(eff_match.cold_start_prior_eligible)
+        allow_cold_start_prior = match_prior_eligible and eff_match.matched_by not in (
             "claude_desktop_cowork",
             GROKBOT_MATCHED_BY,
         )
@@ -4817,6 +4939,7 @@ class SessionTracker:
                     jsonl_path=norm_path,
                     cwd=eff_match.cwd,
                     matched_by=eff_match.matched_by,
+                    cold_start_prior_eligible=match_prior_eligible,
                 )
                 self._put_state_locked(eff_state_key, state)
             else:
@@ -4825,10 +4948,20 @@ class SessionTracker:
                     state.matched_by = eff_match.matched_by
                 if authoritative_cwd:
                     state.cwd = eff_match.cwd
-                elif eff_match.cwd and (prefer_match_cwd or not state.cwd):
-                    state.cwd = eff_match.cwd
+                    state.cold_start_prior_eligible = match_prior_eligible
+                else:
+                    if eff_match.cwd and (prefer_match_cwd or not state.cwd):
+                        state.cwd = eff_match.cwd
+                    if not match_prior_eligible:
+                        state.cold_start_prior_eligible = False
+                    elif (
+                        eff_match.matched_by == "ide_brain"
+                        and state.matched_by not in _AUTHORITATIVE_DESKTOP_MATCHED_BY
+                    ):
+                        state.cold_start_prior_eligible = True
                 if norm_path != state.jsonl_path:
                     self._reset_state(state, norm_path)
+            allow_cold_start_prior = allow_cold_start_prior and bool(state.cold_start_prior_eligible)
 
             if state.cli == GROKBOT_CLI:
                 self._ingest_grokbot_replica(state)
@@ -4859,6 +4992,8 @@ class SessionTracker:
             self._retire_prior_on_cwd_change_locked(
                 state, target_canon_cwd, clear_on_empty=authoritative_cwd
             )
+            if not allow_cold_start_prior:
+                self._retire_prior_on_cwd_change_locked(state, "", clear_on_empty=True)
 
             want_prior_chunk = False
             want_prior_hotwords = False
@@ -4964,14 +5099,13 @@ class SessionTracker:
                         deadline=optional_deadline,
                         cancel_token=cancel_token,
                     )
+                if _is_cancelled_signal(cancel_token):
+                    raise OperationCancelled(_cancel_reason(cancel_token))
                 disc_status = str(getattr(self._tls, "last_prior_discovery_status", "complete") or "complete")
                 is_transient_err = disc_status == "transient_error"
                 is_scan_incomplete = disc_status == "scan_incomplete"
                 scan_incomplete_or_err = is_transient_err or is_scan_incomplete
-                soft_cap_cut = bool(
-                    is_scan_incomplete
-                    and (_is_cancelled_signal(cancel_token) or _deadline_expired(optional_deadline))
-                )
+                soft_cap_cut = bool(is_scan_incomplete and _deadline_expired(optional_deadline))
                 best_prior, top5_prior = select_cold_start_prior_candidate(
                     prior_cands,
                     max_chars=eff_max_for_prior,
@@ -4997,6 +5131,8 @@ class SessionTracker:
                     else ""
                 )
                 with self._lock:
+                    if _is_cancelled_signal(cancel_token):
+                        raise OperationCancelled(_cancel_reason(cancel_token))
                     cur_st = self._states.get(state_key)
                     if cur_st is not None:
                         self._touch_state_locked(state_key)
@@ -5264,6 +5400,7 @@ class SessionTracker:
             not allow_prior
             or max_chars <= 0
             or state is None
+            or not state.cold_start_prior_eligible
             or state.cold_start_prior_retired
             or not state.cold_start_prior_chunk
         ):

@@ -926,11 +926,46 @@ class TestPhase1ColdReviewRegressions(unittest.TestCase):
             self.assertEqual(len(repo_calls), 0, "repo scan must be skipped once shared Stage 1 optional deadline expired")
 
             # AGY deep JSONL read forwards deadline & incomplete_out and flags scan_incomplete
-            agy_brain = home / ".gemini" / "antigravity" / "brain" / "11111111-1111-1111-1111-111111111111"
+            import contextlib
+            import sqlite3
+
+            agy_root = home / ".gemini" / "antigravity"
+            agy_cid = "11111111-1111-1111-1111-111111111111"
+            agy_brain = agy_root / "brain" / agy_cid
             agy_logs = agy_brain / ".system_generated" / "logs"
             agy_logs.mkdir(parents=True)
             tp = agy_logs / "transcript.jsonl"
             tp.write_text(json.dumps({"role": "user", "content": "hello"}) + "\n", encoding="utf-8")
+            agy_db = agy_root / "conversation_summaries.db"
+            with contextlib.closing(sqlite3.connect(str(agy_db))) as conn:
+                conn.execute(
+                    """
+                    CREATE TABLE conversation_summaries (
+                        conversation_id TEXT,
+                        title TEXT,
+                        workspace_uris TEXT,
+                        last_modified_time TEXT,
+                        source TEXT,
+                        parent_conversation_id TEXT,
+                        nesting_depth INTEGER,
+                        agent_name TEXT
+                    )
+                    """
+                )
+                conn.execute(
+                    "INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        agy_cid,
+                        "Deep Read Timeout",
+                        json.dumps([repo.as_uri()]),
+                        "2026-12-13T10:00:00Z",
+                        "CORTEX_TRAJECTORY_SOURCE_CASCADE",
+                        "",
+                        0,
+                        "",
+                    ),
+                )
+                conn.commit()
             status_out: list[str] = []
             seen_clean_kw: list[dict[str, object]] = []
 
@@ -941,14 +976,7 @@ class TestPhase1ColdReviewRegressions(unittest.TestCase):
                     incomplete_out.append(True)
                 return [], "", 0
 
-            with (
-                mock.patch.object(
-                    wagy_mod,
-                    "_scan_agy_ide_db_for_prior",
-                    return_value=([(time.time(), "11111111-1111-1111-1111-111111111111", tp)], set(), True),
-                ),
-                mock.patch.object(wagy_mod, "_clean_jsonl_file", side_effect=_spy_clean),
-            ):
+            with mock.patch.object(wagy_mod, "_clean_jsonl_file", side_effect=_spy_clean):
                 cands = wagy_mod.discover_antigravity_ide_prior_sessions(
                     str(repo),
                     home=home,

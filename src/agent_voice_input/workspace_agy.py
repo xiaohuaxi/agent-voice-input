@@ -30,7 +30,9 @@ from ._remote_probe import (
     _is_path_under_dir,
     _normalize_cwd,
     _read_bounded_line,
+    _reslice_slim_candidate,
     _safe_realpath,
+    _stat_file_fingerprint,
     build_slim_prior_candidate,
 )
 from .app_scope import _VSCODE_REJECT_TITLES
@@ -45,6 +47,7 @@ from .workspace_ctx import (
     _is_safe_agy_cid,
     _parse_iso_timestamp,
     _resolve_safe_local_dir,
+    is_wsl_slow_mount_path,
 )
 
 
@@ -57,7 +60,13 @@ _AGY_TOOL_PATH_KEYS: frozenset[str] = frozenset({
 })
 _AGY_URI_RE = re.compile(r"(?:file|vscode-remote)://[^\s\"'<>)\]`]+", re.IGNORECASE)
 _AGY_IDE_WS_CWD_RE = re.compile(
-    r"(?:Command Working Directory:\s*|Active Workspaces:\s*\r?\n-\s*)((?:/|(?i:vscode-remote|file)://)[^\r\n<]+)"
+    r"(?:Command Working Directory:\s*|Active Workspaces:\s*\r?\n-\s*)((?:/|~/|[A-Za-z][A-Za-z0-9+.-]*://)[^\r\n<]+)"
+)
+_AGY_IDE_ACTIVE_WS_BLOCK_RE = re.compile(
+    r"Active Workspaces:\s*\r?\n((?:-\s*[^\r\n<]+(?:\r?\n|$))+)"
+)
+_AGY_IDE_ACTIVE_WS_ITEM_RE = re.compile(
+    r"^-\s*((?:/|~/|[A-Za-z][A-Za-z0-9+.-]*://)[^\r\n<]+)$"
 )
 _AGY_ABS_PATH_RE = re.compile(
     r"(?:^|[\s\"':=\[({`])(?<!://)(/(?:[A-Za-z0-9._\u0080-\uffff-]+/)+[A-Za-z0-9._\u0080-\uffff-]+)"
@@ -82,10 +91,13 @@ def _decode_agy_uri_or_path(
     home: Path,
     *,
     keep_remote_sentinel: bool = False,
+    strip_prose: bool = False,
     wsl: bool | None = None,
     env: Mapping[str, str] | None = None,
 ) -> str:
-    s = (raw or "").strip().rstrip(".,;:")
+    s = (raw or "").strip()
+    if strip_prose:
+        s = s.rstrip(".,;:")
     if not s:
         return ""
     low = s.lower()
@@ -109,9 +121,18 @@ def _decode_agy_uri_or_path(
         s = decoded_wsl
     elif s.startswith("~/"):
         s = str(home / s[2:])
+    elif not s.startswith("/") and "://" in s:
+        try:
+            parsed = urllib.parse.urlsplit(s)
+        except ValueError:
+            return ""
+        if parsed.scheme and keep_remote_sentinel:
+            return _AGY_REMOTE_URI_SENTINEL
+        return ""
     elif not s.startswith("/"):
         return ""
-    s = s.split("#L", 1)[0] if "#L" in s else s
+    if strip_prose and "#L" in s:
+        s = s.split("#L", 1)[0]
     # Preserve raw '..' segments here so _safe_realpath resolves symlinks before '..' in POSIX order.
     return _normalize_cwd(s) if s.startswith("/") else ""
 
@@ -174,7 +195,9 @@ def _extract_paths_from_metadata_block(
         *(m.group(0) for m in _AGY_URI_RE.finditer(meta_text)),
         *(m.group(1) for m in _AGY_ABS_PATH_RE.finditer(_AGY_URI_RE.sub(" ", meta_text))),
     ):
-        if (p := _decode_agy_uri_or_path(raw_val, home, wsl=wsl, env=env)) and p not in seen:
+        if (
+            p := _decode_agy_uri_or_path(raw_val, home, strip_prose=True, wsl=wsl, env=env)
+        ) and p not in seen:
             seen.add(p)
             paths.append(p)
     return paths
@@ -310,8 +333,14 @@ def _load_agy_ide_evidence(
                 if obj.get("source") == "SYSTEM":
                     c_str = obj.get("content")
                     if isinstance(c_str, str) and ("Working Directory:" in c_str or "Active Workspaces:" in c_str):
-                        if m_ws := _AGY_IDE_WS_CWD_RE.search(c_str):
+                        for m_ws in _AGY_IDE_WS_CWD_RE.finditer(c_str):
                             _add_unique(sys_cwds, m_ws.group(1), keep_remote=True)
+                        for m_aw in _AGY_IDE_ACTIVE_WS_BLOCK_RE.finditer(c_str):
+                            for line in m_aw.group(1).splitlines():
+                                m_item = _AGY_IDE_ACTIVE_WS_ITEM_RE.match(line.strip())
+                                if not m_item:
+                                    break
+                                _add_unique(sys_cwds, m_item.group(1), keep_remote=True)
             head_end = f.tell()
             if st.st_size > head_end:
                 seek_to = max(head_end, st.st_size - _AGY_IDE_TAIL_SCAN_BYTES)
@@ -444,6 +473,7 @@ def _open_agy_ide_db_ro(
     wsl: bool,
     deadline: float | None = None,
     cancel_token: CancelToken | None = None,
+    raise_on_error: bool = False,
 ) -> sqlite3.Connection | None:
     """Open ``<root>/conversation_summaries.db`` read-only without ``immutable=1`` (WAL-safe)."""
     return workspace_ctx._open_readonly_sqlite(
@@ -451,7 +481,32 @@ def _open_agy_ide_db_ro(
         wsl=wsl,
         deadline=deadline,
         cancel_token=cancel_token,
+        raise_on_error=raise_on_error,
     )
+
+
+def _is_transient_agy_sqlite_error(exc: BaseException) -> bool:
+    """Distinguish transient SQLite lock/busy/IO errors from deterministic corruption or schema errors."""
+    if isinstance(exc, (OSError, TimeoutError)):
+        return True
+    if not isinstance(exc, sqlite3.Error):
+        return False
+    msg = str(exc).lower()
+    if any(
+        tok in msg
+        for tok in (
+            "not a database",
+            "malformed",
+            "corrupt",
+            "no such table",
+            "no such column",
+            "file is encrypted",
+        )
+    ):
+        return False
+    if isinstance(exc, sqlite3.OperationalError):
+        return True
+    return any(tok in msg for tok in ("locked", "busy", "timeout", "i/o error", "disk i/o"))
 
 
 def _get_agy_db_table_cols(conn: sqlite3.Connection) -> set[str]:
@@ -567,6 +622,64 @@ def _parse_agy_db_workspace_uris(
     return has_raw, out, unresolved
 
 
+def _classify_agy_db_prior_workspace(
+    raw_ws_uris: Any,
+    safe_ws: str,
+    home: Path,
+    *,
+    wsl: bool,
+    env: Mapping[str, str] | None = None,
+) -> tuple[bool, bool]:
+    """Return ``(has_raw_entries, matches_strict_single_workspace)`` for prior discovery.
+
+    Syntax-malformed URI entries (empty or raising ``ValueError`` in ``urllib.parse.urlsplit``)
+    are ignored rather than treated as conflicting workspaces, while any valid non-matching URI
+    (remote URI, other local repo, nonexistent path, or broad/unsafe directory) rejects the row.
+    Symlink aliases pointing to the same canonical local directory collapse to one workspace.
+    """
+    if not isinstance(raw_ws_uris, str):
+        return False, False
+    s = raw_ws_uris.strip()
+    if not s:
+        return False, False
+    try:
+        parsed = json.loads(s)
+    except ValueError:
+        return False, False
+    if not isinstance(parsed, list):
+        return False, False
+
+    has_raw = False
+    safe_dirs: set[str] = set()
+    has_conflict = False
+    for item in parsed:
+        raw_u = item if isinstance(item, str) else (
+            item.get("uri") or item.get("path") if isinstance(item, Mapping) else ""
+        )
+        if not isinstance(raw_u, str):
+            continue
+        raw_s = raw_u.strip()
+        if not raw_s:
+            continue
+        has_raw = True
+        try:
+            urllib.parse.urlsplit(raw_s)
+        except ValueError:
+            continue
+        decoded = _decode_structured_workspace_uri(raw_s, wsl=wsl, env=env)
+        if decoded:
+            safe_dir = _resolve_safe_local_dir(decoded, wsl=wsl)
+            if safe_dir and not _is_broad_or_unsafe_workspace_dir(safe_dir, home, wsl=wsl):
+                safe_dirs.add(safe_dir)
+                continue
+        has_conflict = True
+
+    if has_conflict or len(safe_dirs) != 1:
+        return has_raw, False
+    only_dir = next(iter(safe_dirs))
+    return has_raw, _cwd_match_rank(safe_ws, only_dir, home, wsl=wsl) == 2
+
+
 def _scan_agy_ide_db_for_prior(
     root: Path,
     safe_ws: str,
@@ -577,30 +690,78 @@ def _scan_agy_ide_db_for_prior(
     env: Mapping[str, str] | None = None,
     deadline: float | None = None,
     cancel_token: CancelToken | None = None,
+    db_status_out: list[str] | None = None,
 ) -> tuple[list[tuple[float, str, Path]], set[str], bool]:
     """Scan all DB rows under ``root`` for exact ``safe_ws`` prior candidates and authoritative DB vetoes.
 
     Returns ``(matched_rows, vetoed_cids, db_ok)`` where ``db_ok=False`` indicates
-    ``conversation_summaries.db`` exists on disk but failed to open/query so the caller
-    must fail closed for that root (skip legacy ``brain/`` fallback).
+    ``conversation_summaries.db`` exists on disk but failed to open/query (or hit ``deadline``)
+    so the caller must fail closed for that root (skip legacy ``brain/`` fallback).
+    Optional ``db_status_out`` receives one of ``"absent"``, ``"ok"``, ``"transient_error"``,
+    ``"permanent_error"``, or ``"scan_incomplete"``.
     """
+    def _set_status(st_val: str) -> None:
+        if db_status_out is not None:
+            db_status_out.append(st_val)
+
     if cancel_token is not None and cancel_token.is_cancelled():
+        _set_status("scan_incomplete")
         raise OperationCancelled(cancel_token.reason or "cancelled")
+    if deadline is not None and time.monotonic() >= deadline:
+        _set_status("scan_incomplete")
+        return [], set(), False
     db_path = root / "conversation_summaries.db"
     if not os.path.lexists(db_path):
+        _set_status("absent")
         return [], set(), True
-    if deadline is None and cancel_token is None:
-        conn = _open_agy_ide_db_ro(root, wsl=wsl)
-    else:
-        conn = _open_agy_ide_db_ro(root, wsl=wsl, deadline=deadline, cancel_token=cancel_token)
-    if conn is None:
+    if is_wsl_slow_mount_path(str(db_path), wsl=wsl):
+        _set_status("permanent_error")
         return [], set(), False
+    try:
+        db_lst = os.lstat(db_path)
+    except OSError:
+        _set_status("transient_error")
+        return [], set(), False
+    if not stat.S_ISREG(db_lst.st_mode):
+        _set_status("permanent_error")
+        return [], set(), False
+
+    try:
+        if deadline is None and cancel_token is None:
+            conn = _open_agy_ide_db_ro(root, wsl=wsl, raise_on_error=True)
+        else:
+            conn = _open_agy_ide_db_ro(
+                root, wsl=wsl, deadline=deadline, cancel_token=cancel_token, raise_on_error=True
+            )
+    except OperationCancelled:
+        _set_status("scan_incomplete")
+        raise
+    except TimeoutError:
+        _set_status(
+            "scan_incomplete"
+            if (deadline is not None and time.monotonic() >= deadline)
+            else "transient_error"
+        )
+        return [], set(), False
+    except (sqlite3.Error, OSError) as exc:
+        _set_status("transient_error" if _is_transient_agy_sqlite_error(exc) else "permanent_error")
+        return [], set(), False
+
+    if conn is None:
+        _set_status(
+            "scan_incomplete"
+            if (deadline is not None and time.monotonic() >= deadline)
+            else "permanent_error"
+        )
+        return [], set(), False
+
     matched_rows: list[tuple[float, str, Path]] = []
     vetoed_cids: set[str] = set()
     try:
         with _guard_readonly_sqlite(conn, deadline=deadline, cancel_token=cancel_token) as gconn:
             cols = _get_agy_db_table_cols(gconn)
             if "conversation_id" not in cols:
+                _set_status("permanent_error")
                 return [], set(), False
             sel_ws = "workspace_uris" if "workspace_uris" in cols else "''"
             sel_src = "source" if "source" in cols else "''"
@@ -613,11 +774,29 @@ def _scan_agy_ide_db_for_prior(
             )
             with contextlib.closing(gconn.execute(sql)) as cur:
                 rows = cur.fetchall()
-    except (sqlite3.Error, OSError, TimeoutError):
+    except OperationCancelled:
+        _set_status("scan_incomplete")
+        raise
+    except TimeoutError:
+        _set_status(
+            "scan_incomplete"
+            if (deadline is not None and time.monotonic() >= deadline)
+            else "transient_error"
+        )
+        return [], set(), False
+    except (sqlite3.Error, OSError) as exc:
+        _set_status("transient_error" if _is_transient_agy_sqlite_error(exc) else "permanent_error")
         return [], set(), False
 
     seen_matched: set[str] = set()
-    for raw_cid, raw_ws_uris, raw_src, raw_parent, raw_depth, raw_agent in rows:
+    for row_idx, (raw_cid, raw_ws_uris, raw_src, raw_parent, raw_depth, raw_agent) in enumerate(rows):
+        if (row_idx & 31) == 0:
+            if cancel_token is not None and cancel_token.is_cancelled():
+                _set_status("scan_incomplete")
+                raise OperationCancelled(cancel_token.reason or "cancelled")
+            if deadline is not None and time.monotonic() >= deadline:
+                _set_status("scan_incomplete")
+                return matched_rows, vetoed_cids, False
         cid = str(raw_cid or "").strip()
         cid_low = cid.lower()
         if not cid:
@@ -638,20 +817,27 @@ def _scan_agy_ide_db_for_prior(
             vetoed_cids.add(cid_low)
             continue
 
-        has_raw, ws_dirs, _ = _parse_agy_db_workspace_uris(str(raw_ws_uris or ""), home, wsl=wsl, env=env)
-        if any(_cwd_match_rank(safe_ws, p, home, wsl=wsl) == 2 for p in ws_dirs):
+        has_raw, is_exact_single = _classify_agy_db_prior_workspace(
+            str(raw_ws_uris or ""), safe_ws, home, wsl=wsl, env=env
+        )
+        if is_exact_single:
             vetoed_cids.add(cid_low)
             if cid_low == excl_low or cid_low in seen_matched:
                 continue
+            if deadline is not None and time.monotonic() >= deadline:
+                _set_status("scan_incomplete")
+                return matched_rows, vetoed_cids, False
             resolved = _resolve_agy_ide_transcript(root, cid, wsl=wsl, require_uid_match=True)
             if resolved is not None:
                 tp, st = resolved
                 seen_matched.add(cid_low)
                 matched_rows.append((st.st_mtime, cid, tp))
         elif has_raw:
-            # DB explicitly binds this conversation to another workspace or remote URI; block legacy fallback.
+            # DB explicitly binds this conversation to another workspace, multi-workspace, or remote URI;
+            # block legacy brain/ fallback from resurrecting it.
             vetoed_cids.add(cid_low)
 
+    _set_status("ok")
     return matched_rows, vetoed_cids, True
 
 
@@ -740,8 +926,13 @@ def resolve_antigravity_ide_session_by_title(
             _veto("no_transcript")
             return None
         tp, tp_st = resolved
-        _, ws_dirs, _ = _parse_agy_db_workspace_uris(row[2], eff_home, wsl=eff_wsl, env=eff_env)
+        _, ws_dirs, _ = _parse_agy_db_workspace_uris(
+            row[2], eff_home, wsl=eff_wsl, env=eff_env
+        )
         ws_cwd = ws_dirs[0] if ws_dirs else ""
+        prior_eligible = bool(ws_cwd) and _classify_agy_db_prior_workspace(
+            row[2], ws_cwd, eff_home, wsl=eff_wsl, env=eff_env
+        )[1]
         return SessionMatch(
             cli="agy",
             session_id=row[1],
@@ -749,6 +940,7 @@ def resolve_antigravity_ide_session_by_title(
             cwd=ws_cwd,
             matched_by="ide_db_title",
             jsonl_mtime=tp_st.st_mtime,
+            cold_start_prior_eligible=prior_eligible,
         )
 
     # Multi-row match: verify full normalized workspace set (including unresolved roots) across ALL
@@ -789,6 +981,10 @@ def resolve_antigravity_ide_session_by_title(
 
     chosen = max(transcript_cands, key=_cand_sort_key)
     ws_cwd = chosen[4][0] if chosen[4] else ""
+    prior_eligible = bool(ws_cwd) and all(
+        _classify_agy_db_prior_workspace(r[2], ws_cwd, eff_home, wsl=eff_wsl, env=eff_env)[1]
+        for r in matched_rows
+    )
     return SessionMatch(
         cli="agy",
         session_id=chosen[1],
@@ -796,6 +992,7 @@ def resolve_antigravity_ide_session_by_title(
         cwd=ws_cwd,
         matched_by="ide_db_title",
         jsonl_mtime=chosen[3].st_mtime,
+        cold_start_prior_eligible=prior_eligible,
     )
 
 def resolve_antigravity_ide_session(
@@ -865,7 +1062,15 @@ def resolve_antigravity_ide_session(
         ev = _load_agy_ide_evidence(cid_dir, tp, st, home, wsl=eff_wsl, env=env)
         if _classify_agy_evidence_for_workspace(ev, safe_ws, home, wsl=eff_wsl) == "match":
             return SessionMatch(
-                cli="agy", session_id=cid, jsonl_path=str(tp), cwd=safe_ws, matched_by="ide_brain", jsonl_mtime=mtime
+                cli="agy",
+                session_id=cid,
+                jsonl_path=str(tp),
+                cwd=safe_ws,
+                matched_by="ide_brain",
+                jsonl_mtime=mtime,
+                cold_start_prior_eligible=_agy_ide_evidence_matches_exact_workspace(
+                    ev, safe_ws, home, wsl=eff_wsl
+                ),
             )
         if matched >= _AGY_IDE_MAX_CANDIDATES:
             break
@@ -875,17 +1080,100 @@ def resolve_antigravity_ide_session(
 def _agy_ide_evidence_matches_exact_workspace(
     ev: _AgyIdeEvidence, safe_ws: str, home: Path, *, wsl: bool = False
 ) -> bool:
-    """Require explicit ``workspaceUris`` or system ``cwd`` exact match (rank == 2); never L2/L3 path guesses."""
+    """Require explicit ``workspaceUris`` or system ``cwd`` strict single-workspace exact match (rank == 2).
+
+    Never uses L2/L3 path guesses. Rejects multi-workspace sessions (distinct local repos,
+    remote sentinels, nonexistent paths, or broad/unsafe directories); symlink aliases of the
+    same canonical local directory collapse to one workspace.
+    """
     if not safe_ws:
         return False
-    for tier_paths in (ev.ws_uris, ev.sys_cwds):
-        if tier_paths:
-            return any(
-                _cwd_match_rank(safe_ws, p, home, wsl=wsl) == 2
-                for p in tier_paths
-                if p != _AGY_REMOTE_URI_SENTINEL
-            )
-    return False
+    explicit_paths = (*ev.ws_uris, *ev.sys_cwds)
+    if not explicit_paths:
+        return False
+    canon_dirs: set[str] = set()
+    for p in explicit_paths:
+        if p == _AGY_REMOTE_URI_SENTINEL:
+            return False
+        safe_dir = _resolve_safe_local_dir(p, wsl=wsl)
+        if not safe_dir or _is_broad_or_unsafe_workspace_dir(safe_dir, home, wsl=wsl):
+            return False
+        canon_dirs.add(safe_dir)
+    if len(canon_dirs) != 1:
+        return False
+    only_dir = next(iter(canon_dirs))
+    return _cwd_match_rank(safe_ws, only_dir, home, wsl=wsl) == 2
+
+
+def _load_agy_ide_prior_slim_cached(
+    tp: Path,
+    *,
+    cid: str,
+    safe_ws: str,
+    mtime: float,
+    max_chars: int,
+    wsl: bool,
+    file_cache: Any = None,
+    deadline: float | None = None,
+) -> tuple[dict[str, Any] | None, bool]:
+    """Parse an AGY IDE transcript into a slim prior candidate with optional fingerprint caching."""
+    tp_str = str(tp)
+    safe_tp = _safe_realpath(tp_str, wsl=wsl) or tp_str
+    fp_before = _stat_file_fingerprint(safe_tp)
+    if fp_before is not None and file_cache is not None:
+        cached = file_cache.get("agy_ide", safe_tp, fp_before[0], fp_before[1])
+        if cached is not None:
+            kind = cached.get("kind")
+            if kind == "reject":
+                return None, False
+            cached_slim = cached.get("slim")
+            if kind == "slim" and isinstance(cached_slim, Mapping):
+                out = _reslice_slim_candidate(cached_slim, max_chars)
+                out["cwd"] = safe_ws
+                out["session_id"] = cid.lower()
+                out["jsonl_path"] = tp_str
+                out["jsonl_mtime"] = float(fp_before[2])
+                return out, False
+
+    clean_inc: list[bool] = []
+    turns, _, _ = _clean_jsonl_file(
+        "agy", tp_str, home=None, deadline=deadline, incomplete_out=clean_inc
+    )
+    if clean_inc:
+        return None, True
+    fp_after = _stat_file_fingerprint(safe_tp)
+    stable_fp = (
+        fp_before is not None
+        and fp_after is not None
+        and fp_after[:2] == fp_before[:2]
+    )
+    full_slim = build_slim_prior_candidate(
+        cli="agy",
+        session_id=cid,
+        jsonl_path=tp_str,
+        cwd=safe_ws,
+        jsonl_mtime=float(fp_after[2] if fp_after is not None else mtime),
+        turns=turns,
+        max_chars=DEFAULT_REFINER_CONTEXT_MAX_CHARS,
+    )
+    if full_slim is None:
+        if stable_fp and file_cache is not None:
+            file_cache.put("agy_ide", safe_tp, fp_after[0], fp_after[1], {"kind": "reject"})
+        return None, False
+    if stable_fp and file_cache is not None:
+        file_cache.put(
+            "agy_ide",
+            safe_tp,
+            fp_after[0],
+            fp_after[1],
+            {
+                "kind": "slim",
+                "session_id": full_slim["session_id"],
+                "cwd": safe_ws,
+                "slim": full_slim,
+            },
+        )
+    return _reslice_slim_candidate(full_slim, max_chars), False
 
 
 def discover_antigravity_ide_prior_sessions(
@@ -897,6 +1185,7 @@ def discover_antigravity_ide_prior_sessions(
     max_keep: int = COLD_START_TOP_K + 2,
     exclude_session_id: str = "",
     max_chars: int = DEFAULT_REFINER_CONTEXT_MAX_CHARS,
+    file_cache: Any = None,
     status_out: list[str] | None = None,
     deadline: float | None = None,
     cancel_token: CancelToken | None = None,
@@ -904,7 +1193,7 @@ def discover_antigravity_ide_prior_sessions(
     """Discover historical desktop Antigravity IDE ``brain/<cid>`` sessions for exact ``workspace_cwd``.
 
     Strictly isolated to ``~/.gemini/antigravity`` and ``~/.gemini/antigravity-ide``
-    with no age limit, excluding subagents and broad/unsafe workspaces.
+    with no age limit, excluding subagents, multi-workspace sessions, and broad/unsafe workspaces.
     Combines Antigravity 2.0 ``conversation_summaries.db`` ``workspace_uris`` matches
     and legacy ``brain/<cid>`` L1 workspace evidence.
     """
@@ -922,26 +1211,49 @@ def discover_antigravity_ide_prior_sessions(
         if status_out is not None:
             status_out.append("complete")
         return []
+
+    # Zero-overhead fast path: skip all SQLite / scandir work when no AGY IDE root holds a DB or brain/.
+    active_roots: list[tuple[Path, bool, bool]] = []
+    seen_roots: set[Path] = set()
+    for root in _iter_agy_ide_roots(home):
+        if not os.path.lexists(root):
+            continue
+        real_root = _resolve_safe_local_dir(str(root), wsl=eff_wsl)
+        if not real_root:
+            continue
+        root_path = Path(real_root)
+        if root_path in seen_roots:
+            continue
+        seen_roots.add(root_path)
+        has_db = os.path.lexists(root_path / "conversation_summaries.db")
+        has_brain = os.path.lexists(root_path / "brain")
+        if has_db or has_brain:
+            active_roots.append((root_path, has_db, has_brain))
+    if not active_roots:
+        if status_out is not None:
+            status_out.append("complete")
+        return []
+
     excl_low = (exclude_session_id or "").strip().lower()
 
     parsed: list[dict[str, Any]] = []
     seen_cids: set[str] = set()
     budget_cut = False
+    has_transient_error = False
 
-    # 1. Antigravity 2.0 standalone desktop: exact workspace_uris matches & authoritative per-root DB vetoes
+    # 1. Antigravity 2.0 standalone desktop: exact single-workspace matches & authoritative per-root DB vetoes
     db_cands: list[tuple[float, str, Path]] = []
     per_root_vetoes: dict[Path, set[str]] = {}
     failed_db_roots: set[Path] = set()
-    for root in _iter_agy_ide_roots(home):
+    for root_path, has_db, _has_brain in active_roots:
         if cancel_token is not None and cancel_token.is_cancelled():
             raise OperationCancelled(cancel_token.reason or "cancelled")
         if deadline is not None and time.monotonic() >= deadline:
             budget_cut = True
             break
-        real_root = _resolve_safe_local_dir(str(root), wsl=eff_wsl)
-        if not real_root:
+        if not has_db:
             continue
-        root_path = Path(real_root)
+        db_status: list[str] = []
         matched_rows, vetoed, db_ok = _scan_agy_ide_db_for_prior(
             root_path,
             safe_ws,
@@ -951,10 +1263,17 @@ def discover_antigravity_ide_prior_sessions(
             env=env,
             deadline=deadline,
             cancel_token=cancel_token,
+            db_status_out=db_status,
         )
+        eff_db_status = db_status[0] if db_status else ("ok" if db_ok else "transient_error")
         per_root_vetoes[root_path] = vetoed
         if not db_ok:
             failed_db_roots.add(root_path)
+            if eff_db_status == "transient_error":
+                has_transient_error = True
+            elif eff_db_status == "scan_incomplete":
+                budget_cut = True
+                break
             continue
         for mtime, cid, tp in matched_rows:
             cid_low = cid.lower()
@@ -969,22 +1288,19 @@ def discover_antigravity_ide_prior_sessions(
         if deadline is not None and time.monotonic() >= deadline:
             budget_cut = True
             break
-        clean_inc: list[bool] = []
-        turns, _, _ = _clean_jsonl_file(
-            "agy", str(tp), home=None, deadline=deadline, incomplete_out=clean_inc
+        slim, clean_cut = _load_agy_ide_prior_slim_cached(
+            tp,
+            cid=cid,
+            safe_ws=safe_ws,
+            mtime=mtime,
+            max_chars=max_chars,
+            wsl=eff_wsl,
+            file_cache=file_cache,
+            deadline=deadline,
         )
-        if clean_inc:
+        if clean_cut:
             budget_cut = True
             break
-        slim = build_slim_prior_candidate(
-            cli="agy",
-            session_id=cid,
-            jsonl_path=str(tp),
-            cwd=safe_ws,
-            jsonl_mtime=mtime,
-            turns=turns,
-            max_chars=max_chars,
-        )
         if slim is not None:
             parsed.append(slim)
             if len(parsed) >= max_keep:
@@ -992,17 +1308,13 @@ def discover_antigravity_ide_prior_sessions(
 
     # 2. Legacy VS Code Fork desktop brain/<cid> scan (deduplicated & never resurrecting DB-vetoed CIDs)
     raw_cands: list[tuple[float, str, Path, Path, os.stat_result, Path]] = []
-    for root in _iter_agy_ide_roots(home):
+    for root_path, _has_db, has_brain in active_roots:
         if budget_cut or (deadline is not None and time.monotonic() >= deadline):
             budget_cut = True
             break
         if cancel_token is not None and cancel_token.is_cancelled():
             raise OperationCancelled(cancel_token.reason or "cancelled")
-        real_root = _resolve_safe_local_dir(str(root), wsl=eff_wsl)
-        if not real_root:
-            continue
-        root_path = Path(real_root)
-        if root_path in failed_db_roots:
+        if not has_brain or root_path in failed_db_roots:
             continue
         root_vetoes = per_root_vetoes.get(root_path, set())
         real_broot = _resolve_safe_local_dir(str(root_path / "brain"), wsl=eff_wsl)
@@ -1011,7 +1323,13 @@ def discover_antigravity_ide_prior_sessions(
         broot_path = Path(real_broot)
         try:
             with os.scandir(real_broot) as bit:
-                for entry in bit:
+                for entry_idx, entry in enumerate(bit):
+                    if (entry_idx & 15) == 0:
+                        if cancel_token is not None and cancel_token.is_cancelled():
+                            raise OperationCancelled(cancel_token.reason or "cancelled")
+                        if deadline is not None and time.monotonic() >= deadline:
+                            budget_cut = True
+                            break
                     cid = entry.name.strip().lower()
                     if (
                         not cid
@@ -1048,6 +1366,8 @@ def discover_antigravity_ide_prior_sessions(
                         raw_cands.append((st.st_mtime, cid, cid_dir, tp, st, broot_path))
         except OSError:
             continue
+        if budget_cut:
+            break
 
     raw_cands.sort(key=lambda item: item[0], reverse=True)
     inspected = 0
@@ -1063,22 +1383,19 @@ def discover_antigravity_ide_prior_sessions(
         inspected += 1
         ev = _load_agy_ide_evidence(cid_dir, tp, st, home, wsl=eff_wsl, env=env)
         if _agy_ide_evidence_matches_exact_workspace(ev, safe_ws, home, wsl=eff_wsl):
-            legacy_inc: list[bool] = []
-            turns, _, _ = _clean_jsonl_file(
-                "agy", str(tp), home=None, deadline=deadline, incomplete_out=legacy_inc
+            slim, legacy_cut = _load_agy_ide_prior_slim_cached(
+                tp,
+                cid=cid,
+                safe_ws=safe_ws,
+                mtime=mtime,
+                max_chars=max_chars,
+                wsl=eff_wsl,
+                file_cache=file_cache,
+                deadline=deadline,
             )
-            if legacy_inc:
+            if legacy_cut:
                 budget_cut = True
                 break
-            slim = build_slim_prior_candidate(
-                cli="agy",
-                session_id=cid,
-                jsonl_path=str(tp),
-                cwd=safe_ws,
-                jsonl_mtime=mtime,
-                turns=turns,
-                max_chars=max_chars,
-            )
             if slim is not None:
                 parsed.append(slim)
                 legacy_added += 1
@@ -1089,10 +1406,10 @@ def discover_antigravity_ide_prior_sessions(
 
     parsed.sort(key=lambda item: float(item.get("jsonl_mtime") or 0.0), reverse=True)
     if status_out is not None:
-        if budget_cut:
-            status_out.append("scan_incomplete")
-        elif failed_db_roots:
+        if has_transient_error:
             status_out.append("transient_error")
+        elif budget_cut:
+            status_out.append("scan_incomplete")
         else:
             status_out.append("complete")
     return parsed[:max_keep]

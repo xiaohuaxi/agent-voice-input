@@ -70,6 +70,7 @@ class SessionState:
     remote_shallow_files: list[str] = field(default_factory=list)
     remote_skill_names: list[str] = field(default_factory=list)
     matched_by: str = ""
+    cold_start_prior_eligible: bool = True
     cold_start_prior_checked: bool = False
     cold_start_prior_hotwords_checked: bool = False
     cold_start_prior_chunk: str = ""

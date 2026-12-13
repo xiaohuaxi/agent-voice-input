@@ -532,8 +532,9 @@ class TestColdStartDiscoverySelectionAndGuards(unittest.TestCase):
             _write_agy_jsonl(home, str(repo), "agy20-parent-veto", _make_rich_turns("ParentVetoLeak", pairs=2, pad_chars=900), ide=True, mtime=now - 14)
             _write_agy_jsonl(home, str(repo), "agy20-refiner-veto", _make_rich_turns("RefinerVetoLeak", pairs=2, pad_chars=900), ide=True, mtime=now - 13)
             _write_agy_jsonl(home, str(repo), "agy20-other-veto", _make_rich_turns("OtherWsVetoLeak", pairs=2, pad_chars=900), ide=True, mtime=now - 12)
-            # CLI session in exact repo must remain strictly isolated from agy_ide scope
-            _write_agy_jsonl(home, str(repo), "cli-exact-cid", _make_rich_turns("CliLeak", pairs=2, pad_chars=900), ide=False, mtime=now - 5)
+            # CLI session in exact repo stays isolated from low-level IDE discovery,
+            # but merges bidirectionally at the SessionTracker aggregation layer.
+            _write_agy_jsonl(home, str(repo), "cli-exact-cid", _make_rich_turns("CliShared", pairs=2, pad_chars=900), ide=False, mtime=now - 5)
 
             db_path = ide_root / "conversation_summaries.db"
             db_rows: list[tuple[object, ...]] = [
@@ -586,7 +587,8 @@ class TestColdStartDiscoverySelectionAndGuards(unittest.TestCase):
             )
             self.assertEqual([c["session_id"] for c in cands], ["agy20-prior-rich"])
 
-            # Verify sync_ide_session with matched_by="ide_db_title" uses prior_scope="agy_ide" (never leaks CLI prior!)
+            # Verify sync_ide_session with matched_by="ide_db_title" aggregates same-cwd IDE + CLI priors
+            # while still blocking cross-repo, sub-dir, and DB-vetoed rows!
             env = {"HOME": str(home), "WSL_DISTRO_NAME": "", "WSL_INTEROP": ""}
             cfg = Config(refiner=RefinerConfig(provider="auto", cold_start_fallback="auto"))
             tracker = SessionTracker(home_dir=home, proc_root=None, env=env, cold_start_fallback="auto")
@@ -603,11 +605,20 @@ class TestColdStartDiscoverySelectionAndGuards(unittest.TestCase):
                 )
                 self.assertTrue(snap.prior_hotwords_used)
                 self.assertIn("PrismIndexerController", snap.hotwords)
-                self.assertNotIn("CliLeakController", snap.hotwords)
+                self.assertIn("CliSharedController", snap.hotwords)
+                for forbidden in (
+                    "OtherRepoLeakController",
+                    "SubDirLeakController",
+                    "RemoteVetoLeakController",
+                    "ParentVetoLeakController",
+                    "RefinerVetoLeakController",
+                    "OtherWsVetoLeakController",
+                ):
+                    self.assertNotIn(forbidden, snap.hotwords)
                 blocks, _ = build_refiner_context_chunks(cfg, session_key=snap.session_key, tracker=tracker)
                 self.assertTrue(blocks and blocks[0].startswith("<prior_session_reference"))
-                self.assertIn("PrismIndexerController", blocks[0])
-                self.assertNotIn("CliLeakController", blocks[0])
+                # Both priors share the same 1K richness bucket; newer cli-exact-cid wins Layer 2.
+                self.assertIn("CliSharedController", blocks[0])
             finally:
                 tracker.close()
 
@@ -1054,20 +1065,24 @@ class TestColdStartLayer0Layer1Layer2AndEviction(unittest.TestCase):
             self.assertTrue(r_res.used_prior_session)
             self.assertIn("<prior_session_reference", seen_payloads[0]["messages"][1]["content"])
 
-            # 3) Antigravity IDE cold-start session borrows ONLY from IDE brain (never CLI)
+            # 3) Antigravity IDE cold-start session aggregates same-cwd IDE brain + CLI priors
+            #    (use a fresh tracker so the unified 60s cache primed by step 2 before ide-prior-1 existed doesn't hide it)
             _write_agy_jsonl(home, str(repo), "ide-prior-1", _make_rich_turns("IdeBrainOnly"), ide=True, mtime=now - 500)
             cur_ide_tp = _write_agy_jsonl(home, str(repo), "ide-new-cold", [], ide=True, mtime=now - 2)
             ide_match = SessionMatch(
                 cli="agy", session_id="ide-new-cold", jsonl_path=str(cur_ide_tp), cwd=str(repo), matched_by="ide_brain"
             )
-            snap_ide = tracker_oai.sync_ide_session(ide_match, include_git_info=False)
-            self.assertTrue(snap_ide.prior_hotwords_used)
-            self.assertIn("IdeBrainOnlyController", snap_ide.hotwords)
-            self.assertNotIn("OmniPriorController", snap_ide.hotwords)
-            ide_blocks, _ = build_refiner_context_chunks(cfg_oai, session_key=snap_ide.session_key, tracker=tracker_oai)
-            self.assertEqual(len(ide_blocks), 1)
-            self.assertIn("IdeBrainOnlyController", ide_blocks[0])
-            self.assertNotIn("OmniPriorController", ide_blocks[0])
+            tracker_ide = SessionTracker(home_dir=home, proc_root=None, env=env)
+            try:
+                snap_ide = tracker_ide.sync_ide_session(ide_match, include_git_info=False)
+                self.assertTrue(snap_ide.prior_hotwords_used)
+                self.assertIn("IdeBrainOnlyController", snap_ide.hotwords)
+                self.assertIn("OmniPriorController", snap_ide.hotwords)
+                ide_blocks, _ = build_refiner_context_chunks(cfg_oai, session_key=snap_ide.session_key, tracker=tracker_ide)
+                self.assertEqual(len(ide_blocks), 1)
+                self.assertIn("OmniPriorController", ide_blocks[0])
+            finally:
+                tracker_ide.close()
             tracker_oai.close()
 
             # 4) Pipeline summary records ctx_fallback enum cleanly
@@ -2492,41 +2507,46 @@ class TestColdStartUpgradeCommit1(unittest.TestCase):
             )
             tracker.prior_retry_cooldown_sec = 0.0
             try:
-                # Hold an exclusive write lock on DB AND remove brain fallback for this sub-test by hiding repo_a in DB only
-                # Use sqlite3.connect failure injection to deterministically simulate lock busy.
+                # 4a) Single-side SQLite lock -> status is transient_error, 60s cache stays empty (0 entries),
+                #     healthy IDE-side candidates are still returned for temporary Layer 1 use.
                 with patch("sqlite3.connect", side_effect=sqlite3.OperationalError("database is locked")):
-                    # Also suppress brain dir fallback by making agy transcript only findable after unlock?
-                    # Even if fallback finds cid-root-wal, status is still transient_error and 60s cache is NOT populated!
                     status_out: list[str] = []
-                    _ = tracker._get_prior_candidates_cached(str(repo_a), scope="cli", status_out=status_out)
+                    locked_cands = tracker._get_prior_candidates_cached(str(repo_a), scope="cli", status_out=status_out)
                     self.assertEqual(status_out, ["transient_error"])
                     self.assertEqual(len(tracker._prior_cache), 0)
+                    self.assertIn("cid-ide-only", [c["session_id"] for c in locked_cands])
 
-                # Simulate complete miss under transient_error on local sync -> not permanently checked -> retries on next sync!
+                # 4b) CLI side transient_error during local sync -> healthy IDE Layer 1 hotwords surface,
+                #     but Layer 2 is NOT frozen, 60s cache stays empty, and retry is scheduled.
                 with patch(
                     "agent_voice_input.session_ctx.discover_cli_prior_sessions",
                     side_effect=lambda *a, **kw: (kw["status_out"].append("transient_error") if kw.get("status_out") is not None else None) or [],
                 ):
-                    tracker.sync_session(
+                    snap_transient = tracker.sync_session(
                         SessionMatch(cli="claude", session_id=cur_sid, jsonl_path=str(cur_path), cwd=str(repo_a))
                     )
+                    self.assertIn("IdeOnlyLeakController", snap_transient.hotwords)
                     st_local = tracker.get_state(f"claude:{cur_sid}")
                     self.assertIsNotNone(st_local)
                     self.assertFalse(st_local.cold_start_prior_checked)
+                    self.assertEqual(st_local.cold_start_prior_chunk, "")
+                    self.assertFalse(st_local.cold_start_prior_hotwords_checked)
                     self.assertTrue(st_local.cold_start_prior_needs_retry)
                     self.assertEqual(len(tracker._prior_cache), 0)
 
-                # Once lock clears, next sync retries and freezes a rich repo_a candidate!
-                tracker.sync_session(
+                # 4c) Once lock clears, next sync retries cleanly, merges CLI + IDE priors, populates
+                #     the unified 60s cache, and freezes the winning same-cwd candidate!
+                snap_recovered = tracker.sync_session(
                     SessionMatch(cli="claude", session_id=cur_sid, jsonl_path=str(cur_path), cwd=str(repo_a))
                 )
                 st_local2 = tracker.get_state(f"claude:{cur_sid}")
                 self.assertTrue(st_local2.cold_start_prior_checked)
+                self.assertTrue(st_local2.cold_start_prior_hotwords_checked)
                 self.assertFalse(st_local2.cold_start_prior_needs_retry)
-                self.assertTrue(
-                    "WalRootAlpha" in st_local2.cold_start_prior_chunk
-                    or "DbChild" in st_local2.cold_start_prior_chunk
-                )
+                self.assertEqual(len(tracker._prior_cache), 1)
+                self.assertIn("IdeOnlyLeakController", snap_recovered.hotwords)
+                self.assertIn("WalRootAlphaController", snap_recovered.hotwords)
+                self.assertIn("IdeOnlyLeak", st_local2.cold_start_prior_chunk)
 
                 # SSH remote v2 retry: transient_error returns ok=True (no breaker trip) and omits etag once on retry!
                 hcfg = RemoteHostConfig(name="devbox", ssh_target="devbox")
@@ -9081,6 +9101,1575 @@ class TestColdStartBudgetAndAgyDiskSupplement(unittest.TestCase):
                     include_git_info=True,
                 )
                 self.assertFalse(req_cached["include_repo_files"])
+            finally:
+                tracker.close()
+
+
+class TestA6AgyIdeCliBidirectionalPrior(unittest.TestCase):
+    """A6: Bidirectional exact-cwd (rank == 2) cold-start prior sharing between AGY 2.0 Desktop and local CLIs."""
+
+    @staticmethod
+    def _write_ide_plain_transcript(
+        ide_root: Path,
+        cid: str,
+        turns: list[tuple[str, str]],
+        *,
+        mtime: float,
+    ) -> Path:
+        logs_dir = ide_root / "brain" / cid / ".system_generated" / "logs"
+        logs_dir.mkdir(parents=True, exist_ok=True)
+        tp = logs_dir / "transcript_full.jsonl"
+        lines = [
+            json.dumps(
+                {
+                    "source": "USER_EXPLICIT" if r == "user" else "MODEL",
+                    "type": "USER_INPUT" if r == "user" else "PLANNER_RESPONSE",
+                    "content": t,
+                },
+                ensure_ascii=False,
+            )
+            for r, t in turns
+        ]
+        tp.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        os.utime(tp, (mtime, mtime))
+        return tp
+
+    @staticmethod
+    def _write_ide_db(ide_root: Path, rows: list[tuple[object, ...]]) -> Path:
+        ide_root.mkdir(parents=True, exist_ok=True)
+        db_path = ide_root / "conversation_summaries.db"
+        for suffix in ("", "-wal", "-shm"):
+            p_old = Path(f"{db_path}{suffix}")
+            if os.path.lexists(p_old):
+                p_old.unlink()
+        with contextlib.closing(sqlite3.connect(str(db_path))) as conn:
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute(
+                """
+                CREATE TABLE conversation_summaries (
+                    conversation_id TEXT PRIMARY KEY,
+                    title TEXT,
+                    workspace_uris TEXT,
+                    last_modified_time TEXT,
+                    source TEXT,
+                    parent_conversation_id TEXT,
+                    nesting_depth INTEGER,
+                    agent_name TEXT
+                )
+                """
+            )
+            conn.executemany(
+                "INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                rows,
+            )
+            conn.commit()
+        return db_path
+
+    def test_bidirectional_ide_cli_exact_cwd_symlink_and_boundary_refusal(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td) / "home"
+            parent_dir = home / "repos"
+            repo = parent_dir / "a6-main"
+            child_dir = repo / "subpkg"
+            sibling_dir = parent_dir / "a6-sibling"
+            for d in (repo, child_dir, sibling_dir):
+                d.mkdir(parents=True, exist_ok=True)
+            link_repo = home / "links" / "a6-link"
+            link_repo.parent.mkdir(parents=True, exist_ok=True)
+            os.symlink(repo, link_repo)
+
+            now = time.time()
+            ide_root = home / ".gemini" / "antigravity"
+            env = {"HOME": str(home), "WSL_DISTRO_NAME": "", "WSL_INTEROP": ""}
+            cfg = Config(refiner=RefinerConfig(provider="auto", cold_start_fallback="auto"))
+
+            # Seed one rich AGY 2.0 DB session (stored via realpath) and non-matching parent/child/sibling sessions
+            self._write_ide_plain_transcript(
+                ide_root, "ide-db-exact", _make_rich_turns("AgyDesktopKernel", pairs=2, pad_chars=1100), mtime=now - 20
+            )
+            self._write_ide_plain_transcript(
+                ide_root, "ide-db-parent", _make_rich_turns("ParentLeak", pairs=2, pad_chars=1100), mtime=now - 5
+            )
+            self._write_ide_plain_transcript(
+                ide_root, "ide-db-child", _make_rich_turns("ChildLeak", pairs=2, pad_chars=1100), mtime=now - 4
+            )
+            self._write_ide_plain_transcript(
+                ide_root, "ide-db-sibling", _make_rich_turns("SiblingLeak", pairs=2, pad_chars=1100), mtime=now - 3
+            )
+            self._write_ide_db(
+                ide_root,
+                [
+                    ("ide-db-exact", "Exact Desktop", json.dumps([repo.as_uri()]), "2026-12-13T10:00:00Z", "CORTEX_TRAJECTORY_SOURCE_CASCADE", "", 0, ""),
+                    ("ide-db-parent", "Parent Desktop", json.dumps([parent_dir.as_uri()]), "2026-12-13T10:01:00Z", "CORTEX_TRAJECTORY_SOURCE_CASCADE", "", 0, ""),
+                    ("ide-db-child", "Child Desktop", json.dumps([child_dir.as_uri()]), "2026-12-13T10:02:00Z", "CORTEX_TRAJECTORY_SOURCE_CASCADE", "", 0, ""),
+                    ("ide-db-sibling", "Sibling Desktop", json.dumps([sibling_dir.as_uri()]), "2026-12-13T10:03:00Z", "CORTEX_TRAJECTORY_SOURCE_CASCADE", "", 0, ""),
+                ],
+            )
+            # Also seed a legacy IDE brain session in an isolated second root (antigravity-ide)
+            ide2_brain = home / ".gemini" / "antigravity-ide" / "brain"
+            logs2 = ide2_brain / "ide-legacy-exact" / ".system_generated" / "logs"
+            logs2.mkdir(parents=True, exist_ok=True)
+            tp_leg = logs2 / "transcript_full.jsonl"
+            leg_lines = [
+                json.dumps({"source": "SYSTEM", "type": "SYSTEM_INFO", "content": f"Active Workspaces:\n- {repo}\n"}),
+                *[
+                    json.dumps(
+                        {
+                            "source": "USER_EXPLICIT" if r == "user" else "MODEL",
+                            "type": "USER_INPUT" if r == "user" else "PLANNER_RESPONSE",
+                            "content": t,
+                        }
+                    )
+                    for r, t in _make_rich_turns("AgyLegacyBridge", pairs=2, pad_chars=900)
+                ],
+            ]
+            tp_leg.write_text("\n".join(leg_lines) + "\n", encoding="utf-8")
+            os.utime(tp_leg, (now - 80, now - 80))
+
+            # Direction 1: Claude / Codex / agy CLI cold starts on symlink path pull AGY Desktop priors!
+            claude_cold = _write_claude_jsonl(home, str(link_repo), "claude-cold-1", [], mtime=now - 1)
+            codex_cold = _write_codex_jsonl(home, str(repo), "codex-cold-1", [], mtime=now - 1)
+            agy_cli_cold = _write_agy_jsonl(home, str(link_repo), "agy-cli-cold-1", [], ide=False, mtime=now - 1)
+
+            tracker1 = SessionTracker(home_dir=home, proc_root=None, env=env, cold_start_fallback="auto")
+            try:
+                for cli_name, sid, path, cwd_val in (
+                    ("claude", "claude-cold-1", claude_cold, str(link_repo)),
+                    ("codex", "codex-cold-1", codex_cold, str(repo)),
+                    ("agy", "agy-cli-cold-1", agy_cli_cold, str(link_repo)),
+                ):
+                    snap = tracker1.sync_session(
+                        SessionMatch(cli=cli_name, session_id=sid, jsonl_path=str(path), cwd=cwd_val),
+                        include_git_info=False,
+                    )
+                    self.assertTrue(snap.prior_hotwords_used, cli_name)
+                    self.assertIn("AgyDesktopKernelController", snap.hotwords, cli_name)
+                    self.assertIn("AgyLegacyBridgeController", snap.hotwords, cli_name)
+                    for leak in ("ParentLeakController", "ChildLeakController", "SiblingLeakController"):
+                        self.assertNotIn(leak, snap.hotwords, cli_name)
+                    blocks, _ = build_refiner_context_chunks(cfg, session_key=snap.session_key, tracker=tracker1)
+                    self.assertTrue(blocks and blocks[0].startswith("<prior_session_reference"), cli_name)
+                    self.assertIn("AgyDesktopKernelController", blocks[0], cli_name)
+            finally:
+                tracker1.close()
+
+            # Direction 2: AGY Desktop (ide_db_title & ide_brain) pulls Claude / Codex / agy CLI priors via symlink!
+            _write_claude_jsonl(
+                home, str(link_repo), "claude-rich-1", _make_rich_turns("ClaudeMesh", pairs=2, pad_chars=1200), mtime=now - 15
+            )
+            _write_codex_jsonl(
+                home, str(repo), "codex-rich-1", _make_rich_turns("CodexEngine", pairs=2, pad_chars=1200), mtime=now - 12
+            )
+            _write_agy_jsonl(
+                home, str(link_repo), "agy-cli-rich-1", _make_rich_turns("AgyCliPipeline", pairs=2, pad_chars=1200), ide=False, mtime=now - 10
+            )
+            _write_claude_jsonl(
+                home, str(child_dir), "claude-child-leak", _make_rich_turns("ChildCliLeak", pairs=2, pad_chars=1200), mtime=now - 2
+            )
+            _write_claude_jsonl(
+                home, str(sibling_dir), "claude-sib-leak", _make_rich_turns("SiblingCliLeak", pairs=2, pad_chars=1200), mtime=now - 2
+            )
+            ide_cur_db = self._write_ide_plain_transcript(ide_root, "ide-cur-db", [("user", "hi")], mtime=now - 1)
+            ide_cur_leg = self._write_ide_plain_transcript(ide_root, "ide-cur-leg", [("user", "hi")], mtime=now - 1)
+
+            tracker2 = SessionTracker(home_dir=home, proc_root=None, env=env, cold_start_fallback="auto")
+            try:
+                for sid, tp, mby in (
+                    ("ide-cur-db", ide_cur_db, "ide_db_title"),
+                    ("ide-cur-leg", ide_cur_leg, "ide_brain"),
+                ):
+                    snap_ide = tracker2.sync_ide_session(
+                        SessionMatch(cli="agy", session_id=sid, jsonl_path=str(tp), cwd=str(repo), matched_by=mby),
+                        include_git_info=False,
+                    )
+                    self.assertTrue(snap_ide.prior_hotwords_used, mby)
+                    for expected_hw in (
+                        "ClaudeMeshController",
+                        "CodexEngineController",
+                        "AgyCliPipelineController",
+                        "AgyDesktopKernelController",
+                    ):
+                        self.assertIn(expected_hw, snap_ide.hotwords, (mby, expected_hw))
+                    for leak in ("ChildCliLeakController", "SiblingCliLeakController", "ParentLeakController"):
+                        self.assertNotIn(leak, snap_ide.hotwords, (mby, leak))
+                    blocks_ide, _ = build_refiner_context_chunks(cfg, session_key=snap_ide.session_key, tracker=tracker2)
+                    self.assertTrue(blocks_ide and blocks_ide[0].startswith("<prior_session_reference"), mby)
+                    # Newest same-bucket candidate is agy-cli-rich-1 (now - 10)
+                    self.assertIn("AgyCliPipelineController", blocks_ide[0], mby)
+            finally:
+                tracker2.close()
+
+    def test_agy_ide_multi_workspace_strict_single_local_guard_db_and_legacy(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td) / "home"
+            repo_a = home / "repos" / "mw-a"
+            repo_b = home / "repos" / "mw-b"
+            repo_a.mkdir(parents=True, exist_ok=True)
+            repo_b.mkdir(parents=True, exist_ok=True)
+            link_a = home / "links" / "mw-a-alias"
+            link_a.parent.mkdir(parents=True, exist_ok=True)
+            os.symlink(repo_a, link_a)
+
+            now = time.time()
+            ide_root = home / ".gemini" / "antigravity"
+            env = {"HOME": str(home), "WSL_DISTRO_NAME": "", "WSL_INTEROP": ""}
+
+            # Write transcripts WITH legacy SYSTEM cwd=repo_a so any DB-veto bypass would resurrect them!
+            for cid, token, dt in (
+                ("db-multi-ab", "MultiAbLeak", 50),
+                ("db-multi-vscrem", "MultiVscRemLeak", 45),
+                ("db-multi-ssh", "MultiSshLeak", 44),
+                ("db-multi-broad", "MultiBroadLeak", 43),
+                ("db-alias-ok", "AliasCollapseOk", 40),
+                ("db-malformed-ok", "MalformedIgnoredOk", 35),
+            ):
+                _write_agy_jsonl(
+                    home, str(repo_a), cid, _make_rich_turns(token, pairs=2, pad_chars=900), ide=True, mtime=now - dt
+                )
+
+            self._write_ide_db(
+                ide_root,
+                [
+                    ("db-multi-ab", "Multi AB", json.dumps([repo_a.as_uri(), repo_b.as_uri()]), "2026-12-13T10:00:00Z", "CORTEX_TRAJECTORY_SOURCE_CASCADE", "", 0, ""),
+                    ("db-multi-vscrem", "Multi VscRem", json.dumps([repo_a.as_uri(), "vscode-remote://ssh-remote+prod/srv/app"]), "2026-12-13T10:01:00Z", "CORTEX_TRAJECTORY_SOURCE_CASCADE", "", 0, ""),
+                    ("db-multi-ssh", "Multi SSH", json.dumps([repo_a.as_uri(), "ssh://prod/srv/app"]), "2026-12-13T10:02:00Z", "CORTEX_TRAJECTORY_SOURCE_CASCADE", "", 0, ""),
+                    ("db-multi-broad", "Multi Broad", json.dumps([repo_a.as_uri(), home.as_uri()]), "2026-12-13T10:03:00Z", "CORTEX_TRAJECTORY_SOURCE_CASCADE", "", 0, ""),
+                    ("db-alias-ok", "Symlink Alias", json.dumps([repo_a.as_uri(), link_a.as_uri()]), "2026-12-13T10:04:00Z", "CORTEX_TRAJECTORY_SOURCE_CASCADE", "", 0, ""),
+                    ("db-malformed-ok", "Malformed Ignored", json.dumps(["file://[invalid/path", repo_a.as_uri()]), "2026-12-13T10:05:00Z", "CORTEX_TRAJECTORY_SOURCE_CASCADE", "", 0, ""),
+                ],
+            )
+
+            cands_a = discover_antigravity_ide_prior_sessions(str(repo_a), home=home, wsl=False, env=env)
+            self.assertEqual({c["session_id"] for c in cands_a}, {"db-alias-ok", "db-malformed-ok"})
+            self.assertEqual(discover_antigravity_ide_prior_sessions(str(repo_b), home=home, wsl=False, env=env), [])
+
+            # Legacy brain/ (no DB in second root antigravity-ide): strict single local workspace
+            ide2_brain = home / ".gemini" / "antigravity-ide" / "brain"
+
+            def _mk_legacy_sub(cid: str, token: str, ws_uris: list[str], mtime: float) -> None:
+                logs_dir = ide2_brain / cid / ".system_generated" / "logs"
+                sub_dir = ide2_brain / cid / ".system_generated" / "subagents"
+                logs_dir.mkdir(parents=True, exist_ok=True)
+                sub_dir.mkdir(parents=True, exist_ok=True)
+                (sub_dir / "meta.json").write_text(json.dumps({"workspaceUris": ws_uris}), encoding="utf-8")
+                tp = logs_dir / "transcript_full.jsonl"
+                tp.write_text(
+                    "\n".join(
+                        json.dumps(
+                            {
+                                "source": "USER_EXPLICIT" if r == "user" else "MODEL",
+                                "type": "USER_INPUT" if r == "user" else "PLANNER_RESPONSE",
+                                "content": t,
+                            }
+                        )
+                        for r, t in _make_rich_turns(token, pairs=2, pad_chars=900)
+                    )
+                    + "\n",
+                    encoding="utf-8",
+                )
+                os.utime(tp, (mtime, mtime))
+
+            _mk_legacy_sub("leg-multi-ab", "LegMultiAb", [repo_a.as_uri(), repo_b.as_uri()], now - 30)
+            _mk_legacy_sub("leg-multi-rem", "LegMultiRem", [repo_a.as_uri(), "vscode-remote://ssh-remote+prod/app"], now - 29)
+            _mk_legacy_sub("leg-multi-ssh", "LegMultiSsh", [repo_a.as_uri(), "ssh://prod/app"], now - 28)
+            _mk_legacy_sub("leg-alias-ok", "LegAliasOk", [repo_a.as_uri(), link_a.as_uri()], now - 25)
+            _mk_legacy_sub("leg-malformed-ok", "LegMalformedOk", ["file://[invalid/path", repo_a.as_uri()], now - 24)
+
+            # Legacy multi-line Active Workspaces block in SYSTEM prompt -> rejected
+            logs_aw = ide2_brain / "leg-sys-multi-aw" / ".system_generated" / "logs"
+            logs_aw.mkdir(parents=True, exist_ok=True)
+            tp_aw = logs_aw / "transcript_full.jsonl"
+            tp_aw.write_text(
+                "\n".join(
+                    [
+                        json.dumps(
+                            {
+                                "source": "SYSTEM",
+                                "type": "SYSTEM_PROMPT",
+                                "content": f"Active Workspaces:\n- {repo_a}\n- {repo_b}\nCommand Working Directory: {repo_a}\n",
+                            }
+                        ),
+                        *[
+                            json.dumps(
+                                {
+                                    "source": "USER_EXPLICIT" if r == "user" else "MODEL",
+                                    "type": "USER_INPUT" if r == "user" else "PLANNER_RESPONSE",
+                                    "content": t,
+                                }
+                            )
+                            for r, t in _make_rich_turns("LegSysMultiAw", pairs=2, pad_chars=900)
+                        ],
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            os.utime(tp_aw, (now - 20, now - 20))
+
+            # Legacy conflicting evidence: workspaceUris has only A while SYSTEM Active Workspaces lists [A, ~/other-repo] -> rejected!
+            other_tilde_repo = home / "other-repo"
+            other_tilde_repo.mkdir(parents=True, exist_ok=True)
+            conflict_cid = "leg-conflict-ws-vs-sys-tilde"
+            conflict_logs = ide2_brain / conflict_cid / ".system_generated" / "logs"
+            conflict_sub = ide2_brain / conflict_cid / ".system_generated" / "subagents"
+            conflict_logs.mkdir(parents=True, exist_ok=True)
+            conflict_sub.mkdir(parents=True, exist_ok=True)
+            (conflict_sub / "meta.json").write_text(
+                json.dumps({"workspaceUris": [repo_a.as_uri()]}), encoding="utf-8"
+            )
+            tp_conflict = conflict_logs / "transcript_full.jsonl"
+            tp_conflict.write_text(
+                "\n".join(
+                    [
+                        json.dumps(
+                            {
+                                "source": "SYSTEM",
+                                "type": "SYSTEM_PROMPT",
+                                "content": f"Active Workspaces:\n- {repo_a}\n- ~/other-repo\nCommand Working Directory: {repo_a}\n",
+                            }
+                        ),
+                        *[
+                            json.dumps(
+                                {
+                                    "source": "USER_EXPLICIT" if r == "user" else "MODEL",
+                                    "type": "USER_INPUT" if r == "user" else "PLANNER_RESPONSE",
+                                    "content": t,
+                                }
+                            )
+                            for r, t in _make_rich_turns("LegConflictTildeLeak", pairs=2, pad_chars=900)
+                        ],
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            os.utime(tp_conflict, (now - 18, now - 18))
+
+            # Local absolute path containing '://' must NOT be misclassified as remote sentinel
+            from agent_voice_input import workspace_agy as wagy_mod
+
+            self.assertEqual(
+                wagy_mod._decode_agy_uri_or_path(
+                    "/tmp/repo://weird/dir", home, keep_remote_sentinel=True, wsl=False, env=env
+                ),
+                "/tmp/repo://weird/dir",
+            )
+            self.assertEqual(
+                wagy_mod._decode_agy_uri_or_path(
+                    "ssh://prod/srv/app", home, keep_remote_sentinel=True, wsl=False, env=env
+                ),
+                wagy_mod._AGY_REMOTE_URI_SENTINEL,
+            )
+
+            cands_both = discover_antigravity_ide_prior_sessions(str(repo_a), home=home, wsl=False, env=env)
+            self.assertEqual(
+                {c["session_id"] for c in cands_both},
+                {"db-alias-ok", "db-malformed-ok", "leg-alias-ok", "leg-malformed-ok"},
+            )
+            self.assertEqual(discover_antigravity_ide_prior_sessions(str(repo_b), home=home, wsl=False, env=env), [])
+            self.assertEqual(
+                discover_antigravity_ide_prior_sessions(str(other_tilde_repo), home=home, wsl=False, env=env), []
+            )
+
+    def test_fast_path_unified_cache_file_cache_reuse_and_budget_split(self) -> None:
+        from agent_voice_input import workspace_agy as wagy_mod
+
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td) / "home"
+            repo = home / "repos" / "perf-proj"
+            repo.mkdir(parents=True, exist_ok=True)
+            env = {"HOME": str(home), "WSL_DISTRO_NAME": "", "WSL_INTEROP": ""}
+            now = time.time()
+
+            # 1) Zero-overhead fast path when neither AGY IDE root exists (or exists empty without DB/brain/)
+            for create_empty_root in (False, True):
+                if create_empty_root:
+                    (home / ".gemini" / "antigravity").mkdir(parents=True, exist_ok=True)
+                status_fp: list[str] = []
+                with (
+                    patch("sqlite3.connect", side_effect=AssertionError("sqlite3.connect must not run on fast path")),
+                    patch.object(wagy_mod.os, "scandir", side_effect=AssertionError("os.scandir must not run on fast path")),
+                ):
+                    res_fp = discover_antigravity_ide_prior_sessions(
+                        str(repo), home=home, wsl=False, env=env, status_out=status_fp
+                    )
+                self.assertEqual(res_fp, [])
+                self.assertEqual(status_fp, ["complete"])
+
+            # 2) Unified 60s cache ("local", canon) shared across scope="cli" and scope="agy_ide"
+            _write_claude_jsonl(home, str(repo), "cli-cache-1", _make_rich_turns("CliCacheToken"), mtime=now - 30)
+            ide_root = home / ".gemini" / "antigravity"
+            tp_ide = self._write_ide_plain_transcript(
+                ide_root, "ide-cache-1", _make_rich_turns("IdeCacheToken"), mtime=now - 20
+            )
+            self._write_ide_db(
+                ide_root,
+                [("ide-cache-1", "Ide Cache", json.dumps([repo.as_uri()]), "2026-12-13T10:00:00Z", "CORTEX_TRAJECTORY_SOURCE_CASCADE", "", 0, "")],
+            )
+            tracker = SessionTracker(home_dir=home, proc_root=None, env=env, prior_cache_ttl_sec=60.0)
+            try:
+                with (
+                    patch(
+                        "agent_voice_input.session_ctx.discover_cli_prior_sessions",
+                        wraps=rp_mod.discover_cli_prior_sessions,
+                    ) as m_cli,
+                    patch(
+                        "agent_voice_input.session_ctx.discover_antigravity_ide_prior_sessions",
+                        wraps=discover_antigravity_ide_prior_sessions,
+                    ) as m_ide,
+                ):
+                    c1 = tracker._get_prior_candidates_cached(str(repo), scope="cli")
+                    c2 = tracker._get_prior_candidates_cached(str(repo), scope="agy_ide")
+                    hw = tracker.get_workspace_prior_hotwords(str(repo), scope="agy_ide")
+                    self.assertEqual(m_cli.call_count, 1)
+                    self.assertEqual(m_ide.call_count, 1)
+                    self.assertEqual({c["session_id"] for c in c1}, {"cli-cache-1", "ide-cache-1"})
+                    self.assertEqual([c["session_id"] for c in c2], [c["session_id"] for c in c1])
+                    self.assertIn("CliCacheTokenController", hw)
+                    self.assertIn("IdeCacheTokenController", hw)
+                    self.assertIn(("local", os.path.realpath(str(repo))), tracker._prior_cache)
+
+                # 3) After 60s cache expires, AGY IDE reuses tracker._prior_file_cache (0 extra _clean_jsonl_file calls)
+                #    and normalizes cached session_id to lowercase just like cold build_slim_prior_candidate.
+                mixed_cid = "Ide-Mixed-Case-9"
+                tp_mixed = self._write_ide_plain_transcript(
+                    ide_root, mixed_cid, _make_rich_turns("MixedCaseToken"), mtime=now - 15
+                )
+                slim_cold, cut_cold = wagy_mod._load_agy_ide_prior_slim_cached(
+                    tp_mixed,
+                    cid=mixed_cid,
+                    safe_ws=os.path.realpath(str(repo)),
+                    mtime=now - 15,
+                    max_chars=tracker.context_max_chars,
+                    wsl=False,
+                    file_cache=tracker._prior_file_cache,
+                )
+                self.assertFalse(cut_cold)
+                assert slim_cold is not None
+                self.assertEqual(slim_cold["session_id"], mixed_cid.lower())
+                with patch.object(
+                    wagy_mod,
+                    "_clean_jsonl_file",
+                    side_effect=AssertionError("mixed-case CID must hit _prior_file_cache"),
+                ):
+                    slim_hit, cut_hit = wagy_mod._load_agy_ide_prior_slim_cached(
+                        tp_mixed,
+                        cid=mixed_cid,
+                        safe_ws=os.path.realpath(str(repo)),
+                        mtime=now - 15,
+                        max_chars=tracker.context_max_chars,
+                        wsl=False,
+                        file_cache=tracker._prior_file_cache,
+                    )
+                self.assertFalse(cut_hit)
+                assert slim_hit is not None
+                self.assertEqual(slim_hit["session_id"], mixed_cid.lower())
+
+                tracker._prior_cache.clear()
+                with patch.object(
+                    wagy_mod,
+                    "_clean_jsonl_file",
+                    side_effect=AssertionError("IDE transcript must hit _prior_file_cache without re-parsing"),
+                ):
+                    c3 = tracker._get_prior_candidates_cached(str(repo), scope="agy_ide")
+                self.assertEqual({c["session_id"] for c in c3}, {"cli-cache-1", "ide-cache-1"})
+
+                # Modifying IDE transcript invalidates fingerprint and re-parses cleanly
+                tracker._prior_cache.clear()
+                tp_ide.write_text(
+                    tp_ide.read_text(encoding="utf-8")
+                    + json.dumps({"source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "Added FreshReloadToken and FreshReloadToken " + ("z" * 400)})
+                    + "\n",
+                    encoding="utf-8",
+                )
+                os.utime(tp_ide, (now - 5, now - 5))
+                with patch.object(wagy_mod, "_clean_jsonl_file", wraps=rp_mod._clean_jsonl_file) as m_clean:
+                    c4 = tracker._get_prior_candidates_cached(str(repo), scope="agy_ide")
+                    self.assertEqual(m_clean.call_count, 1)
+                ide_c4 = next(c for c in c4 if c["session_id"] == "ide-cache-1")
+                self.assertIn("FreshReloadToken", " ".join(t for _, t in ide_c4.get("tail_turns") or ()))
+
+                # 4) Budget splitting: primary side gets < outer deadline and cannot starve secondary side;
+                #    scan_incomplete does not write 60s cache.
+                tracker._prior_cache.clear()
+                seen_order: list[tuple[str, float]] = []
+                base_mono = time.monotonic()
+                outer_dl = base_mono + 2.0
+
+                def _fake_cli(*_a: object, **kw: object) -> list[dict[str, object]]:
+                    seen_order.append(("cli", float(kw["hard_deadline"])))  # type: ignore[arg-type]
+                    if kw.get("status_out") is not None:
+                        kw["status_out"].append("scan_incomplete")  # type: ignore[union-attr]
+                    return []
+
+                def _fake_ide(*_a: object, **kw: object) -> list[dict[str, object]]:
+                    seen_order.append(("ide", float(kw["deadline"])))  # type: ignore[arg-type]
+                    if kw.get("status_out") is not None:
+                        kw["status_out"].append("complete")  # type: ignore[union-attr]
+                    return [
+                        {
+                            "cli": "agy",
+                            "session_id": "ide-survived",
+                            "jsonl_path": str(tp_ide),
+                            "cwd": str(repo),
+                            "jsonl_mtime": now - 10,
+                            "total_chars": 2000,
+                            "turn_count": 2,
+                            "tail_turns": [("user", "SurviveToken " + ("a" * 1000))],
+                            "hotword_counts": (("SurviveToken", 3),),
+                        }
+                    ]
+
+                with (
+                    patch("agent_voice_input.session_ctx.discover_cli_prior_sessions", side_effect=_fake_cli),
+                    patch("agent_voice_input.session_ctx.discover_antigravity_ide_prior_sessions", side_effect=_fake_ide),
+                ):
+                    st_split: list[str] = []
+                    c_split = tracker._get_prior_candidates_cached(
+                        str(repo), scope="cli", status_out=st_split, deadline=outer_dl
+                    )
+                self.assertEqual([s for s, _ in seen_order], ["cli", "ide"])
+                self.assertGreater(seen_order[0][1], base_mono)
+                self.assertLess(seen_order[0][1], outer_dl)
+                self.assertAlmostEqual(seen_order[1][1], outer_dl, places=5)
+                self.assertEqual(st_split, ["scan_incomplete"])
+                self.assertEqual([c["session_id"] for c in c_split], ["ide-survived"])
+                self.assertEqual(len(tracker._prior_cache), 0)
+
+                # Scope="agy_ide" reverses priority (IDE primary, CLI secondary)
+                seen_order.clear()
+                outer_dl2 = time.monotonic() + 2.0
+                with (
+                    patch("agent_voice_input.session_ctx.discover_cli_prior_sessions", side_effect=_fake_cli),
+                    patch("agent_voice_input.session_ctx.discover_antigravity_ide_prior_sessions", side_effect=_fake_ide),
+                ):
+                    _ = tracker._get_prior_candidates_cached(str(repo), scope="agy_ide", deadline=outer_dl2)
+                self.assertEqual([s for s, _ in seen_order], ["ide", "cli"])
+                self.assertLess(seen_order[0][1], outer_dl2)
+                self.assertAlmostEqual(seen_order[1][1], outer_dl2, places=5)
+            finally:
+                tracker.close()
+
+            # 5) Inner-loop deadline guards genuinely hit row_idx == 32 (DB) and entry_idx == 16 (legacy scandir)
+            other_repo = home / "repos" / "other-perf-proj"
+            other_repo.mkdir(parents=True, exist_ok=True)
+            real_now = time.monotonic()
+            db_dl = real_now + 5.0
+            clock_db = {"t": real_now}
+            orig_classify = wagy_mod._classify_agy_db_prior_workspace
+            classify_calls = {"n": 0}
+
+            def _slow_classify(*args: object, **kwargs: object) -> tuple[bool, bool]:
+                classify_calls["n"] += 1
+                if classify_calls["n"] >= 5:
+                    clock_db["t"] = db_dl + 1.0
+                return orig_classify(*args, **kwargs)  # type: ignore[arg-type]
+
+            # Write 40 (>32) non-matching workspace rows so per-match check never fires and row_idx == 32 stops loop
+            many_rows = [
+                (
+                    f"cid-row-{i:03d}",
+                    f"Row {i}",
+                    json.dumps([other_repo.as_uri()]),
+                    "2026-12-13T10:00:00Z",
+                    "CORTEX_TRAJECTORY_SOURCE_CASCADE",
+                    "",
+                    0,
+                    "",
+                )
+                for i in range(40)
+            ]
+            self._write_ide_db(ide_root, many_rows)
+            st_db_dl: list[str] = []
+            with (
+                patch.object(wagy_mod.time, "monotonic", side_effect=lambda: clock_db["t"]),
+                patch.object(wagy_mod, "_classify_agy_db_prior_workspace", side_effect=_slow_classify),
+            ):
+                _ = discover_antigravity_ide_prior_sessions(
+                    str(repo), home=home, wsl=False, env=env, deadline=db_dl, status_out=st_db_dl
+                )
+            self.assertEqual(st_db_dl, ["scan_incomplete"])
+            self.assertEqual(
+                classify_calls["n"],
+                32,
+                "DB loop must process rows 0..31 and abort precisely at the row_idx == 32 checkpoint",
+            )
+
+            # Legacy scandir inner loop deadline guard: 24 (>16) dirs, advance clock after entry_idx == 0 passes
+            (ide_root / "conversation_summaries.db").unlink()
+            for suffix in ("-wal", "-shm"):
+                p_ex = ide_root / f"conversation_summaries.db{suffix}"
+                if p_ex.exists():
+                    p_ex.unlink()
+            for i in range(24):
+                (ide_root / "brain" / f"leg-dir-{i:02d}").mkdir(parents=True, exist_ok=True)
+            leg_now = time.monotonic()
+            leg_dl = leg_now + 5.0
+            leg_clock = {"t": leg_now}
+            yielded_dirs = {"n": 0}
+            orig_scandir = wagy_mod.os.scandir
+
+            class _CountingScandir:
+                def __init__(self, path: object) -> None:
+                    self._cm = orig_scandir(path)  # type: ignore[arg-type]
+
+                def __enter__(self) -> "_CountingScandir":
+                    self._it = self._cm.__enter__()
+                    return self
+
+                def __exit__(self, *exc: object) -> None:
+                    self._cm.__exit__(*exc)
+
+                def __iter__(self) -> "_CountingScandir":
+                    return self
+
+                def __next__(self) -> os.DirEntry[str]:
+                    entry = next(self._it)
+                    yielded_dirs["n"] += 1
+                    # entry_idx == 0 passes check with leg_now; expire clock once entry_idx == 1 is yielded
+                    # so loop runs through entry_idx 1..15 and stops at entry_idx == 16 (17th yielded entry).
+                    if yielded_dirs["n"] >= 2:
+                        leg_clock["t"] = leg_dl + 1.0
+                    return entry
+
+            st_leg_dl: list[str] = []
+            with (
+                patch.object(wagy_mod.time, "monotonic", side_effect=lambda: leg_clock["t"]),
+                patch.object(wagy_mod.os, "scandir", side_effect=_CountingScandir),
+            ):
+                _ = discover_antigravity_ide_prior_sessions(
+                    str(repo), home=home, wsl=False, env=env, deadline=leg_dl, status_out=st_leg_dl
+                )
+            self.assertEqual(st_leg_dl, ["scan_incomplete"])
+            self.assertEqual(
+                yielded_dirs["n"],
+                17,
+                "legacy scandir must pass entry_idx == 0 and abort precisely at entry_idx == 16 checkpoint",
+            )
+
+    def test_permanent_corrupt_ide_db_does_not_poison_cli_while_transient_lock_blocks_freeze(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td) / "home"
+            repo = home / "repos" / "err-iso"
+            repo.mkdir(parents=True, exist_ok=True)
+            now = time.time()
+            env = {"HOME": str(home), "WSL_DISTRO_NAME": "", "WSL_INTEROP": ""}
+
+            # Healthy CLI prior + legacy IDE brain transcript (which MUST stay blocked when IDE DB is broken!)
+            _write_claude_jsonl(
+                home, str(repo), "cli-healthy-prior", _make_rich_turns("CliHealthyCore", pairs=2, pad_chars=1100), mtime=now - 30
+            )
+            _write_agy_jsonl(
+                home, str(repo), "ide-vetoed-legacy", _make_rich_turns("IdeVetoedLegacy", pairs=2, pad_chars=1100), ide=True, mtime=now - 5
+            )
+            ide_root = home / ".gemini" / "antigravity"
+            db_path = ide_root / "conversation_summaries.db"
+            cur_cli = _write_claude_jsonl(home, str(repo), "cur-cli-1", [], mtime=now - 1)
+
+            # 1) Corrupt IDE DB / missing column / symlink DB -> fail-closed (no legacy resurrection),
+            #    yet status is "complete" so healthy CLI freezes Layer 2 and populates 60s cache!
+            ext_db = Path(td) / "ext.db"
+            ext_db.write_bytes(b"")
+
+            for mode in ("corrupt", "bad_schema", "symlink"):
+                if os.path.lexists(db_path):
+                    db_path.unlink()
+                if mode == "corrupt":
+                    db_path.write_bytes(b"not a valid sqlite header at all")
+                elif mode == "bad_schema":
+                    with contextlib.closing(sqlite3.connect(str(db_path))) as conn:
+                        conn.execute("CREATE TABLE conversation_summaries (title TEXT)")
+                        conn.commit()
+                else:
+                    os.symlink(ext_db, db_path)
+
+                ide_st: list[str] = []
+                ide_cands = discover_antigravity_ide_prior_sessions(
+                    str(repo), home=home, wsl=False, env=env, status_out=ide_st
+                )
+                self.assertEqual(ide_cands, [], mode)
+                self.assertEqual(ide_st, ["complete"], mode)
+
+                tr = SessionTracker(home_dir=home, proc_root=None, env=env, cold_start_fallback="auto")
+                try:
+                    snap = tr.sync_session(
+                        SessionMatch(cli="claude", session_id="cur-cli-1", jsonl_path=str(cur_cli), cwd=str(repo)),
+                        include_git_info=False,
+                    )
+                    self.assertIn("CliHealthyCoreController", snap.hotwords, mode)
+                    self.assertNotIn("IdeVetoedLegacyController", snap.hotwords, mode)
+                    st = tr.get_state("claude:cur-cli-1")
+                    assert st is not None
+                    self.assertTrue(st.cold_start_prior_checked, mode)
+                    self.assertFalse(st.cold_start_prior_needs_retry, mode)
+                    self.assertIn("CliHealthyCoreController", st.cold_start_prior_chunk, mode)
+                    self.assertEqual(len(tr._prior_cache), 1, mode)
+                finally:
+                    tr.close()
+
+            # 2) Transient IDE DB lock -> healthy CLI Layer 1 hotwords surface, Layer 2 NOT frozen,
+            #    0 cache entries, retry succeeds after unlock!
+            if os.path.lexists(db_path):
+                db_path.unlink()
+            self._write_ide_plain_transcript(
+                ide_root, "ide-db-recovered", _make_rich_turns("IdeRecoveredKing", pairs=2, pad_chars=1100), mtime=now - 2
+            )
+            self._write_ide_db(
+                ide_root,
+                [("ide-db-recovered", "Recovered", json.dumps([repo.as_uri()]), "2026-12-13T10:00:00Z", "CORTEX_TRAJECTORY_SOURCE_CASCADE", "", 0, "")],
+            )
+            tr_lock = SessionTracker(home_dir=home, proc_root=None, env=env, cold_start_fallback="auto")
+            tr_lock.prior_retry_cooldown_sec = 0.0
+            try:
+                class _LockedConn:
+                    def execute(self, *_a: object, **_kw: object):
+                        raise sqlite3.OperationalError("database is locked")
+
+                    def close(self) -> None:
+                        pass
+
+                with patch("agent_voice_input.workspace_agy._open_agy_ide_db_ro", return_value=_LockedConn()):
+                    snap_locked = tr_lock.sync_session(
+                        SessionMatch(cli="claude", session_id="cur-cli-1", jsonl_path=str(cur_cli), cwd=str(repo)),
+                        include_git_info=False,
+                    )
+                self.assertIn("CliHealthyCoreController", snap_locked.hotwords)
+                st_lk = tr_lock.get_state("claude:cur-cli-1")
+                assert st_lk is not None
+                self.assertFalse(st_lk.cold_start_prior_checked)
+                self.assertEqual(st_lk.cold_start_prior_chunk, "")
+                self.assertTrue(st_lk.cold_start_prior_needs_retry)
+                self.assertEqual(len(tr_lock._prior_cache), 0)
+
+                # After unlock: retry succeeds, freezes winning IdeRecoveredKing (newer than CliHealthyCore), caches!
+                snap_ok = tr_lock.sync_session(
+                    SessionMatch(cli="claude", session_id="cur-cli-1", jsonl_path=str(cur_cli), cwd=str(repo)),
+                    include_git_info=False,
+                )
+                st_ok = tr_lock.get_state("claude:cur-cli-1")
+                assert st_ok is not None
+                self.assertTrue(st_ok.cold_start_prior_checked)
+                self.assertFalse(st_ok.cold_start_prior_needs_retry)
+                self.assertIn("IdeRecoveredKingController", st_ok.cold_start_prior_chunk)
+                self.assertIn("CliHealthyCoreController", snap_ok.hotwords)
+                self.assertIn("IdeRecoveredKingController", snap_ok.hotwords)
+                self.assertEqual(len(tr_lock._prior_cache), 1)
+            finally:
+                tr_lock.close()
+
+    def test_dedupe_case_insensitive_no_double_hotwords_and_no_early_top5_truncation(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td) / "home"
+            repo = home / "repos" / "dedupe-proj"
+            repo.mkdir(parents=True, exist_ok=True)
+            env = {"HOME": str(home), "WSL_DISTRO_NAME": "", "WSL_INTEROP": ""}
+            now = time.time()
+
+            def _mk_cand(cli: str, sid: str, path: str, mtime: float, chars: int, hw: str) -> dict[str, object]:
+                return {
+                    "cli": cli,
+                    "session_id": sid,
+                    "jsonl_path": path,
+                    "cwd": str(repo),
+                    "jsonl_mtime": mtime,
+                    "total_chars": chars,
+                    "turn_count": 2,
+                    "tail_turns": [("user", f"Work on {hw} " + ("x" * max(0, chars - 20)))],
+                    "hotword_counts": ((hw, 3),),
+                }
+
+            # Same (cli, session_id) differing only in case, empty session_id symlink path dedupe,
+            # plus >5 combined candidates so downstream exclude_session_id still yields 5 valid candidates!
+            shared_empty_sid_path = repo / "empty_sid.jsonl"
+            shared_empty_sid_path.write_text("{}", encoding="utf-8")
+            link_empty_sid_path = repo / "empty_sid_link.jsonl"
+            os.symlink(shared_empty_sid_path, link_empty_sid_path)
+
+            cli_list = [
+                _mk_cand("AGY", "DUP-CID-1", str(repo / "cli_dup.jsonl"), now - 5, 1800, "DupHotwordToken"),
+                _mk_cand("agy", "", str(shared_empty_sid_path), now - 60, 1500, "EmptySidTok"),
+                _mk_cand("claude", "c-cur-excluded", str(repo / "c0.jsonl"), now - 1, 2000, "CurExcludedTok"),
+                _mk_cand("claude", "c-1", str(repo / "c1.jsonl"), now - 10, 2000, "TokOne"),
+                _mk_cand("claude", "c-2", str(repo / "c2.jsonl"), now - 20, 2000, "TokTwo"),
+                _mk_cand("claude", "c-3", str(repo / "c3.jsonl"), now - 30, 2000, "TokThree"),
+            ]
+            ide_list = [
+                _mk_cand("agy", "dup-cid-1", str(repo / "ide_dup.jsonl"), now - 5, 2400, "DupHotwordToken"),
+                _mk_cand("agy", "", str(link_empty_sid_path), now - 60, 1900, "EmptySidTok"),
+                _mk_cand("agy", "i-4", str(repo / "i4.jsonl"), now - 40, 2000, "TokFour"),
+                _mk_cand("agy", "i-5", str(repo / "i5.jsonl"), now - 50, 2000, "TokFive"),
+            ]
+
+            tracker = SessionTracker(home_dir=home, proc_root=None, env=env, cold_start_fallback="auto")
+            try:
+                with (
+                    patch("agent_voice_input.session_ctx.discover_cli_prior_sessions", return_value=cli_list),
+                    patch("agent_voice_input.session_ctx.discover_antigravity_ide_prior_sessions", return_value=ide_list),
+                ):
+                    merged = tracker._get_prior_candidates_cached(str(repo), scope="cli")
+
+                # 8 unique candidates preserved (NOT truncated to 5): DUP-CID-1 and empty-sid symlink deduped
+                self.assertEqual(len(merged), 8)
+                dup_entries = [c for c in merged if str(c["session_id"]).lower() == "dup-cid-1"]
+                self.assertEqual(len(dup_entries), 1)
+                self.assertEqual(dup_entries[0]["total_chars"], 2400)
+                empty_sid_entries = [c for c in merged if not str(c["session_id"])]
+                self.assertEqual(len(empty_sid_entries), 1)
+                self.assertEqual(empty_sid_entries[0]["total_chars"], 1900)
+
+                # Verify single-session hotword is NOT double-counted by duplicate sessions:
+                # DupHotwordToken has count=3 in 1 deduped session; without dedupe doc_freq would be 2 & count 6,
+                # wrongly beating RivalTok (doc_freq=1, count=4). With dedupe RivalTok (count=4) MUST rank first!
+                rival = {
+                    **_mk_cand("claude", "s-rival", str(repo / "sr.jsonl"), now - 10, 2000, "RivalHigherFreqToken"),
+                    "hotword_counts": (("RivalHigherFreqToken", 4),),
+                }
+                ranked_hw = rp_mod.aggregate_prior_candidates_hotwords([dup_entries[0], rival])
+                self.assertLess(ranked_hw.index("RivalHigherFreqToken"), ranked_hw.index("DupHotwordToken"))
+
+                # Downstream selection excluding "c-cur-excluded" still fills full Top-5!
+                _, top5 = rp_mod.select_cold_start_prior_candidate(
+                    merged, max_chars=tracker.context_max_chars, exclude_session_id="c-cur-excluded"
+                )
+                self.assertEqual(len(top5), 5)
+                self.assertNotIn("c-cur-excluded", [c["session_id"] for c in top5])
+            finally:
+                tracker.close()
+
+    def test_existing_isolation_regressions_live_title_pending_handoff_and_off_mode(self) -> None:
+        from agent_voice_input.session_ctx import RouteEvidence, _PendingPriorEntry
+        from agent_voice_input.workspace_agy import resolve_antigravity_ide_session_by_title
+
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td) / "home"
+            repo = home / "repos" / "iso-reg"
+            repo.mkdir(parents=True, exist_ok=True)
+            now = time.time()
+            env = {"HOME": str(home), "WSL_DISTRO_NAME": "", "WSL_INTEROP": ""}
+            ide_root = home / ".gemini" / "antigravity"
+
+            # 1) Live resolve_antigravity_ide_session_by_title still rejects CORTEX_TRAJECTORY_SOURCE_CLI rows
+            self._write_ide_plain_transcript(
+                ide_root, "cli-mirrored-cid", _make_rich_turns("CliMirrored"), mtime=now - 10
+            )
+            self._write_ide_db(
+                ide_root,
+                [("cli-mirrored-cid", "Mirrored CLI Chat", json.dumps([repo.as_uri()]), "2026-12-13T10:00:00Z", "CORTEX_TRAJECTORY_SOURCE_CLI", "", 0, "")],
+            )
+            self.assertIsNone(
+                resolve_antigravity_ide_session_by_title("Mirrored CLI Chat", home=home, wsl=False, env=env)
+            )
+
+            # 2) AGY IDE (ide_db_title & ide_brain) MUST NOT claim a terminal's _pending_priors
+            ide_cur_tp = self._write_ide_plain_transcript(ide_root, "ide-no-claim", [("user", "hi")], mtime=now - 1)
+            tracker = SessionTracker(home_dir=home, proc_root=None, env=env, cold_start_fallback="auto")
+            try:
+                canon_repo = os.path.realpath(str(repo))
+                pending_key = ("term-focus-1", 4242, canon_repo)
+                tracker._pending_priors[pending_key] = _PendingPriorEntry(
+                    ts=time.monotonic(),
+                    cli="agy",
+                    source_sid="term-prior-sid",
+                    prior_chunk="<prior_session_reference>\nTerminalPendingSecretToken\n</prior_session_reference>",
+                    prior_hotwords=("TerminalPendingSecretToken",),
+                    body_cap=rp_mod.prior_chunk_body_budget(tracker.context_max_chars),
+                    focus_id="term-focus-1",
+                    pid=4242,
+                    hotwords_complete=True,
+                )
+                tracker._tls.last_route_evidence = RouteEvidence(focus_id="term-focus-1", matched_pid=4242)
+                for mby, sid in (("ide_db_title", "ide-no-claim-db"), ("ide_brain", "ide-no-claim-brain")):
+                    snap = tracker.sync_ide_session(
+                        SessionMatch(cli="agy", session_id=sid, jsonl_path=str(ide_cur_tp), cwd=str(repo), matched_by=mby),
+                        include_git_info=False,
+                    )
+                    self.assertNotIn("TerminalPendingSecretToken", snap.hotwords, mby)
+                    st = tracker.get_state(snap.session_key)
+                    assert st is not None
+                    self.assertNotIn("TerminalPendingSecretToken", st.cold_start_prior_chunk, mby)
+                # Terminal pending prior remains untouched for the terminal itself!
+                self.assertIn(pending_key, tracker._pending_priors)
+            finally:
+                tracker.close()
+
+            # 3) cold_start_fallback="off" -> 0 calls to BOTH CLI and IDE discoverers across all entry points
+            cur_cli = _write_claude_jsonl(home, str(repo), "off-cli-1", [], mtime=now - 1)
+            tracker_off = SessionTracker(home_dir=home, proc_root=None, env=env, cold_start_fallback="off")
+            try:
+                with (
+                    patch("agent_voice_input.session_ctx.discover_cli_prior_sessions") as m_cli_off,
+                    patch("agent_voice_input.session_ctx.discover_antigravity_ide_prior_sessions") as m_ide_off,
+                ):
+                    tracker_off.sync_session(
+                        SessionMatch(cli="claude", session_id="off-cli-1", jsonl_path=str(cur_cli), cwd=str(repo)),
+                        include_git_info=False,
+                    )
+                    tracker_off.sync_ide_session(
+                        SessionMatch(cli="agy", session_id="ide-no-claim", jsonl_path=str(ide_cur_tp), cwd=str(repo), matched_by="ide_db_title"),
+                        include_git_info=False,
+                    )
+                    self.assertEqual(tracker_off.get_workspace_prior_hotwords(str(repo), scope="cli"), [])
+                    self.assertEqual(tracker_off.get_workspace_prior_hotwords(str(repo), scope="agy_ide"), [])
+                    self.assertEqual(
+                        tracker_off.resolve_zero_turn_prior(
+                            str(repo),
+                            route_evidence=RouteEvidence(zero_turn_cli="claude", focus_id="f1", zero_turn_pid=100),
+                        ),
+                        ("", ()),
+                    )
+                    m_cli_off.assert_not_called()
+                    m_ide_off.assert_not_called()
+            finally:
+                tracker_off.close()
+
+    def test_live_multi_workspace_and_mixed_remote_agy_desktop_disables_cold_start_prior(self) -> None:
+        from agent_voice_input.workspace_agy import (
+            resolve_antigravity_ide_session,
+            resolve_antigravity_ide_session_by_title,
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td) / "home"
+            repo_a = home / "repos" / "live-a"
+            repo_b = home / "repos" / "live-b"
+            repo_a.mkdir(parents=True, exist_ok=True)
+            repo_b.mkdir(parents=True, exist_ok=True)
+            now = time.time()
+            env = {"HOME": str(home), "WSL_DISTRO_NAME": "", "WSL_INTEROP": ""}
+            ide_root = home / ".gemini" / "antigravity"
+            cfg = Config(refiner=RefinerConfig(cold_start_fallback="auto", include_git_status=False))
+
+            # Rich CLI history strictly in repo_a that MUST NOT leak into multi-workspace/mixed desktop sessions
+            _write_claude_jsonl(
+                home,
+                str(repo_a),
+                "cli-prior-a",
+                _make_rich_turns("RepoACliSecret", pairs=2, pad_chars=1100),
+                mtime=now - 30,
+            )
+
+            self._write_ide_plain_transcript(ide_root, "cid-live-single", [("user", "hi")], mtime=now - 5)
+            self._write_ide_plain_transcript(ide_root, "cid-live-ab", [("user", "hi")], mtime=now - 4)
+            self._write_ide_plain_transcript(ide_root, "cid-live-ab-dup1", [("user", "hi")], mtime=now - 6)
+            self._write_ide_plain_transcript(ide_root, "cid-live-ab-dup2", [("user", "hi")], mtime=now - 3)
+            self._write_ide_plain_transcript(ide_root, "cid-live-mixed", [("user", "hi")], mtime=now - 2)
+            self._write_ide_db(
+                ide_root,
+                [
+                    ("cid-live-single", "Live Single A", json.dumps([repo_a.as_uri()]), "2026-12-13T10:00:00Z", "CORTEX_TRAJECTORY_SOURCE_CASCADE", "", 0, ""),
+                    ("cid-live-ab", "Live Multi AB", json.dumps([repo_a.as_uri(), repo_b.as_uri()]), "2026-12-13T10:01:00Z", "CORTEX_TRAJECTORY_SOURCE_CASCADE", "", 0, ""),
+                    ("cid-live-ab-dup1", "Live Multi AB SameSet", json.dumps([repo_a.as_uri(), repo_b.as_uri()]), "2026-12-13T10:00:30Z", "CORTEX_TRAJECTORY_SOURCE_CASCADE", "", 0, ""),
+                    ("cid-live-ab-dup2", "Live Multi AB SameSet", json.dumps([repo_b.as_uri(), repo_a.as_uri()]), "2026-12-13T10:02:00Z", "CORTEX_TRAJECTORY_SOURCE_CASCADE", "", 0, ""),
+                    ("cid-live-mixed", "Live Mixed Remote A", json.dumps(["vscode-remote://ssh-remote+prod/srv/app", repo_a.as_uri()]), "2026-12-13T10:03:00Z", "CORTEX_TRAJECTORY_SOURCE_CASCADE", "", 0, ""),
+                ],
+            )
+
+            m_single = resolve_antigravity_ide_session_by_title("Live Single A", home=home, wsl=False, env=env)
+            m_ab = resolve_antigravity_ide_session_by_title("Live Multi AB", home=home, wsl=False, env=env)
+            m_ab_set = resolve_antigravity_ide_session_by_title("Live Multi AB SameSet", home=home, wsl=False, env=env)
+            m_mixed = resolve_antigravity_ide_session_by_title("Live Mixed Remote A", home=home, wsl=False, env=env)
+
+            assert m_single is not None and m_ab is not None and m_ab_set is not None and m_mixed is not None
+            canon_a = os.path.realpath(str(repo_a))
+            canon_b = os.path.realpath(str(repo_b))
+            # Live title binding & cwd remain intact for all cases!
+            self.assertEqual((m_single.session_id, m_single.cwd, m_single.cold_start_prior_eligible), ("cid-live-single", canon_a, True))
+            self.assertEqual((m_ab.session_id, m_ab.cwd, m_ab.cold_start_prior_eligible), ("cid-live-ab", canon_a, False))
+            self.assertEqual((m_ab_set.session_id, m_ab_set.cwd, m_ab_set.cold_start_prior_eligible), ("cid-live-ab-dup2", canon_b, False))
+            self.assertEqual((m_mixed.session_id, m_mixed.cwd, m_mixed.cold_start_prior_eligible), ("cid-live-mixed", canon_a, False))
+
+            # Legacy brain/ live multi-workspace session keeps live binding & cwd=repo_a, disables prior
+            ide2_brain = home / ".gemini" / "antigravity-ide" / "brain"
+            leg_logs = ide2_brain / "cid-leg-live-ab" / ".system_generated" / "logs"
+            leg_logs.mkdir(parents=True, exist_ok=True)
+            leg_tp = leg_logs / "transcript_full.jsonl"
+            leg_tp.write_text(
+                json.dumps(
+                    {
+                        "source": "SYSTEM",
+                        "type": "SYSTEM_PROMPT",
+                        "content": f"Active Workspaces:\n- {repo_a}\n- {repo_b}\n",
+                    }
+                )
+                + "\n"
+                + json.dumps({"source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "hi"})
+                + "\n",
+                encoding="utf-8",
+            )
+            os.utime(leg_tp, (now - 1, now - 1))
+            m_leg_ab = resolve_antigravity_ide_session(str(repo_a), home=home, now_ts=now, wsl=False, env=env)
+            assert m_leg_ab is not None
+            self.assertEqual((m_leg_ab.session_id, m_leg_ab.cwd, m_leg_ab.cold_start_prior_eligible), ("cid-leg-live-ab", canon_a, False))
+
+            tracker = SessionTracker(home_dir=home, proc_root=None, env=env, cold_start_fallback="auto")
+            try:
+                # Multi-workspace and mixed remote desktop sessions MUST NOT pull Layer 1 hotwords or Layer 2 body
+                for label, m in (("db_ab", m_ab), ("db_ab_set", m_ab_set), ("db_mixed", m_mixed), ("leg_ab", m_leg_ab)):
+                    snap = tracker.sync_ide_session(m, include_git_info=False)
+                    self.assertFalse(snap.prior_hotwords_used, label)
+                    self.assertNotIn("RepoACliSecretController", snap.hotwords, label)
+                    st = tracker.get_state(snap.session_key)
+                    assert st is not None
+                    self.assertEqual(st.cold_start_prior_chunk, "", label)
+                    self.assertEqual(st.cold_start_prior_hotwords, (), label)
+                    blocks, _ = build_refiner_context_chunks(cfg, session_key=snap.session_key, tracker=tracker)
+                    self.assertFalse(any(b.startswith("<prior_session_reference") for b in blocks), label)
+
+                # Single-workspace desktop session still receives repo_a's CLI prior normally
+                snap_ok = tracker.sync_ide_session(m_single, include_git_info=False)
+                self.assertTrue(snap_ok.prior_hotwords_used)
+                self.assertIn("RepoACliSecretController", snap_ok.hotwords)
+                blocks_ok, _ = build_refiner_context_chunks(cfg, session_key=snap_ok.session_key, tracker=tracker)
+                self.assertTrue(blocks_ok and blocks_ok[0].startswith("<prior_session_reference"))
+                self.assertIn("RepoACliSecretController", blocks_ok[0])
+
+                # If that session later expands to multi-workspace, prior is retired immediately
+                m_single_expanded = SessionMatch(
+                    cli="agy",
+                    session_id=m_single.session_id,
+                    jsonl_path=m_single.jsonl_path,
+                    cwd=canon_a,
+                    matched_by="ide_db_title",
+                    cold_start_prior_eligible=False,
+                )
+                snap_exp = tracker.sync_ide_session(m_single_expanded, include_git_info=False)
+                self.assertFalse(snap_exp.prior_hotwords_used)
+                self.assertNotIn("RepoACliSecretController", snap_exp.hotwords)
+                blocks_exp, _ = build_refiner_context_chunks(cfg, session_key=snap_exp.session_key, tracker=tracker)
+                self.assertFalse(any(b.startswith("<prior_session_reference") for b in blocks_exp))
+            finally:
+                tracker.close()
+
+    def test_prior_scan_cancellation_propagates_without_caching_or_freezing(self) -> None:
+        from agent_voice_input.cancel import CancelToken, OperationCancelled
+
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td) / "home"
+            repo = home / "repos" / "cancel-prior"
+            repo.mkdir(parents=True, exist_ok=True)
+            now = time.time()
+            env = {"HOME": str(home), "WSL_DISTRO_NAME": "", "WSL_INTEROP": ""}
+            ide_root = home / ".gemini" / "antigravity"
+
+            cli_cand = {
+                "cli": "claude",
+                "session_id": "cli-cancel-src",
+                "jsonl_path": str(repo / "cli-src.jsonl"),
+                "cwd": str(repo),
+                "jsonl_mtime": now - 10,
+                "total_chars": 2200,
+                "turn_count": 2,
+                "tail_turns": [("user", "CancelLeakCliToken " + ("a" * 1100))],
+                "hotword_counts": (("CancelLeakCliToken", 4),),
+            }
+            ide_cand = {
+                "cli": "agy",
+                "session_id": "ide-cancel-src",
+                "jsonl_path": str(repo / "ide-src.jsonl"),
+                "cwd": str(repo),
+                "jsonl_mtime": now - 15,
+                "total_chars": 2200,
+                "turn_count": 2,
+                "tail_turns": [("user", "CancelLeakIdeToken " + ("b" * 1100))],
+                "hotword_counts": (("CancelLeakIdeToken", 4),),
+            }
+
+            cur_cli = _write_claude_jsonl(home, str(repo), "cur-cancel-cli", [], mtime=now - 1)
+            cur_ide = self._write_ide_plain_transcript(ide_root, "cur-cancel-ide", [("user", "hi")], mtime=now - 1)
+
+            # 1) CLI as primary side cancels mid-scan -> propagates OperationCancelled, no cache, no freeze!
+            tr1 = SessionTracker(home_dir=home, proc_root=None, env=env, cold_start_fallback="auto")
+            try:
+                tok1 = CancelToken()
+
+                def _cli_cancel_primary(*_a: object, **kw: object) -> list[dict[str, object]]:
+                    tok1.cancel("user_stop")
+                    if kw.get("status_out") is not None:
+                        kw["status_out"].append("complete")  # type: ignore[union-attr]
+                    return [cli_cand]
+
+                with (
+                    patch("agent_voice_input.session_ctx.discover_cli_prior_sessions", side_effect=_cli_cancel_primary),
+                    patch(
+                        "agent_voice_input.session_ctx.discover_antigravity_ide_prior_sessions",
+                        side_effect=AssertionError("secondary side must not run after primary cancel"),
+                    ),
+                ):
+                    with self.assertRaises(OperationCancelled):
+                        tr1.sync_session(
+                            SessionMatch(cli="claude", session_id="cur-cancel-cli", jsonl_path=str(cur_cli), cwd=str(repo)),
+                            include_git_info=False,
+                            cancel_token=tok1,
+                        )
+                self.assertEqual(len(tr1._prior_cache), 0)
+                st1 = tr1.get_state("claude:cur-cancel-cli")
+                assert st1 is not None
+                self.assertFalse(st1.cold_start_prior_checked)
+                self.assertEqual(st1.cold_start_prior_chunk, "")
+                self.assertEqual(st1.cold_start_prior_hotwords, ())
+            finally:
+                tr1.close()
+
+            # 2) CLI as secondary side (scope="agy_ide") cancels mid-scan -> propagates OperationCancelled,
+            #    MUST NOT write 60s shared cache or freeze Layer 2!
+            tr2 = SessionTracker(home_dir=home, proc_root=None, env=env, cold_start_fallback="auto")
+            try:
+                tok2 = CancelToken()
+
+                def _ide_ok_primary(*_a: object, **kw: object) -> list[dict[str, object]]:
+                    if kw.get("status_out") is not None:
+                        kw["status_out"].append("complete")  # type: ignore[union-attr]
+                    return [ide_cand]
+
+                def _cli_cancel_secondary(*_a: object, **kw: object) -> list[dict[str, object]]:
+                    tok2.cancel("superseded")
+                    if kw.get("status_out") is not None:
+                        kw["status_out"].append("complete")  # type: ignore[union-attr]
+                    return [cli_cand]
+
+                with (
+                    patch("agent_voice_input.session_ctx.discover_antigravity_ide_prior_sessions", side_effect=_ide_ok_primary),
+                    patch("agent_voice_input.session_ctx.discover_cli_prior_sessions", side_effect=_cli_cancel_secondary),
+                ):
+                    with self.assertRaises(OperationCancelled):
+                        tr2.sync_ide_session(
+                            SessionMatch(
+                                cli="agy",
+                                session_id="cur-cancel-ide",
+                                jsonl_path=str(cur_ide),
+                                cwd=str(repo),
+                                matched_by="ide_db_title",
+                            ),
+                            include_git_info=False,
+                            cancel_token=tok2,
+                        )
+                self.assertEqual(len(tr2._prior_cache), 0)
+                st2 = tr2.get_state("agy:cur-cancel-ide")
+                assert st2 is not None
+                self.assertFalse(st2.cold_start_prior_checked)
+                self.assertEqual(st2.cold_start_prior_chunk, "")
+                self.assertEqual(st2.cold_start_prior_hotwords, ())
+            finally:
+                tr2.close()
+
+            # 3) Control: ordinary deadline expiry (NOT cancelled) still freezes healthy primary candidate
+            #    while skipping the 60s shared cache.
+            tr3 = SessionTracker(home_dir=home, proc_root=None, env=env, cold_start_fallback="auto")
+            try:
+                tok3 = CancelToken()
+                base_t = time.monotonic()
+                opt_dl = base_t + 1.0
+                clock3 = {"t": base_t}
+
+                def _cli_slow_ok(*_a: object, **kw: object) -> list[dict[str, object]]:
+                    clock3["t"] = opt_dl + 0.5
+                    if kw.get("status_out") is not None:
+                        kw["status_out"].append("complete")  # type: ignore[union-attr]
+                    return [cli_cand]
+
+                with (
+                    patch("agent_voice_input.session_ctx.time.monotonic", side_effect=lambda: clock3["t"]),
+                    patch("agent_voice_input.cancel.time.monotonic", side_effect=lambda: clock3["t"]),
+                    patch("agent_voice_input.session_ctx.discover_cli_prior_sessions", side_effect=_cli_slow_ok),
+                    patch(
+                        "agent_voice_input.session_ctx.discover_antigravity_ide_prior_sessions",
+                        side_effect=AssertionError("secondary side skipped after outer deadline expired"),
+                    ),
+                ):
+                    snap3 = tr3.sync_session(
+                        SessionMatch(cli="claude", session_id="cur-cancel-cli", jsonl_path=str(cur_cli), cwd=str(repo)),
+                        include_git_info=False,
+                        optional_deadline=opt_dl,
+                        cancel_token=tok3,
+                    )
+                self.assertIn("CancelLeakCliToken", snap3.hotwords)
+                self.assertEqual(len(tr3._prior_cache), 0)
+                st3 = tr3.get_state("claude:cur-cancel-cli")
+                assert st3 is not None
+                self.assertTrue(st3.cold_start_prior_checked)
+                self.assertIn("CancelLeakCliToken", st3.cold_start_prior_chunk)
+            finally:
+                tr3.close()
+
+    def test_r2_legacy_structured_workspace_preserves_dot_and_encoded_hash_isolation(self) -> None:
+        from agent_voice_input.workspace_agy import (
+            _extract_paths_from_metadata_block,
+            discover_antigravity_ide_prior_sessions,
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td) / "home"
+            repo = home / "repos" / "repo"
+            repo_dot = home / "repos" / "repo."
+            repo_hash = home / "repos" / "repo#Lib"
+            for d in (repo, repo_dot, repo_hash):
+                d.mkdir(parents=True, exist_ok=True)
+            now = time.time()
+            env = {"HOME": str(home), "WSL_DISTRO_NAME": "", "WSL_INTEROP": ""}
+            brain = home / ".gemini" / "antigravity" / "brain"
+
+            def _write_legacy_wsuri(cid: str, uri: str, marker: str, mtime: float) -> None:
+                cdir = brain / cid
+                (cdir / ".system_generated" / "subagents").mkdir(parents=True, exist_ok=True)
+                (cdir / ".system_generated" / "subagents" / "sub.json").write_text(
+                    json.dumps({"workspaceUris": [uri]}), encoding="utf-8"
+                )
+                logs = cdir / ".system_generated" / "logs"
+                logs.mkdir(parents=True, exist_ok=True)
+                tp = logs / "transcript_full.jsonl"
+                tp.write_text(
+                    "\n".join(
+                        json.dumps(
+                            {
+                                "source": "USER_EXPLICIT" if r == "user" else "MODEL",
+                                "type": "USER_INPUT" if r == "user" else "PLANNER_RESPONSE",
+                                "content": t,
+                            }
+                        )
+                        for r, t in _make_rich_turns(marker, pairs=2, pad_chars=900)
+                    )
+                    + "\n",
+                    encoding="utf-8",
+                )
+                os.utime(tp, (mtime, mtime))
+
+            _write_legacy_wsuri("leg-plain-wsuri", repo.as_uri(), "PlainRepoSecret", now - 30)
+            _write_legacy_wsuri("leg-dot-wsuri", repo_dot.as_uri(), "DotRepoSecret", now - 25)
+            # Path.as_uri() encodes '#' as '%23' -> file:///.../repo%23Lib
+            hash_uri = repo_hash.as_uri()
+            self.assertIn("%23Lib", hash_uri)
+            _write_legacy_wsuri("leg-hash-wsuri", hash_uri, "HashRepoSecret", now - 20)
+
+            # Also verify SYSTEM Command Working Directory preserves trailing dot without stripping
+            cdir_sys = brain / "leg-dot-syscwd"
+            logs_sys = cdir_sys / ".system_generated" / "logs"
+            logs_sys.mkdir(parents=True, exist_ok=True)
+            tp_sys = logs_sys / "transcript_full.jsonl"
+            tp_sys.write_text(
+                "\n".join(
+                    [
+                        json.dumps(
+                            {
+                                "source": "SYSTEM",
+                                "type": "SYSTEM_PROMPT",
+                                "content": f"Command Working Directory: {repo_dot}\n",
+                            }
+                        ),
+                        *[
+                            json.dumps(
+                                {
+                                    "source": "USER_EXPLICIT" if r == "user" else "MODEL",
+                                    "type": "USER_INPUT" if r == "user" else "PLANNER_RESPONSE",
+                                    "content": t,
+                                }
+                            )
+                            for r, t in _make_rich_turns("DotSysCwdSecret", pairs=2, pad_chars=900)
+                        ],
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            os.utime(tp_sys, (now - 15, now - 15))
+
+            cands_plain = discover_antigravity_ide_prior_sessions(str(repo), home=home, wsl=False, env=env)
+            cands_dot = discover_antigravity_ide_prior_sessions(str(repo_dot), home=home, wsl=False, env=env)
+            cands_hash = discover_antigravity_ide_prior_sessions(str(repo_hash), home=home, wsl=False, env=env)
+
+            self.assertEqual({c["session_id"] for c in cands_plain}, {"leg-plain-wsuri"})
+            self.assertEqual({c["session_id"] for c in cands_dot}, {"leg-dot-wsuri", "leg-dot-syscwd"})
+            self.assertEqual({c["session_id"] for c in cands_hash}, {"leg-hash-wsuri"})
+
+            # Prose metadata extraction still cleans trailing punctuation and #L line suffixes
+            meta_paths = _extract_paths_from_metadata_block(
+                f"See {repo}/app.py#L42. Also file://{repo}/lib.py.",
+                home,
+                wsl=False,
+                env=env,
+            )
+            self.assertEqual(meta_paths, [f"{repo}/lib.py", f"{repo}/app.py"])
+
+    def test_r2_zero_turn_prior_late_cancel_leaves_no_pending_handoff(self) -> None:
+        from agent_voice_input import session_ctx as sc
+        from agent_voice_input.cancel import CancelToken, OperationCancelled
+
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td) / "home"
+            repo = home / "repos" / "zt-late-cancel"
+            repo.mkdir(parents=True, exist_ok=True)
+            now = time.time()
+            env = {"HOME": str(home), "WSL_DISTRO_NAME": "", "WSL_INTEROP": ""}
+            prior_cand = {
+                "cli": "claude",
+                "session_id": "zt-prior-src",
+                "jsonl_path": str(repo / "src.jsonl"),
+                "cwd": str(repo),
+                "jsonl_mtime": now - 30,
+                "total_chars": 2200,
+                "turn_count": 2,
+                "tail_turns": [("user", "LateCancelLeakToken " + ("x" * 1100))],
+                "hotword_counts": (("LateCancelLeakToken", 4),),
+            }
+            cur_tp = _write_claude_jsonl(home, str(repo), "cur-turn1-sid", [("user", "hello")], mtime=now - 1)
+            ev = sc.RouteEvidence(
+                focus_id="focus-term-1",
+                matched_pid=4321,
+                zero_turn_cli="claude",
+                zero_turn_pid=4321,
+                zero_turn_proc_start=now - 5,
+            )
+            claim_ev = sc.RouteEvidence(focus_id="focus-term-1", matched_pid=4321)
+            match_cur = SessionMatch(
+                cli="claude",
+                session_id="cur-turn1-sid",
+                jsonl_path=str(cur_tp),
+                cwd=str(repo),
+                matched_by="tty_ps",
+            )
+
+            # Control: without cancel, the same route evidence & _sync_resolved_match path claims the pending handoff
+            tr_ctrl = SessionTracker(home_dir=home, proc_root=Path(td) / "proc", env=env, cold_start_fallback="auto")
+            try:
+                with (
+                    patch.object(tr_ctrl, "_get_prior_candidates_cached", return_value=[prior_cand]),
+                    patch("agent_voice_input.session_ctx._collect_live_claimed_claude_sids", return_value={}),
+                ):
+                    chunk_ctrl, _ = tr_ctrl.resolve_zero_turn_prior(str(repo), route_evidence=ev)
+                self.assertIn("LateCancelLeakToken", chunk_ctrl)
+                self.assertEqual(len(tr_ctrl._pending_priors), 1)
+                tr_ctrl._commit_route_evidence(claim_ev)
+                with patch.object(tr_ctrl, "_get_prior_candidates_cached", return_value=[]):
+                    snap_ctrl = tr_ctrl._sync_resolved_match(match_cur, include_git_info=False)
+                self.assertTrue(snap_ctrl.prior_hotwords_used)
+                self.assertIn("LateCancelLeakToken", snap_ctrl.hotwords)
+                st_ctrl = tr_ctrl.get_state("claude:cur-turn1-sid")
+                assert st_ctrl is not None
+                self.assertEqual(st_ctrl.cold_start_prior_chunk, chunk_ctrl)
+                self.assertEqual(len(tr_ctrl._pending_priors), 0)
+            finally:
+                tr_ctrl.close()
+
+            # Case A: cancel fires during live claimed-SID / proc ownership check after scan finishes
+            tr_a = SessionTracker(home_dir=home, proc_root=Path(td) / "proc", env=env, cold_start_fallback="auto")
+            try:
+                tok_a = CancelToken()
+
+                def _cancel_in_claimed(*_a: object, **_kw: object) -> dict[str, int]:
+                    tok_a.cancel("user_stop")
+                    return {}
+
+                with (
+                    patch.object(tr_a, "_get_prior_candidates_cached", return_value=[prior_cand]),
+                    patch("agent_voice_input.session_ctx._collect_live_claimed_claude_sids", side_effect=_cancel_in_claimed),
+                ):
+                    with self.assertRaises(OperationCancelled):
+                        tr_a.resolve_zero_turn_prior(str(repo), route_evidence=ev, cancel_token=tok_a)
+
+                self.assertEqual(len(tr_a._pending_priors), 0)
+                tr_a._commit_route_evidence(claim_ev)
+                with patch.object(tr_a, "_get_prior_candidates_cached", return_value=[]):
+                    snap_a = tr_a._sync_resolved_match(match_cur, include_git_info=False)
+                self.assertFalse(snap_a.prior_hotwords_used)
+                self.assertNotIn("LateCancelLeakToken", snap_a.hotwords)
+                st_a = tr_a.get_state("claude:cur-turn1-sid")
+                assert st_a is not None
+                self.assertEqual(st_a.cold_start_prior_chunk, "")
+            finally:
+                tr_a.close()
+
+            # Case B: cancel fires right before locking to write _pending_priors
+            tr_b = SessionTracker(home_dir=home, proc_root=None, env=env, cold_start_fallback="auto")
+            try:
+                tok_b = CancelToken()
+                orig_fmt = sc.format_prior_turns_body
+
+                def _fmt_and_cancel(*a: object, **kw: object) -> str:
+                    res = orig_fmt(*a, **kw)  # type: ignore[arg-type]
+                    tok_b.cancel("superseded")
+                    return res
+
+                with (
+                    patch.object(tr_b, "_get_prior_candidates_cached", return_value=[prior_cand]),
+                    patch("agent_voice_input.session_ctx.format_prior_turns_body", side_effect=_fmt_and_cancel),
+                ):
+                    with self.assertRaises(OperationCancelled):
+                        tr_b.resolve_zero_turn_prior(str(repo), route_evidence=ev, cancel_token=tok_b)
+
+                self.assertEqual(len(tr_b._pending_priors), 0)
+                tr_b._commit_route_evidence(claim_ev)
+                with patch.object(tr_b, "_get_prior_candidates_cached", return_value=[]):
+                    snap_b = tr_b._sync_resolved_match(match_cur, include_git_info=False)
+                self.assertFalse(snap_b.prior_hotwords_used)
+                self.assertNotIn("LateCancelLeakToken", snap_b.hotwords)
+                st_b = tr_b.get_state("claude:cur-turn1-sid")
+                assert st_b is not None
+                self.assertEqual(st_b.cold_start_prior_chunk, "")
+            finally:
+                tr_b.close()
+
+    def test_r2_legacy_session_regains_prior_eligibility_without_reviving_retired_prose(self) -> None:
+        from agent_voice_input.workspace_agy import resolve_antigravity_ide_session
+
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td) / "home"
+            repo_a = home / "repos" / "legacy-upgrade-a"
+            repo_b = home / "repos" / "legacy-upgrade-b"
+            repo_a.mkdir(parents=True, exist_ok=True)
+            repo_b.mkdir(parents=True, exist_ok=True)
+            now = time.time()
+            env = {"HOME": str(home), "WSL_DISTRO_NAME": "", "WSL_INTEROP": ""}
+            cfg = Config(refiner=RefinerConfig(cold_start_fallback="auto", include_git_status=False))
+
+            _write_claude_jsonl(
+                home,
+                str(repo_a),
+                "cli-prior-upgrade",
+                _make_rich_turns("LegacyUpgradePrior", pairs=2, pad_chars=1100),
+                mtime=now - 30,
+            )
+
+            # 1) Legacy session initially has only L2 metadata path (no explicit workspaceUris / SYSTEM cwd)
+            cdir = home / ".gemini" / "antigravity" / "brain" / "cid-leg-upgrade"
+            logs = cdir / ".system_generated" / "logs"
+            logs.mkdir(parents=True, exist_ok=True)
+            tp = logs / "transcript_full.jsonl"
+            tp.write_text(
+                json.dumps(
+                    {
+                        "source": "USER_EXPLICIT",
+                        "type": "USER_INPUT",
+                        "content": f"hello\n<ADDITIONAL_METADATA>\n{repo_a}/src/main.py\n</ADDITIONAL_METADATA>",
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            os.utime(tp, (now - 5, now - 5))
+
+            m1 = resolve_antigravity_ide_session(str(repo_a), home=home, now_ts=now, wsl=False, env=env)
+            assert m1 is not None
+            self.assertEqual((m1.session_id, m1.matched_by, m1.cold_start_prior_eligible), ("cid-leg-upgrade", "ide_brain", False))
+
+            tracker = SessionTracker(home_dir=home, proc_root=None, env=env, cold_start_fallback="auto")
+            try:
+                snap1 = tracker.sync_ide_session(m1, include_git_info=False)
+                self.assertFalse(snap1.prior_hotwords_used)
+                self.assertNotIn("LegacyUpgradePriorController", snap1.hotwords)
+                st = tracker.get_state(snap1.session_key)
+                assert st is not None
+                self.assertFalse(st.cold_start_prior_eligible)
+                self.assertFalse(st.cold_start_prior_retired)
+                self.assertEqual(st.cold_start_prior_chunk, "")
+
+                # 2) Same legacy session later gains explicit single-workspace workspaceUris -> regains eligibility
+                sub_dir = cdir / ".system_generated" / "subagents"
+                sub_dir.mkdir(parents=True, exist_ok=True)
+                sub_f = sub_dir / "sub.json"
+                sub_f.write_text(json.dumps({"workspaceUris": [repo_a.as_uri()]}), encoding="utf-8")
+
+                m2 = resolve_antigravity_ide_session(str(repo_a), home=home, now_ts=now, wsl=False, env=env)
+                assert m2 is not None
+                self.assertEqual((m2.session_id, m2.matched_by, m2.cold_start_prior_eligible), ("cid-leg-upgrade", "ide_brain", True))
+
+                snap2 = tracker.sync_ide_session(m2, include_git_info=False)
+                self.assertTrue(snap2.prior_hotwords_used)
+                self.assertIn("LegacyUpgradePriorController", snap2.hotwords)
+                blocks2, _ = build_refiner_context_chunks(cfg, session_key=snap2.session_key, tracker=tracker)
+                self.assertTrue(blocks2 and blocks2[0].startswith("<prior_session_reference"))
+                self.assertIn("LegacyUpgradePriorController", blocks2[0])
+
+                # 3) Session expands to multi-workspace -> prior is retired immediately
+                sub_f.write_text(json.dumps({"workspaceUris": [repo_a.as_uri(), repo_b.as_uri()]}), encoding="utf-8")
+                os.utime(sub_f, (now + 1, now + 1))
+                m3 = resolve_antigravity_ide_session(str(repo_a), home=home, now_ts=now + 2, wsl=False, env=env)
+                assert m3 is not None
+                self.assertFalse(m3.cold_start_prior_eligible)
+
+                snap3 = tracker.sync_ide_session(m3, include_git_info=False)
+                self.assertFalse(snap3.prior_hotwords_used)
+                st3 = tracker.get_state(snap3.session_key)
+                assert st3 is not None
+                self.assertTrue(st3.cold_start_prior_retired)
+                self.assertEqual(st3.cold_start_prior_chunk, "")
+
+                # 4) Even if it shrinks back to single workspace later, retired prose MUST NOT revive
+                sub_f.write_text(json.dumps({"workspaceUris": [repo_a.as_uri()]}), encoding="utf-8")
+                os.utime(sub_f, (now + 3, now + 3))
+                m4 = resolve_antigravity_ide_session(str(repo_a), home=home, now_ts=now + 4, wsl=False, env=env)
+                assert m4 is not None
+                self.assertTrue(m4.cold_start_prior_eligible)
+
+                snap4 = tracker.sync_ide_session(m4, include_git_info=False)
+                st4 = tracker.get_state(snap4.session_key)
+                assert st4 is not None
+                self.assertTrue(st4.cold_start_prior_eligible)
+                self.assertTrue(st4.cold_start_prior_retired)
+                self.assertEqual(st4.cold_start_prior_chunk, "")
+                blocks4, _ = build_refiner_context_chunks(cfg, session_key=snap4.session_key, tracker=tracker)
+                self.assertFalse(any(b.startswith("<prior_session_reference") for b in blocks4))
+            finally:
+                tracker.close()
+
+    def test_r2_live_title_malformed_uri_matches_history_strict_single_workspace(self) -> None:
+        from agent_voice_input.workspace_agy import resolve_antigravity_ide_session_by_title
+
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td) / "home"
+            repo_a = home / "repos" / "malformed-a"
+            repo_b = home / "repos" / "malformed-b"
+            repo_a.mkdir(parents=True, exist_ok=True)
+            repo_b.mkdir(parents=True, exist_ok=True)
+            now = time.time()
+            env = {"HOME": str(home), "WSL_DISTRO_NAME": "", "WSL_INTEROP": ""}
+            ide_root = home / ".gemini" / "antigravity"
+            cfg = Config(refiner=RefinerConfig(cold_start_fallback="auto", include_git_status=False))
+
+            _write_claude_jsonl(
+                home,
+                str(repo_a),
+                "cli-prior-malformed",
+                _make_rich_turns("MalformedOkSecret", pairs=2, pad_chars=1100),
+                mtime=now - 30,
+            )
+
+            self._write_ide_plain_transcript(ide_root, "cid-mal-single", [("user", "hi")], mtime=now - 5)
+            self._write_ide_plain_transcript(ide_root, "cid-mal-dup1", [("user", "hi")], mtime=now - 6)
+            self._write_ide_plain_transcript(ide_root, "cid-mal-dup2", [("user", "hi")], mtime=now - 2)
+            self._write_ide_plain_transcript(ide_root, "cid-mal-remote", [("user", "hi")], mtime=now - 4)
+            self._write_ide_plain_transcript(ide_root, "cid-mal-ab", [("user", "hi")], mtime=now - 3)
+            malformed_pair = json.dumps(["file://[invalid/path", repo_a.as_uri()])
+            self._write_ide_db(
+                ide_root,
+                [
+                    ("cid-mal-single", "Live Malformed Single", malformed_pair, "2026-12-13T10:00:00Z", "CORTEX_TRAJECTORY_SOURCE_CASCADE", "", 0, ""),
+                    ("cid-mal-dup1", "Live Malformed Multi", malformed_pair, "2026-12-13T10:00:30Z", "CORTEX_TRAJECTORY_SOURCE_CASCADE", "", 0, ""),
+                    ("cid-mal-dup2", "Live Malformed Multi", malformed_pair, "2026-12-13T10:02:00Z", "CORTEX_TRAJECTORY_SOURCE_CASCADE", "", 0, ""),
+                    ("cid-mal-remote", "Live Remote Mixed", json.dumps(["vscode-remote://ssh-remote+prod/srv/app", repo_a.as_uri()]), "2026-12-13T10:03:00Z", "CORTEX_TRAJECTORY_SOURCE_CASCADE", "", 0, ""),
+                    ("cid-mal-ab", "Live Two Local", json.dumps([repo_a.as_uri(), repo_b.as_uri()]), "2026-12-13T10:04:00Z", "CORTEX_TRAJECTORY_SOURCE_CASCADE", "", 0, ""),
+                ],
+            )
+
+            canon_a = os.path.realpath(str(repo_a))
+            m_single = resolve_antigravity_ide_session_by_title("Live Malformed Single", home=home, wsl=False, env=env)
+            m_multi = resolve_antigravity_ide_session_by_title("Live Malformed Multi", home=home, wsl=False, env=env)
+            m_remote = resolve_antigravity_ide_session_by_title("Live Remote Mixed", home=home, wsl=False, env=env)
+            m_ab = resolve_antigravity_ide_session_by_title("Live Two Local", home=home, wsl=False, env=env)
+
+            assert m_single is not None and m_multi is not None and m_remote is not None and m_ab is not None
+            self.assertEqual((m_single.session_id, m_single.cwd, m_single.cold_start_prior_eligible), ("cid-mal-single", canon_a, True))
+            self.assertEqual((m_multi.session_id, m_multi.cwd, m_multi.cold_start_prior_eligible), ("cid-mal-dup2", canon_a, True))
+            self.assertEqual((m_remote.session_id, m_remote.cwd, m_remote.cold_start_prior_eligible), ("cid-mal-remote", canon_a, False))
+            self.assertEqual((m_ab.session_id, m_ab.cwd, m_ab.cold_start_prior_eligible), ("cid-mal-ab", canon_a, False))
+
+            tracker = SessionTracker(home_dir=home, proc_root=None, env=env, cold_start_fallback="auto")
+            try:
+                for label, m in (("single", m_single), ("multi", m_multi)):
+                    snap = tracker.sync_ide_session(m, include_git_info=False)
+                    self.assertTrue(snap.prior_hotwords_used, label)
+                    self.assertIn("MalformedOkSecretController", snap.hotwords, label)
+                    blocks, _ = build_refiner_context_chunks(cfg, session_key=snap.session_key, tracker=tracker)
+                    self.assertTrue(blocks and blocks[0].startswith("<prior_session_reference"), label)
+                    self.assertIn("MalformedOkSecretController", blocks[0], label)
             finally:
                 tracker.close()
 

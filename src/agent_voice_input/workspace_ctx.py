@@ -57,6 +57,7 @@ class SessionMatch:
     host_name: str = ""
     remote_title: str = ""
     account_scope: str = ""
+    cold_start_prior_eligible: bool = True
 
     @property
     def session_key(self) -> str:
