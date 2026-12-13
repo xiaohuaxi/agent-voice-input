@@ -23,7 +23,7 @@ Storage stays decoupled from narrow ASR caps via deterministic runtime projectio
 - Priority: `!` pinned -> valid `<-` aliased canonical -> plain (preserves file order; skips oversized terms and backfills shorter ones).
 - In `agent` mode, reserves **`30%` term slots** for dynamic session/workspace terms (first-pass personal char cap `70%`); unused slots backfill with overflow personal terms then `BUILTIN_AGENT_HOTWORDS`.
 - **Provider quotas (`HOTWORDS_QUOTA_SPECS`)**:
-  - `dashscope` (`qwen3-asr-flash`): **`150` terms / `1,800` chars** (`、` sep)
+  - `dashscope` (`qwen3-asr-flash`): **`150` terms / `1,800` chars** (`\n` sep, newline-isolated under `常用技术术语：\n` with `\n\n` section separation to break enumeration recitation inertia)
   - `doubao`: `50` terms / `1,000` chars (`max_term_chars = 60`, `collapse_file_ext = True`)
   - `openai_keywords` (`gpt-transcribe`): `50` terms (native `keywords[]`, `sanitize_openai_keywords = True`)
   - `openrouter_keyterms` (verified models): `50` terms (`max_term_chars = 100`)

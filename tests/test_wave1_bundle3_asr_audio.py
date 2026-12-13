@@ -44,7 +44,7 @@ from agent_voice_input.audio_proc import (  # noqa: E402
     process_wav,
 )
 from agent_voice_input.config import Config, resolve_credentials  # noqa: E402
-from agent_voice_input.daemon import VoiceInputDaemon, _QueuedUtterance  # noqa: E402
+from agent_voice_input.daemon import VoiceInputDaemon, _QueuedUtterance, append_diag_record  # noqa: E402
 from agent_voice_input.daemon_pipeline import (  # noqa: E402
     PipelineResult,
     _Stage1State,
@@ -53,7 +53,14 @@ from agent_voice_input.daemon_pipeline import (  # noqa: E402
     build_pipeline_summary,
     run_pipeline_once,
 )
-from agent_voice_input.diagnose import _DIAG_BOOL_FIELDS, _sanitize_diag_record  # noqa: E402
+from agent_voice_input.diagnose import (  # noqa: E402
+    _DIAG_BOOL_FIELDS,
+    _sanitize_diag_record,
+    collect_live_diagnostics,
+    diagnose_record_flags,
+    format_live_diagnostics_markdown,
+    summarize_diag_records,
+)
 from agent_voice_input.http_transport import CancelToken  # noqa: E402
 from agent_voice_input.llm_common import _GEMINI_BLOCKED_FINISH_REASONS  # noqa: E402
 from agent_voice_input.platform_common import ForegroundWindow  # noqa: E402
@@ -151,8 +158,33 @@ class DashScopeRecitationRescueTests(unittest.TestCase):
         self.assertTrue(_is_dashscope_hotword_recitation(recited, terms))
         self.assertEqual(_normalize_recitation_text("Ｑｗｅｎ３ - ASR!"), "qwen3asr")
 
+        # All separator styles (LF, CRLF, Chinese/ASCII comma, ideographic comma, space, mixed) trigger layer-1.
+        for label, sample in (
+            ("lf", "\n".join(terms)),
+            ("crlf", "\r\n".join(terms)),
+            ("ideographic_comma", "、".join(terms)),
+            ("ascii_comma", ", ".join(terms)),
+            ("cjk_comma", "，".join(terms)),
+            ("space", " ".join(terms)),
+            (
+                "mixed",
+                f"{terms[0]}\n{terms[1]}、{terms[2]}, {terms[3]}，{terms[4]} {terms[5]}\r\n{terms[6]} / {terms[7]}",
+            ),
+        ):
+            with self.subTest(sep=label):
+                self.assertTrue(_is_dashscope_hotword_recitation(sample, terms))
+
+        # Normal dictation mentioning 4-6 hotwords naturally must NOT false-positive.
+        for normal_text in (
+            "我们今天排查一下 Qwen3-ASR 在 DashScope 和 SessionTracker 以及 OpenRouter 下的延迟",
+            "把 Qwen3-ASR、DashScope、SessionTracker、OpenRouter、Antigravity、FastAPI 这六个模块的日志合并一下",
+        ):
+            with self.subTest(normal_text=normal_text[:20]):
+                self.assertFalse(_is_dashscope_hotword_recitation(normal_text, terms))
+
         # Only 7 consecutive terms -> does NOT trigger.
         self.assertFalse(_is_dashscope_hotword_recitation("、".join(terms[:7]), terms))
+        self.assertFalse(_is_dashscope_hotword_recitation("\n".join(terms[:7]), terms))
         self.assertFalse(_is_dashscope_hotword_recitation("、".join(terms[:7]), terms[:7]))
 
         # 8 terms whose concatenated normalized length < 16 -> does NOT trigger.
@@ -176,12 +208,19 @@ class DashScopeRecitationRescueTests(unittest.TestCase):
         text_pair, kept = _compose_context_text_with_kept(ctx, 3800, max_dialog_chars=2000)
         self.assertEqual(text_pair, _compose_context_text(ctx, 3800, max_dialog_chars=2000))
         self.assertEqual(kept, ("AlphaOne", "BetaTwo", "GammaThree"))
+        sections = text_pair.split("\n\n")
+        self.assertEqual(len(sections), 3)
+        self.assertEqual(sections[0], "常用技术术语：\nAlphaOne\nBetaTwo\nGammaThree")
+        self.assertEqual(sections[1], "工作区变更文件：\nM src/app.py")
+        self.assertTrue(sections[2].endswith("recent chat"))
 
         no_hw_text, no_hw_kept = _compose_context_text_with_kept(
             ctx, 3800, include_hotwords=False
         )
         self.assertEqual(no_hw_kept, ())
         self.assertNotIn("常用技术术语", no_hw_text)
+        for term in ("AlphaOne", "BetaTwo", "GammaThree"):
+            self.assertNotIn(term, no_hw_text)
 
         zero_text, zero_kept = _compose_context_text_with_kept(ctx, 0)
         self.assertEqual((zero_text, zero_kept), ("", ()))
@@ -190,7 +229,7 @@ class DashScopeRecitationRescueTests(unittest.TestCase):
         terms = [f"TermAlpha{i}" for i in range(10)]
         captured: list[dict[str, object]] = []
         responses = [
-            _dashscope_200("常用技术术语：" + "、".join(terms[:8])),
+            _dashscope_200("常用技术术语：\n" + "\n".join(terms[:8])),
             _dashscope_200("请帮我看一下这段报错日志"),
         ]
 
@@ -219,11 +258,14 @@ class DashScopeRecitationRescueTests(unittest.TestCase):
         self.assertEqual(res.retries, 0)
         self.assertEqual(len(captured), 2)
 
-        # First call had system context; rescue call omits system message completely and reuses audio URI.
+        # First call had newline-isolated system context; rescue call omits system message completely and reuses audio URI.
         msgs1 = captured[0]["messages"]
         msgs2 = captured[1]["messages"]
         assert isinstance(msgs1, list) and isinstance(msgs2, list)
         self.assertEqual([m["role"] for m in msgs1], ["system", "user"])
+        sys_text_1 = msgs1[0]["content"][0]["text"]
+        self.assertTrue(sys_text_1.startswith("常用技术术语：\n" + "\n".join(terms) + "\n\n"))
+        self.assertNotIn("、", sys_text_1.split("\n\n", 1)[0])
         self.assertEqual([m["role"] for m in msgs2], ["user"])
         self.assertEqual(msgs1[1]["content"], msgs2[0]["content"])
 
@@ -369,10 +411,10 @@ class DashScopeRecitationRescueTests(unittest.TestCase):
         env = {"DASHSCOPE_API_KEY": "sk-test-dashscope"}
         creds = resolve_credentials(cfg, env)
 
-        # Native route rescue strips system message.
+        # Native route sends newline-isolated hotwords and rescue strips system message.
         captured_native: list[dict[str, object]] = []
         native_resps = [
-            _dashscope_native_200("、".join(terms)),
+            _dashscope_native_200("\n".join(terms)),
             _dashscope_native_200("原生路线救援成功"),
         ]
 
@@ -396,6 +438,10 @@ class DashScopeRecitationRescueTests(unittest.TestCase):
         in2 = captured_native[1]["input"]
         assert isinstance(in1, dict) and isinstance(in2, dict)
         self.assertEqual([m["role"] for m in in1["messages"]], ["system", "user"])
+        self.assertEqual(
+            in1["messages"][0]["content"][0]["text"],
+            "常用技术术语：\n" + "\n".join(terms),
+        )
         self.assertEqual([m["role"] for m in in2["messages"]], ["user"])
 
         # Cancel right during rescue: returns empty text and recitation_rescued=False.
@@ -514,6 +560,199 @@ class DashScopeRecitationRescueTests(unittest.TestCase):
         self.assertIn("recitation_rescued", _DIAG_BOOL_FIELDS)
         sanitized = _sanitize_diag_record(summary, lambda s: s)
         self.assertIs(sanitized.get("recitation_rescued"), True)
+
+    def test_diagnose_recitation_rescued_flags_summary_markdown_and_privacy(self) -> None:
+        # 1. diagnose_record_flags: True / False / missing / non-bool / coexistence with ASR_SLOW & SKIP(empty_asr)
+        self.assertEqual(
+            diagnose_record_flags(
+                {"ok": True, "asr_ms": 500, "recitation_rescued": True},
+                is_first_for_session=True,
+            ),
+            ["RECITATION_RESCUED"],
+        )
+        self.assertEqual(
+            diagnose_record_flags(
+                {"ok": True, "asr_ms": 500, "recitation_rescued": False},
+                is_first_for_session=True,
+            ),
+            [],
+        )
+        self.assertEqual(
+            diagnose_record_flags(
+                {"ok": True, "asr_ms": 500},
+                is_first_for_session=True,
+            ),
+            [],
+        )
+        for non_bool in (1, "true", ["yes"]):
+            self.assertNotIn(
+                "RECITATION_RESCUED",
+                diagnose_record_flags(
+                    {"ok": True, "asr_ms": 500, "recitation_rescued": non_bool},
+                    is_first_for_session=True,
+                ),
+            )
+
+        slow_and_rescued = diagnose_record_flags(
+            {"ok": True, "asr_ms": 5000, "recitation_rescued": True},
+            is_first_for_session=True,
+        )
+        self.assertIn("RECITATION_RESCUED", slow_and_rescued)
+        self.assertIn("ASR_SLOW", slow_and_rescued)
+
+        skip_and_rescued = diagnose_record_flags(
+            {
+                "ok": False,
+                "skipped_reason": "empty_asr",
+                "recitation_rescued": True,
+                "asr_ms": 5000,
+            },
+            is_first_for_session=True,
+        )
+        self.assertEqual(skip_and_rescued, ["SKIP(empty_asr)", "RECITATION_RESCUED"])
+        self.assertEqual(
+            diagnose_record_flags(
+                {"ok": False, "skipped_reason": "empty_asr", "recitation_rescued": False},
+                is_first_for_session=True,
+            ),
+            ["SKIP(empty_asr)"],
+        )
+
+        # 2. summarize_diag_records: counts full records (ok + skipped), keeps fallback_count untouched
+        records_with_rescues = [
+            {
+                "ok": True,
+                "asr_ms": 5000,
+                "refine_ms": 500,
+                "total_ms": 5600,
+                "recitation_rescued": True,
+                "diag_flags": slow_and_rescued,
+            },
+            {
+                "ok": False,
+                "skipped_reason": "empty_asr",
+                "recitation_rescued": True,
+                "diag_flags": skip_and_rescued,
+            },
+            {
+                "ok": True,
+                "asr_ms": 400,
+                "refine_ms": 300,
+                "total_ms": 750,
+                "recitation_rescued": False,
+                "diag_flags": [],
+            },
+        ]
+        stats = summarize_diag_records(records_with_rescues)
+        self.assertEqual(stats["total"], 3)
+        self.assertEqual(stats["ok_count"], 2)
+        self.assertEqual(stats["failed_or_skipped"], 1)
+        self.assertEqual(stats["fallback_count"], 0)
+        self.assertEqual(stats["recitation_rescued_count"], 2)
+        self.assertEqual(stats["flag_counts"].get("RECITATION_RESCUED"), 2)
+        self.assertEqual(stats["flag_counts"].get("SKIP"), 1)
+        self.assertEqual(stats["flag_counts"].get("ASR_SLOW"), 1)
+
+        empty_stats = summarize_diag_records([])
+        self.assertEqual(empty_stats["recitation_rescued_count"], 0)
+        zero_stats = summarize_diag_records(
+            [{"ok": True, "asr_ms": 300, "refine_ms": 200, "total_ms": 500, "diag_flags": []}]
+        )
+        self.assertEqual(zero_stats["recitation_rescued_count"], 0)
+
+        # 3. End-to-end collect_live_diagnostics + Markdown formatting (zero noise at 0 vs >0 summary + Flags column + privacy)
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            rt_zero = root / "rt_zero"
+            rt_hit = root / "rt_hit"
+            rt_zero.mkdir(mode=0o700)
+            rt_hit.mkdir(mode=0o700)
+
+            cfg = Config()
+            cfg.asr.provider = "dashscope"
+            cfg.asr.model = "qwen3-asr-flash"
+            env_diag = {"HOME": str(root / "home"), "PATH": "", "DASHSCOPE_API_KEY": "sk-diag-a5-secret"}
+
+            append_diag_record(
+                rt_zero,
+                {
+                    "ts": 1700002000.0,
+                    "seq_id": 1,
+                    "ok": True,
+                    "asr_provider": "dashscope",
+                    "asr_ms": 350,
+                    "refine_ms": 200,
+                    "total_ms": 580,
+                },
+            )
+            payload_zero = collect_live_diagnostics(cfg, env_diag, runtime_dir=rt_zero, last=5)
+            self.assertEqual(payload_zero["summary"]["recitation_rescued_count"], 0)
+            md_zero = format_live_diagnostics_markdown(payload_zero)
+            self.assertNotIn("recitation_rescued=", md_zero)
+            self.assertNotIn("RECITATION_RESCUED", md_zero)
+
+            # Records with recitation_rescued=True (one ok + ASR_SLOW, one skipped empty_asr) plus synthetic private fields
+            append_diag_record(
+                rt_hit,
+                {
+                    "ts": 1700002100.0,
+                    "seq_id": 10,
+                    "ok": True,
+                    "asr_provider": "dashscope",
+                    "asr_ms": 5200,
+                    "refine_ms": 300,
+                    "total_ms": 5600,
+                    "recitation_rescued": True,
+                    "hotwords": ["SecretHotwordAlpha", "SecretHotwordBeta"],
+                    "draft": "PRIVATE_ASR_DRAFT_BODY",
+                    "final": "PRIVATE_FINAL_BODY",
+                },
+            )
+            append_diag_record(
+                rt_hit,
+                {
+                    "ts": 1700002120.0,
+                    "seq_id": 11,
+                    "ok": False,
+                    "skipped_reason": "empty_asr",
+                    "asr_provider": "dashscope",
+                    "asr_ms": 1200,
+                    "recitation_rescued": True,
+                    "text": "PRIVATE_SKIP_SPEECH_TEXT",
+                },
+            )
+            payload_hit = collect_live_diagnostics(cfg, env_diag, runtime_dir=rt_hit, last=5)
+            self.assertEqual(payload_hit["summary"]["recitation_rescued_count"], 2)
+            self.assertEqual(payload_hit["summary"]["fallback_count"], 0)
+            self.assertEqual(
+                payload_hit["recent_results"][0]["diag_flags"],
+                ["RECITATION_RESCUED", "ASR_SLOW"],
+            )
+            self.assertEqual(
+                payload_hit["recent_results"][1]["diag_flags"],
+                ["SKIP(empty_asr)", "RECITATION_RESCUED"],
+            )
+            md_hit = format_live_diagnostics_markdown(payload_hit)
+            self.assertIn(", recitation_rescued=`2`)", md_hit)
+            self.assertIn("RECITATION_RESCUED, ASR_SLOW", md_hit)
+            self.assertIn("SKIP(empty_asr), RECITATION_RESCUED", md_hit)
+            # Table keeps original 14-column header (no extra sparse column).
+            self.assertIn(
+                "| Seq | Time | Session | Audio(s) | Sync | ASR | Init | Refine | Deliv | Total(ms) | Ctx(ch/chr) | In / Cached (Hit%) | Rsn | Flags |",
+                md_hit,
+            )
+            # Zero hotwords / speech / secret leakage in JSON or Markdown.
+            serialized_hit = json.dumps(payload_hit, ensure_ascii=False)
+            for forbidden in (
+                "SecretHotwordAlpha",
+                "SecretHotwordBeta",
+                "PRIVATE_ASR_DRAFT_BODY",
+                "PRIVATE_FINAL_BODY",
+                "PRIVATE_SKIP_SPEECH_TEXT",
+                "sk-diag-a5-secret",
+            ):
+                self.assertNotIn(forbidden, serialized_hit)
+                self.assertNotIn(forbidden, md_hit)
 
 
 class SteadyNoiseGateTests(unittest.TestCase):

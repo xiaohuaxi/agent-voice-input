@@ -83,13 +83,18 @@ def _is_record_delivered_ok(rec: Mapping[str, Any]) -> bool:
 def diagnose_record_flags(rec: Mapping[str, Any], *, is_first_for_session: bool) -> list[str]:
     """Return diagnostic warning/anomaly flags for a single local diagnostic record."""
     flags: list[str] = []
+    recitation_rescued = rec.get("recitation_rescued") is True
     if not _is_record_delivered_ok(rec):
         reason = str(rec.get("skipped_reason") or rec.get("paste_reason") or "error")
         flags.append(f"SKIP({reason})")
+        if recitation_rescued:
+            flags.append("RECITATION_RESCUED")
         return flags
     missed_chunks = int(rec.get("asr_missed_chunks") or 0)
     if missed_chunks > 0:
         flags.append(f"PARTIAL_ASR({missed_chunks})")
+    if recitation_rescued:
+        flags.append("RECITATION_RESCUED")
     fb = str(rec.get("refiner_fallback") or "").strip()
     is_passthrough_sh = fb == "single_hop_passthrough" and int(rec.get("refine_ms") or 0) == 0
     is_single_hop_asr = bool(rec.get("is_single_hop_refined")) or is_passthrough_sh
@@ -432,6 +437,7 @@ def summarize_diag_records(records: Sequence[Mapping[str, Any]]) -> dict[str, An
         for r in ok_recs
         if str(r.get("refiner_fallback") or "").strip() not in ("", "single_hop_passthrough")
     )
+    recitation_rescued_count = sum(1 for r in records if r.get("recitation_rescued") is True)
     flag_counts: dict[str, int] = {}
     for r in records:
         for fl in r.get("diag_flags") or ():
@@ -444,6 +450,7 @@ def summarize_diag_records(records: Sequence[Mapping[str, Any]]) -> dict[str, An
         "ok_count": len(ok_recs),
         "failed_or_skipped": len(records) - len(ok_recs),
         "fallback_count": fallback_count,
+        "recitation_rescued_count": recitation_rescued_count,
         "asr_ms_p50": r1(_percentile(asr_ms, 50)),
         "refine_ms_p50": r1(_percentile(ref_ms, 50)),
         "total_ms_p50": r1(_percentile(tot_ms, 50)),
@@ -705,9 +712,15 @@ def format_live_diagnostics_markdown(payload: Mapping[str, Any]) -> str:
         else:
             hit_s = f"{stats['cache_hit_pct_avg']}%" if stats.get("cache_hit_pct_avg") is not None else "-"
             cache_part = f"avg cache_hit=`{hit_s}`"
+        recitation_rescued_cnt = int(stats.get("recitation_rescued_count") or 0)
+        recitation_part = (
+            f", recitation_rescued=`{recitation_rescued_cnt}`"
+            if recitation_rescued_cnt > 0
+            else ""
+        )
         lines.append(
             f"- Recent Stats (`{stats['ok_count']}/{stats['total']}` ok, fallbacks=`{stats['fallback_count']}`, "
-            f"failed/skipped=`{stats['failed_or_skipped']}`): "
+            f"failed/skipped=`{stats['failed_or_skipped']}`{recitation_part}): "
             f"p50 total=`{f_ms(stats.get('total_ms_p50'))}` (ASR=`{f_ms(stats.get('asr_ms_p50'))}`, "
             f"Refine=`{f_ms(stats.get('refine_ms_p50'))}`), {cache_part}"
         )

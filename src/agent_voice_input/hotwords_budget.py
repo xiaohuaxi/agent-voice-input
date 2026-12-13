@@ -168,9 +168,9 @@ class Stage2HotwordsBudgetSummary:
 # per-provider protocol measurements):
 # - Doubao file API contract supports up to 5,000 terms; recall is sharpest around 30-50 terms.
 # - DashScope qwen3-asr-flash hard cap is 10,000 text_tokens (~14,500 chars); conservatively held at
-#   150 terms / 1,800 chars because 250 terms triggered verbatim recitation hallucination in live
-#   audio (Stage 2's 350 items + aliases already cover the tail; revisit after landing post-ASR
-#   recitation circuit-breaker and non-enumerated formatting).
+#   150 terms / 1,800 chars with "\n"-separated isolation (plus post-ASR recitation rescue) because
+#   250 enumeration-joined terms triggered verbatim recitation hallucination in live audio
+#   (Stage 2's 350 items + aliases already cover the tail; revisit cap expansion after live stability).
 # - OpenAI gpt-transcribe supports native keywords[] (50 terms sweet spot; must strip <, >, \r, \n).
 # - Whisper /audio/transcriptions reserves 7 chars for "常用技术术语：" (360 - 7 = 353).
 # - Single-hop multimodal models align with Stage 2 wide vocabulary hints (350 items / 3,000 chars).
@@ -204,7 +204,7 @@ HOTWORDS_QUOTA_SPECS: dict[str, HotwordsQuotaSpec] = {
         label="dashscope",
         max_terms=150,
         max_chars=1800,
-        separator="、",
+        separator="\n",
     ),
     "single_hop": HotwordsQuotaSpec(
         key="single_hop",

@@ -986,6 +986,8 @@ class DualTrackOrderingAndProjectionTests(unittest.TestCase):
     def test_quota_specs_and_dashscope_150_1800_and_single_hop_350_3000(self) -> None:
         self.assertEqual(HOTWORDS_QUOTA_SPECS["dashscope"].max_terms, 150)
         self.assertEqual(HOTWORDS_QUOTA_SPECS["dashscope"].max_chars, 1800)
+        self.assertEqual(HOTWORDS_QUOTA_SPECS["dashscope"].separator, "\n")
+        self.assertEqual(HOTWORDS_QUOTA_SPECS["whisper"].separator, "、")
         self.assertEqual(STAGE2_HOTWORDS_MAX_ITEMS, 350)
         self.assertEqual(STAGE2_HOTWORDS_MAX_CHARS, 3000)
         self.assertEqual(SINGLE_HOP_HOTWORDS_MAX_ITEMS, 350)
@@ -1031,12 +1033,24 @@ class DualTrackOrderingAndProjectionTests(unittest.TestCase):
         )
         self.assertEqual(resolve_hotwords_quota_spec("custom-unknown").key, "single_hop")
 
-        # DashScope 150 terms / 1800 chars flat budgeter
+        # DashScope 150 terms / 1800 chars flat budgeter with newline separator
         ds_many = [f"d{i:03d}" for i in range(160)]
         ds_res = budget_hotwords_for_provider(ds_many, "dashscope")
         self.assertEqual(ds_res.kept_count, 150)
         self.assertEqual(ds_res.dropped_count, 10)
+        self.assertEqual(ds_res.used_chars, len("\n".join(ds_res.kept)))
+        self.assertLessEqual(ds_res.used_chars, 1800)
         self.assertIn("+5 more", format_budget_line(ds_res))
+
+        # DashScope 1800-char exact cap with newline separator (45 terms: 40 + 44*39 + 44 = 1800)
+        ds_exact_terms = [
+            f"Exact_{i:03d}_" + ("a" * (30 if i == 0 else 29)) for i in range(45)
+        ]
+        ds_exact = budget_hotwords_for_provider([*ds_exact_terms, "Overflow"], "dashscope")
+        self.assertEqual(ds_exact.kept, tuple(ds_exact_terms))
+        self.assertEqual(ds_exact.dropped, ("Overflow",))
+        self.assertEqual(ds_exact.used_chars, 1800)
+        self.assertEqual(ds_exact.used_chars, len("\n".join(ds_exact.kept)))
 
         # Doubao stem collapse, max_term_chars, whole-word skip (50 terms / 1000 chars)
         self.assertEqual(HOTWORDS_QUOTA_SPECS["doubao"].max_terms, 50)
@@ -1137,6 +1151,8 @@ class DualTrackOrderingAndProjectionTests(unittest.TestCase):
         self.assertEqual(r_ds.personal_kept, 105)
         self.assertEqual(r_ds.dynamic_kept, 45)
         self.assertEqual(r_ds.builtin_kept, 0)
+        self.assertEqual(r_ds.used_chars, len("\n".join(r_ds.kept)))
+        self.assertLessEqual(r_ds.used_chars, 1800)
 
         # 3. Backfill order: personal_overflow -> dynamic_overflow -> builtin
         #    Sparse dynamic (3 items) allows personal_overflow to reclaim unused reserve!

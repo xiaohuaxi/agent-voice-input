@@ -208,7 +208,7 @@ class DashScopeAsrProvider(BaseAsrProvider):
         cred = self._require_key()
         ctx = _coerce_context(context, env=self.env)
         # max_chars=3800 is the combined total budget for hotwords + git status (<=600) + dialog tail
-        # (<=2000, trimmed further by remaining budget). 3800 // 2 - len("常用技术术语：") == 1893 >= 1800,
+        # (<=2000, trimmed further by remaining budget). 3800 // 2 - len("常用技术术语：\n") == 1892 >= 1800,
         # so DashScope's 1800-char hotword cap passes intact without prefix clipping.
         ctx_text, kept_terms = _compose_context_text_with_kept(
             ctx, max_chars=3800, max_dialog_chars=2000

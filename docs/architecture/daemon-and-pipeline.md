@@ -120,7 +120,7 @@ self.state (derived deterministically in _recompute_state_locked):
 - **Retry Flow (`agent-voice-input retry`, `cli_run.py: _cmd_retry`)**:
   - Replays with `audio_source="retry"`, caps duration/voiced gates to built-in defaults, disables silence re-trimming and steady-noise rejection, and reuses the existing `failed/` path without duplicating on repeat failure.
 - **Live Anomaly Flags (`diagnose.py`)**:
-  - `diagnose_record_flags()` emits `SKIP`, `PARTIAL_ASR`, `FALLBACK`, `NO_SESSION_CTX`, `ASR_SLOW`, `COLD_INIT`, `REFINE_SLOW`, `DELIVER_STALL`, `CACHE_MISS`, and `REASONING_BLOAT`.
+  - `diagnose_record_flags()` emits `SKIP`, `PARTIAL_ASR`, `RECITATION_RESCUED`, `FALLBACK`, `NO_SESSION_CTX`, `ASR_SLOW`, `COLD_INIT`, `REFINE_SLOW`, `DELIVER_STALL`, `CACHE_MISS`, and `REASONING_BLOAT`.
 
 ## 6. Concurrency Invariants, HUD & Verification
 

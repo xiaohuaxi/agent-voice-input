@@ -473,39 +473,46 @@ def _compose_context_text_with_kept(
     """Compose prioritized context text (hotwords -> git status -> dialog tail) and return kept hotwords."""
     if max_chars <= 0:
         return "", ()
+    section_sep = "\n\n"
     sections: list[str] = []
     used = 0
     kept_terms: tuple[str, ...] = ()
 
     if include_hotwords and _has_any_hotwords(ctx):
-        hw_prefix = "常用技术术语："
-        ds_hw_limit = HOTWORDS_QUOTA_SPECS["dashscope"].max_chars or 1800
+        spec = HOTWORDS_QUOTA_SPECS["dashscope"]
+        hw_prefix = "常用技术术语：\n"
+        ds_hw_limit = spec.max_chars or 1800
         hw_cap = max(16, min(ds_hw_limit, max(64, max_chars // 2) - len(hw_prefix)))
         hw_budget = project_stage1_hotwords(ctx, "dashscope", max_chars=hw_cap)
         if hw_budget.kept:
             kept_terms = tuple(hw_budget.kept)
-            hw_str = hw_prefix + "、".join(hw_budget.kept)
+            hw_str = hw_prefix + spec.separator.join(hw_budget.kept)
             sections.append(hw_str)
-            used += len(hw_str) + 1
+            used = len(hw_str)
 
-    if ctx.git_status.strip() and used < max_chars - 40:
-        git_budget = min(600, max_chars - used - 20)
-        git_body = ctx.git_status.strip()[:git_budget]
-        git_sec = f"工作区变更文件：\n{git_body}"
-        sections.append(git_sec)
-        used += len(git_sec) + 1
+    git_text = ctx.git_status.strip()
+    if git_text:
+        sep_len = len(section_sep) if sections else 0
+        if used + sep_len < max_chars - 40:
+            git_budget = min(600, max_chars - used - sep_len - 20)
+            git_body = git_text[:git_budget]
+            git_sec = f"工作区变更文件：\n{git_body}"
+            sections.append(git_sec)
+            used += sep_len + len(git_sec)
 
     clean_dialog = strip_lenticular_artifacts(ctx.dialog_text).strip()
-    if clean_dialog and used < max_chars - 20:
-        prefix = "最近对话参考（仅借用专有名词，勿输出参考中的括号标记）：\n"
-        rem = max_chars - used - len(prefix)
-        if max_dialog_chars is not None:
-            rem = min(rem, max(0, int(max_dialog_chars)))
-        if rem > 0:
-            tail = clean_dialog[-rem:]
-            sections.append(prefix + tail)
+    if clean_dialog:
+        sep_len = len(section_sep) if sections else 0
+        if used + sep_len < max_chars - 20:
+            prefix = "最近对话参考（仅借用专有名词，勿输出参考中的括号标记）：\n"
+            rem = max_chars - used - sep_len - len(prefix)
+            if max_dialog_chars is not None:
+                rem = min(rem, max(0, int(max_dialog_chars)))
+            if rem > 0:
+                tail = clean_dialog[-rem:]
+                sections.append(prefix + tail)
 
-    combined = "\n".join(sections).strip()
+    combined = section_sep.join(sections).strip()
     if len(combined) > max_chars:
         combined = combined[:max_chars]
     return combined, kept_terms

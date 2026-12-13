@@ -4882,12 +4882,13 @@ class SessionCtxTests(unittest.TestCase):
             self.assertIn('name="prompt"\r\n\r\n', leg_body)
             self.assertIn("常用技术术语：Zephyrus、KestrelDB", leg_body)
 
-        # 3. DashScope _compose_context_text caps hotwords at 1,800 chars (aligned with HOTWORDS_QUOTA_SPECS["dashscope"])
+        # 3. DashScope _compose_context_text caps hotwords at 1,800 chars with newline isolation
         ds_terms = [f"DashScopeTerm_{i:03d}" for i in range(150)]
         ds_txt = _compose_context_text(AsrContext(hotwords=ds_terms), max_chars=3800)
-        self.assertTrue(ds_txt.startswith("常用技术术语："))
+        self.assertTrue(ds_txt.startswith("常用技术术语：\n"))
+        self.assertNotIn("、", ds_txt)
         self.assertGreater(len(ds_txt), 1500)
-        self.assertLessEqual(len(ds_txt), 1800 + len("常用技术术语："))
+        self.assertLessEqual(len(ds_txt), 1800 + len("常用技术术语：\n"))
 
     def test_dashscope_3800_1800_hotwords_and_dialog_tail_cap_isolation(self) -> None:
         from agent_voice_input.hotwords import clear_hotwords_cache
@@ -4898,7 +4899,7 @@ class SessionCtxTests(unittest.TestCase):
                 app_home = Path(td) / "avi_home"
                 hw_file = app_home / "hotwords" / "personal.txt"
                 hw_file.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
-                # 150 personal terms, 10 chars each + "、" = 11*150 - 1 = 1649 <= 1800 chars
+                # 150 personal terms, 10 chars each + "\n" = 11*150 - 1 = 1649 <= 1800 chars
                 terms_150 = [f"Term_{i:04d}X" for i in range(150)]
                 hw_file.write_text("\n".join(terms_150) + "\n", encoding="utf-8")
 
@@ -4922,8 +4923,8 @@ class SessionCtxTests(unittest.TestCase):
                 prov = create_asr_provider(cfg, resolve_credentials(cfg, env_ds), env=env_ds, transport=ds_tx)
 
                 # Case A: 150 personal terms (<=1800 chars) ALL survive into DashScope system context
-                # without prefix-length clipping, while a 6,000-char dialog tail is bounded within ~2,000 chars
-                # and total <= 3,800.
+                # in newline-isolated format without prefix-length clipping, separated by "\n\n" from
+                # the dialog section, with total <= 3,800.
                 long_dialog = "对话历史片段_" * 900  # >6000 chars
                 ctx_full = AsrContext(
                     hotwords=list(terms_150),
@@ -4938,18 +4939,20 @@ class SessionCtxTests(unittest.TestCase):
                 prov.transcribe(_sample_wav(), context=ctx_full)
                 sys_txt_a = json.loads(reqs[-1].body.decode("utf-8"))["messages"][0]["content"][0]["text"]
                 self.assertLessEqual(len(sys_txt_a), 3800)
-                hw_line_a = sys_txt_a.splitlines()[0]
-                self.assertTrue(hw_line_a.startswith("常用技术术语："))
-                sent_terms_a = hw_line_a.removeprefix("常用技术术语：").split("、")
+                hw_sec_a, dialog_sec_a = sys_txt_a.split("\n\n", 1)
+                self.assertTrue(hw_sec_a.startswith("常用技术术语：\n"))
+                self.assertNotIn("、", hw_sec_a)
+                sent_terms_a = hw_sec_a.removeprefix("常用技术术语：\n").split("\n")
                 self.assertEqual(len(sent_terms_a), 150)
                 self.assertEqual(sent_terms_a[0], "Term_0000X")
                 self.assertEqual(sent_terms_a[-1], "Term_0149X")
+                self.assertTrue(dialog_sec_a.startswith("最近对话参考（仅借用专有名词，勿输出参考中的括号标记）：\n"))
 
-                # Case A2: Exact 1,800-char hotword payload survives intact (3800 // 2 - 7 == 1893 >= 1800)
+                # Case A2: Exact 1,800-char hotword payload survives intact (3800 // 2 - 8 == 1892 >= 1800)
                 exact_1800_terms = [
                     f"Exact_{i:03d}_" + ("a" * (30 if i == 0 else 29)) for i in range(45)
                 ]  # 40 + 39*44 + 44 = 1800 chars
-                exact_1800_payload = "、".join(exact_1800_terms)
+                exact_1800_payload = "\n".join(exact_1800_terms)
                 self.assertEqual(len(exact_1800_payload), 1800)
                 ctx_exact = AsrContext(
                     hotwords=list(exact_1800_terms),
@@ -4960,10 +4963,11 @@ class SessionCtxTests(unittest.TestCase):
                 )
                 prov.transcribe(_sample_wav(), context=ctx_exact)
                 sys_txt_exact = json.loads(reqs[-1].body.decode("utf-8"))["messages"][0]["content"][0]["text"]
-                sent_payload_exact = sys_txt_exact.removeprefix("常用技术术语：")
+                self.assertTrue(sys_txt_exact.startswith("常用技术术语：\n"))
+                sent_payload_exact = sys_txt_exact.removeprefix("常用技术术语：\n")
                 self.assertEqual(len(sent_payload_exact), 1800)
                 self.assertEqual(sent_payload_exact, exact_1800_payload)
-                sent_exact = sent_payload_exact.split("、")
+                sent_exact = sent_payload_exact.split("\n")
                 self.assertEqual(len(sent_exact), 45)
                 self.assertEqual(sent_exact[-1], exact_1800_terms[-1])
 
@@ -5001,7 +5005,32 @@ class SessionCtxTests(unittest.TestCase):
                 prov.transcribe(_sample_wav(), context=ctx_skip)
                 sys_txt_c = json.loads(reqs[-1].body.decode("utf-8"))["messages"][0]["content"][0]["text"]
                 self.assertNotIn(oversized, sys_txt_c)
-                self.assertIn(short_tail, sys_txt_c)
+                self.assertIn(f"\n{short_tail}", sys_txt_c)
+
+                # Case D: Full 1,800-char hotwords + >600-char git_status + 6,000-char dialog stay
+                # strictly <= 3,800 chars with "\n\n" section isolation and exact unclipped dialog tail.
+                long_git = "\n".join(f"M src/module_{i:02d}/file_name_padding.py" for i in range(40))
+                self.assertGreater(len(long_git), 600)
+                dialog_with_marker = long_dialog + "TAIL_END_MARKER"
+                ctx_mix = AsrContext(
+                    hotwords=list(exact_1800_terms),
+                    personal_hotwords=tuple(exact_1800_terms),
+                    hotwords_bucketed=True,
+                    manual_hotwords_loaded=True,
+                    mode="general",
+                    git_status=long_git,
+                    dialog_text=dialog_with_marker,
+                )
+                prov.transcribe(_sample_wav(), context=ctx_mix)
+                sys_txt_d = json.loads(reqs[-1].body.decode("utf-8"))["messages"][0]["content"][0]["text"]
+                self.assertLessEqual(len(sys_txt_d), 3800)
+                mix_sections = sys_txt_d.split("\n\n")
+                self.assertEqual(len(mix_sections), 3)
+                self.assertEqual(mix_sections[0], "常用技术术语：\n" + exact_1800_payload)
+                self.assertTrue(mix_sections[1].startswith("工作区变更文件：\n"))
+                self.assertEqual(len(mix_sections[1].removeprefix("工作区变更文件：\n")), 600)
+                self.assertTrue(mix_sections[2].startswith(dialog_prefix))
+                self.assertTrue(mix_sections[2].endswith("TAIL_END_MARKER"))
             finally:
                 clear_hotwords_cache()
 
