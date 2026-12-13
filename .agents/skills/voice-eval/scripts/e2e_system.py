@@ -598,15 +598,17 @@ class HeadlessTmuxPlatform:
         session_id: str,
         tmux_env: Mapping[str, str],
     ) -> None:
+        del tmux_sock_path, pane_tty
         self._tmux_bin = tmux_bin
         self._sock_name = tmux_sock_name
         self._tmux_env = {k: v for k, v in tmux_env.items() if k not in ("TMUX", "TMUX_PANE")}
         self._pane = tmux_pane
+        # WindowsTerminal has no outer POSIX window_tty; never spoof a detached tmux pane_tty as a plain terminal TTY.
         self._fg_win = ForegroundWindow(
             hwnd=4242,
             process="WindowsTerminal",
             title=f"codex · avi [codex:#{session_id[:8]}]",
-            tty=pane_tty,
+            tty="",
             cwd=str(_REPO_ROOT),
         )
         self._wav_queue: deque[bytes] = deque()
@@ -1499,7 +1501,7 @@ def main(argv: list[str] | None = None) -> int:
                         hwnd=5151,
                         process="WindowsTerminal",
                         title=f"codex · non-git-workspace [codex:#{ng_sid[:8]}]",
-                        tty=pane_tty,
+                        tty="",
                         cwd=str(non_git_dir),
                     )
                 )
@@ -1923,7 +1925,7 @@ def main(argv: list[str] | None = None) -> int:
                         hwnd=7171,
                         process="WindowsTerminal",
                         title=f"codex · cold-start-mini-repo [codex:#{cs_new_sid[:8]}]",
-                        tty=pane_tty,
+                        tty="",
                         cwd=str(cs_repo),
                     )
                 )
