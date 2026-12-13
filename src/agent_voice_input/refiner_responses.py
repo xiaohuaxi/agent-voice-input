@@ -1189,6 +1189,7 @@ class OpenAIResponsesRefiner(BaseRefiner):
         vocabulary_hints: str = "",
         unbound_prior_chunk: str = "",
         tail_vocabulary: str = "",
+        recalled_vocabulary: str = "",
         general_history: Sequence[str] = (),
         general_history_eviction_epoch: int = 0,
     ) -> RefinerResult:
@@ -1227,6 +1228,7 @@ class OpenAIResponsesRefiner(BaseRefiner):
             vocabulary_hints=vocabulary_hints,
             unbound_prior_chunk=unbound_prior_chunk,
             tail_vocabulary=tail_vocabulary,
+            recalled_vocabulary=recalled_vocabulary,
             general_history=general_history,
         )
         ctx_chunks, ctx_chars = _measure_session_context_blocks(context_blocks)
@@ -1354,7 +1356,7 @@ class OpenAIResponsesRefiner(BaseRefiner):
             context_chunks=ctx_chunks,
             used_prior_session=used_prior,
             cancel_token=cancel_token,
-            has_vocabulary_hints=bool(vocabulary_hints.strip()),
+            has_vocabulary_hints=bool((vocabulary_hints or "").strip() or (recalled_vocabulary or "").strip()),
             has_personal_history=has_personal,
         )
         if not res.used_fallback and switched_to_box[0] and res.model == switched_to_box[0]:

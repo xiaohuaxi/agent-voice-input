@@ -4,6 +4,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import html
 from pathlib import Path
+import re
 from typing import Any, Mapping, Sequence
 
 from .config import (
@@ -14,6 +15,7 @@ from .config import (
     resolve_asr_api,
 )
 from .hotwords import (
+    AmbiguousAlias,
     HotwordEntry,
     HotwordsTable,
     MAX_HOTWORD_ALIASES,
@@ -761,6 +763,84 @@ def budget_stage2_hotwords(
     return kept, dropped, used_chars
 
 
+RECALLED_TAIL_MAX_ITEMS: int = 16
+RECALLED_TAIL_MAX_CHARS: int = 500
+_HORIZONTAL_WS_RE = re.compile(r"[ \t]+")
+
+
+def _normalize_recall_text(text: str) -> str:
+    return _HORIZONTAL_WS_RE.sub(" ", text).strip().lower()
+
+
+def _filter_overflow_conflicting_aliases(
+    all_entries: Sequence[HotwordEntry],
+    dropped: Sequence[HotwordEntry],
+    *,
+    ambiguous_aliases: Sequence[AmbiguousAlias | str] = (),
+) -> tuple[HotwordEntry, ...]:
+    """Filter overflow aliases that collide with another canonical term or belong to multiple terms under recall normalization."""
+    if not dropped:
+        return ()
+    all_canon_norms: set[str] = set()
+    alias_owners: dict[str, set[str]] = {}
+    ambiguous_norms: set[str] = {
+        _normalize_recall_text(item.alias if isinstance(item, AmbiguousAlias) else str(item))
+        for item in ambiguous_aliases
+    }
+    for entry in all_entries:
+        entry_norm = _normalize_recall_text(entry.term)
+        all_canon_norms.add(entry_norm)
+        for alias in entry.aliases:
+            alias_owners.setdefault(_normalize_recall_text(alias), set()).add(entry_norm)
+
+    filtered: list[HotwordEntry] = []
+    for entry in dropped:
+        entry_norm = _normalize_recall_text(entry.term)
+        clean_aliases = tuple(
+            alias
+            for alias in entry.aliases
+            if not (
+                (
+                    (al_norm := _normalize_recall_text(alias)) in all_canon_norms
+                    and al_norm != entry_norm
+                )
+                or al_norm in ambiguous_norms
+                or len(alias_owners[al_norm]) > 1
+            )
+        )
+        if len(clean_aliases) == len(entry.aliases):
+            filtered.append(entry)
+        else:
+            filtered.append(
+                HotwordEntry(term=entry.term, aliases=clean_aliases, pinned=entry.pinned)
+            )
+    return tuple(filtered)
+
+
+def format_stage2_vocabulary_hints_with_overflow(
+    entries: Sequence[HotwordEntry | str],
+    *,
+    max_items: int = STAGE2_HOTWORDS_MAX_ITEMS,
+    max_chars: int = STAGE2_HOTWORDS_MAX_CHARS,
+    ambiguous_aliases: Sequence[AmbiguousAlias | str] = (),
+) -> tuple[str, tuple[HotwordEntry, ...]]:
+    """Render static manual hotwords into Block 0 ``<vocabulary_hints>`` and return overflow entries."""
+    kept, dropped, _ = budget_stage2_hotwords(entries, max_items=max_items, max_chars=max_chars)
+    overflow = _filter_overflow_conflicting_aliases(
+        (*kept, *dropped), dropped, ambiguous_aliases=ambiguous_aliases
+    )
+    if not kept:
+        return "", overflow
+    body = "\n".join(format_stage2_entry_line(e) for e in kept)
+    block = (
+        '<vocabulary_hints read_only="true">\n'
+        f"{STAGE2_VOCABULARY_HINTS_PREAMBLE}\n"
+        f"{body}\n"
+        "</vocabulary_hints>"
+    )
+    return block, overflow
+
+
 def format_stage2_vocabulary_hints(
     entries: Sequence[HotwordEntry | str],
     *,
@@ -768,16 +848,150 @@ def format_stage2_vocabulary_hints(
     max_chars: int = STAGE2_HOTWORDS_MAX_CHARS,
 ) -> str:
     """Render static manual hotwords into a read-only ``<vocabulary_hints>`` block for Stage 2 / single-hop."""
-    kept, _, _ = budget_stage2_hotwords(entries, max_items=max_items, max_chars=max_chars)
-    if not kept:
-        return ""
-    body = "\n".join(format_stage2_entry_line(e) for e in kept)
-    return (
-        '<vocabulary_hints read_only="true">\n'
-        f"{STAGE2_VOCABULARY_HINTS_PREAMBLE}\n"
-        f"{body}\n"
-        "</vocabulary_hints>"
+    block, _ = format_stage2_vocabulary_hints_with_overflow(
+        entries, max_items=max_items, max_chars=max_chars
     )
+    return block
+
+
+def _is_ascii_word_char(ch: str) -> bool:
+    return ch.isascii() and (ch.isalnum() or ch == "_")
+
+
+def _build_lower_index_map(raw: str) -> tuple[str, list[int] | None]:
+    norm = raw.lower()
+    if len(norm) == len(raw):
+        return norm, None
+    lower_to_raw: list[int] = []
+    for orig_idx, ch in enumerate(raw):
+        lower_to_raw.extend([orig_idx] * len(ch.lower()))
+    return norm, lower_to_raw
+
+
+def _has_boundary_match(
+    haystack_norm: str,
+    needle_norm: str,
+    *,
+    haystack_raw: str = "",
+    exact_raw: str = "",
+    lower_to_raw: Sequence[int] | None = None,
+) -> bool:
+    left_ascii = _is_ascii_word_char(needle_norm[0])
+    right_ascii = _is_ascii_word_char(needle_norm[-1])
+    nlen = len(needle_norm)
+    hlen = len(haystack_norm)
+    start = 0
+    while True:
+        pos = haystack_norm.find(needle_norm, start)
+        if pos == -1:
+            return False
+        end = pos + nlen
+        if (
+            (not left_ascii or pos == 0 or not _is_ascii_word_char(haystack_norm[pos - 1]))
+            and (not right_ascii or end == hlen or not _is_ascii_word_char(haystack_norm[end]))
+        ):
+            if not exact_raw:
+                return True
+            if lower_to_raw is None:
+                raw_slice = haystack_raw[pos:end]
+            else:
+                raw_slice = haystack_raw[lower_to_raw[pos] : lower_to_raw[end - 1] + 1]
+            if raw_slice != exact_raw:
+                return True
+        start = pos + 1
+
+
+def recall_stage2_overflow_vocabulary_hints(
+    draft: str,
+    overflow_entries: Sequence[HotwordEntry],
+    *,
+    max_items: int = RECALLED_TAIL_MAX_ITEMS,
+    max_chars: int = RECALLED_TAIL_MAX_CHARS,
+) -> str:
+    """Recall overflow personal hotwords matched in ``draft`` for Stage 2 tail injection.
+
+    Returns rendered entry lines (no wrapper tags or preamble) within ``max_items`` and ``max_chars``.
+    """
+    eff_max_items = max(0, int(max_items))
+    eff_max_chars = max(0, int(max_chars))
+    draft_raw = _HORIZONTAL_WS_RE.sub(" ", draft) if draft else ""
+    if not draft_raw.strip() or not overflow_entries or eff_max_items <= 0 or eff_max_chars <= 0:
+        return ""
+    draft_norm, lower_to_raw = _build_lower_index_map(draft_raw)
+
+    candidates: list[tuple[int, int, int, int, str, HotwordEntry, tuple[str, ...]]] = []
+    for orig_idx, entry in enumerate(overflow_entries):
+        term_raw = _HORIZONTAL_WS_RE.sub(" ", entry.term).strip()
+        term_norm = term_raw.lower()
+        if not term_norm:
+            continue
+        matched_aliases: list[str] = []
+        best_alias_len = 0
+        for alias in entry.aliases:
+            al_norm = _normalize_recall_text(alias)
+            if len(al_norm) < 2 or al_norm == term_norm:
+                continue
+            if _has_boundary_match(draft_norm, al_norm):
+                matched_aliases.append(alias)
+                best_alias_len = max(best_alias_len, len(al_norm))
+        if matched_aliases:
+            tier_rank = 0 if best_alias_len >= 3 else 1
+            candidates.append(
+                (
+                    tier_rank,
+                    0 if entry.pinned else 1,
+                    -best_alias_len,
+                    orig_idx,
+                    term_norm,
+                    entry,
+                    tuple(matched_aliases),
+                )
+            )
+            continue
+        min_term_len = 3 if term_norm.isascii() else 2
+        if len(term_norm) >= min_term_len and _has_boundary_match(
+            draft_norm,
+            term_norm,
+            haystack_raw=draft_raw,
+            exact_raw=term_raw,
+            lower_to_raw=lower_to_raw,
+        ):
+            candidates.append(
+                (
+                    2,
+                    0 if entry.pinned else 1,
+                    -len(term_norm),
+                    orig_idx,
+                    term_norm,
+                    entry,
+                    (),
+                )
+            )
+
+    if not candidates:
+        return ""
+    candidates.sort(key=lambda item: (item[0], item[1], item[2], item[3]))
+
+    lines: list[str] = []
+    seen_terms: set[str] = set()
+    used_chars = 0
+    for _, _, _, _, term_low, entry, matched_aliases in candidates:
+        if term_low in seen_terms:
+            continue
+        seen_terms.add(term_low)
+        rendered = format_stage2_entry_line(
+            HotwordEntry(term=entry.term, aliases=matched_aliases, pinned=entry.pinned)
+        )
+        if not rendered:
+            continue
+        add_len = len(rendered) + (1 if lines else 0)
+        if used_chars + add_len > eff_max_chars:
+            continue
+        lines.append(rendered)
+        used_chars += add_len
+        if len(lines) >= eff_max_items:
+            break
+    return "\n".join(lines)
 
 
 DYNAMIC_TAIL_VOCAB_PREFIX: str = "Additional context terms (read-only): "

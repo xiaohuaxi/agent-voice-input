@@ -381,8 +381,18 @@ def format_workspace_git_block(git_context: str) -> str:
     return ""
 
 
+def format_recalled_vocabulary_block(recalled_vocabulary: str) -> str:
+    if clean_vocab := normalize_reference_block_body(recalled_vocabulary):
+        return f'<vocabulary_hints read_only="true">\n{clean_vocab}\n</vocabulary_hints>'
+    return ""
+
+
 def build_final_refiner_block(
-    draft_text: str, *, git_context: str = "", tail_vocabulary: str = ""
+    draft_text: str,
+    *,
+    git_context: str = "",
+    tail_vocabulary: str = "",
+    recalled_vocabulary: str = "",
 ) -> str:
     parts: list[str] = []
     ws_body = "\n\n".join(
@@ -390,6 +400,8 @@ def build_final_refiner_block(
     )
     if git_blk := format_workspace_git_block(ws_body):
         parts.append(git_blk)
+    if recalled_blk := format_recalled_vocabulary_block(recalled_vocabulary):
+        parts.append(recalled_blk)
     parts.append(f"<asr_draft_to_clean>\n{draft_text.strip()}\n</asr_draft_to_clean>")
     parts.append(REFINER_TASK_REMINDER)
     return "\n".join(parts)
@@ -541,6 +553,7 @@ def build_refiner_request_blocks(
     vocabulary_hints: str = "",
     unbound_prior_chunk: str = "",
     tail_vocabulary: str = "",
+    recalled_vocabulary: str = "",
     general_history: Sequence[str] = (),
 ) -> tuple[list[str], str]:
     vocab_blk = vocabulary_hints.strip()
@@ -550,7 +563,9 @@ def build_refiner_request_blocks(
             for chunk in general_history:
                 if formatted := format_personal_dictation_chunk(chunk):
                     blocks.append(formatted)
-        return blocks, build_final_refiner_block(clean_draft, git_context="")
+        return blocks, build_final_refiner_block(
+            clean_draft, git_context="", recalled_vocabulary=recalled_vocabulary
+        )
     context_blocks, git_ctx = build_refiner_context_chunks(
         cfg,
         session_key=session_key,
@@ -562,7 +577,10 @@ def build_refiner_request_blocks(
     if vocab_blk:
         context_blocks = [vocab_blk, *context_blocks]
     return context_blocks, build_final_refiner_block(
-        clean_draft, git_context=git_ctx, tail_vocabulary=tail_vocabulary
+        clean_draft,
+        git_context=git_ctx,
+        tail_vocabulary=tail_vocabulary,
+        recalled_vocabulary=recalled_vocabulary,
     )
 
 
@@ -847,6 +865,7 @@ class BaseRefiner:
         vocabulary_hints: str = "",
         unbound_prior_chunk: str = "",
         tail_vocabulary: str = "",
+        recalled_vocabulary: str = "",
         general_history: Sequence[str] = (),
         general_history_eviction_epoch: int = 0,
     ) -> RefinerResult:
@@ -965,6 +984,7 @@ class NoopRefiner(BaseRefiner):
         vocabulary_hints: str = "",
         unbound_prior_chunk: str = "",
         tail_vocabulary: str = "",
+        recalled_vocabulary: str = "",
         general_history: Sequence[str] = (),
         general_history_eviction_epoch: int = 0,
     ) -> RefinerResult:

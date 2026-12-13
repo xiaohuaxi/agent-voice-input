@@ -31,10 +31,11 @@ Storage stays decoupled from narrow ASR caps via deterministic runtime projectio
   - `single_hop`: `350` terms / `3,000` chars (`, ` sep)
   - Unverified OpenRouter STT & DeepSeek ASR: `0` terms (rely on Stage 2).
 
-### 2.2 Stage 2 & Single-Hop Block 0 (`format_stage2_vocabulary_hints`)
+### 2.2 Stage 2 & Single-Hop Block 0 (`format_stage2_vocabulary_hints_with_overflow`, `recall_stage2_overflow_vocabulary_hints`)
 - Projects **manual `personal.txt` only** (zero dynamic terms -> byte-constant prefix-cache anchor).
 - Priority: `!` pinned -> valid `<-` aliased -> plain file order, capped at **`350` items / `3,000` chars**, expanding `<-` with XML escaping.
 - Dynamic project terms append to `final_block` via `format_dynamic_tail_vocabulary` (`<= 16` items / `400` chars, excluding `personal.txt` & aliases).
+- **Post-Stage-1 Long-Tail Overflow Recall (`recall_stage2_overflow_vocabulary_hints`)**: personal entries overflowing Block 0 (`> 350` items or `> 3,000` chars) are captured per utterance and scanned deterministically in sub-millisecond time after Stage 1 ASR produces a draft (two-tier edge-aware ASCII word-boundary matching: explicit `<-` aliases first, then non-exact canonical case/form variants; capped at `<= 16` items / `500` chars). Hits are injected into `final_block` as a standalone `<vocabulary_hints read_only="true">` block immediately before `<asr_draft_to_clean>`—leaving Block 0 / `context_blocks` byte-identical (zero prefix-cache busting) and active in both `agent` and `general` modes (without leaking workspace dynamic terms).
 
 ## 3. Sandwich AI-Driven Review Pipeline (`review_cycle.py`)
 

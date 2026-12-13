@@ -25,8 +25,10 @@ context_blocks[m..k-1] (agent: forward-anchored 50K blocks; OR general opt-in: 1
 final_block            (per-turn dynamic tail)
   1. [optional agent] <workspace_git_status read_only="true">
      (cwd, git status, repo_files, skills <= 2,000 chars + <= 16 / 400c dynamic terms)
-  2. <asr_draft_to_clean> current ASR draft </asr_draft_to_clean>
-  3. <task_reminder> sandwich tail reminder (edit latest draft only, plain text)
+  2. [optional agent & general] <vocabulary_hints read_only="true">
+     (post-Stage-1 recalled long-tail personal entries overflowing Block 0, <= 16 / 500c)
+  3. <asr_draft_to_clean> current ASR draft </asr_draft_to_clean>
+  4. <task_reminder> sandwich tail reminder (edit latest draft only, plain text)
 ```
 
 ### 1.1 Block Stability, Compaction Rescue & Eviction Invariants
@@ -46,8 +48,8 @@ final_block            (per-turn dynamic tail)
   - **Cross-CLI `M-C` rescue (`apply_compaction`)**: on Claude `compact_boundary`, Codex top-level `compacted` (not `event_msg.context_compacted`), or `agy` `CHECKPOINT`, if retained text `< 6,000` chars (`COMPACTION_THIN_CHARS`), backfills pre-compaction tail up to **`40,000` chars** (`COMPACTION_RESCUE_MAX_CHARS`) ahead of compaction seed (drops only prior synthetic summary slot; preserves `retained_context`/`replacement_history`).
 - **Dynamic Tail `final_block`**:
   - `<workspace_git_status read_only="true">` sits inside `final_block` (cwd, `git status --short`, `repo_files`, `skills` `<= 2,000` chars + `format_dynamic_tail_vocabulary` `Additional context terms (read-only): ...` `<= 16` items / `400` chars excluding `personal.txt` & aliases; standalone shell if no git block).
-  - Zero Block 0 cache busting.
-  - `general` mode omits `<workspace_git_status>` & dynamic terms. When `[refiner.general_history]` is disabled (default) or empty, `general` keeps at most Block 0 `<vocabulary_hints>` with unchanged `REFINER_GENERAL_SYSTEM_PROMPT` and `REFINER_TASK_REMINDER`.
+  - Post-Stage-1 recalled personal overflow entries (`hotwords_budget.py:recall_stage2_overflow_vocabulary_hints`, `<= 16` items / `500` chars for entries exceeding Block 0's `350` items / `3,000` chars) attach as a standalone `<vocabulary_hints read_only="true">` block (via `normalize_reference_block_body`) right before `<asr_draft_to_clean>`. Zero Block 0 / `context_blocks` cache busting; `has_vocabulary_hints` covers both Block 0 and tail recall for `strip_vocabulary_hints_echo`.
+  - `general` mode omits `<workspace_git_status>` & dynamic workspace terms while still forwarding personal `recalled_vocabulary`. When `[refiner.general_history]` is disabled (default) or empty and no overflow recall fires, `general` keeps at most Block 0 `<vocabulary_hints>` with unchanged `REFINER_GENERAL_SYSTEM_PROMPT` and `REFINER_TASK_REMINDER`.
 - **Opt-In `general` Personal Dictation History (`general_history.py`, Stage 2 only)**:
   - Pure in-memory (`GeneralHistoryStore`), zero disk I/O, cleared on daemon restart; when disabled (default), the daemon does not instantiate `GeneralHistoryStore` (`None`) and all requests/prompts stay byte-identical. Strictly isolated from `agent` mode (neither read nor written when `eff_mode != "general"`), fail-closed on `origin_drifted` (both read and write blocked), skipped on single-hop passthrough reads, and never injected into Stage 1 ASR or single-hop ASR.
   - Admission runs strictly inside the ordered commit gate AFTER `try_commit()` and confirmed paste (`pasted == True`), accepting successful Stage 2 refinement (excluding unrefined short-draft empty-output backfills via `RefinerResult.draft_backfilled`) or `single_hop_passthrough`, while excluding cancel, failure, `asr_draft` fallback, focus-drifted `copied_only`, `origin_drifted`, partial ASR (`asr_missed_chunks > 0`), `selftest_wav`, `retry`, `file`, `no_paste`, `refiner=off`, and empty text.
@@ -94,9 +96,9 @@ Four active refiner classes (plus `NoopRefiner`) map onto **5 wire topologies**:
 
 #### AGY ACP (`refiner_agy.py`)
 - **`175,000` B UTF-8 hard guard (`_AGY_MAX_PROMPT_BYTES`)**: prevents `agy acp` (v1.5.21) silent tail truncation above `192,000` B UTF-8 (drops `<asr_draft_to_clean>`/`<task_reminder>` while returning `end_turn`), enforced before send and at `_run_acp_session` entry.
-- **Cold retention (`_agy_fit_full_prompt`)**:
-  - Mandatory `[avi-refiner]\n + sys_prompt` + `final_block` (retries w/o `<workspace_git_status>`, else non-retryable `payload_too_large` -> `asr_draft`).
-  - Keeps intact Block 0 (if dropped for huge draft, refines normally but **never commits `conversation_id`**).
+- **Cold & warm tail degradation (`_agy_fit_full_prompt` / warm resume)**:
+  - Mandatory `[avi-refiner]\n + sys_prompt` + `final_block` (if optional tail blocks push cold base or warm `delta_blocks + final_block` over `175,000` B, degrades step-wise: keep `recalled_vocabulary` without `<workspace_git_status>` -> bare draft-only `final_block`; only falls back to cold rebuild on warm over-budget or raises non-retryable `payload_too_large` -> `asr_draft` if bare draft still exceeds the limit).
+  - Keeps intact Block 0 (`has_input_vocab` tracks static `context_blocks[0]` only; if dropped for huge draft, refines normally but **never commits `conversation_id`**).
   - Keeps newest history blocks; first overflowing reference block is UTF-8 head-cut (`_agy_head_cut_reference_block`, tail `>= 2048 B`, aligned `"\n\n["` -> `"\n"`, intact tags).
 - **Logical watermark & state hygiene**:
   - `_AgyThreadState.sent_blocks` keeps **untrimmed** `tuple(context_blocks)` (`has_prior` tracks `kept_prior`).

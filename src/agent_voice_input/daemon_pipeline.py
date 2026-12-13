@@ -62,6 +62,7 @@ from .control_ipc import (
 )
 from .general_history import GeneralHistoryStore
 from .hotwords import (
+    HotwordEntry,
     load_hotwords_table,
     order_stage1_entries,
     order_stage2_entries,
@@ -69,7 +70,8 @@ from .hotwords import (
 )
 from .hotwords_budget import (
     format_dynamic_tail_vocabulary,
-    format_stage2_vocabulary_hints,
+    format_stage2_vocabulary_hints_with_overflow,
+    recall_stage2_overflow_vocabulary_hints,
 )
 from .hud import (
     MainHudState,
@@ -906,6 +908,7 @@ class _Stage1State:
     snap: SessionSnapshot | None = None
     workspace_cwd: str = ""
     vocabulary_hints: str = ""
+    stage2_overflow_entries: tuple[HotwordEntry, ...] = ()
     tail_vocabulary: str = ""
     unbound_prior_chunk: str = ""
     remote_vetoed: bool = False
@@ -1815,11 +1818,17 @@ def _resolve_stage1_context(
         manual_entries = hw_table.entries
         personal_hw = tuple(e.term for e in order_stage1_entries(manual_entries))
         stage2_entries = order_stage2_entries(manual_entries)
-        st.vocabulary_hints = format_stage2_vocabulary_hints(stage2_entries)
+        st.vocabulary_hints, st.stage2_overflow_entries = (
+            format_stage2_vocabulary_hints_with_overflow(
+                stage2_entries,
+                ambiguous_aliases=hw_table.ambiguous_aliases,
+            )
+        )
     else:
         manual_entries = ()
         personal_hw = ()
         st.vocabulary_hints = ""
+        st.stage2_overflow_entries = ()
     asr_ctx = tracker.build_asr_context(
         st.snap,
         personal_hotwords=personal_hw,
@@ -2133,6 +2142,7 @@ def _build_refine_kwargs(
     is_cancelled: Callable[[], bool] | None = None,
     cancel_token: CancelToken | None = None,
     isolate_refiner_session: bool = False,
+    recalled_vocabulary: str = "",
     general_history_chunks: tuple[str, ...] = (),
     general_history_cache_key: str = "",
     general_history_eviction_epoch: int = 0,
@@ -2176,6 +2186,8 @@ def _build_refine_kwargs(
         refine_kw["vocabulary_hints"] = st.vocabulary_hints
     if st.tail_vocabulary:
         refine_kw["tail_vocabulary"] = st.tail_vocabulary
+    if recalled_vocabulary:
+        refine_kw["recalled_vocabulary"] = recalled_vocabulary
     if st.unbound_prior_chunk and snap_prior_eligible:
         refine_kw["unbound_prior_chunk"] = st.unbound_prior_chunk
     if (
@@ -2225,12 +2237,18 @@ def _execute_stage2_refine(
             process=st.win.process,
             bundle_id=st.win.bundle_id,
         )
+    recalled_vocabulary = ""
+    if will_run_stage2 and st.stage2_overflow_entries and st.asr_res.text:
+        recalled_vocabulary = recall_stage2_overflow_vocabulary_hints(
+            st.asr_res.text, st.stage2_overflow_entries
+        )
     refine_kw = _build_refine_kwargs(
         st,
         tracker=tracker,
         is_cancelled=is_cancelled,
         cancel_token=cancel_token,
         isolate_refiner_session=isolate_refiner_session,
+        recalled_vocabulary=recalled_vocabulary,
         general_history_chunks=gh_chunks,
         general_history_cache_key=gh_cache_key,
         general_history_eviction_epoch=gh_eviction_epoch,
@@ -2397,7 +2415,8 @@ def run_pipeline_once(
                 )
 
             assert st.asr_res is not None
-            if _will_run_stage2_refiner(cfg, eff_refiner, st.asr_res) and on_stage is not None:
+            will_refine = _will_run_stage2_refiner(cfg, eff_refiner, st.asr_res)
+            if will_refine and on_stage is not None:
                 on_stage("refining")
             ref_res = _execute_stage2_refine(
                 st,
@@ -2407,6 +2426,7 @@ def run_pipeline_once(
                 cancel_token=cancel_token,
                 cancel_reason_fn=_cancel_reason,
                 isolate_refiner_session=isolate_refiner_session,
+                will_run_stage2=will_refine,
             )
             cand_text = (ref_res.text.strip() if ref_res else "") or st.asr_res.text.strip()
 

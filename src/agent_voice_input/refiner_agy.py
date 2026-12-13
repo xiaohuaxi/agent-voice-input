@@ -221,36 +221,62 @@ def _agy_head_cut_reference_block(block: str, max_bytes: int) -> str:
     return result if len(result.encode("utf-8")) <= max_bytes else ""
 
 
+def _agy_final_block_candidates(
+    final_block: str,
+    clean_draft: str,
+    *,
+    recalled_vocabulary: str = "",
+) -> list[str]:
+    """Return ordered fallback candidates for ``final_block``: full -> recalled-only -> draft-only."""
+    candidates = [final_block]
+    if (recalled_vocabulary or "").strip():
+        recalled_only = build_final_refiner_block(
+            clean_draft, recalled_vocabulary=recalled_vocabulary
+        )
+        if recalled_only not in candidates:
+            candidates.append(recalled_only)
+    draft_only = build_final_refiner_block(clean_draft)
+    if draft_only not in candidates:
+        candidates.append(draft_only)
+    return candidates
+
+
 def _agy_fit_full_prompt(
     sys_prompt: str,
     context_blocks: Sequence[str],
     final_block: str,
     clean_draft: str,
     max_bytes: int | None = None,
+    *,
+    recalled_vocabulary: str = "",
 ) -> tuple[str, bool, bool, bool]:
     """Assemble a cold-turn AGY prompt within ``max_bytes`` UTF-8 bytes.
 
     Returns ``(prompt_text, kept_vocab, kept_prior, trimmed)`` where ``kept_vocab`` and
-    ``kept_prior`` indicate whether the emitted prompt includes a ``<vocabulary_hints>``
-    or ``<prior_session_reference>`` block. Raises non-retryable ``_AgyRpcError`` with
-    ``source="payload_too_large"`` if the required head + draft still exceeds ``max_bytes``.
+    ``kept_prior`` indicate whether the emitted prompt includes a static Block 0
+    ``<vocabulary_hints>`` or ``<prior_session_reference>`` block. Raises non-retryable
+    ``_AgyRpcError`` with ``source="payload_too_large"`` if the required head + draft still
+    exceeds ``max_bytes``.
     """
     limit = _AGY_MAX_PROMPT_BYTES if max_bytes is None else int(max_bytes)
     head = f"{_AGY_PROMPT_PREFIX}{sys_prompt}"
-    eff_final = final_block
-    trimmed = False
-    base_bytes = len(f"{head}\n\n{eff_final}".encode("utf-8"))
-    if base_bytes > limit:
-        slim_final = build_final_refiner_block(clean_draft)
-        if slim_final != eff_final:
-            eff_final = slim_final
-            trimmed = True
-            base_bytes = len(f"{head}\n\n{eff_final}".encode("utf-8"))
-        if base_bytes > limit:
-            raise _AgyRpcError(
-                f"agy payload_too_large: required prompt exceeds {limit} UTF-8 bytes",
-                source="payload_too_large",
-            )
+    candidates = _agy_final_block_candidates(
+        final_block, clean_draft, recalled_vocabulary=recalled_vocabulary
+    )
+    eff_final = ""
+    base_bytes = 0
+    for cand in candidates:
+        cand_bytes = len(f"{head}\n\n{cand}".encode("utf-8"))
+        if cand_bytes <= limit:
+            eff_final = cand
+            base_bytes = cand_bytes
+            break
+    if not eff_final:
+        raise _AgyRpcError(
+            f"agy payload_too_large: required prompt exceeds {limit} UTF-8 bytes",
+            source="payload_too_large",
+        )
+    trimmed = eff_final != final_block
 
     remaining = limit - base_bytes
     vocab_blk: str | None = None
@@ -1660,6 +1686,7 @@ class AgyRefiner(BaseRefiner):
         vocabulary_hints: str = "",
         unbound_prior_chunk: str = "",
         tail_vocabulary: str = "",
+        recalled_vocabulary: str = "",
         general_history: Sequence[str] = (),
         general_history_eviction_epoch: int = 0,
     ) -> RefinerResult:
@@ -1697,6 +1724,7 @@ class AgyRefiner(BaseRefiner):
             vocabulary_hints=vocabulary_hints,
             unbound_prior_chunk=unbound_prior_chunk,
             tail_vocabulary=tail_vocabulary,
+            recalled_vocabulary=recalled_vocabulary,
             general_history=general_history,
         )
         ctx_chunks, ctx_chars = _measure_session_context_blocks(context_blocks)
@@ -1890,6 +1918,7 @@ class AgyRefiner(BaseRefiner):
                         final_block,
                         clean_draft,
                         max_bytes=_AGY_MAX_PROMPT_BYTES,
+                        recalled_vocabulary=recalled_vocabulary,
                     )
                     if trimmed:
                         logger.info(
@@ -1928,23 +1957,29 @@ class AgyRefiner(BaseRefiner):
                     turn_has_prior = False
                     can_commit_sid = True
                     if resume_cid:
-                        eff_hot_final = final_block
-                        hot_min = f"{_AGY_PROMPT_PREFIX}{eff_hot_final}"
-                        if len(hot_min.encode("utf-8")) > _AGY_MAX_PROMPT_BYTES:
-                            slim_final = build_final_refiner_block(clean_draft)
-                            if slim_final != eff_hot_final:
-                                eff_hot_final = slim_final
-                                hot_min = f"{_AGY_PROMPT_PREFIX}{eff_hot_final}"
-                            if len(hot_min.encode("utf-8")) > _AGY_MAX_PROMPT_BYTES:
-                                raise _AgyRpcError(
-                                    f"agy payload_too_large: required prompt exceeds {_AGY_MAX_PROMPT_BYTES} UTF-8 bytes",
-                                    source="payload_too_large",
-                                )
-                        resume_prompt = f"{_AGY_PROMPT_PREFIX}" + "\n\n".join(
-                            (*delta_blocks, eff_hot_final)
+                        hot_candidates = _agy_final_block_candidates(
+                            final_block, clean_draft, recalled_vocabulary=recalled_vocabulary
                         )
-                        resume_bytes = len(resume_prompt.encode("utf-8"))
-                        if resume_bytes > _AGY_MAX_PROMPT_BYTES:
+                        if (
+                            len(f"{_AGY_PROMPT_PREFIX}{hot_candidates[-1]}".encode("utf-8"))
+                            > _AGY_MAX_PROMPT_BYTES
+                        ):
+                            raise _AgyRpcError(
+                                f"agy payload_too_large: required prompt exceeds {_AGY_MAX_PROMPT_BYTES} UTF-8 bytes",
+                                source="payload_too_large",
+                            )
+                        resume_prompt = ""
+                        resume_bytes = 0
+                        for cand_final in hot_candidates:
+                            cand_prompt = f"{_AGY_PROMPT_PREFIX}" + "\n\n".join(
+                                (*delta_blocks, cand_final)
+                            )
+                            cand_bytes = len(cand_prompt.encode("utf-8"))
+                            resume_bytes = cand_bytes
+                            if cand_bytes <= _AGY_MAX_PROMPT_BYTES:
+                                resume_prompt = cand_prompt
+                                break
+                        if not resume_prompt:
                             logger.info(
                                 "agy hot delta prompt (%d bytes) exceeds %d-byte limit; rebuilding cold session",
                                 resume_bytes,
@@ -2032,7 +2067,7 @@ class AgyRefiner(BaseRefiner):
                 used_prior_session=False,
                 cancel_token=cancel_token,
                 thought_stats_fn=lambda: (thought_stats_box[0], thought_stats_box[1]),
-                has_vocabulary_hints=bool(vocabulary_hints.strip()),
+                has_vocabulary_hints=bool((vocabulary_hints or "").strip() or (recalled_vocabulary or "").strip()),
                 has_personal_history=has_personal_history,
             )
             if not res.used_fallback:
