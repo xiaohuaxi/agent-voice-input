@@ -10674,5 +10674,1471 @@ class TestA6AgyIdeCliBidirectionalPrior(unittest.TestCase):
                 tracker.close()
 
 
+class TestCoworkColdStartPrior(unittest.TestCase):
+    """A7: Claude Desktop Cowork pure-single-local-dir forward cold-start prior & race guards."""
+
+    @staticmethod
+    def _mk_cowork(
+        acct: Path,
+        raw_sid: str,
+        cli_sid: str,
+        title: str,
+        *,
+        folders: object = None,
+        folder_kinds: object = None,
+        include_folders_key: bool = True,
+        last_activity: int = 1795446000000,
+        primary_turns: list[tuple[str, str]] | None = None,
+        meta_mtime: float | None = None,
+        audit_sid: str | None = None,
+    ) -> Path:
+        sid8 = raw_sid[:8]
+        sdir = acct / sid8
+        (sdir / "outputs").mkdir(parents=True, exist_ok=True)
+        meta: dict[str, object] = {
+            "sessionId": f"local_{raw_sid}",
+            "title": title,
+            "cwd": str(sdir / "outputs"),
+            "isArchived": False,
+            "lastActivityAt": last_activity,
+            "createdAt": last_activity - 1000,
+        }
+        if cli_sid:
+            meta["cliSessionId"] = cli_sid
+        if include_folders_key:
+            meta["userSelectedFolders"] = folders if folders is not None else []
+        if folder_kinds is not None:
+            meta["resolvedFolderKinds"] = folder_kinds
+        meta_path = acct / f"local_{raw_sid}.json"
+        meta_path.write_text(json.dumps(meta, ensure_ascii=False), encoding="utf-8")
+        if meta_mtime is not None:
+            os.utime(meta_path, (meta_mtime, meta_mtime))
+        turns = primary_turns if primary_turns is not None else [
+            ("user", "Start Cowork draft."),
+            ("assistant", "Ready to help."),
+        ]
+        if cli_sid:
+            p_tp = sdir / ".claude" / "projects" / "session" / f"{cli_sid}.jsonl"
+            p_tp.parent.mkdir(parents=True, exist_ok=True)
+            lines: list[str] = [
+                json.dumps({"type": "system", "cwd": "/private/var/empty", "sessionId": cli_sid})
+            ]
+            for role, text in turns:
+                lines.append(
+                    json.dumps(
+                        {
+                            "type": role,
+                            "sessionId": cli_sid,
+                            "message": {"role": role, "content": [{"type": "text", "text": text}]},
+                        },
+                        ensure_ascii=False,
+                    )
+                )
+            p_tp.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        if audit_sid is not None:
+            a_tp = sdir / "audit.jsonl"
+            a_lines: list[str] = [
+                json.dumps({"type": "system", "cwd": "/private/var/empty", "sessionId": audit_sid})
+            ]
+            for role, text in turns:
+                a_lines.append(
+                    json.dumps(
+                        {
+                            "type": role,
+                            "sessionId": audit_sid,
+                            "message": {"role": role, "content": [{"type": "text", "text": text}]},
+                        },
+                        ensure_ascii=False,
+                    )
+                )
+            a_tp.write_text("\n".join(a_lines) + "\n", encoding="utf-8")
+        return sdir
+
+    def test_pure_single_local_dir_borrows_exact_cwd_prior_and_respects_modes(self) -> None:
+        from agent_voice_input.workspace_claude import resolve_claude_desktop_session_by_title
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            home = tmp / "home"
+            parent_dir = home / "repos"
+            repo = parent_dir / "cowork-alpha"
+            child_dir = repo / "packages" / "sub"
+            repo.mkdir(parents=True)
+            child_dir.mkdir(parents=True)
+            cowork_acct = (
+                home / "Library" / "Application Support" / "Claude" / "local-agent-mode-sessions" / "org1" / "acct1"
+            )
+            cowork_acct.mkdir(parents=True)
+            env = {"HOME": str(home), "WSL_DISTRO_NAME": "", "WSL_INTEROP": ""}
+            now = time.time()
+            canon_repo = os.path.realpath(str(repo))
+            cfg_auto = Config(refiner=RefinerConfig(cold_start_fallback="auto", include_git_status=False))
+
+            # Seed exact-cwd, parent-cwd, and child-cwd CLI priors.
+            _write_claude_jsonl(
+                home,
+                str(repo),
+                "cli-exact-prior",
+                _make_rich_turns("ExactCoworkAlpha", pairs=2, pad_chars=1000),
+                mtime=now - 30,
+            )
+            _write_claude_jsonl(
+                home,
+                str(parent_dir),
+                "cli-parent-prior",
+                _make_rich_turns("ParentLeakToken", pairs=2, pad_chars=1000),
+                mtime=now - 10,
+            )
+            _write_claude_jsonl(
+                home,
+                str(child_dir),
+                "cli-child-prior",
+                _make_rich_turns("ChildLeakToken", pairs=2, pad_chars=1000),
+                mtime=now - 10,
+            )
+
+            # 1) All 4 valid resolvedFolderKinds representations for pure single local dir.
+            kind_variants: list[tuple[str, str, str, object]] = [
+                ("none", "1111aaaa-0000-4000-8000-000000000001", "a1000001-1111-4111-8111-111111111111", None),
+                ("str_list", "1111aaaa-0000-4000-8000-000000000002", "a1000002-1111-4111-8111-111111111111", ["local"]),
+                ("mapping", "1111aaaa-0000-4000-8000-000000000003", "a1000003-1111-4111-8111-111111111111", {str(repo): "local"}),
+                (
+                    "list_mapping",
+                    "1111aaaa-0000-4000-8000-000000000004",
+                    "a1000004-1111-4111-8111-111111111111",
+                    [{"path": str(repo), "kind": "local"}],
+                ),
+            ]
+            tracker = SessionTracker(home_dir=home, proc_root=None, env=env, cold_start_fallback="auto")
+            try:
+                for label, raw_sid, cli_sid, kinds in kind_variants:
+                    self._mk_cowork(
+                        cowork_acct,
+                        raw_sid,
+                        cli_sid,
+                        f"Cowork {label}",
+                        folders=[str(repo)],
+                        folder_kinds=kinds,
+                    )
+                    m = resolve_claude_desktop_session_by_title(
+                        f"Cowork {label} - Claude",
+                        page_url=f"app://localhost/cowork/local_{raw_sid}",
+                        home=home,
+                        wsl=False,
+                        env=env,
+                    )
+                    assert m is not None, label
+                    self.assertEqual(m.matched_by, "claude_desktop_cowork", label)
+                    self.assertEqual(m.cwd, canon_repo, label)
+                    self.assertTrue(m.cold_start_prior_eligible, label)
+
+                    snap = tracker.sync_ide_session(m, include_git_info=False)
+                    self.assertTrue(snap.prior_hotwords_used, label)
+                    self.assertIn("ExactCoworkAlphaController", snap.hotwords, label)
+                    self.assertNotIn("ParentLeakTokenController", snap.hotwords, label)
+                    self.assertNotIn("ChildLeakTokenController", snap.hotwords, label)
+                    blocks, _ = build_refiner_context_chunks(cfg_auto, session_key=snap.session_key, tracker=tracker)
+                    self.assertTrue(blocks and blocks[0].startswith("<prior_session_reference"), label)
+                    self.assertIn("ExactCoworkAlphaController", blocks[0], label)
+                    self.assertNotIn("ParentLeakTokenController", blocks[0], label)
+                    self.assertNotIn("ChildLeakTokenController", blocks[0], label)
+
+                # 2) Parent/child isolation: a repo with NO exact-cwd history MUST NOT borrow parent or child history.
+                sibling = parent_dir / "cowork-empty-exact"
+                sibling_child = sibling / "nested"
+                sibling_child.mkdir(parents=True)
+                _write_claude_jsonl(
+                    home,
+                    str(sibling_child),
+                    "cli-sib-child-prior",
+                    _make_rich_turns("SiblingChildSecret", pairs=2, pad_chars=1000),
+                    mtime=now - 5,
+                )
+                raw_no_exact = "1111aaaa-0000-4000-8000-000000000005"
+                cli_no_exact = "a1000005-1111-4111-8111-111111111111"
+                self._mk_cowork(
+                    cowork_acct,
+                    raw_no_exact,
+                    cli_no_exact,
+                    "No Exact Prior",
+                    folders=[str(sibling)],
+                    folder_kinds=["local"],
+                )
+                m_no_exact = resolve_claude_desktop_session_by_title(
+                    "No Exact Prior - Claude",
+                    page_url=f"app://localhost/cowork/local_{raw_no_exact}",
+                    home=home,
+                    wsl=False,
+                    env=env,
+                )
+                assert m_no_exact is not None
+                self.assertTrue(m_no_exact.cold_start_prior_eligible)
+                snap_no_exact = tracker.sync_ide_session(m_no_exact, include_git_info=False)
+                self.assertFalse(snap_no_exact.prior_hotwords_used)
+                self.assertNotIn("ParentLeakTokenController", snap_no_exact.hotwords)
+                self.assertNotIn("SiblingChildSecretController", snap_no_exact.hotwords)
+                prior_no_exact, _, _ = tracker.get_refiner_context_with_prior(
+                    snap_no_exact.session_key, workspace_cwd=snap_no_exact.match.cwd
+                )
+                self.assertEqual(prior_no_exact, "")
+
+                # 3) >= COLD_START_SWEET_MIN_TURNS (4 turns): Layer 2 prose chunk skipped/retired, Layer 1 hotwords still work.
+                raw_mature = "1111aaaa-0000-4000-8000-000000000006"
+                cli_mature = "a1000006-1111-4111-8111-111111111111"
+                self._mk_cowork(
+                    cowork_acct,
+                    raw_mature,
+                    cli_mature,
+                    "Mature Cowork",
+                    folders=[str(repo)],
+                    primary_turns=[
+                        ("user", "Turn 1"),
+                        ("assistant", "Reply 1"),
+                        ("user", "Turn 2"),
+                        ("assistant", "Reply 2"),
+                    ],
+                )
+                m_mature = resolve_claude_desktop_session_by_title(
+                    "Mature Cowork - Claude",
+                    page_url=f"app://localhost/cowork/local_{raw_mature}",
+                    home=home,
+                    wsl=False,
+                    env=env,
+                )
+                assert m_mature is not None
+                snap_mature = tracker.sync_ide_session(m_mature, include_git_info=False)
+                self.assertTrue(snap_mature.prior_hotwords_used)
+                self.assertIn("ExactCoworkAlphaController", snap_mature.hotwords)
+                st_mature = tracker.get_state(snap_mature.session_key)
+                assert st_mature is not None
+                self.assertTrue(st_mature.cold_start_prior_retired)
+                self.assertEqual(st_mature.cold_start_prior_chunk, "")
+                blocks_mature, _ = build_refiner_context_chunks(cfg_auto, session_key=snap_mature.session_key, tracker=tracker)
+                self.assertFalse(any(b.startswith("<prior_session_reference") for b in blocks_mature))
+            finally:
+                tracker.close()
+
+            # 4) cold_start_fallback modes: "hotwords" (Layer 1 only) and "off" (0 discovery calls).
+            raw_modes = "1111aaaa-0000-4000-8000-000000000007"
+            cli_modes = "a1000007-1111-4111-8111-111111111111"
+            self._mk_cowork(cowork_acct, raw_modes, cli_modes, "Modes Cowork", folders=[str(repo)])
+            m_modes = resolve_claude_desktop_session_by_title(
+                "Modes Cowork - Claude",
+                page_url=f"app://localhost/cowork/local_{raw_modes}",
+                home=home,
+                wsl=False,
+                env=env,
+            )
+            assert m_modes is not None
+
+            tracker_hw = SessionTracker(home_dir=home, proc_root=None, env=env, cold_start_fallback="hotwords")
+            try:
+                snap_hw = tracker_hw.sync_ide_session(m_modes, include_git_info=False)
+                self.assertTrue(snap_hw.prior_hotwords_used)
+                self.assertIn("ExactCoworkAlphaController", snap_hw.hotwords)
+                prior_hw_chunk, _, _ = tracker_hw.get_refiner_context_with_prior(
+                    snap_hw.session_key, workspace_cwd=snap_hw.match.cwd
+                )
+                self.assertEqual(prior_hw_chunk, "")
+            finally:
+                tracker_hw.close()
+
+            tracker_off = SessionTracker(home_dir=home, proc_root=None, env=env, cold_start_fallback="off")
+            try:
+                with (
+                    patch("agent_voice_input.session_ctx.discover_cli_prior_sessions") as m_cli_disc,
+                    patch("agent_voice_input.session_ctx.discover_antigravity_ide_prior_sessions") as m_ide_disc,
+                ):
+                    snap_off = tracker_off.sync_ide_session(m_modes, include_git_info=False)
+                    self.assertFalse(snap_off.prior_hotwords_used)
+                    self.assertNotIn("ExactCoworkAlphaController", snap_off.hotwords)
+                    prior_off_chunk, _, _ = tracker_off.get_refiner_context_with_prior(
+                        snap_off.session_key, workspace_cwd=snap_off.match.cwd
+                    )
+                    self.assertEqual(prior_off_chunk, "")
+                    m_cli_disc.assert_not_called()
+                    m_ide_disc.assert_not_called()
+            finally:
+                tracker_off.close()
+
+    def test_symlink_alias_dedup_folds_to_eligible_single_dir(self) -> None:
+        from agent_voice_input.workspace_claude import resolve_claude_desktop_session_by_title
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            home = tmp / "home"
+            repo_real = home / "repos" / "real-project"
+            repo_real.mkdir(parents=True)
+            repo_link = home / "repos" / "link-project"
+            os.symlink(repo_real, repo_link)
+            cowork_acct = (
+                home / "Library" / "Application Support" / "Claude" / "local-agent-mode-sessions" / "org1" / "acct1"
+            )
+            cowork_acct.mkdir(parents=True)
+            env = {"HOME": str(home), "WSL_DISTRO_NAME": "", "WSL_INTEROP": ""}
+            now = time.time()
+            canon_real = os.path.realpath(str(repo_real))
+            cfg = Config(refiner=RefinerConfig(cold_start_fallback="auto", include_git_status=False))
+
+            _write_claude_jsonl(
+                home,
+                str(repo_real),
+                "cli-symlink-prior",
+                _make_rich_turns("SymlinkFoldToken", pairs=2, pad_chars=1000),
+                mtime=now - 20,
+            )
+
+            raw_sid = "2222bbbb-0000-4000-8000-000000000001"
+            cli_sid = "b2000001-2222-4222-8222-222222222222"
+            self._mk_cowork(
+                cowork_acct,
+                raw_sid,
+                cli_sid,
+                "Symlink Fold Cowork",
+                folders=[str(repo_link), str(repo_real)],
+                folder_kinds=["local", "local"],
+            )
+            m = resolve_claude_desktop_session_by_title(
+                "Symlink Fold Cowork - Claude",
+                page_url=f"app://localhost/cowork/local_{raw_sid}",
+                home=home,
+                wsl=False,
+                env=env,
+            )
+            assert m is not None
+            self.assertEqual(m.cwd, canon_real)
+            self.assertTrue(m.cold_start_prior_eligible)
+
+            tracker = SessionTracker(home_dir=home, proc_root=None, env=env, cold_start_fallback="auto")
+            try:
+                snap = tracker.sync_ide_session(m, include_git_info=False)
+                self.assertTrue(snap.prior_hotwords_used)
+                self.assertIn("SymlinkFoldTokenController", snap.hotwords)
+                blocks, _ = build_refiner_context_chunks(cfg, session_key=snap.session_key, tracker=tracker)
+                self.assertTrue(blocks and blocks[0].startswith("<prior_session_reference"))
+                self.assertIn("SymlinkFoldTokenController", blocks[0])
+            finally:
+                tracker.close()
+
+    def test_impure_folder_matrix_and_dual_root_conflict_veto_priors(self) -> None:
+        from agent_voice_input.workspace_claude import (
+            _extract_cowork_folders,
+            _extract_cowork_folders_detailed,
+            resolve_claude_desktop_session_by_title,
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            home = tmp / "home"
+            repo_a = home / "repos" / "impure-a"
+            repo_b = home / "repos" / "impure-b"
+            user_outputs = home / "repos" / "outputs"
+            repo_a.mkdir(parents=True)
+            repo_b.mkdir(parents=True)
+            user_outputs.mkdir(parents=True)
+            broken_link = home / "repos" / "broken-link"
+            os.symlink(home / "repos" / "does-not-exist", broken_link)
+
+            cowork_acct = (
+                home / "Library" / "Application Support" / "Claude" / "local-agent-mode-sessions" / "org1" / "acct1"
+            )
+            cowork_3p_acct = (
+                home / "Library" / "Application Support" / "Claude-3p" / "local-agent-mode-sessions" / "org2" / "acct2"
+            )
+            cowork_acct.mkdir(parents=True)
+            cowork_3p_acct.mkdir(parents=True)
+            env = {"HOME": str(home), "WSL_DISTRO_NAME": "", "WSL_INTEROP": ""}
+            now = time.time()
+            canon_a = os.path.realpath(str(repo_a))
+
+            _write_claude_jsonl(
+                home,
+                str(repo_a),
+                "cli-impure-prior",
+                _make_rich_turns("ImpureVetoSecret", pairs=2, pad_chars=1000),
+                mtime=now - 20,
+            )
+
+            # Direct check on _extract_cowork_folders_detailed & 2-tuple wrapper compatibility.
+            v_conf, u_conf, nl_conf, mal_conf = _extract_cowork_folders_detailed(
+                [str(repo_a)],
+                {str(repo_a): "local", str(repo_a) + "/": "remote"},
+                home=home,
+                wsl=False,
+                env=env,
+            )
+            self.assertEqual(v_conf, ())
+            self.assertEqual(len(u_conf), 1)
+            self.assertEqual(nl_conf, ())
+            self.assertTrue(mal_conf)
+            self.assertEqual(
+                _extract_cowork_folders(
+                    [str(repo_a), "/cloud/shared-drive"],
+                    {str(repo_a): "local", "/cloud/shared-drive": "remote"},
+                    home=home,
+                    wsl=False,
+                    env=env,
+                ),
+                ((canon_a,), ()),
+            )
+
+            # Matrix of impure sessions -> all must set cold_start_prior_eligible == False and leak 0 priors.
+            sandbox_raw = "3333cccc-0000-4000-8000-000000000010"
+            sandbox_sdir = cowork_acct / sandbox_raw[:8]
+            (sandbox_sdir / "outputs").mkdir(parents=True, exist_ok=True)
+            cases: list[tuple[str, str, str, object, object, str]] = [
+                (
+                    "local_plus_remote",
+                    "3333cccc-0000-4000-8000-000000000001",
+                    "c3000001-3333-4333-8333-333333333333",
+                    [str(repo_a), "/cloud/shared-drive"],
+                    {str(repo_a): "local", "/cloud/shared-drive": "remote"},
+                    canon_a,  # retains cwd for compatibility, but eligible=False
+                ),
+                (
+                    "local_plus_unmounted",
+                    "3333cccc-0000-4000-8000-000000000002",
+                    "c3000002-3333-4333-8333-333333333333",
+                    [str(repo_a), "/Volumes/UnmountedDrive/proj"],
+                    None,
+                    "",
+                ),
+                (
+                    "local_plus_broad_home",
+                    "3333cccc-0000-4000-8000-000000000003",
+                    "c3000003-3333-4333-8333-333333333333",
+                    [str(repo_a), str(home)],
+                    None,
+                    "",
+                ),
+                (
+                    "local_plus_broken_symlink",
+                    "3333cccc-0000-4000-8000-000000000004",
+                    "c3000004-3333-4333-8333-333333333333",
+                    [str(repo_a), str(broken_link)],
+                    None,
+                    "",
+                ),
+                (
+                    "two_local_dirs",
+                    "3333cccc-0000-4000-8000-000000000005",
+                    "c3000005-3333-4333-8333-333333333333",
+                    [str(repo_a), str(repo_b)],
+                    ["local", "local"],
+                    "",
+                ),
+                (
+                    "zero_dirs",
+                    "3333cccc-0000-4000-8000-000000000006",
+                    "c3000006-3333-4333-8333-333333333333",
+                    [],
+                    None,
+                    "",
+                ),
+                (
+                    "malformed_non_str_elem",
+                    "3333cccc-0000-4000-8000-000000000007",
+                    "c3000007-3333-4333-8333-333333333333",
+                    [str(repo_a), 123],
+                    None,
+                    "",
+                ),
+                (
+                    "malformed_blank_elem",
+                    "3333cccc-0000-4000-8000-000000000008",
+                    "c3000008-3333-4333-8333-333333333333",
+                    [str(repo_a), "   "],
+                    None,
+                    "",
+                ),
+                (
+                    "dict_norm_key_conflict",
+                    "3333cccc-0000-4000-8000-000000000009",
+                    "c3000009-3333-4333-8333-333333333333",
+                    [str(repo_a)],
+                    {repo_a.as_uri(): "local", str(repo_a) + "/": "remote"},
+                    "",
+                ),
+                (
+                    "sandbox_outputs_subpath",
+                    sandbox_raw,
+                    "c3000010-3333-4333-8333-333333333333",
+                    [str(sandbox_sdir / "outputs")],
+                    ["local"],
+                    "",
+                ),
+            ]
+            tracker = SessionTracker(home_dir=home, proc_root=None, env=env, cold_start_fallback="auto")
+            try:
+                for label, raw_sid, cli_sid, folders, kinds, expected_cwd in cases:
+                    self._mk_cowork(
+                        cowork_acct,
+                        raw_sid,
+                        cli_sid,
+                        f"Impure {label}",
+                        folders=folders,
+                        folder_kinds=kinds,
+                    )
+                    m = resolve_claude_desktop_session_by_title(
+                        f"Impure {label} - Claude",
+                        page_url=f"app://localhost/cowork/local_{raw_sid}",
+                        home=home,
+                        wsl=False,
+                        env=env,
+                    )
+                    assert m is not None, label
+                    self.assertEqual(m.cwd, expected_cwd, label)
+                    self.assertFalse(m.cold_start_prior_eligible, label)
+
+                    snap = tracker.sync_ide_session(m, include_git_info=False)
+                    self.assertFalse(snap.prior_hotwords_used, label)
+                    self.assertNotIn("ImpureVetoSecretController", snap.hotwords, label)
+                    prior_chunk, _, _ = tracker.get_refiner_context_with_prior(
+                        snap.session_key, workspace_cwd=snap.match.cwd
+                    )
+                    self.assertEqual(prior_chunk, "", label)
+
+                # Legitimate user project literally named "outputs" outside base_dir MUST NOT be misclassified as sandbox!
+                raw_user_out = "3333cccc-0000-4000-8000-000000000011"
+                cli_user_out = "c3000011-3333-4333-8333-333333333333"
+                self._mk_cowork(
+                    cowork_acct,
+                    raw_user_out,
+                    cli_user_out,
+                    "User Outputs Project",
+                    folders=[str(user_outputs)],
+                    folder_kinds=["local"],
+                )
+                m_user_out = resolve_claude_desktop_session_by_title(
+                    "User Outputs Project - Claude",
+                    page_url=f"app://localhost/cowork/local_{raw_user_out}",
+                    home=home,
+                    wsl=False,
+                    env=env,
+                )
+                assert m_user_out is not None
+                self.assertEqual(m_user_out.cwd, os.path.realpath(str(user_outputs)))
+                self.assertTrue(m_user_out.cold_start_prior_eligible)
+            finally:
+                tracker.close()
+
+            # Claude vs Claude-3p same-SID duplicate: pure local on one side vs local+remote on the other -> fail closed!
+            dup_raw = "3333cccc-0000-4000-8000-000000000099"
+            dup_cli = "c3000099-3333-4333-8333-333333333333"
+            self._mk_cowork(
+                cowork_acct,
+                dup_raw,
+                dup_cli,
+                "Dup Conflict Cowork",
+                folders=[str(repo_a)],
+                folder_kinds=["local"],
+            )
+            self._mk_cowork(
+                cowork_3p_acct,
+                dup_raw,
+                dup_cli,
+                "Dup Conflict Cowork",
+                folders=[str(repo_a), "/cloud/shared-drive"],
+                folder_kinds=["local", "remote"],
+            )
+            self.assertIsNone(
+                resolve_claude_desktop_session_by_title(
+                    "Dup Conflict Cowork - Claude",
+                    page_url=f"app://localhost/cowork/local_{dup_raw}",
+                    home=home,
+                    wsl=False,
+                    env=env,
+                )
+            )
+
+    def test_dynamic_evolution_concurrent_downgrade_race_and_no_pending_handoff(self) -> None:
+        import threading
+        from agent_voice_input.session_ctx import RouteEvidence, _PendingPriorEntry
+        from agent_voice_input.workspace_claude import resolve_claude_desktop_session_by_title
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            home = tmp / "home"
+            repo_a = home / "repos" / "dyn-a"
+            repo_b = home / "repos" / "dyn-b"
+            repo_a.mkdir(parents=True)
+            repo_b.mkdir(parents=True)
+            cowork_acct = (
+                home / "Library" / "Application Support" / "Claude" / "local-agent-mode-sessions" / "org1" / "acct1"
+            )
+            cowork_acct.mkdir(parents=True)
+            env = {"HOME": str(home), "WSL_DISTRO_NAME": "", "WSL_INTEROP": ""}
+            now = time.time()
+            canon_a = os.path.realpath(str(repo_a))
+            cfg = Config(refiner=RefinerConfig(cold_start_fallback="auto", include_git_status=False))
+
+            _write_claude_jsonl(
+                home,
+                str(repo_a),
+                "cli-dyn-prior",
+                _make_rich_turns("DynamicCoworkSecret", pairs=2, pad_chars=1000),
+                mtime=now - 30,
+            )
+
+            # A) 0 dirs -> pure single dir (attaches prior) -> expand to 2 local dirs (retires) -> shrink back (never revives).
+            raw_a = "4444dddd-0000-4000-8000-000000000001"
+            cli_a = "d4000001-4444-4444-8444-444444444444"
+            tracker = SessionTracker(home_dir=home, proc_root=None, env=env, cold_start_fallback="auto")
+            try:
+                self._mk_cowork(cowork_acct, raw_a, cli_a, "Dyn A", folders=[], meta_mtime=now + 1)
+                m0 = resolve_claude_desktop_session_by_title(
+                    "Dyn A - Claude", page_url=f"app://localhost/cowork/local_{raw_a}", home=home, wsl=False, env=env
+                )
+                assert m0 is not None
+                self.assertEqual((m0.cwd, m0.cold_start_prior_eligible), ("", False))
+                snap0 = tracker.sync_ide_session(m0, include_git_info=False)
+                self.assertFalse(snap0.prior_hotwords_used)
+                st0 = tracker.get_state(snap0.session_key)
+                assert st0 is not None
+                self.assertFalse(st0.cold_start_prior_retired)
+
+                self._mk_cowork(cowork_acct, raw_a, cli_a, "Dyn A", folders=[str(repo_a)], meta_mtime=now + 2)
+                m1 = resolve_claude_desktop_session_by_title(
+                    "Dyn A - Claude", page_url=f"app://localhost/cowork/local_{raw_a}", home=home, wsl=False, env=env
+                )
+                assert m1 is not None
+                self.assertEqual((m1.cwd, m1.cold_start_prior_eligible), (canon_a, True))
+                snap1 = tracker.sync_ide_session(m1, include_git_info=False)
+                self.assertTrue(snap1.prior_hotwords_used)
+                self.assertIn("DynamicCoworkSecretController", snap1.hotwords)
+                blocks1, _ = build_refiner_context_chunks(cfg, session_key=snap1.session_key, tracker=tracker)
+                self.assertTrue(blocks1 and blocks1[0].startswith("<prior_session_reference"))
+
+                self._mk_cowork(cowork_acct, raw_a, cli_a, "Dyn A", folders=[str(repo_a), str(repo_b)], meta_mtime=now + 3)
+                m2 = resolve_claude_desktop_session_by_title(
+                    "Dyn A - Claude", page_url=f"app://localhost/cowork/local_{raw_a}", home=home, wsl=False, env=env
+                )
+                assert m2 is not None
+                self.assertEqual((m2.cwd, m2.cold_start_prior_eligible), ("", False))
+                snap2 = tracker.sync_ide_session(m2, include_git_info=False)
+                self.assertFalse(snap2.prior_hotwords_used)
+                st2 = tracker.get_state(snap2.session_key)
+                assert st2 is not None
+                self.assertTrue(st2.cold_start_prior_retired)
+                self.assertEqual(st2.cold_start_prior_chunk, "")
+
+                self._mk_cowork(cowork_acct, raw_a, cli_a, "Dyn A", folders=[str(repo_a)], meta_mtime=now + 4)
+                m3 = resolve_claude_desktop_session_by_title(
+                    "Dyn A - Claude", page_url=f"app://localhost/cowork/local_{raw_a}", home=home, wsl=False, env=env
+                )
+                assert m3 is not None
+                self.assertTrue(m3.cold_start_prior_eligible)
+                snap3 = tracker.sync_ide_session(m3, include_git_info=False)
+                self.assertFalse(snap3.prior_hotwords_used)
+                blocks3, _ = build_refiner_context_chunks(cfg, session_key=snap3.session_key, tracker=tracker)
+                self.assertFalse(any(b.startswith("<prior_session_reference") for b in blocks3))
+
+                # B) Same-cwd downgrade (pure local -> local + remote -> shrink back): retires immediately & never revives.
+                raw_b = "4444dddd-0000-4000-8000-000000000002"
+                cli_b = "d4000002-4444-4444-8444-444444444444"
+                self._mk_cowork(cowork_acct, raw_b, cli_b, "Dyn B", folders=[str(repo_a)], meta_mtime=now + 5)
+                mb1 = resolve_claude_desktop_session_by_title(
+                    "Dyn B - Claude", page_url=f"app://localhost/cowork/local_{raw_b}", home=home, wsl=False, env=env
+                )
+                assert mb1 is not None
+                snap_b1 = tracker.sync_ide_session(mb1, include_git_info=False)
+                self.assertTrue(snap_b1.prior_hotwords_used)
+
+                self._mk_cowork(
+                    cowork_acct,
+                    raw_b,
+                    cli_b,
+                    "Dyn B",
+                    folders=[str(repo_a), "/cloud/shared-drive"],
+                    folder_kinds=["local", "remote"],
+                    meta_mtime=now + 6,
+                )
+                mb2 = resolve_claude_desktop_session_by_title(
+                    "Dyn B - Claude", page_url=f"app://localhost/cowork/local_{raw_b}", home=home, wsl=False, env=env
+                )
+                assert mb2 is not None
+                self.assertEqual((mb2.cwd, mb2.cold_start_prior_eligible), (canon_a, False))
+                snap_b2 = tracker.sync_ide_session(mb2, include_git_info=False)
+                self.assertFalse(snap_b2.prior_hotwords_used)
+                stb2 = tracker.get_state(snap_b2.session_key)
+                assert stb2 is not None
+                self.assertTrue(stb2.cold_start_prior_retired)
+                self.assertEqual(stb2.cold_start_prior_chunk, "")
+
+                self._mk_cowork(cowork_acct, raw_b, cli_b, "Dyn B", folders=[str(repo_a)], meta_mtime=now + 7)
+                mb3 = resolve_claude_desktop_session_by_title(
+                    "Dyn B - Claude", page_url=f"app://localhost/cowork/local_{raw_b}", home=home, wsl=False, env=env
+                )
+                assert mb3 is not None
+                snap_b3 = tracker.sync_ide_session(mb3, include_git_info=False)
+                self.assertFalse(snap_b3.prior_hotwords_used)
+                blocks_b3, _ = build_refiner_context_chunks(cfg, session_key=snap_b3.session_key, tracker=tracker)
+                self.assertFalse(any(b.startswith("<prior_session_reference") for b in blocks_b3))
+
+                # C) Concurrent same-cwd eligibility downgrade race (deterministic threading.Event, zero time.sleep).
+                raw_race = "4444dddd-0000-4000-8000-000000000003"
+                cli_race = "d4000003-4444-4444-8444-444444444444"
+                self._mk_cowork(cowork_acct, raw_race, cli_race, "Race Cowork", folders=[str(repo_a)], meta_mtime=now + 8)
+                m_race_ok = resolve_claude_desktop_session_by_title(
+                    "Race Cowork - Claude", page_url=f"app://localhost/cowork/local_{raw_race}", home=home, wsl=False, env=env
+                )
+                assert m_race_ok is not None
+                self.assertEqual((m_race_ok.cwd, m_race_ok.cold_start_prior_eligible), (canon_a, True))
+                m_race_down = SessionMatch(
+                    cli=m_race_ok.cli,
+                    session_id=m_race_ok.session_id,
+                    jsonl_path=m_race_ok.jsonl_path,
+                    cwd=m_race_ok.cwd,
+                    matched_by=m_race_ok.matched_by,
+                    jsonl_mtime=m_race_ok.jsonl_mtime,
+                    cold_start_prior_eligible=False,
+                )
+
+                entered_discovery = threading.Event()
+                allow_finish = threading.Event()
+                orig_get_priors = tracker._get_prior_candidates_cached
+
+                def _gated_get_priors(*args, **kwargs):
+                    entered_discovery.set()
+                    self.assertTrue(allow_finish.wait(timeout=5.0))
+                    return orig_get_priors(*args, **kwargs)
+
+                t1_result: list[object] = []
+                t1_err: list[BaseException] = []
+
+                def _run_sync1() -> None:
+                    try:
+                        t1_result.append(tracker.sync_ide_session(m_race_ok, include_git_info=False))
+                    except BaseException as exc:
+                        t1_err.append(exc)
+
+                with patch.object(tracker, "_get_prior_candidates_cached", side_effect=_gated_get_priors):
+                    t1 = threading.Thread(target=_run_sync1)
+                    t1.start()
+                    try:
+                        self.assertTrue(entered_discovery.wait(timeout=5.0))
+                        # Concurrent sync2 downgrades eligible=False on the EXACT same cwd before sync1 re-locks!
+                        snap_down = tracker.sync_ide_session(m_race_down, include_git_info=False)
+                        self.assertFalse(snap_down.prior_hotwords_used)
+                    finally:
+                        allow_finish.set()
+                        t1.join(timeout=5.0)
+                self.assertFalse(t1.is_alive())
+                self.assertEqual(t1_err, [])
+                self.assertEqual(len(t1_result), 1)
+                snap_race1 = t1_result[0]
+                self.assertFalse(snap_race1.prior_hotwords_used)
+                self.assertNotIn("DynamicCoworkSecretController", snap_race1.hotwords)
+                st_race = tracker.get_state(snap_race1.session_key)
+                assert st_race is not None
+                self.assertFalse(st_race.cold_start_prior_eligible)
+                self.assertEqual(st_race.cold_start_prior_chunk, "")
+                self.assertEqual(st_race.cold_start_prior_hotwords, ())
+                prior_race, _, _ = tracker.get_refiner_context_with_prior(
+                    snap_race1.session_key, workspace_cwd=snap_race1.match.cwd
+                )
+                self.assertEqual(prior_race, "")
+
+                # D) Cowork MUST NEVER claim a terminal's _pending_priors even on matching canon_cwd/focus/pid.
+                raw_pend = "4444dddd-0000-4000-8000-000000000004"
+                cli_pend = "d4000004-4444-4444-8444-444444444444"
+                self._mk_cowork(cowork_acct, raw_pend, cli_pend, "Pending Guard Cowork", folders=[str(repo_a)], meta_mtime=now + 9)
+                m_pend = resolve_claude_desktop_session_by_title(
+                    "Pending Guard Cowork - Claude",
+                    page_url=f"app://localhost/cowork/local_{raw_pend}",
+                    home=home,
+                    wsl=False,
+                    env=env,
+                )
+                assert m_pend is not None
+                pending_key = ("term-focus-cw", 5151, canon_a)
+                tracker._pending_priors[pending_key] = _PendingPriorEntry(
+                    ts=time.monotonic(),
+                    cli="claude",
+                    source_sid="term-cw-prior-sid",
+                    prior_chunk="<prior_session_reference>\nTerminalCoworkPendingToken\n</prior_session_reference>",
+                    prior_hotwords=("TerminalCoworkPendingToken",),
+                    body_cap=rp_mod.prior_chunk_body_budget(tracker.context_max_chars),
+                    focus_id="term-focus-cw",
+                    pid=5151,
+                    hotwords_complete=True,
+                )
+                tracker._tls.last_route_evidence = RouteEvidence(focus_id="term-focus-cw", matched_pid=5151)
+                snap_pend = tracker.sync_ide_session(m_pend, include_git_info=False)
+                self.assertIn(pending_key, tracker._pending_priors)
+                self.assertNotIn("TerminalCoworkPendingToken", snap_pend.hotwords)
+                st_pend = tracker.get_state(snap_pend.session_key)
+                assert st_pend is not None
+                self.assertNotIn("TerminalCoworkPendingToken", st_pend.cold_start_prior_chunk)
+                # Still borrows normal on-disk exact-cwd CLI prior independently.
+                self.assertTrue(snap_pend.prior_hotwords_used)
+                self.assertIn("DynamicCoworkSecretController", snap_pend.hotwords)
+            finally:
+                tracker.close()
+
+    def test_round1_path_display_conflict_cross_root_sandbox_uri_host_and_audit_sid(self) -> None:
+        from agent_voice_input.workspace_claude import (
+            _extract_cowork_folders_detailed,
+            resolve_claude_desktop_session_by_title,
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            home = tmp / "home"
+            repo = home / "repos" / "r1-alpha"
+            dup_a = home / "repos" / "a" / "shared"
+            dup_b = home / "repos" / "b" / "shared"
+            user_outputs = home / "repos" / "outputs"
+            for d in (repo, dup_a, dup_b, user_outputs):
+                d.mkdir(parents=True)
+            cowork_acct = (
+                home / "Library" / "Application Support" / "Claude" / "local-agent-mode-sessions" / "org1" / "acct1"
+            )
+            cowork_3p_acct = (
+                home / "Library" / "Application Support" / "Claude-3p" / "local-agent-mode-sessions" / "org2" / "acct2"
+            )
+            cowork_acct.mkdir(parents=True)
+            cowork_3p_acct.mkdir(parents=True)
+            env = {"HOME": str(home), "WSL_DISTRO_NAME": "", "WSL_INTEROP": ""}
+            canon_repo = os.path.realpath(str(repo))
+
+            # P1 #1: list[Mapping] path vs display cross-conflict (exact path & unique basename)
+            v1, u1, nl1, mal1 = _extract_cowork_folders_detailed(
+                [str(repo)],
+                [{"path": str(repo), "kind": "local"}, {"display": str(repo), "kind": "remote"}],
+                home=home,
+                wsl=False,
+                env=env,
+            )
+            self.assertEqual((v1, nl1, mal1), ((), (), True))
+            self.assertEqual(len(u1), 1)
+
+            v2, u2, nl2, mal2 = _extract_cowork_folders_detailed(
+                [str(repo)],
+                [{"path": str(repo), "kind": "local"}, {"display": repo.name, "kind": "remote"}],
+                home=home,
+                wsl=False,
+                env=env,
+            )
+            self.assertEqual((v2, nl2, mal2), ((), (), True))
+            self.assertEqual(len(u2), 1)
+
+            # Consistent path + display still passes; duplicate basename with one unmatched still resolves cleanly
+            v_ok, u_ok, nl_ok, mal_ok = _extract_cowork_folders_detailed(
+                [str(repo)],
+                [{"path": str(repo), "kind": "local"}, {"display": repo.name, "kind": "local"}],
+                home=home,
+                wsl=False,
+                env=env,
+            )
+            self.assertEqual((v_ok, u_ok, nl_ok, mal_ok), ((canon_repo,), (), (), False))
+
+            v_dup, u_dup, nl_dup, mal_dup = _extract_cowork_folders_detailed(
+                [str(dup_a), str(dup_b)],
+                [{"path": str(dup_a), "kind": "local"}, {"display": "shared", "kind": "remote"}],
+                home=home,
+                wsl=False,
+                env=env,
+            )
+            self.assertEqual((v_dup, u_dup, mal_dup), ((os.path.realpath(str(dup_a)),), (), False))
+            self.assertEqual(len(nl_dup), 1)
+
+            # Round 2 P1: duplicate path or path + file:// URI alias must not hide display basename conflict
+            repo_uri = repo.as_uri()
+            for alias_label, alias_folders in (
+                ("dup_path", [str(repo), str(repo)]),
+                ("path_and_file_uri", [str(repo), repo_uri]),
+            ):
+                va, ua, nla, mala = _extract_cowork_folders_detailed(
+                    alias_folders,
+                    [{"display": str(repo), "kind": "local"}, {"display": repo.name, "kind": "remote"}],
+                    home=home,
+                    wsl=False,
+                    env=env,
+                )
+                self.assertEqual((va, nla, mala), ((), (), True), alias_label)
+                self.assertEqual(len(ua), 1, alias_label)
+
+            # Consistent basename display with path + file:// URI alias still resolves cleanly
+            va_ok, ua_ok, nla_ok, mala_ok = _extract_cowork_folders_detailed(
+                [str(repo), repo_uri],
+                [{"display": repo.name, "kind": "local"}],
+                home=home,
+                wsl=False,
+                env=env,
+            )
+            self.assertEqual((va_ok, ua_ok, nla_ok, mala_ok), ((canon_repo,), (), (), False))
+
+            # Truly distinct directories sharing a basename keep ambiguity / conflict fail-safe
+            v_amb, u_amb, nl_amb, mal_amb = _extract_cowork_folders_detailed(
+                [str(dup_a), str(dup_b)],
+                [{"display": "shared", "kind": "local"}],
+                home=home,
+                wsl=False,
+                env=env,
+            )
+            self.assertEqual((v_amb, nl_amb, mal_amb), ((), (), True))
+            self.assertEqual(len(u_amb), 2)
+
+            v_amb2, u_amb2, nl_amb2, mal_amb2 = _extract_cowork_folders_detailed(
+                [str(dup_a), str(dup_b)],
+                [
+                    {"display": str(dup_a), "kind": "local"},
+                    {"display": str(dup_b), "kind": "local"},
+                    {"display": "shared", "kind": "remote"},
+                ],
+                home=home,
+                wsl=False,
+                env=env,
+            )
+            self.assertEqual((v_amb2, nl_amb2, mal_amb2), ((), (), True))
+            self.assertEqual(len(u_amb2), 2)
+
+            # End-to-end: path + file:// URI alias with conflicting display basename denies prior borrow
+            raw_p1_alias = "5555ee01-0000-4000-8000-000000000001"
+            cli_p1_alias = "e5000011-5555-4555-8555-555555555555"
+            self._mk_cowork(
+                cowork_acct,
+                raw_p1_alias,
+                cli_p1_alias,
+                "Path Alias Display Conflict",
+                folders=[str(repo), repo_uri],
+                folder_kinds=[{"display": str(repo), "kind": "local"}, {"display": repo.name, "kind": "remote"}],
+            )
+            m_p1_alias = resolve_claude_desktop_session_by_title(
+                "Path Alias Display Conflict - Claude",
+                page_url=f"app://localhost/cowork/local_{raw_p1_alias}",
+                home=home,
+                wsl=False,
+                env=env,
+            )
+            assert m_p1_alias is not None
+            self.assertEqual((m_p1_alias.cwd, m_p1_alias.cold_start_prior_eligible), ("", False))
+
+            # End-to-end single-account and dual-account disambiguation on path/display conflict
+            raw_p1 = "5555eeee-0000-4000-8000-000000000001"
+            cli_p1 = "e5000001-5555-4555-8555-555555555555"
+            self._mk_cowork(
+                cowork_acct,
+                raw_p1,
+                cli_p1,
+                "Path Display Conflict",
+                folders=[str(repo)],
+                folder_kinds=[{"path": str(repo), "kind": "local"}, {"display": str(repo), "kind": "remote"}],
+            )
+            m_p1 = resolve_claude_desktop_session_by_title(
+                "Path Display Conflict - Claude",
+                page_url=f"app://localhost/cowork/local_{raw_p1}",
+                home=home,
+                wsl=False,
+                env=env,
+            )
+            assert m_p1 is not None
+            self.assertEqual((m_p1.cwd, m_p1.cold_start_prior_eligible), ("", False))
+
+            raw_p1_dual = "5555eeee-0000-4000-8000-000000000002"
+            cli_p1_dual = "e5000002-5555-4555-8555-555555555555"
+            self._mk_cowork(
+                cowork_acct,
+                raw_p1_dual,
+                cli_p1_dual,
+                "Path Display Dual",
+                folders=[str(repo)],
+                folder_kinds=[{"path": str(repo), "kind": "local"}],
+            )
+            self._mk_cowork(
+                cowork_3p_acct,
+                raw_p1_dual,
+                cli_p1_dual,
+                "Path Display Dual",
+                folders=[str(repo)],
+                folder_kinds=[{"path": str(repo), "kind": "local"}, {"display": str(repo), "kind": "remote"}],
+                last_activity=1795446999000,
+            )
+            self.assertIsNone(
+                resolve_claude_desktop_session_by_title(
+                    "Path Display Dual - Claude",
+                    page_url=f"app://localhost/cowork/local_{raw_p1_dual}",
+                    home=home,
+                    wsl=False,
+                    env=env,
+                )
+            )
+
+            # P2 #3: Cross-account Cowork sandbox root check (Claude-3p wins but folder is inside Claude root sandbox)
+            raw_sb = "5555eeee-0000-4000-8000-000000000003"
+            cli_sb = "e5000003-5555-4555-8555-555555555555"
+            claude_sandbox_outputs = cowork_acct / raw_sb[:8] / "outputs"
+            claude_sandbox_outputs.mkdir(parents=True, exist_ok=True)
+            self._mk_cowork(
+                cowork_acct,
+                raw_sb,
+                cli_sb,
+                "Cross Root Sandbox",
+                folders=[str(claude_sandbox_outputs)],
+                folder_kinds=["local"],
+                last_activity=1795446000000,
+            )
+            self._mk_cowork(
+                cowork_3p_acct,
+                raw_sb,
+                cli_sb,
+                "Cross Root Sandbox",
+                folders=[str(claude_sandbox_outputs)],
+                folder_kinds=["local"],
+                last_activity=1795446999000,  # Claude-3p wins max()
+            )
+            m_sb = resolve_claude_desktop_session_by_title(
+                "Cross Root Sandbox - Claude",
+                page_url=f"app://localhost/cowork/local_{raw_sb}",
+                home=home,
+                wsl=False,
+                env=env,
+            )
+            assert m_sb is not None
+            self.assertEqual((m_sb.cwd, m_sb.cold_start_prior_eligible), ("", False))
+
+            # Legitimate user project literally named "outputs" outside both roots stays eligible
+            raw_uout = "5555eeee-0000-4000-8000-000000000004"
+            cli_uout = "e5000004-5555-4555-8555-555555555555"
+            self._mk_cowork(
+                cowork_3p_acct,
+                raw_uout,
+                cli_uout,
+                "User Outputs 3P",
+                folders=[str(user_outputs)],
+                folder_kinds=["local"],
+            )
+            m_uout = resolve_claude_desktop_session_by_title(
+                "User Outputs 3P - Claude",
+                page_url=f"app://localhost/cowork/local_{raw_uout}",
+                home=home,
+                wsl=False,
+                env=env,
+            )
+            assert m_uout is not None
+            self.assertEqual(
+                (m_uout.cwd, m_uout.cold_start_prior_eligible),
+                (os.path.realpath(str(user_outputs)), True),
+            )
+
+            # P2 #4: Non-local / unresolved URI host info preserved across dual-account disambiguation
+            _, u_ha, _, _ = _extract_cowork_folders_detailed(
+                ["file://hostA/shared"], None, home=home, wsl=False, env=env
+            )
+            _, u_hb, _, _ = _extract_cowork_folders_detailed(
+                ["file://hostB/shared"], None, home=home, wsl=False, env=env
+            )
+            self.assertNotEqual(u_ha, u_hb)
+            self.assertIn("hosta", u_ha[0])
+            self.assertIn("hostb", u_hb[0])
+
+            for label, raw_uri, f_a, f_b, kinds in (
+                (
+                    "file_unresolved",
+                    "5555eeee-0000-4000-8000-000000000005",
+                    ["file://hostA/shared"],
+                    ["file://hostB/shared"],
+                    None,
+                ),
+                (
+                    "file_non_local",
+                    "5555eeee-0000-4000-8000-000000000006",
+                    ["file://hostA/shared"],
+                    ["file://hostB/shared"],
+                    ["remote"],
+                ),
+                (
+                    "ssh_non_local",
+                    "5555eeee-0000-4000-8000-000000000007",
+                    ["ssh://hostA/shared"],
+                    ["ssh://hostB/shared"],
+                    ["remote"],
+                ),
+            ):
+                cli_uri = f"e500000{raw_uri[-1]}-5555-4555-8555-555555555555"
+                self._mk_cowork(
+                    cowork_acct,
+                    raw_uri,
+                    cli_uri,
+                    f"URI Host {label}",
+                    folders=f_a,
+                    folder_kinds=kinds,
+                    last_activity=1795446000000,
+                )
+                self._mk_cowork(
+                    cowork_3p_acct,
+                    raw_uri,
+                    cli_uri,
+                    f"URI Host {label}",
+                    folders=f_b,
+                    folder_kinds=kinds,
+                    last_activity=1795446999000,
+                )
+                self.assertIsNone(
+                    resolve_claude_desktop_session_by_title(
+                        f"URI Host {label} - Claude",
+                        page_url=f"app://localhost/cowork/local_{raw_uri}",
+                        home=home,
+                        wsl=False,
+                        env=env,
+                    ),
+                    label,
+                )
+
+            # P2 #5: Multi-account missing cliSessionId relying on audit.jsonl verifies actual SID consistency
+            # Each case uses a distinct 8-char SID prefix so sandbox directories never collide.
+            raw_aud_diff = "5555ee11-0000-4000-8000-000000000008"
+            self._mk_cowork(
+                cowork_acct,
+                raw_aud_diff,
+                "",
+                "Audit SID Diff",
+                folders=[str(repo)],
+                folder_kinds=["local"],
+                last_activity=1795446000000,
+                audit_sid="f1000001-6666-4666-8666-666666666666",
+            )
+            self._mk_cowork(
+                cowork_3p_acct,
+                raw_aud_diff,
+                "",
+                "Audit SID Diff",
+                folders=[str(repo)],
+                folder_kinds=["local"],
+                last_activity=1795446999000,
+                audit_sid="f2000002-6666-4666-8666-666666666666",
+            )
+            self.assertIsNone(
+                resolve_claude_desktop_session_by_title(
+                    "Audit SID Diff - Claude",
+                    page_url=f"app://localhost/cowork/local_{raw_aud_diff}",
+                    home=home,
+                    wsl=False,
+                    env=env,
+                )
+            )
+
+            # Missing audit.jsonl on one candidate -> cannot confirm consistency -> fail closed
+            raw_aud_miss = "5555ee22-0000-4000-8000-000000000009"
+            sdir_aud_miss = self._mk_cowork(
+                cowork_acct,
+                raw_aud_miss,
+                "",
+                "Audit SID Missing",
+                folders=[str(repo)],
+                folder_kinds=["local"],
+                last_activity=1795446000000,
+                audit_sid=None,
+            )
+            self._mk_cowork(
+                cowork_3p_acct,
+                raw_aud_miss,
+                "",
+                "Audit SID Missing",
+                folders=[str(repo)],
+                folder_kinds=["local"],
+                last_activity=1795446999000,
+                audit_sid="f3000003-6666-4666-8666-666666666666",
+            )
+            self.assertFalse((sdir_aud_miss / "audit.jsonl").exists())
+            self.assertIsNone(
+                resolve_claude_desktop_session_by_title(
+                    "Audit SID Missing - Claude",
+                    page_url=f"app://localhost/cowork/local_{raw_aud_miss}",
+                    home=home,
+                    wsl=False,
+                    env=env,
+                )
+            )
+
+            # Positive control: both accounts missing cliSessionId but audit.jsonl actual SIDs match -> binds cleanly
+            raw_aud_same = "5555ee33-0000-4000-8000-00000000000a"
+            same_actual_sid = "f4000004-6666-4666-8666-666666666666"
+            self._mk_cowork(
+                cowork_acct,
+                raw_aud_same,
+                "",
+                "Audit SID Same",
+                folders=[str(repo)],
+                folder_kinds=["local"],
+                last_activity=1795446000000,
+                audit_sid=same_actual_sid,
+            )
+            self._mk_cowork(
+                cowork_3p_acct,
+                raw_aud_same,
+                "",
+                "Audit SID Same",
+                folders=[str(repo)],
+                folder_kinds=["local"],
+                last_activity=1795446999000,
+                audit_sid=same_actual_sid,
+            )
+            m_aud_same = resolve_claude_desktop_session_by_title(
+                "Audit SID Same - Claude",
+                page_url=f"app://localhost/cowork/local_{raw_aud_same}",
+                home=home,
+                wsl=False,
+                env=env,
+            )
+            assert m_aud_same is not None
+            self.assertEqual(m_aud_same.session_id, same_actual_sid)
+            self.assertEqual(m_aud_same.cwd, canon_repo)
+            self.assertTrue(m_aud_same.cold_start_prior_eligible)
+
+            # Round 2 P2: partial missing cliSessionId (Claude has cliSessionId=X, Claude-3p lacks it)
+            raw_aud_part_same = "5555ee44-0000-4000-8000-00000000000b"
+            part_sid_x = "f5000005-6666-4666-8666-666666666666"
+            self._mk_cowork(
+                cowork_acct,
+                raw_aud_part_same,
+                part_sid_x,
+                "Audit Partial Same",
+                folders=[str(repo)],
+                folder_kinds=["local"],
+                last_activity=1795446000000,
+            )
+            self._mk_cowork(
+                cowork_3p_acct,
+                raw_aud_part_same,
+                "",
+                "Audit Partial Same",
+                folders=[str(repo)],
+                folder_kinds=["local"],
+                last_activity=1795446999000,
+                audit_sid=part_sid_x,
+            )
+            m_aud_part_same = resolve_claude_desktop_session_by_title(
+                "Audit Partial Same - Claude",
+                page_url=f"app://localhost/cowork/local_{raw_aud_part_same}",
+                home=home,
+                wsl=False,
+                env=env,
+            )
+            assert m_aud_part_same is not None
+            self.assertEqual(m_aud_part_same.session_id, part_sid_x)
+            self.assertEqual(m_aud_part_same.cwd, canon_repo)
+            self.assertTrue(m_aud_part_same.cold_start_prior_eligible)
+
+            raw_aud_part_diff = "5555ee55-0000-4000-8000-00000000000c"
+            part_sid_y = "f6000006-6666-4666-8666-666666666666"
+            self._mk_cowork(
+                cowork_acct,
+                raw_aud_part_diff,
+                part_sid_x,
+                "Audit Partial Diff",
+                folders=[str(repo)],
+                folder_kinds=["local"],
+                last_activity=1795446000000,
+            )
+            self._mk_cowork(
+                cowork_3p_acct,
+                raw_aud_part_diff,
+                "",
+                "Audit Partial Diff",
+                folders=[str(repo)],
+                folder_kinds=["local"],
+                last_activity=1795446999000,
+                audit_sid=part_sid_y,
+            )
+            self.assertIsNone(
+                resolve_claude_desktop_session_by_title(
+                    "Audit Partial Diff - Claude",
+                    page_url=f"app://localhost/cowork/local_{raw_aud_part_diff}",
+                    home=home,
+                    wsl=False,
+                    env=env,
+                )
+            )
+
+            raw_aud_part_miss = "5555ee66-0000-4000-8000-00000000000d"
+            self._mk_cowork(
+                cowork_acct,
+                raw_aud_part_miss,
+                part_sid_x,
+                "Audit Partial Missing",
+                folders=[str(repo)],
+                folder_kinds=["local"],
+                last_activity=1795446000000,
+            )
+            sdir_part_miss = self._mk_cowork(
+                cowork_3p_acct,
+                raw_aud_part_miss,
+                "",
+                "Audit Partial Missing",
+                folders=[str(repo)],
+                folder_kinds=["local"],
+                last_activity=1795446999000,
+                audit_sid=None,
+            )
+            self.assertFalse((sdir_part_miss / "audit.jsonl").exists())
+            self.assertIsNone(
+                resolve_claude_desktop_session_by_title(
+                    "Audit Partial Missing - Claude",
+                    page_url=f"app://localhost/cowork/local_{raw_aud_part_miss}",
+                    home=home,
+                    wsl=False,
+                    env=env,
+                )
+            )
+
+    def test_round1_stage2_delayed_read_respects_snapshot_prior_eligibility(self) -> None:
+        from agent_voice_input.llm_common import AsrContext
+        from agent_voice_input.daemon_pipeline import _Stage1State, _build_refine_kwargs
+        from agent_voice_input.platform_common import ForegroundWindow
+        from agent_voice_input.refiner_core import (
+            attach_single_hop_context,
+            build_refiner_request_blocks,
+        )
+        from agent_voice_input.workspace_claude import resolve_claude_desktop_session_by_title
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            home = tmp / "home"
+            repo = home / "repos" / "stage2-interleave"
+            repo.mkdir(parents=True)
+            cowork_acct = (
+                home / "Library" / "Application Support" / "Claude" / "local-agent-mode-sessions" / "org1" / "acct1"
+            )
+            cowork_acct.mkdir(parents=True)
+            env = {"HOME": str(home), "WSL_DISTRO_NAME": "", "WSL_INTEROP": ""}
+            now = time.time()
+            canon_repo = os.path.realpath(str(repo))
+            cfg = Config(refiner=RefinerConfig(cold_start_fallback="auto", include_git_status=False))
+
+            _write_claude_jsonl(
+                home,
+                str(repo),
+                "cli-stage2-interleave-prior",
+                _make_rich_turns("InterleaveStage2Secret", pairs=2, pad_chars=1000),
+                mtime=now - 30,
+            )
+
+            raw_sid = "6666ffff-0000-4000-8000-000000000001"
+            cli_sid = "f6000001-6666-4666-8666-666666666666"
+            tracker = SessionTracker(home_dir=home, proc_root=None, env=env, cold_start_fallback="auto")
+            try:
+                # Utterance 1: local + remote -> snapshot is NOT prior-eligible (same cwd retained).
+                self._mk_cowork(
+                    cowork_acct,
+                    raw_sid,
+                    cli_sid,
+                    "Interleave Cowork",
+                    folders=[str(repo), "/cloud/shared-drive"],
+                    folder_kinds=["local", "remote"],
+                    meta_mtime=now + 1,
+                )
+                m1 = resolve_claude_desktop_session_by_title(
+                    "Interleave Cowork - Claude",
+                    page_url=f"app://localhost/cowork/local_{raw_sid}",
+                    home=home,
+                    wsl=False,
+                    env=env,
+                )
+                assert m1 is not None
+                self.assertEqual((m1.cwd, m1.cold_start_prior_eligible), (canon_repo, False))
+                snap1 = tracker.sync_ide_session(m1, include_git_info=False)
+                self.assertFalse(snap1.cold_start_prior_eligible)
+                self.assertFalse(snap1.prior_hotwords_used)
+
+                # Utterance 2: same SID & same cwd upgrades to pure local -> attaches prior on shared state.
+                self._mk_cowork(
+                    cowork_acct,
+                    raw_sid,
+                    cli_sid,
+                    "Interleave Cowork",
+                    folders=[str(repo)],
+                    folder_kinds=["local"],
+                    meta_mtime=now + 2,
+                )
+                m2 = resolve_claude_desktop_session_by_title(
+                    "Interleave Cowork - Claude",
+                    page_url=f"app://localhost/cowork/local_{raw_sid}",
+                    home=home,
+                    wsl=False,
+                    env=env,
+                )
+                assert m2 is not None
+                self.assertEqual((m2.cwd, m2.cold_start_prior_eligible), (canon_repo, True))
+                snap2 = tracker.sync_ide_session(m2, include_git_info=False)
+                self.assertTrue(snap2.cold_start_prior_eligible)
+                self.assertTrue(snap2.prior_hotwords_used)
+                st_shared = tracker.get_state(snap2.session_key)
+                assert st_shared is not None
+                self.assertTrue(st_shared.cold_start_prior_eligible)
+                self.assertIn("InterleaveStage2SecretController", st_shared.cold_start_prior_chunk)
+
+                win = ForegroundWindow(title="Interleave Cowork - Claude", process="Claude", bundle_id="com.anthropic.claudefordesktop")
+                t0 = time.monotonic()
+                st1 = _Stage1State(t_total0=t0, win=win, snap=snap1, eff_mode="agent", workspace_cwd=snap1.match.cwd)
+                st2 = _Stage1State(t_total0=t0, win=win, snap=snap2, eff_mode="agent", workspace_cwd=snap2.match.cwd)
+
+                # Delayed Stage 2 build for Utterance 1 MUST NOT inject <prior_session_reference> (both normal & isolated).
+                for iso in (False, True):
+                    kw1 = _build_refine_kwargs(st1, tracker=tracker, isolate_refiner_session=iso)
+                    blocks1, _ = build_refiner_request_blocks(
+                        cfg,
+                        "draft one",
+                        session_key=kw1["session_key"],
+                        tracker=kw1["tracker"],
+                        workspace_cwd=kw1["workspace_cwd"],
+                        mode=kw1["mode"],
+                    )
+                    self.assertFalse(
+                        any(b.startswith("<prior_session_reference") for b in blocks1),
+                        f"iso={iso}",
+                    )
+                    self.assertFalse(
+                        any("InterleaveStage2SecretController" in b for b in blocks1),
+                        f"iso={iso}",
+                    )
+
+                # Single-hop context attachment with snap1 eligibility MUST also omit prior.
+                sh_ctx1 = attach_single_hop_context(
+                    cfg,
+                    AsrContext(),
+                    tracker=tracker,
+                    session_key=snap1.state_key,
+                    mode="agent",
+                    workspace_cwd=snap1.match.cwd,
+                    allow_prior=snap1.cold_start_prior_eligible,
+                )
+                self.assertFalse(
+                    any(b.startswith("<prior_session_reference") for b in sh_ctx1.context_blocks)
+                )
+
+                # Utterance 2 Stage 2 build MUST still receive the attached prior cleanly.
+                kw2 = _build_refine_kwargs(st2, tracker=tracker)
+                blocks2, _ = build_refiner_request_blocks(
+                    cfg,
+                    "draft two",
+                    session_key=kw2["session_key"],
+                    tracker=kw2["tracker"],
+                    workspace_cwd=kw2["workspace_cwd"],
+                    mode=kw2["mode"],
+                )
+                self.assertTrue(blocks2 and blocks2[0].startswith("<prior_session_reference"))
+                self.assertIn("InterleaveStage2SecretController", blocks2[0])
+
+                # Reverse check: subsequent downgrade on shared state also blocks an earlier eligible snapshot.
+                snap3 = tracker.sync_ide_session(m1, include_git_info=False)
+                self.assertFalse(snap3.cold_start_prior_eligible)
+                kw2_after_down = _build_refine_kwargs(st2, tracker=tracker)
+                blocks2_after, _ = build_refiner_request_blocks(
+                    cfg,
+                    "draft two late",
+                    session_key=kw2_after_down["session_key"],
+                    tracker=kw2_after_down["tracker"],
+                    workspace_cwd=kw2_after_down["workspace_cwd"],
+                    mode=kw2_after_down["mode"],
+                )
+                self.assertFalse(
+                    any(b.startswith("<prior_session_reference") for b in blocks2_after)
+                )
+            finally:
+                tracker.close()
+
+
 if __name__ == "__main__":
     unittest.main()

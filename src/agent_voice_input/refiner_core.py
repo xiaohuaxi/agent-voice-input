@@ -403,12 +403,16 @@ def build_refiner_context_chunks(
     fallback_context: str = "",
     workspace_cwd: str = "",
     unbound_prior_chunk: str = "",
+    allow_prior: bool | None = None,
     optional_deadline: float | None = None,
     cancel_token: Any = None,
 ) -> tuple[list[str], str]:
     max_chars = max(0, int(cfg.refiner.context_max_chars))
     include_git = bool(cfg.refiner.include_git_status)
-    allow_prior = (cfg.refiner.cold_start_fallback or "auto").strip().lower() == "auto"
+    eff_allow_prior = (
+        (cfg.refiner.cold_start_fallback or "auto").strip().lower() == "auto"
+        and (True if allow_prior is None else bool(allow_prior))
+    )
     prior_chunk = ""
     raw_chunks: list[str] = []
     git_ctx = ""
@@ -426,7 +430,7 @@ def build_refiner_context_chunks(
                 ctx_kw["deadline"] = optional_deadline
                 ctx_kw["cancel_token"] = cancel_token
             prior_chunk, raw_chunks, git_ctx = with_prior_fn(
-                session_key, **ctx_kw, allow_prior=allow_prior
+                session_key, **ctx_kw, allow_prior=eff_allow_prior
             )
         else:
             get_ctx_fn = tracker.get_refiner_context
@@ -441,7 +445,7 @@ def build_refiner_context_chunks(
         not prior_chunk
         and not session_key
         and not has_bound_session
-        and allow_prior
+        and eff_allow_prior
         and max_chars > 0
         and unbound_prior_chunk
     ):
@@ -482,6 +486,7 @@ def attach_single_hop_context(
     workspace_cwd: str = "",
     vocabulary_hints: str = "",
     unbound_prior_chunk: str = "",
+    allow_prior: bool | None = None,
     optional_deadline: float | None = None,
     cancel_token: Any = None,
 ) -> AsrContext:
@@ -507,6 +512,7 @@ def attach_single_hop_context(
         fallback_context=base_ctx.dialog_text,
         workspace_cwd=workspace_cwd,
         unbound_prior_chunk=unbound_prior_chunk,
+        allow_prior=allow_prior,
         optional_deadline=optional_deadline,
         cancel_token=cancel_token,
     )

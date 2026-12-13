@@ -90,6 +90,7 @@ class SessionSnapshot:
     hotwords: tuple[str, ...]
     byte_offset: int
     prior_hotwords_used: bool = False
+    cold_start_prior_eligible: bool = True
 
     @property
     def session_key(self) -> str:

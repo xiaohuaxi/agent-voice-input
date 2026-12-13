@@ -496,11 +496,18 @@ def _raise_if_cancelled(
 
 
 class _IsolatedSessionTrackerView:
-    """Read-only tracker view mapping empty ``session_key`` lookups to a fixed snapshot key."""
+    """Read-only tracker view optionally binding a fixed snapshot key and/or gating prior reads."""
 
-    def __init__(self, inner: SessionTracker, bound_session_key: str) -> None:
+    def __init__(
+        self,
+        inner: SessionTracker,
+        bound_session_key: str,
+        *,
+        allow_prior: bool = True,
+    ) -> None:
         self._inner = inner
         self._bound_session_key = bound_session_key
+        self._allow_prior = bool(allow_prior)
 
     @property
     def has_bound_session(self) -> bool:
@@ -510,6 +517,8 @@ class _IsolatedSessionTrackerView:
         return session_key or self._bound_session_key
 
     def get_refiner_context_with_prior(self, session_key: str, *args: Any, **kwargs: Any) -> Any:
+        if not self._allow_prior:
+            kwargs = {**kwargs, "allow_prior": False}
         fn = getattr(self._inner, "get_refiner_context_with_prior", None)
         if callable(fn):
             return fn(self._eff_key(session_key), *args, **kwargs)
@@ -1839,6 +1848,7 @@ def _resolve_stage1_context(
             workspace_cwd=st.workspace_cwd,
             vocabulary_hints=st.vocabulary_hints,
             unbound_prior_chunk=st.unbound_prior_chunk,
+            allow_prior=(st.snap.cold_start_prior_eligible if st.snap is not None else None),
             optional_deadline=stage1_opt_dl,
             cancel_token=eff_cancel,
         )
@@ -2133,12 +2143,19 @@ def _build_refine_kwargs(
     ref_session_key = "" if (isolate_refiner_session or is_ephemeral_ws) else real_skey
     ref_tracker: Any = tracker
     ref_workspace_cwd = st.workspace_cwd
+    snap_prior_eligible = True if st.snap is None else bool(st.snap.cold_start_prior_eligible)
     if (isolate_refiner_session or is_ephemeral_ws) and real_skey:
         # Deliberate exception: pass empty session_key so stateful refiners (e.g. AgyRefiner)
         # run statelessly without sharing/evicting ACP threads while keeping real st.snap context.
-        ref_tracker = _IsolatedSessionTrackerView(tracker, real_skey)
+        ref_tracker = _IsolatedSessionTrackerView(
+            tracker,
+            real_skey,
+            allow_prior=snap_prior_eligible,
+        )
         if not ref_workspace_cwd and st.snap is not None and st.snap.match.cwd:
             ref_workspace_cwd = st.snap.match.cwd
+    elif not snap_prior_eligible and tracker is not None:
+        ref_tracker = _IsolatedSessionTrackerView(tracker, "", allow_prior=False)
     if (
         st.eff_mode == "general"
         and not isolate_refiner_session
@@ -2159,7 +2176,7 @@ def _build_refine_kwargs(
         refine_kw["vocabulary_hints"] = st.vocabulary_hints
     if st.tail_vocabulary:
         refine_kw["tail_vocabulary"] = st.tail_vocabulary
-    if st.unbound_prior_chunk:
+    if st.unbound_prior_chunk and snap_prior_eligible:
         refine_kw["unbound_prior_chunk"] = st.unbound_prior_chunk
     if (
         st.eff_mode == "general"
@@ -2605,6 +2622,7 @@ def run_probe_route_request(
             fallback_context=st.asr_ctx_dialog,
             workspace_cwd=st.workspace_cwd,
             unbound_prior_chunk=st.unbound_prior_chunk,
+            allow_prior=(st.snap.cold_start_prior_eligible if st.snap is not None else None),
         )
         if any(b.startswith("<prior_session_reference") for b in ctx_blocks):
             st.ctx_fallback = "prior_session"

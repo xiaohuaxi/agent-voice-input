@@ -497,30 +497,95 @@ def _extract_kind_str(val: Any) -> str:
     return ""
 
 
-def _extract_cowork_folders(
+def _is_non_local_uri(raw: str) -> bool:
+    s = (raw or "").strip()
+    if not s or "://" not in s:
+        return False
+    try:
+        parsed = urllib.parse.urlsplit(s)
+    except ValueError:
+        return True
+    scheme = (parsed.scheme or "").lower()
+    if not scheme:
+        return False
+    if scheme == "file":
+        netloc = (parsed.netloc or "").strip().lower()
+        return bool(netloc and netloc != "localhost")
+    return True
+
+
+def _normalize_cowork_folder_sig(raw: str, *, wsl: bool) -> str:
+    """Normalize a Cowork folder path/URI while preserving host info on non-local URIs."""
+    s = (raw or "").strip()
+    if not s or "\x00" in s:
+        return s
+    if _is_non_local_uri(s):
+        try:
+            parsed = urllib.parse.urlsplit(s)
+        except ValueError:
+            return s.rstrip("/") if len(s) > 1 else s
+        scheme = (parsed.scheme or "").lower()
+        netloc = parsed.netloc or ""
+        if "@" in netloc:
+            user_part, host_part = netloc.rsplit("@", 1)
+            norm_netloc = f"{user_part}@{host_part.lower()}"
+        else:
+            norm_netloc = netloc.lower()
+        norm_path = urllib.parse.unquote(parsed.path or "")
+        if len(norm_path) > 1:
+            norm_path = norm_path.rstrip("/")
+        return urllib.parse.urlunsplit(
+            (scheme, norm_netloc, norm_path, parsed.query, parsed.fragment)
+        )
+    return _normalize_cwd(s, wsl=wsl) or s
+
+
+def _cowork_folder_basename(raw: str, norm: str) -> str:
+    target = norm or raw
+    if "://" in target:
+        try:
+            target = urllib.parse.urlsplit(target).path or ""
+        except ValueError:
+            return ""
+    return os.path.basename(target.rstrip("/\\"))
+
+
+def _extract_cowork_folders_detailed(
     raw_folders: Any,
     raw_kinds: Any,
     *,
     home: Path,
     wsl: bool,
     env: Mapping[str, str] | None = None,
-) -> tuple[tuple[str, ...], tuple[str, ...]]:
-    """Extract ``(valid_local_folders, unresolved_raw_folders)`` from Cowork metadata.
+) -> tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...], bool]:
+    """Extract ``(valid_local_folders, unresolved_raw_folders, non_local_raw_folders, has_malformed)``.
 
     Never reads internal sandbox ``cwd``. Resolves ``resolvedFolderKinds`` by explicit path
-    keys first, then unambiguous display matching, and uses positional indexing only for
-    same-length pure-string lists; when ``resolvedFolderKinds`` is present but cannot be
-    safely interpreted, keeps the session fail-safe with empty local folders while preserving
-    raw paths for conflict disambiguation.
+    keys first (cross-checked against matching display entries), then unambiguous display
+    matching, and uses positional indexing only for same-length pure-string lists; when
+    ``resolvedFolderKinds`` is present but cannot be safely interpreted (including normalized
+    path key or path/display kind conflicts), fails safe with empty local folders,
+    ``has_malformed=True``, and host-preserving folder signatures for conflict disambiguation.
     """
+    if raw_folders is None:
+        return (), (), (), False
     if not isinstance(raw_folders, list):
-        return (), ()
-    selected = [f.strip() for f in raw_folders if isinstance(f, str) and f.strip()]
+        return (), (), (), True
+    selected: list[str] = []
+    has_malformed = False
+    for item in raw_folders:
+        if isinstance(item, str) and item.strip():
+            selected.append(item.strip())
+        else:
+            has_malformed = True
     if not selected:
-        return (), ()
+        return (), (), (), has_malformed
 
-    all_raw_unresolved = tuple(dict.fromkeys(_normalize_cwd(f, wsl=wsl) or f for f in selected))
+    all_raw_unresolved = tuple(
+        dict.fromkeys(_normalize_cowork_folder_sig(f, wsl=wsl) for f in selected)
+    )
     local_selected: list[str] = []
+    non_local_selected: list[str] = []
 
     if raw_kinds is None:
         local_selected = list(selected)
@@ -528,41 +593,53 @@ def _extract_cowork_folders(
         kind_map: dict[str, str] = {}
         for k, v in raw_kinds.items():
             if not isinstance(k, str) or not k.strip():
-                continue
+                return (), all_raw_unresolved, (), True
             k_str = k.strip()
             k_kind = _extract_kind_str(v)
             if not k_kind:
-                return (), all_raw_unresolved
+                return (), all_raw_unresolved, (), True
+            if k_str in kind_map and kind_map[k_str] != k_kind:
+                return (), all_raw_unresolved, (), True
             kind_map[k_str] = k_kind
-            norm_k = _normalize_cwd(k_str, wsl=wsl)
+            norm_k = _normalize_cowork_folder_sig(k_str, wsl=wsl)
             if norm_k:
+                if norm_k in kind_map and kind_map[norm_k] != k_kind:
+                    return (), all_raw_unresolved, (), True
                 kind_map[norm_k] = k_kind
         for f_str in selected:
-            norm_f = _normalize_cwd(f_str, wsl=wsl)
-            kind = kind_map.get(f_str) or (kind_map.get(norm_f) if norm_f else "")
+            norm_f = _normalize_cowork_folder_sig(f_str, wsl=wsl)
+            exact_kind = kind_map.get(f_str, "")
+            norm_kind = kind_map.get(norm_f, "") if norm_f else ""
+            if exact_kind and norm_kind and exact_kind != norm_kind:
+                return (), all_raw_unresolved, (), True
+            kind = exact_kind or norm_kind
             if not kind:
-                return (), all_raw_unresolved
+                return (), all_raw_unresolved, (), True
             if kind == "local":
                 local_selected.append(f_str)
+            else:
+                non_local_selected.append(f_str)
     elif isinstance(raw_kinds, list):
         if not raw_kinds:
-            return (), all_raw_unresolved
+            return (), all_raw_unresolved, (), True
         if all(isinstance(x, str) for x in raw_kinds):
-            if len(raw_kinds) != len(selected):
-                return (), all_raw_unresolved
+            if len(raw_kinds) != len(selected) or has_malformed:
+                return (), all_raw_unresolved, (), True
             for f_str, raw_k in zip(selected, raw_kinds):
                 kind = raw_k.strip().lower()
                 if not kind:
-                    return (), all_raw_unresolved
+                    return (), all_raw_unresolved, (), True
                 if kind == "local":
                     local_selected.append(f_str)
+                else:
+                    non_local_selected.append(f_str)
         elif all(isinstance(x, Mapping) for x in raw_kinds):
             explicit_path_map: dict[str, str] = {}
             display_map: dict[str, str] = {}
             for item in raw_kinds:
                 k_kind = _extract_kind_str(item)
                 if not k_kind:
-                    return (), all_raw_unresolved
+                    return (), all_raw_unresolved, (), True
                 p_val = ""
                 for pkey in ("path", "folderPath", "folder_path", "realPath", "uri"):
                     rv = item.get(pkey)
@@ -571,51 +648,110 @@ def _extract_cowork_folders(
                         break
                 if p_val:
                     if p_val in explicit_path_map and explicit_path_map[p_val] != k_kind:
-                        return (), all_raw_unresolved
+                        return (), all_raw_unresolved, (), True
                     explicit_path_map[p_val] = k_kind
-                    norm_p = _normalize_cwd(p_val, wsl=wsl)
+                    norm_p = _normalize_cowork_folder_sig(p_val, wsl=wsl)
                     if norm_p:
                         if norm_p in explicit_path_map and explicit_path_map[norm_p] != k_kind:
-                            return (), all_raw_unresolved
+                            return (), all_raw_unresolved, (), True
                         explicit_path_map[norm_p] = k_kind
                 else:
                     disp = str(item.get("display") or "").strip()
                     if not disp:
-                        return (), all_raw_unresolved
+                        return (), all_raw_unresolved, (), True
                     if disp in display_map and display_map[disp] != k_kind:
-                        return (), all_raw_unresolved
+                        return (), all_raw_unresolved, (), True
                     display_map[disp] = k_kind
+                    norm_d = _normalize_cowork_folder_sig(disp, wsl=wsl)
+                    if norm_d:
+                        if norm_d in display_map and display_map[norm_d] != k_kind:
+                            return (), all_raw_unresolved, (), True
+                        display_map[norm_d] = k_kind
 
+            all_norms = [_normalize_cowork_folder_sig(f, wsl=wsl) for f in selected]
+            all_basenames = [
+                _cowork_folder_basename(f, norm_f) for f, norm_f in zip(selected, all_norms)
+            ]
+            all_bname_ids: dict[str, set[str]] = {}
+            for f_str, norm_f, bname in zip(selected, all_norms, all_basenames):
+                if bname:
+                    all_bname_ids.setdefault(bname, set()).add(norm_f or f_str)
             resolved_kinds: list[str] = [""] * len(selected)
-            unmatched: list[tuple[int, str]] = []
-            for idx, f_str in enumerate(selected):
-                norm_f = _normalize_cwd(f_str, wsl=wsl)
-                kind = explicit_path_map.get(f_str) or (
-                    explicit_path_map.get(norm_f) if norm_f else ""
-                )
+            matched_indices: list[tuple[int, str, str, str]] = []
+            unmatched: list[tuple[int, str, str, str]] = []
+            for idx, (f_str, norm_f, bname) in enumerate(zip(selected, all_norms, all_basenames)):
+                exact_kind = explicit_path_map.get(f_str, "")
+                norm_kind = explicit_path_map.get(norm_f, "") if norm_f else ""
+                if exact_kind and norm_kind and exact_kind != norm_kind:
+                    return (), all_raw_unresolved, (), True
+                kind = exact_kind or norm_kind
                 if kind:
                     resolved_kinds[idx] = kind
+                    matched_indices.append((idx, f_str, norm_f, bname))
                 else:
-                    unmatched.append((idx, f_str))
+                    unmatched.append((idx, f_str, norm_f, bname))
+
+            # Cross-check explicit-path matches against display entries that can refer to them.
+            for idx, f_str, norm_f, bname in matched_indices:
+                kind = resolved_kinds[idx]
+                disp_exact = display_map.get(f_str, "")
+                disp_norm = display_map.get(norm_f, "") if norm_f else ""
+                if disp_exact and disp_exact != kind:
+                    return (), all_raw_unresolved, (), True
+                if disp_norm and disp_norm != kind:
+                    return (), all_raw_unresolved, (), True
+                if bname and len(all_bname_ids.get(bname, ())) == 1:
+                    disp_bname = display_map.get(bname, "")
+                    if disp_bname and disp_bname != kind:
+                        return (), all_raw_unresolved, (), True
 
             if unmatched:
-                rem_basenames = [os.path.basename(f.rstrip("/\\")) for _, f in unmatched]
-                dup_basenames = {b for b in rem_basenames if b and rem_basenames.count(b) > 1}
-                for (idx, f_str), bname in zip(unmatched, rem_basenames):
-                    kind = display_map.get(f_str, "")
-                    if not kind and bname and bname not in dup_basenames:
-                        kind = display_map.get(bname, "")
+                rem_bname_ids: dict[str, set[str]] = {}
+                for _, f_str, norm_f, bname in unmatched:
+                    if bname:
+                        rem_bname_ids.setdefault(bname, set()).add(norm_f or f_str)
+                dup_basenames = {b for b, fids in rem_bname_ids.items() if len(fids) > 1}
+                for idx, f_str, norm_f, bname in unmatched:
+                    disp_exact = display_map.get(f_str, "")
+                    disp_norm = display_map.get(norm_f, "") if norm_f else ""
+                    if disp_exact and disp_norm and disp_exact != disp_norm:
+                        return (), all_raw_unresolved, (), True
+                    disp_path = disp_exact or disp_norm
+                    disp_bname = (
+                        display_map.get(bname, "")
+                        if (bname and bname not in dup_basenames)
+                        else ""
+                    )
+                    if (
+                        disp_path
+                        and disp_bname
+                        and disp_path != disp_bname
+                        and len(all_bname_ids.get(bname, ())) == 1
+                    ):
+                        return (), all_raw_unresolved, (), True
+                    kind = disp_path or disp_bname
                     if not kind:
-                        return (), all_raw_unresolved
+                        return (), all_raw_unresolved, (), True
                     resolved_kinds[idx] = kind
+
+            resolved_kinds_by_bname: dict[str, set[str]] = {}
+            for bname, kind in zip(all_basenames, resolved_kinds):
+                if bname and kind:
+                    resolved_kinds_by_bname.setdefault(bname, set()).add(kind)
+            for bname, rkinds in resolved_kinds_by_bname.items():
+                disp_bname = display_map.get(bname, "")
+                if disp_bname and disp_bname not in rkinds:
+                    return (), all_raw_unresolved, (), True
 
             for f_str, kind in zip(selected, resolved_kinds):
                 if kind == "local":
                     local_selected.append(f_str)
+                else:
+                    non_local_selected.append(f_str)
         else:
-            return (), all_raw_unresolved
+            return (), all_raw_unresolved, (), True
     else:
-        return (), all_raw_unresolved
+        return (), all_raw_unresolved, (), True
 
     valid: list[str] = []
     unresolved: list[str] = []
@@ -625,10 +761,32 @@ def _extract_cowork_folders(
             if safe_dir not in valid:
                 valid.append(safe_dir)
         else:
-            norm_u = _normalize_cwd(f_str, wsl=wsl) or f_str
+            norm_u = _normalize_cowork_folder_sig(f_str, wsl=wsl)
             if norm_u not in unresolved:
                 unresolved.append(norm_u)
-    return tuple(valid), tuple(unresolved)
+    non_local_raw = tuple(
+        dict.fromkeys(_normalize_cowork_folder_sig(f, wsl=wsl) for f in non_local_selected)
+    )
+    return tuple(valid), tuple(unresolved), non_local_raw, has_malformed
+
+
+def _extract_cowork_folders(
+    raw_folders: Any,
+    raw_kinds: Any,
+    *,
+    home: Path,
+    wsl: bool,
+    env: Mapping[str, str] | None = None,
+) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """Extract ``(valid_local_folders, unresolved_raw_folders)`` from Cowork metadata."""
+    valid, unresolved, _, _ = _extract_cowork_folders_detailed(
+        raw_folders,
+        raw_kinds,
+        home=home,
+        wsl=wsl,
+        env=env,
+    )
+    return valid, unresolved
 
 
 def _resolve_claude_desktop_cowork_transcript(
@@ -756,40 +914,118 @@ def _finalize_claude_cowork_candidates(
 ) -> SessionMatch | None:
     if not pool:
         return None
-    cowork_cands: list[tuple[_ClaudeMetaSummary, bool, tuple[str, ...]]] = []
-    distinct_identities: set[str] = set()
-    distinct_folder_sigs: set[tuple[frozenset[str], frozenset[str]]] = set()
+    cowork_cands: list[
+        tuple[
+            _ClaudeMetaSummary,
+            bool,
+            tuple[str, ...],
+            tuple[str, ...],
+            tuple[str, ...],
+            bool,
+        ]
+    ] = []
+    present_cli_sids: set[str] = set()
+    has_missing_cli_sid = False
+    distinct_folder_sigs: set[
+        tuple[frozenset[str], frozenset[str], frozenset[str], bool]
+    ] = set()
     for summary, is_exact in pool:
-        valid_folders, unresolved_raw = _extract_cowork_folders(
-            summary.user_selected_folders,
-            summary.resolved_folder_kinds,
-            home=home,
-            wsl=wsl,
-            env=env,
+        valid_folders, unresolved_raw, non_local_raw, has_malformed = (
+            _extract_cowork_folders_detailed(
+                summary.user_selected_folders,
+                summary.resolved_folder_kinds,
+                home=home,
+                wsl=wsl,
+                env=env,
+            )
         )
-        sid_id = (summary.cli_session_id or summary.session_id).strip().lower()
-        if not sid_id:
-            return None
-        distinct_identities.add(sid_id)
-        distinct_folder_sigs.add((frozenset(valid_folders), frozenset(unresolved_raw)))
-        cowork_cands.append((summary, is_exact, valid_folders))
-    if len(distinct_identities) != 1 or len(distinct_folder_sigs) != 1:
+        cli_sid = summary.cli_session_id.strip()
+        if cli_sid:
+            present_cli_sids.add(cli_sid.lower())
+        else:
+            if not summary.session_id.strip():
+                return None
+            has_missing_cli_sid = True
+        distinct_folder_sigs.add(
+            (
+                frozenset(valid_folders),
+                frozenset(unresolved_raw),
+                frozenset(non_local_raw),
+                has_malformed,
+            )
+        )
+        cowork_cands.append(
+            (
+                summary,
+                is_exact,
+                valid_folders,
+                unresolved_raw,
+                non_local_raw,
+                has_malformed,
+            )
+        )
+    if len(distinct_folder_sigs) != 1 or len(present_cli_sids) > 1:
         return None
 
-    chosen_summary, _, chosen_folders = max(
-        cowork_cands,
-        key=lambda item: (
-            1 if item[1] else 0,
-            item[0].last_activity_ts,
-            item[0].created_ts,
-            item[0].meta_mtime,
+    chosen_idx = max(
+        range(len(cowork_cands)),
+        key=lambda i: (
+            1 if cowork_cands[i][1] else 0,
+            cowork_cands[i][0].last_activity_ts,
+            cowork_cands[i][0].created_ts,
+            cowork_cands[i][0].meta_mtime,
         ),
     )
-    resolved_cowork = _resolve_claude_desktop_cowork_transcript(chosen_summary, wsl=wsl)
-    if resolved_cowork is None:
-        return None
+    (
+        chosen_summary,
+        _,
+        chosen_folders,
+        chosen_unresolved,
+        chosen_non_local,
+        chosen_has_malformed,
+    ) = cowork_cands[chosen_idx]
+    if len(cowork_cands) > 1 and has_missing_cli_sid:
+        resolved_all: list[tuple[Path, os.stat_result, str]] = []
+        actual_sids: set[str] = set()
+        for item in cowork_cands:
+            res = _resolve_claude_desktop_cowork_transcript(item[0], wsl=wsl)
+            if res is None:
+                return None
+            eff_s = res[2].strip().lower()
+            if not eff_s:
+                return None
+            actual_sids.add(eff_s)
+            resolved_all.append(res)
+        if len(actual_sids) != 1:
+            return None
+        resolved_cowork = resolved_all[chosen_idx]
+    else:
+        resolved_cowork = _resolve_claude_desktop_cowork_transcript(chosen_summary, wsl=wsl)
+        if resolved_cowork is None:
+            return None
     tp_path, tp_stat, eff_sid = resolved_cowork
-    eff_cwd = chosen_folders[0] if len(chosen_folders) == 1 else ""
+    sandbox_roots: list[Path] = [
+        *(root / "local-agent-mode-sessions" for root in _iter_claude_desktop_roots(home)),
+        *(item[0].base_dir for item in cowork_cands),
+    ]
+    in_sandbox = bool(
+        len(chosen_folders) == 1
+        and any(
+            _is_path_under_dir(Path(chosen_folders[0]), sroot, wsl=wsl)
+            for sroot in sandbox_roots
+        )
+    )
+    eff_cwd = (
+        chosen_folders[0]
+        if (
+            len(chosen_folders) == 1
+            and not chosen_unresolved
+            and not chosen_has_malformed
+            and not in_sandbox
+        )
+        else ""
+    )
+    cold_start_prior_eligible = bool(eff_cwd) and not chosen_non_local
     return SessionMatch(
         cli="claude",
         session_id=eff_sid,
@@ -797,6 +1033,7 @@ def _finalize_claude_cowork_candidates(
         cwd=eff_cwd,
         matched_by="claude_desktop_cowork",
         jsonl_mtime=tp_stat.st_mtime,
+        cold_start_prior_eligible=cold_start_prior_eligible,
     )
 
 

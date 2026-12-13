@@ -4853,6 +4853,7 @@ class SessionTracker:
                     )
                     else []
                 )
+                rem_prior_eligible = bool(state.cold_start_prior_eligible)
                 resolved_match = SessionMatch(
                     cli=state.cli,
                     session_id=state.session_id,
@@ -4886,6 +4887,7 @@ class SessionTracker:
             hotwords=merged_hw,
             byte_offset=0,
             prior_hotwords_used=bool(prior_hw),
+            cold_start_prior_eligible=rem_prior_eligible,
         )
 
     def _sync_resolved_match(
@@ -4907,9 +4909,8 @@ class SessionTracker:
         need_prior_discovery = False
         authoritative_cwd = eff_match.matched_by in _AUTHORITATIVE_DESKTOP_MATCHED_BY
         match_prior_eligible = bool(eff_match.cold_start_prior_eligible)
-        allow_cold_start_prior = match_prior_eligible and eff_match.matched_by not in (
-            "claude_desktop_cowork",
-            GROKBOT_MATCHED_BY,
+        allow_cold_start_prior = (
+            match_prior_eligible and eff_match.matched_by != GROKBOT_MATCHED_BY
         )
         prior_scope = "agy_ide" if eff_match.matched_by in ("ide_brain", "ide_db_title") else "cli"
         with self._lock:
@@ -4930,6 +4931,10 @@ class SessionTracker:
                     hotwords=(),
                     byte_offset=state.byte_offset if state is not None else 0,
                     prior_hotwords_used=False,
+                    cold_start_prior_eligible=bool(
+                        allow_cold_start_prior
+                        and (state.cold_start_prior_eligible if state is not None else True)
+                    ),
                 )
             if state is None:
                 state = SessionState(
@@ -5142,7 +5147,7 @@ class SessionTracker:
                             if cur_st.matched_by in _AUTHORITATIVE_DESKTOP_MATCHED_BY
                             else (not cur_canon or cur_canon == target_canon_cwd)
                         )
-                        if cwd_still_matches:
+                        if cwd_still_matches and cur_st.cold_start_prior_eligible:
                             if want_prior_hotwords and not cur_st.cold_start_prior_hotwords_checked:
                                 if discovered_hw:
                                     cur_st.cold_start_prior_hotwords = discovered_hw
@@ -5194,10 +5199,15 @@ class SessionTracker:
                 cur_st = self._states.get(state_key)
                 if cur_st is not None:
                     self._touch_state_locked(state_key)
+                snap_prior_eligible = bool(
+                    allow_cold_start_prior
+                    and (cur_st.cold_start_prior_eligible if cur_st is not None else False)
+                )
                 prior_hw = (
                     list(cur_st.cold_start_prior_hotwords)
                     if (
                         cur_st is not None
+                        and cur_st.cold_start_prior_eligible
                         and allow_cold_start_prior
                         and eff_fb != "off"
                         and bool(target_canon_cwd)
@@ -5258,6 +5268,7 @@ class SessionTracker:
             hotwords=merged_hw,
             byte_offset=boff,
             prior_hotwords_used=bool(prior_hw),
+            cold_start_prior_eligible=snap_prior_eligible,
         )
 
     def sync_ide_session(
