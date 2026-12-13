@@ -121,10 +121,11 @@ Bridge protocols, OS-specific capture/hotkey/HUD implementations, clipboard inva
 - **Single Clipboard Writer**: When `mac_shim` (`paste_clip`) or `win_shim` is online, the shim exclusively owns clipboard writes/restores — Python never runs a competing `pbcopy` on the hot path.
 - **Focus / Modifier Fallback & Deferred Auto-Paste**: Focus drift or held modifiers skip paste and write speech persistently, accumulating consecutive unpasted items in `_batch_unpasted_clips` (`\n\n`-joined) until next clipboard paste or `idle`. When `[delivery].deferred_paste_timeout_sec > 0` on macOS, single-utterance `focus_changed` fallbacks from single-instance Ghostty or macOS `tmux` bind the shim's atomic `clipboard_seq` and `_shim_instance_id`, poll lightweight `deferred_probe` (zero `CGWindowList` off-app, zero `AXTitle` off-window, zero AppleScript), and deliver once via `deferred_paste_direct()` (Ghostty `input text` or `tmux paste-buffer`, never `Cmd+V`) after input release and 350 ms quiet settle.
 - **No Blind Overwrite**: On `shim_paste_unconfirmed` or `tmux_paste_unconfirmed` (timeout/EOF after send), Python never retries paste or overwrites the clipboard; it returns `pasted=False, clipboard=False` so the daemon stashes WAV in `failed/`.
+- **Explicit Clipboard Non-Goals**: Under rare conflicts (hung RDP/Office promised pasteboard, oversized payloads, or concurrent user copy during read), prioritize no hang/crash, no wrong-window paste, speech priority, and never overwriting fresh user content with stale snapshots—simply skip restore rather than adding recapture loops, multi-slot streaming worker pools, or post-write two-phase rollback.
 
 ## 6. Packaging & Verification Sync Points
 
-- **Package Data Sync** (whenever adding/renaming `win_shim.ps1`, `win_shim/*.cs`, or `mac_shim/*.swift`):
+- **Package Data Sync & Runtime Lookup** (bundled native bridge sources `win_shim.ps1`, `win_shim/*.cs`, and `mac_shim/*.swift` are located at runtime via `Path(__file__).resolve().with_name(...)`; whenever adding/renaming them, sync):
   - `pyproject.toml` (`[tool.setuptools.package-data]`) and `MANIFEST.in`.
   - `control_ipc.py` (`compute_package_build_id`) so daemon drift detection covers new bridge files.
   - `scripts/check_package.py` (`CORE_WHEEL_ENTRIES`, `CORE_SDIST_SUFFIXES`, and strict 7-bit ASCII check on Windows shims).

@@ -132,7 +132,7 @@ python3 .agents/skills/voice-eval/scripts/regress_matrix.py \
 
 ## 桌面 GUI 真·端到端验收清单（Computer Use / 人工共用）
 
-1. 安全与审批前置：在 macOS 本机由支持 Computer Use 的 Agent 执行时，先加载 `computer-use-resilience` 再加载 `computer-use`，遵守本地输入中断保护，绝不绕过系统权限弹窗或锁屏（macOS 锁屏后 WindowServer 不暴露窗口，直接中止并等待解锁）。
+1. 安全与审批前置：执行桌面 GUI 实机操作前，按全局规范先加载 `computer-use-guidelines`（Codex 本机 Mac 再依次加载 `computer-use-resilience` 与 `computer-use`），遵守本地输入中断保护，绝不绕过系统权限弹窗或锁屏（macOS 锁屏后 WindowServer 不暴露窗口，直接中止并等待解锁）；避免与并行修改工作区源码的任务争用中间态。
 2. 切窗与应用边界：已知安全禁控应用为 `Ghostty` 与 `com.openai.codex`（ChatGPT/Codex 桌面端）；切普通目标桌面应用（如 Claude Desktop、Antigravity）优先用 `open -a` 配合 `fg_window` 核实前台后，再由 Computer Use 操作应用内视图与输入框。
 3. 先完结非 GUI 检查：先运行 `python3 .agents/skills/voice-eval/scripts/regress_matrix.py --probe-real-clis --live-daemon`（默认 dry-run，不触碰桌面剪贴板与输入框），确认离线矩阵、本机存储兼容、主守护进程 `shim_ok`、真机焦点采集及无本地诊断日志污染的云端链路全部通过。
 4. 真·端到端桌面落字验收：将目标桌面 App 切到前台并点进输入框，执行 `--deliver-live` 时必须配 `--expect-app <bundle_id或应用名>` 锁定预期目标应用（如 `python3 .agents/skills/voice-eval/scripts/regress_matrix.py --no-matrix --live-daemon --deliver-live --expect-app com.anthropic.claudefordesktop --delay-sec 2 --json`，本地终端核对合成句落字时可附加 `--show-text`），逐项核对输入框实际落字与返回 JSON 中的 `routing.mode`、`routing.session_key_masked`、`pasted` 与 `reasoning_tokens == 0`。

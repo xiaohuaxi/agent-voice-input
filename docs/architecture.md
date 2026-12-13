@@ -117,15 +117,15 @@ Global Hotkey / CLI IPC (`control.sock`: toggle | rec_start | rec_stop | cancel)
   - `tmux`, `xclip`, `xdotool`, `wl-copy`, `gdbus`, `gsettings` (Linux): delivery, HUD, and shortcuts.
 
 ### Trust Boundary, Privacy & Storage Layout
-- **Single-user desktop model**: Defend cross-trust inputs (OSC 2 titles, HTTP responses, SSH probe JSON) and enforce other-UID privacy (`0700` dirs, `0600` files, `O_NOFOLLOW`).
+- **Single-user desktop model**: Defend cross-trust inputs (OSC 2 titles, HTTP responses, SSH probe JSON), validate `config.toml` syntax/ranges, and enforce other-UID privacy on managed private runtime/audio dirs (`0700`) and credential/state/audio files (`0600`, `O_NOFOLLOW`, atomic writes).
 - **Non-goals**: No anti-tamper lockouts against same-UID local processes.
-- **Env compatibility**: Preserve `nvm`/`fnm`/Homebrew non-interactive `PATH`, macOS system symlinks, and inherited `setgid`/`sticky` bits.
+- **Env compatibility**: Preserve `nvm`/`fnm`/Homebrew non-interactive `PATH`, macOS system symlinks, inherited `setgid`/`sticky` bits, enterprise/team subscription accounts, and nullable upstream fields.
 - **Zero-prose telemetry**: `redact_secrets` scrubs logs, exceptions, `status`, and `diag.jsonl`. Never write speech prose, session context, or hotword terms into `status`, `daemon.log`, or `diag.jsonl`.
 - **App dir** (`~/.agent-voice-input` / `AGENT_VOICE_INPUT_HOME`):
-  - `config.toml`, `.env`, `hotwords/personal.txt`.
-  - Opt-in `[archive]` (both flags default `false`):
-    - `audio/<id>.mp3` (`audio_max_count=1000`, `0` disables pruning).
-    - `transcripts/YYYY-MM.jsonl` (14-field transcript schema only).
+  - `config.toml`, `.env`, `hotwords/personal.txt` (when `init` targets `<app_dir>` and no `.gitignore` exists yet, it creates a default `.gitignore` covering `audio/` and `transcripts/`; external config paths do not create `.gitignore`, and pre-existing user `.gitignore` files are left unmodified).
+  - Opt-in `[archive]` (`archive.save_audio` and `archive.save_transcripts` both default `false`, controlled independently):
+    - `audio/<id>.mp3` (`audio_max_count=1000`, `0` disables pruning; falls back to `.m4a` / `.wav` if `ffmpeg` or MP3 encoding fails).
+    - `transcripts/YYYY-MM.jsonl` (strict 14-field transcript schema only; details in `docs/architecture/daemon-and-pipeline.md` §5).
 - **Runtime dir** (`get_runtime_dir()` / `AGENT_VOICE_INPUT_RUNTIME_DIR`, `0700`):
   - `daemon.lock`, `daemon.pid`, `control.sock`, `daemon.log` (+ `.1`), `diag.jsonl` (<=256 KB).
   - `failed/*.wav` (`0600`, 24h TTL, max 10) for recoverable post-capture errors and in-pipeline cancels.
@@ -136,8 +136,8 @@ Global Hotkey / CLI IPC (`control.sock`: toggle | rec_start | rec_stop | cancel)
   - `_ShimWriter` owns native shim stdin writes and close.
   - macOS `PasteboardGuard` writes/restores strictly on `DispatchQueue.main`.
 - **Atomic writes**: Persistent state, configs, hotwords, caches, and `failed/` WAVs write a same-dir `0600` temp file then atomically `os.replace` (or `os.link` + unlink).
-- **Config vs env vars**: Keep user knobs in `config.toml`; do not mirror every setting to `AGENT_VOICE_INPUT_*`.
-  - Env vars are reserved for credentials (`CREDENTIAL_ENV_ORDER`, suffix form first, legacy prefix aliases second), bootstrap paths, and low-level hooks.
+- **Config vs env vars**: Keep user knobs in `config.toml` (and required CLI flags); do not mirror every setting to `AGENT_VOICE_INPUT_*`.
+  - Env vars are reserved for provider credentials (`CREDENTIAL_ENV_ORDER`, suffix form first, legacy prefix aliases second), bootstrap paths (`AGENT_VOICE_INPUT_HOME`, `AGENT_VOICE_INPUT_CONFIG`, `AGENT_VOICE_INPUT_RUNTIME_DIR`), platform cache override (`AGENT_VOICE_INPUT_CACHE_DIR`), and low-level process coordination/diagnostic hooks.
 - **Redlines**:
   - Refiners run strictly tool-free text-only.
   - Never enable Fast mode (`service_tier="fast"` or indirect equivalents).
@@ -165,6 +165,7 @@ Global Hotkey / CLI IPC (`control.sock`: toggle | rec_start | rec_stop | cancel)
 | Refiner prompts, context chunking, prefix cache reuse, Responses/Codex/`agy` refiner, single-hop ASR | `docs/architecture/refiner-and-caching.md` |
 | Personal hotwords, suppress rules, provider quotas/budgeting, AI-driven incremental review | `docs/architecture/hotwords.md` |
 | Agent-assisted installation, onboarding, and environment setup | `docs/agent-setup.md` |
+| Offline test commands, coverage/mock policy, macOS/WSL2/Linux live verification, packaging & CI matrix (`docs_only`) | `docs/verification.md` |
 | Coverage tiers, branch/statement thresholds, and parallel test runner (`--require-branch` / `--no-coverage`) | `scripts/check_coverage.py` |
 
 ## Fast Verification Entrypoints
