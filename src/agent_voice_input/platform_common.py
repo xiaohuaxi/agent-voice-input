@@ -29,10 +29,12 @@ from .hud import (
 
 @dataclass(frozen=True)
 class ForegroundWindow:
+    # Core cross-platform foreground identity (compared by foreground_identity_matches).
     hwnd: int = 0
     process: str = ""
     title: str = ""
     bundle_id: str = ""
+    # Terminal, process, accessibility, and workspace metadata (platform-specific subset).
     surface_id: str = ""
     tty: str = ""
     cwd: str = ""
@@ -41,10 +43,11 @@ class ForegroundWindow:
     tmux_socket: str = ""
     tmux_pane: str = ""
     document: str = ""
-    page_url: str = ""
+    page_url: str = ""  # Also part of foreground_identity_matches (e.g. Claude Desktop).
+    # Cross-platform fail-closed / ambiguity guards (orthogonal; both may be True simultaneously).
     origin_drifted: bool = False
     tty_ambiguous: bool = False
-    # macOS multi-instance Ghostty metadata (not part of foreground_identity_matches).
+    # macOS multi-instance terminal & title-provenance flags (not part of foreground_identity_matches).
     # app_instances == 0 means unknown (no shim / legacy probe).
     # ghostty_window_fallback is granted locally only after verified not_frontmost + live recheck.
     app_instances: int = 0
