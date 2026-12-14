@@ -1,4 +1,4 @@
-"""CLI entrypoint for agent-voice-input (init, integrate, hotkey, daemon, start, restart, stop, status, toggle, cancel, once, retry, hotwords, doctor, diagnose, key-test, session-hook)."""
+"""CLI entrypoint for agent-voice-input (init, auth, integrate, hotkey, daemon, start, restart, stop, status, toggle, cancel, once, retry, hotwords, doctor, diagnose, key-test, session-hook)."""
 from __future__ import annotations
 
 import argparse, json, locale, os, shlex, socket, sys
@@ -120,6 +120,118 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_false",
         dest="setup_hotkey",
         help="Skip native Linux GNOME/KDE/tmux shortcut setup prompts during init",
+    )
+    p_auth = sub.add_parser(
+        "auth",
+        help="Manage ChatGPT subscription OAuth sign-in (login, status, logout)",
+    )
+    p_auth.add_argument(
+        "--config",
+        default=argparse.SUPPRESS,
+        help="Path to config.toml or config.json",
+    )
+    auth_sub = p_auth.add_subparsers(dest="auth_action", required=True)
+    p_auth_login = auth_sub.add_parser(
+        "login",
+        help="Sign in with ChatGPT for Stage 2 voice transcript refinement",
+    )
+    p_auth_login.add_argument(
+        "provider",
+        nargs="?",
+        default=None,
+        help="OAuth provider (default: chatgpt; alias: codex)",
+    )
+    p_auth_login.add_argument(
+        "--config",
+        default=argparse.SUPPRESS,
+        help="Path to config.toml or config.json",
+    )
+    p_auth_login.add_argument(
+        "--profile",
+        default="default",
+        help="Auth profile name (default: default)",
+    )
+    p_auth_login.add_argument(
+        "--new-account",
+        action="store_true",
+        default=False,
+        help="Register a fresh OAuth client for a new account or workspace",
+    )
+    p_auth_login.add_argument(
+        "--no-browser",
+        action="store_true",
+        default=False,
+        help="Do not open a browser automatically; print the sign-in URL and accept pasted callback URLs",
+    )
+    p_auth_login.add_argument(
+        "--port",
+        type=int,
+        default=0,
+        help="Local 127.0.0.1 callback port (default: 0 for auto; or 1024-65535)",
+    )
+    p_auth_login.add_argument(
+        "--timeout",
+        type=float,
+        default=300.0,
+        help="Maximum seconds to wait for authorization callback (default: 300)",
+    )
+    p_auth_status = auth_sub.add_parser(
+        "status",
+        help="Show offline redacted authentication status (zero network calls)",
+    )
+    p_auth_status.add_argument(
+        "provider",
+        nargs="?",
+        default=None,
+        help="OAuth provider (default: chatgpt; alias: codex)",
+    )
+    p_auth_status.add_argument(
+        "--config",
+        default=argparse.SUPPRESS,
+        help="Path to config.toml or config.json",
+    )
+    p_auth_status.add_argument(
+        "--profile",
+        default=None,
+        help="Specific profile to inspect (default: active profile)",
+    )
+    p_auth_status.add_argument(
+        "--json",
+        action="store_true",
+        dest="as_json",
+        help="Emit redacted machine-readable JSON output",
+    )
+    p_auth_logout = auth_sub.add_parser(
+        "logout",
+        help="Sign out locally and best-effort revoke remote tokens",
+    )
+    p_auth_logout.add_argument(
+        "provider",
+        nargs="?",
+        default=None,
+        help="OAuth provider (default: chatgpt; alias: codex)",
+    )
+    p_auth_logout.add_argument(
+        "--config",
+        default=argparse.SUPPRESS,
+        help="Path to config.toml or config.json",
+    )
+    p_auth_logout.add_argument(
+        "--profile",
+        default=None,
+        help="Specific profile to sign out (default: active profile)",
+    )
+    p_auth_logout.add_argument(
+        "--forget-client",
+        action="store_true",
+        default=False,
+        help="Also delete the stored OAuth client registration for this profile",
+    )
+    p_auth_logout.add_argument(
+        "--json",
+        action="store_true",
+        dest="as_json",
+        help="Emit redacted machine-readable JSON output",
     )
     p_hk = sub.add_parser(
         "hotkey",
@@ -1009,6 +1121,10 @@ def main(argv: list[str] | None = None) -> int:
     from .config import ConfigError, get_runtime_dir, load_config, load_env_files, redact_secrets
     from .control_ipc import DaemonAlreadyRunningError
 
+    if args.subcmd == "auth":
+        from .cli_auth import _cmd_auth
+
+        return _cmd_auth(args, env=dict(os.environ))
     if args.subcmd == "integrate":
         from .cli_setup import _cmd_integrate
 

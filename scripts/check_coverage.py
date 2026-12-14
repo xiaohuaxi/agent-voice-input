@@ -110,6 +110,7 @@ TIER_3_MODULES: tuple[str, ...] = (
     "refiner",
     "_entry",
     "cli_common",
+    "cli_auth",
     "cli_ping",
     "cli_hotwords",
     "cli_doctor",
