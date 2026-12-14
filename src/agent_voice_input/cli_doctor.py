@@ -101,17 +101,6 @@ def _cred_label(item: Any, placeholder_keys: Collection[str] = ()) -> str:
     return f"OK (via {item.source_env})"
 
 
-def _check_codex_model(model: str, env: dict[str, str]) -> str:
-    from .config import read_codex_models_cache
-
-    status, slugs = read_codex_models_cache(env)
-    if status == "missing":
-        return "models_cache.json not found"
-    if status != "ok":
-        return "unreadable models_cache.json"
-    return "present in models_cache.json" if model in slugs else f"NOT in models_cache.json ({model})"
-
-
 def _is_macos_modifier_hotkey(raw_key: str) -> bool:
     k = (raw_key or "RControl").strip().lower() or "rcontrol"
     return k in _MACOS_MODIFIER_HOTKEYS
@@ -957,17 +946,9 @@ def _is_alternative_provider_placeholder(
     placeholder_keys: frozenset[str],
 ) -> bool:
     """Return True when an alternative provider's effective credentials rely on a .env template placeholder."""
+    _ = env
     if not placeholder_keys:
         return False
-    if stage == "refiner" and provider == "codex":
-        from .config import detect_codex_local_auth
-
-        codex_mode, codex_src = detect_codex_local_auth(env)
-        return (
-            codex_mode == "api_key"
-            and codex_src == "env"
-            and "OPENAI_API_KEY" in placeholder_keys
-        )
     return _stage_placeholder_key(stage, provider, cfg, creds, placeholder_keys) is not None
 
 
@@ -1013,15 +994,6 @@ def _is_alternative_provider_invalid(
     env: Mapping[str, str],
 ) -> bool:
     """Return True when an alternative provider's effective credentials contain invalid characters."""
-    from .config import detect_codex_local_auth, find_invalid_credential_reason
-
-    if stage == "refiner" and provider == "codex":
-        codex_mode, codex_src = detect_codex_local_auth(env)
-        return (
-            codex_mode == "api_key"
-            and codex_src == "env"
-            and find_invalid_credential_reason(str(env.get("OPENAI_API_KEY") or "")) is not None
-        )
     return (
         _stage_invalid_credential(stage, provider, cfg, creds, env, use_custom_env=False)
         is not None
@@ -1072,14 +1044,14 @@ def _sync_doctor_pipeline_placeholders(st: _DoctorState) -> None:
     if st.ref_placeholder_key:
         ref_info["ready"] = False
         raw_ref_reason = str(ref_info.get("reason") or "")
-        if raw_ref_reason.startswith(("auto priority (", "auto fallback to Codex API key")):
+        if raw_ref_reason.startswith("auto priority ("):
             ref_info["reason"] = f"placeholder key in .env: {st.ref_placeholder_key}"
         elif "placeholder key" not in raw_ref_reason:
             ref_info["reason"] = f"{raw_ref_reason}; placeholder key in .env: {st.ref_placeholder_key}"
     elif st.ref_invalid_key is not None:
         ref_info["ready"] = False
         raw_ref_reason = str(ref_info.get("reason") or "")
-        if raw_ref_reason.startswith(("auto priority (", "auto fallback to Codex API key")):
+        if raw_ref_reason.startswith("auto priority ("):
             ref_info["reason"] = f"invalid key: {st.ref_invalid_key[0]}"
         elif "invalid key" not in raw_ref_reason:
             ref_info["reason"] = f"{raw_ref_reason}; invalid key: {st.ref_invalid_key[0]}"
@@ -1499,9 +1471,8 @@ def _doctor_check_remote_ssh(st: _DoctorState) -> None:
 
 
 def _doctor_check_refiner(st: _DoctorState) -> None:
-    from .config import find_agy_bin, find_codex_bin
+    from .config import find_agy_bin, inspect_chatgpt_oauth_status
     from .llm_common import _missing_key_hint
-    from .refiner_responses import inspect_codex_auth_status
 
     cfg = st.cfg
     ref_info = st.pipeline["refiner"]
@@ -1525,77 +1496,70 @@ def _doctor_check_refiner(st: _DoctorState) -> None:
     if raw_ref_prov == "auto" and st.resolved_ref_prov == "off":
         st.emit(
             "[refiner]   WARN auto -> off (no Stage 2 credentials set; raw Stage 1 ASR draft will be delivered. "
-            "Optional fix: set DEEPSEEK_API_KEY / DASHSCOPE_API_KEY or run 'codex login')"
+            "Optional fix: run 'agent-voice-input auth login' or set DEEPSEEK_API_KEY / DASHSCOPE_API_KEY)"
         )
         _emit_doctor_pipeline(st)
         return
-    if st.resolved_ref_prov == "codex":
+    if st.resolved_ref_prov == "chatgpt":
         eff_ref_api = str(ref_info["api"])
         eff_ref_effort = _format_effort_display(
-            str(ref_info["effort"]), cfg.refiner.has_explicit_effort("codex")
+            str(ref_info["effort"]), cfg.refiner.has_explicit_effort("chatgpt")
         )
         st.eff_ref_model = str(ref_info["model"])
-        prov_disp = "auto -> codex" if raw_ref_prov == "auto" else "codex"
-        ref_ph_key = st.ref_placeholder_key
-        if ref_ph_key:
-            ref_info["ready"] = False
-            st.mark_failed("refiner")
-            st.emit(
-                f"[refiner]   FAIL (PLACEHOLDER KEY) {prov_disp} (model={st.eff_ref_model}, "
-                f"api={eff_ref_api}, effort={eff_ref_effort}{extra_tag})"
-            )
-            _emit_doctor_pipeline(st)
-            return
-        if st.ref_invalid_key is not None:
-            inv_var, inv_rsn = st.ref_invalid_key
-            ref_info["ready"] = False
-            st.mark_failed("refiner")
-            st.emit(
-                f"[refiner]   FAIL (INVALID KEY) {prov_disp} (model={st.eff_ref_model}, "
-                f"api={eff_ref_api}, effort={eff_ref_effort}{extra_tag})"
-            )
-            if st.asr_invalid_key is None or st.asr_invalid_key[0] != inv_var:
-                env_path = _display_env_file_path(st.env, config_path=cfg.config_path or None)
-                st.emit(f"[keys]      FAIL {inv_var} {inv_rsn}")
-                st.emit_fix(
-                    f"fix {inv_var} in {env_path} or your shell environment (remove smart/curly quotes or whitespace and paste a plain ASCII API key)"
-                )
-            _emit_doctor_pipeline(st)
-            return
-        auth_state, auth_note = inspect_codex_auth_status(cfg, st.env)
-        if (
-            auth_state == "OK"
-            and auth_note == "auth=api_key (OPENAI_API_KEY)"
-            and "OPENAI_API_KEY" in st.placeholder_keys
-        ):
-            st.ref_placeholder_key = "OPENAI_API_KEY"
-            ref_info["ready"] = False
-            st.mark_failed("refiner")
-            st.emit(
-                f"[refiner]   FAIL (PLACEHOLDER KEY) {prov_disp} (model={st.eff_ref_model}, "
-                f"api={eff_ref_api}, effort={eff_ref_effort}{extra_tag})"
-            )
-            _emit_doctor_pipeline(st)
-            return
-        if auth_state in ("OK", "WARN"):
+        st.eff_ref_url = cfg.refiner.effective_base_url("chatgpt")
+        prov_disp = "auto -> chatgpt" if raw_ref_prov == "auto" else "chatgpt"
+        oauth_st = inspect_chatgpt_oauth_status(st.env)
+        auth_status = str(oauth_st.get("status") or "not_configured")
+        prof_name = str(oauth_st.get("active_profile") or "default")
+        acct_masked = str(oauth_st.get("account_email_masked") or "")
+        perms_ok = bool(oauth_st.get("permissions_ok", True))
+        has_scope = bool(oauth_st.get("has_required_scope"))
+        storage_err = str(oauth_st.get("storage_error") or "")
+        auth_dir_str = str(oauth_st.get("auth_dir") or "~/.agent-voice-input/auth")
+        oauth_ready = bool(oauth_st.get("connected")) and perms_ok and not storage_err
+
+        codex_api_hint = (
+            ' (if you previously used OPENAI_API_KEY with provider = "codex", '
+            'switch to refiner.provider = "openai")'
+            if cfg.refiner._configured_as_codex
+            else ""
+        )
+        if oauth_ready:
             st.ref_ping_needed = True
-            cbin = find_codex_bin(st.env)
-            bin_tag = f", refresh_bin={cbin}" if cbin else ""
+            acct_tag = f", account={acct_masked}" if acct_masked else ""
+            prof_tag = f", profile={prof_name}" if prof_name != "default" else ""
             st.emit(
-                f"[refiner]   {auth_state} {prov_disp} (model={st.eff_ref_model} "
-                f"[{_check_codex_model(st.eff_ref_model, st.env)}], api={eff_ref_api}, "
-                f"effort={eff_ref_effort}, {auth_note}{bin_tag}{extra_tag})"
+                f"[refiner]   OK {prov_disp} (model={st.eff_ref_model}, api={eff_ref_api}, "
+                f"effort={eff_ref_effort}, auth=oauth/connected{prof_tag}{acct_tag}{extra_tag})"
             )
         else:
             ref_info["ready"] = False
-            ref_info["reason"] = st.clean(auth_note)
+            st.mark_failed("refiner")
+            if storage_err:
+                detail = f"auth store error ({storage_err})"
+                fix = f"fix auth store permissions/integrity under {auth_dir_str}, then run 'agent-voice-input auth login'{codex_api_hint}"
+            elif not perms_ok:
+                detail = f"auth permissions too open under {auth_dir_str}"
+                fix = f"chmod 700 {auth_dir_str} && chmod 600 {auth_dir_str}/chatgpt.json (or re-run 'agent-voice-input auth login'){codex_api_hint}"
+            elif auth_status == "connected" and not has_scope:
+                detail = "missing required scope 'chatgpt.tokens.use.direct'"
+                fix = f"run 'agent-voice-input auth login' to re-authorize with direct API scope{codex_api_hint}"
+            elif auth_status == "reauth_required":
+                last_err = str(oauth_st.get("last_error") or "").strip()
+                detail = f"re-login required ({last_err})" if last_err else "re-login required"
+                fix = f"run 'agent-voice-input auth login'{codex_api_hint}"
+            elif auth_status == "logged_out":
+                detail = "logged out"
+                fix = f"run 'agent-voice-input auth login'{codex_api_hint}"
+            else:
+                detail = "not logged in"
+                fix = f"run 'agent-voice-input auth login'{codex_api_hint}"
+            ref_info["reason"] = st.clean(detail)
             st.emit(
                 f"[refiner]   FAIL {prov_disp} (model={st.eff_ref_model}, api={eff_ref_api}, "
-                f"effort={eff_ref_effort}{extra_tag}) -> {auth_note}"
+                f"effort={eff_ref_effort}{extra_tag}) -> {detail}"
             )
-            env_path = _display_env_file_path(st.env, config_path=cfg.config_path or None)
-            st.emit_fix(f"run 'codex login' or set DEEPSEEK_API_KEY / DASHSCOPE_API_KEY in {env_path}")
-            st.mark_failed("refiner")
+            st.emit_fix(fix)
         _emit_doctor_pipeline(st)
         return
     if st.resolved_ref_prov == "agy":
@@ -1687,6 +1651,11 @@ def _ping_failure_fix_hint(
             "(e.g. dashscope / deepseek)"
         )
     if kind == "quota":
+        if provider == "chatgpt":
+            return (
+                "ChatGPT subscription quota/limit reached — check usage at "
+                "https://chatgpt.com/settings/usage or switch [refiner].provider"
+            )
         return (
             f"quota/billing error for '{provider}' — check provider console service activation, "
             "account balance, or rate limits"

@@ -1526,26 +1526,54 @@ class TestV018R1ReviewFixes(unittest.TestCase):
             audio_dir = resolve_archive_audio_dir(env)
             self.assertEqual([p.name for p in audio_dir.iterdir()], [f"{diag_id}.wav"])
 
-    def test_r3_p1_1_startup_preflight_codex_timeout_reaps_subprocess_group(self) -> None:
+    def test_r3_p1_1_startup_preflight_chatgpt_timeout_enforces_budget_without_spawning_codex(self) -> None:
+        from agent_voice_input.openai_oauth import REQUIRED_SCOPE, STORE_FILENAME, STORE_VERSION
+
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             pids_file = root / "codex_pids.txt"
             fake_codex = root / "fake_codex.sh"
-            # Ignore SIGTERM and spawn a background child in the same process group to prove full PGID reap.
             fake_codex.write_text(
-                "#!/bin/sh\n"
-                "trap '' TERM\n"
-                "sleep 30 &\n"
-                "child=$!\n"
-                f"printf '%s %s\\n' \"$$\" \"$child\" > '{pids_file}.tmp' && mv '{pids_file}.tmp' '{pids_file}'\n"
-                "sleep 30\n",
+                f"#!/bin/sh\necho spawned > '{pids_file}'\nexit 1\n",
                 encoding="utf-8",
             )
             os.chmod(fake_codex, 0o700)
 
+            auth_dir = root / ".agent-voice-input" / "auth"
+            auth_dir.mkdir(parents=True, mode=0o700)
+            os.chmod(auth_dir, 0o700)
+            store_path = auth_dir / STORE_FILENAME
+            store_path.write_text(
+                json.dumps(
+                    {
+                        "version": STORE_VERSION,
+                        "active_profile": "default",
+                        "profiles": {
+                            "default": {
+                                "client_id": "oaiapp_preflight_1234",
+                                "ext_agent_host_id": "11111111-2222-3333-4444-555555555555",
+                                "status": "connected",
+                                "access_token": "tok-preflight-123",
+                                "refresh_token": "rt-preflight-123",
+                                "token_type": "Bearer",
+                                "scope": f"openid profile offline_access {REQUIRED_SCOPE}",
+                                "expires_at": int(time.time()) + 3600,
+                                "earliest_refresh_at": int(time.time()) + 1800,
+                                "obtained_at": int(time.time()),
+                                "refreshed_at": int(time.time()),
+                                "account_sub": "sub-preflight",
+                                "account_email": "alice@example.com",
+                            }
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            os.chmod(store_path, 0o600)
+
             cfg = Config(
                 asr=AsrConfig(provider="deepseek", model="deepseek-asr"),
-                refiner=RefinerConfig(provider="codex", model="gpt-5.4-mini"),
+                refiner=RefinerConfig(provider="chatgpt", model="gpt-6-luna"),
             )
             env = {
                 "HOME": str(root),
@@ -1556,30 +1584,40 @@ class TestV018R1ReviewFixes(unittest.TestCase):
             creds = resolve_credentials(cfg, env)
             pipe_info = {
                 "asr": {"provider": "deepseek", "model": "deepseek-asr", "ready": True},
-                "refiner": {"provider": "codex", "model": "gpt-5.4-mini", "ready": True, "bypassed": False},
+                "refiner": {"provider": "chatgpt", "model": "gpt-6-luna", "ready": True, "bypassed": False},
             }
 
+            release_tx = threading.Event()
+            tx_entered = threading.Event()
+
+            def _slow_models_tx(req: object) -> HttpResponse:
+                url = str(getattr(req, "url", ""))
+                if "deepseek" in url:
+                    return HttpResponse(200, {}, b'{"data":[{"id":"deepseek-asr"}]}')
+                tx_entered.set()
+                release_tx.wait(timeout=3.0)
+                return HttpResponse(200, {}, b'{"data":[{"id":"gpt-6-luna"}]}')
+
             t0 = time.monotonic()
-            rows = cli_ping_mod._run_startup_preflight_ping(
-                cfg=cfg,
-                creds=creds,
-                env=env,
-                pipe_info=pipe_info,
-                transport=lambda _req: HttpResponse(200, {}, b'{"data":[{"id":"deepseek-asr"}]}'),
-                timeout_sec=1.5,
-            )
+            try:
+                rows = cli_ping_mod._run_startup_preflight_ping(
+                    cfg=cfg,
+                    creds=creds,
+                    env=env,
+                    pipe_info=pipe_info,
+                    transport=_slow_models_tx,  # type: ignore[arg-type]
+                    timeout_sec=0.35,
+                )
+            finally:
+                release_tx.set()
             dt = time.monotonic() - t0
-            self.assertLess(dt, 4.0, f"codex preflight exceeded budget: {dt:.2f}s")
+            self.assertLess(dt, 2.0, f"chatgpt preflight exceeded budget: {dt:.2f}s")
+            self.assertTrue(tx_entered.is_set(), "chatgpt preflight must invoke HTTP transport")
             self.assertTrue(
-                any(lbl == "WARN" and "refiner(codex)" in txt and "timed out" in txt for lbl, txt in rows),
+                any(lbl == "WARN" and "refiner(chatgpt)" in txt and "timed out" in txt for lbl, txt in rows),
                 rows,
             )
-            self.assertTrue(pids_file.is_file(), "fake codex must have actually started")
-            raw_pids = [int(tok) for tok in pids_file.read_text(encoding="utf-8").split() if tok.isdigit()]
-            self.assertEqual(len(raw_pids), 2)
-            # Both fake_codex and its child in the same process group must be reaped.
-            for p in raw_pids:
-                _assert_pid_reaped(self, p, label="codex")
+            self.assertFalse(pids_file.exists(), "chatgpt preflight must never spawn local codex CLI")
 
     def test_r3_p1_2_stop_expected_pid_prevents_stopping_replaced_daemon_instance(self) -> None:
         wav = _voiced_wav(0.6)

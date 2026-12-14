@@ -192,7 +192,7 @@ class TestWslBrowserOpen(unittest.TestCase):
                 "-NoProfile",
                 "-NonInteractive",
                 "-Command",
-                "Start-Process -FilePath $env:AVI_AUTH_URL",
+                "$u = $env:AVI_AUTH_URL; Remove-Item Env:AVI_AUTH_URL -ErrorAction SilentlyContinue; Start-Process -FilePath $u",
             ],
         )
         # URL never appears in command argv (zero shell injection surface).
@@ -201,17 +201,21 @@ class TestWslBrowserOpen(unittest.TestCase):
         self.assertEqual(kwargs["stdout"], subprocess.DEVNULL)
         self.assertEqual(kwargs["stderr"], subprocess.DEVNULL)
         self.assertEqual(kwargs["env"]["AVI_AUTH_URL"], tricky_url)
-        self.assertEqual(kwargs["env"]["WSLENV"], "FOO/p:AVI_AUTH_URL")
+        self.assertEqual(kwargs["env"]["WSLENV"], "FOO/p:AVI_AUTH_URL/w")
 
     def test_merge_wslenv_handles_empty_and_existing(self) -> None:
-        self.assertEqual(cli_auth._merge_wslenv("", "AVI_AUTH_URL"), "AVI_AUTH_URL")
+        self.assertEqual(cli_auth._merge_wslenv("", "AVI_AUTH_URL"), "AVI_AUTH_URL/w")
         self.assertEqual(
             cli_auth._merge_wslenv("AVI_AUTH_URL:OTHER", "AVI_AUTH_URL"),
-            "AVI_AUTH_URL:OTHER",
+            "OTHER:AVI_AUTH_URL/w",
         )
         self.assertEqual(
-            cli_auth._merge_wslenv("avi_auth_url/u:OTHER", "AVI_AUTH_URL"),
-            "avi_auth_url/u:OTHER",
+            cli_auth._merge_wslenv("avi_auth_url/u:OTHER:AVI_AUTH_URL/p", "AVI_AUTH_URL"),
+            "OTHER:AVI_AUTH_URL/w",
+        )
+        self.assertEqual(
+            cli_auth._merge_wslenv("FOO/l:AVI_AUTH_URL/w:BAR", "AVI_AUTH_URL"),
+            "FOO/l:BAR:AVI_AUTH_URL/w",
         )
 
     def test_open_browser_wsl_missing_powershell_returns_false(self) -> None:
@@ -612,9 +616,11 @@ class TestCliAuthLogout(unittest.TestCase):
 
             self.assertEqual(rc, 0)
             self.assertEqual(err, "")
-            logout_mock.assert_called_once_with(
-                auth_dir, profile=None, forget_client=False
-            )
+            logout_mock.assert_called_once()
+            self.assertEqual(logout_mock.call_args.args, (auth_dir,))
+            self.assertEqual(logout_mock.call_args.kwargs["profile"], None)
+            self.assertEqual(logout_mock.call_args.kwargs["forget_client"], False)
+            self.assertTrue(callable(logout_mock.call_args.kwargs["http_request_fn"]))
             self.assertIn("signed out locally (chatgpt, profile=default)", out)
             self.assertIn("not confirmed (http_503)", out)
 
@@ -645,9 +651,11 @@ class TestCliAuthLogout(unittest.TestCase):
                     ["auth", "logout", "--profile", "work", "--forget-client", "--json"],
                 )
             self.assertEqual(rc, 0)
-            logout_mock.assert_called_once_with(
-                auth_dir, profile="work", forget_client=True
-            )
+            logout_mock.assert_called_once()
+            self.assertEqual(logout_mock.call_args.args, (auth_dir,))
+            self.assertEqual(logout_mock.call_args.kwargs["profile"], "work")
+            self.assertEqual(logout_mock.call_args.kwargs["forget_client"], True)
+            self.assertTrue(callable(logout_mock.call_args.kwargs["http_request_fn"]))
             data = json.loads(out)
             self.assertTrue(data["ok"])
             self.assertEqual(data["provider"], "chatgpt")
@@ -734,6 +742,106 @@ class TestCliAuthLogout(unittest.TestCase):
         rc_u, _out_u, err_u = _run_captured(cli_auth._cmd_auth, ns, env=env)
         self.assertEqual(rc_u, 2)
         self.assertIn("unknown auth action", err_u)
+
+    def test_auth_login_and_logout_load_dotenv_proxy_and_status_stays_offline(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            app_home = Path(td) / "app"
+            app_home.mkdir()
+            (app_home / ".env").write_text(
+                "HTTPS_PROXY=http://proxy.from.dotenv:8080\nNO_PROXY=localhost\n",
+                encoding="utf-8",
+            )
+            seen_envs: list[dict[str, str]] = []
+
+            def _capture_factory(env_map, **_kw):
+                seen_envs.append(dict(env_map))
+                return lambda *_a, **_k: (200, b"{}")
+
+            # 1. auth login merges .env proxy without overwriting existing process env
+            with (
+                mock.patch.object(cli_auth, "make_oauth_http_request_fn", side_effect=_capture_factory),
+                mock.patch.object(
+                    cli_auth,
+                    "oauth_login",
+                    return_value=LoginResult(
+                        profile="default",
+                        account_sub="sub-1",
+                        account_email_masked="a***@example.com",
+                        client_id_prefix="app_1234...",
+                        expires_at=2_000_000_000,
+                        scopes=("api.connectors.invoke",),
+                        reused_client=True,
+                    ),
+                ) as login_mock,
+            ):
+                rc_login, _o, _e = _run_captured(
+                    cli_auth._cmd_auth_login,
+                    env={"AGENT_VOICE_INPUT_HOME": str(app_home)},
+                )
+            self.assertEqual(rc_login, 0)
+            self.assertTrue(callable(login_mock.call_args.kwargs["http_request_fn"]))
+            self.assertEqual(seen_envs[-1]["HTTPS_PROXY"], "http://proxy.from.dotenv:8080")
+            self.assertEqual(seen_envs[-1]["NO_PROXY"], "localhost")
+
+            # Existing process HTTPS_PROXY is NOT overwritten by .env
+            with (
+                mock.patch.object(cli_auth, "make_oauth_http_request_fn", side_effect=_capture_factory),
+                mock.patch.object(
+                    cli_auth,
+                    "oauth_logout",
+                    return_value=LogoutResult(
+                        profile="default",
+                        had_tokens=False,
+                        forgot_client=False,
+                        revoked=False,
+                        revoke_error="",
+                    ),
+                ) as logout_mock,
+            ):
+                rc_logout, _o, _e = _run_captured(
+                    cli_auth._cmd_auth_logout,
+                    env={
+                        "AGENT_VOICE_INPUT_HOME": str(app_home),
+                        "HTTPS_PROXY": "http://proc.override:9000",
+                    },
+                )
+            self.assertEqual(rc_logout, 0)
+            self.assertTrue(callable(logout_mock.call_args.kwargs["http_request_fn"]))
+            self.assertEqual(seen_envs[-1]["HTTPS_PROXY"], "http://proc.override:9000")
+            self.assertEqual(seen_envs[-1]["NO_PROXY"], "localhost")
+
+            # Corrupt/invalid UTF-8 .env never blocks login/logout
+            (app_home / ".env").write_bytes(b"\xff\xfeinvalid")
+            with (
+                mock.patch.object(cli_auth, "make_oauth_http_request_fn", side_effect=_capture_factory),
+                mock.patch.object(
+                    cli_auth,
+                    "oauth_logout",
+                    return_value=LogoutResult(
+                        profile="default",
+                        had_tokens=False,
+                        forgot_client=False,
+                        revoked=False,
+                        revoke_error="",
+                    ),
+                ),
+            ):
+                rc_bad_env, _o, _e = _run_captured(
+                    cli_auth._cmd_auth_logout,
+                    env={"AGENT_VOICE_INPUT_HOME": str(app_home)},
+                )
+            self.assertEqual(rc_bad_env, 0)
+
+            # auth status stays purely offline and never loads .env
+            with mock.patch.object(
+                cli_auth, "load_env_files", side_effect=AssertionError("must not load .env")
+            ):
+                rc_st, _o, _e = _run_captured(
+                    cli_auth._cmd_auth_status,
+                    as_json=True,
+                    env={"AGENT_VOICE_INPUT_HOME": str(app_home)},
+                )
+            self.assertEqual(rc_st, 0)
 
 
 if __name__ == "__main__":

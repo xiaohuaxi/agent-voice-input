@@ -642,6 +642,47 @@ def _acquire_lock(auth_dir: Path, filename: str, *, blocking: bool) -> FileLock:
         ) from exc
 
 
+def _remaining_deadline_timeout(
+    deadline: float | None,
+    fallback_timeout: float,
+    *,
+    context: str = "OAuth operation",
+) -> float:
+    if deadline is None:
+        return max(0.01, float(fallback_timeout))
+    rem = deadline - time.monotonic()
+    if rem <= 0:
+        raise OAuthTransientError(f"{context} timed out.")
+    return max(0.01, min(float(fallback_timeout), rem))
+
+
+def _acquire_lock_bounded(
+    auth_dir: Path,
+    filename: str,
+    *,
+    deadline: float | None = None,
+    cancel_check: Callable[[], bool] | None = None,
+) -> FileLock:
+    _check_cancel(cancel_check)
+    if deadline is None and cancel_check is None:
+        return _acquire_lock(auth_dir, filename, blocking=True)
+    while True:
+        _check_cancel(cancel_check)
+        try:
+            return _acquire_lock(auth_dir, filename, blocking=False)
+        except LockBusyError:
+            pass
+        _check_cancel(cancel_check)
+        if deadline is not None:
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                raise OAuthTransientError(f"Timed out waiting for lock file {filename}.")
+            sleep_sec = min(0.02, max(0.001, rem))
+        else:
+            sleep_sec = 0.02
+        time.sleep(sleep_sec)
+
+
 def _empty_profile_entry() -> dict[str, Any]:
     return {
         "client_id": "",
@@ -664,12 +705,15 @@ def _empty_profile_entry() -> dict[str, Any]:
     }
 
 
-def _normalize_profile_entry(raw: Any) -> dict[str, Any]:
-    entry = _empty_profile_entry()
+def _normalize_profile_entry(raw: Any, *, profile_name: str = "") -> dict[str, Any]:
+    label = f"Profile '{profile_name}'" if profile_name else "Profile entry"
     if not isinstance(raw, dict):
-        return entry
-    status = raw.get("status")
-    entry["status"] = status if status in VALID_STATUSES else "reauth_required"
+        raise OAuthStorageError(f"{label} must be a JSON object.")
+    raw_status = raw.get("status")
+    if not isinstance(raw_status, str) or raw_status not in VALID_STATUSES:
+        raise OAuthStorageError(f"{label} has an invalid status value.")
+    entry = _empty_profile_entry()
+    entry["status"] = raw_status
     for str_key in (
         "client_id",
         "ext_agent_host_id",
@@ -698,6 +742,13 @@ def _normalize_profile_entry(raw: Any) -> dict[str, Any]:
         fallback_ts = entry["refreshed_at"] or entry["obtained_at"]
         if fallback_ts > 0:
             entry["id_token_received_at"] = float(fallback_ts)
+    if entry["status"] == "logged_out" and any(
+        bool(entry[k]) or bool(raw.get(k))
+        for k in ("access_token", "refresh_token", "id_token")
+    ):
+        raise OAuthStorageError(
+            f"{label} is marked 'logged_out' but still contains residual tokens."
+        )
     return entry
 
 
@@ -739,7 +790,9 @@ def _read_store_with_privacy(
     version = raw.get("version")
     if version != STORE_VERSION:
         raise OAuthStorageError(f"Unsupported store version: {version!r}")
-    active = raw.get("active_profile", DEFAULT_PROFILE)
+    if "active_profile" not in raw:
+        raise OAuthStorageError("Store is missing required 'active_profile' field.")
+    active = raw.get("active_profile")
     if not isinstance(active, str) or not _PROFILE_NAME_RE.fullmatch(active) or active in (".", ".."):
         raise OAuthStorageError("Store contains an invalid active_profile name.")
     raw_profiles = raw.get("profiles")
@@ -748,7 +801,9 @@ def _read_store_with_privacy(
     profiles: dict[str, dict[str, Any]] = {}
     for pname, pentry in raw_profiles.items():
         _validate_profile_name(pname)
-        profiles[pname] = _normalize_profile_entry(pentry)
+        profiles[pname] = _normalize_profile_entry(pentry, profile_name=pname)
+    if active not in profiles:
+        raise OAuthStorageError(f"Store active_profile '{active}' is missing from profiles.")
     return (
         {
             "version": STORE_VERSION,
@@ -1351,14 +1406,22 @@ def _handle_jwks_unreachable_sub_check(
         )
 
 
-def stat_signature(auth_dir: Path | str) -> tuple[int, int, int] | None:
-    """Lightweight hot-reload probe via a single ``os.stat`` on ``chatgpt.json``."""
-    store_path = Path(auth_dir) / STORE_FILENAME
+def stat_signature(auth_dir: Path | str) -> tuple[int, int, int, int, int] | None:
+    """Lightweight hot-reload probe via ``os.lstat`` on ``auth_dir`` and ``chatgpt.json``."""
+    auth_path = Path(auth_dir)
+    store_path = auth_path / STORE_FILENAME
     try:
-        st = os.stat(store_path)
+        dir_st = os.lstat(auth_path)
+        file_st = os.lstat(store_path)
     except OSError:
         return None
-    return (st.st_mtime_ns, st.st_size, st.st_ino)
+    return (
+        dir_st.st_mode,
+        file_st.st_mtime_ns,
+        file_st.st_size,
+        file_st.st_ino,
+        file_st.st_mode,
+    )
 
 
 def _unconfigured_status(
@@ -1485,6 +1548,8 @@ def _reconcile_pending_id_token(
     timeout_sec: float,
     now: float,
     http_request_fn: HttpRequestFn | None,
+    deadline: float | None = None,
+    cancel_check: Callable[[], bool] | None = None,
 ) -> None:
     """Reconcile any pending ID-token verification while holding ``chatgpt.lock``."""
     if not entry["id_token_verify_pending"]:
@@ -1495,16 +1560,20 @@ def _reconcile_pending_id_token(
         entry["id_token_received_at"] = None
         _write_store(auth_path, store)
         return
+    _check_cancel(cancel_check)
     received_at = entry.get("id_token_received_at")
     jwt_now = received_at if (received_at is not None and received_at < now) else now
     try:
+        eff_timeout = _remaining_deadline_timeout(
+            deadline, timeout_sec, context="JWKS verification"
+        )
         claims = _verify_id_token_with_jwks(
             auth_path,
             pending_id_token,
             expected_issuer=endpoints.issuer,
             expected_client_id=entry["client_id"],
             jwks_url=endpoints.jwks_url,
-            timeout_sec=timeout_sec,
+            timeout_sec=eff_timeout,
             now=now,
             jwt_now=jwt_now,
             expected_sub=entry["account_sub"] or None,
@@ -1541,6 +1610,7 @@ def _perform_refresh_locked(
     cancel_check: Callable[[], bool] | None,
     clock: Callable[[], float],
     http_request_fn: HttpRequestFn | None,
+    deadline: float | None = None,
 ) -> AccessTokenResult:
     """Execute OAuth refresh_token rotation while holding ``chatgpt.lock``."""
     original_entry = dict(entry)
@@ -1577,6 +1647,9 @@ def _perform_refresh_locked(
         )
 
     _check_cancel(cancel_check)
+    eff_token_timeout = _remaining_deadline_timeout(
+        deadline, timeout_sec, context="Token refresh"
+    )
     try:
         status_code, resp_json, raw_body = _post_form_json(
             endpoints.token_url,
@@ -1586,7 +1659,7 @@ def _perform_refresh_locked(
                 "refresh_token": refresh_token,
                 "resource": endpoints.resource,
             },
-            timeout_sec=timeout_sec,
+            timeout_sec=eff_token_timeout,
             http_request_fn=http_request_fn,
         )
     except OAuthTransientError as exc:
@@ -1709,6 +1782,8 @@ def _perform_refresh_locked(
             timeout_sec=timeout_sec,
             now=now_received,
             http_request_fn=http_request_fn,
+            deadline=deadline,
+            cancel_check=cancel_check,
         )
 
     now_after = clock()
@@ -1731,6 +1806,7 @@ def get_access_token(
     profile: str | None = None,
     force_refresh: bool = False,
     rejected_access_token: str | None = None,
+    expected_account_sub: str | None = None,
     refresh_leeway_sec: int = DEFAULT_REFRESH_LEEWAY_SEC,
     timeout_sec: float = DEFAULT_HTTP_TIMEOUT_SEC,
     cancel_check: Callable[[], bool] | None = None,
@@ -1741,19 +1817,34 @@ def get_access_token(
     """Return a valid ChatGPT access token, refreshing under ``chatgpt.lock`` when needed.
 
     When retrying after an upstream HTTP 401 with ``rejected_access_token``, callers
-    should also pass the original ``AccessTokenResult.profile`` explicitly so retries
-    remain pinned to the same account even if ``active_profile`` changes concurrently.
+    should also pass the original ``AccessTokenResult.profile`` and ``account_sub``
+    explicitly so retries remain pinned to the same account even if ``active_profile``
+    changes or the same profile is re-logged-in with a different account concurrently.
     """
     _check_cancel(cancel_check)
     auth_path = Path(auth_dir)
     if profile is not None:
         _validate_profile_name(profile)
     clock = now_fn or time.time
+    op_deadline = time.monotonic() + max(0.0, float(timeout_sec))
     rejected_tok = (
         rejected_access_token
         if isinstance(rejected_access_token, str) and rejected_access_token
         else ""
     )
+    expected_sub = (
+        expected_account_sub.strip()
+        if isinstance(expected_account_sub, str) and expected_account_sub.strip()
+        else ""
+    )
+
+    def _assert_account_sub(actual_sub: str, prof: str) -> None:
+        if expected_sub and not _const_eq(actual_sub or "", expected_sub):
+            raise OAuthAuthRequiredError(
+                f"Profile '{prof}' switched to a different ChatGPT account.",
+                code="account_switched",
+                profile=prof,
+            )
 
     # Lockless fast path (enforces private directory and file permissions).
     if not _validate_existing_auth_dir(auth_path, require_private=True):
@@ -1764,6 +1855,7 @@ def get_access_token(
         )
     fast_store = _read_store(auth_path, require_private=True)
     target_profile, fast_entry = _require_connected_entry(fast_store, profile)
+    _assert_account_sub(fast_entry["account_sub"], target_profile)
     seen_access_token = fast_entry["access_token"]
     now = clock()
     if (
@@ -1786,10 +1878,16 @@ def get_access_token(
     # while waiting for the lock cannot mistake another account's token for a rotation.
     locked_profile = profile if profile is not None else (target_profile if rejected_tok else None)
     _check_cancel(cancel_check)
-    with _acquire_lock(auth_path, STORE_LOCK_FILENAME, blocking=True):
+    with _acquire_lock_bounded(
+        auth_path,
+        STORE_LOCK_FILENAME,
+        deadline=op_deadline,
+        cancel_check=cancel_check,
+    ):
         _check_cancel(cancel_check)
         store = _read_store(auth_path, require_private=True)
         target_profile, entry = _require_connected_entry(store, locked_profile)
+        _assert_account_sub(entry["account_sub"], target_profile)
         assert store is not None
         now = clock()
 
@@ -1824,7 +1922,10 @@ def get_access_token(
             timeout_sec=timeout_sec,
             now=now,
             http_request_fn=http_request_fn,
+            deadline=op_deadline,
+            cancel_check=cancel_check,
         )
+        _assert_account_sub(entry["account_sub"], target_profile)
 
         if not need_refresh:
             now_after_reconcile = clock()
@@ -1841,7 +1942,7 @@ def get_access_token(
                 refreshed=False,
             )
 
-        return _perform_refresh_locked(
+        refreshed_res = _perform_refresh_locked(
             auth_path,
             store,
             target_profile,
@@ -1851,7 +1952,10 @@ def get_access_token(
             cancel_check=cancel_check,
             clock=clock,
             http_request_fn=http_request_fn,
+            deadline=op_deadline,
         )
+        _assert_account_sub(refreshed_res.account_sub, refreshed_res.profile)
+        return refreshed_res
 
 
 def _should_keepalive_refresh(
@@ -1901,8 +2005,18 @@ def maybe_keepalive_refresh(
     ):
         return False
 
+    op_deadline = time.monotonic() + max(0.0, float(timeout_sec))
     _check_cancel(cancel_check)
-    with _acquire_lock(auth_path, STORE_LOCK_FILENAME, blocking=True):
+    try:
+        lock_cm = _acquire_lock_bounded(
+            auth_path,
+            STORE_LOCK_FILENAME,
+            deadline=op_deadline,
+            cancel_check=cancel_check,
+        )
+    except OAuthTransientError:
+        return False
+    with lock_cm:
         _check_cancel(cancel_check)
         store = _read_store(auth_path, require_private=True)
         if store is None:
@@ -1924,6 +2038,8 @@ def maybe_keepalive_refresh(
                 timeout_sec=timeout_sec,
                 now=now,
                 http_request_fn=http_request_fn,
+                deadline=op_deadline,
+                cancel_check=cancel_check,
             )
             result = _perform_refresh_locked(
                 auth_path,
@@ -1935,6 +2051,7 @@ def maybe_keepalive_refresh(
                 cancel_check=cancel_check,
                 clock=clock,
                 http_request_fn=http_request_fn,
+                deadline=op_deadline,
             )
         except (OAuthTransientError, OAuthAuthRequiredError, _JwksProtocolError):
             return False

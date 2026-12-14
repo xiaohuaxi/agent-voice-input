@@ -42,18 +42,11 @@ def _format_agy_opt_in_tip(
         return None
     if bool(ref_info.get("bypassed")):
         return None
-    from .config import detect_codex_local_auth_mode, find_agy_bin
+    from .config import find_agy_bin
 
     resolved = str(ref_info.get("provider") or "").strip().lower()
-    if resolved == "codex":
-        raw_auth_mode = ref_info.get("auth_mode")
-        auth_mode = (
-            raw_auth_mode.strip().lower()
-            if isinstance(raw_auth_mode, str) and raw_auth_mode.strip()
-            else detect_codex_local_auth_mode(env)
-        )
-        if auth_mode in ("chatgpt", "keyring"):
-            return None
+    if resolved == "chatgpt" and bool(ref_info.get("ready")):
+        return None
     if not find_agy_bin(env):
         return None
     cfg_path = _display_config_file_path(cfg, env)
@@ -246,16 +239,7 @@ def _stage_placeholder_key(
             return creds.doubao_app_id.source_env
         return None
 
-    if provider in ("off", "agy") or (ref_info is not None and ref_info.get("bypassed")):
-        return None
-    if provider == "codex":
-        if (
-            ref_info is not None
-            and ref_info.get("auth_mode") == "api_key"
-            and ref_info.get("auth_source") == "env"
-            and "OPENAI_API_KEY" in placeholder_keys
-        ):
-            return "OPENAI_API_KEY"
+    if provider in ("off", "agy", "chatgpt") or (ref_info is not None and ref_info.get("bypassed")):
         return None
     if cfg.refiner.api_key_env.strip():
         item = creds.refiner_custom
@@ -310,17 +294,7 @@ def _stage_invalid_credential(
             return creds.doubao_app_id.source_env, rsn
         return None
 
-    if provider in ("off", "agy") or (ref_info is not None and ref_info.get("bypassed")):
-        return None
-    if provider == "codex":
-        if (
-            ref_info is not None
-            and ref_info.get("auth_mode") == "api_key"
-            and ref_info.get("auth_source") == "env"
-            and (raw_oai := str(env.get("OPENAI_API_KEY") or ""))
-            and (rsn := find_invalid_credential_reason(raw_oai))
-        ):
-            return "OPENAI_API_KEY", rsn
+    if provider in ("off", "agy", "chatgpt") or (ref_info is not None and ref_info.get("bypassed")):
         return None
     if use_custom_env and cfg.refiner.api_key_env.strip():
         item = creds.refiner_custom
@@ -550,20 +524,42 @@ def _format_pipeline_rows(
             if ref.get("ready") is False:
                 if r_prov == "agy":
                     r_notes.append("agy CLI not found")
-                elif r_prov == "codex":
-                    r_notes.append("not logged in")
+                elif r_prov == "chatgpt":
+                    status_cat = str(ref.get("status_category") or "").strip().lower()
+                    auth_st = str(ref.get("auth_status") or "").strip().lower()
+                    is_corrupted = (
+                        bool(ref.get("corrupted"))
+                        or auth_st == "corrupted"
+                        or status_cat == "corrupted"
+                    )
+                    if status_cat == "config_conflict" or auth_st == "config_conflict":
+                        r_notes.append("config conflict")
+                    elif is_corrupted:
+                        r_notes.append("auth file corrupted")
+                    elif status_cat == "permissions_error" or ref.get("permissions_ok") is False:
+                        r_notes.append("auth permissions too open")
+                    elif status_cat == "missing_scope" or (
+                        auth_st == "connected" and ref.get("has_required_scope") is False
+                    ):
+                        r_notes.append("missing direct scope")
+                    elif status_cat == "reauth_required" or auth_st == "reauth_required":
+                        r_notes.append("re-login required")
+                    elif status_cat == "logged_out" or auth_st == "logged_out":
+                        r_notes.append("logged out")
+                    else:
+                        r_notes.append("not logged in")
                 else:
                     r_notes.append("missing API key")
             elif cfg is not None and creds is not None:
-                if r_prov == "codex":
-                    auth_mode = str(ref.get("auth_mode") or "")
-                    r_notes.append(
-                        {
-                            "chatgpt": "local Codex subscription",
-                            "api_key": "Codex API key",
-                            "keyring": "local Codex keyring",
-                        }.get(auth_mode, "local Codex login")
-                    )
+                if r_prov == "chatgpt":
+                    acct = str(ref.get("account_email_masked") or "").strip()
+                    prof = str(ref.get("auth_profile") or "default").strip()
+                    if acct:
+                        r_notes.append(f"ChatGPT OAuth: {acct}")
+                    elif prof and prof != "default":
+                        r_notes.append(f"ChatGPT OAuth ({prof})")
+                    else:
+                        r_notes.append("ChatGPT OAuth")
                 elif r_prov == "agy":
                     r_notes.append("local agy CLI login")
                 elif cfg.refiner.api_key_env.strip():

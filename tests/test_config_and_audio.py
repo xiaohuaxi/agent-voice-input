@@ -1113,7 +1113,7 @@ class ConfigAndCredentialsTests(unittest.TestCase):
         )
         self.assertEqual(
             VALID_REFINER_PROVIDERS,
-            frozenset({"auto", "codex", "agy", "deepseek", "dashscope", "volcengine", "openrouter", "gemini", "openai", "groq", "siliconflow", "openai-compatible", "off"}),
+            frozenset({"auto", "chatgpt", "agy", "deepseek", "dashscope", "volcengine", "openrouter", "gemini", "openai", "groq", "siliconflow", "openai-compatible", "off"}),
         )
         self.assertEqual(VALID_ASR_APIS, frozenset({"auto", "audio-transcriptions", "chat-completions"}))
         self.assertEqual(
@@ -1134,9 +1134,13 @@ class ConfigAndCredentialsTests(unittest.TestCase):
         self.assertEqual(dcfg.refiner.provider, "auto")
         self.assertEqual(dcfg.refiner.model, "")
         self.assertEqual(dcfg.refiner.effort, "")
+        self.assertEqual(dcfg.refiner.effective_model("chatgpt"), "gpt-6-luna")
         self.assertEqual(dcfg.refiner.effective_model("codex"), "gpt-6-luna")
-        self.assertEqual(dcfg.refiner.effective_effort("codex"), "low")
-        self.assertEqual(dcfg.refiner.effective_effort("openai"), "low")
+        self.assertEqual(dcfg.refiner.effective_effort("chatgpt"), "none")
+        self.assertEqual(dcfg.refiner.effective_effort("codex"), "none")
+        self.assertEqual(dcfg.refiner.effective_effort("openai"), "none")
+        self.assertEqual(RefinerConfig(provider="chatgpt", model="gpt-5-mini").effective_effort("chatgpt"), "low")
+        self.assertEqual(RefinerConfig(provider="openai", model="gpt-5-mini").effective_effort("openai"), "low")
         self.assertEqual(dcfg.refiner.effective_effort("agy"), "low")
         self.assertEqual(dcfg.refiner.effective_model("deepseek"), "deepseek-flash")
         self.assertEqual(dcfg.refiner.effective_effort("deepseek"), "none")
@@ -1156,7 +1160,7 @@ class ConfigAndCredentialsTests(unittest.TestCase):
         self.assertEqual(DEFAULT_ASR_MODELS["siliconflow"], "FunAudioLLM/SenseVoiceSmall")
         self.assertEqual(DEFAULT_ASR_MODELS["openai-compatible"], "gpt-4o-mini-transcribe")
 
-        self.assertEqual(DEFAULT_REFINER_MODELS["codex"], "gpt-6-luna")
+        self.assertEqual(DEFAULT_REFINER_MODELS["chatgpt"], "gpt-6-luna")
         self.assertEqual(DEFAULT_REFINER_MODELS["agy"], "gemini-4-hydrogen")
         self.assertEqual(DEFAULT_REFINER_MODELS["deepseek"], "deepseek-flash")
         self.assertEqual(DEFAULT_REFINER_MODELS["dashscope"], "qwen3.8-flash")
@@ -1169,10 +1173,13 @@ class ConfigAndCredentialsTests(unittest.TestCase):
 
         self.assertEqual(
             DEFAULT_REFINER_EFFORTS,
-            {"codex": "low", "agy": "low", "openai": "low", "openrouter": "low"},
+            {"chatgpt": "low", "agy": "low", "openai": "low", "openrouter": "low"},
         )
-        self.assertEqual(RefinerConfig(provider="codex").effort, "low")
-        self.assertEqual(RefinerConfig(provider="openai").effort, "low")
+        self.assertEqual(RefinerConfig(provider="chatgpt").effort, "none")
+        self.assertEqual(RefinerConfig(provider="codex").effort, "none")
+        self.assertEqual(RefinerConfig(provider="openai").effort, "none")
+        self.assertEqual(RefinerConfig(provider="chatgpt", model="gpt-5.4-mini").effort, "low")
+        self.assertEqual(RefinerConfig(provider="openai", model="gpt-5.4-mini").effort, "low")
         self.assertEqual(RefinerConfig(provider="agy").effort, "low")
         self.assertEqual(RefinerConfig(provider="openrouter").effort, "low")
         for non_codex in ("deepseek", "dashscope", "volcengine", "gemini", "openai-compatible"):
@@ -1367,7 +1374,7 @@ class ConfigAndCredentialsTests(unittest.TestCase):
             self.assertEqual(cfg_sw.refiner.api_key_env, "")
 
             # 5. Switching provider resets inherited effort unless same-layer effort is explicitly given;
-            #    config.example.toml loads cleanly with auto -> deferred effort="" (codex -> 'low', dashscope -> 'none')
+            #    config.example.toml loads cleanly with auto -> deferred effort="" (chatgpt/gpt-6-luna -> 'none', openrouter -> 'low', dashscope -> 'none')
             cfg_ex, _ = load_config(
                 config_path=_REPO_ROOT / "config.example.toml",
                 env={"HOME": str(home)},
@@ -1378,7 +1385,9 @@ class ConfigAndCredentialsTests(unittest.TestCase):
             self.assertEqual(cfg_ex.asr.effective_effort("gemini"), "none")
             self.assertEqual(cfg_ex.refiner.provider, "auto")
             self.assertEqual(cfg_ex.refiner.effort, "")
-            self.assertEqual(cfg_ex.refiner.effective_effort("codex"), "low")
+            self.assertEqual(cfg_ex.refiner.effective_effort("chatgpt"), "none")
+            self.assertEqual(cfg_ex.refiner.effective_effort("codex"), "none")
+            self.assertEqual(cfg_ex.refiner.effective_effort("openrouter"), "low")
             cfg_ex_or, _ = load_config(
                 config_path=_REPO_ROOT / "config.example.toml",
                 env={"HOME": str(home)},
@@ -2298,70 +2307,24 @@ class AudioProcTests(unittest.TestCase):
                 pcm_back = decode_to_16k_mono_pcm(mp3_bytes)
                 self.assertGreater(len(pcm_back), 60000 * 2)
 
-    def test_nvm_codex_shebang_path_auto_keyring_ffmpeg_fallback_and_recordings_parent_perms(self) -> None:
-        import json
+    def test_ffmpeg_fallback_and_recordings_parent_perms(self) -> None:
         import stat
         from agent_voice_input._remote_probe import _is_trusted_runtime_dir
         from agent_voice_input.audio_proc import resolve_ffmpeg_bin
         from agent_voice_input.config import (
-            Config,
-            find_codex_bin,
             get_runtime_dir,
-            has_codex_local_auth,
             resolve_archive_audio_dir,
+            resolve_oauth_auth_dir,
         )
-        from agent_voice_input.refiner_responses import CodexRefiner
 
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             home = root / "home"
-            nvm_v18 = home / ".nvm" / "versions" / "node" / "v18.20.0" / "bin"
-            nvm_v22 = home / ".nvm" / "versions" / "node" / "v22.14.0" / "bin"
-            nvm_v18.mkdir(parents=True)
-            nvm_v22.mkdir(parents=True)
+            home.mkdir(parents=True)
 
-            # Fake `node` exists ONLY inside nvm v22 bin, NOT in minimal `/usr/bin:/bin` PATH!
-            fake_node = nvm_v22 / "node"
-            fake_node.write_text(f"#!{sys.executable}\nimport runpy, sys\nrunpy.run_path(sys.argv[1], run_name='__main__')\n", encoding="utf-8")
-            fake_node.chmod(0o755)
-
-            old_codex = nvm_v18 / "codex"
-            old_codex.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
-            old_codex.chmod(0o755)
-
-            codex_script = nvm_v22 / "codex"
-            codex_script.write_text(
-                "#!/usr/bin/env node\n"
-                "import json, sys\n"
-                "for line in sys.stdin:\n"
-                "    msg = json.loads(line)\n"
-                "    mid = msg.get('id')\n"
-                "    method = msg.get('method', '')\n"
-                "    if method == 'initialize':\n"
-                "        sys.stdout.write(json.dumps({'id': mid, 'result': {'userAgent': 'test'}}) + '\\n')\n"
-                "        sys.stdout.flush()\n"
-                "    elif method == 'getAuthStatus':\n"
-                "        sys.stdout.write(json.dumps({'id': mid, 'result': {'authMethod': 'apikey', 'authToken': 'sk-nvm-ok'}}) + '\\n')\n"
-                "        sys.stdout.flush()\n"
-                "        break\n",
-                encoding="utf-8",
-            )
-            codex_script.chmod(0o755)
-
-            codex_home = home / ".codex"
-            codex_home.mkdir(parents=True)
-            (codex_home / "config.toml").write_text('cli_auth_credentials_store = "auto"\n', encoding="utf-8")
-
-            min_env = {"HOME": str(home), "PATH": "/usr/bin:/bin"}
-            self.assertEqual(find_codex_bin(min_env), str(codex_script))
-            self.assertTrue(has_codex_local_auth(min_env))
-
-            ref = CodexRefiner(Config(), env=min_env)
-            try:
-                method, tok = ref._call_codex_get_auth_status(timeout_sec=3.0)
-                self.assertEqual((method, tok), ("apikey", "sk-nvm-ok"))
-            finally:
-                ref.close()
+            # resolve_oauth_auth_dir stays hermetic and resolves under <app_home>/auth
+            self.assertEqual(resolve_oauth_auth_dir({"HOME": str(home)}), home / ".agent-voice-input" / "auth")
+            self.assertIsNone(resolve_oauth_auth_dir({}))
 
             # resolve_ffmpeg_bin falls back to ~/.local/bin/ffmpeg when preferred & PATH miss
             local_ff = home / ".local" / "bin" / "ffmpeg"

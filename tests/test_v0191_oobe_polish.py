@@ -1252,29 +1252,24 @@ class TestColdReviewFixes(unittest.TestCase):
         self.assertFalse(cli_doctor_mod._is_alternative_provider_invalid("asr", "openai", cfg, creds, env))
         self.assertFalse(cli_doctor_mod._is_alternative_provider_invalid("refiner", "deepseek", cfg, creds, env))
 
-    def test_p2_8_codex_api_key_empty_body_429_triggers_quota_fix_not_unauthorized(self) -> None:
+    def test_p2_8_openai_and_chatgpt_empty_body_429_triggers_quota_fix_not_unauthorized(self) -> None:
+        from agent_voice_input.openai_oauth import REQUIRED_SCOPE, STORE_FILENAME, STORE_VERSION
+
         with tempfile.TemporaryDirectory() as td:
             home = Path(td) / "home"
             rt = Path(td) / "rt"
-            codex_dir = home / ".codex"
             home.mkdir()
             rt.mkdir()
-            codex_dir.mkdir()
-            (codex_dir / "auth.json").write_text(
-                json.dumps({"OPENAI_API_KEY": "sk-unit-good-codex-1"}),
-                encoding="utf-8",
-            )
             env = {
                 "HOME": str(home),
-                "CODEX_HOME": str(codex_dir),
                 "PATH": "",
                 "AGENT_VOICE_INPUT_RUNTIME_DIR": str(rt),
                 "DASHSCOPE_API_KEY": "sk-unit-good-asr-1",
-                "OPENAI_API_KEY": "sk-unit-good-codex-1",
+                "OPENAI_API_KEY": "sk-unit-good-openai-1",
             }
             cfg = Config(
                 asr=AsrConfig(provider="dashscope"),
-                refiner=RefinerConfig(provider="codex"),
+                refiner=RefinerConfig(provider="openai"),
             )
 
             def _tx(req: HttpRequest) -> HttpResponse:
@@ -1295,7 +1290,94 @@ class TestColdReviewFixes(unittest.TestCase):
             txt = out_buf.getvalue()
             self.assertNotIn("429, ", txt.split("unauthorized")[0] if "unauthorized" in txt else "")
             self.assertIn("unexpected HTTP status", txt)
-            self.assertIn("quota/billing error for 'codex'", txt)
+            self.assertIn("quota/billing error for 'openai'", txt)
+
+            # ChatGPT OAuth empty-body 429 -> ChatGPT subscription quota hint (not unauthorized)
+            auth_dir = home / ".agent-voice-input" / "auth"
+            auth_dir.mkdir(parents=True, mode=0o700)
+            os.chmod(auth_dir, 0o700)
+            store_path = auth_dir / STORE_FILENAME
+            store_path.write_text(
+                json.dumps(
+                    {
+                        "version": STORE_VERSION,
+                        "active_profile": "default",
+                        "profiles": {
+                            "default": {
+                                "client_id": "oaiapp_429_test_1234",
+                                "ext_agent_host_id": "11111111-2222-3333-4444-555555555555",
+                                "status": "connected",
+                                "access_token": "oauth-429-tok",
+                                "refresh_token": "rt-429-tok",
+                                "token_type": "Bearer",
+                                "scope": f"openid profile offline_access {REQUIRED_SCOPE}",
+                                "expires_at": int(time.time()) + 3600,
+                                "earliest_refresh_at": int(time.time()) + 1800,
+                                "obtained_at": int(time.time()),
+                                "refreshed_at": int(time.time()),
+                                "account_sub": "sub-429",
+                                "account_email": "alice@example.com",
+                            }
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            os.chmod(store_path, 0o600)
+            cfg_cg = Config(
+                asr=AsrConfig(provider="dashscope"),
+                refiner=RefinerConfig(provider="chatgpt"),
+            )
+            out_cg = io.StringIO()
+            with (
+                mock.patch("sys.platform", "linux"),
+                mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=False),
+                mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
+                mock.patch("agent_voice_input.control_ipc.probe_daemon_status", return_value={"ok": False, "state": "stopped"}),
+                mock.patch("sys.stdout", out_cg),
+            ):
+                rc_cg = cli_doctor_mod._cmd_doctor(cfg_cg, env, ping=True, transport=_tx)
+            self.assertEqual(rc_cg, 1)
+            txt_cg = out_cg.getvalue()
+            self.assertIn("ChatGPT subscription quota/limit reached", txt_cg)
+            self.assertIn("https://chatgpt.com/settings/usage", txt_cg)
+
+
+def _write_connected_chatgpt_oauth(app_home: Path, *, status: str = "connected") -> Path:
+    from agent_voice_input.openai_oauth import REQUIRED_SCOPE, STORE_FILENAME, STORE_VERSION
+
+    auth_dir = app_home / "auth"
+    auth_dir.mkdir(parents=True, exist_ok=True)
+    os.chmod(auth_dir, 0o700)
+    store_path = auth_dir / STORE_FILENAME
+    store_path.write_text(
+        json.dumps(
+            {
+                "version": STORE_VERSION,
+                "active_profile": "default",
+                "profiles": {
+                    "default": {
+                        "client_id": "oaiapp_agy_tip_1234",
+                        "ext_agent_host_id": "11111111-2222-3333-4444-555555555555",
+                        "status": status,
+                        "access_token": "oauth-tip-tok" if status == "connected" else "",
+                        "refresh_token": "rt-tip-tok" if status == "connected" else "",
+                        "token_type": "Bearer",
+                        "scope": f"openid profile offline_access {REQUIRED_SCOPE}" if status == "connected" else "",
+                        "expires_at": int(time.time()) + 3600 if status == "connected" else 0,
+                        "earliest_refresh_at": int(time.time()) + 1800 if status == "connected" else 0,
+                        "obtained_at": int(time.time()),
+                        "refreshed_at": int(time.time()),
+                        "account_sub": "sub-agy-tip",
+                        "account_email": "alice@example.com",
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    os.chmod(store_path, 0o600)
+    return auth_dir
 
 
 def _make_fake_exec(directory: Path, name: str) -> Path:
@@ -1356,44 +1438,35 @@ class AgyOptInTipCliTests(unittest.TestCase):
                 self.assertIn('provider = "agy"', tip_ds)
                 self.assertIn(str(cfg_path), tip_ds)
 
-                # 3. auto -> codex (chatgpt subscription) + agy present -> None
-                codex_chatgpt = root / "codex_chatgpt"
-                codex_chatgpt.mkdir()
-                (codex_chatgpt / "auth.json").write_text(
-                    json.dumps({"auth_mode": "chatgpt", "tokens": {"access_token": "tok-sub-123"}}),
-                    encoding="utf-8",
-                )
-                env_cgpt = _base_env(CODEX_HOME=str(codex_chatgpt), DOUBAO_SPEECH_API_KEY="db-unit-key-12345")
+                # 3. auto -> chatgpt (connected OAuth) + agy present -> None
+                app_cgpt = root / "app_chatgpt"
+                _write_connected_chatgpt_oauth(app_cgpt, status="connected")
+                env_cgpt = _base_env(AGENT_VOICE_INPUT_HOME=str(app_cgpt), DOUBAO_SPEECH_API_KEY="db-unit-key-12345")
                 pipe_cgpt = cfg_mod.explain_pipeline_selection(cfg_auto, cfg_mod.resolve_credentials(cfg_auto, env_cgpt), env_cgpt)
-                self.assertEqual(pipe_cgpt["refiner"]["provider"], "codex")
+                self.assertEqual(pipe_cgpt["refiner"]["provider"], "chatgpt")
+                self.assertTrue(pipe_cgpt["refiner"]["ready"])
                 self.assertIsNone(cli_common_mod._format_agy_opt_in_tip(pipe_cgpt, cfg=cfg_auto, env=env_cgpt))
 
-                # 4. auto -> codex (keyring local auth) + agy present -> None
-                codex_kr = root / "codex_keyring"
-                codex_kr.mkdir()
-                (codex_kr / "config.toml").write_text('cli_auth_credentials_store = "keyring"\n', encoding="utf-8")
-                _make_fake_exec(bin_dir, "codex")
-                env_kr = _base_env(CODEX_HOME=str(codex_kr), DOUBAO_SPEECH_API_KEY="db-unit-key-12345")
-                pipe_kr = cfg_mod.explain_pipeline_selection(cfg_auto, cfg_mod.resolve_credentials(cfg_auto, env_kr), env_kr)
-                self.assertEqual(pipe_kr["refiner"]["provider"], "codex")
-                self.assertEqual(cfg_mod.detect_codex_local_auth_mode(env_kr), "keyring")
-                self.assertIsNone(cli_common_mod._format_agy_opt_in_tip(pipe_kr, cfg=cfg_auto, env=env_kr))
+                # 4. auto -> chatgpt (reauth_required / unready) + agy present -> tip emitted
+                app_reauth = root / "app_chatgpt_reauth"
+                _write_connected_chatgpt_oauth(app_reauth, status="reauth_required")
+                env_reauth = _base_env(AGENT_VOICE_INPUT_HOME=str(app_reauth), DOUBAO_SPEECH_API_KEY="db-unit-key-12345")
+                pipe_reauth = cfg_mod.explain_pipeline_selection(cfg_auto, cfg_mod.resolve_credentials(cfg_auto, env_reauth), env_reauth)
+                self.assertEqual(pipe_reauth["refiner"]["provider"], "chatgpt")
+                self.assertFalse(pipe_reauth["refiner"]["ready"])
+                tip_reauth = cli_common_mod._format_agy_opt_in_tip(pipe_reauth, cfg=cfg_auto, env=env_reauth)
+                self.assertIsNotNone(tip_reauth)
+                assert tip_reauth is not None
+                self.assertIn("currently using chatgpt", tip_reauth)
 
-                # 5. auto -> codex (api_key fallback) + agy present -> tip emitted
-                codex_ak = root / "codex_apikey"
-                codex_ak.mkdir()
-                (codex_ak / "auth.json").write_text(
-                    json.dumps({"auth_mode": "api_key", "OPENAI_API_KEY": "sk-codex-unit-123"}),
-                    encoding="utf-8",
-                )
-                env_ak = _base_env(CODEX_HOME=str(codex_ak), DOUBAO_SPEECH_API_KEY="db-unit-key-12345")
+                # 5. auto -> openai (API key) + agy present -> tip emitted
+                env_ak = _base_env(OPENAI_API_KEY="sk-openai-unit-123", DOUBAO_SPEECH_API_KEY="db-unit-key-12345")
                 pipe_ak = cfg_mod.explain_pipeline_selection(cfg_auto, cfg_mod.resolve_credentials(cfg_auto, env_ak), env_ak)
-                self.assertEqual(pipe_ak["refiner"]["provider"], "codex")
-                self.assertEqual(cfg_mod.detect_codex_local_auth_mode(env_ak), "api_key")
+                self.assertEqual(pipe_ak["refiner"]["provider"], "openai")
                 tip_ak = cli_common_mod._format_agy_opt_in_tip(pipe_ak, cfg=cfg_auto, env=env_ak)
                 self.assertIsNotNone(tip_ak)
                 assert tip_ak is not None
-                self.assertIn("currently using codex", tip_ak)
+                self.assertIn("currently using openai", tip_ak)
 
                 # 6. auto + single-hop passthrough (bypassed=True) + agy present -> None
                 env_sh = _base_env(GEMINI_API_KEY="gm-unit-key-12345")
@@ -1496,14 +1569,10 @@ class AgyOptInTipCliTests(unittest.TestCase):
             self.assertEqual(txt_ds.count("local 'agy' CLI detected"), 1)
             self.assertIn("currently using deepseek", txt_ds)
 
-            # 3. auto -> codex (chatgpt) + agy -> suppressed
-            codex_dir = root / "codex_sub"
-            codex_dir.mkdir()
-            (codex_dir / "auth.json").write_text(
-                json.dumps({"auth_mode": "chatgpt", "tokens": {"access_token": "tok-sub-123"}}),
-                encoding="utf-8",
-            )
-            env_cgpt = {**base, "CODEX_HOME": str(codex_dir), "DOUBAO_SPEECH_API_KEY": "db-unit-key-12345"}
+            # 3. auto -> chatgpt (connected OAuth) + agy -> suppressed
+            app_cgpt = root / "app_chatgpt_start"
+            _write_connected_chatgpt_oauth(app_cgpt, status="connected")
+            env_cgpt = {**base, "AGENT_VOICE_INPUT_HOME": str(app_cgpt), "DOUBAO_SPEECH_API_KEY": "db-unit-key-12345"}
             self.assertNotIn("local 'agy' CLI detected", _run_start(cfg_auto, env_cgpt))
 
             # 4. auto + single-hop bypassed + agy -> suppressed
@@ -1573,19 +1642,19 @@ class AgyOptInTipCliTests(unittest.TestCase):
                 "local 'agy' CLI detected",
                 _run_already_running(cfg_auto, env_cgpt, running_pipe=pipe_cgpt_run),
             )
-            # Mismatched shell CODEX_HOME: daemon reports auth_mode="chatgpt" while calling shell has no Codex login
+            # Mismatched shell env: daemon reports chatgpt ready=True while calling shell has no OAuth login
             self.assertNotIn(
                 "local 'agy' CLI detected",
                 _run_already_running(cfg_auto, env_off, running_pipe=pipe_cgpt_run),
             )
-            # Reverse mismatch: daemon reports auth_mode="api_key" while calling shell has ChatGPT login
-            pipe_apikey_run = {
+            # Reverse mismatch: daemon reports chatgpt ready=False while calling shell has OAuth login
+            pipe_unready_run = {
                 **pipe_cgpt_run,
-                "refiner": {**pipe_cgpt_run["refiner"], "auth_mode": "api_key"},
+                "refiner": {**pipe_cgpt_run["refiner"], "ready": False},
             }
-            txt_already_apikey = _run_already_running(cfg_auto, env_cgpt, running_pipe=pipe_apikey_run)
-            self.assertEqual(txt_already_apikey.count("local 'agy' CLI detected"), 1)
-            self.assertIn("currently using codex", txt_already_apikey)
+            txt_already_unready = _run_already_running(cfg_auto, env_cgpt, running_pipe=pipe_unready_run)
+            self.assertEqual(txt_already_unready.count("local 'agy' CLI detected"), 1)
+            self.assertIn("currently using chatgpt", txt_already_unready)
 
             # Fallback to local pipe_info when running daemon status omits `pipeline`
             txt_already_fallback = _run_already_running(cfg_auto, env_off, running_pipe=None)
@@ -1642,14 +1711,10 @@ class AgyOptInTipCliTests(unittest.TestCase):
             self.assertEqual(txt_ds.count("[refiner]   NOTE local 'agy' CLI detected"), 1)
             self.assertIn("currently using deepseek", txt_ds)
 
-            # 3. auto -> codex (chatgpt) + agy -> suppressed
-            codex_dir = root / "codex_sub"
-            codex_dir.mkdir()
-            (codex_dir / "auth.json").write_text(
-                json.dumps({"auth_mode": "chatgpt", "tokens": {"access_token": "tok-sub-123"}}),
-                encoding="utf-8",
-            )
-            env_cgpt = {**base, "CODEX_HOME": str(codex_dir), "DOUBAO_SPEECH_API_KEY": "db-unit-key-12345"}
+            # 3. auto -> chatgpt (connected OAuth) + agy -> suppressed
+            app_cgpt_doc = root / "app_chatgpt_doc"
+            _write_connected_chatgpt_oauth(app_cgpt_doc, status="connected")
+            env_cgpt = {**base, "AGENT_VOICE_INPUT_HOME": str(app_cgpt_doc), "DOUBAO_SPEECH_API_KEY": "db-unit-key-12345"}
             rc_cg, txt_cg = _run_doctor(cfg_auto, env_cgpt)
             self.assertEqual(rc_cg, 0)
             self.assertNotIn("local 'agy' CLI detected", txt_cg)
@@ -1715,15 +1780,11 @@ class AgyOptInTipCliTests(unittest.TestCase):
             self.assertIn("Tip       local 'agy' CLI detected", txt_unready)
             self.assertIn('provider = "agy"', txt_unready)
 
-            # 2. not asr_ready + codex chatgpt login + agy -> Refiner line shown, agy Tip suppressed
-            codex_dir = root / "codex_sub"
-            codex_dir.mkdir()
-            (codex_dir / "auth.json").write_text(
-                json.dumps({"auth_mode": "chatgpt", "tokens": {"access_token": "tok-sub-123"}}),
-                encoding="utf-8",
-            )
-            txt_unready_cg = _run_init("unready_codex", extra_env={"CODEX_HOME": str(codex_dir)})
-            self.assertIn("Refiner   auto -> codex", txt_unready_cg)
+            # 2. not asr_ready + chatgpt OAuth login + agy -> Refiner line shown, agy Tip suppressed
+            app_cgpt_init = root / "app_chatgpt_init"
+            _write_connected_chatgpt_oauth(app_cgpt_init, status="connected")
+            txt_unready_cg = _run_init("unready_chatgpt", extra_env={"AGENT_VOICE_INPUT_HOME": str(app_cgpt_init)})
+            self.assertIn("Refiner   auto -> chatgpt", txt_unready_cg)
             self.assertNotIn("local 'agy' CLI detected", txt_unready_cg)
 
             # 3. asr_ready + auto -> off + agy -> Tip emitted, Note does not repeat agy parenthetical
@@ -1737,10 +1798,10 @@ class AgyOptInTipCliTests(unittest.TestCase):
             self.assertEqual(txt_ready_ds.count("local 'agy' CLI detected"), 1)
             self.assertIn("currently using deepseek", txt_ready_ds)
 
-            # 5. asr_ready + auto -> codex (chatgpt) + agy -> suppressed
+            # 5. asr_ready + auto -> chatgpt (OAuth) + agy -> suppressed
             txt_ready_cg = _run_init(
-                "ready_codex",
-                extra_env={"CODEX_HOME": str(codex_dir), "DOUBAO_SPEECH_API_KEY": "db-unit-key-12345"},
+                "ready_chatgpt",
+                extra_env={"AGENT_VOICE_INPUT_HOME": str(app_cgpt_init), "DOUBAO_SPEECH_API_KEY": "db-unit-key-12345"},
             )
             self.assertNotIn("local 'agy' CLI detected", txt_ready_cg)
 

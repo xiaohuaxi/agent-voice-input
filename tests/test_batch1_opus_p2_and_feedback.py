@@ -29,13 +29,9 @@ from agent_voice_input.llm_common import AsrResult  # noqa: E402
 from agent_voice_input.audio_proc import AudioGateResult, pack_pcm16_mono_wav  # noqa: E402
 from agent_voice_input.cancel import CancelToken  # noqa: E402
 from agent_voice_input.config import (  # noqa: E402
-    CODEX_PUBLIC_FALLBACK_MODELS,
     Config,
     HotkeyConfig,
     RefinerConfig,
-    _is_codex_lightweight_model_slug,
-    read_codex_models_cache,
-    resolve_codex_default_model,
     resolve_credentials,
 )
 from agent_voice_input.daemon import VoiceInputDaemon  # noqa: E402
@@ -63,7 +59,7 @@ from agent_voice_input.refiner_core import (  # noqa: E402
     _is_codex_model_unsupported_error,
     _is_codex_model_unsupported_text,
 )
-from agent_voice_input.refiner_responses import CodexRefiner, OpenAIResponsesRefiner  # noqa: E402
+from agent_voice_input.refiner_responses import OpenAIResponsesRefiner  # noqa: E402
 from agent_voice_input.session_ctx import SessionTracker  # noqa: E402
 
 
@@ -428,110 +424,73 @@ class Batch1OpusP2AndFeedbackTests(unittest.TestCase):
                 daemon.close()
                 tracker.close()
 
-    def test_friend_p0_codex_model_word_boundary_and_cache_and_succeeded_fallback_memory(self) -> None:
-        """Friend P0: gemini never matched as mini, custom-mini-v1 preserved, cache unified, failed fallback not locked."""
-        self.assertFalse(_is_codex_lightweight_model_slug("gemini"))
-        self.assertFalse(_is_codex_lightweight_model_slug("gemini-2.5-flash"))
-        self.assertFalse(_is_codex_lightweight_model_slug("google/gemini-3.8-flash"))
-        self.assertFalse(_is_codex_lightweight_model_slug("minimax-m2"))
-        self.assertFalse(_is_codex_lightweight_model_slug("lunar-v1"))
-        self.assertTrue(_is_codex_lightweight_model_slug("custom-mini-v1"))
-        self.assertTrue(_is_codex_lightweight_model_slug("gpt-5-mini"))
-        self.assertTrue(_is_codex_lightweight_model_slug("o4-mini"))
-        self.assertTrue(_is_codex_lightweight_model_slug("gpt-6-luna"))
+    def test_friend_p0_chatgpt_oauth_model_selection_never_reads_codex_cache_or_switches_model(self) -> None:
+        """ChatGPT OAuth always targets configured/default gpt-6-luna, never reads ~/.codex/models_cache.json, and fails cleanly on model_not_found."""
+        from agent_voice_input.openai_oauth import REQUIRED_SCOPE, STORE_FILENAME, STORE_VERSION
 
         with tempfile.TemporaryDirectory() as td:
             home = Path(td)
             codex_dir = home / ".codex"
             codex_dir.mkdir(parents=True)
-            env = {"HOME": str(home), "PATH": ""}
-
-            # Missing cache
-            self.assertEqual(read_codex_models_cache(env), ("missing", []))
-            self.assertEqual(cli_doctor_mod._check_codex_model("gpt-6-luna", env), "models_cache.json not found")
-
-            # Non-regular cache path (directory) -> missing
-            (codex_dir / "models_cache.json").mkdir()
-            self.assertEqual(read_codex_models_cache(env), ("missing", []))
-            (codex_dir / "models_cache.json").rmdir()
-
-            # Empty / invalid JSON / non-list models -> unreadable
-            cache = codex_dir / "models_cache.json"
-            cache.write_text("", encoding="utf-8")
-            self.assertEqual(read_codex_models_cache(env), ("unreadable", []))
-            self.assertEqual(cli_doctor_mod._check_codex_model("gpt-6-luna", env), "unreadable models_cache.json")
-            cache.write_text("{bad", encoding="utf-8")
-            self.assertEqual(read_codex_models_cache(env), ("unreadable", []))
-            cache.write_text('{"models": "not-a-list"}', encoding="utf-8")
-            self.assertEqual(read_codex_models_cache(env), ("unreadable", []))
-
-            # Cache with gemini-* only -> NEVER picks gemini, falls back to CODEX_PUBLIC_FALLBACK_MODELS[0]
-            cache.write_text(
-                json.dumps({"models": [{"slug": "gemini-2.5-flash"}, {"slug": "gemini"}, {"slug": "claude-opus"}]}),
-                encoding="utf-8",
-            )
-            self.assertEqual(resolve_codex_default_model(Config(), env), CODEX_PUBLIC_FALLBACK_MODELS[0])
-            self.assertIn("NOT in models_cache.json", cli_doctor_mod._check_codex_model("gpt-6-luna", env))
-            self.assertEqual(cli_doctor_mod._check_codex_model("gemini-2.5-flash", env), "present in models_cache.json")
-
-            # Cache with gemini-* AND custom-mini-v1 -> picks custom-mini-v1
-            cache.write_text(
+            (codex_dir / "models_cache.json").write_text(
                 json.dumps({"models": [{"slug": "gemini-2.5-flash"}, {"slug": "custom-mini-v1"}]}),
                 encoding="utf-8",
             )
-            self.assertEqual(resolve_codex_default_model(Config(), env), "custom-mini-v1")
-
-            # Runtime fallback: failed candidate must NOT be memorized; succeeded candidate IS memorized
-            (codex_dir / "auth.json").write_text(
-                json.dumps({"auth_mode": "chatgpt", "tokens": {"access_token": "tok-123"}}),
+            auth_dir = home / ".agent-voice-input" / "auth"
+            auth_dir.mkdir(parents=True, mode=0o700)
+            os.chmod(auth_dir, 0o700)
+            store_path = auth_dir / STORE_FILENAME
+            store_path.write_text(
+                json.dumps(
+                    {
+                        "version": STORE_VERSION,
+                        "active_profile": "default",
+                        "profiles": {
+                            "default": {
+                                "client_id": "oaiapp_p0_1234",
+                                "ext_agent_host_id": "11111111-2222-3333-4444-555555555555",
+                                "status": "connected",
+                                "access_token": "oauth-p0-tok",
+                                "refresh_token": "rt-p0-tok",
+                                "token_type": "Bearer",
+                                "scope": f"openid profile offline_access {REQUIRED_SCOPE}",
+                                "expires_at": int(time.time()) + 3600,
+                                "earliest_refresh_at": int(time.time()) + 1800,
+                                "obtained_at": int(time.time()),
+                                "refreshed_at": int(time.time()),
+                                "account_sub": "sub-p0",
+                                "account_email": "alice@example.com",
+                            }
+                        },
+                    }
+                ),
                 encoding="utf-8",
             )
-            cache.write_text(
-                json.dumps({"models": [{"slug": "gemini-2.5-flash"}]}),
-                encoding="utf-8",
-            )
+            os.chmod(store_path, 0o600)
+            env = {"HOME": str(home), "PATH": ""}
 
             seen: list[str] = []
-            fail_fallback = {"fail": True}
 
             def _tx(req: HttpRequest) -> HttpResponse:
                 m = json.loads(req.body.decode("utf-8"))["model"]
                 seen.append(m)
-                if m == CODEX_PUBLIC_FALLBACK_MODELS[0]:
-                    return HttpResponse(
-                        400,
-                        {"content-type": "application/json"},
-                        b'{"detail":"The model is not supported when using Codex with a ChatGPT account."}',
-                    )
-                if fail_fallback["fail"]:
-                    return HttpResponse(
-                        400,
-                        {"content-type": "application/json"},
-                        b'{"error":{"code":"model_not_found","message":"The model does not exist"}}',
-                    )
-                return HttpResponse(200, {}, _sse_ok_bytes("精修成功。"))
+                return HttpResponse(
+                    400,
+                    {"content-type": "application/json"},
+                    b'{"error":{"code":"model_not_found","message":"The model does not exist"}}',
+                )
 
-            ref = CodexRefiner(Config(refiner=RefinerConfig(provider="codex", max_retries=0)), env=env, transport=_tx)
+            ref = OpenAIResponsesRefiner(
+                Config(refiner=RefinerConfig(provider="chatgpt", max_retries=0)),
+                provider_name="chatgpt",
+                env=env,
+                transport=_tx,
+            )
             try:
-                # 1st call: primary fails -> switches to 2nd public fallback (never gemini!) -> 2nd also fails
-                r1 = ref.refine("测试失败不锁死")
+                r1 = ref.refine("测试不切换模型")
                 self.assertEqual(r1.used_fallback, "asr_draft")
-                self.assertNotIn("gemini-2.5-flash", seen)
-                self.assertEqual(ref._runtime_fallback_model, "", "failed fallback must NOT be memorized")
-
-                # 2nd call: now fallback succeeds -> memorized for 3rd call
-                seen.clear()
-                fail_fallback["fail"] = False
-                r2 = ref.refine("测试成功后记忆")
-                self.assertEqual(r2.used_fallback, "")
-                self.assertEqual(r2.model, CODEX_PUBLIC_FALLBACK_MODELS[1])
-                self.assertEqual(ref._runtime_fallback_model, CODEX_PUBLIC_FALLBACK_MODELS[1])
-
-                # 3rd call: uses memorized fallback directly
-                seen.clear()
-                r3 = ref.refine("第三句命中记忆")
-                self.assertEqual(r3.used_fallback, "")
-                self.assertEqual(seen, [CODEX_PUBLIC_FALLBACK_MODELS[1]])
+                self.assertEqual(seen, ["gpt-6-luna"])
+                self.assertIn("HTTP 400 (model_not_found)", r1.warning)
             finally:
                 ref.close()
 
@@ -796,22 +755,58 @@ class Batch1OpusP2AndFeedbackTests(unittest.TestCase):
 
     def test_friend_p2_init_refiner_hint_matches_written_config(self) -> None:
         """Friend P2: init prints Refiner from explain_pipeline_selection even when ASR is not ready."""
-        with tempfile.TemporaryDirectory() as td:
-            root = Path(td)
-            codex_dir = root / "codex_home"
-            codex_dir.mkdir()
-            (codex_dir / "auth.json").write_text(
-                json.dumps({"auth_mode": "chatgpt", "tokens": {"access_token": "tok-sub"}}),
+        from agent_voice_input.openai_oauth import REQUIRED_SCOPE, STORE_FILENAME, STORE_VERSION
+
+        def _seed_oauth(home: Path) -> None:
+            auth_dir = home / ".agent-voice-input" / "auth"
+            auth_dir.mkdir(parents=True, exist_ok=True)
+            os.chmod(auth_dir, 0o700)
+            store_path = auth_dir / STORE_FILENAME
+            store_path.write_text(
+                json.dumps(
+                    {
+                        "version": STORE_VERSION,
+                        "active_profile": "default",
+                        "profiles": {
+                            "default": {
+                                "client_id": "oaiapp_init_hint_1234",
+                                "ext_agent_host_id": "11111111-2222-3333-4444-555555555555",
+                                "status": "connected",
+                                "access_token": "tok-init-sub",
+                                "refresh_token": "rt-init-sub",
+                                "token_type": "Bearer",
+                                "scope": f"openid profile offline_access {REQUIRED_SCOPE}",
+                                "expires_at": int(time.time()) + 3600,
+                                "earliest_refresh_at": int(time.time()) + 1800,
+                                "obtained_at": int(time.time()),
+                                "refreshed_at": int(time.time()),
+                                "account_sub": "sub-init",
+                                "account_email": "alice@example.com",
+                            }
+                        },
+                    }
+                ),
                 encoding="utf-8",
             )
+            os.chmod(store_path, 0o600)
 
-            def _run_init(sub: str, extra_args: list[str] | None = None, extra_env: dict[str, str] | None = None) -> str:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+
+            def _run_init(
+                sub: str,
+                *,
+                with_oauth: bool = True,
+                extra_args: list[str] | None = None,
+                extra_env: dict[str, str] | None = None,
+            ) -> str:
                 home = root / sub
                 home.mkdir(parents=True, exist_ok=True)
+                if with_oauth:
+                    _seed_oauth(home)
                 env = {
                     "HOME": str(home),
                     "PATH": "",
-                    "CODEX_HOME": str(codex_dir),
                     "WSL_DISTRO_NAME": "Ubuntu",
                 }
                 if extra_env:
@@ -828,37 +823,38 @@ class Batch1OpusP2AndFeedbackTests(unittest.TestCase):
                 self.assertEqual(rc, 0)
                 return out.getvalue()
 
-            # 1. ASR not ready + --refiner off + Codex login -> must NOT show codex!
+            # 1. ASR not ready + --refiner off + ChatGPT OAuth -> must NOT show chatgpt!
             txt_off = _run_init("case_off", extra_args=["--refiner", "off"])
             self.assertIn("Refiner   off (disabled in config)", txt_off)
-            self.assertNotIn("Refiner   codex", txt_off)
-            self.assertNotIn("Refiner   auto -> codex", txt_off)
+            self.assertNotIn("Refiner   chatgpt", txt_off)
+            self.assertNotIn("Refiner   auto -> chatgpt", txt_off)
 
-            # 2. ASR not ready + --refiner deepseek + Codex login -> must show deepseek (missing API key)
+            # 2. ASR not ready + --refiner deepseek + ChatGPT OAuth -> must show deepseek (missing API key)
             txt_ds = _run_init("case_ds", extra_args=["--refiner", "deepseek"])
             self.assertIn("Refiner   deepseek /", txt_ds)
             self.assertIn("missing API key", txt_ds)
-            self.assertNotIn("auto -> codex", txt_ds)
+            self.assertNotIn("auto -> chatgpt", txt_ds)
 
-            # 3. ASR not ready + default auto + Codex login -> shows auto -> codex
-            txt_auto_codex = _run_init("case_auto_codex")
-            self.assertIn("Refiner   auto -> codex /", txt_auto_codex)
-            self.assertIn("local ChatGPT/Codex login detected", txt_auto_codex)
+            # 3. ASR not ready + default auto + ChatGPT OAuth -> shows auto -> chatgpt
+            txt_auto_cg = _run_init("case_auto_chatgpt")
+            self.assertIn("Refiner   auto -> chatgpt /", txt_auto_cg)
+            self.assertIn("ChatGPT OAuth signed in", txt_auto_cg)
 
-            # 4. ASR not ready + default auto + VOLCENGINE_API_KEY (no Codex) -> shows auto -> volcengine
+            # 4. ASR not ready + default auto + VOLCENGINE_API_KEY (no OAuth) -> shows auto -> volcengine
             txt_auto_volc = _run_init(
                 "case_auto_volc",
-                extra_env={"CODEX_HOME": str(root / "empty_codex"), "VOLCENGINE_API_KEY": "sk-volc-test-123"},
+                with_oauth=False,
+                extra_env={"VOLCENGINE_API_KEY": "sk-volc-test-123"},
             )
             self.assertIn("Refiner   auto -> volcengine /", txt_auto_volc)
 
-            # 5. ASR ready + default auto + Codex login -> shows auto -> codex in pipeline rows
+            # 5. ASR ready + default auto + ChatGPT OAuth -> shows auto -> chatgpt in pipeline rows
             txt_ready = _run_init(
                 "case_ready",
                 extra_env={"DEEPSEEK_API_KEY": "sk-ds-ready-123"},
             )
-            self.assertIn("Refiner   codex /", txt_ready)
-            self.assertIn("auto -> codex", txt_ready)
+            self.assertIn("Refiner   chatgpt /", txt_ready)
+            self.assertIn("auto -> chatgpt", txt_ready)
 
 
 class TestColdReviewFixes(unittest.TestCase):
@@ -1025,18 +1021,11 @@ class TestColdReviewFixes(unittest.TestCase):
         self.assertEqual(seen_urls[0], "https://proxy.example.test/deepseek/v1/responses?tenant=demo")
 
     def test_p1_4_redline_blocks_chatgpt_backend_api_probes_with_zero_http_calls(self) -> None:
-        """P1-4: never emit non-permitted HTTP GET/POST to chatgpt.com/backend-api/* when using API-key mode."""
+        """P1-4: never emit HTTP GET/POST to chatgpt.com/backend-api/* for any provider (chatgpt or API-key)."""
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
-            codex_home = root / "codex_home"
-            codex_home.mkdir()
-            (codex_home / "auth.json").write_text(
-                json.dumps({"auth_mode": "apikey", "OPENAI_API_KEY": "sk-codex-apikey-123"}),
-                encoding="utf-8",
-            )
             env = {
                 "HOME": str(root),
-                "CODEX_HOME": str(codex_home),
                 "AGENT_VOICE_INPUT_HOME": str(root / "avi_home"),
                 "OPENAI_API_KEY": "sk-oa-test-123",
             }
@@ -1046,125 +1035,131 @@ class TestColdReviewFixes(unittest.TestCase):
                 called.append(req)
                 raise AssertionError(f"forbidden network call: {req.method} {req.url}")
 
-            # 1. Codex api_key mode with residual subscription base_url under --no-infer (allow_inference=False)
+            # 1. ChatGPT OAuth (including codex alias) with residual backend-api base_url blocked with 0 HTTP calls
             for residual_url in (
                 "https://chatgpt.com/backend-api/codex",
                 "https://chatgpt.com/backend-api/codex/responses",
             ):
-                cfg_codex = Config(
+                cfg_cg = Config(
                     refiner=RefinerConfig(provider="codex", base_url=residual_url, model="gpt-5-mini")
                 )
-                creds_codex = resolve_credentials(cfg_codex, env)
-                st_ni, _, msg_ni = cli_ping_mod._probe_stage_ping(
-                    stage="refiner",
-                    provider="codex",
-                    cfg=cfg_codex,
-                    creds=creds_codex,
-                    env=env,
-                    base_url=residual_url,
-                    transport=_forbid_tx,
-                    cache={},
-                    allow_inference=False,
-                )
-                self.assertEqual(st_ni, "FAIL")
-                self.assertIn("refiner.base_url", msg_ni)
-                self.assertEqual(called, [])
+                creds_cg = resolve_credentials(cfg_cg, env)
+                for allow_inf in (False, True):
+                    st_cg, _, msg_cg = cli_ping_mod._probe_stage_ping(
+                        stage="refiner",
+                        provider="chatgpt",
+                        cfg=cfg_cg,
+                        creds=creds_cg,
+                        env=env,
+                        base_url=residual_url,
+                        transport=_forbid_tx,
+                        cache={},
+                        allow_inference=allow_inf,
+                    )
+                    self.assertEqual(st_cg, "FAIL")
+                    self.assertIn("refiner.base_url", msg_cg)
+                    self.assertEqual(called, [])
 
-                # 2. Same residual URL under allow_inference=True also blocked with 0 HTTP calls
-                st_live, _, msg_live = cli_ping_mod._probe_stage_ping(
-                    stage="refiner",
-                    provider="codex",
-                    cfg=cfg_codex,
-                    creds=creds_codex,
-                    env=env,
-                    base_url=residual_url,
-                    transport=_forbid_tx,
-                    cache={},
-                    allow_inference=True,
-                )
-                self.assertEqual(st_live, "FAIL")
-                self.assertIn("refiner.base_url", msg_live)
-                self.assertEqual(called, [])
+            # 2. API-key provider pointing at chatgpt.com/backend-api/* (both GET and POST)
+            for bad_consumer_url in (
+                "https://chatgpt.com/backend-api/transcribe",
+                "https://chatgpt.com/backend-api/codex/responses",
+            ):
+                cfg_oa = Config(refiner=RefinerConfig(provider="openai", base_url=bad_consumer_url, model="gpt-5-mini"))
+                creds_oa = resolve_credentials(cfg_oa, env)
+                for allow_inf in (False, True):
+                    st_oa, _, msg_oa = cli_ping_mod._probe_stage_ping(
+                        stage="refiner",
+                        provider="openai",
+                        cfg=cfg_oa,
+                        creds=creds_oa,
+                        env=env,
+                        base_url=bad_consumer_url,
+                        transport=_forbid_tx,
+                        cache={},
+                        allow_inference=allow_inf,
+                    )
+                    self.assertEqual(st_oa, "FAIL")
+                    self.assertIn("refiner.base_url", msg_oa)
+                    self.assertEqual(called, [])
 
-            # 3. Non-codex API-key provider pointing at chatgpt.com/backend-api/transcribe (both GET and POST)
-            bad_consumer_url = "https://chatgpt.com/backend-api/transcribe"
-            cfg_oa = Config(refiner=RefinerConfig(provider="openai", base_url=bad_consumer_url, model="gpt-5-mini"))
-            creds_oa = resolve_credentials(cfg_oa, env)
-            for allow_inf in (False, True):
-                st_oa, _, msg_oa = cli_ping_mod._probe_stage_ping(
-                    stage="refiner",
-                    provider="openai",
-                    cfg=cfg_oa,
-                    creds=creds_oa,
-                    env=env,
-                    base_url=bad_consumer_url,
-                    transport=_forbid_tx,
-                    cache={},
-                    allow_inference=allow_inf,
-                )
-                self.assertEqual(st_oa, "FAIL")
-                self.assertIn("refiner.base_url", msg_oa)
-                self.assertEqual(called, [])
+    def test_p2_1_chatgpt_oauth_account_switch_resets_pool_and_scopes_session_key(self) -> None:
+        """P2-1: after switching ChatGPT OAuth account_sub, pool resets and prompt_cache_key/session-id change immediately."""
+        from agent_voice_input.openai_oauth import REQUIRED_SCOPE, STORE_FILENAME, STORE_VERSION
 
-    def test_p2_1_codex_account_switch_first_utterance_reselects_model(self) -> None:
-        """P2-1: after switching Codex account, the VERY first utterance re-selects model instead of using old fallback."""
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
-            codex_home = root / "codex_home"
-            codex_home.mkdir()
-            (codex_home / "models_cache.json").write_text(
-                json.dumps({"models": [{"slug": "gpt-6-luna"}, {"slug": "gpt-5.4-mini"}]}),
-                encoding="utf-8",
-            )
-            auth_file = codex_home / "auth.json"
-            auth_file.write_text(
-                json.dumps({"auth_mode": "apikey", "OPENAI_API_KEY": "sk-account-a-1111"}),
-                encoding="utf-8",
-            )
-            env = {
-                "HOME": str(root),
-                "CODEX_HOME": str(codex_home),
-                "AGENT_VOICE_INPUT_HOME": str(root / "avi_home"),
-            }
-            cfg = Config(refiner=RefinerConfig(provider="codex", model=""))
+            auth_dir = root / "avi_home" / "auth"
+            auth_dir.mkdir(parents=True, mode=0o700)
+            os.chmod(auth_dir, 0o700)
+            store_path = auth_dir / STORE_FILENAME
+
+            def _write_acct(sub: str, token: str) -> None:
+                store_path.write_text(
+                    json.dumps(
+                        {
+                            "version": STORE_VERSION,
+                            "active_profile": "default",
+                            "profiles": {
+                                "default": {
+                                    "client_id": "oaiapp_p21_1234",
+                                    "ext_agent_host_id": "11111111-2222-3333-4444-555555555555",
+                                    "status": "connected",
+                                    "access_token": token,
+                                    "refresh_token": f"rt-{sub}",
+                                    "token_type": "Bearer",
+                                    "scope": f"openid profile offline_access {REQUIRED_SCOPE}",
+                                    "expires_at": int(time.time()) + 3600,
+                                    "earliest_refresh_at": int(time.time()) + 1800,
+                                    "obtained_at": int(time.time()),
+                                    "refreshed_at": int(time.time()),
+                                    "account_sub": sub,
+                                    "account_email": f"{sub}@example.com",
+                                }
+                            },
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                os.chmod(store_path, 0o600)
+
+            _write_acct("acct-a", "oauth-tok-a-1111")
+            env = {"HOME": str(root), "AGENT_VOICE_INPUT_HOME": str(root / "avi_home")}
+            cfg = Config(refiner=RefinerConfig(provider="chatgpt", model=""))
             creds = resolve_credentials(cfg, env)
 
-            sent_models: list[str] = []
+            seen_reqs: list[tuple[str, str, str]] = []
 
             def _tx(req: HttpRequest) -> HttpResponse:
                 body = json.loads(req.body.decode("utf-8"))
-                mdl = str(body.get("model") or "")
-                sent_models.append(mdl)
-                auth_hdr = req.headers.get("Authorization", "")
-                # Account A rejects gpt-6-luna so CodexRefiner falls back to gpt-5.4-mini and remembers it
-                if "sk-account-a-1111" in auth_hdr and mdl == "gpt-6-luna":
-                    return HttpResponse(
-                        400,
-                        {},
-                        b'{"error":{"code":"model_not_found","message":"The model \'gpt-6-luna\' does not exist"}}',
+                seen_reqs.append(
+                    (
+                        req.headers.get("Authorization", ""),
+                        req.headers.get("session-id", ""),
+                        str(body.get("prompt_cache_key") or ""),
                     )
-                return HttpResponse(200, {}, _sse_ok_bytes(f"ok:{mdl}"))
-
-            ref = CodexRefiner(cfg, creds, env=env, transport=_tx, sleep_fn=lambda _s: None)
-            try:
-                res_a = ref.refine("hello account a")
-                self.assertFalse(res_a.used_fallback)
-                self.assertEqual(res_a.model, "gpt-5.4-mini")
-                self.assertEqual(ref._runtime_fallback_model, "gpt-5.4-mini")
-
-                # Switch auth.json to Account B (bump mtime so cache invalidates)
-                auth_file.write_text(
-                    json.dumps({"auth_mode": "apikey", "OPENAI_API_KEY": "sk-account-b-2222"}),
-                    encoding="utf-8",
                 )
-                st_now = auth_file.stat()
-                os.utime(auth_file, ns=(st_now.st_atime_ns, st_now.st_mtime_ns + 5_000_000_000))
+                return HttpResponse(200, {}, _sse_ok_bytes("ok"))
 
-                sent_models.clear()
-                res_b = ref.refine("hello account b")
-                self.assertFalse(res_b.used_fallback)
-                self.assertEqual(sent_models, ["gpt-6-luna"])
-                self.assertEqual(res_b.model, "gpt-6-luna")
+            ref = OpenAIResponsesRefiner(
+                cfg, creds, provider_name="chatgpt", auth_dir=auth_dir, env=env, transport=_tx, sleep_fn=lambda _s: None
+            )
+            try:
+                res_a = ref.refine("hello account a", session_key="shared-session-1")
+                self.assertEqual(res_a.used_fallback, "")
+                self.assertEqual(res_a.model, "gpt-6-luna")
+
+                _write_acct("acct-b", "oauth-tok-b-2222")
+                with mock.patch.object(ref._pool, "close_all", wraps=ref._pool.close_all) as spy_close:
+                    res_b = ref.refine("hello account b", session_key="shared-session-1")
+                self.assertEqual(res_b.used_fallback, "")
+                self.assertEqual(spy_close.call_count, 1)
+                self.assertEqual(len(seen_reqs), 2)
+                self.assertEqual(seen_reqs[0][0], "Bearer oauth-tok-a-1111")
+                self.assertEqual(seen_reqs[1][0], "Bearer oauth-tok-b-2222")
+                self.assertNotEqual(seen_reqs[0][1], seen_reqs[1][1])
+                self.assertEqual(seen_reqs[0][1], seen_reqs[0][2])
+                self.assertEqual(seen_reqs[1][1], seen_reqs[1][2])
             finally:
                 ref.close()
 

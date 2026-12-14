@@ -63,9 +63,9 @@ from agent_voice_input.config import (  # noqa: E402
     default_config_file_candidates,
     default_env_file_candidates,
     expand_user_path,
-    find_codex_bin,
-    has_codex_local_auth,
+    inspect_chatgpt_oauth_status,
     is_dashscope_native_multimodal_model,
+    is_forbidden_chatgpt_backend_api_url,
     is_gemini_native_url,
     is_hermetic_env,
     load_config,
@@ -74,8 +74,8 @@ from agent_voice_input.config import (  # noqa: E402
     parse_toml,
     redact_secrets,
     resolve_asr_api,
-    resolve_codex_home_dir,
     resolve_credentials,
+    resolve_oauth_auth_dir,
     resolve_target_config_paths,
     select_asr_provider,
     select_refiner_provider,
@@ -855,7 +855,7 @@ class TestConfigTomlAndValidationScenarios(unittest.TestCase):
             with self.assertRaisesRegex(ConfigError, "invalid CLI override key"):
                 load_config(config_path=vi_cfg, env={"HOME": str(root)}, cli_overrides={"bad_scalar": 1})
 
-    def test_provider_inference_codex_discovery_and_redaction_matrix(self) -> None:
+    def test_provider_inference_oauth_discovery_and_redaction_matrix(self) -> None:
         ref_url_cases = [
             ("https://api.deepseek.com/v1", "deepseek"),
             ("https://dashscope.aliyuncs.com/compatible-mode/v1", "dashscope"),
@@ -865,7 +865,6 @@ class TestConfigTomlAndValidationScenarios(unittest.TestCase):
             ("https://api.openai.com/v1", "openai"),
             ("https://api.groq.com/openai/v1", "groq"),
             ("https://api.siliconflow.cn/v1", "siliconflow"),
-            ("https://chatgpt.com/backend-api/codex", "codex"),
             ("https://llm-gateway.corp.example/v1", "openai-compatible"),
         ]
         for url, expected_prov in ref_url_cases:
@@ -873,6 +872,9 @@ class TestConfigTomlAndValidationScenarios(unittest.TestCase):
             self.assertEqual(_infer_provider_from_explicit_refiner_hints(rc), expected_prov)
             cfg = Config(refiner=rc)
             self.assertEqual(select_refiner_provider(cfg, resolve_credentials(cfg, {}), {"HOME": ""}), expected_prov)
+
+        self.assertTrue(is_forbidden_chatgpt_backend_api_url("https://chatgpt.com/backend-api/codex"))
+        self.assertFalse(is_forbidden_chatgpt_backend_api_url("https://api.openai.com/v1"))
 
         self.assertEqual(
             _infer_provider_from_explicit_refiner_hints(RefinerConfig(provider="auto", api_key_env="GROQ_API_KEY")),
@@ -926,55 +928,34 @@ class TestConfigTomlAndValidationScenarios(unittest.TestCase):
         )
         self.assertIsNone(classify_asr_model_api(""))
 
-        # Real temporary NVM / fnm Codex binary discovery & local auth edge cases
+        # ChatGPT OAuth auth_dir resolution & status edge cases
+        from agent_voice_input.openai_oauth import STORE_FILENAME
+
         with tempfile.TemporaryDirectory() as td:
             home = Path(td)
             self.assertFalse(is_hermetic_env(None))
-            self.assertIsNone(resolve_codex_home_dir({"CODEX_HOME": "~otheruser/.codex"}))
+            self.assertIsNone(resolve_oauth_auth_dir({}))
             self.assertEqual(
-                resolve_codex_home_dir({"HOME": str(home), "CODEX_HOME": "~/.codex-alt"}),
-                home / ".codex-alt",
+                resolve_oauth_auth_dir({"HOME": str(home)}),
+                home / ".agent-voice-input" / "auth",
             )
-            self.assertIsNone(find_codex_bin({"CODEX_BIN": "~otheruser/bin/codex"}))
-
-            nvm_v20 = home / ".nvm" / "versions" / "node" / "v20.11.0" / "bin"
-            nvm_v22 = home / ".nvm" / "versions" / "node" / "v22.4.0" / "bin"
-            fnm_v21 = home / ".local" / "share" / "fnm" / "node-versions" / "v21.0.0" / "installation" / "bin"
-            for d in (nvm_v20, nvm_v22, fnm_v21):
-                d.mkdir(parents=True)
-                bin_f = d / "codex"
-                bin_f.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
-                os.chmod(bin_f, 0o755)
-
-            found_nvm = find_codex_bin(
-                {"HOME": str(home), "NVM_DIR": str(home / ".nvm"), "PATH": ""}
+            self.assertEqual(
+                resolve_oauth_auth_dir({"HOME": str(home), "AGENT_VOICE_INPUT_HOME": str(home / "custom-avi")}),
+                home / "custom-avi" / "auth",
             )
-            self.assertEqual(found_nvm, str(nvm_v22 / "codex"))
 
-            # Direct PATH hit
-            found_path = find_codex_bin({"HOME": str(home), "PATH": str(fnm_v21)})
-            self.assertEqual(found_path, str(fnm_v21 / "codex"))
-
-            # Codex auth.json variants: corrupt JSON -> keyring fallback, OPENAI_API_KEY in json, auth_mode=api_key
-            cdir = home / ".codex"
-            cdir.mkdir()
-            auth_f = cdir / "auth.json"
-            cfg_f = cdir / "config.toml"
-
-            auth_f.write_text("{corrupt-json", encoding="utf-8")
-            cfg_f.write_text("", encoding="utf-8")  # 0-byte config.toml -> False
-            self.assertFalse(has_codex_local_auth({"HOME": str(home), "PATH": ""}))
-
-            cfg_f.write_text('cli_auth_credentials_store = "keyring"\n', encoding="utf-8")
-            self.assertTrue(has_codex_local_auth({"HOME": str(home), "PATH": str(nvm_v22)}))
-
-            auth_f.write_text(json.dumps({"OPENAI_API_KEY": "sk-local-auth-key"}), encoding="utf-8")
-            self.assertTrue(has_codex_local_auth({"HOME": str(home), "PATH": ""}))
-
-            auth_f.write_text(json.dumps({"auth_mode": "api_key"}), encoding="utf-8")
-            self.assertTrue(
-                has_codex_local_auth({"HOME": str(home), "PATH": "", "OPENAI_API_KEY": "sk-env-key"})
-            )
+            # Corrupt auth/chatgpt.json -> inspect_chatgpt_oauth_status reports storage_error + corrupted
+            auth_dir = home / ".agent-voice-input" / "auth"
+            auth_dir.mkdir(parents=True, mode=0o700)
+            os.chmod(auth_dir, 0o700)
+            store_f = auth_dir / STORE_FILENAME
+            store_f.write_text("{corrupt-json", encoding="utf-8")
+            os.chmod(store_f, 0o600)
+            st_bad = inspect_chatgpt_oauth_status({"HOME": str(home), "PATH": ""})
+            self.assertFalse(st_bad["connected"])
+            self.assertEqual(st_bad["status"], "corrupted")
+            self.assertTrue(st_bad["corrupted"])
+            self.assertTrue(bool(st_bad["storage_error"]))
 
             # Credentials None cfg & secret redaction URL/JSON escaping
             creds_none = resolve_credentials(None, {"DASHSCOPE_API_KEY": "ds-secret-val"})
@@ -1271,7 +1252,6 @@ class TestCrossLayerHighValueScenarios(unittest.TestCase):
                             bearer_token="sk-test",
                             identity_key="id-1",
                         ),
-                        model="gpt-5-mini",
                         session_uuid="sess-1",
                         body_bytes=b"{}",
                         req_timeout=2.0,

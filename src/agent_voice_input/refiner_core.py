@@ -25,16 +25,25 @@ from .cancel import (
     combine_cancel_check as _combine_cancel_check,
     sleep_cooperative,
 )
-from .config import Config, ProviderCredentials, redact_secrets, resolve_credentials
+from .config import (
+    Config,
+    ProviderCredentials,
+    is_forbidden_chatgpt_backend_api_url,
+    is_openai_official_url,
+    redact_secrets,
+    resolve_credentials,
+)
 from .http_retry import (
     _RATE_PACER,
     compute_retry_delay,
     make_rate_pacer_key,
 )
 from .http_transport import (
+    DEFAULT_CONNECT_TIMEOUT_SEC,
     HttpRequest,
     HttpResponse,
     HttpTransport,
+    HttpTransportError,
     _is_loopback_url,
     classify_transport_error,
     make_urllib_http_transport,
@@ -582,18 +591,104 @@ def effective_refiner_timeout_sec(configured_sec: float, draft_chars: int) -> fl
     return min(max(base, 240.0), base + (draft_chars - 600) * 0.04)
 
 
-def _is_forbidden_chatgpt_backend_api_url(url: str) -> bool:
-    """Return True if ``url`` targets ChatGPT consumer ``chatgpt.com/backend-api/*`` routes (forbidden for API-key probes)."""
-    parsed = urllib.parse.urlsplit(url)
-    host = (parsed.hostname or "").lower().rstrip(".")
-    if host != "chatgpt.com" and not host.endswith(".chatgpt.com"):
+_is_forbidden_chatgpt_backend_api_url = is_forbidden_chatgpt_backend_api_url
+
+
+def _is_strict_official_openai_responses_url(url: str) -> bool:
+    """Return True only for exact official ``https://api.openai.com[:443]/v1/responses`` (no userinfo/query/fragment)."""
+    raw = (url or "").strip()
+    if not raw or not is_openai_official_url(raw):
         return False
-    path_low = urllib.parse.unquote(parsed.path or "").lower()
-    return (
-        path_low == "/backend-api"
-        or path_low.startswith("/backend-api/")
-        or "/backend-api/" in path_low
+    parsed = urllib.parse.urlsplit(raw)
+    path = (parsed.path or "").rstrip("/")
+    return path == "/v1/responses"
+
+
+def make_oauth_http_request_fn(
+    env: Mapping[str, str] | None = None,
+    *,
+    cancel_token: CancelToken | None = None,
+    deadline: float | None = None,
+    transport: HttpTransport | None = None,
+) -> Callable[[str, str, dict[str, str], bytes | None, float], tuple[int, bytes]]:
+    """Build an ``openai_oauth.HttpRequestFn`` backed by ``http_transport`` (honors ``.env`` proxy, deadline, CancelToken)."""
+    from .openai_oauth import (
+        OAuthCancelledError,
+        OAuthTransientError,
+        _HttpBodyTooLargeError,
+        _MAX_HTTP_BODY_BYTES,
     )
+
+    eff_transport = transport if transport is not None else make_urllib_http_transport(env)
+
+    def _oauth_request(
+        method: str,
+        url: str,
+        headers: dict[str, str],
+        body: bytes | None,
+        timeout_sec: float,
+    ) -> tuple[int, bytes]:
+        if cancel_token is not None and cancel_token.is_cancelled():
+            raise OAuthCancelledError("OAuth operation cancelled.")
+        parsed = urllib.parse.urlsplit(url)
+        host = parsed.hostname or "unknown-host"
+        req_timeout = max(0.01, float(timeout_sec))
+        eff_deadline = deadline
+        if eff_deadline is not None:
+            rem = eff_deadline - time.monotonic()
+            if rem <= 0:
+                raise OAuthTransientError(f"OAuth request to {host} timed out.")
+            req_timeout = max(0.01, min(req_timeout, rem))
+        else:
+            eff_deadline = time.monotonic() + req_timeout
+        conn_timeout = min(DEFAULT_CONNECT_TIMEOUT_SEC, req_timeout)
+        method_up = method.upper()
+        is_post = method_up == "POST"
+        req = HttpRequest(
+            url=url,
+            method=method_up,
+            headers=headers,
+            body=body or b"",
+            timeout_sec=req_timeout,
+            deadline=eff_deadline,
+            connect_timeout_sec=conn_timeout,
+            cancel_token=cancel_token,
+            max_response_bytes=_MAX_HTTP_BODY_BYTES,
+            preserve_success_on_cancel=is_post,
+            allow_stale_retry=not is_post,
+        )
+        try:
+            resp = eff_transport(req)
+        except HttpTransportError as exc:
+            if exc.body_too_large:
+                raise _HttpBodyTooLargeError(
+                    f"Response from {host} exceeded size limit.",
+                    status_code=exc.status_code,
+                ) from None
+            if is_post and exc.status_code == 200:
+                raise OAuthTransientError(
+                    f"Network error contacting {host}: {exc}",
+                    status_code=200,
+                ) from None
+            if (cancel_token is not None and cancel_token.is_cancelled()) or (
+                "cancelled" in str(exc).lower()
+            ):
+                raise OAuthCancelledError("OAuth operation cancelled.") from None
+            raise OAuthTransientError(
+                f"Network error contacting {host}: {exc}",
+                status_code=exc.status_code,
+            ) from None
+        except Exception as exc:
+            if cancel_token is not None and cancel_token.is_cancelled():
+                raise OAuthCancelledError("OAuth operation cancelled.") from None
+            raise OAuthTransientError(
+                f"Network error contacting {host}: {type(exc).__name__}"
+            ) from None
+        if resp.status != 200 and cancel_token is not None and cancel_token.is_cancelled():
+            raise OAuthCancelledError("OAuth operation cancelled.")
+        return int(resp.status), bytes(resp.body)
+
+    return _oauth_request
 
 
 _PROBE_ANSI_ESCAPE_RE = re.compile(
@@ -651,7 +746,7 @@ def _run_refiner_retry_loop(
     pacer_key_fn: Callable[[], str],
     secrets_fn: Callable[[], Sequence[str]],
     attempt_fn: Callable[[float, float | None, bool], tuple[str, _TokenUsageTuple, int]],
-    on_401_refresh: Callable[[], None] | None = None,
+    on_401_refresh: Callable[[float], None] | Callable[[], None] | None = None,
     model_fn: Callable[[], str] | None = None,
     on_model_fallback: Callable[[_RefinerAttemptError], bool] | None = None,
     context_chars: int = 0,
@@ -781,9 +876,22 @@ def _run_refiner_retry_loop(
                 _check_cancel()
                 if err.http_status == 401 and on_401_refresh is not None and not refreshed_401:
                     refreshed_401 = True
+                    rem_401 = deadline - clock_fn()
+                    if rem_401 <= 0.02:
+                        return _fb(
+                            "asr_draft",
+                            redact_secrets(str(err), env, cfg=cfg, extra_secrets=secrets),
+                        )
                     try:
-                        on_401_refresh()
+                        try:
+                            on_401_refresh(rem_401)  # type: ignore[call-arg]
+                        except TypeError as type_exc:
+                            if "positional argument" not in str(type_exc):
+                                raise
+                            on_401_refresh()  # type: ignore[call-arg]
                         continue
+                    except OperationCancelled:
+                        raise
                     except Exception as ref_exc:
                         _check_cancel()
                         safe_401 = redact_secrets(
@@ -910,6 +1018,19 @@ class _HttpTransportRefiner(BaseRefiner):
         has_vocabulary_hints: bool = False,
         has_personal_history: bool = False,
     ) -> RefinerResult:
+        if is_forbidden_chatgpt_backend_api_url(url):
+            return _fallback_result(
+                clean_draft,
+                self.provider_name,
+                model,
+                t0,
+                self.clock_fn,
+                "asr_draft",
+                "refusing forbidden chatgpt.com/backend-api/* URL",
+                context_chars=context_chars,
+                context_chunks=context_chunks,
+                used_prior_session=used_prior_session,
+            )
         body_bytes = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         tsec = effective_refiner_timeout_sec(self.cfg.refiner.timeout_sec, len(clean_draft))
         pacer_key = make_rate_pacer_key(self.provider_name, url, pacer_secret)

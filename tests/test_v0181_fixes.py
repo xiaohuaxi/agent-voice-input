@@ -658,16 +658,19 @@ class TestOobeFixesV0181(unittest.TestCase):
             self.assertNotIn("real-default-doubao-speech-key-777", out_single)
             self.assertNotIn("legacy-app-id-555", out_single)
 
-        # 2. Codex auth precedence:
-        #    (a) auth.json has real OPENAI_API_KEY + tool .env has placeholder OPENAI_API_KEY
-        #        -> Codex refiner uses auth.json (ready=true, OK, NOT flagged as placeholder, allowed to --ping).
+        # 2. ChatGPT OAuth vs .env placeholder OPENAI_API_KEY precedence:
+        #    (a) provider="codex" (alias -> chatgpt) with connected OAuth + placeholder OPENAI_API_KEY in .env
+        #        -> ChatGPT OAuth refiner is OK and pinged (NOT flagged as placeholder); unused placeholder still gives rc=1.
+        from agent_voice_input.openai_oauth import REQUIRED_SCOPE, STORE_FILENAME, STORE_VERSION
+
         with tempfile.TemporaryDirectory() as td:
             home = Path(td) / "home"
             rt = Path(td) / "rt"
             app_dir = home / ".agent-voice-input"
             app_dir.mkdir(parents=True, mode=0o700)
-            codex_home = home / ".codex"
-            codex_home.mkdir(parents=True, mode=0o700)
+            auth_dir = app_dir / "auth"
+            auth_dir.mkdir(parents=True, mode=0o700)
+            os.chmod(auth_dir, 0o700)
             (app_dir / "config.toml").write_text(
                 '[asr]\nprovider = "dashscope"\n[refiner]\nprovider = "codex"\n',
                 encoding="utf-8",
@@ -677,14 +680,37 @@ class TestOobeFixesV0181(unittest.TestCase):
                 'OPENAI_API_KEY="<your-openai-api-key>"\n',
                 encoding="utf-8",
             )
-            (codex_home / "auth.json").write_text(
-                json.dumps({"auth_mode": "api_key", "OPENAI_API_KEY": "sk-codex-file-real-key-8888"}),
+            store_path = auth_dir / STORE_FILENAME
+            store_path.write_text(
+                json.dumps(
+                    {
+                        "version": STORE_VERSION,
+                        "active_profile": "default",
+                        "profiles": {
+                            "default": {
+                                "client_id": "oaiapp_doc_test_1234",
+                                "ext_agent_host_id": "11111111-2222-3333-4444-555555555555",
+                                "status": "connected",
+                                "access_token": "oauth-doc-test-token-123",
+                                "refresh_token": "rt-doc-test-123",
+                                "token_type": "Bearer",
+                                "scope": f"openid profile offline_access {REQUIRED_SCOPE}",
+                                "expires_at": int(time.time()) + 3600,
+                                "earliest_refresh_at": int(time.time()) + 1800,
+                                "obtained_at": int(time.time()),
+                                "refreshed_at": int(time.time()),
+                                "account_sub": "sub-doc-test",
+                                "account_email": "alice@example.com",
+                            }
+                        },
+                    }
+                ),
                 encoding="utf-8",
             )
+            os.chmod(store_path, 0o600)
             cfg_c1, env_c1 = load_config(
                 env={
                     "HOME": str(home),
-                    "CODEX_HOME": str(codex_home),
                     "PATH": "",
                     "AGENT_VOICE_INPUT_RUNTIME_DIR": str(rt),
                 },
@@ -698,7 +724,7 @@ class TestOobeFixesV0181(unittest.TestCase):
                     return HttpResponse(
                         status=200,
                         headers={},
-                        body=b'{"id":"r1","status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"OK"}]}]}',
+                        body=b'event: response.completed\ndata: {"type":"response.completed","response":{"output":[{"type":"message","content":[{"type":"output_text","text":"OK"}]}]}}\n\n',
                     )
                 return HttpResponse(status=200, headers={}, body=b'{"data":[]}')
 
@@ -714,25 +740,24 @@ class TestOobeFixesV0181(unittest.TestCase):
                 )
             out_c1 = buf_c1.getvalue()
             # Overall rc is 1 because .env still contains an unused placeholder OPENAI_API_KEY,
-            # but Codex refiner itself MUST be OK via auth.json and MUST be pinged!
+            # but ChatGPT OAuth refiner itself MUST be OK and MUST be pinged!
             self.assertEqual(rc_c1, 1)
-            self.assertIn("[refiner]   OK codex", out_c1)
-            self.assertIn("auth=api_key (auth.json)", out_c1)
+            self.assertIn("[refiner]   OK chatgpt", out_c1)
+            self.assertIn("auth=oauth/connected", out_c1)
             self.assertNotIn("[refiner]   FAIL (PLACEHOLDER KEY)", out_c1)
-            self.assertIn("[ping]      refiner(codex):", out_c1)
+            self.assertIn("[ping]      refiner(chatgpt):", out_c1)
             self.assertIn("openai=FAIL (placeholder in .env)", out_c1)
             self.assertGreaterEqual(len(ping_urls), 2)
 
-            # (b) auth.json has auth_mode=api_key WITHOUT file key -> falls back to .env placeholder OPENAI_API_KEY
-            #     -> Codex refiner MUST report FAIL (PLACEHOLDER KEY) and skip refiner --ping!
-            (codex_home / "auth.json").write_text(
-                json.dumps({"auth_mode": "api_key"}),
+            # (b) provider="openai" with .env placeholder OPENAI_API_KEY
+            #     -> OpenAI refiner MUST report FAIL (PLACEHOLDER KEY) and skip refiner --ping!
+            (app_dir / "config.toml").write_text(
+                '[asr]\nprovider = "dashscope"\n[refiner]\nprovider = "openai"\n',
                 encoding="utf-8",
             )
             cfg_c2, env_c2 = load_config(
                 env={
                     "HOME": str(home),
-                    "CODEX_HOME": str(codex_home),
                     "PATH": "",
                     "AGENT_VOICE_INPUT_RUNTIME_DIR": str(rt),
                 },
@@ -756,11 +781,10 @@ class TestOobeFixesV0181(unittest.TestCase):
                 )
             out_c2 = buf_c2.getvalue()
             self.assertEqual(rc_c2, 1)
-            self.assertIn("[refiner]   FAIL (PLACEHOLDER KEY) codex", out_c2)
-            self.assertNotIn("[ping]      refiner(codex):", out_c2)
+            self.assertIn("[refiner]   FAIL (PLACEHOLDER KEY) openai", out_c2)
+            self.assertNotIn("[ping]      refiner(openai):", out_c2)
             pl_c2 = [ln for ln in out_c2.splitlines() if ln.startswith("[pipeline]")][0]
             self.assertIn("placeholder key in .env: OPENAI_API_KEY", pl_c2)
-            self.assertNotIn("openai", pl_c2)
 
     def test_doctor_pipeline_summary_filters_placeholder_alternatives_mixed_keys(self) -> None:
         from agent_voice_input.config import load_config
@@ -956,23 +980,18 @@ class TestOobeFixesV0181(unittest.TestCase):
             self.assertEqual(doc_ref["pipeline"]["refiner"]["alternatives"], [])
             self.assertEqual(doc_ref["pipeline"]["summary"], pl_ref.split("[pipeline]", 1)[1].strip())
 
-    def test_doctor_codex_expired_auth_syncs_pipeline_ready_and_summary(self) -> None:
-        import base64
+    def test_doctor_chatgpt_reauth_required_syncs_pipeline_ready_and_summary(self) -> None:
         from agent_voice_input.config import load_config
-
-        def _b64u(obj: dict[str, object]) -> str:
-            raw = json.dumps(obj, separators=(",", ":")).encode("utf-8")
-            return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
-
-        expired_jwt = f"{_b64u({'alg': 'RS256', 'typ': 'JWT'})}.{_b64u({'exp': 1_600_000_000, 'sub': 'u1'})}.sig"
+        from agent_voice_input.openai_oauth import STORE_FILENAME, STORE_VERSION
 
         with tempfile.TemporaryDirectory() as td:
             home = Path(td) / "home"
             rt = Path(td) / "rt"
             app_dir = home / ".agent-voice-input"
             app_dir.mkdir(parents=True, mode=0o700)
-            codex_home = home / ".codex"
-            codex_home.mkdir(parents=True, mode=0o700)
+            auth_dir = app_dir / "auth"
+            auth_dir.mkdir(parents=True, mode=0o700)
+            os.chmod(auth_dir, 0o700)
 
             (app_dir / "config.toml").write_text(
                 '[asr]\nprovider = "dashscope"\n[refiner]\nprovider = "auto"\n',
@@ -982,14 +1001,38 @@ class TestOobeFixesV0181(unittest.TestCase):
                 'DASHSCOPE_API_KEY="sk-real-dashscope-token-9999"\n',
                 encoding="utf-8",
             )
-            (codex_home / "auth.json").write_text(
-                json.dumps({"auth_mode": "chatgpt", "tokens": {"access_token": expired_jwt}}),
+            store_path = auth_dir / STORE_FILENAME
+            store_path.write_text(
+                json.dumps(
+                    {
+                        "version": STORE_VERSION,
+                        "active_profile": "default",
+                        "profiles": {
+                            "default": {
+                                "client_id": "oaiapp_reauth_1234",
+                                "ext_agent_host_id": "11111111-2222-3333-4444-555555555555",
+                                "status": "reauth_required",
+                                "access_token": "",
+                                "refresh_token": "",
+                                "token_type": "Bearer",
+                                "scope": "",
+                                "expires_at": 0,
+                                "earliest_refresh_at": 0,
+                                "obtained_at": 1_700_000_000,
+                                "refreshed_at": 0,
+                                "account_sub": "sub-reauth",
+                                "account_email": "alice@example.com",
+                                "last_error": "refresh_token_expired",
+                            }
+                        },
+                    }
+                ),
                 encoding="utf-8",
             )
+            os.chmod(store_path, 0o600)
             cfg, merged_env = load_config(
                 env={
                     "HOME": str(home),
-                    "CODEX_HOME": str(codex_home),
                     "PATH": "",
                     "AGENT_VOICE_INPUT_RUNTIME_DIR": str(rt),
                 },
@@ -1012,16 +1055,16 @@ class TestOobeFixesV0181(unittest.TestCase):
                 rc_json = cli_doctor_mod._cmd_doctor(cfg, merged_env, as_json=True)
             self.assertEqual((rc_txt, rc_json), (1, 1))
             out_txt = buf_txt.getvalue()
-            self.assertIn("[refiner]   FAIL auto -> codex", out_txt)
-            self.assertIn("expired", out_txt)
+            self.assertIn("[refiner]   FAIL auto -> chatgpt", out_txt)
+            self.assertIn("re-login required (refresh_token_expired)", out_txt)
             pl = [ln for ln in out_txt.splitlines() if ln.startswith("[pipeline]")][0]
-            self.assertIn("expired", pl)
-            self.assertNotIn("zero extra API billing", pl)
+            self.assertIn("re-login required", pl)
+            self.assertNotIn("official subscription quota", pl)
             doc = json.loads(buf_json.getvalue())
             self.assertFalse(doc["ok"])
             self.assertFalse(doc["pipeline"]["refiner"]["ready"])
-            self.assertIn("expired", doc["pipeline"]["refiner"]["reason"])
-            self.assertIn("expired", doc["pipeline"]["summary"])
+            self.assertIn("re-login required", doc["pipeline"]["refiner"]["reason"])
+            self.assertIn("re-login required", doc["pipeline"]["summary"])
             self.assertEqual(doc["pipeline"]["summary"], pl.split("[pipeline]", 1)[1].strip())
 
     def test_config_error_hint_and_offline_status_ordering(self) -> None:

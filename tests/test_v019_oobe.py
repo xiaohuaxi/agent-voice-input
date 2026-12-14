@@ -460,7 +460,7 @@ class Roi1ConfigSigAndReadinessTests(unittest.TestCase):
                 self.assertEqual(cli_mod.main(["init"]), 0)
             txt_db = out_db.getvalue()
             self.assertIn("raw transcripts right away", txt_db)
-            self.assertIn("codex login", txt_db)
+            self.assertIn("agent-voice-input auth login", txt_db)
             self.assertIn('refiner.provider = "agy"', txt_db)
 
     def test_daemon_status_response_carries_config_sig_and_path(self) -> None:

@@ -13,7 +13,7 @@ from typing import Any
 import urllib.parse
 
 from .cli_common import _json_dumps_stdout, _kv_line
-from .config import ConfigError, redact_secrets, resolve_app_home_dir
+from .config import ConfigError, load_env_files, redact_secrets, resolve_app_home_dir
 from .openai_oauth import (
     DEFAULT_LOGIN_TIMEOUT_SEC,
     DEFAULT_PROFILE,
@@ -28,6 +28,7 @@ from .openai_oauth import (
     read_status as oauth_read_status,
 )
 from .platform_wsl import is_wsl, resolve_powershell_exe
+from .refiner_core import make_oauth_http_request_fn
 
 DEFAULT_AUTH_PROVIDER = "chatgpt"
 SUPPORTED_AUTH_PROVIDERS: tuple[str, ...] = ("chatgpt",)
@@ -38,7 +39,11 @@ _MAX_PORT = 65535
 _MAX_LOGIN_TIMEOUT_SEC = 3600.0
 _WSL_BROWSER_TIMEOUT_SEC = 10.0
 _WSL_URL_ENV_VAR = "AVI_AUTH_URL"
-_WSL_OPEN_COMMAND = f"Start-Process -FilePath $env:{_WSL_URL_ENV_VAR}"
+_WSL_OPEN_COMMAND = (
+    f"$u = $env:{_WSL_URL_ENV_VAR}; "
+    f"Remove-Item Env:{_WSL_URL_ENV_VAR} -ErrorAction SilentlyContinue; "
+    "Start-Process -FilePath $u"
+)
 
 
 def normalize_auth_provider(provider: str | None) -> str:
@@ -91,12 +96,26 @@ def _is_safe_browser_url(url: str) -> bool:
 
 
 def _merge_wslenv(existing: str, var_name: str) -> str:
-    entries = [part for part in existing.split(":") if part]
     target_upper = var_name.upper()
-    if any(part.split("/", 1)[0].upper() == target_upper for part in entries):
-        return existing
-    entries.append(var_name)
+    entries = [
+        part
+        for part in existing.split(":")
+        if part and part.split("/", 1)[0].upper() != target_upper
+    ]
+    entries.append(f"{var_name}/w")
     return ":".join(entries)
+
+
+def _load_env_for_auth_http(
+    src_env: Mapping[str, str],
+    *,
+    config_path: str | Path | None = None,
+) -> dict[str, str]:
+    """Best-effort merge of ``<app_home>/.env`` behind ``src_env`` for OAuth HTTP proxy settings."""
+    try:
+        return load_env_files(src_env, config_path=config_path)
+    except Exception:
+        return dict(src_env)
 
 
 def open_browser_wsl(
@@ -380,6 +399,9 @@ def _cmd_auth_login(
                 else:
                     print(hint, file=sys.stderr, flush=True)
 
+    http_env = _load_env_for_auth_http(src_env, config_path=config_path)
+    oauth_http_fn = make_oauth_http_request_fn(http_env)
+
     try:
         result = oauth_login(
             auth_dir,
@@ -393,12 +415,13 @@ def _cmd_auth_login(
             notify_fn=_cli_notify,
             stdin_stream=stdin_stream,
             allow_stdin_paste=allow_stdin_paste,
+            http_request_fn=oauth_http_fn,
         )
     except (KeyboardInterrupt, OAuthCancelledError):
         print("Sign-in cancelled.", file=sys.stderr)
         return 130
     except OpenAIOAuthError as exc:
-        print(f"auth error: {redact_secrets(str(exc), src_env)}", file=sys.stderr)
+        print(f"auth error: {redact_secrets(str(exc), http_env)}", file=sys.stderr)
         return 1
 
     for line in _format_auth_login_human(result, provider=canon_provider):
@@ -464,18 +487,22 @@ def _cmd_auth_logout(
         print(f"config error: {redact_secrets(str(exc), src_env)}", file=sys.stderr)
         return 2
 
+    http_env = _load_env_for_auth_http(src_env, config_path=config_path)
+    oauth_http_fn = make_oauth_http_request_fn(http_env)
+
     try:
         result = oauth_logout(
             auth_dir,
             profile=profile,
             forget_client=bool(forget_client),
+            http_request_fn=oauth_http_fn,
         )
     except OpenAIOAuthError as exc:
-        print(f"auth error: {redact_secrets(str(exc), src_env)}", file=sys.stderr)
+        print(f"auth error: {redact_secrets(str(exc), http_env)}", file=sys.stderr)
         return 1
 
     safe_revoke_err = (
-        redact_secrets(result.revoke_error, src_env) if result.revoke_error else ""
+        redact_secrets(result.revoke_error, http_env) if result.revoke_error else ""
     )
     if as_json:
         payload = {

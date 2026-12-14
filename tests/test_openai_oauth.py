@@ -1817,8 +1817,17 @@ class TestOpenAIOAuthEndToEndFlows(unittest.TestCase):
 
         # Logged out & reauth_required states.
         store["profiles"]["default"]["scope"] = oauth.DEFAULT_SCOPES
-        store["profiles"]["default"]["status"] = "logged_out"
-        oauth._write_store(self.auth_dir, store)
+        # Contradictory logged_out with residual tokens -> fail-closed OAuthStorageError.
+        contradictory_store = json.loads(json.dumps(store))
+        contradictory_store["profiles"]["default"]["status"] = "logged_out"
+        oauth._write_store(self.auth_dir, contradictory_store)
+        with self.assertRaises(oauth.OAuthStorageError):
+            oauth.get_access_token(self.auth_dir)
+
+        # Clean logged_out (tokens cleared) -> OAuthAuthRequiredError(code="logged_out").
+        clean_logged_out = json.loads(json.dumps(store))
+        oauth._clear_entry_tokens(clean_logged_out["profiles"]["default"], status="logged_out")
+        oauth._write_store(self.auth_dir, clean_logged_out)
         with self.assertRaises(oauth.OAuthAuthRequiredError) as ctx:
             oauth.get_access_token(self.auth_dir)
         self.assertEqual(ctx.exception.code, "logged_out")
@@ -2787,11 +2796,13 @@ class TestOpenAIOAuthEndToEndFlows(unittest.TestCase):
             with self.assertRaises(oauth.OAuthStorageError):
                 oauth._read_private_json(big_file)
 
-        # 4. Normalization edge cases (non-dict profile, non-string fields, blank token_type)
-        #    and _needs_refresh when access_token is empty.
+        # 4. Fail-closed validation for corrupt profile types/statuses and missing active_profile,
+        #    plus valid field normalization (non-string access_token, blank token_type).
         norm_dir = Path(self._tmp.name) / "norm-auth"
         os.mkdir(norm_dir, 0o700)
         norm_store = norm_dir / oauth.STORE_FILENAME
+
+        # 4a. Non-dict profile entry -> OAuthStorageError (never silently logged_out)
         norm_store.write_text(
             json.dumps(
                 {
@@ -2799,6 +2810,56 @@ class TestOpenAIOAuthEndToEndFlows(unittest.TestCase):
                     "active_profile": "default",
                     "profiles": {
                         "bad_entry": "not-a-dict",
+                        "default": {"status": "logged_out"},
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        os.chmod(norm_store, 0o600)
+        with self.assertRaises(oauth.OAuthStorageError):
+            oauth.read_status(norm_dir, profile="bad_entry")
+        with self.assertRaises(oauth.OAuthStorageError):
+            oauth._read_store(norm_dir)
+
+        # 4b. Unhashable/non-str status (e.g. []) or unknown status -> OAuthStorageError (never TypeError)
+        for bad_status in ([], {"k": "v"}, 123, "unknown_state"):
+            norm_store.write_text(
+                json.dumps(
+                    {
+                        "version": 1,
+                        "active_profile": "default",
+                        "profiles": {"default": {"status": bad_status}},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            os.chmod(norm_store, 0o600)
+            with self.assertRaises(oauth.OAuthStorageError):
+                oauth.read_status(norm_dir)
+
+        # 4c. active_profile missing from profiles -> OAuthStorageError
+        norm_store.write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "active_profile": "ghost",
+                    "profiles": {"default": {"status": "logged_out"}},
+                }
+            ),
+            encoding="utf-8",
+        )
+        os.chmod(norm_store, 0o600)
+        with self.assertRaises(oauth.OAuthStorageError):
+            oauth.read_status(norm_dir)
+
+        # 4d. Intact store normalizes non-string access_token & blank token_type
+        norm_store.write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "active_profile": "default",
+                    "profiles": {
                         "default": {
                             "status": "connected",
                             "client_id": "app_norm_1",
@@ -2814,8 +2875,6 @@ class TestOpenAIOAuthEndToEndFlows(unittest.TestCase):
             encoding="utf-8",
         )
         os.chmod(norm_store, 0o600)
-        st_bad = oauth.read_status(norm_dir, profile="bad_entry")
-        self.assertEqual(st_bad["status"], "logged_out")
         parsed_store = oauth._read_store(norm_dir)
         assert parsed_store is not None
         self.assertEqual(parsed_store["profiles"]["default"]["token_type"], "Bearer")
@@ -4210,6 +4269,122 @@ class TestOpenAIOAuthEndToEndFlows(unittest.TestCase):
                     allow_stdin_paste=True,
                     cancel_check=lambda: cancelled,
                 )
+
+    def test_r1_expected_account_sub_stat_sig_chmod_and_bounded_lock(self) -> None:
+        import time
+
+        self._run_login(access_token="tok_sub_a", refresh_token="ref_sub_a")
+        store_path = self.auth_dir / oauth.STORE_FILENAME
+
+        # 1. stat_signature reflects chmod on both auth_dir and chatgpt.json
+        sig_0 = oauth.stat_signature(self.auth_dir)
+        self.assertIsNotNone(sig_0)
+        os.chmod(store_path, 0o644)
+        sig_file_open = oauth.stat_signature(self.auth_dir)
+        self.assertNotEqual(sig_0, sig_file_open)
+        os.chmod(store_path, 0o600)
+        self.assertEqual(oauth.stat_signature(self.auth_dir), sig_0)
+        os.chmod(self.auth_dir, 0o755)
+        sig_dir_open = oauth.stat_signature(self.auth_dir)
+        self.assertNotEqual(sig_0, sig_dir_open)
+        os.chmod(self.auth_dir, 0o700)
+        self.assertEqual(oauth.stat_signature(self.auth_dir), sig_0)
+
+        # 2. expected_account_sub mismatch rejects fast-path AND force-refresh cross-account return
+        with self.assertRaises(oauth.OAuthAuthRequiredError) as ctx_fast:
+            oauth.get_access_token(
+                self.auth_dir,
+                expected_account_sub="sub_different",
+                endpoints=self.idp.endpoints,
+                now_fn=lambda: self.now,
+            )
+        self.assertEqual(ctx_fast.exception.code, "account_switched")
+
+        with self.assertRaises(oauth.OAuthAuthRequiredError) as ctx_force:
+            oauth.get_access_token(
+                self.auth_dir,
+                force_refresh=True,
+                expected_account_sub="sub_different",
+                endpoints=self.idp.endpoints,
+                now_fn=lambda: self.now,
+            )
+        self.assertEqual(ctx_force.exception.code, "account_switched")
+
+        # 3. Bounded lock wait respects short timeout_sec and cancel_check
+        with oauth._acquire_lock(self.auth_dir, oauth.STORE_LOCK_FILENAME, blocking=True):
+            t0 = time.monotonic()
+            with self.assertRaises(oauth.OAuthTransientError):
+                oauth.get_access_token(
+                    self.auth_dir,
+                    force_refresh=True,
+                    timeout_sec=0.06,
+                    endpoints=self.idp.endpoints,
+                    now_fn=lambda: self.now,
+                )
+            self.assertLess(time.monotonic() - t0, 1.0)
+
+            with self.assertRaises(oauth.OAuthCancelledError):
+                oauth.get_access_token(
+                    self.auth_dir,
+                    force_refresh=True,
+                    timeout_sec=5.0,
+                    cancel_check=lambda: True,
+                    endpoints=self.idp.endpoints,
+                    now_fn=lambda: self.now,
+                )
+
+    def test_r1_make_oauth_http_request_fn_mappings_and_deadline(self) -> None:
+        import time
+        from agent_voice_input.cancel import CancelToken
+        from agent_voice_input.http_transport import HttpResponse, HttpTransportError
+        from agent_voice_input.refiner_core import make_oauth_http_request_fn
+
+        # 1. Body too large -> _HttpBodyTooLargeError with status_code
+        fn_big = make_oauth_http_request_fn(
+            {},
+            transport=lambda _r: (_ for _ in ()).throw(
+                HttpTransportError("too large", retry_kind="never", status_code=200, body_too_large=True)
+            ),
+        )
+        with self.assertRaises(oauth._HttpBodyTooLargeError) as ctx_big:
+            fn_big("POST", "https://auth.openai.com/oauth/token", {}, b"x=1", 5.0)
+        self.assertEqual(ctx_big.exception.status_code, 200)
+
+        # 2. HTTP 200 read-body failure -> OAuthTransientError preserving status_code=200
+        fn_200 = make_oauth_http_request_fn(
+            {},
+            transport=lambda _r: (_ for _ in ()).throw(
+                HttpTransportError("read reset", retry_kind="transient", status_code=200)
+            ),
+        )
+        with self.assertRaises(oauth.OAuthTransientError) as ctx_200:
+            fn_200("POST", "https://auth.openai.com/oauth/token", {}, b"x=1", 5.0)
+        self.assertEqual(ctx_200.exception.status_code, 200)
+
+        # 3. CancelToken -> OAuthCancelledError
+        tok = CancelToken()
+        tok.cancel("shutdown")
+        fn_cancel = make_oauth_http_request_fn(
+            {},
+            cancel_token=tok,
+            transport=lambda _r: HttpResponse(200, {}, b"{}"),
+        )
+        with self.assertRaises(oauth.OAuthCancelledError):
+            fn_cancel("GET", "https://auth.openai.com/jwks", {}, None, 5.0)
+
+        # 4. Deadline clips per-request timeout_sec and enforces max_response_bytes=2MiB
+        captured_reqs = []
+        dl = time.monotonic() + 0.4
+        fn_dl = make_oauth_http_request_fn(
+            {},
+            deadline=dl,
+            transport=lambda r: (captured_reqs.append(r) or HttpResponse(200, {}, b'{"ok":true}')),
+        )
+        st, body = fn_dl("POST", "https://auth.openai.com/oauth/token", {}, b"a=1", 30.0)
+        self.assertEqual(st, 200)
+        self.assertEqual(body, b'{"ok":true}')
+        self.assertLessEqual(captured_reqs[0].timeout_sec, 0.5)
+        self.assertEqual(captured_reqs[0].max_response_bytes, oauth._MAX_HTTP_BODY_BYTES)
 
 
 if __name__ == "__main__":

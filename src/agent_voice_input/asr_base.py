@@ -27,6 +27,7 @@ from .config import (
     Config,
     CredentialItem,
     ProviderCredentials,
+    is_forbidden_chatgpt_backend_api_url,
     redact_secrets,
 )
 from .hotwords import (
@@ -713,6 +714,12 @@ class BaseAsrProvider:
     ) -> HttpResponse:
         eff_tok = cancel_token if cancel_token is not None else req.cancel_token
         eff_cancelled = _combine_cancel_check(is_cancelled, eff_tok)
+        if is_forbidden_chatgpt_backend_api_url(req.url):
+            raise self._fail(
+                "refusing forbidden chatgpt.com/backend-api/* URL",
+                extra_secrets=extra_secrets,
+                retry_kind="never",
+            )
         now = self.clock_fn()
         budget_sec = max(float(self.cfg.asr.timeout_sec), float(req.timeout_sec))
         logical_deadline = deadline if deadline is not None else (now + float(req.timeout_sec))

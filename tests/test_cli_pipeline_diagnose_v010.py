@@ -30,19 +30,16 @@ from agent_voice_input.asr_doubao import DoubaoAsrProvider  # noqa: E402
 from agent_voice_input.http_transport import HttpRequest, HttpResponse  # noqa: E402
 from agent_voice_input.audio_proc import pack_pcm16_mono_wav, save_failed_audio  # noqa: E402
 from agent_voice_input.config import (  # noqa: E402
-    CODEX_SUBSCRIPTION_BASE_URL,
     OPENAI_DEFAULT_BASE_URL,
     AsrConfig,
     Config,
     RefinerConfig,
-    _read_codex_models_cache_slugs,
-    detect_codex_local_auth_mode,
     explain_pipeline_selection,
+    inspect_chatgpt_oauth_status,
     is_loopback_url,
     load_config,
     normalize_asr_provider,
     resolve_asr_api,
-    resolve_codex_default_model,
     resolve_credentials,
     sanitize_base_url,
     select_asr_provider,
@@ -429,12 +426,41 @@ class StartStatusDriftAndHelpTests(unittest.TestCase):
                 srv.close()
                 sock_p.unlink(missing_ok=True)
 
-            # 5. Daemon freezes `active_pipeline` at startup even if auth.json disappears later
+            # 5. Daemon with injected refiner freezes `active_pipeline` at startup even if chatgpt.json disappears later
+            from agent_voice_input.openai_oauth import REQUIRED_SCOPE, STORE_FILENAME, STORE_VERSION
+
             iso_h = root / "iso_daemon_home"
-            c_dir = iso_h / ".codex"
-            c_dir.mkdir(parents=True, mode=0o700)
-            auth_f = c_dir / "auth.json"
-            auth_f.write_text(json.dumps({"tokens": {"access_token": _fake_jwt()}}), encoding="utf-8")
+            a_dir = iso_h / ".agent-voice-input" / "auth"
+            a_dir.mkdir(parents=True, mode=0o700)
+            os.chmod(a_dir, 0o700)
+            auth_f = a_dir / STORE_FILENAME
+            auth_f.write_text(
+                json.dumps(
+                    {
+                        "version": STORE_VERSION,
+                        "active_profile": "default",
+                        "profiles": {
+                            "default": {
+                                "client_id": "oaiapp_freeze_1234",
+                                "ext_agent_host_id": "11111111-2222-3333-4444-555555555555",
+                                "status": "connected",
+                                "access_token": "tok-freeze-123",
+                                "refresh_token": "rt-freeze-123",
+                                "token_type": "Bearer",
+                                "scope": f"openid profile offline_access {REQUIRED_SCOPE}",
+                                "expires_at": int(time.time()) + 3600,
+                                "earliest_refresh_at": int(time.time()) + 1800,
+                                "obtained_at": int(time.time()),
+                                "refreshed_at": int(time.time()),
+                                "account_sub": "sub-freeze",
+                                "account_email": "alice@example.com",
+                            }
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            os.chmod(auth_f, 0o600)
             env_d = {
                 "HOME": str(iso_h),
                 "PATH": "",
@@ -450,10 +476,10 @@ class StartStatusDriftAndHelpTests(unittest.TestCase):
                 Config(), env=env_d, runtime_dir=rt, platform=_MinPlat(), refiner=NoopRefiner()
             )
             try:
-                auth_f.unlink()  # Delete auth.json after startup
+                auth_f.unlink()  # Delete chatgpt.json after startup
                 st_fr = d_freeze.handle_control({"cmd": "status"})
-                self.assertEqual(st_fr["refiner_provider"], "codex")
-                self.assertEqual(st_fr["pipeline"]["refiner"]["provider"], "codex")
+                self.assertEqual(st_fr["refiner_provider"], "chatgpt")
+                self.assertEqual(st_fr["pipeline"]["refiner"]["provider"], "chatgpt")
             finally:
                 d_freeze.close()
 
@@ -489,15 +515,52 @@ class StartStatusDriftAndHelpTests(unittest.TestCase):
 
 
 class PipelineExplainAliasesAndDoubaoPingTests(unittest.TestCase):
-    def test_auto_prefers_zero_billing_codex_and_explain_covers_all_modes(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            home = Path(td)
-            codex_dir = home / ".codex"
-            codex_dir.mkdir(mode=0o700)
-            (codex_dir / "auth.json").write_text(
-                json.dumps({"tokens": {"access_token": _fake_jwt()}}),
+    def test_auto_prefers_chatgpt_oauth_and_explain_covers_all_modes(self) -> None:
+        from agent_voice_input.openai_oauth import REQUIRED_SCOPE, STORE_FILENAME, STORE_VERSION
+
+        def _write_oauth(
+            home_dir: Path,
+            *,
+            status: str = "connected",
+            scope: str = f"openid profile offline_access {REQUIRED_SCOPE}",
+            file_mode: int = 0o600,
+        ) -> Path:
+            auth_dir = home_dir / ".agent-voice-input" / "auth"
+            auth_dir.mkdir(parents=True, exist_ok=True)
+            os.chmod(auth_dir, 0o700)
+            store_path = auth_dir / STORE_FILENAME
+            store_path.write_text(
+                json.dumps(
+                    {
+                        "version": STORE_VERSION,
+                        "active_profile": "default",
+                        "profiles": {
+                            "default": {
+                                "client_id": "oaiapp_explain_1234",
+                                "ext_agent_host_id": "11111111-2222-3333-4444-555555555555",
+                                "status": status,
+                                "access_token": "tok-exp-123" if status == "connected" else "",
+                                "refresh_token": "rt-exp-123" if status == "connected" else "",
+                                "token_type": "Bearer",
+                                "scope": scope,
+                                "expires_at": int(time.time()) + 3600 if status == "connected" else 0,
+                                "earliest_refresh_at": int(time.time()) + 1800 if status == "connected" else 0,
+                                "obtained_at": int(time.time()),
+                                "refreshed_at": int(time.time()),
+                                "account_sub": "sub-exp",
+                                "account_email": "alice@example.com",
+                            }
+                        },
+                    }
+                ),
                 encoding="utf-8",
             )
+            os.chmod(store_path, file_mode)
+            return store_path
+
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            _write_oauth(home, status="connected")
             env_multi = {
                 "HOME": str(home),
                 "PATH": "",
@@ -511,100 +574,38 @@ class PipelineExplainAliasesAndDoubaoPingTests(unittest.TestCase):
             self.assertEqual(sel["asr"]["provider"], "dashscope")
             self.assertTrue(sel["asr"]["ready"])
             self.assertEqual(sel["asr"]["alternatives"], ["doubao", "deepseek", "openrouter"])
-            # Codex subscription MUST win over paid DEEPSEEK/OPENROUTER/DASHSCOPE keys
-            self.assertEqual(detect_codex_local_auth_mode(env_multi), "chatgpt")
-            self.assertEqual(sel["refiner"]["provider"], "codex")
-            self.assertEqual(sel["refiner"]["auth_mode"], "chatgpt")
-            self.assertEqual(sel["refiner"]["base_url"], CODEX_SUBSCRIPTION_BASE_URL)
+            # Connected ChatGPT OAuth MUST win over paid DEEPSEEK/OPENROUTER/DASHSCOPE keys
+            self.assertEqual(inspect_chatgpt_oauth_status(env_multi)["status"], "connected")
+            self.assertEqual(sel["refiner"]["provider"], "chatgpt")
+            self.assertEqual(sel["refiner"]["auth_status"], "connected")
+            self.assertEqual(sel["refiner"]["base_url"], OPENAI_DEFAULT_BASE_URL)
             self.assertTrue(sel["refiner"]["ready"])
-            self.assertIn("zero extra API billing", sel["refiner"]["reason"])
+            self.assertIn("official subscription quota", sel["refiner"]["reason"])
             self.assertEqual(sel["refiner"]["alternatives"], ["openrouter", "deepseek", "dashscope"])
             self.assertIn("alternatives:", sel["summary"])
 
-            # Codex `auth_mode="api_key"` (paid OpenAI API) MUST NOT preempt auto priority or claim zero billing!
-            (codex_dir / "auth.json").write_text(
-                json.dumps(
-                    {
-                        "auth_mode": "api_key",
-                        "OPENAI_API_KEY": "sk-codex-paid-key-1234",
-                        "tokens": {"access_token": _fake_jwt()},  # stale tokens must not override auth_mode=api_key
-                    }
-                ),
-                encoding="utf-8",
-            )
-            self.assertEqual(detect_codex_local_auth_mode(env_multi), "api_key")
-            sel_apikey_multi = explain_pipeline_selection(cfg_auto, env=env_multi)
-            self.assertEqual(sel_apikey_multi["refiner"]["provider"], "openrouter")
-            self.assertIn("codex", sel_apikey_multi["refiner"]["alternatives"])
+            # reauth_required locks auto on chatgpt (never silently falls through to paid API keys)
+            _write_oauth(home, status="reauth_required")
+            sel_reauth = explain_pipeline_selection(cfg_auto, env=env_multi)
+            self.assertEqual(sel_reauth["refiner"]["provider"], "chatgpt")
+            self.assertFalse(sel_reauth["refiner"]["ready"])
+            self.assertIn("not falling back to paid API key", sel_reauth["refiner"]["reason"])
 
-            # When ONLY Codex auth.json API key is available -> auto falls back to codex with honest OpenAI API URL & billing
-            env_codex_apikey_only = {"HOME": str(home), "PATH": "", "DOUBAO_ASR_API_KEY": "db-key-2222"}
-            sel_apikey_only = explain_pipeline_selection(cfg_auto, env=env_codex_apikey_only)
-            self.assertEqual(sel_apikey_only["refiner"]["provider"], "codex")
-            self.assertEqual(sel_apikey_only["refiner"]["auth_mode"], "api_key")
-            self.assertEqual(sel_apikey_only["refiner"]["base_url"], OPENAI_DEFAULT_BASE_URL)
-            self.assertIn("OpenAI API billing", sel_apikey_only["refiner"]["reason"])
-            self.assertNotIn("zero extra API billing", sel_apikey_only["refiner"]["reason"])
+            # Missing required scope also locks auto on chatgpt with ready=False
+            _write_oauth(home, status="connected", scope="openid profile email")
+            sel_noscope = explain_pipeline_selection(cfg_auto, env=env_multi)
+            self.assertEqual(sel_noscope["refiner"]["provider"], "chatgpt")
+            self.assertFalse(sel_noscope["refiner"]["ready"])
+            self.assertIn("missing direct scope", sel_noscope["refiner"]["reason"])
 
-            sel_apikey_explicit = explain_pipeline_selection(
-                Config(refiner=RefinerConfig(provider="codex")), env=env_codex_apikey_only
-            )
-            self.assertIn("API key billing", sel_apikey_explicit["refiner"]["reason"])
+            # Explicitly logged_out falls through to paid API key priority (openrouter)
+            _write_oauth(home, status="logged_out", scope="")
+            sel_logout = explain_pipeline_selection(cfg_auto, env=env_multi)
+            self.assertEqual(sel_logout["refiner"]["provider"], "openrouter")
+            self.assertNotIn("chatgpt", sel_logout["refiner"]["alternatives"])
 
-            # Empty api_key mode in auth.json -> returns "none" (does not fall through to stale tokens)
-            (codex_dir / "auth.json").write_text(
-                json.dumps({"auth_mode": "api_key", "tokens": {"access_token": _fake_jwt()}}),
-                encoding="utf-8",
-            )
-            self.assertEqual(detect_codex_local_auth_mode({"HOME": str(home), "PATH": ""}), "none")
-
-            # Refresh-token-only auth.json without auth_mode + OPENAI_API_KEY in env falls back to api_key in refiner.py,
-            # so config.py MUST classify it as "api_key" (NOT "chatgpt") and NOT preempt OPENROUTER_API_KEY!
-            (codex_dir / "auth.json").write_text(
-                json.dumps({"tokens": {"refresh_token": "rt-only-token"}}),
-                encoding="utf-8",
-            )
-            env_rt_oai = {**env_multi, "OPENAI_API_KEY": "sk-oai-env-fallback-999"}
-            self.assertEqual(detect_codex_local_auth_mode(env_rt_oai), "api_key")
-            self.assertEqual(
-                select_refiner_provider(cfg_auto, resolve_credentials(cfg_auto, env_rt_oai), env_rt_oai),
-                "openrouter",
-            )
-            # Explicit auth_mode="chatgpt" + refresh_token keeps chatgpt subscription priority even with OPENAI_API_KEY in env
-            (codex_dir / "auth.json").write_text(
-                json.dumps({"auth_mode": "chatgpt", "tokens": {"refresh_token": "rt-only-token"}}),
-                encoding="utf-8",
-            )
-            self.assertEqual(detect_codex_local_auth_mode(env_rt_oai), "chatgpt")
-            self.assertEqual(
-                select_refiner_provider(cfg_auto, resolve_credentials(cfg_auto, env_rt_oai), env_rt_oai),
-                "codex",
-            )
-
-            # Keyring mode (unverified offline): MUST NOT preempt paid API keys, falls back to codex only when no API keys set
-            (codex_dir / "auth.json").unlink()
-            fake_cbin = home / "codex"
-            fake_cbin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
-            fake_cbin.chmod(0o755)
-            (codex_dir / "config.toml").write_text('cli_auth_credentials_store = "keyring"\n', encoding="utf-8")
-            env_keyring_multi = {**env_multi, "CODEX_BIN": str(fake_cbin)}
-            self.assertEqual(detect_codex_local_auth_mode(env_keyring_multi), "keyring")
-            sel_kr_multi = explain_pipeline_selection(cfg_auto, env=env_keyring_multi)
-            self.assertEqual(sel_kr_multi["refiner"]["provider"], "openrouter")
-            self.assertIn("codex", sel_kr_multi["refiner"]["alternatives"])
-
-            env_keyring_only = {"HOME": str(home), "PATH": "", "CODEX_BIN": str(fake_cbin), "DOUBAO_ASR_API_KEY": "db-key-2222"}
-            sel_kr = explain_pipeline_selection(cfg_auto, env=env_keyring_only)
-            self.assertEqual(sel_kr["refiner"]["provider"], "codex")
-            self.assertEqual(sel_kr["refiner"]["auth_mode"], "keyring")
-            self.assertIn("unverified offline", sel_kr["refiner"]["reason"])
-            self.assertNotIn("zero extra API billing", sel_kr["refiner"]["reason"])
-            (codex_dir / "config.toml").unlink()
-            # Restore chatgpt auth.json for subsequent assertions
-            (codex_dir / "auth.json").write_text(
-                json.dumps({"tokens": {"access_token": _fake_jwt()}}),
-                encoding="utf-8",
-            )
+            # Restore connected ChatGPT OAuth for subsequent assertions
+            _write_oauth(home, status="connected")
 
             # Single-hop Gemini bypasses Stage 2 and lists ready refiner alternatives
             cfg_gem = Config(asr=AsrConfig(provider="gemini"))
@@ -612,7 +613,7 @@ class PipelineExplainAliasesAndDoubaoPingTests(unittest.TestCase):
             self.assertTrue(sel_gem["asr"]["single_hop"])
             self.assertTrue(sel_gem["refiner"]["bypassed"])
             self.assertEqual(sel_gem["refiner"]["api"], "off")
-            self.assertIn("codex", sel_gem["refiner"]["alternatives"])
+            self.assertIn("chatgpt", sel_gem["refiner"]["alternatives"])
             self.assertIn("bypassed", sel_gem["summary"])
 
             # Explicit refiner.provider="off" & empty credentials auto fallback
@@ -662,7 +663,7 @@ class PipelineExplainAliasesAndDoubaoPingTests(unittest.TestCase):
             self.assertEqual(sel_cust["asr"]["reason"], "explicit asr.provider=dashscope")
             self.assertEqual(sel_cust["refiner"]["reason"], "explicit refiner.provider=deepseek")
 
-            # Auto priority paid refiner (no codex auth)
+            # Auto priority paid refiner (no chatgpt oauth)
             sel_paid = explain_pipeline_selection(
                 Config(),
                 env={"HOME": str(home / "empty"), "PATH": "", "DEEPSEEK_API_KEY": "sk-ds-paid"},
@@ -702,17 +703,6 @@ class PipelineExplainAliasesAndDoubaoPingTests(unittest.TestCase):
             dumped_sel = json.dumps(sel_sec_url)
             for leaked in ("gwpass123", "qsleak", "refpass456", "refqsleak"):
                 self.assertNotIn(leaked, dumped_sel)
-            self.assertEqual(_read_codex_models_cache_slugs({"CODEX_HOME": "~/.codex"}), [])
-            (codex_dir / "models_cache.json").write_text("not-json", encoding="utf-8")
-            self.assertEqual(_read_codex_models_cache_slugs({"HOME": str(home), "PATH": ""}), [])
-            (codex_dir / "models_cache.json").write_text("[]", encoding="utf-8")
-            self.assertEqual(_read_codex_models_cache_slugs({"HOME": str(home), "PATH": ""}), [])
-            (codex_dir / "models_cache.json").write_text('{"models": [{"slug": "custom-mini-v1"}]}', encoding="utf-8")
-            self.assertEqual(resolve_codex_default_model(Config(), {"HOME": str(home), "PATH": ""}), "custom-mini-v1")
-            (codex_dir / "models_cache.json").write_text('{"models": [{"slug": "other-large-model"}]}', encoding="utf-8")
-            self.assertEqual(resolve_codex_default_model(Config(), {"HOME": str(home), "PATH": ""}), "gpt-5.4-mini")
-            (codex_dir / "models_cache.json").write_text("", encoding="utf-8")
-            self.assertEqual(_read_codex_models_cache_slugs({"HOME": str(home), "PATH": ""}), [])
 
     def test_cross_stage_provider_aliases_normalize_cleanly(self) -> None:
         self.assertEqual(normalize_asr_provider("volcengine"), "doubao")

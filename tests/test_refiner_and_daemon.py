@@ -55,7 +55,7 @@ from agent_voice_input.platform_wsl import (  # noqa: E402
 )
 from agent_voice_input.refiner import GeminiRefiner, OpenAICompatibleRefiner, create_refiner  # noqa: E402
 from agent_voice_input.refiner_core import RefinerResult, effective_refiner_timeout_sec  # noqa: E402
-from agent_voice_input.refiner_responses import CodexRefiner, OpenAIResponsesRefiner  # noqa: E402
+from agent_voice_input.refiner_responses import OpenAIResponsesRefiner  # noqa: E402
 from agent_voice_input.session_ctx import SessionTracker  # noqa: E402
 from agent_voice_input.session_registry import write_session_registry_entry  # noqa: E402
 
@@ -105,36 +105,56 @@ def _make_fake_jwt(
     return f"{hdr}.{body}.fakesig"
 
 
-def _write_codex_auth_json(
+def _write_chatgpt_oauth_store(
     home_dir: Path,
     *,
-    access_token: str | None = None,
-    account_id: str = "acct-unit-test-0001",
-    auth_mode: str = "chatgpt",
-    openai_api_key: str | None = None,
-    exp: int | None = 4102444800,
+    access_token: str = "oauth-unit-access-token-0001",
+    refresh_token: str = "rt_unit_refresh_token_0001",
+    account_sub: str = "sub-unit-test-0001",
+    email: str = "alice.unit@example.com",
+    status: str = "connected",
+    expires_at: int | None = None,
+    earliest_refresh_at: int | None = None,
+    scope: str | None = None,
 ) -> Path:
-    cdir = home_dir / ".codex"
-    cdir.mkdir(parents=True, exist_ok=True)
-    auth_file = cdir / "auth.json"
-    tok = access_token if access_token is not None else _make_fake_jwt(exp=exp, account_id=account_id)
-    obj: dict[str, object] = {
-        "auth_mode": auth_mode,
-        "OPENAI_API_KEY": openai_api_key,
-    }
-    if auth_mode == "api_key":
-        obj["tokens"] = None
-    else:
-        tokens_dict: dict[str, object] = {
-            "access_token": tok,
-            "refresh_token": "rt.fake_unit_test_refresh",
-        }
-        if account_id:
-            tokens_dict["account_id"] = account_id
-        obj["tokens"] = tokens_dict
-    auth_file.write_text(json.dumps(obj), encoding="utf-8")
-    auth_file.chmod(0o600)
-    return auth_file
+    from agent_voice_input.openai_oauth import REQUIRED_SCOPE, STORE_FILENAME, STORE_VERSION
+
+    auth_dir = home_dir / ".agent-voice-input" / "auth"
+    auth_dir.mkdir(parents=True, exist_ok=True)
+    os.chmod(auth_dir, 0o700)
+    now = int(time.time())
+    exp = (now + 3600) if expires_at is None else expires_at
+    er = (now + 1800) if earliest_refresh_at is None else earliest_refresh_at
+    eff_scope = f"openid profile email offline_access {REQUIRED_SCOPE}" if scope is None else scope
+    store_file = auth_dir / STORE_FILENAME
+    store_file.write_text(
+        json.dumps(
+            {
+                "version": STORE_VERSION,
+                "active_profile": "default",
+                "profiles": {
+                    "default": {
+                        "client_id": "oaiapp_unit_12345678",
+                        "ext_agent_host_id": "11111111-2222-3333-4444-555555555555",
+                        "status": status,
+                        "access_token": access_token if status == "connected" else "",
+                        "refresh_token": refresh_token if status == "connected" else "",
+                        "token_type": "Bearer",
+                        "scope": eff_scope if status == "connected" else "",
+                        "expires_at": exp if status == "connected" else 0,
+                        "earliest_refresh_at": er if status == "connected" else 0,
+                        "obtained_at": now,
+                        "refreshed_at": now,
+                        "account_sub": account_sub,
+                        "account_email": email,
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    os.chmod(store_file, 0o600)
+    return store_file
 
 
 def _sse_completed_frames(
@@ -166,43 +186,6 @@ def _sse_completed_frames(
 
 class _LocalResponsesServer:
     """Offline localhost HTTP/1.1 Keep-Alive SSE server (deliberately omits Content-Type on 200)."""
-
-    _SUB_GUARD_LOCK = threading.Lock()
-    _ACTIVE_LOOPBACK_PORTS: set[int] = set()
-    _ORIG_VALIDATE_SUB_URL: object = None
-
-    @classmethod
-    def _register_loopback_port(cls, port: int) -> None:
-        import urllib.parse
-        import agent_voice_input.refiner_responses as refiner_mod
-
-        with cls._SUB_GUARD_LOCK:
-            if not cls._ACTIVE_LOOPBACK_PORTS:
-                orig_fn = refiner_mod._validate_codex_subscription_url
-                cls._ORIG_VALIDATE_SUB_URL = orig_fn
-
-                def _allow_active_test_port(url: str) -> None:
-                    parsed = urllib.parse.urlsplit(url)
-                    if (
-                        parsed.scheme.lower() == "http"
-                        and (parsed.hostname or "").lower() == "127.0.0.1"
-                        and parsed.port in cls._ACTIVE_LOOPBACK_PORTS
-                    ):
-                        return
-                    orig_fn(url)
-
-                refiner_mod._validate_codex_subscription_url = _allow_active_test_port  # type: ignore[assignment]
-            cls._ACTIVE_LOOPBACK_PORTS.add(port)
-
-    @classmethod
-    def _unregister_loopback_port(cls, port: int) -> None:
-        import agent_voice_input.refiner_responses as refiner_mod
-
-        with cls._SUB_GUARD_LOCK:
-            cls._ACTIVE_LOOPBACK_PORTS.discard(port)
-            if not cls._ACTIVE_LOOPBACK_PORTS and cls._ORIG_VALIDATE_SUB_URL is not None:
-                refiner_mod._validate_codex_subscription_url = cls._ORIG_VALIDATE_SUB_URL  # type: ignore[assignment]
-                cls._ORIG_VALIDATE_SUB_URL = None
 
     def __init__(self, responder=None, *, accept_delay_sec: float = 0.0) -> None:
         outer = self
@@ -264,8 +247,7 @@ class _LocalResponsesServer:
 
         self._httpd = _Server(("127.0.0.1", 0), _Handler)
         self.port = self._httpd.server_address[1]
-        self._register_loopback_port(self.port)
-        self.base_url = f"http://127.0.0.1:{self.port}/backend-api/codex"
+        self.base_url = f"http://127.0.0.1:{self.port}/v1"
         self._thread = threading.Thread(target=self._httpd.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
         self._thread.start()
 
@@ -332,44 +314,6 @@ class _LocalResponsesServer:
                 pass
         self._httpd.server_close()
         self._thread.join(timeout=1.0)
-        self._unregister_loopback_port(self.port)
-
-
-_MOCK_AUTH_APP_SERVER_CODE = r"""
-import json, os, pathlib, sys
-log_path = pathlib.Path(sys.argv[1])
-mode = sys.argv[2]
-token_out = sys.argv[3] if len(sys.argv) > 3 else ""
-auth_json_out = sys.argv[4] if len(sys.argv) > 4 else ""
-for raw in sys.stdin:
-    msg = json.loads(raw)
-    with log_path.open("a", encoding="utf-8") as lf:
-        lf.write(json.dumps({**msg, "_env_has_oai": "OPENAI_API_KEY" in os.environ}, ensure_ascii=False) + "\n")
-    m = msg.get("method")
-    rid = msg.get("id")
-    if m == "initialize":
-        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": rid, "result": {"userAgent": "mock"}}) + "\n")
-        sys.stdout.flush()
-    elif m == "getAuthStatus":
-        if mode == "fail":
-            sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": rid, "error": {"code": -32000, "message": "refresh network error"}}) + "\n")
-            sys.stdout.flush()
-            continue
-        if auth_json_out:
-            p = pathlib.Path(auth_json_out)
-            p.parent.mkdir(parents=True, exist_ok=True)
-            p.write_text(json.dumps({
-                "auth_mode": "chatgpt",
-                "tokens": {"access_token": token_out, "account_id": "acct-refreshed-disk", "refresh_token": "rt.2"}
-            }), encoding="utf-8")
-        auth_method = "apikey" if mode == "apikey" else "chatgpt"
-        sys.stdout.write(json.dumps({
-            "jsonrpc": "2.0",
-            "id": rid,
-            "result": {"authMethod": auth_method, "authToken": token_out, "requiresOpenaiAuth": True}
-        }) + "\n")
-        sys.stdout.flush()
-"""
 
 
 def _voiced_wav() -> bytes:
@@ -565,25 +509,39 @@ class ExamplesAndShimInvariantsTests(unittest.TestCase):
         self.assertTrue((_REPO_ROOT / "LICENSE").is_file())
         self.assertTrue((_REPO_ROOT / "bin" / "agent-voice-input").is_file())
 
-    def test_codex_command_isolation_effort_mapping_and_no_fast_mode(self) -> None:
+    def test_responses_effort_mapping_and_no_fast_mode(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
-            fake_codex = tmp / "codex"
-            fake_codex.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
-            fake_codex.chmod(0o755)
-            _write_codex_auth_json(tmp)
-            ref = CodexRefiner(Config(), env={"HOME": str(tmp), "CODEX_BIN": str(fake_codex)}, runtime_dir=tmp)
-            cmd = ref._build_auth_refresh_cmd()
-            joined = " ".join(cmd)
-            self.assertIn("mcp_servers={}", cmd)
-            self.assertIn("project_doc_max_bytes=0", cmd)
-            self.assertIn("shell_tool", cmd)
-            self.assertIn("multi_agent", cmd)
-            self.assertNotIn("fast", joined.lower())
-            self.assertNotIn("service_tier", joined.lower())
-            ref.close()
+            _write_chatgpt_oauth_store(tmp)
+            env_oai = {"HOME": str(tmp), "OPENAI_API_KEY": "sk-unit-dummy-000001"}
 
-            # Verify stateless /responses reasoning effort mapping across recommended("") / concrete / default & strict no-Fast
+            # 1. ChatGPT OAuth (official /v1/responses) default effort: gpt-6-luna -> "none", other models -> "low", zero Fast/spoofed headers
+            cg_reqs: list[HttpRequest] = []
+
+            def _cg_tx(req: HttpRequest) -> HttpResponse:
+                cg_reqs.append(req)
+                sse = "".join(_sse_completed_frames(["OAuth精修"])).encode("utf-8")
+                return HttpResponse(200, {"content-type": "text/event-stream"}, sse)
+
+            for cg_model, exp_eff in (("", "none"), ("gpt-6-luna", "none"), ("gpt-5.4-mini", "low")):
+                cfg_cg = Config(refiner=RefinerConfig(provider="chatgpt", model=cg_model))
+                ref_cg = OpenAIResponsesRefiner(cfg_cg, provider_name="chatgpt", env={"HOME": str(tmp)}, transport=_cg_tx)
+                try:
+                    out_cg = ref_cg.refine("测试默认档位")
+                    self.assertEqual(out_cg.text, "OAuth精修")
+                finally:
+                    ref_cg.close()
+                req_cg = cg_reqs[-1]
+                self.assertEqual(req_cg.url, "https://api.openai.com/v1/responses")
+                body_cg = json.loads(req_cg.body.decode("utf-8"))
+                self.assertEqual(body_cg.get("reasoning"), {"effort": exp_eff})
+                self.assertNotIn("service_tier", json.dumps(body_cg).lower())
+                hdr_low = {k.lower() for k in req_cg.headers}
+                self.assertNotIn("originator", hdr_low)
+                self.assertNotIn("chatgpt-account-id", hdr_low)
+                self.assertNotIn("x-codex-routing-hint", hdr_low)
+
+            # 2. Verify stateless /responses reasoning effort mapping across recommended("") / concrete / default & strict no-Fast
             srv = _LocalResponsesServer()
             try:
                 for eff, expected_wire_eff in (
@@ -594,18 +552,20 @@ class ExamplesAndShimInvariantsTests(unittest.TestCase):
                     ("medium", "medium"),
                     ("high", "high"),
                     ("xhigh", "xhigh"),
-                    ("max", "max"),
+                    ("max", "xhigh"),
                     ("default", None),
                 ):
                     cfg_eff = Config(
                         refiner=RefinerConfig(
-                            provider="codex",
+                            provider="openai",
+                            api="responses",
+                            model="gpt-6-luna",
                             base_url=srv.base_url,
                             effort=eff,
                             timeout_sec=3.0,
                         )
                     )
-                    r_eff = CodexRefiner(cfg_eff, env={"HOME": str(tmp)}, runtime_dir=tmp)
+                    r_eff = OpenAIResponsesRefiner(cfg_eff, env=env_oai)
                     try:
                         out = r_eff.refine("测试档位")
                         self.assertTrue(out.text.endswith(":测试档位"))
@@ -625,7 +585,7 @@ class ExamplesAndShimInvariantsTests(unittest.TestCase):
                         self.assertNotIn("reasoning", sent_body)
                     else:
                         self.assertEqual(sent_body["reasoning"], {"effort": expected_wire_eff})
-                # Codex subscription with o3/gpt-5-codex-mini clamps "none"/"minimal" -> "low" and omits on gpt-4o-mini
+                # Reasoning model clamping on /responses: o3/gpt-5-codex-mini clamp none/minimal -> low, gpt-5-mini none -> minimal, gpt-4o-mini omits reasoning
                 for c_mod, c_eff, exp_rsn in (
                     ("o3", "none", {"effort": "low"}),
                     ("gpt-5-codex-mini", "minimal", {"effort": "low"}),
@@ -634,14 +594,15 @@ class ExamplesAndShimInvariantsTests(unittest.TestCase):
                 ):
                     cfg_c = Config(
                         refiner=RefinerConfig(
-                            provider="codex",
+                            provider="openai",
+                            api="responses",
                             model=c_mod,
                             base_url=srv.base_url,
                             effort=c_eff,
                             timeout_sec=3.0,
                         )
                     )
-                    r_c = CodexRefiner(cfg_c, env={"HOME": str(tmp)}, runtime_dir=tmp)
+                    r_c = OpenAIResponsesRefiner(cfg_c, env=env_oai)
                     try:
                         r_c.refine("边界模型")
                     finally:
@@ -701,10 +662,11 @@ class ExamplesAndShimInvariantsTests(unittest.TestCase):
 
 
 class RefinerProtocolAndFallbackTests(unittest.TestCase):
-    def test_codex_luna_incremental_delta_rotation_and_generation_reset(self) -> None:
+    def test_responses_luna_incremental_delta_rotation_and_generation_reset(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
-            _write_codex_auth_json(tmp, account_id="acct-stateless-01")
+            _write_chatgpt_oauth_store(tmp, account_sub="sub-stateless-01")
+            env_oai = {"HOME": str(tmp), "OPENAI_API_KEY": "sk-oai-stateless-01"}
             sid = "abcd1234-0000-0000-0000-000000000001"
             sdir = tmp / ".codex" / "sessions" / "2026" / "11" / "13"
             sdir.mkdir(parents=True)
@@ -725,14 +687,15 @@ class RefinerProtocolAndFallbackTests(unittest.TestCase):
             srv = _LocalResponsesServer()
             cfg = Config(
                 refiner=RefinerConfig(
-                    provider="codex",
+                    provider="openai",
+                    api="responses",
                     model="gpt-6-luna",
                     base_url=srv.base_url,
                     effort="low",
                     timeout_sec=5.0,
                 )
             )
-            ref = CodexRefiner(cfg, env={"HOME": str(tmp)}, runtime_dir=tmp)
+            ref = OpenAIResponsesRefiner(cfg, env=env_oai)
             try:
                 r1 = ref.refine("把 refiner 点 py 修一下", session_key=snap.session_key, tracker=tracker)
                 self.assertEqual(r1.text, "CLEAN#1:把 refiner 点 py 修一下")
@@ -770,16 +733,9 @@ class RefinerProtocolAndFallbackTests(unittest.TestCase):
             b2 = srv.requests[2]["body"]
             b3 = srv.requests[3]["body"]
             assert isinstance(b0, dict) and isinstance(b1, dict) and isinstance(b2, dict) and isinstance(b3, dict)
-            # Deterministic prompt_cache_key & session-id / thread-id per session_key
-            pck = b0["prompt_cache_key"]
-            self.assertTrue(all(b["prompt_cache_key"] == pck for b in (b0, b1, b2, b3)))
-            h0 = srv.requests[0]["headers"]
-            assert isinstance(h0, dict)
-            self.assertEqual(h0.get("session-id"), pck)
-            self.assertEqual(h0.get("thread-id"), pck)
-            self.assertEqual(h0.get("chatgpt-account-id"), "acct-stateless-01")
-            self.assertEqual(h0.get("originator"), "codex_cli_rs")
-            self.assertEqual(h0.get("x-codex-routing-hint"), "model=gpt-6-luna")
+            # Custom loopback URL never leaks prompt_cache_key or session-id
+            for b in (b0, b1, b2, b3):
+                self.assertNotIn("prompt_cache_key", b)
 
             # Developer context chunk + final user draft layout with zero prior draft residue!
             self.assertEqual([it["role"] for it in b0["input"]], ["developer", "user"])
@@ -791,13 +747,39 @@ class RefinerProtocolAndFallbackTests(unittest.TestCase):
             self.assertIn("全新上下文", b3["input"][0]["content"][0]["text"])
             self.assertNotIn("daemon.py", b3["input"][0]["content"][0]["text"])
 
-    def test_codex_fallbacks_to_asr_draft_and_redacts_detail_and_sse_errors(self) -> None:
+            # Official ChatGPT OAuth sends deterministic prompt_cache_key + session-id (and NO spoofed codex headers)
+            oauth_reqs: list[HttpRequest] = []
+
+            def _oauth_tx(req: HttpRequest) -> HttpResponse:
+                oauth_reqs.append(req)
+                return HttpResponse(200, {"content-type": "text/event-stream"}, "".join(_sse_completed_frames(["ok"])).encode("utf-8"))
+
+            ref_cg = OpenAIResponsesRefiner(
+                Config(refiner=RefinerConfig(provider="chatgpt")),
+                provider_name="chatgpt",
+                env={"HOME": str(tmp)},
+                transport=_oauth_tx,
+            )
+            try:
+                ref_cg.refine("第一句", session_key=snap.session_key, tracker=tracker)
+                ref_cg.refine("第二句", session_key=snap.session_key, tracker=tracker)
+            finally:
+                ref_cg.close()
+            self.assertEqual(len(oauth_reqs), 2)
+            ob0 = json.loads(oauth_reqs[0].body.decode("utf-8"))
+            ob1 = json.loads(oauth_reqs[1].body.decode("utf-8"))
+            self.assertEqual(ob0["prompt_cache_key"], ob1["prompt_cache_key"])
+            self.assertEqual(oauth_reqs[0].headers.get("session-id"), ob0["prompt_cache_key"])
+            hdr_low = {k.lower() for k in oauth_reqs[0].headers}
+            for removed_hdr in ("thread-id", "chatgpt-account-id", "originator", "x-codex-routing-hint"):
+                self.assertNotIn(removed_hdr, hdr_low)
+
+    def test_responses_fallbacks_to_asr_draft_and_redacts_detail_and_sse_errors(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
             secret_acct = "acct-" + ("9" * 16)
-            secret_tok = _make_fake_jwt(account_id=secret_acct)
-            _write_codex_auth_json(tmp, access_token=secret_tok, account_id=secret_acct)
-            env = {"HOME": str(tmp), "DASHSCOPE_API_KEY": "MOCK_SECRET_9999"}
+            secret_tok = "sk-oai-secret-" + ("7" * 20)
+            env = {"HOME": str(tmp), "DASHSCOPE_API_KEY": "MOCK_SECRET_9999", "OPENAI_API_KEY": secret_tok}
 
             mode_box = ["fastapi_detail"]
 
@@ -830,12 +812,12 @@ class RefinerProtocolAndFallbackTests(unittest.TestCase):
                     )
 
             srv = _LocalResponsesServer(responder=err_responder)
-            cfg = Config(refiner=RefinerConfig(provider="codex", base_url=srv.base_url, timeout_sec=3.0))
-            ref = CodexRefiner(cfg, env=env, runtime_dir=tmp)
+            cfg = Config(refiner=RefinerConfig(provider="openai", api="responses", base_url=srv.base_url, timeout_sec=3.0))
+            ref = OpenAIResponsesRefiner(cfg, env=env)
             try:
                 res1 = ref.refine("绝不丢失的用户原话")
                 self.assertEqual(res1.text, "绝不丢失的用户原话")
-                self.assertEqual(res1.provider, "codex")
+                self.assertEqual(res1.provider, "openai")
                 self.assertEqual(res1.used_fallback, "asr_draft")
                 self.assertIn("HTTP 400 (bad_request)", res1.warning)
                 for forbidden in ("MOCK_SECRET_9999", secret_acct, secret_tok):
@@ -993,7 +975,7 @@ class RefinerProtocolAndFallbackTests(unittest.TestCase):
         cfg_oai_default = Config(refiner=RefinerConfig(provider="openai"))
         r_oai_default = create_refiner(cfg_oai_default, resolve_credentials(cfg_oai_default, env), env=env, transport=oai_resp_tx)
         self.assertIsInstance(r_oai_default, OpenAIResponsesRefiner)
-        self.assertNotIsInstance(r_oai_default, CodexRefiner)
+        self.assertEqual(r_oai_default.provider_name, "openai")
         try:
             res_oai_def = r_oai_default.refine("测试初稿", session_key="s-oai-def", fallback_context="ctx_0")
             self.assertEqual((res_oai_def.provider, res_oai_def.model, res_oai_def.text), ("openai", "gpt-6-luna", "官方 Responses OK"))
@@ -1002,7 +984,7 @@ class RefinerProtocolAndFallbackTests(unittest.TestCase):
             oai_p = json.loads(oai_resp_seen[0].body.decode("utf-8"))
             self.assertEqual(oai_p["store"], False)
             self.assertEqual(oai_p["stream"], True)
-            self.assertEqual(oai_p["reasoning"], {"effort": "low"})
+            self.assertEqual(oai_p["reasoning"], {"effort": "none"})
             self.assertNotIn("service_tier", oai_p)
             self.assertTrue(oai_p.get("prompt_cache_key"))
         finally:
@@ -1239,11 +1221,11 @@ class RefinerProtocolAndFallbackTests(unittest.TestCase):
         ).refine("安全拦截回退初稿")
         self.assertEqual((res_gem_safe.text, res_gem_safe.used_fallback, res_gem_safe.retries, gem_safe_calls[0]), ("安全拦截回退初稿", "asr_draft", 0, 1))
 
-        # 3. CodexRefiner / OpenAIResponsesRefiner: max_retries=0 skips retry; max_retries=2 recovers
+        # 3. OpenAIResponsesRefiner: max_retries=0 skips retry; max_retries=2 recovers
         #    on transient 503 / SSE server_error, while permanent errors fail fast on attempt 1!
         with tempfile.TemporaryDirectory() as td:
             rt = Path(td)
-            _write_codex_auth_json(rt)
+            env_r = {"HOME": str(rt), "OPENAI_API_KEY": "sk-retry-test-1234"}
             mode_c = ["503"]
 
             def flaky_responder(handler, rec) -> None:
@@ -1271,8 +1253,8 @@ class RefinerProtocolAndFallbackTests(unittest.TestCase):
             srv_r = _LocalResponsesServer(responder=flaky_responder)
             try:
                 # 3a. max_retries = 0 -> strictly 1 attempt
-                cfg_c0 = Config(refiner=RefinerConfig(provider="codex", base_url=srv_r.base_url, max_retries=0))
-                ref_c0 = CodexRefiner(cfg_c0, env={"HOME": str(rt)}, runtime_dir=rt, sleep_fn=lambda _s: None)
+                cfg_c0 = Config(refiner=RefinerConfig(provider="openai", api="responses", base_url=srv_r.base_url, max_retries=0))
+                ref_c0 = OpenAIResponsesRefiner(cfg_c0, env=env_r, sleep_fn=lambda _s: None)
                 try:
                     r_c0 = ref_c0.refine("不重试直接回退")
                     self.assertEqual((r_c0.text, r_c0.used_fallback, r_c0.retries, len(srv_r.requests)), ("不重试直接回退", "asr_draft", 0, 1))
@@ -1282,11 +1264,10 @@ class RefinerProtocolAndFallbackTests(unittest.TestCase):
                 # 3b. max_retries = 2 -> attempt 1 SSE server_error, retry 1 succeeds!
                 srv_r.requests.clear()
                 mode_c[0] = "flaky_once"
-                cfg_c2 = Config(refiner=RefinerConfig(provider="codex", base_url=srv_r.base_url, max_retries=2))
-                ref_c2 = CodexRefiner(
+                cfg_c2 = Config(refiner=RefinerConfig(provider="openai", api="responses", base_url=srv_r.base_url, max_retries=2))
+                ref_c2 = OpenAIResponsesRefiner(
                     cfg_c2,
-                    env={"HOME": str(rt)},
-                    runtime_dir=rt,
+                    env=env_r,
                     sleep_fn=lambda _s: None,
                     rand_fn=lambda: 0.0,
                 )
@@ -1300,10 +1281,9 @@ class RefinerProtocolAndFallbackTests(unittest.TestCase):
                 for perm_msg in ("invalid model gpt-999", "blocked by content_filter", "insufficient_quota"):
                     srv_r.requests.clear()
                     mode_c[0] = f"perm:{perm_msg}"
-                    ref_cp = CodexRefiner(
+                    ref_cp = OpenAIResponsesRefiner(
                         cfg_c2,
-                        env={"HOME": str(rt)},
-                        runtime_dir=rt,
+                        env=env_r,
                         sleep_fn=lambda _s: None,
                     )
                     try:
@@ -1319,7 +1299,7 @@ class RefinerProtocolAndFallbackTests(unittest.TestCase):
                 #     while longer draft (>6 chars) still retries and falls back to asr_draft!
                 mode_c[0] = "empty_completed"
                 srv_r.requests.clear()
-                ref_short = CodexRefiner(cfg_c2, env={"HOME": str(rt)}, runtime_dir=rt, sleep_fn=lambda _s: None)
+                ref_short = OpenAIResponsesRefiner(cfg_c2, env=env_r, sleep_fn=lambda _s: None)
                 try:
                     r_sh = ref_short.refine("嗯。")
                     self.assertEqual(
@@ -1883,10 +1863,17 @@ class DaemonStateMachineAndSocketTests(unittest.TestCase):
             self.assertIn("[refiner]   OK openrouter (model=google/gemini-3.8-flash, api=chat-completions, effort=low)", out)
             self.assertNotIn(secret_or, out)
 
-            # Doctor with codex auth.json (verifying api=responses and zero leakage of access_token / account_id)
-            doc_acct_secret = "acct-doctor-secret-7744"
-            doc_jwt_secret = _make_fake_jwt(account_id=doc_acct_secret)
-            _write_codex_auth_json(Path(td), access_token=doc_jwt_secret, account_id=doc_acct_secret)
+            # Doctor with ChatGPT OAuth store (via codex -> chatgpt alias; verifies api=responses & zero token leakage)
+            doc_acct_secret = "sub-unit-000001"
+            doc_tok_secret = "oauth-doctor-secret-token-99887766"
+            doc_rt_secret = "rt-doctor-secret-token-55443322"
+            _write_chatgpt_oauth_store(
+                Path(td),
+                access_token=doc_tok_secret,
+                refresh_token=doc_rt_secret,
+                account_sub=doc_acct_secret,
+                email="doctor.secret@example.com",
+            )
             cfg_doc_codex, env_doc_codex = load_config(
                 env=env,
                 home_dir=td,
@@ -1902,11 +1889,13 @@ class DaemonStateMachineAndSocketTests(unittest.TestCase):
                 rc_doc_codex = cli_doctor_mod._cmd_doctor(cfg_doc_codex, env_doc_codex)
             out_doc_codex = buf_doc_codex.getvalue()
             self.assertEqual(rc_doc_codex, 0, out_doc_codex)
-            self.assertIn("OK codex", out_doc_codex)
+            self.assertIn("OK chatgpt", out_doc_codex)
             self.assertIn("api=responses", out_doc_codex)
-            self.assertIn("auth=chatgpt (auth.json)", out_doc_codex)
+            self.assertIn("auth=oauth/connected", out_doc_codex)
             self.assertNotIn(doc_acct_secret, out_doc_codex)
-            self.assertNotIn(doc_jwt_secret, out_doc_codex)
+            self.assertNotIn(doc_tok_secret, out_doc_codex)
+            self.assertNotIn(doc_rt_secret, out_doc_codex)
+            self.assertNotIn("doctor.secret@example.com", out_doc_codex)
 
             # Loopback keyless vs explicit api_key_env parity in _cmd_doctor:
             # 1) No api_key_env -> loopback openai-compatible is OK without credentials.
@@ -1969,7 +1958,7 @@ class DaemonStateMachineAndSocketTests(unittest.TestCase):
             # Top-level cli.main() exception redaction: non-prefix UUID-like secret stored ONLY in .env
             # under a custom api_key_env pointer MUST still be redacted on uncaught Exception & ConfigError!
             cfg_dir = Path(td) / ".agent-voice-input"
-            cfg_dir.mkdir(parents=True)
+            cfg_dir.mkdir(parents=True, exist_ok=True)
             custom_uuid_secret = "11111111-" + ("2222-" * 3) + ("3" * 12)
             (cfg_dir / "config.toml").write_text(
                 '[asr]\nprovider = "openai-compatible"\nbase_url = "http://127.0.0.1:8000/v1"\napi_key_env = "CUSTOM_PLAIN_CRED"\n',
@@ -2108,12 +2097,12 @@ class DaemonStateMachineAndSocketTests(unittest.TestCase):
                 ops.append("stop_rec")
                 return self.wav_bytes, self.source
 
-        class _MockRefiner(CodexRefiner):
+        class _MockRefiner(OpenAIResponsesRefiner):
             def prepare_session(self, session_key: str = "") -> None:
                 return None
 
             def refine(self, asr_input, *, session_key: str = "", tracker=None, fallback_context: str = "", **_kw: object):
-                return RefinerResult("精修后完整句子不丢字。", "codex", "gpt-6-luna", 37)
+                return RefinerResult("精修后完整句子不丢字。", "chatgpt", "gpt-6-luna", 37)
 
             def close(self) -> None:
                 return None
@@ -2128,7 +2117,7 @@ class DaemonStateMachineAndSocketTests(unittest.TestCase):
                 runtime_dir=Path(td),
                 platform=plat,
                 asr_provider=_FakeAsr("精修前原始初稿句子"),
-                refiner=_MockRefiner(cfg, env={}, runtime_dir=Path(td)),
+                refiner=_MockRefiner(cfg, env={}),
                 tracker=_isolated_tracker(Path(td)),
             )
             try:
@@ -2275,14 +2264,14 @@ class DaemonStateMachineAndSocketTests(unittest.TestCase):
                     is_single_hop_refined=self.single_hop,
                 )
 
-        class _BlockingRefiner(CodexRefiner):
+        class _BlockingRefiner(OpenAIResponsesRefiner):
             def prepare_session(self, session_key: str = "") -> None:
                 return None
 
             def refine(self, asr_input, *, session_key: str = "", tracker=None, fallback_context: str = "", **_kw: object):
                 in_refiner.set()
                 release_refiner.wait(timeout=2.0)
-                return RefinerResult("双阶段整理精修定稿。", "codex", "gpt-6-luna", 28)
+                return RefinerResult("双阶段整理精修定稿。", "chatgpt", "gpt-6-luna", 28)
 
             def close(self) -> None:
                 return None
@@ -2290,14 +2279,14 @@ class DaemonStateMachineAndSocketTests(unittest.TestCase):
         # 1. Stage 1 ('recognizing') -> Stage 2 ('refining') -> 'done' -> daemon 'idle'
         with tempfile.TemporaryDirectory() as td:
             plat = _FakePlatform()
-            cfg = Config(refiner=RefinerConfig(provider="codex"))
+            cfg = Config(refiner=RefinerConfig(provider="chatgpt"))
             daemon = VoiceInputDaemon(
                 cfg,
                 env={},
                 runtime_dir=Path(td),
                 platform=plat,
                 asr_provider=_BlockingAsr(),
-                refiner=_BlockingRefiner(cfg, env={}, runtime_dir=Path(td)),
+                refiner=_BlockingRefiner(cfg, provider_name="chatgpt", env={}),
                 tracker=_isolated_tracker(Path(td)),
             )
             try:
@@ -2330,8 +2319,8 @@ class DaemonStateMachineAndSocketTests(unittest.TestCase):
         release_asr.set()
         with tempfile.TemporaryDirectory() as td_sh:
             plat_sh = _FakePlatform()
-            cfg_sh = Config(refiner=RefinerConfig(provider="codex", force_on_single_hop=False))
-            ref_sh = CodexRefiner(cfg_sh, env={}, runtime_dir=Path(td_sh))
+            cfg_sh = Config(refiner=RefinerConfig(provider="chatgpt", force_on_single_hop=False))
+            ref_sh = OpenAIResponsesRefiner(cfg_sh, provider_name="chatgpt", env={})
             daemon_sh = VoiceInputDaemon(
                 cfg_sh,
                 env={},
@@ -2466,7 +2455,7 @@ class DaemonStateMachineAndSocketTests(unittest.TestCase):
                 runtime_dir=Path(td_sup),
                 platform=plat_sup,
                 asr_provider=_EmptySlowAsr(),
-                refiner=_BlockingRefiner(cfg_sup, env={}, runtime_dir=Path(td_sup)),
+                refiner=_BlockingRefiner(cfg_sup, env={}),
                 tracker=_isolated_tracker(Path(td_sup)),
             )
             try:
@@ -5283,11 +5272,11 @@ class SerialPipelineAndPasteBoundaryTests(unittest.TestCase):
                 hold_q.set()
                 daemon_q.close()
 
-        # 3. Fast daemon.close() (< 1.0s) when CodexRefiner is blocked mid-SSE stream
+        # 3. Fast daemon.close() (< 1.0s) when OpenAIResponsesRefiner is blocked mid-SSE stream
         #    AND JsonlShimMixin _closed respawn guard + per-proc _pending isolation
         with tempfile.TemporaryDirectory() as td_slow:
             tmp_s = Path(td_slow)
-            _write_codex_auth_json(tmp_s)
+            env_s = {"HOME": str(tmp_s), "OPENAI_API_KEY": "sk-slow-close-test-123"}
             in_stream_evt = threading.Event()
             stop_slow_srv_evt = threading.Event()
 
@@ -5304,11 +5293,11 @@ class SerialPipelineAndPasteBoundaryTests(unittest.TestCase):
 
             srv_slow = _LocalResponsesServer(responder=slow_sse_responder)
             try:
-                cfg_s = Config(refiner=RefinerConfig(provider="codex", base_url=srv_slow.base_url, timeout_sec=15.0))
-                ref_s = CodexRefiner(cfg_s, env={"HOME": str(tmp_s)}, runtime_dir=tmp_s)
+                cfg_s = Config(refiner=RefinerConfig(provider="openai", api="responses", base_url=srv_slow.base_url, timeout_sec=15.0))
+                ref_s = OpenAIResponsesRefiner(cfg_s, env=env_s)
                 daemon_s = VoiceInputDaemon(
                     cfg_s,
-                    env={"HOME": str(tmp_s)},
+                    env=env_s,
                     runtime_dir=tmp_s,
                     platform=_FakePlatform(),
                     asr_provider=_FakeAsr("慢精修关停测试"),
@@ -5323,7 +5312,7 @@ class SerialPipelineAndPasteBoundaryTests(unittest.TestCase):
                 t_close0 = time.monotonic()
                 daemon_s.close()
                 close_elapsed = time.monotonic() - t_close0
-                self.assertLess(close_elapsed, 1.5, f"daemon.close() hung for {close_elapsed:.2f}s on slow CodexRefiner")
+                self.assertLess(close_elapsed, 1.5, f"daemon.close() hung for {close_elapsed:.2f}s on slow OpenAIResponsesRefiner")
             finally:
                 stop_slow_srv_evt.set()
                 srv_slow.close()
@@ -5611,24 +5600,24 @@ class SerialPipelineAndPasteBoundaryTests(unittest.TestCase):
                 load_config(config_path=legacy_json, env={"HOME": str(tmp)}, home_dir=tmp)
             self.assertIn("refiner.extra_instructions", str(cm_leg_p.exception))
 
-            # 1. CodexRefiner stateless /responses sends built-in prompt + extra_instructions (with no-tools constraint)
-            _write_codex_auth_json(tmp)
+            # 1. OpenAIResponsesRefiner stateless /responses sends built-in prompt + extra_instructions (with no-tools constraint)
             srv_prompt = _LocalResponsesServer()
-            cfg_codex = Config(
+            cfg_resp = Config(
                 refiner=RefinerConfig(
-                    provider="codex",
+                    provider="openai",
+                    api="responses",
                     base_url=srv_prompt.base_url,
                     extra_instructions=extra_items,
                     timeout_sec=4.0,
                 )
             )
-            cref = CodexRefiner(cfg_codex, env={"HOME": str(tmp)}, runtime_dir=tmp)
+            cref = OpenAIResponsesRefiner(cfg_resp, env={"HOME": str(tmp), "OPENAI_API_KEY": "sk-unit-dummy-000001"})
             try:
                 r1 = cref.refine("你评估一下看", session_key="sess-p")
                 self.assertEqual(r1.text, "CLEAN#1:你评估一下看")
                 r2 = cref.refine("第二句无状态复用", session_key="sess-p")
                 self.assertEqual(r2.text, "CLEAN#2:第二句无状态复用")
-                cfg_codex.refiner.extra_instructions = ("Updated instruction v2",)
+                cfg_resp.refiner.extra_instructions = ("Updated instruction v2",)
                 r3 = cref.refine("改提示词后立即生效", session_key="sess-p")
                 self.assertEqual(r3.text, "CLEAN#3:改提示词后立即生效")
             finally:
@@ -5700,7 +5689,7 @@ class SerialPipelineAndPasteBoundaryTests(unittest.TestCase):
         self.assertEqual(RefinerConfig(provider="off").effective_api(), "off")
         self.assertEqual(RefinerConfig(provider="openai").effective_api(), "responses")
         self.assertEqual(RefinerConfig(provider="openai", base_url="https://api.openai.com/v1").effective_api(), "responses")
-        self.assertEqual(RefinerConfig(provider="openai", base_url="https://us.api.openai.com/v1").effective_api(), "responses")
+        self.assertEqual(RefinerConfig(provider="openai", base_url="https://us.api.openai.com/v1").effective_api(), "chat-completions")
         self.assertEqual(
             RefinerConfig(provider="openai", base_url="https://api.openai.com/v1/chat/completions").effective_api(),
             "chat-completions",
@@ -5736,14 +5725,14 @@ class SerialPipelineAndPasteBoundaryTests(unittest.TestCase):
             self.assertEqual(loaded_c.refiner.session_max_turns, 42)
             ref_oai_resp = create_refiner(loaded_c, env=oai_test_env)
             self.assertIsInstance(ref_oai_resp, OpenAIResponsesRefiner)
-            self.assertNotIsInstance(ref_oai_resp, CodexRefiner)
+            self.assertEqual(ref_oai_resp.provider_name, "openai")
             ref_oai_resp.close()
 
             # Default provider="openai" (without explicit api) -> OpenAIResponsesRefiner;
             # custom third-party base_url -> OpenAICompatibleRefiner; explicit api always wins
             ref_oai_def = create_refiner(Config(refiner=RefinerConfig(provider="openai")), env=oai_test_env)
             self.assertIsInstance(ref_oai_def, OpenAIResponsesRefiner)
-            self.assertNotIsInstance(ref_oai_def, CodexRefiner)
+            self.assertEqual(ref_oai_def.provider_name, "openai")
             ref_oai_def.close()
 
             ref_oai_proxy = create_refiner(
@@ -5776,13 +5765,13 @@ class SerialPipelineAndPasteBoundaryTests(unittest.TestCase):
                 with self.assertRaises(ConfigError):
                     load_config(config_path=bad_p, env={"HOME": td_cfg}, home_dir=Path(td_cfg))
 
-        # 2. OpenAIResponsesRefiner: HTTP 200 without Content-Type, LB Cookie allowlist, account-switch reset,
-        #    and transparent 1x Keep-Alive idle-disconnect reconnect (zero max_retries consumed!)
+        # 2. OpenAIResponsesRefiner: transparent 1x Keep-Alive idle-disconnect reconnect (zero max_retries consumed!),
+        #    token usage extraction, and identity-switch pool reset!
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
             drop_second_socket = [True]
 
-            def cookie_and_drop_responder(handler, rec) -> None:
+            def idle_drop_responder(handler, rec) -> None:
                 seq = int(rec["seq"])
                 if seq == 1:
                     _LocalResponsesServer.send_sse_200(
@@ -5791,17 +5780,11 @@ class SerialPipelineAndPasteBoundaryTests(unittest.TestCase):
                             ["R1-OK"],
                             usage={"input_tokens": 5000, "input_tokens_details": {"cached_tokens": 0}, "output_tokens": 12},
                         ),
-                        set_cookies=[
-                            "__cf_bm=bm_v1; Path=/; HttpOnly; Secure",
-                            "__cflb=lb_node_a; Path=/; HttpOnly",
-                            "__oailb=oai_shard_7; Path=/; Secure",
-                            "chatgpt_user_secret=MUST_NEVER_BE_STORED; Path=/",
-                        ],
                     )
                     return
                 if seq == 2 and drop_second_socket[0]:
                     drop_second_socket[0] = False
-                    # Simulate Cloudflare closing an idle Keep-Alive TCP connection before sending status line!
+                    # Simulate edge closing an idle Keep-Alive TCP connection before sending status line!
                     handler.close_connection = True
                     try:
                         handler.connection.shutdown(2)
@@ -5817,42 +5800,21 @@ class SerialPipelineAndPasteBoundaryTests(unittest.TestCase):
                     ),
                 )
 
-            srv = _LocalResponsesServer(responder=cookie_and_drop_responder)
+            srv = _LocalResponsesServer(responder=idle_drop_responder)
             try:
-                _write_codex_auth_json(tmp, account_id="acct-alpha")
+                env_oai_ka = {"HOME": str(tmp), "OPENAI_API_KEY": "sk-oai-keepalive-alpha"}
                 # max_retries = 0 proves idle-disconnect reconnect does NOT consume max_retries budget!
-                cfg = Config(refiner=RefinerConfig(provider="codex", base_url=srv.base_url, max_retries=0, timeout_sec=5.0))
-                ref = CodexRefiner(cfg, env={"HOME": str(tmp)}, runtime_dir=tmp)
+                cfg = Config(refiner=RefinerConfig(provider="openai", api="responses", base_url=srv.base_url, max_retries=0, timeout_sec=5.0))
+                ref = OpenAIResponsesRefiner(cfg, env=env_oai_ka)
                 try:
-                    res1 = ref.refine("第一轮拿 Cookie", session_key="codex:s1", fallback_context="ctx_body")
+                    res1 = ref.refine("第一轮建立长连接", session_key="codex:s1", fallback_context="ctx_body")
                     self.assertEqual(res1.text, "R1-OK")
                     self.assertEqual((res1.input_tokens, res1.cached_input_tokens, res1.output_tokens, res1.reasoning_tokens), (5000, 0, 12, 0))
 
-                    # Req 2 hits simulated idle Keep-Alive disconnect on reused socket, reconnects 1x transparently & echoes LB cookies!
+                    # Req 2 hits simulated idle Keep-Alive disconnect on reused socket, reconnects 1x transparently!
                     res2 = ref.refine("第二轮断连重发", session_key="codex:s1", fallback_context="ctx_body")
                     self.assertEqual((res2.text, res2.used_fallback, res2.retries), ("R3-OK", "", 0))
                     self.assertEqual((res2.input_tokens, res2.cached_input_tokens, res2.output_tokens, res2.reasoning_tokens), (5010, 4864, 14, 4))
-
-                    hdr_reconnected = srv.requests[-1]["headers"]
-                    assert isinstance(hdr_reconnected, dict)
-                    cookie_sent = hdr_reconnected.get("cookie", "")
-                    self.assertIn("__cf_bm=bm_v1", cookie_sent)
-                    self.assertIn("__cflb=lb_node_a", cookie_sent)
-                    self.assertIn("__oailb=oai_shard_7", cookie_sent)
-                    self.assertNotIn("chatgpt_user_secret", cookie_sent)
-                    port_acct_alpha = srv.requests[-1]["client_port"]
-
-                    # Switch account_id in auth.json (bumping mtime_ns) -> clears LB cookies AND closes old Keep-Alive socket!
-                    auth_p = _write_codex_auth_json(tmp, account_id="acct-beta")
-                    st_prev = auth_p.stat()
-                    os.utime(auth_p, ns=(st_prev.st_atime_ns, st_prev.st_mtime_ns + 5_000_000))
-                    res3 = ref.refine("切换账号后清空 Cookie", session_key="codex:s1")
-                    self.assertEqual(res3.used_fallback, "")
-                    hdr_beta = srv.requests[-1]["headers"]
-                    assert isinstance(hdr_beta, dict)
-                    self.assertEqual(hdr_beta.get("chatgpt-account-id"), "acct-beta")
-                    self.assertNotIn("cookie", hdr_beta)
-                    self.assertNotEqual(srv.requests[-1]["client_port"], port_acct_alpha)
                 finally:
                     ref.close()
 
@@ -5886,208 +5848,69 @@ class SerialPipelineAndPasteBoundaryTests(unittest.TestCase):
             finally:
                 srv.close()
 
-        # 3. CodexRefiner: api_key mode routing, JWT account_id fallback, 30-min (1800s) proactive refresh,
-        #    300s failure cooldown while token still valid (>60s), HTTP 401 refresh+retry, Keyring mode,
-        #    and strict env={"HOME": td} hermetic isolation!
+        # 3. ChatGPT OAuth (OpenAIResponsesRefiner provider_name="chatgpt"):
+        #    HTTP 401 triggers 1 OAuth refresh + immediate retry, and strict env={"HOME": empty_dir} hermetic isolation!
         with tempfile.TemporaryDirectory() as td_auth:
             tmp_a = Path(td_auth)
-            srv_a = _LocalResponsesServer()
-            srv_oai_mode = _LocalResponsesServer()
+            home_401 = tmp_a / "home_401"
+            _write_chatgpt_oauth_store(home_401, access_token="oauth-stale-401", refresh_token="rt-401-old", account_sub="sub-401")
+            refresh_requests: list[tuple[str, str]] = []
+            api_bearers: list[str] = []
+
+            def _oauth_refresh_http(method: str, url: str, headers: dict[str, str], body: bytes | None, timeout: float) -> tuple[int, bytes]:
+                _ = (headers, timeout)
+                refresh_requests.append((method, url))
+                return (
+                    200,
+                    json.dumps(
+                        {
+                            "access_token": "oauth-fresh-401",
+                            "refresh_token": "rt-401-new",
+                            "token_type": "Bearer",
+                            "expires_in": 3600,
+                            "scope": "openid profile email offline_access chatgpt.tokens.use.direct",
+                        }
+                    ).encode("utf-8"),
+                )
+
+            def _tx_401(req: HttpRequest) -> HttpResponse:
+                api_bearers.append(req.headers.get("Authorization", ""))
+                if req.headers.get("Authorization") != "Bearer oauth-fresh-401":
+                    return HttpResponse(401, {}, b'{"error":{"message":"Token expired"}}')
+                return HttpResponse(200, {"content-type": "text/event-stream"}, "".join(_sse_completed_frames(["401刷新恢复成功"])).encode("utf-8"))
+
+            ref_401 = OpenAIResponsesRefiner(
+                Config(refiner=RefinerConfig(provider="chatgpt", max_retries=0)),
+                provider_name="chatgpt",
+                env={"HOME": str(home_401)},
+                oauth_http_request_fn=_oauth_refresh_http,
+                transport=_tx_401,
+            )
             try:
-                # 3a. auth_mode="api_key" routes to api.openai.com/v1 (or base_url) without subscription headers
-                home_ak = tmp_a / "home_apikey"
-                _write_codex_auth_json(home_ak, auth_mode="api_key", openai_api_key="sk-from-auth-json-111")
-                ref_ak = CodexRefiner(
-                    Config(refiner=RefinerConfig(provider="codex", base_url=f"http://127.0.0.1:{srv_oai_mode.port}/v1")),
-                    env={"HOME": str(home_ak)},
-                )
-                try:
-                    r_ak = ref_ak.refine("API Key 登录态路由")
-                    self.assertEqual(r_ak.used_fallback, "")
-                    self.assertEqual(srv_oai_mode.requests[-1]["path"], "/v1/responses")
-                    h_ak = srv_oai_mode.requests[-1]["headers"]
-                    assert isinstance(h_ak, dict)
-                    self.assertEqual(h_ak.get("authorization"), "Bearer sk-from-auth-json-111")
-                    self.assertNotIn("chatgpt-account-id", h_ak)
-                finally:
-                    ref_ak.close()
-
-                # 3b. 30-minute (1800s) refresh window + JWT chatgpt_account_id claim fallback + Stage 1 OPENAI_API_KEY stripped
-                home_30m = tmp_a / "home_30m"
-                now_epoch = [1_750_000_000.0]
-                now_mono = [100.0]
-                tok_initial = _make_fake_jwt(exp=int(now_epoch[0]) + 2000, account_id="acct-from-jwt-claim")
-                tok_refreshed = _make_fake_jwt(exp=int(now_epoch[0]) + 86400 * 10, account_id="acct-refreshed-disk")
-                # Write auth.json WITHOUT top-level tokens.account_id to exercise JWT claim extraction!
-                _write_codex_auth_json(home_30m, access_token=tok_initial, account_id="")
-                rpc_log_30m = tmp_a / "rpc_30m.jsonl"
-                auth_file_30m = home_30m / ".codex" / "auth.json"
-
-                ref_30m = CodexRefiner(
-                    Config(refiner=RefinerConfig(provider="codex", base_url=srv_a.base_url)),
-                    env={"HOME": str(home_30m), "OPENAI_API_KEY": "sk-stage1-asr-key-must-not-leak"},
-                    app_server_cmd=[
-                        sys.executable,
-                        "-u",
-                        "-c",
-                        _MOCK_AUTH_APP_SERVER_CODE,
-                        str(rpc_log_30m),
-                        "ok",
-                        tok_refreshed,
-                        str(auth_file_30m),
-                    ],
-                    time_fn=lambda: now_epoch[0],
-                    clock_fn=lambda: now_mono[0],
-                )
-                try:
-                    # At T+0 (exp - now = 2000s >= 1800s): uses auth.json directly, 0 getAuthStatus spawns!
-                    srv_a.requests.clear()
-                    r_pre = ref_30m.refine("未进三十分钟窗口")
-                    self.assertEqual(r_pre.used_fallback, "")
-                    self.assertFalse(rpc_log_30m.exists())
-                    h_pre = srv_a.requests[-1]["headers"]
-                    assert isinstance(h_pre, dict)
-                    self.assertEqual(h_pre.get("chatgpt-account-id"), "acct-from-jwt-claim")
-                    self.assertEqual(h_pre.get("authorization"), f"Bearer {tok_initial}")
-
-                    # Advance clock by 210s -> exp - now = 1790s (< 1800s): triggers getAuthStatus(includeToken=True, refreshToken=True)!
-                    now_epoch[0] += 210.0
-                    now_mono[0] += 210.0
-                    r_post = ref_30m.refine("进入三十分钟提前刷新窗口")
-                    self.assertEqual(r_post.used_fallback, "")
-                    self.assertTrue(rpc_log_30m.is_file())
-                    rpc_lines = [json.loads(ln) for ln in rpc_log_30m.read_text(encoding="utf-8").splitlines() if ln.strip()]
-                    get_auth_req = next(r for r in rpc_lines if r.get("method") == "getAuthStatus")
-                    self.assertEqual(get_auth_req["params"], {"includeToken": True, "refreshToken": True})
-                    self.assertFalse(get_auth_req["_env_has_oai"])
-                    h_post = srv_a.requests[-1]["headers"]
-                    assert isinstance(h_post, dict)
-                    self.assertEqual(h_post.get("authorization"), f"Bearer {tok_refreshed}")
-                    self.assertEqual(h_post.get("chatgpt-account-id"), "acct-refreshed-disk")
-                finally:
-                    ref_30m.close()
-
-                # 3c. Transient refresh failure when 60 < exp - now < 1800 -> passes through with valid token + 300s cooldown;
-                #     when exp - now <= 60 (hard expired) -> fails cleanly to asr_draft!
-                home_cd = tmp_a / "home_cooldown"
-                t_epoch_cd = [1_750_010_000.0]
-                t_mono_cd = [500.0]
-                tok_900s = _make_fake_jwt(exp=int(t_epoch_cd[0]) + 900, account_id="acct-cd")
-                _write_codex_auth_json(home_cd, access_token=tok_900s, account_id="acct-cd")
-                rpc_log_cd = tmp_a / "rpc_cd.jsonl"
-                ref_cd = CodexRefiner(
-                    Config(refiner=RefinerConfig(provider="codex", base_url=srv_a.base_url, max_retries=0)),
-                    env={"HOME": str(home_cd)},
-                    app_server_cmd=[sys.executable, "-u", "-c", _MOCK_AUTH_APP_SERVER_CODE, str(rpc_log_cd), "fail"],
-                    time_fn=lambda: t_epoch_cd[0],
-                    clock_fn=lambda: t_mono_cd[0],
-                )
-                try:
-                    # Call 1 (rem=900s): refresh fails, falls back to still-valid tok_900s & sets 300s cooldown!
-                    rcd1 = ref_cd.refine("刷新失败但旧票据仍有效")
-                    self.assertEqual((rcd1.text, rcd1.used_fallback), ("CLEAN#" + str(len(srv_a.requests)) + ":刷新失败但旧票据仍有效", ""))
-                    calls_after_1 = len([json.loads(ln) for ln in rpc_log_cd.read_text(encoding="utf-8").splitlines() if "getAuthStatus" in ln])
-                    self.assertEqual(calls_after_1, 1)
-
-                    # Call 2 (+120s < 300s cooldown): does NOT spawn getAuthStatus again!
-                    t_epoch_cd[0] += 120.0
-                    t_mono_cd[0] += 120.0
-                    rcd2 = ref_cd.refine("冷却期内零子进程")
-                    self.assertEqual(rcd2.used_fallback, "")
-                    calls_after_2 = len([json.loads(ln) for ln in rpc_log_cd.read_text(encoding="utf-8").splitlines() if "getAuthStatus" in ln])
-                    self.assertEqual(calls_after_2, 1)
-
-                    # Call 3: advance past hard expiry (rem=30s <= 60s) -> fails cleanly to asr_draft!
-                    t_epoch_cd[0] += 750.0
-                    t_mono_cd[0] += 750.0
-                    rcd3 = ref_cd.refine("真过期降级原稿")
-                    self.assertEqual((rcd3.text, rcd3.used_fallback), ("真过期降级原稿", "asr_draft"))
-                finally:
-                    ref_cd.close()
-
-                # 3d. HTTP 401 triggers refresh + 1 immediate retry; Keyring (no auth.json) exports token;
-                #     and hermetic env={"HOME": empty_dir} never touches host ~/.codex or host PATH!
-                tok_stale = _make_fake_jwt(exp=4102444800, account_id="acct-401")
-                tok_fresh_401 = _make_fake_jwt(exp=4102488888, account_id="acct-401")
-
-                def responder_401(handler, rec) -> None:
-                    hdrs = rec["headers"]
-                    assert isinstance(hdrs, dict)
-                    if hdrs.get("authorization") != f"Bearer {tok_fresh_401}":
-                        _LocalResponsesServer.send_json(handler, 401, {"detail": "Token revoked"})
-                        return
-                    _LocalResponsesServer.send_sse_200(handler, _sse_completed_frames(["401刷新恢复成功"]))
-
-                srv_401 = _LocalResponsesServer(responder=responder_401)
-                try:
-                    # Keyring mode (NO auth.json on disk at all!)
-                    home_kr = tmp_a / "home_keyring"
-                    home_kr.mkdir(parents=True)
-                    rpc_log_kr = tmp_a / "rpc_kr.jsonl"
-                    tok_kr = _make_fake_jwt(exp=4102444800, account_id="acct-keyring-jwt")
-                    srv_a.requests.clear()
-                    ref_kr = CodexRefiner(
-                        Config(refiner=RefinerConfig(provider="codex", base_url=srv_a.base_url)),
-                        env={"HOME": str(home_kr)},
-                        app_server_cmd=[sys.executable, "-u", "-c", _MOCK_AUTH_APP_SERVER_CODE, str(rpc_log_kr), "ok", tok_kr],
-                    )
-                    try:
-                        r_kr1 = ref_kr.refine("钥匙串第一轮")
-                        r_kr2 = ref_kr.refine("钥匙串第二轮内存复用")
-                        self.assertEqual((r_kr1.used_fallback, r_kr2.used_fallback), ("", ""))
-                        self.assertFalse((home_kr / ".codex" / "auth.json").exists())
-                        kr_calls = [json.loads(ln) for ln in rpc_log_kr.read_text(encoding="utf-8").splitlines() if "getAuthStatus" in ln]
-                        self.assertEqual(len(kr_calls), 1)
-                        h_kr = srv_a.requests[-1]["headers"]
-                        assert isinstance(h_kr, dict)
-                        self.assertEqual(h_kr.get("chatgpt-account-id"), "acct-keyring-jwt")
-                    finally:
-                        ref_kr.close()
-
-                    # HTTP 401 refresh & retry
-                    home_401 = tmp_a / "home_401"
-                    auth_401_path = _write_codex_auth_json(home_401, access_token=tok_stale, account_id="acct-401")
-                    rpc_log_401 = tmp_a / "rpc_401.jsonl"
-                    ref_401 = CodexRefiner(
-                        Config(refiner=RefinerConfig(provider="codex", base_url=srv_401.base_url, max_retries=0)),
-                        env={"HOME": str(home_401)},
-                        app_server_cmd=[
-                            sys.executable,
-                            "-u",
-                            "-c",
-                            _MOCK_AUTH_APP_SERVER_CODE,
-                            str(rpc_log_401),
-                            "ok",
-                            tok_fresh_401,
-                            str(auth_401_path),
-                        ],
-                    )
-                    try:
-                        r_401 = ref_401.refine("遇401自动刷新重试")
-                        self.assertEqual((r_401.text, r_401.used_fallback, len(srv_401.requests)), ("401刷新恢复成功", "", 2))
-                    finally:
-                        ref_401.close()
-
-                    # Strict hermetic isolation: env={"HOME": empty_hermetic} with NO auth.json and NO PATH/CODEX_BIN
-                    # MUST NEVER read host ~/.codex/auth.json or invoke host `codex` binary!
-                    home_hermetic = tmp_a / "home_hermetic_empty"
-                    home_hermetic.mkdir(parents=True)
-                    srv_a.requests.clear()
-                    ref_herm = CodexRefiner(
-                        Config(refiner=RefinerConfig(provider="codex", base_url=srv_a.base_url, max_retries=0)),
-                        env={"HOME": str(home_hermetic)},
-                    )
-                    try:
-                        r_herm = ref_herm.refine("严格隔离不碰宿主机")
-                        self.assertEqual((r_herm.text, r_herm.used_fallback), ("严格隔离不碰宿主机", "asr_draft"))
-                        self.assertEqual(len(srv_a.requests), 0)
-                    finally:
-                        ref_herm.close()
-                finally:
-                    srv_401.close()
+                r_401 = ref_401.refine("遇401自动刷新重试")
+                self.assertEqual((r_401.text, r_401.used_fallback), ("401刷新恢复成功", ""))
+                self.assertEqual(api_bearers, ["Bearer oauth-stale-401", "Bearer oauth-fresh-401"])
+                self.assertEqual(len(refresh_requests), 1)
             finally:
-                srv_a.close()
-                srv_oai_mode.close()
+                ref_401.close()
+
+            # Strict hermetic isolation: env={"HOME": empty_hermetic} with NO chatgpt.json
+            # MUST NEVER read host ~/.agent-voice-input/auth/chatgpt.json or ~/.codex!
+            home_hermetic = tmp_a / "home_hermetic_empty"
+            home_hermetic.mkdir(parents=True)
+            herm_calls: list[HttpRequest] = []
+            ref_herm = OpenAIResponsesRefiner(
+                Config(refiner=RefinerConfig(provider="chatgpt", max_retries=0)),
+                provider_name="chatgpt",
+                env={"HOME": str(home_hermetic)},
+                transport=lambda req: herm_calls.append(req) or HttpResponse(200, {}, b""),
+            )
+            try:
+                r_herm = ref_herm.refine("严格隔离不碰宿主机")
+                self.assertEqual((r_herm.text, r_herm.used_fallback), ("严格隔离不碰宿主机", "asr_draft"))
+                self.assertEqual(herm_calls, [])
+            finally:
+                ref_herm.close()
 
     def test_message_boundary_chunking_git_status_toggle_and_anti_chat_wire_format(self) -> None:
         import concurrent.futures
@@ -6263,12 +6086,10 @@ class SerialPipelineAndPasteBoundaryTests(unittest.TestCase):
 
             # 3. Stateless Responses wire layout: N developer <session_reference_log> items + 1 trailing user draft+git item,
             #    plus safe concurrent same-session execution!
-            _write_codex_auth_json(tmp)
             srv_ov = _LocalResponsesServer()
-            ref_ov = CodexRefiner(
-                Config(refiner=RefinerConfig(provider="codex", base_url=srv_ov.base_url, include_git_status=True, timeout_sec=5.0)),
-                env={"HOME": str(tmp)},
-                runtime_dir=tmp / "rt_ov",
+            ref_ov = OpenAIResponsesRefiner(
+                Config(refiner=RefinerConfig(provider="openai", api="responses", base_url=srv_ov.base_url, include_git_status=True, timeout_sec=5.0)),
+                env={"HOME": str(tmp), "OPENAI_API_KEY": "sk-unit-dummy-000001"},
             )
             try:
                 r_wire = ref_ov.refine("检查多块 developer 布局", session_key=snap.session_key, tracker=tracker)
@@ -6402,13 +6223,12 @@ class SerialPipelineAndPasteBoundaryTests(unittest.TestCase):
             self.assertNotIn("</workspace_git_status>", gem_txt)
             self.assertNotIn("secret_repo_module.py", gem_txt)
 
-            # 3. CodexRefiner (/responses) + run_pipeline_once in general mode
-            _write_codex_auth_json(tmp)
+            # 3. OpenAIResponsesRefiner (/responses) + run_pipeline_once in general mode
             srv_gen = _LocalResponsesServer()
-            ref_gen = CodexRefiner(
-                Config(refiner=RefinerConfig(provider="codex", base_url=srv_gen.base_url, timeout_sec=5.0)),
-                env={"HOME": str(tmp)},
-                runtime_dir=tmp / "rt_gen",
+            env_gen = {"HOME": str(tmp), "OPENAI_API_KEY": "sk-gen-mode-1234"}
+            ref_gen = OpenAIResponsesRefiner(
+                Config(refiner=RefinerConfig(provider="openai", api="responses", base_url=srv_gen.base_url, timeout_sec=5.0)),
+                env=env_gen,
             )
             seen_asr_hw: list[list[str]] = []
 
@@ -6423,13 +6243,13 @@ class SerialPipelineAndPasteBoundaryTests(unittest.TestCase):
             try:
                 pipe_gen = run_pipeline_once(
                     _voiced_wav(),
-                    cfg=Config(refiner=RefinerConfig(provider="codex", base_url=srv_gen.base_url)),
+                    cfg=Config(refiner=RefinerConfig(provider="openai", api="responses", base_url=srv_gen.base_url)),
                     tracker=tracker,
                     asr_provider=_SpyAsr(),
                     refiner=ref_gen,
                     window_title_override="[codex:#gen-1]",
                     dry_run=True,
-                    env={"HOME": str(tmp)},
+                    env=env_gen,
                     mode="general",
                 )
                 self.assertTrue(pipe_gen.ok)
@@ -6447,21 +6267,17 @@ class SerialPipelineAndPasteBoundaryTests(unittest.TestCase):
                 ref_gen.close()
                 srv_gen.close()
 
-    def test_codex_parallel_asr_socket_prewarm_and_hermetic_find_codex_bin(self) -> None:
-        from agent_voice_input.config import find_codex_bin
-        from agent_voice_input.refiner_responses import _DISABLE
+    def test_responses_parallel_asr_socket_prewarm_and_hermetic_oauth_dir(self) -> None:
+        from agent_voice_input.config import resolve_oauth_auth_dir
         import fcntl
 
-        self.assertIn("shell_snapshot", _DISABLE)
-        # Hermetic empty env={} and explicit PATH without codex MUST NEVER leak into host os.environ or /opt/homebrew!
-        self.assertIsNone(find_codex_bin({}))
-        with tempfile.TemporaryDirectory() as td_bin:
-            self.assertIsNone(find_codex_bin({"HOME": td_bin, "PATH": td_bin}))
+        # Hermetic empty env={} MUST NEVER leak into host HOME!
+        self.assertIsNone(resolve_oauth_auth_dir({}))
 
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
             home_p = tmp / "home"
-            _write_codex_auth_json(home_p)
+            env_p = {"HOME": str(home_p), "OPENAI_API_KEY": "sk-unit-dummy-000001"}
             agy_cid = "fedcba98-0000-4000-8000-000000000001"
             agy_pres = home_p / ".gemini" / "antigravity-cli" / "presence"
             agy_pres.mkdir(parents=True)
@@ -6480,8 +6296,8 @@ class SerialPipelineAndPasteBoundaryTests(unittest.TestCase):
             tracker = SessionTracker(home_dir=home_p, runtime_dir=rt_pre, proc_root=None)
 
             srv_pre = _LocalResponsesServer()
-            cfg_pre = Config(refiner=RefinerConfig(provider="codex", base_url=srv_pre.base_url, timeout_sec=5.0))
-            ref_pre = CodexRefiner(cfg_pre, env={"HOME": str(home_p)}, runtime_dir=rt_pre)
+            cfg_pre = Config(refiner=RefinerConfig(provider="openai", api="responses", base_url=srv_pre.base_url, timeout_sec=5.0))
+            ref_pre = OpenAIResponsesRefiner(cfg_pre, env=env_p)
             saw_tcp_prewarm_during_asr = [False]
 
             class _SlowInspectAsr(BaseAsrProvider):
@@ -6585,7 +6401,6 @@ class ObservabilityAndDiagLogTests(unittest.TestCase):
     def test_refiner_token_usage_extraction_and_none_vs_zero_semantics(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
-            _write_codex_auth_json(tmp)
 
             def usage_responder(handler, rec) -> None:
                 n = int(rec["seq"])
@@ -6613,8 +6428,8 @@ class ObservabilityAndDiagLogTests(unittest.TestCase):
                     _LocalResponsesServer.send_sse_200(handler, _sse_completed_frames(["OUT-3"], usage=None))
 
             srv_u = _LocalResponsesServer(responder=usage_responder)
-            cfg_codex = Config(refiner=RefinerConfig(provider="codex", base_url=srv_u.base_url, timeout_sec=5.0))
-            ref_codex = CodexRefiner(cfg_codex, env={"HOME": str(tmp)}, runtime_dir=tmp / "rt_codex")
+            cfg_resp_u = Config(refiner=RefinerConfig(provider="openai", api="responses", base_url=srv_u.base_url, timeout_sec=5.0))
+            ref_codex = OpenAIResponsesRefiner(cfg_resp_u, env={"HOME": str(tmp), "OPENAI_API_KEY": "sk-usage-test-1234"})
             try:
                 c1 = ref_codex.refine("第一轮冷启动", session_key="agy:u1", fallback_context="ctx_alpha")
                 self.assertEqual(c1.text, "OUT-1")
@@ -7274,92 +7089,46 @@ class Step3ReviewFixesAndRecordingArchiveTests(unittest.TestCase):
     def test_p1_codex_unchanged_proactive_cooldown_and_401_same_token_no_resend(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
-            srv = _LocalResponsesServer()
+            # 1. ChatGPT OAuth HTTP 401 refreshes ONCE (passing rejected_access_token & profile),
+            #    and if the refreshed token ALSO returns 401 it stops retrying (2 HTTP requests, 1 refresh, asr_draft)!
+            home_dead = tmp / "home_dead"
+            _write_chatgpt_oauth_store(home_dead, access_token="oauth-dead-1", refresh_token="rt-dead-1", account_sub="sub-dead")
+            refresh_count = [0]
+            http_bearers: list[str] = []
+
+            def _oauth_refresh_dead(_m: str, _u: str, _h: dict[str, str], _b: bytes | None, _t: float) -> tuple[int, bytes]:
+                refresh_count[0] += 1
+                return (
+                    200,
+                    json.dumps(
+                        {
+                            "access_token": f"oauth-dead-refreshed-{refresh_count[0]}",
+                            "refresh_token": f"rt-dead-refreshed-{refresh_count[0]}",
+                            "token_type": "Bearer",
+                            "expires_in": 3600,
+                            "scope": "openid profile email offline_access chatgpt.tokens.use.direct",
+                        }
+                    ).encode("utf-8"),
+                )
+
+            def _always_401(req: HttpRequest) -> HttpResponse:
+                http_bearers.append(req.headers.get("Authorization", ""))
+                return HttpResponse(401, {}, b'{"error":{"message":"revoked"}}')
+
+            ref_dead = OpenAIResponsesRefiner(
+                Config(refiner=RefinerConfig(provider="chatgpt", max_retries=2)),
+                provider_name="chatgpt",
+                env={"HOME": str(home_dead)},
+                oauth_http_request_fn=_oauth_refresh_dead,
+                transport=_always_401,
+            )
             try:
-                # 1. Proactive refresh (<1800s) where codex app-server returns the SAME unrotated token
-                #    (even touching auth.json) MUST arm 300s cooldown so prepare_session() + refine()
-                #    do NOT spawn 2 app-servers per utterance!
-                home_unrot = tmp / "home_unrot"
-                t_epoch = [1_750_020_000.0]
-                t_mono = [1000.0]
-                tok_1500s = _make_fake_jwt(exp=int(t_epoch[0]) + 1500, account_id="acct-unrot")
-                auth_unrot = _write_codex_auth_json(home_unrot, access_token=tok_1500s, account_id="acct-unrot")
-                rpc_log = tmp / "rpc_unrot.jsonl"
-
-                ref = CodexRefiner(
-                    Config(refiner=RefinerConfig(provider="codex", base_url=srv.base_url, timeout_sec=5.0)),
-                    env={"HOME": str(home_unrot)},
-                    app_server_cmd=[
-                        sys.executable,
-                        "-u",
-                        "-c",
-                        _MOCK_AUTH_APP_SERVER_CODE,
-                        str(rpc_log),
-                        "ok",
-                        tok_1500s,
-                        str(auth_unrot),
-                    ],
-                    time_fn=lambda: t_epoch[0],
-                    clock_fn=lambda: t_mono[0],
-                )
-                try:
-                    ref.prepare_session("codex:s1")
-                    deadline_pw = time.monotonic() + 3.0
-                    while time.monotonic() < deadline_pw and (not rpc_log.is_file() or ref._prewarm_active > 0):
-                        time.sleep(0.01)
-                    with ref._state_lock:
-                        pw_threads = list(ref._prewarm_threads)
-                    for pw_th in pw_threads:
-                        pw_th.join(timeout=3.0)
-                    r1 = ref.refine("第一句口述")
-                    self.assertEqual(r1.used_fallback, "")
-                    t_epoch[0] += 60.0
-                    t_mono[0] += 60.0
-                    r2 = ref.refine("冷却期内第二句口述")
-                    self.assertEqual(r2.used_fallback, "")
-                    rpc_calls = [
-                        json.loads(ln)
-                        for ln in rpc_log.read_text(encoding="utf-8").splitlines()
-                        if "getAuthStatus" in ln
-                    ]
-                    self.assertEqual(len(rpc_calls), 1)
-                finally:
-                    ref.close()
-
-                # 2. HTTP 401 where refresh returns the SAME dead token MUST fail fast to asr_draft
-                #    after 1 HTTP request without resending the same dead token!
-                srv_401 = _LocalResponsesServer(
-                    responder=lambda h, _r: _LocalResponsesServer.send_json(h, 401, {"detail": "revoked"})
-                )
-                try:
-                    home_dead = tmp / "home_dead"
-                    tok_dead = _make_fake_jwt(exp=4102444800, account_id="acct-dead")
-                    auth_dead = _write_codex_auth_json(home_dead, access_token=tok_dead, account_id="acct-dead")
-                    rpc_dead = tmp / "rpc_dead.jsonl"
-                    ref_dead = CodexRefiner(
-                        Config(refiner=RefinerConfig(provider="codex", base_url=srv_401.base_url, max_retries=2)),
-                        env={"HOME": str(home_dead)},
-                        app_server_cmd=[
-                            sys.executable,
-                            "-u",
-                            "-c",
-                            _MOCK_AUTH_APP_SERVER_CODE,
-                            str(rpc_dead),
-                            "ok",
-                            tok_dead,
-                            str(auth_dead),
-                        ],
-                    )
-                    try:
-                        r_dead = ref_dead.refine("死票不重发")
-                        self.assertEqual((r_dead.text, r_dead.used_fallback), ("死票不重发", "asr_draft"))
-                        self.assertEqual(len(srv_401.requests), 1)
-                    finally:
-                        ref_dead.close()
-                finally:
-                    srv_401.close()
+                r_dead = ref_dead.refine("二次401停重试")
+                self.assertEqual((r_dead.text, r_dead.used_fallback), ("二次401停重试", "asr_draft"))
+                self.assertEqual(refresh_count[0], 1)
+                self.assertEqual(http_bearers, ["Bearer oauth-dead-1", "Bearer oauth-dead-refreshed-1"])
             finally:
-                srv.close()
+                ref_dead.close()
 
     def test_p1_responses_non_codex_reasoning_effort_model_gating(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -7428,41 +7197,40 @@ class Step3ReviewFixesAndRecordingArchiveTests(unittest.TestCase):
                     finally:
                         ref_rsn.close()
 
-                # 3. CodexRefiner in api_key mode: omits reasoning on gpt-4o-mini, clamps o3 none->low, maps max->xhigh on gpt-6-luna
-                home_ak = tmp / "home_ak"
-                _write_codex_auth_json(home_ak, auth_mode="api_key", openai_api_key="sk-ak-codex-777777")
+                # 3. ChatGPT OAuth mode: omits reasoning on gpt-4o-mini, clamps o3 none->low, maps max->xhigh on gpt-6-luna
+                home_cg = tmp / "home_cg"
+                _write_chatgpt_oauth_store(home_cg)
+                cg_bodies: list[dict[str, object]] = []
+
+                def _cg_gate_tx(req: HttpRequest) -> HttpResponse:
+                    cg_bodies.append(json.loads(req.body.decode("utf-8")))
+                    return HttpResponse(200, {"content-type": "text/event-stream"}, "".join(_sse_completed_frames(["ok"])).encode("utf-8"))
+
                 for c_model, c_eff, expected_rsn in (
                     ("gpt-4o-mini", "low", None),
                     ("o3", "none", {"effort": "low"}),
                     ("gpt-6-luna", "none", {"effort": "none"}),
                     ("gpt-6-luna", "max", {"effort": "xhigh"}),
                 ):
-                    srv.requests.clear()
-                    ref_cak = CodexRefiner(
-                        Config(
-                            refiner=RefinerConfig(
-                                provider="codex",
-                                model=c_model,
-                                effort=c_eff,
-                                base_url=f"http://127.0.0.1:{srv.port}/v1",
-                            )
-                        ),
-                        env={"HOME": str(home_ak)},
+                    cg_bodies.clear()
+                    ref_cg = OpenAIResponsesRefiner(
+                        Config(refiner=RefinerConfig(provider="chatgpt", model=c_model, effort=c_eff)),
+                        provider_name="chatgpt",
+                        env={"HOME": str(home_cg)},
+                        transport=_cg_gate_tx,
                     )
                     try:
-                        ref_cak.refine("Codex API Key 模式门控")
-                        b_cak = srv.requests[-1]["body"]
-                        assert isinstance(b_cak, dict)
-                        self.assertEqual(b_cak.get("reasoning"), expected_rsn)
+                        ref_cg.refine("ChatGPT OAuth 模式门控")
+                        self.assertEqual(cg_bodies[-1].get("reasoning"), expected_rsn)
                     finally:
-                        ref_cak.close()
+                        ref_cg.close()
             finally:
                 srv.close()
 
     def test_p2_truncated_chunked_sse_retries_and_atomic_conn_release_on_close_or_switch(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
-            _write_codex_auth_json(tmp, account_id="acct-sse-1")
+            env_sse = {"HOME": str(tmp), "OPENAI_API_KEY": "sk-unit-dummy-000001"}
 
             # 1. Truncated chunked stream after response.output_text.done WITHOUT response.completed
             #    MUST NOT accept partial text—must retry and recover on full response.completed!
@@ -7492,9 +7260,9 @@ class Step3ReviewFixesAndRecordingArchiveTests(unittest.TestCase):
 
             srv_trunc = _LocalResponsesServer(responder=truncated_then_ok)
             try:
-                ref_t = CodexRefiner(
-                    Config(refiner=RefinerConfig(provider="codex", base_url=srv_trunc.base_url, max_retries=2)),
-                    env={"HOME": str(tmp)},
+                ref_t = OpenAIResponsesRefiner(
+                    Config(refiner=RefinerConfig(provider="openai", api="responses", base_url=srv_trunc.base_url, max_retries=2)),
+                    env=env_sse,
                     sleep_fn=lambda _s: None,
                     rand_fn=lambda: 0.0,
                 )
@@ -7535,9 +7303,9 @@ class Step3ReviewFixesAndRecordingArchiveTests(unittest.TestCase):
 
             srv_race = _LocalResponsesServer(responder=slow_responder)
             try:
-                ref_race = CodexRefiner(
-                    Config(refiner=RefinerConfig(provider="codex", base_url=srv_race.base_url, timeout_sec=5.0)),
-                    env={"HOME": str(tmp)},
+                ref_race = OpenAIResponsesRefiner(
+                    Config(refiner=RefinerConfig(provider="openai", api="responses", base_url=srv_race.base_url, timeout_sec=5.0)),
+                    env=env_sse,
                 )
                 try:
                     out_holder: list[RefinerResult] = []
@@ -7552,7 +7320,7 @@ class Step3ReviewFixesAndRecordingArchiveTests(unittest.TestCase):
                             url=f"{srv_race.base_url}/responses",
                             bearer_token="tok-new",
                             identity_key="http://127.0.0.1|acct:switched-mid-flight",
-                            is_codex_subscription=True,
+                            is_chatgpt_oauth=False,
                         )
                     )
                     proceed_evt.set()
@@ -7566,9 +7334,8 @@ class Step3ReviewFixesAndRecordingArchiveTests(unittest.TestCase):
             finally:
                 srv_race.close()
 
-    def test_p3_redact_secrets_oauth_jwt_and_find_codex_bin_dict_env(self) -> None:
-        from agent_voice_input.config import redact_secrets
-        from agent_voice_input.config import find_codex_bin
+    def test_p3_redact_secrets_oauth_jwt_and_find_agy_bin_dict_env(self) -> None:
+        from agent_voice_input.config import find_agy_bin, redact_secrets
 
         fake_jwt = _make_fake_jwt(exp=4102444800, account_id="acct-secret-9988")
         rt_val = "rt_" + ("1" * 12)
@@ -7601,22 +7368,22 @@ class Step3ReviewFixesAndRecordingArchiveTests(unittest.TestCase):
             self.assertNotIn(secret_piece, redacted)
         self.assertNotIn("eyJ", redacted)
 
-        # find_codex_bin: dict(os.environ) with matching HOME checks ~/.local/bin/codex and system fallbacks,
-        # whereas isolated HOME or missing PATH strictly stays hermetic!
+        # find_agy_bin: dict(os.environ) with matching HOME checks ~/.local/bin/agy,
+        # whereas isolated HOME stays strictly hermetic!
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
             fake_home = tmp / "fake_home"
             local_bin = fake_home / ".local" / "bin"
             local_bin.mkdir(parents=True)
-            fake_codex = local_bin / "codex"
-            fake_codex.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
-            fake_codex.chmod(0o755)
+            fake_agy = local_bin / "agy"
+            fake_agy.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            fake_agy.chmod(0o755)
             with unittest.mock.patch.dict(os.environ, {"HOME": str(fake_home), "PATH": "/nonexistent-dir"}, clear=True):
                 copied_prod_env = dict(os.environ)
-                self.assertEqual(find_codex_bin(copied_prod_env), str(fake_codex))
+                self.assertEqual(find_agy_bin(copied_prod_env), str(fake_agy))
                 other_home = tmp / "other_isolated_home"
                 other_home.mkdir()
-                self.assertIsNone(find_codex_bin({"HOME": str(other_home), "PATH": "/nonexistent-dir"}))
+                self.assertIsNone(find_agy_bin({"HOME": str(other_home), "PATH": "/nonexistent-dir"}))
 
     def test_save_recordings_mp3_archive_permissions_ring_prune_and_ffmpeg_restore(self) -> None:
         import inspect
@@ -8693,85 +8460,70 @@ class V092aInflightCancelAndConcurrentStage2Tests(unittest.TestCase):
             self.assertEqual(res_legacy.skipped_reason, "superseded")
             self.assertEqual(list_failed_audios(rt), [])
 
-            # 3. CodexRefiner auth refresh cancellation decoupling:
-            #    #1 cancels mid-getAuthStatus -> kills temp proc without poisoning cooldown; #2 refreshes cleanly!
-            home_dir = rt / "codex_home"
-            _write_codex_auth_json(home_dir, exp=int(time.time()) + 60)  # inside 30m proactive refresh window
-            fresh_jwt = _make_fake_jwt(exp=int(time.time()) + 7200, account_id="acct-fresh-v092a")
-            call_counter_file = rt / "auth_calls.txt"
-            slow_first_auth_py = (
-                "import json, pathlib, sys, time\n"
-                f"cf = pathlib.Path({str(call_counter_file)!r})\n"
-                "n = int(cf.read_text()) + 1 if cf.exists() else 1\n"
-                "cf.write_text(str(n))\n"
-                "for raw in sys.stdin:\n"
-                "    m = json.loads(raw)\n"
-                "    if m.get('method') == 'initialize':\n"
-                "        sys.stdout.write(json.dumps({'jsonrpc':'2.0','id':m['id'],'result':{}}) + '\\n'); sys.stdout.flush()\n"
-                "    elif m.get('method') == 'getAuthStatus':\n"
-                "        if n == 1: time.sleep(5.0)\n"
-                f"        sys.stdout.write(json.dumps({{'jsonrpc':'2.0','id':m['id'],'result':{{'authMethod':'chatgpt','authToken':{fresh_jwt!r}}}}}) + '\\n'); sys.stdout.flush()\n"
+            # 3. ChatGPT OAuth refresh cancellation decoupling:
+            #    #1 cancels before/during OAuth token fetch -> returns cancelled without poisoning store; #2 refreshes cleanly!
+            home_dir = rt / "oauth_cancel_home"
+            _write_chatgpt_oauth_store(
+                home_dir,
+                access_token="oauth-expiring-soon",
+                refresh_token="rt-expiring-soon",
+                account_sub="sub-cancel-v092a",
+                expires_at=int(time.time()) + 30,
+                earliest_refresh_at=int(time.time()) - 10,
             )
-            srv_codex = _LocalResponsesServer()
-            try:
-                cfg_cx = Config(refiner=RefinerConfig(provider="codex", base_url=srv_codex.base_url, timeout_sec=8.0))
-                cref = CodexRefiner(
-                    cfg_cx,
-                    env={"HOME": str(home_dir)},
-                    app_server_cmd=[sys.executable, "-u", "-c", slow_first_auth_py],
+            refresh_calls = [0]
+
+            def _oauth_refresh_v092a(_m: str, _u: str, _h: dict[str, str], _b: bytes | None, _t: float) -> tuple[int, bytes]:
+                refresh_calls[0] += 1
+                return (
+                    200,
+                    json.dumps(
+                        {
+                            "access_token": "oauth-fresh-v092a",
+                            "refresh_token": "rt-unit-000002",
+                            "token_type": "Bearer",
+                            "expires_in": 3600,
+                            "scope": "openid profile email offline_access chatgpt.tokens.use.direct",
+                        }
+                    ).encode("utf-8"),
                 )
-                try:
-                    tok_cx1 = CancelToken()
-                    r_cx1: list[RefinerResult] = []
-                    r_cx2: list[RefinerResult] = []
-                    t2_contending = threading.Event()
-                    t2_ref: list[threading.Thread] = []
-                    real_auth_lock = cref._auth_lock
 
-                    class _ObservedAuthLock:
-                        def acquire(self, *args: object, **kwargs: object) -> bool:
-                            got = real_auth_lock.acquire(*args, **kwargs)  # type: ignore[arg-type]
-                            if not got and t2_ref and threading.current_thread() is t2_ref[0]:
-                                t2_contending.set()
-                            return got
+            def _tx_v092a(req: HttpRequest) -> HttpResponse:
+                self.assertEqual(req.headers.get("Authorization"), "Bearer oauth-fresh-v092a")
+                body = json.loads(req.body.decode("utf-8"))
+                last_txt = body["input"][-1]["content"][0]["text"]
+                draft = (
+                    last_txt.split("<asr_draft_to_clean>\n", 1)[1].split("\n</asr_draft_to_clean>", 1)[0]
+                    if "<asr_draft_to_clean>\n" in last_txt
+                    else last_txt
+                )
+                return HttpResponse(
+                    200,
+                    {"content-type": "text/event-stream"},
+                    "".join(_sse_completed_frames([f"CLEAN:{draft}"])).encode("utf-8"),
+                )
 
-                        def release(self) -> None:
-                            real_auth_lock.release()
+            cfg_cg = Config(refiner=RefinerConfig(provider="chatgpt", timeout_sec=8.0))
+            cref = OpenAIResponsesRefiner(
+                cfg_cg,
+                provider_name="chatgpt",
+                env={"HOME": str(home_dir)},
+                oauth_http_request_fn=_oauth_refresh_v092a,
+                transport=_tx_v092a,
+            )
+            try:
+                tok_cg1 = CancelToken()
+                tok_cg1.cancel("cancelled")
+                r_cg1 = cref.refine("请求一被取消", cancel_token=tok_cg1)
+                self.assertEqual(r_cg1.used_fallback, "cancelled")
+                self.assertEqual(refresh_calls[0], 0)
 
-                        def __enter__(self) -> bool:
-                            return real_auth_lock.__enter__()
-
-                        def __exit__(self, *args: object) -> None:
-                            real_auth_lock.__exit__(*args)  # type: ignore[arg-type]
-
-                    cref._auth_lock = _ObservedAuthLock()  # type: ignore[assignment]
-                    t1 = threading.Thread(
-                        target=lambda: r_cx1.append(cref.refine("请求一被取消", cancel_token=tok_cx1)),
-                        daemon=True,
-                    )
-                    t1.start()
-                    dl_cf = time.monotonic() + 3.0
-                    while time.monotonic() < dl_cf and not call_counter_file.exists():
-                        time.sleep(0.01)
-                    self.assertTrue(call_counter_file.exists(), "t1 did not invoke slow getAuthStatus")
-                    t2 = threading.Thread(
-                        target=lambda: r_cx2.append(cref.refine("请求二正常刷新")),
-                        daemon=True,
-                    )
-                    t2_ref.append(t2)
-                    t2.start()
-                    self.assertTrue(t2_contending.wait(timeout=2.0), "t2 did not contend on held _auth_lock")
-                    self.assertTrue(tok_cx1.cancel("cancelled"))
-                    t1.join(timeout=2.0)
-                    t2.join(timeout=3.0)
-                    self.assertEqual(r_cx1[0].used_fallback, "cancelled")
-                    self.assertEqual(r_cx2[0].used_fallback, "")
-                    self.assertIn("请求二正常刷新", r_cx2[0].text)
-                    self.assertEqual(call_counter_file.read_text(), "2")
-                finally:
-                    cref.close()
+                r_cg2 = cref.refine("请求二正常刷新")
+                self.assertEqual(r_cg2.used_fallback, "")
+                self.assertIn("请求二正常刷新", r_cg2.text)
+                self.assertEqual(refresh_calls[0], 1)
             finally:
-                srv_codex.close()
+                cref.close()
 
     def test_out_of_order_stage2_strict_seq_delivery_per_utterance_origin_window_and_queue_wait_ms(self) -> None:
         from agent_voice_input.daemon import read_diag_history

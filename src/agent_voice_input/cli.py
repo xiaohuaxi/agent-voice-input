@@ -45,7 +45,7 @@ def _add_common_flags(p: argparse.ArgumentParser, *, is_sub: bool = False) -> No
         "--refiner",
         "--refiner-provider",
         dest="refiner",
-        help="Override Stage 2 refiner provider (auto|codex|agy|deepseek|dashscope|volcengine|openrouter|gemini|openai|groq|siliconflow|openai-compatible|off)",
+        help="Override Stage 2 refiner provider (auto|chatgpt|agy|deepseek|dashscope|volcengine|openrouter|gemini|openai|groq|siliconflow|openai-compatible|off)",
         **kw,
     )
     p.add_argument("--refiner-model", dest="refiner_model", help="Override Stage 2 refiner model", **kw)

@@ -12,10 +12,10 @@ import uuid
 from agent_voice_input import cli as cli_mod
 from agent_voice_input import cli_ping as cli_ping_mod
 from agent_voice_input.config import (
-    CODEX_SUBSCRIPTION_BASE_URL,
     Config,
     ConfigError,
     RefinerConfig,
+    is_forbidden_chatgpt_backend_api_url,
     resolve_credentials,
 )
 from agent_voice_input.http_transport import HttpRequest, HttpResponse
@@ -40,7 +40,9 @@ from agent_voice_input.refiner_agy import AgyRefiner, _compute_agy_context_delta
 from agent_voice_input.refiner_core import (
     NoopRefiner,
     _fallback_result,
+    _is_forbidden_chatgpt_backend_api_url,
     _is_protocol_block_echo,
+    _is_strict_official_openai_responses_url,
     build_final_refiner_block,
     format_prior_session_reference_chunk,
     format_session_reference_chunk,
@@ -48,45 +50,48 @@ from agent_voice_input.refiner_core import (
     resolve_refiner_prompt,
 )
 from agent_voice_input.refiner_responses import (
-    CodexRefiner,
     OpenAIResponsesRefiner,
-    _CachedCodexCredentials,
     _InstanceKeepAlivePool,
-    _validate_codex_subscription_url,
 )
 
 
-def _make_fake_jwt(*, exp: int = 4_000_000_000, account_id: str = "acct-sub-secret-1") -> str:
-    hdr = base64.urlsafe_b64encode(json.dumps({"alg": "none", "typ": "JWT"}).encode("utf-8")).decode("ascii").rstrip("=")
-    body = {
-        "exp": exp,
-        "https://api.openai.com/auth": {"chatgpt_account_id": account_id},
-    }
-    pay = base64.urlsafe_b64encode(json.dumps(body).encode("utf-8")).decode("ascii").rstrip("=")
-    return f"{hdr}.{pay}.sig"
+def _write_chatgpt_oauth_store(app_home: Path, *, access_token: str = "oauth-tok-bundle4-1", account_sub: str = "sub-bundle4-1") -> Path:
+    import os
+    import time
+    from agent_voice_input.openai_oauth import REQUIRED_SCOPE, STORE_FILENAME, STORE_VERSION
 
-
-def _write_codex_auth_json(
-    home_dir: Path,
-    *,
-    auth_mode: str = "chatgpt",
-    access_token: str = "",
-    account_id: str = "acct-sub-secret-1",
-    openai_api_key: str = "",
-) -> Path:
-    codex_dir = home_dir / ".codex"
-    codex_dir.mkdir(parents=True, exist_ok=True)
-    if auth_mode == "api_key":
-        payload = {"auth_mode": "api_key", "OPENAI_API_KEY": openai_api_key or "sk-codex-apikey-123456"}
-    else:
-        tok = access_token or _make_fake_jwt(account_id=account_id)
-        payload = {
-            "auth_mode": "chatgpt",
-            "tokens": {"access_token": tok, "account_id": account_id},
-        }
-    auth_path = codex_dir / "auth.json"
-    auth_path.write_text(json.dumps(payload), encoding="utf-8")
-    return auth_path
+    auth_dir = app_home / "auth"
+    auth_dir.mkdir(parents=True, exist_ok=True)
+    os.chmod(auth_dir, 0o700)
+    store_path = auth_dir / STORE_FILENAME
+    store_path.write_text(
+        json.dumps(
+            {
+                "version": STORE_VERSION,
+                "active_profile": "default",
+                "profiles": {
+                    "default": {
+                        "client_id": "oaiapp_bundle4_1234",
+                        "ext_agent_host_id": "11111111-2222-3333-4444-555555555555",
+                        "status": "connected",
+                        "access_token": access_token,
+                        "refresh_token": "rt-bundle4-1",
+                        "token_type": "Bearer",
+                        "scope": f"openid profile offline_access {REQUIRED_SCOPE}",
+                        "expires_at": int(time.time()) + 3600,
+                        "earliest_refresh_at": int(time.time()) + 1800,
+                        "obtained_at": int(time.time()),
+                        "refreshed_at": int(time.time()),
+                        "account_sub": account_sub,
+                        "account_email": "alice@example.com",
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    os.chmod(store_path, 0o600)
+    return auth_dir
 
 
 class TestBundle4PromptsContract(unittest.TestCase):
@@ -503,7 +508,8 @@ class TestBundle4AffinityKeysAndProtocolDetails(unittest.TestCase):
         self.assertNotIn("session_id", body_or_proxy)
         self.assertNotIn("prompt_cache_key", body_or_proxy)
 
-        # 3. Official OpenAI Chat (api.openai.com) -> prompt_cache_key (stable UUID), no session_id
+        # 3. Official OpenAI Chat Completions (/v1/chat/completions) -> NO prompt_cache_key / session_id
+        #    (prompt_cache_key is strictly limited to official https://api.openai.com/v1/responses)
         oai_env = {"OPENAI_API_KEY": "sk-oai-" + ("b" * 20)}
         _, body_oai = _run_chat(
             "openai",
@@ -511,9 +517,8 @@ class TestBundle4AffinityKeysAndProtocolDetails(unittest.TestCase):
             model="gpt-4o-mini",
             env=oai_env,
         )
-        self.assertIn("prompt_cache_key", body_oai)
+        self.assertNotIn("prompt_cache_key", body_oai)
         self.assertNotIn("session_id", body_oai)
-        self.assertEqual(body_oai["prompt_cache_key"], sid)
 
         # 4. OpenAI custom proxy -> NO prompt_cache_key / session_id
         _, body_oai_proxy = _run_chat(
@@ -615,67 +620,76 @@ class TestBundle4AffinityKeysAndProtocolDetails(unittest.TestCase):
                 agy_ref.close()
 
 
-class TestBundle4CodexSubscriptionUrlSecurity(unittest.TestCase):
-    def test_codex_subscription_locks_to_official_https_chatgpt_com(self) -> None:
-        # Allowed official HTTPS chatgpt.com/backend-api/codex/responses targets
-        _validate_codex_subscription_url(f"{CODEX_SUBSCRIPTION_BASE_URL}/responses")
-        _validate_codex_subscription_url("https://chatgpt.com:443/backend-api/codex/responses")
+class TestBundle4ChatGptOAuthUrlSecurity(unittest.TestCase):
+    def test_chatgpt_oauth_locks_to_official_https_api_openai_com(self) -> None:
+        # Allowed exact official HTTPS api.openai.com/v1/responses targets
+        self.assertTrue(_is_strict_official_openai_responses_url("https://api.openai.com/v1/responses"))
+        self.assertTrue(_is_strict_official_openai_responses_url("https://api.openai.com:443/v1/responses"))
 
-        # Disallowed non-official, HTTP downgrade, non-443 port, userinfo (incl. empty), path/query/fragment, or loopback
+        # Disallowed non-official, HTTP downgrade, non-443 port, userinfo, path/query/fragment, or loopback
         bad_urls = (
-            "http://chatgpt.com/backend-api/codex/responses",
-            "https://api.openai.com/v1/responses",
-            "https://evil.example.com/backend-api/codex/responses",
-            "https://chatgpt.com.evil.com/backend-api/codex/responses",
-            "https://sub.chatgpt.com/backend-api/codex/responses",
-            "https://chatgpt.com:8443/backend-api/codex/responses",
-            "https://user:pass@chatgpt.com/backend-api/codex/responses",
-            "https://@chatgpt.com/backend-api/codex/responses",
-            "https://:@chatgpt.com/backend-api/codex/responses",
-            "https://chatgpt.com/backend-api/transcribe/responses",
-            "https://chatgpt.com/v1/responses",
-            "https://chatgpt.com/backend-api/codex/responses?leak=1",
-            "https://chatgpt.com/backend-api/codex/responses#frag",
+            "http://api.openai.com/v1/responses",
+            "https://chatgpt.com/backend-api/codex/responses",
+            "https://evil.example.com/v1/responses",
+            "https://api.openai.com.evil.com/v1/responses",
+            "https://sub.api.openai.com/v1/responses",
+            "https://api.openai.com:8443/v1/responses",
+            "https://user:pass@api.openai.com/v1/responses",
+            "https://@api.openai.com/v1/responses",
+            "https://:@api.openai.com/v1/responses",
+            "https://api.openai.com/v1/chat/completions",
+            "https://api.openai.com/v1/responses?leak=1",
+            "https://api.openai.com/v1/responses#frag",
             "http://127.0.0.1:11434/v1/responses",
-            "https://chatgpt.com:badport/backend-api/codex/responses",
+            "https://api.openai.com:badport/v1/responses",
         )
         for bad in bad_urls:
             with self.subTest(bad=bad):
-                with self.assertRaises(ConfigError):
-                    _validate_codex_subscription_url(bad)
+                self.assertFalse(_is_strict_official_openai_responses_url(bad))
 
-        # End-to-end CodexRefiner in chatgpt subscription mode: custom base_url blocks BEFORE transport (0 calls)
+        # All chatgpt.com/backend-api/* routes are unconditionally forbidden
+        for forbidden_url in (
+            "https://chatgpt.com/backend-api/codex",
+            "https://chatgpt.com/backend-api/codex/responses",
+            "https://chatgpt.com/backend-api/transcribe",
+            "https://sub.chatgpt.com/backend-api/codex/responses",
+        ):
+            self.assertTrue(is_forbidden_chatgpt_backend_api_url(forbidden_url))
+            self.assertTrue(_is_forbidden_chatgpt_backend_api_url(forbidden_url))
+
+        # End-to-end OpenAIResponsesRefiner in chatgpt OAuth mode: custom base_url or api_key_env blocks BEFORE transport (0 calls)
         with tempfile.TemporaryDirectory() as td:
             home = Path(td)
-            _write_codex_auth_json(home, auth_mode="chatgpt", account_id="acct-must-not-leak")
+            app_home = home / ".agent-voice-input"
+            _write_chatgpt_oauth_store(app_home)
             sent_reqs: list[HttpRequest] = []
 
             def _should_not_be_called(req: HttpRequest) -> HttpResponse:
                 sent_reqs.append(req)
-                raise AssertionError("subscription token leaked to custom base_url!")
+                raise AssertionError("OAuth token leaked to custom base_url!")
 
             cfg_bad = Config(
                 refiner=RefinerConfig(
-                    provider="codex",
+                    provider="chatgpt",
                     base_url="https://custom-proxy.example.com/v1",
                 )
             )
-            ref_bad = CodexRefiner(cfg_bad, env={"HOME": str(home)}, runtime_dir=home, transport=_should_not_be_called)
-            try:
-                res_bad = ref_bad.refine("敏感上下文草稿")
-            finally:
-                ref_bad.close()
+            with self.assertRaises(ConfigError) as cm_bad:
+                OpenAIResponsesRefiner(
+                    cfg_bad,
+                    provider_name="chatgpt",
+                    env={"HOME": str(home)},
+                    transport=_should_not_be_called,
+                )
+            self.assertIn("https://api.openai.com/v1", str(cm_bad.exception))
             self.assertEqual(sent_reqs, [])
-            self.assertEqual(res_bad.text, "敏感上下文草稿")
-            self.assertEqual(res_bad.used_fallback, "asr_draft")
-            self.assertIn("https://chatgpt.com/backend-api/codex/responses", res_bad.warning)
 
             # _probe_stage_ping (both custom transport & default TLS probe) rejects custom base_url with 0 I/O
             ping_env = {"HOME": str(home)}
             ping_creds = resolve_credentials(cfg_bad, ping_env)
             st_tx, _, msg_tx = cli_ping_mod._probe_stage_ping(
                 stage="refiner",
-                provider="codex",
+                provider="chatgpt",
                 cfg=cfg_bad,
                 creds=ping_creds,
                 env=ping_env,
@@ -685,78 +699,70 @@ class TestBundle4CodexSubscriptionUrlSecurity(unittest.TestCase):
             )
             self.assertEqual(st_tx, "FAIL")
             self.assertEqual(sent_reqs, [])
-            self.assertIn("https://chatgpt.com/backend-api/codex/responses", msg_tx)
+            self.assertIn("https://api.openai.com/v1", msg_tx)
 
             with mock.patch.object(
                 _InstanceKeepAlivePool,
                 "acquire",
-                side_effect=AssertionError("TLS socket connect must not happen on non-official subscription base_url"),
+                side_effect=AssertionError("TLS socket connect must not happen on non-official base_url"),
             ):
                 st_tls, _, msg_tls = cli_ping_mod._probe_stage_ping(
                     stage="refiner",
-                    provider="codex",
+                    provider="chatgpt",
                     cfg=cfg_bad,
                     creds=ping_creds,
                     env=ping_env,
                     base_url=cfg_bad.refiner.base_url,
                     transport=None,
                     cache={},
+                    allow_inference=True,
                 )
             self.assertEqual(st_tls, "FAIL")
-            self.assertIn("https://chatgpt.com/backend-api/codex/responses", msg_tls)
+            self.assertIn("https://api.openai.com/v1", msg_tls)
 
-            # Official explicit chatgpt.com base_url variants (default empty, base with/without slash, full endpoint, :443)
-            for valid_base in (
-                "",
-                "https://chatgpt.com/backend-api/codex",
-                "https://chatgpt.com/backend-api/codex/",
-                "https://chatgpt.com/backend-api/codex/responses",
-                "https://chatgpt.com:443/backend-api/codex",
-            ):
-                cfg_ok = Config(refiner=RefinerConfig(provider="codex", base_url=valid_base))
-                ref_ok = CodexRefiner(cfg_ok, env={"HOME": str(home)}, runtime_dir=home)
-                try:
-                    target = ref_ok._to_auth_target(
-                        _CachedCodexCredentials(
-                            mode="chatgpt",
-                            token=_make_fake_jwt(account_id="acct-ok"),
-                            account_id="acct-ok",
-                        )
-                    )
-                    self.assertTrue(target.url.endswith("/backend-api/codex/responses"))
-                    self.assertTrue(target.is_codex_subscription)
-                finally:
-                    ref_ok.close()
-
-        # api_key mode is NOT restricted to chatgpt.com (official api.openai.com & custom gateways remain allowed)
-        with tempfile.TemporaryDirectory() as td_ak:
-            home_ak = Path(td_ak)
-            _write_codex_auth_json(home_ak, auth_mode="api_key", openai_api_key="sk-custom-gw-12345")
-            ak_reqs: list[HttpRequest] = []
-
-            def _ak_tx(req: HttpRequest) -> HttpResponse:
-                ak_reqs.append(req)
-                sse = (
-                    'data: {"type":"response.output_text.delta","delta":"API网关精修成功"}\n\n'
-                    'data: {"type":"response.completed","response":{"status":"completed","output":[]}}\n\n'
-                )
-                return HttpResponse(200, {"content-type": "text/event-stream"}, sse.encode("utf-8"))
-
-            cfg_ak = Config(
-                refiner=RefinerConfig(
-                    provider="codex",
-                    base_url="https://my-api-gateway.example.com/v1",
-                )
-            )
-            ref_ak = CodexRefiner(cfg_ak, env={"HOME": str(home_ak)}, runtime_dir=home_ak, transport=_ak_tx)
+            # Valid chatgpt OAuth (empty base_url) resolves strictly to official https://api.openai.com/v1/responses
+            cfg_ok = Config(refiner=RefinerConfig(provider="chatgpt"))
+            ref_ok = OpenAIResponsesRefiner(cfg_ok, provider_name="chatgpt", env={"HOME": str(home)})
             try:
-                res_ak = ref_ak.refine("兼容网关草稿")
+                target = ref_ok._resolve_endpoint_and_auth()
+                self.assertEqual(target.url, "https://api.openai.com/v1/responses")
+                self.assertTrue(target.is_chatgpt_oauth)
             finally:
-                ref_ak.close()
-            self.assertEqual(res_ak.text, "API网关精修成功")
-            self.assertEqual(res_ak.used_fallback, "")
-            self.assertEqual(len(ak_reqs), 1)
-            self.assertEqual(ak_reqs[0].url, "https://my-api-gateway.example.com/v1/responses")
+                ref_ok.close()
+
+        # openai API-key mode allows custom gateways and never leaks prompt_cache_key or session-id there
+        ak_reqs: list[HttpRequest] = []
+
+        def _ak_tx(req: HttpRequest) -> HttpResponse:
+            ak_reqs.append(req)
+            sse = (
+                'data: {"type":"response.output_text.delta","delta":"API网关精修成功"}\n\n'
+                'data: {"type":"response.completed","response":{"status":"completed","output":[]}}\n\n'
+            )
+            return HttpResponse(200, {"content-type": "text/event-stream"}, sse.encode("utf-8"))
+
+        env_ak = {"OPENAI_API_KEY": "sk-custom-gw-12345"}
+        cfg_ak = Config(
+            refiner=RefinerConfig(
+                provider="openai",
+                api="responses",
+                base_url="https://my-api-gateway.example.com/v1",
+            )
+        )
+        ref_ak = OpenAIResponsesRefiner(
+            cfg_ak, resolve_credentials(cfg_ak, env_ak), provider_name="openai", env=env_ak, transport=_ak_tx
+        )
+        try:
+            res_ak = ref_ak.refine("兼容网关草稿", session_key="sess-custom-gw")
+        finally:
+            ref_ak.close()
+        self.assertEqual(res_ak.text, "API网关精修成功")
+        self.assertEqual(res_ak.used_fallback, "")
+        self.assertEqual(len(ak_reqs), 1)
+        self.assertEqual(ak_reqs[0].url, "https://my-api-gateway.example.com/v1/responses")
+        ak_body = json.loads(ak_reqs[0].body.decode("utf-8"))
+        self.assertNotIn("prompt_cache_key", ak_body)
+        self.assertNotIn("session-id", {k.lower() for k in ak_reqs[0].headers})
 
 
 if __name__ == "__main__":

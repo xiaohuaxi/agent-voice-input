@@ -204,7 +204,7 @@ def classify_http_failure(
             return "transient", retry_after, False
         return "never", None, False
 
-    # OpenRouter / OpenAI / Groq / SiliconFlow / Volcengine Ark / OpenAI-compatible
+    # OpenRouter / OpenAI / ChatGPT OAuth / Groq / SiliconFlow / Volcengine Ark / OpenAI-compatible
     raw_err = payload.get("error")
     choices = payload.get("choices")
     choice0 = (
@@ -216,6 +216,7 @@ def classify_http_failure(
         raw_err = choice0.get("error")
     err_dict = raw_err if isinstance(raw_err, Mapping) else {}
     err_code = err_dict.get("code")
+    err_code_low = str(err_code or "").strip().lower()
     err_type = str(err_dict.get("type") or "").strip().lower()
     err_msg = str(err_dict.get("message") or raw_err or "").lower()
     meta = err_dict.get("metadata")
@@ -224,8 +225,12 @@ def classify_http_failure(
 
     if status == 402 or err_code == 402:
         return "never", None, False
+    if err_code_low.startswith("subscription_sharing_") or err_type.startswith(
+        "subscription_sharing_"
+    ):
+        return "never", None, False
     if (
-        str(err_code).lower() == "insufficient_quota"
+        err_code_low == "insufficient_quota"
         or err_type == "insufficient_quota"
         or "check your plan and billing" in err_msg
     ):
@@ -323,6 +328,7 @@ def classify_http_error_category(
     if status == 402 or any(
         tok in combined
         for tok in (
+            "subscription_sharing_usage_limit_exceeded",
             "insufficient_quota",
             "quota_exceeded",
             "arrearage",
@@ -351,11 +357,37 @@ def classify_http_error_category(
         and _HTTP_CAT_MODEL_UNSUPPORTED_RE.search(combined)
     ):
         return "model_not_found"
+    is_sub_sharing = code_low.startswith("subscription_sharing_") or type_low.startswith(
+        "subscription_sharing_"
+    )
     if (
         status == 403
-        or code_low in ("permission_denied", "forbidden")
-        or type_low == "permission_error"
+        or code_low in (
+            "permission_denied",
+            "forbidden",
+            "subscription_sharing_user_not_eligible",
+            "subscription_sharing_invalid_user",
+        )
+        or type_low in (
+            "permission_error",
+            "subscription_sharing_user_not_eligible",
+            "subscription_sharing_invalid_user",
+        )
     ):
+        return "forbidden"
+    if code_low in (
+        "subscription_sharing_route_not_supported",
+        "subscription_sharing_unsupported_capability",
+    ) or type_low in (
+        "subscription_sharing_route_not_supported",
+        "subscription_sharing_unsupported_capability",
+    ):
+        return "bad_request"
+    if is_sub_sharing:
+        if "usage_limit" in combined or "quota" in combined:
+            return "quota_exceeded"
+        if status == 400:
+            return "bad_request"
         return "forbidden"
     if (
         status == 429

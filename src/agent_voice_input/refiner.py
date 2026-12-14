@@ -19,6 +19,7 @@ from .config import (
     redact_secrets,
     resolve_credentials,
     resolve_deepseek_endpoint_url,
+    resolve_oauth_auth_dir,
     select_refiner_provider,
     validate_effort_value,
 )
@@ -67,7 +68,6 @@ from .refiner_core import (
     resolve_refiner_prompt,
 )
 from .refiner_responses import (
-    CodexRefiner,
     OpenAIResponsesRefiner,
     _build_responses_url,
     _probe_responses_non_streaming,
@@ -131,6 +131,16 @@ class GeminiRefiner(_HttpTransportRefiner):
         base = (self.cfg.refiner.effective_base_url("gemini").strip() or GEMINI_DEFAULT_BASE_URL).rstrip("/")
         model_path = model if model.startswith("models/") else f"models/{model}"
         url = f"{base}/{model_path}:generateContent"
+        if _is_forbidden_chatgpt_backend_api_url(url):
+            return _fallback_result(
+                clean_draft,
+                self.provider_name,
+                model,
+                t0,
+                self.clock_fn,
+                "asr_draft",
+                "refusing forbidden chatgpt.com/backend-api/* URL",
+            )
         context_blocks, final_block = build_refiner_request_blocks(
             self.cfg,
             clean_draft,
@@ -289,6 +299,8 @@ class OpenAICompatibleRefiner(_HttpTransportRefiner):
                     or OPENAI_DEFAULT_BASE_URL
                 ).rstrip("/")
                 url = base if base.endswith("/chat/completions") else f"{base}/chat/completions"
+            if _is_forbidden_chatgpt_backend_api_url(url):
+                raise ConfigError("refusing forbidden chatgpt.com/backend-api/* URL")
             key = _resolve_refiner_api_key(self.cfg, self.creds, self.provider_name, url)
         except Exception as exc:
             warn = redact_secrets(str(exc), self.env, cfg=self.cfg, extra_secrets=secrets)
@@ -352,8 +364,6 @@ class OpenAICompatibleRefiner(_HttpTransportRefiner):
         )
         if self.provider_name == "openrouter" and _host_matches_domain(url, "openrouter.ai"):
             payload["session_id"] = session_uuid
-        elif self.provider_name == "openai" and _host_matches_domain(url, "api.openai.com"):
-            payload["prompt_cache_key"] = session_uuid
         apply_chat_effort_params(
             payload,
             provider=self.provider_name,
@@ -476,9 +486,8 @@ def probe_api_key_refiner_inference(
                 return (
                     "FAIL",
                     ms,
-                    "FAIL (invalid refiner.base_url for API key auth: "
-                    "chatgpt.com/backend-api/* is reserved for Codex ChatGPT subscription; "
-                    "clear refiner.base_url)",
+                    "FAIL (invalid refiner.base_url: chatgpt.com/backend-api/* is not supported; "
+                    "clear refiner.base_url or use refiner.provider = 'chatgpt' with 'agent-voice-input auth login')",
                 )
             gen_cfg = build_gemini_generation_config(eff_model, eff_effort, temperature=0.0)
             payload: dict[str, Any] = {
@@ -568,9 +577,8 @@ def probe_api_key_refiner_inference(
             return (
                 "FAIL",
                 ms,
-                "FAIL (invalid refiner.base_url for API key auth: "
-                "chatgpt.com/backend-api/* is reserved for Codex ChatGPT subscription; "
-                "clear refiner.base_url)",
+                "FAIL (invalid refiner.base_url: chatgpt.com/backend-api/* is not supported; "
+                "clear refiner.base_url or use refiner.provider = 'chatgpt' with 'agent-voice-input auth login')",
             )
         headers = {
             "Content-Type": "application/json",
@@ -691,8 +699,11 @@ def create_refiner(
         "sleep_fn": sleep_fn,
         "rand_fn": rand_fn,
     }
-    if prov == "codex":
-        return CodexRefiner(cfg, eff_creds, runtime_dir=runtime_dir, **common_kw)
+    if prov == "chatgpt":
+        auth_dir = resolve_oauth_auth_dir(env)
+        return OpenAIResponsesRefiner(
+            cfg, eff_creds, provider_name="chatgpt", auth_dir=auth_dir, **common_kw
+        )
     if prov == "agy":
         return AgyRefiner(
             cfg,

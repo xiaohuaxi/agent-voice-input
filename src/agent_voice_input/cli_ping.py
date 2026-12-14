@@ -85,8 +85,13 @@ def _provider_auth_fix_hint(
     explicit_env = (cfg.asr.api_key_env if stage == "asr" else cfg.refiner.api_key_env).strip()
     if explicit_env:
         return f"check {explicit_env} in {env_path}"
-    if prov == "codex":
-        return f"check OPENAI_API_KEY or run 'codex login' (or check {env_path})"
+    if prov == "chatgpt":
+        if cfg.refiner._configured_as_codex:
+            return (
+                "run 'agent-voice-input auth login' "
+                '(or set refiner.provider = "openai" if using OPENAI_API_KEY)'
+            )
+        return "run 'agent-voice-input auth login'"
     cred_key = "doubao_key" if prov == "doubao" else prov
     envs = CREDENTIAL_ENV_ORDER.get(cred_key)
     if envs:
@@ -222,7 +227,7 @@ def _http_ping_cache_key(
     stage: str, provider: str, cfg: Config, creds: ProviderCredentials, base_url: str
 ) -> tuple[str, str, str] | None:
     prov = provider.strip().lower()
-    if prov in ("doubao", "codex", "agy"):
+    if prov in ("doubao", "chatgpt", "agy"):
         return None
     try:
         key_val = _resolve_stage_http_key(stage, prov, cfg, creds)
@@ -251,21 +256,33 @@ def _probe_stage_ping(
         OPENAI_DEFAULT_BASE_URL,
         is_gemini_native_url,
         redact_secrets,
+        resolve_oauth_auth_dir,
     )
     from .http_transport import (
+        DEFAULT_USER_AGENT,
         HttpRequest,
-        _close_quietly,
-        _validate_request_url,
         make_urllib_http_transport,
+    )
+    from .openai_oauth import (
+        OAuthAuthRequiredError,
+        OAuthCancelledError,
+        get_access_token,
     )
     from .refiner import probe_api_key_refiner_inference
     from .refiner_core import (
         _is_forbidden_chatgpt_backend_api_url,
         _sanitize_probe_excerpt,
+        make_oauth_http_request_fn,
     )
-    from .refiner_responses import CodexRefiner
+    from .refiner_responses import (
+        OpenAIResponsesRefiner,
+        _extract_responses_http_error,
+        _extract_subscription_sharing_code,
+    )
 
     prov = provider.strip().lower()
+    if prov == "codex":
+        prov = "chatgpt"
     budget = max(0.2, float(timeout_sec))
     eff_model = (target_model or "").strip() or (
         cfg.asr.effective_model(prov) if stage == "asr" else cfg.refiner.effective_model(prov)
@@ -276,59 +293,141 @@ def _probe_stage_ping(
 
         db_prov = DoubaoAsrProvider(cfg, creds, env=env, transport=eff_tx)
         return db_prov.probe_ping(timeout_sec=budget)
-    if prov == "codex":
+    if prov == "chatgpt":
         t0 = time.monotonic()
-        codex_budget = max(0.05, float(timeout_sec))
-        deadline = t0 + codex_budget
-        ping_cfg = dataclasses.replace(
-            cfg,
-            refiner=dataclasses.replace(cfg.refiner, timeout_sec=min(float(cfg.refiner.timeout_sec), codex_budget)),
-        )
-        ref = CodexRefiner(ping_cfg, creds, env=env, transport=transport)
-        try:
-            if allow_inference and stage == "refiner":
+        chatgpt_budget = max(0.05, float(timeout_sec))
+        deadline = t0 + chatgpt_budget
+        if cfg.refiner.base_url.strip() or (
+            base_url.strip() and _is_forbidden_chatgpt_backend_api_url(base_url)
+        ):
+            ms = max(0, int(round((time.monotonic() - t0) * 1000)))
+            return (
+                "FAIL",
+                ms,
+                "FAIL (refiner.base_url is not allowed when refiner.provider is 'chatgpt' "
+                "(ChatGPT OAuth tokens are locked to official https://api.openai.com/v1))",
+            )
+        if cfg.refiner.api_key_env.strip():
+            ms = max(0, int(round((time.monotonic() - t0) * 1000)))
+            return (
+                "FAIL",
+                ms,
+                "FAIL (refiner.api_key_env is not allowed when refiner.provider is 'chatgpt' "
+                "(uses OAuth via 'agent-voice-input auth login'))",
+            )
+        auth_dir = resolve_oauth_auth_dir(env)
+        if auth_dir is None:
+            ms = max(0, int(round((time.monotonic() - t0) * 1000)))
+            return (
+                "FAIL",
+                ms,
+                "FAIL (ChatGPT OAuth not configured: HOME/AGENT_VOICE_INPUT_HOME unset; "
+                "run 'agent-voice-input auth login')",
+            )
+        if allow_inference and stage == "refiner":
+            ping_cfg = dataclasses.replace(
+                cfg,
+                refiner=dataclasses.replace(
+                    cfg.refiner,
+                    provider="chatgpt",
+                    timeout_sec=min(float(cfg.refiner.timeout_sec), chatgpt_budget),
+                ),
+            )
+            auth_hint = _provider_auth_fix_hint("chatgpt", stage="refiner", cfg=cfg, env=env)
+            ref = OpenAIResponsesRefiner(
+                ping_cfg, creds, provider_name="chatgpt", auth_dir=auth_dir, env=env, transport=transport
+            )
+            try:
                 return ref.probe_live_inference(
                     target_model=eff_model,
-                    timeout_sec=codex_budget,
-                    auth_hint=_provider_auth_fix_hint("codex", stage="refiner", cfg=cfg, env=env),
+                    timeout_sec=chatgpt_budget,
+                    auth_hint=auth_hint,
                     cancel_token=cancel_token,
                 )
-            c_item = ref._resolve_codex_credentials(force_refresh=False, cancel_token=cancel_token)
-            extra = tuple(s for s in (*creds.all_secret_values(), c_item.token, c_item.account_id) if s)
-            if cancel_token is not None and cancel_token.is_cancelled():
+            finally:
+                ref.close()
+
+        is_cancelled = lambda: (
+            (cancel_token is not None and cancel_token.is_cancelled())
+            or time.monotonic() >= deadline
+        )
+        oauth_http_fn = make_oauth_http_request_fn(
+            env, cancel_token=cancel_token, deadline=deadline
+        )
+        tok_secret = ""
+        try:
+            rem_init = deadline - time.monotonic()
+            if rem_init <= 0.05:
                 ms = max(0, int(round((time.monotonic() - t0) * 1000)))
-                if cancel_token.reason == "timeout":
-                    return "FAIL", ms, f"FAIL ({ms}ms: Codex ping timed out after {codex_budget:.1f}s)"
-                return "FAIL", ms, f"FAIL ({ms}ms: Codex ping cancelled)"
-            rem_sec = deadline - time.monotonic()
-            if rem_sec <= 0.05:
-                ms = max(0, int(round((time.monotonic() - t0) * 1000)))
-                return "FAIL", ms, f"FAIL ({ms}ms: Codex ping exceeded {codex_budget:.1f}s deadline)"
-            if c_item.mode == "api_key":
-                url, hdrs = _build_ping_http_spec(
-                    "openai", cfg.refiner.base_url or OPENAI_DEFAULT_BASE_URL, c_item.token
-                )
-                if _is_forbidden_chatgpt_backend_api_url(url):
+                return "FAIL", ms, f"FAIL ({ms}ms: chatgpt ping exceeded {chatgpt_budget:.1f}s deadline)"
+            tok = get_access_token(
+                auth_dir,
+                timeout_sec=rem_init,
+                cancel_check=is_cancelled,
+                http_request_fn=oauth_http_fn,
+            )
+            tok_secret = tok.access_token
+            extra = tuple(s for s in (*creds.all_secret_values(), tok_secret) if s)
+            models_url = f"{OPENAI_DEFAULT_BASE_URL.rstrip('/')}/models"
+            refreshed = False
+            while True:
+                rem_sec = deadline - time.monotonic()
+                if rem_sec <= 0.05:
                     ms = max(0, int(round((time.monotonic() - t0) * 1000)))
-                    return (
-                        "FAIL",
-                        ms,
-                        "FAIL (invalid refiner.base_url for API key auth: "
-                        "chatgpt.com/backend-api/* is reserved for Codex ChatGPT subscription; "
-                        "clear refiner.base_url)",
-                    )
+                    return "FAIL", ms, f"FAIL ({ms}ms: chatgpt ping exceeded {chatgpt_budget:.1f}s deadline)"
                 resp = eff_tx(
                     HttpRequest(
-                        url=url,
+                        url=models_url,
                         method="GET",
-                        headers=hdrs,
+                        headers={
+                            "Authorization": f"Bearer {tok.access_token}",
+                            "User-Agent": DEFAULT_USER_AGENT,
+                        },
                         body=b"",
                         timeout_sec=rem_sec,
                         connect_timeout_sec=rem_sec,
+                        deadline=deadline,
                         cancel_token=cancel_token,
                     )
                 )
                 ms = max(0, int(round((time.monotonic() - t0) * 1000)))
+                if resp.status == 401 and not refreshed:
+                    refreshed = True
+                    prev_tok = tok
+                    prev_sub = (prev_tok.account_sub or "").strip()
+                    if not prev_sub:
+                        raise OAuthAuthRequiredError(
+                            "ChatGPT OAuth credentials are missing account identity (account_sub); "
+                            "refusing 401 retry — run 'agent-voice-input auth login'.",
+                            code="missing_account_sub",
+                            profile=prev_tok.profile,
+                        )
+                    rem_ref = deadline - time.monotonic()
+                    if rem_ref <= 0.05:
+                        return "FAIL", ms, f"FAIL ({ms}ms: chatgpt ping exceeded {chatgpt_budget:.1f}s deadline)"
+                    new_tok = get_access_token(
+                        auth_dir,
+                        profile=prev_tok.profile,
+                        expected_account_sub=prev_sub,
+                        force_refresh=True,
+                        rejected_access_token=prev_tok.access_token,
+                        timeout_sec=rem_ref,
+                        cancel_check=is_cancelled,
+                        http_request_fn=oauth_http_fn,
+                    )
+                    if (new_tok.account_sub or "").strip() != prev_sub:
+                        raise OAuthAuthRequiredError(
+                            "ChatGPT OAuth account changed during 401 refresh; refusing cross-account retry.",
+                            code="account_switched",
+                            profile=prev_tok.profile,
+                        )
+                    if new_tok.access_token == prev_tok.access_token:
+                        hint = _provider_auth_fix_hint("chatgpt", stage="refiner", cfg=cfg, env=env)
+                        return "FAIL", ms, f"FAIL (HTTP 401 unauthorized, {ms}ms; {hint})"
+                    tok = new_tok
+                    tok_secret = tok.access_token
+                    extra = tuple(s for s in (*creds.all_secret_values(), tok_secret) if s)
+                    continue
                 if resp.status == 200:
                     m_ids, m_complete = _parse_ping_model_list(resp.body, is_gemini_native=False)
                     return _verify_ping_model_membership(
@@ -340,61 +439,56 @@ def _probe_stage_ping(
                         is_gemini_native=False,
                         stage="refiner",
                     )
-                if resp.status in (401, 403):
-                    hint = _provider_auth_fix_hint("codex", stage="refiner", cfg=cfg, env=env)
-                    return "FAIL", ms, f"FAIL (HTTP {resp.status} unauthorized, {ms}ms; {hint})"
+                if resp.status in (403, 429):
+                    raw_err = resp.text().strip()
+                    raw_code_e, raw_type_e, err_msg_e = "", "", raw_err
+                    try:
+                        parsed_e = resp.json() if resp.body else {}
+                        if isinstance(parsed_e, Mapping):
+                            err_dict_e, err_msg_e = _extract_responses_http_error(parsed_e, raw_err)
+                            raw_code_e = str(err_dict_e.get("code") or "")
+                            raw_type_e = str(err_dict_e.get("type") or "")
+                    except ValueError:
+                        pass
+                    sub_code = _extract_subscription_sharing_code(raw_code_e, raw_type_e)
+                    if sub_code:
+                        usage_sfx = (
+                            "; check https://chatgpt.com/settings/usage"
+                            if sub_code == "subscription_sharing_usage_limit_exceeded"
+                            else ""
+                        )
+                        return "FAIL", ms, f"FAIL (HTTP {resp.status} {sub_code}, {ms}ms{usage_sfx})"
+                    if resp.status == 403:
+                        excerpt_403 = _sanitize_probe_excerpt(
+                            err_msg_e, env, cfg=cfg, extra_secrets=extra
+                        )
+                        hint = _provider_auth_fix_hint("chatgpt", stage="refiner", cfg=cfg, env=env)
+                        if excerpt_403:
+                            return "FAIL", ms, f"FAIL (HTTP 403 forbidden, {ms}ms: {excerpt_403}; {hint})"
+                        return "FAIL", ms, f"FAIL (HTTP 403 unauthorized, {ms}ms; {hint})"
+                if resp.status == 401:
+                    hint = _provider_auth_fix_hint("chatgpt", stage="refiner", cfg=cfg, env=env)
+                    return "FAIL", ms, f"FAIL (HTTP 401 unauthorized, {ms}ms; {hint})"
                 excerpt = _sanitize_probe_excerpt(resp.text().strip(), env, cfg=cfg, extra_secrets=extra)
                 return "FAIL", ms, f"FAIL (HTTP {resp.status}, {ms}ms: {excerpt or 'unexpected HTTP status'})"
-
-            if c_item.exp is not None and (c_item.exp - ref.time_fn()) <= 0:
-                ms = max(0, int(round((time.monotonic() - t0) * 1000)))
-                return "FAIL", ms, "FAIL (Codex JWT expired; Fix: run 'codex login')"
-            target_url = ref._to_auth_target(c_item).url
-            _, origin = _validate_request_url(target_url)
-            scheme, host, port, _, _ = origin
-            assert port is not None
-            if transport is not None:
-                resp = transport(
-                    HttpRequest(
-                        url=target_url,
-                        method="GET",
-                        headers={"Authorization": f"Bearer {c_item.token}"},
-                        body=b"",
-                        timeout_sec=rem_sec,
-                        connect_timeout_sec=rem_sec,
-                        cancel_token=cancel_token,
-                    )
-                )
-                ms = max(0, int(round((time.monotonic() - t0) * 1000)))
-                if resp.status in (200, 405):
-                    return (
-                        "OK",
-                        ms,
-                        f"OK ({ms}ms, TLS+endpoint reachable; model access not verified — omit --no-infer to run live inference check)",
-                    )
-                excerpt = _sanitize_probe_excerpt(resp.text().strip(), env, cfg=cfg, extra_secrets=extra)
-                return "FAIL", ms, f"FAIL (HTTP {resp.status}, {ms}ms: {excerpt or 'unreachable'})"
-            conn, _ = ref._pool.acquire(
-                scheme, host, port, rem_sec, allow_reuse=False, connect_timeout_sec=rem_sec
-            )
-            try:
-                conn.connect()
-            finally:
-                _close_quietly(conn)
+        except OAuthAuthRequiredError as exc:
             ms = max(0, int(round((time.monotonic() - t0) * 1000)))
-            return (
-                "OK",
-                ms,
-                f"OK ({ms}ms, TLS handshake + JWT valid; model access not verified — omit --no-infer to run live inference check)",
-            )
+            safe = redact_secrets(str(exc), env, cfg=cfg, extra_secrets=tuple(s for s in (*creds.all_secret_values(), tok_secret) if s))[:160]
+            hint = _provider_auth_fix_hint("chatgpt", stage="refiner", cfg=cfg, env=env)
+            if hint and hint not in safe:
+                return "FAIL", ms, f"FAIL ({ms}ms: {safe}; {hint})"
+            return "FAIL", ms, f"FAIL ({ms}ms: {safe})"
+        except OAuthCancelledError:
+            ms = max(0, int(round((time.monotonic() - t0) * 1000)))
+            if cancel_token is not None and cancel_token.is_cancelled() and cancel_token.reason == "timeout":
+                return "FAIL", ms, f"FAIL ({ms}ms: chatgpt ping timed out after {chatgpt_budget:.1f}s)"
+            return "FAIL", ms, f"FAIL ({ms}ms: chatgpt ping cancelled)"
         except Exception as exc:
             ms = max(0, int(round((time.monotonic() - t0) * 1000)))
             if cancel_token is not None and cancel_token.is_cancelled() and cancel_token.reason == "timeout":
-                return "FAIL", ms, f"FAIL ({ms}ms: Codex ping timed out after {codex_budget:.1f}s)"
-            safe = redact_secrets(str(exc), env, cfg=cfg, extra_secrets=ref._extra_redaction_secrets(None))[:160]
+                return "FAIL", ms, f"FAIL ({ms}ms: chatgpt ping timed out after {chatgpt_budget:.1f}s)"
+            safe = redact_secrets(str(exc), env, cfg=cfg, extra_secrets=tuple(s for s in (*creds.all_secret_values(), tok_secret) if s))[:160]
             return "FAIL", ms, f"FAIL ({ms}ms: {safe})"
-        finally:
-            ref.close()
     if prov == "agy":
         from .refiner_agy import AgyRefiner
 
@@ -443,8 +537,8 @@ def _probe_stage_ping(
             return (
                 "FAIL",
                 ms,
-                f"FAIL (invalid {field_lbl}: chatgpt.com/backend-api/* is reserved for Codex ChatGPT subscription; "
-                f"clear {field_lbl})",
+                f"FAIL (invalid {field_lbl}: chatgpt.com/backend-api/* is not supported; "
+                f"clear {field_lbl} or use refiner.provider = 'chatgpt' with 'agent-voice-input auth login')",
             )
         is_gemini_native = prov == "gemini" and is_gemini_native_url(base_url)
         verify_models = _should_verify_ping_model_list(
@@ -555,8 +649,8 @@ def _run_startup_preflight_ping(
     t_start = time.monotonic()
     deadline = t_start + budget
     # Reserve explicit teardown/reap headroom inside the overall preflight wall-clock budget
-    # for local subprocess probes (agy acp and codex app-server run in their own process groups).
-    subproc_provs = ("agy", "codex")
+    # for local subprocess probes (agy acp runs in its own process group).
+    subproc_provs = ("agy",)
     subproc_reap_reserve = min(1.5, max(0.35, budget * 0.20)) if budget >= 0.5 else (budget * 0.45)
     subproc_soft_deadline = t_start + max(0.05, budget - subproc_reap_reserve)
     shared_http = False
@@ -680,10 +774,19 @@ def _run_startup_preflight_ping(
                     "check network/proxy or run 'agent-voice-input doctor --ping' later",
                 )
             )
-        elif "http 401" in low or "http 403" in low or "unauthorized" in low or "jwt expired" in low:
+        elif (
+            "http 401" in low
+            or "http 403" in low
+            or "unauthorized" in low
+            or "re-login" in low
+            or "re-auth" in low
+            or "reauth" in low
+            or "not signed in" in low
+            or "auth login" in low
+        ):
             rows.append(("WARN", f"{st_name}({prov}): {clean_msg}"))
-            if prov == "codex" and "jwt expired" in low:
-                rows.append(("Fix:", "run 'codex login' then 'agent-voice-input doctor --ping'"))
+            if prov in ("chatgpt", "codex"):
+                rows.append(("Fix:", "run 'agent-voice-input auth login' then 'agent-voice-input doctor --ping'"))
             else:
                 hint = _provider_auth_fix_hint(prov, stage=st_name, cfg=cfg, env=env)
                 rows.append(("Fix:", f"{hint}; then run 'agent-voice-input doctor --ping'"))

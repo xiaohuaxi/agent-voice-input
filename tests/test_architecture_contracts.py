@@ -1550,11 +1550,11 @@ class TestProviderCompletenessContracts(unittest.TestCase):
         self.assertEqual(len(REFINER_AUTO_PRIORITY), len(set(REFINER_AUTO_PRIORITY)))
         self.assertEqual(
             set(REFINER_AUTO_PRIORITY),
-            concrete_refiner - {"codex", "agy", "openai-compatible"},
+            concrete_refiner - {"chatgpt", "agy", "openai-compatible"},
         )
         self.assertEqual(
             set(DEFAULT_REFINER_BASE_URLS.keys()),
-            concrete_refiner - {"codex", "agy", "openai-compatible"},
+            concrete_refiner - {"agy", "openai-compatible"},
         )
 
         hermetic_env = {
@@ -1574,7 +1574,7 @@ class TestProviderCompletenessContracts(unittest.TestCase):
             self.assertIsInstance(noop, NoopRefiner)
 
             for prov in sorted(concrete_refiner):
-                if prov not in ("codex", "agy"):
+                if prov not in ("chatgpt", "agy"):
                     self.assertIsNotNone(
                         creds.for_provider(prov),
                         f"ProviderCredentials.for_provider({prov!r}) returned None",
@@ -1789,6 +1789,7 @@ class TestNestedTimeoutBudgetInvariants(unittest.TestCase):
         from agent_voice_input import cli_ping as cli_ping_mod
         from agent_voice_input import cli_run as cli_run_mod
         from agent_voice_input import http_transport as http_mod
+        from agent_voice_input import openai_oauth as oauth_mod
         from agent_voice_input import platform_macos as mac_mod
         from agent_voice_input import platform_wsl as wsl_mod
         from agent_voice_input import refiner as ref_mod
@@ -1804,13 +1805,13 @@ class TestNestedTimeoutBudgetInvariants(unittest.TestCase):
         self.assertLess(inner_soft, preflight)
         self.assertAlmostEqual(inner_soft, 6.5, places=6)
 
-        # Doctor --ping (30.0s) >= HTTP connect timeout (9.0s) & Codex auth RPC (10.0s), aligned across probes;
+        # Doctor --ping (30.0s) >= HTTP connect timeout (9.0s) & OAuth token HTTP timeout (15.0s), aligned across probes;
         # start preflight stays strictly zero-inference and shorter (8.0s < 30.0s).
         doc_ping = cli_ping_mod.DOCTOR_PING_TIMEOUT_SEC
         self.assertEqual(doc_ping, 30.0)
         self.assertLess(preflight, doc_ping)
         self.assertGreaterEqual(doc_ping, http_mod.DEFAULT_CONNECT_TIMEOUT_SEC)
-        self.assertGreaterEqual(doc_ping, ref_resp_mod.CODEX_AUTH_RPC_TIMEOUT_SEC)
+        self.assertGreaterEqual(doc_ping, oauth_mod.DEFAULT_HTTP_TIMEOUT_SEC)
         probe_sig = inspect.signature(cli_ping_mod._probe_stage_ping)
         self.assertEqual(float(probe_sig.parameters["timeout_sec"].default), doc_ping)
         self.assertIs(probe_sig.parameters["allow_inference"].default, False)
@@ -1822,7 +1823,7 @@ class TestNestedTimeoutBudgetInvariants(unittest.TestCase):
         self.assertEqual(float(agy_ping_sig.parameters["timeout_sec"].default), doc_ping)
         self.assertIs(agy_ping_sig.parameters["allow_inference"].default, False)
         self.assertEqual(
-            float(inspect.signature(ref_resp_mod.CodexRefiner.probe_live_inference).parameters["timeout_sec"].default),
+            float(inspect.signature(ref_resp_mod.OpenAIResponsesRefiner.probe_live_inference).parameters["timeout_sec"].default),
             doc_ping,
         )
         self.assertEqual(

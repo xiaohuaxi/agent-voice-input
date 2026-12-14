@@ -651,7 +651,7 @@ class TestBatch3BE6CustomHomeHintsAndDoctorFfmpegEnv(unittest.TestCase):
             self.assertIn(expected_env_file, joined_401)
             self.assertNotIn("~/.agent-voice-input", joined_401)
 
-            # 4. doctor missing ASR key, codex refiner FAIL, and custom refiner.api_key_env all point to custom_home/.env
+            # 4. doctor missing ASR key, chatgpt/codex refiner FAIL, and custom refiner.api_key_env all point to custom_home/.env
             for cfg_case in (
                 Config(asr=AsrConfig(provider="auto"), refiner=RefinerConfig(provider="off")),
                 Config(asr=AsrConfig(provider="auto"), refiner=RefinerConfig(provider="codex")),
@@ -665,7 +665,6 @@ class TestBatch3BE6CustomHomeHintsAndDoctorFfmpegEnv(unittest.TestCase):
                     mock.patch("sys.platform", "linux"),
                     mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=False),
                     mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
-                    mock.patch("agent_voice_input.refiner_responses.inspect_codex_auth_status", return_value=("FAIL", "not logged in")),
                     mock.patch("sys.stdout", buf),
                 ):
                     cli_doctor_mod._cmd_doctor(cfg_case, env)

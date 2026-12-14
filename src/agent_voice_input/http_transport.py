@@ -28,6 +28,7 @@ import urllib.request
 from .cancel import CancelToken
 from .config import (
     default_env_file_candidates as _default_env_file_candidates,
+    is_forbidden_chatgpt_backend_api_url as _is_forbidden_chatgpt_backend_api_url,
     is_loopback_url as _is_loopback_url,
     redact_secrets as _redact_secrets,
 )
@@ -43,9 +44,18 @@ _STREAM_CHUNK_BYTES = 65536
 class HttpTransportError(RuntimeError):
     """Structured HTTP transport failure carrying pre-stringification retry classification."""
 
-    def __init__(self, message: str, *, retry_kind: str = "never") -> None:
+    def __init__(
+        self,
+        message: str,
+        *,
+        retry_kind: str = "never",
+        status_code: int | None = None,
+        body_too_large: bool = False,
+    ) -> None:
         super().__init__(message)
         self.retry_kind = retry_kind
+        self.status_code = status_code
+        self.body_too_large = bool(body_too_large)
 
 
 @dataclass(frozen=True)
@@ -59,6 +69,8 @@ class HttpRequest:
     connect_timeout_sec: float = DEFAULT_CONNECT_TIMEOUT_SEC
     cancel_token: CancelToken | None = None
     max_response_bytes: int | None = None
+    preserve_success_on_cancel: bool = False
+    allow_stale_retry: bool = True
 
 
 @dataclass(frozen=True)
@@ -194,10 +206,17 @@ def _install_deadline_proxy(stream: Any, deadline: float) -> None:
 
 
 def _read_stream_with_deadline(
-    stream: Any, deadline: float | None, *, max_bytes: int | None = None
+    stream: Any,
+    deadline: float | None,
+    *,
+    max_bytes: int | None = None,
+    on_eof: Callable[[], None] | None = None,
 ) -> bytes:
     if deadline is None:
-        return stream.read() if max_bytes is None else stream.read(max_bytes)
+        data = stream.read() if max_bytes is None else stream.read(max_bytes)
+        if on_eof is not None and (max_bytes is None or len(data) < max_bytes):
+            on_eof()
+        return data
     _install_deadline_proxy(stream, deadline)
     read_step = getattr(stream, "read1", None)
     chunks: list[bytes] = []
@@ -216,6 +235,8 @@ def _read_stream_with_deadline(
         )
         chunk = read_step(step_size) if callable(read_step) else stream.read(step_size)
         if not chunk:
+            if on_eof is not None:
+                on_eof()
             break
         chunks.append(chunk)
         total += len(chunk)
@@ -319,6 +340,9 @@ class _SameOriginSafeRedirectHandler(urllib.request.HTTPRedirectHandler):
             raise urllib.error.URLError(
                 f"refusing non-HTTPS redirect to {target.scheme}://{target.netloc}"
             )
+        if _is_forbidden_chatgpt_backend_api_url(resolved_url):
+            _close_quietly(fp)
+            raise urllib.error.URLError("refusing forbidden chatgpt.com/backend-api/* redirect")
         if code in (307, 308):
             merged_hdrs: dict[str, str] = {}
             for k, v in req.unredirected_hdrs.items():
@@ -1838,6 +1862,8 @@ def _validate_request_url(
         raise urllib.error.URLError(
             f"refusing non-HTTPS request to {parsed.scheme}://{parsed.netloc}"
         )
+    if _is_forbidden_chatgpt_backend_api_url(url):
+        raise urllib.error.URLError("refusing forbidden chatgpt.com/backend-api/* URL")
     return parsed, origin
 
 
@@ -1969,7 +1995,9 @@ def _execute_keepalive(
         resp: http.client.HTTPResponse | None = None
         hook_id = 0
         tok = req.cancel_token
-        for attempt in range(2):
+        allow_stale = bool(req.allow_stale_retry)
+        max_attempts = 2 if allow_stale else 1
+        for attempt in range(max_attempts):
             if tok is not None and tok.is_cancelled():
                 raise HttpTransportError("HTTP request cancelled", retry_kind="never")
             conn, reused = _KEEPALIVE_POOL.acquire(
@@ -1977,7 +2005,7 @@ def _execute_keepalive(
                 host,
                 port,
                 eff_timeout,
-                allow_reuse=(attempt == 0),
+                allow_reuse=(allow_stale and attempt == 0),
                 connect_timeout_sec=conn_timeout,
                 io_deadline=wall_deadline,
                 proxy_key=eff_proxy_key,
@@ -2004,7 +2032,7 @@ def _execute_keepalive(
                 conn = None
                 if aborted:
                     raise HttpTransportError("HTTP request cancelled", retry_kind="never") from None
-                if isinstance(exc, _STALE_CONN_ERRORS) and reused and attempt == 0:
+                if allow_stale and isinstance(exc, _STALE_CONN_ERRORS) and reused and attempt == 0:
                     rem_retry = wall_deadline - time.monotonic()
                     if rem_retry <= 0:
                         raise TimeoutError("HTTP retry exceeded total request deadline") from None
@@ -2034,6 +2062,18 @@ def _execute_keepalive(
         eff_err_bytes = min(eff_max_bytes, DEFAULT_MAX_ERROR_RESPONSE_BYTES)
 
         can_reuse = False
+        body_complete = False
+        eof_before_abort = False
+
+        def _record_eof() -> None:
+            nonlocal eof_before_abort
+            abort_lock = getattr(conn, "_abort_lock", None)
+            if abort_lock is not None:
+                with abort_lock:
+                    eof_before_abort = not bool(getattr(conn, "_aborted", False))
+            else:
+                eof_before_abort = not bool(getattr(conn, "_aborted", False))
+
         try:
             if is_redirect:
                 read_limit: int | None = _STREAM_CHUNK_BYTES
@@ -2041,7 +2081,17 @@ def _execute_keepalive(
                 read_limit = eff_max_bytes + 1
             else:
                 read_limit = eff_err_bytes + 1
-            body = _read_stream_with_deadline(resp, wall_deadline, max_bytes=read_limit)
+            try:
+                body = _read_stream_with_deadline(
+                    resp, wall_deadline, max_bytes=read_limit, on_eof=_record_eof
+                )
+            except BaseException as read_exc:
+                if not isinstance(read_exc, HttpTransportError):
+                    try:
+                        setattr(read_exc, "_avi_http_status", status)
+                    except Exception:
+                        pass
+                raise
             truncated_error_body = False
             if not is_redirect:
                 if is_success and len(body) > eff_max_bytes:
@@ -2049,10 +2099,20 @@ def _execute_keepalive(
                     raise HttpTransportError(
                         f"HTTP response body exceeded limit of {eff_max_bytes} bytes for {cur_url}",
                         retry_kind="never",
+                        status_code=status,
+                        body_too_large=True,
                     )
                 if not is_success and len(body) > eff_err_bytes:
                     body = body[:eff_err_bytes]
                     truncated_error_body = True
+            if cur_method == "HEAD" or status in (204, 304):
+                body_complete = True
+            elif bool(getattr(resp, "chunked", False)):
+                body_complete = bool(resp.isclosed())
+            elif (resp_len := getattr(resp, "length", None)) is not None:
+                body_complete = resp_len == 0
+            else:
+                body_complete = eof_before_abort
             body_fully_drained = (
                 not truncated_error_body
                 and (
@@ -2087,6 +2147,14 @@ def _execute_keepalive(
                 _close_quietly(conn)
 
         if getattr(conn, "_aborted", False) or (tok is not None and tok.is_cancelled()):
+            if req.preserve_success_on_cancel and status == 200 and not is_redirect:
+                if body_complete:
+                    return HttpResponse(status=status, headers=resp_hdrs, body=body)
+                raise HttpTransportError(
+                    "HTTP request cancelled",
+                    retry_kind="never",
+                    status_code=200,
+                )
             raise HttpTransportError("HTTP request cancelled", retry_kind="never")
 
         if not is_redirect:
@@ -2119,6 +2187,8 @@ def _execute_keepalive(
             raise urllib.error.URLError(
                 f"refusing non-HTTPS redirect to {target.scheme}://{target.netloc}"
             )
+        if _is_forbidden_chatgpt_backend_api_url(resolved_url):
+            raise urllib.error.URLError("refusing forbidden chatgpt.com/backend-api/* redirect")
 
         redirects += 1
         visited[resolved_url] = visited.get(resolved_url, 0) + 1
@@ -2170,6 +2240,7 @@ def classify_transport_error(exc: BaseException) -> str:
         for frag in (
             "refusing cross-origin redirect",
             "refusing non-https",
+            "refusing forbidden chatgpt.com/backend-api",
             "is not allowed",
             "invalid or unsupported url",
             "redirect limit",
@@ -2330,8 +2401,14 @@ def urllib_http_transport(
             proxy_route=proxy_route,
         )
     except (urllib.error.URLError, TimeoutError, socket.timeout, http.client.HTTPException, OSError) as exc:
+        raw_st = getattr(exc, "_avi_http_status", None)
+        st_code = int(raw_st) if isinstance(raw_st, int) and not isinstance(raw_st, bool) else None
         if req.cancel_token is not None and req.cancel_token.is_cancelled():
-            raise HttpTransportError("HTTP request cancelled", retry_kind="never") from None
+            raise HttpTransportError(
+                "HTTP request cancelled",
+                retry_kind="never",
+                status_code=(st_code if req.preserve_success_on_cancel and st_code == 200 else None),
+            ) from None
         rkind = classify_transport_error(exc)
         safe_msg = _redact_proxy_error_text(
             f"HTTP transport error for {req.url}: {exc}",
@@ -2339,7 +2416,7 @@ def urllib_http_transport(
             proxy_route,
             caller_proxy_auth=caller_proxy_auth,
         )
-        raise HttpTransportError(safe_msg, retry_kind=rkind) from None
+        raise HttpTransportError(safe_msg, retry_kind=rkind, status_code=st_code) from None
 
 
 def make_urllib_http_transport(env: Mapping[str, str] | None = None) -> HttpTransport:

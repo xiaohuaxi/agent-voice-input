@@ -1056,38 +1056,57 @@ class DoctorLiveInferencePingTests(unittest.TestCase):
             rep_j = json.loads(out_j.getvalue())
             self.assertTrue(rep_j["ping"]["refiner"]["verified_inference"])
 
-    def test_codex_subscription_doctor_ping_live_ok_invalid_model_400_sse_error_401_refresh_and_no_infer(self) -> None:
-        from agent_voice_input.refiner_responses import CodexRefiner, _CachedCodexCredentials
+    def test_chatgpt_oauth_doctor_ping_live_ok_invalid_model_400_sse_error_401_refresh_and_no_infer(self) -> None:
+        from agent_voice_input.openai_oauth import AccessTokenResult, REQUIRED_SCOPE, STORE_FILENAME, STORE_VERSION
 
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             home = root / "home"
             rt = root / "rt"
-            codex_dir = home / ".codex"
-            codex_dir.mkdir(parents=True)
-            jwt_tok = self._make_fake_jwt(exp=int(time.time()) + 3600)
-            (codex_dir / "auth.json").write_text(
+            auth_dir = home / ".agent-voice-input" / "auth"
+            auth_dir.mkdir(parents=True, mode=0o700)
+            os.chmod(auth_dir, 0o700)
+            tok_init = "oauth-access-token-initial-live-probe"
+            store_path = auth_dir / STORE_FILENAME
+            store_path.write_text(
                 json.dumps(
                     {
-                        "auth_mode": "chatgpt",
-                        "tokens": {"access_token": jwt_tok, "account_id": "acct_live_probe"},
+                        "version": STORE_VERSION,
+                        "active_profile": "default",
+                        "profiles": {
+                            "default": {
+                                "client_id": "oaiapp_live_probe_1234",
+                                "ext_agent_host_id": "11111111-2222-3333-4444-555555555555",
+                                "status": "connected",
+                                "access_token": tok_init,
+                                "refresh_token": "rt-unit-000001",
+                                "token_type": "Bearer",
+                                "scope": f"openid profile offline_access {REQUIRED_SCOPE}",
+                                "expires_at": int(time.time()) + 3600,
+                                "earliest_refresh_at": int(time.time()) + 1800,
+                                "obtained_at": int(time.time()),
+                                "refreshed_at": int(time.time()),
+                                "account_sub": "sub-live-probe",
+                                "account_email": "alice@example.com",
+                            }
+                        },
                     }
                 ),
                 encoding="utf-8",
             )
+            os.chmod(store_path, 0o600)
             env = {
                 "HOME": str(home),
-                "CODEX_HOME": str(codex_dir),
                 "PATH": "",
                 "AGENT_VOICE_INPUT_RUNTIME_DIR": str(rt),
-                "DEEPSEEK_API_KEY": "sk-ds-codex-ping-test",
+                "DEEPSEEK_API_KEY": "sk-ds-chatgpt-ping-test",
             }
             cfg_ok = Config(
                 asr=AsrConfig(provider="deepseek"),
-                refiner=RefinerConfig(provider="codex", model="gpt-6-luna"),
+                refiner=RefinerConfig(provider="chatgpt", model="gpt-6-luna"),
             )
 
-            # 1. Valid Codex subscription live inference SSE stream -> rc=0, verified_inference=True, non-Fast, 0 tools
+            # 1. Valid ChatGPT OAuth live inference SSE stream -> rc=0, official /v1/responses, non-Fast, 0 tools, no spoofed headers
             seen_posts: list[HttpRequest] = []
 
             def _tx_sse_ok(req: HttpRequest) -> HttpResponse:
@@ -1116,7 +1135,7 @@ class DoctorLiveInferencePingTests(unittest.TestCase):
             self.assertIn("live inference verified: model=gpt-6-luna", rep_ok["ping"]["refiner"]["detail"])
             self.assertEqual(len(seen_posts), 1)
             self.assertEqual(seen_posts[0].method, "POST")
-            self.assertEqual(seen_posts[0].url, "https://chatgpt.com/backend-api/codex/responses")
+            self.assertEqual(seen_posts[0].url, "https://api.openai.com/v1/responses")
             body_obj = json.loads(seen_posts[0].body.decode("utf-8"))
             self.assertEqual(body_obj["model"], "gpt-6-luna")
             self.assertTrue(body_obj["stream"])
@@ -1126,13 +1145,16 @@ class DoctorLiveInferencePingTests(unittest.TestCase):
             self.assertNotIn("service_tier", body_obj)
             self.assertNotIn("max_output_tokens", body_obj)
             self.assertNotIn("max_tokens", body_obj)
-            self.assertEqual(seen_posts[0].headers.get("ChatGPT-Account-ID"), "acct_live_probe")
-            self.assertEqual(seen_posts[0].headers.get("x-codex-routing-hint"), "model=gpt-6-luna")
+            self.assertEqual(seen_posts[0].headers.get("Authorization"), f"Bearer {tok_init}")
+            hdr_keys_low = {k.lower() for k in seen_posts[0].headers}
+            for forbidden_hdr in ("chatgpt-account-id", "x-codex-routing-hint", "originator"):
+                self.assertNotIn(forbidden_hdr, hdr_keys_low)
+            self.assertNotIn("codex_cli_rs", seen_posts[0].headers.get("User-Agent", "").lower())
 
-            # 2. Invalid Codex model -> HTTP 400 MUST fail with rc=1 and NEVER switch fallback model
+            # 2. Invalid model -> HTTP 400 MUST fail with rc=1 and NEVER switch fallback model
             cfg_bad = Config(
                 asr=AsrConfig(provider="deepseek"),
-                refiner=RefinerConfig(provider="codex", model="gpt-nonexistent-999"),
+                refiner=RefinerConfig(provider="chatgpt", model="gpt-nonexistent-999"),
             )
             bad_400_calls: list[str] = []
 
@@ -1143,7 +1165,7 @@ class DoctorLiveInferencePingTests(unittest.TestCase):
                 return HttpResponse(
                     400,
                     {},
-                    b'{"detail":"The \'gpt-nonexistent-999\' model is not supported when using Codex with a ChatGPT account."}',
+                    b'{"error":{"code":"model_not_found","message":"The model `gpt-nonexistent-999` does not exist"}}',
                 )
 
             out_400 = io.StringIO()
@@ -1161,7 +1183,7 @@ class DoctorLiveInferencePingTests(unittest.TestCase):
             self.assertIn("gpt-nonexistent-999", rep_400["ping"]["refiner"]["detail"])
             self.assertEqual(bad_400_calls, ["gpt-nonexistent-999"])
 
-            # 3. Invalid Codex model -> HTTP 200 SSE stream `error` event MUST fail with rc=1 and NEVER switch model
+            # 3. Invalid model -> HTTP 200 SSE stream `error` event MUST fail with rc=1 and NEVER switch model
             bad_sse_calls: list[str] = []
 
             def _tx_200_sse_err(req: HttpRequest) -> HttpResponse:
@@ -1189,36 +1211,48 @@ class DoctorLiveInferencePingTests(unittest.TestCase):
             self.assertIn("gpt-nonexistent-999", rep_sse["ping"]["refiner"]["detail"])
             self.assertEqual(bad_sse_calls, ["gpt-nonexistent-999"])
 
-            # 4. Codex subscription HTTP 401 -> allows 1 refresh capped at min(10.0, rem) and succeeds on retry
-            jwt_new = self._make_fake_jwt(exp=int(time.time()) + 7200)
-            seen_auth_timeouts: list[float] = []
+            # 4. ChatGPT OAuth HTTP 401 -> allows 1 refresh passing rejected_access_token & profile and succeeds on retry
+            tok_new = "oauth-access-token-refreshed-live-probe"
+            refresh_calls: list[dict[str, object]] = []
             seen_bearers: list[str] = []
 
-            def _fake_resolve(self_ref: CodexRefiner, *, force_refresh: bool = False, auth_timeout_sec: float | None = None, **_kw: object) -> _CachedCodexCredentials:
-                if auth_timeout_sec is not None:
-                    seen_auth_timeouts.append(float(auth_timeout_sec))
-                tok = jwt_new if force_refresh else jwt_tok
-                return _CachedCodexCredentials(
-                    mode="chatgpt",
-                    token=tok,
-                    account_id="acct_live_probe",
-                    exp=int(time.time()) + 3600,
+            def _fake_get_access_token(
+                _auth_dir: Path,
+                *,
+                profile: str | None = None,
+                force_refresh: bool = False,
+                rejected_access_token: str | None = None,
+                **_kw: object,
+            ) -> AccessTokenResult:
+                refresh_calls.append(
+                    {
+                        "profile": profile,
+                        "force_refresh": force_refresh,
+                        "rejected_access_token": rejected_access_token,
+                    }
+                )
+                return AccessTokenResult(
+                    access_token=tok_new if force_refresh else tok_init,
+                    profile=profile or "default",
+                    account_sub="sub-live-probe",
+                    expires_at=int(time.time()) + 3600,
+                    refreshed=force_refresh,
                 )
 
             def _tx_401_then_ok(req: HttpRequest) -> HttpResponse:
                 seen_bearers.append(req.headers.get("Authorization", ""))
                 if len(seen_bearers) == 1:
-                    return HttpResponse(401, {}, b'{"detail":"token expired"}')
+                    return HttpResponse(401, {}, b'{"error":{"message":"token expired"}}')
                 return HttpResponse(
                     200,
                     {},
                     b'event: response.completed\ndata: {"type":"response.completed","response":{"output":[{"type":"message","content":[{"type":"output_text","text":"OK"}]}]}}\n\n',
                 )
 
-            with mock.patch.object(CodexRefiner, "_resolve_codex_credentials", _fake_resolve):
+            with mock.patch("agent_voice_input.refiner_responses.get_access_token", _fake_get_access_token):
                 st_401_ok, _, msg_401_ok = cli_ping_mod._probe_stage_ping(
                     stage="refiner",
-                    provider="codex",
+                    provider="chatgpt",
                     cfg=cfg_ok,
                     creds=resolve_credentials(cfg_ok, env),
                     env=env,
@@ -1228,18 +1262,20 @@ class DoctorLiveInferencePingTests(unittest.TestCase):
                     allow_inference=True,
                 )
             self.assertEqual(st_401_ok, "OK", msg_401_ok)
-            self.assertEqual(len(seen_bearers), 2)
-            self.assertNotEqual(seen_bearers[0], seen_bearers[1])
-            self.assertTrue(all(t <= 10.0 for t in seen_auth_timeouts), seen_auth_timeouts)
+            self.assertEqual(seen_bearers, [f"Bearer {tok_init}", f"Bearer {tok_new}"])
+            self.assertEqual(len(refresh_calls), 2)
+            self.assertTrue(refresh_calls[1]["force_refresh"])
+            self.assertEqual(refresh_calls[1]["rejected_access_token"], tok_init)
+            self.assertEqual(refresh_calls[1]["profile"], "default")
 
-            # 5. Codex subscription `--no-infer`: zero POST, honest unverified detail, verified_inference=False, rc=0
+            # 5. ChatGPT OAuth `--no-infer`: GET /v1/models, zero POST, honest unverified detail, verified_inference=False, rc=0
             ni_methods: list[str] = []
 
             def _tx_ni(req: HttpRequest) -> HttpResponse:
                 ni_methods.append(f"{req.method} {req.url}")
                 if "deepseek" in req.url:
                     return HttpResponse(200, {}, b'{"data":[{"id":"deepseek-flash"}]}')
-                return HttpResponse(405, {}, b"")
+                return HttpResponse(200, {}, b'{"data":[],"has_more":true}')
 
             out_ni = io.StringIO()
             with (
@@ -1255,6 +1291,7 @@ class DoctorLiveInferencePingTests(unittest.TestCase):
             self.assertFalse(rep_ni["ping"]["refiner"]["verified_inference"])
             self.assertIn("model access not verified", rep_ni["ping"]["refiner"]["detail"])
             self.assertIn("--no-infer", rep_ni["ping"]["refiner"]["detail"])
+            self.assertIn("GET https://api.openai.com/v1/models", ni_methods)
             self.assertFalse(any(m.startswith("POST ") for m in ni_methods), ni_methods)
 
     def test_api_key_refiners_live_inference_and_start_preflight_zero_inference(self) -> None:

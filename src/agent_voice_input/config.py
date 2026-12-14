@@ -13,6 +13,7 @@ import json
 import math
 import os
 from pathlib import Path
+import posixpath
 import re
 import shutil
 import stat
@@ -118,7 +119,7 @@ VALID_DOUBAO_MODES = frozenset({"auto", "flash", "submit"})
 VALID_REFINER_PROVIDERS = frozenset(
     {
         "auto",
-        "codex",
+        "chatgpt",
         "agy",
         "deepseek",
         "dashscope",
@@ -133,16 +134,12 @@ VALID_REFINER_PROVIDERS = frozenset(
     }
 )
 REFINER_PROVIDER_ALIASES: dict[str, str] = {
+    "codex": "chatgpt",
     "doubao": "volcengine",
     "volc": "volcengine",
     "ark": "volcengine",
     "bailian": "dashscope",
 }
-CODEX_PUBLIC_FALLBACK_MODELS: tuple[str, ...] = (
-    "gpt-5.4-mini",
-    "gpt-5-codex-mini",
-    "codex-mini-latest",
-)
 VALID_REFINER_APIS = frozenset({"auto", "chat-completions", "responses"})
 VALID_COLD_START_FALLBACKS = frozenset({"auto", "hotwords", "off"})
 VALID_GENERAL_HISTORY_SCOPES = frozenset({"global", "app"})
@@ -168,13 +165,14 @@ ASR_AUTO_PRIORITY: tuple[str, ...] = (
 )
 
 # Deliberate exclusion: "agy" is NOT in REFINER_AUTO_PRIORITY (or auto selection).
-# Unlike Codex (whose auth.json explicitly separates ChatGPT subscription from API-key
-# billing), `agy` stores credentials in the OS keyring (macOS Keychain / Linux Secret
-# Service / Windows Credential Manager) and also supports pay-as-you-go modes (GCP
-# pay-as-you-go, `useG1Credits`, or `modelProvider="gemini"` + `GEMINI_API_KEY`).
-# Without spawning a resident `agy acp` subprocess, its login and billing state cannot
-# be verified offline, so auto-selecting it risks startup failures or unintended billing.
-# Re-evaluate only if `agy` exposes a stable, zero-subprocess offline auth/billing contract.
+# Unlike ChatGPT OAuth (whose local auth/chatgpt.json is read purely offline and
+# strictly scoped to subscription quota), `agy` stores credentials in the OS keyring
+# (macOS Keychain / Linux Secret Service / Windows Credential Manager) and also
+# supports pay-as-you-go modes (GCP pay-as-you-go, `useG1Credits`, or
+# `modelProvider="gemini"` + `GEMINI_API_KEY`). Without spawning a resident `agy acp`
+# subprocess, its login and billing state cannot be verified offline, so
+# auto-selecting it risks startup failures or unintended billing. Re-evaluate only
+# if `agy` exposes a stable, zero-subprocess offline auth/billing contract.
 REFINER_AUTO_PRIORITY: tuple[str, ...] = (
     "openrouter",
     "deepseek",
@@ -199,7 +197,7 @@ DEFAULT_ASR_MODELS: dict[str, str] = {
 }
 
 DEFAULT_REFINER_MODELS: dict[str, str] = {
-    "codex": "gpt-6-luna",
+    "chatgpt": "gpt-6-luna",
     "agy": "gemini-4-hydrogen",
     "deepseek": "deepseek-flash",
     "dashscope": "qwen3.8-flash",
@@ -214,7 +212,7 @@ DEFAULT_REFINER_MODELS: dict[str, str] = {
 DEFAULT_ASR_EFFORTS: dict[str, str] = {}
 
 DEFAULT_REFINER_EFFORTS: dict[str, str] = {
-    "codex": "low",
+    "chatgpt": "low",
     "agy": "low",
     "openai": "low",
     "openrouter": "low",
@@ -231,6 +229,7 @@ DEFAULT_ASR_BASE_URLS: dict[str, str] = {
 }
 
 DEFAULT_REFINER_BASE_URLS: dict[str, str] = {
+    "chatgpt": "https://api.openai.com/v1",
     "deepseek": "https://api.deepseek.com/v1",
     "dashscope": "https://dashscope.aliyuncs.com/compatible-mode/v1",
     "volcengine": "https://ark.cn-beijing.volces.com/api/v3",
@@ -250,7 +249,6 @@ DASHSCOPE_COMPAT_BASE_URL: str = DEFAULT_REFINER_BASE_URLS["dashscope"]
 DASHSCOPE_NATIVE_MULTIMODAL_URL: str = (
     "https://dashscope.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation"
 )
-CODEX_SUBSCRIPTION_BASE_URL: str = "https://chatgpt.com/backend-api/codex"
 
 # Strict credential lookup priority (canonical vendor env var first, legacy aliases second).
 # REDLINE: DOUBAO_ASR_API_ID / API_ID_DOUBAO_ASR typos MUST NEVER be added here.
@@ -693,6 +691,17 @@ class GeneralHistoryConfig:
             self._chunk_chars_explicit = True
 
 
+def _default_refiner_effort(provider: str, model: str = "", base_url: str = "") -> str:
+    raw_p = (provider or "").strip().lower()
+    prov = REFINER_PROVIDER_ALIASES.get(raw_p, raw_p)
+    eff_model = (model or "").strip() or DEFAULT_REFINER_MODELS.get(prov, "")
+    if eff_model.lower() == "gpt-6-luna" and (
+        prov == "chatgpt" or (prov == "openai" and is_openai_official_url(base_url))
+    ):
+        return "none"
+    return DEFAULT_REFINER_EFFORTS.get(prov, "none")
+
+
 @dataclass
 class RefinerConfig:
     provider: str = "auto"
@@ -712,11 +721,16 @@ class RefinerConfig:
     general_history: GeneralHistoryConfig = field(default_factory=GeneralHistoryConfig)
     _model_explicit: bool = field(default=False, init=False, repr=False, compare=False)
     _effort_explicit: bool = field(default=False, init=False, repr=False, compare=False)
+    _configured_as_codex: bool = field(default=False, init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
+        if self.provider is False:
+            self.provider = "off"
         raw_p = self.provider.strip().lower() if isinstance(self.provider, str) else ""
+        self._configured_as_codex = raw_p == "codex"
         if raw_p in ("none", "false", "0", "disabled"):
             prov = "off"
+            self.provider = "off"
         else:
             prov = REFINER_PROVIDER_ALIASES.get(raw_p, raw_p)
         if prov and prov in REFINER_PROVIDER_ALIASES.values() and raw_p in REFINER_PROVIDER_ALIASES:
@@ -731,7 +745,7 @@ class RefinerConfig:
             if not self.model or not self.model.strip():
                 self.model = DEFAULT_REFINER_MODELS.get(prov, "")
             if not self.effort or not self.effort.strip():
-                self.effort = DEFAULT_REFINER_EFFORTS.get(prov, "none")
+                self.effort = _default_refiner_effort(prov, self.model, self.base_url)
 
     def has_explicit_model(self, resolved_provider: str | None = None) -> bool:
         m = (self.model or "").strip()
@@ -751,7 +765,7 @@ class RefinerConfig:
             return True
         raw_p = (resolved_provider or self.provider).strip().lower()
         prov = REFINER_PROVIDER_ALIASES.get(raw_p, raw_p)
-        return e != DEFAULT_REFINER_EFFORTS.get(prov, "none")
+        return e != _default_refiner_effort(prov, self.effective_model(prov), self.base_url)
 
     def effective_model(self, resolved_provider: str | None = None) -> str:
         if self.model and self.model.strip():
@@ -765,7 +779,7 @@ class RefinerConfig:
             return self.effort.strip().lower()
         raw_p = (resolved_provider or self.provider).strip().lower()
         prov = REFINER_PROVIDER_ALIASES.get(raw_p, raw_p)
-        return DEFAULT_REFINER_EFFORTS.get(prov, "none")
+        return _default_refiner_effort(prov, self.effective_model(prov), self.base_url)
 
     def effective_base_url(self, resolved_provider: str | None = None) -> str:
         if self.base_url and self.base_url.strip():
@@ -798,11 +812,11 @@ class RefinerConfig:
                     "(uses native Gemini :generateContent; keep refiner.api='auto')"
                 )
             return "gemini" if is_gemini_native_url(self.base_url) else "chat-completions"
-        if prov == "codex":
+        if prov == "chatgpt":
             if req_api == "chat-completions":
                 raise ConfigError(
-                    "refiner.api='chat-completions' is incompatible with provider 'codex' "
-                    "(uses stateless 'responses' API; keep refiner.api='auto' or 'responses')"
+                    "refiner.api='chat-completions' is incompatible with provider 'chatgpt' "
+                    "(uses official OpenAI 'responses' API; keep refiner.api='auto' or 'responses')"
                 )
             return "responses"
         if prov == "agy":
@@ -2041,6 +2055,7 @@ def _apply_refiner_section(cfg: Config, ref: Any) -> None:
         if v is None:
             continue
         if k == "provider":
+            cfg.refiner._configured_as_codex = isinstance(v, str) and v.strip().lower() == "codex"
             cfg.refiner.provider = _normalize_refiner_provider(v)
         elif k == "model":
             cfg.refiner.model = _as_str(v, "refiner.model").strip()
@@ -2086,17 +2101,23 @@ def _apply_refiner_section(cfg: Config, ref: Any) -> None:
             )
         if not has_explicit_ref_api:
             cfg.refiner.api = "auto"
+        if not has_explicit_ref_base_url:
+            cfg.refiner.base_url = ""
+        if not has_explicit_ref_key_env:
+            cfg.refiner.api_key_env = ""
         if not has_explicit_ref_effort:
             cfg.refiner._effort_explicit = False
             cfg.refiner.effort = (
                 ""
                 if cfg.refiner.provider in ("auto", "off")
-                else DEFAULT_REFINER_EFFORTS.get(cfg.refiner.provider, "none")
+                else _default_refiner_effort(
+                    cfg.refiner.provider, cfg.refiner.model, cfg.refiner.base_url
+                )
             )
-        if not has_explicit_ref_base_url:
-            cfg.refiner.base_url = ""
-        if not has_explicit_ref_key_env:
-            cfg.refiner.api_key_env = ""
+    elif not cfg.refiner._effort_explicit and cfg.refiner.provider not in ("auto", "off"):
+        cfg.refiner.effort = _default_refiner_effort(
+            cfg.refiner.provider, cfg.refiner.model, cfg.refiner.base_url
+        )
 
 
 def _apply_remote_section(cfg: Config, rem: Any) -> None:
@@ -2185,15 +2206,57 @@ def is_gemini_native_url(base_url: str) -> bool:
     return False
 
 
+def _normalize_ascii_hostname(raw_host: str) -> str:
+    h = (raw_host or "").strip().rstrip(".")
+    if not h:
+        return ""
+    try:
+        return h.encode("idna").decode("ascii").lower().rstrip(".")
+    except UnicodeError:
+        return h.lower().rstrip(".")
+
+
 def is_openai_official_url(base_url: str) -> bool:
-    """Return True when ``base_url`` is empty or targets official ``api.openai.com``."""
-    b = base_url.strip().rstrip("/")
+    """Return True only when ``base_url`` is empty or strictly targets official ``https://api.openai.com[:443]/v1``."""
+    b = (base_url or "").strip()
     if not b:
         return True
-    if _host_matches_domain(b, "api.openai.com"):
+    try:
         parsed = urllib.parse.urlsplit(b)
-        return not (parsed.path or "").rstrip("/").lower().endswith("/chat/completions")
-    return False
+        port = parsed.port
+    except ValueError:
+        return False
+    if (parsed.scheme or "").lower() != "https":
+        return False
+    if parsed.username is not None or parsed.password is not None:
+        return False
+    if parsed.query or parsed.fragment:
+        return False
+    host = _normalize_ascii_hostname(parsed.hostname or "")
+    if host != "api.openai.com":
+        return False
+    if port is not None and port != 443:
+        return False
+    path = (parsed.path or "").rstrip("/")
+    return path in ("/v1", "/v1/responses")
+
+
+def is_forbidden_chatgpt_backend_api_url(url: str) -> bool:
+    """Return True when ``url`` targets any forbidden ``chatgpt.com/backend-api/*`` route."""
+    raw = (url or "").strip()
+    if not raw:
+        return False
+    try:
+        parsed = urllib.parse.urlsplit(raw)
+    except ValueError:
+        return False
+    host = _normalize_ascii_hostname(parsed.hostname or "")
+    if host != "chatgpt.com" and not host.endswith(".chatgpt.com"):
+        return False
+    unquoted_path = urllib.parse.unquote(parsed.path or "")
+    norm_path = posixpath.normpath("/" + unquoted_path.replace("\\", "/")).lower()
+    segments = [seg for seg in norm_path.split("/") if seg]
+    return "backend-api" in segments
 
 
 def resolve_deepseek_endpoint_url(base_url: str, endpoint: str) -> str:
@@ -2621,6 +2684,10 @@ def _validate_asr_config(cfg: Config, *, env: Mapping[str, str] | None = None) -
         or not (0 <= cfg.asr.max_retries <= 10)
     ):
         raise ConfigError("asr.max_retries must satisfy 0 <= max_retries <= 10")
+    if is_forbidden_chatgpt_backend_api_url(cfg.asr.base_url):
+        raise ConfigError(
+            "asr.base_url must not target chatgpt.com/backend-api/* (unsupported private endpoint)"
+        )
     if cfg.asr.provider == "openai-compatible" and not cfg.asr.base_url.strip():
         raise ConfigError(
             "asr.base_url must be explicitly set when asr.provider is 'openai-compatible' "
@@ -2698,6 +2765,24 @@ def _validate_refiner_config(cfg: Config, *, env: Mapping[str, str] | None = Non
             f"refiner.cold_start_fallback must be one of {sorted(VALID_COLD_START_FALLBACKS)}, "
             f"got {cfg.refiner.cold_start_fallback!r}"
         )
+    if is_forbidden_chatgpt_backend_api_url(cfg.refiner.base_url):
+        raise ConfigError(
+            "refiner.base_url must not target chatgpt.com/backend-api/* "
+            "(unsupported private endpoint; use refiner.provider = 'chatgpt' with 'agent-voice-input auth login')"
+        )
+    if cfg.refiner.provider == "chatgpt":
+        if cfg.refiner.base_url.strip():
+            raise ConfigError(
+                "refiner.base_url is not allowed when refiner.provider is 'chatgpt' "
+                "(ChatGPT OAuth tokens are locked to official https://api.openai.com/v1; "
+                "use refiner.provider = 'openai' or 'openai-compatible' for custom endpoints)"
+            )
+        if cfg.refiner.api_key_env.strip():
+            raise ConfigError(
+                "refiner.api_key_env is not allowed when refiner.provider is 'chatgpt' "
+                "(uses OAuth via 'agent-voice-input auth login'; "
+                "use refiner.provider = 'openai' for API key billing)"
+            )
     if cfg.refiner.provider == "openai-compatible":
         if not cfg.refiner.base_url.strip():
             raise ConfigError(
@@ -2937,8 +3022,10 @@ def load_config(
     if cfg.refiner.provider not in ("auto", "off"):
         if not cfg.refiner.model.strip():
             cfg.refiner.model = DEFAULT_REFINER_MODELS.get(cfg.refiner.provider, "")
-        if not cfg.refiner.effort.strip():
-            cfg.refiner.effort = DEFAULT_REFINER_EFFORTS.get(cfg.refiner.provider, "none")
+        if not cfg.refiner._effort_explicit:
+            cfg.refiner.effort = _default_refiner_effort(
+                cfg.refiner.provider, cfg.refiner.model, cfg.refiner.base_url
+            )
 
     val_env: Mapping[str, str] | None = (
         effective_env
@@ -2999,70 +3086,8 @@ def resolve_credentials(
     )
 
 
-_CODEX_KEYRING_STORE_RE = re.compile(
-    r'^\s*cli_auth_credentials_store\s*=\s*["\'](?:keyring|auto)["\']', re.MULTILINE
-)
-
-
-def _node_version_sort_key(ver_name: str) -> tuple[int, ...]:
-    nums = [int(x) for x in re.findall(r"\d+", ver_name)]
-    return tuple(nums) if nums else (0,)
-
-
-def _iter_node_manager_codex_bins(home: Path, src: Mapping[str, str], *, explicit: bool) -> list[Path]:
-    out: list[Path] = []
-    nvm_roots: list[Path] = []
-    if raw_nvm := (src.get("NVM_DIR") or "").strip():
-        if not (explicit and raw_nvm.startswith("~") and _is_other_user_tilde(raw_nvm)):
-            nvm_roots.append(expand_user_path(raw_nvm, env=src))
-    nvm_roots.append(home / ".nvm")
-    seen_roots: set[Path] = set()
-    for nr in nvm_roots:
-        if nr in seen_roots:
-            continue
-        seen_roots.add(nr)
-        vers_dir = nr / "versions" / "node"
-        try:
-            if vers_dir.is_dir():
-                subdirs = [d for d in vers_dir.iterdir() if d.is_dir()]
-                subdirs.sort(key=lambda d: _node_version_sort_key(d.name), reverse=True)
-                out.extend(d / "bin" / "codex" for d in subdirs)
-        except OSError:
-            pass
-    for fnm_base in (
-        home / ".local" / "share" / "fnm" / "node-versions",
-        home / "Library" / "Application Support" / "fnm" / "node-versions",
-    ):
-        try:
-            if fnm_base.is_dir():
-                subdirs = [d for d in fnm_base.iterdir() if d.is_dir()]
-                subdirs.sort(key=lambda d: _node_version_sort_key(d.name), reverse=True)
-                out.extend(d / "installation" / "bin" / "codex" for d in subdirs)
-        except OSError:
-            pass
-    return out
-
-
 def _is_other_user_tilde(raw: str) -> bool:
     return raw.startswith("~") and raw != "~" and not raw.startswith("~/") and not raw.startswith("~\\")
-
-
-def resolve_codex_home_dir(env: Mapping[str, str] | None = None) -> Path | None:
-    """Resolve ``CODEX_HOME`` or ``~/.codex`` without leaking host ``HOME``/``pwd`` into hermetic dicts."""
-    explicit = env is not None and env is not os.environ
-    src = os.environ if env is None else env
-    raw_home = (src.get("HOME") or "").strip()
-    if raw_ch := (src.get("CODEX_HOME") or "").strip():
-        if explicit and raw_ch.startswith("~") and (not raw_home or _is_other_user_tilde(raw_ch)):
-            return None
-        return expand_user_path(raw_ch, env=src)
-    if raw_home:
-        if explicit and _is_other_user_tilde(raw_home):
-            return None
-        return Path(raw_home) / ".codex"
-    if explicit:
-        return None
-    return expand_user_path("~", env=os.environ) / ".codex"
 
 
 def is_hermetic_env(env: Mapping[str, str] | None) -> bool:
@@ -3074,48 +3099,78 @@ def is_hermetic_env(env: Mapping[str, str] | None) -> bool:
     return "PATH" not in env or not src_home or (bool(host_home) and src_home != host_home)
 
 
-def find_codex_bin(env: Mapping[str, str] | None = None) -> str | None:
-    explicit = env is not None and env is not os.environ
-    src = os.environ if env is None else env
-    src_home = (src.get("HOME") or "").strip()
-    if raw_cb := (src.get("CODEX_BIN") or "").strip():
-        if explicit and raw_cb.startswith("~") and (not src_home or _is_other_user_tilde(raw_cb)):
-            return None
-        cb_path = expand_user_path(raw_cb, env=src)
-        if cb_path.is_file() and os.access(str(cb_path), os.X_OK):
-            return str(cb_path)
-    hermetic = is_hermetic_env(env)
-    raw_path = src.get("PATH")
-    if raw_path is not None:
-        if raw_path and (found := shutil.which("codex", path=raw_path)):
-            return found
-    elif not hermetic:
-        if found := shutil.which("codex"):
-            return found
-    if hermetic and not src_home:
+def resolve_oauth_auth_dir(env: Mapping[str, str] | None = None) -> Path | None:
+    """Resolve ``<app_home>/auth`` without leaking host ``HOME`` into hermetic dicts."""
+    try:
+        app_home = resolve_app_home_dir(env)
+    except ConfigError:
         return None
-    home = expand_user_path("~", env=src)
-    cands: list[Path] = [
-        home / ".local/bin/codex",
-        home / ".npm-global/bin/codex",
-        home / ".volta/bin/codex",
-        home / ".local/share/mise/shims/codex",
-        home / ".asdf/shims/codex",
-        home / ".bun/bin/codex",
-        home / "Library/pnpm/codex",
-        home / ".local/share/pnpm/codex",
-        *_iter_node_manager_codex_bins(home, src, explicit=explicit),
-    ]
-    if not hermetic:
-        cands.extend(
-            (
-                Path("/opt/homebrew/bin/codex"),
-                Path("/usr/local/bin/codex"),
-                Path("/opt/local/bin/codex"),
-                Path("/home/linuxbrew/.linuxbrew/bin/codex"),
-            )
-        )
-    return next((str(p) for p in cands if p.is_file() and os.access(str(p), os.X_OK)), None)
+    if app_home is None:
+        return None
+    return app_home / "auth"
+
+
+def inspect_chatgpt_oauth_status(env: Mapping[str, str] | None = None) -> dict[str, Any]:
+    """Pure-offline, redacted inspection of ``<app_home>/auth/chatgpt.json`` (never touches ``~/.codex``)."""
+    from .openai_oauth import DEFAULT_PROFILE, OAuthStorageError, read_status
+
+    auth_dir = resolve_oauth_auth_dir(env)
+    if auth_dir is None:
+        return {
+            "exists": False,
+            "active_profile": DEFAULT_PROFILE,
+            "profile": DEFAULT_PROFILE,
+            "profiles": [],
+            "status": "not_configured",
+            "corrupted": False,
+            "connected": False,
+            "permissions_ok": True,
+            "has_access_token": False,
+            "has_refresh_token": False,
+            "has_required_scope": False,
+            "client_id_prefix": "",
+            "account_sub": "",
+            "account_email_masked": "",
+            "expires_at": None,
+            "earliest_refresh_at": None,
+            "obtained_at": None,
+            "refreshed_at": None,
+            "id_token_verify_pending": False,
+            "last_error": "",
+            "storage_error": "",
+            "auth_dir": "",
+        }
+    try:
+        st = read_status(auth_dir)
+        st["corrupted"] = False
+        st["storage_error"] = ""
+        st["auth_dir"] = str(auth_dir)
+        return st
+    except OAuthStorageError as exc:
+        return {
+            "exists": True,
+            "active_profile": DEFAULT_PROFILE,
+            "profile": DEFAULT_PROFILE,
+            "profiles": [],
+            "status": "corrupted",
+            "corrupted": True,
+            "connected": False,
+            "permissions_ok": False,
+            "has_access_token": False,
+            "has_refresh_token": False,
+            "has_required_scope": False,
+            "client_id_prefix": "",
+            "account_sub": "",
+            "account_email_masked": "",
+            "expires_at": None,
+            "earliest_refresh_at": None,
+            "obtained_at": None,
+            "refreshed_at": None,
+            "id_token_verify_pending": False,
+            "last_error": str(exc),
+            "storage_error": str(exc),
+            "auth_dir": str(auth_dir),
+        }
 
 
 def find_agy_bin(env: Mapping[str, str] | None = None) -> str | None:
@@ -3154,120 +3209,6 @@ def find_agy_bin(env: Mapping[str, str] | None = None) -> str | None:
     )
 
 
-def classify_codex_auth_json_with_source(
-    data: Mapping[str, Any],
-    env: Mapping[str, str] | None = None,
-    *,
-    allow_empty_auth_env_key: bool = False,
-) -> tuple[str, str, str, str]:
-    """Classify parsed Codex ``auth.json`` into ``(mode, token_or_key, account_id, source)``.
-
-    ``mode`` is ``'chatgpt'``, ``'chatgpt_refresh'``, ``'api_key'``, or ``'none'``.
-    ``source`` is ``'auth_json'``, ``'env'``, or ``''`` when ``mode == 'none'``.
-    """
-    src = os.environ if env is None else env
-    auth_mode = str(data.get("auth_mode") or "").strip().lower()
-    file_api_key = str(data.get("OPENAI_API_KEY") or "").strip()
-    env_api_key = str(src.get("OPENAI_API_KEY") or "").strip()
-    tokens = data.get("tokens") if isinstance(data.get("tokens"), Mapping) else {}
-    access_token = str(tokens.get("access_token") or "").strip()
-    refresh_token = str(tokens.get("refresh_token") or "").strip()
-    account_id = str(tokens.get("account_id") or "").strip()
-
-    if auth_mode in ("api_key", "apikey"):
-        if file_api_key:
-            return "api_key", file_api_key, "", "auth_json"
-        if env_api_key:
-            return "api_key", env_api_key, "", "env"
-        return "none", "", "", ""
-
-    if access_token:
-        return "chatgpt", access_token, account_id, "auth_json"
-
-    if auth_mode not in ("chatgpt", "chatgptauthtokens"):
-        if file_api_key:
-            return "api_key", file_api_key, "", "auth_json"
-        if env_api_key and (refresh_token or allow_empty_auth_env_key):
-            return "api_key", env_api_key, "", "env"
-
-    if refresh_token:
-        return "chatgpt_refresh", refresh_token, account_id, "auth_json"
-    return "none", "", "", ""
-
-
-def classify_codex_auth_json(
-    data: Mapping[str, Any],
-    env: Mapping[str, str] | None = None,
-    *,
-    allow_empty_auth_env_key: bool = False,
-) -> tuple[str, str, str]:
-    """Classify parsed Codex ``auth.json`` into ``(mode, token_or_key, account_id)``.
-
-    ``mode`` is ``'chatgpt'``, ``'chatgpt_refresh'``, ``'api_key'``, or ``'none'``.
-    Shared by ``config.py`` auto-selection and ``refiner.py`` credential parsing.
-    """
-    mode, token_or_key, account_id, _source = classify_codex_auth_json_with_source(
-        data, env, allow_empty_auth_env_key=allow_empty_auth_env_key
-    )
-    return mode, token_or_key, account_id
-
-
-def detect_codex_local_auth(env: Mapping[str, str] | None = None) -> tuple[str, str]:
-    """Zero-subprocess classification of local Codex auth returning ``(mode, source)``.
-
-    ``mode`` is ``'chatgpt' | 'api_key' | 'keyring' | 'none'`` and ``source`` is
-    ``'auth_json' | 'env' | 'keyring' | ''``.
-    """
-    codex_home = resolve_codex_home_dir(env)
-    if codex_home is None:
-        return "none", ""
-    auth_path = codex_home / "auth.json"
-    try:
-        st = os.stat(auth_path)
-    except OSError:
-        st = None
-    if st is not None and stat.S_ISREG(st.st_mode) and 0 < st.st_size <= 1_048_576:
-        try:
-            data = json.loads(auth_path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            data = None
-        if isinstance(data, Mapping):
-            mode, _, _, src = classify_codex_auth_json_with_source(
-                data, env, allow_empty_auth_env_key=False
-            )
-            if mode in ("chatgpt", "chatgpt_refresh"):
-                return "chatgpt", src or "auth_json"
-            if mode == "api_key":
-                return "api_key", src or "auth_json"
-            if str(data.get("auth_mode") or "").strip().lower() in ("api_key", "apikey"):
-                return "none", ""
-
-    cfg_path = codex_home / "config.toml"
-    try:
-        cst = os.stat(cfg_path)
-    except OSError:
-        return "none", ""
-    if not stat.S_ISREG(cst.st_mode) or cst.st_size <= 0 or cst.st_size > 1_048_576:
-        return "none", ""
-    try:
-        cfg_txt = cfg_path.read_text(encoding="utf-8-sig")
-    except (OSError, ValueError):
-        return "none", ""
-    if _CODEX_KEYRING_STORE_RE.search(cfg_txt) and find_codex_bin(env) is not None:
-        return "keyring", "keyring"
-    return "none", ""
-
-
-def detect_codex_local_auth_mode(env: Mapping[str, str] | None = None) -> str:
-    """Zero-subprocess classification of local Codex auth: ``'chatgpt' | 'api_key' | 'keyring' | 'none'``."""
-    return detect_codex_local_auth(env)[0]
-
-
-def has_codex_local_auth(env: Mapping[str, str] | None = None) -> bool:
-    """Zero-subprocess check for local Codex CLI login state (hermetic when ``env`` is passed)."""
-    return detect_codex_local_auth_mode(env) != "none"
-
-
 def _infer_provider_from_explicit_refiner_hints(ref_cfg: RefinerConfig) -> str | None:
     """Infer target Refiner provider when ``provider='auto'`` has explicit base_url or api_key_env."""
     url = ref_cfg.base_url.strip()
@@ -3290,8 +3231,6 @@ def _infer_provider_from_explicit_refiner_hints(ref_cfg: RefinerConfig) -> str |
             return "groq"
         if _host_matches_domain(url, "siliconflow.cn"):
             return "siliconflow"
-        if _host_matches_domain(url, "chatgpt.com"):
-            return "codex"
         return "openai-compatible"
 
     if key_env:
@@ -3321,18 +3260,27 @@ def select_refiner_provider(
     if inferred is not None:
         return inferred
 
-    # Only auto-prefer Codex when offline auth.json proves ChatGPT subscription mode;
-    # keyring (unverified offline) and api_key modes fall back after explicit API keys.
+    # Safe auto-selection: fall through to paid API keys ONLY when chatgpt.json does
+    # not exist OR is structurally intact with explicit status == "logged_out" (and
+    # safe permissions / no storage_error / no corruption). Any other state (connected,
+    # reauth_required, corrupted, missing scope, bad permissions, missing active_profile)
+    # locks 'chatgpt' fail-closed so we never silently switch to paid API billing.
     # `agy` is intentionally never auto-selected (see REFINER_AUTO_PRIORITY note above).
-    codex_mode = detect_codex_local_auth_mode(env)
-    if codex_mode == "chatgpt":
-        return "codex"
+    oauth_st = inspect_chatgpt_oauth_status(env)
+    oauth_exists = bool(oauth_st.get("exists"))
+    oauth_corrupted = bool(oauth_st.get("corrupted") or oauth_st.get("storage_error"))
+    oauth_clean_logged_out = (
+        oauth_exists
+        and oauth_st.get("status") == "logged_out"
+        and not oauth_corrupted
+        and bool(oauth_st.get("permissions_ok", True))
+    )
+    if (oauth_exists and not oauth_clean_logged_out) or oauth_corrupted:
+        return "chatgpt"
 
     for candidate in REFINER_AUTO_PRIORITY:
         if creds.for_provider(candidate) is not None:
             return candidate
-    if codex_mode in ("keyring", "api_key"):
-        return "codex"
     return "off"
 
 
@@ -3397,71 +3345,6 @@ def select_asr_provider(cfg: Config, creds: ProviderCredentials) -> str:
     return "dashscope"
 
 
-_CODEX_LIGHTWEIGHT_MODEL_RE = re.compile(r"(?:^|[^a-z0-9])(?:mini|luna)(?:$|[^a-z0-9])")
-
-
-def _is_codex_lightweight_model_slug(slug: str) -> bool:
-    return bool(_CODEX_LIGHTWEIGHT_MODEL_RE.search((slug or "").strip().lower()))
-
-
-def read_codex_models_cache(env: Mapping[str, str] | None = None) -> tuple[str, list[str]]:
-    """Read ``$CODEX_HOME/models_cache.json`` and return ``(status, ordered_slugs)``."""
-    codex_home = resolve_codex_home_dir(env)
-    if codex_home is None:
-        return "missing", []
-    cache_path = codex_home / "models_cache.json"
-    try:
-        st = os.stat(cache_path)
-    except FileNotFoundError:
-        return "missing", []
-    except OSError:
-        return "unreadable", []
-    if not stat.S_ISREG(st.st_mode):
-        return "missing", []
-    if not (0 < st.st_size <= 4_194_304):
-        return "unreadable", []
-    try:
-        data = json.loads(cache_path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return "unreadable", []
-    models = data.get("models") if isinstance(data, Mapping) else None
-    if not isinstance(models, list):
-        return "unreadable", []
-    slugs: list[str] = []
-    seen: set[str] = set()
-    for item in models:
-        if isinstance(item, Mapping):
-            s = str(item.get("slug") or "").strip()
-            if s and s not in seen:
-                seen.add(s)
-                slugs.append(s)
-    return "ok", slugs
-
-
-def _read_codex_models_cache_slugs(env: Mapping[str, str] | None = None) -> list[str]:
-    return read_codex_models_cache(env)[1]
-
-
-def resolve_codex_default_model(cfg: Config, env: Mapping[str, str] | None = None) -> str:
-    """Resolve effective Codex model, falling back to an alternate mini model when the account does not enable ``gpt-6-luna``."""
-    if cfg.refiner.has_explicit_model("codex"):
-        return cfg.refiner.effective_model("codex")
-    default_mod = DEFAULT_REFINER_MODELS["codex"]
-    ordered_slugs = _read_codex_models_cache_slugs(env)
-    if not ordered_slugs:
-        return default_mod
-    slug_set = set(ordered_slugs)
-    if default_mod in slug_set:
-        return default_mod
-    for cand in CODEX_PUBLIC_FALLBACK_MODELS:
-        if cand in slug_set:
-            return cand
-    for s in ordered_slugs:
-        if _is_codex_lightweight_model_slug(s):
-            return s
-    return CODEX_PUBLIC_FALLBACK_MODELS[0]
-
-
 def is_loopback_url(url: str) -> bool:
     """Return True only when ``url`` targets a local loopback host (127.0.0.1 / localhost / ::1)."""
     s = (url or "").strip()
@@ -3499,8 +3382,12 @@ def explain_pipeline_selection(
 ) -> dict[str, Any]:
     """Single source of truth explaining active Stage 1 ASR + Stage 2 Refiner selection and ready alternatives."""
     eff_creds = creds if creds is not None else resolve_credentials(cfg, env)
-    codex_mode, codex_auth_source = detect_codex_local_auth(env)
-    codex_ready = codex_mode != "none"
+    oauth_st = inspect_chatgpt_oauth_status(env)
+    chatgpt_ready = (
+        bool(oauth_st.get("connected"))
+        and bool(oauth_st.get("permissions_ok", True))
+        and not bool(oauth_st.get("storage_error"))
+    )
 
     # --- Stage 1: ASR ---
     raw_asr_prov = cfg.asr.canonical_provider()
@@ -3549,15 +3436,13 @@ def explain_pipeline_selection(
         eff_ref_url = ""
         ref_ready = False
         ref_cred_src = ""
-    elif resolved_ref == "codex":
-        eff_ref_model = resolve_codex_default_model(cfg, env)
-        eff_ref_api = cfg.refiner.effective_api("codex")
-        eff_ref_effort = cfg.refiner.effective_effort("codex")
-        eff_ref_url = cfg.refiner.base_url.strip() or (
-            OPENAI_DEFAULT_BASE_URL if codex_mode == "api_key" else CODEX_SUBSCRIPTION_BASE_URL
-        )
-        ref_ready = codex_ready
-        ref_cred_src = "Codex API key" if codex_mode == "api_key" else "local Codex login"
+    elif resolved_ref == "chatgpt":
+        eff_ref_model = cfg.refiner.effective_model("chatgpt")
+        eff_ref_api = cfg.refiner.effective_api("chatgpt")
+        eff_ref_effort = cfg.refiner.effective_effort("chatgpt")
+        eff_ref_url = OPENAI_DEFAULT_BASE_URL
+        ref_ready = chatgpt_ready
+        ref_cred_src = "ChatGPT OAuth"
     elif resolved_ref == "agy":
         eff_ref_model = cfg.refiner.effective_model("agy")
         eff_ref_api = cfg.refiner.effective_api("agy")
@@ -3586,13 +3471,27 @@ def explain_pipeline_selection(
             ref_ready = bool(ref_item)
             ref_cred_src = ref_item.source_env if ref_item else ""
 
+    oauth_state_str = str(oauth_st.get("status") or "not_configured")
     if raw_ref_prov == "off":
         ref_reason = "explicit refiner.provider=off"
     elif ref_bypassed:
         ref_reason = "bypassed (single-hop ASR passthrough)"
     elif raw_ref_prov != "auto":
-        if resolved_ref == "codex" and codex_mode == "api_key":
-            ref_reason = "explicit refiner.provider=codex (API key billing)"
+        if resolved_ref == "chatgpt":
+            if ref_ready:
+                ref_reason = "explicit refiner.provider=chatgpt (ChatGPT OAuth)"
+            elif oauth_st.get("storage_error"):
+                ref_reason = "explicit refiner.provider=chatgpt (auth store error)"
+            elif not oauth_st.get("permissions_ok", True):
+                ref_reason = "explicit refiner.provider=chatgpt (auth file permissions too open)"
+            elif oauth_state_str == "connected" and not oauth_st.get("has_required_scope"):
+                ref_reason = "explicit refiner.provider=chatgpt (missing chatgpt.tokens.use.direct scope)"
+            elif oauth_state_str == "reauth_required":
+                ref_reason = "explicit refiner.provider=chatgpt (re-login required)"
+            elif oauth_state_str == "logged_out":
+                ref_reason = "explicit refiner.provider=chatgpt (logged out)"
+            else:
+                ref_reason = "explicit refiner.provider=chatgpt (not logged in)"
         elif resolved_ref == "agy":
             ref_reason = (
                 f"explicit refiner.provider=agy ({ref_cred_src})"
@@ -3603,21 +3502,25 @@ def explain_pipeline_selection(
             ref_reason = f"explicit refiner.provider={resolved_ref}"
     elif _infer_provider_from_explicit_refiner_hints(cfg.refiner) is not None:
         ref_reason = f"inferred from explicit refiner config ({resolved_ref})"
-    elif resolved_ref == "codex":
-        if codex_mode == "chatgpt":
-            ref_reason = "auto preferred local Codex subscription login (zero extra API billing)"
-        elif codex_mode == "keyring":
-            ref_reason = "auto fallback to local Codex keyring (auth mode unverified offline)"
+    elif resolved_ref == "chatgpt":
+        if ref_ready:
+            ref_reason = "auto preferred ChatGPT OAuth (official subscription quota)"
+        elif oauth_st.get("storage_error"):
+            ref_reason = "auto kept chatgpt (auth store error; not falling back to paid API key)"
+        elif not oauth_st.get("permissions_ok", True):
+            ref_reason = "auto kept chatgpt (auth file permissions too open; not falling back to paid API key)"
+        elif oauth_state_str == "connected" and not oauth_st.get("has_required_scope"):
+            ref_reason = "auto kept chatgpt (missing direct scope; not falling back to paid API key)"
         else:
-            ref_reason = "auto fallback to Codex API key (OpenAI API billing)"
+            ref_reason = "auto kept chatgpt (re-login required; not falling back to paid API key)"
     elif resolved_ref == "off":
         ref_reason = "auto degraded to off (no Stage 2 credentials configured)"
     else:
         ref_reason = f"auto priority ({ref_cred_src})"
 
     ref_alternatives: list[str] = []
-    if codex_ready and (ref_bypassed or resolved_ref != "codex"):
-        ref_alternatives.append("codex")
+    if chatgpt_ready and (ref_bypassed or resolved_ref != "chatgpt"):
+        ref_alternatives.append("chatgpt")
     for p in REFINER_AUTO_PRIORITY:
         if (ref_bypassed or p != resolved_ref) and eff_creds.for_provider(p) is not None:
             ref_alternatives.append(p)
@@ -3653,10 +3556,36 @@ def explain_pipeline_selection(
         "reason": ref_reason,
         "alternatives": ref_alternatives,
     }
-    if resolved_ref == "codex" and not ref_bypassed:
-        ref_dict["auth_mode"] = codex_mode
-        if codex_auth_source:
-            ref_dict["auth_source"] = codex_auth_source
+    if resolved_ref == "chatgpt" and not ref_bypassed:
+        is_corrupted = bool(oauth_st.get("corrupted") or oauth_st.get("storage_error"))
+        has_cfg_conflict = bool(cfg.refiner.base_url.strip() or cfg.refiner.api_key_env.strip())
+        if has_cfg_conflict:
+            ref_dict["ready"] = False
+            status_cat = "config_conflict"
+        elif is_corrupted:
+            status_cat = "corrupted"
+        elif not oauth_st.get("permissions_ok", True):
+            status_cat = "permissions_error"
+        elif oauth_state_str == "connected" and not oauth_st.get("has_required_scope"):
+            status_cat = "missing_scope"
+        elif oauth_state_str == "reauth_required":
+            status_cat = "reauth_required"
+        elif oauth_state_str == "logged_out":
+            status_cat = "logged_out"
+        elif ref_ready:
+            status_cat = "connected"
+        else:
+            status_cat = "not_logged_in"
+        ref_dict["auth_status"] = oauth_state_str
+        ref_dict["status_category"] = status_cat
+        ref_dict["corrupted"] = is_corrupted
+        ref_dict["auth_profile"] = str(oauth_st.get("active_profile") or "default")
+        ref_dict["has_required_scope"] = bool(oauth_st.get("has_required_scope"))
+        ref_dict["permissions_ok"] = bool(oauth_st.get("permissions_ok", True))
+        if masked_email := str(oauth_st.get("account_email_masked") or ""):
+            ref_dict["account_email_masked"] = masked_email
+        if cfg.refiner._configured_as_codex:
+            ref_dict["configured_as_codex"] = True
 
     return {
         "asr": {

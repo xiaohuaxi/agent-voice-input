@@ -12,6 +12,7 @@ from .config import (
     ConfigError,
     VALID_EFFORTS,
     _host_matches_domain,
+    is_forbidden_chatgpt_backend_api_url,
     validate_effort_value,
 )
 

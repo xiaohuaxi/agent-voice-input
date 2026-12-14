@@ -67,7 +67,7 @@ from agent_voice_input.prompts import (
 )
 from agent_voice_input.refiner_agy import AgyRefiner
 from agent_voice_input.refiner_core import resolve_refiner_prompt
-from agent_voice_input.refiner_responses import CodexRefiner
+from agent_voice_input.refiner_responses import OpenAIResponsesRefiner
 from agent_voice_input.session_ctx import SessionTracker
 from agent_voice_input.session_model import SessionSnapshot, SessionState
 
@@ -699,40 +699,63 @@ class TestB2SanitizationDeadCodeAndCaptureStatus(unittest.TestCase):
         self.assertIn("HTTP 404 (model_not_found)", str(cm_o.exception))
         self.assertNotIn(leak_marker, str(cm_o.exception))
 
-        # CodexRefiner model-unsupported fallback still triggers on 404 model_not_found while warning stays prose-free
+        # OpenAIResponsesRefiner (chatgpt OAuth) keeps warning prose-free on 404 model_not_found without leaking upstream text
+        import time
+        from agent_voice_input.openai_oauth import REQUIRED_SCOPE, STORE_FILENAME, STORE_VERSION
+
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
-            auth_dir = tmp / ".codex"
-            auth_dir.mkdir()
-            (auth_dir / "auth.json").write_text(
-                json.dumps({"tokens": {"access_token": "tok-" + ("x" * 24), "account_id": "acct-1"}}),
+            auth_dir = tmp / ".agent-voice-input" / "auth"
+            auth_dir.mkdir(parents=True, mode=0o700)
+            os.chmod(auth_dir, 0o700)
+            store_path = auth_dir / STORE_FILENAME
+            store_path.write_text(
+                json.dumps(
+                    {
+                        "version": STORE_VERSION,
+                        "active_profile": "default",
+                        "profiles": {
+                            "default": {
+                                "client_id": "oaiapp_leaf1_1234",
+                                "ext_agent_host_id": "11111111-2222-3333-4444-555555555555",
+                                "status": "connected",
+                                "access_token": "tok-" + ("x" * 24),
+                                "refresh_token": "rt-leaf1",
+                                "token_type": "Bearer",
+                                "scope": f"openid profile offline_access {REQUIRED_SCOPE}",
+                                "expires_at": int(time.time()) + 3600,
+                                "earliest_refresh_at": int(time.time()) + 1800,
+                                "obtained_at": int(time.time()),
+                                "refreshed_at": int(time.time()),
+                                "account_sub": "sub-leaf1",
+                                "account_email": "alice@example.com",
+                            }
+                        },
+                    }
+                ),
                 encoding="utf-8",
             )
-            cfg_cx = Config(refiner=RefinerConfig(provider="codex", model="", timeout_sec=3.0))
+            os.chmod(store_path, 0o600)
+            cfg_cx = Config(refiner=RefinerConfig(provider="chatgpt", model="", timeout_sec=3.0))
             seen_models: list[str] = []
 
-            def _codex_tx(req: HttpRequest) -> HttpResponse:
+            def _chatgpt_tx(req: HttpRequest) -> HttpResponse:
                 body_obj = json.loads(req.body.decode("utf-8"))
                 m = str(body_obj.get("model") or "")
                 seen_models.append(m)
-                if len(seen_models) == 1:
-                    return HttpResponse(
-                        404,
-                        {"content-type": "application/json"},
-                        f'{{"detail":"The model {m} does not exist {leak_marker}"}}'.encode("utf-8"),
-                    )
-                sse = (
-                    b'event: response.output_text.delta\ndata: {"type":"response.output_text.delta","delta":"fallback ok"}\n\n'
-                    b'event: response.completed\ndata: {"type":"response.completed","response":{"status":"completed"}}\n\n'
+                return HttpResponse(
+                    404,
+                    {"content-type": "application/json"},
+                    f'{{"error":{{"code":"model_not_found","message":"The model {m} does not exist {leak_marker}"}}}}'.encode("utf-8"),
                 )
-                return HttpResponse(200, {}, sse)
 
-            cx = CodexRefiner(cfg_cx, env={"HOME": str(tmp)}, runtime_dir=tmp, transport=_codex_tx)
+            cx = OpenAIResponsesRefiner(cfg_cx, provider_name="chatgpt", env={"HOME": str(tmp)}, transport=_chatgpt_tx)
             try:
-                r_fb = cx.refine("测试模型回退")
-                self.assertEqual(r_fb.text, "fallback ok")
-                self.assertEqual(len(seen_models), 2)
-                self.assertNotEqual(seen_models[0], seen_models[1])
+                r_fb = cx.refine("测试模型报错脱敏")
+                self.assertEqual(r_fb.text, "测试模型报错脱敏")
+                self.assertEqual(r_fb.used_fallback, "asr_draft")
+                self.assertEqual(seen_models, ["gpt-6-luna"])
+                self.assertIn("HTTP 404 (model_not_found)", r_fb.warning)
                 self.assertNotIn(leak_marker, r_fb.warning)
             finally:
                 cx.close()

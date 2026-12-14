@@ -46,10 +46,10 @@ def _render_init_config_toml(
         '# Thinking budget: "" (recommended low-latency default: "none") | "default" | "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max"\n'
         '# effort = ""\n\n'
         "[refiner]\n"
-        '# "auto" prefers confirmed local `codex` ChatGPT subscription login, then configured API keys (openrouter -> deepseek -> dashscope -> gemini -> ...), or falls back to "off"\n'
+        '# "auto" prefers signed-in ChatGPT OAuth (`agent-voice-input auth login`), then configured API keys (openrouter -> deepseek -> dashscope -> gemini -> ...), or falls back to "off"\n'
         '# To reuse a local Antigravity CLI (`agy`) login instead, set provider = "agy" explicitly (excluded from "auto" because OS-keyring login/billing mode cannot be verified offline)\n'
         f'provider = "{refiner_provider}"\n\n'
-        '# Thinking budget: "" (recommended default: "low" for codex/agy/openai/openrouter, "none" elsewhere) | "default" | "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max"\n'
+        '# Thinking budget: "" (recommended default: "none" for gpt-6-luna on chatgpt/openai and non-reasoning providers; "low" for other chatgpt/openai models, agy, and openrouter) | "default" | "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max"\n'
         '# effort = ""\n\n'
         "[archive]\n"
         "# Optional local dictation history under ~/.agent-voice-input/ (0700 dirs, 0600 files; both off by default)\n"
@@ -104,9 +104,9 @@ _INIT_ENV_TEMPLATE = """\
 
 # === Stage 2 Only: Optional Refiner (pair with a Stage 1 key above) ===
 # Note: Setting ONLY a Stage 2 key below cannot transcribe speech on its own.
-# Local Codex CLI login (`codex login`, auto-detected) or Antigravity CLI (`refiner.provider = "agy"`)
-# can also reuse your existing CLI login for Stage 2 refinement when paired with Stage 1 ASR
-# (billing depends on your CLI auth mode, e.g., subscription login vs. API key).
+# Official ChatGPT OAuth (`agent-voice-input auth login`, auto-preferred once signed in)
+# or Antigravity CLI (`refiner.provider = "agy"`) can also drive Stage 2 refinement when
+# paired with Stage 1 ASR.
 
 # Volcengine Ark (Stage 2 Refiner: doubao-seed-2-0-mini-260428)
 # ARK_API_KEY="..."
@@ -278,18 +278,18 @@ def _format_init_unready_refiner_row(
     if ref_info.get("ready") is False:
         if r_prov == "agy":
             return _kv_line("Refiner", f"{base} (agy CLI not found)")
-        if r_prov == "codex":
-            return _kv_line("Refiner", f"{base} (not logged in; run 'codex login' or switch [refiner].provider)")
-        return _kv_line("Refiner", f"{base} (missing API key)")
-    if r_prov == "codex":
-        auth_mode = str(ref_info.get("auth_mode") or "").strip()
-        if auth_mode == "chatgpt":
+        if r_prov == "chatgpt":
             return _kv_line(
                 "Refiner",
-                f"{base} (local ChatGPT/Codex login detected — reuses your Codex plan/quota; "
-                "add 1 Stage 1 speech key, or switch [refiner].provider if quota is unavailable)",
+                f"{base} (not logged in; run 'agent-voice-input auth login' or switch [refiner].provider)",
             )
-        return _kv_line("Refiner", f"{base} (local login ready — just add 1 Stage 1 speech key)")
+        return _kv_line("Refiner", f"{base} (missing API key)")
+    if r_prov == "chatgpt":
+        return _kv_line(
+            "Refiner",
+            f"{base} (ChatGPT OAuth signed in — uses official ChatGPT subscription quota; "
+            "add 1 Stage 1 speech key, or switch [refiner].provider if quota is unavailable)",
+        )
     src_note = ""
     if r_prov == "agy":
         src_note = "local agy CLI login"
@@ -785,7 +785,6 @@ def _cmd_init(
         VALID_REFINER_PROVIDERS,
         Config,
         ConfigError,
-        detect_codex_local_auth_mode,
         detect_legacy_config_migration_hint,
         ensure_app_dir,
         explain_pipeline_selection,
@@ -1102,8 +1101,8 @@ def _cmd_init(
                 _kv_line(
                     "Note",
                     "Stage 1 ASR can dictate raw transcripts right away. "
-                    "For Stage 2 refinement, add an LLM key (e.g. DEEPSEEK_API_KEY / DASHSCOPE_API_KEY / OPENROUTER_API_KEY) "
-                    f"or run 'codex login'{agy_tail}.",
+                    "For Stage 2 refinement, run 'agent-voice-input auth login' or add an LLM key "
+                    f"(e.g. DEEPSEEK_API_KEY / DASHSCOPE_API_KEY / OPENROUTER_API_KEY){agy_tail}.",
                 )
             )
         else:
