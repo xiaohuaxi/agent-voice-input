@@ -9488,13 +9488,17 @@ class V092aInflightCancelAndConcurrentStage2Tests(unittest.TestCase):
             def transcribe(self, wav_bytes: bytes, context: object = None, **_kw: object) -> AsrResult:
                 s1_in_asr.set()
                 s1_release.wait(timeout=3.0)
-                return AsrResult(text="first sentence", provider="mock_asr", latency_ms=10)
+                return AsrResult(text="first sentence", provider="mock_asr", model="mock-asr", latency_ms=10)
 
         class _PassRefiner(BaseRefiner):
             provider_name = "codex"
 
+            def __init__(self) -> None:
+                self.refined_inputs: list[str] = []
+
             def refine(self, asr_input: object, **_kw: object) -> RefinerResult:
                 raw = asr_input.text if isinstance(asr_input, AsrResult) else str(asr_input)
+                self.refined_inputs.append(raw)
                 return RefinerResult(text=raw, provider="codex", model="gpt-6-luna", latency_ms=5)
 
         class _LostPlat(_FakePlatform):
@@ -9516,13 +9520,14 @@ class V092aInflightCancelAndConcurrentStage2Tests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             rt = Path(td)
             plat = _LostPlat()
+            refiner = _PassRefiner()
             daemon = VoiceInputDaemon(
                 Config(refiner=RefinerConfig(provider="codex")),
                 env={},
                 runtime_dir=rt,
                 platform=plat,
                 asr_provider=_GatedAsr(),
-                refiner=_PassRefiner(),
+                refiner=refiner,
                 tracker=_isolated_tracker(rt),
                 paste_settle_sec=0.0,
             )
@@ -9561,6 +9566,8 @@ class V092aInflightCancelAndConcurrentStage2Tests(unittest.TestCase):
                 self.assertEqual(tail[disc_idx][1].get("clear_main"), True)
                 self.assertNotIn("recognizing", [st for st, _ in tail[disc_idx:]])
                 self.assertNotIn("refining", [st for st, _ in tail[disc_idx:]])
+                self.assertEqual(refiner.refined_inputs, ["first sentence"])
+                self.assertEqual([text for text, _, _ in plat.deliveries], ["first sentence"])
                 self.assertFalse(daemon._main_hud_visible)
                 self.assertEqual(daemon.state, "idle")
             finally:
@@ -9597,7 +9604,7 @@ class V092aInflightCancelAndConcurrentStage2Tests(unittest.TestCase):
                 pass
 
             def transcribe(self, wav_bytes: bytes, context: object = None, **_kw: object) -> AsrResult:
-                return AsrResult(text="ok", provider="mock_asr", latency_ms=1)
+                return AsrResult(text="ok", provider="mock_asr", model="mock-asr", latency_ms=1)
 
         class _NoopRefiner(BaseRefiner):
             provider_name = "codex"

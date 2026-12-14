@@ -3,6 +3,7 @@ from __future__ import annotations
 import io
 import os
 import tempfile
+import time
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
@@ -28,6 +29,25 @@ class _VirtualClock:
         dt = float(seconds)
         self.sleeps.append(dt)
         self.now += max(0.0, dt)
+
+    def as_time_module(self) -> _ScopedTimeModule:
+        return _ScopedTimeModule(self)
+
+
+class _ScopedTimeModule:
+    """Module-scoped ``time`` proxy for ``cli_run`` that never mutates global ``time``."""
+
+    def __init__(self, clock: _VirtualClock) -> None:
+        self._clock = clock
+
+    def monotonic(self) -> float:
+        return self._clock.monotonic()
+
+    def sleep(self, seconds: float) -> None:
+        self._clock.sleep(seconds)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(time, name)
 
 
 def _base_env(td: str, rt_dir: Path) -> dict[str, str]:
@@ -66,8 +86,8 @@ class RestartBusyGuardTests(unittest.TestCase):
             mock.patch.object(cli_run_mod, "_cmd_stop", return_value=stop_rc) as m_stop,
             mock.patch.object(cli_run_mod, "_wait_daemon_lock_free", return_value=True),
             mock.patch.object(cli_run_mod, "_cmd_start", return_value=start_rc) as m_start,
-            mock.patch.object(cli_run_mod.time, "monotonic", side_effect=clk.monotonic),
-            mock.patch.object(cli_run_mod.time, "sleep", side_effect=clk.sleep),
+            mock.patch.object(cli_run_mod, "time", clk.as_time_module()),
+            mock.patch("agent_voice_input.cli_common._is_macbook_laptop", return_value=False),
             mock.patch(
                 "agent_voice_input.control_ipc.probe_daemon_status",
                 side_effect=probe_side_effect,
@@ -687,8 +707,8 @@ class RestartBusyGuardTests(unittest.TestCase):
                     ),
                     mock.patch.object(cli_run_mod, "_linux_desktop_preflight", return_value=None),
                     mock.patch.object(cli_run_mod, "_cmd_start", return_value=0) as m_start,
-                    mock.patch.object(cli_run_mod.time, "monotonic", side_effect=clk.monotonic),
-                    mock.patch.object(cli_run_mod.time, "sleep", side_effect=clk.sleep),
+                    mock.patch.object(cli_run_mod, "time", clk.as_time_module()),
+                    mock.patch("agent_voice_input.cli_common._is_macbook_laptop", return_value=False),
                     mock.patch(
                         "agent_voice_input.control_ipc._inspect_daemon_lock_holder",
                         side_effect=[(True, 111), (True, 222)],
@@ -774,8 +794,8 @@ class RestartBusyGuardTests(unittest.TestCase):
                 ),
                 mock.patch.object(cli_run_mod, "_linux_desktop_preflight", return_value=None),
                 mock.patch.object(cli_run_mod, "_cmd_start", return_value=0) as m_start,
-                mock.patch.object(cli_run_mod.time, "monotonic", side_effect=clk.monotonic),
-                mock.patch.object(cli_run_mod.time, "sleep", side_effect=clk.sleep),
+                mock.patch.object(cli_run_mod, "time", clk.as_time_module()),
+                mock.patch("agent_voice_input.cli_common._is_macbook_laptop", return_value=False),
                 mock.patch(
                     "agent_voice_input.control_ipc.probe_daemon_status",
                     side_effect=_probe_111_then_clean_exit,
@@ -820,6 +840,7 @@ class RestartBusyGuardTests(unittest.TestCase):
                 mock.patch.object(cli_run_mod, "_cmd_stop", new=_recording_stop),
                 mock.patch.object(cli_run_mod, "_wait_daemon_lock_free", return_value=True),
                 mock.patch.object(cli_run_mod, "_cmd_start", return_value=0) as m_start,
+                mock.patch("agent_voice_input.cli_common._is_macbook_laptop", return_value=False),
                 mock.patch(
                     "agent_voice_input.control_ipc.probe_daemon_status",
                     return_value={"ok": True, "state": "idle", "pending_count": 0, "pid": 111},
@@ -845,6 +866,7 @@ class RestartBusyGuardTests(unittest.TestCase):
                 mock.patch.object(cli_run_mod, "_cmd_stop", new=_recording_stop),
                 mock.patch.object(cli_run_mod, "_wait_daemon_lock_free", return_value=True),
                 mock.patch.object(cli_run_mod, "_cmd_start", return_value=0) as m_start2,
+                mock.patch("agent_voice_input.cli_common._is_macbook_laptop", return_value=False),
             ):
                 rc2 = cli_mod.main(["restart"])
             self.assertEqual(rc2, 0)

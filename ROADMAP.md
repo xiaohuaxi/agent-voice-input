@@ -313,7 +313,6 @@
   - **会话路由负面证据旁路输出箱收敛与旗标/函数体量治理（已于未发布主干闭合 · `4f9098e`、`5138cc5`）**：`4f9098e` 已将 `session_registry.py` / `session_ctx.py` 并行传递的否定证据 `list[bool]` 旁路输出箱折叠为不可变 `RegistryVerdict` dataclass；`5138cc5` 已将 `daemon.py` 捕获通道触发/取消过胖编排函数拆瘦为单一职责 helper，并对 `platform_common.py` `ForegroundWindow` 字段完成分组盘点与职责边界注释。
   - **跨仓零依赖基础件与 `tomli` 接入（已于未发布主干闭合 · `67ad7cd`）**：已按模块 vendoring 接入 `py-zerokit 0.2.0`（`toml` / `_tomli`、`atomic_io`、`file_lock`），替换自研 TOML 解析器与分散原子写/文件锁样板，并同步补齐 `vendor.txt`、打包清单与配置防漂移单测门禁。
   - **`diag.jsonl` `10 MB` 扩容与 `version` / `build_id` 溯源（已于未发布主干闭合 · `c395958`）**：`transcripts/YYYY-MM.jsonl`（14 → 16 字段）、`diag.jsonl`、`diagnose` 与 `daemon.log` 就绪日志均已补齐 `version` / `build_id` 溯源，`diag.jsonl` 轮转上限由 `256 KB` 扩至 `10 MB`（超限原子截留约 `8 MB` 尾部）并支持逆序分块读取。
-  - **待顺手修单测小瑕疵**：`tests/test_refiner_and_daemon.py:9739` 的 `_GatedAsr.transcribe` 构造 `AsrResult` 缺少必需参数 `model`（待后续顺手修）。
 - **ChatGPT OAuth 切换后体检早期结构观察项（长期观察，暂不大拆）**：
   - **OAuth 非就绪态分类与 `401` 刷新校验去重时机**：当前 ChatGPT OAuth 非就绪态分类（`config.py`、`cli_common.py`、`cli_doctor.py`、`cli_setup.py` 共 4 处平行分支）与 pinned `(profile, account_sub)` 单次 `401` 刷新校验（`refiner_responses.py` 精修/探活与 `cli_ping.py` 共 3 处平行逻辑）行为已对齐；后续若再扩展 OAuth 状态分类或新增 OAuth 渠道，优先抽离为共享内部 helper 收口单一真身。
   - **`daemon.py` 体量观察与 README 配图择机更新**：持续关注 `daemon.py`（约 `5,065` 行）随热重载与后台保活逻辑增长后的体量边界，待后续继续扩展守护进程生命周期能力时再评估将 refiner 热重载与引用计数延迟释放抽离为独立协作者（当前保持观察、暂不大拆）；另备忘双语 README 对应的 4 张 `docs/assets/{hero,architecture}-{en,zh}.png` 配图文案后续择机按官方 ChatGPT OAuth 链路更新。
