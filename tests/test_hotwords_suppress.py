@@ -17,11 +17,14 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from agent_voice_input import cli as cli_mod
+from agent_voice_input._vendor.py_zerokit.atomic_io import DirectorySyncError
 from agent_voice_input.config import ConfigError
 from agent_voice_input.hotwords import (
     HOTWORDS_MAX_BYTES,
     SUPPRESS_MAX_RULES,
     SuppressConflict,
+    _HOTWORDS_CACHE,
+    _HOTWORDS_CACHE_LOCK,
     check_hotwords_file,
     clear_hotwords_cache,
     find_suppress_conflicts,
@@ -37,7 +40,6 @@ from agent_voice_input.hotwords_budget import (
 )
 from agent_voice_input.hotwords_edit import (
     HotwordsConcurrentEditError,
-    _fsync_dir,
     hotwords_edit_lock,
     replace_hotwords_file_if_unchanged,
 )
@@ -427,26 +429,45 @@ class TestAtomicReplaceIfUnchanged(unittest.TestCase):
             self.assertEqual(p_path.read_bytes(), before)
             self.assertEqual(list(hw_dir.glob("*.tmp")), [])
 
-            # 10. _fsync_dir ignores unsupported errnos (EINVAL) and surfaces EIO; cache is evicted before _fsync_dir
-            with mock.patch("os.open", side_effect=OSError(errno.EINVAL, "invalid")):
-                _fsync_dir(hw_dir)
-            with mock.patch("os.open", side_effect=OSError(errno.EIO, "io error")):
-                with self.assertRaises(OSError):
-                    _fsync_dir(hw_dir)
-            with mock.patch("os.fsync", side_effect=OSError(errno.EINVAL, "not supported")):
-                _fsync_dir(hw_dir)
-            with mock.patch("os.fsync", side_effect=OSError(errno.EIO, "disk error")):
-                with self.assertRaises(OSError):
-                    _fsync_dir(hw_dir)
+            # 10. Dir fsync ignores unsupported errnos (EINVAL) and surfaces EIO (DirectorySyncError);
+            # cache is evicted even when dir fsync fails after os.replace.
+            orig_fsync = os.fsync
+            fsync_calls = [0]
 
-            # Prime cache, then fail _fsync_dir with EIO -> cache must already be invalidated after os.replace
+            def _dir_fsync_einval(fd: int) -> None:
+                fsync_calls[0] += 1
+                if fsync_calls[0] == 2:
+                    raise OSError(errno.EINVAL, "not supported")
+                orig_fsync(fd)
+
+            with mock.patch("os.fsync", side_effect=_dir_fsync_einval):
+                self.assertTrue(
+                    replace_hotwords_file_if_unchanged(p_path, before, "AfterDirSyncEinval\n", env=env)
+                )
+            before = p_path.read_bytes()
+
+            # Prime cache, then fail dir fsync with EIO -> cache must already be invalidated after os.replace
             load_hotwords_table(p_path, env=env, use_cache=True)
-            with mock.patch(
-                "agent_voice_input.hotwords_edit._fsync_dir",
-                side_effect=OSError(errno.EIO, "dir sync fail"),
-            ):
-                with self.assertRaises(OSError):
+            cache_key = os.path.realpath(str(p_path))
+            with _HOTWORDS_CACHE_LOCK:
+                self.assertIn(cache_key, _HOTWORDS_CACHE)
+            fsync_calls[0] = 0
+
+            def _dir_fsync_eio(fd: int) -> None:
+                fsync_calls[0] += 1
+                if fsync_calls[0] == 2:
+                    raise OSError(errno.EIO, "dir sync fail")
+                orig_fsync(fd)
+
+            with mock.patch("os.fsync", side_effect=_dir_fsync_eio):
+                with self.assertRaises(DirectorySyncError):
                     replace_hotwords_file_if_unchanged(p_path, before, "FreshAfterDirSyncFail\n", env=env)
+            with _HOTWORDS_CACHE_LOCK:
+                self.assertNotIn(
+                    cache_key,
+                    _HOTWORDS_CACHE,
+                    "stale cache entry must be explicitly evicted on DirectorySyncError before reload",
+                )
             t_after_eio = load_hotwords_table(p_path, env=env, use_cache=True)
             self.assertEqual(t_after_eio.terms, ("FreshAfterDirSyncFail",))
 

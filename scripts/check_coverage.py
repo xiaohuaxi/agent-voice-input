@@ -601,6 +601,7 @@ def _run_coverage_py_mode(
                 f"--data-file={data_file}",
                 "--branch",
                 f"--source={PKG_DIR}",
+                f"--omit={PKG_DIR / '_vendor' / '*'}",
                 *discover_args,
             ]
             proc = subprocess.run(
@@ -653,6 +654,7 @@ def _run_coverage_py_mode(
                     "--branch",
                     f"--data-file={data_file}",
                     f"--source={PKG_DIR}",
+                    f"--omit={PKG_DIR / '_vendor' / '*'}",
                     "-m",
                     "unittest",
                 ]

@@ -3,14 +3,12 @@ from __future__ import annotations
 
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
-import errno
-import fcntl
 import os
 from pathlib import Path
 import stat
-import time
 from typing import Iterator, Mapping, Sequence
 
+from ._vendor.py_zerokit import atomic_io as _zerokit_atomic_io, file_lock as _zerokit_file_lock
 from .config import ConfigError
 from .hotwords import (
     HOTWORDS_MAX_BYTES,
@@ -91,14 +89,8 @@ def hotwords_edit_lock(
     except OSError as exc:
         raise ConfigError(f"cannot open hotwords directory for locking {real_parent}: {exc}") from None
     try:
-        fcntl.flock(dfd, fcntl.LOCK_EX)
-        try:
+        with _zerokit_file_lock.fd_lock(dfd, blocking=True):
             yield
-        finally:
-            try:
-                fcntl.flock(dfd, fcntl.LOCK_UN)
-            except OSError:  # pragma: no cover - defensive unlock cleanup
-                pass
     finally:
         try:
             os.close(dfd)
@@ -161,32 +153,6 @@ def _read_full_for_edit(
     return text, has_bom, eol, table, raw_alias_owners
 
 
-_FSYNC_DIR_IGNORED_ERRNOS: frozenset[int] = frozenset(
-    {errno.EINVAL, errno.EBADF, errno.EPERM, errno.EISDIR}
-    | {code for name in ("ENOTSUP", "EOPNOTSUPP") if (code := getattr(errno, name, None)) is not None}
-)
-
-
-def _fsync_dir(dir_path: Path) -> None:
-    o_dir = getattr(os, "O_DIRECTORY", 0)
-    try:
-        dfd = os.open(str(dir_path), os.O_RDONLY | o_dir)
-    except OSError as exc:
-        if exc.errno in _FSYNC_DIR_IGNORED_ERRNOS:
-            return
-        raise
-    try:
-        os.fsync(dfd)
-    except OSError as exc:
-        if exc.errno not in _FSYNC_DIR_IGNORED_ERRNOS:
-            raise
-    finally:
-        try:
-            os.close(dfd)
-        except OSError:  # pragma: no cover - defensive close cleanup
-            pass
-
-
 def _atomic_write_bytes_0600(
     target: Path,
     payload: bytes,
@@ -194,7 +160,7 @@ def _atomic_write_bytes_0600(
     env: Mapping[str, str] | None = None,
     max_bytes: int = HOTWORDS_MAX_BYTES,
 ) -> None:
-    """Atomically write raw ``payload`` bytes to ``target`` via same-dir temp file + ``0600`` + ``fsync`` + ``os.replace``."""
+    """Atomically write raw ``payload`` bytes to ``target`` via ``py_zerokit.atomic_io`` (``0600`` + dir ``fsync``)."""
     if len(payload) > max_bytes:
         raise ConfigError(
             f"edited hotwords file {target} would exceed the {max_bytes // 1024} KiB limit "
@@ -203,34 +169,14 @@ def _atomic_write_bytes_0600(
     _inspect_writable_target(target)
     _ensure_hotwords_parent_dirs(target, env=env, create=True)
 
-    nofollow = getattr(os, "O_NOFOLLOW", 0)
-    tmp_path = target.parent / f".{target.name}.{os.getpid()}.{time.monotonic_ns()}.tmp"
-    fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL | nofollow, 0o600)
-    closed = False
-    try:
-        os.fchmod(fd, 0o600)
-        fobj = os.fdopen(fd, "wb")
-        closed = True
-        with fobj as f:
-            f.write(payload)
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(tmp_path, target)
-    except Exception:
-        if not closed:
-            try:
-                os.close(fd)
-            except OSError:  # pragma: no cover - defensive fd cleanup on write error
-                pass
-        try:
-            tmp_path.unlink(missing_ok=True)
-        except OSError:  # pragma: no cover - defensive temp cleanup on write error
-            pass
-        raise
-
     cache_key = os.path.realpath(str(target))
+    try:
+        _zerokit_atomic_io.atomic_write_bytes(target, payload, mode=0o600)
+    except _zerokit_atomic_io.DirectorySyncError:
+        # os.replace() already succeeded and new content is visible on disk: evict stale cache first.
+        _invalidate_hotwords_cache_entry(cache_key)
+        raise
     _invalidate_hotwords_cache_entry(cache_key)
-    _fsync_dir(target.parent)
 
 
 def replace_hotwords_file_if_unchanged(

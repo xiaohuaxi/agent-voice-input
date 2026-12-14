@@ -58,3 +58,6 @@ include = ["agent_voice_input*"]
 
 [tool.setuptools.package-data]
 agent_voice_input = ["win_shim.ps1", "win_shim/*.cs", "mac_shim/*.swift"]
+"agent_voice_input._vendor" = ["vendor.txt"]
+"agent_voice_input._vendor.py_zerokit" = ["LICENSE", "THIRD_PARTY_NOTICES", "py.typed"]
+"agent_voice_input._vendor.py_zerokit._tomli" = ["LICENSE", "py.typed"]

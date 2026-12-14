@@ -19,9 +19,9 @@ import subprocess
 import threading
 import time
 from typing import Any, Callable, Mapping, Sequence
-import uuid
 
 from . import __version__
+from ._vendor.py_zerokit import atomic_io as _zerokit_atomic_io
 from ._remote_probe import (
     PRIOR_SESSION_PREFIX,
     PRIOR_SESSION_SUFFIX,
@@ -895,20 +895,7 @@ class AgyRefiner(BaseRefiner):
                         return workdir
                 except OSError:
                     pass
-            tmp_path = agents_dir / f".{_AGY_AGENT_NAME}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
-            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
-            fd = os.open(str(tmp_path), flags, 0o600)
-            try:
-                os.fchmod(fd, 0o600)
-                with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                    fh.write(_AGY_AGENT_MD_CONTENT)
-                os.replace(tmp_path, agent_md)
-            except BaseException:
-                try:
-                    tmp_path.unlink(missing_ok=True)
-                except OSError:
-                    pass
-                raise
+            _zerokit_atomic_io.atomic_write_text(agent_md, _AGY_AGENT_MD_CONTENT, mode=0o600)
             return workdir
 
     def _get_thread_state(self, key: tuple[str, str]) -> _AgyThreadState:

@@ -24,7 +24,7 @@
 
 ## 布局与指针
 
-- `src/agent_voice_input/`：核心包及原生桥接源码（`win_shim.ps1`、`win_shim/*.cs`、`mac_shim/*.swift`）；改桥接或打包配置前读 `docs/architecture/platform-bridges.md` 第 6 节并同步打包清单；增删或改名 `.py` 模块同步 `scripts/check_coverage.py` 分档表（涉第一档并同步下文受测清单）。
+- `src/agent_voice_input/`：核心包及原生桥接源码（`win_shim.ps1`、`win_shim/*.cs`、`mac_shim/*.swift`）；改桥接或打包配置前读 `docs/architecture/platform-bridges.md` 第 6 节并同步打包清单；增删或改名 `.py` 模块同步 `scripts/check_coverage.py` 分档表（涉第一档并同步下文受测清单）。`_vendor/py_zerokit/` 存放按模块 vendoring 的零依赖基础件（复用优先，升级与防漂移走 `py-zerokit-vendor sync` / `check`）。
 - `bin/agent-voice-input`：源码直跑入口。Python 3.10+ 运行时仅用标准库，宿主工具依赖见 `docs/architecture.md` 的 Runtime & Host Dependencies；非必要不引第三方运行时包，确需新增交维护者拍板并评估该入口。
 - `config.example.toml`、`config.example.env`：配置与凭据模板。常规参数收归 `config.toml`（及必要 CLI 参数），不逐一镜像 `AGENT_VOICE_INPUT_*`；环境变量用途见 `docs/architecture.md` 的 Config vs env vars 与 Cross-File Sync Points。改配置或凭据前先读 `src/agent_voice_input/config.py`，影响对外用法时同步模板及中英文 README。
 - `integrations/`：CLI Agent 终端标题、会话注册与远端 SSH（`integrations/remote/`）接入示例；改钩子或会话定位契约前读 `docs/architecture/context-routing.md`，联查 `session_title.py`、`session_registry.py`、`session_ctx.py` 及 `integrations/README*.md`。

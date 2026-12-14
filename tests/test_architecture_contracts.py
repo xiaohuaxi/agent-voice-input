@@ -216,6 +216,7 @@ class TestModuleImportDagAndProbeIsolation(unittest.TestCase):
 
         edges: dict[str, set[str]] = {m: set() for m in known_modules}
         unknown_targets: list[str] = []
+        has_vendor_pkg = (PKG_DIR / "_vendor" / "__init__.py").is_file()
 
         for mod_name, tree in trees.items():
             for node in ast.walk(tree):
@@ -224,6 +225,8 @@ class TestModuleImportDagAndProbeIsolation(unittest.TestCase):
                         parts = alias.name.split(".")
                         if parts[0] == "agent_voice_input" and len(parts) >= 2:
                             target = parts[1]
+                            if target == "_vendor" and has_vendor_pkg:
+                                continue
                             if target not in known_modules:
                                 unknown_targets.append(f"{mod_name}: {alias.name}")
                             elif target != mod_name:
@@ -237,12 +240,16 @@ class TestModuleImportDagAndProbeIsolation(unittest.TestCase):
                             continue
                         if node.module:
                             target = node.module.split(".")[0]
+                            if target == "_vendor" and has_vendor_pkg:
+                                continue
                             if target not in known_modules:
                                 unknown_targets.append(f"{mod_name}: .{node.module}")
                             elif target != mod_name:
                                 edges[mod_name].add(target)
                         else:
                             for alias in node.names:
+                                if alias.name == "_vendor" and has_vendor_pkg:
+                                    continue
                                 if alias.name in known_modules:
                                     if alias.name != mod_name:
                                         edges[mod_name].add(alias.name)
@@ -256,6 +263,8 @@ class TestModuleImportDagAndProbeIsolation(unittest.TestCase):
                         if parts[0] == "agent_voice_input":
                             if len(parts) >= 2:
                                 target = parts[1]
+                                if target == "_vendor" and has_vendor_pkg:
+                                    continue
                                 if target not in known_modules:
                                     unknown_targets.append(f"{mod_name}: {node.module}")
                                 elif target != mod_name:
@@ -785,6 +794,24 @@ class TestModuleImportDagAndProbeIsolation(unittest.TestCase):
                     root = node.module.split(".")[0]
                     if root != "agent_voice_input" and root not in _ALLOWED_STDLIB_MODULES:
                         non_stdlib.append(f"{mod_name}:{node.lineno} from {node.module}")
+
+        vendor_dir = PKG_DIR / "_vendor"
+        if vendor_dir.is_dir():
+            for py_path in sorted(vendor_dir.rglob("*.py")):
+                if "__pycache__" in py_path.parts:
+                    continue
+                v_tree = ast.parse(py_path.read_text(encoding="utf-8"), filename=str(py_path))
+                v_rel = py_path.relative_to(PKG_DIR).as_posix()
+                for node in ast.walk(v_tree):
+                    if isinstance(node, ast.Import):
+                        for alias in node.names:
+                            root = alias.name.split(".")[0]
+                            if root not in _ALLOWED_STDLIB_MODULES:
+                                non_stdlib.append(f"{v_rel}:{node.lineno} import {alias.name}")
+                    elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+                        root = node.module.split(".")[0]
+                        if root not in _ALLOWED_STDLIB_MODULES:
+                            non_stdlib.append(f"{v_rel}:{node.lineno} from {node.module}")
 
         self.assertEqual(non_stdlib, [], f"Unexpected third-party runtime imports: {non_stdlib}")
 
@@ -2748,6 +2775,192 @@ class TestDocsContractDriftGuards(unittest.TestCase):
             tier1_list,
             f"AGENTS.md Tier 1 module list drifted from scripts/check_coverage.py: {doc_modules!r} != {tier1_list!r}",
         )
+
+    def test_readme_pypi_render_uses_absolute_links_and_no_github_alerts(self) -> None:
+        readme_text = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
+        # Strip fenced code blocks (``` or ~~~) so code examples do not trigger false positives.
+        stripped = re.sub(r"(?ms)^[ \t]*(?:```|~~~)[^\n]*\n.*?^[ \t]*(?:```|~~~)[ \t]*$", "", readme_text)
+
+        def _is_pypi_safe_url(raw_url: str) -> bool:
+            target = raw_url.strip().split()[0].strip("<>")
+            return target.startswith(("https://", "http://", "#", "mailto:"))
+
+        def _find_bad_pypi_links(text: str) -> list[str]:
+            found: list[str] = []
+            # Iteratively unwrap nested inline links/images (e.g. [![badge](img)](target))
+            # so both inner image URLs and outer link targets are validated.
+            scan = text
+            while True:
+                matched_any = False
+                for match in re.finditer(r"!?\[[^\[\]]*\]\(([^)]+)\)", scan):
+                    matched_any = True
+                    url = match.group(1).strip()
+                    if not _is_pypi_safe_url(url):
+                        found.append(f"inline: {match.group(0)}")
+                if not matched_any:
+                    break
+                scan = re.sub(r"!?\[[^\[\]]*\]\([^)]+\)", "LINK", scan)
+            for match in re.finditer(r"^\s*\[[^\]]+\]:\s*(\S+)", text, flags=re.M):
+                url = match.group(1).strip()
+                if not _is_pypi_safe_url(url):
+                    found.append(f"ref: {match.group(0).strip()}")
+            for match in re.finditer(r"""(?:src|href)\s*=\s*['"]([^'"]+)['"]""", text, flags=re.I):
+                url = match.group(1).strip()
+                if not _is_pypi_safe_url(url):
+                    found.append(f"html: {match.group(0)}")
+            return found
+
+        # Self-check: nested badge links with a relative outer target must be caught.
+        self.assertTrue(
+            _find_bad_pypi_links("[![badge](https://example.org/b.svg)](./doc.md)"),
+            "nested badge link with relative outer target must be detected",
+        )
+        self.assertEqual(
+            _find_bad_pypi_links("[![badge](https://example.org/b.svg)](https://example.org/doc)"),
+            [],
+        )
+
+        bad_links = _find_bad_pypi_links(stripped)
+
+        self.assertEqual(
+            bad_links,
+            [],
+            f"README.md must use absolute URLs (PyPI does not resolve repo-relative paths): {bad_links}",
+        )
+
+        gh_alerts = re.findall(
+            r"^\s*>\s*\[!(?:NOTE|TIP|IMPORTANT|WARNING|CAUTION)\]",
+            stripped,
+            flags=re.M | re.I,
+        )
+        self.assertEqual(
+            gh_alerts,
+            [],
+            f"README.md must not use GitHub-only alert syntax unsupported on PyPI: {gh_alerts}",
+        )
+
+    def test_vendored_py_zerokit_matches_vendor_txt_sha256(self) -> None:
+        import hashlib
+
+        vendor_dir = PKG_DIR / "_vendor"
+        manifest_path = vendor_dir / "vendor.txt"
+        self.assertTrue(manifest_path.is_file(), f"missing vendoring manifest: {manifest_path}")
+
+        def _parse_vendor_manifest(
+            text: str,
+            *,
+            expected_version: str | None = None,
+        ) -> tuple[str, tuple[str, ...], dict[str, str]]:
+            version_lines: list[str] = []
+            module_lines: list[str] = []
+            expected_hashes: dict[str, str] = {}
+            for line_no, raw in enumerate(text.splitlines(), start=1):
+                line = raw.strip()
+                if not line:
+                    continue
+                if line.startswith("# modules:"):
+                    module_lines.append(line.split(":", 1)[1].strip())
+                    continue
+                if line.startswith("# sha256 "):
+                    parts = line.split()
+                    if len(parts) != 4:
+                        raise AssertionError(f"malformed sha256 line {line_no} in vendor.txt: {raw!r}")
+                    rel_path, digest = parts[2], parts[3]
+                    if not rel_path.startswith("py_zerokit/"):
+                        raise AssertionError(f"unexpected vendored path in vendor.txt: {rel_path!r}")
+                    if not re.fullmatch(r"[0-9a-f]{64}", digest):
+                        raise AssertionError(f"invalid sha256 digest for {rel_path}")
+                    if rel_path in expected_hashes:
+                        raise AssertionError(f"duplicate sha256 path in vendor.txt: {rel_path!r}")
+                    expected_hashes[rel_path] = digest
+                    continue
+                if line.startswith("#"):
+                    continue
+                version_lines.append(line)
+
+            if len(version_lines) != 1:
+                raise AssertionError(
+                    f"vendor.txt must contain exactly 1 version requirement line, got {version_lines!r}"
+                )
+            version_spec = version_lines[0]
+            version_match = re.fullmatch(r"py-zerokit==(\d+\.\d+\.\d+(?:[A-Za-z0-9._+-]*)?)", version_spec)
+            if not version_match:
+                raise AssertionError(f"malformed py-zerokit version spec in vendor.txt: {version_spec!r}")
+            manifest_version = version_match.group(1)
+            if expected_version is not None and manifest_version != expected_version:
+                raise AssertionError(
+                    f"vendor.txt version {manifest_version!r} does not match vendored py_zerokit.__version__ {expected_version!r}"
+                )
+
+            if len(module_lines) != 1 or not module_lines[0]:
+                raise AssertionError(
+                    f"vendor.txt must contain exactly 1 non-empty '# modules:' line, got {module_lines!r}"
+                )
+            modules = tuple(m.strip() for m in module_lines[0].split(","))
+            if any(not re.fullmatch(r"[a-z][a-z0-9_]*", m) for m in modules) or len(set(modules)) != len(modules):
+                raise AssertionError(f"invalid or duplicate module list in vendor.txt: {modules!r}")
+
+            return version_spec, modules, expected_hashes
+
+        # Self-check: parser must reject malformed version specs, version mismatch, and duplicate sha256 path entries.
+        dummy_hex = "a" * 64
+        with self.assertRaises(AssertionError):
+            _parse_vendor_manifest(f"# modules: toml\npy-zerokit>=0.2.0\n# sha256 py_zerokit/toml.py {dummy_hex}\n")
+        with self.assertRaises(AssertionError):
+            _parse_vendor_manifest(
+                f"# modules: toml\npy-zerokit==0.0.0\n# sha256 py_zerokit/toml.py {dummy_hex}\n",
+                expected_version="0.2.0",
+            )
+        with self.assertRaises(AssertionError):
+            _parse_vendor_manifest(
+                f"# modules: toml\npy-zerokit==0.2.0\n"
+                f"# sha256 py_zerokit/toml.py {dummy_hex}\n"
+                f"# sha256 py_zerokit/toml.py {dummy_hex}\n"
+            )
+
+        from agent_voice_input._vendor import py_zerokit as vendored_py_zerokit
+
+        actual_version = vendored_py_zerokit.__version__
+        version_spec, declared_modules, expected = _parse_vendor_manifest(
+            manifest_path.read_text(encoding="utf-8"),
+            expected_version=actual_version,
+        )
+        self.assertEqual(version_spec, f"py-zerokit=={actual_version}")
+        self.assertGreater(len(expected), 0, "vendor.txt must list at least one vendored file sha256")
+
+        pkg_root = vendor_dir / "py_zerokit"
+        self.assertTrue(pkg_root.is_dir(), f"missing vendored package directory: {pkg_root}")
+        actual_top_modules = sorted(
+            p.stem
+            for p in pkg_root.glob("*.py")
+            if p.is_file() and not p.name.startswith("_")
+        )
+        self.assertEqual(
+            sorted(declared_modules),
+            actual_top_modules,
+            f"vendor.txt '# modules:' {declared_modules!r} must match vendored top-level modules {actual_top_modules!r}",
+        )
+        for mod in declared_modules:
+            self.assertIn(f"py_zerokit/{mod}.py", expected)
+        actual_rels = sorted(
+            p.relative_to(vendor_dir).as_posix()
+            for p in pkg_root.rglob("*")
+            if p.is_file()
+            and "__pycache__" not in p.parts
+            and p.suffix not in (".pyc", ".pyo")
+        )
+        self.assertEqual(
+            actual_rels,
+            sorted(expected.keys()),
+            "Vendored files under _vendor/py_zerokit/ must exactly match vendor.txt manifest",
+        )
+
+        mismatches: list[str] = []
+        for rel_path, want_hex in sorted(expected.items()):
+            got_hex = hashlib.sha256((vendor_dir / rel_path).read_bytes()).hexdigest()
+            if got_hex != want_hex:
+                mismatches.append(f"{rel_path}: expected {want_hex}, got {got_hex}")
+        self.assertEqual(mismatches, [], f"Vendored file SHA-256 mismatch: {mismatches}")
 
 
 if __name__ == "__main__":

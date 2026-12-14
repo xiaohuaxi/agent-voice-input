@@ -22,6 +22,7 @@ from . import (
     DAEMON_STOP_TERM_TIMEOUT_SEC,
     __version__,
 )
+from ._vendor.py_zerokit import atomic_io as _zerokit_atomic_io, file_lock as _zerokit_file_lock
 from .cancel import deadline_after
 from .config import (
     UTTERANCE_ID_RE,
@@ -233,68 +234,40 @@ def append_diag_record(
             json.dumps(dict(record), ensure_ascii=False, separators=(",", ":")) + "\n"
         ).encode("utf-8")
         nofollow = getattr(os, "O_NOFOLLOW", 0)
-        lfd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR | nofollow, 0o600)
-        os.fchmod(lfd, 0o600)
-        with os.fdopen(lfd, "r+", encoding="utf-8") as lf:
-            fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+        with _zerokit_file_lock.acquire(lock_path, blocking=True, mode=0o600):
             try:
-                try:
-                    st_pre = os.lstat(diag_path)
-                    if not stat.S_ISREG(st_pre.st_mode):
-                        return
-                except FileNotFoundError:
-                    pass
-                afd = os.open(
-                    str(diag_path),
-                    os.O_CREAT | os.O_WRONLY | os.O_APPEND | nofollow,
-                    0o600,
-                )
-                os.fchmod(afd, 0o600)
-                with os.fdopen(afd, "wb") as af:
-                    af.write(line_bytes)
-                    af.flush()
-                st = os.lstat(diag_path)
-                if not stat.S_ISREG(st.st_mode) or st.st_size <= max_bytes:
+                st_pre = os.lstat(diag_path)
+                if not stat.S_ISREG(st_pre.st_mode):
                     return
-                keep_target = max(1, (max_bytes * 4) // 5)
-                seek_pos = max(0, st.st_size - keep_target)
-                with open(diag_path, "rb") as rf:
-                    if seek_pos > 0:
-                        rf.seek(seek_pos)
-                    raw_tail = rf.read()
+            except FileNotFoundError:
+                pass
+            afd = os.open(
+                str(diag_path),
+                os.O_CREAT | os.O_WRONLY | os.O_APPEND | nofollow,
+                0o600,
+            )
+            with os.fdopen(afd, "wb") as af:
+                os.fchmod(af.fileno(), 0o600)
+                af.write(line_bytes)
+                af.flush()
+            st = os.lstat(diag_path)
+            if not stat.S_ISREG(st.st_mode) or st.st_size <= max_bytes:
+                return
+            keep_target = max(1, (max_bytes * 4) // 5)
+            seek_pos = max(0, st.st_size - keep_target)
+            with open(diag_path, "rb") as rf:
                 if seek_pos > 0:
-                    nl = raw_tail.find(b"\n")
-                    if 0 <= nl < len(raw_tail) - 1:
-                        tail = raw_tail[nl + 1 :]
-                    else:
-                        tail = line_bytes if len(line_bytes) <= max_bytes else b""
+                    rf.seek(seek_pos)
+                raw_tail = rf.read()
+            if seek_pos > 0:
+                nl = raw_tail.find(b"\n")
+                if 0 <= nl < len(raw_tail) - 1:
+                    tail = raw_tail[nl + 1 :]
                 else:
-                    tail = raw_tail
-                tmp_path = rt / f".{DIAG_FILENAME}.trim.{os.getpid()}.{time.monotonic_ns()}.tmp"
-                tfd = os.open(
-                    str(tmp_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY | nofollow, 0o600
-                )
-                closed_tfd = False
-                try:
-                    os.fchmod(tfd, 0o600)
-                    tf_obj = os.fdopen(tfd, "wb")
-                    closed_tfd = True
-                    with tf_obj as tf:
-                        tf.write(tail)
-                        tf.flush()
-                    os.replace(tmp_path, diag_path)
-                except Exception:
-                    if not closed_tfd:
-                        try:
-                            os.close(tfd)
-                        except OSError:
-                            pass
-                    try:
-                        tmp_path.unlink(missing_ok=True)
-                    except OSError:
-                        pass
-            finally:
-                fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+                    tail = line_bytes if len(line_bytes) <= max_bytes else b""
+            else:
+                tail = raw_tail
+            _zerokit_atomic_io.atomic_write_bytes(diag_path, tail, mode=0o600)
     except Exception:
         pass
 
@@ -703,11 +676,16 @@ def build_daemon_status_response(
 
 
 def compute_package_build_id(pkg_dir: Path | None = None) -> str:
-    """Compute a lightweight deterministic 12-char SHA-256 fingerprint of package ``*.py`` and bridge assets."""
+    """Compute a lightweight deterministic 12-char SHA-256 fingerprint of package/vendored ``*.py`` and bridge assets."""
     root = pkg_dir if pkg_dir is not None else Path(__file__).resolve().parent
     h = hashlib.sha256()
     try:
         candidates: list[tuple[str, Path]] = [(p.name, p) for p in root.glob("*.py") if p.is_file()]
+        vendor_dir = root / "_vendor"
+        if vendor_dir.is_dir():
+            for vp in vendor_dir.rglob("*.py"):
+                if vp.is_file():
+                    candidates.append((vp.relative_to(root).as_posix(), vp))
         for asset in _BRIDGE_ASSET_NAMES:
             ap = root / asset
             if ap.is_file():

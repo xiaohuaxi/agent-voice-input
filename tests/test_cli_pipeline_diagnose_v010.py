@@ -125,6 +125,17 @@ class StartStatusDriftAndHelpTests(unittest.TestCase):
             (win_dir / "NativeBridge.cs").write_text("public static partial class VoiceWinShim { int x; }\n", encoding="utf-8")
             bid4c = compute_package_build_id(pkg)
             self.assertNotEqual(bid4b, bid4c)
+            # Adding/editing vendored Python modules under _vendor/**/*.py also changes fingerprint
+            vendor_sub = pkg / "_vendor" / "py_zerokit" / "_tomli"
+            vendor_sub.mkdir(parents=True)
+            (vendor_sub / "LICENSE").write_text("MIT\n", encoding="utf-8")
+            self.assertEqual(compute_package_build_id(pkg), bid4c)
+            (vendor_sub / "_parser.py").write_text("VER = 1\n", encoding="utf-8")
+            bid5 = compute_package_build_id(pkg)
+            self.assertNotEqual(bid4c, bid5)
+            (vendor_sub / "_parser.py").write_text("VER = 2\n", encoding="utf-8")
+            bid5b = compute_package_build_id(pkg)
+            self.assertNotEqual(bid5, bid5b)
 
             # Drift matrix
             same = describe_daemon_drift(

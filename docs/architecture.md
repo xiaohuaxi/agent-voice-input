@@ -102,7 +102,7 @@ Global Hotkey / CLI IPC (`control.sock`: toggle | rec_start | rec_stop | cancel)
 | `hotwords.py` | Personal hotwords & suppress-table model, parser, stat-validated loader cache. |
 | `hotwords_budget.py` | Provider Stage 1/2 item/char quota projection and prompt hint formatting. |
 | `hotwords_edit.py` | Directory-locked atomic editor and CAS replacement for hotword/suppress files. |
-| `config.py`, `config_toml.py` | `config.toml` loader (`tomllib` 3.11+ / `_parse_simple_toml` 3.10), `CREDENTIAL_ENV_ORDER`, `redact_secrets`. |
+| `config.py`, `config_toml.py` | `config.toml` loader (vendored `py_zerokit.toml` / `tomli`), `CREDENTIAL_ENV_ORDER`, `redact_secrets`. |
 | `_entry.py`, `__init__.py` | Pre-import Python 3.10+ guard, fast `control.sock` IPC (`toggle`/`cancel`), timeout constants. |
 | `cli.py`, `cli_common.py` | Top-level CLI parser/dispatch and shared formatting/path/credential helpers. |
 | `cli_{run,setup,doctor,ping,hotwords}.py` | Subcommands (`start`/`stop`/`restart`/`once`/`retry`, `init`/`integrate`/`hotkey`, `doctor`, `ping`, `hotwords`). |

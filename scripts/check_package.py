@@ -354,6 +354,18 @@ def verify_distributions(
         for p in (pkg_root / "win_shim").glob("*.cs")
         if p.is_file()
     )
+    vendor_root = pkg_root / "_vendor"
+    vendor_files = (
+        sorted(
+            p.relative_to(pkg_root).as_posix()
+            for p in vendor_root.rglob("*")
+            if p.is_file()
+            and "__pycache__" not in p.parts
+            and p.suffix not in (".pyc", ".pyo")
+        )
+        if vendor_root.is_dir()
+        else []
+    )
     if not pkg_files:
         raise PackageCheckError(f"no package files discovered under {pkg_root}")
     if not mac_shim_files:
@@ -366,6 +378,7 @@ def verify_distributions(
         *(f"agent_voice_input/{name}" for name in pkg_files),
         *(f"agent_voice_input/{rel}" for rel in mac_shim_files),
         *(f"agent_voice_input/{rel}" for rel in win_shim_files),
+        *(f"agent_voice_input/{rel}" for rel in vendor_files),
     }
 
     whls = sorted(dist_dir.glob("*.whl"))
@@ -389,8 +402,16 @@ def verify_distributions(
             raise PackageCheckError(
                 f"missing required files in wheel {whl_path.name}: {missing_wheel}"
             )
-        if not any("LICENSE" in n for n in names):
-            raise PackageCheckError(f"missing LICENSE in wheel {whl_path.name}")
+        has_main_license = any(
+            len(parts := PurePosixPath(n).parts) in (2, 3)
+            and parts[0].endswith(".dist-info")
+            and (parts[1:] == ("licenses", "LICENSE") or parts[1:] == ("LICENSE",))
+            for n in names
+        )
+        if not has_main_license:
+            raise PackageCheckError(
+                f"missing main project LICENSE (.dist-info/licenses/LICENSE) in wheel {whl_path.name}"
+            )
         eps = [n for n in names if n.endswith(".dist-info/entry_points.txt")]
         if not eps or "agent-voice-input = agent_voice_input._entry:main" not in zf.read(eps[0]).decode("utf-8"):
             raise PackageCheckError(f"missing or invalid console entry_points.txt in wheel {whl_path.name}")
@@ -433,6 +454,7 @@ def verify_distributions(
         *(f"/src/agent_voice_input/{name}" for name in pkg_files),
         *(f"/src/agent_voice_input/{rel}" for rel in mac_shim_files),
         *(f"/src/agent_voice_input/{rel}" for rel in win_shim_files),
+        *(f"/src/agent_voice_input/{rel}" for rel in vendor_files),
         *integ_rels,
         *doc_rels,
     }

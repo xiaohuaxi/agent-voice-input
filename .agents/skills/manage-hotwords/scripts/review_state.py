@@ -33,6 +33,7 @@ if not (_REPO_SRC / "agent_voice_input" / "hotwords.py").is_file():
 if not sys.path or sys.path[0] != str(_REPO_SRC):
     sys.path.insert(0, str(_REPO_SRC))
 
+from agent_voice_input._vendor.py_zerokit.atomic_io import atomic_write_bytes  # noqa: E402
 from agent_voice_input.config import ConfigError, redact_secrets, resolve_app_home_dir  # noqa: E402
 from agent_voice_input.hotwords import (  # noqa: E402
     HotwordsTable,
@@ -40,10 +41,7 @@ from agent_voice_input.hotwords import (  # noqa: E402
     _ensure_hotwords_parent_dirs,
     _read_bounded_fd,
 )
-from agent_voice_input.hotwords_edit import (  # noqa: E402
-    _fsync_dir,
-    hotwords_edit_lock,
-)
+from agent_voice_input.hotwords_edit import hotwords_edit_lock  # noqa: E402
 
 REVIEW_SCHEMA_VERSION: int = 1
 REVIEW_STATE_FILENAME: str = "hotwords-review.json"
@@ -681,31 +679,7 @@ def atomic_write_review_state(path: Path, state: dict[str, Any]) -> None:
             raise ReviewStateError(f"unsafe hotwords-review.json target (not a regular file): {path}")
 
     _ensure_dir_0700(path.parent)
-    nofollow = getattr(os, "O_NOFOLLOW", 0)
-    tmp_path = path.parent / f".hotwords-review.{os.getpid()}.{time.monotonic_ns()}.tmp"
-    fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL | nofollow, 0o600)
-    closed = False
-    try:
-        os.fchmod(fd, 0o600)
-        fobj = os.fdopen(fd, "wb")
-        closed = True
-        with fobj as f:
-            f.write(payload)
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(tmp_path, path)
-    except Exception:
-        if not closed:
-            try:
-                os.close(fd)
-            except OSError:
-                pass
-        try:
-            tmp_path.unlink(missing_ok=True)
-        except OSError:
-            pass
-        raise
-    _fsync_dir(path.parent)
+    atomic_write_bytes(path, payload, mode=0o600)
 
 
 # ---------------------------------------------------------------------------

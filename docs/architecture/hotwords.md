@@ -104,7 +104,7 @@ Runtime refiner never auto-edits `personal.txt`. Offline evolution runs a 3-stag
   2. `realpath(hotwords/)` (`hotwords_edit_lock`, mutex with CLI `hotwords add/remove`; deduped by `(st_dev, st_ino)`).
 - Compute/AI/UI runs unlocked; microsecond lock only in `commit-dreaming` / `apply` (`set-note` takes `app_home_lock` only) via `replace_hotwords_file_if_unchanged(..., already_locked=True)`.
 - **Atomic writes & 3-file order (no WAL)**:
-  - `atomic_write_review_state` (`2 MiB`, `O_CREAT|O_EXCL|O_NOFOLLOW`, `0600`, `fsync` + `os.replace` + `_fsync_dir`).
+  - `atomic_write_review_state` (`2 MiB`, `py_zerokit.atomic_io.atomic_write_bytes`, `0600`, `O_CREAT|O_EXCL|O_NOFOLLOW`, `fsync` + `os.replace` + dir `fsync`).
   - `apply` writes strictly: **(1) `personal.txt` -> (2) `suppress.txt` -> (3) `hotwords-review.json`**.
 - **Recovery & CAS idempotence**:
   - Half-write crash: `show-pending` read-only reconciles (`reconcile_proposal_item`); next `apply` (incl. empty `decisions: {}`) or `commit-dreaming` converges state.

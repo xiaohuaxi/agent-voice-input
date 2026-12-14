@@ -7,7 +7,6 @@ from __future__ import annotations
 import array
 from dataclasses import dataclass
 import datetime
-import fcntl
 import io
 import json
 import math
@@ -25,6 +24,7 @@ from typing import Any, Iterable, Mapping, Sequence
 import wave
 
 from . import __version__
+from ._vendor.py_zerokit import file_lock as _zerokit_file_lock
 from .config import (
     UTTERANCE_ID_RE,
     AudioConfig,
@@ -1430,60 +1430,54 @@ def append_transcript_record(
         ).encode("utf-8")
         nofollow = getattr(os, "O_NOFOLLOW", 0)
         with _TRANSCRIPT_WRITE_LOCK:
-            lfd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR | nofollow, 0o600)
-            os.fchmod(lfd, 0o600)
-            with os.fdopen(lfd, "r+", encoding="utf-8") as lf:
-                fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+            with _zerokit_file_lock.acquire(lock_path, blocking=True, mode=0o600):
                 try:
-                    try:
-                        st_pre = os.lstat(month_path)
-                        if not stat.S_ISREG(st_pre.st_mode):
-                            return None
-                    except FileNotFoundError:
-                        pass
-                    afd = os.open(
-                        str(month_path),
-                        os.O_CREAT | os.O_RDWR | nofollow,
-                        0o600,
-                    )
-                    os.fchmod(afd, 0o600)
-                    with os.fdopen(afd, "r+b", buffering=0) as af:
-                        end_pos = af.seek(0, os.SEEK_END)
-                        safe_pos = end_pos
-                        prefix = b""
-                        if end_pos > 0:
-                            af.seek(end_pos - 1, os.SEEK_SET)
-                            if af.read(1) != b"\n":
-                                tail_start = _find_last_newline_tail_start(af, end_pos)
-                                af.seek(tail_start, os.SEEK_SET)
-                                tail_bytes = af.read(end_pos - tail_start)
-                                tail_valid = False
-                                try:
-                                    parsed = json.loads(tail_bytes.decode("utf-8"))
-                                    tail_valid = isinstance(parsed, dict)
-                                except (UnicodeDecodeError, ValueError):
-                                    tail_valid = False
-                                if tail_valid:
-                                    prefix = b"\n"
-                                    safe_pos = end_pos
-                                    af.seek(safe_pos, os.SEEK_SET)
-                                else:
-                                    safe_pos = tail_start
-                                    os.ftruncate(af.fileno(), safe_pos)
-                                    af.seek(safe_pos, os.SEEK_SET)
-                            else:
-                                af.seek(end_pos, os.SEEK_SET)
-                        try:
-                            _write_all_raw(af, prefix + line_bytes)
-                        except Exception:
+                    st_pre = os.lstat(month_path)
+                    if not stat.S_ISREG(st_pre.st_mode):
+                        return None
+                except FileNotFoundError:
+                    pass
+                afd = os.open(
+                    str(month_path),
+                    os.O_CREAT | os.O_RDWR | nofollow,
+                    0o600,
+                )
+                with os.fdopen(afd, "r+b", buffering=0) as af:
+                    os.fchmod(af.fileno(), 0o600)
+                    end_pos = af.seek(0, os.SEEK_END)
+                    safe_pos = end_pos
+                    prefix = b""
+                    if end_pos > 0:
+                        af.seek(end_pos - 1, os.SEEK_SET)
+                        if af.read(1) != b"\n":
+                            tail_start = _find_last_newline_tail_start(af, end_pos)
+                            af.seek(tail_start, os.SEEK_SET)
+                            tail_bytes = af.read(end_pos - tail_start)
+                            tail_valid = False
                             try:
+                                parsed = json.loads(tail_bytes.decode("utf-8"))
+                                tail_valid = isinstance(parsed, dict)
+                            except (UnicodeDecodeError, ValueError):
+                                tail_valid = False
+                            if tail_valid:
+                                prefix = b"\n"
+                                safe_pos = end_pos
+                                af.seek(safe_pos, os.SEEK_SET)
+                            else:
+                                safe_pos = tail_start
                                 os.ftruncate(af.fileno(), safe_pos)
-                            except OSError:
-                                pass
-                            raise
-                    return month_path
-                finally:
-                    fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+                                af.seek(safe_pos, os.SEEK_SET)
+                        else:
+                            af.seek(end_pos, os.SEEK_SET)
+                    try:
+                        _write_all_raw(af, prefix + line_bytes)
+                    except Exception:
+                        try:
+                            os.ftruncate(af.fileno(), safe_pos)
+                        except OSError:
+                            pass
+                        raise
+                return month_path
     except Exception:
         return None
 

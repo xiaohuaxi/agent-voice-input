@@ -152,9 +152,6 @@ class TestDeferredPasteConfigAndHud(unittest.TestCase):
                 self.assertEqual(cfg.delivery.deferred_paste_timeout_sec, val)
                 parsed_310 = _parse_simple_toml(toml_txt)
                 self.assertEqual(parsed_310["delivery"]["deferred_paste_timeout_sec"], val)
-                with mock.patch("agent_voice_input.config._stdlib_tomllib", None):
-                    cfg_fb, _ = load_config(config_path=p, env={"HOME": td}, load_default_env_files=False)
-                    self.assertEqual(cfg_fb.delivery.deferred_paste_timeout_sec, val)
 
     def test_invalid_delivery_config_values_rejected(self) -> None:
         with tempfile.TemporaryDirectory() as td:

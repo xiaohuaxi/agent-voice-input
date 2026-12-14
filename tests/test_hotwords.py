@@ -794,13 +794,13 @@ class ReadEditSeparationLockAndSymlinkTests(unittest.TestCase):
             # 2. Atomic write rollback & IO fault injection
             fault_p = tmp / "fault.txt"
             fault_p.write_text("OriginalTerm\n", encoding="utf-8")
-            with mock.patch("agent_voice_input.hotwords_edit.os.replace", side_effect=OSError("ENOSPC")):
+            with mock.patch("os.replace", side_effect=OSError("ENOSPC")):
                 with self.assertRaises(OSError):
                     add_hotword(fault_p, "NewTerm")
             self.assertEqual(fault_p.read_text(encoding="utf-8"), "OriginalTerm\n")
             self.assertEqual(list(tmp.glob(".*.tmp")), [])
 
-            with mock.patch("agent_voice_input.hotwords_edit.os.fchmod", side_effect=OSError("EPERM")):
+            with mock.patch("os.fchmod", side_effect=OSError("EPERM")):
                 with self.assertRaises(OSError):
                     add_hotword(fault_p, "NewTerm")
             self.assertEqual(fault_p.read_text(encoding="utf-8"), "OriginalTerm\n")

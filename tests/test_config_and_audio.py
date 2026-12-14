@@ -181,40 +181,123 @@ class SimpleTomlParserTests(unittest.TestCase):
         self.assertEqual(parse_toml(crlf_doc)["refiner"]["prompt"], "first\nsecond")
 
     def test_rejects_invalid_toml_syntax_surrogates_and_control_chars_with_line_number(self) -> None:
+        # TOML 1.0/1.1 permits heterogeneous arrays (semantic type checks happen in config loaders).
+        self.assertEqual(
+            _parse_simple_toml('[hotkey]\narr = ["a", 1]\n'),
+            {"hotkey": {"arr": ["a", 1]}},
+        )
         bad_cases = [
             ('[hotkey\nkey = "F8"', "line 1"),
-            ('[hotkey]\nkey = "unterminated', "line 2"),
-            ('[hotkey]\narr = ["a", 1]', "line 2"),
+            ('[hotkey]\nkey = "unterminated', "end of document"),
             ('[hotkey]\nflag = True', "line 2"),
-            ('[hotkey]\nkey = "F8"\nkey = "F9"', "line 3"),
+            ('[hotkey]\nkey = "F8"\nkey = "F9"', "end of document"),
             ('[hotkey]\n[hotkey]', "line 2"),
-            ('[hotkey]\nmissing_equals', "line 2"),
+            ('[hotkey]\nmissing_equals', "end of document"),
             ('[hotkey]\nsurrogate = "\\uD800"', "line 2"),
             ('[hotkey]\nout_of_range = "\\U00110000"', "line 2"),
             ('[hotkey]\nmax_overflow = "\\UFFFFFFFF"', "line 2"),
             ('[hotkey]\nraw_nul = "abc\x00def"', "line 2"),
             ('[hotkey]\narr = [\n  "unclosed_across_newline,\n  b"\n]', "line 3"),
-            ("[refiner]\nprompt = '''\nunterminated multiline", "line 2"),
-            ('[refiner]\nprompt = """\nunterminated basic', "line 2"),
+            ("[refiner]\nprompt = '''\nunterminated multiline", "end of document"),
+            ('[refiner]\nprompt = """\nunterminated basic', "end of document"),
             ("[refiner]\nprompt = '''too many ''''''", "line 2"),
             ('[refiner]\nprompt = """too many """"""', "line 2"),
             ("[refiner]\nprompt = '''\nline3\nbad\x00ctrl'''", "line 4"),
             ('["""badkey"""]\nx = 1', "line 1"),
         ]
-        for doc, expected_line in bad_cases:
+        for doc, expected_loc in bad_cases:
             with self.subTest(doc=repr(doc)):
                 with self.assertRaises(TomlParseError) as ctx:
                     _parse_simple_toml(doc)
-                self.assertIn(expected_line, str(ctx.exception))
+                self.assertIn(expected_loc, str(ctx.exception))
 
-        with mock.patch("agent_voice_input.config._stdlib_tomllib", None):
-            self.assertEqual(parse_toml('[hotkey]\nkey = "F8"\n'), {"hotkey": {"key": "F8"}})
-            with self.assertRaises(ConfigError) as fb_ctx:
-                parse_toml('[hotkey\nkey = "F8"')
-            self.assertIn("line 1", str(fb_ctx.exception))
+        self.assertEqual(parse_toml('[hotkey]\nkey = "F8"\n'), {"hotkey": {"key": "F8"}})
+        with self.assertRaises(ConfigError) as fb_ctx:
+            parse_toml('[hotkey\nkey = "F8"')
+        self.assertIn("line 1", str(fb_ctx.exception))
+
+    def test_rejects_oversized_int_and_deep_nesting_as_toml_parse_error(self) -> None:
+        # Exceeding Python's int-to-str digit limit raises ValueError inside tomli;
+        # config_toml.loads must translate it into TomlParseError (and parse_toml into ConfigError).
+        max_digits = getattr(sys, "get_int_max_str_digits", lambda: 0)()
+        if max_digits > 0:
+            huge_int_doc = f"[hotkey]\ntap_max_ms = {'9' * (max_digits + 100)}\n"
+            with self.assertRaises(TomlParseError):
+                _parse_simple_toml(huge_int_doc)
+            with self.assertRaises(ConfigError):
+                parse_toml(huge_int_doc)
+
+        # Deeply nested arrays trigger RecursionError inside tomli; must also become TomlParseError / ConfigError.
+        depth = sys.getrecursionlimit() + 200
+        deep_doc = "a = " + ("[" * depth) + ("]" * depth) + "\n"
+        with self.assertRaises(TomlParseError):
+            _parse_simple_toml(deep_doc)
+        with self.assertRaises(ConfigError):
+            parse_toml(deep_doc)
 
 
 class ConfigAndCredentialsTests(unittest.TestCase):
+    def test_rejects_huge_integer_float_overflow_as_config_error(self) -> None:
+        huge_int = 10**400
+        max_digits = getattr(sys, "get_int_max_str_digits", lambda: 0)()
+        huge_hex_digits = max(4000, max_digits + 100)
+        huge_hex = "0x" + ("f" * huge_hex_digits)
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            cfg_dir = home / ".agent-voice-input"
+            cfg_dir.mkdir(parents=True)
+            (cfg_dir / "config.toml").write_text(
+                f"[asr]\ntimeout_sec = {huge_int}\n",
+                encoding="utf-8",
+            )
+            with self.assertRaises(ConfigError):
+                load_config(env={"HOME": str(home)}, home_dir=home)
+
+            (cfg_dir / "config.toml").write_text(
+                f"[asr]\ntimeout_sec = {huge_hex}\n",
+                encoding="utf-8",
+            )
+            with self.assertRaises(ConfigError) as hex_asr_ctx:
+                load_config(env={"HOME": str(home)}, home_dir=home)
+            self.assertIn("asr.timeout_sec", str(hex_asr_ctx.exception))
+
+            (cfg_dir / "config.toml").write_text(
+                f"[audio]\nmax_duration_sec = {huge_int}\n",
+                encoding="utf-8",
+            )
+            with self.assertRaises(ConfigError):
+                load_config(env={"HOME": str(home)}, home_dir=home)
+
+            (cfg_dir / "config.toml").write_text(
+                f"[audio]\nmax_duration_sec = {huge_hex}\n",
+                encoding="utf-8",
+            )
+            with self.assertRaises(ConfigError) as hex_dur_ctx:
+                load_config(env={"HOME": str(home)}, home_dir=home)
+            self.assertIn("audio.max_duration_sec", str(hex_dur_ctx.exception))
+
+            if max_digits > 0:
+                (cfg_dir / "config.toml").write_text(
+                    f'[hotkey]\ntap_max_ms = "{"9" * (max_digits + 100)}"\n',
+                    encoding="utf-8",
+                )
+                with self.assertRaises(ConfigError) as str_int_ctx:
+                    load_config(env={"HOME": str(home)}, home_dir=home)
+                self.assertIn("hotkey.tap_max_ms", str(str_int_ctx.exception))
+
+            (cfg_dir / "config.toml").write_text("", encoding="utf-8")
+            with self.assertRaises(ConfigError):
+                load_config(
+                    env={"HOME": str(home)},
+                    home_dir=home,
+                    cli_overrides={"audio.floor_dbfs": huge_int},
+                )
+            with self.assertRaises(ConfigError):
+                load_config(
+                    env={"HOME": str(home)},
+                    home_dir=home,
+                    cli_overrides={"audio.max_duration_sec": huge_int},
+                )
     def test_config_precedence_cli_over_file_over_default_and_ignores_ordinary_env_knobs(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             home = Path(tmp)

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import os
 import socket
 import stat
@@ -4454,6 +4455,91 @@ class KdeHotkeysAndNotificationTests(unittest.TestCase):
                             self.assertEqual(plat._probe_hotkey_label_sync(timeout_sec=1.0), "Ctrl+K, Ctrl+C")
                     finally:
                         plat.close()
+
+    def test_kde_directory_sync_error_rolls_back_created_and_overwritten_desktop_files(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            xdg_data = root / "xdg_data"
+            kga_dir = xdg_data / "kglobalaccel"
+            kga_dir.mkdir(parents=True)
+            fake_cli = root / "bin" / "agent-voice-input"
+            fake_cli.parent.mkdir(parents=True)
+            fake_cli.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            fake_cli.chmod(0o755)
+            fake_cli_v2 = root / "bin" / "agent-voice-input-v2"
+            fake_cli_v2.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            fake_cli_v2.chmod(0o755)
+            kde_env = {
+                "HOME": str(root),
+                "XDG_DATA_HOME": str(xdg_data),
+                "XDG_CURRENT_DESKTOP": "KDE",
+                "XDG_SESSION_TYPE": "wayland",
+                "PATH": "/usr/bin:/bin",
+            }
+            t_file = kga_dir / linux_env.KDE_TOGGLE_COMPONENT
+            c_file = kga_dir / linux_env.KDE_CANCEL_COMPONENT
+            orig_fsync = os.fsync
+
+            def _make_once_dir_fsync_eio() -> Any:
+                state = {"calls": 0}
+
+                def _patched_fsync(fd: int) -> None:
+                    state["calls"] += 1
+                    # 1st fsync is the temp file; 2nd fsync is the parent dir after os.replace().
+                    if state["calls"] == 2:
+                        raise OSError(errno.EIO, "simulated dir fsync failure")
+                    orig_fsync(fd)
+
+                return _patched_fsync
+
+            with (
+                mock.patch("agent_voice_input.linux_hotkeys_kde._resolve_gdbus_bin", return_value="/usr/bin/gdbus"),
+                mock.patch("agent_voice_input.linux_hotkeys_kde.time.sleep", return_value=None),
+            ):
+                # 1. Create path: os.replace() commits brand-new .desktop, then dir fsync raises
+                #    DirectorySyncError -> rollback must unlink the newly created .desktop file.
+                store = _FakeKGlobalAccelStore()
+                self.assertFalse(t_file.exists())
+                with mock.patch("os.fsync", side_effect=_make_once_dir_fsync_eio()):
+                    res_create = linux_hotkeys_kde.setup_kde_hotkeys(
+                        binding="F9", cancel_binding="Shift+F9", cli_path=fake_cli, env=kde_env, run_fn=store.run
+                    )
+                self.assertFalse(res_create["ok"])
+                self.assertIn("failed writing", res_create["error"].lower())
+                self.assertFalse(
+                    t_file.exists(),
+                    "brand-new .desktop file committed before DirectorySyncError must be removed on rollback",
+                )
+                self.assertFalse(c_file.exists())
+                self.assertEqual(list(kga_dir.glob("*.tmp")), [])
+
+                # 2. Overwrite path: seed valid v1 setup, then overwrite with v2 and fail dir fsync ->
+                #    rollback must restore original v1 .desktop content and bindings.
+                res_seed = linux_hotkeys_kde.setup_kde_hotkeys(
+                    binding="F9", cancel_binding="Shift+F9", cli_path=fake_cli, env=kde_env, run_fn=store.run
+                )
+                self.assertTrue(res_seed["ok"], res_seed)
+                old_toggle_content = t_file.read_text(encoding="utf-8")
+                old_cancel_content = c_file.read_text(encoding="utf-8")
+                self.assertIn(str(fake_cli), old_toggle_content)
+
+                with mock.patch("os.fsync", side_effect=_make_once_dir_fsync_eio()):
+                    res_overwrite = linux_hotkeys_kde.setup_kde_hotkeys(
+                        binding="F9", cancel_binding="Shift+F9", cli_path=fake_cli_v2, env=kde_env, run_fn=store.run
+                    )
+                self.assertFalse(res_overwrite["ok"])
+                self.assertIn("failed writing", res_overwrite["error"].lower())
+                self.assertEqual(
+                    t_file.read_text(encoding="utf-8"),
+                    old_toggle_content,
+                    "overwritten .desktop file committed before DirectorySyncError must be restored on rollback",
+                )
+                self.assertEqual(c_file.read_text(encoding="utf-8"), old_cancel_content)
+                self.assertNotIn(str(fake_cli_v2), t_file.read_text(encoding="utf-8"))
+                st_after = linux_hotkeys_kde.get_kde_hotkey_status(env=kde_env, run_fn=store.run)
+                self.assertTrue(st_after["configured"])
+                self.assertEqual(st_after["toggle"]["binding"], "F9")
+                self.assertEqual(st_after["cancel"]["binding"], "Shift+F9")
 
     def test_kde_r2_rollback_empty_snapshot_and_deadline_budget(self) -> None:
         with tempfile.TemporaryDirectory() as td:

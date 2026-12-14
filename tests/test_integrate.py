@@ -696,14 +696,12 @@ class TestCodexIntegration(unittest.TestCase):
                 self.assertEqual(act.action, "error", msg=f"expected error for {raw!r}")
                 self.assertEqual(cfg.read_text(encoding="utf-8"), raw)
 
-            # Simulate Python 3.10 fallback parser (_parse_simple_toml) where appending [tui] after
-            # dotted tui.* keys would not be rejected by the parser alone: must still fail closed.
-            with mock.patch("agent_voice_input.config._stdlib_tomllib", None):
-                for raw in ('tui.theme = "dark"\n', 'tui = { theme = "dark" }\n'):
-                    cfg.write_text(raw, encoding="utf-8")
-                    act = mod.apply_integrations("codex", home_dir=home, cache_dir=cache, which_fn=_no_which)[0]
-                    self.assertEqual(act.action, "error", msg=f"expected py310 fallback error for {raw!r}")
-                    self.assertEqual(cfg.read_text(encoding="utf-8"), raw)
+            # Appending [tui] after dotted tui.* or inline tui = {...} must still fail closed.
+            for raw in ('tui.theme = "dark"\n', 'tui = { theme = "dark" }\n'):
+                cfg.write_text(raw, encoding="utf-8")
+                act = mod.apply_integrations("codex", home_dir=home, cache_dir=cache, which_fn=_no_which)[0]
+                self.assertEqual(act.action, "error", msg=f"expected fail-closed error for {raw!r}")
+                self.assertEqual(cfg.read_text(encoding="utf-8"), raw)
 
             # Fail-closed uninstall cases
             bad_uninstalls = [

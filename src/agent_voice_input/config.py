@@ -1,7 +1,7 @@
 """Configuration loading, credential resolution, and secret redaction for agent-voice-input.
 
 Pure Python 3.10+ standard library implementation (no third-party dependencies).
-Uses stdlib ``tomllib`` on Python 3.11+ and falls back to ``_parse_simple_toml`` on 3.10.
+Uses vendored ``py_zerokit.toml`` (tomli 2.4.1) via ``config_toml.loads`` across all Python 3.10+ runtimes.
 """
 from __future__ import annotations
 
@@ -21,12 +21,7 @@ import sys
 from typing import Any, Callable, Iterable, Mapping, Sequence
 import urllib.parse
 
-from .config_toml import TomlParseError, _INT_RE, _parse_simple_toml
-
-try:
-    import tomllib as _stdlib_tomllib  # type: ignore[import-not-found]
-except ImportError:  # pragma: no cover - py310 import fallback when stdlib tomllib is absent
-    _stdlib_tomllib = None
+from .config_toml import TomlParseError, _INT_RE, loads as _loads_toml
 
 
 class ConfigError(ValueError):
@@ -1559,19 +1554,9 @@ def load_env_files(
 
 
 def parse_toml(text: str) -> dict[str, Any]:
-    """Parse TOML text using stdlib ``tomllib`` when available, else ``_parse_simple_toml``."""
-    if text.startswith("\ufeff"):
-        text = text[1:]
-    if _stdlib_tomllib is not None:
-        try:
-            data = _stdlib_tomllib.loads(text)
-        except Exception as exc:
-            raise ConfigError(str(exc)) from None
-        if not isinstance(data, dict):  # pragma: no cover - defensive non-table root guard
-            raise ConfigError("TOML root must be a table")
-        return data
+    """Parse TOML text via ``config_toml.loads`` (vendored ``py_zerokit.toml`` / ``tomli``)."""
     try:
-        return _parse_simple_toml(text)
+        return _loads_toml(text)
     except TomlParseError as exc:
         raise ConfigError(str(exc)) from None
 
@@ -1603,7 +1588,10 @@ def _as_int(val: Any, name: str) -> int:
     if isinstance(val, str):
         s = val.strip()
         if _INT_RE.match(s):
-            return int(s.replace("_", ""), 10)
+            try:
+                return int(s.replace("_", ""), 10)
+            except ValueError:
+                raise ConfigError(f"{name}: integer value exceeds digit limit") from None
     raise ConfigError(f"{name}: invalid integer value {val!r}")
 
 
@@ -1612,6 +1600,8 @@ def _as_float(val: Any, name: str) -> float:
         raise ConfigError(f"{name}: expected number, got boolean")
     try:
         fval = float(val)
+    except OverflowError:
+        raise ConfigError(f"{name}: numeric value out of float range") from None
     except (TypeError, ValueError):
         raise ConfigError(f"{name}: invalid float value {val!r}") from None
     if not math.isfinite(fval):
@@ -1624,6 +1614,8 @@ def _parse_max_duration_sec(val: Any, name: str = "audio.max_duration_sec") -> f
         raise ConfigError(f"{name}: expected number, got boolean")
     try:
         fval = float(val)
+    except OverflowError:
+        raise ConfigError(f"{name}: numeric value out of float range") from None
     except (TypeError, ValueError):
         raise ConfigError(f"{name}: invalid float value {val!r}") from None
     if not math.isfinite(fval) or fval < 0.0:

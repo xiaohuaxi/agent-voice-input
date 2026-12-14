@@ -121,7 +121,9 @@ def _build_fake_dists(
             f"{dist_info}/entry_points.txt",
             "[console_scripts]\nagent-voice-input = agent_voice_input._entry:main\n",
         )
-        zf.writestr(f"{dist_info}/licenses/LICENSE", "Apache-2.0\n")
+        main_license_arc = f"{dist_info}/licenses/LICENSE"
+        if main_license_arc not in omit_w:
+            zf.writestr(main_license_arc, "Apache-2.0\n")
         for arc, data in (extra_wheel_files or {}).items():
             zf.writestr(arc, data)
 
@@ -375,6 +377,25 @@ class CheckPackageTests(unittest.TestCase):
             )
             with self.assertRaises(check_package.PackageCheckError):
                 check_package.verify_distributions(repo, dist, expected_version="0.18.0")
+
+        # Reject wheel missing main project .dist-info/licenses/LICENSE even when vendored LICENSE files exist
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "repo"
+            dist = Path(td) / "dist"
+            _create_minimal_repo(repo, pyproject_ver="0.18.0", init_ver="0.18.0")
+            vendor_pkg = repo / "src" / "agent_voice_input" / "_vendor" / "py_zerokit"
+            (vendor_pkg / "_tomli").mkdir(parents=True, exist_ok=True)
+            (vendor_pkg / "LICENSE").write_text("MIT\n", encoding="utf-8")
+            (vendor_pkg / "_tomli" / "LICENSE").write_text("MIT\n", encoding="utf-8")
+            _build_fake_dists(
+                repo,
+                dist,
+                version="0.18.0",
+                omit_wheel_files={"agent_voice_input-0.18.0.dist-info/licenses/LICENSE"},
+            )
+            with self.assertRaises(check_package.PackageCheckError) as ctx:
+                check_package.verify_distributions(repo, dist, expected_version="0.18.0")
+            self.assertIn("LICENSE", str(ctx.exception))
 
         # Reject wheel version mismatch
         with tempfile.TemporaryDirectory() as td:

@@ -6,10 +6,10 @@ from pathlib import Path
 import shutil
 import stat
 import subprocess
-import tempfile
 import time
 from typing import Any, Callable, Mapping, Sequence
 
+from ._vendor.py_zerokit import atomic_io as _zerokit_atomic_io
 from .config import redact_secrets
 from .linux_env import (
     DEFAULT_KDE_CANCEL_BINDING,
@@ -163,29 +163,7 @@ def _inspect_kde_desktop_file(path: Path) -> tuple[bool, bool, str, str]:
 
 def _atomic_write_kde_desktop_file(path: Path, content: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path: Path | None = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            mode="w",
-            encoding="utf-8",
-            dir=str(path.parent),
-            prefix=f".{path.name}.",
-            suffix=".tmp",
-            delete=False,
-        ) as fh:
-            tmp_path = Path(fh.name)
-            fh.write(content)
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.chmod(tmp_path, 0o600)
-        os.replace(tmp_path, path)
-        tmp_path = None
-    finally:
-        if tmp_path is not None:
-            try:
-                tmp_path.unlink(missing_ok=True)
-            except OSError:
-                pass
+    _zerokit_atomic_io.atomic_write_text(path, content, mode=0o600)
 
 
 def _kde_query_action_list(
@@ -1190,12 +1168,17 @@ def setup_kde_hotkeys(
                 }
 
         new_content = format_kde_desktop_entry(name=friendly, exec_line=exec_line)
+        would_change = (not snap["existed"]) or (snap["old_content"] != new_content)
         try:
             _atomic_write_kde_desktop_file(dpath, new_content)
         except OSError as exc:
+            # DirectorySyncError occurs only after os.replace() has already committed the new file.
+            rolled_file_changed = would_change and isinstance(
+                exc, _zerokit_atomic_io.DirectorySyncError
+            )
             rb_err = _rollback_failed_slot(
                 comp,
-                file_changed=False,
+                file_changed=rolled_file_changed,
                 reloaded_new_exec=False,
             )
             return {
@@ -1206,7 +1189,7 @@ def setup_kde_hotkeys(
                 "conflicts": [],
                 "paths": written_paths,
             }
-        file_changed = (not snap["existed"]) or (snap["old_content"] != new_content)
+        file_changed = would_change
         written_paths.append(str(dpath))
 
         reg_id = format_gsettings_str_list([comp, "", friendly, ""])
