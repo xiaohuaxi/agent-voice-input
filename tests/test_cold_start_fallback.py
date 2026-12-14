@@ -3973,7 +3973,7 @@ class TestCommit3PositiveEvidenceAndZeroTurnHandoff(unittest.TestCase):
                 ) -> None:
                     del runtime_dir, loopback, seq_id
 
-                def stop_recording(self) -> tuple[bytes, str]:
+                def stop_recording(self, *, drain: bool = True) -> tuple[bytes, str]:
                     return wav_bytes, "pulse"
 
                 def cancel_recording(self) -> None:
@@ -3989,7 +3989,7 @@ class TestCommit3PositiveEvidenceAndZeroTurnHandoff(unittest.TestCase):
                     del text, kwargs
                     return PasteOutcome(True, True, "ok", "ghostty")
 
-                def close(self) -> None:
+                def close(self, *, deadline: float | None = None) -> None:
                     pass
 
             for run_stage2_thread in (True, False):

@@ -471,10 +471,10 @@ class TestBatch3BE3UnixSocketPathLength(unittest.TestCase):
                 self.started = False
                 self.closed = False
 
-            def start_event_listener(self, cb: object) -> None:
+            def start_event_listener(self, cb: object, *, stop_evt: object = None) -> None:
                 self.started = True
 
-            def close(self) -> None:
+            def close(self, *, deadline: float | None = None) -> None:
                 self.closed = True
 
         class _DummyAsr:

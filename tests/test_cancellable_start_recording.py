@@ -462,7 +462,7 @@ class TestWslCancellableStartRecording(unittest.TestCase):
                 # 2. Cancelled during _ensure_shim ready wait (shim started but never prints ready).
                 pid_file = tmp / "shim_wait.pid"
                 plat._shim_ready_timeout = 10.0
-                plat._build_shim_cmd = lambda: _hanging_child_cmd(pid_file)  # type: ignore[method-assign]
+                plat._build_shim_cmd = lambda *, stop_evt=None: _hanging_child_cmd(pid_file)  # type: ignore[method-assign]
                 tok = CancelToken()
                 outcome: dict[str, Any] = {}
 

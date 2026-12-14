@@ -164,7 +164,7 @@ class _DummyPlatform:
         del runtime_dir, kw
         self.starts += 1
 
-    def stop_recording(self) -> tuple[bytes, str]:
+    def stop_recording(self, *, drain: bool = True) -> tuple[bytes, str]:
         return _voiced_wav(), "pulse"
 
     def cancel_recording(self) -> None:
@@ -184,7 +184,7 @@ class _DummyPlatform:
     def switch_to_fallback_audio(self) -> bool:
         return False
 
-    def close(self) -> None:
+    def close(self, *, deadline: float | None = None) -> None:
         return None
 
 
@@ -706,9 +706,14 @@ class AppScopeAndGlobalDeliveryTests(unittest.TestCase):
         on_hotkey_held: list[object] = []
 
         def fake_shim_rpc(
-            payload: dict[str, object], timeout_sec: float = 3.0, *, allow_retry: bool = True
+            payload: dict[str, object],
+            timeout_sec: float = 3.0,
+            *,
+            allow_retry: bool = True,
+            deadline: float | None = None,
+            raise_not_sent: bool = False,
         ) -> dict[str, object]:
-            del timeout_sec, allow_retry
+            del timeout_sec, allow_retry, deadline, raise_not_sent
             sent_rpcs.append(dict(payload))
             cur_proc = str(fg_reply[0].get("process") or "WindowsTerminal.exe")
             cur_title = str(fg_reply[0].get("title") or "")
@@ -878,8 +883,14 @@ class AppScopeAndGlobalDeliveryTests(unittest.TestCase):
             flush_calls_to[0] += 1
             return False
 
-        def _fake_rpc_to(payload: dict[str, object], timeout_sec: float = 5.0) -> dict[str, object]:
-            del timeout_sec
+        def _fake_rpc_to(
+            payload: dict[str, object],
+            timeout_sec: float = 5.0,
+            *,
+            deadline: float | None = None,
+            raise_not_sent: bool = False,
+        ) -> dict[str, object]:
+            del timeout_sec, deadline, raise_not_sent
             rpcs_to.append(dict(payload))
             if payload.get("cmd") == "key_state":
                 return {"ok": True, "hotkey_held": False}
@@ -940,8 +951,16 @@ class AppScopeAndGlobalDeliveryTests(unittest.TestCase):
             plat_fl._flush_shim_events = _spy_flush  # type: ignore[method-assign]
             ks_iter = iter(ks_values)
 
-            def _rpc_fl(payload: dict[str, object], timeout_sec: float = 5.0, _it=ks_iter, _rec=paste_rpcs_fl) -> dict[str, object]:
-                del timeout_sec
+            def _rpc_fl(
+                payload: dict[str, object],
+                timeout_sec: float = 5.0,
+                *,
+                deadline: float | None = None,
+                raise_not_sent: bool = False,
+                _it=ks_iter,
+                _rec=paste_rpcs_fl,
+            ) -> dict[str, object]:
+                del timeout_sec, deadline, raise_not_sent
                 if payload.get("cmd") == "key_state":
                     return {"ok": True, "hotkey_held": next(_it, False)}
                 _rec.append(dict(payload))

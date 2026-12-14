@@ -94,7 +94,7 @@ class _MinimalPlatform:
     def __init__(self) -> None:
         self.delivered: list[str] = []
 
-    def start_event_listener(self, cb) -> None:
+    def start_event_listener(self, cb, *, stop_evt: object = None) -> None:
         del cb
 
     def get_foreground_window(self) -> ForegroundWindow:

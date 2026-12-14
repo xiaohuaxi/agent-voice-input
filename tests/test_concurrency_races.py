@@ -200,7 +200,7 @@ class _TorturePlatform:
     def set_recorder_recovered_callback(self, cb: Callable[..., Any] | None) -> None:
         self._recovered_cb = cb
 
-    def start_event_listener(self, on_hotkey_event: Callable[[dict[str, Any]], None]) -> None:
+    def start_event_listener(self, on_hotkey_event: Callable[[dict[str, Any]], None], *, stop_evt: object = None) -> None:
         self._on_event = on_hotkey_event
 
     def is_allowed_terminal(self, window: ForegroundWindow) -> bool:
@@ -295,7 +295,7 @@ class _TorturePlatform:
             self.delivered.append((seq_id, text))
         return PasteOutcome(True, True, "pasted", "WindowsTerminal.exe", used_clipboard_paste=True)
 
-    def close(self) -> None:
+    def close(self, *, deadline: float | None = None) -> None:
         self.closed = True
 
 
@@ -1736,7 +1736,7 @@ class TestBatch1BConcurrencyFixes(unittest.TestCase):
                     self.env = {}
                     self._init_shim_bridge()
 
-                def _build_shim_cmd(self) -> list[str] | None:
+                def _build_shim_cmd(self, *, stop_evt: object = None) -> list[str] | None:
                     return None
 
                 def stop_recording(self, *, drain: bool = True) -> tuple[bytes, str]:
@@ -1770,7 +1770,7 @@ class TestBatch1BConcurrencyFixes(unittest.TestCase):
                         bg_count=bg_count,
                     )
 
-                def close(self) -> None:
+                def close(self, *, deadline: float | None = None) -> None:
                     JsonlShimMixin.close(self)
 
             plat = _OrderAndNonBlockingHudPlatform(self.speech_wav)
@@ -1779,7 +1779,7 @@ class TestBatch1BConcurrencyFixes(unittest.TestCase):
             plat._spawned_shim = proc  # type: ignore[assignment]
             plat._spawned_ready = True
             plat._ready.set()
-            plat._ensure_shim = lambda *, ignore_cooldown=False: True  # type: ignore[method-assign]
+            plat._ensure_shim = lambda *, ignore_cooldown=False, stop_evt=None, deadline=None, cancel_token=None: True  # type: ignore[method-assign]
             tracker = SessionTracker(env={"HOME": td}, runtime_dir=rt, proc_root=empty_proc)
             daemon = VoiceInputDaemon(
                 cfg,
@@ -2063,7 +2063,7 @@ class TestBatch1BConcurrencyFixes(unittest.TestCase):
                 self.env = {}
                 self._init_shim_bridge()
 
-            def _build_shim_cmd(self) -> list[str] | None:
+            def _build_shim_cmd(self, *, stop_evt: object = None) -> list[str] | None:
                 return None
 
         r_fd, w_fd = os.pipe()
@@ -2103,7 +2103,7 @@ class TestBatch1BConcurrencyFixes(unittest.TestCase):
             bridge._spawned_shim = proc  # type: ignore[assignment]
             bridge._spawned_ready = True
             bridge._ready.set()
-            bridge._ensure_shim = lambda *, ignore_cooldown=False: True  # type: ignore[method-assign]
+            bridge._ensure_shim = lambda *, ignore_cooldown=False, stop_evt=None, deadline=None, cancel_token=None: True  # type: ignore[method-assign]
 
             # 4a. _shim_rpc(..., timeout_sec=0.05) MUST time out promptly with write_status='not_sent' (0 bytes)
             # and keep the healthy shim alive!
@@ -2285,7 +2285,7 @@ class TestBatch1BConcurrencyFixes(unittest.TestCase):
                 self.env = {}
                 self._init_shim_bridge()
 
-            def _build_shim_cmd(self) -> list[str] | None:
+            def _build_shim_cmd(self, *, stop_evt: object = None) -> list[str] | None:
                 return None
 
         r_fd, w_fd = os.pipe()
@@ -2331,7 +2331,7 @@ class TestBatch1BConcurrencyFixes(unittest.TestCase):
             bridge._spawned_ready = True
             bridge._on_event = lambda _e: None
             bridge._ready.set()
-            bridge._ensure_shim = lambda *, ignore_cooldown=False: True  # type: ignore[method-assign]
+            bridge._ensure_shim = lambda *, ignore_cooldown=False, stop_evt=None, deadline=None, cancel_token=None: True  # type: ignore[method-assign]
             bridge._schedule_respawn_if_needed = lambda: respawn_calls.__setitem__(0, respawn_calls[0] + 1)  # type: ignore[method-assign]
 
             writer = bridge._current_shim_writer()
@@ -2572,7 +2572,7 @@ class TestBatch1BConcurrencyFixes(unittest.TestCase):
                 self.env = {}
                 self._init_shim_bridge()
 
-            def _build_shim_cmd(self) -> list[str] | None:
+            def _build_shim_cmd(self, *, stop_evt: object = None) -> list[str] | None:
                 return None
 
         r_fd, w_fd = os.pipe()
@@ -2612,7 +2612,7 @@ class TestBatch1BConcurrencyFixes(unittest.TestCase):
             bridge._spawned_shim = proc  # type: ignore[assignment]
             bridge._spawned_ready = True
             bridge._ready.set()
-            bridge._ensure_shim = lambda *, ignore_cooldown=False: True  # type: ignore[method-assign]
+            bridge._ensure_shim = lambda *, ignore_cooldown=False, stop_evt=None, deadline=None, cancel_token=None: True  # type: ignore[method-assign]
 
             # 1) On a full pipe, cleanup command times out cleanly with 'not_sent' (0 bytes written).
             status_full = bridge._write_shim_command(
@@ -3063,7 +3063,7 @@ class TestBatch1BConcurrencyFixes(unittest.TestCase):
                 self.env = {}
                 self._init_shim_bridge()
 
-            def _build_shim_cmd(self) -> list[str] | None:
+            def _build_shim_cmd(self, *, stop_evt: object = None) -> list[str] | None:
                 return None
 
         r_fd, w_fd = os.pipe()
@@ -3104,7 +3104,7 @@ class TestBatch1BConcurrencyFixes(unittest.TestCase):
             bridge._spawned_shim = proc  # type: ignore[assignment]
             bridge._spawned_ready = True
             bridge._ready.set()
-            bridge._ensure_shim = lambda *, ignore_cooldown=False: True  # type: ignore[method-assign]
+            bridge._ensure_shim = lambda *, ignore_cooldown=False, stop_evt=None, deadline=None, cancel_token=None: True  # type: ignore[method-assign]
 
             t0 = time.monotonic()
             # 1st HUD enters the writer and waits on the full pipe; enqueue critical copied toast,
@@ -3242,7 +3242,7 @@ class TestBatch1BConcurrencyFixes(unittest.TestCase):
                 plat._spawned_ready = True
                 plat._on_event = lambda _e: None
                 plat._ready.set()
-                plat._ensure_shim = lambda *, ignore_cooldown=False: True  # type: ignore[method-assign]
+                plat._ensure_shim = lambda *, ignore_cooldown=False, stop_evt=None, deadline=None, cancel_token=None: True  # type: ignore[method-assign]
                 plat._schedule_respawn_if_needed = (  # type: ignore[method-assign]
                     lambda: respawn_calls.__setitem__(0, respawn_calls[0] + 1)
                 )
@@ -3253,8 +3253,10 @@ class TestBatch1BConcurrencyFixes(unittest.TestCase):
                     *,
                     allow_retry: bool = True,
                     target_writer: Any = None,
+                    cancel_token: Any = None,
+                    on_sent: Any = None,
                 ) -> dict[str, Any] | None:
-                    del payload, timeout_sec, allow_retry, target_writer
+                    del payload, timeout_sec, allow_retry, target_writer, cancel_token, on_sent
                     # Simulate rec_start fully written, reply timed out (queue.Empty), while stdin pipe is now full
                     # so subsequent rec_stop(discard=True) times out with 'not_sent'.
                     raise queue.Empty()
@@ -3447,7 +3449,7 @@ class TestBatch1BConcurrencyFixes(unittest.TestCase):
                 plat._spawned_ready = True
                 plat._on_event = lambda _e: None
                 plat._ready.set()
-                plat._ensure_shim = lambda *, ignore_cooldown=False: True  # type: ignore[method-assign]
+                plat._ensure_shim = lambda *, ignore_cooldown=False, stop_evt=None, deadline=None, cancel_token=None: True  # type: ignore[method-assign]
 
                 orig_rpc = plat._shim_rpc
 
@@ -3457,12 +3459,16 @@ class TestBatch1BConcurrencyFixes(unittest.TestCase):
                     *,
                     allow_retry: bool = True,
                     target_writer: Any = None,
+                    cancel_token: Any = None,
+                    on_sent: Any = None,
                 ) -> dict[str, Any] | None:
                     return orig_rpc(
                         payload,
                         timeout_sec=0.04,
                         allow_retry=allow_retry,
                         target_writer=target_writer,
+                        cancel_token=cancel_token,
+                        on_sent=on_sent,
                     )
 
                 plat._shim_rpc = _short_timeout_rpc  # type: ignore[method-assign]
@@ -3673,7 +3679,7 @@ class TestBatch1BConcurrencyFixes(unittest.TestCase):
                 self.env = {}
                 self._init_shim_bridge()
 
-            def _build_shim_cmd(self) -> list[str] | None:
+            def _build_shim_cmd(self, *, stop_evt: object = None) -> list[str] | None:
                 return None
 
         r_fd, w_fd = os.pipe()
@@ -3872,7 +3878,7 @@ class TestBatch1BConcurrencyFixes(unittest.TestCase):
                 plat._spawned_shim = proc_a  # type: ignore[assignment]
                 plat._spawned_ready = True
                 plat._ready.set()
-                plat._ensure_shim = lambda *, ignore_cooldown=False: True  # type: ignore[method-assign]
+                plat._ensure_shim = lambda *, ignore_cooldown=False, stop_evt=None, deadline=None, cancel_token=None: True  # type: ignore[method-assign]
 
                 # Swap plat._shim -> proc_b right after start_recording pins writer_a!
                 orig_cur_writer = plat._current_shim_writer
@@ -3897,12 +3903,16 @@ class TestBatch1BConcurrencyFixes(unittest.TestCase):
                     *,
                     allow_retry: bool = True,
                     target_writer: Any = None,
+                    cancel_token: Any = None,
+                    on_sent: Any = None,
                 ) -> dict[str, Any] | None:
                     return orig_rpc(
                         payload,
                         timeout_sec=0.05,
                         allow_retry=allow_retry,
                         target_writer=target_writer,
+                        cancel_token=cancel_token,
+                        on_sent=on_sent,
                     )
 
                 plat._current_shim_writer = _swap_after_pick  # type: ignore[method-assign]
@@ -3964,7 +3974,7 @@ class TestBatch1BConcurrencyFixes(unittest.TestCase):
                 self.env = {}
                 self._init_shim_bridge()
 
-            def _build_shim_cmd(self) -> list[str] | None:
+            def _build_shim_cmd(self, *, stop_evt: object = None) -> list[str] | None:
                 return ["/fake/slow-shim"]
 
         bridge = _SlowRespawnBridge()
@@ -4136,7 +4146,7 @@ class TestBatch1BConcurrencyFixes(unittest.TestCase):
                 self.env = {}
                 self._init_shim_bridge()
 
-            def _build_shim_cmd(self) -> list[str] | None:
+            def _build_shim_cmd(self, *, stop_evt: object = None) -> list[str] | None:
                 return None
 
         r_fd, w_fd = os.pipe()
@@ -4243,7 +4253,7 @@ class TestBatch1BConcurrencyFixes(unittest.TestCase):
                 self.env = {}
                 self._init_shim_bridge()
 
-            def _build_shim_cmd(self) -> list[str] | None:
+            def _build_shim_cmd(self, *, stop_evt: object = None) -> list[str] | None:
                 return ["/fake/r7-shim"]
 
         # Part 1: _ensure_shim() holding _shim_lock inside Popen() for 350ms -> hud('hide') returns <50ms.

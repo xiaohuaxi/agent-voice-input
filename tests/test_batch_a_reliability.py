@@ -190,10 +190,10 @@ class _StubPlatform:
     def beep(self, kind: str) -> None:
         self.beeps.append(kind)
 
-    def start_event_listener(self, cb: object) -> None:
+    def start_event_listener(self, cb: object, *, stop_evt: object = None) -> None:
         del cb
 
-    def close(self) -> None:
+    def close(self, *, deadline: float | None = None) -> None:
         pass
 
 

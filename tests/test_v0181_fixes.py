@@ -1527,7 +1527,7 @@ class TestPreStopHudBoundariesV0181(unittest.TestCase):
             def switch_to_fallback_audio(self) -> bool:
                 return False
 
-            def close(self) -> None:
+            def close(self, *, deadline: float | None = None) -> None:
                 pass
 
         class _FakeAsr:
@@ -1816,7 +1816,7 @@ class TestPreStopHudBoundariesV0181(unittest.TestCase):
                 def switch_to_fallback_audio(self) -> bool:
                     return False
 
-                def close(self) -> None:
+                def close(self, *, deadline: float | None = None) -> None:
                     pass
 
             class _SyncAsr:
@@ -1949,7 +1949,7 @@ class TestPreStopHudBoundariesV0181(unittest.TestCase):
                 def switch_to_fallback_audio(self) -> bool:
                     return False
 
-                def close(self) -> None:
+                def close(self, *, deadline: float | None = None) -> None:
                     pass
 
             class _SyncAsr:

@@ -1578,11 +1578,6 @@ class LinuxPlatform:
         if self._tmux_probe_fn is not None:
             try:
                 return self._tmux_probe_fn(tmux_socket=tmux_socket, timeout_sec=to)
-            except TypeError:
-                try:
-                    return self._tmux_probe_fn()
-                except Exception:
-                    return TmuxServerSnapshot()
             except Exception:
                 return TmuxServerSnapshot()
         return probe_tmux_snapshot(

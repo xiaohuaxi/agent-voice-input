@@ -147,7 +147,6 @@ from .hud import (
 )
 from .platform_common import (
     ForegroundWindow,
-    JsonlShimMixin,
     MicrophoneUnavailableError,
     NoMicrophoneError,
     PasteOutcome,
@@ -1148,10 +1147,7 @@ class VoiceInputDaemon:
         self._dismiss_initial_silence_toast(cur_seq)
         stop_perm_exc: MicrophoneUnavailableError | None = None
         try:
-            try:
-                raw_wav, src_used = self.platform.stop_recording(drain=False)
-            except TypeError:
-                raw_wav, src_used = self.platform.stop_recording()
+            raw_wav, src_used = self.platform.stop_recording(drain=False)
         except MicrophoneUnavailableError as exc:
             raw_wav = bytes(getattr(exc, "_raw_wav", b"") or b"")
             src_used = str(getattr(exc, "_audio_source", "") or "")
@@ -1504,11 +1500,7 @@ class VoiceInputDaemon:
             capture_lw = getattr(self.platform, "capture_lightweight_origin", None)
             if callable(capture_lw):
                 sampled = capture_lw(deadline=dl, cancel_token=cancel_token)
-            elif (
-                isinstance(self.platform, WslPlatform)
-                and getattr(getattr(self.platform, "get_foreground_window", None), "__func__", None)
-                is WslPlatform.get_foreground_window
-            ):
+            elif isinstance(self.platform, WslPlatform):
                 sampled = self.platform.get_foreground_window(
                     deadline=dl,
                     cancel_token=cancel_token,
@@ -4251,17 +4243,9 @@ class VoiceInputDaemon:
             write_daemon_pid_file(self.pid_path)
             if self._stop_evt.is_set() or sig_stop.is_set():
                 return
-            start_listener = self.platform.start_event_listener
-            if getattr(start_listener, "__func__", None) in (
-                JsonlShimMixin.start_event_listener,
-                LinuxPlatform.start_event_listener,
-            ):
-                start_listener(self._on_platform_event_async, stop_evt=self._stop_evt)
-            else:
-                try:
-                    start_listener(self._on_platform_event_async, stop_evt=self._stop_evt)
-                except TypeError:
-                    start_listener(self._on_platform_event_async)
+            self.platform.start_event_listener(
+                self._on_platform_event_async, stop_evt=self._stop_evt
+            )
             if self._stop_evt.is_set() or sig_stop.is_set():
                 return
             srv.bind(str(self.sock_path)); os.chmod(self.sock_path, 0o600); srv.listen(8); srv.settimeout(0.3)
@@ -4317,15 +4301,7 @@ class VoiceInputDaemon:
             self._archive_threads = {t for t in self._archive_threads if t.is_alive()}
 
     def _close_platform(self, close_deadline: float) -> None:
-        close_fn = self.platform.close
-        try:
-            close_fn(deadline=close_deadline)
-        except TypeError as exc:
-            msg = str(exc)
-            if "deadline" in msg or "unexpected keyword argument" in msg:
-                close_fn()
-            else:
-                raise
+        self.platform.close(deadline=close_deadline)
 
     def close(self) -> None:
         try:

@@ -762,7 +762,7 @@ class RemoteSshLoopbackE2ETests(unittest.TestCase):
             def set_recorder_recovered_callback(self, cb: Callable[..., Any] | None) -> None:
                 del cb
 
-            def start_event_listener(self, on_hotkey_event: Callable[[dict[str, Any]], None]) -> None:
+            def start_event_listener(self, on_hotkey_event: Callable[[dict[str, Any]], None], *, stop_evt: object = None) -> None:
                 del on_hotkey_event
 
             def is_allowed_terminal(self, window: ForegroundWindow) -> bool:
@@ -805,7 +805,7 @@ class RemoteSshLoopbackE2ETests(unittest.TestCase):
                 deliveries.append(text)
                 return PasteOutcome(True, True, "pasted", remote_win.process, used_clipboard_paste=True)
 
-            def close(self) -> None:
+            def close(self, *, deadline: float | None = None) -> None:
                 pass
 
         host_cfg = RemoteHostConfig(

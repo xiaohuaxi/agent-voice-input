@@ -353,7 +353,7 @@ class _FakeVoicePlatform:
         self.pasted.append(text)
         return PasteOutcome(True, True, "ok", "WindowsTerminal.exe")
 
-    def close(self) -> None:
+    def close(self, *, deadline: float | None = None) -> None:
         pass
 
 

@@ -1899,13 +1899,13 @@ class PowerResumeAndDaemonLogRotationTests(unittest.TestCase):
             def __init__(self) -> None:
                 self.hud_calls: list[tuple[str, str]] = []
 
-            def start_event_listener(self, cb: object) -> None:
+            def start_event_listener(self, cb: object, *, stop_evt: object = None) -> None:
                 self._cb = cb
 
             def hud(self, state: str, text: str = "", *_a: object, **_kw: object) -> None:
                 self.hud_calls.append((state, text))
 
-            def close(self) -> None:
+            def close(self, *, deadline: float | None = None) -> None:
                 pass
 
         class _DummyRefiner(BaseRefiner):
@@ -1989,7 +1989,7 @@ class PowerResumeAndDaemonLogRotationTests(unittest.TestCase):
                 self.hud_calls: list[tuple[str, str]] = []
                 self.last_audio_error = ""
 
-            def start_event_listener(self, cb: object) -> None:
+            def start_event_listener(self, cb: object, *, stop_evt: object = None) -> None:
                 self._cb = cb
 
             def is_allowed_terminal(self, window: ForegroundWindow) -> bool:
@@ -2019,7 +2019,7 @@ class PowerResumeAndDaemonLogRotationTests(unittest.TestCase):
             def hud(self, state: str, text: str = "", *_a: object, **_kw: object) -> None:
                 self.hud_calls.append((state, text))
 
-            def close(self) -> None:
+            def close(self, *, deadline: float | None = None) -> None:
                 pass
 
         with tempfile.TemporaryDirectory() as td:

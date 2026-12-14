@@ -259,7 +259,7 @@ class _MinimalFakePlatform:
     def shim_health(self):
         return True, ""
 
-    def close(self):
+    def close(self, *, deadline: float | None = None):
         pass
 
 

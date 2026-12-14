@@ -180,7 +180,7 @@ class _FakePlatform:
     def set_recorder_recovered_callback(self, cb) -> None:
         self._rec_cb = cb
 
-    def start_event_listener(self, cb) -> None:
+    def start_event_listener(self, cb, *, stop_evt: object = None) -> None:
         self._hk_cb = cb
 
     def is_allowed_terminal(self, win: ForegroundWindow) -> bool:
@@ -213,7 +213,7 @@ class _FakePlatform:
         self.pasted_texts.append(text)
         return PasteOutcome(True, True, "ok", "Ghostty", False)
 
-    def close(self) -> None:
+    def close(self, *, deadline: float | None = None) -> None:
         pass
 
 

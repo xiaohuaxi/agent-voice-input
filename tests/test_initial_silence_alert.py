@@ -104,7 +104,7 @@ class _FakeDaemonPlatform:
         del text, seq_id, target_hwnd, kwargs
         return PasteOutcome(pasted=True, clipboard=False, reason="ok", fg_process="Ghostty")
 
-    def close(self) -> None:
+    def close(self, *, deadline: float | None = None) -> None:
         self.recording = False
 
 
@@ -538,7 +538,7 @@ class TestPlatformSilenceRouting(unittest.TestCase):
             sent_reqs: list[dict[str, object]] = []
             try:
                 with (
-                    mock.patch.object(plat, "_call_ensure_shim", return_value=True),
+                    mock.patch.object(plat, "_ensure_shim", return_value=True),
                     mock.patch.object(plat, "_current_shim_writer", return_value=object()),
                     mock.patch.object(
                         plat,
@@ -624,7 +624,7 @@ class TestPlatformSilenceRouting(unittest.TestCase):
                     return {"ok": True}
 
                 with (
-                    mock.patch.object(plat, "_call_ensure_shim", return_value=True),
+                    mock.patch.object(plat, "_ensure_shim", return_value=True),
                     mock.patch.object(plat, "_current_shim_writer", return_value=object()),
                     mock.patch.object(plat, "_shim_rpc", side_effect=_rpc_emit_silent),
                 ):
@@ -642,7 +642,7 @@ class TestPlatformSilenceRouting(unittest.TestCase):
                     return {"ok": True}
 
                 with (
-                    mock.patch.object(plat, "_call_ensure_shim", return_value=True),
+                    mock.patch.object(plat, "_ensure_shim", return_value=True),
                     mock.patch.object(plat, "_current_shim_writer", return_value=object()),
                     mock.patch.object(plat, "_shim_rpc", side_effect=_rpc_emit_silent_then_active),
                 ):

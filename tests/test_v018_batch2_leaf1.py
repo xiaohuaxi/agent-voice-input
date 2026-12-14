@@ -90,7 +90,7 @@ class _DummyPlatform:
         if self._fail_start is not None:
             raise self._fail_start
 
-    def stop_recording(self) -> tuple[bytes, str]:
+    def stop_recording(self, *, drain: bool = True) -> tuple[bytes, str]:
         return b"", "avfoundation"
 
     def cancel_recording(self) -> None:
@@ -105,7 +105,7 @@ class _DummyPlatform:
     def beep(self, kind: str) -> None:
         return None
 
-    def close(self) -> None:
+    def close(self, *, deadline: float | None = None) -> None:
         return None
 
     def set_recorder_lost_callback(self, cb: object) -> None:

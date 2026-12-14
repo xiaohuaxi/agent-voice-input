@@ -95,7 +95,7 @@ class _DummyPlatform:
         self.closed = False
         self.deliver_calls: list[str] = []
 
-    def start_event_listener(self, cb: object) -> None:
+    def start_event_listener(self, cb: object, *, stop_evt: object = None) -> None:
         del cb
 
     def get_foreground_window(self) -> ForegroundWindow:
@@ -112,7 +112,7 @@ class _DummyPlatform:
     def beep(self, kind: str) -> None:
         del kind
 
-    def close(self) -> None:
+    def close(self, *, deadline: float | None = None) -> None:
         self.closed = True
 
 

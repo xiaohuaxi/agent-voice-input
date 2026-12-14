@@ -105,7 +105,7 @@ class _FakePlatform:
     def beep(self, kind: str) -> None:
         self.beeps.append(kind)
 
-    def close(self) -> None:
+    def close(self, *, deadline: float | None = None) -> None:
         return None
 
 

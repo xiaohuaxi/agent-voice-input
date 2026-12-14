@@ -444,7 +444,7 @@ class StartStatusDriftAndHelpTests(unittest.TestCase):
             class _MinPlat:
                 _shim_disabled = False
                 last_shim_error = ""
-                def close(self) -> None:
+                def close(self, *, deadline: float | None = None) -> None:
                     pass
             d_freeze = VoiceInputDaemon(
                 Config(), env=env_d, runtime_dir=rt, platform=_MinPlat(), refiner=NoopRefiner()

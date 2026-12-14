@@ -97,7 +97,7 @@ class _ScriptedPlatform:
     def set_recorder_recovered_callback(self, cb: Callable[..., Any] | None) -> None:
         self._recovered_cb = cb
 
-    def start_event_listener(self, on_hotkey_event: Callable[[dict[str, Any]], None]) -> None:
+    def start_event_listener(self, on_hotkey_event: Callable[[dict[str, Any]], None], *, stop_evt: object = None) -> None:
         self._on_event = on_hotkey_event
 
     def is_allowed_terminal(self, window: ForegroundWindow) -> bool:
@@ -175,7 +175,7 @@ class _ScriptedPlatform:
                 os.fsync(fh.fileno())
         return PasteOutcome(True, True, "pasted", "WindowsTerminal.exe", used_clipboard_paste=True)
 
-    def close(self) -> None:
+    def close(self, *, deadline: float | None = None) -> None:
         pass
 
 
@@ -635,7 +635,8 @@ if _SYNC:
         def set_recorder_recovered_callback(self, cb):
             self._recovered_cb = cb
 
-        def start_event_listener(self, on_hotkey_event):
+        def start_event_listener(self, on_hotkey_event, *, stop_evt=None):
+            del stop_evt
             self._on_event = on_hotkey_event
 
         def is_allowed_terminal(self, window):
@@ -670,7 +671,8 @@ if _SYNC:
             del text, seq_id, target_hwnd, kwargs
             return PasteOutcome(True, True, "pasted", "WindowsTerminal.exe", used_clipboard_paste=True)
 
-        def close(self):
+        def close(self, *, deadline=None):
+            del deadline
             pass
 
     def _fake_create_platform(cfg, *, env=None):

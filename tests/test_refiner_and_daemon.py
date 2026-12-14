@@ -409,7 +409,7 @@ class _FakePlatform:
         self.switched = 0
         self.listener = None
 
-    def start_event_listener(self, cb):
+    def start_event_listener(self, cb, *, stop_evt: object = None):
         self.listener = cb
 
     def get_foreground_window(self) -> ForegroundWindow:
@@ -425,7 +425,7 @@ class _FakePlatform:
     def start_recording(self, runtime_dir: Path, *, loopback: bool = False, seq_id: int | None = None, cancel_token: Any = None) -> None:
         return None
 
-    def stop_recording(self) -> tuple[bytes, str]:
+    def stop_recording(self, *, drain: bool = True) -> tuple[bytes, str]:
         return self.wav_bytes, self.source
 
     def cancel_recording(self) -> None:
@@ -459,7 +459,7 @@ class _FakePlatform:
         self.deliveries.append((text, seq_id, target_hwnd))
         return self.paste_outcome
 
-    def close(self) -> None:
+    def close(self, *, deadline: float | None = None) -> None:
         return None
 
 
@@ -2104,7 +2104,7 @@ class DaemonStateMachineAndSocketTests(unittest.TestCase):
             def start_recording(self, runtime_dir: Path, *, loopback: bool = False, seq_id: int | None = None, cancel_token: Any = None) -> None:
                 ops.append("start_rec")
 
-            def stop_recording(self) -> tuple[bytes, str]:
+            def stop_recording(self, *, drain: bool = True) -> tuple[bytes, str]:
                 ops.append("stop_rec")
                 return self.wav_bytes, self.source
 
@@ -2196,7 +2196,7 @@ class DaemonStateMachineAndSocketTests(unittest.TestCase):
                 drain_ops.append("start_rec")
                 start_rec_evt.set()
 
-            def stop_recording(self) -> tuple[bytes, str]:
+            def stop_recording(self, *, drain: bool = True) -> tuple[bytes, str]:
                 drain_ops.append("stop_rec_enter")
                 in_drain.set()
                 release_drain.wait(timeout=2.0)
@@ -3233,7 +3233,8 @@ class DaemonStateMachineAndSocketTests(unittest.TestCase):
             wplat = WslPlatform(Config(), env={})
             wplat._use_winmm = True
             wsl_rpc_calls: list[dict[str, object]] = []
-            wplat._ensure_shim = lambda *, ignore_cooldown=False: True  # type: ignore[method-assign]
+            wplat._ensure_shim = lambda *, ignore_cooldown=False, stop_evt=None, deadline=None, cancel_token=None: True  # type: ignore[method-assign]
+            wplat._current_shim_writer = lambda: object()  # type: ignore[method-assign]
             wplat._shim_rpc = lambda req, timeout_sec=4.0, **_kw: (wsl_rpc_calls.append(req) or {"ok": False, "rec_error": "wasapi_endpoint_hr_0x80070490"})  # type: ignore[method-assign]
             wplat._ff_rec = FfmpegWavRecorder(
                 cmd_factory=lambda _f, _s: (_ for _ in ()).throw(AssertionError("must not fall back to host PulseAudio"))
@@ -3464,7 +3465,7 @@ class DaemonStateMachineAndSocketTests(unittest.TestCase):
                     raise start_exc[0]
                 rec_active[0] = True
 
-            def stop_recording(self) -> tuple[bytes, str]:
+            def stop_recording(self, *, drain: bool = True) -> tuple[bytes, str]:
                 rec_active[0] = False
                 if stop_exc[0] is not None:
                     raise stop_exc[0]
@@ -3771,7 +3772,8 @@ class DaemonStateMachineAndSocketTests(unittest.TestCase):
                     return {"ok": True}
                 return {"ok": True}
 
-            wplat_race._ensure_shim = lambda *, ignore_cooldown=False: True  # type: ignore[method-assign]
+            wplat_race._ensure_shim = lambda *, ignore_cooldown=False, stop_evt=None, deadline=None, cancel_token=None: True  # type: ignore[method-assign]
+            wplat_race._current_shim_writer = lambda: object()  # type: ignore[method-assign]
             wplat_race._shim_rpc = _racing_rpc  # type: ignore[method-assign]
             wplat_race.start_recording(rt, seq_id=1)
             self.assertEqual(seen_rec_gens, [1])
@@ -3782,14 +3784,15 @@ class DaemonStateMachineAndSocketTests(unittest.TestCase):
             # Stale queued Windows rec_lost / rec_recovered from rec_gen=1 must NEVER stop a newly started session!
             wplat_stale = WslPlatform(Config(audio=AudioConfig(wsl_source="wasapi")), env={"HOME": td})
             stale_gens: list[int] = []
-            wplat_stale._ensure_shim = lambda *, ignore_cooldown=False: True  # type: ignore[method-assign]
+            wplat_stale._ensure_shim = lambda *, ignore_cooldown=False, stop_evt=None, deadline=None, cancel_token=None: True  # type: ignore[method-assign]
+            wplat_stale._current_shim_writer = lambda: object()  # type: ignore[method-assign]
             wplat_stale._shim_rpc = lambda payload, timeout_sec=4.0, **kw: (  # type: ignore[method-assign]
                 (stale_gens.append(int(payload.get("rec_gen") or 0)) or {"ok": True})
                 if payload.get("cmd") == "rec_start"
                 else {"ok": True}
             )
             wplat_stale.is_allowed_terminal = lambda _w: True  # type: ignore[method-assign]
-            wplat_stale.get_foreground_window = lambda: ForegroundWindow(1, "WindowsTerminal", "codex")  # type: ignore[method-assign]
+            wplat_stale.get_foreground_window = lambda *, deadline=None, cancel_token=None: ForegroundWindow(1, "WindowsTerminal", "codex")  # type: ignore[method-assign]
             wplat_stale.hud = lambda *a, **k: None  # type: ignore[method-assign]
             wplat_stale.beep = lambda *a, **k: None  # type: ignore[method-assign]
             daemon_w = VoiceInputDaemon(
@@ -4757,7 +4760,15 @@ class SerialPipelineAndPasteBoundaryTests(unittest.TestCase):
             ]
         )
 
-        def fake_rpc(payload: dict[str, object], timeout_sec: float = 3.0, *, allow_retry: bool = True) -> dict[str, object]:
+        def fake_rpc(
+            payload: dict[str, object],
+            timeout_sec: float = 3.0,
+            *,
+            allow_retry: bool = True,
+            deadline: float | None = None,
+            raise_not_sent: bool = False,
+        ) -> dict[str, object]:
+            del timeout_sec, deadline, raise_not_sent
             rpc_calls.append((dict(payload), allow_retry))
             if payload.get("cmd") == "key_state":
                 return next(ks_replies)
@@ -4788,7 +4799,15 @@ class SerialPipelineAndPasteBoundaryTests(unittest.TestCase):
         ks_drift = iter([{"ok": True, "hotkey_held": True}, {"ok": True, "hotkey_held": False}])
         drift_rpcs: list[dict[str, object]] = []
 
-        def fake_rpc_drift(payload: dict[str, object], timeout_sec: float = 3.0, *, allow_retry: bool = True) -> dict[str, object]:
+        def fake_rpc_drift(
+            payload: dict[str, object],
+            timeout_sec: float = 3.0,
+            *,
+            allow_retry: bool = True,
+            deadline: float | None = None,
+            raise_not_sent: bool = False,
+        ) -> dict[str, object]:
+            del timeout_sec, allow_retry, deadline, raise_not_sent
             drift_rpcs.append(dict(payload))
             if payload.get("cmd") == "key_state":
                 return next(ks_drift)
@@ -4812,7 +4831,15 @@ class SerialPipelineAndPasteBoundaryTests(unittest.TestCase):
         plat._paste_hold_timeout_sec = 0.08
         timeout_rpcs: list[dict[str, object]] = []
 
-        def fake_held_forever(payload: dict[str, object], timeout_sec: float = 3.0, *, allow_retry: bool = True) -> dict[str, object]:
+        def fake_held_forever(
+            payload: dict[str, object],
+            timeout_sec: float = 3.0,
+            *,
+            allow_retry: bool = True,
+            deadline: float | None = None,
+            raise_not_sent: bool = False,
+        ) -> dict[str, object]:
+            del timeout_sec, allow_retry, deadline, raise_not_sent
             timeout_rpcs.append(dict(payload))
             if payload.get("cmd") == "key_state":
                 return {"ok": True, "hotkey_held": True}
@@ -4841,7 +4868,15 @@ class SerialPipelineAndPasteBoundaryTests(unittest.TestCase):
         plat._paste_hold_timeout_sec = 2.0
         single_rpc_calls: list[dict[str, object]] = []
 
-        def fake_paste_hotkey_held(payload: dict[str, object], timeout_sec: float = 3.0, *, allow_retry: bool = True) -> dict[str, object]:
+        def fake_paste_hotkey_held(
+            payload: dict[str, object],
+            timeout_sec: float = 3.0,
+            *,
+            allow_retry: bool = True,
+            deadline: float | None = None,
+            raise_not_sent: bool = False,
+        ) -> dict[str, object]:
+            del timeout_sec, allow_retry, deadline, raise_not_sent
             single_rpc_calls.append(dict(payload))
             if payload.get("cmd") == "key_state":
                 return {"ok": True, "hotkey_held": False}
@@ -4875,7 +4910,16 @@ class SerialPipelineAndPasteBoundaryTests(unittest.TestCase):
         ):
             seen_bad: list[dict[str, object]] = []
 
-            def _wrap_bad(payload: dict[str, object], timeout_sec: float = 3.0, *, allow_retry: bool = True, _fn=bad_rpc) -> dict[str, object]:
+            def _wrap_bad(
+                payload: dict[str, object],
+                timeout_sec: float = 3.0,
+                *,
+                allow_retry: bool = True,
+                deadline: float | None = None,
+                raise_not_sent: bool = False,
+                _fn=bad_rpc,
+            ) -> dict[str, object]:
+                del deadline, raise_not_sent
                 seen_bad.append(dict(payload))
                 return _fn(payload, timeout_sec=timeout_sec, allow_retry=allow_retry)
 
@@ -4894,7 +4938,15 @@ class SerialPipelineAndPasteBoundaryTests(unittest.TestCase):
         #     and reports pre-paste reason key_state_unavailable rather than shim_paste_unconfirmed.
         seen_ks_fail: list[dict[str, object]] = []
 
-        def _ks_all_timeout(payload: dict[str, object], timeout_sec: float = 3.0, *, allow_retry: bool = True) -> dict[str, object]:
+        def _ks_all_timeout(
+            payload: dict[str, object],
+            timeout_sec: float = 3.0,
+            *,
+            allow_retry: bool = True,
+            deadline: float | None = None,
+            raise_not_sent: bool = False,
+        ) -> dict[str, object]:
+            del timeout_sec, allow_retry, deadline, raise_not_sent
             seen_ks_fail.append(dict(payload))
             raise TimeoutError("ks_timeout")
 
@@ -4914,7 +4966,7 @@ class SerialPipelineAndPasteBoundaryTests(unittest.TestCase):
             wsl_dplat = WslPlatform(Config(audio=AudioConfig(wsl_source="pulse", tail_drain_sec=0.0)), env={})
             wsl_dplat._shim = _AliveShim()  # type: ignore[assignment]
             wsl_dplat._flush_shim_events = lambda timeout_sec=0.05: True  # type: ignore[method-assign]
-            wsl_dplat.get_foreground_window = lambda: origin  # type: ignore[method-assign]
+            wsl_dplat.get_foreground_window = lambda *, deadline=None, cancel_token=None: origin  # type: ignore[method-assign]
             wsl_dplat.start_recording = lambda *a, **kw: None  # type: ignore[method-assign]
             wsl_dplat.stop_recording = lambda *a, **kw: (_voiced_wav(), "pulse")  # type: ignore[method-assign]
             wsl_dplat.beep = lambda _k: None  # type: ignore[method-assign]
@@ -4922,7 +4974,15 @@ class SerialPipelineAndPasteBoundaryTests(unittest.TestCase):
             wsl_dplat.hud = lambda st, *a, **kw: hud_states.append(st)  # type: ignore[method-assign]
             d_rpcs: list[dict[str, object]] = []
 
-            def _timeout_on_paste(payload: dict[str, object], timeout_sec: float = 3.0, *, allow_retry: bool = True) -> dict[str, object]:
+            def _timeout_on_paste(
+                payload: dict[str, object],
+                timeout_sec: float = 3.0,
+                *,
+                allow_retry: bool = True,
+                deadline: float | None = None,
+                raise_not_sent: bool = False,
+            ) -> dict[str, object]:
+                del timeout_sec, allow_retry, deadline, raise_not_sent
                 d_rpcs.append(dict(payload))
                 if payload.get("cmd") == "key_state":
                     return {"ok": True, "hotkey_held": False}
@@ -4977,7 +5037,15 @@ class SerialPipelineAndPasteBoundaryTests(unittest.TestCase):
             wsl_ab.beep = lambda _k: None  # type: ignore[method-assign]
             wsl_ab.hud = lambda *a, **kw: None  # type: ignore[method-assign]
 
-            def _rpc_ab(payload: dict[str, object], timeout_sec: float = 3.0, *, allow_retry: bool = True) -> dict[str, object]:
+            def _rpc_ab(
+                payload: dict[str, object],
+                timeout_sec: float = 3.0,
+                *,
+                allow_retry: bool = True,
+                deadline: float | None = None,
+                raise_not_sent: bool = False,
+            ) -> dict[str, object]:
+                del timeout_sec, allow_retry, deadline, raise_not_sent
                 if payload.get("cmd") == "key_state":
                     return {"ok": True, "hotkey_held": False}
                 tag = "fallback_copy" if payload.get("force_clipboard_only") else "paste"
@@ -5023,7 +5091,7 @@ class SerialPipelineAndPasteBoundaryTests(unittest.TestCase):
                 daemon_ab.close()
 
         # 6b. origin_drifted also handles force_clipboard_only RPC timeout cleanly (no crash -> shim_paste_unconfirmed)
-        plat._shim_rpc = lambda payload, timeout_sec=3.0, *, allow_retry=True: (_ for _ in ()).throw(queue.Empty())  # type: ignore[method-assign]
+        plat._shim_rpc = lambda payload, timeout_sec=3.0, *, allow_retry=True, deadline=None, raise_not_sent=False: (_ for _ in ()).throw(queue.Empty())  # type: ignore[method-assign]
         drifted_win = ForegroundWindow(hwnd=321, process="WindowsTerminal", title="codex", origin_drifted=True)
         out_drifted_to = plat.deliver_text("漂移超时", seq_id=15, target_hwnd=321, origin_window=drifted_win)
         self.assertFalse(out_drifted_to.pasted)
@@ -5033,7 +5101,15 @@ class SerialPipelineAndPasteBoundaryTests(unittest.TestCase):
         # 6c. WSL paste RPC always passes monotonic deadline_ms and surfaces paste_deadline_exceeded cleanly (clipboard=False)
         deadline_seen: list[dict[str, object]] = []
 
-        def _fake_deadline_exceeded(payload: dict[str, object], timeout_sec: float = 3.0, *, allow_retry: bool = True) -> dict[str, object]:
+        def _fake_deadline_exceeded(
+            payload: dict[str, object],
+            timeout_sec: float = 3.0,
+            *,
+            allow_retry: bool = True,
+            deadline: float | None = None,
+            raise_not_sent: bool = False,
+        ) -> dict[str, object]:
+            del timeout_sec, allow_retry, deadline, raise_not_sent
             deadline_seen.append(dict(payload))
             if payload.get("cmd") == "key_state":
                 return {"ok": True, "hotkey_held": False}
@@ -7982,8 +8058,19 @@ class Step3ReviewFixesAndRecordingArchiveTests(unittest.TestCase):
                 entered_ensure = threading.Event()
                 release_ensure = threading.Event()
 
-                def _paused_ensure() -> bool:
-                    ok = orig_ensure()
+                def _paused_ensure(
+                    *,
+                    ignore_cooldown: bool = False,
+                    stop_evt: object = None,
+                    deadline: float | None = None,
+                    cancel_token: object = None,
+                ) -> bool:
+                    ok = orig_ensure(
+                        ignore_cooldown=ignore_cooldown,
+                        stop_evt=stop_evt,
+                        deadline=deadline,
+                        cancel_token=cancel_token,
+                    )
                     if not entered_ensure.is_set():
                         entered_ensure.set()
                         release_ensure.wait(timeout=2.0)
@@ -11945,9 +12032,9 @@ class ControlProbeAndSelftestWavTests(unittest.TestCase):
             plat = _FakePlatform()
             orig_plat_close = plat.close
 
-            def _tracked_plat_close() -> None:
+            def _tracked_plat_close(*, deadline: float | None = None) -> None:
                 closed_components.append("platform")
-                orig_plat_close()
+                orig_plat_close(deadline=deadline)
 
             plat.close = _tracked_plat_close  # type: ignore[method-assign]
 

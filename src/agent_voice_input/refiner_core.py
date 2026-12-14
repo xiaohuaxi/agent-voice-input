@@ -433,26 +433,16 @@ def build_refiner_context_chunks(
         ctx_kw: dict[str, Any] = {"max_chars": max_chars, "include_git_status": include_git}
         if workspace_cwd:
             ctx_kw["workspace_cwd"] = workspace_cwd
+        if optional_deadline is not None or cancel_token is not None:
+            ctx_kw["deadline"] = optional_deadline
+            ctx_kw["cancel_token"] = cancel_token
         with_prior_fn = getattr(tracker, "get_refiner_context_with_prior", None)
         if callable(with_prior_fn):
-            if (
-                (optional_deadline is not None or cancel_token is not None)
-                and getattr(with_prior_fn, "__func__", None) is SessionTracker.get_refiner_context_with_prior
-            ):
-                ctx_kw["deadline"] = optional_deadline
-                ctx_kw["cancel_token"] = cancel_token
             prior_chunk, raw_chunks, git_ctx = with_prior_fn(
                 session_key, **ctx_kw, allow_prior=eff_allow_prior
             )
         else:
-            get_ctx_fn = tracker.get_refiner_context
-            if (
-                (optional_deadline is not None or cancel_token is not None)
-                and getattr(get_ctx_fn, "__func__", None) is SessionTracker.get_refiner_context
-            ):
-                ctx_kw["deadline"] = optional_deadline
-                ctx_kw["cancel_token"] = cancel_token
-            raw_chunks, git_ctx = get_ctx_fn(session_key, **ctx_kw)
+            raw_chunks, git_ctx = tracker.get_refiner_context(session_key, **ctx_kw)
     if (
         not prior_chunk
         and not session_key

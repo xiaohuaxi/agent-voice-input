@@ -87,7 +87,7 @@ class _RecordingFakePlatform:
         _ = runtime_dir, kwargs
         self.start_count += 1
 
-    def stop_recording(self) -> tuple[bytes, str]:
+    def stop_recording(self, *, drain: bool = True) -> tuple[bytes, str]:
         return self.wav_bytes, "fake"
 
     def cancel_recording(self) -> None:
@@ -103,7 +103,7 @@ class _RecordingFakePlatform:
     def beep(self, kind: str) -> None:
         self.beeps.append(kind)
 
-    def close(self) -> None:
+    def close(self, *, deadline: float | None = None) -> None:
         pass
 
 

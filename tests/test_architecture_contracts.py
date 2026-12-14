@@ -2640,7 +2640,7 @@ class TestPhase1BRealBoundaryGuards(unittest.TestCase):
             def __init__(self) -> None:
                 self.close_deadlines: list[float | None] = []
 
-            def start_event_listener(self, cb: object) -> None:
+            def start_event_listener(self, cb: object, *, stop_evt: object = None) -> None:
                 del cb
 
             def get_foreground_window(self) -> ForegroundWindow:

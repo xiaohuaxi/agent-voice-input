@@ -116,7 +116,7 @@ class _DummyPlatform:
     def beep(self, kind: str) -> None:
         del kind
 
-    def close(self) -> None:
+    def close(self, *, deadline: float | None = None) -> None:
         pass
 
 
@@ -421,9 +421,14 @@ class TestV100AuditFixes(unittest.TestCase):
             cur_title_box = ["claude [\u00a7AbCdEf] — busy"]
 
             def _sim_bridge_paste(
-                payload: dict[str, Any], timeout_sec: float = 5.0, *, allow_retry: bool = False
+                payload: dict[str, Any],
+                timeout_sec: float = 5.0,
+                *,
+                allow_retry: bool = False,
+                deadline: float | None = None,
+                raise_not_sent: bool = False,
             ) -> dict[str, Any]:
-                del timeout_sec, allow_retry
+                del timeout_sec, allow_retry, deadline, raise_not_sent
                 sent_reqs.append(dict(payload))
                 exp_tok = str(payload.get("expect_session_token") or "").lower()
                 cur_hint = parse_window_title_hint(cur_title_box[0])
@@ -543,6 +548,8 @@ class TestV100AuditFixes(unittest.TestCase):
                     *,
                     allow_retry: bool = True,
                     target_writer: Any = None,
+                    cancel_token: Any = None,
+                    on_sent: Any = None,
                 ) -> dict[str, Any] | None:
                     eff_to = 0.08 if payload.get("cmd") == "rec_start" else timeout_sec
                     return orig_rpc(
@@ -550,6 +557,8 @@ class TestV100AuditFixes(unittest.TestCase):
                         timeout_sec=eff_to,
                         allow_retry=allow_retry,
                         target_writer=target_writer,
+                        cancel_token=cancel_token,
+                        on_sent=on_sent,
                     )
 
                 plat._shim_rpc = _fast_timeout_rpc  # type: ignore[method-assign]
@@ -597,6 +606,8 @@ class TestV100AuditFixes(unittest.TestCase):
                     *,
                     allow_retry: bool = True,
                     target_writer: Any = None,
+                    cancel_token: Any = None,
+                    on_sent: Any = None,
                 ) -> dict[str, Any] | None:
                     eff_to = 0.08 if payload.get("cmd") == "rec_start" else timeout_sec
                     return orig_rpc_auto(
@@ -604,6 +615,8 @@ class TestV100AuditFixes(unittest.TestCase):
                         timeout_sec=eff_to,
                         allow_retry=allow_retry,
                         target_writer=target_writer,
+                        cancel_token=cancel_token,
+                        on_sent=on_sent,
                     )
 
                 plat_auto._shim_rpc = _fast_timeout_rpc_auto  # type: ignore[method-assign]

@@ -496,7 +496,10 @@ class WslPlatform(JsonlShimMixin):
             if should_fire_act:
                 invoke_silence_alert_callback(self._silence_alert_cb, act_seq, "active")
 
-    def _build_shim_cmd(self) -> list[str]:
+    def _build_shim_cmd(
+        self, *, stop_evt: threading.Event | None = None
+    ) -> list[str]:
+        del stop_evt
         if self._shim_cmd_factory is not None:
             return self._shim_cmd_factory()
         try:
@@ -555,23 +558,13 @@ class WslPlatform(JsonlShimMixin):
         if rpc_to is None:
             return ForegroundWindow(origin_drifted=True)
         try:
-            if (
-                (deadline is not None or cancel_token is not None)
-                and getattr(self._shim_rpc, "__func__", None) is JsonlShimMixin._shim_rpc
-            ):
-                r = self._shim_rpc(
-                    {"cmd": "fg_window"},
-                    timeout_sec=rpc_to,
-                    allow_retry=False,
-                    deadline=deadline,
-                    cancel_token=cancel_token,
-                )
-            else:
-                r = self._shim_rpc(
-                    {"cmd": "fg_window"},
-                    timeout_sec=rpc_to,
-                    allow_retry=False,
-                )
+            r = self._shim_rpc(
+                {"cmd": "fg_window"},
+                timeout_sec=rpc_to,
+                allow_retry=False,
+                deadline=deadline,
+                cancel_token=cancel_token,
+            )
         except (Exception, OperationCancelled):
             return ForegroundWindow(origin_drifted=True)
         if not isinstance(r, dict) or r.get("ok") is False or "error" in r:
@@ -603,10 +596,7 @@ class WslPlatform(JsonlShimMixin):
             rem_path = probe_deadline - time.monotonic()
             if rem_path <= 0.0:
                 return ForegroundWindow(origin_drifted=True)
-            try:
-                win_shim_path = to_windows_path(SHIM_SCRIPT, timeout=rem_path)
-            except TypeError:
-                win_shim_path = to_windows_path(SHIM_SCRIPT)
+            win_shim_path = to_windows_path(SHIM_SCRIPT, timeout=rem_path)
             rem_ps = probe_deadline - time.monotonic()
             if rem_ps <= 0.0:
                 return ForegroundWindow(origin_drifted=True)
@@ -828,16 +818,13 @@ class WslPlatform(JsonlShimMixin):
                 sent_writer_ref[0] = w
 
             try:
-                if not self._call_ensure_shim(cancel_token=cancel_token):
+                if not self._ensure_shim(cancel_token=cancel_token):
                     if cancel_token is not None:
                         cancel_token.checkpoint()
                     raise RuntimeError(self.last_shim_error or f"{self._shim_label} unavailable")
                 target_writer = self._current_shim_writer()
-                if (
-                    target_writer is None
-                    and getattr(self._shim_rpc, "__func__", None) is JsonlShimMixin._shim_rpc
-                ):
-                    if not self._call_ensure_shim(cancel_token=cancel_token):
+                if target_writer is None:
+                    if not self._ensure_shim(cancel_token=cancel_token):
                         if cancel_token is not None:
                             cancel_token.checkpoint()
                         raise RuntimeError(self.last_shim_error or f"{self._shim_label} unavailable")
@@ -851,50 +838,17 @@ class WslPlatform(JsonlShimMixin):
                         raise self._classify_wasapi_start_error("mic_busy:wasapi_aborted")
                     self._winmm_rpc_dispatched = True
                     self._rec_writer = target_writer
-                if getattr(self._shim_rpc, "__func__", None) is JsonlShimMixin._shim_rpc:
-                    res = (
-                        self._shim_rpc(
-                            req,
-                            timeout_sec=WSL_WASAPI_REC_START_TIMEOUT_SEC,
-                            allow_retry=False,
-                            target_writer=target_writer,
-                            cancel_token=cancel_token,
-                            on_sent=_on_rec_start_sent,
-                        )
-                        or {}
+                res = (
+                    self._shim_rpc(
+                        req,
+                        timeout_sec=WSL_WASAPI_REC_START_TIMEOUT_SEC,
+                        allow_retry=False,
+                        target_writer=target_writer,
+                        cancel_token=cancel_token,
+                        on_sent=_on_rec_start_sent,
                     )
-                elif cancel_token is not None:
-                    try:
-                        res = (
-                            self._shim_rpc(
-                                req,
-                                timeout_sec=WSL_WASAPI_REC_START_TIMEOUT_SEC,
-                                allow_retry=False,
-                                target_writer=target_writer,
-                                cancel_token=cancel_token,
-                            )
-                            or {}
-                        )
-                    except TypeError:
-                        res = (
-                            self._shim_rpc(
-                                req,
-                                timeout_sec=WSL_WASAPI_REC_START_TIMEOUT_SEC,
-                                allow_retry=False,
-                                target_writer=target_writer,
-                            )
-                            or {}
-                        )
-                else:
-                    res = (
-                        self._shim_rpc(
-                            req,
-                            timeout_sec=WSL_WASAPI_REC_START_TIMEOUT_SEC,
-                            allow_retry=False,
-                            target_writer=target_writer,
-                        )
-                        or {}
-                    )
+                    or {}
+                )
             except OperationCancelled:
                 discard_writer = sent_writer_ref[0]
                 should_discard_cancel = False
@@ -1202,12 +1156,7 @@ class WslPlatform(JsonlShimMixin):
         return effective_paste_hold_timeout_sec(self.cfg, self._paste_hold_timeout_sec)
 
     def _query_paste_foreground_window(self, *, deadline: float | None = None) -> ForegroundWindow:
-        if getattr(self.get_foreground_window, "__func__", None) is WslPlatform.get_foreground_window:
-            return self.get_foreground_window(deadline=deadline)
-        try:
-            return self.get_foreground_window(deadline=deadline)
-        except TypeError:
-            return self.get_foreground_window()
+        return self.get_foreground_window(deadline=deadline)
 
     def _dispatch_paste_rpc(
         self,
@@ -1217,43 +1166,16 @@ class WslPlatform(JsonlShimMixin):
         deadline: float | None = None,
         raise_not_sent: bool = False,
     ) -> dict[str, Any]:
-        if getattr(self._shim_rpc, "__func__", None) is JsonlShimMixin._shim_rpc:
-            return (
-                self._shim_rpc(
-                    req,
-                    timeout_sec=timeout_sec,
-                    allow_retry=False,
-                    deadline=deadline,
-                    raise_not_sent=raise_not_sent,
-                )
-                or {}
+        return (
+            self._shim_rpc(
+                req,
+                timeout_sec=timeout_sec,
+                allow_retry=False,
+                deadline=deadline,
+                raise_not_sent=raise_not_sent,
             )
-        return self._shim_rpc(req, timeout_sec=timeout_sec, allow_retry=False) or {}
-
-    def _call_dispatch_paste_rpc(
-        self,
-        req: dict[str, Any],
-        timeout_sec: float = 5.0,
-        *,
-        deadline: float | None = None,
-        raise_not_sent: bool = False,
-    ) -> dict[str, Any]:
-        if getattr(self._dispatch_paste_rpc, "__func__", None) is WslPlatform._dispatch_paste_rpc:
-            return self._dispatch_paste_rpc(
-                req, timeout_sec=timeout_sec, deadline=deadline, raise_not_sent=raise_not_sent
-            )
-        if deadline is not None or raise_not_sent:
-            try:
-                return self._dispatch_paste_rpc(
-                    req, timeout_sec=timeout_sec, deadline=deadline, raise_not_sent=raise_not_sent
-                )
-            except TypeError:
-                if deadline is not None:
-                    try:
-                        return self._dispatch_paste_rpc(req, timeout_sec=timeout_sec, deadline=deadline)
-                    except TypeError:
-                        pass
-        return self._dispatch_paste_rpc(req, timeout_sec=timeout_sec)
+            or {}
+        )
 
     def deliver_text(
         self,
@@ -1300,7 +1222,7 @@ class WslPlatform(JsonlShimMixin):
             if bool(suppress_beep() if callable(suppress_beep) else suppress_beep):
                 fb_req["suppress_beep"] = True
             try:
-                res_fb = self._call_dispatch_paste_rpc(fb_req, timeout_sec=5.0, deadline=rpc_deadline)
+                res_fb = self._dispatch_paste_rpc(fb_req, timeout_sec=5.0, deadline=rpc_deadline)
             except Exception:
                 return PasteOutcome(False, False, "shim_paste_unconfirmed", origin_proc, used_clipboard_paste=False)
             if not isinstance(res_fb, dict) or res_fb.get("ok") is False or "error" in res_fb or "clipboard" not in res_fb:
@@ -1358,7 +1280,7 @@ class WslPlatform(JsonlShimMixin):
                 single_zero_probe = (not waited_for_key) and (hold_timeout_sec <= 0.0)
                 ks_timeout = 0.8 if single_zero_probe else min(0.8, max(0.05, rem_before))
                 try:
-                    ks = self._call_dispatch_paste_rpc(
+                    ks = self._dispatch_paste_rpc(
                         {"cmd": "key_state"},
                         timeout_sec=ks_timeout,
                         deadline=None if single_zero_probe else eff_hold_dl,
@@ -1472,7 +1394,7 @@ class WslPlatform(JsonlShimMixin):
         if bool(suppress_beep() if callable(suppress_beep) else suppress_beep):
             req["suppress_beep"] = True
         try:
-            res = self._call_dispatch_paste_rpc(
+            res = self._dispatch_paste_rpc(
                 req, timeout_sec=5.0, deadline=work_deadline, raise_not_sent=True
             )
         except (_ShimWriteTimeout, BrokenPipeError) as exc:

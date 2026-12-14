@@ -182,7 +182,7 @@ class _StubPlatform:
     def is_shim_ok(self) -> bool:
         return True
 
-    def close(self) -> None:
+    def close(self, *, deadline: float | None = None) -> None:
         pass
 
 
@@ -1638,7 +1638,7 @@ class Batch3ADiagAndStatusTests(unittest.TestCase):
                     _ = (runtime_dir, kw)
                     disk_bid[0] = "bbbbbbbbbbbb"
 
-                def close(self) -> None:
+                def close(self, *, deadline: float | None = None) -> None:
                     pass
 
             with (

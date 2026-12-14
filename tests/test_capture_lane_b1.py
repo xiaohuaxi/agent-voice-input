@@ -126,7 +126,7 @@ class _FakeB1Platform:
     def start_listener(self, callback: Any) -> None:
         del callback
 
-    def close(self) -> None:
+    def close(self, *, deadline: float | None = None) -> None:
         pass
 
 

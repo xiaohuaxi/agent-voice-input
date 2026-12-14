@@ -124,7 +124,7 @@ class _DummyPlatform:
     def start_recording(self, runtime_dir: Path, **kw: object) -> None:
         del runtime_dir, kw
 
-    def stop_recording(self) -> tuple[bytes, str]:
+    def stop_recording(self, *, drain: bool = True) -> tuple[bytes, str]:
         return _voiced_wav(), "pulse"
 
     def cancel_recording(self) -> None:
@@ -140,7 +140,7 @@ class _DummyPlatform:
         del text, seq_id, target_hwnd, kw
         return PasteOutcome(True, True, "ok", self.fg.process)
 
-    def close(self) -> None:
+    def close(self, *, deadline: float | None = None) -> None:
         pass
 
 
@@ -2785,8 +2785,14 @@ class DesktopGuiContextV093Tests(unittest.TestCase):
                 try:
                     wsl_rpcs: list[dict[str, object]] = []
 
-                    def _fake_wsl_rpc(req: dict[str, object], timeout_sec: float = 5.0) -> dict[str, object]:
-                        del timeout_sec
+                    def _fake_wsl_rpc(
+                        req: dict[str, object],
+                        timeout_sec: float = 5.0,
+                        *,
+                        deadline: float | None = None,
+                        raise_not_sent: bool = False,
+                    ) -> dict[str, object]:
+                        del timeout_sec, deadline, raise_not_sent
                         wsl_rpcs.append(dict(req))
                         return {"pasted": False, "clipboard": True, "reason": "focus_changed", "fg_process": ""}
 

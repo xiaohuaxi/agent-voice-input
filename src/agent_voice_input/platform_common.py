@@ -905,18 +905,10 @@ class JsonlShimMixin:
                 try: cb(msg)
                 except Exception: pass
 
-    def _build_shim_cmd(self) -> list[str] | None:
-        raise NotImplementedError
-
-    def _call_build_shim_cmd(
+    def _build_shim_cmd(
         self, *, stop_evt: threading.Event | None = None
     ) -> list[str] | None:
-        if stop_evt is not None:
-            try:
-                return self._build_shim_cmd(stop_evt=stop_evt)  # type: ignore[call-arg]
-            except TypeError:
-                pass
-        return self._build_shim_cmd()
+        raise NotImplementedError
 
     def _schedule_respawn_if_needed(self) -> None:
         start_bg = False
@@ -941,31 +933,6 @@ class JsonlShimMixin:
             if writer_ok and (self._shim is not self._spawned_shim or self._spawned_ready):
                 return True
         return False
-
-    def _call_ensure_shim(
-        self,
-        *,
-        ignore_cooldown: bool = False,
-        deadline: float | None = None,
-        cancel_token: CancelToken | None = None,
-    ) -> bool:
-        if getattr(self._ensure_shim, "__func__", None) is JsonlShimMixin._ensure_shim:
-            return self._ensure_shim(
-                ignore_cooldown=ignore_cooldown,
-                deadline=deadline,
-                cancel_token=cancel_token,
-            )
-        try:
-            return self._ensure_shim(
-                ignore_cooldown=ignore_cooldown,
-                deadline=deadline,
-                cancel_token=cancel_token,
-            )
-        except TypeError:
-            try:
-                return self._ensure_shim(ignore_cooldown=ignore_cooldown)
-            except TypeError:
-                return self._ensure_shim()
 
     def _start_bg_ensure_shim(self, *, ignore_cooldown: bool = False) -> None:
         def _run_bg_ensure() -> None:
@@ -1119,7 +1086,7 @@ class JsonlShimMixin:
             with self._shim_build_lock:
                 if not self._closed and not self._shim_disabled and not _stop_requested():
                     try:
-                        cmd = self._call_build_shim_cmd(stop_evt=stop_evt)
+                        cmd = self._build_shim_cmd(stop_evt=stop_evt)
                     except ConfigError as exc:
                         build_config_err = str(exc)
 
@@ -1661,7 +1628,7 @@ class JsonlShimMixin:
                         raise last_exc
                     raise queue.Empty()
                 if target_writer is None:
-                    if not self._call_ensure_shim(
+                    if not self._ensure_shim(
                         deadline=rpc_deadline,
                         cancel_token=cancel_token,
                     ):
@@ -1714,15 +1681,9 @@ class JsonlShimMixin:
                     if cancel_token is not None:
                         cancel_token.checkpoint()
                     line = _dump_jsonl({**payload, "seq_id": sid})
-                    if (
-                        cancel_token is not None
-                        and getattr(sent_writer.write_sync, "__func__", None) is _ShimWriter.write_sync
-                    ):
-                        write_status, write_reason = sent_writer.write_sync(
-                            line, rpc_deadline, cancel_token=cancel_token
-                        )
-                    else:
-                        write_status, write_reason = sent_writer.write_sync(line, rpc_deadline)
+                    write_status, write_reason = sent_writer.write_sync(
+                        line, rpc_deadline, cancel_token=cancel_token
+                    )
                     if write_status == "partial":
                         self._reap_owned_shim(sent_proc)
                         raise _ShimWriteTimeout(

@@ -424,10 +424,10 @@ class V0101OnboardingAutoRefinerAndCliTests(unittest.TestCase):
             _shim_disabled = False
             last_shim_error = ""
 
-            def start_event_listener(self, _cb: object) -> None:
+            def start_event_listener(self, _cb: object, *, stop_evt: object = None) -> None:
                 pass
 
-            def close(self) -> None:
+            def close(self, *, deadline: float | None = None) -> None:
                 pass
 
         with tempfile.TemporaryDirectory() as td:
@@ -1687,7 +1687,7 @@ class V100ContractAndFirstRunPolishTests(unittest.TestCase):
             def __init__(self, outcome: PasteOutcome) -> None:
                 self.outcome = outcome
                 self.hud_calls: list[tuple[str, dict[str, object]]] = []
-            def start_event_listener(self, _cb) -> None: pass
+            def start_event_listener(self, _cb, *, stop_evt: object = None) -> None: pass
             def is_allowed_terminal(self, _w) -> bool: return True
             def get_foreground_window(self) -> ForegroundWindow: return ForegroundWindow(1, "Terminal", "zsh")
             def start_recording(self, *_a, **_kw) -> None: pass
@@ -1697,7 +1697,7 @@ class V100ContractAndFirstRunPolishTests(unittest.TestCase):
                 self.hud_calls.append((state, dict(kw)))
             def beep(self, _k: str) -> None: pass
             def deliver_text(self, *_a, **_kw) -> PasteOutcome: return self.outcome
-            def close(self) -> None: pass
+            def close(self, *, deadline: float | None = None) -> None: pass
 
         for reason, lang, exp_text in (
             ("accessibility_denied (grant Accessibility)", "zh", "✓ 已复制(需开启辅助功能)"),

@@ -154,7 +154,7 @@ class Batch1OpusP2AndFeedbackTests(unittest.TestCase):
                 self.env = {}
                 self._init_shim_bridge()
 
-            def _build_shim_cmd(self) -> list[str] | None:
+            def _build_shim_cmd(self, *, stop_evt: object = None) -> list[str] | None:
                 return ["fake-shim"]
 
         bridge = _TestBridge()
@@ -212,7 +212,7 @@ class Batch1OpusP2AndFeedbackTests(unittest.TestCase):
                 self.env = {}
                 self._init_shim_bridge()
 
-            def _build_shim_cmd(self) -> list[str] | None:
+            def _build_shim_cmd(self, *, stop_evt: object = None) -> list[str] | None:
                 return ["fake-shim"]
 
             def _schedule_respawn_if_needed(self) -> None:
@@ -297,7 +297,7 @@ class Batch1OpusP2AndFeedbackTests(unittest.TestCase):
             def is_shim_ok(self) -> bool:
                 return True
 
-            def start_event_listener(self, _cb) -> None:
+            def start_event_listener(self, _cb, *, stop_evt: object = None) -> None:
                 pass
 
             def start_recording(self, *_args, **_kwargs) -> None:
@@ -324,7 +324,7 @@ class Batch1OpusP2AndFeedbackTests(unittest.TestCase):
             def beep(self, *_args, **_kwargs) -> None:
                 pass
 
-            def close(self) -> None:
+            def close(self, *, deadline: float | None = None) -> None:
                 pass
 
         with tempfile.TemporaryDirectory() as td:

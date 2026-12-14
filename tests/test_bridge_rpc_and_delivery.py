@@ -33,7 +33,7 @@ class _TestShimBridge(JsonlShimMixin):
         self._cmd_factory = cmd_factory
         self._init_shim_bridge()
 
-    def _build_shim_cmd(self) -> list[str] | None:
+    def _build_shim_cmd(self, *, stop_evt: object = None) -> list[str] | None:
         return self._cmd_factory()
 
 
@@ -206,8 +206,15 @@ class TestWslFocusPttBeepAndDrain(unittest.TestCase):
             plat._has_managed_shim = lambda: True  # type: ignore[method-assign]
             seen_retries: list[bool] = []
 
-            def _rpc_timeout(payload: dict[str, object], timeout_sec: float = 3.0, *, allow_retry: bool = True):
-                del payload, timeout_sec
+            def _rpc_timeout(
+                payload: dict[str, object],
+                timeout_sec: float = 3.0,
+                *,
+                allow_retry: bool = True,
+                deadline: float | None = None,
+                cancel_token: object = None,
+            ):
+                del payload, timeout_sec, deadline, cancel_token
                 seen_retries.append(allow_retry)
                 raise queue.Empty()
 
@@ -216,7 +223,7 @@ class TestWslFocusPttBeepAndDrain(unittest.TestCase):
             self.assertTrue(fg_to.origin_drifted)
             self.assertEqual(seen_retries, [False])
 
-            plat._shim_rpc = lambda payload, timeout_sec=3.0, *, allow_retry=True: {  # type: ignore[method-assign]
+            plat._shim_rpc = lambda payload, timeout_sec=3.0, *, allow_retry=True, deadline=None, cancel_token=None: {  # type: ignore[method-assign]
                 "ok": True,
                 "hwnd": 0,
                 "process": "",
@@ -228,8 +235,15 @@ class TestWslFocusPttBeepAndDrain(unittest.TestCase):
             # 3) Passing failed origin_window into deliver_text MUST force clipboard-only (never blind paste)
             paste_reqs: list[dict[str, object]] = []
 
-            def _fake_paste_rpc(payload: dict[str, object], timeout_sec: float = 5.0, *, allow_retry: bool = False):
-                del timeout_sec, allow_retry
+            def _fake_paste_rpc(
+                payload: dict[str, object],
+                timeout_sec: float = 5.0,
+                *,
+                allow_retry: bool = False,
+                deadline: float | None = None,
+                raise_not_sent: bool = False,
+            ):
+                del timeout_sec, allow_retry, deadline, raise_not_sent
                 paste_reqs.append(dict(payload))
                 return {"ok": True, "pasted": False, "clipboard": True, "reason": "focus_changed", "fg_process": "WindowsTerminal"}
 
@@ -243,7 +257,7 @@ class TestWslFocusPttBeepAndDrain(unittest.TestCase):
 
             # 4) same_window_verifier when fg probe fails -> origin_drifted=True -> forced clipboard-only
             paste_reqs.clear()
-            plat._shim_rpc = lambda payload, timeout_sec=3.0, *, allow_retry=False: (  # type: ignore[method-assign]
+            plat._shim_rpc = lambda payload, timeout_sec=3.0, *, allow_retry=False, deadline=None, cancel_token=None, raise_not_sent=False: (  # type: ignore[method-assign]
                 (_ for _ in ()).throw(queue.Empty())
                 if payload.get("cmd") == "fg_window"
                 else (
@@ -285,8 +299,15 @@ class TestWslFocusPttBeepAndDrain(unittest.TestCase):
         seen_ks_timeouts: list[float] = []
         paste_reqs: list[dict[str, object]] = []
 
-        def _rpc_idle_stuck(payload: dict[str, object], timeout_sec: float = 5.0, *, allow_retry: bool = False):
-            del allow_retry
+        def _rpc_idle_stuck(
+            payload: dict[str, object],
+            timeout_sec: float = 5.0,
+            *,
+            allow_retry: bool = False,
+            deadline: float | None = None,
+            raise_not_sent: bool = False,
+        ):
+            del allow_retry, deadline, raise_not_sent
             if payload.get("cmd") == "key_state":
                 seen_ks_timeouts.append(float(timeout_sec))
                 return {"ok": True, "hotkey_held": True}
@@ -316,8 +337,15 @@ class TestWslFocusPttBeepAndDrain(unittest.TestCase):
             plat._rec_mode = "winmm"
             self.assertTrue(plat.is_recording)
 
-            def _rpc_long_ptt(payload: dict[str, object], timeout_sec: float = 5.0, *, allow_retry: bool = False):
-                del timeout_sec, allow_retry
+            def _rpc_long_ptt(
+                payload: dict[str, object],
+                timeout_sec: float = 5.0,
+                *,
+                allow_retry: bool = False,
+                deadline: float | None = None,
+                raise_not_sent: bool = False,
+            ):
+                del timeout_sec, allow_retry, deadline, raise_not_sent
                 if payload.get("cmd") == "key_state":
                     if fake_now[0] - 300.0 < 8.5:
                         plat._rec_mode = "winmm"
@@ -598,15 +626,22 @@ class TestPhase1ColdReviewRegressions(unittest.TestCase):
             rt.mkdir()
             plat = WslPlatform(Config(audio=AudioConfig(wsl_source="pulse", tail_drain_sec=0.0)), env={"HOME": td})
             plat._has_managed_shim = lambda: True  # type: ignore[method-assign]
-            plat.get_foreground_window = lambda deadline=None: win_b  # type: ignore[method-assign]
+            plat.get_foreground_window = lambda *, deadline=None, cancel_token=None: win_b  # type: ignore[method-assign]
             plat.start_recording = lambda *a, **kw: None  # type: ignore[method-assign]
             plat.stop_recording = lambda *a, **kw: (wav, "pulse")  # type: ignore[method-assign]
             plat.beep = lambda *_a, **_kw: None  # type: ignore[method-assign]
             plat.hud = lambda *_a, **_kw: None  # type: ignore[method-assign]
             paste_reqs: list[dict[str, object]] = []
 
-            def _fake_rpc(payload: dict[str, object], timeout_sec: float = 5.0, *, allow_retry: bool = False):
-                del timeout_sec, allow_retry
+            def _fake_rpc(
+                payload: dict[str, object],
+                timeout_sec: float = 5.0,
+                *,
+                allow_retry: bool = False,
+                deadline: float | None = None,
+                raise_not_sent: bool = False,
+            ):
+                del timeout_sec, allow_retry, deadline, raise_not_sent
                 paste_reqs.append(dict(payload))
                 return {
                     "ok": True,
@@ -1085,8 +1120,15 @@ class TestPhase1ColdReviewRegressions(unittest.TestCase):
                 wsl_rpcs: list[dict[str, object]] = []
                 wsl_clock = [300.0]
 
-                def _wsl_rpc(payload: dict[str, object], timeout_sec: float = 5.0, *, allow_retry: bool = False):
-                    del timeout_sec, allow_retry
+                def _wsl_rpc(
+                    payload: dict[str, object],
+                    timeout_sec: float = 5.0,
+                    *,
+                    allow_retry: bool = False,
+                    deadline: float | None = None,
+                    raise_not_sent: bool = False,
+                ):
+                    del timeout_sec, allow_retry, deadline, raise_not_sent
                     wsl_rpcs.append(dict(payload))
                     return {"ok": True, "pasted": False, "clipboard": True, "reason": "focus_changed", "fg_process": "Code"}
 
@@ -1361,8 +1403,15 @@ class TestPhase1ColdReviewRegressions(unittest.TestCase):
         # 2a) key_state timeout -> clipboard-only fallback succeeds
         wsl_ks_calls: list[dict[str, object]] = []
 
-        def _wsl_ks_fail_clip_ok(payload: dict[str, object], timeout_sec: float = 5.0, *, allow_retry: bool = False):
-            del timeout_sec, allow_retry
+        def _wsl_ks_fail_clip_ok(
+            payload: dict[str, object],
+            timeout_sec: float = 5.0,
+            *,
+            allow_retry: bool = False,
+            deadline: float | None = None,
+            raise_not_sent: bool = False,
+        ):
+            del timeout_sec, allow_retry, deadline, raise_not_sent
             wsl_ks_calls.append(dict(payload))
             if payload.get("cmd") == "key_state":
                 raise queue.Empty()
@@ -1379,8 +1428,15 @@ class TestPhase1ColdReviewRegressions(unittest.TestCase):
         # 2b) paste not_sent -> clipboard-only fallback succeeds
         wsl_ns_calls: list[dict[str, object]] = []
 
-        def _wsl_not_sent_clip_ok(payload: dict[str, object], timeout_sec: float = 5.0, *, allow_retry: bool = False):
-            del timeout_sec, allow_retry
+        def _wsl_not_sent_clip_ok(
+            payload: dict[str, object],
+            timeout_sec: float = 5.0,
+            *,
+            allow_retry: bool = False,
+            deadline: float | None = None,
+            raise_not_sent: bool = False,
+        ):
+            del timeout_sec, allow_retry, deadline, raise_not_sent
             wsl_ns_calls.append(dict(payload))
             if payload.get("cmd") == "key_state":
                 return {"ok": True, "hotkey_held": False}
@@ -1398,8 +1454,15 @@ class TestPhase1ColdReviewRegressions(unittest.TestCase):
         # 2c) paste partial -> conservative shim_paste_unconfirmed, zero fallback
         wsl_part_calls: list[dict[str, object]] = []
 
-        def _wsl_partial(payload: dict[str, object], timeout_sec: float = 5.0, *, allow_retry: bool = False):
-            del timeout_sec, allow_retry
+        def _wsl_partial(
+            payload: dict[str, object],
+            timeout_sec: float = 5.0,
+            *,
+            allow_retry: bool = False,
+            deadline: float | None = None,
+            raise_not_sent: bool = False,
+        ):
+            del timeout_sec, allow_retry, deadline, raise_not_sent
             wsl_part_calls.append(dict(payload))
             if payload.get("cmd") == "key_state":
                 return {"ok": True, "hotkey_held": False}
@@ -1563,8 +1626,15 @@ class TestPhase1ColdReviewRegressions(unittest.TestCase):
 
         wsl_rpcs: list[dict[str, object]] = []
 
-        def _wsl_rpc(payload: dict[str, object], timeout_sec: float = 5.0, *, allow_retry: bool = False):
-            del timeout_sec, allow_retry
+        def _wsl_rpc(
+            payload: dict[str, object],
+            timeout_sec: float = 5.0,
+            *,
+            allow_retry: bool = False,
+            deadline: float | None = None,
+            raise_not_sent: bool = False,
+        ):
+            del timeout_sec, allow_retry, deadline, raise_not_sent
             wsl_rpcs.append(dict(payload))
             return {"ok": True, "pasted": False, "clipboard": True, "reason": "clipboard_only", "fg_process": "Claude"}
 
