@@ -1392,20 +1392,12 @@ class MacOSPlatform(JsonlShimMixin):
         with self._audio_cache_lock:
             ver_before = self._audio_event_ver
         try:
-            if (
-                cancel_token is not None
-                and getattr(self._shim_rpc, "__func__", None) is JsonlShimMixin._shim_rpc
-            ):
-                res = self._shim_rpc(
-                    {"cmd": "audio_status"},
-                    timeout_sec=timeout_sec,
-                    allow_retry=False,
-                    cancel_token=cancel_token,
-                )
-            else:
-                res = self._shim_rpc({"cmd": "audio_status"}, timeout_sec=timeout_sec, allow_retry=False)
-        except TypeError:
-            res = self._shim_rpc({"cmd": "audio_status"}, timeout_sec=timeout_sec)
+            res = self._shim_rpc(
+                {"cmd": "audio_status"},
+                timeout_sec=timeout_sec,
+                allow_retry=False,
+                cancel_token=cancel_token,
+            )
         except Exception:
             if cancel_token is not None:
                 cancel_token.checkpoint()
@@ -1532,29 +1524,16 @@ class MacOSPlatform(JsonlShimMixin):
             rpc_to = _remaining_fg_timeout(1.5, deadline)
             if rpc_to is None:
                 return _FrontmostProbeResult()
-            if (
-                (deadline is not None or cancel_token is not None)
-                and getattr(self._shim_rpc, "__func__", None) is JsonlShimMixin._shim_rpc
-            ):
-                try:
-                    r = self._shim_rpc(
-                        {"cmd": "fg_window"},
-                        timeout_sec=rpc_to,
-                        allow_retry=False,
-                        deadline=deadline,
-                        cancel_token=cancel_token,
-                    )
-                except OperationCancelled:
-                    return _FrontmostProbeResult()
-            else:
-                try:
-                    r = self._shim_rpc(
-                        {"cmd": "fg_window"},
-                        timeout_sec=rpc_to,
-                        allow_retry=False,
-                    )
-                except TypeError:
-                    r = self._shim_rpc({"cmd": "fg_window"}, timeout_sec=rpc_to)
+            try:
+                r = self._shim_rpc(
+                    {"cmd": "fg_window"},
+                    timeout_sec=rpc_to,
+                    allow_retry=False,
+                    deadline=deadline,
+                    cancel_token=cancel_token,
+                )
+            except OperationCancelled:
+                return _FrontmostProbeResult()
             if r is not None:
                 app_name = str(r.get("process") or "").strip()
                 bundle_id = str(r.get("bundle_id") or "").strip()
@@ -1668,14 +1647,6 @@ class MacOSPlatform(JsonlShimMixin):
             return "not_frontmost", info
         return "ok_unknown", info
 
-    def _query_apple_terminal(
-        self, *, deadline: float | None = None
-    ) -> tuple[int, str, str, str] | None:
-        verdict, info = self._query_apple_terminal_ex(deadline=deadline)
-        if verdict in ("ok_frontmost", "ok_unknown"):
-            return info
-        return None
-
     def _query_iterm2_terminal_ex(
         self, *, deadline: float | None = None
     ) -> tuple[str, tuple[int, str, str, str] | None]:
@@ -1718,14 +1689,6 @@ class MacOSPlatform(JsonlShimMixin):
         if front_flag == "0":
             return "not_frontmost", info
         return "ok_unknown", info
-
-    def _query_iterm2_terminal(
-        self, *, deadline: float | None = None
-    ) -> tuple[int, str, str, str] | None:
-        verdict, info = self._query_iterm2_terminal_ex(deadline=deadline)
-        if verdict in ("ok_frontmost", "ok_unknown"):
-            return info
-        return None
 
     def _query_ghostty_terminal_ex(
         self, *, deadline: float | None = None
@@ -1774,35 +1737,6 @@ class MacOSPlatform(JsonlShimMixin):
             return "not_frontmost", info
         return "ok_unknown", info
 
-    def _query_ghostty_terminal(
-        self, *, deadline: float | None = None
-    ) -> tuple[str, str, str, str, int] | None:
-        verdict, info = self._query_ghostty_terminal_ex(deadline=deadline)
-        if verdict in ("ok_front", "ok_unknown"):
-            return info
-        return None
-
-    def _recheck_frontmost_probe(
-        self,
-        *,
-        deadline: float | None = None,
-        cancel_token: CancelToken | None = None,
-    ) -> _FrontmostProbeResult:
-        if (
-            getattr(self._query_frontmost_process_and_title, "__func__", None)
-            is MacOSPlatform._query_frontmost_process_and_title
-        ):
-            return self._query_frontmost_probe(deadline=deadline, cancel_token=cancel_token)
-        try:
-            p_name, p_bundle, p_title, p_pid = self._query_frontmost_process_and_title(
-                deadline=deadline
-            )
-        except TypeError:
-            p_name, p_bundle, p_title, p_pid = self._query_frontmost_process_and_title()
-        return _FrontmostProbeResult(
-            process=p_name, bundle_id=p_bundle, title=p_title, pid=p_pid
-        )
-
     def _resolve_ghostty_focus(
         self,
         *,
@@ -1812,14 +1746,7 @@ class MacOSPlatform(JsonlShimMixin):
         deadline: float | None = None,
         cancel_token: CancelToken | None = None,
     ) -> _GhosttyFocusResult:
-        if getattr(self._query_ghostty_terminal, "__func__", None) is MacOSPlatform._query_ghostty_terminal:
-            verdict, info = self._query_ghostty_terminal_ex(deadline=deadline)
-        else:
-            try:
-                info = self._query_ghostty_terminal(deadline=deadline)
-            except TypeError:
-                info = self._query_ghostty_terminal()
-            verdict = "unavailable" if info is None else "ok_front"
+        verdict, info = self._query_ghostty_terminal_ex(deadline=deadline)
         if cancel_token is not None and cancel_token.is_cancelled():
             return _GhosttyFocusResult("unavailable")
         if verdict == "unavailable":
@@ -1835,7 +1762,7 @@ class MacOSPlatform(JsonlShimMixin):
             # P2 -> P1 focus switch before AppleScript cannot hijack the origin.
             if verdict != "ok_front" or info is None:
                 return _GhosttyFocusResult("mismatch")
-            recheck = self._recheck_frontmost_probe(deadline=deadline, cancel_token=cancel_token)
+            recheck = self._query_frontmost_probe(deadline=deadline, cancel_token=cancel_token)
             if cancel_token is not None and cancel_token.is_cancelled():
                 return _GhosttyFocusResult("unavailable")
             recheck_is_ghostty = is_ghostty_app(recheck.process, recheck.bundle_id)
@@ -1852,7 +1779,7 @@ class MacOSPlatform(JsonlShimMixin):
             return _GhosttyFocusResult("mismatch")
         if verdict == "ok_unknown":
             return _GhosttyFocusResult("mismatch")
-        recheck = self._recheck_frontmost_probe(deadline=deadline, cancel_token=cancel_token)
+        recheck = self._query_frontmost_probe(deadline=deadline, cancel_token=cancel_token)
         if cancel_token is not None and cancel_token.is_cancelled():
             return _GhosttyFocusResult("unavailable")
         recheck_is_ghostty = is_ghostty_app(recheck.process, recheck.bundle_id)
@@ -2169,39 +2096,32 @@ class MacOSPlatform(JsonlShimMixin):
         """Capture lightweight foreground window identity synchronously before startup/reply."""
         if cancel_token is not None and cancel_token.is_cancelled():
             return ForegroundWindow(origin_drifted=True)
-        if (
-            getattr(self.get_foreground_window, "__func__", None) is MacOSPlatform.get_foreground_window
-            and getattr(self._query_frontmost_process_and_title, "__func__", None)
-            is MacOSPlatform._query_frontmost_process_and_title
-        ):
-            probe = self._query_frontmost_probe(deadline=deadline, cancel_token=cancel_token)
-            if cancel_token is not None and cancel_token.is_cancelled():
-                return ForegroundWindow(origin_drifted=True)
-            if is_ghostty_app(probe.process, probe.bundle_id):
-                sampled = self._resolve_ghostty_window(
-                    app_hwnd=probe.hwnd, app_name=probe.process, win_title=probe.title,
-                    bundle_id=probe.bundle_id, app_pid=probe.pid, from_shim=probe.from_shim,
-                    ax_trusted=probe.ax_trusted, app_instances=probe.app_instances,
-                    deadline=deadline, cancel_token=cancel_token, lightweight_origin=True,
-                    document=probe.document, page_url=probe.page_url, raw_ax_title=probe.raw_ax_title,
-                )
-            else:
-                windowless_shim = bool(probe.from_shim and probe.hwnd <= 0)
-                is_multi_term = probe.app_instances >= 2 and (
-                    is_apple_terminal_app(probe.process, probe.bundle_id)
-                    or is_iterm2_app(probe.process, probe.bundle_id)
-                )
-                tty_ambiguous = bool(
-                    is_multi_term or (windowless_shim and is_macos_terminal_window(probe.process, probe.bundle_id))
-                )
-                sampled = ForegroundWindow(
-                    probe.hwnd, probe.process, probe.title, probe.bundle_id,
-                    pid=probe.pid, document=probe.document, page_url=probe.page_url,
-                    ax_trusted=probe.ax_trusted, tty_ambiguous=tty_ambiguous,
-                    app_instances=probe.app_instances, raw_ax_title=probe.raw_ax_title,
-                )
+        probe = self._query_frontmost_probe(deadline=deadline, cancel_token=cancel_token)
+        if cancel_token is not None and cancel_token.is_cancelled():
+            return ForegroundWindow(origin_drifted=True)
+        if is_ghostty_app(probe.process, probe.bundle_id):
+            sampled = self._resolve_ghostty_window(
+                app_hwnd=probe.hwnd, app_name=probe.process, win_title=probe.title,
+                bundle_id=probe.bundle_id, app_pid=probe.pid, from_shim=probe.from_shim,
+                ax_trusted=probe.ax_trusted, app_instances=probe.app_instances,
+                deadline=deadline, cancel_token=cancel_token, lightweight_origin=True,
+                document=probe.document, page_url=probe.page_url, raw_ax_title=probe.raw_ax_title,
+            )
         else:
-            sampled = self.get_foreground_window()
+            windowless_shim = bool(probe.from_shim and probe.hwnd <= 0)
+            is_multi_term = probe.app_instances >= 2 and (
+                is_apple_terminal_app(probe.process, probe.bundle_id)
+                or is_iterm2_app(probe.process, probe.bundle_id)
+            )
+            tty_ambiguous = bool(
+                is_multi_term or (windowless_shim and is_macos_terminal_window(probe.process, probe.bundle_id))
+            )
+            sampled = ForegroundWindow(
+                probe.hwnd, probe.process, probe.title, probe.bundle_id,
+                pid=probe.pid, document=probe.document, page_url=probe.page_url,
+                ax_trusted=probe.ax_trusted, tty_ambiguous=tty_ambiguous,
+                app_instances=probe.app_instances, raw_ax_title=probe.raw_ax_title,
+            )
         if sampled is None or sampled.origin_drifted:
             return ForegroundWindow(origin_drifted=True)
         if (
@@ -2255,7 +2175,7 @@ class MacOSPlatform(JsonlShimMixin):
                 if not raw_ax_title:
                     raw_ax_title = win_title
         else:
-            probe = self._recheck_frontmost_probe(deadline=deadline)
+            probe = self._query_frontmost_probe(deadline=deadline)
             app_name = probe.process
             bundle_id = probe.bundle_id
             win_title = probe.title
@@ -2290,14 +2210,7 @@ class MacOSPlatform(JsonlShimMixin):
             multi_instance = app_instances >= 2
             saw_other_panel = False
             if not windowless_shim and not multi_instance:
-                if getattr(self._query_apple_terminal, "__func__", None) is MacOSPlatform._query_apple_terminal:
-                    t_verdict, t_info = self._query_apple_terminal_ex(deadline=deadline)
-                else:
-                    try:
-                        t_info = self._query_apple_terminal(deadline=deadline)
-                    except TypeError:
-                        t_info = self._query_apple_terminal()
-                    t_verdict = "err" if t_info is None else "ok_unknown"
+                t_verdict, t_info = self._query_apple_terminal_ex(deadline=deadline)
                 if app_instances == 0 and t_verdict == "not_frontmost":
                     return ForegroundWindow(
                         app_hwnd,
@@ -2410,14 +2323,7 @@ class MacOSPlatform(JsonlShimMixin):
             multi_instance = app_instances >= 2
             saw_other_iterm_panel = False
             if not windowless_shim and not multi_instance:
-                if getattr(self._query_iterm2_terminal, "__func__", None) is MacOSPlatform._query_iterm2_terminal:
-                    it_verdict, it_info = self._query_iterm2_terminal_ex(deadline=deadline)
-                else:
-                    try:
-                        it_info = self._query_iterm2_terminal(deadline=deadline)
-                    except TypeError:
-                        it_info = self._query_iterm2_terminal()
-                    it_verdict = "err" if it_info is None else "ok_unknown"
+                it_verdict, it_info = self._query_iterm2_terminal_ex(deadline=deadline)
                 if app_instances == 0 and it_verdict == "not_frontmost":
                     return ForegroundWindow(
                         app_hwnd,
@@ -2790,14 +2696,7 @@ class MacOSPlatform(JsonlShimMixin):
         initial_mic_auth = ""
         is_default_dev = self.audio_dev.lstrip(":").strip().lower() in ("", "default")
         if not self._shim_disabled and not self._closed:
-            if (
-                cancel_token is not None
-                and getattr(self._query_live_audio_status, "__func__", None)
-                is MacOSPlatform._query_live_audio_status
-            ):
-                live_st = self._query_live_audio_status(timeout_sec=0.8, cancel_token=cancel_token)
-            else:
-                live_st = self._query_live_audio_status(timeout_sec=0.8)
+            live_st = self._query_live_audio_status(timeout_sec=0.8, cancel_token=cancel_token)
             if cancel_token is not None:
                 cancel_token.checkpoint()
             with self._rec_cond:
@@ -2965,14 +2864,7 @@ class MacOSPlatform(JsonlShimMixin):
                 self._spawning_recs.pop(start_gen, None)
                 self._rec_cond.notify_all()
             if session.initial_mic_auth == "not_determined":
-                if (
-                    cancel_token is not None
-                    and getattr(self._query_live_audio_status, "__func__", None)
-                    is MacOSPlatform._query_live_audio_status
-                ):
-                    post_st = self._query_live_audio_status(timeout_sec=0.6, cancel_token=cancel_token)
-                else:
-                    post_st = self._query_live_audio_status(timeout_sec=0.6)
+                post_st = self._query_live_audio_status(timeout_sec=0.6, cancel_token=cancel_token)
                 if cancel_token is not None:
                     cancel_token.checkpoint()
                 if (perm_err := classify_macos_mic_permission(post_st, self.env)) is not None:
@@ -3422,14 +3314,7 @@ class MacOSPlatform(JsonlShimMixin):
             self._finish_stopping(stop_tok)
 
     def _cancel_recording_for_close(self, deadline: float | None) -> None:
-        if (
-            deadline is None
-            or "cancel_recording" in self.__dict__
-            or type(self).cancel_recording is not MacOSPlatform.cancel_recording
-        ):
-            self.cancel_recording()
-        else:
-            self.cancel_recording(deadline=deadline)
+        self.cancel_recording(deadline=deadline)
 
     def close(self, *, deadline: float | None = None) -> None:
         eff_deadline = deadline if deadline is not None else deadline_after(5.0)
@@ -3787,12 +3672,9 @@ class MacOSPlatform(JsonlShimMixin):
             return win
         ambiguous_out: list[bool] = []
         pane_title_out: list[str] = []
-        if getattr(self._resolve_window_tmux_target, "__func__", None) is MacOSPlatform._resolve_window_tmux_target:
-            sock_path, pane_id = self._resolve_window_tmux_target(
-                win, deadline=deadline, ambiguous_out=ambiguous_out, pane_title_out=pane_title_out
-            )
-        else:
-            sock_path, pane_id = self._resolve_window_tmux_target(win, deadline=deadline, ambiguous_out=ambiguous_out)
+        sock_path, pane_id = self._resolve_window_tmux_target(
+            win, deadline=deadline, ambiguous_out=ambiguous_out, pane_title_out=pane_title_out
+        )
         if not pane_id:
             return replace(win, tty_ambiguous=True) if ambiguous_out and not win.tty_ambiguous else win
         keep_appended = win.tmux_title_appended
@@ -3889,58 +3771,22 @@ class MacOSPlatform(JsonlShimMixin):
         if immediate:
             req["immediate"] = True
         try:
-            if (
-                deadline is not None
-                and getattr(self._shim_rpc, "__func__", None) is JsonlShimMixin._shim_rpc
-            ):
-                res = self._shim_rpc(
-                    req,
-                    timeout_sec=timeout_sec,
-                    allow_retry=False,
-                    deadline=deadline,
-                )
-            else:
-                res = self._shim_rpc(req, timeout_sec=timeout_sec, allow_retry=False)
+            res = self._shim_rpc(
+                req,
+                timeout_sec=timeout_sec,
+                allow_retry=False,
+                deadline=deadline,
+            )
         except Exception:
             return None
         if not isinstance(res, dict) or res.get("ok") is not True:
             return None
         return bool(res.get("hotkey_held"))
 
-    def _poll_shim_key_state(
-        self,
-        *,
-        immediate: bool = False,
-        timeout_sec: float = 0.8,
-        deadline: float | None = None,
-    ) -> bool | None:
-        if getattr(self._query_shim_key_state, "__func__", None) is MacOSPlatform._query_shim_key_state:
-            return self._query_shim_key_state(
-                immediate=immediate, timeout_sec=timeout_sec, deadline=deadline
-            )
-        if immediate:
-            try:
-                return self._query_shim_key_state(immediate=True)
-            except TypeError:
-                return self._query_shim_key_state()
-        return self._query_shim_key_state()
-
     def _query_paste_foreground_window(
         self, *, deadline: float | None = None
     ) -> ForegroundWindow:
-        if getattr(self.get_foreground_window, "__func__", None) is MacOSPlatform.get_foreground_window:
-            fg = self.get_foreground_window(deadline=deadline)
-        else:
-            try:
-                fg = self.get_foreground_window(deadline=deadline)
-            except TypeError:
-                fg = self.get_foreground_window()
-        if (
-            "get_foreground_window" in self.__dict__
-            or type(self).get_foreground_window is not MacOSPlatform.get_foreground_window
-        ) and not fg.tmux_pane:
-            fg = self._enrich_window_tmux_target(fg, deadline=deadline)
-        return fg
+        return self.get_foreground_window(deadline=deadline)
 
     def _query_ghostty_fallback_delivery_window(
         self, *, deadline: float | None = None
@@ -3950,10 +3796,7 @@ class MacOSPlatform(JsonlShimMixin):
         Reads GUI PID, CGWindowNumber, and native AXTitle directly from the shim so
         delivery never blocks on or fails closed due to an unresponsive background P1.
         """
-        if getattr(self._query_frontmost_probe, "__func__", None) is MacOSPlatform._query_frontmost_probe:
-            probe = self._query_frontmost_probe(deadline=deadline, shim_only=True)
-        else:
-            probe = self._query_frontmost_probe(deadline=deadline)
+        probe = self._query_frontmost_probe(deadline=deadline, shim_only=True)
         if not (probe.process or probe.bundle_id):
             return ForegroundWindow(origin_drifted=True)
         if not is_ghostty_app(probe.process, probe.bundle_id):
@@ -3993,19 +3836,6 @@ class MacOSPlatform(JsonlShimMixin):
             ghostty_window_fallback=True,
         )
 
-    def _call_query_paste_foreground_window(
-        self, *, deadline: float | None = None
-    ) -> ForegroundWindow:
-        if (
-            getattr(self._query_paste_foreground_window, "__func__", None)
-            is MacOSPlatform._query_paste_foreground_window
-        ):
-            return self._query_paste_foreground_window(deadline=deadline)
-        try:
-            return self._query_paste_foreground_window(deadline=deadline)
-        except TypeError:
-            return self._query_paste_foreground_window()
-
     def _deliver_to_ghostty_surface(
         self,
         text: str,
@@ -4019,15 +3849,7 @@ class MacOSPlatform(JsonlShimMixin):
         before_commit: Callable[[], bool] | None = None,
     ) -> PasteOutcome:
         def _query_not_frontmost_process() -> str:
-            if (
-                getattr(self._query_frontmost_process_and_title, "__func__", None)
-                is MacOSPlatform._query_frontmost_process_and_title
-            ):
-                return self._query_frontmost_process_and_title(deadline=deadline)[0]
-            try:
-                return self._query_frontmost_process_and_title(deadline=deadline)[0]
-            except TypeError:
-                return self._query_frontmost_process_and_title()[0]
+            return self._query_frontmost_process_and_title(deadline=deadline)[0]
 
         if is_cancelled is not None and is_cancelled():
             return PasteOutcome(False, False, "cancelled", "Ghostty")
@@ -4116,10 +3938,7 @@ class MacOSPlatform(JsonlShimMixin):
             if require_window_guard and int(req.get("expect_hwnd") or 0) <= 0:
                 return False, "focus_changed", cur_proc
             try:
-                if getattr(self._shim_rpc, "__func__", None) is JsonlShimMixin._shim_rpc:
-                    res = self._shim_rpc(req, timeout_sec=1.0, allow_retry=False, raise_not_sent=True)
-                else:
-                    res = self._shim_rpc(req, timeout_sec=1.0, allow_retry=False)
+                res = self._shim_rpc(req, timeout_sec=1.0, allow_retry=False, raise_not_sent=True)
             except _ShimWriteTimeout as exc:
                 if exc.write_status == "not_sent":
                     return False, "paste_not_sent", cur_proc
@@ -4209,22 +4028,14 @@ class MacOSPlatform(JsonlShimMixin):
             sent_shim_id = int(getattr(w.proc, "_shim_instance_id", 0) or 0)
 
         try:
-            if getattr(self._shim_rpc, "__func__", None) is JsonlShimMixin._shim_rpc:
-                res = self._shim_rpc(
-                    req,
-                    timeout_sec=eff_timeout,
-                    allow_retry=False,
-                    deadline=deadline,
-                    raise_not_sent=True,
-                    on_sent=_on_sent,
-                )
-            else:
-                res = self._shim_rpc(
-                    req,
-                    timeout_sec=eff_timeout,
-                    allow_retry=False,
-                )
-                sent_shim_id = self.current_shim_instance_id()
+            res = self._shim_rpc(
+                req,
+                timeout_sec=eff_timeout,
+                allow_retry=False,
+                deadline=deadline,
+                raise_not_sent=True,
+                on_sent=_on_sent,
+            )
         except _ShimWriteTimeout as exc:
             if exc.write_status == "not_sent":
                 return False, "paste_not_sent", None, 0, None
@@ -4283,22 +4094,14 @@ class MacOSPlatform(JsonlShimMixin):
             sent_shim_id = int(getattr(w.proc, "_shim_instance_id", 0) or 0)
 
         try:
-            if getattr(self._shim_rpc, "__func__", None) is JsonlShimMixin._shim_rpc:
-                res = self._shim_rpc(
-                    req,
-                    timeout_sec=eff_timeout,
-                    allow_retry=False,
-                    deadline=deadline,
-                    raise_not_sent=True,
-                    on_sent=_on_sent,
-                )
-            else:
-                res = self._shim_rpc(
-                    req,
-                    timeout_sec=eff_timeout,
-                    allow_retry=False,
-                )
-                sent_shim_id = self.current_shim_instance_id()
+            res = self._shim_rpc(
+                req,
+                timeout_sec=eff_timeout,
+                allow_retry=False,
+                deadline=deadline,
+                raise_not_sent=True,
+                on_sent=_on_sent,
+            )
         except _ShimWriteTimeout as exc:
             confirmed_not_sent = exc.write_status == "not_sent"
             res = None
@@ -4479,28 +4282,15 @@ class MacOSPlatform(JsonlShimMixin):
         if origin_window is not None and origin_window.origin_drifted:
             return _fallback_to_clipboard("focus_changed", origin_window.process or "")
         if origin_window is not None and origin_window.surface_id and not origin_window.tmux_pane:
-            if (
-                getattr(self._deliver_to_ghostty_surface, "__func__", None)
-                is MacOSPlatform._deliver_to_ghostty_surface
-            ):
-                return self._deliver_to_ghostty_surface(
-                    text,
-                    origin_window.surface_id,
-                    on_direct_success=_direct_success,
-                    on_fallback=_fallback_to_clipboard,
-                    deadline=pre_hold_deadline,
-                    origin_window=origin_window,
-                    is_cancelled=cancelled_fn,
-                    before_commit=_confirm_commit,
-                )
-            if not _confirm_commit():
-                return PasteOutcome(False, False, "cancelled", "Ghostty")
             return self._deliver_to_ghostty_surface(
                 text,
                 origin_window.surface_id,
                 on_direct_success=_direct_success,
                 on_fallback=_fallback_to_clipboard,
                 deadline=pre_hold_deadline,
+                origin_window=origin_window,
+                is_cancelled=cancelled_fn,
+                before_commit=_confirm_commit,
             )
         unknown_origin = origin_window is None or not (
             origin_window.process
@@ -4511,15 +4301,9 @@ class MacOSPlatform(JsonlShimMixin):
             or origin_window.tmux_pane
         )
         def _probe_delivery_fg(probe_deadline: float | None) -> ForegroundWindow:
-            if (
-                _is_ghostty_window_fallback(origin_window)
-                and getattr(self._query_paste_foreground_window, "__func__", None)
-                is MacOSPlatform._query_paste_foreground_window
-                and getattr(self.get_foreground_window, "__func__", None)
-                is MacOSPlatform.get_foreground_window
-            ):
+            if _is_ghostty_window_fallback(origin_window):
                 return self._query_ghostty_fallback_delivery_window(deadline=probe_deadline)
-            return self._call_query_paste_foreground_window(deadline=probe_deadline)
+            return self._query_paste_foreground_window(deadline=probe_deadline)
 
         try:
             first_fg_dl = min(
@@ -4675,7 +4459,7 @@ class MacOSPlatform(JsonlShimMixin):
                     return _fallback_to_clipboard("hotkey_held", fg.process)
                 single_zero_probe = (not waited_for_key) and (hold_timeout_sec <= 0.0)
                 ks_timeout = 0.8 if single_zero_probe else min(0.8, max(0.05, rem_before))
-                key_state = self._poll_shim_key_state(
+                key_state = self._query_shim_key_state(
                     immediate=False,
                     timeout_sec=ks_timeout,
                     deadline=None if single_zero_probe else eff_hold_dl,
@@ -4715,7 +4499,7 @@ class MacOSPlatform(JsonlShimMixin):
                     if needs_immediate:
                         imm_started = now_post_flush
                         imm_to = 0.8 if single_zero_probe else min(0.8, max(0.05, rem_post_flush))
-                        imm_state = self._poll_shim_key_state(
+                        imm_state = self._query_shim_key_state(
                             immediate=True,
                             timeout_sec=imm_to,
                             deadline=None if single_zero_probe else eff_imm_dl,
@@ -4941,7 +4725,7 @@ class MacOSPlatform(JsonlShimMixin):
                 if _aborted() or time.monotonic() >= eff_dl:
                     return "aborted", "", ""
                 try:
-                    fresh_fg = self._call_query_paste_foreground_window(deadline=eff_dl)
+                    fresh_fg = self._query_paste_foreground_window(deadline=eff_dl)
                 except Exception:
                     return "aborted", "", ""
                 if _aborted() or time.monotonic() >= eff_dl:

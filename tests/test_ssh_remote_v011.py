@@ -626,7 +626,7 @@ class SshRemoteLinuxV011Tests(unittest.TestCase):
                     side_effect=AssertionError("osascript must not run when TCC is undetermined!"),
                 ),
             ):
-                self.assertIsNone(mac_plat._query_iterm2_terminal())
+                self.assertEqual(mac_plat._query_iterm2_terminal_ex(), ("err", None))
 
             with (
                 mock.patch.object(pmac, "_can_automate_bundle_without_prompt", return_value=True),
@@ -641,7 +641,8 @@ class SshRemoteLinuxV011Tests(unittest.TestCase):
                     ),
                 ),
             ):
-                it_res = mac_plat._query_iterm2_terminal()
+                it_verdict, it_res = mac_plat._query_iterm2_terminal_ex()
+                self.assertEqual(it_verdict, "ok_unknown")
                 assert it_res is not None
                 it_wid, it_title, it_tty, _ = it_res
                 self.assertEqual(it_wid, 42)

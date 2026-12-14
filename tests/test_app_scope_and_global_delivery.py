@@ -1067,9 +1067,16 @@ class AppScopeAndGlobalDeliveryTests(unittest.TestCase):
             paste_rpc_calls: list[tuple[dict[str, object], bool]] = []
 
             def fake_mac_shim_rpc(
-                payload: dict[str, object], timeout_sec: float = 0.8, *, allow_retry: bool = True
+                payload: dict[str, object],
+                timeout_sec: float = 0.8,
+                *,
+                allow_retry: bool = True,
+                deadline: float | None = None,
+                cancel_token: object = None,
+                raise_not_sent: bool = False,
+                on_sent: object = None,
             ) -> dict[str, object]:
-                del timeout_sec
+                del timeout_sec, deadline, cancel_token, raise_not_sent, on_sent
                 op = payload.get("cmd")
                 if op == "fg_window":
                     w = cur_fg[0]

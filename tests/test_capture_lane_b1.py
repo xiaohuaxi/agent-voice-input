@@ -1470,7 +1470,7 @@ class TestCaptureLaneB1(unittest.TestCase):
             ghostty_delivered: list[str] = []
             clipboard_writes: list[str] = []
 
-            plat1._query_frontmost_probe = lambda *, deadline=None, cancel_token=None: _FrontmostProbeResult(  # type: ignore[method-assign]
+            plat1._query_frontmost_probe = lambda *, deadline=None, cancel_token=None, shim_only=False: _FrontmostProbeResult(  # type: ignore[method-assign]
                 process="Ghostty",
                 bundle_id=GHOSTTY_BUNDLE_ID,
                 title="zsh",
@@ -1479,12 +1479,15 @@ class TestCaptureLaneB1(unittest.TestCase):
                 from_shim=True,
                 ax_trusted=True,
             )
-            plat1._query_ghostty_terminal = lambda *, deadline=None: (  # type: ignore[method-assign]
-                cur_split[0],
-                "zsh",
-                "/dev/ttys916",
-                str(tmp),
-                955,
+            plat1._query_ghostty_terminal_ex = lambda *, deadline=None: (  # type: ignore[method-assign]
+                "ok_front",
+                (
+                    cur_split[0],
+                    "zsh",
+                    "/dev/ttys916",
+                    str(tmp),
+                    955,
+                ),
             )
 
             def _start_then_switch_to_b(_rt: Path, *, loopback: bool = False, seq_id: int | None = None, cancel_token: CancelToken | None = None) -> None:
@@ -1495,7 +1498,7 @@ class TestCaptureLaneB1(unittest.TestCase):
             plat1.stop_recording = lambda *, drain=True: (wav_bytes, "avfoundation")  # type: ignore[method-assign]
             plat1._copy_to_clipboard = lambda txt, **_kw: (clipboard_writes.append(txt), True)[1]  # type: ignore[method-assign]
             plat1._deliver_to_ghostty_surface = (  # type: ignore[method-assign]
-                lambda txt, sid, *, on_direct_success, on_fallback, deadline=None: (
+                lambda txt, sid, *, on_direct_success, on_fallback, deadline=None, origin_window=None, is_cancelled=None, before_commit=None: (
                     ghostty_delivered.append(sid),
                     on_direct_success("ok", "Ghostty")
                     if sid == cur_split[0]
@@ -1554,7 +1557,7 @@ class TestCaptureLaneB1(unittest.TestCase):
             ghostty_delivered2: list[str] = []
             clipboard_writes2: list[str] = []
 
-            plat2._query_frontmost_probe = lambda *, deadline=None, cancel_token=None: _FrontmostProbeResult(  # type: ignore[method-assign]
+            plat2._query_frontmost_probe = lambda *, deadline=None, cancel_token=None, shim_only=False: _FrontmostProbeResult(  # type: ignore[method-assign]
                 process="Ghostty",
                 bundle_id=GHOSTTY_BUNDLE_ID,
                 title="zsh",
@@ -1563,8 +1566,10 @@ class TestCaptureLaneB1(unittest.TestCase):
                 from_shim=True,
                 ax_trusted=True,
             )
-            plat2._query_ghostty_terminal = lambda *, deadline=None: (  # type: ignore[method-assign]
-                ("surf-B", "zsh", "/dev/ttys917", str(tmp), 956) if ghostty_ready[0] else None
+            plat2._query_ghostty_terminal_ex = lambda *, deadline=None: (  # type: ignore[method-assign]
+                ("ok_front", ("surf-B", "zsh", "/dev/ttys917", str(tmp), 956))
+                if ghostty_ready[0]
+                else ("unavailable", None)
             )
 
             def _enable_split_b_during_start(_rt: Path, *, loopback: bool = False, seq_id: int | None = None, cancel_token: CancelToken | None = None) -> None:
@@ -1575,7 +1580,7 @@ class TestCaptureLaneB1(unittest.TestCase):
             plat2.stop_recording = lambda *, drain=True: (wav_bytes, "avfoundation")  # type: ignore[method-assign]
             plat2._copy_to_clipboard = lambda txt, **_kw: (clipboard_writes2.append(txt), True)[1]  # type: ignore[method-assign]
             plat2._deliver_to_ghostty_surface = (  # type: ignore[method-assign]
-                lambda txt, sid, *, on_direct_success, on_fallback, deadline=None: (
+                lambda txt, sid, *, on_direct_success, on_fallback, deadline=None, origin_window=None, is_cancelled=None, before_commit=None: (
                     ghostty_delivered2.append(sid),
                     on_direct_success("ok", "Ghostty"),
                 )[1]
@@ -1825,7 +1830,7 @@ class TestCaptureLaneB1(unittest.TestCase):
             plat1._shim_caps = {"paste_clip", "key_state_immediate"}
             plat1._has_managed_shim = lambda: True  # type: ignore[method-assign]
             plat1._flush_shim_events = lambda timeout_sec=0.05: True  # type: ignore[method-assign]
-            plat1._query_frontmost_probe = lambda *, deadline=None, cancel_token=None: p2_probe  # type: ignore[method-assign]
+            plat1._query_frontmost_probe = lambda *, deadline=None, cancel_token=None, shim_only=False: p2_probe  # type: ignore[method-assign]
             plat1._run_osascript = lambda args, *, timeout=2.5: mock.Mock(  # type: ignore[method-assign]
                 returncode=0,
                 stdout=_APPLE_SEP.join(["surf-p1", "p1", "/dev/ttys918", str(tmp), "955", "0"]) + "\n",
@@ -1891,7 +1896,7 @@ class TestCaptureLaneB1(unittest.TestCase):
             # Subcase 2: Multi-instance query unavailable (-1743 / timeout) MUST remain fail-closed (origin_drifted=True, clipboard only)
             plat2 = MacOSPlatform(cfg, env=env, cache_dir=tmp / "c2")
             clip2: list[str] = []
-            plat2._query_frontmost_probe = lambda *, deadline=None, cancel_token=None: p2_probe  # type: ignore[method-assign]
+            plat2._query_frontmost_probe = lambda *, deadline=None, cancel_token=None, shim_only=False: p2_probe  # type: ignore[method-assign]
             plat2._run_osascript = lambda args, *, timeout=2.5: mock.Mock(  # type: ignore[method-assign]
                 returncode=1, stdout="", stderr="Not authorized (-1743)"
             )
@@ -1948,7 +1953,7 @@ class TestCaptureLaneB1(unittest.TestCase):
             plat3._shim_caps = {"paste_clip", "key_state_immediate"}
             plat3._has_managed_shim = lambda: True  # type: ignore[method-assign]
             plat3._flush_shim_events = lambda timeout_sec=0.05: True  # type: ignore[method-assign]
-            plat3._query_frontmost_probe = lambda *, deadline=None, cancel_token=None: p2_probe  # type: ignore[method-assign]
+            plat3._query_frontmost_probe = lambda *, deadline=None, cancel_token=None, shim_only=False: p2_probe  # type: ignore[method-assign]
             plat3._run_osascript = lambda args, *, timeout=2.5: mock.Mock(  # type: ignore[method-assign]
                 returncode=0,
                 stdout="not_frontmost\n",
@@ -2079,7 +2084,7 @@ class TestCaptureLaneB1(unittest.TestCase):
                 plat4._shim_caps = {"paste_clip", "key_state_immediate"}
                 plat4._has_managed_shim = lambda: True  # type: ignore[method-assign]
                 plat4._flush_shim_events = lambda timeout_sec=0.05: True  # type: ignore[method-assign]
-                plat4._query_frontmost_probe = lambda *, deadline=None, cancel_token=None: p2_probe  # type: ignore[method-assign]
+                plat4._query_frontmost_probe = lambda *, deadline=None, cancel_token=None, shim_only=False: p2_probe  # type: ignore[method-assign]
                 plat4._run_osascript = lambda args, *, timeout=2.5, _r=osa_res: _r  # type: ignore[method-assign]
                 plat4._resolve_tmux_exe = lambda: "/opt/homebrew/bin/tmux"  # type: ignore[method-assign]
                 plat4._deliver_via_tmux_buffer = lambda *a, **kw: (tmux_calls4.append(dict(kw)), True)[1]  # type: ignore[method-assign]

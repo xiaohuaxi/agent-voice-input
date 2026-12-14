@@ -405,8 +405,16 @@ class TestMacOSPasteDeadlineTmuxAndNoTls(unittest.TestCase):
 
             rpc_log: list[dict[str, object]] = []
 
-            def _rpc_deadline_then_fb(payload: dict[str, object], timeout_sec: float = 5.0, *, allow_retry: bool = False):
-                del timeout_sec, allow_retry
+            def _rpc_deadline_then_fb(
+                payload: dict[str, object],
+                timeout_sec: float = 5.0,
+                *,
+                allow_retry: bool = False,
+                deadline: float | None = None,
+                raise_not_sent: bool = False,
+                on_sent: object = None,
+            ):
+                del timeout_sec, allow_retry, deadline, raise_not_sent, on_sent
                 rpc_log.append(dict(payload))
                 op = payload.get("cmd")
                 if op == "key_state":
@@ -1080,8 +1088,16 @@ class TestPhase1ColdReviewRegressions(unittest.TestCase):
                 mac_rpcs: list[dict[str, object]] = []
                 mac_clock = [200.0]
 
-                def _mac_rpc(payload: dict[str, object], timeout_sec: float = 5.0, *, allow_retry: bool = False):
-                    del timeout_sec, allow_retry
+                def _mac_rpc(
+                    payload: dict[str, object],
+                    timeout_sec: float = 5.0,
+                    *,
+                    allow_retry: bool = False,
+                    deadline: float | None = None,
+                    raise_not_sent: bool = False,
+                    on_sent: object = None,
+                ):
+                    del timeout_sec, allow_retry, deadline, raise_not_sent, on_sent
                     mac_rpcs.append(dict(payload))
                     if payload.get("cmd") == "key_state":
                         return {"ok": True, "hotkey_held": False}
@@ -1354,8 +1370,16 @@ class TestPhase1ColdReviewRegressions(unittest.TestCase):
 
             mac_calls: list[dict[str, object]] = []
 
-            def _mac_not_sent_then_clip_ok(payload: dict[str, object], timeout_sec: float = 5.0, *, allow_retry: bool = False):
-                del timeout_sec, allow_retry
+            def _mac_not_sent_then_clip_ok(
+                payload: dict[str, object],
+                timeout_sec: float = 5.0,
+                *,
+                allow_retry: bool = False,
+                deadline: float | None = None,
+                raise_not_sent: bool = False,
+                on_sent: object = None,
+            ):
+                del timeout_sec, allow_retry, deadline, raise_not_sent, on_sent
                 mac_calls.append(dict(payload))
                 if payload.get("cmd") == "key_state":
                     return {"ok": True, "hotkey_held": False}
@@ -1375,8 +1399,16 @@ class TestPhase1ColdReviewRegressions(unittest.TestCase):
             mac_calls.clear()
             beeps.clear()
 
-            def _mac_partial(payload: dict[str, object], timeout_sec: float = 5.0, *, allow_retry: bool = False):
-                del timeout_sec, allow_retry
+            def _mac_partial(
+                payload: dict[str, object],
+                timeout_sec: float = 5.0,
+                *,
+                allow_retry: bool = False,
+                deadline: float | None = None,
+                raise_not_sent: bool = False,
+                on_sent: object = None,
+            ):
+                del timeout_sec, allow_retry, deadline, raise_not_sent, on_sent
                 mac_calls.append(dict(payload))
                 if payload.get("cmd") == "key_state":
                     return {"ok": True, "hotkey_held": False}
@@ -1499,9 +1531,15 @@ class TestPhase1ColdReviewRegressions(unittest.TestCase):
             seen_fb_timeouts: list[float] = []
 
             def _mac_not_sent_then_fb_unknown(
-                payload: dict[str, object], timeout_sec: float = 5.0, *, allow_retry: bool = False
+                payload: dict[str, object],
+                timeout_sec: float = 5.0,
+                *,
+                allow_retry: bool = False,
+                deadline: float | None = None,
+                raise_not_sent: bool = False,
+                on_sent: object = None,
             ):
-                del allow_retry
+                del allow_retry, deadline, raise_not_sent, on_sent
                 if payload.get("cmd") == "key_state":
                     return {"ok": True, "hotkey_held": False}
                 if not payload.get("force_clipboard_only"):
@@ -1521,9 +1559,15 @@ class TestPhase1ColdReviewRegressions(unittest.TestCase):
 
             # Also verify confirmed not_sent on fallback preserves paste_not_sent
             def _mac_not_sent_then_fb_not_sent(
-                payload: dict[str, object], timeout_sec: float = 5.0, *, allow_retry: bool = False
+                payload: dict[str, object],
+                timeout_sec: float = 5.0,
+                *,
+                allow_retry: bool = False,
+                deadline: float | None = None,
+                raise_not_sent: bool = False,
+                on_sent: object = None,
             ):
-                del timeout_sec, allow_retry
+                del timeout_sec, allow_retry, deadline, raise_not_sent, on_sent
                 if payload.get("cmd") == "key_state":
                     return {"ok": True, "hotkey_held": False}
                 raise _ShimWriteTimeout("shim_stdin_write_timeout", write_status="not_sent")
@@ -1588,8 +1632,16 @@ class TestPhase1ColdReviewRegressions(unittest.TestCase):
             mac_paste_rpcs: list[dict[str, object]] = []
             mac_clip_rpcs: list[dict[str, object]] = []
 
-            def _mac_rpc(payload: dict[str, object], timeout_sec: float = 5.0, *, allow_retry: bool = False):
-                del timeout_sec, allow_retry
+            def _mac_rpc(
+                payload: dict[str, object],
+                timeout_sec: float = 5.0,
+                *,
+                allow_retry: bool = False,
+                deadline: float | None = None,
+                raise_not_sent: bool = False,
+                on_sent: object = None,
+            ):
+                del timeout_sec, allow_retry, deadline, raise_not_sent, on_sent
                 if payload.get("cmd") == "key_state":
                     return {"ok": True, "hotkey_held": False}
                 if payload.get("force_clipboard_only"):
@@ -1937,9 +1989,15 @@ class TestPhase1ColdReviewRegressions(unittest.TestCase):
                 calls_1: list[tuple[dict[str, object], float]] = []
 
                 def _rpc_not_sent_1500ms(
-                    payload: dict[str, object], timeout_sec: float = 5.0, *, allow_retry: bool = False
+                    payload: dict[str, object],
+                    timeout_sec: float = 5.0,
+                    *,
+                    allow_retry: bool = False,
+                    deadline: float | None = None,
+                    raise_not_sent: bool = False,
+                    on_sent: object = None,
                 ):
-                    del allow_retry
+                    del allow_retry, deadline, raise_not_sent, on_sent
                     if payload.get("cmd") == "key_state":
                         return {"ok": True, "hotkey_held": False}
                     calls_1.append((dict(payload), timeout_sec))
@@ -1964,9 +2022,15 @@ class TestPhase1ColdReviewRegressions(unittest.TestCase):
                 calls_2: list[tuple[dict[str, object], float]] = []
 
                 def _rpc_dl_exceeded_1000ms(
-                    payload: dict[str, object], timeout_sec: float = 5.0, *, allow_retry: bool = False
+                    payload: dict[str, object],
+                    timeout_sec: float = 5.0,
+                    *,
+                    allow_retry: bool = False,
+                    deadline: float | None = None,
+                    raise_not_sent: bool = False,
+                    on_sent: object = None,
                 ):
-                    del allow_retry
+                    del allow_retry, deadline, raise_not_sent, on_sent
                     if payload.get("cmd") == "key_state":
                         return {"ok": True, "hotkey_held": False}
                     calls_2.append((dict(payload), timeout_sec))
@@ -1995,9 +2059,15 @@ class TestPhase1ColdReviewRegressions(unittest.TestCase):
                 calls_3: list[dict[str, object]] = []
 
                 def _rpc_not_sent_exhausted(
-                    payload: dict[str, object], timeout_sec: float = 5.0, *, allow_retry: bool = False
+                    payload: dict[str, object],
+                    timeout_sec: float = 5.0,
+                    *,
+                    allow_retry: bool = False,
+                    deadline: float | None = None,
+                    raise_not_sent: bool = False,
+                    on_sent: object = None,
                 ):
-                    del timeout_sec, allow_retry
+                    del timeout_sec, allow_retry, deadline, raise_not_sent, on_sent
                     if payload.get("cmd") == "key_state":
                         return {"ok": True, "hotkey_held": False}
                     calls_3.append(dict(payload))
@@ -2015,9 +2085,15 @@ class TestPhase1ColdReviewRegressions(unittest.TestCase):
                 calls_4: list[dict[str, object]] = []
 
                 def _rpc_dl_exceeded_exhausted(
-                    payload: dict[str, object], timeout_sec: float = 5.0, *, allow_retry: bool = False
+                    payload: dict[str, object],
+                    timeout_sec: float = 5.0,
+                    *,
+                    allow_retry: bool = False,
+                    deadline: float | None = None,
+                    raise_not_sent: bool = False,
+                    on_sent: object = None,
                 ):
-                    del timeout_sec, allow_retry
+                    del timeout_sec, allow_retry, deadline, raise_not_sent, on_sent
                     if payload.get("cmd") == "key_state":
                         return {"ok": True, "hotkey_held": False}
                     calls_4.append(dict(payload))
@@ -2041,9 +2117,15 @@ class TestPhase1ColdReviewRegressions(unittest.TestCase):
                 calls_5: list[dict[str, object]] = []
 
                 def _rpc_must_not_send(
-                    payload: dict[str, object], timeout_sec: float = 5.0, *, allow_retry: bool = False
+                    payload: dict[str, object],
+                    timeout_sec: float = 5.0,
+                    *,
+                    allow_retry: bool = False,
+                    deadline: float | None = None,
+                    raise_not_sent: bool = False,
+                    on_sent: object = None,
                 ):
-                    del timeout_sec, allow_retry
+                    del timeout_sec, allow_retry, deadline, raise_not_sent, on_sent
                     calls_5.append(dict(payload))
                     return {"ok": True, "posted": True, "clipboard": True}
 

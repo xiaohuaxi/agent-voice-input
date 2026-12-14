@@ -262,15 +262,19 @@ class TestV100AuditFixes(unittest.TestCase):
                     return subprocess.CompletedProcess(["osascript"], 0, "ok\n", "")
                 return subprocess.CompletedProcess(["osascript"], 0, "", "")
 
+            from agent_voice_input.platform_macos import _FrontmostProbeResult
+
             try:
                 with mock.patch.object(
                     plat,
-                    "_query_frontmost_process_and_title",
-                    return_value=("Ghostty", GHOSTTY_BUNDLE_ID, "Ghostty", 4100),
+                    "_query_frontmost_probe",
+                    return_value=_FrontmostProbeResult(
+                        process="Ghostty", bundle_id=GHOSTTY_BUNDLE_ID, title="Ghostty", pid=4100
+                    ),
                 ), mock.patch.object(
                     plat,
-                    "_query_ghostty_terminal",
-                    side_effect=lambda: ghostty_query_box[0],
+                    "_query_ghostty_terminal_ex",
+                    side_effect=lambda *, deadline=None: ("ok_front", ghostty_query_box[0]),
                 ), mock.patch.object(
                     plat, "_resolve_tmux_exe", return_value="/opt/homebrew/bin/tmux"
                 ), mock.patch.object(
@@ -1216,15 +1220,16 @@ class TestV100AuditFixes(unittest.TestCase):
                 tracker=tracker,
             )
             try:
-                def _query_ghostty_after_switch() -> tuple[str, str, str, str, int]:
+                def _query_ghostty_after_switch(*, deadline: float | None = None) -> tuple[str, tuple[str, str, str, str, int]]:
+                    del deadline
                     # Wait until mid-start switch happened to verify title conflict catches B even when concurrent
                     start_switched.wait(timeout=2.0)
-                    return ghostty_box[0]
+                    return ("ok_front", ghostty_box[0])
 
                 with mock.patch.object(
                     plat, "_which", side_effect=lambda name: f"/usr/bin/{name}" if name in ("osascript", "pbcopy") else None
                 ), mock.patch.object(
-                    plat, "_query_ghostty_terminal", side_effect=_query_ghostty_after_switch
+                    plat, "_query_ghostty_terminal_ex", side_effect=_query_ghostty_after_switch
                 ), mock.patch.object(
                     plat, "_resolve_tmux_exe", return_value="/opt/homebrew/bin/tmux"
                 ), mock.patch.object(
@@ -1874,10 +1879,11 @@ class TestV100AuditFixes(unittest.TestCase):
             start_rec_entered = threading.Event()
             tmux_deliveries: list[tuple[str, str]] = []
 
-            def _slow_ghostty_query() -> tuple[str, str, str, str, int]:
+            def _slow_ghostty_query(*, deadline: float | None = None) -> tuple[str, tuple[str, str, str, str, int]]:
+                del deadline
                 fg_probe_entered.set()
                 release_fg_probe.wait(timeout=3.0)
-                return ("surf-1", "Ghostty", "/dev/ttys905", str(repo_a), 4200)
+                return ("ok_front", ("surf-1", "Ghostty", "/dev/ttys905", str(repo_a), 4200))
 
             def _fast_start_rec(rt: Path, *, loopback: bool = False, seq_id: int | None = None, cancel_token: Any = None) -> None:
                 del rt, loopback, seq_id
@@ -1904,13 +1910,19 @@ class TestV100AuditFixes(unittest.TestCase):
                 refiner=_NoopRefiner(),
                 tracker=tracker,
             )
+            from agent_voice_input.platform_macos import _FrontmostProbeResult
+
             try:
                 with mock.patch.object(
                     plat, "_which", side_effect=lambda name: f"/usr/bin/{name}" if name in ("osascript", "pbcopy") else None
                 ), mock.patch.object(
-                    plat, "_query_frontmost_process_and_title", return_value=("Ghostty", GHOSTTY_BUNDLE_ID, "Ghostty", 4100)
+                    plat,
+                    "_query_frontmost_probe",
+                    return_value=_FrontmostProbeResult(
+                        process="Ghostty", bundle_id=GHOSTTY_BUNDLE_ID, title="Ghostty", pid=4100
+                    ),
                 ), mock.patch.object(
-                    plat, "_query_ghostty_terminal", side_effect=_slow_ghostty_query
+                    plat, "_query_ghostty_terminal_ex", side_effect=_slow_ghostty_query
                 ), mock.patch.object(
                     plat, "_resolve_tmux_exe", return_value="/opt/homebrew/bin/tmux"
                 ), mock.patch.object(

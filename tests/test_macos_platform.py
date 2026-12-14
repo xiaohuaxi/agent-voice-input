@@ -701,10 +701,14 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
 
             with mock.patch.object(
                 plat_init_fail,
-                "_query_frontmost_process_and_title",
-                return_value=("Ghostty", GHOSTTY_BUNDLE_ID, "Ghostty", 4242),
+                "_query_frontmost_probe",
+                return_value=_FrontmostProbeResult(
+                    process="Ghostty", bundle_id=GHOSTTY_BUNDLE_ID, title="Ghostty", pid=4242
+                ),
             ), mock.patch.object(
-                plat_init_fail, "_query_ghostty_terminal", return_value=("surf-split-1", "zsh", "/dev/ttys019", "/tmp", 0)
+                plat_init_fail,
+                "_query_ghostty_terminal_ex",
+                return_value=("ok_front", ("surf-split-1", "zsh", "/dev/ttys019", "/tmp", 0)),
             ):
                 fg_split = plat_init_fail.get_foreground_window()
             self.assertEqual(fg_split.surface_id, "surf-split-1")
@@ -847,7 +851,7 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
                 finally:
                     daemon.close()
 
-            # 2. Ghostty fallback when _query_ghostty_terminal returns None: fetches AXTitle on demand & NEVER blindly injects fg.surface_id
+            # 2. Ghostty fallback when _query_ghostty_terminal_ex returns unavailable: fetches AXTitle on demand & NEVER blindly injects fg.surface_id
             ghostty_query_enabled = [False]
             ghostty_inject_calls: list[list[str]] = []
 
@@ -1267,7 +1271,7 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
                 plat.beep = lambda kind: beep_calls.append(kind)  # type: ignore[method-assign]
                 plat.start_recording = lambda _rt, *, loopback=False, seq_id=None, cancel_token=None: rec_starts.append(loopback)  # type: ignore[method-assign]
                 plat.stop_recording = lambda *, drain=True: (_voiced_wav(), "avfoundation")  # type: ignore[method-assign]
-                plat.cancel_recording = lambda: cancel_calls.append(1)  # type: ignore[method-assign]
+                plat.cancel_recording = lambda *, deadline=None: cancel_calls.append(1)  # type: ignore[method-assign]
 
                 # 1. Chinese macOS built-in Terminal (`终端` / `com.apple.Terminal`) is allowed and pastes via Cmd+V
                 zh_term_win = ForegroundWindow(0, "终端", "codex — zsh", bundle_id="com.apple.Terminal", pid=601)
@@ -4167,7 +4171,9 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
                     cache_dir=tmp / "cache",
                 )
                 plat._copy_to_clipboard = lambda _txt: True  # type: ignore[method-assign]
-                plat.get_foreground_window = lambda hint=None: term_win  # type: ignore[method-assign]
+                plat.get_foreground_window = (  # type: ignore[method-assign]
+                    lambda *, hint=None, deadline=None: plat._enrich_window_tmux_target(term_win, deadline=deadline)
+                )
                 plat._run_osascript = lambda *a, **kw: (_ for _ in ()).throw(  # type: ignore[method-assign]
                     AssertionError("unattended Terminal.app + tmux paste must spawn zero osascript calls")
                 )
@@ -4245,7 +4251,9 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
                     assert m_gui is not None
                     self.assertEqual((m_gui.cli, m_gui.session_id, m_gui.matched_by), ("codex", sid, "tmux_proc_scan"))
 
-                    plat.get_foreground_window = lambda hint=None: alac_win  # type: ignore[method-assign]
+                    plat.get_foreground_window = (  # type: ignore[method-assign]
+                        lambda *, hint=None, deadline=None: plat._enrich_window_tmux_target(alac_win, deadline=deadline)
+                    )
                     plat._run_osascript = lambda args, **kw: (  # type: ignore[method-assign]
                         alac_osa_calls.append(list(args))
                         or subprocess.CompletedProcess(["osascript", *args], 1, "", "not allowed to send keystrokes (1002)")
@@ -4480,7 +4488,17 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
             key_rpc_calls: list[tuple[dict[str, object], bool]] = []
             held_handler: list[Any] = [lambda: {"ok": True, "hotkey_held": True}]
 
-            def dispatch_shim_rpc(payload: dict[str, object], timeout_sec: float = 0.8, *, allow_retry: bool = True) -> dict[str, object]:
+            def dispatch_shim_rpc(
+                payload: dict[str, object],
+                timeout_sec: float = 0.8,
+                *,
+                allow_retry: bool = True,
+                deadline: float | None = None,
+                cancel_token: object = None,
+                raise_not_sent: bool = False,
+                on_sent: object = None,
+            ) -> dict[str, object]:
+                del timeout_sec, deadline, cancel_token, raise_not_sent, on_sent
                 if payload.get("cmd") == "fg_window":
                     return {
                         "ok": True,
@@ -5180,14 +5198,15 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
                 with mock.patch("agent_voice_input.platform_macos._can_automate_bundle_without_prompt", return_value=True), mock.patch.object(
                     plat_it, "_run_osascript", side_effect=_fake_osa
                 ), mock.patch("agent_voice_input.platform_macos.time.monotonic", side_effect=lambda: fake_now[0]):
-                    self.assertIsNone(plat_it._query_iterm2_terminal())
+                    self.assertEqual(plat_it._query_iterm2_terminal_ex(), ("err", None))
                     osa_mode[0] = "ok"
                     # Within 60s cooldown: skipped without invoking osascript
                     fake_now[0] = 120.0
-                    self.assertIsNone(plat_it._query_iterm2_terminal())
+                    self.assertEqual(plat_it._query_iterm2_terminal_ex(), ("err", None))
                     # Past 60s cooldown: recovers automatically without daemon restart!
                     fake_now[0] = 165.0
-                    res = plat_it._query_iterm2_terminal()
+                    verdict, res = plat_it._query_iterm2_terminal_ex()
+                    self.assertEqual(verdict, "ok_unknown")
                     self.assertIsNotNone(res)
                     assert res is not None
                     self.assertEqual(res[2], "/dev/ttys008")
@@ -5281,7 +5300,9 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
 
             def wire_plat(plat: MacOSPlatform, key_state_fn: Callable[[], bool | None]) -> None:
                 plat._has_managed_shim = lambda: True  # type: ignore[method-assign]
-                plat._query_shim_key_state = key_state_fn  # type: ignore[method-assign]
+                plat._query_shim_key_state = (  # type: ignore[method-assign]
+                    lambda *, immediate=False, timeout_sec=0.8, deadline=None: key_state_fn()
+                )
                 plat._flush_shim_events = lambda timeout_sec=0.05: True  # type: ignore[method-assign]
                 plat.beep = lambda _k: None  # type: ignore[method-assign]
                 plat._shim_rpc = lambda payload, timeout_sec=0.8, **kw: (  # type: ignore[method-assign]
@@ -6097,7 +6118,9 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
                 #     routes single force_clipboard_only RPC (0 auto-paste RPCs, 0 pbcopy)!
                 fg_seq = iter([orig_codex, swapped_cloud])
                 verified_titles: list[str] = []
-                with mock.patch.object(plat, "_query_paste_foreground_window", side_effect=lambda: next(fg_seq)):
+                with mock.patch.object(
+                    plat, "_query_paste_foreground_window", side_effect=lambda *, deadline=None: next(fg_seq)
+                ):
                     out_drift = plat.deliver_text(
                         "本地对话文本",
                         seq_id=301,
@@ -6136,7 +6159,8 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
                 clip_only_rpcs.clear()
                 fg_err_calls = [0]
 
-                def _fg_ok_then_err() -> ForegroundWindow:
+                def _fg_ok_then_err(*, deadline: float | None = None) -> ForegroundWindow:
+                    del deadline
                     fg_err_calls[0] += 1
                     if fg_err_calls[0] == 1:
                         return orig_codex
@@ -6171,33 +6195,29 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
             cfg.audio.beep = False
             plat = MacOSPlatform(cfg, env=env, cache_dir=tmp / "cache")
             try:
-                # 1. Verdict matrix for _query_ghostty_terminal_ex and legacy _query_ghostty_terminal
+                # 1. Verdict matrix for _query_ghostty_terminal_ex
                 out_front = _APPLE_SEP.join(["surf-1", "zsh", "/dev/ttys001", str(tmp), "701", "1"]) + "\n"
                 with mock.patch.object(plat, "_run_osascript", return_value=subprocess.CompletedProcess(["osascript"], 0, out_front, "")):
                     verdict, info = plat._query_ghostty_terminal_ex()
                     self.assertEqual(verdict, "ok_front")
                     self.assertEqual(info, ("surf-1", "zsh", "/dev/ttys001", str(tmp), 701))
-                    self.assertEqual(plat._query_ghostty_terminal(), info)
 
                 out_back = _APPLE_SEP.join(["surf-1", "zsh", "/dev/ttys001", str(tmp), "701", "0"]) + "\n"
                 with mock.patch.object(plat, "_run_osascript", return_value=subprocess.CompletedProcess(["osascript"], 0, out_back, "")):
                     verdict, info = plat._query_ghostty_terminal_ex()
                     self.assertEqual(verdict, "not_frontmost")
                     self.assertEqual(info, ("surf-1", "zsh", "/dev/ttys001", str(tmp), 701))
-                    self.assertIsNone(plat._query_ghostty_terminal())
 
                 with mock.patch.object(plat, "_run_osascript", return_value=subprocess.CompletedProcess(["osascript"], 0, "not_frontmost\n", "")):
                     verdict, info = plat._query_ghostty_terminal_ex()
                     self.assertEqual(verdict, "not_frontmost")
                     self.assertIsNone(info)
-                    self.assertIsNone(plat._query_ghostty_terminal())
 
                 out_legacy5 = _APPLE_SEP.join(["surf-5", "codex", "/dev/ttys005", str(tmp), "705"]) + "\n"
                 with mock.patch.object(plat, "_run_osascript", return_value=subprocess.CompletedProcess(["osascript"], 0, out_legacy5, "")):
                     verdict, info = plat._query_ghostty_terminal_ex()
                     self.assertEqual(verdict, "ok_unknown")
                     self.assertEqual(info, ("surf-5", "codex", "/dev/ttys005", str(tmp), 705))
-                    self.assertEqual(plat._query_ghostty_terminal(), info)
 
                 for bad_res in (
                     None,
@@ -7031,17 +7051,21 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
                 self.assertEqual(paste_rpcs_p1, [])
                 self.assertEqual(copied_p1, ["tab a speech"])
 
-                # R2 P2-1 (no inspect.signature reflection shell per architecture contract):
-                #          overridden _query_ghostty_terminal works with both deadline-accepting and 0-arg stubs.
+                # R2 P2-1: _resolve_ghostty_focus calls _query_ghostty_terminal_ex directly with deadline
+                #          and accepts both ok_front and ok_unknown for single-instance Ghostty.
                 stub_info = ("surf-stub", "zsh", "/dev/ttys009", str(tmp), 1234)
-                with mock.patch.object(plat, "_query_ghostty_terminal", side_effect=lambda *, deadline=None: stub_info):
+                with mock.patch.object(
+                    plat, "_query_ghostty_terminal_ex", side_effect=lambda *, deadline=None: ("ok_front", stub_info)
+                ):
                     res_kw = plat._resolve_ghostty_focus(app_pid=901, app_hwnd=101, app_instances=1, deadline=999.0)
                 self.assertEqual(res_kw.kind, "surface")
                 self.assertEqual(res_kw.info, stub_info)
-                with mock.patch.object(plat, "_query_ghostty_terminal", side_effect=lambda: stub_info):
-                    res_no_kw = plat._resolve_ghostty_focus(app_pid=901, app_hwnd=101, app_instances=1, deadline=999.0)
-                self.assertEqual(res_no_kw.kind, "surface")
-                self.assertEqual(res_no_kw.info, stub_info)
+                with mock.patch.object(
+                    plat, "_query_ghostty_terminal_ex", side_effect=lambda *, deadline=None: ("ok_unknown", stub_info)
+                ):
+                    res_unk = plat._resolve_ghostty_focus(app_pid=901, app_hwnd=101, app_instances=1, deadline=999.0)
+                self.assertEqual(res_unk.kind, "surface")
+                self.assertEqual(res_unk.info, stub_info)
 
                 # R2 P2-3: _query_ghostty_fallback_delivery_window fails fast on shim disconnect/RPC loss
                 #          WITHOUT spawning System Events osascript!
@@ -7097,9 +7121,13 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
                     self.assertEqual(w.app_instances, 2)
                     self.assertTrue(w.tty_ambiguous)
 
-                # 4) Overridden get_foreground_window stub stays compatible and still drifts unsurfaced Ghostty
+                # 4) Unsurfaced Ghostty resolved during capture_lightweight_origin still drifts
                 stub_ghostty = ForegroundWindow(101, "Ghostty", "zsh", GHOSTTY_BUNDLE_ID, pid=901, app_instances=1)
-                with mock.patch.object(plat, "get_foreground_window", return_value=stub_ghostty):
+                p_ghostty = _FrontmostProbeResult("Ghostty", GHOSTTY_BUNDLE_ID, "zsh", 901, 101, True, True, app_instances=1)
+                with (
+                    mock.patch.object(plat, "_query_frontmost_probe", return_value=p_ghostty),
+                    mock.patch.object(plat, "_resolve_ghostty_window", return_value=stub_ghostty),
+                ):
                     w_stub = plat.capture_lightweight_origin()
                 self.assertTrue(w_stub.origin_drifted)
                 self.assertEqual(w_stub.process, "Ghostty")
@@ -7176,8 +7204,8 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
                 for proc, bid in (("Terminal", APPLE_TERMINAL_BUNDLE_ID), ("iTerm2", "com.googlecode.iterm2")):
                     hint_multi = ForegroundWindow(88, proc, "zsh", bid, pid=701, ax_trusted=True, app_instances=2)
                     with (
-                        mock.patch.object(plat, "_query_apple_terminal", side_effect=AssertionError("must skip AppleScript")),
-                        mock.patch.object(plat, "_query_iterm2_terminal", side_effect=AssertionError("must skip AppleScript")),
+                        mock.patch.object(plat, "_query_apple_terminal_ex", side_effect=AssertionError("must skip AppleScript")),
+                        mock.patch.object(plat, "_query_iterm2_terminal_ex", side_effect=AssertionError("must skip AppleScript")),
                         mock.patch.object(plat, "_resolve_tmux_exe", side_effect=AssertionError("must skip tmux")),
                     ):
                         fg = plat.get_foreground_window(hint=hint_multi)
@@ -7198,7 +7226,9 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
                 # 2) saw_other_panel / windowless_shim set tty_ambiguous=True; plain Automation failure stays False
                 hint_panel = ForegroundWindow(88, "Terminal", "Settings", APPLE_TERMINAL_BUNDLE_ID, pid=701, ax_trusted=True, app_instances=1)
                 with (
-                    mock.patch.object(plat, "_query_apple_terminal", return_value=(77, "zsh", "/dev/ttys001", "zsh")),
+                    mock.patch.object(
+                        plat, "_query_apple_terminal_ex", return_value=("ok_frontmost", (77, "zsh", "/dev/ttys001", "zsh"))
+                    ),
                     mock.patch.object(plat, "_resolve_tmux_exe", side_effect=AssertionError("other panel skips tmux")),
                 ):
                     fg_panel = plat.get_foreground_window(hint=hint_panel)
@@ -7206,7 +7236,7 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
 
                 hint_auto_fail = ForegroundWindow(88, "Terminal", "zsh", APPLE_TERMINAL_BUNDLE_ID, pid=701, ax_trusted=True, app_instances=1)
                 with (
-                    mock.patch.object(plat, "_query_apple_terminal", return_value=None),
+                    mock.patch.object(plat, "_query_apple_terminal_ex", return_value=("err", None)),
                     mock.patch.object(plat, "_resolve_tmux_exe", return_value=""),
                 ):
                     fg_auto = plat.get_foreground_window(hint=hint_auto_fail)
@@ -7243,8 +7273,8 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
                     return win
 
                 with (
-                    mock.patch.object(plat, "_call_query_paste_foreground_window", side_effect=_next_fg),
-                    mock.patch.object(plat, "_poll_shim_key_state", side_effect=lambda **_kw: key_states.pop(0)),
+                    mock.patch.object(plat, "_query_paste_foreground_window", side_effect=_next_fg),
+                    mock.patch.object(plat, "_query_shim_key_state", side_effect=lambda **_kw: key_states.pop(0)),
                     mock.patch.object(plat, "_resolve_tmux_exe", return_value=""),
                     mock.patch.object(plat, "_copy_to_clipboard", side_effect=lambda t: (copied.append(t), True)[1]),
                     mock.patch.object(plat, "_run_osascript", side_effect=AssertionError("must NEVER use unguarded System Events")),
@@ -7261,8 +7291,8 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
                 fg_multi_zero = ForegroundWindow(0, "Terminal", "zsh", APPLE_TERMINAL_BUNDLE_ID, pid=701, app_instances=2, tty_ambiguous=True)
                 plat._has_managed_shim = lambda: True  # type: ignore[method-assign]
                 with (
-                    mock.patch.object(plat, "_call_query_paste_foreground_window", return_value=fg_multi_zero),
-                    mock.patch.object(plat, "_poll_shim_key_state", return_value=False),
+                    mock.patch.object(plat, "_query_paste_foreground_window", return_value=fg_multi_zero),
+                    mock.patch.object(plat, "_query_shim_key_state", return_value=False),
                     mock.patch.object(plat, "_copy_via_shim_clip", side_effect=lambda t, **_kw: (copied2.append(t), (True, "clipboard_only", 9, 1, 0))[1]),
                     mock.patch.object(plat, "_deliver_cmd_v_via_shim_clip", side_effect=AssertionError("must not paste without expect_hwnd")),
                 ):
@@ -7328,7 +7358,7 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
                 )
                 posted = [0]
                 with (
-                    mock.patch.object(plat, "_call_query_paste_foreground_window", return_value=plain_fg),
+                    mock.patch.object(plat, "_query_paste_foreground_window", return_value=plain_fg),
                     mock.patch.object(plat, "_resolve_tmux_exe", return_value="/usr/bin/tmux"),
                     mock.patch.object(plat, "_invoke_tmux_buffer_delivery", side_effect=AssertionError("must not blind-paste into $TMUX")),
                     mock.patch.object(plat, "_copy_to_clipboard", return_value=True),
@@ -7368,7 +7398,7 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
                     enriched_wez = plat._enrich_window_tmux_target(wez_win)
                     self.assertTrue(enriched_wez.tty_ambiguous)
                     self.assertEqual(enriched_wez.tmux_pane, "")
-                    with mock.patch.object(plat, "_call_query_paste_foreground_window", return_value=enriched_wez):
+                    with mock.patch.object(plat, "_query_paste_foreground_window", return_value=enriched_wez):
                         out_multi = plat.deliver_text("multi-pty text", seq_id=21, origin_window=enriched_wez)
                 self.assertTrue(out_multi.pasted)
                 self.assertEqual(posted_multi[0], 1)
@@ -7430,7 +7460,7 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
                 self.assertFalse(plat._is_focus_drifted(orig_iterm_multi_a, cur_iterm_single_same_a_tmux))
                 for idx, cur_drifted in enumerate((cur_iterm_single_b, cur_iterm_single_b_tmux)):
                     with (
-                        mock.patch.object(plat, "_call_query_paste_foreground_window", return_value=cur_drifted),
+                        mock.patch.object(plat, "_query_paste_foreground_window", return_value=cur_drifted),
                         mock.patch.object(plat, "_resolve_tmux_exe", return_value="/usr/bin/tmux"),
                         mock.patch.object(plat, "_invoke_tmux_buffer_delivery", side_effect=AssertionError("must not tmux-paste on drift")),
                         mock.patch.object(plat, "_copy_to_clipboard", return_value=True),
@@ -7544,10 +7574,10 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
             plat = MacOSPlatform(Config(), env=env, cache_dir=Path(td))
             try:
                 cases = (
-                    ("Terminal", APPLE_TERMINAL_BUNDLE_ID, "at1", plat._query_apple_terminal, plat._query_apple_terminal_ex),
-                    ("iTerm2", "com.googlecode.iterm2", "it1", plat._query_iterm2_terminal, plat._query_iterm2_terminal_ex),
+                    ("Terminal", APPLE_TERMINAL_BUNDLE_ID, "at1", plat._query_apple_terminal_ex),
+                    ("iTerm2", "com.googlecode.iterm2", "it1", plat._query_iterm2_terminal_ex),
                 )
-                for proc, bid, tag, query_4, query_ex in cases:
+                for proc, bid, tag, query_ex in cases:
                     with mock.patch("agent_voice_input.platform_macos._can_automate_bundle_without_prompt", return_value=True):
                         # 1) app_instances == 0 + isFront="0" (6-field) AND "not_frontmost" (0 windows):
                         #    discard tty/wid/title, set tty_ambiguous=True & origin_drifted=True,
@@ -7564,9 +7594,7 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
                             ):
                                 fg_rej = plat.get_foreground_window(hint=hint_unk)
                                 v_ex, _ = query_ex()
-                                q4 = query_4()
                             self.assertEqual(v_ex, "not_frontmost")
-                            self.assertIsNone(q4)
                             self.assertTrue(fg_rej.tty_ambiguous)
                             self.assertTrue(fg_rej.origin_drifted)
                             self.assertEqual(fg_rej.tty, "")
@@ -7583,10 +7611,8 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
                         ):
                             fg_ok0 = plat.get_foreground_window(hint=hint_ok0)
                             v_ok, info_ok = query_ex()
-                            q4_ok = query_4()
                         self.assertEqual(v_ok, "ok_frontmost")
                         self.assertIsNotNone(info_ok)
-                        self.assertEqual(q4_ok, info_ok)
                         self.assertFalse(fg_ok0.origin_drifted)
                         self.assertFalse(fg_ok0.tty_ambiguous)
                         self.assertEqual(fg_ok0.tty, "/dev/ttys002")
@@ -7601,10 +7627,8 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
                         ):
                             fg_leg = plat.get_foreground_window(hint=hint_ok0)
                             v_leg, info_leg = query_ex()
-                            q4_leg = query_4()
                         self.assertEqual(v_leg, "ok_unknown")
                         self.assertIsNotNone(info_leg)
-                        self.assertEqual(q4_leg, info_leg)
                         self.assertFalse(fg_leg.origin_drifted)
                         self.assertEqual(fg_leg.tty, "/dev/ttys003")
 
@@ -8027,7 +8051,7 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
 
                     with (
                         mock.patch("agent_voice_input.platform_macos._can_automate_bundle_without_prompt", return_value=True),
-                        mock.patch.object(plat, "_recheck_frontmost_probe", return_value=probe_outer),
+                        mock.patch.object(plat, "_query_frontmost_probe", return_value=probe_outer),
                         mock.patch.object(plat, "_run_osascript", return_value=subprocess.CompletedProcess(["osascript"], 0, osa_out, "")),
                         mock.patch.object(plat, "_resolve_tmux_exe", return_value="/usr/bin/tmux"),
                         mock.patch(
@@ -8377,7 +8401,7 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
                                 return_value=True,
                             ),
                             mock.patch.object(plat, "_which", return_value="/usr/bin/osascript"),
-                            mock.patch.object(plat, "_recheck_frontmost_probe", return_value=probe_live),
+                            mock.patch.object(plat, "_query_frontmost_probe", return_value=probe_live),
                             mock.patch.object(
                                 plat,
                                 "_run_osascript",
@@ -8695,7 +8719,7 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
                                     return_value=True,
                                 ),
                                 mock.patch.object(plat, "_which", return_value="/usr/bin/osascript"),
-                                mock.patch.object(plat, "_recheck_frontmost_probe", return_value=probe_live),
+                                mock.patch.object(plat, "_query_frontmost_probe", return_value=probe_live),
                                 mock.patch.object(
                                     plat,
                                     "_run_osascript",
@@ -8761,7 +8785,7 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
                                     return_value=True,
                                 ),
                                 mock.patch.object(plat, "_which", return_value="/usr/bin/osascript"),
-                                mock.patch.object(plat, "_recheck_frontmost_probe", return_value=probe_live),
+                                mock.patch.object(plat, "_query_frontmost_probe", return_value=probe_live),
                                 mock.patch.object(
                                     plat,
                                     "_run_osascript",
@@ -8911,7 +8935,7 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
                                     return_value=True,
                                 ),
                                 mock.patch.object(plat, "_which", return_value="/usr/bin/osascript"),
-                                mock.patch.object(plat, "_recheck_frontmost_probe", return_value=probe_live),
+                                mock.patch.object(plat, "_query_frontmost_probe", return_value=probe_live),
                                 mock.patch.object(
                                     plat,
                                     "_run_osascript",
@@ -8974,7 +8998,7 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
                                         return_value=True,
                                     ),
                                     mock.patch.object(plat, "_which", return_value="/usr/bin/osascript"),
-                                    mock.patch.object(plat, "_recheck_frontmost_probe", return_value=probe_live),
+                                    mock.patch.object(plat, "_query_frontmost_probe", return_value=probe_live),
                                     mock.patch.object(
                                         plat,
                                         "_run_osascript",
@@ -9123,7 +9147,7 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
                                     return_value=True,
                                 ),
                                 mock.patch.object(plat, "_which", return_value="/usr/bin/osascript"),
-                                mock.patch.object(plat, "_recheck_frontmost_probe", return_value=probe_live),
+                                mock.patch.object(plat, "_query_frontmost_probe", return_value=probe_live),
                                 mock.patch.object(
                                     plat,
                                     "_run_osascript",
@@ -9183,7 +9207,7 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
                                     return_value=True,
                                 ),
                                 mock.patch.object(plat, "_which", return_value="/usr/bin/osascript"),
-                                mock.patch.object(plat, "_recheck_frontmost_probe", return_value=probe_live),
+                                mock.patch.object(plat, "_query_frontmost_probe", return_value=probe_live),
                                 mock.patch.object(
                                     plat,
                                     "_run_osascript",

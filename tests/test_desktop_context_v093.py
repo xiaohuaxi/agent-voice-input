@@ -2756,13 +2756,22 @@ class DesktopGuiContextV093Tests(unittest.TestCase):
                 self.assertEqual(len(pasted_texts), 1)
 
                 # (v) Window switches from local Codex thread -> cloud ChatGPT DURING key-release wait -> post-wait check intercepts!
+                from agent_voice_input import platform_macos as _pmac
+
                 fg_seq = iter([orig_win, cloud_fg])
                 key_seq = iter([True, False])
                 with mock.patch.object(
-                    plat, "_query_paste_foreground_window", side_effect=lambda: next(fg_seq)
-                ), mock.patch.object(plat, "_has_managed_shim", return_value=True), mock.patch.object(
-                    plat, "_query_shim_key_state", side_effect=lambda: next(key_seq)
-                ), mock.patch.object(plat, "_flush_shim_events"), mock.patch.object(
+                    plat,
+                    "_query_paste_foreground_window",
+                    side_effect=lambda *, deadline=None: next(fg_seq),
+                ) as mock_fg, mock.patch.object(plat, "_has_managed_shim", return_value=True), mock.patch.object(
+                    plat,
+                    "_query_shim_key_state",
+                    side_effect=lambda *, immediate=False, timeout_sec=0.8, deadline=None: next(key_seq),
+                ) as mock_ks, mock.patch(
+                    "agent_voice_input.platform_macos.invoke_same_window_verifier",
+                    wraps=_pmac.invoke_same_window_verifier,
+                ) as mock_verify, mock.patch.object(plat, "_flush_shim_events"), mock.patch.object(
                     plat, "_shim_supports_paste_clip", return_value=False
                 ), mock.patch.object(plat, "_copy_to_clipboard", side_effect=_fake_copy), mock.patch.object(
                     plat, "beep"
@@ -2778,6 +2787,9 @@ class DesktopGuiContextV093Tests(unittest.TestCase):
                 self.assertEqual(res_key_wait_drift.paste.reason, "focus_changed")
                 self.assertEqual(build_pipeline_summary(5, res_key_wait_drift)["delivery_status"], "copied")
                 self.assertEqual(len(pasted_texts), 1)
+                self.assertEqual(mock_fg.call_count, 2)
+                self.assertEqual(mock_ks.call_count, 2)
+                self.assertEqual(mock_verify.call_count, 2)
 
                 # (vi) Real WslPlatform.deliver_text: empty ForegroundWindow(hwnd=0, process="", title="")
                 # MUST fail closed via _make_codex_desktop_same_window_verifier and send force_clipboard_only=True

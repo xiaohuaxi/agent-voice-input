@@ -1528,21 +1528,35 @@ class TestMacOSPlatformDeferredPaste(unittest.TestCase):
 
     def test_fallback_clipboard_propagates_atomic_seq_and_instance_id(self) -> None:
         plat = self._make_macos_plat()
-        self._attach_fake_shim(plat, instance_id=5)
+        _, fake_writer = self._attach_fake_shim(plat, instance_id=5)
         win = _ghostty_win()
+
+        def _fake_clip_rpc(
+            payload,
+            timeout_sec: float = 5.0,
+            *,
+            allow_retry: bool = False,
+            deadline: float | None = None,
+            raise_not_sent: bool = False,
+            on_sent=None,
+        ):
+            del payload, timeout_sec, allow_retry, deadline, raise_not_sent
+            if on_sent is not None:
+                on_sent(fake_writer)
+            return {
+                "ok": True,
+                "clipboard": True,
+                "reason": "clipboard_only",
+                "clipboard_seq": 77,
+                "paste_shortcut_seq": 5,
+            }
 
         with mock.patch.object(
             plat, "_run_osascript", return_value=subprocess.CompletedProcess(["osascript"], 0, "focus_changed\n", "")
         ), mock.patch.object(
             plat,
             "_shim_rpc",
-            return_value={
-                "ok": True,
-                "clipboard": True,
-                "reason": "clipboard_only",
-                "clipboard_seq": 77,
-                "paste_shortcut_seq": 5,
-            },
+            side_effect=_fake_clip_rpc,
         ):
             out = plat.deliver_text("hello", seq_id=1, origin_window=win, suppress_beep=True)
         self.assertFalse(out.pasted)
@@ -1614,7 +1628,9 @@ class TestMacOSPlatformDeferredPaste(unittest.TestCase):
                 "ax_trusted": True,
             },
         ), mock.patch.object(
-            plat, "_query_apple_terminal", return_value=(202, "bash — 80×24", "/dev/ttys002", "bash — 80×24")
+            plat,
+            "_query_apple_terminal_ex",
+            return_value=("ok_frontmost", (202, "bash — 80×24", "/dev/ttys002", "bash — 80×24")),
         ), mock.patch.object(
             plat, "_append_tmux_pane_title", return_value="bash — 80×24 tmux-pane-title"
         ), mock.patch.object(
@@ -1734,7 +1750,7 @@ class TestMacOSPlatformDeferredPaste(unittest.TestCase):
         t_win = _terminal_tmux_win()
         t_probe = _probe_res(bundle_id="com.apple.Terminal", hwnd=202, clipboard_seq=55, key_down_count=8, paste_shortcut_seq=1)
         with mock.patch.object(plat, "_resolve_tmux_exe", return_value="/opt/homebrew/bin/tmux"), mock.patch.object(
-            plat, "_call_query_paste_foreground_window", return_value=t_win
+            plat, "_query_paste_foreground_window", return_value=t_win
         ), mock.patch.object(
             plat, "_resolve_window_tmux_target", return_value=("/tmp/tmux-501/default", "%3")
         ), mock.patch.object(
@@ -1757,7 +1773,7 @@ class TestMacOSPlatformDeferredPaste(unittest.TestCase):
             hwnd=202, process="Terminal", title="tab-2", bundle_id="com.apple.Terminal", tty="/dev/ttys009"
         )
         with mock.patch.object(plat, "_resolve_tmux_exe", return_value="/opt/homebrew/bin/tmux"), mock.patch.object(
-            plat, "_call_query_paste_foreground_window", return_value=wrong_tab_win
+            plat, "_query_paste_foreground_window", return_value=wrong_tab_win
         ), mock.patch.object(plat, "_invoke_tmux_buffer_delivery") as m_tmux_wrong:
             self.assertEqual(
                 plat.deferred_paste_direct(
@@ -1795,7 +1811,7 @@ class TestMacOSPlatformDeferredPaste(unittest.TestCase):
             return subprocess.CompletedProcess(cmd, 0, "", "")
 
         with mock.patch.object(plat, "_resolve_tmux_exe", return_value="/opt/homebrew/bin/tmux"), mock.patch.object(
-            plat, "_call_query_paste_foreground_window", return_value=t_win
+            plat, "_query_paste_foreground_window", return_value=t_win
         ), mock.patch.object(
             plat, "_resolve_window_tmux_target", return_value=("/tmp/tmux-501/default", "%3")
         ), mock.patch.object(
@@ -1825,7 +1841,7 @@ class TestMacOSPlatformDeferredPaste(unittest.TestCase):
             return subprocess.CompletedProcess(cmd, 0, "", "")
 
         with mock.patch.object(plat, "_resolve_tmux_exe", return_value="/opt/homebrew/bin/tmux"), mock.patch.object(
-            plat, "_call_query_paste_foreground_window", return_value=t_win
+            plat, "_query_paste_foreground_window", return_value=t_win
         ), mock.patch.object(
             plat, "_resolve_window_tmux_target", side_effect=lambda *a, **kw: ("/tmp/tmux-501/default", pane_state["cur"])
         ), mock.patch.object(
@@ -1863,7 +1879,7 @@ class TestMacOSPlatformDeferredPaste(unittest.TestCase):
             return ("/tmp/tmux-501/default", "%9")
 
         with mock.patch.object(plat, "_resolve_tmux_exe", return_value="/opt/homebrew/bin/tmux"), mock.patch.object(
-            plat, "_call_query_paste_foreground_window", side_effect=lambda **kw: cur_fg_state["win"]
+            plat, "_query_paste_foreground_window", side_effect=lambda **kw: cur_fg_state["win"]
         ) as m_fg, mock.patch.object(
             plat, "_resolve_window_tmux_target", side_effect=_resolve_by_tty
         ), mock.patch.object(
@@ -1892,7 +1908,7 @@ class TestMacOSPlatformDeferredPaste(unittest.TestCase):
 
         # 1a) Changed before load-buffer -> aborted, zero tmux commands
         with mock.patch.object(plat, "_resolve_tmux_exe", return_value="/opt/homebrew/bin/tmux"), mock.patch.object(
-            plat, "_call_query_paste_foreground_window", return_value=live_tmux_b
+            plat, "_query_paste_foreground_window", return_value=live_tmux_b
         ), mock.patch.object(
             plat, "_resolve_window_tmux_target", return_value=("/tmp/tmux-501/default", "%3")
         ), mock.patch.object(
@@ -1918,7 +1934,7 @@ class TestMacOSPlatformDeferredPaste(unittest.TestCase):
             return subprocess.CompletedProcess(cmd, 0, "", "")
 
         with mock.patch.object(plat, "_resolve_tmux_exe", return_value="/opt/homebrew/bin/tmux"), mock.patch.object(
-            plat, "_call_query_paste_foreground_window", side_effect=lambda **kw: cur_tmux_fg["win"]
+            plat, "_query_paste_foreground_window", side_effect=lambda **kw: cur_tmux_fg["win"]
         ), mock.patch.object(
             plat, "_resolve_window_tmux_target", return_value=("/tmp/tmux-501/default", "%3")
         ), mock.patch.object(
@@ -1937,7 +1953,7 @@ class TestMacOSPlatformDeferredPaste(unittest.TestCase):
 
         # 1c) Same session token with dynamic title suffix still pastes normally
         with mock.patch.object(plat, "_resolve_tmux_exe", return_value="/opt/homebrew/bin/tmux"), mock.patch.object(
-            plat, "_call_query_paste_foreground_window", return_value=live_tmux_dyn
+            plat, "_query_paste_foreground_window", return_value=live_tmux_dyn
         ), mock.patch.object(
             plat, "_resolve_window_tmux_target", return_value=("/tmp/tmux-501/default", "%3")
         ), mock.patch.object(
@@ -2483,7 +2499,7 @@ class TestDaemonDeferredPasteIntegration(unittest.TestCase):
                 term_multi = _terminal_tmux_win(app_instances=2)
                 with (
                     mock.patch.object(plat, "_resolve_tmux_exe", return_value="/usr/bin/tmux") as m_tmux,
-                    mock.patch.object(plat, "_call_query_paste_foreground_window") as m_fg,
+                    mock.patch.object(plat, "_query_paste_foreground_window") as m_fg,
                 ):
                     self.assertEqual(
                         plat.deferred_paste_direct(
@@ -2498,7 +2514,7 @@ class TestDaemonDeferredPasteIntegration(unittest.TestCase):
                 term_single = _terminal_tmux_win(app_instances=1)
                 with (
                     mock.patch.object(plat, "_resolve_tmux_exe", return_value="/usr/bin/tmux"),
-                    mock.patch.object(plat, "_call_query_paste_foreground_window", return_value=_terminal_tmux_win(app_instances=2)),
+                    mock.patch.object(plat, "_query_paste_foreground_window", return_value=_terminal_tmux_win(app_instances=2)),
                     mock.patch.object(plat, "_invoke_tmux_buffer_delivery") as m_deliver,
                 ):
                     self.assertEqual(
@@ -2512,7 +2528,7 @@ class TestDaemonDeferredPasteIntegration(unittest.TestCase):
                 # 3) Final probe sees own-app app_instances >= 2 -> abort before delivery
                 with (
                     mock.patch.object(plat, "_resolve_tmux_exe", return_value="/usr/bin/tmux"),
-                    mock.patch.object(plat, "_call_query_paste_foreground_window", return_value=term_single),
+                    mock.patch.object(plat, "_query_paste_foreground_window", return_value=term_single),
                     mock.patch.object(plat, "_resolve_window_tmux_target", return_value=("/tmp/tmux-501/default", "%3")),
                     mock.patch.object(
                         plat,
