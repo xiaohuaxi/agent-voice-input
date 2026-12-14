@@ -7,10 +7,10 @@
 **专为 Coding Agent 打造的会话感知语音输入——听得懂你的仓库、对话与远端 SSH。**  
 轻量级本地后台服务（不是输入法），支持 **macOS**、**Windows（WSL 2）** 与 **Ubuntu 桌面（GNOME & KDE Plasma）**。深度适配 **Codex**、**Antigravity (`agy`)** 与 **Claude Code**（CLI 终端 + macOS 桌面端），同时开箱覆盖桌面 IDE、远端 SSH 与日常应用。
 
-![agent-voice-input 口语精修示例：结合活跃仓库上下文将“看看 oath pie，超时改成十秒不对改成十五秒”整理成准确指向 auth.py 的书面指令；二阶段精修可复用本机 Codex 或 Antigravity (agy) 订阅免额外精修 API 费](https://raw.githubusercontent.com/xiaohuaxi/agent-voice-input/main/docs/assets/hero-zh.png)
+![agent-voice-input 口语精修示例：结合活跃仓库上下文将“看看 oath pie，超时改成十秒不对改成十五秒”整理成准确指向 auth.py 的书面指令；二阶段精修可复用 ChatGPT（官方 OpenAI OAuth）或 Antigravity (agy) 订阅免额外精修 API 费](https://raw.githubusercontent.com/xiaohuaxi/agent-voice-input/main/docs/assets/hero-zh.png)
 
 - **听懂实时对话与代码库**：自动注入 **Codex**、**Antigravity (`agy`)** 与 **Claude Code**（CLI + macOS 桌面端）的活跃会话、`git status` 与工作区文件名，配合仓库冷启动与零安装远端 SSH 感知，让文件路径与代码符号准确落字。
-- **语音识别与精修分离——复用 Codex / Antigravity (`agy`) 订阅**：一阶段语音识别只需低成本 ASR Key（如百炼、DeepSeek、OpenRouter）；二阶段 AI 精修可直接复用本机已登录的 **Codex**（ChatGPT）或 **Antigravity (`agy`)** 订阅额度，免额外精修 API 费；也可仅凭 1 把 API Key 配合长会话稳定上下文复用跑通全程。
+- **语音识别与精修分离——复用 ChatGPT / Antigravity (`agy`) 订阅**：一阶段语音识别只需低成本 ASR Key（如百炼、DeepSeek、OpenRouter）；二阶段 AI 精修可通过官方 Sign in with ChatGPT（`agent-voice-input auth login`）复用 **ChatGPT** 订阅，或复用本机 **Antigravity (`agy`)** 订阅额度，免额外精修 API 费；也可仅凭 1 把 API Key 配合长会话稳定上下文复用跑通全程。
 - **口语碎碎念直出清晰指令，永不自动回车**：支持停顿、中途改口与中英混杂，自动整理成结构清晰的书面指令填回输入框，由你核对后再发送。
 - **边想边说，内置 VAD 自动裁静音**：送识别前由纯标准库 VAD 裁掉头尾空白并压缩中间思考长停顿（单次默认最长 10 分钟，可调或设不限），降低识别延迟与计费时长。
 - **持续演进的个人与项目热词库**：在 `personal.txt` 中固定项目专词与误听别名，还可让 Coding Agent 定期复盘历史记录，让识别与精修越用越准。
@@ -30,7 +30,7 @@ https://github.com/user-attachments/assets/418410b4-9dca-494e-af5a-5e695e78fe42
 
 ```text
 请阅读并按 https://github.com/xiaohuaxi/agent-voice-input/blob/main/docs/agent-setup.md 帮我在这台电脑上安装配置 agent-voice-input（缺 uv 或 ffmpeg 时一并检查指引）。
-请分别确认我的一阶段 ASR 渠道与二阶段精修额度来源——主动询问我是否已有 Antigravity (agy) 或 Codex 订阅可复用（--refiner agy / codex）——配好后带我完成第一次试说，并汇报实际使用的精修渠道以及是否回退到了识别初稿。
+请分别确认我的一阶段 ASR 渠道与二阶段精修额度来源——主动询问我是否已有 ChatGPT 订阅（`agent-voice-input auth login`）或 Antigravity (agy) 订阅（`--refiner agy`）可复用——配好后带我完成第一次试说，并汇报实际使用的精修渠道以及是否回退到了识别初稿。
 ```
 
 ### 方式 B：手动上手
@@ -64,15 +64,17 @@ https://github.com/user-attachments/assets/418410b4-9dca-494e-af5a-5e695e78fe42
 **2. 初始化、填 1 把 ASR Key 并启动** *（编辑 `.env` 时务必去掉行首 `#`）*：
 
 ```bash
-# 1) 初始化配置（AGY 订阅用户传 `--refiner agy`；Codex 订阅用户在默认 `auto` 下自动优先复用）
+# 1) 初始化配置（AGY 订阅用户传 `--refiner agy`）
 agent-voice-input init                   # AGY 订阅用户用：agent-voice-input init --refiner agy
 # 2) 在 ~/.agent-voice-input/.env 取消注释并填 1 把一阶段 ASR Key
 #    国内：DASHSCOPE_API_KEY（百炼）或 DEEPSEEK_API_KEY | 海外：OPENROUTER_API_KEY、OPENAI_API_KEY、GEMINI_API_KEY
-# 3) 连通性自检并启动守护进程（macOS / WSL 2 首次启动自动编译原生桥接）
+# 3) 可选：ChatGPT 订阅用户经官方 OpenAI OAuth 登录（登录后自动优先选用，热生效免重启）
+agent-voice-input auth login
+# 4) 连通性自检并启动守护进程（macOS / WSL 2 首次启动自动编译原生桥接）
 agent-voice-input doctor --ping && agent-voice-input start
 ```
 
-> 已有 **Antigravity (`agy`)** 或 **Codex** 订阅？Codex 登录在默认 `auto` 下自动优先复用；**Antigravity (`agy`)** 订阅需运行上方 `init --refiner agy`（或设 `[refiner] provider = "agy"` / 让你的 Coding Agent 帮你切过去），只需负担一阶段 ASR 费用。
+> 已有 **ChatGPT** 或 **Antigravity (`agy`)** 订阅？运行 `agent-voice-input auth login` 经官方 OpenAI OAuth 授权登录（独立存于 `0600` `~/.agent-voice-input/auth/chatgpt.json`，不自动读取 `~/.codex/auth.json`，登录后默认 `auto` 自动优先选用）；**Antigravity (`agy`)** 订阅需运行上方 `init --refiner agy`（或设 `[refiner] provider = "agy"` / 让你的 Coding Agent 帮你切过去），只需负担一阶段 ASR 费用。
 
 - **macOS**：务必在**本机图形终端**（如 Ghostty、`Terminal.app`，切勿经 SSH 或 `launchd`）运行 `start` 并授予麦克风（及按需自动化/辅助功能）权限。短按 `<= 0.5s` 开/停，长按 `0.8s` 取消。
 - **Windows（WSL 2）**：在本地 WSL 2 终端运行 `start`，即可在 Windows 全局短按**右 Ctrl** 开/停、长按 `0.8s` 取消。
@@ -80,15 +82,15 @@ agent-voice-input doctor --ping && agent-voice-input start
 
 ## 精修成本与支持的模型
 
-**两阶段（默认）vs 单跳**：两阶段用低成本一阶段语音识别搭配二阶段上下文 AI 精修（推荐日常中文与技术口述：可混搭专用 ASR 与本机 Codex/AGY 订阅、保留一阶段初稿回退，并在长会话中复用稳定上下文）；单跳由单个多模态模型一步从音频加上下文直出精修文本。
+**两阶段（默认）vs 单跳**：两阶段用低成本一阶段语音识别搭配二阶段上下文 AI 精修（推荐日常中文与技术口述：可混搭专用 ASR 与 ChatGPT / AGY 订阅、保留一阶段初稿回退，并在长会话中复用稳定上下文）；单跳由单个多模态模型一步从音频加上下文直出精修文本。
 
-![agent-voice-input 架构图：本机完成录音、VAD 裁静音与会话/仓库/SSH 上下文路由，支持两阶段（专用 ASR + Codex/AGY 订阅或 API 精修）与单跳多模态模式](https://raw.githubusercontent.com/xiaohuaxi/agent-voice-input/main/docs/assets/architecture-zh.png)
+![agent-voice-input 架构图：本机完成录音、VAD 裁静音与会话/仓库/SSH 上下文路由，支持两阶段（专用 ASR + ChatGPT/AGY 订阅或 API 精修）与单跳多模态模式](https://raw.githubusercontent.com/xiaohuaxi/agent-voice-input/main/docs/assets/architecture-zh.png)
 
 | 阶段 | 内置渠道、默认模型与计费 / 凭据 |
 | :--- | :--- |
 | **一阶段 · 语音识别**<br>*主流推荐* | **`dashscope`**（`qwen3-asr-flash`，150 热词，中文/中英混排首选 · [百炼控制台](https://bailian.console.aliyun.com/)）、**`openrouter`**（`microsoft/mai-transcribe-2`，送识别音频约 `$0.10/小时` · [Keys](https://openrouter.ai/keys)）、**`doubao`**（`bigmodel`）、**`openai`**（`gpt-transcribe`）、**`deepseek`**（`deepseek-asr`）—— *任意 1 把 ASR Key（`auto` 自动发现）* |
 | **一阶段 · 语音识别**<br>*单跳 / 更多* | **`gemini`**（`gemini-3.7-flash`，原生单跳；另支持百炼 `qwen3.8-omni-flash`、OpenAI `gpt-audio-1.5` / `gpt-audio-mini`）、**`groq`**（`whisper-large-v3-turbo` 🧪）、**`siliconflow`**（`FunAudioLLM/SenseVoiceSmall` 🧪）、**`openai-compatible`**（`gpt-4o-mini-transcribe` + `base_url` 🧪）—— *对应 Key（本机回环免 Key）* |
-| **二阶段 · AI 精修**<br>*Codex 订阅* | **`codex`**（`gpt-6-luna`）—— *检测到本机 ChatGPT 订阅登录时在 `auto` 下**自动优先复用**，免额外精修 API 费* |
+| **二阶段 · AI 精修**<br>*ChatGPT 订阅* | **`chatgpt`** *（别名 `codex`）*（`gpt-6-luna`，默认 `effort = "none"`）—— *经官方 Sign in with ChatGPT OAuth（`agent-voice-input auth login`）直连 `https://api.openai.com/v1/responses`，登录后在 `auto` 下**自动优先选用**，免额外精修 API 费* |
 | **二阶段 · AI 精修**<br>*AGY 订阅* | **`agy`**（`gemini-4-hydrogen`）—— ***需显式启用**（`init --refiner agy` 或 `[refiner] provider = "agy"`），复用本机 Antigravity 订阅，免额外精修 API 费* |
 | **二阶段 · AI 精修**<br>*API 渠道* | **`openrouter`**（`google/gemini-3.8-flash`）、**`openai`**（`gpt-6-luna`）、**`gemini`**（`gemini-3.7-flash`）、**`deepseek`**（`deepseek-flash`）、**`dashscope`**（`qwen3.8-flash`）、**`volcengine`**（`doubao-seed-2-0-mini-260428`）、**`groq`**（`llama-3.3-70b-versatile` 🧪）、**`siliconflow`**（`Qwen/Qwen2.5-7B-Instruct` 🧪）、**`openai-compatible`**（🧪）或 **`off`** —— *`openrouter` / `openai` / `deepseek` / `dashscope` 一把 Key 通跑两阶段* |
 
@@ -101,7 +103,7 @@ agent-voice-input doctor --ping && agent-voice-input start
 **免费语音输入法 + Agent Skill / Hook** 会遇到三道结构限制：
 - **提交前原地改好再审阅，且跨应用统一**：`agent-voice-input` 把精修文本填回输入框、**永不自动回车**，统一覆盖终端、IDE、浏览器与 SSH。提交 Hook 只能在各自 Agent *回车之后*介入（Claude Code 与 Codex 不能原地替换已提交消息，Antigravity 无 `UserPromptSubmit` Hook）。
 - **仓库术语贯通两阶段**：通用输入法不读取活跃仓库符号，也无法跨 Agent 共用误听别名。支持热词的 ASR 在一阶段直接注入项目词（如百炼支持 150 词），DeepSeek 等纯音频 ASR 则在二阶段利用词表与别名纠偏。
-- **边际成本极低**：二阶段复用本机 Codex 或 Antigravity (`agy`) 订阅，一阶段经本地 VAD 裁掉长停顿后再计费（如 OpenRouter `mai-transcribe-2` 送识别音频约 `$0.10/小时`）。
+- **边际成本极低**：二阶段复用 ChatGPT（官方 OpenAI OAuth）或 Antigravity (`agy`) 订阅，一阶段经本地 VAD 裁掉长停顿后再计费（如 OpenRouter `mai-transcribe-2` 送识别音频约 `$0.10/小时`）。
 
 完整对比（含 Whisper / Qwen3-ASR 等本地开源 ASR 与 Typeless / Wispr Flow / Superwhisper 等商业听写软件）：[为什么需要 `agent-voice-input`？](https://github.com/xiaohuaxi/agent-voice-input/blob/main/docs/why-agent-voice-input.zh-CN.md)。
 
@@ -139,6 +141,7 @@ agent-voice-input doctor --ping && agent-voice-input start
 
 ```bash
 agent-voice-input init [--asr P] [--refiner P] [--hotkey K]          # 初始化配置目录与热词表
+agent-voice-input auth login|status|logout [--profile P]             # 官方 Sign in with ChatGPT 登录
 agent-voice-input hotkey setup|status|remove                         # 管理 Linux GNOME/KDE 快捷键
 agent-voice-input start | restart [--force] | stop                   # 启停或重启后台守护进程
 agent-voice-input status [--history N] [--json]                      # 查看状态、管线与热词摘要

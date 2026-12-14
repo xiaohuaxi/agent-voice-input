@@ -7,10 +7,10 @@
 **Session-aware voice input for coding agents—grounded in your live dialogue, repo, and SSH hosts.**  
 A lightweight local background service (not an IME) for **macOS**, **Windows (WSL 2)**, and **Ubuntu desktop (GNOME & KDE Plasma)**. Built for **Codex**, **Antigravity (`agy`)**, and **Claude Code** (CLI + macOS desktop apps), while working out of the box in IDEs, remote SSH hosts, and everyday apps.
 
-![agent-voice-input example: turns rambling speech like "check oath pie, set timeout to 10—wait make it 15" into a clean prompt referencing auth.py using live repo context, with Stage 2 AI refinement reusing local Codex or Antigravity (agy) subscriptions at zero extra refiner API cost](https://raw.githubusercontent.com/xiaohuaxi/agent-voice-input/main/docs/assets/hero-en.png)
+![agent-voice-input example: turns rambling speech like "check oath pie, set timeout to 10—wait make it 15" into a clean prompt referencing auth.py using live repo context, with Stage 2 AI refinement reusing ChatGPT (OpenAI OAuth) or Antigravity (agy) subscriptions at zero extra refiner API cost](https://raw.githubusercontent.com/xiaohuaxi/agent-voice-input/main/docs/assets/hero-en.png)
 
 - **Grounded in live sessions & repos**: Injects active dialogue, `git status`, and workspace filenames from **Codex**, **Antigravity (`agy`)**, and **Claude Code** (CLI + macOS desktop apps), with repo-aware cold start and zero-install remote SSH awareness so paths and symbols land accurately.
-- **Separate ASR & refinement—reuse your Codex or Antigravity (`agy`) subscription**: Stage 1 speech recognition needs only a low-cost ASR key (e.g., Alibaba DashScope / Bailian, DeepSeek, or OpenRouter). Stage 2 AI refinement reuses your existing local **Codex** (ChatGPT) or **Antigravity (`agy`)** subscription at zero extra refiner API cost—or runs both stages on one API key with stable long-session context reuse.
+- **Separate ASR & refinement—reuse your ChatGPT or Antigravity (`agy`) subscription**: Stage 1 speech recognition needs only a low-cost ASR key (e.g., Alibaba DashScope / Bailian, DeepSeek, or OpenRouter). Stage 2 AI refinement reuses your **ChatGPT** subscription via official Sign in with ChatGPT (`agent-voice-input auth login`) or your local **Antigravity (`agy`)** subscription at zero extra refiner API cost—or runs both stages on one API key with stable long-session context reuse.
 - **Rambling speech in, reviewable prompt out**: Pause, backtrack mid-sentence, or mix Chinese and English identifiers; speech is rewritten into clear written instructions and pasted back for review—**never auto-sent**.
 - **Pause-to-think VAD silence trimming**: Built-in pure-stdlib VAD trims dead air and compresses long thinking pauses before ASR (default up to 10 min, configurable or unlimited), cutting latency and billed audio duration.
 - **Evolving personal & project hotword glossary**: Pin domain terms and mishearing aliases in `personal.txt`, and optionally let your coding agent review past records to keep terminology sharp across ASR and refinement.
@@ -30,7 +30,7 @@ Paste this into **Antigravity (`agy`)**, **Codex**, **Claude Code**, or **Cursor
 
 ```text
 Read and follow https://github.com/xiaohuaxi/agent-voice-input/blob/main/docs/agent-setup.md to install and configure agent-voice-input on my machine (check uv and ffmpeg as needed).
-Confirm my Stage 1 ASR provider and Stage 2 refinement quota source separately—ask whether I have an Antigravity (agy) or Codex subscription to reuse (--refiner agy / codex)—then walk me through a first test and report which refiner provider actually ran and whether it fell back to the raw ASR draft.
+Confirm my Stage 1 ASR provider and Stage 2 refinement quota source separately—ask whether I have a ChatGPT subscription (`agent-voice-input auth login`) or an Antigravity (agy) subscription (`--refiner agy`) to reuse—then walk me through a first test and report which refiner provider actually ran and whether it fell back to the raw ASR draft.
 ```
 
 ### Option B: Manual Setup
@@ -57,15 +57,17 @@ Already have `uv`? Run `uv tool install --python '>=3.10' agent-voice-input`. Mi
 **2. Initialize, add 1 ASR key & start** *(remove `#` when editing `.env`)*:
 
 ```bash
-# 1) Init config (AGY subscribers: pass `--refiner agy`; Codex subscribers: reused automatically under `auto`)
+# 1) Init config (AGY subscribers: pass `--refiner agy`)
 agent-voice-input init                   # or: agent-voice-input init --refiner agy
 # 2) Uncomment 1 Stage 1 ASR key in ~/.agent-voice-input/.env
 #    China: DASHSCOPE_API_KEY (Alibaba DashScope / Bailian) or DEEPSEEK_API_KEY | Global: OPENROUTER_API_KEY, OPENAI_API_KEY, GEMINI_API_KEY
-# 3) Verify live connectivity & start daemon (compiles native shim on first run)
+# 3) Optional: ChatGPT subscribers can sign in via official OpenAI OAuth (auto-selected once signed in; hot-reloads without restart)
+agent-voice-input auth login
+# 4) Verify live connectivity & start daemon (compiles native shim on first run)
 agent-voice-input doctor --ping && agent-voice-input start
 ```
 
-> Have an **Antigravity (`agy`)** or **Codex** subscription? Codex login is reused automatically under default `auto`; for **Antigravity (`agy`)**, run `init --refiner agy` above (or set `[refiner] provider = "agy"` / ask your coding agent to switch it) so you only pay for Stage 1 ASR.
+> Have a **ChatGPT** or **Antigravity (`agy`)** subscription? Run `agent-voice-input auth login` to sign in with ChatGPT via official OpenAI OAuth (stored in `0600` `~/.agent-voice-input/auth/chatgpt.json` — does not read `~/.codex/auth.json` — and selected automatically under default `auto`); for **Antigravity (`agy`)**, run `init --refiner agy` above (or set `[refiner] provider = "agy"` / ask your coding agent to switch it) so you only pay for Stage 1 ASR.
 
 - **macOS**: Run `start` in a **local GUI terminal** (e.g., Ghostty, `Terminal.app` — never SSH or `launchd`) and grant Microphone (+ Automation/Accessibility as prompted). Tap `<= 0.5s` to start/stop; hold `0.8s` to cancel.
 - **Windows (WSL 2)**: Run `start` in a local WSL 2 tab for global **Right Ctrl** across Windows (tap to start/stop; hold `0.8s` to cancel).
@@ -73,15 +75,15 @@ agent-voice-input doctor --ping && agent-voice-input start
 
 ## Refinement Cost & Supported Models
 
-**Two-stage (default) vs. single-hop**: Two-stage pairs a low-cost Stage 1 speech-to-text model with a Stage 2 context-aware LLM refiner (recommended for daily bilingual/technical dictation: combines dedicated ASR with Codex/AGY subscriptions, keeps a Stage 1 draft fallback, and reuses stable long-session context). Single-hop sends audio and context to one multimodal model in a single call.
+**Two-stage (default) vs. single-hop**: Two-stage pairs a low-cost Stage 1 speech-to-text model with a Stage 2 context-aware LLM refiner (recommended for daily bilingual/technical dictation: combines dedicated ASR with ChatGPT/AGY subscriptions, keeps a Stage 1 draft fallback, and reuses stable long-session context). Single-hop sends audio and context to one multimodal model in a single call.
 
-![agent-voice-input architecture: local audio capture, VAD silence trimming, and session/repo/SSH context routing feed either two-stage ASR plus Stage 2 Codex/AGY subscription or API refiner, or single-hop multimodal models](https://raw.githubusercontent.com/xiaohuaxi/agent-voice-input/main/docs/assets/architecture-en.png)
+![agent-voice-input architecture: local audio capture, VAD silence trimming, and session/repo/SSH context routing feed either two-stage ASR plus Stage 2 ChatGPT/AGY subscription or API refiner, or single-hop multimodal models](https://raw.githubusercontent.com/xiaohuaxi/agent-voice-input/main/docs/assets/architecture-en.png)
 
 | Stage | Built-in Providers, Default Models & Billing / Auth |
 | :--- | :--- |
 | **Stage 1 · ASR**<br>*Recommended* | **`dashscope`** (`qwen3-asr-flash`, 150 hotwords, best CN / mixed CN–EN · [Alibaba DashScope / Bailian](https://bailian.console.aliyun.com/)), **`openrouter`** (`microsoft/mai-transcribe-2`, ~$0.10/hr submitted audio · [Keys](https://openrouter.ai/keys)), **`doubao`** (`bigmodel`), **`openai`** (`gpt-transcribe`), **`deepseek`** (`deepseek-asr`) — *1 ASR API key (`auto`-detected)* |
 | **Stage 1 · ASR**<br>*Single-Hop & More* | **`gemini`** (`gemini-3.7-flash`, native single-hop; also DashScope `qwen3.8-omni-flash`, OpenAI `gpt-audio-1.5` / `gpt-audio-mini`), **`groq`** (`whisper-large-v3-turbo` 🧪), **`siliconflow`** (`FunAudioLLM/SenseVoiceSmall` 🧪), **`openai-compatible`** (`gpt-4o-mini-transcribe` + `base_url` 🧪) — *vendor key (none for loopback)* |
-| **Stage 2 · Refiner**<br>*Codex Subscription* | **`codex`** (`gpt-6-luna`) — *reused **automatically first** under `auto` when local ChatGPT subscription login is confirmed; zero extra refiner API cost* |
+| **Stage 2 · Refiner**<br>*ChatGPT Subscription* | **`chatgpt`** *(alias `codex`)* (`gpt-6-luna`, default `effort = "none"`) — *official Sign in with ChatGPT OAuth (`agent-voice-input auth login`) over `https://api.openai.com/v1/responses`; selected **automatically first** under `auto` once signed in; zero extra refiner API cost* |
 | **Stage 2 · Refiner**<br>*AGY Subscription* | **`agy`** (`gemini-4-hydrogen`) — ***explicit opt-in** via `init --refiner agy` or `[refiner] provider = "agy"`; reuses local Antigravity subscription at zero extra refiner API cost* |
 | **Stage 2 · Refiner**<br>*API Models* | **`openrouter`** (`google/gemini-3.8-flash`), **`openai`** (`gpt-6-luna`), **`gemini`** (`gemini-3.7-flash`), **`deepseek`** (`deepseek-flash`), **`dashscope`** (`qwen3.8-flash`), **`volcengine`** (`doubao-seed-2-0-mini-260428`), **`groq`** (`llama-3.3-70b-versatile` 🧪), **`siliconflow`** (`Qwen/Qwen2.5-7B-Instruct` 🧪), **`openai-compatible`** (🧪), or **`off`** — *1 key covers both stages on `openrouter` / `openai` / `deepseek` / `dashscope`* |
 
@@ -94,7 +96,7 @@ Full **12 built-in providers** (plus `off`), `auto` routing priority, prefix cac
 **Free voice IME + Agent Skill / Hook** hits three structural limits:
 - **Review in place before hitting Enter—across every app**: `agent-voice-input` pastes refined text back into your input box and **never auto-presses Enter**, uniformly across terminals, IDEs, browsers, and SSH hosts. Submit hooks act inside individual agents *after* submission (Claude Code and Codex cannot replace the submitted message in place; Antigravity has no `UserPromptSubmit` hook).
 - **Repo terminology flows through both stages**: Generic voice IMEs don't read active repo symbols or share mishearing aliases across agents. Hotword-capable ASR models receive project terms in Stage 1 (e.g., DashScope / Bailian supports up to 150 terms), while providers like DeepSeek apply your glossary in Stage 2 refinement.
-- **Low marginal cost**: Stage 2 reuses your existing Codex or Antigravity (`agy`) subscription, while local VAD trims long pauses before Stage 1 billing (e.g., OpenRouter's `mai-transcribe-2` is ~$0.10/hr of submitted audio).
+- **Low marginal cost**: Stage 2 reuses your ChatGPT (official OpenAI OAuth) or Antigravity (`agy`) subscription, while local VAD trims long pauses before Stage 1 billing (e.g., OpenRouter's `mai-transcribe-2` is ~$0.10/hr of submitted audio).
 
 Full comparison—including local open-source ASR (Whisper / Qwen3-ASR) and commercial dictation apps (Typeless / Wispr Flow / Superwhisper): [Why `agent-voice-input`?](https://github.com/xiaohuaxi/agent-voice-input/blob/main/docs/why-agent-voice-input.md).
 
@@ -132,6 +134,7 @@ Tried a 🧪 terminal or Linux desktop on real hardware? [Open an Issue or PR](h
 
 ```bash
 agent-voice-input init [--asr P] [--refiner P] [--hotkey K]          # Init ~/.agent-voice-input/
+agent-voice-input auth login|status|logout [--profile P]             # Sign in with ChatGPT OAuth
 agent-voice-input hotkey setup|status|remove                         # Linux GNOME/KDE shortcuts
 agent-voice-input start | restart [--force] | stop                   # Manage background daemon
 agent-voice-input status [--history N] [--json]                      # Health, pipeline & hotwords

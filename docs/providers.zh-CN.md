@@ -17,21 +17,21 @@
 
 ## 主流二阶段精修（Refiner）模型梯队
 
-- **第一梯队（推荐 · 精修质量首选）**：**`codex`**（复用本机 Codex CLI 登录，默认 `gpt-6-luna`，绝不开 Fast）、**`agy`**（显式配置复用本机 AGY CLI，默认 `gemini-4-hydrogen`）、**`openrouter`**（默认 `google/gemini-3.8-flash`，默认 `effort = "low"`）、**`openai`**（默认 `gpt-6-luna`）与 **`gemini`**（默认 `gemini-3.7-flash`）。这一梯队在口语中途改口消解、中英技术术语还原与长上下文理解上明显强于轻量国产精修模型，追求落字质量时优先选用。
+- **第一梯队（推荐 · 精修质量首选）**：**`chatgpt`** *（兼容别名 `codex`；经官方 Sign in with ChatGPT OAuth `agent-voice-input auth login` 授权，默认 `gpt-6-luna`、`effort = "none"`，绝不开 Fast）*、**`agy`**（显式配置复用本机 AGY CLI，默认 `gemini-4-hydrogen`）、**`openrouter`**（默认 `google/gemini-3.8-flash`，默认 `effort = "low"`）、**`openai`**（默认 `gpt-6-luna`，官方 `api.openai.com` 默认 `effort = "none"`）与 **`gemini`**（默认 `gemini-3.7-flash`）。这一梯队在口语中途改口消解、中英技术术语还原与长上下文理解上明显强于轻量国产精修模型，追求落字质量时优先选用。
 - **第二梯队（经济 / 单 Key 省心备选）**：**`deepseek`**（`deepseek-flash`）、**`dashscope`**（`qwen3.8-flash`）与 **`volcengine`**（`doubao-seed-2-0-mini-260428`）。延迟低、单价极省、国内一把 Key 开箱即用，在复杂口语纠偏与上下文推理上略逊于第一梯队。
 
 ## 场景化推荐组合
 
 | 使用场景 | 推荐一阶段（语音识别） | 推荐二阶段（语境精修） | 所需凭据 / 配置 |
 | :--- | :--- | :--- | :--- |
-| **复用本机 Codex / AGY 登录** *（高质量首选）* | `dashscope` `✅`、`openrouter` `✅`、`doubao` `✅`、`openai` `✅` 或 `deepseek` `✅` | `codex` `✅` *（`auto` 自动复用，绝不开 Fast）* 或 `agy` `✅` *（显式配置启用）* | 1 把语音识别 Key + 本机 `codex` 或 `agy` 登录态 |
-| **国内主力（中文 / 中英混排）** | `dashscope`（阿里百炼 `qwen3-asr-flash` `✅`，150 词 / 1,800 字）或 `doubao`（豆包 `bigmodel` `✅`，50 词 / 1,000 字） | 第一梯队：`codex` `✅` / `agy` `✅` / `openrouter` `✅` *（或第二梯队省心：`deepseek` `✅` / `dashscope` `✅`）* | `DASHSCOPE_API_KEY` 或 `DOUBAO_SPEECH_API_KEY` + 所选精修登录态或 Key |
+| **复用 ChatGPT / AGY 订阅** *（高质量首选）* | `dashscope` `✅`、`openrouter` `✅`、`doubao` `✅`、`openai` `✅` 或 `deepseek` `✅` | `chatgpt` `✅` *（`auth login` 后 `auto` 自动优先，绝不开 Fast）* 或 `agy` `✅` *（显式配置启用）* | 1 把语音识别 Key + `agent-voice-input auth login`（或本机 `agy` 登录态） |
+| **国内主力（中文 / 中英混排）** | `dashscope`（阿里百炼 `qwen3-asr-flash` `✅`，150 词 / 1,800 字）或 `doubao`（豆包 `bigmodel` `✅`，50 词 / 1,000 字） | 第一梯队：`chatgpt` `✅` / `agy` `✅` / `openrouter` `✅` *（或第二梯队省心：`deepseek` `✅` / `dashscope` `✅`）* | `DASHSCOPE_API_KEY` 或 `DOUBAO_SPEECH_API_KEY` + ChatGPT OAuth 或所选精修 Key |
 | **海外 / 聚合一把 Key（高质量两段式）** | `openrouter`（`microsoft/mai-transcribe-2` `✅`，约 `$0.10/小时`）或 `openai`（`gpt-transcribe` `✅`） | `openrouter`（`google/gemini-3.8-flash` `✅`）或 `openai`（`gpt-6-luna` `✅`） | 仅需 1 把 Key：`OPENROUTER_API_KEY` 或 `OPENAI_API_KEY` |
 | **极简一把 Key（经济两段式 / 原生单跳）** | `deepseek` `✅`（低价两段式）、`dashscope` `✅`（两段式或 `qwen3.8-omni-flash` 单跳）或 `gemini` `✅`（海外原生单跳） | 两段式用同渠道内置默认，或单跳跳过二阶段 | 仅需 1 把 Key：`DEEPSEEK_API_KEY`、`DASHSCOPE_API_KEY` 或 `GEMINI_API_KEY` |
 
 > **OpenRouter 选型**：建议在 OpenRouter 使用**两段式**（`microsoft/mai-transcribe-2` + `google/gemini-3.8-flash`）；推荐配方刻意不列 OpenRouter 单跳，以避免 `< 50K` 会话不写显式缓存时单跳音频重复计费偏贵。
 >
-> **两段式 vs 单跳多模态**：**两段式**组合最灵活（含仅一把 `OPENROUTER_API_KEY` 或 `DEEPSEEK_API_KEY` 的完整两段式）、可复用现有 Codex/AGY 登录获取第一梯队精修质量，长句与复杂术语纠偏最稳；**单跳多模态**（原生 `gemini`、百炼 `qwen3.8-omni-flash` 或官方 OpenAI `gpt-audio-1.5` / `gpt-audio-mini`）只需一把 Key 和一次请求，但会把音频与会话上下文一并直发该多模态渠道。
+> **两段式 vs 单跳多模态**：**两段式**组合最灵活（含仅一把 `OPENROUTER_API_KEY` 或 `DEEPSEEK_API_KEY` 的完整两段式）、可复用 ChatGPT（官方 OpenAI OAuth）或 AGY 订阅获取第一梯队精修质量，长句与复杂术语纠偏最稳；**单跳多模态**（原生 `gemini`、百炼 `qwen3.8-omni-flash` 或官方 OpenAI `gpt-audio-1.5` / `gpt-audio-mini`）只需一把 Key 和一次请求，但会把音频与会话上下文一并直发该多模态渠道。
 >
 > **本地 / 私有部署模型**：底层已提供通用的 `openai-compatible` 自定义 `base_url` 接口（`🧪`）；经过完整实测的本地/企业私有部署（自部署小型 ASR + 精修）一等公民支持规划在 **`v1.1+`**。
 
@@ -43,7 +43,7 @@
 
 | `provider` | 可用阶段 | 状态 | 内置默认 `asr.model` | 内置默认 `refiner.model` | 凭据来源 / 环境变量 |
 | :--- | :--- | :---: | :--- | :--- | :--- |
-| **`codex`** | `refiner` | `✅` | — | `gpt-6-luna` *（账号未启用默认模型时自动回退 `gpt-5.4-mini` / `gpt-5-codex-mini`）* | 复用本机 `codex` CLI 登录态 *（无状态 HTTP `/responses` 直连 + 30 分钟提前安全刷新，绝不开 Fast）* |
+| **`chatgpt`** *（别名 `codex`）* | `refiner` | `✅` | — | `gpt-6-luna` *（默认 `effort = "none"`；锁定官方 `https://api.openai.com/v1/responses`，禁配 `base_url`、`api_key_env` 与 `chat-completions`）* | 官方 Sign in with ChatGPT OAuth（`agent-voice-input auth login`，`0600` 存于 `<app_home>/auth/chatgpt.json`；绝不读取 `~/.codex/auth.json`，绝不开 Fast） |
 | **`agy`** | `refiner` | `✅` | — | `gemini-4-hydrogen` *（默认 `effort = "low"`；需显式启用，不参与 `auto`）* | 复用本机已登录的 `agy` CLI *（零工具 `agy acp` stdio JSON-RPC + 增量续接前缀缓存）* |
 | **`deepseek`** | `asr`, `refiner` | `✅` | `deepseek-asr` *（官方 `POST /v1/tools/asr`；仅支持 `asr.api = "auto"`；21 语种自动识别，无热词/语言参数）* | `deepseek-flash` | `DEEPSEEK_API_KEY` *（兼容 `API_KEY_DEEPSEEK`；一把 Key 零配置跑通两段式）* |
 | **`dashscope`** | `asr`, `refiner` | `✅` | `qwen3-asr-flash` *（或单跳 `qwen3.8-omni-flash`）* | `qwen3.8-flash` | `DASHSCOPE_API_KEY` *（兼容 `ALI_API_KEY`）* |
@@ -60,10 +60,28 @@
 ### 内置 `auto` 自动选路顺序
 
 - **`asr.provider = "auto"`**（默认）：按 `dashscope -> doubao -> deepseek -> openai -> gemini -> groq -> openrouter -> siliconflow` 顺序选用首个已配置凭据的渠道。
-- **`refiner.provider = "auto"`**（默认）：仅当本机 `codex` CLI 为 `chatgpt` 订阅登录态时将其排在最前（绝不开 Fast）；否则按 `openrouter -> deepseek -> dashscope -> gemini -> volcengine -> openai -> groq -> siliconflow` 顺序选用常规 API Key 渠道；若以上均未配置，再回落至 `codex` 的 `keyring` / `api_key` 模式；无可用凭据时降级为 `"off"`。如需固定走 Codex，请显式配置 `refiner.provider = "codex"`。
+- **`refiner.provider = "auto"`**（默认，账单安全选路）：
+  1. 纯离线检查本机官方 ChatGPT OAuth 状态（`<app_home>/auth/chatgpt.json`，**绝不**读取 `~/.codex/auth.json`）。若处于已登录态（`connected`），自动优先选用 `chatgpt`（绝不开 Fast）。
+  2. **仅当未登录或已主动干净登出（`logged_out`）时**，才顺延选用已配置的 API Key 渠道（`openrouter -> deepseek -> dashscope -> gemini -> volcengine -> openai -> groq -> siliconflow`），均无可用凭据时干净降级为 `"off"`。
+  3. **已登录态 fail-closed 账单保护**：一旦处于已登录态，若遇到订阅限额、登录过期（`reauth_required`）、缺少授权 scope、文件权限异常或凭证文件损坏，`auto` 会锁死在 `chatgpt` 并安全回退为直接粘贴识别原稿，绝不静默切换去扣付费 API Key。
   - **为什么 `agy` 不参与 `auto`**：`agy` 默认将凭据保存在操作系统原生密钥环（macOS Keychain / Linux Secret Service / Windows Credential Manager），且同时支持订阅、GCP 按量付费、`useG1Credits` 与 `GEMINI_API_KEY`；在不拉起本地常驻 `agy acp` 子进程的前提下无法离线准确确认其是否已登录且不触发额外计费，因此仅通过 `refiner.provider = "agy"` 显式启用。
 
-> **Codex 订阅说明**：当 `refiner.provider = "auto"` 检测到本机已登录 Codex 时，会默认复用你的 Codex 订阅额度做纯文本精修，无需额外 API 费用。订阅请求仅发往官方 `chatgpt.com` 端点；若登录过期或上游协议变化，只会安全回退为直接贴出语音识别原稿，绝不擅自切去扣费 API。
+---
+
+## 官方 Sign in with ChatGPT（OpenAI OAuth）登录与管理
+
+ChatGPT 订阅用户可通过官方 OpenAI OAuth 授权复用订阅额度，直连公开官方端点 `https://api.openai.com/v1/responses` 完成二阶段精修（规范渠道名 `chatgpt`，兼容别名 `codex`；默认 `gpt-6-luna`、`effort = "none"`，绝不开 Fast）：
+
+```bash
+agent-voice-input auth login [chatgpt|codex] [--profile NAME] [--new-account] [--no-browser] [--port PORT] [--timeout SEC]
+agent-voice-input auth status [chatgpt|codex] [--profile NAME] [--json]
+agent-voice-input auth logout [chatgpt|codex] [--profile NAME] [--forget-client] [--json]
+```
+
+- **显式独立授权（不读 Codex CLI 凭据）**：`agent-voice-input` **不会**自动读取 `~/.codex/auth.json`。首次使用运行 `agent-voice-input auth login` 完成标准 OAuth 2.0 + PKCE + OIDC 授权即可；在 SSH 或无桌面环境（`--no-browser`，SSH 会话下自动开启）会打印授权链接并支持直接粘贴回调 URL 完成登录。
+- **本机 `0600` 存储与热生效免重启**：凭据独立保存于 `<app_home>/auth/chatgpt.json`（目录 `0700`、文件 `0600`，默认 `.gitignore` 已忽略）。正在运行中的守护进程会在下一次口述或 `status` 检查时轻量热生效登录、登出或 profile 切换，**无需重启守护进程**。
+- **30 天滚动刷新与 14 天后台保活**：refresh token 按 30 天活跃窗口滚动续期；常驻守护进程会在空闲时每 6 小时检查一次并自动触发 14 天后台保活刷新，避免低频使用掉登录。
+- **独立配额查看与解绑**：订阅共享精修使用独立额度，可在 [chatgpt.com/settings/usage](https://chatgpt.com/settings/usage) 查看配额或随时撤销授权应用。执行 `agent-voice-input auth logout` 会先原子清空本地令牌再尽力调用远端吊销接口（加 `--forget-client` 可一并移除本地动态客户端注册记录）。
 
 ---
 
@@ -72,12 +90,12 @@
 完整配置模板：[`config.example.toml`](../config.example.toml)
 
 ```toml
-# 配方 1：高速一阶段转写 + 复用本机 Codex 或 AGY 登录精修
+# 配方 1：高速一阶段转写 + 官方 ChatGPT OAuth 或 AGY 订阅精修
 [asr]
 provider = "dashscope"           # 亦可改为 "openrouter" / "doubao" / "deepseek" / "openai"
 
 [refiner]
-provider = "codex"               # 或显式设为 "agy" 复用 Antigravity CLI
+provider = "chatgpt"             # 先执行一次 `agent-voice-input auth login`（兼容别名 "codex"）；或显式设为 "agy" 复用 Antigravity CLI
 ```
 
 ```toml

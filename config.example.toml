@@ -161,22 +161,28 @@ effort = ""
 # =============================================================================
 [refiner]
 # Stage 2 provider:
-# "auto" | "codex" | "agy" | "deepseek" | "dashscope" | "volcengine" | "openrouter" | "gemini" | "openai" | "groq" | "siliconflow" | "openai-compatible" | "off"
-# Aliases accepted: "doubao"/"volc"/"ark" -> "volcengine", "bailian" -> "dashscope"
-# "auto" prefers confirmed local `codex` ChatGPT subscription login (zero extra API billing), then:
-#   openrouter -> deepseek -> dashscope -> gemini -> volcengine -> openai -> groq -> siliconflow
-# (then Codex keyring/api_key fallback, else "off").
+# "auto" | "chatgpt" | "agy" | "deepseek" | "dashscope" | "volcengine" | "openrouter" | "gemini" | "openai" | "groq" | "siliconflow" | "openai-compatible" | "off"
+# Aliases accepted: "codex" -> "chatgpt", "doubao"/"volc"/"ark" -> "volcengine", "bailian" -> "dashscope"
+# "auto" billing-safe routing:
+#   - Uses official ChatGPT OAuth (`<app_home>/auth/chatgpt.json`, created by `agent-voice-input auth login`;
+#     never reads `~/.codex/auth.json`) first when signed in.
+#   - Falls through to configured API keys (`openrouter -> deepseek -> dashscope -> gemini -> volcengine ->
+#     openai -> groq -> siliconflow`) or `"off"` ONLY when not signed in or cleanly logged out.
+#   - Once signed in, any quota limit, expiry (`reauth_required`), missing scope, permission error, or
+#     corrupted auth file stays fail-closed on `"chatgpt"` and degrades to the raw ASR draft instead of
+#     silently switching to a paid API key.
 # "agy" is explicit opt-in only: its OS-keyring login & billing mode (subscription vs. GCP pay-as-you-go /
 # useG1Credits / GEMINI_API_KEY) cannot be verified offline without spawning a resident `agy acp` subprocess.
 # Built-in default models:
-# - codex             -> "gpt-6-luna" (stateless HTTP /responses; auto-falls back if unavailable on account; never enables Fast mode)
+# - chatgpt           -> "gpt-6-luna" (official OpenAI OAuth -> https://api.openai.com/v1/responses; default effort = "none";
+#                        never enables Fast mode; base_url, api_key_env, and api = "chat-completions" are disallowed)
 # - agy               -> "gemini-4-hydrogen" (explicit-only local `agy acp` zero-tool text refiner; default effort = "low")
 # - deepseek          -> "deepseek-flash"
 # - dashscope         -> "qwen3.8-flash"
 # - volcengine        -> "doubao-seed-2-0-mini-260428"
 # - openrouter        -> "google/gemini-3.8-flash"
 # - gemini            -> "gemini-3.7-flash"
-# - openai            -> "gpt-6-luna"
+# - openai            -> "gpt-6-luna" (official api.openai.com defaults to api = "responses" & effort = "none" for gpt-6-luna)
 # - groq              -> "llama-3.3-70b-versatile"
 # - siliconflow       -> "Qwen/Qwen2.5-7B-Instruct"
 # - openai-compatible -> requires explicit base_url and model
@@ -185,11 +191,12 @@ provider = "auto"
 # Leave "" to use the selected provider's built-in default model above
 model = ""
 
-# Wire protocol: "auto" ("responses" for codex & official openai, "agy-acp" for agy, "gemini" for gemini, "chat-completions" elsewhere) | "chat-completions" | "responses"
+# Wire protocol: "auto" ("responses" for chatgpt & official openai, "agy-acp" for agy, "gemini" for gemini, "chat-completions" elsewhere) | "chat-completions" | "responses"
+# Note: "chat-completions" is disallowed for provider = "chatgpt".
 api = "auto"
 
 # Stage 2 thinking/reasoning budget:
-# - "" (default): "low" for codex / agy / openai / openrouter, "none" for all other providers
+# - "" (default): "none" for gpt-6-luna on chatgpt / official openai; "low" for other chatgpt / openai models and agy / openrouter; "none" for all other providers
 # - "default": omit thinking params and defer to upstream provider default
 # - Explicit levels: "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max"
 effort = ""
@@ -216,7 +223,8 @@ extra_instructions = []
 # "auto" (hotwords + <=40K frozen prior same-cwd session block) | "hotwords" | "off"
 # cold_start_fallback = "auto"
 
-# Custom endpoint URL (required when provider = "openai-compatible") & custom API key env var
+# Custom endpoint URL (required when provider = "openai-compatible"; disallowed for provider = "chatgpt")
+# & custom API key env var (disallowed for provider = "chatgpt")
 # base_url = ""
 # api_key_env = ""
 

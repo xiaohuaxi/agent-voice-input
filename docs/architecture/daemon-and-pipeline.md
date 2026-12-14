@@ -39,6 +39,9 @@ self.state (derived deterministically in _recompute_state_locked):
   - `compute_package_build_id()` hashes package `*.py`, `win_shim.ps1`, `win_shim/*.cs`, and `mac_shim/*.swift` (12-char SHA-256).
   - `describe_daemon_drift()` compares running `version`/`build_id`/`config_sig`/`config_path` against disk.
   - Auth/quota failures or missing-key preflights surface `Config updated — run restart` on HUD when `_has_config_drifted()` is true.
+- **ChatGPT OAuth Lightweight Hot-Reload & 14-Day Idle Keepalive (`daemon.py`)**:
+  - `_maybe_hot_reload_oauth_refiner()` checks `<app_home>/auth/chatgpt.json` via a single-`stat` signature (`openai_oauth.stat_signature`) on utterance start, `status` IPC, and keepalive ticks (serialized under `_oauth_reload_lock` outside `_lock`). Same-account token rotation (`connected` with identical `(profile, account_sub)`) updates the cached snapshot in place without tearing down `self.refiner` or its HTTP Keep-Alive pool; login, logout, profile-switch, or fail-closed error transitions swap `self.refiner` and retire the previous instance into `_retiring_refiners` tracked by per-instance `_refiner_instance_users` refcounts so in-flight utterances finish cleanly before deferred `close()`.
+  - `_maybe_oauth_keepalive()` ticks from the idle `control.sock` timeout loop every 6 hours (`_OAUTH_KEEPALIVE_CHECK_INTERVAL_SEC`) when the daemon is idle and not recording, spawning a background thread to trigger the 14-day idle OAuth refresh (`DEFAULT_KEEPALIVE_MAX_AGE_SEC = 14 * 86400`) without blocking hot paths (joined within bounded `close()` shutdown).
 
 ## 2. Audio Capture, Initial Silence Monitor & Audio Gates
 

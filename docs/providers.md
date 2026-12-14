@@ -17,21 +17,21 @@
 
 ## Stage 2 (Refiner) Quality Tiers
 
-- **Tier 1 — Recommended (Best Refinement Quality)**: **`codex`** (`gpt-6-luna`, reuses local Codex CLI login, never enables Fast mode), **`agy`** (`gemini-4-hydrogen`, explicit opt-in via local AGY CLI), **`openrouter`** (`google/gemini-3.8-flash`, default `effort = "low"`), **`openai`** (`gpt-6-luna`), and **`gemini`** (`gemini-3.7-flash`). These models handle mid-sentence self-corrections, mixed CN/EN technical terminology, and long-session grounding noticeably better than lightweight domestic models—prefer them whenever refinement quality matters most.
+- **Tier 1 — Recommended (Best Refinement Quality)**: **`chatgpt`** *(alias `codex`; official Sign in with ChatGPT OAuth via `agent-voice-input auth login`, `gpt-6-luna` with default `effort = "none"`, never enables Fast mode)*, **`agy`** (`gemini-4-hydrogen`, explicit opt-in via local AGY CLI), **`openrouter`** (`google/gemini-3.8-flash`, default `effort = "low"`), **`openai`** (`gpt-6-luna`, default `effort = "none"` on official `api.openai.com`), and **`gemini`** (`gemini-3.7-flash`). These models handle mid-sentence self-corrections, mixed CN/EN technical terminology, and long-session grounding noticeably better than lightweight domestic models—prefer them whenever refinement quality matters most.
 - **Tier 2 — Budget / Single-Key Convenience**: **`deepseek`** (`deepseek-flash`), **`dashscope`** (`qwen3.8-flash`), and **`volcengine`** (`doubao-seed-2-0-mini-260428`). Fast and inexpensive for 1-key Mainland China setups, with slightly weaker complex edit accuracy than Tier 1.
 
 ## Recommended Combinations by Scenario
 
 | Scenario | Stage 1 (ASR) | Stage 2 (Refiner) | Keys / Setup Needed |
 | :--- | :--- | :--- | :--- |
-| **Best Quality with Existing Codex / AGY Login** | `dashscope` `✅`, `openrouter` `✅`, `doubao` `✅`, `openai` `✅`, or `deepseek` `✅` | `codex` `✅` *(auto-detected by `auto`; never enables Fast)* or `agy` `✅` *(explicit opt-in)* | 1 Stage 1 speech key + local `codex` or `agy` CLI login |
-| **Mainland China Daily Driver (CN / Mixed CN–EN)** | `dashscope` (`qwen3-asr-flash` `✅`, 150 terms / 1,800 chars) or `doubao` (`bigmodel` `✅`, 50 / 1,000) | Tier 1: `codex` `✅` / `agy` `✅` / `openrouter` `✅` *(or Tier 2 budget: `deepseek` `✅` / `dashscope` `✅`)* | `DASHSCOPE_API_KEY` or `DOUBAO_SPEECH_API_KEY` + preferred Stage 2 login/key |
+| **Best Quality with ChatGPT / AGY Subscription** | `dashscope` `✅`, `openrouter` `✅`, `doubao` `✅`, `openai` `✅`, or `deepseek` `✅` | `chatgpt` `✅` *(auto-selected by `auto` after `auth login`; never enables Fast)* or `agy` `✅` *(explicit opt-in)* | 1 Stage 1 speech key + `agent-voice-input auth login` (or local `agy` CLI login) |
+| **Mainland China Daily Driver (CN / Mixed CN–EN)** | `dashscope` (`qwen3-asr-flash` `✅`, 150 terms / 1,800 chars) or `doubao` (`bigmodel` `✅`, 50 / 1,000) | Tier 1: `chatgpt` `✅` / `agy` `✅` / `openrouter` `✅` *(or Tier 2 budget: `deepseek` `✅` / `dashscope` `✅`)* | `DASHSCOPE_API_KEY` or `DOUBAO_SPEECH_API_KEY` + ChatGPT OAuth / preferred Stage 2 key |
 | **Global / Aggregator Single-Key (High Quality)** | `openrouter` (`microsoft/mai-transcribe-2` `✅`, ~$0.10/hr, two-stage) or `openai` (`gpt-transcribe` `✅`) | `openrouter` (`google/gemini-3.8-flash` `✅`) or `openai` (`gpt-6-luna` `✅`) | Just 1 key: `OPENROUTER_API_KEY` or `OPENAI_API_KEY` |
 | **Minimal 1-Key Budget or Single-Hop** | `deepseek` `✅` *(budget two-stage)*, `dashscope` `✅` *(two-stage or `qwen3.8-omni-flash` single-hop)*, or `gemini` `✅` *(native single-hop)* | Built-in default for two-stage, or skipped in single-hop | Just 1 key: `DEEPSEEK_API_KEY`, `DASHSCOPE_API_KEY`, or `GEMINI_API_KEY` |
 
 > **OpenRouter**: Use OpenRouter in **two-stage** mode (`microsoft/mai-transcribe-2` + `google/gemini-3.8-flash`). Single-hop multimodal chat-audio on OpenRouter is intentionally omitted from recommended recipes because skipping explicit cache writes on `< 50K` sessions makes repeated single-hop audio calls pricier than two-stage.
 >
-> **Two-stage vs. Single-hop**: **Two-stage** gives the widest provider choice (including 1-key `openrouter` and `deepseek`), lets you reuse existing Codex/AGY logins for top-tier refinement, and handles long technical dictation most reliably. **Single-hop** (`gemini`, DashScope `qwen3.8-omni-flash`, or OpenAI `gpt-audio-1.5` / `gpt-audio-mini`) is simpler with one request and one key, and sends audio plus session context directly to that single multimodal provider.
+> **Two-stage vs. Single-hop**: **Two-stage** gives the widest provider choice (including 1-key `openrouter` and `deepseek`), lets you reuse ChatGPT (official OpenAI OAuth) or AGY subscriptions for top-tier refinement, and handles long technical dictation most reliably. **Single-hop** (`gemini`, DashScope `qwen3.8-omni-flash`, or OpenAI `gpt-audio-1.5` / `gpt-audio-mini`) is simpler with one request and one key, and sends audio plus session context directly to that single multimodal provider.
 >
 > **Local / self-hosted models**: A generic `openai-compatible` custom `base_url` hook exists (`🧪`); first-class verified support for compact local ASR + refiner setups is planned for **`v1.1+`**.
 
@@ -43,7 +43,7 @@ Configuration priority: `CLI flags > ~/.agent-voice-input/config.toml > built-in
 
 | `provider` | Stages | Status | Built-in Default `asr.model` | Built-in Default `refiner.model` | Credential Source / Env |
 | :--- | :--- | :---: | :--- | :--- | :--- |
-| **`codex`** | `refiner` | `✅` | — | `gpt-6-luna` *(auto-falls back to `gpt-5.4-mini` / `gpt-5-codex-mini` if unavailable on account)* | Local `codex` CLI login *(stateless HTTP `/responses` + 30m safe refresh; never enables Fast mode)* |
+| **`chatgpt`** *(alias `codex`)* | `refiner` | `✅` | — | `gpt-6-luna` *(default `effort = "none"`; official `https://api.openai.com/v1/responses`; `base_url`, `api_key_env`, and `chat-completions` disallowed)* | Official Sign in with ChatGPT OAuth (`agent-voice-input auth login`, stored in `0600` `<app_home>/auth/chatgpt.json`; never reads `~/.codex/auth.json`; never enables Fast mode) |
 | **`agy`** | `refiner` | `✅` | — | `gemini-4-hydrogen` *(default `effort = "low"`; explicit opt-in only, never chosen by `auto`)* | Local `agy` CLI login *(zero-tool `agy acp` stdio JSON-RPC with incremental session resume)* |
 | **`deepseek`** | `asr`, `refiner` | `✅` | `deepseek-asr` *(official `POST /v1/tools/asr`; `asr.api = "auto"` only; 21-language auto-detect, no hotwords/language params)* | `deepseek-flash` | `DEEPSEEK_API_KEY` *(compat: `API_KEY_DEEPSEEK`; 1 key runs full two-stage)* |
 | **`dashscope`** | `asr`, `refiner` | `✅` | `qwen3-asr-flash` *(or single-hop `qwen3.8-omni-flash`)* | `qwen3.8-flash` | `DASHSCOPE_API_KEY` *(compat: `ALI_API_KEY`)* |
@@ -60,10 +60,28 @@ Configuration priority: `CLI flags > ~/.agent-voice-input/config.toml > built-in
 ### Built-in `auto` Resolution Order
 
 - **`asr.provider = "auto"`** (default): picks the first configured credential in order `dashscope -> doubao -> deepseek -> openai -> gemini -> groq -> openrouter -> siliconflow`.
-- **`refiner.provider = "auto"`** (default): puts local `codex` CLI first **only** when authenticated in `chatgpt` subscription login mode (never enables Fast mode); next picks configured API keys in order `openrouter -> deepseek -> dashscope -> gemini -> volcengine -> openai -> groq -> siliconflow`; then falls back to `codex` in `keyring` / `api_key` mode; otherwise degrades cleanly to `"off"`. Set `refiner.provider = "codex"` explicitly if you always want Codex regardless of other configured keys.
+- **`refiner.provider = "auto"`** (default, billing-safe):
+  1. Checks local official ChatGPT OAuth state (`<app_home>/auth/chatgpt.json`, pure offline read; **never** reads `~/.codex/auth.json`). When signed in (`connected`), selects `chatgpt` first (never enables Fast mode).
+  2. Falls through to configured API keys (`openrouter -> deepseek -> dashscope -> gemini -> volcengine -> openai -> groq -> siliconflow`) or cleanly to `"off"` **only** when not signed in or cleanly logged out (`logged_out`).
+  3. **Fail-closed billing protection**: Once signed in, if ChatGPT OAuth hits quota limits, expiry (`reauth_required`), missing scope, bad file permissions, or store corruption, `auto` stays locked on `chatgpt` and degrades to pasting the raw ASR draft instead of silently switching to a paid API key.
   - **Why `agy` is excluded from `auto`**: `agy` stores credentials in the OS native keyring (macOS Keychain / Linux Secret Service / Windows Credential Manager) and also supports pay-as-you-go modes (GCP pay-as-you-go, `useG1Credits`, or `GEMINI_API_KEY`); its login and billing state cannot be reliably verified offline without spawning a resident `agy acp` subprocess, so it is explicit opt-in only via `refiner.provider = "agy"`.
 
-> **Codex subscription note**: When `refiner.provider = "auto"` detects an active local Codex CLI login, it reuses your Codex subscription quota for plain-text refinement at no extra API cost. Subscription requests are only sent to the official `chatgpt.com` endpoint; if the login expires or upstream behavior changes, dictation falls back to pasting the raw ASR draft rather than silently switching to a paid API key.
+---
+
+## Sign in with ChatGPT (Official OpenAI OAuth)
+
+ChatGPT subscribers can reuse their ChatGPT subscription quota for Stage 2 text refinement over OpenAI's official public `https://api.openai.com/v1/responses` endpoint (`provider = "chatgpt"`, compatibility alias `codex`; never enables Fast mode):
+
+```bash
+agent-voice-input auth login [chatgpt|codex] [--profile NAME] [--new-account] [--no-browser] [--port PORT] [--timeout SEC]
+agent-voice-input auth status [chatgpt|codex] [--profile NAME] [--json]
+agent-voice-input auth logout [chatgpt|codex] [--profile NAME] [--forget-client] [--json]
+```
+
+- **Explicit sign-in (isolated from Codex CLI)**: `agent-voice-input` does **not** automatically read `~/.codex/auth.json`. Run `agent-voice-input auth login` once to authorize via standard OAuth 2.0 + PKCE + OIDC. On SSH or headless terminals (`--no-browser`, auto-enabled over SSH), it prints the sign-in URL and accepts a pasted callback URL.
+- **Local storage & hot-reload**: Credentials are stored locally with `0600` permissions under `<app_home>/auth/chatgpt.json` (`0700` `<app_home>/auth/`, excluded by default `.gitignore`). A running daemon automatically detects login, logout, and profile switches on its next request or status check—**no restart required**.
+- **Rolling refresh & 14-day idle keepalive**: Refresh tokens roll on use (30-day inactivity window); the running daemon also performs an automatic idle keepalive refresh every 14 days (checked every 6 hours while idle) so occasional users stay signed in.
+- **Quota & disconnecting**: Subscription sharing usage has an independent quota tracked at [chatgpt.com/settings/usage](https://chatgpt.com/settings/usage), where you can also disconnect authorized apps at any time. Running `agent-voice-input auth logout` clears local tokens immediately before best-effort remote revocation (pass `--forget-client` to also remove the saved dynamic OAuth client registration).
 
 ---
 
@@ -72,12 +90,12 @@ Configuration priority: `CLI flags > ~/.agent-voice-input/config.toml > built-in
 Full template: [`config.example.toml`](../config.example.toml)
 
 ```toml
-# Recipe 1: Fast Stage 1 STT + reuse local Codex or AGY CLI login for Stage 2
+# Recipe 1: Fast Stage 1 STT + ChatGPT (Official OpenAI OAuth) or AGY subscription for Stage 2
 [asr]
 provider = "dashscope"           # Or "openrouter" / "doubao" / "openai" / "deepseek"
 
 [refiner]
-provider = "codex"               # Or "agy" for Antigravity CLI login
+provider = "chatgpt"             # Run `agent-voice-input auth login` once (alias: "codex"); or "agy" for Antigravity CLI
 ```
 
 ```toml

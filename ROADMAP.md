@@ -291,13 +291,13 @@
 #### 近期架构复评与技术债跟踪
 
 - **精修上下文组织架构统一梳理与多渠道缓存策略沉淀（核心缓存修复与架构设计文档已落地；线上缓存回归门禁持续跟进）**：
-  - **历史角色切换教训（`8b315d5` / `b4a8b03` / `f7b11a0`）**：早期 `8b315d5` 确立单 `user` 消息前置 `<session_reference_log>` 的缓存友好布局（`OpenAICompatibleRefiner` 沿用至今）；`b4a8b03` 引入无状态 `/responses` 精修器（`OpenAIResponsesRefiner`，`store=false` + `prompt_cache_key`），将上下文块置于前置 `role="developer"`、尾段草稿置于 `role="user"`；随后 `f7b11a0` 曾评估将 `/responses` 历史块从 `developer` 降权回 `user` 以压低第三方日志的指令权重，但实测证实 `chatgpt.com/backend-api/codex/responses` 在 `store=false` 下**仅同步索引前置 `developer` 块做前缀缓存**（`developer` 约 `91%` 命中 vs `user` `0%` 命中），遂刻意锁定 `role="developer"` 并留注释防误回退。后续调整消息角色前须先核对该历史约束，避免反复踩坑。
+  - **历史角色切换教训（`8b315d5` / `b4a8b03` / `f7b11a0`）**：早期 `8b315d5` 确立单 `user` 消息前置 `<session_reference_log>` 的缓存友好布局（`OpenAICompatibleRefiner` 沿用至今）；`b4a8b03` 引入无状态 `/responses` 精修器（`OpenAIResponsesRefiner`，`store=false` + `prompt_cache_key`），将上下文块置于前置 `role="developer"`、尾段草稿置于 `role="user"`；随后 `f7b11a0` 曾评估将 `/responses` 历史块从 `developer` 降权回 `user` 以压低第三方日志的指令权重，但早期 `/responses` 实测证实 `store=false` 下**仅同步索引前置 `developer` 块做前缀缓存**（`developer` 约 `91%` 命中 vs `user` `0%` 命中），遂刻意锁定 `role="developer"` 并留注释防误回退。后续调整消息角色前须先核对该历史约束，避免反复踩坑。
   - **已落地的缓存修复与架构文档沉淀**：
     - **`openai` 官方渠道默认切至无状态 `/responses`**：`config.py` 中 `provider="openai"` 且未指定自定义第三方 `base_url`（或指向官方 `api.openai.com`）且未显式覆盖 `api` 时，默认路由至 `OpenAIResponsesRefiner`（无状态 `store=false` + `prompt_cache_key`，解决原默认 `chat-completions` 长上下文仅 `2.6%–2.7%` 命中的缺陷，同时为自定义第三方 `base_url` 保守维持 `chat-completions` 兼容，且显式 `api` 覆盖始终优先）；
     - **原生 `GeminiRefiner` 单轮多 `parts`、OpenRouter 粘性路由与断点加固**：原生 Gemini 移除合成 `"Understood."` 改为单轮 `user` 多 `parts` 消除 `< 50K` 单块期 Turn 1 缓存失效；OpenRouter 补齐官方 `session_id` 粘性路由、修正 `anthropic/*` 单活跃块 `idx >= 0` 断点并取消 `google/*` `< 50K` 单块显式写断点；共享层补齐 `6 + 1` 保留边界标签最小幂等转义与统一协议块回显回退；
     - **跨渠道上下文组织与缓存设计文档沉淀**：已将共享前置分块、5 套线上协议拓扑、防劫持与保真防线完整沉淀至 [docs/architecture/refiner-and-caching.md](docs/architecture/refiner-and-caching.md)。
   - **持续跟踪项与回归门禁**：
-    - **公开 `api.openai.com` `< 50K` 单块增长与可选渠道亲和键跟进**：持续跟踪官方公开 `api.openai.com` `/responses` 可变尾块读写策略差异（区别于 `chatgpt.com` Codex 后端 128-token 页内子前缀命中）及火山方舟等渠道 `prompt_cache_key` 实测对照；
+    - **公开 `api.openai.com` `< 50K` 单块增长与可选渠道亲和键跟进**：持续跟踪官方公开 `api.openai.com` `/responses` 可变尾块读写策略差异及火山方舟等渠道 `prompt_cache_key` 实测对照；
     - **多渠道真实缓存命中率回归门禁**：将覆盖多块增量续写、`< 50K` 单块增长、词表热更恢复与 `agent`/`general` 分列统计的真实上游复测纳入涉及精修消息结构、角色分配、分块边界或缓存断点改动后的必要回归验证，避免仅跑离线单测而漏测线上缓存退化。
     - **`AgyRefiner` 单请求 `192 KB` 静默截断止血（方案 A 已落地）与跨渠道 `> 80K` 轻量模型稳定性观察**：此前在 `agy` 长会话冷启动中观察到的“>80K 失控/幻觉”已定位真实根因为 `agy acp`（实测 v1.5.21）对单条包装后超过 **`192,000` UTF-8 字节**的 `session/prompt` 执行静默尾部截断（且仍正常返回 `stopReason: "end_turn"`，导致末尾 `<asr_draft_to_clean>` 与 `<task_reminder>` 丢失），而非轻量 Flash 模型本身的长上下文退化；现已通过**方案 A（`175,000` UTF-8 字节硬护栏 + 保词表/从新往前截头保尾 + 逻辑水位续聊 + 超大必需载荷 `payload_too_large` 降级）**在 `AgyRefiner` 侧彻底止血。跨渠道通用的 `refiner.context_max_chars`（默认 `200,000` 字符）在其他轻量 Flash 模型上的超长上下文指令遵循度与尾延迟观察继续保留，按实测证据评估是否校准。
     - **`AgyRefiner` ACP 长历史持续增长观察**：`AgyRefiner` 默认 `refiner.session_max_turns = 0`（不限单线程轮次），且每轮 `final_block` 会携带 `<workspace_git_status>` 与动态项目词子小节；需持续观察超长多轮 ACP 会话的累计上下文膨胀对延迟、成本与指令遵循度的影响，必要时结合实测评估轻量化或自适应滚动策略。

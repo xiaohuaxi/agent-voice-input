@@ -90,7 +90,8 @@ Global Hotkey / CLI IPC (`control.sock`: toggle | rec_start | rec_stop | cancel)
 | `asr_providers.py`, `asr_doubao.py` | Cloud/local ASR factory (`dashscope`, `doubao`, `gemini`, `openai`, `deepseek`, `groq`, `openrouter`, `siliconflow`, `openai-compatible`). |
 | `refiner.py`, `refiner_core.py` | Stage 2 factory, prompt/context chunk builders, retry loop, Stage 1 raw fallback. |
 | `general_history.py` | Pure in-memory `general`-mode personal dictation history (10K sealed chunks, 40K cap, global/app scope, zero disk I/O). |
-| `refiner_responses.py` | OpenAI Responses API and Codex subscription Stage 2 refiner. |
+| `refiner_responses.py` | `OpenAIResponsesRefiner` for official OpenAI Responses API (`openai` API key) and official Sign in with ChatGPT OAuth (`chatgpt`, alias `codex`, pinned to `https://api.openai.com/v1/responses`). |
+| `openai_oauth.py` | Standalone stdlib-only OpenAI / ChatGPT OAuth 2.0 + PKCE + OIDC client (RS256 JWKS verification, `0600` `auth/chatgpt.json`, local-first logout, 14-day keepalive, zero business-module imports). |
 | `refiner_agy.py` | Local Antigravity CLI (`agy acp`) Stage 2 refiner subprocess. |
 | `prompts.py`, `llm_common.py` | Zero-internal-import dictation prompts; cross-stage `AsrResult` & LLM helpers. |
 | `http_transport.py`, `http_retry.py` | Pure-stdlib HTTP/1.1 Keep-Alive client, split timeouts, `CancelToken` abort, pacing. |
@@ -105,7 +106,7 @@ Global Hotkey / CLI IPC (`control.sock`: toggle | rec_start | rec_stop | cancel)
 | `config.py`, `config_toml.py` | `config.toml` loader (vendored `py_zerokit.toml` / `tomli`), `CREDENTIAL_ENV_ORDER`, `redact_secrets`. |
 | `_entry.py`, `__init__.py` | Pre-import Python 3.10+ guard, fast `control.sock` IPC (`toggle`/`cancel`), timeout constants. |
 | `cli.py`, `cli_common.py` | Top-level CLI parser/dispatch and shared formatting/path/credential helpers. |
-| `cli_{run,setup,doctor,ping,hotwords}.py` | Subcommands (`start`/`stop`/`restart`/`once`/`retry`, `init`/`integrate`/`hotkey`, `doctor`, `ping`, `hotwords`). |
+| `cli_{run,setup,auth,doctor,ping,hotwords}.py` | Subcommands (`start`/`stop`/`restart`/`once`/`retry`, `init`/`integrate`/`hotkey`, `auth login\|status\|logout`, `doctor`, `ping`, `hotwords`). |
 
 ## Global Invariants & Non-Goals
 
@@ -123,7 +124,7 @@ Global Hotkey / CLI IPC (`control.sock`: toggle | rec_start | rec_stop | cancel)
 - **Env compatibility**: Preserve `nvm`/`fnm`/Homebrew non-interactive `PATH`, macOS system symlinks, inherited `setgid`/`sticky` bits, enterprise/team subscription accounts, and nullable upstream fields.
 - **Zero-prose telemetry**: `redact_secrets` scrubs logs, exceptions, `status`, and `diag.jsonl`. Never write speech prose, session context, or hotword terms into `status`, `daemon.log`, or `diag.jsonl`.
 - **App dir** (`~/.agent-voice-input` / `AGENT_VOICE_INPUT_HOME`):
-  - `config.toml`, `.env`, `hotwords/personal.txt` (when `init` targets `<app_dir>` and no `.gitignore` exists yet, it creates a default `.gitignore` covering `audio/` and `transcripts/`; external config paths do not create `.gitignore`, and pre-existing user `.gitignore` files are left unmodified).
+  - `config.toml`, `.env`, `auth/` (`0700`, containing `0600` `chatgpt.json` and `jwks_cache.json` for official OpenAI OAuth; completely isolated from `~/.codex/auth.json`), `hotwords/personal.txt` (when `init` targets `<app_dir>` and no `.gitignore` exists yet, it creates a default `.gitignore` covering `.env`, `auth/`, `config.toml`, `audio/`, and `transcripts/`; external config paths do not create `.gitignore`, and pre-existing user `.gitignore` files are left unmodified).
   - Opt-in `[archive]` (`archive.save_audio` and `archive.save_transcripts` both default `false`, controlled independently):
     - `audio/<id>.mp3` (`audio_max_count=1000`, `0` disables pruning; falls back to `.m4a` / `.wav` if `ffmpeg` or MP3 encoding fails).
     - `transcripts/YYYY-MM.jsonl` (strict 16-field transcript schema only; details in `docs/architecture/daemon-and-pipeline.md` §5).
@@ -142,7 +143,7 @@ Global Hotkey / CLI IPC (`control.sock`: toggle | rec_start | rec_stop | cancel)
 - **Redlines**:
   - Refiners run strictly tool-free text-only.
   - Never enable Fast mode (`service_tier="fast"` or indirect equivalents).
-  - Never call consumer ChatGPT `backend-api/*` routes outside Codex inference.
+  - Never call or probe any consumer ChatGPT `backend-api/*` route anywhere (unconditionally blocked across config, refiner, and transport layers); ChatGPT OAuth (`chatgpt`, alias `codex`) is pinned strictly to `https://api.openai.com/v1/responses` and never reads `~/.codex/auth.json`.
 
 ### Cross-File Sync Points
 - **Module inventory**: Add/rename/delete `src/agent_voice_input/*.py` -> update tier tables in `scripts/check_coverage.py`.
@@ -163,7 +164,7 @@ Global Hotkey / CLI IPC (`control.sock`: toggle | rec_start | rec_stop | cancel)
 | Daemon state machine, capture lane, VAD/gates, `CancelToken`, `failed/` retry, `[archive]`, `control.sock` | `docs/architecture/daemon-and-pipeline.md` |
 | Native shims (`mac_shim`, `win_shim`), `JsonlShimMixin`, clipboard restore, Linux desktop/hotkeys, packaging | `docs/architecture/platform-bridges.md` |
 | Session matching, OSC 2 hooks, IDE/desktop binding, `tmux` routing, SSH remote probe & anti-cross-talk | `docs/architecture/context-routing.md` |
-| Refiner prompts, context chunking, prefix cache reuse, Responses/Codex/`agy` refiner, single-hop ASR | `docs/architecture/refiner-and-caching.md` |
+| Refiner prompts, context chunking, prefix cache reuse, Responses / ChatGPT OAuth / `agy` refiner, single-hop ASR | `docs/architecture/refiner-and-caching.md` |
 | Personal hotwords, suppress rules, provider quotas/budgeting, AI-driven incremental review | `docs/architecture/hotwords.md` |
 | Agent-assisted installation, onboarding, and environment setup | `docs/agent-setup.md` |
 | Offline test commands, coverage/mock policy, macOS/WSL2/Linux live verification, packaging & CI matrix (`docs_only`) | `docs/verification.md` |

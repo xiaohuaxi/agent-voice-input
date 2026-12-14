@@ -1,7 +1,7 @@
 # Refiner Context Layout, Prefix Caching & Prompt-Injection Defense
 
 > **Audience**: AI coding agents modifying Stage 2 prompts, reference block chunking, multi-API serialization, prefix caching, or output sanitization.
-> **Modules**: `prompts.py`, `llm_common.py`, `general_history.py`, `refiner_core.py`, `refiner_responses.py`, `refiner_agy.py`, `refiner.py`, `hotwords_budget.py`, `session_model.py`, `_remote_probe.py`.
+> **Modules**: `prompts.py`, `llm_common.py`, `general_history.py`, `openai_oauth.py`, `refiner_core.py`, `refiner_responses.py`, `refiner_agy.py`, `refiner.py`, `hotwords_budget.py`, `session_model.py`, `_remote_probe.py`.
 
 ## 1. Shared Pre-Serialization Chunk Pipeline
 
@@ -63,9 +63,9 @@ final_block            (per-turn dynamic tail)
 Four active refiner classes (plus `NoopRefiner`) map onto **5 wire topologies**:
 
 - **Responses SSE**:
-  - `OpenAIResponsesRefiner` / `CodexRefiner` (`codex`, default official `openai`, `api="responses"`).
+  - `OpenAIResponsesRefiner` (`chatgpt` / alias `codex` via official OpenAI OAuth, default official `openai` via API key, or explicit `api="responses"`).
   - System: `instructions`; `context_blocks`: `input[i]` (`role="developer"`, `input_text`); `final_block`: `input[k]` (`role="user"`).
-  - Cache: `store=False`, `stream=True`, `prompt_cache_key = UUID5`; Codex subscription pins `chatgpt.com` + `session-id`/`thread-id` + affinity cookies.
+  - Cache: `store=False`, `stream=True`, `prompt_cache_key = UUID5` sent **only** to strict official `https://api.openai.com/v1/responses`; ChatGPT OAuth adds the compliant `session-id` sticky-routing header (standard `User-Agent`, no cookie jars).
 - **Google Native (`:generateContent`)**:
   - `GeminiRefiner` (`gemini` default or `googleapis.com` w/o `/openai`).
   - System: `systemInstruction.parts[0].text`; `context_blocks` + `final_block`: flat `contents[0].parts[0..k]` (`role="user"`), hitting implicit prefix cache.
@@ -82,9 +82,10 @@ Four active refiner classes (plus `NoopRefiner`) map onto **5 wire topologies**:
 ### 2.1 Critical Per-Topology Invariants
 
 #### Responses SSE (`refiner_responses.py`)
-- **Locked `role="developer"`**: `chatgpt.com/backend-api/codex/responses` (`store=False`) indexes **only** leading `developer` blocks (`~91%` hit + 128-token page sub-prefix hit inside growing `<50K` block; `role="user"` drops to `0%`). Never downgrade to `user`.
-- **Privacy key**: `_derive_session_uuid` hashes `session_key` (`ws:<cwd>` fallback, then instance UUID) via `UUID5` for `prompt_cache_key` (zero raw path leak).
-- **Codex lock**: `_validate_codex_subscription_url` pins `https://chatgpt.com/backend-api/codex/responses`, `tools=[]`, `tool_choice="none"`, whitelisted `ALLOWED_AFFINITY_COOKIES`.
+- **Locked `role="developer"`**: OpenAI `/v1/responses` (`store=False`) indexes leading `developer` blocks for prefix caching (`~91%`–`99%` hit rate; downgrading to `role="user"` dropped prefix cache hits to `0%` in earlier `/responses` benchmarks). Never downgrade to `user`.
+- **Strict official endpoint & privacy key**: `_derive_session_uuid` hashes `session_key` (`ws:<cwd>` fallback, then instance UUID; scoped as `chatgpt:<account_sub>:<raw_key>` for ChatGPT OAuth) via `UUID5` (zero raw path leak). `prompt_cache_key` is emitted **only** when `_is_strict_official_openai_responses_url` matches official `https://api.openai.com/v1/responses` so local session identifiers never leak to third-party gateways.
+- **ChatGPT OAuth (`provider = "chatgpt"`, alias `codex`)**: Pinned strictly to `https://api.openai.com/v1/responses` (`tools=[]`, `tool_choice="none"`, `parallel_tool_calls=False`, standard `User-Agent`, compliant `session-id` sticky-routing header; `base_url`, `api_key_env`, and `chat-completions` disallowed). Default `refiner.effort` for `gpt-6-luna` on `chatgpt` and official `openai` is `"none"` (`"low"` for other `chatgpt`/`openai` models).
+- **Pinned `401` single refresh & `429 subscription_sharing_*` fast fallback**: On HTTP `401`, ChatGPT OAuth performs at most one forced refresh pinned to the exact same `(oauth_profile, account_sub)` and refuses retry if the account switched or the rejected token repeats. On HTTP `429` or SSE errors carrying whitelisted `subscription_sharing_*` codes (e.g., `subscription_sharing_usage_limit_exceeded`), fails fast (`retry_kind="never"`) and degrades directly to raw ASR draft (pointing usage-limit errors to `https://chatgpt.com/settings/usage`).
 
 #### Google Native (`refiner.py:_build_gemini_contents`)
 - Single `role="user"` turn with flat `parts`; **no synthetic `model: "Understood."` turn** (prevents `<50K` Block 0/`prior` invalidation & chat continuation).
@@ -114,7 +115,7 @@ Four active refiner classes (plus `NoopRefiner`) map onto **5 wire topologies**:
 
 ### 3.1 Framing, Zero Deliberation & Sandwich Boundary (`prompts.py`, `config.py`)
 - History uses third-person `[Speaker]` / `[CLI Agent]` (avoids `User`/`Assistant` turn-taking bias).
-- `CODEX_NO_TOOLS_NOTE` appended idempotently everywhere; unset `refiner.effort` defaults to `"low"` (`codex`, `agy`, `openai`, `openrouter`) or `"none"` (others).
+- `CODEX_NO_TOOLS_NOTE` appended idempotently everywhere; unset `refiner.effort` defaults to `"none"` for `gpt-6-luna` on `chatgpt` / official `openai`, `"low"` for other `chatgpt` / `openai` models and `agy` / `openrouter`, or `"none"` elsewhere.
 - **Rule 4**: protects A-not-A questions (`是不是/有没有/能不能`) from polarity-flipping deletion or answering.
 - **Rule 6**: preserves native proper nouns unless an explicit `<-` alias in `<vocabulary_hints>` overrides spelling; never wraps identifiers/filenames/commands in unsolicited backticks.
 - **Trailing `<task_reminder>` (`build_final_refiner_block`)**: always immediately follows `<asr_draft_to_clean>`, leveraging recency bias to edit only the latest draft.
@@ -132,6 +133,6 @@ Four active refiner classes (plus `NoopRefiner`) map onto **5 wire topologies**:
 - `_clean_out` strips benign outer `<asr_draft_to_clean>` / `<vocabulary_hints>` only when absent from `clean_draft`.
 - **Passthrough & fallback no-strip invariant**: `NoopRefiner`, `single_hop_passthrough`, and `_fallback_result` run only `strip_lenticular_artifacts(clean_draft).strip()` (drops empty `【】`), **bypassing `_clean_out`** so dictated tag literals survive intact.
 - **Hard Red Lines**:
-  - Refiner is strictly no-tools plain text; `codex` subprocesses perform auth read/refresh only.
+  - Refiner is strictly no-tools plain text; ChatGPT subscription auth runs solely via standalone official OpenAI OAuth (`openai_oauth.py`, `0600` `<app_home>/auth/chatgpt.json`; never reads `~/.codex/auth.json` or spawns `codex` auth subprocesses).
   - **NEVER enable Fast mode** (`service_tier="fast"` or any param/config/env).
-  - **NEVER call or probe non-Codex ChatGPT `backend-api/*` routes** (`_is_forbidden_chatgpt_backend_api_url`, e.g. `chatgpt.com/backend-api/transcribe`).
+  - **NEVER call or probe any `chatgpt.com/backend-api/*` route** (`is_forbidden_chatgpt_backend_api_url` / `_is_forbidden_chatgpt_backend_api_url` unconditionally blocks all `chatgpt.com/backend-api/*` URLs across config, refiner, and transport layers).

@@ -7,7 +7,7 @@
 
 1. **Never leak secrets or guess keys**: Never print, echo, log, commit, or fabricate API keys. Ask the user to edit `0600` `~/.agent-voice-input/.env` (or `$AGENT_VOICE_INPUT_HOME/.env`) locally themselves—remind them **not** to paste raw API keys into the chat box.
 2. **Never run silent `sudo` or mutate shell rc unasked**: Do not run `sudo` behind the user's back or silently edit `~/.zshrc`/`~/.bashrc`. If `ffmpeg` or Linux desktop packages require `sudo apt install` on WSL 2 or Ubuntu desktop, print the exact one-liner for the user to run (or ask explicit permission first).
-3. **Never enable Codex Fast mode**: Do not set `service_tier="fast"` or enable Fast mode via any config, flag, or environment variable.
+3. **Never enable Fast mode or private `chatgpt.com/backend-api/*` routes**: Do not set `service_tier="fast"` or enable Fast mode via any config, flag, or environment variable, and never configure `chatgpt.com/backend-api/*` as a `base_url`.
 4. **Never hand-edit third-party CLI hook files**: Do **not** manually patch `~/.claude/settings.json`, `~/.gemini/config/hooks.json`, or `~/.codex/config.toml`. Always use `agent-voice-input integrate`.
 5. **Local desktop session rule (macOS & native Linux)**:
    - **macOS**: Never run `agent-voice-input start` or `restart` over SSH (`$SSH_CONNECTION` / `$SSH_TTY`), via a `launchd` LaunchAgent, inside a desktop IDE integrated terminal (Cursor / VS Code / Zed / JetBrains) or desktop Agent app, or inside a restricted coding-agent sandbox (e.g., Codex seatbelt / Claude Code sandbox). Daemons launched there lose standalone GUI terminal Microphone/Automation TCC attribution or inherit sandbox network isolation; finish setup up to `doctor --ping --json` and hand the exact `start` / `restart` command to the user to run in their standalone local GUI terminal (e.g., Ghostty, `iTerm2`, or `Terminal.app`).
@@ -86,12 +86,12 @@ Optional flags: `--asr <provider>`, `--refiner <provider>`, `--hotkey <key>`, `-
 - **Desktop Macs** (Mac mini, Mac Studio, iMac, or external 87/104-key keyboard) & **Windows/WSL 2**: Keep `key = "RControl"`. Do **not** overwrite `RControl` to `RCommand` on desktop Macs or external keyboards.
 - **Native Linux Desktop (GNOME & KDE Plasma)**: `hotkey.key` in `config.toml` is ignored. Desktop global shortcuts (`F9` toggle / `Shift+F9` cancel) are registered via `agent-voice-input init --setup-hotkey` or `agent-voice-input hotkey setup` (verify with `agent-voice-input hotkey status --json`). If `tmux` is installed, offer the optional `~/.tmux.conf` `Alt+V` pane shortcut printed by `init` so the user gets exact repo context and zero-clipboard direct paste on both Wayland and X11. (On KDE Plasma, note that global `F9` shadows Dolphin's in-app `F9`; users can pick another binding via `hotkey setup --binding "Meta+Shift+V"`.)
 
-Read `init`'s stdout carefully: it runs a zero-network local check of existing env keys, local `codex` CLI login, and local `agy` binary tips.
+Read `init`'s stdout carefully: it runs a zero-network local check of existing env keys, local ChatGPT OAuth status (`auth/chatgpt.json`), and local `agy` binary tips.
 
 ### Step 4: Confirm Stage 1 ASR & Stage 2 Refiner Separately (Credentials, Subscriptions & Proxy)
 
 - **`asr.provider = "auto"`** priority: `dashscope -> doubao -> deepseek -> openai -> gemini -> groq -> openrouter -> siliconflow`.
-- **`refiner.provider = "auto"`** priority: local `codex` CLI in `chatgpt` subscription login mode first (never enables Fast mode), then API-key providers `openrouter -> deepseek -> dashscope -> gemini -> volcengine -> openai -> groq -> siliconflow`, then `codex` in `keyring` / `api_key` mode, else `"off"`.
+- **`refiner.provider = "auto"`** priority (billing-safe): official ChatGPT OAuth (`<app_home>/auth/chatgpt.json`, created via `agent-voice-input auth login`; never reads `~/.codex/auth.json`) first when signed in (never enables Fast mode); falls through to API-key providers `openrouter -> deepseek -> dashscope -> gemini -> volcengine -> openai -> groq -> siliconflow` or `"off"` **only** when not signed in or cleanly logged out. Once signed in, quota/expiry/scope/permission/corruption errors stay fail-closed on `chatgpt` and degrade to raw ASR drafts rather than silently billing a paid API key.
 - **`agy` is explicit opt-in only**: `agy` is excluded from `auto` because its OS-keyring login and subscription vs. pay-as-you-go billing state cannot be verified offline without spawning `agy acp`. If an Antigravity subscriber leaves `refiner.provider = "auto"` with an ASR key (such as `DASHSCOPE_API_KEY` or `OPENROUTER_API_KEY`), `auto` will silently bill that API key for Stage 2 refinement instead of reusing AGY!
 
 **Two-part confirmation checklist (do NOT stop as soon as one ASR key is found)**:
@@ -101,11 +101,11 @@ Read `init`'s stdout carefully: it runs a zero-network local check of existing e
      - **Mainland China**: `DASHSCOPE_API_KEY` (Alibaba DashScope / Bailian: strongest CN/EN two-stage, 150-term / 1,800-char Stage 1 hotwords), `DEEPSEEK_API_KEY` (budget 1-key two-stage; Stage 1 audio-only, applies hotwords in Stage 2), or `DOUBAO_SPEECH_API_KEY` (50-term / 1,000-char hotwords).
      - **Global / Overseas**: `OPENROUTER_API_KEY` (two-stage `microsoft/mai-transcribe-2` ~$0.10/hr submitted audio + `google/gemini-3.8-flash`), `OPENAI_API_KEY` (`gpt-transcribe` + `gpt-6-luna`), or `GEMINI_API_KEY` (native single-hop; bypasses Stage 2 unless configured for two-stage).
      - *Gotcha*: `ARK_API_KEY` (`volcengine`) is **Stage 2 only** and cannot drive Stage 1 ASR.
-2. **Confirm Stage 2 Refiner quota source (actively check Antigravity `agy` & Codex subscriptions)**:
-   - Check whether `agy` (`command -v agy`) or `codex` is installed locally (and note if you yourself are running inside Antigravity or Codex).
-   - **Actively ask the user whether they already have an Antigravity (`agy`) or ChatGPT (`codex`) subscription** they want to reuse for Stage 2 refinement at zero extra refiner API cost.
+2. **Confirm Stage 2 Refiner quota source (actively check ChatGPT OAuth & Antigravity `agy` subscriptions)**:
+   - Check `agent-voice-input auth status --json` (offline, zero network) and whether `agy` (`command -v agy`) is installed locally (and note if you yourself are running inside Antigravity or Codex).
+   - **Actively ask the user whether they already have a ChatGPT subscription or an Antigravity (`agy`) subscription** they want to reuse for Stage 2 refinement at zero extra refiner API cost.
+   - **If reusing ChatGPT subscription (official OpenAI OAuth)**: Note that `agent-voice-input` does **not** automatically read `~/.codex/auth.json`. Guide the user to run `agent-voice-input auth login` (uses standard OAuth 2.0 + PKCE + OIDC; `--no-browser` is auto-enabled over SSH and accepts a pasted callback URL; stores `0600` credentials in `<app_home>/auth/chatgpt.json` and hot-reloads into a running daemon with no restart). Once signed in, default `refiner.provider = "auto"` selects `chatgpt` automatically, or pin explicitly via `--refiner chatgpt` / `[refiner] provider = "chatgpt"` (alias `codex`; `base_url`, `api_key_env`, and `api = "chat-completions"` are disallowed).
    - **If reusing Antigravity (`agy`) subscription**: Confirm their local `agy` CLI is logged in under a subscription (not pay-as-you-go API billing), then run `agent-voice-input init --refiner agy` (fresh setup) or set `[refiner]\nprovider = "agy"` in `~/.agent-voice-input/config.toml` (existing config; preserves `.env` and `hotwords/`).
-   - **If reusing Codex (ChatGPT) subscription**: Under default `refiner.provider = "auto"`, a confirmed `chatgpt` Codex login is chosen first automatically; or pin explicitly via `--refiner codex` / `[refiner] provider = "codex"`.
    - **If using an API key for Stage 2**: A single key on `openrouter`, `openai`, `deepseek`, or `dashscope` covers both stages.
 3. **Proxy**: Pure-stdlib HTTP client supports `HTTP_PROXY` / `HTTPS_PROXY` (`http://...`) plus `NO_PROXY=127.0.0.1,localhost`. If only `ALL_PROXY=socks5://...` is set, configure the proxy's HTTP mixed port in `HTTPS_PROXY` before `doctor --ping` and `start`/`restart`.
 
@@ -137,7 +137,7 @@ Wait through first-run native shim compilation (~5–15s on macOS; ~15–60s+ on
    - **Ubuntu Desktop (GNOME / KDE Plasma)**: Press `F9` (or `Alt+V` inside `tmux` for exact repo context & direct paste) to start, press again to stop; Wayland global `F9` copies via `wl-copy` for manual paste.
 3. **Always report three signals separately** (do **not** conflate exit code `0` or visible pasted text with full two-stage success—`once --dry-run` still exits `0` when Stage 2 falls back to `fallback=asr_draft`):
    - **Capture & Stage 1 ASR**: transcribed text received vs. silent / `too_short` / error;
-   - **Stage 2 Refiner (provider & fallback)**: report **which refiner provider actually ran** (e.g., `agy`, `codex`, `dashscope`, `openrouter`, or `off`) and whether it refined cleanly or fell back to the raw ASR draft (`fallback=asr_draft`);
+   - **Stage 2 Refiner (provider & fallback)**: report **which refiner provider actually ran** (e.g., `chatgpt`, `agy`, `dashscope`, `openrouter`, or `off`) and whether it refined cleanly or fell back to the raw ASR draft (`fallback=asr_draft`);
    - **Delivery**: pasted directly into the target window vs. clipboard-only fallback (e.g., Wayland `F9`, missing macOS Accessibility, or focus switched).
 
 ### Daily Operations Reference
@@ -151,7 +151,7 @@ Wait through first-run native shim compilation (~5–15s on macOS; ~15–60s+ on
 - **Upgrade**: `uv tool upgrade agent-voice-input && agent-voice-input restart`
 - **Uninstall**:
   1. **Remove program** (preserves personal config & hotwords by default): `agent-voice-input stop`, optionally `agent-voice-input hotkey remove` (Linux) and `agent-voice-input integrate --uninstall`, then `uv tool uninstall agent-voice-input` (or `rm ~/.local/bin/agent-voice-input`).
-  2. **Optional complete cleanup** (removes personal config, `.env` API keys, hotwords, caches & shell auto-start): delete `~/.agent-voice-input/`, `~/.cache/agent-voice-input/` (or `$XDG_RUNTIME_DIR/agent-voice-input`), `~/Library/Caches/agent-voice-input/` (macOS), `%LOCALAPPDATA%\agent-voice-input\cache` (Windows/WSL 2), and remove any manual auto-start line from `~/.zshrc` / `~/.bashrc`.
+  2. **Optional complete cleanup** (removes personal config, `.env` API keys, `auth/` OAuth tokens, hotwords, caches & shell auto-start): optionally run `agent-voice-input auth logout --forget-client` first, then delete `~/.agent-voice-input/`, `~/.cache/agent-voice-input/` (or `$XDG_RUNTIME_DIR/agent-voice-input`), `~/Library/Caches/agent-voice-input/` (macOS), `%LOCALAPPDATA%\agent-voice-input\cache` (Windows/WSL 2), and remove any manual auto-start line from `~/.zshrc` / `~/.bashrc`.
 
 ---
 
@@ -165,5 +165,5 @@ Wait through first-run native shim compilation (~5–15s on macOS; ~15–60s+ on
 | WSL 2 cannot auto-paste into Administrator windows | Windows UIPI blocks non-elevated `win_shim` from pasting into elevated windows. The refined text is on the clipboard—press `Ctrl+V` manually. |
 | Ubuntu GNOME / KDE shortcut not firing or Wayland paste | Run `agent-voice-input hotkey status --json` and `hotkey setup` in a local desktop terminal (on KDE, change conflicting `F9` via `--binding "Meta+Shift+V"`). On Wayland, global `F9` copies via `wl-copy` by design; use the `tmux` `Alt+V` shortcut for exact repo context and zero-clipboard direct paste. |
 | `status` or `doctor` reports `code_drift` | Package upgraded while an older daemon was running. Run `agent-voice-input restart` (in a local GUI/desktop terminal on macOS/Linux). |
-| Missing keys, wrong refiner, or proxy in daemon | Check `~/.agent-voice-input/.env` (uncomment `#`, optional `HTTPS_PROXY`) and `[refiner] provider` in `config.toml` (set `"agy"` explicitly for AGY subscription), then run `agent-voice-input restart`. |
+| Missing keys, wrong refiner, or proxy in daemon | Check `~/.agent-voice-input/.env` (uncomment `#`, optional `HTTPS_PROXY`), `agent-voice-input auth status --json` (re-run `auth login` for ChatGPT OAuth—hot-reloads without restart), and `[refiner] provider` in `config.toml` (set `"agy"` explicitly for AGY subscription), then run `agent-voice-input restart` if config/env changed. |
 | Slow responses, cache misses, or failed clips | Run `agent-voice-input diagnose --json` for latency p50, per-mode cache hit rate, and redacted logs; run `agent-voice-input retry --list` then `agent-voice-input retry 1 --dry-run` to safely recover stashed clips without pasting into the current terminal (calls configured cloud provider; default `retry` attempts to paste). |

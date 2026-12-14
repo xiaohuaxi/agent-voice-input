@@ -21,7 +21,7 @@
 | **自定义与可演进热词表** | 无 | 无 | 无 | **核心能力** —— `personal.txt` 个人/项目热词、误听别名与 Agent 自动复盘沉淀 |
 | **SSH 远端开发机支持** | **不支持** *（官方文档明确不支持 SSH、Dev Containers 与 Codespaces）* | **不支持** *（依赖运行端本机音频环境）* | **需手动搭桥** *（两端装 `agy` + 本地 `mic-serve` + `ssh -R` 传约 32 kB/s 原始音频）* | **远端零安装透明感知** —— 本机采集与选取上下文，对白名单主机只读探查会话 *（远端仅需 Python `>= 3.10`）* |
 | **平台与 WSL 2 / Linux 兼容** | 支持 macOS / Win / Linux *（优先原生采集，不可用时回退 `arecord`/`rec`；WSL 需 WSLg）* | 桌面端仅 macOS / Windows；CLI 依赖本地音频栈 *（WSL 依赖 WSLg）* | CLI 与桌面端均覆盖 macOS / Windows / Linux / WSL | 原生支持 **macOS**、**Windows（WSL 2 宿主 WASAPI 直采）** 与 **Ubuntu 桌面（GNOME & KDE Plasma，Wayland & X11）** |
-| **账号与 API Key 自由度** | 强绑定 `claude.ai` 登录；**不支持 API Key、Bedrock、Vertex 与 Foundry** | 绑定受支持的 ChatGPT / OpenAI 账号与渠道策略 | 仅限个人 Google 账号；**不支持 Business / Enterprise 账号与 API Key** | **BYOK + 订阅解耦复用** —— 12 个内置渠道（另支持 `off`）自由组合，亦可零额外精修 API 费复用本机 `codex` / `agy` 订阅 |
+| **账号与 API Key 自由度** | 强绑定 `claude.ai` 登录；**不支持 API Key、Bedrock、Vertex 与 Foundry** | 绑定受支持的 ChatGPT / OpenAI 账号与渠道策略 | 仅限个人 Google 账号；**不支持 Business / Enterprise 账号与 API Key** | **BYOK + 订阅解耦复用** —— 12 个内置渠道（另支持 `off`）自由组合，亦可零额外精修 API 费复用 `chatgpt`（官方 OpenAI OAuth）/ `agy` 订阅 |
 | **跨工具全桌面通用性** | 仅限 Claude 界面内 | 仅限 Codex / ChatGPT 界面内 | 仅限 Antigravity 生态内 | **全桌面通用** —— 一套热键与热词通吃全部 CLI/桌面 Agent、IDE、浏览器与日常应用 |
 
 *关于闭源桌面客户端的说明：对于公开文档未披露的内部实现细节——例如 Claude Desktop 的 Code 标签页是否复用与 CLI 完全相同的流式听写后端、ChatGPT / Codex 桌面端听写是否在后端做隐式轻度标点处理——上表仅陈述官方公开说明的产品行为，不作臆测。*
@@ -54,14 +54,14 @@
 
 项目内部代号、模块缩写、专有名词以及固定模式的同音误听，一直是通用语音识别的顽疾；但目前三家内置语音均未开放用户可编辑的项目热词表或空耳别名纠偏机制。与此同时，各家内置语音大多与特定消费端登录态绑定——使用直连 API Key、云厂商企业端点（Bedrock、Vertex、Foundry）或 Google Workspace Business/Enterprise 账号时往往直接受限。
 
-`agent-voice-input` 把个人与项目词库沉淀为独立可控的本地资产（`~/.agent-voice-input/hotwords/personal.txt`），支持置顶核心术语、配置误听别名映射，并可交由 Coding Agent 定期复盘历史转录自动提炼新热词。同时，一阶段 ASR 与二阶段精修在 **12 个内置渠道**（另支持 `off`）间完全解耦：一阶段只需配置低成本 ASR Key，二阶段既可自由搭配主流 API Key，也可复用本机已登录的 `codex`（`auto` 自动优先）或 `agy`（`--refiner agy`）订阅零额外精修 API 费完成精修。
+`agent-voice-input` 把个人与项目词库沉淀为独立可控的本地资产（`~/.agent-voice-input/hotwords/personal.txt`），支持置顶核心术语、配置误听别名映射，并可交由 Coding Agent 定期复盘历史转录自动提炼新热词。同时，一阶段 ASR 与二阶段精修在 **12 个内置渠道**（另支持 `off`）间完全解耦：一阶段只需配置低成本 ASR Key，二阶段既可自由搭配主流 API Key，也可通过官方 OpenAI OAuth（`agent-voice-input auth login`，登录后 `auto` 自动优先）复用 `chatgpt` 订阅，或显式复用 `agy`（`--refiner agy`）订阅零额外精修 API 费完成精修。
 
 ---
 
 ## 与本地开源 ASR、商业听写软件的定位差异
 
 - **本地开源 ASR（`whisper.cpp`、Faster-Whisper、Qwen3-ASR、SenseVoice）**：如果你把 100% 纯离线处理放在首位，本地部署开源 ASR 是最直接的方案。但在实际研发口述里，轻量端侧模型面对中英代码混说、长停顿改口重写与长会话上下文时表现往往偏弱，而大模型本地常驻又会占用可观的内存/显存与续航；`agent-voice-input` 优先聚焦“云端高精 ASR + 上下文 LLM 精修”，同时也提供实验性的 `openai-compatible` 本机回环接口（`🧪`）兼容自托管端点。
-- **商业 AI 听写软件（Typeless、Wispr Flow、Superwhisper）**：如果你希望买一款开箱即用的商业订阅工具来做全桌面听写、个人词典和通用顺句，这类产品体验成熟。与按月收费（通常 $8–$15+/月）、闭源经厂商服务器中转且多限于 macOS/Windows 的商业工具不同，`agent-voice-input` 采用 Apache-2.0 开源、零遥测，支持 BYOK 或复用已有 Codex/AGY 订阅、原生覆盖 Ubuntu 桌面与 WSL 2，并深度绑定活跃 CLI/桌面 Coding Agent 会话、仓库 `git status`/文件名及零安装远端 SSH 目标。
+- **商业 AI 听写软件（Typeless、Wispr Flow、Superwhisper）**：如果你希望买一款开箱即用的商业订阅工具来做全桌面听写、个人词典和通用顺句，这类产品体验成熟。与按月收费（通常 $8–$15+/月）、闭源经厂商服务器中转且多限于 macOS/Windows 的商业工具不同，`agent-voice-input` 采用 Apache-2.0 开源、零遥测，支持 BYOK 或复用已有 ChatGPT/AGY 订阅、原生覆盖 Ubuntu 桌面与 WSL 2，并深度绑定活跃 CLI/桌面 Coding Agent 会话、仓库 `git status`/文件名及零安装远端 SSH 目标。
 
 ---
 
