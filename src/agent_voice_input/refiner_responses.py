@@ -19,6 +19,7 @@ import urllib.request
 import uuid
 
 from .cancel import CancelToken, OperationCancelled
+from .cli_common import _format_auth_login_cmd
 from .config import (
     Config,
     ConfigError,
@@ -1452,11 +1453,13 @@ class OpenAIResponsesRefiner(BaseRefiner):
             prev = auth_box[0]
             prev_sub = (prev.account_sub or "").strip()
             if not prev_sub:
+                prof = prev.oauth_profile or "default"
+                login_cmd = _format_auth_login_cmd(prof)
                 raise OAuthAuthRequiredError(
                     "ChatGPT OAuth credentials are missing account identity (account_sub); "
-                    "refusing 401 retry — run 'agent-voice-input auth login'.",
+                    f"refusing 401 retry — run '{login_cmd}'.",
                     code="missing_account_sub",
-                    profile=prev.oauth_profile or "default",
+                    profile=prof,
                 )
             eff_rem = (
                 float(rem_budget)
@@ -1612,11 +1615,13 @@ class OpenAIResponsesRefiner(BaseRefiner):
                         prev = auth_target
                         prev_sub = (prev.account_sub or "").strip()
                         if not prev_sub:
+                            prof = prev.oauth_profile or "default"
+                            login_cmd = _format_auth_login_cmd(prof)
                             raise OAuthAuthRequiredError(
                                 "ChatGPT OAuth credentials are missing account identity (account_sub); "
-                                "refusing 401 retry — run 'agent-voice-input auth login'.",
+                                f"refusing 401 retry — run '{login_cmd}'.",
                                 code="missing_account_sub",
-                                profile=prev.oauth_profile or "default",
+                                profile=prof,
                             )
                         rem_ref = wall_dl - time.monotonic()
                         if rem_ref <= 0.02:
@@ -1644,7 +1649,8 @@ class OpenAIResponsesRefiner(BaseRefiner):
                             )
                         if new_auth.bearer_token == prev.bearer_token:
                             ms = _ms(t0, self.clock_fn)
-                            hint_text = auth_hint or "run 'agent-voice-input auth login'"
+                            prof = prev.oauth_profile or new_auth.oauth_profile or "default"
+                            hint_text = auth_hint or f"run '{_format_auth_login_cmd(prof)}'"
                             return (
                                 "FAIL",
                                 ms,
@@ -1661,7 +1667,8 @@ class OpenAIResponsesRefiner(BaseRefiner):
                         extra_secrets=self._extra_redaction_secrets(auth_target),
                     )[:180]
                     if err.http_status == 401 and auth_target.is_chatgpt_oauth:
-                        hint_text = auth_hint or "run 'agent-voice-input auth login'"
+                        prof = auth_target.oauth_profile or "default"
+                        hint_text = auth_hint or f"run '{_format_auth_login_cmd(prof)}'"
                         return (
                             "FAIL",
                             ms,
@@ -1676,9 +1683,20 @@ class OpenAIResponsesRefiner(BaseRefiner):
                     return "FAIL", ms, f"FAIL ({ms}ms: {safe})"
         except OAuthAuthRequiredError as exc:
             ms = _ms(t0, self.clock_fn)
-            safe = redact_secrets(str(exc), self.env, cfg=self.cfg, extra_secrets=self._extra_redaction_secrets(auth_target))[:160]
-            if auth_hint and auth_hint not in safe:
-                return "FAIL", ms, f"FAIL ({ms}ms: {safe}; {auth_hint})"
+            safe = redact_secrets(
+                str(exc),
+                self.env,
+                cfg=self.cfg,
+                extra_secrets=self._extra_redaction_secrets(auth_target),
+            )[:220]
+            prof = (
+                (auth_target.oauth_profile if auth_target is not None else "")
+                or getattr(exc, "profile", "")
+                or "default"
+            )
+            eff_hint = auth_hint or f"run '{_format_auth_login_cmd(prof)}'"
+            if eff_hint and eff_hint not in safe and "agent-voice-input auth login" not in safe:
+                return "FAIL", ms, f"FAIL ({ms}ms: {safe}; {eff_hint})"
             return "FAIL", ms, f"FAIL ({ms}ms: {safe})"
         except OAuthCancelledError:
             ms = _ms(t0, self.clock_fn)

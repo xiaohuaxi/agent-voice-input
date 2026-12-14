@@ -12,7 +12,7 @@ import sys
 from typing import Any
 import urllib.parse
 
-from .cli_common import _json_dumps_stdout, _kv_line
+from .cli_common import _format_auth_login_cmd, _json_dumps_stdout, _kv_line
 from .config import ConfigError, load_env_files, redact_secrets, resolve_app_home_dir
 from .openai_oauth import (
     DEFAULT_LOGIN_TIMEOUT_SEC,
@@ -262,7 +262,7 @@ def _format_auth_status_human(payload: Mapping[str, Any]) -> list[str]:
         lines.append(_kv_line("Error", last_err))
 
     if not payload.get("connected"):
-        lines.append(_kv_line("Next", "run 'agent-voice-input auth login'"))
+        lines.append(_kv_line("Next", f"run '{_format_auth_login_cmd(profile)}'"))
 
     return lines
 

@@ -749,6 +749,14 @@ def _normalize_profile_entry(raw: Any, *, profile_name: str = "") -> dict[str, A
         raise OAuthStorageError(
             f"{label} is marked 'logged_out' but still contains residual tokens."
         )
+    if (
+        entry["status"] == "connected"
+        and not entry["access_token"].strip()
+        and not entry["refresh_token"].strip()
+    ):
+        raise OAuthStorageError(
+            f"{label} is marked 'connected' but is missing both access_token and refresh_token."
+        )
     return entry
 
 
@@ -828,10 +836,11 @@ def _empty_store() -> dict[str, Any]:
 
 
 def _write_store(auth_dir: Path, store: dict[str, Any]) -> None:
-    # Defense-in-depth: never persist dynamic_agent_client.
-    for entry in store.get("profiles", {}).values():
+    # Defense-in-depth: never persist dynamic_agent_client or unreadable entries.
+    for pname, entry in store.get("profiles", {}).items():
         if isinstance(entry, dict) and entry.get("client_id") == DYNAMIC_CLIENT_ID:
             raise OAuthStorageError("Refusing to persist dynamic_agent_client.")
+        _normalize_profile_entry(entry, profile_name=pname)
     _write_private_json(auth_dir, STORE_FILENAME, store)
 
 
@@ -2533,11 +2542,15 @@ def login(
         resp_scope = token_json.get("scope")
         token_type = token_json.get("token_type")
 
-        if not isinstance(access_token, str) or not access_token:
+        if not isinstance(access_token, str) or not access_token.strip():
             raise OAuthLoginError("Token response missing access_token.")
-        if not isinstance(id_token, str) or not id_token:
+        if not isinstance(id_token, str) or not id_token.strip():
             raise OAuthLoginError("Token response missing id_token.")
-        refresh_str = refresh_token if isinstance(refresh_token, str) else ""
+        refresh_str = (
+            refresh_token
+            if isinstance(refresh_token, str) and refresh_token.strip()
+            else ""
+        )
         scope_str = resp_scope.strip() if isinstance(resp_scope, str) else ""
         token_type_str = (
             token_type.strip()

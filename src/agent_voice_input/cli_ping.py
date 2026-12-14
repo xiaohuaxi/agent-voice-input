@@ -5,7 +5,11 @@ import dataclasses, json, threading, time, urllib.parse
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any
 
-from .cli_common import _display_config_file_path, _display_env_file_path
+from .cli_common import (
+    _display_config_file_path,
+    _display_env_file_path,
+    _format_auth_login_cmd,
+)
 
 if TYPE_CHECKING:
     from .config import Config, ProviderCredentials
@@ -77,8 +81,9 @@ def _provider_auth_fix_hint(
     stage: str,
     cfg: Config,
     env: Mapping[str, str] | None = None,
+    profile: str | None = None,
 ) -> str:
-    from .config import CREDENTIAL_ENV_ORDER
+    from .config import CREDENTIAL_ENV_ORDER, inspect_chatgpt_oauth_status
 
     prov = provider.strip().lower()
     env_path = _display_env_file_path(env, config_path=cfg.config_path or None)
@@ -86,12 +91,16 @@ def _provider_auth_fix_hint(
     if explicit_env:
         return f"check {explicit_env} in {env_path}"
     if prov == "chatgpt":
+        prof = (profile or "").strip()
+        if not prof and env is not None:
+            prof = str(inspect_chatgpt_oauth_status(env).get("active_profile") or "").strip()
+        login_cmd = _format_auth_login_cmd(prof)
         if cfg.refiner._configured_as_codex:
             return (
-                "run 'agent-voice-input auth login' "
+                f"run '{login_cmd}' "
                 '(or set refiner.provider = "openai" if using OPENAI_API_KEY)'
             )
-        return "run 'agent-voice-input auth login'"
+        return f"run '{login_cmd}'"
     cred_key = "doubao_key" if prov == "doubao" else prov
     envs = CREDENTIAL_ENV_ORDER.get(cred_key)
     if envs:
@@ -237,6 +246,22 @@ def _http_ping_cache_key(
         return None
 
 
+def _is_quota_or_rate_limit_text(text: str) -> bool:
+    low = (text or "").lower()
+    return any(
+        tok in low
+        for tok in (
+            "subscription_sharing_usage_limit_exceeded",
+            "quota",
+            "rate limit",
+            "rate_limit",
+            "too many requests",
+            "billing",
+            "http 429",
+        )
+    )
+
+
 def _probe_stage_ping(
     *,
     stage: str,
@@ -352,7 +377,7 @@ def _probe_stage_ping(
             or time.monotonic() >= deadline
         )
         oauth_http_fn = make_oauth_http_request_fn(
-            env, cancel_token=cancel_token, deadline=deadline
+            env, transport=transport, cancel_token=cancel_token, deadline=deadline
         )
         tok_secret = ""
         try:
@@ -396,9 +421,10 @@ def _probe_stage_ping(
                     prev_tok = tok
                     prev_sub = (prev_tok.account_sub or "").strip()
                     if not prev_sub:
+                        login_cmd = _format_auth_login_cmd(prev_tok.profile)
                         raise OAuthAuthRequiredError(
                             "ChatGPT OAuth credentials are missing account identity (account_sub); "
-                            "refusing 401 retry — run 'agent-voice-input auth login'.",
+                            f"refusing 401 retry — run '{login_cmd}'.",
                             code="missing_account_sub",
                             profile=prev_tok.profile,
                         )
@@ -462,6 +488,18 @@ def _probe_stage_ping(
                         excerpt_403 = _sanitize_probe_excerpt(
                             err_msg_e, env, cfg=cfg, extra_secrets=extra
                         )
+                        if _is_quota_or_rate_limit_text(f"{raw_code_e} {raw_type_e} {err_msg_e}"):
+                            if excerpt_403:
+                                return (
+                                    "FAIL",
+                                    ms,
+                                    f"FAIL (HTTP 403 quota/rate limit, {ms}ms: {excerpt_403}; check https://chatgpt.com/settings/usage)",
+                                )
+                            return (
+                                "FAIL",
+                                ms,
+                                f"FAIL (HTTP 403 quota/rate limit, {ms}ms; check https://chatgpt.com/settings/usage)",
+                            )
                         hint = _provider_auth_fix_hint("chatgpt", stage="refiner", cfg=cfg, env=env)
                         if excerpt_403:
                             return "FAIL", ms, f"FAIL (HTTP 403 forbidden, {ms}ms: {excerpt_403}; {hint})"
@@ -473,9 +511,9 @@ def _probe_stage_ping(
                 return "FAIL", ms, f"FAIL (HTTP {resp.status}, {ms}ms: {excerpt or 'unexpected HTTP status'})"
         except OAuthAuthRequiredError as exc:
             ms = max(0, int(round((time.monotonic() - t0) * 1000)))
-            safe = redact_secrets(str(exc), env, cfg=cfg, extra_secrets=tuple(s for s in (*creds.all_secret_values(), tok_secret) if s))[:160]
+            safe = redact_secrets(str(exc), env, cfg=cfg, extra_secrets=tuple(s for s in (*creds.all_secret_values(), tok_secret) if s))[:220]
             hint = _provider_auth_fix_hint("chatgpt", stage="refiner", cfg=cfg, env=env)
-            if hint and hint not in safe:
+            if hint and hint not in safe and "agent-voice-input auth login" not in safe:
                 return "FAIL", ms, f"FAIL ({ms}ms: {safe}; {hint})"
             return "FAIL", ms, f"FAIL ({ms}ms: {safe})"
         except OAuthCancelledError:
@@ -761,7 +799,10 @@ def _run_startup_preflight_ping(
             continue
         clean_msg = redact_secrets(raw_msg, env, cfg=cfg, extra_secrets=all_secrets)
         low = clean_msg.lower()
-        if any(tok in low for tok in ("timed out", "timeout", "exceeded", "deadline")):
+        if "subscription_sharing_" not in low and (
+            any(tok in low for tok in ("timed out", "timeout", "deadline exceeded"))
+            or ("deadline" in low and "exceeded" in low)
+        ):
             rows.append(
                 (
                     "WARN",
@@ -774,6 +815,22 @@ def _run_startup_preflight_ping(
                     "check network/proxy or run 'agent-voice-input doctor --ping' later",
                 )
             )
+        elif _is_quota_or_rate_limit_text(low):
+            rows.append(("WARN", f"{st_name}({prov}): {clean_msg} (daemon started normally)"))
+            if prov in ("chatgpt", "codex"):
+                rows.append(
+                    (
+                        "Fix:",
+                        "check ChatGPT subscription usage at https://chatgpt.com/settings/usage or switch [refiner].provider",
+                    )
+                )
+            else:
+                rows.append(
+                    (
+                        "Fix:",
+                        f"check quota/rate limits for '{prov}' or run 'agent-voice-input doctor --ping' later",
+                    )
+                )
         elif (
             "http 401" in low
             or "http 403" in low
@@ -786,7 +843,8 @@ def _run_startup_preflight_ping(
         ):
             rows.append(("WARN", f"{st_name}({prov}): {clean_msg}"))
             if prov in ("chatgpt", "codex"):
-                rows.append(("Fix:", "run 'agent-voice-input auth login' then 'agent-voice-input doctor --ping'"))
+                login_cmd = _format_auth_login_cmd(str(ref_info.get("auth_profile") or ""))
+                rows.append(("Fix:", f"run '{login_cmd}' then 'agent-voice-input doctor --ping'"))
             else:
                 hint = _provider_auth_fix_hint(prov, stage=st_name, cfg=cfg, env=env)
                 rows.append(("Fix:", f"{hint}; then run 'agent-voice-input doctor --ping'"))

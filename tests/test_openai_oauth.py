@@ -1820,7 +1820,7 @@ class TestOpenAIOAuthEndToEndFlows(unittest.TestCase):
         # Contradictory logged_out with residual tokens -> fail-closed OAuthStorageError.
         contradictory_store = json.loads(json.dumps(store))
         contradictory_store["profiles"]["default"]["status"] = "logged_out"
-        oauth._write_store(self.auth_dir, contradictory_store)
+        oauth._write_private_json(self.auth_dir, oauth.STORE_FILENAME, contradictory_store)
         with self.assertRaises(oauth.OAuthStorageError):
             oauth.get_access_token(self.auth_dir)
 
@@ -4196,11 +4196,16 @@ class TestOpenAIOAuthEndToEndFlows(unittest.TestCase):
 
         # Direct normalization checks: obtained_at fallback when refreshed_at absent; None when both 0.
         norm_obt = oauth._normalize_profile_entry(
-            {"status": "connected", "id_token_verify_pending": True, "obtained_at": 9500}
+            {
+                "status": "connected",
+                "access_token": "tok_norm",
+                "id_token_verify_pending": True,
+                "obtained_at": 9500,
+            }
         )
         self.assertEqual(norm_obt["id_token_received_at"], 9500.0)
         norm_none = oauth._normalize_profile_entry(
-            {"status": "connected", "id_token_verify_pending": True}
+            {"status": "connected", "access_token": "tok_norm", "id_token_verify_pending": True}
         )
         self.assertIsNone(norm_none["id_token_received_at"])
 
@@ -4385,6 +4390,100 @@ class TestOpenAIOAuthEndToEndFlows(unittest.TestCase):
         self.assertEqual(body, b'{"ok":true}')
         self.assertLessEqual(captured_reqs[0].timeout_sec, 0.5)
         self.assertEqual(captured_reqs[0].max_response_bytes, oauth._MAX_HTTP_BODY_BYTES)
+
+    def test_connected_entry_missing_both_tokens_rejected_as_corrupted(self) -> None:
+        from agent_voice_input.config import (
+            Config,
+            RefinerConfig,
+            explain_pipeline_selection,
+            inspect_chatgpt_oauth_status,
+            resolve_credentials,
+            select_refiner_provider,
+        )
+
+        self._run_login(access_token="tok_valid", refresh_token="ref_valid")
+        store_path = self.auth_dir / oauth.STORE_FILENAME
+        raw_store = json.loads(store_path.read_text(encoding="utf-8"))
+
+        for bad_at, bad_rt in (("", ""), ("   ", "\t")):
+            raw_store["profiles"]["default"]["status"] = "connected"
+            raw_store["profiles"]["default"]["access_token"] = bad_at
+            raw_store["profiles"]["default"]["refresh_token"] = bad_rt
+            store_path.write_text(json.dumps(raw_store), encoding="utf-8")
+            os.chmod(store_path, 0o600)
+
+            with self.assertRaises(oauth.OAuthStorageError):
+                oauth.read_status(self.auth_dir)
+            with self.assertRaises(oauth.OAuthStorageError):
+                oauth.get_access_token(self.auth_dir, endpoints=self.idp.endpoints)
+
+            env = {
+                "AGENT_VOICE_INPUT_HOME": str(self.auth_dir.parent),
+                "DASHSCOPE_API_KEY": "sk-paid-dashscope-1234",
+            }
+            inspected = inspect_chatgpt_oauth_status(env)
+            self.assertTrue(inspected["corrupted"])
+            self.assertFalse(inspected["connected"])
+            self.assertEqual(inspected["status"], "corrupted")
+
+            cfg_auto = Config(refiner=RefinerConfig(provider="auto"))
+            creds = resolve_credentials(cfg_auto, env)
+            self.assertEqual(select_refiner_provider(cfg_auto, creds, env), "chatgpt")
+            pipe = explain_pipeline_selection(cfg_auto, creds, env)
+            self.assertEqual(pipe["refiner"]["provider"], "chatgpt")
+            self.assertFalse(pipe["refiner"]["ready"])
+            self.assertEqual(pipe["refiner"]["status_category"], "corrupted")
+
+    def test_login_rejects_whitespace_access_token_and_preserves_existing_valid_credentials(self) -> None:
+        store_path = self.auth_dir / oauth.STORE_FILENAME
+
+        # 1. Fresh login with whitespace-only access_token and no refresh_token fails without writing a corrupt store
+        with self.assertRaises(oauth.OAuthLoginError) as ctx_ws:
+            self._run_login(access_token="   \t\n ", refresh_token="")
+        self.assertIn("access_token", str(ctx_ws.exception))
+        self.assertFalse(store_path.exists())
+
+        # 2. Normal login succeeds and immediately round-trips cleanly via read_status & get_access_token
+        login_res = self._run_login(access_token="tok_clean_valid", refresh_token="ref_clean_valid")
+        self.assertEqual(login_res.profile, "default")
+        st_ok = oauth.read_status(self.auth_dir)
+        self.assertTrue(st_ok["connected"])
+        self.assertTrue(st_ok["has_access_token"])
+        self.assertTrue(st_ok["has_refresh_token"])
+        tok_ok = oauth.get_access_token(
+            self.auth_dir, endpoints=self.idp.endpoints, now_fn=lambda: self.now
+        )
+        self.assertEqual(tok_ok.access_token, "tok_clean_valid")
+
+        # 3. Subsequent failed login returning whitespace-only access_token preserves existing valid credentials
+        with self.assertRaises(oauth.OAuthLoginError):
+            self._run_login(access_token="   ", refresh_token="")
+        tok_after = oauth.get_access_token(
+            self.auth_dir, endpoints=self.idp.endpoints, now_fn=lambda: self.now
+        )
+        self.assertEqual(tok_after.access_token, "tok_clean_valid")
+
+        # 4. Defense-in-depth: _write_store itself refuses to persist unreadable connected whitespace-only entry
+        bad_store = {
+            "version": oauth.STORE_VERSION,
+            "active_profile": "default",
+            "profiles": {
+                "default": {
+                    **oauth._empty_profile_entry(),
+                    "status": "connected",
+                    "access_token": "   ",
+                    "refresh_token": "",
+                }
+            },
+        }
+        with self.assertRaises(oauth.OAuthStorageError):
+            oauth._write_store(self.auth_dir, bad_store)
+        self.assertEqual(
+            oauth.get_access_token(
+                self.auth_dir, endpoints=self.idp.endpoints, now_fn=lambda: self.now
+            ).access_token,
+            "tok_clean_valid",
+        )
 
 
 if __name__ == "__main__":

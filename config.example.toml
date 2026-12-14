@@ -163,14 +163,14 @@ effort = ""
 # Stage 2 provider:
 # "auto" | "chatgpt" | "agy" | "deepseek" | "dashscope" | "volcengine" | "openrouter" | "gemini" | "openai" | "groq" | "siliconflow" | "openai-compatible" | "off"
 # Aliases accepted: "codex" -> "chatgpt", "doubao"/"volc"/"ark" -> "volcengine", "bailian" -> "dashscope"
-# "auto" billing-safe routing:
+# "auto" billing-safe routing (when `base_url` and `api_key_env` are unset; explicit `base_url` / `api_key_env` still takes precedence):
 #   - Uses official ChatGPT OAuth (`<app_home>/auth/chatgpt.json`, created by `agent-voice-input auth login`;
 #     never reads `~/.codex/auth.json`) first when signed in.
 #   - Falls through to configured API keys (`openrouter -> deepseek -> dashscope -> gemini -> volcengine ->
 #     openai -> groq -> siliconflow`) or `"off"` ONLY when not signed in or cleanly logged out.
-#   - Once signed in, any quota limit, expiry (`reauth_required`), missing scope, permission error, or
-#     corrupted auth file stays fail-closed on `"chatgpt"` and degrades to the raw ASR draft instead of
-#     silently switching to a paid API key.
+#   - When `base_url` and `api_key_env` are unset, any signed-in, expiry (`reauth_required`), missing scope,
+#     permission error, or corrupted auth file (as well as runtime quota limits) stays fail-closed on `"chatgpt"`
+#     and degrades to the raw ASR draft instead of silently switching to a paid API key.
 # "agy" is explicit opt-in only: its OS-keyring login & billing mode (subscription vs. GCP pay-as-you-go /
 # useG1Credits / GEMINI_API_KEY) cannot be verified offline without spawning a resident `agy acp` subprocess.
 # Built-in default models:

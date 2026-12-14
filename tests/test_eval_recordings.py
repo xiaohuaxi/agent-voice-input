@@ -1302,6 +1302,242 @@ class MetricsAndReplayTests(unittest.TestCase):
             e2e_mod._check_c8b_refiner_fallback("asr_draft", expects_stage2=False, single_hop=False)
         )
 
+    def test_voice_eval_isolated_chatgpt_oauth_lock_never_copies_refresh_token_or_bills_paid_keys(self) -> None:
+        import argparse
+        import time
+        from agent_voice_input.config import (
+            explain_pipeline_selection,
+            load_config,
+            resolve_credentials,
+            select_refiner_provider,
+        )
+        from agent_voice_input.openai_oauth import REQUIRED_SCOPE, STORE_FILENAME, STORE_VERSION
+
+        e2e_path = REPO_ROOT / ".agents" / "skills" / "voice-eval" / "scripts" / "e2e_system.py"
+        spec_e2e = importlib.util.spec_from_file_location("e2e_system_oauth_guard_test", e2e_path)
+        assert spec_e2e is not None and spec_e2e.loader is not None
+        e2e_mod = importlib.util.module_from_spec(spec_e2e)
+        spec_e2e.loader.exec_module(e2e_mod)
+
+        bench_path = REPO_ROOT / ".agents" / "skills" / "voice-eval" / "scripts" / "bench_refiner.py"
+        spec_bench = importlib.util.spec_from_file_location("bench_refiner_oauth_guard_test", bench_path)
+        assert spec_bench is not None and spec_bench.loader is not None
+        bench_mod = importlib.util.module_from_spec(spec_bench)
+        spec_bench.loader.exec_module(bench_mod)
+
+        # 1. Handwritten line-by-line TOML rewriters are completely removed
+        self.assertFalse(hasattr(e2e_mod, "_lock_refiner_provider_in_toml"))
+        self.assertFalse(hasattr(bench_mod, "_lock_refiner_provider_in_toml"))
+        self.assertFalse(hasattr(bench_mod, "_write_isolated_chatgpt_config"))
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            host_app = root / "host_app"
+            auth_dir = host_app / "auth"
+            auth_dir.mkdir(parents=True, mode=0o700)
+            os.chmod(auth_dir, 0o700)
+            now = int(time.time())
+            store_file = auth_dir / STORE_FILENAME
+            store_file.write_text(
+                json.dumps(
+                    {
+                        "version": STORE_VERSION,
+                        "active_profile": "default",
+                        "profiles": {
+                            "default": {
+                                "client_id": "oaiapp_host_12345678",
+                                "ext_agent_host_id": "11111111-2222-3333-4444-555555555555",
+                                "status": "connected",
+                                "access_token": "tok-host-access",
+                                "refresh_token": "rt-host-rotatable-secret",
+                                "token_type": "Bearer",
+                                "scope": f"openid profile email offline_access {REQUIRED_SCOPE}",
+                                "expires_at": now + 3600,
+                                "earliest_refresh_at": now + 1800,
+                                "obtained_at": now,
+                                "refreshed_at": now,
+                                "account_sub": "sub-host-001",
+                                "account_email": "alice@example.com",
+                            }
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            os.chmod(store_file, 0o600)
+
+            host_env = {
+                "HOME": str(root),
+                "AGENT_VOICE_INPUT_HOME": str(host_app),
+                "DASHSCOPE_API_KEY": "sk-paid-dashscope-1234",
+                "DEEPSEEK_API_KEY": "sk-paid-deepseek-1234",
+            }
+
+            # Prepare shared WAV benchmark fixtures
+            sess_file = root / "22222222-3333-4444-5555-666666666666.jsonl"
+            sess_file.write_text(
+                json.dumps({"type": "user", "message": {"role": "user", "content": "测试隔离 OAuth"}}) + "\n",
+                encoding="utf-8",
+            )
+            wav_p = root / "probe.wav"
+            wav_p.write_bytes(_make_voiced_wav(2.0))
+            rt_dir = root / "rt"
+            rt_dir.mkdir()
+            snap = SessionTracker(
+                home_dir=root, env={"HOME": str(root)}, runtime_dir=rt_dir, proc_root=rt_dir / "no_proc"
+            ).sync_session(
+                match=SessionMatch(
+                    cli="claude",
+                    session_id="22222222-3333-4444-5555-666666666666",
+                    jsonl_path=str(sess_file),
+                    cwd="",
+                    matched_by="test",
+                )
+            )
+            assert snap is not None
+
+            # 2. All 4 valid host config formats reload cleanly without rewriting host config:
+            #    (a) JSON, (b) TOML without trailing newline, (c) quoted key "provider" = "auto",
+            #    (d) whitespace table header [ refiner ]
+            def _make_variants(asr_model: str) -> tuple[tuple[str, str, str], ...]:
+                return (
+                    (
+                        "json",
+                        "config.json",
+                        json.dumps(
+                            {
+                                "asr": {"provider": "dashscope", "model": asr_model},
+                                "refiner": {"provider": "auto"},
+                            }
+                        ),
+                    ),
+                    (
+                        "toml_no_trailing_nl",
+                        "config_nonl.toml",
+                        f'[asr]\nprovider = "dashscope"\nmodel = "{asr_model}"\n[refiner]\nprovider = "auto"',
+                    ),
+                    (
+                        "toml_quoted_key",
+                        "config_quoted.toml",
+                        f'[asr]\nprovider = "dashscope"\nmodel = "{asr_model}"\n[refiner]\n"provider" = "auto"\n',
+                    ),
+                    (
+                        "toml_spaced_header",
+                        "config_spaced.toml",
+                        f'[ asr ]\nprovider = "dashscope"\nmodel = "{asr_model}"\n[ refiner ]\nprovider = "auto"\n',
+                    ),
+                )
+
+            # 2a. Two-stage ASR: e2e_system blocks & bench_refiner skips; host config untouched, zero paid fallback
+            for idx, (label, fname, raw_text) in enumerate(_make_variants("qwen3-asr-flash")):
+                cfg_file = root / f"two_stage_{idx}_{fname}"
+                cfg_file.write_text(raw_text, encoding="utf-8")
+                cfg, _ = load_config(config_path=cfg_file, env=host_env, load_default_env_files=False)
+                creds = resolve_credentials(cfg, host_env)
+                host_pipe = explain_pipeline_selection(cfg, creds, host_env)
+                self.assertEqual(host_pipe["refiner"]["provider"], "chatgpt", label)
+                self.assertFalse(host_pipe["refiner"]["bypassed"], label)
+
+                iso_home = root / f"iso_two_stage_{idx}"
+                iso_home.mkdir(mode=0o700)
+                e2e_env = dict(host_env)
+                e2e_env["AGENT_VOICE_INPUT_HOME"] = str(iso_home)
+                e2e_env["AGENT_VOICE_INPUT_CONFIG"] = str(cfg_file)
+                locked_cfg, doc_extra, block_msg = e2e_mod._prepare_isolated_e2e_refiner_guard(
+                    cfg=cfg,
+                    creds=creds,
+                    host_pipe=host_pipe,
+                    e2e_env=e2e_env,
+                )
+                self.assertIsNotNone(block_msg, label)
+                assert block_msg is not None
+                self.assertIn("refresh_token", block_msg)
+                self.assertIn("chatgpt", block_msg)
+                self.assertEqual(locked_cfg.refiner.provider, "chatgpt", label)
+                self.assertEqual(doc_extra, ("--refiner", "chatgpt"), label)
+                self.assertEqual(e2e_env["AGENT_VOICE_INPUT_CONFIG"], str(cfg_file), label)
+                self.assertEqual(cfg_file.read_text(encoding="utf-8"), raw_text, label)
+                self.assertFalse((iso_home / "config.toml").exists(), label)
+                self.assertFalse((iso_home / "auth" / STORE_FILENAME).exists(), label)
+                self.assertEqual(select_refiner_provider(locked_cfg, creds, e2e_env), "chatgpt", label)
+
+                args = argparse.Namespace(
+                    config=str(cfg_file),
+                    model="",
+                    effort="",
+                    max_chars=16000,
+                    no_git_status=True,
+                    api="",
+                    no_hotwords=True,
+                    hotwords_file="",
+                )
+                err_buf = io.StringIO()
+                with (
+                    mock.patch.object(
+                        bench_mod,
+                        "run_pipeline_once",
+                        side_effect=AssertionError("must not call run_pipeline_once or paid providers"),
+                    ),
+                    mock.patch("sys.stderr", err_buf),
+                ):
+                    md_out = bench_mod._run_wav_benchmark(
+                        wav_path=wav_p,
+                        providers=["auto"],
+                        base_cfg=cfg,
+                        env=host_env,
+                        home=root,
+                        rt_dir=rt_dir,
+                        snap=snap,
+                        args=args,
+                        redact_fn=lambda s: str(s),
+                        hotwords_snapshot_text="",
+                    )
+                self.assertIn("skipped: no isolated chatgpt oauth", md_out, label)
+                self.assertIn("refresh_token", err_buf.getvalue(), label)
+                self.assertEqual(cfg_file.read_text(encoding="utf-8"), raw_text, label)
+
+            # 2b. Single-hop ASR bypassing Stage 2: host config preserved verbatim and reloaded cleanly
+            #     with CLI --refiner chatgpt override without sliding to paid keys
+            for idx, (label, fname, raw_text) in enumerate(_make_variants("qwen3.8-omni-flash")):
+                cfg_file = root / f"single_hop_{idx}_{fname}"
+                cfg_file.write_text(raw_text, encoding="utf-8")
+                cfg, _ = load_config(config_path=cfg_file, env=host_env, load_default_env_files=False)
+                creds = resolve_credentials(cfg, host_env)
+                host_pipe = explain_pipeline_selection(cfg, creds, host_env)
+                self.assertEqual(host_pipe["refiner"]["provider"], "chatgpt", label)
+                self.assertTrue(host_pipe["refiner"]["bypassed"], label)
+
+                iso_home = root / f"iso_single_hop_{idx}"
+                iso_home.mkdir(mode=0o700)
+                e2e_env = dict(host_env)
+                e2e_env["AGENT_VOICE_INPUT_HOME"] = str(iso_home)
+                e2e_env["AGENT_VOICE_INPUT_CONFIG"] = str(cfg_file)
+                locked_cfg, doc_extra, block_msg = e2e_mod._prepare_isolated_e2e_refiner_guard(
+                    cfg=cfg,
+                    creds=creds,
+                    host_pipe=host_pipe,
+                    e2e_env=e2e_env,
+                )
+                self.assertIsNone(block_msg, label)
+                self.assertEqual(locked_cfg.refiner.provider, "chatgpt", label)
+                self.assertEqual(doc_extra, ("--refiner", "chatgpt"), label)
+                self.assertEqual(e2e_env["AGENT_VOICE_INPUT_CONFIG"], str(cfg_file), label)
+                self.assertEqual(cfg_file.read_text(encoding="utf-8"), raw_text, label)
+                self.assertFalse((iso_home / "config.toml").exists(), label)
+
+                # Simulate `doctor --refiner chatgpt` reloading the untouched host config in isolated env
+                reloaded_cfg, _ = load_config(
+                    config_path=e2e_env["AGENT_VOICE_INPUT_CONFIG"],
+                    env=e2e_env,
+                    cli_overrides={"refiner.provider": doc_extra[1]},
+                    load_default_env_files=False,
+                )
+                reloaded_creds = resolve_credentials(reloaded_cfg, e2e_env)
+                reloaded_pipe = explain_pipeline_selection(reloaded_cfg, reloaded_creds, e2e_env)
+                self.assertEqual(reloaded_cfg.refiner.provider, "chatgpt", label)
+                self.assertEqual(reloaded_pipe["refiner"]["provider"], "chatgpt", label)
+                self.assertTrue(reloaded_pipe["refiner"]["bypassed"], label)
+
 
 if __name__ == "__main__":
     unittest.main()

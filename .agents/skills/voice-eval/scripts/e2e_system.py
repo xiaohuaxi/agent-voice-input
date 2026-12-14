@@ -72,6 +72,7 @@ from agent_voice_input.config import (  # noqa: E402
     Config,
     ensure_secure_dir,
     expand_user_path,
+    explain_pipeline_selection,
     get_runtime_dir,
     load_config,
     redact_secrets,
@@ -90,6 +91,48 @@ from agent_voice_input.refiner import create_refiner  # noqa: E402
 from agent_voice_input.remote_ssh import SSH_DOCTOR_PING_TIMEOUT_SEC  # noqa: E402
 from agent_voice_input.session_ctx import SessionTracker  # noqa: E402
 from agent_voice_input.session_registry import write_session_registry_entry  # noqa: E402
+
+
+def _prepare_isolated_e2e_refiner_guard(
+    *,
+    cfg: Config,
+    creds: Any,
+    host_pipe: Mapping[str, Any],
+    e2e_env: Mapping[str, str],
+) -> tuple[Config, tuple[str, ...], str | None]:
+    """Lock isolated runs to ``chatgpt`` in memory when host selects ChatGPT OAuth.
+
+    Never mutates or rewrites host config files and never copies rotatable OAuth
+    ``refresh_token`` files into temporary ``AGENT_VOICE_INPUT_HOME`` (preventing
+    concurrent ``refresh_token_reused`` revocation or silent fallback to paid API
+    keys). Returns ``(locked_cfg, doctor_extra_args, block_msg)``.
+    """
+    ref_info = host_pipe.get("refiner") if isinstance(host_pipe.get("refiner"), Mapping) else {}
+    host_ref_prov = str(ref_info.get("provider") or "").strip().lower()
+    host_ref_bypassed = bool(ref_info.get("bypassed"))
+    if host_ref_prov != "chatgpt":
+        return cfg, (), None
+
+    locked_cfg = dataclasses.replace(
+        cfg,
+        refiner=dataclasses.replace(cfg.refiner, provider="chatgpt"),
+    )
+    doctor_extra_args = ("--refiner", "chatgpt")
+    if host_ref_bypassed:
+        return locked_cfg, doctor_extra_args, None
+    iso_pipe = explain_pipeline_selection(locked_cfg, creds, e2e_env)
+    iso_ref_ready = bool((iso_pipe.get("refiner") or {}).get("ready"))
+    if iso_ref_ready:
+        return locked_cfg, doctor_extra_args, None
+    msg = (
+        "Isolated e2e_system.py blocked: host refiner resolves to 'chatgpt' (ChatGPT OAuth), "
+        "and isolated runs deliberately refuse to copy rotatable OAuth refresh_token files into "
+        "temporary AGENT_VOICE_INPUT_HOME (to prevent refresh_token_reused revocation) and "
+        "refuse silent fallback to paid API keys. "
+        "Pass --config pointing to a non-chatgpt refiner (e.g. refiner.provider = \"off\" or "
+        "an explicit API-key provider) for isolated E2E runs."
+    )
+    return locked_cfg, doctor_extra_args, msg
 
 
 def _compute_c1_doctor_timeouts(cfg: Config) -> tuple[float, float]:
@@ -871,6 +914,7 @@ def main(argv: list[str] | None = None) -> int:
     cfg, raw_env = load_config(config_path=args.config or None)
     clean_env = _strip_fast_env(raw_env)
     creds = resolve_credentials(cfg, clean_env)
+    host_pipe = explain_pipeline_selection(cfg, creds, clean_env)
     real_secrets = [s for s in creds.all_secret_values() if s and len(s) >= 4]
     canary_secret = f"canary-{uuid.uuid4().hex}"
     clean_env["AVI_E2E_CANARY_TOKEN"] = canary_secret
@@ -929,6 +973,28 @@ def main(argv: list[str] | None = None) -> int:
         prev_pp = e2e_env.get("PYTHONPATH", "")
         e2e_env["PYTHONPATH"] = f"{_SRC_ROOT}{os.pathsep}{prev_pp}" if prev_pp else str(_SRC_ROOT)
 
+        cfg, doctor_extra_args, chatgpt_block_msg = _prepare_isolated_e2e_refiner_guard(
+            cfg=cfg,
+            creds=creds,
+            host_pipe=host_pipe,
+            e2e_env=e2e_env,
+        )
+        if chatgpt_block_msg:
+            print(chatgpt_block_msg, file=sys.stderr)
+            if args.json:
+                print(
+                    json.dumps(
+                        {
+                            "ok": False,
+                            "error": chatgpt_block_msg,
+                            "checks": [],
+                        },
+                        ensure_ascii=False,
+                        indent=2,
+                    )
+                )
+            return 1
+
         # Mount host personal hotwords read-only (symlink dir or copy personal.txt) into isolated app-home
         host_hw_path = resolve_personal_hotwords_path(raw_env)
         if host_hw_path is not None:
@@ -947,12 +1013,12 @@ def main(argv: list[str] | None = None) -> int:
         t_doc0 = time.monotonic()
         doc_offline_timeout, doc_ping_timeout = _compute_c1_doctor_timeouts(cfg)
         doc_rc, doc_stdout, doc_stderr, doc_timed_out = _run_c1_doctor_cmd(
-            [sys.executable, str(_REPO_ROOT / "bin" / "agent-voice-input"), "doctor"],
+            [sys.executable, str(_REPO_ROOT / "bin" / "agent-voice-input"), "doctor", *doctor_extra_args],
             env=e2e_env,
             timeout=doc_offline_timeout,
         )
         ping_rc, ping_stdout, ping_stderr, ping_timed_out = _run_c1_doctor_cmd(
-            [sys.executable, str(_REPO_ROOT / "bin" / "agent-voice-input"), "doctor", "--ping"],
+            [sys.executable, str(_REPO_ROOT / "bin" / "agent-voice-input"), "doctor", "--ping", *doctor_extra_args],
             env=e2e_env,
             timeout=doc_ping_timeout,
         )

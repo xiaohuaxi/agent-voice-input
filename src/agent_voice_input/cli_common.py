@@ -368,6 +368,16 @@ def _format_cli_config_flag(
     return f" --config {shlex.quote(abs_str)}"
 
 
+def _format_auth_login_cmd(profile: str | None = None) -> str:
+    """Format ``agent-voice-input auth login`` preserving a non-default ``--profile``."""
+    prof = (profile or "").strip()
+    if not prof or prof == "default":
+        return "agent-voice-input auth login"
+    if prof.startswith("-"):
+        return f"agent-voice-input auth login --profile={shlex.quote(prof)}"
+    return f"agent-voice-input auth login --profile {shlex.quote(prof)}"
+
+
 def _recover_utf8_surrogates(token: str) -> str:
     """Decode POSIX ``LC_ALL=C`` surrogate-escaped UTF-8 CLI text tokens back to Unicode."""
     if not any(0xDC80 <= ord(ch) <= 0xDCFF for ch in token):

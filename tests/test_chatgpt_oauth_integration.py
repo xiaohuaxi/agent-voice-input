@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import io
 import json
 import os
@@ -257,6 +258,30 @@ class ChatGptOAuthAutoRoutingTests(unittest.TestCase):
             self.assertEqual(pipe["refiner"]["provider"], "chatgpt")
             self.assertFalse(pipe["refiner"]["ready"])
             self.assertIn("auth store error", pipe["refiner"]["reason"])
+
+    def test_auto_explicit_api_key_env_and_base_url_precedence_over_oauth(self) -> None:
+        paid_keys = {
+            "OPENAI_API_KEY": "sk-paid-openai-1234567890",
+            "DEEPSEEK_API_KEY": "sk-unit-dummy-000002",
+        }
+        cfg_key_env = Config(refiner=RefinerConfig(provider="auto", api_key_env="OPENAI_API_KEY"))
+        cfg_base_url = Config(refiner=RefinerConfig(provider="auto", base_url=OPENAI_DEFAULT_BASE_URL))
+
+        for oauth_status in ("connected", "reauth_required"):
+            with tempfile.TemporaryDirectory() as td:
+                _write_oauth_store(
+                    Path(td),
+                    status=oauth_status,
+                    last_error="invalid_grant" if oauth_status == "reauth_required" else "",
+                )
+                env = {"HOME": td, **paid_keys}
+                for cfg in (cfg_key_env, cfg_base_url):
+                    creds = resolve_credentials(cfg, env)
+                    self.assertEqual(select_refiner_provider(cfg, creds, env), "openai")
+                    pipe = explain_pipeline_selection(cfg, creds, env)
+                    self.assertEqual(pipe["refiner"]["provider"], "openai")
+                    self.assertTrue(pipe["refiner"]["ready"])
+                    self.assertIn("inferred from explicit refiner config", pipe["refiner"]["reason"])
 
 
 class ChatGptOAuthConfigContractTests(unittest.TestCase):
@@ -2684,6 +2709,505 @@ class TestChatGPTOAuthStep3R2Fixes(unittest.TestCase):
             self.assertEqual(pipe_none["refiner"]["status_category"], "not_logged_in")
             row_none = _render_refiner_row(pipe_none, cfg_cgpt, env)
             self.assertIn("not logged in", row_none)
+
+    def test_preflight_ping_subscription_sharing_usage_limit_not_misclassified_as_timeout(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td) / "home"
+            home.mkdir()
+            _write_oauth_store(home, status="connected", access_token="tok-quota-1", account_sub="sub-quota")
+            env = {"HOME": str(home), "DASHSCOPE_API_KEY": "sk-dash-preflight-1"}
+            cfg = Config(refiner=RefinerConfig(provider="chatgpt"))
+            creds = resolve_credentials(cfg, env)
+            pipe = explain_pipeline_selection(cfg, creds, env)
+            pipe["asr"]["ready"] = False  # isolate refiner preflight check
+
+            def _tx_quota(req: HttpRequest) -> HttpResponse:
+                return HttpResponse(
+                    429,
+                    {"content-type": "application/json"},
+                    json.dumps(
+                        {
+                            "error": {
+                                "code": "subscription_sharing_usage_limit_exceeded",
+                                "message": "Usage limit exceeded",
+                            }
+                        }
+                    ).encode("utf-8"),
+                )
+
+            rows = cli_ping_mod._run_startup_preflight_ping(
+                cfg=cfg,
+                creds=creds,
+                env=env,
+                pipe_info=pipe,
+                transport=_tx_quota,
+                timeout_sec=5.0,
+            )
+            joined = "\n".join(f"{lbl} {txt}" for lbl, txt in rows)
+            self.assertIn("subscription_sharing_usage_limit_exceeded", joined)
+            self.assertIn("https://chatgpt.com/settings/usage", joined)
+            self.assertNotIn("network preflight timed out", joined)
+            self.assertNotIn("auth login", joined)
+
+            # HTTP 403 subscription_sharing_usage_limit_exceeded MUST prioritize quota/usage over generic 403 re-login
+            def _tx_quota_403(req: HttpRequest) -> HttpResponse:
+                return HttpResponse(
+                    403,
+                    {"content-type": "application/json"},
+                    json.dumps(
+                        {
+                            "error": {
+                                "code": "subscription_sharing_usage_limit_exceeded",
+                                "message": "Usage limit exceeded",
+                            }
+                        }
+                    ).encode("utf-8"),
+                )
+
+            rows_403_quota = cli_ping_mod._run_startup_preflight_ping(
+                cfg=cfg,
+                creds=creds,
+                env=env,
+                pipe_info=pipe,
+                transport=_tx_quota_403,
+                timeout_sec=5.0,
+            )
+            joined_403_quota = "\n".join(f"{lbl} {txt}" for lbl, txt in rows_403_quota)
+            self.assertIn("subscription_sharing_usage_limit_exceeded", joined_403_quota)
+            self.assertIn("https://chatgpt.com/settings/usage", joined_403_quota)
+            self.assertNotIn("auth login", joined_403_quota)
+
+            # Non-quota HTTP 403 still advises re-login
+            rows_403_auth = cli_ping_mod._run_startup_preflight_ping(
+                cfg=cfg,
+                creds=creds,
+                env=env,
+                pipe_info=pipe,
+                transport=lambda _r: HttpResponse(
+                    403,
+                    {"content-type": "application/json"},
+                    b'{"error":{"message":"forbidden"}}',
+                ),
+                timeout_sec=5.0,
+            )
+            joined_403_auth = "\n".join(f"{lbl} {txt}" for lbl, txt in rows_403_auth)
+            self.assertIn("auth login", joined_403_auth)
+
+            # Genuine timeout / deadline exceeded still classifies as network preflight timed out
+            def _tx_timeout(req: HttpRequest) -> HttpResponse:
+                raise TimeoutError("request timed out waiting for response")
+
+            rows_to = cli_ping_mod._run_startup_preflight_ping(
+                cfg=cfg,
+                creds=creds,
+                env=env,
+                pipe_info=pipe,
+                transport=_tx_timeout,
+                timeout_sec=5.0,
+            )
+            joined_to = "\n".join(f"{lbl} {txt}" for lbl, txt in rows_to)
+            self.assertIn("network preflight timed out", joined_to)
+
+    def test_no_infer_403_plain_quota_or_rate_limit_avoids_auth_login_hint(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td) / "home"
+            home.mkdir()
+            _write_oauth_store(home, status="connected", access_token="tok-403-quota", account_sub="sub-q403")
+            env = {"HOME": str(home), "DASHSCOPE_API_KEY": "sk-dash-403-quota"}
+            cfg = Config(refiner=RefinerConfig(provider="chatgpt"))
+            creds = resolve_credentials(cfg, env)
+            pipe = explain_pipeline_selection(cfg, creds, env)
+            pipe["asr"]["ready"] = False
+
+            cases = (
+                ("json_quota_exceeded", b'{"error":{"message":"quota exceeded for this plan"}}'),
+                ("plain_rate_limit_exceeded", b"rate limit exceeded, please slow down"),
+                ("code_insufficient_quota_empty_msg", b'{"error":{"code":"insufficient_quota","message":""}}'),
+            )
+            for label, body in cases:
+                st, _ms, probe_msg = cli_ping_mod._probe_stage_ping(
+                    stage="refiner",
+                    provider="chatgpt",
+                    cfg=cfg,
+                    creds=creds,
+                    env=env,
+                    base_url="",
+                    transport=lambda _r, b=body: HttpResponse(403, {"content-type": "application/json"}, b),
+                    cache={},
+                    allow_inference=False,
+                    timeout_sec=5.0,
+                )
+                self.assertEqual(st, "FAIL", label)
+                self.assertIn("https://chatgpt.com/settings/usage", probe_msg, label)
+                self.assertNotIn("auth login", probe_msg.lower(), label)
+
+                rows = cli_ping_mod._run_startup_preflight_ping(
+                    cfg=cfg,
+                    creds=creds,
+                    env=env,
+                    pipe_info=pipe,
+                    transport=lambda _r, b=body: HttpResponse(403, {"content-type": "application/json"}, b),
+                    timeout_sec=5.0,
+                )
+                warn_rows = [txt for lbl, txt in rows if lbl == "WARN"]
+                fix_rows = [txt for lbl, txt in rows if lbl == "Fix:"]
+                self.assertEqual(len(warn_rows), 1, (label, rows))
+                self.assertEqual(len(fix_rows), 1, (label, rows))
+                self.assertNotIn("auth login", warn_rows[0].lower(), (label, warn_rows))
+                self.assertNotIn("auth login", fix_rows[0].lower(), (label, fix_rows))
+                self.assertIn("https://chatgpt.com/settings/usage", warn_rows[0], (label, warn_rows))
+                self.assertIn("https://chatgpt.com/settings/usage", fix_rows[0], (label, fix_rows))
+
+    def test_no_infer_chatgpt_ping_forwards_transport_to_oauth_refresh(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td) / "home"
+            home.mkdir()
+            _write_oauth_store(
+                home,
+                status="connected",
+                access_token="tok-expired-old",
+                refresh_token="rt-valid-1",
+                account_sub="sub-tx-001",
+            )
+            env = {"HOME": str(home)}
+            cfg = Config(refiner=RefinerConfig(provider="chatgpt"))
+            creds = resolve_credentials(cfg, env)
+
+            seen_urls: list[str] = []
+            models_calls = 0
+
+            def _tx(req: HttpRequest) -> HttpResponse:
+                nonlocal models_calls
+                seen_urls.append(req.url)
+                if req.url.endswith("/oauth/token"):
+                    return HttpResponse(
+                        200,
+                        {"content-type": "application/json"},
+                        json.dumps(
+                            {
+                                "access_token": "tok-refreshed-new",
+                                "refresh_token": "rt-valid-2",
+                                "expires_in": 3600,
+                                "token_type": "Bearer",
+                                "scope": f"openid profile email offline_access {REQUIRED_SCOPE}",
+                            }
+                        ).encode("utf-8"),
+                    )
+                if req.url.endswith("/models"):
+                    models_calls += 1
+                    if models_calls == 1:
+                        return HttpResponse(401, {"content-type": "application/json"}, b'{"error":{"message":"expired"}}')
+                    self.assertEqual(req.headers.get("Authorization"), "Bearer tok-refreshed-new")
+                    return HttpResponse(
+                        200,
+                        {"content-type": "application/json"},
+                        json.dumps({"data": [{"id": "gpt-6-luna"}]}).encode("utf-8"),
+                    )
+                raise AssertionError(f"unexpected URL: {req.url}")
+
+            st, _ms, msg = cli_ping_mod._probe_stage_ping(
+                stage="refiner",
+                provider="chatgpt",
+                cfg=cfg,
+                creds=creds,
+                env=env,
+                base_url="",
+                transport=_tx,
+                cache={},
+                allow_inference=False,
+            )
+            self.assertEqual(st, "OK", msg)
+            self.assertEqual(models_calls, 2)
+            self.assertTrue(any(u.endswith("/oauth/token") for u in seen_urls), seen_urls)
+
+    def test_hud_classify_upstream_error_chatgpt_oauth_keywords(self) -> None:
+        from agent_voice_input import openai_oauth as oauth_mod
+        from agent_voice_input.hud import _classify_upstream_error, format_refiner_fallback_hud_text
+
+        real_auth_errors: list[tuple[str, str]] = []
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+
+            # 1. Not signed in (missing auth_dir)
+            with self.assertRaises(oauth_mod.OAuthAuthRequiredError) as ctx_empty:
+                oauth_mod.get_access_token(root / "missing_auth")
+            real_auth_errors.append(("not_signed_in", str(ctx_empty.exception)))
+
+            # 2. Unconfigured profile
+            h_unconf = root / "unconf"
+            _write_oauth_store(h_unconf, status="connected", profile="default")
+            with self.assertRaises(oauth_mod.OAuthAuthRequiredError) as ctx_unconf:
+                oauth_mod.get_access_token(h_unconf / ".agent-voice-input" / "auth", profile="work")
+            real_auth_errors.append(("profile_not_configured", str(ctx_unconf.exception)))
+
+            # 3. Signed out / logged_out
+            h_out = root / "logged_out"
+            _write_oauth_store(h_out, status="logged_out")
+            with self.assertRaises(oauth_mod.OAuthAuthRequiredError) as ctx_out:
+                oauth_mod.get_access_token(h_out / ".agent-voice-input" / "auth")
+            real_auth_errors.append(("logged_out", str(ctx_out.exception)))
+
+            # 4. Missing required scope chatgpt.tokens.use.direct
+            h_scope = root / "missing_scope"
+            _write_oauth_store(h_scope, status="connected", scope="openid profile email")
+            with self.assertRaises(oauth_mod.OAuthAuthRequiredError) as ctx_scope:
+                oauth_mod.get_access_token(h_scope / ".agent-voice-input" / "auth")
+            real_auth_errors.append(("missing_scope", str(ctx_scope.exception)))
+
+            # 5. Connected entry missing both access_token and refresh_token
+            h_both = root / "missing_both"
+            store_both = _write_oauth_store(h_both, status="connected", access_token="", refresh_token="")
+            with self.assertRaises(oauth_mod.OAuthStorageError) as ctx_both:
+                oauth_mod.get_access_token(store_both.parent)
+            real_auth_errors.append(("missing_both_tokens", str(ctx_both.exception)))
+
+            # 6. Corrupt JSON store
+            h_corrupt = root / "corrupt"
+            store_corrupt = _write_oauth_store(h_corrupt, status="connected")
+            store_corrupt.write_text("{broken-json", encoding="utf-8")
+            os.chmod(store_corrupt, 0o600)
+            with self.assertRaises(oauth_mod.OAuthStorageError) as ctx_corrupt:
+                oauth_mod.get_access_token(store_corrupt.parent)
+            real_auth_errors.append(("corrupt_json", str(ctx_corrupt.exception)))
+
+            # 7. Re-authentication required
+            h_reauth = root / "reauth"
+            _write_oauth_store(h_reauth, status="reauth_required", last_error="invalid_grant")
+            with self.assertRaises(oauth_mod.OAuthAuthRequiredError) as ctx_reauth:
+                oauth_mod.get_access_token(h_reauth / ".agent-voice-input" / "auth")
+            real_auth_errors.append(("reauth_required", str(ctx_reauth.exception)))
+
+            # 8. Overly open file permissions (0o644) & directory permissions (0o755)
+            h_fperm = root / "fperm"
+            _write_oauth_store(h_fperm, status="connected", file_mode=0o644)
+            with self.assertRaises(oauth_mod.OAuthStorageError) as ctx_fperm:
+                oauth_mod.get_access_token(h_fperm / ".agent-voice-input" / "auth")
+            real_auth_errors.append(("file_perms_open", str(ctx_fperm.exception)))
+
+            h_dperm = root / "dperm"
+            _write_oauth_store(h_dperm, status="connected", dir_mode=0o755)
+            try:
+                with self.assertRaises(oauth_mod.OAuthStorageError) as ctx_dperm:
+                    oauth_mod.get_access_token(h_dperm / ".agent-voice-input" / "auth")
+                real_auth_errors.append(("dir_perms_open", str(ctx_dperm.exception)))
+            finally:
+                os.chmod(h_dperm / ".agent-voice-input" / "auth", 0o700)
+
+            # 9. Account switched
+            h_sw = root / "switched"
+            _write_oauth_store(h_sw, status="connected", account_sub="sub-a")
+            with self.assertRaises(oauth_mod.OAuthAuthRequiredError) as ctx_sw:
+                oauth_mod.get_access_token(
+                    h_sw / ".agent-voice-input" / "auth", expected_account_sub="sub-b"
+                )
+            real_auth_errors.append(("account_switched", str(ctx_sw.exception)))
+
+        for label, sample in real_auth_errors:
+            self.assertEqual(_classify_upstream_error(sample), "auth", f"{label}: {sample!r}")
+            self.assertIn("精修鉴权失败", format_refiner_fallback_hud_text(sample, lang="zh"), label)
+            self.assertIn("refiner auth error", format_refiner_fallback_hud_text(sample, lang="en"), label)
+
+        # HTTP 403 subscription_sharing_usage_limit_exceeded classifies as quota, not auth
+        quota_403 = "FAIL (HTTP 403 subscription_sharing_usage_limit_exceeded, 15ms; check https://chatgpt.com/settings/usage)"
+        self.assertEqual(_classify_upstream_error(quota_403), "quota")
+
+    def test_init_unready_refiner_row_chatgpt_status_categories_and_profile(self) -> None:
+        cfg = Config(refiner=RefinerConfig(provider="chatgpt"))
+        creds = resolve_credentials(cfg, {})
+        cases = (
+            ("config_conflict", "config conflict", None),
+            (
+                "corrupted",
+                "auth store error; check chatgpt.json storage permissions and integrity before running 'agent-voice-input auth login --profile work'",
+                "agent-voice-input auth login --profile work",
+            ),
+            ("permissions_error", "auth permissions too open", "agent-voice-input auth login --profile work"),
+            ("missing_scope", "missing direct scope", "agent-voice-input auth login --profile work"),
+            ("reauth_required", "re-login required", "agent-voice-input auth login --profile work"),
+            ("logged_out", "logged out", "agent-voice-input auth login --profile work"),
+            ("not_logged_in", "not logged in", "agent-voice-input auth login --profile work"),
+        )
+        for cat, expected_label, expected_cmd in cases:
+            pipe = {
+                "refiner": {
+                    "configured_provider": "chatgpt",
+                    "provider": "chatgpt",
+                    "model": "gpt-6-luna",
+                    "ready": False,
+                    "bypassed": False,
+                    "status_category": cat,
+                    "auth_status": cat,
+                    "auth_profile": "work",
+                    "corrupted": cat == "corrupted",
+                    "permissions_ok": cat != "permissions_error",
+                    "has_required_scope": cat != "missing_scope",
+                }
+            }
+            row = cli_setup_mod._format_init_unready_refiner_row(pipe, cfg=cfg, creds=creds)
+            self.assertIsNotNone(row)
+            assert row is not None
+            self.assertIn(expected_label, row, cat)
+            if cat == "corrupted":
+                self.assertNotIn("auth file corrupted; run '", row)
+                self.assertNotIn("remove", row.lower())
+                self.assertNotIn("delete", row.lower())
+            if expected_cmd is not None:
+                self.assertIn(expected_cmd, row, cat)
+
+    def test_init_unready_refiner_row_permission_error_avoids_remove_hint(self) -> None:
+        from agent_voice_input import openai_oauth as oauth_mod
+
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td) / "home"
+            home.mkdir()
+            store_path = _write_oauth_store(
+                home,
+                profile="work",
+                status="connected",
+                access_token="tok-perm-err",
+                account_sub="sub-perm-err",
+            )
+            env = {"HOME": str(home)}
+            cfg = Config(refiner=RefinerConfig(provider="chatgpt"))
+            real_open = oauth_mod.os.open
+
+            def _open_with_eperm(path_arg: object, flags: int, *args: object, **kwargs: object) -> int:
+                if Path(os.fspath(path_arg)) == store_path:
+                    raise PermissionError(errno.EACCES, "Permission denied", str(store_path))
+                return real_open(path_arg, flags, *args, **kwargs)  # type: ignore[arg-type]
+
+            with mock.patch.object(oauth_mod.os, "open", side_effect=_open_with_eperm):
+                creds = resolve_credentials(cfg, env)
+                pipe = explain_pipeline_selection(cfg, creds, env)
+
+            self.assertEqual(pipe["refiner"]["status_category"], "corrupted")
+            row = cli_setup_mod._format_init_unready_refiner_row(pipe, cfg=cfg, creds=creds)
+            self.assertIsNotNone(row)
+            assert row is not None
+            low = row.lower()
+            self.assertNotIn("remove", low)
+            self.assertNotIn("delete", low)
+            self.assertIn("chatgpt.json", row)
+            self.assertIn("permissions", low)
+            self.assertIn("integrity", low)
+            self.assertIn("agent-voice-input auth login", row)
+
+    def test_non_default_profile_recovery_hints_in_doctor_and_ping(self) -> None:
+        from agent_voice_input.cli_common import _format_auth_login_cmd
+
+        self.assertEqual(_format_auth_login_cmd(None), "agent-voice-input auth login")
+        self.assertEqual(_format_auth_login_cmd("default"), "agent-voice-input auth login")
+        self.assertEqual(_format_auth_login_cmd("work"), "agent-voice-input auth login --profile work")
+        self.assertEqual(_format_auth_login_cmd("-work"), "agent-voice-input auth login --profile=-work")
+        self.assertEqual(
+            _format_auth_login_cmd("bad name"),
+            "agent-voice-input auth login --profile 'bad name'",
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td) / "home"
+            home.mkdir()
+            env = {"HOME": str(home), "DASHSCOPE_API_KEY": "sk-dash-prof-1234"}
+            cfg = Config(refiner=RefinerConfig(provider="chatgpt"))
+
+            # 1. doctor Fix: preserves --profile work for reauth_required, logged_out, missing_scope, bad perms
+            for store_kw in (
+                {"status": "reauth_required", "last_error": "invalid_grant"},
+                {"status": "logged_out"},
+                {"status": "connected", "scope": "openid profile email"},
+                {"status": "connected", "file_mode": 0o644},
+            ):
+                _write_oauth_store(home, profile="work", **store_kw)
+                creds = resolve_credentials(cfg, env)
+                pipe = explain_pipeline_selection(cfg, creds, env)
+                st = cli_doctor_mod._DoctorState(
+                    cfg=cfg,
+                    env=env,
+                    creds=creds,
+                    rt_dir=Path(td) / "rt",
+                    as_json=True,
+                    all_secrets=tuple(creds.all_secret_values()),
+                    pipeline=pipe,
+                )
+                cli_doctor_mod._doctor_check_refiner(st)
+                self.assertTrue(
+                    any("agent-voice-input auth login --profile work" in f for f in st.fixes),
+                    (store_kw, st.fixes),
+                )
+
+            # 2. _provider_auth_fix_hint & startup preflight Fix: preserve --profile work
+            _write_oauth_store(home, profile="work", status="connected", file_mode=0o600)
+            hint = cli_ping_mod._provider_auth_fix_hint("chatgpt", stage="refiner", cfg=cfg, env=env)
+            self.assertIn("agent-voice-input auth login --profile work", hint)
+
+            creds_ok = resolve_credentials(cfg, env)
+            pipe_ok = explain_pipeline_selection(cfg, creds_ok, env)
+            pipe_ok["asr"]["ready"] = False
+            rows_401 = cli_ping_mod._run_startup_preflight_ping(
+                cfg=cfg,
+                creds=creds_ok,
+                env=env,
+                pipe_info=pipe_ok,
+                transport=lambda r: (
+                    HttpResponse(400, {"content-type": "application/json"}, b'{"error":"invalid_grant"}')
+                    if r.url.endswith("/oauth/token")
+                    else HttpResponse(401, {"content-type": "application/json"}, b"{}")
+                ),
+                timeout_sec=5.0,
+            )
+            joined_401 = "\n".join(f"{lbl} {txt}" for lbl, txt in rows_401)
+            self.assertIn("agent-voice-input auth login --profile work", joined_401)
+
+            # 3. Missing account_sub on non-default profile 'work': refine() & probe_live_inference()
+            #    emit exactly ONE accurate `--profile work` command (never duplicate bare `auth login`).
+            store_nosub = _write_oauth_store(
+                home, profile="work", status="connected", access_token="tok-work-nosub", account_sub=""
+            )
+            cfg_no_retry = Config(refiner=RefinerConfig(provider="chatgpt", max_retries=0))
+            ref_work = OpenAIResponsesRefiner(
+                cfg_no_retry,
+                creds_ok,
+                provider_name="chatgpt",
+                auth_dir=store_nosub.parent,
+                env=env,
+                transport=lambda _r: HttpResponse(401, {"content-type": "application/json"}, b'{"error":{"message":"expired"}}'),
+            )
+            try:
+                res_refine = ref_work.refine("work profile 缺失 account_sub")
+                self.assertEqual(res_refine.used_fallback, "asr_draft")
+                self.assertEqual(res_refine.warning.count("agent-voice-input auth login"), 1, res_refine.warning)
+                self.assertIn("agent-voice-input auth login --profile work", res_refine.warning)
+
+                st_direct, _ms_d, msg_direct = ref_work.probe_live_inference(timeout_sec=5.0)
+                self.assertEqual(st_direct, "FAIL")
+                self.assertEqual(msg_direct.count("agent-voice-input auth login"), 1, msg_direct)
+                self.assertIn("agent-voice-input auth login --profile work", msg_direct)
+
+                st_hinted, _ms_h, msg_hinted = ref_work.probe_live_inference(
+                    timeout_sec=5.0,
+                    auth_hint=hint,
+                )
+                self.assertEqual(st_hinted, "FAIL")
+                self.assertEqual(msg_hinted.count("agent-voice-input auth login"), 1, msg_hinted)
+                self.assertIn("agent-voice-input auth login --profile work", msg_hinted)
+            finally:
+                ref_work.close()
+
+            st_ping_live, _ms_pl, msg_ping_live = cli_ping_mod._probe_stage_ping(
+                stage="refiner",
+                provider="chatgpt",
+                cfg=cfg_no_retry,
+                creds=creds_ok,
+                env=env,
+                base_url="",
+                transport=lambda _r: HttpResponse(401, {"content-type": "application/json"}, b'{"error":{"message":"expired"}}'),
+                cache={},
+                allow_inference=True,
+                timeout_sec=5.0,
+            )
+            self.assertEqual(st_ping_live, "FAIL")
+            self.assertEqual(msg_ping_live.count("agent-voice-input auth login"), 1, msg_ping_live)
+            self.assertIn("agent-voice-input auth login --profile work", msg_ping_live)
 
 
 if __name__ == "__main__":

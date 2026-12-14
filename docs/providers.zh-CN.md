@@ -61,9 +61,10 @@
 
 - **`asr.provider = "auto"`**（默认）：按 `dashscope -> doubao -> deepseek -> openai -> gemini -> groq -> openrouter -> siliconflow` 顺序选用首个已配置凭据的渠道。
 - **`refiner.provider = "auto"`**（默认，账单安全选路）：
-  1. 纯离线检查本机官方 ChatGPT OAuth 状态（`<app_home>/auth/chatgpt.json`，**绝不**读取 `~/.codex/auth.json`）。若处于已登录态（`connected`），自动优先选用 `chatgpt`（绝不开 Fast）。
-  2. **仅当未登录或已主动干净登出（`logged_out`）时**，才顺延选用已配置的 API Key 渠道（`openrouter -> deepseek -> dashscope -> gemini -> volcengine -> openai -> groq -> siliconflow`），均无可用凭据时干净降级为 `"off"`。
-  3. **已登录态 fail-closed 账单保护**：一旦处于已登录态，若遇到订阅限额、登录过期（`reauth_required`）、缺少授权 scope、文件权限异常或凭证文件损坏，`auto` 会锁死在 `chatgpt` 并安全回退为直接粘贴识别原稿，绝不静默切换去扣付费 API Key。
+  1. **显式配置优先**：若用户显式设置了 `refiner.base_url` 或 `refiner.api_key_env`，仍遵循既有“显式配置优先”规则推断并选用对应端点/密钥渠道。
+  2. 未显式配置 `base_url` / `api_key_env` 时，纯离线检查本机官方 ChatGPT OAuth 状态（`<app_home>/auth/chatgpt.json`，**绝不**读取 `~/.codex/auth.json`）。若处于已登录态（`connected`），自动优先选用 `chatgpt`（绝不开 Fast）。
+  3. **仅当未登录或已主动干净登出（`logged_out`）时**，才顺延选用已配置的 API Key 渠道（`openrouter -> deepseek -> dashscope -> gemini -> volcengine -> openai -> groq -> siliconflow`），均无可用凭据时干净降级为 `"off"`。
+  4. **fail-closed 账单保护**：在未显式配置 `base_url` / `api_key_env` 的前提下，只要 ChatGPT OAuth 处于已登录、待重登（`reauth_required`）、缺少授权 scope、文件权限异常或凭证文件损坏状态（及运行期遇到订阅限额），`auto` 会锁死在 `chatgpt` 并安全回退为直接粘贴识别原稿，绝不静默切换去扣付费 API Key。
   - **为什么 `agy` 不参与 `auto`**：`agy` 默认将凭据保存在操作系统原生密钥环（macOS Keychain / Linux Secret Service / Windows Credential Manager），且同时支持订阅、GCP 按量付费、`useG1Credits` 与 `GEMINI_API_KEY`；在不拉起本地常驻 `agy acp` 子进程的前提下无法离线准确确认其是否已登录且不触发额外计费，因此仅通过 `refiner.provider = "agy"` 显式启用。
 
 ---

@@ -324,6 +324,8 @@ def _classify_upstream_error(text: str) -> str:
         return "missing_ffmpeg"
     if _MISSING_KEY_RE.search(low):
         return "missing_key"
+    if "subscription_sharing_usage_limit_exceeded" in low:
+        return "quota"
     if _HTTP_AUTH_CODE_RE.search(low):
         return "auth"
     if _HTTP_QUOTA_CODE_RE.search(low):
@@ -340,6 +342,31 @@ def _classify_upstream_error(text: str) -> str:
             "permission denied",
             "expired",
             "forbidden",
+            "not signed in",
+            "is not configured",
+            "signed out",
+            "logged out",
+            "sign in again",
+            "re-login",
+            "missing_scope",
+            "missing direct scope",
+            "required scope",
+            "chatgpt.tokens.use.direct",
+            "auth permissions",
+            "too open",
+            "auth directory",
+            "chatgpt.json",
+            "auth file corrupted",
+            "missing both access_token and refresh_token",
+            "residual tokens",
+            "active_profile",
+            "unsupported store version",
+            "invalid status value",
+            "account_switched",
+            "switched to a different chatgpt account",
+            "missing account identity",
+            "rejected access token",
+            "id token",
         )
     ):
         return "auth"

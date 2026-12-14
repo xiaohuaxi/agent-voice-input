@@ -61,9 +61,10 @@ Configuration priority: `CLI flags > ~/.agent-voice-input/config.toml > built-in
 
 - **`asr.provider = "auto"`** (default): picks the first configured credential in order `dashscope -> doubao -> deepseek -> openai -> gemini -> groq -> openrouter -> siliconflow`.
 - **`refiner.provider = "auto"`** (default, billing-safe):
-  1. Checks local official ChatGPT OAuth state (`<app_home>/auth/chatgpt.json`, pure offline read; **never** reads `~/.codex/auth.json`). When signed in (`connected`), selects `chatgpt` first (never enables Fast mode).
-  2. Falls through to configured API keys (`openrouter -> deepseek -> dashscope -> gemini -> volcengine -> openai -> groq -> siliconflow`) or cleanly to `"off"` **only** when not signed in or cleanly logged out (`logged_out`).
-  3. **Fail-closed billing protection**: Once signed in, if ChatGPT OAuth hits quota limits, expiry (`reauth_required`), missing scope, bad file permissions, or store corruption, `auto` stays locked on `chatgpt` and degrades to pasting the raw ASR draft instead of silently switching to a paid API key.
+  1. **Explicit config first**: If `refiner.base_url` or `refiner.api_key_env` is explicitly set, explicit configuration still takes precedence over ChatGPT OAuth auto-routing.
+  2. Otherwise (when `base_url` and `api_key_env` are unset), checks local official ChatGPT OAuth state (`<app_home>/auth/chatgpt.json`, pure offline read; **never** reads `~/.codex/auth.json`). When signed in (`connected`), selects `chatgpt` first (never enables Fast mode).
+  3. Falls through to configured API keys (`openrouter -> deepseek -> dashscope -> gemini -> volcengine -> openai -> groq -> siliconflow`) or cleanly to `"off"` **only** when not signed in or cleanly logged out (`logged_out`).
+  4. **Fail-closed billing protection**: When `base_url` and `api_key_env` are unset, any signed-in, `reauth_required`, missing-scope, bad-permission, or corrupted ChatGPT OAuth state (as well as runtime quota limits) stays locked on `chatgpt` and degrades to pasting the raw ASR draft instead of silently switching to a paid API key.
   - **Why `agy` is excluded from `auto`**: `agy` stores credentials in the OS native keyring (macOS Keychain / Linux Secret Service / Windows Credential Manager) and also supports pay-as-you-go modes (GCP pay-as-you-go, `useG1Credits`, or `GEMINI_API_KEY`); its login and billing state cannot be reliably verified offline without spawning a resident `agy acp` subprocess, so it is explicit opt-in only via `refiner.provider = "agy"`.
 
 ---

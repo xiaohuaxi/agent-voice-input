@@ -10,6 +10,7 @@ from . import __version__
 from .cli_common import (
     _display_env_file_path,
     _format_agy_opt_in_tip,
+    _format_auth_login_cmd,
     _format_cli_config_flag,
     _inspect_hotwords_path_info,
     _is_doubao_single_header_auth,
@@ -1535,25 +1536,26 @@ def _doctor_check_refiner(st: _DoctorState) -> None:
         else:
             ref_info["ready"] = False
             st.mark_failed("refiner")
+            login_cmd = _format_auth_login_cmd(prof_name)
             if storage_err:
                 detail = f"auth store error ({storage_err})"
-                fix = f"fix auth store permissions/integrity under {auth_dir_str}, then run 'agent-voice-input auth login'{codex_api_hint}"
+                fix = f"fix auth store permissions/integrity under {auth_dir_str}, then run '{login_cmd}'{codex_api_hint}"
             elif not perms_ok:
                 detail = f"auth permissions too open under {auth_dir_str}"
-                fix = f"chmod 700 {auth_dir_str} && chmod 600 {auth_dir_str}/chatgpt.json (or re-run 'agent-voice-input auth login'){codex_api_hint}"
+                fix = f"chmod 700 {auth_dir_str} && chmod 600 {auth_dir_str}/chatgpt.json (or re-run '{login_cmd}'){codex_api_hint}"
             elif auth_status == "connected" and not has_scope:
                 detail = "missing required scope 'chatgpt.tokens.use.direct'"
-                fix = f"run 'agent-voice-input auth login' to re-authorize with direct API scope{codex_api_hint}"
+                fix = f"run '{login_cmd}' to re-authorize with direct API scope{codex_api_hint}"
             elif auth_status == "reauth_required":
                 last_err = str(oauth_st.get("last_error") or "").strip()
                 detail = f"re-login required ({last_err})" if last_err else "re-login required"
-                fix = f"run 'agent-voice-input auth login'{codex_api_hint}"
+                fix = f"run '{login_cmd}'{codex_api_hint}"
             elif auth_status == "logged_out":
                 detail = "logged out"
-                fix = f"run 'agent-voice-input auth login'{codex_api_hint}"
+                fix = f"run '{login_cmd}'{codex_api_hint}"
             else:
                 detail = "not logged in"
-                fix = f"run 'agent-voice-input auth login'{codex_api_hint}"
+                fix = f"run '{login_cmd}'{codex_api_hint}"
             ref_info["reason"] = st.clean(detail)
             st.emit(
                 f"[refiner]   FAIL {prov_disp} (model={st.eff_ref_model}, api={eff_ref_api}, "

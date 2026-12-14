@@ -843,6 +843,64 @@ class TestCliAuthLogout(unittest.TestCase):
                 )
             self.assertEqual(rc_st, 0)
 
+    def test_auth_status_non_default_profile_next_hint_preserves_profile(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            app_home = Path(td) / "app"
+            _write_private_store(app_home / "auth", _sample_store())
+
+            rc_work, out_work, _err_work = _run_captured(
+                cli_auth._cmd_auth_status,
+                profile="work",
+                env={"AGENT_VOICE_INPUT_HOME": str(app_home)},
+            )
+            self.assertEqual(rc_work, 0)
+            self.assertIn("run 'agent-voice-input auth login --profile work'", out_work)
+
+            # Default profile omits --profile
+            rc_def, out_def, _err_def = _run_captured(
+                cli_auth._cmd_auth_status,
+                profile="default",
+                env={"AGENT_VOICE_INPUT_HOME": str(Path(td) / "empty_app")},
+            )
+            self.assertEqual(rc_def, 0)
+            self.assertIn("run 'agent-voice-input auth login'", out_def)
+            self.assertNotIn("--profile default", out_def)
+
+    def test_leading_dash_profile_login_cmd_parses_through_real_cli(self) -> None:
+        import shlex
+        from agent_voice_input.cli_common import _format_auth_login_cmd
+
+        cmd_str = _format_auth_login_cmd("-work")
+        self.assertEqual(cmd_str, "agent-voice-input auth login --profile=-work")
+        argv = shlex.split(cmd_str)[1:]
+        self.assertEqual(argv, ["auth", "login", "--profile=-work"])
+
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td) / "home"
+            seen_profiles: list[str] = []
+
+            def _fake_login(_auth_dir, **kwargs):
+                seen_profiles.append(kwargs["profile"])
+                return LoginResult(
+                    profile=kwargs["profile"],
+                    account_sub="sub-dash",
+                    account_email_masked="d***@example.com",
+                    client_id_prefix="oaiapp_d...",
+                    expires_at=1_800_003_600,
+                    scopes=(REQUIRED_SCOPE,),
+                    reused_client=False,
+                )
+
+            with (
+                mock.patch.dict(os.environ, {"HOME": str(home)}, clear=True),
+                mock.patch.object(cli_auth, "oauth_login", side_effect=_fake_login),
+                mock.patch.object(cli_auth, "is_wsl", return_value=False),
+            ):
+                rc, out, err = _run_captured(cli.main, argv)
+            self.assertEqual(rc, 0, err)
+            self.assertEqual(seen_profiles, ["-work"])
+            self.assertIn("profile=-work", out)
+
 
 if __name__ == "__main__":
     unittest.main()

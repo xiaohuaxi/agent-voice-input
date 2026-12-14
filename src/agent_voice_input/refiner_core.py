@@ -748,7 +748,6 @@ def _run_refiner_retry_loop(
     attempt_fn: Callable[[float, float | None, bool], tuple[str, _TokenUsageTuple, int]],
     on_401_refresh: Callable[[float], None] | Callable[[], None] | None = None,
     model_fn: Callable[[], str] | None = None,
-    on_model_fallback: Callable[[_RefinerAttemptError], bool] | None = None,
     context_chars: int = 0,
     context_chunks: int = 0,
     used_prior_session: bool = False,
@@ -761,7 +760,6 @@ def _run_refiner_retry_loop(
     max_retries = max(0, int(cfg.refiner.max_retries))
     retries_used = 0
     refreshed_401 = False
-    switched_model = False
     first_attempt = True
     total_init_ms = 0
     eff_cancelled = _combine_cancel_check(is_cancelled, cancel_token)
@@ -901,10 +899,6 @@ def _run_refiner_retry_loop(
                             extra_secrets=secrets_fn(),
                         )
                         return _fb("asr_draft", safe_401)
-
-                if on_model_fallback is not None and not switched_model and on_model_fallback(err):
-                    switched_model = True
-                    continue
 
                 now_err = clock_fn()
                 if err.retry_kind == "rate_limit":

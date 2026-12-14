@@ -35,6 +35,7 @@ from agent_voice_input.config import (  # noqa: E402
     RefinerConfig,
     ensure_secure_dir,
     expand_user_path,
+    explain_pipeline_selection,
     load_config,
     redact_secrets,
     resolve_credentials,
@@ -50,6 +51,7 @@ from agent_voice_input.hotwords_budget import (  # noqa: E402
     format_stage2_vocabulary_hints,
 )
 from agent_voice_input.refiner import create_refiner  # noqa: E402
+from agent_voice_input.refiner_responses import OpenAIResponsesRefiner  # noqa: E402
 from agent_voice_input.refiner_core import (  # noqa: E402
     RefinerResult,
     build_refiner_request_blocks,
@@ -534,6 +536,27 @@ def _run_wav_benchmark(
         "| Provider | Model | ASR (ms) | Init (ms) | Refine (ms) | Total (ms) | Ctx (chunks/chars) | In Tok | Cached Tok | Hit % | Fallback |",
         "| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :--- |",
     ]
+    # Inspect host pipeline selection BEFORE isolating AGENT_VOICE_INPUT_HOME so
+    # auto -> chatgpt never silently slides to a paid API key in an empty temp home.
+    host_resolved_by_prov: dict[str, tuple[str, bool]] = {}
+    for prov in providers:
+        h_cfg = _clone_Config_for_provider(
+            base_cfg,
+            prov,
+            model_override=args.model,
+            effort_override=args.effort,
+            max_chars=args.max_chars,
+            include_git=not args.no_git_status,
+            args_api=args.api,
+        )
+        h_creds = resolve_credentials(h_cfg, env)
+        h_pipe = explain_pipeline_selection(h_cfg, h_creds, env)
+        h_ref = h_pipe.get("refiner") if isinstance(h_pipe.get("refiner"), dict) else {}
+        host_resolved_by_prov[prov] = (
+            str(h_ref.get("provider") or "").strip().lower(),
+            bool(h_ref.get("bypassed")),
+        )
+
     iso_app_home = Path(tempfile.mkdtemp(prefix="avi-bench-wav-home-"))
     try:
         ensure_secure_dir(iso_app_home)
@@ -556,16 +579,21 @@ def _run_wav_benchmark(
                 f.write(hotwords_snapshot_text)
 
         for prov in providers:
+            host_ref_prov, host_ref_bypassed = host_resolved_by_prov[prov]
+            eff_prov = "chatgpt" if host_ref_prov == "chatgpt" else prov
             p_cfg = _clone_Config_for_provider(
                 base_cfg,
-                prov,
+                eff_prov,
                 model_override=args.model,
                 effort_override=args.effort,
                 max_chars=args.max_chars,
                 include_git=not args.no_git_status,
                 args_api=args.api,
             )
-            creds = resolve_credentials(p_cfg, wav_env)
+            if target_cfg_path:
+                p_cfg = dataclasses.replace(p_cfg, config_path=target_cfg_path)
+            p_wav_env = dict(wav_env)
+            creds = resolve_credentials(p_cfg, p_wav_env)
             prov_rt = ensure_secure_dir(rt_dir / f"wav-{prov}")
             wav_home = home
             lock_fd = -1
@@ -586,12 +614,33 @@ def _run_wav_benchmark(
                 )
                 w_tracker = SessionTracker(
                     home_dir=wav_home,
-                    env=wav_env,
+                    env=p_wav_env,
                     runtime_dir=prov_rt,
                     proc_root=rt_dir / "no_proc",
                 )
-                ref = create_refiner(p_cfg, creds, env=wav_env, runtime_dir=prov_rt)
+                ref = create_refiner(p_cfg, creds, env=p_wav_env, runtime_dir=prov_rt)
                 try:
+                    if (
+                        host_ref_prov == "chatgpt"
+                        and not host_ref_bypassed
+                        and isinstance(ref, OpenAIResponsesRefiner)
+                    ):
+                        iso_pipe = explain_pipeline_selection(p_cfg, creds, p_wav_env)
+                        if not bool((iso_pipe.get("refiner") or {}).get("ready")):
+                            print(
+                                "Skipping isolated WAV benchmark for 'chatgpt': isolated "
+                                "AGENT_VOICE_INPUT_HOME deliberately refuses to copy rotatable "
+                                "OAuth refresh_token files (to prevent refresh_token_reused "
+                                "revocation) and refuses silent fallback to paid API keys. "
+                                "Pass --providers <api-provider> or --config for isolated WAV runs.",
+                                file=sys.stderr,
+                            )
+                            lines.append(
+                                f"| `{eff_prov}` | `{p_cfg.refiner.effective_model('chatgpt')}` | "
+                                "- | - | - | - | - | - | - | - | "
+                                "`skipped: no isolated chatgpt oauth (refresh_token not copied)` |"
+                            )
+                            continue
                     res = run_pipeline_once(
                         wav_path,
                         cfg=p_cfg,
@@ -603,7 +652,7 @@ def _run_wav_benchmark(
                         audio_source="selftest_wav",
                         dry_run=True,
                         runtime_dir=prov_rt,
-                        env=wav_env,
+                        env=p_wav_env,
                     )
                     r = res.refined
                     in_t = r.input_tokens if r else None

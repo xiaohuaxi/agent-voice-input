@@ -4294,9 +4294,6 @@ class VoiceInputDaemon:
         except Exception:
             pass
 
-    def _safe_close_refiner(self) -> None:
-        self._safe_close_refiner_obj(self.refiner)
-
     def _safe_close_tracker(self) -> None:
         if (tr_close := getattr(self.tracker, "close", None)) is not None:
             try:
