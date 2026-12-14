@@ -461,7 +461,7 @@ class Batch3AArchiveEngineTests(unittest.TestCase):
             self.assertEqual(stat.S_IMODE(os.lstat(audio_dir).st_mode), 0o700)
             self.assertEqual(stat.S_IMODE(os.lstat(saved_audio[0]).st_mode), 0o600)
 
-            # Verify transcripts monthly JSONL permissions & exact 14 flat fields
+            # Verify transcripts monthly JSONL permissions & exact 16 flat fields
             tr_files = sorted(tr_dir.glob("*.jsonl"))
             self.assertEqual(len(tr_files), 1)
             self.assertRegex(tr_files[0].name, r"^\d{4}-\d{2}\.jsonl$")
@@ -470,6 +470,8 @@ class Batch3AArchiveEngineTests(unittest.TestCase):
             raw_jsonl = tr_files[0].read_text(encoding="utf-8")
             self.assertNotIn(env["OPENAI_API_KEY"], raw_jsonl)
             self.assertIn("精修文本A", raw_jsonl)  # ensure_ascii=False
+
+            from agent_voice_input import __version__ as pkg_version
 
             rows = [json.loads(line) for line in raw_jsonl.splitlines() if line.strip()]
             self.assertEqual(len(rows), 4)
@@ -488,6 +490,8 @@ class Batch3AArchiveEngineTests(unittest.TestCase):
                 "draft",
                 "final",
                 "audio_file",
+                "version",
+                "build_id",
             ]
             for row in rows:
                 self.assertEqual(list(row.keys()), expected_keys)
@@ -496,6 +500,8 @@ class Batch3AArchiveEngineTests(unittest.TestCase):
                 self.assertRegex(row["id"], UTTERANCE_ID_RE)
                 self.assertIsNotNone(parse_diag_ts(row["ts"]))
                 self.assertIn("T", row["ts"])
+                self.assertEqual(row["version"], pkg_version)
+                self.assertRegex(row["build_id"], r"^[0-9a-f]{12}$")
 
             # Verify 1:1 ID across diag.jsonl, transcripts, and audio
             diag_rows = read_diag_history(rt, limit=10)
@@ -1346,6 +1352,341 @@ class Batch3ADiagAndStatusTests(unittest.TestCase):
             self.assertEqual(rc_s, 0)
             self.assertIn("Archive", buf_start.getvalue())
             self.assertIn("transcripts=on, audio=on (unlimited)", buf_start.getvalue())
+
+    def test_version_and_build_id_provenance_across_diag_archive_cli_and_daemon_log(self) -> None:
+        import contextlib
+        import io
+        import importlib.util
+        import threading
+        from agent_voice_input import __version__ as pkg_version
+        from agent_voice_input import cli_run as cli_run_mod
+        from agent_voice_input.daemon import VoiceInputDaemon
+        from agent_voice_input.platform_common import ForegroundWindow, PasteOutcome
+
+        # 1. _sanitize_diag_record allowlists valid version & build_id, filters invalid values, and preserves legacy rows
+        san_ok = _sanitize_diag_record(
+            {
+                "id": "20261214-120000-ab12",
+                "ts": format_local_iso_ts(1_765_700_000.0),
+                "seq_id": 1,
+                "ok": True,
+                "version": "0.25.0-rc.1+git42",
+                "build_id": "0123456789ab",
+            },
+            lambda s: s,
+        )
+        self.assertEqual(san_ok["version"], "0.25.0-rc.1+git42")
+        self.assertEqual(san_ok["build_id"], "0123456789ab")
+
+        for bad_ver in ("", "   ", "0.25.0 bad", "v1\nline2", "中文版本", "v" * 33, 123, True, None):
+            with self.subTest(bad_version=bad_ver):
+                cleaned = _sanitize_diag_record({"seq_id": 1, "version": bad_ver}, lambda s: s)
+                self.assertNotIn("version", cleaned)
+
+        for bad_bid in ("", "0123456789a", "0123456789abc", "0123456789AB", "0123456789ag", "bad build id", 123456, None):
+            with self.subTest(bad_build_id=bad_bid):
+                cleaned = _sanitize_diag_record({"seq_id": 1, "build_id": bad_bid}, lambda s: s)
+                self.assertNotIn("build_id", cleaned)
+
+        legacy_clean = _sanitize_diag_record({"seq_id": 2, "ok": True, "total_ms": 120}, lambda s: s)
+        self.assertNotIn("version", legacy_clean)
+        self.assertNotIn("build_id", legacy_clean)
+        self.assertEqual(legacy_clean["seq_id"], 2)
+
+        # 2. Daemon uses startup self.build_id for diag.jsonl, [archive], and daemon.log ready line
+        #    even if on-disk compute_package_build_id() changes while daemon is running.
+        wav = _voiced_wav(0.6)
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            home = root / "home"
+            rt = root / "rt"
+            home.mkdir()
+            rt.mkdir(mode=0o700)
+            env = {
+                "HOME": str(home),
+                "AGENT_VOICE_INPUT_HOME": str(home / ".agent-voice-input"),
+                "AGENT_VOICE_INPUT_RUNTIME_DIR": str(rt),
+            }
+            tr_dir = resolve_archive_transcripts_dir(env)
+            cfg = Config(
+                archive=ArchiveConfig(save_transcripts=True, save_audio=False),
+                refiner=RefinerConfig(provider="off"),
+            )
+
+            class _MemPlatform(_StubPlatform):
+                def start_event_listener(self, cb: object, stop_evt: object = None) -> None:
+                    _ = (cb, stop_evt)
+
+            startup_bid = "aabbccddeeff"
+            drifted_bid = "112233445566"
+            with mock.patch("agent_voice_input.daemon.compute_package_build_id", return_value=startup_bid):
+                daemon = VoiceInputDaemon(
+                    cfg,
+                    env=env,
+                    runtime_dir=rt,
+                    platform=_MemPlatform(wav),
+                    asr_provider=_StubAsr("守护进程版本溯源测试"),
+                    tracker=SessionTracker(home_dir=home, runtime_dir=rt, proc_root=root / "no_proc", env=env),
+                    paste_settle_sec=0.0,
+                )
+            try:
+                # Simulate disk code drift after startup
+                with (
+                    mock.patch("agent_voice_input.daemon.compute_package_build_id", return_value=drifted_bid),
+                    mock.patch("agent_voice_input.daemon_pipeline.compute_package_build_id", return_value=drifted_bid),
+                    mock.patch("agent_voice_input.control_ipc.compute_package_build_id", return_value=drifted_bid),
+                ):
+                    # Normal utterance path -> diag.jsonl + [archive]
+                    daemon._last_trigger_ts = -1e9
+                    daemon.handle_trigger("toggle")
+                    daemon._last_trigger_ts = -1e9
+                    r_stop = daemon.handle_trigger("toggle")
+                    deadline = time.monotonic() + 3.0
+                    while time.monotonic() < deadline and daemon.last_result.get("seq_id") != r_stop["seq_id"]:
+                        time.sleep(0.01)
+                    daemon.wait_pending_archives(timeout_sec=3.0)
+
+                    # Direct _append_diag path (covers any non-_record_result_locked callers)
+                    daemon._append_diag({"seq_id": 99, "ok": False, "skipped_reason": "cancelled"})
+
+                    # serve_forever() logs startup ready line with pid, version, build_id
+                    stderr_buf = io.StringIO()
+                    srv_ready = threading.Event()
+                    srv_err: list[BaseException] = []
+                    orig_log = daemon._log_info
+
+                    def _capture_log(msg: str) -> None:
+                        orig_log(msg)
+                        if "daemon ready" in msg:
+                            srv_ready.set()
+                            daemon._stop_evt.set()
+
+                    def _run_serve() -> None:
+                        try:
+                            daemon.serve_forever()
+                        except BaseException as exc:  # pragma: no cover - defensive test capture
+                            srv_err.append(exc)
+
+                    daemon._log_info = _capture_log  # type: ignore[method-assign]
+                    srv_thread = threading.Thread(target=_run_serve, daemon=True)
+                    with contextlib.redirect_stderr(stderr_buf):
+                        srv_thread.start()
+                        try:
+                            got_ready = srv_ready.wait(timeout=2.0)
+                        finally:
+                            daemon._stop_evt.set()
+                            srv_thread.join(timeout=3.0)
+                    self.assertFalse(srv_thread.is_alive(), "serve_forever thread did not stop cleanly")
+                    self.assertEqual(srv_err, [], f"serve_forever raised: {srv_err!r}")
+                    self.assertTrue(got_ready, "serve_forever did not emit daemon ready log line")
+                    ready_log = stderr_buf.getvalue()
+                    self.assertIn(f"pid={os.getpid()}", ready_log)
+                    self.assertIn(f"version={pkg_version}", ready_log)
+                    self.assertIn(f"build_id={startup_bid}", ready_log)
+
+                # Verify diag.jsonl rows carry startup_bid (NOT drifted_bid) and survive diagnose sanitization
+                diag_rows = read_diag_history(rt, limit=10)
+                self.assertGreaterEqual(len(diag_rows), 2)
+                for row in diag_rows:
+                    self.assertEqual(row["version"], pkg_version)
+                    self.assertEqual(row["build_id"], startup_bid)
+                    self.assertNotEqual(row["build_id"], drifted_bid)
+
+                payload = collect_live_diagnostics(cfg, env, runtime_dir=rt, last=10)
+                self.assertGreaterEqual(len(payload["recent_results"]), 2)
+                for clean_r in payload["recent_results"]:
+                    self.assertEqual(clean_r["version"], pkg_version)
+                    self.assertEqual(clean_r["build_id"], startup_bid)
+
+                # Verify [archive] monthly JSONL carries startup_bid at fields 15-16
+                tr_files = sorted(tr_dir.glob("*.jsonl"))
+                self.assertEqual(len(tr_files), 1)
+                tr_rows = [json.loads(ln) for ln in tr_files[0].read_text(encoding="utf-8").splitlines() if ln.strip()]
+                self.assertEqual(len(tr_rows), 1)
+                self.assertEqual(tr_rows[0]["version"], pkg_version)
+                self.assertEqual(tr_rows[0]["build_id"], startup_bid)
+                self.assertEqual(list(tr_rows[0].keys())[-3:], ["audio_file", "version", "build_id"])
+
+                # 3. Consumer backward compatibility: extract_corpus.collect_transcripts reads mixed 12/14/16-field rows
+                script_path = Path(__file__).resolve().parents[1] / ".agents" / "skills" / "manage-hotwords" / "scripts" / "extract_corpus.py"
+                if script_path.is_file():
+                    spec = importlib.util.spec_from_file_location("_test_extract_corpus", script_path)
+                    assert spec is not None and spec.loader is not None
+                    ec_mod = importlib.util.module_from_spec(spec)
+                    spec.loader.exec_module(ec_mod)
+                    mix_dir = root / "mix_tr"
+                    mix_dir.mkdir(mode=0o700)
+                    ts_now = format_local_iso_ts(1_765_700_000.0)
+                    ymd_now = ts_now[:10]
+                    ym_now = ts_now[:7]
+                    row_12 = {
+                        "id": "20251214-100000-0001", "ts": ts_now, "mode": "agent", "duration_sec": 1.0,
+                        "asr_provider": "dashscope", "asr_model": "qwen3-asr-flash",
+                        "refiner_provider": "codex", "refiner_model": "gpt-6-astra",
+                        "refiner_fallback": False, "draft": "十二字段草稿", "final": "十二字段终稿", "audio_file": None,
+                    }
+                    row_14 = {
+                        "id": "20251214-100001-0002", "ts": ts_now, "mode": "agent",
+                        "agent": "claude", "agent_session_id": "sid-14", "duration_sec": 1.0,
+                        "asr_provider": "dashscope", "asr_model": "qwen3-asr-flash",
+                        "refiner_provider": "codex", "refiner_model": "gpt-6-astra",
+                        "refiner_fallback": False, "draft": "十四字段草稿", "final": "十四字段终稿", "audio_file": None,
+                    }
+                    row_16 = {**row_14, "id": "20251214-100002-0003", "draft": "十六字段草稿", "final": "十六字段终稿", "version": pkg_version, "build_id": startup_bid}
+                    (mix_dir / f"{ym_now}.jsonl").write_text(
+                        "\n".join(json.dumps(r, ensure_ascii=False) for r in (row_12, row_14, row_16)) + "\n",
+                        encoding="utf-8",
+                    )
+                    collected = ec_mod.collect_transcripts("local", mix_dir, ymd_now, ymd_now)
+                    self.assertEqual(collected["status"], "ok")
+                    self.assertEqual(collected["stats"]["included_utterances"], 3)
+            finally:
+                daemon.close()
+
+        # 4. CLI _run_wav_or_live normal & error paths write version & build_id (computing build_id once per run)
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            rt_cli = root / "rt_cli"
+            rt_cli.mkdir(mode=0o700)
+            wav_path = root / "clip.wav"
+            wav_path.write_bytes(wav)
+            cli_env = {
+                "HOME": str(root),
+                "AGENT_VOICE_INPUT_HOME": str(root / ".agent-voice-input"),
+                "AGENT_VOICE_INPUT_RUNTIME_DIR": str(rt_cli),
+                "DASHSCOPE_API_KEY": "sk-test-cli-run-key-1234567890",
+            }
+            cli_cfg = Config(refiner=RefinerConfig(provider="off"))
+            cli_bid = "fedcba987654"
+            from agent_voice_input.daemon_pipeline import PipelineResult
+
+            fake_res = PipelineResult(
+                ok=True,
+                seq_id=1,
+                final_text="CLI测试",
+                asr=AsrResult(text="CLI测试", provider="dashscope", model="qwen3-asr-flash", latency_ms=25),
+                audio_source="file",
+                utterance_id="20261214-120001-beef",
+                record_ts_iso=format_local_iso_ts(1_765_700_001.0),
+            )
+            with (
+                mock.patch("agent_voice_input.control_ipc.compute_package_build_id", return_value=cli_bid) as m_bid,
+                mock.patch("agent_voice_input.daemon_pipeline.run_pipeline_once", return_value=fake_res) as m_pipe,
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                rc = cli_run_mod._run_wav_or_live(
+                    wav_file=wav_path,
+                    audio_source="file",
+                    duration=1.0,
+                    dry_run=True,
+                    title="test",
+                    cfg=cli_cfg,
+                    env=cli_env,
+                )
+            self.assertEqual(rc, 0)
+            self.assertEqual(m_bid.call_count, 1)
+            self.assertEqual(m_pipe.call_args.kwargs.get("build_id"), cli_bid)
+
+            with (
+                mock.patch("agent_voice_input.control_ipc.compute_package_build_id", return_value=cli_bid) as m_bid_err,
+                mock.patch("agent_voice_input.daemon_pipeline.run_pipeline_once", side_effect=RuntimeError("boom")),
+                contextlib.redirect_stderr(io.StringIO()),
+            ):
+                with self.assertRaises(RuntimeError):
+                    cli_run_mod._run_wav_or_live(
+                        wav_file=wav_path,
+                        audio_source="file",
+                        duration=1.0,
+                        dry_run=True,
+                        title="test",
+                        cfg=cli_cfg,
+                        env=cli_env,
+                    )
+            self.assertEqual(m_bid_err.call_count, 1)
+
+            cli_diag = read_diag_history(rt_cli, limit=10)
+            self.assertEqual(len(cli_diag), 2)
+            self.assertTrue(cli_diag[0]["ok"])
+            self.assertFalse(cli_diag[1]["ok"])
+            for rec_cli in cli_diag:
+                self.assertEqual(rec_cli["version"], pkg_version)
+                self.assertEqual(rec_cli["build_id"], cli_bid)
+
+        # 5. Live recording path computes build_id BEFORE start_recording so on-disk drift during
+        #    recording cannot split or overwrite provenance in diag.jsonl or [archive].
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            live_home = root / "home"
+            live_rt = root / "rt_live"
+            live_home.mkdir()
+            live_rt.mkdir(mode=0o700)
+            live_env = {
+                "HOME": str(live_home),
+                "AGENT_VOICE_INPUT_HOME": str(live_home / ".agent-voice-input"),
+                "AGENT_VOICE_INPUT_RUNTIME_DIR": str(live_rt),
+                "DASHSCOPE_API_KEY": "sk-unit-dummy-000001",
+            }
+            live_tr_dir = resolve_archive_transcripts_dir(live_env)
+            live_cfg = Config(
+                archive=ArchiveConfig(save_transcripts=True, save_audio=False),
+                refiner=RefinerConfig(provider="off"),
+            )
+            disk_bid = ["aaaaaaaaaaaa"]
+
+            class _DriftLivePlatform(_StubPlatform):
+                def start_recording(self, runtime_dir: Path, **kw) -> None:
+                    _ = (runtime_dir, kw)
+                    disk_bid[0] = "bbbbbbbbbbbb"
+
+                def close(self) -> None:
+                    pass
+
+            with (
+                mock.patch(
+                    "agent_voice_input.control_ipc.compute_package_build_id",
+                    side_effect=lambda *a, **kw: disk_bid[0],
+                ) as m_live_bid,
+                mock.patch(
+                    "agent_voice_input.daemon_pipeline.compute_package_build_id",
+                    side_effect=lambda *a, **kw: disk_bid[0],
+                ),
+                mock.patch("agent_voice_input.daemon.create_platform", return_value=_DriftLivePlatform(wav)),
+                mock.patch(
+                    "agent_voice_input.daemon_pipeline.create_asr_provider",
+                    return_value=_StubAsr("实时录音漂移回归测试"),
+                ),
+                mock.patch.object(cli_run_mod.time, "sleep", return_value=None),
+                contextlib.redirect_stdout(io.StringIO()),
+                contextlib.redirect_stderr(io.StringIO()),
+            ):
+                rc_live = cli_run_mod._run_wav_or_live(
+                    wav_file=None,
+                    audio_source="avfoundation",
+                    duration=0.2,
+                    dry_run=True,
+                    title="plain",
+                    cfg=live_cfg,
+                    env=live_env,
+                )
+            self.assertEqual(rc_live, 0)
+            self.assertEqual(disk_bid[0], "bbbbbbbbbbbb")
+            self.assertEqual(m_live_bid.call_count, 1)
+
+            live_diag = read_diag_history(live_rt, limit=10)
+            self.assertEqual(len(live_diag), 1)
+            self.assertEqual(live_diag[0]["version"], pkg_version)
+            self.assertEqual(live_diag[0]["build_id"], "aaaaaaaaaaaa")
+
+            live_tr_files = sorted(live_tr_dir.glob("*.jsonl"))
+            self.assertEqual(len(live_tr_files), 1)
+            live_tr_rows = [
+                json.loads(ln)
+                for ln in live_tr_files[0].read_text(encoding="utf-8").splitlines()
+                if ln.strip()
+            ]
+            self.assertEqual(len(live_tr_rows), 1)
+            self.assertEqual(live_tr_rows[0]["version"], pkg_version)
+            self.assertEqual(live_tr_rows[0]["build_id"], "aaaaaaaaaaaa")
 
 
 if __name__ == "__main__":

@@ -230,6 +230,8 @@ _DIAG_TEXT_FIELDS: frozenset[str] = frozenset(
 )
 _ASR_REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9_.:/-]{1,128}$")
 _DIAG_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+_DIAG_VERSION_RE = re.compile(r"^[0-9A-Za-z._+-]{1,32}$")
+_DIAG_BUILD_ID_RE = re.compile(r"^[0-9a-f]{12}$")
 
 
 def _sanitize_diag_matched_by(raw: Any) -> str:
@@ -249,6 +251,14 @@ def _sanitize_diag_record(rec: Mapping[str, Any], redact_fn: Any) -> dict[str, A
         raw_id = rec["id"].strip()
         if raw_id and _DIAG_ID_RE.fullmatch(raw_id):
             clean["id"] = raw_id
+    if "version" in rec and isinstance(rec["version"], str):
+        raw_ver = rec["version"].strip()
+        if raw_ver and _DIAG_VERSION_RE.fullmatch(raw_ver):
+            clean["version"] = raw_ver
+    if "build_id" in rec and isinstance(rec["build_id"], str):
+        raw_bid = rec["build_id"].strip()
+        if raw_bid and _DIAG_BUILD_ID_RE.fullmatch(raw_bid):
+            clean["build_id"] = raw_bid
     if "ts" in rec:
         ts_val = rec["ts"]
         if isinstance(ts_val, (int, float)) and not isinstance(ts_val, bool):

@@ -6751,7 +6751,9 @@ class ObservabilityAndDiagLogTests(unittest.TestCase):
             finally:
                 daemon.close()
 
-            # Push diag.jsonl well past 256 KB and verify atomic 0600 tail truncation on whole lines
+            # Default DIAG_MAX_BYTES is 10 MB; verify atomic 0600 80%-tail truncation using max_bytes override
+            self.assertEqual(DIAG_MAX_BYTES, 10 * 1024 * 1024)
+            trim_cap = 256 * 1024
             rt_trim = tmp / "rt_trim"
             rt_trim.mkdir(mode=0o700)
             for seq in range(1, 900):
@@ -6776,11 +6778,13 @@ class ObservabilityAndDiagLogTests(unittest.TestCase):
                         "reasoning_tokens": 0,
                         "pad": "x" * 180,
                     },
+                    max_bytes=trim_cap,
                 )
             trim_file = rt_trim / "diag.jsonl"
             st_trim = trim_file.stat()
-            self.assertLessEqual(st_trim.st_size, DIAG_MAX_BYTES)
-            self.assertGreater(st_trim.st_size, 90 * 1024)
+            self.assertLessEqual(st_trim.st_size, trim_cap)
+            # 80% tail retention (~204 KB) minus at most one split line, plus subsequent appends up to trim_cap
+            self.assertGreater(st_trim.st_size, int(trim_cap * 0.75))
             self.assertEqual(stat.S_IMODE(st_trim.st_mode), 0o600)
             self.assertEqual([p.name for p in rt_trim.iterdir() if ".tmp" in p.name], [])
 
@@ -6793,6 +6797,220 @@ class ObservabilityAndDiagLogTests(unittest.TestCase):
                 [r["seq_id"] for r in read_diag_history(rt_trim, limit=3)],
                 [897, 898, 899],
             )
+
+    def test_diag_jsonl_80pct_trim_and_backward_chunked_tail_reader(self) -> None:
+        import os as _os
+        import stat
+        from unittest import mock
+        from agent_voice_input import control_ipc as ipc_mod
+        from agent_voice_input.control_ipc import (
+            DIAG_MAX_BYTES,
+            append_diag_record,
+            read_diag_history,
+        )
+
+        self.assertEqual(DIAG_MAX_BYTES, 10 * 1024 * 1024)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+
+            # 1. Exact 80% trim check with small max_bytes
+            rt_small = root / "rt_small"
+            rt_small.mkdir(mode=0o700)
+            small_cap = 10_000
+            line_sample = json.dumps({"seq_id": 100, "ok": True, "pad": "a" * 60}, separators=(",", ":")) + "\n"
+            line_len = len(line_sample.encode("utf-8"))
+            # Push just past small_cap to trigger a single trim
+            n_writes = (small_cap // line_len) + 2
+            for seq in range(1, n_writes + 1):
+                append_diag_record(
+                    rt_small,
+                    {"seq_id": seq, "ok": True, "pad": "a" * 60},
+                    max_bytes=small_cap,
+                )
+            small_diag = rt_small / "diag.jsonl"
+            sz = small_diag.stat().st_size
+            self.assertEqual(stat.S_IMODE(small_diag.stat().st_mode), 0o600)
+            self.assertLessEqual(sz, (small_cap * 4) // 5)
+            self.assertGreater(sz, (small_cap * 4) // 5 - line_len * 2)
+            rows_small = read_diag_history(rt_small, limit=500)
+            self.assertEqual(rows_small[-1]["seq_id"], n_writes)
+            self.assertGreater(rows_small[0]["seq_id"], 1)
+
+            # 2. limit <= 0 returns [] immediately
+            self.assertEqual(read_diag_history(rt_small, limit=0), [])
+            self.assertEqual(read_diag_history(rt_small, limit=-5), [])
+
+            # 3. Cross-chunk UTF-8 multi-byte character split + bad JSON & non-dict skipping
+            rt_utf8 = root / "rt_utf8"
+            rt_utf8.mkdir(mode=0o700)
+            diag_utf8 = rt_utf8 / "diag.jsonl"
+            chunks: list[bytes] = []
+            # Build earlier valid records with multi-byte UTF-8 ("中文测试🚀")
+            for seq in range(1, 200):
+                rec = {"seq_id": seq, "ok": True, "tag": f"中文测试🚀_{seq:03d}_" + ("字" * 40)}
+                chunks.append((json.dumps(rec, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8"))
+            # Deliberately place a UTF-8 record right across the 64 KiB boundary from EOF,
+            # followed by corrupt/non-dict lines totaling ~64 KiB so read_diag_history(limit=10)
+            # MUST cross the 64 KiB chunk boundary in the middle of a multi-byte UTF-8 sequence.
+            target_utf8_rec = {"seq_id": 200, "ok": True, "tag": "边界汉字🎯" * 20}
+            target_utf8_line = (json.dumps(target_utf8_rec, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+            tail_junk: list[bytes] = []
+            # Pad tail to just under 65536 bytes so the 64 KiB seek lands inside target_utf8_line's multi-byte chars
+            bad_line = b"{not-valid-json-line\n"
+            non_dict_lines = [b"[1,2,3]\n", b"\"just-a-string\"\n", b"12345\n", b"null\n", b"   \n"]
+            tail_valid = [
+                (json.dumps({"seq_id": 201, "ok": True, "tag": "尾1"}, ensure_ascii=False) + "\n").encode("utf-8"),
+                (json.dumps({"seq_id": 202, "ok": True, "tag": "尾2"}, ensure_ascii=False) + "\n").encode("utf-8"),
+            ]
+            tail_bytes_len = sum(len(x) for x in tail_valid) + sum(len(x) for x in non_dict_lines)
+            while tail_bytes_len < 65536 - (len(target_utf8_line) // 2):
+                tail_junk.append(bad_line)
+                tail_bytes_len += len(bad_line)
+            diag_utf8.write_bytes(b"".join(chunks) + target_utf8_line + b"".join(tail_junk) + b"".join(non_dict_lines) + b"".join(tail_valid))
+
+            got = read_diag_history(rt_utf8, limit=10)
+            self.assertEqual([r["seq_id"] for r in got], [193, 194, 195, 196, 197, 198, 199, 200, 201, 202])
+            self.assertEqual(got[7]["tag"], "边界汉字🎯" * 20)
+            self.assertNotIn("\ufffd", got[7]["tag"])
+
+            # 4. max_scan_bytes cap discards partial first line at min_pos > 0
+            rt_cap = root / "rt_cap"
+            rt_cap.mkdir(mode=0o700)
+            cap_lines = [
+                (json.dumps({"seq_id": i, "ok": True, "pad": "p" * 180}, separators=(",", ":")) + "\n").encode("utf-8")
+                for i in range(1, 101)
+            ]
+            (rt_cap / "diag.jsonl").write_bytes(b"".join(cap_lines))
+            capped = read_diag_history(rt_cap, limit=100, max_scan_bytes=4096)
+            self.assertGreater(len(capped), 5)
+            self.assertLess(len(capped), 30)
+            self.assertEqual(capped[-1]["seq_id"], 100)
+            self.assertGreater(capped[0]["seq_id"], 70)
+
+            # 4b. max_scan_bytes lower-bound alignment edge cases at min_pos > 0:
+            #     exact line-start alignment (4x1024 B and 1x4096 B), mid-line cut, and min_pos on '\n'
+            def _fixed_len_line(seq_id: int, total_bytes: int) -> bytes:
+                base = (
+                    json.dumps({"seq_id": seq_id, "ok": True, "pad": ""}, separators=(",", ":")).encode("utf-8")
+                    + b"\n"
+                )
+                pad_len = total_bytes - len(base)
+                self.assertGreaterEqual(pad_len, 0)
+                line = (
+                    json.dumps(
+                        {"seq_id": seq_id, "ok": True, "pad": "x" * pad_len},
+                        separators=(",", ":"),
+                    ).encode("utf-8")
+                    + b"\n"
+                )
+                self.assertEqual(len(line), total_bytes)
+                return line
+
+            # 4b-i. Exact alignment: 4096 B holds exactly 4 records of 1024 B each (preceded by '\n')
+            rt_exact4 = root / "rt_exact4"
+            rt_exact4.mkdir(mode=0o700)
+            exact4_bytes = b"".join(_fixed_len_line(i, 1024) for i in range(1, 7))
+            self.assertEqual(len(exact4_bytes), 6144)
+            self.assertEqual(exact4_bytes[2048 - 1 : 2048], b"\n")
+            (rt_exact4 / "diag.jsonl").write_bytes(exact4_bytes)
+            got_exact4 = read_diag_history(rt_exact4, limit=10, max_scan_bytes=4096)
+            self.assertEqual([r["seq_id"] for r in got_exact4], [3, 4, 5, 6])
+
+            # 4b-ii. Exact alignment: 4096 B holds exactly 1 record of 4096 B (preceded by '\n')
+            rt_exact1 = root / "rt_exact1"
+            rt_exact1.mkdir(mode=0o700)
+            exact1_bytes = _fixed_len_line(10, 512) + _fixed_len_line(11, 4096)
+            self.assertEqual(len(exact1_bytes), 512 + 4096)
+            self.assertEqual(exact1_bytes[512 - 1 : 512], b"\n")
+            (rt_exact1 / "diag.jsonl").write_bytes(exact1_bytes)
+            got_exact1 = read_diag_history(rt_exact1, limit=10, max_scan_bytes=4096)
+            self.assertEqual([r["seq_id"] for r in got_exact1], [11])
+
+            # 4b-iii. Mid-line cut: min_pos lands inside seq 20 -> partial first line is discarded
+            rt_mid = root / "rt_mid"
+            rt_mid.mkdir(mode=0o700)
+            mid_bytes = (
+                b"".join(_fixed_len_line(i, 1024) for i in range(20, 24))
+                + _fixed_len_line(24, 500)
+            )
+            mid_min_pos = len(mid_bytes) - 4096
+            self.assertEqual(mid_min_pos, 500)
+            self.assertNotEqual(mid_bytes[mid_min_pos - 1 : mid_min_pos], b"\n")
+            (rt_mid / "diag.jsonl").write_bytes(mid_bytes)
+            got_mid = read_diag_history(rt_mid, limit=10, max_scan_bytes=4096)
+            self.assertEqual([r["seq_id"] for r in got_mid], [21, 22, 23, 24])
+
+            # 4b-iv. Lower bound lands directly on '\n' terminating seq 30 -> returns seq 31..34 only
+            rt_nl = root / "rt_nl"
+            rt_nl.mkdir(mode=0o700)
+            nl_bytes = (
+                b"".join(_fixed_len_line(i, 1024) for i in range(30, 34))
+                + _fixed_len_line(34, 1023)
+            )
+            nl_min_pos = len(nl_bytes) - 4096
+            self.assertEqual(nl_min_pos, 1023)
+            self.assertEqual(nl_bytes[nl_min_pos - 1 : nl_min_pos], b"}")
+            self.assertEqual(nl_bytes[nl_min_pos : nl_min_pos + 1], b"\n")
+            (rt_nl / "diag.jsonl").write_bytes(nl_bytes)
+            got_nl = read_diag_history(rt_nl, limit=10, max_scan_bytes=4096)
+            self.assertEqual([r["seq_id"] for r in got_nl], [31, 32, 33, 34])
+
+            # 5. ~10 MB file tail-only read verifies we read ONLY the tail chunk (~64 KB), not the whole 10 MB
+            rt_big = root / "rt_big"
+            rt_big.mkdir(mode=0o700)
+            big_path = rt_big / "diag.jsonl"
+            filler_line = (json.dumps({"seq_id": 0, "ok": True, "pad": "z" * 450}, separators=(",", ":")) + "\n").encode("utf-8")
+            tail_records = [
+                (json.dumps({"seq_id": 90000 + i, "ok": True, "total_ms": 100 + i}, separators=(",", ":")) + "\n").encode("utf-8")
+                for i in range(1, 21)
+            ]
+            # ~10 MB filler + 20 distinct tail records
+            repeat_cnt = (10 * 1024 * 1024) // len(filler_line)
+            with open(big_path, "wb") as bf:
+                block = filler_line * 200
+                rem = repeat_cnt
+                while rem >= 200:
+                    bf.write(block)
+                    rem -= 200
+                if rem > 0:
+                    bf.write(filler_line * rem)
+                bf.writelines(tail_records)
+            self.assertGreaterEqual(big_path.stat().st_size, 9 * 1024 * 1024)
+
+            bytes_read_counter = [0]
+            orig_fdopen = _os.fdopen
+
+            class _CountingReader:
+                def __init__(self, fobj: Any) -> None:
+                    self._f = fobj
+
+                def fileno(self) -> int:
+                    return self._f.fileno()
+
+                def seek(self, offset: int, whence: int = 0) -> int:
+                    return self._f.seek(offset, whence)
+
+                def read(self, n: int = -1) -> bytes:
+                    data = self._f.read(n)
+                    bytes_read_counter[0] += len(data)
+                    return data
+
+                def __enter__(self) -> "_CountingReader":
+                    self._f.__enter__()
+                    return self
+
+                def __exit__(self, *args: Any) -> Any:
+                    return self._f.__exit__(*args)
+
+            with mock.patch.object(
+                ipc_mod.os,
+                "fdopen",
+                side_effect=lambda fd, mode="r", *a, **kw: _CountingReader(orig_fdopen(fd, mode, *a, **kw)),
+            ):
+                tail_10 = read_diag_history(rt_big, limit=10)
+            self.assertEqual([r["seq_id"] for r in tail_10], list(range(90011, 90021)))
+            self.assertLessEqual(bytes_read_counter[0], 128 * 1024)
 
     def test_cli_status_history_backward_compat_online_merge_and_offline_fallback(self) -> None:
         import io

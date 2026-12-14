@@ -14,6 +14,7 @@ import threading
 import time
 from typing import Any, Callable, Iterator, Mapping, Sequence
 
+from . import __version__
 from .app_scope import (
     GHOSTTY_BUNDLE_ID,
     classify_window_category,
@@ -557,6 +558,8 @@ class VoiceInputDaemon:
     ) -> dict[str, Any]:
         summary.setdefault("id", generate_utterance_id())
         summary.setdefault("ts", format_local_iso_ts())
+        summary.setdefault("version", __version__)
+        summary.setdefault("build_id", self.build_id)
         prev_seq = int(self.last_result.get("seq_id") or 0) if self.last_result else 0
         new_seq = int(summary.get("seq_id") or 0)
         if allow_older_seq or not self.last_result or new_seq >= prev_seq:
@@ -566,7 +569,10 @@ class VoiceInputDaemon:
         return snap
 
     def _append_diag(self, summary: Mapping[str, Any]) -> None:
-        append_diag_record(self.runtime_dir, summary)
+        rec = dict(summary)
+        rec.setdefault("version", __version__)
+        rec.setdefault("build_id", self.build_id)
+        append_diag_record(self.runtime_dir, rec)
         self._maybe_rotate_daemon_log()
         self._maybe_prune_failed_audio()
 
@@ -3363,6 +3369,8 @@ class VoiceInputDaemon:
                     archive_sink=self._register_archive_thread,
                     creds=self.creds,
                     stop_evt=self._stop_evt,
+                    version=__version__,
+                    build_id=self.build_id,
                 ),
                 general_history=self.general_history,
                 refiner_provider=self.cfg.refiner.provider,
@@ -4257,6 +4265,9 @@ class VoiceInputDaemon:
             if self._stop_evt.is_set() or sig_stop.is_set():
                 return
             srv.bind(str(self.sock_path)); os.chmod(self.sock_path, 0o600); srv.listen(8); srv.settimeout(0.3)
+            self._log_info(
+                f"daemon ready pid={os.getpid()} version={__version__} build_id={self.build_id}"
+            )
             if (
                 self.cfg.refiner.provider.strip().lower() == "auto"
                 and self.resolved_refiner_provider == "off"

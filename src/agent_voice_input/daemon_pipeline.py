@@ -14,6 +14,7 @@ import threading
 import time
 from typing import Any, Callable, Mapping, Sequence
 
+from . import __version__
 from ._remote_probe import _is_broad_or_unsafe_workspace_dir
 from .app_scope import (
     classify_window_category,
@@ -57,6 +58,7 @@ from .control_ipc import (
     _has_window_fields,
     _parse_optional_timeout_sec,
     _resolve_control_origin_window,
+    compute_package_build_id,
     format_local_iso_ts,
     generate_utterance_id,
 )
@@ -1224,8 +1226,10 @@ def _build_transcript_archive_record(
     env: Mapping[str, str] | None = None,
     cfg: Config | None = None,
     extra_secrets: Sequence[str] = (),
+    version: str | None = None,
+    build_id: str | None = None,
 ) -> dict[str, Any]:
-    """Build the canonical 14-field flat transcript record (strictly zero context/hotwords/secrets)."""
+    """Build the canonical 16-field flat transcript record (strictly zero context/hotwords/secrets)."""
     asr_res = res.asr
     ref_res = res.refined
     asr_provider = (asr_res.provider if asr_res else "").strip()
@@ -1263,6 +1267,9 @@ def _build_transcript_archive_record(
         res, eff_mode, env=env, cfg=cfg, extra_secrets=extra_secrets
     )
 
+    eff_version = __version__ if version is None else version
+    eff_build_id = compute_package_build_id() if build_id is None else build_id
+
     return {
         "id": utterance_id,
         "ts": ts_iso,
@@ -1278,6 +1285,8 @@ def _build_transcript_archive_record(
         "draft": draft,
         "final": res.final_text.strip(),
         "audio_file": None,
+        "version": eff_version,
+        "build_id": eff_build_id,
     }
 
 
@@ -1294,6 +1303,8 @@ def _maybe_spawn_utterance_archive(
     stop_evt: threading.Event | None = None,
     transcode_timeout_sec: float | None = None,
     shutdown_grace_sec: float | None = None,
+    version: str | None = None,
+    build_id: str | None = None,
 ) -> threading.Thread | None:
     """Spawn one ordered background archive task (audio first -> transcript JSONL) after delivery."""
     if not (cfg.archive.save_audio or cfg.archive.save_transcripts):
@@ -1329,6 +1340,13 @@ def _maybe_spawn_utterance_archive(
         if cfg.archive.save_transcripts:
             eff_creds = creds if creds is not None else resolve_credentials(cfg, env)
             extra_secrets = tuple(eff_creds.all_secret_values())
+        eff_version = __version__ if version is None else version
+        if build_id is not None:
+            eff_build_id = build_id
+        elif cfg.archive.save_transcripts:
+            eff_build_id = compute_package_build_id()
+        else:
+            eff_build_id = ""
         rec = _build_transcript_archive_record(
             res,
             utterance_id=uid,
@@ -1336,6 +1354,8 @@ def _maybe_spawn_utterance_archive(
             env=env,
             cfg=cfg,
             extra_secrets=extra_secrets,
+            version=eff_version,
+            build_id=eff_build_id,
         )
         if cfg.archive.save_transcripts:
             if rec["draft"] is not None:
@@ -1365,6 +1385,8 @@ def _maybe_spawn_utterance_archive(
             "refiner_fallback": rec["refiner_fallback"],
             "draft": rec["draft"],
             "final": rec["final"],
+            "version": rec["version"],
+            "build_id": rec["build_id"],
             "raw_wav_bytes": arch_bytes,
             "save_audio": bool(cfg.archive.save_audio and audio_dir is not None and arch_bytes),
             "save_transcripts": bool(cfg.archive.save_transcripts and transcripts_dir is not None),
@@ -2298,6 +2320,7 @@ def run_pipeline_once(
     known_cwds_override: Sequence[str] | None = None,
     isolate_refiner_session: bool = False,
     origin_probe: _OriginWindowProbe | None = None,
+    build_id: str | None = None,
 ) -> PipelineResult:
     eff_env = os.environ if env is None else env
     eff_creds = creds or resolve_credentials(cfg, eff_env)
@@ -2523,6 +2546,8 @@ def run_pipeline_once(
                         ONCE_ARCHIVE_TRANSCODE_BUDGET_SEC if archive_sink is None else None
                     ),
                     shutdown_grace_sec=(0.0 if archive_sink is None else None),
+                    version=__version__,
+                    build_id=build_id,
                 )
             return res_done
         except OperationCancelled as cancel_exc:

@@ -1301,7 +1301,7 @@ class TestGrokbotDaemonPipelineAndVerifier(unittest.TestCase):
         )
         self.assertEqual(codex_summary["session_key"], f"codex:{_UUID_B}")
 
-        # 14-field transcript archive compatibility
+        # 16-field transcript archive compatibility
         agent, agent_sid = _extract_transcript_agent_fields(res, "agent")
         self.assertEqual((agent, agent_sid), ("grokbot", _UUID_A))
         rec = _build_transcript_archive_record(
@@ -1311,10 +1311,12 @@ class TestGrokbotDaemonPipelineAndVerifier(unittest.TestCase):
             env={},
             cfg=Config(),
         )
-        self.assertEqual(len(rec), 14)
+        self.assertEqual(len(rec), 16)
         self.assertEqual(rec["mode"], "agent")
         self.assertEqual(rec["agent"], "grokbot")
         self.assertEqual(rec["agent_session_id"], _UUID_A)
+        self.assertTrue(rec["version"])
+        self.assertRegex(rec["build_id"], r"^[0-9a-f]{12}$")
 
         # Unpromoted general mode -> agent fields are None
         res_gen = PipelineResult(ok=True, seq_id=3, final_text="hi", mode="general", session=None)

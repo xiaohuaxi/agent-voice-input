@@ -24,6 +24,7 @@ import time
 from typing import Any, Iterable, Mapping, Sequence
 import wave
 
+from . import __version__
 from .config import (
     UTTERANCE_ID_RE,
     AudioConfig,
@@ -1503,6 +1504,8 @@ def run_utterance_archive(
     refiner_fallback: bool,
     draft: str | None,
     final: str,
+    version: str | None = None,
+    build_id: str | None = None,
     raw_wav_bytes: bytes | None = None,
     save_audio: bool = False,
     save_transcripts: bool = False,
@@ -1514,7 +1517,7 @@ def run_utterance_archive(
     shutdown_grace_sec: float = 1.5,
     transcode_timeout_sec: float = 15.0,
 ) -> tuple[Path | None, Path | None]:
-    """Sequentially archive audio (if enabled) and then append the 14-field transcript record (if enabled)."""
+    """Sequentially archive audio (if enabled) and then append the 16-field transcript record (if enabled)."""
     audio_path: Path | None = None
     transcript_path: Path | None = None
     audio_file: str | None = None
@@ -1539,6 +1542,13 @@ def run_utterance_archive(
     if save_transcripts and transcripts_dir is not None:
         try:
             eff_ts_iso = ts_iso or format_local_iso_ts(record_ts)
+            eff_version = __version__ if version is None else version
+            if build_id is None:
+                from .control_ipc import compute_package_build_id
+
+                eff_build_id = compute_package_build_id()
+            else:
+                eff_build_id = build_id
             rec = {
                 "id": utterance_id,
                 "ts": eff_ts_iso,
@@ -1554,6 +1564,8 @@ def run_utterance_archive(
                 "draft": draft,
                 "final": final,
                 "audio_file": audio_file,
+                "version": eff_version,
+                "build_id": eff_build_id,
             }
             transcript_path = append_transcript_record(
                 transcripts_dir,

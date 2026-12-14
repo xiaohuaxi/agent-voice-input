@@ -126,9 +126,9 @@ Global Hotkey / CLI IPC (`control.sock`: toggle | rec_start | rec_stop | cancel)
   - `config.toml`, `.env`, `hotwords/personal.txt` (when `init` targets `<app_dir>` and no `.gitignore` exists yet, it creates a default `.gitignore` covering `audio/` and `transcripts/`; external config paths do not create `.gitignore`, and pre-existing user `.gitignore` files are left unmodified).
   - Opt-in `[archive]` (`archive.save_audio` and `archive.save_transcripts` both default `false`, controlled independently):
     - `audio/<id>.mp3` (`audio_max_count=1000`, `0` disables pruning; falls back to `.m4a` / `.wav` if `ffmpeg` or MP3 encoding fails).
-    - `transcripts/YYYY-MM.jsonl` (strict 14-field transcript schema only; details in `docs/architecture/daemon-and-pipeline.md` §5).
+    - `transcripts/YYYY-MM.jsonl` (strict 16-field transcript schema only; details in `docs/architecture/daemon-and-pipeline.md` §5).
 - **Runtime dir** (`get_runtime_dir()` / `AGENT_VOICE_INPUT_RUNTIME_DIR`, `0700`):
-  - `daemon.lock`, `daemon.pid`, `control.sock`, `daemon.log` (+ `.1`), `diag.jsonl` (<=256 KB).
+  - `daemon.lock`, `daemon.pid`, `control.sock`, `daemon.log` (+ `.1`), `diag.jsonl` (<=10 MB).
   - `failed/*.wav` (`0600`, 24h TTL, max 10) for recoverable post-capture errors and in-pipeline cancels.
 
 ### Concurrency, Config & Hard Redlines

@@ -53,7 +53,7 @@ def _render_init_config_toml(
         '# effort = ""\n\n'
         "[archive]\n"
         "# Optional local dictation history under ~/.agent-voice-input/ (0700 dirs, 0600 files; both off by default)\n"
-        "# save_transcripts = false    # Monthly 14-field JSONL in transcripts/YYYY-MM.jsonl\n"
+        "# save_transcripts = false    # Monthly 16-field JSONL in transcripts/YYYY-MM.jsonl\n"
         "# save_audio = false          # 16 kHz 64 kbps MP3 in audio/<id>.mp3 (audio_max_count = 1000; 0 = unlimited)\n"
     )
 

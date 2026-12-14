@@ -34,7 +34,7 @@ from .platform_common import ForegroundWindow
 
 DIAG_FILENAME: str = "diag.jsonl"
 _LEGACY_DIAG_FILENAME: str = "telemetry.jsonl"
-DIAG_MAX_BYTES: int = 256 * 1024
+DIAG_MAX_BYTES: int = 10 * 1024 * 1024
 RECENT_RESULTS_MAXLEN: int = 20
 DAEMON_LOG_FILENAME: str = "daemon.log"
 DAEMON_LOG_BACKUP_FILENAME: str = "daemon.log.1"
@@ -224,7 +224,7 @@ def append_diag_record(
     *,
     max_bytes: int = DIAG_MAX_BYTES,
 ) -> None:
-    """Append one pure-numeric JSON record to ``0600`` ``diag.jsonl`` with atomic >256KB tail truncation."""
+    """Append one JSON record to ``0600`` ``diag.jsonl`` with atomic >10MB tail truncation (retaining ~80%)."""
     try:
         rt = ensure_secure_dir(runtime_dir)
         diag_path = rt / DIAG_FILENAME
@@ -256,7 +256,7 @@ def append_diag_record(
                 st = os.lstat(diag_path)
                 if not stat.S_ISREG(st.st_mode) or st.st_size <= max_bytes:
                     return
-                keep_target = max(1, max_bytes // 2)
+                keep_target = max(1, (max_bytes * 4) // 5)
                 seek_pos = max(0, st.st_size - keep_target)
                 with open(diag_path, "rb") as rf:
                     if seek_pos > 0:
@@ -305,7 +305,7 @@ def read_diag_history(
     *,
     max_scan_bytes: int = DIAG_MAX_BYTES + 65536,
 ) -> list[dict[str, Any]]:
-    """Read up to ``limit`` most recent JSONL records from ``diag.jsonl`` (with read-only legacy fallback)."""
+    """Read up to ``limit`` most recent JSONL records from ``diag.jsonl`` via backward chunked tail scanning."""
     eff_limit = max(0, int(limit))
     if eff_limit <= 0:
         return []
@@ -321,26 +321,46 @@ def read_diag_history(
             st = os.fstat(f.fileno())
             if not stat.S_ISREG(st.st_mode) or st.st_size <= 0:
                 return []
-            seek_pos = max(0, st.st_size - max(4096, int(max_scan_bytes)))
-            if seek_pos > 0:
-                f.seek(seek_pos)
-            raw = f.read()
-        if seek_pos > 0:
-            nl = raw.find(b"\n")
-            if 0 <= nl < len(raw) - 1:
-                raw = raw[nl + 1 :]
-        out: list[dict[str, Any]] = []
-        for raw_ln in raw.splitlines():
-            ln = raw_ln.strip()
-            if not ln:
-                continue
-            try:
-                obj = json.loads(ln.decode("utf-8", errors="replace"))
-            except ValueError:
-                continue
-            if isinstance(obj, dict):
-                out.append(obj)
-        return out[-eff_limit:]
+            eff_max_scan = max(4096, int(max_scan_bytes))
+            min_pos = max(0, st.st_size - eff_max_scan)
+            chunk_size = min(eff_max_scan, max(64 * 1024, eff_limit * 2048))
+            cursor = st.st_size
+            carry = b""
+            collected_rev: list[dict[str, Any]] = []
+            while cursor > min_pos and len(collected_rev) < eff_limit:
+                start = max(min_pos, cursor - chunk_size)
+                # When hitting a non-zero lower bound, include the preceding byte so a
+                # record aligned exactly at min_pos (preceded by '\n') is kept intact.
+                read_start = start - 1 if start == min_pos and start > 0 else start
+                to_read = cursor - read_start
+                f.seek(read_start)
+                buf = f.read(to_read)
+                if not buf:
+                    break
+                combined = buf + carry
+                parts = combined.split(b"\n")
+                if start > 0:
+                    carry = parts[0]
+                    complete_lines = parts[1:]
+                else:
+                    carry = b""
+                    complete_lines = parts
+                for raw_ln in reversed(complete_lines):
+                    ln = raw_ln.strip()
+                    if not ln:
+                        continue
+                    try:
+                        obj = json.loads(ln.decode("utf-8", errors="replace"))
+                    except ValueError:
+                        continue
+                    if isinstance(obj, dict):
+                        collected_rev.append(obj)
+                        if len(collected_rev) >= eff_limit:
+                            break
+                cursor = start
+                chunk_size = min(eff_max_scan, chunk_size * 2)
+        collected_rev.reverse()
+        return collected_rev
     except Exception:
         return []
 

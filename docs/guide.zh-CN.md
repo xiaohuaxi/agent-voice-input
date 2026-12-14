@@ -109,7 +109,7 @@
 - **静音压缩、同渠道重试与可选本地归档（`[audio]`、`max_retries`、`[archive]`）**：
   - `[audio].silence_trim = "balanced" | "conservative" | "off"` 上传前压缩长思考停顿；支持最长 10 分钟口述（超 3 分钟按停顿自动切分）；失败或取消在途任务的录音以 `0600` 暂存于 `failed/`（24h 内最多 10 条）——建议用 `agent-voice-input retry --list` 查看并以 `agent-voice-input retry 1 --dry-run` 无粘贴安全重跑（仍会请求所配云端模型；默认 `retry` 会尝试向当前前台窗口粘贴）。
   - 两阶段默认 `max_retries = 2`（`0..10`），受阶段 `timeout_sec` 与 9 秒建连/TLS 上限约束。
-  - `[archive]` 默认全关（`0700` 目录 / `0600` 文件、受 `.gitignore` 拦截，在 `status`/`doctor`/`start` 中展示 `Archive:` 摘要）：`save_transcripts = true` 按月追加 **14 字段** 纯转录 JSONL（含 ASR 草稿、终稿及向后兼容的 `agent` / `agent_session_id`，在 `general` 模式或旧版 12 字段记录下缺省/`null`，绝不写上下文/热词/凭据）至 `~/.agent-voice-input/transcripts/YYYY-MM.jsonl`；`save_audio = true` 归档有效录音为 `16 kHz` `64 kbps` MP3 至 `~/.agent-voice-input/audio/<id>.mp3`（`audio_max_count = 1000`，`0` 不淘汰）。转录、音频与 `diag.jsonl` 共享短 ID（`YYYYMMDD-HHMMSS-<4hex>`）。
+  - `[archive]` 默认全关（`0700` 目录 / `0600` 文件、受 `.gitignore` 拦截，在 `status`/`doctor`/`start` 中展示 `Archive:` 摘要）：`save_transcripts = true` 按月追加 **16 字段** 纯转录 JSONL（含 ASR 草稿、终稿及向后兼容的 `agent` / `agent_session_id` / `version` / `build_id`，兼容旧版 12/14 字段记录，绝不写上下文/热词/凭据）至 `~/.agent-voice-input/transcripts/YYYY-MM.jsonl`；`save_audio = true` 归档有效录音为 `16 kHz` `64 kbps` MP3 至 `~/.agent-voice-input/audio/<id>.mp3`（`audio_max_count = 1000`，`0` 不淘汰）。转录、音频与 `diag.jsonl` 共享短 ID（`YYYYMMDD-HHMMSS-<4hex>`）。
 
 ### 核心 CLI 覆盖参数
 

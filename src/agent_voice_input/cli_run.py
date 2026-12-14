@@ -123,12 +123,20 @@ def _run_wav_or_live(
     suppress_stdout_on_paste: bool = False,
     force_print: bool = False,
 ) -> int:
+    from . import __version__
     from .config import explain_pipeline_selection, get_runtime_dir, redact_secrets, resolve_credentials
-    from .control_ipc import append_diag_record, format_local_iso_ts, generate_utterance_id
+    from .control_ipc import (
+        append_diag_record,
+        compute_package_build_id,
+        format_local_iso_ts,
+        generate_utterance_id,
+    )
     from .daemon import create_platform
     from .daemon_pipeline import build_pipeline_summary, run_pipeline_once
     from .platform_common import ForegroundWindow
     from .platform_wsl import is_wsl
+
+    pkg_build_id = compute_package_build_id()
 
     if wav_file is not None and not str(wav_file).strip():
         print("error: --file path cannot be empty", file=sys.stderr)
@@ -219,6 +227,7 @@ def _run_wav_or_live(
             res = run_pipeline_once(
                 raw_wav, cfg=cfg, platform=plat, origin_window=win, window_title_override=title,
                 audio_source=src, dry_run=dry_run, runtime_dir=rt_dir, env=env,
+                build_id=pkg_build_id,
             )
         except Exception as exc:
             creds_err = resolve_credentials(cfg, env)
@@ -230,6 +239,8 @@ def _run_wav_or_live(
             err_rec: dict[str, Any] = {
                 "id": generate_utterance_id(),
                 "ts": format_local_iso_ts(),
+                "version": __version__,
+                "build_id": pkg_build_id,
                 "seq_id": 1,
                 "ok": False,
                 "audio_source": src,
@@ -255,6 +266,8 @@ def _run_wav_or_live(
             dry_run=dry_run,
             redact_fn=lambda s: redact_secrets(s, env, cfg=cfg, extra_secrets=creds_ok.all_secret_values()),
         )
+        summary.setdefault("version", __version__)
+        summary.setdefault("build_id", pkg_build_id)
         append_diag_record(rt_dir, summary)
         if not res.ok:
             msg = f"[agent-voice-input] skipped: {res.skipped_reason}"
