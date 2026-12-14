@@ -381,7 +381,7 @@ class TestHotwordsOverflowRecallUnit(unittest.TestCase):
         self.assertEqual(xml_out, "A&amp;B&lt;C&gt; (ASR has misheard as: a&lt;b&amp;c)")
 
     def test_1000_term_overflow_recall_with_full_block0_and_latency(self) -> None:
-        # 1,000 personal entries: first 350 fill Block 0, 351..1000 overflow
+        # 1,000 aliased personal entries: 3,000-char static Block 0 fills well before 350 items; the rest overflow
         entries = [HotwordEntry(f"Term{i:04d}", (f"误听词{i:04d}",)) for i in range(1000)]
         block0, overflow = format_stage2_vocabulary_hints_with_overflow(entries)
         self.assertTrue(block0.startswith('<vocabulary_hints read_only="true">\n'))
@@ -395,7 +395,7 @@ class TestHotwordsOverflowRecallUnit(unittest.TestCase):
         self.assertIn("Term0999 (ASR has misheard as: 误听词0999)", recalled)
         self.assertIn("Term0800 (ASR has misheard as: 误听词0800)", recalled)
         self.assertIn("Term0950", recalled)
-        # Deterministic sub-millisecond/low-ms scan (generous ceiling for slow CI)
+        # Low-millisecond scan for a 1,000-entry overflow pool on typical drafts (generous 200ms ceiling for slow CI)
         self.assertLess(elapsed_ms, 200.0)
 
     def test_unicode_length_changing_lower_preserves_exact_slice_coords(self) -> None:

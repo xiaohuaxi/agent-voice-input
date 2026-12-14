@@ -3649,6 +3649,591 @@ class LocalAgyNarrowGapsA2Tests(unittest.TestCase):
                         f"WSL2 unlocked agy on P must return None, never steal A or reselect Q->C (same_server={same_server}, tag={tag})",
                     )
 
+    def test_short_6_and_7_char_tags_unregistered_proc_storage_and_pane_ambiguity(self) -> None:
+        from agent_voice_input.session_model import SessionState
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            home, rt, rt2, proc = root / "home", root / "rt", root / "rt2", root / "proc"
+            missing_proc = root / "missing_proc"
+            repo_a, repo_b = root / "repo_a", root / "repo_b"
+            for d in (home, rt, rt2, proc, repo_a, repo_b):
+                d.mkdir(parents=True)
+
+            pts_1, pts_2 = root / "pts_1", root / "pts_2"
+            for p, mt in ((pts_1, 3000.0), (pts_2, 3100.0)):
+                p.write_text("", encoding="utf-8")
+                os.utime(p, (mt, mt))
+
+            sid_a = "0196abc1-1111-4111-8111-111111111111"
+            sid_b = "0196abc2-2222-4222-8222-222222222222"
+            jf_a = _write_codex_rollout(home, sid_a, str(repo_a), "session A", mtime=4000.0)
+            jf_b = _write_codex_rollout(home, sid_b, str(repo_b), "session B", mtime=4100.0)
+
+            _write_fake_proc(
+                proc,
+                951,
+                comm="codex",
+                ppid=1,
+                cwd=str(repo_a),
+                cmdline=["codex"],
+                fds={"0": str(pts_1), "3": str(jf_a)},
+            )
+            _write_fake_proc(
+                proc,
+                952,
+                comm="codex",
+                ppid=1,
+                cwd=str(repo_b),
+                cmdline=["codex"],
+                fds={"0": str(pts_2), "3": str(jf_b)},
+            )
+
+            tracker = SessionTracker(
+                home_dir=home,
+                runtime_dir=rt,
+                proc_root=proc,
+                tmux_probe_fn=lambda: TmuxServerSnapshot(),
+            )
+
+            # 1. Unregistered dual live /proc candidates: 6/7-char tags fail closed regardless of activity order;
+            #    8-char tags and full UUID remain unambiguous.
+            for mtime_a, mtime_b in ((4000.0, 4100.0), (4200.0, 4100.0)):
+                os.utime(jf_a, (mtime_a, mtime_a))
+                os.utime(jf_b, (mtime_b, mtime_b))
+                os.utime(pts_1, (mtime_a, mtime_a))
+                os.utime(pts_2, (mtime_b, mtime_b))
+                for title in (
+                    "codex · ~/repo_a [#0196ab]",
+                    "codex · ~/repo_a [#0196abc]",
+                    "~/repo_a [§0196ab]",
+                    "~/repo_a [§0196abc]",
+                ):
+                    self.assertIsNone(
+                        tracker.resolve_session(title),
+                        f"unregistered 6/7-char tag must fail closed for {title}",
+                    )
+                hit_a8 = tracker.resolve_session("codex · ~/repo_a [#0196abc1]")
+                hit_b8 = tracker.resolve_session("codex · ~/repo_b [#0196abc2]")
+                hit_au = tracker.resolve_session(f"codex · {sid_a}")
+                self.assertIsNotNone(hit_a8)
+                self.assertIsNotNone(hit_b8)
+                self.assertIsNotNone(hit_au)
+                assert hit_a8 is not None and hit_b8 is not None and hit_au is not None
+                self.assertEqual(hit_a8.session_id, sid_a)
+                self.assertEqual(hit_b8.session_id, sid_b)
+                self.assertEqual(hit_au.session_id, sid_a)
+
+            # 2. Unregistered storage-only path (no /proc, e.g. macOS): 6/7-char tags fail closed; 8-char works.
+            tracker_no_proc = SessionTracker(
+                home_dir=home,
+                runtime_dir=rt,
+                proc_root=missing_proc,
+                tmux_probe_fn=lambda: TmuxServerSnapshot(),
+            )
+            for title in ("codex [#0196ab]", "codex [#0196abc]"):
+                self.assertIsNone(tracker_no_proc.resolve_session(title))
+            hit_np8 = tracker_no_proc.resolve_session("codex [#0196abc1]")
+            self.assertIsNotNone(hit_np8)
+            assert hit_np8 is not None
+            self.assertEqual(hit_np8.session_id, sid_a)
+
+            # 3. Same SID registered across multiple runtime dirs (rt + rt2): NOT ambiguous for 6/7-char tags.
+            write_session_registry_entry(
+                rt,
+                cli="codex",
+                session_id=sid_a,
+                jsonl_path=str(jf_a),
+                cwd=str(repo_a),
+                tty=str(pts_1),
+                agent_pid=951,
+            )
+            write_session_registry_entry(
+                rt2,
+                cli="codex",
+                session_id=sid_a,
+                jsonl_path=str(jf_a),
+                cwd=str(repo_a),
+                tty=str(pts_1),
+                agent_pid=951,
+            )
+            for tag in ("[#0196ab]", "[#0196abc]"):
+                hint_dup = parse_window_title_hint(f"codex · ~/repo_a {tag}")
+                assert hint_dup is not None
+                amb_dup: list[bool] = []
+                hit_dup, stale_dup = _lookup_in_registry_detailed(
+                    hint_dup, [rt, rt2], home, proc, ambiguous_out=amb_dup
+                )
+                self.assertIsNotNone(hit_dup)
+                assert hit_dup is not None
+                self.assertEqual(hit_dup.match.session_id, sid_a)
+                self.assertFalse(stale_dup)
+                self.assertEqual(amb_dup, [])
+
+            # 4. Tmux pane with TWO colliding live processes inside the same pane: 6/7-char pane tag must fail closed
+            #    (must NOT escape to Stage 2a mtime disambiguation).
+            _write_fake_proc(
+                proc,
+                960,
+                comm="bash",
+                ppid=1,
+                cwd=str(repo_a),
+                cmdline=["bash"],
+                fds={"0": str(pts_1)},
+            )
+            _write_fake_proc(
+                proc,
+                961,
+                comm="codex",
+                ppid=960,
+                cwd=str(repo_a),
+                cmdline=["codex"],
+                fds={"0": str(pts_1), "3": str(jf_a)},
+            )
+            _write_fake_proc(
+                proc,
+                962,
+                comm="codex",
+                ppid=960,
+                cwd=str(repo_a),
+                cmdline=["codex"],
+                fds={"0": str(pts_1), "3": str(jf_b)},
+            )
+            pane_dual = TmuxPaneInfo(
+                "%5", "$0", "@0", True, True, 960, str(pts_1), "/tmp/dual.sock", str(repo_a), "codex [#0196abc]"
+            )
+            # Clear registry so Stage 1a hits _lookup_by_short_prefix against pane_proc_cands
+            for f in (rt / "sessions").glob("*.json"):
+                f.unlink()
+            hit_pane_dual, _ = tracker._resolve_tmux_active_pane_detailed(pane_dual, [rt])
+            self.assertIsNone(hit_pane_dual)
+
+            # 5. Positive control: independent pane positive evidence (single live process in pane) still resolves
+            #    even when global registry has colliding 6-char entries!
+            _write_fake_proc(
+                proc,
+                970,
+                comm="bash",
+                ppid=1,
+                cwd=str(repo_a),
+                cmdline=["bash"],
+                fds={"0": str(pts_1)},
+            )
+            _write_fake_proc(
+                proc,
+                971,
+                comm="codex",
+                ppid=970,
+                cwd=str(repo_a),
+                cmdline=["codex"],
+                fds={"0": str(pts_1), "3": str(jf_a)},
+            )
+            write_session_registry_entry(
+                rt,
+                cli="codex",
+                session_id=sid_a,
+                jsonl_path=str(jf_a),
+                cwd=str(repo_a),
+                tty=str(pts_1),
+                agent_pid=971,
+            )
+            write_session_registry_entry(
+                rt,
+                cli="codex",
+                session_id=sid_b,
+                jsonl_path=str(jf_b),
+                cwd=str(repo_b),
+                tty=str(pts_2),
+                agent_pid=952,
+            )
+            pane_single = TmuxPaneInfo(
+                "%6", "$0", "@0", True, True, 970, str(pts_1), "/tmp/single.sock", str(repo_a), "codex [#0196ab]"
+            )
+            hit_pane_single, _ = tracker._resolve_tmux_active_pane_detailed(pane_single, [rt])
+            self.assertIsNotNone(hit_pane_single)
+            assert hit_pane_single is not None
+            self.assertEqual(hit_pane_single.session_id, sid_a)
+
+            # 6. Cached remote state lookup: 2 cached sessions sharing 6/7-char prefix fail closed; 8-char resolves.
+            st_a = SessionState(
+                session_key=f"remote:box:codex:{sid_a}",
+                cli="codex",
+                session_id=sid_a,
+                jsonl_path="",
+                cwd=str(repo_a),
+                is_remote=True,
+                host_name="box",
+            )
+            st_b = SessionState(
+                session_key=f"remote:box:codex:{sid_b}",
+                cli="codex",
+                session_id=sid_b,
+                jsonl_path="",
+                cwd=str(repo_b),
+                is_remote=True,
+                host_name="box",
+            )
+            tracker._states[st_a.session_key] = st_a
+            tracker._states[st_b.session_key] = st_b
+            self.assertIsNone(
+                tracker._find_cached_remote_state("box", hint=parse_window_title_hint("codex [#0196ab]"))
+            )
+            self.assertIsNone(
+                tracker._find_cached_remote_state("box", hint=parse_window_title_hint("codex [#0196abc]"))
+            )
+            cached_8 = tracker._find_cached_remote_state(
+                "box", hint=parse_window_title_hint("codex [#0196abc1]")
+            )
+            self.assertIsNotNone(cached_8)
+            assert cached_8 is not None
+            self.assertEqual(cached_8.session_id, sid_a)
+
+    def test_local_tmux_same_pane_registry_and_darwin_short_tag_ambiguity(self) -> None:
+        """When a 6/7-char pane title tag is ambiguous in the registry, Stage 1b/2a/2b must block
+        picking by mtime/order if >1 distinct matching (cli, session_id) live inside active_pane
+        (across pane-bound registry + /proc + Darwin fallback), while still recovering when
+        active_pane has a unique positive identity despite global registry ambiguity."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            home, rt, proc = root / "home", root / "rt", root / "proc"
+            missing_proc = root / "missing_proc"
+            repo_a, repo_b = root / "repo_a", root / "repo_b"
+            for d in (home, rt, proc, repo_a, repo_b):
+                d.mkdir(parents=True)
+
+            pts_1, pts_2 = root / "pts_1", root / "pts_2"
+            for p, mt in ((pts_1, 3000.0), (pts_2, 3100.0)):
+                p.write_text("", encoding="utf-8")
+                os.utime(p, (mt, mt))
+
+            sid_a = "0196abc1-1111-4111-8111-111111111111"
+            sid_b = "0196abc2-2222-4222-8222-222222222222"
+            jf_a = _write_codex_rollout(home, sid_a, str(repo_a), "session A", mtime=4000.0)
+            jf_b = _write_codex_rollout(home, sid_b, str(repo_b), "session B", mtime=4200.0)
+
+            # Active pane %5 with TWO live codex processes matching [#0196ab]
+            _write_fake_proc(proc, 960, comm="bash", ppid=1, cwd=str(repo_a), cmdline=["bash"], fds={"0": str(pts_1)})
+            _write_fake_proc(
+                proc, 961, comm="codex", ppid=960, cwd=str(repo_a), cmdline=["codex"], fds={"0": str(pts_1), "3": str(jf_a)}
+            )
+            _write_fake_proc(
+                proc, 962, comm="codex", ppid=960, cwd=str(repo_a), cmdline=["codex"], fds={"0": str(pts_1), "3": str(jf_b)}
+            )
+            # Separate pane %6 with only ONE live codex process (sid_a) + external pane %9 (sid_b)
+            _write_fake_proc(proc, 970, comm="bash", ppid=1, cwd=str(repo_a), cmdline=["bash"], fds={"0": str(pts_1)})
+            _write_fake_proc(
+                proc, 971, comm="codex", ppid=970, cwd=str(repo_a), cmdline=["codex"], fds={"0": str(pts_1), "3": str(jf_a)}
+            )
+            _write_fake_proc(
+                proc, 982, comm="codex", ppid=1, cwd=str(repo_b), cmdline=["codex"], fds={"0": str(pts_2), "3": str(jf_b)}
+            )
+
+            tracker = SessionTracker(
+                home_dir=home,
+                runtime_dir=rt,
+                proc_root=proc,
+                tmux_probe_fn=lambda: TmuxServerSnapshot(),
+            )
+            pane_dual = TmuxPaneInfo(
+                "%5", "$0", "@0", True, True, 960, str(pts_1), "/tmp/dual.sock", str(repo_a), "codex [#0196ab]"
+            )
+
+            # 1. Two colliding registry records both bound to %5 -> Stage 1b AND Stage 2a must both be blocked!
+            write_session_registry_entry(
+                rt,
+                cli="codex",
+                session_id=sid_a,
+                jsonl_path=str(jf_a),
+                cwd=str(repo_a),
+                tty=str(pts_1),
+                tmux_pane="%5",
+                tmux_socket="/tmp/dual.sock",
+                agent_pid=961,
+            )
+            write_session_registry_entry(
+                rt,
+                cli="codex",
+                session_id=sid_b,
+                jsonl_path=str(jf_b),
+                cwd=str(repo_a),
+                tty=str(pts_1),
+                tmux_pane="%5",
+                tmux_socket="/tmp/dual.sock",
+                agent_pid=962,
+            )
+            hit_dual_reg, auth_dual_reg = tracker._resolve_tmux_active_pane_detailed(pane_dual, [rt])
+            self.assertIsNone(hit_dual_reg)
+            self.assertTrue(auth_dual_reg)
+
+            # 2. One registry record bound to %5 (sid_a) + sibling live /proc candidate (sid_b) in %5
+            #    while global registry has sid_b bound elsewhere -> still >1 matching IDs inside %5 -> blocked!
+            write_session_registry_entry(
+                rt,
+                cli="codex",
+                session_id=sid_b,
+                jsonl_path=str(jf_b),
+                cwd=str(repo_b),
+                tty=str(pts_2),
+                tmux_pane="%9",
+                tmux_socket="/tmp/dual.sock",
+                agent_pid=982,
+            )
+            hit_mix, auth_mix = tracker._resolve_tmux_active_pane_detailed(pane_dual, [rt])
+            self.assertIsNone(hit_mix)
+            self.assertTrue(auth_mix)
+
+            # 3. Positive control: global registry ambiguity (%6 -> sid_a, %9 -> sid_b), active pane %6 has
+            #    only ONE matching identity -> recovers sid_a via Stage 1b tmux_registry!
+            for f in (rt / "sessions").glob("*.json"):
+                f.unlink()
+            write_session_registry_entry(
+                rt,
+                cli="codex",
+                session_id=sid_a,
+                jsonl_path=str(jf_a),
+                cwd=str(repo_a),
+                tty=str(pts_1),
+                tmux_pane="%6",
+                tmux_socket="/tmp/single.sock",
+                agent_pid=971,
+            )
+            write_session_registry_entry(
+                rt,
+                cli="codex",
+                session_id=sid_b,
+                jsonl_path=str(jf_b),
+                cwd=str(repo_b),
+                tty=str(pts_2),
+                tmux_pane="%9",
+                tmux_socket="/tmp/single.sock",
+                agent_pid=982,
+            )
+            pane_single = TmuxPaneInfo(
+                "%6", "$0", "@0", True, True, 970, str(pts_1), "/tmp/single.sock", str(repo_a), "codex [#0196ab]"
+            )
+            hit_pos, auth_pos = tracker._resolve_tmux_active_pane_detailed(pane_single, [rt])
+            self.assertFalse(auth_pos)
+            self.assertIsNotNone(hit_pos)
+            assert hit_pos is not None
+            self.assertEqual((hit_pos.session_id, hit_pos.matched_by), (sid_a, "tmux_registry"))
+
+            # 4. Darwin (non-/proc) Stage 2b & Stage 1b+2b:
+            #    4a. Two Darwin agents in active pane matching short tag -> must NOT pick first in loop!
+            #    4b. Global registry ambiguity, single Darwin agent in active pane -> recovers unique session!
+            tracker_darwin = SessionTracker(
+                home_dir=home,
+                runtime_dir=rt,
+                proc_root=missing_proc,
+                tmux_probe_fn=lambda: TmuxServerSnapshot(),
+            )
+            pane_darwin = TmuxPaneInfo(
+                "%7", "$0", "@0", True, True, 800, "/dev/ttys007", "/tmp/d.sock", str(repo_a), "codex [#0196ab]"
+            )
+            match_a = SessionMatch("codex", sid_a, str(jf_a), str(repo_a), "tmux_proc_scan", jsonl_mtime=4000.0)
+            match_b = SessionMatch("codex", sid_b, str(jf_b), str(repo_a), "tmux_proc_scan", jsonl_mtime=4200.0)
+
+            def _fake_find_storage(cli_kind, **kw):
+                del cli_kind
+                pid = kw.get("agent_pid", 0)
+                if pid == 801:
+                    return match_a
+                if pid == 802:
+                    return match_b
+                return None
+
+            with (
+                mock.patch("agent_voice_input.session_ctx._is_pid_alive", return_value=True),
+                mock.patch(
+                    "agent_voice_input.session_ctx._query_pids_open_files_and_cwds",
+                    return_value=({}, {801: str(repo_a), 802: str(repo_a)}),
+                ),
+                mock.patch(
+                    "agent_voice_input.session_ctx._find_storage_session_for_cli",
+                    side_effect=_fake_find_storage,
+                ),
+            ):
+                # 4a: Dual Darwin processes (801 -> sid_a, 802 -> sid_b) in same pane %7 -> blocked!
+                with mock.patch(
+                    "agent_voice_input.session_ctx._list_tty_processes_detailed",
+                    return_value=(
+                        {800, 801, 802},
+                        [(801, "codex"), (802, "codex")],
+                        set(),
+                        {801: 100.0, 802: 101.0},
+                        {801: ["codex"], 802: ["codex"]},
+                        [(801, 800, "codex", 100.0, ["codex"]), (802, 800, "codex", 101.0, ["codex"])],
+                    ),
+                ):
+                    hit_d_dual, auth_d_dual = tracker_darwin._resolve_tmux_active_pane_detailed(pane_darwin, [rt])
+                    self.assertIsNone(hit_d_dual)
+                    self.assertTrue(auth_d_dual)
+
+                # 4b: Global registry ambiguity, single Darwin process (801 -> sid_a) in %7 -> recovers sid_a!
+                with mock.patch(
+                    "agent_voice_input.session_ctx._list_tty_processes_detailed",
+                    return_value=(
+                        {800, 801},
+                        [(801, "codex")],
+                        set(),
+                        {801: 100.0},
+                        {801: ["codex"]},
+                        [(801, 800, "codex", 100.0, ["codex"])],
+                    ),
+                ):
+                    hit_d_one, auth_d_one = tracker_darwin._resolve_tmux_active_pane_detailed(pane_darwin, [rt])
+                    self.assertFalse(auth_d_one)
+                    self.assertIsNotNone(hit_d_one)
+                    assert hit_d_one is not None
+                    self.assertEqual((hit_d_one.session_id, hit_d_one.matched_by), (sid_a, "tmux_proc_scan"))
+
+            # 5. Single STALE/EXITED registry record C (no global registry ambiguity) + dual live
+            #    colliding candidates A & B inside active pane -> MUST block on 6/7-char tags!
+            sid_c = "0196abc3-3333-4333-8333-333333333333"
+            jf_c = _write_codex_rollout(home, sid_c, str(repo_a), "stale session C", mtime=3900.0)
+            for f in (rt / "sessions").glob("*.json"):
+                f.unlink()
+            write_session_registry_entry(
+                rt,
+                cli="codex",
+                session_id=sid_c,
+                jsonl_path=str(jf_c),
+                cwd=str(repo_a),
+                tty=str(pts_1),
+                tmux_pane="%5",
+                tmux_socket="/tmp/dual.sock",
+                agent_pid=99961,  # dead PID -> saw_stale_exited=True, pane_reg_ambiguous=[]
+            )
+            for short_title in ("codex [#0196ab]", "codex [#0196abc]"):
+                pane_stale_dual = TmuxPaneInfo(
+                    "%5", "$0", "@0", True, True, 960, str(pts_1), "/tmp/dual.sock", str(repo_a), short_title
+                )
+                hit_sd, auth_sd = tracker._resolve_tmux_active_pane_detailed(pane_stale_dual, [rt])
+                self.assertIsNone(hit_sd, f"stale reg + dual live pane must block for {short_title}")
+                self.assertTrue(auth_sd)
+
+            # Same check on Darwin (stale single registry record + dual live Darwin agents in %7)
+            with (
+                mock.patch.object(sctx, "_is_pid_alive", side_effect=lambda p: p in (800, 801, 802)),
+                mock.patch.object(sreg, "_is_pid_alive", side_effect=lambda p: p in (800, 801, 802)),
+                mock.patch(
+                    "agent_voice_input.session_ctx._query_pids_open_files_and_cwds",
+                    return_value=({}, {801: str(repo_a), 802: str(repo_a)}),
+                ),
+                mock.patch(
+                    "agent_voice_input.session_ctx._find_storage_session_for_cli",
+                    side_effect=_fake_find_storage,
+                ),
+                mock.patch(
+                    "agent_voice_input.session_ctx._list_tty_processes_detailed",
+                    return_value=(
+                        {800, 801, 802},
+                        [(801, "codex"), (802, "codex")],
+                        set(),
+                        {801: 100.0, 802: 101.0},
+                        {801: ["codex"], 802: ["codex"]},
+                        [(801, 800, "codex", 100.0, ["codex"]), (802, 800, "codex", 101.0, ["codex"])],
+                    ),
+                ),
+            ):
+                hit_d_stale, auth_d_stale = tracker_darwin._resolve_tmux_active_pane_detailed(pane_darwin, [rt])
+                self.assertIsNone(hit_d_stale)
+                self.assertTrue(auth_d_stale)
+
+            # 6. Single VALID live registry record A bound to %5 + unregistered live sibling B in %5
+            #    sharing 6/7-char prefix -> Stage 1a MUST NOT return A early; MUST block (None, True),
+            #    while 8-char tag [#0196abc1] still resolves A cleanly!
+            for f in (rt / "sessions").glob("*.json"):
+                f.unlink()
+            write_session_registry_entry(
+                rt,
+                cli="codex",
+                session_id=sid_a,
+                jsonl_path=str(jf_a),
+                cwd=str(repo_a),
+                tty=str(pts_1),
+                tmux_pane="%5",
+                tmux_socket="/tmp/dual.sock",
+                agent_pid=961,
+            )
+            for short_title in ("codex [#0196ab]", "codex [#0196abc]"):
+                pane_one_reg_dual = TmuxPaneInfo(
+                    "%5", "$0", "@0", True, True, 960, str(pts_1), "/tmp/dual.sock", str(repo_a), short_title
+                )
+                hit_1r, auth_1r = tracker._resolve_tmux_active_pane_detailed(pane_one_reg_dual, [rt])
+                self.assertIsNone(hit_1r, f"single valid reg + sibling live proc must block for {short_title}")
+                self.assertTrue(auth_1r)
+
+            pane_8char = TmuxPaneInfo(
+                "%5", "$0", "@0", True, True, 960, str(pts_1), "/tmp/dual.sock", str(repo_a), "codex [#0196abc1]"
+            )
+            hit_8, auth_8 = tracker._resolve_tmux_active_pane_detailed(pane_8char, [rt])
+            self.assertFalse(auth_8)
+            self.assertIsNotNone(hit_8)
+            assert hit_8 is not None
+            self.assertEqual((hit_8.session_id, hit_8.matched_by), (sid_a, "tmux_registry"))
+
+            # Same single-valid-reg check on Darwin (%7: PID 801 registered):
+            # - Positive control (only PID 801 active) -> Stage 1a valid hit released via tmux_registry
+            # - Dual-candidate check (PID 801 + unregistered colliding sibling PID 802) -> blocked (None, True)
+            for f in (rt / "sessions").glob("*.json"):
+                f.unlink()
+            write_session_registry_entry(
+                rt,
+                cli="codex",
+                session_id=sid_a,
+                jsonl_path=str(jf_a),
+                cwd=str(repo_a),
+                tty="/dev/ttys007",
+                tmux_pane="%7",
+                tmux_socket="/tmp/d.sock",
+                agent_pid=801,
+            )
+            with (
+                mock.patch.object(sctx, "_is_pid_alive", side_effect=lambda p: p in (800, 801, 802)),
+                mock.patch.object(sreg, "_is_pid_alive", side_effect=lambda p: p in (800, 801, 802)),
+                mock.patch(
+                    "agent_voice_input.session_ctx._query_pids_open_files_and_cwds",
+                    return_value=({}, {801: str(repo_a), 802: str(repo_a)}),
+                ),
+                mock.patch(
+                    "agent_voice_input.session_ctx._find_storage_session_for_cli",
+                    side_effect=_fake_find_storage,
+                ),
+            ):
+                with mock.patch(
+                    "agent_voice_input.session_ctx._list_tty_processes_detailed",
+                    return_value=(
+                        {800, 801},
+                        [(801, "codex")],
+                        set(),
+                        {801: 100.0},
+                        {801: ["codex"]},
+                        [(801, 800, "codex", 100.0, ["codex"])],
+                    ),
+                ):
+                    hit_d_only, auth_d_only = tracker_darwin._resolve_tmux_active_pane_detailed(
+                        pane_darwin, [rt]
+                    )
+                    self.assertFalse(auth_d_only)
+                    self.assertIsNotNone(hit_d_only)
+                    assert hit_d_only is not None
+                    self.assertEqual((hit_d_only.session_id, hit_d_only.matched_by), (sid_a, "tmux_registry"))
+
+                with mock.patch(
+                    "agent_voice_input.session_ctx._list_tty_processes_detailed",
+                    return_value=(
+                        {800, 801, 802},
+                        [(801, "codex"), (802, "codex")],
+                        set(),
+                        {801: 100.0, 802: 101.0},
+                        {801: ["codex"], 802: ["codex"]},
+                        [(801, 800, "codex", 100.0, ["codex"]), (802, 800, "codex", 101.0, ["codex"])],
+                    ),
+                ):
+                    hit_d_1r, auth_d_1r = tracker_darwin._resolve_tmux_active_pane_detailed(pane_darwin, [rt])
+                    self.assertIsNone(hit_d_1r)
+                    self.assertTrue(auth_d_1r)
+
 
 if __name__ == "__main__":
     unittest.main()

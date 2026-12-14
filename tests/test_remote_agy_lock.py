@@ -1699,6 +1699,316 @@ class TestRemoteAgySubprocessAndConsumerContract(unittest.TestCase):
             finally:
                 tracker.close()
 
+    def test_short_6_and_7_char_tags_fail_closed_across_remote_registry_proc_storage_and_tmux_pane(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            home, proc_root = root / "home", root / "proc"
+            rt1 = _mk_trusted_runtime_dir(root, "rt1")
+            rt2 = _mk_trusted_runtime_dir(root, "rt2")
+            repo_a, repo_b = root / "repo_a", root / "repo_b"
+            for d in (home, proc_root, repo_a, repo_b):
+                d.mkdir(parents=True, exist_ok=True)
+
+            sid_a = "0196abc1-1111-4111-8111-111111111111"
+            sid_b = "0196abc2-2222-4222-8222-222222222222"
+            jf_a = _write_codex_session(home, sid_a, str(repo_a), [("user", "remote A")])
+            jf_b = _write_codex_session(home, sid_b, str(repo_b), [("user", "remote B")])
+            os.utime(jf_a, (4000.0, 4000.0))
+            os.utime(jf_b, (4100.0, 4100.0))
+
+            _write_fake_proc(proc_root, 301, comm="codex", cwd=str(repo_a), fds={"6": str(jf_a)})
+            _write_fake_proc(proc_root, 302, comm="codex", cwd=str(repo_b), fds={"6": str(jf_b)})
+
+            # 1. Multiple valid SSH registry records sharing 6/7-char prefix: fail closed (never fall through to /proc)
+            _write_trusted_reg(
+                rt1, "codex", sid_a, {"cli": "codex", "session_id": sid_a, "agent_pid": 301, "jsonl_path": str(jf_a)}
+            )
+            _write_trusted_reg(
+                rt1, "codex", sid_b, {"cli": "codex", "session_id": sid_b, "agent_pid": 302, "jsonl_path": str(jf_b)}
+            )
+            for short_tok in ("0196ab", "0196abc"):
+                self.assertIsNone(
+                    _remote_probe._lookup_by_token(short_tok, "codex", True, home, proc_root, (rt1,), {}),
+                    f"multi-valid SSH registry must fail closed for {short_tok}",
+                )
+                self.assertIsNone(
+                    _remote_probe._lookup_by_token(short_tok, None, False, home, proc_root, (rt1,), {}),
+                    f"multi-valid SSH registry (implicit CLI) must fail closed for {short_tok}",
+                )
+            hit_8a = _remote_probe._lookup_by_token("0196abc1", "codex", True, home, proc_root, (rt1,), {})
+            hit_8b = _remote_probe._lookup_by_token("0196abc2", "codex", True, home, proc_root, (rt1,), {})
+            self.assertIsNotNone(hit_8a)
+            self.assertIsNotNone(hit_8b)
+            assert hit_8a is not None and hit_8b is not None
+            self.assertEqual(hit_8a["session_id"], sid_a)
+            self.assertEqual(hit_8b["session_id"], sid_b)
+
+            # 2. Same SID registered across two runtime dirs (rt1 + rt2): NOT ambiguous for 6/7-char tags.
+            for f in (rt1 / "sessions").glob("*.json"):
+                f.unlink()
+            _write_trusted_reg(
+                rt1, "codex", sid_a, {"cli": "codex", "session_id": sid_a, "agent_pid": 301, "jsonl_path": str(jf_a)}
+            )
+            _write_trusted_reg(
+                rt2, "codex", sid_a, {"cli": "codex", "session_id": sid_a, "agent_pid": 301, "jsonl_path": str(jf_a)}
+            )
+            for short_tok in ("0196ab", "0196abc"):
+                hit_dup = _remote_probe._lookup_by_token(short_tok, "codex", True, home, proc_root, (rt1, rt2), {})
+                self.assertIsNotNone(hit_dup, f"same SID across two runtime dirs must resolve for {short_tok}")
+                assert hit_dup is not None
+                self.assertEqual((hit_dup["session_id"], hit_dup["matched_by"]), (sid_a, "remote_registry"))
+
+            # 3. Unregistered remote /proc dual-candidate conflict: 6/7-char fail closed regardless of mtime; 8-char works.
+            for rt_d in (rt1, rt2):
+                for f in (rt_d / "sessions").glob("*.json"):
+                    f.unlink()
+            for mtime_a, mtime_b in ((4000.0, 4100.0), (4200.0, 4100.0)):
+                os.utime(jf_a, (mtime_a, mtime_a))
+                os.utime(jf_b, (mtime_b, mtime_b))
+                for short_tok in ("0196ab", "0196abc"):
+                    self.assertIsNone(
+                        _remote_probe._lookup_by_token(short_tok, "codex", True, home, proc_root, (rt1,), {}),
+                        f"remote /proc dual candidates must fail closed for {short_tok}",
+                    )
+                hit_p8 = _remote_probe._lookup_by_token("0196abc1", "codex", True, home, proc_root, (rt1,), {})
+                self.assertIsNotNone(hit_p8)
+                assert hit_p8 is not None
+                self.assertEqual(hit_p8["session_id"], sid_a)
+
+            # 4. Unregistered remote storage dual-candidate conflict (empty /proc): 6/7-char fail closed; 8-char works.
+            empty_proc = root / "empty_proc"
+            empty_proc.mkdir()
+            for short_tok in ("0196ab", "0196abc"):
+                self.assertIsNone(
+                    _remote_probe._lookup_by_token(short_tok, "codex", True, home, empty_proc, (rt1,), {}),
+                    f"remote storage dual candidates must fail closed for {short_tok}",
+                )
+            hit_s8 = _remote_probe._lookup_by_token("0196abc2", "codex", True, home, empty_proc, (rt1,), {})
+            self.assertIsNotNone(hit_s8)
+            assert hit_s8 is not None
+            self.assertEqual(hit_s8["session_id"], sid_b)
+
+            # 5. Remote tmux pane-internal short-tag conflict: two colliding processes in same pane must NOT pick by mtime.
+            pane_proc = root / "pane_proc"
+            pane_proc.mkdir()
+            _write_fake_proc(pane_proc, 400, comm="bash", ppid=1, cwd=str(repo_a), fds={})
+            _write_fake_proc(pane_proc, 401, comm="codex", ppid=400, cwd=str(repo_a), fds={"6": str(jf_a)})
+            _write_fake_proc(pane_proc, 402, comm="codex", ppid=400, cwd=str(repo_a), fds={"6": str(jf_b)})
+            fake_pane = {
+                "pane_id": "%7",
+                "pane_pid": 400,
+                "cwd": str(repo_a),
+                "pane_title": "codex [#0196abc]",
+            }
+            env = {"HOME": str(home), "AGENT_VOICE_INPUT_RUNTIME_DIR": str(rt1)}
+            with patch.object(_remote_probe, "_probe_remote_tmux_active_pane", return_value=fake_pane):
+                # Pane-title short tag only (no outer token) -> degrades to workspace-only, never picks codex by mtime
+                hit_pt, err_pt = _remote_probe._resolve_remote_session(
+                    {"v": 2, "title": "tmux: repo_a", "cwd_hint": str(repo_a)},
+                    home,
+                    pane_proc,
+                    env,
+                )
+                self.assertEqual(err_pt, "")
+                self.assertIsNotNone(hit_pt)
+                assert hit_pt is not None
+                self.assertEqual(hit_pt["cli"], "workspace")
+
+                # Outer request carries colliding 6-char token NOT in pane_title -> terminates not_found (no escape)
+                hit_ot, err_ot = _remote_probe._resolve_remote_session(
+                    {"v": 2, "token": "0196ab", "cli": "codex", "explicit_cli": True, "cwd_hint": str(repo_a)},
+                    home,
+                    pane_proc,
+                    env,
+                )
+                self.assertIsNone(hit_ot)
+                self.assertEqual(err_ot, "not_found")
+
+                # Pane-bound registry dual-candidate conflict inside %7 -> must genuinely exercise
+                # _lookup_pane_bound_registry_token (not short-circuited by dual /proc FDs)
+                pane_reg_proc = root / "pane_reg_proc"
+                pane_reg_proc.mkdir()
+                _write_fake_proc(pane_reg_proc, 400, comm="bash", ppid=1, cwd=str(repo_a), fds={})
+                _write_fake_proc(pane_reg_proc, 401, comm="codex", ppid=400, cwd=str(repo_a), fds={})
+                _write_fake_proc(pane_reg_proc, 402, comm="codex", ppid=400, cwd=str(repo_a), fds={})
+                _write_trusted_reg(
+                    rt1,
+                    "codex",
+                    sid_a,
+                    {"cli": "codex", "session_id": sid_a, "agent_pid": 401, "jsonl_path": str(jf_a), "tmux_pane": "%7"},
+                )
+                _write_trusted_reg(
+                    rt1,
+                    "codex",
+                    sid_b,
+                    {"cli": "codex", "session_id": sid_b, "agent_pid": 402, "jsonl_path": str(jf_b), "tmux_pane": "%7"},
+                )
+                reg_scan_amb_calls: list[list[bool]] = []
+                orig_scan_reg = _remote_probe._scan_remote_registry_token
+
+                def _spy_scan_reg(*args, **kwargs):
+                    res = orig_scan_reg(*args, **kwargs)
+                    amb = kwargs.get("ambiguous_out")
+                    if amb is not None:
+                        reg_scan_amb_calls.append(list(amb))
+                    return res
+
+                with patch.object(_remote_probe, "_scan_remote_registry_token", side_effect=_spy_scan_reg):
+                    hit_pr, err_pr = _remote_probe._resolve_remote_session(
+                        {"v": 2, "token": "0196ab", "cli": "codex", "explicit_cli": True, "cwd_hint": str(repo_a)},
+                        home,
+                        pane_reg_proc,
+                        env,
+                    )
+                    self.assertIsNone(hit_pr)
+                    self.assertEqual(err_pr, "not_found")
+                    self.assertEqual(reg_scan_amb_calls, [[True]])
+
+                    # Implicit CLI also exercises the may_involve_agy pane-bound registry ambiguity check
+                    reg_scan_amb_calls.clear()
+                    hit_pr_imp, err_pr_imp = _remote_probe._resolve_remote_session(
+                        {"v": 2, "token": "0196ab", "cli": "", "explicit_cli": False, "cwd_hint": str(repo_a)},
+                        home,
+                        pane_reg_proc,
+                        env,
+                    )
+                    self.assertIsNone(hit_pr_imp)
+                    self.assertEqual(err_pr_imp, "not_found")
+                    self.assertEqual(reg_scan_amb_calls, [[True]])
+
+                    # Explicit 8-char token in same registry-only pane resolves exact session via pane registry
+                    hit_pr8, err_pr8 = _remote_probe._resolve_remote_session(
+                        {"v": 2, "token": "0196abc1", "cli": "codex", "explicit_cli": True, "cwd_hint": str(repo_a)},
+                        home,
+                        pane_reg_proc,
+                        env,
+                    )
+                    self.assertEqual(err_pr8, "")
+                    self.assertIsNotNone(hit_pr8)
+                    assert hit_pr8 is not None
+                    self.assertEqual((hit_pr8["cli"], hit_pr8["session_id"]), ("codex", sid_a))
+
+                # Explicit 8-char outer token inside same pane still resolves exact session!
+                hit_ok8, err_ok8 = _remote_probe._resolve_remote_session(
+                    {"v": 2, "token": "0196abc1", "cli": "codex", "explicit_cli": True, "cwd_hint": str(repo_a)},
+                    home,
+                    pane_proc,
+                    env,
+                )
+                self.assertEqual(err_ok8, "")
+                self.assertIsNotNone(hit_ok8)
+                assert hit_ok8 is not None
+                self.assertEqual((hit_ok8["cli"], hit_ok8["session_id"]), ("codex", sid_a))
+
+    def test_ssh_short_tag_storage_scan_does_not_truncate_at_16_and_rejects_cap_hit(self) -> None:
+        """For 6/7-char short tags, storage scan must NOT falsely prove uniqueness when >16 files
+        include filtered subagent transcripts, must reject if scan hits its cap without finishing,
+        and must still resolve unique sessions or 8-char prefixes normally."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            home = root / "home"
+            empty_proc = root / "empty_proc"
+            rt = root / "rt"
+            repo = root / "repo"
+            for d in (home, empty_proc, rt, repo):
+                d.mkdir(parents=True)
+
+            # Codex: 16 newer subagent rollouts (filtered out by source != "cli") + 2 older valid root rollouts
+            sdir = home / ".codex" / "sessions" / "2026" / "04" / "15"
+            sdir.mkdir(parents=True)
+            sid_a = "0196abc1-1111-4111-8111-111111111111"
+            sid_b = "0196abc2-2222-4222-8222-222222222222"
+            jf_a = sdir / f"rollout-2026-04-15T10-00-00-{sid_a}.jsonl"
+            jf_b = sdir / f"rollout-2026-04-15T09-00-00-{sid_b}.jsonl"
+            jf_a.write_text(
+                json.dumps({"type": "session_meta", "payload": {"id": sid_a, "cwd": str(repo), "source": "cli"}}) + "\n",
+                encoding="utf-8",
+            )
+            jf_b.write_text(
+                json.dumps({"type": "session_meta", "payload": {"id": sid_b, "cwd": str(repo), "source": "cli"}}) + "\n",
+                encoding="utf-8",
+            )
+            os.utime(jf_a, (2000.0, 2000.0))
+            os.utime(jf_b, (1900.0, 1900.0))
+            for idx in range(16):
+                sub_sid = f"0196ab{idx:02x}-9999-4999-8999-999999999999"
+                sub_f = sdir / f"rollout-2026-04-15T11-{idx:02d}-00-{sub_sid}.jsonl"
+                sub_f.write_text(
+                    json.dumps(
+                        {"type": "session_meta", "payload": {"id": sub_sid, "cwd": str(repo), "source": {"subagent": "review"}}}
+                    )
+                    + "\n",
+                    encoding="utf-8",
+                )
+                os.utime(sub_f, (3000.0 + idx, 3000.0 + idx))
+
+            # 1. With 16 subagents newer than sid_a and sid_b, old [:16] would have missed sid_b (or both);
+            #    new scan sees both valid root sessions and rejects 6/7-char short tag!
+            self.assertIsNone(_remote_probe._lookup_by_token("0196ab", "codex", True, home, empty_proc, (rt,), {}))
+            self.assertIsNone(_remote_probe._lookup_by_token("0196abc", "codex", True, home, empty_proc, (rt,), {}))
+
+            # 2. Remove sid_b -> 16 filtered subagents + 1 valid root session (17 files total):
+            #    scan finishes completely and proves uniqueness -> resolves sid_a!
+            jf_b.unlink()
+            hit_unique = _remote_probe._lookup_by_token("0196ab", "codex", True, home, empty_proc, (rt,), {})
+            self.assertIsNotNone(hit_unique)
+            assert hit_unique is not None
+            self.assertEqual(hit_unique["session_id"], sid_a)
+
+            # 3. Scan hits _SHORT_TAG_STORAGE_SCAN_LIMIT before scanning all files -> cannot prove uniqueness -> None!
+            #    Place valid root session jf_a inside the top-4 newest files (1 valid + 3 filtered subagents,
+            #    plus remaining uninspected files after index 3) so returning None strictly depends on
+            #    short_scan_truncated protection; 8-char prefix remains unaffected!
+            os.utime(jf_a, (4000.0, 4000.0))
+            with patch.object(_remote_probe, "_SHORT_TAG_STORAGE_SCAN_LIMIT", 4):
+                self.assertIsNone(_remote_probe._lookup_by_token("0196ab", "codex", True, home, empty_proc, (rt,), {}))
+                hit_8 = _remote_probe._lookup_by_token("0196abc1", "codex", True, home, empty_proc, (rt,), {})
+                self.assertIsNotNone(hit_8)
+                assert hit_8 is not None
+                self.assertEqual(hit_8["session_id"], sid_a)
+
+            # 4. Claude sidechain files (>16) + 2 valid root sessions -> rejects 6/7-char; 1 valid -> resolves; cap hit -> None
+            cl_dir = home / ".claude" / "projects" / "proj-a"
+            cl_dir.mkdir(parents=True)
+            csid_a = "0197def1-1111-4111-8111-111111111111"
+            csid_b = "0197def2-2222-4222-8222-222222222222"
+            cf_a = cl_dir / f"{csid_a}.jsonl"
+            cf_b = cl_dir / f"{csid_b}.jsonl"
+            cf_a.write_text(
+                json.dumps({"type": "user", "isSidechain": False, "sessionId": csid_a, "cwd": str(repo), "message": {"role": "user", "content": "hi"}})
+                + "\n",
+                encoding="utf-8",
+            )
+            cf_b.write_text(
+                json.dumps({"type": "user", "isSidechain": False, "sessionId": csid_b, "cwd": str(repo), "message": {"role": "user", "content": "hi"}})
+                + "\n",
+                encoding="utf-8",
+            )
+            os.utime(cf_a, (2000.0, 2000.0))
+            os.utime(cf_b, (1900.0, 1900.0))
+            for idx in range(16):
+                sc_sid = f"0197de{idx:02x}-9999-4999-8999-999999999999"
+                sc_f = cl_dir / f"{sc_sid}.jsonl"
+                sc_f.write_text(
+                    json.dumps({"type": "user", "isSidechain": True, "sessionId": sc_sid, "cwd": str(repo)}) + "\n",
+                    encoding="utf-8",
+                )
+                os.utime(sc_f, (3000.0 + idx, 3000.0 + idx))
+
+            self.assertIsNone(_remote_probe._lookup_by_token("0197de", "claude", True, home, empty_proc, (rt,), {}))
+            cf_b.unlink()
+            hit_cl_unique = _remote_probe._lookup_by_token("0197de", "claude", True, home, empty_proc, (rt,), {})
+            self.assertIsNotNone(hit_cl_unique)
+            assert hit_cl_unique is not None
+            self.assertEqual(hit_cl_unique["session_id"], csid_a)
+            os.utime(cf_a, (4000.0, 4000.0))
+            with patch.object(_remote_probe, "_SHORT_TAG_STORAGE_SCAN_LIMIT", 4):
+                self.assertIsNone(_remote_probe._lookup_by_token("0197de", "claude", True, home, empty_proc, (rt,), {}))
+                hit_cl_8 = _remote_probe._lookup_by_token("0197def1", "claude", True, home, empty_proc, (rt,), {})
+                self.assertIsNotNone(hit_cl_8)
+                assert hit_cl_8 is not None
+                self.assertEqual(hit_cl_8["session_id"], csid_a)
+
 
 if __name__ == "__main__":
     unittest.main()

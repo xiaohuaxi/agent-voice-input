@@ -1238,7 +1238,6 @@ def main(argv: list[str] | None = None) -> int:
             return _cmd_start(args, env, cfg=cfg)
         if args.subcmd == "restart":
             from .cli_run import (
-                _REAL_CMD_STOP,
                 _build_daemon_child_env,
                 _cmd_start,
                 _cmd_stop,
@@ -1286,10 +1285,7 @@ def main(argv: list[str] | None = None) -> int:
                 if rc_busy != 0:
                     return rc_busy
             target_stop_pid = prev_pid if prev_pid is not None else (observed_pids[-1] if observed_pids else None)
-            if target_stop_pid is not None and _cmd_stop is _REAL_CMD_STOP:
-                rc_stop = _cmd_stop(env, quiet=True, expected_pid=target_stop_pid)
-            else:
-                rc_stop = _cmd_stop(env, quiet=True)
+            rc_stop = _cmd_stop(env, quiet=True, expected_pid=target_stop_pid)
             if rc_stop != 0:
                 return rc_stop
             if not _wait_daemon_lock_free(rt_dir_rst, timeout_sec=2.0):

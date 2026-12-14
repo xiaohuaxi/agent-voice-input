@@ -1431,6 +1431,7 @@ def _resolve_stage1_context(
     explicit_mode: str,
     cancel_check: Callable[[], bool] | None,
     cancel_token: CancelToken | None = None,
+    seq_id: int | None = None,
     optional_soft_cap_sec: float = LOCAL_OPTIONAL_CONTEXT_SOFT_CAP_SEC,
     attach_single_hop: bool = False,
     known_cwds_override: Sequence[str] | None = None,
@@ -1486,6 +1487,8 @@ def _resolve_stage1_context(
             }
             if real_tracker:
                 sync_kwargs["optional_deadline"] = stage1_opt_dl
+                if seq_id is not None:
+                    sync_kwargs["seq_id"] = seq_id
             if win.tty_ambiguous or win.ghostty_window_fallback:
                 sync_kwargs["allow_unscoped_fallback"] = False
             st.snap = tracker.sync_session(**sync_kwargs)
@@ -1497,6 +1500,8 @@ def _resolve_stage1_context(
             }
             if real_tracker:
                 ov_kwargs["optional_deadline"] = stage1_opt_dl
+                if seq_id is not None:
+                    ov_kwargs["seq_id"] = seq_id
             st.snap = tracker.sync_session(**ov_kwargs)
         _checkpoint()
         st.remote_vetoed = bool(getattr(tracker, "last_sync_remote_vetoed", False))
@@ -2021,6 +2026,7 @@ def _execute_stage1(
         explicit_mode=explicit_mode,
         cancel_check=cancel_check,
         cancel_token=cancel_token,
+        seq_id=seq_id,
         attach_single_hop=_is_single_hop_asr_provider(eff_asr),
         known_cwds_override=known_cwds_override,
         grokbot_origin_selection=grokbot_origin_sel,

@@ -211,8 +211,9 @@ def _format_term_selection_summary(sel: Mapping[str, Any], *, asr_label: str) ->
             s2_txt = f"Stage 2: IN (#{sel['stage2_rank']}/{sel['stage2_max_items']})"
         else:
             s2_txt = (
-                f"Stage 2: OUT "
-                f"(rank #{sel['priority_rank']}/{sel['total_entries']}, cap {sel['stage2_max_items']})"
+                f"Stage 2: OUT of static block "
+                f"(rank #{sel['priority_rank']}/{sel['total_entries']}, cap {sel['stage2_max_items']}; "
+                "may still be dynamically recalled on draft hit if eligible)"
             )
 
     return f"{sel['term']} [{sel['tier']} #{sel['priority_rank']}]: {s1_txt} | {s2_txt}"
@@ -365,7 +366,10 @@ def _cmd_hotwords(args: argparse.Namespace, cfg: Config, env: dict[str, str]) ->
         for prov in MAINSTREAM_QUOTA_PROVIDERS:
             print(f"    {format_budget_line(provider_budgets[prov], name=prov)}")
 
-        print("\nStage 2 / Single-hop wide vocabulary budget (includes '<-' aliases):")
+        print(
+            "\nStage 2 / Single-hop wide vocabulary budget "
+            "(static block, includes '<-' aliases; two-stage overflow tail-recalled on draft hit):"
+        )
         print(f"  {format_stage2_budget_line(stage2_summary)}")
 
         if diag_warnings:
@@ -473,7 +477,12 @@ def _cmd_hotwords(args: argparse.Namespace, cfg: Config, env: dict[str, str]) ->
                 f"Active ASR quota (agent 70%):    {format_budget_line(active_agent_sim, name=eff_asr)} "
                 f"(dynamic reserve={report['dyn_reserve']} terms)"
             )
-            s2_suffix = " (refiner off)" if report["stage2_status"] == "off" else ""
+            if report["stage2_status"] == "off":
+                s2_suffix = " (refiner off)"
+            elif report["stage2_status"] == "active" and stage2_summary.truncated:
+                s2_suffix = " (static block; overflow tail-recalled on draft hit)"
+            else:
+                s2_suffix = ""
             print(f"Stage 2 budget: {format_stage2_budget_line(stage2_summary)}{s2_suffix}")
             return 0 if chk.ok else 1
 
@@ -822,10 +831,17 @@ def _cmd_hotwords(args: argparse.Namespace, cfg: Config, env: dict[str, str]) ->
                 if sel["both_dropped"]:
                     both_dropped_terms.append(sel["term"])
             if both_dropped_terms:
-                print(
-                    f"Notice: {', '.join(both_dropped_terms)} currently dropped by both Stage 1 and Stage 2 "
-                    "budgets; consider adding with --top or --pin (or trimming earlier entries)."
-                )
+                if report_after["stage2_status"] == "active":
+                    print(
+                        f"Notice: {', '.join(both_dropped_terms)} currently outside Stage 1 and Stage 2 static "
+                        "budgets (may still be dynamically recalled on draft hit if eligible); consider adding "
+                        "with --top or --pin (or trimming earlier entries) for static inclusion."
+                    )
+                else:
+                    print(
+                        f"Notice: {', '.join(both_dropped_terms)} currently dropped by both Stage 1 and Stage 2 "
+                        "budgets; consider adding with --top or --pin (or trimming earlier entries)."
+                    )
     else:
         if edit_res.removed:
             print(f"Removed ({len(edit_res.removed)}):   {', '.join(edit_res.removed)}")
@@ -845,5 +861,10 @@ def _cmd_hotwords(args: argparse.Namespace, cfg: Config, env: dict[str, str]) ->
         if edit_res.not_found:
             print(f"Not found ({len(edit_res.not_found)}): {', '.join(edit_res.not_found)}")
     print(f"Active ASR quota (general 100%): {format_budget_line(active_budget, name=eff_asr)}")
-    print(f"Stage 2 budget: {format_stage2_budget_line(stage2_after)}")
+    s2_after_suffix = (
+        " (static block; overflow tail-recalled on draft hit)"
+        if report_after["stage2_status"] == "active" and stage2_after.truncated
+        else ""
+    )
+    print(f"Stage 2 budget: {format_stage2_budget_line(stage2_after)}{s2_after_suffix}")
     return 0

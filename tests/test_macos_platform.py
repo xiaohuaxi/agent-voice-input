@@ -8722,6 +8722,7 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
                                 self.assertEqual(resolved.tmux_pane, "%2")
                                 self.assertIn("claude [#aaaa1111]", resolved.title)
                                 self.assertFalse(resolved.tmux_title_appended)
+                                self.assertTrue(resolved.origin_drifted)
                                 self.assertTrue(plat.origin_resolution_conflicted(hint, resolved))
 
                                 probe = _OriginWindowProbe(plat, hint, seq_id=seq_id)
@@ -8783,6 +8784,427 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
                                 checked = probe.resolve(2.0)
                                 self.assertFalse(checked.origin_drifted)
                                 payload = f"ok-{app_label}-{case_label}"
+                                out = plat.deliver_text(payload, seq_id=seq_id, origin_window=checked)
+                                self.assertTrue(out.pasted)
+                                self.assertFalse(out.clipboard)
+                                self.assertEqual(out.reason, "tmux")
+                                self.assertEqual(delivered_tmux, [("%1", payload)])
+                        finally:
+                            plat.close()
+
+    def test_dual_sample_pane_switch_empty_and_generic_outer_title_marks_origin_drifted(self) -> None:
+        """Dual-sample tmux pane switch must mark origin_drifted=True directly even when the outer
+        window title is empty or a generic app title (Terminal / iTerm2)."""
+        from agent_voice_input.daemon_pipeline import _OriginWindowProbe
+
+        with tempfile.TemporaryDirectory() as td:
+            active_tty = "/dev/ttys023"
+            env = {
+                "HOME": td,
+                "AGENT_VOICE_INPUT_SWIFTC": "none",
+                "TMUX": "/tmp/env-tmux,123,0",
+                "TMUX_PANE": "%99",
+            }
+            list_clients_out = f"{active_tty}{_TMUX_FIELD_SEP}claude [#aaaa1111]\n"
+            title_matrix = [
+                ("terminal_empty", "at1", "Terminal", APPLE_TERMINAL_BUNDLE_ID, "", ""),
+                ("terminal_generic", "at1", "Terminal", APPLE_TERMINAL_BUNDLE_ID, "Terminal", "Terminal"),
+                ("terminal_generic_empty_live", "at1", "Terminal", APPLE_TERMINAL_BUNDLE_ID, "Terminal", ""),
+                ("iterm2_empty", "it1", "iTerm2", ITERM2_BUNDLE_ID, "", ""),
+                ("iterm2_generic", "it1", "iTerm2", ITERM2_BUNDLE_ID, "iTerm2", "iTerm2"),
+                ("iterm2_generic_empty_live", "it1", "iTerm2", ITERM2_BUNDLE_ID, "iTerm2", ""),
+            ]
+
+            def _make_snap(active_pane_id: str, active_pane_title: str) -> TmuxServerSnapshot:
+                panes = (
+                    TmuxPaneInfo(
+                        pane_id="%1",
+                        session_id="s1",
+                        window_id="@1",
+                        window_active=True,
+                        pane_active=(active_pane_id == "%1"),
+                        pane_pid=711,
+                        pane_tty="/dev/ttys101",
+                        socket_path="/tmp/env-tmux",
+                        current_path=td,
+                        pane_title=active_pane_title if active_pane_id == "%1" else "claude [#aaaa1111]",
+                    ),
+                    TmuxPaneInfo(
+                        pane_id="%2",
+                        session_id="s1",
+                        window_id="@1",
+                        window_active=True,
+                        pane_active=(active_pane_id == "%2"),
+                        pane_pid=712,
+                        pane_tty="/dev/ttys102",
+                        socket_path="/tmp/env-tmux",
+                        current_path=td,
+                        pane_title=active_pane_title if active_pane_id == "%2" else "zsh",
+                    ),
+                )
+                return TmuxServerSnapshot(
+                    clients=(
+                        TmuxClientInfo(
+                            session_id="s1",
+                            window_id="@1",
+                            pane_id=active_pane_id,
+                            activity=200.0,
+                            client_tty=active_tty,
+                            client_pid=702,
+                            focused=True,
+                            socket_path="/tmp/env-tmux",
+                        ),
+                    ),
+                    panes=panes,
+                )
+
+            neg_cases = [
+                ("neg_plain_zsh", "%2", "zsh"),
+                ("neg_empty_pane_title", "%2", ""),
+                ("neg_other_token", "%2", "claude [#bbbb2222]"),
+            ]
+            pos_cases = [
+                ("pos_exact_token", "%1", "claude [#aaaa1111]"),
+                ("pos_same_token_mutated_text", "%1", "claude - busy [#aaaa1111]"),
+            ]
+            seq_id = 100
+            for label, tag, proc, bid, hint_title, live_outer_title in title_matrix:
+                osa_out = _APPLE_SEP.join([tag, "55", active_tty, live_outer_title, "", "1"]) + "\n"
+                hint = ForegroundWindow(
+                    hwnd=55,
+                    process=proc,
+                    title=hint_title,
+                    bundle_id=bid,
+                    pid=600,
+                    ax_trusted=True,
+                    app_instances=1,
+                    raw_ax_title=hint_title,
+                )
+                probe_live = _FrontmostProbeResult(
+                    process=proc,
+                    bundle_id=bid,
+                    title=live_outer_title,
+                    pid=600,
+                    hwnd=55,
+                    from_shim=True,
+                    ax_trusted=True,
+                    app_instances=1,
+                    raw_ax_title=live_outer_title,
+                )
+                for case_label, pane_id, pane_title in neg_cases:
+                    seq_id += 1
+                    with self.subTest(matrix=label, case=case_label):
+                        snap = _make_snap(pane_id, pane_title)
+                        plat = MacOSPlatform(Config(), env=env, cache_dir=Path(td), tmux_probe_fn=lambda s=snap: s)
+                        try:
+                            delivered_tmux: list[tuple[str, str]] = []
+                            copied: list[str] = []
+
+                            def _fake_tmux_deliver(prefix, text, *, target_pane="", **kw):
+                                del prefix, kw
+                                delivered_tmux.append((target_pane, text))
+                                return TmuxBufferDeliveryResult("ok")
+
+                            with (
+                                mock.patch(
+                                    "agent_voice_input.platform_macos._can_automate_bundle_without_prompt",
+                                    return_value=True,
+                                ),
+                                mock.patch.object(plat, "_which", return_value="/usr/bin/osascript"),
+                                mock.patch.object(plat, "_recheck_frontmost_probe", return_value=probe_live),
+                                mock.patch.object(
+                                    plat,
+                                    "_run_osascript",
+                                    return_value=subprocess.CompletedProcess(["osascript"], 0, osa_out, ""),
+                                ),
+                                mock.patch.object(plat, "_resolve_tmux_exe", return_value="/usr/bin/tmux"),
+                                mock.patch(
+                                    "agent_voice_input.platform_macos.subprocess.run",
+                                    return_value=subprocess.CompletedProcess(["tmux"], 0, list_clients_out, ""),
+                                ),
+                                mock.patch.object(plat, "_invoke_tmux_buffer_delivery", side_effect=_fake_tmux_deliver),
+                                mock.patch.object(
+                                    plat,
+                                    "_copy_to_clipboard",
+                                    side_effect=lambda txt, **kw: (copied.append(txt), True)[1],
+                                ),
+                                mock.patch.object(
+                                    plat,
+                                    "_post_cmd_v",
+                                    side_effect=AssertionError("must not Cmd+V on dual-sample conflict"),
+                                ),
+                            ):
+                                resolved = plat.get_foreground_window(hint=hint)
+                                self.assertEqual(resolved.tmux_pane, "%2")
+                                self.assertFalse(resolved.tmux_title_appended)
+                                self.assertTrue(resolved.origin_drifted)
+                                self.assertTrue(plat.origin_resolution_conflicted(hint, resolved))
+
+                                probe = _OriginWindowProbe(plat, hint, seq_id=seq_id)
+                                checked = probe.resolve(2.0)
+                                self.assertTrue(checked.origin_drifted)
+                                payload = f"conflict-{label}-{case_label}"
+                                out = plat.deliver_text(payload, seq_id=seq_id, origin_window=checked)
+                                self.assertFalse(out.pasted)
+                                self.assertTrue(out.clipboard)
+                                self.assertEqual(out.reason, "focus_changed")
+                                self.assertEqual(delivered_tmux, [])
+                                self.assertEqual(copied, [payload])
+                        finally:
+                            plat.close()
+
+                # Positive controls for empty/generic outer titles when live outer title matches hint
+                if hint_title == live_outer_title:
+                    for case_label, pane_id, pane_title in pos_cases:
+                        seq_id += 1
+                        with self.subTest(matrix=label, case=case_label):
+                            snap = _make_snap(pane_id, pane_title)
+                            plat = MacOSPlatform(Config(), env=env, cache_dir=Path(td), tmux_probe_fn=lambda s=snap: s)
+                            try:
+                                delivered_tmux: list[tuple[str, str]] = []
+
+                                def _fake_tmux_deliver(prefix, text, *, target_pane="", **kw):
+                                    del prefix, kw
+                                    delivered_tmux.append((target_pane, text))
+                                    return TmuxBufferDeliveryResult("ok")
+
+                                with (
+                                    mock.patch(
+                                        "agent_voice_input.platform_macos._can_automate_bundle_without_prompt",
+                                        return_value=True,
+                                    ),
+                                    mock.patch.object(plat, "_which", return_value="/usr/bin/osascript"),
+                                    mock.patch.object(plat, "_recheck_frontmost_probe", return_value=probe_live),
+                                    mock.patch.object(
+                                        plat,
+                                        "_run_osascript",
+                                        return_value=subprocess.CompletedProcess(["osascript"], 0, osa_out, ""),
+                                    ),
+                                    mock.patch.object(plat, "_resolve_tmux_exe", return_value="/usr/bin/tmux"),
+                                    mock.patch(
+                                        "agent_voice_input.platform_macos.subprocess.run",
+                                        return_value=subprocess.CompletedProcess(["tmux"], 0, list_clients_out, ""),
+                                    ),
+                                    mock.patch.object(plat, "_invoke_tmux_buffer_delivery", side_effect=_fake_tmux_deliver),
+                                ):
+                                    resolved = plat.get_foreground_window(hint=hint)
+                                    self.assertEqual(resolved.tmux_pane, "%1")
+                                    self.assertTrue(resolved.tmux_title_appended)
+                                    self.assertFalse(resolved.origin_drifted)
+                                    self.assertFalse(plat.origin_resolution_conflicted(hint, resolved))
+
+                                    probe = _OriginWindowProbe(plat, hint, seq_id=seq_id)
+                                    checked = probe.resolve(2.0)
+                                    self.assertFalse(checked.origin_drifted)
+                                    payload = f"ok-{label}-{case_label}"
+                                    out = plat.deliver_text(payload, seq_id=seq_id, origin_window=checked)
+                                    self.assertTrue(out.pasted)
+                                    self.assertFalse(out.clipboard)
+                                    self.assertEqual(out.reason, "tmux")
+                                    self.assertEqual(delivered_tmux, [("%1", payload)])
+                            finally:
+                                plat.close()
+
+    def test_dual_sample_pane_switch_applescript_tagged_tcustom_and_sname_marks_origin_drifted(self) -> None:
+        """When AppleScript tcustom (Terminal) or sname (iTerm2) already carries a session tag,
+        tmux_title_appended is False, yet a pane switch between sample #1 (list-clients) and
+        sample #2 (_probe_tmux_for_paste) to plain zsh / empty / another token MUST still mark
+        origin_drifted=True and block tmux delivery."""
+        from agent_voice_input.daemon_pipeline import _OriginWindowProbe
+
+        with tempfile.TemporaryDirectory() as td:
+            active_tty = "/dev/ttys024"
+            env = {
+                "HOME": td,
+                "AGENT_VOICE_INPUT_SWIFTC": "none",
+                "TMUX": "/tmp/env-tmux,123,0",
+                "TMUX_PANE": "%99",
+            }
+            list_clients_out = f"{active_tty}{_TMUX_FIELD_SEP}claude [#aaaa1111]\n"
+            apps = [
+                ("terminal_tcustom", "at1", "Terminal", APPLE_TERMINAL_BUNDLE_ID, "outer-win", "claude [#aaaa1111]"),
+                ("iterm2_sname", "it1", "iTerm2", ITERM2_BUNDLE_ID, "outer-win", "claude [#aaaa1111]"),
+            ]
+
+            def _make_snap(active_pane_id: str, active_pane_title: str) -> TmuxServerSnapshot:
+                panes = (
+                    TmuxPaneInfo(
+                        pane_id="%1",
+                        session_id="s1",
+                        window_id="@1",
+                        window_active=True,
+                        pane_active=(active_pane_id == "%1"),
+                        pane_pid=711,
+                        pane_tty="/dev/ttys101",
+                        socket_path="/tmp/env-tmux",
+                        current_path=td,
+                        pane_title=active_pane_title if active_pane_id == "%1" else "claude [#aaaa1111]",
+                    ),
+                    TmuxPaneInfo(
+                        pane_id="%2",
+                        session_id="s1",
+                        window_id="@1",
+                        window_active=True,
+                        pane_active=(active_pane_id == "%2"),
+                        pane_pid=712,
+                        pane_tty="/dev/ttys102",
+                        socket_path="/tmp/env-tmux",
+                        current_path=td,
+                        pane_title=active_pane_title if active_pane_id == "%2" else "zsh",
+                    ),
+                )
+                return TmuxServerSnapshot(
+                    clients=(
+                        TmuxClientInfo(
+                            session_id="s1",
+                            window_id="@1",
+                            pane_id=active_pane_id,
+                            activity=200.0,
+                            client_tty=active_tty,
+                            client_pid=702,
+                            focused=True,
+                            socket_path="/tmp/env-tmux",
+                        ),
+                    ),
+                    panes=panes,
+                )
+
+            neg_cases = [
+                ("neg_plain_zsh", "%2", "zsh"),
+                ("neg_empty_pane_title", "%2", ""),
+                ("neg_other_token", "%2", "claude [#bbbb2222]"),
+            ]
+            pos_cases = [
+                ("pos_same_token", "%1", "claude [#aaaa1111]"),
+                ("pos_same_token_mutated", "%1", "claude - busy [#aaaa1111]"),
+            ]
+            seq_id = 200
+            for label, tag, proc, bid, wname, extra_name in apps:
+                osa_out = _APPLE_SEP.join([tag, "55", active_tty, wname, extra_name, "1"]) + "\n"
+                tagged_hint_title = f"{wname} {extra_name}"
+                hint = ForegroundWindow(
+                    hwnd=55,
+                    process=proc,
+                    title=tagged_hint_title,
+                    bundle_id=bid,
+                    pid=600,
+                    ax_trusted=True,
+                    app_instances=1,
+                    raw_ax_title=tagged_hint_title,
+                )
+                probe_live = _FrontmostProbeResult(
+                    process=proc,
+                    bundle_id=bid,
+                    title=wname,
+                    pid=600,
+                    hwnd=55,
+                    from_shim=True,
+                    ax_trusted=True,
+                    app_instances=1,
+                    raw_ax_title=tagged_hint_title,
+                )
+                for case_label, pane_id, pane_title in neg_cases:
+                    seq_id += 1
+                    with self.subTest(app=label, case=case_label):
+                        snap = _make_snap(pane_id, pane_title)
+                        plat = MacOSPlatform(Config(), env=env, cache_dir=Path(td), tmux_probe_fn=lambda s=snap: s)
+                        try:
+                            delivered_tmux: list[tuple[str, str]] = []
+                            copied: list[str] = []
+
+                            def _fake_tmux_deliver(prefix, text, *, target_pane="", **kw):
+                                del prefix, kw
+                                delivered_tmux.append((target_pane, text))
+                                return TmuxBufferDeliveryResult("ok")
+
+                            with (
+                                mock.patch(
+                                    "agent_voice_input.platform_macos._can_automate_bundle_without_prompt",
+                                    return_value=True,
+                                ),
+                                mock.patch.object(plat, "_which", return_value="/usr/bin/osascript"),
+                                mock.patch.object(plat, "_recheck_frontmost_probe", return_value=probe_live),
+                                mock.patch.object(
+                                    plat,
+                                    "_run_osascript",
+                                    return_value=subprocess.CompletedProcess(["osascript"], 0, osa_out, ""),
+                                ),
+                                mock.patch.object(plat, "_resolve_tmux_exe", return_value="/usr/bin/tmux"),
+                                mock.patch(
+                                    "agent_voice_input.platform_macos.subprocess.run",
+                                    return_value=subprocess.CompletedProcess(["tmux"], 0, list_clients_out, ""),
+                                ),
+                                mock.patch.object(plat, "_invoke_tmux_buffer_delivery", side_effect=_fake_tmux_deliver),
+                                mock.patch.object(
+                                    plat,
+                                    "_copy_to_clipboard",
+                                    side_effect=lambda txt, **kw: (copied.append(txt), True)[1],
+                                ),
+                                mock.patch.object(
+                                    plat,
+                                    "_post_cmd_v",
+                                    side_effect=AssertionError("must not Cmd+V on tagged tcustom/sname dual-sample drift"),
+                                ),
+                            ):
+                                resolved = plat.get_foreground_window(hint=hint)
+                                self.assertEqual(resolved.tmux_pane, "%2")
+                                self.assertFalse(resolved.tmux_title_appended)
+                                self.assertTrue(resolved.origin_drifted)
+
+                                probe = _OriginWindowProbe(plat, hint, seq_id=seq_id)
+                                checked = probe.resolve(2.0)
+                                self.assertTrue(checked.origin_drifted)
+                                payload = f"tagged-drift-{label}-{case_label}"
+                                out = plat.deliver_text(payload, seq_id=seq_id, origin_window=checked)
+                                self.assertFalse(out.pasted)
+                                self.assertTrue(out.clipboard)
+                                self.assertEqual(out.reason, "focus_changed")
+                                self.assertEqual(delivered_tmux, [])
+                                self.assertEqual(copied, [payload])
+                        finally:
+                            plat.close()
+
+                for case_label, pane_id, pane_title in pos_cases:
+                    seq_id += 1
+                    with self.subTest(app=label, case=case_label):
+                        snap = _make_snap(pane_id, pane_title)
+                        plat = MacOSPlatform(Config(), env=env, cache_dir=Path(td), tmux_probe_fn=lambda s=snap: s)
+                        try:
+                            delivered_tmux: list[tuple[str, str]] = []
+
+                            def _fake_tmux_deliver(prefix, text, *, target_pane="", **kw):
+                                del prefix, kw
+                                delivered_tmux.append((target_pane, text))
+                                return TmuxBufferDeliveryResult("ok")
+
+                            with (
+                                mock.patch(
+                                    "agent_voice_input.platform_macos._can_automate_bundle_without_prompt",
+                                    return_value=True,
+                                ),
+                                mock.patch.object(plat, "_which", return_value="/usr/bin/osascript"),
+                                mock.patch.object(plat, "_recheck_frontmost_probe", return_value=probe_live),
+                                mock.patch.object(
+                                    plat,
+                                    "_run_osascript",
+                                    return_value=subprocess.CompletedProcess(["osascript"], 0, osa_out, ""),
+                                ),
+                                mock.patch.object(plat, "_resolve_tmux_exe", return_value="/usr/bin/tmux"),
+                                mock.patch(
+                                    "agent_voice_input.platform_macos.subprocess.run",
+                                    return_value=subprocess.CompletedProcess(["tmux"], 0, list_clients_out, ""),
+                                ),
+                                mock.patch.object(plat, "_invoke_tmux_buffer_delivery", side_effect=_fake_tmux_deliver),
+                            ):
+                                resolved = plat.get_foreground_window(hint=hint)
+                                self.assertEqual(resolved.tmux_pane, "%1")
+                                self.assertFalse(resolved.tmux_title_appended)
+                                self.assertFalse(resolved.origin_drifted)
+
+                                probe = _OriginWindowProbe(plat, hint, seq_id=seq_id)
+                                checked = probe.resolve(2.0)
+                                self.assertFalse(checked.origin_drifted)
+                                payload = f"tagged-ok-{label}-{case_label}"
                                 out = plat.deliver_text(payload, seq_id=seq_id, origin_window=checked)
                                 self.assertTrue(out.pasted)
                                 self.assertFalse(out.clipboard)

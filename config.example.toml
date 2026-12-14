@@ -151,7 +151,8 @@ effort = ""
 # Personal hotwords live in ~/.agent-voice-input/hotwords/personal.txt (hot-reloaded).
 # Stage 1 quotas: DashScope 150 terms / 1,800 chars, Doubao 50 terms / 1,000 chars,
 # OpenAI keywords[] 50 terms, OpenRouter keyterms 50 terms, Whisper 35 terms / 353 chars.
-# Stage 2 / single-hop selects up to 350 items / 3,000 chars (!pinned -> aliased -> file order).
+# Stage 2 / single-hop static block selects up to 350 items / 3,000 chars (!pinned -> aliased -> file order);
+# two-stage Stage 2 overflow entries may still be dynamically recalled on ASR draft hit if eligible (up to 16 items / 500 chars).
 # Manage via `agent-voice-input hotwords list|add|remove|check|path`.
 
 

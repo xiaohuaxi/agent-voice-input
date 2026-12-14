@@ -793,15 +793,20 @@ class RestartBusyGuardTests(unittest.TestCase):
             m_start.assert_called_once()
             self.assertEqual(m_start.call_args.kwargs.get("restarted_from_pid"), 111)
 
-    def test_restart_compatible_with_two_arg_mock_cmd_stop_when_prev_pid_present(self) -> None:
+    def test_restart_forwards_expected_pid_to_cmd_stop(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             rt = ensure_secure_dir(Path(td) / "rt")
             (rt / "control.sock").write_text("", encoding="utf-8")
             env = _base_env(td, rt)
-            stop_calls: list[bool] = []
+            stop_calls: list[tuple[bool, int | None]] = []
 
-            def _legacy_two_arg_stop(_env: dict[str, str], quiet: bool = False) -> int:
-                stop_calls.append(quiet)
+            def _recording_stop(
+                _env: dict[str, str],
+                *,
+                quiet: bool = False,
+                expected_pid: int | None = None,
+            ) -> int:
+                stop_calls.append((quiet, expected_pid))
                 return 0
 
             with (
@@ -812,7 +817,7 @@ class RestartBusyGuardTests(unittest.TestCase):
                     return_value=cli_run_mod._MacosGuiPreflight(checked=False),
                 ),
                 mock.patch.object(cli_run_mod, "_linux_desktop_preflight", return_value=None),
-                mock.patch.object(cli_run_mod, "_cmd_stop", new=_legacy_two_arg_stop),
+                mock.patch.object(cli_run_mod, "_cmd_stop", new=_recording_stop),
                 mock.patch.object(cli_run_mod, "_wait_daemon_lock_free", return_value=True),
                 mock.patch.object(cli_run_mod, "_cmd_start", return_value=0) as m_start,
                 mock.patch(
@@ -822,8 +827,30 @@ class RestartBusyGuardTests(unittest.TestCase):
             ):
                 rc = cli_mod.main(["restart"])
             self.assertEqual(rc, 0)
-            self.assertEqual(stop_calls, [True])
+            self.assertEqual(stop_calls, [(True, 111)])
             m_start.assert_called_once()
+            self.assertEqual(m_start.call_args.kwargs.get("restarted_from_pid"), 111)
+
+            # When no running daemon exists, expected_pid=None is passed directly.
+            (rt / "control.sock").unlink()
+            stop_calls.clear()
+            with (
+                mock.patch.dict(os.environ, env, clear=True),
+                mock.patch.object(
+                    cli_run_mod,
+                    "_macos_gui_preflight",
+                    return_value=cli_run_mod._MacosGuiPreflight(checked=False),
+                ),
+                mock.patch.object(cli_run_mod, "_linux_desktop_preflight", return_value=None),
+                mock.patch.object(cli_run_mod, "_cmd_stop", new=_recording_stop),
+                mock.patch.object(cli_run_mod, "_wait_daemon_lock_free", return_value=True),
+                mock.patch.object(cli_run_mod, "_cmd_start", return_value=0) as m_start2,
+            ):
+                rc2 = cli_mod.main(["restart"])
+            self.assertEqual(rc2, 0)
+            self.assertEqual(stop_calls, [(True, None)])
+            m_start2.assert_called_once()
+            self.assertIsNone(m_start2.call_args.kwargs.get("restarted_from_pid"))
 
     def test_p1_unresponsive_lock_holder_pid_change_during_wait_aborts_immediately(self) -> None:
         with tempfile.TemporaryDirectory() as td:

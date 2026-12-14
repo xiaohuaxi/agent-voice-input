@@ -1375,7 +1375,7 @@ sys.exit(p.returncode)
                 ctl_file.write_text(json.dumps({"sleep_sec": 0.01, "mode": "ok"}), encoding="utf-8")
                 self.assertTrue(
                     tracker.prefetch_remote_session(
-                        f"claude [#{rem_sid[:8]}] [@devbox]", seq_id=99
+                        f"claude [#{rem_sid[:8]}] [@devbox]", seq_id=1
                     )
                 )
                 ho_deadline = time.monotonic() + 2.5
@@ -2797,6 +2797,456 @@ sys.exit(p.returncode)
                     _validate_probe_response_schema(
                         {"ok": True, "cli": "claude", "session_id": bad_sid, "turns": []}
                     )
+
+    def test_short_tag_remote_cache_ambiguity_skips_prior_prefetch_but_keeps_same_turn_prefetch(self) -> None:
+        """When a 6/7-char short tag collides across multiple cached remote sessions on the same host,
+        sync_session MUST NOT reuse a stale/prior completed prefetch, while a fresh same-turn
+        prefetch_remote_session + sync_session pair still consumes its own prefetched result."""
+        from agent_voice_input.session_model import SessionState
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            home, rt, empty_proc = root / "home", root / "rt", root / "empty_proc"
+            for d in (home, rt, empty_proc):
+                d.mkdir(parents=True)
+
+            sid_a = "0196abc1-1111-4111-8111-111111111111"
+            sid_b = "0196abc2-2222-4222-8222-222222222222"
+            rem_cfg = RemoteConfig(
+                timeout_ms=1500,
+                hosts=(RemoteHostConfig(name="devbox", ssh_target="devbox"),),
+            )
+            fake_clock = [1000.0]
+            mgr = RemoteSshManager(rem_cfg, runtime_dir=rt, clock_fn=lambda: fake_clock[0])
+            tracker = SessionTracker(
+                home_dir=home,
+                runtime_dir=rt,
+                proc_root=empty_proc,
+                remote_cfg=rem_cfg,
+                remote_manager=mgr,
+                tmux_probe_fn=lambda: TmuxServerSnapshot(),
+            )
+
+            probe_calls: list[dict[str, Any]] = []
+            probe_responses: list[dict[str, Any]] = []
+            done_evts: list[threading.Event] = []
+
+            def _fake_probe(
+                _hcfg: RemoteHostConfig,
+                req: Any,
+                *,
+                abort_evt: threading.Event | None = None,
+                timeout_sec: float | None = None,
+            ) -> tuple[dict[str, Any] | None, str, bool, bool]:
+                del abort_evt, timeout_sec
+                probe_calls.append(dict(req))
+                resp = probe_responses.pop(0)
+                if done_evts:
+                    done_evts.pop(0).set()
+                return resp, "", False, False
+
+            mgr._run_ssh_probe_once = _fake_probe  # type: ignore[method-assign]
+            win_title = "codex [#0196ab] [@devbox]"
+
+            def _wait_prefetch_idle() -> None:
+                dl = time.monotonic() + 2.0
+                while time.monotonic() < dl:
+                    with mgr._lock:
+                        if "devbox" not in mgr._inflight:
+                            return
+                    time.sleep(0.01)
+                self.fail("prefetch thread did not settle in time")
+
+            try:
+                # Seed single cached remote session sid_a (unambiguous initially)
+                st_a = SessionState(
+                    session_key=f"remote:devbox:codex:{sid_a}",
+                    cli="codex",
+                    session_id=sid_a,
+                    jsonl_path="",
+                    cwd="/srv/repo_a",
+                    is_remote=True,
+                    host_name="devbox",
+                    remote_etag="etag-a",
+                )
+                tracker._states[st_a.session_key] = st_a
+
+                # Case 0: Pre-ambiguity -> post-prefetch ambiguity transition on a 6-char short tag:
+                #         At prefetch start only sid_a is cached (unambiguous); prefetch returns sid_b
+                #         and inserts it into local cache (now ambiguous). Stable `short-seq:1` key
+                #         prevents cache_key drift so same-turn sync_session still consumes its own prefetch!
+                probe_responses.append(
+                    {
+                        "ok": True,
+                        "cli": "codex",
+                        "session_id": sid_b,
+                        "cwd": "/srv/repo_b",
+                        "etag": "etag-b0",
+                        "turns": [["user", "transition turn B"]],
+                    }
+                )
+                self.assertTrue(tracker.prefetch_remote_session(win_title, seq_id=1))
+                _wait_prefetch_idle()
+                self.assertEqual(len(probe_calls), 1)
+                self.assertIn(f"remote:devbox:codex:{sid_b}", tracker._states)
+                snap0 = tracker.sync_session(window_title=win_title, seq_id=1)
+                self.assertIsNotNone(snap0)
+                assert snap0 is not None
+                self.assertEqual(snap0.match.session_id, sid_b)
+                self.assertEqual(len(probe_calls), 1)
+
+                # Turn 2: Prefetch completes and remains unconsumed in _completed["devbox"]
+                probe_responses.append(
+                    {
+                        "ok": True,
+                        "cli": "codex",
+                        "session_id": sid_a,
+                        "cwd": "/srv/repo_a",
+                        "etag": "etag-a",
+                        "turns": [["user", "old turn A"]],
+                    }
+                )
+                self.assertTrue(tracker.prefetch_remote_session(win_title, seq_id=2))
+                _wait_prefetch_idle()
+                self.assertEqual(len(probe_calls), 2)
+                self.assertIn("devbox", mgr._completed)
+
+                # Case 1: Direct sync_session without seq_id MUST skip Turn 2's completed prefetch
+                #         and issue a fresh SSH probe (remote now reports not_found -> returns None).
+                probe_responses.append({"ok": False, "error": "not_found"})
+                snap1 = tracker.sync_session(window_title=win_title)
+                self.assertIsNone(snap1)
+                self.assertEqual(len(probe_calls), 3)
+                self.assertEqual(probe_calls[-1]["etag"], "")
+                self.assertEqual(probe_calls[-1]["session_key_hint"], "")
+
+                # Case 2: Same-turn prefetch + sync_session (matching seq_id=3) under ambiguity drops prior
+                #         completed entry, runs one fresh probe, and sync_session consumes its own prefetch!
+                probe_responses.append(
+                    {
+                        "ok": True,
+                        "cli": "codex",
+                        "session_id": sid_b,
+                        "cwd": "/srv/repo_b",
+                        "etag": "etag-b3",
+                        "turns": [["user", "fresh turn B"]],
+                    }
+                )
+                self.assertTrue(tracker.prefetch_remote_session(win_title, seq_id=3))
+                _wait_prefetch_idle()
+                self.assertEqual(len(probe_calls), 4)
+                snap2 = tracker.sync_session(window_title=win_title, seq_id=3)
+                self.assertIsNotNone(snap2)
+                assert snap2 is not None
+                self.assertEqual(snap2.match.session_id, sid_b)
+                # Consumed same-turn prefetch without launching another SSH probe!
+                self.assertEqual(len(probe_calls), 4)
+
+                # Case 3: Cancelled ambiguous prefetch (seq_id=4) must NOT be reused by a subsequent sync_session!
+                probe_responses.append(
+                    {
+                        "ok": True,
+                        "cli": "codex",
+                        "session_id": sid_a,
+                        "cwd": "/srv/repo_a",
+                        "etag": "etag-a4",
+                        "turns": [["user", "cancelled turn A"]],
+                    }
+                )
+                self.assertTrue(tracker.prefetch_remote_session(win_title, seq_id=4))
+                _wait_prefetch_idle()
+                self.assertEqual(len(probe_calls), 5)
+                tracker.cancel_remote_prefetch(seq_id=4)
+                probe_responses.append({"ok": False, "error": "not_found"})
+                snap3 = tracker.sync_session(window_title=win_title, seq_id=5)
+                self.assertIsNone(snap3)
+                self.assertEqual(len(probe_calls), 6)
+
+                # Case 4: Interleaved utterances under 6-char short tag:
+                #         Utterance A (seq_id=10) prefetches -> Utterance B (seq_id=11) prefetches (evicting A) ->
+                #         Utterance A (seq_id=10) syncs MUST safely degrade to None WITHOUT re-probing
+                #         (so A cannot get B's active remote session or evict B's completed prefetch),
+                #         while Utterance B (seq_id=11) still consumes its own prefetched sid_b in 0ms!
+                probe_responses.append(
+                    {
+                        "ok": True,
+                        "cli": "codex",
+                        "session_id": sid_a,
+                        "cwd": "/srv/repo_a",
+                        "etag": "etag-a10",
+                        "turns": [["user", "interleaved prefetch A"]],
+                    }
+                )
+                self.assertTrue(tracker.prefetch_remote_session(win_title, seq_id=10))
+                _wait_prefetch_idle()
+                self.assertEqual(len(probe_calls), 7)
+
+                probe_responses.append(
+                    {
+                        "ok": True,
+                        "cli": "codex",
+                        "session_id": sid_b,
+                        "cwd": "/srv/repo_b",
+                        "etag": "etag-b11",
+                        "turns": [["user", "interleaved prefetch B"]],
+                    }
+                )
+                self.assertTrue(tracker.prefetch_remote_session(win_title, seq_id=11))
+                _wait_prefetch_idle()
+                self.assertEqual(len(probe_calls), 8)
+
+                # Queue a trap response returning sid_b (simulating remote now focused on B);
+                # superseded A (seq_id=10) MUST NOT launch a re-probe or consume B!
+                probe_responses.append(
+                    {
+                        "ok": True,
+                        "cli": "codex",
+                        "session_id": sid_b,
+                        "cwd": "/srv/repo_b",
+                        "etag": "etag-b11-trap",
+                        "turns": [["user", "wrong B context leaked to A"]],
+                    }
+                )
+                snap_a = tracker.sync_session(window_title=win_title, seq_id=10)
+                self.assertIsNone(snap_a)
+                self.assertEqual(len(probe_calls), 8)
+                self.assertEqual(len(probe_responses), 1)
+
+                # Utterance B (seq_id=11) still consumes its intact prefetched sid_b in 0ms!
+                snap_b = tracker.sync_session(window_title=win_title, seq_id=11)
+                self.assertIsNotNone(snap_b)
+                assert snap_b is not None
+                self.assertEqual(snap_b.match.session_id, sid_b)
+                self.assertEqual(len(probe_calls), 8)
+                self.assertEqual(len(probe_responses), 1)
+                probe_responses.clear()
+
+                # Case 5: cancel_remote_prefetch() MUST NOT acquire/wait on SessionTracker._lock
+                lock_held = threading.Event()
+                release_lock = threading.Event()
+
+                def _hold_tracker_lock() -> None:
+                    with tracker._lock:
+                        lock_held.set()
+                        release_lock.wait(timeout=3.0)
+
+                holder = threading.Thread(target=_hold_tracker_lock, daemon=True)
+                holder.start()
+                self.assertTrue(lock_held.wait(timeout=1.0))
+                try:
+                    cancel_done = threading.Event()
+
+                    def _do_cancel() -> None:
+                        tracker.cancel_remote_prefetch(seq_id=11)
+                        tracker.cancel_remote_prefetch(seq_id=None)
+                        cancel_done.set()
+
+                    canceller = threading.Thread(target=_do_cancel, daemon=True)
+                    canceller.start()
+                    self.assertTrue(
+                        cancel_done.wait(timeout=0.5),
+                        "cancel_remote_prefetch must not block on SessionTracker._lock",
+                    )
+                    canceller.join(timeout=0.5)
+                finally:
+                    release_lock.set()
+                    holder.join(timeout=1.0)
+            finally:
+                tracker.close()
+
+    def test_out_of_order_stale_prefetch_rejected_without_disrupting_newer_seq(self) -> None:
+        """If utterance B (seq_id=11) enters RemoteSshManager before late utterance A (seq_id=10),
+        A's prefetch_remote_session / start_prefetch MUST be rejected without launching a probe,
+        clearing B's completed entry, or aborting/mutating B's in-flight job; A's sync_session
+        safely degrades to None while B still consumes its own prefetch in 0ms."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            home, rt, empty_proc = root / "home", root / "rt", root / "empty_proc"
+            for d in (home, rt, empty_proc):
+                d.mkdir(parents=True)
+
+            sid_b = "0196abc2-2222-4222-8222-222222222222"
+            hcfg = RemoteHostConfig(name="devbox", ssh_target="devbox")
+            rem_cfg = RemoteConfig(timeout_ms=1500, hosts=(hcfg,))
+            win_title = "codex [#0196ab] [@devbox]"
+
+            def _make_stack() -> tuple[
+                RemoteSshManager,
+                SessionTracker,
+                list[dict[str, Any]],
+                list[dict[str, Any]],
+                threading.Event,
+                threading.Event,
+            ]:
+                mgr = RemoteSshManager(rem_cfg, runtime_dir=rt, clock_fn=lambda: 1000.0)
+                tracker = SessionTracker(
+                    home_dir=home,
+                    runtime_dir=rt,
+                    proc_root=empty_proc,
+                    remote_cfg=rem_cfg,
+                    remote_manager=mgr,
+                    tmux_probe_fn=lambda: TmuxServerSnapshot(),
+                )
+                calls: list[dict[str, Any]] = []
+                resps: list[dict[str, Any]] = []
+                entered = threading.Event()
+                release = threading.Event()
+                release.set()
+
+                def _fake_probe(
+                    _hcfg: RemoteHostConfig,
+                    req: Any,
+                    *,
+                    abort_evt: threading.Event | None = None,
+                    timeout_sec: float | None = None,
+                ) -> tuple[dict[str, Any] | None, str, bool, bool]:
+                    del timeout_sec
+                    calls.append(dict(req))
+                    entered.set()
+                    release.wait(timeout=3.0)
+                    if abort_evt is not None and abort_evt.is_set():
+                        return None, "aborted", False, True
+                    return resps.pop(0), "", False, False
+
+                mgr._run_ssh_probe_once = _fake_probe  # type: ignore[method-assign]
+                return mgr, tracker, calls, resps, entered, release
+
+            def _wait_idle(mgr: RemoteSshManager) -> None:
+                dl = time.monotonic() + 2.0
+                while time.monotonic() < dl:
+                    with mgr._lock:
+                        if "devbox" not in mgr._inflight:
+                            return
+                    time.sleep(0.01)
+                self.fail("prefetch thread did not settle in time")
+
+            b_resp = {
+                "ok": True,
+                "cli": "codex",
+                "session_id": sid_b,
+                "cwd": "/srv/repo_b",
+                "etag": "etag-b11",
+                "turns": [["user", "newer utterance B"]],
+            }
+            trap_resp = {
+                "ok": True,
+                "cli": "codex",
+                "session_id": sid_b,
+                "cwd": "/srv/repo_b",
+                "etag": "etag-b11-trap",
+                "turns": [["user", "trap probe must never run"]],
+            }
+
+            # --- Sub-case 1: B (seq_id=11) already completed when late A (seq_id=10) arrives ---
+            mgr1, tracker1, calls1, resps1, _, _ = _make_stack()
+            try:
+                resps1.append(dict(b_resp))
+                self.assertTrue(tracker1.prefetch_remote_session(win_title, seq_id=11))
+                _wait_idle(mgr1)
+                self.assertEqual(len(calls1), 1)
+                with mgr1._lock:
+                    comp_b = mgr1._completed.get("devbox")
+                self.assertIsNotNone(comp_b)
+                assert comp_b is not None
+                self.assertEqual(comp_b.seq_id, 11)
+
+                resps1.append(dict(trap_resp))
+                # Late A via both tracker.prefetch_remote_session and direct mgr.start_prefetch is rejected
+                self.assertFalse(tracker1.prefetch_remote_session(win_title, seq_id=10))
+                self.assertFalse(
+                    mgr1.start_prefetch(
+                        hcfg,
+                        {"v": 1, "token": "0196ab"},
+                        cache_key=("devbox", "stale-a", 10),
+                        seq_id=10,
+                    )
+                )
+                self.assertEqual(len(calls1), 1)
+                self.assertEqual(len(resps1), 1)
+                with mgr1._lock:
+                    self.assertIs(mgr1._completed.get("devbox"), comp_b)
+
+                # Late A sync_session(seq_id=10) safely degrades to None without re-probing or reading B
+                self.assertIsNone(tracker1.sync_session(window_title=win_title, seq_id=10))
+                self.assertEqual(len(calls1), 1)
+                self.assertEqual(len(resps1), 1)
+
+                # B sync_session(seq_id=11) still consumes its completed prefetch in 0ms
+                snap_b1 = tracker1.sync_session(window_title=win_title, seq_id=11)
+                self.assertIsNotNone(snap_b1)
+                assert snap_b1 is not None
+                self.assertEqual(snap_b1.match.session_id, sid_b)
+                self.assertEqual(len(calls1), 1)
+                self.assertEqual(len(resps1), 1)
+            finally:
+                tracker1.close()
+
+            # --- Sub-case 2: B (seq_id=11) still in-flight when late A (seq_id=10) arrives ---
+            mgr2, tracker2, calls2, resps2, entered2, release2 = _make_stack()
+            try:
+                release2.clear()
+                resps2.append(dict(b_resp))
+                self.assertTrue(tracker2.prefetch_remote_session(win_title, seq_id=11))
+                self.assertTrue(entered2.wait(timeout=2.0))
+                with mgr2._lock:
+                    job_b = mgr2._inflight.get("devbox")
+                self.assertIsNotNone(job_b)
+                assert job_b is not None
+                self.assertEqual(job_b.seq_id, 11)
+
+                resps2.append(dict(trap_resp))
+                # Late A arrives with different cache_key (via tracker) AND same cache_key (direct)
+                self.assertFalse(tracker2.prefetch_remote_session(win_title, seq_id=10))
+                self.assertFalse(
+                    mgr2.start_prefetch(
+                        hcfg,
+                        {"v": 1, "token": "0196ab"},
+                        cache_key=job_b.cache_key,
+                        seq_id=10,
+                    )
+                )
+                with mgr2._lock:
+                    self.assertIs(mgr2._inflight.get("devbox"), job_b)
+                    self.assertFalse(job_b.abort_evt.is_set())
+                    self.assertEqual(job_b.seq_id, 11)
+                self.assertEqual(len(calls2), 1)
+
+                # Late A sync_session(seq_id=10) degrades to None without touching in-flight B
+                self.assertIsNone(tracker2.sync_session(window_title=win_title, seq_id=10))
+                with mgr2._lock:
+                    self.assertIs(mgr2._inflight.get("devbox"), job_b)
+                    self.assertFalse(job_b.abort_evt.is_set())
+                self.assertEqual(len(calls2), 1)
+
+                # Let B finish and verify B consumes its intact prefetch in 0ms
+                release2.set()
+                _wait_idle(mgr2)
+                self.assertFalse(job_b.abort_evt.is_set())
+                snap_b2 = tracker2.sync_session(window_title=win_title, seq_id=11)
+                self.assertIsNotNone(snap_b2)
+                assert snap_b2 is not None
+                self.assertEqual(snap_b2.match.session_id, sid_b)
+                self.assertEqual(len(calls2), 1)
+                self.assertEqual(len(resps2), 1)
+
+                # --- Sub-case 3: Unsequenced (None / 0), same-seq (11), and newer-seq (12) still work ---
+                resps2.clear()
+                for seq_arg, key_tag in ((None, "unseq-none"), (0, "unseq-zero"), (11, "same-seq"), (12, "newer-seq")):
+                    resps2.append(dict(b_resp))
+                    self.assertTrue(
+                        mgr2.start_prefetch(
+                            hcfg,
+                            {"v": 1, "token": "0196ab"},
+                            cache_key=("devbox", key_tag),
+                            seq_id=seq_arg,
+                        ),
+                        f"start_prefetch unexpectedly rejected seq_id={seq_arg!r}",
+                    )
+                    _wait_idle(mgr2)
+                self.assertEqual(len(calls2), 5)
+            finally:
+                release2.set()
+                tracker2.close()
 
 
 if __name__ == "__main__":

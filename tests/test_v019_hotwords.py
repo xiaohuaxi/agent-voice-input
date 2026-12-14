@@ -395,13 +395,15 @@ class TestHotwordsCliV019(unittest.TestCase):
             hw_path.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
             hw_path.write_text("\n".join(f"S{i:03d}" for i in range(352)) + "\n", encoding="utf-8")
 
-            # 1. Plain add at bottom -> dropped by BOTH stages, prints explicit Notice + JSON selection
+            # 1. Plain add at bottom -> outside static budgets (two-stage refiner active -> may recall if eligible)
             rc, out, err = _run_cli(["hotwords", "add", "TailNew", "--config", str(cfg_path)], env)
             self.assertEqual(rc, 0, err)
             self.assertIn("Selection (active route: doubao/", out)
             self.assertIn("Stage 1 (doubao): OUT", out)
-            self.assertIn("Stage 2: OUT", out)
-            self.assertIn("dropped by both Stage 1 and Stage 2", out)
+            self.assertIn("Stage 2: OUT of static block", out)
+            self.assertIn("may still be dynamically recalled on draft hit if eligible", out)
+            self.assertIn("outside Stage 1 and Stage 2 static budgets", out)
+            self.assertIn("(static block; overflow tail-recalled on draft hit)", out)
 
             rc, out, err = _run_cli(["hotwords", "add", "TailJson", "--json", "--config", str(cfg_path)], env)
             self.assertEqual(rc, 0, err)
@@ -811,6 +813,7 @@ class TestHotwordsAuditFixesV019(unittest.TestCase):
             self.assertEqual(rc, 0, err)
             self.assertIn("IN agent 70%", out_t)
             self.assertNotIn("dropped by both Stage 1 and Stage 2", out_t)
+            self.assertNotIn("outside Stage 1 and Stage 2 static budgets", out_t)
 
     def test_p2_2_and_p2_4_check_lookup_raw_line_errors_self_alias_and_non_regular_target(self) -> None:
         with tempfile.TemporaryDirectory() as td:

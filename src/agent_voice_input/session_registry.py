@@ -14,6 +14,7 @@ import uuid
 
 from ._remote_probe import (
     PROC_START_TOLERANCE_SEC,
+    _HEX_PREFIX_RE,
     _classify_interactive_cli,
     _classify_proc_cli,
     _extract_claude_cmdline_sid,
@@ -68,7 +69,6 @@ from .workspace_ctx import (
 
 _REG_SID_RE = re.compile(r"^[0-9a-f]{8}[0-9a-f-]{0,56}$")
 _LOOKUP_TOKEN_RE = re.compile(r"^[0-9a-f]{6}[0-9a-f-]{0,58}$")
-_HEX_PREFIX_RE = re.compile(r"^[0-9a-f]{6,8}$")
 _CTRL_STRIP_RE = re.compile(r"[\x00-\x1f\x7f]")
 
 
@@ -923,8 +923,11 @@ def _lookup_by_short_prefix(
     home: Path,
     proc_root: Path | None,
     proc_candidates: Sequence[SessionMatch],
+    *,
+    ambiguous_out: list[bool] | None = None,
 ) -> SessionMatch | None:
     prefix = hint.session_token.lower()
+    is_short_tag = len(prefix) < 8
     clis = (hint.cli,) if (hint.explicit_cli and hint.cli) else _ordered_clis(hint.cli)
 
     # 1. Prefer live /proc foreground root sessions matching the prefix
@@ -932,6 +935,10 @@ def _lookup_by_short_prefix(
         c for c in proc_candidates if c.session_id.lower().startswith(prefix) and c.cli in clis
     ]
     if proc_hits:
+        if is_short_tag and len({(c.cli, c.session_id.lower()) for c in proc_hits}) > 1:
+            if ambiguous_out is not None:
+                ambiguous_out.append(True)
+            return None
         proc_hits.sort(
             key=lambda c: (
                 1 if c.cli == hint.cli else 0,
@@ -982,6 +989,10 @@ def _lookup_by_short_prefix(
             )
 
     if not dir_hits:
+        return None
+    if is_short_tag and len({(c.cli, c.session_id.lower()) for c in dir_hits}) > 1:
+        if ambiguous_out is not None:
+            ambiguous_out.append(True)
         return None
     dir_hits.sort(key=lambda c: (1 if c.cli == hint.cli else 0, c.jsonl_mtime), reverse=True)
     return dir_hits[0]

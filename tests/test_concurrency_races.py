@@ -1267,7 +1267,7 @@ class TestConcurrencyRaces(unittest.TestCase):
                     force_fail[0] = False
                     _advance_clock(65.0)
                     tracker.prefetch_remote_session(
-                        title, window_process="WindowsTerminal.exe", seq_id=9001
+                        title, window_process="WindowsTerminal.exe", seq_id=0
                     )
 
                     for pidx in range(3):

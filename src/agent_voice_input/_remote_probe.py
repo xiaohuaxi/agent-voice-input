@@ -145,6 +145,8 @@ _VER_ONLY_RE = re.compile(r"^[vV]?[0-9]+(?:\.[0-9]+)*(?:-[A-Za-z0-9.]+)?$")
 _HASH_HEX_RE = re.compile(r"^[0-9a-fA-F]{7,}(?:-[0-9a-fA-F]{4,})+$")
 
 _TOKEN_RE = re.compile(r"^[0-9a-f]{6}[0-9a-f-]{0,58}$")
+_HEX_PREFIX_RE = re.compile(r"^[0-9a-f]{6,8}$")
+_SHORT_TAG_STORAGE_SCAN_LIMIT = 256
 _STRICT_UUID_RE = re.compile(
     r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
 )
@@ -2414,12 +2416,18 @@ def _scan_remote_registry_token(
     pane_id: str = "",
     pane_pids: set[int] | None = None,
     pane_fork_excl: set[str] | None = None,
+    ambiguous_out: list[bool] | None = None,
 ) -> tuple[dict[str, Any] | None, bool, bool, set[int]]:
+    p8 = tok[:8]
+    if not _HEX_PREFIX_RE.match(p8):
+        return None, False, False, set()
+    is_short_tag = len(tok) < 8
     reg_hits: list[tuple[int, int, float, dict[str, Any]]] = []
     agy_blocked = False
     agy_hard_reject = False
     released_pids: set[int] = set()
-    p8 = tok[:8]
+    matched_records: list[tuple[int, int, str, str, dict[str, Any]]] = []
+    distinct_sessions: set[tuple[str, str]] = set()
     for d_idx, rt_dir in enumerate(rt_dirs):
         sdir = rt_dir / "sessions"
         if not _is_trusted_runtime_dir(rt_dir) or not _is_trusted_runtime_dir(sdir):
@@ -2428,28 +2436,47 @@ def _scan_remote_registry_token(
             if not c:
                 continue
             try:
-                files = [sdir / f"{c}-{p8}.json"] if len(tok) >= 8 else sorted(sdir.glob(f"{c}-{tok}*.json"))
+                if len(tok) >= 8:
+                    files = [sdir / f"{c}-{p8}.json"]
+                else:
+                    cli_dash_len = len(c) + 1
+                    files = [
+                        rf
+                        for rf in sorted(sdir.glob(f"{c}-{tok}*.json"))
+                        if _HEX_PREFIX_RE.match(rf.name[cli_dash_len:-5])
+                    ]
             except OSError:
                 continue
             for rf in files:
                 rec = _read_trusted_registry_json(rf)
                 if rec is None or (pane_id and str(rec.get("tmux_pane") or "").strip() != pane_id):
                     continue
+                rec_cli = str(rec.get("cli") or "").strip().lower()
+                if rec_cli and rec_cli != c:
+                    continue
                 sid = str(rec.get("session_id") or "").strip().lower()
                 if not sid or not sid.startswith(tok) or (c == "claude" and pane_fork_excl and sid in pane_fork_excl):
                     continue
-                entry, agy_neg, rel_pid = _validate_remote_registry_entry(
-                    c, sid, rec, home, proc_root, codex_names,
-                    matched_by=matched_by, pane_pids=pane_pids,
-                )
-                if agy_neg:
-                    agy_blocked = True
-                    if agy_neg == "hard_reject":
-                        agy_hard_reject = True
-                    elif rel_pid > 0:
-                        released_pids.add(rel_pid)
-                if entry is not None:
-                    reg_hits.append((-d_idx, -c_rank, entry["pts_mtime"], entry))
+                matched_records.append((d_idx, c_rank, c, sid, rec))
+                distinct_sessions.add((c, sid))
+    if is_short_tag and len(distinct_sessions) > 1:
+        if ambiguous_out is not None:
+            ambiguous_out.append(True)
+        has_agy = any(c == "agy" for c, _ in distinct_sessions)
+        return None, has_agy, has_agy, set()
+    for d_idx, c_rank, c, sid, rec in matched_records:
+        entry, agy_neg, rel_pid = _validate_remote_registry_entry(
+            c, sid, rec, home, proc_root, codex_names,
+            matched_by=matched_by, pane_pids=pane_pids,
+        )
+        if agy_neg:
+            agy_blocked = True
+            if agy_neg == "hard_reject":
+                agy_hard_reject = True
+            elif rel_pid > 0:
+                released_pids.add(rel_pid)
+        if entry is not None:
+            reg_hits.append((-d_idx, -c_rank, entry["pts_mtime"], entry))
     if not reg_hits:
         return None, agy_blocked, agy_hard_reject, released_pids
     reg_hits.sort(key=lambda x: (x[0], x[1], x[2]), reverse=True)
@@ -2466,12 +2493,23 @@ def _lookup_by_token(
     codex_names: Mapping[str, str],
 ) -> dict[str, Any] | None:
     tok = token.lower()
+    is_short_tag = len(tok) < 8
     clis = (cli_hint,) if (explicit_cli and cli_hint) else _ordered_clis(cli_hint)
 
     # 1. Trusted 0600 runtime session registry (valid hits beat negative evidence; fail-closed if none)
+    reg_ambiguous: list[bool] = []
     reg_hit, agy_blocked, _, _ = _scan_remote_registry_token(
-        tok, clis, rt_dirs, home, proc_root, codex_names, matched_by="remote_registry"
+        tok,
+        clis,
+        rt_dirs,
+        home,
+        proc_root,
+        codex_names,
+        matched_by="remote_registry",
+        ambiguous_out=reg_ambiguous,
     )
+    if reg_ambiguous:
+        return None
     if reg_hit is not None:
         return reg_hit
     if agy_blocked:
@@ -2481,8 +2519,10 @@ def _lookup_by_token(
 
     # 2. Live /proc scan matching prefix/UUID
     proc_cands = _scan_proc_candidates(home, proc_root, codex_names=codex_names)
-    proc_hits = [c for c in proc_cands if c["session_id"].startswith(tok) and c["cli"] in clis]
+    proc_hits = [c for c in proc_cands if c["session_id"].lower().startswith(tok) and c["cli"] in clis]
     if proc_hits:
+        if is_short_tag and len({(c["cli"], c["session_id"].lower()) for c in proc_hits}) > 1:
+            return None
         proc_hits.sort(
             key=lambda c: (
                 1 if c["cli"] == cli_hint else 0,
@@ -2497,15 +2537,26 @@ def _lookup_by_token(
 
     # 3. Direct storage lookup by UUID / prefix
     dir_hits: list[dict[str, Any]] = []
+    seen_short_ids: set[tuple[str, str]] = set()
+    short_scan_truncated = False
     for c in clis:
         if c == "codex":
             pat = str(home / ".codex" / "sessions" / "*" / "*" / "*" / f"rollout-*-{tok}*.jsonl")
-            for cf in sorted(glob.glob(pat), key=_safe_mtime, reverse=True)[:16]:
+            raw_files = sorted(glob.glob(pat), key=_safe_mtime, reverse=True)
+            if is_short_tag:
+                if len(raw_files) > _SHORT_TAG_STORAGE_SCAN_LIMIT:
+                    short_scan_truncated = True
+                    scan_files = raw_files[:_SHORT_TAG_STORAGE_SCAN_LIMIT]
+                else:
+                    scan_files = raw_files
+            else:
+                scan_files = raw_files[:16]
+            for cf in scan_files:
                 safe_cf = _resolve_safe_transcript_path("codex", cf, home)
                 if not safe_cf:
                     continue
                 ok_c, sid, mcwd = _read_codex_root_meta(safe_cf)
-                if ok_c and sid and sid.startswith(tok):
+                if ok_c and sid and sid.lower().startswith(tok):
                     dir_hits.append(
                         {
                             "cli": "codex",
@@ -2518,14 +2569,27 @@ def _lookup_by_token(
                             "thread_name": codex_names.get(sid, ""),
                         }
                     )
+                    if is_short_tag:
+                        seen_short_ids.add(("codex", sid.lower()))
+                        if len(seen_short_ids) > 1:
+                            return None
         elif c == "claude":
             pat = str(home / ".claude" / "projects" / "*" / f"{tok}*.jsonl")
-            for clf in sorted(glob.glob(pat), key=_safe_mtime, reverse=True)[:16]:
+            raw_files = sorted(glob.glob(pat), key=_safe_mtime, reverse=True)
+            if is_short_tag:
+                if len(raw_files) > _SHORT_TAG_STORAGE_SCAN_LIMIT:
+                    short_scan_truncated = True
+                    scan_files = raw_files[:_SHORT_TAG_STORAGE_SCAN_LIMIT]
+                else:
+                    scan_files = raw_files
+            else:
+                scan_files = raw_files[:16]
+            for clf in scan_files:
                 safe_clf = _resolve_safe_transcript_path("claude", clf, home)
                 if not safe_clf:
                     continue
                 ok_cl, sid, mcwd = _read_claude_root_meta(safe_clf, allow_empty_or_meta_only=True)
-                if ok_cl and sid and sid.startswith(tok):
+                if ok_cl and sid and sid.lower().startswith(tok):
                     dir_hits.append(
                         {
                             "cli": "claude",
@@ -2538,10 +2602,20 @@ def _lookup_by_token(
                             "thread_name": "",
                         }
                     )
+                    if is_short_tag:
+                        seen_short_ids.add(("claude", sid.lower()))
+                        if len(seen_short_ids) > 1:
+                            return None
         elif c == "agy":
             pdir = home / ".gemini" / "antigravity-cli" / "presence"
             if pdir.is_dir():
-                for lf in pdir.glob(f"{tok}*.lock"):
+                raw_locks = sorted(pdir.glob(f"{tok}*.lock"))
+                if is_short_tag and len(raw_locks) > _SHORT_TAG_STORAGE_SCAN_LIMIT:
+                    short_scan_truncated = True
+                    scan_locks = raw_locks[:_SHORT_TAG_STORAGE_SCAN_LIMIT]
+                else:
+                    scan_locks = raw_locks
+                for lf in scan_locks:
                     cid = lf.stem.lower()
                     if not cid.startswith(tok):
                         continue
@@ -2565,7 +2639,13 @@ def _lookup_by_token(
                                 "thread_name": "",
                             }
                         )
+                        if is_short_tag:
+                            seen_short_ids.add(("agy", cid))
+                            if len(seen_short_ids) > 1:
+                                return None
     if not dir_hits:
+        return None
+    if is_short_tag and (len(seen_short_ids) > 1 or short_scan_truncated):
         return None
     dir_hits.sort(key=lambda c: (1 if c["cli"] == cli_hint else 0, c["jsonl_mtime"]), reverse=True)
     return dir_hits[0]
@@ -4137,7 +4217,13 @@ def _resolve_remote_session(
         )
 
     def _lookup_pane_bound_registry_token(
-        tok: str, cli_hint: str | None, exp_cli: bool, pane_id: str, pane_pids: set[int]
+        tok: str,
+        cli_hint: str | None,
+        exp_cli: bool,
+        pane_id: str,
+        pane_pids: set[int],
+        *,
+        ambiguous_out: list[bool] | None = None,
     ) -> tuple[dict[str, Any] | None, bool, bool, set[int]]:
         if not tok or not pane_id:
             return None, False, False, set()
@@ -4153,6 +4239,7 @@ def _resolve_remote_session(
             tok, clis, rt_dirs, home, proc_root, codex_names,
             matched_by="remote_tmux_title", pane_id=pane_id,
             pane_pids=pane_pids, pane_fork_excl=pane_fork_excl,
+            ambiguous_out=ambiguous_out,
         )
 
     # Check active attached remote tmux pane ONLY when the request is positively bound to it.
@@ -4215,34 +4302,54 @@ def _resolve_remote_session(
             agy_blocked = False
             agy_hard_reject = False
             agy_released_pids: set[int] = set()
+            short_tok_ambiguous = False
             if eff_tok:
                 pane_id_s = str(tmux_pane.get("pane_id") or "")
                 may_involve_agy = (not eff_texp) or (not eff_tcli) or (eff_tcli == "agy")
                 reg_t_hit: dict[str, Any] | None = None
+                reg_t_ambiguous: list[bool] = []
                 if may_involve_agy:
                     reg_t_hit, agy_blocked, agy_hard_reject, agy_released_pids = _lookup_pane_bound_registry_token(
-                        eff_tok, eff_tcli or None, eff_texp, pane_id_s, pane_pids
+                        eff_tok,
+                        eff_tcli or None,
+                        eff_texp,
+                        pane_id_s,
+                        pane_pids,
+                        ambiguous_out=reg_t_ambiguous,
                     )
-                    if reg_t_hit is not None and reg_t_hit["cli"] == "agy":
+                    if reg_t_ambiguous:
+                        short_tok_ambiguous = True
+                    elif reg_t_hit is not None and reg_t_hit["cli"] == "agy":
                         return {**reg_t_hit, "cwd": reg_t_hit["cwd"] or pane_cwd}, ""
-                tok_cands = [
-                    c for c in pane_cands
-                    if c["session_id"].startswith(eff_tok)
-                    and (not eff_texp or not eff_tcli or c["cli"] == eff_tcli)
-                    and not (agy_blocked and c["cli"] == "agy")
-                ]
-                if tok_cands:
-                    tok_cands.sort(
-                        key=lambda c: (1 if (eff_tcli and c["cli"] == eff_tcli) else 0, c["jsonl_mtime"], c["pts_mtime"]),
-                        reverse=True,
-                    )
-                    t_hit = tok_cands[0]
-                    return {**t_hit, "matched_by": "remote_tmux_title", "cwd": t_hit["cwd"] or pane_cwd}, ""
-                if not may_involve_agy:
+                if not short_tok_ambiguous:
+                    tok_cands = [
+                        c for c in pane_cands
+                        if c["session_id"].lower().startswith(eff_tok)
+                        and (not eff_texp or not eff_tcli or c["cli"] == eff_tcli)
+                        and not (agy_blocked and c["cli"] == "agy")
+                    ]
+                    if tok_cands:
+                        if len(eff_tok) < 8 and len({(c["cli"], c["session_id"].lower()) for c in tok_cands}) > 1:
+                            short_tok_ambiguous = True
+                        else:
+                            tok_cands.sort(
+                                key=lambda c: (1 if (eff_tcli and c["cli"] == eff_tcli) else 0, c["jsonl_mtime"], c["pts_mtime"]),
+                                reverse=True,
+                            )
+                            t_hit = tok_cands[0]
+                            return {**t_hit, "matched_by": "remote_tmux_title", "cwd": t_hit["cwd"] or pane_cwd}, ""
+                if not short_tok_ambiguous and not may_involve_agy:
                     reg_t_hit, agy_blocked, agy_hard_reject, agy_released_pids = _lookup_pane_bound_registry_token(
-                        eff_tok, eff_tcli or None, eff_texp, pane_id_s, pane_pids
+                        eff_tok,
+                        eff_tcli or None,
+                        eff_texp,
+                        pane_id_s,
+                        pane_pids,
+                        ambiguous_out=reg_t_ambiguous,
                     )
-                if reg_t_hit is not None:
+                    if reg_t_ambiguous:
+                        short_tok_ambiguous = True
+                if not short_tok_ambiguous and reg_t_hit is not None:
                     return {**reg_t_hit, "cwd": reg_t_hit["cwd"] or pane_cwd}, ""
             if raw_tok:
                 if tok_matches_pane_title:
@@ -4250,16 +4357,16 @@ def _resolve_remote_session(
                     # failed corroboration inside this pane: NEVER return a conflicting sibling
                     # session and NEVER fall back to whole-machine _lookup_by_token.
                     return _make_workspace_fallback(pane_cwd or target_cwd)
-                if agy_blocked:
-                    # Pane-bound agy registry explicitly rejected this outer token (lock released,
-                    # invalid, or owner unverified): terminate instead of escaping to whole-machine lookup.
+                if agy_blocked or short_tok_ambiguous:
+                    # Pane-bound agy registry or short-tag ambiguity explicitly rejected this outer
+                    # token: terminate instead of escaping to whole-machine lookup.
                     return None, "not_found"
                 # Outer request carries an explicit session token that is NOT in pane_title and
                 # NOT corroborated in this pane's descendants/registry: NEVER override with a
                 # conflicting session in this pane; fall through to Tier 1 token lookup.
                 pass
             else:
-                if agy_hard_reject:
+                if agy_hard_reject or short_tok_ambiguous:
                     return _make_workspace_fallback(pane_cwd or target_cwd)
                 if agy_blocked:
                     c0 = pane_cands[0] if len(pane_cands) == 1 else None

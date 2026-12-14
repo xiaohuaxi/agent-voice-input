@@ -1676,6 +1676,3 @@ def _cmd_stop(
         else:
             print(_kv_line("Daemon", "stopped (not running)"))
     return 0
-
-
-_REAL_CMD_STOP = _cmd_stop

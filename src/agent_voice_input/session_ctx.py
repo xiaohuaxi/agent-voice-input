@@ -15,6 +15,7 @@ from bisect import bisect_left, bisect_right
 from collections import OrderedDict
 from dataclasses import dataclass, field, replace
 import hashlib
+import itertools
 import json
 import os
 from pathlib import Path
@@ -572,6 +573,7 @@ class SessionTracker:
         self._pending_prior_ttl_sec: float = DEFAULT_PENDING_PRIOR_TTL_SEC
         self._pending_prior_max_entries: int = DEFAULT_PENDING_PRIOR_MAX_ENTRIES
         self._remote_files_cache: OrderedDict[tuple[str, str], tuple[Any, ...]] = OrderedDict()
+        self._ambiguous_remote_nonce = itertools.count(1)
         self._custom_local_hostnames: tuple[str, ...] | None = (
             tuple(local_hostnames) if local_hostnames is not None else None
         )
@@ -1088,6 +1090,25 @@ class SessionTracker:
         pane_agy_reg_rejected: list[bool] = []
         pane_reg_ambiguous: list[bool] = []
         pane_hint = parse_window_title_hint(active_pane.pane_title)
+        pane_short_token = (
+            pane_hint.session_token.lower()
+            if (
+                pane_hint is not None
+                and not pane_hint.is_full_uuid
+                and len(pane_hint.session_token) < 8
+            )
+            else ""
+        )
+
+        def _matches_pane_short_hint(cand: SessionMatch) -> bool:
+            return bool(
+                pane_short_token
+                and pane_hint is not None
+                and cand.session_id.lower().startswith(pane_short_token)
+                and (not pane_hint.explicit_cli or not pane_hint.cli or cand.cli == pane_hint.cli)
+            )
+
+        stage1a_short_hit: tuple[SessionMatch, str, int] | None = None
         if pane_hint is not None:
             reg_hit, saw_stale_exited = _lookup_in_registry_detailed(
                 pane_hint,
@@ -1119,26 +1140,43 @@ class SessionTracker:
                     )
                 )
                 if not reg_pane_mismatch and _is_live_in_pane(reg_hit.match, reg_hit.agent_pid):
-                    return (
-                        _enrich_from_pane(
-                            reg_hit.match, "tmux_registry", matched_pid=reg_hit.agent_pid
-                        ),
-                        False,
-                    )
-                if reg_hit.match.cli == "agy":
-                    pane_agy_reg_rejected.append(True)
-                saw_stale_exited = True
-            if not saw_stale_exited and not pane_agy_unverified and not pane_reg_ambiguous:
+                    if not pane_short_token:
+                        return (
+                            _enrich_from_pane(
+                                reg_hit.match, "tmux_registry", matched_pid=reg_hit.agent_pid
+                            ),
+                            False,
+                        )
+                    stage1a_short_hit = (reg_hit.match, "tmux_registry", reg_hit.agent_pid)
+                else:
+                    if reg_hit.match.cli == "agy":
+                        pane_agy_reg_rejected.append(True)
+                    saw_stale_exited = True
+            if (
+                stage1a_short_hit is None
+                and not saw_stale_exited
+                and not pane_agy_unverified
+                and not pane_reg_ambiguous
+            ):
                 if pane_hint.is_full_uuid:
                     uuid_hit = _lookup_by_full_uuid(pane_hint, self.home, self.proc_root)
                     if uuid_hit is not None and _is_live_in_pane(uuid_hit):
                         return _enrich_from_pane(uuid_hit, "tmux_pane_title"), False
                 else:
+                    pane_short_ambiguous: list[bool] = []
                     pfx_hit = _lookup_by_short_prefix(
-                        pane_hint, self.home, self.proc_root, pane_proc_cands
+                        pane_hint,
+                        self.home,
+                        self.proc_root,
+                        pane_proc_cands,
+                        ambiguous_out=pane_short_ambiguous,
                     )
-                    if pfx_hit is not None and _is_live_in_pane(pfx_hit):
-                        return _enrich_from_pane(pfx_hit, "tmux_pane_title"), False
+                    if pane_short_ambiguous:
+                        pane_reg_ambiguous.append(True)
+                    elif pfx_hit is not None and _is_live_in_pane(pfx_hit):
+                        if not pane_short_token:
+                            return _enrich_from_pane(pfx_hit, "tmux_pane_title"), False
+                        stage1a_short_hit = (pfx_hit, "tmux_pane_title", 0)
 
         # Stage 1b: Runtime session registry entries bound to active_pane.pane_id
         pane_reg_hits: list[tuple[int, float, SessionMatch, int]] = []
@@ -1180,35 +1218,21 @@ class SessionTracker:
                 continue
             pane_reg_hits.append((-dir_idx, updated_at, cand, agent_pid))
 
-        if pane_reg_hits:
-            pane_reg_hits.sort(key=lambda item: (item[0], item[1]), reverse=True)
-            return (
-                _enrich_from_pane(
-                    pane_reg_hits[0][2], "tmux_registry", matched_pid=pane_reg_hits[0][3]
-                ),
-                False,
-            )
+        short_tag_active = bool(pane_short_token)
+        short_matched_ids: set[tuple[str, str]] = set()
+        darwin_scanned = False
+        darwin_hits: list[tuple[SessionMatch, int]] = []
+        darwin_cwd_by_agent: dict[int, str] = {}
 
-        # Stage 2a: Scoped /proc root-session discovery inside active_pane's process tree ONLY
-        if pane_proc_cands:
-            best = _disambiguate_candidates(
-                pane_proc_cands,
-                active_pane.pane_title or window_title,
-                active_pane.current_path,
-                self.home,
-            )
-            if best is not None:
-                return _enrich_from_pane(best, "tmux_proc_scan"), False
-
-        # Stage 2b: Scoped Darwin (non-/proc) active-pane process + storage discovery via ps/lsof
-        if use_ps and darwin_agents:
-            cwd_by_agent: dict[int, str] = {}
+        def _scan_darwin_agents(*, stop_on_first: bool) -> None:
+            nonlocal darwin_scanned
+            darwin_scanned = True
             for agent_pid, cli_kind in darwin_agents:
                 fmap, cmap = _query_pids_open_files_and_cwds((agent_pid,), None, timeout=2.0)
                 proc_cwd = cmap.get(agent_pid, "")
                 eff_cwd = proc_cwd or pane_cwd
                 if eff_cwd:
-                    cwd_by_agent[agent_pid] = eff_cwd
+                    darwin_cwd_by_agent[agent_pid] = eff_cwd
                 hit = _find_storage_session_for_cli(
                     cli_kind,
                     home=self.home,
@@ -1231,13 +1255,106 @@ class SessionTracker:
                     ),
                 )
                 if hit is not None:
-                    return (
-                        _enrich_from_pane(hit, "tmux_proc_scan", matched_pid=agent_pid),
-                        False,
-                    )
+                    darwin_hits.append((hit, agent_pid))
+                    if short_tag_active and _matches_pane_short_hint(hit):
+                        short_matched_ids.add((hit.cli, hit.session_id.lower()))
+                        if len(short_matched_ids) > 1:
+                            return
+                    if stop_on_first:
+                        return
+
+        if short_tag_active:
+            known_short_pids: set[int] = set()
+            if stage1a_short_hit is not None and _matches_pane_short_hint(stage1a_short_hit[0]):
+                short_matched_ids.add(
+                    (stage1a_short_hit[0].cli, stage1a_short_hit[0].session_id.lower())
+                )
+                if stage1a_short_hit[2] > 0:
+                    known_short_pids.add(stage1a_short_hit[2])
+            for _, _, cand, agent_pid in pane_reg_hits:
+                if _matches_pane_short_hint(cand):
+                    short_matched_ids.add((cand.cli, cand.session_id.lower()))
+                    if agent_pid > 0:
+                        known_short_pids.add(agent_pid)
+            short_matched_ids.update(
+                (c.cli, c.session_id.lower())
+                for c in pane_proc_cands
+                if _matches_pane_short_hint(c)
+            )
+            if (
+                len(short_matched_ids) <= 1
+                and use_ps
+                and darwin_agents
+                and (
+                    not short_matched_ids
+                    or not known_short_pids
+                    or any(pid not in known_short_pids for pid, _ in darwin_agents)
+                )
+            ):
+                _scan_darwin_agents(stop_on_first=False)
+            if len(short_matched_ids) > 1:
+                _emit_pane_evidence(resolved_cwd=pane_cwd)
+                return None, True
+            if stage1a_short_hit is not None:
+                return (
+                    _enrich_from_pane(
+                        stage1a_short_hit[0],
+                        stage1a_short_hit[1],
+                        matched_pid=stage1a_short_hit[2],
+                    ),
+                    False,
+                )
+
+        if pane_reg_hits:
+            pane_reg_hits.sort(
+                key=lambda item: (
+                    1 if (short_tag_active and _matches_pane_short_hint(item[2])) else 0,
+                    item[0],
+                    item[1],
+                ),
+                reverse=True,
+            )
+            return (
+                _enrich_from_pane(
+                    pane_reg_hits[0][2], "tmux_registry", matched_pid=pane_reg_hits[0][3]
+                ),
+                False,
+            )
+
+        # Stage 2a: Scoped /proc root-session discovery inside active_pane's process tree ONLY
+        if pane_proc_cands:
+            eff_proc_cands = pane_proc_cands
+            if short_tag_active and len(short_matched_ids) == 1:
+                short_proc = [c for c in pane_proc_cands if _matches_pane_short_hint(c)]
+                if short_proc:
+                    eff_proc_cands = short_proc
+            best = _disambiguate_candidates(
+                eff_proc_cands,
+                active_pane.pane_title or window_title,
+                active_pane.current_path,
+                self.home,
+            )
+            if best is not None:
+                return _enrich_from_pane(best, "tmux_proc_scan"), False
+
+        # Stage 2b: Scoped Darwin (non-/proc) active-pane process + storage discovery via ps/lsof
+        if use_ps and darwin_agents:
+            if not darwin_scanned:
+                _scan_darwin_agents(stop_on_first=True)
+            if darwin_hits:
+                picked_hit, picked_pid = darwin_hits[0]
+                if short_tag_active and len(short_matched_ids) == 1:
+                    for h, pid in darwin_hits:
+                        if _matches_pane_short_hint(h):
+                            picked_hit, picked_pid = h, pid
+                            break
+                return (
+                    _enrich_from_pane(picked_hit, "tmux_proc_scan", matched_pid=picked_pid),
+                    False,
+                )
             zt_cli, zt_pid, zt_start, _zt_argv, zt_amb = _pick_unique_leaf_cli(darwin_agent_rows)
             _emit_pane_evidence(
-                resolved_cwd=cwd_by_agent.get(zt_pid, "") or pane_cwd,
+                resolved_cwd=darwin_cwd_by_agent.get(zt_pid, "") or pane_cwd,
                 zero_turn_cli=zt_cli,
                 zero_turn_pid=zt_pid,
                 zero_turn_proc_start=zt_start,
@@ -1930,6 +2047,7 @@ class SessionTracker:
         *,
         hint: TitleHint | None = None,
         cwd_hint: str = "",
+        ambiguous_out: list[bool] | None = None,
     ) -> SessionState | None:
         with self._lock:
             host_states = [
@@ -1939,12 +2057,19 @@ class SessionTracker:
                 return None
             if hint is not None and hint.session_token:
                 tok = hint.session_token.lower()
-                for st in reversed(host_states):
-                    if st.session_id.startswith(tok) and (
-                        not hint.explicit_cli or not hint.cli or st.cli == hint.cli
-                    ):
-                        return st
-                return None
+                matched = [
+                    st
+                    for st in reversed(host_states)
+                    if st.session_id.lower().startswith(tok)
+                    and (not hint.explicit_cli or not hint.cli or st.cli == hint.cli)
+                ]
+                if not matched:
+                    return None
+                if len(tok) < 8 and len({(st.cli, st.session_id.lower()) for st in matched}) > 1:
+                    if ambiguous_out is not None:
+                        ambiguous_out.append(True)
+                    return None
+                return matched[0]
             if cwd_hint:
                 tail = cwd_hint[2:].rstrip("/") if cwd_hint.startswith("~/") else cwd_hint.rstrip("/")
                 for st in reversed(host_states):
@@ -4212,6 +4337,7 @@ class SessionTracker:
         max_chars: int | None = None,
         cold_start_fallback: str | None = None,
         pin_target_out: list[str] | None = None,
+        seq_id: int | None = None,
     ) -> tuple[dict[str, Any], tuple[Any, ...]]:
         eff_max_chars = (
             max(0, int(max_chars)) if max_chars is not None else self.context_max_chars
@@ -4228,8 +4354,14 @@ class SessionTracker:
         explicit_cli = bool(hint.explicit_cli) if hint is not None else False
         spin_free_title = _TUI_SPINNER_RE.sub("", clean_title).strip()
 
+        short_tok_ambiguous: list[bool] = []
         with self._lock:
-            cached_st = self._find_cached_remote_state(host_cfg.name, hint=hint, cwd_hint=cwd_hint)
+            cached_st = self._find_cached_remote_state(
+                host_cfg.name,
+                hint=hint,
+                cwd_hint=cwd_hint,
+                ambiguous_out=short_tok_ambiguous,
+            )
             now_mono = time.monotonic()
             retry_prior_due = bool(
                 cached_st is not None
@@ -4275,6 +4407,8 @@ class SessionTracker:
 
         retry_tag = "retry" if retry_prior_due else ""
         if token:
+            short_tok = len(token) < 8
+            has_seq = seq_id is not None and seq_id > 0
             cache_key: tuple[Any, ...] = (
                 host_cfg.name,
                 f"tok:{cli_hint}:{token}",
@@ -4283,8 +4417,12 @@ class SessionTracker:
                 eff_max_chars,
                 PROBE_PROTOCOL_VERSION,
                 eff_fb,
-                retry_tag,
+                "" if (short_tok and has_seq) else retry_tag,
             )
+            if short_tok and has_seq:
+                cache_key = (*cache_key, f"short-seq:{seq_id}")
+            elif short_tok_ambiguous:
+                cache_key = (*cache_key, f"amb-anon:{next(self._ambiguous_remote_nonce)}")
         elif cwd_hint:
             cache_key = (
                 host_cfg.name,
@@ -4702,6 +4840,7 @@ class SessionTracker:
             cwd_hint=match.cwd,
             include_git_info=include_git_info,
             max_chars=eff_max,
+            seq_id=seq_id,
         )
         return self.remote_manager.start_prefetch(
             host_cfg,
@@ -4723,6 +4862,7 @@ class SessionTracker:
         cancel_token: Any = None,
         elapsed_ms: int = 0,
         cold_start_fallback: str | None = None,
+        seq_id: int | None = None,
     ) -> SessionSnapshot | None:
         host_cfg = self.remote_cfg.lookup_host(eff_match.host_name)
         if host_cfg is None:
@@ -4759,6 +4899,7 @@ class SessionTracker:
             max_chars=eff_max,
             cold_start_fallback=eff_fb,
             pin_target_out=pinned_etag_keys,
+            seq_id=seq_id,
         )
         try:
             cfg_budget_ms = (
@@ -4776,6 +4917,12 @@ class SessionTracker:
                 elif callable(cancel_token):
                     cancel_fn = cancel_token
             fetch_t0 = time.monotonic()
+            req_token = str(req_dict.get("token") or "")
+            fetch_extra: dict[str, Any] = (
+                {"forbid_superseded_seq": seq_id}
+                if (seq_id is not None and seq_id > 0 and req_token and len(req_token) < 8)
+                else {}
+            )
             resp = self.remote_manager.fetch_with_budget(
                 host_cfg,
                 req_dict,
@@ -4785,6 +4932,7 @@ class SessionTracker:
                 allow_half_open=False,
                 is_cancelled=cancel_fn,
                 on_result=self._make_remote_result_cb(eff_max, cold_start_fallback=eff_fb),
+                **fetch_extra,
             )
             if resp is None or not resp.get("ok"):
                 return None
@@ -4826,6 +4974,7 @@ class SessionTracker:
                         allow_half_open=False,
                         is_cancelled=cancel_fn,
                         on_result=self._make_remote_result_cb(eff_max, cold_start_fallback=eff_fb),
+                        **fetch_extra,
                     )
                     if resp2 is not None and resp2.get("ok"):
                         resp = resp2
@@ -5310,6 +5459,7 @@ class SessionTracker:
         allow_unscoped_fallback: bool = True,
         optional_budget_sec: float | None = None,
         optional_deadline: float | None = None,
+        seq_id: int | None = None,
     ) -> SessionSnapshot | None:
         """Resolve (if needed) and incrementally ingest new JSONL lines for the active session."""
         t0 = time.monotonic()
@@ -5350,6 +5500,7 @@ class SessionTracker:
                 cancel_token=cancel_token,
                 elapsed_ms=resolve_ms,
                 cold_start_fallback=cold_start_fallback,
+                seq_id=seq_id,
             )
         eff_opt_dl = optional_deadline
         if eff_opt_dl is None and optional_budget_sec is not None:
@@ -5378,6 +5529,7 @@ class SessionTracker:
         include_git_info: bool = True,
         cancel_token: Any = None,
         cold_start_fallback: str | None = None,
+        seq_id: int | None = None,
     ) -> tuple[SessionSnapshot | None, RouteEvidence]:
         """Same as ``sync_session``, also returning the same-pass ``RouteEvidence``."""
         snap = self.sync_session(
@@ -5394,6 +5546,7 @@ class SessionTracker:
             include_git_info=include_git_info,
             cancel_token=cancel_token,
             cold_start_fallback=cold_start_fallback,
+            seq_id=seq_id,
         )
         return snap, self.last_route_evidence
 

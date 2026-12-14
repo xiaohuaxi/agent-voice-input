@@ -547,6 +547,7 @@ class RemoteSshManager:
         self._inflight: dict[str, _PrefetchJob] = {}
         self._completed: dict[str, _PrefetchJob] = {}
         self._host_gen: dict[str, int] = {}
+        self._host_latest_seq: dict[str, int] = {}
         self._cancelled_seqs: set[int] = set()
         self._active_procs: set[subprocess.Popen[bytes]] = set()
         self._bg_threads: set[threading.Thread] = set()
@@ -773,12 +774,15 @@ class RemoteSshManager:
         req_dict: Mapping[str, Any],
         *,
         cache_key: tuple[Any, ...],
-        seq_id: int = 0,
+        seq_id: int | None = 0,
         allow_half_open: bool = True,
         on_result: Callable[[RemoteHostConfig, dict[str, Any]], None] | None = None,
     ) -> _PrefetchJob | None:
+        eff_seq = seq_id if (seq_id is not None and seq_id > 0) else 0
         with self._lock:
-            if self._closed or (seq_id > 0 and seq_id in self._cancelled_seqs):
+            if self._closed or (eff_seq > 0 and eff_seq in self._cancelled_seqs):
+                return None
+            if eff_seq > 0 and self._host_latest_seq.get(host_cfg.name, 0) > eff_seq:
                 return None
             existing = self._inflight.get(host_cfg.name)
             active_existing = (
@@ -791,8 +795,10 @@ class RemoteSshManager:
                 else None
             )
             if active_existing is not None and active_existing.cache_key == cache_key:
-                if seq_id > 0:
-                    active_existing.seq_id = seq_id
+                if eff_seq > 0:
+                    active_existing.seq_id = eff_seq
+                    if eff_seq > self._host_latest_seq.get(host_cfg.name, 0):
+                        self._host_latest_seq[host_cfg.name] = eff_seq
                 return active_existing
 
             if active_existing is not None and active_existing.owns_half_open:
@@ -819,10 +825,12 @@ class RemoteSshManager:
 
             gen = self._host_gen.get(host_cfg.name, 0) + 1
             self._host_gen[host_cfg.name] = gen
+            if eff_seq > 0 and eff_seq > self._host_latest_seq.get(host_cfg.name, 0):
+                self._host_latest_seq[host_cfg.name] = eff_seq
             job = _PrefetchJob(
                 host_name=host_cfg.name,
                 cache_key=cache_key,
-                seq_id=seq_id,
+                seq_id=eff_seq,
                 started_mono=self.clock_fn(),
                 gen=gen,
                 owns_half_open=claimed_ho,
@@ -915,7 +923,7 @@ class RemoteSshManager:
         req_dict: Mapping[str, Any],
         *,
         cache_key: tuple[Any, ...],
-        seq_id: int = 0,
+        seq_id: int | None = 0,
         on_result: Callable[[RemoteHostConfig, dict[str, Any]], None] | None = None,
     ) -> bool:
         """Start non-blocking background SSH probe during ``start_recording``."""
@@ -942,6 +950,7 @@ class RemoteSshManager:
         allow_half_open: bool = False,
         is_cancelled: Callable[[], bool] | None = None,
         on_result: Callable[[RemoteHostConfig, dict[str, Any]], None] | None = None,
+        forbid_superseded_seq: int | None = None,
     ) -> dict[str, Any] | None:
         """Return fresh prefetched response in 0ms, or wait up to ``budget_ms`` without blocking longer."""
         now = self.clock_fn()
@@ -971,10 +980,17 @@ class RemoteSshManager:
             ):
                 job = inflight
             elif allow_start_if_missing:
+                if (
+                    forbid_superseded_seq is not None
+                    and forbid_superseded_seq > 0
+                    and self._host_latest_seq.get(host_cfg.name, 0) > forbid_superseded_seq
+                ):
+                    return None
                 job = self._start_or_join_job(
                     host_cfg,
                     req_dict,
                     cache_key=cache_key,
+                    seq_id=forbid_superseded_seq or 0,
                     allow_half_open=allow_half_open,
                     on_result=on_result,
                 )
