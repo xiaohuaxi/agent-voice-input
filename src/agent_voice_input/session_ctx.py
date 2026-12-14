@@ -150,6 +150,7 @@ from .session_model import (
     parse_window_title_hint,
 )
 from .session_registry import (
+    EMPTY_REGISTRY_VERDICT,
     _collect_live_claimed_claude_sids,
     _collect_registry_tmux_sockets,
     _collect_stale_registry_ttys,
@@ -1085,10 +1086,7 @@ class SessionTracker:
             )
 
         # Stage 1a: Active pane's #{pane_title} [#tag] or full UUID
-        pane_agy_unverified: list[bool] = []
-        pane_agy_lock_released: list[bool] = []
-        pane_agy_reg_rejected: list[bool] = []
-        pane_reg_ambiguous: list[bool] = []
+        pane_verdict = EMPTY_REGISTRY_VERDICT
         pane_hint = parse_window_title_hint(active_pane.pane_title)
         pane_short_token = (
             pane_hint.session_token.lower()
@@ -1110,17 +1108,15 @@ class SessionTracker:
 
         stage1a_short_hit: tuple[SessionMatch, str, int] | None = None
         if pane_hint is not None:
-            reg_hit, saw_stale_exited = _lookup_in_registry_detailed(
+            reg_hit, hint_verdict = _lookup_in_registry_detailed(
                 pane_hint,
                 rt_dirs,
                 self.home,
                 self.proc_root,
                 matched_by="tmux_registry",
-                agy_owner_unverified_out=pane_agy_unverified,
-                agy_lock_released_out=pane_agy_lock_released,
-                agy_reg_rejected_out=pane_agy_reg_rejected,
-                ambiguous_out=pane_reg_ambiguous,
             )
+            pane_verdict = pane_verdict.merge(hint_verdict)
+            saw_stale_exited = hint_verdict.stale_exited
             if reg_hit is not None:
                 reg_pane_mismatch = (
                     (
@@ -1150,29 +1146,27 @@ class SessionTracker:
                     stage1a_short_hit = (reg_hit.match, "tmux_registry", reg_hit.agent_pid)
                 else:
                     if reg_hit.match.cli == "agy":
-                        pane_agy_reg_rejected.append(True)
+                        pane_verdict = replace(pane_verdict, agy_reg_rejected=True)
                     saw_stale_exited = True
             if (
                 stage1a_short_hit is None
                 and not saw_stale_exited
-                and not pane_agy_unverified
-                and not pane_reg_ambiguous
+                and not pane_verdict.agy_owner_unverified
+                and not pane_verdict.ambiguous
             ):
                 if pane_hint.is_full_uuid:
                     uuid_hit = _lookup_by_full_uuid(pane_hint, self.home, self.proc_root)
                     if uuid_hit is not None and _is_live_in_pane(uuid_hit):
                         return _enrich_from_pane(uuid_hit, "tmux_pane_title"), False
                 else:
-                    pane_short_ambiguous: list[bool] = []
-                    pfx_hit = _lookup_by_short_prefix(
+                    pfx_hit, pfx_verdict = _lookup_by_short_prefix(
                         pane_hint,
                         self.home,
                         self.proc_root,
                         pane_proc_cands,
-                        ambiguous_out=pane_short_ambiguous,
                     )
-                    if pane_short_ambiguous:
-                        pane_reg_ambiguous.append(True)
+                    if pfx_verdict.ambiguous:
+                        pane_verdict = pane_verdict.merge(pfx_verdict)
                     elif pfx_hit is not None and _is_live_in_pane(pfx_hit):
                         if not pane_short_token:
                             return _enrich_from_pane(pfx_hit, "tmux_pane_title"), False
@@ -1198,23 +1192,22 @@ class SessionTracker:
             ):
                 continue
             cli = str(rec.get("cli") or "").strip().lower()
-            validated = _validate_registry_record(
+            validated, rec_verdict = _validate_registry_record(
                 rec,
                 expected_cli=cli,
                 home=self.home,
                 proc_root=self.proc_root,
                 matched_by="tmux_registry",
-                agy_lock_released_out=pane_agy_lock_released,
-                agy_owner_unverified_out=pane_agy_unverified,
             )
+            pane_verdict = pane_verdict.merge(rec_verdict)
             if validated is None:
                 if cli == "agy":
-                    pane_agy_reg_rejected.append(True)
+                    pane_verdict = replace(pane_verdict, agy_reg_rejected=True)
                 continue
             cand, updated_at, agent_pid = validated
             if not _is_live_in_pane(cand, agent_pid):
                 if cli == "agy":
-                    pane_agy_reg_rejected.append(True)
+                    pane_verdict = replace(pane_verdict, agy_reg_rejected=True)
                 continue
             pane_reg_hits.append((-dir_idx, updated_at, cand, agent_pid))
 
@@ -1248,10 +1241,7 @@ class SessionTracker:
                     allow_claude_mtime_heuristic=allow_claude_mtime_heuristic,
                     allow_agy_global_lock_fallback=(
                         allow_agy_global_lock_fallback
-                        and not pane_agy_unverified
-                        and not pane_agy_lock_released
-                        and not pane_agy_reg_rejected
-                        and not pane_reg_ambiguous
+                        and not pane_verdict.blocks_agy_global_lock_fallback
                     ),
                 )
                 if hit is not None:
@@ -2212,11 +2202,7 @@ class SessionTracker:
         tmux_bound_window = self._tmux_target_bound_to_window(rctx)
         # Single-user WSL2 Windows Terminal boundary (no per-tab window TTY): follow live
         # non-tmux agy PID lock switches only when allow_unscoped_fallback=True.
-        agy_switch_unresolved: list[bool] = []
-        agy_owner_unverified: list[bool] = []
-        agy_reg_rejected: list[bool] = []
-        reg_ambiguous: list[bool] = []
-        reg_hit, saw_stale_exited = _lookup_in_registry_detailed(
+        reg_hit, verdict = _lookup_in_registry_detailed(
             hint,
             rctx.rt_dirs,
             self.home,
@@ -2228,10 +2214,6 @@ class SessionTracker:
                 and not tmux_bound_window
             ),
             excluded_pids=rctx.all_tmux_pids or None,
-            agy_switch_unresolved_out=agy_switch_unresolved,
-            agy_owner_unverified_out=agy_owner_unverified,
-            agy_reg_rejected_out=agy_reg_rejected,
-            ambiguous_out=reg_ambiguous,
         )
         if reg_hit is not None:
             if (
@@ -2252,7 +2234,7 @@ class SessionTracker:
                 and not early_tty_is_tmux_client
             ):
                 rctx.stale_hint_fallthrough = True
-                if reg_hit.match.cli == "agy" or agy_reg_rejected:
+                if reg_hit.match.cli == "agy" or verdict.agy_reg_rejected:
                     rctx.agy_reg_rejected = True
                 return False, None
             active_target_matches_tty = bool(
@@ -2280,7 +2262,7 @@ class SessionTracker:
                     rctx.neutralize_outer_title = True
                     if not same_srv:
                         rctx.stale_hint_fallthrough = True
-                    if reg_hit.match.cli == "agy" or agy_reg_rejected:
+                    if reg_hit.match.cli == "agy" or verdict.agy_reg_rejected:
                         rctx.agy_reg_rejected = True
                 return False, None
             if not reg_hit.tmux_pane and (
@@ -2293,7 +2275,7 @@ class SessionTracker:
                 )
             ):
                 rctx.stale_hint_fallthrough = True
-                if reg_hit.match.cli == "agy" or agy_reg_rejected:
+                if reg_hit.match.cli == "agy" or verdict.agy_reg_rejected:
                     rctx.agy_reg_rejected = True
                 return False, None
             if (
@@ -2321,13 +2303,17 @@ class SessionTracker:
                 )
             return True, resolved_reg
 
-        if agy_switch_unresolved or agy_owner_unverified or reg_ambiguous:
+        if (
+            verdict.agy_switch_unresolved
+            or verdict.agy_owner_unverified
+            or verdict.ambiguous
+        ):
             is_rem_unres, rem_unres = self._detect_window_or_tmux_remote_fg(rctx)
             if is_rem_unres:
                 return True, rem_unres
             return True, None
 
-        if saw_stale_exited:
+        if verdict.stale_exited:
             # Single-user WSL2 Windows Terminal boundary (no per-tab TTY, allow_unscoped_fallback=True):
             # recover a full 36-char UUID only from a unique live non-tmux process (checked pre-dedupe,
             # no Claude mtime heuristics); 0-hit or multi-process ambiguity fails closed immediately.
@@ -2379,7 +2365,7 @@ class SessionTracker:
                 return False, None
             rctx.stale_hint_fallthrough = True
             rctx.stale_hint_ttys = _collect_stale_registry_ttys(hint, rctx.rt_dirs)
-            if agy_reg_rejected:
+            if verdict.agy_reg_rejected:
                 rctx.agy_reg_rejected = True
             return False, None
 
@@ -2395,7 +2381,7 @@ class SessionTracker:
         if hint.is_full_uuid:
             disk_hit = _lookup_by_full_uuid(hint, self.home, self.proc_root)
         else:
-            disk_hit = _lookup_by_short_prefix(
+            disk_hit, _ = _lookup_by_short_prefix(
                 hint, self.home, self.proc_root, all_proc_cands
             )
         if disk_hit is None:
@@ -2638,7 +2624,7 @@ class SessionTracker:
             for tab_tty in sorted(rctx.darwin_win_tab_ttys):
                 if tab_tty in excluded_ttys:
                     continue
-                reg_cand = _lookup_tty_in_registry(
+                reg_cand, _ = _lookup_tty_in_registry(
                     tab_tty,
                     pids_by_tty.get(tab_tty, set()),
                     clis_by_tty.get(tab_tty, set()),

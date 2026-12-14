@@ -85,6 +85,7 @@ from agent_voice_input.session_model import (  # noqa: E402
     parse_window_title_hint,
 )
 from agent_voice_input.session_registry import (  # noqa: E402
+    EMPTY_REGISTRY_VERDICT,
     _lookup_by_short_prefix,
     _scan_nonproc_fallback_sessions,
     write_session_registry_entry,
@@ -1987,7 +1988,7 @@ sys.exit(p.returncode)
                             fake_proc,
                             [],
                         ),
-                        None,
+                        (None, EMPTY_REGISTRY_VERDICT),
                     )
                     self.assertEqual(
                         _scan_nonproc_fallback_sessions(slow_h, [], check_pid_alive=False),

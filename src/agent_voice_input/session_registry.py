@@ -434,6 +434,43 @@ def _iter_trusted_registry_records(
                 yield dir_idx, reg_file, rec
 
 
+@dataclass(frozen=True, slots=True)
+class RegistryVerdict:
+    """Immutable verdict / negative-evidence flags from local session registry checks."""
+
+    stale_exited: bool = False
+    agy_switch_unresolved: bool = False
+    agy_owner_unverified: bool = False
+    agy_lock_released: bool = False
+    agy_reg_rejected: bool = False
+    ambiguous: bool = False
+
+    @property
+    def blocks_agy_global_lock_fallback(self) -> bool:
+        """Whether negative evidence forbids falling back to global ``agy`` lock scanning."""
+        return (
+            self.agy_switch_unresolved
+            or self.agy_owner_unverified
+            or self.agy_lock_released
+            or self.agy_reg_rejected
+            or self.ambiguous
+        )
+
+    def merge(self, other: RegistryVerdict) -> RegistryVerdict:
+        """Return a combined verdict whose flags are the logical OR of ``self`` and ``other``."""
+        return RegistryVerdict(
+            stale_exited=self.stale_exited or other.stale_exited,
+            agy_switch_unresolved=self.agy_switch_unresolved or other.agy_switch_unresolved,
+            agy_owner_unverified=self.agy_owner_unverified or other.agy_owner_unverified,
+            agy_lock_released=self.agy_lock_released or other.agy_lock_released,
+            agy_reg_rejected=self.agy_reg_rejected or other.agy_reg_rejected,
+            ambiguous=self.ambiguous or other.ambiguous,
+        )
+
+
+EMPTY_REGISTRY_VERDICT = RegistryVerdict()
+
+
 def _validate_registry_record(
     rec: Mapping[str, Any],
     *,
@@ -443,26 +480,24 @@ def _validate_registry_record(
     matched_by: str = "registry",
     fallback_cwd: str = "",
     codex_names: Mapping[str, str] | None = None,
-    agy_lock_released_out: list[bool] | None = None,
-    agy_owner_unverified_out: list[bool] | None = None,
-) -> tuple[SessionMatch, float, int] | None:
+) -> tuple[tuple[SessionMatch, float, int] | None, RegistryVerdict]:
     sid = str(rec.get("session_id") or "").strip().lower()
     if not sid:
-        return None
+        return None, EMPTY_REGISTRY_VERDICT
     agent_pid = _extract_record_pid(rec)
     if agent_pid > 0 and proc_root is not None:
         if proc_root.is_dir():
             if _classify_proc_cli(proc_root / str(agent_pid)) != expected_cli:
-                return None
+                return None, EMPTY_REGISTRY_VERDICT
         elif not _is_pid_alive(agent_pid):
-            return None
+            return None, EMPTY_REGISTRY_VERDICT
 
     eff_wsl = _effective_is_wsl()
     raw_path = str(rec.get("jsonl_path") or rec.get("transcript_path") or "").strip()
     if eff_wsl and raw_path:
         safe_raw = _safe_realpath(raw_path, wsl=True)
         if not safe_raw:
-            return None
+            return None, EMPTY_REGISTRY_VERDICT
         raw_path = safe_raw
     reg_cwd = _normalize_cwd(str(rec.get("cwd") or ""), wsl=eff_wsl)
     try:
@@ -475,11 +510,11 @@ def _validate_registry_record(
             sid, home, proc_root, owner_pid=agent_pid
         )
         if agy_status != "valid":
-            if agy_status == "lock_released" and agy_lock_released_out is not None:
-                agy_lock_released_out.append(True)
-            elif agy_status == "owner_unverified" and agy_owner_unverified_out is not None:
-                agy_owner_unverified_out.append(True)
-            return None
+            if agy_status == "lock_released":
+                return None, RegistryVerdict(agy_lock_released=True)
+            if agy_status == "owner_unverified":
+                return None, RegistryVerdict(agy_owner_unverified=True)
+            return None, EMPTY_REGISTRY_VERDICT
         tp = _resolve_agy_transcript_path(home, sid, wsl=eff_wsl)
         if tp is not None:
             raw_path = str(tp)
@@ -492,45 +527,48 @@ def _validate_registry_record(
 
     elif expected_cli == "codex":
         if not raw_path:
-            return None
+            return None, EMPTY_REGISTRY_VERDICT
         if os.path.isfile(raw_path) and os.path.getsize(raw_path) > 0:
             is_cli, meta_sid, meta_cwd = _read_codex_root_meta(raw_path, wsl=eff_wsl)
             if not is_cli:
-                return None
+                return None, EMPTY_REGISTRY_VERDICT
             sid = sid or meta_sid
             if not reg_cwd and meta_cwd:
                 reg_cwd = meta_cwd
 
     elif expected_cli == "claude":
         if not raw_path:
-            return None
+            return None, EMPTY_REGISTRY_VERDICT
         if os.path.isfile(raw_path) and os.path.getsize(raw_path) > 0:
             is_root, meta_sid, meta_cwd = _read_claude_root_meta(
                 raw_path, allow_empty_or_meta_only=True, wsl=eff_wsl
             )
             if not is_root:
-                return None
+                return None, EMPTY_REGISTRY_VERDICT
             sid = sid or meta_sid
             if not reg_cwd and meta_cwd:
                 reg_cwd = meta_cwd
     else:
-        return None
+        return None, EMPTY_REGISTRY_VERDICT
 
     return (
-        SessionMatch(
-            cli=expected_cli,
-            session_id=sid,
-            jsonl_path=raw_path,
-            cwd=reg_cwd or _normalize_cwd(fallback_cwd, wsl=eff_wsl),
-            matched_by=matched_by,
-            pts_mtime=updated_at,
-            jsonl_mtime=_safe_mtime(raw_path),
-            thread_name=(
-                codex_names.get(sid, "") if (expected_cli == "codex" and codex_names) else ""
+        (
+            SessionMatch(
+                cli=expected_cli,
+                session_id=sid,
+                jsonl_path=raw_path,
+                cwd=reg_cwd or _normalize_cwd(fallback_cwd, wsl=eff_wsl),
+                matched_by=matched_by,
+                pts_mtime=updated_at,
+                jsonl_mtime=_safe_mtime(raw_path),
+                thread_name=(
+                    codex_names.get(sid, "") if (expected_cli == "codex" and codex_names) else ""
+                ),
             ),
+            updated_at,
+            agent_pid,
         ),
-        updated_at,
-        agent_pid,
+        EMPTY_REGISTRY_VERDICT,
     )
 
 
@@ -617,19 +655,14 @@ def _lookup_in_registry_detailed(
     matched_by: str = "registry",
     follow_live_agy_pid: bool = False,
     excluded_pids: Collection[int] | None = None,
-    agy_switch_unresolved_out: list[bool] | None = None,
-    agy_owner_unverified_out: list[bool] | None = None,
-    agy_lock_released_out: list[bool] | None = None,
-    agy_reg_rejected_out: list[bool] | None = None,
-    ambiguous_out: list[bool] | None = None,
-) -> tuple[_RegistryHit | None, bool]:
-    """Return ``(best_registry_hit, saw_stale_exited)``."""
+) -> tuple[_RegistryHit | None, RegistryVerdict]:
+    """Return ``(best_registry_hit, verdict)``."""
     token = (hint.session_token or "").strip().lower()
     if not _LOOKUP_TOKEN_RE.match(token):
-        return None, False
+        return None, EMPTY_REGISTRY_VERDICT
     prefix = token[:8]
     if not _HEX_PREFIX_RE.match(prefix):
-        return None, False
+        return None, EMPTY_REGISTRY_VERDICT
     clis = (hint.cli,) if (hint.explicit_cli and hint.cli) else _ordered_clis(hint.cli)
     hits: list[tuple[int, int, int, float, _RegistryHit]] = []
     saw_stale_exited = False
@@ -659,11 +692,13 @@ def _lookup_in_registry_detailed(
                 distinct_sessions.add((cli, sid))
 
     if len(token) < 8 and len(distinct_sessions) > 1:
-        if ambiguous_out is not None:
-            ambiguous_out.append(True)
-        if agy_reg_rejected_out is not None and any(c == "agy" for c, _ in distinct_sessions):
-            agy_reg_rejected_out.append(True)
-        return None, False
+        return (
+            None,
+            RegistryVerdict(
+                agy_reg_rejected=any(c == "agy" for c, _ in distinct_sessions),
+                ambiguous=True,
+            ),
+        )
 
     for dir_idx, cli_rank, cli, rec in matched_records:
         rec_pid = _extract_record_pid(rec)
@@ -679,30 +714,19 @@ def _lookup_in_registry_detailed(
                 if cli == "agy":
                     saw_agy_rejected = True
                 continue
-        agy_lock_released: list[bool] = []
-        agy_owner_unverified: list[bool] = []
-        validated = _validate_registry_record(
+        validated, rec_verdict = _validate_registry_record(
             rec,
             expected_cli=cli,
             home=home,
             proc_root=proc_root,
             matched_by=matched_by,
-            agy_lock_released_out=(
-                agy_lock_released
-                if (cli == "agy" and rec_pid > 0 and proc_root is not None)
-                else None
-            ),
-            agy_owner_unverified_out=(
-                agy_owner_unverified
-                if (cli == "agy" and rec_pid > 0 and proc_root is not None)
-                else None
-            ),
         )
         if validated is None:
-            if agy_owner_unverified:
+            track_agy_lock_status = cli == "agy" and rec_pid > 0 and proc_root is not None
+            if track_agy_lock_status and rec_verdict.agy_owner_unverified:
                 saw_agy_owner_unverified = True
                 saw_agy_rejected = True
-            elif agy_lock_released:
+            elif track_agy_lock_status and rec_verdict.agy_lock_released:
                 saw_agy_lock_released = True
                 rec_pane = str(rec.get("tmux_pane") or "").strip()
                 if (
@@ -768,18 +792,19 @@ def _lookup_in_registry_detailed(
             )
         )
 
-    if saw_agy_rejected and agy_reg_rejected_out is not None:
-        agy_reg_rejected_out.append(True)
     if not hits:
-        if saw_agy_owner_unverified and agy_owner_unverified_out is not None:
-            agy_owner_unverified_out.append(True)
-        if saw_agy_lock_released and agy_lock_released_out is not None:
-            agy_lock_released_out.append(True)
-        if saw_agy_switch_unresolved and agy_switch_unresolved_out is not None:
-            agy_switch_unresolved_out.append(True)
-        return None, saw_stale_exited
+        return (
+            None,
+            RegistryVerdict(
+                stale_exited=saw_stale_exited,
+                agy_switch_unresolved=saw_agy_switch_unresolved,
+                agy_owner_unverified=saw_agy_owner_unverified,
+                agy_lock_released=saw_agy_lock_released,
+                agy_reg_rejected=saw_agy_rejected,
+            ),
+        )
     hits.sort(key=lambda item: (item[0], item[1], item[2], item[3]), reverse=True)
-    return hits[0][4], False
+    return hits[0][4], RegistryVerdict(agy_reg_rejected=saw_agy_rejected)
 
 
 def _collect_stale_registry_ttys(
@@ -923,9 +948,7 @@ def _lookup_by_short_prefix(
     home: Path,
     proc_root: Path | None,
     proc_candidates: Sequence[SessionMatch],
-    *,
-    ambiguous_out: list[bool] | None = None,
-) -> SessionMatch | None:
+) -> tuple[SessionMatch | None, RegistryVerdict]:
     prefix = hint.session_token.lower()
     is_short_tag = len(prefix) < 8
     clis = (hint.cli,) if (hint.explicit_cli and hint.cli) else _ordered_clis(hint.cli)
@@ -936,9 +959,7 @@ def _lookup_by_short_prefix(
     ]
     if proc_hits:
         if is_short_tag and len({(c.cli, c.session_id.lower()) for c in proc_hits}) > 1:
-            if ambiguous_out is not None:
-                ambiguous_out.append(True)
-            return None
+            return None, RegistryVerdict(ambiguous=True)
         proc_hits.sort(
             key=lambda c: (
                 1 if c.cli == hint.cli else 0,
@@ -947,7 +968,7 @@ def _lookup_by_short_prefix(
             ),
             reverse=True,
         )
-        return replace(proc_hits[0], matched_by="title_prefix")
+        return replace(proc_hits[0], matched_by="title_prefix"), EMPTY_REGISTRY_VERDICT
 
     # 2. Prefix match in session storage directories (strictly active/root sessions only)
     dir_hits: list[SessionMatch] = []
@@ -989,13 +1010,11 @@ def _lookup_by_short_prefix(
             )
 
     if not dir_hits:
-        return None
+        return None, EMPTY_REGISTRY_VERDICT
     if is_short_tag and len({(c.cli, c.session_id.lower()) for c in dir_hits}) > 1:
-        if ambiguous_out is not None:
-            ambiguous_out.append(True)
-        return None
+        return None, RegistryVerdict(ambiguous=True)
     dir_hits.sort(key=lambda c: (1 if c.cli == hint.cli else 0, c.jsonl_mtime), reverse=True)
-    return dir_hits[0]
+    return dir_hits[0], EMPTY_REGISTRY_VERDICT
 
 
 def _lookup_tty_in_registry(
@@ -1006,14 +1025,10 @@ def _lookup_tty_in_registry(
     home: Path,
     proc_root: Path | None,
     fallback_cwd: str = "",
-    *,
-    agy_lock_released_out: list[bool] | None = None,
-    agy_owner_unverified_out: list[bool] | None = None,
-) -> SessionMatch | None:
+) -> tuple[SessionMatch | None, RegistryVerdict]:
     codex_names = _load_codex_thread_names(home, wsl=_effective_is_wsl())
     hits: list[tuple[int, int, float, SessionMatch]] = []
-    saw_agy_lock_released = False
-    saw_agy_owner_unverified = False
+    neg_verdict = EMPTY_REGISTRY_VERDICT
     for dir_idx, _, rec in _iter_trusted_registry_records(runtime_dirs):
         reg_tty = normalize_tty_path(str(rec.get("tty") or ""))
         reg_pid = _extract_record_pid(rec)
@@ -1032,9 +1047,7 @@ def _lookup_tty_in_registry(
         else:
             continue
 
-        rec_lock_released: list[bool] = []
-        rec_owner_unverified: list[bool] = []
-        validated = _validate_registry_record(
+        validated, rec_verdict = _validate_registry_record(
             rec,
             expected_cli=cli,
             home=home,
@@ -1042,25 +1055,16 @@ def _lookup_tty_in_registry(
             matched_by="tty_registry",
             fallback_cwd=fallback_cwd,
             codex_names=codex_names,
-            agy_lock_released_out=rec_lock_released if cli == "agy" else None,
-            agy_owner_unverified_out=rec_owner_unverified if cli == "agy" else None,
         )
         if validated is not None:
             cand, updated_at, _ = validated
             hits.append((pid_rank, -dir_idx, updated_at, cand))
         else:
-            if rec_lock_released:
-                saw_agy_lock_released = True
-            if rec_owner_unverified:
-                saw_agy_owner_unverified = True
+            neg_verdict = neg_verdict.merge(rec_verdict)
     if not hits:
-        if saw_agy_lock_released and agy_lock_released_out is not None:
-            agy_lock_released_out.append(True)
-        if saw_agy_owner_unverified and agy_owner_unverified_out is not None:
-            agy_owner_unverified_out.append(True)
-        return None
+        return None, neg_verdict
     hits.sort(key=lambda item: (item[0], item[1], item[2]), reverse=True)
-    return hits[0][3]
+    return hits[0][3], EMPTY_REGISTRY_VERDICT
 
 
 def _resolve_by_window_tty_detailed(
@@ -1087,9 +1091,7 @@ def _resolve_by_window_tty_detailed(
     active_cli_set = {cli_k for _pid, cli_k in interactive_agents}
     focus_id = f"tty:{norm_tty}" if norm_tty else ""
 
-    agy_lock_released: list[bool] = []
-    agy_owner_unverified: list[bool] = []
-    reg_hit = _lookup_tty_in_registry(
+    reg_hit, tty_verdict = _lookup_tty_in_registry(
         norm_tty,
         live_pids,
         active_cli_set,
@@ -1097,8 +1099,6 @@ def _resolve_by_window_tty_detailed(
         home,
         proc_root,
         fallback_cwd=norm_cwd,
-        agy_lock_released_out=agy_lock_released,
-        agy_owner_unverified_out=agy_owner_unverified,
     )
     if reg_hit is not None:
         reg_cli_pids = [pid for pid, cli_k in interactive_agents if cli_k == reg_hit.cli]
@@ -1140,8 +1140,7 @@ def _resolve_by_window_tty_detailed(
             open_files=pid_open_files,
             allow_agy_global_lock_fallback=(
                 allow_agy_global_lock_fallback
-                and not agy_lock_released
-                and not agy_owner_unverified
+                and not tty_verdict.blocks_agy_global_lock_fallback
             ),
         )
         if hit is not None:
@@ -1218,7 +1217,7 @@ def _scan_nonproc_fallback_sessions(
         cli = str(rec.get("cli") or "").strip().lower()
         if cli not in ("codex", "claude", "agy"):
             continue
-        validated = _validate_registry_record(
+        validated, _ = _validate_registry_record(
             rec,
             expected_cli=cli,
             home=home,

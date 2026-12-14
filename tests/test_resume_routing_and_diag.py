@@ -38,6 +38,8 @@ from agent_voice_input.session_model import (  # noqa: E402
     parse_window_title_hint,
 )
 from agent_voice_input.session_registry import (  # noqa: E402
+    EMPTY_REGISTRY_VERDICT,
+    RegistryVerdict,
     _lookup_in_registry_detailed,
     write_session_registry_entry,
 )
@@ -688,9 +690,11 @@ class AgyResumeGapATests(unittest.TestCase):
             )
             hint_sub = parse_window_title_hint(f"agy [#{cid_sub[:8]}]")
             assert hint_sub is not None
-            hit_sub, stale_sub = _lookup_in_registry_detailed(hint_sub, [rt], home, proc)
+            hit_sub, verdict_sub = _lookup_in_registry_detailed(hint_sub, [rt], home, proc)
             self.assertIsNone(hit_sub)
-            self.assertFalse(stale_sub)
+            self.assertFalse(verdict_sub.stale_exited)
+            self.assertTrue(verdict_sub.agy_reg_rejected)
+            self.assertTrue(verdict_sub.blocks_agy_global_lock_fallback)
 
             # 2. WSL unsafe jsonl_path (/mnt/c/...) -> invalid, NOT stale_exited
             cid_wsl = "2222bbbb-2222-4222-8222-222222222222"
@@ -719,9 +723,10 @@ class AgyResumeGapATests(unittest.TestCase):
             hint_wsl = parse_window_title_hint(f"agy [#{cid_wsl[:8]}]")
             assert hint_wsl is not None
             with mock.patch.object(sreg, "_effective_is_wsl", return_value=True):
-                hit_wsl, stale_wsl = _lookup_in_registry_detailed(hint_wsl, [rt], home, proc)
+                hit_wsl, verdict_wsl = _lookup_in_registry_detailed(hint_wsl, [rt], home, proc)
             self.assertIsNone(hit_wsl)
-            self.assertFalse(stale_wsl)
+            self.assertFalse(verdict_wsl.stale_exited)
+            self.assertTrue(verdict_wsl.agy_reg_rejected)
 
             # 3. Unobservable /proc/<pid>/fd (no fd dir) -> owner_unverified, NOT stale_exited
             cid_unobs = "3333cccc-3333-4333-8333-333333333333"
@@ -734,22 +739,20 @@ class AgyResumeGapATests(unittest.TestCase):
             )
             hint_unobs = parse_window_title_hint(f"agy [#{cid_unobs[:8]}]")
             assert hint_unobs is not None
-            unver_u: list[bool] = []
-            hit_u, stale_u = _lookup_in_registry_detailed(
-                hint_unobs, [rt], home, proc, agy_owner_unverified_out=unver_u
-            )
+            hit_u, verdict_u = _lookup_in_registry_detailed(hint_unobs, [rt], home, proc)
             self.assertIsNone(hit_u)
-            self.assertFalse(stale_u)
-            self.assertEqual(unver_u, [True])
+            self.assertFalse(verdict_u.stale_exited)
+            self.assertTrue(verdict_u.agy_owner_unverified)
+            self.assertTrue(verdict_u.agy_reg_rejected)
 
             # 4. Corrupted JSON registry file -> neither hit nor stale_exited
             cid_bad = "4444dddd-4444-4444-8444-444444444444"
             (sdir / f"agy-{cid_bad[:8]}.json").write_text("{corrupt", encoding="utf-8")
             hint_bad = parse_window_title_hint(f"agy [#{cid_bad[:8]}]")
             assert hint_bad is not None
-            hit_bad, stale_bad = _lookup_in_registry_detailed(hint_bad, [rt], home, proc)
+            hit_bad, verdict_bad = _lookup_in_registry_detailed(hint_bad, [rt], home, proc)
             self.assertIsNone(hit_bad)
-            self.assertFalse(stale_bad)
+            self.assertEqual(verdict_bad, EMPTY_REGISTRY_VERDICT)
 
             # 5. Live non-tmux agy PID holding 2 distinct root locks (with tty recorded):
             #    stay fail-closed (hit=None, saw_stale_exited=False) AND resolve_session returns None!
@@ -781,18 +784,18 @@ class AgyResumeGapATests(unittest.TestCase):
             )
             hint_amb = parse_window_title_hint(f"agy [#{cid_old[:8]}]")
             assert hint_amb is not None
-            unres_amb: list[bool] = []
-            hit_amb, stale_amb = _lookup_in_registry_detailed(
+            hit_amb, verdict_amb = _lookup_in_registry_detailed(
                 hint_amb,
                 [rt],
                 home,
                 proc,
                 follow_live_agy_pid=True,
-                agy_switch_unresolved_out=unres_amb,
             )
             self.assertIsNone(hit_amb)
-            self.assertFalse(stale_amb)
-            self.assertEqual(unres_amb, [True])
+            self.assertFalse(verdict_amb.stale_exited)
+            self.assertTrue(verdict_amb.agy_switch_unresolved)
+            self.assertTrue(verdict_amb.agy_lock_released)
+            self.assertTrue(verdict_amb.agy_reg_rejected)
 
             # 6. Live non-tmux agy PID with 0 locks: stay fail-closed (hit=None, saw_stale_exited=False)
             #    AND end-to-end resolve_session returns None even with an active background tmux!
@@ -810,18 +813,18 @@ class AgyResumeGapATests(unittest.TestCase):
             )
             hint_z = parse_window_title_hint(f"agy [#{cid_zero[:8]}]")
             assert hint_z is not None
-            unres_z: list[bool] = []
-            hit_z, stale_z = _lookup_in_registry_detailed(
+            hit_z, verdict_z = _lookup_in_registry_detailed(
                 hint_z,
                 [rt],
                 home,
                 proc,
                 follow_live_agy_pid=True,
-                agy_switch_unresolved_out=unres_z,
             )
             self.assertIsNone(hit_z)
-            self.assertFalse(stale_z)
-            self.assertEqual(unres_z, [True])
+            self.assertFalse(verdict_z.stale_exited)
+            self.assertTrue(verdict_z.agy_switch_unresolved)
+            self.assertTrue(verdict_z.agy_lock_released)
+            self.assertTrue(verdict_z.agy_reg_rejected)
 
             # Active background tmux with Codex MUST NOT be hijacked by either 0-lock or 2-lock live agy!
             cx_bg = "0196dddd-4444-7000-8000-444444444444"
@@ -866,11 +869,13 @@ class AgyResumeGapATests(unittest.TestCase):
             )
             hint_tm = parse_window_title_hint(f"agy [#{cid_tm[:8]}]")
             assert hint_tm is not None
-            hit_tm, stale_tm = _lookup_in_registry_detailed(
+            hit_tm, verdict_tm = _lookup_in_registry_detailed(
                 hint_tm, [rt], home, proc, follow_live_agy_pid=True
             )
             self.assertIsNone(hit_tm)
-            self.assertTrue(stale_tm)
+            self.assertTrue(verdict_tm.stale_exited)
+            self.assertTrue(verdict_tm.agy_lock_released)
+            self.assertTrue(verdict_tm.agy_reg_rejected)
 
             # 8. Dead agy PID (exited to empty shell) -> resolve_session returns None
             cid_dead = "aaaa9999-0000-4000-8000-000000000099"
@@ -1776,9 +1781,7 @@ class LocalAgyNarrowGapsA2Tests(unittest.TestCase):
 
             # 1a. lock_released on plain TTY: _lookup_tty_in_registry propagates negative evidence,
             #     blocking _find_storage_session_for_cli global presence/*.lock fallback to Q's A!
-            rel_out: list[bool] = []
-            unver_out: list[bool] = []
-            reg_hit = sreg._lookup_tty_in_registry(
+            reg_hit, reg_verdict = sreg._lookup_tty_in_registry(
                 str(pts_p),
                 {601},
                 {"agy"},
@@ -1786,12 +1789,10 @@ class LocalAgyNarrowGapsA2Tests(unittest.TestCase):
                 home,
                 proc,
                 fallback_cwd=str(proj),
-                agy_lock_released_out=rel_out,
-                agy_owner_unverified_out=unver_out,
             )
             self.assertIsNone(reg_hit)
-            self.assertEqual(rel_out, [True])
-            self.assertEqual(unver_out, [])
+            self.assertEqual(reg_verdict, RegistryVerdict(agy_lock_released=True))
+            self.assertTrue(reg_verdict.blocks_agy_global_lock_fallback)
             self.assertIsNone(
                 tracker.resolve_session("agy · ~/repo", window_tty=str(pts_p), window_cwd=str(proj))
             )
@@ -1831,9 +1832,7 @@ class LocalAgyNarrowGapsA2Tests(unittest.TestCase):
                 return orig_listdir(path)  # type: ignore[arg-type]
 
             with mock.patch("agent_voice_input.session_discovery.os.listdir", side_effect=_deny_603_fd):
-                rel_u: list[bool] = []
-                unver_u: list[bool] = []
-                hit_u = sreg._lookup_tty_in_registry(
+                hit_u, verdict_u = sreg._lookup_tty_in_registry(
                     str(pts_p_unver),
                     {603},
                     {"agy"},
@@ -1841,12 +1840,10 @@ class LocalAgyNarrowGapsA2Tests(unittest.TestCase):
                     home,
                     proc,
                     fallback_cwd=str(proj),
-                    agy_lock_released_out=rel_u,
-                    agy_owner_unverified_out=unver_u,
                 )
                 self.assertIsNone(hit_u)
-                self.assertEqual(rel_u, [])
-                self.assertEqual(unver_u, [True])
+                self.assertEqual(verdict_u, RegistryVerdict(agy_owner_unverified=True))
+                self.assertTrue(verdict_u.blocks_agy_global_lock_fallback)
                 self.assertIsNone(
                     tracker.resolve_session(
                         "agy · ~/repo", window_tty=str(pts_p_unver), window_cwd=str(proj)
@@ -1863,7 +1860,7 @@ class LocalAgyNarrowGapsA2Tests(unittest.TestCase):
             self.assertEqual((hit_sw.cli, hit_sw.session_id, hit_sw.matched_by), ("agy", cid_b, "tty_ps"))
 
             # 1d. Valid registry hit for B on same TTY supersedes older released record A
-            #     and must NOT populate negative evidence out-params.
+            #     and must return an empty RegistryVerdict.
             write_session_registry_entry(
                 rt,
                 cli="agy",
@@ -1873,9 +1870,7 @@ class LocalAgyNarrowGapsA2Tests(unittest.TestCase):
                 tty=str(pts_p),
                 agent_pid=601,
             )
-            rel_both: list[bool] = []
-            unver_both: list[bool] = []
-            hit_both = sreg._lookup_tty_in_registry(
+            hit_both, verdict_both = sreg._lookup_tty_in_registry(
                 str(pts_p),
                 {601},
                 {"agy"},
@@ -1883,14 +1878,12 @@ class LocalAgyNarrowGapsA2Tests(unittest.TestCase):
                 home,
                 proc,
                 fallback_cwd=str(proj),
-                agy_lock_released_out=rel_both,
-                agy_owner_unverified_out=unver_both,
             )
             self.assertIsNotNone(hit_both)
             assert hit_both is not None
             self.assertEqual(hit_both.session_id, cid_b)
-            self.assertEqual(rel_both, [])
-            self.assertEqual(unver_both, [])
+            self.assertEqual(verdict_both, EMPTY_REGISTRY_VERDICT)
+            self.assertFalse(verdict_both.blocks_agy_global_lock_fallback)
 
             # 1e. Control (unhooked TTY with NO registry record): retains original global fallback.
             _write_fake_proc(
@@ -2164,9 +2157,10 @@ class LocalAgyNarrowGapsA2Tests(unittest.TestCase):
             for tag in ("[#abcdef]", "[#abcdef0]"):
                 hint_dead = parse_window_title_hint(f"agy · ~/repo {tag}")
                 assert hint_dead is not None
-                hit_d, stale_d = _lookup_in_registry_detailed(hint_dead, [rt], home, proc)
+                hit_d, verdict_d = _lookup_in_registry_detailed(hint_dead, [rt], home, proc)
                 self.assertIsNone(hit_d)
-                self.assertTrue(stale_d, f"expected stale_exited for dead owner on {tag}")
+                self.assertTrue(verdict_d.stale_exited, f"expected stale_exited for dead owner on {tag}")
+                self.assertTrue(verdict_d.agy_reg_rejected)
                 self.assertIn(str(pts_1), sreg._collect_stale_registry_ttys(hint_dead, [rt]))
                 self.assertIsNone(tracker.resolve_session(f"agy · ~/repo {tag}"))
                 self.assertIsNone(tracker.resolve_session(f"agy · ~/repo {tag}", window_tty=str(pts_1)))
@@ -2231,15 +2225,15 @@ class LocalAgyNarrowGapsA2Tests(unittest.TestCase):
             )
             hint_multi_rt = parse_window_title_hint("agy · ~/repo [#abcdef]")
             assert hint_multi_rt is not None
-            amb_multi: list[bool] = []
-            hit_multi, stale_multi = _lookup_in_registry_detailed(
-                hint_multi_rt, [rt, rt2], home, proc, ambiguous_out=amb_multi
+            hit_multi, verdict_multi = _lookup_in_registry_detailed(
+                hint_multi_rt, [rt, rt2], home, proc
             )
             self.assertIsNotNone(hit_multi)
             assert hit_multi is not None
             self.assertEqual(hit_multi.match.session_id, cid_a)
-            self.assertFalse(stale_multi)
-            self.assertEqual(amb_multi, [])
+            self.assertFalse(verdict_multi.stale_exited)
+            self.assertFalse(verdict_multi.ambiguous)
+            self.assertTrue(verdict_multi.agy_reg_rejected)
 
             # 7. Multi-candidate ambiguity: agy-abcdef01.json + agy-abcdef02.json share 6 & 7 char prefix.
             #    Restore PID 801 on lock_a, put PID 802 on lock_b, register both in rt.
@@ -2266,13 +2260,11 @@ class LocalAgyNarrowGapsA2Tests(unittest.TestCase):
             for tag in ("[#abcdef]", "[#abcdef0]"):
                 hint_amb = parse_window_title_hint(f"agy · ~/repo {tag}")
                 assert hint_amb is not None
-                amb_flag: list[bool] = []
-                hit_amb, stale_amb = _lookup_in_registry_detailed(
-                    hint_amb, [rt], home, proc, ambiguous_out=amb_flag
-                )
+                hit_amb, verdict_amb = _lookup_in_registry_detailed(hint_amb, [rt], home, proc)
                 self.assertIsNone(hit_amb)
-                self.assertFalse(stale_amb)
-                self.assertEqual(amb_flag, [True], f"expected ambiguous_out for {tag}")
+                self.assertFalse(verdict_amb.stale_exited)
+                self.assertTrue(verdict_amb.ambiguous, f"expected ambiguous verdict for {tag}")
+                self.assertTrue(verdict_amb.agy_reg_rejected)
                 self.assertIsNone(tracker.resolve_session(f"agy · ~/repo {tag}"))
                 self.assertIsNone(tracker.resolve_session(f"agy · ~/repo {tag}", window_tty=str(pts_1)))
 
@@ -2317,7 +2309,10 @@ class LocalAgyNarrowGapsA2Tests(unittest.TestCase):
             # 8. Illegal / glob-injection / path-traversal tokens are safely rejected before FS scan.
             for bad_tok in ("abcdef*", "abcde?", "abc[de]", "../../et", "abcde", "abcdef-1", "", "abcdef/x"):
                 bad_hint = TitleHint(session_token=bad_tok, is_full_uuid=False, cli="agy", explicit_cli=True)
-                self.assertEqual(_lookup_in_registry_detailed(bad_hint, [rt], home, proc), (None, False))
+                self.assertEqual(
+                    _lookup_in_registry_detailed(bad_hint, [rt], home, proc),
+                    (None, EMPTY_REGISTRY_VERDICT),
+                )
                 self.assertEqual(sreg._collect_stale_registry_ttys(bad_hint, [rt]), set())
 
             # 9. Control: Unregistered 6-char short tag still resolves via live /proc fallback!
@@ -3760,15 +3755,13 @@ class LocalAgyNarrowGapsA2Tests(unittest.TestCase):
             for tag in ("[#0196ab]", "[#0196abc]"):
                 hint_dup = parse_window_title_hint(f"codex · ~/repo_a {tag}")
                 assert hint_dup is not None
-                amb_dup: list[bool] = []
-                hit_dup, stale_dup = _lookup_in_registry_detailed(
-                    hint_dup, [rt, rt2], home, proc, ambiguous_out=amb_dup
+                hit_dup, verdict_dup = _lookup_in_registry_detailed(
+                    hint_dup, [rt, rt2], home, proc
                 )
                 self.assertIsNotNone(hit_dup)
                 assert hit_dup is not None
                 self.assertEqual(hit_dup.match.session_id, sid_a)
-                self.assertFalse(stale_dup)
-                self.assertEqual(amb_dup, [])
+                self.assertEqual(verdict_dup, EMPTY_REGISTRY_VERDICT)
 
             # 4. Tmux pane with TWO colliding live processes inside the same pane: 6/7-char pane tag must fail closed
             #    (must NOT escape to Stage 2a mtime disambiguation).
@@ -4233,6 +4226,36 @@ class LocalAgyNarrowGapsA2Tests(unittest.TestCase):
                     hit_d_1r, auth_d_1r = tracker_darwin._resolve_tmux_active_pane_detailed(pane_darwin, [rt])
                     self.assertIsNone(hit_d_1r)
                     self.assertTrue(auth_d_1r)
+
+    def test_registry_verdict_value_semantics(self) -> None:
+        from dataclasses import FrozenInstanceError
+
+        self.assertEqual(EMPTY_REGISTRY_VERDICT, RegistryVerdict())
+        self.assertFalse(EMPTY_REGISTRY_VERDICT.blocks_agy_global_lock_fallback)
+        self.assertFalse(RegistryVerdict(stale_exited=True).blocks_agy_global_lock_fallback)
+        for flag in (
+            "agy_switch_unresolved",
+            "agy_owner_unverified",
+            "agy_lock_released",
+            "agy_reg_rejected",
+            "ambiguous",
+        ):
+            self.assertTrue(RegistryVerdict(**{flag: True}).blocks_agy_global_lock_fallback)
+
+        merged = RegistryVerdict(stale_exited=True, agy_lock_released=True).merge(
+            RegistryVerdict(agy_owner_unverified=True, ambiguous=True)
+        )
+        self.assertEqual(
+            merged,
+            RegistryVerdict(
+                stale_exited=True,
+                agy_lock_released=True,
+                agy_owner_unverified=True,
+                ambiguous=True,
+            ),
+        )
+        with self.assertRaises(FrozenInstanceError):
+            merged.ambiguous = False  # type: ignore[misc]
 
 
 if __name__ == "__main__":
