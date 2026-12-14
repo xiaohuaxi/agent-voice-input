@@ -72,6 +72,7 @@ TIER_2_MODULES: tuple[str, ...] = (
     "hotwords_edit",
     "http_retry",
     "http_transport",
+    "openai_oauth",
     "session_model",
     "session_discovery",
     "session_registry",
