@@ -65,6 +65,7 @@ Global Hotkey / CLI IPC (`control.sock`: toggle | rec_start | rec_stop | cancel)
 | `linux_hotkeys*.py` | Linux shortcuts (`linux_hotkeys`, `_common`, `_gnome` `gsettings`, `_kde` `kglobalaccel`). |
 | `app_scope.py` | Window classification (`all`/`coding`/`terminals`), remote-desktop yield, paste chords. |
 | `_tmux.py` | `tmux` server/socket discovery, pane/client snapshots, `load-buffer` / `paste-buffer`. |
+| `deferred_paste.py` | macOS deferred auto-paste controller for Ghostty / `tmux` on focus return (eligibility, polling, direct delivery). |
 
 ### Context & Session Routing
 
