@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **Post-ASR long-tail overflow vocabulary recall in the final block**: Added sub-millisecond post-ASR recall (`<= 16` items / `500` chars across explicit `<-` aliases and case/morphology variants) for personal hotwords exceeding the Block 0 cap (`350` items / `3,000` chars), attaching a standalone `<vocabulary_hints read_only="true">` section inside `final_block` across both `agent` and `general` modes (and all Stage 2 refiner topologies, including `AgyRefiner` `175 KB` budget degradation) without invalidating Block 0 prefix caches.
+- **Exact-workspace cold-start prior sharing for Antigravity IDE & Claude Cowork**: Enabled bidirectional exact-workspace (`rank == 2`) cold-start prior sharing between Antigravity 2.0 desktop and local CLIs (with multi-root workspace isolation and malformed-DB resilience), and forward exact single-local-directory prior borrowing for Claude Desktop Cowork (excluding multi-directory, remote, sandboxed, or unverified sessions).
+- **Safe `restart` guard against active recording & in-flight pipelines**: Added pre-stop `status` IPC gating to `agent-voice-input restart` so active recordings are rejected immediately and in-flight pipelines are awaited up to `10s` before restarting, with `--force` immediate override, PID-swap protection, `unresponsive` recovery, and clean `Ctrl+C` (`130`) exit handling.
+- **Version/`build_id` provenance and `10 MB` `diag.jsonl` capacity**: Added `version` and `build_id` provenance across `transcripts/YYYY-MM.jsonl` (expanding from 14 to 16 fields), `diag.jsonl`, `diagnose`, and `daemon.log` startup lines, and raised `diag.jsonl` rotation cap from `256 KB` to `10 MB` (atomically tail-trimmed to `~8 MB`) with reverse chunked history scanning.
+
+### Changed
+- **Newline-isolated DashScope Stage 1 hotwords & `RECITATION_RESCUED` diagnostics**: Switched DashScope `qwen3-asr-flash` Stage 1 hotword formatting to newline-isolated entries with `\n\n` section breaks to suppress enumeration-recitation inertia, and surfaced `RECITATION_RESCUED` tags and counts in `diagnose`.
+- **Vendored `py-zerokit 0.2.0` (`toml`, `atomic_io`, `file_lock`) & codebase hygiene**: Adopted vendored `py-zerokit 0.2.0` (`toml`/`_tomli`, `atomic_io`, `file_lock`) replacing custom TOML parsing and duplicated atomic-write/file-lock boilerplate with vendor and packaging drift guards; folded parallel session-registry negative-evidence boxes into immutable `RegistryVerdict`; slimmed `daemon.py` capture-lane trigger/cancel orchestration and grouped `ForegroundWindow` fields; and removed legacy production test-probe compatibility shims and unused macOS terminal wrappers.
+
+### Fixed
+- **Local, `tmux`, and SSH remote `agy` lock verification & 6–7 char short-tag disambiguation**: Added fail-closed SSH remote `_inspect_remote_agy_lock` verification (rejecting symlinked session dirs, invalid CIDs, subagent transcripts, and stale or cross-CLI locks on `/proc` and `flock` hosts), blocked unsafe local TTY and Darwin `tmux` `agy` global-lock fallbacks, and closed 6–7 char short-tag ambiguity across local/remote storage, registry lookups, and interleaved SSH prefetch.
+- **macOS multi-instance terminal routing & dual-sample `tmux` drift guards**: Tightened macOS `Terminal.app`/`iTerm2` AppleScript `frontmost` verification when shim instance counts are unavailable, scoped `tmux` pane title resolution by `client_tty` with dual-sample drift checks (including empty/generic titles), guarded Ghostty pre-delivery against mismatched explicit session tokens, and moved lightweight origin capture out of hot paths.
+
 ## [0.25.0] - 2026-12-12
 
 ### Added
