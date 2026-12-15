@@ -64,6 +64,7 @@ _CODEX_HANDSHAKE_STEP_TIMEOUT_SEC: float = 5.0
 _CODEX_INTERRUPT_GRACE_SEC: float = 0.5
 _CODEX_UNSUBSCRIBE_TIMEOUT_SEC: float = 0.5
 _CODEX_IDLE_TTL_SEC: float = 3600.0
+_PREWARM_COOLDOWN_SEC: float = 30.0
 _CODEX_MAX_THREADS: int = 32
 _CODEX_MAX_TURNS_PER_THREAD: int = 20
 _CODEX_MAX_CONTEXT_INPUT_TOKENS: int = 120_000
@@ -1092,6 +1093,7 @@ class CodexCliRefiner(BaseRefiner):
         self._idle_gen = 0
         self._prewarm_active = 0
         self._prewarm_threads: set[threading.Thread] = set()
+        self._prewarm_retry_after: float = 0.0
         self._runtime_status: CodexRuntimeStatus | None = None
         self._missing_cli_seq: int = 0
 
@@ -1128,6 +1130,13 @@ class CodexCliRefiner(BaseRefiner):
             self._runtime_status = snap
             if norm_cat == "missing_cli":
                 self._missing_cli_seq += 1
+            if snap.ready:
+                self._prewarm_retry_after = 0.0
+            elif snap.status_category in ("auth_error", "config_error", "missing_cli"):
+                self._prewarm_retry_after = max(
+                    self._prewarm_retry_after,
+                    float(self.clock_fn()) + _PREWARM_COOLDOWN_SEC,
+                )
             return True
 
     def runtime_status(self) -> CodexRuntimeStatus | None:
@@ -2188,6 +2197,10 @@ class CodexCliRefiner(BaseRefiner):
                 or self._prewarm_active > 0
                 or self._worker_busy
                 or (self._worker is not None and self._worker.is_alive())
+                or (
+                    self._prewarm_retry_after > 0.0
+                    and float(self.clock_fn()) < self._prewarm_retry_after
+                )
             ):
                 return
             self._prewarm_active += 1
@@ -2308,6 +2321,8 @@ class CodexCliRefiner(BaseRefiner):
                         cancel_token=cancel_token,
                     )
                 )
+                with self._state_lock:
+                    self._prewarm_retry_after = 0.0
                 ms = _ms(t0, self.clock_fn)
                 plan_bit = f"ChatGPT plan={plan_type}; " if plan_type else "ChatGPT subscription; "
                 return (
@@ -2336,6 +2351,8 @@ class CodexCliRefiner(BaseRefiner):
                 keep_thread=False,
                 cancel_token=cancel_token,
             )
+            with self._state_lock:
+                self._prewarm_retry_after = 0.0
             ms = _ms(t0, self.clock_fn)
             return (
                 "OK",

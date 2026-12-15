@@ -47,6 +47,7 @@ from agent_voice_input.refiner import create_refiner  # noqa: E402
 from agent_voice_input.refiner_codex_cli import (  # noqa: E402
     _CODEX_CLI_STATES,
     _CODEX_DISABLED_FEATURES,
+    _PREWARM_COOLDOWN_SEC,
     CodexCliRefiner,
     CodexRuntimeStatus,
     _codex_child_env,
@@ -4331,6 +4332,297 @@ class TestCodexCliRuntimeStatusBidirectionalSync(unittest.TestCase):
             with self.subTest(legacy=fields):
                 rows = cli_common_mod._format_pipeline_rows(_make_pipe(fields))
                 self.assertTrue(any(expected in r for r in rows), (fields, rows))
+
+    def test_prewarm_cooldown_blocks_prepare_session_for_persistent_failures_and_expires(self) -> None:
+        from agent_voice_input import refiner_codex_cli as codex_mod
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            fake_bin, cfg_path, log_path = _make_fake_codex(td_path, {"login_mode": "chatgpt"})
+            env = {"HOME": str(td_path), "PATH": "", "CODEX_BIN": str(fake_bin)}
+            cfg = Config(refiner=RefinerConfig(provider="codex-cli", max_retries=0))
+            now = [100.0]
+            ref = CodexCliRefiner(
+                cfg, env=env, runtime_dir=td_path / "rt", clock_fn=lambda: now[0]
+            )
+            orig_run_prewarm = ref._run_prewarm
+            prewarm_done = threading.Event()
+
+            def _tracked_prewarm() -> None:
+                try:
+                    orig_run_prewarm()
+                finally:
+                    prewarm_done.set()
+
+            def _spawn_count() -> int:
+                return sum(1 for ev in _read_log(log_path) if ev.get("event") == "spawn")
+
+            try:
+                cases = ("missing_cli", "auth_error", "config_error")
+                for category in cases:
+                    with self.subTest(category=category):
+                        ref.evict_connections()
+                        base_t = now[0]
+                        if category == "missing_cli":
+                            with mock.patch.object(codex_mod, "find_codex_bin", return_value=None):
+                                res = ref.refine("trigger missing cli", session_key=f"s-{category}")
+                            self.assertEqual(res.used_fallback, "asr_draft")
+                        elif category == "auth_error":
+                            cfg_path.write_text(
+                                json.dumps({"account_type": "none"}), encoding="utf-8"
+                            )
+                            res = ref.refine("trigger auth error", session_key=f"s-{category}")
+                            self.assertEqual(res.used_fallback, "asr_draft")
+                        else:
+                            cfg_path.write_text(
+                                json.dumps({"model_provider": "custom"}), encoding="utf-8"
+                            )
+                            res = ref.refine("trigger config error", session_key=f"s-{category}")
+                            self.assertEqual(res.used_fallback, "asr_draft")
+
+                        rt = ref.runtime_status()
+                        assert rt is not None
+                        self.assertFalse(rt.ready)
+                        self.assertEqual(rt.status_category, category)
+                        self.assertEqual(ref._prewarm_retry_after, base_t + _PREWARM_COOLDOWN_SEC)
+
+                        # Restore healthy fake-codex config while still within 30s cooldown
+                        cfg_path.write_text(
+                            json.dumps({"login_mode": "chatgpt"}), encoding="utf-8"
+                        )
+                        spawns_before = _spawn_count()
+                        thread_creations = 0
+                        real_thread = codex_mod.threading.Thread
+
+                        def _counting_thread(*args, **kwargs):
+                            nonlocal thread_creations
+                            thread_creations += 1
+                            return real_thread(*args, **kwargs)
+
+                        with mock.patch.object(codex_mod.threading, "Thread", side_effect=_counting_thread):
+                            for offset in (0.0, 15.0, _PREWARM_COOLDOWN_SEC - 0.01):
+                                now[0] = base_t + offset
+                                ref.prepare_session(f"s-blocked-{category}-{offset}")
+
+                        self.assertEqual(thread_creations, 0)
+                        self.assertEqual(_spawn_count(), spawns_before)
+                        self.assertEqual(ref._prewarm_active, 0)
+                        self.assertEqual(ref._prewarm_threads, set())
+
+                        # Once 30s cooldown expires, prepare_session() automatically resumes spawning
+                        now[0] = base_t + _PREWARM_COOLDOWN_SEC
+                        prewarm_done.clear()
+                        with mock.patch.object(ref, "_run_prewarm", side_effect=_tracked_prewarm):
+                            ref.prepare_session(f"s-expired-{category}")
+                            self.assertTrue(
+                                prewarm_done.wait(timeout=5.0),
+                                f"prewarm did not complete after cooldown expiry for {category}",
+                            )
+                        self.assertEqual(_spawn_count(), spawns_before + 1)
+                        self.assertIsNotNone(ref._worker)
+                        assert ref._worker is not None
+                        self.assertTrue(ref._worker.is_alive())
+                        now[0] += 10.0
+            finally:
+                ref.close()
+
+    def test_prewarm_cooldown_bypassed_and_cleared_by_refine_and_probe_ping(self) -> None:
+        from agent_voice_input import refiner_codex_cli as codex_mod
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            fake_bin, cfg_path, log_path = _make_fake_codex(td_path, {"login_mode": "chatgpt"})
+            env = {"HOME": str(td_path), "PATH": "", "CODEX_BIN": str(fake_bin)}
+            cfg = Config(refiner=RefinerConfig(provider="codex-cli", max_retries=0))
+            now = [200.0]
+            ref = CodexCliRefiner(
+                cfg, env=env, runtime_dir=td_path / "rt", clock_fn=lambda: now[0]
+            )
+            orig_run_prewarm = ref._run_prewarm
+            prewarm_done = threading.Event()
+
+            def _tracked_prewarm() -> None:
+                try:
+                    orig_run_prewarm()
+                finally:
+                    prewarm_done.set()
+
+            def _spawn_count() -> int:
+                return sum(1 for ev in _read_log(log_path) if ev.get("event") == "spawn")
+
+            try:
+                # 1. auth_error sets 30s cooldown; refine() bypasses it at t+5s and clears cooldown on success
+                cfg_path.write_text(json.dumps({"account_type": "none"}), encoding="utf-8")
+                r_fail = ref.refine("auth fail", session_key="s-auth-fail")
+                self.assertEqual(r_fail.used_fallback, "asr_draft")
+                self.assertEqual(ref._prewarm_retry_after, 200.0 + _PREWARM_COOLDOWN_SEC)
+
+                cfg_path.write_text(json.dumps({"login_mode": "chatgpt"}), encoding="utf-8")
+                now[0] = 205.0
+                with mock.patch.object(
+                    codex_mod.threading, "Thread", side_effect=AssertionError("should not spawn prewarm")
+                ):
+                    ref.prepare_session("s-still-cooled-1")
+
+                r_ok = ref.refine("recover via refine", session_key="s-recover")
+                self.assertEqual(r_ok.used_fallback, "")
+                self.assertEqual(ref._prewarm_retry_after, 0.0)
+                rt_ok = ref.runtime_status()
+                assert rt_ok is not None and rt_ok.ready
+
+                # Evict idle worker so prepare_session() must spawn; still at t=205s (< 230s), should run immediately
+                ref.evict_connections()
+                spawns_before = _spawn_count()
+                prewarm_done.clear()
+                with mock.patch.object(ref, "_run_prewarm", side_effect=_tracked_prewarm):
+                    ref.prepare_session("s-after-refine-clear")
+                    self.assertTrue(prewarm_done.wait(timeout=5.0), "prewarm did not resume after refine()")
+                self.assertEqual(_spawn_count(), spawns_before + 1)
+
+                # 2. config_error sets 30s cooldown; probe_ping(allow_inference=False) bypasses & clears cooldown
+                ref.evict_connections()
+                now[0] = 210.0
+                cfg_path.write_text(json.dumps({"model_provider": "custom"}), encoding="utf-8")
+                r_cfg = ref.refine("config fail", session_key="s-cfg-fail")
+                self.assertEqual(r_cfg.used_fallback, "asr_draft")
+                self.assertEqual(ref._prewarm_retry_after, 210.0 + _PREWARM_COOLDOWN_SEC)
+
+                cfg_path.write_text(json.dumps({"login_mode": "chatgpt"}), encoding="utf-8")
+                now[0] = 215.0
+                with mock.patch.object(
+                    codex_mod.threading, "Thread", side_effect=AssertionError("should not spawn prewarm")
+                ):
+                    ref.prepare_session("s-still-cooled-2")
+
+                st_hs, _ms_hs, _detail_hs = ref.probe_ping(allow_inference=False)
+                self.assertEqual(st_hs, "OK")
+                self.assertEqual(ref._prewarm_retry_after, 0.0)
+
+                spawns_before = _spawn_count()
+                prewarm_done.clear()
+                with mock.patch.object(ref, "_run_prewarm", side_effect=_tracked_prewarm):
+                    ref.prepare_session("s-after-probe-hs-clear")
+                    self.assertTrue(
+                        prewarm_done.wait(timeout=5.0), "prewarm did not resume after probe_ping(handshake)"
+                    )
+                self.assertEqual(_spawn_count(), spawns_before + 1)
+
+                # 3. missing_cli sets 30s cooldown; probe_ping(allow_inference=True) bypasses & clears cooldown
+                ref.evict_connections()
+                now[0] = 220.0
+                with mock.patch.object(codex_mod, "find_codex_bin", return_value=None):
+                    r_miss = ref.refine("missing fail", session_key="s-miss-fail")
+                self.assertEqual(r_miss.used_fallback, "asr_draft")
+                self.assertEqual(ref._prewarm_retry_after, 220.0 + _PREWARM_COOLDOWN_SEC)
+
+                now[0] = 225.0
+                st_live, _ms_live, _detail_live = ref.probe_ping(allow_inference=True)
+                self.assertEqual(st_live, "OK")
+                self.assertEqual(ref._prewarm_retry_after, 0.0)
+
+                spawns_before = _spawn_count()
+                prewarm_done.clear()
+                with mock.patch.object(ref, "_run_prewarm", side_effect=_tracked_prewarm):
+                    ref.prepare_session("s-after-probe-live-clear")
+                    self.assertTrue(
+                        prewarm_done.wait(timeout=5.0), "prewarm did not resume after probe_ping(live)"
+                    )
+                self.assertEqual(_spawn_count(), spawns_before + 1)
+            finally:
+                ref.close()
+
+    def test_prewarm_cooldown_not_triggered_by_transient_cancel_or_usage_limit(self) -> None:
+        from agent_voice_input.refiner_codex_cli import _CodexCliRpcError
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            fake_bin, cfg_path, log_path = _make_fake_codex(td_path, {"login_mode": "chatgpt"})
+            env = {"HOME": str(td_path), "PATH": "", "CODEX_BIN": str(fake_bin)}
+            cfg = Config(refiner=RefinerConfig(provider="codex-cli", max_retries=0))
+            now = [300.0]
+            ref = CodexCliRefiner(
+                cfg, env=env, runtime_dir=td_path / "rt", clock_fn=lambda: now[0]
+            )
+            orig_run_prewarm = ref._run_prewarm
+            prewarm_done = threading.Event()
+
+            def _tracked_prewarm() -> None:
+                try:
+                    orig_run_prewarm()
+                finally:
+                    prewarm_done.set()
+
+            def _spawn_count() -> int:
+                return sum(1 for ev in _read_log(log_path) if ev.get("event") == "spawn")
+
+            def _assert_prewarm_runs(label: str) -> None:
+                ref.evict_connections()
+                spawns_before = _spawn_count()
+                prewarm_done.clear()
+                with mock.patch.object(ref, "_run_prewarm", side_effect=_tracked_prewarm):
+                    ref.prepare_session(f"s-{label}")
+                    self.assertTrue(
+                        prewarm_done.wait(timeout=5.0), f"prewarm unexpectedly blocked after {label}"
+                    )
+                self.assertEqual(_spawn_count(), spawns_before + 1)
+
+            try:
+                # 1. Transient failure does NOT set cooldown
+                cfg_path.write_text(
+                    json.dumps({"turn_behavior": "turn_failed_transient"}), encoding="utf-8"
+                )
+                r_tr = ref.refine("transient fail", session_key="s-transient")
+                self.assertEqual(r_tr.used_fallback, "asr_draft")
+                self.assertEqual(ref._prewarm_retry_after, 0.0)
+                cfg_path.write_text(json.dumps({"login_mode": "chatgpt"}), encoding="utf-8")
+                _assert_prewarm_runs("transient")
+
+                # 2. Cancelled refine (including race with persistent auth_error) does NOT set cooldown
+                tok_pre = CancelToken()
+                tok_pre.cancel("cancelled")
+                r_c1 = ref.refine("pre cancelled", session_key="s-c1", cancel_token=tok_pre)
+                self.assertEqual(r_c1.used_fallback, "cancelled")
+                self.assertEqual(ref._prewarm_retry_after, 0.0)
+
+                tok_race = CancelToken()
+
+                def _auth_fail_and_cancel(*_args, **_kwargs):
+                    tok_race.cancel("cancelled")
+                    raise _CodexCliRpcError("auth failed", source="auth", cli_state="not_logged_in")
+
+                with mock.patch.object(ref, "_run_app_server_session", side_effect=_auth_fail_and_cancel):
+                    r_c2 = ref.refine("cancel race auth", session_key="s-c2", cancel_token=tok_race)
+                self.assertEqual(r_c2.used_fallback, "cancelled")
+                self.assertEqual(ref._prewarm_retry_after, 0.0)
+                _assert_prewarm_runs("cancel")
+
+                # 3. usage_limit updates runtime_status but does NOT set prewarm cooldown
+                ref.evict_connections()
+                cfg_path.write_text(
+                    json.dumps({"turn_behavior": "turn_failed_usage_limit"}), encoding="utf-8"
+                )
+                r_ul = ref.refine("usage limit", session_key="s-ul")
+                self.assertEqual(r_ul.used_fallback, "asr_draft")
+                rt_ul = ref.runtime_status()
+                assert rt_ul is not None
+                self.assertFalse(rt_ul.ready)
+                self.assertEqual(rt_ul.status_category, "usage_limit")
+                self.assertEqual(ref._prewarm_retry_after, 0.0)
+                cfg_path.write_text(json.dumps({"login_mode": "chatgpt"}), encoding="utf-8")
+                _assert_prewarm_runs("usage-limit")
+
+                # 4. Stale expected_missing_seq update is rejected and leaves _prewarm_retry_after unchanged
+                ok_applied = ref._record_runtime_status(
+                    ready=False,
+                    state="error",
+                    status_category="auth_error",
+                    reason="stale auth",
+                    expected_missing_seq=999,
+                )
+                self.assertFalse(ok_applied)
+                self.assertEqual(ref._prewarm_retry_after, 0.0)
+            finally:
+                ref.close()
 
 
 if __name__ == "__main__":
