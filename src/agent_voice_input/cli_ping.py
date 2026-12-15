@@ -294,6 +294,8 @@ def _probe_stage_ping(
         OAuthAuthRequiredError,
         OAuthCancelledError,
         get_access_token,
+        is_fresh_401_token,
+        require_401_account_sub,
     )
     from .refiner import probe_api_key_refiner_inference
     from .refiner_core import (
@@ -421,15 +423,11 @@ def _probe_stage_ping(
                 if resp.status == 401 and not refreshed:
                     refreshed = True
                     prev_tok = tok
-                    prev_sub = (prev_tok.account_sub or "").strip()
-                    if not prev_sub:
-                        login_cmd = _format_auth_login_cmd(prev_tok.profile)
-                        raise OAuthAuthRequiredError(
-                            "ChatGPT OAuth credentials are missing account identity (account_sub); "
-                            f"refusing 401 retry — run '{login_cmd}'.",
-                            code="missing_account_sub",
-                            profile=prev_tok.profile,
-                        )
+                    prev_sub = require_401_account_sub(
+                        profile=prev_tok.profile,
+                        account_sub=prev_tok.account_sub,
+                        login_cmd=_format_auth_login_cmd(prev_tok.profile),
+                    )
                     rem_ref = deadline - time.monotonic()
                     if rem_ref <= 0.05:
                         return "FAIL", ms, f"FAIL ({ms}ms: chatgpt ping exceeded {chatgpt_budget:.1f}s deadline)"
@@ -443,13 +441,13 @@ def _probe_stage_ping(
                         cancel_check=is_cancelled,
                         http_request_fn=oauth_http_fn,
                     )
-                    if (new_tok.account_sub or "").strip() != prev_sub:
-                        raise OAuthAuthRequiredError(
-                            "ChatGPT OAuth account changed during 401 refresh; refusing cross-account retry.",
-                            code="account_switched",
-                            profile=prev_tok.profile,
-                        )
-                    if new_tok.access_token == prev_tok.access_token:
+                    if not is_fresh_401_token(
+                        profile=prev_tok.profile,
+                        expected_sub=prev_sub,
+                        actual_sub=new_tok.account_sub,
+                        rejected_token=prev_tok.access_token,
+                        access_token=new_tok.access_token,
+                    ):
                         hint = _provider_auth_fix_hint("chatgpt", stage="refiner", cfg=cfg, env=env)
                         return "FAIL", ms, f"FAIL (HTTP 401 unauthorized, {ms}ms; {hint})"
                     tok = new_tok

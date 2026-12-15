@@ -560,6 +560,131 @@ class TestOpenAIOAuthIsolationAndHelpers(unittest.TestCase):
         with mock.patch.object(oauth.sys, "platform", "win32"):
             self.assertFalse(oauth._default_open_browser("https://auth.openai.com/x"))
 
+    def test_401_refresh_identity_and_freshness_helpers(self) -> None:
+        self.assertIn("require_401_account_sub", oauth.__all__)
+        self.assertIn("is_fresh_401_token", oauth.__all__)
+
+        # 1. require_401_account_sub: valid non-blank sub is stripped and returned.
+        self.assertEqual(
+            oauth.require_401_account_sub(profile="work", account_sub="  sub-123  "),
+            "sub-123",
+        )
+
+        # 2. require_401_account_sub: empty / whitespace sub raises missing_account_sub with login_cmd.
+        with self.assertRaises(oauth.OAuthAuthRequiredError) as ctx_cmd:
+            oauth.require_401_account_sub(
+                profile="work",
+                account_sub="   ",
+                login_cmd="agent-voice-input auth login --profile work",
+            )
+        self.assertEqual(ctx_cmd.exception.code, "missing_account_sub")
+        self.assertEqual(ctx_cmd.exception.profile, "work")
+        self.assertEqual(
+            str(ctx_cmd.exception),
+            "ChatGPT OAuth credentials are missing account identity (account_sub); "
+            "refusing 401 retry — run 'agent-voice-input auth login --profile work'.",
+        )
+
+        # 3. require_401_account_sub: empty sub without login_cmd uses generic prompt and default profile.
+        with self.assertRaises(oauth.OAuthAuthRequiredError) as ctx_default:
+            oauth.require_401_account_sub(profile="  ", account_sub="")
+        self.assertEqual(ctx_default.exception.code, "missing_account_sub")
+        self.assertEqual(ctx_default.exception.profile, oauth.DEFAULT_PROFILE)
+        self.assertEqual(
+            str(ctx_default.exception),
+            "ChatGPT OAuth credentials are missing account identity (account_sub); "
+            "refusing 401 retry — please sign in again.",
+        )
+
+        # 4. is_fresh_401_token: cross-account switch (without and with login_cmd).
+        with self.assertRaises(oauth.OAuthAuthRequiredError) as ctx_sw:
+            oauth.is_fresh_401_token(
+                profile="work",
+                expected_sub="sub-a",
+                actual_sub="sub-b",
+                rejected_token="tok-old",
+                access_token="tok-new",
+            )
+        self.assertEqual(ctx_sw.exception.code, "account_switched")
+        self.assertEqual(ctx_sw.exception.profile, "work")
+        self.assertEqual(
+            str(ctx_sw.exception),
+            "ChatGPT OAuth account changed during 401 refresh; refusing cross-account retry.",
+        )
+
+        with self.assertRaises(oauth.OAuthAuthRequiredError) as ctx_sw_cmd:
+            oauth.is_fresh_401_token(
+                profile="work",
+                expected_sub="sub-a",
+                actual_sub="sub-b",
+                rejected_token="tok-old",
+                access_token="tok-new",
+                login_cmd="agent-voice-input auth login --profile work",
+            )
+        self.assertEqual(ctx_sw_cmd.exception.code, "account_switched")
+        self.assertEqual(ctx_sw_cmd.exception.profile, "work")
+        self.assertEqual(
+            str(ctx_sw_cmd.exception),
+            "ChatGPT OAuth account changed during 401 refresh; refusing cross-account retry "
+            "— run 'agent-voice-input auth login --profile work'.",
+        )
+
+        # 5. is_fresh_401_token: blank actual_sub or expected_sub raises account_switched.
+        with self.assertRaises(oauth.OAuthAuthRequiredError) as ctx_empty_act:
+            oauth.is_fresh_401_token(
+                profile="",
+                expected_sub="sub-a",
+                actual_sub="  ",
+                rejected_token="tok-old",
+                access_token="tok-new",
+            )
+        self.assertEqual(ctx_empty_act.exception.code, "account_switched")
+        self.assertEqual(ctx_empty_act.exception.profile, oauth.DEFAULT_PROFILE)
+
+        with self.assertRaises(oauth.OAuthAuthRequiredError) as ctx_empty_exp:
+            oauth.is_fresh_401_token(
+                profile="work",
+                expected_sub="",
+                actual_sub="sub-a",
+                rejected_token="tok-old",
+                access_token="tok-new",
+            )
+        self.assertEqual(ctx_empty_exp.exception.code, "account_switched")
+        self.assertEqual(ctx_empty_exp.exception.profile, "work")
+
+        # 6. is_fresh_401_token: same token, empty token, whitespace-only token, or CTL/newline token returns False.
+        self.assertFalse(
+            oauth.is_fresh_401_token(
+                profile="default",
+                expected_sub="sub-a",
+                actual_sub="sub-a",
+                rejected_token="tok-same",
+                access_token="tok-same",
+            )
+        )
+        for bad_tok in ("", "   ", "\t", "tok-new\n", "tok-new\r\nX-Injected: 1"):
+            self.assertFalse(
+                oauth.is_fresh_401_token(
+                    profile="default",
+                    expected_sub="sub-a",
+                    actual_sub="sub-a",
+                    rejected_token="tok-old",
+                    access_token=bad_tok,
+                ),
+                repr(bad_tok),
+            )
+
+        # 7. is_fresh_401_token: matching sub (trimmed) and rotated non-empty token returns True.
+        self.assertTrue(
+            oauth.is_fresh_401_token(
+                profile="default",
+                expected_sub=" sub-a ",
+                actual_sub="sub-a",
+                rejected_token="tok-old",
+                access_token="tok-fresh",
+            )
+        )
+
 
 class TestRs256JwtAndJwksCache(unittest.TestCase):
     def setUp(self) -> None:

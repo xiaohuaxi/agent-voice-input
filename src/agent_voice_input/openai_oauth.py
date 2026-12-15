@@ -2082,6 +2082,59 @@ def get_access_token(
         return refreshed_res
 
 
+def require_401_account_sub(
+    *,
+    profile: str,
+    account_sub: str,
+    login_cmd: str = "",
+) -> str:
+    """Return a stripped ``account_sub`` pinned for a 401 refresh, or raise ``OAuthAuthRequiredError``."""
+    cleaned_sub = (account_sub or "").strip()
+    if cleaned_sub:
+        return cleaned_sub
+    prof = (profile or "").strip() or DEFAULT_PROFILE
+    cmd = (login_cmd or "").strip()
+    suffix = f"run '{cmd}'." if cmd else "please sign in again."
+    raise OAuthAuthRequiredError(
+        "ChatGPT OAuth credentials are missing account identity (account_sub); "
+        f"refusing 401 retry — {suffix}",
+        code="missing_account_sub",
+        profile=prof,
+    )
+
+
+def is_fresh_401_token(
+    *,
+    profile: str,
+    expected_sub: str,
+    actual_sub: str,
+    rejected_token: str,
+    access_token: str,
+    login_cmd: str = "",
+) -> bool:
+    """Verify a post-401 refreshed token stayed on ``expected_sub`` and rotated off ``rejected_token``.
+
+    Raises ``OAuthAuthRequiredError(code="account_switched")`` when ``expected_sub`` or
+    ``actual_sub`` is empty or mismatched. Returns ``False`` when ``access_token`` is
+    empty/invalid or identical to ``rejected_token``; returns ``True`` when safe to retry.
+    """
+    exp_sub = (expected_sub or "").strip()
+    act_sub = (actual_sub or "").strip()
+    if not exp_sub or not act_sub or not _const_eq(act_sub, exp_sub):
+        prof = (profile or "").strip() or DEFAULT_PROFILE
+        cmd = (login_cmd or "").strip()
+        suffix = f" — run '{cmd}'." if cmd else "."
+        raise OAuthAuthRequiredError(
+            "ChatGPT OAuth account changed during 401 refresh; "
+            f"refusing cross-account retry{suffix}",
+            code="account_switched",
+            profile=prof,
+        )
+    if not _is_valid_token_value(access_token) or _const_eq(access_token, rejected_token or ""):
+        return False
+    return True
+
+
 def _should_keepalive_refresh(
     entry: dict[str, Any] | None,
     now: float,
@@ -2898,10 +2951,12 @@ __all__ = [
     "TOKEN_URL",
     "VALID_STATUSES",
     "get_access_token",
+    "is_fresh_401_token",
     "login",
     "logout",
     "maybe_keepalive_refresh",
     "read_status",
+    "require_401_account_sub",
     "set_active_profile",
     "stat_signature",
 ]

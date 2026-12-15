@@ -75,7 +75,9 @@ from .openai_oauth import (
     OAuthCancelledError,
     OAuthTransientError,
     get_access_token,
+    is_fresh_401_token,
     read_status as read_oauth_status,
+    require_401_account_sub,
     stat_signature as oauth_stat_signature,
 )
 from .refiner_core import (
@@ -1464,16 +1466,12 @@ class OpenAIResponsesRefiner(BaseRefiner):
 
         def _refresh_401(rem_budget: float | None = None) -> None:
             prev = auth_box[0]
-            prev_sub = (prev.account_sub or "").strip()
-            if not prev_sub:
-                prof = prev.oauth_profile or "default"
-                login_cmd = _format_auth_login_cmd(prof)
-                raise OAuthAuthRequiredError(
-                    "ChatGPT OAuth credentials are missing account identity (account_sub); "
-                    f"refusing 401 retry — run '{login_cmd}'.",
-                    code="missing_account_sub",
-                    profile=prof,
-                )
+            prof = prev.oauth_profile or "default"
+            prev_sub = require_401_account_sub(
+                profile=prof,
+                account_sub=prev.account_sub,
+                login_cmd=_format_auth_login_cmd(prof),
+            )
             eff_rem = (
                 float(rem_budget)
                 if rem_budget is not None
@@ -1495,13 +1493,13 @@ class OpenAIResponsesRefiner(BaseRefiner):
                 )
             except OAuthCancelledError as cancel_exc:
                 raise OperationCancelled(_cancel_kind()) from cancel_exc
-            if (new_auth.account_sub or "").strip() != prev_sub:
-                raise OAuthAuthRequiredError(
-                    "ChatGPT OAuth account changed during 401 refresh; refusing cross-account retry.",
-                    code="account_switched",
-                    profile=prev.oauth_profile or new_auth.oauth_profile,
-                )
-            if new_auth.bearer_token == prev.bearer_token:
+            if not is_fresh_401_token(
+                profile=prev.oauth_profile or new_auth.oauth_profile,
+                expected_sub=prev_sub,
+                actual_sub=new_auth.account_sub,
+                rejected_token=prev.bearer_token,
+                access_token=new_auth.bearer_token,
+            ):
                 raise OAuthAuthRequiredError(
                     "ChatGPT OAuth refresh returned the same rejected access token; refusing retry.",
                     code="stale_access_token",
@@ -1626,16 +1624,12 @@ class OpenAIResponsesRefiner(BaseRefiner):
                     if err.http_status == 401 and auth_target.can_refresh_on_401 and not refreshed:
                         refreshed = True
                         prev = auth_target
-                        prev_sub = (prev.account_sub or "").strip()
-                        if not prev_sub:
-                            prof = prev.oauth_profile or "default"
-                            login_cmd = _format_auth_login_cmd(prof)
-                            raise OAuthAuthRequiredError(
-                                "ChatGPT OAuth credentials are missing account identity (account_sub); "
-                                f"refusing 401 retry — run '{login_cmd}'.",
-                                code="missing_account_sub",
-                                profile=prof,
-                            )
+                        prof = prev.oauth_profile or "default"
+                        prev_sub = require_401_account_sub(
+                            profile=prof,
+                            account_sub=prev.account_sub,
+                            login_cmd=_format_auth_login_cmd(prof),
+                        )
                         rem_ref = wall_dl - time.monotonic()
                         if rem_ref <= 0.02:
                             ms = _ms(t0, self.clock_fn)
@@ -1654,13 +1648,13 @@ class OpenAIResponsesRefiner(BaseRefiner):
                             timeout_sec=rem_ref,
                             deadline=wall_dl,
                         )
-                        if (new_auth.account_sub or "").strip() != prev_sub:
-                            raise OAuthAuthRequiredError(
-                                "ChatGPT OAuth account changed during 401 refresh; refusing cross-account retry.",
-                                code="account_switched",
-                                profile=prev.oauth_profile or new_auth.oauth_profile,
-                            )
-                        if new_auth.bearer_token == prev.bearer_token:
+                        if not is_fresh_401_token(
+                            profile=prev.oauth_profile or new_auth.oauth_profile,
+                            expected_sub=prev_sub,
+                            actual_sub=new_auth.account_sub,
+                            rejected_token=prev.bearer_token,
+                            access_token=new_auth.bearer_token,
+                        ):
                             ms = _ms(t0, self.clock_fn)
                             prof = prev.oauth_profile or new_auth.oauth_profile or "default"
                             hint_text = auth_hint or f"run '{_format_auth_login_cmd(prof)}'"
