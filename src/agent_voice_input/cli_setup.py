@@ -828,15 +828,12 @@ def _cmd_init(
         ConfigError,
         detect_legacy_config_migration_hint,
         ensure_app_dir,
-        explain_pipeline_selection,
-        inspect_chatgpt_oauth_status,
         load_config,
         load_env_files,
         normalize_asr_provider,
         normalize_refiner_provider,
         redact_secrets,
         resolve_app_home_dir,
-        resolve_credentials,
         resolve_target_config_paths,
         validate_hotkey_for_platform,
     )
@@ -1095,14 +1092,11 @@ def _cmd_init(
             )
             print(_kv_line("Warning", clt_msg))
 
-    from .refiner_codex_cli import resolve_codex_cli_status
+    from .refiner import resolve_pipeline_snapshot
 
-    creds = resolve_credentials(eff_cfg, eff_env)
-    oauth_st = inspect_chatgpt_oauth_status(eff_env)
-    codex_cli_st = resolve_codex_cli_status(eff_cfg, eff_env, oauth_st)
-    pipe = explain_pipeline_selection(
-        eff_cfg, creds, eff_env, oauth_status=oauth_st, codex_cli_status=codex_cli_st
-    )
+    pipe_snap = resolve_pipeline_snapshot(eff_cfg, env=eff_env)
+    creds = pipe_snap.creds
+    pipe = pipe_snap.explain(eff_cfg, eff_env)
     ph_state = _resolve_placeholder_state(eff_cfg, eff_env, creds, pipe)
     inv_state = _resolve_invalid_credential_state(eff_cfg, eff_env, creds, pipe)
     for ph_key, ph_path in ph_state.hits:

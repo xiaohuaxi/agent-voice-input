@@ -308,7 +308,8 @@ class _DoctorState:
     eff_ref_model: str = ""
     eff_ref_url: str = ""
     ref_ping_needed: bool = False
-    codex_cli_status: dict[str, Any] | None = None
+    oauth_status: Mapping[str, Any] | None = None
+    codex_cli_status: Mapping[str, Any] | None = None
     pipeline: dict[str, Any] = dataclasses.field(default_factory=dict)
     ping_results: dict[str, dict[str, Any]] = dataclasses.field(default_factory=dict)
     hooks_report: dict[str, Any] = dataclasses.field(default_factory=dict)
@@ -1527,7 +1528,11 @@ def _doctor_check_refiner(st: _DoctorState) -> None:
         st.eff_ref_model = str(ref_info["model"])
         st.eff_ref_url = cfg.refiner.effective_base_url("chatgpt")
         prov_disp = "auto -> chatgpt" if raw_ref_prov == "auto" else "chatgpt"
-        oauth_st = inspect_chatgpt_oauth_status(st.env)
+        oauth_st = (
+            st.oauth_status
+            if st.oauth_status is not None
+            else inspect_chatgpt_oauth_status(st.env)
+        )
         auth_status = str(oauth_st.get("status") or "not_configured")
         prof_name = str(oauth_st.get("active_profile") or "default")
         acct_masked = str(oauth_st.get("account_email_masked") or "")
@@ -2042,20 +2047,14 @@ def _cmd_doctor(
     config_arg: str | Path | None = None,
 ) -> int:
     from .config import (
-        explain_pipeline_selection,
         format_archive_summary,
         get_runtime_dir,
-        inspect_chatgpt_oauth_status,
-        resolve_credentials,
     )
-    from .refiner_codex_cli import resolve_codex_cli_status
+    from .refiner import resolve_pipeline_snapshot
 
-    creds = resolve_credentials(cfg, env)
-    oauth_st = inspect_chatgpt_oauth_status(env)
-    codex_cli_st = resolve_codex_cli_status(cfg, env, oauth_st)
-    pipeline = explain_pipeline_selection(
-        cfg, creds, env, oauth_status=oauth_st, codex_cli_status=codex_cli_st
-    )
+    pipe_snap = resolve_pipeline_snapshot(cfg, env=env)
+    creds = pipe_snap.creds
+    pipeline = pipe_snap.explain(cfg, env)
     ph_state = _resolve_placeholder_state(cfg, env, creds, pipeline)
     inv_state = _resolve_invalid_credential_state(cfg, env, creds, pipeline)
     st = _DoctorState(
@@ -2065,7 +2064,8 @@ def _cmd_doctor(
         rt_dir=get_runtime_dir(env, create=False),
         as_json=as_json,
         all_secrets=tuple(creds.all_secret_values()),
-        codex_cli_status=codex_cli_st,
+        oauth_status=pipe_snap.oauth_status,
+        codex_cli_status=pipe_snap.codex_cli_status,
         pipeline=pipeline,
         config_arg=str(config_arg).strip() if config_arg is not None else "",
         placeholder_hits=list(ph_state.hits),

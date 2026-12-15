@@ -2909,9 +2909,11 @@ class TestCodexCliR1ColdReviewFixes(unittest.TestCase):
                 asr_provider=_MinimalStubAsr(),
                 tracker=tracker,
             )
+            from agent_voice_input import refiner_codex_cli as codex_cli_mod
+
             probe_entered = threading.Event()
             release_probe = threading.Event()
-            real_resolve = daemon_mod.resolve_codex_cli_status
+            real_resolve = codex_cli_mod.resolve_codex_cli_status
             probe_calls = 0
 
             def _blocking_resolve(*args, **kwargs):
@@ -2928,7 +2930,7 @@ class TestCodexCliR1ColdReviewFixes(unittest.TestCase):
                 self.assertTrue(daemon.active_pipeline["refiner"]["ready"])
 
                 with mock.patch.object(
-                    daemon_mod, "resolve_codex_cli_status", side_effect=_blocking_resolve
+                    codex_cli_mod, "resolve_codex_cli_status", side_effect=_blocking_resolve
                 ):
                     # Start utterance 1 while still connected, then log out during recording so
                     # the async pipeline worker is the first thread to observe the logout and
@@ -4623,6 +4625,216 @@ class TestCodexCliRuntimeStatusBidirectionalSync(unittest.TestCase):
                 self.assertEqual(ref._prewarm_retry_after, 0.0)
             finally:
                 ref.close()
+
+
+class TestPipelineSnapshot(unittest.TestCase):
+    """Unit tests for the composed ``refiner.resolve_pipeline_snapshot`` entry point."""
+
+    def test_resolve_pipeline_snapshot_single_call_and_lazy_explain(self) -> None:
+        from agent_voice_input import config as cfg_mod
+        from agent_voice_input import refiner_codex_cli as codex_cli_mod
+        from agent_voice_input.refiner import PipelineSnapshot, resolve_pipeline_snapshot
+
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            fake_bin, _, _ = _make_fake_codex(home, {"login_mode": "chatgpt"})
+            env = {
+                "HOME": str(home),
+                "PATH": "",
+                "CODEX_BIN": str(fake_bin),
+                "DASHSCOPE_API_KEY": "sk-dash-snap-test",
+            }
+            cfg = Config(refiner=RefinerConfig(provider="auto"))
+            with (
+                mock.patch.object(
+                    cfg_mod,
+                    "inspect_chatgpt_oauth_status",
+                    wraps=cfg_mod.inspect_chatgpt_oauth_status,
+                ) as mock_oauth,
+                mock.patch.object(
+                    codex_cli_mod,
+                    "resolve_codex_cli_status",
+                    wraps=codex_cli_mod.resolve_codex_cli_status,
+                ) as mock_codex,
+                mock.patch.object(
+                    cfg_mod,
+                    "explain_pipeline_selection",
+                    wraps=cfg_mod.explain_pipeline_selection,
+                ) as mock_explain,
+            ):
+                snap = resolve_pipeline_snapshot(cfg, env=env)
+                self.assertIsInstance(snap, PipelineSnapshot)
+                self.assertEqual(snap.provider, "codex-cli")
+                self.assertEqual(mock_oauth.call_count, 1)
+                self.assertEqual(mock_codex.call_count, 1)
+                self.assertEqual(mock_explain.call_count, 0)
+
+                pipe = snap.explain(cfg, env)
+                self.assertEqual(mock_oauth.call_count, 1)
+                self.assertEqual(mock_codex.call_count, 1)
+                self.assertEqual(mock_explain.call_count, 1)
+                self.assertEqual(pipe["refiner"]["provider"], "codex-cli")
+                self.assertTrue(pipe["refiner"]["ready"])
+                self.assertEqual(pipe["refiner"]["codex_cli_state"], "chatgpt")
+
+    def test_resolve_pipeline_snapshot_precomputed_oauth_short_circuits_disk_read(self) -> None:
+        from agent_voice_input import config as cfg_mod
+        from agent_voice_input.refiner import resolve_pipeline_snapshot
+
+        with tempfile.TemporaryDirectory() as td:
+            env = {
+                "HOME": td,
+                "PATH": "",
+                "DEEPSEEK_API_KEY": "sk-ds-precomputed-oauth",
+            }
+            cfg = Config(refiner=RefinerConfig(provider="auto"))
+            preset_oauth = {
+                "exists": True,
+                "active_profile": "default",
+                "profile": "default",
+                "status": "connected",
+                "corrupted": False,
+                "connected": True,
+                "permissions_ok": True,
+                "has_required_scope": True,
+                "storage_error": "",
+                "account_sub": "sub-preset-123",
+                "account_email_masked": "u***@example.com",
+            }
+            with mock.patch.object(
+                cfg_mod,
+                "inspect_chatgpt_oauth_status",
+                side_effect=AssertionError("must not re-read OAuth store when oauth_status is passed"),
+            ):
+                snap = resolve_pipeline_snapshot(cfg, env=env, oauth_status=preset_oauth)
+                self.assertEqual(snap.provider, "chatgpt")
+                self.assertIs(snap.oauth_status, preset_oauth)
+                self.assertIsNone(snap.codex_cli_status)
+                pipe = snap.explain(cfg, env)
+                self.assertEqual(pipe["refiner"]["provider"], "chatgpt")
+                self.assertTrue(pipe["refiner"]["ready"])
+
+    def test_pipeline_snapshot_repr_redacts_creds_and_oauth_status(self) -> None:
+        from agent_voice_input.refiner import resolve_pipeline_snapshot
+
+        secret_key = "sk-super-secret-deepseek-value-9999"
+        secret_sub = "sub-private-oauth-identity-7777"
+        secret_email = "private-user@example.org"
+        env = {
+            "HOME": "/nonexistent-home-repr-test",
+            "PATH": "",
+            "DEEPSEEK_API_KEY": secret_key,
+        }
+        cfg = Config(refiner=RefinerConfig(provider="deepseek"))
+        preset_oauth = {
+            "exists": True,
+            "status": "connected",
+            "connected": True,
+            "account_sub": secret_sub,
+            "account_email_masked": secret_email,
+        }
+        snap = resolve_pipeline_snapshot(cfg, env=env, oauth_status=preset_oauth)
+        rendered = repr(snap)
+        self.assertIn("provider='deepseek'", rendered)
+        self.assertNotIn(secret_key, rendered)
+        self.assertNotIn(secret_sub, rendered)
+        self.assertNotIn(secret_email, rendered)
+        self.assertNotIn("creds=", rendered)
+        self.assertNotIn("oauth_status=", rendered)
+
+    def test_resolve_pipeline_snapshot_auto_codex_cli_fail_closed_and_explain_override(self) -> None:
+        from agent_voice_input import refiner_codex_cli as codex_cli_mod
+        from agent_voice_input.refiner import resolve_pipeline_snapshot
+
+        with tempfile.TemporaryDirectory() as td:
+            env = {
+                "HOME": td,
+                "PATH": "",
+                "DASHSCOPE_API_KEY": "sk-dash-paid",
+                "DEEPSEEK_API_KEY": "sk-deepseek-paid-must-not-bill",
+            }
+            cfg = Config(refiner=RefinerConfig(provider="auto"))
+            err_status = {
+                "state": "error",
+                "bin": "/usr/local/bin/codex",
+                "reason": "codex login status timed out",
+            }
+            with mock.patch.object(
+                codex_cli_mod, "resolve_codex_cli_status", return_value=err_status
+            ) as mock_probe:
+                snap = resolve_pipeline_snapshot(cfg, env=env)
+                self.assertEqual(mock_probe.call_count, 1)
+                self.assertEqual(snap.provider, "codex-cli")
+                self.assertEqual(snap.codex_cli_status, err_status)
+
+                pipe = snap.explain(cfg, env)
+                self.assertEqual(pipe["refiner"]["provider"], "codex-cli")
+                self.assertFalse(pipe["refiner"]["ready"])
+                self.assertEqual(pipe["refiner"]["codex_cli_state"], "error")
+
+                pipe_override = snap.explain(cfg, env, resolved_provider="off")
+                self.assertEqual(pipe_override["refiner"]["provider"], "off")
+                self.assertEqual(pipe_override["refiner"]["api"], "off")
+
+    def test_cli_doctor_reuses_snapshot_oauth_status_without_second_disk_read(self) -> None:
+        import contextlib
+        import io
+        from agent_voice_input import cli_doctor as doctor_mod
+        from agent_voice_input import config as cfg_mod
+
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            _write_oauth_store_for_test(home, status="connected")
+            env = {
+                "HOME": str(home),
+                "PATH": "",
+                "DASHSCOPE_API_KEY": "sk-dash-doctor-once",
+                "AGENT_VOICE_INPUT_RUNTIME_DIR": str(home / "rt"),
+            }
+            cfg = Config(refiner=RefinerConfig(provider="auto"))
+            buf = io.StringIO()
+            with (
+                mock.patch("agent_voice_input.cli_doctor._doctor_check_env_and_ffmpeg"),
+                mock.patch("agent_voice_input.cli_doctor._doctor_check_platform"),
+                mock.patch("agent_voice_input.cli_doctor._doctor_check_hotwords"),
+                mock.patch("agent_voice_input.cli_doctor._doctor_check_daemon_and_session"),
+                mock.patch("agent_voice_input.cli_doctor._doctor_check_remote_ssh"),
+                mock.patch.object(
+                    cfg_mod,
+                    "inspect_chatgpt_oauth_status",
+                    wraps=cfg_mod.inspect_chatgpt_oauth_status,
+                ) as mock_oauth,
+                contextlib.redirect_stdout(buf),
+            ):
+                doctor_mod._cmd_doctor(cfg, env, as_json=True)
+            self.assertEqual(
+                mock_oauth.call_count,
+                1,
+                f"expected cli_doctor to inspect ChatGPT OAuth store once, got {mock_oauth.call_count}",
+            )
+            doc = json.loads(buf.getvalue())
+            self.assertEqual(doc["pipeline"]["refiner"]["provider"], "chatgpt")
+            self.assertTrue(doc["pipeline"]["refiner"]["ready"])
+
+            # Standalone _doctor_check_refiner fallback when st.oauth_status is None
+            creds = cfg_mod.resolve_credentials(cfg, env)
+            st = doctor_mod._DoctorState(
+                cfg=cfg,
+                env=env,
+                creds=creds,
+                rt_dir=home / "rt",
+                as_json=True,
+                all_secrets=tuple(creds.all_secret_values()),
+                oauth_status=None,
+                pipeline=doc["pipeline"],
+            )
+            with mock.patch.object(
+                cfg_mod,
+                "inspect_chatgpt_oauth_status",
+                wraps=cfg_mod.inspect_chatgpt_oauth_status,
+            ) as mock_fallback:
+                doctor_mod._doctor_check_refiner(st)
+            self.assertEqual(mock_fallback.call_count, 1)
 
 
 if __name__ == "__main__":

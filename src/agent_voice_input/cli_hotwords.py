@@ -220,13 +220,8 @@ def _format_term_selection_summary(sel: Mapping[str, Any], *, asr_label: str) ->
 
 
 def _cmd_hotwords(args: argparse.Namespace, cfg: Config, env: dict[str, str]) -> int:
-    from .config import (
-        ConfigError,
-        explain_pipeline_selection,
-        inspect_chatgpt_oauth_status,
-        resolve_credentials,
-    )
-    from .refiner_codex_cli import resolve_codex_cli_status
+    from .config import ConfigError
+    from .refiner import resolve_pipeline_snapshot
     from .hotwords import (
         MAX_HOTWORD_ALIASES,
         check_hotwords_file,
@@ -264,12 +259,7 @@ def _cmd_hotwords(args: argparse.Namespace, cfg: Config, env: dict[str, str]) ->
             print(f"realpath -> {path_info['realpath']}")
         return 0
 
-    creds = resolve_credentials(cfg, env)
-    hw_oauth_st = inspect_chatgpt_oauth_status(env)
-    hw_codex_st = resolve_codex_cli_status(cfg, env, hw_oauth_st)
-    pipe_sel = explain_pipeline_selection(
-        cfg, creds, env, oauth_status=hw_oauth_st, codex_cli_status=hw_codex_st
-    )
+    pipe_sel = resolve_pipeline_snapshot(cfg, env=env).explain(cfg, env)
     asr_info = pipe_sel["asr"]
     refiner_info = pipe_sel["refiner"]
     eff_asr = str(asr_info["provider"])

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass, field
 import json
 import os
 from pathlib import Path
@@ -10,6 +11,7 @@ import time
 from typing import Any, Callable, Mapping, Sequence
 import uuid
 
+from . import config as _config_mod
 from .config import (
     Config,
     ConfigError,
@@ -665,6 +667,70 @@ def probe_api_key_refiner_inference(
         ms = max(0, int(round((time.monotonic() - t0) * 1000)))
         safe = redact_secrets(str(exc), env, cfg=cfg, extra_secrets=extra_sec)[:160]
         return "FAIL", ms, f"FAIL ({ms}ms: {safe})"
+
+
+@dataclass(frozen=True)
+class PipelineSnapshot:
+    """Single-entry resolved Stage 1/2 pipeline snapshot (credentials + OAuth + codex-cli probe)."""
+
+    creds: ProviderCredentials = field(repr=False)
+    oauth_status: Mapping[str, Any] = field(repr=False)
+    codex_cli_status: Mapping[str, Any] | None
+    provider: str
+
+    def explain(
+        self,
+        cfg: Config,
+        env: Mapping[str, str] | None = None,
+        *,
+        resolved_provider: str | None = None,
+    ) -> dict[str, Any]:
+        return _config_mod.explain_pipeline_selection(
+            cfg,
+            creds=self.creds,
+            env=env,
+            oauth_status=self.oauth_status,
+            codex_cli_status=self.codex_cli_status,
+            resolved_refiner_provider=(
+                resolved_provider if resolved_provider is not None else self.provider
+            ),
+        )
+
+
+def resolve_pipeline_snapshot(
+    cfg: Config,
+    creds: ProviderCredentials | None = None,
+    env: Mapping[str, str] | None = None,
+    *,
+    oauth_status: Mapping[str, Any] | None = None,
+) -> PipelineSnapshot:
+    """Resolve credentials, ChatGPT OAuth status, codex-cli probe, and refiner provider in one pass."""
+    from .refiner_codex_cli import resolve_codex_cli_status
+
+    resolved_creds = (
+        creds if creds is not None else _config_mod.resolve_credentials(cfg, env=env)
+    )
+    resolved_oauth = (
+        oauth_status
+        if oauth_status is not None
+        else _config_mod.inspect_chatgpt_oauth_status(env=env)
+    )
+    codex_status = resolve_codex_cli_status(
+        cfg, env=env, oauth_status=resolved_oauth
+    )
+    provider = _config_mod.select_refiner_provider(
+        cfg,
+        resolved_creds,
+        env=env,
+        oauth_status=resolved_oauth,
+        codex_cli_status=codex_status,
+    )
+    return PipelineSnapshot(
+        creds=resolved_creds,
+        oauth_status=resolved_oauth,
+        codex_cli_status=codex_status,
+        provider=provider,
+    )
 
 
 def create_refiner(

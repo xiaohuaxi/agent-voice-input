@@ -73,13 +73,10 @@ from agent_voice_input.config import (  # noqa: E402
     Config,
     ensure_secure_dir,
     expand_user_path,
-    explain_pipeline_selection,
     get_runtime_dir,
     load_config,
     redact_secrets,
     resolve_archive_audio_dir,
-    resolve_credentials,
-    select_refiner_provider,
 )
 from agent_voice_input.daemon import (  # noqa: E402
     DIAG_FILENAME,
@@ -89,8 +86,7 @@ from agent_voice_input.daemon import (  # noqa: E402
 )
 from agent_voice_input.hotwords import resolve_personal_hotwords_path  # noqa: E402
 from agent_voice_input.platform_wsl import ForegroundWindow, PasteOutcome  # noqa: E402
-from agent_voice_input.refiner import create_refiner  # noqa: E402
-from agent_voice_input.refiner_codex_cli import resolve_codex_cli_status  # noqa: E402
+from agent_voice_input.refiner import create_refiner, resolve_pipeline_snapshot  # noqa: E402
 from agent_voice_input.remote_ssh import SSH_DOCTOR_PING_TIMEOUT_SEC  # noqa: E402
 from agent_voice_input.session_ctx import SessionTracker  # noqa: E402
 from agent_voice_input.session_registry import write_session_registry_entry  # noqa: E402
@@ -141,11 +137,8 @@ def _prepare_isolated_e2e_refiner_guard(
     doctor_extra_args = tuple(extra_args)
     if host_ref_bypassed:
         return locked_cfg, doctor_extra_args, None
-    iso_codex_st = (
-        resolve_codex_cli_status(locked_cfg, e2e_env) if host_ref_prov == "codex-cli" else None
-    )
-    iso_pipe = explain_pipeline_selection(
-        locked_cfg, creds, e2e_env, codex_cli_status=iso_codex_st
+    iso_pipe = resolve_pipeline_snapshot(locked_cfg, creds, e2e_env).explain(
+        locked_cfg, e2e_env
     )
     iso_ref_ready = bool((iso_pipe.get("refiner") or {}).get("ready"))
     if iso_ref_ready:
@@ -948,9 +941,9 @@ def main(argv: list[str] | None = None) -> int:
 
     cfg, raw_env = load_config(config_path=args.config or None)
     clean_env = _strip_fast_env(raw_env)
-    creds = resolve_credentials(cfg, clean_env)
-    host_codex_st = resolve_codex_cli_status(cfg, clean_env)
-    host_pipe = explain_pipeline_selection(cfg, creds, clean_env, codex_cli_status=host_codex_st)
+    host_snap = resolve_pipeline_snapshot(cfg, env=clean_env)
+    creds = host_snap.creds
+    host_pipe = host_snap.explain(cfg, clean_env)
     real_secrets = [s for s in creds.all_secret_values() if s and len(s) >= 4]
     canary_secret = f"canary-{uuid.uuid4().hex}"
     clean_env["AVI_E2E_CANARY_TOKEN"] = canary_secret
@@ -1160,10 +1153,7 @@ def main(argv: list[str] | None = None) -> int:
             )
             real_asr = create_asr_provider(cfg, creds, env=e2e_env)
             asr_proxy = _ObservingAsrProxy(real_asr)
-            e2e_codex_st = resolve_codex_cli_status(cfg, e2e_env)
-            e2e_ref_prov = select_refiner_provider(
-                cfg, creds, e2e_env, codex_cli_status=e2e_codex_st
-            )
+            e2e_ref_prov = resolve_pipeline_snapshot(cfg, creds, e2e_env).provider
             refiner = create_refiner(
                 cfg, creds, env=e2e_env, runtime_dir=rt_dir, resolved_provider=e2e_ref_prov
             )

@@ -25,9 +25,7 @@ from .audio_proc import list_failed_audios
 from .cancel import deadline_after
 from .config import (
     Config,
-    explain_pipeline_selection,
     get_runtime_dir,
-    inspect_chatgpt_oauth_status,
     redact_secrets,
     resolve_credentials,
 )
@@ -530,13 +528,9 @@ def collect_live_diagnostics(
     if isinstance(status_obj.get("pipeline"), Mapping):
         pipeline = status_obj.get("pipeline")
     else:
-        from .refiner_codex_cli import resolve_codex_cli_status
+        from .refiner import resolve_pipeline_snapshot
 
-        diag_oauth_st = inspect_chatgpt_oauth_status(env)
-        diag_codex_st = resolve_codex_cli_status(cfg, env, diag_oauth_st)
-        pipeline = explain_pipeline_selection(
-            cfg, creds, env, oauth_status=diag_oauth_st, codex_cli_status=diag_codex_st
-        )
+        pipeline = resolve_pipeline_snapshot(cfg, creds, env).explain(cfg, env)
 
     sess_meta: dict[str, Any] = {"matched": False}
     try:

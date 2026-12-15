@@ -13,7 +13,7 @@ if str(_SRC_ROOT) not in sys.path:
 from agent_voice_input import __version__  # noqa: E402
 from agent_voice_input.asr_providers import AsrResult, create_asr_provider  # noqa: E402
 from agent_voice_input.audio_proc import _write_temp_0600, list_saved_recordings, process_wav  # noqa: E402
-from agent_voice_input.config import DEFAULT_ASR_BASE_URLS, ensure_secure_dir, expand_user_path, get_runtime_dir, load_config, normalize_asr_provider, normalize_refiner_provider, redact_secrets, resolve_archive_audio_dir, resolve_credentials, select_asr_provider, select_refiner_provider  # noqa: E402
+from agent_voice_input.config import DEFAULT_ASR_BASE_URLS, ensure_secure_dir, expand_user_path, get_runtime_dir, load_config, normalize_asr_provider, normalize_refiner_provider, redact_secrets, resolve_archive_audio_dir, resolve_credentials, select_asr_provider  # noqa: E402
 from agent_voice_input.control_ipc import parse_diag_ts, read_diag_history  # noqa: E402
 from agent_voice_input.daemon_pipeline import _may_run_stage2_refiner, _transcribe_wav_chunks  # noqa: E402
 from agent_voice_input.hotwords import (  # noqa: E402
@@ -27,8 +27,7 @@ from agent_voice_input.hotwords_budget import (  # noqa: E402
     format_stage2_vocabulary_hints,
     resolve_hotwords_quota_spec,
 )
-from agent_voice_input.refiner import create_refiner  # noqa: E402
-from agent_voice_input.refiner_codex_cli import resolve_codex_cli_status  # noqa: E402
+from agent_voice_input.refiner import create_refiner, resolve_pipeline_snapshot  # noqa: E402
 from agent_voice_input.refiner_core import attach_single_hop_context  # noqa: E402
 from agent_voice_input._remote_probe import (  # noqa: E402
     _clean_agy_record,
@@ -654,8 +653,7 @@ def main(argv: list[str] | None = None) -> int:
         iso_rt, trunc_dir = ensure_secure_dir(Path(td) / "rt"), ensure_secure_dir(Path(td) / "rt" / "trunc")
         iso_env = {**env, "AGENT_VOICE_INPUT_RUNTIME_DIR": str(iso_rt)}
         tracker = SessionTracker(home_dir=home, runtime_dir=iso_rt, proc_root=iso_rt / "no_proc", env=iso_env)
-        codex_cli_st = resolve_codex_cli_status(cfg, iso_env)
-        eff_ref_prov = select_refiner_provider(cfg, creds, iso_env, codex_cli_status=codex_cli_st)
+        eff_ref_prov = resolve_pipeline_snapshot(cfg, creds, iso_env).provider
         eff_ref = create_refiner(cfg, creds, env=iso_env, runtime_dir=iso_rt, resolved_provider=eff_ref_prov)
         if asr_from_map is not None and asr_from_doc is not None:
             af_meta = asr_from_doc.get("meta") if isinstance(asr_from_doc.get("meta"), Mapping) else {}

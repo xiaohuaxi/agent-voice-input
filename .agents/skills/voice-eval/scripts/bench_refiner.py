@@ -35,11 +35,9 @@ from agent_voice_input.config import (  # noqa: E402
     RefinerConfig,
     ensure_secure_dir,
     expand_user_path,
-    explain_pipeline_selection,
     load_config,
     redact_secrets,
     resolve_credentials,
-    select_refiner_provider,
 )
 from agent_voice_input.daemon import run_pipeline_once  # noqa: E402
 from agent_voice_input.hotwords import (  # noqa: E402
@@ -51,8 +49,7 @@ from agent_voice_input.hotwords import (  # noqa: E402
 from agent_voice_input.hotwords_budget import (  # noqa: E402
     format_stage2_vocabulary_hints,
 )
-from agent_voice_input.refiner import create_refiner  # noqa: E402
-from agent_voice_input.refiner_codex_cli import resolve_codex_cli_status  # noqa: E402
+from agent_voice_input.refiner import create_refiner, resolve_pipeline_snapshot  # noqa: E402
 from agent_voice_input.refiner_responses import OpenAIResponsesRefiner  # noqa: E402
 from agent_voice_input.refiner_core import (  # noqa: E402
     RefinerResult,
@@ -567,9 +564,7 @@ def _run_wav_benchmark(
             include_git=not args.no_git_status,
             args_api=args.api,
         )
-        h_creds = resolve_credentials(h_cfg, env)
-        h_codex_st = resolve_codex_cli_status(h_cfg, env)
-        h_pipe = explain_pipeline_selection(h_cfg, h_creds, env, codex_cli_status=h_codex_st)
+        h_pipe = resolve_pipeline_snapshot(h_cfg, env=env).explain(h_cfg, env)
         h_ref = h_pipe.get("refiner") if isinstance(h_pipe.get("refiner"), dict) else {}
         host_resolved_by_prov[prov] = (
             str(h_ref.get("provider") or "").strip().lower(),
@@ -638,10 +633,8 @@ def _run_wav_benchmark(
                     runtime_dir=prov_rt,
                     proc_root=rt_dir / "no_proc",
                 )
-                p_codex_st = resolve_codex_cli_status(p_cfg, p_wav_env)
-                p_eff_prov = select_refiner_provider(
-                    p_cfg, creds, p_wav_env, codex_cli_status=p_codex_st
-                )
+                p_pipe_snap = resolve_pipeline_snapshot(p_cfg, creds, p_wav_env)
+                p_eff_prov = p_pipe_snap.provider
                 ref = create_refiner(
                     p_cfg,
                     creds,
@@ -655,9 +648,7 @@ def _run_wav_benchmark(
                         and not host_ref_bypassed
                         and isinstance(ref, OpenAIResponsesRefiner)
                     ):
-                        iso_pipe = explain_pipeline_selection(
-                            p_cfg, creds, p_wav_env, codex_cli_status=p_codex_st
-                        )
+                        iso_pipe = p_pipe_snap.explain(p_cfg, p_wav_env)
                         if not bool((iso_pipe.get("refiner") or {}).get("ready")):
                             print(
                                 "Skipping isolated WAV benchmark for 'chatgpt': isolated "
@@ -849,10 +840,7 @@ def main(argv: list[str] | None = None) -> int:
             p_snap = p_tracker.sync_session(match=snap.match)
             assert p_snap is not None
 
-            p_codex_st = resolve_codex_cli_status(p_cfg, env)
-            eff_ref_prov = select_refiner_provider(
-                p_cfg, creds, env, codex_cli_status=p_codex_st
-            )
+            eff_ref_prov = resolve_pipeline_snapshot(p_cfg, creds, env).provider
             ref = create_refiner(
                 p_cfg, creds, env=env, runtime_dir=prov_rt, resolved_provider=eff_ref_prov
             )

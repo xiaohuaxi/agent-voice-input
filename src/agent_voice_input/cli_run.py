@@ -126,13 +126,11 @@ def _run_wav_or_live(
 ) -> int:
     from . import __version__
     from .config import (
-        explain_pipeline_selection,
         get_runtime_dir,
-        inspect_chatgpt_oauth_status,
         redact_secrets,
         resolve_credentials,
     )
-    from .refiner_codex_cli import resolve_codex_cli_status
+    from .refiner import resolve_pipeline_snapshot
     from .control_ipc import (
         append_diag_record,
         compute_package_build_id,
@@ -150,13 +148,10 @@ def _run_wav_or_live(
         print("error: --file path cannot be empty", file=sys.stderr)
         return 1
 
-    creds_pre = resolve_credentials(cfg, env)
-    oauth_pre = inspect_chatgpt_oauth_status(env)
-    codex_pre = resolve_codex_cli_status(cfg, env, oauth_pre)
-    pipe_pre = explain_pipeline_selection(
-        cfg, creds_pre, env, oauth_status=oauth_pre, codex_cli_status=codex_pre
-    )
-    resolved_ref_prov = str(pipe_pre["refiner"]["provider"])
+    pipe_snap_pre = resolve_pipeline_snapshot(cfg, env=env)
+    creds_pre = pipe_snap_pre.creds
+    pipe_pre = pipe_snap_pre.explain(cfg, env)
+    resolved_ref_prov = pipe_snap_pre.provider
     inv_pre = _resolve_invalid_credential_state(cfg, env, creds_pre, pipe_pre)
     if inv_pre.asr_key is not None:
         inv_var, inv_rsn = inv_pre.asr_key
@@ -663,12 +658,11 @@ def _cmd_start(
         explain_pipeline_selection,
         format_archive_summary,
         get_runtime_dir,
-        inspect_chatgpt_oauth_status,
         redact_secrets,
         resolve_config_source_path,
         resolve_credentials,
     )
-    from .refiner_codex_cli import resolve_codex_cli_status
+    from .refiner import resolve_pipeline_snapshot
     from .control_ipc import (
         DIAG_FILENAME,
         _LEGACY_DIAG_FILENAME,
@@ -721,11 +715,7 @@ def _cmd_start(
                 cfg, creds, env, oauth_status={}, resolved_refiner_provider="off"
             )
         else:
-            oauth_st = inspect_chatgpt_oauth_status(env)
-            codex_cli_st = resolve_codex_cli_status(cfg, env, oauth_st)
-            raw_pipe = explain_pipeline_selection(
-                cfg, creds, env, oauth_status=oauth_st, codex_cli_status=codex_cli_st
-            )
+            raw_pipe = resolve_pipeline_snapshot(cfg, creds, env).explain(cfg, env)
         return _apply_cred_checks(raw_pipe)
 
     st = probe_daemon_status(rt_dir_probe, timeout_sec=1.0) if rt_dir_probe.is_dir() else {"ok": False, "state": "stopped"}

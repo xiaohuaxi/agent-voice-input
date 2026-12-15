@@ -58,7 +58,6 @@ from .config import (
     resolve_config_source_path,
     resolve_credentials,
     resolve_oauth_auth_dir,
-    select_refiner_provider,
 )
 from .control_ipc import (
     CONTROL_REQUEST_MAX_BYTES,
@@ -168,8 +167,8 @@ from .platform_common import (
 from .platform_linux import LinuxPlatform, validate_linux_desktop_session
 from .platform_macos import MacOSPlatform
 from .platform_wsl import WslPlatform, is_wsl
-from .refiner import create_refiner
-from .refiner_codex_cli import _CODEX_CLI_STATES, CodexRuntimeStatus, resolve_codex_cli_status
+from .refiner import PipelineSnapshot, create_refiner, resolve_pipeline_snapshot
+from .refiner_codex_cli import _CODEX_CLI_STATES, CodexRuntimeStatus
 from .refiner_core import BaseRefiner, RefinerResult, make_oauth_http_request_fn
 from .session_ctx import SessionTracker
 from .session_model import SessionSnapshot
@@ -477,7 +476,7 @@ class VoiceInputDaemon:
         self._oauth_stat_sig: tuple[int, ...] | object | None = None
         init_oauth_st: dict[str, Any] | None = None
         init_oauth_snap: tuple[str, str, str, bool, bool, bool] | None = None
-        init_codex_st: dict[str, Any] | None = None
+        init_pipe_snap: PipelineSnapshot | None = None
         self._oauth_snapshot: tuple[str, str, str, bool, bool, bool] | None = None
         self._general_history_identity_mismatch: bool = False
         self.build_id: str = compute_package_build_id()
@@ -487,14 +486,10 @@ class VoiceInputDaemon:
         if not self._owns_refiner:
             if need_oauth_inspect:
                 init_oauth_st, init_oauth_snap = self._inspect_oauth_state()
-            init_codex_st = resolve_codex_cli_status(cfg, ref_env, init_oauth_st)
-            self.resolved_refiner_provider = select_refiner_provider(
-                cfg,
-                self.creds,
-                ref_env,
-                oauth_status=init_oauth_st,
-                codex_cli_status=init_codex_st,
+            init_pipe_snap = resolve_pipeline_snapshot(
+                cfg, self.creds, ref_env, oauth_status=init_oauth_st
             )
+            self.resolved_refiner_provider = init_pipe_snap.provider
             self.refiner = refiner  # type: ignore[assignment]
             if self.resolved_refiner_provider == "chatgpt":
                 self._oauth_snapshot = init_oauth_snap
@@ -513,14 +508,10 @@ class VoiceInputDaemon:
                     self._oauth_snapshot = (
                         init_oauth_snap if self._oauth_hot_reload_enabled else None
                     )
-                    init_codex_st = resolve_codex_cli_status(cfg, ref_env, init_oauth_st)
-                    self.resolved_refiner_provider = select_refiner_provider(
-                        cfg,
-                        self.creds,
-                        ref_env,
-                        oauth_status=init_oauth_st,
-                        codex_cli_status=init_codex_st,
+                    init_pipe_snap = resolve_pipeline_snapshot(
+                        cfg, self.creds, ref_env, oauth_status=init_oauth_st
                     )
+                    self.resolved_refiner_provider = init_pipe_snap.provider
                     if self.resolved_refiner_provider == "chatgpt" and self._oauth_snapshot is None:
                         self._oauth_snapshot = init_oauth_snap
                     candidate = create_refiner(
@@ -622,13 +613,11 @@ class VoiceInputDaemon:
                 extra_refiner_fields=extra_fields,
             )
         else:
-            self.active_pipeline = explain_pipeline_selection(
+            assert init_pipe_snap is not None
+            self.active_pipeline = init_pipe_snap.explain(
                 cfg,
-                self.creds,
                 ref_env,
-                oauth_status=init_oauth_st,
-                codex_cli_status=init_codex_st,
-                resolved_refiner_provider=self.resolved_refiner_provider,
+                resolved_provider=self.resolved_refiner_provider,
             )
             self.active_pipeline["refiner"]["provider"] = self.resolved_refiner_provider
         if (actual_asr := str(getattr(self.asr_provider, "provider_name", "") or "").strip()):
@@ -1115,23 +1104,16 @@ class VoiceInputDaemon:
                         if not allow_codex_probe:
                             return False
 
-                    new_codex_st = resolve_codex_cli_status(
-                        self.cfg, self._refiner_env, new_oauth_st
-                    )
-                    new_prov = select_refiner_provider(
+                    new_pipe_snap = resolve_pipeline_snapshot(
                         self.cfg,
                         self.creds,
                         self._refiner_env,
                         oauth_status=new_oauth_st,
-                        codex_cli_status=new_codex_st,
                     )
-                    new_pipeline = explain_pipeline_selection(
+                    new_prov = new_pipe_snap.provider
+                    new_pipeline = new_pipe_snap.explain(
                         self.cfg,
-                        self.creds,
                         self._refiner_env,
-                        oauth_status=new_oauth_st,
-                        codex_cli_status=new_codex_st,
-                        resolved_refiner_provider=new_prov,
                     )
                     if actual_asr := str(getattr(self.asr_provider, "provider_name", "") or "").strip():
                         new_pipeline["asr"]["provider"] = actual_asr
