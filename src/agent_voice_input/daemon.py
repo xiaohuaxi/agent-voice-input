@@ -42,6 +42,7 @@ from .cancel import (
 from .config import (
     Config,
     ConfigError,
+    REFINER_PROVIDER_ALIASES,
     ensure_secure_dir,
     explain_pipeline_selection,
     find_invalid_credential_reason,
@@ -127,6 +128,7 @@ from .daemon_pipeline import (
 )
 from .deferred_paste import DeferredPasteController
 from .general_history import GeneralHistoryStore
+from .general_history_store import GeneralHistoryPersistence, compute_receiver_fingerprint
 from .hotwords import resolve_personal_hotwords_path
 from .hotwords_budget import summarize_stage2_hotwords_budget
 from .http_transport import evict_all_keepalive_connections
@@ -178,6 +180,7 @@ _CLOSE_JOIN_TIMEOUT_SEC: float = 3.0
 _PLATFORM_CLOSE_RESERVE_SEC: float = 2.5
 _UNIX_SOCK_MAX_BYTES_DARWIN: int = 103
 _UNIX_SOCK_MAX_BYTES_LINUX: int = 107
+_OAUTH_SIG_NEEDS_CONVERGE: object = object()
 
 
 class _UnavailableRefiner(BaseRefiner):
@@ -444,6 +447,7 @@ class VoiceInputDaemon:
                 elif cfg.refiner.context_max_chars != getattr(tracker, "context_max_chars", cfg.refiner.context_max_chars):
                     tracker.context_max_chars = max(0, int(cfg.refiner.context_max_chars))
         self.asr_provider = asr_provider or create_asr_provider(cfg, self.creds, env=self.env)
+        self._owns_general_history: bool = general_history is None
         self.general_history: GeneralHistoryStore | None = (
             general_history
             if general_history is not None
@@ -467,23 +471,149 @@ class VoiceInputDaemon:
         self._oauth_keepalive_lock = threading.Lock()
         self._last_oauth_keepalive_check: float = -1e9
         self._keepalive_thread: threading.Thread | None = None
-        self._oauth_stat_sig: tuple[int, ...] | None = (
-            oauth_stat_signature(self._oauth_auth_dir)
-            if self._oauth_hot_reload_enabled and self._oauth_auth_dir is not None
-            else None
-        )
-        self._oauth_snapshot: tuple[str, str, str, bool, bool, bool] | None = (
-            self._snapshot_oauth_state()
-            if self._oauth_hot_reload_enabled and self._oauth_auth_dir is not None
-            else None
-        )
+        self._oauth_stat_sig: tuple[int, ...] | object | None = None
+        init_oauth_st: dict[str, Any] | None = None
+        init_oauth_snap: tuple[str, str, str, bool, bool, bool] | None = None
+        self._oauth_snapshot: tuple[str, str, str, bool, bool, bool] | None = None
+        self._general_history_identity_mismatch: bool = False
         self.build_id: str = compute_package_build_id()
-        self.resolved_refiner_provider = select_refiner_provider(cfg, self.creds, ref_env)
-        self.refiner = refiner or create_refiner(cfg, self.creds, env=ref_env, runtime_dir=self.runtime_dir)
-        self.active_pipeline: dict[str, Any] = explain_pipeline_selection(cfg, self.creds, ref_env)
+        need_oauth_inspect = self._oauth_auth_dir is not None and (
+            self._oauth_hot_reload_enabled or raw_ref_cfg in ("auto", "chatgpt", "codex")
+        )
+        if not self._owns_refiner:
+            if need_oauth_inspect:
+                init_oauth_st, init_oauth_snap = self._inspect_oauth_state()
+            self.resolved_refiner_provider = select_refiner_provider(
+                cfg, self.creds, ref_env, oauth_status=init_oauth_st
+            )
+            self.refiner = refiner  # type: ignore[assignment]
+            if self.resolved_refiner_provider == "chatgpt":
+                self._oauth_snapshot = init_oauth_snap
+        else:
+            init_drifted = False
+            drift_reason = ""
+            init_unavail_status_cat = "unavailable"
+            built_refiner: BaseRefiner | None = None
+            for attempt in range(2):
+                candidate: BaseRefiner | None = None
+                try:
+                    if self._oauth_hot_reload_enabled and self._oauth_auth_dir is not None:
+                        self._oauth_stat_sig = oauth_stat_signature(self._oauth_auth_dir)
+                    if need_oauth_inspect:
+                        init_oauth_st, init_oauth_snap = self._inspect_oauth_state()
+                    self._oauth_snapshot = (
+                        init_oauth_snap if self._oauth_hot_reload_enabled else None
+                    )
+                    self.resolved_refiner_provider = select_refiner_provider(
+                        cfg, self.creds, ref_env, oauth_status=init_oauth_st
+                    )
+                    if self.resolved_refiner_provider == "chatgpt" and self._oauth_snapshot is None:
+                        self._oauth_snapshot = init_oauth_snap
+                    candidate = create_refiner(
+                        cfg,
+                        self.creds,
+                        env=ref_env,
+                        runtime_dir=self.runtime_dir,
+                        resolved_provider=self.resolved_refiner_provider,
+                    )
+                    if (
+                        self._oauth_auth_dir is not None
+                        and init_oauth_snap is not None
+                        and (
+                            self._oauth_hot_reload_enabled
+                            or self.resolved_refiner_provider == "chatgpt"
+                        )
+                    ):
+                        try:
+                            _, post_snap = self._inspect_oauth_state()
+                            attempt_drifted = post_snap != init_oauth_snap
+                        except Exception as post_exc:
+                            attempt_drifted = True
+                            drift_reason = self._redact(post_exc)
+                        if attempt_drifted:
+                            self._safe_close_refiner_obj(candidate)
+                            candidate = None
+                            init_drifted = True
+                            if attempt == 0:
+                                continue
+                            if not drift_reason:
+                                drift_reason = (
+                                    "ChatGPT OAuth state changed during refiner initialization; "
+                                    "falling back to ASR draft until state stabilizes"
+                                )
+                            break
+                    built_refiner = candidate
+                    init_drifted = False
+                    break
+                except Exception as exc:
+                    if candidate is not None:
+                        self._safe_close_refiner_obj(candidate)
+                    if attempt == 0 and not init_drifted:
+                        raise
+                    init_drifted = True
+                    drift_reason = self._redact(exc)
+                    if isinstance(exc, ConfigError):
+                        init_unavail_status_cat = "config_conflict"
+                    break
+            if init_drifted or built_refiner is None:
+                self._general_history_identity_mismatch = True
+                self._oauth_stat_sig = _OAUTH_SIG_NEEDS_CONVERGE
+                self._oauth_snapshot = None
+                self.resolved_refiner_provider = "chatgpt"
+                self.refiner = _UnavailableRefiner(
+                    "chatgpt",
+                    drift_reason
+                    or "ChatGPT OAuth state changed during refiner initialization",
+                    status_category=init_unavail_status_cat,
+                )
+            else:
+                self.refiner = built_refiner
+                actual_prov = self._actual_refiner_provider(self.refiner)
+                if actual_prov and actual_prov != self.resolved_refiner_provider:
+                    self.resolved_refiner_provider = actual_prov
+                    self._general_history_identity_mismatch = True
+        self._history_persistence = GeneralHistoryPersistence(
+            env=self.env,
+            log_fn=self._log_info,
+        )
+        self._general_history_gen: int = 0
+        self._general_history_flushed: bool = False
+        self._general_history_fingerprint: str = self._compute_general_history_fingerprint_locked()
+        if isinstance(self.refiner, _UnavailableRefiner):
+            asr_pipe = explain_pipeline_selection(
+                cfg,
+                self.creds,
+                ref_env,
+                oauth_status={},
+                resolved_refiner_provider="off",
+            )["asr"]
+            unavail_cat = self.refiner.status_category
+            self.active_pipeline: dict[str, Any] = {
+                "asr": asr_pipe,
+                "refiner": {
+                    "provider": self.refiner.provider_name,
+                    "model": "",
+                    "ready": False,
+                    "bypassed": False,
+                    "reason": self.refiner.reason,
+                    "status_category": unavail_cat,
+                    "auth_status": "config_conflict" if unavail_cat == "config_conflict" else "unknown",
+                    "permissions_ok": True,
+                    "has_required_scope": False,
+                    "corrupted": unavail_cat == "corrupted",
+                },
+            }
+        else:
+            self.active_pipeline = explain_pipeline_selection(
+                cfg,
+                self.creds,
+                ref_env,
+                oauth_status=init_oauth_st,
+                resolved_refiner_provider=self.resolved_refiner_provider,
+            )
+            self.active_pipeline["refiner"]["provider"] = self.resolved_refiner_provider
         if (actual_asr := str(getattr(self.asr_provider, "provider_name", "") or "").strip()):
             self.active_pipeline["asr"]["provider"] = actual_asr
-        self.active_pipeline["refiner"]["provider"] = self.resolved_refiner_provider
         self._asr_key_ready: bool = True if asr_provider is not None else self._compute_asr_key_ready()
         if asr_provider is None and not self._asr_key_ready:
             self.active_pipeline["asr"]["ready"] = False
@@ -619,8 +749,10 @@ class VoiceInputDaemon:
         except Exception:
             return False
 
-    def _snapshot_oauth_state(self) -> tuple[str, str, str, bool, bool, bool]:
-        st = inspect_chatgpt_oauth_status(self._refiner_env)
+    @staticmethod
+    def _oauth_snapshot_from_status(
+        st: Mapping[str, Any],
+    ) -> tuple[str, str, str, bool, bool, bool]:
         return (
             str(st.get("active_profile") or ""),
             str(st.get("account_sub") or ""),
@@ -628,6 +760,126 @@ class VoiceInputDaemon:
             bool(st.get("has_required_scope")),
             bool(st.get("permissions_ok", True)),
             bool(st.get("storage_error")),
+        )
+
+    def _inspect_oauth_state(
+        self,
+    ) -> tuple[dict[str, Any], tuple[str, str, str, bool, bool, bool]]:
+        st = inspect_chatgpt_oauth_status(self._refiner_env)
+        return st, self._oauth_snapshot_from_status(st)
+
+    def _snapshot_oauth_state(self) -> tuple[str, str, str, bool, bool, bool]:
+        _, snap = self._inspect_oauth_state()
+        return snap
+
+    @staticmethod
+    def _actual_refiner_provider(ref: BaseRefiner | None) -> str:
+        if ref is None or isinstance(ref, _UnavailableRefiner):
+            return ""
+        raw = str(getattr(ref, "provider_name", "") or "").strip().lower()
+        return REFINER_PROVIDER_ALIASES.get(raw, raw) if raw else ""
+
+    def _current_oauth_identity_locked(self) -> tuple[str, str]:
+        if self.resolved_refiner_provider != "chatgpt" or self._oauth_snapshot is None:
+            return "", ""
+        prof, sub, status, has_scope, perms_ok, storage_err = self._oauth_snapshot
+        if status == "connected" and has_scope and perms_ok and not storage_err and sub:
+            return (prof or "default"), sub
+        return "", ""
+
+    def _compute_general_history_fingerprint_locked(self) -> str:
+        if (
+            not self.cfg.refiner.general_history.enabled
+            or isinstance(self.refiner, _UnavailableRefiner)
+            or self._general_history_identity_mismatch
+        ):
+            return ""
+        prov = self.resolved_refiner_provider
+        if self._owns_refiner:
+            actual_prov = self._actual_refiner_provider(self.refiner)
+            if actual_prov and actual_prov != prov:
+                return ""
+        elif not prov or prov == "off":
+            prov = str(getattr(self.refiner, "provider_name", "") or "").strip().lower()
+        oauth_prof, oauth_sub = self._current_oauth_identity_locked()
+        return compute_receiver_fingerprint(
+            provider=prov,
+            base_url=self.cfg.refiner.effective_base_url(prov),
+            model=self.cfg.refiner.effective_model(prov),
+            oauth_profile=oauth_prof,
+            oauth_account_sub=oauth_sub,
+        )
+
+    def _startup_general_history_after_lock(self) -> bool:
+        with self._lock:
+            fp = self._compute_general_history_fingerprint_locked()
+            self._general_history_fingerprint = fp
+            store = self.general_history
+        return self._history_persistence.startup_after_lock(
+            enabled=self.cfg.refiner.general_history.enabled,
+            persist_mode=self.cfg.refiner.general_history.persist,
+            store=store,
+            receiver_fingerprint=fp,
+            redact_fn=self._redact_str,
+        )
+
+    def _is_active_general_history(
+        self,
+        utt_history: GeneralHistoryStore | None,
+        *,
+        expected_gen: int | None = None,
+    ) -> bool:
+        with self._lock:
+            if (
+                utt_history is None
+                or utt_history is not self.general_history
+                or self._general_history_flushed
+                or utt_history.frozen
+            ):
+                return False
+            if expected_gen is not None and self._general_history_gen != expected_gen:
+                return False
+            return True
+
+    def _on_general_history_committed(
+        self, utt_history: GeneralHistoryStore | None, expected_gen: int
+    ) -> None:
+        if self.cfg.refiner.general_history.persist != "always":
+            return
+        with self._lock:
+            if (
+                utt_history is None
+                or utt_history is not self.general_history
+                or self._general_history_flushed
+                or utt_history.frozen
+                or self._general_history_gen != expected_gen
+            ):
+                return
+            fp = self._general_history_fingerprint
+        self._history_persistence.save_snapshot(
+            utt_history,
+            receiver_fingerprint=fp,
+            redact_fn=self._redact_str,
+            generation=expected_gen,
+        )
+
+    def _flush_general_history_on_close(self) -> None:
+        with self._lock:
+            if self._general_history_flushed:
+                return
+            self._general_history_flushed = True
+            store = self.general_history
+            if store is not None and (self._owns_general_history or self._history_persistence.owned):
+                store.freeze()
+            fp = self._general_history_fingerprint
+            self._general_history_gen += 1
+            close_gen = self._general_history_gen
+        self._history_persistence.flush_on_close(
+            store,
+            persist_mode=self.cfg.refiner.general_history.persist,
+            receiver_fingerprint=fp,
+            redact_fn=self._redact_str,
+            close_generation=close_gen,
         )
 
     def _maybe_hot_reload_oauth_refiner(self) -> bool:
@@ -657,40 +909,80 @@ class VoiceInputDaemon:
                     return False
                 old_snap = self._oauth_snapshot
                 cur_prov = self.resolved_refiner_provider
+                had_identity_mismatch = self._general_history_identity_mismatch
 
+            new_oauth_st: dict[str, Any] | None = None
             new_snap: tuple[str, str, str, bool, bool, bool] | None = None
             new_prov: str | None = None
+            new_pipeline: dict[str, Any] | None = None
+            new_refiner: BaseRefiner | None = None
             disabled_reason = ""
+            oauth_drifted = False
+            saw_drift = False
+            reload_sig: tuple[int, ...] | object | None = sig
             try:
-                new_snap = self._snapshot_oauth_state()
-                same_connected_account = (
-                    old_snap is not None
-                    and cur_prov == "chatgpt"
-                    and old_snap[0] == new_snap[0]
-                    and old_snap[1] == new_snap[1]
-                    and old_snap[2:] == ("connected", True, True, False)
-                    and new_snap[2:] == ("connected", True, True, False)
-                )
-                if same_connected_account:
-                    with self._lock:
-                        self._oauth_stat_sig = sig
-                        self._oauth_snapshot = new_snap
-                    return False
+                for attempt in range(2):
+                    if attempt > 0:
+                        try:
+                            reload_sig = oauth_stat_signature(self._oauth_auth_dir)
+                        except Exception:
+                            reload_sig = _OAUTH_SIG_NEEDS_CONVERGE
+                    new_oauth_st, new_snap = self._inspect_oauth_state()
+                    if attempt == 0:
+                        same_connected_account = (
+                            not had_identity_mismatch
+                            and old_snap is not None
+                            and cur_prov == "chatgpt"
+                            and old_snap[0] == new_snap[0]
+                            and old_snap[1] == new_snap[1]
+                            and old_snap[2:] == ("connected", True, True, False)
+                            and new_snap[2:] == ("connected", True, True, False)
+                        )
+                        if same_connected_account:
+                            with self._lock:
+                                self._oauth_stat_sig = reload_sig
+                                self._oauth_snapshot = new_snap
+                            return False
 
-                new_prov = select_refiner_provider(self.cfg, self.creds, self._refiner_env)
-                new_pipeline = explain_pipeline_selection(self.cfg, self.creds, self._refiner_env)
-                if actual_asr := str(getattr(self.asr_provider, "provider_name", "") or "").strip():
-                    new_pipeline["asr"]["provider"] = actual_asr
-                new_pipeline["refiner"]["provider"] = new_prov
-                if not self._asr_key_ready:
-                    new_pipeline["asr"]["ready"] = False
-                new_refiner: BaseRefiner = create_refiner(
-                    self.cfg, self.creds, env=self._refiner_env, runtime_dir=self.runtime_dir
-                )
+                    new_prov = select_refiner_provider(
+                        self.cfg, self.creds, self._refiner_env, oauth_status=new_oauth_st
+                    )
+                    new_pipeline = explain_pipeline_selection(
+                        self.cfg,
+                        self.creds,
+                        self._refiner_env,
+                        oauth_status=new_oauth_st,
+                        resolved_refiner_provider=new_prov,
+                    )
+                    if actual_asr := str(getattr(self.asr_provider, "provider_name", "") or "").strip():
+                        new_pipeline["asr"]["provider"] = actual_asr
+                    new_pipeline["refiner"]["provider"] = new_prov
+                    if not self._asr_key_ready:
+                        new_pipeline["asr"]["ready"] = False
+                    candidate_refiner: BaseRefiner = create_refiner(
+                        self.cfg,
+                        self.creds,
+                        env=self._refiner_env,
+                        runtime_dir=self.runtime_dir,
+                        resolved_provider=new_prov,
+                    )
+                    try:
+                        _, post_snap = self._inspect_oauth_state()
+                        attempt_drifted = post_snap != new_snap
+                    except Exception:
+                        attempt_drifted = True
+                    if not attempt_drifted:
+                        new_refiner = candidate_refiner
+                        oauth_drifted = False
+                        break
+                    self._safe_close_refiner_obj(candidate_refiner)
+                    saw_drift = True
+                    oauth_drifted = True
             except Exception as exc:
                 safe_err = self._redact(exc)
                 lock_chatgpt = (
-                    new_prov == "chatgpt"
+                    saw_drift
+                    or new_prov == "chatgpt"
                     or (
                         new_snap is not None
                         and new_snap[2] not in ("not_configured", "logged_out")
@@ -752,19 +1044,81 @@ class VoiceInputDaemon:
                     },
                 }
                 new_refiner = _UnavailableRefiner("chatgpt", safe_err, status_category=status_cat)
+                if saw_drift:
+                    oauth_drifted = True
+                elif new_snap is not None:
+                    try:
+                        _, post_snap = self._inspect_oauth_state()
+                        oauth_drifted = post_snap != new_snap
+                    except Exception:
+                        oauth_drifted = True
+
+            if oauth_drifted and new_refiner is None:
+                drift_reason = (
+                    "ChatGPT OAuth state changed during refiner reload; "
+                    "falling back to ASR draft until state stabilizes"
+                )
+                disabled_reason = drift_reason
+                new_prov = "chatgpt"
+                new_snap = None
+                with self._lock:
+                    asr_pipe_copy = dict(self.active_pipeline.get("asr") or {})
+                new_pipeline = {
+                    "asr": asr_pipe_copy,
+                    "refiner": {
+                        "provider": "chatgpt",
+                        "model": "",
+                        "ready": False,
+                        "bypassed": False,
+                        "reason": drift_reason,
+                        "status_category": "unavailable",
+                        "auth_status": "unknown",
+                        "permissions_ok": True,
+                        "has_required_scope": False,
+                        "corrupted": False,
+                    },
+                }
+                new_refiner = _UnavailableRefiner(
+                    "chatgpt", drift_reason, status_category="unavailable"
+                )
+
+            assert new_refiner is not None and new_pipeline is not None and new_prov is not None
+            actual_prov = self._actual_refiner_provider(new_refiner)
+            provider_mismatch = bool(actual_prov and actual_prov != new_prov)
+            if provider_mismatch:
+                new_prov = actual_prov
+                new_pipeline["refiner"]["provider"] = actual_prov
+            identity_mismatch = provider_mismatch or oauth_drifted
 
             close_now: BaseRefiner | None = None
             swapped = False
+            clear_disk_history = False
+            new_hist_gen = 0
             with self._lock:
                 if self._stop_evt.is_set() or self._refiner_closed:
                     close_now = new_refiner
                 else:
+                    old_fp = self._general_history_fingerprint
                     old_refiner = self.refiner
                     self.refiner = new_refiner
                     self.resolved_refiner_provider = new_prov
                     self.active_pipeline = new_pipeline
-                    self._oauth_stat_sig = sig
-                    self._oauth_snapshot = new_snap
+                    self._oauth_stat_sig = (
+                        _OAUTH_SIG_NEEDS_CONVERGE if oauth_drifted else reload_sig
+                    )
+                    self._oauth_snapshot = None if oauth_drifted else new_snap
+                    self._general_history_identity_mismatch = identity_mismatch
+                    new_fp = self._compute_general_history_fingerprint_locked()
+                    self._general_history_fingerprint = new_fp
+                    if identity_mismatch or had_identity_mismatch or new_fp != old_fp:
+                        self._general_history_gen += 1
+                        new_hist_gen = self._general_history_gen
+                        if self.general_history is not None:
+                            self.general_history.freeze()
+                            self.general_history = GeneralHistoryStore(
+                                self.cfg.refiner.general_history
+                            )
+                        clear_disk_history = True
                     swapped = True
                     if old_refiner is not new_refiner:
                         if self._refiner_instance_users.get(id(old_refiner), 0) > 0:
@@ -773,6 +1127,9 @@ class VoiceInputDaemon:
                             close_now = old_refiner
             if close_now is not None:
                 self._safe_close_refiner_obj(close_now)
+            if clear_disk_history:
+                self._history_persistence.delete_snapshot(min_generation=new_hist_gen)
+                self._log_info("general_history cleared on refiner receiver/account change")
             if swapped:
                 if disabled_reason:
                     self._log_info(
@@ -3392,6 +3749,13 @@ class VoiceInputDaemon:
             extra_deliv_kw: dict[str, Any] = {}
             if same_window_verifier is not None:
                 extra_deliv_kw["same_window_verifier"] = same_window_verifier
+            def _before_commit() -> bool:
+                if task.cancel_token.is_committed():
+                    return True
+                if self._stop_evt.is_set():
+                    return False
+                return task.cancel_token.try_commit()
+
             paste_out = self.platform.deliver_text(
                 final_text,
                 seq_id=task.seq_id,
@@ -3399,9 +3763,12 @@ class VoiceInputDaemon:
                 origin_window=origin_win,
                 fallback_clipboard_text=fallback_txt,
                 suppress_beep=lambda: self._is_recording_or_stopping() or task.silent_hud,
-                is_cancelled=lambda: self._stop_evt.is_set() or task.cancel_token.is_cancelled(),
+                is_cancelled=lambda: (
+                    (not task.cancel_token.is_committed() and self._stop_evt.is_set())
+                    or task.cancel_token.is_cancelled()
+                ),
                 before_clipboard_write=lambda: self._wait_clipboard_settle(task.cancel_token),
-                before_commit=task.cancel_token.try_commit,
+                before_commit=_before_commit,
                 **extra_deliv_kw,
             )
             now_done = self.clock_fn()
@@ -3789,13 +4156,23 @@ class VoiceInputDaemon:
         stage2_ref_res: RefinerResult | None = None
         run_exc: Exception | None = None
         utt_refiner: BaseRefiner = self.refiner
+        utt_history: GeneralHistoryStore | None = None
+        utt_oauth_profile = ""
+        utt_oauth_sub = ""
+        utt_hist_gen = 0
         pinned_utt_refiner = False
         try:
             try:
                 self._maybe_hot_reload_oauth_refiner()
             except Exception as reload_exc:
                 self._log_info(f"oauth hot-reload skipped: {self._redact(reload_exc)}")
-            acquired_ref = self._acquire_pinned_refiner()
+            (
+                acquired_ref,
+                utt_history,
+                utt_oauth_profile,
+                utt_oauth_sub,
+                utt_hist_gen,
+            ) = self._acquire_pinned_utterance_context()
             if acquired_ref is not None:
                 utt_refiner = acquired_ref
                 pinned_utt_refiner = True
@@ -3899,8 +4276,10 @@ class VoiceInputDaemon:
                         is_cancelled=cancel_fn,
                         cancel_token=task.cancel_token,
                         cancel_reason_fn=reason_fn,
-                        general_history=self.general_history,
+                        general_history=utt_history,
                         will_run_stage2=will_refine,
+                        oauth_pinned_profile=utt_oauth_profile,
+                        oauth_expected_account_sub=utt_oauth_sub,
                     )
                 except Exception as exc:
                     if rsn := reason_fn():
@@ -3956,8 +4335,16 @@ class VoiceInputDaemon:
                     version=__version__,
                     build_id=self.build_id,
                 ),
-                general_history=self.general_history,
+                general_history=utt_history,
                 refiner_provider=self.cfg.refiner.provider,
+                redact_text_fn=self._redact_str,
+                can_commit_history_fn=lambda: (
+                    task.cancel_token.is_committed()
+                    and self._is_active_general_history(utt_history, expected_gen=utt_hist_gen)
+                ),
+                on_history_committed=lambda: self._on_general_history_committed(
+                    utt_history, utt_hist_gen
+                ),
             )
             if outcome is None:
                 if (
@@ -4310,6 +4697,26 @@ class VoiceInputDaemon:
             rid = id(ref)
             self._refiner_instance_users[rid] = self._refiner_instance_users.get(rid, 0) + 1
             return ref
+
+    def _acquire_pinned_utterance_context(
+        self,
+    ) -> tuple[BaseRefiner | None, GeneralHistoryStore | None, str, str, int]:
+        with self._lock:
+            if self._stop_evt.is_set() or self._refiner_closed:
+                return None, None, "", "", self._general_history_gen
+            ref = self.refiner
+            self._refiner_users += 1
+            rid = id(ref)
+            self._refiner_instance_users[rid] = self._refiner_instance_users.get(rid, 0) + 1
+            oauth_prof, oauth_sub = self._current_oauth_identity_locked()
+            utt_history = self.general_history
+            if self._owns_refiner and (
+                self._general_history_identity_mismatch
+                or isinstance(ref, _UnavailableRefiner)
+                or (self.resolved_refiner_provider == "chatgpt" and not oauth_sub)
+            ):
+                utt_history = None
+            return ref, utt_history, oauth_prof, oauth_sub, self._general_history_gen
 
     def _release_pinned_refiner(self, ref: BaseRefiner) -> None:
         close_objs: list[BaseRefiner] = []
@@ -4916,9 +5323,14 @@ class VoiceInputDaemon:
 
         prev_int = signal.signal(signal.SIGINT, _on_sigint) if is_main else None
         prev_term = signal.signal(signal.SIGTERM, _on_sigterm) if is_main else None
+        hup_sig = getattr(signal, "SIGHUP", None)
+        prev_hup = None
+        if is_main and hup_sig is not None and signal.getsignal(hup_sig) != signal.SIG_IGN:
+            prev_hup = signal.signal(hup_sig, _on_sigterm)
         try:
             _validate_unix_socket_path_length(self.sock_path)
             self.acquire_lock()
+            self._startup_general_history_after_lock()
             self.sock_path.unlink(missing_ok=True)
             srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
             self._srv_sock = srv
@@ -4961,6 +5373,8 @@ class VoiceInputDaemon:
                     signal.signal(signal.SIGINT, prev_int)
                 if is_main and prev_term is not None:
                     signal.signal(signal.SIGTERM, prev_term)
+                if is_main and hup_sig is not None and prev_hup is not None:
+                    signal.signal(hup_sig, prev_hup)
 
     def _register_archive_thread(self, th: threading.Thread) -> None:
         with self._lock:
@@ -5013,6 +5427,12 @@ class VoiceInputDaemon:
                         if rem <= 0:
                             break
                         th.join(timeout=min(0.05, rem))
+            # Freeze and flush personal dictation history unconditionally (even on urgent
+            # SIGTERM), strictly before archive waits, platform close, and lock release.
+            try:
+                self._flush_general_history_on_close()
+            except Exception as exc:  # pragma: no cover - defensive shutdown barrier
+                self._log_info(f"general_history close flush skipped: {self._redact(exc)}")
             close_refiners: list[BaseRefiner] = []
             do_close_tracker = False
             with self._lock:
@@ -5054,6 +5474,14 @@ class VoiceInputDaemon:
                     )
             self._close_platform(close_dl)
         finally:
+            try:
+                self._flush_general_history_on_close()
+            except Exception:  # pragma: no cover - defensive shutdown barrier
+                pass
+            try:
+                self._history_persistence.close_and_release()
+            except Exception:  # pragma: no cover - defensive shutdown barrier
+                pass
             # Never unlink daemon.lock: unlinking causes a classic inode race allowing two concurrent daemons.
             lock_fd, self._lock_fd = self._lock_fd, None
             self._owns_runtime_files = False

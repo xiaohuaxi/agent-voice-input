@@ -143,6 +143,8 @@ REFINER_PROVIDER_ALIASES: dict[str, str] = {
 VALID_REFINER_APIS = frozenset({"auto", "chat-completions", "responses"})
 VALID_COLD_START_FALLBACKS = frozenset({"auto", "hotwords", "off"})
 VALID_GENERAL_HISTORY_SCOPES = frozenset({"global", "app"})
+VALID_GENERAL_HISTORY_PERSIST = frozenset({"always", "on_exit", "off"})
+DEFAULT_GENERAL_HISTORY_PERSIST: str = "always"
 MIN_GENERAL_HISTORY_MAX_CHARS: int = 1000
 MAX_GENERAL_HISTORY_MAX_CHARS: int = 200000
 MIN_GENERAL_HISTORY_CHUNK_CHARS: int = 500
@@ -671,6 +673,7 @@ class GeneralHistoryConfig:
     scope: str = "global"
     max_chars: int = DEFAULT_GENERAL_HISTORY_MAX_CHARS
     chunk_chars: int = DEFAULT_GENERAL_HISTORY_CHUNK_CHARS
+    persist: str = DEFAULT_GENERAL_HISTORY_PERSIST
     _chunk_chars_explicit: bool = field(default=False, init=False, repr=False, compare=False)
 
     def __init__(
@@ -679,10 +682,12 @@ class GeneralHistoryConfig:
         scope: str = "global",
         max_chars: int = DEFAULT_GENERAL_HISTORY_MAX_CHARS,
         chunk_chars: Any = _UNSET,
+        persist: str = DEFAULT_GENERAL_HISTORY_PERSIST,
     ) -> None:
         self.enabled = enabled
         self.scope = scope.strip().lower() if isinstance(scope, str) else scope
         self.max_chars = max_chars
+        self.persist = persist.strip().lower() if isinstance(persist, str) else persist
         if chunk_chars is _UNSET or chunk_chars is None:
             self.chunk_chars = DEFAULT_GENERAL_HISTORY_CHUNK_CHARS
             self._chunk_chars_explicit = False
@@ -1176,6 +1181,23 @@ def resolve_archive_transcripts_dir(
         ensure_app_dir(app_home, expected_uid=uid, create=True)
         ensure_secure_dir(transcripts_dir, expected_uid=uid)
     return transcripts_dir
+
+
+def resolve_general_history_dir(
+    env: Mapping[str, str] | None = None,
+    *,
+    uid: int | None = None,
+    create: bool = False,
+) -> Path | None:
+    """Return ``<app_home>/general`` (or ``None`` in isolated envs with no home dir)."""
+    app_home = resolve_app_home_dir(env)
+    if app_home is None:
+        return None
+    general_dir = app_home / "general"
+    if create:
+        ensure_app_dir(app_home, expected_uid=uid, create=True)
+        ensure_secure_dir(general_dir, expected_uid=uid)
+    return general_dir
 
 
 def _is_macbook_laptop(
@@ -2021,6 +2043,8 @@ def _apply_general_history_section(gh: GeneralHistoryConfig, raw: Any) -> None:
         elif k == "chunk_chars":
             gh.chunk_chars = _as_int(v, "refiner.general_history.chunk_chars")
             gh._chunk_chars_explicit = True
+        elif k == "persist":
+            gh.persist = _as_str(v, "refiner.general_history.persist").strip().lower()
         else:
             raise ConfigError(f"unknown refiner.general_history option {k!r}")
 
@@ -2866,6 +2890,17 @@ def _validate_general_history_config(gh: Any) -> None:
             f"refiner.general_history.chunk_chars must satisfy "
             f"{MIN_GENERAL_HISTORY_CHUNK_CHARS} <= chunk_chars <= max_chars"
         )
+    if not isinstance(gh.persist, str):
+        raise ConfigError(
+            f"refiner.general_history.persist: expected string, got {type(gh.persist).__name__}"
+        )
+    norm_persist = gh.persist.strip().lower()
+    if norm_persist not in VALID_GENERAL_HISTORY_PERSIST:
+        raise ConfigError(
+            f"refiner.general_history.persist must be one of {sorted(VALID_GENERAL_HISTORY_PERSIST)}, "
+            f"got {gh.persist!r}"
+        )
+    gh.persist = norm_persist
 
 
 def _validate_remote_config(cfg: Config) -> None:
@@ -3246,6 +3281,8 @@ def select_refiner_provider(
     cfg: Config,
     creds: ProviderCredentials,
     env: Mapping[str, str] | None = None,
+    *,
+    oauth_status: Mapping[str, Any] | None = None,
 ) -> str:
     """Resolve effective canonical Refiner provider without spawning subprocesses."""
     prov = _normalize_refiner_provider(cfg.refiner.provider)
@@ -3266,7 +3303,7 @@ def select_refiner_provider(
     # reauth_required, corrupted, missing scope, bad permissions, missing active_profile)
     # locks 'chatgpt' fail-closed so we never silently switch to paid API billing.
     # `agy` is intentionally never auto-selected (see REFINER_AUTO_PRIORITY note above).
-    oauth_st = inspect_chatgpt_oauth_status(env)
+    oauth_st = oauth_status if oauth_status is not None else inspect_chatgpt_oauth_status(env)
     oauth_exists = bool(oauth_st.get("exists"))
     oauth_corrupted = bool(oauth_st.get("corrupted") or oauth_st.get("storage_error"))
     oauth_clean_logged_out = (
@@ -3379,10 +3416,13 @@ def explain_pipeline_selection(
     cfg: Config,
     creds: ProviderCredentials | None = None,
     env: Mapping[str, str] | None = None,
+    *,
+    oauth_status: Mapping[str, Any] | None = None,
+    resolved_refiner_provider: str | None = None,
 ) -> dict[str, Any]:
     """Single source of truth explaining active Stage 1 ASR + Stage 2 Refiner selection and ready alternatives."""
     eff_creds = creds if creds is not None else resolve_credentials(cfg, env)
-    oauth_st = inspect_chatgpt_oauth_status(env)
+    oauth_st = oauth_status if oauth_status is not None else inspect_chatgpt_oauth_status(env)
     chatgpt_ready = (
         bool(oauth_st.get("connected"))
         and bool(oauth_st.get("permissions_ok", True))
@@ -3425,7 +3465,11 @@ def explain_pipeline_selection(
 
     # --- Stage 2: Refiner ---
     raw_ref_prov = _normalize_refiner_provider(cfg.refiner.provider)
-    resolved_ref = select_refiner_provider(cfg, eff_creds, env)
+    resolved_ref = (
+        _normalize_refiner_provider(resolved_refiner_provider)
+        if resolved_refiner_provider is not None and resolved_refiner_provider.strip()
+        else select_refiner_provider(cfg, eff_creds, env, oauth_status=oauth_st)
+    )
     ref_bypassed = bool(
         asr_is_single_hop and not cfg.refiner.force_on_single_hop and raw_ref_prov != "off"
     )

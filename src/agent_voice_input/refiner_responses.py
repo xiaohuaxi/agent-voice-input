@@ -555,6 +555,7 @@ class OpenAIResponsesRefiner(BaseRefiner):
     """
 
     provider_name = "openai"
+    _supports_oauth_account_pin = True
 
     def __init__(
         self,
@@ -763,17 +764,25 @@ class OpenAIResponsesRefiner(BaseRefiner):
                     )
                     if rem_retry <= 0.02:
                         raise
-                    tok = get_access_token(
-                        auth_dir,
-                        profile=pinned_profile,
-                        force_refresh=False,
-                        refresh_leeway_sec=0,
-                        cancel_check=is_cancelled,
-                        http_request_fn=req_fn,
-                        timeout_sec=min(eff_timeout, rem_retry),
-                    )
+                    fallback_kwargs: dict[str, Any] = {
+                        "profile": pinned_profile,
+                        "force_refresh": False,
+                        "refresh_leeway_sec": 0,
+                        "cancel_check": is_cancelled,
+                        "http_request_fn": req_fn,
+                        "timeout_sec": min(eff_timeout, rem_retry),
+                    }
+                    if expected_account_sub:
+                        fallback_kwargs["expected_account_sub"] = expected_account_sub
+                    tok = get_access_token(auth_dir, **fallback_kwargs)
                 else:
                     raise
+            if expected_account_sub and (tok.account_sub or "").strip() != expected_account_sub.strip():
+                raise OAuthAuthRequiredError(
+                    "ChatGPT OAuth account changed before request; refusing cross-account send.",
+                    code="account_switched",
+                    profile=pinned_profile or tok.profile,
+                )
             sub_id = tok.account_sub or "unknown"
             return _ResponsesAuthTarget(
                 url=url,
@@ -1323,6 +1332,8 @@ class OpenAIResponsesRefiner(BaseRefiner):
         recalled_vocabulary: str = "",
         general_history: Sequence[str] = (),
         general_history_eviction_epoch: int = 0,
+        pinned_profile: str | None = None,
+        expected_account_sub: str | None = None,
     ) -> RefinerResult:
         _ = general_history_eviction_epoch
         model = self._select_request_model()
@@ -1405,6 +1416,8 @@ class OpenAIResponsesRefiner(BaseRefiner):
             auth_box = [
                 self._resolve_endpoint_and_auth(
                     force_refresh=False,
+                    pinned_profile=pinned_profile or None,
+                    expected_account_sub=expected_account_sub or None,
                     is_cancelled=eff_cancelled,
                     cancel_token=cancel_token,
                     timeout_sec=rem_auth,

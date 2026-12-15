@@ -69,6 +69,7 @@ TIER_2_MODULES: tuple[str, ...] = (
     "daemon_pipeline",
     "deferred_paste",
     "diagnose",
+    "general_history_store",
     "hotwords_edit",
     "http_retry",
     "http_transport",

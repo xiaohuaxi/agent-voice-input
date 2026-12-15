@@ -2130,11 +2130,16 @@ def _maybe_commit_general_history(
     final_text: str,
     refiner: Any = None,
     refiner_provider: str = "",
+    redact_text_fn: Callable[[str], str] | None = None,
+    env: Mapping[str, str] | None = None,
+    can_commit_fn: Callable[[], bool] | None = None,
+    on_committed: Callable[[], None] | None = None,
 ) -> bool:
     """Strictly admit confirmed pasted ``general`` refined text (including single-hop passthrough)."""
     if (
         general_history is None
         or not general_history.enabled
+        or general_history.frozen
         or st.eff_mode != "general"
         or audio_source in ("selftest_wav", "retry", "file", "probe_route")
         or no_paste
@@ -2155,12 +2160,26 @@ def _maybe_commit_general_history(
     ) or (ref_res.used_fallback == "single_hop_passthrough")
     if not is_valid_ref:
         return False
-    return general_history.append(
+    if can_commit_fn is not None and not can_commit_fn():
+        return False
+    eff_redact: Callable[[str], str] = (
+        redact_text_fn
+        if redact_text_fn is not None
+        else (lambda s: redact_secrets(s, env if env is not None else {}))
+    )
+    stored = general_history.append(
         final_text,
         process=st.win.process,
         bundle_id=st.win.bundle_id,
         ts=st.record_ts or time.time(),
+        redact_fn=eff_redact,
     )
+    if stored and on_committed is not None:
+        try:
+            on_committed()
+        except Exception:
+            pass
+    return stored
 
 
 def _build_refine_kwargs(
@@ -2174,6 +2193,10 @@ def _build_refine_kwargs(
     general_history_chunks: tuple[str, ...] = (),
     general_history_cache_key: str = "",
     general_history_eviction_epoch: int = 0,
+    general_history_enabled: bool = False,
+    oauth_pinned_profile: str = "",
+    oauth_expected_account_sub: str = "",
+    supports_oauth_account_pin: bool = False,
 ) -> dict[str, Any]:
     """Build canonical Stage 2 ``refiner.refine`` kwargs shared by daemon and single-shot pipeline."""
     real_skey = _snap_state_key(st.snap)
@@ -2218,14 +2241,23 @@ def _build_refine_kwargs(
         refine_kw["recalled_vocabulary"] = recalled_vocabulary
     if st.unbound_prior_chunk and snap_prior_eligible:
         refine_kw["unbound_prior_chunk"] = st.unbound_prior_chunk
-    if (
+    general_eligible = (
         st.eff_mode == "general"
         and not isolate_refiner_session
         and not st.win.origin_drifted
-        and general_history_chunks
-    ):
+    )
+    if general_eligible and general_history_chunks:
         refine_kw["general_history"] = general_history_chunks
         refine_kw["general_history_eviction_epoch"] = general_history_eviction_epoch
+    if (
+        general_eligible
+        and (general_history_enabled or bool(general_history_chunks))
+        and supports_oauth_account_pin
+    ):
+        if oauth_pinned_profile:
+            refine_kw["pinned_profile"] = oauth_pinned_profile
+        if oauth_expected_account_sub:
+            refine_kw["expected_account_sub"] = oauth_expected_account_sub
     return refine_kw
 
 
@@ -2240,6 +2272,8 @@ def _execute_stage2_refine(
     isolate_refiner_session: bool = False,
     general_history: GeneralHistoryStore | None = None,
     will_run_stage2: bool = True,
+    oauth_pinned_profile: str = "",
+    oauth_expected_account_sub: str = "",
 ) -> RefinerResult:
     """Run Stage 2 refinement with unified parameter wiring and ``OperationCancelled`` unwinding."""
     _raise_if_cancelled(
@@ -2249,14 +2283,16 @@ def _execute_stage2_refine(
     gh_chunks: tuple[str, ...] = ()
     gh_eviction_epoch = 0
     gh_cache_key = ""
-    if (
+    general_history_eligible = bool(
         general_history is not None
         and general_history.enabled
         and will_run_stage2
         and st.eff_mode == "general"
         and not isolate_refiner_session
         and not st.win.origin_drifted
-    ):
+    )
+    if general_history_eligible:
+        assert general_history is not None
         gh_chunks, gh_eviction_epoch = general_history.snapshot_with_epoch(
             process=st.win.process,
             bundle_id=st.win.bundle_id,
@@ -2280,6 +2316,10 @@ def _execute_stage2_refine(
         general_history_chunks=gh_chunks,
         general_history_cache_key=gh_cache_key,
         general_history_eviction_epoch=gh_eviction_epoch,
+        general_history_enabled=general_history_eligible,
+        oauth_pinned_profile=oauth_pinned_profile,
+        oauth_expected_account_sub=oauth_expected_account_sub,
+        supports_oauth_account_pin=bool(getattr(refiner, "_supports_oauth_account_pin", False)),
     )
     ref_res = refiner.refine(st.asr_res, **refine_kw)
     st.ref_res = ref_res
@@ -3095,6 +3135,9 @@ def finalize_commit_slot_outcome(
     on_archive_ready: Callable[[PipelineResult], None] | None = None,
     general_history: GeneralHistoryStore | None = None,
     refiner_provider: str = "",
+    redact_text_fn: Callable[[str], str] | None = None,
+    can_commit_history_fn: Callable[[], bool] | None = None,
+    on_history_committed: Callable[[], None] | None = None,
 ) -> tuple[dict[str, Any], str, int, str] | None:
     """Finalize one completed commit slot into ``(summary, hud_state, hud_duration_ms, beep_kind)``."""
     hud_st, hud_dur_ms, beep_k = "", 0, ""
@@ -3256,6 +3299,10 @@ def finalize_commit_slot_outcome(
         final_text=final_text,
         refiner=refiner,
         refiner_provider=refiner_provider,
+        redact_text_fn=redact_text_fn,
+        env=env,
+        can_commit_fn=can_commit_history_fn,
+        on_committed=on_history_committed,
     )
     if not delivery_failed and on_archive_ready is not None:
         try:

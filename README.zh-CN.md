@@ -125,7 +125,7 @@ agent-voice-input doctor --ping && agent-voice-input start
 - **macOS 终端**：`Terminal.app` 与 `iTerm2`（标签页 `tty` 定位与 iTerm2 零弹窗自动化），以及 `WezTerm`、`Kitty`、`Alacritty`、`Warp`、`Hyper`、`Rio`、`Tabby`（进程树/标题路由）
 - **Linux 终端**：`GNOME Terminal`、`Ptyxis / Console`、`Konsole`、`Ghostty`、`Kitty`、`Alacritty`、`WezTerm`、`Foot`、`xterm` —— Ubuntu 22.04 / 24.04（GNOME & KDE Plasma）无头 CI 验证 *（零剪贴板直投仅限已绑定 `tmux` pane）*
 - **Windows 终端与 SSH 客户端**：`WezTerm`、`Alacritty`、`Ghostty`、`Tabby`、`Hyper`、`Rio`、`Warp`、`Mintty`、`PuTTY`、`KiTTY`、`MobaXterm`、`Xshell`、`WindTerm`、`SecureCRT`、`Termius`、`Electerm`
-- **桌面 IDE 与日常应用**：`VS Code`、`Cursor`、`Windsurf`、`Zed`、`JetBrains`、`Xcode`、`Sublime Text` *（提取工作区 `git status` 与文件名；浏览器、IM、笔记默认 `general` 模式开箱即用，可按需开启纯内存 `[refiner.general_history]`——默认关闭、重启清空，按 `global` 或 `app` 作用域仅送二阶段精修）*
+- **桌面 IDE 与日常应用**：`VS Code`、`Cursor`、`Windsurf`、`Zed`、`JetBrains`、`Xcode`、`Sublime Text` *（提取工作区 `git status` 与文件名；浏览器、IM、笔记默认 `general` 模式开箱即用，可按需开启 `[refiner.general_history]`——默认关闭，按 `global` 或 `app` 作用域仅送二阶段精修，支持 `persist = "always"`（默认）/ `"on_exit"` / `"off"` 持久化到 `0600` 且受 `.gitignore` 拦截的 `~/.agent-voice-input/general/history.json`）*
 
 在真实设备跑通表内 🧪 终端或 Linux 桌面？欢迎[提 Issue 或 PR](https://github.com/xiaohuaxi/agent-voice-input/issues) 点亮 ✅。完整矩阵见[使用指南与兼容性矩阵](https://github.com/xiaohuaxi/agent-voice-input/blob/main/docs/guide.zh-CN.md)。
 
@@ -134,7 +134,7 @@ agent-voice-input doctor --ping && agent-voice-input start
 ## 隐私与安全
 
 - **无作者服务器、零遥测**：在本机完成录音、静音裁剪与上下文选取，再直连你配置的模型或订阅渠道，无作者中转服务（Apache-2.0 开源）。
-- **默认关闭录音与语音识别文本归档（失败录音暂存 24h 供重试）**：日志、`status` 与 `diag.jsonl` 均做凭据脱敏，绝不写口述原文、上下文或热词。仅进入处理管线后失败或管线内取消的有效录音会以 `0600` 暂存 `failed/`（24h 恢复期内最多 10 条）供 `retry`（录音期间主动取消直接丢弃）；可选 `[archive]`（`save_transcripts` / `save_audio`）默认关闭、`0700`/`0600` 且受 `.gitignore` 拦截。
+- **默认关闭录音与语音识别文本归档（失败录音暂存 24h 供重试）**：日志、`status` 与 `diag.jsonl` 均做凭据脱敏，绝不写口述原文、上下文或热词。仅进入处理管线后失败或管线内取消的有效录音会以 `0600` 暂存 `failed/`（24h 恢复期内最多 10 条）供 `retry`（录音期间主动取消直接丢弃）；可选 `[archive]`（`save_transcripts` / `save_audio`）与 `[refiner.general_history]`（`~/.agent-voice-input/general/history.json`，`persist = "always" | "on_exit" | "off"`，全模式入桶前拦截含密条目）默认均关闭、`0700`/`0600` 且受 `.gitignore` 拦截。
 - **最小权限上下文读取**：在受支持的编码窗口读取前台窗口元数据、相关对话片段、只读 `git status` 与工作区文件名，绝不读 VS Code/Cursor `state.vscdb` 或浏览器/聊天正文 DOM（Claude 桌面版仅读顶层路由 URL 与窗口标题）。远端 SSH 上下文**仅对白名单主机启用**，复用本机既有 SSH 认证且不存远端凭据。
 
 ## 常用命令与文档索引

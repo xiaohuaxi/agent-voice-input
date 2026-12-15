@@ -15,6 +15,8 @@ from .config import (
     ConfigError,
     OPENAI_DEFAULT_BASE_URL,
     ProviderCredentials,
+    REFINER_PROVIDER_ALIASES,
+    VALID_REFINER_PROVIDERS,
     _host_matches_domain,
     redact_secrets,
     resolve_credentials,
@@ -674,10 +676,23 @@ def create_refiner(
     clock_fn: Callable[[], float] = time.monotonic,
     sleep_fn: Callable[[float], None] = time.sleep,
     rand_fn: Callable[[], float] = random.random,
+    resolved_provider: str | None = None,
 ) -> BaseRefiner:
     eff_env = os.environ if env is None else env
     eff_creds = creds or resolve_credentials(cfg, eff_env)
-    prov = select_refiner_provider(cfg, eff_creds, env)
+    if resolved_provider is not None and resolved_provider.strip():
+        raw_p = resolved_provider.strip().lower()
+        cand_p = REFINER_PROVIDER_ALIASES.get(raw_p, raw_p)
+        if cand_p == "auto":
+            prov = select_refiner_provider(cfg, eff_creds, env)
+        elif cand_p not in VALID_REFINER_PROVIDERS:
+            raise ConfigError(
+                f"refiner.provider must be one of {sorted(VALID_REFINER_PROVIDERS)}, got {resolved_provider!r}"
+            )
+        else:
+            prov = cand_p
+    else:
+        prov = select_refiner_provider(cfg, eff_creds, env)
     if prov == "openai-compatible":
         if not cfg.refiner.base_url.strip():
             raise ConfigError(

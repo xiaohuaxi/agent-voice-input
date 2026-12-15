@@ -239,15 +239,21 @@ extra_instructions = []
 # (0 = no fixed turn cap; threads rotate naturally on 200K eviction or vocabulary_hints change)
 # session_max_turns = 0
 
-# Opt-in in-memory personal recent dictation context for non-coding-agent (`general`) apps (Stage 2 only).
-# Never written to disk (cleared on daemon restart) and strictly isolated from `agent` sessions.
-# Note for `provider = "agy"`: recommend `scope = "global"` (`scope = "app"` cold-starts every turn)
-# and keep `max_chars` <= ~50000 for CJK (~52K CJK cold-build ceiling under AGY's 175KB UTF-8 guard).
+# Opt-in personal recent dictation context for non-coding-agent (`general`) apps (Stage 2 only).
+# Strictly isolated from `agent` sessions; entries hitting secret patterns are skipped across all modes.
+# When enabled, snapshots persist by default (`persist = "always"`) to ~/.agent-voice-input/general/history.json
+# (`0700`/`0600`, gitignored, receiver-fingerprint isolated, 8 MiB cap, no TTL); set `persist = "on_exit"` for
+# zero disk footprint while running (written on graceful exit, deleted right after startup load; lost on SIGKILL/power loss)
+# or `persist = "off"` for pure in-memory history cleared on restart.
+# Note for `provider = "agy"`: recommend `scope = "global"` (`scope = "app"` cold-starts every turn),
+# keep `max_chars` <= ~50000 for CJK (~52K CJK cold-build ceiling under AGY's 175KB UTF-8 guard),
+# and note that external OS-keyring `agy` account switches cannot be detected offline.
 # [refiner.general_history]
 # enabled = false
 # scope = "global"       # "global" (shared across general apps, default) | "app" (per bundle_id / process)
 # max_chars = 40000      # Allowed range: 1000..200000
 # chunk_chars = 10000    # Sealed prefix-cache chunk size (500 <= chunk_chars <= max_chars)
+# persist = "always"     # "always" (default, atomic write per commit) | "on_exit" (write on exit, delete on load) | "off" (in-memory only)
 
 
 # =============================================================================
