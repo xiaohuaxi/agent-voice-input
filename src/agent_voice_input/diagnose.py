@@ -615,8 +615,10 @@ def collect_live_diagnostics(
 
     summary_stats = summarize_diag_records(annotated_records)
     elapsed_ms = max(0, int(round((time.monotonic() - t0) * 1000)))
-    eff_asr = str(status_obj.get("asr_provider") or pipeline["asr"]["provider"])
-    eff_ref = str(status_obj.get("refiner_provider") or pipeline["refiner"]["provider"])
+    asr_info = pipeline.get("asr") if isinstance(pipeline.get("asr"), Mapping) else {}
+    ref_info = pipeline.get("refiner") if isinstance(pipeline.get("refiner"), Mapping) else {}
+    eff_asr = str(status_obj.get("asr_provider") or asr_info.get("provider") or "")
+    eff_ref = str(status_obj.get("refiner_provider") or ref_info.get("provider") or "")
     daemon_info: dict[str, Any] = {
         "online": daemon_online,
         "state": daemon_state,
@@ -629,10 +631,10 @@ def collect_live_diagnostics(
         "pending_count": status_obj.get("pending_count", 0),
         "shim_ok": status_obj.get("shim_ok"),
         "asr_provider": eff_asr,
-        "asr_model": pipeline["asr"]["model"],
+        "asr_model": asr_info.get("model") or "",
         "refiner_provider": eff_ref,
-        "refiner_model": pipeline["refiner"]["model"],
-        "refiner_effort": pipeline["refiner"]["effort"],
+        "refiner_model": ref_info.get("model") or "",
+        "refiner_effort": ref_info.get("effort") or "",
     }
     if daemon_err := str(status_obj.get("error") or "").strip():
         daemon_info["error"] = redact_fn(daemon_err)

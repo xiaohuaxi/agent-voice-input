@@ -20,7 +20,7 @@
 - **精修提示词治理：现阶段坚持维护一套统一提示词**：
   - 所有精修渠道与模型共用同一套提示词真身，避免多套提示词漂移带来的维护与回归成本；按单模型分叉专属提示词仅作备选预案，启用前须经维护者明确批准。
 - **统一家目录底座与个人热词存储/投影解耦，绝不让未确认的单次精修猜测直写持久化 `hotwords/personal.txt`**：
-  - 配置、凭据、个人热词与录音归档统一收敛于 `~/.agent-voice-input/`（受 `AGENT_VOICE_INPUT_HOME` 覆盖，支持 `hotwords/` 目录软链同步与默认全忽略仅放行 `hotwords/` 的 `.gitignore`）；个人热词采用扁平单文件 `hotwords/personal.txt`（支持 `!` 置顶与 `<-` 误听别名），与运行期双轨投影（Stage 1 权重分层保行序 + 30% 动态词保底、Stage 2 块 0 按 `!` 置顶 → 带别名 → 文件序选取前 `350 条 / 3,000 字`）解耦。
+  - 配置、凭据、个人热词与录音归档统一收敛于 `~/.agent-voice-input/`（受 `AGENT_VOICE_INPUT_HOME` 覆盖，支持 `hotwords/` 目录软链同步与默认全忽略仅放行 `hotwords/` 的 `.gitignore`，仅在应用主目录首次初始化且文件不存在时创建）；个人热词采用扁平单文件 `hotwords/personal.txt`（支持 `!` 置顶与 `<-` 误听别名），与运行期双轨投影（Stage 1 权重分层保行序 + 30% 动态词保底、Stage 2 块 0 按 `!` 置顶 → 带别名 → 文件序选取前 `350 条 / 3,000 字`）解耦。
   - 未经确认的模型猜词一旦误判写入持久化词表，会形成“脏词声学偏置 → 后续识别持续带偏”的自激污染闭环，并挤占豆包 ASR 等窄配额渠道预算（`50 词 / 1,000 字符`）。
   - 坚持通过人工/CLI 确认维护个人词表，并配合确定性标识符提取、工作区源码/文件名兜底与低优先级内置词表覆盖高频术语。
 - **桌面 GUI 适配抓大放小，不碰编辑器私有状态库与无障碍 DOM 抓取**：
@@ -275,12 +275,12 @@
       - **KDE Wayland 非 `tmux` 前台窗口只读探测（窄评估项）**：若未来 KDE Wayland 出现免自写 D-Bus 线协议、无需临时注入 KWin 脚本的标准只读前台探测途径，再评估非 `tmux` 场景下的只读仓库上下文识别；不规划 `wtype` 自动注入粘贴；
       - **Linux 桌面 GUI Agent 应用深度绑定**：当前聚焦 CLI Agent（终端 / `tmux`）与 X11 通用 IDE/应用，后续按需扩展原生 Linux 桌面版 AI 客户端会话绑定。
 12. **非 Coding Agent 场景的个人口述历史上下文与热词演进**：
-    - **阶段一（个人近期口述上下文 · 已于 `v0.24.0` 正式发布）**：已于 `v0.24.0` 正式发布（`[refiner.general_history]`，默认关闭）：采用纯内存、零落盘、重启清空的 `GeneralHistoryStore`（`scope = "global" | "app"`、`10K` 封口块、`40K` 上限），在 `general` 模式普通桌面应用（微信、IM、浏览器、文档等）口述时不碰对方消息或无障碍 DOM，仅将用户自己近期已确认上屏的口述以只读参考块喂给二阶段精修器（复用多渠道前缀缓存、严防回声复述，并与 `agent` 模式彻底隔离）；
+    - **阶段一（个人近期口述上下文 · 已于 `v0.24.0` 正式发布；跨重启安全持久化已于未发布主干闭合）**：已于 `v0.24.0` 正式发布（`[refiner.general_history]`，默认关闭），并在未发布主干进一步补齐按接收方 SHA-256 指纹与 `scope` 隔离的单文件跨重启持久化（`persist = "always" | "on_exit" | "off"`，默认 `"always"`，原子落盘 `<app_home>/general/history.json`、`0600` 权限受 `.gitignore` 保护、`8 MiB` 上限、无 TTL、全模式入桶前 `redact_secrets` 整条拦截）；采用 `GeneralHistoryStore`（`scope = "global" | "app"`、`10K` 封口块、`40K` 上限），在 `general` 模式普通桌面应用（微信、IM、浏览器、文档等）口述时不碰对方消息或无障碍 DOM，仅将用户自己近期已确认上屏的口述以只读参考块喂给二阶段精修器（复用多渠道前缀缓存、严防回声复述，并与 `agent` 模式彻底隔离）；
     - **阶段二（非 Agent 个人日常热词与轻量上下文 · 方案待收敛，暂缓实施，先稳基建，后续多家共议收敛后再议）**：基于非 Coding Agent 场景的个人口述历史延伸出个人日常热词、人名与高频场景术语整理机制，逐步维护一套独立于 Coding Agent 的轻量个人上下文；全链路严守显式隐私开关、纯本机存储与跨场景防串台边界，当前拟收敛的关键思路如下：
       - **同一用户一致性优先**：同一用户在日常聊天/文档中的称谓与常用表达保持全局一致优先于按好友/对话细粒度防串台，兼顾实用性与复杂度；
       - **淘汰边界重叠与上下文幂等定期提炼**：在个人口述流接近淘汰窗口时保留边界重叠，并结合幂等定期提炼（含 `10K` 封口块淘汰前异步蒸馏）沉淀反复出现的称谓纠偏、个人备忘与非 Agent 高频术语，避免跨块截断漏提与重复写入；
       - **轻量侧信号 + 独立后台学习（含可选专用热键备选）**：避免在主精修提示词中混辨「指令 vs 待精修正文」，评估由实时精修输出轻量侧信号提示“疑似存在 inline 指令”并交独立后台提示词异步学习（或提供独立语音修订/备忘热键入口），兼顾实时零延迟与防单次猜词自激污染；
-      - **跨重启恢复评估**：评估在 `stop` / `restart` 时将个人上下文按 `0600` 权限落盘到受 `.gitignore` 忽略的本机目录以跨重启恢复（受显式隐私开关控制）。
+      - **跨重启恢复（阶段一原始历史已落地；阶段二蒸馏记忆按需演进）**：阶段一原始口述历史已通过 `<app_home>/general/history.json`（默认 `persist = "always"`、`0600` 权限、`.gitignore` 忽略、按接收方指纹与 `scope` 隔离）支持跨重启恢复；后续阶段二再评估提炼后的个人长期备忘与术语持久化。
 13. **Agent 提交通道 Hook 内精修与外部免费语音输入法协作（调研已沉淀 · 备选思路留档）**：
     - **三家实证硬边界（2026 核实）**：Claude Code（`SessionStart` + `UserPromptSubmit`，CLI/IDE/Desktop Code 标签页）、Codex（`SessionStart` + `UserPromptSubmit`，需固定命令行经 `/hooks` 一次性信任）、Antigravity（`SessionStart` 支持 `injectSteps`，无 `UserPromptSubmit`，`PreInvocation` 因工具轮复触发且写轨迹不可用于逐轮注入）；**三家均不支持原地改写用户原消息**，仅支持旁路上下文注入或硬阻断。
     - **方向 A（最可行 · 零 LLM / 零 API Key 个人词表与别名注入）**：面向使用豆包输入法等外部免费语音输入法的用户，通过 `SessionStart`（三家通用）一次性注入精简个人词表 + `UserPromptSubmit`（Claude/Codex）精确 `<-` 误听别名命中注入，帮主 Agent 补齐私有专名与误听习惯；待宣发后先以 20–30 条真实豆包听写样本做零代码对照，确认净收益再评估 `hook-vocab`。
@@ -316,7 +316,10 @@
 - **ChatGPT OAuth 切换后体检早期结构观察项（长期观察，暂不大拆）**：
   - **`codex app-server`（`[experimental]`）上游协议漂移观察项**：`codex-cli` 渠道（`refiner_codex_cli.py`）依赖本地官方 `codex app-server`（上游当前标注 `[experimental]`，基线实证 `codex-cli 0.177.3`）；后续升级 Codex CLI 时按需核验 `initialize`、`account/read`、`config/read`、`model/list`、`thread/start(ephemeral=true)`、`thread/unsubscribe`、`turn/start`、`turn/interrupt` 及 `-c features.<name>=false` 的协议兼容性与默认模型目录。
   - **OAuth 非就绪态分类与 `401` 刷新校验去重时机**：当前 ChatGPT OAuth 非就绪态分类（`config.py`、`cli_common.py`、`cli_doctor.py`、`cli_setup.py` 共 4 处平行分支）与 pinned `(profile, account_sub)` 单次 `401` 刷新校验（`refiner_responses.py` 精修/探活与 `cli_ping.py` 共 3 处平行逻辑）行为已对齐；后续若再扩展 OAuth 状态分类或新增 OAuth 渠道，优先抽离为共享内部 helper 收口单一真身。
-  - **`daemon.py` 体量观察与 README 配图择机更新**：持续关注 `daemon.py`（约 `5,065` 行）随热重载与后台保活逻辑增长后的体量边界，待后续继续扩展守护进程生命周期能力时再评估将 refiner 热重载与引用计数延迟释放抽离为独立协作者（当前保持观察、暂不大拆）；另备忘双语 README 对应的 4 张 `docs/assets/{hero,architecture}-{en,zh}.png` 配图文案后续择机按官方 ChatGPT OAuth 链路更新。
+  - **`daemon.py` 体量观察、精修器装配与状态协作者及 README 配图择机更新**：持续关注 `daemon.py`（约 `5,570` 行）随热重载、保活与不可用态构建逻辑增长后的体量边界，待后续继续扩展守护进程生命周期能力时优先将 refiner 装配、热重载、引用计数延迟释放与不可用态协作者抽离为独立模块（当前保持观察、暂不大拆）；另备忘双语 README 对应的 4 张 `docs/assets/{hero,architecture}-{en,zh}.png` 配图文案后续择机按官方 ChatGPT OAuth 链路更新。
+  - **管线选择单一入口 `resolve_pipeline_snapshot` 收口时机**：当前多处调用点（`daemon.py`、CLI 及评测脚本）需分别串接 `resolve_codex_cli_status` + `select_refiner_provider` + `explain_pipeline_selection`（偶发漏传 `codex_cli_status`）；后续新增渠道或扩展探测状态时收口为单一组合入口。
+  - **`refiner_codex_cli.py` 会话编排拆分、`codex-cli` 降级与外部换号边界**：`_run_app_server_session`（约 `880` 行）当前保持内聚暂不强拆，待 `codex app-server` 协议继续演进时按握手 / 回合执行 / 错误归因拆瘦；同步持续观察本机外部 `codex login` 换号、登出或持续性额度/配置错误场景下的确定性降级与状态同步边界。
+  - **`AGENTS.md` 24 KB 字节预算瘦身预警**：项目根 `AGENTS.md` 当前已达约 `21.6 KB`（接近 agy `24,000 B` 单文件加载硬上限），后续新增或修订常驻规范条款前须先瘦身压缩或将细则下沉至 `docs/architecture/*.md` 防触顶截断。
 - **全仓测试套件硬编码 `time.sleep` 清理与事件同步化治理（已于未发布主干正式闭合）**：`v0.25.0` 发版前 `macos-15` 3-worker CI 暴露 `tests/test_deferred_paste.py` 硬编码短 `time.sleep` 竞态（`c824e8d` 清零 `time.sleep`）；随后在零改动 `src/` 的前提下先后完成两期治理：首期（`2caa5d5`）调整并发自愈与启动预检预算并将首批固定等待改为事件、条件探针或受控时钟，同时隔离重点会话路由用例的宿主机 PTY 查询；二期进一步覆盖全仓剩余高危固定等待（10 个测试文件改用 gate 文件、`Event` 或 `Condition` 同步），仅保留合法超时、真实背压、内核时间戳、故障注入及跨进程条件轮询等有明确测试目的的等待，全仓未发现剩余高危竞态等待，该项技术债正式闭合。
 - **全仓超时与单调共享预算梳理（已于 `v0.23.0` 正式发布）**：已确立「快取消 + 宽安全网兜底」原则并抽离零包内依赖取消与单调时钟核心（`cancel.py`），修复原生桥接默认重试翻倍与热路径同步冷启动阻塞、移除 WSL 180s 热路径冷探针并加固空窗误贴与 PTT 长锁、放宽 macOS 剪贴板快照/粘贴确认预算并消除写前超时误报与 `tmux` 超时双贴风险、补齐本地只读 SQLite 中断与可选上下文 2.5s 软上限，并统一优雅关闭、`SIGTERM` 急停归档与全程 IPC deadline。
 - **Ghostty 直投改走标准输入传参（延后项）**：当前 macOS Ghostty 直投通过 `osascript` `argv` 传递口述文本；后续在真实 Ghostty 环境验证 JXA（`osascript -l JavaScript` 读取 `stdin`）对中文、引号与换行符的保真度后，切换为 `stdin` 传参以消除短暂进程命令行参数暴露面（同时避免使用同样可见的环境变量传参）。

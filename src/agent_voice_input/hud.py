@@ -300,6 +300,7 @@ _DEADLINE_EXCEEDED_RE = re.compile(
 )
 
 _REFINER_FALLBACK_COPY: dict[str, tuple[str, str]] = {
+    "missing_cli": ("缺少本地 CLI", "CLI not found"),
     "auth": ("精修鉴权失败", "refiner auth error"),
     "quota": ("精修额度/限流", "refiner quota/limit"),
     "model": ("精修模型不可用", "refiner model error"),
@@ -322,6 +323,8 @@ def _classify_upstream_error(text: str) -> str:
         return "unknown"
     if "ffmpeg binary not found" in low:
         return "missing_ffmpeg"
+    if "cli not found" in low:
+        return "missing_cli"
     if _MISSING_KEY_RE.search(low):
         return "missing_key"
     if "subscription_sharing_usage_limit_exceeded" in low:
@@ -330,7 +333,7 @@ def _classify_upstream_error(text: str) -> str:
         return "auth"
     if _HTTP_QUOTA_CODE_RE.search(low):
         return "quota"
-    if low.startswith("unknown agy model "):
+    if low.startswith(("unknown agy model ", "unknown codex-cli model ")):
         return "model"
     if any(
         tok in low
@@ -343,11 +346,15 @@ def _classify_upstream_error(text: str) -> str:
             "expired",
             "forbidden",
             "not signed in",
+            "not logged in",
             "is not configured",
             "signed out",
             "logged out",
             "sign in again",
             "re-login",
+            "requires a chatgpt subscription",
+            "rather than chatgpt subscription",
+            "not a chatgpt subscription",
             "missing_scope",
             "missing direct scope",
             "required scope",
@@ -374,6 +381,9 @@ def _classify_upstream_error(text: str) -> str:
         tok in low
         for tok in (
             "quota",
+            "usage limit",
+            "usage_limit",
+            "usagelimit",
             "insufficient",
             "rate limit",
             "rate_limit",
@@ -398,6 +408,8 @@ def _classify_upstream_error(text: str) -> str:
             "no such model",
             "unknown model",
             "unknown agy model",
+            "unknown codex-cli model",
+            "codex-cli default models",
         )
     ):
         return "model"

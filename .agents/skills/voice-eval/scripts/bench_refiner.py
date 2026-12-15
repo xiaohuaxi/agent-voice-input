@@ -638,14 +638,26 @@ def _run_wav_benchmark(
                     runtime_dir=prov_rt,
                     proc_root=rt_dir / "no_proc",
                 )
-                ref = create_refiner(p_cfg, creds, env=p_wav_env, runtime_dir=prov_rt)
+                p_codex_st = resolve_codex_cli_status(p_cfg, p_wav_env)
+                p_eff_prov = select_refiner_provider(
+                    p_cfg, creds, p_wav_env, codex_cli_status=p_codex_st
+                )
+                ref = create_refiner(
+                    p_cfg,
+                    creds,
+                    env=p_wav_env,
+                    runtime_dir=prov_rt,
+                    resolved_provider=p_eff_prov,
+                )
                 try:
                     if (
                         host_ref_prov == "chatgpt"
                         and not host_ref_bypassed
                         and isinstance(ref, OpenAIResponsesRefiner)
                     ):
-                        iso_pipe = explain_pipeline_selection(p_cfg, creds, p_wav_env)
+                        iso_pipe = explain_pipeline_selection(
+                            p_cfg, creds, p_wav_env, codex_cli_status=p_codex_st
+                        )
                         if not bool((iso_pipe.get("refiner") or {}).get("ready")):
                             print(
                                 "Skipping isolated WAV benchmark for 'chatgpt': isolated "
@@ -677,8 +689,9 @@ def _run_wav_benchmark(
                     r = res.refined
                     in_t = r.input_tokens if r else None
                     c_t = r.cached_input_tokens if r else None
+                    wav_report_prov = p_eff_prov or eff_prov
                     lines.append(
-                        f"| `{prov}` | `{r.model if r else '-'}` | {res.asr.latency_ms if res.asr else 0} | "
+                        f"| `{wav_report_prov}` | `{r.model if r else '-'}` | {res.asr.latency_ms if res.asr else 0} | "
                         f"{res.refine_init_ms} | {r.latency_ms if r else 0} | {res.total_ms} | "
                         f"{res.ctx_chunks} / {res.ctx_chars} | {_fmt_opt_int(in_t)} | {_fmt_opt_int(c_t)} | "
                         f"{_fmt_hit_pct(in_t, c_t)} | `{redact_fn(r.used_fallback or '-') if r else res.skipped_reason}` |"
@@ -844,6 +857,10 @@ def main(argv: list[str] | None = None) -> int:
                 p_cfg, creds, env=env, runtime_dir=prov_rt, resolved_provider=eff_ref_prov
             )
             eff_model = p_cfg.refiner.effective_model(eff_ref_prov) if eff_ref_prov != "off" else "-"
+            report_prov = eff_ref_prov or prov
+            eff_effort = (
+                p_cfg.refiner.effective_effort(eff_ref_prov) if eff_ref_prov != "off" else "-"
+            ) or "-"
             observed_model = ""
             observed_fallback_model = ""
             round_rows: list[str] = []
@@ -930,13 +947,13 @@ def main(argv: list[str] | None = None) -> int:
             rsn_sum_str = str(total_rsn) if rsn_seen else "-"
 
             summary_rows.append(
-                f"| `{prov}` | `{eff_model}` | `{p_cfg.refiner.effort}` | {cold_init_ms} / {cold_ref_ms} ({cold_hit_str}) | "
+                f"| `{report_prov}` | `{eff_model}` | `{eff_effort}` | {cold_init_ms} / {cold_ref_ms} ({cold_hit_str}) | "
                 f"{warm_p50} / {warm_avg} / {warm_max} | {stat_hit_avg} | {delta_hit_str} | {rsn_sum_str} | {pass_count}/{len(probes)} |"
             )
 
             report_parts.extend(
                 [
-                    f"## Provider: `{prov}` (`model={eff_model}`, `effort={p_cfg.refiner.effort}`)",
+                    f"## Provider: `{report_prov}` (`model={eff_model}`, `effort={eff_effort}`)",
                     "",
                     "| Round | Probe | Ctx (chunks / chars) | Init (ms) | Refine (ms) | In Tok | Cached Tok | Hit % | Out / Rsn Tok | Fidelity |",
                     "| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :--- |",
@@ -946,7 +963,7 @@ def main(argv: list[str] | None = None) -> int:
             )
             sample_io_sections.extend(
                 [
-                    f"### Synthetic Probe Outputs (`{prov}` / `{eff_model}`)",
+                    f"### Synthetic Probe Outputs (`{report_prov}` / `{eff_model}`)",
                     "",
                     "| Round | Synthetic Dictated Draft | Refined Output | Check |",
                     "| :--- | :--- | :--- | :--- |",

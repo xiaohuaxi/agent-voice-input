@@ -53,6 +53,7 @@ from .config import (
     inspect_chatgpt_oauth_status,
     is_loopback_url,
     is_template_placeholder_value,
+    needs_codex_cli_auto_probe,
     redact_secrets,
     resolve_config_source_path,
     resolve_credentials,
@@ -601,21 +602,25 @@ class VoiceInputDaemon:
                 resolved_refiner_provider="off",
             )["asr"]
             unavail_cat = self.refiner.status_category
-            self.active_pipeline: dict[str, Any] = {
-                "asr": asr_pipe,
-                "refiner": {
-                    "provider": self.refiner.provider_name,
-                    "model": "",
-                    "ready": False,
-                    "bypassed": False,
-                    "reason": self.refiner.reason,
-                    "status_category": unavail_cat,
-                    "auth_status": "config_conflict" if unavail_cat == "config_conflict" else "unknown",
+            extra_fields: dict[str, Any] = (
+                {"codex_cli_state": "error"}
+                if self.refiner.provider_name == "codex-cli"
+                else {
+                    "auth_status": (
+                        "config_conflict" if unavail_cat == "config_conflict" else "unknown"
+                    ),
                     "permissions_ok": True,
                     "has_required_scope": False,
                     "corrupted": unavail_cat == "corrupted",
-                },
-            }
+                }
+            )
+            self.active_pipeline: dict[str, Any] = self._build_unavailable_active_pipeline(
+                asr_pipe=asr_pipe,
+                provider=self.refiner.provider_name,
+                reason=self.refiner.reason,
+                status_category=unavail_cat,
+                extra_refiner_fields=extra_fields,
+            )
         else:
             self.active_pipeline = explain_pipeline_selection(
                 cfg,
@@ -923,7 +928,46 @@ class VoiceInputDaemon:
             close_generation=close_gen,
         )
 
-    def _maybe_hot_reload_oauth_refiner(self) -> bool:
+    def _build_unavailable_active_pipeline(
+        self,
+        *,
+        asr_pipe: Mapping[str, Any],
+        provider: str,
+        reason: str,
+        status_category: str = "unavailable",
+        extra_refiner_fields: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Build a schema-complete unavailable ``active_pipeline`` snapshot with formatted summary."""
+        asr_dict = dict(asr_pipe)
+        raw_ref_prov = str(self.cfg.refiner.provider or "auto").strip().lower()
+        raw_ref_prov = REFINER_PROVIDER_ALIASES.get(raw_ref_prov, raw_ref_prov)
+        ref_bypassed = bool(
+            asr_dict.get("single_hop")
+            and not self.cfg.refiner.force_on_single_hop
+            and raw_ref_prov != "off"
+        )
+        ref_dict: dict[str, Any] = {
+            "configured_provider": raw_ref_prov,
+            "provider": provider,
+            "model": "",
+            "api": "",
+            "base_url": "",
+            "effort": "",
+            "ready": False,
+            "bypassed": ref_bypassed,
+            "reason": reason,
+            "alternatives": [],
+            "status_category": status_category,
+        }
+        if extra_refiner_fields:
+            ref_dict.update(extra_refiner_fields)
+        return {
+            "asr": asr_dict,
+            "refiner": ref_dict,
+            "summary": format_pipeline_summary(asr_dict, ref_dict),
+        }
+
+    def _maybe_hot_reload_oauth_refiner(self, *, allow_codex_probe: bool = True) -> bool:
         """Single-stat lightweight hot-reload when ``auth/chatgpt.json`` changes.
 
         Normal token rotation on the same connected profile/account preserves the existing
@@ -940,7 +984,11 @@ class VoiceInputDaemon:
             if self._stop_evt.is_set() or self._refiner_closed or sig == self._oauth_stat_sig:
                 return False
 
-        with self._oauth_reload_lock:
+        if allow_codex_probe:
+            self._oauth_reload_lock.acquire()
+        elif not self._oauth_reload_lock.acquire(blocking=False):
+            return False
+        try:
             try:
                 sig = oauth_stat_signature(self._oauth_auth_dir)
             except Exception:
@@ -951,6 +999,11 @@ class VoiceInputDaemon:
                 old_snap = self._oauth_snapshot
                 cur_prov = self.resolved_refiner_provider
                 had_identity_mismatch = self._general_history_identity_mismatch
+                cur_ref_ready = bool(
+                    isinstance(self.active_pipeline, Mapping)
+                    and isinstance(self.active_pipeline.get("refiner"), Mapping)
+                    and self.active_pipeline["refiner"].get("ready")
+                )
 
             new_oauth_st: dict[str, Any] | None = None
             new_snap: tuple[str, str, str, bool, bool, bool] | None = None
@@ -972,6 +1025,7 @@ class VoiceInputDaemon:
                     if attempt == 0:
                         same_connected_account = (
                             not had_identity_mismatch
+                            and cur_ref_ready
                             and old_snap is not None
                             and cur_prov == "chatgpt"
                             and old_snap[0] == new_snap[0]
@@ -983,6 +1037,45 @@ class VoiceInputDaemon:
                             with self._lock:
                                 self._oauth_stat_sig = reload_sig
                                 self._oauth_snapshot = new_snap
+                            return False
+
+                    if needs_codex_cli_auto_probe(
+                        self.cfg, self._refiner_env, new_oauth_st
+                    ):
+                        auth_st = str(new_oauth_st.get("status") or "not_configured").strip().lower()
+                        if cur_prov == "chatgpt" and auth_st != "connected":
+                            status_cat = "logged_out" if auth_st == "logged_out" else "not_logged_in"
+                            pending_reason = (
+                                "ChatGPT OAuth changed; codex-cli auto-probe in progress"
+                                if allow_codex_probe
+                                else "ChatGPT OAuth changed; codex-cli auto-probe pending next utterance"
+                            )
+                            with self._lock:
+                                if (
+                                    not self._stop_evt.is_set()
+                                    and not self._refiner_closed
+                                    and self.resolved_refiner_provider == "chatgpt"
+                                ):
+                                    asr_pipe_copy = dict(self.active_pipeline.get("asr") or {})
+                                    self.active_pipeline = self._build_unavailable_active_pipeline(
+                                        asr_pipe=asr_pipe_copy,
+                                        provider="chatgpt",
+                                        reason=pending_reason,
+                                        status_category=status_cat,
+                                        extra_refiner_fields={
+                                            "auth_status": auth_st,
+                                            "permissions_ok": bool(
+                                                new_oauth_st.get("permissions_ok", True)
+                                            ),
+                                            "has_required_scope": bool(
+                                                new_oauth_st.get("has_required_scope", False)
+                                            ),
+                                            "corrupted": bool(
+                                                new_oauth_st.get("corrupted", False)
+                                            ),
+                                        },
+                                    )
+                        if not allow_codex_probe:
                             return False
 
                     new_codex_st = resolve_codex_cli_status(
@@ -1048,18 +1141,13 @@ class VoiceInputDaemon:
                         )
                         with self._lock:
                             asr_pipe_copy = dict(self.active_pipeline.get("asr") or {})
-                        new_pipeline = {
-                            "asr": asr_pipe_copy,
-                            "refiner": {
-                                "provider": "codex-cli",
-                                "model": "",
-                                "ready": False,
-                                "bypassed": False,
-                                "reason": safe_err,
-                                "codex_cli_state": "error",
-                                "status_category": status_cat,
-                            },
-                        }
+                        new_pipeline = self._build_unavailable_active_pipeline(
+                            asr_pipe=asr_pipe_copy,
+                            provider="codex-cli",
+                            reason=safe_err,
+                            status_category=status_cat,
+                            extra_refiner_fields={"codex_cli_state": "error"},
+                        )
                         new_refiner = _UnavailableRefiner(
                             "codex-cli", safe_err, status_category=status_cat
                         )
@@ -1103,21 +1191,18 @@ class VoiceInputDaemon:
                         has_scope = bool(new_snap[3]) if new_snap is not None else False
                     with self._lock:
                         asr_pipe_copy = dict(self.active_pipeline.get("asr") or {})
-                    new_pipeline = {
-                        "asr": asr_pipe_copy,
-                        "refiner": {
-                            "provider": "chatgpt",
-                            "model": "",
-                            "ready": False,
-                            "bypassed": False,
-                            "reason": safe_err,
-                            "status_category": status_cat,
+                    new_pipeline = self._build_unavailable_active_pipeline(
+                        asr_pipe=asr_pipe_copy,
+                        provider="chatgpt",
+                        reason=safe_err,
+                        status_category=status_cat,
+                        extra_refiner_fields={
                             "auth_status": auth_st,
                             "permissions_ok": perms_ok,
                             "has_required_scope": has_scope,
                             "corrupted": status_cat == "corrupted",
                         },
-                    }
+                    )
                     new_refiner = _UnavailableRefiner("chatgpt", safe_err, status_category=status_cat)
                 if saw_drift:
                     oauth_drifted = True
@@ -1138,21 +1223,18 @@ class VoiceInputDaemon:
                 new_snap = None
                 with self._lock:
                     asr_pipe_copy = dict(self.active_pipeline.get("asr") or {})
-                new_pipeline = {
-                    "asr": asr_pipe_copy,
-                    "refiner": {
-                        "provider": "chatgpt",
-                        "model": "",
-                        "ready": False,
-                        "bypassed": False,
-                        "reason": drift_reason,
-                        "status_category": "unavailable",
+                new_pipeline = self._build_unavailable_active_pipeline(
+                    asr_pipe=asr_pipe_copy,
+                    provider="chatgpt",
+                    reason=drift_reason,
+                    status_category="unavailable",
+                    extra_refiner_fields={
                         "auth_status": "unknown",
                         "permissions_ok": True,
                         "has_required_scope": False,
                         "corrupted": False,
                     },
-                }
+                )
                 new_refiner = _UnavailableRefiner(
                     "chatgpt", drift_reason, status_category="unavailable"
                 )
@@ -1208,7 +1290,7 @@ class VoiceInputDaemon:
             if swapped:
                 if disabled_reason:
                     self._log_info(
-                        f"oauth hot-reload disabled refiner (provider=chatgpt): {disabled_reason}"
+                        f"oauth hot-reload disabled refiner (provider={new_prov}): {disabled_reason}"
                     )
                 else:
                     snap_status = new_snap[2] if new_snap is not None else "unknown"
@@ -1217,6 +1299,8 @@ class VoiceInputDaemon:
                         f"oauth hot-reload applied (provider={new_prov}, status={snap_status}, profile={snap_profile})"
                     )
             return swapped
+        finally:
+            self._oauth_reload_lock.release()
 
     def _maybe_oauth_keepalive(self, *, force: bool = False) -> bool:
         """Periodically trigger 14-day idle ChatGPT OAuth refresh every 6 hours without blocking hot paths."""
@@ -1239,7 +1323,7 @@ class VoiceInputDaemon:
             ):
                 return False
         # Pick up ChatGPT login performed while daemon was idle on auto -> off/paid provider.
-        self._maybe_hot_reload_oauth_refiner()
+        self._maybe_hot_reload_oauth_refiner(allow_codex_probe=False)
         with self._lock:
             if (
                 self._stop_evt.is_set()
@@ -3281,7 +3365,7 @@ class VoiceInputDaemon:
                             should_pref_now = True
                 if should_pref_now:
                     self._maybe_prefetch_remote(win_ready, seq_id=cur_seq)
-            self._maybe_hot_reload_oauth_refiner()
+            self._maybe_hot_reload_oauth_refiner(allow_codex_probe=False)
             prep_ref = self._acquire_pinned_refiner()
             if prep_ref is not None:
                 try:
@@ -4611,7 +4695,7 @@ class VoiceInputDaemon:
     def handle_control(self, req: Mapping[str, Any]) -> dict[str, Any]:
         cmd = str(req.get("cmd") or "status")
         if cmd == "status":
-            self._maybe_hot_reload_oauth_refiner()
+            self._maybe_hot_reload_oauth_refiner(allow_codex_probe=False)
             is_ok_fn = getattr(self.platform, "is_shim_ok", None)
             shim_ok = (
                 bool(is_ok_fn())

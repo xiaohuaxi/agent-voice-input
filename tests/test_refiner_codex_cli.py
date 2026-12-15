@@ -104,6 +104,8 @@ FAKE_CODEX_TEMPLATE = textwrap.dedent(
             "argv": argv,
             "env_keys": sorted(os.environ.keys()),
         }})
+        if cfg.get("login_sleep_sec"):
+            time.sleep(float(cfg["login_sleep_sec"]))
         mode = cfg.get("login_mode", "chatgpt")
         if mode == "chatgpt":
             sys.stderr.write("Logged in using ChatGPT\\n")
@@ -243,6 +245,9 @@ FAKE_CODEX_TEMPLATE = textwrap.dedent(
         elif method == "config/read":
             if cfg.get("config_rpc_error"):
                 _send({{"jsonrpc": "2.0", "id": mid, "error": {{"code": -32002, "message": "config err"}}}})
+                continue
+            if "config_raw_result" in cfg:
+                _send({{"jsonrpc": "2.0", "id": mid, "result": cfg["config_raw_result"]}})
                 continue
             cfg_obj = {{
                 "model_provider": cfg.get("model_provider", "openai"),
@@ -2639,6 +2644,513 @@ class TestCodexCliR1ColdReviewFixes(unittest.TestCase):
                     self.assertNotEqual(d.active_pipeline["summary"], stale_summary)
                 finally:
                     d.close()
+
+    def test_hot_reload_skips_blocking_codex_probe_on_status_and_capture_lane(self) -> None:
+        from agent_voice_input.daemon import VoiceInputDaemon
+        from agent_voice_input.refiner_responses import OpenAIResponsesRefiner
+        from agent_voice_input.session_ctx import SessionTracker
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            home = td_path / "home"
+            rt = td_path / "rt"
+            home.mkdir()
+            rt.mkdir(mode=0o700)
+            _write_oauth_store_for_test(
+                home,
+                status="connected",
+                access_token="oauth-v1-block",
+                account_sub="sub-block-a",
+            )
+            fake_bin, cfg_path, log_path = _make_fake_codex(
+                td_path, {"login_mode": "chatgpt", "login_sleep_sec": 2.0}
+            )
+            env = {
+                "HOME": str(home),
+                "PATH": str(td_path),
+                "CODEX_BIN": str(fake_bin),
+                "DASHSCOPE_API_KEY": "sk-dash-block-1234",
+                "DEEPSEEK_API_KEY": "sk-ds-block-1234",
+            }
+            cfg = Config(refiner=RefinerConfig(provider="auto"))
+            tracker = SessionTracker(env=env, runtime_dir=rt, cold_start_fallback=False)
+            class _StartableStubPlatform(_MinimalStubPlatform):
+                def start_recording(self, *_args, **_kwargs):
+                    return True
+
+                def cancel_recording(self, *_args, **_kwargs):
+                    return True
+
+                def show_hud(self, *_args, **_kwargs):
+                    pass
+
+                def hide_hud(self, *_args, **_kwargs):
+                    pass
+
+                def beep(self, *_args, **_kwargs):
+                    pass
+
+            daemon = VoiceInputDaemon(
+                cfg,
+                env=env,
+                runtime_dir=rt,
+                platform=_StartableStubPlatform(),
+                asr_provider=_MinimalStubAsr(),
+                tracker=tracker,
+            )
+            try:
+                self.assertEqual(daemon.resolved_refiner_provider, "chatgpt")
+                self.assertIsInstance(daemon.refiner, OpenAIResponsesRefiner)
+                self.assertEqual(_read_log(log_path), [])
+
+                # Simulate `auth logout` while fake codex `login status` sleeps 2.0s.
+                _write_oauth_store_for_test(home, status="logged_out")
+                prev_sig = daemon._oauth_stat_sig
+
+                # 1. IPC `status` must return quickly without spawning blocking codex probe,
+                #    and must not keep reporting the logged-out ChatGPT account as ready=True.
+                t0 = time.monotonic()
+                st_resp = daemon.handle_control({"cmd": "status"})
+                status_elapsed = time.monotonic() - t0
+                self.assertTrue(st_resp.get("ok"))
+                self.assertLess(status_elapsed, 0.5, f"status blocked for {status_elapsed:.3f}s")
+                self.assertEqual(daemon._oauth_stat_sig, prev_sig)
+                st_ref = st_resp["pipeline"]["refiner"]
+                self.assertFalse(st_ref["ready"])
+                self.assertEqual(st_ref["provider"], "chatgpt")
+                self.assertEqual(st_ref["auth_status"], "logged_out")
+                self.assertEqual(st_ref["status_category"], "logged_out")
+                self.assertIn("codex-cli auto-probe pending next utterance", st_ref["reason"])
+                self.assertEqual(
+                    [e for e in _read_log(log_path) if e.get("event") == "login_status"], []
+                )
+
+                # 2. Real capture-lane start path (`_exec_trigger_on_lane`) also skips blocking probe & preserves sig.
+                t1 = time.monotonic()
+                start_resp = daemon.handle_control({"cmd": "toggle", "silent": True})
+                cap_elapsed = time.monotonic() - t1
+                self.assertTrue(start_resp.get("ok"), start_resp)
+                self.assertEqual(start_resp.get("state"), "recording")
+                self.assertLess(cap_elapsed, 0.5, f"capture start blocked for {cap_elapsed:.3f}s")
+                self.assertEqual(daemon._oauth_stat_sig, prev_sig)
+                self.assertEqual(
+                    [e for e in _read_log(log_path) if e.get("event") == "login_status"], []
+                )
+                cancel_resp = daemon.handle_control({"cmd": "cancel", "silent": True})
+                self.assertTrue(cancel_resp.get("ok"), cancel_resp)
+
+                # 3. Async pipeline worker (`allow_codex_probe=True`) completes probe & switches to codex-cli.
+                cfg_path.write_text(
+                    json.dumps({"login_mode": "chatgpt", "login_sleep_sec": 0.0}),
+                    encoding="utf-8",
+                )
+                self.assertTrue(daemon._maybe_hot_reload_oauth_refiner(allow_codex_probe=True))
+                self.assertEqual(daemon.resolved_refiner_provider, "codex-cli")
+                self.assertIsInstance(daemon.refiner, CodexCliRefiner)
+                st_after_probe = daemon.handle_control({"cmd": "status"})
+                self.assertTrue(st_after_probe.get("ok"))
+                self.assertEqual(st_after_probe["refiner_provider"], "codex-cli")
+                self.assertTrue(st_after_probe["pipeline"]["refiner"]["ready"])
+                self.assertEqual(
+                    len([e for e in _read_log(log_path) if e.get("event") == "login_status"]), 1
+                )
+
+                # 4. Re-login to connected chatgpt still hot-reloads immediately even when allow_codex_probe=False.
+                _write_oauth_store_for_test(
+                    home,
+                    status="connected",
+                    access_token="oauth-v2-block",
+                    account_sub="sub-block-b",
+                )
+                st_resp2 = daemon.handle_control({"cmd": "status"})
+                self.assertTrue(st_resp2.get("ok"))
+                self.assertEqual(daemon.resolved_refiner_provider, "chatgpt")
+                self.assertIsInstance(daemon.refiner, OpenAIResponsesRefiner)
+                self.assertTrue(st_resp2["pipeline"]["refiner"]["ready"])
+                self.assertEqual(
+                    len([e for e in _read_log(log_path) if e.get("event") == "login_status"]), 1
+                )
+
+                # 5. Logout -> status (marks unavailable) -> immediate re-login with the SAME account_sub
+                #    must restore ready=True rather than short-circuiting on same_connected_account.
+                _write_oauth_store_for_test(home, status="logged_out")
+                st_logged_out = daemon.handle_control({"cmd": "status"})
+                self.assertFalse(st_logged_out["pipeline"]["refiner"]["ready"])
+                _write_oauth_store_for_test(
+                    home,
+                    status="connected",
+                    access_token="oauth-v3-block",
+                    account_sub="sub-block-b",
+                )
+                st_relogin_same = daemon.handle_control({"cmd": "status"})
+                self.assertEqual(daemon.resolved_refiner_provider, "chatgpt")
+                self.assertTrue(st_relogin_same["pipeline"]["refiner"]["ready"])
+            finally:
+                daemon.close()
+
+    def test_hot_reload_nonblocking_when_async_worker_holds_oauth_reload_lock(self) -> None:
+        import threading
+        from agent_voice_input import daemon as daemon_mod
+        from agent_voice_input.daemon import VoiceInputDaemon
+        from agent_voice_input.refiner_responses import OpenAIResponsesRefiner
+        from agent_voice_input.session_ctx import SessionTracker
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            home = td_path / "home"
+            rt = td_path / "rt"
+            home.mkdir()
+            rt.mkdir(mode=0o700)
+            _write_oauth_store_for_test(
+                home,
+                status="connected",
+                access_token="oauth-v1-conc",
+                account_sub="sub-conc-a",
+            )
+            fake_bin, _cfg_path, _log_path = _make_fake_codex(td_path, {"login_mode": "chatgpt"})
+            env = {
+                "HOME": str(home),
+                "PATH": str(td_path),
+                "CODEX_BIN": str(fake_bin),
+                "DASHSCOPE_API_KEY": "sk-dash-conc-1234",
+            }
+            from agent_voice_input.config import HotkeyConfig
+
+            cfg = Config(
+                refiner=RefinerConfig(provider="auto"),
+                hotkey=HotkeyConfig(debounce_ms=0),
+            )
+            tracker = SessionTracker(env=env, runtime_dir=rt, cold_start_fallback=False)
+
+            class _RecordingStubPlatform(_MinimalStubPlatform):
+                def start_recording(self, *_args, **_kwargs):
+                    return True
+
+                def stop_recording(self, *_args, **_kwargs):
+                    return b"", "stub"
+
+                def cancel_recording(self, *_args, **_kwargs):
+                    return True
+
+                def show_hud(self, *_args, **_kwargs):
+                    pass
+
+                def hide_hud(self, *_args, **_kwargs):
+                    pass
+
+                def beep(self, *_args, **_kwargs):
+                    pass
+
+            daemon = VoiceInputDaemon(
+                cfg,
+                env=env,
+                runtime_dir=rt,
+                platform=_RecordingStubPlatform(),
+                asr_provider=_MinimalStubAsr(),
+                tracker=tracker,
+            )
+            probe_entered = threading.Event()
+            release_probe = threading.Event()
+            real_resolve = daemon_mod.resolve_codex_cli_status
+            probe_calls = 0
+
+            def _blocking_resolve(*args, **kwargs):
+                nonlocal probe_calls
+                probe_calls += 1
+                probe_entered.set()
+                if not release_probe.wait(timeout=5.0):
+                    raise AssertionError("release_probe was not set in time")
+                return real_resolve(*args, **kwargs)
+
+            try:
+                self.assertEqual(daemon.resolved_refiner_provider, "chatgpt")
+                self.assertIsInstance(daemon.refiner, OpenAIResponsesRefiner)
+                self.assertTrue(daemon.active_pipeline["refiner"]["ready"])
+
+                with mock.patch.object(
+                    daemon_mod, "resolve_codex_cli_status", side_effect=_blocking_resolve
+                ):
+                    # Start utterance 1 while still connected, then log out during recording so
+                    # the async pipeline worker is the first thread to observe the logout and
+                    # holds _oauth_reload_lock inside resolve_codex_cli_status.
+                    r1_start = daemon.handle_control({"cmd": "toggle", "silent": True})
+                    self.assertTrue(r1_start.get("ok"), r1_start)
+                    self.assertEqual(r1_start.get("state"), "recording")
+                    self.assertTrue(daemon.active_pipeline["refiner"]["ready"])
+
+                    _write_oauth_store_for_test(home, status="logged_out")
+
+                    r1_stop = daemon.handle_control(
+                        {"cmd": "toggle", "silent": True, "no_paste": True}
+                    )
+                    self.assertTrue(r1_stop.get("ok"), r1_stop)
+                    self.assertTrue(
+                        probe_entered.wait(timeout=5.0),
+                        "async pipeline worker did not enter resolve_codex_cli_status",
+                    )
+
+                    # While async worker holds _oauth_reload_lock, start/status/stop must not block,
+                    # and status must already report ready=False instead of stale connected ChatGPT.
+                    t0 = time.monotonic()
+                    r2_start = daemon.handle_control({"cmd": "toggle", "silent": True})
+                    start_elapsed = time.monotonic() - t0
+                    self.assertTrue(r2_start.get("ok"), r2_start)
+                    self.assertEqual(r2_start.get("state"), "recording")
+                    self.assertLess(
+                        start_elapsed, 0.2, f"toggle start blocked for {start_elapsed:.3f}s"
+                    )
+
+                    t1 = time.monotonic()
+                    st_rec = daemon.handle_control({"cmd": "status"})
+                    status_elapsed = time.monotonic() - t1
+                    self.assertTrue(st_rec.get("ok"), st_rec)
+                    self.assertEqual(st_rec.get("state"), "recording")
+                    self.assertLess(
+                        status_elapsed, 0.2, f"status blocked for {status_elapsed:.3f}s"
+                    )
+                    self.assertFalse(st_rec["pipeline"]["refiner"]["ready"])
+                    self.assertEqual(st_rec["pipeline"]["refiner"]["status_category"], "logged_out")
+
+                    t2 = time.monotonic()
+                    r2_stop = daemon.handle_control(
+                        {"cmd": "toggle", "silent": True, "no_paste": True}
+                    )
+                    stop_elapsed = time.monotonic() - t2
+                    self.assertTrue(r2_stop.get("ok"), r2_stop)
+                    self.assertLess(
+                        stop_elapsed, 0.2, f"toggle stop blocked for {stop_elapsed:.3f}s"
+                    )
+
+                    # Unblock async probe and wait deterministically for pipeline workers to drain.
+                    release_probe.set()
+                    with daemon._commit_cv:
+                        drained = daemon._commit_cv.wait_for(
+                            lambda: daemon._active_workers == 0 and not daemon._pipeline_tasks,
+                            timeout=5.0,
+                        )
+                    self.assertTrue(drained, "pipeline workers did not drain after probe release")
+
+                self.assertEqual(probe_calls, 1)
+                self.assertEqual(daemon.resolved_refiner_provider, "codex-cli")
+                self.assertIsInstance(daemon.refiner, CodexCliRefiner)
+                st_final = daemon.handle_control({"cmd": "status"})
+                self.assertEqual(st_final["refiner_provider"], "codex-cli")
+                self.assertTrue(st_final["pipeline"]["refiner"]["ready"])
+            finally:
+                release_probe.set()
+                daemon.close()
+
+    def test_unavailable_active_pipeline_schema_diagnose_and_codex_reload_log(self) -> None:
+        from agent_voice_input import diagnose as diag_mod
+        from agent_voice_input.daemon import VoiceInputDaemon, _UnavailableRefiner
+        from agent_voice_input.session_ctx import SessionTracker
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            home = td_path / "home"
+            rt = td_path / "rt"
+            home.mkdir()
+            rt.mkdir(mode=0o700)
+            _write_oauth_store_for_test(
+                home,
+                status="connected",
+                access_token="oauth-v1-unavail",
+                account_sub="sub-unavail-a",
+            )
+            fake_bin, _cfg_path, _log_path = _make_fake_codex(td_path, {"login_mode": "chatgpt"})
+            env = {
+                "HOME": str(home),
+                "PATH": str(td_path),
+                "CODEX_BIN": str(fake_bin),
+                "DASHSCOPE_API_KEY": "sk-dash-unavail-1234",
+            }
+            cfg = Config(refiner=RefinerConfig(provider="auto"))
+            tracker = SessionTracker(env=env, runtime_dir=rt, cold_start_fallback=False)
+            daemon = VoiceInputDaemon(
+                cfg,
+                env=env,
+                runtime_dir=rt,
+                platform=_MinimalStubPlatform(),
+                asr_provider=_MinimalStubAsr(),
+                tracker=tracker,
+            )
+            logs: list[str] = []
+            daemon._log_info = logs.append  # type: ignore[method-assign]
+            try:
+                # 1. Trigger codex-cli hot-reload failure -> schema-complete unavailable pipeline + accurate log
+                _write_oauth_store_for_test(home, status="logged_out")
+                with mock.patch(
+                    "agent_voice_input.daemon.create_refiner",
+                    side_effect=ConfigError("codex-cli config invalid"),
+                ):
+                    self.assertTrue(daemon._maybe_hot_reload_oauth_refiner(allow_codex_probe=True))
+
+                self.assertIsInstance(daemon.refiner, _UnavailableRefiner)
+                self.assertEqual(daemon.resolved_refiner_provider, "codex-cli")
+                pipe = daemon.active_pipeline
+                self.assertIn("summary", pipe)
+                self.assertTrue(pipe["summary"])
+                self.assertIn("codex-cli", pipe["summary"])
+                ref_info = pipe["refiner"]
+                for required_key in (
+                    "configured_provider",
+                    "provider",
+                    "model",
+                    "api",
+                    "base_url",
+                    "effort",
+                    "ready",
+                    "bypassed",
+                    "reason",
+                    "alternatives",
+                    "codex_cli_state",
+                    "status_category",
+                ):
+                    self.assertIn(required_key, ref_info, f"missing key {required_key!r}")
+                self.assertEqual(ref_info["configured_provider"], "auto")
+                self.assertEqual(ref_info["provider"], "codex-cli")
+                self.assertEqual(ref_info["effort"], "")
+                self.assertFalse(ref_info["ready"])
+                self.assertTrue(
+                    any("oauth hot-reload disabled refiner (provider=codex-cli):" in line for line in logs),
+                    logs,
+                )
+
+                # 2. Feeding this unavailable status payload into diagnose does not raise KeyError
+                st_resp = daemon.handle_control({"cmd": "status"})
+                with mock.patch.object(diag_mod, "probe_daemon_status", return_value=st_resp):
+                    payload = diag_mod.collect_live_diagnostics(cfg, env, runtime_dir=rt)
+                self.assertEqual(payload["daemon"]["refiner_provider"], "codex-cli")
+                self.assertEqual(payload["daemon"]["refiner_effort"], "")
+                rendered = diag_mod.format_live_diagnostics_markdown(payload)
+                self.assertIn("Pipeline:", rendered)
+                self.assertIn("codex-cli", rendered)
+
+                # 3. Legacy/partial pipeline dict missing `effort` also degrades cleanly in diagnose.py
+                partial_status = dict(st_resp)
+                partial_pipe = {
+                    "asr": {"provider": "dashscope", "model": "qwen3-asr-flash"},
+                    "refiner": {"provider": "codex-cli", "model": "", "ready": False},
+                }
+                partial_status["pipeline"] = partial_pipe
+                with mock.patch.object(diag_mod, "probe_daemon_status", return_value=partial_status):
+                    payload2 = diag_mod.collect_live_diagnostics(cfg, env, runtime_dir=rt)
+                self.assertEqual(payload2["daemon"]["refiner_effort"], "")
+                self.assertIn("codex-cli", diag_mod.format_live_diagnostics_markdown(payload2))
+            finally:
+                daemon.close()
+
+            # 4. Initial _UnavailableRefiner path in __init__ also populates full schema + summary
+            d_init = VoiceInputDaemon(
+                cfg,
+                env=env,
+                runtime_dir=rt,
+                platform=_MinimalStubPlatform(),
+                asr_provider=_MinimalStubAsr(),
+                refiner=_UnavailableRefiner("chatgpt", "init unavailable", status_category="unavailable"),
+                tracker=tracker,
+            )
+            try:
+                self.assertIn("summary", d_init.active_pipeline)
+                self.assertEqual(d_init.active_pipeline["refiner"]["configured_provider"], "auto")
+                self.assertEqual(d_init.active_pipeline["refiner"]["effort"], "")
+                self.assertEqual(d_init.active_pipeline["refiner"]["alternatives"], [])
+                self.assertFalse(d_init.active_pipeline["refiner"]["ready"])
+            finally:
+                d_init.close()
+
+    def test_config_read_missing_or_non_dict_config_fails_closed(self) -> None:
+        cases = [
+            ("none_config", {"config": None, "layers": []}),
+            ("missing_config_key", {"layers": []}),
+            ("list_config", {"config": ["not", "a", "dict"]}),
+            ("str_config", {"config": "bad"}),
+            ("non_dict_result_list", ["not", "a", "dict"]),
+            ("non_dict_result_none", None),
+        ]
+        for label, raw_res in cases:
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as td:
+                td_path = Path(td)
+                fake_bin, _cfg_path, log_path = _make_fake_codex(
+                    td_path, {"login_mode": "chatgpt", "config_raw_result": raw_res}
+                )
+                cfg = Config(refiner=RefinerConfig(provider="codex-cli"))
+                ref = CodexCliRefiner(
+                    cfg,
+                    env={"HOME": str(td_path), "CODEX_BIN": str(fake_bin), "PATH": str(td_path)},
+                    runtime_dir=td_path / "rt",
+                )
+                try:
+                    res = ref.refine("test draft", session_key=f"sess-cfg-{label}")
+                    self.assertEqual(res.used_fallback, "asr_draft")
+                    self.assertIn("missing or invalid config object", res.warning)
+                    methods = [
+                        e.get("method") for e in _read_log(log_path) if e.get("event") == "rpc"
+                    ]
+                    self.assertIn("config/read", methods)
+                    self.assertNotIn("model/list", methods)
+                    self.assertNotIn("thread/start", methods)
+                    self.assertNotIn("turn/start", methods)
+                finally:
+                    ref.close()
+
+    def test_hud_classify_codex_cli_upstream_errors(self) -> None:
+        from agent_voice_input.hud import (
+            _classify_upstream_error,
+            format_refiner_fallback_hud_text,
+        )
+
+        # 1. Quota / usage limit
+        self.assertEqual(
+            _classify_upstream_error(
+                "codex-cli ChatGPT usage limit reached (check https://chatgpt.com/settings/usage)"
+            ),
+            "quota",
+        )
+        self.assertEqual(
+            _classify_upstream_error("codex-cli subscription quota exceeded"),
+            "quota",
+        )
+
+        # 2. Unknown / unavailable codex-cli model
+        self.assertEqual(
+            _classify_upstream_error(
+                "unknown codex-cli model 'gpt-99' (available: gpt-6.2-sol, gpt-6-luna)"
+            ),
+            "model",
+        )
+        self.assertEqual(
+            _classify_upstream_error(
+                "unknown codex-cli model 'expired-preview' (available: gpt-6.2-sol)"
+            ),
+            "model",
+        )
+        self.assertEqual(
+            _classify_upstream_error(
+                "codex-cli default models (gpt-6.2-sol, gpt-6-luna) are not available (available: other)"
+            ),
+            "model",
+        )
+
+        # 3. Not logged in / non-ChatGPT subscription
+        for auth_msg in (
+            "codex CLI is not logged in (run 'codex login' or 'agent-voice-input auth login')",
+            "codex-cli requires a ChatGPT subscription",
+            "codex CLI is logged in with an API key rather than ChatGPT subscription "
+            "(run 'codex login' with ChatGPT or use refiner.provider='openai')",
+            "codex CLI account type 'other' is not a ChatGPT subscription",
+        ):
+            self.assertEqual(_classify_upstream_error(auth_msg), "auth", auth_msg)
+
+        # 4. Missing CLI binary (aligned between codex-cli and agy)
+        for miss_msg in (
+            "codex CLI not found",
+            "codex CLI not found in PATH (install Codex CLI or set CODEX_BIN)",
+            "agy CLI not found",
+        ):
+            self.assertEqual(_classify_upstream_error(miss_msg), "missing_cli", miss_msg)
+            self.assertIn("缺少本地 CLI", format_refiner_fallback_hud_text(miss_msg, lang="zh"))
+            self.assertIn("CLI not found", format_refiner_fallback_hud_text(miss_msg, lang="en"))
 
 
 if __name__ == "__main__":

@@ -79,6 +79,7 @@ from agent_voice_input.config import (  # noqa: E402
     redact_secrets,
     resolve_archive_audio_dir,
     resolve_credentials,
+    select_refiner_provider,
 )
 from agent_voice_input.daemon import (  # noqa: E402
     DIAG_FILENAME,
@@ -1159,7 +1160,13 @@ def main(argv: list[str] | None = None) -> int:
             )
             real_asr = create_asr_provider(cfg, creds, env=e2e_env)
             asr_proxy = _ObservingAsrProxy(real_asr)
-            refiner = create_refiner(cfg, creds, env=e2e_env, runtime_dir=rt_dir)
+            e2e_codex_st = resolve_codex_cli_status(cfg, e2e_env)
+            e2e_ref_prov = select_refiner_provider(
+                cfg, creds, e2e_env, codex_cli_status=e2e_codex_st
+            )
+            refiner = create_refiner(
+                cfg, creds, env=e2e_env, runtime_dir=rt_dir, resolved_provider=e2e_ref_prov
+            )
             expects_stage2 = (
                 getattr(refiner, "provider_name", "off") not in ("", "off", "none")
                 and (not asr_proxy.single_hop or cfg.refiner.force_on_single_hop)

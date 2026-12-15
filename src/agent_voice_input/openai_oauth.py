@@ -1,6 +1,6 @@
 """Standalone OpenAI / ChatGPT OAuth 2.0 + PKCE + OIDC client.
 
-Uses only the Python 3.10+ standard library and vendored ``py_zerokit`` atomic I/O
+Uses only the Python 3.9+ standard library and vendored ``py_zerokit`` atomic I/O
 and file-locking primitives. Deliberately has zero imports from any application
 business module so it can be reused standalone across repositories.
 """

@@ -363,7 +363,12 @@ def _codex_validate_config_and_collect_mcp(
 ) -> dict[str, dict[str, bool]]:
     """Validate effective ``config/read`` billing boundaries and build ``{name: {"enabled": False}}`` MCP map."""
     cfg_obj = config_res.get("config")
-    cfg_map = cfg_obj if isinstance(cfg_obj, Mapping) else {}
+    if not isinstance(cfg_obj, Mapping):
+        raise _CodexCliRpcError(
+            "codex-cli config/read returned missing or invalid config object",
+            source="config",
+        )
+    cfg_map = cfg_obj
 
     raw_prov = cfg_map.get("model_provider")
     if raw_prov is not None:
