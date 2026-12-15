@@ -592,25 +592,9 @@ class VoiceInputDaemon:
                 oauth_status={},
                 resolved_refiner_provider="off",
             )["asr"]
-            unavail_cat = self.refiner.status_category
-            extra_fields: dict[str, Any] = (
-                {"codex_cli_state": "error"}
-                if self.refiner.provider_name == "codex-cli"
-                else {
-                    "auth_status": (
-                        "config_conflict" if unavail_cat == "config_conflict" else "unknown"
-                    ),
-                    "permissions_ok": True,
-                    "has_required_scope": False,
-                    "corrupted": unavail_cat == "corrupted",
-                }
-            )
-            self.active_pipeline: dict[str, Any] = self._build_unavailable_active_pipeline(
+            self.active_pipeline: dict[str, Any] = self._pipeline_for_unavailable_refiner(
+                self.refiner,
                 asr_pipe=asr_pipe,
-                provider=self.refiner.provider_name,
-                reason=self.refiner.reason,
-                status_category=unavail_cat,
-                extra_refiner_fields=extra_fields,
             )
         else:
             assert init_pipe_snap is not None
@@ -992,6 +976,36 @@ class VoiceInputDaemon:
             "summary": format_pipeline_summary(asr_dict, ref_dict),
         }
 
+    def _pipeline_for_unavailable_refiner(
+        self,
+        ref: _UnavailableRefiner,
+        *,
+        asr_pipe: Mapping[str, Any],
+        oauth_fields: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Build an unavailable ``active_pipeline`` snapshot directly from an ``_UnavailableRefiner``."""
+        unavail_cat = ref.status_category
+        if ref.provider_name == "codex-cli":
+            extra_fields: Mapping[str, Any] = {"codex_cli_state": "error"}
+        elif oauth_fields is not None:
+            extra_fields = oauth_fields
+        else:
+            extra_fields = {
+                "auth_status": (
+                    "config_conflict" if unavail_cat == "config_conflict" else "unknown"
+                ),
+                "permissions_ok": True,
+                "has_required_scope": False,
+                "corrupted": unavail_cat == "corrupted",
+            }
+        return self._build_unavailable_active_pipeline(
+            asr_pipe=asr_pipe,
+            provider=ref.provider_name,
+            reason=ref.reason,
+            status_category=unavail_cat,
+            extra_refiner_fields=extra_fields,
+        )
+
     def _maybe_hot_reload_oauth_refiner(self, *, allow_codex_probe: bool = True) -> bool:
         """Single-stat lightweight hot-reload when ``auth/chatgpt.json`` changes.
 
@@ -1160,15 +1174,12 @@ class VoiceInputDaemon:
                         )
                         with self._lock:
                             asr_pipe_copy = dict(self.active_pipeline.get("asr") or {})
-                        new_pipeline = self._build_unavailable_active_pipeline(
-                            asr_pipe=asr_pipe_copy,
-                            provider="codex-cli",
-                            reason=safe_err,
-                            status_category=status_cat,
-                            extra_refiner_fields={"codex_cli_state": "error"},
-                        )
                         new_refiner = _UnavailableRefiner(
                             "codex-cli", safe_err, status_category=status_cat
+                        )
+                        new_pipeline = self._pipeline_for_unavailable_refiner(
+                            new_refiner,
+                            asr_pipe=asr_pipe_copy,
                         )
                     else:
                         self._log_info(f"oauth hot-reload skipped: {safe_err}")
@@ -1210,19 +1221,17 @@ class VoiceInputDaemon:
                         has_scope = bool(new_snap[3]) if new_snap is not None else False
                     with self._lock:
                         asr_pipe_copy = dict(self.active_pipeline.get("asr") or {})
-                    new_pipeline = self._build_unavailable_active_pipeline(
+                    new_refiner = _UnavailableRefiner("chatgpt", safe_err, status_category=status_cat)
+                    new_pipeline = self._pipeline_for_unavailable_refiner(
+                        new_refiner,
                         asr_pipe=asr_pipe_copy,
-                        provider="chatgpt",
-                        reason=safe_err,
-                        status_category=status_cat,
-                        extra_refiner_fields={
+                        oauth_fields={
                             "auth_status": auth_st,
                             "permissions_ok": perms_ok,
                             "has_required_scope": has_scope,
                             "corrupted": status_cat == "corrupted",
                         },
                     )
-                    new_refiner = _UnavailableRefiner("chatgpt", safe_err, status_category=status_cat)
                 if saw_drift:
                     oauth_drifted = True
                 elif new_snap is not None:
@@ -1242,20 +1251,12 @@ class VoiceInputDaemon:
                 new_snap = None
                 with self._lock:
                     asr_pipe_copy = dict(self.active_pipeline.get("asr") or {})
-                new_pipeline = self._build_unavailable_active_pipeline(
-                    asr_pipe=asr_pipe_copy,
-                    provider="chatgpt",
-                    reason=drift_reason,
-                    status_category="unavailable",
-                    extra_refiner_fields={
-                        "auth_status": "unknown",
-                        "permissions_ok": True,
-                        "has_required_scope": False,
-                        "corrupted": False,
-                    },
-                )
                 new_refiner = _UnavailableRefiner(
                     "chatgpt", drift_reason, status_category="unavailable"
+                )
+                new_pipeline = self._pipeline_for_unavailable_refiner(
+                    new_refiner,
+                    asr_pipe=asr_pipe_copy,
                 )
 
             assert new_refiner is not None and new_pipeline is not None and new_prov is not None
@@ -4868,15 +4869,58 @@ class VoiceInputDaemon:
             except Exception:
                 pass
 
+    def _pin_refiner_locked(self) -> BaseRefiner:
+        ref = self.refiner
+        self._refiner_users += 1
+        rid = id(ref)
+        self._refiner_instance_users[rid] = self._refiner_instance_users.get(rid, 0) + 1
+        return ref
+
+    def _collect_refiners_for_close_locked(self) -> list[BaseRefiner]:
+        close_refiners: list[BaseRefiner] = []
+        if not self._refiner_closed:
+            if self._refiner_users == 0:
+                self._refiner_closed = True
+                self._deferred_close_refiner = False
+                close_refiners.append(self.refiner)
+                for r_obj in self._retiring_refiners.values():
+                    if r_obj not in close_refiners:
+                        close_refiners.append(r_obj)
+                self._retiring_refiners.clear()
+            else:
+                self._deferred_close_refiner = True
+                for rid, r_obj in list(self._retiring_refiners.items()):
+                    if self._refiner_instance_users.get(rid, 0) == 0:
+                        self._retiring_refiners.pop(rid, None)
+                        close_refiners.append(r_obj)
+        return close_refiners
+
+    def _unpin_refiner_locked(self, ref: BaseRefiner) -> list[BaseRefiner]:
+        close_objs: list[BaseRefiner] = []
+        self._refiner_users = max(0, self._refiner_users - 1)
+        rid = id(ref)
+        rem = self._refiner_instance_users.get(rid, 0) - 1
+        if rem <= 0:
+            self._refiner_instance_users.pop(rid, None)
+            if retired := self._retiring_refiners.pop(rid, None):
+                close_objs.append(retired)
+        else:
+            self._refiner_instance_users[rid] = rem
+        if (
+            self._deferred_close_refiner
+            and self._refiner_users == 0
+            and not self._refiner_closed
+        ):
+            for obj in self._collect_refiners_for_close_locked():
+                if obj not in close_objs:
+                    close_objs.append(obj)
+        return close_objs
+
     def _acquire_pinned_refiner(self) -> BaseRefiner | None:
         with self._lock:
             if self._stop_evt.is_set() or self._refiner_closed:
                 return None
-            ref = self.refiner
-            self._refiner_users += 1
-            rid = id(ref)
-            self._refiner_instance_users[rid] = self._refiner_instance_users.get(rid, 0) + 1
-            return ref
+            return self._pin_refiner_locked()
 
     def _acquire_pinned_utterance_context(
         self,
@@ -4884,10 +4928,7 @@ class VoiceInputDaemon:
         with self._lock:
             if self._stop_evt.is_set() or self._refiner_closed:
                 return None, None, "", "", self._general_history_gen
-            ref = self.refiner
-            self._refiner_users += 1
-            rid = id(ref)
-            self._refiner_instance_users[rid] = self._refiner_instance_users.get(rid, 0) + 1
+            ref = self._pin_refiner_locked()
             oauth_prof, oauth_sub = self._current_oauth_identity_locked()
             utt_history = self.general_history
             if self._owns_refiner and (
@@ -4899,45 +4940,15 @@ class VoiceInputDaemon:
             return ref, utt_history, oauth_prof, oauth_sub, self._general_history_gen
 
     def _release_pinned_refiner(self, ref: BaseRefiner) -> None:
-        close_objs: list[BaseRefiner] = []
         with self._lock:
-            self._refiner_users = max(0, self._refiner_users - 1)
-            rid = id(ref)
-            rem = self._refiner_instance_users.get(rid, 0) - 1
-            if rem <= 0:
-                self._refiner_instance_users.pop(rid, None)
-                if retired := self._retiring_refiners.pop(rid, None):
-                    close_objs.append(retired)
-            else:
-                self._refiner_instance_users[rid] = rem
-            if (
-                self._deferred_close_refiner
-                and self._refiner_users == 0
-                and not self._refiner_closed
-            ):
-                self._refiner_closed = True
-                self._deferred_close_refiner = False
-                if self.refiner not in close_objs:
-                    close_objs.append(self.refiner)
-                for r_obj in self._retiring_refiners.values():
-                    if r_obj not in close_objs:
-                        close_objs.append(r_obj)
-                self._retiring_refiners.clear()
+            close_objs = self._unpin_refiner_locked(ref)
         for obj in close_objs:
             self._safe_close_refiner_obj(obj)
 
-    def _acquire_shared_resources(self, *, use_refiner: bool, use_tracker: bool) -> bool:
+    def _acquire_shared_resources(self, *, use_tracker: bool) -> bool:
         with self._lock:
-            if (
-                self._stop_evt.is_set()
-                or (use_refiner and self._refiner_closed)
-                or (use_tracker and self._tracker_closed)
-            ):
+            if self._stop_evt.is_set() or (use_tracker and self._tracker_closed):
                 return False
-            if use_refiner:
-                self._refiner_users += 1
-                rid = id(self.refiner)
-                self._refiner_instance_users[rid] = self._refiner_instance_users.get(rid, 0) + 1
             if use_tracker:
                 self._tracker_users += 1
             return True
@@ -4953,29 +4964,8 @@ class VoiceInputDaemon:
         do_close_tracker = False
         with self._lock:
             if use_refiner:
-                self._refiner_users = max(0, self._refiner_users - 1)
                 target_ref = refiner_obj if refiner_obj is not None else self.refiner
-                rid = id(target_ref)
-                rem = self._refiner_instance_users.get(rid, 0) - 1
-                if rem <= 0:
-                    self._refiner_instance_users.pop(rid, None)
-                    if retired := self._retiring_refiners.pop(rid, None):
-                        close_refiners.append(retired)
-                else:
-                    self._refiner_instance_users[rid] = rem
-                if (
-                    self._deferred_close_refiner
-                    and self._refiner_users == 0
-                    and not self._refiner_closed
-                ):
-                    self._refiner_closed = True
-                    self._deferred_close_refiner = False
-                    if self.refiner not in close_refiners:
-                        close_refiners.append(self.refiner)
-                    for r_obj in self._retiring_refiners.values():
-                        if r_obj not in close_refiners:
-                            close_refiners.append(r_obj)
-                    self._retiring_refiners.clear()
+                close_refiners = self._unpin_refiner_locked(target_ref)
             if use_tracker:
                 self._tracker_users = max(0, self._tracker_users - 1)
                 if (
@@ -5034,10 +5024,7 @@ class VoiceInputDaemon:
                     or (not owns_tracker and self._tracker_closed)
                 ):
                     return {"ok": False, "error": "daemon stopping"}
-                pinned_refiner = self.refiner
-                self._refiner_users += 1
-                rid = id(pinned_refiner)
-                self._refiner_instance_users[rid] = self._refiner_instance_users.get(rid, 0) + 1
+                pinned_refiner = self._pin_refiner_locked()
                 if not owns_tracker:
                     self._tracker_users += 1
                     acquired_tracker = True
@@ -5095,7 +5082,7 @@ class VoiceInputDaemon:
         acquired_tracker = False
         try:
             if not owns_tracker:
-                if not self._acquire_shared_resources(use_refiner=False, use_tracker=True):
+                if not self._acquire_shared_resources(use_tracker=True):
                     return {"ok": False, "error": "daemon stopping"}
                 acquired_tracker = True
             cancel_fn = (
@@ -5618,21 +5605,7 @@ class VoiceInputDaemon:
             close_refiners: list[BaseRefiner] = []
             do_close_tracker = False
             with self._lock:
-                if not self._refiner_closed:
-                    if self._refiner_users == 0:
-                        self._refiner_closed = True
-                        self._deferred_close_refiner = False
-                        close_refiners.append(self.refiner)
-                        for r_obj in self._retiring_refiners.values():
-                            if r_obj not in close_refiners:
-                                close_refiners.append(r_obj)
-                        self._retiring_refiners.clear()
-                    else:
-                        self._deferred_close_refiner = True
-                        for rid, r_obj in list(self._retiring_refiners.items()):
-                            if self._refiner_instance_users.get(rid, 0) == 0:
-                                self._retiring_refiners.pop(rid, None)
-                                close_refiners.append(r_obj)
+                close_refiners = self._collect_refiners_for_close_locked()
                 if not self._tracker_closed:
                     if self._tracker_users == 0:
                         self._tracker_closed = True
