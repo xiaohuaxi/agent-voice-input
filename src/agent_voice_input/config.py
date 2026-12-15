@@ -3231,6 +3231,48 @@ def inspect_chatgpt_oauth_status(env: Mapping[str, str] | None = None) -> dict[s
         }
 
 
+def classify_chatgpt_status(
+    *,
+    auth_status: str,
+    ready: bool,
+    corrupted: bool,
+    permissions_ok: bool,
+    has_required_scope: bool,
+    config_conflict: bool = False,
+) -> str:
+    """Classify ChatGPT OAuth readiness into the canonical 8-state status category."""
+    st = (auth_status or "").strip().lower()
+    if config_conflict:
+        return "config_conflict"
+    if corrupted:
+        return "corrupted"
+    if not permissions_ok:
+        return "permissions_error"
+    if st == "connected" and not has_required_scope:
+        return "missing_scope"
+    if st == "reauth_required":
+        return "reauth_required"
+    if st == "logged_out":
+        return "logged_out"
+    if ready:
+        return "connected"
+    return "not_logged_in"
+
+
+_EXPLICIT_CHATGPT_UNREADY_REASONS: dict[str, str] = {
+    "corrupted": "explicit refiner.provider=chatgpt (auth store error)",
+    "permissions_error": "explicit refiner.provider=chatgpt (auth file permissions too open)",
+    "missing_scope": "explicit refiner.provider=chatgpt (missing chatgpt.tokens.use.direct scope)",
+    "reauth_required": "explicit refiner.provider=chatgpt (re-login required)",
+    "logged_out": "explicit refiner.provider=chatgpt (logged out)",
+}
+_AUTO_CHATGPT_UNREADY_REASONS: dict[str, str] = {
+    "corrupted": "auto kept chatgpt (auth store error; not falling back to paid API key)",
+    "permissions_error": "auto kept chatgpt (auth file permissions too open; not falling back to paid API key)",
+    "missing_scope": "auto kept chatgpt (missing direct scope; not falling back to paid API key)",
+}
+
+
 def _find_local_cli_bin(
     name: str, env_var: str, env: Mapping[str, str] | None = None
 ) -> str | None:
@@ -3638,6 +3680,16 @@ def explain_pipeline_selection(
             ref_cred_src = ref_item.source_env if ref_item else ""
 
     oauth_state_str = str(oauth_st.get("status") or "not_configured")
+    is_oauth_corrupted = bool(oauth_st.get("corrupted") or oauth_st.get("storage_error"))
+    oauth_perms_ok = bool(oauth_st.get("permissions_ok", True))
+    oauth_has_scope = bool(oauth_st.get("has_required_scope"))
+    oauth_cat = classify_chatgpt_status(
+        auth_status=oauth_state_str,
+        ready=chatgpt_ready,
+        corrupted=is_oauth_corrupted,
+        permissions_ok=oauth_perms_ok,
+        has_required_scope=oauth_has_scope,
+    )
     if raw_ref_prov == "off":
         ref_reason = "explicit refiner.provider=off"
     elif ref_bypassed:
@@ -3646,18 +3698,10 @@ def explain_pipeline_selection(
         if resolved_ref == "chatgpt":
             if ref_ready:
                 ref_reason = "explicit refiner.provider=chatgpt (ChatGPT OAuth)"
-            elif oauth_st.get("storage_error"):
-                ref_reason = "explicit refiner.provider=chatgpt (auth store error)"
-            elif not oauth_st.get("permissions_ok", True):
-                ref_reason = "explicit refiner.provider=chatgpt (auth file permissions too open)"
-            elif oauth_state_str == "connected" and not oauth_st.get("has_required_scope"):
-                ref_reason = "explicit refiner.provider=chatgpt (missing chatgpt.tokens.use.direct scope)"
-            elif oauth_state_str == "reauth_required":
-                ref_reason = "explicit refiner.provider=chatgpt (re-login required)"
-            elif oauth_state_str == "logged_out":
-                ref_reason = "explicit refiner.provider=chatgpt (logged out)"
             else:
-                ref_reason = "explicit refiner.provider=chatgpt (not logged in)"
+                ref_reason = _EXPLICIT_CHATGPT_UNREADY_REASONS.get(
+                    oauth_cat, "explicit refiner.provider=chatgpt (not logged in)"
+                )
         elif resolved_ref == "codex-cli":
             if codex_cli_state in ("chatgpt", "unprobed") and ref_ready:
                 ref_reason = f"explicit refiner.provider=codex-cli ({ref_cred_src})"
@@ -3687,14 +3731,10 @@ def explain_pipeline_selection(
     elif resolved_ref == "chatgpt":
         if ref_ready:
             ref_reason = "auto preferred ChatGPT OAuth (official subscription quota)"
-        elif oauth_st.get("storage_error"):
-            ref_reason = "auto kept chatgpt (auth store error; not falling back to paid API key)"
-        elif not oauth_st.get("permissions_ok", True):
-            ref_reason = "auto kept chatgpt (auth file permissions too open; not falling back to paid API key)"
-        elif oauth_state_str == "connected" and not oauth_st.get("has_required_scope"):
-            ref_reason = "auto kept chatgpt (missing direct scope; not falling back to paid API key)"
         else:
-            ref_reason = "auto kept chatgpt (re-login required; not falling back to paid API key)"
+            ref_reason = _AUTO_CHATGPT_UNREADY_REASONS.get(
+                oauth_cat, "auto kept chatgpt (re-login required; not falling back to paid API key)"
+            )
     elif resolved_ref == "codex-cli":
         ref_reason = (
             "auto preferred local Codex CLI (ChatGPT subscription)"
@@ -3740,31 +3780,23 @@ def explain_pipeline_selection(
         "alternatives": ref_alternatives,
     }
     if resolved_ref == "chatgpt" and not ref_bypassed:
-        is_corrupted = bool(oauth_st.get("corrupted") or oauth_st.get("storage_error"))
         has_cfg_conflict = bool(cfg.refiner.base_url.strip() or cfg.refiner.api_key_env.strip())
         if has_cfg_conflict:
             ref_dict["ready"] = False
-            status_cat = "config_conflict"
-        elif is_corrupted:
-            status_cat = "corrupted"
-        elif not oauth_st.get("permissions_ok", True):
-            status_cat = "permissions_error"
-        elif oauth_state_str == "connected" and not oauth_st.get("has_required_scope"):
-            status_cat = "missing_scope"
-        elif oauth_state_str == "reauth_required":
-            status_cat = "reauth_required"
-        elif oauth_state_str == "logged_out":
-            status_cat = "logged_out"
-        elif ref_ready:
-            status_cat = "connected"
-        else:
-            status_cat = "not_logged_in"
+        status_cat = classify_chatgpt_status(
+            auth_status=oauth_state_str,
+            ready=ref_ready,
+            corrupted=is_oauth_corrupted,
+            permissions_ok=oauth_perms_ok,
+            has_required_scope=oauth_has_scope,
+            config_conflict=has_cfg_conflict,
+        )
         ref_dict["auth_status"] = oauth_state_str
         ref_dict["status_category"] = status_cat
-        ref_dict["corrupted"] = is_corrupted
+        ref_dict["corrupted"] = is_oauth_corrupted
         ref_dict["auth_profile"] = str(oauth_st.get("active_profile") or "default")
-        ref_dict["has_required_scope"] = bool(oauth_st.get("has_required_scope"))
-        ref_dict["permissions_ok"] = bool(oauth_st.get("permissions_ok", True))
+        ref_dict["has_required_scope"] = oauth_has_scope
+        ref_dict["permissions_ok"] = oauth_perms_ok
         if masked_email := str(oauth_st.get("account_email_masked") or ""):
             ref_dict["account_email_masked"] = masked_email
         if cfg.refiner._configured_as_codex:

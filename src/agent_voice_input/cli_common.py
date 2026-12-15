@@ -508,6 +508,42 @@ def _format_integrate_tip_lines(
     ]
 
 
+def _chatgpt_status_category(ref: Mapping[str, Any]) -> str:
+    """Resolve ChatGPT OAuth status category from a refiner snapshot, preserving legacy field precedence."""
+    from .config import classify_chatgpt_status
+
+    raw_cat = ref.get("status_category")
+    status_cat = raw_cat.strip().lower() if isinstance(raw_cat, str) else ""
+    auth_st = str(ref.get("auth_status") or "").strip().lower()
+    is_missing_scope = status_cat == "missing_scope" or (
+        auth_st == "connected" and ref.get("has_required_scope") is False
+    )
+    if is_missing_scope:
+        eff_auth_st = "connected"
+        eff_has_scope = False
+    elif status_cat == "reauth_required" or auth_st == "reauth_required":
+        eff_auth_st = "reauth_required"
+        eff_has_scope = True
+    elif status_cat == "logged_out" or auth_st == "logged_out":
+        eff_auth_st = "logged_out"
+        eff_has_scope = True
+    else:
+        eff_auth_st = auth_st
+        eff_has_scope = True
+
+    classified = classify_chatgpt_status(
+        auth_status=eff_auth_st,
+        ready=bool(ref.get("ready")),
+        corrupted=bool(ref.get("corrupted")) or auth_st == "corrupted" or status_cat == "corrupted",
+        permissions_ok=(status_cat != "permissions_error" and ref.get("permissions_ok") is not False),
+        has_required_scope=eff_has_scope,
+        config_conflict=(status_cat == "config_conflict" or auth_st == "config_conflict"),
+    )
+    if classified in ("connected", "not_logged_in") and status_cat:
+        return status_cat
+    return classified
+
+
 def _format_pipeline_rows(
     pipeline: Mapping[str, Any] | None,
     *,
@@ -599,26 +635,18 @@ def _format_pipeline_rows(
                     else:
                         r_notes.append("status probe failed")
                 elif r_prov == "chatgpt":
-                    status_cat = str(ref.get("status_category") or "").strip().lower()
-                    auth_st = str(ref.get("auth_status") or "").strip().lower()
-                    is_corrupted = (
-                        bool(ref.get("corrupted"))
-                        or auth_st == "corrupted"
-                        or status_cat == "corrupted"
-                    )
-                    if status_cat == "config_conflict" or auth_st == "config_conflict":
+                    status_cat = _chatgpt_status_category(ref)
+                    if status_cat == "config_conflict":
                         r_notes.append("config conflict")
-                    elif is_corrupted:
+                    elif status_cat == "corrupted":
                         r_notes.append("auth file corrupted")
-                    elif status_cat == "permissions_error" or ref.get("permissions_ok") is False:
+                    elif status_cat == "permissions_error":
                         r_notes.append("auth permissions too open")
-                    elif status_cat == "missing_scope" or (
-                        auth_st == "connected" and ref.get("has_required_scope") is False
-                    ):
+                    elif status_cat == "missing_scope":
                         r_notes.append("missing direct scope")
-                    elif status_cat == "reauth_required" or auth_st == "reauth_required":
+                    elif status_cat == "reauth_required":
                         r_notes.append("re-login required")
-                    elif status_cat == "logged_out" or auth_st == "logged_out":
+                    elif status_cat == "logged_out":
                         r_notes.append("logged out")
                     else:
                         r_notes.append("not logged in")

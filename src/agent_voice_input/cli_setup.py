@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Any
 
 from .cli_common import (
     _KV_LABEL_WIDTH,
+    _chatgpt_status_category,
     _format_agy_opt_in_tip,
     _format_auth_login_cmd,
     _format_codex_cli_upgrade_tip,
@@ -295,29 +296,22 @@ def _format_init_unready_refiner_row(
                 detail = "status probe failed; check 'codex login status' or run 'agent-voice-input auth login'"
             return _kv_line("Refiner", f"{base} ({detail})")
         if r_prov == "chatgpt":
-            status_cat = str(ref_info.get("status_category") or "").strip().lower()
-            auth_st = str(ref_info.get("auth_status") or "").strip().lower()
+            status_cat = _chatgpt_status_category(ref_info)
             login_cmd = _format_auth_login_cmd(str(ref_info.get("auth_profile") or ""))
-            if status_cat == "config_conflict" or auth_st == "config_conflict":
+            if status_cat == "config_conflict":
                 detail = "config conflict; clear [refiner].base_url / api_key_env or switch [refiner].provider"
-            elif (
-                bool(ref_info.get("corrupted"))
-                or auth_st == "corrupted"
-                or status_cat == "corrupted"
-            ):
+            elif status_cat == "corrupted":
                 detail = (
                     "auth store error; check chatgpt.json storage permissions and integrity "
                     f"before running '{login_cmd}', or switch [refiner].provider"
                 )
-            elif status_cat == "permissions_error" or ref_info.get("permissions_ok") is False:
+            elif status_cat == "permissions_error":
                 detail = f"auth permissions too open; fix permissions (chmod 700 / 600) or re-run '{login_cmd}'"
-            elif status_cat == "missing_scope" or (
-                auth_st == "connected" and ref_info.get("has_required_scope") is False
-            ):
+            elif status_cat == "missing_scope":
                 detail = f"missing direct scope; run '{login_cmd}' or switch [refiner].provider"
-            elif status_cat == "reauth_required" or auth_st == "reauth_required":
+            elif status_cat == "reauth_required":
                 detail = f"re-login required; run '{login_cmd}' or switch [refiner].provider"
-            elif status_cat == "logged_out" or auth_st == "logged_out":
+            elif status_cat == "logged_out":
                 detail = f"logged out; run '{login_cmd}' or switch [refiner].provider"
             else:
                 detail = f"not logged in; run '{login_cmd}' or switch [refiner].provider"

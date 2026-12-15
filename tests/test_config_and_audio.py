@@ -2963,6 +2963,102 @@ class AudioProcTests(unittest.TestCase):
                 self.assertIn("hotwords_file", msg)
                 self.assertIn("personal.txt", msg)
 
+    def test_classify_chatgpt_status_all_states_and_priorities(self) -> None:
+        from agent_voice_input.config import classify_chatgpt_status
+
+        # 1. config_conflict takes highest priority over every other failure flag
+        self.assertEqual(
+            classify_chatgpt_status(
+                auth_status="reauth_required",
+                ready=True,
+                corrupted=True,
+                permissions_ok=False,
+                has_required_scope=False,
+                config_conflict=True,
+            ),
+            "config_conflict",
+        )
+        # 2. corrupted beats permissions_error / missing_scope / reauth / logged_out / ready
+        self.assertEqual(
+            classify_chatgpt_status(
+                auth_status="connected",
+                ready=True,
+                corrupted=True,
+                permissions_ok=False,
+                has_required_scope=False,
+            ),
+            "corrupted",
+        )
+        # 3. permissions_error beats missing_scope / reauth / logged_out / ready
+        self.assertEqual(
+            classify_chatgpt_status(
+                auth_status="connected",
+                ready=True,
+                corrupted=False,
+                permissions_ok=False,
+                has_required_scope=False,
+            ),
+            "permissions_error",
+        )
+        # 4. missing_scope triggers only when auth_status == "connected" and has_required_scope is False
+        self.assertEqual(
+            classify_chatgpt_status(
+                auth_status=" CONNECTED ",
+                ready=False,
+                corrupted=False,
+                permissions_ok=True,
+                has_required_scope=False,
+            ),
+            "missing_scope",
+        )
+        # 5. reauth_required (even when has_required_scope=False as returned after token clear)
+        for has_scope in (False, True):
+            self.assertEqual(
+                classify_chatgpt_status(
+                    auth_status="reauth_required",
+                    ready=False,
+                    corrupted=False,
+                    permissions_ok=True,
+                    has_required_scope=has_scope,
+                ),
+                "reauth_required",
+            )
+        # 6. logged_out (even when has_required_scope=False as returned by inspect_chatgpt_oauth_status)
+        for has_scope in (False, True):
+            self.assertEqual(
+                classify_chatgpt_status(
+                    auth_status="logged_out",
+                    ready=False,
+                    corrupted=False,
+                    permissions_ok=True,
+                    has_required_scope=has_scope,
+                ),
+                "logged_out",
+            )
+        # 7. connected when ready=True and scope/perms/integrity all pass
+        self.assertEqual(
+            classify_chatgpt_status(
+                auth_status="connected",
+                ready=True,
+                corrupted=False,
+                permissions_ok=True,
+                has_required_scope=True,
+            ),
+            "connected",
+        )
+        # 8. not_logged_in fallback (including not_configured with has_required_scope=False and blank status)
+        for raw_st in ("not_configured", "", "unknown"):
+            self.assertEqual(
+                classify_chatgpt_status(
+                    auth_status=raw_st,
+                    ready=False,
+                    corrupted=False,
+                    permissions_ok=True,
+                    has_required_scope=False,
+                ),
+                "not_logged_in",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

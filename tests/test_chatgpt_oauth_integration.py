@@ -3209,6 +3209,208 @@ class TestChatGPTOAuthStep3R2Fixes(unittest.TestCase):
             self.assertEqual(msg_ping_live.count("agent-voice-input auth login"), 1, msg_ping_live)
             self.assertIn("agent-voice-input auth login --profile work", msg_ping_live)
 
+    def test_chatgpt_status_category_new_and_legacy_snapshots(self) -> None:
+        from agent_voice_input.cli_common import _chatgpt_status_category, _format_pipeline_rows
+
+        # 1. New snapshots with explicit status_category take precedence (normalized)
+        for raw_cat, expected in (
+            ("config_conflict", "config_conflict"),
+            (" CORRUPTED ", "corrupted"),
+            ("permissions_error", "permissions_error"),
+            ("missing_scope", "missing_scope"),
+            ("reauth_required", "reauth_required"),
+            ("logged_out", "logged_out"),
+            ("connected", "connected"),
+            ("not_logged_in", "not_logged_in"),
+            ("unavailable", "unavailable"),
+        ):
+            self.assertEqual(
+                _chatgpt_status_category(
+                    {
+                        "status_category": raw_cat,
+                        "auth_status": "not_configured",
+                        "corrupted": False,
+                        "permissions_ok": True,
+                        "has_required_scope": False,
+                        "ready": False,
+                    }
+                ),
+                expected,
+            )
+
+        # 2. Legacy snapshots missing status_category (or blank/None): missing booleans MUST NOT
+        #    trigger permissions_error or missing_scope (strict `is False` semantics)
+        self.assertEqual(_chatgpt_status_category({"ready": False}), "not_logged_in")
+        self.assertEqual(
+            _chatgpt_status_category({"status_category": "", "ready": False, "auth_status": "not_configured"}),
+            "not_logged_in",
+        )
+        self.assertEqual(
+            _chatgpt_status_category({"status_category": None, "ready": False, "auth_status": "connected"}),
+            "not_logged_in",
+        )
+        self.assertEqual(
+            _chatgpt_status_category({"ready": True, "auth_status": "connected"}),
+            "connected",
+        )
+
+        # 3. Legacy snapshots with explicit False booleans & priority ordering
+        self.assertEqual(
+            _chatgpt_status_category(
+                {"ready": False, "auth_status": "config_conflict", "corrupted": True, "permissions_ok": False}
+            ),
+            "config_conflict",
+        )
+        self.assertEqual(
+            _chatgpt_status_category({"ready": False, "corrupted": True, "permissions_ok": False}),
+            "corrupted",
+        )
+        self.assertEqual(
+            _chatgpt_status_category({"ready": False, "auth_status": "corrupted", "permissions_ok": False}),
+            "corrupted",
+        )
+        self.assertEqual(
+            _chatgpt_status_category(
+                {"ready": False, "auth_status": "connected", "permissions_ok": False, "has_required_scope": False}
+            ),
+            "permissions_error",
+        )
+        self.assertEqual(
+            _chatgpt_status_category(
+                {"ready": False, "auth_status": "connected", "has_required_scope": False}
+            ),
+            "missing_scope",
+        )
+        self.assertEqual(
+            _chatgpt_status_category(
+                {"ready": False, "auth_status": "reauth_required", "has_required_scope": False}
+            ),
+            "reauth_required",
+        )
+        self.assertEqual(
+            _chatgpt_status_category(
+                {"ready": False, "auth_status": "logged_out", "has_required_scope": False}
+            ),
+            "logged_out",
+        )
+
+        # 4. End-to-end CLI formatting with legacy snapshots (no status_category, missing optional bools)
+        cfg = Config(refiner=RefinerConfig(provider="chatgpt"))
+        creds = resolve_credentials(cfg, {})
+        legacy_cases = (
+            ({"ready": False, "auth_status": "not_configured"}, "not logged in"),
+            ({"ready": False, "auth_status": "connected"}, "not logged in"),
+            ({"ready": False, "permissions_ok": False}, "auth permissions too open"),
+            ({"ready": False, "auth_status": "connected", "has_required_scope": False}, "missing direct scope"),
+            ({"ready": False, "auth_status": "logged_out", "has_required_scope": False}, "logged out"),
+        )
+        for extra_fields, expected_note in legacy_cases:
+            pipe = {
+                "refiner": {
+                    "configured_provider": "chatgpt",
+                    "provider": "chatgpt",
+                    "model": "gpt-6-luna",
+                    "bypassed": False,
+                    **extra_fields,
+                }
+            }
+            rows = _format_pipeline_rows(pipe, cfg=cfg, creds=creds)
+            self.assertEqual(len(rows), 1)
+            self.assertIn(expected_note, rows[0], extra_fields)
+            setup_row = cli_setup_mod._format_init_unready_refiner_row(pipe, cfg=cfg, creds=creds)
+            self.assertIsNotNone(setup_row)
+            assert setup_row is not None
+            self.assertIn(expected_note, setup_row, extra_fields)
+
+        # 5. Mixed snapshots (e.g. daemon pending snapshot carrying status_category='not_logged_in'
+        #    alongside higher-priority failure flags) preserve legacy precedence while still
+        #    passing through explicit runtime categories like 'unavailable'.
+        mixed_cases = (
+            (
+                {
+                    "status_category": "not_logged_in",
+                    "auth_status": "not_configured",
+                    "permissions_ok": False,
+                    "has_required_scope": False,
+                    "corrupted": False,
+                    "ready": False,
+                },
+                "permissions_error",
+                "auth permissions too open",
+            ),
+            (
+                {
+                    "status_category": "not_logged_in",
+                    "auth_status": "not_configured",
+                    "permissions_ok": False,
+                    "corrupted": True,
+                    "ready": False,
+                },
+                "corrupted",
+                "auth file corrupted",
+            ),
+            (
+                {
+                    "status_category": "not_logged_in",
+                    "auth_status": "config_conflict",
+                    "corrupted": True,
+                    "permissions_ok": False,
+                    "ready": False,
+                },
+                "config_conflict",
+                "config conflict",
+            ),
+            (
+                {
+                    "status_category": "not_logged_in",
+                    "auth_status": "connected",
+                    "permissions_ok": True,
+                    "has_required_scope": False,
+                    "corrupted": False,
+                    "ready": False,
+                },
+                "missing_scope",
+                "missing direct scope",
+            ),
+            (
+                {
+                    "status_category": "logged_out",
+                    "auth_status": "reauth_required",
+                    "permissions_ok": True,
+                    "corrupted": False,
+                    "ready": False,
+                },
+                "reauth_required",
+                "re-login required",
+            ),
+            (
+                {
+                    "status_category": "unavailable",
+                    "auth_status": "not_configured",
+                    "permissions_ok": True,
+                    "has_required_scope": False,
+                    "corrupted": False,
+                    "ready": False,
+                },
+                "unavailable",
+                "not logged in",
+            ),
+        )
+        for snap, expected_cat, expected_pipeline_note in mixed_cases:
+            self.assertEqual(_chatgpt_status_category(snap), expected_cat, snap)
+            pipe_mix = {
+                "refiner": {
+                    "configured_provider": "chatgpt",
+                    "provider": "chatgpt",
+                    "model": "gpt-6-luna",
+                    "bypassed": False,
+                    **snap,
+                }
+            }
+            rows_mix = _format_pipeline_rows(pipe_mix, cfg=cfg, creds=creds)
+            self.assertEqual(len(rows_mix), 1)
+            self.assertIn(expected_pipeline_note, rows_mix[0], snap)
+
 
 if __name__ == "__main__":
     unittest.main()

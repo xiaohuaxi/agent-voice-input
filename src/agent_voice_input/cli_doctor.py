@@ -1477,7 +1477,7 @@ def _doctor_check_remote_ssh(st: _DoctorState) -> None:
 
 
 def _doctor_check_refiner(st: _DoctorState) -> None:
-    from .config import find_agy_bin, inspect_chatgpt_oauth_status
+    from .config import classify_chatgpt_status, find_agy_bin, inspect_chatgpt_oauth_status
     from .llm_common import _missing_key_hint
 
     cfg = st.cfg
@@ -1560,20 +1560,27 @@ def _doctor_check_refiner(st: _DoctorState) -> None:
             ref_info["ready"] = False
             st.mark_failed("refiner")
             login_cmd = _format_auth_login_cmd(prof_name)
-            if storage_err:
-                detail = f"auth store error ({storage_err})"
+            oauth_cat = classify_chatgpt_status(
+                auth_status=auth_status,
+                ready=False,
+                corrupted=bool(oauth_st.get("corrupted") or storage_err),
+                permissions_ok=perms_ok,
+                has_required_scope=has_scope,
+            )
+            if oauth_cat == "corrupted":
+                detail = f"auth store error ({storage_err})" if storage_err else "auth store error"
                 fix = f"fix auth store permissions/integrity under {auth_dir_str}, then run '{login_cmd}'{codex_api_hint}"
-            elif not perms_ok:
+            elif oauth_cat == "permissions_error":
                 detail = f"auth permissions too open under {auth_dir_str}"
                 fix = f"chmod 700 {auth_dir_str} && chmod 600 {auth_dir_str}/chatgpt.json (or re-run '{login_cmd}'){codex_api_hint}"
-            elif auth_status == "connected" and not has_scope:
+            elif oauth_cat == "missing_scope":
                 detail = "missing required scope 'chatgpt.tokens.use.direct'"
                 fix = f"run '{login_cmd}' to re-authorize with direct API scope{codex_api_hint}"
-            elif auth_status == "reauth_required":
+            elif oauth_cat == "reauth_required":
                 last_err = str(oauth_st.get("last_error") or "").strip()
                 detail = f"re-login required ({last_err})" if last_err else "re-login required"
                 fix = f"run '{login_cmd}'{codex_api_hint}"
-            elif auth_status == "logged_out":
+            elif oauth_cat == "logged_out":
                 detail = "logged out"
                 fix = f"run '{login_cmd}'{codex_api_hint}"
             else:
