@@ -4766,6 +4766,329 @@ class TestCodexCliRuntimeStatusBidirectionalSync(unittest.TestCase):
             finally:
                 ref.close()
 
+    def test_stale_wake_cancel_from_prior_request_never_aborts_reused_worker_next_turn(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            fake_bin, cfg_path, _log_path = _make_fake_codex(
+                td_path,
+                {"login_mode": "chatgpt", "turn_behavior": "slow_interruptible"},
+            )
+            env = {"HOME": str(td_path), "PATH": "", "CODEX_BIN": str(fake_bin)}
+            cfg = Config(refiner=RefinerConfig(provider="codex-cli", max_retries=0))
+            ref = CodexCliRefiner(cfg, env=env, runtime_dir=td_path / "rt")
+            try:
+                delayed_abort_a: list[object] = []
+
+                class _CaptureAbortToken(CancelToken):
+                    def register_abort(self, fn):
+                        delayed_abort_a.append(fn)
+                        return super().register_abort(lambda: None)
+
+                tok_a = _CaptureAbortToken()
+                turn1_ready = threading.Event()
+                orig_spawn = ref._spawn_worker
+
+                def _tracked_spawn(*, codex_bin: str, empty_dir: Path):
+                    w = orig_spawn(codex_bin=codex_bin, empty_dir=empty_dir)
+                    orig_get = w.events.get
+                    saw_turn_resp = [False]
+
+                    def _spy_get(*args, **kwargs):
+                        if saw_turn_resp[0]:
+                            turn1_ready.set()
+                        item = orig_get(*args, **kwargs)
+                        if (
+                            isinstance(item, tuple)
+                            and len(item) == 2
+                            and item[0] == "stdout"
+                            and isinstance(item[1], str)
+                            and '"inProgress"' in item[1]
+                        ):
+                            saw_turn_resp[0] = True
+                        return item
+
+                    w.events.get = _spy_get  # type: ignore[method-assign]
+                    return w
+
+                res_a_box: list[RefinerResult] = []
+                err_a_box: list[BaseException] = []
+
+                def _run_req_a() -> None:
+                    try:
+                        res_a_box.append(
+                            ref.refine("request A slow", session_key="s-a", cancel_token=tok_a)
+                        )
+                    except BaseException as exc:
+                        err_a_box.append(exc)
+
+                with mock.patch.object(ref, "_spawn_worker", side_effect=_tracked_spawn):
+                    th_a = threading.Thread(target=_run_req_a, daemon=True)
+                    th_a.start()
+                    self.assertTrue(turn1_ready.wait(timeout=5.0), "request A did not enter turn wait loop")
+                    # Cancel request A without running its abort callback yet; A exits gracefully and keeps worker.
+                    tok_a.cancel("cancelled")
+                    th_a.join(timeout=5.0)
+                    self.assertFalse(th_a.is_alive(), "request A did not finish graceful cancel")
+
+                self.assertEqual(err_a_box, [])
+                self.assertEqual(len(res_a_box), 1)
+                self.assertEqual(res_a_box[0].used_fallback, "cancelled")
+                self.assertEqual(len(delayed_abort_a), 1)
+                worker_a = ref._worker
+                self.assertIsNotNone(worker_a)
+                assert worker_a is not None
+                self.assertTrue(worker_a.is_alive())
+
+                # Switch fake server to normal completion for request B on the reused worker.
+                cfg_path.write_text(
+                    json.dumps({"login_mode": "chatgpt", "turn_behavior": "ok"}),
+                    encoding="utf-8",
+                )
+
+                # Wrap worker_a.wake_cancel, _write_json_line, and events.get so request A's delayed
+                # _on_abort fires both during request B's turn/start RPC and during B's turn wait loop.
+                captured_owners: list[object] = []
+                orig_wake_cancel = worker_a.wake_cancel
+
+                def _spy_wake_cancel(owner=None):
+                    captured_owners.append(owner)
+                    return orig_wake_cancel(owner)
+
+                worker_a.wake_cancel = _spy_wake_cancel  # type: ignore[method-assign]
+                orig_write_b = worker_a._write_json_line
+                fired_rpc_b = [False]
+                fired_turn_b = [False]
+
+                def _inject_stale_cancel_on_turn_start(payload, *args, **kwargs):
+                    ok = orig_write_b(payload, *args, **kwargs)
+                    if (
+                        not fired_rpc_b[0]
+                        and isinstance(payload, dict)
+                        and payload.get("method") == "turn/start"
+                    ):
+                        fired_rpc_b[0] = True
+                        delayed_fn = delayed_abort_a[0]
+                        assert callable(delayed_fn)
+                        delayed_fn()
+                    return ok
+
+                worker_a._write_json_line = _inject_stale_cancel_on_turn_start  # type: ignore[method-assign]
+                orig_get_b = worker_a.events.get
+
+                def _inject_stale_cancel_for_turn_loop(*args, **kwargs):
+                    item = orig_get_b(*args, **kwargs)
+                    if (
+                        fired_rpc_b[0]
+                        and not fired_turn_b[0]
+                        and isinstance(item, tuple)
+                        and len(item) == 2
+                        and item[0] == "stdout"
+                        and isinstance(item[1], str)
+                        and '"inProgress"' in item[1]
+                    ):
+                        fired_turn_b[0] = True
+                        delayed_fn = delayed_abort_a[0]
+                        assert callable(delayed_fn)
+                        delayed_fn()
+                    return item
+
+                worker_a.events.get = _inject_stale_cancel_for_turn_loop  # type: ignore[method-assign]
+
+                tok_b = CancelToken()
+                res_b = ref.refine("request B must succeed", session_key="s-b", cancel_token=tok_b)
+                self.assertTrue(fired_rpc_b[0])
+                self.assertTrue(fired_turn_b[0])
+                self.assertEqual(len(captured_owners), 2)
+                self.assertTrue(all(o is not None for o in captured_owners))
+                self.assertEqual(res_b.used_fallback, "", f"unexpected fallback: {res_b.warning}")
+                self.assertEqual(res_b.text, "Cleaned reply 2.")
+                self.assertIs(ref._worker, worker_a)
+                self.assertTrue(worker_a.is_alive())
+            finally:
+                ref.close()
+
+    def test_prewarm_persistent_errors_trigger_cooldown_without_overwriting_runtime_status(self) -> None:
+        from agent_voice_input import refiner_codex_cli as codex_mod
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            fake_bin, cfg_path, log_path = _make_fake_codex(td_path, {"login_mode": "chatgpt"})
+            env = {"HOME": str(td_path), "PATH": "", "CODEX_BIN": str(fake_bin)}
+            cfg = Config(refiner=RefinerConfig(provider="codex-cli", max_retries=0))
+            now = [500.0]
+            ref = CodexCliRefiner(
+                cfg, env=env, runtime_dir=td_path / "rt", clock_fn=lambda: now[0]
+            )
+            orig_run_prewarm = ref._run_prewarm
+            prewarm_done = threading.Event()
+
+            def _tracked_prewarm() -> None:
+                try:
+                    orig_run_prewarm()
+                finally:
+                    prewarm_done.set()
+
+            def _spawn_count() -> int:
+                return sum(1 for ev in _read_log(log_path) if ev.get("event") == "spawn")
+
+            try:
+                # 1. Missing CLI during prepare_session() arms 30s cooldown without touching runtime_status
+                self.assertIsNone(ref.runtime_status())
+                prewarm_done.clear()
+                with (
+                    mock.patch.object(codex_mod, "find_codex_bin", return_value=None),
+                    mock.patch.object(ref, "_run_prewarm", side_effect=_tracked_prewarm),
+                ):
+                    ref.prepare_session("s-pw-missing")
+                    self.assertTrue(prewarm_done.wait(timeout=5.0))
+                self.assertEqual(ref._prewarm_retry_after, 500.0 + _PREWARM_COOLDOWN_SEC)
+                self.assertIsNone(ref.runtime_status())
+
+                # Within 30s cooldown, second prepare_session() short-circuits without spawning
+                now[0] = 510.0
+                with mock.patch.object(
+                    codex_mod.threading, "Thread", side_effect=AssertionError("should not spawn during cooldown")
+                ):
+                    ref.prepare_session("s-pw-missing-cooled")
+
+                # Formal refine() still bypasses prewarm cooldown and clears it on success
+                r_ok1 = ref.refine("formal refine after missing prewarm", session_key="s-r1")
+                self.assertEqual(r_ok1.used_fallback, "")
+                self.assertEqual(ref._prewarm_retry_after, 0.0)
+                baseline_rt = ref.runtime_status()
+                assert baseline_rt is not None and baseline_rt.ready
+
+                # 2. Persistent auth_error & config_error during prepare_session() arm 30s cooldown
+                #    while preserving formal runtime_status and allowing formal refine() immediately
+                for label, bad_cfg in (
+                    ("auth_error", {"account_type": "none"}),
+                    ("config_error", {"model_provider": "custom"}),
+                ):
+                    with self.subTest(prewarm_error=label):
+                        ref.evict_connections()
+                        now[0] += 100.0
+                        base_t = now[0]
+                        cfg_path.write_text(json.dumps(bad_cfg), encoding="utf-8")
+                        spawns_before = _spawn_count()
+                        prewarm_done.clear()
+                        with mock.patch.object(ref, "_run_prewarm", side_effect=_tracked_prewarm):
+                            ref.prepare_session(f"s-pw-{label}")
+                            self.assertTrue(prewarm_done.wait(timeout=5.0))
+                        self.assertEqual(_spawn_count(), spawns_before + 1)
+                        self.assertEqual(ref._prewarm_retry_after, base_t + _PREWARM_COOLDOWN_SEC)
+                        self.assertEqual(ref.runtime_status(), baseline_rt)
+
+                        # Restore healthy config; within 30s cooldown prepare_session() still short-circuits
+                        cfg_path.write_text(json.dumps({"login_mode": "chatgpt"}), encoding="utf-8")
+                        now[0] = base_t + 15.0
+                        with mock.patch.object(
+                            codex_mod.threading,
+                            "Thread",
+                            side_effect=AssertionError("should not spawn during prewarm cooldown"),
+                        ):
+                            ref.prepare_session(f"s-pw-{label}-cooled")
+                        self.assertEqual(_spawn_count(), spawns_before + 1)
+
+                        # Formal refine() bypasses cooldown and succeeds
+                        r_rec = ref.refine(f"recover after {label}", session_key=f"s-rec-{label}")
+                        self.assertEqual(r_rec.used_fallback, "")
+                        self.assertEqual(ref._prewarm_retry_after, 0.0)
+                        baseline_rt = ref.runtime_status()
+                        assert baseline_rt is not None and baseline_rt.ready
+
+                # 3. Transient prewarm error (503 overloaded) does NOT arm cooldown
+                ref.evict_connections()
+                now[0] += 100.0
+                cfg_path.write_text(
+                    json.dumps(
+                        {
+                            "account_rpc_error": {
+                                "code": -32001,
+                                "message": "Authentication service temporarily unavailable (503 overloaded)",
+                            }
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                prewarm_done.clear()
+                with mock.patch.object(ref, "_run_prewarm", side_effect=_tracked_prewarm):
+                    ref.prepare_session("s-pw-transient")
+                    self.assertTrue(prewarm_done.wait(timeout=5.0))
+                self.assertEqual(ref._prewarm_retry_after, 0.0)
+                self.assertEqual(ref.runtime_status(), baseline_rt)
+            finally:
+                ref.close()
+
+    def test_account_read_confirmed_auth_rpc_error_maps_to_hud_and_doctor_login_hint(self) -> None:
+        from agent_voice_input import cli_doctor as cli_doctor_mod
+        from agent_voice_input.hud import _classify_upstream_error
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            fake_bin, cfg_path, _log_path = _make_fake_codex(
+                td_path,
+                {
+                    "account_rpc_error": {
+                        "code": -32001,
+                        "message": "not_logged_in: raw-secret-session-cookie-should-not-leak",
+                    }
+                },
+            )
+            env = {"HOME": str(td_path), "PATH": "", "CODEX_BIN": str(fake_bin)}
+            cfg = Config(refiner=RefinerConfig(provider="codex-cli", max_retries=0))
+            ref = CodexCliRefiner(cfg, env=env, runtime_dir=td_path / "rt")
+            try:
+                res = ref.refine("check account/read -32001 auth", session_key="s-acct-auth")
+                self.assertEqual(res.used_fallback, "asr_draft")
+                self.assertIn("authentication failed", res.warning)
+                self.assertIn("-32001", res.warning)
+                self.assertNotIn("raw-secret-session-cookie-should-not-leak", res.warning)
+                rt = ref.runtime_status()
+                assert rt is not None
+                self.assertFalse(rt.ready)
+                self.assertEqual(rt.state, "not_logged_in")
+                self.assertEqual(rt.status_category, "auth_error")
+                self.assertEqual(_classify_upstream_error(res.warning), "auth")
+
+                st_ping, _ms_ping, detail_ping = ref.probe_ping(allow_inference=False)
+                self.assertEqual(st_ping, "FAIL")
+                self.assertIn("authentication failed", detail_ping)
+                self.assertNotIn("raw-secret-session-cookie-should-not-leak", detail_ping)
+                self.assertEqual(_classify_upstream_error(detail_ping), "auth")
+                fix_hint = cli_doctor_mod._ping_failure_fix_hint(
+                    detail_ping, provider="codex-cli", env=env, cfg=cfg
+                )
+                self.assertIsNotNone(fix_hint)
+                assert fix_hint is not None
+                self.assertIn("codex login", fix_hint)
+                self.assertIn("agent-voice-input auth login", fix_hint)
+
+                # Also verify structured HTTP 401 on account/read produces consistent auth classification
+                cfg_path.write_text(
+                    json.dumps(
+                        {
+                            "account_rpc_error": {
+                                "code": 401,
+                                "message": "secret-token-401-body",
+                            }
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                st_401, _ms_401, detail_401 = ref.probe_ping(allow_inference=False)
+                self.assertEqual(st_401, "FAIL")
+                self.assertIn("authentication failed", detail_401)
+                self.assertNotIn("secret-token-401-body", detail_401)
+                self.assertEqual(_classify_upstream_error(detail_401), "auth")
+                fix_401 = cli_doctor_mod._ping_failure_fix_hint(
+                    detail_401, provider="codex-cli", env=env, cfg=cfg
+                )
+                self.assertIsNotNone(fix_401)
+                assert fix_401 is not None
+                self.assertIn("codex login", fix_401)
+            finally:
+                ref.close()
+
 
 class TestPipelineSnapshot(unittest.TestCase):
     """Unit tests for the composed ``refiner.resolve_pipeline_snapshot`` entry point."""

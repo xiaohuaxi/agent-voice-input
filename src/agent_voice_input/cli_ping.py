@@ -362,7 +362,6 @@ def _probe_stage_ping(
                     timeout_sec=min(float(cfg.refiner.timeout_sec), chatgpt_budget),
                 ),
             )
-            auth_hint = _provider_auth_fix_hint("chatgpt", stage="refiner", cfg=cfg, env=env)
             ref = OpenAIResponsesRefiner(
                 ping_cfg, creds, provider_name="chatgpt", auth_dir=auth_dir, env=env, transport=transport
             )
@@ -370,7 +369,9 @@ def _probe_stage_ping(
                 return ref.probe_live_inference(
                     target_model=eff_model,
                     timeout_sec=chatgpt_budget,
-                    auth_hint=auth_hint,
+                    auth_hint_fn=lambda prof: _provider_auth_fix_hint(
+                        "chatgpt", stage="refiner", cfg=cfg, env=env, profile=prof
+                    ),
                     cancel_token=cancel_token,
                 )
             finally:
@@ -384,6 +385,7 @@ def _probe_stage_ping(
             env, transport=transport, cancel_token=cancel_token, deadline=deadline
         )
         tok_secret = ""
+        bound_profile = ""
         try:
             rem_init = deadline - time.monotonic()
             if rem_init <= 0.05:
@@ -396,6 +398,7 @@ def _probe_stage_ping(
                 http_request_fn=oauth_http_fn,
             )
             tok_secret = tok.access_token
+            bound_profile = tok.profile
             extra = tuple(s for s in (*creds.all_secret_values(), tok_secret) if s)
             models_url = f"{OPENAI_DEFAULT_BASE_URL.rstrip('/')}/models"
             refreshed = False
@@ -448,7 +451,13 @@ def _probe_stage_ping(
                         rejected_token=prev_tok.access_token,
                         access_token=new_tok.access_token,
                     ):
-                        hint = _provider_auth_fix_hint("chatgpt", stage="refiner", cfg=cfg, env=env)
+                        hint = _provider_auth_fix_hint(
+                            "chatgpt",
+                            stage="refiner",
+                            cfg=cfg,
+                            env=env,
+                            profile=prev_tok.profile or new_tok.profile,
+                        )
                         return "FAIL", ms, f"FAIL (HTTP 401 unauthorized, {ms}ms; {hint})"
                     tok = new_tok
                     tok_secret = tok.access_token
@@ -500,19 +509,37 @@ def _probe_stage_ping(
                                 ms,
                                 f"FAIL (HTTP 403 quota/rate limit, {ms}ms; check https://chatgpt.com/settings/usage)",
                             )
-                        hint = _provider_auth_fix_hint("chatgpt", stage="refiner", cfg=cfg, env=env)
+                        hint = _provider_auth_fix_hint(
+                            "chatgpt",
+                            stage="refiner",
+                            cfg=cfg,
+                            env=env,
+                            profile=tok.profile or bound_profile,
+                        )
                         if excerpt_403:
                             return "FAIL", ms, f"FAIL (HTTP 403 forbidden, {ms}ms: {excerpt_403}; {hint})"
                         return "FAIL", ms, f"FAIL (HTTP 403 unauthorized, {ms}ms; {hint})"
                 if resp.status == 401:
-                    hint = _provider_auth_fix_hint("chatgpt", stage="refiner", cfg=cfg, env=env)
+                    hint = _provider_auth_fix_hint(
+                        "chatgpt",
+                        stage="refiner",
+                        cfg=cfg,
+                        env=env,
+                        profile=tok.profile or bound_profile,
+                    )
                     return "FAIL", ms, f"FAIL (HTTP 401 unauthorized, {ms}ms; {hint})"
                 excerpt = _sanitize_probe_excerpt(resp.text().strip(), env, cfg=cfg, extra_secrets=extra)
                 return "FAIL", ms, f"FAIL (HTTP {resp.status}, {ms}ms: {excerpt or 'unexpected HTTP status'})"
         except OAuthAuthRequiredError as exc:
             ms = max(0, int(round((time.monotonic() - t0) * 1000)))
             safe = redact_secrets(str(exc), env, cfg=cfg, extra_secrets=tuple(s for s in (*creds.all_secret_values(), tok_secret) if s))[:220]
-            hint = _provider_auth_fix_hint("chatgpt", stage="refiner", cfg=cfg, env=env)
+            hint = _provider_auth_fix_hint(
+                "chatgpt",
+                stage="refiner",
+                cfg=cfg,
+                env=env,
+                profile=bound_profile or getattr(exc, "profile", ""),
+            )
             if hint and hint not in safe and "agent-voice-input auth login" not in safe:
                 return "FAIL", ms, f"FAIL ({ms}ms: {safe}; {hint})"
             return "FAIL", ms, f"FAIL ({ms}ms: {safe})"

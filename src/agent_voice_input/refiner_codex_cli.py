@@ -771,7 +771,7 @@ def _codex_error_from_rpc_error(method: str, err_obj: Any) -> _CodexCliRpcError:
                 else "error"
             )
             return _CodexCliRpcError(
-                f"codex-cli account/read failed ({method}{code_bit})",
+                f"codex-cli authentication failed ({method}{code_bit})",
                 source="auth",
                 cli_state=cli_state,
                 persistent=True,
@@ -794,7 +794,7 @@ def _codex_error_from_rpc_error(method: str, err_obj: Any) -> _CodexCliRpcError:
                 else "error"
             )
             return _CodexCliRpcError(
-                f"codex-cli account/read failed ({method}{code_bit})",
+                f"codex-cli authentication failed ({method}{code_bit})",
                 source="auth",
                 cli_state=cli_state,
                 persistent=True,
@@ -1140,8 +1140,8 @@ class _CodexCliWorker:
         except (_CodexCliRpcError, OSError):
             pass
 
-    def wake_cancel(self) -> None:
-        self.events.put(("cancelled", None))
+    def wake_cancel(self, owner: object | None = None) -> None:
+        self.events.put(("cancelled", owner))
 
     def abort(self) -> None:
         self.closed = True
@@ -1280,6 +1280,13 @@ class CodexCliRefiner(BaseRefiner):
                     float(self.clock_fn()) + _PREWARM_COOLDOWN_SEC,
                 )
             return True
+
+    def _bump_prewarm_cooldown(self) -> None:
+        with self._state_lock:
+            self._prewarm_retry_after = max(
+                self._prewarm_retry_after,
+                float(self.clock_fn()) + _PREWARM_COOLDOWN_SEC,
+            )
 
     def runtime_status(self) -> CodexRuntimeStatus | None:
         """Return the latest persistent runtime availability snapshot (or ``None`` if unobserved)."""
@@ -1476,6 +1483,11 @@ class CodexCliRefiner(BaseRefiner):
         thought_chunks = 0
         thought_chars = 0
 
+        def _is_session_cancel_event(owner: Any) -> bool:
+            if owner is None:
+                return True
+            return owner is session_write_token and _is_aborted()
+
         def _send_rpc(
             payload: Mapping[str, Any],
             *,
@@ -1650,6 +1662,8 @@ class CodexCliRefiner(BaseRefiner):
                 except queue.Empty:
                     continue
                 if ev_type == "cancelled":
+                    if not _is_session_cancel_event(payload):
+                        continue
                     raise _CodexCliRpcError("codex-cli request cancelled", source="cancelled")
                 if ev_type == "eof":
                     worker.t_out.join(timeout=0.3)
@@ -1803,7 +1817,7 @@ class CodexCliRefiner(BaseRefiner):
                         emergency_kill = True
                         active_w.abort()
                     else:
-                        active_w.wake_cancel()
+                        active_w.wake_cancel(session_write_token)
 
                 abort_hook_id = cancel_token.register_abort(_on_abort)
 
@@ -2061,6 +2075,8 @@ class CodexCliRefiner(BaseRefiner):
                 except queue.Empty:
                     continue
                 if ev_type == "cancelled":
+                    if not _is_session_cancel_event(payload):
+                        continue
                     if use_reusable and _try_graceful_interrupt():
                         keep_worker_on_cancel = True
                     else:
@@ -2198,7 +2214,10 @@ class CodexCliRefiner(BaseRefiner):
             if self._closed or self._idle_ttl_sec <= 0:
                 return
             codex_bin = find_codex_bin(self.env)
-            if not codex_bin or self._closed:
+            if self._closed:
+                return
+            if not codex_bin:
+                self._bump_prewarm_cooldown()
                 return
             if not self._worker_lock.acquire(blocking=False):
                 return
@@ -2232,6 +2251,15 @@ class CodexCliRefiner(BaseRefiner):
                 reuse_worker=True,
             )
             keep_worker = not self._closed and self._idle_ttl_sec > 0
+        except _CodexCliRpcError as exc:
+            if not self._closed:
+                rt_fail = _codex_runtime_status_from_rpc_error(exc, env=self.env, cfg=self.cfg)
+                if rt_fail is not None and rt_fail.status_category in (
+                    "auth_error",
+                    "config_error",
+                    "missing_cli",
+                ):
+                    self._bump_prewarm_cooldown()
         except Exception:
             pass
         finally:

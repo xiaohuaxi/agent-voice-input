@@ -3411,6 +3411,223 @@ class TestChatGPTOAuthStep3R2Fixes(unittest.TestCase):
             self.assertEqual(len(rows_mix), 1)
             self.assertIn(expected_pipeline_note, rows_mix[0], snap)
 
+    def test_ping_auth_fix_hint_pins_probed_profile_when_active_profile_switches(self) -> None:
+        now = int(time.time())
+        beta_prof: dict[str, object] = {
+            "client_id": "oaiapp_integ_12345678",
+            "ext_agent_host_id": "22222222-2222-3333-4444-555555555555",
+            "status": "connected",
+            "access_token": "tok-beta-1",
+            "refresh_token": "rt-beta-1",
+            "token_type": "Bearer",
+            "scope": f"openid profile email offline_access {REQUIRED_SCOPE}",
+            "expires_at": now + 3600,
+            "earliest_refresh_at": now + 1800,
+            "obtained_at": now,
+            "refreshed_at": now,
+            "account_sub": "sub-beta-002",
+            "account_email": "beta@example.com",
+        }
+
+        def _switch_active_profile(store_file: Path, new_active: str) -> None:
+            doc = json.loads(store_file.read_text(encoding="utf-8"))
+            doc["active_profile"] = new_active
+            store_file.write_text(json.dumps(doc, ensure_ascii=False), encoding="utf-8")
+            os.chmod(store_file, 0o600)
+
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            env = {"HOME": str(home)}
+            cfg_chatgpt = Config(refiner=RefinerConfig(provider="chatgpt", max_retries=0))
+            cfg_codex = Config(refiner=RefinerConfig(provider="codex", max_retries=0))
+            creds = resolve_credentials(cfg_chatgpt, env)
+
+            def _reset_store() -> Path:
+                return _write_oauth_store(
+                    home,
+                    profile="alpha",
+                    status="connected",
+                    access_token="tok-alpha-1",
+                    refresh_token="rt-alpha-1",
+                    account_sub="sub-alpha-001",
+                    email="alpha@example.com",
+                    extra_profiles={"beta": dict(beta_prof)},
+                )
+
+            # 1. Non-inference GET /models: 401 -> active_profile switches to beta -> stale refresh token
+            store_f = _reset_store()
+
+            def _tx_stale(req: HttpRequest) -> HttpResponse:
+                if req.url.endswith("/oauth/token"):
+                    return HttpResponse(
+                        200,
+                        {"content-type": "application/json"},
+                        json.dumps({"access_token": "tok-alpha-1", "expires_in": 3600}).encode("utf-8"),
+                    )
+                _switch_active_profile(store_f, "beta")
+                return HttpResponse(401, {"content-type": "application/json"}, b'{"error":{"message":"expired"}}')
+
+            st1, _ms1, msg1 = cli_ping_mod._probe_stage_ping(
+                stage="refiner",
+                provider="chatgpt",
+                cfg=cfg_chatgpt,
+                creds=creds,
+                env=env,
+                base_url="",
+                transport=_tx_stale,
+                cache={},
+                allow_inference=False,
+                timeout_sec=5.0,
+            )
+            self.assertEqual(st1, "FAIL")
+            self.assertIn("--profile alpha", msg1)
+            self.assertNotIn("--profile beta", msg1)
+
+            # 2. Non-inference GET /models: 401 -> active_profile switches to beta -> fresh token still 401
+            store_f = _reset_store()
+
+            def _tx_double_401(req: HttpRequest) -> HttpResponse:
+                if req.url.endswith("/oauth/token"):
+                    return HttpResponse(
+                        200,
+                        {"content-type": "application/json"},
+                        json.dumps({"access_token": "tok-alpha-2", "expires_in": 3600}).encode("utf-8"),
+                    )
+                _switch_active_profile(store_f, "beta")
+                return HttpResponse(401, {"content-type": "application/json"}, b'{"error":{"message":"expired"}}')
+
+            st2, _ms2, msg2 = cli_ping_mod._probe_stage_ping(
+                stage="refiner",
+                provider="chatgpt",
+                cfg=cfg_chatgpt,
+                creds=creds,
+                env=env,
+                base_url="",
+                transport=_tx_double_401,
+                cache={},
+                allow_inference=False,
+                timeout_sec=5.0,
+            )
+            self.assertEqual(st2, "FAIL")
+            self.assertIn("--profile alpha", msg2)
+            self.assertNotIn("--profile beta", msg2)
+
+            # 3. Non-inference GET /models: 401 -> active_profile switches to beta -> refresh invalid_grant (OAuthAuthRequiredError)
+            store_f = _reset_store()
+
+            def _tx_invalid_grant(req: HttpRequest) -> HttpResponse:
+                if req.url.endswith("/oauth/token"):
+                    return HttpResponse(400, {"content-type": "application/json"}, b'{"error":"invalid_grant"}')
+                _switch_active_profile(store_f, "beta")
+                return HttpResponse(401, {"content-type": "application/json"}, b'{"error":{"message":"expired"}}')
+
+            st3, _ms3, msg3 = cli_ping_mod._probe_stage_ping(
+                stage="refiner",
+                provider="chatgpt",
+                cfg=cfg_chatgpt,
+                creds=creds,
+                env=env,
+                base_url="",
+                transport=_tx_invalid_grant,
+                cache={},
+                allow_inference=False,
+                timeout_sec=5.0,
+            )
+            self.assertEqual(st3, "FAIL")
+            self.assertIn("--profile alpha", msg3)
+            self.assertNotIn("--profile beta", msg3)
+
+            # 4. Non-inference GET /models: 403 forbidden after active_profile switches to beta
+            store_f = _reset_store()
+
+            def _tx_403(req: HttpRequest) -> HttpResponse:
+                _switch_active_profile(store_f, "beta")
+                return HttpResponse(403, {"content-type": "application/json"}, b'{"error":{"message":"forbidden"}}')
+
+            st4, _ms4, msg4 = cli_ping_mod._probe_stage_ping(
+                stage="refiner",
+                provider="chatgpt",
+                cfg=cfg_chatgpt,
+                creds=creds,
+                env=env,
+                base_url="",
+                transport=_tx_403,
+                cache={},
+                allow_inference=False,
+                timeout_sec=5.0,
+            )
+            self.assertEqual(st4, "FAIL")
+            self.assertIn("--profile alpha", msg4)
+            self.assertNotIn("--profile beta", msg4)
+
+            # 5. Live inference (allow_inference=True) via OpenAIResponsesRefiner.probe_live_inference:
+            #    stale refresh token, double-401, and invalid_grant all stay pinned to --profile alpha,
+            #    including preserving codex alias migration hint when configured as 'codex'.
+            for case_label, use_cfg, oauth_resp_fn in (
+                (
+                    "live_stale_refresh",
+                    cfg_codex,
+                    lambda _r: HttpResponse(
+                        200,
+                        {"content-type": "application/json"},
+                        json.dumps({"access_token": "tok-alpha-1", "expires_in": 3600}).encode("utf-8"),
+                    ),
+                ),
+                (
+                    "live_double_401",
+                    cfg_chatgpt,
+                    lambda _r: HttpResponse(
+                        200,
+                        {"content-type": "application/json"},
+                        json.dumps({"access_token": "tok-alpha-2", "expires_in": 3600}).encode("utf-8"),
+                    ),
+                ),
+                (
+                    "live_invalid_grant",
+                    cfg_chatgpt,
+                    lambda _r: HttpResponse(
+                        400, {"content-type": "application/json"}, b'{"error":"invalid_grant"}'
+                    ),
+                ),
+            ):
+                with self.subTest(case=case_label):
+                    store_f = _reset_store()
+
+                    def _tx_live(req: HttpRequest) -> HttpResponse:
+                        if req.url.endswith("/oauth/token"):
+                            return oauth_resp_fn(req)
+                        _switch_active_profile(store_f, "beta")
+                        return HttpResponse(
+                            401, {"content-type": "application/json"}, b'{"error":{"message":"expired"}}'
+                        )
+
+                    from agent_voice_input.refiner_core import make_oauth_http_request_fn
+
+                    with mock.patch(
+                        "agent_voice_input.refiner_responses.make_oauth_http_request_fn",
+                        side_effect=lambda env_arg, **kw: make_oauth_http_request_fn(
+                            env_arg, transport=_tx_live, **kw
+                        ),
+                    ):
+                        st_l, _ms_l, msg_l = cli_ping_mod._probe_stage_ping(
+                            stage="refiner",
+                            provider="chatgpt",
+                            cfg=use_cfg,
+                            creds=creds,
+                            env=env,
+                            base_url="",
+                            transport=_tx_live,
+                            cache={},
+                            target_model="gpt-6-luna",
+                            allow_inference=True,
+                            timeout_sec=5.0,
+                        )
+                    self.assertEqual(st_l, "FAIL")
+                    self.assertIn("--profile alpha", msg_l)
+                    self.assertNotIn("--profile beta", msg_l)
+                    if use_cfg is cfg_codex:
+                        self.assertIn('provider = "openai"', msg_l)
+
 
 if __name__ == "__main__":
     unittest.main()

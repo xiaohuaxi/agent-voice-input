@@ -1562,6 +1562,7 @@ class OpenAIResponsesRefiner(BaseRefiner):
         target_model: str = "",
         timeout_sec: float = 30.0,
         auth_hint: str = "",
+        auth_hint_fn: Callable[[str | None], str] | None = None,
         cancel_token: CancelToken | None = None,
     ) -> tuple[str, int, str]:
         """Run a minimal official streaming ``/v1/responses`` probe (``stream=true, store=false``, 0 tools, no Fast)."""
@@ -1575,6 +1576,14 @@ class OpenAIResponsesRefiner(BaseRefiner):
             or (cancel_token is not None and cancel_token.is_cancelled())
             or time.monotonic() >= wall_dl
         )
+
+        def _resolve_auth_hint(profile: str) -> str:
+            prof = (profile or "").strip()
+            if auth_hint_fn is not None:
+                return auth_hint_fn(prof or None)
+            if auth_hint:
+                return auth_hint
+            return f"run '{_format_auth_login_cmd(prof or 'default')}'"
         auth_target: _ResponsesAuthTarget | None = None
         try:
             auth_target = self._resolve_endpoint_and_auth(
@@ -1656,8 +1665,7 @@ class OpenAIResponsesRefiner(BaseRefiner):
                             access_token=new_auth.bearer_token,
                         ):
                             ms = _ms(t0, self.clock_fn)
-                            prof = prev.oauth_profile or new_auth.oauth_profile or "default"
-                            hint_text = auth_hint or f"run '{_format_auth_login_cmd(prof)}'"
+                            hint_text = _resolve_auth_hint(prev.oauth_profile or new_auth.oauth_profile)
                             return (
                                 "FAIL",
                                 ms,
@@ -1674,8 +1682,7 @@ class OpenAIResponsesRefiner(BaseRefiner):
                         extra_secrets=self._extra_redaction_secrets(auth_target),
                     )[:180]
                     if err.http_status == 401 and auth_target.is_chatgpt_oauth:
-                        prof = auth_target.oauth_profile or "default"
-                        hint_text = auth_hint or f"run '{_format_auth_login_cmd(prof)}'"
+                        hint_text = _resolve_auth_hint(auth_target.oauth_profile)
                         return (
                             "FAIL",
                             ms,
@@ -1699,9 +1706,8 @@ class OpenAIResponsesRefiner(BaseRefiner):
             prof = (
                 (auth_target.oauth_profile if auth_target is not None else "")
                 or getattr(exc, "profile", "")
-                or "default"
             )
-            eff_hint = auth_hint or f"run '{_format_auth_login_cmd(prof)}'"
+            eff_hint = _resolve_auth_hint(prof)
             if eff_hint and eff_hint not in safe and "agent-voice-input auth login" not in safe:
                 return "FAIL", ms, f"FAIL ({ms}ms: {safe}; {eff_hint})"
             return "FAIL", ms, f"FAIL ({ms}ms: {safe})"
