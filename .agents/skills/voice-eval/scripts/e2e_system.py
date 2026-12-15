@@ -46,6 +46,7 @@ from agent_voice_input import (  # noqa: E402
     platform_wsl,
     refiner as refiner_mod,
     refiner_agy as refiner_agy_mod,
+    refiner_codex_cli as refiner_codex_cli_mod,
     refiner_core as refiner_core_mod,
     refiner_responses as refiner_responses_mod,
 )
@@ -88,9 +89,22 @@ from agent_voice_input.daemon import (  # noqa: E402
 from agent_voice_input.hotwords import resolve_personal_hotwords_path  # noqa: E402
 from agent_voice_input.platform_wsl import ForegroundWindow, PasteOutcome  # noqa: E402
 from agent_voice_input.refiner import create_refiner  # noqa: E402
+from agent_voice_input.refiner_codex_cli import resolve_codex_cli_status  # noqa: E402
 from agent_voice_input.remote_ssh import SSH_DOCTOR_PING_TIMEOUT_SEC  # noqa: E402
 from agent_voice_input.session_ctx import SessionTracker  # noqa: E402
 from agent_voice_input.session_registry import write_session_registry_entry  # noqa: E402
+
+
+def _replace_refiner_cfg(ref_cfg: Any, **changes: Any) -> Any:
+    """Clone ``RefinerConfig`` without turning default model/effort into explicit overrides."""
+    if "model" not in changes and not getattr(ref_cfg, "_model_explicit", False):
+        changes["model"] = ""
+    if "effort" not in changes and not getattr(ref_cfg, "_effort_explicit", False):
+        changes["effort"] = ""
+    cloned = dataclasses.replace(ref_cfg, **changes)
+    if "provider" not in changes and getattr(ref_cfg, "_configured_as_codex", False):
+        cloned._configured_as_codex = True
+    return cloned
 
 
 def _prepare_isolated_e2e_refiner_guard(
@@ -110,20 +124,40 @@ def _prepare_isolated_e2e_refiner_guard(
     ref_info = host_pipe.get("refiner") if isinstance(host_pipe.get("refiner"), Mapping) else {}
     host_ref_prov = str(ref_info.get("provider") or "").strip().lower()
     host_ref_bypassed = bool(ref_info.get("bypassed"))
-    if host_ref_prov != "chatgpt":
+    if host_ref_prov not in ("chatgpt", "codex-cli"):
         return cfg, (), None
 
     locked_cfg = dataclasses.replace(
         cfg,
-        refiner=dataclasses.replace(cfg.refiner, provider="chatgpt"),
+        refiner=_replace_refiner_cfg(cfg.refiner, provider=host_ref_prov),
     )
-    doctor_extra_args = ("--refiner", "chatgpt")
+    extra_args: list[str] = ["--refiner", host_ref_prov]
+    if host_ref_prov == "codex-cli":
+        if cfg.refiner.has_explicit_model(host_ref_prov):
+            extra_args.extend(("--refiner-model", cfg.refiner.model.strip()))
+        if cfg.refiner.has_explicit_effort(host_ref_prov):
+            extra_args.extend(("--refiner-effort", cfg.refiner.effort.strip()))
+    doctor_extra_args = tuple(extra_args)
     if host_ref_bypassed:
         return locked_cfg, doctor_extra_args, None
-    iso_pipe = explain_pipeline_selection(locked_cfg, creds, e2e_env)
+    iso_codex_st = (
+        resolve_codex_cli_status(locked_cfg, e2e_env) if host_ref_prov == "codex-cli" else None
+    )
+    iso_pipe = explain_pipeline_selection(
+        locked_cfg, creds, e2e_env, codex_cli_status=iso_codex_st
+    )
     iso_ref_ready = bool((iso_pipe.get("refiner") or {}).get("ready"))
     if iso_ref_ready:
         return locked_cfg, doctor_extra_args, None
+    if host_ref_prov == "codex-cli":
+        msg = (
+            "Isolated e2e_system.py blocked: host refiner resolves to 'codex-cli' (local Codex CLI "
+            "ChatGPT subscription), which is not ready in the isolated environment, and isolated runs "
+            "refuse silent fallback to paid API keys. "
+            "Pass --config pointing to a ready refiner (e.g. refiner.provider = \"off\" or "
+            "an explicit API-key provider) for isolated E2E runs."
+        )
+        return locked_cfg, doctor_extra_args, msg
     msg = (
         "Isolated e2e_system.py blocked: host refiner resolves to 'chatgpt' (ChatGPT OAuth), "
         "and isolated runs deliberately refuse to copy rotatable OAuth refresh_token files into "
@@ -914,7 +948,8 @@ def main(argv: list[str] | None = None) -> int:
     cfg, raw_env = load_config(config_path=args.config or None)
     clean_env = _strip_fast_env(raw_env)
     creds = resolve_credentials(cfg, clean_env)
-    host_pipe = explain_pipeline_selection(cfg, creds, clean_env)
+    host_codex_st = resolve_codex_cli_status(cfg, clean_env)
+    host_pipe = explain_pipeline_selection(cfg, creds, clean_env, codex_cli_status=host_codex_st)
     real_secrets = [s for s in creds.all_secret_values() if s and len(s) >= 4]
     canary_secret = f"canary-{uuid.uuid4().hex}"
     clean_env["AVI_E2E_CANARY_TOKEN"] = canary_secret
@@ -1931,6 +1966,7 @@ def main(argv: list[str] | None = None) -> int:
                 refiner_mod,
                 refiner_responses_mod,
                 refiner_agy_mod,
+                refiner_codex_cli_mod,
             )
             orig_build_ref_blocks_map = [
                 (_m, _m.build_refiner_request_blocks) for _m in _ref_block_mods
@@ -1955,17 +1991,17 @@ def main(argv: list[str] | None = None) -> int:
                 daemon.tracker = cs_tracker
                 daemon.cfg = dataclasses.replace(
                     orig_daemon_cfg,
-                    refiner=dataclasses.replace(orig_daemon_cfg.refiner, cold_start_fallback="auto"),
+                    refiner=_replace_refiner_cfg(orig_daemon_cfg.refiner, cold_start_fallback="auto"),
                 )
                 if orig_refiner_cfg is not None:
                     refiner.cfg = dataclasses.replace(
                         orig_refiner_cfg,
-                        refiner=dataclasses.replace(orig_refiner_cfg.refiner, cold_start_fallback="auto"),
+                        refiner=_replace_refiner_cfg(orig_refiner_cfg.refiner, cold_start_fallback="auto"),
                     )
                 if orig_asr_cfg is not None:
                     asr_proxy._inner.cfg = dataclasses.replace(
                         orig_asr_cfg,
-                        refiner=dataclasses.replace(orig_asr_cfg.refiner, cold_start_fallback="auto"),
+                        refiner=_replace_refiner_cfg(orig_asr_cfg.refiner, cold_start_fallback="auto"),
                     )
 
                 def _spy_build_ref_blocks(*b_args: Any, **b_kwargs: Any) -> tuple[list[str], str]:

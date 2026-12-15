@@ -45,7 +45,7 @@ def _add_common_flags(p: argparse.ArgumentParser, *, is_sub: bool = False) -> No
         "--refiner",
         "--refiner-provider",
         dest="refiner",
-        help="Override Stage 2 refiner provider (auto|chatgpt|agy|deepseek|dashscope|volcengine|openrouter|gemini|openai|groq|siliconflow|openai-compatible|off)",
+        help="Override Stage 2 refiner provider (auto|chatgpt|codex-cli|agy|deepseek|dashscope|volcengine|openrouter|gemini|openai|groq|siliconflow|openai-compatible|off)",
         **kw,
     )
     p.add_argument("--refiner-model", dest="refiner_model", help="Override Stage 2 refiner model", **kw)
@@ -718,13 +718,19 @@ def _format_status_human(
     *,
     cfg: Config | None = None,
     creds: ProviderCredentials | None = None,
+    env: Mapping[str, str] | None = None,
     show_history: bool = False,
     cfg_warn: str = "",
     cfg_flag: str = "",
     cfg_fix: str = "",
 ) -> list[str]:
     """Render ``status`` response as aligned human-readable rows (never emits spoken prose)."""
-    from .cli_common import _KV_LABEL_WIDTH, _format_pipeline_rows, _kv_line
+    from .cli_common import (
+        _KV_LABEL_WIDTH,
+        _format_codex_cli_upgrade_tip,
+        _format_pipeline_rows,
+        _kv_line,
+    )
     from .config import format_archive_summary
 
     lines: list[str] = []
@@ -873,6 +879,9 @@ def _format_status_human(
                 for rec in shown:
                     if isinstance(rec, Mapping):
                         lines.append(f"{pad}{_format_last_result_brief(rec)}")
+
+        if codex_tip := _format_codex_cli_upgrade_tip(pipe, cfg=cfg, env=env):
+            lines.append(_kv_line("Tip", codex_tip))
 
         drift_notices: list[str] = []
         if resp.get("code_drift"):
@@ -1277,6 +1286,7 @@ def main(argv: list[str] | None = None) -> int:
                         status_view,
                         cfg=cfg,
                         creds=creds_st,
+                        env=env,
                         show_history=(hist_limit is not None),
                         cfg_flag=cfg_flag_st,
                     ):

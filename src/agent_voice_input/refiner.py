@@ -51,6 +51,7 @@ from .llm_common import (
     openrouter_cache_breakpoints,
 )
 from .refiner_agy import AgyRefiner
+from .refiner_codex_cli import CodexCliRefiner
 from .refiner_core import (
     BaseRefiner,
     NoopRefiner,
@@ -721,6 +722,16 @@ def create_refiner(
         )
     if prov == "agy":
         return AgyRefiner(
+            cfg,
+            eff_creds,
+            env=env,
+            runtime_dir=runtime_dir,
+            clock_fn=clock_fn,
+            sleep_fn=sleep_fn,
+            rand_fn=rand_fn,
+        )
+    if prov == "codex-cli":
+        return CodexCliRefiner(
             cfg,
             eff_creds,
             env=env,

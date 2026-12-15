@@ -26,6 +26,39 @@ def _which_from_env(env: Mapping[str, str] | None) -> Callable[[str], str | None
     return lambda name: shutil.which(name, path=raw_path)
 
 
+def _format_codex_cli_upgrade_tip(
+    pipe: Mapping[str, Any] | None,
+    *,
+    cfg: Config | None = None,
+    env: Mapping[str, str] | None = None,
+) -> str | None:
+    """Zero-subprocess gentle upgrade tip when Stage 2 runs via local ``codex-cli``."""
+    if not isinstance(pipe, Mapping):
+        return None
+    ref_info = pipe.get("refiner")
+    if not isinstance(ref_info, Mapping):
+        return None
+    if bool(ref_info.get("bypassed")):
+        return None
+    resolved = str(ref_info.get("provider") or "").strip().lower()
+    if resolved != "codex-cli" or ref_info.get("ready") is not True:
+        return None
+    configured = str(ref_info.get("configured_provider") or "").strip().lower()
+    if not configured and cfg is not None:
+        configured = str(cfg.refiner.provider or "").strip().lower()
+    if configured == "codex-cli":
+        cfg_path = _display_config_file_path(cfg, env) if cfg is not None else "config.toml"
+        return (
+            "Using local Codex CLI (ChatGPT subscription) for Stage 2; "
+            'run \'agent-voice-input auth login\' and set refiner.provider = "auto" or "chatgpt" '
+            f"in {cfg_path} anytime for faster direct official OAuth."
+        )
+    return (
+        "Using local Codex CLI (ChatGPT subscription) for Stage 2; "
+        "run 'agent-voice-input auth login' anytime for faster direct official OAuth."
+    )
+
+
 def _format_agy_opt_in_tip(
     pipe: Mapping[str, Any] | None,
     *,
@@ -45,6 +78,8 @@ def _format_agy_opt_in_tip(
     from .config import find_agy_bin
 
     resolved = str(ref_info.get("provider") or "").strip().lower()
+    if resolved == "codex-cli":
+        return None
     if resolved == "chatgpt" and bool(ref_info.get("ready")):
         return None
     if not find_agy_bin(env):
@@ -239,7 +274,9 @@ def _stage_placeholder_key(
             return creds.doubao_app_id.source_env
         return None
 
-    if provider in ("off", "agy", "chatgpt") or (ref_info is not None and ref_info.get("bypassed")):
+    if provider in ("off", "agy", "chatgpt", "codex-cli") or (
+        ref_info is not None and ref_info.get("bypassed")
+    ):
         return None
     if cfg.refiner.api_key_env.strip():
         item = creds.refiner_custom
@@ -294,7 +331,9 @@ def _stage_invalid_credential(
             return creds.doubao_app_id.source_env, rsn
         return None
 
-    if provider in ("off", "agy", "chatgpt") or (ref_info is not None and ref_info.get("bypassed")):
+    if provider in ("off", "agy", "chatgpt", "codex-cli") or (
+        ref_info is not None and ref_info.get("bypassed")
+    ):
         return None
     if use_custom_env and cfg.refiner.api_key_env.strip():
         item = creds.refiner_custom
@@ -534,6 +573,18 @@ def _format_pipeline_rows(
             if ref.get("ready") is False:
                 if r_prov == "agy":
                     r_notes.append("agy CLI not found")
+                elif r_prov == "codex-cli":
+                    c_st = str(ref.get("codex_cli_state") or "").strip().lower()
+                    if c_st == "missing_cli":
+                        r_notes.append("codex CLI not found")
+                    elif c_st == "not_logged_in":
+                        r_notes.append("not logged in; run 'codex login'")
+                    elif c_st == "other_auth":
+                        r_notes.append("Codex CLI uses API key, not ChatGPT subscription")
+                    elif c_st == "skipped":
+                        r_notes.append("probe skipped in isolated env")
+                    else:
+                        r_notes.append("status probe failed")
                 elif r_prov == "chatgpt":
                     status_cat = str(ref.get("status_category") or "").strip().lower()
                     auth_st = str(ref.get("auth_status") or "").strip().lower()
@@ -560,6 +611,8 @@ def _format_pipeline_rows(
                         r_notes.append("not logged in")
                 else:
                     r_notes.append("missing API key")
+            elif r_prov == "codex-cli":
+                r_notes.append("local codex CLI login")
             elif cfg is not None and creds is not None:
                 if r_prov == "chatgpt":
                     acct = str(ref.get("account_email_masked") or "").strip()

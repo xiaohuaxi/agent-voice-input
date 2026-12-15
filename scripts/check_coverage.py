@@ -107,6 +107,7 @@ TIER_3_MODULES: tuple[str, ...] = (
     "asr_providers",
     "refiner_core",
     "refiner_agy",
+    "refiner_codex_cli",
     "refiner_responses",
     "refiner",
     "_entry",

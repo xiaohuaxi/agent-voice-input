@@ -2361,6 +2361,7 @@ def run_pipeline_once(
     isolate_refiner_session: bool = False,
     origin_probe: _OriginWindowProbe | None = None,
     build_id: str | None = None,
+    resolved_refiner_provider: str | None = None,
 ) -> PipelineResult:
     eff_env = os.environ if env is None else env
     eff_creds = creds or resolve_credentials(cfg, eff_env)
@@ -2374,7 +2375,13 @@ def run_pipeline_once(
     )
     eff_asr = asr_provider or create_asr_provider(cfg, eff_creds, env=eff_env)
     owns_refiner = refiner is None
-    eff_refiner = refiner or create_refiner(cfg, eff_creds, env=env, runtime_dir=runtime_dir)
+    eff_refiner = refiner or create_refiner(
+        cfg,
+        eff_creds,
+        env=env,
+        runtime_dir=runtime_dir,
+        resolved_provider=resolved_refiner_provider,
+    )
     can_save_failed = runtime_dir is not None and audio_source not in ("file", "selftest_wav", "retry")
     local_archive_threads: list[threading.Thread] = []
     once_archive_stop_evt = threading.Event() if archive_sink is None else None

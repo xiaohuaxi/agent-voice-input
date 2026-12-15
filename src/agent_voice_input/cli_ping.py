@@ -101,6 +101,8 @@ def _provider_auth_fix_hint(
                 '(or set refiner.provider = "openai" if using OPENAI_API_KEY)'
             )
         return f"run '{login_cmd}'"
+    if prov == "codex-cli":
+        return "run 'codex login' (with a ChatGPT subscription) or 'agent-voice-input auth login'"
     cred_key = "doubao_key" if prov == "doubao" else prov
     envs = CREDENTIAL_ENV_ORDER.get(cred_key)
     if envs:
@@ -236,7 +238,7 @@ def _http_ping_cache_key(
     stage: str, provider: str, cfg: Config, creds: ProviderCredentials, base_url: str
 ) -> tuple[str, str, str] | None:
     prov = provider.strip().lower()
-    if prov in ("doubao", "chatgpt", "agy"):
+    if prov in ("doubao", "chatgpt", "codex-cli", "agy"):
         return None
     try:
         key_val = _resolve_stage_http_key(stage, prov, cfg, creds)
@@ -527,6 +529,44 @@ def _probe_stage_ping(
                 return "FAIL", ms, f"FAIL ({ms}ms: chatgpt ping timed out after {chatgpt_budget:.1f}s)"
             safe = redact_secrets(str(exc), env, cfg=cfg, extra_secrets=tuple(s for s in (*creds.all_secret_values(), tok_secret) if s))[:160]
             return "FAIL", ms, f"FAIL ({ms}ms: {safe})"
+    if prov == "codex-cli":
+        from .refiner_codex_cli import CodexCliRefiner
+
+        codex_budget = max(0.05, float(timeout_sec))
+        raw_target = (target_model or "").strip()
+        model_for_ping = (
+            raw_target
+            if (
+                raw_target
+                and (
+                    cfg.refiner.has_explicit_model("codex-cli")
+                    or raw_target != cfg.refiner.effective_model("codex-cli")
+                )
+            )
+            else ""
+        )
+        effort_for_ping = (
+            cfg.refiner.effort if cfg.refiner.has_explicit_effort("codex-cli") else ""
+        )
+        ping_cfg = dataclasses.replace(
+            cfg,
+            refiner=dataclasses.replace(
+                cfg.refiner,
+                provider="codex-cli",
+                model=model_for_ping,
+                effort=effort_for_ping,
+                timeout_sec=min(float(cfg.refiner.timeout_sec), codex_budget),
+            ),
+        )
+        ref_codex = CodexCliRefiner(ping_cfg, creds, env=env)
+        try:
+            return ref_codex.probe_ping(
+                timeout_sec=codex_budget,
+                cancel_token=cancel_token,
+                allow_inference=bool(allow_inference and stage == "refiner"),
+            )
+        finally:
+            ref_codex.close()
     if prov == "agy":
         from .refiner_agy import AgyRefiner
 
@@ -687,8 +727,8 @@ def _run_startup_preflight_ping(
     t_start = time.monotonic()
     deadline = t_start + budget
     # Reserve explicit teardown/reap headroom inside the overall preflight wall-clock budget
-    # for local subprocess probes (agy acp runs in its own process group).
-    subproc_provs = ("agy",)
+    # for local subprocess probes (agy acp / codex app-server run in their own process group).
+    subproc_provs = ("agy", "codex-cli")
     subproc_reap_reserve = min(1.5, max(0.35, budget * 0.20)) if budget >= 0.5 else (budget * 0.45)
     subproc_soft_deadline = t_start + max(0.05, budget - subproc_reap_reserve)
     shared_http = False

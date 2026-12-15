@@ -120,6 +120,7 @@ VALID_REFINER_PROVIDERS = frozenset(
     {
         "auto",
         "chatgpt",
+        "codex-cli",
         "agy",
         "deepseek",
         "dashscope",
@@ -200,6 +201,7 @@ DEFAULT_ASR_MODELS: dict[str, str] = {
 
 DEFAULT_REFINER_MODELS: dict[str, str] = {
     "chatgpt": "gpt-6-luna",
+    "codex-cli": "gpt-6.2-sol",
     "agy": "gemini-4-hydrogen",
     "deepseek": "deepseek-flash",
     "dashscope": "qwen3.8-flash",
@@ -215,6 +217,7 @@ DEFAULT_ASR_EFFORTS: dict[str, str] = {}
 
 DEFAULT_REFINER_EFFORTS: dict[str, str] = {
     "chatgpt": "low",
+    "codex-cli": "low",
     "agy": "low",
     "openai": "low",
     "openrouter": "low",
@@ -831,6 +834,13 @@ class RefinerConfig:
                     "(uses local 'agy acp' stdio JSON-RPC; keep refiner.api='auto')"
                 )
             return "agy-acp"
+        if prov == "codex-cli":
+            if req_api != "auto":
+                raise ConfigError(
+                    f"refiner.api={req_api!r} is incompatible with provider 'codex-cli' "
+                    "(uses local 'codex app-server' stdio JSON-RPC; keep refiner.api='auto')"
+                )
+            return "codex-app-server"
         if prov == "openai":
             if req_api == "auto":
                 return "responses" if is_openai_official_url(self.base_url) else "chat-completions"
@@ -2807,6 +2817,19 @@ def _validate_refiner_config(cfg: Config, *, env: Mapping[str, str] | None = Non
                 "(uses OAuth via 'agent-voice-input auth login'; "
                 "use refiner.provider = 'openai' for API key billing)"
             )
+    if cfg.refiner.provider == "codex-cli":
+        if cfg.refiner.base_url.strip():
+            raise ConfigError(
+                "refiner.base_url is not allowed when refiner.provider is 'codex-cli' "
+                "(uses local 'codex app-server' with official ChatGPT subscription; "
+                "use refiner.provider = 'openai' or 'openai-compatible' for custom endpoints)"
+            )
+        if cfg.refiner.api_key_env.strip():
+            raise ConfigError(
+                "refiner.api_key_env is not allowed when refiner.provider is 'codex-cli' "
+                "(uses local Codex CLI ChatGPT login; "
+                "use refiner.provider = 'openai' for API key billing)"
+            )
     if cfg.refiner.provider == "openai-compatible":
         if not cfg.refiner.base_url.strip():
             raise ConfigError(
@@ -3208,40 +3231,62 @@ def inspect_chatgpt_oauth_status(env: Mapping[str, str] | None = None) -> dict[s
         }
 
 
-def find_agy_bin(env: Mapping[str, str] | None = None) -> str | None:
+def _find_local_cli_bin(
+    name: str, env_var: str, env: Mapping[str, str] | None = None
+) -> str | None:
     explicit = env is not None and env is not os.environ
     src = os.environ if env is None else env
     src_home = (src.get("HOME") or "").strip()
-    if raw_ab := (src.get("AGY_BIN") or "").strip():
-        if explicit and raw_ab.startswith("~") and (not src_home or _is_other_user_tilde(raw_ab)):
+    if raw_bin := (src.get(env_var) or "").strip():
+        if explicit and raw_bin.startswith("~") and (not src_home or _is_other_user_tilde(raw_bin)):
             return None
-        ab_path = expand_user_path(raw_ab, env=src)
-        if ab_path.is_file() and os.access(str(ab_path), os.X_OK):
-            return os.path.abspath(str(ab_path))
+        bin_path = expand_user_path(raw_bin, env=src)
+        if bin_path.is_file() and os.access(str(bin_path), os.X_OK):
+            return os.path.abspath(str(bin_path))
     hermetic = is_hermetic_env(env)
     raw_path = src.get("PATH")
     if raw_path is not None:
-        if raw_path and (found := shutil.which("agy", path=raw_path)):
+        if raw_path and (found := shutil.which(name, path=raw_path)):
             return os.path.abspath(found)
     elif not hermetic:
-        if found := shutil.which("agy"):
+        if found := shutil.which(name):
             return os.path.abspath(found)
     if hermetic and not src_home:
         return None
     home = expand_user_path("~", env=src)
-    cands: list[Path] = [home / ".local/bin/agy"]
+    cands: list[Path] = [home / f".local/bin/{name}"]
     if not hermetic:
         cands.extend(
             (
-                Path("/opt/homebrew/bin/agy"),
-                Path("/usr/local/bin/agy"),
-                Path("/opt/local/bin/agy"),
+                Path(f"/opt/homebrew/bin/{name}"),
+                Path(f"/usr/local/bin/{name}"),
+                Path(f"/opt/local/bin/{name}"),
             )
         )
     return next(
         (os.path.abspath(str(p)) for p in cands if p.is_file() and os.access(str(p), os.X_OK)),
         None,
     )
+
+
+def find_agy_bin(env: Mapping[str, str] | None = None) -> str | None:
+    return _find_local_cli_bin("agy", "AGY_BIN", env)
+
+
+def find_codex_bin(env: Mapping[str, str] | None = None) -> str | None:
+    if is_hermetic_env(env):
+        assert env is not None
+        raw_bin = (env.get("CODEX_BIN") or "").strip()
+        src_home = (env.get("HOME") or "").strip()
+        if not raw_bin or (
+            raw_bin.startswith("~") and (not src_home or _is_other_user_tilde(raw_bin))
+        ):
+            return None
+        bin_path = expand_user_path(raw_bin, env=env)
+        if bin_path.is_file() and os.access(str(bin_path), os.X_OK):
+            return os.path.abspath(str(bin_path))
+        return None
+    return _find_local_cli_bin("codex", "CODEX_BIN", env)
 
 
 def _infer_provider_from_explicit_refiner_hints(ref_cfg: RefinerConfig) -> str | None:
@@ -3277,12 +3322,42 @@ def _infer_provider_from_explicit_refiner_hints(ref_cfg: RefinerConfig) -> str |
     return None
 
 
+def _chatgpt_oauth_locks_auto(oauth_st: Mapping[str, Any]) -> bool:
+    """Return True when local ChatGPT OAuth state locks ``auto`` to ``chatgpt`` (fail-closed)."""
+    oauth_exists = bool(oauth_st.get("exists"))
+    oauth_corrupted = bool(oauth_st.get("corrupted") or oauth_st.get("storage_error"))
+    oauth_clean_logged_out = (
+        oauth_exists
+        and oauth_st.get("status") == "logged_out"
+        and not oauth_corrupted
+        and bool(oauth_st.get("permissions_ok", True))
+    )
+    return (oauth_exists and not oauth_clean_logged_out) or oauth_corrupted
+
+
+def needs_codex_cli_auto_probe(
+    cfg: Config,
+    env: Mapping[str, str] | None = None,
+    oauth_status: Mapping[str, Any] | None = None,
+) -> bool:
+    """Return True only when ``refiner.provider='auto'`` is eligible to probe local ``codex`` CLI."""
+    if _normalize_refiner_provider(cfg.refiner.provider) != "auto":
+        return False
+    if _infer_provider_from_explicit_refiner_hints(cfg.refiner) is not None:
+        return False
+    if (cfg.refiner.api or "auto").strip().lower() != "auto":
+        return False
+    oauth_st = oauth_status if oauth_status is not None else inspect_chatgpt_oauth_status(env)
+    return not _chatgpt_oauth_locks_auto(oauth_st)
+
+
 def select_refiner_provider(
     cfg: Config,
     creds: ProviderCredentials,
     env: Mapping[str, str] | None = None,
     *,
     oauth_status: Mapping[str, Any] | None = None,
+    codex_cli_status: Mapping[str, Any] | None = None,
 ) -> str:
     """Resolve effective canonical Refiner provider without spawning subprocesses."""
     prov = _normalize_refiner_provider(cfg.refiner.provider)
@@ -3297,23 +3372,20 @@ def select_refiner_provider(
     if inferred is not None:
         return inferred
 
-    # Safe auto-selection: fall through to paid API keys ONLY when chatgpt.json does
+    # Safe auto-selection: fall through past ChatGPT OAuth ONLY when chatgpt.json does
     # not exist OR is structurally intact with explicit status == "logged_out" (and
     # safe permissions / no storage_error / no corruption). Any other state (connected,
     # reauth_required, corrupted, missing scope, bad permissions, missing active_profile)
     # locks 'chatgpt' fail-closed so we never silently switch to paid API billing.
     # `agy` is intentionally never auto-selected (see REFINER_AUTO_PRIORITY note above).
     oauth_st = oauth_status if oauth_status is not None else inspect_chatgpt_oauth_status(env)
-    oauth_exists = bool(oauth_st.get("exists"))
-    oauth_corrupted = bool(oauth_st.get("corrupted") or oauth_st.get("storage_error"))
-    oauth_clean_logged_out = (
-        oauth_exists
-        and oauth_st.get("status") == "logged_out"
-        and not oauth_corrupted
-        and bool(oauth_st.get("permissions_ok", True))
-    )
-    if (oauth_exists and not oauth_clean_logged_out) or oauth_corrupted:
+    if _chatgpt_oauth_locks_auto(oauth_st):
         return "chatgpt"
+
+    if codex_cli_status is not None and (cfg.refiner.api or "auto").strip().lower() == "auto":
+        codex_state = str(codex_cli_status.get("state") or "").strip().lower()
+        if codex_state in ("chatgpt", "error"):
+            return "codex-cli"
 
     for candidate in REFINER_AUTO_PRIORITY:
         if creds.for_provider(candidate) is not None:
@@ -3412,12 +3484,40 @@ def sanitize_base_url(url: str) -> str:
     return f"{parsed.scheme.lower()}://{netloc}{parsed.path}"
 
 
+def format_pipeline_summary(asr_info: Mapping[str, Any], ref_info: Mapping[str, Any]) -> str:
+    """Format the single-line human-readable pipeline summary from ``asr`` and ``refiner`` dicts."""
+    asr_part = f"ASR {asr_info.get('provider', '')}/{asr_info.get('model', '')} ({asr_info.get('reason', '')})"
+    raw_ref_prov = str(ref_info.get("configured_provider") or "")
+    resolved_ref = str(ref_info.get("provider") or "")
+    ref_bypassed = bool(ref_info.get("bypassed"))
+    ref_reason = str(ref_info.get("reason") or "")
+    if raw_ref_prov == "off":
+        ref_part = "Refiner off"
+    elif ref_bypassed:
+        ref_part = "Refiner bypassed (single-hop ASR)"
+    elif resolved_ref == "off":
+        ref_part = f"Refiner off ({ref_reason})"
+    else:
+        ref_part = f"Refiner {resolved_ref}/{ref_info.get('model', '')} ({ref_reason})"
+
+    alt_bits: list[str] = []
+    asr_alternatives = [str(x) for x in (asr_info.get("alternatives") or ()) if x]
+    ref_alternatives = [str(x) for x in (ref_info.get("alternatives") or ()) if x]
+    if asr_alternatives:
+        alt_bits.append(f"asr=[{', '.join(asr_alternatives)}]")
+    if ref_alternatives:
+        alt_bits.append(f"refiner=[{', '.join(ref_alternatives)}]")
+    alt_tail = f" | alternatives: {', '.join(alt_bits)}" if alt_bits else ""
+    return f"{asr_part} -> {ref_part}{alt_tail}"
+
+
 def explain_pipeline_selection(
     cfg: Config,
     creds: ProviderCredentials | None = None,
     env: Mapping[str, str] | None = None,
     *,
     oauth_status: Mapping[str, Any] | None = None,
+    codex_cli_status: Mapping[str, Any] | None = None,
     resolved_refiner_provider: str | None = None,
 ) -> dict[str, Any]:
     """Single source of truth explaining active Stage 1 ASR + Stage 2 Refiner selection and ready alternatives."""
@@ -3468,8 +3568,16 @@ def explain_pipeline_selection(
     resolved_ref = (
         _normalize_refiner_provider(resolved_refiner_provider)
         if resolved_refiner_provider is not None and resolved_refiner_provider.strip()
-        else select_refiner_provider(cfg, eff_creds, env, oauth_status=oauth_st)
+        else select_refiner_provider(
+            cfg, eff_creds, env, oauth_status=oauth_st, codex_cli_status=codex_cli_status
+        )
     )
+    codex_cli_state = ""
+    codex_cli_bin = ""
+    if codex_cli_status is not None:
+        codex_cli_state = str(codex_cli_status.get("state") or "").strip().lower()
+        codex_cli_bin = str(codex_cli_status.get("bin") or "").strip()
+    codex_cli_ready = codex_cli_state == "chatgpt"
     ref_bypassed = bool(
         asr_is_single_hop and not cfg.refiner.force_on_single_hop and raw_ref_prov != "off"
     )
@@ -3487,6 +3595,20 @@ def explain_pipeline_selection(
         eff_ref_url = OPENAI_DEFAULT_BASE_URL
         ref_ready = chatgpt_ready
         ref_cred_src = "ChatGPT OAuth"
+    elif resolved_ref == "codex-cli":
+        eff_ref_model = cfg.refiner.effective_model("codex-cli")
+        eff_ref_api = cfg.refiner.effective_api("codex-cli")
+        eff_ref_effort = cfg.refiner.effective_effort("codex-cli")
+        eff_ref_url = ""
+        if codex_cli_status is not None:
+            if not codex_cli_bin and codex_cli_state not in ("missing_cli", "skipped"):
+                codex_cli_bin = find_codex_bin(env) or ""
+            ref_ready = codex_cli_ready
+        else:
+            codex_cli_bin = find_codex_bin(env) or ""
+            codex_cli_state = "unprobed" if codex_cli_bin else "missing_cli"
+            ref_ready = bool(codex_cli_bin)
+        ref_cred_src = codex_cli_bin
     elif resolved_ref == "agy":
         eff_ref_model = cfg.refiner.effective_model("agy")
         eff_ref_api = cfg.refiner.effective_api("agy")
@@ -3536,6 +3658,22 @@ def explain_pipeline_selection(
                 ref_reason = "explicit refiner.provider=chatgpt (logged out)"
             else:
                 ref_reason = "explicit refiner.provider=chatgpt (not logged in)"
+        elif resolved_ref == "codex-cli":
+            if codex_cli_state in ("chatgpt", "unprobed") and ref_ready:
+                ref_reason = f"explicit refiner.provider=codex-cli ({ref_cred_src})"
+            elif codex_cli_state == "missing_cli":
+                ref_reason = "explicit refiner.provider=codex-cli (codex CLI not found)"
+            elif codex_cli_state == "not_logged_in":
+                ref_reason = "explicit refiner.provider=codex-cli (not logged in; run 'codex login')"
+            elif codex_cli_state == "other_auth":
+                ref_reason = (
+                    "explicit refiner.provider=codex-cli "
+                    "(Codex CLI is not using ChatGPT subscription login)"
+                )
+            elif codex_cli_state == "skipped":
+                ref_reason = "explicit refiner.provider=codex-cli (probe skipped in isolated env)"
+            else:
+                ref_reason = "explicit refiner.provider=codex-cli (status probe failed)"
         elif resolved_ref == "agy":
             ref_reason = (
                 f"explicit refiner.provider=agy ({ref_cred_src})"
@@ -3557,6 +3695,12 @@ def explain_pipeline_selection(
             ref_reason = "auto kept chatgpt (missing direct scope; not falling back to paid API key)"
         else:
             ref_reason = "auto kept chatgpt (re-login required; not falling back to paid API key)"
+    elif resolved_ref == "codex-cli":
+        ref_reason = (
+            "auto preferred local Codex CLI (ChatGPT subscription)"
+            if ref_ready
+            else "auto kept codex-cli (status probe failed; not falling back to paid API key)"
+        )
     elif resolved_ref == "off":
         ref_reason = "auto degraded to off (no Stage 2 credentials configured)"
     else:
@@ -3565,29 +3709,24 @@ def explain_pipeline_selection(
     ref_alternatives: list[str] = []
     if chatgpt_ready and (ref_bypassed or resolved_ref != "chatgpt"):
         ref_alternatives.append("chatgpt")
+    if codex_cli_ready and (ref_bypassed or resolved_ref != "codex-cli"):
+        ref_alternatives.append("codex-cli")
     for p in REFINER_AUTO_PRIORITY:
         if (ref_bypassed or p != resolved_ref) and eff_creds.for_provider(p) is not None:
             ref_alternatives.append(p)
 
-    # --- Human-readable single-line summary ---
-    asr_part = f"ASR {eff_asr}/{eff_asr_model} ({asr_reason})"
-    if raw_ref_prov == "off":
-        ref_part = "Refiner off"
-    elif ref_bypassed:
-        ref_part = "Refiner bypassed (single-hop ASR)"
-    elif resolved_ref == "off":
-        ref_part = f"Refiner off ({ref_reason})"
-    else:
-        ref_part = f"Refiner {resolved_ref}/{eff_ref_model} ({ref_reason})"
-
-    alt_bits: list[str] = []
-    if asr_alternatives:
-        alt_bits.append(f"asr=[{', '.join(asr_alternatives)}]")
-    if ref_alternatives:
-        alt_bits.append(f"refiner=[{', '.join(ref_alternatives)}]")
-    alt_tail = f" | alternatives: {', '.join(alt_bits)}" if alt_bits else ""
-    summary = f"{asr_part} -> {ref_part}{alt_tail}"
-
+    asr_dict: dict[str, Any] = {
+        "configured_provider": raw_asr_prov,
+        "provider": eff_asr,
+        "model": eff_asr_model,
+        "api": eff_asr_api,
+        "base_url": sanitize_base_url(eff_asr_url),
+        "effort": cfg.asr.effective_effort(eff_asr),
+        "ready": asr_ready,
+        "single_hop": asr_is_single_hop,
+        "reason": asr_reason,
+        "alternatives": asr_alternatives,
+    }
     ref_dict: dict[str, Any] = {
         "configured_provider": raw_ref_prov,
         "provider": resolved_ref,
@@ -3630,22 +3769,15 @@ def explain_pipeline_selection(
             ref_dict["account_email_masked"] = masked_email
         if cfg.refiner._configured_as_codex:
             ref_dict["configured_as_codex"] = True
+    elif resolved_ref == "codex-cli" and not ref_bypassed:
+        ref_dict["codex_cli_state"] = codex_cli_state
+        if codex_cli_bin:
+            ref_dict["codex_cli_bin"] = codex_cli_bin
 
     return {
-        "asr": {
-            "configured_provider": raw_asr_prov,
-            "provider": eff_asr,
-            "model": eff_asr_model,
-            "api": eff_asr_api,
-            "base_url": sanitize_base_url(eff_asr_url),
-            "effort": cfg.asr.effective_effort(eff_asr),
-            "ready": asr_ready,
-            "single_hop": asr_is_single_hop,
-            "reason": asr_reason,
-            "alternatives": asr_alternatives,
-        },
+        "asr": asr_dict,
         "refiner": ref_dict,
-        "summary": summary,
+        "summary": format_pipeline_summary(asr_dict, ref_dict),
     }
 
 

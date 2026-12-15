@@ -83,6 +83,7 @@ _SECRET_QUERY_PARAM_NAMES: frozenset[str] = frozenset(
 _DISABLED_PROVIDERS = frozenset({"", "off", "none", "false", "0", "disabled"})
 _CHATGPT_OFFICIAL_ENDPOINT = DEFAULT_REFINER_BASE_URLS["chatgpt"]
 _AGY_ENDPOINT_ID = "agy-acp"
+_CODEX_CLI_ENDPOINT_ID = "codex-app-server"
 
 
 def normalize_receiver_base_url(provider: str, base_url: str = "") -> str:
@@ -93,6 +94,8 @@ def normalize_receiver_base_url(provider: str, base_url: str = "") -> str:
         return _CHATGPT_OFFICIAL_ENDPOINT
     if prov == "agy":
         return _AGY_ENDPOINT_ID
+    if prov == "codex-cli":
+        return _CODEX_CLI_ENDPOINT_ID
     raw = (base_url or "").strip() or DEFAULT_REFINER_BASE_URLS.get(prov, "")
     if not raw:
         return ""
@@ -153,6 +156,8 @@ def compute_receiver_fingerprint(
         parts = ["v1", "chatgpt", _CHATGPT_OFFICIAL_ENDPOINT, prof, sub]
     elif prov == "agy":
         parts = ["v1", "agy", _AGY_ENDPOINT_ID]
+    elif prov == "codex-cli":
+        parts = ["v1", "codex-cli", _CODEX_CLI_ENDPOINT_ID]
     elif prov == "openrouter":
         norm_url = normalize_receiver_base_url(prov, base_url)
         if not norm_url and (base_url or "").strip():

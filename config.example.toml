@@ -161,21 +161,25 @@ effort = ""
 # =============================================================================
 [refiner]
 # Stage 2 provider:
-# "auto" | "chatgpt" | "agy" | "deepseek" | "dashscope" | "volcengine" | "openrouter" | "gemini" | "openai" | "groq" | "siliconflow" | "openai-compatible" | "off"
+# "auto" | "chatgpt" | "codex-cli" | "agy" | "deepseek" | "dashscope" | "volcengine" | "openrouter" | "gemini" | "openai" | "groq" | "siliconflow" | "openai-compatible" | "off"
 # Aliases accepted: "codex" -> "chatgpt", "doubao"/"volc"/"ark" -> "volcengine", "bailian" -> "dashscope"
 # "auto" billing-safe routing (when `base_url` and `api_key_env` are unset; explicit `base_url` / `api_key_env` still takes precedence):
-#   - Uses official ChatGPT OAuth (`<app_home>/auth/chatgpt.json`, created by `agent-voice-input auth login`;
-#     never reads `~/.codex/auth.json`) first when signed in.
-#   - Falls through to configured API keys (`openrouter -> deepseek -> dashscope -> gemini -> volcengine ->
-#     openai -> groq -> siliconflow`) or `"off"` ONLY when not signed in or cleanly logged out.
-#   - When `base_url` and `api_key_env` are unset, any signed-in, expiry (`reauth_required`), missing scope,
-#     permission error, or corrupted auth file (as well as runtime quota limits) stays fail-closed on `"chatgpt"`
-#     and degrades to the raw ASR draft instead of silently switching to a paid API key.
+#   1. Official ChatGPT OAuth (`<app_home>/auth/chatgpt.json`, created by `agent-voice-input auth login`;
+#      never reads `~/.codex/auth.json`) first when signed in (or fail-closed locked on error/expiry).
+#   2. Local Codex CLI (`codex-cli`, via official `codex app-server`) when ChatGPT OAuth is not set /
+#      cleanly logged out, `refiner.api = "auto"`, and `codex login status` confirms a ChatGPT subscription
+#      (explicit API-key / not-logged-in / missing-CLI states fall through; unexpected probe errors/timeouts
+#      stay fail-closed on `"codex-cli"` instead of silently switching to a paid API key).
+#   3. Configured paid API keys (`openrouter -> deepseek -> dashscope -> gemini -> volcengine ->
+#      openai -> groq -> siliconflow`) or `"off"`.
 # "agy" is explicit opt-in only: its OS-keyring login & billing mode (subscription vs. GCP pay-as-you-go /
 # useG1Credits / GEMINI_API_KEY) cannot be verified offline without spawning a resident `agy acp` subprocess.
 # Built-in default models:
 # - chatgpt           -> "gpt-6-luna" (official OpenAI OAuth -> https://api.openai.com/v1/responses; default effort = "none";
 #                        never enables Fast mode; base_url, api_key_env, and api = "chat-completions" are disallowed)
+# - codex-cli         -> "gpt-6.2-sol" (local official `codex app-server`, ChatGPT subscription only; default effort = "low";
+#                        falls back to "gpt-6-luna" when unlisted unless model is explicit; never passes Fast mode;
+#                        base_url, api_key_env, and non-"auto" api are disallowed)
 # - agy               -> "gemini-4-hydrogen" (explicit-only local `agy acp` zero-tool text refiner; default effort = "low")
 # - deepseek          -> "deepseek-flash"
 # - dashscope         -> "qwen3.8-flash"
@@ -191,12 +195,12 @@ provider = "auto"
 # Leave "" to use the selected provider's built-in default model above
 model = ""
 
-# Wire protocol: "auto" ("responses" for chatgpt & official openai, "agy-acp" for agy, "gemini" for gemini, "chat-completions" elsewhere) | "chat-completions" | "responses"
-# Note: "chat-completions" is disallowed for provider = "chatgpt".
+# Wire protocol: "auto" ("responses" for chatgpt & official openai, "codex-app-server" for codex-cli, "agy-acp" for agy, "gemini" for gemini, "chat-completions" elsewhere) | "chat-completions" | "responses"
+# Note: "chat-completions" is disallowed for provider = "chatgpt"; non-"auto" api is disallowed for "codex-cli" and "agy".
 api = "auto"
 
 # Stage 2 thinking/reasoning budget:
-# - "" (default): "none" for gpt-6-luna on chatgpt / official openai; "low" for other chatgpt / openai models and agy / openrouter; "none" for all other providers
+# - "" (default): "none" for gpt-6-luna on chatgpt / official openai; "low" for codex-cli, other chatgpt / openai models, and agy / openrouter; "none" for all other providers
 # - "default": omit thinking params and defer to upstream provider default
 # - Explicit levels: "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max"
 effort = ""
@@ -223,8 +227,8 @@ extra_instructions = []
 # "auto" (hotwords + <=40K frozen prior same-cwd session block) | "hotwords" | "off"
 # cold_start_fallback = "auto"
 
-# Custom endpoint URL (required when provider = "openai-compatible"; disallowed for provider = "chatgpt")
-# & custom API key env var (disallowed for provider = "chatgpt")
+# Custom endpoint URL (required when provider = "openai-compatible"; disallowed for "chatgpt" and "codex-cli")
+# & custom API key env var (disallowed for "chatgpt" and "codex-cli")
 # base_url = ""
 # api_key_env = ""
 
@@ -235,8 +239,8 @@ extra_instructions = []
 # Run Stage 2 refinement even when Stage 1 already performed single-hop multimodal refinement
 # force_on_single_hop = false
 
-# Applies to provider = "agy" only: max stateful thread turns before opening a fresh session
-# (0 = no fixed turn cap; threads rotate naturally on 200K eviction or vocabulary_hints change)
+# Applies to stateful CLI refiners ("agy" / "codex-cli"): max thread turns before opening a fresh session
+# (0 = default: unlimited natural rotation for "agy", capped at 20 turns for "codex-cli")
 # session_max_turns = 0
 
 # Opt-in personal recent dictation context for non-coding-agent (`general`) apps (Stage 2 only).
@@ -245,9 +249,9 @@ extra_instructions = []
 # (`0700`/`0600`, gitignored, receiver-fingerprint isolated, 8 MiB cap, no TTL); set `persist = "on_exit"` for
 # zero disk footprint while running (written on graceful exit, deleted right after startup load; lost on SIGKILL/power loss)
 # or `persist = "off"` for pure in-memory history cleared on restart.
-# Note for `provider = "agy"`: recommend `scope = "global"` (`scope = "app"` cold-starts every turn),
-# keep `max_chars` <= ~50000 for CJK (~52K CJK cold-build ceiling under AGY's 175KB UTF-8 guard),
-# and note that external OS-keyring `agy` account switches cannot be detected offline.
+# Note for `provider = "agy"` / `"codex-cli"`: recommend `scope = "global"` (`scope = "app"` cold-starts every turn),
+# keep `max_chars` <= ~50000 for CJK on `agy` (~52K CJK cold-build ceiling under AGY's 175KB UTF-8 guard),
+# and note that external OS-keyring `agy` or `codex login` account switches cannot be detected offline.
 # [refiner.general_history]
 # enabled = false
 # scope = "global"       # "global" (shared across general apps, default) | "app" (per bundle_id / process)

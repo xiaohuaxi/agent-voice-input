@@ -39,6 +39,7 @@ from agent_voice_input.config import (  # noqa: E402
     load_config,
     redact_secrets,
     resolve_credentials,
+    select_refiner_provider,
 )
 from agent_voice_input.daemon import run_pipeline_once  # noqa: E402
 from agent_voice_input.hotwords import (  # noqa: E402
@@ -51,6 +52,7 @@ from agent_voice_input.hotwords_budget import (  # noqa: E402
     format_stage2_vocabulary_hints,
 )
 from agent_voice_input.refiner import create_refiner  # noqa: E402
+from agent_voice_input.refiner_codex_cli import resolve_codex_cli_status  # noqa: E402
 from agent_voice_input.refiner_responses import OpenAIResponsesRefiner  # noqa: E402
 from agent_voice_input.refiner_core import (  # noqa: E402
     RefinerResult,
@@ -482,17 +484,33 @@ def _clone_Config_for_provider(
     max_chars: int,
     include_git: bool,
     args_api: str = "",
+    inherit_auto_explicit: bool = False,
 ) -> Config:
-    eff_model = model_override if model_override else (base_cfg.refiner.model if provider == base_cfg.refiner.provider else "")
-    eff_url = base_cfg.refiner.base_url if provider == base_cfg.refiner.provider else ""
-    eff_key_env = base_cfg.refiner.api_key_env if provider == base_cfg.refiner.provider else ""
+    same_prov = provider == base_cfg.refiner.provider
+    inherit_explicit = same_prov or (
+        inherit_auto_explicit and base_cfg.refiner.provider == "auto"
+    )
+    if model_override:
+        eff_model = model_override
+    elif inherit_explicit and getattr(base_cfg.refiner, "_model_explicit", False):
+        eff_model = base_cfg.refiner.model
+    else:
+        eff_model = ""
+    eff_url = base_cfg.refiner.base_url if same_prov else ""
+    eff_key_env = base_cfg.refiner.api_key_env if same_prov else ""
+    if effort_override:
+        eff_effort = effort_override
+    elif inherit_explicit and getattr(base_cfg.refiner, "_effort_explicit", False):
+        eff_effort = base_cfg.refiner.effort
+    else:
+        eff_effort = ""
     ref_cfg = RefinerConfig(
         provider=provider,
         model=eff_model,
-        api=(args_api or (base_cfg.refiner.api if provider == base_cfg.refiner.provider else "auto")),
+        api=(args_api or (base_cfg.refiner.api if same_prov else "auto")),
         base_url=eff_url,
         api_key_env=eff_key_env,
-        effort=effort_override or base_cfg.refiner.effort,
+        effort=eff_effort,
         timeout_sec=base_cfg.refiner.timeout_sec,
         max_retries=base_cfg.refiner.max_retries,
         force_on_single_hop=base_cfg.refiner.force_on_single_hop,
@@ -550,7 +568,8 @@ def _run_wav_benchmark(
             args_api=args.api,
         )
         h_creds = resolve_credentials(h_cfg, env)
-        h_pipe = explain_pipeline_selection(h_cfg, h_creds, env)
+        h_codex_st = resolve_codex_cli_status(h_cfg, env)
+        h_pipe = explain_pipeline_selection(h_cfg, h_creds, env, codex_cli_status=h_codex_st)
         h_ref = h_pipe.get("refiner") if isinstance(h_pipe.get("refiner"), dict) else {}
         host_resolved_by_prov[prov] = (
             str(h_ref.get("provider") or "").strip().lower(),
@@ -580,7 +599,7 @@ def _run_wav_benchmark(
 
         for prov in providers:
             host_ref_prov, host_ref_bypassed = host_resolved_by_prov[prov]
-            eff_prov = "chatgpt" if host_ref_prov == "chatgpt" else prov
+            eff_prov = host_ref_prov if host_ref_prov in ("chatgpt", "codex-cli") else prov
             p_cfg = _clone_Config_for_provider(
                 base_cfg,
                 eff_prov,
@@ -589,6 +608,7 @@ def _run_wav_benchmark(
                 max_chars=args.max_chars,
                 include_git=not args.no_git_status,
                 args_api=args.api,
+                inherit_auto_explicit=(eff_prov != prov),
             )
             if target_cfg_path:
                 p_cfg = dataclasses.replace(p_cfg, config_path=target_cfg_path)
@@ -816,8 +836,16 @@ def main(argv: list[str] | None = None) -> int:
             p_snap = p_tracker.sync_session(match=snap.match)
             assert p_snap is not None
 
-            ref = create_refiner(p_cfg, creds, env=env, runtime_dir=prov_rt)
-            eff_model = p_cfg.refiner.effective_model(prov) if prov != "off" else "-"
+            p_codex_st = resolve_codex_cli_status(p_cfg, env)
+            eff_ref_prov = select_refiner_provider(
+                p_cfg, creds, env, codex_cli_status=p_codex_st
+            )
+            ref = create_refiner(
+                p_cfg, creds, env=env, runtime_dir=prov_rt, resolved_provider=eff_ref_prov
+            )
+            eff_model = p_cfg.refiner.effective_model(eff_ref_prov) if eff_ref_prov != "off" else "-"
+            observed_model = ""
+            observed_fallback_model = ""
             round_rows: list[str] = []
             io_rows: list[str] = []
             warm_latencies: list[int] = []
@@ -848,6 +876,11 @@ def main(argv: list[str] | None = None) -> int:
                         tracker=p_tracker,
                         vocabulary_hints=vocab_hints,
                     )
+                    if res.model:
+                        if not res.used_fallback and not observed_model:
+                            observed_model = res.model
+                        elif not observed_fallback_model:
+                            observed_fallback_model = res.model
                     flags = _evaluate_fidelity(probe, res)
                     if not flags:
                         pass_count += 1
@@ -885,6 +918,9 @@ def main(argv: list[str] | None = None) -> int:
                     io_rows.append(f"| {probe['id']} (`{probe['name']}`) | {safe_draft} | {safe_out} | {status_str} |")
             finally:
                 ref.close()
+
+            if observed_model or observed_fallback_model:
+                eff_model = observed_model or observed_fallback_model
 
             warm_p50 = f"{int(round(statistics.median(warm_latencies)))}" if warm_latencies else "-"
             warm_avg = f"{int(round(statistics.mean(warm_latencies)))}" if warm_latencies else "-"

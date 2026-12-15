@@ -10,6 +10,7 @@ from .cli_common import (
     _KV_LABEL_WIDTH,
     _format_agy_opt_in_tip,
     _format_auth_login_cmd,
+    _format_codex_cli_upgrade_tip,
     _format_pipeline_rows,
     _is_personal_hotwords_target,
     _json_dumps_stdout,
@@ -47,10 +48,10 @@ def _render_init_config_toml(
         '# Thinking budget: "" (recommended low-latency default: "none") | "default" | "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max"\n'
         '# effort = ""\n\n'
         "[refiner]\n"
-        '# "auto" prefers signed-in ChatGPT OAuth (`agent-voice-input auth login`), then configured API keys (openrouter -> deepseek -> dashscope -> gemini -> ...), or falls back to "off"\n'
+        '# "auto" prefers signed-in ChatGPT OAuth (`agent-voice-input auth login`), then a ChatGPT-signed-in local Codex CLI (`codex-cli`), then configured API keys (openrouter -> deepseek -> dashscope -> gemini -> ...), or falls back to "off"\n'
         '# To reuse a local Antigravity CLI (`agy`) login instead, set provider = "agy" explicitly (excluded from "auto" because OS-keyring login/billing mode cannot be verified offline)\n'
         f'provider = "{refiner_provider}"\n\n'
-        '# Thinking budget: "" (recommended default: "none" for gpt-6-luna on chatgpt/openai and non-reasoning providers; "low" for other chatgpt/openai models, agy, and openrouter) | "default" | "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max"\n'
+        '# Thinking budget: "" (recommended default: "none" for gpt-6-luna on chatgpt/openai and non-reasoning providers; "low" for codex-cli, other chatgpt/openai models, agy, and openrouter) | "default" | "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max"\n'
         '# effort = ""\n\n'
         "[archive]\n"
         "# Optional local dictation history under ~/.agent-voice-input/ (0700 dirs, 0600 files; both off by default)\n"
@@ -105,7 +106,8 @@ _INIT_ENV_TEMPLATE = """\
 
 # === Stage 2 Only: Optional Refiner (pair with a Stage 1 key above) ===
 # Note: Setting ONLY a Stage 2 key below cannot transcribe speech on its own.
-# Official ChatGPT OAuth (`agent-voice-input auth login`, auto-preferred once signed in)
+# Official ChatGPT OAuth (`agent-voice-input auth login`, auto-preferred once signed in),
+# a ChatGPT-signed-in local Codex CLI (`codex-cli`, auto-detected when OAuth is not set),
 # or Antigravity CLI (`refiner.provider = "agy"`) can also drive Stage 2 refinement when
 # paired with Stage 1 ASR.
 
@@ -279,6 +281,19 @@ def _format_init_unready_refiner_row(
     if ref_info.get("ready") is False:
         if r_prov == "agy":
             return _kv_line("Refiner", f"{base} (agy CLI not found)")
+        if r_prov == "codex-cli":
+            c_st = str(ref_info.get("codex_cli_state") or "").strip().lower()
+            if c_st == "missing_cli":
+                detail = "codex CLI not found; install Codex CLI, run 'agent-voice-input auth login', or switch [refiner].provider"
+            elif c_st == "not_logged_in":
+                detail = "not logged in; run 'codex login' (ChatGPT subscription) or 'agent-voice-input auth login'"
+            elif c_st == "other_auth":
+                detail = "Codex CLI uses API key, not ChatGPT subscription; run 'codex login' (ChatGPT) or 'agent-voice-input auth login'"
+            elif c_st == "skipped":
+                detail = "probe skipped in isolated env"
+            else:
+                detail = "status probe failed; check 'codex login status' or run 'agent-voice-input auth login'"
+            return _kv_line("Refiner", f"{base} ({detail})")
         if r_prov == "chatgpt":
             status_cat = str(ref_info.get("status_category") or "").strip().lower()
             auth_st = str(ref_info.get("auth_status") or "").strip().lower()
@@ -317,6 +332,8 @@ def _format_init_unready_refiner_row(
     src_note = ""
     if r_prov == "agy":
         src_note = "local agy CLI login"
+    elif r_prov == "codex-cli":
+        src_note = "local codex CLI login"
     elif cfg.refiner.api_key_env.strip():
         src_note = (
             creds.refiner_custom.source_env
@@ -812,6 +829,7 @@ def _cmd_init(
         detect_legacy_config_migration_hint,
         ensure_app_dir,
         explain_pipeline_selection,
+        inspect_chatgpt_oauth_status,
         load_config,
         load_env_files,
         normalize_asr_provider,
@@ -1077,8 +1095,14 @@ def _cmd_init(
             )
             print(_kv_line("Warning", clt_msg))
 
+    from .refiner_codex_cli import resolve_codex_cli_status
+
     creds = resolve_credentials(eff_cfg, eff_env)
-    pipe = explain_pipeline_selection(eff_cfg, creds, eff_env)
+    oauth_st = inspect_chatgpt_oauth_status(eff_env)
+    codex_cli_st = resolve_codex_cli_status(eff_cfg, eff_env, oauth_st)
+    pipe = explain_pipeline_selection(
+        eff_cfg, creds, eff_env, oauth_status=oauth_st, codex_cli_status=codex_cli_st
+    )
     ph_state = _resolve_placeholder_state(eff_cfg, eff_env, creds, pipe)
     inv_state = _resolve_invalid_credential_state(eff_cfg, eff_env, creds, pipe)
     for ph_key, ph_path in ph_state.hits:
@@ -1103,6 +1127,7 @@ def _cmd_init(
     if ph_state.refiner_key or inv_state.refiner_key:
         pipe["refiner"]["ready"] = False
     asr_ready = bool(pipe["asr"]["ready"])
+    codex_tip = _format_codex_cli_upgrade_tip(pipe, cfg=eff_cfg, env=eff_env)
     agy_tip = _format_agy_opt_in_tip(pipe, cfg=eff_cfg, env=eff_env)
 
     cfg_flag = f" --config {shlex.quote(cli_cfg_str)}" if cli_cfg_str else ""
@@ -1136,6 +1161,8 @@ def _cmd_init(
                     f"No need to edit {cred_target_label} unless you want a different provider.",
                 )
             )
+        if codex_tip:
+            print(_kv_line("Tip", codex_tip))
         if agy_tip:
             print(_kv_line("Tip", agy_tip))
         print(
@@ -1156,6 +1183,8 @@ def _cmd_init(
             )
         if ref_row := _format_init_unready_refiner_row(pipe, cfg=eff_cfg, creds=creds):
             print(ref_row)
+        if codex_tip:
+            print(_kv_line("Tip", codex_tip))
         if agy_tip:
             print(_kv_line("Tip", agy_tip))
         pad = " " * _KV_LABEL_WIDTH

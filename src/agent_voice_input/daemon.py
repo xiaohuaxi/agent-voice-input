@@ -47,6 +47,7 @@ from .config import (
     explain_pipeline_selection,
     find_invalid_credential_reason,
     format_archive_status_dict,
+    format_pipeline_summary,
     compute_config_signature,
     get_runtime_dir,
     inspect_chatgpt_oauth_status,
@@ -167,6 +168,7 @@ from .platform_linux import LinuxPlatform, validate_linux_desktop_session
 from .platform_macos import MacOSPlatform
 from .platform_wsl import WslPlatform, is_wsl
 from .refiner import create_refiner
+from .refiner_codex_cli import resolve_codex_cli_status
 from .refiner_core import BaseRefiner, RefinerResult, make_oauth_http_request_fn
 from .session_ctx import SessionTracker
 from .session_model import SessionSnapshot
@@ -474,6 +476,7 @@ class VoiceInputDaemon:
         self._oauth_stat_sig: tuple[int, ...] | object | None = None
         init_oauth_st: dict[str, Any] | None = None
         init_oauth_snap: tuple[str, str, str, bool, bool, bool] | None = None
+        init_codex_st: dict[str, Any] | None = None
         self._oauth_snapshot: tuple[str, str, str, bool, bool, bool] | None = None
         self._general_history_identity_mismatch: bool = False
         self.build_id: str = compute_package_build_id()
@@ -483,8 +486,13 @@ class VoiceInputDaemon:
         if not self._owns_refiner:
             if need_oauth_inspect:
                 init_oauth_st, init_oauth_snap = self._inspect_oauth_state()
+            init_codex_st = resolve_codex_cli_status(cfg, ref_env, init_oauth_st)
             self.resolved_refiner_provider = select_refiner_provider(
-                cfg, self.creds, ref_env, oauth_status=init_oauth_st
+                cfg,
+                self.creds,
+                ref_env,
+                oauth_status=init_oauth_st,
+                codex_cli_status=init_codex_st,
             )
             self.refiner = refiner  # type: ignore[assignment]
             if self.resolved_refiner_provider == "chatgpt":
@@ -504,8 +512,13 @@ class VoiceInputDaemon:
                     self._oauth_snapshot = (
                         init_oauth_snap if self._oauth_hot_reload_enabled else None
                     )
+                    init_codex_st = resolve_codex_cli_status(cfg, ref_env, init_oauth_st)
                     self.resolved_refiner_provider = select_refiner_provider(
-                        cfg, self.creds, ref_env, oauth_status=init_oauth_st
+                        cfg,
+                        self.creds,
+                        ref_env,
+                        oauth_status=init_oauth_st,
+                        codex_cli_status=init_codex_st,
                     )
                     if self.resolved_refiner_provider == "chatgpt" and self._oauth_snapshot is None:
                         self._oauth_snapshot = init_oauth_snap
@@ -609,6 +622,7 @@ class VoiceInputDaemon:
                 self.creds,
                 ref_env,
                 oauth_status=init_oauth_st,
+                codex_cli_status=init_codex_st,
                 resolved_refiner_provider=self.resolved_refiner_provider,
             )
             self.active_pipeline["refiner"]["provider"] = self.resolved_refiner_provider
@@ -771,6 +785,33 @@ class VoiceInputDaemon:
     def _snapshot_oauth_state(self) -> tuple[str, str, str, bool, bool, bool]:
         _, snap = self._inspect_oauth_state()
         return snap
+
+    def _mark_codex_cli_pipeline_ready(self, refiner: BaseRefiner, actual_model: str) -> None:
+        """Refresh ``active_pipeline['refiner']`` and ``summary`` after a live ``codex-cli`` handshake/refine succeeds."""
+        with self._lock:
+            if self.refiner is not refiner or not isinstance(self.active_pipeline, dict):
+                return
+            ref_info = self.active_pipeline.get("refiner")
+            if not isinstance(ref_info, Mapping) or ref_info.get("provider") != "codex-cli":
+                return
+            cur_ready = bool(ref_info.get("ready"))
+            cur_state = str(ref_info.get("codex_cli_state") or "").strip().lower()
+            cur_model = str(ref_info.get("model") or "").strip()
+            new_model = (actual_model or "").strip() or cur_model
+            if cur_ready and cur_state == "chatgpt" and new_model == cur_model:
+                return
+            updated_ref = dict(ref_info)
+            updated_ref["ready"] = True
+            updated_ref["codex_cli_state"] = "chatgpt"
+            if new_model:
+                updated_ref["model"] = new_model
+            if not cur_ready or cur_state != "chatgpt":
+                updated_ref["reason"] = "codex-cli ready (verified via app-server handshake)"
+            asr_info = self.active_pipeline.get("asr")
+            new_pipeline = {**self.active_pipeline, "refiner": updated_ref}
+            if isinstance(asr_info, Mapping):
+                new_pipeline["summary"] = format_pipeline_summary(asr_info, updated_ref)
+            self.active_pipeline = new_pipeline
 
     @staticmethod
     def _actual_refiner_provider(ref: BaseRefiner | None) -> str:
@@ -944,14 +985,22 @@ class VoiceInputDaemon:
                                 self._oauth_snapshot = new_snap
                             return False
 
+                    new_codex_st = resolve_codex_cli_status(
+                        self.cfg, self._refiner_env, new_oauth_st
+                    )
                     new_prov = select_refiner_provider(
-                        self.cfg, self.creds, self._refiner_env, oauth_status=new_oauth_st
+                        self.cfg,
+                        self.creds,
+                        self._refiner_env,
+                        oauth_status=new_oauth_st,
+                        codex_cli_status=new_codex_st,
                     )
                     new_pipeline = explain_pipeline_selection(
                         self.cfg,
                         self.creds,
                         self._refiner_env,
                         oauth_status=new_oauth_st,
+                        codex_cli_status=new_codex_st,
                         resolved_refiner_provider=new_prov,
                     )
                     if actual_asr := str(getattr(self.asr_provider, "provider_name", "") or "").strip():
@@ -990,60 +1039,86 @@ class VoiceInputDaemon:
                     or (new_prov is None and cur_prov not in ("off", "chatgpt"))
                 )
                 if not lock_chatgpt:
-                    self._log_info(f"oauth hot-reload skipped: {safe_err}")
-                    return False
-                disabled_reason = safe_err
-                new_prov = "chatgpt"
-                if isinstance(exc, ConfigError):
-                    status_cat = "config_conflict"
-                    auth_st = "config_conflict"
-                    perms_ok = True
-                    has_scope = False
-                elif isinstance(exc, OAuthStorageError) or (
-                    new_snap is not None and (new_snap[5] or new_snap[2] == "corrupted")
-                ):
-                    status_cat = "corrupted"
-                    auth_st = "corrupted"
-                    perms_ok = False
-                    has_scope = False
-                elif new_snap is not None and not new_snap[4]:
-                    status_cat = "permissions_error"
-                    auth_st = new_snap[2]
-                    perms_ok = False
-                    has_scope = bool(new_snap[3])
-                elif new_snap is not None and new_snap[2] == "connected" and not new_snap[3]:
-                    status_cat = "missing_scope"
-                    auth_st = "connected"
-                    perms_ok = True
-                    has_scope = False
-                elif new_snap is not None and new_snap[2] == "reauth_required":
-                    status_cat = "reauth_required"
-                    auth_st = "reauth_required"
-                    perms_ok = True
-                    has_scope = bool(new_snap[3])
-                else:
-                    status_cat = "not_logged_in"
-                    auth_st = new_snap[2] if new_snap is not None else "not_configured"
-                    perms_ok = bool(new_snap[4]) if new_snap is not None else True
-                    has_scope = bool(new_snap[3]) if new_snap is not None else False
-                with self._lock:
-                    asr_pipe_copy = dict(self.active_pipeline.get("asr") or {})
-                new_pipeline = {
-                    "asr": asr_pipe_copy,
-                    "refiner": {
-                        "provider": "chatgpt",
-                        "model": "",
-                        "ready": False,
-                        "bypassed": False,
-                        "reason": safe_err,
-                        "status_category": status_cat,
-                        "auth_status": auth_st,
-                        "permissions_ok": perms_ok,
-                        "has_required_scope": has_scope,
-                        "corrupted": status_cat == "corrupted",
-                    },
-                }
-                new_refiner = _UnavailableRefiner("chatgpt", safe_err, status_category=status_cat)
+                    if new_prov == "codex-cli":
+                        disabled_reason = safe_err
+                        status_cat = (
+                            "config_conflict"
+                            if isinstance(exc, ConfigError)
+                            else "unavailable"
+                        )
+                        with self._lock:
+                            asr_pipe_copy = dict(self.active_pipeline.get("asr") or {})
+                        new_pipeline = {
+                            "asr": asr_pipe_copy,
+                            "refiner": {
+                                "provider": "codex-cli",
+                                "model": "",
+                                "ready": False,
+                                "bypassed": False,
+                                "reason": safe_err,
+                                "codex_cli_state": "error",
+                                "status_category": status_cat,
+                            },
+                        }
+                        new_refiner = _UnavailableRefiner(
+                            "codex-cli", safe_err, status_category=status_cat
+                        )
+                    else:
+                        self._log_info(f"oauth hot-reload skipped: {safe_err}")
+                        return False
+                if lock_chatgpt:
+                    disabled_reason = safe_err
+                    new_prov = "chatgpt"
+                    if isinstance(exc, ConfigError):
+                        status_cat = "config_conflict"
+                        auth_st = "config_conflict"
+                        perms_ok = True
+                        has_scope = False
+                    elif isinstance(exc, OAuthStorageError) or (
+                        new_snap is not None and (new_snap[5] or new_snap[2] == "corrupted")
+                    ):
+                        status_cat = "corrupted"
+                        auth_st = "corrupted"
+                        perms_ok = False
+                        has_scope = False
+                    elif new_snap is not None and not new_snap[4]:
+                        status_cat = "permissions_error"
+                        auth_st = new_snap[2]
+                        perms_ok = False
+                        has_scope = bool(new_snap[3])
+                    elif new_snap is not None and new_snap[2] == "connected" and not new_snap[3]:
+                        status_cat = "missing_scope"
+                        auth_st = "connected"
+                        perms_ok = True
+                        has_scope = False
+                    elif new_snap is not None and new_snap[2] == "reauth_required":
+                        status_cat = "reauth_required"
+                        auth_st = "reauth_required"
+                        perms_ok = True
+                        has_scope = bool(new_snap[3])
+                    else:
+                        status_cat = "not_logged_in"
+                        auth_st = new_snap[2] if new_snap is not None else "not_configured"
+                        perms_ok = bool(new_snap[4]) if new_snap is not None else True
+                        has_scope = bool(new_snap[3]) if new_snap is not None else False
+                    with self._lock:
+                        asr_pipe_copy = dict(self.active_pipeline.get("asr") or {})
+                    new_pipeline = {
+                        "asr": asr_pipe_copy,
+                        "refiner": {
+                            "provider": "chatgpt",
+                            "model": "",
+                            "ready": False,
+                            "bypassed": False,
+                            "reason": safe_err,
+                            "status_category": status_cat,
+                            "auth_status": auth_st,
+                            "permissions_ok": perms_ok,
+                            "has_required_scope": has_scope,
+                            "corrupted": status_cat == "corrupted",
+                        },
+                    }
+                    new_refiner = _UnavailableRefiner("chatgpt", safe_err, status_category=status_cat)
                 if saw_drift:
                     oauth_drifted = True
                 elif new_snap is not None:
@@ -4285,6 +4360,13 @@ class VoiceInputDaemon:
                     if rsn := reason_fn():
                         raise OperationCancelled(rsn) from None
                     run_exc = exc
+                else:
+                    if (
+                        stage2_ref_res is not None
+                        and not stage2_ref_res.used_fallback
+                        and stage2_ref_res.provider == "codex-cli"
+                    ):
+                        self._mark_codex_cli_pipeline_ready(utt_refiner, stage2_ref_res.model)
 
             # 4. Ordered commit gate on self._commit_cv (reusing self._lock)
             with self._commit_cv:

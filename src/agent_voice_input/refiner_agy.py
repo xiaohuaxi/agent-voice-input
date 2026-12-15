@@ -25,7 +25,6 @@ from ._vendor.py_zerokit import atomic_io as _zerokit_atomic_io
 from ._remote_probe import (
     PRIOR_SESSION_PREFIX,
     PRIOR_SESSION_SUFFIX,
-    SESSION_REF_HEADER_BODY,
     SESSION_REF_SUFFIX,
 )
 from .cancel import CancelToken, combine_cancel_check as _combine_cancel_check
@@ -49,7 +48,7 @@ from .refiner_core import (
     PERSONAL_DICTATION_SUFFIX,
     RefinerResult,
     _RefinerAttemptError,
-    _agy_group_alive,
+    _SESSION_REF_PREFIX,
     _cancel_fallback_kind,
     _fallback_result,
     _is_vocab_hints_block,
@@ -57,12 +56,14 @@ from .refiner_core import (
     _ms,
     _run_refiner_retry_loop,
     _unpack,
+    acquire_lock_until,
     build_final_refiner_block,
     build_refiner_request_blocks,
+    compute_context_delta,
     effective_refiner_timeout_sec,
-    format_personal_dictation_chunk,
-    format_session_reference_chunk,
+    extract_appendable_ref_body,
     resolve_refiner_prompt,
+    stop_process_group,
 )
 from .session_ctx import SessionTracker
 
@@ -156,7 +157,7 @@ _AGY_GENERAL_GLOBAL_THREAD_KEY = "avi-general:global"
 
 # 60 min idle TTL avoids frequent cold-boot stalls across work/thinking gaps; sleep/shutdown/errors still stop worker immediately.
 _AGY_IDLE_TTL_SEC: float = 3600.0
-_AGY_SESSION_REF_PREFIX = f'<session_reference_log read_only="true">\n{SESSION_REF_HEADER_BODY}'
+_AGY_SESSION_REF_PREFIX = _SESSION_REF_PREFIX
 
 
 def _agy_head_cut_reference_block(block: str, max_bytes: int) -> str:
@@ -329,73 +330,8 @@ def _agy_should_probe_session_list(init_res: Mapping[str, Any]) -> bool:
     return True
 
 
-def _extract_appendable_ref_body(block: str) -> tuple[str, str] | None:
-    for kind, prefix, suffix in (
-        ("session", _AGY_SESSION_REF_PREFIX, SESSION_REF_SUFFIX),
-        ("personal", PERSONAL_DICTATION_PREFIX, PERSONAL_DICTATION_SUFFIX),
-    ):
-        if (
-            block.startswith(prefix)
-            and block.endswith(suffix)
-            and len(block) >= len(prefix) + len(suffix)
-        ):
-            return kind, block[len(prefix) : len(block) - len(suffix)]
-    return None
-
-
-def _compute_agy_context_delta(
-    prev_blocks: tuple[str, ...], cur_blocks: Sequence[str]
-) -> tuple[bool, list[str]]:
-    """Return ``(can_resume, delta_blocks)`` for stateful AGY conversation continuation.
-
-    Sealed prefix blocks (including any leading ``<vocabulary_hints>``,
-    ``<prior_session_reference>``, and sealed chunks) must match byte-for-byte; only
-    the previously sent trailing ``<session_reference_log>`` or ``<personal_dictation_log>``
-    chunk may grow append-only at a newline boundary (plus any newly opened chunks after it).
-    """
-    prev_has_vocab = bool(prev_blocks and _is_vocab_hints_block(prev_blocks[0]))
-    cur_has_vocab = bool(cur_blocks and _is_vocab_hints_block(cur_blocks[0]))
-    if cur_has_vocab and not prev_has_vocab:
-        return False, []
-    n_prev = len(prev_blocks)
-    if n_prev == 0:
-        return True, list(cur_blocks)
-    if len(cur_blocks) < n_prev:
-        return False, []
-    if tuple(cur_blocks[: n_prev - 1]) != prev_blocks[:-1]:
-        return False, []
-
-    prev_last = prev_blocks[-1]
-    cur_same = cur_blocks[n_prev - 1]
-    if cur_same == prev_last:
-        return True, list(cur_blocks[n_prev:])
-
-    prev_pair = _extract_appendable_ref_body(prev_last)
-    cur_pair = _extract_appendable_ref_body(cur_same)
-    if (
-        prev_pair is None
-        or cur_pair is None
-        or prev_pair[0] != cur_pair[0]
-        or not cur_pair[1].startswith(prev_pair[1])
-    ):
-        return False, []
-
-    kind, prev_body = prev_pair
-    cur_body = cur_pair[1]
-    tail_added = cur_body[len(prev_body) :]
-    if not tail_added.startswith("\n"):
-        return False, []
-
-    delta: list[str] = []
-    formatted_tail = (
-        format_session_reference_chunk(tail_added)
-        if kind == "session"
-        else format_personal_dictation_chunk(tail_added)
-    )
-    if formatted_tail:
-        delta.append(formatted_tail)
-    delta.extend(cur_blocks[n_prev:])
-    return True, delta
+_extract_appendable_ref_body = extract_appendable_ref_body
+_compute_agy_context_delta = compute_context_delta
 
 
 class _AgyRpcError(RuntimeError):
@@ -626,40 +562,7 @@ def _agy_safe_stderr_summary(stderr_text: str) -> str:
     return ", ".join(parts)
 
 
-def _agy_stop_process_group(proc: subprocess.Popen[str], *, fast: bool = False) -> None:
-    pgid = proc.pid
-    if not fast and proc.poll() is None:
-        try:
-            if proc.stdin is not None and not proc.stdin.closed:
-                proc.stdin.close()
-        except OSError:
-            pass
-        grace_dl = time.monotonic() + 0.3
-        while time.monotonic() < grace_dl:
-            if proc.poll() is not None and not _agy_group_alive(pgid):
-                break
-            time.sleep(0.02)
-    stages = (
-        ((signal.SIGTERM, 0.15), (signal.SIGKILL, 1.0))
-        if fast
-        else ((signal.SIGINT, 0.3), (signal.SIGTERM, 0.5), (signal.SIGKILL, 1.0))
-    )
-    for sig, wait_s in stages:
-        if proc.poll() is not None and not _agy_group_alive(pgid):
-            break
-        try:
-            os.killpg(pgid, sig)
-        except (ProcessLookupError, PermissionError):
-            pass
-        dl = time.monotonic() + wait_s
-        while time.monotonic() < dl:
-            if proc.poll() is not None and not _agy_group_alive(pgid):
-                break
-            time.sleep(0.02)
-    try:
-        proc.wait(timeout=1.0)
-    except subprocess.TimeoutExpired:  # pragma: no cover - unkillable D-state process
-        pass
+_agy_stop_process_group = stop_process_group
 
 
 def _agy_close_pipes(proc: subprocess.Popen[str]) -> None:
@@ -671,26 +574,7 @@ def _agy_close_pipes(proc: subprocess.Popen[str]) -> None:
                 pass
 
 
-def _agy_acquire_lock_until(
-    lock: threading.Lock,
-    deadline: float,
-    clock_fn: Callable[[], float],
-    is_aborted: Callable[[], bool],
-) -> str:
-    """Acquire ``lock`` within ``deadline``; returns ``""``, ``"timeout"``, or ``"cancelled"``."""
-    while True:
-        if is_aborted():
-            return "cancelled"
-        rem = deadline - clock_fn()
-        if rem <= 0:
-            return "timeout"
-        if lock.acquire(timeout=min(0.05, max(0.0, rem))):
-            if is_aborted():
-                lock.release()
-                return "cancelled"
-            return ""
-        if is_aborted():
-            return "cancelled"
+_agy_acquire_lock_until = acquire_lock_until
 
 
 class _AgyWorker:

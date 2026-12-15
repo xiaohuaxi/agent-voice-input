@@ -13,7 +13,7 @@ if str(_SRC_ROOT) not in sys.path:
 from agent_voice_input import __version__  # noqa: E402
 from agent_voice_input.asr_providers import AsrResult, create_asr_provider  # noqa: E402
 from agent_voice_input.audio_proc import _write_temp_0600, list_saved_recordings, process_wav  # noqa: E402
-from agent_voice_input.config import DEFAULT_ASR_BASE_URLS, ensure_secure_dir, expand_user_path, get_runtime_dir, load_config, normalize_asr_provider, normalize_refiner_provider, redact_secrets, resolve_archive_audio_dir, resolve_credentials, select_asr_provider  # noqa: E402
+from agent_voice_input.config import DEFAULT_ASR_BASE_URLS, ensure_secure_dir, expand_user_path, get_runtime_dir, load_config, normalize_asr_provider, normalize_refiner_provider, redact_secrets, resolve_archive_audio_dir, resolve_credentials, select_asr_provider, select_refiner_provider  # noqa: E402
 from agent_voice_input.control_ipc import parse_diag_ts, read_diag_history  # noqa: E402
 from agent_voice_input.daemon_pipeline import _may_run_stage2_refiner, _transcribe_wav_chunks  # noqa: E402
 from agent_voice_input.hotwords import (  # noqa: E402
@@ -28,6 +28,7 @@ from agent_voice_input.hotwords_budget import (  # noqa: E402
     resolve_hotwords_quota_spec,
 )
 from agent_voice_input.refiner import create_refiner  # noqa: E402
+from agent_voice_input.refiner_codex_cli import resolve_codex_cli_status  # noqa: E402
 from agent_voice_input.refiner_core import attach_single_hop_context  # noqa: E402
 from agent_voice_input._remote_probe import (  # noqa: E402
     _clean_agy_record,
@@ -653,7 +654,9 @@ def main(argv: list[str] | None = None) -> int:
         iso_rt, trunc_dir = ensure_secure_dir(Path(td) / "rt"), ensure_secure_dir(Path(td) / "rt" / "trunc")
         iso_env = {**env, "AGENT_VOICE_INPUT_RUNTIME_DIR": str(iso_rt)}
         tracker = SessionTracker(home_dir=home, runtime_dir=iso_rt, proc_root=iso_rt / "no_proc", env=iso_env)
-        eff_ref = create_refiner(cfg, creds, env=iso_env, runtime_dir=iso_rt)
+        codex_cli_st = resolve_codex_cli_status(cfg, iso_env)
+        eff_ref_prov = select_refiner_provider(cfg, creds, iso_env, codex_cli_status=codex_cli_st)
+        eff_ref = create_refiner(cfg, creds, env=iso_env, runtime_dir=iso_rt, resolved_provider=eff_ref_prov)
         if asr_from_map is not None and asr_from_doc is not None:
             af_meta = asr_from_doc.get("meta") if isinstance(asr_from_doc.get("meta"), Mapping) else {}
             asr_prov = str(af_meta.get("asr_provider") or "frozen")
@@ -664,6 +667,8 @@ def main(argv: list[str] | None = None) -> int:
             asr_prov = select_asr_provider(cfg, creds)
             asr_mod = cfg.asr.effective_model(asr_prov)
         seen_warm, samples_out = set(), []
+        observed_ref_model = ""
+        observed_ref_fallback_model = ""
         try:
             total_n = len(prepared)
             for idx_n, (p, rec_sha1, mtime, gate) in enumerate(prepared, 1):
@@ -804,6 +809,11 @@ def main(argv: list[str] | None = None) -> int:
                     seen_warm.add(eff_skey)
                 final_txt = ref_res.text.strip() or asr_res.text.strip()
                 is_passthrough = ref_res.used_fallback == "single_hop_passthrough"
+                if not is_passthrough and ref_res.model:
+                    if not ref_res.used_fallback and not observed_ref_model:
+                        observed_ref_model = ref_res.model
+                    elif not observed_ref_fallback_model:
+                        observed_ref_fallback_model = ref_res.model
                 metric_draft = "" if is_passthrough else asr_res.text.strip()
                 e2e_val = int(asr_res.latency_ms) + int(prep_ms) + int(ref_res.latency_ms)
                 refine_init_total = int(prep_ms) + int(ref_res.init_ms)
@@ -827,6 +837,7 @@ def main(argv: list[str] | None = None) -> int:
                     "input_tokens": in_t, "cached_input_tokens": c_t, "output_tokens": ref_res.output_tokens, "reasoning_tokens": ref_res.reasoning_tokens,
                     "audio_tokens": aud_t,
                     "cache_hit_pct": hit_pct, "used_fallback": redact_fn(ref_res.used_fallback),
+                    "refiner_model": "" if is_passthrough else str(ref_res.model or ""),
                     "session_hotwords": [redact_fn(w) for w in (snap.hotwords[:40] if snap else ())],
                     **evaluate_sample_metrics(metric_draft, final_txt, session_hotwords=snap.hotwords if snap else (), used_fallback=ref_res.used_fallback),
                     "asr_draft": redact_fn(metric_draft), "refined_text": redact_fn(final_txt), "submitted_user_ref": redact_fn(submitted_ref),
@@ -851,9 +862,9 @@ def main(argv: list[str] | None = None) -> int:
         "asr_effort": cfg.asr.effective_effort(asr_prov),
         "asr_resource_id": cfg.asr.doubao_resource_id,
         "asr_doubao_mode": cfg.asr.doubao_mode,
-        "refiner_provider": cfg.refiner.provider,
-        "refiner_model": cfg.refiner.effective_model(cfg.refiner.provider),
-        "refiner_effort": cfg.refiner.effective_effort(cfg.refiner.provider),
+        "refiner_provider": eff_ref_prov,
+        "refiner_model": observed_ref_model or observed_ref_fallback_model or cfg.refiner.effective_model(eff_ref_prov),
+        "refiner_effort": cfg.refiner.effective_effort(eff_ref_prov),
         "context_max_chars": cfg.refiner.context_max_chars,
     }
     if manifest_tag:

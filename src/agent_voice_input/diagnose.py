@@ -27,6 +27,7 @@ from .config import (
     Config,
     explain_pipeline_selection,
     get_runtime_dir,
+    inspect_chatgpt_oauth_status,
     redact_secrets,
     resolve_credentials,
 )
@@ -526,11 +527,16 @@ def collect_live_diagnostics(
         records = read_diag_history(rt_dir, limit=last_n)
 
     drift = describe_daemon_drift(status_obj) if daemon_online else None
-    pipeline = (
-        status_obj.get("pipeline")
-        if isinstance(status_obj.get("pipeline"), Mapping)
-        else explain_pipeline_selection(cfg, creds, env)
-    )
+    if isinstance(status_obj.get("pipeline"), Mapping):
+        pipeline = status_obj.get("pipeline")
+    else:
+        from .refiner_codex_cli import resolve_codex_cli_status
+
+        diag_oauth_st = inspect_chatgpt_oauth_status(env)
+        diag_codex_st = resolve_codex_cli_status(cfg, env, diag_oauth_st)
+        pipeline = explain_pipeline_selection(
+            cfg, creds, env, oauth_status=diag_oauth_st, codex_cli_status=diag_codex_st
+        )
 
     sess_meta: dict[str, Any] = {"matched": False}
     try:

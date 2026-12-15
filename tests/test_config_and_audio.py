@@ -1113,7 +1113,7 @@ class ConfigAndCredentialsTests(unittest.TestCase):
         )
         self.assertEqual(
             VALID_REFINER_PROVIDERS,
-            frozenset({"auto", "chatgpt", "agy", "deepseek", "dashscope", "volcengine", "openrouter", "gemini", "openai", "groq", "siliconflow", "openai-compatible", "off"}),
+            frozenset({"auto", "chatgpt", "codex-cli", "agy", "deepseek", "dashscope", "volcengine", "openrouter", "gemini", "openai", "groq", "siliconflow", "openai-compatible", "off"}),
         )
         self.assertEqual(VALID_ASR_APIS, frozenset({"auto", "audio-transcriptions", "chat-completions"}))
         self.assertEqual(
@@ -1161,6 +1161,7 @@ class ConfigAndCredentialsTests(unittest.TestCase):
         self.assertEqual(DEFAULT_ASR_MODELS["openai-compatible"], "gpt-4o-mini-transcribe")
 
         self.assertEqual(DEFAULT_REFINER_MODELS["chatgpt"], "gpt-6-luna")
+        self.assertEqual(DEFAULT_REFINER_MODELS["codex-cli"], "gpt-6.2-sol")
         self.assertEqual(DEFAULT_REFINER_MODELS["agy"], "gemini-4-hydrogen")
         self.assertEqual(DEFAULT_REFINER_MODELS["deepseek"], "deepseek-flash")
         self.assertEqual(DEFAULT_REFINER_MODELS["dashscope"], "qwen3.8-flash")
@@ -1173,10 +1174,11 @@ class ConfigAndCredentialsTests(unittest.TestCase):
 
         self.assertEqual(
             DEFAULT_REFINER_EFFORTS,
-            {"chatgpt": "low", "agy": "low", "openai": "low", "openrouter": "low"},
+            {"chatgpt": "low", "codex-cli": "low", "agy": "low", "openai": "low", "openrouter": "low"},
         )
         self.assertEqual(RefinerConfig(provider="chatgpt").effort, "none")
         self.assertEqual(RefinerConfig(provider="codex").effort, "none")
+        self.assertEqual(RefinerConfig(provider="codex-cli").effort, "low")
         self.assertEqual(RefinerConfig(provider="openai").effort, "none")
         self.assertEqual(RefinerConfig(provider="chatgpt", model="gpt-5.4-mini").effort, "low")
         self.assertEqual(RefinerConfig(provider="openai", model="gpt-5.4-mini").effort, "low")

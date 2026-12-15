@@ -12,6 +12,7 @@ from .cli_common import (
     _format_agy_opt_in_tip,
     _format_auth_login_cmd,
     _format_cli_config_flag,
+    _format_codex_cli_upgrade_tip,
     _inspect_hotwords_path_info,
     _is_doubao_single_header_auth,
     _json_dumps_stdout,
@@ -307,6 +308,7 @@ class _DoctorState:
     eff_ref_model: str = ""
     eff_ref_url: str = ""
     ref_ping_needed: bool = False
+    codex_cli_status: dict[str, Any] | None = None
     pipeline: dict[str, Any] = dataclasses.field(default_factory=dict)
     ping_results: dict[str, dict[str, Any]] = dataclasses.field(default_factory=dict)
     hooks_report: dict[str, Any] = dataclasses.field(default_factory=dict)
@@ -1060,6 +1062,8 @@ def _sync_doctor_pipeline_placeholders(st: _DoctorState) -> None:
 
 def _emit_doctor_pipeline(st: _DoctorState) -> None:
     _sync_doctor_pipeline_placeholders(st)
+    if codex_tip := _format_codex_cli_upgrade_tip(st.pipeline, cfg=st.cfg, env=st.env):
+        st.emit(f"[refiner]   NOTE {codex_tip}")
     if agy_tip := _format_agy_opt_in_tip(st.pipeline, cfg=st.cfg, env=st.env):
         st.emit(f"[refiner]   NOTE {agy_tip}")
     _rebuild_doctor_pipeline_summary(st.pipeline)
@@ -1495,10 +1499,24 @@ def _doctor_check_refiner(st: _DoctorState) -> None:
         _emit_doctor_pipeline(st)
         return
     if raw_ref_prov == "auto" and st.resolved_ref_prov == "off":
-        st.emit(
-            "[refiner]   WARN auto -> off (no Stage 2 credentials set; raw Stage 1 ASR draft will be delivered. "
-            "Optional fix: run 'agent-voice-input auth login' or set DEEPSEEK_API_KEY / DASHSCOPE_API_KEY)"
-        )
+        c_st = st.codex_cli_status or {}
+        c_state = str(c_st.get("state") or "").strip().lower()
+        if c_state == "not_logged_in":
+            st.emit(
+                "[refiner]   WARN auto -> off (no Stage 2 credentials set; raw Stage 1 ASR draft will be delivered. "
+                "Optional fix: run 'agent-voice-input auth login' (or 'codex login' with a ChatGPT subscription) "
+                "or set DEEPSEEK_API_KEY / DASHSCOPE_API_KEY)"
+            )
+        else:
+            st.emit(
+                "[refiner]   WARN auto -> off (no Stage 2 credentials set; raw Stage 1 ASR draft will be delivered. "
+                "Optional fix: run 'agent-voice-input auth login' or set DEEPSEEK_API_KEY / DASHSCOPE_API_KEY)"
+            )
+            if c_state == "other_auth":
+                st.emit(
+                    "[refiner]   NOTE local 'codex' CLI is authenticated via API key rather than ChatGPT subscription "
+                    "(skipped by auto; run 'codex login' with ChatGPT or 'agent-voice-input auth login')"
+                )
         _emit_doctor_pipeline(st)
         return
     if st.resolved_ref_prov == "chatgpt":
@@ -1557,6 +1575,61 @@ def _doctor_check_refiner(st: _DoctorState) -> None:
                 detail = "not logged in"
                 fix = f"run '{login_cmd}'{codex_api_hint}"
             ref_info["reason"] = st.clean(detail)
+            st.emit(
+                f"[refiner]   FAIL {prov_disp} (model={st.eff_ref_model}, api={eff_ref_api}, "
+                f"effort={eff_ref_effort}{extra_tag}) -> {detail}"
+            )
+            st.emit_fix(fix)
+        _emit_doctor_pipeline(st)
+        return
+    if st.resolved_ref_prov == "codex-cli":
+        eff_ref_api = str(ref_info["api"])
+        eff_ref_effort = _format_effort_display(
+            str(ref_info["effort"]), cfg.refiner.has_explicit_effort("codex-cli")
+        )
+        st.eff_ref_model = str(ref_info["model"])
+        prov_disp = "auto -> codex-cli" if raw_ref_prov == "auto" else "codex-cli"
+        c_st = st.codex_cli_status or {}
+        c_state = str(ref_info.get("codex_cli_state") or c_st.get("state") or "").strip().lower()
+        c_bin = str(ref_info.get("codex_cli_bin") or c_st.get("bin") or "").strip()
+        c_reason = str(c_st.get("reason") or ref_info.get("reason") or "").strip()
+        if bool(ref_info.get("ready")):
+            st.ref_ping_needed = True
+            bin_tag = f", bin={c_bin}" if c_bin else ""
+            st.emit(
+                f"[refiner]   OK {prov_disp} (model={st.eff_ref_model}, api={eff_ref_api}, "
+                f"effort={eff_ref_effort}, auth=codex-cli/chatgpt{bin_tag}{extra_tag})"
+            )
+        else:
+            ref_info["ready"] = False
+            st.mark_failed("refiner")
+            if c_state == "missing_cli":
+                detail = "codex CLI not found in PATH"
+                fix = (
+                    "install Codex CLI ('codex'), set CODEX_BIN, run 'agent-voice-input auth login', "
+                    "or switch refiner.provider"
+                )
+            elif c_state == "not_logged_in":
+                detail = "Codex CLI is not logged in"
+                fix = (
+                    "run 'codex login' (with a ChatGPT subscription), or run "
+                    "'agent-voice-input auth login' for direct official OAuth"
+                )
+            elif c_state == "other_auth":
+                detail = "Codex CLI is authenticated via API key rather than ChatGPT subscription"
+                fix = (
+                    "re-login via 'codex login' with a ChatGPT subscription, run "
+                    '\'agent-voice-input auth login\', or set refiner.provider = "openai"'
+                )
+            elif c_state == "skipped":
+                detail = "codex CLI probe skipped in isolated environment"
+                fix = "set CODEX_BIN or switch refiner.provider"
+            else:
+                detail = c_reason or "codex login status probe failed"
+                fix = (
+                    "verify 'codex login status' works, or run 'agent-voice-input auth login' "
+                    "for direct official OAuth"
+                )
             st.emit(
                 f"[refiner]   FAIL {prov_disp} (model={st.eff_ref_model}, api={eff_ref_api}, "
                 f"effort={eff_ref_effort}{extra_tag}) -> {detail}"
@@ -1652,6 +1725,20 @@ def _ping_failure_fix_hint(
             f"in {env_path} (HTTP proxy, not socks5) and retry, or switch to a Mainland China provider "
             "(e.g. dashscope / deepseek)"
         )
+    low_detail = (detail or "").lower()
+    if provider == "codex-cli":
+        if "openai_base_url" in low_detail:
+            return (
+                "clear openai_base_url in ~/.codex/config.toml, run 'agent-voice-input auth login', "
+                'or set refiner.provider = "openai"'
+            )
+        if kind == "quota":
+            return (
+                "ChatGPT subscription quota/limit reached — check usage at "
+                "https://chatgpt.com/settings/usage or switch [refiner].provider"
+            )
+        if kind == "auth" or "not logged in" in low_detail or "api key" in low_detail or "apikey" in low_detail:
+            return "run 'codex login' (with a ChatGPT subscription) or 'agent-voice-input auth login'"
     if kind == "quota":
         if provider == "chatgpt":
             return (
@@ -1958,11 +2045,17 @@ def _cmd_doctor(
         explain_pipeline_selection,
         format_archive_summary,
         get_runtime_dir,
+        inspect_chatgpt_oauth_status,
         resolve_credentials,
     )
+    from .refiner_codex_cli import resolve_codex_cli_status
 
     creds = resolve_credentials(cfg, env)
-    pipeline = explain_pipeline_selection(cfg, creds, env)
+    oauth_st = inspect_chatgpt_oauth_status(env)
+    codex_cli_st = resolve_codex_cli_status(cfg, env, oauth_st)
+    pipeline = explain_pipeline_selection(
+        cfg, creds, env, oauth_status=oauth_st, codex_cli_status=codex_cli_st
+    )
     ph_state = _resolve_placeholder_state(cfg, env, creds, pipeline)
     inv_state = _resolve_invalid_credential_state(cfg, env, creds, pipeline)
     st = _DoctorState(
@@ -1972,6 +2065,7 @@ def _cmd_doctor(
         rt_dir=get_runtime_dir(env, create=False),
         as_json=as_json,
         all_secrets=tuple(creds.all_secret_values()),
+        codex_cli_status=codex_cli_st,
         pipeline=pipeline,
         config_arg=str(config_arg).strip() if config_arg is not None else "",
         placeholder_hits=list(ph_state.hits),

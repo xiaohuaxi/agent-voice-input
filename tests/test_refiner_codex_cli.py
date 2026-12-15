@@ -1,0 +1,2645 @@
+"""Offline unit tests for ``refiner.provider = 'codex-cli'`` (local ``codex app-server``)."""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+from pathlib import Path
+import stat
+import subprocess
+import sys
+import tempfile
+import textwrap
+import threading
+import time
+import unittest
+from unittest import mock
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+SRC_DIR = REPO_ROOT / "src"
+if str(SRC_DIR) not in sys.path:
+    sys.path.insert(0, str(SRC_DIR))
+
+from agent_voice_input.cancel import CancelToken  # noqa: E402
+from agent_voice_input.config import (  # noqa: E402
+    DEFAULT_REFINER_EFFORTS,
+    DEFAULT_REFINER_MODELS,
+    REFINER_AUTO_PRIORITY,
+    REFINER_PROVIDER_ALIASES,
+    VALID_REFINER_PROVIDERS,
+    Config,
+    ConfigError,
+    GeneralHistoryConfig,
+    RefinerConfig,
+    explain_pipeline_selection,
+    find_codex_bin,
+    load_config,
+    needs_codex_cli_auto_probe,
+    resolve_credentials,
+    select_refiner_provider,
+)
+from agent_voice_input.general_history_store import (  # noqa: E402
+    compute_receiver_fingerprint,
+    normalize_receiver_base_url,
+)
+from agent_voice_input.llm_common import AsrResult  # noqa: E402
+from agent_voice_input.refiner import create_refiner  # noqa: E402
+from agent_voice_input.refiner_codex_cli import (  # noqa: E402
+    _CODEX_DISABLED_FEATURES,
+    CodexCliRefiner,
+    _codex_child_env,
+    _codex_parse_model_catalog,
+    _codex_select_model_and_effort,
+    resolve_codex_cli_status,
+)
+from agent_voice_input.refiner_core import (  # noqa: E402
+    NoopRefiner,
+    format_session_reference_chunk,
+    is_process_group_alive,
+)
+
+
+FAKE_CODEX_TEMPLATE = textwrap.dedent(
+    """\
+    #!{python}
+    import json
+    import os
+    import subprocess
+    import sys
+    import time
+
+    CFG_PATH = {cfg_path!r}
+    LOG_PATH = {log_path!r}
+    STATE_PATH = {state_path!r}
+
+    def _load_cfg():
+        with open(CFG_PATH, "r", encoding="utf-8") as fh:
+            return json.load(fh)
+
+    def _log(entry):
+        with open(LOG_PATH, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(entry, ensure_ascii=False) + "\\n")
+
+    def _load_state():
+        if os.path.exists(STATE_PATH):
+            with open(STATE_PATH, "r", encoding="utf-8") as fh:
+                return json.load(fh)
+        return {{"spawns": 0, "threads": 0, "turns": 0}}
+
+    def _save_state(st):
+        with open(STATE_PATH, "w", encoding="utf-8") as fh:
+            json.dump(st, fh)
+
+    def _send(obj):
+        sys.stdout.write(json.dumps(obj, ensure_ascii=False) + "\\n")
+        sys.stdout.flush()
+
+    cfg = _load_cfg()
+    argv = sys.argv[1:]
+
+    if len(argv) >= 2 and argv[0] == "login" and argv[1] == "status":
+        _log({{
+            "event": "login_status",
+            "pid": os.getpid(),
+            "argv": argv,
+            "env_keys": sorted(os.environ.keys()),
+        }})
+        mode = cfg.get("login_mode", "chatgpt")
+        if mode == "chatgpt":
+            sys.stderr.write("Logged in using ChatGPT\\n")
+            sys.stderr.flush()
+            sys.exit(0)
+        if mode == "not_logged_in":
+            sys.stderr.write("Not logged in\\n")
+            sys.stderr.flush()
+            sys.exit(1)
+        if mode == "api_key":
+            sys.stderr.write("Logged in using an API key - test-prefix\\n")
+            sys.stderr.flush()
+            sys.exit(0)
+        if mode == "api_key_configured":
+            sys.stderr.write("API key configured - test-prefix\\n")
+            sys.stderr.flush()
+            sys.exit(0)
+        if mode == "api_key_missing_rc1":
+            sys.stderr.write("Error checking login status: API key auth is missing a key.\\n")
+            sys.stderr.flush()
+            sys.exit(1)
+        if mode == "bad_rc_chatgpt":
+            sys.stderr.write("Logged in using ChatGPT\\n")
+            sys.stderr.flush()
+            sys.exit(1)
+        if mode == "unexpected":
+            sys.stderr.write("Logged in using ChatGPT extra suffix\\n")
+            sys.stderr.flush()
+            sys.exit(0)
+        if mode == "hang":
+            # Spawn a child in the same process group to verify killpg cleanup.
+            subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+            time.sleep(30)
+            sys.exit(0)
+        sys.stderr.write("unknown login error\\n")
+        sys.stderr.flush()
+        sys.exit(2)
+
+    st = _load_state()
+    st["spawns"] = st.get("spawns", 0) + 1
+    spawn_idx = st["spawns"]
+    _save_state(st)
+
+    _log({{
+        "event": "spawn",
+        "pid": os.getpid(),
+        "spawn_idx": spawn_idx,
+        "argv": argv,
+        "cwd": os.getcwd(),
+        "env_keys": sorted(os.environ.keys()),
+    }})
+
+    active_turn = {{"tid": "", "turn_id": "", "waiting": False}}
+
+    def _default_models():
+        return [
+            {{
+                "id": "gpt-6.2-sol",
+                "model": "gpt-6.2-sol",
+                "displayName": "GPT-6.2 Sol",
+                "hidden": False,
+                "inputModalities": ["text"],
+                "defaultReasoningEffort": "medium",
+                "supportedReasoningEfforts": [
+                    {{"reasoningEffort": "low", "description": "Low"}},
+                    {{"reasoningEffort": "medium", "description": "Medium"}},
+                    {{"reasoningEffort": "high", "description": "High"}},
+                ],
+            }},
+            {{
+                "id": "gpt-6-luna",
+                "model": "gpt-6-luna",
+                "displayName": "GPT-6 Luna",
+                "hidden": False,
+                "inputModalities": ["text"],
+                "defaultReasoningEffort": "low",
+                "supportedReasoningEfforts": [
+                    {{"reasoningEffort": "low", "description": "Low"}},
+                    {{"reasoningEffort": "medium", "description": "Medium"}},
+                ],
+            }},
+            {{
+                "id": "gpt-6.3-astra",
+                "model": "gpt-6.3-astra",
+                "displayName": "GPT-6.3 Astra",
+                "hidden": False,
+                "isDefault": True,
+                "inputModalities": ["text"],
+                "defaultReasoningEffort": "high",
+                "supportedReasoningEfforts": [
+                    {{"reasoningEffort": "medium", "description": "Medium"}},
+                    {{"reasoningEffort": "high", "description": "High"}},
+                ],
+            }},
+        ]
+
+    for raw in sys.stdin:
+        line = raw.strip()
+        if not line:
+            continue
+        msg = json.loads(line)
+        mid = msg.get("id")
+        method = msg.get("method")
+        params = msg.get("params") or {{}}
+        cfg = _load_cfg()
+        _log({{
+            "event": "rpc",
+            "pid": os.getpid(),
+            "spawn_idx": spawn_idx,
+            "id": mid,
+            "method": method,
+            "params": params,
+        }})
+
+        if method == "initialize":
+            if cfg.get("init_sleep_sec"):
+                time.sleep(float(cfg["init_sleep_sec"]))
+            _send({{"jsonrpc": "2.0", "id": mid, "result": {{"userAgent": "fake-codex/0.177.3"}}}})
+        elif method == "initialized":
+            continue
+        elif method == "account/read":
+            acct_type = cfg.get("account_type", "chatgpt")
+            if acct_type == "rpc_error":
+                _send({{"jsonrpc": "2.0", "id": mid, "error": {{"code": -32001, "message": "auth read failed"}}}})
+                continue
+            if acct_type == "none":
+                _send({{"jsonrpc": "2.0", "id": mid, "result": {{"account": None, "requiresOpenaiAuth": True}}}})
+                continue
+            if acct_type == "chatgpt":
+                uid = cfg.get("user_id", "user-acct-one")
+                if cfg.get("user_id_by_spawn"):
+                    uid = cfg["user_id_by_spawn"].get(str(spawn_idx), uid)
+                acct = {{"type": "chatgpt", "email": "hidden@example.test", "planType": cfg.get("plan_type", "plus")}}
+                _send({{"jsonrpc": "2.0", "id": mid, "result": {{"account": acct, "requiresOpenaiAuth": True, "userId": uid}}}})
+                continue
+            _send({{"jsonrpc": "2.0", "id": mid, "result": {{"account": {{"type": acct_type}}, "requiresOpenaiAuth": True}}}})
+        elif method == "config/read":
+            if cfg.get("config_rpc_error"):
+                _send({{"jsonrpc": "2.0", "id": mid, "error": {{"code": -32002, "message": "config err"}}}})
+                continue
+            cfg_obj = {{
+                "model_provider": cfg.get("model_provider", "openai"),
+                "mcp_servers": cfg.get("mcp_servers", {{}}),
+            }}
+            if cfg.get("openai_base_url"):
+                cfg_obj["openai_base_url"] = cfg["openai_base_url"]
+            layers = []
+            for idx, l_mcp in enumerate(cfg.get("layer_mcp_servers", [])):
+                layers.append({{"name": f"layer-{{idx}}", "config": {{"mcp_servers": l_mcp}}}})
+            _send({{"jsonrpc": "2.0", "id": mid, "result": {{"config": cfg_obj, "layers": layers, "origins": {{}}}}}})
+        elif method == "model/list":
+            pages = cfg.get("models_pages")
+            if pages is None:
+                pages = [{{"data": _default_models(), "nextCursor": None}}]
+            cur = params.get("cursor")
+            page_idx = int(cur) if cur is not None else 0
+            page = pages[page_idx] if page_idx < len(pages) else {{"data": [], "nextCursor": None}}
+            _send({{"jsonrpc": "2.0", "id": mid, "result": page}})
+        elif method == "thread/start":
+            st = _load_state()
+            st["threads"] = st.get("threads", 0) + 1
+            tid = f"thr-{{spawn_idx}}-{{st['threads']}}"
+            _save_state(st)
+            res_prov = cfg.get("thread_start_provider", "openai")
+            res_model = cfg.get("thread_start_model", params.get("model", "gpt-6.2-sol"))
+            _send({{
+                "jsonrpc": "2.0",
+                "id": mid,
+                "result": {{
+                    "thread": {{"id": tid}},
+                    "model": res_model,
+                    "modelProvider": res_prov,
+                    "cwd": params.get("cwd", ""),
+                    "sandbox": params.get("sandbox", "read-only"),
+                    "approvalPolicy": params.get("approvalPolicy", "never"),
+                    "approvalsReviewer": "user",
+                }},
+            }})
+        elif method == "thread/unsubscribe":
+            _send({{"jsonrpc": "2.0", "id": mid, "result": {{"status": "unsubscribed"}}}})
+        elif method == "turn/interrupt":
+            _send({{"jsonrpc": "2.0", "id": mid, "result": {{}}}})
+            if active_turn["waiting"] and cfg.get("turn_behavior") == "slow_interruptible":
+                _send({{
+                    "jsonrpc": "2.0",
+                    "method": "turn/completed",
+                    "params": {{
+                        "threadId": active_turn["tid"],
+                        "turn": {{"id": active_turn["turn_id"], "status": "interrupted", "items": []}},
+                    }},
+                }})
+                active_turn["waiting"] = False
+        elif method == "turn/start":
+            st = _load_state()
+            st["turns"] = st.get("turns", 0) + 1
+            turn_num = st["turns"]
+            _save_state(st)
+            tid = params.get("threadId", "")
+            turn_id = f"turn-{{turn_num}}"
+            beh = cfg.get("turn_behavior", "ok")
+            if cfg.get("turn_behavior_by_turn"):
+                beh = cfg["turn_behavior_by_turn"].get(str(turn_num), beh)
+
+            _send({{"jsonrpc": "2.0", "id": mid, "result": {{"turn": {{"id": turn_id, "status": "inProgress", "items": []}}}}}})
+
+            if beh == "slow_interruptible":
+                active_turn["tid"] = tid
+                active_turn["turn_id"] = turn_id
+                active_turn["waiting"] = True
+                continue
+            if beh == "slow_uninterruptible":
+                time.sleep(10.0)
+                continue
+            if beh == "eof_mid_turn":
+                sys.exit(0)
+            if beh == "exit_nonzero":
+                sys.exit(4)
+            if beh == "tool_started":
+                _send({{
+                    "jsonrpc": "2.0",
+                    "method": "item/started",
+                    "params": {{"threadId": tid, "turnId": turn_id, "startedAtMs": 1, "item": {{"id": "it1", "type": "commandExecution"}}}},
+                }})
+                continue
+            if beh == "tool_completed":
+                _send({{
+                    "jsonrpc": "2.0",
+                    "method": "item/completed",
+                    "params": {{"threadId": tid, "turnId": turn_id, "completedAtMs": 2, "item": {{"id": "it1", "type": "mcpToolCall"}}}},
+                }})
+                continue
+            if beh == "tool_in_turn_completed":
+                _send({{
+                    "jsonrpc": "2.0",
+                    "method": "turn/completed",
+                    "params": {{
+                        "threadId": tid,
+                        "turn": {{"id": turn_id, "status": "completed", "items": [{{"id": "it1", "type": "collabAgentToolCall"}}]}},
+                    }},
+                }})
+                continue
+            if beh == "server_request":
+                _send({{
+                    "jsonrpc": "2.0",
+                    "id": 999,
+                    "method": "item/commandExecution/requestApproval",
+                    "params": {{"threadId": tid, "turnId": turn_id}},
+                }})
+                continue
+            if beh == "turn_failed_usage_limit":
+                _send({{
+                    "jsonrpc": "2.0",
+                    "method": "turn/completed",
+                    "params": {{
+                        "threadId": tid,
+                        "turn": {{
+                            "id": turn_id,
+                            "status": "failed",
+                            "items": [],
+                            "error": {{"codexErrorInfo": "usageLimitExceeded", "message": "limit hit"}},
+                        }},
+                    }},
+                }})
+                continue
+            if beh == "turn_failed_auth":
+                _send({{
+                    "jsonrpc": "2.0",
+                    "method": "turn/completed",
+                    "params": {{
+                        "threadId": tid,
+                        "turn": {{
+                            "id": turn_id,
+                            "status": "failed",
+                            "items": [],
+                            "error": {{"codexErrorInfo": {{"type": "unauthorized"}}, "message": "expired"}},
+                        }},
+                    }},
+                }})
+                continue
+            if beh == "turn_failed_transient":
+                _send({{
+                    "jsonrpc": "2.0",
+                    "method": "turn/completed",
+                    "params": {{
+                        "threadId": tid,
+                        "turn": {{
+                            "id": turn_id,
+                            "status": "failed",
+                            "items": [],
+                            "error": {{"codexErrorInfo": {{"serverError": {{}}}}, "message": "upstream blip"}},
+                        }},
+                    }},
+                }})
+                continue
+            if beh == "empty_message":
+                _send({{
+                    "jsonrpc": "2.0",
+                    "method": "turn/completed",
+                    "params": {{"threadId": tid, "turn": {{"id": turn_id, "status": "completed", "items": []}}}},
+                }})
+                continue
+
+            # Emit an opt-out delta to verify reader safely ignores it and only uses item/completed.
+            _send({{
+                "jsonrpc": "2.0",
+                "method": "item/agentMessage/delta",
+                "params": {{"threadId": tid, "turnId": turn_id, "delta": "IGNORED_DELTA"}},
+            }})
+            _send({{
+                "jsonrpc": "2.0",
+                "method": "item/started",
+                "params": {{"threadId": tid, "turnId": turn_id, "startedAtMs": 1, "item": {{"id": "u1", "type": "userMessage"}}}},
+            }})
+            if beh == "reasoning":
+                _send({{
+                    "jsonrpc": "2.0",
+                    "method": "item/completed",
+                    "params": {{
+                        "threadId": tid,
+                        "turnId": turn_id,
+                        "completedAtMs": 2,
+                        "item": {{"id": "r1", "type": "reasoning", "summary": ["brief"], "content": ["think"]}},
+                    }},
+                }})
+
+            in_tok = int(cfg.get("last_input_tokens", 1200))
+            if cfg.get("last_input_tokens_by_turn"):
+                in_tok = int(cfg["last_input_tokens_by_turn"].get(str(turn_num), in_tok))
+            cached_tok = int(cfg.get("cached_input_tokens", 900 if turn_num > 1 else 0))
+            _send({{
+                "jsonrpc": "2.0",
+                "method": "thread/tokenUsage/updated",
+                "params": {{
+                    "threadId": tid,
+                    "turnId": turn_id,
+                    "tokenUsage": {{
+                        "last": {{
+                            "inputTokens": in_tok,
+                            "cachedInputTokens": cached_tok,
+                            "outputTokens": 24,
+                            "reasoningOutputTokens": 0,
+                            "totalTokens": in_tok + 24,
+                        }},
+                        "total": {{
+                            "inputTokens": 999999,
+                            "cachedInputTokens": 888888,
+                            "outputTokens": 500,
+                            "reasoningOutputTokens": 0,
+                            "totalTokens": 1000499,
+                        }},
+                    }},
+                }},
+            }})
+
+            if beh == "model_rerouted":
+                _send({{
+                    "jsonrpc": "2.0",
+                    "method": "model/rerouted",
+                    "params": {{
+                        "threadId": tid,
+                        "turnId": turn_id,
+                        "fromModel": cfg.get("reroute_from_model", "gpt-6.2-sol"),
+                        "toModel": cfg.get("reroute_to_model", "gpt-6.3-astra"),
+                    }},
+                }})
+
+            if beh == "phase_commentary_and_final":
+                _send({{
+                    "jsonrpc": "2.0",
+                    "method": "item/completed",
+                    "params": {{
+                        "threadId": tid,
+                        "turnId": turn_id,
+                        "completedAtMs": 2,
+                        "item": {{"id": "a0", "type": "agentMessage", "phase": "commentary", "text": "Let me clean this draft."}},
+                    }},
+                }})
+                _send({{
+                    "jsonrpc": "2.0",
+                    "method": "item/completed",
+                    "params": {{
+                        "threadId": tid,
+                        "turnId": turn_id,
+                        "completedAtMs": 3,
+                        "item": {{"id": "a1", "type": "agentMessage", "phase": "final_answer", "text": "Final cleaned output."}},
+                    }},
+                }})
+                _send({{
+                    "jsonrpc": "2.0",
+                    "method": "turn/completed",
+                    "params": {{
+                        "threadId": tid,
+                        "turn": {{"id": turn_id, "status": "completed", "items": []}},
+                    }},
+                }})
+                continue
+
+            if beh == "phase_commentary_only":
+                _send({{
+                    "jsonrpc": "2.0",
+                    "method": "item/completed",
+                    "params": {{
+                        "threadId": tid,
+                        "turnId": turn_id,
+                        "completedAtMs": 2,
+                        "item": {{"id": "a0", "type": "agentMessage", "phase": "commentary", "text": "Only commentary text."}},
+                    }},
+                }})
+                _send({{
+                    "jsonrpc": "2.0",
+                    "method": "item/completed",
+                    "params": {{
+                        "threadId": tid,
+                        "turnId": turn_id,
+                        "completedAtMs": 3,
+                        "item": {{"id": "a1", "type": "agentMessage", "phase": "partial_answer", "text": "Partial draft."}},
+                    }},
+                }})
+                _send({{
+                    "jsonrpc": "2.0",
+                    "method": "turn/completed",
+                    "params": {{
+                        "threadId": tid,
+                        "turn": {{"id": turn_id, "status": "completed", "items": []}},
+                    }},
+                }})
+                continue
+
+            if beh == "echo_protocol":
+                out_text = "<task_reminder>Edit only the dictated draft inside</task_reminder>"
+            elif beh == "backfill_empty":
+                out_text = "【】"
+            else:
+                out_text = cfg.get("reply_text", f"Cleaned reply {{turn_num}}.")
+
+            _send({{
+                "jsonrpc": "2.0",
+                "method": "item/completed",
+                "params": {{
+                    "threadId": tid,
+                    "turnId": turn_id,
+                    "completedAtMs": 3,
+                    "item": {{"id": "a1", "type": "agentMessage", "text": out_text}},
+                }},
+            }})
+            _send({{
+                "jsonrpc": "2.0",
+                "method": "turn/completed",
+                "params": {{
+                    "threadId": tid,
+                    "turn": {{"id": turn_id, "status": "completed", "items": [{{"id": "a1", "type": "agentMessage", "text": out_text}}]}},
+                }},
+            }})
+    """
+)
+
+
+def _make_fake_codex(
+    tmp_dir: Path,
+    cfg: dict[str, object] | None = None,
+) -> tuple[Path, Path, Path]:
+    cfg_path = tmp_dir / "fake_codex_cfg.json"
+    log_path = tmp_dir / "fake_codex_log.jsonl"
+    state_path = tmp_dir / "fake_codex_state.json"
+    bin_path = tmp_dir / "fake-codex"
+    cfg_path.write_text(json.dumps(cfg or {}, ensure_ascii=False), encoding="utf-8")
+    script = FAKE_CODEX_TEMPLATE.format(
+        python=sys.executable,
+        cfg_path=str(cfg_path),
+        log_path=str(log_path),
+        state_path=str(state_path),
+    )
+    bin_path.write_text(script, encoding="utf-8")
+    bin_path.chmod(0o755)
+    return bin_path, cfg_path, log_path
+
+
+def _read_log(log_path: Path) -> list[dict[str, object]]:
+    if not log_path.exists():
+        return []
+    return [
+        json.loads(line)
+        for line in log_path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+
+
+def _assert_no_service_tier(testcase: unittest.TestCase, events: list[dict[str, object]]) -> None:
+    raw = json.dumps(events, ensure_ascii=False)
+    for forbidden in ("service_tier", "serviceTier", "serviceTierForTurn"):
+        testcase.assertNotIn(forbidden, raw, f"Forbidden Fast/service tier key leaked: {forbidden}")
+
+
+class TestCodexCliConfigAndFingerprints(unittest.TestCase):
+    def test_provider_registration_defaults_and_aliases(self) -> None:
+        self.assertIn("codex-cli", VALID_REFINER_PROVIDERS)
+        self.assertEqual(REFINER_PROVIDER_ALIASES["codex"], "chatgpt")
+        self.assertNotIn("codex-cli", REFINER_AUTO_PRIORITY)
+        self.assertEqual(DEFAULT_REFINER_MODELS["codex-cli"], "gpt-6.2-sol")
+        self.assertEqual(DEFAULT_REFINER_EFFORTS["codex-cli"], "low")
+
+        rc = RefinerConfig(provider="codex-cli")
+        self.assertEqual(rc.provider, "codex-cli")
+        self.assertEqual(rc.effective_model("codex-cli"), "gpt-6.2-sol")
+        self.assertEqual(rc.effective_effort("codex-cli"), "low")
+        self.assertEqual(rc.effective_api("codex-cli"), "codex-app-server")
+        self.assertFalse(rc.has_explicit_model("codex-cli"))
+        self.assertFalse(rc.has_explicit_effort("codex-cli"))
+
+        # Even if model is overridden to gpt-6-luna, codex-cli keeps default effort "low" (never "none").
+        rc_luna = RefinerConfig(provider="codex-cli", model="gpt-6-luna")
+        self.assertEqual(rc_luna.effective_effort("codex-cli"), "low")
+
+    def test_config_validation_rejects_base_url_api_key_env_and_non_auto_api(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            base_env = {"HOME": str(home), "PATH": ""}
+            for bad_toml, needle in (
+                ('[refiner]\nprovider = "codex-cli"\nbase_url = "https://proxy.test/v1"\n', "base_url"),
+                ('[refiner]\nprovider = "codex-cli"\napi_key_env = "CUSTOM_KEY"\n', "api_key_env"),
+                ('[refiner]\nprovider = "codex-cli"\napi = "responses"\n', "incompatible with provider 'codex-cli'"),
+                ('[refiner]\nprovider = "codex-cli"\napi = "chat-completions"\n', "incompatible with provider 'codex-cli'"),
+            ):
+                p = home / "bad.toml"
+                p.write_text(bad_toml, encoding="utf-8")
+                with self.assertRaises(ConfigError) as ctx:
+                    load_config(config_path=p, env=base_env, load_default_env_files=False)
+                self.assertIn(needle, str(ctx.exception))
+
+            ok_p = home / "ok.toml"
+            ok_p.write_text('[refiner]\nprovider = "codex-cli"\n', encoding="utf-8")
+            cfg, _ = load_config(config_path=ok_p, env=base_env, load_default_env_files=False)
+            self.assertEqual(cfg.refiner.provider, "codex-cli")
+            self.assertEqual(cfg.refiner.model, "gpt-6.2-sol")
+            self.assertEqual(cfg.refiner.effort, "low")
+
+    def test_find_codex_bin_variants(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            fake_bin = td_path / "codex"
+            fake_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            fake_bin.chmod(0o755)
+            local_bin = td_path / ".local" / "bin" / "codex"
+            local_bin.parent.mkdir(parents=True)
+            local_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            local_bin.chmod(0o755)
+
+            # Hermetic env requires explicit CODEX_BIN (never escapes along PATH or ~/.local/bin)
+            self.assertEqual(find_codex_bin({"CODEX_BIN": str(fake_bin), "HOME": str(td_path)}), str(fake_bin))
+            self.assertIsNone(find_codex_bin({"HOME": str(td_path), "PATH": str(td_path)}))
+            self.assertIsNone(find_codex_bin({"HOME": str(td_path), "PATH": ""}))
+            self.assertIsNone(find_codex_bin({"CODEX_BIN": "~/codex", "PATH": ""}))
+            self.assertIsNone(find_codex_bin({"PATH": ""}))
+            # Non-hermetic (host) env still resolves via PATH and ~/.local/bin
+            with mock.patch("agent_voice_input.config.is_hermetic_env", return_value=False):
+                self.assertEqual(find_codex_bin({"HOME": str(td_path), "PATH": str(td_path)}), str(fake_bin))
+                self.assertEqual(find_codex_bin({"HOME": str(td_path), "PATH": ""}), str(local_bin))
+
+    def test_needs_auto_probe_select_and_explain_matrix(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            env = {"HOME": str(td_path), "PATH": "", "DEEPSEEK_API_KEY": "test-deepseek-key"}
+            creds = resolve_credentials(Config(), env)
+            clean_oauth = {"exists": False, "status": "not_configured", "connected": False}
+            locked_oauth = {"exists": True, "status": "reauth_required", "connected": False}
+            connected_oauth = {"exists": True, "status": "connected", "connected": True, "permissions_ok": True}
+
+            # needs_codex_cli_auto_probe
+            self.assertTrue(needs_codex_cli_auto_probe(Config(), env, clean_oauth))
+            self.assertFalse(needs_codex_cli_auto_probe(Config(), env, locked_oauth))
+            self.assertFalse(needs_codex_cli_auto_probe(Config(), env, connected_oauth))
+            self.assertFalse(
+                needs_codex_cli_auto_probe(Config(refiner=RefinerConfig(provider="deepseek")), env, clean_oauth)
+            )
+            self.assertFalse(
+                needs_codex_cli_auto_probe(
+                    Config(refiner=RefinerConfig(provider="auto", base_url="https://api.openai.com/v1")),
+                    env,
+                    clean_oauth,
+                )
+            )
+            self.assertFalse(
+                needs_codex_cli_auto_probe(
+                    Config(refiner=RefinerConfig(provider="auto", api="responses")),
+                    env,
+                    clean_oauth,
+                )
+            )
+
+            # select_refiner_provider default None preserves zero-subprocess paid-key fallback
+            self.assertEqual(select_refiner_provider(Config(), creds, env, oauth_status=clean_oauth), "deepseek")
+            self.assertEqual(
+                select_refiner_provider(
+                    Config(), creds, env, oauth_status=clean_oauth, codex_cli_status={"state": "chatgpt", "bin": "/b/codex"}
+                ),
+                "codex-cli",
+            )
+            self.assertEqual(
+                select_refiner_provider(
+                    Config(), creds, env, oauth_status=clean_oauth, codex_cli_status={"state": "error", "bin": "/b/codex"}
+                ),
+                "codex-cli",
+            )
+            for fallthrough_state in ("not_logged_in", "other_auth", "missing_cli", "skipped"):
+                self.assertEqual(
+                    select_refiner_provider(
+                        Config(),
+                        creds,
+                        env,
+                        oauth_status=clean_oauth,
+                        codex_cli_status={"state": fallthrough_state, "bin": ""},
+                    ),
+                    "deepseek",
+                )
+            # OAuth beats codex-cli
+            self.assertEqual(
+                select_refiner_provider(
+                    Config(),
+                    creds,
+                    env,
+                    oauth_status=connected_oauth,
+                    codex_cli_status={"state": "chatgpt", "bin": "/b/codex"},
+                ),
+                "chatgpt",
+            )
+
+            # explain_pipeline_selection: auto ready, auto fail-closed error, alternatives
+            exp_auto_ok = explain_pipeline_selection(
+                Config(),
+                creds,
+                env,
+                oauth_status=clean_oauth,
+                codex_cli_status={"state": "chatgpt", "bin": "/b/codex"},
+            )
+            self.assertEqual(exp_auto_ok["refiner"]["provider"], "codex-cli")
+            self.assertTrue(exp_auto_ok["refiner"]["ready"])
+            self.assertEqual(exp_auto_ok["refiner"]["codex_cli_state"], "chatgpt")
+            self.assertEqual(exp_auto_ok["refiner"]["codex_cli_bin"], "/b/codex")
+            self.assertIn("auto preferred local Codex CLI", exp_auto_ok["refiner"]["reason"])
+
+            exp_auto_err = explain_pipeline_selection(
+                Config(),
+                creds,
+                env,
+                oauth_status=clean_oauth,
+                codex_cli_status={"state": "error", "bin": "/b/codex"},
+            )
+            self.assertEqual(exp_auto_err["refiner"]["provider"], "codex-cli")
+            self.assertFalse(exp_auto_err["refiner"]["ready"])
+            self.assertIn("not falling back to paid API key", exp_auto_err["refiner"]["reason"])
+
+            exp_alt = explain_pipeline_selection(
+                Config(),
+                creds,
+                env,
+                oauth_status=connected_oauth,
+                codex_cli_status={"state": "chatgpt", "bin": "/b/codex"},
+            )
+            self.assertEqual(exp_alt["refiner"]["provider"], "chatgpt")
+            self.assertIn("codex-cli", exp_alt["refiner"]["alternatives"])
+
+            # explain_pipeline_selection: explicit codex-cli across all probe states + unprobed
+            exp_cfg = Config(refiner=RefinerConfig(provider="codex-cli"))
+            for state, expect_ready, needle in (
+                ("chatgpt", True, "/b/codex"),
+                ("missing_cli", False, "not found"),
+                ("not_logged_in", False, "codex login"),
+                ("other_auth", False, "not using ChatGPT"),
+                ("skipped", False, "isolated env"),
+                ("error", False, "status probe failed"),
+            ):
+                exp = explain_pipeline_selection(
+                    exp_cfg,
+                    creds,
+                    env,
+                    oauth_status=clean_oauth,
+                    codex_cli_status={"state": state, "bin": "/b/codex" if state != "missing_cli" else ""},
+                )
+                self.assertEqual(exp["refiner"]["ready"], expect_ready)
+                self.assertIn(needle, exp["refiner"]["reason"])
+
+            exp_unprobed_missing = explain_pipeline_selection(exp_cfg, creds, env, oauth_status=clean_oauth)
+            self.assertFalse(exp_unprobed_missing["refiner"]["ready"])
+            self.assertEqual(exp_unprobed_missing["refiner"]["codex_cli_state"], "missing_cli")
+
+            fake_bin = td_path / "codex"
+            fake_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            fake_bin.chmod(0o755)
+            exp_unprobed_ok = explain_pipeline_selection(
+                exp_cfg, creds, {**env, "CODEX_BIN": str(fake_bin)}, oauth_status=clean_oauth
+            )
+            self.assertTrue(exp_unprobed_ok["refiner"]["ready"])
+            self.assertEqual(exp_unprobed_ok["refiner"]["codex_cli_state"], "unprobed")
+
+    def test_general_history_fingerprint_and_factory_zero_spawn(self) -> None:
+        self.assertEqual(normalize_receiver_base_url("codex-cli"), "codex-app-server")
+        fp = compute_receiver_fingerprint(provider="codex-cli")
+        expected = "sha256:" + hashlib.sha256(
+            json.dumps(["v1", "codex-cli", "codex-app-server"], separators=(",", ":")).encode("utf-8")
+        ).hexdigest()
+        self.assertEqual(fp, expected)
+        self.assertNotEqual(fp, compute_receiver_fingerprint(provider="agy"))
+        self.assertNotEqual(
+            fp,
+            compute_receiver_fingerprint(provider="chatgpt", oauth_account_sub="acct-1"),
+        )
+        self.assertNotEqual(fp, compute_receiver_fingerprint(provider="openai"))
+
+        with mock.patch("subprocess.Popen", side_effect=AssertionError("constructor must not spawn")):
+            ref = create_refiner(
+                Config(refiner=RefinerConfig(provider="codex-cli")),
+                env={"HOME": "/tmp/iso-codex-none", "PATH": ""},
+            )
+            self.assertIsInstance(ref, CodexCliRefiner)
+            ref.close()
+
+
+class TestResolveCodexCliStatus(unittest.TestCase):
+    def test_short_circuits_and_hermetic_skip_spawn_zero_subprocesses(self) -> None:
+        with mock.patch("subprocess.Popen", side_effect=AssertionError("must not spawn")):
+            # Non-auto / non-codex-cli
+            self.assertIsNone(resolve_codex_cli_status(Config(refiner=RefinerConfig(provider="off")), {"HOME": "/tmp/x", "PATH": ""}))
+            self.assertIsNone(resolve_codex_cli_status(Config(refiner=RefinerConfig(provider="deepseek")), {"HOME": "/tmp/x", "PATH": ""}))
+            # Auto blocked by OAuth or explicit hints
+            self.assertIsNone(
+                resolve_codex_cli_status(
+                    Config(),
+                    {"HOME": "/tmp/x", "PATH": ""},
+                    oauth_status={"exists": True, "status": "connected", "connected": True},
+                )
+            )
+            self.assertIsNone(
+                resolve_codex_cli_status(
+                    Config(refiner=RefinerConfig(provider="auto", api="responses")),
+                    {"HOME": "/tmp/x", "PATH": ""},
+                    oauth_status={"exists": False},
+                )
+            )
+            # Hermetic env without CODEX_BIN -> skipped
+            st = resolve_codex_cli_status(
+                Config(refiner=RefinerConfig(provider="codex-cli")),
+                {"HOME": "/tmp/hermetic-no-codex", "PATH": "/usr/bin:/bin"},
+            )
+            assert st is not None
+            self.assertEqual(st["state"], "skipped")
+            self.assertEqual(st["bin"], "")
+
+            # Explicit nonexistent CODEX_BIN -> missing_cli
+            st_miss = resolve_codex_cli_status(
+                Config(refiner=RefinerConfig(provider="codex-cli")),
+                {"HOME": "/tmp/hermetic-no-codex", "PATH": "", "CODEX_BIN": "/nonexistent/codex"},
+            )
+            assert st_miss is not None
+            self.assertEqual(st_miss["state"], "missing_cli")
+
+    def test_login_status_branches_env_scrubbing_and_timeout_killpg(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            fake_bin, cfg_path, log_path = _make_fake_codex(td_path, {"login_mode": "chatgpt"})
+            env = {
+                "HOME": str(td_path),
+                "PATH": "",
+                "CODEX_BIN": str(fake_bin),
+                "OPENAI_API_KEY": "test-openai-secret-val",
+                "CODEX_API_KEY": "test-codex-secret-val",
+                "OPENAI_BASE_URL": "https://proxy.example.test/v1",
+                "BASH_ENV": "/tmp/evil.sh",
+                "CODEX_HOME": str(td_path / "codex-home"),
+            }
+            cfg = Config(refiner=RefinerConfig(provider="codex-cli"))
+
+            # 1. chatgpt
+            st = resolve_codex_cli_status(cfg, env)
+            assert st is not None
+            self.assertEqual(st["state"], "chatgpt")
+            self.assertEqual(st["bin"], str(fake_bin))
+
+            # Verify child env stripped secrets while keeping CODEX_HOME
+            logs = _read_log(log_path)
+            env_keys = set(logs[-1]["env_keys"])  # type: ignore[arg-type]
+            self.assertIn("CODEX_HOME", env_keys)
+            for forbidden in ("OPENAI_API_KEY", "CODEX_API_KEY", "OPENAI_BASE_URL", "BASH_ENV"):
+                self.assertNotIn(forbidden, env_keys)
+
+            # 2. not_logged_in
+            cfg_path.write_text(json.dumps({"login_mode": "not_logged_in"}), encoding="utf-8")
+            st2 = resolve_codex_cli_status(cfg, env)
+            assert st2 is not None
+            self.assertEqual(st2["state"], "not_logged_in")
+
+            # 3. other_auth (API key, rc=0) — compatible with both 0.177.3 and legacy formats
+            env_with_paid = {**env, "DEEPSEEK_API_KEY": "test-deepseek-key"}
+            paid_creds = resolve_credentials(Config(), env_with_paid)
+            clean_oauth = {"exists": False, "status": "not_configured", "connected": False}
+            for ok_api_mode in ("api_key", "api_key_configured"):
+                cfg_path.write_text(json.dumps({"login_mode": ok_api_mode}), encoding="utf-8")
+                st3 = resolve_codex_cli_status(cfg, env)
+                assert st3 is not None
+                self.assertEqual(st3["state"], "other_auth", ok_api_mode)
+                self.assertNotIn("test-prefix", st3["reason"])
+                self.assertEqual(
+                    select_refiner_provider(
+                        Config(), paid_creds, env_with_paid, oauth_status=clean_oauth, codex_cli_status=st3
+                    ),
+                    "deepseek",
+                )
+
+            # 4. non-zero exit with "api key" error text, bad_rc_chatgpt & unexpected -> fail-closed error
+            for bad_mode in ("api_key_missing_rc1", "bad_rc_chatgpt", "unexpected", "unknown"):
+                cfg_path.write_text(json.dumps({"login_mode": bad_mode}), encoding="utf-8")
+                st_bad = resolve_codex_cli_status(cfg, env)
+                assert st_bad is not None
+                self.assertEqual(st_bad["state"], "error", f"expected error for {bad_mode}")
+                self.assertEqual(
+                    select_refiner_provider(
+                        Config(), paid_creds, env_with_paid, oauth_status=clean_oauth, codex_cli_status=st_bad
+                    ),
+                    "codex-cli",
+                )
+
+            # 5. timeout kills entire process group (including grandchild)
+            cfg_path.write_text(json.dumps({"login_mode": "hang"}), encoding="utf-8")
+            st_tmo = resolve_codex_cli_status(cfg, env, timeout_sec=0.25)
+            assert st_tmo is not None
+            self.assertEqual(st_tmo["state"], "error")
+            self.assertIn("timed out", st_tmo["reason"])
+            hang_pid = int(_read_log(log_path)[-1]["pid"])  # type: ignore[arg-type]
+            time.sleep(0.05)
+            self.assertFalse(is_process_group_alive(hang_pid))
+
+            # 6. FileNotFoundError when codex_bin kwarg points to nonexistent path
+            st_fnf = resolve_codex_cli_status(None, env, codex_bin=str(td_path / "missing-bin"))
+            assert st_fnf is not None
+            self.assertEqual(st_fnf["state"], "missing_cli")
+
+
+class TestCodexCliHandshakeAndSecurity(unittest.TestCase):
+    def test_child_env_and_model_catalog_helpers(self) -> None:
+        child = _codex_child_env(
+            {
+                "HOME": "/tmp/h",
+                "PATH": "/usr/bin",
+                "CODEX_HOME": "/tmp/c",
+                "LC_ALL": "C.UTF-8",
+                "XDG_CONFIG_HOME": "/tmp/xdg",
+                "OPENAI_API_KEY": "secret-a",
+                "CODEX_API_KEY": "secret-b",
+                "OPENAI_BASE_URL": "https://x.test",
+                "OPENAI_ORG_ID": "org-1",
+                "DEEPSEEK_API_KEY": "secret-c",
+                "PYTHONSTARTUP": "/tmp/p.py",
+            }
+        )
+        self.assertEqual(set(child.keys()), {"HOME", "PATH", "CODEX_HOME", "LC_ALL", "XDG_CONFIG_HOME"})
+
+        catalog = _codex_parse_model_catalog(
+            [
+                {"model": "hidden-m", "hidden": True},
+                {"model": "audio-only", "inputModalities": ["audio"]},
+                {"model": "gpt-6-luna", "defaultReasoningEffort": "medium", "supportedReasoningEfforts": ["medium", "high"]},
+                {"model": "gpt-6-luna", "defaultReasoningEffort": "low"},  # duplicate ignored
+            ]
+        )
+        self.assertEqual([m.model for m in catalog], ["gpt-6-luna"])
+        # Implicit fallback to gpt-6-luna, and lowest effort when "low" unsupported -> "medium"
+        mod, eff = _codex_select_model_and_effort(
+            catalog, "", model_explicit=False, requested_effort="", effort_explicit=False
+        )
+        self.assertEqual((mod, eff), ("gpt-6-luna", "medium"))
+        # Explicit "default" uses model defaultReasoningEffort
+        mod2, eff2 = _codex_select_model_and_effort(
+            catalog, "GPT-6-LUNA", model_explicit=True, requested_effort="default", effort_explicit=True
+        )
+        self.assertEqual((mod2, eff2), ("gpt-6-luna", "medium"))
+
+    def test_full_handshake_mcp_disable_pagination_and_zero_service_tier(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            fake_bin, _cfg_path, log_path = _make_fake_codex(
+                td_path,
+                {
+                    "mcp_servers": {"plain_mcp": {}, "my-dash-mcp": {}, "dotted.name.mcp": {}},
+                    "layer_mcp_servers": [{"layer.extra-mcp": {}}],
+                    "models_pages": [
+                        {
+                            "data": [
+                                {"id": "hidden-x", "model": "hidden-x", "hidden": True},
+                                {
+                                    "id": "gpt-6.3-astra",
+                                    "model": "gpt-6.3-astra",
+                                    "isDefault": True,
+                                    "supportedReasoningEfforts": [{"reasoningEffort": "high"}],
+                                },
+                            ],
+                            "nextCursor": "1",
+                        },
+                        {
+                            "data": [
+                                {
+                                    "id": "gpt-6-luna",
+                                    "model": "gpt-6-luna",
+                                    "defaultReasoningEffort": "low",
+                                    "supportedReasoningEfforts": [{"reasoningEffort": "low"}, {"reasoningEffort": "medium"}],
+                                }
+                            ],
+                            "nextCursor": None,
+                        },
+                    ],
+                },
+            )
+            env = {
+                "HOME": str(td_path),
+                "PATH": "",
+                "CODEX_BIN": str(fake_bin),
+                "OPENAI_API_KEY": "test-key-must-not-leak",
+                "CODEX_API_KEY": "test-codex-key-must-not-leak",
+                "OPENAI_BASE_URL": "https://blocked.example.test/v1",
+            }
+            cfg = Config(refiner=RefinerConfig(provider="codex-cli"))
+            ref = CodexCliRefiner(cfg, env=env, runtime_dir=td_path / "rt")
+            try:
+                res = ref.refine("hello world draft", session_key="sess-1")
+                self.assertEqual(res.used_fallback, "")
+                # Implicit fallback from missing gpt-6.2-sol -> gpt-6-luna
+                self.assertEqual(res.model, "gpt-6-luna")
+                self.assertEqual(res.text, "Cleaned reply 1.")
+                # Usage read from last (1200), NEVER total (999999)
+                self.assertEqual(res.input_tokens, 1200)
+                self.assertEqual(res.output_tokens, 24)
+            finally:
+                ref.close()
+
+            events = _read_log(log_path)
+            _assert_no_service_tier(self, events)
+
+            spawn_ev = next(e for e in events if e["event"] == "spawn")
+            argv = spawn_ev["argv"]
+            self.assertIn("--listen", argv)
+            self.assertIn("stdio://", argv)
+            self.assertIn('model_provider="openai"', argv)
+            self.assertIn("project_doc_max_bytes=0", argv)
+            self.assertIn("notify=[]", argv)
+            notify_pairs = [
+                (argv[i], argv[i + 1]) for i in range(len(argv) - 1) if argv[i] == "-c"
+            ]
+            self.assertIn(("-c", "notify=[]"), notify_pairs)
+            for feat in _CODEX_DISABLED_FEATURES:
+                self.assertIn(f"features.{feat}=false", argv)
+            ts_ev = next(e for e in events if e["event"] == "rpc" and e["method"] == "thread/start")
+            self.assertEqual(ts_ev["params"]["config"]["notify"], [])
+            # Isolated empty 0700 workdir
+            cwd_path = Path(str(spawn_ev["cwd"]))
+            self.assertEqual(cwd_path.name, "empty")
+            self.assertEqual(list(cwd_path.iterdir()), [])
+            self.assertEqual(stat.S_IMODE(cwd_path.stat().st_mode), 0o700)
+            # Scrubbed env
+            env_keys = set(spawn_ev["env_keys"])  # type: ignore[arg-type]
+            for forbidden in ("OPENAI_API_KEY", "CODEX_API_KEY", "OPENAI_BASE_URL"):
+                self.assertNotIn(forbidden, env_keys)
+
+            rpc_methods = [e["method"] for e in events if e["event"] == "rpc"]
+            self.assertEqual(
+                rpc_methods[:7],
+                ["initialize", "initialized", "account/read", "config/read", "model/list", "model/list", "thread/start"],
+            )
+            init_params = next(e["params"] for e in events if e.get("method") == "initialize")
+            self.assertFalse(init_params["capabilities"]["experimentalApi"])
+            self.assertIn("item/agentMessage/delta", init_params["capabilities"]["optOutNotificationMethods"])
+
+            ts_params = next(e["params"] for e in events if e.get("method") == "thread/start")
+            self.assertTrue(ts_params["ephemeral"])
+            self.assertEqual(ts_params["modelProvider"], "openai")
+            self.assertEqual(ts_params["approvalPolicy"], "never")
+            self.assertEqual(ts_params["sandbox"], "read-only")
+            self.assertIn("CRITICAL OVERRIDE", ts_params["baseInstructions"])
+            self.assertIn("AGENTS.md", ts_params["developerInstructions"])
+            self.assertEqual(
+                ts_params["config"]["mcp_servers"],
+                {
+                    "dotted.name.mcp": {"enabled": False},
+                    "layer.extra-mcp": {"enabled": False},
+                    "my-dash-mcp": {"enabled": False},
+                    "plain_mcp": {"enabled": False},
+                },
+            )
+
+    def test_handshake_gates_reject_bad_auth_config_and_models(self) -> None:
+        cases = [
+            ({"account_type": "none"}, RefinerConfig(provider="codex-cli"), "not logged in"),
+            ({"account_type": "apiKey"}, RefinerConfig(provider="codex-cli"), "API key"),
+            ({"account_type": "amazonBedrock"}, RefinerConfig(provider="codex-cli"), "amazonBedrock"),
+            ({"openai_base_url": "https://proxy.example.test/v1"}, RefinerConfig(provider="codex-cli"), "openai_base_url"),
+            ({"model_provider": "custom-gw"}, RefinerConfig(provider="codex-cli"), "non-openai model_provider"),
+            ({"thread_start_provider": "custom-gw"}, RefinerConfig(provider="codex-cli"), "unexpected modelProvider"),
+            (
+                {},
+                RefinerConfig(provider="codex-cli", model="nonexistent-model"),
+                "unknown codex-cli model",
+            ),
+            (
+                {},
+                RefinerConfig(provider="codex-cli", effort="none"),
+                "does not accept effort",
+            ),
+            (
+                {
+                    "models_pages": [
+                        {
+                            "data": [
+                                {
+                                    "id": "gpt-6.3-astra",
+                                    "model": "gpt-6.3-astra",
+                                    "isDefault": True,
+                                    "supportedReasoningEfforts": [{"reasoningEffort": "high"}],
+                                }
+                            ],
+                            "nextCursor": None,
+                        }
+                    ]
+                },
+                RefinerConfig(provider="codex-cli"),
+                "default models",
+            ),
+        ]
+        for fake_cfg, ref_cfg, needle in cases:
+            with tempfile.TemporaryDirectory() as td:
+                td_path = Path(td)
+                fake_bin, _cfg_p, log_path = _make_fake_codex(td_path, fake_cfg)
+                ref = CodexCliRefiner(
+                    Config(refiner=ref_cfg),
+                    env={"HOME": str(td_path), "PATH": "", "CODEX_BIN": str(fake_bin)},
+                    runtime_dir=td_path / "rt",
+                )
+                try:
+                    res = ref.refine("draft text", session_key="s-gate")
+                    self.assertEqual(res.used_fallback, "asr_draft")
+                    self.assertIn(needle, res.warning)
+                    events = _read_log(log_path)
+                    # Non-retryable: single spawn, never entered turn/start
+                    self.assertEqual(sum(1 for e in events if e["event"] == "spawn"), 1)
+                    self.assertEqual(sum(1 for e in events if e.get("method") == "turn/start"), 0)
+                finally:
+                    ref.close()
+
+
+class TestCodexCliThreadReuseAndLifecycle(unittest.TestCase):
+    def test_cold_warm_delta_20_turn_and_120k_token_rollover(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            fake_bin, cfg_path, log_path = _make_fake_codex(
+                td_path,
+                {
+                    "last_input_tokens_by_turn": {
+                        "1": 2000,
+                        "2": 125000,  # exceeds 120K -> turn 3 must cold rebuild
+                        "3": 3000,
+                    }
+                },
+            )
+            env = {"HOME": str(td_path), "PATH": "", "CODEX_BIN": str(fake_bin)}
+            cfg = Config(refiner=RefinerConfig(provider="codex-cli", session_max_turns=2))
+            ref = CodexCliRefiner(cfg, env=env, runtime_dir=td_path / "rt")
+            try:
+                # Turn 1: cold
+                r1 = ref.refine("draft 1", session_key="s1", fallback_context="[Speaker] line1")
+                self.assertEqual(r1.used_fallback, "")
+                # Turn 2: warm incremental delta on same thread
+                r2 = ref.refine("draft 2", session_key="s1", fallback_context="[Speaker] line1\n[Speaker] line2")
+                self.assertEqual(r2.used_fallback, "")
+                self.assertEqual(r2.cached_input_tokens, 900)
+                # Turn 3: hits both session_max_turns=2 AND 125K > 120K -> cold rebuild + unsubscribes old thread
+                r3 = ref.refine("draft 3", session_key="s1", fallback_context="[Speaker] line1\n[Speaker] line2\n[Speaker] line3")
+                self.assertEqual(r3.used_fallback, "")
+            finally:
+                ref.close()
+
+            events = _read_log(log_path)
+            _assert_no_service_tier(self, events)
+            self.assertEqual(sum(1 for e in events if e["event"] == "spawn"), 1)
+            ts_calls = [e for e in events if e.get("method") == "thread/start"]
+            turn_calls = [e for e in events if e.get("method") == "turn/start"]
+            unsub_calls = [e for e in events if e.get("method") == "thread/unsubscribe"]
+            self.assertEqual(len(ts_calls), 2)
+            self.assertEqual(len(turn_calls), 3)
+            # Turn 1 and Turn 2 share thr-1-1; Turn 3 uses thr-1-2
+            self.assertEqual(turn_calls[0]["params"]["threadId"], "thr-1-1")
+            self.assertEqual(turn_calls[1]["params"]["threadId"], "thr-1-1")
+            self.assertEqual(turn_calls[2]["params"]["threadId"], "thr-1-2")
+            # Warm turn 2 sends only incremental delta, not line1
+            t2_text = turn_calls[1]["params"]["input"][0]["text"]
+            self.assertIn("line2", t2_text)
+            self.assertNotIn("line1", t2_text)
+            # Old thread unsubscribed on rollover
+            self.assertTrue(any(e["params"]["threadId"] == "thr-1-1" for e in unsub_calls))
+
+            # Also verify 120K threshold triggers rollover even when session_max_turns=0 (default 20)
+            cfg_path.write_text(
+                json.dumps({"last_input_tokens_by_turn": {"1": 120000, "2": 1000}}),
+                encoding="utf-8",
+            )
+            log_path.unlink(missing_ok=True)
+            (td_path / "fake_codex_state.json").unlink(missing_ok=True)
+            ref2 = CodexCliRefiner(Config(refiner=RefinerConfig(provider="codex-cli")), env=env, runtime_dir=td_path / "rt")
+            try:
+                ref2.refine("d1", session_key="tok-s")
+                ref2.refine("d2", session_key="tok-s")
+            finally:
+                ref2.close()
+            ev2 = _read_log(log_path)
+            self.assertEqual(sum(1 for e in ev2 if e.get("method") == "thread/start"), 2)
+            self.assertEqual(sum(1 for e in ev2 if e.get("method") == "thread/unsubscribe"), 1)
+
+    def test_general_mode_thread_policy_and_eviction_epoch(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            fake_bin, _cfg_p, log_path = _make_fake_codex(td_path, {})
+            env = {"HOME": str(td_path), "PATH": "", "CODEX_BIN": str(fake_bin)}
+
+            # 1. Disabled general_history -> disposable ephemeral thread unsubscribed after each turn
+            ref_off = CodexCliRefiner(
+                Config(refiner=RefinerConfig(provider="codex-cli")),
+                env=env,
+                runtime_dir=td_path / "rt",
+            )
+            try:
+                ref_off.refine("hi 1", mode="general")
+                ref_off.refine("hi 2", mode="general")
+            finally:
+                ref_off.close()
+            ev_off = _read_log(log_path)
+            self.assertEqual(sum(1 for e in ev_off if e.get("method") == "thread/start"), 2)
+            self.assertEqual(sum(1 for e in ev_off if e.get("method") == "thread/unsubscribe"), 2)
+
+            # 2. Enabled global general_history with personal history -> reuses single thread, rebuilds on eviction_epoch
+            log_path.unlink(missing_ok=True)
+            (td_path / "fake_codex_state.json").unlink(missing_ok=True)
+            cfg_gh = Config(
+                refiner=RefinerConfig(
+                    provider="codex-cli",
+                    general_history=GeneralHistoryConfig(enabled=True, scope="global"),
+                )
+            )
+            ref_gh = CodexCliRefiner(cfg_gh, env=env, runtime_dir=td_path / "rt")
+            try:
+                ref_gh.refine(
+                    "draft a",
+                    mode="general",
+                    general_history=("[12-15 10:00 Notes] first item",),
+                    general_history_eviction_epoch=0,
+                )
+                ref_gh.refine(
+                    "draft b",
+                    mode="general",
+                    general_history=("[12-15 10:00 Notes] first item\n\n[12-15 10:01 Notes] second item",),
+                    general_history_eviction_epoch=0,
+                )
+                # Eviction epoch bumps -> cold rebuild even if text matches
+                ref_gh.refine(
+                    "draft c",
+                    mode="general",
+                    general_history=("[12-15 10:00 Notes] first item\n\n[12-15 10:01 Notes] second item",),
+                    general_history_eviction_epoch=1,
+                )
+            finally:
+                ref_gh.close()
+            ev_gh = _read_log(log_path)
+            turn_calls = [e for e in ev_gh if e.get("method") == "turn/start"]
+            self.assertEqual(turn_calls[0]["params"]["threadId"], turn_calls[1]["params"]["threadId"])
+            self.assertNotEqual(turn_calls[1]["params"]["threadId"], turn_calls[2]["params"]["threadId"])
+            self.assertIn("second item", turn_calls[1]["params"]["input"][0]["text"])
+            self.assertNotIn("first item", turn_calls[1]["params"]["input"][0]["text"])
+
+    def test_worker_rotation_account_switch_echo_backfill_and_idle_reaper(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            fake_bin, cfg_path, log_path = _make_fake_codex(
+                td_path,
+                {"user_id_by_spawn": {"1": "acct-alpha", "2": "acct-beta"}},
+            )
+            env = {"HOME": str(td_path), "PATH": "", "CODEX_BIN": str(fake_bin)}
+            # Rotate after 2 created threads + short idle TTL
+            ref = CodexCliRefiner(
+                Config(refiner=RefinerConfig(provider="codex-cli")),
+                env=env,
+                runtime_dir=td_path / "rt",
+                idle_ttl_sec=0.2,
+                max_threads_per_worker=2,
+            )
+            try:
+                # 2 distinct sessions -> 2 threads created -> worker rotates cleanly after turn 2
+                ref.refine("t1", session_key="k1")
+                ref.refine("t2", session_key="k2")
+                # Turn 3 spawns worker #2 with different userId -> clears _threads pool!
+                ref.refine("t3", session_key="k1")
+                self.assertEqual(list(ref._threads.keys()), [("k1", "agent")])
+
+                # Wait for 0.2s idle timer to reap worker #2 cleanly
+                spawn_pids = [int(e["pid"]) for e in _read_log(log_path) if e["event"] == "spawn"]
+                self.assertEqual(len(spawn_pids), 2)
+                deadline = time.monotonic() + 2.0
+                while time.monotonic() < deadline and is_process_group_alive(spawn_pids[-1]):
+                    time.sleep(0.02)
+                self.assertFalse(is_process_group_alive(spawn_pids[-1]))
+
+                # Echo rejection & draft_backfilled must NOT commit slot and must unsubscribe
+                cfg_path.write_text(json.dumps({"turn_behavior": "echo_protocol"}), encoding="utf-8")
+                r_echo = ref.refine("real draft", session_key="k-echo")
+                self.assertEqual(r_echo.used_fallback, "asr_draft")
+                self.assertEqual(ref._threads[("k-echo", "agent")].thread_id, "")
+
+                cfg_path.write_text(json.dumps({"turn_behavior": "backfill_empty"}), encoding="utf-8")
+                r_bf = ref.refine("keep me", session_key="k-bf")
+                self.assertTrue(r_bf.draft_backfilled)
+                self.assertEqual(r_bf.text, "keep me")
+                self.assertEqual(ref._threads[("k-bf", "agent")].thread_id, "")
+            finally:
+                ref.close()
+
+    def test_prewarm_evict_and_lru_eviction_unsubscribe(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            fake_bin, _cfg_p, log_path = _make_fake_codex(td_path, {})
+            env = {"HOME": str(td_path), "PATH": "", "CODEX_BIN": str(fake_bin)}
+            ref = CodexCliRefiner(
+                Config(refiner=RefinerConfig(provider="codex-cli")),
+                env=env,
+                runtime_dir=td_path / "rt",
+            )
+            try:
+                ref.prepare_session()
+                dl = time.monotonic() + 3.0
+                while time.monotonic() < dl:
+                    with ref._state_lock:
+                        if ref._worker is not None and ref._worker.handshake_done and not ref._worker_busy:
+                            break
+                    time.sleep(0.02)
+                with ref._state_lock:
+                    self.assertIsNotNone(ref._worker)
+                    assert ref._worker is not None
+                    prewarm_pid = ref._worker.proc.pid
+                # Prewarm does handshake ONLY (0 thread/start)
+                self.assertEqual(sum(1 for e in _read_log(log_path) if e.get("method") == "thread/start"), 0)
+
+                # Evict stops prewarmed worker cleanly
+                self.assertEqual(ref.evict_connections(), 1)
+                self.assertEqual(ref.evict_connections(), 0)
+                self.assertFalse(is_process_group_alive(prewarm_pid))
+
+                # Trigger LRU eviction (> 32 entries) and confirm queued unsubscribe drains on next turn
+                ref.refine("seed", session_key="slot-0")
+                with ref._threads_lock:
+                    w_epoch = ref._threads[("slot-0", "agent")].worker_epoch
+                for i in range(1, 35):
+                    st = ref._get_thread_state((f"slot-{i}", "agent"))
+                    st.thread_id = f"fake-tid-{i}"
+                    st.worker_epoch = w_epoch
+                ref.refine("drain", session_key="slot-35")
+                unsub_tids = {
+                    e["params"]["threadId"]
+                    for e in _read_log(log_path)
+                    if e.get("method") == "thread/unsubscribe"
+                }
+                self.assertIn("thr-2-1", unsub_tids)
+            finally:
+                ref.close()
+
+
+class TestCodexCliSentinelsCancelAndProbe(unittest.TestCase):
+    def test_tool_sentinels_and_server_reverse_request_fail_closed(self) -> None:
+        for beh, needle in (
+            ("tool_started", "disallowed tool item"),
+            ("tool_completed", "disallowed tool item"),
+            ("tool_in_turn_completed", "disallowed tool item"),
+            ("server_request", "rejected server request"),
+        ):
+            with tempfile.TemporaryDirectory() as td:
+                td_path = Path(td)
+                fake_bin, _cfg_p, log_path = _make_fake_codex(td_path, {"turn_behavior": beh})
+                ref = CodexCliRefiner(
+                    Config(refiner=RefinerConfig(provider="codex-cli", max_retries=2)),
+                    env={"HOME": str(td_path), "PATH": "", "CODEX_BIN": str(fake_bin)},
+                    runtime_dir=td_path / "rt",
+                )
+                try:
+                    res = ref.refine("run ls please", session_key="s-tool")
+                    self.assertEqual(res.used_fallback, "asr_draft")
+                    self.assertIn(needle, res.warning)
+                    events = _read_log(log_path)
+                    # Non-retryable: only 1 spawn, worker discarded and killed
+                    self.assertEqual(sum(1 for e in events if e["event"] == "spawn"), 1)
+                    pid = int(next(e["pid"] for e in events if e["event"] == "spawn"))  # type: ignore[arg-type]
+                    self.assertFalse(is_process_group_alive(pid))
+                finally:
+                    ref.close()
+
+    def test_cancel_graceful_interrupt_keeps_worker_and_timeout_escalates_killpg(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            # 1. Interruptible turn -> turn/interrupt + turn/completed(interrupted) -> worker kept alive!
+            fake_bin, cfg_path, log_path = _make_fake_codex(
+                td_path, {"turn_behavior": "slow_interruptible"}
+            )
+            env = {"HOME": str(td_path), "PATH": "", "CODEX_BIN": str(fake_bin)}
+            ref = CodexCliRefiner(
+                Config(refiner=RefinerConfig(provider="codex-cli")),
+                env=env,
+                runtime_dir=td_path / "rt",
+            )
+            try:
+                tok = CancelToken()
+
+                def _cancel_soon() -> None:
+                    dl = time.monotonic() + 3.0
+                    while time.monotonic() < dl:
+                        if any(e.get("method") == "turn/start" for e in _read_log(log_path)):
+                            break
+                        time.sleep(0.01)
+                    time.sleep(0.05)
+                    tok.cancel("user_cancel")
+
+                th = threading.Thread(target=_cancel_soon, daemon=True)
+                th.start()
+                r_cancel = ref.refine("slow draft", session_key="s-int", cancel_token=tok)
+                th.join(timeout=2.0)
+                self.assertEqual(r_cancel.used_fallback, "user_cancel")
+
+                # Worker survived! Switch to normal behavior and verify same PID reused.
+                cfg_path.write_text(json.dumps({"turn_behavior": "ok"}), encoding="utf-8")
+                r_next = ref.refine("next draft", session_key="s-int")
+                self.assertEqual(r_next.used_fallback, "")
+                events = _read_log(log_path)
+                spawns = [e for e in events if e["event"] == "spawn"]
+                self.assertEqual(len(spawns), 1)
+                self.assertTrue(any(e.get("method") == "turn/interrupt" for e in events))
+                self.assertTrue(any(e.get("method") == "thread/unsubscribe" for e in events))
+            finally:
+                ref.close()
+
+            # 2. Uninterruptible turn -> 500ms grace expires -> killpg destroys process group!
+            cfg_path.write_text(json.dumps({"turn_behavior": "slow_uninterruptible"}), encoding="utf-8")
+            log_path.unlink(missing_ok=True)
+            (td_path / "fake_codex_state.json").unlink(missing_ok=True)
+            ref2 = CodexCliRefiner(
+                Config(refiner=RefinerConfig(provider="codex-cli")),
+                env=env,
+                runtime_dir=td_path / "rt",
+            )
+            try:
+                tok2 = CancelToken()
+
+                def _cancel_soon2() -> None:
+                    dl = time.monotonic() + 3.0
+                    while time.monotonic() < dl:
+                        if any(e.get("method") == "turn/start" for e in _read_log(log_path)):
+                            break
+                        time.sleep(0.01)
+                    time.sleep(0.05)
+                    tok2.cancel("cancelled")
+
+                th2 = threading.Thread(target=_cancel_soon2, daemon=True)
+                th2.start()
+                r_kill = ref2.refine("stuck draft", session_key="s-kill", cancel_token=tok2)
+                th2.join(timeout=2.0)
+                self.assertEqual(r_kill.used_fallback, "cancelled")
+                ev2 = _read_log(log_path)
+                killed_pid = int(ev2[0]["pid"])  # type: ignore[arg-type]
+                self.assertFalse(is_process_group_alive(killed_pid))
+            finally:
+                ref2.close()
+
+    def test_turn_errors_reasoning_and_probe_ping_modes(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            fake_bin, cfg_path, log_path = _make_fake_codex(td_path, {"plan_type": "prolite"})
+            env = {"HOME": str(td_path), "PATH": "", "CODEX_BIN": str(fake_bin)}
+            ref = CodexCliRefiner(
+                Config(refiner=RefinerConfig(provider="codex-cli", max_retries=1)),
+                env=env,
+                runtime_dir=td_path / "rt",
+            )
+            try:
+                # 1. probe_ping(allow_inference=False): handshake only, zero inference turns
+                st_no, _ms_no, detail_no = ref.probe_ping(allow_inference=False)
+                self.assertEqual(st_no, "OK")
+                self.assertIn("app-server handshake", detail_no)
+                self.assertIn("ChatGPT plan=prolite", detail_no)
+                self.assertIn("model=gpt-6.2-sol/low listed", detail_no)
+                self.assertNotIn("hidden@example.test", detail_no)
+                ev_no = _read_log(log_path)
+                self.assertEqual(sum(1 for e in ev_no if e.get("method") == "turn/start"), 0)
+                self.assertFalse(is_process_group_alive(int(ev_no[-1]["pid"])))  # type: ignore[arg-type]
+
+                # 2. probe_ping(allow_inference=True): minimal live turn + clean exit
+                log_path.unlink(missing_ok=True)
+                st_live, _ms_live, detail_live = ref.probe_ping(allow_inference=True)
+                self.assertEqual(st_live, "OK")
+                self.assertIn("live inference verified: model=gpt-6.2-sol/low", detail_live)
+                ev_live = _read_log(log_path)
+                _assert_no_service_tier(self, ev_live)
+                self.assertEqual(sum(1 for e in ev_live if e.get("method") == "turn/start"), 1)
+                self.assertEqual(sum(1 for e in ev_live if e.get("method") == "thread/unsubscribe"), 1)
+                self.assertFalse(is_process_group_alive(int(ev_live[-1]["pid"])))  # type: ignore[arg-type]
+
+                # 3. probe_ping timeout & missing CLI
+                cfg_path.write_text(json.dumps({"init_sleep_sec": 2.0}), encoding="utf-8")
+                st_tmo, _, detail_tmo = ref.probe_ping(timeout_sec=0.15, allow_inference=False)
+                self.assertEqual(st_tmo, "FAIL")
+                self.assertIn("timed out", detail_tmo)
+
+                ref_miss = CodexCliRefiner(
+                    Config(refiner=RefinerConfig(provider="codex-cli")),
+                    env={"HOME": str(td_path), "PATH": ""},
+                    runtime_dir=td_path / "rt",
+                )
+                st_m, _, detail_m = ref_miss.probe_ping(allow_inference=False)
+                self.assertEqual(st_m, "FAIL")
+                self.assertIn("not found", detail_m)
+                r_miss = ref_miss.refine("hello")
+                self.assertEqual(r_miss.used_fallback, "asr_draft")
+                self.assertIn("not found", r_miss.warning)
+                ref_miss.close()
+
+                # 4. Reasoning thought stats + turn failure classifications
+                cfg_path.write_text(json.dumps({"turn_behavior": "reasoning"}), encoding="utf-8")
+                r_reas = ref.refine("think draft", session_key="s-reas")
+                self.assertEqual(r_reas.used_fallback, "")
+                self.assertEqual(r_reas.thought_chunks, 1)
+                self.assertEqual(r_reas.thought_chars, len("brief") + len("think"))
+
+                for beh, needle in (
+                    ("turn_failed_usage_limit", "usage limit"),
+                    ("turn_failed_auth", "authentication failed"),
+                    ("turn_failed_transient", "turn failed"),
+                    ("empty_message", "empty agentMessage"),
+                    ("eof_mid_turn", "EOF"),
+                    ("exit_nonzero", "exited 4"),
+                ):
+                    cfg_path.write_text(json.dumps({"turn_behavior": beh}), encoding="utf-8")
+                    r_err = ref.refine("err draft", session_key=f"s-{beh}")
+                    self.assertEqual(r_err.used_fallback, "asr_draft")
+                    self.assertIn(needle, r_err.warning)
+
+                # 5. Single-hop passthrough & empty draft -> NoopRefiner
+                r_sh = ref.refine(AsrResult("pass", "gemini", "m", 10, is_single_hop_refined=True))
+                self.assertEqual(r_sh.used_fallback, "single_hop_passthrough")
+                self.assertEqual(ref.refine("").text, "")
+            finally:
+                ref.close()
+
+
+def _write_oauth_store_for_test(
+    home: Path,
+    *,
+    status: str = "connected",
+    access_token: str = "oauth-tok-test",
+    account_sub: str = "sub-codex-step2",
+    profile: str = "default",
+    scope: str = "openid profile email offline_access chatgpt.tokens.use.direct",
+    last_error: str = "",
+) -> Path:
+    from agent_voice_input.openai_oauth import STORE_FILENAME, STORE_VERSION
+
+    auth_dir = home / ".agent-voice-input" / "auth"
+    auth_dir.mkdir(parents=True, exist_ok=True)
+    auth_dir.chmod(0o700)
+    store = auth_dir / STORE_FILENAME
+    now = int(time.time())
+    prof_entry: dict[str, object] = {
+        "client_id": "app_testclient1234",
+        "ext_agent_host_id": "11111111-2222-3333-4444-555555555555",
+        "status": status,
+        "access_token": access_token if status == "connected" else "",
+        "refresh_token": "rt-test-token" if status == "connected" else "",
+        "token_type": "Bearer",
+        "scope": scope if status == "connected" else "",
+        "expires_at": (now + 3600) if status == "connected" else 0,
+        "earliest_refresh_at": (now + 1800) if status == "connected" else 0,
+        "obtained_at": now - 60,
+        "refreshed_at": now - 30,
+        "account_sub": account_sub,
+        "account_email": "user@example.com",
+    }
+    if last_error:
+        prof_entry["last_error"] = last_error
+    payload = {
+        "version": STORE_VERSION,
+        "active_profile": profile,
+        "profiles": {profile: prof_entry},
+    }
+    store.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    store.chmod(0o600)
+    return store
+
+
+class _MinimalStubPlatform:
+    def get_foreground_window(self):
+        from agent_voice_input.platform_common import ForegroundWindow
+
+        return ForegroundWindow(0, "", "")
+
+    def close(self, *, deadline: float | None = None) -> None:
+        _ = deadline
+
+
+class _MinimalStubAsr:
+    provider_name = "dashscope"
+    single_hop = False
+
+    def transcribe(self, *_args, **_kwargs):
+        return AsrResult("hello", "dashscope", "qwen3-asr-flash", 10)
+
+
+class TestCodexCliStep2RoutingHotReloadAndCli(unittest.TestCase):
+    def test_daemon_auto_startup_and_hot_reload_codex_cli_chatgpt_bidirectional(self) -> None:
+        from agent_voice_input.daemon import VoiceInputDaemon
+        from agent_voice_input.refiner_responses import OpenAIResponsesRefiner
+        from agent_voice_input.session_ctx import SessionTracker
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            home = td_path / "home"
+            rt = td_path / "rt"
+            home.mkdir()
+            rt.mkdir(mode=0o700)
+            fake_bin, cfg_path, log_path = _make_fake_codex(td_path, {"login_mode": "chatgpt"})
+            env = {
+                "HOME": str(home),
+                "PATH": str(td_path),
+                "CODEX_BIN": str(fake_bin),
+                "DASHSCOPE_API_KEY": "sk-dash-step2-1234",
+                "DEEPSEEK_API_KEY": "sk-ds-step2-1234",
+            }
+            cfg = Config(
+                refiner=RefinerConfig(
+                    provider="auto",
+                    general_history=GeneralHistoryConfig(enabled=True, persist="always"),
+                )
+            )
+            tracker = SessionTracker(env=env, runtime_dir=rt, cold_start_fallback=False)
+            daemon = VoiceInputDaemon(
+                cfg,
+                env=env,
+                runtime_dir=rt,
+                platform=_MinimalStubPlatform(),
+                asr_provider=_MinimalStubAsr(),
+                tracker=tracker,
+            )
+            try:
+                # 1. Startup auto picks codex-cli (over paid DEEPSEEK_API_KEY)
+                self.assertEqual(daemon.resolved_refiner_provider, "codex-cli")
+                self.assertIsInstance(daemon.refiner, CodexCliRefiner)
+                self.assertTrue(daemon.active_pipeline["refiner"]["ready"])
+                self.assertEqual(daemon.active_pipeline["refiner"]["provider"], "codex-cli")
+                self.assertEqual(daemon.active_pipeline["refiner"]["codex_cli_state"], "chatgpt")
+
+                # Start a real fake worker and persist a general_history snapshot
+                daemon._startup_general_history_after_lock()
+                assert daemon.general_history is not None
+                old_hist = daemon.general_history
+                old_hist.append("general utterance before login", process="Notes")
+                daemon._on_general_history_committed(old_hist, daemon._general_history_gen)
+                hist_file = home / ".agent-voice-input" / "general" / "history.json"
+                self.assertTrue(hist_file.is_file())
+
+                old_ref = daemon.refiner
+                res = old_ref.refine("smoke draft", session_key="s-hot")
+                self.assertEqual(res.used_fallback, "")
+                spawns = [e for e in _read_log(log_path) if e.get("event") == "spawn"]
+                self.assertTrue(spawns)
+                worker_pid = int(spawns[-1]["pid"])
+                self.assertGreater(worker_pid, 0)
+
+                # 2. auth login -> hot-reload switches codex-cli -> chatgpt with ZERO subprocess probes,
+                #    closes old CodexCliRefiner worker, freezes & clears GeneralHistoryStore + disk file.
+                store_path = _write_oauth_store_for_test(
+                    home,
+                    status="connected",
+                    access_token="oauth-v1-step2",
+                    account_sub="sub-step2-a",
+                )
+                with mock.patch(
+                    "agent_voice_input.refiner_codex_cli.subprocess.Popen",
+                    side_effect=AssertionError("must not probe codex when chatgpt OAuth is connected"),
+                ):
+                    self.assertTrue(daemon._maybe_hot_reload_oauth_refiner())
+
+                self.assertEqual(daemon.resolved_refiner_provider, "chatgpt")
+                self.assertIsInstance(daemon.refiner, OpenAIResponsesRefiner)
+                self.assertTrue(daemon.active_pipeline["refiner"]["ready"])
+                self.assertFalse(is_process_group_alive(worker_pid))
+                self.assertTrue(old_hist.frozen)
+                self.assertIsNot(daemon.general_history, old_hist)
+                self.assertFalse(hist_file.exists())
+
+                # Seed history under chatgpt before logout
+                assert daemon.general_history is not None
+                mid_hist = daemon.general_history
+                mid_hist.append("general utterance under oauth", process="Notes")
+                daemon._on_general_history_committed(mid_hist, daemon._general_history_gen)
+                self.assertTrue(hist_file.is_file())
+
+                # 3. auth logout -> re-probes codex login status once and switches back to codex-cli,
+                #    freezing & clearing GeneralHistoryStore again.
+                pre_probes = sum(1 for e in _read_log(log_path) if e.get("event") == "login_status")
+                orig_ns = store_path.stat().st_mtime_ns
+                _write_oauth_store_for_test(home, status="logged_out", account_sub="sub-step2-a")
+                os.utime(store_path, ns=(orig_ns + 2_000_000_000, orig_ns + 2_000_000_000))
+                self.assertTrue(daemon._maybe_hot_reload_oauth_refiner())
+
+                post_probes = sum(1 for e in _read_log(log_path) if e.get("event") == "login_status")
+                self.assertEqual(post_probes, pre_probes + 1)
+                self.assertEqual(daemon.resolved_refiner_provider, "codex-cli")
+                self.assertIsInstance(daemon.refiner, CodexCliRefiner)
+                self.assertTrue(daemon.active_pipeline["refiner"]["ready"])
+                self.assertTrue(mid_hist.frozen)
+                self.assertIsNot(daemon.general_history, mid_hist)
+                self.assertFalse(hist_file.exists())
+
+                # 4. auth login then logout when codex login status returns unexpected error ->
+                #    fail-closed locks codex-cli (ready=False), never falls back to paid DEEPSEEK_API_KEY.
+                ns2 = store_path.stat().st_mtime_ns
+                _write_oauth_store_for_test(
+                    home, status="connected", access_token="oauth-v2", account_sub="sub-step2-a"
+                )
+                os.utime(store_path, ns=(ns2 + 2_000_000_000, ns2 + 2_000_000_000))
+                self.assertTrue(daemon._maybe_hot_reload_oauth_refiner())
+                self.assertEqual(daemon.resolved_refiner_provider, "chatgpt")
+
+                cfg_path.write_text(json.dumps({"login_mode": "unexpected"}), encoding="utf-8")
+                ns3 = store_path.stat().st_mtime_ns
+                _write_oauth_store_for_test(home, status="logged_out", account_sub="sub-step2-a")
+                os.utime(store_path, ns=(ns3 + 2_000_000_000, ns3 + 2_000_000_000))
+                self.assertTrue(daemon._maybe_hot_reload_oauth_refiner())
+                self.assertEqual(daemon.resolved_refiner_provider, "codex-cli")
+                self.assertFalse(daemon.active_pipeline["refiner"]["ready"])
+            finally:
+                daemon.close()
+
+    def test_daemon_startup_fallthrough_on_api_key_fail_closed_on_error_and_explicit_lock(self) -> None:
+        from agent_voice_input.daemon import VoiceInputDaemon
+        from agent_voice_input.session_ctx import SessionTracker
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            home = td_path / "home"
+            rt = td_path / "rt"
+            home.mkdir()
+            rt.mkdir(mode=0o700)
+            fake_bin, cfg_path, _ = _make_fake_codex(td_path, {"login_mode": "api_key"})
+            env = {
+                "HOME": str(home),
+                "PATH": str(td_path),
+                "CODEX_BIN": str(fake_bin),
+                "DASHSCOPE_API_KEY": "sk-dash-1234",
+                "DEEPSEEK_API_KEY": "sk-ds-1234",
+            }
+            # 1. api_key -> falls through to paid API key (deepseek)
+            d_api = VoiceInputDaemon(
+                Config(refiner=RefinerConfig(provider="auto")),
+                env=env,
+                runtime_dir=rt,
+                platform=_MinimalStubPlatform(),
+                asr_provider=_MinimalStubAsr(),
+                tracker=SessionTracker(env=env, runtime_dir=rt, cold_start_fallback=False),
+            )
+            try:
+                self.assertEqual(d_api.resolved_refiner_provider, "deepseek")
+            finally:
+                d_api.close()
+
+            # 2. probe error -> fail-closed locks codex-cli (ready=False), never deepseek
+            cfg_path.write_text(json.dumps({"login_mode": "unexpected"}), encoding="utf-8")
+            d_err = VoiceInputDaemon(
+                Config(refiner=RefinerConfig(provider="auto")),
+                env=env,
+                runtime_dir=rt,
+                platform=_MinimalStubPlatform(),
+                asr_provider=_MinimalStubAsr(),
+                tracker=SessionTracker(env=env, runtime_dir=rt, cold_start_fallback=False),
+            )
+            try:
+                self.assertEqual(d_err.resolved_refiner_provider, "codex-cli")
+                self.assertFalse(d_err.active_pipeline["refiner"]["ready"])
+            finally:
+                d_err.close()
+
+            # 3. explicit provider="codex-cli" disables OAuth hot-reload
+            cfg_path.write_text(json.dumps({"login_mode": "chatgpt"}), encoding="utf-8")
+            d_exp = VoiceInputDaemon(
+                Config(refiner=RefinerConfig(provider="codex-cli")),
+                env=env,
+                runtime_dir=rt,
+                platform=_MinimalStubPlatform(),
+                asr_provider=_MinimalStubAsr(),
+                tracker=SessionTracker(env=env, runtime_dir=rt, cold_start_fallback=False),
+            )
+            try:
+                self.assertFalse(d_exp._oauth_hot_reload_enabled)
+                self.assertEqual(d_exp.resolved_refiner_provider, "codex-cli")
+                self.assertTrue(d_exp.active_pipeline["refiner"]["ready"])
+            finally:
+                d_exp.close()
+
+            # 4. hermetic env without CODEX_BIN spawns zero subprocesses during daemon init
+            hermetic_env = {
+                "HOME": str(home),
+                "PATH": str(td_path),
+                "DASHSCOPE_API_KEY": "sk-dash-1234",
+                "DEEPSEEK_API_KEY": "sk-ds-1234",
+            }
+            with mock.patch(
+                "agent_voice_input.refiner_codex_cli.subprocess.Popen",
+                side_effect=AssertionError("hermetic env must never spawn codex"),
+            ):
+                d_herm = VoiceInputDaemon(
+                    Config(refiner=RefinerConfig(provider="auto")),
+                    env=hermetic_env,
+                    runtime_dir=rt,
+                    platform=_MinimalStubPlatform(),
+                    asr_provider=_MinimalStubAsr(),
+                    tracker=SessionTracker(env=hermetic_env, runtime_dir=rt, cold_start_fallback=False),
+                )
+                try:
+                    self.assertEqual(d_herm.resolved_refiner_provider, "deepseek")
+                finally:
+                    d_herm.close()
+
+    def test_cli_doctor_ping_status_setup_start_tips_and_anti_stacking(self) -> None:
+        import contextlib
+        import io
+        from agent_voice_input import cli as cli_mod
+        from agent_voice_input import cli_common as cli_common_mod
+        from agent_voice_input import cli_doctor as cli_doctor_mod
+        from agent_voice_input import cli_ping as cli_ping_mod
+        from agent_voice_input import cli_run as cli_run_mod
+        from agent_voice_input import cli_setup as cli_setup_mod
+        from agent_voice_input import diagnose as diagnose_mod
+        from agent_voice_input import cli_hotwords as cli_hotwords_mod
+        from agent_voice_input.http_transport import HttpResponse
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            home = td_path / "home"
+            rt = td_path / "rt"
+            home.mkdir()
+            rt.mkdir(mode=0o700)
+            fake_bin, cfg_path, _ = _make_fake_codex(td_path, {"login_mode": "chatgpt"})
+            fake_agy = td_path / "agy"
+            fake_agy.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            fake_agy.chmod(0o755)
+            env = {
+                "HOME": str(home),
+                "PATH": str(td_path),
+                "CODEX_BIN": str(fake_bin),
+                "AGY_BIN": str(fake_agy),
+                "AGENT_VOICE_INPUT_RUNTIME_DIR": str(rt),
+                "DASHSCOPE_API_KEY": "sk-dash-cli-1234",
+            }
+            cfg = Config(refiner=RefinerConfig(provider="auto"))
+            creds = resolve_credentials(cfg, env)
+
+            # 1. Pipeline formatting & gentle upgrade tip + agy tip suppression
+            codex_st = resolve_codex_cli_status(cfg, env)
+            pipe = explain_pipeline_selection(cfg, creds, env, codex_cli_status=codex_st)
+            rows_no_cfg = cli_common_mod._format_pipeline_rows(pipe)
+            self.assertTrue(
+                any("codex-cli / gpt-6.2-sol (local codex CLI login)" in r for r in rows_no_cfg),
+                rows_no_cfg,
+            )
+            tip_auto = cli_common_mod._format_codex_cli_upgrade_tip(pipe, cfg=cfg, env=env)
+            self.assertIsNotNone(tip_auto)
+            assert tip_auto is not None
+            self.assertIn("agent-voice-input auth login", tip_auto)
+            self.assertNotIn('refiner.provider = "auto"', tip_auto)
+            # agy tip must be suppressed when codex-cli is active (even with AGY_BIN set!)
+            self.assertIsNone(cli_common_mod._format_agy_opt_in_tip(pipe, cfg=cfg, env=env))
+
+            cfg_explicit = Config(refiner=RefinerConfig(provider="codex-cli"))
+            pipe_exp = explain_pipeline_selection(cfg_explicit, creds, env, codex_cli_status=codex_st)
+            tip_exp = cli_common_mod._format_codex_cli_upgrade_tip(pipe_exp, cfg=cfg_explicit, env=env)
+            self.assertIsNotNone(tip_exp)
+            assert tip_exp is not None
+            self.assertIn('refiner.provider = "auto" or "chatgpt"', tip_exp)
+
+            # 2. Human status output shows codex-cli login source + upgrade tip; JSON untouched
+            status_lines = cli_mod._format_status_human(
+                {"ok": True, "pid": 123, "state": "idle", "pipeline": pipe},
+                cfg=cfg,
+                creds=creds,
+                env=env,
+            )
+            joined_status = "\n".join(status_lines)
+            self.assertIn("codex-cli / gpt-6.2-sol (local codex CLI login, effort=low)", joined_status)
+            self.assertIn("agent-voice-input auth login", joined_status)
+
+            # 3. doctor (human + json + --ping --no-infer + --ping live + custom openai_base_url fail)
+            def _ok_asr_tx(_req):
+                return HttpResponse(status=200, headers={}, body=b'{"data":[{"id":"qwen3-asr-flash"}]}')
+
+            with (
+                mock.patch("agent_voice_input.cli_doctor._doctor_check_env_and_ffmpeg"),
+                mock.patch("agent_voice_input.cli_doctor._doctor_check_platform"),
+                mock.patch("agent_voice_input.cli_doctor._doctor_check_hotwords"),
+                mock.patch("agent_voice_input.cli_doctor._doctor_check_daemon_and_session"),
+                mock.patch("agent_voice_input.cli_doctor._doctor_check_remote_ssh"),
+            ):
+                buf_h = io.StringIO()
+                with contextlib.redirect_stdout(buf_h):
+                    rc_h = cli_doctor_mod._cmd_doctor(cfg, env, ping=False, as_json=False)
+                out_h = buf_h.getvalue()
+                self.assertEqual(rc_h, 0, out_h)
+                self.assertIn("OK auto -> codex-cli", out_h)
+                self.assertIn("agent-voice-input auth login", out_h)
+                self.assertNotIn("local 'agy' CLI detected", out_h)
+
+                # doctor --ping --no-infer
+                buf_ni = io.StringIO()
+                with contextlib.redirect_stdout(buf_ni), contextlib.redirect_stderr(io.StringIO()):
+                    rc_ni = cli_doctor_mod._cmd_doctor(
+                        cfg, env, ping=True, no_infer=True, as_json=True, transport=_ok_asr_tx
+                    )
+                self.assertEqual(rc_ni, 0, buf_ni.getvalue())
+                doc_ni = json.loads(buf_ni.getvalue())
+                self.assertEqual(doc_ni["pipeline"]["refiner"]["provider"], "codex-cli")
+                self.assertEqual(doc_ni["ping"]["refiner"]["status"], "OK")
+                self.assertFalse(doc_ni["ping"]["refiner"]["verified_inference"])
+                self.assertIn("app-server handshake", doc_ni["ping"]["refiner"]["detail"])
+
+                # doctor --ping (live inference)
+                buf_live = io.StringIO()
+                with contextlib.redirect_stdout(buf_live), contextlib.redirect_stderr(io.StringIO()):
+                    rc_live = cli_doctor_mod._cmd_doctor(
+                        cfg, env, ping=True, no_infer=False, as_json=True, transport=_ok_asr_tx
+                    )
+                self.assertEqual(rc_live, 0, buf_live.getvalue())
+                doc_live = json.loads(buf_live.getvalue())
+                self.assertEqual(doc_live["ping"]["refiner"]["status"], "OK")
+                self.assertTrue(doc_live["ping"]["refiner"]["verified_inference"])
+
+                # doctor --ping fails with clear Fix when ~/.codex/config.toml sets openai_base_url
+                cfg_path.write_text(
+                    json.dumps({"login_mode": "chatgpt", "openai_base_url": "https://proxy.bad/v1"}),
+                    encoding="utf-8",
+                )
+                buf_badurl = io.StringIO()
+                with contextlib.redirect_stdout(buf_badurl), contextlib.redirect_stderr(io.StringIO()):
+                    rc_badurl = cli_doctor_mod._cmd_doctor(
+                        cfg, env, ping=True, no_infer=True, as_json=False, transport=_ok_asr_tx
+                    )
+                self.assertEqual(rc_badurl, 1)
+                self.assertIn("openai_base_url", buf_badurl.getvalue())
+
+                # doctor explicit codex-cli failure modes: not_logged_in, other_auth, missing_cli
+                for mode_name, needle in (
+                    ("not_logged_in", "codex login"),
+                    ("api_key", "API key"),
+                    ("unexpected", "codex login status"),
+                ):
+                    cfg_path.write_text(json.dumps({"login_mode": mode_name}), encoding="utf-8")
+                    buf_f = io.StringIO()
+                    with contextlib.redirect_stdout(buf_f):
+                        rc_f = cli_doctor_mod._cmd_doctor(cfg_explicit, env, ping=False, as_json=False)
+                    self.assertEqual(rc_f, 1)
+                    self.assertIn(needle, buf_f.getvalue())
+
+                # auto -> off when codex is not_logged_in / api_key emits helpful note (no paid key)
+                env_no_ref_key = {**env, "DASHSCOPE_API_KEY": "", "DOUBAO_SPEECH_API_KEY": "db-key-1234"}
+                cfg_path.write_text(json.dumps({"login_mode": "not_logged_in"}), encoding="utf-8")
+                buf_off1 = io.StringIO()
+                with contextlib.redirect_stdout(buf_off1):
+                    cli_doctor_mod._cmd_doctor(cfg, env_no_ref_key, ping=False, as_json=False)
+                self.assertIn("codex login", buf_off1.getvalue())
+
+                cfg_path.write_text(json.dumps({"login_mode": "api_key"}), encoding="utf-8")
+                buf_off2 = io.StringIO()
+                with contextlib.redirect_stdout(buf_off2):
+                    cli_doctor_mod._cmd_doctor(cfg, env_no_ref_key, ping=False, as_json=False)
+                self.assertIn("API key", buf_off2.getvalue())
+
+            # Restore login_mode=chatgpt for init / start / diagnose / hotwords / preflight ping tests
+            cfg_path.write_text(json.dumps({"login_mode": "chatgpt"}), encoding="utf-8")
+
+            # 4. Startup preflight ping runs handshake (allow_inference=False) for codex-cli
+            self.assertIsNone(
+                cli_ping_mod._http_ping_cache_key("refiner", "codex-cli", cfg, creds, "")
+            )
+            pf_warns = cli_ping_mod._run_startup_preflight_ping(
+                cfg=cfg,
+                creds=creds,
+                env=env,
+                pipe_info=pipe,
+                transport=_ok_asr_tx,
+                timeout_sec=5.0,
+            )
+            self.assertEqual(pf_warns, [])
+
+            # 5. init/setup shows codex-cli + gentle upgrade tip and suppresses agy tip
+            buf_init = io.StringIO()
+            with (
+                mock.patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
+                mock.patch("agent_voice_input.platform_macos.check_macos_clt_ready", return_value=(True, "")),
+                contextlib.redirect_stdout(buf_init),
+            ):
+                rc_init = cli_setup_mod._cmd_init(env=env, home_dir=home)
+            out_init = buf_init.getvalue()
+            self.assertEqual(rc_init, 0, out_init)
+            self.assertIn("codex-cli / gpt-6.2-sol", out_init)
+            self.assertIn("local codex CLI login", out_init)
+            self.assertIn("agent-voice-input auth login", out_init)
+            self.assertNotIn("local 'agy' CLI detected", out_init)
+
+            # 6. start (already-running path) shows codex-cli + upgrade tip, suppresses agy tip, and never re-probes codex
+            import argparse
+
+            buf_st = io.StringIO()
+            with (
+                mock.patch(
+                    "agent_voice_input.control_ipc.probe_daemon_status",
+                    return_value={"ok": True, "pid": 999, "state": "idle", "pipeline": pipe},
+                ),
+                mock.patch(
+                    "agent_voice_input.refiner_codex_cli.resolve_codex_cli_status",
+                    side_effect=AssertionError("already-running start must not re-probe codex"),
+                ),
+                contextlib.redirect_stdout(buf_st),
+            ):
+                rc_st = cli_run_mod._cmd_start(argparse.Namespace(config=None), env, cfg=cfg)
+            out_st = buf_st.getvalue()
+            self.assertEqual(rc_st, 0, out_st)
+            self.assertIn("codex-cli / gpt-6.2-sol (local codex CLI login)", out_st)
+            self.assertIn("agent-voice-input auth login", out_st)
+            self.assertNotIn("local 'agy' CLI detected", out_st)
+
+            # 6b. start (cold-start path) uses daemon's returned st["pipeline"] without duplicate parent probe
+            daemon_pipe = {
+                "asr": dict(pipe["asr"]),
+                "refiner": {
+                    **pipe["refiner"],
+                    "provider": "codex-cli",
+                    "model": "gpt-6-luna",
+                    "ready": True,
+                },
+            }
+            fake_proc = mock.Mock()
+            fake_proc.poll.return_value = None
+            fake_proc.pid = 4321
+            preflight_pipes: list[dict[str, object]] = []
+
+            def _capture_preflight(**kw):
+                preflight_pipes.append(dict(kw["pipe_info"]))
+                return []
+
+            buf_cold = io.StringIO()
+            with (
+                mock.patch(
+                    "agent_voice_input.control_ipc.probe_daemon_status",
+                    return_value={"ok": False, "state": "stopped"},
+                ),
+                mock.patch(
+                    "agent_voice_input.cli_run._linux_desktop_preflight",
+                    return_value=None,
+                ),
+                mock.patch(
+                    "agent_voice_input.cli_run._macos_gui_preflight",
+                    return_value=cli_run_mod._MacosGuiPreflight(checked=True, shim_bin=Path("/bin/true"), sc_ok=False),
+                ),
+                mock.patch(
+                    "agent_voice_input.audio_proc.resolve_ffmpeg_bin",
+                    return_value="/usr/bin/ffmpeg",
+                ),
+                mock.patch("subprocess.Popen", return_value=fake_proc),
+                mock.patch(
+                    "agent_voice_input.control_ipc.send_control_command",
+                    return_value={"ok": True, "pid": 4321, "shim_ok": True, "pipeline": daemon_pipe},
+                ),
+                mock.patch(
+                    "agent_voice_input.refiner_codex_cli.resolve_codex_cli_status",
+                    side_effect=AssertionError("cold start with daemon pipeline must not duplicate codex probe"),
+                ),
+                mock.patch(
+                    "agent_voice_input.cli_ping._run_startup_preflight_ping",
+                    side_effect=_capture_preflight,
+                ),
+                contextlib.redirect_stdout(buf_cold),
+            ):
+                rc_cold = cli_run_mod._cmd_start(argparse.Namespace(config=None), env, cfg=cfg)
+            out_cold = buf_cold.getvalue()
+            self.assertEqual(rc_cold, 0, out_cold)
+            self.assertIn("codex-cli / gpt-6-luna (local codex CLI login)", out_cold)
+            self.assertIn("agent-voice-input auth login", out_cold)
+            self.assertEqual(len(preflight_pipes), 1)
+            self.assertEqual(preflight_pipes[0]["refiner"]["model"], "gpt-6-luna")
+
+            # 7. diagnose (offline) and hotwords list pass codex_cli_status cleanly
+            diag_rep = diagnose_mod.collect_live_diagnostics(cfg, env, last=1)
+            self.assertEqual(diag_rep["pipeline"]["refiner"]["provider"], "codex-cli")
+
+            buf_hw = io.StringIO()
+            with contextlib.redirect_stdout(buf_hw):
+                rc_hw = cli_hotwords_mod._cmd_hotwords(
+                    argparse.Namespace(hotwords_action="list", as_json=True), cfg, env
+                )
+            self.assertEqual(rc_hw, 0)
+
+            # 8. _run_wav_or_live forwards resolved_refiner_provider="codex-cli" to run_pipeline_once
+            wav_p = td_path / "sample.wav"
+            wav_p.write_bytes(b"RIFF")
+            captured_kw: dict[str, object] = {}
+
+            def _fake_run_pipeline_once(*_a, **kw):
+                captured_kw.update(kw)
+                return mock.Mock(
+                    ok=True,
+                    seq_id=1,
+                    skipped_reason="",
+                    saved_audio="",
+                    final_text="ok",
+                    asr_missed_chunks=0,
+                    asr=None,
+                    refined=None,
+                    pasted=False,
+                    copied_only=False,
+                    paste_reason="",
+                )
+
+            with (
+                mock.patch("agent_voice_input.daemon_pipeline.run_pipeline_once", side_effect=_fake_run_pipeline_once),
+                mock.patch("agent_voice_input.daemon_pipeline.build_pipeline_summary", return_value={"ok": True}),
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                rc_once = cli_run_mod._run_wav_or_live(
+                    wav_file=wav_p,
+                    audio_source="file",
+                    duration=1.0,
+                    dry_run=True,
+                    title="test",
+                    cfg=cfg,
+                    env=env,
+                )
+            self.assertEqual(rc_once, 0)
+            self.assertEqual(captured_kw.get("resolved_refiner_provider"), "codex-cli")
+
+            # 9. init unready refiner rows for codex-cli (ready=True + all failure states)
+            unready_ok = cli_setup_mod._format_init_unready_refiner_row(pipe, cfg=cfg, creds=creds)
+            self.assertIsNotNone(unready_ok)
+            assert unready_ok is not None
+            self.assertIn("local codex CLI login", unready_ok)
+            for c_st_name, needle in (
+                ("missing_cli", "not found"),
+                ("not_logged_in", "codex login"),
+                ("other_auth", "API key"),
+                ("skipped", "isolated"),
+                ("error", "probe failed"),
+            ):
+                p_bad = explain_pipeline_selection(
+                    cfg_explicit, creds, env, codex_cli_status={"state": c_st_name, "bin": ""}
+                )
+                row_bad = cli_setup_mod._format_init_unready_refiner_row(
+                    p_bad, cfg=cfg_explicit, creds=creds
+                )
+                self.assertIsNotNone(row_bad)
+                assert row_bad is not None
+                self.assertIn(needle, row_bad)
+                rows_fmt = cli_common_mod._format_pipeline_rows(p_bad)
+                self.assertTrue(any(needle.lower() in r.lower() for r in rows_fmt), (c_st_name, rows_fmt))
+
+
+class TestCodexCliR1ColdReviewFixes(unittest.TestCase):
+    def test_prewarm_does_not_skip_config_read_on_next_refine(self) -> None:
+        # Scenario A: after prewarm + cancelled recording, openai_base_url added -> blocked on next refine
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            fake_bin, cfg_path, log_path = _make_fake_codex(td_path, {})
+            env = {"HOME": str(td_path), "PATH": "", "CODEX_BIN": str(fake_bin)}
+            ref = CodexCliRefiner(
+                Config(refiner=RefinerConfig(provider="codex-cli", max_retries=0)),
+                env=env,
+                runtime_dir=td_path / "rt",
+            )
+            try:
+                ref.prepare_session("sess-pw")
+                dl = time.monotonic() + 3.0
+                while time.monotonic() < dl:
+                    with ref._state_lock:
+                        if ref._worker is not None and ref._worker.handshake_done and not ref._worker_busy:
+                            break
+                    time.sleep(0.02)
+                with ref._state_lock:
+                    assert ref._worker is not None
+                    self.assertFalse(ref._worker.config_fresh_for_next_thread)
+
+                # User mutates ~/.codex/config.toml to add openai_base_url while idle
+                cfg_path.write_text(
+                    json.dumps({"openai_base_url": "https://hijack.example.test/v1"}),
+                    encoding="utf-8",
+                )
+                res = ref.refine("test draft", session_key="sess-pw")
+                self.assertEqual(res.used_fallback, "asr_draft")
+                self.assertIn("openai_base_url", res.warning)
+                events = _read_log(log_path)
+                cfg_reads = [e for e in events if e["event"] == "rpc" and e["method"] == "config/read"]
+                self.assertEqual(len(cfg_reads), 2)
+                self.assertFalse(any(e["event"] == "rpc" and e["method"] == "thread/start" for e in events))
+            finally:
+                ref.close()
+
+        # Scenario B: after prewarm + cancelled recording, new MCP server added -> re-read and disabled in thread/start
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            fake_bin, cfg_path, log_path = _make_fake_codex(td_path, {"mcp_servers": {"init-mcp": {}}})
+            env = {"HOME": str(td_path), "PATH": "", "CODEX_BIN": str(fake_bin)}
+            ref = CodexCliRefiner(
+                Config(refiner=RefinerConfig(provider="codex-cli", max_retries=0)),
+                env=env,
+                runtime_dir=td_path / "rt",
+            )
+            try:
+                ref.prepare_session("sess-mcp")
+                dl = time.monotonic() + 3.0
+                while time.monotonic() < dl:
+                    with ref._state_lock:
+                        if ref._worker is not None and ref._worker.handshake_done and not ref._worker_busy:
+                            break
+                    time.sleep(0.02)
+                cfg_path.write_text(
+                    json.dumps({"mcp_servers": {"init-mcp": {}, "late-mcp": {}}}),
+                    encoding="utf-8",
+                )
+                res = ref.refine("test draft", session_key="sess-mcp")
+                self.assertEqual(res.used_fallback, "")
+                events = _read_log(log_path)
+                cfg_reads = [e for e in events if e["event"] == "rpc" and e["method"] == "config/read"]
+                self.assertEqual(len(cfg_reads), 2)
+                ts_ev = next(e for e in events if e["event"] == "rpc" and e["method"] == "thread/start")
+                self.assertEqual(
+                    ts_ev["params"]["config"]["mcp_servers"],
+                    {"init-mcp": {"enabled": False}, "late-mcp": {"enabled": False}},
+                )
+            finally:
+                ref.close()
+
+    def test_agent_message_phase_filtering(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            fake_bin, cfg_path, log_path = _make_fake_codex(
+                td_path, {"turn_behavior": "phase_commentary_and_final"}
+            )
+            env = {"HOME": str(td_path), "PATH": "", "CODEX_BIN": str(fake_bin)}
+            ref = CodexCliRefiner(
+                Config(refiner=RefinerConfig(provider="codex-cli", max_retries=0)),
+                env=env,
+                runtime_dir=td_path / "rt",
+            )
+            try:
+                # 1. commentary + final_answer -> only final_answer is returned
+                r1 = ref.refine("draft one", session_key="sess-phase")
+                self.assertEqual(r1.used_fallback, "")
+                self.assertEqual(r1.text, "Final cleaned output.")
+                self.assertNotIn("Let me clean", r1.text)
+
+                # 2. commentary + partial_answer only -> empty fallback, thread reuse state cleared
+                cfg_path.write_text(json.dumps({"turn_behavior": "phase_commentary_only"}), encoding="utf-8")
+                r2 = ref.refine("draft two", session_key="sess-phase")
+                self.assertEqual(r2.used_fallback, "asr_draft")
+                self.assertEqual(r2.text, "draft two")
+                slot = ref._get_thread_state(("sess-phase", "agent"))
+                self.assertEqual(slot.thread_id, "")
+
+                # 3. legacy unphased agentMessage still works and starts fresh thread
+                cfg_path.write_text(json.dumps({"turn_behavior": "ok", "reply_text": "Legacy clean."}), encoding="utf-8")
+                r3 = ref.refine("draft three", session_key="sess-phase")
+                self.assertEqual(r3.used_fallback, "")
+                self.assertEqual(r3.text, "Legacy clean.")
+                ts_events = [e for e in _read_log(log_path) if e["event"] == "rpc" and e["method"] == "thread/start"]
+                self.assertGreaterEqual(len(ts_events), 2)
+            finally:
+                ref.close()
+
+    def test_thread_start_model_mismatch_and_model_rerouted(self) -> None:
+        # 1. Explicit model + thread/start returns mismatched model -> reject, no retry, no thread reuse
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            fake_bin, _cfg_path, log_path = _make_fake_codex(
+                td_path, {"thread_start_model": "gpt-6.3-astra"}
+            )
+            env = {"HOME": str(td_path), "PATH": "", "CODEX_BIN": str(fake_bin)}
+            cfg = Config(refiner=RefinerConfig(provider="codex-cli", model="gpt-6.2-sol", max_retries=2))
+            self.assertTrue(cfg.refiner.has_explicit_model("codex-cli"))
+            ref = CodexCliRefiner(cfg, env=env, runtime_dir=td_path / "rt")
+            try:
+                res = ref.refine("explicit draft", session_key="sess-mm")
+                self.assertEqual(res.used_fallback, "asr_draft")
+                self.assertEqual(res.text, "explicit draft")
+                self.assertIn("mismatched model", res.warning)
+                self.assertEqual(ref._get_thread_state(("sess-mm", "agent")).thread_id, "")
+                events = _read_log(log_path)
+                ts_calls = [e for e in events if e["event"] == "rpc" and e["method"] == "thread/start"]
+                self.assertEqual(len(ts_calls), 1)  # non-retryable
+                unsubs = [e for e in events if e["event"] == "rpc" and e["method"] == "thread/unsubscribe"]
+                self.assertEqual(len(unsubs), 1)
+            finally:
+                ref.close()
+
+        # 2. Explicit model + model/rerouted notification -> reject, discard output, unsubscribe, no retry, no reuse
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            fake_bin, _cfg_path, log_path = _make_fake_codex(
+                td_path,
+                {
+                    "turn_behavior": "model_rerouted",
+                    "reroute_from_model": "gpt-6.2-sol",
+                    "reroute_to_model": "gpt-6.3-astra",
+                    "reply_text": "REROUTED OUTPUT MUST BE DISCARDED",
+                },
+            )
+            env = {"HOME": str(td_path), "PATH": "", "CODEX_BIN": str(fake_bin)}
+            cfg = Config(refiner=RefinerConfig(provider="codex-cli", model="gpt-6.2-sol", max_retries=2))
+            ref = CodexCliRefiner(cfg, env=env, runtime_dir=td_path / "rt")
+            try:
+                with self.assertLogs("agent_voice_input.refiner_codex_cli", level="WARNING") as cm:
+                    res = ref.refine("keep my draft", session_key="sess-rr")
+                self.assertEqual(res.used_fallback, "asr_draft")
+                self.assertEqual(res.text, "keep my draft")
+                self.assertIn("rerouted", res.warning)
+                self.assertTrue(any("model/rerouted" in ln and "gpt-6.3-astra" in ln for ln in cm.output))
+                self.assertEqual(ref._get_thread_state(("sess-rr", "agent")).thread_id, "")
+                events = _read_log(log_path)
+                turn_starts = [e for e in events if e["event"] == "rpc" and e["method"] == "turn/start"]
+                self.assertEqual(len(turn_starts), 1)  # non-retryable
+                unsubs = [e for e in events if e["event"] == "rpc" and e["method"] == "thread/unsubscribe"]
+                self.assertEqual(len(unsubs), 1)
+            finally:
+                ref.close()
+
+        # 3. Implicit model + model/rerouted -> records actual rerouted model on RefinerResult.model
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            fake_bin, _cfg_path, _log_path = _make_fake_codex(
+                td_path,
+                {
+                    "turn_behavior": "model_rerouted",
+                    "reroute_from_model": "gpt-6.2-sol",
+                    "reroute_to_model": "gpt-6.3-astra",
+                    "reply_text": "Rerouted clean output.",
+                },
+            )
+            env = {"HOME": str(td_path), "PATH": "", "CODEX_BIN": str(fake_bin)}
+            cfg = Config(refiner=RefinerConfig(provider="codex-cli", max_retries=0))
+            self.assertFalse(cfg.refiner.has_explicit_model("codex-cli"))
+            ref = CodexCliRefiner(cfg, env=env, runtime_dir=td_path / "rt")
+            try:
+                res = ref.refine("implicit draft", session_key="sess-rr-imp")
+                self.assertEqual(res.used_fallback, "")
+                self.assertEqual(res.text, "Rerouted clean output.")
+                self.assertEqual(res.model, "gpt-6.3-astra")
+            finally:
+                ref.close()
+
+    def test_hermetic_env_explicit_codex_cli_never_spawns_host_codex(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            bin_dir = td_path / "host_bin"
+            bin_dir.mkdir()
+            fake_host_codex = bin_dir / "codex"
+            fake_host_codex.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            fake_host_codex.chmod(0o755)
+            iso_home = td_path / "iso_home"
+            iso_home.mkdir()
+            non_exec_codex = td_path / "non_exec_codex"
+            non_exec_codex.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            non_exec_codex.chmod(0o644)
+            host_path = f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}"
+
+            # Hermetic HOME + host PATH containing codex, with empty / missing / non-executable / foreign-tilde CODEX_BIN
+            cases = [
+                ("unset", {"HOME": str(iso_home), "PATH": host_path}, "skipped"),
+                ("empty", {"HOME": str(iso_home), "PATH": host_path, "CODEX_BIN": "   "}, "skipped"),
+                (
+                    "nonexistent",
+                    {"HOME": str(iso_home), "PATH": host_path, "CODEX_BIN": str(td_path / "missing-codex")},
+                    "missing_cli",
+                ),
+                (
+                    "non_executable",
+                    {"HOME": str(iso_home), "PATH": host_path, "CODEX_BIN": str(non_exec_codex)},
+                    "missing_cli",
+                ),
+                (
+                    "other_user_tilde",
+                    {"HOME": str(iso_home), "PATH": host_path, "CODEX_BIN": "~otheruser/bin/codex"},
+                    "missing_cli",
+                ),
+            ]
+            cfg = Config(refiner=RefinerConfig(provider="codex-cli", max_retries=0))
+            with (
+                mock.patch("subprocess.Popen", side_effect=AssertionError("must never spawn host codex")),
+                mock.patch("subprocess.run", side_effect=AssertionError("must never run host codex")),
+            ):
+                for label, iso_env, expected_state in cases:
+                    with self.subTest(case=label):
+                        self.assertIsNone(find_codex_bin(iso_env))
+                        st = resolve_codex_cli_status(cfg, iso_env)
+                        assert st is not None
+                        self.assertEqual(st["state"], expected_state)
+                        self.assertEqual(st["bin"], "")
+                        ref = CodexCliRefiner(cfg, env=iso_env, runtime_dir=td_path / f"rt_{label}")
+                        try:
+                            ref.prepare_session(f"sess-iso-{label}")
+                            status, _ms, detail = ref.probe_ping(timeout_sec=1.0)
+                            self.assertEqual(status, "FAIL")
+                            self.assertIn("not found", detail)
+                            res = ref.refine("iso draft", session_key=f"sess-iso-{label}")
+                            self.assertEqual(res.used_fallback, "asr_draft")
+                            self.assertIn("not found", res.warning)
+                        finally:
+                            ref.close()
+
+    def test_e2e_system_doctor_extra_args_propagates_explicit_model_and_effort(self) -> None:
+        import importlib.util
+
+        scripts_dir = REPO_ROOT / ".agents" / "skills" / "voice-eval" / "scripts"
+        spec_e2e = importlib.util.spec_from_file_location("_test_e2e_sys_args", scripts_dir / "e2e_system.py")
+        assert spec_e2e is not None and spec_e2e.loader is not None
+        e2e_mod = importlib.util.module_from_spec(spec_e2e)
+        spec_e2e.loader.exec_module(e2e_mod)
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            fake_bin, _cfg_path, _log_path = _make_fake_codex(td_path, {"login_mode": "chatgpt"})
+            env = {
+                "HOME": str(td_path),
+                "PATH": "",
+                "CODEX_BIN": str(fake_bin),
+                "DASHSCOPE_API_KEY": "sk-asr-key",
+            }
+            cases = [
+                (
+                    "auto_implicit",
+                    Config(refiner=RefinerConfig(provider="auto")),
+                    ("--refiner", "codex-cli"),
+                    False,
+                    False,
+                ),
+                (
+                    "explicit_codex_implicit_opts",
+                    Config(refiner=RefinerConfig(provider="codex-cli")),
+                    ("--refiner", "codex-cli"),
+                    False,
+                    False,
+                ),
+                (
+                    "auto_explicit_model_only",
+                    Config(refiner=RefinerConfig(provider="auto", model="gpt-6-luna")),
+                    ("--refiner", "codex-cli", "--refiner-model", "gpt-6-luna"),
+                    True,
+                    False,
+                ),
+                (
+                    "auto_explicit_effort_only",
+                    Config(refiner=RefinerConfig(provider="auto", effort="high")),
+                    ("--refiner", "codex-cli", "--refiner-effort", "high"),
+                    False,
+                    True,
+                ),
+                (
+                    "auto_explicit_model_and_effort",
+                    Config(refiner=RefinerConfig(provider="auto", model="gpt-6-luna", effort="low")),
+                    ("--refiner", "codex-cli", "--refiner-model", "gpt-6-luna", "--refiner-effort", "low"),
+                    True,
+                    True,
+                ),
+            ]
+            for label, cfg, expected_args, exp_model, exp_effort in cases:
+                with self.subTest(case=label):
+                    creds = resolve_credentials(cfg, env)
+                    codex_st = resolve_codex_cli_status(cfg, env)
+                    host_pipe = explain_pipeline_selection(cfg, creds, env, codex_cli_status=codex_st)
+                    self.assertEqual(host_pipe["refiner"]["provider"], "codex-cli")
+                    locked_cfg, doc_extra, block_msg = e2e_mod._prepare_isolated_e2e_refiner_guard(
+                        cfg=cfg,
+                        creds=creds,
+                        host_pipe=host_pipe,
+                        e2e_env=env,
+                    )
+                    self.assertIsNone(block_msg)
+                    self.assertEqual(locked_cfg.refiner.provider, "codex-cli")
+                    self.assertEqual(doc_extra, expected_args)
+                    self.assertEqual(locked_cfg.refiner.has_explicit_model("codex-cli"), exp_model)
+                    self.assertEqual(locked_cfg.refiner.has_explicit_effort("codex-cli"), exp_effort)
+
+                    # Verify doctor CLI overrides reload preserving explicitness on an auto TOML config
+                    cfg_file = td_path / f"{label}.toml"
+                    lines = ["[asr]", 'provider = "dashscope"', "", "[refiner]", f'provider = "{cfg.refiner.provider}"']
+                    if exp_model:
+                        lines.append(f'model = "{cfg.refiner.model}"')
+                    if exp_effort:
+                        lines.append(f'effort = "{cfg.refiner.effort}"')
+                    cfg_file.write_text("\n".join(lines) + "\n", encoding="utf-8")
+                    cli_overrides: dict[str, Any] = {}
+                    it = iter(doc_extra)
+                    for flag in it:
+                        val = next(it)
+                        if flag == "--refiner":
+                            cli_overrides["refiner.provider"] = val
+                        elif flag == "--refiner-model":
+                            cli_overrides["refiner.model"] = val
+                        elif flag == "--refiner-effort":
+                            cli_overrides["refiner.effort"] = val
+                    reloaded_cfg, _ = load_config(
+                        config_path=cfg_file,
+                        env=env,
+                        cli_overrides=cli_overrides,
+                        load_default_env_files=False,
+                    )
+                    self.assertEqual(reloaded_cfg.refiner.provider, "codex-cli")
+                    self.assertEqual(reloaded_cfg.refiner.has_explicit_model("codex-cli"), exp_model)
+                    self.assertEqual(reloaded_cfg.refiner.has_explicit_effort("codex-cli"), exp_effort)
+                    if exp_model:
+                        self.assertEqual(reloaded_cfg.refiner.model, cfg.refiner.model)
+                    if exp_effort:
+                        self.assertEqual(reloaded_cfg.refiner.effort, cfg.refiner.effort)
+
+    def test_voice_eval_scripts_preserve_explicit_flags_and_c8b_hook(self) -> None:
+        import importlib.util
+
+        scripts_dir = REPO_ROOT / ".agents" / "skills" / "voice-eval" / "scripts"
+        e2e_src = (scripts_dir / "e2e_system.py").read_text(encoding="utf-8")
+        self.assertIn("refiner_codex_cli_mod", e2e_src)
+
+        spec_e2e = importlib.util.spec_from_file_location("_test_e2e_sys", scripts_dir / "e2e_system.py")
+        assert spec_e2e is not None and spec_e2e.loader is not None
+        e2e_mod = importlib.util.module_from_spec(spec_e2e)
+        spec_e2e.loader.exec_module(e2e_mod)
+
+        # Default codex-cli stays non-explicit after _replace_refiner_cfg
+        cfg_def = Config(refiner=RefinerConfig(provider="codex-cli"))
+        self.assertFalse(cfg_def.refiner.has_explicit_model("codex-cli"))
+        self.assertFalse(cfg_def.refiner.has_explicit_effort("codex-cli"))
+        cloned_def = e2e_mod._replace_refiner_cfg(cfg_def.refiner, cold_start_fallback="auto")
+        self.assertFalse(cloned_def.has_explicit_model("codex-cli"))
+        self.assertFalse(cloned_def.has_explicit_effort("codex-cli"))
+
+        # Auto with explicit model preserves explicit model when locked to codex-cli
+        cfg_auto_exp = Config(refiner=RefinerConfig(provider="auto", model="gpt-6-luna"))
+        self.assertTrue(cfg_auto_exp.refiner.has_explicit_model("codex-cli"))
+        locked_auto = e2e_mod._replace_refiner_cfg(cfg_auto_exp.refiner, provider="codex-cli")
+        self.assertTrue(locked_auto.has_explicit_model("codex-cli"))
+        self.assertEqual(locked_auto.model, "gpt-6-luna")
+        self.assertFalse(locked_auto.has_explicit_effort("codex-cli"))
+
+        spec_bench = importlib.util.spec_from_file_location("_test_bench_ref", scripts_dir / "bench_refiner.py")
+        assert spec_bench is not None and spec_bench.loader is not None
+        bench_mod = importlib.util.module_from_spec(spec_bench)
+        spec_bench.loader.exec_module(bench_mod)
+
+        b_def = bench_mod._clone_Config_for_provider(
+            cfg_def, "codex-cli", model_override="", effort_override="", max_chars=50000, include_git=True
+        )
+        self.assertFalse(b_def.refiner.has_explicit_model("codex-cli"))
+        self.assertFalse(b_def.refiner.has_explicit_effort("codex-cli"))
+
+        b_locked = bench_mod._clone_Config_for_provider(
+            cfg_auto_exp,
+            "codex-cli",
+            model_override="",
+            effort_override="",
+            max_chars=50000,
+            include_git=True,
+            inherit_auto_explicit=True,
+        )
+        self.assertTrue(b_locked.refiner.has_explicit_model("codex-cli"))
+        self.assertEqual(b_locked.refiner.model, "gpt-6-luna")
+        self.assertFalse(b_locked.refiner.has_explicit_effort("codex-cli"))
+
+    def test_daemon_recovers_codex_cli_pipeline_ready_after_live_refine(self) -> None:
+        from agent_voice_input.daemon import VoiceInputDaemon
+
+        cases = [
+            ("auto_error", "auto", "unexpected", "error"),
+            ("explicit_not_logged_in", "codex-cli", "not_logged_in", "not_logged_in"),
+            ("explicit_other_auth", "codex-cli", "api_key", "other_auth"),
+        ]
+        for label, prov, login_mode, init_state in cases:
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as td:
+                td_path = Path(td)
+                fake_bin, _cfg_path, _log_path = _make_fake_codex(td_path, {"login_mode": login_mode})
+                env = {
+                    "HOME": str(td_path),
+                    "PATH": "",
+                    "CODEX_BIN": str(fake_bin),
+                    "DEEPSEEK_API_KEY": "sk-paid-key-must-not-be-used",
+                    "DASHSCOPE_API_KEY": "sk-asr-key",
+                }
+                cfg = Config(refiner=RefinerConfig(provider=prov))
+                fake_plat = mock.Mock()
+                fake_plat.close = mock.Mock()
+                fake_asr = mock.Mock()
+                fake_asr.provider_name = "dashscope"
+                fake_asr.single_hop = False
+                d = VoiceInputDaemon(
+                    cfg,
+                    env=env,
+                    runtime_dir=td_path / "rt",
+                    platform=fake_plat,
+                    asr_provider=fake_asr,
+                )
+                try:
+                    # Startup lightweight probe did not confirm chatgpt -> ready=False, state matches init_state
+                    self.assertEqual(d.resolved_refiner_provider, "codex-cli")
+                    self.assertIsInstance(d.refiner, CodexCliRefiner)
+                    self.assertEqual(d.active_pipeline["refiner"]["provider"], "codex-cli")
+                    self.assertFalse(d.active_pipeline["refiner"]["ready"])
+                    self.assertEqual(d.active_pipeline["refiner"]["codex_cli_state"], init_state)
+                    stale_summary = d.active_pipeline["summary"]
+                    self.assertNotIn("verified via app-server handshake", stale_summary)
+
+                    # Runtime live handshake/refine succeeds -> ready=True, state=chatgpt, model & summary refreshed
+                    res = d.refiner.refine("recover me", session_key=f"sess-rec-{label}")
+                    self.assertEqual(res.used_fallback, "")
+                    self.assertTrue(res.model)
+                    d._mark_codex_cli_pipeline_ready(d.refiner, res.model)
+                    self.assertTrue(d.active_pipeline["refiner"]["ready"])
+                    self.assertEqual(d.active_pipeline["refiner"]["codex_cli_state"], "chatgpt")
+                    self.assertEqual(d.active_pipeline["refiner"]["model"], res.model)
+                    self.assertEqual(
+                        d.active_pipeline["refiner"]["reason"],
+                        "codex-cli ready (verified via app-server handshake)",
+                    )
+                    self.assertIn(
+                        f"Refiner codex-cli/{res.model} (codex-cli ready (verified via app-server handshake))",
+                        d.active_pipeline["summary"],
+                    )
+                    self.assertNotEqual(d.active_pipeline["summary"], stale_summary)
+                finally:
+                    d.close()
+
+
+if __name__ == "__main__":
+    unittest.main()

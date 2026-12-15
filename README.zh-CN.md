@@ -74,7 +74,7 @@ agent-voice-input auth login
 agent-voice-input doctor --ping && agent-voice-input start
 ```
 
-> 已有 **ChatGPT** 或 **Antigravity (`agy`)** 订阅？运行 `agent-voice-input auth login` 经官方 OpenAI OAuth 授权登录（独立存于 `0600` `~/.agent-voice-input/auth/chatgpt.json`，不自动读取 `~/.codex/auth.json`，登录后默认 `auto` 自动优先选用）；**Antigravity (`agy`)** 订阅需运行上方 `init --refiner agy`（或设 `[refiner] provider = "agy"` / 让你的 Coding Agent 帮你切过去），只需负担一阶段 ASR 费用。
+> 已有 **ChatGPT** 或 **Antigravity (`agy`)** 订阅？运行 `agent-voice-input auth login` 经官方 OpenAI OAuth 授权登录（推荐：直连 `https://api.openai.com/v1/responses` 更快更干净，独立存于 `0600` `~/.agent-voice-input/auth/chatgpt.json`，绝不读取 `~/.codex/auth.json`，默认 `auto` 首位优先）；若本机 **Codex CLI** 已用 ChatGPT 订阅登录，默认 `auto` 也会免额外登录自动启用 `codex-cli`（经官方 `codex app-server`），随时运行 `auth login` 即可热切至官方直连。**Antigravity (`agy`)** 订阅需运行上方 `init --refiner agy`（或设 `[refiner] provider = "agy"` / 让你的 Coding Agent 帮你切过去），只需负担一阶段 ASR 费用。
 
 - **macOS**：务必在**本机图形终端**（如 Ghostty、`Terminal.app`，切勿经 SSH 或 `launchd`）运行 `start` 并授予麦克风（及按需自动化/辅助功能）权限。短按 `<= 0.5s` 开/停，长按 `0.8s` 取消。
 - **Windows（WSL 2）**：在本地 WSL 2 终端运行 `start`，即可在 Windows 全局短按**右 Ctrl** 开/停、长按 `0.8s` 取消。
@@ -90,11 +90,11 @@ agent-voice-input doctor --ping && agent-voice-input start
 | :--- | :--- |
 | **一阶段 · 语音识别**<br>*主流推荐* | **`dashscope`**（`qwen3-asr-flash`，150 热词，中文/中英混排首选 · [百炼控制台](https://bailian.console.aliyun.com/)）、**`openrouter`**（`microsoft/mai-transcribe-2`，送识别音频约 `$0.10/小时` · [Keys](https://openrouter.ai/keys)）、**`doubao`**（`bigmodel`）、**`openai`**（`gpt-transcribe`）、**`deepseek`**（`deepseek-asr`）—— *任意 1 把 ASR Key（`auto` 自动发现）* |
 | **一阶段 · 语音识别**<br>*单跳 / 更多* | **`gemini`**（`gemini-3.7-flash`，原生单跳；另支持百炼 `qwen3.8-omni-flash`、OpenAI `gpt-audio-1.5` / `gpt-audio-mini`）、**`groq`**（`whisper-large-v3-turbo` 🧪）、**`siliconflow`**（`FunAudioLLM/SenseVoiceSmall` 🧪）、**`openai-compatible`**（`gpt-4o-mini-transcribe` + `base_url` 🧪）—— *对应 Key（本机回环免 Key）* |
-| **二阶段 · AI 精修**<br>*ChatGPT 订阅* | **`chatgpt`** *（别名 `codex`）*（`gpt-6-luna`，默认 `effort = "none"`）—— *经官方 Sign in with ChatGPT OAuth（`agent-voice-input auth login`）直连 `https://api.openai.com/v1/responses`，登录后在 `auto` 下**自动优先选用**，免额外精修 API 费* |
+| **二阶段 · AI 精修**<br>*ChatGPT 订阅* | **`chatgpt`** *（别名 `codex`）*（`gpt-6-luna`，默认 `effort = "none"`）—— *推荐：官方 Sign in with ChatGPT OAuth（`agent-voice-input auth login`）直连 `https://api.openai.com/v1/responses`，`auto` **首位优先***；或 **`codex-cli`**（`gpt-6.2-sol`，默认 `effort = "low"`）—— *免额外登录，经本机官方 `codex app-server` 复用 ChatGPT 订阅，`auto` 次位自动识别；均免额外精修 API 费* |
 | **二阶段 · AI 精修**<br>*AGY 订阅* | **`agy`**（`gemini-4-hydrogen`）—— ***需显式启用**（`init --refiner agy` 或 `[refiner] provider = "agy"`），复用本机 Antigravity 订阅，免额外精修 API 费* |
 | **二阶段 · AI 精修**<br>*API 渠道* | **`openrouter`**（`google/gemini-3.8-flash`）、**`openai`**（`gpt-6-luna`）、**`gemini`**（`gemini-3.7-flash`）、**`deepseek`**（`deepseek-flash`）、**`dashscope`**（`qwen3.8-flash`）、**`volcengine`**（`doubao-seed-2-0-mini-260428`）、**`groq`**（`llama-3.3-70b-versatile` 🧪）、**`siliconflow`**（`Qwen/Qwen2.5-7B-Instruct` 🧪）、**`openai-compatible`**（🧪）或 **`off`** —— *`openrouter` / `openai` / `deepseek` / `dashscope` 一把 Key 通跑两阶段* |
 
-完整 **12 个内置渠道**（另支持 `off`）、`auto` 选路规则、前缀缓存与配置配方见[模型选型与渠道指南](https://github.com/xiaohuaxi/agent-voice-input/blob/main/docs/providers.zh-CN.md)。
+完整 **13 个内置渠道**（另支持 `off`）、`auto` 选路规则、前缀缓存与配置配方见[模型选型与渠道指南](https://github.com/xiaohuaxi/agent-voice-input/blob/main/docs/providers.zh-CN.md)。
 
 ## 为什么不止于内置语音，或免费输入法 + Agent Hook？
 

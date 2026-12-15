@@ -321,6 +321,7 @@ class TestModuleImportDagAndProbeIsolation(unittest.TestCase):
         for mod_name in (
             "refiner_core",
             "refiner_agy",
+            "refiner_codex_cli",
             "refiner_responses",
             "refiner",
             "platform_common",
@@ -359,6 +360,7 @@ class TestModuleImportDagAndProbeIsolation(unittest.TestCase):
             for forbidden_ws_dep in (
                 "refiner_core",
                 "refiner_agy",
+                "refiner_codex_cli",
                 "refiner_responses",
                 "refiner",
                 "daemon",
@@ -407,19 +409,25 @@ class TestModuleImportDagAndProbeIsolation(unittest.TestCase):
             edges["asr_doubao"],
             "asr_doubao.py must not import asr_providers",
         )
-        for forbidden_ref_mod in ("refiner_agy", "refiner_responses", "refiner"):
+        for forbidden_ref_mod in ("refiner_agy", "refiner_codex_cli", "refiner_responses", "refiner"):
             self.assertNotIn(
                 forbidden_ref_mod,
                 edges["refiner_core"],
                 f"refiner_core.py must not import {forbidden_ref_mod}",
             )
-        for forbidden_ref_mod in ("refiner_responses", "refiner"):
+        for forbidden_ref_mod in ("refiner_codex_cli", "refiner_responses", "refiner"):
             self.assertNotIn(
                 forbidden_ref_mod,
                 edges["refiner_agy"],
                 f"refiner_agy.py must not import {forbidden_ref_mod}",
             )
-        for forbidden_ref_mod in ("refiner_agy", "refiner"):
+        for forbidden_ref_mod in ("refiner_agy", "refiner_responses", "refiner"):
+            self.assertNotIn(
+                forbidden_ref_mod,
+                edges["refiner_codex_cli"],
+                f"refiner_codex_cli.py must not import {forbidden_ref_mod}",
+            )
+        for forbidden_ref_mod in ("refiner_agy", "refiner_codex_cli", "refiner"):
             self.assertNotIn(
                 forbidden_ref_mod,
                 edges["refiner_responses"],
@@ -434,6 +442,7 @@ class TestModuleImportDagAndProbeIsolation(unittest.TestCase):
             "linux_hotkeys",
             "refiner_core",
             "refiner_agy",
+            "refiner_codex_cli",
             "refiner_responses",
             "refiner",
             "platform_common",
@@ -459,6 +468,7 @@ class TestModuleImportDagAndProbeIsolation(unittest.TestCase):
                 "linux_hotkeys",
                 "refiner_core",
                 "refiner_agy",
+                "refiner_codex_cli",
                 "refiner_responses",
                 "refiner",
                 "daemon",
@@ -537,6 +547,7 @@ class TestModuleImportDagAndProbeIsolation(unittest.TestCase):
             for forbidden_sess_dep in (
                 "refiner_core",
                 "refiner_agy",
+                "refiner_codex_cli",
                 "refiner_responses",
                 "refiner",
                 "daemon",
@@ -824,7 +835,7 @@ class TestModuleImportDagAndProbeIsolation(unittest.TestCase):
             "sys.stdin = __import__('io').StringIO('{}'); "
             "rc = main(['session-hook', '--cli', 'claude', '--quiet']); "
             "assert rc == 0; "
-            "heavy = [m for m in ('asr_base', 'asr_doubao', 'asr_providers', 'refiner_core', 'refiner_agy', 'refiner_responses', 'refiner', 'daemon', 'control_ipc', 'daemon_pipeline', 'http_retry', 'http_transport', "
+            "heavy = [m for m in ('asr_base', 'asr_doubao', 'asr_providers', 'refiner_core', 'refiner_agy', 'refiner_codex_cli', 'refiner_responses', 'refiner', 'daemon', 'control_ipc', 'daemon_pipeline', 'http_retry', 'http_transport', "
             "'platform_common', 'ffmpeg_recorder', 'platform_wsl', 'platform_macos', 'platform_linux', "
             "'linux_hotkeys_common', 'linux_hotkeys_gnome', 'linux_hotkeys_kde', 'linux_hotkeys', 'audio_proc', 'hud', 'prompts', "
             "'workspace_ctx', 'workspace_agy', 'workspace_codex', 'workspace_claude', 'workspace_grokbot', "
@@ -924,7 +935,7 @@ class TestModuleImportDagAndProbeIsolation(unittest.TestCase):
                 "heavy = [m for m in ("
                 "'session_ctx', 'remote_ssh', 'daemon', 'control_ipc', 'daemon_pipeline', "
                 "'asr_base', 'asr_doubao', 'asr_providers', "
-                "'refiner_core', 'refiner_agy', 'refiner_responses', 'refiner', "
+                "'refiner_core', 'refiner_agy', 'refiner_codex_cli', 'refiner_responses', 'refiner', "
                 "'http_retry', 'http_transport', 'llm_common', "
                 "'platform_common', 'ffmpeg_recorder', 'platform_wsl', 'platform_macos', 'platform_linux', "
                 "'linux_env', 'linux_hotkeys_common', 'linux_hotkeys_gnome', 'linux_hotkeys_kde', 'linux_hotkeys', "
@@ -1038,7 +1049,7 @@ class TestModuleImportDagAndProbeIsolation(unittest.TestCase):
                 "'agent_voice_input.linux_hotkeys_common', 'agent_voice_input.linux_hotkeys_gnome', "
                 "'agent_voice_input.linux_hotkeys_kde', 'agent_voice_input.linux_hotkeys', 'agent_voice_input.asr_base', "
                 "'agent_voice_input.asr_doubao', 'agent_voice_input.asr_providers', "
-                "'agent_voice_input.refiner_core', 'agent_voice_input.refiner_agy', "
+                "'agent_voice_input.refiner_core', 'agent_voice_input.refiner_agy', 'agent_voice_input.refiner_codex_cli', "
                 "'agent_voice_input.refiner_responses', 'agent_voice_input.refiner', "
                 "'agent_voice_input.workspace_ctx', 'agent_voice_input.workspace_agy', "
                 "'agent_voice_input.workspace_codex', 'agent_voice_input.workspace_claude', "
@@ -1550,11 +1561,11 @@ class TestProviderCompletenessContracts(unittest.TestCase):
         self.assertEqual(len(REFINER_AUTO_PRIORITY), len(set(REFINER_AUTO_PRIORITY)))
         self.assertEqual(
             set(REFINER_AUTO_PRIORITY),
-            concrete_refiner - {"chatgpt", "agy", "openai-compatible"},
+            concrete_refiner - {"chatgpt", "codex-cli", "agy", "openai-compatible"},
         )
         self.assertEqual(
             set(DEFAULT_REFINER_BASE_URLS.keys()),
-            concrete_refiner - {"agy", "openai-compatible"},
+            concrete_refiner - {"codex-cli", "agy", "openai-compatible"},
         )
 
         hermetic_env = {
@@ -1574,7 +1585,7 @@ class TestProviderCompletenessContracts(unittest.TestCase):
             self.assertIsInstance(noop, NoopRefiner)
 
             for prov in sorted(concrete_refiner):
-                if prov not in ("chatgpt", "agy"):
+                if prov not in ("chatgpt", "codex-cli", "agy"):
                     self.assertIsNotNone(
                         creds.for_provider(prov),
                         f"ProviderCredentials.for_provider({prov!r}) returned None",
@@ -1794,6 +1805,7 @@ class TestNestedTimeoutBudgetInvariants(unittest.TestCase):
         from agent_voice_input import platform_wsl as wsl_mod
         from agent_voice_input import refiner as ref_mod
         from agent_voice_input import refiner_agy as ref_agy_mod
+        from agent_voice_input import refiner_codex_cli as ref_codex_mod
         from agent_voice_input import refiner_responses as ref_resp_mod
 
         # Startup preflight outer (8.0s) > inner subprocess soft deadline (6.5s)
@@ -1822,6 +1834,9 @@ class TestNestedTimeoutBudgetInvariants(unittest.TestCase):
         agy_ping_sig = inspect.signature(ref_agy_mod.AgyRefiner.probe_ping)
         self.assertEqual(float(agy_ping_sig.parameters["timeout_sec"].default), doc_ping)
         self.assertIs(agy_ping_sig.parameters["allow_inference"].default, False)
+        codex_ping_sig = inspect.signature(ref_codex_mod.CodexCliRefiner.probe_ping)
+        self.assertEqual(float(codex_ping_sig.parameters["timeout_sec"].default), doc_ping)
+        self.assertIs(codex_ping_sig.parameters["allow_inference"].default, False)
         self.assertEqual(
             float(inspect.signature(ref_resp_mod.OpenAIResponsesRefiner.probe_live_inference).parameters["timeout_sec"].default),
             doc_ping,

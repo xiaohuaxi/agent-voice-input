@@ -13,6 +13,7 @@ from .cli_common import (
     _display_env_file_path,
     _format_agy_opt_in_tip,
     _format_cli_config_flag,
+    _format_codex_cli_upgrade_tip,
     _format_pipeline_rows,
     _format_safe_refiner_warning,
     _is_desktop_ide_integrated_terminal,
@@ -124,7 +125,14 @@ def _run_wav_or_live(
     force_print: bool = False,
 ) -> int:
     from . import __version__
-    from .config import explain_pipeline_selection, get_runtime_dir, redact_secrets, resolve_credentials
+    from .config import (
+        explain_pipeline_selection,
+        get_runtime_dir,
+        inspect_chatgpt_oauth_status,
+        redact_secrets,
+        resolve_credentials,
+    )
+    from .refiner_codex_cli import resolve_codex_cli_status
     from .control_ipc import (
         append_diag_record,
         compute_package_build_id,
@@ -143,7 +151,12 @@ def _run_wav_or_live(
         return 1
 
     creds_pre = resolve_credentials(cfg, env)
-    pipe_pre = explain_pipeline_selection(cfg, creds_pre, env)
+    oauth_pre = inspect_chatgpt_oauth_status(env)
+    codex_pre = resolve_codex_cli_status(cfg, env, oauth_pre)
+    pipe_pre = explain_pipeline_selection(
+        cfg, creds_pre, env, oauth_status=oauth_pre, codex_cli_status=codex_pre
+    )
+    resolved_ref_prov = str(pipe_pre["refiner"]["provider"])
     inv_pre = _resolve_invalid_credential_state(cfg, env, creds_pre, pipe_pre)
     if inv_pre.asr_key is not None:
         inv_var, inv_rsn = inv_pre.asr_key
@@ -227,7 +240,7 @@ def _run_wav_or_live(
             res = run_pipeline_once(
                 raw_wav, cfg=cfg, platform=plat, origin_window=win, window_title_override=title,
                 audio_source=src, dry_run=dry_run, runtime_dir=rt_dir, env=env,
-                build_id=pkg_build_id,
+                build_id=pkg_build_id, resolved_refiner_provider=resolved_ref_prov,
             )
         except Exception as exc:
             creds_err = resolve_credentials(cfg, env)
@@ -650,10 +663,12 @@ def _cmd_start(
         explain_pipeline_selection,
         format_archive_summary,
         get_runtime_dir,
+        inspect_chatgpt_oauth_status,
         redact_secrets,
         resolve_config_source_path,
         resolve_credentials,
     )
+    from .refiner_codex_cli import resolve_codex_cli_status
     from .control_ipc import (
         DIAG_FILENAME,
         _LEGACY_DIAG_FILENAME,
@@ -669,21 +684,50 @@ def _cmd_start(
         ensure_secure_dir(rt_dir_probe)
     passed_flags = [f for f, attr in _CLI_OVERRIDE_FLAGS if getattr(args, attr, None)]
     has_overrides = bool(passed_flags)
-    creds: ProviderCredentials | None = None
+    creds: ProviderCredentials | None = resolve_credentials(cfg, env) if cfg is not None else None
     pipe_info: dict[str, Any] | None = None
     asr_ready: bool | None = None
-    ph_state = _PlaceholderState(hits=(), keys=frozenset(), asr_key=None, refiner_key=None)
-    inv_state = _InvalidCredState(asr_key=None, refiner_key=None)
-    if cfg is not None:
-        creds = resolve_credentials(cfg, env)
-        pipe_info = explain_pipeline_selection(cfg, creds, env)
-        ph_state = _resolve_placeholder_state(cfg, env, creds, pipe_info)
-        inv_state = _resolve_invalid_credential_state(cfg, env, creds, pipe_info)
-        if ph_state.asr_key or inv_state.asr_key:
-            pipe_info["asr"]["ready"] = False
-        if ph_state.refiner_key or inv_state.refiner_key:
-            pipe_info["refiner"]["ready"] = False
-        asr_ready = bool(pipe_info["asr"]["ready"])
+    empty_ph = _PlaceholderState(hits=(), keys=frozenset(), asr_key=None, refiner_key=None)
+    empty_inv = _InvalidCredState(asr_key=None, refiner_key=None)
+    ph_state = empty_ph
+    inv_state = empty_inv
+
+    def _apply_cred_checks(
+        base_pipe: Mapping[str, Any],
+    ) -> tuple[dict[str, Any], _PlaceholderState, _InvalidCredState, bool]:
+        pipe_copy: dict[str, Any] = {
+            k: (dict(v) if isinstance(v, Mapping) else v) for k, v in base_pipe.items()
+        }
+        ph = empty_ph
+        inv = empty_inv
+        if cfg is not None and creds is not None:
+            ph = _resolve_placeholder_state(cfg, env, creds, pipe_copy)
+            inv = _resolve_invalid_credential_state(cfg, env, creds, pipe_copy)
+            if (ph.asr_key or inv.asr_key) and isinstance(pipe_copy.get("asr"), dict):
+                pipe_copy["asr"]["ready"] = False
+            if (ph.refiner_key or inv.refiner_key) and isinstance(pipe_copy.get("refiner"), dict):
+                pipe_copy["refiner"]["ready"] = False
+        asr_sec = pipe_copy.get("asr")
+        asr_ok = bool(asr_sec.get("ready")) if isinstance(asr_sec, Mapping) else False
+        return pipe_copy, ph, inv, asr_ok
+
+    def _compute_local_pipe_info(
+        *, probe_codex: bool = True
+    ) -> tuple[dict[str, Any] | None, _PlaceholderState, _InvalidCredState, bool | None]:
+        if cfg is None or creds is None:
+            return None, empty_ph, empty_inv, None
+        if not probe_codex:
+            raw_pipe = explain_pipeline_selection(
+                cfg, creds, env, oauth_status={}, resolved_refiner_provider="off"
+            )
+        else:
+            oauth_st = inspect_chatgpt_oauth_status(env)
+            codex_cli_st = resolve_codex_cli_status(cfg, env, oauth_st)
+            raw_pipe = explain_pipeline_selection(
+                cfg, creds, env, oauth_status=oauth_st, codex_cli_status=codex_cli_st
+            )
+        return _apply_cred_checks(raw_pipe)
+
     st = probe_daemon_status(rt_dir_probe, timeout_sec=1.0) if rt_dir_probe.is_dir() else {"ok": False, "state": "stopped"}
     if st.get("ok"):
         _warn_degraded_shim(st)
@@ -701,9 +745,11 @@ def _cmd_start(
             reasons.append(drift["config_drift_reason"])
         run_pipe = st.get("pipeline")
         run_asr = run_pipe.get("asr") if isinstance(run_pipe, Mapping) else None
-        if not has_config_drift and asr_ready is True and isinstance(run_asr, Mapping) and run_asr.get("ready") is False:
-            has_config_drift = True
-            reasons.append("running daemon has no Stage 1 ASR key loaded")
+        if not has_config_drift and isinstance(run_asr, Mapping) and run_asr.get("ready") is False:
+            _, _, _, asr_ready = _compute_local_pipe_info(probe_codex=False)
+            if asr_ready is True:
+                has_config_drift = True
+                reasons.append("running daemon has no Stage 1 ASR key loaded")
         if passed_flags:
             if len(passed_flags) == 1:
                 reasons.append(f"new CLI flag passed ({passed_flags[0]})")
@@ -719,15 +765,19 @@ def _cmd_start(
             shown_pipe = run_pipe
             for row in _format_pipeline_rows(run_pipe):
                 print(row)
-        elif pipe_info is not None and not has_overrides:
-            shown_pipe = pipe_info
-            for row in _format_pipeline_rows(pipe_info, cfg=cfg, creds=creds):
-                print(row)
+        elif cfg is not None and not has_overrides:
+            pipe_info, ph_state, inv_state, asr_ready = _compute_local_pipe_info(probe_codex=True)
+            if pipe_info is not None:
+                shown_pipe = pipe_info
+                for row in _format_pipeline_rows(pipe_info, cfg=cfg, creds=creds):
+                    print(row)
         running_arch = st.get("archive")
         if isinstance(running_arch, Mapping):
             print(_kv_line("Archive", format_archive_summary(running_arch)))
         elif cfg is not None:
             print(_kv_line("Archive", format_archive_summary(cfg.archive)))
+        if codex_tip := _format_codex_cli_upgrade_tip(shown_pipe, cfg=cfg, env=env):
+            print(_kv_line("Tip", codex_tip))
         if agy_tip := _format_agy_opt_in_tip(shown_pipe, cfg=cfg, env=env):
             print(_kv_line("Tip", agy_tip))
         cfg_flag = _format_cli_config_flag(getattr(args, "config", None), env)
@@ -933,6 +983,13 @@ def _cmd_start(
             if (st := send_control_command(rt_dir, {"cmd": "status"}, timeout_sec=0.5)).get("ok"):
                 if not warned_shim:
                     _warn_degraded_shim(st)
+                daemon_pipe = st.get("pipeline")
+                if isinstance(daemon_pipe, Mapping) and daemon_pipe:
+                    pipe_info, ph_state, inv_state, asr_ready = _apply_cred_checks(daemon_pipe)
+                else:
+                    pipe_info, ph_state, inv_state, asr_ready = _compute_local_pipe_info(
+                        probe_codex=True
+                    )
                 new_pid = st.get("pid")
                 if restarted_from_pid is not None and restarted_from_pid > 0:
                     print(_kv_line("Daemon", f"restarted (pid={restarted_from_pid} -> {new_pid})"))
@@ -1059,6 +1116,8 @@ def _cmd_start(
                             )
                 for tip_line in _format_integrate_tip_lines(env):
                     print(tip_line)
+                if codex_tip := _format_codex_cli_upgrade_tip(pipe_info, cfg=cfg, env=env):
+                    print(_kv_line("Tip", codex_tip))
                 if agy_tip := _format_agy_opt_in_tip(pipe_info, cfg=cfg, env=env):
                     print(_kv_line("Tip", agy_tip))
                 if cfg is not None and creds is not None and pipe_info is not None:
@@ -1079,6 +1138,7 @@ def _cmd_start(
                 return 0
         except Exception:
             time.sleep(0.15)
+    pipe_info, ph_state, inv_state, asr_ready = _compute_local_pipe_info(probe_codex=True)
     if restarted_from_pid is not None and restarted_from_pid > 0:
         print(
             _kv_line(
@@ -1128,6 +1188,8 @@ def _cmd_start(
                 print(_kv_line("Warning", _format_start_missing_key_warning(cfg, env)))
         if hk_row := _format_start_hotkey_row(cfg, hotkey_ready=False, warming_up=True):
             print(_kv_line(hk_row[0], hk_row[1]))
+    if codex_tip := _format_codex_cli_upgrade_tip(pipe_info, cfg=cfg, env=env):
+        print(_kv_line("Tip", codex_tip))
     if agy_tip := _format_agy_opt_in_tip(pipe_info, cfg=cfg, env=env):
         print(_kv_line("Tip", agy_tip))
     return 0

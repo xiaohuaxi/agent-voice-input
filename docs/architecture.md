@@ -92,6 +92,7 @@ Global Hotkey / CLI IPC (`control.sock`: toggle | rec_start | rec_stop | cancel)
 | `general_history.py` | Pure in-memory `general`-mode personal dictation history (10K sealed chunks, 40K cap, global/app scope, zero disk I/O). |
 | `refiner_responses.py` | `OpenAIResponsesRefiner` for official OpenAI Responses API (`openai` API key) and official Sign in with ChatGPT OAuth (`chatgpt`, alias `codex`, pinned to `https://api.openai.com/v1/responses`). |
 | `openai_oauth.py` | Standalone stdlib-only OpenAI / ChatGPT OAuth 2.0 + PKCE + OIDC client (RS256 JWKS verification, `0600` `auth/chatgpt.json`, local-first logout, 14-day keepalive, zero business-module imports). |
+| `refiner_codex_cli.py` | Local official Codex CLI (`codex app-server`) Stage 2 refiner subprocess (ChatGPT subscription only, 4-step handshake, dynamic MCP disable, ephemeral thread LRU, fail-closed tool sentinels). |
 | `refiner_agy.py` | Local Antigravity CLI (`agy acp`) Stage 2 refiner subprocess. |
 | `prompts.py`, `llm_common.py` | Zero-internal-import dictation prompts; cross-stage `AsrResult` & LLM helpers. |
 | `http_transport.py`, `http_retry.py` | Pure-stdlib HTTP/1.1 Keep-Alive client, split timeouts, `CancelToken` abort, pacing. |
@@ -117,6 +118,7 @@ Global Hotkey / CLI IPC (`control.sock`: toggle | rec_start | rec_stop | cancel)
   - `powershell.exe` (WSL2): native Windows hotkey, WASAPI capture, HUD, and clipboard bridge.
   - `swiftc` + `osascript` (macOS): on-demand `mac_shim` compilation and Ghostty scripting.
   - `tmux`, `xclip`, `xdotool`, `wl-copy`, `gdbus`, `gsettings` (Linux): delivery, HUD, and shortcuts.
+  - Optional Stage 2 CLI refiners: `codex` (`>= 0.177.3`, uses `codex app-server` which upstream currently marks `[experimental]`) and `agy` (`agy acp`).
 
 ### Trust Boundary, Privacy & Storage Layout
 - **Single-user desktop model**: Defend cross-trust inputs (OSC 2 titles, HTTP responses, SSH probe JSON), validate `config.toml` syntax/ranges, and enforce other-UID privacy on managed private runtime/audio dirs (`0700`) and credential/state/audio files (`0600`, `O_NOFOLLOW`, atomic writes).
@@ -141,9 +143,9 @@ Global Hotkey / CLI IPC (`control.sock`: toggle | rec_start | rec_stop | cancel)
 - **Config vs env vars**: Keep user knobs in `config.toml` (and required CLI flags); do not mirror every setting to `AGENT_VOICE_INPUT_*`.
   - Env vars are reserved for provider credentials (`CREDENTIAL_ENV_ORDER`, suffix form first, legacy prefix aliases second), bootstrap paths (`AGENT_VOICE_INPUT_HOME`, `AGENT_VOICE_INPUT_CONFIG`, `AGENT_VOICE_INPUT_RUNTIME_DIR`), platform cache override (`AGENT_VOICE_INPUT_CACHE_DIR`), and low-level process coordination/diagnostic hooks.
 - **Redlines**:
-  - Refiners run strictly tool-free text-only.
-  - Never enable Fast mode (`service_tier="fast"` or indirect equivalents).
-  - Never call or probe any consumer ChatGPT `backend-api/*` route anywhere (unconditionally blocked across config, refiner, and transport layers); ChatGPT OAuth (`chatgpt`, alias `codex`) is pinned strictly to `https://api.openai.com/v1/responses` and never reads `~/.codex/auth.json`.
+  - Refiners run strictly plain-text without invoking or approving tools (`codex-cli` enforces fail-closed event-stream interception on built-in CLI tool declarations).
+  - Never enable Fast mode (`service_tier="fast"` or indirect equivalents; `codex-cli` never passes `service_tier`/`serviceTier`/`serviceTierForTurn` and only inherits user-configured Codex settings).
+  - Never call or probe any consumer ChatGPT `backend-api/*` route anywhere (unconditionally blocked across config, refiner, and transport layers) and never read or symlink `~/.codex/auth.json`; ChatGPT OAuth (`chatgpt`, alias `codex`) is pinned strictly to `https://api.openai.com/v1/responses`, while `codex-cli` delegates auth/transport strictly to local official `codex app-server` after verifying ChatGPT subscription.
 
 ### Cross-File Sync Points
 - **Module inventory**: Add/rename/delete `src/agent_voice_input/*.py` -> update tier tables in `scripts/check_coverage.py`.
