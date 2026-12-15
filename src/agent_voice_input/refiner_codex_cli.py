@@ -582,6 +582,18 @@ def _codex_parse_account(acct_res: Mapping[str, Any]) -> tuple[str, str]:
     return plan_type, user_id_hash
 
 
+def _codex_select_final_text(messages: Sequence[tuple[str, str]]) -> str:
+    """Select final user-facing dictation text from ``(phase, text)`` ``agentMessage`` items."""
+    final_answer_msgs = [txt for ph, txt in messages if ph == "final_answer" and txt]
+    if final_answer_msgs:
+        selected_msgs = final_answer_msgs
+    elif messages and all(not ph for ph, _ in messages):
+        selected_msgs = [txt for _, txt in messages if txt]
+    else:
+        selected_msgs = []
+    return "\n".join(selected_msgs).strip()
+
+
 _CODEX_TRANSIENT_INFO_TOKENS: tuple[str, ...] = (
     "servererror",
     "server_error",
@@ -811,6 +823,15 @@ def _codex_error_from_rpc_error(method: str, err_obj: Any) -> _CodexCliRpcError:
     )
 
 
+def _codex_unwrap_rpc(response: Mapping[str, Any], method: str) -> Mapping[str, Any]:
+    """Unwrap a JSON-RPC response mapping, raising classified errors on ``error``."""
+    err_obj = response.get("error")
+    if err_obj is not None:
+        raise _codex_error_from_rpc_error(method, err_obj)
+    res = response.get("result")
+    return res if isinstance(res, Mapping) else {}
+
+
 def _codex_error_from_turn_failed(turn_obj: Mapping[str, Any]) -> _CodexCliRpcError:
     err_obj = turn_obj.get("error")
     err_map = err_obj if isinstance(err_obj, Mapping) else {}
@@ -936,6 +957,7 @@ class _CodexCliWorker:
         self.disabled_mcp: dict[str, dict[str, bool]] = {}
         self.models: tuple[_CodexModelInfo, ...] = ()
         self.closed = False
+        self.stdin_write_owner: object | None = None
         self._stopped = False
         self._stop_lock = threading.Lock()
         self._on_stopped = on_stopped
@@ -997,6 +1019,126 @@ class _CodexCliWorker:
         rid = self.next_req_id
         self.next_req_id += 1
         return rid
+
+    def _write_json_line(
+        self,
+        payload: Mapping[str, Any],
+        *,
+        deadline: float,
+        check_write: Callable[[], None] | None = None,
+        on_first_write: Callable[[], None] | None = None,
+        write_owner: object | None = None,
+    ) -> bool:
+        data = (json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8")
+        view = memoryview(data)
+        sent = 0
+        total = len(data)
+        sel = selectors.DefaultSelector()
+        self.stdin_write_owner = write_owner
+        try:
+            with sel:
+                try:
+                    sel.register(self.stdin_fd, selectors.EVENT_WRITE)
+                except (OSError, ValueError) as exc:
+                    if self.proc.poll() is not None:
+                        return False
+                    raise _CodexCliRpcError(
+                        f"codex-cli stdin register failed: {exc}", source="protocol"
+                    ) from None
+                while sent < total:
+                    if check_write is not None:
+                        check_write()
+                    rem = deadline - time.monotonic()
+                    if rem <= 0:
+                        if check_write is not None:
+                            check_write()
+                        return False
+                    if self.proc.poll() is not None:
+                        return False
+                    ready = sel.select(timeout=min(0.05, max(0.0, rem)))
+                    if not ready:
+                        continue
+                    try:
+                        n = os.write(self.stdin_fd, view[sent:])
+                    except (BlockingIOError, InterruptedError):
+                        continue
+                    except BrokenPipeError:
+                        return False
+                    except OSError as exc:
+                        if self.proc.poll() is not None:
+                            return False
+                        raise _CodexCliRpcError(
+                            f"codex-cli stdin write failed: {exc}", source="protocol"
+                        ) from None
+                    if n == 0:
+                        if self.proc.poll() is not None:
+                            return False
+                        raise _CodexCliRpcError(
+                            "codex-cli stdin write returned 0 bytes", source="protocol"
+                        )
+                    if sent == 0 and on_first_write is not None:
+                        on_first_write()
+                    sent += n
+            return True
+        finally:
+            if self.stdin_write_owner is write_owner:
+                self.stdin_write_owner = None
+
+    def _try_unsubscribe(
+        self,
+        thread_id: str,
+        *,
+        deadline: float,
+        is_closed: Callable[[], bool] | None = None,
+        write_owner: object | None = None,
+    ) -> None:
+        if (
+            not thread_id
+            or not self.is_alive()
+            or (is_closed is not None and is_closed())
+            or deadline <= time.monotonic()
+        ):
+            return
+        req_id = self.alloc_req_id()
+
+        def _check_closed() -> None:
+            if is_closed is not None and is_closed():
+                raise _CodexCliRpcError("codex-cli refiner closed", source="cancelled")
+
+        try:
+            if not self._write_json_line(
+                {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "method": "thread/unsubscribe",
+                    "params": {"threadId": thread_id},
+                },
+                deadline=deadline,
+                check_write=_check_closed if is_closed is not None else None,
+                write_owner=write_owner,
+            ):
+                return
+            while time.monotonic() < deadline and not (is_closed is not None and is_closed()):
+                rem = deadline - time.monotonic()
+                try:
+                    ev_type, payload = self.events.get(timeout=min(0.05, max(0.0, rem)))
+                except queue.Empty:
+                    continue
+                if ev_type == "eof":
+                    self.closed = True
+                    return
+                if ev_type == "stdout" and isinstance(payload, str):
+                    line = payload.strip()
+                    if not line.startswith("{"):
+                        continue
+                    try:
+                        msg = json.loads(line)
+                    except ValueError:
+                        continue
+                    if isinstance(msg, Mapping) and msg.get("id") == req_id and "method" not in msg:
+                        return
+        except (_CodexCliRpcError, OSError):
+            pass
 
     def wake_cancel(self) -> None:
         self.events.put(("cancelled", None))
@@ -1328,7 +1470,7 @@ class CodexCliRefiner(BaseRefiner):
         emergency_kill = False
         keep_worker_on_cancel = False
         turn_ok = False
-        in_stdin_write = False
+        session_write_token = object()
         active_thread_id = ""
         active_turn_id = ""
         thought_chunks = 0
@@ -1341,68 +1483,46 @@ class CodexCliRefiner(BaseRefiner):
             allow_when_aborted: bool = False,
             on_first_write: Callable[[], None] | None = None,
         ) -> bool:
-            nonlocal in_stdin_write
             if worker is None:
                 return False
             write_dl = eff_deadline if step_deadline is None else min(eff_deadline, step_deadline)
-            data = (json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8")
-            view = memoryview(data)
-            sent = 0
-            total = len(data)
-            sel = selectors.DefaultSelector()
-            in_stdin_write = True
+
+            def _check_write() -> None:
+                if not allow_when_aborted and _is_aborted():
+                    raise _CodexCliRpcError("codex-cli request cancelled", source="cancelled")
+                if self._closed:
+                    raise _CodexCliRpcError("codex-cli refiner closed", source="cancelled")
+                if not allow_when_aborted and write_dl - time.monotonic() <= 0:
+                    raise _CodexCliRpcError(
+                        f"codex-cli did not finish within {timeout_s:.1f}s",
+                        source="hard_timeout",
+                    )
+
+            return worker._write_json_line(
+                payload,
+                deadline=write_dl,
+                check_write=_check_write,
+                on_first_write=on_first_write,
+                write_owner=session_write_token,
+            )
+
+        def _send_interrupt_best_effort(*, step_deadline: float | None = None) -> bool:
+            if not active_thread_id or not active_turn_id or worker is None:
+                return False
+            dl = (time.monotonic() + 0.2) if step_deadline is None else step_deadline
             try:
-                with sel:
-                    try:
-                        sel.register(worker.stdin_fd, selectors.EVENT_WRITE)
-                    except (OSError, ValueError) as exc:
-                        if worker.proc.poll() is not None:
-                            return False
-                        raise _CodexCliRpcError(
-                            f"codex-cli stdin register failed: {exc}", source="protocol"
-                        ) from None
-                    while sent < total:
-                        if not allow_when_aborted and _is_aborted():
-                            raise _CodexCliRpcError("codex-cli request cancelled", source="cancelled")
-                        if self._closed:
-                            raise _CodexCliRpcError("codex-cli refiner closed", source="cancelled")
-                        rem = write_dl - time.monotonic()
-                        if rem <= 0:
-                            if allow_when_aborted:
-                                return False
-                            raise _CodexCliRpcError(
-                                f"codex-cli did not finish within {timeout_s:.1f}s",
-                                source="hard_timeout",
-                            )
-                        if worker.proc.poll() is not None:
-                            return False
-                        ready = sel.select(timeout=min(0.05, max(0.0, rem)))
-                        if not ready:
-                            continue
-                        try:
-                            n = os.write(worker.stdin_fd, view[sent:])
-                        except (BlockingIOError, InterruptedError):
-                            continue
-                        except BrokenPipeError:
-                            return False
-                        except OSError as exc:
-                            if worker.proc.poll() is not None:
-                                return False
-                            raise _CodexCliRpcError(
-                                f"codex-cli stdin write failed: {exc}", source="protocol"
-                            ) from None
-                        if n == 0:
-                            if worker.proc.poll() is not None:
-                                return False
-                            raise _CodexCliRpcError(
-                                "codex-cli stdin write returned 0 bytes", source="protocol"
-                            )
-                        if sent == 0 and on_first_write is not None:
-                            on_first_write()
-                        sent += n
-                return True
-            finally:
-                in_stdin_write = False
+                return _send_rpc(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": worker.alloc_req_id(),
+                        "method": "turn/interrupt",
+                        "params": {"threadId": active_thread_id, "turnId": active_turn_id},
+                    },
+                    step_deadline=dl,
+                    allow_when_aborted=True,
+                )
+            except Exception:
+                return False
 
         def _reject_server_request(msg: Mapping[str, Any]) -> None:
             nonlocal emergency_kill
@@ -1423,20 +1543,7 @@ class CodexCliRefiner(BaseRefiner):
                 )
             except Exception:
                 pass
-            if active_thread_id and active_turn_id and worker is not None:
-                try:
-                    _send_rpc(
-                        {
-                            "jsonrpc": "2.0",
-                            "id": worker.alloc_req_id(),
-                            "method": "turn/interrupt",
-                            "params": {"threadId": active_thread_id, "turnId": active_turn_id},
-                        },
-                        step_deadline=time.monotonic() + 0.2,
-                        allow_when_aborted=True,
-                    )
-                except Exception:
-                    pass
+            _send_interrupt_best_effort()
             raise _CodexCliRpcError(
                 f"codex-cli rejected server request ({_codex_safe_token(method) or 'request'})",
                 source="denied",
@@ -1445,20 +1552,7 @@ class CodexCliRefiner(BaseRefiner):
         def _trigger_tool_sentinel(item_type: str) -> None:
             nonlocal emergency_kill
             emergency_kill = True
-            if active_thread_id and active_turn_id and worker is not None:
-                try:
-                    _send_rpc(
-                        {
-                            "jsonrpc": "2.0",
-                            "id": worker.alloc_req_id(),
-                            "method": "turn/interrupt",
-                            "params": {"threadId": active_thread_id, "turnId": active_turn_id},
-                        },
-                        step_deadline=time.monotonic() + 0.2,
-                        allow_when_aborted=True,
-                    )
-                except Exception:
-                    pass
+            _send_interrupt_best_effort()
             safe_type = _codex_safe_token(item_type) or "unknown"
             raise _CodexCliRpcError(
                 f"codex-cli blocked disallowed tool item ({safe_type})",
@@ -1466,45 +1560,13 @@ class CodexCliRefiner(BaseRefiner):
             )
 
         def _try_unsubscribe(tid: str) -> None:
-            if not tid or worker is None or not worker.is_alive() or self._closed:
-                return
-            unsub_dl = min(eff_deadline, time.monotonic() + _CODEX_UNSUBSCRIBE_TIMEOUT_SEC)
-            if unsub_dl <= time.monotonic():
-                return
-            req_id = worker.alloc_req_id()
-            try:
-                if not _send_rpc(
-                    {
-                        "jsonrpc": "2.0",
-                        "id": req_id,
-                        "method": "thread/unsubscribe",
-                        "params": {"threadId": tid},
-                    },
-                    step_deadline=unsub_dl,
-                    allow_when_aborted=True,
-                ):
-                    return
-                while time.monotonic() < unsub_dl and not self._closed:
-                    rem = unsub_dl - time.monotonic()
-                    try:
-                        ev_type, payload = worker.events.get(timeout=min(0.05, max(0.0, rem)))
-                    except queue.Empty:
-                        continue
-                    if ev_type == "eof":
-                        worker.closed = True
-                        return
-                    if ev_type == "stdout" and isinstance(payload, str):
-                        line = payload.strip()
-                        if not line.startswith("{"):
-                            continue
-                        try:
-                            msg = json.loads(line)
-                        except ValueError:
-                            continue
-                        if isinstance(msg, Mapping) and msg.get("id") == req_id and "method" not in msg:
-                            return
-            except Exception:
-                pass
+            if worker is not None:
+                worker._try_unsubscribe(
+                    tid,
+                    deadline=min(eff_deadline, time.monotonic() + _CODEX_UNSUBSCRIBE_TIMEOUT_SEC),
+                    is_closed=lambda: self._closed,
+                    write_owner=session_write_token,
+                )
 
         def _try_graceful_interrupt() -> bool:
             """Send ``turn/interrupt`` and wait up to 500ms for ``turn/completed``."""
@@ -1514,25 +1576,11 @@ class CodexCliRefiner(BaseRefiner):
                 or self._closed
                 or not active_thread_id
                 or not active_turn_id
-                or in_stdin_write
+                or worker.stdin_write_owner is session_write_token
             ):
                 return False
             grace_dl = time.monotonic() + _CODEX_INTERRUPT_GRACE_SEC
-            int_req_id = worker.alloc_req_id()
-            try:
-                ok_sent = _send_rpc(
-                    {
-                        "jsonrpc": "2.0",
-                        "id": int_req_id,
-                        "method": "turn/interrupt",
-                        "params": {"threadId": active_thread_id, "turnId": active_turn_id},
-                    },
-                    step_deadline=min(grace_dl, time.monotonic() + 0.2),
-                    allow_when_aborted=True,
-                )
-            except Exception:
-                return False
-            if not ok_sent:
+            if not _send_interrupt_best_effort(step_deadline=min(grace_dl, time.monotonic() + 0.2)):
                 return False
             while time.monotonic() < grace_dl and not self._closed:
                 rem = grace_dl - time.monotonic()
@@ -1638,15 +1686,8 @@ class CodexCliRefiner(BaseRefiner):
                     if msg.get("id") == req_id:
                         return msg
 
-        def _unwrap_rpc(resp_msg: Mapping[str, Any], method: str) -> Mapping[str, Any]:
-            err_obj = resp_msg.get("error")
-            if err_obj is not None:
-                raise _codex_error_from_rpc_error(method, err_obj)
-            res = resp_msg.get("result")
-            return res if isinstance(res, Mapping) else {}
-
         def _read_config_gate() -> dict[str, dict[str, bool]]:
-            cfg_res = _unwrap_rpc(
+            cfg_res = _codex_unwrap_rpc(
                 _rpc_call(
                     "config/read",
                     {"cwd": str(empty_dir), "includeLayers": True},
@@ -1662,7 +1703,7 @@ class CodexCliRefiner(BaseRefiner):
         def _perform_handshake() -> None:
             assert worker is not None
             # Step 1: initialize + initialized notification
-            _unwrap_rpc(
+            _codex_unwrap_rpc(
                 _rpc_call(
                     "initialize",
                     {
@@ -1682,7 +1723,7 @@ class CodexCliRefiner(BaseRefiner):
             )
 
             # Step 2: account/read (ChatGPT subscription hard gate)
-            acct_res = _unwrap_rpc(
+            acct_res = _codex_unwrap_rpc(
                 _rpc_call(
                     "account/read",
                     {"refreshToken": False},
@@ -1706,7 +1747,7 @@ class CodexCliRefiner(BaseRefiner):
                 params: dict[str, Any] = {"limit": 100, "modelProvider": "openai"}
                 if cursor is not None:
                     params["cursor"] = cursor
-                ml_res = _unwrap_rpc(
+                ml_res = _codex_unwrap_rpc(
                     _rpc_call(
                         "model/list",
                         params,
@@ -1758,7 +1799,7 @@ class CodexCliRefiner(BaseRefiner):
 
                 def _on_abort() -> None:
                     nonlocal emergency_kill
-                    if self._closed or not active_turn_id or in_stdin_write:
+                    if self._closed or not active_turn_id or active_w.stdin_write_owner is session_write_token:
                         emergency_kill = True
                         active_w.abort()
                     else:
@@ -1810,7 +1851,7 @@ class CodexCliRefiner(BaseRefiner):
                 if not worker.config_fresh_for_next_thread:
                     _read_config_gate()
                 worker.config_fresh_for_next_thread = False
-                ts_res = _unwrap_rpc(
+                ts_res = _codex_unwrap_rpc(
                     _rpc_call(
                         "thread/start",
                         {
@@ -1924,23 +1965,7 @@ class CodexCliRefiner(BaseRefiner):
                             model_explicit,
                         )
                         if model_explicit:
-                            if active_thread_id and active_turn_id and worker is not None:
-                                try:
-                                    _send_rpc(
-                                        {
-                                            "jsonrpc": "2.0",
-                                            "id": worker.alloc_req_id(),
-                                            "method": "turn/interrupt",
-                                            "params": {
-                                                "threadId": active_thread_id,
-                                                "turnId": active_turn_id,
-                                            },
-                                        },
-                                        step_deadline=time.monotonic() + 0.2,
-                                        allow_when_aborted=True,
-                                    )
-                                except Exception:
-                                    pass
+                            _send_interrupt_best_effort()
                             _try_unsubscribe(active_thread_id)
                             emergency_kill = True
                             raise _CodexCliRpcError(
@@ -1990,7 +2015,7 @@ class CodexCliRefiner(BaseRefiner):
                         if in_tok is not None:
                             last_input_tokens = in_tok
 
-            turn_res = _unwrap_rpc(
+            turn_res = _codex_unwrap_rpc(
                 _rpc_call(
                     "turn/start",
                     {
@@ -2083,14 +2108,7 @@ class CodexCliRefiner(BaseRefiner):
                     source="status",
                 )
 
-            final_answer_msgs = [txt for ph, txt in agent_messages if ph == "final_answer" and txt]
-            if final_answer_msgs:
-                selected_msgs = final_answer_msgs
-            elif agent_messages and all(not ph for ph, _ in agent_messages):
-                selected_msgs = [txt for _, txt in agent_messages if txt]
-            else:
-                selected_msgs = []
-            out_text = "\n".join(selected_msgs).strip()
+            out_text = _codex_select_final_text(agent_messages)
             if not out_text:
                 if use_reusable:
                     _try_unsubscribe(active_thread_id)
@@ -2135,56 +2153,11 @@ class CodexCliRefiner(BaseRefiner):
             worker = self._worker
         if worker is None or worker.epoch != worker_epoch or not worker.is_alive():
             return
-        dl = time.monotonic() + _CODEX_UNSUBSCRIBE_TIMEOUT_SEC
-        req_id = worker.alloc_req_id()
-        data = (
-            json.dumps(
-                {
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "method": "thread/unsubscribe",
-                    "params": {"threadId": thread_id},
-                },
-                ensure_ascii=False,
-            )
-            + "\n"
-        ).encode("utf-8")
-        try:
-            view = memoryview(data)
-            sent = 0
-            sel = selectors.DefaultSelector()
-            with sel:
-                sel.register(worker.stdin_fd, selectors.EVENT_WRITE)
-                while sent < len(data) and time.monotonic() < dl:
-                    if not sel.select(timeout=0.05):
-                        continue
-                    try:
-                        n = os.write(worker.stdin_fd, view[sent:])
-                    except (BlockingIOError, InterruptedError):
-                        continue
-                    if n <= 0:
-                        return
-                    sent += n
-            while time.monotonic() < dl and not self._closed:
-                rem = dl - time.monotonic()
-                try:
-                    ev_type, payload = worker.events.get(timeout=min(0.05, max(0.0, rem)))
-                except queue.Empty:
-                    continue
-                if ev_type == "eof":
-                    worker.closed = True
-                    return
-                if ev_type == "stdout" and isinstance(payload, str):
-                    line = payload.strip()
-                    if line.startswith("{"):
-                        try:
-                            msg = json.loads(line)
-                        except ValueError:
-                            continue
-                        if isinstance(msg, Mapping) and msg.get("id") == req_id and "method" not in msg:
-                            return
-        except OSError:
-            pass
+        worker._try_unsubscribe(
+            thread_id,
+            deadline=time.monotonic() + _CODEX_UNSUBSCRIBE_TIMEOUT_SEC,
+            is_closed=lambda: self._closed,
+        )
 
     def prepare_session(self, session_key: str = "") -> None:
         """Asynchronously prewarm ``codex app-server`` worker + 4-step handshake (zero threads pre-created)."""

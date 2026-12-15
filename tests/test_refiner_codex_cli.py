@@ -53,7 +53,9 @@ from agent_voice_input.refiner_codex_cli import (  # noqa: E402
     _codex_child_env,
     _codex_parse_account,
     _codex_parse_model_catalog,
+    _codex_select_final_text,
     _codex_select_model_and_effort,
+    _codex_unwrap_rpc,
     resolve_codex_cli_status,
 )
 from agent_voice_input.refiner_core import (  # noqa: E402
@@ -1504,6 +1506,115 @@ class TestCodexCliSentinelsCancelAndProbe(unittest.TestCase):
                 self.assertFalse(is_process_group_alive(killed_pid))
             finally:
                 ref2.close()
+
+    def test_stale_session_abort_callback_does_not_kill_reused_worker_during_next_write(self) -> None:
+        class _DeferredAbortCancelToken(CancelToken):
+            def __init__(self) -> None:
+                super().__init__()
+                self.captured_cb: Any = None
+
+            def register_abort(self, callback: Any) -> int:
+                self.captured_cb = callback
+                return 1
+
+            def unregister_abort(self, hook_id: int) -> None:
+                _ = hook_id
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            fake_bin, cfg_path, _log_path = _make_fake_codex(td_path, {"turn_behavior": "ok"})
+            env = {"HOME": str(td_path), "PATH": "", "CODEX_BIN": str(fake_bin)}
+            ref = CodexCliRefiner(
+                Config(refiner=RefinerConfig(provider="codex-cli", max_retries=1)),
+                env=env,
+                runtime_dir=td_path / "rt",
+            )
+            try:
+                # Warm up a reusable worker.
+                r0 = ref.refine("warmup draft", session_key="s-warm")
+                self.assertEqual(r0.used_fallback, "")
+                worker = ref._worker
+                self.assertIsNotNone(worker)
+                assert worker is not None
+                self.assertTrue(worker.is_alive())
+
+                # Request A: cancel deterministically right when turn/start returns inProgress,
+                # deferring A's _on_abort callback so A exits cleanly while keeping the worker alive.
+                cfg_path.write_text(json.dumps({"turn_behavior": "slow_interruptible"}), encoding="utf-8")
+                tok_a = _DeferredAbortCancelToken()
+                orig_get = worker.events.get
+                cancelled_a = False
+
+                def _get_and_cancel_a(*args: Any, **kwargs: Any) -> tuple[str, Any]:
+                    nonlocal cancelled_a
+                    ev = orig_get(*args, **kwargs)
+                    if (
+                        not cancelled_a
+                        and ev[0] == "stdout"
+                        and isinstance(ev[1], str)
+                        and '"inProgress"' in ev[1]
+                    ):
+                        cancelled_a = True
+                        tok_a.cancel("user_cancel")
+                    return ev
+
+                worker.events.get = _get_and_cancel_a  # type: ignore[method-assign]
+                try:
+                    r_a = ref.refine("request A", session_key="s-a", cancel_token=tok_a)
+                finally:
+                    worker.events.get = orig_get  # type: ignore[method-assign]
+
+                self.assertEqual(r_a.used_fallback, "user_cancel")
+                self.assertIs(ref._worker, worker)
+                self.assertTrue(worker.is_alive())
+                self.assertIsNotNone(tok_a.captured_cb)
+                self.assertIsNone(worker.stdin_write_owner)
+
+                # Request B: reuse the same worker with keep_thread=False so it writes
+                # thread/unsubscribe while active_turn_id is already set; fire stale A's _on_abort
+                # mid-write (must NOT abort), then fire B's own _on_abort (MUST abort).
+                cfg_path.write_text(json.dumps({"turn_behavior": "ok"}), encoding="utf-8")
+                tok_b = _DeferredAbortCancelToken()
+                abort_calls = 0
+                orig_abort = worker.abort
+
+                def _spy_abort() -> None:
+                    nonlocal abort_calls
+                    abort_calls += 1
+                    orig_abort()
+
+                worker.abort = _spy_abort  # type: ignore[method-assign]
+
+                real_os_write = os.write
+                hook_ran = False
+                stale_a_aborted: bool | None = None
+                stale_a_worker_alive: bool | None = None
+                own_b_aborted: bool | None = None
+
+                def _wrapped_write(fd: int, buf: Any) -> int:
+                    nonlocal hook_ran, stale_a_aborted, stale_a_worker_alive, own_b_aborted
+                    raw = bytes(buf)
+                    if not hook_ran and fd == worker.stdin_fd and b'"thread/unsubscribe"' in raw:
+                        hook_ran = True
+                        self.assertIsNotNone(worker.stdin_write_owner)
+                        tok_a.captured_cb()
+                        stale_a_aborted = abort_calls > 0
+                        stale_a_worker_alive = worker.is_alive()
+                        self.assertIsNotNone(tok_b.captured_cb)
+                        tok_b.captured_cb()
+                        own_b_aborted = abort_calls == 1
+                    return real_os_write(fd, buf)
+
+                with mock.patch("agent_voice_input.refiner_codex_cli.os.write", side_effect=_wrapped_write):
+                    ref.refine("request B", session_key="", cancel_token=tok_b)
+
+                self.assertTrue(hook_ran)
+                self.assertIs(stale_a_aborted, False)
+                self.assertIs(stale_a_worker_alive, True)
+                self.assertIs(own_b_aborted, True)
+                self.assertIsNone(worker.stdin_write_owner)
+            finally:
+                ref.close()
 
     def test_turn_errors_reasoning_and_probe_ping_modes(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -3290,6 +3401,35 @@ class TestCodexCliRuntimeStatusBidirectionalSync(unittest.TestCase):
                 self.assertEqual(rt_ok.reason, "")
             finally:
                 ref.close()
+
+    def test_codex_unwrap_rpc_and_select_final_text_helpers(self) -> None:
+        from agent_voice_input.refiner_codex_cli import _CodexCliRpcError
+
+        self.assertEqual(_codex_unwrap_rpc({"result": {"ok": True}}, "initialize"), {"ok": True})
+        self.assertEqual(_codex_unwrap_rpc({"result": ["not-a-mapping"]}, "initialize"), {})
+        self.assertEqual(_codex_unwrap_rpc({}, "initialize"), {})
+        with self.assertRaises(_CodexCliRpcError) as cm_rpc:
+            _codex_unwrap_rpc(
+                {"error": {"code": 401, "message": "not logged in"}}, "account/read"
+            )
+        self.assertEqual(cm_rpc.exception.source, "auth")
+        self.assertEqual(cm_rpc.exception.cli_state, "not_logged_in")
+
+        self.assertEqual(
+            _codex_select_final_text([("commentary", "draft"), ("final_answer", "  cleaned  ")]),
+            "cleaned",
+        )
+        self.assertEqual(
+            _codex_select_final_text([("final_answer", "line1"), ("final_answer", "line2")]),
+            "line1\nline2",
+        )
+        self.assertEqual(
+            _codex_select_final_text([("", "plain1"), ("", ""), ("", "plain2")]),
+            "plain1\nplain2",
+        )
+        self.assertEqual(_codex_select_final_text([("commentary", "only commentary")]), "")
+        self.assertEqual(_codex_select_final_text([("final_answer", ""), ("", "ignored")]), "")
+        self.assertEqual(_codex_select_final_text([]), "")
 
     def test_runtime_status_persistent_failures_and_recovery(self) -> None:
         from agent_voice_input.config import ConfigError
