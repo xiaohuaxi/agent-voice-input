@@ -29,6 +29,7 @@ All scanners exclude subagents (Claude `isSidechain`/`agentId`; AGY head `[Messa
   - **`>= 8`-char tag**: O(1) registry hit; verifies live `agent_pid > 0` & CLI type (`agy` also checks `presence/<cid>.lock`).
   - **`6–7`-char tag**: scans `sessions/<cli>-<prefix>*.json` first (rejecting multi-session ambiguity and verifying owner/TTY/lock on unique hits); falls back to live `/proc` root sessions + storage scan only when unregistered (or hookless UUID), requiring live CLI confirmation.
 - **WSL2 without `tmux`**: `win_shim.ps1` reads Windows Terminal title; `session-hook` or Codex `thread-id` gives O(1) Tier 1 binding across standalone tabs.
+- **Cross-file sync**: Whenever modifying CLI session hooks or session routing contracts, cross-check `session_title.py`, `session_registry.py`, and `session_ctx.py` (alongside `integrations/` and `integrations/README*.md`).
 
 ### 2.2 Tier 2: Heuristics, Positive Evidence & Broad-Root Refusal
 

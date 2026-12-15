@@ -37,6 +37,8 @@ Bridge protocols, OS-specific capture/hotkey/HUD implementations, clipboard inva
 
 ## 2. macOS Bridge (`platform_macos.py` & `mac_shim/*.swift`)
 
+> Cross-check `platform_macos.py`, `ffmpeg_recorder.py`, and `platform_common.py` whenever modifying the macOS bridge or capture lifecycle.
+
 ### On-Demand `swiftc` Build & Cache
 - `compile_mac_shim()` SHA-256 hashes `SHIM_SCHEMA_VERSION` + sorted `mac_shim/*.swift` into `<cache_dir>/mac_shim-<arch>-<16hex>` (`0700`, atomic `os.replace`, pruning older binaries for the same arch).
 - Cache directory resolves `AGENT_VOICE_INPUT_CACHE_DIR` -> `XDG_CACHE_HOME` -> `~/Library/Caches/agent-voice-input`.
@@ -73,6 +75,8 @@ Bridge protocols, OS-specific capture/hotkey/HUD implementations, clipboard inva
 - **Delivery & Routing Boundaries**: For single-instance Ghostty direct delivery (`deliver_text` -> `_deliver_to_ghostty_surface`), when `origin_window` carries an explicit session token, Python pre-checks `_query_ghostty_terminal_ex()` before commit and falls back to clipboard (`focus_changed`) on `not_frontmost`, `surface_id` mismatch, or conflicting explicit session token. For verified `ghostty_window_fallback` origins, delivery rechecks only native GUI `pid`, `hwnd`, and same-source `AXTitle` from `mac_shim` (never re-querying background `P1` over AppleScript or rescanning PTYs), bypasses `_append_tmux_pane_title`, `$TMUX` `paste-buffer`, and attached-client `tmux` delivery, and requires native `paste_cmd_v` guarded by `expect_hwnd` (if the shim disconnects before RPC send, delivery safely falls back to clipboard-only with `shim_unavailable` instead of unguarded `System Events` global `Cmd+V`). Session routing enforces `allow_unscoped_fallback=False`, excludes any launcher-inherited controlling TTY from `P2`'s GUI PTY tree, scopes `tmux` client selection strictly to `P2`'s own TTY, and prevents cross-server stale registry title tags from hijacking a `P2` window that already matched its own `tmux` pane. (Residual trade-off: same-window, same-title split switches inside `P2` cannot be distinguished without `surface_id`.)
 
 ## 3. WSL2 Bridge (`platform_wsl.py`, `win_shim.ps1`, `win_shim/*.cs`)
+
+> Cross-check `platform_wsl.py`, `ffmpeg_recorder.py`, and `platform_common.py` whenever modifying the WSL2 bridge or capture lifecycle.
 
 ### PowerShell Resolution, ASCII & Stdin Rules
 - `resolve_powershell_exe()` checks `/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe`, then `PATH`, then `/c/...` (handles `appendWindowsPath=false` and custom `automount.root = /`); paths convert via `wslpath -w`.
@@ -118,7 +122,7 @@ Bridge protocols, OS-specific capture/hotkey/HUD implementations, clipboard inva
   - Clock 1 (`PasteHoldDeadlineTracker`) waits for key release (`max_duration_sec + 2s` during PTT recording, `>= 5s` idle, `4.0s` cap when key state unreadable).
   - Clock 2 (`8.0s` macOS/WSL) starts fresh after release so long key holds never trigger `paste_deadline_exceeded`.
 - **Anti-Cross-Talk Recheck**: Same-window verification invokes `same_window_verifier` (catching desktop conversation switches inside one window) followed by one lightweight `foreground_identity_matches()` recheck closing the DB-query TOCTOU window.
-- **Single Clipboard Writer**: When `mac_shim` (`paste_clip`) or `win_shim` is online, the shim exclusively owns clipboard writes/restores — Python never runs a competing `pbcopy` on the hot path.
+- **Single Clipboard Writer**: When `mac_shim` (`paste_clip`) or `win_shim` is online, the shim exclusively owns clipboard writes and restores (verifying the clipboard sequence number—`changeCount` / `GetClipboardSequenceNumber()`—before restoring) — Python never runs a competing `pbcopy` on the hot path.
 - **Focus / Modifier Fallback & Deferred Auto-Paste**: Focus drift or held modifiers skip paste and write speech persistently, accumulating consecutive unpasted items in `_batch_unpasted_clips` (`\n\n`-joined) until next clipboard paste or `idle`. When `[delivery].deferred_paste_timeout_sec > 0` on macOS, single-utterance `focus_changed` fallbacks from single-instance Ghostty or macOS `tmux` bind the shim's atomic `clipboard_seq` and `_shim_instance_id`, poll lightweight `deferred_probe` (zero `CGWindowList` off-app, zero `AXTitle` off-window, zero AppleScript), and deliver once via `deferred_paste_direct()` (Ghostty `input text` or `tmux paste-buffer`, never `Cmd+V`) after input release and 350 ms quiet settle.
 - **No Blind Overwrite**: On `shim_paste_unconfirmed` or `tmux_paste_unconfirmed` (timeout/EOF after send), Python never retries paste or overwrites the clipboard; it returns `pasted=False, clipboard=False` so the daemon stashes WAV in `failed/`.
 - **Explicit Clipboard Non-Goals**: Under rare conflicts (hung RDP/Office promised pasteboard, oversized payloads, or concurrent user copy during read), prioritize no hang/crash, no wrong-window paste, speech priority, and never overwriting fresh user content with stale snapshots—simply skip restore rather than adding recapture loops, multi-slot streaming worker pools, or post-write two-phase rollback.

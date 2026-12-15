@@ -112,7 +112,7 @@ Global Hotkey / CLI IPC (`control.sock`: toggle | rec_start | rec_stop | cancel)
 ## Global Invariants & Non-Goals
 
 ### Runtime & Host Dependencies
-- **Stdlib-only Python 3.10+**: `src/agent_voice_input/` and `bin/agent-voice-input` use zero third-party Python packages.
+- **Stdlib-only Python 3.10+**: `src/agent_voice_input/` and `bin/agent-voice-input` use zero third-party Python packages; vendored zero-dependency helpers live under `src/agent_voice_input/_vendor/py_zerokit/` (prefer reuse; upgrade/drift-check via `py-zerokit-vendor sync` / `check`).
 - **Host binaries**:
   - `ffmpeg`: audio capture, decoding, and optional MP3 archive encoding.
   - `powershell.exe` (WSL2): native Windows hotkey, WASAPI capture, HUD, and clipboard bridge.
@@ -124,12 +124,14 @@ Global Hotkey / CLI IPC (`control.sock`: toggle | rec_start | rec_stop | cancel)
 - **Single-user desktop model**: Defend cross-trust inputs (OSC 2 titles, HTTP responses, SSH probe JSON), validate `config.toml` syntax/ranges, and enforce other-UID privacy on managed private runtime/audio dirs (`0700`) and credential/state/audio files (`0600`, `O_NOFOLLOW`, atomic writes).
 - **Non-goals**: No anti-tamper lockouts against same-UID local processes.
 - **Env compatibility**: Preserve `nvm`/`fnm`/Homebrew non-interactive `PATH`, macOS system symlinks, inherited `setgid`/`sticky` bits, enterprise/team subscription accounts, and nullable upstream fields.
+- **Transient-error recovery**: Prefer exponential backoff and cooldown recovery for upstream network or local helper process transient errors rather than permanent lockout on a single timeout.
 - **Zero-prose telemetry**: `redact_secrets` scrubs logs, exceptions, `status`, and `diag.jsonl`. Never write speech prose, session context, or hotword terms into `status`, `daemon.log`, or `diag.jsonl`.
 - **App dir** (`~/.agent-voice-input` / `AGENT_VOICE_INPUT_HOME`):
-  - `config.toml`, `.env`, `auth/` (`0700`, containing `0600` `chatgpt.json` and `jwks_cache.json` for official OpenAI OAuth; completely isolated from `~/.codex/auth.json`), `hotwords/personal.txt` (when `init` targets `<app_dir>` and no `.gitignore` exists yet, it creates a default `.gitignore` covering `.env`, `auth/`, `config.toml`, `audio/`, and `transcripts/`; external config paths do not create `.gitignore`, and pre-existing user `.gitignore` files are left unmodified).
+  - `config.toml`, `.env`, `auth/` (`0700`, containing `0600` `chatgpt.json` and `jwks_cache.json` for official OpenAI OAuth; completely isolated from `~/.codex/auth.json`), `hotwords/personal.txt` (when `init` targets `<app_dir>` and no `.gitignore` exists yet, it creates a default `/*` whitelist `.gitignore` allowing only `.gitignore` and `hotwords/` and ignoring `.env`, `auth/`, `config.toml`, `audio/`, `transcripts/`, and `general/`; external config paths do not create `.gitignore`, and pre-existing user `.gitignore` files are left unmodified).
   - Opt-in `[archive]` (`archive.save_audio` and `archive.save_transcripts` both default `false`, controlled independently):
     - `audio/<id>.mp3` (`audio_max_count=1000`, `0` disables pruning; falls back to `.m4a` / `.wav` if `ffmpeg` or MP3 encoding fails).
     - `transcripts/YYYY-MM.jsonl` (strict 16-field transcript schema only; details in `docs/architecture/daemon-and-pipeline.md` §5).
+  - Opt-in `[refiner.general_history]` (`enabled=false`, `persist="always" | "on_exit" | "off"`, default `"always"`): `general/history.json` (`0700`/`0600`, Schema v1 JSON, receiver SHA-256 fingerprint & `scope` isolated, `8 MiB` cap, no TTL, whole-entry `redact_secrets` gate across all modes; details in `docs/architecture/daemon-and-pipeline.md` §5 and `docs/architecture/refiner-and-caching.md` §1.1).
 - **Runtime dir** (`get_runtime_dir()` / `AGENT_VOICE_INPUT_RUNTIME_DIR`, `0700`):
   - `daemon.lock`, `daemon.pid`, `control.sock`, `daemon.log` (+ `.1`), `diag.jsonl` (<=10 MB).
   - `failed/*.wav` (`0600`, 24h TTL, max 10) for recoverable post-capture errors and in-pipeline cancels.
@@ -157,7 +159,7 @@ Global Hotkey / CLI IPC (`control.sock`: toggle | rec_start | rec_stop | cancel)
 - **Config / credentials**: Schema or env changes -> sync:
   - `config.example.toml` and `config.example.env`
   - `README.md` and `README.zh-CN.md`
-- **CLI session hooks**: Hook or routing changes -> sync `integrations/` and `integrations/README*.md`.
+- **CLI session hooks**: Hook or routing changes -> cross-check `session_title.py`, `session_registry.py`, `session_ctx.py` and sync `integrations/` and `integrations/README*.md`.
 
 ## Task-to-Doc Routing Index
 

@@ -83,7 +83,8 @@ Routine local logic fixes already deterministically covered by offline unit test
 3. **Peer host & native Linux verification**:
    - Peer host (macOS or WSL2): verify in an isolated temporary directory without polluting the main checkout.
    - Native Linux + Python 3.10: verify on an available native Linux VM (such as a local Lima instance like `avi-ubuntu22`), cleaning up temporary files and stopping the VM when finished.
-4. **Hard privacy redline**: never commit real sessions, audio samples, runtime logs (`diag.jsonl` / `daemon.log`), or unredacted credentials into the repository.
+4. **Post-gate local daemon restart**: after passing local gates, prefer restarting the running local host daemon to load the new code (never pass `--force` to bypass recording deferral) and verify `status --json` reports the updated `build_id`, `code_drift=false`, `shim_ok=true`, `pipeline.asr.ready=true`, and `pipeline.refiner.ready=true`.
+5. **Hard privacy redline**: never commit real sessions, audio samples, runtime logs (`diag.jsonl` / `daemon.log`), or unredacted credentials into the repository.
 
 ## 4. Packaging, Secret Scanning & GitHub Actions CI
 
