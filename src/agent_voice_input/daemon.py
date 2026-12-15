@@ -1075,6 +1075,7 @@ class VoiceInputDaemon:
                                             ),
                                         },
                                     )
+                                    self._oauth_stat_sig = _OAUTH_SIG_NEEDS_CONVERGE
                         if not allow_codex_probe:
                             return False
 

@@ -2646,7 +2646,8 @@ class TestCodexCliR1ColdReviewFixes(unittest.TestCase):
                     d.close()
 
     def test_hot_reload_skips_blocking_codex_probe_on_status_and_capture_lane(self) -> None:
-        from agent_voice_input.daemon import VoiceInputDaemon
+        from agent_voice_input import daemon as daemon_mod
+        from agent_voice_input.daemon import _OAUTH_SIG_NEEDS_CONVERGE, VoiceInputDaemon
         from agent_voice_input.refiner_responses import OpenAIResponsesRefiner
         from agent_voice_input.session_ctx import SessionTracker
 
@@ -2705,7 +2706,6 @@ class TestCodexCliR1ColdReviewFixes(unittest.TestCase):
 
                 # Simulate `auth logout` while fake codex `login status` sleeps 2.0s.
                 _write_oauth_store_for_test(home, status="logged_out")
-                prev_sig = daemon._oauth_stat_sig
 
                 # 1. IPC `status` must return quickly without spawning blocking codex probe,
                 #    and must not keep reporting the logged-out ChatGPT account as ready=True.
@@ -2714,7 +2714,7 @@ class TestCodexCliR1ColdReviewFixes(unittest.TestCase):
                 status_elapsed = time.monotonic() - t0
                 self.assertTrue(st_resp.get("ok"))
                 self.assertLess(status_elapsed, 0.5, f"status blocked for {status_elapsed:.3f}s")
-                self.assertEqual(daemon._oauth_stat_sig, prev_sig)
+                self.assertIs(daemon._oauth_stat_sig, _OAUTH_SIG_NEEDS_CONVERGE)
                 st_ref = st_resp["pipeline"]["refiner"]
                 self.assertFalse(st_ref["ready"])
                 self.assertEqual(st_ref["provider"], "chatgpt")
@@ -2725,14 +2725,15 @@ class TestCodexCliR1ColdReviewFixes(unittest.TestCase):
                     [e for e in _read_log(log_path) if e.get("event") == "login_status"], []
                 )
 
-                # 2. Real capture-lane start path (`_exec_trigger_on_lane`) also skips blocking probe & preserves sig.
+                # 2. Real capture-lane start path (`_exec_trigger_on_lane`) also skips blocking probe
+                #    and keeps _OAUTH_SIG_NEEDS_CONVERGE so the async worker still converges.
                 t1 = time.monotonic()
                 start_resp = daemon.handle_control({"cmd": "toggle", "silent": True})
                 cap_elapsed = time.monotonic() - t1
                 self.assertTrue(start_resp.get("ok"), start_resp)
                 self.assertEqual(start_resp.get("state"), "recording")
                 self.assertLess(cap_elapsed, 0.5, f"capture start blocked for {cap_elapsed:.3f}s")
-                self.assertEqual(daemon._oauth_stat_sig, prev_sig)
+                self.assertIs(daemon._oauth_stat_sig, _OAUTH_SIG_NEEDS_CONVERGE)
                 self.assertEqual(
                     [e for e in _read_log(log_path) if e.get("event") == "login_status"], []
                 )
@@ -2785,6 +2786,38 @@ class TestCodexCliR1ColdReviewFixes(unittest.TestCase):
                 st_relogin_same = daemon.handle_control({"cmd": "status"})
                 self.assertEqual(daemon.resolved_refiner_provider, "chatgpt")
                 self.assertTrue(st_relogin_same["pipeline"]["refiner"]["ready"])
+
+                # 6. Coarse filesystem timestamp regression (e.g. Linux ext4 4ms tick):
+                #    logout -> status degrades active_pipeline to ready=False with _OAUTH_SIG_NEEDS_CONVERGE,
+                #    then immediate in-place re-login produces the exact same stat signature tuple as before
+                #    logout; status must NOT short-circuit on the stale connected signature.
+                connected_sig = daemon._oauth_stat_sig
+                self.assertIsInstance(connected_sig, tuple)
+                logged_out_sig = (999999, 1, 2, 3)
+                self.assertNotEqual(logged_out_sig, connected_sig)
+
+                _write_oauth_store_for_test(home, status="logged_out")
+                with mock.patch.object(
+                    daemon_mod, "oauth_stat_signature", return_value=logged_out_sig
+                ):
+                    st_coarse_out = daemon.handle_control({"cmd": "status"})
+                self.assertFalse(st_coarse_out["pipeline"]["refiner"]["ready"])
+                self.assertIs(daemon._oauth_stat_sig, _OAUTH_SIG_NEEDS_CONVERGE)
+
+                _write_oauth_store_for_test(
+                    home,
+                    status="connected",
+                    access_token="oauth-v4-coarse",
+                    account_sub="sub-block-b",
+                )
+                with mock.patch.object(
+                    daemon_mod, "oauth_stat_signature", return_value=connected_sig
+                ):
+                    st_coarse_back = daemon.handle_control({"cmd": "status"})
+                self.assertTrue(st_coarse_back.get("ok"))
+                self.assertEqual(daemon.resolved_refiner_provider, "chatgpt")
+                self.assertTrue(st_coarse_back["pipeline"]["refiner"]["ready"])
+                self.assertEqual(daemon._oauth_stat_sig, connected_sig)
             finally:
                 daemon.close()
 
