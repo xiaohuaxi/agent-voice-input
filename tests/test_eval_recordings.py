@@ -1538,6 +1538,176 @@ class MetricsAndReplayTests(unittest.TestCase):
                 self.assertEqual(reloaded_pipe["refiner"]["provider"], "chatgpt", label)
                 self.assertTrue(reloaded_pipe["refiner"]["bypassed"], label)
 
+    def test_e2e_system_c1_doctor_failure_formatting_and_redaction(self) -> None:
+        from agent_voice_input.config import redact_secrets
+
+        e2e_path = REPO_ROOT / ".agents" / "skills" / "voice-eval" / "scripts" / "e2e_system.py"
+        spec = importlib.util.spec_from_file_location("e2e_system_c1_diag_test", e2e_path)
+        assert spec is not None and spec.loader is not None
+        e2e_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(e2e_mod)
+
+        redact_fn = lambda s: redact_secrets(s, {}, extra_secrets=("canary-secret-token-9999",))
+
+        # 1. Multiple FAIL / [FAIL] lines: truncated to limit=3, redacts sk-..., escapes '|', skips Next: footer
+        long_reason = "x" * 220
+        stdout_multi = "\n".join(
+            [
+                "[platform]  OK macOS",
+                "[asr]       FAIL invalid key sk-live-secret1234567890abcdef | retry needed",
+                "[FAIL]      refiner auth header Bearer sk-another9876543210fedcba | check .env",
+                f"[ping]      asr(dashscope): FAIL ({long_reason})",
+                "[ping]      refiner(codex): FAIL fourth line must be truncated",
+                "[daemon]    FAIL fifth line must be truncated",
+                "Next: fix the FAIL item(s) above (see Fix:), then re-run 'agent-voice-input doctor --ping'",
+            ]
+        )
+        formatted = e2e_mod._format_c1_failures(stdout_multi, "", redact_fn=redact_fn)
+        self.assertNotIn("\n", formatted)
+        self.assertNotIn("\r", formatted)
+        self.assertNotIn("sk-live-secret1234567890abcdef", formatted)
+        self.assertNotIn("sk-another9876543210fedcba", formatted)
+        self.assertIn("[REDACTED]", formatted)
+        self.assertIn(r"\| retry needed", formatted)
+        self.assertIn(r"\| check .env", formatted)
+        self.assertNotIn(" | ", formatted)
+        self.assertIn("...", formatted)
+        self.assertIn("(+2 more)", formatted)
+        self.assertNotIn("fourth line must be truncated", formatted)
+        self.assertNotIn("fifth line must be truncated", formatted)
+        self.assertNotIn("Next: fix the FAIL", formatted)
+
+        # 2. No explicit FAIL line: falls back to redacted first stderr error line (or traceback tail)
+        stderr_only = (
+            "ConfigError: invalid token sk-stderrsecret1234567890 | bad endpoint\n"
+            "second stderr line ignored\n"
+        )
+        fallback_err = e2e_mod._format_c1_failures(
+            "ordinary stdout line\n", stderr_only, redact_fn=redact_fn
+        )
+        self.assertNotIn("sk-stderrsecret1234567890", fallback_err)
+        self.assertIn("[REDACTED]", fallback_err)
+        self.assertIn(r"\| bad endpoint", fallback_err)
+        self.assertNotIn("second stderr line ignored", fallback_err)
+        self.assertNotIn("ordinary stdout line", fallback_err)
+
+        tb_stderr = (
+            "Traceback (most recent call last):\n"
+            '  File "cli.py", line 12, in main\n'
+            "RuntimeError: boom sk-tbsecret1234567890abcdef | fatal\n"
+        )
+        fallback_tb = e2e_mod._format_c1_failures("", tb_stderr, redact_fn=redact_fn)
+        self.assertIn("RuntimeError: boom [REDACTED]", fallback_tb)
+        self.assertIn(r"\| fatal", fallback_tb)
+        self.assertNotIn("sk-tbsecret1234567890abcdef", fallback_tb)
+
+        # Fallback to stdout when stderr is empty, and empty string when both are empty
+        fallback_out = e2e_mod._format_c1_failures(
+            "unexpected stdout error | sk-stdoutsecret1234567890\n", "", redact_fn=redact_fn
+        )
+        self.assertIn(r"unexpected stdout error \| [REDACTED]", fallback_out)
+        self.assertEqual(e2e_mod._format_c1_failures("", "", redact_fn=redact_fn), "")
+
+        # 3. C1_doctor detail summary: doc_ok=True preserves exact original format unchanged
+        ok_detail = e2e_mod._build_c1_doctor_detail(
+            doc_ok=True,
+            doc_timed_out=False,
+            doc_rc=0,
+            doc_offline_timeout=25.0,
+            doc_stdout="[asr] OK\n",
+            doc_stderr="",
+            ping_timed_out=False,
+            ping_rc=0,
+            doc_ping_timeout=90.0,
+            ping_stdout="[ping] asr(dashscope): OK\n",
+            ping_stderr="",
+            ping_probe_count=1,
+            ping_verified=True,
+            doc_leaked=False,
+            host_note="host_daemon=OFFLINE(untouched)",
+            redact_fn=redact_fn,
+        )
+        self.assertEqual(
+            ok_detail,
+            "offline_rc=0, ping_rc=0(probes=1,ok=True,budget=90.0s), "
+            "zero_secret_leak=True, host_daemon=OFFLINE(untouched)",
+        )
+
+        # 4. C1_doctor detail summary: doc_leaked=True strictly suppresses suspect raw output
+        leaked_detail = e2e_mod._build_c1_doctor_detail(
+            doc_ok=False,
+            doc_timed_out=False,
+            doc_rc=1,
+            doc_offline_timeout=25.0,
+            doc_stdout="[asr] FAIL leaked SUSPECT_RAW_PAYLOAD canary-secret-token-9999\n",
+            doc_stderr="STDERR_SUSPECT_PAYLOAD\n",
+            ping_timed_out=False,
+            ping_rc=1,
+            doc_ping_timeout=90.0,
+            ping_stdout="[ping] asr: FAIL PING_SUSPECT_PAYLOAD\n",
+            ping_stderr="",
+            ping_probe_count=1,
+            ping_verified=False,
+            doc_leaked=True,
+            host_note="host_daemon=OFFLINE(untouched)",
+            redact_fn=redact_fn,
+        )
+        self.assertIn("zero_secret_leak=False", leaked_detail)
+        self.assertIn("secret leak detected; raw output suppressed", leaked_detail)
+        self.assertNotIn("SUSPECT_RAW_PAYLOAD", leaked_detail)
+        self.assertNotIn("STDERR_SUSPECT_PAYLOAD", leaked_detail)
+        self.assertNotIn("PING_SUSPECT_PAYLOAD", leaked_detail)
+        self.assertNotIn("canary-secret-token-9999", leaked_detail)
+        self.assertNotIn("offline_fail=", leaked_detail)
+        self.assertNotIn("ping_fail=", leaked_detail)
+
+        # 5. C1_doctor detail summary: non-leak failure appends redacted offline_fail / ping_fail
+        fail_detail = e2e_mod._build_c1_doctor_detail(
+            doc_ok=False,
+            doc_timed_out=False,
+            doc_rc=1,
+            doc_offline_timeout=25.0,
+            doc_stdout="[ffmpeg]    FAIL missing binary | install ffmpeg\n",
+            doc_stderr="",
+            ping_timed_out=False,
+            ping_rc=1,
+            doc_ping_timeout=90.0,
+            ping_stdout="[ping]      asr(openai): FAIL (HTTP 401 sk-pingsecret1234567890abcdef)\n",
+            ping_stderr="",
+            ping_probe_count=1,
+            ping_verified=False,
+            doc_leaked=False,
+            host_note="host_daemon=ONLINE(shim_ok=True)",
+            redact_fn=redact_fn,
+        )
+        self.assertIn(r"offline_fail=[[ffmpeg] FAIL missing binary \| install ffmpeg]", fail_detail)
+        self.assertIn("ping_fail=[[ping] asr(openai): FAIL (HTTP 401 [REDACTED])]", fail_detail)
+        self.assertNotIn("sk-pingsecret1234567890abcdef", fail_detail)
+        self.assertNotIn("\n", fail_detail)
+
+        # 6. C1_doctor detail summary: ping-only failure omits offline_fail and reports ping_fail
+        ping_only_detail = e2e_mod._build_c1_doctor_detail(
+            doc_ok=False,
+            doc_timed_out=False,
+            doc_rc=0,
+            doc_offline_timeout=25.0,
+            doc_stdout="[asr] OK\n",
+            doc_stderr="",
+            ping_timed_out=False,
+            ping_rc=1,
+            doc_ping_timeout=90.0,
+            ping_stdout="",
+            ping_stderr="ConnectionRefusedError: proxy rejected sk-proxysecret1234567890\n",
+            ping_probe_count=0,
+            ping_verified=False,
+            doc_leaked=False,
+            host_note="host_daemon=OFFLINE(untouched)",
+            redact_fn=redact_fn,
+        )
+        self.assertNotIn("offline_fail=", ping_only_detail)
+        self.assertIn("ping_fail=[ConnectionRefusedError: proxy rejected [REDACTED]]", ping_only_detail)
+        self.assertNotIn("sk-proxysecret1234567890", ping_only_detail)
+
 
 if __name__ == "__main__":
     unittest.main()

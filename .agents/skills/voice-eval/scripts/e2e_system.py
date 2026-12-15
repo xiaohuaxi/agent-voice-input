@@ -23,6 +23,7 @@ import inspect
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import signal
 import stat
@@ -233,6 +234,104 @@ def _run_c1_doctor_cmd(
             _coerce_timeout_stream(exc.stderr),
             True,
         )
+
+
+_C1_FAIL_LINE_RE = re.compile(r"\bFAIL\b")
+_C1_FAILURE_MAX_ITEM_CHARS = 160
+
+
+def _sanitize_c1_diag_line(line: str, max_chars: int = _C1_FAILURE_MAX_ITEM_CHARS) -> str:
+    compact = " ".join(str(line or "").split())
+    if len(compact) > max_chars:
+        compact = compact[:max_chars].rstrip() + "..."
+    return compact.replace("|", "\\|")
+
+
+def _format_c1_failures(
+    stdout: str,
+    stderr: str,
+    *,
+    redact_fn: Callable[[str], str],
+    limit: int = 3,
+) -> str:
+    """Redact C1 ``doctor`` output and extract concise single-line failure diagnostics."""
+    max_items = max(0, int(limit))
+    if max_items == 0:
+        return ""
+    safe_stdout = str(redact_fn(stdout or ""))
+    safe_stderr = str(redact_fn(stderr or ""))
+    stdout_lines = [" ".join(ln.split()) for ln in safe_stdout.splitlines() if ln.strip()]
+    stderr_lines = [" ".join(ln.split()) for ln in safe_stderr.splitlines() if ln.strip()]
+
+    fail_lines = [
+        ln
+        for ln in (*stdout_lines, *stderr_lines)
+        if not ln.startswith("Next:") and _C1_FAIL_LINE_RE.search(ln)
+    ]
+    if fail_lines:
+        kept = [_sanitize_c1_diag_line(ln) for ln in fail_lines[:max_items]]
+        overflow = len(fail_lines) - len(kept)
+        joined = "; ".join(kept)
+        return f"{joined} (+{overflow} more)" if overflow > 0 else joined
+
+    if stderr_lines:
+        summary = (
+            stderr_lines[-1]
+            if stderr_lines[0].startswith("Traceback (most recent call last):") and len(stderr_lines) > 1
+            else stderr_lines[0]
+        )
+        return _sanitize_c1_diag_line(summary)
+    if stdout_lines:
+        return _sanitize_c1_diag_line(stdout_lines[0])
+    return ""
+
+
+def _build_c1_doctor_detail(
+    *,
+    doc_ok: bool,
+    doc_timed_out: bool,
+    doc_rc: int | None,
+    doc_offline_timeout: float,
+    doc_stdout: str,
+    doc_stderr: str,
+    ping_timed_out: bool,
+    ping_rc: int | None,
+    doc_ping_timeout: float,
+    ping_stdout: str,
+    ping_stderr: str,
+    ping_probe_count: int,
+    ping_verified: bool,
+    doc_leaked: bool,
+    host_note: str,
+    redact_fn: Callable[[str], str],
+) -> str:
+    offline_summary = (
+        f"TIMEOUT({doc_offline_timeout:.1f}s)" if doc_timed_out else str(doc_rc)
+    )
+    ping_summary = (
+        f"TIMEOUT({doc_ping_timeout:.1f}s)" if ping_timed_out else str(ping_rc)
+    )
+    base = (
+        f"offline_rc={offline_summary}, ping_rc={ping_summary}"
+        f"(probes={ping_probe_count},ok={ping_verified},budget={doc_ping_timeout:.1f}s), "
+        f"zero_secret_leak={not doc_leaked}, {host_note}"
+    )
+    if doc_ok:
+        return base
+    if doc_leaked:
+        return f"{base}; secret leak detected; raw output suppressed"
+    failure_parts: list[str] = []
+    if doc_timed_out or doc_rc != 0:
+        off_fail = _format_c1_failures(doc_stdout, doc_stderr, redact_fn=redact_fn)
+        if off_fail:
+            failure_parts.append(f"offline_fail=[{off_fail}]")
+    if ping_timed_out or ping_rc != 0 or not ping_verified:
+        ping_fail = _format_c1_failures(ping_stdout, ping_stderr, redact_fn=redact_fn)
+        if ping_fail:
+            failure_parts.append(f"ping_fail=[{ping_fail}]")
+    if not failure_parts:
+        return base
+    return f"{base}; {'; '.join(failure_parts)}"
 
 
 DEFAULT_UTTERANCE_SPECS: tuple[dict[str, Any], ...] = (
@@ -1068,22 +1167,30 @@ def main(argv: list[str] | None = None) -> int:
             if host_daemon_info["online"]
             else "host_daemon=OFFLINE(untouched)"
         )
-        offline_summary = (
-            f"TIMEOUT({doc_offline_timeout:.1f}s)" if doc_timed_out else str(doc_rc)
-        )
-        ping_summary = (
-            f"TIMEOUT({doc_ping_timeout:.1f}s)" if ping_timed_out else str(ping_rc)
+        doc_detail = _build_c1_doctor_detail(
+            doc_ok=doc_ok,
+            doc_timed_out=doc_timed_out,
+            doc_rc=doc_rc,
+            doc_offline_timeout=doc_offline_timeout,
+            doc_stdout=doc_stdout,
+            doc_stderr=doc_stderr,
+            ping_timed_out=ping_timed_out,
+            ping_rc=ping_rc,
+            doc_ping_timeout=doc_ping_timeout,
+            ping_stdout=ping_stdout,
+            ping_stderr=ping_stderr,
+            ping_probe_count=len(ping_lines),
+            ping_verified=ping_verified,
+            doc_leaked=doc_leaked,
+            host_note=host_note,
+            redact_fn=redact_fn,
         )
         checks.append(
             {
                 "id": "C1_doctor",
                 "ok": doc_ok,
                 "elapsed_ms": doc_ms,
-                "detail": (
-                    f"offline_rc={offline_summary}, ping_rc={ping_summary}"
-                    f"(probes={len(ping_lines)},ok={ping_verified},budget={doc_ping_timeout:.1f}s), "
-                    f"zero_secret_leak={not doc_leaked}, {host_note}"
-                ),
+                "detail": doc_detail,
             }
         )
 
