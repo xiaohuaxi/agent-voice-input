@@ -574,15 +574,28 @@ def _format_pipeline_rows(
                 if r_prov == "agy":
                     r_notes.append("agy CLI not found")
                 elif r_prov == "codex-cli":
+                    status_cat = str(ref.get("status_category") or "").strip().lower()
                     c_st = str(ref.get("codex_cli_state") or "").strip().lower()
-                    if c_st == "missing_cli":
+                    if status_cat == "usage_limit":
+                        r_notes.append("ChatGPT usage limit reached")
+                    elif status_cat == "missing_cli" or c_st == "missing_cli":
                         r_notes.append("codex CLI not found")
+                    elif status_cat == "config_error":
+                        r_notes.append("Codex CLI config error")
+                    elif status_cat == "config_conflict":
+                        r_notes.append("config conflict")
                     elif c_st == "not_logged_in":
                         r_notes.append("not logged in; run 'codex login'")
                     elif c_st == "other_auth":
                         r_notes.append("Codex CLI uses API key, not ChatGPT subscription")
+                    elif status_cat == "auth_error":
+                        r_notes.append("authentication failed; run 'codex login'")
                     elif c_st == "skipped":
                         r_notes.append("probe skipped in isolated env")
+                    elif status_cat == "unavailable":
+                        r_notes.append("refiner unavailable")
+                    elif status_cat:
+                        r_notes.append(f"runtime error ({status_cat})")
                     else:
                         r_notes.append("status probe failed")
                 elif r_prov == "chatgpt":

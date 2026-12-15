@@ -45,15 +45,19 @@ from agent_voice_input.general_history_store import (  # noqa: E402
 from agent_voice_input.llm_common import AsrResult  # noqa: E402
 from agent_voice_input.refiner import create_refiner  # noqa: E402
 from agent_voice_input.refiner_codex_cli import (  # noqa: E402
+    _CODEX_CLI_STATES,
     _CODEX_DISABLED_FEATURES,
     CodexCliRefiner,
+    CodexRuntimeStatus,
     _codex_child_env,
+    _codex_parse_account,
     _codex_parse_model_catalog,
     _codex_select_model_and_effort,
     resolve_codex_cli_status,
 )
 from agent_voice_input.refiner_core import (  # noqa: E402
     NoopRefiner,
+    RefinerResult,
     format_session_reference_chunk,
     is_process_group_alive,
 )
@@ -227,6 +231,9 @@ FAKE_CODEX_TEMPLATE = textwrap.dedent(
         elif method == "initialized":
             continue
         elif method == "account/read":
+            if isinstance(cfg.get("account_rpc_error"), dict):
+                _send({{"jsonrpc": "2.0", "id": mid, "error": cfg["account_rpc_error"]}})
+                continue
             acct_type = cfg.get("account_type", "chatgpt")
             if acct_type == "rpc_error":
                 _send({{"jsonrpc": "2.0", "id": mid, "error": {{"code": -32001, "message": "auth read failed"}}}})
@@ -243,6 +250,9 @@ FAKE_CODEX_TEMPLATE = textwrap.dedent(
                 continue
             _send({{"jsonrpc": "2.0", "id": mid, "result": {{"account": {{"type": acct_type}}, "requiresOpenaiAuth": True}}}})
         elif method == "config/read":
+            if isinstance(cfg.get("config_rpc_error"), dict):
+                _send({{"jsonrpc": "2.0", "id": mid, "error": cfg["config_rpc_error"]}})
+                continue
             if cfg.get("config_rpc_error"):
                 _send({{"jsonrpc": "2.0", "id": mid, "error": {{"code": -32002, "message": "config err"}}}})
                 continue
@@ -384,6 +394,21 @@ FAKE_CODEX_TEMPLATE = textwrap.dedent(
                             "status": "failed",
                             "items": [],
                             "error": {{"codexErrorInfo": {{"type": "unauthorized"}}, "message": "expired"}},
+                        }},
+                    }},
+                }})
+                continue
+            if beh == "turn_failed_custom":
+                _send({{
+                    "jsonrpc": "2.0",
+                    "method": "turn/completed",
+                    "params": {{
+                        "threadId": tid,
+                        "turn": {{
+                            "id": turn_id,
+                            "status": "failed",
+                            "items": [],
+                            "error": cfg.get("turn_failed_error", {{}}),
                         }},
                     }},
                 }})
@@ -2629,9 +2654,10 @@ class TestCodexCliR1ColdReviewFixes(unittest.TestCase):
                     res = d.refiner.refine("recover me", session_key=f"sess-rec-{label}")
                     self.assertEqual(res.used_fallback, "")
                     self.assertTrue(res.model)
-                    d._mark_codex_cli_pipeline_ready(d.refiner, res.model)
+                    d._sync_codex_cli_pipeline_status(d.refiner)
                     self.assertTrue(d.active_pipeline["refiner"]["ready"])
                     self.assertEqual(d.active_pipeline["refiner"]["codex_cli_state"], "chatgpt")
+                    self.assertEqual(d.active_pipeline["refiner"]["status_category"], "")
                     self.assertEqual(d.active_pipeline["refiner"]["model"], res.model)
                     self.assertEqual(
                         d.active_pipeline["refiner"]["reason"],
@@ -3184,6 +3210,1127 @@ class TestCodexCliR1ColdReviewFixes(unittest.TestCase):
             self.assertEqual(_classify_upstream_error(miss_msg), "missing_cli", miss_msg)
             self.assertIn("缺少本地 CLI", format_refiner_fallback_hud_text(miss_msg, lang="zh"))
             self.assertIn("CLI not found", format_refiner_fallback_hud_text(miss_msg, lang="en"))
+
+
+class TestCodexCliRuntimeStatusBidirectionalSync(unittest.TestCase):
+    @staticmethod
+    def _make_speech_wav(duration_sec: float = 0.6, rate: int = 16000) -> bytes:
+        import io
+        import math
+        import struct
+        import wave
+
+        buf = io.BytesIO()
+        n_frames = int(rate * duration_sec)
+        with wave.open(buf, "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(rate)
+            samples = [
+                int(12000 * math.sin(2.0 * math.pi * 440.0 * i / rate))
+                for i in range(n_frames)
+            ]
+            wf.writeframes(struct.pack(f"<{n_frames}h", *samples))
+        return buf.getvalue()
+
+    def test_codex_parse_account_and_closed_state_set(self) -> None:
+        from agent_voice_input.refiner_codex_cli import _CodexCliRpcError
+
+        plan, uid_hash = _codex_parse_account(
+            {"account": {"type": "chatgpt", "planType": "plus"}, "userId": "user-123"}
+        )
+        self.assertEqual(plan, "plus")
+        self.assertEqual(len(uid_hash), 16)
+
+        with self.assertRaises(_CodexCliRpcError) as cm_none:
+            _codex_parse_account({"account": None})
+        self.assertEqual(cm_none.exception.source, "auth")
+        self.assertEqual(cm_none.exception.cli_state, "not_logged_in")
+
+        with self.assertRaises(_CodexCliRpcError) as cm_key:
+            _codex_parse_account({"account": {"type": "apiKey"}})
+        self.assertEqual(cm_key.exception.source, "auth")
+        self.assertEqual(cm_key.exception.cli_state, "other_auth")
+
+        with self.assertRaises(_CodexCliRpcError) as cm_other:
+            _codex_parse_account({"account": {"type": "enterprise"}})
+        self.assertEqual(cm_other.exception.source, "auth")
+        self.assertEqual(cm_other.exception.cli_state, "other_auth")
+
+        # Out-of-set state passed to _record_runtime_status is clamped strictly into the 6-state closed set
+        with tempfile.TemporaryDirectory() as td:
+            ref = CodexCliRefiner(
+                Config(refiner=RefinerConfig(provider="codex-cli")),
+                env={"HOME": td, "PATH": "", "OPENAI_API_KEY": "sk-secret-clamp-12345678"},
+                runtime_dir=Path(td) / "rt",
+            )
+            try:
+                ref._record_runtime_status(
+                    ready=False,
+                    state="invented_state",
+                    status_category="usage_limit",
+                    reason="quota fail sk-secret-clamp-12345678",
+                )
+                rt = ref.runtime_status()
+                self.assertIsNotNone(rt)
+                assert rt is not None
+                self.assertIn(rt.state, _CODEX_CLI_STATES)
+                self.assertEqual(rt.state, "error")
+                self.assertEqual(rt.status_category, "usage_limit")
+                self.assertNotIn("sk-secret-clamp-12345678", rt.reason)
+
+                ref._record_runtime_status(ready=True, state="invented_ok", status_category="stale", model="gpt-6.2-sol", reason="ignored")
+                rt_ok = ref.runtime_status()
+                assert rt_ok is not None
+                self.assertEqual(rt_ok.state, "chatgpt")
+                self.assertEqual(rt_ok.status_category, "")
+                self.assertEqual(rt_ok.reason, "")
+            finally:
+                ref.close()
+
+    def test_runtime_status_persistent_failures_and_recovery(self) -> None:
+        from agent_voice_input.config import ConfigError
+        from agent_voice_input.refiner_codex_cli import _codex_error_from_turn_failed
+
+        # Verify turn_failed with "not logged in" maps cli_state="not_logged_in"
+        err_nli = _codex_error_from_turn_failed(
+            {"error": {"codexErrorInfo": "auth", "message": "User is not logged in"}}
+        )
+        self.assertEqual(err_nli.source, "auth")
+        self.assertEqual(err_nli.cli_state, "not_logged_in")
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            fake_bin, cfg_path, _log_path = _make_fake_codex(td_path, {"login_mode": "chatgpt"})
+            env_with_bin = {"HOME": str(td_path), "PATH": "", "CODEX_BIN": str(fake_bin)}
+            cfg = Config(refiner=RefinerConfig(provider="codex-cli", max_retries=0))
+            ref = CodexCliRefiner(cfg, env=env_with_bin, runtime_dir=td_path / "rt")
+            try:
+                self.assertIsNone(ref.runtime_status())
+
+                cases: list[tuple[str, dict[str, object], str, str]] = [
+                    ("not_logged_in", {"account_type": "none"}, "not_logged_in", "auth_error"),
+                    ("other_auth_apikey", {"account_type": "apiKey"}, "other_auth", "auth_error"),
+                    ("other_auth_custom", {"account_type": "custom_sso"}, "other_auth", "auth_error"),
+                    (
+                        "auth_rpc_401",
+                        {"account_rpc_error": {"code": 401, "message": "unauthorized"}},
+                        "error",
+                        "auth_error",
+                    ),
+                    (
+                        "auth_rpc_not_logged_in",
+                        {"account_rpc_error": {"code": -32001, "message": "not_logged_in"}},
+                        "not_logged_in",
+                        "auth_error",
+                    ),
+                    ("auth_turn_failed", {"turn_behavior": "turn_failed_auth"}, "error", "auth_error"),
+                    (
+                        "config_openai_base_url",
+                        {"openai_base_url": "https://proxy.example.test/v1"},
+                        "error",
+                        "config_error",
+                    ),
+                    (
+                        "config_non_openai_provider",
+                        {"model_provider": "custom-gw"},
+                        "error",
+                        "config_error",
+                    ),
+                    ("usage_limit", {"turn_behavior": "turn_failed_usage_limit"}, "error", "usage_limit"),
+                ]
+                for label, f_cfg, exp_state, exp_cat in cases:
+                    with self.subTest(case=label):
+                        cfg_path.write_text(json.dumps(f_cfg), encoding="utf-8")
+                        res = ref.refine("test utterance", session_key=f"s-{label}")
+                        self.assertEqual(res.used_fallback, "asr_draft")
+                        rt = ref.runtime_status()
+                        self.assertIsNotNone(rt)
+                        assert rt is not None
+                        self.assertFalse(rt.ready)
+                        self.assertIn(rt.state, _CODEX_CLI_STATES)
+                        self.assertEqual(rt.state, exp_state)
+                        self.assertEqual(rt.status_category, exp_cat)
+                        self.assertTrue(rt.reason)
+
+                # Spawn FileNotFoundError -> missing_cli
+                with mock.patch("agent_voice_input.refiner_codex_cli.subprocess.Popen", side_effect=FileNotFoundError("gone")):
+                    res_fnf = ref.refine("missing spawn", session_key="s-fnf")
+                self.assertEqual(res_fnf.used_fallback, "asr_draft")
+                rt_fnf = ref.runtime_status()
+                assert rt_fnf is not None
+                self.assertFalse(rt_fnf.ready)
+                self.assertEqual(rt_fnf.state, "missing_cli")
+                self.assertEqual(rt_fnf.status_category, "missing_cli")
+
+                # Next utterance is NOT blocked by ready=False and recovers cleanly to ready=True
+                cfg_path.write_text(json.dumps({"login_mode": "chatgpt"}), encoding="utf-8")
+                res_ok = ref.refine("now healthy", session_key="s-recover")
+                self.assertEqual(res_ok.used_fallback, "")
+                rt_ok = ref.runtime_status()
+                assert rt_ok is not None
+                self.assertTrue(rt_ok.ready)
+                self.assertEqual(rt_ok.state, "chatgpt")
+                self.assertEqual(rt_ok.status_category, "")
+                self.assertEqual(rt_ok.model, res_ok.model)
+                self.assertEqual(rt_ok.reason, "")
+            finally:
+                ref.close()
+
+            # Missing CLI via find_codex_bin returning None
+            ref_miss = CodexCliRefiner(
+                cfg,
+                env={"HOME": str(td_path), "PATH": ""},
+                runtime_dir=td_path / "rt",
+            )
+            try:
+                res_m = ref_miss.refine("no bin", session_key="s-nobin")
+                self.assertEqual(res_m.used_fallback, "asr_draft")
+                rt_m = ref_miss.runtime_status()
+                assert rt_m is not None
+                self.assertFalse(rt_m.ready)
+                self.assertEqual(rt_m.state, "missing_cli")
+                self.assertEqual(rt_m.status_category, "missing_cli")
+            finally:
+                ref_miss.close()
+
+            # Explicit unknown model -> config_error
+            cfg_bad_model = Config(refiner=RefinerConfig(provider="codex-cli", model="gpt-nonexistent", max_retries=0))
+            ref_bm = CodexCliRefiner(cfg_bad_model, env=env_with_bin, runtime_dir=td_path / "rt")
+            try:
+                cfg_path.write_text(json.dumps({"login_mode": "chatgpt"}), encoding="utf-8")
+                res_bm = ref_bm.refine("unknown model", session_key="s-bm")
+                self.assertEqual(res_bm.used_fallback, "asr_draft")
+                rt_bm = ref_bm.runtime_status()
+                assert rt_bm is not None
+                self.assertFalse(rt_bm.ready)
+                self.assertEqual(rt_bm.state, "error")
+                self.assertEqual(rt_bm.status_category, "config_error")
+            finally:
+                ref_bm.close()
+
+            # Invalid effort raises ConfigError and records config_error before propagating
+            cfg_bad_eff = Config(refiner=RefinerConfig(provider="codex-cli", effort="bogus_effort"))
+            ref_be = CodexCliRefiner(cfg_bad_eff, env=env_with_bin, runtime_dir=td_path / "rt")
+            try:
+                with self.assertRaises(ConfigError):
+                    ref_be.refine("bad effort", session_key="s-be")
+                rt_be = ref_be.runtime_status()
+                assert rt_be is not None
+                self.assertFalse(rt_be.ready)
+                self.assertEqual(rt_be.state, "error")
+                self.assertEqual(rt_be.status_category, "config_error")
+            finally:
+                ref_be.close()
+
+    def test_runtime_status_ignores_transient_and_single_utterance_events(self) -> None:
+        from agent_voice_input.cancel import CancelToken
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            fake_bin, cfg_path, _log_path = _make_fake_codex(td_path, {"login_mode": "chatgpt"})
+            env = {"HOME": str(td_path), "PATH": "", "CODEX_BIN": str(fake_bin)}
+            cfg = Config(refiner=RefinerConfig(provider="codex-cli", timeout_sec=0.35, max_retries=0))
+            ref = CodexCliRefiner(cfg, env=env, runtime_dir=td_path / "rt")
+            try:
+                # Establish ready=True baseline
+                res_init = ref.refine("baseline ok", session_key="s-base")
+                self.assertEqual(res_init.used_fallback, "")
+                baseline = ref.runtime_status()
+                assert baseline is not None and baseline.ready
+
+                # 1. Cancel token already cancelled
+                tok = CancelToken()
+                tok.cancel("cancelled")
+                r_cancel = ref.refine("cancelled", session_key="s-c", cancel_token=tok)
+                self.assertEqual(r_cancel.used_fallback, "cancelled")
+                self.assertEqual(ref.runtime_status(), baseline)
+
+                # 2. Worker lock timeout
+                ref._worker_lock.acquire()
+                try:
+                    t_vals = iter([100.0, 100.0, 200.0, 200.0, 200.0])
+                    ref_lock_tmo = CodexCliRefiner(
+                        cfg, env=env, runtime_dir=td_path / "rt", clock_fn=lambda: next(t_vals, 200.0)
+                    )
+                    try:
+                        ref_lock_tmo._record_runtime_status(ready=True, state="chatgpt", model="gpt-6.2-sol")
+                        lock_base = ref_lock_tmo.runtime_status()
+                        ref_lock_tmo._worker_lock.acquire()
+                        try:
+                            r_lt = ref_lock_tmo.refine("lock tmo", session_key="s-lt")
+                        finally:
+                            ref_lock_tmo._worker_lock.release()
+                        self.assertEqual(r_lt.used_fallback, "asr_draft")
+                        self.assertIn("worker lock", r_lt.warning)
+                        self.assertEqual(ref_lock_tmo.runtime_status(), lock_base)
+                    finally:
+                        ref_lock_tmo.close()
+                finally:
+                    ref._worker_lock.release()
+
+                # 3. Ordinary turn timeout (slow_uninterruptible)
+                cfg_path.write_text(json.dumps({"turn_behavior": "slow_uninterruptible"}), encoding="utf-8")
+                r_tmo = ref.refine("turn tmo", session_key="s-tmo")
+                self.assertEqual(r_tmo.used_fallback, "asr_draft")
+                self.assertTrue(
+                    "did not finish within" in r_tmo.warning or "timed out" in r_tmo.warning,
+                    r_tmo.warning,
+                )
+                self.assertEqual(ref.runtime_status(), baseline)
+
+                # 4. Transient upstream turn failure
+                cfg_path.write_text(json.dumps({"turn_behavior": "turn_failed_transient"}), encoding="utf-8")
+                r_tr = ref.refine("transient", session_key="s-tr")
+                self.assertEqual(r_tr.used_fallback, "asr_draft")
+                self.assertIn("turn failed (serverError)", r_tr.warning)
+                self.assertEqual(ref.runtime_status(), baseline)
+
+                # 5. Tool sentinel & server request denial
+                for beh, expected_warn in (
+                    ("tool_started", "disallowed tool item"),
+                    ("server_request", "rejected server request"),
+                ):
+                    cfg_path.write_text(json.dumps({"turn_behavior": beh}), encoding="utf-8")
+                    r_tool = ref.refine("tool attempt", session_key=f"s-{beh}")
+                    self.assertEqual(r_tool.used_fallback, "asr_draft")
+                    self.assertIn(expected_warn, r_tool.warning)
+                    self.assertEqual(ref.runtime_status(), baseline)
+
+                # 6. Protocol-block echo rejection
+                cfg_path.write_text(json.dumps({"turn_behavior": "echo_protocol"}), encoding="utf-8")
+                r_echo = ref.refine("echo attempt", session_key="s-echo")
+                self.assertEqual(r_echo.used_fallback, "asr_draft")
+                self.assertIn("echoed protocol block", r_echo.warning)
+                self.assertEqual(ref.runtime_status(), baseline)
+
+                # 7. Short-draft empty-output backfill (draft_backfilled=True) must NOT flip ready=False back to True
+                ref._record_runtime_status(
+                    ready=False,
+                    state="error",
+                    status_category="usage_limit",
+                    reason="limit",
+                )
+                sticky_fail = ref.runtime_status()
+                fake_backfill = RefinerResult(
+                    text="ok",
+                    provider="codex-cli",
+                    model="gpt-6.2-sol",
+                    latency_ms=10,
+                    used_fallback="",
+                    draft_backfilled=True,
+                )
+                with mock.patch("agent_voice_input.refiner_codex_cli._run_refiner_retry_loop", return_value=fake_backfill):
+                    r_bf = ref.refine("ok", session_key="s-bf")
+                self.assertEqual(r_bf.used_fallback, "")
+                self.assertTrue(r_bf.draft_backfilled)
+                self.assertEqual(ref.runtime_status(), sticky_fail)
+            finally:
+                ref.close()
+
+    def test_runtime_status_ignores_transient_server_and_rpc_overload_errors(self) -> None:
+        from agent_voice_input.refiner_codex_cli import _codex_error_from_turn_failed
+
+        # Unit check: structured serverError with "Authentication service temporarily unavailable" stays transient
+        err_srv = _codex_error_from_turn_failed(
+            {
+                "error": {
+                    "codexErrorInfo": {"serverError": {}},
+                    "message": "Authentication service temporarily unavailable",
+                }
+            }
+        )
+        self.assertEqual(err_srv.source, "status")
+        self.assertFalse(err_srv.persistent)
+
+        # Unit check: unstructured 503 auth-service message stays transient
+        err_503 = _codex_error_from_turn_failed(
+            {"error": {"message": "Authentication service temporarily unavailable (503)"}}
+        )
+        self.assertEqual(err_503.source, "status")
+        self.assertFalse(err_503.persistent)
+
+        # Unit check: explicit message-only auth failure without transient signals still classifies as auth
+        err_msg_auth = _codex_error_from_turn_failed(
+            {"error": {"message": "User is not logged in"}}
+        )
+        self.assertEqual(err_msg_auth.source, "auth")
+        self.assertEqual(err_msg_auth.cli_state, "not_logged_in")
+        self.assertTrue(err_msg_auth.persistent)
+
+        # Unit check: explicit usage_limit vs plain 429 rate-limit precedence (text & structured aligned)
+        err_msg_ul = _codex_error_from_turn_failed(
+            {"error": {"message": "ChatGPT usage limit reached"}}
+        )
+        self.assertEqual(err_msg_ul.source, "usage_limit")
+        self.assertTrue(err_msg_ul.persistent)
+
+        err_text_429_ul = _codex_error_from_turn_failed(
+            {"error": {"message": "HTTP 429 Too Many Requests: ChatGPT usage limit reached"}}
+        )
+        self.assertEqual(err_text_429_ul.source, "usage_limit")
+        self.assertTrue(err_text_429_ul.persistent)
+
+        err_struct_429_ul = _codex_error_from_turn_failed(
+            {
+                "error": {
+                    "codexErrorInfo": {"httpConnectionFailed": {"httpStatusCode": 429}},
+                    "message": "HTTP 429 Too Many Requests: ChatGPT usage limit reached",
+                }
+            }
+        )
+        self.assertEqual(err_struct_429_ul.source, "usage_limit")
+        self.assertTrue(err_struct_429_ul.persistent)
+
+        err_text_429_retry = _codex_error_from_turn_failed(
+            {"error": {"message": "HTTP 429 Too Many Requests: retry later"}}
+        )
+        self.assertEqual(err_text_429_retry.source, "status")
+        self.assertFalse(err_text_429_retry.persistent)
+
+        # Unit check: unified 500-599 range (e.g. Cloudflare 524) stays transient even with auth text
+        err_text_524 = _codex_error_from_turn_failed(
+            {"error": {"message": "HTTP status 524: authentication failed"}}
+        )
+        self.assertEqual(err_text_524.source, "status")
+        self.assertFalse(err_text_524.persistent)
+
+        err_struct_524 = _codex_error_from_turn_failed(
+            {
+                "error": {
+                    "codexErrorInfo": {"httpConnectionFailed": {"httpStatusCode": 524}},
+                    "message": "authentication failed",
+                }
+            }
+        )
+        self.assertEqual(err_struct_524.source, "status")
+        self.assertFalse(err_struct_524.persistent)
+
+        # Unit check: bare digits like req_ae401b76 or 140123 tokens must NOT trigger HTTP 401 auth classification
+        err_429_reqid = _codex_error_from_turn_failed(
+            {
+                "error": {
+                    "codexErrorInfo": {"httpConnectionFailed": {"httpStatusCode": 429}},
+                    "message": "rate limit exceeded (req_ae401b76)",
+                }
+            }
+        )
+        self.assertEqual(err_429_reqid.source, "status")
+        self.assertFalse(err_429_reqid.persistent)
+
+        err_ctx_digits = _codex_error_from_turn_failed(
+            {
+                "error": {
+                    "codexErrorInfo": "contextWindowExceeded",
+                    "message": "context window exceeded: 140123 tokens",
+                }
+            }
+        )
+        self.assertEqual(err_ctx_digits.source, "status")
+        self.assertFalse(err_ctx_digits.persistent)
+
+        # Unit check: httpConnectionFailed with structured httpStatusCode=401 MUST classify as auth (not transient)
+        err_conn_401 = _codex_error_from_turn_failed(
+            {
+                "error": {
+                    "codexErrorInfo": {"httpConnectionFailed": {"httpStatusCode": 401}},
+                    "message": "unexpected status 401 Unauthorized",
+                }
+            }
+        )
+        self.assertEqual(err_conn_401.source, "auth")
+        self.assertTrue(err_conn_401.persistent)
+
+        # Unit check: httpConnectionFailed with structured httpStatusCode=503 stays transient
+        err_conn_503 = _codex_error_from_turn_failed(
+            {
+                "error": {
+                    "codexErrorInfo": {"httpConnectionFailed": {"httpStatusCode": 503}},
+                    "message": "Authentication service temporarily unavailable",
+                }
+            }
+        )
+        self.assertEqual(err_conn_503.source, "status")
+        self.assertFalse(err_conn_503.persistent)
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            fake_bin, cfg_path, _log_path = _make_fake_codex(td_path, {"login_mode": "chatgpt"})
+            env = {"HOME": str(td_path), "PATH": "", "CODEX_BIN": str(fake_bin)}
+            cfg = Config(refiner=RefinerConfig(provider="codex-cli", max_retries=0))
+            ref = CodexCliRefiner(cfg, env=env, runtime_dir=td_path / "rt")
+            try:
+                res_init = ref.refine("establish ready", session_key="s-init")
+                self.assertEqual(res_init.used_fallback, "")
+                baseline = ref.runtime_status()
+                assert baseline is not None and baseline.ready
+
+                transient_cases: list[tuple[str, dict[str, object], str]] = [
+                    (
+                        "server_error_with_auth_text",
+                        {
+                            "turn_behavior": "turn_failed_custom",
+                            "turn_failed_error": {
+                                "codexErrorInfo": {"serverError": {}},
+                                "message": "Authentication service temporarily unavailable",
+                            },
+                        },
+                        "turn failed (serverError)",
+                    ),
+                    (
+                        "turn_message_503_auth_unavailable",
+                        {
+                            "turn_behavior": "turn_failed_custom",
+                            "turn_failed_error": {
+                                "message": "Authentication service temporarily unavailable (503)"
+                            },
+                        },
+                        "turn failed",
+                    ),
+                    (
+                        "turn_429_with_req_ae401b76",
+                        {
+                            "turn_behavior": "turn_failed_custom",
+                            "turn_failed_error": {
+                                "codexErrorInfo": {"httpConnectionFailed": {"httpStatusCode": 429}},
+                                "message": "Too many requests; request_id=req_ae401b76",
+                            },
+                        },
+                        "turn failed (httpConnectionFailed)",
+                    ),
+                    (
+                        "turn_text_429_retry_later",
+                        {
+                            "turn_behavior": "turn_failed_custom",
+                            "turn_failed_error": {
+                                "message": "HTTP 429 Too Many Requests: retry later"
+                            },
+                        },
+                        "turn failed",
+                    ),
+                    (
+                        "turn_text_524_auth_failed",
+                        {
+                            "turn_behavior": "turn_failed_custom",
+                            "turn_failed_error": {
+                                "message": "HTTP status 524: authentication failed"
+                            },
+                        },
+                        "turn failed",
+                    ),
+                    (
+                        "turn_context_window_with_140123_tokens",
+                        {
+                            "turn_behavior": "turn_failed_custom",
+                            "turn_failed_error": {
+                                "codexErrorInfo": "contextWindowExceeded",
+                                "message": "Input has 140123 tokens which exceeds window",
+                            },
+                        },
+                        "turn failed (contextWindowExceeded)",
+                    ),
+                    (
+                        "account_read_overload_503",
+                        {
+                            "account_rpc_error": {
+                                "code": -32001,
+                                "message": "Authentication service temporarily unavailable (503 overloaded)",
+                            }
+                        },
+                        "account/read transient error",
+                    ),
+                    (
+                        "account_read_req_ae401b76_generic",
+                        {
+                            "account_rpc_error": {
+                                "code": -32001,
+                                "message": "upstream blip req_ae401b76",
+                            }
+                        },
+                        "account/read failed",
+                    ),
+                    (
+                        "account_read_generic_rpc_error",
+                        {"account_type": "rpc_error"},
+                        "account/read failed",
+                    ),
+                    (
+                        "config_read_overload_503",
+                        {
+                            "config_rpc_error": {
+                                "code": -32002,
+                                "message": "service unavailable / overloaded (503)",
+                            }
+                        },
+                        "config/read transient error",
+                    ),
+                    (
+                        "config_read_generic_rpc_error",
+                        {"config_rpc_error": True},
+                        "config/read failed",
+                    ),
+                ]
+                for label, f_cfg, expected_warn in transient_cases:
+                    with self.subTest(case=label):
+                        # Force fresh handshake for account/read & config/read cases
+                        ref.evict_connections()
+                        cfg_path.write_text(json.dumps(f_cfg), encoding="utf-8")
+                        r_tr = ref.refine("transient check", session_key=f"s-{label}")
+                        self.assertEqual(r_tr.used_fallback, "asr_draft")
+                        self.assertIn(expected_warn, r_tr.warning)
+                        self.assertEqual(ref.runtime_status(), baseline)
+
+                # Positive check: plain text HTTP 429 with usage limit degrades to usage_limit
+                ref.evict_connections()
+                cfg_path.write_text(
+                    json.dumps(
+                        {
+                            "turn_behavior": "turn_failed_custom",
+                            "turn_failed_error": {
+                                "message": "HTTP 429 Too Many Requests: ChatGPT usage limit reached"
+                            },
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                r_429_ul = ref.refine("text 429 usage limit check", session_key="s-text-429-ul")
+                self.assertEqual(r_429_ul.used_fallback, "asr_draft")
+                rt_429_ul = ref.runtime_status()
+                assert rt_429_ul is not None
+                self.assertFalse(rt_429_ul.ready)
+                self.assertEqual(rt_429_ul.state, "error")
+                self.assertEqual(rt_429_ul.status_category, "usage_limit")
+
+                # Positive check: httpConnectionFailed with structured httpStatusCode=401 degrades to auth_error
+                ref.evict_connections()
+                cfg_path.write_text(
+                    json.dumps(
+                        {
+                            "turn_behavior": "turn_failed_custom",
+                            "turn_failed_error": {
+                                "codexErrorInfo": {"httpConnectionFailed": {"httpStatusCode": 401}},
+                                "message": "unexpected status 401 Unauthorized",
+                            },
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                r_401 = ref.refine("auth 401 check", session_key="s-conn-401")
+                self.assertEqual(r_401.used_fallback, "asr_draft")
+                rt_401 = ref.runtime_status()
+                assert rt_401 is not None
+                self.assertFalse(rt_401.ready)
+                self.assertEqual(rt_401.state, "error")
+                self.assertEqual(rt_401.status_category, "auth_error")
+            finally:
+                ref.close()
+
+    def test_concurrent_missing_cli_not_clobbered_by_earlier_success_then_recovers(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            fake_bin, _cfg_path, _log_path = _make_fake_codex(td_path, {"login_mode": "chatgpt"})
+            env = {"HOME": str(td_path), "PATH": "", "CODEX_BIN": str(fake_bin)}
+            cfg = Config(refiner=RefinerConfig(provider="codex-cli", max_retries=0))
+            ref = CodexCliRefiner(cfg, env=env, runtime_dir=td_path / "rt")
+            entered_turn = threading.Event()
+            release_turn = threading.Event()
+            orig_run_session = ref._run_app_server_session
+            hook_armed = [True]
+
+            def _wrapped_run_session(*args, **kwargs):
+                if hook_armed[0]:
+                    hook_armed[0] = False
+                    entered_turn.set()
+                    self.assertTrue(release_turn.wait(timeout=5.0), "release_turn timed out")
+                return orig_run_session(*args, **kwargs)
+
+            bin_box: list[str | None] = [str(fake_bin)]
+            t1_result: list[RefinerResult] = []
+            t1_errors: list[BaseException] = []
+
+            def _run_t1() -> None:
+                try:
+                    t1_result.append(ref.refine("earlier utterance", session_key="s-race-1"))
+                except BaseException as exc:  # pragma: no cover - test failure capture
+                    t1_errors.append(exc)
+
+            try:
+                with (
+                    mock.patch.object(ref, "_run_app_server_session", side_effect=_wrapped_run_session),
+                    mock.patch(
+                        "agent_voice_input.refiner_codex_cli.find_codex_bin",
+                        side_effect=lambda _env: bin_box[0],
+                    ),
+                ):
+                    t1 = threading.Thread(target=_run_t1)
+                    t1.start()
+                    self.assertTrue(entered_turn.wait(timeout=5.0), "t1 did not enter session")
+
+                    # While thread 1 holds _worker_lock and is refining, CLI disappears and thread 2 detects missing_cli
+                    bin_box[0] = None
+                    r2 = ref.refine("concurrent missing", session_key="s-race-2")
+                    self.assertEqual(r2.used_fallback, "asr_draft")
+                    self.assertIn("not found", r2.warning)
+                    rt_mid = ref.runtime_status()
+                    assert rt_mid is not None
+                    self.assertFalse(rt_mid.ready)
+                    self.assertEqual(rt_mid.state, "missing_cli")
+                    self.assertEqual(rt_mid.status_category, "missing_cli")
+
+                    # Let thread 1 finish successfully; its stale ready=True MUST NOT clobber missing_cli
+                    release_turn.set()
+                    t1.join(timeout=5.0)
+                    self.assertFalse(t1.is_alive())
+                    self.assertEqual(t1_errors, [])
+                    self.assertEqual(len(t1_result), 1)
+                    self.assertEqual(t1_result[0].used_fallback, "")
+                    rt_after_t1 = ref.runtime_status()
+                    self.assertEqual(rt_after_t1, rt_mid)
+
+                    # Utterance 3 after CLI is restored starts with fresh seq and recovers to ready=True
+                    bin_box[0] = str(fake_bin)
+                    r3 = ref.refine("restored cli", session_key="s-race-3")
+                    self.assertEqual(r3.used_fallback, "")
+                    rt_recovered = ref.runtime_status()
+                    assert rt_recovered is not None
+                    self.assertTrue(rt_recovered.ready)
+                    self.assertEqual(rt_recovered.state, "chatgpt")
+                    self.assertEqual(rt_recovered.status_category, "")
+                    self.assertEqual(rt_recovered.model, r3.model)
+            finally:
+                release_turn.set()
+                ref.close()
+
+    def test_waiting_on_prewarm_lock_and_pending_fail_do_not_clobber_newer_missing_cli(self) -> None:
+        from agent_voice_input import refiner_codex_cli as codex_mod
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            fake_bin, cfg_path, _log_path = _make_fake_codex(td_path, {"login_mode": "chatgpt"})
+            env = {"HOME": str(td_path), "PATH": "", "CODEX_BIN": str(fake_bin)}
+            cfg = Config(refiner=RefinerConfig(provider="codex-cli", max_retries=0))
+            ref = CodexCliRefiner(cfg, env=env, runtime_dir=td_path / "rt")
+
+            prewarm_handshake_done = threading.Event()
+            release_prewarm = threading.Event()
+            t1_waiting_lock = threading.Event()
+            fail_entered = threading.Event()
+            release_fail = threading.Event()
+            orig_run_session = ref._run_app_server_session
+            orig_acquire_lock_until = codex_mod.acquire_lock_until
+            phase = ["prewarm"]
+            bin_box: list[str | None] = [str(fake_bin)]
+
+            def _wrapped_run_session(*args, **kwargs):
+                if phase[0] == "prewarm" and kwargs.get("turn_text_builder") is None:
+                    res_pw = orig_run_session(*args, **kwargs)
+                    prewarm_handshake_done.set()
+                    self.assertTrue(release_prewarm.wait(timeout=5.0), "release_prewarm timed out")
+                    return res_pw
+                if phase[0] == "pending_fail" and kwargs.get("turn_text_builder") is not None:
+                    phase[0] = "normal"
+                    fail_entered.set()
+                    self.assertTrue(release_fail.wait(timeout=5.0), "release_fail timed out")
+                return orig_run_session(*args, **kwargs)
+
+            def _wrapped_acquire_lock_until(*args, **kwargs):
+                if phase[0] == "prewarm":
+                    t1_waiting_lock.set()
+                return orig_acquire_lock_until(*args, **kwargs)
+
+            t1_res: list[RefinerResult] = []
+            t1_err: list[BaseException] = []
+
+            def _run_t1() -> None:
+                try:
+                    t1_res.append(ref.refine("waiting on prewarm", session_key="s-pw-wait"))
+                except BaseException as exc:  # pragma: no cover - test failure capture
+                    t1_err.append(exc)
+
+            t_fail_res: list[RefinerResult] = []
+            t_fail_err: list[BaseException] = []
+
+            def _run_t_fail() -> None:
+                try:
+                    t_fail_res.append(ref.refine("stale usage limit", session_key="s-fail-race"))
+                except BaseException as exc:  # pragma: no cover - test failure capture
+                    t_fail_err.append(exc)
+
+            try:
+                with (
+                    mock.patch.object(ref, "_run_app_server_session", side_effect=_wrapped_run_session),
+                    mock.patch.object(
+                        codex_mod, "acquire_lock_until", side_effect=_wrapped_acquire_lock_until
+                    ),
+                    mock.patch.object(
+                        codex_mod, "find_codex_bin", side_effect=lambda _env: bin_box[0]
+                    ),
+                ):
+                    # Scenario A: prewarm holds _worker_lock after handshake; t1 passes find_codex_bin()
+                    # and blocks waiting for _worker_lock while another thread detects missing_cli.
+                    ref.prepare_session("s-pw")
+                    self.assertTrue(
+                        prewarm_handshake_done.wait(timeout=5.0), "prewarm did not finish handshake"
+                    )
+                    t1 = threading.Thread(target=_run_t1)
+                    t1.start()
+                    self.assertTrue(t1_waiting_lock.wait(timeout=5.0), "t1 did not reach lock wait")
+
+                    # CLI disappears while t1 is waiting on prewarm's _worker_lock
+                    bin_box[0] = None
+                    r_miss_a = ref.refine("detect missing while t1 waits", session_key="s-miss-a")
+                    self.assertEqual(r_miss_a.used_fallback, "asr_draft")
+                    rt_miss_a = ref.runtime_status()
+                    assert rt_miss_a is not None
+                    self.assertFalse(rt_miss_a.ready)
+                    self.assertEqual(rt_miss_a.state, "missing_cli")
+                    self.assertEqual(rt_miss_a.status_category, "missing_cli")
+
+                    # Release prewarm; t1 reuses the already-warm worker and succeeds,
+                    # but MUST NOT clobber missing_cli sampled after t1's find_codex_bin().
+                    release_prewarm.set()
+                    t1.join(timeout=5.0)
+                    self.assertFalse(t1.is_alive())
+                    self.assertEqual(t1_err, [])
+                    self.assertEqual(len(t1_res), 1)
+                    self.assertEqual(t1_res[0].used_fallback, "")
+                    self.assertEqual(ref.runtime_status(), rt_miss_a)
+
+                    # Scenario B: an in-flight persistent usage_limit (pending_fail_status) MUST ALSO
+                    # NOT clobber a newer concurrent missing_cli.
+                    bin_box[0] = str(fake_bin)
+                    cfg_path.write_text(
+                        json.dumps({"login_mode": "chatgpt", "turn_behavior": "turn_failed_usage_limit"}),
+                        encoding="utf-8",
+                    )
+                    phase[0] = "pending_fail"
+                    t_fail = threading.Thread(target=_run_t_fail)
+                    t_fail.start()
+                    self.assertTrue(fail_entered.wait(timeout=5.0), "t_fail did not enter session")
+
+                    bin_box[0] = None
+                    r_miss_b = ref.refine("detect missing during fail", session_key="s-miss-b")
+                    self.assertEqual(r_miss_b.used_fallback, "asr_draft")
+                    rt_miss_b = ref.runtime_status()
+                    assert rt_miss_b is not None
+                    self.assertEqual(rt_miss_b.status_category, "missing_cli")
+
+                    release_fail.set()
+                    t_fail.join(timeout=5.0)
+                    self.assertFalse(t_fail.is_alive())
+                    self.assertEqual(t_fail_err, [])
+                    self.assertEqual(len(t_fail_res), 1)
+                    self.assertEqual(t_fail_res[0].used_fallback, "asr_draft")
+                    self.assertIn("usage limit", t_fail_res[0].warning.lower())
+                    # Still missing_cli — NOT overwritten by stale usage_limit
+                    self.assertEqual(ref.runtime_status(), rt_miss_b)
+
+                    # Finally restore CLI + healthy turn -> fresh utterance recovers to ready=True
+                    bin_box[0] = str(fake_bin)
+                    cfg_path.write_text(json.dumps({"login_mode": "chatgpt"}), encoding="utf-8")
+                    r_ok = ref.refine("healthy after restore", session_key="s-restore-final")
+                    self.assertEqual(r_ok.used_fallback, "")
+                    rt_ok = ref.runtime_status()
+                    assert rt_ok is not None
+                    self.assertTrue(rt_ok.ready)
+                    self.assertEqual(rt_ok.state, "chatgpt")
+                    self.assertEqual(rt_ok.status_category, "")
+            finally:
+                release_prewarm.set()
+                release_fail.set()
+                ref.close()
+
+    def test_cancelled_refine_with_persistent_failure_does_not_update_runtime_status(self) -> None:
+        from agent_voice_input.cancel import CancelToken
+        from agent_voice_input.refiner_codex_cli import _CodexCliRpcError
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            fake_bin, _cfg_path, _log_path = _make_fake_codex(td_path, {"login_mode": "chatgpt"})
+            env = {"HOME": str(td_path), "PATH": "", "CODEX_BIN": str(fake_bin)}
+            cfg = Config(refiner=RefinerConfig(provider="codex-cli", max_retries=0))
+            ref = CodexCliRefiner(cfg, env=env, runtime_dir=td_path / "rt")
+            try:
+                res_init = ref.refine("baseline", session_key="s-base")
+                self.assertEqual(res_init.used_fallback, "")
+                baseline = ref.runtime_status()
+                assert baseline is not None and baseline.ready
+
+                # 1. Persistent usage_limit races with cancellation -> returns cancelled & keeps baseline intact
+                tok1 = CancelToken()
+
+                def _fail_and_cancel(*_args, **_kwargs):
+                    tok1.cancel("cancelled")
+                    raise _CodexCliRpcError(
+                        "codex-cli ChatGPT usage limit reached", source="usage_limit"
+                    )
+
+                with mock.patch.object(ref, "_run_app_server_session", side_effect=_fail_and_cancel):
+                    r_c1 = ref.refine("cancel race", session_key="s-c1", cancel_token=tok1)
+                self.assertEqual(r_c1.used_fallback, "cancelled")
+                self.assertEqual(ref.runtime_status(), baseline)
+
+                # 2. Missing CLI races with cancellation during find_codex_bin -> returns cancelled & keeps baseline
+                tok2 = CancelToken()
+
+                def _missing_and_cancel(_env):
+                    tok2.cancel("cancelled")
+                    return None
+
+                with mock.patch(
+                    "agent_voice_input.refiner_codex_cli.find_codex_bin",
+                    side_effect=_missing_and_cancel,
+                ):
+                    r_c2 = ref.refine("cancel missing", session_key="s-c2", cancel_token=tok2)
+                self.assertEqual(r_c2.used_fallback, "cancelled")
+                self.assertEqual(ref.runtime_status(), baseline)
+            finally:
+                ref.close()
+
+    def test_daemon_full_utterance_pipeline_bidirectional_sync_and_recovery(self) -> None:
+        from agent_voice_input import cli_common as cli_common_mod
+        from agent_voice_input.config import HotkeyConfig
+        from agent_voice_input.daemon import VoiceInputDaemon
+        from agent_voice_input.platform_common import ForegroundWindow, PasteOutcome
+        from agent_voice_input.session_ctx import SessionTracker
+
+        speech_wav = self._make_speech_wav()
+
+        class _DictationStubPlatform(_MinimalStubPlatform):
+            def __init__(self) -> None:
+                self.delivered: list[str] = []
+
+            def start_recording(self, *_args, **_kwargs) -> bool:
+                return True
+
+            def stop_recording(self, *_args, **_kwargs) -> tuple[bytes, str]:
+                return speech_wav, ""
+
+            def cancel_recording(self, *_args, **_kwargs) -> bool:
+                return True
+
+            def get_foreground_window(self) -> ForegroundWindow:
+                return ForegroundWindow(1, "Notes", "Notes")
+
+            def deliver_text(self, text: str, *_args, **_kwargs) -> PasteOutcome:
+                self.delivered.append(text)
+                return PasteOutcome(pasted=True, copied=False, method="stub")
+
+            def show_hud(self, *_args, **_kwargs) -> None:
+                pass
+
+            def hide_hud(self, *_args, **_kwargs) -> None:
+                pass
+
+            def beep(self, *_args, **_kwargs) -> None:
+                pass
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            home = td_path / "home"
+            rt = td_path / "rt"
+            home.mkdir()
+            rt.mkdir(mode=0o700)
+            fake_bin, cfg_path, _log_path = _make_fake_codex(td_path, {"login_mode": "chatgpt"})
+            env = {
+                "HOME": str(home),
+                "PATH": "",
+                "CODEX_BIN": str(fake_bin),
+                "DASHSCOPE_API_KEY": "sk-asr-e2e-key",
+            }
+            cfg = Config(
+                hotkey=HotkeyConfig(debounce_ms=0),
+                refiner=RefinerConfig(provider="codex-cli", max_retries=0),
+            )
+            tracker = SessionTracker(env=env, runtime_dir=rt, cold_start_fallback=False)
+            plat = _DictationStubPlatform()
+            daemon = VoiceInputDaemon(
+                cfg,
+                env=env,
+                runtime_dir=rt,
+                platform=plat,
+                asr_provider=_MinimalStubAsr(),
+                tracker=tracker,
+            )
+
+            def _run_one_utterance() -> None:
+                r1 = daemon.handle_control({"cmd": "toggle", "silent": True})
+                self.assertTrue(r1.get("ok"), r1)
+                r2 = daemon.handle_control({"cmd": "toggle", "silent": True})
+                self.assertTrue(r2.get("ok"), r2)
+                dl = time.monotonic() + 5.0
+                while time.monotonic() < dl:
+                    with daemon._commit_cv:
+                        if not daemon._pipeline_tasks and daemon.state == "idle":
+                            return
+                    time.sleep(0.02)
+                self.fail("utterance pipeline did not return to idle within 5s")
+
+            try:
+                # Startup probe succeeded -> ready=True
+                st0 = daemon.handle_control({"cmd": "status"})
+                self.assertTrue(st0["pipeline"]["refiner"]["ready"])
+                self.assertEqual(st0["pipeline"]["refiner"]["codex_cli_state"], "chatgpt")
+
+                # 1. Live utterance hits usage_limit -> falls back to ASR draft & flips active_pipeline ready=False
+                cfg_path.write_text(
+                    json.dumps({"login_mode": "chatgpt", "turn_behavior": "turn_failed_usage_limit"}),
+                    encoding="utf-8",
+                )
+                _run_one_utterance()
+                self.assertEqual(plat.delivered[-1], "hello")
+                st_fail = daemon.handle_control({"cmd": "status"})
+                ref_fail = st_fail["pipeline"]["refiner"]
+                self.assertFalse(ref_fail["ready"])
+                self.assertEqual(ref_fail["codex_cli_state"], "error")
+                self.assertEqual(ref_fail["status_category"], "usage_limit")
+                self.assertIn("usage limit", ref_fail["reason"].lower())
+                self.assertIn("usage limit", st_fail["pipeline"]["summary"].lower())
+                rows_fail = cli_common_mod._format_pipeline_rows(st_fail["pipeline"])
+                self.assertTrue(
+                    any("ChatGPT usage limit reached" in r for r in rows_fail), rows_fail
+                )
+
+                # 2. Next utterance succeeds -> flips active_pipeline back to ready=True & clears status_category
+                cfg_path.write_text(json.dumps({"login_mode": "chatgpt"}), encoding="utf-8")
+                _run_one_utterance()
+                st_ok = daemon.handle_control({"cmd": "status"})
+                ref_ok = st_ok["pipeline"]["refiner"]
+                self.assertTrue(ref_ok["ready"])
+                self.assertEqual(ref_ok["codex_cli_state"], "chatgpt")
+                self.assertEqual(ref_ok["status_category"], "")
+                self.assertIn("verified via app-server handshake", st_ok["pipeline"]["summary"])
+                rows_ok = cli_common_mod._format_pipeline_rows(st_ok["pipeline"])
+                self.assertTrue(any("local codex CLI login" in r for r in rows_ok), rows_ok)
+
+                # 3. Exception path during Stage 2 (invalid effort ConfigError) still syncs config_error
+                daemon.cfg.refiner.effort = "invalid_runtime_effort"
+                _run_one_utterance()
+                st_cfg_err = daemon.handle_control({"cmd": "status"})
+                ref_cfg_err = st_cfg_err["pipeline"]["refiner"]
+                self.assertFalse(ref_cfg_err["ready"])
+                self.assertEqual(ref_cfg_err["codex_cli_state"], "error")
+                self.assertEqual(ref_cfg_err["status_category"], "config_error")
+            finally:
+                daemon.close()
+
+    def test_daemon_sync_ignores_retired_refiner_and_non_codex_pipeline(self) -> None:
+        from agent_voice_input.daemon import VoiceInputDaemon
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            fake_bin, _cfg_path, _log_path = _make_fake_codex(td_path, {"login_mode": "chatgpt"})
+            env = {
+                "HOME": str(td_path),
+                "PATH": "",
+                "CODEX_BIN": str(fake_bin),
+                "DASHSCOPE_API_KEY": "sk-asr-key",
+            }
+            cfg = Config(refiner=RefinerConfig(provider="codex-cli"))
+            d = VoiceInputDaemon(
+                cfg,
+                env=env,
+                runtime_dir=td_path / "rt",
+                platform=_MinimalStubPlatform(),
+                asr_provider=_MinimalStubAsr(),
+            )
+            retired = CodexCliRefiner(cfg, env=env, runtime_dir=td_path / "rt")
+            try:
+                # Active pipeline starts ready=True
+                self.assertTrue(d.active_pipeline["refiner"]["ready"])
+                before_snap = dict(d.active_pipeline)
+
+                # Late sync from a retired/different CodexCliRefiner instance must NOT clobber active_pipeline
+                retired._record_runtime_status(
+                    ready=False,
+                    state="error",
+                    status_category="usage_limit",
+                    reason="stale retired failure",
+                )
+                d._sync_codex_cli_pipeline_status(retired)
+                self.assertEqual(d.active_pipeline, before_snap)
+
+                # Non-codex-cli active_pipeline must NOT be modified
+                assert isinstance(d.refiner, CodexCliRefiner)
+                d.refiner._record_runtime_status(
+                    ready=False,
+                    state="error",
+                    status_category="auth_error",
+                    reason="should not leak",
+                )
+                d.active_pipeline["refiner"]["provider"] = "chatgpt"
+                chat_snap = dict(d.active_pipeline["refiner"])
+                d._sync_codex_cli_pipeline_status(d.refiner)
+                self.assertEqual(d.active_pipeline["refiner"], chat_snap)
+
+                # Bypassed codex-cli pipeline must NOT be modified
+                d.active_pipeline["refiner"]["provider"] = "codex-cli"
+                d.active_pipeline["refiner"]["bypassed"] = True
+                bypassed_snap = dict(d.active_pipeline["refiner"])
+                d._sync_codex_cli_pipeline_status(d.refiner)
+                self.assertEqual(d.active_pipeline["refiner"], bypassed_snap)
+
+                # Mock refiner returning non-CodexRuntimeStatus is ignored safely
+                d.active_pipeline["refiner"]["bypassed"] = False
+                mock_ref = mock.Mock()
+                old_active = d.refiner
+                d.refiner = mock_ref  # type: ignore[assignment]
+                snap_before_mock = dict(d.active_pipeline)
+                d._sync_codex_cli_pipeline_status(mock_ref)
+                self.assertEqual(d.active_pipeline, snap_before_mock)
+                d.refiner = old_active
+            finally:
+                retired.close()
+                d.close()
+
+    def test_cli_common_format_codex_cli_status_category_and_legacy_snapshots(self) -> None:
+        from agent_voice_input import cli_common as cli_common_mod
+
+        def _make_pipe(ref_fields: dict[str, object]) -> dict[str, object]:
+            return {
+                "asr": {"provider": "dashscope", "model": "qwen3-asr-flash", "ready": True},
+                "refiner": {
+                    "configured_provider": "codex-cli",
+                    "provider": "codex-cli",
+                    "model": "gpt-6.2-sol",
+                    "ready": False,
+                    **ref_fields,
+                },
+            }
+
+        runtime_cases: list[tuple[dict[str, object], str]] = [
+            ({"codex_cli_state": "error", "status_category": "usage_limit"}, "ChatGPT usage limit reached"),
+            ({"codex_cli_state": "error", "status_category": "config_error"}, "Codex CLI config error"),
+            ({"codex_cli_state": "error", "status_category": "config_conflict"}, "config conflict"),
+            ({"codex_cli_state": "missing_cli", "status_category": "missing_cli"}, "codex CLI not found"),
+            ({"codex_cli_state": "not_logged_in", "status_category": "auth_error"}, "not logged in; run 'codex login'"),
+            (
+                {"codex_cli_state": "other_auth", "status_category": "auth_error"},
+                "Codex CLI uses API key, not ChatGPT subscription",
+            ),
+            ({"codex_cli_state": "error", "status_category": "auth_error"}, "authentication failed; run 'codex login'"),
+            ({"codex_cli_state": "error", "status_category": "unavailable"}, "refiner unavailable"),
+            ({"codex_cli_state": "error", "status_category": "custom_cat"}, "runtime error (custom_cat)"),
+        ]
+        for fields, expected in runtime_cases:
+            with self.subTest(runtime=fields):
+                rows = cli_common_mod._format_pipeline_rows(_make_pipe(fields))
+                self.assertTrue(any(expected in r for r in rows), (fields, rows))
+                self.assertFalse(any("status probe failed" in r for r in rows), (fields, rows))
+
+        # Legacy snapshots without `status_category` keep exact backward-compatible messages
+        legacy_cases: list[tuple[dict[str, object], str]] = [
+            ({"codex_cli_state": "missing_cli"}, "codex CLI not found"),
+            ({"codex_cli_state": "not_logged_in"}, "not logged in; run 'codex login'"),
+            ({"codex_cli_state": "other_auth"}, "Codex CLI uses API key, not ChatGPT subscription"),
+            ({"codex_cli_state": "skipped"}, "probe skipped in isolated env"),
+            ({"codex_cli_state": "error"}, "status probe failed"),
+            ({}, "status probe failed"),
+        ]
+        for fields, expected in legacy_cases:
+            with self.subTest(legacy=fields):
+                rows = cli_common_mod._format_pipeline_rows(_make_pipe(fields))
+                self.assertTrue(any(expected in r for r in rows), (fields, rows))
 
 
 if __name__ == "__main__":

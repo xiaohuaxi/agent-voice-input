@@ -151,11 +151,35 @@ _CODEX_DEVELOPER_OVERRIDE = (
 
 _CODEX_SAFE_TOKEN_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,48}$")
 
+_CODEX_CLI_STATES: frozenset[str] = frozenset(
+    {"chatgpt", "not_logged_in", "other_auth", "missing_cli", "skipped", "error"}
+)
+
+
+@dataclass(frozen=True)
+class CodexRuntimeStatus:
+    """Latest persistent runtime availability snapshot observed by ``CodexCliRefiner``."""
+
+    ready: bool
+    state: str
+    status_category: str
+    model: str
+    reason: str
+
 
 class _CodexCliRpcError(RuntimeError):
-    def __init__(self, message: str, *, source: str) -> None:
+    def __init__(
+        self,
+        message: str,
+        *,
+        source: str,
+        cli_state: str = "",
+        persistent: bool = True,
+    ) -> None:
         super().__init__(message)
         self.source = source
+        self.cli_state = cli_state
+        self.persistent = persistent
 
 
 @dataclass(frozen=True)
@@ -526,34 +550,358 @@ def _codex_convert_last_usage(raw_last: Any) -> tuple[_TokenUsageTuple, int | No
     return (in_tok, cached_in, out_tok, reas_tok), in_tok
 
 
+def _codex_parse_account(acct_res: Mapping[str, Any]) -> tuple[str, str]:
+    """Validate ``account/read`` ChatGPT subscription and return ``(plan_type, user_id_hash)``."""
+    acct = acct_res.get("account")
+    acct_type = str(acct.get("type") or "").strip() if isinstance(acct, Mapping) else ""
+    if acct_type != "chatgpt":
+        if acct is None or not acct_type:
+            raise _CodexCliRpcError(
+                "codex CLI is not logged in (run 'codex login' or 'agent-voice-input auth login')",
+                source="auth",
+                cli_state="not_logged_in",
+            )
+        if acct_type == "apiKey":
+            raise _CodexCliRpcError(
+                "codex CLI is logged in with an API key rather than ChatGPT subscription "
+                "(run 'codex login' with ChatGPT or use refiner.provider='openai')",
+                source="auth",
+                cli_state="other_auth",
+            )
+        raise _CodexCliRpcError(
+            f"codex CLI account type '{_codex_safe_token(acct_type) or 'other'}' "
+            "is not a ChatGPT subscription",
+            source="auth",
+            cli_state="other_auth",
+        )
+    assert isinstance(acct, Mapping)
+    plan_type = _codex_safe_token(acct.get("planType"))
+    raw_uid = str(acct_res.get("userId") or acct.get("userId") or "").strip()
+    user_id_hash = hashlib.sha256(raw_uid.encode("utf-8")).hexdigest()[:16] if raw_uid else ""
+    return plan_type, user_id_hash
+
+
+_CODEX_TRANSIENT_INFO_TOKENS: tuple[str, ...] = (
+    "servererror",
+    "server_error",
+    "serviceunavailable",
+    "service_unavailable",
+    "overloaded",
+    "timeout",
+    "timed_out",
+    "timedout",
+    "network",
+    "connection",
+    "streamdisconnected",
+    "stream_disconnected",
+    "badgateway",
+    "bad_gateway",
+    "gatewaytimeout",
+    "gateway_timeout",
+    "internal",
+)
+
+_CODEX_TRANSIENT_MSG_TOKENS: tuple[str, ...] = (
+    "temporarily unavailable",
+    "service unavailable",
+    "service_unavailable",
+    "overloaded",
+    "bad gateway",
+    "gateway timeout",
+    "connection reset",
+    "connection refused",
+    "network error",
+    "timed out",
+    "timeout",
+)
+
+_CODEX_STRUCTURED_AUTH_INFO_TOKENS: tuple[str, ...] = (
+    "unauthorized",
+    "unauthenticated",
+    "not_logged_in",
+    "notloggedin",
+    "token_expired",
+    "tokenexpired",
+    "auth",
+)
+
+_CODEX_AUTH_MSG_TOKENS: tuple[str, ...] = (
+    "unauthorized",
+    "unauthenticated",
+    "not logged in",
+    "not_logged_in",
+    "authentication failed",
+    "token_expired",
+    "token expired",
+    "invalid token",
+)
+
+_CODEX_HTTP_401_RE = re.compile(
+    r"\b(?:(?:http|unexpected)\s+status(?:\s+code)?|http|status(?:\s+code)?)\s*[:=]?\s*401\b"
+    r"|\b401\s+(?:unauthorized|unauthenticated)\b",
+    re.IGNORECASE,
+)
+
+_CODEX_HTTP_5XX_RE = re.compile(
+    r"\b(?:(?:http|unexpected)\s+status(?:\s+code)?|http|status(?:\s+code)?)\s*[:=]?\s*5\d\d\b"
+    r"|\b5\d\d\s+(?:bad\s+gateway|service\s+unavailable|gateway\s+timeout|internal\s+server\s+error|overloaded)\b",
+    re.IGNORECASE,
+)
+
+_CODEX_HTTP_429_RE = re.compile(
+    r"\b(?:(?:http|unexpected)\s+status(?:\s+code)?|http|status(?:\s+code)?)\s*[:=]?\s*429\b"
+    r"|\b429\s+too\s+many\s+requests\b",
+    re.IGNORECASE,
+)
+
+
+def _codex_parse_http_status_int(val: Any) -> int | None:
+    if isinstance(val, int) and not isinstance(val, bool) and 100 <= val <= 599:
+        return val
+    if isinstance(val, str):
+        s = val.strip()
+        if s.isdigit() and len(s) == 3:
+            num = int(s)
+            if 100 <= num <= 599:
+                return num
+    return None
+
+
+def _codex_extract_http_status_code(obj: Any) -> int | None:
+    if not isinstance(obj, Mapping):
+        return None
+    for key in ("httpStatusCode", "http_status_code", "statusCode", "status_code", "status"):
+        if code := _codex_parse_http_status_int(obj.get(key)):
+            return code
+    for val in obj.values():
+        if isinstance(val, Mapping):
+            for key in ("httpStatusCode", "http_status_code", "statusCode", "status_code", "status"):
+                if code := _codex_parse_http_status_int(val.get(key)):
+                    return code
+    return None
+
+
+def _codex_extract_structured_error_type(info: Any) -> str:
+    if isinstance(info, str):
+        return _codex_safe_token(info)
+    if isinstance(info, Mapping):
+        for k in ("type", "kind", "code", "status"):
+            if tok := _codex_safe_token(info.get(k)):
+                return tok
+        if len(info) == 1:
+            return _codex_safe_token(next(iter(info.keys())))
+    return ""
+
+
+def _codex_runtime_status_from_rpc_error(
+    exc: _CodexCliRpcError,
+    *,
+    env: Mapping[str, str],
+    cfg: Config,
+) -> CodexRuntimeStatus | None:
+    """Map persistent ``_CodexCliRpcError`` failures to ``CodexRuntimeStatus``; ignore transient errors."""
+    if not exc.persistent:
+        return None
+    src = exc.source
+    if src == "missing_cli":
+        state = "missing_cli"
+        category = "missing_cli"
+    elif src == "auth":
+        state = exc.cli_state if exc.cli_state in ("not_logged_in", "other_auth", "error") else "error"
+        category = "auth_error"
+    elif src == "config":
+        state = "error"
+        category = "config_error"
+    elif src == "usage_limit":
+        state = "error"
+        category = "usage_limit"
+    else:
+        return None
+    safe_reason = redact_secrets(str(exc), env, cfg=cfg).strip()[:240]
+    return CodexRuntimeStatus(
+        ready=False,
+        state=state,
+        status_category=category,
+        model="",
+        reason=safe_reason,
+    )
+
+
+def _codex_error_from_rpc_error(method: str, err_obj: Any) -> _CodexCliRpcError:
+    """Classify a JSON-RPC ``error`` response without misclassifying transient overload/server errors."""
+    err_map = err_obj if isinstance(err_obj, Mapping) else {}
+    code = err_map.get("code")
+    safe_code = _codex_safe_token(code)
+    code_bit = f", code={safe_code}" if safe_code else ""
+    msg_low = str(err_map.get("message") or "").strip().lower()
+    raw_data = err_map.get("data")
+    data_type = _codex_extract_structured_error_type(raw_data)
+    info_low = data_type.lower()
+    http_status = _codex_extract_http_status_code(raw_data)
+    if http_status is None:
+        http_status = _codex_parse_http_status_int(code)
+
+    is_transient_http = http_status is not None and (http_status == 429 or 500 <= http_status <= 599)
+    is_transient = (
+        is_transient_http
+        or any(tok in info_low for tok in _CODEX_TRANSIENT_INFO_TOKENS)
+        or any(tok in msg_low for tok in _CODEX_TRANSIENT_MSG_TOKENS)
+        or bool(_CODEX_HTTP_5XX_RE.search(msg_low))
+        or bool(_CODEX_HTTP_429_RE.search(msg_low))
+    )
+    if method == "account/read":
+        if http_status == 401:
+            combined = f"{info_low} {msg_low}"
+            cli_state = (
+                "not_logged_in"
+                if any(t in combined for t in ("not_logged_in", "notloggedin", "not logged in"))
+                else "error"
+            )
+            return _CodexCliRpcError(
+                f"codex-cli account/read failed ({method}{code_bit})",
+                source="auth",
+                cli_state=cli_state,
+                persistent=True,
+            )
+        if is_transient:
+            return _CodexCliRpcError(
+                f"codex-cli account/read transient error ({method}{code_bit})",
+                source="status",
+                persistent=False,
+            )
+        if (
+            any(tok in info_low for tok in _CODEX_STRUCTURED_AUTH_INFO_TOKENS)
+            or any(tok in msg_low for tok in _CODEX_AUTH_MSG_TOKENS)
+            or bool(_CODEX_HTTP_401_RE.search(msg_low))
+        ):
+            combined = f"{info_low} {msg_low}"
+            cli_state = (
+                "not_logged_in"
+                if any(t in combined for t in ("not_logged_in", "notloggedin", "not logged in"))
+                else "error"
+            )
+            return _CodexCliRpcError(
+                f"codex-cli account/read failed ({method}{code_bit})",
+                source="auth",
+                cli_state=cli_state,
+                persistent=True,
+            )
+        return _CodexCliRpcError(
+            f"codex-cli account/read failed ({method}{code_bit})",
+            source="auth",
+            persistent=False,
+        )
+    if method == "config/read":
+        if is_transient:
+            return _CodexCliRpcError(
+                f"codex-cli config/read transient error ({method}{code_bit})",
+                source="status",
+                persistent=False,
+            )
+        return _CodexCliRpcError(
+            f"codex-cli config/read failed ({method}{code_bit})",
+            source="config",
+            persistent=False,
+        )
+    return _CodexCliRpcError(
+        f"codex-cli RPC error ({method}{code_bit})",
+        source="status",
+        persistent=False,
+    )
+
+
 def _codex_error_from_turn_failed(turn_obj: Mapping[str, Any]) -> _CodexCliRpcError:
     err_obj = turn_obj.get("error")
     err_map = err_obj if isinstance(err_obj, Mapping) else {}
-    info = err_map.get("codexErrorInfo")
-    info_type = ""
-    if isinstance(info, str):
-        info_type = _codex_safe_token(info)
-    elif isinstance(info, Mapping):
-        for k in ("type", "kind", "code"):
-            if tok := _codex_safe_token(info.get(k)):
-                info_type = tok
-                break
-        if not info_type and len(info) == 1:
-            info_type = _codex_safe_token(next(iter(info.keys())))
-    raw_msg = str(err_map.get("message") or "").strip()
-    low_all = f"{info_type} {raw_msg}".lower()
-    if any(tok in low_all for tok in ("usagelimit", "usage_limit", "usage limit", "quota")):
+    raw_info = err_map.get("codexErrorInfo")
+    info_type = _codex_extract_structured_error_type(raw_info)
+    info_low = info_type.lower()
+    msg_low = str(err_map.get("message") or "").strip().lower()
+    http_status = _codex_extract_http_status_code(raw_info)
+    if http_status is None:
+        http_status = _codex_extract_http_status_code(err_map)
+    suffix = f" ({info_type})" if info_type else ""
+
+    # 1. Explicit structured usage_limit takes precedence (even if paired with HTTP 429).
+    if info_low and any(tok in info_low for tok in ("usagelimit", "usage_limit", "quota")):
         return _CodexCliRpcError(
             "codex-cli ChatGPT usage limit reached (check https://chatgpt.com/settings/usage)",
             source="usage_limit",
         )
-    if any(tok in low_all for tok in ("unauthorized", "not logged in", "auth", "token_expired")):
+
+    # 2. Structured HTTP status code takes precedence over generic wrappers (e.g. httpConnectionFailed + 401).
+    if http_status == 401:
+        combined = f"{info_low} {msg_low}"
+        cli_state = (
+            "not_logged_in"
+            if any(t in combined for t in ("not_logged_in", "notloggedin", "not logged in"))
+            else "error"
+        )
         return _CodexCliRpcError(
             "codex-cli authentication failed (run 'codex login' or 'agent-voice-input auth login')",
             source="auth",
+            cli_state=cli_state,
         )
-    suffix = f" ({info_type})" if info_type else ""
-    return _CodexCliRpcError(f"codex-cli turn failed{suffix}", source="status")
+    if http_status == 429:
+        if any(tok in msg_low for tok in ("usagelimit", "usage_limit", "usage limit", "quota")):
+            return _CodexCliRpcError(
+                "codex-cli ChatGPT usage limit reached (check https://chatgpt.com/settings/usage)",
+                source="usage_limit",
+            )
+        return _CodexCliRpcError(
+            f"codex-cli turn failed{suffix}", source="status", persistent=False
+        )
+    if http_status is not None and 500 <= http_status <= 599:
+        return _CodexCliRpcError(
+            f"codex-cli turn failed{suffix}", source="status", persistent=False
+        )
+
+    # 3. Structured transient server/network/overload errors stay transient even if message mentions "auth".
+    if info_low and any(tok in info_low for tok in _CODEX_TRANSIENT_INFO_TOKENS):
+        return _CodexCliRpcError(
+            f"codex-cli turn failed{suffix}", source="status", persistent=False
+        )
+    if info_low and any(tok in info_low for tok in _CODEX_STRUCTURED_AUTH_INFO_TOKENS):
+        combined = f"{info_low} {msg_low}"
+        cli_state = (
+            "not_logged_in"
+            if any(t in combined for t in ("not_logged_in", "notloggedin", "not logged in"))
+            else "error"
+        )
+        return _CodexCliRpcError(
+            "codex-cli authentication failed (run 'codex login' or 'agent-voice-input auth login')",
+            source="auth",
+            cli_state=cli_state,
+        )
+
+    # 4. Fallback to message inspection only when no structured error type determined the outcome.
+    # Explicit 5xx/server-unavailable transient errors take precedence over auth text,
+    # while explicit usage_limit takes precedence over plain text 429 rate-limit.
+    if any(tok in msg_low for tok in _CODEX_TRANSIENT_MSG_TOKENS) or _CODEX_HTTP_5XX_RE.search(msg_low):
+        return _CodexCliRpcError(
+            f"codex-cli turn failed{suffix}", source="status", persistent=False
+        )
+    if any(tok in msg_low for tok in ("usagelimit", "usage_limit", "usage limit", "quota")):
+        return _CodexCliRpcError(
+            "codex-cli ChatGPT usage limit reached (check https://chatgpt.com/settings/usage)",
+            source="usage_limit",
+        )
+    if _CODEX_HTTP_429_RE.search(msg_low):
+        return _CodexCliRpcError(
+            f"codex-cli turn failed{suffix}", source="status", persistent=False
+        )
+    if any(tok in msg_low for tok in _CODEX_AUTH_MSG_TOKENS) or _CODEX_HTTP_401_RE.search(msg_low):
+        cli_state = (
+            "not_logged_in"
+            if ("not logged in" in msg_low or "not_logged_in" in msg_low)
+            else "error"
+        )
+        return _CodexCliRpcError(
+            "codex-cli authentication failed (run 'codex login' or 'agent-voice-input auth login')",
+            source="auth",
+            cli_state=cli_state,
+        )
+    return _CodexCliRpcError(f"codex-cli turn failed{suffix}", source="status", persistent=False)
 
 
 class _CodexCliWorker:
@@ -744,6 +1092,48 @@ class CodexCliRefiner(BaseRefiner):
         self._idle_gen = 0
         self._prewarm_active = 0
         self._prewarm_threads: set[threading.Thread] = set()
+        self._runtime_status: CodexRuntimeStatus | None = None
+        self._missing_cli_seq: int = 0
+
+    def _record_runtime_status(
+        self,
+        *,
+        ready: bool,
+        state: str,
+        status_category: str = "",
+        model: str = "",
+        reason: str = "",
+        expected_missing_seq: int | None = None,
+    ) -> bool:
+        norm_state = (state or "").strip().lower()
+        if norm_state not in _CODEX_CLI_STATES:
+            norm_state = "chatgpt" if ready else "error"
+        norm_cat = "" if ready else (status_category or "").strip().lower()
+        norm_model = (model or "").strip()
+        norm_reason = (
+            ""
+            if ready
+            else redact_secrets((reason or "").strip(), self.env, cfg=self.cfg)[:240]
+        )
+        snap = CodexRuntimeStatus(
+            ready=bool(ready),
+            state=norm_state,
+            status_category=norm_cat,
+            model=norm_model,
+            reason=norm_reason,
+        )
+        with self._state_lock:
+            if expected_missing_seq is not None and self._missing_cli_seq != expected_missing_seq:
+                return False
+            self._runtime_status = snap
+            if norm_cat == "missing_cli":
+                self._missing_cli_seq += 1
+            return True
+
+    def runtime_status(self) -> CodexRuntimeStatus | None:
+        """Return the latest persistent runtime availability snapshot (or ``None`` if unobserved)."""
+        with self._state_lock:
+            return self._runtime_status
 
     def _ensure_empty_workdir(self) -> Path:
         with self._workdir_lock:
@@ -1242,18 +1632,7 @@ class CodexCliRefiner(BaseRefiner):
         def _unwrap_rpc(resp_msg: Mapping[str, Any], method: str) -> Mapping[str, Any]:
             err_obj = resp_msg.get("error")
             if err_obj is not None:
-                code = err_obj.get("code") if isinstance(err_obj, Mapping) else None
-                safe_code = _codex_safe_token(code)
-                code_bit = f", code={safe_code}" if safe_code else ""
-                if method == "account/read":
-                    raise _CodexCliRpcError(
-                        f"codex-cli account/read failed ({method}{code_bit})", source="auth"
-                    )
-                if method == "config/read":
-                    raise _CodexCliRpcError(
-                        f"codex-cli config/read failed ({method}{code_bit})", source="config"
-                    )
-                raise _CodexCliRpcError(f"codex-cli RPC error ({method}{code_bit})", source="status")
+                raise _codex_error_from_rpc_error(method, err_obj)
             res = resp_msg.get("result")
             return res if isinstance(res, Mapping) else {}
 
@@ -1302,30 +1681,7 @@ class CodexCliRefiner(BaseRefiner):
                 ),
                 "account/read",
             )
-            acct = acct_res.get("account")
-            acct_type = str(acct.get("type") or "").strip() if isinstance(acct, Mapping) else ""
-            if acct_type != "chatgpt":
-                if acct is None or not acct_type:
-                    raise _CodexCliRpcError(
-                        "codex CLI is not logged in (run 'codex login' or 'agent-voice-input auth login')",
-                        source="auth",
-                    )
-                if acct_type == "apiKey":
-                    raise _CodexCliRpcError(
-                        "codex CLI is logged in with an API key rather than ChatGPT subscription "
-                        "(run 'codex login' with ChatGPT or use refiner.provider='openai')",
-                        source="auth",
-                    )
-                raise _CodexCliRpcError(
-                    f"codex CLI account type '{_codex_safe_token(acct_type) or 'other'}' "
-                    "is not a ChatGPT subscription",
-                    source="auth",
-                )
-            worker.plan_type = _codex_safe_token(acct.get("planType"))
-            raw_uid = str(acct_res.get("userId") or acct.get("userId") or "").strip()
-            worker.user_id_hash = (
-                hashlib.sha256(raw_uid.encode("utf-8")).hexdigest()[:16] if raw_uid else ""
-            )
+            worker.plan_type, worker.user_id_hash = _codex_parse_account(acct_res)
             if use_reusable:
                 self._record_account_hash(worker.user_id_hash)
 
@@ -2026,7 +2382,17 @@ class CodexCliRefiner(BaseRefiner):
     ) -> RefinerResult:
         requested_model = self.cfg.refiner.effective_model("codex-cli")
         model_explicit = self.cfg.refiner.has_explicit_model("codex-cli")
-        validate_effort_value(self.cfg.refiner.effort, "refiner.effort", allow_empty=True)
+        try:
+            validate_effort_value(self.cfg.refiner.effort, "refiner.effort", allow_empty=True)
+        except Exception as exc:
+            if not self._closed and not _cancel_fallback_kind(cancel_token, is_cancelled):
+                self._record_runtime_status(
+                    ready=False,
+                    state="error",
+                    status_category="config_error",
+                    reason=str(exc),
+                )
+            raise
         requested_effort = self.cfg.refiner.effective_effort("codex-cli")
         effort_explicit = self.cfg.refiner.has_explicit_effort("codex-cli")
         clean_draft, single_hop = _unpack(asr_input)
@@ -2038,8 +2404,22 @@ class CodexCliRefiner(BaseRefiner):
                 clean_draft, self.provider_name, requested_model, t0, self.clock_fn, c_kind
             )
 
+        with self._state_lock:
+            missing_seq_at_start = self._missing_cli_seq
         codex_bin = find_codex_bin(self.env)
+        if c_kind := _cancel_fallback_kind(cancel_token, is_cancelled):
+            return _fallback_result(
+                clean_draft, self.provider_name, requested_model, t0, self.clock_fn, c_kind
+            )
         if not codex_bin:
+            missing_reason = "codex CLI not found in PATH (install Codex CLI or set CODEX_BIN)"
+            if not self._closed:
+                self._record_runtime_status(
+                    ready=False,
+                    state="missing_cli",
+                    status_category="missing_cli",
+                    reason=missing_reason,
+                )
             return _fallback_result(
                 clean_draft,
                 self.provider_name,
@@ -2047,7 +2427,7 @@ class CodexCliRefiner(BaseRefiner):
                 t0,
                 self.clock_fn,
                 "asr_draft",
-                "codex CLI not found in PATH (install Codex CLI or set CODEX_BIN)",
+                missing_reason,
             )
 
         eff_mode = (mode or "agent").strip().lower() or "agent"
@@ -2155,6 +2535,7 @@ class CodexCliRefiner(BaseRefiner):
         worker_lock_acquired = False
         worker_busy_marked = False
         keep_worker = False
+        pending_fail_status: list[CodexRuntimeStatus] = []
         pending_commit: list[tuple[str, int, int, int, str, str, bool]] = []
         effective_used_prior_box: list[bool] = [False]
         thought_stats_box: list[int] = [0, 0]
@@ -2178,6 +2559,7 @@ class CodexCliRefiner(BaseRefiner):
                 req_timeout: float, _wall_dl: float | None, _is_first: bool
             ) -> tuple[str, _TokenUsageTuple, int]:
                 pending_commit.clear()
+                pending_fail_status.clear()
                 effective_used_prior_box[0] = False
                 thought_stats_box[0] = 0
                 thought_stats_box[1] = 0
@@ -2283,6 +2665,10 @@ class CodexCliRefiner(BaseRefiner):
                     )
                     _clear_thread_state()
                 except _CodexCliRpcError as exc:
+                    if rt_fail := _codex_runtime_status_from_rpc_error(
+                        exc, env=self.env, cfg=self.cfg
+                    ):
+                        pending_fail_status.append(rt_fail)
                     rkind = "never" if exc.source in _CODEX_NON_RETRYABLE_SOURCES else "transient"
                     raise _RefinerAttemptError(
                         str(exc), retry_kind=rkind, error_code=exc.source
@@ -2335,14 +2721,26 @@ class CodexCliRefiner(BaseRefiner):
             )
             if not res.used_fallback:
                 res = replace(res, used_prior_session=effective_used_prior_box[0])
+            is_cancelled_now = (
+                self._closed
+                or (eff_cancelled is not None and eff_cancelled())
+                or res.used_fallback in ("cancelled", "shutdown", "superseded")
+            )
             succeeded = (
                 not res.used_fallback
                 and not res.draft_backfilled
-                and not self._closed
-                and not (eff_cancelled is not None and eff_cancelled())
+                and not is_cancelled_now
                 and self.clock_fn() <= overall_deadline + 1e-9
             )
             if succeeded:
+                self._record_runtime_status(
+                    ready=True,
+                    state="chatgpt",
+                    status_category="",
+                    model=res.model or resolved_model_box[0] or requested_model,
+                    reason="",
+                    expected_missing_seq=missing_seq_at_start,
+                )
                 if thread_key is not None and pending_commit:
                     c_tid, c_epoch, c_turns, c_in_tok, c_mod, c_eff, c_prior = pending_commit[-1]
                     commit_slot = self._get_thread_state(thread_key)
@@ -2358,9 +2756,24 @@ class CodexCliRefiner(BaseRefiner):
                     commit_slot.eviction_epoch = (
                         general_history_eviction_epoch if is_general_global_thread else 0
                     )
-            elif thread_key is not None and pending_commit:
-                c_tid, c_epoch, *_ = pending_commit[-1]
-                self._unsubscribe_thread_on_live_worker(c_epoch, c_tid)
+            else:
+                if not is_cancelled_now and pending_fail_status:
+                    rt_fail = pending_fail_status[-1]
+                    self._record_runtime_status(
+                        ready=rt_fail.ready,
+                        state=rt_fail.state,
+                        status_category=rt_fail.status_category,
+                        model=rt_fail.model,
+                        reason=rt_fail.reason,
+                        expected_missing_seq=(
+                            None
+                            if rt_fail.status_category == "missing_cli"
+                            else missing_seq_at_start
+                        ),
+                    )
+                if thread_key is not None and pending_commit:
+                    c_tid, c_epoch, *_ = pending_commit[-1]
+                    self._unsubscribe_thread_on_live_worker(c_epoch, c_tid)
 
             with self._state_lock:
                 live_w = self._worker

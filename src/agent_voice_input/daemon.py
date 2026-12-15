@@ -169,7 +169,7 @@ from .platform_linux import LinuxPlatform, validate_linux_desktop_session
 from .platform_macos import MacOSPlatform
 from .platform_wsl import WslPlatform, is_wsl
 from .refiner import create_refiner
-from .refiner_codex_cli import resolve_codex_cli_status
+from .refiner_codex_cli import _CODEX_CLI_STATES, CodexRuntimeStatus, resolve_codex_cli_status
 from .refiner_core import BaseRefiner, RefinerResult, make_oauth_http_request_fn
 from .session_ctx import SessionTracker
 from .session_model import SessionSnapshot
@@ -791,27 +791,63 @@ class VoiceInputDaemon:
         _, snap = self._inspect_oauth_state()
         return snap
 
-    def _mark_codex_cli_pipeline_ready(self, refiner: BaseRefiner, actual_model: str) -> None:
-        """Refresh ``active_pipeline['refiner']`` and ``summary`` after a live ``codex-cli`` handshake/refine succeeds."""
+    def _sync_codex_cli_pipeline_status(self, refiner: BaseRefiner) -> None:
+        """Bidirectionally sync ``active_pipeline['refiner']`` and ``summary`` from ``CodexCliRefiner.runtime_status()``."""
+        runtime_status_fn = getattr(refiner, "runtime_status", None)
+        if not callable(runtime_status_fn):
+            return
         with self._lock:
             if self.refiner is not refiner or not isinstance(self.active_pipeline, dict):
                 return
             ref_info = self.active_pipeline.get("refiner")
-            if not isinstance(ref_info, Mapping) or ref_info.get("provider") != "codex-cli":
+            if (
+                not isinstance(ref_info, Mapping)
+                or ref_info.get("provider") != "codex-cli"
+                or bool(ref_info.get("bypassed"))
+            ):
+                return
+            rt = runtime_status_fn()
+            if not isinstance(rt, CodexRuntimeStatus):
                 return
             cur_ready = bool(ref_info.get("ready"))
             cur_state = str(ref_info.get("codex_cli_state") or "").strip().lower()
+            cur_cat = str(ref_info.get("status_category") or "").strip().lower()
             cur_model = str(ref_info.get("model") or "").strip()
-            new_model = (actual_model or "").strip() or cur_model
-            if cur_ready and cur_state == "chatgpt" and new_model == cur_model:
+            cur_reason = str(ref_info.get("reason") or "")
+
+            new_ready = bool(rt.ready)
+            new_state = (
+                rt.state
+                if rt.state in _CODEX_CLI_STATES
+                else ("chatgpt" if new_ready else "error")
+            )
+            new_cat = "" if new_ready else (rt.status_category or "").strip().lower()
+            new_model = (rt.model or "").strip() or cur_model
+            if new_ready:
+                if not cur_ready or cur_state != "chatgpt" or cur_cat:
+                    new_reason = "codex-cli ready (verified via app-server handshake)"
+                else:
+                    new_reason = cur_reason
+            else:
+                safe_reason = self._redact_str(rt.reason).strip()
+                new_reason = safe_reason or f"codex-cli runtime failure ({new_cat or new_state})"
+
+            if (
+                cur_ready == new_ready
+                and cur_state == new_state
+                and cur_cat == new_cat
+                and new_model == cur_model
+                and cur_reason == new_reason
+            ):
                 return
+
             updated_ref = dict(ref_info)
-            updated_ref["ready"] = True
-            updated_ref["codex_cli_state"] = "chatgpt"
+            updated_ref["ready"] = new_ready
+            updated_ref["codex_cli_state"] = new_state
+            updated_ref["status_category"] = new_cat
             if new_model:
                 updated_ref["model"] = new_model
-            if not cur_ready or cur_state != "chatgpt":
-                updated_ref["reason"] = "codex-cli ready (verified via app-server handshake)"
+            updated_ref["reason"] = new_reason
             asr_info = self.active_pipeline.get("asr")
             new_pipeline = {**self.active_pipeline, "refiner": updated_ref}
             if isinstance(asr_info, Mapping):
@@ -4445,13 +4481,8 @@ class VoiceInputDaemon:
                     if rsn := reason_fn():
                         raise OperationCancelled(rsn) from None
                     run_exc = exc
-                else:
-                    if (
-                        stage2_ref_res is not None
-                        and not stage2_ref_res.used_fallback
-                        and stage2_ref_res.provider == "codex-cli"
-                    ):
-                        self._mark_codex_cli_pipeline_ready(utt_refiner, stage2_ref_res.model)
+                finally:
+                    self._sync_codex_cli_pipeline_status(utt_refiner)
 
             # 4. Ordered commit gate on self._commit_cv (reusing self._lock)
             with self._commit_cv:
@@ -5055,6 +5086,8 @@ class VoiceInputDaemon:
                 record_diag_fn=_record_diag,
             )
         finally:
+            if pinned_refiner is not None:
+                self._sync_codex_cli_pipeline_status(pinned_refiner)
             if acquired_shared:
                 self._release_shared_resources(
                     use_refiner=True,
