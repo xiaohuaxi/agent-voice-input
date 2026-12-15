@@ -18,12 +18,16 @@ import stat
 import sys
 import tempfile
 import threading
+import time
+import types
+import typing
 from typing import Callable
 import unittest
 from unittest import mock
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 
 from agent_voice_input import openai_oauth as oauth
 from agent_voice_input._vendor.py_zerokit import atomic_io as _zk_atomic_io
@@ -449,6 +453,69 @@ class TestOpenAIOAuthIsolationAndHelpers(unittest.TestCase):
         self.assertIsNone(oauth._parse_callback_query("state=s", expected_state="s"))
         self.assertIsNone(oauth._parse_callback_query("state=s&code=", expected_state="s"))
         self.assertIsNone(oauth._parse_pasted_callback_url("?", expected_state="s"))
+
+    def test_python39_import_compat_no_runtime_pep604_unions(self) -> None:
+        # HttpRequestFn must use typing.Optional[bytes] (not runtime PEP 604 `bytes | None`).
+        args = typing.get_args(oauth.HttpRequestFn)
+        self.assertEqual(len(args), 2)
+        param_types = args[0]
+        self.assertEqual(len(param_types), 5)
+        body_type = param_types[3]
+        valid_origins = {typing.Union}
+        if hasattr(types, "UnionType"):
+            valid_origins.add(types.UnionType)
+        self.assertIn(typing.get_origin(body_type), valid_origins)
+        self.assertEqual(set(typing.get_args(body_type)), {bytes, type(None)})
+
+        # AST audit: no runtime (non-annotation) PEP 604 union with None / type names.
+        src_path = Path(oauth.__file__).resolve()
+        tree = ast.parse(src_path.read_text(encoding="utf-8"), filename=str(src_path))
+        runtime_type_unions: list[tuple[int, str]] = []
+
+        def _is_type_like_operand(expr: ast.AST) -> bool:
+            if isinstance(expr, ast.Constant) and expr.value is None:
+                return True
+            if isinstance(expr, ast.Name) and expr.id in (
+                "str",
+                "bytes",
+                "int",
+                "float",
+                "bool",
+                "dict",
+                "list",
+                "tuple",
+                "set",
+                "Path",
+                "Any",
+            ):
+                return True
+            return False
+
+        def _visit_runtime(node: ast.AST) -> None:
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                for dec in node.decorator_list:
+                    _visit_runtime(dec)
+                for default in node.args.defaults:
+                    _visit_runtime(default)
+                for kw_default in node.args.kw_defaults:
+                    if kw_default is not None:
+                        _visit_runtime(kw_default)
+                for stmt in node.body:
+                    _visit_runtime(stmt)
+                return
+            if isinstance(node, ast.AnnAssign):
+                _visit_runtime(node.target)
+                if node.value is not None:
+                    _visit_runtime(node.value)
+                return
+            if isinstance(node, ast.BinOp) and isinstance(node.op, ast.BitOr):
+                if _is_type_like_operand(node.left) or _is_type_like_operand(node.right):
+                    runtime_type_unions.append((node.lineno, ast.unparse(node)))
+            for child in ast.iter_child_nodes(node):
+                _visit_runtime(child)
+
+        _visit_runtime(tree)
+        self.assertEqual(runtime_type_unions, [])
 
     def test_default_open_browser_platform_branches(self) -> None:
         fake_ok = mock.Mock(returncode=0)
@@ -1004,6 +1071,7 @@ class TestOpenAIOAuthEndToEndFlows(unittest.TestCase):
         scope: str = oauth.DEFAULT_SCOPES,
         access_token: str = "tok_access_1",
         refresh_token: str = "tok_refresh_1",
+        token_type: str = "Bearer",
         send_noise_requests: bool = False,
         override_nonce: str | None = None,
         captured_auth_params: list[dict[str, str]] | None = None,
@@ -1030,7 +1098,7 @@ class TestOpenAIOAuthEndToEndFlows(unittest.TestCase):
                 ),
                 "expires_in": 3600,
                 "scope": scope,
-                "token_type": "Bearer",
+                "token_type": token_type,
             }
             if earliest_refresh_at is not None:
                 payload["earliest_refresh_at"] = earliest_refresh_at
@@ -1086,6 +1154,13 @@ class TestOpenAIOAuthEndToEndFlows(unittest.TestCase):
             self.assertNotIn("code_xyz", noise_results[2][2])
         return res
 
+    def _assert_urn_uuid4(self, value: str) -> None:
+        self.assertTrue(value.startswith("urn:uuid:"), f"Expected urn:uuid: prefix, got {value!r}")
+        raw_uuid = value[len("urn:uuid:") :]
+        parsed = uuid.UUID(raw_uuid)
+        self.assertEqual(parsed.version, 4)
+        self.assertEqual(value, f"urn:uuid:{parsed}")
+
     def test_loopback_login_repeat_reuse_and_new_account(self) -> None:
         captured: list[dict[str, str]] = []
         res1 = self._run_login(send_noise_requests=True, captured_auth_params=captured)
@@ -1094,11 +1169,16 @@ class TestOpenAIOAuthEndToEndFlows(unittest.TestCase):
         self.assertEqual(res1.account_email_masked, "a***@example.com")
         self.assertFalse(res1.reused_client)
 
-        # First login uses dynamic_agent_client + agent_name_hint + ext_agent_host_id.
+        # First login uses dynamic_agent_client + agent_name_hint + urn:uuid:<uuid4> ext_agent_host_id.
         self.assertEqual(captured[0]["client_id"], oauth.DYNAMIC_CLIENT_ID)
         self.assertEqual(captured[0]["agent_name_hint"], oauth.DEFAULT_APP_NAME)
-        self.assertTrue(captured[0]["ext_agent_host_id"])
+        self._assert_urn_uuid4(captured[0]["ext_agent_host_id"])
         self.assertEqual(captured[0]["resource"], oauth.DEFAULT_RESOURCE)
+        raw_store1 = json.loads((self.auth_dir / oauth.STORE_FILENAME).read_text(encoding="utf-8"))
+        self.assertEqual(
+            raw_store1["profiles"]["default"]["ext_agent_host_id"],
+            captured[0]["ext_agent_host_id"],
+        )
 
         # Verify directory/file permissions.
         self.assertEqual(stat.S_IMODE(os.lstat(self.auth_dir).st_mode), 0o700)
@@ -1118,16 +1198,34 @@ class TestOpenAIOAuthEndToEndFlows(unittest.TestCase):
         self.assertEqual(captured[1]["client_id"], "app_issued_001")
         self.assertNotIn("agent_name_hint", captured[1])
 
-        # --new-account forces fresh dynamic registration.
+        # Reused-client login with missing ext_agent_host_id backfills a valid urn:uuid:<uuid4>.
+        store_no_host = oauth._read_store(self.auth_dir)
+        assert store_no_host is not None
+        store_no_host["profiles"]["default"]["ext_agent_host_id"] = ""
+        oauth._write_store(self.auth_dir, store_no_host)
+        res_backfill = self._run_login(issued_client_id=None, captured_auth_params=captured)
+        self.assertTrue(res_backfill.reused_client)
+        self.assertEqual(captured[2]["client_id"], "app_issued_001")
+        self.assertNotIn("ext_agent_host_id", captured[2])
+        raw_backfill = json.loads((self.auth_dir / oauth.STORE_FILENAME).read_text(encoding="utf-8"))
+        self._assert_urn_uuid4(raw_backfill["profiles"]["default"]["ext_agent_host_id"])
+
+        # --new-account forces fresh dynamic registration with a new urn:uuid:<uuid4>.
         res3 = self._run_login(
             new_account=True,
             issued_client_id="app_issued_002",
             captured_auth_params=captured,
         )
         self.assertFalse(res3.reused_client)
-        self.assertEqual(captured[2]["client_id"], oauth.DYNAMIC_CLIENT_ID)
-        self.assertEqual(captured[2]["agent_name_hint"], oauth.DEFAULT_APP_NAME)
-        self.assertNotEqual(captured[2]["ext_agent_host_id"], captured[0]["ext_agent_host_id"])
+        self.assertEqual(captured[3]["client_id"], oauth.DYNAMIC_CLIENT_ID)
+        self.assertEqual(captured[3]["agent_name_hint"], oauth.DEFAULT_APP_NAME)
+        self._assert_urn_uuid4(captured[3]["ext_agent_host_id"])
+        self.assertNotEqual(captured[3]["ext_agent_host_id"], captured[0]["ext_agent_host_id"])
+        raw_store3 = json.loads((self.auth_dir / oauth.STORE_FILENAME).read_text(encoding="utf-8"))
+        self.assertEqual(
+            raw_store3["profiles"]["default"]["ext_agent_host_id"],
+            captured[3]["ext_agent_host_id"],
+        )
 
     def test_login_rejects_dynamic_client_id_missing_scope_and_fail_closed_id_token(self) -> None:
         # Callback returning dynamic_agent_client must be rejected.
@@ -4484,6 +4582,728 @@ class TestOpenAIOAuthEndToEndFlows(unittest.TestCase):
             ).access_token,
             "tok_clean_valid",
         )
+
+    def test_corrupt_token_chars_zero_leak_and_management_self_healing(self) -> None:
+        # 1. Helper & AccessTokenResult invariants: reject CR/LF, CTL, space, DEL, non-ASCII.
+        self.assertTrue(oauth._is_valid_token_value("tok_ok.123-abc_~/+"))
+        bad_samples = (
+            ("crlf", "tok_leak_crlf\r\nX-Evil: 1", "tok_leak_crlf"),
+            ("lf", "tok_leak_lf\nInjected", "tok_leak_lf"),
+            ("ctl_nul", "tok_leak_nul\x00tail", "tok_leak_nul"),
+            ("ctl_esc", "tok_leak_esc\x1b[31m", "tok_leak_esc"),
+            ("ctl_del", "tok_leak_del\x7ftail", "tok_leak_del"),
+            ("space", "tok_leak_sp tail", "tok_leak_sp"),
+            ("non_ascii", "tok_leak_uni_中文", "tok_leak_uni"),
+        )
+        for label, bad_tok, leak_marker in bad_samples:
+            with self.subTest(kind="access_token_result", case=label):
+                self.assertFalse(oauth._is_valid_token_value(bad_tok))
+                with self.assertRaises(oauth.OAuthAuthRequiredError) as ctx_res:
+                    oauth.AccessTokenResult(
+                        access_token=bad_tok,
+                        profile="default",
+                        account_sub="user_alpha",
+                        expires_at=int(self.now) + 3600,
+                    )
+                self.assertEqual(ctx_res.exception.code, "invalid_token")
+                self.assertNotIn(leak_marker, str(ctx_res.exception))
+                self.assertNotIn(bad_tok, str(ctx_res.exception))
+
+        with self.assertRaises(oauth.OAuthAuthRequiredError) as ctx_tt:
+            oauth.AccessTokenResult(
+                access_token="tok_valid_tt",
+                profile="default",
+                account_sub="user_alpha",
+                expires_at=int(self.now) + 3600,
+                token_type="Bearer\r\nBad",
+            )
+        self.assertEqual(ctx_tt.exception.code, "invalid_token")
+        self.assertNotIn("Bearer", str(ctx_tt.exception))
+
+        # 2. HTTP request construction rejects invalid header names/values BEFORE putheader/urlopen
+        #    and never leaks Authorization token values into exception diagnostics.
+        for label, bad_tok, leak_marker in bad_samples:
+            if label == "space":
+                continue  # Spaces are legal in generic HTTP header values; rejected at token layer.
+            with self.subTest(kind="http_header_guard", case=label):
+                with mock.patch.object(
+                    oauth.urllib.request,
+                    "urlopen",
+                    side_effect=AssertionError("urlopen must not be called for invalid header"),
+                ):
+                    with self.assertRaises(oauth.OpenAIOAuthError) as ctx_hdr:
+                        oauth._default_http_request(
+                            "GET",
+                            "http://127.0.0.1:9/test",
+                            {"Authorization": f"Bearer {bad_tok}"},
+                            None,
+                            1.0,
+                        )
+                self.assertNotIn(leak_marker, str(ctx_hdr.exception))
+                self.assertNotIn(bad_tok, str(ctx_hdr.exception))
+                self.assertNotIn("Bearer", str(ctx_hdr.exception))
+
+        with self.assertRaises(oauth.OpenAIOAuthError):
+            oauth._default_http_request(
+                "GET",
+                "http://127.0.0.1:9/test",
+                {"Bad:Header": "ok"},
+                None,
+                1.0,
+            )
+
+        # 3. Stored polluted access_token / refresh_token / token_type:
+        #    - Runtime reads (get_access_token, maybe_keepalive_refresh) strictly reject / refuse
+        #      without leaking the raw token.
+        #    - Management read_status reports reauth_required + invalid_token without leaking raw token.
+        #    - Management logout cleans up locally without sending polluted tokens to revoke.
+        #    - Management login cleanly overwrites and self-heals the corrupted profile.
+        store_path = self.auth_dir / oauth.STORE_FILENAME
+        corrupt_disk_cases = (
+            ("bad_access_crlf", "tok_disk_crlf\r\nX: 1", "ref_disk_ok_1", "Bearer", False, True, "tok_disk_crlf"),
+            ("bad_access_ctl", "tok_disk_ctl\x07x", "ref_disk_ok_2", "Bearer", False, True, "tok_disk_ctl"),
+            ("bad_access_space", "tok_disk_sp tail", "ref_disk_ok_sp", "Bearer", False, True, "tok_disk_sp"),
+            ("bad_access_nonascii", "tok_disk_中文", "ref_disk_ok_3", "Bearer", False, True, "tok_disk_中文"),
+            ("bad_refresh_crlf", "tok_disk_ok_4", "ref_disk_crlf\r\nX: 1", "Bearer", True, False, "ref_disk_crlf"),
+            ("bad_refresh_nonascii", "tok_disk_ok_5", "ref_disk_中文", "Bearer", True, False, "ref_disk_中文"),
+            ("bad_both_ctl", "tok_both_ctl\x00a", "ref_both_ctl\n", "Bearer", False, False, "tok_both_ctl"),
+            ("bad_token_type", "tok_disk_ok_7", "ref_disk_ok_7", "Bearer\r\nBad", True, True, "Bearer\r\nBad"),
+        )
+        for label, disk_at, disk_rt, disk_tt, exp_has_at, exp_has_rt, leak_marker in corrupt_disk_cases:
+            with self.subTest(kind="disk_corrupt_recovery", case=label):
+                self._run_login(access_token="tok_seed", refresh_token="ref_seed")
+                raw = json.loads(store_path.read_text(encoding="utf-8"))
+                raw["profiles"]["default"]["access_token"] = disk_at
+                raw["profiles"]["default"]["refresh_token"] = disk_rt
+                raw["profiles"]["default"]["token_type"] = disk_tt
+                raw["profiles"]["default"]["obtained_at"] = int(self.now) - 30 * 86400
+                raw["profiles"]["default"]["refreshed_at"] = int(self.now) - 30 * 86400
+                store_path.write_text(json.dumps(raw, indent=2) + "\n", encoding="utf-8")
+                os.chmod(store_path, 0o600)
+
+                # _write_store refuses to persist polluted tokens directly.
+                with self.assertRaises(oauth.OAuthStorageError) as ctx_ws:
+                    oauth._write_store(self.auth_dir, raw)
+                self.assertNotIn(leak_marker, str(ctx_ws.exception))
+
+                # Runtime get_access_token strictly rejects with OAuthAuthRequiredError (zero leak).
+                token_calls_before = len(self.idp.token_requests)
+                with self.assertRaises(oauth.OAuthAuthRequiredError) as ctx_get:
+                    oauth.get_access_token(
+                        self.auth_dir, endpoints=self.idp.endpoints, now_fn=lambda: self.now + 5
+                    )
+                self.assertEqual(ctx_get.exception.code, "invalid_token")
+                self.assertNotIn(leak_marker, str(ctx_get.exception))
+                self.assertNotIn(disk_at, str(ctx_get.exception))
+                self.assertNotIn(disk_rt, str(ctx_get.exception))
+                self.assertEqual(len(self.idp.token_requests), token_calls_before)
+
+                # Keepalive refuses to refresh corrupted profile.
+                self.assertFalse(
+                    oauth.maybe_keepalive_refresh(
+                        self.auth_dir,
+                        endpoints=self.idp.endpoints,
+                        now_fn=lambda: self.now + 5,
+                    )
+                )
+                self.assertEqual(len(self.idp.token_requests), token_calls_before)
+
+                # Management read_status safely reports reauth_required without leaking raw token.
+                st = oauth.read_status(self.auth_dir)
+                self.assertTrue(st["exists"])
+                self.assertTrue(st["permissions_ok"])
+                self.assertEqual(st["status"], "reauth_required")
+                self.assertFalse(st["connected"])
+                self.assertEqual(st["has_access_token"], exp_has_at)
+                self.assertEqual(st["has_refresh_token"], exp_has_rt)
+                self.assertEqual(st["last_error"], "invalid_token")
+                st_serialized = json.dumps(st)
+                self.assertNotIn(leak_marker, st_serialized)
+                self.assertNotIn(disk_at, st_serialized)
+                self.assertNotIn(disk_rt, st_serialized)
+
+                # Management login overwrites and self-heals the corrupted profile.
+                healed = self._run_login(
+                    access_token="tok_healed_login",
+                    refresh_token="ref_healed_login",
+                )
+                self.assertEqual(healed.profile, "default")
+                self.assertTrue(oauth.read_status(self.auth_dir)["connected"])
+                self.assertEqual(
+                    oauth.get_access_token(
+                        self.auth_dir, endpoints=self.idp.endpoints, now_fn=lambda: self.now + 5
+                    ).access_token,
+                    "tok_healed_login",
+                )
+
+                # Re-corrupt and verify management logout clears cleanly and never revokes polluted tokens.
+                raw_out = json.loads(store_path.read_text(encoding="utf-8"))
+                raw_out["profiles"]["default"]["access_token"] = disk_at
+                raw_out["profiles"]["default"]["refresh_token"] = disk_rt
+                raw_out["profiles"]["default"]["token_type"] = disk_tt
+                store_path.write_text(json.dumps(raw_out, indent=2) + "\n", encoding="utf-8")
+                os.chmod(store_path, 0o600)
+
+                revokes_before = len(self.idp.revoke_requests)
+                out = oauth.logout(self.auth_dir, endpoints=self.idp.endpoints)
+                self.assertTrue(out.had_tokens)
+                self.assertNotIn(leak_marker, out.revoke_error)
+                if exp_has_rt or exp_has_at:
+                    self.assertEqual(len(self.idp.revoke_requests), revokes_before + 1)
+                    sent_tok = self.idp.revoke_requests[-1]["token"]
+                    self.assertTrue(oauth._is_valid_token_value(sent_tok))
+                else:
+                    self.assertEqual(len(self.idp.revoke_requests), revokes_before)
+                    self.assertFalse(out.revoked)
+                    self.assertEqual(out.revoke_error, "")
+                st_logged_out = oauth.read_status(self.auth_dir)
+                self.assertEqual(st_logged_out["status"], "logged_out")
+                self.assertFalse(st_logged_out["has_access_token"])
+                self.assertFalse(st_logged_out["has_refresh_token"])
+
+        # 4. Upstream login & refresh responses returning polluted tokens are rejected without leakage.
+        self._run_login(access_token="tok_keep_ok", refresh_token="ref_keep_ok")
+        with self.assertRaises(oauth.OAuthLoginError) as ctx_login_at:
+            self._run_login(access_token="tok_up_crlf\r\nX: 1", refresh_token="ref_up_ok")
+        self.assertNotIn("tok_up_crlf", str(ctx_login_at.exception))
+
+        with self.assertRaises(oauth.OAuthLoginError) as ctx_login_rt:
+            self._run_login(access_token="tok_up_ok", refresh_token="ref_up_ctl\x00bad")
+        self.assertNotIn("ref_up_ctl", str(ctx_login_rt.exception))
+        # Existing valid credentials remain untouched after failed login.
+        self.assertEqual(
+            oauth.get_access_token(
+                self.auth_dir, endpoints=self.idp.endpoints, now_fn=lambda: self.now + 5
+            ).access_token,
+            "tok_keep_ok",
+        )
+
+        # Upstream refresh returning polluted access_token (with or without refresh_token) or polluted
+        # refresh_token invalidates for reauth without leaking raw token values.
+        for bad_payload, leak_marker in (
+            ({"access_token": "tok_ref_crlf\r\nX: 1"}, "tok_ref_crlf"),
+            ({"access_token": "tok_ref_ok", "refresh_token": "ref_ref_中文"}, "ref_ref_中文"),
+        ):
+            self._run_login(access_token="tok_pre_ref", refresh_token="ref_pre_ref")
+            self.idp.token_handler = lambda _form, p=bad_payload: (200, p)
+            with self.assertRaises(oauth.OAuthAuthRequiredError) as ctx_ref:
+                oauth.get_access_token(
+                    self.auth_dir,
+                    force_refresh=True,
+                    endpoints=self.idp.endpoints,
+                    now_fn=lambda: self.now + 10,
+                )
+            self.assertEqual(ctx_ref.exception.code, "invalid_refresh_response")
+            self.assertNotIn(leak_marker, str(ctx_ref.exception))
+            self.assertEqual(oauth.read_status(self.auth_dir)["status"], "reauth_required")
+
+        # Login with empty refresh_token & invalid token_type normalizes cleanly to "" / "Bearer".
+        self._run_login(
+            access_token="tok_no_ref_ok",
+            refresh_token="",
+            token_type="Bearer\r\nBad",
+        )
+        tok_no_ref = oauth.get_access_token(
+            self.auth_dir, endpoints=self.idp.endpoints, now_fn=lambda: self.now + 5
+        )
+        self.assertEqual(tok_no_ref.access_token, "tok_no_ref_ok")
+        self.assertEqual(tok_no_ref.token_type, "Bearer")
+        self.assertFalse(oauth.read_status(self.auth_dir)["has_refresh_token"])
+
+        # Refresh returning invalid token_type falls back cleanly to existing valid token_type.
+        self._run_login(access_token="tok_tt_ref_1", refresh_token="ref_tt_ref_1")
+        self.idp.token_handler = lambda form: (
+            200,
+            {
+                "access_token": "tok_tt_ref_2",
+                "refresh_token": "ref_tt_ref_2",
+                "id_token": self._make_id_token(
+                    client_id=form["client_id"], exp=int(self.now) + 7200
+                ),
+                "expires_in": 3600,
+                "scope": oauth.DEFAULT_SCOPES,
+                "token_type": "Bearer\r\nBad",
+            },
+        )
+        tok_tt_ref = oauth.get_access_token(
+            self.auth_dir,
+            force_refresh=True,
+            endpoints=self.idp.endpoints,
+            now_fn=lambda: self.now + 10,
+        )
+        self.assertEqual(tok_tt_ref.access_token, "tok_tt_ref_2")
+        self.assertEqual(tok_tt_ref.token_type, "Bearer")
+
+    def test_fifo_nonblocking_rejection_and_post_replace_error_preservation(self) -> None:
+        # 1. FIFO standing in for chatgpt.json or jwks_cache.json must fail immediately (O_NONBLOCK)
+        #    without blocking for a writer.
+        fifo_dir = Path(self._tmp.name) / "fifo-auth"
+        os.mkdir(fifo_dir, 0o700)
+        fifo_store = fifo_dir / oauth.STORE_FILENAME
+        os.mkfifo(fifo_store, 0o600)
+
+        t0 = time.monotonic()
+        with self.assertRaises(oauth.OAuthStorageError):
+            oauth.read_status(fifo_dir)
+        with self.assertRaises(oauth.OAuthStorageError):
+            oauth.get_access_token(fifo_dir, endpoints=self.idp.endpoints)
+        with self.assertRaises(oauth.OAuthStorageError):
+            oauth.logout(fifo_dir, endpoints=self.idp.endpoints)
+        with self.assertRaises(oauth.OAuthStorageError):
+            oauth._read_private_json(fifo_store)
+        self.assertLess(time.monotonic() - t0, 1.0)
+
+        fifo_jwks_dir = Path(self._tmp.name) / "fifo-jwks"
+        os.mkdir(fifo_jwks_dir, 0o700)
+        os.mkfifo(fifo_jwks_dir / oauth.JWKS_CACHE_FILENAME, 0o600)
+        t1 = time.monotonic()
+        with self.assertRaises(oauth.OAuthStorageError):
+            oauth._read_jwks_cache(fifo_jwks_dir)
+        self.assertLess(time.monotonic() - t1, 1.0)
+
+        # 2. Post-replace DirectorySyncError (parent dir fsync failure after os.replace())
+        #    must map to _PostReplaceSyncError and NEVER trigger _invalidate_for_reauth().
+        self._run_login(
+            issued_client_id="app_post_dir_sync",
+            access_token="tok_old_dir_sync",
+            refresh_token="ref_old_dir_sync",
+        )
+        self.idp.token_handler = lambda form: (
+            200,
+            {
+                "access_token": "tok_new_dir_sync",
+                "refresh_token": "ref_new_dir_sync",
+                "id_token": self._make_id_token(
+                    client_id=form["client_id"], exp=int(self.now) + 7200
+                ),
+                "expires_in": 3600,
+                "scope": oauth.DEFAULT_SCOPES,
+                "token_type": "Bearer",
+            },
+        )
+        real_atomic_write = _zk_atomic_io.atomic_write_text
+        write_calls = 0
+
+        def _replace_then_dir_sync_fail(
+            path: Path | str,
+            text: str,
+            *,
+            encoding: str = "utf-8",
+            mode: int = 0o600,
+        ) -> None:
+            nonlocal write_calls
+            write_calls += 1
+            real_atomic_write(path, text, encoding=encoding, mode=mode)
+            raise _zk_atomic_io.DirectorySyncError(
+                errno.EIO, "parent dir fsync failed after replace", str(self.auth_dir)
+            )
+
+        calls_before = len(self.idp.token_requests)
+        with mock.patch.object(
+            oauth, "atomic_write_text", side_effect=_replace_then_dir_sync_fail
+        ):
+            with self.assertRaises(oauth._PostReplaceSyncError) as ctx_post:
+                oauth.get_access_token(
+                    self.auth_dir,
+                    force_refresh=True,
+                    endpoints=self.idp.endpoints,
+                    now_fn=lambda: self.now + 10,
+                )
+        self.assertNotIsInstance(ctx_post.exception, oauth.OAuthAuthRequiredError)
+        self.assertEqual(write_calls, 1)
+
+        raw_after = json.loads(
+            (self.auth_dir / oauth.STORE_FILENAME).read_text(encoding="utf-8")
+        )
+        entry_after = raw_after["profiles"]["default"]
+        self.assertEqual(entry_after["status"], "connected")
+        self.assertEqual(entry_after["access_token"], "tok_new_dir_sync")
+        self.assertEqual(entry_after["refresh_token"], "ref_new_dir_sync")
+        self.assertTrue(entry_after["id_token_verify_pending"])
+
+        # Next call reconciles and returns the preserved rotated token without re-refreshing.
+        rec = oauth.get_access_token(
+            self.auth_dir,
+            endpoints=self.idp.endpoints,
+            now_fn=lambda: self.now + 20,
+        )
+        self.assertFalse(rec.refreshed)
+        self.assertEqual(rec.access_token, "tok_new_dir_sync")
+        self.assertEqual(len(self.idp.token_requests), calls_before + 1)
+
+        # 3. Negative control: pre-replace OSError maps to plain OAuthStorageError (NOT
+        #    _PostReplaceSyncError) and triggers _invalidate_for_reauth() so stale
+        #    refresh_token is never reused after HTTP 200.
+        self._run_login(
+            issued_client_id="app_pre_fail",
+            access_token="tok_pre_fail",
+            refresh_token="ref_pre_fail",
+        )
+        self.idp.token_handler = lambda form: (
+            200,
+            {
+                "access_token": "tok_never_written",
+                "refresh_token": "ref_never_written",
+                "id_token": self._make_id_token(
+                    client_id=form["client_id"], exp=int(self.now) + 7200
+                ),
+                "expires_in": 3600,
+                "scope": oauth.DEFAULT_SCOPES,
+                "token_type": "Bearer",
+            },
+        )
+        real_atomic_write = _zk_atomic_io.atomic_write_text
+        fail_first = True
+
+        def _fail_first_pre_replace(
+            path: Path | str, text: str, *, encoding: str = "utf-8", mode: int = 0o600
+        ) -> None:
+            nonlocal fail_first
+            if fail_first:
+                fail_first = False
+                raise OSError(errno.ENOSPC, "No space left on device")
+            real_atomic_write(path, text, encoding=encoding, mode=mode)
+
+        with mock.patch.object(oauth, "atomic_write_text", side_effect=_fail_first_pre_replace):
+            with self.assertRaises(oauth.OAuthAuthRequiredError) as ctx_pre:
+                oauth.get_access_token(
+                    self.auth_dir,
+                    force_refresh=True,
+                    endpoints=self.idp.endpoints,
+                    now_fn=lambda: self.now + 10,
+                )
+        self.assertEqual(ctx_pre.exception.code, "store_write_failed")
+        self.assertEqual(oauth.read_status(self.auth_dir)["status"], "reauth_required")
+
+    def test_corrupted_other_profile_does_not_block_refresh_reauth_or_logout(self) -> None:
+        store_path = self.auth_dir / oauth.STORE_FILENAME
+        self._run_login(
+            profile="default",
+            issued_client_id="app_default_iso",
+            sub="user_default",
+            email="default@example.com",
+            access_token="tok_default_1",
+            refresh_token="ref_default_1",
+        )
+        self._run_login(
+            profile="work",
+            issued_client_id="app_work_iso",
+            sub="user_work",
+            email="work@example.com",
+            access_token="tok_work_seed",
+            refresh_token="ref_work_seed",
+        )
+
+        # Corrupt 'work' profile on disk with CRLF-polluted tokens.
+        bad_work_at = "tok_work_crlf\r\nX-Inject: 1"
+        bad_work_rt = "ref_work_crlf\r\nY-Inject: 2"
+        raw = json.loads(store_path.read_text(encoding="utf-8"))
+        raw["profiles"]["work"]["access_token"] = bad_work_at
+        raw["profiles"]["work"]["refresh_token"] = bad_work_rt
+        raw["active_profile"] = "default"
+        store_path.write_text(json.dumps(raw, indent=2) + "\n", encoding="utf-8")
+        os.chmod(store_path, 0o600)
+
+        # 1. Refresh rotation & persistence for 'default' succeeds despite corrupted 'work'.
+        self.idp.token_handler = lambda form: (
+            200,
+            {
+                "access_token": "tok_default_2",
+                "refresh_token": "ref_default_2",
+                "id_token": self._make_id_token(
+                    client_id=form["client_id"],
+                    sub="user_default",
+                    email="default@example.com",
+                    exp=int(self.now) + 7200,
+                ),
+                "expires_in": 3600,
+                "scope": oauth.DEFAULT_SCOPES,
+                "token_type": "Bearer",
+            },
+        )
+        refreshed = oauth.get_access_token(
+            self.auth_dir,
+            profile="default",
+            force_refresh=True,
+            endpoints=self.idp.endpoints,
+            now_fn=lambda: self.now + 10,
+        )
+        self.assertTrue(refreshed.refreshed)
+        self.assertEqual(refreshed.access_token, "tok_default_2")
+        saved = json.loads(store_path.read_text(encoding="utf-8"))
+        self.assertEqual(saved["profiles"]["default"]["access_token"], "tok_default_2")
+        self.assertEqual(saved["profiles"]["default"]["refresh_token"], "ref_default_2")
+        self.assertFalse(saved["profiles"]["default"]["id_token_verify_pending"])
+
+        # Accessing corrupted 'work' itself is still rejected without echoing raw bad tokens.
+        with self.assertRaises(oauth.OAuthAuthRequiredError) as ctx_work:
+            oauth.get_access_token(
+                self.auth_dir,
+                profile="work",
+                endpoints=self.idp.endpoints,
+                now_fn=lambda: self.now + 15,
+            )
+        self.assertEqual(ctx_work.exception.code, "invalid_token")
+        self.assertNotIn("tok_work_crlf", str(ctx_work.exception))
+        self.assertNotIn("ref_work_crlf", str(ctx_work.exception))
+
+        # 2. _invalidate_for_reauth() on 'default' succeeds despite corrupted 'work'.
+        self.idp.token_handler = lambda _form: (400, {"error": "invalid_grant"})
+        with self.assertRaises(oauth.OAuthAuthRequiredError) as ctx_reauth:
+            oauth.get_access_token(
+                self.auth_dir,
+                profile="default",
+                force_refresh=True,
+                endpoints=self.idp.endpoints,
+                now_fn=lambda: self.now + 20,
+            )
+        self.assertEqual(ctx_reauth.exception.code, "invalid_grant")
+        self.assertNotIn("tok_work_crlf", str(ctx_reauth.exception))
+        self.assertNotIn("ref_work_crlf", str(ctx_reauth.exception))
+        st_default_reauth = oauth.read_status(self.auth_dir, profile="default")
+        self.assertEqual(st_default_reauth["status"], "reauth_required")
+        self.assertFalse(st_default_reauth["has_access_token"])
+        self.assertFalse(st_default_reauth["has_refresh_token"])
+
+        # 3. Login + logout on 'default' (and active-profile switch) succeed despite corrupted 'work'.
+        self._run_login(
+            profile="default",
+            issued_client_id="app_default_iso",
+            sub="user_default",
+            email="default@example.com",
+            access_token="tok_default_3",
+            refresh_token="ref_default_3",
+        )
+        self.assertEqual(oauth.set_active_profile(self.auth_dir, "default"), "default")
+        revokes_before = len(self.idp.revoke_requests)
+        out = oauth.logout(
+            self.auth_dir,
+            profile="default",
+            endpoints=self.idp.endpoints,
+        )
+        self.assertTrue(out.had_tokens)
+        self.assertTrue(out.revoked)
+        self.assertNotIn("tok_work_crlf", out.revoke_error)
+        self.assertNotIn("ref_work_crlf", out.revoke_error)
+        self.assertEqual(len(self.idp.revoke_requests), revokes_before + 1)
+        self.assertEqual(self.idp.revoke_requests[-1]["token"], "ref_default_3")
+        st_default_out = oauth.read_status(self.auth_dir, profile="default")
+        self.assertEqual(st_default_out["status"], "logged_out")
+        self.assertFalse(st_default_out["has_access_token"])
+        self.assertFalse(st_default_out["has_refresh_token"])
+
+    def test_whitespace_only_connected_profile_self_heals_via_login_and_logout(self) -> None:
+        store_path = self.auth_dir / oauth.STORE_FILENAME
+        self._run_login(
+            profile="default",
+            issued_client_id="app_ws_heal",
+            access_token="tok_ws_seed",
+            refresh_token="ref_ws_seed",
+        )
+
+        def _write_blank_connected(at_val: str, rt_val: str) -> None:
+            raw = json.loads(store_path.read_text(encoding="utf-8"))
+            raw["profiles"]["default"]["status"] = "connected"
+            raw["profiles"]["default"]["access_token"] = at_val
+            raw["profiles"]["default"]["refresh_token"] = rt_val
+            raw["profiles"]["default"]["id_token"] = ""
+            store_path.write_text(json.dumps(raw, indent=2) + "\n", encoding="utf-8")
+            os.chmod(store_path, 0o600)
+
+        for at_val, rt_val in (("   \t ", ""), ("   ", "\t  ")):
+            with self.subTest(access_token=repr(at_val), refresh_token=repr(rt_val)):
+                # 1. read_status() and get_access_token() still reject blank connected tokens.
+                _write_blank_connected(at_val, rt_val)
+                with self.assertRaises(oauth.OAuthStorageError):
+                    oauth.read_status(self.auth_dir)
+                with self.assertRaises(oauth.OAuthStorageError):
+                    oauth.get_access_token(self.auth_dir, endpoints=self.idp.endpoints)
+
+                # 2. Management login atomically overwrites and self-heals the corrupted profile.
+                healed = self._run_login(
+                    profile="default",
+                    issued_client_id="app_ws_heal",
+                    access_token="tok_ws_healed",
+                    refresh_token="ref_ws_healed",
+                )
+                self.assertEqual(healed.profile, "default")
+                st_ok = oauth.read_status(self.auth_dir)
+                self.assertTrue(st_ok["connected"])
+                self.assertEqual(
+                    oauth.get_access_token(
+                        self.auth_dir, endpoints=self.idp.endpoints, now_fn=lambda: self.now + 5
+                    ).access_token,
+                    "tok_ws_healed",
+                )
+
+                # 3. Management logout cleanly clears blank connected tokens without sending revoke.
+                _write_blank_connected(at_val, rt_val)
+                revokes_before = len(self.idp.revoke_requests)
+                out = oauth.logout(self.auth_dir, endpoints=self.idp.endpoints)
+                self.assertEqual(len(self.idp.revoke_requests), revokes_before)
+                self.assertFalse(out.revoked)
+                self.assertEqual(out.revoke_error, "")
+                st_out = oauth.read_status(self.auth_dir)
+                self.assertEqual(st_out["status"], "logged_out")
+                self.assertFalse(st_out["connected"])
+                self.assertFalse(st_out["has_access_token"])
+                self.assertFalse(st_out["has_refresh_token"])
+
+    def test_write_private_json_pre_replace_vs_directory_sync_error(self) -> None:
+        fresh_dir = Path(self._tmp.name) / "fresh-write-contract-auth"
+        os.mkdir(fresh_dir, 0o700)
+        real_atomic_write = _zk_atomic_io.atomic_write_text
+
+        # Pre-replace OSError and UnsafeTargetError map to plain OAuthStorageError (never _PostReplaceSyncError).
+        for exc in (
+            OSError(errno.ENOSPC, "no space"),
+            _zk_atomic_io.UnsafeTargetError(errno.ELOOP, "symlink target"),
+        ):
+            with self.subTest(pre_exc=type(exc).__name__):
+                with mock.patch.object(oauth, "atomic_write_text", side_effect=exc):
+                    with self.assertRaises(oauth.OAuthStorageError) as ctx_pre:
+                        oauth._write_private_json(fresh_dir, oauth.STORE_FILENAME, {"k": 1})
+                self.assertNotIsInstance(ctx_pre.exception, oauth._PostReplaceSyncError)
+
+        # Post-replace DirectorySyncError maps unambiguously to _PostReplaceSyncError on fresh & existing targets.
+        def _replace_then_dir_sync_err(
+            path: Path | str, text: str, *, encoding: str = "utf-8", mode: int = 0o600
+        ) -> None:
+            real_atomic_write(path, text, encoding=encoding, mode=mode)
+            raise _zk_atomic_io.DirectorySyncError(
+                errno.EIO, "parent dir fsync failed", str(fresh_dir)
+            )
+
+        with mock.patch.object(
+            oauth, "atomic_write_text", side_effect=_replace_then_dir_sync_err
+        ):
+            with self.assertRaises(oauth._PostReplaceSyncError):
+                oauth._write_private_json(fresh_dir, oauth.STORE_FILENAME, {"k": 2})
+            with self.assertRaises(oauth._PostReplaceSyncError):
+                oauth._write_private_json(fresh_dir, oauth.STORE_FILENAME, {"k": 3})
+        self.assertEqual(
+            json.loads((fresh_dir / oauth.STORE_FILENAME).read_text(encoding="utf-8")),
+            {"k": 3},
+        )
+
+    def test_blank_connected_other_profile_does_not_block_target_profile(self) -> None:
+        store_path = self.auth_dir / oauth.STORE_FILENAME
+        self._run_login(
+            profile="work",
+            issued_client_id="app_work_blank",
+            sub="user_work",
+            email="work@example.com",
+            access_token="tok_work_seed",
+            refresh_token="ref_work_seed",
+        )
+
+        for blank_at, blank_rt in (("   ", "\t"), ("", "")):
+            with self.subTest(work_at=repr(blank_at), work_rt=repr(blank_rt)):
+                # Corrupt 'work' with blank connected tokens while 'default' is logged in / used.
+                raw = json.loads(store_path.read_text(encoding="utf-8"))
+                raw["profiles"]["work"]["status"] = "connected"
+                raw["profiles"]["work"]["access_token"] = blank_at
+                raw["profiles"]["work"]["refresh_token"] = blank_rt
+                raw["profiles"]["work"]["id_token"] = ""
+                store_path.write_text(json.dumps(raw, indent=2) + "\n", encoding="utf-8")
+                os.chmod(store_path, 0o600)
+
+                # 1. Login on 'default' succeeds despite blank-connected 'work'.
+                self._run_login(
+                    profile="default",
+                    issued_client_id="app_default_blank_iso",
+                    sub="user_default",
+                    email="default@example.com",
+                    access_token="tok_default_ok_1",
+                    refresh_token="ref_default_ok_1",
+                )
+
+                # 2. read_status & get_access_token for 'default' succeed; 'work' still fails as corrupted.
+                st_default = oauth.read_status(self.auth_dir, profile="default")
+                self.assertTrue(st_default["connected"])
+                self.assertEqual(st_default["profile"], "default")
+                self.assertTrue(oauth.read_status(self.auth_dir)["connected"])
+
+                tok_default = oauth.get_access_token(
+                    self.auth_dir,
+                    profile="default",
+                    endpoints=self.idp.endpoints,
+                    now_fn=lambda: self.now + 5,
+                )
+                self.assertEqual(tok_default.access_token, "tok_default_ok_1")
+
+                with self.assertRaises(oauth.OAuthStorageError):
+                    oauth.read_status(self.auth_dir, profile="work")
+                with self.assertRaises(oauth.OAuthStorageError):
+                    oauth.get_access_token(
+                        self.auth_dir,
+                        profile="work",
+                        endpoints=self.idp.endpoints,
+                        now_fn=lambda: self.now + 5,
+                    )
+
+                # 3. Refresh & keepalive on 'default' succeed despite blank-connected 'work'.
+                refresh_seq = iter(["2", "3"])
+                self.idp.token_handler = lambda form, seq=refresh_seq: (
+                    200,
+                    {
+                        "access_token": f"tok_default_ok_{next(seq)}",
+                        "refresh_token": "ref_default_ok_rotated",
+                        "id_token": self._make_id_token(
+                            client_id=form["client_id"],
+                            sub="user_default",
+                            email="default@example.com",
+                            exp=int(self.now) + 14 * 86400,
+                        ),
+                        "expires_in": 3600,
+                        "scope": oauth.DEFAULT_SCOPES,
+                        "token_type": "Bearer",
+                    },
+                )
+                refreshed = oauth.get_access_token(
+                    self.auth_dir,
+                    profile="default",
+                    force_refresh=True,
+                    endpoints=self.idp.endpoints,
+                    now_fn=lambda: self.now + 10,
+                )
+                self.assertTrue(refreshed.refreshed)
+                self.assertEqual(refreshed.access_token, "tok_default_ok_2")
+
+                did_keepalive = oauth.maybe_keepalive_refresh(
+                    self.auth_dir,
+                    max_age_sec=60,
+                    endpoints=self.idp.endpoints,
+                    now_fn=lambda: self.now + 120,
+                )
+                self.assertTrue(did_keepalive)
+
+                # 4. Logout on 'default' succeeds despite blank-connected 'work'.
+                out = oauth.logout(
+                    self.auth_dir,
+                    profile="default",
+                    endpoints=self.idp.endpoints,
+                )
+                self.assertTrue(out.had_tokens)
+                self.assertEqual(
+                    oauth.read_status(self.auth_dir, profile="default")["status"],
+                    "logged_out",
+                )
+
+                # 5. When active_profile is 'work', maybe_keepalive_refresh rejects it as corrupted,
+                #    while explicit read_status(profile="default") remains unaffected.
+                self.assertEqual(oauth.set_active_profile(self.auth_dir, "work"), "work")
+                with self.assertRaises(oauth.OAuthStorageError):
+                    oauth.maybe_keepalive_refresh(
+                        self.auth_dir,
+                        max_age_sec=0,
+                        endpoints=self.idp.endpoints,
+                        now_fn=lambda: self.now + 200,
+                    )
+                self.assertEqual(
+                    oauth.read_status(self.auth_dir, profile="default")["status"],
+                    "logged_out",
+                )
 
 
 if __name__ == "__main__":

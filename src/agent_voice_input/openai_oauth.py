@@ -8,6 +8,7 @@ business module so it can be reused standalone across repositories.
 from __future__ import annotations
 
 import base64
+from collections.abc import Collection
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import errno
@@ -28,7 +29,7 @@ import stat
 import subprocess
 import sys
 import time
-from typing import Any, Callable, NoReturn
+from typing import Any, Callable, NoReturn, Optional
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -166,7 +167,7 @@ _CALLBACK_ERROR_HTML = (
 ).encode("utf-8")
 
 HttpRequestFn = Callable[
-    [str, str, dict[str, str], bytes | None, float],
+    [str, str, dict[str, str], Optional[bytes], float],
     tuple[int, bytes],
 ]
 
@@ -252,6 +253,20 @@ class AccessTokenResult:
     token_type: str = "Bearer"
     refreshed: bool = False
 
+    def __post_init__(self) -> None:
+        if not _is_valid_token_value(self.access_token):
+            raise OAuthAuthRequiredError(
+                "Invalid access_token format; please sign in again.",
+                code="invalid_token",
+                profile=self.profile or DEFAULT_PROFILE,
+            )
+        if not _is_valid_token_value(self.token_type):
+            raise OAuthAuthRequiredError(
+                "Invalid token_type format; please sign in again.",
+                code="invalid_token",
+                profile=self.profile or DEFAULT_PROFILE,
+            )
+
     def __repr__(self) -> str:
         return (
             f"AccessTokenResult(profile={self.profile!r}, "
@@ -296,6 +311,40 @@ def _const_eq(a: str, b: str) -> bool:
     return hmac.compare_digest(
         a.encode("utf-8", errors="surrogatepass"),
         b.encode("utf-8", errors="surrogatepass"),
+    )
+
+
+def _is_valid_token_value(value: Any) -> bool:
+    """Return True iff ``value`` is non-empty printable ASCII (0x21..0x7E) without whitespace/CTL."""
+    return (
+        isinstance(value, str)
+        and bool(value)
+        and all(0x21 <= ord(ch) <= 0x7E for ch in value)
+    )
+
+
+def _find_invalid_token_field(entry: dict[str, Any]) -> str:
+    """Return the first profile token field containing illegal characters, or ``""``."""
+    if entry["access_token"] and not _is_valid_token_value(entry["access_token"]):
+        return "access_token"
+    if entry["refresh_token"] and not _is_valid_token_value(entry["refresh_token"]):
+        return "refresh_token"
+    if not _is_valid_token_value(entry["token_type"]):
+        return "token_type"
+    return ""
+
+
+def _is_valid_http_header_name(name: Any) -> bool:
+    return (
+        isinstance(name, str)
+        and bool(name)
+        and all(0x21 <= ord(ch) <= 0x7E and ch != ":" for ch in name)
+    )
+
+
+def _is_valid_http_header_value(value: Any) -> bool:
+    return isinstance(value, str) and all(
+        ch == "\t" or 0x20 <= ord(ch) <= 0x7E for ch in value
     )
 
 
@@ -516,6 +565,7 @@ def _ensure_auth_dir(auth_dir: Path) -> Path:
         | getattr(os, "O_DIRECTORY", 0)
         | getattr(os, "O_NOFOLLOW", 0)
         | getattr(os, "O_CLOEXEC", 0)
+        | getattr(os, "O_NONBLOCK", 0)
     )
     try:
         fd = os.open(str(auth_dir), dir_flags)
@@ -546,7 +596,12 @@ def _read_private_json_with_privacy(
     require_private: bool = False,
 ) -> tuple[dict[str, Any] | None, bool]:
     """Read a JSON object from ``path`` without following symlinks and report mode privacy."""
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+    )
     try:
         fd = os.open(str(path), flags)
     except FileNotFoundError:
@@ -705,7 +760,24 @@ def _empty_profile_entry() -> dict[str, Any]:
     }
 
 
-def _normalize_profile_entry(raw: Any, *, profile_name: str = "") -> dict[str, Any]:
+def _require_nonblank_connected_tokens(entry: dict[str, Any], profile_name: str = "") -> None:
+    if (
+        entry["status"] == "connected"
+        and not entry["access_token"].strip()
+        and not entry["refresh_token"].strip()
+    ):
+        label = f"Profile '{profile_name}'" if profile_name else "Profile entry"
+        raise OAuthStorageError(
+            f"{label} is marked 'connected' but is missing both access_token and refresh_token."
+        )
+
+
+def _normalize_profile_entry(
+    raw: Any,
+    *,
+    profile_name: str = "",
+    strict_tokens: bool = False,
+) -> dict[str, Any]:
     label = f"Profile '{profile_name}'" if profile_name else "Profile entry"
     if not isinstance(raw, dict):
         raise OAuthStorageError(f"{label} must be a JSON object.")
@@ -749,14 +821,11 @@ def _normalize_profile_entry(raw: Any, *, profile_name: str = "") -> dict[str, A
         raise OAuthStorageError(
             f"{label} is marked 'logged_out' but still contains residual tokens."
         )
-    if (
-        entry["status"] == "connected"
-        and not entry["access_token"].strip()
-        and not entry["refresh_token"].strip()
-    ):
-        raise OAuthStorageError(
-            f"{label} is marked 'connected' but is missing both access_token and refresh_token."
-        )
+    if strict_tokens:
+        _require_nonblank_connected_tokens(entry, profile_name)
+        bad_field = _find_invalid_token_field(entry)
+        if bad_field:
+            raise OAuthStorageError(f"{label} contains an invalid {bad_field}.")
     return entry
 
 
@@ -771,6 +840,7 @@ def _clear_entry_tokens(
     entry["access_token"] = ""
     entry["refresh_token"] = ""
     entry["id_token"] = ""
+    entry["token_type"] = "Bearer"
     entry["expires_at"] = 0
     entry["earliest_refresh_at"] = 0
     entry["id_token_verify_pending"] = False
@@ -809,7 +879,10 @@ def _read_store_with_privacy(
     profiles: dict[str, dict[str, Any]] = {}
     for pname, pentry in raw_profiles.items():
         _validate_profile_name(pname)
-        profiles[pname] = _normalize_profile_entry(pentry, profile_name=pname)
+        profiles[pname] = _normalize_profile_entry(
+            pentry,
+            profile_name=pname,
+        )
     if active not in profiles:
         raise OAuthStorageError(f"Store active_profile '{active}' is missing from profiles.")
     return (
@@ -822,8 +895,15 @@ def _read_store_with_privacy(
     )
 
 
-def _read_store(auth_dir: Path, *, require_private: bool = False) -> dict[str, Any] | None:
-    store, _ = _read_store_with_privacy(auth_dir, require_private=require_private)
+def _read_store(
+    auth_dir: Path,
+    *,
+    require_private: bool = False,
+) -> dict[str, Any] | None:
+    store, _ = _read_store_with_privacy(
+        auth_dir,
+        require_private=require_private,
+    )
     return store
 
 
@@ -835,12 +915,24 @@ def _empty_store() -> dict[str, Any]:
     }
 
 
-def _write_store(auth_dir: Path, store: dict[str, Any]) -> None:
+def _write_store(
+    auth_dir: Path,
+    store: dict[str, Any],
+    *,
+    strict_profiles: Collection[str] | None = None,
+) -> None:
     # Defense-in-depth: never persist dynamic_agent_client or unreadable entries.
+    # Enforce strict_tokens only on modified profiles so an unrelated corrupted
+    # profile on disk does not block another profile's refresh, reauth, login, or logout.
     for pname, entry in store.get("profiles", {}).items():
         if isinstance(entry, dict) and entry.get("client_id") == DYNAMIC_CLIENT_ID:
             raise OAuthStorageError("Refusing to persist dynamic_agent_client.")
-        _normalize_profile_entry(entry, profile_name=pname)
+        is_strict = strict_profiles is None or pname in strict_profiles
+        _normalize_profile_entry(
+            entry,
+            profile_name=pname,
+            strict_tokens=is_strict,
+        )
     _write_private_json(auth_dir, STORE_FILENAME, store)
 
 
@@ -865,6 +957,9 @@ def _default_http_request(
 ) -> tuple[int, bytes]:
     parsed = urllib.parse.urlsplit(url)
     host = parsed.hostname or "unknown-host"
+    for h_name, h_val in headers.items():
+        if not _is_valid_http_header_name(h_name) or not _is_valid_http_header_value(h_val):
+            raise OpenAIOAuthError("Refusing HTTP request with invalid header.")
     req = urllib.request.Request(url, data=body, headers=headers, method=method)
     context = ssl.create_default_context() if parsed.scheme == "https" else None
     status_code: int | None = None
@@ -964,7 +1059,7 @@ def _best_effort_revoke(
     timeout_sec: float,
     http_request_fn: HttpRequestFn | None = None,
 ) -> tuple[bool, str]:
-    if not token or not client_id or client_id == DYNAMIC_CLIENT_ID:
+    if not _is_valid_token_value(token) or not client_id or client_id == DYNAMIC_CLIENT_ID:
         return False, ""
     requester = http_request_fn or _default_http_request
     encoded = urllib.parse.urlencode(
@@ -1367,10 +1462,18 @@ def _require_connected_entry(
             code="reauth_required",
             profile=target,
         )
+    _require_nonblank_connected_tokens(entry, target)
     if not _has_required_scope(entry.get("scope", "")):
         raise OAuthAuthRequiredError(
             f"Profile '{target}' is missing required scope '{REQUIRED_SCOPE}'.",
             code="missing_scope",
+            profile=target,
+        )
+    bad_token_field = _find_invalid_token_field(entry)
+    if bad_token_field:
+        raise OAuthAuthRequiredError(
+            f"Profile '{target}' has an invalid stored {bad_token_field}; please sign in again.",
+            code="invalid_token",
             profile=target,
         )
     return target, entry
@@ -1389,7 +1492,7 @@ def _handle_jwks_unreachable_sub_check(
         unverified = _decode_jwt_payload_unverified(id_token)
     except (ValueError, UnicodeDecodeError, json.JSONDecodeError) as exc:
         _clear_entry_tokens(entry, status="reauth_required", last_error="id_token_malformed")
-        _write_store(auth_dir, store)
+        _write_store(auth_dir, store, strict_profiles=(target_profile,))
         raise OAuthAuthRequiredError(
             "Malformed ID token received during refresh.",
             code="id_token_malformed",
@@ -1399,7 +1502,7 @@ def _handle_jwks_unreachable_sub_check(
     sub = unverified.get("sub")
     if not isinstance(sub, str) or not sub.strip():
         _clear_entry_tokens(entry, status="reauth_required", last_error="id_token_sub")
-        _write_store(auth_dir, store)
+        _write_store(auth_dir, store, strict_profiles=(target_profile,))
         raise OAuthAuthRequiredError(
             "ID token missing subject claim.",
             code="id_token_sub",
@@ -1407,7 +1510,7 @@ def _handle_jwks_unreachable_sub_check(
         )
     if expected_sub and not _const_eq(sub, expected_sub):
         _clear_entry_tokens(entry, status="reauth_required", last_error="sub_mismatch")
-        _write_store(auth_dir, store)
+        _write_store(auth_dir, store, strict_profiles=(target_profile,))
         raise OAuthAuthRequiredError(
             "Refreshed ID token subject does not match signed-in account.",
             code="sub_mismatch",
@@ -1508,17 +1611,26 @@ def read_status(
             permissions_ok=permissions_ok,
         )
 
-    status = entry["status"]
+    _require_nonblank_connected_tokens(entry, target)
+    bad_token_field = _find_invalid_token_field(entry)
+    access_token_ok = _is_valid_token_value(entry["access_token"])
+    refresh_token_ok = _is_valid_token_value(entry["refresh_token"])
+    status = "reauth_required" if bad_token_field else entry["status"]
+    last_error = "invalid_token" if bad_token_field else entry["last_error"]
     return {
         "exists": True,
         "active_profile": active,
         "profile": target,
         "profiles": profiles_list,
         "status": status,
-        "connected": status == "connected" and _has_required_scope(entry["scope"]),
+        "connected": (
+            not bad_token_field
+            and status == "connected"
+            and _has_required_scope(entry["scope"])
+        ),
         "permissions_ok": permissions_ok,
-        "has_access_token": bool(entry["access_token"]),
-        "has_refresh_token": bool(entry["refresh_token"]),
+        "has_access_token": access_token_ok,
+        "has_refresh_token": refresh_token_ok,
         "has_required_scope": _has_required_scope(entry["scope"]),
         "client_id_prefix": _mask_client_id(entry["client_id"]),
         "account_sub": entry["account_sub"],
@@ -1528,7 +1640,7 @@ def read_status(
         "obtained_at": entry["obtained_at"] or None,
         "refreshed_at": entry["refreshed_at"] or None,
         "id_token_verify_pending": bool(entry["id_token_verify_pending"]),
-        "last_error": entry["last_error"],
+        "last_error": last_error,
     }
 
 
@@ -1543,7 +1655,7 @@ def set_active_profile(auth_dir: Path | str, profile: str) -> str:
         if store is None or target not in store["profiles"]:
             raise OAuthStorageError(f"Profile '{target}' does not exist.")
         store["active_profile"] = target
-        _write_store(auth_path, store)
+        _write_store(auth_path, store, strict_profiles=())
     return target
 
 
@@ -1567,7 +1679,7 @@ def _reconcile_pending_id_token(
     if not pending_id_token:
         entry["id_token_verify_pending"] = False
         entry["id_token_received_at"] = None
-        _write_store(auth_path, store)
+        _write_store(auth_path, store, strict_profiles=(target_profile,))
         return
     _check_cancel(cancel_check)
     received_at = entry.get("id_token_received_at")
@@ -1591,7 +1703,7 @@ def _reconcile_pending_id_token(
         )
     except _IdTokenVerificationError as exc:
         _clear_entry_tokens(entry, status="reauth_required", last_error=exc.code)
-        _write_store(auth_path, store)
+        _write_store(auth_path, store, strict_profiles=(target_profile,))
         raise
     except OAuthTransientError:
         _handle_jwks_unreachable_sub_check(
@@ -1605,7 +1717,7 @@ def _reconcile_pending_id_token(
         if isinstance(email, str) and email.strip():
             entry["account_email"] = email.strip()
         entry["last_error"] = ""
-        _write_store(auth_path, store)
+        _write_store(auth_path, store, strict_profiles=(target_profile,))
 
 
 def _perform_refresh_locked(
@@ -1640,7 +1752,7 @@ def _perform_refresh_locked(
             last_error=err_code if last_error is None else last_error,
         )
         store["profiles"][target_profile] = restored
-        _write_store(auth_path, store)
+        _write_store(auth_path, store, strict_profiles=(target_profile,))
         exc = OAuthAuthRequiredError(message, code=err_code, profile=target_profile)
         if cause is not None:
             raise exc from cause
@@ -1648,7 +1760,7 @@ def _perform_refresh_locked(
 
     refresh_token = entry["refresh_token"]
     client_id = entry["client_id"]
-    if not refresh_token or not client_id or client_id == DYNAMIC_CLIENT_ID:
+    if not _is_valid_token_value(refresh_token) or not client_id or client_id == DYNAMIC_CLIENT_ID:
         _invalidate_for_reauth(
             "reauth_required",
             f"Profile '{target_profile}' cannot be refreshed and must sign in again.",
@@ -1701,19 +1813,21 @@ def _perform_refresh_locked(
 
     new_access_token = resp_json.get("access_token")
     raw_refresh = resp_json.get("refresh_token")
-    if raw_refresh is not None and (not isinstance(raw_refresh, str) or not raw_refresh.strip()):
+    if raw_refresh is not None and not _is_valid_token_value(raw_refresh):
         _invalidate_for_reauth(
             "invalid_refresh_response",
             "Token refresh returned an invalid refresh_token; please sign in again.",
         )
     has_returned_refresh = isinstance(raw_refresh, str)
-    if not isinstance(new_access_token, str) or not new_access_token.strip():
-        if has_returned_refresh:
-            # The upstream server already rotated refresh_token; never retain the
-            # stale local refresh_token and risk triggering refresh_token_reused.
+    if not _is_valid_token_value(new_access_token):
+        if has_returned_refresh or (
+            isinstance(new_access_token, str) and bool(new_access_token.strip())
+        ):
+            # The upstream server already rotated refresh_token or returned a polluted
+            # access_token; never retain stale credentials or emit unsafe token chars.
             _invalidate_for_reauth(
                 "invalid_refresh_response",
-                "Token refresh returned an incomplete response; please sign in again.",
+                "Token refresh returned an invalid response; please sign in again.",
             )
         raise OAuthTransientError("Token refresh response missing access_token.")
 
@@ -1740,9 +1854,10 @@ def _perform_refresh_locked(
 
     new_refresh_token = raw_refresh if has_returned_refresh else refresh_token
     raw_token_type = resp_json.get("token_type")
+    stripped_token_type = raw_token_type.strip() if isinstance(raw_token_type, str) else ""
     new_token_type = (
-        raw_token_type.strip()
-        if isinstance(raw_token_type, str) and raw_token_type.strip()
+        stripped_token_type
+        if _is_valid_token_value(stripped_token_type)
         else entry["token_type"]
     )
     now_received = clock()
@@ -1768,7 +1883,7 @@ def _perform_refresh_locked(
         updated_entry["id_token_received_at"] = float(now_received)
     store["profiles"][target_profile] = updated_entry
     try:
-        _write_store(auth_path, store)
+        _write_store(auth_path, store, strict_profiles=(target_profile,))
     except _PostReplaceSyncError:
         # os.replace() already committed the rotated credentials on disk; never
         # overwrite them back to reauth_required on a trailing directory fsync error.
@@ -1975,7 +2090,8 @@ def _should_keepalive_refresh(
     if (
         entry is None
         or entry["status"] != "connected"
-        or not entry["refresh_token"]
+        or not _is_valid_token_value(entry["refresh_token"])
+        or bool(_find_invalid_token_field(entry))
         or not _has_required_scope(entry["scope"])
     ):
         return False
@@ -2007,11 +2123,13 @@ def maybe_keepalive_refresh(
     store = _read_store(auth_path, require_private=True)
     if store is None:
         return False
+    active = store["active_profile"]
+    active_entry = store["profiles"].get(active)
+    if active_entry is not None:
+        _require_nonblank_connected_tokens(active_entry, active)
     clock = now_fn or time.time
     now = clock()
-    if not _should_keepalive_refresh(
-        store["profiles"].get(store["active_profile"]), now, max_age_sec
-    ):
+    if not _should_keepalive_refresh(active_entry, now, max_age_sec):
         return False
 
     op_deadline = time.monotonic() + max(0.0, float(timeout_sec))
@@ -2032,6 +2150,8 @@ def maybe_keepalive_refresh(
             return False
         active = store["active_profile"]
         entry = store["profiles"].get(active)
+        if entry is not None:
+            _require_nonblank_connected_tokens(entry, active)
         now = clock()
         if not _should_keepalive_refresh(entry, now, max_age_sec):
             return False
@@ -2435,10 +2555,10 @@ def login(
         )
         if reused_client:
             auth_client_id = existing_client_id
-            ext_agent_host_id = existing_host_id or str(uuid.uuid4())
+            ext_agent_host_id = existing_host_id or f"urn:uuid:{uuid.uuid4()}"
         else:
             auth_client_id = DYNAMIC_CLIENT_ID
-            ext_agent_host_id = str(uuid.uuid4())
+            ext_agent_host_id = f"urn:uuid:{uuid.uuid4()}"
 
         code_verifier, code_challenge = _generate_pkce_pair()
         state = secrets.token_urlsafe(32)
@@ -2542,19 +2662,21 @@ def login(
         resp_scope = token_json.get("scope")
         token_type = token_json.get("token_type")
 
-        if not isinstance(access_token, str) or not access_token.strip():
-            raise OAuthLoginError("Token response missing access_token.")
+        if not _is_valid_token_value(access_token):
+            raise OAuthLoginError("Token response missing or invalid access_token.")
         if not isinstance(id_token, str) or not id_token.strip():
             raise OAuthLoginError("Token response missing id_token.")
-        refresh_str = (
-            refresh_token
-            if isinstance(refresh_token, str) and refresh_token.strip()
-            else ""
-        )
+        if refresh_token is None or refresh_token == "":
+            refresh_str = ""
+        elif _is_valid_token_value(refresh_token):
+            refresh_str = refresh_token
+        else:
+            raise OAuthLoginError("Token response contains invalid refresh_token.")
         scope_str = resp_scope.strip() if isinstance(resp_scope, str) else ""
+        stripped_token_type = token_type.strip() if isinstance(token_type, str) else ""
         token_type_str = (
-            token_type.strip()
-            if isinstance(token_type, str) and token_type.strip()
+            stripped_token_type
+            if _is_valid_token_value(stripped_token_type)
             else "Bearer"
         )
 
@@ -2643,7 +2765,7 @@ def login(
             )
             store["profiles"][target_profile] = entry
             store["active_profile"] = target_profile
-            _write_store(auth_path, store)
+            _write_store(auth_path, store, strict_profiles=(target_profile,))
 
         return LoginResult(
             profile=target_profile,
@@ -2714,11 +2836,13 @@ def logout(
             last_error="",
             forget_client=forget_client,
         )
-        _write_store(auth_path, store)
+        _write_store(auth_path, store, strict_profiles=(target_profile,))
 
     # Local credentials are already cleared and lock is released; attempt best-effort revoke.
-    token_to_revoke = refresh_token or access_token
-    hint = "refresh_token" if refresh_token else "access_token"
+    valid_refresh = refresh_token if _is_valid_token_value(refresh_token) else ""
+    valid_access = access_token if _is_valid_token_value(access_token) else ""
+    token_to_revoke = valid_refresh or valid_access
+    hint = "refresh_token" if valid_refresh else "access_token"
     revoked, revoke_error = _best_effort_revoke(
         revoke_url=endpoints.revoke_url,
         client_id=client_id,
