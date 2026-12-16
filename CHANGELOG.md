@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.26.1] - 2026-12-17
+
 ### Changed
 - **Scoped GPT `agent`-mode anti-compression guard, spoken-symbol guidance & `codex-cli` anti-brevity override**: Split prompt refinements across three distinct scopes: (1) extended shared `AGENT_MODE_GUIDANCE` to preserve spoken symbol prefixes and extensions (e.g., `.harness`, `/compact`, `--force`) across all `agent`-mode channels (including `agy`, `GeminiRefiner`, and single-hop); (2) added standalone `GPT_ANTI_COMPRESSION_ADDENDUM` (preserving sentence order, substantive hedges, and paragraph structure while maintaining Rules 2–3 filler/repeat/self-correction cleanup) mounted exclusively on `OpenAIResponsesRefiner` and `CodexCliRefiner` in `agent` mode (strictly excluded from `general` mode, `agy`, `GeminiRefiner`, and `codex-cli` `probe_base`); and (3) expanded `refiner_codex_cli.py`'s generic English anti-`AGENTS.md`-summary override in `_CODEX_BASE_OVERRIDE` / `_CODEX_DEVELOPER_OVERRIDE` to explicitly nullify user/workspace `AGENTS.md` brevity and summarizing style rules meant for AI replies.
 - **Persistent static initial silence alert across macOS, WSL2, and Linux**: Added a dedicated persistent `initial_silence` toast HUD state (`autoHideMs = 0` on macOS/Windows shims, `expire_ms = 0` with `CloseNotification` on Linux, reusing amber warning styling while preserving `mic_no_stream`'s `2600ms` auto-hide contract) so initial recording silence warnings stay visible until speech is detected, recording stops/cancels/disconnects/times out/recovers/shuts down, or another toast replaces the single toast slot in place.
@@ -460,7 +462,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 - **Initial WSL2 release**: Two-stage context-aware voice input daemon and CLI for coding agents (**Codex**, **Claude Code**, **AGY**) on Windows + WSL2, featuring native `win_shim.ps1` WASAPI capture, global hotkey & HUD bridge, active terminal session discovery, `ffmpeg` loudness normalization with local silence gating, and safe paste without auto-pressing `Enter`.
 
-[Unreleased]: https://github.com/xiaohuaxi/agent-voice-input/compare/v0.26.0...HEAD
+[Unreleased]: https://github.com/xiaohuaxi/agent-voice-input/compare/v0.26.1...HEAD
+[0.26.1]: https://github.com/xiaohuaxi/agent-voice-input/compare/v0.26.0...v0.26.1
 [0.26.0]: https://github.com/xiaohuaxi/agent-voice-input/compare/v0.25.0...v0.26.0
 [0.25.0]: https://github.com/xiaohuaxi/agent-voice-input/compare/v0.24.0...v0.25.0
 [0.24.0]: https://github.com/xiaohuaxi/agent-voice-input/compare/v0.23.2...v0.24.0
