@@ -2092,6 +2092,25 @@ class LinuxPlatform:
                 False, False, "clipboard_failed", fg_proc, used_clipboard_paste=False
             )
 
+        def _finish_post_write_fallback(reason_if_ok: str) -> PasteOutcome:
+            clip_ok = True
+            if fallback_clipboard_text is not None and fallback_clipboard_text != text:
+                clip_ok = self._write_x11_clipboard_bytes(
+                    fallback_clipboard_text.encode("utf-8"),
+                    target="UTF8_STRING",
+                    deadline=eff_deadline,
+                    cap_sec=0.4,
+                )
+            if clip_ok:
+                if not _is_beep_suppressed():
+                    self.beep("focus")
+                return PasteOutcome(
+                    False, True, reason_if_ok, orig_proc, used_clipboard_paste=False
+                )
+            return PasteOutcome(
+                False, False, "clipboard_failed", orig_proc, used_clipboard_paste=False
+            )
+
         orig_proc = origin_window.process if origin_window is not None else ""
 
         # Branch 2: Explicit origin_drifted -> persistent clipboard only.
@@ -2214,12 +2233,13 @@ class LinuxPlatform:
             if cancelled_fn():
                 return PasteOutcome(False, False, "cancelled", orig_proc)
 
-            # Bounded clipboard backup (image/png <= 16MiB or UTF-8 <= 1MiB).
-            backup = self._backup_x11_clipboard(xclip_bin, deadline=eff_deadline)
-
             waited_settle = _ensure_settled()
             if cancelled_fn():
                 return PasteOutcome(False, False, "cancelled", orig_proc)
+
+            # Bounded clipboard backup (image/png <= 16MiB or UTF-8 <= 1MiB) after settle wait
+            # so any user copy during settle is preserved instead of overwritten by a stale snapshot.
+            backup = self._backup_x11_clipboard(xclip_bin, deadline=eff_deadline)
 
             # Re-verify terminal/desktop title FIRST, then active XID, and pass single-shot commit gate
             # BEFORE touching the clipboard so a winning cancel leaves the original clipboard untouched.
@@ -2246,18 +2266,7 @@ class LinuxPlatform:
             if _x11_tab_title_drifted() or (
                 self._query_x11_active_xid(deadline=eff_deadline, cap_sec=0.15) != expected_xid
             ):
-                if fallback_clipboard_text is not None and fallback_clipboard_text != text:
-                    self._write_x11_clipboard_bytes(
-                        fallback_clipboard_text.encode("utf-8"),
-                        target="UTF8_STRING",
-                        deadline=eff_deadline,
-                        cap_sec=0.4,
-                    )
-                if not _is_beep_suppressed():
-                    self.beep("focus")
-                return PasteOutcome(
-                    False, True, "focus_changed", orig_proc, used_clipboard_paste=False
-                )
+                return _finish_post_write_fallback("focus_changed")
 
             chord = "ctrl+shift+v" if is_term else "ctrl+v"
             key_to = _step_timeout(0.3, eff_deadline)
@@ -2279,18 +2288,7 @@ class LinuxPlatform:
                     posted_ok = False
 
             if not posted_ok:
-                if fallback_clipboard_text is not None and fallback_clipboard_text != text:
-                    self._write_x11_clipboard_bytes(
-                        fallback_clipboard_text.encode("utf-8"),
-                        target="UTF8_STRING",
-                        deadline=eff_deadline,
-                        cap_sec=0.4,
-                    )
-                if not _is_beep_suppressed():
-                    self.beep("focus")
-                return PasteOutcome(
-                    False, True, "send_input_failed", orig_proc, used_clipboard_paste=False
-                )
+                return _finish_post_write_fallback("send_input_failed")
 
             # Settle 150ms, then restore backup ONLY if >=500ms remains and clipboard still equals speech.
             settle_s = min(X11_PASTE_SETTLE_SEC, max(0.0, eff_deadline - time.monotonic()))

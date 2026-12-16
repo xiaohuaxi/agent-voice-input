@@ -1187,6 +1187,157 @@ class TestLinuxDelivery(unittest.TestCase):
         assert t is not None
         self.assertLessEqual(t, 0.26)
 
+    def test_x11_settle_precedes_clipboard_backup_preserving_user_copy(self) -> None:
+        """_ensure_settled() must run strictly before _backup_x11_clipboard() so user copies during settle are preserved."""
+        plat = platform_linux.LinuxPlatform(Config(), env=_X11_ENV)
+        gui_win = ForegroundWindow(hwnd=0x222, process="code", bundle_id="code")
+        try:
+            events: list[str] = []
+            clip_state = {"data": b"stale before settle"}
+
+            def _settle() -> bool:
+                events.append("settle")
+                clip_state["data"] = b"user copy during settle"
+                return True
+
+            def _fake_backup(xclip_bin: str, *, deadline: float) -> tuple[str, bytes] | None:
+                del xclip_bin, deadline
+                events.append("backup")
+                return ("UTF8_STRING", clip_state["data"])
+
+            def _fake_write(data: bytes, *, target: str, deadline: float, cap_sec: float = 0.4) -> bool:
+                del target, deadline, cap_sec
+                events.append(f"write:{data.decode('utf-8')}")
+                clip_state["data"] = data
+                return True
+
+            with (
+                mock.patch.object(plat, "_which", side_effect=lambda n: f"/usr/bin/{n}"),
+                mock.patch.object(plat, "_query_x11_active_xid", return_value=0x222),
+                mock.patch.object(plat, "_is_x11_modifier_held", return_value=False),
+                mock.patch.object(plat, "_backup_x11_clipboard", side_effect=_fake_backup),
+                mock.patch.object(plat, "_write_x11_clipboard_bytes", side_effect=_fake_write),
+                mock.patch("agent_voice_input.platform_linux.subprocess.run", return_value=_cp("")),
+                mock.patch(
+                    "agent_voice_input.platform_linux._read_x11_clipboard_bytes",
+                    side_effect=lambda *a, **kw: clip_state["data"],
+                ),
+                mock.patch("agent_voice_input.platform_linux.sleep_cooperative"),
+            ):
+                out = plat.deliver_text(
+                    "speech",
+                    seq_id=101,
+                    origin_window=gui_win,
+                    before_clipboard_write=_settle,
+                )
+
+            self.assertTrue(out.pasted)
+            self.assertTrue(out.used_clipboard_paste)
+            self.assertEqual(events[:2], ["settle", "backup"])
+            self.assertEqual(events, ["settle", "backup", "write:speech", "write:user copy during settle"])
+            self.assertEqual(clip_state["data"], b"user copy during settle")
+        finally:
+            plat.close()
+
+    def test_x11_post_write_fallback_clipboard_write_failure_reports_clipboard_false(self) -> None:
+        """Failed fallback_clipboard_text writes on focus drift or xdotool failure must return clipboard=False."""
+        plat = platform_linux.LinuxPlatform(Config(), env=_X11_ENV)
+        gui_win = ForegroundWindow(hwnd=0x222, process="code", bundle_id="code")
+        try:
+            # 1) Focus drift after transient write -> fallback_clipboard_text write fails -> clipboard=False.
+            writes_a: list[bytes] = []
+
+            def _write_fail_second(
+                data: bytes, *, target: str, deadline: float, cap_sec: float = 0.4
+            ) -> bool:
+                del target, deadline, cap_sec
+                writes_a.append(data)
+                return len(writes_a) == 1
+
+            with (
+                mock.patch.object(plat, "_which", side_effect=lambda n: f"/usr/bin/{n}"),
+                mock.patch.object(plat, "_query_x11_active_xid", side_effect=[0x222, 0x333]),
+                mock.patch.object(plat, "_is_x11_modifier_held", return_value=False),
+                mock.patch.object(plat, "_backup_x11_clipboard", return_value=("UTF8_STRING", b"old")),
+                mock.patch.object(plat, "_write_x11_clipboard_bytes", side_effect=_write_fail_second),
+                mock.patch.object(plat, "beep") as m_beep_a,
+                mock.patch(
+                    "agent_voice_input.platform_linux.subprocess.run",
+                    side_effect=AssertionError("xdotool must not run after focus drift"),
+                ),
+            ):
+                out_a = plat.deliver_text(
+                    "second",
+                    seq_id=201,
+                    origin_window=gui_win,
+                    fallback_clipboard_text="first\n\nsecond",
+                )
+
+            self.assertFalse(out_a.pasted)
+            self.assertFalse(out_a.clipboard)
+            self.assertFalse(out_a.used_clipboard_paste)
+            self.assertEqual(out_a.reason, "clipboard_failed")
+            self.assertEqual(writes_a, [b"second", b"first\n\nsecond"])
+            m_beep_a.assert_not_called()
+
+            # 2) xdotool key failure -> fallback_clipboard_text write fails -> clipboard=False.
+            writes_b: list[bytes] = []
+
+            def _write_fail_second_b(
+                data: bytes, *, target: str, deadline: float, cap_sec: float = 0.4
+            ) -> bool:
+                del target, deadline, cap_sec
+                writes_b.append(data)
+                return len(writes_b) == 1
+
+            with (
+                mock.patch.object(plat, "_which", side_effect=lambda n: f"/usr/bin/{n}"),
+                mock.patch.object(plat, "_query_x11_active_xid", return_value=0x222),
+                mock.patch.object(plat, "_is_x11_modifier_held", return_value=False),
+                mock.patch.object(plat, "_backup_x11_clipboard", return_value=("UTF8_STRING", b"old")),
+                mock.patch.object(plat, "_write_x11_clipboard_bytes", side_effect=_write_fail_second_b),
+                mock.patch.object(plat, "beep") as m_beep_b,
+                mock.patch("agent_voice_input.platform_linux.subprocess.run", return_value=_cp(returncode=1)),
+            ):
+                out_b = plat.deliver_text(
+                    "second",
+                    seq_id=202,
+                    origin_window=gui_win,
+                    fallback_clipboard_text="first\n\nsecond",
+                )
+
+            self.assertFalse(out_b.pasted)
+            self.assertFalse(out_b.clipboard)
+            self.assertFalse(out_b.used_clipboard_paste)
+            self.assertEqual(out_b.reason, "clipboard_failed")
+            self.assertEqual(writes_b, [b"second", b"first\n\nsecond"])
+            m_beep_b.assert_not_called()
+
+            # 3) Control: when fallback_clipboard_text write succeeds, preserves original fallback reason & clipboard=True.
+            with (
+                mock.patch.object(plat, "_which", side_effect=lambda n: f"/usr/bin/{n}"),
+                mock.patch.object(plat, "_query_x11_active_xid", return_value=0x222),
+                mock.patch.object(plat, "_is_x11_modifier_held", return_value=False),
+                mock.patch.object(plat, "_backup_x11_clipboard", return_value=("UTF8_STRING", b"old")),
+                mock.patch.object(plat, "_write_x11_clipboard_bytes", return_value=True),
+                mock.patch.object(plat, "beep") as m_beep_c,
+                mock.patch("agent_voice_input.platform_linux.subprocess.run", return_value=_cp(returncode=1)),
+            ):
+                out_c = plat.deliver_text(
+                    "second",
+                    seq_id=203,
+                    origin_window=gui_win,
+                    fallback_clipboard_text="first\n\nsecond",
+                )
+
+            self.assertFalse(out_c.pasted)
+            self.assertTrue(out_c.clipboard)
+            self.assertFalse(out_c.used_clipboard_paste)
+            self.assertEqual(out_c.reason, "send_input_failed")
+            m_beep_c.assert_called_once_with("focus")
+        finally:
+            plat.close()
+
 
 # ---------------------------------------------------------------------------
 # 6. Daemon IPC desktop_hotkey / tmux_trigger & session_ctx explicit socket
