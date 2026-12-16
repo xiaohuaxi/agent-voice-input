@@ -957,6 +957,9 @@ public static partial class VoiceWinShim {
         } else if (st == "queue_full") {
             txt = zh ? "! \u5F85\u5904\u7406\u961F\u5217\u5DF2\u6EE1\uFF0C\u8BF7\u7A0D\u5019" : "! Dictation queue full, please wait";
             bg = toastBg; ic = toastAmber; mc = toastMain; hc = toastHint; bd = toastAmberBorder; ms = 2600; iconKind = "warning";
+        } else if (st == "initial_silence") {
+            txt = zh ? "! \u5C1A\u672A\u68C0\u6D4B\u5230\u58F0\u97F3\uFF0C\u8BF7\u786E\u8BA4\u9EA6\u514B\u98CE" : "! No speech detected yet \u2014 check mic";
+            bg = toastBg; ic = toastAmber; mc = toastMain; hc = toastHint; bd = toastAmberBorder; ms = 0; iconKind = "warning";
         } else if (st == "mic_no_stream") {
             txt = zh ? "! \u9EA6\u514B\u98CE\u65E0\u97F3\u9891\u6D41\uFF0C\u8BF7\u68C0\u67E5\u8033\u673A/\u8BBE\u5907" : "! No mic audio stream, check headset";
             bg = toastBg; ic = toastAmber; mc = toastMain; hc = toastHint; bd = toastAmberBorder; ms = 2600; iconKind = "warning";

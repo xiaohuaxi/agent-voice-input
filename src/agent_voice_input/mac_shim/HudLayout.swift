@@ -398,6 +398,19 @@ func resolveHudVisualStyle(state: String, explicitLayer: String = "", zh: Bool =
             autoHideMs: 2600,
             iconKind: "warning"
         )
+    case "initial_silence":
+        return HudVisualStyle(
+            layer: layer,
+            defaultText: zh ? "! 尚未检测到声音，请确认麦克风" : "! No speech detected yet — check mic",
+            bg: toastBg,
+            border: amberBorder,
+            borderWidth: 1.0,
+            icon: amberIcon,
+            mainText: toastMainText,
+            hintText: toastHintText,
+            autoHideMs: 0,
+            iconKind: "warning"
+        )
     case "mic_no_stream":
         return HudVisualStyle(
             layer: layer,

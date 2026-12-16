@@ -66,6 +66,15 @@ _HOTKEY_LABELS: dict[str, tuple[str, str]] = {
     "space": ("Space", "Space"),
 }
 
+INITIAL_SILENCE_ALL_ZERO_HUD_COPY: tuple[str, str] = (
+    "! 麦克风无输入信号，请检查静音/设备",
+    "! No mic signal — check mute/device",
+)
+INITIAL_SILENCE_LOW_LEVEL_HUD_COPY: tuple[str, str] = (
+    "! 尚未检测到声音，请确认麦克风",
+    "! No speech detected yet — check mic",
+)
+
 _STATIC_HUD_COPY: dict[str, tuple[str, str]] = {
     "recognizing": ("◐ 语音识别…", "◐ Transcribing…"),
     "processing": ("◐ 语音识别…", "◐ Transcribing…"),
@@ -77,6 +86,7 @@ _STATIC_HUD_COPY: dict[str, tuple[str, str]] = {
     "no_mic": ("✕ 无可用麦克风", "✕ No microphone found"),
     "mic_unavailable": ("! 麦克风暂忙，请再试一次", "! Microphone busy, try again"),
     "queue_full": ("! 待处理队列已满，请稍候", "! Dictation queue full, please wait"),
+    "initial_silence": INITIAL_SILENCE_LOW_LEVEL_HUD_COPY,
     "mic_no_stream": ("! 麦克风无音频流，请检查耳机/设备", "! No mic audio stream, check headset"),
     "mic_permission": ("✕ 麦克风权限未开启", "✕ Microphone access denied"),
     "mic_disconnected": ("✕ 麦克风已断开", "✕ Microphone disconnected"),
@@ -102,7 +112,14 @@ _MAIN_HUD_STATES: frozenset[str] = frozenset(
 )
 
 _PERSISTENT_HUD_STATES: frozenset[str] = frozenset(
-    {*_CONTROL_HUD_STATES, "recording", "recognizing", "processing", "refining"}
+    {
+        *_CONTROL_HUD_STATES,
+        "recording",
+        "recognizing",
+        "processing",
+        "refining",
+        "initial_silence",
+    }
 )
 
 CANCELLABLE_HUD_STATES: frozenset[str] = frozenset(
@@ -121,14 +138,6 @@ TOO_SHORT_HUD_COPY: tuple[str, str] = (
 STARTING_MIC_HUD_COPY: tuple[str, str] = (
     "◐ 正在启动麦克风…",
     "◐ Starting microphone…",
-)
-INITIAL_SILENCE_ALL_ZERO_HUD_COPY: tuple[str, str] = (
-    "! 麦克风无输入信号，请检查静音/设备",
-    "! No mic signal — check mute/device",
-)
-INITIAL_SILENCE_LOW_LEVEL_HUD_COPY: tuple[str, str] = (
-    "! 尚未检测到声音，请确认麦克风",
-    "! No speech detected yet — check mic",
 )
 
 HUD_STATE_DURATIONS_MS: dict[str, int] = {

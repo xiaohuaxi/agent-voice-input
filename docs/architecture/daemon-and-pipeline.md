@@ -56,7 +56,7 @@ self.state (derived deterministically in _recompute_state_locked):
 - Single-threaded lock-free 10 ms subframe (`160` samples) detector fed on the capture reader thread (mirrored in `WasapiRecorder.cs`):
   - Ignores initial `0.25s` (hotkey click bounce).
   - Permanently latches once cumulative voiced subframes (`max_abs >= silence_peak_threshold(floor_dbfs)`) reach `0.12s`.
-  - Emits at most one toast (`all_zero` at `2.0s` continuous zero frames; `low_level` at `5.0s` unlatched) and one `active` dismissal if speech starts afterward.
+  - Emits at most one persistent static `initial_silence` toast (`autoHideMs = 0` / Linux `expire_ms = 0`, reusing amber warning styling while keeping `mic_no_stream` at `2600ms`; `all_zero` at `2.0s` continuous zero frames or `low_level` at `5.0s` unlatched) that stays visible until dismissed via `hide_toast` on `active` speech, stop, cancel, disconnect, max-duration timeout, recovery, or shutdown, or until replaced in-place by another toast in the single toast slot (no auto-restore after overwrite; late `active` / dismissal never clobbers the newer toast).
 - **Max Duration Auto-Stop**: `_arm_max_duration_timer()` triggers async `toggle(expected_seq_id=seq_id)` at `audio.max_duration_sec` (default `600.0s`).
 - **Auto-Stop / Lost Absorption**: Manual taps within `1.5s` of auto-stop or `recorder_lost` are absorbed (`already_stopped`) so the user does not accidentally start a fresh recording.
 

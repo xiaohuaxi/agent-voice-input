@@ -1954,7 +1954,7 @@ class VoiceInputDaemon:
         )
         msg = format_initial_silence_hud_text(state, lang=lang)
         self._emit_hud_calls_unlocked(
-            [("mic_no_stream", msg, 6000, "toast", False, None, 0)]
+            [("initial_silence", msg, 0, "toast", False, None, 0)]
         )
         if not self._stop_evt.is_set() and getattr(self.platform, "hud", None) is not None:
             self._initial_silence_toast_seq = seq_id

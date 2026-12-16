@@ -624,7 +624,7 @@ public static partial class VoiceWinShim {
         };
         string[] mainStates = new string[] { "recognizing", "processing", "refining", "done", "copied" };
         string[] toastStates = new string[] {
-            "cancelled", "empty", "no_mic", "mic_unavailable", "mic_no_stream",
+            "cancelled", "empty", "no_mic", "mic_unavailable", "initial_silence", "mic_no_stream",
             "mic_permission", "mic_disconnected", "audio_recovered",
             "partial_asr", "partial_asr_unsaved", "partial_asr_copied", "partial_asr_copied_unsaved",
             "asr_empty_retry", "asr_empty", "paste_failed_retry", "paste_failed", "error"
@@ -705,8 +705,8 @@ public static partial class VoiceWinShim {
                 throw new InvalidOperationException("single-slot check: recording bgCount refresh jumped monitor without toast");
 
             // 3) Sequential toasts while foreground is on monitor 2 must reuse single _toastHud slot in-place and anchor to mon1
-            string[] seqToasts = new string[] { "mic_no_stream", "copied", "cancelled", "audio_recovered" };
-            int[] expDurs = new int[] { 2600, 5000, 1600, 2400 };
+            string[] seqToasts = new string[] { "initial_silence", "mic_no_stream", "copied", "cancelled", "audio_recovered" };
+            int[] expDurs = new int[] { 0, 2600, 5000, 1600, 2400 };
             HudPillForm firstToastRef = null;
             for (int i = 0; i < seqToasts.Length; i++) {
                 UpdateHud(seqToasts[i], "", 0, "bottom", 0, 0, "toast", false, null, 0);
@@ -736,6 +736,13 @@ public static partial class VoiceWinShim {
             UpdateHud("hide_toast", "", 0);
             if (_toastHud.IsShown)
                 throw new InvalidOperationException("single-slot check: hide_toast failed");
+            // 5b) Persistent initial_silence toast stays with LastAutoHideMs=0 and clears on hide_toast
+            UpdateHud("initial_silence", "", 0, "bottom", 0, 0, "toast", false, null, 0);
+            if (!_toastHud.IsShown || _toastHud.LastAutoHideMs != 0 || !object.ReferenceEquals(_toastHud, firstToastRef))
+                throw new InvalidOperationException("single-slot check: persistent initial_silence toast failed");
+            UpdateHud("hide_toast", "", 0);
+            if (_toastHud.IsShown)
+                throw new InvalidOperationException("single-slot check: hide_toast failed to clear initial_silence");
 
             // 5) Fresh recording start (not already recording) DOES re-anchor to monitor 2
             UpdateHud("recording", "", 0, "bottom", 60, 15, "", null, true, 0);

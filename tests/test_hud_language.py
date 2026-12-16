@@ -249,6 +249,8 @@ class HudLanguageConfigAndResolutionTests(unittest.TestCase):
             "recognizing",
             "processing",
             "refining",
+            "initial_silence",
+            " INITIAL_SILENCE ",
         ):
             self.assertEqual(default_hud_duration_ms(persistent), 0, msg=persistent)
         self.assertEqual(HUD_STATE_DURATIONS_MS["done"], 900)
@@ -256,6 +258,7 @@ class HudLanguageConfigAndResolutionTests(unittest.TestCase):
         self.assertEqual(HUD_STATE_DURATIONS_MS["empty"], 2200)
         self.assertEqual(HUD_STATE_DURATIONS_MS["no_mic"], 2200)
         self.assertEqual(HUD_STATE_DURATIONS_MS["mic_unavailable"], 2600)
+        self.assertEqual(HUD_STATE_DURATIONS_MS["mic_no_stream"], 2600)
         self.assertEqual(HUD_STATE_DURATIONS_MS["mic_permission"], 3200)
         self.assertEqual(HUD_STATE_DURATIONS_MS["mic_disconnected"], 2200)
         self.assertEqual(HUD_STATE_DURATIONS_MS["audio_recovered"], 2400)
@@ -268,6 +271,7 @@ class HudLanguageConfigAndResolutionTests(unittest.TestCase):
         self.assertEqual(default_hud_duration_ms("empty"), 2200)
         self.assertEqual(default_hud_duration_ms("no_mic"), 2200)
         self.assertEqual(default_hud_duration_ms("mic_unavailable"), 2600)
+        self.assertEqual(default_hud_duration_ms("mic_no_stream"), 2600)
         self.assertEqual(default_hud_duration_ms("mic_permission"), 3200)
         self.assertEqual(default_hud_duration_ms("mic_disconnected"), 2200)
         self.assertEqual(default_hud_duration_ms("audio_recovered"), 2400)
@@ -732,6 +736,8 @@ class HudLanguageConfigAndResolutionTests(unittest.TestCase):
             ("empty", "○ 未检测到语音", "○ No speech detected"),
             ("no_mic", "✕ 无可用麦克风", "✕ No microphone found"),
             ("mic_unavailable", "! 麦克风暂忙，请再试一次", "! Microphone busy, try again"),
+            ("initial_silence", "! 尚未检测到声音，请确认麦克风", "! No speech detected yet — check mic"),
+            ("mic_no_stream", "! 麦克风无音频流，请检查耳机/设备", "! No mic audio stream, check headset"),
             ("mic_permission", "✕ 麦克风权限未开启", "✕ Microphone access denied"),
             ("mic_disconnected", "✕ 麦克风已断开", "✕ Microphone disconnected"),
             ("audio_recovered", "! 麦克风短暂中断，已自动恢复", "! Mic briefly interrupted, resumed"),
@@ -753,6 +759,8 @@ class HudLanguageConfigAndResolutionTests(unittest.TestCase):
             "empty",
             "no_mic",
             "mic_unavailable",
+            "initial_silence",
+            "mic_no_stream",
             "mic_permission",
             "mic_disconnected",
             "audio_recovered",
@@ -799,6 +807,7 @@ class HudLanguageConfigAndResolutionTests(unittest.TestCase):
                 for plat in (wplat, mplat):
                     plat.hud("recording")
                     plat.hud("recording", clear_toast=False, bg_count=2)
+                    plat.hud("initial_silence", clear_main=False)
                     plat.hud("audio_recovered", clear_main=False)
                     plat.hud("recognizing")
                     plat.hud("mic_disconnected", duration_ms=3200, clear_main=False)
@@ -815,8 +824,8 @@ class HudLanguageConfigAndResolutionTests(unittest.TestCase):
 
             wsl_reqs = [json.loads(ln) for ln in wsl_log.read_text(encoding="utf-8").splitlines() if ln.strip()]
             mac_reqs = [json.loads(ln) for ln in mac_log.read_text(encoding="utf-8").splitlines() if ln.strip()]
-            self.assertEqual(len(wsl_reqs), 12)
-            self.assertEqual(len(mac_reqs), 12)
+            self.assertEqual(len(wsl_reqs), 13)
+            self.assertEqual(len(mac_reqs), 13)
 
             for reqs, is_zh in ((wsl_reqs, True), (mac_reqs, False)):
                 # 0: recording defaults to layer='main', clear_toast=True, omits bg_count when 0
@@ -830,64 +839,74 @@ class HudLanguageConfigAndResolutionTests(unittest.TestCase):
                 self.assertIs(reqs[1]["clear_toast"], False)
                 self.assertEqual(reqs[1]["bg_count"], 2)
 
-                # 2: audio_recovered routes to layer='toast' with clear_main=False & duration_ms=2400
+                # 2: initial_silence routes to persistent layer='toast' (omits duration_ms)
+                self.assertEqual(reqs[2]["state"], "initial_silence")
                 self.assertEqual(reqs[2]["layer"], "toast")
                 self.assertIs(reqs[2]["clear_main"], False)
-                self.assertEqual(reqs[2]["duration_ms"], 2400)
+                self.assertNotIn("duration_ms", reqs[2])
                 self.assertEqual(
                     reqs[2]["text"],
+                    "! 尚未检测到声音，请确认麦克风" if is_zh else "! No speech detected yet — check mic",
+                )
+
+                # 3: audio_recovered routes to layer='toast' with clear_main=False & duration_ms=2400
+                self.assertEqual(reqs[3]["layer"], "toast")
+                self.assertIs(reqs[3]["clear_main"], False)
+                self.assertEqual(reqs[3]["duration_ms"], 2400)
+                self.assertEqual(
+                    reqs[3]["text"],
                     "! 麦克风短暂中断，已自动恢复" if is_zh else "! Mic briefly interrupted, resumed",
                 )
 
-                # 3: recognizing routes to layer='main' without touching toast
-                self.assertEqual(reqs[3]["layer"], "main")
-                self.assertNotIn("clear_toast", reqs[3])
-                self.assertNotIn("clear_main", reqs[3])
+                # 4: recognizing routes to layer='main' without touching toast
+                self.assertEqual(reqs[4]["layer"], "main")
+                self.assertNotIn("clear_toast", reqs[4])
+                self.assertNotIn("clear_main", reqs[4])
 
-                # 4: mic_disconnected during salvage keeps main capsule (clear_main=False)
-                self.assertEqual(reqs[4]["layer"], "toast")
-                self.assertIs(reqs[4]["clear_main"], False)
-                self.assertEqual(reqs[4]["duration_ms"], 3200)
+                # 5: mic_disconnected during salvage keeps main capsule (clear_main=False)
+                self.assertEqual(reqs[5]["layer"], "toast")
+                self.assertIs(reqs[5]["clear_main"], False)
+                self.assertEqual(reqs[5]["duration_ms"], 3200)
 
-                # 5: refining with explicit clear_toast=True
-                self.assertEqual(reqs[5]["layer"], "main")
-                self.assertIs(reqs[5]["clear_toast"], True)
+                # 6: refining with explicit clear_toast=True
+                self.assertEqual(reqs[6]["layer"], "main")
+                self.assertIs(reqs[6]["clear_toast"], True)
 
-                # 6, 7, 8: mic_unavailable / mic_permission / paste_failed toast states with clear_main=True
-                self.assertEqual(reqs[6]["layer"], "toast")
-                self.assertIs(reqs[6]["clear_main"], True)
-                self.assertEqual(reqs[6]["duration_ms"], 2600)
-                self.assertEqual(
-                    reqs[6]["text"],
-                    "! 麦克风暂忙，请再试一次" if is_zh else "! Microphone busy, try again",
-                )
-
+                # 7, 8, 9: mic_unavailable / mic_permission / paste_failed toast states with clear_main=True
                 self.assertEqual(reqs[7]["layer"], "toast")
                 self.assertIs(reqs[7]["clear_main"], True)
-                self.assertEqual(reqs[7]["duration_ms"], 3200)
+                self.assertEqual(reqs[7]["duration_ms"], 2600)
                 self.assertEqual(
                     reqs[7]["text"],
-                    "✕ 麦克风权限未开启" if is_zh else "✕ Microphone access denied",
+                    "! 麦克风暂忙，请再试一次" if is_zh else "! Microphone busy, try again",
                 )
 
                 self.assertEqual(reqs[8]["layer"], "toast")
                 self.assertIs(reqs[8]["clear_main"], True)
-                self.assertEqual(reqs[8]["duration_ms"], 2600)
+                self.assertEqual(reqs[8]["duration_ms"], 3200)
                 self.assertEqual(
                     reqs[8]["text"],
+                    "✕ 麦克风权限未开启" if is_zh else "✕ Microphone access denied",
+                )
+
+                self.assertEqual(reqs[9]["layer"], "toast")
+                self.assertIs(reqs[9]["clear_main"], True)
+                self.assertEqual(reqs[9]["duration_ms"], 2600)
+                self.assertEqual(
+                    reqs[9]["text"],
                     "✕ 填入失败" if is_zh else "✕ Failed to insert text",
                 )
 
-                # 9, 10, 11: control states omit layer/position/text/duration_ms and forward clear_toast when set
-                for idx, expected_st in ((9, "hide_toast"), (10, "hide"), (11, "hide_all")):
+                # 10, 11, 12: control states omit layer/position/text/duration_ms and forward clear_toast when set
+                for idx, expected_st in ((10, "hide_toast"), (11, "hide"), (12, "hide_all")):
                     self.assertEqual(reqs[idx]["state"], expected_st)
                     self.assertNotIn("layer", reqs[idx])
                     self.assertNotIn("position", reqs[idx])
                     self.assertNotIn("text", reqs[idx])
                     self.assertNotIn("duration_ms", reqs[idx])
-                self.assertNotIn("clear_toast", reqs[9])
-                self.assertIs(reqs[10]["clear_toast"], True)
-                self.assertNotIn("clear_toast", reqs[11])
+                self.assertNotIn("clear_toast", reqs[10])
+                self.assertIs(reqs[11]["clear_toast"], True)
+                self.assertNotIn("clear_toast", reqs[12])
 
     def test_win_shim_ascii_ui_culture_and_layout_contract(self) -> None:
         import re
@@ -944,6 +963,7 @@ class HudLanguageConfigAndResolutionTests(unittest.TestCase):
         self.assertIn("[string]$cmdObj.position", shim)
         self.assertIn('st == "no_mic"', shim)
         self.assertIn('st == "mic_unavailable"', shim)
+        self.assertIn('st == "initial_silence"', shim)
         self.assertIn('st == "mic_no_stream"', shim)
         self.assertIn('st == "mic_permission"', shim)
         self.assertIn('st == "mic_disconnected"', shim)
@@ -967,6 +987,11 @@ class HudLanguageConfigAndResolutionTests(unittest.TestCase):
         self.assertEqual(default_hud_duration_ms("cancelled"), 1600)
         self.assertTrue(is_toast_hud_state("cancelled"))
         self.assertEqual(hud_layer_for_state("cancelled"), "toast")
+        self.assertEqual(format_hud_text("initial_silence", "zh"), "! 尚未检测到声音，请确认麦克风")
+        self.assertEqual(format_hud_text("initial_silence", "en"), "! No speech detected yet — check mic")
+        self.assertEqual(default_hud_duration_ms("initial_silence"), 0)
+        self.assertTrue(is_toast_hud_state("initial_silence"))
+        self.assertEqual(hud_layer_for_state("initial_silence"), "toast")
         self.assertEqual(format_hud_text("mic_no_stream", "zh"), "! 麦克风无音频流，请检查耳机/设备")
         self.assertEqual(format_hud_text("mic_no_stream", "en"), "! No mic audio stream, check headset")
         self.assertEqual(default_hud_duration_ms("mic_no_stream"), 2600)
@@ -975,6 +1000,7 @@ class HudLanguageConfigAndResolutionTests(unittest.TestCase):
         for esc_lit, state_key in (
             (r"\u2715 \u65E0\u53EF\u7528\u9EA6\u514B\u98CE", "no_mic"),
             (r"! \u9EA6\u514B\u98CE\u6682\u5FD9\uFF0C\u8BF7\u518D\u8BD5\u4E00\u6B21", "mic_unavailable"),
+            (r"! \u5C1A\u672A\u68C0\u6D4B\u5230\u58F0\u97F3\uFF0C\u8BF7\u786E\u8BA4\u9EA6\u514B\u98CE", "initial_silence"),
             (r"! \u9EA6\u514B\u98CE\u65E0\u97F3\u9891\u6D41\uFF0C\u8BF7\u68C0\u67E5\u8033\u673A/\u8BBE\u5907", "mic_no_stream"),
             (r"\u2715 \u9EA6\u514B\u98CE\u6743\u9650\u672A\u5F00\u542F", "mic_permission"),
             (r"\u2715 \u9EA6\u514B\u98CE\u5DF2\u65AD\u5F00", "mic_disconnected"),
@@ -1127,6 +1153,7 @@ class HudLanguageConfigAndResolutionTests(unittest.TestCase):
             "final class StatusIconView: NSView",
             "monospacedDigitSystemFont",
             "updateAudioLevel(",
+            'case "initial_silence":',
             'case "hud_level":',
             "p.ignoresMouseEvents = true",
             'obj["bg_count"]',

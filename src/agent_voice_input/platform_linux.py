@@ -2604,16 +2604,15 @@ class LinuxPlatform:
                 slot, gen, nid = close_item
                 now = time.monotonic()
                 if now >= self._hud_backoff_until:
-                    ok = self._run_gdbus_close(nid)
-                    if ok:
+                    if self._run_gdbus_close(nid):
                         self._record_hud_success()
+                        with self._hud_cv:
+                            if slot == "main" and self._hud_main_gen == gen and self._hud_main_id == nid:
+                                self._hud_main_id = 0
+                            elif slot == "toast" and self._hud_toast_gen == gen and self._hud_toast_id == nid:
+                                self._hud_toast_id = 0
                     else:
                         self._record_hud_failure()
-                with self._hud_cv:
-                    if slot == "main" and self._hud_main_gen == gen and self._hud_main_id == nid:
-                        self._hud_main_id = 0
-                    elif slot == "toast" and self._hud_toast_gen == gen and self._hud_toast_id == nid:
-                        self._hud_toast_id = 0
                 continue
 
             if notify_item is None:
@@ -2654,6 +2653,7 @@ class LinuxPlatform:
                         if eff_id > 0:
                             self._hud_main_id = eff_id
                     elif eff_id > 0:
+                        self._hud_main_id = eff_id
                         self._hud_pending_closes.append(("main", self._hud_main_gen, eff_id))
                 else:
                     if self._hud_toast_gen == gen:
@@ -2664,6 +2664,7 @@ class LinuxPlatform:
                         if eff_id > 0:
                             self._hud_toast_id = eff_id
                     elif eff_id > 0:
+                        self._hud_toast_id = eff_id
                         self._hud_pending_closes.append(("toast", self._hud_toast_gen, eff_id))
             if late_close_id > 0 and time.monotonic() >= self._hud_backoff_until:
                 self._run_gdbus_close(late_close_id, timeout_sec=min(HUD_CLOSE_TIMEOUT_SEC, 0.3))
@@ -2759,14 +2760,13 @@ class LinuxPlatform:
             self._hud_pending_closes.clear()
             self._hud_closed_done = True
 
-        if time.monotonic() >= self._hud_backoff_until:
-            for nid in close_ids:
-                if deadline is not None and time.monotonic() >= deadline:
-                    break
-                close_to = min(HUD_CLOSE_TIMEOUT_SEC, 0.3)
-                if deadline is not None:
-                    close_to = min(close_to, max(0.05, deadline - time.monotonic()))
-                self._run_gdbus_close(nid, timeout_sec=close_to)
+        for nid in close_ids:
+            if deadline is not None and time.monotonic() >= deadline:
+                break
+            close_to = min(HUD_CLOSE_TIMEOUT_SEC, 0.3)
+            if deadline is not None:
+                close_to = min(close_to, max(0.05, deadline - time.monotonic()))
+            self._run_gdbus_close(nid, timeout_sec=close_to)
 
         cur = threading.current_thread()
         for th in list(self._bg_threads):

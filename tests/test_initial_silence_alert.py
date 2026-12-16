@@ -113,6 +113,19 @@ class TestInitialSilenceHudCopy(unittest.TestCase):
         self.assertIn("INITIAL_SILENCE_ALL_ZERO_HUD_COPY", hud_mod.__all__)
         self.assertIn("INITIAL_SILENCE_LOW_LEVEL_HUD_COPY", hud_mod.__all__)
         self.assertIn("format_initial_silence_hud_text", hud_mod.__all__)
+        self.assertEqual(hud_mod.hud_layer_for_state("initial_silence"), "toast")
+        self.assertTrue(hud_mod.is_toast_hud_state("initial_silence"))
+        self.assertEqual(hud_mod.default_hud_duration_ms("initial_silence"), 0)
+        self.assertEqual(hud_mod.default_hud_duration_ms(" INITIAL_SILENCE "), 0)
+        self.assertEqual(hud_mod.default_hud_duration_ms("mic_no_stream"), 2600)
+        self.assertEqual(
+            hud_mod.format_hud_text("initial_silence", "zh"),
+            INITIAL_SILENCE_LOW_LEVEL_HUD_COPY[0],
+        )
+        self.assertEqual(
+            hud_mod.format_hud_text("initial_silence", "en"),
+            INITIAL_SILENCE_LOW_LEVEL_HUD_COPY[1],
+        )
         self.assertEqual(
             format_initial_silence_hud_text("all_zero", lang="zh"),
             INITIAL_SILENCE_ALL_ZERO_HUD_COPY[0],
@@ -762,27 +775,28 @@ class TestDaemonInitialSilenceHud(unittest.TestCase):
                 plat.silence_cb(seq1, "unknown_state")
                 self.assertEqual(plat.hud_calls, [])
 
-                # Active recording receives all_zero -> shows mic_no_stream toast with custom text
+                # Active recording receives all_zero -> shows persistent initial_silence toast with custom text
                 plat.silence_cb(seq1, "all_zero")
                 self.assertEqual(len(plat.hud_calls), 1)
                 st, kw = plat.hud_calls[0]
-                self.assertEqual(st, "mic_no_stream")
+                self.assertEqual(st, "initial_silence")
                 self.assertEqual(kw["text"], INITIAL_SILENCE_ALL_ZERO_HUD_COPY[0])
-                self.assertEqual(kw["duration_ms"], 6000)
+                self.assertNotIn("duration_ms", kw)
                 self.assertEqual(kw["layer"], "toast")
                 self.assertIs(kw["clear_main"], False)
 
                 # Speech resumes -> hides toast exactly once
                 plat.silence_cb(seq1, "active")
                 plat.silence_cb(seq1, "active")
-                self.assertEqual([c[0] for c in plat.hud_calls], ["mic_no_stream", "hide_toast"])
+                self.assertEqual([c[0] for c in plat.hud_calls], ["initial_silence", "hide_toast"])
 
                 # Show low_level toast, then an unrelated toast arrives (audio_recovered) ->
                 # subsequent "active" or stop MUST NOT emit hide_toast and clobber audio_recovered!
                 plat.hud_calls.clear()
                 plat.silence_cb(seq1, "low_level")
-                self.assertEqual(plat.hud_calls[0][0], "mic_no_stream")
+                self.assertEqual(plat.hud_calls[0][0], "initial_silence")
                 self.assertEqual(plat.hud_calls[0][1]["text"], INITIAL_SILENCE_LOW_LEVEL_HUD_COPY[0])
+                self.assertNotIn("duration_ms", plat.hud_calls[0][1])
 
                 daemon._hud("audio_recovered", clear_main=False)
                 plat.silence_cb(seq1, "active")
@@ -843,14 +857,49 @@ class TestDaemonInitialSilenceHud(unittest.TestCase):
                 daemon._on_recorder_lost(seq_id=seq5)
                 self.assertIn("hide_toast", [c[0] for c in plat.hud_calls])
 
-                # 5) Daemon close() / shutdown dismisses active silence toast
+                # 5) Max-duration auto-stop dismisses active persistent silence toast
                 daemon._recorder_lost_ts = -1e9
+                r_max = daemon.handle_trigger("toggle")
+                self.assertTrue(r_max["ok"], f"expected start ok, got {r_max}")
+                seq_max = int(r_max["seq_id"])
+                plat.hud_calls.clear()
+                plat.silence_cb(seq_max, "all_zero")
+                self.assertEqual(plat.hud_calls[0][0], "initial_silence")
+                daemon._on_max_duration_timeout(seq_max)
+                self.assertIn("hide_toast", [c[0] for c in plat.hud_calls])
+                drain_dl = time.monotonic() + 2.0
+                while time.monotonic() < drain_dl and daemon.last_result.get("seq_id") != seq_max:
+                    time.sleep(0.005)
+                self.assertEqual(daemon.last_result.get("seq_id"), seq_max)
+                with daemon._hud_lock:
+                    pass
+
+                # 6) PTT shim disconnect auto-stop dismisses active persistent silence toast
+                daemon._auto_stop_ts = -1e9
+                r_ptt = daemon.handle_trigger("ptt_start", from_hotkey=True, shim_instance_id=77)
+                self.assertTrue(r_ptt["ok"], f"expected ptt_start ok, got {r_ptt}")
+                seq_ptt = int(r_ptt["seq_id"])
+                plat.hud_calls.clear()
+                plat.silence_cb(seq_ptt, "low_level")
+                self.assertEqual(plat.hud_calls[0][0], "initial_silence")
+                daemon._handle_shim_disconnected({"_shim_instance_id": 77}, wait=True)
+                self.assertIn("hide_toast", [c[0] for c in plat.hud_calls])
+                drain_dl = time.monotonic() + 2.0
+                while time.monotonic() < drain_dl and daemon.last_result.get("seq_id") != seq_ptt:
+                    time.sleep(0.005)
+                self.assertEqual(daemon.last_result.get("seq_id"), seq_ptt)
+                with daemon._hud_lock:
+                    pass
+
+                # 7) Daemon close() / shutdown dismisses active silence toast
+                daemon._recorder_lost_ts = -1e9
+                daemon._auto_stop_ts = -1e9
                 r6 = daemon.handle_trigger("toggle")
                 self.assertTrue(r6["ok"], f"expected start ok, got {r6}")
                 seq6 = int(r6["seq_id"])
                 plat.hud_calls.clear()
                 plat.silence_cb(seq6, "low_level")
-                self.assertEqual(plat.hud_calls[0][0], "mic_no_stream")
+                self.assertEqual(plat.hud_calls[0][0], "initial_silence")
             finally:
                 daemon.close()
             self.assertIn("hide_toast", [c[0] for c in plat.hud_calls])
@@ -863,18 +912,18 @@ class TestDaemonInitialSilenceHud(unittest.TestCase):
                 seq1 = int(daemon.handle_trigger("toggle")["seq_id"])
                 plat.hud_calls.clear()
                 plat.silence_cb(seq1, "all_zero")
-                self.assertEqual(plat.hud_calls[0][0], "mic_no_stream")
+                self.assertEqual(plat.hud_calls[0][0], "initial_silence")
 
                 # Brief recovery (gap_ms < 250) skips audio_recovered toast AND dismisses stale silence toast
                 daemon._on_recorder_recovered(gap_ms=80, seq_id=seq1)
-                self.assertEqual([c[0] for c in plat.hud_calls], ["mic_no_stream", "hide_toast"])
+                self.assertEqual([c[0] for c in plat.hud_calls], ["initial_silence", "hide_toast"])
 
                 # If another toast (copied) already preempted the silence toast, brief recovery must NOT hide it
                 plat.hud_calls.clear()
                 plat.silence_cb(seq1, "low_level")
                 daemon._hud("copied", text="copied", layer="toast", clear_main=False)
                 daemon._on_recorder_recovered(gap_ms=50, seq_id=seq1)
-                self.assertEqual([c[0] for c in plat.hud_calls], ["mic_no_stream", "copied"])
+                self.assertEqual([c[0] for c in plat.hud_calls], ["initial_silence", "copied"])
             finally:
                 daemon.close()
 
@@ -896,9 +945,9 @@ class TestDaemonInitialSilenceHud(unittest.TestCase):
                 seq1 = int(res["seq_id"])
                 states = [c[0] for c in plat.hud_calls]
                 self.assertIn("recording", states)
-                self.assertIn("mic_no_stream", states)
+                self.assertIn("initial_silence", states)
                 # Toast must be emitted AFTER main recording HUD (not wiped by clear_toast_on_main_enter!)
-                self.assertGreater(states.index("mic_no_stream"), states.index("recording"))
+                self.assertGreater(states.index("initial_silence"), states.index("recording"))
                 # Subsequent active hides it cleanly
                 plat.hud_calls.clear()
                 plat.silence_cb(seq1, "active")
@@ -916,7 +965,7 @@ class TestDaemonInitialSilenceHud(unittest.TestCase):
                 plat.start_recording = _start_with_early_silence_then_active
                 res2 = daemon.handle_trigger("toggle")
                 self.assertTrue(res2["ok"])
-                self.assertNotIn("mic_no_stream", [c[0] for c in plat.hud_calls])
+                self.assertNotIn("initial_silence", [c[0] for c in plat.hud_calls])
                 daemon.handle_cancel(silent_hud=True)
             finally:
                 daemon.close()

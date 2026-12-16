@@ -1409,6 +1409,299 @@ class TestLinuxHudAndBeep(unittest.TestCase):
         finally:
             plat2.close()
 
+    def test_initial_silence_toast_persists_with_zero_expire_and_closes_or_replaces_in_place(self) -> None:
+        events: list[tuple[str, object]] = []
+        step_evt = threading.Event()
+        next_id = iter([301, 301, 302])
+
+        def fake_notify(*, replaces_id: int, summary: str, expire_ms: int) -> tuple[bool, int | None]:
+            nid = next(next_id, 302)
+            events.append(("notify", (replaces_id, summary, expire_ms, nid)))
+            step_evt.set()
+            return True, nid
+
+        def fake_close(notify_id: int, *, timeout_sec: float = 0.5) -> bool:
+            del timeout_sec
+            events.append(("close", notify_id))
+            step_evt.set()
+            return True
+
+        plat = platform_linux.LinuxPlatform(Config(), env=_WAYLAND_ENV)
+        with (
+            mock.patch.object(plat, "_run_gdbus_notify", side_effect=fake_notify),
+            mock.patch.object(plat, "_run_gdbus_close", side_effect=fake_close),
+            mock.patch("agent_voice_input.platform_linux.HUD_MIN_INTERVAL_SEC", 0.0),
+        ):
+            try:
+                # 1) initial_silence toast emits expire_ms=0 and schedules NO auto-close timer
+                step_evt.clear()
+                plat.hud(
+                    "initial_silence",
+                    text="! No mic signal — check mute/device",
+                    layer="toast",
+                    clear_main=False,
+                )
+                self.assertTrue(step_evt.wait(timeout=2.0))
+                # Wait briefly for worker to finish post-notify state update
+                dl = time.monotonic() + 1.0
+                while time.monotonic() < dl:
+                    with plat._hud_cv:
+                        if plat._hud_toast_id == 301:
+                            break
+                    time.sleep(0.005)
+                with plat._hud_cv:
+                    self.assertEqual(plat._hud_toast_id, 301)
+                    self.assertNotIn("toast", plat._hud_timers)
+                self.assertEqual(
+                    events[-1],
+                    ("notify", (0, "! No mic signal — check mute/device", 0, 301)),
+                )
+
+                # 2) Other toast (mic_no_stream) replaces in-place with replaces_id=301 and keeps 2600ms auto-hide
+                step_evt.clear()
+                plat.hud("mic_no_stream", clear_main=False)
+                self.assertTrue(step_evt.wait(timeout=2.0))
+                dl = time.monotonic() + 1.0
+                while time.monotonic() < dl:
+                    with plat._hud_cv:
+                        if "toast" in plat._hud_timers:
+                            break
+                    time.sleep(0.005)
+                with plat._hud_cv:
+                    self.assertIn("toast", plat._hud_timers)
+                kind, payload = events[-1]
+                self.assertEqual(kind, "notify")
+                self.assertEqual(payload[0], 301)
+                self.assertEqual(payload[2], 2600)
+
+                # 3) Re-emitting initial_silence cancels prior toast auto-close timer and hide_toast closes it via CloseNotification
+                step_evt.clear()
+                plat.hud("initial_silence", text="! No speech detected yet — check mic", layer="toast", clear_main=False)
+                self.assertTrue(step_evt.wait(timeout=2.0))
+                dl = time.monotonic() + 1.0
+                while time.monotonic() < dl:
+                    with plat._hud_cv:
+                        if plat._hud_toast_id == 302:
+                            break
+                    time.sleep(0.005)
+                with plat._hud_cv:
+                    self.assertNotIn("toast", plat._hud_timers)
+                self.assertEqual(events[-1][1][2], 0)
+
+                step_evt.clear()
+                plat.hud("hide_toast")
+                self.assertTrue(step_evt.wait(timeout=2.0))
+                self.assertEqual(events[-1], ("close", 302))
+            finally:
+                plat.close()
+
+    def test_initial_silence_toast_preserves_id_when_close_fails_or_hits_backoff(self) -> None:
+        real_monotonic = time.monotonic
+        clock = [1000.0]
+        events: list[tuple[str, object]] = []
+        notify_evt = threading.Event()
+        close_evt = threading.Event()
+        close_backoff_checked = threading.Event()
+        arm_backoff_check = [False]
+        close_should_succeed = [False]
+
+        def fake_monotonic() -> float:
+            val = clock[0]
+            if arm_backoff_check[0]:
+                arm_backoff_check[0] = False
+                close_backoff_checked.set()
+            return val
+
+        def fake_notify(*, replaces_id: int, summary: str, expire_ms: int) -> tuple[bool, int | None]:
+            nid = 401 if replaces_id == 0 else replaces_id
+            events.append(("notify", (replaces_id, summary, expire_ms, nid)))
+            notify_evt.set()
+            return True, nid
+
+        def fake_close(notify_id: int, *, timeout_sec: float = 0.5) -> bool:
+            del timeout_sec
+            events.append(("close", (notify_id, close_should_succeed[0])))
+            close_evt.set()
+            return close_should_succeed[0]
+
+        plat = platform_linux.LinuxPlatform(Config(), env=_WAYLAND_ENV)
+
+        def _wait_hud_cond(pred) -> bool:
+            dl = real_monotonic() + 2.0
+            while real_monotonic() < dl:
+                with plat._hud_cv:
+                    if pred():
+                        return True
+                time.sleep(0.005)
+            with plat._hud_cv:
+                return bool(pred())
+
+        with (
+            mock.patch("agent_voice_input.platform_linux.time.monotonic", side_effect=fake_monotonic),
+            mock.patch.object(plat, "_run_gdbus_notify", side_effect=fake_notify),
+            mock.patch.object(plat, "_run_gdbus_close", side_effect=fake_close),
+            mock.patch("agent_voice_input.platform_linux.HUD_MIN_INTERVAL_SEC", 0.0),
+        ):
+            try:
+                # 1) Emit persistent initial_silence toast -> id 401
+                notify_evt.clear()
+                plat.hud(
+                    "initial_silence",
+                    text="! No mic signal — check mute/device",
+                    layer="toast",
+                    clear_main=False,
+                )
+                self.assertTrue(notify_evt.wait(timeout=2.0))
+                self.assertTrue(_wait_hud_cond(lambda: plat._hud_toast_id == 401))
+
+                # 2) CloseNotification fails -> enters backoff and MUST keep _hud_toast_id=401
+                close_should_succeed[0] = False
+                close_evt.clear()
+                plat.hud("hide_toast")
+                self.assertTrue(close_evt.wait(timeout=2.0))
+                self.assertTrue(_wait_hud_cond(lambda: plat._hud_backoff_until > 1000.0))
+                with plat._hud_cv:
+                    self.assertEqual(plat._hud_toast_id, 401)
+                    backoff_until = plat._hud_backoff_until
+
+                # 3) CloseNotification during active backoff -> skipped and MUST keep _hud_toast_id=401
+                clock[0] = backoff_until - 1.0
+                close_evt.clear()
+                close_backoff_checked.clear()
+                arm_backoff_check[0] = True
+                plat.hud("hide_toast")
+                self.assertTrue(close_backoff_checked.wait(timeout=2.0))
+                self.assertTrue(_wait_hud_cond(lambda: not plat._hud_pending_closes))
+                with plat._hud_cv:
+                    self.assertEqual(plat._hud_toast_id, 401)
+                self.assertEqual(len([e for e in events if e[0] == "close"]), 1)
+
+                # 4) Once backoff expires, new toast still replaces id 401 in place (no orphan notification)
+                clock[0] = backoff_until + 1.0
+                notify_evt.clear()
+                plat.hud("mic_no_stream", clear_main=False)
+                self.assertTrue(notify_evt.wait(timeout=2.0))
+                kind, payload = events[-1]
+                self.assertEqual(kind, "notify")
+                self.assertEqual(payload[0], 401)
+            finally:
+                close_should_succeed[0] = True
+                plat.close()
+
+    def test_hud_close_still_closes_known_persistent_ids_during_backoff(self) -> None:
+        notify_evt = threading.Event()
+        closed_calls: list[tuple[int, float]] = []
+
+        def fake_notify(*, replaces_id: int, summary: str, expire_ms: int) -> tuple[bool, int | None]:
+            del replaces_id, summary, expire_ms
+            notify_evt.set()
+            return True, 501
+
+        def fake_close(notify_id: int, *, timeout_sec: float = 0.5) -> bool:
+            closed_calls.append((notify_id, timeout_sec))
+            return True
+
+        plat = platform_linux.LinuxPlatform(Config(), env=_WAYLAND_ENV)
+        closed = False
+        with (
+            mock.patch.object(plat, "_run_gdbus_notify", side_effect=fake_notify),
+            mock.patch.object(plat, "_run_gdbus_close", side_effect=fake_close),
+            mock.patch("agent_voice_input.platform_linux.HUD_MIN_INTERVAL_SEC", 0.0),
+        ):
+            try:
+                plat.hud(
+                    "initial_silence",
+                    text="! No mic signal — check mute/device",
+                    layer="toast",
+                    clear_main=False,
+                )
+                self.assertTrue(notify_evt.wait(timeout=2.0))
+                dl = time.monotonic() + 2.0
+                while time.monotonic() < dl:
+                    with plat._hud_cv:
+                        if plat._hud_toast_id == 501:
+                            break
+                    time.sleep(0.005)
+                with plat._hud_cv:
+                    self.assertEqual(plat._hud_toast_id, 501)
+
+                # Enter HUD backoff before teardown
+                plat._record_hud_failure()
+                self.assertGreater(plat._hud_backoff_until, time.monotonic())
+
+                plat.close(deadline=time.monotonic() + 2.0)
+                closed = True
+            finally:
+                if not closed:
+                    plat.close()
+
+        self.assertEqual(len(closed_calls), 1)
+        nid, to_sec = closed_calls[0]
+        self.assertEqual(nid, 501)
+        self.assertGreater(to_sec, 0.0)
+        self.assertLessEqual(to_sec, min(platform_linux.HUD_CLOSE_TIMEOUT_SEC, 0.3))
+
+    def test_inflight_notify_after_hide_toast_registers_id_and_closes_on_teardown_even_after_backoff(self) -> None:
+        notify_entered = threading.Event()
+        allow_notify_return = threading.Event()
+        close_attempted = threading.Event()
+        close_calls: list[int] = []
+        close_should_succeed = [False]
+
+        def fake_notify(*, replaces_id: int, summary: str, expire_ms: int) -> tuple[bool, int | None]:
+            del replaces_id, summary, expire_ms
+            notify_entered.set()
+            allow_notify_return.wait(timeout=2.0)
+            return True, 601
+
+        def fake_close(notify_id: int, *, timeout_sec: float = 0.5) -> bool:
+            del timeout_sec
+            close_calls.append(notify_id)
+            close_attempted.set()
+            return close_should_succeed[0]
+
+        plat = platform_linux.LinuxPlatform(Config(), env=_WAYLAND_ENV)
+        closed = False
+        with (
+            mock.patch.object(plat, "_run_gdbus_notify", side_effect=fake_notify),
+            mock.patch.object(plat, "_run_gdbus_close", side_effect=fake_close),
+            mock.patch("agent_voice_input.platform_linux.HUD_MIN_INTERVAL_SEC", 0.0),
+        ):
+            try:
+                plat.hud(
+                    "initial_silence",
+                    text="! No mic signal — check mute/device",
+                    layer="toast",
+                    clear_main=False,
+                )
+                self.assertTrue(notify_entered.wait(timeout=2.0))
+
+                # hide_toast advances _hud_toast_gen while Notify is still in flight
+                plat.hud("hide_toast")
+                allow_notify_return.set()
+
+                # Pending close runs and fails -> enters backoff, yet _hud_toast_id keeps 601
+                self.assertTrue(close_attempted.wait(timeout=2.0))
+                dl = time.monotonic() + 2.0
+                while time.monotonic() < dl:
+                    with plat._hud_cv:
+                        if plat._hud_backoff_until > 0.0 and plat._hud_toast_id == 601:
+                            break
+                    time.sleep(0.005)
+                with plat._hud_cv:
+                    self.assertEqual(plat._hud_toast_id, 601)
+                    self.assertGreater(plat._hud_backoff_until, time.monotonic())
+
+                close_should_succeed[0] = True
+                plat.close(deadline=time.monotonic() + 2.0)
+                closed = True
+            finally:
+                allow_notify_return.set()
+                if not closed:
+                    plat.close()
+
+        self.assertEqual(close_calls, [601, 601])
+
     def test_beep_uses_pacat_or_pw_cat_and_silently_skips_when_disabled_or_missing(self) -> None:
         cfg = Config()
         cfg.audio.beep = True

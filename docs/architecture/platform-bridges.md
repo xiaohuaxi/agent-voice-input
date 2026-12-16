@@ -60,7 +60,7 @@ Bridge protocols, OS-specific capture/hotkey/HUD implementations, clipboard inva
 | `WindowProbe.swift` | `CGWindowList` window ID, AX metadata, and Claude Desktop WebArea title/URL probe. |
 | `ClipboardGuard.swift` | Main-thread `PasteboardGuard` + isolated `--pasteboard-worker` subprocess. |
 | `AudioMonitor.swift` | CoreAudio input enumeration, alive/permission checks, `audio_devices_changed` events. |
-| `HudPanel.swift`, `HudLayout.swift`, `SelfCheck.swift` | Non-activating dual-slot floating pill UI, layout solver, headless self-check suite. |
+| `HudPanel.swift`, `HudLayout.swift`, `SelfCheck.swift` | Non-activating dual-slot floating pill UI, layout solver (including persistent static `initial_silence` amber toast with `autoHideMs = 0`, leaving `mic_no_stream` at `2600ms`), headless self-check suite. |
 
 - **`PasteboardGuard` Invariants**:
   - All `NSPasteboard` writes and restore timers stay strictly on `DispatchQueue.main`.
@@ -96,7 +96,7 @@ Bridge protocols, OS-specific capture/hotkey/HUD implementations, clipboard inva
 | `HotkeyEngine.cs` | Windows tap-toggle / PTT / hold-cancel FSM and paste-blocking key state checks. |
 | `WasapiRecorder.cs` | WASAPI 16 kHz capture, automatic device recovery, initial-silence detector, `rec_gen` gating. |
 | `ClipboardGuard.cs` | Hung-owner guard (`IsHungAppWindow`), `<= 10 MiB` snapshot, transient markers (`AgentVoiceInputTransient`, `CanIncludeInClipboardHistory=0`, `CanUploadToCloudClipboard=0`), `250ms` restore (<=3 retries at `60ms`) gated on `GetClipboardSequenceNumber()` + token match. |
-| `HudPill.cs`, `SelfCheck.cs` | Per-monitor DPI-aware WinForms floating HUD pill; headless FSM/layout/clipboard self-check suite. |
+| `HudPill.cs`, `SelfCheck.cs` | Per-monitor DPI-aware WinForms floating HUD pill (including persistent static `initial_silence` amber toast with `autoHideMs = 0`, leaving `mic_no_stream` at `2600ms`); headless FSM/layout/clipboard self-check suite. |
 
 ## 4. Native Linux Desktop (`platform_linux.py`, `linux_env.py`, `linux_hotkeys*.py`)
 
@@ -114,7 +114,7 @@ Bridge protocols, OS-specific capture/hotkey/HUD implementations, clipboard inva
      - Backs up clipboard (`image/png <= 16 MiB` or `UTF8_STRING <= 1 MiB`), passes `_confirm_commit()`, writes clipboard, re-verifies title & XID before `xdotool key`.
      - Settles `150ms` and restores only if `>= 500ms` remains and clipboard still equals speech.
   4. Wayland non-tmux (or unsupported terminal / missing tools) -> fail-closed persistent `wl-copy` (`manual_paste`). Wayland blocks non-`all` desktop `hotkey.scope` unless triggered via `tmux`.
-- **HUD & Beep**: Async dual-slot `gdbus` `org.freedesktop.Notifications` worker (`250ms` min interval, `5s`..`60s` backoff on error/throttling); synthesized PCM beep via `pacat` / `pw-cat`.
+- **HUD & Beep**: Async dual-slot `gdbus` `org.freedesktop.Notifications` worker (`250ms` min interval, `5s`..`60s` backoff on error/throttling; persistent `initial_silence` toast uses `expire_ms = 0` and closes via `CloseNotification` on `hide_toast` or in-place `replaces_id` toast overwrite); synthesized PCM beep via `pacat` / `pw-cat`.
 
 ## 5. Cross-Platform Delivery & Clipboard Invariants
 

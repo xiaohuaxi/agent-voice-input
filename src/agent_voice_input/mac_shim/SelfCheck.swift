@@ -431,7 +431,7 @@ private func runHudLayoutSelfCheck() throws -> Int {
     ]
     let mainStates = ["recognizing", "processing", "refining", "done", "copied"]
     let toastStates = [
-        "cancelled", "empty", "no_mic", "mic_unavailable", "mic_no_stream",
+        "cancelled", "empty", "no_mic", "mic_unavailable", "initial_silence", "mic_no_stream",
         "mic_permission", "mic_disconnected", "audio_recovered", "paste_failed", "error",
     ]
 
@@ -624,7 +624,7 @@ private func runHudLayoutSelfCheck() throws -> Int {
     defer { ctrl.close() }
     ctrl.update(state: "recording", customText: "", durationMs: 0, bgCount: 2)
     try assertLayout(ctrl.debugMainVisible && ctrl.debugMainBgCount == 2 && !ctrl.debugToastVisible && ctrl.debugToastSlotCount == 0, "slot init recording bg=2")
-    for (idx, (tst, expMs)) in [("mic_no_stream", 2600), ("copied", 5000), ("cancelled", 1600), ("audio_recovered", 2400)].enumerated() {
+    for (idx, (tst, expMs)) in [("initial_silence", 0), ("mic_no_stream", 2600), ("copied", 5000), ("cancelled", 1600), ("audio_recovered", 2400)].enumerated() {
         ctrl.update(state: tst, customText: "", durationMs: 0, layer: "toast", clearMain: false)
         try assertLayout(
             ctrl.debugToastSlotCount == 1
@@ -644,8 +644,12 @@ private func runHudLayoutSelfCheck() throws -> Int {
     try assertLayout(!ctrl.debugMainVisible && ctrl.debugMainBgCount == 0 && ctrl.debugToastVisible && ctrl.debugToastSlotCount == 1, "slot clearMain hides main keeps toast")
     ctrl.update(state: "hide_toast", customText: "", durationMs: 0)
     try assertLayout(!ctrl.debugMainVisible && !ctrl.debugToastVisible && ctrl.debugToastSlotCount == 1, "slot hide_toast clears toast")
+    ctrl.update(state: "initial_silence", customText: "", durationMs: 0, layer: "toast", clearMain: false)
+    try assertLayout(ctrl.debugToastVisible && ctrl.debugToastLastAutoHideMs == 0 && ctrl.debugToastSlotCount == 1, "slot re-show persistent initial_silence reuses single slot")
+    ctrl.update(state: "hide_toast", customText: "", durationMs: 0)
+    try assertLayout(!ctrl.debugToastVisible && ctrl.debugToastSlotCount == 1, "slot hide_toast clears persistent initial_silence")
     ctrl.update(state: "mic_no_stream", customText: "", durationMs: 0, layer: "toast", clearMain: false)
-    try assertLayout(ctrl.debugToastVisible && ctrl.debugToastSlotCount == 1, "slot re-show toast reuses single slot")
+    try assertLayout(ctrl.debugToastVisible && ctrl.debugToastLastAutoHideMs == 2600 && ctrl.debugToastSlotCount == 1, "slot re-show toast reuses single slot")
     ctrl.update(state: "recording", customText: "", durationMs: 0, clearToast: nil, bgCount: 0)
     try assertLayout(ctrl.debugMainVisible && !ctrl.debugToastVisible, "slot fresh recording default clearToast clears toast")
 
@@ -1060,6 +1064,7 @@ func runSelfCheck() -> Int32 {
         try check(stripLeadingHudSymbol("✕ 无可用麦克风") == "无可用麦克风", "stripLeadingHudSymbol cross")
 
         let stBusy = resolveHudVisualStyle(state: "mic_unavailable", zh: true)
+        let stInitSilence = resolveHudVisualStyle(state: "initial_silence", zh: true)
         let stNoStream = resolveHudVisualStyle(state: "mic_no_stream", zh: true)
         let stRecov = resolveHudVisualStyle(state: "audio_recovered", zh: true)
         let stEmpty = resolveHudVisualStyle(state: "empty", zh: true)
@@ -1071,6 +1076,18 @@ func runSelfCheck() -> Int32 {
         let stCopiedMain = resolveHudVisualStyle(state: "copied", zh: true)
         let stCopiedToast = resolveHudVisualStyle(state: "copied", explicitLayer: "toast", zh: true)
         try check(stBusy.layer == "toast" && stBusy.iconKind == "warning" && stBusy.borderWidth == 1.0, "style mic_unavailable")
+        try check(
+            stInitSilence.layer == "toast"
+                && stInitSilence.iconKind == "warning"
+                && stInitSilence.autoHideMs == 0
+                && stInitSilence.bg == stNoStream.bg
+                && stInitSilence.border == stNoStream.border
+                && stInitSilence.icon == stNoStream.icon
+                && stInitSilence.mainText == stNoStream.mainText
+                && stInitSilence.hintText == stNoStream.hintText
+                && stInitSilence.defaultText == "! 尚未检测到声音，请确认麦克风",
+            "style initial_silence"
+        )
         try check(
             stNoStream.layer == "toast"
                 && stNoStream.iconKind == "warning"

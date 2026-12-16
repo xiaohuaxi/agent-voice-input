@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Changed
+- **Persistent static initial silence alert across macOS, WSL2, and Linux**: Added a dedicated persistent `initial_silence` toast HUD state (`autoHideMs = 0` on macOS/Windows shims, `expire_ms = 0` with `CloseNotification` on Linux, reusing amber warning styling while preserving `mic_no_stream`'s `2600ms` auto-hide contract) so initial recording silence warnings stay visible until speech is detected, recording stops/cancels/disconnects/times out/recovers/shuts down, or another toast replaces the single toast slot in place.
 - **macOS Ghostty direct delivery switched to JXA UTF-8 `stdin`**: Switched both immediate and deferred macOS Ghostty direct injection (`_GHOSTTY_INPUT_SCRIPT`) from AppleScript `argv` arguments to JXA (`osascript -l JavaScript`) reading UTF-8 `stdin`, preventing dictated text from briefly appearing in process command-line arguments or environment variables while preserving all focus/permission guards with no `argv` fallback.
 - **Calibrated `DELIVER_STALL` diagnostic threshold to `600ms`**: Raised the cross-platform `DELIVER_STALL` flag threshold in `diagnose` from `350ms` to `600ms` to eliminate false positives on normal macOS Ghostty direct-delivery tails while retaining sensitivity to genuine delivery stalls.
 
