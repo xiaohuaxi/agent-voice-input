@@ -210,6 +210,7 @@ def _run_wav_or_live(
         if (wav_file is not None and dry_run and (title is not None or is_native_linux))
         else create_platform(cfg, env=env)
     )
+    clip_restore_deadline: float = 0.0
     try:
         if plat is None:
             win = ForegroundWindow(0, "", title or "")
@@ -267,6 +268,28 @@ def _run_wav_or_live(
                 )
             append_diag_record(rt_dir, err_rec)
             raise
+        if (
+            plat is not None
+            and not dry_run
+            and res.paste is not None
+            and res.paste.used_clipboard_paste
+        ):
+            raw_restore_sec = getattr(plat, "async_clipboard_restore_sec", 0.0)
+            if (
+                isinstance(raw_restore_sec, (int, float))
+                and not isinstance(raw_restore_sec, bool)
+                and raw_restore_sec > 0.0
+            ):
+                now_mono = time.monotonic()
+                raw_paste_ts = getattr(plat, "_last_clipboard_paste_mono", None)
+                base_ts = (
+                    float(raw_paste_ts)
+                    if isinstance(raw_paste_ts, (int, float))
+                    and not isinstance(raw_paste_ts, bool)
+                    and 0.0 < float(raw_paste_ts) <= now_mono
+                    else now_mono
+                )
+                clip_restore_deadline = base_ts + float(raw_restore_sec)
         creds_ok = resolve_credentials(cfg, env)
         summary = build_pipeline_summary(
             res.seq_id,
@@ -348,7 +371,13 @@ def _run_wav_or_live(
         return 0
     finally:
         if plat is not None:
-            plat.close()
+            try:
+                if clip_restore_deadline > 0.0:
+                    rem = clip_restore_deadline - time.monotonic()
+                    if rem > 0.0:
+                        time.sleep(rem)
+            finally:
+                plat.close()
 
 
 def _cmd_once(args: argparse.Namespace, cfg: Config, env: dict[str, str]) -> int:

@@ -54,6 +54,8 @@ WSL_FG_PROBE_BUDGET_SEC: float = 3.0
 WSL_STANDALONE_FG_PROBE_TIMEOUT_SEC: float = 5.0
 WSL_DELIVER_WORK_BUDGET_SEC: float = 8.0
 WSL_DELIVER_FG_RECHECK_BUDGET_SEC: float = 3.0
+# Keep aligned with win_shim/ClipboardGuard.cs ClipRestoreDelayMs (500ms).
+WSL_CLIP_RESTORE_DELAY_SEC: float = 0.5
 WSL_WASAPI_REC_START_TIMEOUT_SEC: float = 8.0
 WSL_PULSE_FFMPEG_STARTUP_TIMEOUT_SEC: float = 6.0
 _WSL_SLOW_START_NOTICE_SEC: float = 2.0
@@ -341,6 +343,8 @@ class WslPlatform(JsonlShimMixin):
     _shim_graceful = False
     _shim_ready_timeout = WSL_SHIM_COLD_TIMEOUT_SEC
     _shim_label = "win_shim"
+    clipboard_paste_settle_sec: float = WSL_CLIP_RESTORE_DELAY_SEC
+    async_clipboard_restore_sec: float = WSL_CLIP_RESTORE_DELAY_SEC
 
     def _host_ui_culture(self) -> str | None:
         # Intentional on WSL2: always pass a string ("" when omitted) so HUD language never falls back to WSL Linux LANG.
@@ -378,6 +382,7 @@ class WslPlatform(JsonlShimMixin):
         self._active_seq_id: int | None = None
         self._winmm_starting = False
         self._winmm_rpc_dispatched = False
+        self._last_clipboard_paste_mono: float = 0.0
         self._rec_writer: Any = None
         self._pending_winmm_lost_reason = ""
         self._pending_winmm_recovered_gaps: list[int] = []
@@ -1421,10 +1426,13 @@ class WslPlatform(JsonlShimMixin):
         clip_ok = bool(res.get("clipboard"))
         reason = str(res.get("reason") or ("ok" if pasted else ("clipboard_only" if clip_ok else "clipboard_failed")))
         fg_proc = str(res.get("fg_process") or "")
+        used_clip_paste = bool(pasted and clip_ok)
+        if used_clip_paste:
+            self._last_clipboard_paste_mono = time.monotonic()
         return PasteOutcome(
             pasted,
             clip_ok,
             reason,
             fg_proc,
-            used_clipboard_paste=bool(pasted and clip_ok),
+            used_clipboard_paste=used_clip_paste,
         )

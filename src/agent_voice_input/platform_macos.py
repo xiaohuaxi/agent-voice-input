@@ -86,6 +86,8 @@ MACOS_PASTE_CLIP_RPC_TIMEOUT_SEC: float = 5.0
 # Post-release delivery work safety net (fg recheck soft cap 3.0s + paste RPC 5.0s = 8.0s).
 MACOS_DELIVER_WORK_BUDGET_SEC: float = 8.0
 MACOS_DELIVER_FG_RECHECK_BUDGET_SEC: float = 3.0
+# Keep aligned with mac_shim/ClipboardGuard.swift defaultRestoreDelayMs (250ms).
+MACOS_CLIP_RESTORE_DELAY_SEC: float = 0.25
 
 
 @dataclass(frozen=True)
@@ -1215,6 +1217,8 @@ class MacOSPlatform(JsonlShimMixin):
     _shim_ready_timeout = 10.0
     _shim_label = "mac_shim"
     _deferred_platform_kind = "macos"
+    clipboard_paste_settle_sec: float = MACOS_CLIP_RESTORE_DELAY_SEC
+    async_clipboard_restore_sec: float = MACOS_CLIP_RESTORE_DELAY_SEC
 
     def __init__(
         self,
@@ -1250,6 +1254,7 @@ class MacOSPlatform(JsonlShimMixin):
         self._mic_auth: str = ""
         self._has_graphic_session: bool | None = None
         self._is_remote_session: bool | None = None
+        self._last_clipboard_paste_mono: float = 0.0
         # Recording lifecycle invariants:
         # - Lock order: NEVER nest _rec_cond and _audio_cache_lock (or run ffmpeg / shim RPC I/O
         #   under either lock). CoreAudio events mirror _audio_event_ver -> _rec_audio_event_ver
@@ -4250,12 +4255,16 @@ class MacOSPlatform(JsonlShimMixin):
             clip_ok = bool(res.get("clipboard"))
             eff_fg_proc = str(res.get("fg_process")) if "fg_process" in res else cur_proc
             if posted_ok:
+                used_clip_paste = bool(posted_ok and clip_ok)
+                if used_clip_paste:
+                    self._last_clipboard_paste_mono = time.monotonic()
+                    self.async_clipboard_restore_sec = MACOS_CLIP_RESTORE_DELAY_SEC
                 return PasteOutcome(
                     True,
                     clip_ok,
                     "ok",
                     eff_fg_proc,
-                    used_clipboard_paste=bool(posted_ok and clip_ok),
+                    used_clipboard_paste=used_clip_paste,
                 )
             if not clip_ok:
                 raw_reason = str(res.get("reason") or "clipboard_failed")
@@ -4721,6 +4730,9 @@ class MacOSPlatform(JsonlShimMixin):
             expected_fg=fg,
         )
         if posted_ok:
+            # Synchronous pbcopy fallback has no mac_shim async restore timer.
+            self._last_clipboard_paste_mono = 0.0
+            self.async_clipboard_restore_sec = 0.0
             return PasteOutcome(True, True, "ok", eff_fg_proc, used_clipboard_paste=True)
         if post_reason in ("shim_paste_unconfirmed", "paste_deadline_exceeded"):
             # RPC timed out / reply lost / paste unconfirmed: NEVER perform a second pbcopy

@@ -156,9 +156,13 @@ public static partial class VoiceWinShim {
     private sealed class MemClipStore : IClipStore {
         public uint Seq = 10u;
         public bool Hung = false;
+        public bool OwnedBySelf = false;
         public int FailNextOpens = 0;
+        public bool FailNextEmpty = false;
+        public bool FailNextSet = false;
         public int OversizeFmt = 0;
         public bool ThrowOnRead = false;
+        public Action OnOpen = null;
         public Action OnRead = null;
         public Action OnEmpty = null;
         public readonly Dictionary<uint, byte[]> Formats = new Dictionary<uint, byte[]>();
@@ -174,7 +178,8 @@ public static partial class VoiceWinShim {
         public uint FormatHtml { get { return 0xC106u; } }
         public uint FormatRtf { get { return 0xC107u; } }
         public bool IsOwnerHung() { return Hung; }
-        public bool Open() { if (FailNextOpens > 0) { FailNextOpens--; return false; } return true; }
+        public bool IsOwnedBySelf() { return OwnedBySelf; }
+        public bool Open() { if (FailNextOpens > 0) { FailNextOpens--; return false; } if (OnOpen != null) OnOpen(); return true; }
         public void Close() { }
         public bool IsEmptyWhenOpen() { return Formats.Count == 0; }
         public bool HasFormatWhenOpen(uint fmt) { return Formats.ContainsKey(fmt); }
@@ -190,8 +195,16 @@ public static partial class VoiceWinShim {
             Buffer.BlockCopy(src, 0, data, 0, src.Length);
             return ClipReadStatus.Ok;
         }
-        public bool EmptyWhenOpen() { if (OnEmpty != null) OnEmpty(); Formats.Clear(); Seq++; return true; }
+        public bool EmptyWhenOpen() {
+            if (FailNextEmpty) { FailNextEmpty = false; return false; }
+            if (OnEmpty != null) OnEmpty();
+            Formats.Clear();
+            OwnedBySelf = true;
+            Seq++;
+            return true;
+        }
         public bool SetFormatBytesWhenOpen(uint fmt, byte[] data) {
+            if (FailNextSet) { FailNextSet = false; return false; }
             byte[] cp = new byte[data.Length];
             Buffer.BlockCopy(data, 0, cp, 0, data.Length);
             Formats[fmt] = cp;
@@ -200,6 +213,7 @@ public static partial class VoiceWinShim {
         public void SimulateUserCopy(uint fmt, byte[] data) {
             Formats.Clear();
             SetFormatBytesWhenOpen(fmt, data);
+            OwnedBySelf = false;
             Seq++;
         }
     }
@@ -216,13 +230,21 @@ public static partial class VoiceWinShim {
         mem.Formats[mem.FormatPng] = png0;
         mem.Formats[CF_UNICODETEXT] = EncodeUnicodeClipBytes("orig_caption");
 
-        // 1. Rapid-fire #1 + #2 (and transient lock retry during flush) preserves original PNG + text
-        if (!WriteClipTextCore(st, mem, "voice_one", true, armFn, stopFn)) throw new InvalidOperationException("step1 write failed");
+        // 1. Rapid-fire #1 + #2 (and transient lock retry during flush) preserves original PNG + text;
+        // transient write does NOT auto-arm timer until explicit ArmPendingClipRestoreCore().
+        if (!WriteClipTextCore(st, mem, "voice_one", true, stopFn)) throw new InvalidOperationException("step1 write failed");
+        if (armed != 0) throw new InvalidOperationException("step1 transient write must not auto-arm timer");
+        if (!IsCurrentTransientClipOwnedCore(st, mem)) throw new InvalidOperationException("step1 transient ownership missing");
+        ArmPendingClipRestoreCore(st, armFn);
+        if (armed != 1) throw new InvalidOperationException("step1 explicit arm failed");
         if (!st.RestorePending || !mem.Formats.ContainsKey(mem.FormatExcludeMonitor) || !mem.Formats.ContainsKey(mem.FormatCanHistory) || !mem.Formats.ContainsKey(mem.FormatAviTransient)) throw new InvalidOperationException("step1 markers missing");
         if (BitConverter.ToInt32(mem.Formats[mem.FormatCanHistory], 0) != 0) throw new InvalidOperationException("step1 DWORD 0 invalid");
         mem.FailNextOpens = 1;
-        if (WriteClipTextCore(st, mem, "voice_two", true, armFn, stopFn)) throw new InvalidOperationException("step2 lock simulation failed");
-        if (!WriteClipTextCore(st, mem, "voice_two", true, armFn, stopFn)) throw new InvalidOperationException("step2 retry failed");
+        if (WriteClipTextCore(st, mem, "voice_two", true, stopFn)) throw new InvalidOperationException("step2 lock simulation failed");
+        if (!WriteClipTextCore(st, mem, "voice_two", true, stopFn)) throw new InvalidOperationException("step2 retry failed");
+        if (armed != 1) throw new InvalidOperationException("step2 transient write auto-armed timer");
+        ArmPendingClipRestoreCore(st, armFn);
+        if (armed != 2) throw new InvalidOperationException("step2 explicit arm failed");
         if (DecodeUnicodeClipBytes(mem.Formats[CF_UNICODETEXT]) != "voice_two") throw new InvalidOperationException("step2 text mismatch");
         mem.FailNextOpens = 2;
         FlushClipRestoreCore(st, mem, retryFn, stopFn);
@@ -235,7 +257,7 @@ public static partial class VoiceWinShim {
         if (!mem.Formats.ContainsKey(mem.FormatAviRestored)) throw new InvalidOperationException("step2 AviRestored marker missing");
 
         // 1b. Subsequent dictation after a previous restore still re-snapshots restored ordinary content (not mistaken for password!)
-        if (!WriteClipTextCore(st, mem, "voice_after_restore", true, armFn, stopFn)) throw new InvalidOperationException("step2b write failed");
+        if (!WriteClipTextCore(st, mem, "voice_after_restore", true, stopFn)) throw new InvalidOperationException("step2b write failed");
         FlushClipRestoreCore(st, mem, null, stopFn);
         if (st.SavedClip != null || !mem.Formats.ContainsKey(mem.FormatPng) || DecodeUnicodeClipBytes(mem.Formats[CF_UNICODETEXT]) != "orig_caption") throw new InvalidOperationException("step2b ordinary restored clip clobbered");
 
@@ -246,7 +268,7 @@ public static partial class VoiceWinShim {
         mem.Formats[CF_DIBV5] = dibV5Sample;
         mem.Formats[CF_DIB] = dibLegacySample;
         mem.Seq++;
-        if (!WriteClipTextCore(st, mem, "voice_dibv5", true, armFn, stopFn)) throw new InvalidOperationException("step2c dibv5 write failed");
+        if (!WriteClipTextCore(st, mem, "voice_dibv5", true, stopFn)) throw new InvalidOperationException("step2c dibv5 write failed");
         if (st.SavedClip == null || st.SavedClip.Entries == null || st.SavedClip.Entries.Count != 1 || st.SavedClip.Entries[0].Format != CF_DIBV5)
             throw new InvalidOperationException("step2c expected exclusive CF_DIBV5 capture without CF_DIB duplication");
         FlushClipRestoreCore(st, mem, null, stopFn);
@@ -255,7 +277,7 @@ public static partial class VoiceWinShim {
         mem.Formats.Clear();
         mem.Formats[CF_DIB] = dibLegacySample;
         mem.Seq++;
-        if (!WriteClipTextCore(st, mem, "voice_dib_only", true, armFn, stopFn)) throw new InvalidOperationException("step2d dib fallback write failed");
+        if (!WriteClipTextCore(st, mem, "voice_dib_only", true, stopFn)) throw new InvalidOperationException("step2d dib fallback write failed");
         FlushClipRestoreCore(st, mem, null, stopFn);
         if (st.SavedClip != null || !mem.Formats.ContainsKey(CF_DIB))
             throw new InvalidOperationException("step2d CF_DIB fallback restore failed");
@@ -264,23 +286,25 @@ public static partial class VoiceWinShim {
         mem.Formats[CF_UNICODETEXT] = EncodeUnicodeClipBytes("orig_caption");
         mem.Seq++;
 
-        // 2. User manual Ctrl+C during 250ms window is never overwritten by timer OR subsequent #2
-        WriteClipTextCore(st, mem, "voice_three", true, armFn, stopFn);
+        // 2. User manual Ctrl+C during restore window is detected by ownership check and never overwritten by timer OR subsequent #2
+        WriteClipTextCore(st, mem, "voice_three", true, stopFn);
+        if (!IsCurrentTransientClipOwnedCore(st, mem)) throw new InvalidOperationException("step3 expected transient ownership before user copy");
         mem.SimulateUserCopy(CF_UNICODETEXT, EncodeUnicodeClipBytes("user_manual_copy"));
+        if (IsCurrentTransientClipOwnedCore(st, mem)) throw new InvalidOperationException("step3 ownership must fail after user copy");
         FlushClipRestoreCore(st, mem, null, stopFn);
         if (st.SavedClip != null || DecodeUnicodeClipBytes(mem.Formats[CF_UNICODETEXT]) != "user_manual_copy" || mem.Formats.ContainsKey(mem.FormatPng)) throw new InvalidOperationException("step3 clobbered user copy");
 
-        WriteClipTextCore(st, mem, "voice_four_a", true, armFn, stopFn);
+        WriteClipTextCore(st, mem, "voice_four_a", true, stopFn);
         mem.SimulateUserCopy(CF_UNICODETEXT, EncodeUnicodeClipBytes("user_copy_between_bursts"));
-        WriteClipTextCore(st, mem, "voice_four_b", true, armFn, stopFn);
+        WriteClipTextCore(st, mem, "voice_four_b", true, stopFn);
         FlushClipRestoreCore(st, mem, null, stopFn);
         if (st.SavedClip != null || DecodeUnicodeClipBytes(mem.Formats[CF_UNICODETEXT]) != "user_copy_between_bursts") throw new InvalidOperationException("step3b burst did not re-baseline user copy");
 
         // 3. Focus-drift persistent fallback cancels pending timer and omits exclusion markers
         mem.SimulateUserCopy(mem.FormatPng, png0);
-        WriteClipTextCore(st, mem, "voice_five", true, armFn, stopFn);
-        WriteClipTextCore(st, mem, "fallback_keep_me", false, armFn, stopFn);
-        if (st.RestorePending || st.SavedClip != null || mem.Formats.ContainsKey(mem.FormatExcludeMonitor) || mem.Formats.ContainsKey(mem.FormatCanHistory) || mem.Formats.ContainsKey(mem.FormatAviTransient)) throw new InvalidOperationException("step4 fallback kept transient markers");
+        WriteClipTextCore(st, mem, "voice_five", true, stopFn);
+        WriteClipTextCore(st, mem, "fallback_keep_me", false, stopFn);
+        if (st.RestorePending || st.SavedClip != null || IsCurrentTransientClipOwnedCore(st, mem) || mem.Formats.ContainsKey(mem.FormatExcludeMonitor) || mem.Formats.ContainsKey(mem.FormatCanHistory) || mem.Formats.ContainsKey(mem.FormatAviTransient)) throw new InvalidOperationException("step4 fallback kept transient markers");
         FlushClipRestoreCore(st, mem, null, stopFn);
         if (DecodeUnicodeClipBytes(mem.Formats[CF_UNICODETEXT]) != "fallback_keep_me") throw new InvalidOperationException("step4 fallback wiped");
 
@@ -290,21 +314,30 @@ public static partial class VoiceWinShim {
             mem.Formats[CF_UNICODETEXT] = EncodeUnicodeClipBytes("s3cr3t_pw");
             mem.Formats[pwFmt] = DwordZeroBytes;
             mem.Seq++;
-            WriteClipTextCore(st, mem, "voice_six", true, armFn, stopFn);
+            WriteClipTextCore(st, mem, "voice_six", true, stopFn);
             FlushClipRestoreCore(st, mem, null, stopFn);
             if (st.SavedClip != null || mem.Formats.Count != 0) throw new InvalidOperationException("step5 password secret not cleared for fmt " + pwFmt);
         }
 
-        // 5. Oversize (>10MiB) or hung owner -> Unrestorable, and #2 burst does not snapshot #1's transient text
+        // 5. Oversize (>10MiB) or hung owner -> Unrestorable, keeps transient ownership for pre-paste check, does not arm restore, and #2 burst does not snapshot #1's transient text
         mem.Formats.Clear();
         mem.Formats[mem.FormatPng] = png0;
         mem.OversizeFmt = (int)mem.FormatPng;
         mem.Seq++;
-        WriteClipTextCore(st, mem, "voice_seven", true, armFn, stopFn);
+        WriteClipTextCore(st, mem, "voice_seven", true, stopFn);
         mem.OversizeFmt = 0;
         if (st.RestorePending || st.SavedClip != null) throw new InvalidOperationException("step6 oversize armed restore");
-        WriteClipTextCore(st, mem, "voice_seven_b", true, armFn, stopFn);
+        if (!IsCurrentTransientClipOwnedCore(st, mem)) throw new InvalidOperationException("step6 oversize lost transient ownership");
+        int armedBeforeUnrestorable = armed;
+        ArmPendingClipRestoreCore(st, armFn);
+        if (armed != armedBeforeUnrestorable) throw new InvalidOperationException("step6 ArmPendingClipRestore armed on Unrestorable");
+        WriteClipTextCore(st, mem, "voice_seven_b", true, stopFn);
         if (st.RestorePending || st.SavedClip != null) throw new InvalidOperationException("step6b burst after oversize armed restore");
+        if (!IsCurrentTransientClipOwnedCore(st, mem)) throw new InvalidOperationException("step6b burst lost transient ownership");
+        mem.SimulateUserCopy(CF_UNICODETEXT, EncodeUnicodeClipBytes("user_copy_after_oversize"));
+        if (IsCurrentTransientClipOwnedCore(st, mem)) throw new InvalidOperationException("step6c Unrestorable ownership did not detect user copy");
+        mem.Formats.Clear();
+        mem.Formats[CF_UNICODETEXT] = EncodeUnicodeClipBytes("voice_seven_b");
         FlushClipRestoreCore(st, mem, null, stopFn);
         if (DecodeUnicodeClipBytes(mem.Formats[CF_UNICODETEXT]) != "voice_seven_b") throw new InvalidOperationException("step6 oversize wiped clipboard");
 
@@ -312,11 +345,12 @@ public static partial class VoiceWinShim {
         mem.Formats[CF_UNICODETEXT] = EncodeUnicodeClipBytes("from_hung_app");
         mem.Hung = true;
         mem.Seq++;
-        WriteClipTextCore(st, mem, "voice_eight", true, armFn, stopFn);
+        WriteClipTextCore(st, mem, "voice_eight", true, stopFn);
         mem.Hung = false;
         if (st.RestorePending || st.SavedClip != null) throw new InvalidOperationException("step7 hung owner armed restore");
+        if (!IsCurrentTransientClipOwnedCore(st, mem)) throw new InvalidOperationException("step7 hung owner lost transient ownership");
 
-        // 6. Snapshot read exception -> voice-first: skips restore, still writes voice text; timer stopped before EmptyWhenOpen
+        // 6. Snapshot read exception -> voice-first: skips restore, still writes voice text; timer stopped only after EmptyWhenOpen succeeds
         mem.Formats.Clear();
         mem.Formats[CF_UNICODETEXT] = EncodeUnicodeClipBytes("faulty_source");
         mem.Seq++;
@@ -324,11 +358,12 @@ public static partial class VoiceWinShim {
         bool stopCalledBeforeEmpty = false;
         mem.OnEmpty = () => { stopCalledBeforeEmpty = (stopped > stoppedBeforeEmpty); };
         mem.ThrowOnRead = true;
-        bool wroteOnReadErr = WriteClipTextCore(st, mem, "voice_nine_priority", true, armFn, stopFn);
+        bool wroteOnReadErr = WriteClipTextCore(st, mem, "voice_nine_priority", true, stopFn);
         mem.ThrowOnRead = false;
         mem.OnEmpty = null;
         if (!wroteOnReadErr) throw new InvalidOperationException("step8 read exception refused voice paste");
-        if (!stopCalledBeforeEmpty) throw new InvalidOperationException("step8 timer not stopped before EmptyWhenOpen");
+        if (stopCalledBeforeEmpty) throw new InvalidOperationException("step8 timer stopped before EmptyWhenOpen succeeded");
+        if (stopped <= stoppedBeforeEmpty) throw new InvalidOperationException("step8 timer not stopped after EmptyWhenOpen succeeded");
         if (st.RestorePending || st.SavedClip != null) throw new InvalidOperationException("step8 read exception armed restore");
         if (DecodeUnicodeClipBytes(mem.Formats[CF_UNICODETEXT]) != "voice_nine_priority") throw new InvalidOperationException("step8 voice text not written");
 
@@ -342,13 +377,13 @@ public static partial class VoiceWinShim {
         mem.Seq++;
         bool emptyCalledOnDeadline = false;
         mem.OnEmpty = () => { emptyCalledOnDeadline = true; };
-        if (WriteClipTextCore(st, mem, "late_transient", true, armFn, stopFn, () => true))
+        if (WriteClipTextCore(st, mem, "late_transient", true, stopFn, () => true))
             throw new InvalidOperationException("step9 pre-expired transient write should abort");
-        if (WriteClipTextCore(st, mem, "late_persistent", false, armFn, stopFn, () => true))
+        if (WriteClipTextCore(st, mem, "late_persistent", false, stopFn, () => true))
             throw new InvalidOperationException("step9 pre-expired persistent write should abort");
         bool slowExpired = false;
         mem.OnRead = () => { slowExpired = true; };
-        if (WriteClipTextCore(st, mem, "late_after_slow_render", true, armFn, stopFn, () => slowExpired))
+        if (WriteClipTextCore(st, mem, "late_after_slow_render", true, stopFn, () => slowExpired))
             throw new InvalidOperationException("step9 slow-render expired write should abort");
         mem.OnRead = null;
         mem.OnEmpty = null;
@@ -356,6 +391,130 @@ public static partial class VoiceWinShim {
         if (st.RestorePending || st.SavedClip != null) throw new InvalidOperationException("step9 expired write armed restore");
         if (DecodeUnicodeClipBytes(mem.Formats[CF_UNICODETEXT]) != "user_intact_clip")
             throw new InvalidOperationException("step9 expired write clobbered user clipboard");
+
+        // 8. Failed persistent or timed-out transient write must not cancel an active previous pending restore
+        mem.SimulateUserCopy(CF_UNICODETEXT, EncodeUnicodeClipBytes("orig_before_fail_guard"));
+        if (!WriteClipTextCore(st, mem, "voice_active_pending", true, stopFn))
+            throw new InvalidOperationException("step10 setup transient write failed");
+        int stoppedGuard0 = stopped;
+        mem.FailNextOpens = 1;
+        if (WriteClipTextCore(st, mem, "persist_open_fail", false, stopFn))
+            throw new InvalidOperationException("step10 persistent open fail unexpectedly succeeded");
+        if (!st.RestorePending || stopped != stoppedGuard0)
+            throw new InvalidOperationException("step10 persistent open fail cancelled active restore");
+        if (WriteClipTextCore(st, mem, "persist_deadline_fail", false, stopFn, () => true))
+            throw new InvalidOperationException("step10 persistent deadline fail unexpectedly succeeded");
+        if (!st.RestorePending || stopped != stoppedGuard0)
+            throw new InvalidOperationException("step10 persistent deadline fail cancelled active restore");
+        mem.FailNextEmpty = true;
+        if (WriteClipTextCore(st, mem, "persist_empty_fail", false, stopFn))
+            throw new InvalidOperationException("step10 persistent empty fail unexpectedly succeeded");
+        if (!st.RestorePending || stopped != stoppedGuard0)
+            throw new InvalidOperationException("step10 persistent empty fail cancelled active restore");
+        bool expireOnSlowRead2 = false;
+        mem.OnRead = () => { expireOnSlowRead2 = true; };
+        if (WriteClipTextCore(st, mem, "transient_slow_fail", true, stopFn, () => expireOnSlowRead2))
+            throw new InvalidOperationException("step10 transient slow-read deadline unexpectedly succeeded");
+        mem.OnRead = null;
+        if (!st.RestorePending || stopped != stoppedGuard0)
+            throw new InvalidOperationException("step10 transient slow-read abort stopped active restore timer");
+        // Post-write paste_deadline_exceeded path: immediate FlushClipRestoreCore restores original clipboard even before timer armed
+        FlushClipRestoreCore(st, mem, null, stopFn);
+        if (st.RestorePending || DecodeUnicodeClipBytes(mem.Formats[CF_UNICODETEXT]) != "orig_before_fail_guard")
+            throw new InvalidOperationException("step10 immediate flush failed to restore original clip");
+
+        // 9. Once EmptyWhenOpen succeeds, local write completes without leaving empty clipboard;
+        // if SetFormatBytesWhenOpen fails after EmptyWhenOpen, restore snapshot in the same open lock.
+        mem.SimulateUserCopy(CF_UNICODETEXT, EncodeUnicodeClipBytes("keep_on_post_empty_deadline"));
+        bool expireDuringEmpty = false;
+        mem.OnEmpty = () => { expireDuringEmpty = true; };
+        if (!WriteClipTextCore(st, mem, "voice_commit_after_empty", true, stopFn, () => expireDuringEmpty))
+            throw new InvalidOperationException("step11 post-EmptyWhenOpen deadline aborted and left empty clip");
+        mem.OnEmpty = null;
+        if (DecodeUnicodeClipBytes(mem.Formats[CF_UNICODETEXT]) != "voice_commit_after_empty")
+            throw new InvalidOperationException("step11 voice text missing after EmptyWhenOpen commit");
+        FlushClipRestoreCore(st, mem, null, stopFn);
+        if (DecodeUnicodeClipBytes(mem.Formats[CF_UNICODETEXT]) != "keep_on_post_empty_deadline")
+            throw new InvalidOperationException("step11 restore after post-empty commit failed");
+
+        mem.SimulateUserCopy(CF_UNICODETEXT, EncodeUnicodeClipBytes("recover_on_set_fail"));
+        mem.FailNextSet = true;
+        if (WriteClipTextCore(st, mem, "voice_set_fail", true, stopFn))
+            throw new InvalidOperationException("step11 SetFormatBytesWhenOpen failure unexpectedly succeeded");
+        if (st.RestorePending || st.SavedClip != null)
+            throw new InvalidOperationException("step11 set failure left stale pending state");
+        if (DecodeUnicodeClipBytes(mem.Formats[CF_UNICODETEXT]) != "recover_on_set_fail")
+            throw new InvalidOperationException("step11 set failure left clipboard empty instead of recovering snapshot");
+
+        // 10. Owned-transient persistent downgrade rejects external clipboard changes (both pre-open and post-open TOCTOU)
+        //     without calling EmptyWhenOpen or clobbering user copy, and succeeds while ownership is intact.
+        string dgReason;
+        mem.SimulateUserCopy(CF_UNICODETEXT, EncodeUnicodeClipBytes("orig_before_dg"));
+        if (!WriteClipTextCore(st, mem, "voice_dg_ok", true, stopFn))
+            throw new InvalidOperationException("step12a setup transient write failed");
+        if (!WriteClipTextCore(st, mem, "downgrade_owned_ok", false, stopFn, null, true, out dgReason) || dgReason != "")
+            throw new InvalidOperationException("step12a owned persistent downgrade failed");
+        if (st.RestorePending || st.SavedClip != null || DecodeUnicodeClipBytes(mem.Formats[CF_UNICODETEXT]) != "downgrade_owned_ok")
+            throw new InvalidOperationException("step12a owned persistent downgrade state mismatch");
+
+        mem.SimulateUserCopy(CF_UNICODETEXT, EncodeUnicodeClipBytes("orig_before_dg_lost"));
+        if (!WriteClipTextCore(st, mem, "voice_dg_lost", true, stopFn))
+            throw new InvalidOperationException("step12b setup transient write failed");
+        mem.SimulateUserCopy(CF_UNICODETEXT, EncodeUnicodeClipBytes("user_copy_before_dg"));
+        bool emptyOnLost1 = false;
+        mem.OnEmpty = () => { emptyOnLost1 = true; };
+        if (WriteClipTextCore(st, mem, "must_not_clobber_1", false, stopFn, null, true, out dgReason))
+            throw new InvalidOperationException("step12b lost-ownership downgrade unexpectedly succeeded");
+        mem.OnEmpty = null;
+        if (dgReason != "clipboard_changed" || emptyOnLost1 || st.RestorePending || st.SavedClip != null)
+            throw new InvalidOperationException("step12b lost-ownership downgrade state mismatch");
+        if (DecodeUnicodeClipBytes(mem.Formats[CF_UNICODETEXT]) != "user_copy_before_dg")
+            throw new InvalidOperationException("step12b lost-ownership downgrade clobbered user copy");
+
+        mem.SimulateUserCopy(CF_UNICODETEXT, EncodeUnicodeClipBytes("orig_before_dg_toctou"));
+        if (!WriteClipTextCore(st, mem, "voice_dg_toctou", true, stopFn))
+            throw new InvalidOperationException("step12c setup transient write failed");
+        bool emptyOnLost2 = false;
+        mem.OnOpen = () => { mem.SimulateUserCopy(CF_UNICODETEXT, EncodeUnicodeClipBytes("user_copy_during_open")); };
+        mem.OnEmpty = () => { emptyOnLost2 = true; };
+        if (WriteClipTextCore(st, mem, "must_not_clobber_2", false, stopFn, null, true, out dgReason))
+            throw new InvalidOperationException("step12c post-open TOCTOU downgrade unexpectedly succeeded");
+        mem.OnOpen = null;
+        mem.OnEmpty = null;
+        if (dgReason != "clipboard_changed" || emptyOnLost2 || st.RestorePending || st.SavedClip != null)
+            throw new InvalidOperationException("step12c post-open TOCTOU downgrade state mismatch");
+        if (DecodeUnicodeClipBytes(mem.Formats[CF_UNICODETEXT]) != "user_copy_during_open")
+            throw new InvalidOperationException("step12c post-open TOCTOU downgrade clobbered user copy");
+
+        // 11. Persistent SetFormatBytesWhenOpen failure after EmptyWhenOpen recovers prior saved snapshot in the same open lock
+        mem.Formats.Clear();
+        mem.Formats[mem.FormatPng] = png0;
+        mem.Formats[CF_UNICODETEXT] = EncodeUnicodeClipBytes("orig_persist_set_fail");
+        mem.OwnedBySelf = false;
+        mem.Seq++;
+        if (!WriteClipTextCore(st, mem, "voice_before_persist_set_fail", true, stopFn))
+            throw new InvalidOperationException("step13 setup transient write failed");
+        mem.FailNextSet = true;
+        if (WriteClipTextCore(st, mem, "persist_fallback_set_fail", false, stopFn, null, true, out dgReason))
+            throw new InvalidOperationException("step13 persistent set failure unexpectedly succeeded");
+        if (dgReason != "clipboard_set_failed" || st.RestorePending || st.SavedClip != null)
+            throw new InvalidOperationException("step13 persistent set failure state mismatch");
+        if (!mem.Formats.ContainsKey(mem.FormatPng) || DecodeUnicodeClipBytes(mem.Formats[CF_UNICODETEXT]) != "orig_persist_set_fail" || !mem.Formats.ContainsKey(mem.FormatAviRestored))
+            throw new InvalidOperationException("step13 persistent set failure did not recover prior snapshot in same lock");
+
+        // 12. Transient EmptyWhenOpen failure must NOT stop active previous restore timer or discard pending restore
+        mem.SimulateUserCopy(CF_UNICODETEXT, EncodeUnicodeClipBytes("orig_before_transient_empty_fail"));
+        if (!WriteClipTextCore(st, mem, "voice_timer_alive", true, stopFn))
+            throw new InvalidOperationException("step14 setup transient write failed");
+        int stoppedBeforeTransientEmptyFail = stopped;
+        mem.FailNextEmpty = true;
+        if (WriteClipTextCore(st, mem, "voice_empty_fail_2", true, stopFn))
+            throw new InvalidOperationException("step14 transient EmptyWhenOpen failure unexpectedly succeeded");
+        if (stopped != stoppedBeforeTransientEmptyFail || !st.RestorePending || st.SavedClip == null || !IsCurrentTransientClipOwnedCore(st, mem))
+            throw new InvalidOperationException("step14 transient EmptyWhenOpen failure stopped timer or corrupted pending state");
+        FlushClipRestoreCore(st, mem, null, stopFn);
+        if (st.RestorePending || DecodeUnicodeClipBytes(mem.Formats[CF_UNICODETEXT]) != "orig_before_transient_empty_fail")
+            throw new InvalidOperationException("step14 original clipboard not restored after transient EmptyWhenOpen failure");
     }
 
     private static bool OpenWin32ClipWithRetry(Win32ClipStore store) {
@@ -405,11 +564,14 @@ public static partial class VoiceWinShim {
             // sample lastOwnedSeq strictly after Close(), matching WriteClipTextCore.
             lastOwnedSeq = store.SequenceNumber;
 
-            if (!WriteClipTextCore(st, store, tempText, true, armFn, stopFn))
+            if (!WriteClipTextCore(st, store, tempText, true, stopFn))
                 throw new InvalidOperationException("win32 clip check: transient WriteClipTextCore failed");
             lastOwnedSeq = store.SequenceNumber;
-            if (!st.RestorePending || armed != 1)
-                throw new InvalidOperationException("win32 clip check: transient write did not arm restore");
+            if (!st.RestorePending || armed != 0 || !IsCurrentTransientClipOwnedCore(st, store))
+                throw new InvalidOperationException("win32 clip check: transient write state mismatch before arm");
+            ArmPendingClipRestoreCore(st, armFn);
+            if (armed != 1)
+                throw new InvalidOperationException("win32 clip check: explicit ArmPendingClipRestoreCore did not arm restore");
 
             if (!OpenWin32ClipWithRetry(store)) throw new InvalidOperationException("win32 clip check: OpenClipboard after transient write failed");
             try {

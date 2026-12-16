@@ -346,6 +346,10 @@
 - **`daemon.py` 录音控制面与后台管线收敛（已于 `v0.23.0` 正式发布；保留可选长尾）**：已将录音控制面收敛为单所有者串行 `capture_lane` + 三端可取消 `start_recording`（含 Windows `win_shim` 异步 WASAPI 起录）+ 起录 `try_commit()` 原子裁决，拆除了原 4 锁抢先取消机与 3 处平台断连转发线程；后台管线线性化为固定 `N=2` 全句工人 + 有序提交闸口 + `OperationCancelled` 异常退栈 + 纯推导 HUD，并统一实时守护与 `once` 精修路径。**可选长尾（按需观察）**：精修器预热锁与正常精修路径的进一步解耦（如后续实机出现预热持锁阻塞口述精修再拆离，当前保持简洁不预过度拆分）。
 - **大文件按自然职责模块化整理（已于 `v0.23.1` 正式发布 · 11 个 A+B 级核心大文件拆分并过双线冷审）**：已完成 11 个 A+B 级核心大文件（`cli.py`、`refiner.py`、`session_ctx.py`、`workspace_ctx.py`、`config.py`、`asr_providers.py`、`hotwords.py`、`linux_hotkeys.py`、`http_transport.py`、`remote_ssh.py`、`platform_common.py`）按自然职责边界的扁平化拆分，全包从 31 个模块演进为 57 个严格单向无环扁平模块，全量单测、分层纯分支覆盖率门禁与双线跨家族独立冷审均已收口通过（零空壳重导出、零循环依赖、打包元数据同步对齐）。**刻意保留与延后边界**：`platform_macos.py` 随「平台录音生命周期异步交接复评」按事件绑定延后（待未来扩展 macOS 音频采集能力前再一并整理）；其余 C 级 6 个中等内聚模块（`daemon.py`、`_remote_probe.py`、`daemon_pipeline.py`、`platform_linux.py`、`audio_proc.py`、`linux_env.py`）刻意保持完整、不强行拆碎。
 - **macOS `avfoundation` 起录首段全零死区与 `hotkey_to_rec_ms` 埋点（已实证设计隐患 · 待评估）**：实测 macOS `ffmpeg -f avfoundation` 起录开头存在约 260–820 ms 全零帧，而 `ffmpeg_recorder.py` 读到前 2 字节（含全零帧）即触发 `startup_evt` 报就绪，若用户在就绪瞬间立刻开口可能吃弱首字；后续可评估跳过首段全零帧后再给就绪反馈（或常驻预热）并补齐 `hotkey_to_rec_ms` 诊断埋点。
+- **跨端剪贴板与模拟快捷键投递深层结构观察项（三家共议收敛 · 一期最小修复外单列追踪）**：
+  - **WSL2 `CaptureOpenClip` 同 STA 主线程同步读板阻塞隐患**：`win_shim/ClipboardGuard.cs` 当前在承载 `WH_KEYBOARD_LL` 热键钩子的 STA 主线程上同步调用 `GetClipboardData`，若外部应用持有慢延迟渲染剪贴板（如 RDP/Office），存在阻塞全局钩子触发 `LowLevelHooksTimeout` 的结构风险；后续视实机暴露频次评估隔离策略（类似 macOS `--pasteboard-worker`）。
+  - **`SendInput` 部分发送区分与 `pasted=true` / `general_history` 消费确认契约重审**：模拟快捷键注入（`SendInput` / `CGEvent` / `xdotool`）天然没有应用层落字回执，`pasted=true` 仅代表组合键已进入系统输入队列；后续按需区分 `SendInput` 部分发送（`0 < sent < n`）并重审 `pasted`、HUD 文案及 `general_history` 入桶的语义边界（含是否独立提供纯内存 `copy-last` 零落盘找回命令）。
+  - **Linux X11 剪贴板文本相等对比与 selection 接管微窗口竞争**：X11 下 `xclip` 读回比对文本与恢复写板之间缺少原子序列号保护，存在极短并发修改竞争窗口，继续作为 X11 平台固有边界追踪。
 
 #### `v1.0` 正式版日常长稳签收（Production Readiness Gate）
 

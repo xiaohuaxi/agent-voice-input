@@ -7,7 +7,7 @@ using System.Windows.Forms;
 public static partial class VoiceWinShim {
     private const uint CF_DIB = 8u, CF_UNICODETEXT = 13u, CF_HDROP = 15u, CF_DIBV5 = 17u, GMEM_MOVEABLE = 0x0002u, GMEM_ZEROINIT = 0x0040u;
     public const int MaxClipSnapshotBytes = 10 * 1024 * 1024;
-    private const int ClipRestoreDelayMs = 250, ClipRestoreRetryDelayMs = 60, MaxClipRestoreRetries = 3;
+    private const int ClipRestoreDelayMs = 500, ClipRestoreRetryDelayMs = 60, MaxClipRestoreRetries = 3;
     private static readonly byte[] DwordZeroBytes = new byte[4];
     private static IntPtr _clipHwnd = IntPtr.Zero;
     private static System.Windows.Forms.Timer _clipRestoreTimer = null;
@@ -54,6 +54,7 @@ public static partial class VoiceWinShim {
         uint FormatHtml { get; }
         uint FormatRtf { get; }
         bool IsOwnerHung();
+        bool IsOwnedBySelf();
         bool Open();
         void Close();
         bool IsEmptyWhenOpen();
@@ -101,6 +102,10 @@ public static partial class VoiceWinShim {
         public bool IsOwnerHung() {
             IntPtr owner = GetClipboardOwner();
             return (owner != IntPtr.Zero) && (owner != _clipHwnd) && IsHungAppWindow(owner);
+        }
+
+        public bool IsOwnedBySelf() {
+            return (_clipHwnd != IntPtr.Zero) && (GetClipboardOwner() == _clipHwnd);
         }
 
         public bool Open() {
@@ -217,38 +222,89 @@ public static partial class VoiceWinShim {
         if (store.FormatCanCloud != 0u) store.SetFormatBytesWhenOpen(store.FormatCanCloud, DwordZeroBytes);
     }
 
+    private static void RestoreSnapDataWhenOpen(IClipStore store, ClipSnap snap) {
+        if (snap == null || snap.Kind != SnapKind.Data || snap.Entries == null) return;
+        for (int i = 0; i < snap.Entries.Count; i++) {
+            ClipEntry e = snap.Entries[i];
+            store.SetFormatBytesWhenOpen(e.Format, e.Data);
+        }
+        WriteExcludeMarkersWhenOpen(store);
+        if (store.FormatAviRestored != 0u) store.SetFormatBytesWhenOpen(store.FormatAviRestored, DwordZeroBytes);
+    }
+
     private static void CancelClipRestoreCore(ClipGuardState st, Action stopTimerFn) {
         if (stopTimerFn != null) stopTimerFn();
         st.RestorePending = false;
+        st.ExpectedSeq = 0u;
         st.ExpectedToken = 0UL;
         st.RetryCount = 0;
         st.SavedClip = null;
     }
 
-    private static bool WriteClipTextCore(ClipGuardState st, IClipStore store, string text, bool transientForPaste, Action armTimerFn, Action stopTimerFn, Func<bool> isDeadlineExceededFn = null) {
-        if (isDeadlineExceededFn != null && isDeadlineExceededFn()) return false;
+    private static void ArmPendingClipRestoreCore(ClipGuardState st, Action armTimerFn) {
+        if (st.RestorePending && armTimerFn != null) armTimerFn();
+    }
+
+    private static bool IsCurrentTransientClipOwnedCore(ClipGuardState st, IClipStore store) {
+        return (st.ExpectedToken != 0UL) && (st.ExpectedSeq != 0u) && store.IsOwnedBySelf() && (store.SequenceNumber == st.ExpectedSeq);
+    }
+
+    private static bool WriteClipTextCore(ClipGuardState st, IClipStore store, string text, bool transientForPaste, Action stopTimerFn, Func<bool> isDeadlineExceededFn, bool requireOwnedTransient, out string failReason) {
+        failReason = "";
+        if (isDeadlineExceededFn != null && isDeadlineExceededFn()) {
+            failReason = "paste_deadline_exceeded";
+            return false;
+        }
         if (!transientForPaste) {
-            CancelClipRestoreCore(st, stopTimerFn);
-            if (!store.Open()) return false;
+            if (requireOwnedTransient && !IsCurrentTransientClipOwnedCore(st, store)) {
+                CancelClipRestoreCore(st, stopTimerFn);
+                failReason = "clipboard_changed";
+                return false;
+            }
+            byte[] persistBytes = string.IsNullOrEmpty(text) ? null : EncodeUnicodeClipBytes(text);
+            if (!store.Open()) {
+                failReason = "clipboard_open_failed";
+                return false;
+            }
             try {
-                if (isDeadlineExceededFn != null && isDeadlineExceededFn()) return false;
-                if (!store.EmptyWhenOpen()) return false;
-                if (isDeadlineExceededFn != null && isDeadlineExceededFn()) return false;
-                if (!string.IsNullOrEmpty(text)) {
-                    if (!store.SetFormatBytesWhenOpen(CF_UNICODETEXT, EncodeUnicodeClipBytes(text))) return false;
+                if (isDeadlineExceededFn != null && isDeadlineExceededFn()) {
+                    failReason = "paste_deadline_exceeded";
+                    return false;
                 }
+                if (requireOwnedTransient && !IsCurrentTransientClipOwnedCore(st, store)) {
+                    CancelClipRestoreCore(st, stopTimerFn);
+                    failReason = "clipboard_changed";
+                    return false;
+                }
+                if (!store.EmptyWhenOpen()) {
+                    failReason = "clipboard_failed";
+                    return false;
+                }
+                if (persistBytes != null && !store.SetFormatBytesWhenOpen(CF_UNICODETEXT, persistBytes)) {
+                    if (st.RestorePending && st.SavedClip != null) {
+                        RestoreSnapDataWhenOpen(store, st.SavedClip);
+                    }
+                    CancelClipRestoreCore(st, stopTimerFn);
+                    failReason = "clipboard_set_failed";
+                    return false;
+                }
+                CancelClipRestoreCore(st, stopTimerFn);
                 return true;
             } finally {
                 store.Close();
             }
         }
+        byte[] transientBytes = EncodeUnicodeClipBytes(text ?? "");
         bool preHung = store.IsOwnerHung();
-        if (!store.Open()) return false;
+        if (!store.Open()) {
+            failReason = "clipboard_open_failed";
+            return false;
+        }
         ClipSnap nextSnap = null;
         ulong myToken = 0UL;
         bool wroteOk = false;
+        bool clearedClip = false;
         try {
-            if (stopTimerFn != null) stopTimerFn();
             try {
                 bool reuseExisting = st.RestorePending && (store.SequenceNumber == st.ExpectedSeq) && HasMatchingTransientTokenWhenOpen(store, st.ExpectedToken);
                 bool ownerHung = (!reuseExisting) && (preHung || store.IsOwnerHung());
@@ -256,34 +312,49 @@ public static partial class VoiceWinShim {
             } catch {
                 nextSnap = ClipSnap.Unrestorable;
             }
-            if (isDeadlineExceededFn != null && isDeadlineExceededFn()) return false;
+            if (isDeadlineExceededFn != null && isDeadlineExceededFn()) {
+                failReason = "paste_deadline_exceeded";
+                return false;
+            }
             myToken = ++st.NextToken;
             if (myToken == 0UL) myToken = ++st.NextToken;
-            if (!store.EmptyWhenOpen()) return false;
-            if (isDeadlineExceededFn != null && isDeadlineExceededFn()) return false;
-            if (store.SetFormatBytesWhenOpen(CF_UNICODETEXT, EncodeUnicodeClipBytes(text ?? ""))) {
+            if (!store.EmptyWhenOpen()) {
+                failReason = "clipboard_failed";
+                return false;
+            }
+            clearedClip = true;
+            if (stopTimerFn != null) stopTimerFn();
+            if (store.SetFormatBytesWhenOpen(CF_UNICODETEXT, transientBytes)) {
                 WriteExcludeMarkersWhenOpen(store);
                 if (store.FormatAviTransient != 0u) store.SetFormatBytesWhenOpen(store.FormatAviTransient, BitConverter.GetBytes(myToken));
                 wroteOk = true;
+            } else {
+                RestoreSnapDataWhenOpen(store, nextSnap);
+                failReason = "clipboard_set_failed";
             }
         } finally {
             store.Close();
         }
-        if (!wroteOk) return false;
+        if (!wroteOk) {
+            if (clearedClip) CancelClipRestoreCore(st, stopTimerFn);
+            return false;
+        }
+        st.ExpectedToken = myToken;
+        st.ExpectedSeq = store.SequenceNumber;
+        st.RetryCount = 0;
         if (nextSnap != null && nextSnap.Kind != SnapKind.Unrestorable) {
             st.SavedClip = nextSnap;
-            st.ExpectedToken = myToken;
-            st.ExpectedSeq = store.SequenceNumber;
-            st.RetryCount = 0;
             st.RestorePending = true;
-            if (armTimerFn != null) armTimerFn();
         } else {
             st.SavedClip = null;
-            st.ExpectedToken = 0UL;
-            st.RetryCount = 0;
             st.RestorePending = false;
         }
         return true;
+    }
+
+    private static bool WriteClipTextCore(ClipGuardState st, IClipStore store, string text, bool transientForPaste, Action stopTimerFn, Func<bool> isDeadlineExceededFn = null) {
+        string ignoredReason;
+        return WriteClipTextCore(st, store, text, transientForPaste, stopTimerFn, isDeadlineExceededFn, false, out ignoredReason);
     }
 
     private static void FlushClipRestoreCore(ClipGuardState st, IClipStore store, Action retryTimerFn, Action stopTimerFn) {
@@ -313,14 +384,7 @@ public static partial class VoiceWinShim {
             CancelClipRestoreCore(st, stopTimerFn);
             if (store.SequenceNumber != expSeq || !HasMatchingTransientTokenWhenOpen(store, expTok)) return;
             if (!store.EmptyWhenOpen()) return;
-            if (snap.Kind == SnapKind.Data && snap.Entries != null) {
-                for (int i = 0; i < snap.Entries.Count; i++) {
-                    ClipEntry e = snap.Entries[i];
-                    store.SetFormatBytesWhenOpen(e.Format, e.Data);
-                }
-                WriteExcludeMarkersWhenOpen(store);
-                if (store.FormatAviRestored != 0u) store.SetFormatBytesWhenOpen(store.FormatAviRestored, DwordZeroBytes);
-            }
+            RestoreSnapDataWhenOpen(store, snap);
         } finally {
             store.Close();
         }
@@ -351,17 +415,31 @@ public static partial class VoiceWinShim {
         StartMainClipTimerMs(ClipRestoreRetryDelayMs);
     }
 
+    public static void ArmPendingClipRestore() {
+        ArmPendingClipRestoreCore(_clipState, ArmMainClipTimer);
+    }
+
+    public static bool IsCurrentTransientClipOwned() {
+        return IsCurrentTransientClipOwnedCore(_clipState, _win32ClipStore);
+    }
+
     public static void CancelPendingClipRestore() {
         CancelClipRestoreCore(_clipState, StopMainClipTimer);
     }
 
     public static bool WriteClipTextOnce(string text, bool transientForPaste) {
-        return WriteClipTextCore(_clipState, _win32ClipStore, text, transientForPaste, ArmMainClipTimer, StopMainClipTimer, null);
+        string ignoredReason;
+        return WriteClipTextCore(_clipState, _win32ClipStore, text, transientForPaste, StopMainClipTimer, null, false, out ignoredReason);
     }
 
     public static bool WriteClipTextOnce(string text, bool transientForPaste, long startTick, int deadlineMs) {
+        string ignoredReason;
+        return WriteClipTextOnce(text, transientForPaste, startTick, deadlineMs, false, out ignoredReason);
+    }
+
+    public static bool WriteClipTextOnce(string text, bool transientForPaste, long startTick, int deadlineMs, bool requireOwnedTransient, out string failReason) {
         Func<bool> expiredFn = (deadlineMs > 0) ? (Func<bool>)(() => IsDeadlineExceeded(startTick, deadlineMs)) : null;
-        return WriteClipTextCore(_clipState, _win32ClipStore, text, transientForPaste, ArmMainClipTimer, StopMainClipTimer, expiredFn);
+        return WriteClipTextCore(_clipState, _win32ClipStore, text, transientForPaste, StopMainClipTimer, expiredFn, requireOwnedTransient, out failReason);
     }
 
     public static void FlushPendingClipRestore() {

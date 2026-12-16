@@ -91,7 +91,7 @@ self.state (derived deterministically in _recompute_state_locked):
 5. **Ordered Commit Gate (`_commit_cv`)**:
    - `_can_commit_locked()` blocks until all earlier non-cancelled tasks have `commit_done = True`, preserving spoken dictation order.
 6. **Delivery (`_deliver_lock`) & Publish**:
-   - Enforces `before_commit=task.cancel_token.try_commit` and clipboard settle (`DEFAULT_PASTE_SETTLE_SEC = 0.15s`).
+   - Enforces `before_commit=task.cancel_token.try_commit` and consecutive clipboard paste settle windows (`WslPlatform`: `0.5s`, `MacOSPlatform`: `0.25s`, fallback `DEFAULT_PASTE_SETTLE_SEC = 0.15s`; zero delay for direct Ghostty / `tmux` delivery).
    - On macOS single-instance Ghostty / `tmux` `focus_changed` fallback with `delivery.deferred_paste_timeout_sec > 0`, optionally arms `DeferredPasteController` (`deferred_paste.py`: single leaf lock `_dp_lock`, lazy `avi-deferred-paste` thread, monotonic `_gen` captured at recording start, dual-clock timeout, one-shot delivery under non-blocking `_deliver_lock`).
    - Appends `diag.jsonl`, emits HUD diff, and spawns optional `[archive]`.
 - **WSL2 Audio Fallback**: Empty `pulse`/`winmm` or all-zero `pulse` capture invokes `platform.switch_to_fallback_audio()` (`switched_fallback=True`).

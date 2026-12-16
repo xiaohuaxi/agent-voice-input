@@ -748,6 +748,7 @@ class TestPhase1ColdReviewRegressions(unittest.TestCase):
                 mock.patch.object(wsl_mod.subprocess, "run", side_effect=_fake_ps_ok),
                 mock.patch("agent_voice_input.daemon.create_platform", return_value=plat_ok),
                 mock.patch("agent_voice_input.daemon_pipeline.run_pipeline_once", side_effect=_capture_pipeline),
+                mock.patch.object(cli_run_mod.time, "sleep") as mock_sleep_ok,
             ):
                 rc_ok = cli_run_mod._run_wav_or_live(
                     wav_file=wav_path,
@@ -759,6 +760,9 @@ class TestPhase1ColdReviewRegressions(unittest.TestCase):
                     env=env_wsl,
                 )
             self.assertEqual(rc_ok, 0)
+            self.assertEqual(mock_sleep_ok.call_count, 1)
+            self.assertGreater(mock_sleep_ok.call_args[0][0], 0.0)
+            self.assertLessEqual(mock_sleep_ok.call_args[0][0], wsl_mod.WSL_CLIP_RESTORE_DELAY_SEC)
             self.assertEqual(len(seen_timeouts), 1)
             self.assertGreater(seen_timeouts[0], 0.0)
             self.assertLessEqual(seen_timeouts[0], wsl_mod.WSL_STANDALONE_FG_PROBE_TIMEOUT_SEC)
@@ -783,6 +787,7 @@ class TestPhase1ColdReviewRegressions(unittest.TestCase):
                 ),
                 mock.patch("agent_voice_input.daemon.create_platform", return_value=plat_to),
                 mock.patch("agent_voice_input.daemon_pipeline.run_pipeline_once", side_effect=_capture_pipeline),
+                mock.patch.object(cli_run_mod.time, "sleep") as mock_sleep_to,
             ):
                 rc_to = cli_run_mod._run_wav_or_live(
                     wav_file=wav_path,
@@ -794,6 +799,7 @@ class TestPhase1ColdReviewRegressions(unittest.TestCase):
                     env=env_wsl,
                 )
             self.assertEqual(rc_to, 0)
+            self.assertEqual(mock_sleep_to.call_count, 1)
             self.assertEqual(len(seen_origins), 1)
             self.assertIsNotNone(seen_origins[0])
             self.assertTrue(seen_origins[0].origin_drifted)  # type: ignore[union-attr]
@@ -2142,6 +2148,312 @@ class TestPhase1ColdReviewRegressions(unittest.TestCase):
                 self.assertFalse(out_5.clipboard)
                 self.assertEqual(out_5.reason, "paste_not_sent")
                 self.assertEqual(calls_5, [])
+
+    def test_platform_paste_settle_alignment_and_wsl_clipboard_changed(self) -> None:
+        from agent_voice_input import daemon as daemon_mod
+        from agent_voice_input import daemon_pipeline as dp_mod
+        from agent_voice_input import platform_macos as mac_mod
+        from agent_voice_input import platform_wsl as wsl_mod
+        from agent_voice_input.config import Config
+        from agent_voice_input.platform_common import ForegroundWindow, PasteOutcome
+        from agent_voice_input.platform_macos import MacOSPlatform
+        from agent_voice_input.platform_wsl import WslPlatform
+
+        self.assertEqual(wsl_mod.WSL_CLIP_RESTORE_DELAY_SEC, 0.5)
+        self.assertEqual(WslPlatform.clipboard_paste_settle_sec, 0.5)
+        self.assertEqual(WslPlatform.async_clipboard_restore_sec, 0.5)
+        self.assertEqual(mac_mod.MACOS_CLIP_RESTORE_DELAY_SEC, 0.25)
+        self.assertEqual(MacOSPlatform.clipboard_paste_settle_sec, 0.25)
+        self.assertEqual(MacOSPlatform.async_clipboard_restore_sec, 0.25)
+
+        class _PlainPlatform:
+            def close(self) -> None:
+                pass
+
+        class _DummyAsr:
+            provider_name = "dummy"
+
+            def close(self) -> None:
+                pass
+
+        class _DummyRefiner:
+            def close(self) -> None:
+                pass
+
+        with tempfile.TemporaryDirectory() as td:
+            env_iso = {"HOME": td, "AGENT_VOICE_INPUT_RUNTIME_DIR": str(Path(td) / "rt")}
+            now = [100.0]
+            cfg = Config()
+
+            wsl_plat = WslPlatform(cfg, env=env_iso)
+            mac_plat = MacOSPlatform(cfg, env=env_iso)
+            plain_plat = _PlainPlatform()
+            try:
+                d_wsl = daemon_mod.VoiceInputDaemon(
+                    cfg,
+                    env=env_iso,
+                    runtime_dir=Path(td) / "rt_wsl",
+                    platform=wsl_plat,
+                    asr_provider=_DummyAsr(),  # type: ignore[arg-type]
+                    refiner=_DummyRefiner(),  # type: ignore[arg-type]
+                    clock_fn=lambda: now[0],
+                    sleep_fn=lambda _: None,
+                )
+                d_mac = daemon_mod.VoiceInputDaemon(
+                    cfg,
+                    env=env_iso,
+                    runtime_dir=Path(td) / "rt_mac",
+                    platform=mac_plat,
+                    asr_provider=_DummyAsr(),  # type: ignore[arg-type]
+                    refiner=_DummyRefiner(),  # type: ignore[arg-type]
+                    clock_fn=lambda: now[0],
+                    sleep_fn=lambda _: None,
+                )
+                d_plain = daemon_mod.VoiceInputDaemon(
+                    cfg,
+                    env=env_iso,
+                    runtime_dir=Path(td) / "rt_plain",
+                    platform=plain_plat,
+                    asr_provider=_DummyAsr(),  # type: ignore[arg-type]
+                    refiner=_DummyRefiner(),  # type: ignore[arg-type]
+                    clock_fn=lambda: now[0],
+                    sleep_fn=lambda _: None,
+                )
+                d_override = daemon_mod.VoiceInputDaemon(
+                    cfg,
+                    env=env_iso,
+                    runtime_dir=Path(td) / "rt_ov",
+                    platform=wsl_plat,
+                    asr_provider=_DummyAsr(),  # type: ignore[arg-type]
+                    refiner=_DummyRefiner(),  # type: ignore[arg-type]
+                    clock_fn=lambda: now[0],
+                    sleep_fn=lambda _: None,
+                    paste_settle_sec=0.0,
+                )
+                self.assertEqual(d_wsl._paste_settle_sec, 0.5)
+                self.assertEqual(d_mac._paste_settle_sec, 0.25)
+                self.assertEqual(d_plain._paste_settle_sec, dp_mod.DEFAULT_PASTE_SETTLE_SEC)
+                self.assertEqual(d_override._paste_settle_sec, 0.0)
+
+                # _note_clipboard_paste paces consecutive clipboard pastes by platform restore window,
+                # while direct delivery (used_clipboard_paste=False) adds 0 delay.
+                d_wsl._note_clipboard_paste(PasteOutcome(True, False, "tmux", "WindowsTerminal", used_clipboard_paste=False))
+                self.assertLess(d_wsl._clipboard_busy_until, 0.0)
+                d_wsl._note_clipboard_paste(PasteOutcome(True, True, "ok", "WindowsTerminal", used_clipboard_paste=True))
+                self.assertAlmostEqual(d_wsl._clipboard_busy_until, 100.5, places=6)
+                d_mac._note_clipboard_paste(PasteOutcome(True, True, "ok", "Notes", used_clipboard_paste=True))
+                self.assertAlmostEqual(d_mac._clipboard_busy_until, 100.25, places=6)
+
+                # WSL deliver_text propagates clipboard_changed cleanly and updates _last_clipboard_paste_mono only on used_clipboard_paste=True.
+                origin = ForegroundWindow(77, "WindowsTerminal", "codex")
+                wsl_plat._shim_rpc = lambda payload, **kw: (  # type: ignore[method-assign]
+                    {"ok": True, "hotkey_held": False}
+                    if payload.get("cmd") == "key_state"
+                    else {"ok": True, "pasted": False, "clipboard": False, "reason": "clipboard_changed", "fg_process": "WindowsTerminal"}
+                )
+                out_chg = wsl_plat.deliver_text("hello", seq_id=1, target_hwnd=77, origin_window=origin)
+                self.assertEqual((out_chg.pasted, out_chg.clipboard, out_chg.reason, out_chg.used_clipboard_paste), (False, False, "clipboard_changed", False))
+                self.assertEqual(wsl_plat._last_clipboard_paste_mono, 0.0)
+
+                wsl_plat._shim_rpc = lambda payload, **kw: (  # type: ignore[method-assign]
+                    {"ok": True, "hotkey_held": False}
+                    if payload.get("cmd") == "key_state"
+                    else {"ok": True, "pasted": True, "clipboard": True, "reason": "ok", "fg_process": "WindowsTerminal"}
+                )
+                out_ok = wsl_plat.deliver_text("hello", seq_id=2, target_hwnd=77, origin_window=origin)
+                self.assertEqual((out_ok.pasted, out_ok.clipboard, out_ok.reason, out_ok.used_clipboard_paste), (True, True, "ok", True))
+                self.assertGreater(wsl_plat._last_clipboard_paste_mono, 0.0)
+            finally:
+                wsl_plat.close()
+                mac_plat.close()
+
+    def test_cli_once_and_retry_wait_remaining_async_restore_before_close(self) -> None:
+        from agent_voice_input import cli_run as cli_run_mod
+        from agent_voice_input import daemon_pipeline as dp_mod
+        from agent_voice_input.config import Config
+        from agent_voice_input.platform_common import ForegroundWindow, PasteOutcome
+
+        wav = self._voiced_wav()
+
+        class _AsyncRestoreStubPlatform:
+            def __init__(self, restore_sec: float) -> None:
+                self.async_clipboard_restore_sec = restore_sec
+                self._last_clipboard_paste_mono = 0.0
+                self.events: list[tuple[str, float]] = []
+
+            def probe_standalone_foreground_window(self) -> ForegroundWindow:
+                return ForegroundWindow(101, "WindowsTerminal", "codex")
+
+            def close(self) -> None:
+                self.events.append(("close", 0.0))
+
+        with tempfile.TemporaryDirectory() as td:
+            wav_path = Path(td) / "sample.wav"
+            wav_path.write_bytes(wav)
+            env_iso = {"HOME": td, "AGENT_VOICE_INPUT_RUNTIME_DIR": str(Path(td) / "rt")}
+
+            def _run_case(
+                *,
+                audio_source: str,
+                dry_run: bool,
+                restore_sec: float,
+                paste_outcome: PasteOutcome | None,
+                now_seq: list[float],
+                paste_ts: float = 0.0,
+                host_platform: str = "darwin",
+                wsl_host: bool = False,
+                extra_env: dict[str, str] | None = None,
+                sleep_exc: BaseException | None = None,
+            ) -> tuple[int | None, list[tuple[str, float]]]:
+                plat = _AsyncRestoreStubPlatform(restore_sec)
+                case_env = dict(env_iso)
+                if extra_env:
+                    case_env.update(extra_env)
+                idx = [0]
+
+                def _fake_mono() -> float:
+                    i = min(idx[0], len(now_seq) - 1)
+                    idx[0] += 1
+                    return now_seq[i]
+
+                def _fake_sleep(sec: float) -> None:
+                    plat.events.append(("sleep", float(sec)))
+                    if sleep_exc is not None:
+                        raise sleep_exc
+
+                def _fake_pipeline(raw_wav: object, **kw: object) -> dp_mod.PipelineResult:
+                    del raw_wav, kw
+                    if paste_ts > 0.0:
+                        plat._last_clipboard_paste_mono = paste_ts
+                    return dp_mod.PipelineResult(
+                        seq_id=1,
+                        audio_source=audio_source,
+                        ok=True,
+                        final_text="ok",
+                        paste=paste_outcome,
+                    )
+
+                with (
+                    mock.patch.object(cli_run_mod.sys, "platform", host_platform),
+                    mock.patch("agent_voice_input.platform_wsl.is_wsl", return_value=wsl_host),
+                    mock.patch("agent_voice_input.daemon.create_platform", return_value=plat),
+                    mock.patch("agent_voice_input.daemon_pipeline.run_pipeline_once", side_effect=_fake_pipeline),
+                    mock.patch.object(cli_run_mod.time, "monotonic", side_effect=_fake_mono),
+                    mock.patch.object(cli_run_mod.time, "sleep", side_effect=_fake_sleep),
+                ):
+                    if sleep_exc is not None:
+                        with self.assertRaises(type(sleep_exc)):
+                            cli_run_mod._run_wav_or_live(
+                                wav_file=wav_path,
+                                audio_source=audio_source,
+                                duration=0.0,
+                                dry_run=dry_run,
+                                title=None,
+                                cfg=Config(),
+                                env=case_env,
+                            )
+                        return None, plat.events
+                    rc = cli_run_mod._run_wav_or_live(
+                        wav_file=wav_path,
+                        audio_source=audio_source,
+                        duration=0.0,
+                        dry_run=dry_run,
+                        title=None,
+                        cfg=Config(),
+                        env=case_env,
+                    )
+                return rc, plat.events
+
+            # 1) WSL retry with used_clipboard_paste=True and 0.12s already elapsed since deliver_text -> sleeps 0.38s BEFORE close()
+            rc1, ev1 = _run_case(
+                audio_source="retry",
+                dry_run=False,
+                restore_sec=0.5,
+                paste_outcome=PasteOutcome(True, True, "ok", "WindowsTerminal", used_clipboard_paste=True),
+                now_seq=[10.10, 10.12],
+                paste_ts=10.00,
+                host_platform="linux",
+                wsl_host=True,
+            )
+            self.assertEqual(rc1, 0)
+            self.assertEqual([e[0] for e in ev1], ["sleep", "close"])
+            self.assertAlmostEqual(ev1[0][1], 0.38, places=4)
+
+            # 2) macOS once with used_clipboard_paste=True (no explicit _last_clipboard_paste_mono) -> sleeps remaining <= 0.25s BEFORE close()
+            rc2, ev2 = _run_case(
+                audio_source="file",
+                dry_run=False,
+                restore_sec=0.25,
+                paste_outcome=PasteOutcome(True, True, "ok", "Notes", used_clipboard_paste=True),
+                now_seq=[20.00, 20.03],
+                host_platform="darwin",
+            )
+            self.assertEqual(rc2, 0)
+            self.assertEqual([e[0] for e in ev2], ["sleep", "close"])
+            self.assertAlmostEqual(ev2[0][1], 0.22, places=4)
+
+            # 2b) macOS synchronous pbcopy fallback sets async_clipboard_restore_sec=0.0 -> zero wasted 250ms sleep
+            rc2b, ev2b = _run_case(
+                audio_source="file",
+                dry_run=False,
+                restore_sec=0.0,
+                paste_outcome=PasteOutcome(True, True, "ok", "Notes", used_clipboard_paste=True),
+                now_seq=[21.00, 21.01],
+                paste_ts=0.0,
+                host_platform="darwin",
+            )
+            self.assertEqual(rc2b, 0)
+            self.assertEqual(ev2b, [("close", 0.0)])
+
+            # 3) Already past restore window (e.g. slow archive transcode) -> no extra sleep
+            rc3, ev3 = _run_case(
+                audio_source="retry",
+                dry_run=False,
+                restore_sec=0.5,
+                paste_outcome=PasteOutcome(True, True, "ok", "WindowsTerminal", used_clipboard_paste=True),
+                now_seq=[30.60, 30.61],
+                paste_ts=30.00,
+                host_platform="linux",
+                wsl_host=True,
+            )
+            self.assertEqual(rc3, 0)
+            self.assertEqual(ev3, [("close", 0.0)])
+
+            # 4) Direct delivery (used_clipboard_paste=False), clipboard-only fallback, dry_run, and native Linux X11 sync platform -> zero wait
+            for label, src, dr, rsec, pout, hplat, is_wsl_flag, env_ov in (
+                ("direct_tmux", "retry", False, 0.25, PasteOutcome(True, False, "tmux", "Ghostty", used_clipboard_paste=False), "darwin", False, None),
+                ("focus_fallback", "file", False, 0.5, PasteOutcome(False, True, "focus_changed", "Chrome", used_clipboard_paste=False), "linux", True, None),
+                ("dry_run", "file", True, 0.5, None, "darwin", False, None),
+                ("sync_linux_x11", "retry", False, 0.0, PasteOutcome(True, True, "ok", "kitty", used_clipboard_paste=True), "linux", False, {"DISPLAY": ":0"}),
+            ):
+                rc_no, ev_no = _run_case(
+                    audio_source=src,
+                    dry_run=dr,
+                    restore_sec=rsec,
+                    paste_outcome=pout,
+                    now_seq=[40.0, 40.0],
+                    host_platform=hplat,
+                    wsl_host=is_wsl_flag,
+                    extra_env=env_ov,
+                )
+                self.assertEqual(rc_no, 0, msg=label)
+                self.assertEqual(ev_no, [("close", 0.0)], msg=label)
+
+            # 5) KeyboardInterrupt during async clipboard restore wait still guarantees plat.close() and propagates interrupt
+            rc_ki, ev_ki = _run_case(
+                audio_source="retry",
+                dry_run=False,
+                restore_sec=0.5,
+                paste_outcome=PasteOutcome(True, True, "ok", "WindowsTerminal", used_clipboard_paste=True),
+                now_seq=[50.10, 50.12],
+                paste_ts=50.00,
+                host_platform="linux",
+                wsl_host=True,
+                sleep_exc=KeyboardInterrupt(),
+            )
+            self.assertIsNone(rc_ki)
+            self.assertEqual([e[0] for e in ev_ki], ["sleep", "close"])
+            self.assertAlmostEqual(ev_ki[0][1], 0.38, places=4)
 
 
 if __name__ == "__main__":

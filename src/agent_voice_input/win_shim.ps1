@@ -233,16 +233,38 @@ function Get-ClipFailReason([long]$startTick, [int]$deadlineMs) {
     if ($deadlineMs -gt 0 -and [VoiceWinShim]::IsDeadlineExceeded($startTick, $deadlineMs)) { return "paste_deadline_exceeded" }
     return "clipboard_failed"
 }
-function Set-ClipboardSafe([string]$val, [long]$startTick = 0L, [int]$deadlineMs = 0) {
+function Set-ClipboardPersistent([string]$val, [long]$startTick = 0L, [int]$deadlineMs = 0, [bool]$requireOwnedTransient = $false) {
     for ($i = 0; $i -lt 3; $i++) {
-        if ($deadlineMs -gt 0 -and [VoiceWinShim]::IsDeadlineExceeded($startTick, $deadlineMs)) { return $false }
+        if ($deadlineMs -gt 0 -and [VoiceWinShim]::IsDeadlineExceeded($startTick, $deadlineMs)) {
+            return @{ ok = $false; reason = "paste_deadline_exceeded" }
+        }
+        $attemptReason = ""
         try {
-            if ([VoiceWinShim]::WriteClipTextOnce($val, $false, $startTick, $deadlineMs)) { return $true }
-        } catch { }
-        if ($deadlineMs -gt 0 -and [VoiceWinShim]::IsDeadlineExceeded($startTick, $deadlineMs)) { return $false }
+            if ([VoiceWinShim]::WriteClipTextOnce($val, $false, $startTick, $deadlineMs, $requireOwnedTransient, [ref]$attemptReason)) {
+                return @{ ok = $true; reason = "" }
+            }
+        } catch {
+            $attemptReason = "clipboard_failed"
+        }
+        if ($attemptReason -eq "clipboard_changed") {
+            return @{ ok = $false; reason = "clipboard_changed" }
+        }
+        if ($attemptReason -eq "paste_deadline_exceeded") {
+            return @{ ok = $false; reason = "paste_deadline_exceeded" }
+        }
+        if ($attemptReason -eq "clipboard_set_failed") {
+            return @{ ok = $false; reason = (Get-ClipFailReason $startTick $deadlineMs) }
+        }
+        if ($deadlineMs -gt 0 -and [VoiceWinShim]::IsDeadlineExceeded($startTick, $deadlineMs)) {
+            return @{ ok = $false; reason = "paste_deadline_exceeded" }
+        }
         if ($i -lt 2) { Start-Sleep -Milliseconds 10 }
     }
-    return $false
+    return @{ ok = $false; reason = (Get-ClipFailReason $startTick $deadlineMs) }
+}
+function Set-ClipboardSafe([string]$val, [long]$startTick = 0L, [int]$deadlineMs = 0) {
+    $res = Set-ClipboardPersistent $val $startTick $deadlineMs $false
+    return [bool]$res.ok
 }
 function Set-ClipboardTransient([string]$val, [long]$startTick = 0L, [int]$deadlineMs = 0) {
     for ($i = 0; $i -lt 3; $i++) {
@@ -450,25 +472,34 @@ try {
                                     $tokConflict2 = ($expectTok -ne "") -and ($curTok2 -ne $expectTok)
                                     $winMatch2 = (($thwnd -le 0) -or ($h2 -eq $thwnd)) -and (($expectProc -eq "") -or ($p2Norm -eq $expectProc)) -and ((-not $expectTerm) -or ($AllowedTerminals -contains $p2Norm)) -and (-not $tokConflict2)
                                     if (-not $winMatch2) {
-                                        if ($fbTxt -ne $txt) { $clipOk = Set-ClipboardSafe $fbTxt $cmdEnqueuedTick $pasteDeadlineMs }
-                                        else { $clipOk = Set-ClipboardSafe $txt $cmdEnqueuedTick $pasteDeadlineMs }
+                                        $clipRes = Set-ClipboardPersistent $fbTxt $cmdEnqueuedTick $pasteDeadlineMs $true
+                                        $clipOk = [bool]$clipRes.ok
+                                        if (-not $clipOk -and $clipRes.reason -ne "clipboard_changed") { [VoiceWinShim]::FlushPendingClipRestore() }
                                         if ($clipOk -and (-not $suppressBeep)) { Invoke-Tone "focus" }
-                                        Write-JsonLine @{ type = "reply"; reply = "paste"; seq_id = $seq; ok = $true; pasted = $false; clipboard = $clipOk; reason = $(if ($clipOk) { "focus_changed" } else { Get-ClipFailReason $cmdEnqueuedTick $pasteDeadlineMs }); fg_process = $p2 }
+                                        Write-JsonLine @{ type = "reply"; reply = "paste"; seq_id = $seq; ok = $true; pasted = $false; clipboard = $clipOk; reason = $(if ($clipOk) { "focus_changed" } else { [string]$clipRes.reason }); fg_process = $p2 }
                                     } elseif ([VoiceWinShim]::IsAnyPasteBlockingKeyDown()) {
-                                        $clipOk = Set-ClipboardSafe $fbTxt $cmdEnqueuedTick $pasteDeadlineMs
+                                        $clipRes = Set-ClipboardPersistent $fbTxt $cmdEnqueuedTick $pasteDeadlineMs $true
+                                        $clipOk = [bool]$clipRes.ok
+                                        if (-not $clipOk -and $clipRes.reason -ne "clipboard_changed") { [VoiceWinShim]::FlushPendingClipRestore() }
                                         if ($clipOk -and (-not $suppressBeep)) { Invoke-Tone "focus" }
-                                        Write-JsonLine @{ type = "reply"; reply = "paste"; seq_id = $seq; ok = $true; pasted = $false; clipboard = $clipOk; reason = $(if ($clipOk) { "hotkey_held" } else { Get-ClipFailReason $cmdEnqueuedTick $pasteDeadlineMs }); fg_process = $p2 }
+                                        Write-JsonLine @{ type = "reply"; reply = "paste"; seq_id = $seq; ok = $true; pasted = $false; clipboard = $clipOk; reason = $(if ($clipOk) { "hotkey_held" } else { [string]$clipRes.reason }); fg_process = $p2 }
                                     } elseif ($pasteDeadlineMs -gt 0 -and [VoiceWinShim]::IsDeadlineExceeded($cmdEnqueuedTick, $pasteDeadlineMs)) {
+                                        [VoiceWinShim]::FlushPendingClipRestore()
                                         Write-JsonLine @{ type = "reply"; reply = "paste"; seq_id = $seq; ok = $true; pasted = $false; clipboard = $false; reason = "paste_deadline_exceeded"; fg_process = $p2 }
+                                    } elseif (-not [VoiceWinShim]::IsCurrentTransientClipOwned()) {
+                                        [VoiceWinShim]::CancelPendingClipRestore()
+                                        Write-JsonLine @{ type = "reply"; reply = "paste"; seq_id = $seq; ok = $true; pasted = $false; clipboard = $false; reason = "clipboard_changed"; fg_process = $p2 }
                                     } else {
                                         $sent = [VoiceWinShim]::SendPasteChord($pasteChord)
                                         if ($sent) {
+                                            [VoiceWinShim]::ArmPendingClipRestore()
                                             Write-JsonLine @{ type = "reply"; reply = "paste"; seq_id = $seq; ok = $true; pasted = $true; clipboard = $true; reason = "ok"; fg_process = $p2 }
                                         } else {
-                                            if ($fbTxt -ne $txt) { $clipOk = Set-ClipboardSafe $fbTxt $cmdEnqueuedTick $pasteDeadlineMs }
-                                            else { $clipOk = Set-ClipboardSafe $txt $cmdEnqueuedTick $pasteDeadlineMs }
+                                            $clipRes = Set-ClipboardPersistent $fbTxt $cmdEnqueuedTick $pasteDeadlineMs $true
+                                            $clipOk = [bool]$clipRes.ok
+                                            if (-not $clipOk -and $clipRes.reason -ne "clipboard_changed") { [VoiceWinShim]::FlushPendingClipRestore() }
                                             if ($clipOk -and (-not $suppressBeep)) { Invoke-Tone "focus" }
-                                            Write-JsonLine @{ type = "reply"; reply = "paste"; seq_id = $seq; ok = $true; pasted = $false; clipboard = $clipOk; reason = $(if ($clipOk) { "send_input_failed" } else { Get-ClipFailReason $cmdEnqueuedTick $pasteDeadlineMs }); fg_process = $p2 }
+                                            Write-JsonLine @{ type = "reply"; reply = "paste"; seq_id = $seq; ok = $true; pasted = $false; clipboard = $clipOk; reason = $(if ($clipOk) { "send_input_failed" } else { [string]$clipRes.reason }); fg_process = $p2 }
                                         }
                                     }
                                 }

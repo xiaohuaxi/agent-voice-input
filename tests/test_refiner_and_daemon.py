@@ -656,8 +656,9 @@ class ExamplesAndShimInvariantsTests(unittest.TestCase):
         self.assertIn("hotkey_held", shim)
         self.assertIn("force_clipboard_only", shim)
         self.assertIn("Set-ClipboardSafe", shim)
-        self.assertIn("if ($fbTxt -ne $txt) { $clipOk = Set-ClipboardSafe $fbTxt $cmdEnqueuedTick $pasteDeadlineMs }", shim)
-        self.assertIn('if ($clipOk) { "send_input_failed" } else { Get-ClipFailReason $cmdEnqueuedTick $pasteDeadlineMs }', shim)
+        self.assertIn("Set-ClipboardPersistent", shim)
+        self.assertIn("$clipRes = Set-ClipboardPersistent $fbTxt $cmdEnqueuedTick $pasteDeadlineMs $true", shim)
+        self.assertIn('if ($clipOk) { "send_input_failed" } else { [string]$clipRes.reason }', shim)
         self.assertNotIn("$fbOk", shim)
         m_send = re.search(r"public static bool SendPasteChord\([^)]*\)\s*\{[^}]*\}", shim, re.S)
         self.assertIsNotNone(m_send)
@@ -5068,7 +5069,7 @@ class SerialPipelineAndPasteBoundaryTests(unittest.TestCase):
                 t_a = _QueuedUtterance(seq_id=1, raw_wav=b"", audio_source="winmm", origin_win=origin, cancel_token=CancelToken())
                 out_a = daemon_ab._deliver_for_utterance(t_a, "第一句A", origin)
                 self.assertTrue(out_a.pasted and out_a.used_clipboard_paste)
-                # Advance only 30ms (< 150ms settle window) then deliver drifted utterance B
+                # Advance only 30ms (< 500ms WSL restore settle window) then deliver drifted utterance B
                 now_t[0] += 0.03
                 drifted_b = ForegroundWindow(hwnd=321, process="WindowsTerminal", title="codex", origin_drifted=True)
                 t_b = _QueuedUtterance(seq_id=2, raw_wav=b"", audio_source="winmm", origin_win=drifted_b, cancel_token=CancelToken())
@@ -5076,10 +5077,10 @@ class SerialPipelineAndPasteBoundaryTests(unittest.TestCase):
                 self.assertFalse(out_b.pasted)
                 self.assertTrue(out_b.clipboard)
                 self.assertEqual(out_b.reason, "focus_changed")
-                # B MUST have slept remaining ~0.12s BEFORE issuing force_clipboard_only!
+                # B MUST have slept remaining ~0.47s BEFORE issuing force_clipboard_only!
                 self.assertEqual(
                     order_log,
-                    [("paste:第一句A", 200.0), ("sleep", 0.12), ("fallback_copy:切窗句B", 200.15)],
+                    [("paste:第一句A", 200.0), ("sleep", 0.47), ("fallback_copy:切窗句B", 200.5)],
                 )
             finally:
                 wsl_ab._shim = None
@@ -9731,6 +9732,9 @@ class V092aInflightCancelAndConcurrentStage2Tests(unittest.TestCase):
             "Clipboard Viewer Ignore",
             "AgentVoiceInputTransient",
             "AgentVoiceInputRestored",
+            "ClipRestoreDelayMs = 500",
+            "ArmPendingClipRestore",
+            "IsCurrentTransientClipOwned",
             "CancelPendingClipRestore",
             "WriteClipTextOnce",
             "FlushPendingClipRestore",
@@ -9740,6 +9744,7 @@ class V092aInflightCancelAndConcurrentStage2Tests(unittest.TestCase):
             "MaxClipSnapshotBytes = 10 * 1024 * 1024",
             "IsDeadlineExceeded",
             "paste_deadline_exceeded",
+            "clipboard_changed",
             "deadline_ms",
             "store.HasFormatWhenOpen(CF_DIBV5) ? CF_DIBV5 : CF_DIB",
             "step8 read exception refused voice paste",
@@ -9754,21 +9759,79 @@ class V092aInflightCancelAndConcurrentStage2Tests(unittest.TestCase):
             "Set-ClipboardTransient $fbTxt",
         ):
             self.assertNotIn(forbidden_tok, shim, msg=forbidden_tok)
-        # In WriteClipTextCore, both branches check deadline after EmptyWhenOpen() and before SetFormatBytesWhenOpen();
-        # in the transient branch, pending restore timer must be stopped BEFORE EmptyWhenOpen().
+        # In WriteClipTextCore:
+        # - Never auto-arms restore timer inside WriteClipTextCore (explicit ArmPendingClipRestore after SendPasteChord).
+        # - Both branches check isDeadlineExceededFn() BEFORE EmptyWhenOpen(), never between EmptyWhenOpen() and SetFormatBytesWhenOpen().
+        # - Persistent branch checks requireOwnedTransient BEFORE EmptyWhenOpen(), cancels prior restore ONLY after
+        #   SetFormatBytesWhenOpen() succeeds, and recovers st.SavedClip in the same open lock if SetFormatBytesWhenOpen() fails.
+        # - Transient branch stops prior timer ONLY AFTER EmptyWhenOpen() succeeds (never stopping timer on failed EmptyWhenOpen),
+        #   and restores nextSnap in the same open lock if SetFormatBytesWhenOpen fails.
         wc_block = shim.split("private static bool WriteClipTextCore(", 1)[1].split("private static void FlushClipRestoreCore(", 1)[0]
+        self.assertNotIn("armTimerFn", wc_block)
         persist_part, transient_part = wc_block.split("bool preHung = store.IsOwnerHung();", 1)
+        persist_before_empty, persist_after_empty = persist_part.split("store.EmptyWhenOpen()", 1)
+        self.assertIn("requireOwnedTransient && !IsCurrentTransientClipOwnedCore(st, store)", persist_before_empty)
+        self.assertIn('failReason = "clipboard_changed";', persist_before_empty)
         self.assertLess(
-            transient_part.index("if (stopTimerFn != null) stopTimerFn();"),
-            transient_part.index("store.EmptyWhenOpen()"),
+            persist_after_empty.index("store.SetFormatBytesWhenOpen("),
+            persist_after_empty.index("CancelClipRestoreCore(st, stopTimerFn);"),
+        )
+        self.assertIn("RestoreSnapDataWhenOpen(store, st.SavedClip);", persist_after_empty)
+        transient_before_empty, transient_after_empty = transient_part.split("store.EmptyWhenOpen()", 1)
+        self.assertIn("CaptureOpenClip(", transient_before_empty)
+        self.assertNotIn("stopTimerFn()", transient_before_empty)
+        self.assertIn("if (stopTimerFn != null) stopTimerFn();", transient_after_empty)
+        self.assertLess(
+            transient_after_empty.index("if (stopTimerFn != null) stopTimerFn();"),
+            transient_after_empty.index("store.SetFormatBytesWhenOpen("),
         )
         self.assertIn("nextSnap = ClipSnap.Unrestorable;", transient_part)
+        self.assertIn("RestoreSnapDataWhenOpen(store, nextSnap);", transient_part)
         for branch_name, branch_src in (("persistent", persist_part), ("transient", transient_part)):
-            after_empty = branch_src.split("store.EmptyWhenOpen()", 1)[1]
+            before_empty, after_empty = branch_src.split("store.EmptyWhenOpen()", 1)
+            self.assertIn("isDeadlineExceededFn()", before_empty, msg=f"{branch_name} branch missing pre-EmptyWhenOpen deadline check")
             before_set = after_empty.split("store.SetFormatBytesWhenOpen(", 1)[0]
-            self.assertIn("isDeadlineExceededFn()", before_set, msg=f"{branch_name} branch missing post-EmptyWhenOpen deadline check")
-        # Read-only cache directory CS0016 write failures must fall back to uncached Add-Type without masking real C# errors.
+            self.assertNotIn("isDeadlineExceededFn()", before_set, msg=f"{branch_name} branch must not abort on deadline after EmptyWhenOpen()")
+        # In win_shim.ps1 paste branch:
+        # - All three post-transient persistent downgrades (focus_changed, hotkey_held, send_input_failed)
+        #   require transient ownership ($true) and skip FlushPendingClipRestore() on clipboard_changed.
+        # - Post-write paste_deadline_exceeded (strictly AFTER Set-ClipboardTransient) flushes pending restore immediately.
+        # - Pre-SendPasteChord ownership check rejects external clipboard changes with clipboard_changed without overwriting.
+        # - ArmPendingClipRestore() is called ONLY after SendPasteChord returns $true.
         ps1_text = SHIM_SCRIPT.read_text(encoding="ascii")
+        paste_block = ps1_text.split('elseif ($op -eq "paste") {', 1)[1].split('} elseif ($op -eq "rec_start") {', 1)[0]
+        post_transient_block = paste_block.split("Set-ClipboardTransient $txt $cmdEnqueuedTick $pasteDeadlineMs", 1)[1]
+        self.assertEqual(
+            post_transient_block.count("Set-ClipboardPersistent $fbTxt $cmdEnqueuedTick $pasteDeadlineMs $true"),
+            3,
+        )
+        self.assertEqual(
+            post_transient_block.count('if (-not $clipOk -and $clipRes.reason -ne "clipboard_changed") { [VoiceWinShim]::FlushPendingClipRestore() }'),
+            3,
+        )
+        self.assertLess(
+            post_transient_block.index("[VoiceWinShim]::IsCurrentTransientClipOwned()"),
+            post_transient_block.index("[VoiceWinShim]::SendPasteChord($pasteChord)"),
+        )
+        self.assertLess(
+            post_transient_block.index("[VoiceWinShim]::SendPasteChord($pasteChord)"),
+            post_transient_block.index("[VoiceWinShim]::ArmPendingClipRestore()"),
+        )
+        dl_branch = post_transient_block.split(
+            'elseif ($pasteDeadlineMs -gt 0 -and [VoiceWinShim]::IsDeadlineExceeded($cmdEnqueuedTick, $pasteDeadlineMs)) {',
+            1,
+        )[1].split("} elseif (", 1)[0]
+        self.assertIn("[VoiceWinShim]::FlushPendingClipRestore()", dl_branch)
+        self.assertIn('reason = "paste_deadline_exceeded"', dl_branch)
+        self.assertNotIn("Set-ClipboardPersistent", dl_branch)
+        own_branch = post_transient_block.split("IsCurrentTransientClipOwned()) {", 1)[1].split("} else {", 1)[0]
+        self.assertIn("[VoiceWinShim]::CancelPendingClipRestore()", own_branch)
+        self.assertIn('reason = "clipboard_changed"', own_branch)
+        self.assertNotIn("Set-ClipboardSafe", own_branch)
+        self.assertNotIn("Set-ClipboardPersistent", own_branch)
+        sent_true_branch = post_transient_block.split("if ($sent) {", 1)[1].split("} else {", 1)[0]
+        self.assertIn("[VoiceWinShim]::ArmPendingClipRestore()", sent_true_branch)
+        # Read-only cache directory CS0016 write failures must fall back to uncached Add-Type without masking real C# errors.
         compile_err_block = ps1_text.split("if ($cr.Errors.HasErrors) {", 1)[1].split("} elseif (Test-Path -LiteralPath $tmpDll) {", 1)[0]
         self.assertIn('"CS0016"', compile_err_block)
         self.assertIn('"CS1567"', compile_err_block)

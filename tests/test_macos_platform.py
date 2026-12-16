@@ -40,6 +40,7 @@ from agent_voice_input.platform_macos import (  # noqa: E402
     APPLE_TERMINAL_BUNDLE_ID,
     GHOSTTY_BUNDLE_ID,
     ITERM2_BUNDLE_ID,
+    MACOS_CLIP_RESTORE_DELAY_SEC,
     MACOS_TERMINALS,
     MACOS_TERMINAL_BUNDLE_IDS,
     MAC_SHIM_DIR,
@@ -5176,6 +5177,30 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
                 self.assertEqual(beeps, [])
                 self.assertEqual(osa_cmd_v_calls[0], 0)
                 self.assertEqual(legacy_deadlines, [(750, 1.0)])
+
+                # 10. _last_clipboard_paste_mono is recorded ONLY when mac_shim paste_clip armed async restore,
+                #     and reset to 0.0 on synchronous pbcopy fallback so CLI once/retry never sleeps 250ms needlessly.
+                plat._shim_caps = frozenset({"paste_clip"})
+                plat._shim_rpc = lambda payload, **kw: (  # type: ignore[method-assign]
+                    {"ok": True, "posted": True, "clipboard": True, "reason": "ok", "fg_process": "Notes"}
+                    if payload.get("cmd") == "paste_clip"
+                    else orig_rpc(payload, **kw)
+                )
+                out_shim_ok = plat.deliver_text("shim_ok", seq_id=15, origin_window=origin)
+                self.assertTrue(out_shim_ok.pasted and out_shim_ok.used_clipboard_paste)
+                self.assertGreater(plat._last_clipboard_paste_mono, 0.0)
+                self.assertEqual(plat.async_clipboard_restore_sec, MACOS_CLIP_RESTORE_DELAY_SEC)
+
+                plat._shim_caps = frozenset()
+                plat._shim_rpc = lambda payload, **kw: (  # type: ignore[method-assign]
+                    {"ok": True, "posted": True, "reason": "ok", "fg_process": "Notes"}
+                    if payload.get("cmd") == "paste_cmd_v"
+                    else orig_rpc(payload, **kw)
+                )
+                out_pb_ok = plat.deliver_text("pbcopy_ok", seq_id=16, origin_window=origin)
+                self.assertTrue(out_pb_ok.pasted and out_pb_ok.used_clipboard_paste)
+                self.assertEqual(plat._last_clipboard_paste_mono, 0.0)
+                self.assertEqual(plat.async_clipboard_restore_sec, 0.0)
             finally:
                 plat.close()
 

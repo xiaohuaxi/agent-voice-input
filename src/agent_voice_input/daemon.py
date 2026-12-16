@@ -407,7 +407,7 @@ class VoiceInputDaemon:
         tracker: SessionTracker | None = None,
         clock_fn: Callable[[], float] = time.monotonic,
         sleep_fn: Callable[[float], None] = time.sleep,
-        paste_settle_sec: float = DEFAULT_PASTE_SETTLE_SEC,
+        paste_settle_sec: float | None = None,
         log_max_bytes: int = DEFAULT_DAEMON_LOG_MAX_BYTES,
         config_sig: str | None = None,
         config_path: str | None = None,
@@ -612,7 +612,16 @@ class VoiceInputDaemon:
         self._idle_hold_hint_count: int = 0
         self._last_idle_hold_hint_ts: float = -1e9
         self.clock_fn, self.sleep_fn = clock_fn, sleep_fn
-        self._paste_settle_sec = max(0.0, float(paste_settle_sec))
+        if paste_settle_sec is None:
+            raw_plat_settle = getattr(self.platform, "clipboard_paste_settle_sec", None)
+            eff_settle = (
+                float(raw_plat_settle)
+                if isinstance(raw_plat_settle, (int, float)) and not isinstance(raw_plat_settle, bool)
+                else DEFAULT_PASTE_SETTLE_SEC
+            )
+        else:
+            eff_settle = float(paste_settle_sec)
+        self._paste_settle_sec = max(0.0, eff_settle)
         # Strict global lock hierarchy:
         # _stage1_lock / _deliver_lock -> _hud_lock (H) -> _lock / _commit_cv / _capture_cv (L) -> Leaf locks
         self._hud_lock = threading.Lock()
