@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.26.0] - 2026-12-16
+
 ### Added
 - **Zero-extra-login local Codex CLI Stage 2 refiner (`codex-cli` via `codex app-server`)**: Added standalone `refiner_codex_cli.py` (`CodexCliRefiner`, default `gpt-6.1-terra` with implicit fallback to `gpt-6-luna`, default `effort = "low"`, never passes Fast mode, never reads `~/.codex/auth.json` or writes `~/.codex/sessions`), using a 4-step `codex app-server` handshake (`initialize` -> `account/read` enforcing ChatGPT subscription -> `config/read` rejecting custom `openai_base_url` and dynamically disabling all user MCP servers -> paginated `model/list`), isolated `0700` empty workdir with allowlisted child env, memory-only `ephemeral = true` thread LRU with `thread/unsubscribe`, fail-closed event-stream tool sentinels and reverse-request rejection, and `turn/interrupt` graceful cancellation. Integrated single-probe `resolve_codex_cli_status` pass-through across `auto` routing (priority: explicit hints -> official `chatgpt` OAuth -> `codex-cli` with fail-closed probe protection -> paid API keys -> `off`), seamless `daemon.py` OAuth hot-reload (`codex-cli <-> chatgpt` with worker shutdown and `GeneralHistoryStore` reset), `doctor --ping` (`--no-infer` handshake vs. live inference), and gentle CLI upgrade tips pointing to `agent-voice-input auth login`.
 - **Persistent `general`-mode personal dictation history (`<app_home>/general/history.json`)**: Added Tier 2 `general_history_store.py` (`0700`/`0600` atomic writes via `py_zerokit.atomic_io`, non-blocking directory-fd `flock`, orphan `.pyzk.*.tmp` cleanup, Schema v1 JSON with redacted SHA-256 `receiver_fingerprint`, `8 MiB` hard cap, no TTL, fail-open recovery) and `[refiner.general_history] persist = "always" | "on_exit" | "off"` (default `"always"`). Existing users with `[refiner.general_history] enabled = true` now persist snapshots by default (set `persist = "off"` to restore pure in-memory behavior). All modes (including `"off"`) now skip entries matching `redact_secrets` before admitting them to memory or disk; daemon loads/cleans strictly after `daemon.lock`, flushes in `close()` (including `SIGHUP` and urgent `SIGTERM`) before archive waits and lock release, and atomically isolates/clears personal history on runtime OAuth account switches (including first-request `(pinned_profile, expected_account_sub)` verification and `OAuthTransientError` `refresh_leeway_sec=0` fallback fix).
@@ -446,7 +448,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 - **Initial WSL2 release**: Two-stage context-aware voice input daemon and CLI for coding agents (**Codex**, **Claude Code**, **AGY**) on Windows + WSL2, featuring native `win_shim.ps1` WASAPI capture, global hotkey & HUD bridge, active terminal session discovery, `ffmpeg` loudness normalization with local silence gating, and safe paste without auto-pressing `Enter`.
 
-[Unreleased]: https://github.com/xiaohuaxi/agent-voice-input/compare/v0.25.0...HEAD
+[Unreleased]: https://github.com/xiaohuaxi/agent-voice-input/compare/v0.26.0...HEAD
+[0.26.0]: https://github.com/xiaohuaxi/agent-voice-input/compare/v0.25.0...v0.26.0
 [0.25.0]: https://github.com/xiaohuaxi/agent-voice-input/compare/v0.24.0...v0.25.0
 [0.24.0]: https://github.com/xiaohuaxi/agent-voice-input/compare/v0.23.2...v0.24.0
 [0.23.2]: https://github.com/xiaohuaxi/agent-voice-input/compare/v0.23.1...v0.23.2
