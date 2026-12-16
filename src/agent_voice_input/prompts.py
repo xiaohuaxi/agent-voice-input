@@ -63,8 +63,9 @@ DICTATION_GOAL_AND_RULES = (
 AGENT_MODE_GUIDANCE = (
     "\nMode: coding-agent input (the edited text will be sent to a CLI or IDE coding agent).\n"
     "- Align file paths, identifiers, CLI flags, and model names with <session_reference_log> and "
-    "<workspace_git_status> when present, preserving exact casing (e.g., refiner.py, SessionTracker, "
-    "RControl, gpt-6-luna).\n"
+    "<workspace_git_status> when present, preserving exact casing and spoken symbol prefixes or extensions "
+    "(e.g., refiner.py, SessionTracker, RControl, gpt-6-luna; 点 harness -> .harness, "
+    "斜杠 compact -> /compact, --force).\n"
     "- If <prior_session_reference> is present, it is a read-only excerpt from an earlier session in the same "
     "workspace for terminology and background spelling only; whenever <session_reference_log> or "
     "<workspace_git_status> shows a new or different topic, always prioritize the current session and workspace.\n"
@@ -132,6 +133,17 @@ REFINER_TASK_REMINDER = (
     "backticks (unless explicitly dictated).</task_reminder>"
 )
 CODEX_NO_TOOLS_NOTE = "\n\nYou have no tools available. Output only the edited plain text."
+GPT_ANTI_COMPRESSION_ADDENDUM = (
+    "\n\nLong-monologue fidelity (light-touch copy-edit only):\n"
+    "- Preserve the speaker's original sentence order, substantive hedges/qualifiers "
+    "(e.g., 我觉得/应该/可能/不确定), explanatory framing, and deliberate emphasis.\n"
+    "- Do NOT merge distant clauses, condense multi-sentence elaborations into denser prose, "
+    "or drop a follow-up sentence just because it reinforces an earlier point.\n"
+    "- Never convert flowing spoken paragraphs into numbered or bulleted lists unless the "
+    "speaker explicitly dictates list numbers for each item.\n"
+    "- Still remove fillers, stutters, accidental word/phrase repeats, and self-cancelled "
+    "false starts (Rules 2-3)."
+)
 
 SINGLE_HOP_HEADER = (
     "You are a stateless, non-conversational voice-dictation transcriber and text editor, NOT a chat or coding assistant.\n"

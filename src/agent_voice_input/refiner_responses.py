@@ -80,6 +80,7 @@ from .openai_oauth import (
     require_401_account_sub,
     stat_signature as oauth_stat_signature,
 )
+from .prompts import GPT_ANTI_COMPRESSION_ADDENDUM
 from .refiner_core import (
     BaseRefiner,
     NoopRefiner,
@@ -1384,6 +1385,8 @@ class OpenAIResponsesRefiner(BaseRefiner):
         instructions = resolve_refiner_prompt(
             self.cfg, mode=mode, has_personal_history=has_personal
         )
+        if mode != "general":
+            instructions = f"{instructions}{GPT_ANTI_COMPRESSION_ADDENDUM}"
         tsec = effective_refiner_timeout_sec(self.cfg.refiner.timeout_sec, len(clean_draft))
         logical_deadline = t0 + tsec
 

@@ -6274,6 +6274,173 @@ class SerialPipelineAndPasteBoundaryTests(unittest.TestCase):
                 ref_gen.close()
                 srv_gen.close()
 
+    def test_gpt_anti_compression_scope_across_responses_chatgpt_and_gemini(self) -> None:
+        from agent_voice_input.config import GeneralHistoryConfig
+        from agent_voice_input.openai_oauth import REQUIRED_SCOPE, STORE_FILENAME, STORE_VERSION
+        from agent_voice_input.prompts import (
+            AGENT_MODE_GUIDANCE,
+            GPT_ANTI_COMPRESSION_ADDENDUM,
+            REFINER_GENERAL_HISTORY_SYSTEM_PROMPT,
+            REFINER_GENERAL_SYSTEM_PROMPT,
+            REFINER_SYSTEM_PROMPT,
+        )
+        from agent_voice_input.refiner_core import resolve_refiner_prompt
+
+        self.assertIn("点 harness -> .harness, 斜杠 compact -> /compact, --force", AGENT_MODE_GUIDANCE)
+        for shared_prompt in (
+            REFINER_SYSTEM_PROMPT,
+            REFINER_GENERAL_SYSTEM_PROMPT,
+            REFINER_GENERAL_HISTORY_SYSTEM_PROMPT,
+        ):
+            self.assertNotIn(GPT_ANTI_COMPRESSION_ADDENDUM, shared_prompt)
+
+        sse_ok = (
+            'event: response.output_text.delta\ndata: {"type":"response.output_text.delta","delta":"精修完成"}\n\n'
+            'event: response.completed\ndata: {"type":"response.completed","response":{"status":"completed"}}\n\n'
+        ).encode("utf-8")
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            # 1. OpenAIResponsesRefiner (both API-key openai and official ChatGPT OAuth)
+            auth_dir = tmp / ".agent-voice-input" / "auth"
+            auth_dir.mkdir(parents=True, exist_ok=True)
+            os.chmod(auth_dir, 0o700)
+            now = int(time.time())
+            store_file = auth_dir / STORE_FILENAME
+            store_file.write_text(
+                json.dumps(
+                    {
+                        "version": STORE_VERSION,
+                        "active_profile": "default",
+                        "profiles": {
+                            "default": {
+                                "client_id": "oaiapp_prompt_scope_test",
+                                "ext_agent_host_id": "urn:uuid:11111111-2222-3333-4444-555555555555",
+                                "status": "connected",
+                                "access_token": "oauth-tok-prompt-scope",
+                                "refresh_token": "oauth-ref-prompt-scope",
+                                "token_type": "Bearer",
+                                "scope": f"openid profile email offline_access {REQUIRED_SCOPE}",
+                                "expires_at": now + 3600,
+                                "earliest_refresh_at": now + 1800,
+                                "obtained_at": now,
+                                "refreshed_at": now,
+                                "account_sub": "sub-prompt-scope",
+                                "account_email": "user@example.test",
+                            }
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            os.chmod(store_file, 0o600)
+
+            for prov, extra_env, extra_kwargs in (
+                ("openai", {"HOME": str(tmp), "OPENAI_API_KEY": "sk-resp-scope-0001"}, {}),
+                ("chatgpt", {"HOME": str(tmp)}, {"auth_dir": auth_dir}),
+            ):
+                seen_bodies: list[dict[str, object]] = []
+
+                def _capture_sse(req: HttpRequest, _bag: list[dict[str, object]] = seen_bodies) -> HttpResponse:
+                    _bag.append(json.loads(req.body.decode("utf-8")))
+                    return HttpResponse(200, {"content-type": "text/event-stream"}, sse_ok)
+
+                cfg = Config(
+                    refiner=RefinerConfig(
+                        provider=prov,
+                        general_history=GeneralHistoryConfig(enabled=True, scope="global"),
+                    )
+                )
+                ref = OpenAIResponsesRefiner(cfg, env=extra_env, transport=_capture_sse, **extra_kwargs)
+                try:
+                    self.assertEqual(ref.refine("看下点 harness 目录", mode="agent").used_fallback, "")
+                    self.assertEqual(ref.refine("明天中午吃面", mode="general").used_fallback, "")
+                    self.assertEqual(
+                        ref.refine(
+                            "把菜单发给我",
+                            mode="general",
+                            general_history=("[12-16 12:00 Notes] 明天中午吃面",),
+                        ).used_fallback,
+                        "",
+                    )
+                finally:
+                    ref.close()
+
+                self.assertEqual(len(seen_bodies), 3, prov)
+                inst_agent = str(seen_bodies[0]["instructions"])
+                inst_gen_plain = str(seen_bodies[1]["instructions"])
+                inst_gen_hist = str(seen_bodies[2]["instructions"])
+
+                self.assertEqual(
+                    inst_agent,
+                    f"{resolve_refiner_prompt(cfg, mode='agent')}{GPT_ANTI_COMPRESSION_ADDENDUM}",
+                    prov,
+                )
+                self.assertIn("点 harness -> .harness", inst_agent, prov)
+                self.assertEqual(
+                    inst_gen_plain,
+                    resolve_refiner_prompt(cfg, mode="general", has_personal_history=False),
+                    prov,
+                )
+                self.assertNotIn(GPT_ANTI_COMPRESSION_ADDENDUM, inst_gen_plain, prov)
+                self.assertEqual(
+                    inst_gen_hist,
+                    resolve_refiner_prompt(cfg, mode="general", has_personal_history=True),
+                    prov,
+                )
+                self.assertIn("<personal_dictation_log>", inst_gen_hist, prov)
+                self.assertNotIn(GPT_ANTI_COMPRESSION_ADDENDUM, inst_gen_hist, prov)
+
+            # 2. GeminiRefiner and OpenAICompatibleRefiner never mount GPT_ANTI_COMPRESSION_ADDENDUM
+            gem_bodies: list[dict[str, object]] = []
+            gem_env = {"GEMINI_API_KEY": "gem_scope_" + ("x" * 16)}
+            cfg_gem = Config(refiner=RefinerConfig(provider="gemini"))
+            gem_ref = create_refiner(
+                cfg_gem,
+                resolve_credentials(cfg_gem, gem_env),
+                env=gem_env,
+                transport=lambda req: (
+                    gem_bodies.append(json.loads(req.body.decode("utf-8")))
+                    or HttpResponse(
+                        200,
+                        {"content-type": "application/json"},
+                        json.dumps({"candidates": [{"content": {"parts": [{"text": "gem ok"}]}}]}).encode("utf-8"),
+                    )
+                ),
+            )
+            gem_ref.refine("看下点 harness", mode="agent")
+            gem_ref.refine("今天天气不错", mode="general")
+            self.assertEqual(len(gem_bodies), 2)
+            gem_agent_sys = gem_bodies[0]["systemInstruction"]["parts"][0]["text"]  # type: ignore[index]
+            gem_gen_sys = gem_bodies[1]["systemInstruction"]["parts"][0]["text"]  # type: ignore[index]
+            self.assertIn("点 harness -> .harness", gem_agent_sys)
+            self.assertNotIn(GPT_ANTI_COMPRESSION_ADDENDUM, gem_agent_sys)
+            self.assertNotIn(GPT_ANTI_COMPRESSION_ADDENDUM, gem_gen_sys)
+
+            compat_bodies: list[dict[str, object]] = []
+            compat_ref = create_refiner(
+                Config(
+                    refiner=RefinerConfig(
+                        provider="openai-compatible",
+                        base_url="http://127.0.0.1:8080/v1",
+                        model="qwen-local",
+                    )
+                ),
+                env={},
+                transport=lambda req: (
+                    compat_bodies.append(json.loads(req.body.decode("utf-8")))
+                    or HttpResponse(
+                        200,
+                        {"content-type": "application/json"},
+                        json.dumps({"choices": [{"message": {"content": "compat ok"}}]}).encode("utf-8"),
+                    )
+                ),
+            )
+            compat_ref.refine("看下点 harness", mode="agent")
+            compat_sys = compat_bodies[0]["messages"][0]["content"]  # type: ignore[index]
+            self.assertIn("点 harness -> .harness", compat_sys)
+            self.assertNotIn(GPT_ANTI_COMPRESSION_ADDENDUM, compat_sys)
+
     def test_responses_parallel_asr_socket_prewarm_and_hermetic_oauth_dir(self) -> None:
         from agent_voice_input.config import resolve_oauth_auth_dir
         import fcntl

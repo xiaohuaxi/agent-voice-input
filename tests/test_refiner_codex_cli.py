@@ -1743,6 +1743,107 @@ class TestCodexCliSentinelsCancelAndProbe(unittest.TestCase):
             finally:
                 ref.close()
 
+    def test_gpt_anti_compression_addendum_and_codex_anti_brevity_overrides(self) -> None:
+        from agent_voice_input import prompts as prompts_mod
+        from agent_voice_input import refiner_codex_cli as codex_cli_mod
+        from agent_voice_input.refiner_core import resolve_refiner_prompt
+
+        addendum = prompts_mod.GPT_ANTI_COMPRESSION_ADDENDUM
+        self.assertIn("Long-monologue fidelity (light-touch copy-edit only):", addendum)
+        self.assertIn("substantive hedges/qualifiers", addendum)
+        self.assertIn("Rules 2-3", addendum)
+
+        # Shared AGENT_MODE_GUIDANCE includes spoken symbol prefixes/extensions; shared prompts never include addendum
+        self.assertIn("点 harness -> .harness, 斜杠 compact -> /compact, --force", prompts_mod.AGENT_MODE_GUIDANCE)
+        self.assertIn("点 harness -> .harness, 斜杠 compact -> /compact, --force", prompts_mod.REFINER_SYSTEM_PROMPT)
+        for shared_txt in (
+            prompts_mod.REFINER_SYSTEM_PROMPT,
+            prompts_mod.REFINER_GENERAL_SYSTEM_PROMPT,
+            prompts_mod.REFINER_GENERAL_HISTORY_SYSTEM_PROMPT,
+            prompts_mod.REFINER_TASK_REMINDER,
+            resolve_refiner_prompt(None, mode="agent"),
+            resolve_refiner_prompt(None, mode="general", has_personal_history=False),
+            resolve_refiner_prompt(None, mode="general", has_personal_history=True),
+        ):
+            self.assertNotIn(addendum, shared_txt)
+            self.assertNotIn("Long-monologue fidelity", shared_txt)
+
+        # _CODEX_BASE_OVERRIDE and _CODEX_DEVELOPER_OVERRIDE nullify AGENTS.md brevity/summarizing in generic English
+        for ov_name, ov_txt in (
+            ("_CODEX_BASE_OVERRIDE", codex_cli_mod._CODEX_BASE_OVERRIDE),
+            ("_CODEX_DEVELOPER_OVERRIDE", codex_cli_mod._CODEX_DEVELOPER_OVERRIDE),
+        ):
+            self.assertIn("AGENTS.md", ov_txt, ov_name)
+            self.assertIn("brevity, conciseness, key-points-only", ov_txt, ov_name)
+            self.assertIn("summarizing", ov_txt, ov_name)
+            self.assertFalse(
+                any("\u4e00" <= ch <= "\u9fff" for ch in ov_txt),
+                f"{ov_name} must remain generic English without private Chinese phrases",
+            )
+
+        # Live CodexCliRefiner RPC checks: agent mounts addendum; general (w/ and w/o history) & probe_base do NOT
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            fake_bin, _cfg_p, log_path = _make_fake_codex(td_path, {})
+            env = {"HOME": str(td_path), "PATH": "", "CODEX_BIN": str(fake_bin)}
+            cfg_gh = Config(
+                refiner=RefinerConfig(
+                    provider="codex-cli",
+                    general_history=GeneralHistoryConfig(enabled=True, scope="global"),
+                )
+            )
+            ref = CodexCliRefiner(cfg_gh, env=env, runtime_dir=td_path / "rt")
+            try:
+                r_agent = ref.refine("帮我改一下点 harness 下面的配置", mode="agent", session_key="sess-agent")
+                self.assertEqual(r_agent.used_fallback, "")
+                r_gen_plain = ref.refine("今天晚上一起吃饭吧", mode="general")
+                self.assertEqual(r_gen_plain.used_fallback, "")
+                r_gen_hist = ref.refine(
+                    "顺便带上那份文档",
+                    mode="general",
+                    general_history=("[12-16 10:00 Notes] 刚才约好了晚饭",),
+                )
+                self.assertEqual(r_gen_hist.used_fallback, "")
+                st_probe, _, _ = ref.probe_ping(allow_inference=True)
+                self.assertEqual(st_probe, "OK")
+            finally:
+                ref.close()
+
+            events = _read_log(log_path)
+            ts_calls = [e["params"] for e in events if e.get("method") == "thread/start"]
+            self.assertEqual(len(ts_calls), 4)
+            ts_agent, ts_gen_plain, ts_gen_hist, ts_probe = ts_calls
+
+            for params in ts_calls:
+                self.assertEqual(params["developerInstructions"], codex_cli_mod._CODEX_DEVELOPER_OVERRIDE)
+                self.assertIn(codex_cli_mod._CODEX_BASE_OVERRIDE, params["baseInstructions"])
+
+            self.assertIn(addendum, ts_agent["baseInstructions"])
+            self.assertIn("点 harness -> .harness", ts_agent["baseInstructions"])
+            self.assertEqual(
+                ts_agent["baseInstructions"],
+                f"{resolve_refiner_prompt(cfg_gh, mode='agent').strip()}{addendum}{codex_cli_mod._CODEX_BASE_OVERRIDE}",
+            )
+
+            self.assertNotIn(addendum, ts_gen_plain["baseInstructions"])
+            self.assertNotIn("Long-monologue fidelity", ts_gen_plain["baseInstructions"])
+            self.assertEqual(
+                ts_gen_plain["baseInstructions"],
+                f"{resolve_refiner_prompt(cfg_gh, mode='general', has_personal_history=False).strip()}{codex_cli_mod._CODEX_BASE_OVERRIDE}",
+            )
+
+            self.assertIn("<personal_dictation_log>", ts_gen_hist["baseInstructions"])
+            self.assertNotIn(addendum, ts_gen_hist["baseInstructions"])
+            self.assertNotIn("Long-monologue fidelity", ts_gen_hist["baseInstructions"])
+            self.assertEqual(
+                ts_gen_hist["baseInstructions"],
+                f"{resolve_refiner_prompt(cfg_gh, mode='general', has_personal_history=True).strip()}{codex_cli_mod._CODEX_BASE_OVERRIDE}",
+            )
+
+            self.assertIn("probe responder", ts_probe["baseInstructions"])
+            self.assertNotIn(addendum, ts_probe["baseInstructions"])
+            self.assertNotIn("Long-monologue fidelity", ts_probe["baseInstructions"])
+
 
 def _write_oauth_store_for_test(
     home: Path,

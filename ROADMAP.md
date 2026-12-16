@@ -350,6 +350,7 @@
   - **WSL2 `CaptureOpenClip` 同 STA 主线程同步读板阻塞隐患**：`win_shim/ClipboardGuard.cs` 当前在承载 `WH_KEYBOARD_LL` 热键钩子的 STA 主线程上同步调用 `GetClipboardData`，若外部应用持有慢延迟渲染剪贴板（如 RDP/Office），存在阻塞全局钩子触发 `LowLevelHooksTimeout` 的结构风险；后续视实机暴露频次评估隔离策略（类似 macOS `--pasteboard-worker`）。
   - **`SendInput` 部分发送区分与 `pasted=true` / `general_history` 消费确认契约重审**：模拟快捷键注入（`SendInput` / `CGEvent` / `xdotool`）天然没有应用层落字回执，`pasted=true` 仅代表组合键已进入系统输入队列；后续按需区分 `SendInput` 部分发送（`0 < sent < n`）并重审 `pasted`、HUD 文案及 `general_history` 入桶的语义边界（含是否独立提供纯内存 `copy-last` 零落盘找回命令）。
   - **Linux X11 剪贴板文本相等对比与 selection 接管微窗口竞争**：X11 下 `xclip` 读回比对文本与恢复写板之间缺少原子序列号保护，存在极短并发修改竞争窗口，继续作为 X11 平台固有边界追踪。
+- **`agy / gemini-4-hydrogen` 长上下文后期幻觉与漏删治理（较低优先级 · 排在 `codex-cli` 默认体验与 macOS 起录死区之后单独跟进）**：N=100 真实留出集跨家族双盲评测中，`agy / gemini-4-hydrogen` 在长会话后期暴露出偶发实体漂移（将临近会话上下文中的无关实体带入当前口述）与偶发漏删口语噪声/改口的风险；当前不改动共享核心规则以免影响其他渠道基线，待 `codex-cli` 默认体验打磨与 macOS 起录死区实机验收收敛后，再针对 `agy` 长上下文后期注入边界与轮次滚动策略单独开展定向排查与实证治理。
 
 #### `v1.0` 正式版日常长稳签收（Production Readiness Gate）
 

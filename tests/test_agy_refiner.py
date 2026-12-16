@@ -3187,6 +3187,55 @@ class TestAgyRefinerProtocolAndSafety(unittest.TestCase):
             finally:
                 ref.close()
 
+    def test_agy_prompt_includes_spoken_symbols_and_never_mounts_gpt_anti_compression(self) -> None:
+        from agent_voice_input.config import GeneralHistoryConfig
+
+        self.assertIn("点 harness -> .harness, 斜杠 compact -> /compact, --force", prompts.AGENT_MODE_GUIDANCE)
+        self.assertNotIn(prompts.GPT_ANTI_COMPRESSION_ADDENDUM, prompts.REFINER_SYSTEM_PROMPT)
+        self.assertNotIn(prompts.GPT_ANTI_COMPRESSION_ADDENDUM, prompts.REFINER_GENERAL_SYSTEM_PROMPT)
+
+        with tempfile.TemporaryDirectory() as td:
+            rt_dir, log_file, env = self._setup_fake_env(td)
+            ref = AgyRefiner(
+                Config(
+                    refiner=RefinerConfig(
+                        provider="agy",
+                        include_git_status=False,
+                        general_history=GeneralHistoryConfig(enabled=True, scope="global"),
+                    )
+                ),
+                env=env,
+                runtime_dir=rt_dir,
+            )
+            try:
+                r_agent = ref.refine("看下点 harness 配置", mode="agent", session_key="agy-scope-agent")
+                self.assertEqual(r_agent.used_fallback, "")
+                r_gen = ref.refine("晚上吃什么", mode="general")
+                self.assertEqual(r_gen.used_fallback, "")
+                r_gen_hist = ref.refine(
+                    "还是吃火锅吧",
+                    mode="general",
+                    general_history=("[12-16 18:00 Notes] 晚上吃什么",),
+                )
+                self.assertEqual(r_gen_hist.used_fallback, "")
+            finally:
+                ref.close()
+
+            prompt_calls = [
+                e["params"]["prompt"][0]["text"]
+                for e in _read_jsonl(log_file)
+                if e.get("event") == "rpc" and e.get("method") == "session/prompt"
+            ]
+            self.assertEqual(len(prompt_calls), 3)
+            p_agent, p_gen, p_gen_hist = prompt_calls
+            self.assertIn("点 harness -> .harness, 斜杠 compact -> /compact, --force", p_agent)
+            self.assertNotIn(prompts.GPT_ANTI_COMPRESSION_ADDENDUM, p_agent)
+            self.assertNotIn("Long-monologue fidelity", p_agent)
+            self.assertNotIn(prompts.GPT_ANTI_COMPRESSION_ADDENDUM, p_gen)
+            self.assertNotIn("点 harness -> .harness", p_gen)
+            self.assertIn("<personal_dictation_log>", p_gen_hist)
+            self.assertNotIn(prompts.GPT_ANTI_COMPRESSION_ADDENDUM, p_gen_hist)
+
 
 if __name__ == "__main__":
     unittest.main()
