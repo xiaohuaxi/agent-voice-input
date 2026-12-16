@@ -3245,7 +3245,7 @@ class DaemonStateMachineAndSocketTests(unittest.TestCase):
             short_drop_gate = rt / "short_drop.gate"
             short_drop_src = (
                 "import os, pathlib, sys, time\n"
-                "os.write(1, (b'\\x00\\x00' * 9600))\n"  # 0.6s @ 16kHz pure silence before disconnect
+                "os.write(1, (b'\\x01\\x00' * 9600))\n"  # 0.6s @ 16kHz sub-floor unvoiced PCM before disconnect
                 "sys.stdout.flush()\n"
                 f"gate = pathlib.Path({str(short_drop_gate)!r})\n"
                 "dl = time.monotonic() + 5.0\n"

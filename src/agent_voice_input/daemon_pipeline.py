@@ -245,6 +245,10 @@ def build_pipeline_summary(
     recovery_gap_ms: int = 0,
     audio_error: str = "",
     queue_wait_ms: int | None = None,
+    rec_start_ms: int | None = None,
+    startup_first_byte_ms: int | None = None,
+    startup_deadzone_ms: int | None = None,
+    startup_nonzero_timeout: bool = False,
     redact_fn: Callable[[str], str] | None = None,
 ) -> dict[str, Any]:
     """Build a strictly text-free, secret-redacted numeric summary for status & diag.jsonl."""
@@ -351,6 +355,14 @@ def build_pipeline_summary(
         summary["recovery_gap_ms"] = recovery_gap_ms
     if (not res.ok or recorder_lost) and audio_error:
         summary["audio_error"] = clean_str(audio_error)
+    if rec_start_ms is not None:
+        summary["rec_start_ms"] = max(0, int(rec_start_ms))
+    if startup_first_byte_ms is not None:
+        summary["startup_first_byte_ms"] = max(0, int(startup_first_byte_ms))
+    if startup_deadzone_ms is not None:
+        summary["startup_deadzone_ms"] = max(0, int(startup_deadzone_ms))
+    if startup_nonzero_timeout:
+        summary["startup_nonzero_timeout"] = True
     return summary
 
 

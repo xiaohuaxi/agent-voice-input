@@ -186,6 +186,9 @@ _DIAG_NUMERIC_FIELDS: frozenset[str] = frozenset(
         "asr_missed_chunks",
         "recovery_count",
         "recovery_gap_ms",
+        "rec_start_ms",
+        "startup_first_byte_ms",
+        "startup_deadzone_ms",
     }
 )
 _DIAG_BOOL_FIELDS: frozenset[str] = frozenset(
@@ -199,6 +202,7 @@ _DIAG_BOOL_FIELDS: frozenset[str] = frozenset(
         "capture_interrupted",
         "recitation_rescued",
         "steady_noise_gated",
+        "startup_nonzero_timeout",
     }
 )
 _DIAG_ENUM_FIELDS: frozenset[str] = frozenset(

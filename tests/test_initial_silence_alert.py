@@ -317,6 +317,32 @@ class TestInitialSilenceMonitor(unittest.TestCase):
         self.assertIsNone(mon2.feed(_pcm_const(0, 30) + _pcm_const(4000, 30)))
         self.assertTrue(mon2.latched)
 
+    def test_reset_clears_state_and_protects_post_deadzone_transient(self) -> None:
+        mon = InitialSilenceMonitor(floor_dbfs=-50.0)
+        # Feed 820ms zeros (consumes entire 0.25s ignore window) + odd remainder byte
+        self.assertIsNone(mon.feed(b"\x00" * (820 * 32 + 1)))
+        self.assertFalse(mon.latched)
+        self.assertEqual(mon.alerted, "")
+
+        # Reset at confirmed nonzero boundary restores fresh 0.25s ignore window & clears remainder
+        mon.reset()
+        # 150ms HFP connect transient (peak=230 > 104, > 120ms active_sec) must be absorbed by 0.25s ignore window
+        self.assertIsNone(mon.feed(_pcm_const(230, 150)))
+        self.assertFalse(mon.latched)
+        # 100ms remaining ignore + 4.95s low-level noise -> no alert yet
+        self.assertIsNone(mon.feed(_pcm_const(20, 100)))
+        self.assertIsNone(mon.feed(_pcm_const(20, 4950)))
+        # Reaching 5.0s monitored emits "low_level" cleanly
+        self.assertEqual(mon.feed(_pcm_const(20, 50)), "low_level")
+        self.assertEqual(mon.alerted, "low_level")
+        self.assertFalse(mon.latched)
+        # Reset even after alert+latch restores clean slate
+        self.assertEqual(mon.feed(_pcm_const(4000, 120)), "active")
+        self.assertTrue(mon.latched)
+        mon.reset()
+        self.assertFalse(mon.latched)
+        self.assertEqual(mon.alerted, "")
+
 
 class TestFfmpegRecorderSilenceCallback(unittest.TestCase):
     def test_ffmpeg_recorder_fires_all_zero_then_active_and_isolates_callback_error(self) -> None:
@@ -432,6 +458,8 @@ class TestPlatformSilenceRouting(unittest.TestCase):
                     plat.start_recording(rt, loopback=True, seq_id=12)
                     plat.stop_recording(drain=False)
                 self.assertNotIn("on_silence_state", captured_kw[-1])
+                self.assertEqual(float(captured_kw[-1].get("startup_nonzero_timeout_sec", 0.0)), 0.0)
+                self.assertFalse(bool(captured_kw[-1].get("trim_leading_zeros", False)))
 
                 # 3) Mid-recording hot-plug respawn_rec must NOT attach on_silence_state
                 captured_kw.clear()
@@ -485,7 +513,11 @@ class TestPlatformSilenceRouting(unittest.TestCase):
                 self.assertGreaterEqual(len(captured_kw), 2)
                 self.assertIn("on_silence_state", captured_kw[0])
                 self.assertEqual(captured_kw[0].get("silence_floor_dbfs"), -45.0)
+                self.assertEqual(captured_kw[0].get("startup_nonzero_timeout_sec"), 1.2)
+                self.assertIs(captured_kw[0].get("trim_leading_zeros"), True)
                 self.assertNotIn("on_silence_state", captured_kw[1])
+                self.assertEqual(float(captured_kw[1].get("startup_nonzero_timeout_sec", 0.0)), 0.0)
+                self.assertFalse(bool(captured_kw[1].get("trim_leading_zeros", False)))
                 self.assertEqual(seen, [], "respawn stream must never emit initial silence alerts")
             finally:
                 plat.close()

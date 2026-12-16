@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import array
+from dataclasses import dataclass
 import math
 import os
 from pathlib import Path
@@ -21,6 +22,25 @@ INITIAL_SILENCE_IGNORE_SEC: float = 0.25
 INITIAL_SILENCE_ACTIVE_SEC: float = 0.12
 INITIAL_SILENCE_ALL_ZERO_SEC: float = 2.0
 INITIAL_SILENCE_LOW_LEVEL_SEC: float = 5.0
+
+_NONZERO_SUBFRAME_SAMPLES: int = 160  # 10 ms @ 16 kHz mono s16le
+_NONZERO_SUBFRAME_BYTES: int = _NONZERO_SUBFRAME_SAMPLES * 2
+_NONZERO_CONFIRM_SUBFRAMES: int = 2
+_STARTUP_STREAM_ACTIVE_SEC: float = 0.5
+
+
+@dataclass(slots=True)
+class _CaptureRunState:
+    start_ts: float
+    trim_leading_zeros: bool = False
+    wait_for_nonzero: bool = False
+    first_byte_ms: int | None = None
+    deadzone_ms: int | None = None
+    nonzero_confirmed: bool = False
+    leading_zero_trim_bytes: int = 0
+    first_nonzero_ts: float = 0.0
+    nonzero_timed_out: bool = False
+    silence_all_zero: bool = False
 
 
 def silence_peak_threshold(floor_dbfs: float = -50.0) -> int:
@@ -76,6 +96,20 @@ class InitialSilenceMonitor:
     @property
     def latched(self) -> bool:
         return self._latched
+
+    @property
+    def alerted(self) -> str:
+        return self._alerted
+
+    def reset(self) -> None:
+        """Reset detection counters back to stream start (used after trimming a startup deadzone)."""
+        self._seen_samples = 0
+        self._monitored_samples = 0
+        self._zero_samples = 0
+        self._voiced_samples = 0
+        self._rem.clear()
+        self._alerted = ""
+        self._latched = False
 
     def _process_subframe(self, frame: memoryview) -> str | None:
         n_samples = self._subframe_samples
@@ -221,6 +255,9 @@ class FfmpegWavRecorder:
         self._wd_stop_evt: threading.Event | None = None
         self._wd_thread: threading.Thread | None = None
         self._startup_evt: threading.Event | None = None
+        self._nonzero_evt: threading.Event | None = None
+        self._cur_run_state: _CaptureRunState | None = None
+        self._last_run_state: _CaptureRunState | None = None
         self._aborted = threading.Event()
         self._force_kill = False
         self._buf = bytearray()
@@ -235,9 +272,26 @@ class FfmpegWavRecorder:
         self._live_level: float = 0.0
         self._live_level_ts: float = 0.0
         self.first_chunk_ts: float = 0.0
+        self.first_nonzero_ts: float = 0.0
         self.last_chunk_ts: float = 0.0
         self.last_stderr: str = ""
         self.last_returncode: int | None = None
+
+    def startup_stats(self) -> dict[str, Any]:
+        """Return a read-only snapshot of startup timing and leading-zero deadzone metrics."""
+        with self._lock:
+            rs = self._last_run_state
+            if rs is None:
+                return {
+                    "first_byte_ms": None,
+                    "deadzone_ms": None,
+                    "nonzero_timeout": False,
+                }
+            return {
+                "first_byte_ms": rs.first_byte_ms,
+                "deadzone_ms": rs.deadzone_ms,
+                "nonzero_timeout": bool(rs.nonzero_timed_out),
+            }
 
     @property
     def is_running(self) -> bool:
@@ -284,12 +338,18 @@ class FfmpegWavRecorder:
         pipe: Any,
         sink: bytearray,
         startup_evt: threading.Event,
+        nonzero_evt: threading.Event,
+        run_state: _CaptureRunState,
         proc: subprocess.Popen[bytes],
         err_reader: threading.Thread,
         err_buf: bytearray,
         silence_mon: InitialSilenceMonitor | None = None,
     ) -> None:
         read_fn = getattr(pipe, "read1", None) or pipe.read
+        scan_pos = 0
+        nz_streak = 0
+        first_nz_offset = -1
+        nonzero_confirmed_local = False
         try:
             while chunk := read_fn(1600):
                 now_ts = time.monotonic()
@@ -298,7 +358,43 @@ class FfmpegWavRecorder:
                 self.last_chunk_ts = now_ts
                 if len(sink) >= 2 and not startup_evt.is_set():
                     self.first_chunk_ts = now_ts
+                    fb_ms = max(0, int(round((now_ts - run_state.start_ts) * 1000.0)))
+                    with self._lock:
+                        run_state.first_byte_ms = fb_ms
                     startup_evt.set()
+                should_reset_silence = False
+                confirmed_trim_bytes = 0
+                if not nonzero_confirmed_local:
+                    with memoryview(sink) as view:
+                        while scan_pos + _NONZERO_SUBFRAME_BYTES <= len(sink):
+                            if any(view[scan_pos : scan_pos + _NONZERO_SUBFRAME_BYTES]):
+                                if nz_streak == 0:
+                                    first_nz_offset = scan_pos
+                                nz_streak += 1
+                                if nz_streak >= _NONZERO_CONFIRM_SUBFRAMES:
+                                    confirmed_trim_bytes = first_nz_offset
+                                    nonzero_confirmed_local = True
+                                    break
+                            else:
+                                nz_streak = 0
+                                first_nz_offset = -1
+                            scan_pos += _NONZERO_SUBFRAME_BYTES
+                    if nonzero_confirmed_local:
+                        deadzone_ms = int(round((confirmed_trim_bytes // 2) * 1000.0 / 16000.0))
+                        with self._lock:
+                            run_state.nonzero_confirmed = True
+                            run_state.leading_zero_trim_bytes = confirmed_trim_bytes
+                            run_state.first_nonzero_ts = now_ts
+                            run_state.deadzone_ms = deadzone_ms
+                            if self._last_run_state is run_state:
+                                self.first_nonzero_ts = now_ts
+                            should_reset_silence = bool(
+                                run_state.wait_for_nonzero
+                                and not run_state.nonzero_timed_out
+                                and not run_state.silence_all_zero
+                            )
+                            run_state.wait_for_nonzero = False
+                        nonzero_evt.set()
                 lvl = pcm16le_rms_level(chunk)
                 self._live_level = lvl
                 self._live_level_ts = now_ts
@@ -308,8 +404,20 @@ class FfmpegWavRecorder:
                     except Exception:
                         pass
                 if silence_mon is not None and (sil_cb := self._silence_cb) is not None:
-                    sil_state = silence_mon.feed(chunk)
+                    if should_reset_silence:
+                        silence_mon.reset()
+                        with memoryview(sink) as view, view[confirmed_trim_bytes:] as tail_view:
+                            sil_state = silence_mon.feed(tail_view)
+                    else:
+                        sil_state = silence_mon.feed(chunk)
                     if sil_state is not None:
+                        if sil_state == "all_zero":
+                            with self._lock:
+                                run_state.silence_all_zero = True
+                                if run_state.wait_for_nonzero:
+                                    run_state.nonzero_timed_out = True
+                                    run_state.wait_for_nonzero = False
+                            nonzero_evt.set()
                         try:
                             sil_cb(sil_state)
                         except Exception:
@@ -320,6 +428,7 @@ class FfmpegWavRecorder:
             try: pipe.close()
             except Exception: pass
             startup_evt.set()
+            nonzero_evt.set()
             cb: Callable[[], None] | None = None
             with self._lock:
                 if self._proc is proc:
@@ -400,9 +509,12 @@ class FfmpegWavRecorder:
         self._aborted.set()
         with self._lock:
             startup_evt = self._startup_evt
+            nonzero_evt = self._nonzero_evt
             proc = self._proc
         if startup_evt is not None:
             startup_evt.set()
+        if nonzero_evt is not None:
+            nonzero_evt.set()
         if proc is not None and proc.poll() is None:
             try:
                 os.killpg(proc.pid, signal.SIGKILL)
@@ -429,6 +541,8 @@ class FfmpegWavRecorder:
         on_level: Callable[[float], None] | None = None,
         on_silence_state: Callable[[str], None] | None = None,
         silence_floor_dbfs: float = -50.0,
+        startup_nonzero_timeout_sec: float = 0.0,
+        trim_leading_zeros: bool = False,
     ) -> None:
         if self._aborted.is_set():
             raise MicrophoneUnavailableError(
@@ -447,8 +561,17 @@ class FfmpegWavRecorder:
             )
         buf, err_buf = bytearray(), bytearray()
         startup_evt = threading.Event()
+        nonzero_evt = threading.Event()
         start_ts = time.monotonic()
-        self.last_stderr, self.last_returncode, self.first_chunk_ts, self.last_chunk_ts = "", None, 0.0, 0.0
+        eff_nonzero_timeout = max(0.0, float(startup_nonzero_timeout_sec))
+        wait_for_nonzero = bool(verify_startup and eff_nonzero_timeout > 0.0)
+        run_state = _CaptureRunState(
+            start_ts=start_ts,
+            trim_leading_zeros=bool(trim_leading_zeros),
+            wait_for_nonzero=wait_for_nonzero,
+        )
+        self.last_stderr, self.last_returncode = "", None
+        self.first_chunk_ts, self.first_nonzero_ts, self.last_chunk_ts = 0.0, 0.0, 0.0
 
         proc = subprocess.Popen(
             cmd,
@@ -473,7 +596,7 @@ class FfmpegWavRecorder:
             err_reader = threading.Thread(target=self._read_pipe, args=(proc.stderr, err_buf, 512), daemon=True)
             reader = threading.Thread(
                 target=self._read_stdout,
-                args=(proc.stdout, buf, startup_evt, proc, err_reader, err_buf, silence_mon),
+                args=(proc.stdout, buf, startup_evt, nonzero_evt, run_state, proc, err_reader, err_buf, silence_mon),
                 daemon=True,
             )
             with self._lock:
@@ -492,6 +615,9 @@ class FfmpegWavRecorder:
                 )
                 self._wd_stop_evt, self._wd_thread = None, None
                 self._startup_evt = startup_evt
+                self._nonzero_evt = nonzero_evt
+                self._cur_run_state = run_state
+                self._last_run_state = run_state
                 self._stdout_eof = False
                 self._stopping = False
                 self._stall_triggered = False
@@ -504,7 +630,7 @@ class FfmpegWavRecorder:
             reader.start()
 
             if verify_startup:
-                deadline = time.monotonic() + max(0.02, float(startup_timeout_sec))
+                overall_deadline = start_ts + max(0.02, float(startup_timeout_sec))
                 while not startup_evt.is_set():
                     if self._aborted.is_set():
                         raise MicrophoneUnavailableError(
@@ -512,7 +638,7 @@ class FfmpegWavRecorder:
                             reason_code="mic_unavailable",
                             hud_state="mic_unavailable",
                         )
-                    rem = deadline - time.monotonic()
+                    rem = overall_deadline - time.monotonic()
                     if rem <= 0.0:
                         break
                     startup_evt.wait(timeout=min(0.03, rem))
@@ -548,6 +674,107 @@ class FfmpegWavRecorder:
                         diagnostic=self.diagnostic_summary(),
                         has_known_input=has_known_input,
                     )
+
+                if wait_for_nonzero:
+                    first_ts = self.first_chunk_ts or time.monotonic()
+                    nonzero_deadline = min(overall_deadline, first_ts + eff_nonzero_timeout)
+                    eff_stall_sec = max(0.0, float(stall_timeout_sec))
+                    active_window_sec = (
+                        min(_STARTUP_STREAM_ACTIVE_SEC, eff_stall_sec)
+                        if eff_stall_sec > 0.0
+                        else _STARTUP_STREAM_ACTIVE_SEC
+                    )
+                    while True:
+                        if self._aborted.is_set():
+                            raise MicrophoneUnavailableError(
+                                "microphone recording aborted",
+                                reason_code="mic_unavailable",
+                                hud_state="mic_unavailable",
+                            )
+                        now = time.monotonic()
+                        with self._lock:
+                            confirmed = run_state.nonzero_confirmed
+                            saw_eof = self._stdout_eof
+                            all_zero_triggered = run_state.silence_all_zero
+                            last_ts = self._last_chunk_ts
+                        if confirmed:
+                            break
+                        if saw_eof or proc.poll() is not None:
+                            if not saw_eof:
+                                rem_eof = overall_deadline - now
+                                if rem_eof > 0.0:
+                                    nonzero_evt.wait(timeout=min(0.03, rem_eof))
+                                    with self._lock:
+                                        confirmed = run_state.nonzero_confirmed
+                                        saw_eof = self._stdout_eof
+                                    if confirmed:
+                                        break
+                                    if not saw_eof and time.monotonic() < overall_deadline:
+                                        continue
+                            try:
+                                rc = proc.wait(timeout=0.25)
+                            except subprocess.TimeoutExpired:
+                                rc = proc.poll()
+                            err_reader.join(timeout=0.15)
+                            err_txt = bytes(err_buf).decode("utf-8", errors="replace").strip()
+                            self._stop_impl(drain_sec=0.0)
+                            self.last_returncode = rc
+                            self.last_stderr = err_txt or ("startup_eof_rc0" if rc == 0 else "")
+                            raise classify_ffmpeg_startup_error(
+                                self.last_stderr,
+                                rc,
+                                diagnostic=self.diagnostic_summary(),
+                                has_known_input=has_known_input,
+                            )
+                        if all_zero_triggered:
+                            break
+                        if now >= nonzero_deadline:
+                            stream_stalled_now = (
+                                eff_stall_sec > 0.0
+                                and last_ts > 0.0
+                                and (now - last_ts) >= active_window_sec
+                            )
+                            if not stream_stalled_now:
+                                with self._lock:
+                                    if not run_state.nonzero_confirmed:
+                                        run_state.nonzero_timed_out = True
+                                    run_state.wait_for_nonzero = False
+                                break
+                            if (now - last_ts) >= eff_stall_sec or now >= overall_deadline:
+                                with self._lock:
+                                    if self._proc is proc:
+                                        self._stall_triggered = True
+                                try:
+                                    os.killpg(proc.pid, signal.SIGKILL)
+                                except ProcessLookupError:
+                                    pass
+                                except OSError:
+                                    try:
+                                        proc.kill()
+                                    except ProcessLookupError:
+                                        pass
+                                err_reader.join(timeout=0.15)
+                                err_txt = bytes(err_buf).decode("utf-8", errors="replace").strip()
+                                self._stop_impl(drain_sec=0.0)
+                                self.last_returncode = None
+                                self.last_stderr = (
+                                    f"{err_txt} startup_timeout_no_frames [stream_stalled]".strip()
+                                    if err_txt
+                                    else "startup_timeout_no_frames [stream_stalled]"
+                                )
+                                raise classify_ffmpeg_startup_error(
+                                    self.last_stderr,
+                                    None,
+                                    diagnostic=self.diagnostic_summary(),
+                                    has_known_input=has_known_input,
+                                )
+                        wait_until = overall_deadline
+                        if now < nonzero_deadline:
+                            wait_until = min(wait_until, nonzero_deadline)
+                        elif eff_stall_sec > 0.0 and last_ts > 0.0:
+                            wait_until = min(wait_until, last_ts + eff_stall_sec)
+                        step = min(0.03, max(0.005, wait_until - now))
+                        nonzero_evt.wait(timeout=step)
 
             if on_unexpected_exit is not None:
                 early_eof = False
@@ -593,6 +820,8 @@ class FfmpegWavRecorder:
             with self._lock:
                 if self._startup_evt is startup_evt:
                     self._startup_evt = None
+                if self._nonzero_evt is nonzero_evt:
+                    self._nonzero_evt = None
                 if self._aborted.is_set():
                     raise MicrophoneUnavailableError(
                         "microphone recording aborted",
@@ -603,6 +832,8 @@ class FfmpegWavRecorder:
             with self._lock:
                 if self._startup_evt is startup_evt:
                     self._startup_evt = None
+                if self._nonzero_evt is nonzero_evt:
+                    self._nonzero_evt = None
                 if self._proc is proc:
                     self._proc, self._reader, self._err_reader, self._buf, self._err_buf = (
                         None,
@@ -612,6 +843,7 @@ class FfmpegWavRecorder:
                         bytearray(),
                     )
                     self._wd_stop_evt, self._wd_thread = None, None
+                    self._cur_run_state = None
                     self._stdout_eof = False
                     self._stopping = True
                     self._stall_triggered = False
@@ -660,9 +892,13 @@ class FfmpegWavRecorder:
             proc, reader, err_reader, buf, err_buf = self._proc, self._reader, self._err_reader, self._buf, self._err_buf
             wd_evt, wd_thr = self._wd_stop_evt, self._wd_thread
             startup_evt = self._startup_evt
+            nonzero_evt = self._nonzero_evt
+            run_state = self._cur_run_state
             self._proc, self._reader, self._err_reader, self._buf, self._err_buf = None, None, None, bytearray(), bytearray()
             self._wd_stop_evt, self._wd_thread = None, None
             self._startup_evt = None
+            self._nonzero_evt = None
+            self._cur_run_state = None
             self._stopping = True
             self._stdout_eof = False
             self._unexpected_exit_cb = None
@@ -671,6 +907,8 @@ class FfmpegWavRecorder:
             self._live_level, self._live_level_ts = 0.0, 0.0
         if startup_evt is not None:
             startup_evt.set()
+        if nonzero_evt is not None:
+            nonzero_evt.set()
         if wd_evt is not None:
             wd_evt.set()
         if wd_thr is not None and wd_thr.ident is not None and wd_thr is not threading.current_thread():
@@ -706,7 +944,18 @@ class FfmpegWavRecorder:
         self.last_stderr = bytes(err_buf).decode("utf-8", errors="replace").strip()
         raw = bytes(buf)
         even_n = len(raw) - (len(raw) % 2)
-        return pack_pcm16_mono_wav(raw[:even_n]) if even_n >= 2 else b""
+        with self._lock:
+            trim_off = (
+                run_state.leading_zero_trim_bytes
+                if (
+                    run_state is not None
+                    and run_state.trim_leading_zeros
+                    and run_state.nonzero_confirmed
+                )
+                else 0
+            )
+        pcm = raw[trim_off:even_n] if (0 < trim_off < even_n) else raw[:even_n]
+        return pack_pcm16_mono_wav(pcm) if len(pcm) >= 2 else b""
 
     def diagnostic_summary(self) -> str:
         parts = [f"rc={self.last_returncode}"] if self.last_returncode is not None else []

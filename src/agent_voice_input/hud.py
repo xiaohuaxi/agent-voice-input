@@ -532,7 +532,7 @@ def format_too_short_hud_text(lang: str = "en") -> str:
 
 
 def format_starting_mic_hud_text(lang: str = "en") -> str:
-    """Format bilingual HUD copy shown when microphone startup exceeds 300ms."""
+    """Format bilingual HUD copy shown when microphone startup exceeds the transition delay."""
     return (
         STARTING_MIC_HUD_COPY[0]
         if (lang or "en").strip().lower() == "zh"

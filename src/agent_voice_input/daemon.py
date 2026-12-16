@@ -302,6 +302,10 @@ class _QueuedUtterance:
     wake_abort_id: int = 0
     deferred_gen: int = 0
     deferred_armed: bool = False
+    rec_start_ms: int | None = None
+    startup_first_byte_ms: int | None = None
+    startup_deadzone_ms: int | None = None
+    startup_nonzero_timeout: bool = False
 
 
 class _StartupCancelWaiter:
@@ -665,6 +669,10 @@ class VoiceInputDaemon:
         self.recent_results: deque[dict[str, Any]] = deque(maxlen=RECENT_RESULTS_MAXLEN)
         self._cur_no_paste, self._cur_silent_hud, self._cur_loopback = False, False, False
         self._rec_recovery_count, self._rec_recovery_gap_ms = 0, 0
+        self._rec_start_ms: int | None = None
+        self._rec_startup_first_byte_ms: int | None = None
+        self._rec_startup_deadzone_ms: int | None = None
+        self._rec_startup_nonzero_timeout: bool = False
         self._pending_recovery_toast_seq: int = -1
         self._pending_initial_silence_seq: int = -1
         self._pending_initial_silence_state: str = ""
@@ -1533,6 +1541,10 @@ class VoiceInputDaemon:
         self._recording_deferred_gen = 0
         self._cur_no_paste, self._cur_silent_hud, self._cur_loopback = False, False, False
         self._rec_recovery_count, self._rec_recovery_gap_ms = 0, 0
+        self._rec_start_ms = None
+        self._rec_startup_first_byte_ms = None
+        self._rec_startup_deadzone_ms = None
+        self._rec_startup_nonzero_timeout = False
         self._pending_recovery_toast_seq = -1
         self._pending_initial_silence_seq = -1
         self._pending_initial_silence_state = ""
@@ -1545,8 +1557,46 @@ class VoiceInputDaemon:
         if t is not None:
             t.cancel()
 
-    def _arm_startup_hud_timer(self, seq_id: int, startup_tok: CancelToken) -> None:
-        delay_sec = float(self._STARTUP_HUD_DELAY_SEC)
+    def _effective_startup_hud_delay_sec(self, *, loopback: bool = False) -> float:
+        base_delay = float(self._STARTUP_HUD_DELAY_SEC)
+        if loopback or base_delay < 0.0:
+            return base_delay
+        raw_plat = getattr(self.platform, "startup_hud_delay_sec", None)
+        if isinstance(raw_plat, (int, float)) and not isinstance(raw_plat, bool):
+            plat_delay = float(raw_plat)
+            if plat_delay >= 0.0:
+                return plat_delay if base_delay == VoiceInputDaemon._STARTUP_HUD_DELAY_SEC else min(base_delay, plat_delay)
+        return base_delay
+
+    def _read_platform_startup_stats(self) -> tuple[int | None, int | None, bool]:
+        fn = getattr(self.platform, "startup_stats", None)
+        if not callable(fn):
+            return None, None, False
+        try:
+            raw = fn()
+        except Exception:
+            return None, None, False
+        if not isinstance(raw, Mapping):
+            return None, None, False
+        raw_fb = raw.get("first_byte_ms")
+        fb_ms = (
+            max(0, int(raw_fb))
+            if isinstance(raw_fb, (int, float)) and not isinstance(raw_fb, bool)
+            else None
+        )
+        raw_dz = raw.get("deadzone_ms")
+        dz_ms = (
+            max(0, int(raw_dz))
+            if isinstance(raw_dz, (int, float)) and not isinstance(raw_dz, bool)
+            else None
+        )
+        nz_to = bool(raw.get("nonzero_timeout", False))
+        return fb_ms, dz_ms, nz_to
+
+    def _arm_startup_hud_timer(
+        self, seq_id: int, startup_tok: CancelToken, *, loopback: bool = False
+    ) -> None:
+        delay_sec = self._effective_startup_hud_delay_sec(loopback=loopback)
         if delay_sec < 0.0:
             return
         t = threading.Timer(delay_sec, self._on_startup_hud_delay, args=(seq_id, startup_tok))
@@ -2028,6 +2078,10 @@ class VoiceInputDaemon:
             eff_no_paste = self._cur_no_paste
             eff_silent = self._cur_silent_hud
             rec_cnt, rec_gap = self._rec_recovery_count, self._rec_recovery_gap_ms
+            rec_start_ms = self._rec_start_ms
+            startup_fb_ms = self._rec_startup_first_byte_ms
+            startup_dz_ms = self._rec_startup_deadzone_ms
+            startup_nz_to = self._rec_startup_nonzero_timeout
             origin_probe_snap = self._origin_probe
             origin_tok_snap = self._origin_cancel_token
             win_snap = self._origin_win
@@ -2051,6 +2105,12 @@ class VoiceInputDaemon:
         except Exception:
             raw_wav, src_used = b"", ""
         snap_audio_err = str(getattr(self.platform, "last_audio_error", "") or "")
+        if startup_dz_ms is None:
+            post_fb, post_dz, _ = self._read_platform_startup_stats()
+            if startup_fb_ms is None and post_fb is not None:
+                startup_fb_ms = post_fb
+            if post_dz is not None:
+                startup_dz_ms = post_dz
         gate = None
         if len(raw_wav) > 44:
             try:
@@ -2082,6 +2142,14 @@ class VoiceInputDaemon:
                 if rec_cnt > 0:
                     lr_lost["recovery_count"] = rec_cnt
                     lr_lost["recovery_gap_ms"] = rec_gap
+            if rec_start_ms is not None:
+                lr_lost["rec_start_ms"] = max(0, int(rec_start_ms))
+            if startup_fb_ms is not None:
+                lr_lost["startup_first_byte_ms"] = max(0, int(startup_fb_ms))
+            if startup_dz_ms is not None:
+                lr_lost["startup_deadzone_ms"] = max(0, int(startup_dz_ms))
+            if startup_nz_to:
+                lr_lost["startup_nonzero_timeout"] = True
             with self._lock:
                 self._capture_phase = "idle"
                 self._stopping_capture = False
@@ -2118,6 +2186,10 @@ class VoiceInputDaemon:
             origin_probe=origin_probe_snap,
             origin_cancel_token=origin_tok_snap,
             deferred_gen=rec_deferred_gen,
+            rec_start_ms=rec_start_ms,
+            startup_first_byte_ms=startup_fb_ms,
+            startup_deadzone_ms=startup_dz_ms,
+            startup_nonzero_timeout=startup_nz_to,
         )
         self._prepare_utterance_hooks(task)
         with self._commit_cv:
@@ -2161,6 +2233,10 @@ class VoiceInputDaemon:
         recovery_count: int = 0,
         recovery_gap_ms: int = 0,
         audio_error: str | None = None,
+        rec_start_ms: int | None = None,
+        startup_first_byte_ms: int | None = None,
+        startup_deadzone_ms: int | None = None,
+        startup_nonzero_timeout: bool = False,
     ) -> dict[str, Any]:
         eff_audio_err = str(getattr(self.platform, "last_audio_error", "") or "") if audio_error is None else audio_error
         return build_pipeline_summary(
@@ -2171,6 +2247,10 @@ class VoiceInputDaemon:
             recovery_count=recovery_count,
             recovery_gap_ms=recovery_gap_ms,
             audio_error=eff_audio_err,
+            rec_start_ms=rec_start_ms,
+            startup_first_byte_ms=startup_first_byte_ms,
+            startup_deadzone_ms=startup_deadzone_ms,
+            startup_nonzero_timeout=startup_nonzero_timeout,
             redact_fn=self._redact_str,
         )
 
@@ -2903,6 +2983,10 @@ class VoiceInputDaemon:
                 started_silent = self._cur_silent_hud
                 eff_silent = bool(silent_hud or started_silent)
                 rec_cnt, rec_gap = self._rec_recovery_count, self._rec_recovery_gap_ms
+                rec_start_ms = self._rec_start_ms
+                startup_fb_ms = self._rec_startup_first_byte_ms
+                startup_dz_ms = self._rec_startup_deadzone_ms
+                startup_nz_to = self._rec_startup_nonzero_timeout
                 origin_probe_snap = self._origin_probe
                 origin_tok_snap = self._origin_cancel_token
                 win_snap = self._origin_win
@@ -2974,6 +3058,10 @@ class VoiceInputDaemon:
             origin_tok_snap=origin_tok_snap,
             win_snap=win_snap,
             rec_deferred_gen=rec_deferred_gen,
+            rec_start_ms=rec_start_ms,
+            startup_first_byte_ms=startup_fb_ms,
+            startup_deadzone_ms=startup_dz_ms,
+            startup_nonzero_timeout=startup_nz_to,
         )
 
     def _try_absorb_recent_stop_locked(
@@ -3057,6 +3145,10 @@ class VoiceInputDaemon:
             or self.env.get("AGENT_VOICE_INPUT_WASAPI_LOOPBACK") == "1"
         )
         self._rec_recovery_count, self._rec_recovery_gap_ms = 0, 0
+        self._rec_start_ms = None
+        self._rec_startup_first_byte_ms = None
+        self._rec_startup_deadzone_ms = None
+        self._rec_startup_nonzero_timeout = False
         self._pending_recovery_toast_seq = -1
         self._pending_initial_silence_seq = -1
         self._pending_initial_silence_state = ""
@@ -3235,12 +3327,12 @@ class VoiceInputDaemon:
     ) -> dict[str, Any]:
         startup_tok = startup_sess.startup_tok
         self._cancel_max_duration_timer()
-        if not eff_silent:
-            self._arm_startup_hud_timer(cur_seq, startup_tok)
         eff_loopback = bool(
             loopback
             or self.env.get("AGENT_VOICE_INPUT_WASAPI_LOOPBACK") == "1"
         )
+        if not eff_silent:
+            self._arm_startup_hud_timer(cur_seq, startup_tok, loopback=eff_loopback)
         if (
             not eff_no_paste
             and not self._is_wayland_platform()
@@ -3339,6 +3431,10 @@ class VoiceInputDaemon:
                 )
             rec_started = True
             self._cancel_startup_hud_timer()
+            live_rec_start_ms = max(
+                0, int(round((self.clock_fn() - startup_sess.arrival_ts) * 1000.0))
+            )
+            snap_fb_ms, snap_dz_ms, snap_nz_to = self._read_platform_startup_stats()
             committed = False
             stopping_after_commit = False
             stop_st = "idle"
@@ -3356,6 +3452,10 @@ class VoiceInputDaemon:
                             self._startup_session = None
                             self._startup_hud_shown = False
                             self._startup_hud_text = ""
+                            self._rec_start_ms = live_rec_start_ms
+                            self._rec_startup_first_byte_ms = snap_fb_ms
+                            self._rec_startup_deadzone_ms = snap_dz_ms
+                            self._rec_startup_nonzero_timeout = snap_nz_to
             if not committed:
                 return self._finish_aborted_startup(
                     startup_sess,
@@ -3466,6 +3566,10 @@ class VoiceInputDaemon:
         origin_tok_snap: CancelToken | None,
         win_snap: ForegroundWindow,
         rec_deferred_gen: int,
+        rec_start_ms: int | None = None,
+        startup_first_byte_ms: int | None = None,
+        startup_deadzone_ms: int | None = None,
+        startup_nonzero_timeout: bool = False,
     ) -> dict[str, Any]:
         self._cancel_max_duration_timer()
         self._cancel_startup_hud_timer()
@@ -3489,6 +3593,12 @@ class VoiceInputDaemon:
             raw_wav, src_used = self.platform.stop_recording()
             snap_audio_err = str(getattr(self.platform, "last_audio_error", "") or "")
             stop_rec_lost = bool(getattr(self.platform, "_last_stop_recorder_lost", False))
+            if startup_deadzone_ms is None:
+                post_fb, post_dz, _ = self._read_platform_startup_stats()
+                if startup_first_byte_ms is None and post_fb is not None:
+                    startup_first_byte_ms = post_fb
+                if post_dz is not None:
+                    startup_deadzone_ms = post_dz
             _mark_auto_stop_done()
             if not eff_silent and not self._stop_evt.is_set():
                 self.platform.beep("stop")
@@ -3520,6 +3630,10 @@ class VoiceInputDaemon:
             origin_probe=origin_probe_snap,
             origin_cancel_token=origin_tok_snap,
             deferred_gen=rec_deferred_gen,
+            rec_start_ms=rec_start_ms,
+            startup_first_byte_ms=startup_first_byte_ms,
+            startup_deadzone_ms=startup_deadzone_ms,
+            startup_nonzero_timeout=startup_nonzero_timeout,
         )
         self._prepare_utterance_hooks(task)
         with self._commit_cv:
@@ -4174,6 +4288,10 @@ class VoiceInputDaemon:
                 recovery_count=task.recovery_count,
                 recovery_gap_ms=task.recovery_gap_ms,
                 audio_error=task.audio_error,
+                rec_start_ms=task.rec_start_ms,
+                startup_first_byte_ms=task.startup_first_byte_ms,
+                startup_deadzone_ms=task.startup_deadzone_ms,
+                startup_nonzero_timeout=task.startup_nonzero_timeout,
             )
             summary.setdefault("id", generate_utterance_id())
             summary.setdefault("ts", format_local_iso_ts())
@@ -4505,6 +4623,10 @@ class VoiceInputDaemon:
                     recovery_count=task.recovery_count,
                     recovery_gap_ms=task.recovery_gap_ms,
                     audio_error=task.audio_error,
+                    rec_start_ms=task.rec_start_ms,
+                    startup_first_byte_ms=task.startup_first_byte_ms,
+                    startup_deadzone_ms=task.startup_deadzone_ms,
+                    startup_nonzero_timeout=task.startup_nonzero_timeout,
                 ),
                 stash_fn=lambda: self._stash_task_wav_once(
                     task, gate=st.gate, snap=st.snap, win=st.win, workspace_cwd=st.workspace_cwd

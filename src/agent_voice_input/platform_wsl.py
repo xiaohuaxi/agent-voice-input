@@ -366,6 +366,7 @@ class WslPlatform(JsonlShimMixin):
         self._use_winmm = self._primary_winmm
         self.last_audio_error = ""
         self._ff_rec, self._rec_mode = FfmpegWavRecorder(), ""
+        self._last_startup_stats: dict[str, Any] = {}
         # Recording lifecycle invariants:
         # - Lock order: NEVER nest _winmm_state_lock with JsonlShimMixin._shim_lock (or run shim
         #   RPC / subprocess I/O under either lock).
@@ -763,6 +764,8 @@ class WslPlatform(JsonlShimMixin):
             raise
         stale_pulse = False
         cancelled_post = False
+        pulse_stats_fn = getattr(self._ff_rec, "startup_stats", None)
+        pulse_stats = dict(pulse_stats_fn()) if callable(pulse_stats_fn) else {}
         with self._winmm_state_lock:
             cancelled_post = cancel_token is not None and cancel_token.is_cancelled()
             if cancelled_post or self._closed or self._winmm_gen != p_gen:
@@ -770,6 +773,8 @@ class WslPlatform(JsonlShimMixin):
                 if self._winmm_gen == p_gen:
                     self._rec_mode = ""
                     self._active_seq_id = None
+            else:
+                self._last_startup_stats = pulse_stats
         if stale_pulse:
             self._ff_rec.stop(drain_sec=0.0)
             if cancelled_post and cancel_token is not None:
@@ -945,6 +950,7 @@ class WslPlatform(JsonlShimMixin):
                         self._winmm_starting = False
                         self._winmm_rpc_dispatched = False
                         self._rec_mode = "winmm"
+                        self._last_startup_stats = {}
                         early_lost = self._pending_winmm_lost_reason
                         self._pending_winmm_lost_reason = ""
                         early_gaps = list(self._pending_winmm_recovered_gaps)
@@ -1099,8 +1105,28 @@ class WslPlatform(JsonlShimMixin):
                         writer=rec_writer,
                     )
         wav = self._ff_rec.stop(drain_sec=drain_sec)
+        fn = getattr(self._ff_rec, "startup_stats", None)
+        if callable(fn):
+            raw_st = fn()
+            if isinstance(raw_st, Mapping):
+                with self._winmm_state_lock:
+                    if self._winmm_gen == next_gen:
+                        self._last_startup_stats = dict(raw_st)
         self.last_audio_error = "" if wav else self._ff_rec.diagnostic_summary()
         return wav, "pulse"
+
+    def startup_stats(self) -> dict[str, Any]:
+        """Return read-only FFmpeg startup metrics for PulseAudio captures (empty for WASAPI)."""
+        with self._winmm_state_lock:
+            is_pulse = self._rec_mode == "pulse"
+            cached = dict(self._last_startup_stats)
+        if is_pulse:
+            fn = getattr(self._ff_rec, "startup_stats", None)
+            if callable(fn):
+                raw_st = fn()
+                if isinstance(raw_st, Mapping):
+                    return dict(raw_st)
+        return cached
 
     def cancel_recording(self) -> None:
         self._stop_level_streamer()

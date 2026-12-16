@@ -164,7 +164,7 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
             ok_pcm_cmd = [
                 sys.executable,
                 "-c",
-                "import os, time; os.write(1, b'\\x00\\x00' * 160); time.sleep(0.5)",
+                "import os, time; os.write(1, b'\\x01\\x00' * 320); time.sleep(0.5)",
             ]
             plat_default = MacOSPlatform(Config(), env={"HOME": str(home)}, cache_dir=home / "cache")
             plat_default._ff_rec = FfmpegWavRecorder(
@@ -2481,7 +2481,7 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
 
             # 2. MacOSPlatform.start_recording precheck priority & live status refresh
             ff_spawns: list[tuple[str, str]] = []
-            ok_pcm_src = "import os, time; os.write(1, b'\\x00\\x00' * 320); time.sleep(1.0)"
+            ok_pcm_src = "import os, time; os.write(1, b'\\x01\\x00' * 320); time.sleep(1.0)"
             cur_audio_st: dict[str, object] = {
                 "hal_ok": True,
                 "has_input": False,
@@ -2570,9 +2570,9 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
             beep_calls: list[str] = []
             silent_capture_src = (
                 "import os, sys, time\n"
-                "os.write(1, b'\\x00\\x00' * 16000)\n"  # 1.0s silent PCM while TCC prompt is up
-                "sys.stdout.flush()\n"
-                "time.sleep(5.0)\n"
+                "for _ in range(250):\n"
+                "    os.write(1, b'\\x00\\x00' * 320)\n"  # continuous silent PCM while TCC prompt is up
+                "    time.sleep(0.02)\n"
             )
             plat_prompt = MacOSPlatform(
                 Config(audio=AudioConfig(tail_drain_sec=0.0), refiner=RefinerConfig(provider="off")),
@@ -2914,7 +2914,7 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
             #    while real hardware unplug still preserves mic_disconnected!
             early_exit_after_chunk_src = (
                 "import os, pathlib, sys, time\n"
-                "os.write(1, b'\\x00\\x00' * 800)\n"
+                "os.write(1, b'\\x01\\x00' * 800)\n"
                 "sys.stdout.flush()\n"
                 "gate = pathlib.Path(sys.argv[1])\n"
                 "dl = time.monotonic() + 5.0\n"
@@ -9669,6 +9669,121 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
             self.assertEqual(cached, compiled)
             self.assertTrue(extra_old_1.exists())
             self.assertTrue(extra_old_2.exists())
+
+    def test_macos_nonzero_startup_cancel_token_and_hfp_device_event_recheck(self) -> None:
+        from agent_voice_input.cancel import CancelToken, OperationCancelled
+        from agent_voice_input.platform_macos import (
+            MACOS_STARTUP_HUD_DELAY_SEC,
+            MACOS_STARTUP_NONZERO_TIMEOUT_SEC,
+        )
+
+        self.assertEqual(MACOS_STARTUP_NONZERO_TIMEOUT_SEC, 1.2)
+        self.assertEqual(MACOS_STARTUP_HUD_DELAY_SEC, 0.45)
+        self.assertEqual(MacOSPlatform.startup_hud_delay_sec, 0.45)
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            rt = tmp / "rt"
+            rt.mkdir()
+            env = {"HOME": str(tmp)}
+            bt_st = {
+                "hal_ok": True,
+                "has_input": True,
+                "input_count": 1,
+                "default_uid": "bt-freeclip:input",
+                "default_name": "HUAWEI FreeClip",
+                "default_name_unique": True,
+                "alive_uids": ["bt-freeclip:input"],
+                "uid_names": {"bt-freeclip:input": "HUAWEI FreeClip"},
+                "mic_auth": "authorized",
+            }
+            plat = MacOSPlatform(
+                Config(audio=AudioConfig(tail_drain_sec=0.0)),
+                env=env,
+                cache_dir=tmp / "cache",
+            )
+            plat._has_managed_shim = lambda: True  # type: ignore[method-assign]
+            plat._shim_rpc = lambda payload, timeout_sec=0.8, **_kw: (  # type: ignore[method-assign]
+                {"ok": True, "reply": True, "audio_status": dict(bt_st)}
+                if payload.get("cmd") == "audio_status"
+                else {"ok": True}
+            )
+            try:
+                # 1) CancelToken during Phase 2 nonzero wait aborts immediately with OperationCancelled
+                zero_stream_src = (
+                    "import os, time\n"
+                    "for _ in range(200):\n"
+                    "    os.write(1, b'\\x00' * 320)\n"
+                    "    time.sleep(0.02)\n"
+                )
+                plat._ff_rec = FfmpegWavRecorder(
+                    cmd_factory=lambda _f, _s: [sys.executable, "-u", "-c", zero_stream_src]
+                )
+                tok = CancelToken()
+                cancel_timer = threading.Timer(0.15, tok.cancel, args=("cancelled",))
+                cancel_timer.daemon = True
+                cancel_timer.start()
+                try:
+                    t0 = time.monotonic()
+                    with self.assertRaises(OperationCancelled):
+                        plat.start_recording(rt, seq_id=1, cancel_token=tok)
+                    self.assertLess(time.monotonic() - t0, 0.9)
+                    self.assertFalse(plat.is_recording)
+                finally:
+                    cancel_timer.cancel()
+
+                # 2) Bluetooth HFP audio_devices_changed during Phase 2 while selected device stays in
+                # alive_uids must recheck cleanly and commit without false coreaudio_device_disconnected!
+                hfp_gate = tmp / "hfp_ready.gate"
+                hfp_src = (
+                    "import os, pathlib, struct, time\n"
+                    f"gate = pathlib.Path({str(hfp_gate)!r})\n"
+                    "for _ in range(10):\n"
+                    "    os.write(1, b'\\x00' * 320)\n"  # 100ms leading zeros
+                    "    time.sleep(0.01)\n"
+                    "dl = time.monotonic() + 2.0\n"
+                    "while not gate.exists() and time.monotonic() < dl:\n"
+                    "    os.write(1, b'\\x00' * 320)\n"
+                    "    time.sleep(0.01)\n"
+                    "os.write(1, struct.pack('<640h', *([900] * 640)))\n"  # 40ms nonzero
+                    "time.sleep(2.0)\n"
+                )
+                plat._ff_rec = FfmpegWavRecorder(
+                    cmd_factory=lambda _f, _s: [sys.executable, "-u", "-c", hfp_src]
+                )
+
+                def _fire_hfp_event() -> None:
+                    plat._on_shim_internal_event(
+                        {
+                            "event": "audio_devices_changed",
+                            "has_input": True,
+                            "input_count": 1,
+                            "default_uid": "bt-freeclip:input",
+                            "default_name": "HUAWEI FreeClip",
+                            "alive_uids": ["bt-freeclip:input"],
+                        }
+                    )
+                    hfp_gate.write_text("go", encoding="utf-8")
+
+                ev_timer = threading.Timer(0.12, _fire_hfp_event)
+                ev_timer.daemon = True
+                ev_timer.start()
+                try:
+                    plat.start_recording(rt, seq_id=2)
+                    self.assertTrue(plat.is_recording)
+                    stats = plat.startup_stats()
+                    self.assertIsNotNone(stats["first_byte_ms"])
+                    self.assertIsNotNone(stats["deadzone_ms"])
+                    self.assertGreaterEqual(int(stats["deadzone_ms"]), 100)
+                    self.assertFalse(stats["nonzero_timeout"])
+                    wav, backend = plat.stop_recording(drain=False)
+                    self.assertEqual(backend, "avfoundation")
+                    # Trimmed WAV must contain only the 40ms nonzero audio (1280 bytes) + 44-byte header
+                    self.assertEqual(len(wav), 44 + 1280)
+                finally:
+                    ev_timer.cancel()
+            finally:
+                plat.close()
 
 
 if __name__ == "__main__":

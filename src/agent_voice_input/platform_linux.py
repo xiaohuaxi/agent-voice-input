@@ -873,6 +873,7 @@ class LinuxPlatform:
         self._is_recording: bool = False
         self._pending_early_exit_gen: int = 0
         self._pending_early_exit_seq: int | None = None
+        self._last_startup_stats: dict[str, Any] = {}
 
         # PulseAudio/PipeWire source cache (30s healthy TTL, 2s error/empty cooldown)
         self._source_cache_lock = threading.Lock()
@@ -1304,6 +1305,26 @@ class LinuxPlatform:
             except Exception:
                 pass
 
+    @staticmethod
+    def _read_recorder_startup_stats(rec: Any) -> dict[str, Any]:
+        fn = getattr(rec, "startup_stats", None)
+        if callable(fn):
+            raw = fn()
+            if isinstance(raw, Mapping):
+                return dict(raw)
+        return {}
+
+    def startup_stats(self) -> dict[str, Any]:
+        """Return a read-only startup timing/deadzone snapshot for the active or latest capture."""
+        with self._rec_state_lock:
+            rec = self._active_rec
+            cached = dict(self._last_startup_stats)
+        if rec is not None:
+            live = self._read_recorder_startup_stats(rec)
+            if live:
+                return live
+        return cached
+
     def start_recording(
         self,
         runtime_dir: Path,
@@ -1478,6 +1499,7 @@ class LinuxPlatform:
             early_exit = False
             early_seq: int | None = seq_id
             cancelled_post = False
+            init_stats = self._read_recorder_startup_stats(rec)
             with self._rec_state_lock:
                 cancelled_post = cancel_token is not None and cancel_token.is_cancelled()
                 if cancelled_post or self._closed or self._rec_gen != my_gen:
@@ -1489,11 +1511,13 @@ class LinuxPlatform:
                     self._pending_early_exit_gen = 0
                     self._pending_early_exit_seq = None
                     self._active_rec = rec
+                    self._last_startup_stats = init_stats
                     self._is_recording = False
                     self._last_stop_recorder_lost = True
                 else:
                     stale = False
                     self._active_rec = rec
+                    self._last_startup_stats = init_stats
                     self._is_recording = True
                 if self._spawning_rec is rec:
                     self._spawning_rec = None
@@ -1524,6 +1548,7 @@ class LinuxPlatform:
     def stop_recording(self, *, drain: bool = True) -> tuple[bytes, str]:
         with self._rec_state_lock:
             self._rec_gen += 1
+            stop_gen = self._rec_gen
             rec = self._active_rec
             was_recording = self._is_recording
             self._active_rec = None
@@ -1536,6 +1561,11 @@ class LinuxPlatform:
             else 0.0
         )
         wav = rec.stop(drain_sec=drain_sec)
+        final_stats = self._read_recorder_startup_stats(rec)
+        if final_stats:
+            with self._rec_state_lock:
+                if self._rec_gen == stop_gen:
+                    self._last_startup_stats = final_stats
         if not self.last_audio_error:
             self.last_audio_error = "" if wav else rec.diagnostic_summary()
         return wav, "pulse"

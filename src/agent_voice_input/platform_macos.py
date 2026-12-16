@@ -77,6 +77,8 @@ SHIM_SCHEMA_VERSION = 5
 MAC_SHIM_COMPILE_TIMEOUT_SEC: int = 180
 MAC_SHIM_SELF_CHECK_TIMEOUT_SEC: float = 15.0
 MACOS_FFMPEG_STARTUP_TIMEOUT_SEC: float = 6.0
+MACOS_STARTUP_NONZERO_TIMEOUT_SEC: float = 1.2
+MACOS_STARTUP_HUD_DELAY_SEC: float = 0.45
 MACOS_REC_BUSY_WAIT_TIMEOUT_SEC: float = 7.0
 # Shared ceiling for one get_foreground_window() probe chain (strictly < 4.0s daemon origin timeout).
 MACOS_FG_PROBE_BUDGET_SEC: float = 3.7
@@ -1167,6 +1169,7 @@ class _MacRecSession:
     ) -> None:
         self.gen = gen
         self.rec = rec
+        self.initial_rec = rec
         self.runtime_dir = runtime_dir
         self.active_uid = active_uid
         self.active_name = active_name
@@ -1219,6 +1222,7 @@ class MacOSPlatform(JsonlShimMixin):
     _deferred_platform_kind = "macos"
     clipboard_paste_settle_sec: float = MACOS_CLIP_RESTORE_DELAY_SEC
     async_clipboard_restore_sec: float = MACOS_CLIP_RESTORE_DELAY_SEC
+    startup_hud_delay_sec: float = MACOS_STARTUP_HUD_DELAY_SEC
 
     def __init__(
         self,
@@ -1282,6 +1286,7 @@ class MacOSPlatform(JsonlShimMixin):
         self._iterm2_osa_retry_after: float = 0.0
         self.last_audio_error = ""
         self._last_stop_recorder_lost: bool = False
+        self._last_startup_stats: dict[str, Any] = {}
         self._init_shim_bridge()
 
     def _wait_session_idle_locked(self, session: _MacRecSession, timeout_sec: float) -> bool:
@@ -1331,6 +1336,27 @@ class MacOSPlatform(JsonlShimMixin):
         with self._rec_cond:
             s = self._cur_session
             return s.active_uid if (s is not None and s.active and not s.aborted) else ""
+
+    @staticmethod
+    def _read_recorder_startup_stats(rec: Any) -> dict[str, Any]:
+        fn = getattr(rec, "startup_stats", None)
+        if callable(fn):
+            raw = fn()
+            if isinstance(raw, Mapping):
+                return dict(raw)
+        return {}
+
+    def startup_stats(self) -> dict[str, Any]:
+        """Return a read-only startup timing/deadzone snapshot for the active or latest capture."""
+        with self._rec_cond:
+            s = self._cur_session
+            rec = s.initial_rec if (s is not None and not s.aborted) else None
+            cached = dict(self._last_startup_stats)
+        if rec is not None:
+            live = self._read_recorder_startup_stats(rec)
+            if live:
+                return live
+        return cached
 
     def set_recorder_lost_callback(self, cb: Callable[..., Any] | None) -> None:
         self._recorder_lost_cb = cb
@@ -2934,6 +2960,8 @@ class MacOSPlatform(JsonlShimMixin):
                         lambda st, s=session: self._on_recorder_silence_state(s, st)
                     )
                     start_kw["silence_floor_dbfs"] = float(self.cfg.audio.floor_dbfs)
+                    start_kw["startup_nonzero_timeout_sec"] = MACOS_STARTUP_NONZERO_TIMEOUT_SEC
+                    start_kw["trim_leading_zeros"] = True
                 session.rec.start(
                     "avfoundation",
                     f":{self.audio_dev}",
@@ -2991,6 +3019,7 @@ class MacOSPlatform(JsonlShimMixin):
         cancelled_post = False
         disc_post = False
         has_in_post = True
+        init_startup_stats = self._read_recorder_startup_stats(session.initial_rec)
         while True:
             disc_post, has_in_post, ver_post = self._check_selected_input_disconnected(
                 locked_uid=locked_uid,
@@ -3007,6 +3036,7 @@ class MacOSPlatform(JsonlShimMixin):
                 if self._rec_audio_event_ver > ver_post:
                     continue
                 self._cur_session = session
+                self._last_startup_stats = init_startup_stats
                 committed = True
                 self._spawning_recs.pop(start_gen, None)
                 pending_stop = self._pending_stop_gen == start_gen
@@ -3300,6 +3330,7 @@ class MacOSPlatform(JsonlShimMixin):
                         timed_out_spawn_rec = self._spawning_recs.get(target_gen)
             if not preempted:
                 self._rec_gen += 1
+                stop_gen = self._rec_gen
                 was_rec = session is not None and session.active and not session.aborted
                 self._cur_session = None
                 idle = True
@@ -3353,6 +3384,11 @@ class MacOSPlatform(JsonlShimMixin):
             seg_wav = session.rec.stop(drain_sec=drain_sec)
         finally:
             self._finish_stopping(stop_tok)
+        final_stats = self._read_recorder_startup_stats(session.initial_rec)
+        if final_stats:
+            with self._rec_cond:
+                if self._rec_gen == stop_gen:
+                    self._last_startup_stats = final_stats
         if session.pcm:
             pcm = bytearray(session.pcm)
             session.pcm.clear()
