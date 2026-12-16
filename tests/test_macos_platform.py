@@ -53,6 +53,7 @@ from agent_voice_input.platform_macos import (  # noqa: E402
     _TERMINAL_QUERY_SCRIPT,
     _extract_session_hint,
     _has_conflicting_session_token,
+    _prune_stale_mac_shim_binaries,
     _summarize_osascript_error,
     check_macos_clt_ready,
     classify_macos_mic_permission,
@@ -574,7 +575,7 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
             self.assertEqual(e2, "")
             self.assertEqual(len(compile_log.read_text(encoding="utf-8").splitlines()), 2)
 
-            # Modifying source compiles new SHA256 binary and prunes stale hash binary
+            # Modifying source compiles new SHA256 binary while retaining recent prior cache within max_keep=3
             fake_swift.write_text("// v2 updated\n", encoding="utf-8")
             b3, _ = compile_mac_shim(
                 env={"HOME": str(tmp)},
@@ -585,7 +586,7 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
             assert b3 is not None
             self.assertNotEqual(b3, b1)
             self.assertTrue(b3.is_file())
-            self.assertFalse(b1.exists())
+            self.assertTrue(b1.exists())
 
             # Multi-file Swift source directory: sorted invocation, warm cache hit, content/rename/add/delete invalidation, empty-dir error
             multi_dir = tmp / "multi_shim"
@@ -626,10 +627,15 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
                 return _FakeCompileProc()
 
             dir_cache = tmp / "dir_cache"
-            with mock.patch("agent_voice_input.platform_macos.subprocess.Popen", side_effect=_spy_dir_swiftc):
+            fake_ps_ok = subprocess.CompletedProcess(["ps", "-axo", "command="], 0, "", "")
+            with (
+                mock.patch("agent_voice_input.platform_macos.subprocess.Popen", side_effect=_spy_dir_swiftc),
+                mock.patch("agent_voice_input.platform_macos.subprocess.run", return_value=fake_ps_ok),
+            ):
                 d1, de1 = compile_mac_shim(env={"HOME": str(tmp)}, cache_dir=dir_cache, swift_source=multi_dir, swiftc_bin="/opt/mock/swiftc")
                 self.assertEqual(de1, "")
                 assert d1 is not None
+                os.utime(d1, (1000, 1000))
                 self.assertEqual(len(seen_dir_cmds), 1)
                 self.assertEqual(len(seen_dir_timeouts), 1)
                 self.assertGreater(float(seen_dir_timeouts[0]), 175.0)
@@ -643,26 +649,32 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
                 self.assertEqual(d1_warm, d1)
                 self.assertEqual(len(seen_dir_cmds), 1)
 
-                # Modifying one file invalidates hash
+                # Modifying one file invalidates hash (still within max_keep=3)
                 (multi_dir / "B.swift").write_text("let b = 3\n", encoding="utf-8")
                 d2, de2 = compile_mac_shim(env={"HOME": str(tmp)}, cache_dir=dir_cache, swift_source=multi_dir, swiftc_bin="/opt/mock/swiftc")
                 self.assertEqual(de2, "")
                 assert d2 is not None and d2 != d1
-                self.assertFalse(d1.exists())
+                os.utime(d2, (2000, 2000))
+                self.assertTrue(d1.exists())
 
-                # Renaming a file (same content!) invalidates hash
+                # Renaming a file (same content!) invalidates hash (reaches max_keep=3)
                 (multi_dir / "B.swift").rename(multi_dir / "C.swift")
                 d3, de3 = compile_mac_shim(env={"HOME": str(tmp)}, cache_dir=dir_cache, swift_source=multi_dir, swiftc_bin="/opt/mock/swiftc")
                 self.assertEqual(de3, "")
                 assert d3 is not None and d3 != d2
-                self.assertFalse(d2.exists())
+                os.utime(d3, (3000, 3000))
+                self.assertTrue(d1.exists())
+                self.assertTrue(d2.exists())
 
-                # Adding a file invalidates hash
+                # Adding a file invalidates hash -> 4th binary prunes oldest inactive (d1), keeps d4/d3/d2
                 (multi_dir / "D.swift").write_text("let d = 4\n", encoding="utf-8")
                 d4, de4 = compile_mac_shim(env={"HOME": str(tmp)}, cache_dir=dir_cache, swift_source=multi_dir, swiftc_bin="/opt/mock/swiftc")
                 self.assertEqual(de4, "")
                 assert d4 is not None and d4 != d3
-                self.assertFalse(d3.exists())
+                self.assertFalse(d1.exists())
+                self.assertTrue(d2.exists())
+                self.assertTrue(d3.exists())
+                self.assertTrue(d4.exists())
 
             # 4. Managed bridge lifecycle: hotkey events, HUD RPC, crash self-healing, and clean shutdown
             mock_bridge = (
@@ -9469,6 +9481,169 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
             _summarize_osascript_error("execution error: Error: Error: 不能获取对象。 (-1728)\n", kind="ghostty"),
             "ghostty_osascript_error(-1728)",
         )
+
+    def test_compile_mac_shim_prune_protects_live_processes_and_fails_safe(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            arch = "arm64"
+
+            def _mk_bin(directory: Path, name: str, mtime: int) -> Path:
+                p = directory / name
+                p.write_text("#!/bin/sh\necho ok\n", encoding="utf-8")
+                p.chmod(0o700)
+                os.utime(p, (mtime, mtime))
+                return p
+
+            # 1. Active live-process binary (even the oldest, beyond max_keep) is NEVER deleted,
+            #    while non-basename path fragments are NOT mistaken for active binaries.
+            d_active = tmp / "active_case"
+            d_active.mkdir()
+            b_oldest_active = _mk_bin(d_active, f"mac_shim-{arch}-0000000000000001", 100)
+            b_fake_substr = _mk_bin(d_active, f"mac_shim-{arch}-0000000000000002", 200)
+            b_active_spaced = _mk_bin(d_active, f"mac_shim-{arch}-0000000000000003", 300)
+            b_inactive_old = _mk_bin(d_active, f"mac_shim-{arch}-0000000000000004", 400)
+            b_inactive_mid = _mk_bin(d_active, f"mac_shim-{arch}-0000000000000005", 500)
+            b_inactive_new = _mk_bin(d_active, f"mac_shim-{arch}-0000000000000006", 600)
+            b_keep = _mk_bin(d_active, f"mac_shim-{arch}-0000000000000007", 700)
+            b_other_arch = _mk_bin(d_active, "mac_shim-x86_64-0000000000000001", 50)
+            b_subdir = d_active / f"mac_shim-{arch}-0000000000000008"
+            b_subdir.mkdir()
+
+            ps_stdout = "\n".join(
+                [
+                    f"/Users/alice/Library/Caches/agent-voice-input/{b_oldest_active.name} --mode bridge --hotkey right_ctrl",
+                    f"/Users/alice/My Cache/{b_active_spaced.name}",
+                    # Path fragments / near-misses for b_fake_substr must NOT protect it
+                    f"/tmp/{b_fake_substr.name}/child --flag",
+                    f"/tmp/prefix_{b_fake_substr.name} --flag",
+                    f"/tmp/{b_fake_substr.name}.bak --flag",
+                    f"/tmp/{b_fake_substr.name}ff --flag",
+                ]
+            )
+            ps_calls: list[tuple[list[str], dict[str, Any]]] = []
+
+            def _fake_ps_active(cmd, **kw):
+                ps_calls.append((list(cmd), dict(kw)))
+                return subprocess.CompletedProcess(cmd, 0, ps_stdout, "")
+
+            with mock.patch("agent_voice_input.platform_macos.subprocess.run", side_effect=_fake_ps_active):
+                _prune_stale_mac_shim_binaries(d_active, arch=arch, keep_name=b_keep.name, max_keep=3)
+
+            self.assertEqual(len(ps_calls), 1)
+            self.assertEqual(ps_calls[0][0], ["ps", "-axo", "command="])
+            self.assertEqual(ps_calls[0][1].get("stdin"), subprocess.DEVNULL)
+            self.assertEqual(ps_calls[0][1].get("timeout"), 1.0)
+            self.assertIs(ps_calls[0][1].get("check"), False)
+            # Protected: keep_name, both active binaries, newest 2 inactive binaries, other-arch, and dir
+            self.assertTrue(b_keep.exists())
+            self.assertTrue(b_oldest_active.exists())
+            self.assertTrue(b_active_spaced.exists())
+            self.assertTrue(b_inactive_new.exists())
+            self.assertTrue(b_inactive_mid.exists())
+            self.assertTrue(b_other_arch.exists())
+            self.assertTrue(b_subdir.is_dir())
+            # Pruned: older inactive binaries beyond max_keep - 1 = 2
+            self.assertFalse(b_fake_substr.exists())
+            self.assertFalse(b_inactive_old.exists())
+
+            # 2. Fail-safe: ps error, timeout, or non-zero exit skips pruning completely
+            for label, side_effect in (
+                ("oserror", OSError("ps missing")),
+                ("timeout", subprocess.TimeoutExpired(["ps", "-axo", "command="], 1.0)),
+                ("nonzero", lambda cmd, **kw: subprocess.CompletedProcess(cmd, 1, "", "ps failed")),
+            ):
+                d_fail = tmp / f"fail_{label}"
+                d_fail.mkdir()
+                bins = [_mk_bin(d_fail, f"mac_shim-{arch}-00000000000000a{i}", 100 * i) for i in range(1, 6)]
+                with mock.patch("agent_voice_input.platform_macos.subprocess.run", side_effect=side_effect):
+                    _prune_stale_mac_shim_binaries(d_fail, arch=arch, keep_name=bins[-1].name, max_keep=3)
+                self.assertTrue(all(p.exists() for p in bins), f"fail-safe violated for {label}")
+
+            # 3. Clean inactive pruning: keeps keep_name + newest (max_keep - 1), deletes older cache
+            d_clean = tmp / "clean_case"
+            d_clean.mkdir()
+            clean_bins = [_mk_bin(d_clean, f"mac_shim-{arch}-00000000000000b{i}", 100 * i) for i in range(1, 6)]
+            with mock.patch(
+                "agent_voice_input.platform_macos.subprocess.run",
+                return_value=subprocess.CompletedProcess(["ps", "-axo", "command="], 0, "", ""),
+            ):
+                _prune_stale_mac_shim_binaries(d_clean, arch=arch, keep_name=clean_bins[-1].name, max_keep=3)
+            self.assertFalse(clean_bins[0].exists())
+            self.assertFalse(clean_bins[1].exists())
+            self.assertTrue(clean_bins[2].exists())
+            self.assertTrue(clean_bins[3].exists())
+            self.assertTrue(clean_bins[4].exists())
+
+            # 4. End-to-end compile_mac_shim: cache hit NEVER calls ps; fresh compile calls ps and protects live shim
+            e2e_cache = tmp / "e2e_cache"
+            e2e_cache.mkdir()
+            import platform as _py_platform
+
+            host_arch = (_py_platform.machine() or "unknown").lower()
+            pre_active = _mk_bin(e2e_cache, f"mac_shim-{host_arch}-00000000000000c1", 100)
+            pre_old_drop = _mk_bin(e2e_cache, f"mac_shim-{host_arch}-00000000000000c2", 200)
+            pre_recent_1 = _mk_bin(e2e_cache, f"mac_shim-{host_arch}-00000000000000c3", 300)
+            pre_recent_2 = _mk_bin(e2e_cache, f"mac_shim-{host_arch}-00000000000000c4", 400)
+            swift_src = tmp / "prune_e2e.swift"
+            swift_src.write_text("// prune e2e\n", encoding="utf-8")
+
+            def _fake_popen(cmd, **_kw):
+                out = Path(cmd[cmd.index("-o") + 1])
+                out.write_text("#!/bin/sh\necho ok\n", encoding="utf-8")
+
+                class _Proc:
+                    returncode = 0
+                    stdout = None
+                    stderr = None
+
+                    def communicate(self, timeout=None):
+                        return "", ""
+
+                return _Proc()
+
+            with (
+                mock.patch("agent_voice_input.platform_macos.subprocess.Popen", side_effect=_fake_popen),
+                mock.patch(
+                    "agent_voice_input.platform_macos.subprocess.run",
+                    return_value=subprocess.CompletedProcess(
+                        ["ps", "-axo", "command="],
+                        0,
+                        f"/Users/live/Library/Caches/agent-voice-input/{pre_active.name} --mode bridge\n",
+                        "",
+                    ),
+                ) as mock_ps_compile,
+            ):
+                compiled, err = compile_mac_shim(
+                    env={"HOME": str(tmp)},
+                    cache_dir=e2e_cache,
+                    swift_source=swift_src,
+                    swiftc_bin="/opt/mock/swiftc",
+                )
+            self.assertEqual(err, "")
+            assert compiled is not None and compiled.is_file()
+            self.assertEqual(mock_ps_compile.call_count, 1)
+            self.assertTrue(pre_active.exists())
+            self.assertFalse(pre_old_drop.exists())
+            self.assertTrue(pre_recent_1.exists())
+            self.assertTrue(pre_recent_2.exists())
+
+            # Add more old files and verify cache-hit path completely skips ps/pruning
+            extra_old_1 = _mk_bin(e2e_cache, f"mac_shim-{host_arch}-00000000000000d1", 50)
+            extra_old_2 = _mk_bin(e2e_cache, f"mac_shim-{host_arch}-00000000000000d2", 60)
+            with mock.patch(
+                "agent_voice_input.platform_macos.subprocess.run",
+                side_effect=AssertionError("cache-hit path must not invoke ps"),
+            ):
+                cached, err_hit = compile_mac_shim(
+                    env={"HOME": str(tmp)},
+                    cache_dir=e2e_cache,
+                    swift_source=swift_src,
+                    swiftc_bin="/opt/mock/swiftc",
+                )
+            self.assertEqual(err_hit, "")
+            self.assertEqual(cached, compiled)
+            self.assertTrue(extra_old_1.exists())
+            self.assertTrue(extra_old_2.exists())
 
 
 if __name__ == "__main__":

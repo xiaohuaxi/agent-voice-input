@@ -12,6 +12,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **macOS Ghostty direct delivery switched to JXA UTF-8 `stdin`**: Switched both immediate and deferred macOS Ghostty direct injection (`_GHOSTTY_INPUT_SCRIPT`) from AppleScript `argv` arguments to JXA (`osascript -l JavaScript`) reading UTF-8 `stdin`, preventing dictated text from briefly appearing in process command-line arguments or environment variables while preserving all focus/permission guards with no `argv` fallback.
 - **Calibrated `DELIVER_STALL` diagnostic threshold to `600ms`**: Raised the cross-platform `DELIVER_STALL` flag threshold in `diagnose` from `350ms` to `600ms` to eliminate false positives on normal macOS Ghostty direct-delivery tails while retaining sensitivity to genuine delivery stalls.
 
+### Fixed
+- **Protected live `mac_shim` binaries from cache pruning to prevent macOS TCC microphone revocation**: Updated `compile_mac_shim()` (`_prune_stale_mac_shim_binaries`) to probe active processes via bounded read-only `ps -axo command=` before pruning older `mac_shim-<arch>-<hex>` binaries, always preserving the newly compiled binary, any binary referenced by a live process, and the newest 3 inactive binaries (failing safe by skipping pruning when `ps` fails, times out, or returns non-zero), preventing unlinking a running `mac_shim` executable from breaking on-disk code-signature validation under macOS TCC and flipping microphone authorization to `denied`.
+
 ## [0.26.0] - 2026-12-16
 
 ### Added

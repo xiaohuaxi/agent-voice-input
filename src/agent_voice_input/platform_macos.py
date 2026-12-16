@@ -683,6 +683,86 @@ def _terminate_compile_proc(proc: subprocess.Popen[str]) -> None:
                     pass
 
 
+_MAC_SHIM_PRUNE_KEEP_MAX: int = 3
+_MAC_SHIM_PS_TIMEOUT_SEC: float = 1.0
+
+
+def _list_active_mac_shim_names(arch: str) -> set[str] | None:
+    """Return live-process `mac_shim-<arch>-<hex>` basenames, or None on probe failure."""
+    try:
+        res = subprocess.run(
+            ["ps", "-axo", "command="],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=_MAC_SHIM_PS_TIMEOUT_SEC,
+            check=False,
+        )
+    except Exception:
+        return None
+    if res.returncode != 0:
+        return None
+    prefix = f"mac_shim-{arch}-"
+    pattern = re.compile(rf"(?:^|[\s/])({re.escape(prefix)}[0-9a-fA-F]+)(?=$|\s)")
+    active: set[str] = set()
+    for line in (res.stdout or "").splitlines():
+        for match in pattern.finditer(line):
+            active.add(match.group(1))
+    return active
+
+
+def _prune_stale_mac_shim_binaries(
+    target_dir: Path,
+    *,
+    arch: str,
+    keep_name: str,
+    max_keep: int = _MAC_SHIM_PRUNE_KEEP_MAX,
+) -> None:
+    # Unlinking a running mac_shim binary breaks macOS TCC on-disk code-signature validation
+    # and immediately flips microphone authorization to `denied`; keep active and recent binaries.
+    prefix = f"mac_shim-{arch}-"
+    name_re = re.compile(rf"{re.escape(prefix)}[0-9a-fA-F]+")
+    keep_older = max(0, max_keep - 1)
+    try:
+        candidates = [
+            item
+            for item in target_dir.iterdir()
+            if item.name != keep_name and name_re.fullmatch(item.name)
+        ]
+    except OSError:
+        return
+    if len(candidates) <= keep_older:
+        return
+
+    active_names = _list_active_mac_shim_names(arch)
+    if active_names is None:
+        return
+
+    inactive: list[tuple[int, str, Path]] = []
+    for item in candidates:
+        if item.name in active_names:
+            continue
+        try:
+            st = item.lstat()
+        except OSError:
+            continue
+        if not stat.S_ISREG(st.st_mode):
+            continue
+        inactive.append((st.st_mtime_ns, item.name, item))
+
+    if len(inactive) <= keep_older:
+        return
+
+    inactive.sort(key=lambda entry: (entry[0], entry[1]), reverse=True)
+    for _mtime_ns, _name, item in inactive[keep_older:]:
+        try:
+            item.unlink()
+        except OSError:
+            pass
+
+
 def compile_mac_shim(
     *,
     env: Mapping[str, str] | None = None,
@@ -817,13 +897,7 @@ def compile_mac_shim(
             tmp_path.unlink(missing_ok=True)
             return None, redact_secrets(f"atomic replace of mac_shim failed: {exc}", src_env, cfg=cfg)
 
-        prefix = f"mac_shim-{arch}-"
-        for item in target_dir.iterdir():
-            if item.name.startswith(prefix) and item.name != bin_name:
-                try:
-                    item.unlink()
-                except OSError:
-                    pass
+        _prune_stale_mac_shim_binaries(target_dir, arch=arch, keep_name=bin_name)
         if announce:
             print(
                 f"[agent-voice-input] Native macOS helper ready ({time.monotonic() - t0:.1f}s).",
