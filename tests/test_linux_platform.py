@@ -2688,6 +2688,11 @@ class TestLinuxR1ColdReviewRegressions(unittest.TestCase):
                 mock.patch.object(plat, "_is_x11_modifier_held", return_value=False),
                 mock.patch.object(plat, "_backup_x11_clipboard", return_value=None),
                 mock.patch.object(plat, "_write_x11_clipboard_bytes", return_value=True) as m_write2,
+                mock.patch.object(
+                    platform_linux,
+                    "_read_x11_clipboard_bytes",
+                    return_value=b"committed voice",
+                ),
                 mock.patch.object(plat, "beep"),
             ):
                 out_ok = plat.deliver_text(
