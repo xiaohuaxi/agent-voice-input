@@ -61,6 +61,7 @@ _DELIVERY_FAIL_REASONS: frozenset[str] = frozenset(
 _VALID_DELIVERY_STATUS_ENUMS: frozenset[str] = frozenset(
     {"", "pasted", "copied", "dry_run", "undelivered_recoverable", "undelivered_unrecoverable"}
 )
+_DELIVER_STALL_MS: int = 600
 
 
 def _is_record_delivered_ok(rec: Mapping[str, Any]) -> bool:
@@ -118,7 +119,7 @@ def diagnose_record_flags(rec: Mapping[str, Any], *, is_first_for_session: bool)
         flags.append("COLD_INIT")
     if int(rec.get("refine_ms") or 0) >= 8000:
         flags.append("REFINE_SLOW")
-    if int(rec.get("deliver_ms") or 0) >= 350:
+    if int(rec.get("deliver_ms") or 0) >= _DELIVER_STALL_MS:
         flags.append("DELIVER_STALL")
     in_tok = rec.get("input_tokens")
     cached_tok = rec.get("cached_input_tokens")

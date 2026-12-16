@@ -54,6 +54,7 @@ from agent_voice_input.daemon import (  # noqa: E402
     send_control_command,
 )
 from agent_voice_input.diagnose import (  # noqa: E402
+    _DELIVER_STALL_MS,
     collect_live_diagnostics,
     diagnose_record_flags,
     format_live_diagnostics_markdown,
@@ -895,8 +896,8 @@ class OfficialDiagnoseSubcommandTests(unittest.TestCase):
                     "asr_ms": 5000,
                     "refine_init_ms": 0,
                     "refine_ms": 8500,
-                    "deliver_ms": 400,
-                    "total_ms": 13905,
+                    "deliver_ms": 650,
+                    "total_ms": 14155,
                     "ctx_chunks": 2,
                     "ctx_chars": 12000,
                     "input_tokens": 5000,
@@ -1086,6 +1087,22 @@ class OfficialDiagnoseSubcommandTests(unittest.TestCase):
             finally:
                 conn2.close()
             self.assertFalse(probe_optional_legacy_codex_sqlite(rt)["has_logs_table"])
+
+    def test_deliver_stall_threshold_boundary(self) -> None:
+        self.assertEqual(_DELIVER_STALL_MS, 600)
+        base_rec = {
+            "ok": True,
+            "session_key": "agy:boundary-session",
+            "asr_provider": "dashscope",
+            "refiner_provider": "deepseek",
+            "asr_ms": 400,
+            "refine_init_ms": 10,
+            "refine_ms": 600,
+        }
+        flags_below = diagnose_record_flags({**base_rec, "deliver_ms": 599}, is_first_for_session=True)
+        self.assertNotIn("DELIVER_STALL", flags_below)
+        flags_exact = diagnose_record_flags({**base_rec, "deliver_ms": 600}, is_first_for_session=True)
+        self.assertIn("DELIVER_STALL", flags_exact)
 
     def test_probe_stage_ping_invalid_ipv6_url_returns_fail_and_remote_hook_path_fallback(self) -> None:
         import pty

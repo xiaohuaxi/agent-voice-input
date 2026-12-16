@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- **Calibrated `DELIVER_STALL` diagnostic threshold to `600ms`**: Raised the cross-platform `DELIVER_STALL` flag threshold in `diagnose` from `350ms` to `600ms` to eliminate false positives on normal macOS Ghostty direct-delivery tails while retaining sensitivity to genuine delivery stalls.
+
 ## [0.26.0] - 2026-12-16
 
 ### Added
