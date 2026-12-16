@@ -203,7 +203,7 @@ class V0101OnboardingAutoRefinerAndCliTests(unittest.TestCase):
                     "deepseek",
                 )
 
-                # Valid ChatGPT OAuth store -> selects "chatgpt" with gpt-6-luna default effort="none"
+                # Valid ChatGPT OAuth store -> selects "chatgpt" with gpt-6.1-terra default effort="low"
                 _write_oauth_store(home, status="connected")
                 self.assertTrue(inspect_chatgpt_oauth_status(env_oai_ds)["connected"])
                 self.assertEqual(
@@ -214,7 +214,7 @@ class V0101OnboardingAutoRefinerAndCliTests(unittest.TestCase):
                 try:
                     self.assertIsInstance(ref_chatgpt, OpenAIResponsesRefiner)
                     self.assertEqual(ref_chatgpt.provider_name, "chatgpt")
-                    self.assertEqual(cfg.refiner.effective_effort("chatgpt"), "none")
+                    self.assertEqual(cfg.refiner.effective_effort("chatgpt"), "low")
                 finally:
                     ref_chatgpt.close()
 
@@ -334,14 +334,14 @@ class V0101OnboardingAutoRefinerAndCliTests(unittest.TestCase):
             _write_oauth_store(home, status="connected")
             env = {"HOME": str(home), "PATH": ""}
 
-            # 1. Default model is gpt-6-luna with effort="none", non-Fast, official /v1/responses
+            # 1. Default model is gpt-6.1-terra with effort="low", non-Fast, official /v1/responses
             seen_models: list[str] = []
 
             def _ok_tx(req: HttpRequest) -> HttpResponse:
                 body = json.loads(req.body.decode("utf-8"))
                 self.assertEqual(req.url, "https://api.openai.com/v1/responses")
                 self.assertNotIn("service_tier", body)
-                self.assertEqual(body.get("reasoning"), {"effort": "none"})
+                self.assertEqual(body.get("reasoning"), {"effort": "low"})
                 seen_models.append(body["model"])
                 return HttpResponse(status=200, headers={}, body=_sse_ok_bytes("精修成功。"))
 
@@ -351,8 +351,8 @@ class V0101OnboardingAutoRefinerAndCliTests(unittest.TestCase):
                 r1 = ref_rt.refine("官方通道测试")
                 self.assertEqual(r1.used_fallback, "")
                 self.assertEqual(r1.text, "精修成功。")
-                self.assertEqual(r1.model, "gpt-6-luna")
-                self.assertEqual(seen_models, ["gpt-6-luna"])
+                self.assertEqual(r1.model, "gpt-6.1-terra")
+                self.assertEqual(seen_models, ["gpt-6.1-terra"])
             finally:
                 ref_rt.close()
 
@@ -1032,7 +1032,7 @@ class V0101OnboardingAutoRefinerAndCliTests(unittest.TestCase):
                 r_sse = ref_sse_fb.refine("测试错误码分类")
                 self.assertEqual(r_sse.used_fallback, "asr_draft")
                 self.assertIn("model_not_found", r_sse.warning)
-                self.assertEqual(sse_models, ["gpt-6-luna"])
+                self.assertEqual(sse_models, ["gpt-6.1-terra"])
             finally:
                 ref_sse_fb.close()
 

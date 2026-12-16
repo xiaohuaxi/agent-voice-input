@@ -11,13 +11,13 @@
 | **阿里百炼 (`dashscope`)** `✅` | `qwen3-asr-flash` | **150 词 / 1,800 字**热词 + 近期对话 | 中文与中英混排主力；热词容量宽裕、延迟稳（[取 Key 控制台](https://bailian.console.aliyun.com/)） |
 | **OpenRouter (`openrouter`)** `✅` | `microsoft/mai-transcribe-2` | 原生 `keyterms`（**50 词**） | 约 **`$0.10/小时`**；转写稳且原生吃热词，海外与聚合首选（[取 Key 控制台](https://openrouter.ai/keys)） |
 | **豆包语音 (`doubao`)** `✅` | `bigmodel` | **50 词 / 1,000 字**热词 + 对话 | 国内低延迟替代；单头 `DOUBAO_SPEECH_API_KEY` 免填 `APP_ID` |
-| **OpenAI (`openai`)** `✅` | `gpt-transcribe` *（亦支持 `gpt-4o-transcribe`）* | 原生 `keywords[]`（`gpt-transcribe` 支持 **50 词**） | 纯英文与多语种主力；可同源搭配 `gpt-6-luna` 精修 |
+| **OpenAI (`openai`)** `✅` | `gpt-transcribe` *（亦支持 `gpt-4o-transcribe`）* | 原生 `keywords[]`（`gpt-transcribe` 支持 **50 词**） | 纯英文与多语种主力；可同源搭配 `gpt-6.1-terra` 精修 |
 | **DeepSeek (`deepseek`)** `✅` | `deepseek-asr` | 不支持热词 *（依赖二阶段精修）* | 官方 `/v1/tools/asr`，21 语言自动识别；极低成本单 Key 两段式 |
 | **Google Gemini (`gemini`)** `✅` | `gemini-3.7-flash` | 二阶段同级 **350 条 / 3,000 字** + 50K 上下文 | 原生**单跳**多模态音频 + 上下文精修直出（自动跳过二阶段） |
 
 ## 主流二阶段精修（Refiner）模型梯队
 
-- **第一梯队（推荐 · 精修质量首选）**：**`chatgpt`** *（兼容别名 `codex`；经官方 Sign in with ChatGPT OAuth `agent-voice-input auth login` 授权，默认 `gpt-6-luna`、`effort = "none"`，绝不开 Fast）*、**`codex-cli`** *（默认 `gpt-6.1-terra`、`effort = "low"`；本机官方 Codex CLI 已登录 ChatGPT 订阅时免额外登录开箱即用）*、**`agy`**（显式配置复用本机 AGY CLI，默认 `gemini-4-hydrogen`）、**`openrouter`**（默认 `google/gemini-3.8-flash`，默认 `effort = "low"`）、**`openai`**（默认 `gpt-6-luna`，官方 `api.openai.com` 默认 `effort = "none"`）与 **`gemini`**（默认 `gemini-3.7-flash`）。这一梯队在口语中途改口消解、中英技术术语还原与长上下文理解上明显强于轻量国产精修模型，追求落字质量时优先选用。
+- **第一梯队（推荐 · 精修质量首选）**：**`chatgpt`** *（兼容别名 `codex`；经官方 Sign in with ChatGPT OAuth `agent-voice-input auth login` 授权，默认 `gpt-6.1-terra`、`effort = "low"`，绝不开 Fast）*、**`codex-cli`** *（默认 `gpt-6.1-terra`、`effort = "low"`；本机官方 Codex CLI 已登录 ChatGPT 订阅时免额外登录开箱即用）*、**`agy`**（显式配置复用本机 AGY CLI，默认 `gemini-4-hydrogen`）、**`openrouter`**（默认 `google/gemini-3.8-flash`，默认 `effort = "low"`）、**`openai`**（默认 `gpt-6.1-terra`，默认 `effort = "low"`）与 **`gemini`**（默认 `gemini-3.7-flash`）。这一梯队在口语中途改口消解、中英技术术语还原与长上下文理解上明显强于轻量国产精修模型，追求落字质量时优先选用。
 - **第二梯队（经济 / 单 Key 省心备选）**：**`deepseek`**（`deepseek-flash`）、**`dashscope`**（`qwen3.8-flash`）与 **`volcengine`**（`doubao-seed-2-0-mini-260428`）。延迟低、单价极省、国内一把 Key 开箱即用，在复杂口语纠偏与上下文推理上略逊于第一梯队。
 
 ## 场景化推荐组合
@@ -26,7 +26,7 @@
 | :--- | :--- | :--- | :--- |
 | **复用 ChatGPT / AGY 订阅** *（高质量首选）* | `dashscope` `✅`、`openrouter` `✅`、`doubao` `✅`、`openai` `✅` 或 `deepseek` `✅` | `chatgpt` `✅` *（推荐；`auth login` 后 `auto` 首位优先）*、`codex-cli` `✅` *（免额外登录经本机 `codex app-server`；`auto` 次位识别）* 或 `agy` `✅` *（显式配置启用）* | 1 把语音识别 Key + `agent-voice-input auth login`（或本机 ChatGPT 订阅版 `codex` / `agy` 登录态） |
 | **国内主力（中文 / 中英混排）** | `dashscope`（阿里百炼 `qwen3-asr-flash` `✅`，150 词 / 1,800 字）或 `doubao`（豆包 `bigmodel` `✅`，50 词 / 1,000 字） | 第一梯队：`chatgpt` `✅` / `agy` `✅` / `openrouter` `✅` *（或第二梯队省心：`deepseek` `✅` / `dashscope` `✅`）* | `DASHSCOPE_API_KEY` 或 `DOUBAO_SPEECH_API_KEY` + ChatGPT OAuth 或所选精修 Key |
-| **海外 / 聚合一把 Key（高质量两段式）** | `openrouter`（`microsoft/mai-transcribe-2` `✅`，约 `$0.10/小时`）或 `openai`（`gpt-transcribe` `✅`） | `openrouter`（`google/gemini-3.8-flash` `✅`）或 `openai`（`gpt-6-luna` `✅`） | 仅需 1 把 Key：`OPENROUTER_API_KEY` 或 `OPENAI_API_KEY` |
+| **海外 / 聚合一把 Key（高质量两段式）** | `openrouter`（`microsoft/mai-transcribe-2` `✅`，约 `$0.10/小时`）或 `openai`（`gpt-transcribe` `✅`） | `openrouter`（`google/gemini-3.8-flash` `✅`）或 `openai`（`gpt-6.1-terra` `✅`） | 仅需 1 把 Key：`OPENROUTER_API_KEY` 或 `OPENAI_API_KEY` |
 | **极简一把 Key（经济两段式 / 原生单跳）** | `deepseek` `✅`（低价两段式）、`dashscope` `✅`（两段式或 `qwen3.8-omni-flash` 单跳）或 `gemini` `✅`（海外原生单跳） | 两段式用同渠道内置默认，或单跳跳过二阶段 | 仅需 1 把 Key：`DEEPSEEK_API_KEY`、`DASHSCOPE_API_KEY` 或 `GEMINI_API_KEY` |
 
 > **OpenRouter 选型**：建议在 OpenRouter 使用**两段式**（`microsoft/mai-transcribe-2` + `google/gemini-3.8-flash`）；推荐配方刻意不列 OpenRouter 单跳，以避免 `< 50K` 会话不写显式缓存时单跳音频重复计费偏贵。
@@ -43,7 +43,7 @@
 
 | `provider` | 可用阶段 | 状态 | 内置默认 `asr.model` | 内置默认 `refiner.model` | 凭据来源 / 环境变量 |
 | :--- | :--- | :---: | :--- | :--- | :--- |
-| **`chatgpt`** *（别名 `codex`）* | `refiner` | `✅` | — | `gpt-6-luna` *（默认 `effort = "none"`；锁定官方 `https://api.openai.com/v1/responses`，禁配 `base_url`、`api_key_env` 与 `chat-completions`）* | 官方 Sign in with ChatGPT OAuth（`agent-voice-input auth login`，`0600` 存于 `<app_home>/auth/chatgpt.json`；绝不读取 `~/.codex/auth.json`，绝不开 Fast） |
+| **`chatgpt`** *（别名 `codex`）* | `refiner` | `✅` | — | `gpt-6.1-terra` *（默认 `effort = "low"`；锁定官方 `https://api.openai.com/v1/responses`，禁配 `base_url`、`api_key_env` 与 `chat-completions`）* | 官方 Sign in with ChatGPT OAuth（`agent-voice-input auth login`，`0600` 存于 `<app_home>/auth/chatgpt.json`；绝不读取 `~/.codex/auth.json`，绝不开 Fast） |
 | **`codex-cli`** | `refiner` | `✅` | — | `gpt-6.1-terra` *（目录缺失时仅默认回退 `gpt-6-luna`；默认 `effort = "low"`；禁配 `base_url`、`api_key_env` 与非 `"auto"` `api`）* | 本机官方 `codex` CLI（`>= 0.177.3`，经 `codex app-server`，仅限 ChatGPT 订阅；绝不读取 `~/.codex/auth.json`；动态屏蔽 MCP 与工具；不主动传 Fast） |
 | **`agy`** | `refiner` | `✅` | — | `gemini-4-hydrogen` *（默认 `effort = "low"`；需显式启用，不参与 `auto`）* | 复用本机已登录的 `agy` CLI *（零工具 `agy acp` stdio JSON-RPC + 增量续接前缀缓存）* |
 | **`deepseek`** | `asr`, `refiner` | `✅` | `deepseek-asr` *（官方 `POST /v1/tools/asr`；仅支持 `asr.api = "auto"`；21 语种自动识别，无热词/语言参数）* | `deepseek-flash` | `DEEPSEEK_API_KEY` *（兼容 `API_KEY_DEEPSEEK`；一把 Key 零配置跑通两段式）* |
@@ -52,7 +52,7 @@
 | **`volcengine`** | `refiner` | `✅` | — | `doubao-seed-2-0-mini-260428` | `ARK_API_KEY` *（兼容 `VOLCENGINE_API_KEY`, `HUOSHAN_API_KEY`）* |
 | **`openrouter`** | `asr`, `refiner` | `✅` | `microsoft/mai-transcribe-2` *（约 `$0.10/小时`，原生 `keyterms`）* | `google/gemini-3.8-flash` *（默认 `effort = "low"`）* | `OPENROUTER_API_KEY` |
 | **`gemini`** | `asr`, `refiner` | `✅` | `gemini-3.7-flash` *（单跳）* | `gemini-3.7-flash` | `GEMINI_API_KEY` |
-| **`openai`** | `asr`, `refiner` | `✅` | `gpt-transcribe` *（或单跳 `gpt-audio-1.5` / `gpt-audio-mini`）* | `gpt-6-luna` | `OPENAI_API_KEY` |
+| **`openai`** | `asr`, `refiner` | `✅` | `gpt-transcribe` *（或单跳 `gpt-audio-1.5` / `gpt-audio-mini`）* | `gpt-6.1-terra` *（默认 `effort = "low"`）* | `OPENAI_API_KEY` |
 | **`groq`** | `asr`, `refiner` | `🧪` | `whisper-large-v3-turbo` | `llama-3.3-70b-versatile` | `GROQ_API_KEY` |
 | **`siliconflow`** | `asr`, `refiner` | `🧪` | `FunAudioLLM/SenseVoiceSmall` | `Qwen/Qwen2.5-7B-Instruct` | `SILICONFLOW_API_KEY` |
 | **`openai-compatible`** | `asr`, `refiner` | `🧪` | `gpt-4o-mini-transcribe` *（需配 `base_url`）* | *（需显式配 `base_url` + `model`）* | `api_key_env` 或 `OPENAI_API_KEY` *（本机回环地址免 Key）* |
@@ -73,7 +73,7 @@
 
 ## 官方 Sign in with ChatGPT（OpenAI OAuth）登录与管理
 
-ChatGPT 订阅用户可通过官方 OpenAI OAuth 授权复用订阅额度，直连公开官方端点 `https://api.openai.com/v1/responses` 完成二阶段精修（规范渠道名 `chatgpt`，兼容别名 `codex`；默认 `gpt-6-luna`、`effort = "none"`，绝不开 Fast）：
+ChatGPT 订阅用户可通过官方 OpenAI OAuth 授权复用订阅额度，直连公开官方端点 `https://api.openai.com/v1/responses` 完成二阶段精修（规范渠道名 `chatgpt`，兼容别名 `codex`；默认 `gpt-6.1-terra`、`effort = "low"`，绝不开 Fast）：
 
 ```bash
 agent-voice-input auth login [chatgpt|codex] [--profile NAME] [--new-account] [--no-browser] [--port PORT] [--timeout SEC]

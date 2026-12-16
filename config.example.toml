@@ -175,7 +175,7 @@ effort = ""
 # "agy" is explicit opt-in only: its OS-keyring login & billing mode (subscription vs. GCP pay-as-you-go /
 # useG1Credits / GEMINI_API_KEY) cannot be verified offline without spawning a resident `agy acp` subprocess.
 # Built-in default models:
-# - chatgpt           -> "gpt-6-luna" (official OpenAI OAuth -> https://api.openai.com/v1/responses; default effort = "none";
+# - chatgpt           -> "gpt-6.1-terra" (official OpenAI OAuth -> https://api.openai.com/v1/responses; default effort = "low";
 #                        never enables Fast mode; base_url, api_key_env, and api = "chat-completions" are disallowed)
 # - codex-cli         -> "gpt-6.1-terra" (local official `codex app-server`, ChatGPT subscription only; default effort = "low";
 #                        falls back to "gpt-6-luna" when unlisted unless model is explicit; never passes Fast mode;
@@ -186,7 +186,7 @@ effort = ""
 # - volcengine        -> "doubao-seed-2-0-mini-260428"
 # - openrouter        -> "google/gemini-3.8-flash"
 # - gemini            -> "gemini-3.7-flash"
-# - openai            -> "gpt-6-luna" (official api.openai.com defaults to api = "responses" & effort = "none" for gpt-6-luna)
+# - openai            -> "gpt-6.1-terra" (official api.openai.com defaults to api = "responses" & effort = "low"; explicit gpt-6-luna defaults to "none")
 # - groq              -> "llama-3.3-70b-versatile"
 # - siliconflow       -> "Qwen/Qwen2.5-7B-Instruct"
 # - openai-compatible -> requires explicit base_url and model
@@ -200,7 +200,7 @@ model = ""
 api = "auto"
 
 # Stage 2 thinking/reasoning budget:
-# - "" (default): "none" for gpt-6-luna on chatgpt / official openai; "low" for codex-cli, other chatgpt / openai models, and agy / openrouter; "none" for all other providers
+# - "" (default): "low" for chatgpt, codex-cli, openai, agy, and openrouter ("none" for explicit gpt-6-luna on chatgpt / official openai); "none" for all other providers
 # - "default": omit thinking params and defer to upstream provider default
 # - Explicit levels: "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max"
 effort = ""

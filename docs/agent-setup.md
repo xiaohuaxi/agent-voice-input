@@ -99,7 +99,7 @@ Read `init`'s stdout carefully: it runs a zero-network local check of existing e
    - If `init` already found a valid Stage 1 key, confirm with the user that they want to use it.
    - Otherwise, ask which Stage 1 ASR provider they want and guide them to uncomment and set the key in `0600` `~/.agent-voice-input/.env` (**remind them to remove the leading `#`**):
      - **Mainland China**: `DASHSCOPE_API_KEY` (Alibaba DashScope / Bailian: strongest CN/EN two-stage, 150-term / 1,800-char Stage 1 hotwords), `DEEPSEEK_API_KEY` (budget 1-key two-stage; Stage 1 audio-only, applies hotwords in Stage 2), or `DOUBAO_SPEECH_API_KEY` (50-term / 1,000-char hotwords).
-     - **Global / Overseas**: `OPENROUTER_API_KEY` (two-stage `microsoft/mai-transcribe-2` ~$0.10/hr submitted audio + `google/gemini-3.8-flash`), `OPENAI_API_KEY` (`gpt-transcribe` + `gpt-6-luna`), or `GEMINI_API_KEY` (native single-hop; bypasses Stage 2 unless configured for two-stage).
+     - **Global / Overseas**: `OPENROUTER_API_KEY` (two-stage `microsoft/mai-transcribe-2` ~$0.10/hr submitted audio + `google/gemini-3.8-flash`), `OPENAI_API_KEY` (`gpt-transcribe` + `gpt-6.1-terra`), or `GEMINI_API_KEY` (native single-hop; bypasses Stage 2 unless configured for two-stage).
      - *Gotcha*: `ARK_API_KEY` (`volcengine`) is **Stage 2 only** and cannot drive Stage 1 ASR.
 2. **Confirm Stage 2 Refiner quota source (actively check ChatGPT OAuth & Antigravity `agy` subscriptions)**:
    - Check `agent-voice-input auth status --json` (offline, zero network) and whether `agy` (`command -v agy`) is installed locally (and note if you yourself are running inside Antigravity or Codex).

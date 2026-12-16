@@ -425,7 +425,7 @@ class Batch1OpusP2AndFeedbackTests(unittest.TestCase):
                 tracker.close()
 
     def test_friend_p0_chatgpt_oauth_model_selection_never_reads_codex_cache_or_switches_model(self) -> None:
-        """ChatGPT OAuth always targets configured/default gpt-6-luna, never reads ~/.codex/models_cache.json, and fails cleanly on model_not_found."""
+        """ChatGPT OAuth always targets configured/default gpt-6.1-terra, never reads ~/.codex/models_cache.json, and fails cleanly on model_not_found."""
         from agent_voice_input.openai_oauth import REQUIRED_SCOPE, STORE_FILENAME, STORE_VERSION
 
         with tempfile.TemporaryDirectory() as td:
@@ -489,7 +489,7 @@ class Batch1OpusP2AndFeedbackTests(unittest.TestCase):
             try:
                 r1 = ref.refine("测试不切换模型")
                 self.assertEqual(r1.used_fallback, "asr_draft")
-                self.assertEqual(seen, ["gpt-6-luna"])
+                self.assertEqual(seen, ["gpt-6.1-terra"])
                 self.assertIn("HTTP 400 (model_not_found)", r1.warning)
             finally:
                 ref.close()
@@ -1147,7 +1147,7 @@ class TestColdReviewFixes(unittest.TestCase):
             try:
                 res_a = ref.refine("hello account a", session_key="shared-session-1")
                 self.assertEqual(res_a.used_fallback, "")
-                self.assertEqual(res_a.model, "gpt-6-luna")
+                self.assertEqual(res_a.model, "gpt-6.1-terra")
 
                 _write_acct("acct-b", "oauth-tok-b-2222")
                 with mock.patch.object(ref._pool, "close_all", wraps=ref._pool.close_all) as spy_close:

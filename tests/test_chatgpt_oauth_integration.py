@@ -299,8 +299,8 @@ class ChatGptOAuthConfigContractTests(unittest.TestCase):
             cfg_cg, _ = load_config(config_path=cfg_path, env={"HOME": td})
             self.assertEqual(cfg_cg.refiner.provider, "chatgpt")
             self.assertFalse(cfg_cg.refiner._configured_as_codex)
-            self.assertEqual(cfg_cg.refiner.effective_model("chatgpt"), "gpt-6-luna")
-            self.assertEqual(cfg_cg.refiner.effective_effort("chatgpt"), "none")
+            self.assertEqual(cfg_cg.refiner.effective_model("chatgpt"), "gpt-6.1-terra")
+            self.assertEqual(cfg_cg.refiner.effective_effort("chatgpt"), "low")
             self.assertEqual(cfg_cg.refiner.effective_api("chatgpt"), "responses")
             self.assertEqual(cfg_cg.refiner.effective_base_url("chatgpt"), OPENAI_DEFAULT_BASE_URL)
 
@@ -309,15 +309,24 @@ class ChatGptOAuthConfigContractTests(unittest.TestCase):
             cfg_alias, _ = load_config(config_path=cfg_path, env={"HOME": td})
             self.assertEqual(cfg_alias.refiner.provider, "chatgpt")
             self.assertTrue(cfg_alias.refiner._configured_as_codex)
-            self.assertEqual(cfg_alias.refiner.effective_model("chatgpt"), "gpt-6-luna")
-            self.assertEqual(cfg_alias.refiner.effective_effort("chatgpt"), "none")
+            self.assertEqual(cfg_alias.refiner.effective_model("chatgpt"), "gpt-6.1-terra")
+            self.assertEqual(cfg_alias.refiner.effective_effort("chatgpt"), "low")
 
-            # Other models keep default effort = "low", while gpt-6-luna defaults to "none"
+            # Explicit gpt-6-luna keeps default effort = "none", while default gpt-6.1-terra & other models use "low"
+            cfg_path.write_text('[refiner]\nprovider = "chatgpt"\nmodel = "gpt-6-luna"\n', encoding="utf-8")
+            cfg_cg_luna, _ = load_config(config_path=cfg_path, env={"HOME": td})
+            self.assertEqual(cfg_cg_luna.refiner.effective_effort("chatgpt"), "none")
+
             cfg_path.write_text('[refiner]\nprovider = "chatgpt"\nmodel = "gpt-5.4-mini"\n', encoding="utf-8")
             cfg_other, _ = load_config(config_path=cfg_path, env={"HOME": td})
             self.assertEqual(cfg_other.refiner.effective_effort("chatgpt"), "low")
 
-            # Official OpenAI API key with gpt-6-luna also defaults to effort="none"
+            # Official OpenAI API key defaults to gpt-6.1-terra / effort="low"; explicit gpt-6-luna defaults to effort="none"
+            cfg_path.write_text('[refiner]\nprovider = "openai"\n', encoding="utf-8")
+            cfg_oai_def, _ = load_config(config_path=cfg_path, env={"HOME": td})
+            self.assertEqual(cfg_oai_def.refiner.effective_model("openai"), "gpt-6.1-terra")
+            self.assertEqual(cfg_oai_def.refiner.effective_effort("openai"), "low")
+
             cfg_path.write_text('[refiner]\nprovider = "openai"\nmodel = "gpt-6-luna"\n', encoding="utf-8")
             cfg_oai_luna, _ = load_config(config_path=cfg_path, env={"HOME": td})
             self.assertEqual(cfg_oai_luna.refiner.effective_effort("openai"), "none")
@@ -2901,7 +2910,7 @@ class TestChatGPTOAuthStep3R2Fixes(unittest.TestCase):
                     return HttpResponse(
                         200,
                         {"content-type": "application/json"},
-                        json.dumps({"data": [{"id": "gpt-6-luna"}]}).encode("utf-8"),
+                        json.dumps({"data": [{"id": "gpt-6.1-terra"}]}).encode("utf-8"),
                     )
                 raise AssertionError(f"unexpected URL: {req.url}")
 

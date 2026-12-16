@@ -754,7 +754,7 @@ class TestB2SanitizationDeadCodeAndCaptureStatus(unittest.TestCase):
                 r_fb = cx.refine("测试模型报错脱敏")
                 self.assertEqual(r_fb.text, "测试模型报错脱敏")
                 self.assertEqual(r_fb.used_fallback, "asr_draft")
-                self.assertEqual(seen_models, ["gpt-6-luna"])
+                self.assertEqual(seen_models, ["gpt-6.1-terra"])
                 self.assertIn("HTTP 404 (model_not_found)", r_fb.warning)
                 self.assertNotIn(leak_marker, r_fb.warning)
             finally:

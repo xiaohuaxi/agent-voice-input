@@ -200,7 +200,7 @@ DEFAULT_ASR_MODELS: dict[str, str] = {
 }
 
 DEFAULT_REFINER_MODELS: dict[str, str] = {
-    "chatgpt": "gpt-6-luna",
+    "chatgpt": "gpt-6.1-terra",
     "codex-cli": "gpt-6.1-terra",
     "agy": "gemini-4-hydrogen",
     "deepseek": "deepseek-flash",
@@ -208,7 +208,7 @@ DEFAULT_REFINER_MODELS: dict[str, str] = {
     "volcengine": "doubao-seed-2-0-mini-260428",
     "openrouter": "google/gemini-3.8-flash",
     "gemini": "gemini-3.7-flash",
-    "openai": "gpt-6-luna",
+    "openai": "gpt-6.1-terra",
     "groq": "llama-3.3-70b-versatile",
     "siliconflow": "Qwen/Qwen2.5-7B-Instruct",
 }

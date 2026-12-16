@@ -515,7 +515,7 @@ class ExamplesAndShimInvariantsTests(unittest.TestCase):
             _write_chatgpt_oauth_store(tmp)
             env_oai = {"HOME": str(tmp), "OPENAI_API_KEY": "sk-unit-dummy-000001"}
 
-            # 1. ChatGPT OAuth (official /v1/responses) default effort: gpt-6-luna -> "none", other models -> "low", zero Fast/spoofed headers
+            # 1. ChatGPT OAuth (official /v1/responses) default effort: default gpt-6.1-terra -> "low", explicit gpt-6-luna -> "none", other models -> "low", zero Fast/spoofed headers
             cg_reqs: list[HttpRequest] = []
 
             def _cg_tx(req: HttpRequest) -> HttpResponse:
@@ -523,7 +523,12 @@ class ExamplesAndShimInvariantsTests(unittest.TestCase):
                 sse = "".join(_sse_completed_frames(["OAuth精修"])).encode("utf-8")
                 return HttpResponse(200, {"content-type": "text/event-stream"}, sse)
 
-            for cg_model, exp_eff in (("", "none"), ("gpt-6-luna", "none"), ("gpt-5.4-mini", "low")):
+            for cg_model, exp_model, exp_eff in (
+                ("", "gpt-6.1-terra", "low"),
+                ("gpt-6.1-terra", "gpt-6.1-terra", "low"),
+                ("gpt-6-luna", "gpt-6-luna", "none"),
+                ("gpt-5.4-mini", "gpt-5.4-mini", "low"),
+            ):
                 cfg_cg = Config(refiner=RefinerConfig(provider="chatgpt", model=cg_model))
                 ref_cg = OpenAIResponsesRefiner(cfg_cg, provider_name="chatgpt", env={"HOME": str(tmp)}, transport=_cg_tx)
                 try:
@@ -534,6 +539,7 @@ class ExamplesAndShimInvariantsTests(unittest.TestCase):
                 req_cg = cg_reqs[-1]
                 self.assertEqual(req_cg.url, "https://api.openai.com/v1/responses")
                 body_cg = json.loads(req_cg.body.decode("utf-8"))
+                self.assertEqual(body_cg.get("model"), exp_model)
                 self.assertEqual(body_cg.get("reasoning"), {"effort": exp_eff})
                 self.assertNotIn("service_tier", json.dumps(body_cg).lower())
                 hdr_low = {k.lower() for k in req_cg.headers}
@@ -909,7 +915,7 @@ class RefinerProtocolAndFallbackTests(unittest.TestCase):
             ("siliconflow", "", "", "low", "https://api.siliconflow.cn/v1/chat/completions", "Qwen/Qwen2.5-7B-Instruct", {}),
             # Explicit api="chat-completions" on openai: reasoning models send reasoning_effort & omit temperature;
             # non-reasoning override gpt-4o-mini omits reasoning_effort so it never 400s
-            ("openai", "", "", "low", "https://api.openai.com/v1/chat/completions", "gpt-6-luna", {"reasoning_effort": "low"}),
+            ("openai", "", "", "low", "https://api.openai.com/v1/chat/completions", "gpt-6.1-terra", {"reasoning_effort": "low"}),
             ("openai", "gpt-4o-mini", "", "low", "https://api.openai.com/v1/chat/completions", "gpt-4o-mini", {}),
             ("openai", "gpt-4o-mini", "", "none", "https://api.openai.com/v1/chat/completions", "gpt-4o-mini", {}),
             ("openai", "o4-mini", "", "medium", "https://api.openai.com/v1/chat/completions", "o4-mini", {"reasoning_effort": "medium"}),
@@ -924,7 +930,7 @@ class RefinerProtocolAndFallbackTests(unittest.TestCase):
             ("openai-compatible", "deepseek-flash", "https://api.deepseek.com/v1", "", "https://api.deepseek.com/v1/chat/completions", "deepseek-flash", {"thinking": {"type": "disabled"}}),
             ("openai-compatible", "local-qwen", "http://127.0.0.1:8000/v1", "", "http://127.0.0.1:8000/v1/chat/completions", "local-qwen", {}),
         ]
-        no_temp_models = {"o4-mini", "gpt-5-mini", "gpt-6-luna", "openai/o3-mini"}
+        no_temp_models = {"o4-mini", "gpt-5-mini", "gpt-6-luna", "gpt-6.1-terra", "openai/o3-mini"}
         for prov, m_override, b_url, eff, exp_url, exp_model, exp_extra in matrix:
             with self.subTest(prov=prov, model=m_override, base_url=b_url, effort=eff):
                 seen.clear()
@@ -978,13 +984,13 @@ class RefinerProtocolAndFallbackTests(unittest.TestCase):
         self.assertEqual(r_oai_default.provider_name, "openai")
         try:
             res_oai_def = r_oai_default.refine("测试初稿", session_key="s-oai-def", fallback_context="ctx_0")
-            self.assertEqual((res_oai_def.provider, res_oai_def.model, res_oai_def.text), ("openai", "gpt-6-luna", "官方 Responses OK"))
+            self.assertEqual((res_oai_def.provider, res_oai_def.model, res_oai_def.text), ("openai", "gpt-6.1-terra", "官方 Responses OK"))
             self.assertEqual((res_oai_def.input_tokens, res_oai_def.cached_input_tokens), (200, 128))
             self.assertEqual(oai_resp_seen[0].url, "https://api.openai.com/v1/responses")
             oai_p = json.loads(oai_resp_seen[0].body.decode("utf-8"))
             self.assertEqual(oai_p["store"], False)
             self.assertEqual(oai_p["stream"], True)
-            self.assertEqual(oai_p["reasoning"], {"effort": "none"})
+            self.assertEqual(oai_p["reasoning"], {"effort": "low"})
             self.assertNotIn("service_tier", oai_p)
             self.assertTrue(oai_p.get("prompt_cache_key"))
         finally:

@@ -1134,11 +1134,14 @@ class ConfigAndCredentialsTests(unittest.TestCase):
         self.assertEqual(dcfg.refiner.provider, "auto")
         self.assertEqual(dcfg.refiner.model, "")
         self.assertEqual(dcfg.refiner.effort, "")
-        self.assertEqual(dcfg.refiner.effective_model("chatgpt"), "gpt-6-luna")
-        self.assertEqual(dcfg.refiner.effective_model("codex"), "gpt-6-luna")
-        self.assertEqual(dcfg.refiner.effective_effort("chatgpt"), "none")
-        self.assertEqual(dcfg.refiner.effective_effort("codex"), "none")
-        self.assertEqual(dcfg.refiner.effective_effort("openai"), "none")
+        self.assertEqual(dcfg.refiner.effective_model("chatgpt"), "gpt-6.1-terra")
+        self.assertEqual(dcfg.refiner.effective_model("codex"), "gpt-6.1-terra")
+        self.assertEqual(dcfg.refiner.effective_model("openai"), "gpt-6.1-terra")
+        self.assertEqual(dcfg.refiner.effective_effort("chatgpt"), "low")
+        self.assertEqual(dcfg.refiner.effective_effort("codex"), "low")
+        self.assertEqual(dcfg.refiner.effective_effort("openai"), "low")
+        self.assertEqual(RefinerConfig(provider="chatgpt", model="gpt-6-luna").effective_effort("chatgpt"), "none")
+        self.assertEqual(RefinerConfig(provider="openai", model="gpt-6-luna").effective_effort("openai"), "none")
         self.assertEqual(RefinerConfig(provider="chatgpt", model="gpt-5-mini").effective_effort("chatgpt"), "low")
         self.assertEqual(RefinerConfig(provider="openai", model="gpt-5-mini").effective_effort("openai"), "low")
         self.assertEqual(dcfg.refiner.effective_effort("agy"), "low")
@@ -1160,7 +1163,7 @@ class ConfigAndCredentialsTests(unittest.TestCase):
         self.assertEqual(DEFAULT_ASR_MODELS["siliconflow"], "FunAudioLLM/SenseVoiceSmall")
         self.assertEqual(DEFAULT_ASR_MODELS["openai-compatible"], "gpt-4o-mini-transcribe")
 
-        self.assertEqual(DEFAULT_REFINER_MODELS["chatgpt"], "gpt-6-luna")
+        self.assertEqual(DEFAULT_REFINER_MODELS["chatgpt"], "gpt-6.1-terra")
         self.assertEqual(DEFAULT_REFINER_MODELS["codex-cli"], "gpt-6.1-terra")
         self.assertEqual(DEFAULT_REFINER_MODELS["agy"], "gemini-4-hydrogen")
         self.assertEqual(DEFAULT_REFINER_MODELS["deepseek"], "deepseek-flash")
@@ -1168,7 +1171,7 @@ class ConfigAndCredentialsTests(unittest.TestCase):
         self.assertEqual(DEFAULT_REFINER_MODELS["volcengine"], "doubao-seed-2-0-mini-260428")
         self.assertEqual(DEFAULT_REFINER_MODELS["openrouter"], "google/gemini-3.8-flash")
         self.assertEqual(DEFAULT_REFINER_MODELS["gemini"], "gemini-3.7-flash")
-        self.assertEqual(DEFAULT_REFINER_MODELS["openai"], "gpt-6-luna")
+        self.assertEqual(DEFAULT_REFINER_MODELS["openai"], "gpt-6.1-terra")
         self.assertEqual(DEFAULT_REFINER_MODELS["groq"], "llama-3.3-70b-versatile")
         self.assertEqual(DEFAULT_REFINER_MODELS["siliconflow"], "Qwen/Qwen2.5-7B-Instruct")
 
@@ -1176,10 +1179,12 @@ class ConfigAndCredentialsTests(unittest.TestCase):
             DEFAULT_REFINER_EFFORTS,
             {"chatgpt": "low", "codex-cli": "low", "agy": "low", "openai": "low", "openrouter": "low"},
         )
-        self.assertEqual(RefinerConfig(provider="chatgpt").effort, "none")
-        self.assertEqual(RefinerConfig(provider="codex").effort, "none")
+        self.assertEqual(RefinerConfig(provider="chatgpt").effort, "low")
+        self.assertEqual(RefinerConfig(provider="codex").effort, "low")
         self.assertEqual(RefinerConfig(provider="codex-cli").effort, "low")
-        self.assertEqual(RefinerConfig(provider="openai").effort, "none")
+        self.assertEqual(RefinerConfig(provider="openai").effort, "low")
+        self.assertEqual(RefinerConfig(provider="chatgpt", model="gpt-6-luna").effort, "none")
+        self.assertEqual(RefinerConfig(provider="openai", model="gpt-6-luna").effort, "none")
         self.assertEqual(RefinerConfig(provider="chatgpt", model="gpt-5.4-mini").effort, "low")
         self.assertEqual(RefinerConfig(provider="openai", model="gpt-5.4-mini").effort, "low")
         self.assertEqual(RefinerConfig(provider="agy").effort, "low")
@@ -1376,7 +1381,7 @@ class ConfigAndCredentialsTests(unittest.TestCase):
             self.assertEqual(cfg_sw.refiner.api_key_env, "")
 
             # 5. Switching provider resets inherited effort unless same-layer effort is explicitly given;
-            #    config.example.toml loads cleanly with auto -> deferred effort="" (chatgpt/gpt-6-luna -> 'none', openrouter -> 'low', dashscope -> 'none')
+            #    config.example.toml loads cleanly with auto -> deferred effort="" (chatgpt/openai/openrouter -> 'low', dashscope -> 'none')
             cfg_ex, _ = load_config(
                 config_path=_REPO_ROOT / "config.example.toml",
                 env={"HOME": str(home)},
@@ -1387,8 +1392,9 @@ class ConfigAndCredentialsTests(unittest.TestCase):
             self.assertEqual(cfg_ex.asr.effective_effort("gemini"), "none")
             self.assertEqual(cfg_ex.refiner.provider, "auto")
             self.assertEqual(cfg_ex.refiner.effort, "")
-            self.assertEqual(cfg_ex.refiner.effective_effort("chatgpt"), "none")
-            self.assertEqual(cfg_ex.refiner.effective_effort("codex"), "none")
+            self.assertEqual(cfg_ex.refiner.effective_effort("chatgpt"), "low")
+            self.assertEqual(cfg_ex.refiner.effective_effort("codex"), "low")
+            self.assertEqual(cfg_ex.refiner.effective_effort("openai"), "low")
             self.assertEqual(cfg_ex.refiner.effective_effort("openrouter"), "low")
             cfg_ex_or, _ = load_config(
                 config_path=_REPO_ROOT / "config.example.toml",

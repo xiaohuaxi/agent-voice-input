@@ -52,7 +52,7 @@ def _render_init_config_toml(
         '# "auto" prefers signed-in ChatGPT OAuth (`agent-voice-input auth login`), then a ChatGPT-signed-in local Codex CLI (`codex-cli`), then configured API keys (openrouter -> deepseek -> dashscope -> gemini -> ...), or falls back to "off"\n'
         '# To reuse a local Antigravity CLI (`agy`) login instead, set provider = "agy" explicitly (excluded from "auto" because OS-keyring login/billing mode cannot be verified offline)\n'
         f'provider = "{refiner_provider}"\n\n'
-        '# Thinking budget: "" (recommended default: "none" for gpt-6-luna on chatgpt/openai and non-reasoning providers; "low" for codex-cli, other chatgpt/openai models, agy, and openrouter) | "default" | "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max"\n'
+        '# Thinking budget: "" (recommended default: "low" for chatgpt, codex-cli, openai, agy, and openrouter; "none" for explicit gpt-6-luna on chatgpt/official openai and other providers) | "default" | "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max"\n'
         '# effort = ""\n\n'
         "[archive]\n"
         "# Optional local dictation history under ~/.agent-voice-input/ (0700 dirs, 0600 files; both off by default)\n"
@@ -85,7 +85,7 @@ _INIT_ENV_TEMPLATE = """\
 # Console: https://openrouter.ai/keys
 # OPENROUTER_API_KEY="sk-or-..."
 
-# OpenAI [Global] (Stage 1 gpt-transcribe or single-hop gpt-audio-1.5/gpt-audio-mini + Stage 2 gpt-6-luna)
+# OpenAI [Global] (Stage 1 gpt-transcribe or single-hop gpt-audio-1.5/gpt-audio-mini + Stage 2 gpt-6.1-terra)
 # OPENAI_API_KEY="sk-..."
 
 # Google Gemini [Global] (single-hop Stage 1 audio + context refinement, or Stage 2 Refiner)
