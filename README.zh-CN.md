@@ -7,7 +7,7 @@
 **专为 Coding Agent 打造的会话感知语音输入——听得懂你的仓库、对话与远端 SSH。**  
 轻量级本地后台服务（不是输入法），支持 **macOS**、**Windows（WSL 2）** 与 **Ubuntu 桌面（GNOME & KDE Plasma）**。深度适配 **Codex**、**Antigravity (`agy`)** 与 **Claude Code**（CLI 终端 + macOS 桌面端），同时开箱覆盖桌面 IDE、远端 SSH 与日常应用。
 
-![agent-voice-input 口语精修示例：结合活跃仓库上下文将“看看 oath pie，超时改成十秒不对改成十五秒”整理成准确指向 auth.py 的书面指令；二阶段精修可复用 ChatGPT（官方 OpenAI OAuth）或 Antigravity (agy) 订阅免额外精修 API 费](https://raw.githubusercontent.com/xiaohuaxi/agent-voice-input/main/docs/assets/hero-zh.png)
+![agent-voice-input 口语精修示例：结合活跃仓库上下文将“把那个奥斯点派里的登录超时……不对，是 refresh token 的过期时间改成七天，顺便补个单测”整理成准确指向 auth.py 与 refresh_token 的书面指令；二阶段精修可复用 ChatGPT（官方 OpenAI OAuth / codex-cli）或 Antigravity (agy) 订阅免额外精修 API 费](https://raw.githubusercontent.com/xiaohuaxi/agent-voice-input/main/docs/assets/hero-zh.png)
 
 - **听懂实时对话与代码库**：自动注入 **Codex**、**Antigravity (`agy`)** 与 **Claude Code**（CLI + macOS 桌面端）的活跃会话、`git status` 与工作区文件名，配合仓库冷启动与零安装远端 SSH 感知，让文件路径与代码符号准确落字。
 - **语音识别与精修分离——复用 ChatGPT / Antigravity (`agy`) 订阅**：一阶段语音识别只需低成本 ASR Key（如百炼、DeepSeek、OpenRouter）；二阶段 AI 精修可通过官方 Sign in with ChatGPT（`agent-voice-input auth login`）复用 **ChatGPT** 订阅，或复用本机 **Antigravity (`agy`)** 订阅额度，免额外精修 API 费；也可仅凭 1 把 API Key 配合长会话稳定上下文复用跑通全程。

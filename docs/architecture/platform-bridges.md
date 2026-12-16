@@ -40,7 +40,7 @@ Bridge protocols, OS-specific capture/hotkey/HUD implementations, clipboard inva
 > Cross-check `platform_macos.py`, `ffmpeg_recorder.py`, and `platform_common.py` whenever modifying the macOS bridge or capture lifecycle.
 
 ### On-Demand `swiftc` Build & Cache
-- `compile_mac_shim()` SHA-256 hashes `SHIM_SCHEMA_VERSION` + sorted `mac_shim/*.swift` into `<cache_dir>/mac_shim-<arch>-<16hex>` (`0700`, atomic `os.replace`, pruning older inactive binaries beyond the newest 3 for the same arch while protecting any live-process binary via fail-safe `ps -axo command=`).
+- `compile_mac_shim()` SHA-256 hashes `SHIM_SCHEMA_VERSION` + sorted `mac_shim/*.swift` into `<cache_dir>/mac_shim-<arch>-<16hex>` (`0700`, atomic `os.replace`, keeping the newly compiled binary, all live-process binaries via fail-safe `ps -axo command=`, and the newest 2 older inactive binaries for the same arch—3 total excluding other live-process binaries).
 - Cache directory resolves `AGENT_VOICE_INPUT_CACHE_DIR` -> `XDG_CACHE_HOME` -> `~/Library/Caches/agent-voice-input`.
 - Before invoking `/usr/bin/swiftc`, `check_macos_clt_ready()` runs `xcode-select -p` (`3s` timeout, `stdin=DEVNULL`) so bare macOS without CLT never triggers Apple's blocking GUI install modal.
 - Compiles with `-O -parse-as-library` linking `AppKit`, `ApplicationServices`, `CoreAudio`, `AVFoundation`, `Security` (`180s` cap; `stop_evt` kills the compile process group).

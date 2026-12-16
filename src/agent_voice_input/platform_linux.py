@@ -2122,25 +2122,6 @@ class LinuxPlatform:
                 False, False, "clipboard_failed", fg_proc, used_clipboard_paste=False
             )
 
-        def _finish_post_write_fallback(reason_if_ok: str) -> PasteOutcome:
-            clip_ok = True
-            if fallback_clipboard_text is not None and fallback_clipboard_text != text:
-                clip_ok = self._write_x11_clipboard_bytes(
-                    fallback_clipboard_text.encode("utf-8"),
-                    target="UTF8_STRING",
-                    deadline=eff_deadline,
-                    cap_sec=0.4,
-                )
-            if clip_ok:
-                if not _is_beep_suppressed():
-                    self.beep("focus")
-                return PasteOutcome(
-                    False, True, reason_if_ok, orig_proc, used_clipboard_paste=False
-                )
-            return PasteOutcome(
-                False, False, "clipboard_failed", orig_proc, used_clipboard_paste=False
-            )
-
         orig_proc = origin_window.process if origin_window is not None else ""
 
         # Branch 2: Explicit origin_drifted -> persistent clipboard only.
@@ -2281,8 +2262,46 @@ class LinuxPlatform:
             if not _confirm_commit():
                 return PasteOutcome(False, False, "cancelled", orig_proc)
 
+            text_bytes = text.encode("utf-8")
+
+            def _read_current_x11_text() -> bytes | None:
+                t_chk = _step_timeout(0.25, eff_deadline, reserve_sec=0.1)
+                if t_chk is None:
+                    return None
+                return _read_x11_clipboard_bytes(
+                    xclip_bin,
+                    "UTF8_STRING",
+                    env=self.env,
+                    timeout_sec=t_chk,
+                    max_bytes=max(len(text_bytes) + 64, 4096),
+                )
+
+            def _finish_post_write_fallback(reason_if_ok: str) -> PasteOutcome:
+                cur_clip = _read_current_x11_text()
+                if cur_clip is not None and cur_clip != text_bytes:
+                    return PasteOutcome(
+                        False, False, "clipboard_changed", orig_proc, used_clipboard_paste=False
+                    )
+                clip_ok = True
+                if fallback_clipboard_text is not None and fallback_clipboard_text != text:
+                    clip_ok = self._write_x11_clipboard_bytes(
+                        fallback_clipboard_text.encode("utf-8"),
+                        target="UTF8_STRING",
+                        deadline=eff_deadline,
+                        cap_sec=0.4,
+                    )
+                if clip_ok:
+                    if not _is_beep_suppressed():
+                        self.beep("focus")
+                    return PasteOutcome(
+                        False, True, reason_if_ok, orig_proc, used_clipboard_paste=False
+                    )
+                return PasteOutcome(
+                    False, False, "clipboard_failed", orig_proc, used_clipboard_paste=False
+                )
+
             if not self._write_x11_clipboard_bytes(
-                text.encode("utf-8"),
+                text_bytes,
                 target="UTF8_STRING",
                 deadline=eff_deadline,
                 cap_sec=0.4,
@@ -2326,23 +2345,14 @@ class LinuxPlatform:
                 sleep_cooperative(settle_s, sleep_fn=time.sleep, is_cancelled=cancelled_fn)
 
             if backup is not None and (eff_deadline - time.monotonic()) >= X11_RESTORE_MIN_REMAINING_SEC:
-                t_chk = _step_timeout(0.25, eff_deadline, reserve_sec=0.1)
-                if t_chk is not None:
-                    cur_clip = _read_x11_clipboard_bytes(
-                        xclip_bin,
-                        "UTF8_STRING",
-                        env=self.env,
-                        timeout_sec=t_chk,
-                        max_bytes=max(len(text.encode("utf-8")) + 64, 4096),
+                if _read_current_x11_text() == text_bytes:
+                    bk_target, bk_bytes = backup
+                    self._write_x11_clipboard_bytes(
+                        bk_bytes,
+                        target=bk_target,
+                        deadline=eff_deadline,
+                        cap_sec=0.35,
                     )
-                    if cur_clip == text.encode("utf-8"):
-                        bk_target, bk_bytes = backup
-                        self._write_x11_clipboard_bytes(
-                            bk_bytes,
-                            target=bk_target,
-                            deadline=eff_deadline,
-                            cap_sec=0.35,
-                        )
 
             return PasteOutcome(True, True, "ok", orig_proc, used_clipboard_paste=True)
 
