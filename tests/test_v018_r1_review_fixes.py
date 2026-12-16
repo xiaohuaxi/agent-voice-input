@@ -862,6 +862,8 @@ class TestV018R1ReviewFixes(unittest.TestCase):
             ("gpt-6-astra", "minimal", False, "low"),
             ("gpt-6-sol", "none", False, "low"),
             ("gpt-6.2-sol", "none", True, "low"),
+            ("gpt-6.1-terra", "none", True, "low"),
+            ("gpt-6.1-terra", "low", False, "low"),
             # gpt-6-luna and gpt-5.2/5.4 accept none and xhigh/max
             ("gpt-6-luna", "none", False, "none"),
             ("gpt-6-luna", "max", False, "xhigh"),

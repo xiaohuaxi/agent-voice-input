@@ -488,6 +488,8 @@ class TestLlmCommonMappingsAndUsageScenarios(unittest.TestCase):
             ("gpt-6-astra", "none", "low"),
             ("gpt-6-sol", "none", "low"),
             ("gpt-6.2-sol", "none", "low"),
+            ("gpt-6.1-terra", "none", "low"),
+            ("gpt-6.1-terra", "low", "low"),
             ("gpt-4o-mini", "none", None),
         ):
             p_oai: dict[str, object] = {"temperature": 0.1}

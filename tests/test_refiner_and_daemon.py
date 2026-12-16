@@ -7177,6 +7177,8 @@ class Step3ReviewFixesAndRecordingArchiveTests(unittest.TestCase):
                     ("gpt-6-astra", "none", {"effort": "low"}),
                     ("gpt-6-sol", "none", {"effort": "low"}),
                     ("gpt-6.2-sol", "none", {"effort": "low"}),
+                    ("gpt-6.1-terra", "none", {"effort": "low"}),
+                    ("gpt-6.1-terra", "low", {"effort": "low"}),
                 ):
                     srv.requests.clear()
                     cfg_rsn = Config(

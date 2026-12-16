@@ -71,7 +71,7 @@ _CODEX_MAX_CONTEXT_INPUT_TOKENS: int = 120_000
 _CODEX_MAX_THREADS_PER_WORKER: int = 128
 _CODEX_GENERAL_GLOBAL_THREAD_KEY: str = "avi-general:global"
 
-_CODEX_IMPLICIT_MODEL_CANDIDATES: tuple[str, ...] = ("gpt-6.2-sol", "gpt-6-luna")
+_CODEX_IMPLICIT_MODEL_CANDIDATES: tuple[str, ...] = ("gpt-6.1-terra", "gpt-6-luna")
 _CODEX_EFFORT_ORDER: tuple[str, ...] = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
 
 _CODEX_DISABLED_FEATURES: tuple[str, ...] = (
@@ -513,7 +513,7 @@ def _codex_select_model_and_effort(
                 break
         if chosen is None:
             raise _CodexCliRpcError(
-                "codex-cli default models (gpt-6.2-sol, gpt-6-luna) are not available "
+                f"codex-cli default models ({', '.join(_CODEX_IMPLICIT_MODEL_CANDIDATES)}) are not available "
                 f"(available: {', '.join(avail_names)})",
                 source="config",
             )

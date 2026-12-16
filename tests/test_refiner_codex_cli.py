@@ -183,6 +183,19 @@ FAKE_CODEX_TEMPLATE = textwrap.dedent(
                 ],
             }},
             {{
+                "id": "gpt-6.1-terra",
+                "model": "gpt-6.1-terra",
+                "displayName": "GPT-6.1 Terra",
+                "hidden": False,
+                "inputModalities": ["text"],
+                "defaultReasoningEffort": "medium",
+                "supportedReasoningEfforts": [
+                    {{"reasoningEffort": "low", "description": "Low"}},
+                    {{"reasoningEffort": "medium", "description": "Medium"}},
+                    {{"reasoningEffort": "high", "description": "High"}},
+                ],
+            }},
+            {{
                 "id": "gpt-6-luna",
                 "model": "gpt-6-luna",
                 "displayName": "GPT-6 Luna",
@@ -286,7 +299,7 @@ FAKE_CODEX_TEMPLATE = textwrap.dedent(
             tid = f"thr-{{spawn_idx}}-{{st['threads']}}"
             _save_state(st)
             res_prov = cfg.get("thread_start_provider", "openai")
-            res_model = cfg.get("thread_start_model", params.get("model", "gpt-6.2-sol"))
+            res_model = cfg.get("thread_start_model", params.get("model", "gpt-6.1-terra"))
             _send({{
                 "jsonrpc": "2.0",
                 "id": mid,
@@ -498,7 +511,7 @@ FAKE_CODEX_TEMPLATE = textwrap.dedent(
                     "params": {{
                         "threadId": tid,
                         "turnId": turn_id,
-                        "fromModel": cfg.get("reroute_from_model", "gpt-6.2-sol"),
+                        "fromModel": cfg.get("reroute_from_model", "gpt-6.1-terra"),
                         "toModel": cfg.get("reroute_to_model", "gpt-6.3-astra"),
                     }},
                 }})
@@ -635,12 +648,12 @@ class TestCodexCliConfigAndFingerprints(unittest.TestCase):
         self.assertIn("codex-cli", VALID_REFINER_PROVIDERS)
         self.assertEqual(REFINER_PROVIDER_ALIASES["codex"], "chatgpt")
         self.assertNotIn("codex-cli", REFINER_AUTO_PRIORITY)
-        self.assertEqual(DEFAULT_REFINER_MODELS["codex-cli"], "gpt-6.2-sol")
+        self.assertEqual(DEFAULT_REFINER_MODELS["codex-cli"], "gpt-6.1-terra")
         self.assertEqual(DEFAULT_REFINER_EFFORTS["codex-cli"], "low")
 
         rc = RefinerConfig(provider="codex-cli")
         self.assertEqual(rc.provider, "codex-cli")
-        self.assertEqual(rc.effective_model("codex-cli"), "gpt-6.2-sol")
+        self.assertEqual(rc.effective_model("codex-cli"), "gpt-6.1-terra")
         self.assertEqual(rc.effective_effort("codex-cli"), "low")
         self.assertEqual(rc.effective_api("codex-cli"), "codex-app-server")
         self.assertFalse(rc.has_explicit_model("codex-cli"))
@@ -670,7 +683,7 @@ class TestCodexCliConfigAndFingerprints(unittest.TestCase):
             ok_p.write_text('[refiner]\nprovider = "codex-cli"\n', encoding="utf-8")
             cfg, _ = load_config(config_path=ok_p, env=base_env, load_default_env_files=False)
             self.assertEqual(cfg.refiner.provider, "codex-cli")
-            self.assertEqual(cfg.refiner.model, "gpt-6.2-sol")
+            self.assertEqual(cfg.refiner.model, "gpt-6.1-terra")
             self.assertEqual(cfg.refiner.effort, "low")
 
     def test_find_codex_bin_variants(self) -> None:
@@ -1012,6 +1025,41 @@ class TestCodexCliHandshakeAndSecurity(unittest.TestCase):
         )
         self.assertEqual((mod2, eff2), ("gpt-6-luna", "medium"))
 
+        # Implicit preference picks gpt-6.1-terra over gpt-6.2-sol and gpt-6-luna regardless of catalog order;
+        # explicit refiner.model="gpt-6.2-sol" still matches exactly.
+        full_catalog = _codex_parse_model_catalog(
+            [
+                {"model": "gpt-6.2-sol", "defaultReasoningEffort": "medium", "supportedReasoningEfforts": ["low", "medium"]},
+                {"model": "gpt-6-luna", "defaultReasoningEffort": "low", "supportedReasoningEfforts": ["low", "medium"]},
+                {"model": "gpt-6.1-terra", "defaultReasoningEffort": "medium", "supportedReasoningEfforts": ["low", "medium"]},
+            ]
+        )
+        self.assertEqual(
+            _codex_select_model_and_effort(
+                full_catalog, "", model_explicit=False, requested_effort="", effort_explicit=False
+            ),
+            ("gpt-6.1-terra", "low"),
+        )
+        self.assertEqual(
+            _codex_select_model_and_effort(
+                full_catalog, "gpt-6.2-sol", model_explicit=True, requested_effort="", effort_explicit=False
+            ),
+            ("gpt-6.2-sol", "low"),
+        )
+        # Missing gpt-6.1-terra falls back implicitly to gpt-6-luna (not gpt-6.2-sol)
+        fallback_catalog = _codex_parse_model_catalog(
+            [
+                {"model": "gpt-6.2-sol", "supportedReasoningEfforts": ["low", "medium"]},
+                {"model": "gpt-6-luna", "supportedReasoningEfforts": ["low", "medium"]},
+            ]
+        )
+        self.assertEqual(
+            _codex_select_model_and_effort(
+                fallback_catalog, "", model_explicit=False, requested_effort="", effort_explicit=False
+            ),
+            ("gpt-6-luna", "low"),
+        )
+
     def test_full_handshake_mcp_disable_pagination_and_zero_service_tier(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             td_path = Path(td)
@@ -1060,7 +1108,7 @@ class TestCodexCliHandshakeAndSecurity(unittest.TestCase):
             try:
                 res = ref.refine("hello world draft", session_key="sess-1")
                 self.assertEqual(res.used_fallback, "")
-                # Implicit fallback from missing gpt-6.2-sol -> gpt-6-luna
+                # Implicit fallback from missing gpt-6.1-terra -> gpt-6-luna
                 self.assertEqual(res.model, "gpt-6-luna")
                 self.assertEqual(res.text, "Cleaned reply 1.")
                 # Usage read from last (1200), NEVER total (999999)
@@ -1632,7 +1680,7 @@ class TestCodexCliSentinelsCancelAndProbe(unittest.TestCase):
                 self.assertEqual(st_no, "OK")
                 self.assertIn("app-server handshake", detail_no)
                 self.assertIn("ChatGPT plan=prolite", detail_no)
-                self.assertIn("model=gpt-6.2-sol/low listed", detail_no)
+                self.assertIn("model=gpt-6.1-terra/low listed", detail_no)
                 self.assertNotIn("hidden@example.test", detail_no)
                 ev_no = _read_log(log_path)
                 self.assertEqual(sum(1 for e in ev_no if e.get("method") == "turn/start"), 0)
@@ -1642,7 +1690,7 @@ class TestCodexCliSentinelsCancelAndProbe(unittest.TestCase):
                 log_path.unlink(missing_ok=True)
                 st_live, _ms_live, detail_live = ref.probe_ping(allow_inference=True)
                 self.assertEqual(st_live, "OK")
-                self.assertIn("live inference verified: model=gpt-6.2-sol/low", detail_live)
+                self.assertIn("live inference verified: model=gpt-6.1-terra/low", detail_live)
                 ev_live = _read_log(log_path)
                 _assert_no_service_tier(self, ev_live)
                 self.assertEqual(sum(1 for e in ev_live if e.get("method") == "turn/start"), 1)
@@ -2012,7 +2060,7 @@ class TestCodexCliStep2RoutingHotReloadAndCli(unittest.TestCase):
             pipe = explain_pipeline_selection(cfg, creds, env, codex_cli_status=codex_st)
             rows_no_cfg = cli_common_mod._format_pipeline_rows(pipe)
             self.assertTrue(
-                any("codex-cli / gpt-6.2-sol (local codex CLI login)" in r for r in rows_no_cfg),
+                any("codex-cli / gpt-6.1-terra (local codex CLI login)" in r for r in rows_no_cfg),
                 rows_no_cfg,
             )
             tip_auto = cli_common_mod._format_codex_cli_upgrade_tip(pipe, cfg=cfg, env=env)
@@ -2038,7 +2086,7 @@ class TestCodexCliStep2RoutingHotReloadAndCli(unittest.TestCase):
                 env=env,
             )
             joined_status = "\n".join(status_lines)
-            self.assertIn("codex-cli / gpt-6.2-sol (local codex CLI login, effort=low)", joined_status)
+            self.assertIn("codex-cli / gpt-6.1-terra (local codex CLI login, effort=low)", joined_status)
             self.assertIn("agent-voice-input auth login", joined_status)
 
             # 3. doctor (human + json + --ping --no-infer + --ping live + custom openai_base_url fail)
@@ -2152,7 +2200,7 @@ class TestCodexCliStep2RoutingHotReloadAndCli(unittest.TestCase):
                 rc_init = cli_setup_mod._cmd_init(env=env, home_dir=home)
             out_init = buf_init.getvalue()
             self.assertEqual(rc_init, 0, out_init)
-            self.assertIn("codex-cli / gpt-6.2-sol", out_init)
+            self.assertIn("codex-cli / gpt-6.1-terra", out_init)
             self.assertIn("local codex CLI login", out_init)
             self.assertIn("agent-voice-input auth login", out_init)
             self.assertNotIn("local 'agy' CLI detected", out_init)
@@ -2175,7 +2223,7 @@ class TestCodexCliStep2RoutingHotReloadAndCli(unittest.TestCase):
                 rc_st = cli_run_mod._cmd_start(argparse.Namespace(config=None), env, cfg=cfg)
             out_st = buf_st.getvalue()
             self.assertEqual(rc_st, 0, out_st)
-            self.assertIn("codex-cli / gpt-6.2-sol (local codex CLI login)", out_st)
+            self.assertIn("codex-cli / gpt-6.1-terra (local codex CLI login)", out_st)
             self.assertIn("agent-voice-input auth login", out_st)
             self.assertNotIn("local 'agy' CLI detected", out_st)
 
@@ -2487,7 +2535,7 @@ class TestCodexCliR1ColdReviewFixes(unittest.TestCase):
                 td_path,
                 {
                     "turn_behavior": "model_rerouted",
-                    "reroute_from_model": "gpt-6.2-sol",
+                    "reroute_from_model": "gpt-6.1-terra",
                     "reroute_to_model": "gpt-6.3-astra",
                     "reply_text": "Rerouted clean output.",
                 },
@@ -2501,6 +2549,22 @@ class TestCodexCliR1ColdReviewFixes(unittest.TestCase):
                 self.assertEqual(res.used_fallback, "")
                 self.assertEqual(res.text, "Rerouted clean output.")
                 self.assertEqual(res.model, "gpt-6.3-astra")
+            finally:
+                ref.close()
+
+        # 4. Explicit gpt-6.2-sol override still refines cleanly with exact model match
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            fake_bin, _cfg_path, _log_path = _make_fake_codex(td_path, {"reply_text": "Sol explicit clean."})
+            env = {"HOME": str(td_path), "PATH": "", "CODEX_BIN": str(fake_bin)}
+            cfg = Config(refiner=RefinerConfig(provider="codex-cli", model="gpt-6.2-sol", max_retries=0))
+            self.assertTrue(cfg.refiner.has_explicit_model("codex-cli"))
+            ref = CodexCliRefiner(cfg, env=env, runtime_dir=td_path / "rt")
+            try:
+                res = ref.refine("explicit sol draft", session_key="sess-sol-ok")
+                self.assertEqual(res.used_fallback, "")
+                self.assertEqual(res.text, "Sol explicit clean.")
+                self.assertEqual(res.model, "gpt-6.2-sol")
             finally:
                 ref.close()
 
@@ -3288,19 +3352,19 @@ class TestCodexCliR1ColdReviewFixes(unittest.TestCase):
         # 2. Unknown / unavailable codex-cli model
         self.assertEqual(
             _classify_upstream_error(
-                "unknown codex-cli model 'gpt-99' (available: gpt-6.2-sol, gpt-6-luna)"
+                "unknown codex-cli model 'gpt-99' (available: gpt-6.1-terra, gpt-6-luna)"
             ),
             "model",
         )
         self.assertEqual(
             _classify_upstream_error(
-                "unknown codex-cli model 'expired-preview' (available: gpt-6.2-sol)"
+                "unknown codex-cli model 'expired-preview' (available: gpt-6.1-terra)"
             ),
             "model",
         )
         self.assertEqual(
             _classify_upstream_error(
-                "codex-cli default models (gpt-6.2-sol, gpt-6-luna) are not available (available: other)"
+                "codex-cli default models (gpt-6.1-terra, gpt-6-luna) are not available (available: other)"
             ),
             "model",
         )
@@ -3393,7 +3457,7 @@ class TestCodexCliRuntimeStatusBidirectionalSync(unittest.TestCase):
                 self.assertEqual(rt.status_category, "usage_limit")
                 self.assertNotIn("sk-secret-clamp-12345678", rt.reason)
 
-                ref._record_runtime_status(ready=True, state="invented_ok", status_category="stale", model="gpt-6.2-sol", reason="ignored")
+                ref._record_runtime_status(ready=True, state="invented_ok", status_category="stale", model="gpt-6.1-terra", reason="ignored")
                 rt_ok = ref.runtime_status()
                 assert rt_ok is not None
                 self.assertEqual(rt_ok.state, "chatgpt")
@@ -3597,7 +3661,7 @@ class TestCodexCliRuntimeStatusBidirectionalSync(unittest.TestCase):
                         cfg, env=env, runtime_dir=td_path / "rt", clock_fn=lambda: next(t_vals, 200.0)
                     )
                     try:
-                        ref_lock_tmo._record_runtime_status(ready=True, state="chatgpt", model="gpt-6.2-sol")
+                        ref_lock_tmo._record_runtime_status(ready=True, state="chatgpt", model="gpt-6.1-terra")
                         lock_base = ref_lock_tmo.runtime_status()
                         ref_lock_tmo._worker_lock.acquire()
                         try:
@@ -3658,7 +3722,7 @@ class TestCodexCliRuntimeStatusBidirectionalSync(unittest.TestCase):
                 fake_backfill = RefinerResult(
                     text="ok",
                     provider="codex-cli",
-                    model="gpt-6.2-sol",
+                    model="gpt-6.1-terra",
                     latency_ms=10,
                     used_fallback="",
                     draft_backfilled=True,
@@ -4435,7 +4499,7 @@ class TestCodexCliRuntimeStatusBidirectionalSync(unittest.TestCase):
                 "refiner": {
                     "configured_provider": "codex-cli",
                     "provider": "codex-cli",
-                    "model": "gpt-6.2-sol",
+                    "model": "gpt-6.1-terra",
                     "ready": False,
                     **ref_fields,
                 },

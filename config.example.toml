@@ -177,7 +177,7 @@ effort = ""
 # Built-in default models:
 # - chatgpt           -> "gpt-6-luna" (official OpenAI OAuth -> https://api.openai.com/v1/responses; default effort = "none";
 #                        never enables Fast mode; base_url, api_key_env, and api = "chat-completions" are disallowed)
-# - codex-cli         -> "gpt-6.2-sol" (local official `codex app-server`, ChatGPT subscription only; default effort = "low";
+# - codex-cli         -> "gpt-6.1-terra" (local official `codex app-server`, ChatGPT subscription only; default effort = "low";
 #                        falls back to "gpt-6-luna" when unlisted unless model is explicit; never passes Fast mode;
 #                        base_url, api_key_env, and non-"auto" api are disallowed)
 # - agy               -> "gemini-4-hydrogen" (explicit-only local `agy acp` zero-tool text refiner; default effort = "low")
