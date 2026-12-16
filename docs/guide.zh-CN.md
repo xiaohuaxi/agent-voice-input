@@ -16,7 +16,7 @@
 | **宿主机** | **SSH 远端 Linux 主机** | `✅` | 零远端安装探针（仅需 Python `>= 3.10`）+ 本地防串台；Ubuntu CI 真实 `sshd` E2E 验证 |
 | **宿主机** | **Ubuntu 桌面** *（GNOME & KDE Plasma 5/6）* | `🧪` | Ubuntu 22.04 / 24.04 LTS 无头 CI 全链路验证，前向兼容 26.04 LTS（Wayland & X11）；PulseAudio/PipeWire 采集、`hotkey setup`（`F9` / `Shift+F9`）与 `🔴` 桌面通知；已绑定 `tmux` pane（`Alt+V`）享精准上下文与零剪贴板直投；X11 `F9` 自动粘贴并恢复剪贴板；Wayland `F9` 走 `wl-copy` |
 | **宿主机** | **无头 Linux / 纯原生 Windows（无 WSL 2）** | `—` | 无本机热键守护进程；无头 Linux 支持单次文件转写（`once --file <wav> --dry-run`，仍调用已配置的云端 ASR/精修渠道，`--dry-run` 仅跳过粘贴）及作为零安装 SSH 远端目标主机；纯原生 Windows（无 WSL 2）不支持 |
-| **终端** | **macOS Ghostty** | `✅` | AppleScript 零剪贴板直投 + 同分屏切 `tmux` pane 防串台 + 零钩子完整上下文 *（Codex / Claude Code / AGY CLI 真机实测）* |
+| **终端** | **macOS Ghostty** | `✅` | JXA（`stdin`）零剪贴板直投 + 同分屏切 `tmux` pane 防串台 + 零钩子完整上下文 *（Codex / Claude Code / AGY CLI 真机实测）* |
 | **终端** | **Windows Terminal (WSL2)** | `✅` | `win_shim` 瞬态剪贴板 + 快捷键粘贴（不污染原剪贴板）+ 同窗切 Tab 防串台 + 钩子/`tmux` 精准上下文 *（Codex / Claude Code / AGY CLI 真机实测）* |
 | **终端** | **本地 & 远端 `tmux`** | `✅` | **macOS** 与 **Linux 已绑定 `tmux` pane** 零剪贴板直投 / **WSL2** 走 `win_shim` 瞬态剪贴板粘贴；进程树按焦点窗格隔离；Linux & macOS CI 真实 `tmux` E2E 验证 |
 | **终端** | **其他内置终端与专用 SSH 客户端** | `🧪` | 已内置粘贴键位路由、防串台与识别规则（名单见下方折叠区）；其他 CLI Agent（OpenCode、Aider 等）走工作区 `git`/文件名兜底 |

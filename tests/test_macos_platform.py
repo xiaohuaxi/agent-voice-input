@@ -214,17 +214,21 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
                     return subprocess.CompletedProcess(cmd, 0, "", "")
                 if exe == "osascript":
                     osa_calls.append((list(cmd), stdin, timeout))
-                    script = cmd[2] if len(cmd) > 2 and cmd[1] == "-e" else ""
+                    script = cmd[cmd.index("-e") + 1] if "-e" in cmd and cmd.index("-e") + 1 < len(cmd) else ""
                     if 'tell application "System Events"' in script:
                         out = _APPLE_SEP.join(["Ghostty", GHOSTTY_BUNDLE_ID, "901", ""])
                         return subprocess.CompletedProcess(cmd, 0, out + "\n", "")
-                    if "focused terminal of selected tab of front window" in script and "on run argv" not in script:
+                    if "focused terminal of selected tab of front window" in script:
                         out = _APPLE_SEP.join(
                             ["surface-split-A", "codex [#12345678]", "/dev/ttys016", "/Users/test/proj", "955", "1"]
                         )
                         return subprocess.CompletedProcess(cmd, 0, out + "\n", "")
-                    if "on run argv" in script:
-                        target_id = cmd[4]
+                    if script == _GHOSTTY_INPUT_SCRIPT:
+                        self.assertEqual(cmd[1:3], ["-l", "JavaScript"])
+                        self.assertIsNone(stdin)
+                        self.assertEqual(input, "安全直投到分屏A")
+                        self.assertNotIn("安全直投到分屏A", cmd)
+                        target_id = cmd[cmd.index("--") + 1]
                         self.assertEqual(target_id, "surface-split-A")
                         return subprocess.CompletedProcess(cmd, 0, "ok\n", "")
                 if exe == "git":
@@ -302,7 +306,7 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
     def test_ghostty_deliver_text_argv_injection_safety_and_split_focus_drift(self) -> None:
         tricky_text = '-e "hello\\nworld" \\ \' & do shell script "touch /tmp/pwn" & \'\n第二行'
         clipboard_writes: list[str] = []
-        osa_invocations: list[list[str]] = []
+        osa_invocations: list[tuple[list[str], object, object, dict[str, str]]] = []
         beeps: list[str] = []
         verdict_box = ["ok"]
         frontmost_app_box = ["Safari"]
@@ -313,20 +317,26 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
                 clipboard_writes.append(input or "")
                 return subprocess.CompletedProcess(cmd, 0, "", "")
             if exe == "osascript":
-                self.assertEqual(stdin, subprocess.DEVNULL)
-                osa_invocations.append(list(cmd))
-                script = cmd[2] if len(cmd) > 2 and cmd[1] == "-e" else ""
-                if "on run argv" in script:
-                    # CRITICAL REDLINE: Speech text MUST NEVER be interpolated into AppleScript source!
+                osa_invocations.append((list(cmd), stdin, input, dict(env or {})))
+                script = cmd[cmd.index("-e") + 1] if "-e" in cmd and cmd.index("-e") + 1 < len(cmd) else ""
+                if script == _GHOSTTY_INPUT_SCRIPT:
+                    # CRITICAL REDLINE: Speech text MUST ONLY traverse UTF-8 stdin, NEVER JXA source, argv, or env!
+                    self.assertEqual(cmd[1:3], ["-l", "JavaScript"])
+                    self.assertIsNone(stdin)
+                    self.assertIsInstance(input, str)
                     self.assertNotIn("do shell script", script)
                     self.assertNotIn("第二行", script)
-                    self.assertEqual(cmd[3], "--")
-                    self.assertEqual(cmd[4], "surf-origin-1")
+                    self.assertEqual(cmd[5:], ["--", "surf-origin-1"])
+                    if input:
+                        self.assertTrue(all(input not in tok for tok in cmd))
+                        self.assertNotIn(input, str(env or {}))
                     if verdict_box[0] == "denied":
                         return subprocess.CompletedProcess(
                             cmd, 1, "", "execution error: Not authorized to send Apple events to Ghostty. (-1743)"
                         )
                     return subprocess.CompletedProcess(cmd, 0, verdict_box[0] + "\n", "")
+                self.assertEqual(stdin, subprocess.DEVNULL)
+                self.assertNotIn("-l", cmd)
                 if script == _GHOSTTY_QUERY_SCRIPT:
                     if verdict_box[0] == "denied":
                         return subprocess.CompletedProcess(
@@ -358,15 +368,27 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
             plat = MacOSPlatform(cfg, env={"HOME": td}, cache_dir=Path(td) / "cache")
             plat.beep = lambda kind: beeps.append(kind)  # type: ignore[method-assign]
 
-            # Case 1: Same Ghostty surface -> direct input text succeeds via argv without touching clipboard
+            # Case 1: Same Ghostty surface -> direct input text succeeds via JXA stdin without argv/env exposure or clipboard touch
             out_ok = plat.deliver_text(tricky_text, seq_id=1, origin_window=origin)
             self.assertTrue(out_ok.pasted)
             self.assertFalse(out_ok.clipboard)
             self.assertEqual(out_ok.reason, "ok")
             self.assertEqual(out_ok.fg_process, "Ghostty")
-            self.assertEqual(osa_invocations[-1][5], tricky_text)
+            last_cmd, last_stdin, last_input, last_env = osa_invocations[-1]
+            self.assertEqual(last_cmd[1:3], ["-l", "JavaScript"])
+            self.assertEqual(last_cmd[5:], ["--", "surf-origin-1"])
+            self.assertIsNone(last_stdin)
+            self.assertEqual(last_input, tricky_text)
+            self.assertTrue(all(tricky_text not in tok and "第二行" not in tok for tok in last_cmd))
+            self.assertNotIn("第二行", str(last_env))
             self.assertEqual(clipboard_writes, [])
             self.assertEqual(beeps, [])
+
+            # Case 1b: Empty text passes empty UTF-8 stdin cleanly without argv exposure
+            out_empty = plat.deliver_text("", seq_id=11, origin_window=origin)
+            self.assertTrue(out_empty.pasted)
+            self.assertEqual(osa_invocations[-1][2], "")
+            self.assertIsNone(osa_invocations[-1][1])
 
             # Case 2: User switched split or tab inside Ghostty -> focus_changed, keeps clipboard, plays focus cue
             verdict_box[0] = "focus_changed"
@@ -388,12 +410,17 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
             self.assertEqual(out_app_drift.fg_process, "Safari")
             self.assertEqual(beeps, ["focus"])
 
-            # Case 4: Ghostty Automation permission denied -> clear actionable reason, no crash
+            # Case 4: Ghostty Automation permission denied -> clear actionable reason, no crash, zero retry
             verdict_box[0] = "denied"
+            osa_before_denied = len(osa_invocations)
             out_denied = plat.deliver_text("未授权文本", seq_id=4, origin_window=origin)
             self.assertFalse(out_denied.pasted)
             self.assertTrue(out_denied.clipboard)
             self.assertIn("automation_denied", out_denied.reason)
+            self.assertNotIn("未授权文本", out_denied.reason)
+            # Only pre-query (1) + single JXA input attempt (1); NEVER falls back to argv or retries inputText!
+            jxa_denied_calls = [c for c in osa_invocations[osa_before_denied:] if "-l" in c[0]]
+            self.assertEqual(len(jxa_denied_calls), 1)
 
     def test_non_ghostty_fallback_tmux_cmd_v_accessibility_denied_and_window_drift(self) -> None:
         cur_app = ["iTerm2", "com.googlecode.iterm2", "512", "⠙ claude [#abcd1234]"]
@@ -810,6 +837,11 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
                 if exe == "pbcopy":
                     return subprocess.CompletedProcess(cmd, 0, "", "")
                 if exe == "osascript":
+                    self.assertEqual(cmd[1:3], ["-l", "JavaScript"])
+                    self.assertIsNone(stdin)
+                    self.assertEqual(input, sensitive_speech)
+                    self.assertTrue(all(sensitive_speech not in tok for tok in cmd))
+                    self.assertNotIn(sensitive_speech, str(env or {}))
                     err_echo = f'execution error: Ghostty failed on "{sensitive_speech}" key={secret_token} (-1708)'
                     return subprocess.CompletedProcess(cmd, 1, "", err_echo)
                 if exe == "git":
@@ -860,8 +892,8 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
                 if exe in ("pbcopy", "ffmpeg"):
                     return subprocess.CompletedProcess(cmd, 0, "", "")
                 if exe == "osascript":
-                    script = cmd[2] if len(cmd) > 2 else ""
-                    if "on run argv" in script:
+                    script = cmd[cmd.index("-e") + 1] if "-e" in cmd and cmd.index("-e") + 1 < len(cmd) else ""
+                    if script == _GHOSTTY_INPUT_SCRIPT:
                         ghostty_inject_calls.append(list(cmd))
                         return subprocess.CompletedProcess(cmd, 0, "ok\n", "")
                     if 'keystroke "v"' in script:
@@ -904,9 +936,12 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
                 probe_info = probe_macos_host(Config(), env, cache_dir=tmp / "cache")
                 self.assertEqual(probe_info["fg_pid"], 789)
 
-            # Verify _GHOSTTY_INPUT_SCRIPT wraps focused terminal lookup in try ... on error ... return "focus_changed"
-            self.assertIn("try\n", _GHOSTTY_INPUT_SCRIPT)
+            # Verify JXA _GHOSTTY_INPUT_SCRIPT reads UTF-8 stdin and wraps focused terminal lookup in try/catch -> "focus_changed"
+            self.assertIn("readUtf8Stdin", _GHOSTTY_INPUT_SCRIPT)
+            self.assertIn("try {", _GHOSTTY_INPUT_SCRIPT)
             self.assertIn('return "focus_changed"', _GHOSTTY_INPUT_SCRIPT)
+            self.assertIn("app.inputText(pasteText", _GHOSTTY_INPUT_SCRIPT)
+            self.assertNotIn("on run argv", _GHOSTTY_INPUT_SCRIPT)
 
             # 3. mac_shim ok:false / early exit returns promptly (<2s, no 5s hang), redacts secret, and does NOT respawn infinitely
             ok_false_spawns = [0]
@@ -1087,8 +1122,10 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
                 if exe == "pbcopy":
                     return subprocess.CompletedProcess(cmd, 0, "", "")
                 if exe == "osascript":
-                    script = cmd[2] if len(cmd) > 2 else ""
+                    script = cmd[cmd.index("-e") + 1] if "-e" in cmd and cmd.index("-e") + 1 < len(cmd) else ""
                     if script == _GHOSTTY_INPUT_SCRIPT:
+                        self.assertEqual(cmd[1:3], ["-l", "JavaScript"])
+                        self.assertIsNone(stdin)
                         return subprocess.CompletedProcess(cmd, 0, "ok\n", "")
                     if "focused terminal" in script:
                         out = _APPLE_SEP.join(["surf-alpha", "zsh", "/dev/ttys021", str(proj_a), "4101", "1"])
@@ -1245,13 +1282,13 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
                     return subprocess.CompletedProcess(cmd, 0, "", "")
                 if exe == "osascript":
                     osa_calls.append(list(cmd))
-                    script = cmd[2] if len(cmd) > 2 else ""
+                    script = cmd[cmd.index("-e") + 1] if "-e" in cmd and cmd.index("-e") + 1 < len(cmd) else ""
                     if 'keystroke "v"' in script:
                         return subprocess.CompletedProcess(cmd, 0, "", "")
-                    if "focused terminal of selected tab of front window" in script and "on run argv" not in script:
+                    if "focused terminal of selected tab of front window" in script:
                         out = _APPLE_SEP.join(["surf-g1", "codex", "/dev/ttys011", str(tmp), "701"])
                         return subprocess.CompletedProcess(cmd, 0, out + "\n", "")
-                    if "on run argv" in script:
+                    if script == _GHOSTTY_INPUT_SCRIPT:
                         return subprocess.CompletedProcess(cmd, 0, "ok\n", "")
                     return subprocess.CompletedProcess(cmd, 0, _APPLE_SEP.join(cur_app) + "\n", "")
                 if exe in ("git", "tmux", "ps"):
@@ -4336,9 +4373,13 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
                     tmux_injected.append(raw)
                 return subprocess.CompletedProcess(cmd, 0, empty, empty)
             if exe == "osascript":
-                script = cmd[2] if len(cmd) > 2 else ""
-                if "on run argv" in script:
-                    target_sid, payload = cmd[4], cmd[5]
+                script = cmd[cmd.index("-e") + 1] if "-e" in cmd and cmd.index("-e") + 1 < len(cmd) else ""
+                if script == _GHOSTTY_INPUT_SCRIPT:
+                    self.assertEqual(cmd[1:3], ["-l", "JavaScript"])
+                    self.assertIsNone(stdin)
+                    target_sid = cmd[cmd.index("--") + 1]
+                    payload = str(input or "")
+                    self.assertNotIn(payload, cmd)
                     if ghostty_verdict[0] == "ok":
                         ghostty_injected.append((target_sid, payload))
                     return subprocess.CompletedProcess(cmd, 0, ghostty_verdict[0] + "\n", "")
@@ -4464,8 +4505,8 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
             if exe == "tmux":
                 return subprocess.CompletedProcess(cmd, 0, empty, empty)
             if exe == "osascript":
-                script = cmd[2] if len(cmd) > 2 else ""
-                if "on run argv" in script:
+                script = cmd[cmd.index("-e") + 1] if "-e" in cmd and cmd.index("-e") + 1 < len(cmd) else ""
+                if script == _GHOSTTY_INPUT_SCRIPT:
                     return subprocess.CompletedProcess(cmd, 0, "ok\n", "")
                 if 'keystroke "v"' in script:
                     cmd_v_count[0] += 1
@@ -4800,7 +4841,7 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
 
             ghostty_osa_calls: list[list[str]] = []
             orig_run_osa = plat._run_osascript
-            plat._run_osascript = lambda args, timeout=2.5: (ghostty_osa_calls.append(list(args)) or orig_run_osa(args, timeout=timeout))  # type: ignore[method-assign]
+            plat._run_osascript = lambda args, **kw: (ghostty_osa_calls.append(list(args)) or orig_run_osa(args, **kw))  # type: ignore[method-assign]
             out_cancel_ghostty = plat.deliver_text(
                 "绝不注入Ghostty",
                 seq_id=13,
@@ -6375,10 +6416,16 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
                         return {"ok": True, "posted": True, "clipboard": True, "reason": "ok", "fg_process": "Ghostty"}
                     return {"ok": True}
 
-                def _fake_osascript(args: list[str], *, timeout: float = 2.5):
-                    del timeout
+                def _fake_osascript(
+                    args: list[str],
+                    *,
+                    timeout: float = 2.5,
+                    language: str | None = None,
+                    input_text: str | None = None,
+                ):
+                    del timeout, language, input_text
                     script = args[1] if len(args) > 1 else ""
-                    if "on run argv" in script:
+                    if script == _GHOSTTY_INPUT_SCRIPT:
                         ghostty_input_calls.append(list(args))
                         return subprocess.CompletedProcess(["osascript"], 0, "not_frontmost\n", "")
                     return subprocess.CompletedProcess(["osascript"], 0, p1_back_out, "")
@@ -7791,6 +7838,9 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
                 self.assertEqual(out_same.reason, "ok")
                 m_q_same.assert_called_once()
                 m_in_same.assert_called_once()
+                self.assertEqual(m_in_same.call_args.kwargs["language"], "JavaScript")
+                self.assertEqual(m_in_same.call_args.kwargs["input_text"], "same session")
+                self.assertNotIn("same session", m_in_same.call_args.args[0])
 
                 # 2) Same surface_id + A->B different token (both title and raw_ax_title origin) ->
                 #    blocks with focus_changed, falls back to clipboard, NEVER runs _GHOSTTY_INPUT_SCRIPT
@@ -9236,6 +9286,189 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
                                 self.assertEqual(delivered_tmux, [("%1", payload)])
                         finally:
                             plat.close()
+
+    def test_ghostty_jxa_stdin_real_osascript_syntax_and_branches(self) -> None:
+        # 1. Cross-platform unit check of _run_osascript language/stdin/timeout contract (no real osascript needed)
+        with tempfile.TemporaryDirectory() as td:
+            plat = MacOSPlatform(
+                Config(),
+                env={"HOME": td, "AGENT_VOICE_INPUT_SWIFTC": "none"},
+                cache_dir=Path(td) / "cache",
+            )
+            try:
+                seen_calls: list[tuple[list[str], dict[str, Any]]] = []
+
+                def _capture_run(cmd: list[str], **kw: Any) -> subprocess.CompletedProcess[str]:
+                    seen_calls.append((list(cmd), dict(kw)))
+                    return subprocess.CompletedProcess(cmd, 0, "ok\n", "")
+
+                with (
+                    mock.patch.object(plat, "_which", return_value="/usr/bin/osascript"),
+                    mock.patch("agent_voice_input.platform_macos.subprocess.run", side_effect=_capture_run),
+                ):
+                    res_as = plat._run_osascript(["-e", "return 1"], timeout=1.5)
+                    self.assertIsNotNone(res_as)
+                    res_jxa = plat._run_osascript(
+                        ["-e", _GHOSTTY_INPUT_SCRIPT, "--", "surf-1"],
+                        language="JavaScript",
+                        input_text="秘密中文\n'quotes'\\slash",
+                        timeout=1.5,
+                    )
+                    self.assertIsNotNone(res_jxa)
+
+                as_cmd, as_kw = seen_calls[0]
+                self.assertEqual(as_cmd, ["/usr/bin/osascript", "-e", "return 1"])
+                self.assertIs(as_kw["stdin"], subprocess.DEVNULL)
+                self.assertNotIn("input", as_kw)
+
+                jxa_cmd, jxa_kw = seen_calls[1]
+                self.assertEqual(jxa_cmd, ["/usr/bin/osascript", "-l", "JavaScript", "-e", _GHOSTTY_INPUT_SCRIPT, "--", "surf-1"])
+                self.assertNotIn("stdin", jxa_kw)
+                self.assertEqual(jxa_kw["input"], "秘密中文\n'quotes'\\slash")
+                self.assertEqual(jxa_kw["encoding"], "utf-8")
+                self.assertTrue(all("秘密中文" not in tok for tok in jxa_cmd))
+                self.assertNotIn("秘密中文", str(jxa_kw.get("env") or {}))
+
+                # Timeout returns None cleanly without raising or echoing input_text
+                with (
+                    mock.patch.object(plat, "_which", return_value="/usr/bin/osascript"),
+                    mock.patch(
+                        "agent_voice_input.platform_macos.subprocess.run",
+                        side_effect=subprocess.TimeoutExpired(["/usr/bin/osascript"], 1.0),
+                    ),
+                ):
+                    self.assertIsNone(
+                        plat._run_osascript(
+                            ["-e", _GHOSTTY_INPUT_SCRIPT, "--", "surf-1"],
+                            language="JavaScript",
+                            input_text="超时口述原文",
+                            timeout=1.0,
+                        )
+                    )
+            finally:
+                plat.close()
+
+        # 2. macOS offline real-JXA syntax compile + stubbed Application() execution (zero IPC to real Ghostty!)
+        osa_bin = shutil.which("osascript")
+        compile_bin = shutil.which("osacompile")
+        if sys.platform != "darwin" or not osa_bin or not compile_bin:
+            return
+        with tempfile.TemporaryDirectory() as td:
+            compiled = Path(td) / "ghostty_input.scpt"
+            cp_comp = subprocess.run(
+                [compile_bin, "-l", "JavaScript", "-o", str(compiled), "-e", _GHOSTTY_INPUT_SCRIPT],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=10,
+                check=False,
+            )
+            self.assertEqual(cp_comp.returncode, 0, cp_comp.stderr)
+            self.assertTrue(compiled.is_file())
+
+        def _run_stubbed_jxa(mode: str, target_id: str, payload: str) -> subprocess.CompletedProcess[str]:
+            wrapper = (
+                "function run(argv) {\n"
+                "    var __captured = [];\n"
+                f"    var __mode = {json.dumps(mode)};\n"
+                "    var __fakeApplication = function(bid) {\n"
+                "        return {\n"
+                '            running: function() { return __mode !== "not_running"; },\n'
+                '            frontmost: function() { return __mode !== "not_frontmost"; },\n'
+                '            windows: __mode === "no_window" ? [] : [{}],\n'
+                "            frontWindow: function() {\n"
+                '                if (__mode === "denied") {\n'
+                '                    var err = new Error("Not authorized to send Apple events to Ghostty. (-1743)");\n'
+                "                    err.errorNumber = -1743;\n"
+                "                    throw err;\n"
+                "                }\n"
+                '                if (__mode === "lookup_err") {\n'
+                '                    var err2 = new Error("Cannot get object.");\n'
+                "                    err2.errorNumber = -1728;\n"
+                "                    throw err2;\n"
+                "                }\n"
+                "                return {\n"
+                "                    selectedTab: function() {\n"
+                "                        return {\n"
+                "                            focusedTerminal: function() {\n"
+                '                                return { id: function() { return __mode === "other_surface" ? "surf-other" : "surf-42"; } };\n'
+                "                            }\n"
+                "                        };\n"
+                "                    }\n"
+                "                };\n"
+                "            },\n"
+                "            terminals: { byId: function(id) { return { __termId: id }; } },\n"
+                "            inputText: function(txt, opts) { __captured.push({bid: bid, txt: txt, to: opts.to.__termId}); }\n"
+                "        };\n"
+                "    };\n"
+                "    var __verdict = (function(Application) {\n"
+                f"{_GHOSTTY_INPUT_SCRIPT}\n"
+                "        return run(argv);\n"
+                "    })(__fakeApplication);\n"
+                "    return JSON.stringify({verdict: __verdict, captured: __captured});\n"
+                "}\n"
+            )
+            return subprocess.run(
+                [osa_bin, "-l", "JavaScript", "-e", wrapper, "--", target_id],
+                input=payload,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=10,
+                check=False,
+            )
+
+        tricky_utf8 = '中文测试 "double" \'single\' \\backslash\\\nline2\r\nline3\t🚀'
+        for mode, tid, payload, exp_rc, exp_verdict, exp_cap in (
+            ("ok", "surf-42", tricky_utf8, 0, "ok", [{"bid": GHOSTTY_BUNDLE_ID, "txt": tricky_utf8, "to": "surf-42"}]),
+            ("ok", "surf-42", "", 0, "ok", [{"bid": GHOSTTY_BUNDLE_ID, "txt": "", "to": "surf-42"}]),
+            ("not_running", "surf-42", tricky_utf8, 0, "not_frontmost", []),
+            ("not_frontmost", "surf-42", tricky_utf8, 0, "not_frontmost", []),
+            ("no_window", "surf-42", tricky_utf8, 0, "focus_changed", []),
+            ("other_surface", "surf-42", tricky_utf8, 0, "focus_changed", []),
+            ("lookup_err", "surf-42", tricky_utf8, 0, "focus_changed", []),
+            ("ok", "", tricky_utf8, 0, "focus_changed", []),
+            ("denied", "surf-42", tricky_utf8, 1, None, None),
+        ):
+            cp = _run_stubbed_jxa(mode, tid, payload)
+            self.assertEqual(cp.returncode, exp_rc, f"mode={mode}: {cp.stderr}")
+            if exp_rc == 0:
+                parsed = json.loads(cp.stdout)
+                self.assertEqual(parsed["verdict"], exp_verdict, f"mode={mode}: {parsed}")
+                self.assertEqual(parsed["captured"], exp_cap, f"mode={mode}: {parsed}")
+            else:
+                self.assertIn("-1743", cp.stderr)
+                self.assertNotIn("中文测试", cp.stderr)
+
+        # 3. _summarize_osascript_error only extracts trailing negative OSStatus code, NEVER parenthesized numbers from echoed speech
+        self.assertEqual(
+            _summarize_osascript_error(
+                'execution error: Error: Error: failed on "验证码 (123456)" (-1700)\n',
+                kind="ghostty",
+            ),
+            "ghostty_osascript_error(-1700)",
+        )
+        self.assertNotIn(
+            "123456",
+            _summarize_osascript_error(
+                'execution error: Error: Error: failed on "验证码 (123456)" (-1700)\n',
+                kind="ghostty",
+            ),
+        )
+        for non_standard_err in (
+            'execution error: Ghostty failed on "验证码 (123456)"\n',
+            "execution error: Ghostty failed on 验证码 (123456)\n",
+            'execution error: Ghostty failed on "金额 (-999) 元"\n',
+        ):
+            summary = _summarize_osascript_error(non_standard_err, kind="ghostty")
+            self.assertEqual(summary, "ghostty_osascript_failed")
+            self.assertNotIn("123456", summary)
+            self.assertNotIn("-999", summary)
+        self.assertEqual(
+            _summarize_osascript_error("execution error: Error: Error: 不能获取对象。 (-1728)\n", kind="ghostty"),
+            "ghostty_osascript_error(-1728)",
+        )
 
 
 if __name__ == "__main__":

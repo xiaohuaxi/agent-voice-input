@@ -255,10 +255,20 @@ class TestV100AuditFixes(unittest.TestCase):
                 tmux_deliveries.append((target_pane, text))
                 return True
 
-            def _fake_osa(args: list[str], *, timeout: float = 2.5) -> subprocess.CompletedProcess[str]:
+            def _fake_osa(
+                args: list[str],
+                *,
+                timeout: float = 2.5,
+                language: str | None = None,
+                input_text: str | None = None,
+            ) -> subprocess.CompletedProcess[str]:
                 del timeout
-                if len(args) >= 5 and args[2] == "--":
-                    ghostty_direct_calls.append((args[3], args[4]))
+                if len(args) >= 4 and args[2] == "--":
+                    self.assertEqual(language, "JavaScript")
+                    self.assertIsNotNone(input_text)
+                    assert input_text is not None
+                    self.assertNotIn(input_text, args)
+                    ghostty_direct_calls.append((args[3], input_text))
                     return subprocess.CompletedProcess(["osascript"], 0, "ok\n", "")
                 return subprocess.CompletedProcess(["osascript"], 0, "", "")
 
@@ -1244,8 +1254,10 @@ class TestV100AuditFixes(unittest.TestCase):
                 ), mock.patch.object(
                     plat,
                     "_run_osascript",
-                    side_effect=lambda args, *, timeout=2.5: (
-                        ghostty_direct_calls.append((args[3], args[4])) if len(args) >= 5 else None,
+                    side_effect=lambda args, *, timeout=2.5, language=None, input_text=None: (
+                        ghostty_direct_calls.append((args[3], input_text or ""))
+                        if len(args) >= 4 and args[2] == "--"
+                        else None,
                         subprocess.CompletedProcess(["osascript"], 0, "ok\n", ""),
                     )[1],
                 ), mock.patch.object(
@@ -2038,8 +2050,10 @@ class TestV100AuditFixes(unittest.TestCase):
                 ), mock.patch.object(
                     plat_a,
                     "_run_osascript",
-                    side_effect=lambda args, *, timeout=2.5: (
-                        ghostty_paste_calls_a.append((args[3], args[4])) if len(args) >= 5 else None,
+                    side_effect=lambda args, *, timeout=2.5, language=None, input_text=None: (
+                        ghostty_paste_calls_a.append((args[3], input_text or ""))
+                        if len(args) >= 4 and args[2] == "--"
+                        else None,
                         subprocess.CompletedProcess(["osascript"], 0, "ok\n", ""),
                     )[1],
                 ):
@@ -2181,8 +2195,10 @@ class TestV100AuditFixes(unittest.TestCase):
                 ), mock.patch.object(
                     plat_c,
                     "_run_osascript",
-                    side_effect=lambda args, *, timeout=2.5: (
-                        ghostty_paste_calls_c.append((args[3], args[4])) if len(args) >= 5 else None,
+                    side_effect=lambda args, *, timeout=2.5, language=None, input_text=None: (
+                        ghostty_paste_calls_c.append((args[3], input_text or ""))
+                        if len(args) >= 4 and args[2] == "--"
+                        else None,
                         subprocess.CompletedProcess(["osascript"], 0, "ok\n", ""),
                     )[1],
                 ):

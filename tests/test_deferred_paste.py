@@ -1674,7 +1674,7 @@ class TestMacOSPlatformDeferredPaste(unittest.TestCase):
             bundle_id="com.mitchellh.ghostty", hwnd=101, clipboard_seq=42, key_down_count=10, paste_shortcut_seq=2, app_instances=1
         )
 
-        # 1) Ghostty single-instance direct input text succeeds & honors remaining_sec cap
+        # 1) Ghostty single-instance direct input text succeeds via JXA stdin & honors remaining_sec cap
         with mock.patch.object(plat, "deferred_paste_probe", return_value=ok_probe), mock.patch.object(
             plat, "_run_osascript", return_value=subprocess.CompletedProcess(["osascript"], 0, "ok\n", "")
         ) as m_osa:
@@ -1688,8 +1688,40 @@ class TestMacOSPlatformDeferredPaste(unittest.TestCase):
             )
             m_osa.assert_called_once()
             self.assertLessEqual(m_osa.call_args.kwargs["timeout"], 0.6)
+            self.assertEqual(m_osa.call_args.kwargs["language"], "JavaScript")
+            self.assertEqual(m_osa.call_args.kwargs["input_text"], "direct ghostty")
+            self.assertNotIn("direct ghostty", m_osa.call_args.args[0])
+            self.assertEqual(m_osa.call_args.args[0][-2:], ["--", g_win.surface_id])
 
-        # 1b) Ghostty wrong surface returns "wrong_target" (zero writes, caller preserves slot)
+        # 1a) Subprocess-level check: deferred Ghostty direct paste sends speech ONLY via UTF-8 stdin (never argv/env)
+        deferred_tricky = '延迟直投 "quoted" \\ \'path\'\n第二行'
+        deferred_seen: list[tuple[list[str], object, object, dict[str, str]]] = []
+
+        def _fake_deferred_subproc(cmd, *, stdin=None, input=None, env=None, **kw):
+            del kw
+            deferred_seen.append((list(cmd), stdin, input, dict(env or {})))
+            return subprocess.CompletedProcess(cmd, 0, "ok\n", "")
+
+        with mock.patch.object(plat, "deferred_paste_probe", return_value=ok_probe), mock.patch(
+            "agent_voice_input.platform_macos.shutil.which", return_value="/usr/bin/osascript"
+        ), mock.patch("agent_voice_input.platform_macos.subprocess.run", side_effect=_fake_deferred_subproc):
+            self.assertEqual(
+                plat.deferred_paste_direct(
+                    deferred_tricky, g_win, seq_id=1, expected_clipboard_seq=42,
+                    shim_instance_id=4, expected_key_down_count=10, expected_paste_shortcut_seq=2,
+                ),
+                "pasted",
+            )
+        self.assertEqual(len(deferred_seen), 1)
+        d_cmd, d_stdin, d_input, d_env = deferred_seen[0]
+        self.assertEqual(d_cmd[:3], ["/usr/bin/osascript", "-l", "JavaScript"])
+        self.assertEqual(d_cmd[-2:], ["--", g_win.surface_id])
+        self.assertIsNone(d_stdin)
+        self.assertEqual(d_input, deferred_tricky)
+        self.assertTrue(all(deferred_tricky not in tok and "延迟直投" not in tok for tok in d_cmd))
+        self.assertNotIn("延迟直投", str(d_env))
+
+        # 1b) Ghostty wrong surface returns "wrong_target"; not_frontmost & -1743 return "aborted"
         with mock.patch.object(plat, "deferred_paste_probe", return_value=ok_probe), mock.patch.object(
             plat, "_run_osascript", return_value=subprocess.CompletedProcess(["osascript"], 0, "focus_changed\n", "")
         ):
@@ -1700,6 +1732,20 @@ class TestMacOSPlatformDeferredPaste(unittest.TestCase):
                 ),
                 "wrong_target",
             )
+        for bad_res in (
+            subprocess.CompletedProcess(["osascript"], 0, "not_frontmost\n", ""),
+            subprocess.CompletedProcess(["osascript"], 1, "", "execution error: Not authorized (-1743)"),
+        ):
+            with mock.patch.object(plat, "deferred_paste_probe", return_value=ok_probe), mock.patch.object(
+                plat, "_run_osascript", return_value=bad_res
+            ):
+                self.assertEqual(
+                    plat.deferred_paste_direct(
+                        "aborted ghostty", g_win, seq_id=1, expected_clipboard_seq=42,
+                        shim_instance_id=4, expected_key_down_count=10, expected_paste_shortcut_seq=2,
+                    ),
+                    "aborted",
+                )
 
         # 2) Ghostty fails closed on clipboard_seq, key_count_available=False, paste_shortcut_seq mismatch,
         #    multi-instance origin or runtime app_instances=2, or Ghostty+tmux_pane without socket; NEVER writes clipboard!
@@ -2024,6 +2070,9 @@ class TestMacOSPlatformDeferredPaste(unittest.TestCase):
                 "pasted",
             )
             m_osa_ok.assert_called_once()
+            self.assertEqual(m_osa_ok.call_args.kwargs["language"], "JavaScript")
+            self.assertEqual(m_osa_ok.call_args.kwargs["input_text"], "same ghostty session")
+            self.assertNotIn("same ghostty session", m_osa_ok.call_args.args[0])
             self.assertEqual(m_probe_ok.call_args.kwargs["want_title_for_hwnd"], 0)
 
     def test_deferred_paste_direct_ghostty_ax_title_session_token_fallback_aborts(self) -> None:

@@ -194,7 +194,7 @@ SOUND_MAP = {"start": "Tink.aiff", "stop": "Pop.aiff", "focus": "Glass.aiff", "e
 _APPLE_SEP = "\x1f"
 _TERM_DIM_RE = re.compile(r"\s*(?:[—–-]|\s)\s*\d+\s*[×x]\s*\d+(?=\s|$)")
 _AVF_AUDIO_DEV_RE = re.compile(r"\[(\d+)\]\s+(.+?)\s*$")
-_OSA_CODE_RE = re.compile(r"\((-?\d+)\)")
+_OSA_CODE_RE = re.compile(r"\s\((-\d+)\)\s*\Z")
 
 _FRONTMOST_APP_SCRIPT = """\
 tell application "System Events"
@@ -271,23 +271,32 @@ tell application id "com.mitchellh.ghostty"
 end tell"""
 
 _GHOSTTY_INPUT_SCRIPT = """\
-on run argv
-    set targetId to item 1 of argv
-    set pasteText to item 2 of argv
-    tell application id "com.mitchellh.ghostty"
-        if not running or not frontmost then return "not_frontmost"
-        if (count of windows) is 0 then return "focus_changed"
-        try
-            set curId to id of (focused terminal of selected tab of front window)
-        on error errMsg number errNum
-            if errNum is -1743 then error errMsg number errNum
-            return "focus_changed"
-        end try
-        if curId is not targetId then return "focus_changed"
-        input text pasteText to terminal id targetId
-        return "ok"
-    end tell
-end run"""
+ObjC.import("Foundation");
+function readUtf8Stdin() {
+    var data = $.NSFileHandle.fileHandleWithStandardInput.readDataToEndOfFile;
+    if (!data || Number(data.length) === 0) return "";
+    var text = $.NSString.alloc.initWithDataEncoding(data, $.NSUTF8StringEncoding);
+    if (!text || (typeof text.isNil === "function" && text.isNil())) return "";
+    var unwrapped = ObjC.unwrap(text);
+    return typeof unwrapped === "string" ? unwrapped : "";
+}
+function run(argv) {
+    var targetId = (argv && argv.length > 0) ? String(argv[0]) : "";
+    var pasteText = readUtf8Stdin();
+    var app = Application("com.mitchellh.ghostty");
+    if (!app.running() || !app.frontmost()) return "not_frontmost";
+    if (app.windows.length === 0) return "focus_changed";
+    var curId = "";
+    try {
+        curId = app.frontWindow().selectedTab().focusedTerminal().id();
+    } catch (e) {
+        if (e && (e.errorNumber === -1743 || String(e).indexOf("-1743") !== -1)) throw e;
+        return "focus_changed";
+    }
+    if (!targetId || curId !== targetId) return "focus_changed";
+    app.inputText(pasteText, { to: app.terminals.byId(targetId) });
+    return "ok";
+}"""
 
 _TERMINAL_QUERY_SCRIPT = """\
 tell application id "com.apple.Terminal"
@@ -857,7 +866,7 @@ def _outer_title_matches_hint(hint: ForegroundWindow | None, live_outer_title: s
 
 
 def _summarize_osascript_error(stderr: str, *, kind: str) -> str:
-    # Redline: NEVER echo raw stderr text (AppleScript errors can echo pasteText user speech!)
+    # Redline: NEVER echo raw stderr text (AppleScript/JXA errors can echo pasteText user speech!)
     low = stderr.lower()
     if any(tok in low for tok in ("not allowed assistive access", "not allowed to send keystrokes", "-1719", "-25211", "(1002)")):
         return "accessibility_denied (grant Accessibility permission for System Events Cmd+V, or use Ghostty)"
@@ -1467,16 +1476,37 @@ class MacOSPlatform(JsonlShimMixin):
             return found if os.path.sep in found and Path(found).name == "tmux" else "tmux"
         return resolve_tmux_bin(self.env) if ("PATH" in self.env or not self._hermetic_env) else ""
 
-    def _run_osascript(self, args: list[str], *, timeout: float = 2.5) -> subprocess.CompletedProcess[str] | None:
+    def _run_osascript(
+        self,
+        args: list[str],
+        *,
+        timeout: float = 2.5,
+        language: str | None = None,
+        input_text: str | None = None,
+    ) -> subprocess.CompletedProcess[str] | None:
         osa_bin = self._which("osascript")
         if not osa_bin:
             return None
         exe = osa_bin if os.path.sep in osa_bin and Path(osa_bin).name == "osascript" else "osascript"
+        cmd = [exe]
+        if language:
+            cmd.extend(["-l", language])
+        cmd.extend(args)
+        run_kwargs: dict[str, Any] = {
+            "capture_output": True,
+            "text": True,
+            "encoding": "utf-8",
+            "errors": "replace",
+            "env": self.env,
+            "timeout": timeout,
+            "check": False,
+        }
+        if input_text is None:
+            run_kwargs["stdin"] = subprocess.DEVNULL
+        else:
+            run_kwargs["input"] = input_text
         try:
-            return subprocess.run(
-                [exe, *args], stdin=subprocess.DEVNULL,
-                capture_output=True, text=True, env=self.env, timeout=timeout, check=False,
-            )
+            return subprocess.run(cmd, **run_kwargs)
         except (OSError, subprocess.SubprocessError):
             return None
 
@@ -3879,7 +3909,12 @@ class MacOSPlatform(JsonlShimMixin):
             return PasteOutcome(False, False, "cancelled", "Ghostty")
         if before_commit is not None and not before_commit():
             return PasteOutcome(False, False, "cancelled", "Ghostty")
-        p = self._run_osascript(["-e", _GHOSTTY_INPUT_SCRIPT, "--", surface_id, text], timeout=osa_to)
+        p = self._run_osascript(
+            ["-e", _GHOSTTY_INPUT_SCRIPT, "--", surface_id],
+            language="JavaScript",
+            input_text=text,
+            timeout=osa_to,
+        )
         if p is None:
             return on_fallback("osascript_unavailable", "Ghostty")
         if p.returncode != 0:
@@ -4789,7 +4824,12 @@ class MacOSPlatform(JsonlShimMixin):
                 or (osa_to := step_timeout(cap_sec, eff_dl, min_sec=0.2)) is None
             ):
                 return "aborted"
-            p = self._run_osascript(["-e", _GHOSTTY_INPUT_SCRIPT, "--", orig_surface, text], timeout=osa_to)
+            p = self._run_osascript(
+                ["-e", _GHOSTTY_INPUT_SCRIPT, "--", orig_surface],
+                language="JavaScript",
+                input_text=text,
+                timeout=osa_to,
+            )
             if p is None or p.returncode != 0:
                 return "aborted"
             verdict = (p.stdout or "").strip()

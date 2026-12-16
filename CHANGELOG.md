@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Changed
+- **macOS Ghostty direct delivery switched to JXA UTF-8 `stdin`**: Switched both immediate and deferred macOS Ghostty direct injection (`_GHOSTTY_INPUT_SCRIPT`) from AppleScript `argv` arguments to JXA (`osascript -l JavaScript`) reading UTF-8 `stdin`, preventing dictated text from briefly appearing in process command-line arguments or environment variables while preserving all focus/permission guards with no `argv` fallback.
 - **Calibrated `DELIVER_STALL` diagnostic threshold to `600ms`**: Raised the cross-platform `DELIVER_STALL` flag threshold in `diagnose` from `350ms` to `600ms` to eliminate false positives on normal macOS Ghostty direct-delivery tails while retaining sensitivity to genuine delivery stalls.
 
 ## [0.26.0] - 2026-12-16

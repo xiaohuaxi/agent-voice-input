@@ -1020,7 +1020,7 @@ class AppScopeAndGlobalDeliveryTests(unittest.TestCase):
             check: bool = False,
             **kw: object,
         ) -> subprocess.CompletedProcess[object]:
-            del stdin, capture_output, env, timeout, check
+            del capture_output, env, timeout, check
             exe = Path(cmd[0]).name
             empty: object = "" if (text or kw.get("encoding")) else b""
             if exe == "pbcopy":
@@ -1031,8 +1031,14 @@ class AppScopeAndGlobalDeliveryTests(unittest.TestCase):
                 tmux_calls.append(list(cmd))
                 return subprocess.CompletedProcess(cmd, 0, empty, empty)
             if exe == "osascript":
-                script = cmd[2] if len(cmd) > 2 else ""
-                if "on run argv" in script:
+                script = cmd[cmd.index("-e") + 1] if "-e" in cmd and cmd.index("-e") + 1 < len(cmd) else ""
+                if "readUtf8Stdin" in script:
+                    self.assertIn("-l", cmd)
+                    self.assertEqual(cmd[cmd.index("-l") + 1], "JavaScript")
+                    self.assertIsNone(stdin)
+                    self.assertIsInstance(input, str)
+                    if input:
+                        self.assertNotIn(input, cmd)
                     return subprocess.CompletedProcess(cmd, 0, "ok\n", "")
                 if 'keystroke "v"' in script:
                     osa_cmd_v_calls[0] += 1
