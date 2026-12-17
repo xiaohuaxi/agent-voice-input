@@ -47,10 +47,14 @@ from agent_voice_input.refiner import create_refiner  # noqa: E402
 from agent_voice_input.refiner_codex_cli import (  # noqa: E402
     _CODEX_CLI_STATES,
     _CODEX_DISABLED_FEATURES,
+    _CODEX_REQUIRED_CONFIG_OVERRIDES,
     _PREWARM_COOLDOWN_SEC,
     CodexCliRefiner,
     CodexRuntimeStatus,
+    _CodexCliWorker,
+    _codex_build_app_server_cmd,
     _codex_child_env,
+    _codex_extract_unknown_config_fields,
     _codex_parse_account,
     _codex_parse_model_catalog,
     _codex_select_final_text,
@@ -71,6 +75,7 @@ FAKE_CODEX_TEMPLATE = textwrap.dedent(
     #!{python}
     import json
     import os
+    import signal
     import subprocess
     import sys
     import time
@@ -165,6 +170,52 @@ FAKE_CODEX_TEMPLATE = textwrap.dedent(
         "env_keys": sorted(os.environ.keys()),
     }})
 
+    if cfg.get("always_reject_config_field"):
+        fld = str(cfg["always_reject_config_field"])
+        sys.stderr.write(
+            f"Error: unknown configuration field `{{fld}}` for -c/--config. "
+            "Use a dedicated flag or set the key in config.toml.\\n"
+        )
+        sys.stderr.flush()
+        sys.exit(1)
+
+    if cfg.get("reject_stderr_lines"):
+        for ln in cfg["reject_stderr_lines"]:
+            sys.stderr.write(str(ln) + "\\n")
+        sys.stderr.flush()
+        sys.exit(1)
+
+    reject_fields = cfg.get("reject_config_fields") or []
+    if reject_fields:
+        c_values = [argv[i + 1] for i in range(len(argv) - 1) if argv[i] == "-c"]
+        no_bt = bool(cfg.get("reject_config_no_backticks"))
+        eof_delay = float(cfg.get("early_eof_delay_sec") or 0.0)
+        eof_hang = float(cfg.get("early_eof_hang_sec") or 0.0)
+        for fld in reject_fields:
+            prefix = f"{{fld}}="
+            if any(v.startswith(prefix) for v in c_values):
+                tok = fld if no_bt else f"`{{fld}}`"
+                err_line = (
+                    f"Error: unknown configuration field {{tok}} for -c/--config. "
+                    "Use a dedicated flag or set the key in config.toml.\\n"
+                )
+                if eof_hang > 0:
+                    sys.stderr.write(err_line)
+                    sys.stderr.flush()
+                    sys.stdout.flush()
+                    os.close(sys.stdout.fileno())
+                    time.sleep(eof_hang)
+                    sys.exit(0)
+                if eof_delay > 0:
+                    sys.stdout.flush()
+                    os.close(sys.stdout.fileno())
+                    time.sleep(eof_delay)
+                sys.stderr.write(err_line)
+                sys.stderr.flush()
+                if cfg.get("reject_exit_with_sigterm"):
+                    os.kill(os.getpid(), signal.SIGTERM)
+                sys.exit(1)
+
     active_turn = {{"tid": "", "turn_id": "", "waiting": False}}
 
     def _default_models():
@@ -247,6 +298,10 @@ FAKE_CODEX_TEMPLATE = textwrap.dedent(
         elif method == "initialized":
             continue
         elif method == "account/read":
+            if cfg.get("post_init_exit_stderr"):
+                sys.stderr.write(str(cfg["post_init_exit_stderr"]) + "\\n")
+                sys.stderr.flush()
+                sys.exit(1)
             if isinstance(cfg.get("account_rpc_error"), dict):
                 _send({{"jsonrpc": "2.0", "id": mid, "error": cfg["account_rpc_error"]}})
                 continue
@@ -5465,6 +5520,535 @@ class TestPipelineSnapshot(unittest.TestCase):
             ) as mock_fallback:
                 doctor_mod._doctor_check_refiner(st)
             self.assertEqual(mock_fallback.call_count, 1)
+
+
+class TestCodexCliConfigOverrideResilience(unittest.TestCase):
+    """Tests for 0.178.0 `-c` compatibility, optional feature auto-pruning, and fail-closed core keys."""
+
+    def test_default_cmd_omits_pets_and_separates_required_vs_optional(self) -> None:
+        self.assertNotIn("pets", _CODEX_DISABLED_FEATURES)
+        self.assertEqual(len(_CODEX_REQUIRED_CONFIG_OVERRIDES), 16)
+        self.assertEqual(_CODEX_DISABLED_FEATURES, ("sleep_tool", "goals", "tool_suggest"))
+
+        mandatory_security_features = (
+            "hooks",
+            "plugins",
+            "apps",
+            "shell_tool",
+            "shell_snapshot",
+            "view_image",
+            "image_generation",
+            "browser_use",
+            "computer_use",
+        )
+        for sec_feat in mandatory_security_features:
+            self.assertNotIn(sec_feat, _CODEX_DISABLED_FEATURES)
+            self.assertIn(f"features.{sec_feat}=false", _CODEX_REQUIRED_CONFIG_OVERRIDES)
+
+        cmd = _codex_build_app_server_cmd("/usr/bin/codex")
+        self.assertNotIn("features.pets=false", cmd)
+        c_vals = [cmd[i + 1] for i in range(len(cmd) - 1) if cmd[i] == "-c"]
+        for req in _CODEX_REQUIRED_CONFIG_OVERRIDES:
+            self.assertIn(req, c_vals)
+        for feat in _CODEX_DISABLED_FEATURES:
+            self.assertIn(f"features.{feat}=false", c_vals)
+
+        # Attempting to prune mandatory security/side-effect features has zero effect; optional flags are pruned.
+        pruned_cmd = _codex_build_app_server_cmd(
+            "/usr/bin/codex",
+            pruned_features={
+                "hooks",
+                "shell_snapshot",
+                "view_image",
+                "image_generation",
+                "goals",
+                "tool_suggest",
+            },
+        )
+        pruned_c_vals = [
+            pruned_cmd[i + 1] for i in range(len(pruned_cmd) - 1) if pruned_cmd[i] == "-c"
+        ]
+        for req in _CODEX_REQUIRED_CONFIG_OVERRIDES:
+            self.assertIn(req, pruned_c_vals)
+        self.assertNotIn("features.goals=false", pruned_c_vals)
+        self.assertNotIn("features.tool_suggest=false", pruned_c_vals)
+        self.assertIn("features.sleep_tool=false", pruned_c_vals)
+        self.assertIn("features.hooks=false", pruned_c_vals)
+        self.assertIn("features.shell_snapshot=false", pruned_c_vals)
+        self.assertIn("features.view_image=false", pruned_c_vals)
+        self.assertIn("features.image_generation=false", pruned_c_vals)
+
+        self.assertEqual(_codex_extract_unknown_config_fields(""), ())
+        self.assertEqual(
+            _codex_extract_unknown_config_fields(
+                "Error: unknown configuration field `features.pets` for -c/--config. "
+                "Use a dedicated flag or set the key in config.toml.\n"
+            ),
+            ("features.pets",),
+        )
+        self.assertEqual(
+            _codex_extract_unknown_config_fields(
+                "Error: unknown configuration field features.goals for -c/--config\n"
+                "Error: unknown configuration field 'features.goals' for -c/--config\n"
+                'Error: unknown configuration field "model_provider" in -c/--config override.\n'
+            ),
+            ("features.goals", "model_provider"),
+        )
+        # Non-`-c/--config` warnings, malformed/truncated suffixes, and unclosed/mismatched quotes must not match.
+        for bad_line in (
+            "WARN unknown configuration field `features.hooks` in config.toml",
+            'Error: unknown configuration field "model_provider"',
+            "Error: unknown configuration field `features.goals/obsolete` for -c/--config.",
+            "Error: unknown configuration field features.goals/obsolete for -c/--config.",
+            "Error: unknown configuration field features.goals:bad for -c/--config.",
+            "Error: unknown configuration field `features.goals for -c/--config.",
+            "Error: unknown configuration field `features.goals",
+            "Error: unknown configuration field `features.goals' for -c/--config.",
+            "Error: unknown configuration field `features.goals` for -c/--config-other.",
+        ):
+            self.assertEqual(_codex_extract_unknown_config_fields(bad_line), (), bad_line)
+
+    def test_required_security_features_rejected_fail_closed_without_retry(self) -> None:
+        for req_field in (
+            "features.hooks",
+            "features.shell_snapshot",
+            "features.view_image",
+            "features.image_generation",
+        ):
+            with self.subTest(req_field=req_field), tempfile.TemporaryDirectory() as td:
+                td_path = Path(td)
+                fake_bin, _cfg_path, log_path = _make_fake_codex(
+                    td_path,
+                    {"reject_config_fields": [req_field]},
+                )
+                env = {"HOME": str(td_path), "PATH": "", "CODEX_BIN": str(fake_bin)}
+                cfg = Config(refiner=RefinerConfig(provider="codex-cli", max_retries=2))
+                ref = CodexCliRefiner(cfg, env=env, runtime_dir=td_path / "rt")
+                try:
+                    res = ref.refine(f"{req_field} draft", session_key=f"sess-{req_field}")
+                    self.assertEqual(res.used_fallback, "asr_draft")
+                    self.assertIn(req_field, res.warning)
+                    rt = ref.runtime_status()
+                    self.assertIsNotNone(rt)
+                    assert rt is not None
+                    self.assertFalse(rt.ready)
+                    self.assertEqual(rt.state, "error")
+                    self.assertEqual(rt.status_category, "config_error")
+                    spawns = [e for e in _read_log(log_path) if e["event"] == "spawn"]
+                    self.assertEqual(len(spawns), 1)
+                    self.assertEqual(ref._get_pruned_disabled_features(str(fake_bin)), frozenset())
+                finally:
+                    ref.close()
+
+    def test_malformed_or_non_cli_config_stderr_never_prunes_or_caches(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            fake_bin, _cfg_path, log_path = _make_fake_codex(
+                td_path,
+                {
+                    "reject_stderr_lines": [
+                        "WARN unknown configuration field `features.hooks` in config.toml",
+                        "Error: unknown configuration field `features.goals/obsolete` for -c/--config.",
+                        "Error: unknown configuration field `features.goals",
+                    ]
+                },
+            )
+            env = {"HOME": str(td_path), "PATH": "", "CODEX_BIN": str(fake_bin)}
+            cfg = Config(refiner=RefinerConfig(provider="codex-cli", max_retries=0))
+            ref = CodexCliRefiner(cfg, env=env, runtime_dir=td_path / "rt")
+            try:
+                res = ref.refine("malformed stderr draft", session_key="sess-malformed")
+                self.assertEqual(res.used_fallback, "asr_draft")
+                spawns = [e for e in _read_log(log_path) if e["event"] == "spawn"]
+                self.assertEqual(len(spawns), 1)
+                self.assertEqual(ref._get_pruned_disabled_features(str(fake_bin)), frozenset())
+                self.assertIsNone(ref.runtime_status())
+            finally:
+                ref.close()
+
+    def test_undrained_stderr_never_triggers_optional_pruning(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            fake_bin, _cfg_path, log_path = _make_fake_codex(
+                td_path,
+                {"reject_config_fields": ["features.goals"]},
+            )
+            env = {"HOME": str(td_path), "PATH": "", "CODEX_BIN": str(fake_bin)}
+            cfg = Config(refiner=RefinerConfig(provider="codex-cli", max_retries=0))
+            ref = CodexCliRefiner(cfg, env=env, runtime_dir=td_path / "rt")
+            try:
+                with mock.patch.object(
+                    _CodexCliWorker,
+                    "get_unknown_config_fields",
+                    return_value=(("features.goals",), False),
+                ):
+                    res = ref.refine("undrained stderr draft", session_key="sess-undrained")
+                self.assertEqual(res.used_fallback, "asr_draft")
+                spawns = [e for e in _read_log(log_path) if e["event"] == "spawn"]
+                self.assertEqual(len(spawns), 1)
+                self.assertEqual(ref._get_pruned_disabled_features(str(fake_bin)), frozenset())
+            finally:
+                ref.close()
+
+    def test_long_stderr_over_200_lines_preserves_early_required_rejection(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            stderr_lines = [
+                "Error: unknown configuration field `notify` for -c/--config.",
+                *(f"WARN startup diagnostic noise line {idx}" for idx in range(205)),
+                "Error: unknown configuration field `features.goals` for -c/--config.",
+            ]
+            fake_bin, _cfg_path, log_path = _make_fake_codex(
+                td_path,
+                {"reject_stderr_lines": stderr_lines},
+            )
+            env = {"HOME": str(td_path), "PATH": "", "CODEX_BIN": str(fake_bin)}
+            cfg = Config(refiner=RefinerConfig(provider="codex-cli", max_retries=2))
+            ref = CodexCliRefiner(cfg, env=env, runtime_dir=td_path / "rt")
+            try:
+                res = ref.refine("long stderr draft", session_key="sess-long-stderr")
+                self.assertEqual(res.used_fallback, "asr_draft")
+                self.assertIn("notify", res.warning)
+                rt = ref.runtime_status()
+                self.assertIsNotNone(rt)
+                assert rt is not None
+                self.assertEqual(rt.status_category, "config_error")
+                spawns = [e for e in _read_log(log_path) if e["event"] == "spawn"]
+                self.assertEqual(len(spawns), 1)
+                self.assertEqual(ref._get_pruned_disabled_features(str(fake_bin)), frozenset())
+            finally:
+                ref.close()
+
+    def test_pre_init_early_eof_with_delayed_nonzero_exit_recovers_optional_feature(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            fake_bin, _cfg_path, log_path = _make_fake_codex(
+                td_path,
+                {
+                    "reject_config_fields": ["features.goals"],
+                    "early_eof_delay_sec": 0.45,
+                },
+            )
+            env = {"HOME": str(td_path), "PATH": "", "CODEX_BIN": str(fake_bin)}
+            cfg = Config(refiner=RefinerConfig(provider="codex-cli", max_retries=0))
+            ref = CodexCliRefiner(cfg, env=env, runtime_dir=td_path / "rt")
+            try:
+                with self.assertLogs("agent_voice_input.refiner_codex_cli", level="WARNING") as cm:
+                    res = ref.refine("delayed eof draft", session_key="sess-delayed-eof")
+                self.assertEqual(res.used_fallback, "")
+                self.assertEqual(res.text, "Cleaned reply 1.")
+                self.assertIn("features.goals", "\n".join(cm.output))
+                spawns = [e for e in _read_log(log_path) if e["event"] == "spawn"]
+                self.assertEqual(len(spawns), 2)
+                self.assertIn("features.goals=false", spawns[0]["argv"])
+                self.assertNotIn("features.goals=false", spawns[1]["argv"])
+                self.assertEqual(ref._get_pruned_disabled_features(str(fake_bin)), frozenset({"goals"}))
+            finally:
+                ref.close()
+
+    def test_early_eof_hanging_process_killed_by_stop_never_prunes_or_caches(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            fake_bin, _cfg_path, log_path = _make_fake_codex(
+                td_path,
+                {
+                    "reject_config_fields": ["features.goals"],
+                    "early_eof_hang_sec": 10.0,
+                },
+            )
+            env = {"HOME": str(td_path), "PATH": "", "CODEX_BIN": str(fake_bin)}
+            cfg = Config(refiner=RefinerConfig(provider="codex-cli", max_retries=0))
+            ref = CodexCliRefiner(cfg, env=env, runtime_dir=td_path / "rt")
+            try:
+                res = ref.refine("hanging eof draft", session_key="sess-hang-eof")
+                self.assertEqual(res.used_fallback, "asr_draft")
+                spawns = [e for e in _read_log(log_path) if e["event"] == "spawn"]
+                self.assertEqual(len(spawns), 1)
+                self.assertEqual(ref._get_pruned_disabled_features(str(fake_bin)), frozenset())
+                self.assertIsNone(ref.runtime_status())
+            finally:
+                ref.close()
+
+    def test_signal_exit_short_budget_and_cleanup_cancel_never_pollute_pruned_cache(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+
+            # 1. Natural termination by signal (returncode < 0) must not prune or cache.
+            dir_sig = td_path / "sig"
+            dir_sig.mkdir()
+            fake_sig, _cfg_sig, log_sig = _make_fake_codex(
+                dir_sig,
+                {
+                    "reject_config_fields": ["features.goals"],
+                    "reject_exit_with_sigterm": True,
+                },
+            )
+            env_sig = {"HOME": str(td_path), "PATH": "", "CODEX_BIN": str(fake_sig)}
+            cfg_sig = Config(refiner=RefinerConfig(provider="codex-cli", max_retries=0))
+            ref_sig = CodexCliRefiner(cfg_sig, env=env_sig, runtime_dir=td_path / "rt-sig")
+            try:
+                res_sig = ref_sig.refine("sigterm draft", session_key="sess-sig")
+                self.assertEqual(res_sig.used_fallback, "asr_draft")
+                self.assertEqual(len([e for e in _read_log(log_sig) if e["event"] == "spawn"]), 1)
+                self.assertEqual(ref_sig._get_pruned_disabled_features(str(fake_sig)), frozenset())
+            finally:
+                ref_sig.close()
+
+            # 2. Short request budget: natural-exit wait runs out before child exits -> stop() kills child -> no cache.
+            dir_short = td_path / "short"
+            dir_short.mkdir()
+            fake_short, _cfg_short, log_short = _make_fake_codex(
+                dir_short,
+                {
+                    "reject_config_fields": ["features.goals"],
+                    "early_eof_delay_sec": 1.5,
+                },
+            )
+            env_short = {"HOME": str(td_path), "PATH": "", "CODEX_BIN": str(fake_short)}
+            cfg_short = Config(
+                refiner=RefinerConfig(provider="codex-cli", max_retries=0, timeout_sec=0.55)
+            )
+            ref_short = CodexCliRefiner(cfg_short, env=env_short, runtime_dir=td_path / "rt-short")
+            try:
+                res_short = ref_short.refine("short budget draft", session_key="sess-short")
+                self.assertEqual(res_short.used_fallback, "asr_draft")
+                self.assertEqual(len([e for e in _read_log(log_short) if e["event"] == "spawn"]), 1)
+                self.assertEqual(ref_short._get_pruned_disabled_features(str(fake_short)), frozenset())
+            finally:
+                ref_short.close()
+
+            # 3. Cancellation arriving during worker.stop() cleanup must raise cancelled and never cache.
+            dir_cancel = td_path / "cancel"
+            dir_cancel.mkdir()
+            fake_cancel, _cfg_cancel, log_cancel = _make_fake_codex(
+                dir_cancel,
+                {"reject_config_fields": ["features.goals"]},
+            )
+            env_cancel = {"HOME": str(td_path), "PATH": "", "CODEX_BIN": str(fake_cancel)}
+            cfg_cancel = Config(refiner=RefinerConfig(provider="codex-cli", max_retries=0))
+            ref_cancel = CodexCliRefiner(cfg_cancel, env=env_cancel, runtime_dir=td_path / "rt-cancel")
+            token = CancelToken()
+            orig_stop = _CodexCliWorker.stop
+
+            def _stop_and_cancel(worker_self: _CodexCliWorker, *, fast: bool = False) -> None:
+                orig_stop(worker_self, fast=fast)
+                token.cancel("user_cancel")
+
+            try:
+                with mock.patch.object(_CodexCliWorker, "stop", autospec=True, side_effect=_stop_and_cancel):
+                    res_cancel = ref_cancel.refine(
+                        "cleanup cancel draft",
+                        session_key="sess-cancel",
+                        cancel_token=token,
+                    )
+                self.assertEqual(res_cancel.used_fallback, "user_cancel")
+                self.assertEqual(len([e for e in _read_log(log_cancel) if e["event"] == "spawn"]), 1)
+                self.assertEqual(ref_cancel._get_pruned_disabled_features(str(fake_cancel)), frozenset())
+            finally:
+                ref_cancel.close()
+
+    def test_post_init_exit_never_prunes_and_cache_isolated_per_codex_bin(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            dir_post = td_path / "post_init"
+            dir_post.mkdir()
+            fake_post, _cfg_p, log_p = _make_fake_codex(
+                dir_post,
+                {
+                    "post_init_exit_stderr": (
+                        "Error: unknown configuration field `features.goals` for -c/--config."
+                    )
+                },
+            )
+            env_post = {"HOME": str(td_path), "PATH": "", "CODEX_BIN": str(fake_post)}
+            cfg = Config(refiner=RefinerConfig(provider="codex-cli", max_retries=0))
+            ref_post = CodexCliRefiner(cfg, env=env_post, runtime_dir=td_path / "rt-post")
+            try:
+                res = ref_post.refine("post init draft", session_key="sess-post")
+                self.assertEqual(res.used_fallback, "asr_draft")
+                spawns = [e for e in _read_log(log_p) if e["event"] == "spawn"]
+                self.assertEqual(len(spawns), 1)
+                self.assertEqual(ref_post._get_pruned_disabled_features(str(fake_post)), frozenset())
+            finally:
+                ref_post.close()
+
+            # Distinct codex_bin paths keep isolated pruned-feature caches on the same refiner instance.
+            dir_a = td_path / "bin_a"
+            dir_b = td_path / "bin_b"
+            dir_a.mkdir()
+            dir_b.mkdir()
+            fake_a, _cfg_a, log_a = _make_fake_codex(
+                dir_a,
+                {"reject_config_fields": ["features.goals"]},
+            )
+            fake_b, _cfg_b, log_b = _make_fake_codex(dir_b, {})
+            shared_env = {"HOME": str(td_path), "PATH": "", "CODEX_BIN": str(fake_a)}
+            ref_iso = CodexCliRefiner(cfg, env=shared_env, runtime_dir=td_path / "rt-iso")
+            try:
+                with self.assertLogs("agent_voice_input.refiner_codex_cli", level="WARNING"):
+                    res_a = ref_iso.refine("draft a", session_key="sess-a")
+                self.assertEqual(res_a.used_fallback, "")
+                self.assertEqual(ref_iso._get_pruned_disabled_features(str(fake_a)), frozenset({"goals"}))
+                self.assertEqual(ref_iso._get_pruned_disabled_features(str(fake_b)), frozenset())
+
+                shared_env["CODEX_BIN"] = str(fake_b)
+                res_b = ref_iso.refine("draft b", session_key="sess-b")
+                self.assertEqual(res_b.used_fallback, "")
+                spawns_a = [e for e in _read_log(log_a) if e["event"] == "spawn"]
+                spawns_b = [e for e in _read_log(log_b) if e["event"] == "spawn"]
+                self.assertEqual(len(spawns_a), 2)
+                self.assertEqual(len(spawns_b), 1)
+                self.assertIn("features.goals=false", spawns_b[0]["argv"])
+            finally:
+                ref_iso.close()
+
+    def test_unknown_optional_features_auto_pruned_cached_and_warned(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            fake_bin, _cfg_path, log_path = _make_fake_codex(
+                td_path,
+                {"reject_config_fields": ["features.goals", "features.tool_suggest"]},
+            )
+            env = {"HOME": str(td_path), "PATH": "", "CODEX_BIN": str(fake_bin)}
+            cfg = Config(refiner=RefinerConfig(provider="codex-cli", max_retries=0))
+            ref = CodexCliRefiner(cfg, env=env, runtime_dir=td_path / "rt")
+            try:
+                with self.assertLogs("agent_voice_input.refiner_codex_cli", level="WARNING") as cm:
+                    res1 = ref.refine("first draft", session_key="sess-prune")
+                self.assertEqual(res1.used_fallback, "")
+                self.assertEqual(res1.text, "Cleaned reply 1.")
+                warn_text = "\n".join(cm.output)
+                self.assertIn("features.goals", warn_text)
+                self.assertIn("features.tool_suggest", warn_text)
+
+                spawns_after_first = [e for e in _read_log(log_path) if e["event"] == "spawn"]
+                self.assertEqual(len(spawns_after_first), 3)
+                for ev in spawns_after_first:
+                    self.assertNotIn("features.pets=false", ev["argv"])
+                    for req in _CODEX_REQUIRED_CONFIG_OVERRIDES:
+                        self.assertIn(req, ev["argv"])
+                self.assertIn("features.goals=false", spawns_after_first[0]["argv"])
+                self.assertNotIn("features.goals=false", spawns_after_first[1]["argv"])
+                self.assertIn("features.tool_suggest=false", spawns_after_first[1]["argv"])
+                self.assertNotIn("features.goals=false", spawns_after_first[2]["argv"])
+                self.assertNotIn("features.tool_suggest=false", spawns_after_first[2]["argv"])
+
+                # Evict worker and run again: cached pruned set avoids re-hitting rejected flags.
+                self.assertEqual(ref.evict_connections(), 1)
+                res2 = ref.refine("second draft", session_key="sess-prune-2")
+                self.assertEqual(res2.used_fallback, "")
+                spawns_after_second = [e for e in _read_log(log_path) if e["event"] == "spawn"]
+                self.assertEqual(len(spawns_after_second), 4)
+                self.assertNotIn("features.goals=false", spawns_after_second[3]["argv"])
+                self.assertNotIn("features.tool_suggest=false", spawns_after_second[3]["argv"])
+            finally:
+                ref.close()
+
+    def test_unknown_required_config_key_fails_closed_without_retry(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            fake_bin, _cfg_path, log_path = _make_fake_codex(
+                td_path,
+                {"reject_config_fields": ["model_provider"]},
+            )
+            env = {"HOME": str(td_path), "PATH": "", "CODEX_BIN": str(fake_bin)}
+            cfg = Config(refiner=RefinerConfig(provider="codex-cli", max_retries=2))
+            ref = CodexCliRefiner(cfg, env=env, runtime_dir=td_path / "rt")
+            try:
+                res = ref.refine("hello draft", session_key="sess-req")
+                self.assertEqual(res.used_fallback, "asr_draft")
+                self.assertIn("model_provider", res.warning)
+                rt = ref.runtime_status()
+                self.assertIsNotNone(rt)
+                assert rt is not None
+                self.assertFalse(rt.ready)
+                self.assertEqual(rt.state, "error")
+                self.assertEqual(rt.status_category, "config_error")
+                spawns = [e for e in _read_log(log_path) if e["event"] == "spawn"]
+                self.assertEqual(len(spawns), 1)
+
+                status, _ms_val, detail = ref.probe_ping(timeout_sec=5.0)
+                self.assertEqual(status, "FAIL")
+                self.assertIn("model_provider", detail)
+                spawns2 = [e for e in _read_log(log_path) if e["event"] == "spawn"]
+                self.assertEqual(len(spawns2), 2)
+            finally:
+                ref.close()
+
+    def test_bounded_retry_fails_closed_if_pruned_feature_repeats(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            fake_bin, _cfg_path, log_path = _make_fake_codex(
+                td_path,
+                {"always_reject_config_field": "features.goals"},
+            )
+            env = {"HOME": str(td_path), "PATH": "", "CODEX_BIN": str(fake_bin)}
+            cfg = Config(refiner=RefinerConfig(provider="codex-cli", max_retries=2))
+            ref = CodexCliRefiner(cfg, env=env, runtime_dir=td_path / "rt")
+            try:
+                with self.assertLogs("agent_voice_input.refiner_codex_cli", level="WARNING"):
+                    res = ref.refine("bounded draft", session_key="sess-bound")
+                self.assertEqual(res.used_fallback, "asr_draft")
+                self.assertIn("features.goals", res.warning)
+                spawns = [e for e in _read_log(log_path) if e["event"] == "spawn"]
+                # Spawn 1 passes features.goals=false -> prunes; Spawn 2 omits it -> still rejected -> fail-closed!
+                self.assertEqual(len(spawns), 2)
+                self.assertIn("features.goals=false", spawns[0]["argv"])
+                self.assertNotIn("features.goals=false", spawns[1]["argv"])
+            finally:
+                ref.close()
+
+    def test_mixed_required_and_optional_rejection_fails_closed_immediately(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            fake_bin, _cfg_path, log_path = _make_fake_codex(
+                td_path,
+                {
+                    "reject_stderr_lines": [
+                        "Error: unknown configuration field `features.goals` for -c/--config.",
+                        "Error: unknown configuration field `notify` for -c/--config.",
+                    ]
+                },
+            )
+            env = {"HOME": str(td_path), "PATH": "", "CODEX_BIN": str(fake_bin)}
+            cfg = Config(refiner=RefinerConfig(provider="codex-cli", max_retries=2))
+            ref = CodexCliRefiner(cfg, env=env, runtime_dir=td_path / "rt")
+            try:
+                res = ref.refine("mixed draft", session_key="sess-mixed")
+                self.assertEqual(res.used_fallback, "asr_draft")
+                self.assertIn("notify", res.warning)
+                spawns = [e for e in _read_log(log_path) if e["event"] == "spawn"]
+                self.assertEqual(len(spawns), 1)
+            finally:
+                ref.close()
+
+    def test_probe_ping_non_reusable_prunes_optional_feature_and_caches(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            fake_bin, _cfg_path, log_path = _make_fake_codex(
+                td_path,
+                {
+                    "reject_config_fields": ["features.goals"],
+                    "reject_config_no_backticks": True,
+                },
+            )
+            env = {"HOME": str(td_path), "PATH": "", "CODEX_BIN": str(fake_bin)}
+            cfg = Config(refiner=RefinerConfig(provider="codex-cli"))
+            ref = CodexCliRefiner(cfg, env=env, runtime_dir=td_path / "rt")
+            try:
+                with self.assertLogs("agent_voice_input.refiner_codex_cli", level="WARNING"):
+                    status1, _ms1, detail1 = ref.probe_ping(timeout_sec=5.0)
+                self.assertEqual(status1, "OK", detail1)
+                spawns1 = [e for e in _read_log(log_path) if e["event"] == "spawn"]
+                self.assertEqual(len(spawns1), 2)
+
+                status2, _ms2, detail2 = ref.probe_ping(timeout_sec=5.0)
+                self.assertEqual(status2, "OK", detail2)
+                spawns2 = [e for e in _read_log(log_path) if e["event"] == "spawn"]
+                self.assertEqual(len(spawns2), 3)
+                self.assertNotIn("features.goals=false", spawns2[2]["argv"])
+            finally:
+                ref.close()
 
 
 if __name__ == "__main__":

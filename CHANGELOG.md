@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- **`codex-cli 0.178.0` `codex app-server` startup compatibility (`features.pets` removal & resilient optional feature pruning)**: Removed `-c features.pets=false` from `CodexCliRefiner`'s `codex app-server` launch arguments (rejected in `codex-cli 0.178.0` with `unknown configuration field \`features.pets\` for -c/--config`) and split launch `-c` overrides by security boundary into 16 mandatory overrides (`_CODEX_REQUIRED_CONFIG_OVERRIDES`, covering core provider/workspace/policy keys plus `features.hooks`, `features.plugins`, `features.apps`, `features.shell_tool`, `features.shell_snapshot`, `features.view_image`, `features.image_generation`, `features.browser_use`, and `features.computer_use`) vs. 3 optional non-core `-c features.<name>=false` suppressions (`_CODEX_DISABLED_FEATURES`: `sleep_tool`, `goals`, `tool_suggest`). `_CodexCliWorker` now streams `-c/--config`-attributed `unknown configuration field` diagnostics line-by-line independent of the 200-line stderr ring buffer and waits boundedly for natural exit before invoking `stop()` across pre-`initialize` `exit` and `no_result` EOF failures: only uncancelled natural positive non-zero exits (`natural_rc > 0` recorded before `stop()`, excluding timeout-killed, signal-terminated, or cancelled stops) with drained stderr trigger pruning of active optional keys into a per-binary cache with a warning log and bounded startup retry, while mandatory or unrecognized keys fail closed immediately (`source="config"`, non-retryable).
+
 ## [0.26.3] - 2026-12-17
 
 ### Changed

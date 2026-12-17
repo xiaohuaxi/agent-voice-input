@@ -17,7 +17,7 @@ import signal
 import subprocess
 import threading
 import time
-from typing import Any, Callable, Mapping, Sequence
+from typing import Any, Callable, Collection, Mapping, Sequence
 
 from . import __version__
 from .cancel import CancelToken, combine_cancel_check as _combine_cancel_check
@@ -75,20 +75,53 @@ _CODEX_GENERAL_GLOBAL_THREAD_KEY: str = "avi-general:global"
 _CODEX_IMPLICIT_MODEL_CANDIDATES: tuple[str, ...] = ("gpt-6.1-terra", "gpt-6-luna")
 _CODEX_EFFORT_ORDER: tuple[str, ...] = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
 
+# Mandatory -c overrides (never pruned on startup error; rejection fails closed):
+# - Security & workspace isolation: provider pinning, disabled project docs / web search / notify,
+#   and startup/lifecycle/execution/media feature gates (hooks, plugins, apps, shell_tool,
+#   shell_snapshot, view_image, image_generation, browser_use, computer_use).
+# - Runtime policy: suppress startup update checks and unstable-feature warnings.
+_CODEX_REQUIRED_CONFIG_OVERRIDES: tuple[str, ...] = (
+    # Security & workspace isolation
+    'model_provider="openai"',
+    "project_doc_max_bytes=0",
+    "project_doc_fallback_filenames=[]",
+    'web_search="disabled"',
+    "notify=[]",
+    "features.hooks=false",
+    "features.plugins=false",
+    "features.apps=false",
+    "features.shell_tool=false",
+    "features.shell_snapshot=false",
+    "features.view_image=false",
+    "features.image_generation=false",
+    "features.browser_use=false",
+    "features.computer_use=false",
+    # Runtime policy
+    "check_for_update_on_startup=false",
+    "suppress_unstable_features_warning=true",
+)
+
+# Optional best-effort non-core feature-flag suppressions (`-c features.<name>=false`).
+# Only 3 flags without independent local file, shell, or connector side effects that can be
+# pruned on demand while outer safety gates (`sandbox="read-only"`, `approvalPolicy="never"`,
+# disabled MCPs, `features.shell_tool=false`, and fail-closed event-stream tool interception)
+# remain intact.
 _CODEX_DISABLED_FEATURES: tuple[str, ...] = (
-    "hooks",
-    "plugins",
-    "apps",
-    "shell_tool",
-    "shell_snapshot",
-    "view_image",
-    "image_generation",
     "sleep_tool",
-    "browser_use",
-    "computer_use",
     "goals",
-    "pets",
     "tool_suggest",
+)
+_CODEX_DISABLED_FEATURES_SET: frozenset[str] = frozenset(_CODEX_DISABLED_FEATURES)
+_CODEX_MAX_UNKNOWN_CONFIG_FIELDS: int = 64
+_CODEX_UNKNOWN_CONFIG_FIELD_RE = re.compile(
+    r"\bunknown\s+configuration\s+field\s+"
+    r"(?:"
+    r"(?P<quote>[`'\"])(?P<qfield>[A-Za-z0-9_.-]+)(?P=quote)"
+    r"|(?P<bfield>[A-Za-z0-9_.-]+)"
+    r")"
+    r"\s+(?:for|in)\s+-c/--config(?:\s+override)?"
+    r"(?=$|[\s.,;:!?)])",
+    re.IGNORECASE,
 )
 
 _CODEX_OPT_OUT_NOTIFICATIONS: tuple[str, ...] = (
@@ -229,31 +262,34 @@ def _codex_child_env(env: Mapping[str, str]) -> dict[str, str]:
     return out
 
 
-def _codex_build_app_server_cmd(codex_bin: str) -> list[str]:
+def _codex_build_app_server_cmd(
+    codex_bin: str,
+    *,
+    pruned_features: Collection[str] = (),
+) -> list[str]:
     """Build ``codex app-server`` launch command (no ``service_tier`` override, no ``--strict-config``)."""
-    cmd = [
-        codex_bin,
-        "app-server",
-        "--listen",
-        "stdio://",
-        "-c",
-        'model_provider="openai"',
-        "-c",
-        "project_doc_max_bytes=0",
-        "-c",
-        "project_doc_fallback_filenames=[]",
-        "-c",
-        "check_for_update_on_startup=false",
-        "-c",
-        "suppress_unstable_features_warning=true",
-        "-c",
-        'web_search="disabled"',
-        "-c",
-        "notify=[]",
-    ]
+    cmd = [codex_bin, "app-server", "--listen", "stdio://"]
+    for override in _CODEX_REQUIRED_CONFIG_OVERRIDES:
+        cmd.extend(("-c", override))
+    pruned = frozenset(pruned_features) if pruned_features else frozenset()
     for feat in _CODEX_DISABLED_FEATURES:
-        cmd.extend(("-c", f"features.{feat}=false"))
+        if feat not in pruned:
+            cmd.extend(("-c", f"features.{feat}=false"))
     return cmd
+
+
+def _codex_extract_unknown_config_fields(stderr_text: str) -> tuple[str, ...]:
+    """Extract unique field names from ``codex`` ``unknown configuration field <key> for -c/--config`` stderr."""
+    if not stderr_text:
+        return ()
+    found: list[str] = []
+    seen: set[str] = set()
+    for match in _CODEX_UNKNOWN_CONFIG_FIELD_RE.finditer(stderr_text):
+        field = match.group("qfield") or match.group("bfield") or ""
+        if field not in seen:
+            seen.add(field)
+            found.append(field)
+    return tuple(found)
 
 
 def _codex_close_pipes(proc: subprocess.Popen[str]) -> None:
@@ -942,17 +978,22 @@ class _CodexCliWorker:
         proc: subprocess.Popen[str],
         epoch: int,
         on_stopped: Callable[[subprocess.Popen[str]], None],
+        active_disabled_features: frozenset[str] = _CODEX_DISABLED_FEATURES_SET,
     ) -> None:
         assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
         self.codex_bin = codex_bin
         self.empty_dir = empty_dir
         self.proc = proc
         self.epoch = epoch
+        self.active_disabled_features = active_disabled_features
         self.stdin_fd = proc.stdin.fileno()
         os.set_blocking(self.stdin_fd, False)
         self.events: queue.Queue[tuple[str, Any]] = queue.Queue()
         self.stderr_lines: list[str] = []
         self.stderr_lock = threading.Lock()
+        self._unknown_config_fields: list[str] = []
+        self._unknown_config_fields_seen: set[str] = set()
+        self._stderr_drained: bool = False
         self.next_req_id = 1
         self.threads_created = 0
         self.handshake_done = False
@@ -987,15 +1028,28 @@ class _CodexCliWorker:
 
     def _stderr_reader(self) -> None:
         assert self.proc.stderr is not None
+        drained = False
         try:
             for line in self.proc.stderr:
+                fields = _codex_extract_unknown_config_fields(line)
                 with self.stderr_lock:
                     self.stderr_lines.append(line)
                     if len(self.stderr_lines) > 200:
                         del self.stderr_lines[:100]
+                    for field in fields:
+                        if (
+                            field not in self._unknown_config_fields_seen
+                            and len(self._unknown_config_fields) < _CODEX_MAX_UNKNOWN_CONFIG_FIELDS
+                        ):
+                            self._unknown_config_fields_seen.add(field)
+                            self._unknown_config_fields.append(field)
+            drained = True
         except (OSError, ValueError):
             pass
         finally:
+            if drained:
+                with self.stderr_lock:
+                    self._stderr_drained = True
             try:
                 self.proc.stderr.close()
             except OSError:
@@ -1007,6 +1061,11 @@ class _CodexCliWorker:
     def clear_stderr(self) -> None:
         with self.stderr_lock:
             self.stderr_lines.clear()
+
+    def get_unknown_config_fields(self) -> tuple[tuple[str, ...], bool]:
+        """Return ``(unknown_fields, stderr_drained)`` collected from stderr."""
+        with self.stderr_lock:
+            return tuple(self._unknown_config_fields), self._stderr_drained
 
     def drain_idle_events(self) -> bool:
         """Drop stale idle messages; return False if worker hit EOF or was closed."""
@@ -1243,6 +1302,7 @@ class CodexCliRefiner(BaseRefiner):
         self._prewarm_retry_after: float = 0.0
         self._runtime_status: CodexRuntimeStatus | None = None
         self._missing_cli_seq: int = 0
+        self._pruned_disabled_features: dict[str, set[str]] = {}
 
     def _record_runtime_status(
         self,
@@ -1338,8 +1398,31 @@ class CodexCliRefiner(BaseRefiner):
             ]
             return matched
 
-    def _spawn_worker(self, *, codex_bin: str, empty_dir: Path) -> _CodexCliWorker:
-        cmd = _codex_build_app_server_cmd(codex_bin)
+    def _get_pruned_disabled_features(self, codex_bin: str) -> frozenset[str]:
+        with self._state_lock:
+            return frozenset(self._pruned_disabled_features.get(codex_bin, ()))
+
+    def _record_pruned_disabled_features(
+        self, codex_bin: str, feats: Sequence[str]
+    ) -> tuple[str, ...]:
+        newly_pruned: list[str] = []
+        with self._state_lock:
+            bucket = self._pruned_disabled_features.setdefault(codex_bin, set())
+            for feat in feats:
+                if feat in _CODEX_DISABLED_FEATURES_SET and feat not in bucket:
+                    bucket.add(feat)
+                    newly_pruned.append(feat)
+        return tuple(newly_pruned)
+
+    def _spawn_worker(
+        self,
+        *,
+        codex_bin: str,
+        empty_dir: Path,
+    ) -> _CodexCliWorker:
+        pruned_features = self._get_pruned_disabled_features(codex_bin)
+        active_features = _CODEX_DISABLED_FEATURES_SET - pruned_features
+        cmd = _codex_build_app_server_cmd(codex_bin, pruned_features=pruned_features)
         try:
             proc = subprocess.Popen(
                 cmd,
@@ -1383,6 +1466,7 @@ class CodexCliRefiner(BaseRefiner):
                 proc=proc,
                 epoch=epoch,
                 on_stopped=_on_stopped,
+                active_disabled_features=active_features,
             )
         except BaseException:
             try:
@@ -1672,12 +1756,13 @@ class CodexCliRefiner(BaseRefiner):
                     raise _CodexCliRpcError("codex-cli request cancelled", source="cancelled")
                 if ev_type == "eof":
                     worker.t_out.join(timeout=0.3)
-                    worker.t_err.join(timeout=0.3)
                     try:
                         worker.proc.wait(timeout=0.3)
                     except subprocess.TimeoutExpired:
                         pass
                     rc = worker.proc.returncode
+                    if rc is not None:
+                        worker.t_err.join(timeout=0.3)
                     if rc not in (0, None):
                         raise _CodexCliRpcError(
                             f"codex-cli exited {rc} during {method}", source="exit"
@@ -1719,7 +1804,10 @@ class CodexCliRefiner(BaseRefiner):
             worker.disabled_mcp = disabled_mcp
             return disabled_mcp
 
+        initialize_done = False
+
         def _perform_handshake() -> None:
+            nonlocal initialize_done
             assert worker is not None
             # Step 1: initialize + initialized notification
             _codex_unwrap_rpc(
@@ -1736,6 +1824,7 @@ class CodexCliRefiner(BaseRefiner):
                 ),
                 "initialize",
             )
+            initialize_done = True
             _send_rpc(
                 {"jsonrpc": "2.0", "method": "initialized", "params": {}},
                 step_deadline=min(eff_deadline, time.monotonic() + _CODEX_HANDSHAKE_STEP_TIMEOUT_SEC),
@@ -1785,6 +1874,24 @@ class CodexCliRefiner(BaseRefiner):
             worker.models = _codex_parse_model_catalog(all_items)
             worker.handshake_done = True
 
+        def _bind_abort_hook(target_worker: _CodexCliWorker) -> None:
+            nonlocal abort_hook_id
+            if cancel_token is None:
+                return
+            if abort_hook_id:
+                cancel_token.unregister_abort(abort_hook_id)
+                abort_hook_id = 0
+
+            def _on_abort() -> None:
+                nonlocal emergency_kill
+                if self._closed or not active_turn_id or target_worker.stdin_write_owner is session_write_token:
+                    emergency_kill = True
+                    target_worker.abort()
+                else:
+                    target_worker.wake_cancel(session_write_token)
+
+            abort_hook_id = cancel_token.register_abort(_on_abort)
+
         try:
             init_ms = 0
             reused_worker = False
@@ -1804,31 +1911,104 @@ class CodexCliRefiner(BaseRefiner):
                 elif cand is not None:
                     self._discard_worker(cand, fast=True)
 
-            if worker is None:
-                worker = self._spawn_worker(codex_bin=codex_bin, empty_dir=empty_dir)
-                if use_reusable:
-                    with self._state_lock:
-                        if self._closed:
-                            emergency_kill = True
-                            raise _CodexCliRpcError("codex-cli refiner closed", source="cancelled")
-                        self._worker = worker
-
-            if cancel_token is not None:
-                active_w = worker
-
-                def _on_abort() -> None:
-                    nonlocal emergency_kill
-                    if self._closed or not active_turn_id or active_w.stdin_write_owner is session_write_token:
-                        emergency_kill = True
-                        active_w.abort()
-                    else:
-                        active_w.wake_cancel(session_write_token)
-
-                abort_hook_id = cancel_token.register_abort(_on_abort)
-
-            if not reused_worker:
-                _perform_handshake()
-                init_ms = max(0, int(round((time.monotonic() - t_start) * 1000)))
+            if reused_worker:
+                assert worker is not None
+                _bind_abort_hook(worker)
+            else:
+                max_spawn_attempts = len(_CODEX_DISABLED_FEATURES) + 1
+                for _attempt_idx in range(max_spawn_attempts):
+                    if _is_aborted():
+                        raise _CodexCliRpcError(
+                            "codex-cli request cancelled before spawn", source="cancelled"
+                        )
+                    if eff_deadline - time.monotonic() <= 0:
+                        raise _CodexCliRpcError(
+                            f"codex-cli did not finish within {timeout_s:.1f}s",
+                            source="hard_timeout",
+                        )
+                    initialize_done = False
+                    worker = self._spawn_worker(
+                        codex_bin=codex_bin,
+                        empty_dir=empty_dir,
+                    )
+                    if use_reusable:
+                        with self._state_lock:
+                            if self._closed:
+                                emergency_kill = True
+                                raise _CodexCliRpcError("codex-cli refiner closed", source="cancelled")
+                            self._worker = worker
+                    _bind_abort_hook(worker)
+                    try:
+                        _perform_handshake()
+                    except _CodexCliRpcError as exc:
+                        if exc.source not in ("exit", "no_result") or initialize_done or _is_aborted():
+                            raise
+                        failed_worker = worker
+                        worker = None
+                        if cancel_token is not None and abort_hook_id:
+                            cancel_token.unregister_abort(abort_hook_id)
+                            abort_hook_id = 0
+                        wait_rem = min(0.6, max(0.0, eff_deadline - time.monotonic()))
+                        if failed_worker.proc.poll() is None and wait_rem > 0:
+                            wait_dl = time.monotonic() + wait_rem
+                            while (
+                                failed_worker.proc.poll() is None
+                                and time.monotonic() < wait_dl
+                                and not _is_aborted()
+                            ):
+                                try:
+                                    failed_worker.proc.wait(
+                                        timeout=min(0.05, max(0.0, wait_dl - time.monotonic()))
+                                    )
+                                except subprocess.TimeoutExpired:
+                                    continue
+                        natural_rc = failed_worker.proc.poll()
+                        aborted_waiting = _is_aborted()
+                        if use_reusable:
+                            self._discard_worker(failed_worker, fast=aborted_waiting)
+                        else:
+                            failed_worker.stop(fast=aborted_waiting)
+                        if aborted_waiting or _is_aborted():
+                            raise _CodexCliRpcError("codex-cli request cancelled", source="cancelled")
+                        unknown_fields, stderr_drained = failed_worker.get_unknown_config_fields()
+                        if (
+                            natural_rc is None
+                            or natural_rc <= 0
+                            or not stderr_drained
+                            or not unknown_fields
+                        ):
+                            raise
+                        optional_rejected: list[str] = []
+                        required_rejected: list[str] = []
+                        for field in unknown_fields:
+                            if field.startswith("features."):
+                                feat = field[len("features."):]
+                                if feat in failed_worker.active_disabled_features:
+                                    optional_rejected.append(feat)
+                                    continue
+                            required_rejected.append(field)
+                        if required_rejected:
+                            safe_fields = ", ".join(
+                                _codex_safe_token(f) or "unknown" for f in required_rejected[:4]
+                            )
+                            raise _CodexCliRpcError(
+                                f"codex-cli rejected required config override ({safe_fields})",
+                                source="config",
+                            ) from None
+                        newly_pruned = self._record_pruned_disabled_features(
+                            codex_bin, optional_rejected
+                        )
+                        if newly_pruned:
+                            logger.warning(
+                                "codex-cli rejected unsupported optional feature override(s) (%s); "
+                                "pruning for this process and retrying app-server startup "
+                                "(please remove obsolete flag(s) from _CODEX_DISABLED_FEATURES)",
+                                ", ".join(f"features.{f}" for f in newly_pruned),
+                            )
+                        continue
+                    init_ms = max(0, int(round((time.monotonic() - t_start) * 1000)))
+                    break
+            assert worker is not None
 
             resolved_model, resolved_effort = _codex_select_model_and_effort(
                 worker.models,
