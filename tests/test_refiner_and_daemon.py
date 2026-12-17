@@ -23,6 +23,7 @@ def _is_ci() -> bool:
         or os.environ.get("AGENT_VOICE_INPUT_CI_NO_SKIP", "").strip().lower() in {"1", "true", "yes"}
     )
 
+from agent_voice_input import __version__  # noqa: E402
 from agent_voice_input.asr_base import AsrError, BaseAsrProvider  # noqa: E402
 from agent_voice_input.http_retry import reset_rate_limit_pacers  # noqa: E402
 from agent_voice_input.http_transport import (  # noqa: E402
@@ -3895,7 +3896,7 @@ class DaemonStateMachineAndSocketTests(unittest.TestCase):
             self.assertEqual(rc1, 0)
             self.assertEqual(
                 buf_plain.getvalue().strip(),
-                "Daemon    already running (pid=1234, idle)\n"
+                f"Daemon    already running (v{__version__}, pid=1234, idle)\n"
                 "Next      run 'agent-voice-input restart' to reload config",
             )
 
@@ -3911,7 +3912,7 @@ class DaemonStateMachineAndSocketTests(unittest.TestCase):
             self.assertEqual(rc2, 0)
             self.assertEqual(
                 buf_ov.getvalue().strip(),
-                "Daemon    already running (pid=1234, idle)\n"
+                f"Daemon    already running (v{__version__}, pid=1234, idle)\n"
                 "Notice    new CLI flag passed (--asr-provider)\n"
                 "Next      run 'agent-voice-input restart' to apply changes",
             )
@@ -4055,7 +4056,7 @@ class DaemonStateMachineAndSocketTests(unittest.TestCase):
                 mock.patch("sys.stderr", warn_err),
             ):
                 self.assertEqual(cli_run_mod._cmd_start(parser.parse_args(["start"]), env_sec), 0)
-            self.assertIn("already running (pid=2468", warn_out.getvalue())
+            self.assertIn(f"already running (v{__version__}, pid=2468", warn_out.getvalue())
             self.assertIn("xcode-select --install", warn_err.getvalue())
 
             # `_cmd_start` on early exit prints ONLY newly appended daemon.log lines and redacts secrets

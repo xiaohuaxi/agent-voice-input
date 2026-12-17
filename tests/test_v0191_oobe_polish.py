@@ -16,7 +16,7 @@ import unittest
 from unittest import mock
 import wave
 
-from agent_voice_input import cli as cli_mod
+from agent_voice_input import __version__, cli as cli_mod
 from agent_voice_input import cli_run as cli_run_mod
 from agent_voice_input import cli_setup as cli_setup_mod
 from agent_voice_input import cli_common as cli_common_mod
@@ -1555,13 +1555,16 @@ class AgyOptInTipCliTests(unittest.TestCase):
             self.assertIn('provider = "agy"', txt_start)
 
             txt_restart = _run_start(cfg_auto, env_off, restarted_from_pid=11111)
-            self.assertIn("restarted (pid=11111 -> 42424)", txt_restart)
+            self.assertIn(f"restarted (v{__version__}, pid=11111 -> 42424)", txt_restart)
             self.assertEqual(txt_restart.count("local 'agy' CLI detected"), 1)
 
             txt_warm = _run_start(cfg_auto, env_off, warming_up=True)
-            self.assertIn("socket warming up", txt_warm)
+            self.assertIn(f"starting (v{__version__}, pid=42424, socket warming up)", txt_warm)
             self.assertEqual(txt_warm.count("local 'agy' CLI detected"), 1)
             self.assertIn("Tip       local 'agy' CLI detected", txt_warm)
+
+            txt_warm_restart = _run_start(cfg_auto, env_off, warming_up=True, restarted_from_pid=11111)
+            self.assertIn(f"restarting (v{__version__}, pid=11111 -> 42424, socket warming up)", txt_warm_restart)
 
             # 2. auto -> deepseek + agy -> mentions currently using deepseek
             env_ds = {**base, "DEEPSEEK_API_KEY": "sk-ds-unit-12345"}
@@ -1624,7 +1627,7 @@ class AgyOptInTipCliTests(unittest.TestCase):
                 cfg_auto, cfg_mod.resolve_credentials(cfg_auto, env_off), env_off
             )
             txt_already_off = _run_already_running(cfg_auto, env_off, running_pipe=pipe_off_run)
-            self.assertIn("already running (pid=42424, idle)", txt_already_off)
+            self.assertIn(f"already running (v{__version__}, pid=42424, idle)", txt_already_off)
             self.assertEqual(txt_already_off.count("local 'agy' CLI detected"), 1)
             self.assertIn("Tip       local 'agy' CLI detected", txt_already_off)
 

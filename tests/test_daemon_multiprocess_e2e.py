@@ -32,6 +32,7 @@ SRC_ROOT = REPO_ROOT / "src"
 if str(SRC_ROOT) not in sys.path:
     sys.path.insert(0, str(SRC_ROOT))
 
+from agent_voice_input import __version__  # noqa: E402
 from agent_voice_input.asr_base import BaseAsrProvider  # noqa: E402
 from agent_voice_input.audio_proc import list_failed_audios, pack_pcm16_mono_wav  # noqa: E402
 from agent_voice_input.config import (  # noqa: E402
@@ -785,7 +786,7 @@ if _SYNC:
                 0,
                 f"cli start failed rc={p_start.returncode} stdout={p_start.stdout!r} stderr={p_start.stderr!r}",
             )
-            self.assertIn("Daemon    started (pid=", p_start.stdout)
+            self.assertIn(f"Daemon    started (v{__version__}, pid=", p_start.stdout)
             self.assertIn("ASR       ", p_start.stdout)
             self.assertIn("Refiner   ", p_start.stdout)
             self.assertNotIn("ResourceWarning", p_start.stderr)
@@ -814,7 +815,7 @@ if _SYNC:
             self.assertEqual(st1["pid"], pid1)
             self.assertEqual(st1["state"], "idle")
             self.assertEqual(st1["pipeline"]["asr"]["model"], "whisper-base-cfg")
-            self.assertFalse(st1["code_drift"])
+            self.assertEqual(st1["version"], __version__)
 
             p_st1_human = _run_cli("status", "--config", str(cfg_file))
             self.assertEqual(p_st1_human.returncode, 0, p_st1_human.stderr)
@@ -856,7 +857,7 @@ if _SYNC:
                 0,
                 f"cli restart failed rc={p_rst.returncode} stdout={p_rst.stdout!r} stderr={p_rst.stderr!r}",
             )
-            self.assertIn("Daemon    restarted (pid=", p_rst.stdout)
+            self.assertIn(f"Daemon    restarted (v{__version__}, pid=", p_rst.stdout)
             self.assertIn(f"pid={pid1} -> ", p_rst.stdout)
             self.assertIn("ASR       ", p_rst.stdout)
             self.assertNotIn("ResourceWarning", p_rst.stderr)

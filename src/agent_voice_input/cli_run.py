@@ -6,7 +6,7 @@ from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from . import DAEMON_STOP_GRACEFUL_TIMEOUT_SEC, DAEMON_STOP_TERM_TIMEOUT_SEC
+from . import DAEMON_STOP_GRACEFUL_TIMEOUT_SEC, DAEMON_STOP_TERM_TIMEOUT_SEC, __version__
 from .cli_common import (
     _InvalidCredState,
     _PlaceholderState,
@@ -124,7 +124,6 @@ def _run_wav_or_live(
     suppress_stdout_on_paste: bool = False,
     force_print: bool = False,
 ) -> int:
-    from . import __version__
     from .config import (
         get_runtime_dir,
         redact_secrets,
@@ -671,6 +670,12 @@ def _macos_gui_preflight(
     )
 
 
+def _format_daemon_version_tag(raw_ver: Any = None) -> str:
+    """Format a daemon version string as ``v<version>``, falling back to local ``__version__``."""
+    ver = str(raw_ver or "").strip().lstrip("vV") or __version__
+    return f"v{ver}"
+
+
 def _cmd_start(
     args: argparse.Namespace,
     env: dict[str, str],
@@ -776,7 +781,8 @@ def _cmd_start(
                 reasons.append(f"new CLI flags passed ({', '.join(passed_flags)})")
             else:
                 reasons.append(f"new CLI flags passed ({len(passed_flags)} overrides)")
-        print(_kv_line("Daemon", f"already running (pid={st.get('pid')}, {st.get('state')})"))
+        running_ver = _format_daemon_version_tag(st.get("version"))
+        print(_kv_line("Daemon", f"already running ({running_ver}, pid={st.get('pid')}, {st.get('state')})"))
         if reasons:
             print(_kv_line("Notice", "; ".join(reasons)))
         shown_pipe: Mapping[str, Any] | None = None
@@ -1010,10 +1016,11 @@ def _cmd_start(
                         probe_codex=True
                     )
                 new_pid = st.get("pid")
+                started_ver = _format_daemon_version_tag(st.get("version"))
                 if restarted_from_pid is not None and restarted_from_pid > 0:
-                    print(_kv_line("Daemon", f"restarted (pid={restarted_from_pid} -> {new_pid})"))
+                    print(_kv_line("Daemon", f"restarted ({started_ver}, pid={restarted_from_pid} -> {new_pid})"))
                 else:
-                    print(_kv_line("Daemon", f"started (pid={new_pid})"))
+                    print(_kv_line("Daemon", f"started ({started_ver}, pid={new_pid})"))
                 for row in _format_pipeline_rows(pipe_info, cfg=cfg, creds=creds):
                     print(row)
                 started_arch = st.get("archive")
@@ -1158,15 +1165,16 @@ def _cmd_start(
         except Exception:
             time.sleep(0.15)
     pipe_info, ph_state, inv_state, asr_ready = _compute_local_pipe_info(probe_codex=True)
+    local_ver = _format_daemon_version_tag()
     if restarted_from_pid is not None and restarted_from_pid > 0:
         print(
             _kv_line(
                 "Daemon",
-                f"restarting (pid={restarted_from_pid} -> {proc.pid}, socket warming up)",
+                f"restarting ({local_ver}, pid={restarted_from_pid} -> {proc.pid}, socket warming up)",
             )
         )
     else:
-        print(_kv_line("Daemon", f"starting (pid={proc.pid}, socket warming up)"))
+        print(_kv_line("Daemon", f"starting ({local_ver}, pid={proc.pid}, socket warming up)"))
     for row in _format_pipeline_rows(pipe_info, cfg=cfg, creds=creds):
         print(row)
     if cfg is not None:

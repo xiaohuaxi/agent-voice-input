@@ -27,7 +27,7 @@ def _is_ci() -> bool:
         or os.environ.get("AGENT_VOICE_INPUT_CI_NO_SKIP", "").strip().lower() in {"1", "true", "yes"}
     )
 
-from agent_voice_input import cli as cli_mod  # noqa: E402
+from agent_voice_input import __version__, cli as cli_mod  # noqa: E402
 from agent_voice_input import cli_run as cli_run_mod  # noqa: E402
 from agent_voice_input import cli_common as cli_common_mod  # noqa: E402
 from agent_voice_input import cli_doctor as cli_doctor_mod  # noqa: E402
@@ -2729,7 +2729,7 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
                     parser.parse_args(["start"]), cli_env, cfg=Config(refiner=RefinerConfig(provider="off"))
                 )
             self.assertEqual(rc_already, 0)
-            self.assertIn("already running (pid=4321", out_running.getvalue())
+            self.assertIn(f"already running (v{__version__}, pid=4321", out_running.getvalue())
             self.assertEqual(err_running.getvalue(), "")
             mock_comp_run.assert_not_called()
             mock_sc_run.assert_not_called()

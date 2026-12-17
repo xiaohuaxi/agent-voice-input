@@ -208,7 +208,7 @@ class StartStatusDriftAndHelpTests(unittest.TestCase):
                 rc_start = cli_run_mod._cmd_start(parser.parse_args(["start"]), env, cfg=cfg)
             self.assertEqual(rc_start, 0)
             txt_start = out_start.getvalue()
-            self.assertIn("Daemon    already running (pid=5678, idle)", txt_start)
+            self.assertIn("Daemon    already running (v0.8.0, pid=5678, idle)", txt_start)
             self.assertIn("Notice    version upgraded (0.8.0 ->", txt_start)
             self.assertIn("agent-voice-input restart", txt_start)
             self.assertIn("ASR       dashscope / qwen3-asr-flash", txt_start)
@@ -1263,7 +1263,7 @@ class CliTextUxDriftAndIntegrateTipTests(unittest.TestCase):
                 )
             self.assertEqual(rc_2, 0)
             txt_2 = out_two.getvalue()
-            self.assertIn("Daemon    already running (pid=24438, idle)", txt_2)
+            self.assertIn(f"Daemon    already running (v{__version__}, pid=24438, idle)", txt_2)
             self.assertIn("Notice    code updated on disk (000000000000 ->", txt_2)
             self.assertIn("new CLI flags passed (--asr-provider, --refiner-provider)", txt_2)
             self.assertIn("ASR       dashscope / qwen3-asr-flash", txt_2)
@@ -1377,7 +1377,7 @@ class CliTextUxDriftAndIntegrateTipTests(unittest.TestCase):
             out_none = _run_start_case(plat="linux", extra_env={"WSL_DISTRO_NAME": "Ubuntu"}, is_wsl_val=True)
             self.assertNotIn("integrate", out_none)
             self.assertNotIn("Without it", out_none)
-            self.assertIn("Daemon    started (pid=24438)", out_none)
+            self.assertIn(f"Daemon    started (v{__version__}, pid=24438)", out_none)
             self.assertIn("ASR       doubao / bigmodel (DOUBAO_SPEECH_API_KEY)", out_none)
             self.assertIn("Refiner   off", out_none)
 
@@ -1417,7 +1417,7 @@ class CliTextUxDriftAndIntegrateTipTests(unittest.TestCase):
                 with self.subTest(macos_fallback_term=term or "<unset>"):
                     ex = {"TERM_PROGRAM": term} if term else {}
                     out_mac_fb = _run_start_case(plat="darwin", extra_env=ex, restarted_from=24335)
-                    self.assertIn("Daemon    restarted (pid=24335 -> 24438)", out_mac_fb)
+                    self.assertIn(f"Daemon    restarted (v{__version__}, pid=24335 -> 24438)", out_mac_fb)
                     self.assertIn(expected_tip_block, out_mac_fb)
 
             # 7. Configure both claude and codex -> silent even on WSL2 without tmux

@@ -18,7 +18,7 @@ _SRC_ROOT = _REPO_ROOT / "src"
 if str(_SRC_ROOT) not in sys.path:
     sys.path.insert(0, str(_SRC_ROOT))
 
-from agent_voice_input import cli as cli_mod  # noqa: E402
+from agent_voice_input import __version__, cli as cli_mod  # noqa: E402
 from agent_voice_input import cli_run as cli_run_mod  # noqa: E402
 from agent_voice_input import cli_setup as cli_setup_mod  # noqa: E402
 from agent_voice_input import cli_common as cli_common_mod  # noqa: E402
@@ -1197,7 +1197,7 @@ class V0101OnboardingAutoRefinerAndCliTests(unittest.TestCase):
                 Config(),
                 {**env_base, "ARK_API_KEY": "ark_only_stage2_test_key"},
             )
-            self.assertIn("Daemon    started (pid=42424)", out_no_asr)
+            self.assertIn(f"Daemon    started (v{__version__}, pid=42424)", out_no_asr)
             self.assertIn("Warning   no Stage 1 ASR key configured;", out_no_asr)
             self.assertIn("agent-voice-input restart", out_no_asr)
             self.assertIn("Warning   ffmpeg not found", out_no_asr)
@@ -1262,7 +1262,7 @@ class V0101OnboardingAutoRefinerAndCliTests(unittest.TestCase):
             # Stage 1 key ready + default tap_toggle
             env_ready = {**env_base, "DASHSCOPE_API_KEY": "sk-dash-ready-test-key"}
             out_tap = _run_fresh_start(Config(), env_ready)
-            self.assertIn("Daemon    started (pid=42424)", out_tap)
+            self.assertIn(f"Daemon    started (v{__version__}, pid=42424)", out_tap)
             self.assertIn(
                 "Hotkey    tap RControl to start/stop (hold 0.8s to cancel)",
                 out_tap,
@@ -1320,7 +1320,7 @@ class V0101OnboardingAutoRefinerAndCliTests(unittest.TestCase):
                 return buf.getvalue()
 
             out_degraded = _run_degraded_start(Config(), env_ready)
-            self.assertIn("Daemon    started (pid=42424)", out_degraded)
+            self.assertIn(f"Daemon    started (v{__version__}, pid=42424)", out_degraded)
             self.assertIn(
                 "Hotkey    unavailable (fix warning above, then run 'agent-voice-input restart')",
                 out_degraded,
@@ -1355,14 +1355,14 @@ class V0101OnboardingAutoRefinerAndCliTests(unittest.TestCase):
                 return buf.getvalue()
 
             out_warm_ready = _run_warming_up_start(Config(), env_ready)
-            self.assertIn("Daemon    starting (pid=42424, socket warming up)", out_warm_ready)
+            self.assertIn(f"Daemon    starting (v{__version__}, pid=42424, socket warming up)", out_warm_ready)
             self.assertNotIn("Hotkey    ", out_warm_ready)
 
             out_warm_no_asr = _run_warming_up_start(
                 Config(),
                 {**env_base, "ARK_API_KEY": "ark_only_stage2_test_key"},
             )
-            self.assertIn("Daemon    starting (pid=42424, socket warming up)", out_warm_no_asr)
+            self.assertIn(f"Daemon    starting (v{__version__}, pid=42424, socket warming up)", out_warm_no_asr)
             self.assertIn("Warning   no Stage 1 ASR key configured;", out_warm_no_asr)
             self.assertIn("agent-voice-input restart", out_warm_no_asr)
             self.assertNotIn("Hotkey    ", out_warm_no_asr)
@@ -2040,7 +2040,7 @@ class V100ContractAndFirstRunPolishTests(unittest.TestCase):
             ):
                 rc_wsl_slow = cli_run_mod._cmd_start(parser.parse_args(["start"]), env_wsl, cfg=Config())
             self.assertEqual(rc_wsl_slow, 0)
-            self.assertIn("started (pid=51515)", out_wsl_slow.getvalue())
+            self.assertIn(f"started (v{__version__}, pid=51515)", out_wsl_slow.getvalue())
             self.assertNotIn("socket warming up", out_wsl_slow.getvalue())
 
             for plat_name, exp_cmd in (("linux", "sudo apt install ffmpeg"), ("darwin", "brew install ffmpeg")):
@@ -3169,7 +3169,7 @@ class OobeP0CliIntegrationTests(unittest.TestCase):
             ):
                 rc_cold = cli_run_mod._cmd_start(parser.parse_args(["start"]), env_wsl, cfg=Config())
             self.assertEqual(rc_cold, 0)
-            self.assertIn("started (pid=81818)", out_cold.getvalue())
+            self.assertIn(f"started (v{__version__}, pid=81818)", out_cold.getvalue())
             self.assertNotIn("socket warming up", out_cold.getvalue())
             self.assertEqual(err_cold.getvalue().count("Initializing Windows helper"), 1)
 

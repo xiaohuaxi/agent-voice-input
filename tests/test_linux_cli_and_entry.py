@@ -20,7 +20,7 @@ _SRC_DIR = _REPO_ROOT / "src"
 if str(_SRC_DIR) not in sys.path:
     sys.path.insert(0, str(_SRC_DIR))
 
-from agent_voice_input import _entry, cli as cli_mod  # noqa: E402
+from agent_voice_input import __version__, _entry, cli as cli_mod  # noqa: E402
 from agent_voice_input import cli_run as cli_run_mod  # noqa: E402
 from agent_voice_input import cli_setup as cli_setup_mod  # noqa: E402
 from agent_voice_input import cli_doctor as cli_doctor_mod  # noqa: E402
@@ -903,7 +903,7 @@ class TestLinuxCliSubcommands(unittest.TestCase):
             ):
                 rc_alr = cli_mod.main(["start"])
             self.assertEqual(rc_alr, 0)
-            self.assertIn("already running (pid=4242", out_alr.getvalue())
+            self.assertIn(f"already running (v{__version__}, pid=4242", out_alr.getvalue())
 
             # Existing symlink runtime dir MUST be rejected before probing daemon status
             rt_link = Path(td) / "rt_link"

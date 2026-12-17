@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- **Include daemon version in `start` and `restart` terminal output**: Updated human-readable `Daemon` status lines (`started`, `restarted`, `starting`, `restarting`, and `already running`, preferring the running daemon's reported version when it differs from the local CLI) to display `v<version>` while keeping `--json` output schemas unchanged.
+
 ## [0.26.2] - 2026-12-17
 
 ### Changed
