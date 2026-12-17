@@ -1019,9 +1019,22 @@ class DualTrackOrderingAndProjectionTests(unittest.TestCase):
         self.assertEqual(resolve_hotwords_quota_spec("whisper").key, "whisper")
         self.assertEqual(resolve_hotwords_quota_spec("single_hop").key, "single_hop")
         self.assertEqual(resolve_hotwords_quota_spec("openrouter").key, "openrouter_keyterms")
+        self.assertEqual(resolve_hotwords_quota_spec("openrouter").max_terms, 1000)
+        self.assertEqual(
+            resolve_hotwords_quota_spec("openrouter", model="microsoft/mai-transcribe-2.5:nitro").max_terms,
+            1000,
+        )
         self.assertEqual(
             resolve_hotwords_quota_spec("openrouter", model="microsoft/mai-transcribe-2:nitro").key,
             "openrouter_keyterms",
+        )
+        self.assertEqual(
+            resolve_hotwords_quota_spec("openrouter", model="microsoft/mai-transcribe-2:nitro").max_terms,
+            50,
+        )
+        self.assertEqual(
+            resolve_hotwords_quota_spec("openrouter", model="openai/gpt-transcribe").max_terms,
+            50,
         )
         self.assertEqual(
             resolve_hotwords_quota_spec("openrouter", model="deepgram/nova-3").key,
@@ -1032,6 +1045,44 @@ class DualTrackOrderingAndProjectionTests(unittest.TestCase):
             "single_hop",
         )
         self.assertEqual(resolve_hotwords_quota_spec("custom-unknown").key, "single_hop")
+
+        # OpenRouter microsoft/mai-transcribe-2.5 keyterms cap = 1000 with CI dedupe, max_term_chars=100, and truncation
+        or_many = [
+            "  AlphaTerm  ",
+            "alphaterm",
+            "X" * 101,
+            *(f"OrTerm{i:04d}" for i in range(1005)),
+        ]
+        or_mai_res = budget_hotwords_for_provider(or_many, "openrouter")
+        self.assertEqual(or_mai_res.spec_key, "openrouter_keyterms")
+        self.assertEqual(or_mai_res.max_terms, 1000)
+        self.assertEqual(or_mai_res.kept_count, 1000)
+        self.assertEqual(or_mai_res.kept[0], "AlphaTerm")
+        self.assertNotIn("X" * 101, or_mai_res.kept)
+        self.assertIn("X" * 101, or_mai_res.dropped)
+        self.assertEqual(or_mai_res.dropped_count, 7)  # 1 oversized + 6 overflow terms
+        # Other verified OpenRouter STT models retain the conservative 50-term cap
+        or_gpt_res = budget_hotwords_for_provider(or_many, "openrouter", model="openai/gpt-transcribe")
+        self.assertEqual(or_gpt_res.max_terms, 50)
+        self.assertEqual(or_gpt_res.kept_count, 50)
+        or_mai2_res = budget_hotwords_for_provider(or_many, "openrouter", model="microsoft/mai-transcribe-2")
+        self.assertEqual(or_mai2_res.max_terms, 50)
+        self.assertEqual(or_mai2_res.kept_count, 50)
+        # Bucketed agent mode with 300 personal + 20 dynamic terms passes all 300 personal terms intact on mai-transcribe-2.5
+        or_bucket_ctx = AsrContext(
+            mode="agent",
+            hotwords_bucketed=True,
+            manual_hotwords_loaded=True,
+            personal_hotwords=tuple(f"PersTerm{i:03d}" for i in range(300)),
+            dynamic_hotwords=tuple(f"DynTerm{i:02d}" for i in range(20)),
+            builtin_hotwords=("Codex", "Claude"),
+        )
+        or_bucket_res = project_stage1_hotwords(or_bucket_ctx, "openrouter")
+        self.assertEqual(or_bucket_res.max_terms, 1000)
+        self.assertEqual(or_bucket_res.personal_kept, 300)
+        self.assertEqual(or_bucket_res.personal_dropped, 0)
+        self.assertEqual(or_bucket_res.dynamic_kept, 20)
+        self.assertEqual(or_bucket_res.builtin_kept, 2)
 
         # DashScope 150 terms / 1800 chars flat budgeter with newline separator
         ds_many = [f"d{i:03d}" for i in range(160)]

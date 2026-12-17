@@ -104,8 +104,10 @@ audio_max_count = 1000
 # Stage 1 provider:
 # "auto" | "dashscope" | "doubao" | "deepseek" | "openai" | "gemini" | "groq" | "openrouter" | "siliconflow" | "openai-compatible"
 # Aliases accepted: "volcengine"/"volc" -> "doubao", "bailian" -> "dashscope"
-# "auto" picks the first configured credential in order:
-#   dashscope -> doubao -> deepseek -> openai -> gemini -> groq -> openrouter -> siliconflow
+# "auto" prefers the owning provider when an explicit `asr.model` unambiguously identifies a provider
+# with configured credentials (unless overridden by `base_url` / `api_key_env`); otherwise picks the first
+# configured credential in order:
+#   openrouter -> dashscope -> doubao -> deepseek -> openai -> gemini -> groq -> siliconflow
 provider = "auto"
 
 # Upstream model ID (leave "" for provider default; explicit values pass through verbatim):
@@ -115,7 +117,7 @@ provider = "auto"
 # - openai            -> "gpt-transcribe" (STT; or single-hop "gpt-audio-1.5" / "gpt-audio-mini")
 # - gemini            -> "gemini-3.7-flash" (native :generateContent single-hop; skips Stage 2 by default)
 # - groq              -> "whisper-large-v3-turbo"
-# - openrouter        -> "microsoft/mai-transcribe-2" (STT with native keyterms, ~$0.10/hr)
+# - openrouter        -> "microsoft/mai-transcribe-2.5" (STT with 64kbps MP3 pre-compression & native keyterms up to 1,000 terms, ~$0.10/hr)
 # - siliconflow       -> "FunAudioLLM/SenseVoiceSmall"
 # - openai-compatible -> "gpt-4o-mini-transcribe" (requires explicit base_url)
 model = ""
@@ -149,8 +151,8 @@ effort = ""
 # max_retries = 2
 
 # Personal hotwords live in ~/.agent-voice-input/hotwords/personal.txt (hot-reloaded).
-# Stage 1 quotas: DashScope 150 terms / 1,800 chars, Doubao 50 terms / 1,000 chars,
-# OpenAI keywords[] 50 terms, OpenRouter keyterms 50 terms, Whisper 35 terms / 353 chars.
+# Stage 1 quotas: OpenRouter keyterms 1,000 terms on microsoft/mai-transcribe-2.5 (50 on other verified models),
+# DashScope 150 terms / 1,800 chars, Doubao 50 terms / 1,000 chars, OpenAI keywords[] 50 terms, Whisper 35 terms / 353 chars.
 # Stage 2 / single-hop static block selects up to 350 items / 3,000 chars (!pinned -> aliased -> file order);
 # two-stage Stage 2 overflow entries may still be dynamically recalled on ASR draft hit if eligible (up to 16 items / 500 chars).
 # Manage via `agent-voice-input hotwords list|add|remove|check|path`.

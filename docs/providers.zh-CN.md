@@ -9,7 +9,7 @@
 | 渠道 | 默认模型 | 热词 / 上下文能力 | 核心特点与适用场景 |
 | :--- | :--- | :--- | :--- |
 | **阿里百炼 (`dashscope`)** `✅` | `qwen3-asr-flash` | **150 词 / 1,800 字**热词 + 近期对话 | 中文与中英混排主力；热词容量宽裕、延迟稳（[取 Key 控制台](https://bailian.console.aliyun.com/)） |
-| **OpenRouter (`openrouter`)** `✅` | `microsoft/mai-transcribe-2` | 原生 `keyterms`（**50 词**） | 约 **`$0.10/小时`**；转写稳且原生吃热词，海外与聚合首选（[取 Key 控制台](https://openrouter.ai/keys)） |
+| **OpenRouter (`openrouter`)** `✅` | `microsoft/mai-transcribe-2.5` | 原生 `keyterms`（`mai-transcribe-2.5` **1,000 词**；其余已验证模型 50 词） | 约 **`$0.10/小时`**；64 kbps MP3 预压缩（无 `ffmpeg` 自动回退 WAV），综合准确率高且原生吃全量热词，`auto` 首位优先（[取 Key 控制台](https://openrouter.ai/keys)） |
 | **豆包语音 (`doubao`)** `✅` | `bigmodel` | **50 词 / 1,000 字**热词 + 对话 | 国内低延迟替代；单头 `DOUBAO_SPEECH_API_KEY` 免填 `APP_ID` |
 | **OpenAI (`openai`)** `✅` | `gpt-transcribe` *（亦支持 `gpt-4o-transcribe`）* | 原生 `keywords[]`（`gpt-transcribe` 支持 **50 词**） | 纯英文与多语种主力；可同源搭配 `gpt-6.1-terra` 精修 |
 | **DeepSeek (`deepseek`)** `✅` | `deepseek-asr` | 不支持热词 *（依赖二阶段精修）* | 官方 `/v1/tools/asr`，21 语言自动识别；极低成本单 Key 两段式 |
@@ -26,10 +26,10 @@
 | :--- | :--- | :--- | :--- |
 | **复用 ChatGPT / AGY 订阅** *（高质量首选）* | `dashscope` `✅`、`openrouter` `✅`、`doubao` `✅`、`openai` `✅` 或 `deepseek` `✅` | `chatgpt` `✅` *（推荐；`auth login` 后 `auto` 首位优先）*、`codex-cli` `✅` *（免额外登录经本机 `codex app-server`；`auto` 次位识别）* 或 `agy` `✅` *（显式配置启用）* | 1 把语音识别 Key + `agent-voice-input auth login`（或本机 ChatGPT 订阅版 `codex` / `agy` 登录态） |
 | **国内主力（中文 / 中英混排）** | `dashscope`（阿里百炼 `qwen3-asr-flash` `✅`，150 词 / 1,800 字）或 `doubao`（豆包 `bigmodel` `✅`，50 词 / 1,000 字） | 第一梯队：`chatgpt` `✅` / `agy` `✅` / `openrouter` `✅` *（或第二梯队省心：`deepseek` `✅` / `dashscope` `✅`）* | `DASHSCOPE_API_KEY` 或 `DOUBAO_SPEECH_API_KEY` + ChatGPT OAuth 或所选精修 Key |
-| **海外 / 聚合一把 Key（高质量两段式）** | `openrouter`（`microsoft/mai-transcribe-2` `✅`，约 `$0.10/小时`）或 `openai`（`gpt-transcribe` `✅`） | `openrouter`（`google/gemini-3.8-flash` `✅`）或 `openai`（`gpt-6.1-terra` `✅`） | 仅需 1 把 Key：`OPENROUTER_API_KEY` 或 `OPENAI_API_KEY` |
+| **海外 / 聚合一把 Key（高质量两段式）** | `openrouter`（`microsoft/mai-transcribe-2.5` `✅`，约 `$0.10/小时`）或 `openai`（`gpt-transcribe` `✅`） | `openrouter`（`google/gemini-3.8-flash` `✅`）或 `openai`（`gpt-6.1-terra` `✅`） | 仅需 1 把 Key：`OPENROUTER_API_KEY` 或 `OPENAI_API_KEY` |
 | **极简一把 Key（经济两段式 / 原生单跳）** | `deepseek` `✅`（低价两段式）、`dashscope` `✅`（两段式或 `qwen3.8-omni-flash` 单跳）或 `gemini` `✅`（海外原生单跳） | 两段式用同渠道内置默认，或单跳跳过二阶段 | 仅需 1 把 Key：`DEEPSEEK_API_KEY`、`DASHSCOPE_API_KEY` 或 `GEMINI_API_KEY` |
 
-> **OpenRouter 选型**：建议在 OpenRouter 使用**两段式**（`microsoft/mai-transcribe-2` + `google/gemini-3.8-flash`）；推荐配方刻意不列 OpenRouter 单跳，以避免 `< 50K` 会话不写显式缓存时单跳音频重复计费偏贵。
+> **OpenRouter 选型**：建议在 OpenRouter 使用**两段式**（`microsoft/mai-transcribe-2.5` + `google/gemini-3.8-flash`）；推荐配方刻意不列 OpenRouter 单跳，以避免 `< 50K` 会话不写显式缓存时单跳音频重复计费偏贵。
 >
 > **两段式 vs 单跳多模态**：**两段式**组合最灵活（含仅一把 `OPENROUTER_API_KEY` 或 `DEEPSEEK_API_KEY` 的完整两段式）、可复用 ChatGPT（官方 OpenAI OAuth）或 AGY 订阅获取第一梯队精修质量，长句与复杂术语纠偏最稳；**单跳多模态**（原生 `gemini`、百炼 `qwen3.8-omni-flash` 或官方 OpenAI `gpt-audio-1.5` / `gpt-audio-mini`）只需一把 Key 和一次请求，但会把音频与会话上下文一并直发该多模态渠道。
 >
@@ -50,7 +50,7 @@
 | **`dashscope`** | `asr`, `refiner` | `✅` | `qwen3-asr-flash` *（或单跳 `qwen3.8-omni-flash`）* | `qwen3.8-flash` | `DASHSCOPE_API_KEY` *（兼容 `ALI_API_KEY`）* |
 | **`doubao`** | `asr` | `✅` | `bigmodel` | — | `DOUBAO_SPEECH_API_KEY` *（单头 `X-Api-Key` 免 `APP_ID`；兼容旧 `DOUBAO_ASR_API_KEY` 或双头 `DOUBAO_ASR_APP_ID` + `DOUBAO_ASR_API_KEY`；`asr.doubao_resource_id = "auto"` 优先同步 `volc.bigasr.auc_turbo`，未开通时自动回退并缓存 `volc.seedasr.auc` / `volc.bigasr.auc`）* |
 | **`volcengine`** | `refiner` | `✅` | — | `doubao-seed-2-0-mini-260428` | `ARK_API_KEY` *（兼容 `VOLCENGINE_API_KEY`, `HUOSHAN_API_KEY`）* |
-| **`openrouter`** | `asr`, `refiner` | `✅` | `microsoft/mai-transcribe-2` *（约 `$0.10/小时`，原生 `keyterms`）* | `google/gemini-3.8-flash` *（默认 `effort = "low"`）* | `OPENROUTER_API_KEY` |
+| **`openrouter`** | `asr`, `refiner` | `✅` | `microsoft/mai-transcribe-2.5` *（约 `$0.10/小时`，64 kbps MP3 预压缩，原生 `keyterms` 最高 1,000 词）* | `google/gemini-3.8-flash` *（默认 `effort = "low"`）* | `OPENROUTER_API_KEY` |
 | **`gemini`** | `asr`, `refiner` | `✅` | `gemini-3.7-flash` *（单跳）* | `gemini-3.7-flash` | `GEMINI_API_KEY` |
 | **`openai`** | `asr`, `refiner` | `✅` | `gpt-transcribe` *（或单跳 `gpt-audio-1.5` / `gpt-audio-mini`）* | `gpt-6.1-terra` *（默认 `effort = "low"`）* | `OPENAI_API_KEY` |
 | **`groq`** | `asr`, `refiner` | `🧪` | `whisper-large-v3-turbo` | `llama-3.3-70b-versatile` | `GROQ_API_KEY` |
@@ -60,7 +60,7 @@
 
 ### 内置 `auto` 自动选路顺序
 
-- **`asr.provider = "auto"`**（默认）：按 `dashscope -> doubao -> deepseek -> openai -> gemini -> groq -> openrouter -> siliconflow` 顺序选用首个已配置凭据的渠道。
+- **`asr.provider = "auto"`**（默认）：当显式 `asr.model` 明确归属某个已配置凭据的渠道（且未显式设置 `base_url` / `api_key_env`）时优先选该渠道，否则按 `openrouter -> dashscope -> doubao -> deepseek -> openai -> gemini -> groq -> siliconflow` 顺序选用首个已配置凭据的渠道。
 - **`refiner.provider = "auto"`**（默认，账单安全选路）：
   1. **显式配置优先**：若用户显式设置了 `refiner.base_url` 或 `refiner.api_key_env`，仍遵循既有“显式配置优先”规则推断并选用对应端点/密钥渠道。
   2. 未显式配置 `base_url` / `api_key_env` 时，纯离线检查本机官方 ChatGPT OAuth 状态（`<app_home>/auth/chatgpt.json`，**绝不**读取 `~/.codex/auth.json`）。若处于已登录态（`connected`），零子进程首位优先选用 `chatgpt`（绝不开 Fast）。
@@ -105,7 +105,7 @@ provider = "chatgpt"             # 先执行一次 `agent-voice-input auth login
 ```toml
 # 配方 2：一把 Key 两段式（OpenRouter 或 DeepSeek，直接使用内置默认模型）
 [asr]
-provider = "openrouter"          # 默认 microsoft/mai-transcribe-2；亦可改为 "deepseek"（deepseek-asr）
+provider = "openrouter"          # 默认 microsoft/mai-transcribe-2.5；亦可改为 "deepseek"（deepseek-asr）
 
 [refiner]
 provider = "openrouter"          # 默认 google/gemini-3.8-flash；亦可改为 "deepseek"（deepseek-flash）

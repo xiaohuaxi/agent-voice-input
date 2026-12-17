@@ -1866,7 +1866,7 @@ class DaemonStateMachineAndSocketTests(unittest.TestCase):
                 rc = cli_doctor_mod._cmd_doctor(cfg, merged_env)
             out = buf.getvalue()
             self.assertEqual(rc, 0, out)
-            self.assertIn("selected=openrouter (model=microsoft/mai-transcribe-2, api=audio-transcriptions, effort=none (recommended)) -> OK", out)
+            self.assertIn("selected=openrouter (model=microsoft/mai-transcribe-2.5, api=audio-transcriptions, effort=none (recommended)) -> OK", out)
             self.assertIn("openrouter=OK (via OPENROUTER_API_KEY)", out)
             self.assertIn("[refiner]   OK openrouter (model=google/gemini-3.8-flash, api=chat-completions, effort=low)", out)
             self.assertNotIn(secret_or, out)

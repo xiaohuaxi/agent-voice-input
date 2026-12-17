@@ -1,6 +1,7 @@
 """Unit tests for ``agent_voice_input.asr_providers`` and ``agent_voice_input.session_ctx``."""
 from __future__ import annotations
 
+import base64
 import fcntl
 import json
 import os
@@ -957,61 +958,244 @@ class AsrProvidersTests(unittest.TestCase):
 
         or_dummy = "sk-or-v1-" + ("r" * 16)
         env = {"OPENROUTER_API_KEY": or_dummy}
-        ctx = AsrContext(hotwords=["openrouter", "mai-transcribe-2"], dialog_text="测试上下文")
+        ctx = AsrContext(hotwords=["openrouter", "mai-transcribe-2.5"], dialog_text="测试上下文")
 
         # 1. Non-keyterms OpenRouter STT models (qwen/qwen3-asr-1.7b, openai/whisper-large-v3-turbo):
         #    MUST use JSON input_audio + response_format="json", NO prompt, NO keyterms (prevents HTTP 400)!
-        for model_id in ("qwen/qwen3-asr-1.7b", "openai/whisper-large-v3-turbo"):
-            captured.clear()
-            cfg = Config()
-            cfg.asr.provider = "openrouter"
-            cfg.asr.model = model_id
-            res = transcribe(_sample_wav(), cfg, env=env, context=ctx, transport=or_transport)
-            self.assertEqual(res.provider, "openrouter")
-            self.assertEqual(res.model, model_id)
-            self.assertFalse(res.is_single_hop_refined)
-            req = captured[0]
-            self.assertEqual(req.url, "https://openrouter.ai/api/v1/audio/transcriptions")
-            self.assertEqual(req.headers["Content-Type"], "application/json")
-            self.assertEqual(req.headers["Authorization"], f"Bearer {or_dummy}")
-            payload = json.loads(req.body.decode("utf-8"))
-            self.assertEqual(payload["model"], model_id)
-            self.assertEqual(payload["response_format"], "json")
-            self.assertEqual(payload["input_audio"]["format"], "wav")
-            self.assertFalse(payload["input_audio"]["data"].startswith("data:"))
-            self.assertNotIn("prompt", payload)
-            self.assertNotIn("keyterms", payload)
-            self.assertNotIn("reasoning", payload)
+        #    When ffmpeg/MP3 encoding returns None, gracefully falls back to raw Base64 WAV.
+        sample_wav = _sample_wav()
+        with mock.patch("agent_voice_input.asr_base.encode_wav_to_mp3_bytes", return_value=None):
+            for model_id in ("qwen/qwen3-asr-1.7b", "openai/whisper-large-v3-turbo"):
+                captured.clear()
+                cfg = Config()
+                cfg.asr.provider = "openrouter"
+                cfg.asr.model = model_id
+                res = transcribe(sample_wav, cfg, env=env, context=ctx, transport=or_transport)
+                self.assertEqual(res.provider, "openrouter")
+                self.assertEqual(res.model, model_id)
+                self.assertFalse(res.is_single_hop_refined)
+                req = captured[0]
+                self.assertEqual(req.url, "https://openrouter.ai/api/v1/audio/transcriptions")
+                self.assertEqual(req.headers["Content-Type"], "application/json")
+                self.assertEqual(req.headers["Authorization"], f"Bearer {or_dummy}")
+                payload = json.loads(req.body.decode("utf-8"))
+                self.assertEqual(payload["model"], model_id)
+                self.assertEqual(payload["response_format"], "json")
+                self.assertEqual(payload["input_audio"]["format"], "wav")
+                self.assertEqual(
+                    payload["input_audio"]["data"],
+                    base64.b64encode(sample_wav).decode("ascii"),
+                )
+                self.assertFalse(payload["input_audio"]["data"].startswith("data:"))
+                self.assertNotIn("prompt", payload)
+                self.assertNotIn("keyterms", payload)
+                self.assertNotIn("reasoning", payload)
 
-        # 2. Default OpenRouter model (microsoft/mai-transcribe-2) & other verified keyterms-capable STT models
-        #    receive keyterms[] and NO prompt; deepgram/nova-3 is excluded (HTTP 400 on OpenRouter)
-        for kt_model in (
-            "",
-            "microsoft/mai-transcribe-2",
-            "openai/gpt-transcribe",
-            "x-ai/grok-stt-2.0",
-            "assemblyai/universal-3-6-pro",
-        ):
-            captured.clear()
-            cfg_kt = Config()
-            cfg_kt.asr.provider = "openrouter"
-            cfg_kt.asr.model = kt_model
-            res_kt = transcribe(_sample_wav(), cfg_kt, env=env, context=ctx, transport=or_transport)
-            self.assertEqual(res_kt.model, kt_model or "microsoft/mai-transcribe-2")
-            payload_kt = json.loads(captured[0].body.decode("utf-8"))
-            self.assertEqual(payload_kt["model"], kt_model or "microsoft/mai-transcribe-2")
-            self.assertEqual(payload_kt["keyterms"], ["openrouter", "mai-transcribe-2"])
-            self.assertNotIn("prompt", payload_kt)
-            self.assertNotIn("reasoning", payload_kt)
+        # 2. Default OpenRouter model (microsoft/mai-transcribe-2.5) & other verified keyterms-capable STT models
+        #    pre-compress to 64kbps MP3 when ffmpeg succeeds, send raw Base64 mp3 + keyterms[] and NO prompt;
+        #    deepgram/nova-3 is excluded (HTTP 400 on OpenRouter).
+        fake_mp3 = b"ID3\x03\x00FAKE_64K_MP3_PAYLOAD"
+        with mock.patch(
+            "agent_voice_input.asr_base.encode_wav_to_mp3_bytes",
+            return_value=fake_mp3,
+        ) as mp3_mock:
+            for kt_model in (
+                "",
+                "microsoft/mai-transcribe-2.5",
+                "microsoft/mai-transcribe-2",
+                "openai/gpt-transcribe",
+                "x-ai/grok-stt-2.0",
+                "assemblyai/universal-3-6-pro",
+            ):
+                captured.clear()
+                cfg_kt = Config()
+                cfg_kt.asr.provider = "openrouter"
+                cfg_kt.asr.model = kt_model
+                res_kt = transcribe(sample_wav, cfg_kt, env=env, context=ctx, transport=or_transport)
+                self.assertEqual(res_kt.model, kt_model or "microsoft/mai-transcribe-2.5")
+                payload_kt = json.loads(captured[0].body.decode("utf-8"))
+                self.assertEqual(payload_kt["model"], kt_model or "microsoft/mai-transcribe-2.5")
+                self.assertEqual(payload_kt["input_audio"]["format"], "mp3")
+                self.assertEqual(
+                    payload_kt["input_audio"]["data"],
+                    base64.b64encode(fake_mp3).decode("ascii"),
+                )
+                self.assertFalse(payload_kt["input_audio"]["data"].startswith("data:"))
+                self.assertEqual(payload_kt["keyterms"], ["openrouter", "mai-transcribe-2.5"])
+                self.assertNotIn("prompt", payload_kt)
+                self.assertNotIn("reasoning", payload_kt)
+            self.assertEqual(mp3_mock.call_count, 6)
+
+        # 3. High-capacity keyterms (1,000 cap) on microsoft/mai-transcribe-2.5 vs 50 cap on other verified models,
+        #    preserving CI dedupe, oversized-term filtering, and single MP3 encode across transient retries.
+        large_hotwords = [
+            "AlphaTerm",
+            "alphaterm",
+            "Z" * 101,
+            *(f"PersonalTerm{i:04d}" for i in range(1005)),
+        ]
+        ctx_large = AsrContext(hotwords=large_hotwords)
+        retry_calls = 0
+
+        def flaky_or_transport(req: HttpRequest) -> HttpResponse:
+            nonlocal retry_calls
+            retry_calls += 1
+            captured.append(req)
+            if retry_calls == 1:
+                return HttpResponse(status=503, headers={"content-type": "application/json"}, body=b'{"error":{"message":"busy"}}')
+            return HttpResponse(
+                status=200,
+                headers={"content-type": "application/json"},
+                body=json.dumps({"text": "重试后成功"}, ensure_ascii=False).encode("utf-8"),
+            )
+
+        captured.clear()
+        cfg_mai_large = Config()
+        cfg_mai_large.asr.provider = "openrouter"
+        cfg_mai_large.asr.max_retries = 1
+        with mock.patch(
+            "agent_voice_input.asr_base.encode_wav_to_mp3_bytes",
+            return_value=fake_mp3,
+        ) as retry_mp3_mock:
+            prov_mai = create_asr_provider(
+                cfg_mai_large,
+                resolve_credentials(cfg_mai_large, env),
+                env=env,
+                transport=flaky_or_transport,
+                sleep_fn=lambda _: None,
+            )
+            res_large = prov_mai.transcribe(sample_wav, context=ctx_large)
+        self.assertEqual(res_large.text, "重试后成功")
+        self.assertEqual(res_large.retries, 1)
+        self.assertEqual(retry_mp3_mock.call_count, 1)  # encoded once before retry loop
+        payload_large = json.loads(captured[0].body.decode("utf-8"))
+        self.assertEqual(payload_large["model"], "microsoft/mai-transcribe-2.5")
+        self.assertEqual(payload_large["input_audio"]["format"], "mp3")
+        self.assertEqual(len(payload_large["keyterms"]), 1000)
+        self.assertEqual(payload_large["keyterms"][0], "AlphaTerm")
+        self.assertNotIn("alphaterm", payload_large["keyterms"])
+        self.assertNotIn("Z" * 101, payload_large["keyterms"])
+
+        # Other OpenRouter verified keyterms model still capped at 50 terms
+        captured.clear()
+        cfg_other_kt = Config()
+        cfg_other_kt.asr.provider = "openrouter"
+        cfg_other_kt.asr.model = "openai/gpt-transcribe"
+        with mock.patch("agent_voice_input.asr_base.encode_wav_to_mp3_bytes", return_value=None):
+            transcribe(sample_wav, cfg_other_kt, env=env, context=ctx_large, transport=or_transport)
+        payload_other_kt = json.loads(captured[0].body.decode("utf-8"))
+        self.assertEqual(payload_other_kt["input_audio"]["format"], "wav")
+        self.assertEqual(len(payload_other_kt["keyterms"]), 50)
 
         captured.clear()
         cfg_dg = Config()
         cfg_dg.asr.provider = "openrouter"
         cfg_dg.asr.model = "deepgram/nova-3"
-        transcribe(_sample_wav(), cfg_dg, env=env, context=ctx, transport=or_transport)
+        with mock.patch("agent_voice_input.asr_base.encode_wav_to_mp3_bytes", return_value=None):
+            transcribe(sample_wav, cfg_dg, env=env, context=ctx, transport=or_transport)
         payload_dg = json.loads(captured[0].body.decode("utf-8"))
         self.assertNotIn("keyterms", payload_dg)
         self.assertNotIn("prompt", payload_dg)
+
+        # 4. OpenRouter routing suffix (:floor) preserves 1,000-term keyterms cap in final JSON body
+        captured.clear()
+        cfg_floor = Config()
+        cfg_floor.asr.provider = "openrouter"
+        cfg_floor.asr.model = "microsoft/mai-transcribe-2.5:floor"
+        with mock.patch("agent_voice_input.asr_base.encode_wav_to_mp3_bytes", return_value=fake_mp3):
+            transcribe(sample_wav, cfg_floor, env=env, context=ctx_large, transport=or_transport)
+        payload_floor = json.loads(captured[0].body.decode("utf-8"))
+        self.assertEqual(payload_floor["model"], "microsoft/mai-transcribe-2.5:floor")
+        self.assertEqual(payload_floor["input_audio"]["format"], "mp3")
+        self.assertEqual(len(payload_floor["keyterms"]), 1000)
+
+        # 5. Single-segment latency_ms includes MP3 pre-compression & timeout fallback time, while HTTP
+        #    request timeout starts after payload prep; cancelling during encode skips HTTP dispatch.
+        now_box = [100.0]
+
+        def slow_mp3_encode(_wav: bytes, **_kw: object) -> bytes:
+            now_box[0] += 2.5
+            return fake_mp3
+
+        seen_timeouts: list[float] = []
+
+        def timed_transport(req: HttpRequest) -> HttpResponse:
+            seen_timeouts.append(req.timeout_sec)
+            now_box[0] += 0.3
+            captured.append(req)
+            return HttpResponse(
+                status=200,
+                headers={"content-type": "application/json"},
+                body=json.dumps({"text": "带编码耗时统计"}, ensure_ascii=False).encode("utf-8"),
+            )
+
+        captured.clear()
+        cfg_timed = Config()
+        cfg_timed.asr.provider = "openrouter"
+        cfg_timed.asr.timeout_sec = 45.0
+        with mock.patch("agent_voice_input.asr_base.encode_wav_to_mp3_bytes", side_effect=slow_mp3_encode):
+            prov_timed = create_asr_provider(
+                cfg_timed,
+                resolve_credentials(cfg_timed, env),
+                env=env,
+                transport=timed_transport,
+                clock_fn=lambda: now_box[0],
+                sleep_fn=lambda _: None,
+            )
+            res_timed = prov_timed.transcribe(sample_wav, context=ctx)
+        self.assertEqual(res_timed.text, "带编码耗时统计")
+        self.assertEqual(res_timed.latency_ms, 2800)
+        self.assertEqual(len(seen_timeouts), 1)
+        self.assertAlmostEqual(seen_timeouts[0], 45.0, places=3)
+
+        # Encoding timeout fallback (15s elapsed, returns None -> WAV) still counted in latency_ms
+        now_box[0] = 200.0
+        captured.clear()
+
+        def timeout_mp3_encode(_wav: bytes, **_kw: object) -> None:
+            now_box[0] += 15.0
+            return None
+
+        with mock.patch("agent_voice_input.asr_base.encode_wav_to_mp3_bytes", side_effect=timeout_mp3_encode):
+            prov_fb = create_asr_provider(
+                cfg_timed,
+                resolve_credentials(cfg_timed, env),
+                env=env,
+                transport=or_transport,
+                clock_fn=lambda: now_box[0],
+                sleep_fn=lambda _: None,
+            )
+            res_fb = prov_fb.transcribe(sample_wav, context=ctx)
+        self.assertEqual(res_fb.latency_ms, 15000)
+        self.assertEqual(json.loads(captured[0].body.decode("utf-8"))["input_audio"]["format"], "wav")
+
+        # Cancellation triggered during MP3 encoding prevents HTTP dispatch
+        now_box[0] = 300.0
+        captured.clear()
+        cancelled_flag = [False]
+
+        def cancel_during_encode(_wav: bytes, **_kw: object) -> bytes:
+            now_box[0] += 1.2
+            cancelled_flag[0] = True
+            return fake_mp3
+
+        with mock.patch("agent_voice_input.asr_base.encode_wav_to_mp3_bytes", side_effect=cancel_during_encode):
+            prov_cancel = create_asr_provider(
+                cfg_timed,
+                resolve_credentials(cfg_timed, env),
+                env=env,
+                transport=or_transport,
+                clock_fn=lambda: now_box[0],
+                sleep_fn=lambda _: None,
+            )
+            res_cancel = prov_cancel.transcribe(
+                sample_wav,
+                context=ctx,
+                is_cancelled=lambda: cancelled_flag[0],
+            )
+        self.assertEqual(res_cancel.text, "")
+        self.assertEqual(res_cancel.latency_ms, 1200)
+        self.assertEqual(len(captured), 0)
 
     def test_chat_audio_asr_provider_anti_hijacking_sandwich_and_effort_matrix(self) -> None:
         captured: list[HttpRequest] = []

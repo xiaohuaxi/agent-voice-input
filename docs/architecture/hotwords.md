@@ -26,7 +26,7 @@ Storage stays decoupled from narrow ASR caps via deterministic runtime projectio
   - `dashscope` (`qwen3-asr-flash`): **`150` terms / `1,800` chars** (`\n` sep, newline-isolated under `常用技术术语：\n` with `\n\n` section separation to break enumeration recitation inertia)
   - `doubao`: `50` terms / `1,000` chars (`max_term_chars = 60`, `collapse_file_ext = True`)
   - `openai_keywords` (`gpt-transcribe`): `50` terms (native `keywords[]`, `sanitize_openai_keywords = True`)
-  - `openrouter_keyterms` (verified models): `50` terms (`max_term_chars = 100`)
+  - `openrouter_keyterms` (verified models): **`1,000` terms** on `microsoft/mai-transcribe-2.5` (`50` terms on other verified OpenRouter models; `max_term_chars = 100`)
   - `whisper`: `35` terms / `353` chars (`、` sep)
   - `single_hop`: `350` terms / `3,000` chars (`, ` sep)
   - Unverified OpenRouter STT & DeepSeek ASR: `0` terms (rely on Stage 2).

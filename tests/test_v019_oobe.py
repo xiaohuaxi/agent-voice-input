@@ -423,9 +423,9 @@ class Roi1ConfigSigAndReadinessTests(unittest.TestCase):
             self.assertIn("template placeholder", out_st.getvalue())
 
     def test_init_missing_host_deps_doubao_single_key_and_openrouter_templates(self) -> None:
-        # Templates include OPENROUTER_API_KEY and microsoft/mai-transcribe-2
+        # Templates include OPENROUTER_API_KEY and microsoft/mai-transcribe-2.5
         self.assertIn("OPENROUTER_API_KEY", cli_setup_mod._INIT_ENV_TEMPLATE)
-        self.assertIn("microsoft/mai-transcribe-2", cli_setup_mod._INIT_ENV_TEMPLATE)
+        self.assertIn("microsoft/mai-transcribe-2.5", cli_setup_mod._INIT_ENV_TEMPLATE)
         ex_env = (_REPO_ROOT / "config.example.env").read_text(encoding="utf-8")
         self.assertIn("OPENROUTER_API_KEY, OPENAI_API_KEY, or GEMINI_API_KEY", ex_env)
 

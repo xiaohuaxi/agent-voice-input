@@ -572,9 +572,10 @@ class PipelineExplainAliasesAndDoubaoPingTests(unittest.TestCase):
             }
             cfg_auto = Config()
             sel = explain_pipeline_selection(cfg_auto, env=env_multi)
-            self.assertEqual(sel["asr"]["provider"], "dashscope")
+            self.assertEqual(sel["asr"]["provider"], "openrouter")
+            self.assertEqual(sel["asr"]["model"], "microsoft/mai-transcribe-2.5")
             self.assertTrue(sel["asr"]["ready"])
-            self.assertEqual(sel["asr"]["alternatives"], ["doubao", "deepseek", "openrouter"])
+            self.assertEqual(sel["asr"]["alternatives"], ["dashscope", "doubao", "deepseek"])
             # Connected ChatGPT OAuth MUST win over paid DEEPSEEK/OPENROUTER/DASHSCOPE keys
             self.assertEqual(inspect_chatgpt_oauth_status(env_multi)["status"], "connected")
             self.assertEqual(sel["refiner"]["provider"], "chatgpt")

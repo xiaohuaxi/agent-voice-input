@@ -88,7 +88,7 @@ agent-voice-input doctor --ping && agent-voice-input start
 
 | 阶段 | 内置渠道、默认模型与计费 / 凭据 |
 | :--- | :--- |
-| **一阶段 · 语音识别**<br>*主流推荐* | **`dashscope`**（`qwen3-asr-flash`，150 热词，中文/中英混排首选 · [百炼控制台](https://bailian.console.aliyun.com/)）、**`openrouter`**（`microsoft/mai-transcribe-2`，送识别音频约 `$0.10/小时` · [Keys](https://openrouter.ai/keys)）、**`doubao`**（`bigmodel`）、**`openai`**（`gpt-transcribe`）、**`deepseek`**（`deepseek-asr`）—— *任意 1 把 ASR Key（`auto` 自动发现）* |
+| **一阶段 · 语音识别**<br>*主流推荐* | **`openrouter`**（`microsoft/mai-transcribe-2.5`，支持 1,000 条 `keyterms` 与 64 kbps MP3 预压缩，送识别音频约 `$0.10/小时` · [Keys](https://openrouter.ai/keys)）、**`dashscope`**（`qwen3-asr-flash`，150 热词，国内低延迟中文/中英混排备选 · [百炼控制台](https://bailian.console.aliyun.com/)）、**`doubao`**（`bigmodel`）、**`openai`**（`gpt-transcribe`）、**`deepseek`**（`deepseek-asr`）—— *任意 1 把 ASR Key（`auto` 自动发现）* |
 | **一阶段 · 语音识别**<br>*单跳 / 更多* | **`gemini`**（`gemini-3.7-flash`，原生单跳；另支持百炼 `qwen3.8-omni-flash`、OpenAI `gpt-audio-1.5` / `gpt-audio-mini`）、**`groq`**（`whisper-large-v3-turbo` 🧪）、**`siliconflow`**（`FunAudioLLM/SenseVoiceSmall` 🧪）、**`openai-compatible`**（`gpt-4o-mini-transcribe` + `base_url` 🧪）—— *对应 Key（本机回环免 Key）* |
 | **二阶段 · AI 精修**<br>*ChatGPT 订阅* | **`chatgpt`** *（别名 `codex`）*（`gpt-6.1-terra`，默认 `effort = "low"`）—— *推荐：官方 Sign in with ChatGPT OAuth（`agent-voice-input auth login`）直连 `https://api.openai.com/v1/responses`，`auto` **首位优先***；或 **`codex-cli`**（`gpt-6.1-terra`，默认 `effort = "low"`）—— *免额外登录，经本机官方 `codex app-server` 复用 ChatGPT 订阅，`auto` 次位自动识别；均免额外精修 API 费* |
 | **二阶段 · AI 精修**<br>*AGY 订阅* | **`agy`**（`gemini-4-hydrogen`）—— ***需显式启用**（`init --refiner agy` 或 `[refiner] provider = "agy"`），复用本机 Antigravity 订阅，免额外精修 API 费* |
@@ -103,7 +103,7 @@ agent-voice-input doctor --ping && agent-voice-input start
 **免费语音输入法 + Agent Skill / Hook** 会遇到三道结构限制：
 - **提交前原地改好再审阅，且跨应用统一**：`agent-voice-input` 把精修文本填回输入框、**永不自动回车**，统一覆盖终端、IDE、浏览器与 SSH。提交 Hook 只能在各自 Agent *回车之后*介入（Claude Code 与 Codex 不能原地替换已提交消息，Antigravity 无 `UserPromptSubmit` Hook）。
 - **仓库术语贯通两阶段**：通用输入法不读取活跃仓库符号，也无法跨 Agent 共用误听别名。支持热词的 ASR 在一阶段直接注入项目词（如百炼支持 150 词），DeepSeek 等纯音频 ASR 则在二阶段利用词表与别名纠偏。
-- **边际成本极低**：二阶段复用 ChatGPT（官方 OpenAI OAuth）或 Antigravity (`agy`) 订阅，一阶段经本地 VAD 裁掉长停顿后再计费（如 OpenRouter `mai-transcribe-2` 送识别音频约 `$0.10/小时`）。
+- **边际成本极低**：二阶段复用 ChatGPT（官方 OpenAI OAuth）或 Antigravity (`agy`) 订阅，一阶段经本地 VAD 裁掉长停顿后再计费（如 OpenRouter `mai-transcribe-2.5` 送识别音频约 `$0.10/小时`）。
 
 完整对比（含 Whisper / Qwen3-ASR 等本地开源 ASR 与 Typeless / Wispr Flow / Superwhisper 等商业听写软件）：[为什么需要 `agent-voice-input`？](https://github.com/xiaohuaxi/agent-voice-input/blob/main/docs/why-agent-voice-input.zh-CN.md)。
 

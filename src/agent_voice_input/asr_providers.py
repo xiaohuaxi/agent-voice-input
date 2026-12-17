@@ -37,6 +37,7 @@ from .asr_base import (
     _has_any_hotwords,
     _is_vocab_hints_block,
     _normalize_single_hop_text,
+    _prepare_openrouter_stt_audio,
     _prepare_single_hop_audio,
     _resolve_single_hop_snapshot,
     effective_single_hop_timeout_sec,
@@ -865,13 +866,16 @@ class AudioTranscriptionsAsrProvider(_BearerProviderMixin):
         if api_key:
             headers["Authorization"] = f"Bearer {api_key}"
 
+        t0 = self.clock_fn()
         if self.provider_name == "openrouter":
-            # OpenRouter /api/v1/audio/transcriptions accepts JSON input_audio (raw Base64 wav),
+            # OpenRouter /api/v1/audio/transcriptions accepts JSON input_audio (raw Base64 mp3/wav),
             # ignores Whisper 'prompt', and supports 'keyterms' on verified upstream STT models.
-            b64_wav = base64.b64encode(wav_bytes).decode("ascii")
+            # Pre-compress to 64 kbps mono MP3 when ffmpeg is available; gracefully fall back to WAV.
+            audio_bytes, audio_fmt = _prepare_openrouter_stt_audio(wav_bytes)
+            b64_audio = base64.b64encode(audio_bytes).decode("ascii")
             json_payload: dict[str, Any] = {
                 "model": model,
-                "input_audio": {"data": b64_wav, "format": "wav"},
+                "input_audio": {"data": b64_audio, "format": audio_fmt},
                 "response_format": "json",
             }
             if _has_any_hotwords(ctx):
@@ -918,8 +922,7 @@ class AudioTranscriptionsAsrProvider(_BearerProviderMixin):
             headers["Content-Type"] = content_type
 
         eff_timeout = float(self.cfg.asr.timeout_sec)
-        t0 = self.clock_fn()
-        deadline = t0 + eff_timeout
+        deadline = self.clock_fn() + eff_timeout
 
         def _attempt(rem: float) -> str:
             resp = self._send(

@@ -44,7 +44,7 @@ def _render_init_config_toml(
         '# macOS & Windows/WSL2 trigger mode: "tap_toggle" (tap <=0.5s to start/stop, hold 0.8s to cancel) | "ptt" (hold to speak)\n'
         'trigger_mode = "tap_toggle"\n\n'
         "[asr]\n"
-        '# "auto" selects the first configured API key: dashscope -> doubao -> deepseek -> openai -> gemini -> groq -> openrouter -> siliconflow\n'
+        '# "auto" prefers the owning provider when an explicit `model` unambiguously matches a configured key; otherwise selects the first configured API key: openrouter -> dashscope -> doubao -> deepseek -> openai -> gemini -> groq -> siliconflow\n'
         f'provider = "{asr_provider}"\n\n'
         '# Thinking budget: "" (recommended low-latency default: "none") | "default" | "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max"\n'
         '# effort = ""\n\n'
@@ -81,7 +81,7 @@ _INIT_ENV_TEMPLATE = """\
 # DeepSeek official API [Mainland China] (single key for Stage 1 deepseek-asr + Stage 2 deepseek-flash)
 # DEEPSEEK_API_KEY="sk-..."
 
-# OpenRouter [Global] (aggregator: Stage 1 microsoft/mai-transcribe-2 + Stage 2 google/gemini-3.8-flash)
+# OpenRouter [Global] (aggregator: Stage 1 microsoft/mai-transcribe-2.5 + Stage 2 google/gemini-3.8-flash)
 # Console: https://openrouter.ai/keys
 # OPENROUTER_API_KEY="sk-or-..."
 

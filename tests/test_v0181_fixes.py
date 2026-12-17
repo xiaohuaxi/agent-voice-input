@@ -231,7 +231,7 @@ class TestRefinerPriorityAndEffortV0181(unittest.TestCase):
     def test_openrouter_above_deepseek_and_dashscope_while_openai_gemini_stay_below_dashscope(self) -> None:
         from agent_voice_input.config import DEFAULT_ASR_MODELS
 
-        self.assertEqual(DEFAULT_ASR_MODELS["openrouter"], "microsoft/mai-transcribe-2")
+        self.assertEqual(DEFAULT_ASR_MODELS["openrouter"], "microsoft/mai-transcribe-2.5")
         self.assertEqual(HOTWORDS_QUOTA_SPECS["dashscope"].max_terms, 150)
         self.assertEqual(HOTWORDS_QUOTA_SPECS["dashscope"].max_chars, 1800)
 

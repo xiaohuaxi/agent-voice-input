@@ -9,7 +9,7 @@
 | Provider | Default Model | Hotwords / Context | Highlights & Best Fit |
 | :--- | :--- | :--- | :--- |
 | **Alibaba Bailian (`dashscope`)** `✅` | `qwen3-asr-flash` | **150 terms / 1,800 chars** + recent dialogue | Top choice for Chinese & mixed CN/EN dictation; wide hotword capacity and low latency ([API Key Console](https://bailian.console.aliyun.com/)) |
-| **OpenRouter (`openrouter`)** `✅` | `microsoft/mai-transcribe-2` | Native `keyterms` (**50 terms**) | ~`$0.10/hr` base rate; rock-solid transcription + native keyterms; great global/aggregator default ([API Keys](https://openrouter.ai/keys)) |
+| **OpenRouter (`openrouter`)** `✅` | `microsoft/mai-transcribe-2.5` | Native `keyterms` (**1,000 terms** on `mai-transcribe-2.5`; 50 on other verified models) | ~`$0.10/hr` base rate; 64 kbps MP3 pre-compression (WAV fallback); top accuracy + native keyterms; preferred `auto` default ([API Keys](https://openrouter.ai/keys)) |
 | **Doubao (`doubao`)** `✅` | `bigmodel` | **50 terms / 1,000 chars** + dialogue | Fast Mainland China alternative; single-header `DOUBAO_SPEECH_API_KEY` (no `APP_ID` required) |
 | **OpenAI (`openai`)** `✅` | `gpt-transcribe` *(also `gpt-4o-transcribe`)* | Native `keywords[]` (**50 terms** on `gpt-transcribe`) | Strong English & multilingual STT; pairs natively with `gpt-6.1-terra` refinement |
 | **DeepSeek (`deepseek`)** `✅` | `deepseek-asr` | None *(rely on Stage 2 refiner)* | Official `/v1/tools/asr` with 21-language auto-detect; ultra-low cost single-key two-stage |
@@ -26,10 +26,10 @@
 | :--- | :--- | :--- | :--- |
 | **Best Quality with ChatGPT / AGY Subscription** | `dashscope` `✅`, `openrouter` `✅`, `doubao` `✅`, `openai` `✅`, or `deepseek` `✅` | `chatgpt` `✅` *(recommended; auto-selected first after `auth login`)*, `codex-cli` `✅` *(zero-extra-login via local `codex app-server`; auto-detected second)*, or `agy` `✅` *(explicit opt-in)* | 1 Stage 1 speech key + `agent-voice-input auth login` (or existing ChatGPT `codex` / `agy` CLI login) |
 | **Mainland China Daily Driver (CN / Mixed CN–EN)** | `dashscope` (`qwen3-asr-flash` `✅`, 150 terms / 1,800 chars) or `doubao` (`bigmodel` `✅`, 50 / 1,000) | Tier 1: `chatgpt` `✅` / `agy` `✅` / `openrouter` `✅` *(or Tier 2 budget: `deepseek` `✅` / `dashscope` `✅`)* | `DASHSCOPE_API_KEY` or `DOUBAO_SPEECH_API_KEY` + ChatGPT OAuth / preferred Stage 2 key |
-| **Global / Aggregator Single-Key (High Quality)** | `openrouter` (`microsoft/mai-transcribe-2` `✅`, ~$0.10/hr, two-stage) or `openai` (`gpt-transcribe` `✅`) | `openrouter` (`google/gemini-3.8-flash` `✅`) or `openai` (`gpt-6.1-terra` `✅`) | Just 1 key: `OPENROUTER_API_KEY` or `OPENAI_API_KEY` |
+| **Global / Aggregator Single-Key (High Quality)** | `openrouter` (`microsoft/mai-transcribe-2.5` `✅`, ~$0.10/hr, two-stage) or `openai` (`gpt-transcribe` `✅`) | `openrouter` (`google/gemini-3.8-flash` `✅`) or `openai` (`gpt-6.1-terra` `✅`) | Just 1 key: `OPENROUTER_API_KEY` or `OPENAI_API_KEY` |
 | **Minimal 1-Key Budget or Single-Hop** | `deepseek` `✅` *(budget two-stage)*, `dashscope` `✅` *(two-stage or `qwen3.8-omni-flash` single-hop)*, or `gemini` `✅` *(native single-hop)* | Built-in default for two-stage, or skipped in single-hop | Just 1 key: `DEEPSEEK_API_KEY`, `DASHSCOPE_API_KEY`, or `GEMINI_API_KEY` |
 
-> **OpenRouter**: Use OpenRouter in **two-stage** mode (`microsoft/mai-transcribe-2` + `google/gemini-3.8-flash`). Single-hop multimodal chat-audio on OpenRouter is intentionally omitted from recommended recipes because skipping explicit cache writes on `< 50K` sessions makes repeated single-hop audio calls pricier than two-stage.
+> **OpenRouter**: Use OpenRouter in **two-stage** mode (`microsoft/mai-transcribe-2.5` + `google/gemini-3.8-flash`). Single-hop multimodal chat-audio on OpenRouter is intentionally omitted from recommended recipes because skipping explicit cache writes on `< 50K` sessions makes repeated single-hop audio calls pricier than two-stage.
 >
 > **Two-stage vs. Single-hop**: **Two-stage** gives the widest provider choice (including 1-key `openrouter` and `deepseek`), lets you reuse ChatGPT (official OpenAI OAuth) or AGY subscriptions for top-tier refinement, and handles long technical dictation most reliably. **Single-hop** (`gemini`, DashScope `qwen3.8-omni-flash`, or OpenAI `gpt-audio-1.5` / `gpt-audio-mini`) is simpler with one request and one key, and sends audio plus session context directly to that single multimodal provider.
 >
@@ -50,7 +50,7 @@ Configuration priority: `CLI flags > ~/.agent-voice-input/config.toml > built-in
 | **`dashscope`** | `asr`, `refiner` | `✅` | `qwen3-asr-flash` *(or single-hop `qwen3.8-omni-flash`)* | `qwen3.8-flash` | `DASHSCOPE_API_KEY` *(compat: `ALI_API_KEY`)* |
 | **`doubao`** | `asr` | `✅` | `bigmodel` | — | `DOUBAO_SPEECH_API_KEY` *(single-header `X-Api-Key`, no `APP_ID` needed; compat: `DOUBAO_ASR_API_KEY` or legacy `DOUBAO_ASR_APP_ID` + `DOUBAO_ASR_API_KEY`; `asr.doubao_resource_id = "auto"` prefers sync `volc.bigasr.auc_turbo` with cached fallback to `volc.seedasr.auc` / `volc.bigasr.auc`)* |
 | **`volcengine`** | `refiner` | `✅` | — | `doubao-seed-2-0-mini-260428` | `ARK_API_KEY` *(compat: `VOLCENGINE_API_KEY`, `HUOSHAN_API_KEY`)* |
-| **`openrouter`** | `asr`, `refiner` | `✅` | `microsoft/mai-transcribe-2` *(~$0.10/hr, native `keyterms`)* | `google/gemini-3.8-flash` *(default `effort = "low"`)* | `OPENROUTER_API_KEY` |
+| **`openrouter`** | `asr`, `refiner` | `✅` | `microsoft/mai-transcribe-2.5` *(~$0.10/hr, 64 kbps MP3 upload, native `keyterms` up to 1,000 terms)* | `google/gemini-3.8-flash` *(default `effort = "low"`)* | `OPENROUTER_API_KEY` |
 | **`gemini`** | `asr`, `refiner` | `✅` | `gemini-3.7-flash` *(single-hop)* | `gemini-3.7-flash` | `GEMINI_API_KEY` |
 | **`openai`** | `asr`, `refiner` | `✅` | `gpt-transcribe` *(or single-hop `gpt-audio-1.5` / `gpt-audio-mini`)* | `gpt-6.1-terra` *(default `effort = "low"`)* | `OPENAI_API_KEY` |
 | **`groq`** | `asr`, `refiner` | `🧪` | `whisper-large-v3-turbo` | `llama-3.3-70b-versatile` | `GROQ_API_KEY` |
@@ -60,7 +60,7 @@ Configuration priority: `CLI flags > ~/.agent-voice-input/config.toml > built-in
 
 ### Built-in `auto` Resolution Order
 
-- **`asr.provider = "auto"`** (default): picks the first configured credential in order `dashscope -> doubao -> deepseek -> openai -> gemini -> groq -> openrouter -> siliconflow`.
+- **`asr.provider = "auto"`** (default): when an explicit `asr.model` unambiguously belongs to a provider with configured credentials (and `base_url` / `api_key_env` are unset), prefers that provider; otherwise picks the first configured credential in order `openrouter -> dashscope -> doubao -> deepseek -> openai -> gemini -> groq -> siliconflow`.
 - **`refiner.provider = "auto"`** (default, billing-safe):
   1. **Explicit config first**: If `refiner.base_url` or `refiner.api_key_env` is explicitly set, explicit configuration still takes precedence over ChatGPT subscription auto-routing.
   2. Otherwise (when `base_url` and `api_key_env` are unset), checks local official ChatGPT OAuth state (`<app_home>/auth/chatgpt.json`, pure offline read; **never** reads `~/.codex/auth.json`). When signed in (`connected`), selects `chatgpt` first (zero subprocesses; never enables Fast mode).
@@ -105,7 +105,7 @@ provider = "chatgpt"             # Run `agent-voice-input auth login` once (alia
 ```toml
 # Recipe 2: Single-key two-stage via OpenRouter or DeepSeek (uses built-in defaults)
 [asr]
-provider = "openrouter"          # microsoft/mai-transcribe-2; or "deepseek" (deepseek-asr)
+provider = "openrouter"          # microsoft/mai-transcribe-2.5; or "deepseek" (deepseek-asr)
 
 [refiner]
 provider = "openrouter"          # google/gemini-3.8-flash; or "deepseek" (deepseek-flash)

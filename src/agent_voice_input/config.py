@@ -157,13 +157,13 @@ VALID_EFFORTS = frozenset(
 VALID_REFINER_EFFORTS = VALID_EFFORTS
 
 ASR_AUTO_PRIORITY: tuple[str, ...] = (
+    "openrouter",
     "dashscope",
     "doubao",
     "deepseek",
     "openai",
     "gemini",
     "groq",
-    "openrouter",
     "siliconflow",
 )
 
@@ -190,7 +190,7 @@ REFINER_AUTO_PRIORITY: tuple[str, ...] = (
 DEFAULT_ASR_MODELS: dict[str, str] = {
     "dashscope": "qwen3-asr-flash",
     "doubao": "bigmodel",
-    "openrouter": "microsoft/mai-transcribe-2",
+    "openrouter": "microsoft/mai-transcribe-2.5",
     "gemini": "gemini-3.7-flash",
     "openai": "gpt-transcribe",
     "deepseek": "deepseek-asr",
@@ -3476,6 +3476,40 @@ def _infer_provider_from_explicit_asr_hints(asr_cfg: AsrConfig) -> str | None:
     return None
 
 
+def _infer_provider_from_asr_model(model: str) -> str | None:
+    """Infer canonical built-in ASR provider from an explicit model ID when unambiguous."""
+    m = model.strip().lower()
+    if not m:
+        return None
+    if "/" in m:
+        vendor, _, slug = m.partition("/")
+        if not vendor or not slug:
+            return None
+        if vendor == "models" and slug.startswith("gemini"):
+            return "gemini"
+        if vendor in ("funaudiollm", "teleai"):
+            return "siliconflow"
+        return "openrouter"
+    if m == "bigmodel" or m.startswith("doubao"):
+        return "doubao"
+    if m.startswith(("qwen", "paraformer", "fun-asr", "sensevoice")):
+        return "dashscope"
+    if m == "deepseek-asr" or m.startswith("deepseek-"):
+        return "deepseek"
+    if m.startswith("gemini"):
+        return "gemini"
+    if m.startswith("whisper-large-v3"):
+        return "groq"
+    if (
+        m == "whisper-1"
+        or m == "gpt-transcribe"
+        or m.startswith(("gpt-transcribe-", "gpt-audio"))
+        or (m.startswith("gpt-4o") and ("transcribe" in m or "audio" in m))
+    ):
+        return "openai"
+    return None
+
+
 def select_asr_provider(cfg: Config, creds: ProviderCredentials) -> str:
     """Resolve effective canonical ASR provider name without cross-vendor key leakage."""
     prov = cfg.asr.canonical_provider()
@@ -3489,6 +3523,10 @@ def select_asr_provider(cfg: Config, creds: ProviderCredentials) -> str:
     inferred = _infer_provider_from_explicit_asr_hints(cfg.asr)
     if inferred is not None:
         return inferred
+
+    model_prov = _infer_provider_from_asr_model(cfg.asr.model)
+    if model_prov is not None and creds.for_provider(model_prov) is not None:
+        return model_prov
 
     for candidate in ASR_AUTO_PRIORITY:
         if creds.for_provider(candidate) is not None:
@@ -3592,10 +3630,18 @@ def explain_pipeline_selection(
         asr_ready = bool(asr_item)
         asr_cred_src = asr_item.source_env if asr_item else ""
 
+    explicit_asr_hint = _infer_provider_from_explicit_asr_hints(cfg.asr)
+    model_asr_hint = (
+        _infer_provider_from_asr_model(cfg.asr.model)
+        if raw_asr_prov == "auto" and explicit_asr_hint is None
+        else None
+    )
     if raw_asr_prov != "auto":
         asr_reason = f"explicit asr.provider={eff_asr}"
-    elif _infer_provider_from_explicit_asr_hints(cfg.asr) is not None:
+    elif explicit_asr_hint is not None:
         asr_reason = f"inferred from explicit asr config ({eff_asr})"
+    elif asr_ready and model_asr_hint == eff_asr:
+        asr_reason = f"inferred from explicit asr.model ({asr_cred_src})"
     elif asr_ready:
         asr_reason = f"auto priority ({asr_cred_src})"
     else:

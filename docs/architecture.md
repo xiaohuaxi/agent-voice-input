@@ -87,7 +87,7 @@ Global Hotkey / CLI IPC (`control.sock`: toggle | rec_start | rec_stop | cancel)
 | Module | Responsibility |
 | --- | --- |
 | `asr_base.py` | `AsrError`, `BaseAsrProvider`, shared context/hotword/single-hop helpers. |
-| `asr_providers.py`, `asr_doubao.py` | Cloud/local ASR factory (`dashscope`, `doubao`, `gemini`, `openai`, `deepseek`, `groq`, `openrouter`, `siliconflow`, `openai-compatible`). |
+| `asr_providers.py`, `asr_doubao.py` | Cloud/local ASR factory (`openrouter` 64kbps MP3 pre-compression w/ WAV fallback, `dashscope`, `doubao`, `gemini`, `openai`, `deepseek`, `groq`, `siliconflow`, `openai-compatible`). |
 | `refiner.py`, `refiner_core.py` | Stage 2 factory, prompt/context chunk builders, retry loop, Stage 1 raw fallback. |
 | `general_history.py` | Pure in-memory `general`-mode personal dictation history (10K sealed chunks, 40K cap, global/app scope, zero disk I/O). |
 | `refiner_responses.py` | `OpenAIResponsesRefiner` for official OpenAI Responses API (`openai` API key) and official Sign in with ChatGPT OAuth (`chatgpt`, alias `codex`, pinned to `https://api.openai.com/v1/responses`). |
@@ -114,7 +114,7 @@ Global Hotkey / CLI IPC (`control.sock`: toggle | rec_start | rec_stop | cancel)
 ### Runtime & Host Dependencies
 - **Stdlib-only Python 3.10+**: `src/agent_voice_input/` and `bin/agent-voice-input` use zero third-party Python packages; vendored zero-dependency helpers live under `src/agent_voice_input/_vendor/py_zerokit/` (prefer reuse; upgrade/drift-check via `py-zerokit-vendor sync` / `check`).
 - **Host binaries**:
-  - `ffmpeg`: audio capture, decoding, and optional MP3 archive encoding.
+  - `ffmpeg`: audio capture, decoding, OpenRouter `/audio/transcriptions` & single-hop 64 kbps MP3 pre-compression (graceful WAV fallback when absent), and optional MP3 archive encoding.
   - `powershell.exe` (WSL2): native Windows hotkey, WASAPI capture, HUD, and clipboard bridge.
   - `swiftc` + `osascript` (macOS): on-demand `mac_shim` compilation and Ghostty scripting.
   - `tmux`, `xclip`, `xdotool`, `wl-copy`, `gdbus`, `gsettings` (Linux): delivery, HUD, and shortcuts.

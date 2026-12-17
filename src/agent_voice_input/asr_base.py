@@ -454,6 +454,14 @@ def _prepare_single_hop_audio(wav_bytes: bytes) -> tuple[bytes, str]:
     return wav_bytes, "wav"
 
 
+def _prepare_openrouter_stt_audio(wav_bytes: bytes) -> tuple[bytes, str]:
+    """Pre-compress OpenRouter /audio/transcriptions WAV to 64 kbps mono MP3 when ffmpeg is available."""
+    mp3_bytes = encode_wav_to_mp3_bytes(wav_bytes)
+    if mp3_bytes is not None:
+        return mp3_bytes, "mp3"
+    return wav_bytes, "wav"
+
+
 def effective_single_hop_timeout_sec(configured_sec: float, wav_bytes: bytes) -> float:
     """Scale single-hop timeout for >60s audio while preserving explicit short timeouts."""
     base = max(0.005, float(configured_sec))

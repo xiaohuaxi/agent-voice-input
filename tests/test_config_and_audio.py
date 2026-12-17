@@ -67,12 +67,14 @@ from agent_voice_input.config import (  # noqa: E402
     VALID_EFFORTS,
     VALID_REFINER_PROVIDERS,
     VALID_SILENCE_TRIM,
+    _infer_provider_from_asr_model,
     classify_asr_model_api,
     default_config_file_candidates,
     default_env_file_candidates,
     detect_legacy_config_migration_hint,
     ensure_app_dir,
     ensure_secure_dir,
+    explain_pipeline_selection,
     get_runtime_dir,
     is_dashscope_omni_chat_model,
     load_config,
@@ -874,27 +876,27 @@ class ConfigAndCredentialsTests(unittest.TestCase):
         cfg = Config()
         self.assertEqual(
             ASR_AUTO_PRIORITY,
-            ("dashscope", "doubao", "deepseek", "openai", "gemini", "groq", "openrouter", "siliconflow"),
+            ("openrouter", "dashscope", "doubao", "deepseek", "openai", "gemini", "groq", "siliconflow"),
         )
         # Full ordered priority chain check (canonical DOUBAO_SPEECH_API_KEY)
         full_env = {
+            "OPENROUTER_API_KEY": "k_or",
             "DASHSCOPE_API_KEY": "k_dash",
             "DOUBAO_SPEECH_API_KEY": "k_db",
             "DEEPSEEK_API_KEY": "k_ds",
             "OPENAI_API_KEY": "k_oai",
             "GEMINI_API_KEY": "k_gem",
             "GROQ_API_KEY": "k_groq",
-            "OPENROUTER_API_KEY": "k_or",
             "SILICONFLOW_API_KEY": "k_sf",
         }
         expected_chain = [
+            ("OPENROUTER_API_KEY", "openrouter"),
             ("DASHSCOPE_API_KEY", "dashscope"),
             ("DOUBAO_SPEECH_API_KEY", "doubao"),
             ("DEEPSEEK_API_KEY", "deepseek"),
             ("OPENAI_API_KEY", "openai"),
             ("GEMINI_API_KEY", "gemini"),
             ("GROQ_API_KEY", "groq"),
-            ("OPENROUTER_API_KEY", "openrouter"),
             ("SILICONFLOW_API_KEY", "siliconflow"),
         ]
         cur_env = dict(full_env)
@@ -904,6 +906,21 @@ class ConfigAndCredentialsTests(unittest.TestCase):
                 expected_prov,
             )
             cur_env.pop(env_key)
+        # Both OPENROUTER_API_KEY and DASHSCOPE_API_KEY configured: auto prefers openrouter (mai-transcribe-2.5)
+        both_env = {"OPENROUTER_API_KEY": "k_or", "DASHSCOPE_API_KEY": "k_dash"}
+        self.assertEqual(select_asr_provider(cfg, resolve_credentials(cfg, both_env)), "openrouter")
+        self.assertEqual(cfg.asr.effective_model("openrouter"), "microsoft/mai-transcribe-2.5")
+        # DashScope-only env seamlessly falls back to dashscope (qwen3-asr-flash)
+        dash_only_env = {"DASHSCOPE_API_KEY": "k_dash"}
+        self.assertEqual(select_asr_provider(cfg, resolve_credentials(cfg, dash_only_env)), "dashscope")
+        self.assertEqual(cfg.asr.effective_model("dashscope"), "qwen3-asr-flash")
+        # Explicit provider="dashscope" remains 100% compatible even when OPENROUTER_API_KEY is present
+        cfg_explicit_dash = Config()
+        cfg_explicit_dash.asr.provider = "dashscope"
+        self.assertEqual(
+            select_asr_provider(cfg_explicit_dash, resolve_credentials(cfg_explicit_dash, both_env)),
+            "dashscope",
+        )
         # Empty env defaults to dashscope
         self.assertEqual(select_asr_provider(cfg, resolve_credentials(cfg, {})), "dashscope")
 
@@ -926,6 +943,162 @@ class ConfigAndCredentialsTests(unittest.TestCase):
             ),
             "doubao",
         )
+
+    def test_auto_provider_with_explicit_asr_model_multi_credential_routing(self) -> None:
+        from agent_voice_input.asr_providers import create_asr_provider
+
+        full_env = {
+            "OPENROUTER_API_KEY": "k_or",
+            "DASHSCOPE_API_KEY": "k_dash",
+            "DOUBAO_SPEECH_API_KEY": "k_db",
+            "DEEPSEEK_API_KEY": "k_ds",
+            "OPENAI_API_KEY": "k_oai",
+            "GEMINI_API_KEY": "k_gem",
+            "GROQ_API_KEY": "k_groq",
+            "SILICONFLOW_API_KEY": "k_sf",
+        }
+
+        # Direct model-to-provider classifier coverage (all built-in vendors + edge cases)
+        model_cases = [
+            ("", None),
+            ("/missing-vendor", None),
+            ("missing-slug/", None),
+            ("custom-local-stt", None),
+            ("bigmodel", "doubao"),
+            ("doubao-asr", "doubao"),
+            ("qwen3-asr-flash", "dashscope"),
+            ("paraformer-v2", "dashscope"),
+            ("fun-asr-realtime", "dashscope"),
+            ("sensevoice-v1", "dashscope"),
+            ("deepseek-asr", "deepseek"),
+            ("gemini-3.7-flash", "gemini"),
+            ("models/gemini-3.7-flash", "gemini"),
+            ("models/gemini-2.5-flash", "gemini"),
+            ("whisper-large-v3-turbo", "groq"),
+            ("whisper-1", "openai"),
+            ("gpt-transcribe", "openai"),
+            ("gpt-transcribe-mini", "openai"),
+            ("gpt-4o-mini-transcribe", "openai"),
+            ("gpt-audio-mini", "openai"),
+            ("gpt-4o-audio-preview", "openai"),
+            ("FunAudioLLM/SenseVoiceSmall", "siliconflow"),
+            ("TeleAI/TeleSpeechASR", "siliconflow"),
+            ("microsoft/mai-transcribe-2.5", "openrouter"),
+            ("microsoft/mai-transcribe-2.5:floor", "openrouter"),
+            ("openai/gpt-4o-mini-transcribe", "openrouter"),
+            ("google/gemini-2.5-flash", "openrouter"),
+        ]
+        for raw_model, expected in model_cases:
+            self.assertEqual(_infer_provider_from_asr_model(raw_model), expected, raw_model)
+
+        # Multi-credential auto routing: empty model uses OpenRouter priority; explicit vendor models
+        # stay on their owning vendor (when credentials exist) across load_config, explain, and factory.
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            cfg_dir = home / ".agent-voice-input"
+            cfg_dir.mkdir(parents=True)
+            base_env = {"HOME": str(home), **full_env}
+
+            # 1) Empty model -> openrouter (microsoft/mai-transcribe-2.5)
+            (cfg_dir / "config.toml").write_text('[asr]\nprovider = "auto"\n', encoding="utf-8")
+            cfg_empty, _ = load_config(env=base_env, home_dir=home)
+            pipe_empty = explain_pipeline_selection(cfg_empty, env=base_env)
+            self.assertEqual(pipe_empty["asr"]["provider"], "openrouter")
+            self.assertEqual(pipe_empty["asr"]["model"], "microsoft/mai-transcribe-2.5")
+            self.assertEqual(pipe_empty["asr"]["reason"], "auto priority (OPENROUTER_API_KEY)")
+
+            # 2) Explicit vendor models with multi-credentials -> owning vendor
+            routing_cases = [
+                ("qwen3-asr-flash", "dashscope", "DASHSCOPE_API_KEY"),
+                ("bigmodel", "doubao", "DOUBAO_SPEECH_API_KEY"),
+                ("deepseek-asr", "deepseek", "DEEPSEEK_API_KEY"),
+                ("gemini-3.7-flash", "gemini", "GEMINI_API_KEY"),
+                ("models/gemini-3.7-flash", "gemini", "GEMINI_API_KEY"),
+                ("whisper-large-v3-turbo", "groq", "GROQ_API_KEY"),
+                ("gpt-4o-mini-transcribe", "openai", "OPENAI_API_KEY"),
+                ("FunAudioLLM/SenseVoiceSmall", "siliconflow", "SILICONFLOW_API_KEY"),
+                ("openai/gpt-4o-mini-transcribe", "openrouter", "OPENROUTER_API_KEY"),
+                ("google/gemini-2.5-flash", "openrouter", "OPENROUTER_API_KEY"),
+            ]
+            for model_id, expected_prov, expected_env in routing_cases:
+                (cfg_dir / "config.toml").write_text(
+                    f'[asr]\nprovider = "auto"\nmodel = "{model_id}"\n',
+                    encoding="utf-8",
+                )
+                loaded_cfg, _ = load_config(env=base_env, home_dir=home)
+                creds = resolve_credentials(loaded_cfg, base_env)
+                self.assertEqual(select_asr_provider(loaded_cfg, creds), expected_prov, model_id)
+                pipe = explain_pipeline_selection(loaded_cfg, creds, base_env)
+                self.assertEqual(pipe["asr"]["provider"], expected_prov, model_id)
+                self.assertEqual(pipe["asr"]["model"], model_id)
+                self.assertTrue(pipe["asr"]["ready"])
+                self.assertEqual(pipe["asr"]["reason"], f"inferred from explicit asr.model ({expected_env})")
+                runtime_prov = create_asr_provider(loaded_cfg, creds, env=base_env)
+                self.assertEqual(runtime_prov.provider_name, expected_prov, model_id)
+
+            # 2b) Regression: with both OPENROUTER_API_KEY and GEMINI_API_KEY set and asr.provider="auto",
+            #     native "models/gemini-3.7-flash" routes to "gemini" while "google/gemini-2.5-flash" routes to "openrouter".
+            or_gem_env = {"HOME": str(home), "OPENROUTER_API_KEY": "k_or", "GEMINI_API_KEY": "k_gem"}
+            for model_id, expected_prov, expected_env in (
+                ("models/gemini-3.7-flash", "gemini", "GEMINI_API_KEY"),
+                ("google/gemini-2.5-flash", "openrouter", "OPENROUTER_API_KEY"),
+            ):
+                (cfg_dir / "config.toml").write_text(
+                    f'[asr]\nprovider = "auto"\nmodel = "{model_id}"\n',
+                    encoding="utf-8",
+                )
+                loaded_cfg, _ = load_config(env=or_gem_env, home_dir=home)
+                creds = resolve_credentials(loaded_cfg, or_gem_env)
+                self.assertEqual(select_asr_provider(loaded_cfg, creds), expected_prov, model_id)
+                pipe = explain_pipeline_selection(loaded_cfg, creds, or_gem_env)
+                self.assertEqual(pipe["asr"]["provider"], expected_prov, model_id)
+                self.assertEqual(pipe["asr"]["reason"], f"inferred from explicit asr.model ({expected_env})")
+                runtime_prov = create_asr_provider(loaded_cfg, creds, env=or_gem_env)
+                self.assertEqual(runtime_prov.provider_name, expected_prov, model_id)
+
+            # 3) Explicit model whose vendor lacks credentials falls back to ASR_AUTO_PRIORITY consistently:
+            #    - bigmodel with only OPENROUTER_API_KEY -> openrouter fails fast in load_config (unknown api)
+            or_only_env = {"HOME": str(home), "OPENROUTER_API_KEY": "k_or"}
+            (cfg_dir / "config.toml").write_text(
+                '[asr]\nprovider = "auto"\nmodel = "bigmodel"\n',
+                encoding="utf-8",
+            )
+            with self.assertRaises(ConfigError):
+                load_config(env=or_only_env, home_dir=home)
+
+            #    - qwen3-asr-flash with only OPENROUTER_API_KEY -> falls back to openrouter consistently
+            (cfg_dir / "config.toml").write_text(
+                '[asr]\nprovider = "auto"\nmodel = "qwen3-asr-flash"\n',
+                encoding="utf-8",
+            )
+            cfg_no_dash, _ = load_config(env=or_only_env, home_dir=home)
+            pipe_no_dash = explain_pipeline_selection(cfg_no_dash, env=or_only_env)
+            self.assertEqual(pipe_no_dash["asr"]["provider"], "openrouter")
+            self.assertEqual(pipe_no_dash["asr"]["reason"], "auto priority (OPENROUTER_API_KEY)")
+
+            #    - No ASR credentials at all + qwen3-asr-flash -> unready default fallback (never empty-env reason)
+            empty_env = {"HOME": str(home)}
+            cfg_no_creds, _ = load_config(env=empty_env, home_dir=home)
+            pipe_no_creds = explain_pipeline_selection(cfg_no_creds, env=empty_env)
+            self.assertEqual(pipe_no_creds["asr"]["provider"], "dashscope")
+            self.assertFalse(pipe_no_creds["asr"]["ready"])
+            self.assertEqual(
+                pipe_no_creds["asr"]["reason"],
+                "auto default fallback (no ASR credentials configured)",
+            )
+
+            # 4) Explicit base_url still takes precedence over model inference
+            (cfg_dir / "config.toml").write_text(
+                '[asr]\nprovider = "auto"\nmodel = "gpt-4o-mini-transcribe"\nbase_url = "https://stt.corp.example/v1"\n',
+                encoding="utf-8",
+            )
+            cfg_custom_url, _ = load_config(env=base_env, home_dir=home)
+            pipe_custom_url = explain_pipeline_selection(cfg_custom_url, env=base_env)
+            self.assertEqual(pipe_custom_url["asr"]["provider"], "openai-compatible")
+            self.assertEqual(
+                pipe_custom_url["asr"]["reason"],
+                "inferred from explicit asr config (openai-compatible)",
+            )
 
     def test_redact_secrets_dict_repr_custom_env_and_no_false_positive_on_tokens_count(self) -> None:
         dyn_sk = "sk-" + ("z" * 20)
@@ -1155,7 +1328,7 @@ class ConfigAndCredentialsTests(unittest.TestCase):
         # Built-in default models, efforts & base_urls strictly match v0.9-1 / v0.10-1 table
         self.assertEqual(DEFAULT_ASR_MODELS["dashscope"], "qwen3-asr-flash")
         self.assertEqual(DEFAULT_ASR_MODELS["doubao"], "bigmodel")
-        self.assertEqual(DEFAULT_ASR_MODELS["openrouter"], "microsoft/mai-transcribe-2")
+        self.assertEqual(DEFAULT_ASR_MODELS["openrouter"], "microsoft/mai-transcribe-2.5")
         self.assertEqual(DEFAULT_ASR_MODELS["gemini"], "gemini-3.7-flash")
         self.assertEqual(DEFAULT_ASR_MODELS["openai"], "gpt-transcribe")
         self.assertEqual(DEFAULT_ASR_MODELS["deepseek"], "deepseek-asr")
@@ -1373,7 +1546,7 @@ class ConfigAndCredentialsTests(unittest.TestCase):
                 cli_overrides={"asr.provider": "openrouter", "refiner.provider": "openrouter"},
             )
             self.assertEqual(cfg_sw.asr.effective_base_url(), "https://openrouter.ai/api/v1")
-            self.assertEqual(cfg_sw.asr.effective_model(), "microsoft/mai-transcribe-2")
+            self.assertEqual(cfg_sw.asr.effective_model(), "microsoft/mai-transcribe-2.5")
             self.assertEqual(cfg_sw.asr.api_key_env, "")
             self.assertEqual(cfg_sw.refiner.effective_base_url(), "https://openrouter.ai/api/v1")
             self.assertEqual(cfg_sw.refiner.model, "google/gemini-3.8-flash")
@@ -1429,6 +1602,7 @@ class ConfigAndCredentialsTests(unittest.TestCase):
     def test_asr_api_auto_classification_and_native_incompatibility_checks(self) -> None:
         # Dedicated STT models -> audio-transcriptions (including gemini-*-transcribe & voxtral-mini-3b-2507 / -stt)
         for stt_model in (
+            "microsoft/mai-transcribe-2.5",
             "microsoft/mai-transcribe-2",
             "qwen/qwen3-asr-1.7b",
             "openai/whisper-large-v3-turbo",

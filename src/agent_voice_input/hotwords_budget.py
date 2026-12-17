@@ -1,7 +1,7 @@
 """Stage 1/2 ASR hotwords quota specs, provider budgeting, projection, and vocabulary hint formatting."""
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import html
 from pathlib import Path
 import re
@@ -47,6 +47,7 @@ _OPENAI_KEYWORD_FORBIDDEN_RE = _XML_BRACKET_RE
 # unverified models (e.g. mistralai/voxtral-mini-3b-2507) are excluded until protocol-verified.
 _OPENROUTER_KEYTERMS_MODELS: frozenset[str] = frozenset(
     {
+        "microsoft/mai-transcribe-2.5",
         "microsoft/mai-transcribe-2",
         "openai/gpt-transcribe",
         "x-ai/grok-stt-2.0",
@@ -56,6 +57,13 @@ _OPENROUTER_KEYTERMS_MODELS: frozenset[str] = frozenset(
         "assemblyai/universal-3-6-pro",
     }
 )
+
+# Per-model keyterms term-count overrides for OpenRouter STT models verified with higher capacity.
+# microsoft/mai-transcribe-2.5 (Azure Speech PhraseList) is live-verified up to 1,000 terms with zero
+# recitation/hallucination while other verified OpenRouter models retain the conservative 50-term cap.
+_OPENROUTER_KEYTERMS_MODEL_MAX_TERMS: dict[str, int] = {
+    "microsoft/mai-transcribe-2.5": 1000,
+}
 
 
 @dataclass(frozen=True)
@@ -297,8 +305,13 @@ def resolve_hotwords_quota_spec(
         eff_api = resolve_asr_api("openrouter", eff_model, api or "auto", base_url)
         if eff_api == "chat-completions":
             return HOTWORDS_QUOTA_SPECS["single_hop"]
-        if eff_model.lower().split(":", 1)[0] in _OPENROUTER_KEYTERMS_MODELS:
-            return HOTWORDS_QUOTA_SPECS["openrouter_keyterms"]
+        base_model = eff_model.lower().split(":", 1)[0]
+        if base_model in _OPENROUTER_KEYTERMS_MODELS:
+            base_spec = HOTWORDS_QUOTA_SPECS["openrouter_keyterms"]
+            override_max = _OPENROUTER_KEYTERMS_MODEL_MAX_TERMS.get(base_model)
+            if override_max is not None:
+                return replace(base_spec, max_terms=override_max)
+            return base_spec
         return HOTWORDS_QUOTA_SPECS["openrouter_stt_unsupported"]
     if prov == "openai":
         eff_model = model.strip() or DEFAULT_ASR_MODELS["openai"]
