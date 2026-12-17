@@ -3450,17 +3450,25 @@ class TestAgyRefinerProtocolAndSafety(unittest.TestCase):
                     self.assertTrue(p_txt.endswith(prompts.REFINER_TASK_REMINDER))
                     self.assertNotIn(prompts.AGY_AGENT_HIGH_FIDELITY_TASK_REMINDER, p_txt)
 
-    def test_agy_legacy_fallback_and_general_mode_byte_identical_isolation(self) -> None:
+    def test_agy_legacy_fallback_and_general_mode_system_prompt_append(self) -> None:
         from agent_voice_input.config import GeneralHistoryConfig
 
-        long_draft = "长草稿回退验证" * 60  # 420 chars
+        long_draft = "长草稿回退验证" * 60  # 420 chars (>= Gate B 400)
+        large_gh_chunk = "[12-17 10:00 Notes] " + ("个人历史上下文" * 5000)  # >= 30K chars
 
-        # 1. Legacy agy (no systemPrompt.append capability): NEVER activates fidelity reminder
+        # 1. Legacy agy (no systemPrompt.append capability): BOTH agent and general modes
+        #    fall back to inline sys_prompt, no _meta, and NEVER activate Gate B fidelity reminder.
         with tempfile.TemporaryDirectory() as td:
             rt_dir, log_file, env = self._setup_fake_env(td)
             # AGY_TEST_SYS_PROMPT_APPEND unset -> legacy initialize response
             ref = AgyRefiner(
-                Config(refiner=RefinerConfig(provider="agy", include_git_status=False)),
+                Config(
+                    refiner=RefinerConfig(
+                        provider="agy",
+                        include_git_status=False,
+                        general_history=GeneralHistoryConfig(enabled=True, scope="global"),
+                    )
+                ),
                 env=env,
                 runtime_dir=rt_dir,
             )
@@ -3474,66 +3482,151 @@ class TestAgyRefinerProtocolAndSafety(unittest.TestCase):
                 r2 = ref.refine(long_draft, session_key="sess-legacy", fallback_context="ctx " * 8000)
                 self.assertEqual(r2.used_fallback, "")
                 self.assertEqual(st.conversation_id, cid1)
+
+                rg_stateless = ref.refine(long_draft, mode="general")
+                self.assertEqual(rg_stateless.used_fallback, "")
+
+                rg_hist1 = ref.refine(
+                    long_draft,
+                    mode="general",
+                    general_history=(large_gh_chunk,),
+                )
+                self.assertEqual(rg_hist1.used_fallback, "")
+                st_gh = ref._threads[("avi-general:global", "general")]
+                gh_cid1 = st_gh.conversation_id
+                self.assertTrue(gh_cid1)
+                self.assertFalse(st_gh.system_prompt_appended)
+
+                rg_hist2 = ref.refine(
+                    long_draft,
+                    mode="general",
+                    general_history=(large_gh_chunk + "\n\n[12-17 10:01 Notes] 第二条",),
+                )
+                self.assertEqual(rg_hist2.used_fallback, "")
+                self.assertEqual(st_gh.conversation_id, gh_cid1)
+                self.assertEqual(st_gh.turn_count, 2)
+                self.assertFalse(st_gh.system_prompt_appended)
             finally:
                 ref.close()
 
             rpcs = [e for e in _read_jsonl(log_file) if e.get("event") == "rpc"]
             new_calls = [e for e in rpcs if e["method"] == "session/new"]
             prompt_calls = [e["params"]["prompt"][0]["text"] for e in rpcs if e["method"] == "session/prompt"]
-            self.assertEqual(len(new_calls), 1)
-            self.assertNotIn("_meta", new_calls[0]["params"])
-            self.assertEqual(len(prompt_calls), 2)
+            self.assertEqual(len(new_calls), 3)
+            for nc in new_calls:
+                self.assertNotIn("_meta", nc["params"])
+            self.assertEqual(len(prompt_calls), 5)
             self.assertIn(prompts.REFINER_SYSTEM_PROMPT, prompt_calls[0])
+            self.assertIn(prompts.REFINER_GENERAL_SYSTEM_PROMPT, prompt_calls[2])
+            self.assertIn(prompts.REFINER_GENERAL_HISTORY_SYSTEM_PROMPT, prompt_calls[3])
             for p_txt in prompt_calls:
+                self.assertTrue(p_txt.startswith(_AGY_PROMPT_PREFIX))
                 self.assertTrue(p_txt.endswith(prompts.REFINER_TASK_REMINDER))
                 self.assertNotIn(prompts.AGY_AGENT_HIGH_FIDELITY_TASK_REMINDER, p_txt)
+            legacy_stateless_prompt = prompt_calls[2]
+            legacy_gh_cold_prompt = prompt_calls[3]
+            legacy_gh_warm_prompt = prompt_calls[4]
+            self.assertIn('<personal_dictation_log read_only="true">', legacy_gh_cold_prompt)
+            self.assertIn(large_gh_chunk, legacy_gh_cold_prompt)
+            self.assertIn("</personal_dictation_log>", legacy_gh_cold_prompt)
+            self.assertIn("[12-17 10:01 Notes] 第二条", legacy_gh_warm_prompt)
+            self.assertNotIn("[12-17 10:00 Notes]", legacy_gh_warm_prompt)
 
-        # 2. general mode (even with capability enabled & long draft & general_history):
-        #    byte-for-byte identical to legacy behavior (no _meta, keeps sys_prompt, standard reminder)
-        captured_general: dict[str, tuple[list[dict], list[str]]] = {}
-        for label, cap_flag in (("legacy", "0"), ("capable", "1")):
-            with tempfile.TemporaryDirectory() as td:
-                rt_dir, log_file, env = self._setup_fake_env(td)
-                env["AGY_TEST_SYS_PROMPT_APPEND"] = cap_flag
-                ref = AgyRefiner(
-                    Config(
-                        refiner=RefinerConfig(
-                            provider="agy",
-                            include_git_status=False,
-                            general_history=GeneralHistoryConfig(enabled=True, scope="global"),
-                        )
-                    ),
-                    env=env,
-                    runtime_dir=rt_dir,
+        # 2. Capable agy (systemPrompt.append=True) in BOTH stateless general and general_history:
+        #    injects mode-specific sys_prompt into _meta.antigravity.systemPrompt.append,
+        #    strips duplicated inline sys_prompt while keeping [avi-refiner]\n, and NEVER activates Gate B.
+        with tempfile.TemporaryDirectory() as td:
+            rt_dir, log_file, env = self._setup_fake_env(td)
+            env["AGY_TEST_SYS_PROMPT_APPEND"] = "1"
+            ref = AgyRefiner(
+                Config(
+                    refiner=RefinerConfig(
+                        provider="agy",
+                        include_git_status=False,
+                        general_history=GeneralHistoryConfig(enabled=True, scope="global"),
+                    )
+                ),
+                env=env,
+                runtime_dir=rt_dir,
+            )
+            try:
+                # 2a. Stateless general mode (no general_history attached) with long draft >= 400c
+                rg_plain = ref.refine(long_draft, mode="general")
+                self.assertEqual(rg_plain.used_fallback, "")
+                self.assertNotIn(("avi-general:global", "general"), ref._threads)
+
+                # 2b. general_history global thread: cold + warm turns with long draft & >= 30K ctx
+                rg1 = ref.refine(
+                    long_draft,
+                    mode="general",
+                    general_history=(large_gh_chunk,),
                 )
-                try:
-                    rg1 = ref.refine(
-                        long_draft,
-                        mode="general",
-                        general_history=("[12-17 10:00 Notes] 之前聊过的内容",),
-                    )
-                    self.assertEqual(rg1.used_fallback, "")
-                    rg2 = ref.refine(
-                        long_draft,
-                        mode="general",
-                        general_history=(
-                            "[12-17 10:00 Notes] 之前聊过的内容\n\n[12-17 10:01 Notes] 第二条",
-                        ),
-                    )
-                    self.assertEqual(rg2.used_fallback, "")
-                finally:
-                    ref.close()
-                rpcs = [e for e in _read_jsonl(log_file) if e.get("event") == "rpc"]
-                new_calls = [e["params"] for e in rpcs if e["method"] == "session/new"]
-                prompt_calls = [e["params"]["prompt"][0]["text"] for e in rpcs if e["method"] == "session/prompt"]
-                captured_general[label] = (new_calls, prompt_calls)
+                self.assertEqual(rg1.used_fallback, "")
+                st_gh = ref._threads[("avi-general:global", "general")]
+                gh_cid = st_gh.conversation_id
+                self.assertTrue(gh_cid)
+                self.assertTrue(st_gh.system_prompt_appended)
+                self.assertEqual(st_gh.turn_count, 1)
 
-        self.assertEqual(len(captured_general["capable"][0]), 1)
-        self.assertNotIn("_meta", captured_general["capable"][0][0])
-        self.assertEqual(captured_general["capable"][1], captured_general["legacy"][1])
-        for p_txt in captured_general["capable"][1]:
-            self.assertTrue(p_txt.endswith(prompts.REFINER_TASK_REMINDER))
-            self.assertNotIn(prompts.AGY_AGENT_HIGH_FIDELITY_TASK_REMINDER, p_txt)
+                rg2 = ref.refine(
+                    long_draft,
+                    mode="general",
+                    general_history=(large_gh_chunk + "\n\n[12-17 10:01 Notes] 第二条",),
+                )
+                self.assertEqual(rg2.used_fallback, "")
+                self.assertEqual(st_gh.conversation_id, gh_cid)
+                self.assertTrue(st_gh.system_prompt_appended)
+                self.assertEqual(st_gh.turn_count, 2)
+            finally:
+                ref.close()
+
+            rpcs = [e for e in _read_jsonl(log_file) if e.get("event") == "rpc"]
+            new_calls = [e["params"] for e in rpcs if e["method"] == "session/new"]
+            prompt_calls = [e["params"]["prompt"][0]["text"] for e in rpcs if e["method"] == "session/prompt"]
+            self.assertEqual(len(new_calls), 2)
+            self.assertEqual(len(prompt_calls), 3)
+
+            plain_meta = new_calls[0].get("_meta", {}).get("antigravity", {}).get("systemPrompt", {})
+            plain_sys = plain_meta.get("append", "")
+            self.assertIn(prompts.REFINER_GENERAL_SYSTEM_PROMPT, plain_sys)
+            self.assertNotIn(prompts.REFINER_GENERAL_HISTORY_SYSTEM_PROMPT, plain_sys)
+
+            hist_meta = new_calls[1].get("_meta", {}).get("antigravity", {}).get("systemPrompt", {})
+            hist_sys = hist_meta.get("append", "")
+            self.assertIn(prompts.REFINER_GENERAL_HISTORY_SYSTEM_PROMPT, hist_sys)
+
+            # Native append cold turns match legacy cold turns byte-for-byte after removing <sys_prompt>\n\n
+            expected_plain_prefix = f"{_AGY_PROMPT_PREFIX}{plain_sys}\n\n"
+            self.assertTrue(legacy_stateless_prompt.startswith(expected_plain_prefix))
+            self.assertEqual(
+                prompt_calls[0],
+                f"{_AGY_PROMPT_PREFIX}{legacy_stateless_prompt[len(expected_plain_prefix):]}",
+            )
+
+            expected_hist_prefix = f"{_AGY_PROMPT_PREFIX}{hist_sys}\n\n"
+            self.assertTrue(legacy_gh_cold_prompt.startswith(expected_hist_prefix))
+            self.assertEqual(
+                prompt_calls[1],
+                f"{_AGY_PROMPT_PREFIX}{legacy_gh_cold_prompt[len(expected_hist_prefix):]}",
+            )
+            # Cold turn preserves the full personal history body after stripping system prompt
+            self.assertIn('<personal_dictation_log read_only="true">', prompt_calls[1])
+            self.assertIn(large_gh_chunk, prompt_calls[1])
+            self.assertIn("</personal_dictation_log>", prompt_calls[1])
+
+            # Warm turn sends only the incremental delta and never repeats turn-1 history
+            self.assertIn('<personal_dictation_log read_only="true">', prompt_calls[2])
+            self.assertIn("[12-17 10:01 Notes] 第二条", prompt_calls[2])
+            self.assertNotIn("[12-17 10:00 Notes]", prompt_calls[2])
+            self.assertNotIn(large_gh_chunk, prompt_calls[2])
+            self.assertEqual(prompt_calls[2], legacy_gh_warm_prompt)
+
+            for p_txt in prompt_calls:
+                self.assertTrue(p_txt.startswith(_AGY_PROMPT_PREFIX))
+                self.assertNotIn(prompts.REFINER_GENERAL_SYSTEM_PROMPT, p_txt)
+                self.assertNotIn(prompts.REFINER_GENERAL_HISTORY_SYSTEM_PROMPT, p_txt)
+                self.assertTrue(p_txt.endswith(prompts.REFINER_TASK_REMINDER))
+                self.assertNotIn(prompts.AGY_AGENT_HIGH_FIDELITY_TASK_REMINDER, p_txt)
 
     def test_agy_fidelity_reminder_preserved_through_warm_and_cold_budget_degradation(self) -> None:
         class _DegradeTracker:
@@ -3694,6 +3787,243 @@ class TestAgyRefinerProtocolAndSafety(unittest.TestCase):
                         self.assertNotIn(prompts.REFINER_SYSTEM_PROMPT, p2)
                         self.assertTrue(p2.endswith(prompts.AGY_AGENT_HIGH_FIDELITY_TASK_REMINDER))
                         self.assertNotIn(prompts.REFINER_TASK_REMINDER, p2)
+
+    def test_agy_general_history_system_prompt_append_capability_switch_and_extra_instructions(self) -> None:
+        from agent_voice_input.config import GeneralHistoryConfig
+
+        long_draft = "通用全局线程能力切换长草稿" * 40  # 480 chars (>= Gate B 400)
+        large_gh = ("[12-17 10:00 Notes] " + ("通用历史记录" * 5200),)  # >= 30K chars
+
+        # 1. Bidirectional capability switch (1->0 and 0->1) on ("avi-general:global", "general")
+        #    for both direct restart and prewarm paths
+        rebuilt_p2_by_cap: dict[tuple[bool, str], str] = {}
+        rebuilt_sys_append_by_prewarm: dict[bool, str] = {}
+        for _direction, init_cap, next_cap in (
+            ("downgrade", "1", "0"),
+            ("upgrade", "0", "1"),
+        ):
+            for use_prewarm in (False, True):
+                with tempfile.TemporaryDirectory() as td:
+                    rt_dir, log_file, env = self._setup_fake_env(td)
+                    env["AGY_TEST_SYS_PROMPT_APPEND"] = init_cap
+                    ref = AgyRefiner(
+                        Config(
+                            refiner=RefinerConfig(
+                                provider="agy",
+                                include_git_status=False,
+                                general_history=GeneralHistoryConfig(enabled=True, scope="global"),
+                            )
+                        ),
+                        env=env,
+                        runtime_dir=rt_dir,
+                    )
+                    try:
+                        r1 = ref.refine("第一轮通用短句", mode="general", general_history=large_gh)
+                        self.assertEqual(r1.used_fallback, "")
+                        st = ref._threads[("avi-general:global", "general")]
+                        cid1 = st.conversation_id
+                        ph1 = st.prompt_hash
+                        self.assertTrue(cid1)
+                        self.assertEqual(st.system_prompt_appended, init_cap == "1")
+
+                        self.assertEqual(ref.evict_connections(), 1)
+                        env["AGY_TEST_SYS_PROMPT_APPEND"] = next_cap
+                        prewarm_pid: int | None = None
+                        if use_prewarm:
+                            ref.prepare_session("avi-general:global")
+                            dl = time.monotonic() + 5.0
+                            while time.monotonic() < dl:
+                                with ref._state_lock:
+                                    if ref._worker is not None and not ref._worker_busy:
+                                        break
+                                time.sleep(0.01)
+                            self.assertIsNotNone(ref._worker)
+                            self.assertEqual(
+                                ref._worker.supports_system_prompt_append,  # type: ignore[union-attr]
+                                next_cap == "1",
+                            )
+                            prewarm_pid = ref._worker.proc.pid  # type: ignore[union-attr]
+
+                        r2 = ref.refine(long_draft, mode="general", general_history=large_gh)
+                        self.assertEqual(r2.used_fallback, "")
+                        self.assertNotEqual(st.conversation_id, cid1)
+                        self.assertEqual(st.prompt_hash, ph1)
+                        self.assertEqual(st.turn_count, 1)
+                        self.assertEqual(st.system_prompt_appended, next_cap == "1")
+                        if prewarm_pid is not None:
+                            self.assertEqual(ref._worker.proc.pid, prewarm_pid)  # type: ignore[union-attr]
+                    finally:
+                        ref.close()
+
+                    events = _read_jsonl(log_file)
+                    spawns = [e for e in events if e["event"] == "spawn"]
+                    rpcs = [e for e in events if e["event"] == "rpc"]
+                    resume_calls = [e for e in rpcs if e["method"] == "session/resume"]
+                    new_calls = [e for e in rpcs if e["method"] == "session/new"]
+                    prompt_calls = [
+                        e["params"]["prompt"][0]["text"]
+                        for e in rpcs
+                        if e["method"] == "session/prompt"
+                    ]
+
+                    self.assertEqual(len(spawns), 2)
+                    self.assertEqual(resume_calls, [])
+                    self.assertEqual(len(new_calls), 2)
+                    self.assertEqual(len(prompt_calls), 2)
+
+                    p1, p2 = prompt_calls
+                    for p_txt in (p1, p2):
+                        self.assertIn('<personal_dictation_log read_only="true">', p_txt)
+                        self.assertIn(large_gh[0], p_txt)
+                        self.assertIn("</personal_dictation_log>", p_txt)
+
+                    self.assertTrue(p2.startswith(_AGY_PROMPT_PREFIX))
+                    self.assertTrue(p2.endswith(prompts.REFINER_TASK_REMINDER))
+                    self.assertNotIn(prompts.AGY_AGENT_HIGH_FIDELITY_TASK_REMINDER, p2)
+                    rebuilt_p2_by_cap[(use_prewarm, next_cap)] = p2
+                    if next_cap == "0":
+                        self.assertNotIn("_meta", new_calls[1]["params"])
+                        self.assertIn(prompts.REFINER_GENERAL_HISTORY_SYSTEM_PROMPT, p2)
+                    else:
+                        sp_meta = (
+                            new_calls[1]["params"]
+                            .get("_meta", {})
+                            .get("antigravity", {})
+                            .get("systemPrompt", {})
+                        )
+                        sp_append = sp_meta.get("append", "")
+                        self.assertIn(
+                            prompts.REFINER_GENERAL_HISTORY_SYSTEM_PROMPT,
+                            sp_append,
+                        )
+                        self.assertNotIn(prompts.REFINER_GENERAL_HISTORY_SYSTEM_PROMPT, p2)
+                        rebuilt_sys_append_by_prewarm[use_prewarm] = sp_append
+
+        for use_prewarm in (False, True):
+            sys_app = rebuilt_sys_append_by_prewarm[use_prewarm]
+            expected_prefix = f"{_AGY_PROMPT_PREFIX}{sys_app}\n\n"
+            legacy_rebuilt = rebuilt_p2_by_cap[(use_prewarm, "0")]
+            native_rebuilt = rebuilt_p2_by_cap[(use_prewarm, "1")]
+            self.assertTrue(legacy_rebuilt.startswith(expected_prefix))
+            self.assertEqual(
+                native_rebuilt,
+                f"{_AGY_PROMPT_PREFIX}{legacy_rebuilt[len(expected_prefix):]}",
+            )
+
+        # 2. extra_instructions change on ("avi-general:global", "general") triggers cold rebuild
+        #    with updated systemPrompt.append and never triggers Gate B
+        with tempfile.TemporaryDirectory() as td:
+            rt_dir, log_file, env = self._setup_fake_env(td)
+            env["AGY_TEST_SYS_PROMPT_APPEND"] = "1"
+            ref = AgyRefiner(
+                Config(
+                    refiner=RefinerConfig(
+                        provider="agy",
+                        include_git_status=False,
+                        general_history=GeneralHistoryConfig(enabled=True, scope="global"),
+                    )
+                ),
+                env=env,
+                runtime_dir=rt_dir,
+            )
+            try:
+                r1 = ref.refine("原始通用提示词", mode="general", general_history=large_gh)
+                self.assertEqual(r1.used_fallback, "")
+                st = ref._threads[("avi-general:global", "general")]
+                cid1 = st.conversation_id
+                ph1 = st.prompt_hash
+                self.assertTrue(st.system_prompt_appended)
+
+                ref.cfg = Config(
+                    refiner=RefinerConfig(
+                        provider="agy",
+                        include_git_status=False,
+                        extra_instructions=("Preserve natural spoken cadence",),
+                        general_history=GeneralHistoryConfig(enabled=True, scope="global"),
+                    )
+                )
+                r2 = ref.refine(long_draft, mode="general", general_history=large_gh)
+                self.assertEqual(r2.used_fallback, "")
+                self.assertNotEqual(st.conversation_id, cid1)
+                self.assertNotEqual(st.prompt_hash, ph1)
+                self.assertEqual(st.turn_count, 1)
+                self.assertTrue(st.system_prompt_appended)
+            finally:
+                ref.close()
+
+            rpcs = [e for e in _read_jsonl(log_file) if e.get("event") == "rpc"]
+            new_calls = [e["params"] for e in rpcs if e["method"] == "session/new"]
+            resume_calls = [e for e in rpcs if e["method"] == "session/resume"]
+            prompt_calls = [e["params"]["prompt"][0]["text"] for e in rpcs if e["method"] == "session/prompt"]
+            self.assertEqual(len(new_calls), 2)
+            self.assertEqual(resume_calls, [])
+            self.assertEqual(len(prompt_calls), 2)
+            append2 = new_calls[1].get("_meta", {}).get("antigravity", {}).get("systemPrompt", {}).get("append", "")
+            self.assertIn(prompts.REFINER_GENERAL_HISTORY_SYSTEM_PROMPT, append2)
+            self.assertIn("Preserve natural spoken cadence", append2)
+            self.assertTrue(prompt_calls[1].startswith(_AGY_PROMPT_PREFIX))
+            self.assertNotIn(prompts.REFINER_GENERAL_HISTORY_SYSTEM_PROMPT, prompt_calls[1])
+            self.assertIn('<personal_dictation_log read_only="true">', prompt_calls[1])
+            self.assertIn(large_gh[0], prompt_calls[1])
+            self.assertIn("</personal_dictation_log>", prompt_calls[1])
+            self.assertTrue(prompt_calls[1].endswith(prompts.REFINER_TASK_REMINDER))
+            self.assertNotIn(prompts.AGY_AGENT_HIGH_FIDELITY_TASK_REMINDER, prompt_calls[1])
+
+    def test_agy_general_history_scope_app_system_prompt_append(self) -> None:
+        from agent_voice_input.config import GeneralHistoryConfig
+
+        long_draft = "按应用分桶通用长草稿" * 45  # 450 chars (>= Gate B 400)
+        gh1 = "[12-17 11:00 Notes] 第一条按应用历史"
+        gh2 = "[12-17 11:01 Notes] 第二条按应用历史"
+
+        with tempfile.TemporaryDirectory() as td:
+            rt_dir, log_file, env = self._setup_fake_env(td)
+            env["AGY_TEST_SYS_PROMPT_APPEND"] = "1"
+            ref = AgyRefiner(
+                Config(
+                    refiner=RefinerConfig(
+                        provider="agy",
+                        include_git_status=False,
+                        general_history=GeneralHistoryConfig(enabled=True, scope="app"),
+                    )
+                ),
+                env=env,
+                runtime_dir=rt_dir,
+            )
+            try:
+                r1 = ref.refine(long_draft, mode="general", general_history=(gh1,))
+                self.assertEqual(r1.used_fallback, "")
+                r2 = ref.refine(long_draft, mode="general", general_history=(f"{gh1}\n\n{gh2}",))
+                self.assertEqual(r2.used_fallback, "")
+                self.assertEqual(ref._threads, {})
+            finally:
+                ref.close()
+
+            rpcs = [e for e in _read_jsonl(log_file) if e.get("event") == "rpc"]
+            new_calls = [e["params"] for e in rpcs if e["method"] == "session/new"]
+            resume_calls = [e for e in rpcs if e["method"] == "session/resume"]
+            prompt_rpcs = [e["params"] for e in rpcs if e["method"] == "session/prompt"]
+
+            self.assertEqual(len(new_calls), 2)
+            self.assertEqual(resume_calls, [])
+            self.assertEqual(len(prompt_rpcs), 2)
+            self.assertNotEqual(prompt_rpcs[0]["sessionId"], prompt_rpcs[1]["sessionId"])
+
+            for nc in new_calls:
+                sp_append = nc.get("_meta", {}).get("antigravity", {}).get("systemPrompt", {}).get("append", "")
+                self.assertIn(prompts.REFINER_GENERAL_HISTORY_SYSTEM_PROMPT, sp_append)
+
+            p1 = prompt_rpcs[0]["prompt"][0]["text"]
+            p2 = prompt_rpcs[1]["prompt"][0]["text"]
+            for p_txt, expected_entries in ((p1, (gh1,)), (p2, (gh1, gh2))):
+                self.assertTrue(p_txt.startswith(_AGY_PROMPT_PREFIX))
+                self.assertNotIn(prompts.REFINER_GENERAL_HISTORY_SYSTEM_PROMPT, p_txt)
+                self.assertIn('<personal_dictation_log read_only="true">', p_txt)
+                for entry in expected_entries:
+                    self.assertIn(entry, p_txt)
+                self.assertIn("</personal_dictation_log>", p_txt)
+                self.assertTrue(p_txt.endswith(prompts.REFINER_TASK_REMINDER))
+                self.assertNotIn(prompts.AGY_AGENT_HIGH_FIDELITY_TASK_REMINDER, p_txt)
 
 
 if __name__ == "__main__":

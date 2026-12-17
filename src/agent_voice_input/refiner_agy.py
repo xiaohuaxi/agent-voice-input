@@ -948,7 +948,6 @@ class AgyRefiner(BaseRefiner):
         cold_task_reminder: str = "",
         sys_prompt_appended_out: list[bool] | None = None,
         expected_sys_prompt_appended: bool | None = None,
-        want_sys_prompt_append: bool = False,
     ) -> tuple[str, str, str, _TokenUsageTuple, int]:
         """Run one ACP turn (reusing the warm ``agy acp`` worker when ``reuse_worker=True``)."""
         t_start = time.monotonic()
@@ -1304,13 +1303,12 @@ class AgyRefiner(BaseRefiner):
             if (
                 conversation_id
                 and expected_sys_prompt_appended is not None
-                and expected_sys_prompt_appended
-                != (want_sys_prompt_append and worker.supports_system_prompt_append)
+                and expected_sys_prompt_appended != worker.supports_system_prompt_append
             ):
                 logger.info(
                     "agy worker systemPrompt.append capability changed (%s -> %s); rebuilding cold session",
                     expected_sys_prompt_appended,
-                    want_sys_prompt_append and worker.supports_system_prompt_append,
+                    worker.supports_system_prompt_append,
                 )
                 # Keep the newly initialized healthy worker alive for the immediate cold rebuild.
                 turn_ok = True
@@ -1706,7 +1704,6 @@ class AgyRefiner(BaseRefiner):
         sys_prompt = resolve_refiner_prompt(
             self.cfg, mode=eff_mode, has_personal_history=has_personal_history
         )
-        want_sys_prompt_append = eff_mode != "general"
         want_fidelity_reminder = _agy_should_use_fidelity_reminder(eff_mode, clean_draft, ctx_chars)
         prompt_hash = hashlib.sha256(sys_prompt.encode("utf-8")).hexdigest()[:16]
         effort_explicit = self.cfg.refiner.has_explicit_effort("agy")
@@ -1845,12 +1842,12 @@ class AgyRefiner(BaseRefiner):
                         and live_worker.workdir == workdir
                         and live_worker.is_alive()
                         and thread_state.system_prompt_appended
-                        != (want_sys_prompt_append and live_worker.supports_system_prompt_append)
+                        != live_worker.supports_system_prompt_append
                     ):
                         logger.info(
                             "agy worker systemPrompt.append capability changed (%s -> %s); clearing thread for cold rebuild",
                             thread_state.system_prompt_appended,
-                            want_sys_prompt_append and live_worker.supports_system_prompt_append,
+                            live_worker.supports_system_prompt_append,
                         )
                         _clear_thread_state()
 
@@ -1924,7 +1921,7 @@ class AgyRefiner(BaseRefiner):
                         track_loaded_session=track_sess and can_commit,
                         thought_stats_out=thought_stats_box,
                         on_prompt_dispatch=_clear_thread_state,
-                        system_prompt_append=(sys_prompt if want_sys_prompt_append else ""),
+                        system_prompt_append=sys_prompt,
                         cold_task_reminder=(
                             AGY_AGENT_HIGH_FIDELITY_TASK_REMINDER if want_fidelity_reminder else ""
                         ),
@@ -2006,7 +2003,6 @@ class AgyRefiner(BaseRefiner):
                                     thought_stats_out=thought_stats_box,
                                     on_prompt_dispatch=_clear_thread_state,
                                     expected_sys_prompt_appended=prev_sys_prompt_appended,
-                                    want_sys_prompt_append=want_sys_prompt_append,
                                 )
                                 _clear_thread_state()
                                 resumed = True
