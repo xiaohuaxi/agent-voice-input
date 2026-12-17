@@ -79,48 +79,55 @@ class TestFfmpegRecorderNonzeroStartup(unittest.TestCase):
         # followed by 5.1s low-level noise (peak=20 < 104).
         # With InitialSilenceMonitor.reset() at trim_bytes (820ms), the 150ms transient sits
         # inside the fresh 0.25s ignore window and does NOT falsely latch -> "low_level" fires!
-        script = (
-            "import os, struct, time\n"
-            "os.write(1, b'\\x00' * 640)\n"
-            "time.sleep(0.02)\n"
-            "os.write(1, b'\\x00' * (40 * 640))\n"  # remaining 800ms -> 820ms zeros total
-            # 3ms zeros + 150ms HFP connect transient (peak=230)
-            "os.write(1, b'\\x00' * 96 + struct.pack('<2400h', *([230] * 2400)))\n"
-            # 5.2s low-level floor noise (peak=20 < 104)
-            "low100 = struct.pack('<1600h', *([20] * 1600))\n"
-            "for _ in range(52):\n"
-            "    os.write(1, low100)\n"
-            "time.sleep(2.0)\n"
-        )
-        sil_events: list[str] = []
-        low_evt = threading.Event()
-
-        def _on_sil(st: str) -> None:
-            sil_events.append(st)
-            if st == "low_level":
-                low_evt.set()
-
-        rec = FfmpegWavRecorder(cmd_factory=lambda _f, _s: [sys.executable, "-u", "-c", script])
-        try:
-            rec.start(
-                "avfoundation",
-                ":default",
-                verify_startup=True,
-                startup_timeout_sec=5.0,
-                startup_nonzero_timeout_sec=2.0,
-                trim_leading_zeros=True,
-                on_silence_state=_on_sil,
-                silence_floor_dbfs=-50.0,
+        with tempfile.TemporaryDirectory() as td:
+            done_gate = Path(td) / "done.gate"
+            script = (
+                "import os, pathlib, struct, time\n"
+                "os.write(1, b'\\x00' * 640)\n"
+                "time.sleep(0.02)\n"
+                "os.write(1, b'\\x00' * (40 * 640))\n"  # remaining 800ms -> 820ms zeros total
+                # 3ms zeros + 150ms HFP connect transient (peak=230)
+                "os.write(1, b'\\x00' * 96 + struct.pack('<2400h', *([230] * 2400)))\n"
+                # 5.2s low-level floor noise (peak=20 < 104)
+                "low100 = struct.pack('<1600h', *([20] * 1600))\n"
+                "for _ in range(52):\n"
+                "    os.write(1, low100)\n"
+                f"pathlib.Path({str(done_gate)!r}).write_text('ok', encoding='utf-8')\n"
+                "time.sleep(2.0)\n"
             )
-            stats = rec.startup_stats()
-            self.assertEqual(stats["deadzone_ms"], 820)
-            self.assertFalse(stats["nonzero_timeout"])
-            self.assertGreater(rec.first_nonzero_ts, rec.first_chunk_ts)
-            self.assertTrue(low_evt.wait(timeout=3.0), f"expected low_level alert, got {sil_events}")
-            self.assertEqual(sil_events, ["low_level"])
-            wav = rec.stop(drain_sec=0.0)
-        finally:
-            rec.stop(drain_sec=0.0)
+            sil_events: list[str] = []
+            low_evt = threading.Event()
+
+            def _on_sil(st: str) -> None:
+                sil_events.append(st)
+                if st == "low_level":
+                    low_evt.set()
+
+            rec = FfmpegWavRecorder(cmd_factory=lambda _f, _s: [sys.executable, "-u", "-c", script])
+            try:
+                rec.start(
+                    "avfoundation",
+                    ":default",
+                    verify_startup=True,
+                    startup_timeout_sec=5.0,
+                    startup_nonzero_timeout_sec=2.0,
+                    trim_leading_zeros=True,
+                    on_silence_state=_on_sil,
+                    silence_floor_dbfs=-50.0,
+                )
+                stats = rec.startup_stats()
+                self.assertEqual(stats["deadzone_ms"], 820)
+                self.assertFalse(stats["nonzero_timeout"])
+                self.assertGreater(rec.first_nonzero_ts, rec.first_chunk_ts)
+                self.assertTrue(low_evt.wait(timeout=3.0), f"expected low_level alert, got {sil_events}")
+                self.assertEqual(sil_events, ["low_level"])
+                dl = time.monotonic() + 3.0
+                while time.monotonic() < dl and not done_gate.exists():
+                    time.sleep(0.005)
+                self.assertTrue(done_gate.exists(), "child did not finish writing low-level stream")
+                wav = rec.stop(drain_sec=0.0)
+            finally:
+                rec.stop(drain_sec=0.0)
 
         pcm = _read_wav_pcm(wav)
         # 820ms (26240 bytes) trimmed; remaining begins with the 3ms (96 bytes) zeros inside subframe 82 + 230 transient
@@ -237,82 +244,122 @@ class TestFfmpegRecorderNonzeroStartup(unittest.TestCase):
 
     def test_burst_all_zero_early_degradation_does_not_wait_full_timeout(self) -> None:
         # Mirrors tests/test_initial_silence_alert.py:405: writes 2.375s zeros immediately then sleeps 2s.
-        script = (
-            "import sys, time\n"
-            "sys.stdout.buffer.write(b'\\x00' * 76000)\n"
-            "sys.stdout.buffer.flush()\n"
-            "time.sleep(2.0)\n"
-        )
-        events: list[str] = []
-        rec = FfmpegWavRecorder(cmd_factory=lambda _f, _s: [sys.executable, "-u", "-c", script])
-        try:
-            t0 = time.monotonic()
-            rec.start(
-                "avfoundation",
-                ":default",
-                verify_startup=True,
-                startup_timeout_sec=4.0,
-                startup_nonzero_timeout_sec=2.0,
-                stall_timeout_sec=1.2,
-                trim_leading_zeros=True,
-                on_silence_state=events.append,
+        with tempfile.TemporaryDirectory() as td:
+            done_gate = Path(td) / "done.gate"
+            script = (
+                "import pathlib, sys, time\n"
+                "mv = memoryview(b'\\x00' * 76000)\n"
+                "while mv:\n"
+                "    mv = mv[sys.stdout.buffer.write(mv):]\n"
+                "sys.stdout.buffer.flush()\n"
+                f"pathlib.Path({str(done_gate)!r}).write_text('ok', encoding='utf-8')\n"
+                "time.sleep(2.0)\n"
             )
-            elapsed = time.monotonic() - t0
-            self.assertLess(elapsed, 1.5)
-            stats = rec.startup_stats()
-            self.assertTrue(stats["nonzero_timeout"])
-            self.assertIsNone(stats["deadzone_ms"])
-            self.assertEqual(events, ["all_zero"])
-            wav = rec.stop(drain_sec=0.0)
-        finally:
-            rec.stop(drain_sec=0.0)
+            events: list[str] = []
+            az_evt = threading.Event()
+
+            def _on_sil(st: str) -> None:
+                events.append(st)
+                if st == "all_zero":
+                    az_evt.set()
+
+            rec = FfmpegWavRecorder(cmd_factory=lambda _f, _s: [sys.executable, "-u", "-c", script])
+            try:
+                t0 = time.monotonic()
+                rec.start(
+                    "avfoundation",
+                    ":default",
+                    verify_startup=True,
+                    startup_timeout_sec=4.0,
+                    startup_nonzero_timeout_sec=2.0,
+                    stall_timeout_sec=1.2,
+                    trim_leading_zeros=True,
+                    on_silence_state=_on_sil,
+                )
+                elapsed = time.monotonic() - t0
+                self.assertLess(elapsed, 1.5)
+                stats = rec.startup_stats()
+                self.assertTrue(stats["nonzero_timeout"])
+                self.assertIsNone(stats["deadzone_ms"])
+                self.assertTrue(az_evt.wait(timeout=2.0), f"expected all_zero alert, got {events}")
+                self.assertEqual(events, ["all_zero"])
+                dl = time.monotonic() + 3.0
+                while time.monotonic() < dl and not done_gate.exists():
+                    time.sleep(0.005)
+                self.assertTrue(done_gate.exists(), "child did not finish writing all-zero burst")
+                wav = rec.stop(drain_sec=0.0)
+            finally:
+                rec.stop(drain_sec=0.0)
         self.assertEqual(len(_read_wav_pcm(wav)), 76000)
 
     def test_burst_all_zero_followed_by_nonzero_preserves_nonzero_timeout_and_trims(self) -> None:
-        # 2250ms burst all-zero immediately followed by 400ms nonzero audio must deterministically
-        # latch nonzero_timeout=True on all_zero degradation, record deadzone_ms=2250, and trim WAV.
-        script = (
-            "import struct, sys, time\n"
-            "voiced = struct.pack('<6400h', *([1200] * 6400))\n"
-            "sys.stdout.buffer.write(b'\\x00' * 72000 + voiced)\n"
-            "sys.stdout.buffer.flush()\n"
-            "time.sleep(2.0)\n"
-        )
-        events: list[str] = []
-        active_evt = threading.Event()
-
-        def _on_sil(st: str) -> None:
-            events.append(st)
-            if st == "active":
-                active_evt.set()
-
-        rec = FfmpegWavRecorder(cmd_factory=lambda _f, _s: [sys.executable, "-u", "-c", script])
-        try:
-            t0 = time.monotonic()
-            rec.start(
-                "avfoundation",
-                ":default",
-                verify_startup=True,
-                startup_timeout_sec=4.0,
-                startup_nonzero_timeout_sec=2.0,
-                stall_timeout_sec=1.2,
-                trim_leading_zeros=True,
-                on_silence_state=_on_sil,
+        # 2250ms burst all-zero followed by 400ms nonzero audio must deterministically latch
+        # nonzero_timeout=True on all_zero degradation, record deadzone_ms=2250, and trim WAV.
+        # Gate voiced audio behind go_gate so OS pipe buffering (e.g. 64 KiB on Linux) cannot
+        # shift read(1600) boundaries and coalesce the 72000th zero byte with voiced frames.
+        with tempfile.TemporaryDirectory() as td:
+            go_gate = Path(td) / "go.gate"
+            done_gate = Path(td) / "done.gate"
+            script = (
+                "import pathlib, struct, sys, time\n"
+                f"go_gate = pathlib.Path({str(go_gate)!r})\n"
+                f"done_gate = pathlib.Path({str(done_gate)!r})\n"
+                "def _write_all(data):\n"
+                "    mv = memoryview(data)\n"
+                "    while mv:\n"
+                "        mv = mv[sys.stdout.buffer.write(mv):]\n"
+                "    sys.stdout.buffer.flush()\n"
+                "_write_all(b'\\x00' * 72000)\n"
+                "dl = time.monotonic() + 5.0\n"
+                "while not go_gate.exists() and time.monotonic() < dl:\n"
+                "    time.sleep(0.01)\n"
+                "voiced = struct.pack('<6400h', *([1200] * 6400))\n"
+                "_write_all(voiced)\n"
+                "done_gate.write_text('ok', encoding='utf-8')\n"
+                "time.sleep(2.0)\n"
             )
-            elapsed = time.monotonic() - t0
-            self.assertLess(elapsed, 1.5)
-            self.assertTrue(rec.startup_stats()["nonzero_timeout"])
-            self.assertTrue(active_evt.wait(timeout=3.0), f"expected active after all_zero, got {events}")
-            dl = time.monotonic() + 2.0
-            while time.monotonic() < dl and rec.startup_stats()["deadzone_ms"] is None:
-                time.sleep(0.005)
-            stats = rec.startup_stats()
-            self.assertTrue(stats["nonzero_timeout"])
-            self.assertEqual(stats["deadzone_ms"], 2250)
-            self.assertEqual(events, ["all_zero", "active"])
-            wav = rec.stop(drain_sec=0.05)
-        finally:
-            rec.stop(drain_sec=0.0)
+            events: list[str] = []
+            az_evt = threading.Event()
+            active_evt = threading.Event()
+
+            def _on_sil(st: str) -> None:
+                events.append(st)
+                if st == "all_zero":
+                    az_evt.set()
+                elif st == "active":
+                    active_evt.set()
+
+            rec = FfmpegWavRecorder(cmd_factory=lambda _f, _s: [sys.executable, "-u", "-c", script])
+            try:
+                t0 = time.monotonic()
+                rec.start(
+                    "avfoundation",
+                    ":default",
+                    verify_startup=True,
+                    startup_timeout_sec=4.0,
+                    startup_nonzero_timeout_sec=2.0,
+                    stall_timeout_sec=1.2,
+                    trim_leading_zeros=True,
+                    on_silence_state=_on_sil,
+                )
+                elapsed = time.monotonic() - t0
+                self.assertLess(elapsed, 1.5)
+                self.assertTrue(rec.startup_stats()["nonzero_timeout"])
+                self.assertIsNone(rec.startup_stats()["deadzone_ms"])
+                self.assertTrue(az_evt.wait(timeout=2.0), f"expected all_zero alert, got {events}")
+                go_gate.write_text("1", encoding="utf-8")
+                self.assertTrue(active_evt.wait(timeout=3.0), f"expected active after all_zero, got {events}")
+                dl = time.monotonic() + 3.0
+                while time.monotonic() < dl and not done_gate.exists():
+                    time.sleep(0.005)
+                self.assertTrue(done_gate.exists(), "child did not finish writing voiced audio")
+                stats = rec.startup_stats()
+                self.assertTrue(stats["nonzero_timeout"])
+                self.assertEqual(stats["deadzone_ms"], 2250)
+                self.assertEqual(events, ["all_zero", "active"])
+                wav = rec.stop(drain_sec=0.0)
+            finally:
+                rec.stop(drain_sec=0.0)
 
         pcm = _read_wav_pcm(wav)
         self.assertEqual(len(pcm), 12800)
