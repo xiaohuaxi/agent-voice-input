@@ -41,6 +41,7 @@ from .config import (
 )
 from .http_retry import make_rate_pacer_key
 from .llm_common import AsrResult, _EMPTY_USAGE, _TokenUsageTuple, _opt_int
+from .prompts import AGY_AGENT_HIGH_FIDELITY_TASK_REMINDER, REFINER_TASK_REMINDER
 from .refiner_core import (
     BaseRefiner,
     NoopRefiner,
@@ -158,6 +159,24 @@ _AGY_GENERAL_GLOBAL_THREAD_KEY = "avi-general:global"
 # 60 min idle TTL avoids frequent cold-boot stalls across work/thinking gaps; sleep/shutdown/errors still stop worker immediately.
 _AGY_IDLE_TTL_SEC: float = 3600.0
 _AGY_SESSION_REF_PREFIX = _SESSION_REF_PREFIX
+_AGY_FIDELITY_DRAFT_CHARS = 400
+_AGY_FIDELITY_CTX_DRAFT_CHARS = 300
+_AGY_FIDELITY_CTX_CHARS = 30_000
+
+
+def _agy_should_use_fidelity_reminder(eff_mode: str, clean_draft: str, ctx_chars: int) -> bool:
+    if eff_mode == "general":
+        return False
+    draft_len = len(clean_draft)
+    return draft_len >= _AGY_FIDELITY_DRAFT_CHARS or (
+        draft_len >= _AGY_FIDELITY_CTX_DRAFT_CHARS and ctx_chars >= _AGY_FIDELITY_CTX_CHARS
+    )
+
+
+def _agy_replace_task_reminder(block: str, task_reminder: str) -> str:
+    if task_reminder == REFINER_TASK_REMINDER or not block.endswith(REFINER_TASK_REMINDER):
+        return block
+    return block[: -len(REFINER_TASK_REMINDER)] + task_reminder
 
 
 def _agy_head_cut_reference_block(block: str, max_bytes: int) -> str:
@@ -227,16 +246,21 @@ def _agy_final_block_candidates(
     clean_draft: str,
     *,
     recalled_vocabulary: str = "",
+    task_reminder: str = REFINER_TASK_REMINDER,
 ) -> list[str]:
     """Return ordered fallback candidates for ``final_block``: full -> recalled-only -> draft-only."""
-    candidates = [final_block]
+    candidates = [_agy_replace_task_reminder(final_block, task_reminder)]
     if (recalled_vocabulary or "").strip():
-        recalled_only = build_final_refiner_block(
-            clean_draft, recalled_vocabulary=recalled_vocabulary
+        recalled_only = _agy_replace_task_reminder(
+            build_final_refiner_block(clean_draft, recalled_vocabulary=recalled_vocabulary),
+            task_reminder,
         )
         if recalled_only not in candidates:
             candidates.append(recalled_only)
-    draft_only = build_final_refiner_block(clean_draft)
+    draft_only = _agy_replace_task_reminder(
+        build_final_refiner_block(clean_draft),
+        task_reminder,
+    )
     if draft_only not in candidates:
         candidates.append(draft_only)
     return candidates
@@ -250,6 +274,7 @@ def _agy_fit_full_prompt(
     max_bytes: int | None = None,
     *,
     recalled_vocabulary: str = "",
+    task_reminder: str = REFINER_TASK_REMINDER,
 ) -> tuple[str, bool, bool, bool]:
     """Assemble a cold-turn AGY prompt within ``max_bytes`` UTF-8 bytes.
 
@@ -262,7 +287,10 @@ def _agy_fit_full_prompt(
     limit = _AGY_MAX_PROMPT_BYTES if max_bytes is None else int(max_bytes)
     head = f"{_AGY_PROMPT_PREFIX}{sys_prompt}"
     candidates = _agy_final_block_candidates(
-        final_block, clean_draft, recalled_vocabulary=recalled_vocabulary
+        final_block,
+        clean_draft,
+        recalled_vocabulary=recalled_vocabulary,
+        task_reminder=task_reminder,
     )
     eff_final = ""
     base_bytes = 0
@@ -277,7 +305,7 @@ def _agy_fit_full_prompt(
             f"agy payload_too_large: required prompt exceeds {limit} UTF-8 bytes",
             source="payload_too_large",
         )
-    trimmed = eff_final != final_block
+    trimmed = eff_final != candidates[0]
 
     remaining = limit - base_bytes
     vocab_blk: str | None = None
@@ -330,6 +358,14 @@ def _agy_should_probe_session_list(init_res: Mapping[str, Any]) -> bool:
     return True
 
 
+def _agy_supports_system_prompt_append(init_res: Mapping[str, Any]) -> bool:
+    caps = init_res.get("agentCapabilities")
+    meta = caps.get("_meta") if isinstance(caps, Mapping) else None
+    ag = meta.get("antigravity") if isinstance(meta, Mapping) else None
+    sp = ag.get("systemPrompt") if isinstance(ag, Mapping) else None
+    return isinstance(sp, Mapping) and sp.get("append") is True
+
+
 _extract_appendable_ref_body = extract_appendable_ref_body
 _compute_agy_context_delta = compute_context_delta
 
@@ -350,6 +386,7 @@ class _AgyThreadState:
     prompt_hash: str = ""
     has_prior: bool = False
     eviction_epoch: int = 0
+    system_prompt_appended: bool = False
     lock: threading.Lock = field(default_factory=threading.Lock)
 
 
@@ -599,6 +636,7 @@ class _AgyWorker:
         self.stderr_lock = threading.Lock()
         self.next_req_id = 1
         self.loaded_sessions: OrderedDict[str, tuple[str, str, str]] = OrderedDict()
+        self.supports_system_prompt_append: bool = False
         self.closed = False
         self._stopped = False
         self._stop_lock = threading.Lock()
@@ -906,6 +944,11 @@ class AgyRefiner(BaseRefiner):
         warm_backend: bool = False,
         thought_stats_out: list[int] | None = None,
         on_prompt_dispatch: Callable[[], None] | None = None,
+        system_prompt_append: str = "",
+        cold_task_reminder: str = "",
+        sys_prompt_appended_out: list[bool] | None = None,
+        expected_sys_prompt_appended: bool | None = None,
+        want_sys_prompt_append: bool = False,
     ) -> tuple[str, str, str, _TokenUsageTuple, int]:
         """Run one ACP turn (reusing the warm ``agy acp`` worker when ``reuse_worker=True``)."""
         t_start = time.monotonic()
@@ -1241,6 +1284,7 @@ class AgyRefiner(BaseRefiner):
                     ),
                     "initialize",
                 )
+                worker.supports_system_prompt_append = _agy_supports_system_prompt_append(init_res)
                 if prompt_text is None:
                     if warm_backend and _agy_should_probe_session_list(init_res):
                         list_resp = _rpc_call("session/list", {})
@@ -1256,6 +1300,24 @@ class AgyRefiner(BaseRefiner):
             elif prompt_text is None:
                 turn_ok = True
                 return "", "", "", _EMPTY_USAGE, 0
+
+            if (
+                conversation_id
+                and expected_sys_prompt_appended is not None
+                and expected_sys_prompt_appended
+                != (want_sys_prompt_append and worker.supports_system_prompt_append)
+            ):
+                logger.info(
+                    "agy worker systemPrompt.append capability changed (%s -> %s); rebuilding cold session",
+                    expected_sys_prompt_appended,
+                    want_sys_prompt_append and worker.supports_system_prompt_append,
+                )
+                # Keep the newly initialized healthy worker alive for the immediate cold rebuild.
+                turn_ok = True
+                raise _AgyRpcError(
+                    "agy worker systemPrompt.append capability changed",
+                    source="conversation",
+                )
 
             effort_key = f"{requested_effort}:{'1' if effort_explicit else '0'}"
             loaded_entry = worker.loaded_sessions.get(conversation_id) if conversation_id else None
@@ -1279,10 +1341,30 @@ class AgyRefiner(BaseRefiner):
                         "session/resume",
                     )
                 else:
+                    new_params: dict[str, Any] = {"cwd": str(workdir), "mcpServers": []}
+                    expected_prefix = (
+                        f"{_AGY_PROMPT_PREFIX}{system_prompt_append}\n\n"
+                        if system_prompt_append
+                        else ""
+                    )
+                    if (
+                        expected_prefix
+                        and worker.supports_system_prompt_append
+                        and prompt_text is not None
+                        and prompt_text.startswith(expected_prefix)
+                    ):
+                        new_params["_meta"] = {
+                            "antigravity": {"systemPrompt": {"append": system_prompt_append}}
+                        }
+                        prompt_text = f"{_AGY_PROMPT_PREFIX}{prompt_text[len(expected_prefix):]}"
+                        if cold_task_reminder:
+                            prompt_text = _agy_replace_task_reminder(prompt_text, cold_task_reminder)
+                        if sys_prompt_appended_out is not None:
+                            sys_prompt_appended_out[0] = True
                     sess_res = _unwrap_rpc(
                         _rpc_call(
                             "session/new",
-                            {"cwd": str(workdir), "mcpServers": []},
+                            new_params,
                         ),
                         "session/new",
                     )
@@ -1624,6 +1706,8 @@ class AgyRefiner(BaseRefiner):
         sys_prompt = resolve_refiner_prompt(
             self.cfg, mode=eff_mode, has_personal_history=has_personal_history
         )
+        want_sys_prompt_append = eff_mode != "general"
+        want_fidelity_reminder = _agy_should_use_fidelity_reminder(eff_mode, clean_draft, ctx_chars)
         prompt_hash = hashlib.sha256(sys_prompt.encode("utf-8")).hexdigest()[:16]
         effort_explicit = self.cfg.refiner.has_explicit_effort("agy")
         effort_key = f"{requested_effort}:{'1' if effort_explicit else '0'}"
@@ -1704,7 +1788,7 @@ class AgyRefiner(BaseRefiner):
         keep_worker = False
         acp_touched_box: list[bool] = [False]
         local_payload_reject_box: list[bool] = [False]
-        pending_thread_commit: list[tuple[str, int, bool]] = []
+        pending_thread_commit: list[tuple[str, int, bool, bool]] = []
         effective_used_prior_box: list[bool] = [False]
         thought_stats_box: list[int] = [0, 0]
         try:
@@ -1733,8 +1817,43 @@ class AgyRefiner(BaseRefiner):
                 resume_cid = ""
                 prev_turns = 0
                 prev_has_prior = False
+                prev_sys_prompt_appended = False
                 delta_blocks: list[str] = []
+                thread_cleared = False
+
+                def _clear_thread_state() -> None:
+                    nonlocal thread_cleared
+                    # Clear right before dispatching session/prompt (or on explicit conversation expiry)
+                    # so pre-dispatch transient init/spawn errors preserve a still-valid CID, while any
+                    # post-dispatch timeout/cancel/EOF/echo failure never leaves a dirty thread behind.
+                    if thread_state is not None and not thread_cleared:
+                        thread_cleared = True
+                        thread_state.conversation_id = ""
+                        thread_state.turn_count = 0
+                        thread_state.sent_blocks = ()
+                        thread_state.has_prior = False
+                        thread_state.eviction_epoch = 0
+                        thread_state.system_prompt_appended = False
+
                 if thread_state is not None:
+                    with self._state_lock:
+                        live_worker = self._worker
+                    if (
+                        bool(thread_state.conversation_id)
+                        and live_worker is not None
+                        and live_worker.agy_bin == agy_bin
+                        and live_worker.workdir == workdir
+                        and live_worker.is_alive()
+                        and thread_state.system_prompt_appended
+                        != (want_sys_prompt_append and live_worker.supports_system_prompt_append)
+                    ):
+                        logger.info(
+                            "agy worker systemPrompt.append capability changed (%s -> %s); clearing thread for cold rebuild",
+                            thread_state.system_prompt_appended,
+                            want_sys_prompt_append and live_worker.supports_system_prompt_append,
+                        )
+                        _clear_thread_state()
+
                     can_resume_meta = (
                         bool(thread_state.conversation_id)
                         and (max_turns == 0 or thread_state.turn_count < max_turns)
@@ -1754,22 +1873,8 @@ class AgyRefiner(BaseRefiner):
                             resume_cid = thread_state.conversation_id
                             prev_turns = thread_state.turn_count
                             prev_has_prior = thread_state.has_prior
+                            prev_sys_prompt_appended = thread_state.system_prompt_appended
                             delta_blocks = computed_delta
-
-                thread_cleared = False
-
-                def _clear_thread_state() -> None:
-                    nonlocal thread_cleared
-                    # Clear right before dispatching session/prompt (or on explicit conversation expiry)
-                    # so pre-dispatch transient init/spawn errors preserve a still-valid CID, while any
-                    # post-dispatch timeout/cancel/EOF/echo failure never leaves a dirty thread behind.
-                    if thread_state is not None and not thread_cleared:
-                        thread_cleared = True
-                        thread_state.conversation_id = ""
-                        thread_state.turn_count = 0
-                        thread_state.sent_blocks = ()
-                        thread_state.has_prior = False
-                        thread_state.eviction_epoch = 0
 
                 def _remaining_or_timeout() -> float:
                     rem = attempt_deadline - self.clock_fn()
@@ -1782,7 +1887,7 @@ class AgyRefiner(BaseRefiner):
                 wall_attempt_dl = attempt_deadline if self.clock_fn is time.monotonic else None
                 track_sess = thread_state is not None
 
-                def _run_cold_turn() -> tuple[str, str, str, _TokenUsageTuple, int, bool, bool]:
+                def _run_cold_turn() -> tuple[str, str, str, _TokenUsageTuple, int, bool, bool, bool]:
                     full_prompt, kept_vocab, kept_prior, trimmed = _agy_fit_full_prompt(
                         sys_prompt,
                         context_blocks,
@@ -1803,6 +1908,7 @@ class AgyRefiner(BaseRefiner):
                     )
                     rem_timeout = _remaining_or_timeout()
                     acp_touched_box[0] = True
+                    sys_appended_box = [False]
                     out_t, new_sid, new_mod, new_usage, new_init_ms = self._run_acp_session(
                         agy_bin=agy_bin,
                         workdir=workdir,
@@ -1818,18 +1924,41 @@ class AgyRefiner(BaseRefiner):
                         track_loaded_session=track_sess and can_commit,
                         thought_stats_out=thought_stats_box,
                         on_prompt_dispatch=_clear_thread_state,
+                        system_prompt_append=(sys_prompt if want_sys_prompt_append else ""),
+                        cold_task_reminder=(
+                            AGY_AGENT_HIGH_FIDELITY_TASK_REMINDER if want_fidelity_reminder else ""
+                        ),
+                        sys_prompt_appended_out=sys_appended_box,
                     )
                     _clear_thread_state()
-                    return out_t, new_sid, new_mod, new_usage, new_init_ms, kept_prior, can_commit
+                    return (
+                        out_t,
+                        new_sid,
+                        new_mod,
+                        new_usage,
+                        new_init_ms,
+                        kept_prior,
+                        can_commit,
+                        sys_appended_box[0],
+                    )
 
                 try:
                     run_cold = not resume_cid
                     resumed = False
                     turn_has_prior = False
                     can_commit_sid = True
+                    turn_sys_prompt_appended = False
                     if resume_cid:
+                        warm_reminder = (
+                            AGY_AGENT_HIGH_FIDELITY_TASK_REMINDER
+                            if (want_fidelity_reminder and prev_sys_prompt_appended)
+                            else REFINER_TASK_REMINDER
+                        )
                         hot_candidates = _agy_final_block_candidates(
-                            final_block, clean_draft, recalled_vocabulary=recalled_vocabulary
+                            final_block,
+                            clean_draft,
+                            recalled_vocabulary=recalled_vocabulary,
+                            task_reminder=warm_reminder,
                         )
                         if (
                             len(f"{_AGY_PROMPT_PREFIX}{hot_candidates[-1]}".encode("utf-8"))
@@ -1876,6 +2005,8 @@ class AgyRefiner(BaseRefiner):
                                     track_loaded_session=track_sess,
                                     thought_stats_out=thought_stats_box,
                                     on_prompt_dispatch=_clear_thread_state,
+                                    expected_sys_prompt_appended=prev_sys_prompt_appended,
+                                    want_sys_prompt_append=want_sys_prompt_append,
                                 )
                                 _clear_thread_state()
                                 resumed = True
@@ -1883,6 +2014,7 @@ class AgyRefiner(BaseRefiner):
                                     b.startswith("<prior_session_reference") for b in delta_blocks
                                 )
                                 can_commit_sid = True
+                                turn_sys_prompt_appended = prev_sys_prompt_appended
                             except _AgyRpcError as exc:
                                 if exc.source != "conversation":
                                     raise
@@ -1900,6 +2032,7 @@ class AgyRefiner(BaseRefiner):
                             init_ms,
                             turn_has_prior,
                             can_commit_sid,
+                            turn_sys_prompt_appended,
                         ) = _run_cold_turn()
                         resumed = False
                 except _AgyRpcError as exc:
@@ -1911,7 +2044,12 @@ class AgyRefiner(BaseRefiner):
                 effective_used_prior_box[0] = turn_has_prior
                 if can_commit_sid:
                     pending_thread_commit.append(
-                        (sid, (prev_turns + 1) if resumed else 1, turn_has_prior)
+                        (
+                            sid,
+                            (prev_turns + 1) if resumed else 1,
+                            turn_has_prior,
+                            turn_sys_prompt_appended,
+                        )
                     )
                 if res_mod:
                     resolved_model_box[0] = res_mod
@@ -1952,7 +2090,12 @@ class AgyRefiner(BaseRefiner):
             if succeeded:
                 keep_worker = self._idle_ttl_sec > 0
                 if thread_state is not None and pending_thread_commit:
-                    committed_sid, committed_turns, committed_has_prior = pending_thread_commit[-1]
+                    (
+                        committed_sid,
+                        committed_turns,
+                        committed_has_prior,
+                        committed_sys_appended,
+                    ) = pending_thread_commit[-1]
                     thread_state.conversation_id = committed_sid
                     thread_state.turn_count = committed_turns
                     thread_state.sent_blocks = tuple(context_blocks)
@@ -1963,6 +2106,7 @@ class AgyRefiner(BaseRefiner):
                     thread_state.eviction_epoch = (
                         general_history_eviction_epoch if is_general_global_thread else 0
                     )
+                    thread_state.system_prompt_appended = committed_sys_appended
             elif local_payload_reject_box[0] and not acp_touched_box[0] and not self._closed:
                 # Pure-local budget rejection never touched ACP; keep a live healthy shared worker,
                 # while letting an already-exited idle worker take the normal teardown path.

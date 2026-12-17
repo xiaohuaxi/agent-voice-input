@@ -56,16 +56,21 @@ from agent_voice_input.refiner_agy import (  # noqa: E402
     _AgyRpcError,
     _agy_child_env,
     _agy_convert_usage,
+    _agy_final_block_candidates,
     _agy_fit_full_prompt,
     _agy_head_cut_reference_block,
     _agy_match_effort,
     _agy_match_model,
+    _agy_replace_task_reminder,
     _agy_select_reject_option_id,
+    _agy_should_use_fidelity_reminder,
+    _agy_supports_system_prompt_append,
     _compute_agy_context_delta,
 )
 from agent_voice_input.refiner_core import (  # noqa: E402
     NoopRefiner,
     _agy_group_alive,
+    _is_protocol_block_echo,
     build_final_refiner_block,
     format_prior_session_reference_chunk,
     format_session_reference_chunk,
@@ -178,6 +183,10 @@ FAKE_AGY_SCRIPT = textwrap.dedent(
                 init_res["agentCapabilities"] = {{"sessionCapabilities": {{"list": {{}}, "resume": {{}}}}}}
             else:
                 init_res["agentCapabilities"] = {{"sessionCapabilities": {{"resume": {{}}}}}}
+            if os.environ.get("AGY_TEST_SYS_PROMPT_APPEND") == "1":
+                init_res["agentCapabilities"]["_meta"] = {{
+                    "antigravity": {{"systemPrompt": {{"append": True}}}}
+                }}
             _send({{"jsonrpc": "2.0", "id": mid, "result": init_res}})
         elif method == "session/list":
             if scenario == "list_unsupported":
@@ -3235,6 +3244,456 @@ class TestAgyRefinerProtocolAndSafety(unittest.TestCase):
             self.assertNotIn("点 harness -> .harness", p_gen)
             self.assertIn("<personal_dictation_log>", p_gen_hist)
             self.assertNotIn(prompts.GPT_ANTI_COMPRESSION_ADDENDUM, p_gen_hist)
+
+    def test_agy_system_prompt_append_helpers_and_echo_markers(self) -> None:
+        # 1. Echo markers & _is_protocol_block_echo coverage for AGY_AGENT_HIGH_FIDELITY_TASK_REMINDER
+        self.assertIn(
+            "edit only the dictated draft inside",
+            prompts.AGY_AGENT_HIGH_FIDELITY_TASK_REMINDER.lower(),
+        )
+        self.assertIn(
+            "zero deliberation: do not spend internal reasoning",
+            prompts.AGY_AGENT_HIGH_FIDELITY_TASK_REMINDER.lower(),
+        )
+        self.assertTrue(_is_protocol_block_echo(prompts.AGY_AGENT_HIGH_FIDELITY_TASK_REMINDER, "普通草稿"))
+        self.assertNotEqual(prompts.AGY_AGENT_HIGH_FIDELITY_TASK_REMINDER, prompts.REFINER_TASK_REMINDER)
+
+        # 2. Capability parser
+        self.assertTrue(
+            _agy_supports_system_prompt_append(
+                {"agentCapabilities": {"_meta": {"antigravity": {"systemPrompt": {"append": True}}}}}
+            )
+        )
+        for non_cap in (
+            {},
+            {"agentCapabilities": None},
+            {"agentCapabilities": {"_meta": None}},
+            {"agentCapabilities": {"_meta": {"antigravity": None}}},
+            {"agentCapabilities": {"_meta": {"antigravity": {"systemPrompt": {"append": False}}}}},
+            {"agentCapabilities": {"_meta": {"antigravity": {"systemPrompt": {"append": "true"}}}}},
+            {"agentCapabilities": {"_meta": {"antigravity": {"systemPrompt": {"append": 1}}}}},
+        ):
+            self.assertFalse(_agy_supports_system_prompt_append(non_cap))
+
+        # 3. Gate B boundaries
+        self.assertFalse(_agy_should_use_fidelity_reminder("agent", "a" * 299, 90_000))
+        self.assertFalse(_agy_should_use_fidelity_reminder("agent", "a" * 300, 29_999))
+        self.assertTrue(_agy_should_use_fidelity_reminder("agent", "a" * 300, 30_000))
+        self.assertFalse(_agy_should_use_fidelity_reminder("agent", "a" * 399, 29_999))
+        self.assertTrue(_agy_should_use_fidelity_reminder("agent", "a" * 400, 0))
+        self.assertFalse(_agy_should_use_fidelity_reminder("general", "a" * 500, 50_000))
+
+        # 4. Reminder replacement & budget degradation candidates preserve fingerprints
+        plain = "no reminder tail"
+        self.assertEqual(
+            _agy_replace_task_reminder(plain, prompts.AGY_AGENT_HIGH_FIDELITY_TASK_REMINDER),
+            plain,
+        )
+        fb = build_final_refiner_block(
+            "a" * 420,
+            git_context="M src/refiner_agy.py",
+            recalled_vocabulary="Antigravity, py_zerokit",
+        )
+        cands = _agy_final_block_candidates(
+            fb,
+            "a" * 420,
+            recalled_vocabulary="Antigravity, py_zerokit",
+            task_reminder=prompts.AGY_AGENT_HIGH_FIDELITY_TASK_REMINDER,
+        )
+        self.assertEqual(len(cands), 3)
+        for cand in cands:
+            self.assertTrue(cand.endswith(prompts.AGY_AGENT_HIGH_FIDELITY_TASK_REMINDER))
+            self.assertNotIn(prompts.REFINER_TASK_REMINDER, cand)
+            self.assertTrue(_is_protocol_block_echo(cand, "普通草稿"))
+
+        # _agy_fit_full_prompt respects task_reminder on both intact and degraded candidates
+        prompt_intact, _, _, trimmed_intact = _agy_fit_full_prompt(
+            "SYS",
+            [],
+            fb,
+            "a" * 420,
+            max_bytes=10_000,
+            recalled_vocabulary="Antigravity, py_zerokit",
+            task_reminder=prompts.AGY_AGENT_HIGH_FIDELITY_TASK_REMINDER,
+        )
+        self.assertFalse(trimmed_intact)
+        self.assertTrue(prompt_intact.endswith(prompts.AGY_AGENT_HIGH_FIDELITY_TASK_REMINDER))
+
+        tight_limit = len(f"{_AGY_PROMPT_PREFIX}SYS\n\n{cands[1]}".encode("utf-8")) + 10
+        prompt_deg, _, _, trimmed_deg = _agy_fit_full_prompt(
+            "SYS",
+            [],
+            fb,
+            "a" * 420,
+            max_bytes=tight_limit,
+            recalled_vocabulary="Antigravity, py_zerokit",
+            task_reminder=prompts.AGY_AGENT_HIGH_FIDELITY_TASK_REMINDER,
+        )
+        self.assertTrue(trimmed_deg)
+        self.assertNotIn('<workspace_git_status read_only="true">', prompt_deg)
+        self.assertIn('<vocabulary_hints read_only="true">', prompt_deg)
+        self.assertTrue(prompt_deg.endswith(prompts.AGY_AGENT_HIGH_FIDELITY_TASK_REMINDER))
+
+    def test_agy_system_prompt_append_agent_lifecycle_prewarm_and_eviction(self) -> None:
+        class _GrowTracker:
+            has_bound_session = True
+
+            def __init__(self) -> None:
+                self.chunks: list[str] = ["[Speaker]\n初始会话上下文"]
+
+            def get_refiner_context_with_prior(self, session_key: str, **_kw: object) -> tuple[str, list[str], str]:
+                return "", list(self.chunks), ""
+
+            def get_state(self, session_key: str) -> object:
+                return object()
+
+        with tempfile.TemporaryDirectory() as td:
+            rt_dir, log_file, env = self._setup_fake_env(td)
+            env["AGY_TEST_SYS_PROMPT_APPEND"] = "1"
+            cfg = Config(refiner=RefinerConfig(provider="agy", include_git_status=False))
+            self.assertEqual(cfg.refiner.session_max_turns, 0)
+            ref = AgyRefiner(cfg, env=env, runtime_dir=rt_dir)
+            tracker = _GrowTracker()
+            try:
+                # Prewarm populates supports_system_prompt_append on the live worker
+                ref.prepare_session("sess-sys")
+                dl = time.monotonic() + 5.0
+                while time.monotonic() < dl:
+                    with ref._state_lock:
+                        if ref._worker is not None and not ref._worker_busy:
+                            break
+                    time.sleep(0.01)
+                self.assertIsNotNone(ref._worker)
+                self.assertTrue(ref._worker.supports_system_prompt_append)  # type: ignore[union-attr]
+
+                # Turn 1 (short draft <300c): session/new carries _meta.antigravity.systemPrompt.append;
+                # user prompt omits duplicated sys_prompt and uses standard REFINER_TASK_REMINDER.
+                r1 = ref.refine("短句第一轮", session_key="sess-sys", tracker=tracker)  # type: ignore[arg-type]
+                self.assertEqual(r1.used_fallback, "")
+                st = ref._threads[("sess-sys", "agent")]
+                cid1 = st.conversation_id
+                ph1 = st.prompt_hash
+                self.assertTrue(st.system_prompt_appended)
+
+                # Turn 2 (long draft >=400c): warm reuse of SAME cid1 & prompt_hash, switches to fidelity reminder
+                long_draft = "长独白测试内容" * 60  # 420 chars
+                r2 = ref.refine(long_draft, session_key="sess-sys", tracker=tracker)  # type: ignore[arg-type]
+                self.assertEqual(r2.used_fallback, "")
+                self.assertEqual(st.conversation_id, cid1)
+                self.assertEqual(st.prompt_hash, ph1)
+                self.assertEqual(st.turn_count, 2)
+
+                # Turn 3 (short draft again): still reuses SAME cid1 & reverts to standard REFINER_TASK_REMINDER
+                r3 = ref.refine("回到短句", session_key="sess-sys", tracker=tracker)  # type: ignore[arg-type]
+                self.assertEqual(r3.used_fallback, "")
+                self.assertEqual(st.conversation_id, cid1)
+                self.assertEqual(st.turn_count, 3)
+
+                # Turn 4 (mid draft = 300c + ctx_chars >= 30K via append-only delta): SAME cid1 + fidelity reminder
+                tracker.chunks = ["[Speaker]\n初始会话上下文\n" + ("背景日志" * 8000)]
+                mid_draft = "中长句" * 100  # 300 chars
+                r4 = ref.refine(mid_draft, session_key="sess-sys", tracker=tracker)  # type: ignore[arg-type]
+                self.assertEqual(r4.used_fallback, "")
+                self.assertEqual(st.conversation_id, cid1)
+                self.assertEqual(st.turn_count, 4)
+
+                # Turn 5 after worker eviction: resumes cid1 via session/resume and keeps fidelity reminder
+                self.assertEqual(ref.evict_connections(), 1)
+                r5 = ref.refine(long_draft, session_key="sess-sys", tracker=tracker)  # type: ignore[arg-type]
+                self.assertEqual(r5.used_fallback, "")
+                self.assertEqual(st.conversation_id, cid1)
+                self.assertEqual(st.turn_count, 5)
+
+                # Turn 6 (fresh cold session starting directly with long draft):
+                # Turn 1 itself gets both _meta.antigravity.systemPrompt.append AND fidelity reminder.
+                r6 = ref.refine(long_draft, session_key="sess-cold-long", fallback_context="cold ctx")
+                self.assertEqual(r6.used_fallback, "")
+
+                # Turn 7 (changed extra_instructions -> prompt_hash changes -> isolates in fresh session/new)
+                ref.cfg = Config(
+                    refiner=RefinerConfig(
+                        provider="agy",
+                        include_git_status=False,
+                        extra_instructions=("Always keep acronyms uppercase",),
+                    )
+                )
+                r7 = ref.refine("改提示词后第一句", session_key="sess-sys", tracker=tracker)  # type: ignore[arg-type]
+                self.assertEqual(r7.used_fallback, "")
+                self.assertNotEqual(st.conversation_id, cid1)
+                self.assertNotEqual(st.prompt_hash, ph1)
+            finally:
+                ref.close()
+
+            rpcs = [e for e in _read_jsonl(log_file) if e.get("event") == "rpc"]
+            new_calls = [e for e in rpcs if e["method"] == "session/new"]
+            resume_calls = [e for e in rpcs if e["method"] == "session/resume"]
+            prompt_calls = [e["params"]["prompt"][0]["text"] for e in rpcs if e["method"] == "session/prompt"]
+            # Exactly 3 session/new: Turn 1 (sess-sys), Turn 6 (sess-cold-long), Turn 7 (extra_instructions changed)
+            self.assertEqual(len(new_calls), 3)
+            self.assertEqual(len(resume_calls), 1)
+            for nc in new_calls:
+                sp_meta = nc["params"].get("_meta", {}).get("antigravity", {}).get("systemPrompt", {})
+                self.assertIn(prompts.REFINER_SYSTEM_PROMPT, sp_meta.get("append", ""))
+            self.assertIn(
+                "Always keep acronyms uppercase",
+                new_calls[2]["params"]["_meta"]["antigravity"]["systemPrompt"]["append"],
+            )
+
+            self.assertEqual(len(prompt_calls), 7)
+            for idx, p_txt in enumerate(prompt_calls):
+                self.assertTrue(p_txt.startswith(_AGY_PROMPT_PREFIX))
+                self.assertNotIn(prompts.REFINER_SYSTEM_PROMPT, p_txt)
+                if idx in (1, 3, 4, 5):
+                    self.assertTrue(p_txt.endswith(prompts.AGY_AGENT_HIGH_FIDELITY_TASK_REMINDER))
+                    self.assertNotIn(prompts.REFINER_TASK_REMINDER, p_txt)
+                else:
+                    self.assertTrue(p_txt.endswith(prompts.REFINER_TASK_REMINDER))
+                    self.assertNotIn(prompts.AGY_AGENT_HIGH_FIDELITY_TASK_REMINDER, p_txt)
+
+    def test_agy_legacy_fallback_and_general_mode_byte_identical_isolation(self) -> None:
+        from agent_voice_input.config import GeneralHistoryConfig
+
+        long_draft = "长草稿回退验证" * 60  # 420 chars
+
+        # 1. Legacy agy (no systemPrompt.append capability): NEVER activates fidelity reminder
+        with tempfile.TemporaryDirectory() as td:
+            rt_dir, log_file, env = self._setup_fake_env(td)
+            # AGY_TEST_SYS_PROMPT_APPEND unset -> legacy initialize response
+            ref = AgyRefiner(
+                Config(refiner=RefinerConfig(provider="agy", include_git_status=False)),
+                env=env,
+                runtime_dir=rt_dir,
+            )
+            try:
+                r1 = ref.refine(long_draft, session_key="sess-legacy", fallback_context="ctx " * 8000)
+                self.assertEqual(r1.used_fallback, "")
+                st = ref._threads[("sess-legacy", "agent")]
+                cid1 = st.conversation_id
+                self.assertFalse(st.system_prompt_appended)
+
+                r2 = ref.refine(long_draft, session_key="sess-legacy", fallback_context="ctx " * 8000)
+                self.assertEqual(r2.used_fallback, "")
+                self.assertEqual(st.conversation_id, cid1)
+            finally:
+                ref.close()
+
+            rpcs = [e for e in _read_jsonl(log_file) if e.get("event") == "rpc"]
+            new_calls = [e for e in rpcs if e["method"] == "session/new"]
+            prompt_calls = [e["params"]["prompt"][0]["text"] for e in rpcs if e["method"] == "session/prompt"]
+            self.assertEqual(len(new_calls), 1)
+            self.assertNotIn("_meta", new_calls[0]["params"])
+            self.assertEqual(len(prompt_calls), 2)
+            self.assertIn(prompts.REFINER_SYSTEM_PROMPT, prompt_calls[0])
+            for p_txt in prompt_calls:
+                self.assertTrue(p_txt.endswith(prompts.REFINER_TASK_REMINDER))
+                self.assertNotIn(prompts.AGY_AGENT_HIGH_FIDELITY_TASK_REMINDER, p_txt)
+
+        # 2. general mode (even with capability enabled & long draft & general_history):
+        #    byte-for-byte identical to legacy behavior (no _meta, keeps sys_prompt, standard reminder)
+        captured_general: dict[str, tuple[list[dict], list[str]]] = {}
+        for label, cap_flag in (("legacy", "0"), ("capable", "1")):
+            with tempfile.TemporaryDirectory() as td:
+                rt_dir, log_file, env = self._setup_fake_env(td)
+                env["AGY_TEST_SYS_PROMPT_APPEND"] = cap_flag
+                ref = AgyRefiner(
+                    Config(
+                        refiner=RefinerConfig(
+                            provider="agy",
+                            include_git_status=False,
+                            general_history=GeneralHistoryConfig(enabled=True, scope="global"),
+                        )
+                    ),
+                    env=env,
+                    runtime_dir=rt_dir,
+                )
+                try:
+                    rg1 = ref.refine(
+                        long_draft,
+                        mode="general",
+                        general_history=("[12-17 10:00 Notes] 之前聊过的内容",),
+                    )
+                    self.assertEqual(rg1.used_fallback, "")
+                    rg2 = ref.refine(
+                        long_draft,
+                        mode="general",
+                        general_history=(
+                            "[12-17 10:00 Notes] 之前聊过的内容\n\n[12-17 10:01 Notes] 第二条",
+                        ),
+                    )
+                    self.assertEqual(rg2.used_fallback, "")
+                finally:
+                    ref.close()
+                rpcs = [e for e in _read_jsonl(log_file) if e.get("event") == "rpc"]
+                new_calls = [e["params"] for e in rpcs if e["method"] == "session/new"]
+                prompt_calls = [e["params"]["prompt"][0]["text"] for e in rpcs if e["method"] == "session/prompt"]
+                captured_general[label] = (new_calls, prompt_calls)
+
+        self.assertEqual(len(captured_general["capable"][0]), 1)
+        self.assertNotIn("_meta", captured_general["capable"][0][0])
+        self.assertEqual(captured_general["capable"][1], captured_general["legacy"][1])
+        for p_txt in captured_general["capable"][1]:
+            self.assertTrue(p_txt.endswith(prompts.REFINER_TASK_REMINDER))
+            self.assertNotIn(prompts.AGY_AGENT_HIGH_FIDELITY_TASK_REMINDER, p_txt)
+
+    def test_agy_fidelity_reminder_preserved_through_warm_and_cold_budget_degradation(self) -> None:
+        class _DegradeTracker:
+            has_bound_session = True
+
+            def __init__(self) -> None:
+                self.chunks: list[str] = ["[Speaker]\n种子块"]
+                self.git_ctx: str = ""
+
+            def get_refiner_context_with_prior(self, session_key: str, **_kw: object) -> tuple[str, list[str], str]:
+                return "", list(self.chunks), self.git_ctx
+
+            def get_state(self, session_key: str) -> object:
+                return object()
+
+        with tempfile.TemporaryDirectory() as td:
+            rt_dir, log_file, env = self._setup_fake_env(td)
+            env["AGY_TEST_SYS_PROMPT_APPEND"] = "1"
+            ref = AgyRefiner(
+                Config(refiner=RefinerConfig(provider="agy", include_git_status=True)),
+                env=env,
+                runtime_dir=rt_dir,
+            )
+            tracker = _DegradeTracker()
+            try:
+                # Turn 1: cold seed session
+                r1 = ref.refine("种子句", session_key="sess-deg", tracker=tracker)  # type: ignore[arg-type]
+                self.assertEqual(r1.used_fallback, "")
+
+                # Turn 2: warm delta + huge git_ctx exceeds 175KB -> degrades to recalled_only candidate
+                # while keeping AGY_AGENT_HIGH_FIDELITY_TASK_REMINDER
+                tracker.chunks = ["[Speaker]\n种子块\n" + ("w" * 165_000)]
+                tracker.git_ctx = "M " + ("g" * 12_000)
+                r2 = ref.refine(
+                    "d" * 500,
+                    session_key="sess-deg",
+                    tracker=tracker,  # type: ignore[arg-type]
+                    recalled_vocabulary="Antigravity, py_zerokit",
+                )
+                self.assertEqual(r2.used_fallback, "")
+
+                # Turn 3: fresh cold session whose huge git_ctx forces cold candidate degradation ->
+                # strips sys_prompt via _meta and still swaps trailing reminder to fidelity reminder.
+                tracker.chunks = ["[Speaker]\n种子块"]
+                tracker.git_ctx = "M " + ("g" * 170_000)
+                r3 = ref.refine(
+                    "d" * 500,
+                    session_key="sess-deg-cold",
+                    tracker=tracker,  # type: ignore[arg-type]
+                    recalled_vocabulary="Antigravity, py_zerokit",
+                )
+                self.assertEqual(r3.used_fallback, "")
+            finally:
+                ref.close()
+
+            prompt_calls = [
+                e["params"]["prompt"][0]["text"]
+                for e in _read_jsonl(log_file)
+                if e.get("event") == "rpc" and e.get("method") == "session/prompt"
+            ]
+            self.assertEqual(len(prompt_calls), 3)
+            p_warm_deg, p_cold_deg = prompt_calls[1], prompt_calls[2]
+            for p_deg in (p_warm_deg, p_cold_deg):
+                self.assertLessEqual(len(p_deg.encode("utf-8")), _AGY_MAX_PROMPT_BYTES)
+                self.assertNotIn('<workspace_git_status read_only="true">', p_deg)
+                self.assertIn('<vocabulary_hints read_only="true">', p_deg)
+                self.assertTrue(p_deg.endswith(prompts.AGY_AGENT_HIGH_FIDELITY_TASK_REMINDER))
+                self.assertNotIn(prompts.REFINER_TASK_REMINDER, p_deg)
+            self.assertNotIn(prompts.REFINER_SYSTEM_PROMPT, p_cold_deg)
+
+    def test_agy_system_prompt_append_bidirectional_capability_switch_rebuilds_cold(self) -> None:
+        long_draft = "能力切换长草稿验证" * 60  # 480 chars (>= Gate B 400)
+
+        for direction, init_cap, next_cap in (
+            ("downgrade", "1", "0"),
+            ("upgrade", "0", "1"),
+        ):
+            for use_prewarm in (False, True):
+                with tempfile.TemporaryDirectory() as td:
+                    rt_dir, log_file, env = self._setup_fake_env(td)
+                    env["AGY_TEST_SYS_PROMPT_APPEND"] = init_cap
+                    ref = AgyRefiner(
+                        Config(refiner=RefinerConfig(provider="agy", include_git_status=False)),
+                        env=env,
+                        runtime_dir=rt_dir,
+                    )
+                    skey = f"sess-cap-{direction}-{'pw' if use_prewarm else 'direct'}"
+                    try:
+                        # Turn 1 establishes initial thread state under init_cap
+                        r1 = ref.refine("第一轮短句", session_key=skey, fallback_context="ctx-switch")
+                        self.assertEqual(r1.used_fallback, "")
+                        st = ref._threads[(skey, "agent")]
+                        cid1 = st.conversation_id
+                        ph1 = st.prompt_hash
+                        self.assertTrue(cid1)
+                        self.assertEqual(st.system_prompt_appended, init_cap == "1")
+
+                        # Restart worker with flipped capability (with or without prepare_session prewarm)
+                        self.assertEqual(ref.evict_connections(), 1)
+                        env["AGY_TEST_SYS_PROMPT_APPEND"] = next_cap
+                        prewarm_pid: int | None = None
+                        if use_prewarm:
+                            ref.prepare_session(skey)
+                            dl = time.monotonic() + 5.0
+                            while time.monotonic() < dl:
+                                with ref._state_lock:
+                                    if ref._worker is not None and not ref._worker_busy:
+                                        break
+                                time.sleep(0.01)
+                            self.assertIsNotNone(ref._worker)
+                            self.assertEqual(
+                                ref._worker.supports_system_prompt_append,  # type: ignore[union-attr]
+                                next_cap == "1",
+                            )
+                            prewarm_pid = ref._worker.proc.pid  # type: ignore[union-attr]
+
+                        # Turn 2 MUST detect capability change, drop cid1 without session/resume,
+                        # and cold-rebuild matching next_cap while keeping prompt_hash intact.
+                        r2 = ref.refine(long_draft, session_key=skey, fallback_context="ctx-switch")
+                        self.assertEqual(r2.used_fallback, "")
+                        self.assertNotEqual(st.conversation_id, cid1)
+                        self.assertEqual(st.prompt_hash, ph1)
+                        self.assertEqual(st.turn_count, 1)
+                        self.assertEqual(st.system_prompt_appended, next_cap == "1")
+                        if prewarm_pid is not None:
+                            self.assertEqual(ref._worker.proc.pid, prewarm_pid)  # type: ignore[union-attr]
+                    finally:
+                        ref.close()
+
+                    events = _read_jsonl(log_file)
+                    spawns = [e for e in events if e["event"] == "spawn"]
+                    rpcs = [e for e in events if e["event"] == "rpc"]
+                    resume_calls = [e for e in rpcs if e["method"] == "session/resume"]
+                    new_calls = [e for e in rpcs if e["method"] == "session/new"]
+                    prompt_calls = [
+                        e["params"]["prompt"][0]["text"]
+                        for e in rpcs
+                        if e["method"] == "session/prompt"
+                    ]
+
+                    self.assertEqual(len(spawns), 2)
+                    self.assertEqual(resume_calls, [])
+                    self.assertEqual(len(new_calls), 2)
+                    self.assertEqual(len(prompt_calls), 2)
+
+                    p2 = prompt_calls[1]
+                    self.assertTrue(p2.startswith(_AGY_PROMPT_PREFIX))
+                    if next_cap == "0":
+                        self.assertNotIn("_meta", new_calls[1]["params"])
+                        self.assertIn(prompts.REFINER_SYSTEM_PROMPT, p2)
+                        self.assertTrue(p2.endswith(prompts.REFINER_TASK_REMINDER))
+                        self.assertNotIn(prompts.AGY_AGENT_HIGH_FIDELITY_TASK_REMINDER, p2)
+                    else:
+                        sp_meta = (
+                            new_calls[1]["params"].get("_meta", {}).get("antigravity", {}).get("systemPrompt", {})
+                        )
+                        self.assertIn(prompts.REFINER_SYSTEM_PROMPT, sp_meta.get("append", ""))
+                        self.assertNotIn(prompts.REFINER_SYSTEM_PROMPT, p2)
+                        self.assertTrue(p2.endswith(prompts.AGY_AGENT_HIGH_FIDELITY_TASK_REMINDER))
+                        self.assertNotIn(prompts.REFINER_TASK_REMINDER, p2)
 
 
 if __name__ == "__main__":

@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Changed
+- **Native ACP `systemPrompt.append` & gated high-fidelity `<task_reminder>` for `agy` `agent` mode**: Probed `agentCapabilities._meta.antigravity.systemPrompt.append` on `agy acp` `initialize` (including prewarm) so `agent`-mode cold sessions (`session/new`) place the full refiner system prompt in the native system layer (stripping the duplicated user-message prefix while keeping the `175 KB` guard, `prompt_hash` isolation, and default `session_max_turns = 0`), and coupled a standalone `AGY_AGENT_HIGH_FIDELITY_TASK_REMINDER` for `agent`-mode drafts hitting `>= 400` chars or `>= 300` chars with `>= 30K` context chars (across full and budget-degraded candidates without busting warm KV reuse). Older `agy` binaries lacking `systemPrompt.append` fall back completely to the legacy inline prompt + standard `REFINER_TASK_REMINDER`, and `general` mode plus all shared cross-provider prompt constants remain byte-for-byte unchanged.
 - **Include daemon version in `start` and `restart` terminal output**: Updated human-readable `Daemon` status lines (`started`, `restarted`, `starting`, `restarting`, and `already running`, preferring the running daemon's reported version when it differs from the local CLI) to display `v<version>` while keeping `--json` output schemas unchanged.
 
 ## [0.26.2] - 2026-12-17
