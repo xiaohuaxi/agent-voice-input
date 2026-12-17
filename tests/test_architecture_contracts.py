@@ -326,6 +326,7 @@ class TestModuleImportDagAndProbeIsolation(unittest.TestCase):
             "refiner",
             "platform_common",
             "ffmpeg_recorder",
+            "platform_win_shim",
             "platform_wsl",
             "platform_macos",
             "platform_linux",
@@ -368,6 +369,7 @@ class TestModuleImportDagAndProbeIsolation(unittest.TestCase):
                 "control_ipc",
                 "platform_common",
                 "ffmpeg_recorder",
+                "platform_win_shim",
                 "platform_wsl",
                 "platform_macos",
                 "platform_linux",
@@ -434,6 +436,7 @@ class TestModuleImportDagAndProbeIsolation(unittest.TestCase):
                 f"refiner_responses.py must not import {forbidden_ref_mod}",
             )
         for mod_name in (
+            "platform_win_shim",
             "platform_macos",
             "platform_linux",
             "linux_hotkeys_common",
@@ -455,11 +458,23 @@ class TestModuleImportDagAndProbeIsolation(unittest.TestCase):
             )
         self.assertNotIn(
             "ffmpeg_recorder",
+            edges["platform_win_shim"],
+            "platform_win_shim.py must not import ffmpeg_recorder; use platform_common",
+        )
+        for mod_name in sorted(known_modules - {"platform_wsl", "platform_windows"}):
+            self.assertNotIn(
+                "platform_win_shim",
+                edges[mod_name],
+                f"{mod_name}.py must not import platform_win_shim (Windows-only shared bridge base)",
+            )
+        self.assertNotIn(
+            "ffmpeg_recorder",
             edges["platform_common"],
             "platform_common.py must not import ffmpeg_recorder",
         )
         for mod_name in ("platform_common", "ffmpeg_recorder"):
             for forbidden_plat_dep in (
+                "platform_win_shim",
                 "platform_macos",
                 "platform_linux",
                 "linux_hotkeys_common",
@@ -555,6 +570,7 @@ class TestModuleImportDagAndProbeIsolation(unittest.TestCase):
                 "control_ipc",
                 "platform_common",
                 "ffmpeg_recorder",
+                "platform_win_shim",
                 "platform_wsl",
                 "platform_macos",
                 "platform_linux",
@@ -629,9 +645,14 @@ class TestModuleImportDagAndProbeIsolation(unittest.TestCase):
             "hotwords_budget.py must depend solely on config.py and hotwords.py",
         )
         self.assertEqual(
+            edges["_os_compat"],
+            set(),
+            "_os_compat.py (Layer 4) must have zero intra-package dependencies",
+        )
+        self.assertEqual(
             edges["hotwords_edit"],
-            {"config", "hotwords"},
-            "hotwords_edit.py must depend solely on config.py and hotwords.py",
+            {"_os_compat", "config", "hotwords"},
+            "hotwords_edit.py must depend solely on _os_compat.py, config.py, and hotwords.py",
         )
         self.assertEqual(
             edges["linux_hotkeys_common"],
@@ -1872,10 +1893,10 @@ class TestNestedTimeoutBudgetInvariants(unittest.TestCase):
         first_ms = int(m_first.group(1))  # type: ignore[union-attr]
         init_ms = int(m_init.group(1))  # type: ignore[union-attr]
 
-        wsl_src = (PKG_DIR / "platform_wsl.py").read_text(encoding="utf-8")
+        win_shim_src = (PKG_DIR / "platform_win_shim.py").read_text(encoding="utf-8")
         self.assertRegex(
-            wsl_src,
-            re.compile(r'"cmd":\s*"rec_start".*?timeout_sec\s*=\s*WSL_WASAPI_REC_START_TIMEOUT_SEC', re.S),
+            win_shim_src,
+            re.compile(r'"cmd":\s*"rec_start".*?timeout_sec\s*=\s*WIN_WASAPI_REC_START_TIMEOUT_SEC', re.S),
         )
         rec_rpc_ms = int(round(wsl_mod.WSL_WASAPI_REC_START_TIMEOUT_SEC * 1000))
         self.assertEqual((first_ms, init_ms, rec_rpc_ms), (6000, 7000, 8000))
@@ -2100,7 +2121,7 @@ class TestPhase1BStructuralContracts(unittest.TestCase):
     def test_hot_paths_never_reference_cold_probes(self) -> None:
         hot_methods = {"get_foreground_window", "deliver_text", "start_recording"}
         banned_refs = {"probe_wsl_host", "compile_mac_shim"}
-        for fname in ("platform_wsl.py", "platform_macos.py"):
+        for fname in ("platform_win_shim.py", "platform_macos.py"):
             tree = ast.parse((PKG_DIR / fname).read_text(encoding="utf-8"), fname)
             found_methods: set[str] = set()
             for node in ast.walk(tree):
@@ -2754,15 +2775,10 @@ class TestPhase1BRealBoundaryGuards(unittest.TestCase):
             self.assertIsNone(daemon._lock_fd)
 
             # Confirm daemon.lock is cleanly released and immediately re-claimable
-            claimed_fd = cli_run_mod._try_claim_daemon_lock(rt, time.monotonic() + 2.0)
-            self.assertIsNotNone(claimed_fd, "daemon.lock must be cleanly released after close()")
-            if claimed_fd is not None:
-                import fcntl
-
-                try:
-                    fcntl.flock(claimed_fd, fcntl.LOCK_UN)
-                finally:
-                    os.close(claimed_fd)
+            claimed_lock = cli_run_mod._try_claim_daemon_lock(rt, time.monotonic() + 2.0)
+            self.assertIsNotNone(claimed_lock, "daemon.lock must be cleanly released after close()")
+            if claimed_lock is not None:
+                claimed_lock.release()
 
 
 class TestDocsContractDriftGuards(unittest.TestCase):

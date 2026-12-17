@@ -416,7 +416,10 @@ def update_agy_session(
         tty_path = anc_tty or tty0
         agent_pid = agy_pid
     else:
-        if not _sdisc.is_agy_presence_lock_held_nonproc(lock_file):
+        try:
+            if not _sdisc.is_agy_presence_lock_held_nonproc(lock_file):
+                return False
+        except (NotImplementedError, OSError):
             return False
         tty0 = _find_tty(pid0, proc_root)
         agy_pid, eff_args = _find_ancestor_cli(pid0, proc_root, "agy")

@@ -15,6 +15,7 @@ import time
 from typing import Any, Callable, Iterator, Mapping, Sequence
 
 from . import __version__
+from ._vendor.py_zerokit.file_lock import FileLock as _ZerokitFileLock
 from .app_scope import (
     GHOSTTY_BUNDLE_ID,
     classify_window_category,
@@ -706,7 +707,7 @@ class VoiceInputDaemon:
         self._deferred_close_tracker: bool = False
         self._refiner_closed: bool = False
         self._tracker_closed: bool = False
-        self._lock_fd: int | None = None
+        self._lock_fd: _ZerokitFileLock | None = None
         self._owns_runtime_files: bool = False
         self._log_max_bytes: int = max(0, int(log_max_bytes))
         self._log_rotate_lock = threading.Lock()
@@ -2475,11 +2476,6 @@ class VoiceInputDaemon:
             capture_lw = getattr(self.platform, "capture_lightweight_origin", None)
             if callable(capture_lw):
                 sampled = capture_lw(deadline=dl, cancel_token=cancel_token)
-            elif isinstance(self.platform, WslPlatform):
-                sampled = self.platform.get_foreground_window(
-                    deadline=dl,
-                    cancel_token=cancel_token,
-                )
             else:
                 sampled = self.platform.get_foreground_window()
         except (Exception, OperationCancelled):

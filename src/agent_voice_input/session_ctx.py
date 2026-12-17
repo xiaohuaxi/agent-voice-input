@@ -1165,7 +1165,7 @@ class SessionTracker:
                         self.proc_root,
                         pane_proc_cands,
                     )
-                    if pfx_verdict.ambiguous:
+                    if pfx_verdict.ambiguous or pfx_verdict.agy_owner_unverified:
                         pane_verdict = pane_verdict.merge(pfx_verdict)
                     elif pfx_hit is not None and _is_live_in_pane(pfx_hit):
                         if not pane_short_token:

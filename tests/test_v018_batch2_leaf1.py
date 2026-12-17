@@ -565,15 +565,19 @@ class TestM4DaemonControlAndRuntimeDir(unittest.TestCase):
             (rt / "daemon.pid").write_text("424242\n", encoding="utf-8")
 
             # 1. IPC fails, confirmed daemon PID gets SIGTERM, then lock frees -> exit 0
-            lock_fd_r, lock_fd_w = os.pipe()
-            os.close(lock_fd_w)
+            released = {"n": 0}
+
+            class _FakeLock:
+                def release(self) -> None:
+                    released["n"] += 1
+
             claim_calls = {"n": 0}
 
-            def _claim_after_sigterm(_rt: Path, _dl: float) -> int | None:
+            def _claim_after_sigterm(_rt: Path, _dl: float) -> _FakeLock | None:
                 claim_calls["n"] += 1
                 if claim_calls["n"] == 1:
                     return None
-                return lock_fd_r
+                return _FakeLock()
 
             killed: list[tuple[int, int]] = []
             buf = io.StringIO()
@@ -584,11 +588,11 @@ class TestM4DaemonControlAndRuntimeDir(unittest.TestCase):
                 mock.patch.object(cli_run, "_probe_pid_liveness", side_effect=["alive", "dead", "dead", "dead"]),
                 mock.patch.object(cli_run, "_is_avi_daemon_pid", return_value=True),
                 mock.patch("os.kill", side_effect=lambda pid, sig: killed.append((pid, sig))),
-                mock.patch("fcntl.flock", return_value=None),
                 mock.patch("sys.stdout", buf),
             ):
                 rc = cli_run._cmd_stop(env, graceful_timeout_sec=0.05, term_timeout_sec=0.05)
             self.assertEqual(rc, 0)
+            self.assertEqual(released["n"], 1)
             self.assertEqual(killed, [(424242, signal.SIGTERM)])
             self.assertIn("stopped", buf.getvalue())
 

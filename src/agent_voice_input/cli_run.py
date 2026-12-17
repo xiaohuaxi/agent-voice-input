@@ -1,12 +1,18 @@
 """CLI runtime commands (start, stop, once, retry, key-test) and daemon lifecycle helpers."""
 from __future__ import annotations
 
-import argparse, dataclasses, errno, fcntl, os, shlex, signal, stat, subprocess, sys, time
+import argparse, dataclasses, errno, os, shlex, signal, stat, subprocess, sys, time
 from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from . import DAEMON_STOP_GRACEFUL_TIMEOUT_SEC, DAEMON_STOP_TERM_TIMEOUT_SEC, __version__
+from . import (
+    DAEMON_STOP_GRACEFUL_TIMEOUT_SEC,
+    DAEMON_STOP_TERM_TIMEOUT_SEC,
+    __version__,
+    _os_compat,
+)
+from ._vendor.py_zerokit import file_lock as _zerokit_file_lock
 from .cli_common import (
     _InvalidCredState,
     _PlaceholderState,
@@ -1222,25 +1228,29 @@ def _cmd_start(
     return 0
 
 
-def _try_open_daemon_lock_fd(rt_dir: Path, *, create: bool = False) -> int | None:
+def _try_open_daemon_lock_fd(rt_dir: Path) -> int | None:
     lock_file = rt_dir / "daemon.lock"
+    try:
+        pre_st = os.lstat(lock_file)
+    except OSError:
+        return None
+    if _os_compat.is_reparse_link(pre_st) or not stat.S_ISREG(pre_st.st_mode):
+        return None
     flags = (
         os.O_RDWR
-        | (os.O_CREAT if create else 0)
         | getattr(os, "O_NOFOLLOW", 0)
         | getattr(os, "O_CLOEXEC", 0)
+        | getattr(os, "O_BINARY", 0)
     )
     try:
-        fd = os.open(str(lock_file), flags, 0o600)
+        fd = os.open(str(lock_file), flags)
     except OSError:
         return None
     try:
         st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid():
+        if not stat.S_ISREG(st.st_mode) or not _os_compat.is_owned_by_current_user(st):
             os.close(fd)
             return None
-        if create:
-            os.fchmod(fd, 0o600)
         os.set_inheritable(fd, False)
         return fd
     except OSError:
@@ -1256,24 +1266,20 @@ def _wait_daemon_lock_free(rt_dir: Path, timeout_sec: float = 6.0) -> bool:
     while True:
         if not (rt_dir / "daemon.lock").exists():
             return True
-        fd = _try_open_daemon_lock_fd(rt_dir, create=False)
+        fd = _try_open_daemon_lock_fd(rt_dir)
         if fd is None:
             return False
+        acquired = False
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except (BlockingIOError, OSError) as exc:
-            if isinstance(exc, OSError) and exc.errno not in (
-                errno.EACCES,
-                errno.EAGAIN,
-                errno.EWOULDBLOCK,
-            ):
-                return False
-        else:
-            try:
-                fcntl.flock(fd, fcntl.LOCK_UN)
-            except OSError:
-                pass
+            with _zerokit_file_lock.fd_lock(fd, blocking=False):
+                acquired = True
             return True
+        except _zerokit_file_lock.LockBusyError:
+            pass
+        except OSError:
+            if acquired:
+                return True
+            return False
         finally:
             try:
                 os.close(fd)
@@ -1293,18 +1299,8 @@ def _read_pid_file(pid_file: Path) -> int:
 
 
 def _probe_pid_liveness(pid: int) -> str:
-    """Return ``'gone'``, ``'alive'``, or ``'perm'`` via zero-signal ``os.kill(pid, 0)``."""
-    if pid <= 0:
-        return "gone"
-    try:
-        os.kill(pid, 0)
-        return "alive"
-    except ProcessLookupError:
-        return "gone"
-    except PermissionError:
-        return "perm"
-    except OSError:
-        return "gone"
+    """Return ``'gone'``, ``'alive'``, or ``'perm'`` via cross-platform liveness probing."""
+    return _os_compat.probe_pid_liveness(pid)
 
 
 def _read_process_cmdline(pid: int) -> list[str] | None:
@@ -1572,28 +1568,19 @@ def _guard_restart_if_busy(
     return 1
 
 
-def _try_claim_daemon_lock(rt_dir: Path, deadline: float) -> int | None:
+def _try_claim_daemon_lock(
+    rt_dir: Path, deadline: float
+) -> _zerokit_file_lock.FileLock | None:
+    lock_file = rt_dir / "daemon.lock"
     while True:
-        lfd = _try_open_daemon_lock_fd(rt_dir, create=True)
-        if lfd is None:
-            return None
         try:
-            fcntl.flock(lfd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            return lfd
-        except (BlockingIOError, OSError) as exc:
-            try:
-                os.close(lfd)
-            except OSError:
-                pass
-            if isinstance(exc, OSError) and exc.errno not in (
-                errno.EACCES,
-                errno.EAGAIN,
-                errno.EWOULDBLOCK,
-            ):
-                return None
+            return _zerokit_file_lock.acquire(lock_file, blocking=False, mode=0o600)
+        except _zerokit_file_lock.LockBusyError:
             if time.monotonic() >= deadline:
                 return None
             time.sleep(0.05)
+        except OSError:
+            return None
 
 
 def _cmd_stop(
@@ -1676,7 +1663,7 @@ def _cmd_stop(
     sigterm_sent = False
     lock_owner_changed = False
     lock_holder_for_err: int | None = None
-    lfd: int | None = None
+    lfd: _zerokit_file_lock.FileLock | None = None
 
     if rt_dir.is_dir():
         # Phase 1: wait for graceful shutdown (or probe lock immediately if IPC failed)
@@ -1722,11 +1709,7 @@ def _cmd_stop(
                             pass
             finally:
                 try:
-                    fcntl.flock(lfd, fcntl.LOCK_UN)
-                except OSError:
-                    pass
-                try:
-                    os.close(lfd)
+                    lfd.release()
                 except OSError:
                     pass
 

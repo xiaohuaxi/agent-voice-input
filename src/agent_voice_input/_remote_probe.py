@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import contextlib
 import errno
-import fcntl
 import glob
 import gzip
 import hashlib
@@ -1478,12 +1477,20 @@ def _extract_agy_cwd(
 
 
 def _is_flock_held(lock_path: Path) -> bool:
-    if not lock_path.is_file():
+    try:
+        st = os.stat(lock_path)
+    except FileNotFoundError:
         return False
+    if not stat.S_ISREG(st.st_mode):
+        return False
+    try:
+        import fcntl
+    except ImportError as exc:  # pragma: no cover - non-POSIX host without fcntl
+        raise NotImplementedError("flock presence probing requires POSIX fcntl") from exc
     fd = -1
     try:
         fd = os.open(str(lock_path), os.O_RDONLY)
-    except OSError:
+    except FileNotFoundError:
         return False
     try:
         try:
@@ -1491,7 +1498,9 @@ def _is_flock_held(lock_path: Path) -> bool:
         except BlockingIOError:
             return True
         except OSError as exc:
-            return exc.errno in (errno.EAGAIN, errno.EACCES)
+            if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
+                return True
+            raise
         else:
             try:
                 fcntl.flock(fd, fcntl.LOCK_UN)
@@ -1535,20 +1544,28 @@ def _parse_remote_record_pid_checked(rec: Mapping[str, Any]) -> tuple[int, bool]
 def _probe_path_state(
     path: str | Path, *, want_dir: bool = False, allow_symlink: bool = True
 ) -> str:
-    """Return ``"ok"``, ``"missing"``, or ``"invalid"`` via explicit ``lstat``/``stat``."""
+    """Return ``"ok"``, ``"missing"``, ``"invalid"``, or ``"error"`` via explicit ``lstat``/``stat``."""
     try:
         st = os.lstat(path)
     except FileNotFoundError:
         return "missing"
-    except OSError:
+    except NotADirectoryError:
         return "invalid"
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            return "invalid"
+        return "error"
     if stat.S_ISLNK(st.st_mode):
         if not allow_symlink:
             return "invalid"
         try:
             st = os.stat(path)
-        except OSError:
+        except (FileNotFoundError, NotADirectoryError):
             return "invalid"
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                return "invalid"
+            return "error"
     return "ok" if (stat.S_ISDIR(st.st_mode) if want_dir else stat.S_ISREG(st.st_mode)) else "invalid"
 
 
@@ -1567,7 +1584,7 @@ def _resolve_agy_brain_sid_dir(
         if wsl and not _safe_realpath(str(cur), wsl=True):
             return "invalid", ""
         st = _probe_path_state(cur, want_dir=True)
-        if st == "invalid":
+        if st in ("invalid", "error"):
             return "invalid", ""
         if st == "missing":
             rb = _safe_realpath(str(home / ".gemini" / "antigravity-cli" / "brain"), wsl=wsl)
@@ -1578,7 +1595,7 @@ def _resolve_agy_brain_sid_dir(
     exp = _normalize_cwd(os.path.join(rb, sid_seg))
     st_sid = _probe_path_state(cur / sid_seg, want_dir=True, allow_symlink=False)
     if st_sid != "ok":
-        return st_sid, (exp if st_sid == "missing" else "")
+        return ("missing", exp) if st_sid == "missing" else ("invalid", "")
     return ("exists", exp) if _safe_realpath(str(cur / sid_seg), wsl=wsl) == exp else ("invalid", "")
 
 
@@ -1600,7 +1617,7 @@ def _is_missing_path_safely_under(raw_p: str, expected_root_real: str) -> bool:
         st = _probe_path_state(cur, want_dir=True)
         if st == "ok":
             break
-        if st == "invalid" or cur.parent == cur:
+        if st != "missing" or cur.parent == cur:
             return False
         cur = cur.parent
     real_raw = _safe_realpath(raw_p)
@@ -1618,7 +1635,7 @@ def _validate_remote_agy_transcript(home: Path, sid: str, raw_p: str = "") -> tu
         fst = _probe_path_state(cand)
         if fst == "missing":
             return True, None
-        if fst == "invalid":
+        if fst != "ok":
             return False, None
         safe_p = _resolve_safe_transcript_path("agy", cand, home)
         if not safe_p or not safe_p.startswith(sid_pfx):
@@ -1726,7 +1743,10 @@ def _inspect_remote_agy_lock(
 
     # Deliberate exception: legacy records with owner_pid == 0 or non-/proc remote hosts
     # cannot inspect /proc/<pid>/fd, so fall back to non-blocking flock presence check.
-    return "valid" if _is_flock_held(lock_cand) else "lock_released"
+    try:
+        return "valid" if _is_flock_held(lock_cand) else "lock_released"
+    except (NotImplementedError, OSError):
+        return "owner_unverified"
 
 
 def _validate_remote_registry_entry(
@@ -2539,6 +2559,7 @@ def _lookup_by_token(
     dir_hits: list[dict[str, Any]] = []
     seen_short_ids: set[tuple[str, str]] = set()
     short_scan_truncated = False
+    saw_unverified_agy_lock = False
     for c in clis:
         if c == "codex":
             pat = str(home / ".codex" / "sessions" / "*" / "*" / "*" / f"rollout-*-{tok}*.jsonl")
@@ -2608,8 +2629,28 @@ def _lookup_by_token(
                             return None
         elif c == "agy":
             pdir = home / ".gemini" / "antigravity-cli" / "presence"
-            if pdir.is_dir():
-                raw_locks = sorted(pdir.glob(f"{tok}*.lock"))
+            pdir_state = _probe_path_state(pdir, want_dir=True)
+            if pdir_state == "error":
+                if is_short_tag:
+                    saw_unverified_agy_lock = True
+            elif pdir_state == "ok":
+                raw_locks: list[Path] = []
+                try:
+                    with os.scandir(pdir) as it:
+                        for entry in it:
+                            name = entry.name
+                            if name.startswith("."):
+                                continue
+                            name_low = name.lower()
+                            if name_low.endswith(".lock") and name_low[:-5].startswith(tok):
+                                raw_locks.append(pdir / name)
+                except (FileNotFoundError, NotADirectoryError):
+                    raw_locks = []
+                except OSError:
+                    if is_short_tag:
+                        saw_unverified_agy_lock = True
+                    raw_locks = []
+                raw_locks.sort()
                 if is_short_tag and len(raw_locks) > _SHORT_TAG_STORAGE_SCAN_LIMIT:
                     short_scan_truncated = True
                     scan_locks = raw_locks[:_SHORT_TAG_STORAGE_SCAN_LIMIT]
@@ -2619,11 +2660,19 @@ def _lookup_by_token(
                     cid = lf.stem.lower()
                     if not cid.startswith(tok):
                         continue
-                    if (
-                        _probe_path_state(lf, allow_symlink=False) != "ok"
-                        or not _is_path_under_dir(lf, pdir)
-                        or not _is_flock_held(lf)
-                    ):
+                    lf_state = _probe_path_state(lf, allow_symlink=False)
+                    if lf_state == "error":
+                        if is_short_tag:
+                            saw_unverified_agy_lock = True
+                        continue
+                    if lf_state != "ok" or not _is_path_under_dir(lf, pdir):
+                        continue
+                    try:
+                        if not _is_flock_held(lf):
+                            continue
+                    except (NotImplementedError, OSError):
+                        if is_short_tag:
+                            saw_unverified_agy_lock = True
                         continue
                     ok_tp, safe_tp = _validate_remote_agy_transcript(home, cid)
                     if ok_tp and safe_tp:
@@ -2645,7 +2694,7 @@ def _lookup_by_token(
                                 return None
     if not dir_hits:
         return None
-    if is_short_tag and (len(seen_short_ids) > 1 or short_scan_truncated):
+    if is_short_tag and (len(seen_short_ids) > 1 or short_scan_truncated or saw_unverified_agy_lock):
         return None
     dir_hits.sort(key=lambda c: (1 if c["cli"] == cli_hint else 0, c["jsonl_mtime"]), reverse=True)
     return dir_hits[0]
@@ -5498,11 +5547,11 @@ def run_probe(
             if p_j.name == "transcript.jsonl":
                 full_p = p_j.with_name("transcript_full.jsonl")
                 fst = _probe_path_state(full_p)
-                if fst == "invalid":
-                    jpath = ""
-                elif fst == "ok":
+                if fst == "ok":
                     safe_full = _resolve_safe_transcript_path("agy", full_p, home)
                     jpath = safe_full if (safe_full and safe_full.startswith(sid_pfx)) else ""
+                elif fst != "missing":
+                    jpath = ""
             if jpath:
                 safe_j = _resolve_safe_transcript_path("agy", jpath, home)
                 jpath = safe_j if (safe_j and safe_j.startswith(sid_pfx)) else ""

@@ -12,7 +12,6 @@ audio capture, ASR, and Stage 2 refinement. Verifies:
 """
 from __future__ import annotations
 
-import fcntl
 import json
 import math
 import os
@@ -538,6 +537,8 @@ class DaemonMultiprocessE2ETests(unittest.TestCase):
             self.assertTrue(lock_file.is_file(), "daemon.lock must remain on disk to prevent inode race")
 
             # Verify lock is genuinely released via non-blocking flock probe
+            import fcntl
+
             lfd = os.open(str(lock_file), os.O_RDWR)
             try:
                 fcntl.flock(lfd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -907,6 +908,8 @@ if _SYNC:
 
             lock_file = rt_dir / "daemon.lock"
             self.assertTrue(lock_file.is_file())
+            import fcntl
+
             lfd = os.open(str(lock_file), os.O_RDWR)
             try:
                 fcntl.flock(lfd, fcntl.LOCK_EX | fcntl.LOCK_NB)

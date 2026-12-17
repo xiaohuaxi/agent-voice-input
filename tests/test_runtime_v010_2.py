@@ -158,7 +158,7 @@ class RuntimeHygieneAndGateV0102Tests(unittest.TestCase):
                 self.assertEqual(stat.S_IMODE(d1.pid_path.stat().st_mode), 0o600)
                 self.assertIsNotNone(d1._lock_fd)
                 assert d1._lock_fd is not None
-                self.assertFalse(os.get_inheritable(d1._lock_fd))
+                self.assertFalse(os.get_inheritable(d1._lock_fd.fileno()))
 
                 # Spawn a long-lived child process while d1 holds daemon.lock to prove O_CLOEXEC prevents inheritance
                 child = subprocess.Popen(
@@ -526,7 +526,7 @@ class RuntimeHygieneAndGateV0102Tests(unittest.TestCase):
                 return None  # 55003 simulates `ps` transient timeout -> preserved while PID is alive
 
             with (
-                mock.patch("agent_voice_input.session_registry.os.kill", side_effect=_fake_kill),
+                mock.patch("agent_voice_input._os_compat.os.kill", side_effect=_fake_kill),
                 mock.patch("agent_voice_input.session_registry.ps_proc_info", side_effect=_fake_ps_info),
             ):
                 rem_mac = prune_stale_session_registry(rt_mac, now_ts=now, proc_root=None)

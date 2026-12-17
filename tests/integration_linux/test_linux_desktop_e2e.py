@@ -35,7 +35,6 @@ from __future__ import annotations
 import array
 from email.parser import BytesParser
 from email.policy import default as email_policy_default
-import fcntl
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import io
 import json
@@ -1780,6 +1779,8 @@ class TestLinuxDesktopE2E(unittest.TestCase):
                     break
 
         def _setup_ctty() -> None:
+            import fcntl
+
             os.setsid()
             fcntl.ioctl(0, termios.TIOCSCTTY, 0)
 

@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import errno
-import fcntl
 import json
 import os
 from pathlib import Path
@@ -342,6 +341,8 @@ class TitleHooksAndLinkageTests(unittest.TestCase):
             )
 
             # Actively LOCK_EX held in non-/proc mode -> accepted & registered
+            import fcntl
+
             hold_fd = os.open(str(lock_file), os.O_RDWR)
             try:
                 fcntl.flock(hold_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -458,6 +459,8 @@ class TitleHooksAndLinkageTests(unittest.TestCase):
                     child_slave_fd = fds[1]
 
                     def _attach_ctty() -> None:
+                        import fcntl
+
                         os.setsid()
                         fcntl.ioctl(child_slave_fd, termios.TIOCSCTTY, 0)
 
@@ -692,6 +695,8 @@ class TitleHooksAndLinkageTests(unittest.TestCase):
                 if exe == "lsof":
                     return subprocess.CompletedProcess(cmd, 0, f"p7100\nn{proj}\n".encode("utf-8"), b"")
                 raise AssertionError(f"unexpected subprocess cmd: {cmd}")
+
+            import fcntl
 
             fd_ok = os.open(str(lock_ok), os.O_RDWR)
             fd_hl = os.open(str(lock_hl), os.O_RDWR)

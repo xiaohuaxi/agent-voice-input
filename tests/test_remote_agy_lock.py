@@ -19,7 +19,6 @@ from __future__ import annotations
 
 import contextlib
 import errno
-import fcntl
 import json
 import os
 from pathlib import Path
@@ -173,6 +172,8 @@ def _write_codex_session(home: Path, sid: str, cwd: str, turns: list[tuple[str, 
 
 @contextlib.contextmanager
 def _hold_exclusive_flock(path: Path):
+    import fcntl
+
     fd = os.open(str(path), os.O_RDWR | os.O_CREAT, 0o600)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -2008,6 +2009,561 @@ class TestRemoteAgySubprocessAndConsumerContract(unittest.TestCase):
                 self.assertIsNotNone(hit_cl_8)
                 assert hit_cl_8 is not None
                 self.assertEqual(hit_cl_8["session_id"], csid_a)
+
+
+class TestFlockFailClosedSemantics(unittest.TestCase):
+    """Strict fail-closed semantics for ``_is_flock_held`` and all non-/proc callers."""
+
+    def test_is_flock_held_missing_fcntl_and_local_short_tag_fail_closed_cross_platform(self) -> None:
+        """Cross-platform (no fcntl / no os.getuid): missing fcntl and local 6/7-char short tags fail closed."""
+        from agent_voice_input import session_ctx, session_registry
+        from agent_voice_input._tmux import TmuxServerSnapshot
+        from agent_voice_input.session_model import TitleHint
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            home = root / "home"
+            proj = root / "proj"
+            proj.mkdir()
+            missing_proc = root / "no_proc"
+
+            cid_a = "a1b2c3d1-1111-4111-8111-111111111111"
+            cid_b = "a1b2c3d2-2222-4222-8222-222222222222"
+            _, lock_a = _write_agy_session(home, cid_a, str(proj), [("user", "sess A")])
+            _, lock_b = _write_agy_session(home, cid_b, str(proj), [("user", "sess B")])
+            missing_lock = home / ".gemini" / "antigravity-cli" / "presence" / "deadbeef.lock"
+
+            # 1. Legitimate ENOENT returns False without needing fcntl
+            self.assertFalse(_remote_probe._is_flock_held(missing_lock))
+
+            # 2. Missing fcntl (e.g. Windows host) MUST raise NotImplementedError -> local owner_unverified
+            with patch.dict(sys.modules, {"fcntl": None}):
+                with self.assertRaises(NotImplementedError):
+                    _remote_probe._is_flock_held(lock_a)
+                with patch.object(session_discovery, "_effective_is_wsl", return_value=False):
+                    self.assertEqual(
+                        session_discovery._inspect_agy_root_meta(cid_a, home, missing_proc, owner_pid=0)[0],
+                        "owner_unverified",
+                    )
+
+            def _selective_flock_err(p: Path) -> bool:
+                if Path(p).name == lock_a.name:
+                    return True
+                raise OSError(errno.ENOLCK, "lock probe failed", str(p))
+
+            real_lstat = os.lstat
+
+            def _lstat_eio_b(p, *a, **kw):
+                if Path(os.fspath(p)).name == lock_b.name:
+                    raise OSError(errno.EIO, "i/o error", os.fspath(p))
+                return real_lstat(p, *a, **kw)
+
+            # 3. Local _inspect_agy_root_meta MUST return owner_unverified (not lock_released) on lstat EIO
+            with (
+                patch.object(session_discovery, "_effective_is_wsl", return_value=False),
+                patch("os.lstat", side_effect=_lstat_eio_b),
+            ):
+                self.assertEqual(
+                    session_discovery._inspect_agy_root_meta(cid_b, home, missing_proc, owner_pid=0)[0],
+                    "owner_unverified",
+                )
+
+            # 4. Local _lookup_by_short_prefix & SessionTracker._resolve_explicit_title_hint:
+            #    both flock ENOLCK and lstat EIO on B MUST reject 6/7-char tags, while 8-char hits A.
+            tracker = SessionTracker(home_dir=home, proc_root=missing_proc)
+
+            def _resolve_via_tracker(tok: str):
+                hint = TitleHint(cli="agy", session_token=tok, is_full_uuid=False, explicit_cli=True)
+                rctx = session_ctx._ResolveCtx(
+                    window_title=f"[agy:#{tok}]",
+                    window_pid=0,
+                    window_process="Terminal",
+                    bundle_id="",
+                    document="",
+                    rt_dirs=[],
+                    norm_tty="",
+                    norm_cwd="",
+                    hint=hint,
+                    tmux_snap=TmuxServerSnapshot(),
+                    has_proc=False,
+                    is_real_proc=False,
+                    is_real_darwin=False,
+                    claimed_claude={},
+                    all_tmux_pids=set(),
+                    eff_title=f"[agy:#{tok}]",
+                    allow_unscoped_fallback=False,
+                )
+                return tracker._resolve_explicit_title_hint(rctx, early_tty_is_tmux_client=False)
+
+            with (
+                patch.object(session_discovery, "_effective_is_wsl", return_value=False),
+                patch.object(session_discovery, "is_agy_presence_lock_held_nonproc", side_effect=_selective_flock_err),
+            ):
+                for short_tok in ("a1b2c3", "a1b2c3d"):
+                    hint = TitleHint(cli="agy", session_token=short_tok, is_full_uuid=False, explicit_cli=True)
+                    hit, verdict = session_registry._lookup_by_short_prefix(hint, home, missing_proc, [])
+                    self.assertIsNone(hit)
+                    self.assertTrue(verdict.ambiguous)
+                    self.assertTrue(verdict.agy_owner_unverified)
+                    handled, resolved = _resolve_via_tracker(short_tok)
+                    self.assertTrue(handled)
+                    self.assertIsNone(resolved)
+                hit8, verdict8 = session_registry._lookup_by_short_prefix(
+                    TitleHint(cli="agy", session_token="a1b2c3d1", is_full_uuid=False, explicit_cli=True),
+                    home,
+                    missing_proc,
+                    [],
+                )
+                self.assertIsNotNone(hit8)
+                assert hit8 is not None
+                self.assertEqual(hit8.session_id, cid_a)
+                self.assertFalse(verdict8.ambiguous)
+                handled8, resolved8 = _resolve_via_tracker("a1b2c3d1")
+                self.assertTrue(handled8)
+                self.assertIsNotNone(resolved8)
+                assert resolved8 is not None
+                self.assertEqual(resolved8.session_id, cid_a)
+
+            with (
+                patch.object(session_discovery, "_effective_is_wsl", return_value=False),
+                patch.object(session_discovery, "is_agy_presence_lock_held_nonproc", return_value=True),
+                patch("os.lstat", side_effect=_lstat_eio_b),
+            ):
+                for short_tok in ("a1b2c3", "a1b2c3d"):
+                    hint = TitleHint(cli="agy", session_token=short_tok, is_full_uuid=False, explicit_cli=True)
+                    hit, verdict = session_registry._lookup_by_short_prefix(hint, home, missing_proc, [])
+                    self.assertIsNone(hit)
+                    self.assertTrue(verdict.ambiguous)
+                    self.assertTrue(verdict.agy_owner_unverified)
+                    handled, resolved = _resolve_via_tracker(short_tok)
+                    self.assertTrue(handled)
+                    self.assertIsNone(resolved)
+                handled8, resolved8 = _resolve_via_tracker("a1b2c3d1")
+                self.assertTrue(handled8)
+                self.assertIsNotNone(resolved8)
+                assert resolved8 is not None
+                self.assertEqual(resolved8.session_id, cid_a)
+
+    @unittest.skipIf(os.name == "nt", "POSIX remote probe requires os.getuid / fcntl")
+    def test_remote_short_tag_fail_closed_fault_injection_posix(self) -> None:
+        """Remote probe 6/7-char short tags fail closed on ENOLCK, lock lstat EIO, or presence dir lstat EIO."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            home = root / "home"
+            proj = root / "proj"
+            proj.mkdir()
+            missing_proc = root / "no_proc"
+
+            cid_a = "a1b2c3d1-1111-4111-8111-111111111111"
+            cid_b = "a1b2c3d2-2222-4222-8222-222222222222"
+            _, lock_a = _write_agy_session(home, cid_a, str(proj), [("user", "sess A")])
+            _, lock_b = _write_agy_session(home, cid_b, str(proj), [("user", "sess B")])
+
+            # Missing fcntl -> remote _inspect_remote_agy_lock returns owner_unverified
+            with patch.dict(sys.modules, {"fcntl": None}):
+                self.assertEqual(
+                    _remote_probe._inspect_remote_agy_lock(home, missing_proc, cid_a, 0),
+                    "owner_unverified",
+                )
+
+            def _selective_flock_err(p: Path) -> bool:
+                if Path(p).name == lock_a.name:
+                    return True
+                raise OSError(errno.ENOLCK, "lock probe failed", str(p))
+
+            # B flock ENOLCK -> 6/7-char None, 8-char resolves A
+            with patch.object(_remote_probe, "_is_flock_held", side_effect=_selective_flock_err):
+                for short_tok in ("a1b2c3", "a1b2c3d"):
+                    self.assertIsNone(
+                        _remote_probe._lookup_by_token(short_tok, "agy", True, home, missing_proc, (), {})
+                    )
+                hit_rem_a = _remote_probe._lookup_by_token("a1b2c3d1", "agy", True, home, missing_proc, (), {})
+                self.assertIsNotNone(hit_rem_a)
+                assert hit_rem_a is not None
+                self.assertEqual(hit_rem_a["session_id"], cid_a)
+
+            real_lstat = os.lstat
+
+            def _lstat_eio_b(p, *a, **kw):
+                if Path(os.fspath(p)).name == lock_b.name:
+                    raise OSError(errno.EIO, "i/o error", os.fspath(p))
+                return real_lstat(p, *a, **kw)
+
+            # B lstat EIO -> 6/7-char None, 8-char resolves A
+            with (
+                patch.object(_remote_probe, "_is_flock_held", return_value=True),
+                patch("os.lstat", side_effect=_lstat_eio_b),
+            ):
+                for short_tok in ("a1b2c3", "a1b2c3d"):
+                    self.assertIsNone(
+                        _remote_probe._lookup_by_token(short_tok, "agy", True, home, missing_proc, (), {})
+                    )
+                hit_rem_a2 = _remote_probe._lookup_by_token("a1b2c3d1", "agy", True, home, missing_proc, (), {})
+                self.assertIsNotNone(hit_rem_a2)
+                assert hit_rem_a2 is not None
+                self.assertEqual(hit_rem_a2["session_id"], cid_a)
+
+    @unittest.skipIf(os.name == "nt", "POSIX host-specific fcntl.flock & uid checks")
+    def test_is_flock_held_posix_real_flock_and_error_classification(self) -> None:
+        import fcntl
+
+        from agent_voice_input import session_registry, session_title
+        from agent_voice_input.session_model import TitleHint
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            home = root / "home"
+            proj = root / "proj"
+            proj.mkdir()
+            missing_proc = root / "no_proc"
+            rt = _mk_trusted_runtime_dir(root)
+
+            cid_a = "a1b2c3d1-1111-4111-8111-111111111111"
+            tf_a, lock_a = _write_agy_session(home, cid_a, str(proj), [("user", "sess A")])
+
+            # 1. Raced unlink between stat and os.open -> False
+            real_open = os.open
+
+            def _open_enoent(p, *a, **kw):
+                if os.fspath(p) == str(lock_a):
+                    raise FileNotFoundError(errno.ENOENT, "vanished", os.fspath(p))
+                return real_open(p, *a, **kw)
+
+            with patch("os.open", side_effect=_open_enoent):
+                self.assertFalse(_remote_probe._is_flock_held(lock_a))
+
+            # 2. Normal unlocked vs held contention
+            self.assertFalse(_remote_probe._is_flock_held(lock_a))
+            with _hold_exclusive_flock(lock_a):
+                self.assertTrue(_remote_probe._is_flock_held(lock_a))
+
+            # 3. Non-ENOENT os.open errors (EMFILE, EACCES, EIO) MUST propagate OSError -> owner_unverified
+            for err_no in (errno.EMFILE, errno.EACCES, errno.EIO):
+                def _open_err(p, *a, _e=err_no, **kw):
+                    if os.fspath(p) == str(lock_a):
+                        raise OSError(_e, "open failure", os.fspath(p))
+                    return real_open(p, *a, **kw)
+
+                with self.subTest(open_errno=err_no), patch("os.open", side_effect=_open_err):
+                    with self.assertRaises(OSError):
+                        _remote_probe._is_flock_held(lock_a)
+                    self.assertEqual(
+                        _remote_probe._inspect_remote_agy_lock(home, missing_proc, cid_a, 0),
+                        "owner_unverified",
+                    )
+                    with patch.object(session_discovery, "_effective_is_wsl", return_value=False):
+                        self.assertEqual(
+                            session_discovery._inspect_agy_root_meta(cid_a, home, missing_proc, owner_pid=0)[0],
+                            "owner_unverified",
+                        )
+
+            # 4. Non-contention fcntl.flock errors (ENOLCK, EIO, EACCES) MUST propagate OSError -> owner_unverified
+            for err_no in (errno.ENOLCK, errno.EIO, errno.EACCES):
+                with self.subTest(flock_errno=err_no), patch.object(
+                    fcntl, "flock", side_effect=OSError(err_no, "flock failure")
+                ):
+                    with self.assertRaises(OSError):
+                        _remote_probe._is_flock_held(lock_a)
+                    self.assertEqual(
+                        _remote_probe._inspect_remote_agy_lock(home, missing_proc, cid_a, 0),
+                        "owner_unverified",
+                    )
+                    with patch.object(session_discovery, "_effective_is_wsl", return_value=False):
+                        self.assertEqual(
+                            session_discovery._inspect_agy_root_meta(cid_a, home, missing_proc, owner_pid=0)[0],
+                            "owner_unverified",
+                        )
+
+            # Explicit EAGAIN / EWOULDBLOCK still means held (True)
+            for cont_err in (errno.EAGAIN, errno.EWOULDBLOCK):
+                with patch.object(fcntl, "flock", side_effect=OSError(cont_err, "busy")):
+                    self.assertTrue(_remote_probe._is_flock_held(lock_a))
+
+            # 5. Local session_registry propagates agy_owner_unverified=True on non-/proc flock error (even pid=0)
+            _write_trusted_reg(
+                rt,
+                "agy",
+                cid_a,
+                {"cli": "agy", "session_id": cid_a, "agent_pid": 0, "jsonl_path": str(tf_a), "cwd": str(proj)},
+            )
+            with (
+                patch.object(session_discovery, "_effective_is_wsl", return_value=False),
+                patch.object(
+                    session_discovery,
+                    "is_agy_presence_lock_held_nonproc",
+                    side_effect=OSError(errno.EIO, "io error"),
+                ),
+            ):
+                hit_reg, verdict = session_registry._lookup_in_registry_detailed(
+                    TitleHint(cli="agy", session_token=cid_a[:8], is_full_uuid=False, explicit_cli=True),
+                    (rt,),
+                    home,
+                    missing_proc,
+                )
+                self.assertIsNone(hit_reg)
+                self.assertTrue(verdict.agy_owner_unverified)
+                self.assertTrue(verdict.agy_reg_rejected)
+
+                # 6. session_title.update_agy_session fails closed (False) on flock OSError
+                ok_title = session_title.update_agy_session(
+                    {"conversationId": cid_a},
+                    env={"HOME": str(home), "AGENT_VOICE_INPUT_RUNTIME_DIR": str(rt)},
+                    home=home,
+                    proc_root=missing_proc,
+                    runtime_dir=rt,
+                )
+                self.assertFalse(ok_title)
+
+    def test_local_real_short_title_cross_cli_dir_stat_and_scandir_fail_closed_cross_platform(self) -> None:
+        """Real 6/7-char titles with cross-CLI collision fail closed on presence dir stat/scandir EIO/EACCES."""
+        from agent_voice_input import session_ctx
+        from agent_voice_input._tmux import TmuxServerSnapshot
+        from agent_voice_input.session_model import parse_window_title_hint
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            home = root / "home"
+            proj = root / "proj"
+            proj.mkdir()
+            missing_proc = root / "no_proc"
+            pdir = home / ".gemini" / "antigravity-cli" / "presence"
+
+            cid_a = "a1b2c3d1-1111-4111-8111-111111111111"
+            sid_codex = "a1b2c3d9-9999-4999-8999-999999999999"
+            _write_agy_session(home, cid_a, str(proj), [("user", "agy A")])
+            _write_codex_session(home, sid_codex, str(proj), [("user", "codex D9")])
+            (pdir / ".hidden.lock").write_text("", encoding="utf-8")
+
+            tracker = SessionTracker(home_dir=home, proc_root=missing_proc)
+
+            def _resolve_title(title: str):
+                hint = parse_window_title_hint(title)
+                self.assertIsNotNone(hint)
+                assert hint is not None
+                rctx = session_ctx._ResolveCtx(
+                    window_title=title,
+                    window_pid=0,
+                    window_process="Terminal",
+                    bundle_id="",
+                    document="",
+                    rt_dirs=[],
+                    norm_tty="",
+                    norm_cwd="",
+                    hint=hint,
+                    tmux_snap=TmuxServerSnapshot(),
+                    has_proc=False,
+                    is_real_proc=False,
+                    is_real_darwin=False,
+                    claimed_claude={},
+                    all_tmux_pids=set(),
+                    eff_title=title,
+                    allow_unscoped_fallback=False,
+                )
+                return tracker._resolve_explicit_title_hint(rctx, early_tty_is_tmux_client=False)
+
+            # Verify real 6/7-char titles parse with explicit_cli=False (cross-CLI search enabled)
+            for short_title in ("agy [§a1b2c3]", "agy [#a1b2c3d]"):
+                parsed = parse_window_title_hint(short_title)
+                self.assertIsNotNone(parsed)
+                assert parsed is not None
+                self.assertFalse(parsed.explicit_cli)
+
+            # 1. Both agy & Codex alive -> 6/7-char rejected as ambiguous; 8-char resolves exact match
+            with (
+                patch.object(session_discovery, "_effective_is_wsl", return_value=False),
+                patch.object(session_discovery, "is_agy_presence_lock_held_nonproc", return_value=True),
+            ):
+                for short_title in ("agy [§a1b2c3]", "agy [#a1b2c3d]"):
+                    self.assertEqual(_resolve_title(short_title), (True, None))
+                handled_c, hit_c = _resolve_title("codex [#a1b2c3d9]")
+                self.assertTrue(handled_c)
+                self.assertIsNotNone(hit_c)
+                assert hit_c is not None
+                self.assertEqual((hit_c.cli, hit_c.session_id), ("codex", sid_codex))
+
+            # 2. presence dir os.stat() EIO -> _inspect_agy_root_meta returns owner_unverified;
+            #    6/7-char real titles MUST fail closed and NEVER pick Codex.
+            real_stat = os.stat
+
+            def _stat_eio_pdir(p, *a, **kw):
+                if os.fspath(p) == str(pdir):
+                    raise OSError(errno.EIO, "dir stat i/o error", os.fspath(p))
+                return real_stat(p, *a, **kw)
+
+            with (
+                patch.object(session_discovery, "_effective_is_wsl", return_value=False),
+                patch.object(session_discovery, "is_agy_presence_lock_held_nonproc", return_value=True),
+                patch("os.stat", side_effect=_stat_eio_pdir),
+            ):
+                self.assertEqual(
+                    session_discovery._inspect_agy_root_meta(cid_a, home, missing_proc, owner_pid=0)[0],
+                    "owner_unverified",
+                )
+                for short_title in ("agy [§a1b2c3]", "agy [#a1b2c3d]"):
+                    self.assertEqual(_resolve_title(short_title), (True, None))
+                handled_c, hit_c = _resolve_title("codex [#a1b2c3d9]")
+                self.assertTrue(handled_c)
+                self.assertIsNotNone(hit_c)
+                assert hit_c is not None
+                self.assertEqual((hit_c.cli, hit_c.session_id), ("codex", sid_codex))
+
+            # 3. presence dir os.scandir() EIO / EACCES -> 6/7-char fail closed (never hit Codex), 8-char still works
+            real_scandir = os.scandir
+            for err_no in (errno.EIO, errno.EACCES):
+                def _scandir_err(p=".", *a, _e=err_no, **kw):
+                    if os.fspath(p) == str(pdir):
+                        raise OSError(_e, "scandir failure", os.fspath(p))
+                    return real_scandir(p, *a, **kw)
+
+                with (
+                    self.subTest(local_scandir_errno=err_no),
+                    patch.object(session_discovery, "_effective_is_wsl", return_value=False),
+                    patch.object(session_discovery, "is_agy_presence_lock_held_nonproc", return_value=True),
+                    patch("os.scandir", side_effect=_scandir_err),
+                ):
+                    for short_title in ("agy [§a1b2c3]", "agy [#a1b2c3d]"):
+                        self.assertEqual(_resolve_title(short_title), (True, None))
+                    handled_c, hit_c = _resolve_title("codex [#a1b2c3d9]")
+                    self.assertTrue(handled_c)
+                    self.assertIsNotNone(hit_c)
+                    assert hit_c is not None
+                    self.assertEqual((hit_c.cli, hit_c.session_id), ("codex", sid_codex))
+
+            # 4. Confirmed released agy lock -> 6/7-char legitimately resolves unique Codex
+            with (
+                patch.object(session_discovery, "_effective_is_wsl", return_value=False),
+                patch.object(session_discovery, "is_agy_presence_lock_held_nonproc", return_value=False),
+            ):
+                handled_rel, hit_rel = _resolve_title("agy [§a1b2c3]")
+                self.assertTrue(handled_rel)
+                self.assertIsNotNone(hit_rel)
+                assert hit_rel is not None
+                self.assertEqual((hit_rel.cli, hit_rel.session_id), ("codex", sid_codex))
+
+            # 5. Transient single-call presence dir os.stat() EIO between two colliding agy sessions
+            #    MUST reject ambiguity whether the 1st or 2nd stat call fails (never select the survivor).
+            cid_b = "a1b2c3d2-2222-4222-8222-222222222222"
+            _write_agy_session(home, cid_b, str(proj), [("user", "agy B")])
+            for fail_on_call in (1, 2):
+                stat_calls = [0]
+
+                def _stat_transient_eio(p, *a, _target=fail_on_call, _cnt=stat_calls, **kw):
+                    if os.fspath(p) == str(pdir):
+                        _cnt[0] += 1
+                        if _cnt[0] == _target:
+                            raise OSError(errno.EIO, "transient dir stat eio", os.fspath(p))
+                    return real_stat(p, *a, **kw)
+
+                with (
+                    self.subTest(transient_stat_fail_call=fail_on_call),
+                    patch.object(session_discovery, "_effective_is_wsl", return_value=False),
+                    patch.object(session_discovery, "is_agy_presence_lock_held_nonproc", return_value=True),
+                    patch("os.stat", side_effect=_stat_transient_eio),
+                ):
+                    self.assertEqual(_resolve_title("agy [§a1b2c3]"), (True, None))
+                    self.assertEqual(stat_calls[0], 2)
+
+            # 6. Directory ELOOP / non-dir still classifies as invalid (not owner_unverified)
+            def _stat_eloop_pdir(p, *a, **kw):
+                if os.fspath(p) == str(pdir):
+                    raise OSError(errno.ELOOP, "symlink loop", os.fspath(p))
+                return real_stat(p, *a, **kw)
+
+            with (
+                patch.object(session_discovery, "_effective_is_wsl", return_value=False),
+                patch("os.stat", side_effect=_stat_eloop_pdir),
+            ):
+                self.assertEqual(
+                    session_discovery._inspect_agy_root_meta(cid_a, home, missing_proc, owner_pid=0)[0],
+                    "invalid",
+                )
+
+    @unittest.skipIf(os.name == "nt", "POSIX remote probe requires os.getuid / fcntl")
+    def test_remote_real_short_title_cross_cli_scandir_fail_closed_posix(self) -> None:
+        """Remote _resolve_remote_session fails closed on real 6/7-char titles when presence os.scandir raises."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            home = root / "home"
+            proj = root / "proj"
+            proj.mkdir()
+            missing_proc = root / "no_proc"
+            pdir = home / ".gemini" / "antigravity-cli" / "presence"
+
+            cid_a = "a1b2c3d1-1111-4111-8111-111111111111"
+            sid_codex = "a1b2c3d9-9999-4999-8999-999999999999"
+            _write_agy_session(home, cid_a, str(proj), [("user", "agy A")])
+            _write_codex_session(home, sid_codex, str(proj), [("user", "codex D9")])
+            (pdir / ".hidden.lock").write_text("", encoding="utf-8")
+
+            with patch.object(_remote_probe, "_probe_remote_tmux_active_pane", return_value=None):
+                # 1. Baseline: both candidates alive -> 6/7-char rejected; 8-char resolves exact match
+                with patch.object(_remote_probe, "_is_flock_held", return_value=True):
+                    for short_title in ("agy [§a1b2c3]", "agy [#a1b2c3d]"):
+                        self.assertEqual(
+                            _remote_probe._resolve_remote_session({"title": short_title}, home, missing_proc, {}),
+                            (None, "not_found"),
+                        )
+                    hit_a8, err_a8 = _remote_probe._resolve_remote_session(
+                        {"title": "[agy:#a1b2c3d1]"}, home, missing_proc, {}
+                    )
+                    self.assertEqual(err_a8, "")
+                    self.assertIsNotNone(hit_a8)
+                    assert hit_a8 is not None
+                    self.assertEqual((hit_a8["cli"], hit_a8["session_id"]), ("agy", cid_a))
+
+                # 2. Underlying os.scandir(pdir) raises EACCES / EIO / EMFILE ->
+                #    6/7-char real titles MUST fail closed and NEVER select Codex; 8-char Codex still hits.
+                real_scandir = os.scandir
+                for err_no in (errno.EACCES, errno.EIO, errno.EMFILE):
+                    def _scandir_err(p=".", *a, _e=err_no, **kw):
+                        if os.fspath(p) == str(pdir):
+                            raise OSError(_e, "remote scandir err", os.fspath(p))
+                        return real_scandir(p, *a, **kw)
+
+                    with (
+                        self.subTest(remote_scandir_errno=err_no),
+                        patch.object(_remote_probe, "_is_flock_held", return_value=True),
+                        patch("os.scandir", side_effect=_scandir_err),
+                    ):
+                        for short_title in ("agy [§a1b2c3]", "agy [#a1b2c3d]"):
+                            self.assertEqual(
+                                _remote_probe._resolve_remote_session({"title": short_title}, home, missing_proc, {}),
+                                (None, "not_found"),
+                            )
+                        hit_c8, err_c8 = _remote_probe._resolve_remote_session(
+                            {"title": "codex [#a1b2c3d9]"}, home, missing_proc, {}
+                        )
+                        self.assertEqual(err_c8, "")
+                        self.assertIsNotNone(hit_c8)
+                        assert hit_c8 is not None
+                        self.assertEqual((hit_c8["cli"], hit_c8["session_id"]), ("codex", sid_codex))
+
+                # 3. Raced ENOENT on os.scandir(pdir) or confirmed released agy lock -> resolves unique Codex
+                def _scandir_enoent(p=".", *a, **kw):
+                    if os.fspath(p) == str(pdir):
+                        raise FileNotFoundError(errno.ENOENT, "vanished", os.fspath(p))
+                    return real_scandir(p, *a, **kw)
+
+                with (
+                    patch.object(_remote_probe, "_is_flock_held", return_value=True),
+                    patch("os.scandir", side_effect=_scandir_enoent),
+                ):
+                    hit_enoent, err_enoent = _remote_probe._resolve_remote_session(
+                        {"title": "agy [§a1b2c3]"}, home, missing_proc, {}
+                    )
+                    self.assertEqual(err_enoent, "")
+                    self.assertIsNotNone(hit_enoent)
+                    assert hit_enoent is not None
+                    self.assertEqual((hit_enoent["cli"], hit_enoent["session_id"]), ("codex", sid_codex))
+
+                with patch.object(_remote_probe, "_is_flock_held", return_value=False):
+                    hit_rel, err_rel = _remote_probe._resolve_remote_session(
+                        {"title": "agy [§a1b2c3]"}, home, missing_proc, {}
+                    )
+                    self.assertEqual(err_rel, "")
+                    self.assertIsNotNone(hit_rel)
+                    assert hit_rel is not None
+                    self.assertEqual((hit_rel["cli"], hit_rel["session_id"]), ("codex", sid_codex))
 
 
 if __name__ == "__main__":

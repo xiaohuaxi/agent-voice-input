@@ -314,10 +314,12 @@ class TestWslFocusPttBeepAndDrain(unittest.TestCase):
             paste_reqs.append(dict(payload))
             return {"ok": True, "pasted": False, "clipboard": True, "reason": "hotkey_held", "fg_process": "WindowsTerminal"}
 
+        from agent_voice_input import platform_win_shim as win_shim_mod
+
         plat._shim_rpc = _rpc_idle_stuck  # type: ignore[method-assign]
         with (
-            mock.patch.object(wsl_mod.time, "monotonic", side_effect=lambda: fake_now[0]),
-            mock.patch.object(wsl_mod, "sleep_cooperative", side_effect=_fake_sleep),
+            mock.patch.object(win_shim_mod.time, "monotonic", side_effect=lambda: fake_now[0]),
+            mock.patch.object(win_shim_mod, "sleep_cooperative", side_effect=_fake_sleep),
         ):
             # Idle PTT (is_recording=False): must exit in ~5.0s, NEVER lock 602s!
             self.assertFalse(plat.is_recording)

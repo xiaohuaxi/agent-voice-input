@@ -1,0 +1,989 @@
+"""Architecture boundary AST redlines and unit tests for Layer-4 ``_os_compat`` & Layer-3 ``WinShimPlatformBase``."""
+from __future__ import annotations
+
+import ast
+import contextlib
+import ctypes
+import errno
+import os
+from pathlib import Path
+import stat
+import sys
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest import mock
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+SRC_ROOT = REPO_ROOT / "src"
+PKG_DIR = SRC_ROOT / "agent_voice_input"
+TESTS_DIR = REPO_ROOT / "tests"
+if str(SRC_ROOT) not in sys.path:
+    sys.path.insert(0, str(SRC_ROOT))
+
+from agent_voice_input import _os_compat  # noqa: E402
+from agent_voice_input import cli_run  # noqa: E402
+from agent_voice_input import hotwords_edit  # noqa: E402
+from agent_voice_input import session_discovery  # noqa: E402
+from agent_voice_input import session_registry  # noqa: E402
+from agent_voice_input._vendor.py_zerokit import file_lock as _zerokit_file_lock  # noqa: E402
+from agent_voice_input.config import Config, ConfigError  # noqa: E402
+from agent_voice_input.platform_common import ForegroundWindow  # noqa: E402
+from agent_voice_input.platform_win_shim import WinShimPlatformBase  # noqa: E402
+from agent_voice_input.platform_wsl import WslPlatform  # noqa: E402
+
+# Layer-1 pure business / deterministic core & pipeline modules (must NEVER contain
+# win32/nt branches, ctypes imports, or fcntl imports).
+LAYER_1_MODULES: tuple[str, ...] = (
+    "daemon_pipeline.py",
+    "asr_base.py",
+    "asr_doubao.py",
+    "asr_providers.py",
+    "prompts.py",
+    "llm_common.py",
+    "hotwords.py",
+    "hotwords_budget.py",
+    "hud.py",
+    "cancel.py",
+    "general_history.py",
+    "refiner.py",
+    "refiner_core.py",
+    "refiner_responses.py",
+    "http_transport.py",
+    "http_retry.py",
+    "diagnose.py",
+    "config.py",
+    "config_toml.py",
+    "app_scope.py",
+)
+
+_WIN_BRANCH_ALLOWLIST: frozenset[str] = frozenset(
+    {
+        "_os_compat.py",
+        "platform_windows.py",
+        "control_ipc.py",
+        "_entry.py",
+        "daemon.py",
+    }
+)
+
+_CTYPES_ALLOWLIST: frozenset[str] = frozenset(
+    {
+        "_os_compat.py",
+        "platform_windows.py",
+        "platform_macos.py",
+        "platform_linux.py",
+    }
+)
+
+
+def _extract_str_constants(node: ast.AST) -> list[str]:
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return [node.value]
+    if isinstance(node, (ast.Tuple, ast.List, ast.Set)):
+        out: list[str] = []
+        for elt in node.elts:
+            if isinstance(elt, ast.Constant) and isinstance(elt.value, str):
+                out.append(elt.value)
+        return out
+    return []
+
+
+def _collect_import_aliases(tree: ast.AST) -> dict[str, set[str]]:
+    aliases: dict[str, set[str]] = {
+        "sys_mods": {"sys"},
+        "sys_platform_names": set(),
+        "os_mods": {"os"},
+        "os_name_names": set(),
+        "platform_mods": {"platform"},
+        "platform_system_names": set(),
+        "os_compat_mods": {"_os_compat"},
+        "is_windows_names": set(),
+        "wsl_platform_mods": {"platform_wsl"},
+        "wsl_platform_names": {"WslPlatform"},
+    }
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for al in node.names:
+                bound = al.asname or al.name
+                if al.name == "sys":
+                    aliases["sys_mods"].add(bound)
+                elif al.name == "os":
+                    aliases["os_mods"].add(bound)
+                elif al.name == "platform":
+                    aliases["platform_mods"].add(bound)
+                elif al.name in ("agent_voice_input._os_compat", "_os_compat"):
+                    aliases["os_compat_mods"].add(bound)
+                elif al.name in ("agent_voice_input.platform_wsl", "platform_wsl"):
+                    aliases["wsl_platform_mods"].add(bound)
+        elif isinstance(node, ast.ImportFrom):
+            mod = node.module or ""
+            for al in node.names:
+                bound = al.asname or al.name
+                if mod == "sys" and al.name == "platform":
+                    aliases["sys_platform_names"].add(bound)
+                elif mod == "os" and al.name == "name":
+                    aliases["os_name_names"].add(bound)
+                elif mod == "platform" and al.name == "system":
+                    aliases["platform_system_names"].add(bound)
+                elif mod in ("_os_compat", "agent_voice_input._os_compat") and al.name == "is_windows":
+                    aliases["is_windows_names"].add(bound)
+                elif mod in ("", "agent_voice_input") and al.name == "_os_compat":
+                    aliases["os_compat_mods"].add(bound)
+                elif mod in ("platform_wsl", "agent_voice_input.platform_wsl") and al.name == "WslPlatform":
+                    aliases["wsl_platform_names"].add(bound)
+                elif mod in ("", "agent_voice_input") and al.name == "platform_wsl":
+                    aliases["wsl_platform_mods"].add(bound)
+    return aliases
+
+
+def _is_attr_in(node: ast.AST, obj_names: set[str], attr_name: str) -> bool:
+    return (
+        isinstance(node, ast.Attribute)
+        and node.attr == attr_name
+        and isinstance(node.value, ast.Name)
+        and node.value.id in obj_names
+    )
+
+
+def _is_sys_platform_expr(node: ast.AST, aliases: dict[str, set[str]]) -> bool:
+    return _is_attr_in(node, aliases["sys_mods"], "platform") or (
+        isinstance(node, ast.Name) and node.id in aliases["sys_platform_names"]
+    )
+
+
+def _is_os_name_expr(node: ast.AST, aliases: dict[str, set[str]]) -> bool:
+    return _is_attr_in(node, aliases["os_mods"], "name") or (
+        isinstance(node, ast.Name) and node.id in aliases["os_name_names"]
+    )
+
+
+def _is_platform_system_call(node: ast.AST, aliases: dict[str, set[str]]) -> bool:
+    if isinstance(node, ast.Call):
+        if _is_attr_in(node.func, aliases["platform_mods"], "system"):
+            return True
+        if isinstance(node.func, ast.Name) and node.func.id in aliases["platform_system_names"]:
+            return True
+        if (
+            isinstance(node.func, ast.Attribute)
+            and node.func.attr in ("lower", "casefold", "strip")
+            and _is_platform_system_call(node.func.value, aliases)
+        ):
+            return True
+    return False
+
+
+def _is_os_compat_is_windows_call(node: ast.AST, aliases: dict[str, set[str]]) -> bool:
+    if not isinstance(node, ast.Call):
+        return False
+    if _is_attr_in(node.func, aliases["os_compat_mods"], "is_windows"):
+        return True
+    return isinstance(node.func, ast.Name) and node.func.id in aliases["is_windows_names"]
+
+
+def _find_win_platform_checks(tree: ast.AST) -> list[tuple[int, str]]:
+    """Return ``(lineno, desc)`` for Windows/NT platform checks (incl. aliases & ``_os_compat.is_windows()``)."""
+    aliases = _collect_import_aliases(tree)
+    hits: list[tuple[int, str]] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Compare):
+            operands = [node.left, *node.comparators]
+            has_sys_platform = any(_is_sys_platform_expr(op, aliases) for op in operands)
+            has_os_name = any(_is_os_name_expr(op, aliases) for op in operands)
+            has_platform_system = any(_is_platform_system_call(op, aliases) for op in operands)
+            str_vals: list[str] = []
+            for op in operands:
+                str_vals.extend(_extract_str_constants(op))
+            low_vals = [v.lower() for v in str_vals]
+            if has_sys_platform and any(v == "win32" or v.startswith("win") for v in low_vals):
+                hits.append((node.lineno, f"sys.platform compare with {str_vals!r}"))
+            if has_os_name and any(v == "nt" for v in low_vals):
+                hits.append((node.lineno, f"os.name compare with {str_vals!r}"))
+            if has_platform_system and any(v == "windows" or v.startswith("win") for v in low_vals):
+                hits.append((node.lineno, f"platform.system() compare with {str_vals!r}"))
+        elif isinstance(node, ast.Call):
+            if _is_os_compat_is_windows_call(node, aliases):
+                hits.append((node.lineno, "_os_compat.is_windows() call"))
+            elif (
+                isinstance(node.func, ast.Attribute)
+                and node.func.attr == "startswith"
+                and node.args
+            ):
+                prefixes = _extract_str_constants(node.args[0])
+                low_prefixes = [p.lower() for p in prefixes]
+                if _is_sys_platform_expr(node.func.value, aliases) and any(
+                    p.startswith("win") for p in low_prefixes
+                ):
+                    hits.append((node.lineno, f"sys.platform.startswith({prefixes!r})"))
+                elif _is_platform_system_call(node.func.value, aliases) and any(
+                    p.startswith("win") for p in low_prefixes
+                ):
+                    hits.append((node.lineno, f"platform.system().startswith({prefixes!r})"))
+    return hits
+
+
+def _find_module_imports(tree: ast.AST, target_mod: str) -> list[int]:
+    """Return line numbers of any ``import <target_mod>`` or ``from <target_mod>...``."""
+    lines: list[int] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == target_mod or alias.name.startswith(f"{target_mod}."):
+                    lines.append(node.lineno)
+        elif isinstance(node, ast.ImportFrom):
+            mod = node.module or ""
+            if mod == target_mod or mod.startswith(f"{target_mod}."):
+                lines.append(node.lineno)
+    return lines
+
+
+def _find_top_level_module_imports(tree: ast.Module, target_mod: str) -> list[int]:
+    """Return line numbers of ``target_mod`` imports at module scope (including module-level ``if``/``try``)."""
+    lines: list[int] = []
+
+    def _visit_stmts(stmts: list[ast.stmt]) -> None:
+        for stmt in stmts:
+            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                continue
+            if isinstance(stmt, ast.Import):
+                for alias in stmt.names:
+                    if alias.name == target_mod or alias.name.startswith(f"{target_mod}."):
+                        lines.append(stmt.lineno)
+            elif isinstance(stmt, ast.ImportFrom):
+                mod = stmt.module or ""
+                if mod == target_mod or mod.startswith(f"{target_mod}."):
+                    lines.append(stmt.lineno)
+            else:
+                for attr in ("body", "orelse", "finalbody"):
+                    child = getattr(stmt, attr, None)
+                    if isinstance(child, list):
+                        _visit_stmts(child)
+                handlers = getattr(stmt, "handlers", None)
+                if isinstance(handlers, list):
+                    for h in handlers:
+                        _visit_stmts(h.body)
+                cases = getattr(stmt, "cases", None)
+                if isinstance(cases, list):
+                    for c in cases:
+                        _visit_stmts(c.body)
+
+    _visit_stmts(tree.body)
+    return lines
+
+
+def _find_isinstance_wsl_platform(tree: ast.AST) -> list[int]:
+    aliases = _collect_import_aliases(tree)
+    hits: list[int] = []
+    for node in ast.walk(tree):
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "isinstance"
+            and len(node.args) >= 2
+        ):
+            for sub in ast.walk(node.args[1]):
+                if (isinstance(sub, ast.Name) and sub.id in aliases["wsl_platform_names"]) or (
+                    isinstance(sub, ast.Attribute)
+                    and sub.attr == "WslPlatform"
+                    and (
+                        not isinstance(sub.value, ast.Name)
+                        or sub.value.id in aliases["wsl_platform_mods"]
+                    )
+                ):
+                    hits.append(node.lineno)
+                    break
+    return hits
+
+
+def _iter_non_vendor_pkg_py() -> list[Path]:
+    return sorted(
+        p for p in PKG_DIR.rglob("*.py") if "_vendor" not in p.relative_to(PKG_DIR).parts
+    )
+
+
+class TestArchitectureBoundaries(unittest.TestCase):
+    """Static AST redlines enforcing the 4-layer cross-platform architecture."""
+
+    def test_ast_gate_self_checks(self) -> None:
+        positive_win_samples = [
+            'import sys as s\nif s.platform == "win32": pass',
+            'from sys import platform as p\nif p.startswith("win"): pass',
+            'from os import name\nif name == "nt": pass',
+            'import os as o\nif o.name == "nt": pass',
+            'import platform as pf\nif pf.system() == "Windows": pass',
+            'from platform import system\nif system().lower().startswith("win"): pass',
+            'from . import _os_compat as oc\nif oc.is_windows(): pass',
+            'from ._os_compat import is_windows as iw\nif iw(): pass',
+        ]
+        for sample in positive_win_samples:
+            with self.subTest(positive=sample):
+                hits = _find_win_platform_checks(ast.parse(sample))
+                self.assertTrue(hits, f"expected win check hit for: {sample}")
+
+        negative_win_samples = [
+            'import sys\nif sys.platform == "darwin": pass',
+            'import sys\nif sys.platform == "linux": pass',
+            'import os\nif os.name == "posix": pass',
+            'import platform\nif platform.system() == "Darwin": pass',
+        ]
+        for sample in negative_win_samples:
+            with self.subTest(negative=sample):
+                self.assertEqual(_find_win_platform_checks(ast.parse(sample)), [])
+
+        # Module-level if/try fcntl imports MUST be caught; function-level lazy imports MUST pass.
+        self.assertTrue(
+            _find_top_level_module_imports(
+                ast.parse("if True:\n    import fcntl\n"), "fcntl"
+            )
+        )
+        self.assertTrue(
+            _find_top_level_module_imports(
+                ast.parse("try:\n    from fcntl import flock\nexcept ImportError:\n    pass\n"),
+                "fcntl",
+            )
+        )
+        self.assertEqual(
+            _find_top_level_module_imports(
+                ast.parse("def lazy():\n    import fcntl\n"), "fcntl"
+            ),
+            [],
+        )
+
+        # WslPlatform alias isinstance detection
+        self.assertTrue(
+            _find_isinstance_wsl_platform(
+                ast.parse("from .platform_wsl import WslPlatform as WP\nisinstance(x, WP)")
+            )
+        )
+        self.assertTrue(
+            _find_isinstance_wsl_platform(
+                ast.parse("import agent_voice_input.platform_wsl as pw\nisinstance(x, pw.WslPlatform)")
+            )
+        )
+        self.assertEqual(
+            _find_isinstance_wsl_platform(ast.parse("isinstance(x, WinShimPlatformBase)")),
+            [],
+        )
+
+    def test_layer1_modules_free_of_win32_nt_ctypes_and_fcntl(self) -> None:
+        violations: list[str] = []
+        for fname in LAYER_1_MODULES:
+            path = PKG_DIR / fname
+            self.assertTrue(path.is_file(), f"expected Layer-1 module missing: {fname}")
+            tree = ast.parse(path.read_text(encoding="utf-8"), filename=fname)
+            for lineno, desc in _find_win_platform_checks(tree):
+                violations.append(f"{fname}:{lineno} forbidden platform check: {desc}")
+            for lineno in _find_module_imports(tree, "ctypes"):
+                violations.append(f"{fname}:{lineno} forbidden ctypes import")
+            for lineno in _find_module_imports(tree, "fcntl"):
+                violations.append(f"{fname}:{lineno} forbidden fcntl import")
+        self.assertEqual(violations, [], "\n".join(violations))
+
+    def test_repo_wide_platform_branch_and_ctypes_allowlist(self) -> None:
+        violations: list[str] = []
+        for py_path in _iter_non_vendor_pkg_py():
+            fname = py_path.name
+            tree = ast.parse(py_path.read_text(encoding="utf-8"), filename=fname)
+            win_hits = _find_win_platform_checks(tree)
+            if fname not in _WIN_BRANCH_ALLOWLIST:
+                for lineno, desc in win_hits:
+                    violations.append(f"{fname}:{lineno} non-allowlisted win/nt branch: {desc}")
+            elif fname == "daemon.py":
+                if len(win_hits) > 1:
+                    violations.append(f"daemon.py has {len(win_hits)} win/nt checks (max 1 factory)")
+                factory_spans = [
+                    (node.lineno, node.end_lineno or node.lineno)
+                    for node in tree.body
+                    if isinstance(node, ast.FunctionDef) and node.name == "create_platform"
+                ]
+                for lineno, desc in win_hits:
+                    if not any(start <= lineno <= end for start, end in factory_spans):
+                        violations.append(
+                            f"daemon.py:{lineno} win/nt check outside create_platform(): {desc}"
+                        )
+            ctypes_hits = _find_module_imports(tree, "ctypes")
+            if fname not in _CTYPES_ALLOWLIST:
+                for lineno in ctypes_hits:
+                    violations.append(f"{fname}:{lineno} non-allowlisted ctypes import")
+        self.assertEqual(violations, [], "\n".join(violations))
+
+    def test_repo_wide_zero_bare_fcntl_except_remote_probe_lazy_import(self) -> None:
+        violations: list[str] = []
+        for py_path in _iter_non_vendor_pkg_py():
+            fname = py_path.name
+            tree = ast.parse(py_path.read_text(encoding="utf-8"), filename=fname)
+            fcntl_lines = _find_module_imports(tree, "fcntl")
+            if not fcntl_lines:
+                continue
+            if fname != "_remote_probe.py":
+                for lineno in fcntl_lines:
+                    violations.append(f"{fname}:{lineno} forbidden bare fcntl import")
+                continue
+            for lineno in _find_top_level_module_imports(tree, "fcntl"):
+                violations.append(f"_remote_probe.py:{lineno} top-level fcntl import")
+            allowed_lines: set[int] = set()
+            for node in ast.walk(tree):
+                if isinstance(node, ast.FunctionDef) and node.name == "_is_flock_held":
+                    allowed_lines.update(_find_module_imports(node, "fcntl"))
+            for lineno in fcntl_lines:
+                if lineno not in allowed_lines:
+                    violations.append(
+                        f"_remote_probe.py:{lineno} fcntl import outside _is_flock_held()"
+                    )
+        self.assertEqual(violations, [], "\n".join(violations))
+
+    def test_os_compat_line_budget_le_300(self) -> None:
+        lines = (PKG_DIR / "_os_compat.py").read_text(encoding="utf-8").splitlines()
+        self.assertLessEqual(
+            len(lines),
+            300,
+            f"_os_compat.py has {len(lines)} lines (must stay <= 300 lines)",
+        )
+
+    def test_no_isinstance_wsl_platform_and_clean_win_shim_base(self) -> None:
+        violations: list[str] = []
+        for py_path in _iter_non_vendor_pkg_py():
+            fname = py_path.name
+            tree = ast.parse(py_path.read_text(encoding="utf-8"), filename=fname)
+            for lineno in _find_isinstance_wsl_platform(tree):
+                violations.append(f"{fname}:{lineno} forbidden isinstance(..., WslPlatform)")
+        self.assertEqual(violations, [], "\n".join(violations))
+
+        win_shim_path = PKG_DIR / "platform_win_shim.py"
+        win_shim_src = win_shim_path.read_text(encoding="utf-8")
+        forbidden_tokens = (
+            "FfmpegWavRecorder",
+            "wslpath",
+            "WSLG_PULSE_SOCK",
+            "probe_wsl_host",
+            "platform_wsl",
+            "wsl_source",
+        )
+        for forbidden in forbidden_tokens:
+            self.assertNotIn(forbidden, win_shim_src)
+        win_shim_tree = ast.parse(win_shim_src, filename="platform_win_shim.py")
+        self.assertEqual(_find_module_imports(win_shim_tree, "agent_voice_input.platform_wsl"), [])
+        self.assertEqual(_find_module_imports(win_shim_tree, "agent_voice_input.ffmpeg_recorder"), [])
+        self.assertTrue(issubclass(WslPlatform, WinShimPlatformBase))
+
+    def test_no_top_level_fcntl_import_in_tests(self) -> None:
+        violations: list[str] = []
+        for py_path in sorted(TESTS_DIR.rglob("*.py")):
+            rel = py_path.relative_to(TESTS_DIR)
+            if "__pycache__" in rel.parts:
+                continue
+            tree = ast.parse(py_path.read_text(encoding="utf-8"), filename=str(rel))
+            for lineno in _find_top_level_module_imports(tree, "fcntl"):
+                violations.append(f"tests/{rel}:{lineno} top-level fcntl import")
+        self.assertEqual(violations, [], "\n".join(violations))
+
+
+class TestOsCompatPrimitives(unittest.TestCase):
+    """Offline unit tests for Layer-4 ``_os_compat`` helpers (POSIX + mocked Windows)."""
+
+    @unittest.skipIf(os.name == "nt", "POSIX host-specific uid/fchmod/symlink checks")
+    def test_permissions_and_ownership_posix_host(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="avi-oscompat-") as td:
+            root = Path(td)
+            priv_dir = _os_compat.mkdir_private(root / "sub" / "priv", mode=0o700)
+            self.assertTrue(priv_dir.is_dir())
+            self.assertEqual(stat.S_IMODE(priv_dir.stat().st_mode), 0o700)
+
+            target_t = priv_dir / "data.txt"
+            target_t.write_text("hello", encoding="utf-8")
+            st_file = os.lstat(target_t)
+            self.assertFalse(_os_compat.is_reparse_link(st_file))
+            self.assertTrue(_os_compat.is_owned_by_current_user(st_file))
+            self.assertFalse(
+                _os_compat.is_owned_by_current_user(st_file, expected_uid=os.getuid() + 1)
+            )
+            sym = priv_dir / "link.txt"
+            sym.symlink_to(target_t)
+            self.assertTrue(_os_compat.is_reparse_link(os.lstat(sym)))
+
+            fd = os.open(str(target_t), os.O_RDWR)
+            try:
+                _os_compat.fchmod_private(fd, 0o600)
+            finally:
+                os.close(fd)
+            self.assertEqual(stat.S_IMODE(target_t.stat().st_mode), 0o600)
+
+    def test_permissions_and_ownership_mocked_windows(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="avi-oscompat-win-") as td:
+            target_t = Path(td) / "data.txt"
+            target_t.write_text("hello", encoding="utf-8")
+            st_file = os.lstat(target_t)
+            with mock.patch.object(_os_compat, "is_windows", return_value=True):
+                with mock.patch.object(_os_compat.os, "chmod", side_effect=AssertionError("no chmod")):
+                    _os_compat.chmod_private(target_t, 0o600)
+                with mock.patch.object(
+                    _os_compat.os, "fchmod", side_effect=AssertionError("no fchmod"), create=True
+                ):
+                    _os_compat.fchmod_private(999, 0o600)
+                self.assertTrue(_os_compat.is_owned_by_current_user(st_file, expected_uid=999999))
+                fake_reg = SimpleNamespace(st_mode=stat.S_IFREG | 0o600, st_reparse_tag=0)
+                fake_junc = SimpleNamespace(st_mode=stat.S_IFDIR | 0o755, st_reparse_tag=0xA0000003)
+                fake_sym = SimpleNamespace(st_mode=stat.S_IFREG | 0o600, st_reparse_tag=0xA000000C)
+                self.assertFalse(_os_compat.is_reparse_link(fake_reg))  # type: ignore[arg-type]
+                self.assertTrue(_os_compat.is_reparse_link(fake_junc))  # type: ignore[arg-type]
+                self.assertTrue(_os_compat.is_reparse_link(fake_sym))  # type: ignore[arg-type]
+
+    @unittest.skipIf(os.name == "nt", "POSIX host-specific os.kill(pid, 0) checks")
+    def test_pid_liveness_posix_host(self) -> None:
+        self.assertEqual(_os_compat.probe_pid_liveness(0), "gone")
+        self.assertEqual(_os_compat.probe_pid_liveness(-5), "gone")
+        self.assertFalse(_os_compat.pid_is_alive(0))
+        with mock.patch.object(_os_compat, "is_windows", return_value=False):
+            self.assertEqual(_os_compat.probe_pid_liveness(os.getpid()), "alive")
+            self.assertTrue(_os_compat.pid_is_alive(os.getpid()))
+            with mock.patch.object(_os_compat.os, "kill", side_effect=ProcessLookupError):
+                self.assertEqual(_os_compat.probe_pid_liveness(12345), "gone")
+                self.assertFalse(_os_compat.pid_is_alive(12345))
+            with mock.patch.object(_os_compat.os, "kill", side_effect=PermissionError):
+                self.assertEqual(_os_compat.probe_pid_liveness(12345), "perm")
+                self.assertTrue(_os_compat.pid_is_alive(12345, treat_perm_as_alive=True))
+                self.assertFalse(_os_compat.pid_is_alive(12345, treat_perm_as_alive=False))
+            with mock.patch.object(_os_compat.os, "kill", side_effect=OSError(errno.EINVAL, "bad")):
+                self.assertEqual(_os_compat.probe_pid_liveness(12345), "gone")
+
+    def test_pid_liveness_mocked_windows(self) -> None:
+        self.assertEqual(_os_compat.probe_pid_liveness(0), "gone")
+        self.assertEqual(_os_compat.probe_pid_liveness(-1), "gone")
+
+        closed: list[int] = []
+        last_err = [0]
+
+        def _make_api(
+            *,
+            open_seq: list[tuple[int, int]],
+            exit_ok: int = 1,
+            exit_code: int = 259,
+            exit_err: int = 0,
+            wait_rc: int = 0x00000102,
+        ):
+            calls = iter(open_seq)
+            seen_access: list[int] = []
+            waited: list[int] = []
+
+            def _open_process(access: int, _inherit: int, _pid: int) -> int:
+                seen_access.append(access)
+                h, err = next(calls)
+                last_err[0] = err
+                return h
+
+            def _get_exit(_h: int, out_ptr: object) -> int:
+                last_err[0] = exit_err
+                if exit_ok:
+                    ctypes.cast(out_ptr, ctypes.POINTER(ctypes.c_uint32)).contents.value = exit_code
+                return exit_ok
+
+            def _wait_single(h: int, _ms: int) -> int:
+                waited.append(h)
+                return wait_rc
+
+            api = _os_compat._Win32ProcessApi(
+                open_process=_open_process,
+                get_exit_code_process=_get_exit,
+                wait_for_single_object=_wait_single,
+                close_handle=lambda h: closed.append(h) or 1,
+                get_last_error=lambda: last_err[0],
+                set_last_error=lambda v: last_err.__setitem__(0, v),
+                c_uint32=ctypes.c_uint32,
+                byref=ctypes.byref,
+            )
+            return api, seen_access, waited
+
+        with mock.patch.object(_os_compat, "is_windows", return_value=True):
+            # Out-of-range DWORD PID (> 0xFFFFFFFF) must fail fast as "gone" without calling OpenProcess.
+            with mock.patch.object(
+                _os_compat, "_load_win32_process_api", side_effect=AssertionError("must not call OpenProcess")
+            ):
+                self.assertEqual(_os_compat.probe_pid_liveness(0x1_0000_0000), "gone")
+
+            # Non-access-denied OpenProcess error -> immediate "gone" (no downgrade retry)
+            api, acc, _ = _make_api(open_seq=[(0, 87)])
+            with mock.patch.object(_os_compat, "_load_win32_process_api", return_value=api):
+                self.assertEqual(_os_compat.probe_pid_liveness(42), "gone")
+            self.assertEqual(acc, [_os_compat._PROCESS_QUERY_LIMITED_INFORMATION | _os_compat._SYNCHRONIZE])
+
+            # Access denied on both QUERY_LIMITED|SYNCHRONIZE and downgraded QUERY_LIMITED -> "perm"
+            api, acc, _ = _make_api(open_seq=[(0, 5), (0, 5)])
+            with mock.patch.object(_os_compat, "_load_win32_process_api", return_value=api):
+                self.assertEqual(_os_compat.probe_pid_liveness(42), "perm")
+            self.assertEqual(
+                acc,
+                [
+                    _os_compat._PROCESS_QUERY_LIMITED_INFORMATION | _os_compat._SYNCHRONIZE,
+                    _os_compat._PROCESS_QUERY_LIMITED_INFORMATION,
+                ],
+            )
+
+            # Access denied on QUERY_LIMITED|SYNCHRONIZE, gone on downgrade -> "gone"
+            api, _, _ = _make_api(open_seq=[(0, 5), (0, 87)])
+            with mock.patch.object(_os_compat, "_load_win32_process_api", return_value=api):
+                self.assertEqual(_os_compat.probe_pid_liveness(42), "gone")
+
+            # Access denied on SYNCHRONIZE, downgrade succeeds with STILL_ACTIVE -> "alive" without WaitForSingleObject
+            api, _, waited = _make_api(open_seq=[(0, 5), (100, 0)], exit_ok=1, exit_code=259)
+            with mock.patch.object(_os_compat, "_load_win32_process_api", return_value=api):
+                self.assertEqual(_os_compat.probe_pid_liveness(42), "alive")
+            self.assertEqual(waited, [])
+
+            # STILL_ACTIVE + SYNCHRONIZE + WaitForSingleObject == WAIT_TIMEOUT -> "alive"
+            api, _, waited = _make_api(open_seq=[(101, 0)], exit_ok=1, exit_code=259, wait_rc=0x00000102)
+            with mock.patch.object(_os_compat, "_load_win32_process_api", return_value=api):
+                self.assertEqual(_os_compat.probe_pid_liveness(42), "alive")
+            self.assertEqual(waited, [101])
+
+            # Process exited with exit code literally 259: WaitForSingleObject == WAIT_OBJECT_0 (0) -> "gone"!
+            api, _, waited = _make_api(open_seq=[(102, 0)], exit_ok=1, exit_code=259, wait_rc=0)
+            with mock.patch.object(_os_compat, "_load_win32_process_api", return_value=api):
+                self.assertEqual(_os_compat.probe_pid_liveness(42), "gone")
+            self.assertEqual(waited, [102])
+
+            # Non-STILL_ACTIVE exit code -> "gone" without waiting
+            api, _, waited = _make_api(open_seq=[(103, 0)], exit_ok=1, exit_code=0)
+            with mock.patch.object(_os_compat, "_load_win32_process_api", return_value=api):
+                self.assertEqual(_os_compat.probe_pid_liveness(42), "gone")
+            self.assertEqual(waited, [])
+
+            # GetExitCodeProcess failure -> "perm" on ERROR_ACCESS_DENIED else "gone"
+            api, _, _ = _make_api(open_seq=[(104, 0)], exit_ok=0, exit_err=5)
+            with mock.patch.object(_os_compat, "_load_win32_process_api", return_value=api):
+                self.assertEqual(_os_compat.probe_pid_liveness(42), "perm")
+            api, _, _ = _make_api(open_seq=[(105, 0)], exit_ok=0, exit_err=6)
+            with mock.patch.object(_os_compat, "_load_win32_process_api", return_value=api):
+                self.assertEqual(_os_compat.probe_pid_liveness(42), "gone")
+        self.assertEqual(closed, [100, 101, 102, 103, 104, 105])
+
+    @unittest.skipIf(os.name == "nt", "POSIX host-specific dir-fd flock & uid checks")
+    def test_acquire_dir_lock_posix_host(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="avi-dirlock-") as td:
+            d = Path(td)
+            with _os_compat.acquire_dir_lock(d, blocking=True, nofollow=True, expected_uid=os.getuid()):
+                with self.assertRaises(_zerokit_file_lock.LockBusyError):
+                    with _os_compat.acquire_dir_lock(d, blocking=False):
+                        pass
+            with self.assertRaises(PermissionError):
+                with _os_compat.acquire_dir_lock(d, blocking=False, expected_uid=os.getuid() + 1):
+                    pass
+            reg = d / "not_a_dir.txt"
+            reg.write_text("x", encoding="utf-8")
+            with mock.patch("os.O_DIRECTORY", 0, create=True):
+                with self.assertRaises(NotADirectoryError):
+                    with _os_compat.acquire_dir_lock(reg, blocking=False):
+                        pass
+
+    def test_acquire_dir_lock_mocked_windows_validation_and_sidecar(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="avi-dirlock-win-") as td:
+            d = Path(td)
+            reg = d / "not_a_dir.txt"
+            reg.write_text("x", encoding="utf-8")
+            missing = d / "does_not_exist"
+            acquired_paths: list[Path] = []
+
+            class _DummyCtx:
+                def __enter__(self) -> None:
+                    return None
+
+                def __exit__(self, *args: object) -> None:
+                    return None
+
+            def _fake_acquire(path: Path, *, blocking: bool, mode: int = 0o600) -> _DummyCtx:
+                del blocking, mode
+                acquired_paths.append(Path(path))
+                return _DummyCtx()
+
+            with (
+                mock.patch.object(_os_compat, "is_windows", return_value=True),
+                mock.patch.object(_zerokit_file_lock, "acquire", side_effect=_fake_acquire),
+            ):
+                # Missing dir fails even when sidecar_lock_path is provided
+                custom_lock = d / "locks" / "custom.lock"
+                with self.assertRaises(FileNotFoundError):
+                    with _os_compat.acquire_dir_lock(missing, blocking=True, sidecar_lock_path=custom_lock):
+                        pass
+                # Non-directory fails with NotADirectoryError even with sidecar_lock_path
+                with self.assertRaises(NotADirectoryError):
+                    with _os_compat.acquire_dir_lock(reg, blocking=True, sidecar_lock_path=custom_lock):
+                        pass
+                # nofollow=True rejects reparse link with ELOOP; nofollow=False follows link via os.stat
+                fake_junc = SimpleNamespace(st_mode=stat.S_IFDIR | 0o755, st_reparse_tag=0xA0000003)
+                with mock.patch.object(_os_compat.os, "lstat", return_value=fake_junc):
+                    with self.assertRaises(OSError) as cm:
+                        with _os_compat.acquire_dir_lock(d, blocking=True, nofollow=True, sidecar_lock_path=custom_lock):
+                            pass
+                    self.assertEqual(cm.exception.errno, errno.ELOOP)
+                    with _os_compat.acquire_dir_lock(d, blocking=True, nofollow=False, sidecar_lock_path=custom_lock):
+                        pass
+                acquired_paths.clear()
+                # open_error_factory transforms validation failure into custom exception
+                with self.assertRaises(ConfigError):
+                    with _os_compat.acquire_dir_lock(
+                        missing,
+                        blocking=True,
+                        open_error_factory=lambda exc: ConfigError(f"bad dir: {exc}"),
+                    ):
+                        pass
+                # Valid dir with default, explicit Path, and lazy callable sidecar lock
+                lazy_calls: list[int] = []
+
+                def _lazy_sidecar() -> Path:
+                    lazy_calls.append(1)
+                    return custom_lock
+
+                with self.assertRaises(FileNotFoundError):
+                    with _os_compat.acquire_dir_lock(missing, blocking=True, sidecar_lock_path=_lazy_sidecar):
+                        pass
+                self.assertEqual(lazy_calls, [])
+                with _os_compat.acquire_dir_lock(d, blocking=True):
+                    pass
+                with _os_compat.acquire_dir_lock(d, blocking=False, sidecar_lock_path=custom_lock):
+                    pass
+                with _os_compat.acquire_dir_lock(d, blocking=False, sidecar_lock_path=_lazy_sidecar):
+                    pass
+                self.assertEqual(lazy_calls, [1])
+                self.assertTrue(custom_lock.parent.is_dir())
+            self.assertEqual(acquired_paths, [d / ".dir.lock", custom_lock, custom_lock])
+
+
+class TestM0BRegressionContracts(unittest.TestCase):
+    """Regression guards for hotwords sidecar locking, error classification, registry compat, and daemon lock wait."""
+
+    def test_hotwords_edit_lock_external_sidecar_mocked_windows(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="avi-hwlock-win-") as td:
+            root = Path(td)
+            app_home = root / "app_home"
+            (app_home / "hotwords").mkdir(parents=True)
+            rt_dir = root / "runtime"
+            ext_repo = root / "ext_repo"
+            ext_repo.mkdir()
+            env = {
+                "AGENT_VOICE_INPUT_HOME": str(app_home),
+                "AGENT_VOICE_INPUT_RUNTIME_DIR": str(rt_dir),
+            }
+
+            acquired_paths: list[Path] = []
+
+            class _DummyCtx:
+                def __enter__(self) -> None:
+                    return None
+
+                def __exit__(self, *args: object) -> None:
+                    return None
+
+            def _fake_acquire(path: Path, *, blocking: bool, mode: int = 0o600) -> _DummyCtx:
+                del blocking, mode
+                acquired_paths.append(Path(path))
+                return _DummyCtx()
+
+            # Isolate _ensure_hotwords_parent_dirs (ensure_app_dir still uses POSIX os.getuid until M1)
+            with (
+                mock.patch.object(_os_compat, "is_windows", return_value=True),
+                mock.patch.object(hotwords_edit, "_ensure_hotwords_parent_dirs"),
+                mock.patch.object(_zerokit_file_lock, "acquire", side_effect=_fake_acquire),
+            ):
+                internal_target = app_home / "hotwords" / "personal.txt"
+                with hotwords_edit.hotwords_edit_lock(internal_target, env=env):
+                    pass
+                external_target = ext_repo / "personal.txt"
+                with hotwords_edit.hotwords_edit_lock(external_target, env=env):
+                    pass
+
+                # External dir with only AGENT_VOICE_INPUT_HOME (no runtime hint) MUST raise ConfigError,
+                # never silently falling back to ext_repo/.dir.lock.
+                with self.assertRaises(ConfigError):
+                    with hotwords_edit.hotwords_edit_lock(
+                        external_target, env={"AGENT_VOICE_INPUT_HOME": str(app_home)}
+                    ):
+                        pass
+                # External dir with invalid relative runtime dir MUST raise ConfigError (no silent .dir.lock)
+                with self.assertRaises(ConfigError):
+                    with hotwords_edit.hotwords_edit_lock(
+                        external_target,
+                        env={"AGENT_VOICE_INPUT_HOME": str(app_home), "AGENT_VOICE_INPUT_RUNTIME_DIR": "rel/rt"},
+                    ):
+                        pass
+
+            self.assertEqual(len(acquired_paths), 2)
+            self.assertEqual(acquired_paths[0].name, ".dir.lock")
+            self.assertEqual(acquired_paths[0].parent, Path(os.path.realpath(str(app_home / "hotwords"))))
+            self.assertEqual(acquired_paths[1].parent, rt_dir / "locks")
+            self.assertTrue(acquired_paths[1].name.startswith("hotwords-"))
+            self.assertTrue(acquired_paths[1].name.endswith(".lock"))
+            self.assertFalse((ext_repo / ".dir.lock").exists())
+
+            # os.fsencode handles arbitrary paths cleanly (no UnicodeEncodeError on non-UTF-8 surrogates)
+            if os.name != "nt":
+                non_utf8_parent = os.fsdecode(os.fsencode(str(ext_repo)) + b"/dir_\xff_raw")
+                sidecar = hotwords_edit._resolve_hotwords_sidecar_lock_path(non_utf8_parent, env=env)
+                self.assertIsNotNone(sidecar)
+                assert sidecar is not None
+                self.assertEqual(sidecar.parent, rt_dir / "locks")
+
+    @unittest.skipIf(os.name == "nt", "POSIX host-specific dir-fd flock & non-UTF-8 path checks")
+    def test_hotwords_edit_lock_posix_skips_sidecar_and_error_classification(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="avi-hwlock-posix-") as td:
+            root = Path(td)
+            app_home = root / "app_home"
+            rt_dir = root / "runtime"
+            ext_repo = root / "ext_repo"
+            ext_repo.mkdir()
+            external_target = ext_repo / "personal.txt"
+            env = {
+                "AGENT_VOICE_INPUT_HOME": str(app_home),
+                "AGENT_VOICE_INPUT_RUNTIME_DIR": str(rt_dir),
+            }
+
+            # 1. POSIX hot path MUST NOT invoke _resolve_hotwords_sidecar_lock_path at all
+            with mock.patch.object(
+                hotwords_edit,
+                "_resolve_hotwords_sidecar_lock_path",
+                side_effect=AssertionError("POSIX must not compute Windows sidecar lock path"),
+            ):
+                with hotwords_edit.hotwords_edit_lock(external_target, env=env):
+                    pass
+
+            # 2. POSIX non-UTF-8 path bytes MUST enter lock context cleanly without UnicodeEncodeError
+            raw_non_utf8_dir = os.fsdecode(os.fsencode(str(ext_repo)) + b"/raw_\xff_dir")
+            raw_target = Path(raw_non_utf8_dir) / "personal.txt"
+            fake_dir_stat = SimpleNamespace(st_mode=stat.S_IFDIR | 0o700, st_uid=os.getuid())
+            locked_fds: list[int] = []
+
+            @contextlib.contextmanager
+            def _fake_fd_lock(fd: int, *, blocking: bool = True):
+                del blocking
+                locked_fds.append(fd)
+                yield
+
+            with (
+                mock.patch.object(hotwords_edit, "_ensure_hotwords_parent_dirs"),
+                mock.patch.object(hotwords_edit.os.path, "realpath", return_value=raw_non_utf8_dir),
+                mock.patch.object(_os_compat.os, "open", return_value=42),
+                mock.patch.object(_os_compat.os, "set_inheritable"),
+                mock.patch.object(_os_compat.os, "fstat", return_value=fake_dir_stat),
+                mock.patch.object(_os_compat, "_close_quietly") as m_close,
+                mock.patch.object(_zerokit_file_lock, "fd_lock", side_effect=_fake_fd_lock),
+            ):
+                with hotwords_edit.hotwords_edit_lock(raw_target, env=env):
+                    pass
+            self.assertEqual(locked_fds, [42])
+            m_close.assert_called_once_with(42)
+
+            # 3. POSIX error classification: dir open failure -> ConfigError; flock failure -> raw OSError
+            with mock.patch.object(
+                _os_compat.os, "open", side_effect=PermissionError(errno.EACCES, "denied")
+            ):
+                with self.assertRaises(ConfigError):
+                    with hotwords_edit.hotwords_edit_lock(external_target, env=env):
+                        pass
+
+            with mock.patch.object(
+                _zerokit_file_lock,
+                "fd_lock",
+                side_effect=OSError(errno.ENOLCK, "no locks available"),
+            ):
+                with self.assertRaises(OSError) as cm:
+                    with hotwords_edit.hotwords_edit_lock(external_target, env=env):
+                        pass
+                self.assertNotIsInstance(cm.exception, ConfigError)
+                self.assertEqual(cm.exception.errno, errno.ENOLCK)
+
+    def test_session_registry_windows_compat_and_pid_alive_delegation(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="avi-sreg-compat-") as td:
+            sdir = Path(td) / "sessions"
+            sdir.mkdir()
+            ts = 1_700_000_000.0
+            # Simulate os.utime not supporting fd (Windows behavior)
+            with mock.patch.object(session_registry.os, "supports_fd", set()):
+                session_registry._touch_prune_stamp_locked(sdir, ts)
+            stamp = sdir / session_registry._REGISTRY_PRUNE_STAMP_FILENAME
+            self.assertTrue(stamp.is_file())
+            self.assertAlmostEqual(stamp.stat().st_mtime, ts, delta=1.0)
+
+            # _is_prune_throttled must use _os_compat.is_owned_by_current_user (no os.getuid on Windows)
+            with (
+                mock.patch.object(_os_compat, "is_windows", return_value=True),
+                mock.patch.object(
+                    session_registry.os, "getuid", side_effect=AssertionError("no getuid on Windows"), create=True
+                ),
+            ):
+                self.assertTrue(session_registry._is_prune_throttled(sdir, ts + 10.0))
+
+            # session_discovery._is_pid_alive delegates to _os_compat.pid_is_alive(treat_perm_as_alive=True)
+            with mock.patch.object(_os_compat, "probe_pid_liveness", return_value="perm") as m_probe:
+                self.assertTrue(session_discovery._is_pid_alive(9876))
+                self.assertFalse(session_registry._is_same_user_pid_alive(9876))
+            self.assertEqual(m_probe.call_args_list, [mock.call(9876), mock.call(9876)])
+
+    def test_wait_daemon_lock_free_unlock_error_still_returns_true(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="avi-dlock-") as td:
+            rt = Path(td)
+            (rt / "daemon.lock").write_text("", encoding="utf-8")
+
+            @contextlib.contextmanager
+            def _lock_then_fail_unlock(_fd: int, *, blocking: bool = False):
+                del blocking
+                try:
+                    yield
+                finally:
+                    raise OSError(errno.EIO, "unlock failed")
+
+            with mock.patch.object(_zerokit_file_lock, "fd_lock", side_effect=_lock_then_fail_unlock):
+                self.assertTrue(cli_run._wait_daemon_lock_free(rt, timeout_sec=0.2))
+
+            with mock.patch.object(
+                _zerokit_file_lock, "fd_lock", side_effect=OSError(errno.ENOLCK, "lock failed")
+            ):
+                self.assertFalse(cli_run._wait_daemon_lock_free(rt, timeout_sec=0.05))
+
+
+class TestWinShimPlatformBaseContract(unittest.TestCase):
+    """Verify ``WinShimPlatformBase`` default pure-WASAPI hooks and thin ``WslPlatform`` subclassing."""
+
+    def test_base_default_hooks_and_lightweight_origin(self) -> None:
+        base = WinShimPlatformBase(Config(), env={}, shim_cmd_factory=lambda: ["true"], use_wasapi=True)
+        try:
+            self.assertEqual(base._hotkey_platform_name(), "windows")
+            with self.assertRaises(NotImplementedError):
+                base._resolve_shim_launch_prefix()
+            self.assertEqual(base._idle_audio_backend_name(), "winmm")
+            self.assertFalse(base._is_fallback_capture_mode_locked())
+            self.assertFalse(base._can_fallback_from_wasapi_error(RuntimeError("x"), loopback=False))
+            self.assertEqual(base._prepare_fallback_capture_locked(seq_id=1), 0)
+            with self.assertRaises(RuntimeError):
+                base._start_fallback_capture(1, Path("/tmp"))
+            self.assertEqual(base._stop_fallback_capture(drain_sec=0.0, next_gen=1), (b"", "winmm"))
+            self.assertEqual(base.startup_stats(), {})
+            self.assertFalse(base.switch_to_fallback_audio())
+            self.assertTrue(base.probe_standalone_foreground_window(timeout_sec=0.1).origin_drifted)
+
+            expected = ForegroundWindow(42, "WindowsTerminal", "codex")
+            with mock.patch.object(base, "get_foreground_window", return_value=expected) as m_fg:
+                got = base.capture_lightweight_origin(deadline=123.0)
+            self.assertEqual(got, expected)
+            m_fg.assert_called_once_with(deadline=123.0, cancel_token=None)
+        finally:
+            base.close()
+
+    def test_wsl_platform_uses_capture_lightweight_origin_protocol(self) -> None:
+        plat = WslPlatform(
+            Config(),
+            env={"PATH": "/usr/bin", "PULSE_SERVER": "unix:/tmp/fake-pulse"},
+            shim_cmd_factory=lambda: ["true"],
+        )
+        try:
+            self.assertIsInstance(plat, WinShimPlatformBase)
+            self.assertEqual(plat._hotkey_platform_name(), "wsl")
+            self.assertTrue(callable(getattr(plat, "capture_lightweight_origin", None)))
+            expected = ForegroundWindow(77, "WindowsTerminal", "claude")
+            with mock.patch.object(plat, "get_foreground_window", return_value=expected) as m_fg:
+                got = plat.capture_lightweight_origin(deadline=99.0)
+            self.assertEqual(got, expected)
+            m_fg.assert_called_once_with(deadline=99.0, cancel_token=None)
+        finally:
+            plat.close()
+
+
+if __name__ == "__main__":
+    unittest.main()

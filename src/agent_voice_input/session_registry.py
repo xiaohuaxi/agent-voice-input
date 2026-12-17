@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
-import fcntl
 import json
 import os
 from pathlib import Path
@@ -11,6 +10,9 @@ import stat
 import time
 from typing import Any, Collection, Iterator, Mapping, Sequence
 import uuid
+
+from . import _os_compat
+from ._vendor.py_zerokit import file_lock as _zerokit_file_lock
 
 from ._remote_probe import (
     PROC_START_TOLERANCE_SEC,
@@ -39,6 +41,7 @@ from ._tmux import (
 from .config import ensure_secure_dir
 from .session_discovery import (
     _build_agy_match,
+    _build_agy_match_with_status,
     _collect_claude_storage_matches,
     _collect_codex_storage_matches,
     _default_agy_expected_transcript_path,
@@ -103,54 +106,29 @@ _REGISTRY_PRUNE_STAMP_FILENAME: str = ".prune.stamp"
 
 
 def _is_same_user_pid_alive(pid: int) -> bool:
-    if pid <= 0:
-        return False
-    try:
-        os.kill(pid, 0)
-        return True
-    except (ProcessLookupError, PermissionError, OSError):
-        return False
+    return _os_compat.pid_is_alive(pid, treat_perm_as_alive=False)
 
 
-def _acquire_registry_flock(sessions_dir: Path, *, exclusive: bool, blocking: bool) -> int | None:
+def _acquire_registry_flock(
+    sessions_dir: Path, *, exclusive: bool, blocking: bool
+) -> _zerokit_file_lock.FileLock | None:
     lock_path = sessions_dir / _REGISTRY_LOCK_FILENAME
-    flags = (
-        os.O_RDWR
-        | os.O_CREAT
-        | getattr(os, "O_NOFOLLOW", 0)
-        | getattr(os, "O_CLOEXEC", 0)
-    )
     try:
-        fd = os.open(str(lock_path), flags, 0o600)
-    except OSError:
-        return None
-    try:
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid():
-            os.close(fd)
-            return None
-        os.fchmod(fd, 0o600)
-        os.set_inheritable(fd, False)
-        op = (fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH) | (0 if blocking else fcntl.LOCK_NB)
-        fcntl.flock(fd, op)
-        return fd
-    except (BlockingIOError, OSError):
-        try:
-            os.close(fd)
-        except OSError:
-            pass
+        return _zerokit_file_lock.acquire(
+            lock_path,
+            blocking=blocking,
+            mode=0o600,
+            shared=not exclusive,
+        )
+    except (_zerokit_file_lock.LockBusyError, OSError):
         return None
 
 
-def _release_registry_flock(fd: int | None) -> None:
-    if fd is None:
+def _release_registry_flock(lock: _zerokit_file_lock.FileLock | None) -> None:
+    if lock is None:
         return
     try:
-        fcntl.flock(fd, fcntl.LOCK_UN)
-    except OSError:
-        pass
-    try:
-        os.close(fd)
+        lock.release()
     except OSError:
         pass
 
@@ -163,21 +141,31 @@ def _touch_prune_stamp_locked(sessions_dir: Path, ts: float) -> None:
         | os.O_TRUNC
         | getattr(os, "O_NOFOLLOW", 0)
         | getattr(os, "O_CLOEXEC", 0)
+        | getattr(os, "O_BINARY", 0)
     )
     try:
         sfd = os.open(str(stamp_path), flags, 0o600)
     except OSError:
         return
+    need_path_utime = False
     try:
         st = os.fstat(sfd)
-        if stat.S_ISREG(st.st_mode) and st.st_uid == os.getuid():
-            os.fchmod(sfd, 0o600)
-            os.utime(sfd, (ts, ts))
+        if stat.S_ISREG(st.st_mode) and _os_compat.is_owned_by_current_user(st):
+            _os_compat.fchmod_private(sfd, 0o600)
+            if os.utime in os.supports_fd:
+                os.utime(sfd, (ts, ts))
+            else:
+                need_path_utime = True
     except OSError:
         pass
     finally:
         try:
             os.close(sfd)
+        except OSError:
+            pass
+    if need_path_utime:
+        try:
+            os.utime(stamp_path, (ts, ts))
         except OSError:
             pass
 
@@ -188,7 +176,7 @@ def _is_prune_throttled(sessions_dir: Path, now_wall: float) -> bool:
         st = os.lstat(stamp_path)
     except OSError:
         return False
-    if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid():
+    if not stat.S_ISREG(st.st_mode) or not _os_compat.is_owned_by_current_user(st):
         return False
     elapsed = now_wall - st.st_mtime
     return 0.0 <= elapsed < SESSION_REGISTRY_PRUNE_INTERVAL_SEC
@@ -723,7 +711,7 @@ def _lookup_in_registry_detailed(
         )
         if validated is None:
             track_agy_lock_status = cli == "agy" and rec_pid > 0 and proc_root is not None
-            if track_agy_lock_status and rec_verdict.agy_owner_unverified:
+            if cli == "agy" and rec_verdict.agy_owner_unverified:
                 saw_agy_owner_unverified = True
                 saw_agy_rejected = True
             elif track_agy_lock_status and rec_verdict.agy_lock_released:
@@ -972,6 +960,7 @@ def _lookup_by_short_prefix(
 
     # 2. Prefix match in session storage directories (strictly active/root sessions only)
     dir_hits: list[SessionMatch] = []
+    saw_unverified_agy_lock = False
     for cli in clis:
         if cli == "codex":
             dir_hits.extend(
@@ -985,19 +974,37 @@ def _lookup_by_short_prefix(
             )
         elif cli == "agy":
             eff_wsl = _effective_is_wsl()
-            for lf_str in _safe_wsl_glob_files(
-                home / ".gemini" / "antigravity-cli" / "presence",
-                1,
-                f"{prefix}*.lock",
-                wsl=eff_wsl,
-            ):
-                cid = Path(lf_str).stem.lower()
-                if cid.startswith(prefix):
-                    agy_hit = _build_agy_match(
+            presence_dir = home / ".gemini" / "antigravity-cli" / "presence"
+            if eff_wsl:
+                real_presence = _safe_realpath(str(presence_dir), wsl=True)
+                scan_dir: Path | None = Path(real_presence) if real_presence else None
+            else:
+                scan_dir = presence_dir
+            if scan_dir is not None:
+                lock_names: list[str] = []
+                try:
+                    with os.scandir(scan_dir) as it:
+                        for entry in it:
+                            name = entry.name
+                            if name.startswith("."):
+                                continue
+                            name_low = name.lower()
+                            if name_low.endswith(".lock") and name_low[:-5].startswith(prefix):
+                                lock_names.append(name)
+                except (FileNotFoundError, NotADirectoryError):
+                    lock_names = []
+                except OSError:
+                    saw_unverified_agy_lock = True
+                    lock_names = []
+                for name in sorted(lock_names):
+                    cid = name[:-5].lower()
+                    agy_hit, agy_status = _build_agy_match_with_status(
                         cid, home=home, proc_root=proc_root, matched_by="title_prefix"
                     )
                     if agy_hit is not None:
                         dir_hits.append(agy_hit)
+                    elif agy_status == "owner_unverified":
+                        saw_unverified_agy_lock = True
         elif cli == "claude":
             dir_hits.extend(
                 _collect_claude_storage_matches(
@@ -1010,7 +1017,13 @@ def _lookup_by_short_prefix(
             )
 
     if not dir_hits:
-        return None, EMPTY_REGISTRY_VERDICT
+        return None, (
+            RegistryVerdict(agy_owner_unverified=True)
+            if saw_unverified_agy_lock
+            else EMPTY_REGISTRY_VERDICT
+        )
+    if is_short_tag and saw_unverified_agy_lock:
+        return None, RegistryVerdict(ambiguous=True, agy_owner_unverified=True)
     if is_short_tag and len({(c.cli, c.session_id.lower()) for c in dir_hits}) > 1:
         return None, RegistryVerdict(ambiguous=True)
     dir_hits.sort(key=lambda c: (1 if c.cli == hint.cli else 0, c.jsonl_mtime), reverse=True)

@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import array
 from dataclasses import dataclass
-import math
 import os
 from pathlib import Path
 import signal
@@ -15,7 +14,7 @@ from typing import Any, Callable, Mapping
 
 from .audio_proc import pack_pcm16_mono_wav, resolve_ffmpeg_bin
 from .hud import pcm16le_rms_level
-from .platform_common import MicrophoneUnavailableError, NoMicrophoneError
+from .platform_common import MicrophoneUnavailableError, NoMicrophoneError, silence_peak_threshold
 
 INITIAL_SILENCE_SUBFRAME_MS: int = 10
 INITIAL_SILENCE_IGNORE_SEC: float = 0.25
@@ -41,15 +40,6 @@ class _CaptureRunState:
     first_nonzero_ts: float = 0.0
     nonzero_timed_out: bool = False
     silence_all_zero: bool = False
-
-
-def silence_peak_threshold(floor_dbfs: float = -50.0) -> int:
-    """Convert dBFS floor threshold into a 16-bit signed PCM peak amplitude threshold."""
-    db = float(floor_dbfs)
-    if not math.isfinite(db):
-        db = -50.0
-    db = max(-120.0, min(0.0, db))
-    return max(1, min(32767, int(round(32768.0 * (10.0 ** (db / 20.0))))))
 
 
 class InitialSilenceMonitor:

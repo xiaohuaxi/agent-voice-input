@@ -55,10 +55,12 @@ Global Hotkey / CLI IPC (`control.sock`: toggle | rec_start | rec_stop | cancel)
 
 | Module / Asset | Responsibility |
 | --- | --- |
-| `platform_common.py` | `ForegroundWindow`, `PasteOutcome`, `PasteHoldDeadlineTracker`, `JsonlShimMixin`, `_ShimWriter`. |
+| `platform_common.py` | `ForegroundWindow`, `PasteOutcome`, `PasteHoldDeadlineTracker`, `JsonlShimMixin`, `_ShimWriter`, `silence_peak_threshold`. |
+| `_os_compat.py` | Layer-4 narrow cross-platform OS primitives (reparse/symlink checks, private permissions, PID liveness, directory mutex). |
 | `platform_macos.py` | macOS adapter: `swiftc` compile/cache, AVFoundation capture, Ghostty/tmux/Cmd+V, TCC. |
 | `mac_shim/*.swift` | Swift helper (`BridgeMain`, `HotkeyEngine`, `WindowProbe`, `ClipboardGuard`, `AudioMonitor`, `HudPanel`, `HudLayout`, `SelfCheck`). |
-| `platform_wsl.py` | WSL2 adapter: `powershell.exe` lookup, WASAPI + PulseAudio fallback, Windows paste. |
+| `platform_win_shim.py` | Shared `win_shim` JSONL RPC base (`WinShimPlatformBase`): WASAPI capture generation tracking, HUD/beep dispatch, clipboard protection, `SendInput` paste choreography, anti-cross-talk foreground rechecks. |
+| `platform_wsl.py` | Thin WSL2 subclass (`WslPlatform(WinShimPlatformBase)`): `powershell.exe` lookup, `wslpath`, standalone probe, optional WSLg PulseAudio fallback. |
 | `win_shim.ps1` + `win_shim/*.cs` | 7-bit ASCII PS 5.1 host + C# DLL (`NativeBridge`, `HotkeyEngine`, `WasapiRecorder`, `ClipboardGuard`, `HudPill`, `SelfCheck`). |
 | `platform_linux.py` | Linux desktop: session validation, PulseAudio, `tmux`/X11/Wayland delivery, `gdbus` HUD. |
 | `linux_env.py` | Pure parsers for Linux session, PulseAudio sources, `gsettings`, `xprop`, X11 modifiers. |

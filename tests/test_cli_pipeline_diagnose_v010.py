@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import base64
-import fcntl
 import io
 import json
 import os
@@ -267,6 +266,8 @@ class StartStatusDriftAndHelpTests(unittest.TestCase):
             self.assertEqual(json.loads(out_doc_perm.getvalue())["daemon"]["state"], "error")
 
             # 2. `status` when daemon.lock is actively held but control.sock is missing -> reports "unresponsive" (NOT "stopped"!)
+            import fcntl
+
             lock_path = rt / "daemon.lock"
             lfd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
             os.fchmod(lfd, 0o600)

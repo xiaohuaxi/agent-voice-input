@@ -1,6 +1,6 @@
 # Platform Bridges & Delivery Architecture
 
-Bridge protocols, OS-specific capture/hotkey/HUD implementations, clipboard invariants, and packaging sync rules for `platform_common.py`, `platform_macos.py` + `mac_shim/*.swift`, `platform_wsl.py` + `win_shim.ps1` + `win_shim/*.cs`, `platform_linux.py`, and `linux_hotkeys*.py`.
+Bridge protocols, OS-specific capture/hotkey/HUD implementations, clipboard invariants, and packaging sync rules for `platform_common.py`, `_os_compat.py`, `platform_macos.py` + `mac_shim/*.swift`, `platform_win_shim.py` + `platform_wsl.py` + `win_shim.ps1` + `win_shim/*.cs`, `platform_linux.py`, and `linux_hotkeys*.py`.
 
 ## Platform Capability Matrix
 
@@ -13,7 +13,7 @@ Bridge protocols, OS-specific capture/hotkey/HUD implementations, clipboard inva
 
 ## 1. Shared JSONL Bridge Contract (`platform_common.py`)
 
-`MacOSPlatform` and `WslPlatform` inherit `JsonlShimMixin` to supervise a persistent native helper speaking newline-delimited UTF-8 JSON over `stdin`/`stdout` (`stderr=DEVNULL`).
+`MacOSPlatform` and `WinShimPlatformBase` (subclassed by `WslPlatform`) inherit `JsonlShimMixin` to supervise a persistent native helper speaking newline-delimited UTF-8 JSON over `stdin`/`stdout` (`stderr=DEVNULL`).
 
 ### Single-Owner Stdin Writer (`_ShimWriter`)
 - One dedicated `avi-shim-writer` thread owns **all** writes and the sole `close()` of `proc.stdin`.
@@ -74,9 +74,9 @@ Bridge protocols, OS-specific capture/hotkey/HUD implementations, clipboard inva
 - **Verified `ghostty_window_fallback` Contract**: Both hotkey async resolution (`_OriginWindowProbe`) and windowless IPC origin capture share `_resolve_ghostty_window()`. `ForegroundWindow.ghostty_window_fallback` is granted locally **only** when `app_instances >= 2`, `_GHOSTTY_QUERY_SCRIPT` explicitly reports `not_frontmost`, and a fresh shim probe confirms the exact same Ghostty process (positive GUI `pid` and positive globally unique `CGWindowNumber` `hwnd`). All multi-instance failures (timeouts, `-1743`, `ok_unknown`, missing `hwnd`, or drift) return `origin_drifted=True` so neither session binding nor `$TMUX` fallback can leak to `P1`.
 - **Delivery & Routing Boundaries**: For single-instance Ghostty direct delivery (`deliver_text` -> `_deliver_to_ghostty_surface`), when `origin_window` carries an explicit session token, Python pre-checks `_query_ghostty_terminal_ex()` before commit and falls back to clipboard (`focus_changed`) on `not_frontmost`, `surface_id` mismatch, or conflicting explicit session token; actual injection executes `_GHOSTTY_INPUT_SCRIPT` via JXA (`osascript -l JavaScript`) passing only `surface_id` in `argv` and dictated text over UTF-8 `stdin` (never in `argv` or environment variables, and with zero `argv` retry/fallback). For verified `ghostty_window_fallback` origins, delivery rechecks only native GUI `pid`, `hwnd`, and same-source `AXTitle` from `mac_shim` (never re-querying background `P1` over AppleScript or rescanning PTYs), bypasses `_append_tmux_pane_title`, `$TMUX` `paste-buffer`, and attached-client `tmux` delivery, and requires native `paste_cmd_v` guarded by `expect_hwnd` (if the shim disconnects before RPC send, delivery safely falls back to clipboard-only with `shim_unavailable` instead of unguarded `System Events` global `Cmd+V`). Session routing enforces `allow_unscoped_fallback=False`, excludes any launcher-inherited controlling TTY from `P2`'s GUI PTY tree, scopes `tmux` client selection strictly to `P2`'s own TTY, and prevents cross-server stale registry title tags from hijacking a `P2` window that already matched its own `tmux` pane. (Residual trade-off: same-window, same-title split switches inside `P2` cannot be distinguished without `surface_id`.)
 
-## 3. WSL2 Bridge (`platform_wsl.py`, `win_shim.ps1`, `win_shim/*.cs`)
+## 3. Shared Windows Bridge & WSL2 Adapter (`platform_win_shim.py`, `platform_wsl.py`, `win_shim.ps1`, `win_shim/*.cs`)
 
-> Cross-check `platform_wsl.py`, `ffmpeg_recorder.py`, and `platform_common.py` whenever modifying the WSL2 bridge or capture lifecycle.
+> Cross-check `platform_win_shim.py`, `platform_wsl.py`, `ffmpeg_recorder.py`, and `platform_common.py` whenever modifying the Windows/WSL2 bridge or capture lifecycle. `WinShimPlatformBase` (`platform_win_shim.py`) owns the shared `win_shim` JSONL RPC state machine, WASAPI capture generation tracking, HUD/beep dispatch, and clipboard/paste choreography; `WslPlatform` (`platform_wsl.py`) supplies WSL2-specific PowerShell resolution, `wslpath`, standalone probing, and optional WSLg PulseAudio fallback.
 
 ### PowerShell Resolution, ASCII & Stdin Rules
 - `resolve_powershell_exe()` checks `/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe`, then `PATH`, then `/c/...` (handles `appendWindowsPath=false` and custom `automount.root = /`); paths convert via `wslpath -w`.
@@ -84,7 +84,7 @@ Bridge protocols, OS-specific capture/hotkey/HUD implementations, clipboard inva
 - **Closed Stdin for One-Shot Commands**: `probe`, `self-check`, and `clip-self-check` MUST pass `stdin=subprocess.DEVNULL` to avoid PowerShell stdin hangs; only the persistent bridge keeps stdin open.
 
 ### Cached C# DLL, WASAPI Capture & Win32 Components
-- **DLL Cache**: `win_shim.ps1` hashes PS/CLR version + pointer width + sorted `win_shim/*.cs` into `%LOCALAPPDATA%\agent-voice-input\cache\VoiceWinShim_<16hex>.dll`, falling back to merged in-memory `Add-Type` on `CS0016`/`CS1567`. Cold readiness timeout is `WSL_SHIM_COLD_TIMEOUT_SEC = 180.0s`.
+- **DLL Cache**: `win_shim.ps1` hashes PS/CLR version + pointer width + sorted `win_shim/*.cs` into `%LOCALAPPDATA%\agent-voice-input\cache\VoiceWinShim_<16hex>.dll`, falling back to merged in-memory `Add-Type` on `CS0016`/`CS1567`. Cold readiness timeout is `WIN_SHIM_COLD_TIMEOUT_SEC = 180.0s` (aliased as `WSL_SHIM_COLD_TIMEOUT_SEC` in `platform_wsl.py`).
 - **Audio Capture**:
   - `wsl_source = "auto"` prefers Windows WASAPI 16 kHz capture inside `win_shim` (`rec_start` / `rec_stop` base64 WAV / `rec_release` / `rec_cancel`) and falls back to `FfmpegWavRecorder` on WSLg PulseAudio (`/mnt/wslg/PulseServer`, `RDPSource`).
   - Monotonic `_winmm_gen` (`rec_gen`) correlates `rec_lost`/`rec_recovered`/`rec_silent`/`rec_audio_active` events; `_rec_writer` pins stop/release to the starting shim.
@@ -136,9 +136,9 @@ Bridge protocols, OS-specific capture/hotkey/HUD implementations, clipboard inva
 - **Coverage Tiers (`scripts/check_coverage.py`)**:
   - Tier 1 (`>=95%` stmt / `>=90%` branch): `app_scope`, `linux_env`.
   - Tier 2 (`>=85%` / `>=74%`): `_tmux`.
-  - Tier 3: `platform_common`, `platform_macos`, `platform_wsl`, `platform_linux`, `ffmpeg_recorder`, `linux_hotkeys*`.
+  - Tier 3: `_os_compat`, `platform_common`, `platform_macos`, `platform_win_shim`, `platform_wsl`, `platform_linux`, `ffmpeg_recorder`, `linux_hotkeys*`.
 - **Verification Entrypoints**:
   - Bridge & delivery: `tests/test_bridge_rpc_and_delivery.py`, `tests/test_app_scope_and_global_delivery.py`, `tests/test_tmux.py`.
   - Platform suites: `tests/test_macos_platform.py`, `tests/test_linux_platform.py`, `tests/test_linux_env.py`.
-  - Contracts & packaging: `tests/test_architecture_contracts.py`, `tests/test_check_package.py`, `python3 scripts/check_package.py`.
+  - Contracts & packaging: `tests/test_architecture_contracts.py`, `tests/test_arch_boundaries.py`, `tests/test_check_package.py`, `python3 scripts/check_package.py`.
   - Native headless checks: `mac_shim --self-check` (`run_mac_shim_self_check`), `win_shim.ps1 -Mode self-check` / `clip-self-check` (`run_win_shim_self_check`).

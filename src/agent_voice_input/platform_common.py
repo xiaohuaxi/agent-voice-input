@@ -5,6 +5,7 @@ from collections import deque
 from dataclasses import dataclass
 import io
 import json
+import math
 import os
 import queue
 import re
@@ -129,6 +130,15 @@ class MicrophoneUnavailableError(RuntimeError):
 
 
 PASTE_KEY_STATE_UNAVAIL_TIMEOUT_SEC: float = 4.0
+
+
+def silence_peak_threshold(floor_dbfs: float = -50.0) -> int:
+    """Convert dBFS floor threshold into a 16-bit signed PCM peak amplitude threshold."""
+    db = float(floor_dbfs)
+    if not math.isfinite(db):
+        db = -50.0
+    db = max(-120.0, min(0.0, db))
+    return max(1, min(32767, int(round(32768.0 * (10.0 ** (db / 20.0))))))
 
 
 def idle_paste_hold_timeout_sec(cfg: Config) -> float:

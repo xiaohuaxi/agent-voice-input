@@ -3,13 +3,15 @@ from __future__ import annotations
 
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
+import hashlib
 import os
 from pathlib import Path
 import stat
 from typing import Iterator, Mapping, Sequence
 
-from ._vendor.py_zerokit import atomic_io as _zerokit_atomic_io, file_lock as _zerokit_file_lock
-from .config import ConfigError
+from . import _os_compat
+from ._vendor.py_zerokit import atomic_io as _zerokit_atomic_io
+from .config import ConfigError, get_runtime_dir, resolve_app_home_dir
 from .hotwords import (
     HOTWORDS_MAX_BYTES,
     HOTWORDS_MAX_ENTRIES,
@@ -74,28 +76,80 @@ def _inspect_writable_target(target: Path) -> os.stat_result | None:
     return st
 
 
+def _resolve_hotwords_sidecar_lock_path(
+    real_parent: str,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> Path | None:
+    """Return a managed runtime sidecar lock path for external directories (Windows only at lock time).
+
+    When ``real_parent`` is inside the managed ``app_home``, returns ``None`` so Windows uses
+    the in-directory ``.dir.lock``. For external directories (such as a git repo), hashes the
+    normalized path into ``<runtime_dir>/locks/hotwords-<sha256[:16]>.lock`` so Windows never
+    drops lock files inside user repositories. Raises ``ConfigError`` when no managed runtime
+    directory can be resolved for an external directory (never silently falls back to creating
+    ``.dir.lock`` in the external directory).
+    """
+    try:
+        app_home = resolve_app_home_dir(env)
+    except ConfigError:
+        app_home = None
+    norm_parent = os.path.normcase(real_parent)
+    if app_home is not None:
+        norm_home = os.path.normcase(os.path.realpath(str(app_home)))
+        try:
+            if os.path.commonpath([norm_parent, norm_home]) == norm_home:
+                return None
+        except ValueError:
+            pass
+    if env is not None and env is not os.environ:
+        has_rt_hint = any(
+            (env.get(k) or "").strip()
+            for k in (
+                "AGENT_VOICE_INPUT_RUNTIME_DIR",
+                "XDG_RUNTIME_DIR",
+                "XDG_CACHE_HOME",
+                "HOME",
+                "USERPROFILE",
+                "LOCALAPPDATA",
+            )
+        )
+        if not has_rt_hint:
+            raise ConfigError(
+                f"cannot resolve managed runtime directory for external hotwords lock ({real_parent})"
+            )
+    try:
+        rt_dir = get_runtime_dir(env, create=False)
+    except ConfigError as exc:
+        raise ConfigError(
+            f"cannot resolve managed runtime directory for external hotwords lock ({real_parent}): {exc}"
+        ) from None
+    if not str(rt_dir).strip():
+        raise ConfigError(
+            f"cannot resolve managed runtime directory for external hotwords lock ({real_parent})"
+        )
+    digest = hashlib.sha256(os.fsencode(norm_parent)).hexdigest()[:16]
+    return rt_dir / "locks" / f"hotwords-{digest}.lock"
+
+
 @contextmanager
 def hotwords_edit_lock(
     target: Path,
     *,
     env: Mapping[str, str] | None = None,
 ) -> Iterator[None]:
-    """Serialize read-modify-write edits via ``flock(LOCK_EX)`` on the resolved parent directory fd."""
+    """Serialize read-modify-write edits via cross-platform directory mutex on resolved parent dir."""
     _ensure_hotwords_parent_dirs(target, env=env, create=True)
     real_parent = os.path.realpath(str(target.parent))
-    o_dir = getattr(os, "O_DIRECTORY", 0)
-    try:
-        dfd = os.open(real_parent, os.O_RDONLY | o_dir)
-    except OSError as exc:
-        raise ConfigError(f"cannot open hotwords directory for locking {real_parent}: {exc}") from None
-    try:
-        with _zerokit_file_lock.fd_lock(dfd, blocking=True):
-            yield
-    finally:
-        try:
-            os.close(dfd)
-        except OSError:  # pragma: no cover - defensive close cleanup
-            pass
+    with _os_compat.acquire_dir_lock(
+        real_parent,
+        blocking=True,
+        sidecar_lock_path=lambda: _resolve_hotwords_sidecar_lock_path(real_parent, env=env),
+        open_error_factory=lambda exc: ConfigError(
+            f"cannot open hotwords directory for locking {real_parent}: {exc}"
+        ),
+    ):
+        yield
 
 
 _hotwords_edit_lock = hotwords_edit_lock

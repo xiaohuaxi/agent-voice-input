@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import errno
-import fcntl
 import hashlib
 import json
 import math
@@ -21,6 +20,7 @@ from . import (
     DAEMON_STOP_GRACEFUL_TIMEOUT_SEC,
     DAEMON_STOP_TERM_TIMEOUT_SEC,
     __version__,
+    _os_compat,
 )
 from ._vendor.py_zerokit import atomic_io as _zerokit_atomic_io, file_lock as _zerokit_file_lock
 from .cancel import deadline_after
@@ -194,7 +194,7 @@ def rotate_daemon_log_if_needed(
                 raise
 
             try:
-                os.chmod(backup_path, 0o600)
+                _os_compat.chmod_private(backup_path, 0o600)
             except OSError:
                 pass
             dup_failed = False
@@ -779,24 +779,30 @@ def _read_positive_pid(path: Path) -> int | None:
 def _inspect_daemon_lock_holder(runtime_dir: Path) -> tuple[bool, int | None]:
     """Return ``(lock_held, holder_pid)`` without creating or modifying ``daemon.lock``."""
     lock_path = runtime_dir / "daemon.lock"
-    flags = os.O_RDWR | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    try:
+        pre_st = os.lstat(lock_path)
+    except OSError:
+        return False, None
+    if _os_compat.is_reparse_link(pre_st) or not stat.S_ISREG(pre_st.st_mode):
+        return False, None
+    flags = (
+        os.O_RDWR
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+        | getattr(os, "O_BINARY", 0)
+    )
     try:
         fd = os.open(str(lock_path), flags)
     except OSError:
         return False, None
     try:
         st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid():
+        if not stat.S_ISREG(st.st_mode) or not _os_compat.is_owned_by_current_user(st):
             return False, None
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except (BlockingIOError, OSError) as exc:
-            if isinstance(exc, OSError) and exc.errno not in (
-                errno.EACCES,
-                errno.EAGAIN,
-                errno.EWOULDBLOCK,
-            ):
+            with _zerokit_file_lock.fd_lock(fd, blocking=False):
                 return False, None
+        except _zerokit_file_lock.LockBusyError:
             os.lseek(fd, 0, os.SEEK_SET)
             raw_pid = os.read(fd, 64).decode("utf-8", errors="ignore").strip()
             holder_pid = (
@@ -805,11 +811,7 @@ def _inspect_daemon_lock_holder(runtime_dir: Path) -> tuple[bool, int | None]:
                 else _read_positive_pid(runtime_dir / "daemon.pid")
             )
             return True, holder_pid
-        else:
-            try:
-                fcntl.flock(fd, fcntl.LOCK_UN)
-            except OSError:
-                pass
+        except OSError:
             return False, None
     finally:
         try:
@@ -818,66 +820,40 @@ def _inspect_daemon_lock_holder(runtime_dir: Path) -> tuple[bool, int | None]:
             pass
 
 
-def acquire_daemon_lock(runtime_dir: Path, lock_path: Path, pid_path: Path) -> int:
+def acquire_daemon_lock(
+    runtime_dir: Path, lock_path: Path, pid_path: Path
+) -> _zerokit_file_lock.FileLock:
     """Acquire exclusive non-blocking ``daemon.lock`` (0600, O_NOFOLLOW, O_CLOEXEC) and write PID."""
     ensure_secure_dir(runtime_dir)
-    flags = (
-        os.O_RDWR
-        | os.O_CREAT
-        | getattr(os, "O_NOFOLLOW", 0)
-        | getattr(os, "O_CLOEXEC", 0)
-    )
-    fd = os.open(str(lock_path), flags, 0o600)
     try:
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid():
-            raise RuntimeError(f"unsafe daemon lock file: {lock_path}")
-        os.fchmod(fd, 0o600)
-        os.set_inheritable(fd, False)
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except (BlockingIOError, OSError) as exc:
-            if isinstance(exc, OSError) and exc.errno not in (
-                errno.EACCES,
-                errno.EAGAIN,
-                errno.EWOULDBLOCK,
-            ):
-                raise
-            os.lseek(fd, 0, os.SEEK_SET)
-            raw_pid = os.read(fd, 64).decode("utf-8", errors="ignore").strip()
-            holder_pid = (
-                int(raw_pid)
-                if (raw_pid.isdigit() and int(raw_pid) > 0)
-                else _read_positive_pid(pid_path)
-            )
-            raise DaemonAlreadyRunningError(holder_pid) from None
+        lock = _zerokit_file_lock.acquire(lock_path, blocking=False, mode=0o600)
+    except _zerokit_file_lock.LockBusyError:
+        holder_pid = _read_positive_pid(lock_path) or _read_positive_pid(pid_path)
+        raise DaemonAlreadyRunningError(holder_pid) from None
+    try:
+        fd = lock.fileno()
         os.ftruncate(fd, 0)
         os.lseek(fd, 0, os.SEEK_SET)
         os.write(fd, f"{os.getpid()}\n".encode("ascii"))
     except BaseException:
         try:
-            fcntl.flock(fd, fcntl.LOCK_UN)
+            lock.release()
         except OSError:
             pass
-        os.close(fd)
         raise
-    return fd
+    return lock
 
 
-def release_daemon_lock(lock_fd: int | None) -> None:
+def release_daemon_lock(lock_fd: _zerokit_file_lock.FileLock | None) -> None:
     """Truncate, unlock, and close ``daemon.lock`` without unlinking it (avoids inode races)."""
     if lock_fd is None:
         return
     try:
-        os.ftruncate(lock_fd, 0)
-    except OSError:
+        os.ftruncate(lock_fd.fileno(), 0)
+    except (OSError, ValueError):
         pass
     try:
-        fcntl.flock(lock_fd, fcntl.LOCK_UN)
-    except OSError:
-        pass
-    try:
-        os.close(lock_fd)
+        lock_fd.release()
     except OSError:
         pass
 
@@ -886,11 +862,15 @@ def write_daemon_pid_file(pid_path: Path) -> None:
     """Write the current process PID into ``daemon.pid`` with 0600 permissions and O_NOFOLLOW."""
     pid_fd = os.open(
         str(pid_path),
-        os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0),
+        os.O_WRONLY
+        | os.O_CREAT
+        | os.O_TRUNC
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_BINARY", 0),
         0o600,
     )
     try:
-        os.fchmod(pid_fd, 0o600)
+        _os_compat.fchmod_private(pid_fd, 0o600)
         os.write(pid_fd, f"{os.getpid()}\n".encode("ascii"))
     finally:
         os.close(pid_fd)
@@ -997,14 +977,10 @@ def probe_daemon_status(
         if lock_held or is_timeout or is_backlog_busy or is_malformed:
             if holder_pid is None:
                 cand_pid = _read_positive_pid(runtime_dir / "daemon.pid")
-                if cand_pid is not None:
-                    try:
-                        os.kill(cand_pid, 0)
-                        holder_pid = cand_pid
-                    except PermissionError:
-                        holder_pid = cand_pid
-                    except OSError:
-                        holder_pid = None
+                if cand_pid is not None and _os_compat.pid_is_alive(
+                    cand_pid, treat_perm_as_alive=True
+                ):
+                    holder_pid = cand_pid
             if is_timeout:
                 err_msg = f"control socket timed out after {timeout_sec:.1f}s (daemon busy or hung)"
             elif lock_held:

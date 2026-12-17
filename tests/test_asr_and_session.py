@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import base64
-import fcntl
 import json
 import os
 from pathlib import Path
@@ -3240,6 +3239,8 @@ class SessionCtxTests(unittest.TestCase):
                 )
                 os.utime(tf, (now - age, now - age))
 
+            import fcntl
+
             fd_agy_a = os.open(str(presence_dir / f"{agy_alpha}.lock"), os.O_RDWR)
             fd_agy_b = os.open(str(presence_dir / f"{agy_beta}.lock"), os.O_RDWR)
             try:
@@ -3477,6 +3478,8 @@ class SessionCtxTests(unittest.TestCase):
             agy_pres = home / ".gemini" / "antigravity-cli" / "presence"
             agy_pres.mkdir(parents=True)
             agy_lock = agy_pres / f"{agy_cid}.lock"
+            import fcntl
+
             agy_lock_fd = os.open(str(agy_lock), os.O_CREAT | os.O_RDWR, 0o600)
             fcntl.flock(agy_lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             agy_logs = home / ".gemini" / "antigravity-cli" / "brain" / agy_cid / ".system_generated" / "logs"

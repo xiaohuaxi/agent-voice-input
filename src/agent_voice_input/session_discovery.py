@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
+import errno
 import fnmatch
 import glob
 import os
@@ -12,6 +13,7 @@ import subprocess
 import time
 from typing import Collection, Mapping, Sequence
 
+from . import _os_compat
 from ._remote_probe import (
     PROC_START_TOLERANCE_SEC,
     _classify_interactive_cli,
@@ -200,17 +202,7 @@ def ps_proc_info(pid: int) -> tuple[str, int, str, list[str], bool] | None:
 
 
 def _is_pid_alive(pid: int) -> bool:
-    if pid <= 0:
-        return False
-    try:
-        os.kill(pid, 0)
-        return True
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    except OSError:
-        return False
+    return _os_compat.pid_is_alive(pid, treat_perm_as_alive=True)
 
 
 def _query_pids_open_files_cwds_and_observed(
@@ -498,10 +490,23 @@ def _inspect_agy_root_meta(
     ):
         return "invalid", "", 0.0
     eff_wsl = _effective_is_wsl()
-    safe_presence = _safe_wsl_dir(
-        home / ".gemini" / "antigravity-cli" / "presence", wsl=eff_wsl
-    )
-    if safe_presence is None:
+    presence_dir = home / ".gemini" / "antigravity-cli" / "presence"
+    if eff_wsl:
+        real_presence = _safe_realpath(str(presence_dir), wsl=True)
+        if not real_presence:
+            return "invalid", "", 0.0
+        safe_presence = Path(real_presence)
+    else:
+        safe_presence = presence_dir
+    try:
+        pdir_st = os.stat(safe_presence)
+    except (FileNotFoundError, NotADirectoryError):
+        return "invalid", "", 0.0
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            return "invalid", "", 0.0
+        return "owner_unverified", "", 0.0
+    if not stat.S_ISDIR(pdir_st.st_mode):
         return "invalid", "", 0.0
 
     # Check subagent before missing-lock so a retired subagent never masquerades as lock_released.
@@ -510,18 +515,47 @@ def _inspect_agy_root_meta(
         return "invalid", "", 0.0
 
     lock_candidate = safe_presence / f"{cid_low}.lock"
-    if eff_wsl:
-        safe_lock = _safe_realpath(str(lock_candidate), wsl=True)
-        if not safe_lock:
+    try:
+        lst = os.lstat(lock_candidate)
+    except FileNotFoundError:
+        return "lock_released", "", 0.0
+    except NotADirectoryError:
+        return "invalid", "", 0.0
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
             return "invalid", "", 0.0
-        if not os.path.isfile(safe_lock):
-            return "lock_released", "", 0.0
-        lock_file = Path(safe_lock)
+        return "owner_unverified", "", 0.0
+    if stat.S_ISLNK(lst.st_mode):
+        if eff_wsl:
+            safe_lock = _safe_realpath(str(lock_candidate), wsl=True)
+            if not safe_lock:
+                return "invalid", "", 0.0
+            try:
+                st = os.stat(safe_lock)
+            except (FileNotFoundError, NotADirectoryError):
+                return "invalid", "", 0.0
+            except OSError as exc:
+                if exc.errno == errno.ELOOP:
+                    return "invalid", "", 0.0
+                return "owner_unverified", "", 0.0
+            if not stat.S_ISREG(st.st_mode):
+                return "invalid", "", 0.0
+            lock_file = Path(safe_lock)
+        else:
+            try:
+                st = os.stat(lock_candidate)
+            except (FileNotFoundError, NotADirectoryError):
+                return "invalid", "", 0.0
+            except OSError as exc:
+                if exc.errno == errno.ELOOP:
+                    return "invalid", "", 0.0
+                return "owner_unverified", "", 0.0
+            if not stat.S_ISREG(st.st_mode):
+                return "invalid", "", 0.0
+            lock_file = lock_candidate
     else:
-        if lock_candidate.is_symlink() and not lock_candidate.is_file():
+        if not stat.S_ISREG(lst.st_mode):
             return "invalid", "", 0.0
-        if not lock_candidate.is_file():
-            return "lock_released", "", 0.0
         lock_file = lock_candidate
 
     if proc_root is not None and proc_root.is_dir():
@@ -548,7 +582,10 @@ def _inspect_agy_root_meta(
             return "lock_released", "", 0.0
         return "valid", info[1], info[2]
 
-    held = is_agy_presence_lock_held_nonproc(lock_file)
+    try:
+        held = is_agy_presence_lock_held_nonproc(lock_file)
+    except (NotImplementedError, OSError):
+        return "owner_unverified", "", 0.0
     if not held:
         return "lock_released", "", 0.0
     if owner_pid > 0 and proc_root is not None:
@@ -749,6 +786,38 @@ def _agy_transcript_and_mtime(
     return tp_str, _safe_mtime(fb_target)
 
 
+def _build_agy_match_with_status(
+    cid: str,
+    *,
+    home: Path,
+    proc_root: Path | None,
+    matched_by: str,
+    fallback_cwd: str = "",
+    owner_pid: int = 0,
+) -> tuple[SessionMatch | None, str]:
+    cid_low = cid.strip().lower()
+    status, live_cwd, live_pts = _inspect_agy_root_meta(
+        cid_low, home, proc_root, owner_pid=owner_pid
+    )
+    if status != "valid":
+        return None, status
+    eff_wsl = _effective_is_wsl()
+    lock_file = home / ".gemini" / "antigravity-cli" / "presence" / f"{cid_low}.lock"
+    tp_str, j_mtime = _agy_transcript_and_mtime(home, cid_low, lock_file)
+    return (
+        SessionMatch(
+            cli="agy",
+            session_id=cid_low,
+            jsonl_path=tp_str,
+            cwd=live_cwd or _normalize_cwd(fallback_cwd, wsl=eff_wsl),
+            matched_by=matched_by,
+            pts_mtime=live_pts,
+            jsonl_mtime=j_mtime,
+        ),
+        status,
+    )
+
+
 def _build_agy_match(
     cid: str,
     *,
@@ -758,24 +827,15 @@ def _build_agy_match(
     fallback_cwd: str = "",
     owner_pid: int = 0,
 ) -> SessionMatch | None:
-    cid_low = cid.strip().lower()
-    valid_agy, live_cwd, live_pts = _resolve_valid_agy_root_meta(
-        cid_low, home, proc_root, owner_pid=owner_pid
-    )
-    if not valid_agy:
-        return None
-    eff_wsl = _effective_is_wsl()
-    lock_file = home / ".gemini" / "antigravity-cli" / "presence" / f"{cid_low}.lock"
-    tp_str, j_mtime = _agy_transcript_and_mtime(home, cid_low, lock_file)
-    return SessionMatch(
-        cli="agy",
-        session_id=cid_low,
-        jsonl_path=tp_str,
-        cwd=live_cwd or _normalize_cwd(fallback_cwd, wsl=eff_wsl),
+    hit, _ = _build_agy_match_with_status(
+        cid,
+        home=home,
+        proc_root=proc_root,
         matched_by=matched_by,
-        pts_mtime=live_pts,
-        jsonl_mtime=j_mtime,
+        fallback_cwd=fallback_cwd,
+        owner_pid=owner_pid,
     )
+    return hit
 
 
 def _collect_codex_storage_matches(

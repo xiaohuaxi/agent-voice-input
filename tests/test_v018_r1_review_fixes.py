@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import datetime
-import fcntl
 import http.server
 import io
 import json
@@ -1727,6 +1726,8 @@ class TestV018R1ReviewFixes(unittest.TestCase):
             rt_unk.mkdir(mode=0o700)
             env_unk = {**env, "AGENT_VOICE_INPUT_RUNTIME_DIR": str(rt_unk)}
             (rt_unk / "control.sock").write_text("sock", encoding="utf-8")
+            import fcntl
+
             held_fd = os.open(str(rt_unk / "daemon.lock"), os.O_CREAT | os.O_RDWR, 0o600)
             os.fchmod(held_fd, 0o600)
             fcntl.flock(held_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
