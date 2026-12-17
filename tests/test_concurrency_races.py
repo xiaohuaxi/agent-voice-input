@@ -4201,9 +4201,44 @@ class TestBatch1BConcurrencyFixes(unittest.TestCase):
                     break
             os.set_blocking(pipe_fd, True)
 
-            bridge.hud("copied", layer="toast", clear_main=False)
-            bridge.hud("hide")
-            time.sleep(0.65)
+            from agent_voice_input import platform_common as pc_mod
+
+            real_select = pc_mod.select.select
+            real_mono = pc_mod.time.monotonic
+            mono_offset = [0.0]
+            write_blocked = threading.Event()
+            shifted = threading.Event()
+            post_shift_blocked = threading.Event()
+
+            def _shifted_mono() -> float:
+                return real_mono() + mono_offset[0]
+
+            def _spy_select(rlist: Any, wlist: Any, xlist: Any, timeout: Any = None) -> tuple[Any, Any, Any]:
+                res = real_select(rlist, wlist, xlist, timeout)
+                if pipe_fd in wlist and not res[1]:
+                    write_blocked.set()
+                    if shifted.is_set():
+                        post_shift_blocked.set()
+                return res
+
+            with (
+                mock.patch.object(pc_mod.select, "select", side_effect=_spy_select),
+                mock.patch.object(pc_mod.time, "monotonic", side_effect=_shifted_mono),
+            ):
+                bridge.hud("copied", layer="toast", clear_main=False)
+                bridge.hud("hide")
+                self.assertTrue(
+                    write_blocked.wait(timeout=3.0),
+                    "writer did not observe full-pipe select backpressure",
+                )
+                # Advance writer monotonic clock past 650ms (> 500ms mergeable HUD timeout) and confirm
+                # the writer still retries on select without dropping terminal copied/hide frames.
+                mono_offset[0] = 0.65
+                shifted.set()
+                self.assertTrue(
+                    post_shift_blocked.wait(timeout=3.0),
+                    "writer did not stay alive past 650ms backpressure",
+                )
 
             # 3) Drain filler bytes and verify both copied and hide arrive cleanly before quit.
             buf = bytearray()

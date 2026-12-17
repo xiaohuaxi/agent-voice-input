@@ -369,16 +369,25 @@ class TestFfmpegRecorderNonzeroStartup(unittest.TestCase):
     def test_waiting_phase_abort_wakes_immediately_and_cleans_up(self) -> None:
         script = (
             "import os, time\n"
-            "for _ in range(200):\n"
-            "    os.write(1, b'\\x00' * 320)\n"
-            "    time.sleep(0.02)\n"
+            "os.write(1, b'\\x00' * 320)\n"
+            "time.sleep(30.0)\n"
         )
         rec = FfmpegWavRecorder(cmd_factory=lambda _f, _s: [sys.executable, "-u", "-c", script])
-        timer = threading.Timer(0.15, rec.abort)
-        timer.daemon = True
-        timer.start()
+        abort_stop = threading.Event()
+        abort_ts: list[float] = []
+
+        def _abort_in_phase2() -> None:
+            dl = time.monotonic() + 5.0
+            while not abort_stop.is_set() and time.monotonic() < dl:
+                if rec.first_chunk_ts > 0.0:
+                    abort_ts.append(time.monotonic())
+                    rec.abort()
+                    return
+                time.sleep(0.005)
+
+        abort_th = threading.Thread(target=_abort_in_phase2, daemon=True)
+        abort_th.start()
         try:
-            t0 = time.monotonic()
             with self.assertRaises(MicrophoneUnavailableError):
                 rec.start(
                     "avfoundation",
@@ -388,11 +397,13 @@ class TestFfmpegRecorderNonzeroStartup(unittest.TestCase):
                     startup_nonzero_timeout_sec=3.0,
                     has_known_input=True,
                 )
-            elapsed = time.monotonic() - t0
-            self.assertLess(elapsed, 1.5)
+            self.assertTrue(abort_ts, "abort thread did not observe Phase 2 nonzero wait")
+            elapsed = time.monotonic() - abort_ts[0]
+            self.assertLess(elapsed, 2.5)
             self.assertFalse(rec.is_running)
         finally:
-            timer.cancel()
+            abort_stop.set()
+            abort_th.join(timeout=3.0)
             rec.stop(drain_sec=0.0)
 
     def test_passive_mode_zero_wait_measures_deadzone_without_trimming(self) -> None:

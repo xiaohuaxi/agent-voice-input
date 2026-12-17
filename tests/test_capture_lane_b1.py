@@ -831,7 +831,24 @@ class TestCaptureLaneB1(unittest.TestCase):
                 allow_return2 = threading.Event()
                 cancel_saw_commit = threading.Event()
                 toggle3_entering = threading.Event()
+                toggle3_thread_ref: list[threading.Thread | None] = [None]
                 orig_mark_cancelled = CancelToken.mark_cancelled
+                orig_capture_cv = d._capture_cv
+
+                class _ProbingCV:
+                    def __init__(self, inner: threading.Condition) -> None:
+                        self._inner = inner
+
+                    def __enter__(self) -> bool:
+                        if toggle3_thread_ref[0] is not None and threading.current_thread() is toggle3_thread_ref[0]:
+                            toggle3_entering.set()
+                        return self._inner.__enter__()
+
+                    def __exit__(self, *args: Any) -> Any:
+                        return self._inner.__exit__(*args)
+
+                    def __getattr__(self, name: str) -> Any:
+                        return getattr(self._inner, name)
 
                 def _race_start2(*, seq_id: int | None = None, cancel_token: CancelToken | None = None) -> None:
                     del seq_id
@@ -848,9 +865,8 @@ class TestCaptureLaneB1(unittest.TestCase):
                     res = orig_mark_cancelled(tok_self, reason)
                     if not res[0]:
                         cancel_saw_commit.set()
-                        # Wait while STILL holding _capture_cv so toggle3 is actively contending on _capture_cv!
-                        toggle3_entering.wait(timeout=2.0)
-                        time.sleep(0.03)
+                        # Wait while STILL holding _capture_cv until toggle3 reaches _capture_cv.__enter__()!
+                        toggle3_entering.wait(timeout=3.0)
                     return res
 
                 with mock.patch("agent_voice_input.daemon_pipeline.process_wav", return_value=gate_ok):
@@ -872,38 +888,42 @@ class TestCaptureLaneB1(unittest.TestCase):
 
                     cancel2_res: dict[str, Any] = {}
                     toggle3_res: dict[str, Any] = {}
-                    with mock.patch.object(CancelToken, "mark_cancelled", _contending_mark_cancelled):
-                        th_cancel2 = threading.Thread(
-                            target=lambda: cancel2_res.update(d.handle_cancel(silent_hud=True)),
-                            daemon=True,
-                        )
-                        th_cancel2.start()
-                        self.assertTrue(cancel_saw_commit.wait(timeout=2.0))
+                    d._capture_cv = _ProbingCV(orig_capture_cv)  # type: ignore[assignment]
+                    try:
+                        with mock.patch.object(CancelToken, "mark_cancelled", _contending_mark_cancelled):
+                            th_cancel2 = threading.Thread(
+                                target=lambda: cancel2_res.update(d.handle_cancel(silent_hud=True)),
+                                daemon=True,
+                            )
+                            th_cancel2.start()
+                            self.assertTrue(cancel_saw_commit.wait(timeout=2.0))
 
-                        # Launch competing third toggle WHILE cancel2 holds _capture_cv after losing mark_cancelled.
-                        plat._start_hook = None
+                            # Launch competing third toggle WHILE cancel2 holds _capture_cv after losing mark_cancelled.
+                            plat._start_hook = None
 
-                        def _run_toggle3() -> None:
-                            toggle3_entering.set()
-                            toggle3_res.update(d.handle_trigger("toggle", win, silent_hud=True))
+                            def _run_toggle3() -> None:
+                                toggle3_res.update(d.handle_trigger("toggle", win, silent_hud=True))
 
-                        th_toggle3 = threading.Thread(target=_run_toggle3, daemon=True)
-                        th_toggle3.start()
+                            th_toggle3 = threading.Thread(target=_run_toggle3, daemon=True)
+                            toggle3_thread_ref[0] = th_toggle3
+                            th_toggle3.start()
 
-                        with d._capture_cv:
-                            q2_ok = d._capture_cv.wait_for(lambda: len(d._capture_q) >= 2, timeout=3.0)
-                            d._capture_cv.notify()
-                            queued_kinds = [c.kind for c in d._capture_q]
-                        self.assertTrue(q2_ok, f"expected 2 queued capture cmds, got {queued_kinds}")
-                        self.assertEqual(
-                            queued_kinds,
-                            ["cancel", "trigger"],
-                            f"third toggle jumped ahead of cancel! queue={queued_kinds}",
-                        )
-                        allow_return2.set()
-                        th_start2.join(timeout=2.0)
-                        th_cancel2.join(timeout=2.0)
-                        th_toggle3.join(timeout=2.0)
+                            with orig_capture_cv:
+                                q2_ok = orig_capture_cv.wait_for(lambda: len(d._capture_q) >= 2, timeout=3.0)
+                                orig_capture_cv.notify()
+                                queued_kinds = [c.kind for c in d._capture_q]
+                            self.assertTrue(q2_ok, f"expected 2 queued capture cmds, got {queued_kinds}")
+                            self.assertEqual(
+                                queued_kinds,
+                                ["cancel", "trigger"],
+                                f"third toggle jumped ahead of cancel! queue={queued_kinds}",
+                            )
+                            allow_return2.set()
+                            th_start2.join(timeout=3.0)
+                            th_cancel2.join(timeout=3.0)
+                            th_toggle3.join(timeout=3.0)
+                    finally:
+                        d._capture_cv = orig_capture_cv
 
                     self.assertTrue(start2_res.get("ok"), start2_res)
                     seq2 = start2_res["seq_id"]

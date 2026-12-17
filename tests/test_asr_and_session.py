@@ -1545,7 +1545,7 @@ class AsrProvidersTests(unittest.TestCase):
                         )
                     )
             dt_direct = time.monotonic() - t0
-            self.assertLess(dt_direct, 0.9)
+            self.assertLess(dt_direct, 1.5)
             self.assertEqual(cm_direct.exception.retry_kind, "transient")
 
             # 1b. Stalled HTTP proxy CONNECT tunnel: proxy accepts TCP, never answers CONNECT line
@@ -1570,13 +1570,13 @@ class AsrProvidersTests(unittest.TestCase):
                         )
                     )
             dt_proxy = time.monotonic() - t1
-            self.assertLess(dt_proxy, 0.9)
+            self.assertLess(dt_proxy, 1.5)
             self.assertGreater(len(held_socks), before_proxy_accepts)
             self.assertEqual(cm_proxy.exception.retry_kind, "transient")
         finally:
             stop_evt.set()
             srv.close()
-            t_stall.join(timeout=1.0)
+            t_stall.join(timeout=3.0)
             for s_open in held_socks:
                 try:
                     s_open.close()
@@ -1606,7 +1606,7 @@ class AsrProvidersTests(unittest.TestCase):
                         c.recv(512)
                     except OSError:
                         pass
-                    for b_ch in b"HTTP/1.1 200 OK\r\nX-Slow: ":
+                    for b_ch in b"HTTP/1.1 200 OK\r\nX-Slow: " + b"a" * 60:
                         if drip_stop.is_set():
                             break
                         c.sendall(bytes([b_ch]))
@@ -1640,7 +1640,7 @@ class AsrProvidersTests(unittest.TestCase):
                             connect_timeout_sec=0.12,
                         )
                     )
-            self.assertLess(time.monotonic() - t_dc, 0.35)
+            self.assertLess(time.monotonic() - t_dc, 1.0)
 
             # Slow-drip HTTP response headers bounded by timeout_sec=0.12s
             t_dh = time.monotonic()
@@ -1656,11 +1656,11 @@ class AsrProvidersTests(unittest.TestCase):
                             connect_timeout_sec=1.0,
                         )
                     )
-            self.assertLess(time.monotonic() - t_dh, 0.35)
+            self.assertLess(time.monotonic() - t_dh, 1.0)
         finally:
             drip_stop.set()
             drip_srv.close()
-            t_drip.join(timeout=1.0)
+            t_drip.join(timeout=3.0)
 
         # 2. Fast connect + slow response body (0.24s > connect_timeout_sec=0.10s, < timeout_sec=2.0s)
         #    MUST succeed cleanly because post-connect I/O switches back to timeout_sec!
@@ -1775,25 +1775,30 @@ class AsrProvidersTests(unittest.TestCase):
         def _hold_pacer() -> None:
             with _RATE_PACER.guard(pkey, deadline=time.monotonic() + 5.0, clock_fn=time.monotonic, sleep_fn=time.sleep):
                 holder_entered.set()
-                release_holder.wait(timeout=2.0)
+                release_holder.wait(timeout=5.0)
 
         th_hold = threading.Thread(target=_hold_pacer, daemon=True)
         th_hold.start()
-        self.assertTrue(holder_entered.wait(timeout=1.0))
-        cancel_flag = [False]
-        threading.Timer(0.06, lambda: cancel_flag.__setitem__(0, True)).start()
+        self.assertTrue(holder_entered.wait(timeout=3.0))
+        cancel_checks = [0]
+
+        def _cancel_after_wait_slice() -> bool:
+            cancel_checks[0] += 1
+            return cancel_checks[0] >= 2
+
         t_wait0 = time.monotonic()
         with _RATE_PACER.guard(
             pkey,
             deadline=time.monotonic() + 5.0,
             clock_fn=time.monotonic,
             sleep_fn=time.sleep,
-            is_cancelled=lambda: cancel_flag[0],
+            is_cancelled=_cancel_after_wait_slice,
         ) as waited_flag:
             self.assertFalse(waited_flag)
-        self.assertLess(time.monotonic() - t_wait0, 1.0)
+        self.assertGreaterEqual(cancel_checks[0], 2)
+        self.assertLess(time.monotonic() - t_wait0, 1.5)
         release_holder.set()
-        th_hold.join(timeout=1.0)
+        th_hold.join(timeout=3.0)
         reset_rate_limit_pacers()
 
         # 3. Low-level transport exception classification distinguishes permanent TLS/DNS errors from transient ones

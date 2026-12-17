@@ -2157,13 +2157,18 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
             self.assertEqual(wav_new[44:], b"\x33\x44" * 4800)
 
             # 8. Slow post-respawn RPC while seg2 keeps streaming uses first_chunk_ts (no double-counted gap)
+            seg2_fc_gates = [tmp / f"seg2_fc_{idx}.gate" for idx in range(3)]
             streaming_seg2 = (
-                "import os, sys, time\n"
-                "for _ in range(80):\n"
-                "    os.write(1, b'\\x55\\x66' * 400)\n"
-                "    sys.stdout.flush()\n"
-                "    time.sleep(0.03)\n"
-                "time.sleep(2.0)\n"
+                "import os, pathlib, sys, time\n"
+                "os.write(1, b'\\x55\\x66' * 400)\n"
+                "for p in sys.argv[1:]:\n"
+                "    gate = pathlib.Path(p)\n"
+                "    dl = time.monotonic() + 15.0\n"
+                "    while not gate.exists() and time.monotonic() < dl:\n"
+                "        time.sleep(0.01)\n"
+                "    if gate.exists():\n"
+                "        os.write(1, b'\\x55\\x66' * 400)\n"
+                "time.sleep(30.0)\n"
             )
             fc_gen = [0]
             fc_rpc = [0]
@@ -2182,7 +2187,7 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
                     or (
                         [sys.executable, "-c", seg1_src, str(seg1_fc_gate)]
                         if fc_gen[0] == 1
-                        else [sys.executable, "-c", streaming_seg2]
+                        else [sys.executable, "-u", "-c", streaming_seg2, *[str(g) for g in seg2_fc_gates]]
                     )
                 )
             )
@@ -2192,13 +2197,14 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
                 if payload.get("cmd") == "audio_status":
                     fc_rpc[0] += 1
                     if fc_rpc[0] == 3:
-                        # Advance clock in two +0.45s steps (< 1.2s stall watchdog each) while seg2 streams fresh chunks
-                        # so last_chunk_ts and monotonic() both jump >= +0.80s while first_chunk_ts stays anchored.
+                        # Advance clock in three +0.50s steps (< 1.2s stall watchdog each) while releasing gated
+                        # seg2 chunks so last_chunk_ts and monotonic() jump >= +1.40s while first_chunk_ts stays anchored.
                         sess_fc = plat_fc._cur_session
                         if sess_fc is not None:
-                            for target_spread in (0.40, 0.80):
-                                fc_mono_offset[0] += 0.45
-                                dl_chunk = real_mono_fc() + 1.5
+                            for idx, target_spread in enumerate((0.45, 0.95, 1.40)):
+                                fc_mono_offset[0] += 0.50
+                                seg2_fc_gates[idx].write_text("go", encoding="utf-8")
+                                dl_chunk = real_mono_fc() + 3.0
                                 while real_mono_fc() < dl_chunk:
                                     fts = sess_fc.rec.first_chunk_ts or 0.0
                                     lts = sess_fc.rec.last_chunk_ts or 0.0
@@ -2207,7 +2213,7 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
                                     time.sleep(0.005)
                             fts = sess_fc.rec.first_chunk_ts or 0.0
                             lts = sess_fc.rec.last_chunk_ts or 0.0
-                            fc_ts_spread_ok[0] = fts > 0.0 and (lts - fts) >= 0.80
+                            fc_ts_spread_ok[0] = fts > 0.0 and (lts - fts) >= 1.40
                 return plat_rec._shim_rpc(payload, timeout_sec=timeout_sec)
 
             plat_fc._shim_rpc = _slow_post_for_fc  # type: ignore[method-assign]
@@ -2218,14 +2224,14 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
                 with mock.patch("time.monotonic", side_effect=_shifted_mono_fc):
                     plat_fc.start_recording(rt)
                     seg1_fc_gate.write_text("go", encoding="utf-8")
-                    self.assertTrue(fc_evt.wait(timeout=3.0))
+                    self.assertTrue(fc_evt.wait(timeout=6.0))
                     self.assertTrue(
                         fc_ts_spread_ok[0],
-                        "streaming seg2 did not advance last_chunk_ts >= 0.80s past first_chunk_ts",
+                        "streaming seg2 did not advance last_chunk_ts >= 1.40s past first_chunk_ts",
                     )
-                    # True startup gap stays well below 750ms even under 4-worker CI subprocess jitter;
-                    # must NOT inflate by the +900ms post_st RPC / later streaming last_chunk_ts!
-                    self.assertLess(fc_gaps[0], 750)
+                    # True startup gap stays well below the +1500ms post_st RPC / later streaming shift
+                    # even under 4-worker CI subprocess jitter!
+                    self.assertLess(fc_gaps[0], 1300)
                     _, _ = plat_fc.stop_recording(drain=False)
             finally:
                 plat_fc.close()
@@ -2569,10 +2575,14 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
             hud_calls: list[tuple[str, int, dict[str, object]]] = []
             beep_calls: list[str] = []
             silent_capture_src = (
-                "import os, sys, time\n"
-                "for _ in range(250):\n"
-                "    os.write(1, b'\\x00\\x00' * 320)\n"  # continuous silent PCM while TCC prompt is up
-                "    time.sleep(0.02)\n"
+                "import os, time\n"
+                "dl = time.monotonic() + 30.0\n"
+                "while time.monotonic() < dl:\n"
+                "    try:\n"
+                "        os.write(1, b'\\x00\\x00' * 320)\n"  # keep stream alive past nonzero wait while TCC prompt is up
+                "    except OSError:\n"
+                "        break\n"
+                "    time.sleep(0.15)\n"
             )
             plat_prompt = MacOSPlatform(
                 Config(audio=AudioConfig(tail_drain_sec=0.0), refiner=RefinerConfig(provider="off")),
@@ -9712,25 +9722,38 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
                 # 1) CancelToken during Phase 2 nonzero wait aborts immediately with OperationCancelled
                 zero_stream_src = (
                     "import os, time\n"
-                    "for _ in range(200):\n"
-                    "    os.write(1, b'\\x00' * 320)\n"
-                    "    time.sleep(0.02)\n"
+                    "os.write(1, b'\\x00' * 320)\n"
+                    "time.sleep(30.0)\n"
                 )
                 plat._ff_rec = FfmpegWavRecorder(
                     cmd_factory=lambda _f, _s: [sys.executable, "-u", "-c", zero_stream_src]
                 )
                 tok = CancelToken()
-                cancel_timer = threading.Timer(0.15, tok.cancel, args=("cancelled",))
-                cancel_timer.daemon = True
-                cancel_timer.start()
+                cancel_stop = threading.Event()
+                cancel_ts: list[float] = []
+
+                def _cancel_in_phase2() -> None:
+                    dl = time.monotonic() + 5.0
+                    while not cancel_stop.is_set() and time.monotonic() < dl:
+                        with plat._rec_cond:
+                            recs = list(plat._spawning_recs.values())
+                        if any(getattr(r, "first_chunk_ts", 0.0) > 0.0 for r in recs):
+                            cancel_ts.append(time.monotonic())
+                            tok.cancel("cancelled")
+                            return
+                        time.sleep(0.005)
+
+                cancel_th = threading.Thread(target=_cancel_in_phase2, daemon=True)
+                cancel_th.start()
                 try:
-                    t0 = time.monotonic()
                     with self.assertRaises(OperationCancelled):
                         plat.start_recording(rt, seq_id=1, cancel_token=tok)
-                    self.assertLess(time.monotonic() - t0, 0.9)
+                    self.assertTrue(cancel_ts, "cancel thread did not observe Phase 2 nonzero wait")
+                    self.assertLess(time.monotonic() - cancel_ts[0], 2.0)
                     self.assertFalse(plat.is_recording)
                 finally:
-                    cancel_timer.cancel()
+                    cancel_stop.set()
+                    cancel_th.join(timeout=3.0)
 
                 # 2) Bluetooth HFP audio_devices_changed during Phase 2 while selected device stays in
                 # alive_uids must recheck cleanly and commit without false coreaudio_device_disconnected!

@@ -977,7 +977,9 @@ class TestResolveCodexCliStatus(unittest.TestCase):
             self.assertEqual(st_tmo["state"], "error")
             self.assertIn("timed out", st_tmo["reason"])
             hang_pid = int(_read_log(log_path)[-1]["pid"])  # type: ignore[arg-type]
-            time.sleep(0.05)
+            pg_deadline = time.monotonic() + 3.0
+            while is_process_group_alive(hang_pid) and time.monotonic() < pg_deadline:
+                time.sleep(0.01)
             self.assertFalse(is_process_group_alive(hang_pid))
 
             # 6. FileNotFoundError when codex_bin kwarg points to nonexistent path

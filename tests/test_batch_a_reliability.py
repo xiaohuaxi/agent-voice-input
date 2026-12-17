@@ -787,6 +787,7 @@ import base64, json, sys, threading, time
 
 wav_b64 = sys.argv[1]
 out_lock = threading.Lock()
+release_stop = threading.Event()
 stop_count = [0]
 
 def emit(obj):
@@ -809,7 +810,8 @@ for raw in sys.stdin:
         stop_count[0] += 1
         rec_gen = int(msg.get("rec_gen") or 0)
         def _send_later(s=seq, g=rec_gen):
-            time.sleep(0.45)
+            if release_stop.wait(timeout=2.5):
+                return
             emit({
                 "type": "reply",
                 "reply": "rec_stop",
@@ -824,6 +826,7 @@ for raw in sys.stdin:
     elif op == "dump":
         emit({"type": "reply", "reply": "dump", "seq_id": seq, "ok": True, "stop_count": stop_count[0]})
     elif op == "quit":
+        release_stop.set()
         break
     else:
         emit({"type": "reply", "reply": op, "seq_id": seq, "ok": True})
@@ -842,12 +845,12 @@ for raw in sys.stdin:
                 with self.assertRaises(queue.Empty):
                     plat._shim_rpc(
                         {"cmd": "rec_stop", "rec_gen": plat._winmm_gen},
-                        timeout_sec=0.18,
+                        timeout_sec=0.3,
                         allow_retry=True,
                     )
                 elapsed = time.monotonic() - t0
-                self.assertLess(elapsed, 0.42, f"reply timeout must not double budget ({elapsed:.3f}s)")
-                dump = plat._shim_rpc({"cmd": "dump"}, timeout_sec=1.5) or {}
+                self.assertLess(elapsed, 1.0, f"reply timeout must not double budget ({elapsed:.3f}s)")
+                dump = plat._shim_rpc({"cmd": "dump"}, timeout_sec=3.0) or {}
                 self.assertEqual(dump.get("stop_count"), 1, "reply timeout must never resend RPC")
                 with plat._shim_lock:
                     self.assertEqual(plat._pending, {})

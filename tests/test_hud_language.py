@@ -1386,7 +1386,16 @@ class HudLanguageConfigAndResolutionTests(unittest.TestCase):
                 cmd_factory=lambda _f, _s: [
                     sys.executable,
                     "-c",
-                    f"import os, time\nfor _ in range(6):\n os.write(1, {speech_chunk!r})\n time.sleep(0.05)\n",
+                    (
+                        "import os, time\n"
+                        "dl = time.monotonic() + 10.0\n"
+                        "while time.monotonic() < dl:\n"
+                        "    try:\n"
+                        f"        os.write(1, {speech_chunk!r})\n"
+                        "    except OSError:\n"
+                        "        break\n"
+                        "    time.sleep(0.05)\n"
+                    ),
                 ]
             )
             try:
@@ -1422,7 +1431,7 @@ class HudLanguageConfigAndResolutionTests(unittest.TestCase):
                 t_rpc = threading.Thread(target=_hammer_rpc)
                 t_rpc.start()
                 plat.start_recording(tmp_dir)
-                dl_stream = time.monotonic() + 3.0
+                dl_stream = time.monotonic() + 5.0
                 while time.monotonic() < dl_stream:
                     if log_path.exists():
                         try:
@@ -1437,7 +1446,7 @@ class HudLanguageConfigAndResolutionTests(unittest.TestCase):
                         if len(cur_lvls) >= 5 and any(0.65 < m["level"] < 0.95 for m in cur_lvls[3:]):
                             break
                     time.sleep(0.01)
-                t_rpc.join(timeout=3.0)
+                t_rpc.join(timeout=5.0)
                 self.assertEqual(rpc_errors, [])
                 wav_mac, src_mac = plat.stop_recording(drain=False)
                 self.assertEqual(src_mac, "avfoundation")
@@ -1489,14 +1498,23 @@ class HudLanguageConfigAndResolutionTests(unittest.TestCase):
                 cmd_factory=lambda _f, _s: [
                     sys.executable,
                     "-c",
-                    f"import os, time\nfor _ in range(5):\n os.write(1, {speech_chunk!r})\n time.sleep(0.05)\n",
+                    (
+                        "import os, time\n"
+                        "dl = time.monotonic() + 10.0\n"
+                        "while time.monotonic() < dl:\n"
+                        "    try:\n"
+                        f"        os.write(1, {speech_chunk!r})\n"
+                        "    except OSError:\n"
+                        "        break\n"
+                        "    time.sleep(0.05)\n"
+                    ),
                 ]
             )
             try:
                 wplat.start_event_listener(lambda _e: None)
                 wplat.hud("recording")
                 wplat.start_recording(tmp_dir)
-                dl_wsl = time.monotonic() + 3.0
+                dl_wsl = time.monotonic() + 5.0
                 while time.monotonic() < dl_wsl:
                     if wsl_log.exists():
                         try:
