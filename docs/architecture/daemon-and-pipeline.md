@@ -12,7 +12,7 @@ Execution model for `daemon.py`, `daemon_pipeline.py`, `deferred_paste.py`, `aud
 ### State Machine (`VoiceInputDaemon`)
 ```text
 _capture_phase:   idle ---> starting ---> live ---> stopping ---> idle
-                             | (0.45s macOS mic / 1.2s default or loopback -> "Starting microphone...")
+                             | (1.0s macOS mic / 1.2s default or loopback -> "Starting microphone...")
                              +-> zero-I/O fast-cancel -> idle
 
 self.state (derived deterministically in _recompute_state_locked):

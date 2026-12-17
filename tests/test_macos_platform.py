@@ -9678,8 +9678,8 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
         )
 
         self.assertEqual(MACOS_STARTUP_NONZERO_TIMEOUT_SEC, 1.2)
-        self.assertEqual(MACOS_STARTUP_HUD_DELAY_SEC, 0.45)
-        self.assertEqual(MacOSPlatform.startup_hud_delay_sec, 0.45)
+        self.assertEqual(MACOS_STARTUP_HUD_DELAY_SEC, 1.0)
+        self.assertEqual(MacOSPlatform.startup_hud_delay_sec, 1.0)
 
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)

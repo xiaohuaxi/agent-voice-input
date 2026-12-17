@@ -78,7 +78,7 @@ MAC_SHIM_COMPILE_TIMEOUT_SEC: int = 180
 MAC_SHIM_SELF_CHECK_TIMEOUT_SEC: float = 15.0
 MACOS_FFMPEG_STARTUP_TIMEOUT_SEC: float = 6.0
 MACOS_STARTUP_NONZERO_TIMEOUT_SEC: float = 1.2
-MACOS_STARTUP_HUD_DELAY_SEC: float = 0.45
+MACOS_STARTUP_HUD_DELAY_SEC: float = 1.0
 MACOS_REC_BUSY_WAIT_TIMEOUT_SEC: float = 7.0
 # Shared ceiling for one get_foreground_window() probe chain (strictly < 4.0s daemon origin timeout).
 MACOS_FG_PROBE_BUDGET_SEC: float = 3.7

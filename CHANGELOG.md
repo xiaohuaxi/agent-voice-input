@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- **Raised macOS non-loopback transition HUD delay (`MACOS_STARTUP_HUD_DELAY_SEC`) from `0.45s` to `1.0s`**: Eliminated routine "Starting microphone…" HUD flicker during ~625 ms Bluetooth HFP cold-connect startups while preserving the `1.2s` global default for loopback and other platforms.
+
 ## [0.26.1] - 2026-12-17
 
 ### Changed

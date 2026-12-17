@@ -429,8 +429,8 @@ class TestDiagnoseStartupFields(unittest.TestCase):
             rt.mkdir()
             cfg = Config(refiner=RefinerConfig(provider="off"))
             self.assertEqual(VoiceInputDaemon._STARTUP_HUD_DELAY_SEC, 1.2)
-            self.assertEqual(MACOS_STARTUP_HUD_DELAY_SEC, 0.45)
-            self.assertEqual(MacOSPlatform.startup_hud_delay_sec, 0.45)
+            self.assertEqual(MACOS_STARTUP_HUD_DELAY_SEC, 1.0)
+            self.assertEqual(MacOSPlatform.startup_hud_delay_sec, 1.0)
 
             mac_plat = _FakeStartupPlatform(
                 wav_bytes=_voiced_wav(400),
@@ -457,7 +457,7 @@ class TestDiagnoseStartupFields(unittest.TestCase):
                 tracker=SessionTracker(home_dir=Path(td), env={"HOME": td}, runtime_dir=rt, proc_root=Path(td) / "np"),
             )
             try:
-                self.assertAlmostEqual(d_mac._effective_startup_hud_delay_sec(loopback=False), 0.45)
+                self.assertAlmostEqual(d_mac._effective_startup_hud_delay_sec(loopback=False), 1.0)
                 self.assertAlmostEqual(d_mac._effective_startup_hud_delay_sec(loopback=True), 1.2)
                 self.assertAlmostEqual(d_lin._effective_startup_hud_delay_sec(loopback=False), 1.2)
                 self.assertAlmostEqual(d_lin._effective_startup_hud_delay_sec(loopback=True), 1.2)
