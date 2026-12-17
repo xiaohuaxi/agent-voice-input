@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.26.2] - 2026-12-17
+
 ### Changed
 - **Raised macOS non-loopback transition HUD delay (`MACOS_STARTUP_HUD_DELAY_SEC`) from `0.45s` to `1.0s`**: Eliminated routine "Starting microphone…" HUD flicker during ~625 ms Bluetooth HFP cold-connect startups while preserving the `1.2s` global default for loopback and other platforms.
 
@@ -465,7 +467,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 - **Initial WSL2 release**: Two-stage context-aware voice input daemon and CLI for coding agents (**Codex**, **Claude Code**, **AGY**) on Windows + WSL2, featuring native `win_shim.ps1` WASAPI capture, global hotkey & HUD bridge, active terminal session discovery, `ffmpeg` loudness normalization with local silence gating, and safe paste without auto-pressing `Enter`.
 
-[Unreleased]: https://github.com/xiaohuaxi/agent-voice-input/compare/v0.26.1...HEAD
+[Unreleased]: https://github.com/xiaohuaxi/agent-voice-input/compare/v0.26.2...HEAD
+[0.26.2]: https://github.com/xiaohuaxi/agent-voice-input/compare/v0.26.1...v0.26.2
 [0.26.1]: https://github.com/xiaohuaxi/agent-voice-input/compare/v0.26.0...v0.26.1
 [0.26.0]: https://github.com/xiaohuaxi/agent-voice-input/compare/v0.25.0...v0.26.0
 [0.25.0]: https://github.com/xiaohuaxi/agent-voice-input/compare/v0.24.0...v0.25.0
