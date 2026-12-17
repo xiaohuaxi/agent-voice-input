@@ -1,16 +1,17 @@
 ---
 name: voice-eval
-description: 在本机真实长会话或合成样本上实测语音输入精修器（Refiner）、运行零打扰全链路系统自检与双端路由回归矩阵、按历史会话快照做存量录音 A/B 回放评测，或只读诊断本机守护进程近期口述变慢、降级与缓存未命中问题。改动 ASR、精修提示词、上下文分块、缓存复用、会话路由、桌面端绑定、渠道实现或守护进程投递管线需做实机基准、双端回归或桌面 GUI 端到端验收，或需对比历史录音回放、排查实机口述延迟与润色异常时加载；日常纯离线单元测试、热键或 HUD 界面样式调整及常规文档修改不加载。
+description: 在本机真实长会话或合成样本上实测语音输入精修器（Refiner）、运行零打扰全链路系统自检与双端路由回归矩阵、按历史会话快照做存量录音回放与精修提示词/模型/渠道 A/B 消融留出集评测，或只读诊断本机守护进程近期口述变慢、降级与缓存未命中问题。改动 ASR、精修提示词、模型或渠道实现、上下文分块、缓存复用、会话路由、桌面端绑定或守护进程投递管线，需做实机基准、跨渠道或提示词消融与留出集盲评、双端回归、桌面 GUI 端到端验收、历史录音回放对比或排查实机延迟与润色异常时加载；日常纯离线单元测试、热键或 HUD 界面样式调整及常规文档修改不加载。
 ---
 
 # 语音链路实测、全链路自检与线上诊断（voice-eval）
 
-覆盖五类本机实证验证与诊断任务：
+覆盖六类本机实证验证与诊断任务：
 1. 真实长会话精修基准（`scripts/bench_refiner.py`）：改动 Stage 2 精修器、提示词、`<session_reference_log>` 分块或前缀缓存机制后，用本机真实长会话（或 `--synthetic` 合成会话）跑连续多轮冷/热基准。
 2. 零打扰全链路系统自检（`scripts/e2e_system.py`）：触及音频管线、守护进程排队取消或终端落字改动后，在不触碰桌面热键、HUD、剪贴板与主守护进程的前提下，自动跑通「真实人声 WAV → 真 ASR → 真多块上下文 → 真无状态精修 → 真 `VoiceInputDaemon` 连续入队与按序落字 → 隔离 `tmux` 粘贴读回 → 本地诊断日志与故障恢复」全链路。
 3. 本机运行期只读诊断（`scripts/diagnose_live.py`）：用户反馈近期口述变慢、缓存未命中、专有名词未修对或偶发降级时，本地只读汇总分段耗时、缓存命中与会话匹配线索。
 4. 存量真实录音按时间点 A/B 回放评测（`scripts/eval_recordings.py`）：将已归档录音对齐当时的历史会话快照（`--manifest-from` 锁定同批样本、`--asr-from` 冻结 Stage 1 初稿以隔离转写波动纯测 Stage 2、`--compare` 生成配对对照），结果与逐条 diff 以 `0600` 写入 `${XDG_CACHE_HOME:-~/.cache}/agent-voice-input/eval-runs/`（或 `--eval-dir`）。
 5. 双端对称路由回归与真机桌面端验收（`scripts/regress_matrix.py`）：跨 macOS 与 WSL2 统一验证离线全路由矩阵（Layer A，默认启用、零费用）、本机运行中守护进程 `control.sock` 探活与可选实机落字（Layer B，`--live-daemon` / `--deliver-live`），以及本机已装 CLI 与桌面端存储只读兼容性抽检（Layer C，`--probe-real-clis`）。
+6. 精修提示词 / 模型 / 渠道 A/B 消融与留出集盲评（按需读 `references/refiner-ablation-eval.md`）：评估提示词、协议层上下文装配、长会话线程策略或模型/渠道质量时，按两阶段漏斗、零重叠时间截点重放与跨家族匿名盲评做对照。
 
 运行前提：调用在线渠道的步骤需对应云端凭据与网络（`bench_refiner.py` 默认仅调精修渠道，附加 `--wav` 时串跑 ASR；`e2e_system.py` 需所选 ASR 渠道凭据，启用独立 Stage 2 精修时还需对应精修凭据，并依赖本地 `ffmpeg`、`tmux`，纯非 WSL Linux 无系统内置 TTS 时传 `--wav` 指定测试音频；`eval_recordings.py` 传 `--asr-from` 可免重跑 ASR，传 `--compare` 无需联网或云端凭据但会在评测目录写入或覆盖 `0600` 的 `diff_*.md`；`regress_matrix.py` 的 Layer A 与 Layer C 纯本地零联网零费用，Layer B 需本机守护进程在线，且未设 `--skip-selftest-wav` 时需云端凭据与本地 TTS 或 `--wav`；`diagnose_live.py` 纯本地只读、无需联网或云端凭据）。使用 ChatGPT OAuth 订阅时，隔离两阶段 `e2e_system.py` 会直接阻断且 `bench_refiner.py --wav` 会跳过该渠道（避免复制可轮换 `refresh_token` 或静默滑向付费 API Key）；如需测其他渠道，可改用对应 `--config` 或 `bench_refiner.py --providers`。当前环境缺少所需凭据或宿主工具时，先完成可运行的离线检查并在交付说明中注明未验环节。
 
@@ -129,6 +130,19 @@ python3 .agents/skills/voice-eval/scripts/regress_matrix.py \
 - Layer A（默认启用，可用 `--no-matrix` 跳过）：在隔离 `0700` 临时 `HOME` 与 `runtime_dir` 拉起真实无头 `VoiceInputDaemon`，经真实 `control.sock` 的 `probe_route` 与仓库 `bin/agent-voice-input session-hook --cli claude|agy --quiet` 验证 Codex / Claude Code（含 `2.1.330` 超大 `attachment` 字节预过滤）/ AGY 新旧会话与跨 CLI `prior_session` 继承、空 shell 零串台，以及同时覆盖 macOS 与 Windows 窗口特征的 Antigravity 2.0 WAL DB、ChatGPT/Codex 统一桌面端本地仓升格与云端否决、Claude 桌面版 / 微信 / 浏览器（`general_gui`）、VS Code / Cursor（`coding_gui`）与 SSH 远端防串台（`putty.exe`、`[@remote]`、`[SSH: devbox]`）。
 - Layer B（`--live-daemon`，可选 `--runtime-dir`、`--wav`、`--allow-drift`、`--skip-selftest-wav`、`--deliver-live`、`--expect-app`、`--delay-sec`、`--show-text`）：不重启也不干扰主守护进程，校验 `status`（`ok`、`shim_ok`、`code_drift`）、虚拟与真机焦点 `probe_route` 以及 `selftest_wav(no_diag=True)`（核对 `diag.jsonl` 零行数增长与 `asr_ms`/`refine_ms`/`reasoning_tokens`/`routing`）；开启 `--deliver-live` 时强烈建议配 `--expect-app` 锁定预期前台应用，等待 `--delay-sec` 后若前台漂移则直接中止不触发粘贴。
 - Layer C（`--probe-real-clis`）：纯只读抽检本机 `~/.codex/sessions`、`~/.claude/projects`、`~/.gemini/antigravity-cli/brain` 最新各 1 条非 subagent 根会话解析兼容性，并以 `mode=ro` 校验 `~/.gemini/antigravity/conversation_summaries.db` 与 `~/.codex/sqlite/codex.db` 表结构与可查性（未安装对应工具时标 `SKIP`，仅输出纯数值）。
+
+## 场景 6：精修提示词 / 模型 / 渠道 A/B 消融与留出集评测
+
+适用时机：评估精修提示词、协议层上下文装配、长会话线程策略或候选模型/渠道质量，仅靠 `bench_refiner.py` 探针或少量录音回放不足以定案时采用。动手前先读 `references/refiner-ablation-eval.md`（日常跑场景 1–5 不加载）。
+
+主干原则：
+- 两阶段漏斗与冻结初稿：先用高风险样本快速筛选，再在零重叠多会话留出集上按统一时间截点重放；冻结真实非空、未经精修的 Stage 1 初稿纯测 Stage 2 差异。
+- 跨家族匿名盲评：至少两家跨家族独立只读评委，输入脱敏后随机置乱标签分片评判；隔离开发/文风规则并保留只读与防注入护栏，按「语义保真优先 → 口语与改口清理次之 → 字面微瑕从轻」裁决。
+- 隔离核验与稳健统计：结合工程指标与样本/独立簇级检验及采样波动核查；`agent` 与 `general` 分模式验、不跨家族盲目叠补丁，依赖底层前提能力位的外围策略同步验证缺失能力位时的安全回退。
+
+隐私与无污染红线：
+- 红线：历史归档、会话快照、盲评包与实验报告仅落仓外临时目录（`0700`/`0600`），严禁写入版本库或常规诊断日志。
+- 红线：只读读取宿主机归档与会话，不干扰守护进程，不改写本机守护进程状态、配置、归档与个人历史（含 `diag.jsonl`、`general/history.json`）；官方 OAuth 正常令牌轮换写回认证存储属预期行为，要求宿主完全只读时跳过可轮换凭据渠道，严禁复制可轮换凭据、触碰 `~/.codex/auth.json`、`chatgpt.com/backend-api/*` 或开启 Fast 模式。
 
 ## 桌面 GUI 真·端到端验收清单（Computer Use / 人工共用）
 
