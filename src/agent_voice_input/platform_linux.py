@@ -12,6 +12,7 @@ import array
 import contextlib
 import ctypes
 from dataclasses import replace
+import logging
 import math
 import os
 from pathlib import Path
@@ -104,8 +105,11 @@ LINUX_EXPLICIT_TMUX_PROBE_CAP_SEC: float = 0.3
 
 X11_CLIPBOARD_MAX_PNG_BYTES: int = 16 * 1024 * 1024
 X11_CLIPBOARD_MAX_TEXT_BYTES: int = 1 * 1024 * 1024
-X11_PASTE_SETTLE_SEC: float = 0.15
-X11_RESTORE_MIN_REMAINING_SEC: float = 0.5
+# Unified 1.2s async clipboard restore window (matches macOS/WSL2 native shims).
+X11_CLIP_RESTORE_DELAY_SEC: float = 1.2
+X11_PASTE_SETTLE_SEC: float = X11_CLIP_RESTORE_DELAY_SEC
+
+logger = logging.getLogger(__name__)
 
 HUD_GDBUS_TIMEOUT_SEC: float = 0.8
 HUD_CLOSE_TIMEOUT_SEC: float = 0.5
@@ -906,6 +910,22 @@ class LinuxPlatform:
         self._hud_last_send_ts: float = 0.0
         self._hud_backoff_sec: float = 0.0
         self._hud_backoff_until: float = 0.0
+
+        # Delivery & X11 async clipboard restore state (never hold _clip_restore_cv across xclip I/O)
+        self.clipboard_paste_settle_sec: float = (
+            X11_CLIP_RESTORE_DELAY_SEC if self.session.kind == "x11" else 0.0
+        )
+        self.async_clipboard_restore_sec: float = 0.0
+        self._last_clipboard_paste_mono: float = 0.0
+        self._clip_restore_cv = threading.Condition()
+        self._clip_restore_gen: int = 0
+        self._clip_restore_timer: threading.Timer | None = None
+        self._clip_restore_retired_timers: set[threading.Timer] = set()
+        self._clip_restore_pending: bool = False
+        self._clip_restore_inflight: bool = False
+        self._clip_restore_xclip_bin: str = ""
+        self._clip_restore_text_bytes: bytes = b""
+        self._clip_restore_backup: tuple[str, bytes] | None = None
 
         # Beep single-slot non-blocking guard
         self._beep_lock = threading.Lock()
@@ -1953,9 +1973,277 @@ class LinuxPlatform:
             )
         return False
 
+    def _wait_x11_restore_inflight_locked(self, eff_dl: float) -> bool:
+        while self._clip_restore_inflight:
+            rem = eff_dl - time.monotonic()
+            if rem <= 0.0:
+                return False
+            self._clip_restore_cv.wait(timeout=rem)
+        return True
+
+    def _wait_x11_restore_inflight(
+        self, *, deadline: float | None = None, cap_sec: float = 0.8
+    ) -> bool:
+        """Wait for any in-flight async X11 clipboard restore to finish (bounded by deadline/cap)."""
+        eff_dl = time.monotonic() + max(0.05, float(cap_sec))
+        if deadline is not None:
+            eff_dl = min(eff_dl, deadline)
+        with self._clip_restore_cv:
+            return self._wait_x11_restore_inflight_locked(eff_dl)
+
+    def _snapshot_pending_x11_restore(
+        self, *, deadline: float | None = None, cap_sec: float = 0.8
+    ) -> tuple[int, bytes, tuple[str, bytes]] | None:
+        """Wait for in-flight restore, then return pending (gen, speech_bytes, backup) if still armed."""
+        eff_dl = time.monotonic() + max(0.05, float(cap_sec))
+        if deadline is not None:
+            eff_dl = min(eff_dl, deadline)
+        with self._clip_restore_cv:
+            if not self._wait_x11_restore_inflight_locked(eff_dl):
+                return None
+            if self._clip_restore_pending and self._clip_restore_backup is not None:
+                return (
+                    self._clip_restore_gen,
+                    self._clip_restore_text_bytes,
+                    self._clip_restore_backup,
+                )
+            return None
+
+    def _cancel_pending_x11_restore(
+        self,
+        *,
+        wait_inflight: bool = True,
+        deadline: float | None = None,
+        cap_sec: float = 0.8,
+        expected_reuse_gen: int | None = None,
+    ) -> tuple[bool, bool]:
+        """Cancel any armed X11 restore timer, clear pending state, and wait for in-flight restore.
+
+        Returns ``(settled, reuse_valid)`` where ``settled`` is True when no in-flight restore
+        remains active and ``reuse_valid`` is True when ``expected_reuse_gen`` matched the still-
+        pending generation at cancellation time.
+        """
+        with self._clip_restore_cv:
+            reuse_valid = (
+                expected_reuse_gen is not None
+                and self._clip_restore_pending
+                and self._clip_restore_gen == expected_reuse_gen
+            )
+            self._clip_restore_gen += 1
+            timer = self._clip_restore_timer
+            self._clip_restore_timer = None
+            self._clip_restore_retired_timers = {
+                t for t in self._clip_restore_retired_timers if t.is_alive()
+            }
+            if timer is not None:
+                self._clip_restore_retired_timers.add(timer)
+            self._clip_restore_pending = False
+            self._clip_restore_xclip_bin = ""
+            self._clip_restore_text_bytes = b""
+            self._clip_restore_backup = None
+            self._last_clipboard_paste_mono = 0.0
+            self.async_clipboard_restore_sec = 0.0
+        if timer is not None:
+            timer.cancel()
+        settled = True
+        if wait_inflight:
+            settled = self._wait_x11_restore_inflight(deadline=deadline, cap_sec=cap_sec)
+        return settled, reuse_valid
+
+    def _execute_x11_restore_snapshot(
+        self,
+        xclip_bin: str,
+        text_bytes: bytes,
+        backup: tuple[str, bytes],
+        *,
+        deadline: float | None = None,
+        expected_gen: int | None = None,
+    ) -> None:
+        """Restore X11 clipboard backup only when current UTF8_STRING still matches speech bytes."""
+        read_to = _step_timeout(0.25, deadline)
+        if read_to is None:
+            return
+        cur_bytes = _read_x11_clipboard_bytes(
+            xclip_bin,
+            "UTF8_STRING",
+            env=self.env,
+            timeout_sec=read_to,
+            max_bytes=max(len(text_bytes) + 64, 4096),
+        )
+        if cur_bytes != text_bytes:
+            return
+        if expected_gen is not None:
+            with self._clip_restore_cv:
+                if self._clip_restore_gen != expected_gen:
+                    return
+        bk_target, bk_bytes = backup
+        write_dl = time.monotonic() + 0.35
+        if deadline is not None:
+            write_dl = min(write_dl, deadline)
+        self._write_x11_clipboard_bytes(
+            bk_bytes,
+            target=bk_target,
+            deadline=write_dl,
+            cap_sec=0.35,
+        )
+
+    def _run_x11_restore_timer(self, my_gen: int) -> None:
+        snap: tuple[str, bytes, tuple[str, bytes]] | None = None
+        with self._clip_restore_cv:
+            if (
+                self._closed
+                or not self._clip_restore_pending
+                or self._clip_restore_gen != my_gen
+                or self._clip_restore_backup is None
+            ):
+                return
+            snap = (
+                self._clip_restore_xclip_bin,
+                self._clip_restore_text_bytes,
+                self._clip_restore_backup,
+            )
+            self._clip_restore_pending = False
+            self._clip_restore_inflight = True
+            self._clip_restore_xclip_bin = ""
+            self._clip_restore_text_bytes = b""
+            self._clip_restore_backup = None
+
+        try:
+            self._execute_x11_restore_snapshot(*snap, expected_gen=my_gen)
+        except Exception as exc:
+            logger.debug("X11 async clipboard restore failed: %s", exc)
+        finally:
+            with self._clip_restore_cv:
+                self._clip_restore_inflight = False
+                self._clip_restore_cv.notify_all()
+
+    def _arm_x11_clipboard_restore(
+        self,
+        *,
+        xclip_bin: str,
+        text_bytes: bytes,
+        backup: tuple[str, bytes],
+    ) -> None:
+        delay_sec = max(0.0, float(X11_CLIP_RESTORE_DELAY_SEC))
+        old_timer: threading.Timer | None = None
+        with self._clip_restore_cv:
+            if self._closed:
+                self._last_clipboard_paste_mono = 0.0
+                self.async_clipboard_restore_sec = 0.0
+                return
+            self._clip_restore_gen += 1
+            my_gen = self._clip_restore_gen
+            old_timer = self._clip_restore_timer
+            self._clip_restore_retired_timers = {
+                t for t in self._clip_restore_retired_timers if t.is_alive()
+            }
+            if old_timer is not None:
+                self._clip_restore_retired_timers.add(old_timer)
+            tmr = threading.Timer(delay_sec, self._run_x11_restore_timer, args=(my_gen,))
+            tmr.daemon = True
+            tmr.name = "avi-linux-x11-clip-restore"
+            self._clip_restore_timer = tmr
+            self._clip_restore_pending = True
+            self._clip_restore_xclip_bin = xclip_bin
+            self._clip_restore_text_bytes = text_bytes
+            self._clip_restore_backup = backup
+            self._last_clipboard_paste_mono = time.monotonic()
+            self.async_clipboard_restore_sec = delay_sec
+            try:
+                tmr.start()
+            except Exception as exc:
+                logger.debug("Failed to start X11 clipboard restore timer: %s", exc)
+                self._clip_restore_timer = None
+                self._clip_restore_pending = False
+                self._clip_restore_xclip_bin = ""
+                self._clip_restore_text_bytes = b""
+                self._clip_restore_backup = None
+                self._last_clipboard_paste_mono = 0.0
+                self.async_clipboard_restore_sec = 0.0
+        if old_timer is not None:
+            old_timer.cancel()
+
+    def _close_x11_clipboard_restore(self, *, deadline: float | None = None) -> None:
+        flush_snap: tuple[str, bytes, tuple[str, bytes]] | None = None
+        timers_to_join: list[threading.Timer] = []
+        with self._clip_restore_cv:
+            self._closed = True
+            self._last_clipboard_paste_mono = 0.0
+            self.async_clipboard_restore_sec = 0.0
+            active_timer = self._clip_restore_timer
+            self._clip_restore_timer = None
+            if active_timer is not None:
+                timers_to_join.append(active_timer)
+            if self._clip_restore_retired_timers:
+                timers_to_join.extend(self._clip_restore_retired_timers)
+                self._clip_restore_retired_timers.clear()
+
+            if self._clip_restore_inflight:
+                # Branch A: allow an already in-flight restore to finish within budget
+                # without bumping _clip_restore_gen prematurely; bump after wait settles
+                # or times out (revoking late-write eligibility on timeout).
+                eff_wait_dl = time.monotonic() + 0.8
+                if deadline is not None:
+                    eff_wait_dl = min(eff_wait_dl, deadline)
+                self._wait_x11_restore_inflight_locked(eff_wait_dl)
+                self._clip_restore_gen += 1
+                self._clip_restore_pending = False
+                self._clip_restore_xclip_bin = ""
+                self._clip_restore_text_bytes = b""
+                self._clip_restore_backup = None
+            else:
+                self._clip_restore_gen += 1
+                pending_snap: tuple[str, bytes, tuple[str, bytes]] | None = None
+                if self._clip_restore_pending and self._clip_restore_backup is not None:
+                    pending_snap = (
+                        self._clip_restore_xclip_bin,
+                        self._clip_restore_text_bytes,
+                        self._clip_restore_backup,
+                    )
+                self._clip_restore_pending = False
+                self._clip_restore_xclip_bin = ""
+                self._clip_restore_text_bytes = b""
+                self._clip_restore_backup = None
+                if pending_snap is not None and (
+                    deadline is None or time.monotonic() < deadline
+                ):
+                    # Branch B: reserve inflight atomically in the same critical section
+                    # so no transient (pending=False, inflight=False) gap is exposed.
+                    self._clip_restore_inflight = True
+                    flush_snap = pending_snap
+
+        for tmr in timers_to_join:
+            tmr.cancel()
+
+        if flush_snap is not None:
+            try:
+                self._execute_x11_restore_snapshot(
+                    *flush_snap, deadline=deadline, expected_gen=None
+                )
+            except Exception as exc:
+                logger.debug("X11 close clipboard restore flush failed: %s", exc)
+            finally:
+                with self._clip_restore_cv:
+                    self._clip_restore_inflight = False
+                    self._clip_restore_cv.notify_all()
+
+        cur = threading.current_thread()
+        for tmr in timers_to_join:
+            if tmr is not cur and tmr.is_alive():
+                join_to = 0.5
+                if deadline is not None:
+                    rem = deadline - time.monotonic()
+                    if rem <= 0.0:
+                        break
+                    join_to = min(join_to, rem)
+                tmr.join(timeout=join_to)
+
     def _write_persistent_clipboard(
         self, text: str, *, deadline: float | None = None, cap_sec: float = 1.2
     ) -> bool:
+        settled, _ = self._cancel_pending_x11_restore(deadline=deadline)
+        if not settled:
+            return False
         if self.session.kind == "wayland":
             return self._write_wayland_clipboard_text(text, deadline=deadline, cap_sec=cap_sec)
         return self._write_x11_clipboard_bytes(
@@ -1965,6 +2253,8 @@ class LinuxPlatform:
     def _backup_x11_clipboard(
         self, xclip_bin: str, *, deadline: float
     ) -> tuple[str, bytes] | None:
+        if not self._wait_x11_restore_inflight(deadline=deadline):
+            return None
         t_targets = _step_timeout(0.2, deadline, reserve_sec=1.0)
         if t_targets is None:
             return None
@@ -2220,6 +2510,12 @@ class LinuxPlatform:
             elif _x11_tab_title_drifted():
                 return _fallback_clipboard("focus_changed", orig_proc)
 
+            # Wait for rapid-fire settle pacing BEFORE checking modifiers (aligned with macOS/WSL2)
+            # so any modifier pressed during settle wait is caught before touching clipboard/xdotool.
+            waited_settle = _ensure_settled()
+            if cancelled_fn():
+                return PasteOutcome(False, False, "cancelled", orig_proc)
+
             # Bounded wait for held modifiers (reserving >=2.5s for commit/paste; never --clearmodifiers).
             mod_budget = min(1.5, max(0.0, eff_deadline - time.monotonic() - 2.5))
             mod_deadline = time.monotonic() + mod_budget
@@ -2244,13 +2540,39 @@ class LinuxPlatform:
             if cancelled_fn():
                 return PasteOutcome(False, False, "cancelled", orig_proc)
 
-            waited_settle = _ensure_settled()
-            if cancelled_fn():
-                return PasteOutcome(False, False, "cancelled", orig_proc)
-
             # Bounded clipboard backup (image/png <= 16MiB or UTF-8 <= 1MiB) after settle wait
             # so any user copy during settle is preserved instead of overwritten by a stale snapshot.
-            backup = self._backup_x11_clipboard(xclip_bin, deadline=eff_deadline)
+            # On rapid-fire bursts while a previous async restore is still pending and clipboard
+            # still holds the previous speech bytes, atomically bind reuse to pending_gen without
+            # cancelling the old timer prior to _confirm_commit().
+            backup: tuple[str, bytes] | None = None
+            reused_gen: int | None = None
+            pending_snap = self._snapshot_pending_x11_restore(deadline=eff_deadline)
+            if pending_snap is not None:
+                pending_gen, pending_text_bytes, pending_backup = pending_snap
+                cur_utf8: bytes | None = None
+                t_chk = _step_timeout(0.25, eff_deadline, reserve_sec=0.5)
+                if t_chk is not None:
+                    cur_utf8 = _read_x11_clipboard_bytes(
+                        xclip_bin,
+                        "UTF8_STRING",
+                        env=self.env,
+                        timeout_sec=t_chk,
+                        max_bytes=max(len(pending_text_bytes) + 64, 4096),
+                    )
+                if cur_utf8 == pending_text_bytes:
+                    backup = pending_backup
+                    reused_gen = pending_gen
+                elif cur_utf8 is None:
+                    # Unreadable/timed-out readback while prior restore is pending: skip backup
+                    # rather than calling _backup_x11_clipboard() and risking capturing prior speech.
+                    backup = None
+                else:
+                    if self._wait_x11_restore_inflight(deadline=eff_deadline):
+                        backup = self._backup_x11_clipboard(xclip_bin, deadline=eff_deadline)
+            else:
+                if self._wait_x11_restore_inflight(deadline=eff_deadline):
+                    backup = self._backup_x11_clipboard(xclip_bin, deadline=eff_deadline)
 
             # Re-verify terminal/desktop title FIRST, then active XID, and pass single-shot commit gate
             # BEFORE touching the clipboard so a winning cancel leaves the original clipboard untouched.
@@ -2261,6 +2583,19 @@ class LinuxPlatform:
                     return _fallback_clipboard("focus_changed", orig_proc)
             if not _confirm_commit():
                 return PasteOutcome(False, False, "cancelled", orig_proc)
+
+            # Cancel any previous pending async restore (and wait for any in-flight restore)
+            # strictly AFTER _confirm_commit() and BEFORE writing the new speech bytes.
+            restore_settled, reuse_valid = self._cancel_pending_x11_restore(
+                deadline=eff_deadline,
+                expected_reuse_gen=reused_gen,
+            )
+            if not restore_settled:
+                return PasteOutcome(
+                    False, False, "clipboard_failed", orig_proc, used_clipboard_paste=False
+                )
+            if reused_gen is not None and not reuse_valid:
+                backup = None
 
             text_bytes = text.encode("utf-8")
 
@@ -2277,6 +2612,11 @@ class LinuxPlatform:
                 )
 
             def _finish_post_write_fallback(reason_if_ok: str) -> PasteOutcome:
+                fb_settled, _ = self._cancel_pending_x11_restore(deadline=eff_deadline)
+                if not fb_settled:
+                    return PasteOutcome(
+                        False, False, "clipboard_failed", orig_proc, used_clipboard_paste=False
+                    )
                 cur_clip = _read_current_x11_text()
                 if cur_clip is not None and cur_clip != text_bytes:
                     return PasteOutcome(
@@ -2310,12 +2650,14 @@ class LinuxPlatform:
                     False, False, "clipboard_failed", orig_proc, used_clipboard_paste=False
                 )
 
-            # Post-write focus recheck: check terminal tab title FIRST, then verify active XID
-            # immediately before sending synthetic paste chord to minimize the TOCTOU window.
+            # Post-write focus & modifier recheck: check terminal tab title FIRST, then active XID,
+            # then modifier state immediately before sending synthetic paste chord to minimize TOCTOU.
             if _x11_tab_title_drifted() or (
                 self._query_x11_active_xid(deadline=eff_deadline, cap_sec=0.15) != expected_xid
             ):
                 return _finish_post_write_fallback("focus_changed")
+            if self._is_x11_modifier_held() is not False:
+                return _finish_post_write_fallback("hotkey_held")
 
             chord = "ctrl+shift+v" if is_term else "ctrl+v"
             key_to = _step_timeout(0.3, eff_deadline)
@@ -2339,20 +2681,12 @@ class LinuxPlatform:
             if not posted_ok:
                 return _finish_post_write_fallback("send_input_failed")
 
-            # Settle 150ms, then restore backup ONLY if >=500ms remains and clipboard still equals speech.
-            settle_s = min(X11_PASTE_SETTLE_SEC, max(0.0, eff_deadline - time.monotonic()))
-            if settle_s > 0.0:
-                sleep_cooperative(settle_s, sleep_fn=time.sleep, is_cancelled=cancelled_fn)
-
-            if backup is not None and (eff_deadline - time.monotonic()) >= X11_RESTORE_MIN_REMAINING_SEC:
-                if _read_current_x11_text() == text_bytes:
-                    bk_target, bk_bytes = backup
-                    self._write_x11_clipboard_bytes(
-                        bk_bytes,
-                        target=bk_target,
-                        deadline=eff_deadline,
-                        cap_sec=0.35,
-                    )
+            if backup is not None:
+                self._arm_x11_clipboard_restore(
+                    xclip_bin=xclip_bin,
+                    text_bytes=text_bytes,
+                    backup=backup,
+                )
 
             return PasteOutcome(True, True, "ok", orig_proc, used_clipboard_paste=True)
 
@@ -2763,7 +3097,7 @@ class LinuxPlatform:
     # ------------------------------------------------------------------
 
     def close(self, *, deadline: float | None = None) -> None:
-        self._closed = True
+        self._close_x11_clipboard_restore(deadline=deadline)
         self._on_event = None
         self.cancel_recording()
 
@@ -3057,8 +3391,8 @@ __all__ = [
     "LinuxPlatform",
     "X11_CLIPBOARD_MAX_PNG_BYTES",
     "X11_CLIPBOARD_MAX_TEXT_BYTES",
+    "X11_CLIP_RESTORE_DELAY_SEC",
     "X11_PASTE_SETTLE_SEC",
-    "X11_RESTORE_MIN_REMAINING_SEC",
     "get_gnome_hotkey_status",
     "get_kde_hotkey_status",
     "probe_linux_host",

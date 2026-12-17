@@ -88,8 +88,8 @@ MACOS_PASTE_CLIP_RPC_TIMEOUT_SEC: float = 5.0
 # Post-release delivery work safety net (fg recheck soft cap 3.0s + paste RPC 5.0s = 8.0s).
 MACOS_DELIVER_WORK_BUDGET_SEC: float = 8.0
 MACOS_DELIVER_FG_RECHECK_BUDGET_SEC: float = 3.0
-# Keep aligned with mac_shim/ClipboardGuard.swift defaultRestoreDelayMs (250ms).
-MACOS_CLIP_RESTORE_DELAY_SEC: float = 0.25
+# Keep aligned with mac_shim/ClipboardGuard.swift defaultRestoreDelayMs (1200ms).
+MACOS_CLIP_RESTORE_DELAY_SEC: float = 1.2
 
 
 @dataclass(frozen=True)

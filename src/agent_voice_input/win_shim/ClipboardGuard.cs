@@ -7,7 +7,7 @@ using System.Windows.Forms;
 public static partial class VoiceWinShim {
     private const uint CF_DIB = 8u, CF_UNICODETEXT = 13u, CF_HDROP = 15u, CF_DIBV5 = 17u, GMEM_MOVEABLE = 0x0002u, GMEM_ZEROINIT = 0x0040u;
     public const int MaxClipSnapshotBytes = 10 * 1024 * 1024;
-    private const int ClipRestoreDelayMs = 500, ClipRestoreRetryDelayMs = 60, MaxClipRestoreRetries = 3;
+    private const int ClipRestoreDelayMs = 1200, ClipRestoreRetryDelayMs = 60, MaxClipRestoreRetries = 3;
     private static readonly byte[] DwordZeroBytes = new byte[4];
     private static IntPtr _clipHwnd = IntPtr.Zero;
     private static System.Windows.Forms.Timer _clipRestoreTimer = null;

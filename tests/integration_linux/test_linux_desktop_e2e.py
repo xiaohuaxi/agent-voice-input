@@ -1443,17 +1443,24 @@ class TestLinuxDesktopE2E(unittest.TestCase):
             desc="Window A Entry receiving pasted speech",
         )
 
-        # Verify original clipboard restored.
-        r_clip = subprocess.run(
-            [xclip_bin, "-selection", "clipboard", "-o", "-t", "UTF8_STRING"],
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            env=x11_env,
+        # Verify original clipboard is restored asynchronously after the 1.2s restore window.
+        def _clipboard_restored_to_orig() -> bool:
+            r_clip = subprocess.run(
+                [xclip_bin, "-selection", "clipboard", "-o", "-t", "UTF8_STRING"],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                env=x11_env,
+                timeout=3.0,
+                check=False,
+            )
+            return r_clip.returncode == 0 and r_clip.stdout.decode("utf-8", errors="replace") == orig_clip
+
+        _wait_until(
+            _clipboard_restored_to_orig,
             timeout=3.0,
-            check=False,
+            interval=0.05,
+            desc="X11 async restore of original clipboard",
         )
-        self.assertEqual(r_clip.returncode, 0)
-        self.assertEqual(r_clip.stdout.decode("utf-8"), orig_clip)
 
         # 3. Switch focus to Window B, deliver with origin=Window A -> drift intercepted, B stays empty, clipboard keeps speech.
         _activate_x11_window(xid_b, x11_env)

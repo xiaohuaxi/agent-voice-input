@@ -2152,19 +2152,24 @@ class TestPhase1ColdReviewRegressions(unittest.TestCase):
     def test_platform_paste_settle_alignment_and_wsl_clipboard_changed(self) -> None:
         from agent_voice_input import daemon as daemon_mod
         from agent_voice_input import daemon_pipeline as dp_mod
+        from agent_voice_input import platform_linux as linux_mod
         from agent_voice_input import platform_macos as mac_mod
         from agent_voice_input import platform_wsl as wsl_mod
         from agent_voice_input.config import Config
+        from agent_voice_input.linux_env import LinuxSession
         from agent_voice_input.platform_common import ForegroundWindow, PasteOutcome
+        from agent_voice_input.platform_linux import LinuxPlatform
         from agent_voice_input.platform_macos import MacOSPlatform
         from agent_voice_input.platform_wsl import WslPlatform
 
-        self.assertEqual(wsl_mod.WSL_CLIP_RESTORE_DELAY_SEC, 0.5)
-        self.assertEqual(WslPlatform.clipboard_paste_settle_sec, 0.5)
-        self.assertEqual(WslPlatform.async_clipboard_restore_sec, 0.5)
-        self.assertEqual(mac_mod.MACOS_CLIP_RESTORE_DELAY_SEC, 0.25)
-        self.assertEqual(MacOSPlatform.clipboard_paste_settle_sec, 0.25)
-        self.assertEqual(MacOSPlatform.async_clipboard_restore_sec, 0.25)
+        self.assertEqual(wsl_mod.WSL_CLIP_RESTORE_DELAY_SEC, 1.2)
+        self.assertEqual(WslPlatform.clipboard_paste_settle_sec, 1.2)
+        self.assertEqual(WslPlatform.async_clipboard_restore_sec, 1.2)
+        self.assertEqual(mac_mod.MACOS_CLIP_RESTORE_DELAY_SEC, 1.2)
+        self.assertEqual(MacOSPlatform.clipboard_paste_settle_sec, 1.2)
+        self.assertEqual(MacOSPlatform.async_clipboard_restore_sec, 1.2)
+        self.assertEqual(linux_mod.X11_CLIP_RESTORE_DELAY_SEC, 1.2)
+        self.assertEqual(linux_mod.X11_PASTE_SETTLE_SEC, 1.2)
 
         class _PlainPlatform:
             def close(self) -> None:
@@ -2187,8 +2192,23 @@ class TestPhase1ColdReviewRegressions(unittest.TestCase):
 
             wsl_plat = WslPlatform(cfg, env=env_iso)
             mac_plat = MacOSPlatform(cfg, env=env_iso)
+            x11_plat = LinuxPlatform(
+                cfg,
+                env={**env_iso, "DISPLAY": ":0"},
+                session=LinuxSession(kind="x11", desktop="gnome", reason="x11_display", x11_display=":0"),
+            )
+            wayland_plat = LinuxPlatform(
+                cfg,
+                env={**env_iso, "WAYLAND_DISPLAY": "wayland-0"},
+                session=LinuxSession(kind="wayland", desktop="gnome", reason="wayland_display", wayland_display="wayland-0"),
+            )
             plain_plat = _PlainPlatform()
             try:
+                self.assertEqual(x11_plat.clipboard_paste_settle_sec, 1.2)
+                self.assertEqual(x11_plat.async_clipboard_restore_sec, 0.0)
+                self.assertEqual(wayland_plat.clipboard_paste_settle_sec, 0.0)
+                self.assertEqual(wayland_plat.async_clipboard_restore_sec, 0.0)
+
                 d_wsl = daemon_mod.VoiceInputDaemon(
                     cfg,
                     env=env_iso,
@@ -2204,6 +2224,26 @@ class TestPhase1ColdReviewRegressions(unittest.TestCase):
                     env=env_iso,
                     runtime_dir=Path(td) / "rt_mac",
                     platform=mac_plat,
+                    asr_provider=_DummyAsr(),  # type: ignore[arg-type]
+                    refiner=_DummyRefiner(),  # type: ignore[arg-type]
+                    clock_fn=lambda: now[0],
+                    sleep_fn=lambda _: None,
+                )
+                d_x11 = daemon_mod.VoiceInputDaemon(
+                    cfg,
+                    env=env_iso,
+                    runtime_dir=Path(td) / "rt_x11",
+                    platform=x11_plat,
+                    asr_provider=_DummyAsr(),  # type: ignore[arg-type]
+                    refiner=_DummyRefiner(),  # type: ignore[arg-type]
+                    clock_fn=lambda: now[0],
+                    sleep_fn=lambda _: None,
+                )
+                d_wayland = daemon_mod.VoiceInputDaemon(
+                    cfg,
+                    env=env_iso,
+                    runtime_dir=Path(td) / "rt_wayland",
+                    platform=wayland_plat,
                     asr_provider=_DummyAsr(),  # type: ignore[arg-type]
                     refiner=_DummyRefiner(),  # type: ignore[arg-type]
                     clock_fn=lambda: now[0],
@@ -2230,8 +2270,10 @@ class TestPhase1ColdReviewRegressions(unittest.TestCase):
                     sleep_fn=lambda _: None,
                     paste_settle_sec=0.0,
                 )
-                self.assertEqual(d_wsl._paste_settle_sec, 0.5)
-                self.assertEqual(d_mac._paste_settle_sec, 0.25)
+                self.assertEqual(d_wsl._paste_settle_sec, 1.2)
+                self.assertEqual(d_mac._paste_settle_sec, 1.2)
+                self.assertEqual(d_x11._paste_settle_sec, 1.2)
+                self.assertEqual(d_wayland._paste_settle_sec, 0.0)
                 self.assertEqual(d_plain._paste_settle_sec, dp_mod.DEFAULT_PASTE_SETTLE_SEC)
                 self.assertEqual(d_override._paste_settle_sec, 0.0)
 
@@ -2240,9 +2282,13 @@ class TestPhase1ColdReviewRegressions(unittest.TestCase):
                 d_wsl._note_clipboard_paste(PasteOutcome(True, False, "tmux", "WindowsTerminal", used_clipboard_paste=False))
                 self.assertLess(d_wsl._clipboard_busy_until, 0.0)
                 d_wsl._note_clipboard_paste(PasteOutcome(True, True, "ok", "WindowsTerminal", used_clipboard_paste=True))
-                self.assertAlmostEqual(d_wsl._clipboard_busy_until, 100.5, places=6)
+                self.assertAlmostEqual(d_wsl._clipboard_busy_until, 101.2, places=6)
                 d_mac._note_clipboard_paste(PasteOutcome(True, True, "ok", "Notes", used_clipboard_paste=True))
-                self.assertAlmostEqual(d_mac._clipboard_busy_until, 100.25, places=6)
+                self.assertAlmostEqual(d_mac._clipboard_busy_until, 101.2, places=6)
+                d_x11._note_clipboard_paste(PasteOutcome(True, True, "ok", "kitty", used_clipboard_paste=True))
+                self.assertAlmostEqual(d_x11._clipboard_busy_until, 101.2, places=6)
+                d_wayland._note_clipboard_paste(PasteOutcome(True, True, "ok", "kitty", used_clipboard_paste=True))
+                self.assertAlmostEqual(d_wayland._clipboard_busy_until, 100.0, places=6)
 
                 # WSL deliver_text propagates clipboard_changed cleanly and updates _last_clipboard_paste_mono only on used_clipboard_paste=True.
                 origin = ForegroundWindow(77, "WindowsTerminal", "codex")
@@ -2266,6 +2312,8 @@ class TestPhase1ColdReviewRegressions(unittest.TestCase):
             finally:
                 wsl_plat.close()
                 mac_plat.close()
+                x11_plat.close()
+                wayland_plat.close()
 
     def test_cli_once_and_retry_wait_remaining_async_restore_before_close(self) -> None:
         from agent_voice_input import cli_run as cli_run_mod
@@ -2364,11 +2412,11 @@ class TestPhase1ColdReviewRegressions(unittest.TestCase):
                     )
                 return rc, plat.events
 
-            # 1) WSL retry with used_clipboard_paste=True and 0.12s already elapsed since deliver_text -> sleeps 0.38s BEFORE close()
+            # 1) WSL retry with used_clipboard_paste=True and 0.12s already elapsed since deliver_text -> sleeps 1.08s BEFORE close()
             rc1, ev1 = _run_case(
                 audio_source="retry",
                 dry_run=False,
-                restore_sec=0.5,
+                restore_sec=1.2,
                 paste_outcome=PasteOutcome(True, True, "ok", "WindowsTerminal", used_clipboard_paste=True),
                 now_seq=[10.10, 10.12],
                 paste_ts=10.00,
@@ -2377,22 +2425,22 @@ class TestPhase1ColdReviewRegressions(unittest.TestCase):
             )
             self.assertEqual(rc1, 0)
             self.assertEqual([e[0] for e in ev1], ["sleep", "close"])
-            self.assertAlmostEqual(ev1[0][1], 0.38, places=4)
+            self.assertAlmostEqual(ev1[0][1], 1.08, places=4)
 
-            # 2) macOS once with used_clipboard_paste=True (no explicit _last_clipboard_paste_mono) -> sleeps remaining <= 0.25s BEFORE close()
+            # 2) macOS once with used_clipboard_paste=True (no explicit _last_clipboard_paste_mono) -> sleeps remaining <= 1.2s BEFORE close()
             rc2, ev2 = _run_case(
                 audio_source="file",
                 dry_run=False,
-                restore_sec=0.25,
+                restore_sec=1.2,
                 paste_outcome=PasteOutcome(True, True, "ok", "Notes", used_clipboard_paste=True),
                 now_seq=[20.00, 20.03],
                 host_platform="darwin",
             )
             self.assertEqual(rc2, 0)
             self.assertEqual([e[0] for e in ev2], ["sleep", "close"])
-            self.assertAlmostEqual(ev2[0][1], 0.22, places=4)
+            self.assertAlmostEqual(ev2[0][1], 1.17, places=4)
 
-            # 2b) macOS synchronous pbcopy fallback sets async_clipboard_restore_sec=0.0 -> zero wasted 250ms sleep
+            # 2b) macOS synchronous pbcopy fallback sets async_clipboard_restore_sec=0.0 -> zero wasted 1200ms sleep
             rc2b, ev2b = _run_case(
                 audio_source="file",
                 dry_run=False,
@@ -2405,13 +2453,29 @@ class TestPhase1ColdReviewRegressions(unittest.TestCase):
             self.assertEqual(rc2b, 0)
             self.assertEqual(ev2b, [("close", 0.0)])
 
+            # 2c) Native Linux X11 once/retry with armed 1.2s async restore -> sleeps remaining 1.05s BEFORE close()
+            rc2c, ev2c = _run_case(
+                audio_source="retry",
+                dry_run=False,
+                restore_sec=1.2,
+                paste_outcome=PasteOutcome(True, True, "ok", "kitty", used_clipboard_paste=True),
+                now_seq=[25.10, 25.15],
+                paste_ts=25.00,
+                host_platform="linux",
+                wsl_host=False,
+                extra_env={"DISPLAY": ":0"},
+            )
+            self.assertEqual(rc2c, 0)
+            self.assertEqual([e[0] for e in ev2c], ["sleep", "close"])
+            self.assertAlmostEqual(ev2c[0][1], 1.05, places=4)
+
             # 3) Already past restore window (e.g. slow archive transcode) -> no extra sleep
             rc3, ev3 = _run_case(
                 audio_source="retry",
                 dry_run=False,
-                restore_sec=0.5,
+                restore_sec=1.2,
                 paste_outcome=PasteOutcome(True, True, "ok", "WindowsTerminal", used_clipboard_paste=True),
-                now_seq=[30.60, 30.61],
+                now_seq=[31.30, 31.31],
                 paste_ts=30.00,
                 host_platform="linux",
                 wsl_host=True,
@@ -2419,12 +2483,17 @@ class TestPhase1ColdReviewRegressions(unittest.TestCase):
             self.assertEqual(rc3, 0)
             self.assertEqual(ev3, [("close", 0.0)])
 
-            # 4) Direct delivery (used_clipboard_paste=False), clipboard-only fallback, dry_run, and native Linux X11 sync platform -> zero wait
+            xdg_wl = Path(td) / "xdg_wl"
+            xdg_wl.mkdir(parents=True, exist_ok=True)
+            (xdg_wl / "wayland-0").write_bytes(b"")
+
+            # 4) Direct delivery (used_clipboard_paste=False), clipboard-only fallback, dry_run, Linux X11 no-backup, and Wayland -> zero wait
             for label, src, dr, rsec, pout, hplat, is_wsl_flag, env_ov in (
-                ("direct_tmux", "retry", False, 0.25, PasteOutcome(True, False, "tmux", "Ghostty", used_clipboard_paste=False), "darwin", False, None),
-                ("focus_fallback", "file", False, 0.5, PasteOutcome(False, True, "focus_changed", "Chrome", used_clipboard_paste=False), "linux", True, None),
-                ("dry_run", "file", True, 0.5, None, "darwin", False, None),
-                ("sync_linux_x11", "retry", False, 0.0, PasteOutcome(True, True, "ok", "kitty", used_clipboard_paste=True), "linux", False, {"DISPLAY": ":0"}),
+                ("direct_tmux", "retry", False, 1.2, PasteOutcome(True, False, "tmux", "Ghostty", used_clipboard_paste=False), "darwin", False, None),
+                ("focus_fallback", "file", False, 1.2, PasteOutcome(False, True, "focus_changed", "Chrome", used_clipboard_paste=False), "linux", True, None),
+                ("dry_run", "file", True, 1.2, None, "darwin", False, None),
+                ("linux_x11_no_backup", "retry", False, 0.0, PasteOutcome(True, True, "ok", "kitty", used_clipboard_paste=True), "linux", False, {"DISPLAY": ":0"}),
+                ("linux_wayland", "file", False, 0.0, PasteOutcome(False, True, "manual_paste", "", used_clipboard_paste=False), "linux", False, {"WAYLAND_DISPLAY": "wayland-0", "XDG_RUNTIME_DIR": str(xdg_wl)}),
             ):
                 rc_no, ev_no = _run_case(
                     audio_source=src,
@@ -2443,7 +2512,7 @@ class TestPhase1ColdReviewRegressions(unittest.TestCase):
             rc_ki, ev_ki = _run_case(
                 audio_source="retry",
                 dry_run=False,
-                restore_sec=0.5,
+                restore_sec=1.2,
                 paste_outcome=PasteOutcome(True, True, "ok", "WindowsTerminal", used_clipboard_paste=True),
                 now_seq=[50.10, 50.12],
                 paste_ts=50.00,
@@ -2453,7 +2522,7 @@ class TestPhase1ColdReviewRegressions(unittest.TestCase):
             )
             self.assertIsNone(rc_ki)
             self.assertEqual([e[0] for e in ev_ki], ["sleep", "close"])
-            self.assertAlmostEqual(ev_ki[0][1], 0.38, places=4)
+            self.assertAlmostEqual(ev_ki[0][1], 1.08, places=4)
 
 
 if __name__ == "__main__":

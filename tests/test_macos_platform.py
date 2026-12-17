@@ -5013,7 +5013,7 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
                 self.assertEqual(st_flush["clip"]["kind"], "png")
                 self.assertEqual(st_flush["clip"]["val"], "IMAGE_0_BYTES")
 
-                # 2. Manual Cmd+C during 250ms pending window is NEVER overwritten on restore flush
+                # 2. Manual Cmd+C during 1200ms pending window is NEVER overwritten on restore flush
                 self.assertTrue(plat.deliver_text("临时粘贴句", seq_id=3, origin_window=origin).pasted)
                 plat._shim_rpc({"cmd": "test_ctl", "act": "user_copy", "kind": "text", "val": "用户手动Cmd+C"}, timeout_sec=2.0)
                 st_user = plat._shim_rpc({"cmd": "test_ctl", "act": "flush"}, timeout_sec=2.0) or {}
@@ -5189,7 +5189,7 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
                 self.assertEqual(legacy_deadlines, [(750, 1.0)])
 
                 # 10. _last_clipboard_paste_mono is recorded ONLY when mac_shim paste_clip armed async restore,
-                #     and reset to 0.0 on synchronous pbcopy fallback so CLI once/retry never sleeps 250ms needlessly.
+                #     and reset to 0.0 on synchronous pbcopy fallback so CLI once/retry never sleeps 1200ms needlessly.
                 plat._shim_caps = frozenset({"paste_clip"})
                 plat._shim_rpc = lambda payload, **kw: (  # type: ignore[method-assign]
                     {"ok": True, "posted": True, "clipboard": True, "reason": "ok", "fg_process": "Notes"}

@@ -1187,7 +1187,7 @@ func runSelfCheck() -> Int32 {
 
             try check(PasteboardGuard.defaultMaxSnapshotBytes == 10 * 1024 * 1024, "pb defaultMaxSnapshotBytes 10MiB")
             try check(PasteboardGuard.defaultMaxCaptureMs == 500, "pb defaultMaxCaptureMs 500ms")
-            try check(PasteboardGuard.defaultRestoreDelayMs == 250, "pb defaultRestoreDelayMs 250ms")
+            try check(PasteboardGuard.defaultRestoreDelayMs == 1200, "pb defaultRestoreDelayMs 1200ms")
 
             // 0) pasteboardItems == nil vs empty array semantics + minimal wire framing round-trip
             if case .readFailed = PasteboardGuard.classifyRawPasteboardItems(nil) {

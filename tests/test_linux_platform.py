@@ -1002,13 +1002,17 @@ class TestLinuxDelivery(unittest.TestCase):
                 mock_clip.assert_called_once()
                 mock_run.assert_not_called()
 
-            # B) Terminal auto-paste with image/png backup -> ctrl+shift+v (no --clearmodifiers), restores png.
+            # B) Terminal auto-paste with image/png backup -> ctrl+shift+v (no --clearmodifiers),
+            #    returns immediately without synchronous sleep, and restores png asynchronously.
             writes: list[tuple[bytes, str]] = []
             xdotool_cmds: list[list[str]] = []
             png_bytes = b"\x89PNG\r\n\x1a\nfake-png"
+            restored_evt = threading.Event()
 
             def fake_write(data: bytes, *, target: str, deadline: float, cap_sec: float = 0.4) -> bool:
                 writes.append((data, target))
+                if target == "image/png":
+                    restored_evt.set()
                 return True
 
             def fake_run_xdotool(cmd, **kwargs):
@@ -1016,6 +1020,7 @@ class TestLinuxDelivery(unittest.TestCase):
                 return _cp("")
 
             with (
+                mock.patch.object(platform_linux, "X11_CLIP_RESTORE_DELAY_SEC", 0.02),
                 mock.patch.object(plat, "_which", side_effect=lambda n: f"/usr/bin/{n}"),
                 mock.patch.object(plat, "_query_x11_active_xid", return_value=0x111),
                 mock.patch.object(plat, "_is_x11_modifier_held", return_value=False),
@@ -1026,22 +1031,35 @@ class TestLinuxDelivery(unittest.TestCase):
                     "agent_voice_input.platform_linux._read_x11_clipboard_bytes",
                     return_value=b"hello world",
                 ),
-                mock.patch("agent_voice_input.platform_linux.sleep_cooperative"),
             ):
-                out_t = plat.deliver_text("hello world", seq_id=2, origin_window=term_win)
-                self.assertTrue(out_t.pasted)
-                self.assertTrue(out_t.used_clipboard_paste)
-                self.assertEqual(xdotool_cmds, [["/usr/bin/xdotool", "key", "ctrl+shift+v"]])
-                for cmd in xdotool_cmds:
-                    self.assertNotIn("--clearmodifiers", cmd)
-                    self.assertNotIn("windowactivate", cmd)
-                # Write 1 = speech UTF8_STRING, Write 2 = restored image/png.
-                self.assertEqual(writes, [(b"hello world", "UTF8_STRING"), (png_bytes, "image/png")])
+                try:
+                    out_t = plat.deliver_text("hello world", seq_id=2, origin_window=term_win)
+                    self.assertTrue(out_t.pasted)
+                    self.assertTrue(out_t.used_clipboard_paste)
+                    self.assertEqual(plat.async_clipboard_restore_sec, 0.02)
+                    self.assertGreater(plat._last_clipboard_paste_mono, 0.0)
+                    self.assertEqual(xdotool_cmds, [["/usr/bin/xdotool", "key", "ctrl+shift+v"]])
+                    for cmd in xdotool_cmds:
+                        self.assertNotIn("--clearmodifiers", cmd)
+                        self.assertNotIn("windowactivate", cmd)
+                    self.assertTrue(restored_evt.wait(timeout=2.0), "async image/png restore timed out")
+                    # Write 1 = speech UTF8_STRING, Write 2 = restored image/png.
+                    self.assertEqual(writes, [(b"hello world", "UTF8_STRING"), (png_bytes, "image/png")])
+                finally:
+                    plat._cancel_pending_x11_restore()
 
-            # C) GUI window uses ctrl+v; if user copied new text during settle, MUST NOT overwrite!
+            # C) GUI window uses ctrl+v; if user copied new text before restore fires, MUST NOT overwrite!
             writes.clear()
             xdotool_cmds.clear()
+            read_called_evt = threading.Event()
+
+            def _read_user_copy(*args, **kwargs):
+                del args, kwargs
+                read_called_evt.set()
+                return b"user newly copied text"
+
             with (
+                mock.patch.object(platform_linux, "X11_CLIP_RESTORE_DELAY_SEC", 0.02),
                 mock.patch.object(plat, "_which", side_effect=lambda n: f"/usr/bin/{n}"),
                 mock.patch.object(plat, "_query_x11_active_xid", return_value=0x222),
                 mock.patch.object(plat, "_is_x11_modifier_held", return_value=False),
@@ -1050,33 +1068,36 @@ class TestLinuxDelivery(unittest.TestCase):
                 mock.patch("agent_voice_input.platform_linux.subprocess.run", side_effect=fake_run_xdotool),
                 mock.patch(
                     "agent_voice_input.platform_linux._read_x11_clipboard_bytes",
-                    return_value=b"user newly copied text",
+                    side_effect=_read_user_copy,
                 ),
-                mock.patch("agent_voice_input.platform_linux.sleep_cooperative"),
             ):
-                out_g = plat.deliver_text("speech", seq_id=3, origin_window=gui_win)
-                self.assertTrue(out_g.pasted)
-                self.assertEqual(xdotool_cmds, [["/usr/bin/xdotool", "key", "ctrl+v"]])
-                # Only 1 write (speech), NO restore overwrite!
-                self.assertEqual(writes, [(b"speech", "UTF8_STRING")])
+                try:
+                    out_g = plat.deliver_text("speech", seq_id=3, origin_window=gui_win)
+                    self.assertTrue(out_g.pasted)
+                    self.assertEqual(xdotool_cmds, [["/usr/bin/xdotool", "key", "ctrl+v"]])
+                    self.assertTrue(read_called_evt.wait(timeout=2.0), "async restore readback did not run")
+                    plat._wait_x11_restore_inflight()
+                    # Only 1 write (speech), NO restore overwrite!
+                    self.assertEqual(writes, [(b"speech", "UTF8_STRING")])
+                finally:
+                    plat._cancel_pending_x11_restore()
 
-            # D) Remaining budget < 500ms -> skip restore cleanly.
+            # D) No backup (e.g. empty/rich/oversized clipboard) -> no timer armed, async_clipboard_restore_sec=0.0.
             writes.clear()
             with (
                 mock.patch.object(plat, "_which", side_effect=lambda n: f"/usr/bin/{n}"),
                 mock.patch.object(plat, "_query_x11_active_xid", return_value=0x222),
                 mock.patch.object(plat, "_is_x11_modifier_held", return_value=False),
-                mock.patch.object(plat, "_backup_x11_clipboard", return_value=("UTF8_STRING", b"old")),
+                mock.patch.object(plat, "_backup_x11_clipboard", return_value=None),
                 mock.patch.object(plat, "_write_x11_clipboard_bytes", side_effect=fake_write),
                 mock.patch("agent_voice_input.platform_linux.subprocess.run", side_effect=fake_run_xdotool),
                 mock.patch("agent_voice_input.platform_linux._read_x11_clipboard_bytes") as mock_r,
-                mock.patch("agent_voice_input.platform_linux.sleep_cooperative"),
             ):
-                tight_deadline = time.monotonic() + 0.35
-                out_tight = plat.deliver_text(
-                    "speech", seq_id=4, origin_window=gui_win, deadline=tight_deadline
-                )
-                self.assertTrue(out_tight.pasted)
+                out_nobk = plat.deliver_text("speech", seq_id=4, origin_window=gui_win)
+                self.assertTrue(out_nobk.pasted)
+                self.assertTrue(out_nobk.used_clipboard_paste)
+                self.assertEqual(plat.async_clipboard_restore_sec, 0.0)
+                self.assertEqual(plat._last_clipboard_paste_mono, 0.0)
                 mock_r.assert_not_called()
                 self.assertEqual(writes, [(b"speech", "UTF8_STRING")])
 
@@ -1191,53 +1212,980 @@ class TestLinuxDelivery(unittest.TestCase):
         """_ensure_settled() must run strictly before _backup_x11_clipboard() so user copies during settle are preserved."""
         plat = platform_linux.LinuxPlatform(Config(), env=_X11_ENV)
         gui_win = ForegroundWindow(hwnd=0x222, process="code", bundle_id="code")
-        try:
-            events: list[str] = []
-            clip_state = {"data": b"stale before settle"}
+        events: list[str] = []
+        clip_state = {"data": b"stale before settle"}
 
-            def _settle() -> bool:
-                events.append("settle")
-                clip_state["data"] = b"user copy during settle"
-                return True
+        def _settle() -> bool:
+            events.append("settle")
+            clip_state["data"] = b"user copy during settle"
+            return True
 
-            def _fake_backup(xclip_bin: str, *, deadline: float) -> tuple[str, bytes] | None:
-                del xclip_bin, deadline
-                events.append("backup")
-                return ("UTF8_STRING", clip_state["data"])
+        def _fake_backup(xclip_bin: str, *, deadline: float) -> tuple[str, bytes] | None:
+            del xclip_bin, deadline
+            events.append("backup")
+            return ("UTF8_STRING", clip_state["data"])
 
-            def _fake_write(data: bytes, *, target: str, deadline: float, cap_sec: float = 0.4) -> bool:
-                del target, deadline, cap_sec
-                events.append(f"write:{data.decode('utf-8')}")
-                clip_state["data"] = data
-                return True
+        def _fake_write(data: bytes, *, target: str, deadline: float, cap_sec: float = 0.4) -> bool:
+            del target, deadline, cap_sec
+            events.append(f"write:{data.decode('utf-8')}")
+            clip_state["data"] = data
+            return True
 
-            with (
-                mock.patch.object(plat, "_which", side_effect=lambda n: f"/usr/bin/{n}"),
-                mock.patch.object(plat, "_query_x11_active_xid", return_value=0x222),
-                mock.patch.object(plat, "_is_x11_modifier_held", return_value=False),
-                mock.patch.object(plat, "_backup_x11_clipboard", side_effect=_fake_backup),
-                mock.patch.object(plat, "_write_x11_clipboard_bytes", side_effect=_fake_write),
-                mock.patch("agent_voice_input.platform_linux.subprocess.run", return_value=_cp("")),
-                mock.patch(
-                    "agent_voice_input.platform_linux._read_x11_clipboard_bytes",
-                    side_effect=lambda *a, **kw: clip_state["data"],
-                ),
-                mock.patch("agent_voice_input.platform_linux.sleep_cooperative"),
-            ):
+        with (
+            mock.patch.object(plat, "_which", side_effect=lambda n: f"/usr/bin/{n}"),
+            mock.patch.object(plat, "_query_x11_active_xid", return_value=0x222),
+            mock.patch.object(plat, "_is_x11_modifier_held", return_value=False),
+            mock.patch.object(plat, "_backup_x11_clipboard", side_effect=_fake_backup),
+            mock.patch.object(plat, "_write_x11_clipboard_bytes", side_effect=_fake_write),
+            mock.patch("agent_voice_input.platform_linux.subprocess.run", return_value=_cp("")),
+            mock.patch(
+                "agent_voice_input.platform_linux._read_x11_clipboard_bytes",
+                side_effect=lambda *a, **kw: clip_state["data"],
+            ),
+        ):
+            try:
                 out = plat.deliver_text(
                     "speech",
                     seq_id=101,
                     origin_window=gui_win,
                     before_clipboard_write=_settle,
                 )
+            finally:
+                # Drain pending async restore synchronously via close() inside mock context.
+                plat.close()
 
-            self.assertTrue(out.pasted)
-            self.assertTrue(out.used_clipboard_paste)
-            self.assertEqual(events[:2], ["settle", "backup"])
-            self.assertEqual(events, ["settle", "backup", "write:speech", "write:user copy during settle"])
-            self.assertEqual(clip_state["data"], b"user copy during settle")
-        finally:
-            plat.close()
+        self.assertTrue(out.pasted)
+        self.assertTrue(out.used_clipboard_paste)
+        self.assertEqual(events[:2], ["settle", "backup"])
+        self.assertEqual(events, ["settle", "backup", "write:speech", "write:user copy during settle"])
+        self.assertEqual(clip_state["data"], b"user copy during settle")
+
+    def test_x11_async_clipboard_restore_full_lifecycle(self) -> None:
+        """Verify X11 1.2s async restore: timer fire, readback None, rapid-fire reuse, cancel safety, fallback cancel, close drain/inflight, real Wayland 0.0."""
+        gui_win = ForegroundWindow(hwnd=0x222, process="code", bundle_id="code")
+
+        # 0) Real Wayland session (session.kind == "wayland") uses manual_paste, keeps
+        #    clipboard_paste_settle_sec=0.0, async_clipboard_restore_sec=0.0, and arms no restore timer.
+        with _wayland_env_ctx() as wl_env:
+            wl_plat = platform_linux.LinuxPlatform(Config(), env=wl_env)
+            with (
+                mock.patch.object(wl_plat, "_which", side_effect=lambda n: f"/usr/bin/{n}"),
+                mock.patch(
+                    "agent_voice_input.platform_linux._write_clipboard_fork_safe",
+                    return_value=True,
+                ),
+            ):
+                try:
+                    self.assertEqual(wl_plat.session.kind, "wayland")
+                    self.assertEqual(wl_plat.clipboard_paste_settle_sec, 0.0)
+                    self.assertEqual(wl_plat.async_clipboard_restore_sec, 0.0)
+                    self.assertEqual(wl_plat._last_clipboard_paste_mono, 0.0)
+                    out_wl = wl_plat.deliver_text("wl speech", seq_id=99, suppress_beep=True)
+                    self.assertFalse(out_wl.pasted)
+                    self.assertTrue(out_wl.clipboard)
+                    self.assertEqual(out_wl.reason, "manual_paste")
+                    self.assertIsNone(wl_plat._clip_restore_timer)
+                    self.assertFalse(wl_plat._clip_restore_pending)
+                    self.assertEqual(wl_plat.async_clipboard_restore_sec, 0.0)
+                    self.assertEqual(wl_plat._last_clipboard_paste_mono, 0.0)
+                finally:
+                    wl_plat.close()
+
+        # 1) Readback returns None -> async restore skips overwrite cleanly (never clobbers unknown clipboard).
+        plat1 = platform_linux.LinuxPlatform(Config(), env=_X11_ENV)
+        self.assertEqual(plat1.clipboard_paste_settle_sec, 1.2)
+        self.assertEqual(plat1.async_clipboard_restore_sec, 0.0)
+        writes1: list[tuple[bytes, str]] = []
+        read_evt1 = threading.Event()
+
+        def _read_none(*args, **kwargs):
+            del args, kwargs
+            read_evt1.set()
+            return None
+
+        with (
+            mock.patch.object(platform_linux, "X11_CLIP_RESTORE_DELAY_SEC", 0.01),
+            mock.patch.object(plat1, "_which", side_effect=lambda n: f"/usr/bin/{n}"),
+            mock.patch.object(plat1, "_query_x11_active_xid", return_value=0x222),
+            mock.patch.object(plat1, "_is_x11_modifier_held", return_value=False),
+            mock.patch.object(plat1, "_backup_x11_clipboard", return_value=("UTF8_STRING", b"orig1")),
+            mock.patch.object(
+                plat1,
+                "_write_x11_clipboard_bytes",
+                side_effect=lambda data, *, target, deadline, cap_sec=0.4: (writes1.append((data, target)), True)[1],
+            ),
+            mock.patch("agent_voice_input.platform_linux.subprocess.run", return_value=_cp("")),
+            mock.patch("agent_voice_input.platform_linux._read_x11_clipboard_bytes", side_effect=_read_none),
+        ):
+            try:
+                out1 = plat1.deliver_text("speech1", seq_id=1, origin_window=gui_win)
+                self.assertTrue(out1.pasted and out1.used_clipboard_paste)
+                self.assertTrue(read_evt1.wait(timeout=2.0))
+            finally:
+                plat1.close()
+        self.assertEqual(writes1, [(b"speech1", "UTF8_STRING")])
+        self.assertEqual(plat1.async_clipboard_restore_sec, 0.0)
+        self.assertEqual(plat1._last_clipboard_paste_mono, 0.0)
+
+        # 2) Rapid-fire reuse of pending_backup (user did NOT copy) AND _confirm_commit=False preserves utterance 1 timer!
+        plat2 = platform_linux.LinuxPlatform(Config(), env=_X11_ENV)
+        clip2 = {"bytes": b"original-clip"}
+        writes2: list[tuple[bytes, str]] = []
+        backup_calls2 = [0]
+        restored_evt2 = threading.Event()
+
+        def _backup2(xclip_bin: str, *, deadline: float):
+            del xclip_bin, deadline
+            backup_calls2[0] += 1
+            return ("UTF8_STRING", clip2["bytes"])
+
+        def _write2(data: bytes, *, target: str, deadline: float, cap_sec: float = 0.4) -> bool:
+            del deadline, cap_sec
+            writes2.append((data, target))
+            clip2["bytes"] = data
+            if data == b"original-clip":
+                restored_evt2.set()
+            return True
+
+        with (
+            mock.patch.object(platform_linux, "X11_CLIP_RESTORE_DELAY_SEC", 5.0),
+            mock.patch.object(plat2, "_which", side_effect=lambda n: f"/usr/bin/{n}"),
+            mock.patch.object(plat2, "_query_x11_active_xid", return_value=0x222),
+            mock.patch.object(plat2, "_is_x11_modifier_held", return_value=False),
+            mock.patch.object(plat2, "_backup_x11_clipboard", side_effect=_backup2),
+            mock.patch.object(plat2, "_write_x11_clipboard_bytes", side_effect=_write2),
+            mock.patch("agent_voice_input.platform_linux.subprocess.run", return_value=_cp("")),
+            mock.patch(
+                "agent_voice_input.platform_linux._read_x11_clipboard_bytes",
+                side_effect=lambda *a, **kw: clip2["bytes"],
+            ),
+        ):
+            try:
+                # Utterance 1 arms pending timer with backup=b"original-clip".
+                out_u1 = plat2.deliver_text("utterance-1", seq_id=10, origin_window=gui_win)
+                self.assertTrue(out_u1.pasted)
+                self.assertEqual(backup_calls2[0], 1)
+                tmr_u1 = plat2._clip_restore_timer
+                self.assertIsNotNone(tmr_u1)
+
+                # Utterance 2 is cancelled at _confirm_commit() -> MUST NOT cancel utterance 1's pending timer!
+                out_u2_cancel = plat2.deliver_text(
+                    "utterance-2-cancelled",
+                    seq_id=11,
+                    origin_window=gui_win,
+                    before_commit=lambda: False,
+                )
+                self.assertEqual(out_u2_cancel.reason, "cancelled")
+                self.assertTrue(plat2._clip_restore_pending)
+                self.assertIs(plat2._clip_restore_timer, tmr_u1)
+                # Rapid-fire check reused pending_backup without calling _backup_x11_clipboard!
+                self.assertEqual(backup_calls2[0], 1)
+
+                # Utterance 3 commits during pending window -> reuses original backup, cancels tmr_u1, arms new timer.
+                out_u3 = plat2.deliver_text("utterance-3", seq_id=12, origin_window=gui_win)
+                self.assertTrue(out_u3.pasted)
+                self.assertEqual(backup_calls2[0], 1)
+                tmr_u3 = plat2._clip_restore_timer
+                self.assertIsNotNone(tmr_u3)
+                self.assertIsNot(tmr_u3, tmr_u1)
+
+                # close() flushes pending restore synchronously and joins timers within budget!
+                plat2.close()
+                self.assertTrue(restored_evt2.is_set())
+                self.assertEqual(clip2["bytes"], b"original-clip")
+                assert tmr_u1 is not None and tmr_u3 is not None
+                self.assertFalse(tmr_u1.is_alive())
+                self.assertFalse(tmr_u3.is_alive())
+            finally:
+                plat2.close()
+        self.assertEqual(
+            writes2,
+            [
+                (b"utterance-1", "UTF8_STRING"),
+                (b"utterance-3", "UTF8_STRING"),
+                (b"original-clip", "UTF8_STRING"),
+            ],
+        )
+
+        # 3) Rapid-fire when user copied new content between utterance 1 and 2 -> discards old pending_backup, backs up new content.
+        plat3 = platform_linux.LinuxPlatform(Config(), env=_X11_ENV)
+        clip3 = {"bytes": b"orig-before-u1"}
+        backup_calls3 = [0]
+
+        def _backup3(xclip_bin: str, *, deadline: float):
+            del xclip_bin, deadline
+            backup_calls3[0] += 1
+            return ("UTF8_STRING", clip3["bytes"])
+
+        def _write3(data: bytes, *, target: str, deadline: float, cap_sec: float = 0.4) -> bool:
+            del target, deadline, cap_sec
+            clip3["bytes"] = data
+            return True
+
+        with (
+            mock.patch.object(platform_linux, "X11_CLIP_RESTORE_DELAY_SEC", 5.0),
+            mock.patch.object(plat3, "_which", side_effect=lambda n: f"/usr/bin/{n}"),
+            mock.patch.object(plat3, "_query_x11_active_xid", return_value=0x222),
+            mock.patch.object(plat3, "_is_x11_modifier_held", return_value=False),
+            mock.patch.object(plat3, "_backup_x11_clipboard", side_effect=_backup3),
+            mock.patch.object(plat3, "_write_x11_clipboard_bytes", side_effect=_write3),
+            mock.patch("agent_voice_input.platform_linux.subprocess.run", return_value=_cp("")),
+            mock.patch(
+                "agent_voice_input.platform_linux._read_x11_clipboard_bytes",
+                side_effect=lambda *a, **kw: clip3["bytes"],
+            ),
+        ):
+            try:
+                self.assertTrue(plat3.deliver_text("u1", seq_id=20, origin_window=gui_win).pasted)
+                # User manually copies new text before utterance 2 starts.
+                clip3["bytes"] = b"fresh-user-copy"
+                self.assertTrue(plat3.deliver_text("u2", seq_id=21, origin_window=gui_win).pasted)
+                self.assertEqual(backup_calls3[0], 2)
+                plat3.close()
+                self.assertEqual(clip3["bytes"], b"fresh-user-copy")
+            finally:
+                plat3.close()
+
+        # 4) Persistent write (_write_persistent_clipboard) & post-write fallback (_finish_post_write_fallback) cancel pending timer & zero attrs.
+        plat4 = platform_linux.LinuxPlatform(Config(), env=_X11_ENV)
+        clip4 = {"bytes": b"orig-4"}
+        with (
+            mock.patch.object(platform_linux, "X11_CLIP_RESTORE_DELAY_SEC", 5.0),
+            mock.patch.object(plat4, "_which", side_effect=lambda n: f"/usr/bin/{n}"),
+            mock.patch.object(plat4, "_query_x11_active_xid", return_value=0x222),
+            mock.patch.object(plat4, "_is_x11_modifier_held", return_value=False),
+            mock.patch.object(plat4, "_backup_x11_clipboard", return_value=("UTF8_STRING", b"orig-4")),
+            mock.patch.object(
+                plat4,
+                "_write_x11_clipboard_bytes",
+                side_effect=lambda data, *, target, deadline, cap_sec=0.4: (clip4.__setitem__("bytes", data), True)[1],
+            ),
+            mock.patch("agent_voice_input.platform_linux.subprocess.run", return_value=_cp("")),
+            mock.patch(
+                "agent_voice_input.platform_linux._read_x11_clipboard_bytes",
+                side_effect=lambda *a, **kw: clip4["bytes"],
+            ),
+            mock.patch.object(plat4, "beep"),
+        ):
+            try:
+                self.assertTrue(plat4.deliver_text("u1", seq_id=30, origin_window=gui_win).pasted)
+                self.assertTrue(plat4._clip_restore_pending)
+                self.assertGreater(plat4._last_clipboard_paste_mono, 0.0)
+                self.assertEqual(plat4.async_clipboard_restore_sec, 5.0)
+
+                # Persistent write via drifted origin cancels pending timer and zeroes attrs.
+                drifted_win = ForegroundWindow(hwnd=0x222, process="code", origin_drifted=True)
+                out_fb = plat4.deliver_text("persisted-text", seq_id=31, origin_window=drifted_win)
+                self.assertFalse(out_fb.pasted)
+                self.assertTrue(out_fb.clipboard)
+                self.assertFalse(plat4._clip_restore_pending)
+                self.assertEqual(plat4._last_clipboard_paste_mono, 0.0)
+                self.assertEqual(plat4.async_clipboard_restore_sec, 0.0)
+                self.assertEqual(clip4["bytes"], b"persisted-text")
+
+                # Re-arm via auto-paste, then trigger xdotool failure -> _finish_post_write_fallback zeroes attrs & cancels timer.
+                self.assertTrue(plat4.deliver_text("u2", seq_id=32, origin_window=gui_win).pasted)
+                self.assertTrue(plat4._clip_restore_pending)
+                with mock.patch("agent_voice_input.platform_linux.subprocess.run", return_value=_cp(returncode=1)):
+                    out_xd_fail = plat4.deliver_text("u3-fail", seq_id=33, origin_window=gui_win)
+                self.assertFalse(out_xd_fail.pasted)
+                self.assertTrue(out_xd_fail.clipboard)
+                self.assertEqual(out_xd_fail.reason, "send_input_failed")
+                self.assertFalse(plat4._clip_restore_pending)
+                self.assertEqual(plat4._last_clipboard_paste_mono, 0.0)
+                self.assertEqual(plat4.async_clipboard_restore_sec, 0.0)
+                plat4.close()
+                # Closing must NOT overwrite u3-fail with orig-4!
+                self.assertEqual(clip4["bytes"], b"u3-fail")
+            finally:
+                plat4.close()
+
+        # 5) Persistent write deterministically blocks in _wait_x11_restore_inflight until in-flight restore write finishes.
+        plat5 = platform_linux.LinuxPlatform(Config(), env=_X11_ENV)
+        in_restore_write5 = threading.Event()
+        allow_restore_finish5 = threading.Event()
+        entered_wait5 = threading.Event()
+        restore_write_count = [0]
+        order_log: list[str] = []
+
+        def _read5(*args, **kwargs):
+            del args, kwargs
+            order_log.append("restore_read_start")
+            return b"speech-inflight"
+
+        def _track_write5(data: bytes, *, target: str, deadline: float, cap_sec: float = 0.4) -> bool:
+            del target, deadline, cap_sec
+            if data == b"orig-5":
+                order_log.append("restore_write_start")
+                in_restore_write5.set()
+                allow_restore_finish5.wait(timeout=2.0)
+                restore_write_count[0] += 1
+                order_log.append("restore_write_done")
+            else:
+                order_log.append(f"write:{data.decode('utf-8')}")
+            return True
+
+        orig_wait5 = plat5._clip_restore_cv.wait
+
+        def _wrapped_wait5(*args, **kwargs):
+            entered_wait5.set()
+            return orig_wait5(*args, **kwargs)
+
+        with (
+            mock.patch.object(platform_linux, "X11_CLIP_RESTORE_DELAY_SEC", 0.01),
+            mock.patch.object(plat5, "_which", side_effect=lambda n: f"/usr/bin/{n}"),
+            mock.patch.object(plat5, "_query_x11_active_xid", return_value=0x222),
+            mock.patch.object(plat5, "_is_x11_modifier_held", return_value=False),
+            mock.patch.object(plat5, "_backup_x11_clipboard", return_value=("UTF8_STRING", b"orig-5")),
+            mock.patch.object(plat5, "_write_x11_clipboard_bytes", side_effect=_track_write5),
+            mock.patch.object(plat5._clip_restore_cv, "wait", side_effect=_wrapped_wait5),
+            mock.patch("agent_voice_input.platform_linux.subprocess.run", return_value=_cp("")),
+            mock.patch("agent_voice_input.platform_linux._read_x11_clipboard_bytes", side_effect=_read5),
+        ):
+            try:
+                self.assertTrue(plat5.deliver_text("speech-inflight", seq_id=40, origin_window=gui_win).pasted)
+                tmr5 = plat5._clip_restore_timer
+                self.assertIsNotNone(tmr5)
+                self.assertTrue(in_restore_write5.wait(timeout=2.0))
+
+                # Launch persistent write concurrently while restore write is in-flight -> deterministically blocks in cv.wait!
+                persist_done = threading.Event()
+                pw_ok = [False]
+
+                def _do_persist() -> None:
+                    pw_ok[0] = plat5._write_persistent_clipboard("after-inflight")
+                    persist_done.set()
+
+                pw_th = threading.Thread(target=_do_persist, daemon=True)
+                pw_th.start()
+                self.assertTrue(entered_wait5.wait(timeout=2.0), "pw_th did not enter _wait_x11_restore_inflight")
+                self.assertFalse(persist_done.is_set())
+                allow_restore_finish5.set()
+                self.assertTrue(persist_done.wait(timeout=2.0))
+                pw_th.join(timeout=1.0)
+                self.assertTrue(pw_ok[0])
+                plat5.close()
+                assert tmr5 is not None
+                self.assertFalse(tmr5.is_alive())
+            finally:
+                allow_restore_finish5.set()
+                plat5.close()
+        self.assertEqual(restore_write_count[0], 1)
+        self.assertEqual(
+            order_log,
+            [
+                "write:speech-inflight",
+                "restore_read_start",
+                "restore_write_start",
+                "restore_write_done",
+                "write:after-inflight",
+            ],
+        )
+
+        # 6) close() while restore write is in-flight deterministically blocks in wait, does NOT double-restore, and joins timer thread.
+        plat6 = platform_linux.LinuxPlatform(Config(), env=_X11_ENV)
+        in_write6 = threading.Event()
+        release6 = threading.Event()
+        entered_wait6 = threading.Event()
+        restore_writes6 = [0]
+
+        def _write6(data: bytes, *, target: str, deadline: float, cap_sec: float = 0.4) -> bool:
+            del target, deadline, cap_sec
+            if data == b"orig-6":
+                in_write6.set()
+                release6.wait(timeout=2.0)
+                restore_writes6[0] += 1
+            return True
+
+        orig_wait6 = plat6._clip_restore_cv.wait
+
+        def _wrapped_wait6(*args, **kwargs):
+            entered_wait6.set()
+            return orig_wait6(*args, **kwargs)
+
+        with (
+            mock.patch.object(platform_linux, "X11_CLIP_RESTORE_DELAY_SEC", 0.01),
+            mock.patch.object(plat6, "_which", side_effect=lambda n: f"/usr/bin/{n}"),
+            mock.patch.object(plat6, "_query_x11_active_xid", return_value=0x222),
+            mock.patch.object(plat6, "_is_x11_modifier_held", return_value=False),
+            mock.patch.object(plat6, "_backup_x11_clipboard", return_value=("UTF8_STRING", b"orig-6")),
+            mock.patch.object(plat6, "_write_x11_clipboard_bytes", side_effect=_write6),
+            mock.patch.object(plat6._clip_restore_cv, "wait", side_effect=_wrapped_wait6),
+            mock.patch("agent_voice_input.platform_linux.subprocess.run", return_value=_cp("")),
+            mock.patch(
+                "agent_voice_input.platform_linux._read_x11_clipboard_bytes",
+                return_value=b"speech-6",
+            ),
+        ):
+            try:
+                self.assertTrue(plat6.deliver_text("speech-6", seq_id=50, origin_window=gui_win).pasted)
+                tmr6 = plat6._clip_restore_timer
+                self.assertIsNotNone(tmr6)
+                self.assertTrue(in_write6.wait(timeout=2.0))
+
+                close_done = threading.Event()
+
+                def _do_close() -> None:
+                    plat6.close()
+                    close_done.set()
+
+                c_th = threading.Thread(target=_do_close, daemon=True)
+                c_th.start()
+                self.assertTrue(entered_wait6.wait(timeout=2.0), "c_th did not enter _wait_x11_restore_inflight")
+                self.assertFalse(close_done.is_set())
+                release6.set()
+                self.assertTrue(close_done.wait(timeout=2.0))
+                c_th.join(timeout=1.0)
+                assert tmr6 is not None
+                self.assertFalse(tmr6.is_alive())
+            finally:
+                release6.set()
+                plat6.close()
+        self.assertEqual(restore_writes6[0], 1)
+
+        # 7) Exception inside async restore callback is swallowed cleanly and clears _clip_restore_inflight.
+        plat7 = platform_linux.LinuxPlatform(Config(), env=_X11_ENV)
+        boom_evt = threading.Event()
+
+        def _boom(*args, **kwargs):
+            del args, kwargs
+            boom_evt.set()
+            raise RuntimeError("simulated xclip crash")
+
+        with (
+            mock.patch.object(platform_linux, "X11_CLIP_RESTORE_DELAY_SEC", 0.01),
+            mock.patch.object(plat7, "_which", side_effect=lambda n: f"/usr/bin/{n}"),
+            mock.patch.object(plat7, "_query_x11_active_xid", return_value=0x222),
+            mock.patch.object(plat7, "_is_x11_modifier_held", return_value=False),
+            mock.patch.object(plat7, "_backup_x11_clipboard", return_value=("UTF8_STRING", b"orig-7")),
+            mock.patch.object(plat7, "_write_x11_clipboard_bytes", return_value=True),
+            mock.patch("agent_voice_input.platform_linux.subprocess.run", return_value=_cp("")),
+            mock.patch("agent_voice_input.platform_linux._read_x11_clipboard_bytes", side_effect=_boom),
+        ):
+            try:
+                self.assertTrue(plat7.deliver_text("speech-7", seq_id=60, origin_window=gui_win).pasted)
+                self.assertTrue(boom_evt.wait(timeout=2.0))
+                self.assertTrue(plat7._wait_x11_restore_inflight(cap_sec=1.0))
+                self.assertFalse(plat7._clip_restore_inflight)
+            finally:
+                plat7.close()
+
+    def test_x11_inflight_restore_timeout_refuses_competing_writes_and_aborts_late_write(self) -> None:
+        """[P1-1] Timed-out inflight restore wait refuses competing writes (clipboard=False) and stale callback aborts late write."""
+        gui_win = ForegroundWindow(hwnd=0x222, process="code", bundle_id="code")
+
+        # A) _write_persistent_clipboard refuses competing write on timeout; late callback rechecks gen and aborts write.
+        plat_a = platform_linux.LinuxPlatform(Config(), env=_X11_ENV)
+        in_read_a = threading.Event()
+        release_a = threading.Event()
+        writes_a: list[bytes] = []
+
+        def _slow_read_a(*args, **kwargs):
+            del args, kwargs
+            in_read_a.set()
+            release_a.wait(timeout=2.0)
+            return b"u1-a"
+
+        def _write_a(data: bytes, *, target: str, deadline: float, cap_sec: float = 0.4) -> bool:
+            del target, deadline, cap_sec
+            writes_a.append(data)
+            return True
+
+        with (
+            mock.patch.object(platform_linux, "X11_CLIP_RESTORE_DELAY_SEC", 0.01),
+            mock.patch.object(plat_a, "_which", side_effect=lambda n: f"/usr/bin/{n}"),
+            mock.patch.object(plat_a, "_query_x11_active_xid", return_value=0x222),
+            mock.patch.object(plat_a, "_is_x11_modifier_held", return_value=False),
+            mock.patch.object(plat_a, "_backup_x11_clipboard", return_value=("UTF8_STRING", b"orig-a")),
+            mock.patch.object(plat_a, "_write_x11_clipboard_bytes", side_effect=_write_a),
+            mock.patch("agent_voice_input.platform_linux.subprocess.run", return_value=_cp("")),
+            mock.patch("agent_voice_input.platform_linux._read_x11_clipboard_bytes", side_effect=_slow_read_a),
+        ):
+            try:
+                self.assertTrue(plat_a.deliver_text("u1-a", seq_id=1, origin_window=gui_win).pasted)
+                self.assertTrue(in_read_a.wait(timeout=2.0))
+                ok_persist = plat_a._write_persistent_clipboard(
+                    "persist-blocked", deadline=time.monotonic() + 0.05
+                )
+                self.assertFalse(ok_persist)
+                self.assertEqual(writes_a, [b"u1-a"])
+                # Release old callback -> secondary expected_gen check MUST abort late orig-a write!
+                release_a.set()
+                self.assertTrue(plat_a._wait_x11_restore_inflight(cap_sec=1.0))
+                self.assertEqual(writes_a, [b"u1-a"])
+            finally:
+                release_a.set()
+                plat_a.close()
+
+        # B) X11 auto-paste refuses competing write on inflight restore timeout -> clipboard=False, no xdotool, no late write.
+        plat_b = platform_linux.LinuxPlatform(Config(), env=_X11_ENV)
+        in_read_b = threading.Event()
+        release_b = threading.Event()
+        writes_b: list[bytes] = []
+        xdotool_b: list[list[str]] = []
+
+        def _slow_read_b(*args, **kwargs):
+            del args, kwargs
+            in_read_b.set()
+            release_b.wait(timeout=2.0)
+            return b"u1-b"
+
+        def _write_b(data: bytes, *, target: str, deadline: float, cap_sec: float = 0.4) -> bool:
+            del target, deadline, cap_sec
+            writes_b.append(data)
+            return True
+
+        with (
+            mock.patch.object(platform_linux, "X11_CLIP_RESTORE_DELAY_SEC", 0.01),
+            mock.patch.object(plat_b, "_which", side_effect=lambda n: f"/usr/bin/{n}"),
+            mock.patch.object(plat_b, "_query_x11_active_xid", return_value=0x222),
+            mock.patch.object(plat_b, "_is_x11_modifier_held", return_value=False),
+            mock.patch.object(plat_b, "_backup_x11_clipboard", return_value=("UTF8_STRING", b"orig-b")),
+            mock.patch.object(plat_b, "_write_x11_clipboard_bytes", side_effect=_write_b),
+            mock.patch(
+                "agent_voice_input.platform_linux.subprocess.run",
+                side_effect=lambda cmd, **kw: (xdotool_b.append(list(cmd)), _cp(""))[1],
+            ),
+            mock.patch("agent_voice_input.platform_linux._read_x11_clipboard_bytes", side_effect=_slow_read_b),
+        ):
+            try:
+                self.assertTrue(plat_b.deliver_text("u1-b", seq_id=10, origin_window=gui_win).pasted)
+                self.assertTrue(in_read_b.wait(timeout=2.0))
+                out_b2 = plat_b.deliver_text(
+                    "u2-blocked",
+                    seq_id=11,
+                    origin_window=gui_win,
+                    deadline=time.monotonic() + 0.06,
+                )
+                self.assertFalse(out_b2.pasted)
+                self.assertFalse(out_b2.clipboard)
+                self.assertEqual(out_b2.reason, "clipboard_failed")
+                self.assertEqual(writes_b, [b"u1-b"])
+                self.assertEqual(len(xdotool_b), 1)
+                # Release old callback -> secondary expected_gen check MUST abort late orig-b write!
+                release_b.set()
+                self.assertTrue(plat_b._wait_x11_restore_inflight(cap_sec=1.0))
+                self.assertEqual(writes_b, [b"u1-b"])
+            finally:
+                release_b.set()
+                plat_b.close()
+
+    def test_x11_tight_deadline_close_prevents_late_callback_overwrite(self) -> None:
+        """[P1-1 / P2-1] After tight-deadline close() times out waiting, _clip_restore_gen is bumped so late callback skips write."""
+        gui_win = ForegroundWindow(hwnd=0x222, process="code", bundle_id="code")
+        plat = platform_linux.LinuxPlatform(Config(), env=_X11_ENV)
+        in_read = threading.Event()
+        release_read = threading.Event()
+        writes: list[bytes] = []
+
+        def _slow_read(*args, **kwargs):
+            del args, kwargs
+            in_read.set()
+            release_read.wait(timeout=2.0)
+            return b"speech-before-close"
+
+        def _write(data: bytes, *, target: str, deadline: float, cap_sec: float = 0.4) -> bool:
+            del target, deadline, cap_sec
+            writes.append(data)
+            return True
+
+        with (
+            mock.patch.object(platform_linux, "X11_CLIP_RESTORE_DELAY_SEC", 0.01),
+            mock.patch.object(plat, "_which", side_effect=lambda n: f"/usr/bin/{n}"),
+            mock.patch.object(plat, "_query_x11_active_xid", return_value=0x222),
+            mock.patch.object(plat, "_is_x11_modifier_held", return_value=False),
+            mock.patch.object(plat, "_backup_x11_clipboard", return_value=("UTF8_STRING", b"orig-stale")),
+            mock.patch.object(plat, "_write_x11_clipboard_bytes", side_effect=_write),
+            mock.patch("agent_voice_input.platform_linux.subprocess.run", return_value=_cp("")),
+            mock.patch("agent_voice_input.platform_linux._read_x11_clipboard_bytes", side_effect=_slow_read),
+        ):
+            try:
+                self.assertTrue(plat.deliver_text("speech-before-close", seq_id=1, origin_window=gui_win).pasted)
+                tmr = plat._clip_restore_timer
+                self.assertIsNotNone(tmr)
+                self.assertTrue(in_read.wait(timeout=2.0))
+
+                # Tight deadline close() times out waiting, bumps _clip_restore_gen, and returns promptly.
+                plat.close(deadline=time.monotonic() + 0.04)
+                self.assertTrue(plat._closed)
+
+                # Release the slow readback (which returns b"speech-before-close" as if read finished right before).
+                # Secondary expected_gen check MUST prevent writing b"orig-stale" after close() returned!
+                release_read.set()
+                self.assertTrue(plat._wait_x11_restore_inflight(cap_sec=1.0))
+                assert tmr is not None
+                tmr.join(timeout=1.0)
+                self.assertFalse(tmr.is_alive())
+                self.assertEqual(writes, [b"speech-before-close"])
+            finally:
+                release_read.set()
+                plat.close()
+
+    def test_x11_normal_close_allows_inflight_readback_to_complete_restore(self) -> None:
+        """[R2 P1-1] Normal close() while restore callback is in readback waits and lets it finish writing orig."""
+        gui_win = ForegroundWindow(hwnd=0x222, process="code", bundle_id="code")
+        plat = platform_linux.LinuxPlatform(Config(), env=_X11_ENV)
+        in_read = threading.Event()
+        release_read = threading.Event()
+        close_entered_wait = threading.Event()
+        writes: list[tuple[bytes, str]] = []
+
+        def _slow_read(*args, **kwargs):
+            del args, kwargs
+            in_read.set()
+            release_read.wait(timeout=2.0)
+            return b"speech-in-read"
+
+        def _write(data: bytes, *, target: str, deadline: float, cap_sec: float = 0.4) -> bool:
+            del deadline, cap_sec
+            writes.append((data, target))
+            return True
+
+        orig_wait = plat._clip_restore_cv.wait
+
+        def _wrapped_wait(*args, **kwargs):
+            close_entered_wait.set()
+            return orig_wait(*args, **kwargs)
+
+        with (
+            mock.patch.object(platform_linux, "X11_CLIP_RESTORE_DELAY_SEC", 0.01),
+            mock.patch.object(plat, "_which", side_effect=lambda n: f"/usr/bin/{n}"),
+            mock.patch.object(plat, "_query_x11_active_xid", return_value=0x222),
+            mock.patch.object(plat, "_is_x11_modifier_held", return_value=False),
+            mock.patch.object(plat, "_backup_x11_clipboard", return_value=("UTF8_STRING", b"orig-preserved")),
+            mock.patch.object(plat, "_write_x11_clipboard_bytes", side_effect=_write),
+            mock.patch.object(plat._clip_restore_cv, "wait", side_effect=_wrapped_wait),
+            mock.patch("agent_voice_input.platform_linux.subprocess.run", return_value=_cp("")),
+            mock.patch("agent_voice_input.platform_linux._read_x11_clipboard_bytes", side_effect=_slow_read),
+        ):
+            try:
+                self.assertTrue(plat.deliver_text("speech-in-read", seq_id=1, origin_window=gui_win).pasted)
+                tmr = plat._clip_restore_timer
+                self.assertIsNotNone(tmr)
+                self.assertTrue(in_read.wait(timeout=2.0))
+
+                close_done = threading.Event()
+
+                def _do_close() -> None:
+                    plat.close()
+                    close_done.set()
+
+                c_th = threading.Thread(target=_do_close, daemon=True)
+                c_th.start()
+                self.assertTrue(close_entered_wait.wait(timeout=2.0), "close() did not wait for in-flight restore")
+                self.assertTrue(plat._closed)
+                self.assertFalse(close_done.is_set())
+
+                # Release readback -> secondary expected_gen check MUST pass (gen not bumped yet) and restore orig!
+                release_read.set()
+                self.assertTrue(close_done.wait(timeout=2.0), "close() did not finish after readback released")
+                c_th.join(timeout=1.0)
+                assert tmr is not None
+                self.assertFalse(tmr.is_alive())
+                self.assertFalse(plat._clip_restore_inflight)
+                self.assertEqual(
+                    writes,
+                    [
+                        (b"speech-in-read", "UTF8_STRING"),
+                        (b"orig-preserved", "UTF8_STRING"),
+                    ],
+                )
+            finally:
+                release_read.set()
+                plat.close()
+
+    def test_x11_close_sync_flush_reserves_inflight_without_gap(self) -> None:
+        """[R2 P2-1] close() atomically reserves _clip_restore_inflight before unlocking so concurrent writes block without gap."""
+        gui_win = ForegroundWindow(hwnd=0x222, process="code", bundle_id="code")
+        plat = platform_linux.LinuxPlatform(Config(), env=_X11_ENV)
+        in_flush_read = threading.Event()
+        release_flush = threading.Event()
+        persist_entered_wait = threading.Event()
+        cancel_probe_states: list[tuple[bool, bool]] = []
+        order_log: list[str] = []
+
+        def _flush_read(*args, **kwargs):
+            del args, kwargs
+            order_log.append("flush_read_start")
+            self.assertFalse(plat._clip_restore_pending)
+            self.assertTrue(plat._clip_restore_inflight)
+            in_flush_read.set()
+            release_flush.wait(timeout=2.0)
+            return b"speech-flush"
+
+        def _track_write(data: bytes, *, target: str, deadline: float, cap_sec: float = 0.4) -> bool:
+            del target, deadline, cap_sec
+            order_log.append(f"write:{data.decode('utf-8')}")
+            return True
+
+        orig_wait = plat._clip_restore_cv.wait
+
+        def _wrapped_wait(*args, **kwargs):
+            persist_entered_wait.set()
+            return orig_wait(*args, **kwargs)
+
+        with (
+            mock.patch.object(platform_linux, "X11_CLIP_RESTORE_DELAY_SEC", 5.0),
+            mock.patch.object(plat, "_which", side_effect=lambda n: f"/usr/bin/{n}"),
+            mock.patch.object(plat, "_query_x11_active_xid", return_value=0x222),
+            mock.patch.object(plat, "_is_x11_modifier_held", return_value=False),
+            mock.patch.object(plat, "_backup_x11_clipboard", return_value=("UTF8_STRING", b"orig-flush")),
+            mock.patch.object(plat, "_write_x11_clipboard_bytes", side_effect=_track_write),
+            mock.patch.object(plat._clip_restore_cv, "wait", side_effect=_wrapped_wait),
+            mock.patch("agent_voice_input.platform_linux.subprocess.run", return_value=_cp("")),
+            mock.patch("agent_voice_input.platform_linux._read_x11_clipboard_bytes", side_effect=_flush_read),
+        ):
+            try:
+                self.assertTrue(plat.deliver_text("speech-flush", seq_id=1, origin_window=gui_win).pasted)
+                tmr = plat._clip_restore_timer
+                self.assertIsNotNone(tmr)
+                assert tmr is not None
+                orig_cancel = tmr.cancel
+
+                def _probed_cancel() -> None:
+                    # Immediately after close() releases the lock (where the old gap lived),
+                    # _clip_restore_inflight MUST already be True while _clip_restore_pending is False.
+                    cancel_probe_states.append((plat._clip_restore_pending, plat._clip_restore_inflight))
+                    orig_cancel()
+
+                close_done = threading.Event()
+                with mock.patch.object(tmr, "cancel", side_effect=_probed_cancel):
+                    def _do_close() -> None:
+                        plat.close()
+                        close_done.set()
+
+                    c_th = threading.Thread(target=_do_close, daemon=True)
+                    c_th.start()
+                    self.assertTrue(in_flush_read.wait(timeout=2.0), "close() did not enter sync flush readback")
+                    self.assertEqual(cancel_probe_states, [(False, True)])
+
+                    # Launch a concurrent persistent write while sync flush is running -> MUST block in cv.wait!
+                    persist_done = threading.Event()
+                    pw_ok = [False]
+
+                    def _do_persist() -> None:
+                        pw_ok[0] = plat._write_persistent_clipboard("concurrent-persist")
+                        persist_done.set()
+
+                    pw_th = threading.Thread(target=_do_persist, daemon=True)
+                    pw_th.start()
+                    self.assertTrue(
+                        persist_entered_wait.wait(timeout=2.0),
+                        "concurrent persistent write did not wait for close() sync flush",
+                    )
+                    self.assertFalse(persist_done.is_set())
+
+                    release_flush.set()
+                    self.assertTrue(close_done.wait(timeout=2.0))
+                    self.assertTrue(persist_done.wait(timeout=2.0))
+                    c_th.join(timeout=1.0)
+                    pw_th.join(timeout=1.0)
+                    self.assertTrue(pw_ok[0])
+                    self.assertFalse(tmr.is_alive())
+                    self.assertFalse(plat._clip_restore_inflight)
+            finally:
+                release_flush.set()
+                plat.close()
+
+        self.assertEqual(
+            order_log,
+            [
+                "write:speech-flush",
+                "flush_read_start",
+                "write:orig-flush",
+                "write:concurrent-persist",
+            ],
+        )
+
+    def test_x11_rapid_fire_reuse_invalidated_when_old_timer_fires_before_commit(self) -> None:
+        """[P1-2] If user copies new content and old timer fires before utterance 2 commits, reuse_valid=False drops stale orig backup."""
+        gui_win = ForegroundWindow(hwnd=0x222, process="code", bundle_id="code")
+        plat = platform_linux.LinuxPlatform(Config(), env=_X11_ENV)
+        clip = {"bytes": b"orig-before-u1"}
+        writes: list[bytes] = []
+
+        def _write(data: bytes, *, target: str, deadline: float, cap_sec: float = 0.4) -> bool:
+            del target, deadline, cap_sec
+            writes.append(data)
+            clip["bytes"] = data
+            return True
+
+        with (
+            mock.patch.object(platform_linux, "X11_CLIP_RESTORE_DELAY_SEC", 5.0),
+            mock.patch.object(plat, "_which", side_effect=lambda n: f"/usr/bin/{n}"),
+            mock.patch.object(plat, "_query_x11_active_xid", return_value=0x222),
+            mock.patch.object(plat, "_is_x11_modifier_held", return_value=False),
+            mock.patch.object(plat, "_backup_x11_clipboard", return_value=("UTF8_STRING", b"orig-before-u1")),
+            mock.patch.object(plat, "_write_x11_clipboard_bytes", side_effect=_write),
+            mock.patch("agent_voice_input.platform_linux.subprocess.run", return_value=_cp("")),
+            mock.patch(
+                "agent_voice_input.platform_linux._read_x11_clipboard_bytes",
+                side_effect=lambda *a, **kw: clip["bytes"],
+            ),
+        ):
+            try:
+                self.assertTrue(plat.deliver_text("u1", seq_id=1, origin_window=gui_win).pasted)
+                u1_gen = plat._clip_restore_gen
+                self.assertTrue(plat._clip_restore_pending)
+
+                def _fire_old_timer_with_fresh_user_copy() -> bool:
+                    # Between utterance 2's rapid-fire readback (which saw u1) and _confirm_commit(),
+                    # the user copies fresh text and utterance 1's timer wakes up and abandons restore.
+                    clip["bytes"] = b"user-fresh-copy"
+                    plat._run_x11_restore_timer(u1_gen)
+                    return True
+
+                out2 = plat.deliver_text(
+                    "u2",
+                    seq_id=2,
+                    origin_window=gui_win,
+                    before_commit=_fire_old_timer_with_fresh_user_copy,
+                )
+                self.assertTrue(out2.pasted)
+                # Because reuse_valid=False, utterance 2 MUST NOT arm a restore timer with stale orig-before-u1!
+                self.assertFalse(plat._clip_restore_pending)
+                self.assertEqual(plat.async_clipboard_restore_sec, 0.0)
+                plat.close()
+                self.assertEqual(writes, [b"u1", b"u2"])
+                self.assertNotIn(b"orig-before-u1", writes)
+            finally:
+                plat.close()
+
+    def test_x11_rapid_fire_none_readback_skips_backup_never_captures_prior_speech(self) -> None:
+        """[P1-2] When rapid-fire UTF8_STRING readback returns None, skip backup instead of recapturing prior speech u1."""
+        gui_win = ForegroundWindow(hwnd=0x222, process="code", bundle_id="code")
+        plat = platform_linux.LinuxPlatform(Config(), env=_X11_ENV)
+        clip = {"bytes": b"orig-clip"}
+        writes: list[bytes] = []
+        backup_calls = [0]
+
+        def _backup(xclip_bin: str, *, deadline: float):
+            del xclip_bin, deadline
+            backup_calls[0] += 1
+            return ("UTF8_STRING", clip["bytes"])
+
+        def _write(data: bytes, *, target: str, deadline: float, cap_sec: float = 0.4) -> bool:
+            del target, deadline, cap_sec
+            writes.append(data)
+            clip["bytes"] = data
+            return True
+
+        with (
+            mock.patch.object(platform_linux, "X11_CLIP_RESTORE_DELAY_SEC", 5.0),
+            mock.patch.object(plat, "_which", side_effect=lambda n: f"/usr/bin/{n}"),
+            mock.patch.object(plat, "_query_x11_active_xid", return_value=0x222),
+            mock.patch.object(plat, "_is_x11_modifier_held", return_value=False),
+            mock.patch.object(plat, "_backup_x11_clipboard", side_effect=_backup),
+            mock.patch.object(plat, "_write_x11_clipboard_bytes", side_effect=_write),
+            mock.patch("agent_voice_input.platform_linux.subprocess.run", return_value=_cp("")),
+            mock.patch("agent_voice_input.platform_linux._read_x11_clipboard_bytes", return_value=None),
+        ):
+            try:
+                self.assertTrue(plat.deliver_text("u1", seq_id=1, origin_window=gui_win).pasted)
+                self.assertEqual(backup_calls[0], 1)
+                self.assertEqual(clip["bytes"], b"u1")
+
+                # Rapid-fire utterance 2: readback returns None -> MUST skip _backup_x11_clipboard() and arm no restore!
+                out2 = plat.deliver_text("u2", seq_id=2, origin_window=gui_win)
+                self.assertTrue(out2.pasted)
+                self.assertEqual(backup_calls[0], 1)
+                self.assertFalse(plat._clip_restore_pending)
+                self.assertEqual(plat.async_clipboard_restore_sec, 0.0)
+                plat.close()
+                self.assertEqual(writes, [b"u1", b"u2"])
+            finally:
+                plat.close()
+
+    def test_x11_modifier_pressed_during_settle_or_before_xdotool_downgrades_to_hotkey_held(self) -> None:
+        """[P1-3] Settle wait runs before modifier check, and pre-key recheck catches late modifier press without calling xdotool."""
+        gui_win = ForegroundWindow(hwnd=0x222, process="code", bundle_id="code")
+
+        # A) Modifier starts released at entry, gets pressed during before_clipboard_write settle wait -> hotkey_held, no xdotool.
+        plat_a = platform_linux.LinuxPlatform(Config(), env=_X11_ENV)
+        mod_a = {"held": False}
+        order_a: list[str] = []
+        persisted_a: list[str] = []
+
+        def _settle_press_mod() -> bool:
+            order_a.append("settle")
+            mod_a["held"] = True
+            return True
+
+        def _check_mod_a() -> bool:
+            order_a.append(f"mod:{mod_a['held']}")
+            return mod_a["held"]
+
+        with (
+            mock.patch.object(plat_a, "_which", side_effect=lambda n: f"/usr/bin/{n}"),
+            mock.patch.object(plat_a, "_query_x11_active_xid", return_value=0x222),
+            mock.patch.object(plat_a, "_is_x11_modifier_held", side_effect=_check_mod_a),
+            mock.patch.object(
+                plat_a,
+                "_write_persistent_clipboard",
+                side_effect=lambda txt, **kw: (persisted_a.append(txt), True)[1],
+            ),
+            mock.patch(
+                "agent_voice_input.platform_linux.subprocess.run",
+                side_effect=AssertionError("xdotool must NOT run when modifier is held after settle"),
+            ),
+        ):
+            try:
+                out_a = plat_a.deliver_text(
+                    "speech-settle-mod",
+                    seq_id=1,
+                    origin_window=gui_win,
+                    before_clipboard_write=_settle_press_mod,
+                    suppress_beep=True,
+                    deadline=time.monotonic() + 2.0,
+                )
+            finally:
+                plat_a.close()
+        self.assertFalse(out_a.pasted)
+        self.assertTrue(out_a.clipboard)
+        self.assertFalse(out_a.used_clipboard_paste)
+        self.assertEqual(out_a.reason, "hotkey_held")
+        self.assertEqual(persisted_a, ["speech-settle-mod"])
+        self.assertEqual(order_a[:2], ["settle", "mod:True"])
+
+        # B) Modifier released during initial check, then pressed right before xdotool key -> post-write hotkey_held, no xdotool.
+        plat_b = platform_linux.LinuxPlatform(Config(), env=_X11_ENV)
+        mod_b = {"held": False}
+
+        def _write_then_press_mod(
+            data: bytes, *, target: str, deadline: float, cap_sec: float = 0.4
+        ) -> bool:
+            del data, target, deadline, cap_sec
+            mod_b["held"] = True
+            return True
+
+        with (
+            mock.patch.object(plat_b, "_which", side_effect=lambda n: f"/usr/bin/{n}"),
+            mock.patch.object(plat_b, "_query_x11_active_xid", return_value=0x222),
+            mock.patch.object(plat_b, "_is_x11_modifier_held", side_effect=lambda: mod_b["held"]),
+            mock.patch.object(plat_b, "_backup_x11_clipboard", return_value=("UTF8_STRING", b"orig")),
+            mock.patch.object(plat_b, "_write_x11_clipboard_bytes", side_effect=_write_then_press_mod),
+            mock.patch(
+                "agent_voice_input.platform_linux._read_x11_clipboard_bytes",
+                return_value=b"speech-late-mod",
+            ),
+            mock.patch(
+                "agent_voice_input.platform_linux.subprocess.run",
+                side_effect=AssertionError("xdotool must NOT run when modifier is pressed before key"),
+            ),
+        ):
+            try:
+                out_b = plat_b.deliver_text(
+                    "speech-late-mod",
+                    seq_id=2,
+                    origin_window=gui_win,
+                    suppress_beep=True,
+                )
+            finally:
+                plat_b.close()
+        self.assertFalse(out_b.pasted)
+        self.assertTrue(out_b.clipboard)
+        self.assertFalse(out_b.used_clipboard_paste)
+        self.assertEqual(out_b.reason, "hotkey_held")
 
     def test_x11_post_write_fallback_clipboard_write_failure_reports_clipboard_false(self) -> None:
         """Failed fallback_clipboard_text writes on focus drift or xdotool failure must return clipboard=False."""

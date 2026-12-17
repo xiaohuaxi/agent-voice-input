@@ -620,7 +620,7 @@ struct MacShimMain {
                                         return
                                     }
                                     // Atomic main-thread sequence (<1ms, zero async, zero focus re-check):
-                                    // cancel old timer -> write transient text -> record writtenChangeCount -> post Cmd+V -> arm 250ms timer
+                                    // cancel old timer -> write transient text -> record writtenChangeCount -> post Cmd+V -> arm 1200ms timer
                                     guard pasteboardGuard.writeTransient(pasteTxt, snap: effectiveSnap) else {
                                         replyPaste(false, false, "clipboard_failed", focus.fgName, true, nil)
                                         return

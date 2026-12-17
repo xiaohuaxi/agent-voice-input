@@ -5070,7 +5070,7 @@ class SerialPipelineAndPasteBoundaryTests(unittest.TestCase):
                 t_a = _QueuedUtterance(seq_id=1, raw_wav=b"", audio_source="winmm", origin_win=origin, cancel_token=CancelToken())
                 out_a = daemon_ab._deliver_for_utterance(t_a, "第一句A", origin)
                 self.assertTrue(out_a.pasted and out_a.used_clipboard_paste)
-                # Advance only 30ms (< 500ms WSL restore settle window) then deliver drifted utterance B
+                # Advance only 30ms (< 1200ms WSL restore settle window) then deliver drifted utterance B
                 now_t[0] += 0.03
                 drifted_b = ForegroundWindow(hwnd=321, process="WindowsTerminal", title="codex", origin_drifted=True)
                 t_b = _QueuedUtterance(seq_id=2, raw_wav=b"", audio_source="winmm", origin_win=drifted_b, cancel_token=CancelToken())
@@ -5078,10 +5078,10 @@ class SerialPipelineAndPasteBoundaryTests(unittest.TestCase):
                 self.assertFalse(out_b.pasted)
                 self.assertTrue(out_b.clipboard)
                 self.assertEqual(out_b.reason, "focus_changed")
-                # B MUST have slept remaining ~0.47s BEFORE issuing force_clipboard_only!
+                # B MUST have slept remaining ~1.17s BEFORE issuing force_clipboard_only!
                 self.assertEqual(
                     order_log,
-                    [("paste:第一句A", 200.0), ("sleep", 0.47), ("fallback_copy:切窗句B", 200.5)],
+                    [("paste:第一句A", 200.0), ("sleep", 1.17), ("fallback_copy:切窗句B", 201.2)],
                 )
             finally:
                 wsl_ab._shim = None
@@ -9900,7 +9900,7 @@ class V092aInflightCancelAndConcurrentStage2Tests(unittest.TestCase):
             "Clipboard Viewer Ignore",
             "AgentVoiceInputTransient",
             "AgentVoiceInputRestored",
-            "ClipRestoreDelayMs = 500",
+            "ClipRestoreDelayMs = 1200",
             "ArmPendingClipRestore",
             "IsCurrentTransientClipOwned",
             "CancelPendingClipRestore",

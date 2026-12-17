@@ -54,8 +54,8 @@ WSL_FG_PROBE_BUDGET_SEC: float = 3.0
 WSL_STANDALONE_FG_PROBE_TIMEOUT_SEC: float = 5.0
 WSL_DELIVER_WORK_BUDGET_SEC: float = 8.0
 WSL_DELIVER_FG_RECHECK_BUDGET_SEC: float = 3.0
-# Keep aligned with win_shim/ClipboardGuard.cs ClipRestoreDelayMs (500ms).
-WSL_CLIP_RESTORE_DELAY_SEC: float = 0.5
+# Keep aligned with win_shim/ClipboardGuard.cs ClipRestoreDelayMs (1200ms).
+WSL_CLIP_RESTORE_DELAY_SEC: float = 1.2
 WSL_WASAPI_REC_START_TIMEOUT_SEC: float = 8.0
 WSL_PULSE_FFMPEG_STARTUP_TIMEOUT_SEC: float = 6.0
 _WSL_SLOW_START_NOTICE_SEC: float = 2.0
