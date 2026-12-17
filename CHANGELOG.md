@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.26.3] - 2026-12-17
+
 ### Changed
 - **Unified `1.2s` (`1200ms`) asynchronous clipboard restore window across macOS, WSL2, and Linux X11**: Raised clipboard restore delays to `1200ms` across `mac_shim/ClipboardGuard.swift`, `win_shim/ClipboardGuard.cs`, and `platform_linux.py` (`X11_CLIP_RESTORE_DELAY_SEC = 1.2`, keeping Wayland `0.0s`) so busy or Electron/X11 target apps finish reading dictated text before the original clipboard is restored instead of pasting stale pre-dictation content. Migrated Linux X11 auto-paste from synchronous `150ms` blocking settle to a thread-safe single-slot asynchronous restore timer with rapid-fire backup reuse, post-`_confirm_commit()` cancellation, persistent-write cancellation, and bounded `close()` drain/flush, and aligned consecutive paste pacing and short-lived `once`/`retry` exit waits across all three platforms.
 - **Native ACP `systemPrompt.append` across `agy` modes & gated high-fidelity `<task_reminder>` for `agent` mode**: Probed `agentCapabilities._meta.antigravity.systemPrompt.append` on `agy acp` `initialize` (including prewarm) so cold sessions (`session/new`) across both `agent` and `general` modes (stateless and `general_history` global thread) place the full refiner system prompt in the native system layer (stripping the duplicated user-message prefix while keeping the `175 KB` guard, `prompt_hash` isolation, bidirectional capability-switch cold rebuild, and default `session_max_turns = 0`—unlimited for `agent` threads while `general_history` global threads retain their 60-turn cap), and coupled a standalone `AGY_AGENT_HIGH_FIDELITY_TASK_REMINDER` exclusively for `agent`-mode drafts hitting `>= 400` chars or `>= 300` chars with `>= 30K` context chars (across full and budget-degraded candidates without busting warm KV reuse). Older `agy` binaries lacking `systemPrompt.append` fall back completely to the legacy inline prompt + standard `REFINER_TASK_REMINDER`, `general` mode never activates the `agent`-only high-fidelity reminder, and all shared cross-provider prompt constants remain byte-for-byte unchanged.
@@ -472,7 +474,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 - **Initial WSL2 release**: Two-stage context-aware voice input daemon and CLI for coding agents (**Codex**, **Claude Code**, **AGY**) on Windows + WSL2, featuring native `win_shim.ps1` WASAPI capture, global hotkey & HUD bridge, active terminal session discovery, `ffmpeg` loudness normalization with local silence gating, and safe paste without auto-pressing `Enter`.
 
-[Unreleased]: https://github.com/xiaohuaxi/agent-voice-input/compare/v0.26.2...HEAD
+[Unreleased]: https://github.com/xiaohuaxi/agent-voice-input/compare/v0.26.3...HEAD
+[0.26.3]: https://github.com/xiaohuaxi/agent-voice-input/compare/v0.26.2...v0.26.3
 [0.26.2]: https://github.com/xiaohuaxi/agent-voice-input/compare/v0.26.1...v0.26.2
 [0.26.1]: https://github.com/xiaohuaxi/agent-voice-input/compare/v0.26.0...v0.26.1
 [0.26.0]: https://github.com/xiaohuaxi/agent-voice-input/compare/v0.25.0...v0.26.0
