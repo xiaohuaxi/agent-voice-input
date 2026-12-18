@@ -7,13 +7,14 @@ import json
 import os
 import random
 import re
-import signal
 import subprocess
 import threading
 import time
 from typing import Any, Callable, Mapping, Sequence
 import urllib.parse
 import uuid
+
+from . import _os_compat
 
 from ._remote_probe import (
     PRIOR_SESSION_PREFIX,
@@ -1194,54 +1195,72 @@ def compute_context_delta(
     return True, delta
 
 
-def _agy_group_alive(pgid: int) -> bool:
-    try:
-        os.killpg(pgid, 0)
-        return True
-    except ProcessLookupError:
-        return False
-    except PermissionError:  # pragma: no cover - OS permission edge for process group probe
-        return True
+def _agy_group_alive(target: Any) -> bool:
+    return _os_compat.is_process_tree_alive(target)
 
 
 is_process_group_alive = _agy_group_alive
 
 
-def stop_process_group(proc: subprocess.Popen[str], *, fast: bool = False) -> None:
-    """Stop a subprocess and its entire POSIX process group with staged escalation."""
-    pgid = proc.pid
-    if not fast and proc.poll() is None:
-        try:
-            if proc.stdin is not None and not proc.stdin.closed:
-                proc.stdin.close()
-        except OSError:
-            pass
-        grace_dl = time.monotonic() + 0.3
-        while time.monotonic() < grace_dl:
-            if proc.poll() is not None and not is_process_group_alive(pgid):
-                break
-            time.sleep(0.02)
-    stages = (
-        ((signal.SIGTERM, 0.15), (signal.SIGKILL, 1.0))
-        if fast
-        else ((signal.SIGINT, 0.3), (signal.SIGTERM, 0.5), (signal.SIGKILL, 1.0))
+def stop_process_group(
+    target: _os_compat.ChildProcessTree | subprocess.Popen[str],
+    *,
+    fast: bool = False,
+    close_stdin: Callable[[], bool] | None = None,
+) -> None:
+    """Stop a managed subprocess tree (or legacy bare ``Popen``) with staged escalation."""
+    tree = (
+        target
+        if isinstance(target, _os_compat.ChildProcessTree)
+        else _os_compat.ChildProcessTree(target)
     )
-    for sig, wait_s in stages:
-        if proc.poll() is not None and not is_process_group_alive(pgid):
-            break
-        try:
-            os.killpg(pgid, sig)
-        except (ProcessLookupError, PermissionError):
-            pass
-        dl = time.monotonic() + wait_s
-        while time.monotonic() < dl:
-            if proc.poll() is not None and not is_process_group_alive(pgid):
-                break
-            time.sleep(0.02)
+    proc = tree.proc
     try:
-        proc.wait(timeout=1.0)
-    except subprocess.TimeoutExpired:  # pragma: no cover - unkillable D-state process
-        pass
+        if not fast and proc.poll() is None:
+            eof_sent = False
+            eff_close_stdin = close_stdin if close_stdin is not None else tree.close_stdin_fn
+            if eff_close_stdin is not None:
+                eof_sent = bool(eff_close_stdin())
+            else:
+                try:
+                    if proc.stdin is not None and not proc.stdin.closed:
+                        proc.stdin.close()
+                    eof_sent = True
+                except OSError:
+                    eof_sent = False
+            if eof_sent:
+                grace_dl = time.monotonic() + _os_compat.process_tree_eof_grace_sec()
+                while time.monotonic() < grace_dl:
+                    if not tree.is_alive():
+                        break
+                    time.sleep(0.02)
+
+        stages: tuple[tuple[str, float], ...] = (
+            (("term", 0.15), ("kill", 1.0))
+            if fast
+            else (("int", 0.3), ("term", 0.5), ("kill", 1.0))
+        )
+        for action, wait_s in stages:
+            if not tree.is_alive():
+                break
+            if action == "int":
+                if not tree.interrupt():
+                    continue
+            elif action == "term":
+                tree.terminate(hard=False)
+            else:
+                tree.terminate(hard=True)
+            dl = time.monotonic() + wait_s
+            while time.monotonic() < dl:
+                if not tree.is_alive():
+                    break
+                time.sleep(0.02)
+        try:
+            proc.wait(timeout=1.0)
+        except subprocess.TimeoutExpired:  # pragma: no cover - unkillable D-state process
+            pass
+    finally:
+        tree.close()
 
 
 def acquire_lock_until(

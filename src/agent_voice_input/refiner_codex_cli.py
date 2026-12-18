@@ -12,14 +12,12 @@ from pathlib import Path
 import queue
 import random
 import re
-import selectors
-import signal
 import subprocess
 import threading
 import time
 from typing import Any, Callable, Collection, Mapping, Sequence
 
-from . import __version__
+from . import _os_compat, __version__
 from .cancel import CancelToken, combine_cancel_check as _combine_cancel_check
 from .config import (
     Config,
@@ -28,6 +26,7 @@ from .config import (
     find_codex_bin,
     format_unsupported_local_cli_refiner_message,
     get_runtime_dir,
+    inspect_codex_bin,
     is_hermetic_env,
     needs_codex_cli_auto_probe,
     normalize_refiner_provider,
@@ -133,6 +132,31 @@ _CODEX_OPT_OUT_NOTIFICATIONS: tuple[str, ...] = (
 )
 
 _CODEX_ALLOWED_ITEM_TYPES: frozenset[str] = frozenset({"userMessage", "agentMessage", "reasoning"})
+
+
+def _codex_find_disallowed_tool_item(msg: Mapping[str, Any]) -> str | None:
+    """Return disallowed tool item type in ``item/started``, ``item/completed``, or ``turn/completed.items``."""
+    method = msg.get("method")
+    if not isinstance(method, str):
+        return None
+    params = msg.get("params") if isinstance(msg.get("params"), Mapping) else {}
+    if method in ("item/started", "item/completed"):
+        item = params.get("item")
+        if isinstance(item, Mapping):
+            it_type = str(item.get("type") or "").strip()
+            if it_type and it_type not in _CODEX_ALLOWED_ITEM_TYPES:
+                return it_type
+        return None
+    if method == "turn/completed":
+        turn_obj = params.get("turn") if isinstance(params.get("turn"), Mapping) else {}
+        items = turn_obj.get("items")
+        if isinstance(items, Sequence) and not isinstance(items, (str, bytes)):
+            for it in items:
+                if isinstance(it, Mapping):
+                    it_type = str(it.get("type") or "").strip()
+                    if it_type and it_type not in _CODEX_ALLOWED_ITEM_TYPES:
+                        return it_type
+    return None
 
 _CODEX_NON_RETRYABLE_SOURCES: frozenset[str] = frozenset(
     {
@@ -257,20 +281,23 @@ def _codex_safe_token(val: Any) -> str:
 
 def _codex_child_env(env: Mapping[str, str]) -> dict[str, str]:
     """Build strict allowlisted child env for ``codex`` (strips API keys, base URLs, and shell hooks)."""
-    out: dict[str, str] = {}
-    for k, v in env.items():
-        if k in _CODEX_ENV_KEEP or k.startswith(_CODEX_ENV_PREFIXES):
-            out[k] = v
-    return out
+    return _os_compat.filter_child_env(
+        env,
+        allowed_keys=_CODEX_ENV_KEEP,
+        allowed_prefixes=_CODEX_ENV_PREFIXES,
+        strip_keys=("CODEX_API_KEY",),
+        strip_prefixes=("OPENAI_",),
+    )
 
 
 def _codex_build_app_server_cmd(
-    codex_bin: str,
+    codex_bin: str | Sequence[str],
     *,
     pruned_features: Collection[str] = (),
 ) -> list[str]:
     """Build ``codex app-server`` launch command (no ``service_tier`` override, no ``--strict-config``)."""
-    cmd = [codex_bin, "app-server", "--listen", "stdio://"]
+    prefix = [codex_bin] if isinstance(codex_bin, str) else list(codex_bin)
+    cmd = [*prefix, "app-server", "--listen", "stdio://"]
     for override in _CODEX_REQUIRED_CONFIG_OVERRIDES:
         cmd.extend(("-c", override))
     pruned = frozenset(pruned_features) if pruned_features else frozenset()
@@ -335,7 +362,7 @@ def resolve_codex_cli_status(
 
     eff_env = os.environ if env is None else env
     explicit_bin = codex_bin.strip() if isinstance(codex_bin, str) and codex_bin.strip() else ""
-    if not explicit_bin and is_hermetic_env(env) and not (eff_env.get("CODEX_BIN") or "").strip():
+    if not explicit_bin and is_hermetic_env(env) and not (_os_compat.env_lookup_ci(eff_env, "CODEX_BIN") or "").strip():
         return {
             "state": "skipped",
             "bin": "",
@@ -344,28 +371,52 @@ def resolve_codex_cli_status(
 
     eff_bin = explicit_bin or (find_codex_bin(env) or "")
     if not eff_bin:
+        _, explicit_err, explicit_target = inspect_codex_bin(env)
+        if explicit_err:
+            return {
+                "state": "error",
+                "bin": explicit_target,
+                "reason": explicit_err,
+            }
         return {
             "state": "missing_cli",
             "bin": "",
             "reason": "codex CLI not found in PATH",
         }
 
-    tmo = max(0.05, float(timeout_sec))
-    proc: subprocess.Popen[str] | None = None
     try:
-        proc = subprocess.Popen(
-            [eff_bin, "login", "status"],
+        argv_prefix = _os_compat.resolve_local_cli_command(
+            eff_bin, env=eff_env, allow_js_entry=True
+        )
+    except FileNotFoundError:
+        return {
+            "state": "missing_cli",
+            "bin": "",
+            "reason": "codex CLI not found in PATH",
+        }
+    except ValueError as exc:
+        return {
+            "state": "error",
+            "bin": eff_bin,
+            "reason": str(exc),
+        }
+
+    tmo = max(0.05, float(timeout_sec))
+    tree: _os_compat.ChildProcessTree | None = None
+    try:
+        tree = _os_compat.spawn_process_tree(
+            [*argv_prefix, "login", "status"],
+            popen_fn=subprocess.Popen,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             env=_codex_child_env(eff_env),
-            start_new_session=True,
             text=True,
             encoding="utf-8",
             errors="replace",
         )
-        out_txt, err_txt = proc.communicate(timeout=tmo)
-        rc = proc.returncode
+        out_txt, err_txt = tree.proc.communicate(timeout=tmo)
+        rc = tree.proc.returncode
     except FileNotFoundError:
         return {
             "state": "missing_cli",
@@ -373,26 +424,31 @@ def resolve_codex_cli_status(
             "reason": "codex CLI not found in PATH",
         }
     except subprocess.TimeoutExpired:
-        if proc is not None:
-            stop_process_group(proc, fast=True)
-            _codex_close_pipes(proc)
+        if tree is not None:
+            stop_process_group(tree, fast=True)
+            try:
+                tree.proc.communicate(timeout=0.5)
+            except Exception:
+                pass
+            _codex_close_pipes(tree.proc)
         return {
             "state": "error",
             "bin": eff_bin,
             "reason": f"codex login status timed out after {tmo:.1f}s",
         }
     except OSError:
-        if proc is not None:
-            stop_process_group(proc, fast=True)
-            _codex_close_pipes(proc)
+        if tree is not None:
+            stop_process_group(tree, fast=True)
+            _codex_close_pipes(tree.proc)
         return {
             "state": "error",
             "bin": eff_bin,
             "reason": "failed to execute codex login status",
         }
     finally:
-        if proc is not None:
-            _codex_close_pipes(proc)
+        if tree is not None:
+            tree.close()
+            _codex_close_pipes(tree.proc)
 
     combined = "\n".join(
         seg for seg in ((out_txt or "").strip(), (err_txt or "").strip()) if seg
@@ -985,19 +1041,23 @@ class _CodexCliWorker:
         *,
         codex_bin: str,
         empty_dir: Path,
-        proc: subprocess.Popen[str],
+        tree: _os_compat.ChildProcessTree | None = None,
+        proc: subprocess.Popen[str] | None = None,
         epoch: int,
-        on_stopped: Callable[[subprocess.Popen[str]], None],
+        on_stopped: Callable[[Any], None],
         active_disabled_features: frozenset[str] = _CODEX_DISABLED_FEATURES_SET,
     ) -> None:
-        assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
+        if tree is None:
+            assert proc is not None
+            tree = _os_compat.ChildProcessTree(proc)
+        eff_proc = tree.proc
+        assert eff_proc.stdin is not None and eff_proc.stdout is not None and eff_proc.stderr is not None
         self.codex_bin = codex_bin
         self.empty_dir = empty_dir
-        self.proc = proc
+        self.tree = tree
+        self.proc = eff_proc
         self.epoch = epoch
         self.active_disabled_features = active_disabled_features
-        self.stdin_fd = proc.stdin.fileno()
-        os.set_blocking(self.stdin_fd, False)
         self.events: queue.Queue[tuple[str, Any]] = queue.Queue()
         self.stderr_lines: list[str] = []
         self.stderr_lock = threading.Lock()
@@ -1017,10 +1077,26 @@ class _CodexCliWorker:
         self._stopped = False
         self._stop_lock = threading.Lock()
         self._on_stopped = on_stopped
+        self.stdin_writer = _os_compat.StdinPipeWriter(
+            eff_proc,
+            name="avi-codex-stdin",
+            on_poisoned=self._on_stdin_poisoned,
+        )
+        self.tree.close_stdin_fn = self.stdin_writer.close_stdin_if_idle
+        self.stdin_fd = self.stdin_writer.stdin_fd
         self.t_out = threading.Thread(target=self._stdout_reader, daemon=True)
         self.t_err = threading.Thread(target=self._stderr_reader, daemon=True)
-        self.t_out.start()
-        self.t_err.start()
+        try:
+            self.t_out.start()
+            self.t_err.start()
+        except BaseException:
+            self.stdin_writer.shutdown_and_close_stdin(join_timeout=0.5)
+            raise
+
+    def _on_stdin_poisoned(self) -> None:
+        self.closed = True
+        if self.tree.is_alive():
+            self.tree.terminate(hard=True)
 
     def _stdout_reader(self) -> None:
         assert self.proc.stdout is not None
@@ -1066,7 +1142,7 @@ class _CodexCliWorker:
                 pass
 
     def is_alive(self) -> bool:
-        return not self.closed and self.proc.poll() is None
+        return not self.closed and not self.stdin_writer.poisoned and self.proc.poll() is None
 
     def clear_stderr(self) -> None:
         with self.stderr_lock:
@@ -1104,58 +1180,20 @@ class _CodexCliWorker:
         write_owner: object | None = None,
     ) -> bool:
         data = (json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8")
-        view = memoryview(data)
-        sent = 0
-        total = len(data)
-        sel = selectors.DefaultSelector()
         self.stdin_write_owner = write_owner
         try:
-            with sel:
-                try:
-                    sel.register(self.stdin_fd, selectors.EVENT_WRITE)
-                except (OSError, ValueError) as exc:
-                    if self.proc.poll() is not None:
-                        return False
-                    raise _CodexCliRpcError(
-                        f"codex-cli stdin register failed: {exc}", source="protocol"
-                    ) from None
-                while sent < total:
-                    if check_write is not None:
-                        check_write()
-                    rem = deadline - time.monotonic()
-                    if rem <= 0:
-                        if check_write is not None:
-                            check_write()
-                        return False
-                    if self.proc.poll() is not None:
-                        return False
-                    ready = sel.select(timeout=min(0.05, max(0.0, rem)))
-                    if not ready:
-                        continue
-                    try:
-                        n = os.write(self.stdin_fd, view[sent:])
-                    except (BlockingIOError, InterruptedError):
-                        continue
-                    except BrokenPipeError:
-                        return False
-                    except OSError as exc:
-                        if self.proc.poll() is not None:
-                            return False
-                        raise _CodexCliRpcError(
-                            f"codex-cli stdin write failed: {exc}", source="protocol"
-                        ) from None
-                    if n == 0:
-                        if self.proc.poll() is not None:
-                            return False
-                        raise _CodexCliRpcError(
-                            "codex-cli stdin write returned 0 bytes", source="protocol"
-                        )
-                    if sent == 0 and on_first_write is not None:
-                        on_first_write()
-                    sent += n
-            return True
+            try:
+                return self.stdin_writer.write(
+                    data,
+                    deadline=deadline,
+                    check_write=check_write,
+                    on_first_write=on_first_write,
+                    write_fn=os.write,
+                )
+            except _os_compat.StdinPipeWriteError as exc:
+                raise _CodexCliRpcError(f"codex-cli {exc}", source="protocol") from None
         finally:
-            if self.stdin_write_owner is write_owner:
+            if self.stdin_write_owner is write_owner and not self.stdin_writer.poisoned:
                 self.stdin_write_owner = None
 
     def _try_unsubscribe(
@@ -1219,33 +1257,27 @@ class _CodexCliWorker:
 
     def abort(self) -> None:
         self.closed = True
+        self.stdin_writer.abort()
         self.events.put(("cancelled", None))
-        if self.proc.poll() is None:
-            try:
-                os.killpg(self.proc.pid, signal.SIGTERM)
-            except (ProcessLookupError, PermissionError):
-                pass
+        if self.tree.is_alive():
+            self.tree.terminate(hard=False)
 
     def stop(self, *, fast: bool = False) -> None:
         self.closed = True
+        eff_fast = bool(fast) or self.stdin_writer.in_flight or self.stdin_writer.poisoned
+        if eff_fast:
+            self.stdin_writer.abort()
         self.events.put(("cancelled", None))
-        if fast and self.proc.poll() is None:
-            try:
-                os.killpg(self.proc.pid, signal.SIGTERM)
-            except (ProcessLookupError, PermissionError):
-                pass
+        if eff_fast and self.tree.is_alive():
+            self.tree.terminate(hard=False)
         with self._stop_lock:
             if self._stopped:
                 return
             self._stopped = True
             try:
-                stop_process_group(self.proc, fast=fast)
+                stop_process_group(self.tree, fast=eff_fast)
             finally:
-                if self.proc.stdin is not None:
-                    try:
-                        self.proc.stdin.close()
-                    except OSError:
-                        pass
+                self.stdin_writer.shutdown_and_close_stdin(join_timeout=0.5)
                 cur_th = threading.current_thread()
                 if self.t_out is not cur_th:
                     self.t_out.join(timeout=0.5)
@@ -1261,7 +1293,7 @@ class _CodexCliWorker:
                         self.proc.stderr.close()
                     except OSError:
                         pass
-                self._on_stopped(self.proc)
+                self._on_stopped(self.tree)
 
 
 class CodexCliRefiner(BaseRefiner):
@@ -1296,7 +1328,7 @@ class CodexCliRefiner(BaseRefiner):
         self._threads: OrderedDict[tuple[str, str], _CodexThreadState] = OrderedDict()
         self._pending_unsubscribes: list[tuple[int, str]] = []
         self._procs_lock = threading.Lock()
-        self._active_procs: set[subprocess.Popen[str]] = set()
+        self._active_procs: set[_os_compat.ChildProcessTree] = set()
         self._workdir_lock = threading.Lock()
         self._worker_lock = threading.Lock()
         self._state_lock = threading.Lock()
@@ -1432,16 +1464,24 @@ class CodexCliRefiner(BaseRefiner):
     ) -> _CodexCliWorker:
         pruned_features = self._get_pruned_disabled_features(codex_bin)
         active_features = _CODEX_DISABLED_FEATURES_SET - pruned_features
-        cmd = _codex_build_app_server_cmd(codex_bin, pruned_features=pruned_features)
         try:
-            proc = subprocess.Popen(
+            argv_prefix = _os_compat.resolve_local_cli_command(
+                codex_bin, env=self.env, allow_js_entry=True
+            )
+        except FileNotFoundError:
+            raise _CodexCliRpcError(f"{codex_bin} CLI not found", source="missing_cli") from None
+        except ValueError as exc:
+            raise _CodexCliRpcError(f"codex-cli unsafe CLI entry: {exc}", source="config") from None
+        cmd = _codex_build_app_server_cmd(argv_prefix, pruned_features=pruned_features)
+        try:
+            tree = _os_compat.spawn_process_tree(
                 cmd,
+                popen_fn=subprocess.Popen,
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 cwd=str(empty_dir),
                 env=_codex_child_env(self.env),
-                start_new_session=True,
                 text=True,
                 encoding="utf-8",
                 errors="replace",
@@ -1449,21 +1489,23 @@ class CodexCliRefiner(BaseRefiner):
             )
         except FileNotFoundError:
             raise _CodexCliRpcError(f"{codex_bin} CLI not found", source="missing_cli") from None
+        except OSError as exc:
+            raise _CodexCliRpcError(f"codex-cli spawn failed: {exc}", source="config") from None
 
         with self._procs_lock:
             closed = self._closed
             if not closed:
-                self._active_procs.add(proc)
+                self._active_procs.add(tree)
         if closed:
             try:
-                stop_process_group(proc, fast=True)
+                stop_process_group(tree, fast=True)
             finally:
-                _codex_close_pipes(proc)
+                _codex_close_pipes(tree.proc)
             raise _CodexCliRpcError("codex-cli refiner closed", source="cancelled")
 
-        def _on_stopped(p: subprocess.Popen[str]) -> None:
+        def _on_stopped(t: _os_compat.ChildProcessTree) -> None:
             with self._procs_lock:
-                self._active_procs.discard(p)
+                self._active_procs.discard(t)
 
         with self._state_lock:
             self._worker_epoch += 1
@@ -1473,17 +1515,17 @@ class CodexCliRefiner(BaseRefiner):
             return _CodexCliWorker(
                 codex_bin=codex_bin,
                 empty_dir=empty_dir,
-                proc=proc,
+                tree=tree,
                 epoch=epoch,
                 on_stopped=_on_stopped,
                 active_disabled_features=active_features,
             )
         except BaseException:
             try:
-                stop_process_group(proc, fast=True)
+                stop_process_group(tree, fast=True)
             finally:
-                _codex_close_pipes(proc)
-                _on_stopped(proc)
+                _codex_close_pipes(tree.proc)
+                _on_stopped(tree)
             raise
 
     def _cancel_idle_timer_locked(self) -> None:
@@ -1680,7 +1722,8 @@ class CodexCliRefiner(BaseRefiner):
                 )
 
         def _try_graceful_interrupt() -> bool:
-            """Send ``turn/interrupt`` and wait up to 500ms for ``turn/completed``."""
+            """Send ``turn/interrupt`` and wait up to 500ms for clean ``interrupted`` ``turn/completed``."""
+            nonlocal emergency_kill
             if (
                 worker is None
                 or not worker.is_alive()
@@ -1714,6 +1757,10 @@ class CodexCliRefiner(BaseRefiner):
                     if not isinstance(msg, Mapping):
                         continue
                     if "id" in msg and "method" in msg:
+                        emergency_kill = True
+                        return False
+                    if _codex_find_disallowed_tool_item(msg) is not None:
+                        emergency_kill = True
                         return False
                     if msg.get("method") == "turn/completed":
                         params = msg.get("params") if isinstance(msg.get("params"), Mapping) else {}
@@ -1721,6 +1768,10 @@ class CodexCliRefiner(BaseRefiner):
                         m_tid = str(params.get("threadId") or "")
                         m_turn_id = str(turn_obj.get("id") or "")
                         if m_tid == active_thread_id and (not m_turn_id or m_turn_id == active_turn_id):
+                            m_status = str(turn_obj.get("status") or "").strip().lower()
+                            if m_status != "interrupted":
+                                emergency_kill = True
+                                return False
                             _try_unsubscribe(active_thread_id)
                             return True
             return False
@@ -2139,13 +2190,8 @@ class CodexCliRefiner(BaseRefiner):
                     msg_turn_id = str(turn_obj.get("id") or "")
                     if active_turn_id and msg_turn_id and msg_turn_id != active_turn_id:
                         return
-                    items = turn_obj.get("items")
-                    if isinstance(items, Sequence) and not isinstance(items, (str, bytes)):
-                        for it in items:
-                            if isinstance(it, Mapping):
-                                it_type = str(it.get("type") or "").strip()
-                                if it_type and it_type not in _CODEX_ALLOWED_ITEM_TYPES:
-                                    _trigger_tool_sentinel(it_type)
+                    if (bad_tool := _codex_find_disallowed_tool_item(msg)) is not None:
+                        _trigger_tool_sentinel(bad_tool)
                     completed_turn_obj = turn_obj
                     return
 
@@ -2186,19 +2232,16 @@ class CodexCliRefiner(BaseRefiner):
                     return
 
                 if method == "item/started":
-                    item = params.get("item")
-                    if isinstance(item, Mapping):
-                        it_type = str(item.get("type") or "").strip()
-                        if it_type and it_type not in _CODEX_ALLOWED_ITEM_TYPES:
-                            _trigger_tool_sentinel(it_type)
+                    if (bad_tool := _codex_find_disallowed_tool_item(msg)) is not None:
+                        _trigger_tool_sentinel(bad_tool)
                     return
 
                 if method == "item/completed":
+                    if (bad_tool := _codex_find_disallowed_tool_item(msg)) is not None:
+                        _trigger_tool_sentinel(bad_tool)
                     item = params.get("item")
                     if isinstance(item, Mapping):
                         it_type = str(item.get("type") or "").strip()
-                        if it_type and it_type not in _CODEX_ALLOWED_ITEM_TYPES:
-                            _trigger_tool_sentinel(it_type)
                         if it_type == "agentMessage":
                             txt = item.get("text")
                             raw_phase = item.get("phase")
@@ -2494,6 +2537,10 @@ class CodexCliRefiner(BaseRefiner):
         t0 = self.clock_fn()
         codex_bin = find_codex_bin(self.env)
         if not codex_bin:
+            _, explicit_err, _ = inspect_codex_bin(self.env)
+            if explicit_err:
+                safe = redact_secrets(f"codex-cli unsafe CLI entry: {explicit_err}", self.env, cfg=self.cfg)[:160]
+                return "FAIL", 0, f"FAIL ({safe})"
             return "FAIL", 0, "FAIL (codex CLI not found in PATH)"
         try:
             validate_effort_value(self.cfg.refiner.effort, "refiner.effort", allow_empty=True)
@@ -2625,6 +2672,27 @@ class CodexCliRefiner(BaseRefiner):
                 clean_draft, self.provider_name, requested_model, t0, self.clock_fn, c_kind
             )
         if not codex_bin:
+            _, explicit_err, _ = inspect_codex_bin(self.env)
+            if explicit_err:
+                unsafe_reason = redact_secrets(
+                    f"codex-cli unsafe CLI entry: {explicit_err}", self.env, cfg=self.cfg
+                )
+                if not self._closed:
+                    self._record_runtime_status(
+                        ready=False,
+                        state="error",
+                        status_category="config_error",
+                        reason=unsafe_reason,
+                    )
+                return _fallback_result(
+                    clean_draft,
+                    self.provider_name,
+                    requested_model,
+                    t0,
+                    self.clock_fn,
+                    "asr_draft",
+                    unsafe_reason,
+                )
             missing_reason = "codex CLI not found in PATH (install Codex CLI or set CODEX_BIN)"
             if not self._closed:
                 self._record_runtime_status(

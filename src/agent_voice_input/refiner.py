@@ -799,6 +799,9 @@ def create_refiner(
         )
     _config_mod.validate_refiner_platform_support(cfg, resolved_provider=prov)
     if prov == "agy":
+        _, agy_err, _ = _config_mod.inspect_agy_bin(env)
+        if agy_err:
+            raise ConfigError(f"agy unsafe CLI entry: {agy_err}")
         return AgyRefiner(
             cfg,
             eff_creds,
@@ -809,6 +812,9 @@ def create_refiner(
             rand_fn=rand_fn,
         )
     if prov == "codex-cli":
+        _, codex_err, _ = _config_mod.inspect_codex_bin(env)
+        if codex_err:
+            raise ConfigError(f"codex-cli unsafe CLI entry: {codex_err}")
         return CodexCliRefiner(
             cfg,
             eff_creds,

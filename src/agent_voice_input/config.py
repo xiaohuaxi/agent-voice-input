@@ -3129,12 +3129,8 @@ def _is_other_user_tilde(raw: str) -> bool:
 
 
 def is_hermetic_env(env: Mapping[str, str] | None) -> bool:
-    """Return True when ``env`` is an isolated test mapping (missing ``PATH``/``HOME`` or non-host ``HOME``)."""
-    if env is None or env is os.environ:
-        return False
-    src_home = (env.get("HOME") or "").strip()
-    host_home = (os.environ.get("HOME") or "").strip()
-    return "PATH" not in env or not src_home or (bool(host_home) and src_home != host_home)
+    """Return True when ``env`` is an isolated test mapping rather than the host environment."""
+    return _os_compat.is_hermetic_env(env)
 
 
 def resolve_oauth_auth_dir(env: Mapping[str, str] | None = None) -> Path | None:
@@ -3253,62 +3249,79 @@ _AUTO_CHATGPT_UNREADY_REASONS: dict[str, str] = {
 }
 
 
-def _find_local_cli_bin(
-    name: str, env_var: str, env: Mapping[str, str] | None = None
-) -> str | None:
+def _inspect_local_cli_bin(
+    name: str,
+    env_var: str,
+    env: Mapping[str, str] | None = None,
+    *,
+    hermetic_explicit_only: bool = False,
+) -> tuple[str | None, str | None, str]:
+    """Resolve local CLI path, returning ``(resolved_path, explicit_error, explicit_target)``."""
     explicit = env is not None and env is not os.environ
     src = os.environ if env is None else env
-    src_home = (src.get("HOME") or "").strip()
-    if raw_bin := (src.get(env_var) or "").strip():
-        if explicit and raw_bin.startswith("~") and (not src_home or _is_other_user_tilde(raw_bin)):
-            return None
-        bin_path = expand_user_path(raw_bin, env=src)
-        if bin_path.is_file() and os.access(str(bin_path), os.X_OK):
-            return os.path.abspath(str(bin_path))
+    src_home = _os_compat.resolve_env_home(src)
     hermetic = is_hermetic_env(env)
-    raw_path = src.get("PATH")
-    if raw_path is not None:
-        if raw_path and (found := shutil.which(name, path=raw_path)):
-            return os.path.abspath(found)
-    elif not hermetic:
-        if found := shutil.which(name):
-            return os.path.abspath(found)
-    if hermetic and not src_home:
-        return None
-    home = expand_user_path("~", env=src)
-    cands: list[Path] = [home / f".local/bin/{name}"]
-    if not hermetic:
-        cands.extend(
-            (
-                Path(f"/opt/homebrew/bin/{name}"),
-                Path(f"/usr/local/bin/{name}"),
-                Path(f"/opt/local/bin/{name}"),
-            )
+    eff_home = _os_compat.resolve_isolated_home(src) if hermetic else src_home
+    if raw_bin := (_os_compat.env_lookup_ci(src, env_var) or "").strip():
+        bin_path, tilde_err = _os_compat.expand_explicit_local_cli_path(
+            raw_bin,
+            env=src,
+            explicit=explicit,
+            hermetic=hermetic,
+            eff_home=eff_home,
+            expand_fn=expand_user_path,
         )
-    return next(
-        (os.path.abspath(str(p)) for p in cands if p.is_file() and os.access(str(p), os.X_OK)),
+        if tilde_err:
+            return None, tilde_err, raw_bin
+        if bin_path is None:
+            return None, None, ""
+        resolved, err = _os_compat.inspect_explicit_local_cli_bin(
+            bin_path, env=src, which_fn=shutil.which
+        )
+        if resolved:
+            return resolved, None, str(bin_path)
+        if err:
+            return None, err, str(bin_path)
+        if hermetic_explicit_only and hermetic:
+            return None, None, str(bin_path)
+    if hermetic_explicit_only and hermetic:
+        return None, None, ""
+    raw_path = _os_compat.env_lookup_ci(src, "PATH")
+    if found := _os_compat.find_local_cli_in_path(
+        name, raw_path=raw_path, hermetic=hermetic, env=src, which_fn=shutil.which
+    ):
+        return found, None, ""
+    if hermetic and not eff_home:
+        return None, None, ""
+    home = Path(eff_home) if (hermetic and eff_home) else expand_user_path("~", env=src)
+    cands = _os_compat.local_cli_fallback_candidates(
+        name, home=home, env=src, hermetic=hermetic
+    )
+    found_fallback = next(
+        (
+            os.path.abspath(str(p))
+            for p in cands
+            if _os_compat.is_launchable_local_cli(p, env=src, which_fn=shutil.which)
+        ),
         None,
     )
+    return found_fallback, None, ""
+
+
+def inspect_agy_bin(env: Mapping[str, str] | None = None) -> tuple[str | None, str | None, str]:
+    return _inspect_local_cli_bin("agy", "AGY_BIN", env, hermetic_explicit_only=False)
+
+
+def inspect_codex_bin(env: Mapping[str, str] | None = None) -> tuple[str | None, str | None, str]:
+    return _inspect_local_cli_bin("codex", "CODEX_BIN", env, hermetic_explicit_only=True)
 
 
 def find_agy_bin(env: Mapping[str, str] | None = None) -> str | None:
-    return _find_local_cli_bin("agy", "AGY_BIN", env)
+    return inspect_agy_bin(env)[0]
 
 
 def find_codex_bin(env: Mapping[str, str] | None = None) -> str | None:
-    if is_hermetic_env(env):
-        assert env is not None
-        raw_bin = (env.get("CODEX_BIN") or "").strip()
-        src_home = (env.get("HOME") or "").strip()
-        if not raw_bin or (
-            raw_bin.startswith("~") and (not src_home or _is_other_user_tilde(raw_bin))
-        ):
-            return None
-        bin_path = expand_user_path(raw_bin, env=env)
-        if bin_path.is_file() and os.access(str(bin_path), os.X_OK):
-            return os.path.abspath(str(bin_path))
-        return None
-    return _find_local_cli_bin("codex", "CODEX_BIN", env)
+    return inspect_codex_bin(env)[0]
 
 
 def _infer_provider_from_explicit_refiner_hints(ref_cfg: RefinerConfig) -> str | None:
@@ -3441,12 +3454,16 @@ def select_refiner_provider(
 
     if (
         supports_local_cli_refiners()
-        and codex_cli_status is not None
         and (cfg.refiner.api or "auto").strip().lower() == "auto"
     ):
-        codex_state = str(codex_cli_status.get("state") or "").strip().lower()
-        if codex_state in ("chatgpt", "error"):
-            return "codex-cli"
+        if codex_cli_status is not None:
+            codex_state = str(codex_cli_status.get("state") or "").strip().lower()
+            if codex_state in ("chatgpt", "error"):
+                return "codex-cli"
+        elif (_os_compat.env_lookup_ci(os.environ if env is None else env, "CODEX_BIN") or "").strip():
+            _, codex_err, _ = inspect_codex_bin(env)
+            if codex_err:
+                return "codex-cli"
 
     for candidate in REFINER_AUTO_PRIORITY:
         if creds.for_provider(candidate) is not None:
@@ -3718,26 +3735,33 @@ def explain_pipeline_selection(
             codex_cli_bin = ""
             ref_ready = False
         elif codex_cli_status is not None:
-            if not codex_cli_bin and codex_cli_state not in ("missing_cli", "skipped"):
+            if not codex_cli_bin and codex_cli_state not in ("missing_cli", "skipped", "error"):
                 codex_cli_bin = find_codex_bin(env) or ""
             ref_ready = codex_cli_ready
         else:
-            codex_cli_bin = find_codex_bin(env) or ""
-            codex_cli_state = "unprobed" if codex_cli_bin else "missing_cli"
-            ref_ready = bool(codex_cli_bin)
+            found_codex, codex_err, codex_raw = inspect_codex_bin(env)
+            if codex_err:
+                codex_cli_bin = codex_raw
+                codex_cli_state = "error"
+                ref_ready = False
+            else:
+                codex_cli_bin = found_codex or ""
+                codex_cli_state = "unprobed" if codex_cli_bin else "missing_cli"
+                ref_ready = bool(codex_cli_bin)
         ref_cred_src = codex_cli_bin
     elif resolved_ref == "agy":
         eff_ref_model = cfg.refiner.effective_model("agy")
         eff_ref_api = cfg.refiner.effective_api("agy")
         eff_ref_effort = cfg.refiner.effective_effort("agy")
         eff_ref_url = ""
+        agy_explicit_err: str | None = None
         if not supports_local_cli_refiners():
             ref_ready = False
             ref_cred_src = ""
         else:
-            agy_bin = find_agy_bin(env)
+            agy_bin, agy_explicit_err, agy_raw = inspect_agy_bin(env)
             ref_ready = bool(agy_bin)
-            ref_cred_src = agy_bin or ""
+            ref_cred_src = agy_bin or (agy_raw if agy_explicit_err else "")
     else:
         eff_ref_model = cfg.refiner.effective_model(resolved_ref)
         eff_ref_api = cfg.refiner.effective_api(resolved_ref)
@@ -3808,12 +3832,12 @@ def explain_pipeline_selection(
                     "explicit refiner.provider=agy "
                     f"({format_unsupported_local_cli_refiner_message('agy')})"
                 )
+            elif ref_ready:
+                ref_reason = f"explicit refiner.provider=agy ({ref_cred_src})"
+            elif agy_explicit_err:
+                ref_reason = f"explicit refiner.provider=agy ({agy_explicit_err})"
             else:
-                ref_reason = (
-                    f"explicit refiner.provider=agy ({ref_cred_src})"
-                    if ref_ready
-                    else "explicit refiner.provider=agy (agy CLI not found)"
-                )
+                ref_reason = "explicit refiner.provider=agy (agy CLI not found)"
         else:
             ref_reason = f"explicit refiner.provider={resolved_ref}"
     elif _infer_provider_from_explicit_refiner_hints(cfg.refiner) is not None:

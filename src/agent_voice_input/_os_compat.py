@@ -11,15 +11,20 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 import errno
 import json
+import ntpath
 import os
 from pathlib import Path
 import re
+import selectors
 import shlex
+import shutil
 import signal
 import stat
 import subprocess
 import sys
-from typing import Any, Callable, Collection, Iterator, Mapping, Union
+import threading
+import time
+from typing import Any, Callable, Collection, Iterator, Mapping, Sequence, Union
 
 from ._vendor.py_zerokit import file_lock as _zerokit_file_lock
 
@@ -34,12 +39,17 @@ _ERROR_ACCESS_DENIED = 5
 _WAIT_TIMEOUT = 0x00000102
 _WIN32_MAX_PID = 0xFFFFFFFF
 
+_JOB_OBJECT_BASIC_ACCOUNTING_INFORMATION = 1
 _JOB_OBJECT_EXTENDED_LIMIT_INFORMATION = 9
 _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000
 
 _CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+_CREATE_SUSPENDED = getattr(subprocess, "CREATE_SUSPENDED", 0x00000004)
 _DETACHED_PROCESS = getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
 _CREATE_NEW_PROCESS_GROUP = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+_TH32CS_SNAPTHREAD = 0x00000004
+_THREAD_SUSPEND_RESUME = 0x0002
+_WIN32_INVALID_RESUME_COUNT = 0xFFFFFFFF
 
 _TOKEN_QUERY = 0x0008
 _TOKEN_USER = 1
@@ -104,6 +114,9 @@ class _Win32JobApi:
     get_last_error: Any
     set_last_error: Any
     make_kill_on_close_info: Callable[[], tuple[Any, int]]
+    terminate_job_object: Any = None
+    query_information_job_object: Any = None
+    make_basic_accounting_info: Callable[[], tuple[Any, Any, int]] | None = None
 
 
 @dataclass(frozen=True)
@@ -131,10 +144,26 @@ class _Win32SecurityApi:
 
 _WIN32_PROCESS_API: _Win32ProcessApi | None = None
 _WIN32_JOB_API: _Win32JobApi | None = None
+_WIN32_THREAD_RESUME_API: _Win32ThreadResumeApi | None = None
 _WIN32_SECURITY_API: _Win32SecurityApi | None = None
 _WIN32_CONSOLE_API: _Win32ConsoleApi | None = None
 _WIN32_SNAPSHOT_API: _Win32SnapshotApi | None = None
 _WIN32_LOCK_PROBE_API: _Win32LockProbeApi | None = None
+
+
+@dataclass(frozen=True)
+class _Win32ThreadResumeApi:
+    create_toolhelp32_snapshot: Any
+    thread32_first: Any
+    thread32_next: Any
+    open_thread: Any
+    resume_thread: Any
+    close_handle: Any
+    make_entry: Callable[[], Any]
+    byref: Any
+    get_last_error: Any
+    set_last_error: Any
+    invalid_handle_value: int
 
 
 @dataclass(frozen=True)
@@ -206,6 +235,45 @@ def is_reparse_link(st: os.stat_result) -> bool:
     if is_windows():
         return getattr(st, "st_reparse_tag", 0) in _WIN_REPARSE_LINK_TAGS
     return False
+
+
+def _is_any_reparse_point(st: os.stat_result) -> bool:
+    """Return True if ``st`` is a POSIX symlink, Windows symlink/junction, or any NTFS reparse point."""
+    if is_reparse_link(st):
+        return True
+    if is_windows():
+        attrs = getattr(st, "st_file_attributes", 0)
+        reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
+        return bool(attrs & reparse_flag)
+    return False
+
+
+def verify_private_regular_file(
+    path: PathLike,
+    st: os.stat_result | None = None,
+    *,
+    mode: int = 0o600,
+) -> bool:
+    """Verify existing ``path`` is a regular, non-reparse private file.
+
+    Raises ``OSError`` if ``path`` is a symlink/reparse point or not a regular file.
+    Returns ``True`` iff the file also satisfies current-user ownership and private
+    permission requirements (POSIX ``(st_mode & 0o777) == mode``; Windows relies on
+    current-user NTFS owner SID + protected inheritable parent DACL rather than ``st_mode``).
+    Returns ``False`` when the file is a valid regular file but needs permission
+    tightening or atomic rewrite.
+    """
+    lst = os.lstat(path) if st is None else st
+    if _is_any_reparse_point(lst) or not stat.S_ISREG(lst.st_mode):
+        raise OSError(errno.ELOOP, "not a regular non-reparse file", os.fspath(path))
+    if not is_owned_by_current_user(lst, path=path):
+        return False
+    if is_windows():
+        # Deliberate platform exception: Windows NTFS st_mode exposes only the read-only
+        # bit (0o666/0o444) and never equals 0o600; privacy is enforced by the current-user
+        # owner SID check above plus protected OICI parent DACL and chmod_private on write.
+        return True
+    return (lst.st_mode & 0o777) == mode
 
 
 def _load_win32_security_api() -> _Win32SecurityApi:  # pragma: no cover - Windows Win32 DLL loader
@@ -578,6 +646,27 @@ def _build_job_limit_structs(size_t_type: Any) -> tuple[type[Any], type[Any], ty
     return _JobBasicLimitInfo, _IoCounters, _JobExtendedLimitInfo
 
 
+def _build_job_accounting_struct() -> type[Any]:
+    """Build fixed 48-byte Win32 ``JOBOBJECT_BASIC_ACCOUNTING_INFORMATION`` ``ctypes.Structure``."""
+    import ctypes
+
+    c_u32, c_i64 = ctypes.c_uint32, ctypes.c_int64
+
+    class _JobBasicAccountingInfo(ctypes.Structure):
+        _fields_ = [
+            ("TotalUserTime", c_i64),
+            ("TotalKernelTime", c_i64),
+            ("ThisPeriodTotalUserTime", c_i64),
+            ("ThisPeriodTotalKernelTime", c_i64),
+            ("TotalPageFaultCount", c_u32),
+            ("TotalProcesses", c_u32),
+            ("ActiveProcesses", c_u32),
+            ("TotalTerminatedProcesses", c_u32),
+        ]
+
+    return _JobBasicAccountingInfo
+
+
 def _load_win32_job_api() -> _Win32JobApi:  # pragma: no cover - Windows Win32 DLL loader
     global _WIN32_JOB_API
     if _WIN32_JOB_API is not None:
@@ -585,12 +674,18 @@ def _load_win32_job_api() -> _Win32JobApi:  # pragma: no cover - Windows Win32 D
     import ctypes
 
     c_int, c_u32, c_vp, c_wp = ctypes.c_int, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_wchar_p
+    p_u32 = ctypes.POINTER(c_u32)
     _, _, _JobExtendedLimitInfo = _build_job_limit_structs(ctypes.c_size_t)
+    _JobBasicAccountingInfo = _build_job_accounting_struct()
 
     def _make_kill_on_close_info() -> tuple[Any, int]:
         info = _JobExtendedLimitInfo()
         info.BasicLimitInformation.LimitFlags = _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
         return ctypes.byref(info), ctypes.sizeof(info)
+
+    def _make_basic_accounting_info() -> tuple[Any, Any, int]:
+        info = _JobBasicAccountingInfo()
+        return info, ctypes.byref(info), ctypes.sizeof(info)
 
     k32 = ctypes.WinDLL("kernel32", use_last_error=True)
 
@@ -608,6 +703,11 @@ def _load_win32_job_api() -> _Win32JobApi:  # pragma: no cover - Windows Win32 D
         get_last_error=ctypes.get_last_error,
         set_last_error=ctypes.set_last_error,
         make_kill_on_close_info=_make_kill_on_close_info,
+        terminate_job_object=_bind("TerminateJobObject", [c_vp, c_u32], c_int),
+        query_information_job_object=_bind(
+            "QueryInformationJobObject", [c_vp, c_int, c_vp, c_u32, p_u32], c_int
+        ),
+        make_basic_accounting_info=_make_basic_accounting_info,
     )
     _WIN32_JOB_API = api
     return api
@@ -619,6 +719,7 @@ class Win32JobObject:
     def __init__(self, handle: int, api: _Win32JobApi) -> None:
         self._handle: int | None = int(handle)
         self._api = api
+        self._lock = threading.Lock()
 
     @classmethod
     def create_kill_on_close(cls) -> Win32JobObject | None:
@@ -647,45 +748,853 @@ class Win32JobObject:
 
     @property
     def closed(self) -> bool:
-        return self._handle is None
+        with self._lock:
+            return self._handle is None
 
     def assign_process(self, proc_or_pid: Any) -> tuple[bool, str]:
         """Bind a subprocess (or PID) to this Job Object; returns ``(ok, error_detail)``."""
-        if self._handle is None:
-            return False, "job object is closed"
-        raw_handle = getattr(proc_or_pid, "_handle", None)
-        opened_handle: int | None = None
-        if isinstance(raw_handle, int) and raw_handle > 0:
-            proc_handle = raw_handle
-        else:
-            pid = int(getattr(proc_or_pid, "pid", proc_or_pid) or 0)
-            if pid <= 0 or pid > _WIN32_MAX_PID:
-                return False, f"invalid process pid {pid!r}"
+        with self._lock:
+            if self._handle is None:
+                return False, "job object is closed"
+            raw_handle = getattr(proc_or_pid, "_handle", None)
+            opened_handle: int | None = None
+            if isinstance(raw_handle, int) and raw_handle > 0:
+                proc_handle = raw_handle
+            else:
+                pid = int(getattr(proc_or_pid, "pid", proc_or_pid) or 0)
+                if pid <= 0 or pid > _WIN32_MAX_PID:
+                    return False, f"invalid process pid {pid!r}"
+                self._api.set_last_error(0)
+                opened = self._api.open_process(_PROCESS_SET_QUOTA | _PROCESS_TERMINATE, 0, pid)
+                if not opened:
+                    err = int(self._api.get_last_error())
+                    return False, f"OpenProcess failed (winerror={err})"
+                opened_handle = int(opened)
+                proc_handle = opened_handle
+            try:
+                self._api.set_last_error(0)
+                if not self._api.assign_process_to_job_object(self._handle, proc_handle):
+                    err = int(self._api.get_last_error())
+                    return False, f"AssignProcessToJobObject failed (winerror={err})"
+                return True, ""
+            finally:
+                if opened_handle is not None:
+                    self._api.close_handle(opened_handle)
+
+    def terminate(self, exit_code: int = 1) -> bool:
+        """Terminate all processes currently associated with this Job Object."""
+        with self._lock:
+            h = self._handle
+            if h is None:
+                return False
+            fn = self._api.terminate_job_object
+            if fn is None:
+                return False
             self._api.set_last_error(0)
-            opened = self._api.open_process(_PROCESS_SET_QUOTA | _PROCESS_TERMINATE, 0, pid)
-            if not opened:
-                err = int(self._api.get_last_error())
-                return False, f"OpenProcess failed (winerror={err})"
-            opened_handle = int(opened)
-            proc_handle = opened_handle
-        try:
+            return bool(fn(h, int(exit_code)))
+
+    def active_process_count(self) -> int | None:
+        """Return ``ActiveProcesses`` via ``JobObjectBasicAccountingInformation``, or ``None`` if unavailable."""
+        with self._lock:
+            h = self._handle
+            if h is None:
+                return 0
+            qfn = self._api.query_information_job_object
+            mk = self._api.make_basic_accounting_info
+            if qfn is None or mk is None:
+                return None
+            info, info_ref, info_size = mk()
             self._api.set_last_error(0)
-            if not self._api.assign_process_to_job_object(self._handle, proc_handle):
-                err = int(self._api.get_last_error())
-                return False, f"AssignProcessToJobObject failed (winerror={err})"
-            return True, ""
-        finally:
-            if opened_handle is not None:
-                self._api.close_handle(opened_handle)
+            if not qfn(h, _JOB_OBJECT_BASIC_ACCOUNTING_INFORMATION, info_ref, info_size, None):
+                return None
+            return int(getattr(info, "ActiveProcesses", 0))
 
     def close(self) -> None:
         """Idempotently close the Job Object handle (terminating all assigned processes)."""
-        h, self._handle = self._handle, None
+        with self._lock:
+            h, self._handle = self._handle, None
         if h is not None:
             try:
                 self._api.close_handle(h)
             except Exception:  # pragma: no cover - defensive handle close
                 pass
+
+
+def posix_process_group_alive(pgid: int) -> bool:
+    """Return True iff POSIX process group ``pgid`` still has at least one live process."""
+    if pgid <= 0 or is_windows():
+        return False
+    killpg = getattr(os, "killpg", None)
+    if killpg is None:  # pragma: no cover - defensive non-POSIX guard
+        return False
+    try:
+        killpg(pgid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:  # pragma: no cover - OS permission edge for process group probe
+        return True
+
+
+def process_tree_eof_grace_sec() -> float:
+    """Grace period after closing stdin before escalating termination (0.3s POSIX; 0.5s Windows)."""
+    return 0.5 if is_windows() else 0.3
+
+
+class ChildProcessTree:
+    """Cross-platform managed subprocess tree (POSIX process group; Windows Job Object)."""
+
+    def __init__(
+        self,
+        proc: subprocess.Popen[Any],
+        *,
+        job: Win32JobObject | None = None,
+        close_stdin_fn: Callable[[], bool] | None = None,
+    ) -> None:
+        self.proc = proc
+        self._job = job
+        self.close_stdin_fn = close_stdin_fn
+        self._closed = False
+
+    @property
+    def pid(self) -> int:
+        return int(getattr(self.proc, "pid", 0) or 0)
+
+    @property
+    def job(self) -> Win32JobObject | None:
+        return self._job
+
+    def is_alive(self) -> bool:
+        """Return True when the root process or any descendant in the managed tree is still alive."""
+        if self.proc.poll() is None:
+            return True
+        if is_windows():
+            if self._job is not None and not self._job.closed:
+                cnt = self._job.active_process_count()
+                if cnt is not None:
+                    return cnt > 0
+            return False
+        return posix_process_group_alive(self.pid)
+
+    def interrupt(self) -> bool:
+        """Send graceful interrupt to the tree (POSIX ``SIGINT``; no-op returning ``False`` on Windows)."""
+        if is_windows():
+            return False
+        pgid = self.pid
+        if pgid <= 0:
+            return False
+        try:
+            os.killpg(pgid, signal.SIGINT)
+            return True
+        except (ProcessLookupError, PermissionError, OSError):
+            return False
+
+    def terminate(self, *, hard: bool = False) -> None:
+        """Terminate the process tree (POSIX ``killpg`` SIGTERM/SIGKILL; Windows ``TerminateJobObject``)."""
+        if is_windows():
+            killed = False
+            if self._job is not None and not self._job.closed:
+                killed = self._job.terminate(1)
+            if not killed and self.proc.poll() is None:
+                try:
+                    if hard:
+                        self.proc.kill()
+                    else:
+                        self.proc.terminate()
+                except OSError:
+                    pass
+            return
+        pgid = self.pid
+        if pgid <= 0:
+            return
+        sig = getattr(signal, "SIGKILL", signal.SIGTERM) if hard else signal.SIGTERM
+        try:
+            os.killpg(pgid, sig)
+        except (ProcessLookupError, PermissionError, OSError):
+            pass
+
+    def close(self) -> None:
+        """Idempotently release OS tree resources (closes Windows Job Object handle)."""
+        self._closed = True
+        if self._job is not None:
+            self._job.close()
+
+
+def is_process_tree_alive(target: Any) -> bool:
+    """Return True if a ``ChildProcessTree``, ``Popen``, or PGID/PID still has live processes."""
+    if isinstance(target, ChildProcessTree):
+        return target.is_alive()
+    if isinstance(target, int):
+        if target <= 0:
+            return False
+        return pid_is_alive(target) if is_windows() else posix_process_group_alive(target)
+    poll = getattr(target, "poll", None)
+    if callable(poll) and poll() is None:
+        return True
+    pid = int(getattr(target, "pid", 0) or 0)
+    if pid <= 0:
+        return False
+    return pid_is_alive(pid) if is_windows() else posix_process_group_alive(pid)
+
+
+def _build_thread_entry32_struct() -> type[Any]:
+    """Build fixed 28-byte Win32 ``THREADENTRY32`` ``ctypes.Structure``."""
+    import ctypes
+
+    c_u32, c_i32 = ctypes.c_uint32, ctypes.c_int32
+
+    class _ThreadEntry32(ctypes.Structure):
+        _fields_ = [
+            ("dwSize", c_u32),
+            ("cntUsage", c_u32),
+            ("th32ThreadID", c_u32),
+            ("th32OwnerProcessID", c_u32),
+            ("tpBasePri", c_i32),
+            ("tpDeltaPri", c_i32),
+            ("dwFlags", c_u32),
+        ]
+
+    return _ThreadEntry32
+
+
+def _load_win32_thread_resume_api() -> _Win32ThreadResumeApi:  # pragma: no cover - Windows Win32 DLL loader
+    global _WIN32_THREAD_RESUME_API
+    if _WIN32_THREAD_RESUME_API is not None:
+        return _WIN32_THREAD_RESUME_API
+    import ctypes
+
+    c_int, c_u32, c_vp = ctypes.c_int, ctypes.c_uint32, ctypes.c_void_p
+    _ThreadEntry32 = _build_thread_entry32_struct()
+
+    def _make_entry() -> Any:
+        entry = _ThreadEntry32()
+        entry.dwSize = ctypes.sizeof(_ThreadEntry32)
+        return entry
+
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+
+    def _bind(name: str, argtypes: list[Any], restype: Any) -> Any:
+        fn = getattr(k32, name)
+        fn.argtypes, fn.restype = argtypes, restype
+        return fn
+
+    invalid_h = c_vp(-1).value
+    api = _Win32ThreadResumeApi(
+        create_toolhelp32_snapshot=_bind("CreateToolhelp32Snapshot", [c_u32, c_u32], c_vp),
+        thread32_first=_bind("Thread32First", [c_vp, c_vp], c_int),
+        thread32_next=_bind("Thread32Next", [c_vp, c_vp], c_int),
+        open_thread=_bind("OpenThread", [c_u32, c_int, c_u32], c_vp),
+        resume_thread=_bind("ResumeThread", [c_vp], c_u32),
+        close_handle=_bind("CloseHandle", [c_vp], c_int),
+        make_entry=_make_entry,
+        byref=ctypes.byref,
+        get_last_error=ctypes.get_last_error,
+        set_last_error=ctypes.set_last_error,
+        invalid_handle_value=int(invalid_h if invalid_h is not None else -1),
+    )
+    _WIN32_THREAD_RESUME_API = api
+    return api
+
+
+def _resume_windows_process_threads(pid: int) -> tuple[bool, str]:
+    """Resume initial suspended thread(s) of Windows process ``pid`` via Toolhelp32."""
+    if pid <= 0 or pid > _WIN32_MAX_PID:
+        return False, f"invalid process pid {pid!r}"
+    api = _load_win32_thread_resume_api()
+    api.set_last_error(0)
+    snap = api.create_toolhelp32_snapshot(_TH32CS_SNAPTHREAD, 0)
+    if not snap or int(snap) in (-1, api.invalid_handle_value):
+        err = int(api.get_last_error())
+        return False, f"CreateToolhelp32Snapshot(THREAD) failed (winerror={err})"
+    resumed = 0
+    last_detail = ""
+    try:
+        entry = api.make_entry()
+        ok = api.thread32_first(snap, api.byref(entry))
+        while ok:
+            owner_pid = int(getattr(entry, "th32OwnerProcessID", 0) or 0)
+            tid = int(getattr(entry, "th32ThreadID", 0) or 0)
+            if owner_pid == pid and tid > 0:
+                api.set_last_error(0)
+                h_th = api.open_thread(_THREAD_SUSPEND_RESUME, 0, tid)
+                if not h_th:
+                    err = int(api.get_last_error())
+                    last_detail = f"OpenThread({tid}) failed (winerror={err})"
+                else:
+                    try:
+                        api.set_last_error(0)
+                        prev_count = int(api.resume_thread(h_th))
+                        if prev_count == _WIN32_INVALID_RESUME_COUNT or prev_count < 0:
+                            err = int(api.get_last_error())
+                            last_detail = f"ResumeThread({tid}) failed (winerror={err})"
+                        elif prev_count != 1:
+                            last_detail = (
+                                f"ResumeThread({tid}) returned unexpected suspend count {prev_count}"
+                            )
+                        else:
+                            resumed += 1
+                    finally:
+                        try:
+                            api.close_handle(h_th)
+                        except Exception:  # pragma: no cover - defensive handle close
+                            pass
+            ok = api.thread32_next(snap, api.byref(entry))
+    finally:
+        try:
+            api.close_handle(snap)
+        except Exception:  # pragma: no cover - defensive handle close
+            pass
+    if resumed > 0 and not last_detail:
+        return True, ""
+    return False, last_detail or f"no suspended threads found for pid {pid}"
+
+
+def _cleanup_failed_spawn(
+    proc: subprocess.Popen[Any] | None,
+    job: Win32JobObject,
+) -> None:
+    """Best-effort teardown of child process, pipes, and Job Object on failed spawn."""
+    if not job.closed:
+        try:
+            job.terminate(1)
+        except Exception:  # pragma: no cover - defensive teardown
+            pass
+    if proc is not None:
+        try:
+            if proc.poll() is None:
+                proc.kill()
+        except Exception:  # pragma: no cover - defensive teardown
+            pass
+        try:
+            proc.wait(timeout=1.0)
+        except Exception:  # pragma: no cover - defensive teardown
+            pass
+        for pipe in (proc.stdin, proc.stdout, proc.stderr):
+            if pipe is not None:
+                try:
+                    pipe.close()
+                except Exception:  # pragma: no cover - defensive teardown
+                    pass
+    try:
+        job.close()
+    except Exception:  # pragma: no cover - defensive teardown
+        pass
+
+
+def spawn_process_tree(
+    cmd: Sequence[str],
+    *,
+    popen_fn: Callable[..., subprocess.Popen[Any]] | None = None,
+    **popen_kwargs: Any,
+) -> ChildProcessTree:
+    """Spawn a subprocess inside an isolated process tree (POSIX session; Windows Job Object).
+
+    Forwards ``popen_fn`` so unit tests patching ``subprocess.Popen`` stay compatible.
+    On Windows, creates a ``KILL_ON_JOB_CLOSE`` Job Object before launch, applies
+    ``hidden_subprocess_kwargs()`` (``CREATE_NO_WINDOW``), spawns suspended with
+    ``CREATE_SUSPENDED`` when using ``subprocess.Popen``, binds the child to the Job before
+    resuming its initial thread via Toolhelp32 (closing the pre-Job descendant escape window),
+    and cleans up child/pipes/Job completely on any failure or exception.
+    """
+    eff_popen = subprocess.Popen if popen_fn is None else popen_fn
+    kwargs = dict(popen_kwargs)
+    if not is_windows():
+        kwargs.setdefault("start_new_session", True)
+        proc = eff_popen(list(cmd), **kwargs)
+        return ChildProcessTree(proc, job=None)
+
+    kwargs.pop("start_new_session", None)
+    hidden = hidden_subprocess_kwargs()
+    if "creationflags" in hidden:
+        kwargs["creationflags"] = int(kwargs.get("creationflags", 0)) | int(hidden["creationflags"])
+
+    use_suspended = eff_popen is subprocess.Popen
+    if use_suspended:
+        kwargs["creationflags"] = int(kwargs.get("creationflags", 0)) | int(_CREATE_SUSPENDED)
+
+    job = Win32JobObject.create_kill_on_close()
+    if job is None:  # pragma: no cover - defensive when is_windows() is True
+        raise OSError(errno.EPERM, "Win32 Job Object unavailable for process tree isolation")
+
+    proc: subprocess.Popen[Any] | None = None
+    handed_off = False
+    try:
+        proc = eff_popen(list(cmd), **kwargs)
+        ok, detail = job.assign_process(proc)
+        if not ok:
+            raise OSError(errno.EPERM, f"failed to assign process to Win32 Job Object: {detail}")
+        if use_suspended:
+            resumed_ok, resume_detail = _resume_windows_process_threads(
+                int(getattr(proc, "pid", 0) or 0)
+            )
+            if not resumed_ok:
+                raise OSError(
+                    errno.EPERM,
+                    f"failed to resume suspended Windows child after Job bind: {resume_detail}",
+                )
+        tree = ChildProcessTree(proc, job=job)
+        handed_off = True
+        return tree
+    except BaseException:
+        if not handed_off:
+            _cleanup_failed_spawn(proc, job)
+        raise
+
+
+class StdinPipeWriteError(OSError):
+    """Protocol/OS-level stdin pipe write failure raised by ``StdinPipeWriter``."""
+
+
+@dataclass
+class _StdinWriteReq:
+    data: bytes
+    track_first_byte: bool
+    write_fn: Callable[[int, Any], int] | None = None
+    cancelled: bool = False
+    first_byte_written: bool = False
+    done: bool = False
+    outcome: str = ""
+    error: OSError | None = None
+
+
+class StdinPipeWriter:
+    """Cross-platform bounded stdin pipe writer.
+
+    - POSIX: uses ``os.set_blocking(fd, False)`` + ``selectors.DefaultSelector`` directly on
+      the caller thread (zero extra threads, exact parity with legacy refiner loops).
+    - Windows: uses a single-slot daemon writer thread doing raw ``os.write(stdin_fd, ...)``
+      (never mixing ``TextIOWrapper`` buffering or cross-thread ``stdin.close()``). When
+      ``on_first_write`` is supplied, writes byte 0 alone before 4096-byte chunks so 0-byte
+      ``BrokenPipeError`` never triggers ``on_first_write`` and the callback always runs on
+      the caller thread.
+    """
+
+    def __init__(
+        self,
+        proc: subprocess.Popen[Any],
+        *,
+        name: str = "avi-stdin-writer",
+        on_poisoned: Callable[[], None] | None = None,
+        use_threaded: bool | None = None,
+    ) -> None:
+        if proc.stdin is None:
+            raise ValueError("StdinPipeWriter requires proc.stdin to be a pipe")
+        self._proc = proc
+        self._stdin_file = proc.stdin
+        self.stdin_fd = proc.stdin.fileno()
+        self._on_poisoned = on_poisoned
+        self._threaded = is_windows() if use_threaded is None else bool(use_threaded)
+        self._lock = threading.Lock()
+        self._req_cond = threading.Condition(self._lock)
+        self._done_cond = threading.Condition(self._lock)
+        self._shutdown = False
+        self._aborted = False
+        self._poisoned = False
+        self._first_byte_uncertain = False
+        self._stdin_closed = False
+        self._current_req: _StdinWriteReq | None = None
+        self._thread: threading.Thread | None = None
+        if not self._threaded:
+            os.set_blocking(self.stdin_fd, False)
+        else:
+            self._thread = threading.Thread(target=self._worker_loop, name=name, daemon=True)
+            self._thread.start()
+
+    @property
+    def poisoned(self) -> bool:
+        if not self._threaded:
+            return False
+        with self._lock:
+            return self._poisoned
+
+    @property
+    def first_byte_uncertain(self) -> bool:
+        if not self._threaded:
+            return False
+        with self._lock:
+            return self._first_byte_uncertain
+
+    @property
+    def in_flight(self) -> bool:
+        if not self._threaded:
+            return False
+        with self._lock:
+            return self._current_req is not None
+
+    def _worker_loop(self) -> None:
+        chunk_size = 4096
+        while True:
+            with self._lock:
+                while self._current_req is None and not self._shutdown:
+                    self._req_cond.wait()
+                if self._current_req is None and self._shutdown:
+                    return
+                req = self._current_req
+                assert req is not None
+                if req.cancelled or self._aborted or self._poisoned or self._stdin_closed:
+                    req.outcome = "cancelled"
+                    req.done = True
+                    self._current_req = None
+                    self._done_cond.notify_all()
+                    if self._shutdown:
+                        return
+                    continue
+
+            view = memoryview(req.data)
+            total = len(req.data)
+            sent = 0
+            outcome = "ok"
+            err_obj: OSError | None = None
+            raw_write = os.write if req.write_fn is None else req.write_fn
+            should_exit = False
+            try:
+                while sent < total:
+                    with self._lock:
+                        if req.cancelled or self._aborted or self._poisoned or self._stdin_closed:
+                            outcome = "cancelled"
+                            break
+                    if sent == 0 and req.track_first_byte:
+                        piece = view[0:1]
+                    else:
+                        end = min(total, sent + chunk_size)
+                        piece = view[sent:end]
+                    try:
+                        n = raw_write(self.stdin_fd, piece)
+                    except InterruptedError:
+                        continue
+                    except BrokenPipeError:
+                        outcome = "peer_gone"
+                        break
+                    except OSError as exc:
+                        if self._proc.poll() is not None:
+                            outcome = "peer_gone"
+                        else:
+                            outcome = "error"
+                            err_obj = exc
+                        break
+                    if n == 0:
+                        outcome = "peer_gone" if self._proc.poll() is not None else "zero_write"
+                        break
+                    sent += n
+                    if sent > 0 and not req.first_byte_written:
+                        with self._lock:
+                            req.first_byte_written = True
+                            self._done_cond.notify_all()
+            except Exception as exc:  # pragma: no cover - defensive writer guard
+                outcome = "error"
+                err_obj = exc if isinstance(exc, OSError) else OSError(str(exc))
+            finally:
+                with self._lock:
+                    req.outcome = outcome
+                    req.error = err_obj
+                    req.done = True
+                    if self._current_req is req:
+                        self._current_req = None
+                    self._done_cond.notify_all()
+                    should_exit = self._shutdown
+            if should_exit:
+                return
+
+    def write(
+        self,
+        data: bytes,
+        *,
+        deadline: float,
+        check_write: Callable[[], None] | None = None,
+        on_first_write: Callable[[], None] | None = None,
+        on_abort: Callable[[], None] | None = None,
+        on_uncertain_write: Callable[[], None] | None = None,
+        write_fn: Callable[[int, Any], int] | None = None,
+    ) -> bool:
+        if not self._threaded:
+            return self._write_posix(
+                data,
+                deadline=deadline,
+                check_write=check_write,
+                on_first_write=on_first_write,
+                write_fn=write_fn,
+            )
+        return self._write_threaded(
+            data,
+            deadline=deadline,
+            check_write=check_write,
+            on_first_write=on_first_write,
+            on_abort=on_abort,
+            on_uncertain_write=on_uncertain_write,
+            write_fn=write_fn,
+        )
+
+    def _write_posix(
+        self,
+        data: bytes,
+        *,
+        deadline: float,
+        check_write: Callable[[], None] | None = None,
+        on_first_write: Callable[[], None] | None = None,
+        write_fn: Callable[[int, Any], int] | None = None,
+    ) -> bool:
+        raw_write = os.write if write_fn is None else write_fn
+        view = memoryview(data)
+        sent = 0
+        total = len(data)
+        sel = selectors.DefaultSelector()
+        with sel:
+            try:
+                sel.register(self.stdin_fd, selectors.EVENT_WRITE)
+            except (OSError, ValueError) as exc:
+                if self._proc.poll() is not None:
+                    return False
+                raise StdinPipeWriteError(f"stdin register failed: {exc}") from None
+            while sent < total:
+                if check_write is not None:
+                    check_write()
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    if check_write is not None:
+                        check_write()
+                    return False
+                if self._proc.poll() is not None:
+                    return False
+                ready = sel.select(timeout=min(0.05, max(0.0, rem)))
+                if not ready:
+                    continue
+                try:
+                    n = raw_write(self.stdin_fd, view[sent:])
+                except (BlockingIOError, InterruptedError):
+                    continue
+                except BrokenPipeError:
+                    return False
+                except OSError as exc:
+                    if self._proc.poll() is not None:
+                        return False
+                    raise StdinPipeWriteError(f"stdin write failed: {exc}") from None
+                if n == 0:
+                    if self._proc.poll() is not None:
+                        return False
+                    raise StdinPipeWriteError("stdin write returned 0 bytes")
+                if sent == 0 and on_first_write is not None:
+                    on_first_write()
+                sent += n
+        return True
+
+    def _write_threaded(
+        self,
+        data: bytes,
+        *,
+        deadline: float,
+        check_write: Callable[[], None] | None = None,
+        on_first_write: Callable[[], None] | None = None,
+        on_abort: Callable[[], None] | None = None,
+        on_uncertain_write: Callable[[], None] | None = None,
+        write_fn: Callable[[int, Any], int] | None = None,
+    ) -> bool:
+        if check_write is not None:
+            check_write()
+        if deadline - time.monotonic() <= 0:
+            return False
+        if self._proc.poll() is not None:
+            return False
+        if not data:
+            return True
+
+        req = _StdinWriteReq(
+            data=data,
+            track_first_byte=(on_first_write is not None),
+            write_fn=write_fn,
+        )
+        with self._lock:
+            while self._current_req is not None:
+                if self._poisoned or self._aborted or self._shutdown or self._stdin_closed:
+                    return False
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    break
+                self._done_cond.wait(timeout=min(0.05, max(0.0, rem)))
+                if check_write is not None:
+                    self._lock.release()
+                    try:
+                        check_write()
+                    finally:
+                        self._lock.acquire()
+            if self._poisoned or self._aborted or self._shutdown or self._stdin_closed:
+                return False
+            if self._current_req is not None or deadline - time.monotonic() <= 0:
+                return False
+            self._current_req = req
+            self._req_cond.notify()
+
+        first_cb_fired = on_first_write is None
+
+        def _fire_first_cb() -> None:
+            nonlocal first_cb_fired
+            if not first_cb_fired and on_first_write is not None:
+                first_cb_fired = True
+                on_first_write()
+
+        def _abandon_in_flight() -> None:
+            with self._lock:
+                req.cancelled = True
+                still_busy = not req.done
+                wrote_first = req.first_byte_written
+                if still_busy:
+                    self._poisoned = True
+                    self._aborted = True
+            aborted_peer = False
+            if still_busy:
+                if on_abort is not None:
+                    aborted_peer = True
+                    try:
+                        on_abort()
+                    except Exception:  # pragma: no cover - defensive abort hook
+                        pass
+                if self._on_poisoned is not None:
+                    aborted_peer = True
+                    try:
+                        self._on_poisoned()
+                    except Exception:  # pragma: no cover - defensive poison hook
+                        pass
+                if aborted_peer:
+                    # Wait briefly for OS write to unwind after terminating the reader process tree
+                    # so we observe exact first-byte truth (wrote >= 1 byte vs 0-byte BrokenPipeError).
+                    wait_dl = time.monotonic() + 0.5
+                    with self._lock:
+                        while not req.done and time.monotonic() < wait_dl:
+                            self._done_cond.wait(timeout=max(0.0, wait_dl - time.monotonic()))
+                        wrote_first = req.first_byte_written
+                        still_busy = not req.done
+            if wrote_first:
+                _fire_first_cb()
+            elif still_busy:
+                # Never fabricate a confirmed first-byte write when 0 bytes are confirmed;
+                # only record/report uncertain state when a blocked write refused to unwind.
+                with self._lock:
+                    self._first_byte_uncertain = True
+                if aborted_peer and on_uncertain_write is not None:
+                    on_uncertain_write()
+
+        while True:
+            need_first_cb = False
+            with self._lock:
+                if req.first_byte_written and not first_cb_fired:
+                    need_first_cb = True
+                if req.done:
+                    outcome = req.outcome
+                    err_obj = req.error
+                    wrote_first = req.first_byte_written
+                    done_now = True
+                else:
+                    done_now = False
+                    outcome = ""
+                    err_obj = None
+                    wrote_first = req.first_byte_written
+            if need_first_cb:
+                _fire_first_cb()
+            if done_now:
+                if wrote_first:
+                    _fire_first_cb()
+                if outcome == "ok":
+                    return True
+                if outcome in ("peer_gone", "cancelled"):
+                    return False
+                if outcome == "zero_write":
+                    raise StdinPipeWriteError("stdin write returned 0 bytes")
+                raise StdinPipeWriteError(f"stdin write failed: {err_obj}")
+
+            try:
+                if check_write is not None:
+                    check_write()
+            except BaseException:
+                _abandon_in_flight()
+                raise
+
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                try:
+                    if check_write is not None:
+                        check_write()
+                except BaseException:
+                    _abandon_in_flight()
+                    raise
+                _abandon_in_flight()
+                return False
+
+            with self._lock:
+                if not req.done and not (req.first_byte_written and not first_cb_fired):
+                    self._done_cond.wait(timeout=min(0.05, max(0.0, rem)))
+
+    def abort(self) -> None:
+        """Non-blocking abort of pending/active writes (never closes stdin directly)."""
+        if not self._threaded:
+            return
+        with self._lock:
+            self._aborted = True
+            if self._current_req is not None:
+                self._current_req.cancelled = True
+                self._poisoned = True
+            self._req_cond.notify_all()
+            self._done_cond.notify_all()
+
+    def close_stdin_if_idle(self) -> bool:
+        """Close stdin cleanly for graceful EOF iff no write is currently in flight or poisoned."""
+        if not self._threaded:
+            try:
+                if not self._stdin_file.closed:
+                    self._stdin_file.close()
+                return True
+            except OSError:
+                return False
+        with self._lock:
+            if self._poisoned or self._current_req is not None:
+                return False
+            self._shutdown = True
+            self._req_cond.notify_all()
+        cur = threading.current_thread()
+        if self._thread is not None and self._thread is not cur:
+            self._thread.join(timeout=0.5)
+        if self._thread is not None and self._thread.is_alive():
+            return False
+        with self._lock:
+            if not self._stdin_closed:
+                self._stdin_closed = True
+                try:
+                    if not self._stdin_file.closed:
+                        self._stdin_file.close()
+                except OSError:
+                    return False
+        return True
+
+    def shutdown_and_close_stdin(self, *, join_timeout: float = 0.5) -> bool:
+        """Join writer thread (if any) and close ``proc.stdin`` only after the writer exits."""
+        if not self._threaded:
+            try:
+                if not self._stdin_file.closed:
+                    self._stdin_file.close()
+                return True
+            except OSError:
+                return False
+        with self._lock:
+            self._aborted = True
+            self._shutdown = True
+            if self._current_req is not None:
+                self._current_req.cancelled = True
+            self._req_cond.notify_all()
+            self._done_cond.notify_all()
+        cur = threading.current_thread()
+        if self._thread is not None and self._thread is not cur:
+            self._thread.join(timeout=max(0.0, float(join_timeout)))
+        if self._thread is not None and self._thread.is_alive():
+            # Writer thread is still blocked in OS write; skip cross-thread close to avoid
+            # Windows CRT fd lock deadlock or POSIX fd reuse hazards.
+            return False
+        with self._lock:
+            if not self._stdin_closed:
+                self._stdin_closed = True
+                try:
+                    if not self._stdin_file.closed:
+                        self._stdin_file.close()
+                except OSError:
+                    return False
+        return True
 
 
 def _probe_pid_liveness_windows(pid: int) -> str:
@@ -859,6 +1768,732 @@ def _env_get_ci(env: Mapping[str, str], name: str) -> str:
     return ""
 
 
+def env_lookup_ci(env: Mapping[str, str] | None, key: str) -> str | None:
+    """Lookup ``key`` in ``env`` preserving ``None`` vs ``""`` (POSIX exact; Windows case-insensitive)."""
+    if env is None:
+        return None
+    if not is_windows():
+        return env.get(key)
+    if key in env:
+        return env[key]
+    up = key.upper()
+    if up in env:
+        return env[up]
+    low = key.lower()
+    for k, v in env.items():
+        if k.lower() == low:
+            return v
+    return None
+
+
+def _norm_win_path_key(raw: str) -> str:
+    s = (raw or "").strip().replace("/", "\\")
+    if not s:
+        return ""
+    return ntpath.normcase(ntpath.normpath(s))
+
+
+def is_hermetic_env(
+    env: Mapping[str, str] | None,
+    *,
+    host_env: Mapping[str, str] | None = None,
+) -> bool:
+    """Return True when ``env`` is an isolated test mapping rather than the host environment."""
+    if env is None or env is os.environ:
+        return False
+    host = os.environ if host_env is None else host_env
+    if not is_windows():
+        src_home = (env.get("HOME") or "").strip()
+        host_home = (host.get("HOME") or "").strip()
+        return "PATH" not in env or not src_home or (bool(host_home) and src_home != host_home)
+
+    if env_lookup_ci(env, "PATH") is None:
+        return True
+    src_home = resolve_env_home(env)
+    if not src_home:
+        return True
+    host_home = resolve_env_home(host)
+    if host_home and _norm_win_path_key(src_home) != _norm_win_path_key(host_home):
+        return True
+
+    # Detect Windows CI / POSIX-style isolation where caller overrides HOME while keeping USERPROFILE.
+    raw_src_home_var = env_lookup_ci(env, "HOME")
+    if raw_src_home_var is not None:
+        src_home_var = raw_src_home_var.strip()
+        host_home_var = (env_lookup_ci(host, "HOME") or "").strip()
+        if not src_home_var:
+            if host_home_var:
+                return True
+        elif host_home_var:
+            if _norm_win_path_key(src_home_var) != _norm_win_path_key(host_home_var):
+                return True
+        elif host_home and _norm_win_path_key(src_home_var) != _norm_win_path_key(host_home):
+            return True
+    return False
+
+
+_WIN_CHILD_ENV_ESSENTIALS: frozenset[str] = frozenset(
+    {
+        "SYSTEMROOT",
+        "WINDIR",
+        "SYSTEMDRIVE",
+        "COMSPEC",
+        "USERPROFILE",
+        "HOMEDRIVE",
+        "HOMEPATH",
+        "APPDATA",
+        "LOCALAPPDATA",
+        "PROGRAMDATA",
+        "TEMP",
+        "TMP",
+        "PATH",
+        "PATHEXT",
+        "NUMBER_OF_PROCESSORS",
+    }
+)
+_DEFAULT_STRIP_CHILD_ENV_KEYS: frozenset[str] = frozenset(
+    {
+        "NODE_OPTIONS",
+        "NODE_PATH",
+        "PYTHONPATH",
+        "BASH_ENV",
+        "ENV",
+        "PROMPT_COMMAND",
+        "PYTHONSTARTUP",
+    }
+)
+
+
+def filter_child_env(
+    env: Mapping[str, str],
+    *,
+    allowed_keys: Collection[str],
+    allowed_prefixes: tuple[str, ...] = (),
+    strip_keys: Collection[str] = (),
+    strip_prefixes: tuple[str, ...] = (),
+) -> dict[str, str]:
+    """Filter child subprocess environment with platform-safe key semantics.
+
+    - POSIX: exact case matching (preserves ``http_proxy`` vs ``HTTP_PROXY`` separately to
+      avoid httpoxy ambiguity) while stripping dangerous hook/injection variables.
+    - Windows: case-insensitive matching & deduplication (exact uppercase wins), merges
+      minimal required Windows runtime variables, and strips dangerous hook/API variables.
+    """
+    if not is_windows():
+        allowed_set = frozenset(allowed_keys)
+        strip_set = _DEFAULT_STRIP_CHILD_ENV_KEYS | frozenset(strip_keys)
+        out: dict[str, str] = {}
+        for k, v in env.items():
+            if k in strip_set or (strip_prefixes and k.startswith(strip_prefixes)):
+                continue
+            if k in allowed_set or (allowed_prefixes and k.startswith(allowed_prefixes)):
+                out[k] = v
+        return out
+
+    allowed_up = frozenset(k.upper() for k in allowed_keys) | _WIN_CHILD_ENV_ESSENTIALS
+    prefixes_up = tuple(p.upper() for p in allowed_prefixes if p)
+    strip_up = frozenset(k.upper() for k in _DEFAULT_STRIP_CHILD_ENV_KEYS) | frozenset(
+        k.upper() for k in strip_keys
+    )
+    strip_prefixes_up = tuple(p.upper() for p in strip_prefixes if p)
+
+    chosen: dict[str, tuple[str, bool]] = {}
+    for k, v in env.items():
+        k_up = k.upper()
+        if k_up in strip_up or (strip_prefixes_up and k_up.startswith(strip_prefixes_up)):
+            continue
+        if k_up not in allowed_up and not (prefixes_up and k_up.startswith(prefixes_up)):
+            continue
+        is_exact_upper = k == k_up
+        prev = chosen.get(k_up)
+        if prev is None or (is_exact_upper and not prev[1]):
+            chosen[k_up] = (v, is_exact_upper)
+    return {k_up: val for k_up, (val, _) in chosen.items()}
+
+
+_WIN_CMD_SHIM_MAX_BYTES = 8192
+_WIN_PKG_JSON_MAX_BYTES = 65536
+_WIN_JS_EXTS = frozenset({".js", ".cjs", ".mjs"})
+_WIN_NATIVE_EXE_EXTS = frozenset({".exe", ".com"})
+_WIN_SHELL_META_CHARS = frozenset('"%&|^<>!;`\'$()\r\n\x00')
+_NPM_CMD_SHIM_RE = re.compile(
+    r'(?:^|[&\s])(?:"%_prog%"|"%~?dp0%?\\node\.exe"|node(?:\.exe)?)\s+'
+    r'"%(?:~dp0|dp0%)\\(node_modules\\[^"%\r\n&|^<>!;`\'$()]+?\.(?:js|cjs|mjs))"\s+%\*\s*$',
+    re.IGNORECASE | re.MULTILINE,
+)
+
+
+def _split_windows_path_dirs(raw_path: str) -> list[str]:
+    dirs: list[str] = []
+    for seg in (raw_path or "").split(";"):
+        clean = seg.strip()
+        if len(clean) >= 2 and clean[0] == '"' and clean[-1] == '"':
+            clean = clean[1:-1].strip()
+        if not clean or "\x00" in clean or _is_unc_or_device_path_str(clean):
+            continue
+        if not _is_abs_path_str(clean):
+            continue
+        dirs.append(clean)
+    return dirs
+
+
+def _find_windows_node_exe(
+    dp0: Path,
+    *,
+    env: Mapping[str, str] | None,
+    which_fn: Callable[..., str | None] = shutil.which,
+) -> str | None:
+    sibling = dp0 / "node.exe"
+    if sibling.is_file() and not _is_unc_or_device_path_str(str(sibling)):
+        real_sib = os.path.realpath(str(sibling))
+        if not _is_unc_or_device_path_str(real_sib):
+            return os.path.abspath(str(sibling))
+
+    src_env = os.environ if env is None else env
+    raw_path = env_lookup_ci(src_env, "PATH")
+    if raw_path:
+        for d in _split_windows_path_dirs(raw_path):
+            cand = Path(d) / "node.exe"
+            if cand.is_file():
+                real_c = os.path.realpath(str(cand))
+                if not _is_unc_or_device_path_str(real_c):
+                    return os.path.abspath(str(cand))
+        if which_fn is not shutil.which:
+            found = which_fn("node.exe", path=raw_path)
+            if (
+                found
+                and found.lower().endswith(".exe")
+                and not _is_unc_or_device_path_str(found)
+                and not _is_unc_or_device_path_str(os.path.realpath(found))
+            ):
+                return os.path.abspath(found)
+    elif raw_path is None and env is None:
+        found = which_fn("node.exe")
+        if (
+            found
+            and found.lower().endswith(".exe")
+            and not _is_unc_or_device_path_str(found)
+            and not _is_unc_or_device_path_str(os.path.realpath(found))
+        ):
+            return os.path.abspath(found)
+    return None
+
+
+def _verify_windows_local_cli_dir(dir_path: Path) -> str:
+    """Verify a Windows CLI parent directory is local, non-UNC, and free of reparse points."""
+    raw = str(dir_path).strip()
+    if not raw or "\x00" in raw or "\r" in raw or "\n" in raw or _is_unc_or_device_path_str(raw):
+        raise ValueError(f"refusing unsafe Windows CLI directory: {dir_path}")
+    abs_dir = os.path.abspath(raw)
+    if _is_unc_or_device_path_str(abs_dir):
+        raise ValueError(f"refusing UNC/device Windows CLI directory: {dir_path}")
+    target = Path(abs_dir)
+    if ".." in target.parts:
+        raise ValueError(f"refusing unsafe Windows CLI directory: {dir_path}")
+    chain: list[Path] = []
+    cur = target
+    while len(chain) < 64:
+        chain.append(cur)
+        parent = cur.parent
+        if parent == cur:
+            break
+        cur = parent
+    else:
+        raise ValueError(f"refusing deeply nested Windows CLI directory: {dir_path}")
+    chain.reverse()
+    for anc in chain:
+        anc_str = str(anc)
+        if _is_unc_or_device_path_str(anc_str):
+            raise ValueError(f"refusing UNC/device Windows CLI directory: {dir_path}")
+        if is_posix_system_symlink_root(anc_str):
+            continue
+        try:
+            st = os.lstat(anc)
+        except FileNotFoundError:
+            raise
+        except OSError as exc:
+            raise ValueError(f"cannot stat Windows CLI directory: {exc}") from None
+        if _is_any_reparse_point(st) or not stat.S_ISDIR(st.st_mode):
+            raise ValueError(f"refusing non-directory or reparse Windows CLI directory: {dir_path}")
+    real_dir = validate_local_windows_dir(abs_dir)
+    if not real_dir or _is_unc_or_device_path_str(real_dir):
+        raise ValueError(f"refusing non-local or reparse Windows CLI directory: {dir_path}")
+    return real_dir
+
+
+def _verify_windows_non_reparse_entry(base_dir: Path, rel_parts: Sequence[str]) -> str:
+    """Verify ``base_dir`` and every component under ``base_dir / rel_parts`` exist and are local non-reparse."""
+    if not rel_parts:
+        raise ValueError("empty relative JS entry path")
+    real_base = _verify_windows_local_cli_dir(base_dir)
+    cur = base_dir
+    for idx, part in enumerate(rel_parts):
+        if not part or part in (".", "..") or any(ch in _WIN_SHELL_META_CHARS for ch in part):
+            raise ValueError(f"unsafe path segment in npm shim: {part!r}")
+        if ":" in part:
+            raise ValueError(f"drive/stream specifier forbidden in npm shim: {part!r}")
+        cur = cur / part
+        try:
+            st = os.lstat(cur)
+        except OSError as exc:
+            raise ValueError(f"npm shim target component missing: {cur}") from exc
+        if _is_any_reparse_point(st):
+            raise ValueError(f"refusing reparse point inside npm shim target: {cur}")
+        is_last = idx == len(rel_parts) - 1
+        if is_last:
+            if not stat.S_ISREG(st.st_mode):
+                raise ValueError(f"npm shim target is not a regular file: {cur}")
+        elif not stat.S_ISDIR(st.st_mode):
+            raise ValueError(f"npm shim intermediate component is not a directory: {cur}")
+    # Literal containment check under <dp0>/node_modules/ and final realpath non-UNC check
+    nm_norm = _norm_win_path_key(str(base_dir / "node_modules"))
+    target_norm = _norm_win_path_key(str(cur))
+    if not (target_norm.startswith(nm_norm + "\\") or target_norm.startswith(nm_norm + "/")):
+        raise ValueError(f"npm shim target escapes node_modules: {cur}")
+    real_target = os.path.realpath(str(cur))
+    if not real_target or _is_unc_or_device_path_str(real_target):
+        raise ValueError(f"refusing UNC/device npm shim target: {cur}")
+    real_nm_norm = _norm_win_path_key(os.path.join(real_base, "node_modules"))
+    real_target_norm = _norm_win_path_key(real_target)
+    if not (
+        real_target_norm.startswith(real_nm_norm + "\\")
+        or real_target_norm.startswith(real_nm_norm + "/")
+    ):
+        raise ValueError(f"npm shim realpath escapes node_modules: {cur}")
+    return os.path.abspath(str(cur))
+
+
+def _resolve_codex_fixed_package_entry(dp0: Path) -> str | None:
+    """Fallback for ``codex.cmd`` via fixed sibling ``node_modules/@openai/codex/package.json``."""
+    pkg_parts = ("node_modules", "@openai", "codex", "package.json")
+    try:
+        pkg_json_path = _verify_windows_non_reparse_entry(dp0, pkg_parts)
+    except ValueError:
+        return None
+    try:
+        st = os.lstat(pkg_json_path)
+        if st.st_size <= 0 or st.st_size > _WIN_PKG_JSON_MAX_BYTES:
+            return None
+        data = json.loads(Path(pkg_json_path).read_bytes().decode("utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, Mapping) or data.get("name") != "@openai/codex":
+        return None
+    raw_bin = data.get("bin")
+    if isinstance(raw_bin, str):
+        bin_rel = raw_bin.strip()
+    elif isinstance(raw_bin, Mapping) and isinstance(raw_bin.get("codex"), str):
+        bin_rel = raw_bin["codex"].strip()
+    else:
+        return None
+    if not bin_rel or bin_rel.startswith(("/", "\\")) or ":" in bin_rel:
+        return None
+    if any(ch in _WIN_SHELL_META_CHARS for ch in bin_rel):
+        return None
+    raw_segs = [seg for seg in re.split(r"[\\/]+", bin_rel) if seg and seg != "."]
+    if not raw_segs or any(seg == ".." for seg in raw_segs):
+        return None
+    if Path(raw_segs[-1]).suffix.lower() not in _WIN_JS_EXTS:
+        return None
+    try:
+        return _verify_windows_non_reparse_entry(dp0, ("node_modules", "@openai", "codex", *raw_segs))
+    except ValueError:
+        return None
+
+
+def _unpack_windows_npm_cmd_shim(
+    cmd_path: str,
+    *,
+    env: Mapping[str, str] | None,
+    which_fn: Callable[..., str | None] = shutil.which,
+) -> list[str]:
+    """Statically unpack a standard npm/pnpm/yarn ``.cmd`` shim into ``[node.exe, entry.js]``.
+
+    Never executes ``cmd.exe`` or the ``.cmd`` file itself; fails closed on any non-standard
+    or unsafe wrapper.
+    """
+    if _is_unc_or_device_path_str(cmd_path):
+        raise ValueError(f"refusing UNC/device .cmd shim: {cmd_path}")
+    abs_cmd = os.path.abspath(cmd_path)
+    dp0 = Path(os.path.dirname(abs_cmd))
+    _verify_windows_local_cli_dir(dp0)
+    try:
+        st = os.lstat(cmd_path)
+    except FileNotFoundError:
+        raise
+    except OSError as exc:
+        raise ValueError(f"cannot stat Windows .cmd shim: {exc}") from None
+    if _is_any_reparse_point(st) or not stat.S_ISREG(st.st_mode):
+        raise ValueError(f"refusing non-regular or reparse .cmd shim: {cmd_path}")
+    real_cmd = os.path.realpath(abs_cmd)
+    if not real_cmd or _is_unc_or_device_path_str(real_cmd):
+        raise ValueError(f"refusing UNC/device .cmd shim target: {cmd_path}")
+    if st.st_size <= 0 or st.st_size > _WIN_CMD_SHIM_MAX_BYTES:
+        raise ValueError(f"refusing oversized or empty .cmd shim ({st.st_size} bytes)")
+    try:
+        raw_bytes = Path(cmd_path).read_bytes()
+    except OSError as exc:
+        raise ValueError(f"cannot read .cmd shim: {exc}") from None
+    if len(raw_bytes) > _WIN_CMD_SHIM_MAX_BYTES or b"\x00" in raw_bytes:
+        raise ValueError("refusing invalid binary .cmd shim")
+    try:
+        text = raw_bytes.decode("ascii")
+    except UnicodeDecodeError:
+        raise ValueError("refusing non-ASCII .cmd shim") from None
+    matches = _NPM_CMD_SHIM_RE.findall(text)
+    entry_js: str | None = None
+    if matches:
+        norm_targets: set[str] = set()
+        chosen_parts: list[str] = []
+        for raw_rel in matches:
+            if any(ch in _WIN_SHELL_META_CHARS for ch in raw_rel):
+                raise ValueError("refusing .cmd shim with shell metacharacters in target")
+            parts = [seg for seg in re.split(r"[\\/]+", raw_rel)]
+            if not parts or parts[0].lower() != "node_modules" or any(
+                not seg or seg in (".", "..") for seg in parts
+            ):
+                raise ValueError(f"refusing unsafe relative path in .cmd shim: {raw_rel!r}")
+            norm_key = "/".join(parts).lower()
+            norm_targets.add(norm_key)
+            chosen_parts = parts
+        if len(norm_targets) != 1:
+            raise ValueError("refusing .cmd shim with conflicting target entries")
+        entry_js = _verify_windows_non_reparse_entry(dp0, chosen_parts)
+    else:
+        low_text = text.lower()
+        if (
+            Path(cmd_path).name.lower() == "codex.cmd"
+            and "node_modules" in low_text
+            and ("@openai\\codex" in low_text or "@openai/codex" in low_text)
+        ):
+            entry_js = _resolve_codex_fixed_package_entry(dp0)
+        if entry_js is None:
+            raise ValueError(
+                f"refusing non-standard Windows .cmd wrapper (BatBadBut protection): {cmd_path}"
+            )
+
+    node_exe = _find_windows_node_exe(dp0, env=env, which_fn=which_fn)
+    if not node_exe:
+        raise ValueError(f"Windows npm shim {cmd_path} requires node.exe (not found in dp0 or PATH)")
+    return [node_exe, entry_js]
+
+
+def resolve_local_cli_command(
+    target: str,
+    *,
+    env: Mapping[str, str] | None = None,
+    which_fn: Callable[..., str | None] = shutil.which,
+    allow_js_entry: bool = False,
+) -> list[str]:
+    """Resolve a local CLI binary path into a shell-free argv prefix.
+
+    - POSIX: returns ``[target]`` directly.
+    - Windows: accepts native ``.exe``/``.com`` directly, statically unpacks standard npm/pnpm/yarn
+      ``.cmd`` shims into ``[node.exe, entry.js]`` (never invoking ``cmd.exe``), optionally allows
+      explicit ``.js``/``.cjs``/``.mjs`` entries when ``allow_js_entry=True``, and fails closed on
+      arbitrary ``.cmd``/``.bat``/``.ps1``/extensionless wrappers.
+    """
+    raw = (target or "").strip()
+    if not raw or "\x00" in raw:
+        raise ValueError("empty or invalid local CLI target")
+    if not is_windows():
+        return [raw]
+
+    if _is_unc_or_device_path_str(raw) or "\r" in raw or "\n" in raw:
+        raise ValueError(f"refusing unsafe Windows CLI path: {raw}")
+
+    p = Path(raw)
+    ext = p.suffix.lower()
+
+    if ext in _WIN_NATIVE_EXE_EXTS:
+        abs_exe = os.path.abspath(raw)
+        if _is_unc_or_device_path_str(abs_exe):
+            raise ValueError(f"refusing UNC/device executable target: {raw}")
+        try:
+            st = os.stat(raw)
+        except FileNotFoundError:
+            raise
+        except OSError as exc:
+            raise ValueError(f"cannot access Windows CLI executable: {exc}") from None
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"Windows CLI path is not a regular executable: {raw}")
+        real = os.path.realpath(raw)
+        if _is_unc_or_device_path_str(real):
+            raise ValueError(f"refusing UNC/device executable target: {raw}")
+        return [abs_exe]
+
+    if ext == ".cmd":
+        return _unpack_windows_npm_cmd_shim(raw, env=env, which_fn=which_fn)
+
+    if ext in _WIN_JS_EXTS:
+        if not allow_js_entry:
+            raise ValueError(f"refusing direct JS entry without explicit *_BIN override: {raw}")
+        abs_js = os.path.abspath(raw)
+        if _is_unc_or_device_path_str(abs_js):
+            raise ValueError(f"refusing UNC/device JS CLI entry: {raw}")
+        _verify_windows_local_cli_dir(Path(abs_js).parent)
+        try:
+            st = os.lstat(raw)
+        except FileNotFoundError:
+            raise
+        except OSError as exc:
+            raise ValueError(f"cannot stat JS CLI entry: {exc}") from None
+        if _is_any_reparse_point(st) or not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"refusing non-regular or reparse JS CLI entry: {raw}")
+        real_js = os.path.realpath(abs_js)
+        if not real_js or _is_unc_or_device_path_str(real_js):
+            raise ValueError(f"refusing UNC/device JS CLI entry: {raw}")
+        node_exe = _find_windows_node_exe(Path(abs_js).parent, env=env, which_fn=which_fn)
+        if not node_exe:
+            raise ValueError(f"JS CLI entry {raw} requires node.exe (not found in directory or PATH)")
+        return [node_exe, abs_js]
+
+    if ext == "":
+        try:
+            os.lstat(raw)
+        except FileNotFoundError:
+            for suf in (".exe", ".com"):
+                cand = raw + suf
+                if os.path.isfile(cand):
+                    return resolve_local_cli_command(
+                        cand, env=env, which_fn=which_fn, allow_js_entry=allow_js_entry
+                    )
+            raise FileNotFoundError(errno.ENOENT, "local CLI executable not found", raw) from None
+        raise ValueError(
+            f"refusing extensionless Windows CLI file (BatBadBut protection): {raw}"
+        )
+
+    raise ValueError(
+        f"refusing unsupported Windows CLI wrapper {ext!r} (BatBadBut protection): {raw}"
+    )
+
+
+def is_launchable_local_cli(
+    path: PathLike,
+    *,
+    env: Mapping[str, str] | None = None,
+    which_fn: Callable[..., str | None] = shutil.which,
+    allow_js_entry: bool = False,
+) -> bool:
+    """Return True iff ``path`` can be safely launched without a shell."""
+    raw = os.fspath(path)
+    if not raw:
+        return False
+    if not is_windows():
+        return os.path.isfile(raw) and os.access(raw, os.X_OK)
+    try:
+        resolve_local_cli_command(
+            raw, env=env, which_fn=which_fn, allow_js_entry=allow_js_entry
+        )
+        return True
+    except (OSError, ValueError):
+        return False
+
+
+def expand_explicit_local_cli_path(
+    raw_bin: str,
+    *,
+    env: Mapping[str, str],
+    explicit: bool,
+    hermetic: bool,
+    eff_home: str,
+    expand_fn: Callable[..., Path],
+) -> tuple[Path | None, str | None]:
+    """Expand explicit ``*_BIN`` honoring Windows fail-closed tilde and hermetic isolation.
+
+    Returns ``(expanded_path, explicit_error)``:
+    - ``(Path, None)``: ready for ``inspect_explicit_local_cli_bin``.
+    - ``(None, error)``: Windows fail-closed rejection (unexpandable tilde / missing isolated home).
+    - ``(None, None)``: POSIX explicit unexpandable tilde (legacy missing_cli behavior).
+    """
+    if raw_bin.startswith("~"):
+        if is_windows() and _is_other_user_tilde_str(raw_bin):
+            return None, f"refusing unexpandable Windows CLI path: {raw_bin}"
+        if explicit and (not eff_home or _is_other_user_tilde_str(raw_bin)):
+            if is_windows():
+                return (
+                    None,
+                    f"refusing unexpandable Windows CLI path without isolated home: {raw_bin}",
+                )
+            return None, None
+        if hermetic and eff_home:
+            return expand_fn(raw_bin, home_dir=eff_home), None
+    return expand_fn(raw_bin, env=env), None
+
+
+def inspect_explicit_local_cli_bin(
+    bin_path: Path,
+    *,
+    env: Mapping[str, str] | None = None,
+    which_fn: Callable[..., str | None] = shutil.which,
+) -> tuple[str | None, str | None]:
+    """Validate an explicit ``*_BIN`` path, returning ``(resolved_path, unsafe_error)``.
+
+    - POSIX: returns ``(abspath, None)`` when executable, else ``(None, None)`` (preserving fallback).
+    - Windows: rejects literal UNC/device paths purely by string before touching the filesystem,
+      returns ``(abspath, None)`` for safe ``.exe``/``.com``/``.cmd``/``.js`` targets,
+      ``(None, None)`` only when the target does not exist, and ``(None, error_reason)`` when an
+      explicit path fails safety/unpacking validation (callers MUST fail closed without falling back).
+    """
+    raw = str(bin_path)
+    if not is_windows():
+        if bin_path.is_file() and os.access(raw, os.X_OK):
+            return os.path.abspath(raw), None
+        return None, None
+
+    stripped = raw.strip()
+    if not stripped or "\x00" in stripped or "\r" in stripped or "\n" in stripped or _is_unc_or_device_path_str(stripped):
+        return None, f"refusing unsafe Windows CLI path: {stripped}"
+
+    if not bin_path.suffix:
+        try:
+            os.lstat(stripped)
+        except FileNotFoundError:
+            first_err: str | None = None
+            for suf in (".exe", ".com", ".cmd"):
+                cand = stripped + suf
+                try:
+                    resolve_local_cli_command(cand, env=env, which_fn=which_fn, allow_js_entry=False)
+                    return os.path.abspath(cand), None
+                except FileNotFoundError:
+                    continue
+                except ValueError as exc:
+                    if first_err is None:
+                        first_err = str(exc)
+            return None, first_err
+        except OSError as exc:
+            return None, f"cannot access Windows CLI path: {exc}"
+
+    try:
+        resolve_local_cli_command(stripped, env=env, which_fn=which_fn, allow_js_entry=True)
+        return os.path.abspath(stripped), None
+    except FileNotFoundError:
+        return None, None
+    except ValueError as exc:
+        return None, str(exc)
+
+
+def resolve_explicit_local_cli_bin(
+    bin_path: Path,
+    *,
+    env: Mapping[str, str] | None = None,
+    which_fn: Callable[..., str | None] = shutil.which,
+) -> str | None:
+    """Validate an explicit ``*_BIN`` path (POSIX X_OK; Windows safe .exe/.com/.cmd/.js)."""
+    resolved, _err = inspect_explicit_local_cli_bin(bin_path, env=env, which_fn=which_fn)
+    return resolved
+
+
+def _host_windows_cli_install_dir_keys(
+    host_env: Mapping[str, str] | None = None,
+) -> set[str]:
+    """Return normalized Windows path keys for host default CLI install directories."""
+    host = os.environ if host_env is None else host_env
+    keys: set[str] = set()
+
+    def _add(p: Path) -> None:
+        k = _norm_win_path_key(str(p))
+        if k:
+            keys.add(k)
+
+    for raw_home in (_env_get_ci(host, "USERPROFILE"), _env_get_ci(host, "HOME")):
+        if raw_home and not _is_unc_or_device_path_str(raw_home):
+            hp = Path(raw_home)
+            _add(hp / ".local" / "bin")
+            _add(hp / "AppData" / "Local" / "agy" / "bin")
+            _add(hp / "AppData" / "Roaming" / "npm")
+    local_appdata = _env_get_ci(host, "LOCALAPPDATA")
+    if local_appdata and not _is_unc_or_device_path_str(local_appdata):
+        _add(Path(local_appdata) / "agy" / "bin")
+    appdata = _env_get_ci(host, "APPDATA")
+    if appdata and not _is_unc_or_device_path_str(appdata):
+        _add(Path(appdata) / "npm")
+    return keys
+
+
+def find_local_cli_in_path(
+    name: str,
+    *,
+    raw_path: str | None,
+    hermetic: bool,
+    env: Mapping[str, str] | None = None,
+    which_fn: Callable[..., str | None] = shutil.which,
+) -> str | None:
+    """Find ``name`` in ``PATH`` (POSIX ``which``; Windows native ``.exe``/``.com`` first, then safe ``.cmd``)."""
+    if not is_windows():
+        if raw_path is not None:
+            found = which_fn(name, path=raw_path) if raw_path else None
+        elif not hermetic:
+            found = which_fn(name)
+        else:
+            found = None
+        return os.path.abspath(found) if found else None
+
+    if raw_path is not None:
+        search_path = raw_path
+    elif not hermetic:
+        search_path = env_lookup_ci(os.environ, "PATH") or ""
+    else:
+        search_path = ""
+    if not search_path:
+        return None
+
+    dirs = _split_windows_path_dirs(search_path)
+    if hermetic:
+        excluded_dirs = _host_windows_cli_install_dir_keys()
+        if excluded_dirs:
+            dirs = [d for d in dirs if _norm_win_path_key(d) not in excluded_dirs]
+    for ext in (".exe", ".com"):
+        for d in dirs:
+            cand = Path(d) / f"{name}{ext}"
+            if is_launchable_local_cli(cand, env=env, which_fn=which_fn, allow_js_entry=False):
+                return os.path.abspath(str(cand))
+    for d in dirs:
+        cand = Path(d) / f"{name}.cmd"
+        if is_launchable_local_cli(cand, env=env, which_fn=which_fn, allow_js_entry=False):
+            return os.path.abspath(str(cand))
+    return None
+
+
+def local_cli_fallback_candidates(
+    name: str,
+    *,
+    home: Path,
+    env: Mapping[str, str],
+    hermetic: bool,
+) -> list[Path]:
+    """Return ordered fallback candidate paths for local CLI ``name``."""
+    if not is_windows():
+        cands: list[Path] = [home / ".local" / "bin" / name]
+        if not hermetic:
+            cands.extend(
+                (
+                    Path(f"/opt/homebrew/bin/{name}"),
+                    Path(f"/usr/local/bin/{name}"),
+                    Path(f"/opt/local/bin/{name}"),
+                )
+            )
+        return cands
+
+    dirs: list[Path] = [home / ".local" / "bin"]
+    if not hermetic:
+        if name.lower() == "agy":
+            local_appdata = _env_get_ci(env, "LOCALAPPDATA")
+            if local_appdata and not _is_unc_or_device_path_str(local_appdata) and _is_abs_path_str(local_appdata):
+                dirs.append(Path(local_appdata) / "agy" / "bin")
+        appdata = _env_get_ci(env, "APPDATA")
+        if appdata and not _is_unc_or_device_path_str(appdata) and _is_abs_path_str(appdata):
+            dirs.append(Path(appdata) / "npm")
+
+    cands_win: list[Path] = []
+    for ext in (".exe", ".com"):
+        for d in dirs:
+            cands_win.append(d / f"{name}{ext}")
+    for d in dirs:
+        cands_win.append(d / f"{name}.cmd")
+    return cands_win
+
+
 def _is_abs_path_str(raw: str) -> bool:
     if not raw:
         return False
@@ -883,6 +2518,33 @@ def resolve_env_home(env: Mapping[str, str] | None) -> str:
     if is_windows():
         return _env_get_ci(env, "USERPROFILE") or _env_get_ci(env, "HOME")
     return (env.get("HOME") or "").strip()
+
+
+def resolve_isolated_home(
+    env: Mapping[str, str] | None,
+    *,
+    host_env: Mapping[str, str] | None = None,
+) -> str:
+    """Return isolated home dir for CLI discovery (never leaks host ``USERPROFILE`` when hermetic)."""
+    if env is None:
+        return ""
+    if not is_windows():
+        return (env.get("HOME") or "").strip()
+    if not is_hermetic_env(env, host_env=host_env):
+        return resolve_env_home(env)
+    host = os.environ if host_env is None else host_env
+    host_keys: set[str] = set()
+    for hkey in (_env_get_ci(host, "USERPROFILE"), _env_get_ci(host, "HOME")):
+        norm_h = _norm_win_path_key(hkey)
+        if norm_h:
+            host_keys.add(norm_h)
+    raw_home = _env_get_ci(env, "HOME")
+    if raw_home and _norm_win_path_key(raw_home) not in host_keys:
+        return raw_home
+    raw_up = _env_get_ci(env, "USERPROFILE")
+    if raw_up and _norm_win_path_key(raw_up) not in host_keys:
+        return raw_up
+    return ""
 
 
 def default_app_home_dir(env: Mapping[str, str], *, explicit: bool) -> Path | None:
@@ -1895,6 +3557,9 @@ def acquire_dir_lock(
 
 
 __all__ = [
+    "ChildProcessTree",
+    "StdinPipeWriteError",
+    "StdinPipeWriter",
     "Win32JobObject",
     "acquire_dir_lock",
     "chmod_private",
@@ -1904,31 +3569,47 @@ __all__ = [
     "default_cache_dir",
     "default_runtime_dir",
     "detached_daemon_popen_kwargs",
+    "env_lookup_ci",
+    "expand_explicit_local_cli_path",
     "fchmod_private",
+    "filter_child_env",
+    "find_local_cli_in_path",
     "find_windows_ancestor_cli_pid",
     "harden_private_acl",
     "has_open_posix_mode",
     "hidden_subprocess_kwargs",
     "host_platform_tag",
+    "inspect_explicit_local_cli_bin",
+    "is_hermetic_env",
+    "is_launchable_local_cli",
     "is_owned_by_current_user",
+    "is_process_tree_alive",
     "is_reparse_link",
     "is_windows",
     "is_wsl_or_posix_host",
     "iter_windows_ancestor_chain",
+    "local_cli_fallback_candidates",
     "mkdir_private",
     "pid_is_alive",
+    "posix_process_group_alive",
     "probe_pid_liveness",
+    "process_tree_eof_grace_sec",
     "read_windows_process_cmdline",
     "read_windows_process_cmdlines",
     "resolve_detached_python_executable",
     "resolve_env_home",
+    "resolve_explicit_local_cli_bin",
+    "resolve_isolated_home",
+    "resolve_local_cli_command",
     "spawn_detached_daemon",
+    "spawn_process_tree",
     "stop_ipc_failed_grace_wait_sec",
     "supports_local_cli_refiners",
     "terminate_process",
     "termination_signal_label",
     "try_read_native_process_cmdline",
     "verify_private_dir",
+    "verify_private_regular_file",
     "verify_windows_agy_presence_lock",
     "windows_documents_dir",
     "write_windows_console_osc2",

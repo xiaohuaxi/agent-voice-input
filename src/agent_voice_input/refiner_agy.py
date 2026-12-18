@@ -12,15 +12,12 @@ from pathlib import Path
 import queue
 import random
 import re
-import selectors
-import signal
-import stat
 import subprocess
 import threading
 import time
 from typing import Any, Callable, Mapping, Sequence
 
-from . import __version__
+from . import _os_compat, __version__
 from ._vendor.py_zerokit import atomic_io as _zerokit_atomic_io
 from ._remote_probe import (
     PRIOR_SESSION_PREFIX,
@@ -35,6 +32,7 @@ from .config import (
     ensure_secure_dir,
     find_agy_bin,
     get_runtime_dir,
+    inspect_agy_bin,
     redact_secrets,
     resolve_credentials,
     validate_effort_value,
@@ -391,13 +389,13 @@ class _AgyThreadState:
 
 
 def _agy_child_env(env: Mapping[str, str]) -> dict[str, str]:
-    out: dict[str, str] = {}
-    for k, v in env.items():
-        if k in ("BASH_ENV", "ENV", "PROMPT_COMMAND", "PYTHONSTARTUP"):
-            continue
-        if k in _AGY_ENV_KEEP or k.startswith(_AGY_ENV_PREFIXES):
-            out[k] = v
-    return out
+    return _os_compat.filter_child_env(
+        env,
+        allowed_keys=_AGY_ENV_KEEP,
+        allowed_prefixes=_AGY_ENV_PREFIXES,
+        strip_keys=("CODEX_API_KEY",),
+        strip_prefixes=("OPENAI_",),
+    )
 
 
 def _agy_select_reject_option_id(options: Any) -> str | None:
@@ -625,15 +623,19 @@ class _AgyWorker:
         *,
         agy_bin: str,
         workdir: Path,
-        proc: subprocess.Popen[str],
-        on_stopped: Callable[[subprocess.Popen[str]], None],
+        tree: _os_compat.ChildProcessTree | None = None,
+        proc: subprocess.Popen[str] | None = None,
+        on_stopped: Callable[[Any], None],
     ) -> None:
-        assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
+        if tree is None:
+            assert proc is not None
+            tree = _os_compat.ChildProcessTree(proc)
+        eff_proc = tree.proc
+        assert eff_proc.stdin is not None and eff_proc.stdout is not None and eff_proc.stderr is not None
         self.agy_bin = agy_bin
         self.workdir = workdir
-        self.proc = proc
-        self.stdin_fd = proc.stdin.fileno()
-        os.set_blocking(self.stdin_fd, False)
+        self.tree = tree
+        self.proc = eff_proc
         self.events: queue.Queue[tuple[str, Any]] = queue.Queue()
         self.stderr_lines: list[str] = []
         self.stderr_lock = threading.Lock()
@@ -644,10 +646,26 @@ class _AgyWorker:
         self._stopped = False
         self._stop_lock = threading.Lock()
         self._on_stopped = on_stopped
+        self.stdin_writer = _os_compat.StdinPipeWriter(
+            eff_proc,
+            name="avi-agy-stdin",
+            on_poisoned=self._on_stdin_poisoned,
+        )
+        self.tree.close_stdin_fn = self.stdin_writer.close_stdin_if_idle
+        self.stdin_fd = self.stdin_writer.stdin_fd
         self.t_out = threading.Thread(target=self._stdout_reader, daemon=True)
         self.t_err = threading.Thread(target=self._stderr_reader, daemon=True)
-        self.t_out.start()
-        self.t_err.start()
+        try:
+            self.t_out.start()
+            self.t_err.start()
+        except BaseException:
+            self.stdin_writer.shutdown_and_close_stdin(join_timeout=0.5)
+            raise
+
+    def _on_stdin_poisoned(self) -> None:
+        self.closed = True
+        if self.tree.is_alive():
+            self.tree.terminate(hard=True)
 
     def _stdout_reader(self) -> None:
         assert self.proc.stdout is not None
@@ -680,7 +698,7 @@ class _AgyWorker:
                 pass
 
     def is_alive(self) -> bool:
-        return not self.closed and self.proc.poll() is None
+        return not self.closed and not self.stdin_writer.poisoned and self.proc.poll() is None
 
     def stderr_text(self) -> str:
         with self.stderr_lock:
@@ -713,33 +731,27 @@ class _AgyWorker:
 
     def abort(self) -> None:
         self.closed = True
+        self.stdin_writer.abort()
         self.events.put(("cancelled", None))
-        if self.proc.poll() is None:
-            try:
-                os.killpg(self.proc.pid, signal.SIGTERM)
-            except (ProcessLookupError, PermissionError):
-                pass
+        if self.tree.is_alive():
+            self.tree.terminate(hard=False)
 
     def stop(self, *, fast: bool = False) -> None:
         self.closed = True
+        eff_fast = bool(fast) or self.stdin_writer.in_flight or self.stdin_writer.poisoned
+        if eff_fast:
+            self.stdin_writer.abort()
         self.events.put(("cancelled", None))
-        if fast and self.proc.poll() is None:
-            try:
-                os.killpg(self.proc.pid, signal.SIGTERM)
-            except (ProcessLookupError, PermissionError):
-                pass
+        if eff_fast and self.tree.is_alive():
+            self.tree.terminate(hard=False)
         with self._stop_lock:
             if self._stopped:
                 return
             self._stopped = True
             try:
-                _agy_stop_process_group(self.proc, fast=fast)
+                _agy_stop_process_group(self.tree, fast=eff_fast)
             finally:
-                if self.proc.stdin is not None:
-                    try:
-                        self.proc.stdin.close()
-                    except OSError:
-                        pass
+                self.stdin_writer.shutdown_and_close_stdin(join_timeout=0.5)
                 cur_th = threading.current_thread()
                 if self.t_out is not cur_th:
                     self.t_out.join(timeout=0.5)
@@ -755,7 +767,7 @@ class _AgyWorker:
                         self.proc.stderr.close()
                     except OSError:
                         pass
-                self._on_stopped(self.proc)
+                self._on_stopped(self.tree)
 
 
 class AgyRefiner(BaseRefiner):
@@ -785,7 +797,7 @@ class AgyRefiner(BaseRefiner):
         self._threads_lock = threading.Lock()
         self._threads: OrderedDict[tuple[str, str], _AgyThreadState] = OrderedDict()
         self._procs_lock = threading.Lock()
-        self._active_procs: set[subprocess.Popen[str]] = set()
+        self._active_procs: set[_os_compat.ChildProcessTree] = set()
         self._workdir_lock = threading.Lock()
         self._worker_lock = threading.Lock()
         self._state_lock = threading.Lock()
@@ -810,17 +822,20 @@ class AgyRefiner(BaseRefiner):
             except FileNotFoundError:
                 st = None
             if st is not None:
-                if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
-                    raise ConfigError(f"unsafe agy agent file (not a regular file): {agent_md}")
                 try:
-                    if (
-                        agent_md.read_text(encoding="utf-8") == _AGY_AGENT_MD_CONTENT
-                        and (st.st_mode & 0o777) == 0o600
-                    ):
-                        return workdir
+                    priv_ok = _os_compat.verify_private_regular_file(agent_md, st, mode=0o600)
                 except OSError:
-                    pass
+                    raise ConfigError(
+                        f"unsafe agy agent file (not a regular file): {agent_md}"
+                    ) from None
+                if priv_ok:
+                    try:
+                        if agent_md.read_text(encoding="utf-8") == _AGY_AGENT_MD_CONTENT:
+                            return workdir
+                    except OSError:
+                        pass
             _zerokit_atomic_io.atomic_write_text(agent_md, _AGY_AGENT_MD_CONTENT, mode=0o600)
+            _os_compat.chmod_private(agent_md, 0o600, is_dir=False)
             return workdir
 
     def _get_thread_state(self, key: tuple[str, str]) -> _AgyThreadState:
@@ -836,22 +851,30 @@ class AgyRefiner(BaseRefiner):
             return state
 
     def _spawn_worker(self, *, agy_bin: str, workdir: Path) -> _AgyWorker:
+        try:
+            argv_prefix = _os_compat.resolve_local_cli_command(
+                agy_bin, env=self.env, allow_js_entry=True
+            )
+        except FileNotFoundError:
+            raise _AgyRpcError(f"{agy_bin} CLI not found", source="missing_cli") from None
+        except ValueError as exc:
+            raise _AgyRpcError(f"agy unsafe CLI entry: {exc}", source="config") from None
         cmd = [
-            agy_bin,
+            *argv_prefix,
             "acp",
             "--agent",
             _AGY_AGENT_NAME,
             "--include-default-customizations=false",
         ]
         try:
-            proc = subprocess.Popen(
+            tree = _os_compat.spawn_process_tree(
                 cmd,
+                popen_fn=subprocess.Popen,
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 cwd=str(workdir),
                 env=_agy_child_env(self.env),
-                start_new_session=True,
                 text=True,
                 encoding="utf-8",
                 errors="replace",
@@ -859,30 +882,32 @@ class AgyRefiner(BaseRefiner):
             )
         except FileNotFoundError:
             raise _AgyRpcError(f"{agy_bin} CLI not found", source="missing_cli") from None
+        except OSError as exc:
+            raise _AgyRpcError(f"agy spawn failed: {exc}", source="config") from None
 
         with self._procs_lock:
             closed = self._closed
             if not closed:
-                self._active_procs.add(proc)
+                self._active_procs.add(tree)
         if closed:
             try:
-                _agy_stop_process_group(proc, fast=True)
+                _agy_stop_process_group(tree, fast=True)
             finally:
-                _agy_close_pipes(proc)
+                _agy_close_pipes(tree.proc)
             raise _AgyRpcError("agy refiner closed", source="cancelled")
 
-        def _on_stopped(p: subprocess.Popen[str]) -> None:
+        def _on_stopped(t: _os_compat.ChildProcessTree) -> None:
             with self._procs_lock:
-                self._active_procs.discard(p)
+                self._active_procs.discard(t)
 
         try:
-            return _AgyWorker(agy_bin=agy_bin, workdir=workdir, proc=proc, on_stopped=_on_stopped)
+            return _AgyWorker(agy_bin=agy_bin, workdir=workdir, tree=tree, on_stopped=_on_stopped)
         except BaseException:
             try:
-                _agy_stop_process_group(proc, fast=True)
+                _agy_stop_process_group(tree, fast=True)
             finally:
-                _agy_close_pipes(proc)
-                _on_stopped(proc)
+                _agy_close_pipes(tree.proc)
+                _on_stopped(tree)
             raise
 
     def _cancel_idle_timer_locked(self) -> None:
@@ -1004,47 +1029,25 @@ class AgyRefiner(BaseRefiner):
             if worker is None:
                 return
             data = (json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8")
-            view = memoryview(data)
-            sent = 0
-            total = len(data)
-            sel = selectors.DefaultSelector()
-            with sel:
-                try:
-                    sel.register(worker.stdin_fd, selectors.EVENT_WRITE)
-                except (OSError, ValueError) as exc:
-                    if worker.proc.poll() is not None:
-                        return
-                    raise _AgyRpcError(f"agy stdin register failed: {exc}", source="protocol") from None
-                while sent < total:
-                    if _is_aborted():
-                        raise _AgyRpcError("agy request cancelled", source="cancelled")
-                    rem = eff_deadline - time.monotonic()
-                    if rem <= 0:
-                        raise _AgyRpcError(
-                            f"agy did not finish within {timeout_s:.1f}s", source="hard_timeout"
-                        )
-                    if worker.proc.poll() is not None:
-                        return
-                    ready = sel.select(timeout=min(0.05, max(0.0, rem)))
-                    if not ready:
-                        continue
-                    try:
-                        n = os.write(worker.stdin_fd, view[sent:])
-                    except (BlockingIOError, InterruptedError):
-                        continue
-                    except BrokenPipeError:
-                        return
-                    except OSError as exc:
-                        if worker.proc.poll() is not None:
-                            return
-                        raise _AgyRpcError(f"agy stdin write failed: {exc}", source="protocol") from None
-                    if n == 0:
-                        if worker.proc.poll() is not None:
-                            return
-                        raise _AgyRpcError("agy stdin write returned 0 bytes", source="protocol")
-                    if sent == 0 and on_first_write is not None:
-                        on_first_write()
-                    sent += n
+
+            def _check_write() -> None:
+                if _is_aborted():
+                    raise _AgyRpcError("agy request cancelled", source="cancelled")
+                if eff_deadline - time.monotonic() <= 0:
+                    raise _AgyRpcError(
+                        f"agy did not finish within {timeout_s:.1f}s", source="hard_timeout"
+                    )
+
+            try:
+                worker.stdin_writer.write(
+                    data,
+                    deadline=eff_deadline,
+                    check_write=_check_write,
+                    on_first_write=on_first_write,
+                    write_fn=os.write,
+                )
+            except _os_compat.StdinPipeWriteError as exc:
+                raise _AgyRpcError(f"agy {exc}", source="protocol") from None
 
         def _handle_server_msg(msg: Mapping[str, Any]) -> None:
             nonlocal emergency_kill, thought_chunks, thought_chars
@@ -1573,6 +1576,10 @@ class AgyRefiner(BaseRefiner):
         t0 = self.clock_fn()
         agy_bin = find_agy_bin(self.env)
         if not agy_bin:
+            _, explicit_err, _ = inspect_agy_bin(self.env)
+            if explicit_err:
+                safe = redact_secrets(f"agy unsafe CLI entry: {explicit_err}", self.env, cfg=self.cfg)[:160]
+                return "FAIL", 0, f"FAIL ({safe})"
             return "FAIL", 0, "FAIL (agy CLI not found in PATH)"
         requested_model = self.cfg.refiner.effective_model("agy")
         try:
@@ -1656,6 +1663,20 @@ class AgyRefiner(BaseRefiner):
 
         agy_bin = find_agy_bin(self.env)
         if not agy_bin:
+            _, explicit_err, _ = inspect_agy_bin(self.env)
+            if explicit_err:
+                unsafe_reason = redact_secrets(
+                    f"agy unsafe CLI entry: {explicit_err}", self.env, cfg=self.cfg
+                )
+                return _fallback_result(
+                    clean_draft,
+                    self.provider_name,
+                    requested_model,
+                    t0,
+                    self.clock_fn,
+                    "asr_draft",
+                    unsafe_reason,
+                )
             return _fallback_result(
                 clean_draft,
                 self.provider_name,
